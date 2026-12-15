@@ -23,7 +23,9 @@
 # its target, the target's log-probability, the top token and its log-probability, whether they agree, the
 # <|im_end|> log-probability, the target's without that mass, then topk `id:logprob` columns), first.<k>
 # (the raw float32 full-vocabulary logits after the whole prompt, position n-1 - SAGUARO_DUMP_FIRST_LOGITS'
-# meaning), and meta.json carrying "bf16_reference": true.  Score any engine run against it with
+# meaning), and meta.json carrying "bf16_reference": true - written first (marked "partial": true) and
+# re-written after every prompt, finalized at the end, so a crash mid-run leaves a directory whose meta.json
+# describes exactly what its logpos.tsv and first.<k> hold.  Score any engine run against it with
 #   kl.py compare <this dir> <engine run dir> ...
 # which prints mean KL, top-1 agreement, PPL and the first-token KL per run and ranks the runs by closeness
 # to BF16 - the question it answers: is kernel A closer to BF16 than kernel B.
@@ -130,7 +132,11 @@ def cmd_ref(a):
         f.unlink(missing_ok=True)
     meta = {"bf16_reference": True, "tool": "tools/qfn/bf16_ref.py", "model": os.path.abspath(a.model),
             "set": os.path.abspath(a.set), "dtype": a.dtype, "topk": topk, "cap": a.cap or None,
-            "load_s": round(time.time() - t0, 1), "prompts": []}
+            "load_s": round(time.time() - t0, 1), "partial": True, "prompts": []}
+
+    def write_meta():   # crash-safe: meta.json exists from the start (marked partial) and always describes
+        (out / "meta.json").write_text(json.dumps(meta, indent=1))   # only the prompts logpos.tsv+first.<k> hold
+    write_meta()
     logf = open(out / "logpos.tsv", "w")
     nlines = 0
     for k, pr in enumerate(prompts):
@@ -161,9 +167,11 @@ def cmd_ref(a):
         print(f"{pr['name']:12s} {n:6d} tokens, {cap} scored, {dt:7.1f} s", flush=True)
         meta["prompts"].append({"name": pr["name"], "first_line": first_line, "end_line": nlines,
                                 "first": f"first.{k}", "s": round(dt, 1)})
+        write_meta()   # after each prompt: a crash leaves meta.json describing exactly what was written
     logf.close()
     meta["total_s"] = round(time.time() - t0, 1)
-    (out / "meta.json").write_text(json.dumps(meta, indent=1))
+    meta.pop("partial")
+    write_meta()
     print(f"wrote {out}: {nlines} positions, {len(prompts)} first.<k> files, {meta['total_s']} s total")
     print(f"score engine runs with: kl.py compare {out} <run dir> ...")
     return 0
