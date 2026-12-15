@@ -55,7 +55,7 @@ def model_check(model):
     shards = sorted(p for p in d.glob("*.safetensors") if not p.name.endswith(".safetensors.index.json"))
     if not cfg.exists():
         return False, f"{d}: no config.json"
-    if not idx and not shards:
+    if not idx.exists() and not shards:
         return False, f"{d}: no safetensors (no model.safetensors.index.json, no *.safetensors)"
     return True, f"{d}: config.json + {len(shards) or 'index'} safetensors file(s)"
 

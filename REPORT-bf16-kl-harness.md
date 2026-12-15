@@ -86,7 +86,8 @@ from; no compression needed.
   but the forward itself is importable without torch).
 - `bf16_ref.py --dry-run --out scratch/dry --model nosuchdir` - prints the six prompts (100,286 tokens,
   6,178 scored positions, topk 64, im_end 248046), the missing-config.json reason and the source note; rc 1.
-  With a directory that has a config.json but no shards the shard reason prints the same way.
+  With a directory that has a config.json but no shards the shard reason prints the same way (verified after the
+  M1 fix: the guard was `if not idx and not shards` on a pathlib.Path - always truthy - now `not idx.exists()`).
 - Format round-trip smoke (scratch/smoke_bf16_ref.py, gitignored): a fake reference directory written with
   bf16_ref.py's own `logpos_row`/meta writer (fake 512-vocab logits, the im_end extra column, 64 topk
   columns) and fake engine-run directories - `kl.py compare` read the BF16-flagged reference cleanly (table,
