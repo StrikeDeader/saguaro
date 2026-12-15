@@ -195,6 +195,8 @@ def main():
     ap.add_argument("--threads", type=int, default=0, help="torch threads (default: every core)")
     ap.add_argument("--dry-run", action="store_true", help="print the plan and the model check; touch nothing")
     a = ap.parse_args()
+    if a.cap < 0:
+        ap.error("--cap must be >= 0")
     return cmd_ref(a)
 
 
