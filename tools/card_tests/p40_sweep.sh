@@ -1289,6 +1289,29 @@ def size(path):
 # the engine's own summary line (generate.cpp's serve loop): the read and decode figures it measured for that request
 SUMMARY = re.compile(r"prompt (\d+) tokens = (\d+) reused \+ (\d+)(?: of \d+)? read in ([\d.]+) ms \(([\d.]+) tok/s\), "
                      r"(\d+) generated in ([\d.]+) ms \(([\d.]+) tok/s\)")
+# with --batch N (parallel > 1) 1.3.9 serves each request in a batch slot and logs it as two lines instead of the
+# serve: summary: "slot S admitted ...: N prompt tokens (R reused) read in X ms" and, last, "slot S's answer done
+# (...): M generated in Y ms (Z tok/s)" - turned here into the summary's 8 groups so the rest reads them unchanged
+BATCH_READ = re.compile(r"saguaro batch: slot (\d+) admitted beside the decoding slots: (\d+) prompt tokens "
+                        r"\((\d+) reused\) read in ([\d.]+) ms")
+BATCH_DONE = re.compile(r"saguaro batch: slot (\d+)'s answer done \([^)]*\): (\d+) generated in ([\d.]+) ms "
+                        r"\(([\d.]+) tok/s\)")
+
+def match_summary(text):
+    m = SUMMARY.search(text)
+    if m:
+        return m.groups()
+    d = BATCH_DONE.search(text)              # written after the answer: until it lands the request is not done
+    if not d:
+        return None
+    reads = [r for r in BATCH_READ.finditer(text, 0, d.start()) if r.group(1) == d.group(1)]
+    if not reads:
+        return None
+    r = reads[-1]
+    tok, reused, ms = int(r.group(2)), int(r.group(3)), float(r.group(4))
+    rate = 1000.0 * (tok - reused) / ms if ms > 0 else 0.0
+    return (str(tok), str(reused), str(tok - reused), r.group(4), "%.1f" % rate, d.group(2), d.group(3), d.group(4))
+
 MODEL = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=60))["data"][0]["id"]
 
 def ask(text, n):
@@ -1309,10 +1332,10 @@ def wait_summary(off, what, limit=1800):
         if sz > off:
             with open(elog, "r", encoding="utf-8", errors="replace") as f:
                 f.seek(off)
-                m = SUMMARY.search(f.read())
-            if m:
+                g = match_summary(f.read())
+            if g:
                 time.sleep(0.5)               # let a later line land before the next request reads the offset
-                return m.groups()
+                return g
         time.sleep(0.5)
     sys.exit(f"no engine summary line for the {what} request: its log line does not match the expected shape "
              f"(the figures would be read from the wrong request, so the run stops)")
