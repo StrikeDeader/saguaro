@@ -13,7 +13,9 @@
 # same set, meta.json's "bf16_reference"): compare then scores each run against the BF16 model and ranks the
 # runs by closeness to it (mean KL, top-1, PPL) - RULE's PASS/FAIL is the kernel-against-kernel bar and is
 # not printed for that reference (Ken 12-15: for a rounding-order-only kernel change the bar is the BF16
-# model, not the previous kernel; idea from scoria's ref/ref_kld.py).
+# model, not the previous kernel; idea from scoria's ref/ref_kld.py).  A run with no scored positions
+# (every prompt errored, or none intersects the reference) is not ranked - its vacuous KL 0.0 would sort
+# first - it prints after the ranking, marked.
 # run: the engine's split of a prompt is pinned (--batch 1, SAGUARO_CACHE_MESSAGE_BOUNDARY=0 - see FIXED/FIXED_ENV) so
 # it scores exactly the set's planned tail; a prompt that still fails (the engine's answer, or its scored count
 # differing from the set) is marked in meta.json and the run goes on - compare reads the rest, and the run exits 1.
@@ -518,11 +520,18 @@ def cmd_compare(a):
     if bf16:
         print("\nthe reference is the BF16 model: RULE's PASS/FAIL is the kernel-against-kernel bar and does not "
               "apply - the question is closeness, ranked by mean KL (lower = closer), then top-1:")
-        for name, r in sorted(allres.items(), key=lambda kv: (kv[1]["ALL"]["kl"], -kv[1]["ALL"]["top1"])):
+        # a run with no scored positions (every prompt errored, or none intersects the reference) would sort
+        # first on its vacuous KL 0.0 - rank only runs that actually scored, print the rest after, marked
+        scored = {k: v for k, v in allres.items() if v["ALL"]["positions"] > 0}
+        dead = [k for k in allres if k not in scored]
+        for name, r in sorted(scored.items(), key=lambda kv: (kv[1]["ALL"]["kl"], -kv[1]["ALL"]["top1"])):
             v = r["ALL"]
             print(f"{name:10s} KL {v['kl']:.6f}  p99 {v['kl_p99']:.5f}  top1 {100 * v['top1']:.2f}%  "
                   f"confident top1 {100 * v['top1_conf']:.2f}%  PPL {v['ppl']:.4f} "
                   f"({100 * (v['ppl'] / v['ppl_ref'] - 1):+.2f}%)  first KL {v['first_kl']:.6f}")
+        for name in dead:
+            print(f"{name:10s} no positions scored against the reference - not ranked (its prompts all failed "
+                  f"or none intersects the reference's)")
     else:
         print("\nPASS rule (each vs base): mean KL < %.2f, top-1 >= %.0f%%, top-1 >= %.1f%% where base's top-2 gap >= %.1f nats, "
               "PPL <= base +%.1f%%, mean first-token full-vocab KL < %.2f" % (RULE["kl"], 100 * RULE["top1"],
