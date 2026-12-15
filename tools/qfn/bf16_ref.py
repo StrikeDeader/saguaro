@@ -145,6 +145,10 @@ def cmd_ref(a):
             except TypeError:   # a transformers without logits_to_keep: the whole prompt's logits (RAM: n x vocab)
                 print(f"  {pr['name']}: logits_to_keep unsupported - the full {n} x vocab logits in RAM", flush=True)
                 logits = model(input_ids=ids).logits[:, -keep:]
+        if logits.shape[1] != keep:   # a modeling class that accepts and silently ignores logits_to_keep
+            raise SystemExit(f"{pr['name']}: the model returned {logits.shape[1]} logits rows, not "
+                             f"logits_to_keep={keep} - it ignored the kwarg; the positions below would be keyed "
+                             f"as the tail's but hold the prompt's head, a silently wrong reference. Stop.")
         rows = logits[0].float().cpu().numpy()
         del logits
         first_line = nlines
