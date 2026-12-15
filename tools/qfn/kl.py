@@ -9,6 +9,11 @@
 #   kl.py build --out kl-set.json [--tokenizer DIR]   tokenize the prompt set (CPU; run once, the ids are frozen)
 #   kl.py run --config CFG.json --set kl-set.json --out DIR   one engine, every prompt once (GPUs: the lead only)
 #   kl.py compare REF_DIR RUN_DIR [...] [--json F]    the table + verdict per run against REF (the base arm)
+# REF may instead be a BF16 reference directory (tools/qfn/bf16_ref.py: the BF16 model's own logits on the
+# same set, meta.json's "bf16_reference"): compare then scores each run against the BF16 model and ranks the
+# runs by closeness to it (mean KL, top-1, PPL) - RULE's PASS/FAIL is the kernel-against-kernel bar and is
+# not printed for that reference (Ken 12-15: for a rounding-order-only kernel change the bar is the BF16
+# model, not the previous kernel; idea from scoria's ref/ref_kld.py).
 # run: the engine's split of a prompt is pinned (--batch 1, SAGUARO_CACHE_MESSAGE_BOUNDARY=0 - see FIXED/FIXED_ENV) so
 # it scores exactly the set's planned tail; a prompt that still fails (the engine's answer, or its scored count
 # differing from the set) is marked in meta.json and the run goes on - compare reads the rest, and the run exits 1.
@@ -480,9 +485,17 @@ def verdict_floor(v, f):
 
 
 def cmd_compare(a):
+    ref_meta = json.loads((pathlib.Path(a.ref) / "meta.json").read_text())
+    bf16 = bool(ref_meta.get("bf16_reference"))   # a BF16 model reference (tools/qfn/bf16_ref.py), not an engine run
     _, ref = read_run(a.ref)
-    print(f"reference: {a.ref}   (KL = KL(ref || run) over ref's top-{TOPK} per scored position; conf = positions where "
-          f"ref's top-2 gap >= {RULE['conf_gap']} nats; first = full-vocab KL / same argmax after the whole prompt)")
+    if bf16:
+        print(f"reference: {a.ref}   (the BF16 model's own distributions - tools/qfn/bf16_ref.py; "
+              f"KL = KL(bf16 || run) over the reference's top-{TOPK} per scored position; conf = positions where "
+              f"the reference's top-2 gap >= {RULE['conf_gap']} nats; first = full-vocab KL / same argmax after "
+              f"the whole prompt)")
+    else:
+        print(f"reference: {a.ref}   (KL = KL(ref || run) over ref's top-{TOPK} per scored position; conf = positions where "
+              f"ref's top-2 gap >= {RULE['conf_gap']} nats; first = full-vocab KL / same argmax after the whole prompt)")
     hdr = (f"{'run':10s} {'prompt':12s} {'pos':>5s} {'top1':>7s} {'flips':>5s} {'conf top1':>9s} {'KL mean':>9s} "
            f"{'KL p99':>8s} {'KL max':>7s} {'PPL':>7s} {'dPPL':>7s} {'first KL':>9s} {'first=':>6s}")
     allres, verdicts = {}, []
@@ -502,10 +515,19 @@ def cmd_compare(a):
         for l in meta.get("engine_lines", []):
             if "slots" in l or "K-quant" in l:
                 print(f"    {l[:150]}")
-    print("\nPASS rule (each vs base): mean KL < %.2f, top-1 >= %.0f%%, top-1 >= %.1f%% where base's top-2 gap >= %.1f nats, "
-          "PPL <= base +%.1f%%, mean first-token full-vocab KL < %.2f" % (RULE["kl"], 100 * RULE["top1"],
-          100 * RULE["top1_conf"], RULE["conf_gap"], 100 * RULE["ppl"], RULE["first_kl"]))
-    print("\n".join(verdicts))
+    if bf16:
+        print("\nthe reference is the BF16 model: RULE's PASS/FAIL is the kernel-against-kernel bar and does not "
+              "apply - the question is closeness, ranked by mean KL (lower = closer), then top-1:")
+        for name, r in sorted(allres.items(), key=lambda kv: (kv[1]["ALL"]["kl"], -kv[1]["ALL"]["top1"])):
+            v = r["ALL"]
+            print(f"{name:10s} KL {v['kl']:.6f}  p99 {v['kl_p99']:.5f}  top1 {100 * v['top1']:.2f}%  "
+                  f"confident top1 {100 * v['top1_conf']:.2f}%  PPL {v['ppl']:.4f} "
+                  f"({100 * (v['ppl'] / v['ppl_ref'] - 1):+.2f}%)  first KL {v['first_kl']:.6f}")
+    else:
+        print("\nPASS rule (each vs base): mean KL < %.2f, top-1 >= %.0f%%, top-1 >= %.1f%% where base's top-2 gap >= %.1f nats, "
+              "PPL <= base +%.1f%%, mean first-token full-vocab KL < %.2f" % (RULE["kl"], 100 * RULE["top1"],
+              100 * RULE["top1_conf"], RULE["conf_gap"], 100 * RULE["ppl"], RULE["first_kl"]))
+        print("\n".join(verdicts))
     rg = json.loads((pathlib.Path(a.ref) / "meta.json").read_text()).get("greedy")
     for d in a.runs:
         g = json.loads((pathlib.Path(d) / "meta.json").read_text()).get("greedy")
