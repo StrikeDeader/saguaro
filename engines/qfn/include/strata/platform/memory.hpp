@@ -30,6 +30,18 @@ LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& r
 /// Undo lock_resident for the same region (best effort).
 void unlock_resident(void* p, uint64_t bytes);
 
+/// #I9 (ik_llama #3096, ported in idea): populate [p, p + bytes) BEFORE a serial lock walks it.  A single
+/// mlock / MADV_POPULATE_WRITE / VirtualLock pass faults the region's pages in on one thread - upstream measured
+/// that serialising at ~40 GB/s whatever the thread count, against ~120 GB/s for pages touched from several
+/// threads (387 GiB: 10.7 s -> 3.4 s).  This writes one ZERO byte per page from `threads` threads (8 MiB
+/// chunks, taken from one counter), so the lock that follows finds the pages resident and only has to pin
+/// them.  The zero byte keeps the region's bytes identical to a fresh mapping (anonymous / VirtualAlloc
+/// memory reads zero anyway), so prefaulting cannot change what a later reader sees.  ONLY for memory whose
+/// contents are about to be overwritten (a freshly reserved arena): it WRITES.  `threads` < 2 touches
+/// serially (the shape GGML_CUDA_HOST_PREFAULT_THREADS=1 restores upstream); the region is left populated
+/// whatever the outcome.
+void prefault_writable(void* p, uint64_t bytes, int threads);
+
 /// #243, Windows: the GPU's shared (non-local) memory budget and this process's use of it, from DXGI
 /// (IDXGIAdapter3::QueryVideoMemoryInfo, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL) for the adapter whose LUID is the
 /// 8 bytes at `luid` (cudaDeviceProp::luid).  Page-locked host memory the GPU maps is charged there.  False (and

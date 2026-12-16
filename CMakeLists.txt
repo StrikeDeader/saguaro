@@ -21,6 +21,19 @@ endif()
 # the older -DSTRATA_X spelling of the build options still works (as MAYA_X, with a deprecation note)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/maya_old_names.cmake)
 add_compile_definitions(MAYA_VERSION="${PROJECT_VERSION}")
+# The engine build stamp (PLAN-build-stamp-1310 item 1): saguaro.py hashes every input of the engine target it is
+# building - the sources, the headers, the included .cu, the CMake files, the compile options and the toolkit version
+# (tools/build_stamp.py) - and hands the digest here.  It is compiled into the engine and printed on its first load
+# line, written to build/<target>.stamp, and --update rebuilds an engine whose stamp is not the tree's.  Empty (a
+# hand cmake with no saguaro.py): the engine says "unknown" and nothing is compared.  Handed to the engines/qfn
+# sub-build through its CMAKE_ARGS below, so saguaro-qfn carries the same stamp its own tree hashed.
+set(SAGUARO_BUILD_STAMP "" CACHE STRING "the engine build stamp saguaro.py computed at build time (empty: unknown)")
+if(SAGUARO_BUILD_STAMP STREQUAL "")
+  set(_saguaro_build_stamp "unknown")
+else()
+  set(_saguaro_build_stamp "${SAGUARO_BUILD_STAMP}")
+endif()
+add_compile_definitions(SAGUARO_BUILD_STAMP="${_saguaro_build_stamp}")
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line
 if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
@@ -479,6 +492,13 @@ if(MAYA_BUILD_TESTS)
   add_executable(ds4_ep_test tests/ds4_ep_test.cpp)
   target_link_libraries(ds4_ep_test PRIVATE maya_warnings)
   add_test(NAME ds4_ep_test COMMAND ds4_ep_test)
+  # the per-architecture defaults tables (src/ds4/ds4_arch_defaults.cpp; PLAN-ds4-arch-tables.md, Brief 2 of
+  # ref/REPORT-ds4-qfn-ideas.md): the table contents per arch, the user-wins rule and the off-switches -
+  # QFN's engines/qfn/src/core/nv_defaults_test.cpp / arch_defaults_test.cpp's shape (host code only, no GPU,
+  # no CUDA - as the tests above)
+  add_executable(ds4_arch_defaults_test tests/ds4_arch_defaults_test.cpp src/ds4/ds4_arch_defaults.cpp)
+  target_link_libraries(ds4_arch_defaults_test PRIVATE maya_warnings)
+  add_test(NAME ds4_arch_defaults_test COMMAND ds4_arch_defaults_test)
   # saved conversations' disk reads off the serve thread, one helper for every engine (include/maya/program/restore.hpp;
   # no GPU: the reads are file reads and the reader is handed in)
   add_executable(restore_test tests/restore_test.cpp)
@@ -1059,7 +1079,8 @@ int main() {
   if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     add_executable(maya-ds4 src/ds4/ds4_main.cpp src/ds4/ds4_model.cu src/ds4/ds4_kernels.cu src/ds4/ds4_vision.cu
                               src/ds4/ds4_gguf.cu src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp
-                              src/ds4/ds4_lt.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_packinfo.cpp)
+                              src/ds4/ds4_lt.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_packinfo.cpp
+                              src/ds4/ds4_arch_defaults.cpp)
     set_target_properties(maya-ds4 PROPERTIES OUTPUT_NAME saguaro-ds4)   # the program's name (the target keeps its old one)
     target_include_directories(maya-ds4 PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
     # the commit and the release `maya-ds4 --version` and --verbose name, written at every build (cmake/build_id.cmake:
@@ -2244,6 +2265,11 @@ if(MAYA_BUILD_TESTS)
   add_executable(draft_cost_test src/spec/draft_cost_test.cpp)
   target_link_libraries(draft_cost_test PRIVATE maya_spec)
   add_test(NAME draft_cost_test COMMAND draft_cost_test)
+  # SAGUARO_DS4_SFX_SKIP's round decision (src/ds4/ds4_sfx_skip.hpp; Basalt #2403's port): which rounds skip the
+  # DSpark draft launch, the match floor, the window's own room, the policy's trust - host code only, no GPU
+  add_executable(ds4_sfx_skip_test tests/ds4_sfx_skip_test.cpp)
+  target_link_libraries(ds4_sfx_skip_test PRIVATE maya_spec)
+  add_test(NAME ds4_sfx_skip_test COMMAND ds4_sfx_skip_test)
   # the serve loop's conversation-cache retention policy (header-only, no library to link)
   add_executable(conv_cache_test src/program/conv_cache_test.cpp)
   target_include_directories(conv_cache_test PRIVATE include)
@@ -2803,6 +2829,7 @@ if(SAGUARO_QFN AND MAYA_ENABLE_CUDA)
                -DCMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER} -DCMAKE_CUDA_ARCHITECTURES=${_qfn_archs}
                -DSAGUARO_ENABLE_CUDA=ON ${_qfn_isa} ${_qfn_tests}
                -DSAGUARO_GGML_DIR=${SAGUARO_QFN_GGML_DIR} -DSAGUARO_MMQ_TAB=ON
+               -DSAGUARO_BUILD_STAMP=${SAGUARO_BUILD_STAMP}
                -DSAGUARO_MMQ_TAB_TYPES= "-DSAGUARO_MMQ_TAB_KQ_TYPES=q4_k$<SEMICOLON>q5_k$<SEMICOLON>q5_1$<SEMICOLON>q6_k$<SEMICOLON>q8_0"
                ${_qfn_extra}
     BUILD_COMMAND ${_qfn_build}
@@ -2836,7 +2863,8 @@ elseif(SAGUARO_QFN AND MAYA_ENABLE_HIP)
     CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release ${_qfn_make} -DCMAKE_HIP_COMPILER=${CMAKE_HIP_COMPILER}
                -DCMAKE_HIP_ARCHITECTURES=${_saguaro_qfn_hip_archs} -DCMAKE_PREFIX_PATH=${_saguaro_qfn_prefix}
                -DSAGUARO_ENABLE_HIP=ON -DSAGUARO_PREFILL_MMQ=ON -DSAGUARO_BUILD_TESTS=${MAYA_BUILD_TESTS}
-               -DSAGUARO_GGML_DIR=${SAGUARO_QFN_GGML_DIR} ${_qfn_hip_extra}
+               -DSAGUARO_GGML_DIR=${SAGUARO_QFN_GGML_DIR} -DSAGUARO_BUILD_STAMP=${SAGUARO_BUILD_STAMP}
+               ${_qfn_hip_extra}
     BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target strata
     INSTALL_COMMAND ""
     BUILD_ALWAYS ON)

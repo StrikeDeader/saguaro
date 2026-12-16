@@ -128,6 +128,37 @@ void unit_tests() {
         check(d.propose(3, out) == 0, "propose after propose_after");
         check(d.propose_after(nullptr, 0, 3, out) == d.propose(3, out), "propose_after with no drafts == propose");
     }
+    {   // Basalt #2403: the shortcut's token test is the window's own room - a window of 8 needs 7 proposals,
+        // which it can carry; a fixed LONG_ORDER test could never pass in a window of 8
+        check(SuffixDrafter::fill_tokens(8) == 7, "a window of 8 asks for 7 proposals");
+        check(SuffixDrafter::fill_tokens(9) == 8 && SuffixDrafter::fill_tokens(16) == SuffixDrafter::LONG_ORDER,
+              "a wider window asks for at most LONG_ORDER");
+        check(SuffixDrafter::fill_tokens(4) == 3 && SuffixDrafter::fill_tokens(2) == 1, "a narrow window asks for its own room");
+        std::vector<int32_t> doc;   // a 16-token stretch quoted once more: a 16-token match behind the tail
+        for (int i = 0; i < 32; ++i) doc.push_back(7000 + i);
+        for (int i = 0; i < 16; ++i) doc.push_back(7000 + i);
+        SuffixDrafter d;
+        d.append(doc.data(), doc.size());
+        int32_t out[16] = {};
+        const int k = d.propose(SuffixDrafter::fill_tokens(8), out);
+        check(d.last_match() == 16 && k == 7, "a window of 8 carries 7 proposals behind a 16-token match");
+        check(k < SuffixDrafter::LONG_ORDER, "the fixed LONG_ORDER test could not pass in a window of 8");
+        check(out[0] == 7016 && out[6] == 7022, "the proposals are the quoted stretch's continuation");
+    }
+    {   // Basalt #2403: the shortcut's own test - a long match, proposals that fill the window, a trusting policy,
+        // and no grammar
+        using S = SuffixDrafter;
+        check(S::replaces_launch(16, 7, 8, true, false), "a window of 8 with 7 proposals skips the launch");
+        check(S::replaces_launch(16, 8, 9, true, false), "a window of 9 with 8 proposals also skips: the old fixed test passed here");
+        check(!S::replaces_launch(16, 6, 8, true, false), "one proposal short of the window's fill does not skip");
+        check(!S::replaces_launch(16, 7, 16, true, false), "a wider window asks for LONG_ORDER proposals, not its own room");
+        check(S::replaces_launch(16, 8, 16, true, false), "a wider window with LONG_ORDER proposals skips");
+        check(!S::replaces_launch(15, 7, 8, true, false), "a match under twice LONG_ORDER does not skip");
+        check(!S::replaces_launch(16, 7, 8, false, false), "a policy that distrusts the lookup does not skip");
+        check(!S::replaces_launch(16, 7, 8, true, true), "a grammar request never skips: its prune needs the neural drafts");
+        check(!S::replaces_launch(16, 0, 1, true, false) && !S::replaces_launch(16, 0, 0, true, false),
+              "a window of one or none never skips: it carries no proposal");
+    }
     {   // randomized soundness (run under ASan/UBSan in CI-like builds): small vocabularies repeat a lot, tiny tables fill up,
         // propose_after is interleaved; every proposal must be a real earlier continuation of the matched suffix
         uint64_t rng = 0x243F6A8885A308D3ull;

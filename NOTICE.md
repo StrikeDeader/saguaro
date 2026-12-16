@@ -138,6 +138,15 @@ include/maya/spec/suffix_drafter.hpp (with src/spec/suffix_drafter_test.cpp's un
 (MIT License, Copyright (c) 2026 Jesús Gulfo - https://github.com/jesdga95/basalt, commits 97bf1f16, d7558e4e and
 f790236b).
 
+The drafter-launch skip (SAGUARO_SFX_SKIP, default off) ports Basalt PR #2403's shape - the window-room fill test
+(SuffixDrafter::fill_tokens), the shared replaces_launch() predicate with its grammar gate, and the policy learning
+from skipped rounds - from jesdga95/basalt (MIT License, Copyright (c) 2026 Jesús Gulfo, commits 269f5f2154,
+c762ada1d3 and 0f76aa5c8a): engines/qfn's include/strata/spec/suffix_drafter.hpp, include/strata/program/
+window_plan.hpp and src/program/generate.cpp's batch pump.  The same port for the DeepSeek-V4.1 engine
+(SAGUARO_DS4_SFX_SKIP, default off) carries the two predicates into include/maya/spec/suffix_drafter.hpp (QFN's
+grammar argument dropped - this tree has no grammar-carrying requests) and the round's skip into
+src/ds4/ds4_sfx_skip.hpp and src/ds4/ds4_main.cpp's round(), over DS4's own DraftPolicy::trust.
+
 PLE reader robustness (engines/qfn/src/ngram/ple_reader.cpp and its selftest): ported from Basalt
 (https://github.com/jesdga95/basalt, MIT License, Copyright (c) 2026 Jesús Gulfo), commit ce7c648a's PLE reader
 fixes - the row cache inserts with a single lookup, a row straddling two pages is planned as one slice per page so
@@ -416,3 +425,56 @@ without session files or running parallel requests, and the wait-then-503 for a 
 not ported: this tree has no strata-q4-lite - the Qwen4 engine (engines/qfn) already writes its own session files
 (SAVE / RESTORE, driven here by serve/qfn_engine.py's session_file) and refuses them with --batch, so the parallel
 half (/slots/N, /slots/auto into a named slot, BSAVE / BRESTORE) waits on that engine work.
+
+Pinned-arena prefault (engines/qfn): SAGUARO_ARENA_PREFAULT / SAGUARO_ARENA_PREFAULT_THREADS - a fresh expert
+arena of 8 GiB or more is populated by touching its pages from several threads before the serial lock (mlock /
+VirtualLock) walks it: include/strata/platform/memory.hpp's prefault_writable and src/platform/memory.cpp's
+implementation, wired into the arena's serial-lock paths in src/core/pinned.cu (the UMA working-set lock, the
+sliced and refused-registration fallbacks, the pin-by-need holes; register_now's `fresh` flag keeps the
+fill-then-register path - whose pages the readers already hold - out of it), pinned by platform_memory_test -
+ported in idea from ikawrakow/ik_llama.cpp PR #3096 (commit 3fb19c50e710; ik_llama.cpp is a llama.cpp fork -
+MIT License, Copyright (c) the ggml authors, https://github.com/ggml-org/llama.cpp): upstream measured a single
+MADV_POPULATE_WRITE-style populate serialising at ~40 GB/s whatever the thread count against ~120 GB/s for
+pages touched from several (387 GiB: 10.7 s -> 3.4 s).  No upstream code was copied - the helper, the switch
+and the wiring are this tree's, and the switch is opt-in (default off): this tree's default load path already
+faults the arena's pages in through the parallel load readers, so the switch is for the serial-lock paths.
+The same PR's second half - 8-thread interleaved 64 MiB O_DIRECT split reads of tensors >= 16 GiB - has no
+counterpart to port: this tree's expert loader reads no single range that large (the bulk loads run per layer,
+per expert and per NUMA node on several threads, and the 26.8 GiB PLE table is read row by row through
+platform::DirectFile's O_DIRECT pool), so neither half was taken (REPORT-faster-cold-load.md).
+
+POST /v1/cache/clear - serve/server.py's cache-clear endpoint (Service.clear_conversation_cache, behind
+SAGUARO_CACHE_CLEAR_API, default off) and serve/test_cache_clear.py - follows the idea of Basalt PR #2576
+(merged; jesdga95/basalt, MIT License, Copyright (c) 2026 Jesús Gulfo - https://github.com/jesdga95/basalt):
+an HTTP route that empties the conversation cache's tiers while the engine runs, an ops lever for the
+long-running serve instead of a restart.  No Basalt code is copied; the shape is re-implemented for this
+tree's own cache - the server's Conversations rows and client-session records (their LRU table and registry),
+with the engine's own tiers (the slots' K/V, the session folder) left to the engine's idle policy and folder
+cap, which no server wire command forces, and reported back (engine_held) rather than claimed.  Their endpoint
+empties the engine's RAM and disk tiers in one call; ours empties what this server owns and says what it does
+not, since this tree splits the cache across the server and the engine the way the Context panel already does.
+
+The sm_61 grouped expert kernel for Qwen4 (engines/qfn) - SAGUARO_SM61_EXPERT_GRP, on by default on sm_61 since
+1.3.10 (the sm_61 defaults table; =0 drops it): the issue #16 reporter's patch, ported as proposed.
+engines/qfn/src/kernels/cuda/sm61_expert_grp.cuh's sm61_grp_kernel stages 16 (gate/up) or 32 (down) rows of an
+expert into shared memory with 16-byte loads and dp4a's 16 weights of one scale group at a time against the staged
+q8_1 activations, for the Q4_K / Q5_K / Q6_K / Q8_0 gate/up and downs at Qwen4's 2048x512, the activation sums
+Q6_K's -32 offset and Q4_K / Q5_K's mins need computed once per token at staging (Q8_0 needs neither: one scale per
+32 weights, no activation sums).  The same terms as row_dot's in another summation order - not token-identical - so
+the switch is sm_61-gated and, since 1.3.10, on by default there (the sm_61 defaults table; =0 drops it), and the
+reporter's measured effect (2x P40, UD-Q6_K: +14..+27 % decode, +2..+5 % reads, a tie on 932 checkable questions)
+is theirs until our P40 re-measurement.  The port adds what the plan names and the proposal flagged as unchecked: the
+alignment check (down_off declines at launch - the current kernel takes the fall-through - and each group's base is
+checked in the kernel with a byte-at-a-time copy, the bases arriving in device-side plan arrays no caller keeps a
+host copy of; every placement this tree has rounds expert slots to 256 bytes, so that copy is insurance, never the
+fast path), the compute-capability gate, the Q4_K instantiation (the proposal's Q5_K branch without the fifth bit,
+so UD-Q4_K_XL's 24 Q4_K gate/up layers join its 17 Q5_K ones), and the start-up line naming the switch when it is
+read on.  The reporter's second patch version (issue #16, comment 2) adds a Q4_K - instruction for instruction this
+port's substitution-derived instance, its only differing line the weaker static_assert - and a Q8_0 kernel (34-byte
+blocks read with funnel shifts, one scale per 32 weights), ported with the 64-bit shift form instead of the
+CUDA-only __funnelshift_r (the HIP build compiles this source), the same alignment check and fallback; their v2
+measurement (2x P40: UD-Q4_K_XL decode +15..+24 %, Q8_0 +22..+46 %, reads flat, 1834 vs 1830 right of 1860 on the
+620-question set) is theirs until our re-measurement likewise.  The issue carries no handle and no license
+statement (its own note: the proposal was written by an LLM, Claude Opus 5.5); the parity test is
+sm61_expert_grp_parity, and REPORT-port-sm61-expert-grp.md and REPORT-port-sm61-expert-grp-v2.md record what was
+taken from whom and what was added.

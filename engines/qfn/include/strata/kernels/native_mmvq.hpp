@@ -126,13 +126,16 @@ bool native_q8_0_sm60_pack_quiet(const void* weights, int n_in, int n_out, const
 /// native_q8_0_sm60_pack makes. Either way native_q8_0_sm60_release must run before the caller frees the matrix.
 bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const char* what);
 void native_q8_0_sm60_release(const void* weights);
-/// SAGUARO_Q8_SM60=1, one copy (Qwen4 by default - q8_one_copy_rule.hpp; SAGUARO_Q8_ONE_COPY=0 keeps both, =1 any model): the dense loader uploads only the
-/// packed planes of an eligible Q8_0 matrix and registers them under their own pointer, which becomes the matrix's
-/// native_data. Every reader of such a key takes the planes: native_q8_0_mmvq (the Pascal kernel, or where it declines
-/// a shape the exact packed kernel, bitwise the GGUF-layout kernels it replaces), the prompt path's dequant_*
-/// (dequant_bf16.cu) and native_mmvq_il, which declines the key and runs native_mmvq instead (#15: the interleaved
-/// Q8_0 kernel walks 34-byte GGUF Q80Blocks and would read the planes' int8 bytes as fp16 block scales).
-/// false where a reader could still need the GGUF blocks (HIP, SAGUARO_B6_MMVQ_ROWS).
+/// SAGUARO_Q8_SM60=1 (CUDA) / SAGUARO_Q8_ONE_COPY=1 (HIP, gfx12), one copy (Qwen4 by default on CUDA -
+/// q8_one_copy_rule.hpp; =0 keeps both, =1 any model): the dense loader uploads only the packed planes of an eligible
+/// Q8_0 matrix and registers them under their own pointer, which becomes the matrix's native_data. Every reader of
+/// such a key takes the planes: native_q8_0_mmvq (the Pascal kernel, or where it declines a shape the exact packed
+/// kernel, bitwise the GGUF-layout kernels it replaces), the prompt path's dequant_* (dequant_bf16.cu) and
+/// native_mmvq_il, which declines the key and runs native_mmvq instead (#15: the interleaved Q8_0 kernel walks
+/// 34-byte GGUF Q80Blocks and would read the planes' int8 bytes as fp16 block scales). CUDA: false where a reader
+/// could still need the GGUF blocks (SAGUARO_B6_MMVQ_ROWS). HIP (gfx12): opt-in - SAGUARO_Q8_ONE_COPY=1 and the
+/// packed kernel (SAGUARO_Q8_PACKED) on; the prompt path's quantized MMQ (SAGUARO_DENSE_MMQ) has no planes reader,
+/// so native_dense.cpp keeps a matrix two-copy while that switch is on (q8_one_copy_rule.hpp's q8_one_copy_matrix_ok).
 bool native_q8_0_one_copy();
 void native_q8_0_planes_register(const void* planes, int n_in, int n_out);
 struct Q8Planes { const int8_t* qs; const void* d; int n_in, n_out; };   // d: n_out x n_in / 32 fp16

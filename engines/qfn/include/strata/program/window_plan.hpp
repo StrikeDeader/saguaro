@@ -27,6 +27,8 @@ struct Limits {
     int mtp_active_max = 0;     ///< with more conversations than this no slot drafts
     int copy_drafts = 0;        ///< drafts of a window that copies earlier text (--suffix-draft); 0: never
     int copy_active_max = 0;    ///< with more conversations than this no slot copies
+    int sfx_skip = 0;           ///< Basalt #2403's port (SAGUARO_SFX_SKIP): a slot whose drafter launch the lookup
+                                ///< skipped carries a lookup-only window (no neural drafts); 0: never
 };
 
 /// Whether the slots draft while `active` conversations decode.
@@ -112,12 +114,17 @@ inline Plan plan(const Limits& lim, int active, const Slot* members, int count, 
         }
         // a window of k drafts emits up to k + 1 tokens and its last row needs p + k + 2 <= max_context
         const int64_t room = std::clamp<int64_t>(std::min(s.left - 1, lim.max_context - s.p - 2), 0, kMaxRows);
-        if (!on || s.n_draft <= 0) continue;
-        int w = active == 1 ? std::min(s.n_sure, lim.mtp_alone) : std::min(s.n_draft, lim.mtp_shared);
+        // Basalt #2403's port (SAGUARO_SFX_SKIP): a slot whose drafter launch the lookup skipped has no neural
+        // drafts, but its text still proposes - the lookup carries the window (the policy decides, with no MTP
+        // window to weigh it against).  The switch off, a slot without drafts takes no rows past its token's.
+        const bool lookup_alone = s.n_draft <= 0 && lim.sfx_skip > 0 && s.text != nullptr && active <= lim.copy_active_max;
+        if (!on || (s.n_draft <= 0 && !lookup_alone)) continue;
+        int w = s.n_draft > 0 ? (active == 1 ? std::min(s.n_sure, lim.mtp_alone) : std::min(s.n_draft, lim.mtp_shared)) : 0;
         if (s.text != nullptr && active <= lim.copy_active_max) {
             const int k = s.text->propose(std::min(lim.copy_drafts, max_rows - 1), copied[t]);
             P.match[t] = s.text->last_match();
-            if (k > 0 && copied[t][0] == s.draft[0]) {   // only where the MTP's own first guess agrees
+            // the MTP's own first guess has to agree - unless there are no drafts to disagree with (a skipped launch)
+            if (k > 0 && (s.n_draft <= 0 || copied[t][0] == s.draft[0])) {
                 const spec::DraftPolicy::Pick pick = policy.choose(1 + w, k, P.match[t]);
                 if (pick.lookup) { P.copy[t] = true; w = pick.t - 1; }
             }

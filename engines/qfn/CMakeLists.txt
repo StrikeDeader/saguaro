@@ -31,6 +31,16 @@ if(SAGUARO_ENABLE_SYCL)
   return()
 endif()
 add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")
+# The engine build stamp (PLAN-build-stamp-1310 item 1): the top project's saguaro.py hashes engines/qfn's tree
+# (tools/build_stamp.py) and hands the digest here (also through the ExternalProject's CMAKE_ARGS); compiled into
+# saguaro-qfn and printed on its first load line.  Empty (a hand cmake of this tree alone): "unknown".
+set(SAGUARO_BUILD_STAMP "" CACHE STRING "the engine build stamp saguaro.py computed at build time (empty: unknown)")
+if(SAGUARO_BUILD_STAMP STREQUAL "")
+  set(_strata_build_stamp "unknown")
+else()
+  set(_strata_build_stamp "${SAGUARO_BUILD_STAMP}")
+endif()
+add_compile_definitions(SAGUARO_BUILD_STAMP="${_strata_build_stamp}")
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line
 if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
@@ -265,6 +275,12 @@ if(SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(kv_host_growth_test src/core/kv_host_growth_test.cpp)
   target_include_directories(kv_host_growth_test PRIVATE include)
   add_test(NAME kv_host_growth_test COMMAND kv_host_growth_test)
+  # paul-kv-180k (CTX-3): the configured context's whole-context K/V guaranteed at load - the room a
+  # box can pin the sessions' copies in, the verdict on --max-context, the context the room holds
+  # (header-only, CPU; the kv_host_growth_test pattern)
+  add_executable(kv_ctx_guarantee_test src/core/kv_ctx_guarantee_test.cpp)
+  target_include_directories(kv_ctx_guarantee_test PRIVATE include)
+  add_test(NAME kv_ctx_guarantee_test COMMAND kv_ctx_guarantee_test)
   # docs/design/kv-vram-elastic.md: the elastic resident window's grow/shrink bookkeeping - start/step/floor/
   # ceiling, the whole-step grow target, the chunk counts, the over-carve, the giveway band's asks, the tail
   # shrink target and the coldness order (header-only, CPU; the slot_sizing_test / kv_host_growth_test pattern)
@@ -449,6 +465,12 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(splitk_test src/kernels/splitk_test.cpp)
   target_include_directories(splitk_test PRIVATE include)
   add_test(NAME splitk_test COMMAND splitk_test)
+  # the window router's gate (Strata #3476's STRATA_ROUTE_WIN as SAGUARO_ROUTE_WIN): the switch's answer per
+  # build and env value, the batched path's predicate (header-only, CPU; the window's bitwise routing against
+  # the per-token calls is route_window_parity's, on a card)
+  add_executable(route_window_test tests/core/route_window_test.cpp)
+  target_include_directories(route_window_test PRIVATE include)
+  add_test(NAME route_window_test COMMAND route_window_test)
   # BasinKV (ported from PolyStrata, src/basinkv/): the host-side config, window partitioning, footprint
   # estimate and WHT sign generation (CPU; the pool's GPU tests - basinkv_test below - are the card's)
   add_executable(basinkv_host_test src/basinkv/basinkv_host_test.cpp src/basinkv/basinkv.cpp)
@@ -1305,6 +1327,16 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   target_include_directories(dp4a_tile_parity PRIVATE include)
   target_compile_options(dp4a_tile_parity PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
   add_test(NAME dp4a_tile_parity COMMAND dp4a_tile_parity)
+  # the INT8 tensor-core decode experts' arithmetic (include/strata/kernels/sm75_mma.hpp): header-only CPU check -
+  # the value/byte orders against dequant.hpp, the m8n8k16 fragment words against them, the integer bounds the
+  # float steps' (float) conversions need, and the row sum against the canonical lane-strided + warp_sum walk and
+  # a double reference within bounds (the float scale step regroups - not bitwise; SAGUARO_SM75_EXPERT_MMA's
+  # step 3).  -ffp-contract=off as dp4a_tile_parity's (the fmaf chain is explicit; a stray mul+add must not
+  # contract into a different one).
+  add_executable(sm75_mma_test src/kernels/sm75_mma_test.cpp)
+  target_include_directories(sm75_mma_test PRIVATE include)
+  target_compile_options(sm75_mma_test PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
+  add_test(NAME sm75_mma_test COMMAND sm75_mma_test)
   add_executable(dp4a_tile_bench EXCLUDE_FROM_ALL src/kernels/dp4a_tile_bench.cpp)
   target_include_directories(dp4a_tile_bench PRIVATE include)
 
@@ -1423,6 +1455,10 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   set_tests_properties(iq_multi_parity_kq_swiglu PROPERTIES ENVIRONMENT "SAGUARO_KQ_SPLIT=1;SAGUARO_GU_SWIGLU=1")
   add_test(NAME iq_multi_parity_kq_nosub16 COMMAND iq_multi_parity)
   set_tests_properties(iq_multi_parity_kq_nosub16 PROPERTIES ENVIRONMENT "SAGUARO_KQ_SPLIT=1;SAGUARO_NO_SUB16_GU=1")
+  # SAGUARO_SM75_EXPERT_MMA's gate and tolerance check (Qwen4's geometry, the switch set in-process; GPU, an sm_75+
+  # card - it skips itself on older ones).  No ENVIRONMENT: the harness reads SAGUARO_SM75_EXPERT_MMA_MIN like the
+  # kernel does, and the switch itself it toggles through native_expert_set_sm75_mma
+  add_test(NAME iq_multi_parity_sm75_mma COMMAND iq_multi_parity --sm75-mma)
   # the prompt path's DeltaNet recurrence: gdn_rec_kh_kernel against gdn_rec_cols_pipe_kernel, bitwise (GPU,
   # synthetic, no model; --bench adds timings).  NVIDIA only: cp.async and the CUDA occupancy API (not on gfx906)
   if(SAGUARO_ENABLE_CUDA AND NOT SAGUARO_HIP_GFX906)
@@ -1483,6 +1519,24 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   target_link_libraries(mmvf_rows_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME mmvf_rows_parity COMMAND mmvf_rows_parity)
   set_tests_properties(mmvf_rows_parity PROPERTIES ENVIRONMENT "SAGUARO_MMVF_ROWS=1" TIMEOUT 120)
+  # SAGUARO_SM61_EXPERT_GRP's grouped dp4a expert kernel (issue #16's port): Qwen4's 2048x512 shape, the Q4_K/Q5_K/
+  # Q6_K/Q8_0 gate/up and downs against the kernels they replace - the off arm dumps the reference, the on arm compares
+  # (the switch is read once per process, so the arms are one binary and two ctest entries, each setting it); the bound
+  # is the house activation-rounding one (relative L1 3e-2, native_expert_parity's - the fused call requantizes the
+  # SwiGLU output to q8_1 between the two products, so a last-bit gate/up difference can flip a code), the declined
+  # shape and uncovered type bitwise, and an unaligned expert base takes the kernel's byte-copy path to the same bits
+  # (GPU, synthetic, no model; skips 77 off compute capability 6.1 / 7.5 - 7.5 (the T4) runs only with
+  # SAGUARO_SM61_EXPERT_GRP_SM75=1, which the check arm's ENVIRONMENT and the binary itself set, and a P40's
+  # precedence is unchanged by the switch)
+  add_executable(sm61_expert_grp_parity src/kernels/sm61_expert_grp_parity.cpp)
+  target_include_directories(sm61_expert_grp_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(sm61_expert_grp_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME sm61_expert_grp_parity_ref COMMAND sm61_expert_grp_parity ${CMAKE_CURRENT_BINARY_DIR}/sm61_grp_ref.bin dump)
+  set_tests_properties(sm61_expert_grp_parity_ref PROPERTIES FIXTURES_SETUP sm61_grp_ref SKIP_RETURN_CODE 77 TIMEOUT 300
+                       ENVIRONMENT "SAGUARO_SM61_EXPERT_GRP=0")
+  add_test(NAME sm61_expert_grp_parity COMMAND sm61_expert_grp_parity ${CMAKE_CURRENT_BINARY_DIR}/sm61_grp_ref.bin check)
+  set_tests_properties(sm61_expert_grp_parity PROPERTIES FIXTURES_REQUIRED sm61_grp_ref SKIP_RETURN_CODE 77 TIMEOUT 300
+                       ENVIRONMENT "SAGUARO_SM61_EXPERT_GRP=1;SAGUARO_SM61_EXPERT_GRP_SM75=1")
   if(SAGUARO_HIP_GFX906)
     add_test(NAME native_grouped_fused_parity COMMAND native_grouped_parity)
     set_tests_properties(native_grouped_fused_parity PROPERTIES
@@ -1864,6 +1918,9 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(arch_defaults_test src/core/arch_defaults_test.cpp src/core/arch_defaults.cpp)
   target_include_directories(arch_defaults_test PRIVATE include)
   add_test(NAME arch_defaults_test COMMAND arch_defaults_test)
+  add_executable(grid_pad_test tests/core/grid_pad_test.cpp)
+  target_include_directories(grid_pad_test PRIVATE include)
+  add_test(NAME grid_pad_test COMMAND grid_pad_test)
   add_executable(uma_cache_test src/core/uma_cache_test.cpp)
   target_include_directories(uma_cache_test PRIVATE include)
   add_test(NAME uma_cache_test COMMAND uma_cache_test)
@@ -1919,6 +1976,10 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(message_boundary_test src/program/message_boundary_test.cpp)
   target_include_directories(message_boundary_test PRIVATE include)
   add_test(NAME message_boundary_test COMMAND message_boundary_test)
+  # Strata #9729: the system-prompt root is the end of the run of leading same-role turns (header-only, CPU)
+  add_executable(root_boundary_test src/program/root_boundary_test.cpp)
+  target_include_directories(root_boundary_test PRIVATE include)
+  add_test(NAME root_boundary_test COMMAND root_boundary_test)
   add_executable(slot_grid_test src/program/slot_grid_test.cpp)
   target_include_directories(slot_grid_test PRIVATE include)
   add_test(NAME slot_grid_test COMMAND slot_grid_test)
@@ -1993,6 +2054,11 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(q8il_one_copy_select_test src/kernels/q8il_one_copy_select_test.cpp)
   target_include_directories(q8il_one_copy_select_test PRIVATE include)
   add_test(NAME q8il_one_copy_select_test COMMAND q8il_one_copy_select_test)
+  # the arch kernel map (arch-nv-gating step 4): the IL tables and lookup native_mmvq.cu launches with, printed and
+  # pinned per architecture without a card (mmvq_il_table.hpp + nv_defaults.cpp; header-only, CPU)
+  add_executable(arch_kernel_map_test src/kernels/arch_kernel_map_test.cpp src/core/nv_defaults.cpp)
+  target_include_directories(arch_kernel_map_test PRIVATE include)
+  add_test(NAME arch_kernel_map_test COMMAND arch_kernel_map_test)
   # the batch window's row layout (a slot's group of proposed rows, the layer split's hand-off capacity; header-only, CPU)
   add_executable(batch_rows_test tests/core/batch_rows_test.cpp)
   target_include_directories(batch_rows_test PRIVATE include)
@@ -2067,6 +2133,11 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(idle_reclaim_test src/program/idle_reclaim_test.cpp)
   target_include_directories(idle_reclaim_test PRIVATE include)
   add_test(NAME idle_reclaim_test COMMAND idle_reclaim_test)
+  # q1-rc3-fixes: which idle conversation's VRAM gives way before a VRAM refusal, the admission's own slot
+  # included (one owner per conversation's K/V; header-only, CPU)
+  add_executable(vram_park_pick_test src/program/vram_park_pick_test.cpp)
+  target_include_directories(vram_park_pick_test PRIVATE include)
+  add_test(NAME vram_park_pick_test COMMAND vram_park_pick_test)
   # PLAN-no-hard-stalls step 2: the batch stall detector's policy - the bar's parsing and the one-line-per-stall
   # decision (header-only, CPU)
   add_executable(stall_watch_test src/program/stall_watch_test.cpp)
@@ -3068,3 +3139,13 @@ if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     set_source_files_properties("${_f}" PROPERTIES COMPILE_OPTIONS "${_o}")
   endforeach()
 endif()
+
+# The per-model copies (<name>_qwen4.cu = #define SAGUARO_KGEO_QWEN4 1 + #include "<name>.cu") rebuild when their base file
+# changes: the depfile did not carry the included .cu, so an update linked a stale copy (undefined geo_qwen4:: symbols).
+file(GLOB_RECURSE _saguaro_kgeo_copies CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*_qwen4.cu")
+foreach(_c IN LISTS _saguaro_kgeo_copies)
+  string(REGEX REPLACE "_qwen4\\.cu$" ".cu" _b "${_c}")
+  if(EXISTS "${_b}")
+    set_source_files_properties("${_c}" PROPERTIES OBJECT_DEPENDS "${_b}")
+  endif()
+endforeach()

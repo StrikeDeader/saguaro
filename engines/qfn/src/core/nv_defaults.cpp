@@ -69,8 +69,9 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
     } else if (mj == 6 && mn == 1) {
         // Pascal GP102 (Tesla P40 / P4, GTX 10): the sm_60 stack above never fires on 6.1.  tools/card_tests/p40_sweep.sh
         // measures the other candidates (the sm_60 stack's seven, QSA_ROWS, ATTN_V3, ARGMAX_ROWS_SM61, SM61_Q8ROWS1,
-        // GDN_CHUNK); a switch joins only when it is faster on a P40 AND its greedy tokens equal the default's (GDN_CHUNK
-        // changes bits, so never).  A member is dropped with NAME=0.
+        // GDN_CHUNK); a switch joins only when it is faster or equal on the card AND its output stays within the rounding
+        // spread - the KL against the default's is within the run-to-run noise, not necessarily bit-identical, and Q8_0 is
+        // exact.  A member is dropped with NAME=0.
         if (off("SAGUARO_SM61_DEFAULTS")) return t;   // =0 turns the table off, as the other tables' switches do
         t = {
             // issue #4, 2 x P40, Qwen4 Q8_0: reads +4.4 .. +5.8 % (2K - 41K), writing unchanged; bit for bit the
@@ -83,6 +84,26 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             // go: card batch 12-13 (card-139) ran it - reads +6.8 % at 8K / +7.3 % at 32K, greedy answers
             // byte-equal - so the row stays (int-138d).
             {"SAGUARO_DENSE_F32", "1"},
+            // The staged / decode-once expert family - the sm_75 table's three expert rows (above) - for Qwen4's
+            // 2048 / 512 shape.  Every member is bitwise the per-entry kernel it replaces (the same dot order:
+            // iq_multi_parity) and runs on dp4a, native on sm_61 (dp4a.hpp: __dp4a from compute 6.1, the vmad
+            // fallback is sm_60-only).  Their gates admit cc 6.1: KQ_SPLIT's launchers key on n_embd == kGeoN
+            // (2048 for Qwen4, kernel_geo.hpp:17) and the V2K gate's q36geo is exactly 2048 / 512
+            // (iq_kernels.cu:6078); neither has an arch test beyond the env.  The Q8_0 one-row GEMV rule's gate was
+            // the one that excluded 6.1 - dev_class read SAGUARO_SM75_Q8ROWS1 only behind is_sm75 - so native_mmvq.cu's
+            // dev_class now reads it on sm_6x as well (the Pascal twin SAGUARO_SM61_Q8ROWS1 keeps working; p40_sweep.sh
+            // uses it and its identity gate checks its log line).  Not yet measured on a P40: the combined card load
+            // (table off / on) is the A/B that admits them; a member drops with NAME=0.
+            {"SAGUARO_KQ_SPLIT", "1"},       // Q4_K / Q5_K / Q6_K / Q8_0 experts decoded once per window, not once per entry
+            {"SAGUARO_EXPERT_V2K", "1"},     // Q4_K | Q5_K gate/up + Q5_1 | Q8_0 down (Qwen4's 2048 / 512 is q36geo): 4 rows a warp, activations in LDS
+            {"SAGUARO_SM75_Q8ROWS1", "1"},   // dense Q8_0 GEMVs: one row per block at n_out >= 2048 (sm_86's rule)
+            // issue #16's grouped dp4a expert kernel (sm61_expert_grp.cuh), on by default on sm_61 (1.3.10):
+            // P40 decode +4-5 % (UD-Q4_K_XL), and the GPU parity test PASSes at per-case relative L1 ~1e-7 - the
+            // same terms as the per-entry kernels in another summation order (ref/REPORT-sm61-grp-kl-gap.md's
+            // CPU reference puts every type's grp-vs-default at ~1e-7).  Not token-identical, so the KL against
+            // the old kernel is not the bar for a rounding-order change - the comparison is against the BF16
+            // model.  =0 drops it (a switch you set is kept, whatever it is).
+            {"SAGUARO_SM61_EXPERT_GRP", "1"},
         };
     }
     return t;

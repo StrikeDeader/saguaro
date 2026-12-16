@@ -1378,8 +1378,8 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (ldy <= 0) ldy = N;
     if (ldx <= K) ldx = 0;
 #ifdef SAGUARO_USE_HIP
-    // #313 (opt-in SAGUARO_WMMA_GEMM=1; SAGUARO_WMMA_BF16=0 excludes bf16): RDNA3 / RDNA3.5 WMMA dense GEMM, before
-    // hipBLASLt; it returns false for shapes it does not take (and off gfx11) and this falls through
+    // #313 (opt-in SAGUARO_WMMA_GEMM=1; SAGUARO_WMMA_BF16=0 excludes bf16): RDNA3 / RDNA3.5 / RDNA4 WMMA dense GEMM,
+    // before hipBLASLt; it returns false for shapes it does not take (and off the gfx11 / gfx12 cards) and this falls through
     static const bool wmma_on = [] { const char* v = std::getenv("SAGUARO_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
     static const bool bf16_on = [] { const char* v = std::getenv("SAGUARO_WMMA_BF16"); return !v || (v[0] != 0 && v[0] != '0'); }();
     if (wmma_on && bf16_on && ldx == 0 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
@@ -1519,7 +1519,7 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
 #ifdef SAGUARO_USE_HIP
-    // #313 (opt-in SAGUARO_WMMA_GEMM=1): RDNA3 / RDNA3.5 WMMA dense GEMM, before hipBLASLt (falls through when false)
+    // #313 (opt-in SAGUARO_WMMA_GEMM=1): RDNA3 / RDNA3.5 / RDNA4 WMMA dense GEMM, before hipBLASLt (falls through when false)
     static const bool wmma_on = [] { const char* v = std::getenv("SAGUARO_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
     static const bool pf_on = [] { const char* v = std::getenv("SAGUARO_PF_GEMM"); return v && v[0] == '1'; }();
     static const int64_t pf_min_t = [] { const char* v = std::getenv("SAGUARO_PF_SWITCH_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();

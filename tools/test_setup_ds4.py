@@ -6,6 +6,7 @@ No GPU, no network.
     python -m unittest tools.test_setup_ds4 -v
 """
 from pathlib import Path
+import argparse
 import hashlib
 import http.server
 import json
@@ -236,9 +237,13 @@ GPUS3 = [{"index": i, "name": "RTX 5060 Ti", "vram_gb": 15.9} for i in range(3)]
 
 
 def fake_pc(root: Path) -> list:
-    """The patches of a PC with GPUS3 and a calibration store of its own (root / calibration.json)."""
+    """The patches of a PC with GPUS3 and a calibration store of its own (root / calibration.json).  The CPU's facts
+    and the RAM are pinned too (one socket, cores unread, 183 GB): the setup's hardware classes (PLAN-ds4-stock-
+    config-parity) read them, and the tests' configs stay the same on any host."""
     return [patch.object(maya.S, "gpus", return_value=GPUS3), patch.object(maya.S, "cpu_info", return_value=("Xeon",)),
-            patch.object(maya.S, "ram_gb", return_value=183.0), patch.object(maya, "CAL_STORE", root / "cal.json")]
+            patch.object(maya.S, "ram_gb", return_value=183.0), patch.object(maya, "CAL_STORE", root / "cal.json"),
+            patch.object(maya, "qfn_cpu_info", return_value={"sockets": 0, "cores": 0}),
+            patch.object(maya, "mem_gb", return_value=(183.0, 150.0))]
 
 
 class Config(unittest.TestCase):
@@ -451,6 +456,32 @@ class Config(unittest.TestCase):
         p, c = self.write(args())                                     # (NVIDIA: as before)
         self.assertNotIn("--ssd-cache", c["args"])
 
+    def test_dspark_none_when_the_pack_has_a_drafter(self):
+        """write_config_ds4's drafting line (the speed calibration's first half, saguaro.py:9448): a pack whose
+        tensors.txt carries the drafter's 't mtp.' lines - the 1214 dflash drafter's pack is one (pack_gguf.py's
+        drafter path writes the mtp.* tensors that way, tools/ds4/pack_gguf.py:645-654) - gets --dspark none:
+        the stock config runs --dspark none until the speed calibration finds that drafting pays here.  A pack
+        with no drafter gets no --dspark at all (the engine's own default).  The 1214 identity (model=
+        DS4_1214) rides the same line: the config's model_name / installer.quant are 1214's."""
+        pc = {"gpus": [{"index": i} for i in range(3)]}
+        pack = self.root / "maya-ds4"
+        pack.mkdir()
+        (pack / "tensors.txt").write_text("file 0 m-00001-of-00006.gguf\nt mtp.0.attn.wq_a.weight BF16 0 0 2 1\n")
+        p = maya.write_config_ds4(args(), pc, {"lib_dirs": []}, pack, 131072, Path("/models"), Path("/m/DS"),
+                                  model=maya.DS4_1214)
+        c = json.loads(p.read_text())
+        a = c["args"]
+        self.assertEqual(a.count("--dspark"), 1)
+        self.assertEqual(a[a.index("--dspark") + 1], "none")
+        self.assertEqual(c["model_name"], maya.DS4_1214_MODEL_NAME)
+        self.assertEqual(c["installer"]["quant"], maya.DS4_1214)
+        plain = self.root / "maya-ds4-nod"
+        plain.mkdir()
+        (plain / "tensors.txt").write_text("file 0 m-00001-of-00006.gguf\nt layers.0.attn.wq_a.weight BF16 0 0 2 1\n")
+        p.unlink()                                                # (no config before: the second start's own)
+        p = maya.write_config_ds4(args(), pc, {"lib_dirs": []}, plain, 131072, Path("/models"), Path("/m/DS"))
+        self.assertNotIn("--dspark", json.loads(p.read_text())["args"])
+
 
 class ExpertParallel(unittest.TestCase):
     """SAGUARO_DS4_EP - the setup writes it (and SAGUARO_DS4_EP_PAIRS for the cards it chooses) where the engine's
@@ -581,6 +612,174 @@ class ExpertParallel(unittest.TestCase):
         c = self.write(n_gpus=2, quant="ernie-s", ernie=True)
         self.assertEqual((self.ep(c), c["env"]["SAGUARO_DS4_EP_PAIRS"]), ("1", "0:1"))
         self.assertIsNone(self.ep(self.write(n_gpus=1, quant="ernie-s", ernie=True)))
+
+
+class LiveBoxParity(unittest.TestCase):
+    """PLAN-ds4-stock-config-parity: a stock --setup on the live 4x Tesla T4 + 2-socket host's profile writes the
+    live config's tuning by hardware class (ref/live-1017-mangonel.json against ref/stock-1214-mangonel.json - both
+    untracked, the figures pinned here), and boxes of other hardware get neither the T4's, the host's nor the
+    split's class.  The profile: 4x Tesla T4 (15 GB, compute capability 7.5), a two-socket 16-core Linux host,
+    256 GB of RAM, UD-IQ2_XXS (the live quant's family; its manifest's 166 GB).  No GPU, no engine."""
+
+    T4 = {"name": "Tesla T4", "vram_gb": 15.0, "arch": "75"}
+    CPU2 = {"sockets": 2, "cores": 16}
+
+    # ref/live-1017-mangonel.json's env: every SAGUARO_DS4_* key of it (its SLOT_DIR is an install's own folder and
+    # its CUDA_DEVICE_ORDER the server's child_env writes - neither is a setting a class carries).
+    LIVE = {"SAGUARO_DS4_SETTLE_MS": "0", "SAGUARO_DS4_SLOT_KEEP": "1", "SAGUARO_DS4_SLOT_GB": "64",
+            "SAGUARO_DS4_RING_MB": "400", "SAGUARO_DS4_COPY_INTERLEAVE": "1", "SAGUARO_DS4_ATTN_GH": "2",
+            "SAGUARO_DS4_ROUTE_FUSE": "2", "SAGUARO_DS4_HC_FUSE": "2", "SAGUARO_DS4_HEAD_COLS": "16",
+            "SAGUARO_DS4_DECODE_TRIM": "7", "SAGUARO_DS4_HC_MIX_SPLIT": "2", "SAGUARO_DS4_ROUTER_BF16": "1",
+            "SAGUARO_DS4_FLOW_DIRECT": "1", "SAGUARO_DS4_YOCO_FLOW": "1", "SAGUARO_DS4_COMBINE_ROWS": "1",
+            "SAGUARO_DS4_ATTN_V7_T4": "1", "SAGUARO_DS4_COPY_DIRECT": "1", "SAGUARO_DS4_COPY_THP": "0",
+            "SAGUARO_DS4_DRAFT_VRAM": "32", "SAGUARO_DS4_DRAFT_COST": "1", "SAGUARO_DS4_RESTORE_POINTS": "16",
+            "SAGUARO_DS4_REWIND": "1", "SAGUARO_DS4_BORROW": "1", "SAGUARO_DS4_FAT_LENT": "1",
+            "SAGUARO_DS4_READ_HELP": "0:2,1:3", "SAGUARO_DS4_READ_HELP_SHARE": "0.5", "SAGUARO_DS4_LEND_SHADOW": "1",
+            "SAGUARO_DS4_PIN_OVERLAP": "1", "SAGUARO_DS4_PIN_THREADS": "16", "SAGUARO_DS4_INDEX_TC_SM75": "1",
+            "SAGUARO_DS4_ROUTER_T": "16", "SAGUARO_DS4_ROUTER_RW": "2", "SAGUARO_DS4_ELASTIC_CONV": "1",
+            "SAGUARO_DS4_PICK_MAX": "128", "SAGUARO_DS4_READER": "1", "SAGUARO_DS4_PREFETCH": "1",
+            "SAGUARO_DS4_NUMA_STAGE": "1", "SAGUARO_DS4_EP": "1"}
+
+    # The live config's keys a stock setup does NOT write, and why (REPORT-ds4-stock-config-parity.md's table has
+    # each): the engine's own default already (SETTLE_MS 0, SLOT_KEEP, ELASTIC_CONV's auto - the live 1 forces what
+    # the auto turns on there), the drafter's (DRAFT_VRAM / DRAFT_COST: the stock config runs --dspark none until
+    # the calibration finds drafting pays), the box's own caps and behaviour answers (SLOT_GB, RESTORE_POINTS,
+    # REWIND - exact but unmeasured, the manager's), the answer-changing general ones the live box waived for
+    # itself alone (PREFETCH, PICK_MAX) and READER - the engine's default since this plan's step 3, so a config
+    # need not carry it.
+    NOT_WRITTEN = ("SAGUARO_DS4_SETTLE_MS", "SAGUARO_DS4_SLOT_KEEP", "SAGUARO_DS4_SLOT_GB",
+                   "SAGUARO_DS4_ELASTIC_CONV", "SAGUARO_DS4_DRAFT_VRAM", "SAGUARO_DS4_DRAFT_COST",
+                   "SAGUARO_DS4_RESTORE_POINTS", "SAGUARO_DS4_REWIND", "SAGUARO_DS4_PICK_MAX",
+                   "SAGUARO_DS4_READER", "SAGUARO_DS4_PREFETCH")
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.patches = [patch.object(maya, "ROOT", self.root), patch.object(maya, "say", lambda *a: None),
+                        patch.object(maya, "ok", lambda *a: None), patch.object(maya, "step", lambda *a: None),
+                        patch.object(maya, "warn", lambda *a: None),
+                        patch.object(maya, "mem_gb", return_value=(256.0, 220.0))]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+
+    def write(self, n_gpus=4, quant="gguf-iq2_xxs", cpu=None, backend="cuda", old=None, a=None, card=None):
+        for name in ("maya-ds4.json", "saguaro-ds4.json"):
+            (self.root / name).unlink(missing_ok=True)   # (each call a fresh setup unless it names the config before)
+        if old is not None:
+            (self.root / "maya-ds4.json").write_text(json.dumps(old))
+        g = dict(card or self.T4)
+        pc = {"backend": backend, "gpus": [{**g, "index": i} for i in range(n_gpus)]}
+        with patch.object(maya, "qfn_cpu_info", return_value=dict(cpu or self.CPU2)):
+            p = maya.write_config_ds4(a or args(), pc, {}, Path("/m/G/maya-ds4"), 131072,
+                                      Path("/models"), Path("/m/G"), quant)
+        return json.loads(p.read_text())
+
+    def test_the_live_box_gets_the_live_tuning(self):
+        """The plan's profile: the config a stock setup writes on the live box's hardware carries every one of the
+        live config's tuning keys at its live value - and exactly those (the classes' 26, EP and its pairs, the
+        slot folder): nothing the engine defaults, the drafter or the box's own answers sneaks in."""
+        c = self.write()
+        env = c["env"]
+        written = {k: v for k, v in self.LIVE.items() if k not in self.NOT_WRITTEN and k != "SAGUARO_DS4_EP"}
+        self.assertEqual(len(written), 26)                        # (12 the T4's, 7 the host's, 7 the split's)
+        self.assertEqual(env, {**written,
+                               "SAGUARO_DS4_EP": "1", "SAGUARO_DS4_EP_PAIRS": "0:1,2:3",
+                               "SAGUARO_DS4_SLOT_DIR": env["SAGUARO_DS4_SLOT_DIR"]})
+        for k in self.NOT_WRITTEN:
+            self.assertNotIn(k, env, k)
+        self.assertNotIn("CUDA_DEVICE_ORDER", env)                # (the server's child_env writes it)
+        a = c["args"]
+        self.assertEqual(a[a.index("--parallel") + 1], "4")       # (the live box's own: the 4 cards' conversations)
+        self.assertNotIn("--prefill-chunk", a)                    # (the engine's own RAM/VRAM rule: 8192 on this class)
+
+    def test_a_single_t4_gets_the_cards_class_alone(self):
+        """One T4: the per-card kernels (and the ring) are the card's own; the helper, the borrow and the flow's
+        trio are several cards'; and one card answers one at a time (--parallel unwritten)."""
+        c = self.write(n_gpus=1)
+        env = c["env"]
+        self.assertEqual(env.get("SAGUARO_DS4_INDEX_TC_SM75"), "1")
+        self.assertEqual(env.get("SAGUARO_DS4_RING_MB"), "400")
+        self.assertEqual(env.get("SAGUARO_DS4_NUMA_STAGE"), "1")   # (the host's class is the host's)
+        for k in ("SAGUARO_DS4_READ_HELP", "SAGUARO_DS4_BORROW", "SAGUARO_DS4_FLOW_DIRECT"):
+            self.assertNotIn(k, env, k)
+        self.assertNotIn("--parallel", c["args"])
+
+    def test_other_cards_get_no_t4_class(self):
+        """Compute capability 8.0: no sm_75 tuning - the split's and the host's classes are the cards' count and
+        the host's sockets, not the model's."""
+        env = self.write(card={**self.T4, "arch": "80", "name": "A100"})["env"]
+        for k in ("SAGUARO_DS4_INDEX_TC_SM75", "SAGUARO_DS4_ATTN_V7_T4", "SAGUARO_DS4_ATTN_GH", "SAGUARO_DS4_RING_MB"):
+            self.assertNotIn(k, env, k)
+        self.assertEqual(env.get("SAGUARO_DS4_BORROW"), "1")
+        self.assertEqual(env.get("SAGUARO_DS4_NUMA_STAGE"), "1")
+
+    def test_one_socket_gets_no_host_class(self):
+        """A one-socket host: no NUMA staging, no interleaved copies, no pin threads - and the T4's own class
+        rides regardless."""
+        env = self.write(cpu={"sockets": 1, "cores": 16})["env"]
+        for k in ("SAGUARO_DS4_NUMA_STAGE", "SAGUARO_DS4_COPY_INTERLEAVE", "SAGUARO_DS4_PIN_OVERLAP",
+                  "SAGUARO_DS4_PIN_THREADS", "SAGUARO_DS4_COPY_DIRECT", "SAGUARO_DS4_COPY_THP"):
+            self.assertNotIn(k, env, k)
+        self.assertEqual(env.get("SAGUARO_DS4_INDEX_TC_SM75"), "1")
+
+    def test_amd_gets_no_cards_or_split_class(self):
+        """AMD: the T4 kernels and the flow's/read helper's tuning are the live NVIDIA box's - unwritten there;
+        the host's class is the host's own, a vendor aside."""
+        env = self.write(backend="hip", card={"name": "RX 9070 XT", "arch": "gfx1201", "vram_gb": 16})["env"]
+        for k in ("SAGUARO_DS4_INDEX_TC_SM75", "SAGUARO_DS4_ATTN_V7_T4", "SAGUARO_DS4_BORROW",
+                  "SAGUARO_DS4_READ_HELP", "SAGUARO_DS4_FLOW_DIRECT"):
+            self.assertNotIn(k, env, k)
+        self.assertEqual(env.get("SAGUARO_DS4_NUMA_STAGE"), "1")
+
+    def test_exl3_gets_no_split_class(self):
+        """The EXL3 quants are not GGUF packs: the flow and the lent experts are a GGUF's - unwritten; the kernels'
+        and the host's classes are the cards' and the host's, a quant aside."""
+        env = self.write(quant="exl3")["env"]
+        for k in ("SAGUARO_DS4_BORROW", "SAGUARO_DS4_FAT_LENT", "SAGUARO_DS4_READ_HELP", "SAGUARO_DS4_FLOW_DIRECT",
+                  "SAGUARO_DS4_YOCO_FLOW", "SAGUARO_DS4_COMBINE_ROWS"):
+            self.assertNotIn(k, env, k)
+        self.assertEqual(env.get("SAGUARO_DS4_INDEX_TC_SM75"), "1")
+        self.assertEqual(env.get("SAGUARO_DS4_NUMA_STAGE"), "1")
+
+    def test_the_config_before_and_env_win_over_the_classes(self):
+        """A setting the config before carries (a hand's tweak) or --env gives keeps its value over the class."""
+        env = self.write(old={"args": [], "env": {"SAGUARO_DS4_RING_MB": "800", "SAGUARO_DS4_BORROW": "0"}})["env"]
+        self.assertEqual((env["SAGUARO_DS4_RING_MB"], env["SAGUARO_DS4_BORROW"]), ("800", "0"))
+        env = self.write(a=args(env=["SAGUARO_DS4_PIN_THREADS=4"]))["env"]
+        self.assertEqual(env["SAGUARO_DS4_PIN_THREADS"], "4")
+
+    def test_parallel_given_or_kept_wins_over_the_default(self):
+        c = self.write(a=args(parallel=2))
+        self.assertEqual(c["args"][c["args"].index("--parallel") + 1], "2")
+        c = self.write(old={"args": ["--pack", "/old/maya-ds4", "--max-context", "65536", "--parallel", "1"]})
+        self.assertEqual(c["args"][c["args"].index("--parallel") + 1], "1")   # (a choice, kept: not the default's)
+
+    def test_parallel_follows_the_memory(self):
+        """--parallel 4 stands while the 4 conversations' smallest-context caches fit the VRAM + RAM beyond the
+        model's files; 40 GB of RAM beside 4x T4 and UD-IQ2_XXS do not hold them - nothing written.  Eight cards
+        still cap at DS4_PAR_MAX (the live box's measurement: 8 no gain over 4)."""
+        with patch.object(maya, "mem_gb", return_value=(40.0, 30.0)):
+            self.assertNotIn("--parallel", self.write()["args"])
+        gpus = [{**self.T4, "index": i} for i in range(8)]
+        self.assertEqual(maya.ds4_parallel_default({"gpus": gpus}, "gguf-iq2_xxs"), maya.DS4_PAR_MAX)
+        self.assertEqual(maya.ds4_parallel_default({"gpus": gpus[:2]}, "gguf-iq2_xxs"), 2)
+
+    def test_pin_threads_follow_the_cores(self):
+        """PIN_THREADS is the host's physical cores capped at the engine's 32 (the live box's 16 on 16 cores);
+        cores unread: the engine's 8 stands, nothing written."""
+        self.assertEqual(self.write(cpu={"sockets": 2, "cores": 24})["env"]["SAGUARO_DS4_PIN_THREADS"], "24")
+        self.assertEqual(self.write(cpu={"sockets": 2, "cores": 64})["env"]["SAGUARO_DS4_PIN_THREADS"], "32")
+        self.assertNotIn("SAGUARO_DS4_PIN_THREADS", self.write(cpu={"sockets": 2, "cores": 0})["env"])
+
+    def test_read_help_pairs_the_cards_in_turn(self):
+        """READ_HELP pairs the cards i:i+n//2 - the live 0:2,1:3's own shape on four, 0:1 on two and three (an
+        odd last card without a helper, as EP_PAIRS leaves it)."""
+        self.assertEqual(self.write(n_gpus=2)["env"]["SAGUARO_DS4_READ_HELP"], "0:1")
+        self.assertEqual(self.write(n_gpus=3)["env"]["SAGUARO_DS4_READ_HELP"], "0:1")
+        self.assertEqual(self.write(n_gpus=6)["env"]["SAGUARO_DS4_READ_HELP"], "0:3,1:4,2:5")
 
 
 class Calibrate(unittest.TestCase):
@@ -1359,6 +1558,13 @@ class Vision(unittest.TestCase):
             self.assertFalse(maya.ds4_vision_step(args(no_vision=True), {}, self.d))
         self.assertFalse(self.v.exists())
 
+    def test_1214_refuses_until_its_own_tower_is_pinned(self):
+        """The manifest's vision/mmproj pins are 1017's checkpoint's, and whether 1214's tower is the same is
+        unverified - 1214's setup refuses the step (text only) rather than silently pack another model's tower."""
+        with patch.object(maya, "offer_download", side_effect=AssertionError("asked")):
+            self.assertFalse(maya.ds4_vision_step(args(), {}, self.d, model=maya.DS4_1214))
+        self.assertFalse(self.v.exists())
+
     def test_already_there(self):
         self.v.mkdir()
         (self.v / "vision.bin").write_bytes(b"x")
@@ -1945,6 +2151,314 @@ class Drafting(unittest.TestCase):
         self.assertEqual(c["args"][-2:], ["--dflash", "/m/d.bin"])
         self.assertEqual(c["installer"]["draft"], "dflash2")
         self.assertFalse(maya.needs_speed_calibration(c))
+
+    def test_1214_config_enters_the_speed_calibration(self):
+        """The measure path is family-based and model-blind (PLAN-ds4-dspark-1214-cal's item 2 - whether
+        write_config_ds4's --drafting measure path handles the 1214 drafter): a 1214 config - installer.quant
+        DeepSeek-V4.1-Flash-1214, its pack's 't mtp.' lines, the live box's --parallel 4 - needs the speed
+        calibration like any DeepSeek's (the --parallel gate is MiniMax's alone, needs_speed_calibration), and
+        speed_calibration() dispatches it to speed_calibration_ds4, which measures --dspark none vs on through
+        CDS.run and keeps the faster (CDS.with_dspark)."""
+        pack = self.dir / "maya-ds4"
+        pack.mkdir()
+        (pack / "tensors.txt").write_text("file 0 m-00001-of-00006.gguf\nt mtp.0.attn.wq_a.weight BF16 0 0 2 1\n")
+        cfg = {"exe": "/m/build/saguaro-ds4",
+               "args": ["--pack", str(pack), "--dspark", "none", "--parallel", "4"],
+               "installer": {"family": "deepseek", "quant": maya.DS4_1214}}
+        p = self.write(cfg)
+        self.assertTrue(maya.needs_speed_calibration(json.loads(p.read_text())))
+        with patch.object(maya, "speed_calibration_ds4", return_value=True) as sc:
+            self.assertTrue(maya.speed_calibration(p))
+        self.assertTrue(sc.called)
+        self.assertEqual(sc.call_args[0][0], p)
+        # (once a calibration is recorded - the faster kept - a start does not measure by itself)
+        c = json.loads(p.read_text())
+        c["installer"]["speed_calibration"] = {"kept": "dspark"}
+        self.assertFalse(maya.needs_speed_calibration(c))
+
+
+# DeepSeek-V4.1-Flash-1214's verified shard sizes + sha256 (ref/ds4-1214-shards-sha256.txt, checked on mangonel
+# 2026-12-14) - the manifest entry and the --import-model catalog are pinned to these.
+DS4_1214_SHARDS = {
+    "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf": (5782365, "a8c9b1b8f47f2fbc3075988a8018fc18a65bb927c86aad9315143db7c36544d0"),
+    "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00006.gguf": (49955898528, "65de4f0f898ee8068f0817e8114f999dea63f4e06d51438632f0251a0f5627b0"),
+    "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00003-of-00006.gguf": (49950677152, "bc677326ac1815424a424648bba16b00c9af13b1282c3ba9f45067f1265dd993"),
+    "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00004-of-00006.gguf": (48971472032, "0ecbbb359fd4a513054055601ecd1b10b45d4fd8919960495f9aadeb7aafedb0"),
+    "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00005-of-00006.gguf": (16419623840, "0ad37bcc349a6b025b689431a88cf6c90e60b2e7aa1649ba186225444c588773"),
+    "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf": (135172021792, "f3bc6fdadc2a644899973fe3360753b521cf709faf2cf3b3d6ab8aea2efdc78e"),
+}
+DS4_1214_DRAFTER = ("dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf", 7976914912,
+                    "adb95a4eaf057dfbf5b7431e6479e56eaa83ca83af2587675de6d2f0d974c887")
+
+
+class Model1214(unittest.TestCase):
+    """DeepSeek-V4.1-Flash-1214: its own model id (--model DeepSeek-V4.1-Flash-1214), its own UD-IQ2_XXS pins in
+    download_gguf.json's "DeepSeek-V4.1-Flash-1214" section (the 6 shards' verified sizes + sha256, the table pin =
+    shard 6, memory_gb, its dflash drafter GGUF), found by --import-model, on saguaro-ds4 like 1017's - a new
+    checkpoint, not a new engine.  1017's pins and folder are untouched."""
+
+    def test_manifest_section(self):
+        man = json.loads(maya.DS4_GGUF_MANIFEST.read_text(encoding="utf-8"))
+        s = man[maya.DS4_1214_SECTION]
+        self.assertEqual((s["name"], s["repo"]), (maya.DS4_1214, "unsloth/DeepSeek-V4.1-Flash-1214-GGUF"))
+        q = s["quants"]["UD-IQ2_XXS"]
+        self.assertEqual(len(q["files"]), 6)
+        self.assertEqual(q["bytes"], sum(v[0] for v in q["files"].values()))
+        self.assertAlmostEqual(q["bytes"], 300475475709)
+        # the table pin: shard 6, the last one
+        self.assertRegex(q["table"], r"-%05d-of-%05d\.gguf$" % (6, 6))
+        self.assertEqual(q["memory_gb"], 166)
+        # the drafter file is listed
+        self.assertIn(DS4_1214_DRAFTER[0], s["drafter"]["files"])
+        self.assertEqual(tuple(s["drafter"]["files"][DS4_1214_DRAFTER[0]]), DS4_1214_DRAFTER[1:])
+
+    def test_every_shard_pinned_to_the_verified_values(self):
+        m = maya.ds4_gguf_model(maya.DS4_1214_QUANT, maya.DS4_1214)
+        self.assertEqual((m["format"], m["folder"], len(m["files"])), ("ds4-gguf", "UD-IQ2_XXS", 6))
+        self.assertEqual(m["repo"], "unsloth/DeepSeek-V4.1-Flash-1214-GGUF")
+        self.assertAlmostEqual(m["download_gb"], 300.5, delta=0.1)
+        for name, (size, sha) in DS4_1214_SHARDS.items():
+            self.assertEqual(m["files"][name], size, name)
+            self.assertEqual(m["sha256"][name], sha, name)
+        self.assertEqual(maya.ds4_memory_gb(maya.DS4_1214_QUANT, maya.DS4_1214), 166)
+        self.assertEqual(maya.ds4_own_table(maya.DS4_1214_QUANT, maya.DS4_1214),
+                         "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf")
+
+    def test_model_id_resolves(self):
+        self.assertEqual(maya.Q.resolve("DeepSeek-V4.1-Flash-1214"), ("deepseek", None))
+        self.assertEqual(maya.Q.resolve("ds4-1214"), ("deepseek", None))
+        self.assertEqual(maya.choose_family(args(model=maya.DS4_1214), {}), "deepseek")
+        # model_option sets the model and its one quant
+        a = args(model="DeepSeek-V4.1-Flash-1214")
+        self.assertIsNone(maya.model_option(a))
+        self.assertEqual(a.model, maya.DS4_1214)
+        self.assertEqual(a.ds4_quant, maya.DS4_1214_QUANT)
+        # a contradictory --ds4-quant is refused
+        a = args(model="DeepSeek-V4.1-Flash-1214", ds4_quant="gguf-q8")
+        self.assertIsNotNone(maya.model_option(a))
+
+    def test_folder_and_the_1017_one_is_not_reused(self):
+        models = Path("/m")
+        nsa = argparse.Namespace(model_dir=None)
+        self.assertEqual(maya.ds4_dir(nsa, models, {}, maya.DS4_1214_QUANT, maya.DS4_1214),
+                         models / "DeepSeek-V4.1-Flash-1214-GGUF" / "UD-IQ2_XXS")
+        self.assertEqual(maya.ds4_dir(nsa, models, {}, maya.DS4_1214_QUANT),
+                         models / "DeepSeek-V4.1-Flash-1017-GGUF" / "UD-IQ2_XXS")
+        # a setup before of 1017 (the same quant key) is not 1214's folder
+        prev = {"installer": {"ds4_quant": "gguf-iq2_xxs", "quant": maya.DS4, "model_dir": "/m/1017"}, "args": []}
+        self.assertNotEqual(maya.ds4_dir(nsa, models, prev, maya.DS4_1214_QUANT, maya.DS4_1214),
+                            Path("/m/1017"))
+
+    def test_import_model_finds_them(self):
+        """--import-model matches by size + sha256 (tools/maya_import.find): the catalog carries 1214's 6 shards and
+        its drafter at the places the setup uses, with the verified sizes and sha256, so the manager's files are found
+        whatever the downloader named them.  (The matcher reads the real files' sha256; this pins what it matches
+        against - the catalog - which is the part this change adds.)"""
+        models = Path(tempfile.mkdtemp())
+        try:
+            cat = maya.import_catalog(models)
+            by_rel = {e["rel"]: e for e in cat}
+            folder = "DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ2_XXS"
+            for name, (size, sha) in DS4_1214_SHARDS.items():
+                e = by_rel.get(f"{folder}/{name}")
+                self.assertIsNotNone(e, name)
+                self.assertEqual(e["size"], size)
+                self.assertIn(sha, e["sha"])
+            drafter_rel = folder + "/dspark/" + DS4_1214_DRAFTER[0]   # (the model folder's own dspark/ - where
+            #  ds4_1214_drafter_step looks for the dflash GGUF, so --import-model's copy is the one the setup reads)
+            e = by_rel.get(drafter_rel)
+            self.assertIsNotNone(e)
+            self.assertEqual(e["size"], DS4_1214_DRAFTER[1])
+            self.assertIn(DS4_1214_DRAFTER[2], e["sha"])
+        finally:
+            shutil.rmtree(models, ignore_errors=True)
+
+    def test_import_matcher_takes_the_catalog_entries(self):
+        """The catalog entries feed maya_import.find's size + sha256 matcher: a file of a matching size is a candidate
+        and its sha256 decides (MI.find).  Driven here with a synthetic file over a one-entry catalog built the same
+        way import_catalog builds 1214's, so the matching path itself is exercised without the 300 GB files."""
+        import maya_import as MI
+        root = Path(tempfile.mkdtemp())
+        try:
+            src = root / "dl"
+            src.mkdir()
+            f = src / "whatever-the-downloader-named-it.gguf"
+            f.write_bytes(b"GGUF" + b"\0" * 64)          # (a GGUF by its magic; the size is what makes it a candidate)
+            size = f.stat().st_size
+            sha = MI.sha256_of(f)
+            cat = [{"label": "DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ2_XXS",
+                    "rel": "DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+                    "size": size, "sha": [sha]}]
+            got = MI.find(src, cat)
+            self.assertEqual(len(got["found"]), 1)
+            self.assertEqual(got["found"][0][2], size)
+            self.assertEqual([e["rel"] for e in got["found"][0][3]], [cat[0]["rel"]])
+            # a different sha256 does not match
+            cat[0]["sha"] = ["0" * 64]
+            self.assertEqual(MI.find(src, cat)["found"], [])
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_bare_rerun_keeps_the_models_identity(self):
+        """A bare --setup re-run (no --model) on a 1214 install: the model comes from the config before's installer
+        "quant" (ds4_model_for - ERNIE's setup restores its key the same way), so the run neither reverts to 1017's
+        folder nor overwrites the config with 1017's model_name / installer.quant."""
+        a = args()
+        self.assertIsNone(a.model)
+        self.assertEqual(maya.ds4_model_for(a, {}), maya.DS4)
+        self.assertEqual(maya.ds4_model_for(a, {"installer": {"quant": maya.DS4_1214}}), maya.DS4_1214)
+        self.assertEqual(maya.ds4_model_for(args(model=maya.DS4_1214), {"installer": {"quant": maya.DS4}}),
+                         maya.DS4_1214)
+        root = Path(tempfile.mkdtemp())
+        patches = [patch.object(maya, "ROOT", root), patch.object(maya, "say", lambda *a: None),
+                   patch.object(maya, "ok", lambda *a: None), patch.object(maya, "step", lambda *a: None),
+                   patch.object(maya, "warn", lambda *a: None)]
+        for p in patches:
+            p.start()
+        try:
+            pc = {"gpus": [{"index": 0}]}
+            p = maya.write_config_ds4(args(model=maya.DS4_1214), pc, {}, Path("/m/pack"), 65536,
+                                      Path("/models"), Path("/m/DS"), maya.DS4_1214_QUANT, False, maya.DS4_1214)
+            c = json.loads(p.read_text())
+            self.assertEqual((c["model_name"], c["installer"]["quant"]), (maya.DS4_1214_MODEL_NAME, maya.DS4_1214))
+            # the bare re-run: no --model, no model parameter - the config before's identity is kept
+            p2 = maya.write_config_ds4(args(), pc, {}, Path("/m/pack"), 65536, Path("/models"), Path("/m/DS"),
+                                       maya.DS4_1214_QUANT, False)
+            c2 = json.loads(p2.read_text())
+            self.assertEqual((c2["model_name"], c2["installer"]["quant"]), (maya.DS4_1214_MODEL_NAME, maya.DS4_1214))
+        finally:
+            for p in patches:
+                p.stop()
+
+    def test_1017_untouched(self):
+        m = maya.ds4_gguf_model("gguf-iq2_xxs")
+        self.assertEqual(m["repo"], "unsloth/DeepSeek-V4.1-Flash-1017-GGUF")
+        self.assertEqual(m["revision"], "8a6ec9cf118e785a362ea94ee123c61c70553be6")
+        self.assertEqual(maya.ds4_memory_gb("gguf-iq2_xxs"), 166)
+        self.assertEqual(maya.ds4_own_table("gguf-iq2_xxs"),
+                         "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00006-of-00006.gguf")
+
+
+class PackTemplate(unittest.TestCase):
+    """Step 2: for 1214 - which changed tool calling - the pack writes the model's own chat template, taken from the
+    GGUF; every other DeepSeek keeps the repo's chat_template.jinja so a GGUF and a safetensors pack chat alike.
+    choose_chat_template (tools/ds4/pack_gguf.py) picks the text; ds4_pack_command (saguaro.py) passes
+    --gguf-template only for 1214's GGUF."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        path = Path(__file__).resolve().parent / "ds4" / "pack_gguf.py"
+        spec = importlib.util.spec_from_file_location("ds4_pack_gguf_under_test", path)
+        cls.pg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.pg)
+
+    def test_the_flag_takes_the_ggufs_own_template(self):
+        """--gguf-template: the GGUF's tokenizer.chat_template, not the repo's - 1214's own tool-call template."""
+        with tempfile.TemporaryDirectory() as t:
+            repo = Path(t) / "chat_template.jinja"
+            repo.write_text("1017's template", encoding="utf-8")
+            self.assertEqual(self.pg.choose_chat_template(repo, {"tokenizer.chat_template": "1214's own"}, True),
+                             "1214's own")
+
+    def test_without_the_flag_the_repo_template_wins(self):
+        """No --gguf-template (1017 and every other DeepSeek): the repo's chat_template.jinja."""
+        with tempfile.TemporaryDirectory() as t:
+            repo = Path(t) / "chat_template.jinja"
+            repo.write_text("1017's template", encoding="utf-8")
+            self.assertEqual(self.pg.choose_chat_template(repo, {"tokenizer.chat_template": "the GGUF's own"}, False),
+                             "1017's template")
+
+    def test_the_ggufs_own_when_the_repo_file_is_absent(self):
+        """The repo's chat_template.jinja missing: the GGUF's own - the fallback the pack always had."""
+        with tempfile.TemporaryDirectory() as t:
+            repo = Path(t) / "absent.jinja"                      # (never written: does not exist)
+            self.assertEqual(self.pg.choose_chat_template(repo, {"tokenizer.chat_template": "the GGUF's own"}, False),
+                             "the GGUF's own")
+
+    def test_the_flag_needs_a_template_in_the_gguf(self):
+        """--gguf-template on a GGUF with no tokenizer.chat_template: a clear error, not an empty template."""
+        with tempfile.TemporaryDirectory() as t:
+            repo = Path(t) / "chat_template.jinja"
+            repo.write_text("1017's template", encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                self.pg.choose_chat_template(repo, {}, True)
+
+    def test_pack_command_asks_for_the_models_own_template_for_1214(self):
+        """ds4_pack_command: --gguf-template only for 1214's GGUF; 1017's GGUF and the safetensors pack keep
+        chat_template.jinja (and the builder is pack_gguf.py for a GGUF, pack.py for safetensors)."""
+        d, pack = Path("/m"), Path("/m/maya-ds4")
+        cmd = maya.ds4_pack_command(d, pack, True, model=maya.DS4_1214)
+        self.assertIn("--gguf-template", cmd)
+        self.assertTrue(cmd[1].endswith("pack_gguf.py"))
+        self.assertNotIn("--gguf-template", maya.ds4_pack_command(d, pack, True, model=maya.DS4))
+        safetensors = maya.ds4_pack_command(d, pack, False, model=maya.DS4_1214)
+        self.assertNotIn("--gguf-template", safetensors)
+        self.assertTrue(safetensors[1].endswith("pack.py"))
+
+
+class Drafter1214(unittest.TestCase):
+    """Step 3: 1214's DSpark drafter - unsloth's dflash GGUF (download_gguf.json's 1214 / drafter), downloaded then
+    converted by tools/ds4/drafter_pack_gguf.py into the model folder's own dspark/ (ds4_drafter_step's 1214 branch)."""
+    DFLASH = "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.quiet = [patch.object(maya, n, lambda *a, **k: None) for n in ("say", "ok", "warn")]
+        for p in self.quiet:
+            p.start()
+
+    def tearDown(self):
+        for p in self.quiet:
+            p.stop()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_the_manifest_pins_the_dflash_gguf(self):
+        m = maya.ds4_1214_drafter_model()
+        self.assertEqual(m["format"], "ds4-drafter")
+        self.assertEqual(m["repo"], "unsloth/DeepSeek-V4.1-Flash-1214-GGUF")
+        self.assertEqual(m["files"], {self.DFLASH: 7976914912})
+        self.assertEqual(m["sha256"][self.DFLASH],
+                         "adb95a4eaf057dfbf5b7431e6479e56eaa83ca83af2587675de6d2f0d974c887")
+
+    def test_the_step_converts_the_dflash_gguf(self):
+        d = self.dir / "dspark"
+        d.mkdir()
+        cmds = []
+
+        def fake_run(cmd, *a, **k):
+            cmds.append(cmd)
+            (d / "dspark.bin").write_bytes(b"\0" * 16)          # (what drafter_pack_gguf.py writes)
+            (d / "dspark.json").write_text("{}", encoding="utf-8")
+
+        with patch.object(maya, "file_incomplete", lambda m, f: False), \
+                patch.object(maya, "run", fake_run), \
+                patch.object(maya, "offer_download", lambda *a, **k: True):
+            self.assertTrue(maya.ds4_drafter_step(args(), d, maya.DS4_1214_QUANT, maya.DS4_1214))
+        self.assertEqual(len(cmds), 1)
+        self.assertTrue(cmds[0][1].endswith("drafter_pack_gguf.py"))
+        self.assertIn("--dflash", cmds[0])
+        self.assertEqual(cmds[0][cmds[0].index("--dflash") + 1], str(d / self.DFLASH))
+        self.assertEqual(cmds[0][cmds[0].index("--out") + 1], str(d))
+
+    def test_the_step_does_not_convert_twice(self):
+        d = self.dir / "dspark"
+        d.mkdir()
+        (d / "dspark.bin").write_bytes(b"\0")
+        (d / "dspark.json").write_text("{}", encoding="utf-8")
+        with patch.object(maya, "run", lambda *a, **k: self.fail("an already-converted drafter is not rebuilt")):
+            self.assertTrue(maya.ds4_drafter_step(args(), d, maya.DS4_1214_QUANT, maya.DS4_1214))
+
+    def test_1017_does_not_take_the_dflash_branch(self):
+        """model defaults to 1017: ds4_drafter_step routes nowhere near the 1214 dflash converter (the wiring's only
+        new branch is taken for DS4_1214 alone), so 1017's own drafter path is untouched."""
+        d = self.dir / "dspark"
+        d.mkdir()
+        (d / "dspark.bin").write_bytes(b"\0")
+        (d / "dspark.json").write_text("{}", encoding="utf-8")
+        with patch.object(maya, "ds4_1214_drafter_step",
+                          lambda *a, **k: self.fail("1017 must not take the 1214 dflash branch")):
+            self.assertTrue(maya.ds4_drafter_step(args(), d))
 
 
 if __name__ == "__main__":

@@ -20,6 +20,8 @@
 //    class that asks late, or whose chunks were given back, still gets slots, and not one given back again at once
 //  - reads queue by kind: a demand read (the CPU lane waits for it) always before a guess (the lookahead's); a guess
 //    asked for becomes a demand read, and a guess still queued once the token is past its layer is dropped unread
+//    (with SAGUARO_DS4_PREFETCH_RECENT the guesses are fed in the recent-pick order - the conversation's recent
+//    picks first, then the profile's heat, then the gate's; the queue's rules are the same whatever their order)
 //  - the slots come in chunks (a class's) as they are first needed, while `grow_room` of RAM stays free beside them;
 //    watch() gives chunks back from the end (the newest first, of any class) when the free RAM falls below `floor`
 //  - put(): an expert whose bytes are in memory already (one the VRAM cache gives back to the CPU lane) copied into a

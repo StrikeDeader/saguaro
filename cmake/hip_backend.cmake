@@ -128,6 +128,16 @@ target_link_libraries(maya_hip_runtime INTERFACE hip::host)
 if(MAYA_HIP_FP_CONTRACT_ON)
   target_compile_options(maya_hip_runtime INTERFACE "$<$<COMPILE_LANGUAGE:HIP>:-ffp-contract=on>")
 endif()
+# -munsafe-fp-atomics (idea from scoria): without it HIP compiles a float atomicAdd/atomicMax to a
+# compare-and-swap loop (scoria measured 20-45 us per kernel on gfx1100); with it the compiler emits the native
+# instruction. This project's own kernels (src/ds4, src/kernels, src/hy4, ...) use integer atomics only - no float
+# atomic today - so on a wave32 build this is headroom for a float atomic added later, not a change to current code.
+# Wave32 RDNA only: the wave64 CDNA cards (gfx906/gfx908/gfx90a/gfx942/gfx950) have different fine-grained-memory
+# semantics for unsafe atomics, so a build that includes any of them keeps the safe CAS path (MAYA_HIP_WAVE64 above).
+if(NOT MAYA_HIP_WAVE64)
+  target_compile_options(maya_hip_runtime INTERFACE "$<$<COMPILE_LANGUAGE:HIP>:-munsafe-fp-atomics>")
+  message(STATUS "Saguaro: HIP wave32 RDNA: -munsafe-fp-atomics (float atomics as native instructions, not CAS loops; idea from scoria)")
+endif()
 foreach(_language IN ITEMS CXX HIP)
   target_compile_options(maya_hip_runtime INTERFACE
     "$<$<COMPILE_LANGUAGE:${_language}>:-include>"

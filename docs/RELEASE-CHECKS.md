@@ -65,9 +65,16 @@ Each host, in order:
    before any server start, so such a host never pays for a model load; open its page by hand there.
 6. a restart with saves - the server comes back and the saved (picture) conversation does
    (`tools/qwen4/vision_smoke.py --config <the run config> --saves`),
-7. for the engines that changed, a short load run (`--load`: `tools/parity_load.py --steady-s 120`, SKIP where the
+7. the configured context proved (`tools/qwen4/long_ctx_check.py`; the plan gate-longctx, the 12-15 RCA's item
+   D - `ref/RCA-paul-164k-20261215.md`): one conversation grown in agent-style turns to 200K tokens, one to the
+   configured `--max-context` (or the engine's printed guaranteed context), the server restarted and each
+   restored from `--session-dir` and continued one turn (the needle - a fact planted in the first turn - recalled,
+   the restore's own lines in the log), then two >=128K conversations at once. Any refusal (`EngineOutOfVram` /
+   `EngineOutOfRam`, "no free memory", "could not hold"), truncation (the needle gone) or `finish=length` below
+   `max_tokens` fails the step,
+8. for the engines that changed, a short load run (`--load`: `tools/parity_load.py --steady-s 120`, SKIP where the
    tree has no such tool),
-8. the soak - for rc tags by default (`--soak` forces it on any ref, `--no-soak` skips it; `--soak-min N`,
+9. the soak - for rc tags by default (`--soak` forces it on any ref, `--no-soak` skips it; `--soak-min N`,
    15-30, default 20): the install's own server, then `tools/qwen4/ckpt_reuse_bench.py` in a loop for N
    minutes - the host's slot count + 2 conversations at once (overloaded on purpose), 12K-token system
    prompts, 1.5K tool results, 5-40 s gaps, 8 turns, 1024-token answers - plus the long answer (the
@@ -77,7 +84,7 @@ Each host, in order:
 
 **Production comes off the cards before the model steps** (the plan gate-prod-stop: 1.3.4's mangonel rc1 and
 mortar rc2 failed served-smoke because production was loaded beside the beta engine). Around the model steps
-(served-smoke, monitor, page, restart-saves, long-answer, load, soak), per host: the cards are claimed (a
+(served-smoke, monitor, page, restart-saves, long-answer, long-ctx, load, soak), per host: the cards are claimed (a
 `CLAIM release-gate: <ref> <date>` line in the
 host's `/tmp/gpu-status`, removed after), production is stopped - mangonel: its model unloaded through llama-swap, which
 itself stays up (with `/tmp/mangonel.hold` holding its agents), mortar: the `saguaro` service, stopped only if it was active,
@@ -92,9 +99,11 @@ Only when every available host passes (Away hosts, below): tag, release, then up
 
 Which incidents it would have caught: **1.2.15** (the CUDA 12 build that broke every Pascal box - the gate builds
 on the P40 before the release), **1.2.14's missing CLI on mangonel** (the `monitor --once` line), **mortar's
-stale config** (the beta install is redeployed from the candidate, never left running what it was), and **12-05's
+stale config** (the beta install is redeployed from the candidate, never left running what it was), **12-05's
 `numa_bind`** (a Linux-only signature change broke the macOS link and was found only on the Mac - the stubs
-pre-check fails the drift on the checkout, before any deploy).
+pre-check fails the drift on the checkout, before any deploy), and **12-15's 164K refusal on Paul's box** (the
+`long_ctx_check` step grows a conversation past ~130K, restores one from the session folder and runs two long
+conversations at once - the 12-15 RCA's item D, `ref/RCA-paul-164k-20261215.md`).
 
 **Away hosts.** Hosts are not always all available. The gate passes when the rc passed on EVERY host that is
 available to run it; the gate's table records each host as **PASS / FAIL / AWAY**, an AWAY with its reason

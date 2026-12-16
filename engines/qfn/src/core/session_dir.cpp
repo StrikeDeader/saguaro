@@ -73,6 +73,16 @@ SessionPeek peek_of(const SavedConversation& image, uint64_t bytes) {
         const ConversationCheckpoint* deepest = session_deepest_checkpoint(image.checkpoints);   // the file's one
         p.deepest.ids = deepest->ids;
         p.deepest.imgs = deepest->imgs;
+        // its floor: the deepest other one the file carries (session_checkpoint_indexes), as the readers find it
+        const ConversationCheckpoint* floor = nullptr;
+        for (const size_t i : session_checkpoint_indexes(image.checkpoints)) {
+            const ConversationCheckpoint& c = image.checkpoints[i];
+            if (c.ids.size() < deepest->ids.size() && (!floor || c.ids.size() > floor->ids.size())) floor = &c;
+        }
+        if (floor != nullptr) {
+            p.floor.ids = floor->ids;
+            p.floor.imgs = floor->imgs;
+        }
     }
     return p;
 }
@@ -852,7 +862,9 @@ int64_t SessionDir::match(const Entry& e, const std::vector<int32_t>& ids, const
                           bool cvec) const {
     if (e.peek.cvec != cvec) return 0;
     const int64_t t = conversation_prefix(e.peek.live, ids, imgs);
-    return t > 0 ? t : conversation_prefix(e.peek.deepest, ids, imgs);
+    if (t > 0) return t;
+    const int64_t d = conversation_prefix(e.peek.deepest, ids, imgs);
+    return d > 0 ? d : conversation_prefix(e.peek.floor, ids, imgs);
 }
 
 int64_t SessionDir::match_image(const SavedConversation& s, const std::vector<int32_t>& ids,

@@ -373,15 +373,41 @@ int main() {
         check(!session_model_fingerprint({{"x", (dir / "absent").string()}}, f4, error), "fingerprint of a missing file fails");
     }
 
-    // only the deepest checkpoint is worth a disk write: the next turn resumes from it
+    // the off rule's disk write: the deepest checkpoint (the next turn resumes from it) and its floor, the next
+    // deepest - in a slot the previous turn's end-of-prompt, where a history re-rendered without an earlier turn's
+    // reasoning still matches (PLAN-turn3-reasoning-prefix); the older ones are not written
     {
         std::vector<ConversationCheckpoint> chain;
         check(session_checkpoints_to_save(chain).empty(), "no checkpoints, none saved");
+        check(session_floor_checkpoint(chain) == nullptr, "no checkpoints, no floor");
         chain.push_back(checkpoint(10, 2));
+        check((session_checkpoint_indexes(chain, 0) == std::vector<size_t>{0}), "one checkpoint: it alone, no floor");
         chain.push_back(checkpoint(700, 3));
         chain.push_back(checkpoint(500, 4));
         const auto kept = session_checkpoints_to_save(chain);
-        check(kept.size() == 1 && same_checkpoint(kept[0], chain[1]), "deepest checkpoint kept, alone");
+        check(kept.size() == 2 && same_checkpoint(kept[0], chain[1]) && same_checkpoint(kept[1], chain[2]),
+              "the deepest checkpoint and its floor kept, in the chain's order");
+        check(session_floor_checkpoint(chain) == &chain[2], "the floor: the deepest below the deepest");
+        for (size_t i = 0; i < chain.size(); ++i)
+            check(session_save_selected(chain, i, 0) == (i == 1 || i == 2), "session_save_selected agrees (off rule)");
+        // the 3-turn case: t1's end-of-prompt point (144) and t2's (253); the t2 re-render diverges at 156
+        std::vector<ConversationCheckpoint> turns;
+        turns.push_back(checkpoint(144, 5));
+        turns.push_back(checkpoint(253, 6));
+        check((session_checkpoint_indexes(turns, 0) == std::vector<size_t>{0, 1}), "3 turns: t1's point rides beside t2's");
+        // a pinned prefix stays the file's one resume point (the pin rule, unchanged)
+        auto pinned = chain;
+        pinned[0].pinned = true;
+        check((session_checkpoint_indexes(pinned, 0) == std::vector<size_t>{0}) &&
+                  session_floor_checkpoint(pinned) == nullptr, "a pinned prefix: it alone, no floor");
+        // equal depths are one point: no floor at the same length
+        std::vector<ConversationCheckpoint> same_len;
+        same_len.push_back(checkpoint(300, 7));
+        same_len.push_back(checkpoint(300, 8));
+        check(session_checkpoint_indexes(same_len, 0).size() == 1, "two at the same depth: one written");
+        // the read limits' bound accepts what the writer writes: with the rule off a file carries the pair, however
+        // few --prompt-cache keeps in RAM (a slot's chain holds both)
+        check(spread_max_checkpoints(1000000) == 2, "the read limit's bound: the file's pair with the rule off");
     }
     // Q11 (SAGUARO_CKPT_SPREAD on): the file carries the SPREAD set - the newest two, one every `spacing` tokens
     // back to the start, and every pinned prefix - so a restored conversation re-reads at most ~spacing
@@ -401,9 +427,9 @@ int main() {
         pinned_chain[0].pinned = true;
         const auto pidx = session_checkpoint_indexes(pinned_chain, 32768);
         check(std::find(pidx.begin(), pidx.end(), 0u) != pidx.end(), "a pinned prefix is written wherever it sits");
-        // spacing 0 is the off rule: the deepest alone (the newest when none is pinned)
+        // spacing 0 is the off rule: the deepest and its floor (the newest two when none is pinned)
         const auto off = session_checkpoint_indexes(chain, 0);
-        check((off == std::vector<size_t>{13}), "spacing 0: the deepest checkpoint alone");
+        check((off == std::vector<size_t>{12, 13}), "spacing 0: the deepest checkpoint and its floor");
         // the RAM preflight counts every checkpoint twice (the list and the image's copy)
         SessionSaveLive live;
         live.state_bytes = 5000; live.tokens = 1000; live.images = 1; live.kv_layers = 13;
@@ -422,7 +448,7 @@ int main() {
         unordered.push_back(checkpoint(700, 3));
         unordered.push_back(checkpoint(500, 4));
         const auto uidx = session_checkpoint_indexes(unordered, 32768);
-        check((uidx == std::vector<size_t>{1}), "an unsorted chain keeps the old deepest-only choice");
+        check((uidx == std::vector<size_t>{1, 2}), "an unsorted chain keeps the off rule's choice");
     }
     // K/V streamed from its owner (no host copy): the same bytes as writing the captured image
     {
@@ -532,23 +558,27 @@ int main() {
         check(pk.live.ids == split.live.ids && pk.live.imgs == split.live.imgs, "peek: live ids and images");
         check(pk.deepest.ids == split.checkpoints[1].ids && pk.deepest.imgs == split.checkpoints[1].imgs,
               "peek: the deepest checkpoint");
+        check(split.checkpoints.size() < 2 || pk.floor.ids == split.checkpoints[split.checkpoints.size() - 2].ids,
+              "peek: the floor, the next deepest");
         check(session_file_peek(good.string(), id, pk, error) && pk.version == 1 && pk.live.ids == original.live.ids,
               "peek: v1 file");
         check(!session_file_peek(good.string(), {id.model ^ 1, id.config}, pk, error) &&
               error.find("model") != std::string::npos, "peek: another model refused");
-        // deepest checkpoint only: one checkpoint per stage, the same one everywhere
+        // deepest_checkpoint_only (the off rule): the deepest checkpoint and its floor per stage, the same everywhere
         SessionWriteOptions only;
         only.deepest_checkpoint_only = true;
         const fs::path d = dir / "split-deepest.bin";
         check(session_file_write(d.string(), split, id, written, error, only), "deepest-only: write");
         SavedConversation one;
         check(session_file_read(d.string(), id, one, got, error, lim), "deepest-only: read back");
-        bool deep = one.checkpoints.size() == 1 && same_checkpoint(one.checkpoints[0], split.checkpoints[1]);
+        bool deep = one.checkpoints.size() == 2 && same_checkpoint(one.checkpoints[0], split.checkpoints[0]) &&
+                    same_checkpoint(one.checkpoints[1], split.checkpoints[1]);
         for (size_t k = 0; deep && k < 3; ++k)
-            deep = one.stage_images[k].checkpoints.size() == 1 &&
-                   same_checkpoint(one.stage_images[k].checkpoints[0], split.stage_images[k].checkpoints[1]);
-        check(deep, "deepest-only: the deepest checkpoint of every stage, alone");
-        check(fs::file_size(d) < v2.size(), "deepest-only: a smaller file");
+            deep = one.stage_images[k].checkpoints.size() == 2 &&
+                   same_checkpoint(one.stage_images[k].checkpoints[0], split.stage_images[k].checkpoints[0]) &&
+                   same_checkpoint(one.stage_images[k].checkpoints[1], split.stage_images[k].checkpoints[1]);
+        check(deep, "deepest-only: the deepest checkpoint and its floor of every stage");
+        check(fs::file_size(d) == v2.size(), "deepest-only: two checkpoints, both written - the full file's size");
         // the mapped read (low RAM): the same image, its K/V views into the file, the same refusals
         SavedConversation mapped;
         check(session_file_map(p.string(), id, mapped, got, error, lim), "map: v2 file");
@@ -1006,15 +1036,18 @@ int main() {
         uint64_t asked = 0;
         bool empty_when_asked = false;
         const auto refuse = [&](uint64_t n, std::string& w) { asked = n; empty_when_asked = out.empty(); w = "low RAM"; return false; };
-        check(!session_save_checkpoints(chain, live, refuse, out, why) && why == "low RAM" && asked == need,
+        // (the off rule saves the deepest and its floor: the peak of the pair)
+        const uint64_t need_pair = session_save_peak_bytes(std::vector<const ConversationCheckpoint*>{&chain[0], &chain[1]}, live);
+        check(!session_save_checkpoints(chain, live, refuse, out, why) && why == "low RAM" && asked == need_pair,
               "save: the preflight is asked for the peak and can refuse");
         check(empty_when_asked && out.empty(), "save: refused before any copy (nothing copied)");
         bool same_chain = chain.size() == before.size();
         for (size_t i = 0; same_chain && i < chain.size(); ++i) same_chain = same_checkpoint(chain[i], before[i]);
         check(same_chain, "save: a refusal leaves the live checkpoints untouched");
         const auto agree = [&](uint64_t, std::string&) { return true; };
-        check(session_save_checkpoints(chain, live, agree, out, why) && out.size() == 1 &&
-              same_checkpoint(out[0], chain[1]), "save: admitted, the deepest checkpoint is copied");
+        check(session_save_checkpoints(chain, live, agree, out, why) && out.size() == 2 &&
+              same_checkpoint(out[0], chain[0]) && same_checkpoint(out[1], chain[1]),
+              "save: admitted, the deepest checkpoint and its floor are copied");
         check(session_save_checkpoints({}, live, agree, out, why) && out.empty(), "save: no checkpoints, none copied");
 #if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(STRATA_NO_RLIMIT_TEST)
         // under a real address-space limit that cannot hold one more copy: the refusal comes first, no bad_alloc;
@@ -1051,10 +1084,13 @@ int main() {
     }
     // Opt-in pressure reclamation does not change the selected file bytes, even with pin=N.
     for (bool pin : {false, true}) {
+        // (a third, shallower checkpoint: the off rule writes the deepest and its floor, so this one is never selected)
         auto source = sample();
-        source.checkpoints[0].pinned = pin;
+        source.checkpoints.insert(source.checkpoints.begin(), checkpoint(4, 9));
+        source.checkpoints[1].pinned = pin;
         const auto live_before = source.live;
         auto expected = sample();
+        expected.checkpoints.insert(expected.checkpoints.begin(), checkpoint(4, 9));
         expected.checkpoints = session_checkpoints_to_save(source.checkpoints);
         const fs::path before_path = dir / "reclaim-before.bin", after_path = dir / "reclaim-after.bin";
         check(session_file_write(before_path.string(), expected, id, written, error), "reclaim: baseline file written");
@@ -1062,7 +1098,7 @@ int main() {
         SessionSaveLive sl; sl.state_bytes = source.live.bytes(); sl.tokens = source.live.ids.size();
         const auto freed = session_save_reclaim(source.checkpoints, parked, sl, 0,
                                                 [] { return std::optional<uint64_t>(0); });
-        check(freed.checkpoints == 1, "reclaim: a non-selected checkpoint released");
+        check(freed.checkpoints == (pin ? 2u : 1u), "reclaim: the non-selected checkpoints released");
         check(same_checkpoint(source.live, live_before), "reclaim: live state remains intact");
         check(session_file_write(after_path.string(), source, id, written, error), "reclaim: file written after pressure");
         check(slurp(before_path) == slurp(after_path), "reclaim: file byte-identical to original selection");

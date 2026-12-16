@@ -44,7 +44,13 @@ public:
                 std::string arch;
                 int version = 0;
                 std::string extra;
-                if (!(row >> magic >> arch >> version) || (row >> extra) || magic != "STRATA_HIPBLASLT_TUNING_V1") {
+                // Both magics load: the tables in tools/hip (and what tools/hip/tune_hipblaslt writes) carry the
+                // Maya-era MAYA_HIPBLASLT_TUNING_V1, this engine's own STRATA_HIPBLASLT_TUNING_V1 is the newer
+                // spelling (docs/design/arch14/legacy-names.md: dual-read - the tables on disk carry the old one).
+                // The arch-family and version gates below, and the per-solution runtime gate in prefill/gemm.cu,
+                // are what keep a wrong table from running - not the spelling of the header.
+                if (!(row >> magic >> arch >> version) || (row >> extra) ||
+                    (magic != "STRATA_HIPBLASLT_TUNING_V1" && magic != "MAYA_HIPBLASLT_TUNING_V1")) {
                     err = "invalid tuning header at line " + std::to_string(line_number);
                     return false;
                 }

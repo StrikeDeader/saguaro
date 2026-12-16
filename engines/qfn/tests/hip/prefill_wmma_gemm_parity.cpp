@@ -1,4 +1,4 @@
-// tests/hip/prefill_wmma_gemm_parity.cpp - Numerical parity test for RDNA3 WMMA GEMM kernels.
+// tests/hip/prefill_wmma_gemm_parity.cpp - Numerical parity test for RDNA3 / RDNA4 WMMA GEMM kernels.
 #include <cuda_runtime.h>
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
@@ -261,6 +261,13 @@ struct DeclinedShape {
     const char* reason;
 };
 
+/// One of the large-tile shapes (T >= 64, N >= 1024, K a multiple of 64 - the regime of the removed
+/// gemm_wmma_gfx12_128x256, PLAN-rdna-followup step 2; PLAN-wmma-gfx12-fix step 1 took that kernel off
+/// gfx12's path, hipBLASLt answering the regime now).
+struct BigShape {
+    int64_t T, N, K;
+};
+
 } // namespace
 
 int main() {
@@ -272,7 +279,11 @@ int main() {
                 device, properties.name, properties.gcnArchName, properties.warpSize);
     // No matrix cores (RDNA2 and older, gfx906): the kernel declines every shape, so the suite has nothing to compare
     // and reports that as a skip (exit 77, SKIP_RETURN_CODE in CMake), as hip_prompt_attn_wmma does, not a failure.
-    if (!strata::kernels::gfx_arch_is_gfx11_wmma(properties.gcnArchName)) {
+    // gfx11 (RDNA3 / RDNA3.5) and gfx12 (RDNA4) both carry the kernels: the gfx12 code object's intrinsics are the
+    // _gfx12 forms with the other lane layout (wmma_gemm.cu's header), and the exact-representability rationale
+    // above holds the same for them (FP32 accumulation of exact binary fractions).
+    if (!strata::kernels::gfx_arch_is_gfx11_wmma(properties.gcnArchName) &&
+        !strata::kernels::gfx_arch_is_gfx12_wmma(properties.gcnArchName)) {
         std::printf("WMMA GEMM parity SKIPPED: %s has no WMMA matrix cores (the kernel declines every shape here)\n",
                     properties.gcnArchName);
         return 77;
@@ -282,10 +293,11 @@ int main() {
     HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
 
     // Allocate reusable device buffers sized for the maximum test dimensions:
-    // Max T = 127, Max N = 256, Max K = 80, Max ldy = 256 + 16.
-    constexpr size_t kMaxXBytes = 127 * 80 * sizeof(uint16_t);
-    constexpr size_t kMaxWBytes = 256 * 80 * sizeof(uint16_t);
-    constexpr size_t kMaxYBytes = (127 * (256 + 16) + 64) * sizeof(float);
+    // Max T = 256, Max N = 2048, Max K = 256, Max ldy = 2048 + 16.  (The 2048 / 256 are the large-tile
+    // shapes below - PLAN-rdna-followup step 2; the grid above stays at its own maxima.)
+    constexpr size_t kMaxXBytes = 256 * 256 * sizeof(uint16_t);
+    constexpr size_t kMaxWBytes = 2048 * 256 * sizeof(uint16_t);
+    constexpr size_t kMaxYBytes = (256 * (2048 + 16) + 64) * sizeof(float);
 
     DeviceBuffer dx(kMaxXBytes);
     DeviceBuffer dw(kMaxWBytes);
@@ -326,6 +338,20 @@ int main() {
         {16, 0, 16, 16, 0.0f, "N <= 0 (N=0)"},
         {16, 16, 0, 16, 0.0f, "K <= 0 (K=0)"},
         {-1, 16, 16, 16, 0.0f, "T < 0 (T=-1)"},
+    };
+
+    // The large-tile shapes (the removed gemm_wmma_gfx12_128x256's regime: T >= 64, N >= 1024, K a multiple of
+    // 64 - PLAN-rdna-followup step 2): partial and whole M-tiles (BM 128 - T 64 / 65 clamp the last tile's rows,
+    // 129 and 256 span two), the BN 256 column tiles, one to four BK 64 slabs; kConfigs brings both betas and
+    // both ldy forms as in the grid above.  On a gfx11 card the dispatch falls through to the 64x64_4w kernel and
+    // these check that one instead - both routes are held to the same 4-ULP bar.  On a gfx12 card the dispatch now
+    // declines these shapes (PLAN-wmma-gfx12-fix step 1: the 128x256 kernel that took them spilled - VGPR 256 +
+    // 956 B/lane of scratch, rocprofv3 on mortar's RX 9070 XT - and hipBLASLt answers the regime), so they skip
+    // there rather than fail; SAGUARO_WMMA_GFX12_128=1 (step 2's opt-in kernel) puts a kernel back on them and
+    // these check the 128x128 tiling to the same bar - the shapes span its BM 128 / BN 128 tiles and its one to
+    // four BK 64 slabs.
+    const std::vector<BigShape> k_big_shapes = {
+        {64, 1024, 64}, {65, 1024, 128}, {127, 1024, 256}, {129, 2048, 64}, {129, 2048, 128}, {256, 2048, 256},
     };
 
     size_t passed_count = 0;
@@ -412,6 +438,36 @@ int main() {
                                 decl.reason, dtype_str, decl.T, decl.N, decl.K, decl.ldy, decl.beta);
                 }
             }
+        }
+
+        // The large-tile shapes (k_big_shapes above): the same runner, the same 4-ULP bar (Skipped on gfx12,
+        // where the dispatch declines the regime - PLAN-wmma-gfx12-fix step 1 - unless SAGUARO_WMMA_GFX12_128=1
+        // puts the step 2 kernel back on them).
+        for (const auto& bs : k_big_shapes) {
+            size_t b_passed = 0, b_skipped = 0;
+            double b_max_abs = 0.0;
+            for (const auto& cfg : kConfigs) {
+                const int64_t ldy = bs.N + cfg.ldy_offset;
+                double case_max_abs = 0.0;
+                case_seed = case_seed * 1664525u + 1013904223u;
+
+                const CaseStatus status = run_gemm_case(
+                    dx, dw, dy, stream, is_bf16, bs.T, bs.N, bs.K, ldy, cfg.beta,
+                    case_seed, case_max_abs, &first_mismatch, failure_count);
+
+                if (status == CaseStatus::Passed) {
+                    passed_count++;
+                    b_passed++;
+                    b_max_abs = std::max(b_max_abs, case_max_abs);
+                    global_max_abs = std::max(global_max_abs, case_max_abs);
+                } else if (status == CaseStatus::Skipped) {
+                    skipped_count++;
+                    b_skipped++;
+                }
+            }
+            std::printf("  dtype=%s big T=%3ld N=%4ld K=%3ld: %zu passed, %zu skipped, max_abs=%.9g %s\n",
+                        dtype_str, bs.T, bs.N, bs.K, b_passed, b_skipped, b_max_abs,
+                        (failure_count == 0) ? "PASS" : "FAIL");
         }
     }
 

@@ -772,5 +772,58 @@
     ]
    }
   }
+ },
+ "DeepSeek-V4.1-Flash-1214": {
+  "_": "DeepSeek-V4.1-Flash-1214 (DeepSeek's 2026-12 checkpoint, the successor of DeepSeek-V4.1-Flash-1017) as unsloth's GGUFs for maya-ds4 (saguaro.py's DeepSeek setup, tools/ds4/pack_gguf.py): the same deepseek41 architecture and the same UD-IQ2_XXS layout as 1017's (6 shards, the Engram tables Q5_K in the last shard, dense weights Q5_K / Q6_K / Q8_0 / BF16, experts IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S / Q2_K / IQ3_XXS by layer) - a new checkpoint, its own sizes and sha256 (verified on mangonel 2026-12-14). It changed tool calling (parallel tool calls), so it carries its own chat template: the pack writes the GGUF's tokenizer.chat_template for it instead of 1017's tools/ds4/chat_template.jinja. Its DSpark drafter is a dflash GGUF (dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf: 78 tensors, 2 BF16 / 42 F32 / 9 MXFP4 / 25 Q8_0, borrows the trunk's embeddings + LM head), which tools/ds4/drafter_pack_gguf.py converts to dspark.bin + dspark.json (drafter_pack.py's formats). --model DeepSeek-V4.1-Flash-1214; the manager's files are at /opt/llm/models/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS (--model-dir). The revision is not pinned here yet: every file is pinned by its size + sha256 (--import-model matches on those, and a download's sha256 check holds whatever the repo moves to), so the revision only says where a fresh download reads - the manager pins the exact one before downloading.",
+  "name": "DeepSeek-V4.1-Flash-1214",
+  "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+  "revision": "REVISION-PENDING",
+  "license": "MIT",
+  "quants": {
+   "UD-IQ2_XXS": {
+    "about": "experts IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S / Q2_K / IQ3_XXS by layer, dense weights Q5_K / Q6_K / Q8_0 / BF16, the Engram tables Q5_K (in its last shard)",
+    "revision": "REVISION-PENDING",
+    "files": {
+     "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf": [
+      5782365,
+      "a8c9b1b8f47f2fbc3075988a8018fc18a65bb927c86aad9315143db7c36544d0"
+     ],
+     "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00006.gguf": [
+      49955898528,
+      "65de4f0f898ee8068f0817e8114f999dea63f4e06d51438632f0251a0f5627b0"
+     ],
+     "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00003-of-00006.gguf": [
+      49950677152,
+      "bc677326ac1815424a424648bba16b00c9af13b1282c3ba9f45067f1265dd993"
+     ],
+     "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00004-of-00006.gguf": [
+      48971472032,
+      "0ecbbb359fd4a513054055601ecd1b10b45d4fd8919960495f9aadeb7aafedb0"
+     ],
+     "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00005-of-00006.gguf": [
+      16419623840,
+      "0ad37bcc349a6b025b689431a88cf6c90e60b2e7aa1649ba186225444c588773"
+     ],
+     "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf": [
+      135172021792,
+      "f3bc6fdadc2a644899973fe3360753b521cf709faf2cf3b3d6ab8aea2efdc78e"
+     ]
+    },
+    "bytes": 300475475709,
+    "table": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf",
+    "memory_gb": 166
+   }
+  },
+  "drafter": {
+   "_": "DeepSeek-V4.1-Flash-1214's own DSpark drafter, unsloth's Q8_0 GGUF of it (the repo root's dspark-...-Q8_0.gguf; a bit-exact BF16 variant also exists under dspark/). general.architecture dflash, 78 tensors, no embeddings or LM head (it borrows the trunk's). tools/ds4/drafter_pack_gguf.py converts it to dspark.bin + dspark.json in the model folder's own dspark/, the formats pack_gguf.py --drafter reads; the dspark.* geometry comes from the trunk's deepseek41.dspark.* keys (block_size 5, 128 experts, top 3, markov_rank 256, target_layers 37,38,39).",
+   "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+   "revision": "REVISION-PENDING",
+   "files": {
+    "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf": [
+     7976914912,
+     "adb95a4eaf057dfbf5b7431e6479e56eaa83ca83af2587675de6d2f0d974c887"
+    ]
+   }
+  }
  }
 }

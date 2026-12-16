@@ -528,15 +528,19 @@ void Glm5Model::el_pool_free() {
 }
 
 // this part: at least `bytes` of expert slots given up for the contexts' budget - the layer whose top slots hold the
-// coldest experts first, a few slots at a time, never below a route's experts and the spares (the caller has nothing
-// in flight on this part; a prompt is not being read beside it)
+// coldest experts first, a few slots at a time.  The first round keeps a route's experts and the spares; where the
+// budget is still short, the pool gives down to its working minimum (paul-kv-giveway-164k-2, RCA item E: a route's
+// experts given this far compute from the RAM tier or the file, slower, never refused - the RULE, the same minimum
+// QFN's admission and DS4's deep take give to).  The caller has nothing in flight on this part; a prompt is not
+// being read beside it.
 bool Glm5Model::pool_give(size_t bytes, std::string& err) {
     FastState* F = fast_;
     if (elp_ == nullptr || F == nullptr) {
         err = "glm elastic: the contexts' budget is used up (no elastic expert pool)";
         return false;
     }
-    const int floor_slots = g_.n_exp_used + gf::kSpares + 2;
+    int floor_slots = g_.n_exp_used + gf::kSpares + 2;
+    const int floor0 = floor_slots;
     const int NE = g_.n_expert;
     size_t got = 0;
     cudaSetDevice(dev_);
@@ -565,11 +569,21 @@ bool Glm5Model::pool_give(size_t bytes, std::string& err) {
             }
         }
         if (best < 0) {
+            // paul-kv-giveway-164k-2 (RCA item E): the floor kept a route's experts and the spares - step it to
+            // the working minimum and give those too before any refusal stands (a conversation's memory wins
+            // over the expert cache; the lent experts compute from the RAM tier or the file).
+            if (floor_slots > 0) {
+                floor_slots = 0;
+                std::fprintf(stderr, "glm elastic: CUDA%d: the contexts' budget is short - the expert cache gives "
+                                 "down to its working minimum: the %d slots a layer it kept (a route's experts and "
+                                 "the spares) compute from the RAM tier or the file now\n", dev_, floor0);
+                continue;
+            }
             // kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): the refusal says what it held -
-            // the bytes asked, the bytes the pool gave, and the floor it kept (a route's experts and the spares)
+            // the bytes asked, the bytes the pool gave, and that every expert slot has gone
             err = "glm elastic: CUDA" + std::to_string(dev_) + " no expert slots left to give a context (" +
-                  std::to_string(bytes >> 20) + " MiB asked, " + std::to_string(got >> 20) + " MiB given, floor: " +
-                  std::to_string(floor_slots) + " slots a layer: a route's experts and the spares)";
+                  std::to_string(bytes >> 20) + " MiB asked, " + std::to_string(got >> 20) +
+                  " MiB given, every expert slot given - the pool is at its working minimum)";
             return false;
         }
         const int lo = elp_->L[(size_t) best].live - bj, hi = elp_->L[(size_t) best].live;
@@ -845,9 +859,17 @@ bool Glm5Model::seq_activate(int s, std::string& err) {
     Elastic& e = *el_[(size_t) s];
     std::lock_guard<std::mutex> lk(el_mu_);
     if (e.fixed_on) return true;
+    // paul-kv-giveway-164k-2 (RCA item E): the fixed part's budget check asks the pool too - a conversation
+    // whose fixed part cannot be activated refusing while the pool holds slots is the refusal-while-cache-holds
+    // path (the same hand-over seq_grow's granule loop and seq_reserve_all already use, el_grow_room ->
+    // pool_give); the refusal stands only where the pool gave all it can (err names why).
+    if (el_backed_ + e.fixed > el_budget_ && !el_grow_room(e.fixed, err)) {
+        cudaSetDevice(dev_);
+        return false;
+    }
     if (el_backed_ + e.fixed > el_budget_) {
         err = "glm elastic: CUDA" + std::to_string(dev_) + " context budget (" + std::to_string(el_budget_ >> 20) +
-              " MB) has no room for another conversation's state";
+              " MB) has no room for another conversation's state (the expert pool gave all it can)";
         return false;
     }
     cudaSetDevice(dev_);

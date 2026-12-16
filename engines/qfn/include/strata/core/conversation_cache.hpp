@@ -115,10 +115,11 @@ inline std::vector<size_t> spread_keep(const int64_t* lens, size_t n, int64_t sp
 /// The most checkpoints one conversation can hold under the spread rule: a target point for every `spacing` tokens
 /// of `max_tokens`, the newest two, and room for a handful of pins.  A session file never writes more than this, and
 /// the read limits (conversation_session_read_limits' max_checkpoints) must accept what the writer writes.
-/// The spread rule off: the file's one checkpoint (the caller's own cap bounds a chain in RAM).
+/// The spread rule off: the file's two (the off rule's deepest checkpoint and its floor, session_floor_checkpoint -
+/// a slot's chain holds both, whatever --prompt-cache bounds a RAM chain at).
 inline uint64_t spread_max_checkpoints(uint64_t max_tokens) {
     const int64_t s = checkpoint_spread_tokens();
-    return s > 0 ? max_tokens / (uint64_t) s + 2 + 2 + 8 : 1;
+    return s > 0 ? max_tokens / (uint64_t) s + 2 + 2 + 8 : 2;
 }
 
 // Identity-layout K/V pages and completed indexer rows. For streamed layers the

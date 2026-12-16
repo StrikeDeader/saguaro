@@ -40,6 +40,15 @@ Each host, in order (each step's exit code is its verdict; a FAIL stops the host
                 past the serve watchdog's 60 s wherever the engine answers slowly), then the engine log scanned
                 for the watchdog's "no progress for" line (PLAN-metal-slot-watchdog's gate step: the 1.3.7-rc5
                 Mac's lone chat killed 4 times mid-answer, every answer longer than the limit dying with it)
+  long-ctx     tools/qwen4/long_ctx_check.py (PLAN-gate-longctx, the 12-15 RCA's item D - ref/RCA-paul-
+                164k-20261215.md): the configured context proved on the host's own config - one conversation
+                grown in agent-style turns to 200K tokens (--longctx-tokens), one to the configured --max-
+                context (or the engine's printed guaranteed context), the server restarted and each restored
+                from --session-dir and continued one turn (the needle recalled, the restore's own lines in the
+                log), then two >=128K conversations at once.  Any refusal (EngineOutOfVram / EngineOutOfRam,
+                "no free memory", "could not hold"), truncation (the needle gone) or finish=length below
+                max_tokens FAILS the gate; the parsing is release_gate's own (longctx_refusal_lines and the
+                verdicts below), pinned by tools/test_release_gate.py against the Paul 12-15 lines
   load          (--load only, for the engines that changed) tools/parity_load.py --steady-s <n>
   soak          (rc tags by default; --soak forces it on any ref, --no-soak skips it; --soak-min N, 15-30,
                 default 20) the install's own server started like the other steps, then
@@ -50,7 +59,7 @@ Each host, in order (each step's exit code is its verdict; a FAIL stops the host
                 FATAL / illegal / out of memory / signal line in the engine log, every conversation finished;
                 the report carries TTFT p50/p90 first-turn vs resume and the total answers
 
-Around the steps that load a model - served-smoke, monitor, page, restart-saves, long-answer and the load step (1.3.4: its mangonel rc1 and
+Around the steps that load a model - served-smoke, monitor, page, restart-saves, long-answer, long-ctx and the load step (1.3.4: its mangonel rc1 and
 mortar rc2 failed served-smoke because production was loaded beside the beta engine; Paul had to stop his Qwen4
 by hand) - the gate clears production off the cards first, per host: a CLAIM line in the host's /tmp/gpu-status
 (removed after), the host's agents held, production stopped, and ALWAYS restored (a trap EXIT - the script's
@@ -100,7 +109,7 @@ probe PATH, the reserve and the sm_86 arch bugs).  In order:
                 --update --config <the gate's own config> must replace the held engine through the file-in-use rule
                 (the one from before aside as <exe>.update-running) and exit 0 - a ref without the rule fails here
                 (the link cannot write the held file; the update rolls back)
-  served-smoke, monitor, page, restart-saves, long-answer, load
+  served-smoke, monitor, page, restart-saves, long-answer, long-ctx, load
                 the model steps - the same steps the Linux hosts run, with the install's own commands - SKIP
                 (and pass) while nvidia-smi does not answer: they apply once the VM gets a GPU.  Each prints its
                 SKIP line before anything else, so a cardless VM never pays for a model load
@@ -180,7 +189,7 @@ HOSTS = {
 
 # The steps that load the model (the plan gate-prod-stop): around them the gate claims the cards, stops
 # production and ALWAYS restores it.  The Mac runs its own gate locally: never wrapped.
-MODEL_STEPS = ("served-smoke", "monitor", "page", "restart-saves", "long-answer", "load", "soak")   # monitor/page/soak start the server when none is up
+MODEL_STEPS = ("served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx", "load", "soak")   # monitor/page/soak start the server when none is up
 # The soak step's minutes (the plan gate-soak-betas: every RC that looks ready to go gets a 15-30 minute load
 # test): --soak-min N, allowed 15-30, default 20.  The step runs for rc tags by default; --soak forces it on
 # any ref (a beta's run), --no-soak skips it (a beta run, or a quick rc re-check - which then makes the rc
@@ -249,7 +258,8 @@ def steps_for(host: str, ref: str, a) -> list:
              ("monitor", _step_monitor(beta, a)),
              ("page", _step_page(beta, a)),
              ("restart-saves", _step_restart_saves(beta, a)),
-             ("long-answer", _step_long_answer(beta, a))]
+             ("long-answer", _step_long_answer(beta, a)),
+             ("long-ctx", _step_long_ctx(beta, a))]
     if a.load:
         steps.append(("load", _step_load(beta, a)))
     if soak_wanted(ref, a):
@@ -1061,6 +1071,105 @@ exit 0
 """
 
 
+# ---------------------------------------------------------------- the long-ctx step (the plan gate-longctx)
+#
+# The 12-15 RCA (ref/RCA-paul-164k-20261215.md, item D): a 164K-token agent conversation on Paul's P40 was
+# refused every one of its 72 requests - "elastic slots: the slot budget (SAGUARO_ELASTIC_SLOTS_MIB) has no
+# room for 164374 cells in slot 0", "BADM 0 0 solo: the solo session still holds it", "the GPU had no free
+# memory for this request ... try it again" - because the slot budget was a fixed number, not the configured
+# context, and no gate grew a conversation past ~130K on a single card.  The step's pass/fail parsing is pure,
+# like the soak's, and pinned by tools/test_release_gate.py against those recorded lines (they FAIL it): the
+# plan's refusal words (EngineOutOfVram / EngineOutOfRam, "no free memory", "could not hold"), the engine's own
+# admission-failure lines, the 1.3.4 bug's shape - a budget refusal ending a request with its one token and
+# finish length, which the client reads as max tokens - the needle (a fact planted in the first turn and checked
+# in the last: a context truncated to fit loses it), and the restore's own evidence (the post-restart turn must
+# come back from the session folder, not re-read from 0 - the RCA's failure lives in the restore path).
+
+# The refusal lines the gate fails on: the plan's words (EngineOutOfVram / EngineOutOfRam - the server's own
+# exceptions, serve/qfn_engine.py; "no free memory" - the no-VRAM end's wording, qfn_engine.py:389; "could not
+# hold" - the slot's admission-failure line, generate.cpp:28836), the engine's refusal reasons ("no RAM is
+# left" / "no VRAM is left" - generate.cpp:18178's err texts and qfn_engine.py's RAM_SHORT / VRAM_SHORT), the
+# slot budget's line (the RCA's, generate.cpp:18178), and BADM with a memory-refusal marker ("BADM <slot> 0
+# ram" / "BADM <slot> 0 solo" - generate.cpp:29078's rule: a memory refusal always says solo or ram; a bare
+# BADM 0 is the request ending as the engine said - a device refusal, nonfinite - and is not one).
+LONGCTX_REFUSAL_RE = re.compile(
+    r"EngineOutOfVram|EngineOutOfRam"
+    r"|no free memory"
+    r"|could not hold"
+    r"|no RAM is left|no VRAM is left"
+    r"|the slot budget \(SAGUARO_ELASTIC_SLOTS_MIB\) has no room"
+    r"|BADM \d+ 0 (?:ram|solo)\b")
+
+
+def longctx_refusal_lines(text: str) -> list:
+    """The refusal lines that fail the long-ctx step - one entry per offending line (the line itself, for the
+    step's report).  The tool scans the engine log (the config's log carries the engine's stderr) and the
+    server's own output (the INFO lines), and a failed request's error body, through this one parser."""
+    return [ln.strip() for ln in text.splitlines() if LONGCTX_REFUSAL_RE.search(ln)]
+
+
+def longctx_answer_verdict(finish, tokens, max_tokens) -> str | None:
+    """None when the answer's end is honest; the reason when it is not.  A finish=length whose tokens are below
+    the budget is the 1.3.4 bug's shape (test_batch_admit_fallback.py: "a budget refusal ending the request
+    with its one token and finish length, which the client read as max tokens") - a refusal in disguise, and
+    the plan's "finish=length below max_tokens FAILS the gate"; any end other than stop/length is the request
+    not finished."""
+    if finish is None:
+        return "the answer reported no finish_reason"
+    if finish == "length" and isinstance(tokens, int) and tokens < max_tokens:
+        return (f"finish=length below max_tokens ({tokens} < {max_tokens}): a refusal in disguise "
+                f"(the 1.3.4 bug's shape)")
+    if finish not in ("stop", "length"):
+        return f"finish_reason {finish!r}: the answer did not finish"
+    return None
+
+
+def longctx_needle_verdict(finish, tokens, max_tokens, answer, needle) -> str | None:
+    """The needle turn's verdict (the plan: the needle is checked in the last turn): the planted fact must
+    still be there - a context truncated to fit, or a restore that lost it, takes it with it - the answer must
+    have finished (finish=length truncates it, and the needle turn asks for one line: its budget is not the
+    point), and the end must be honest (longctx_answer_verdict first)."""
+    why = longctx_answer_verdict(finish, tokens, max_tokens)
+    if why:
+        return why
+    if finish != "stop":
+        return (f"finish=length: the needle turn's answer was truncated (the budget {max_tokens} ran out - "
+                f"the needle turn asks for one line)")
+    if needle not in (answer or ""):
+        return ("the needle is gone: the context was truncated to fit or the restore lost it "
+                "(the conversation must hold what its first turn planted)")
+    return None
+
+
+# The restore's own evidence (the post-restart turn's lines): the engine's per-request context source
+# (generate.cpp:26034's "INFO ctx_source=...", disk / ram - gpu is the live session, not a restore), the
+# session folder's restore event, the conversation cache's own line, and the server's read-back lines
+# (qfn_engine.py:870's "reading ... back from disk", vision_smoke's check_disk anchors).  A turn with none of
+# them re-read the prompt from 0 - the restore path never ran, and the RCA's failure lives in it.
+LONGCTX_RESTORE_RE = re.compile(r"ctx_source=(?:disk|ram)\b|sess_event=restored|conversation cache: restored"
+                                r"|back from disk|read back a saved conversation")
+
+
+def longctx_restore_lines(text: str) -> list:
+    """The restore evidence lines in `text` (the engine/server log since the restart)."""
+    return [ln.strip() for ln in text.splitlines() if LONGCTX_RESTORE_RE.search(ln)]
+
+
+def _step_long_ctx(beta: str, a) -> str:
+    """The long-ctx step (the plan gate-longctx, the 12-15 RCA's item D): the configured context proved on the
+    host's own config - tools/qwen4/long_ctx_check.py grows one conversation in agent-style turns to
+    --long-tokens (the plan: 200K, --longctx-tokens), one to the configured --max-context (or the engine's
+    printed guaranteed context), restarts the server and continues each from --session-dir (the needle recalled,
+    the restore's own lines in the log), then runs two >=128K conversations at once.  Any refusal
+    (EngineOutOfVram / EngineOutOfRam, "no free memory", "could not hold"), truncation (the needle gone) or
+    finish=length below max_tokens fails the step - the parsing is release_gate's own (the tool imports it the
+    way the soak step's scripts do: the install is a checkout of this tree)."""
+    return f"""BETA={beta}
+cd "$BETA" || exit 1
+{_config_pick(a)}.venv/bin/python tools/qwen4/long_ctx_check.py --config "$CFG" --root "$BETA" --port {a.port} --long-tokens {a.longctx_tokens} --timeout {a.longctx_timeout}
+"""
+
+
 # ----------------------------------------------------------------- the Windows host (the win11 VM on mortar)
 #
 # The VM has no GPU passthrough yet, so these are the steps that hold without a card: the stock PC check, the
@@ -1239,7 +1348,8 @@ def steps_for_win(ref: str, a) -> list:
              ("monitor", _step_monitor_win(beta, a)),
              ("page", _step_page_win(beta, a)),
              ("restart-saves", _step_restart_saves_win(beta, a)),
-             ("long-answer", _step_long_answer_win(beta, a))]
+             ("long-answer", _step_long_answer_win(beta, a)),
+             ("long-ctx", _step_long_ctx_win(beta, a))]
     if a.load:
         steps.append(("load", _step_load_win(beta, a)))
     if soak_wanted(ref, a):
@@ -1501,6 +1611,17 @@ def _step_long_answer_win(beta: str, a) -> str:
             + "Set-Location $BETA\n"
             + _win_gpu_gate("long-answer") + _win_config_pick(a)
             + f'& ".venv\\Scripts\\python.exe" tools\\qwen4\\long_answer_check.py --config "$CFG" --root "$BETA" --port {a.port} --max-tokens {a.long_tokens}\n'
+            + "exit $LASTEXITCODE\n")
+
+
+def _step_long_ctx_win(beta: str, a) -> str:
+    """The long-ctx step on the Windows VM (the plan gate-longctx): tools/qwen4/long_ctx_check.py on the
+    install's own config - the tool starts and stops its own server, like the Linux step.  SKIPs without a
+    card."""
+    return (f"BETA={_psq(beta)}\n"
+            + "Set-Location $BETA\n"
+            + _win_gpu_gate("long-ctx") + _win_config_pick(a)
+            + f'& ".venv\\Scripts\\python.exe" tools\\qwen4\\long_ctx_check.py --config "$CFG" --root "$BETA" --port {a.port} --long-tokens {a.longctx_tokens} --timeout {a.longctx_timeout}\n'
             + "exit $LASTEXITCODE\n")
 
 
@@ -1918,6 +2039,12 @@ def main(argv=None) -> int:
     ap.add_argument("--long-tokens", type=int, default=6000,
                     help="the long-answer step's token budget (the plan: ~6000 - an answer that decodes past the "
                          "serve watchdog's 60 s wherever the engine answers slowly)")
+    ap.add_argument("--longctx-tokens", type=int, default=200000,
+                    help="the long-ctx step's grown conversation (the plan gate-longctx: 200K tokens; the host's "
+                         "configured context clamps it when it is smaller)")
+    ap.add_argument("--longctx-timeout", type=int, default=3600,
+                    help="the long-ctx step's one-request timeout (seconds: a 200K prompt's prefill is minutes "
+                         "on the slow hosts, and the pair runs two >=128K conversations at once)")
     ap.add_argument("--start-timeout", type=int, default=600, help="the monitor step's wait for the install's "
                                                                      "server to come up (seconds)")
     ap.add_argument("--metrics-url", default=None, metavar="URL",
@@ -1976,7 +2103,8 @@ def main(argv=None) -> int:
         print(f"the gate on {a.host} ({HOSTS[a.host]['desc']}): {a.ref}")
         print(f"beta install: {a.beta} - the gate never writes into the production install, nor uses its ports")
         if a.host != "mac":
-            print("around the model steps (served-smoke, monitor, page, restart-saves, long-answer, load, soak): the cards "
+            print("around the model steps (served-smoke, monitor, page, restart-saves, long-answer, long-ctx, "
+                  "load, soak): the cards "
                   "are claimed "
                   f"(a CLAIM line in the host's {STATUS_FILE}, removed after), production is stopped once its own "
                   "/metrics says nothing is in flight (live.active / live.queued at 0 / 0 - up to "

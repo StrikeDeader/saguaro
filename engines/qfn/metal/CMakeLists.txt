@@ -19,6 +19,17 @@ if(NOT APPLE)
   message(FATAL_ERROR "metal/ builds on macOS only")
 endif()
 
+# The engine build stamp (PLAN-build-stamp-1310 item 1): the top project's saguaro.py hashes engines/qfn's tree
+# (tools/build_stamp.py) and hands the digest here for the Metal build of saguaro-qfn; compiled into the engine and
+# printed on its first load line.  Empty (a hand cmake of metal/ alone): "unknown".
+set(SAGUARO_BUILD_STAMP "" CACHE STRING "the engine build stamp saguaro.py computed at build time (empty: unknown)")
+if(SAGUARO_BUILD_STAMP STREQUAL "")
+  set(_strata_metal_build_stamp "unknown")
+else()
+  set(_strata_metal_build_stamp "${SAGUARO_BUILD_STAMP}")
+endif()
+add_compile_definitions(SAGUARO_BUILD_STAMP="${_strata_metal_build_stamp}")
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_OBJCXX_STANDARD 20)

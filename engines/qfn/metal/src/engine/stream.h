@@ -71,8 +71,11 @@ public:
     void hold_region(bool hold);
     // A growing K/V on a Mac short of RAM (Ken 12-05, F1 option c): give_way retires up to `bytes` of slots from the
     // chunks' ends (each class keeps min_slots beside the prompt's region) until `bytes` of them were in RAM, and unmaps
-    // them (returns those RAM bytes); grow_back revives them while room(bytes) allows.  Only between windows.
-    uint64_t give_way(uint64_t bytes, int* experts);
+    // them (returns those RAM bytes); grow_back revives them while room(bytes) allows (bytes: all it revives in this
+    // call, the next slot included).  Only between windows.
+    // by_size: `bytes` of slots whatever of them is in RAM (macOS's memory pressure: an idle arena macOS compressed is
+    // mostly not resident, and counting only resident bytes gave all of it back - the M2 Max, 1653 slots for 0.00 GB)
+    uint64_t give_way(uint64_t bytes, int* experts, bool by_size = false);
     uint64_t grow_back(const std::function<bool(uint64_t)>& room, int* experts);
     uint64_t given_bytes() const { return given_; }
     void report(FILE* f) const;

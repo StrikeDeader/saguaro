@@ -40,6 +40,15 @@ constexpr uint64_t kSmallAlloc = 1ull << 20;
 uint64_t alloc_bytes(uint64_t bytes) {
     return bytes < kSmallAlloc ? bytes : (bytes + kAllocGranule - 1) / kAllocGranule * kAllocGranule;
 }
+// The build's GPU backend.  The prompt path's quantized MMQ (SAGUARO_DENSE_MMQ) is compiled HIP-only and reads the
+// GGUF blocks with no packed-planes reader, so the one copy's per-matrix guard (q8_one_copy_rule.hpp) is inert on a
+// CUDA build.  SAGUARO_USE_HIP is the HIP backend's define (cmake/hip_backend.cmake's strata_hip_runtime) - the same
+// one hc_q8_env() below reads.
+#if defined(SAGUARO_USE_HIP)
+constexpr bool kHipBuild = true;
+#else
+constexpr bool kHipBuild = false;
+#endif
 int g_layer_lb = -1, g_layer_le = -1;   // set_layer_range; -1: every layer
 bool in_range(const std::string& name) {
     if (g_layer_lb < 0 || name.rfind("blk.", 0) != 0) return true;
@@ -378,10 +387,14 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     !tensor.name.ends_with(".attn_qkv_gate.weight") &&   // read through row views (merged_views)
                     strata::kernels::native_q8_0_packed_enabled() &&
                     strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1);
-                // SAGUARO_Q8_SM60 one copy: only the packed planes go up, and every reader takes them (decode GEMVs,
-                // the prompt GEMMs' dequant) - not a merged parent, whose views read its GGUF rows at an offset
-                const bool one_copy = packable && strata::kernels::native_q8_0_one_copy() && !merged_parents.count(tensor.name) &&
-                    strata::kernels::q8_one_copy_model_ok(::strata::geo::kQwen4, std::getenv("SAGUARO_Q8_ONE_COPY"));   // (pk1b: Qwen4 only)
+                // The one copy: only the packed planes go up, and every reader takes them (decode GEMVs, the prompt
+                // GEMMs' dequant) - not a merged parent, whose views read its GGUF rows at an offset, and not while the
+                // prompt path's quantized MMQ (SAGUARO_DENSE_MMQ, HIP-only) could read them: it has no planes reader.
+                // q8_one_copy_matrix_ok is the one place the decision is written (q8_one_copy_rule.hpp, tested); on a
+                // CUDA build (kHipBuild false) the prompt guard is inert and this is the condition it was before.
+                const bool one_copy = strata::kernels::q8_one_copy_matrix_ok(
+                    packable, strata::kernels::native_q8_0_one_copy(), !merged_parents.count(tensor.name),
+                    ::strata::geo::kQwen4, std::getenv("SAGUARO_Q8_ONE_COPY"), kHipBuild, std::getenv("SAGUARO_DENSE_MMQ"));
                 std::vector<uint8_t> planes;
                 if (one_copy) {
                     planes.resize(bytes);
@@ -566,10 +579,29 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         if (packed_count)
             std::fprintf(stderr, "native dense: SAGUARO_Q8_PACKED=1 packed %zu Q8_0 matrices for decode (+%.1f MiB)\n",
                          packed_count, packed_bytes / 1048576.0);
-        if (one_copy_count)
-            std::fprintf(stderr, "native dense: SAGUARO_Q8_SM60=1 one copy: %zu Q8_0 matrices only in the packed layout "
-                                 "(decode and prompt read it), %.1f MiB of VRAM freed (SAGUARO_Q8_ONE_COPY=0 keeps both)\n",
-                         one_copy_count, one_copy_bytes / 1048576.0);
+        if (one_copy_count) {
+            const size_t packable_count = one_copy_count + packed_count;   // every packable matrix is one copy or a packed pair
+#if defined(SAGUARO_USE_HIP)
+            std::fprintf(stderr, "saguaro: Q8 one-copy: %zu of %zu dense Q8_0 matrices kept as packed planes only "
+                                 "(decode and prompt read them), %.1f MiB of VRAM freed for the expert cache "
+                                 "(SAGUARO_Q8_ONE_COPY=0 keeps both copies)\n",
+                         one_copy_count, packable_count, one_copy_bytes / 1048576.0);
+#else
+            std::fprintf(stderr, "native dense: SAGUARO_Q8_SM60=1 one copy: %zu of %zu Q8_0 matrices only in the packed "
+                                 "layout (decode and prompt read it), %.1f MiB of VRAM freed (SAGUARO_Q8_ONE_COPY=0 keeps both)\n",
+                         one_copy_count, packable_count, one_copy_bytes / 1048576.0);
+#endif
+        }
+#if defined(SAGUARO_USE_HIP)
+        else if (strata::kernels::native_q8_0_one_copy()) {
+            // one copy was asked for (SAGUARO_Q8_ONE_COPY=1, the packed kernel on) but no matrix took it: say why, so a
+            // run that meant to free the VRAM does not look like it did
+            const char* mmq = std::getenv("SAGUARO_DENSE_MMQ");
+            std::fprintf(stderr, "saguaro: Q8 one-copy: asked for but no matrix took it%s - the dense Q8_0 matrices keep both copies\n",
+                         mmq && mmq[0] == '1' ? " (SAGUARO_DENSE_MMQ=1: the prompt MMQ reads the GGUF layout, no planes reader)"
+                                              : " (no eligible dense Q8_0 matrix)");
+        }
+#endif
         scratch_ = scratch.release();
         bytes_ = total + hc_q8_bytes;
         allocated_ = allocated;

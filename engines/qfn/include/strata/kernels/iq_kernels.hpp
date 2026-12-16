@@ -118,6 +118,36 @@ void native_expert_set_expdec_params(const NativeExpertExpdecParams& p);
 NativeExpertExpdecParams native_expert_expdec_params();
 /// Whether EXPDEC has kernels for this layout's gate/up and down (the bench's check).
 bool native_expert_expdec_takes(const NativeExpertLayout& L, bool& gu, bool& down);
+/// SAGUARO_SM75_EXPERT_MMA (default off; docs/SETTINGS.md): a group with >= SAGUARO_SM75_EXPERT_MMA_MIN entries
+/// (default 8) of a native_expert_grouped call runs its Q4_K / Q5_K / Q6_K / Q8_0 gate/up and down on the INT8
+/// tensor cores (mma m8n8k16, compute capability 7.5+; CUDA only), the smaller groups on the dp4a kernels' bit-for-bit
+/// row dot in the same launch.  The float scale step regroups against the dp4a path - NOT bitwise (the integer side
+/// is exact; include/strata/kernels/sm75_mma.hpp's header comment says exactly which roundings differ), the opt-in
+/// class SAGUARO_MMQ_DP4A is.  Set before graph capture; captured graphs keep the kernels they captured.
+void native_expert_set_sm75_mma(int on);
+int native_expert_sm75_mma();
+/// Whether this switch has kernels for this layout (the bench's / the parity harness's check).
+bool native_expert_sm75_mma_takes(const NativeExpertLayout& L);
+
+/// The resolved SAGUARO_KQL bits (0 = off, 1 = gate/up staged, 2 = down staged, 3 = both): the startup line's
+/// first question (generate.cpp; the SAGUARO_ROUTE_WIN pattern).  0 keeps the line silent, the way the window
+/// router's does when its switch is off.
+int native_expert_kql_bits();
+
+/// The SAGUARO_KQL startup line's facts for one layer's format (generate.cpp; the SAGUARO_ROUTE_WIN pattern):
+/// what the staged decode family resolves to for it.  gu / down: the staged kernel (kql_gu_kernel /
+/// kql_down_kernel, iq_kernels.cu) takes this layer's half - false: the per-entry kernel runs it.  why_gu /
+/// why_down: the first gate the half fails when the bits cover it but the staged kernel does not take it
+/// (0 = none), in kql_gu_fits / kql_down_fits's own order: 1 SAGUARO_OLD_IQ_MMVQ (the older kernels),
+/// 2 the layer's shape is not the compiled geometry (k_geo_n x k_geo_ff), 3 the blob's NVFP4 tail,
+/// 4 Hadamard-folded experts, 5 the type is not one of the family's (gate/up Q4_K / Q5_K / Q8_0; down Q5_1 /
+/// Q8_0, and Q5_K on Qwen4).  `had_block` is the layer's down fold (0 = none), as verify.cpp sets it.
+struct KqlPick {
+    bool gu = false, down = false;
+    int why_gu = 0, why_down = 0;
+    int k_geo_n = 0, k_geo_ff = 0;   ///< the compiled geometry's expert shape, for the reason's text
+};
+KqlPick native_expert_kql_pick(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int had_block);
 /// `iq_mmvq` and `native_expert_grouped` decode each weight part once and apply it to every column / entry;
 /// true selects the older kernels that decode it again per column (SAGUARO_OLD_IQ_MMVQ=1 at startup).  Both give
 /// bitwise the same results.  Set before graph capture; captured graphs keep the kernels they captured.

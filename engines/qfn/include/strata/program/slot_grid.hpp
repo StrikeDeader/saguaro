@@ -102,4 +102,15 @@ inline std::vector<size_t> slot_grid_settle_off(const std::vector<int64_t>& lens
     return out;
 }
 
+/// The same rule at the solo path's hand-off to a slot (both knobs off): the slot gets this turn's checkpoint
+/// (`best_len`, its deepest prefix of the conversation) and beside it the deepest of `lens` - the conversation's
+/// checkpoints at or below where this turn's read began, which the caller has checked are prefixes of it -
+/// shallower than that one.  -> its index in `lens`, or -1 for none.
+inline ptrdiff_t handoff_old_point(const std::vector<int64_t>& lens, int64_t best_len) {
+    ptrdiff_t best = -1;
+    for (size_t i = 0; i < lens.size(); ++i)
+        if (lens[i] > 0 && lens[i] < best_len && (best < 0 || lens[i] > lens[(size_t) best])) best = (ptrdiff_t) i;
+    return best;
+}
+
 }  // namespace strata::program

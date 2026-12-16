@@ -113,7 +113,29 @@ endif()
 if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx11")
   target_compile_definitions(strata_hip_runtime INTERFACE SAGUARO_WMMA_GFX11=1)
 endif()
+# the same for gfx12 (RDNA4): the _gfx12 intrinsics (wmma_gemm.cu's F16 / BF16 dense GEMM) compile for a
+# gfx1200 / gfx1201 device pass only, and the host pass defines no __gfx12xx__ either
+if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx12")
+  target_compile_definitions(strata_hip_runtime INTERFACE SAGUARO_WMMA_GFX12=1)
+endif()
 target_link_libraries(strata_hip_runtime INTERFACE hip::host)
+# -munsafe-fp-atomics (idea from scoria): without it HIP compiles a float atomicAdd/atomicMax to a
+# compare-and-swap loop (scoria measured 20-45 us per kernel on gfx1100); with it the compiler emits the native
+# instruction. This engine's one float atomic is the router's skip_usage tally (src/kernels/cuda/native_router.cu,
+# a cudaMalloc device buffer - not host-mapped or fine-grained memory, where unsafe atomics are wrong), and every
+# other atomic in the tree is integer, which the flag does not touch. Wave32 RDNA only: the wave64 CDNA cards'
+# fine-grained-memory semantics differ, and the arch check above already refuses gfx9*, so the guard below never
+# trips today - it keeps the flag off if a CDNA arch is ever admitted here.
+set(_strata_hip_cdna OFF)
+foreach(_a IN LISTS SAGUARO_HIP_ARCH_LIST)
+  if(_a MATCHES "^gfx9")
+    set(_strata_hip_cdna ON)
+  endif()
+endforeach()
+if(NOT _strata_hip_cdna)
+  target_compile_options(strata_hip_runtime INTERFACE "$<$<COMPILE_LANGUAGE:HIP>:-munsafe-fp-atomics>")
+  message(STATUS "Strata: HIP wave32 RDNA: -munsafe-fp-atomics (float atomics as native instructions, not CAS loops; idea from scoria)")
+endif()
 # The shim renames the CUDA runtime to HIP, force-included into every host and device source. On Windows the host
 # compiler is ROCm's clang++ too (tools/hip/build_windows.bat: CMake refuses to mix cl.exe with Clang HIP), which takes
 # -include like it does on Linux; an MSVC-style front end (cl / clang-cl) takes /FI instead. Forward slashes, so /FI

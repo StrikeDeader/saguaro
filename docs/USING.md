@@ -173,6 +173,7 @@ curl -s localhost:8080/v1/responses -H "Authorization: Bearer $KEY" \
 | POST | `/api/tokens` | the context meter: a chat request's prompt size, nothing run |
 | GET | `/v1/strata/stream` | the web app's answer it reconnects to: `?id=`, `?from=` (chunk index) |
 | POST | `/v1/strata/cancel` | **own page** stops such a running answer: `{"id": ...}` |
+| POST | `/v1/cache/clear` | empties this server's conversation cache while the engine runs (Basalt #2576's shape; off without `SAGUARO_CACHE_CLEAR_API=1`, a 501 naming it): the Conversations rows and the sessions' records go, a row with a turn running stays and is counted; the answer carries what was cleared, what stayed in flight and what the engine still held |
 
 ### Per-turn records
 

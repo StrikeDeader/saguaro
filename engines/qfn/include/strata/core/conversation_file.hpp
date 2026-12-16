@@ -206,20 +206,28 @@ bool session_file_write(const std::string& path, const SavedConversation& meta, 
                         SessionStatus* status = nullptr);
 
 // The checkpoints worth a disk write.  SAGUARO_CKPT_SPREAD off (0): the deepest one (the next turn's resume point
-// when the live tail was rewritten) - earlier checkpoints only served edits further back and cost ~118 MB each at
-// this geometry.  On (the default): the SPREAD set (core::spread_keep: the newest two message starts, one checkpoint
+// when the live tail was rewritten) and the next deepest below it, its floor (session_floor_checkpoint): in a slot
+// that is the previous turn's end-of-prompt point (slot_grid_settle_off), where a history re-rendered without an
+// earlier turn's reasoning still matches - the chat template keeps reasoning only on and after the last user turn,
+// and agent clients drop it - so a conversation that comes back from disk with its older reasoning gone resumes
+// there instead of from 0.  Older checkpoints only serve edits further back and cost ~118 MB each at this
+// geometry.  On (the default): the SPREAD set (core::spread_keep: the newest two message starts, one checkpoint
 // every N tokens back to the start, and every pinned prefix), so a conversation restored from its file re-reads at
 // most ~N tokens wherever its client diverged, instead of the whole conversation (Q11).  Ascending indexes; see
 // session_checkpoint_indexes.
 std::vector<ConversationCheckpoint> session_checkpoints_to_save(const std::vector<ConversationCheckpoint>& chain);
 /// The chain indexes `session_checkpoints_to_save` selects: with the spread rule on, the kept ones ascending (the
 /// chain must be sorted by length, as every caller's is; an unsorted chain falls back to the deepest-only choice);
-/// with it off, the single index of `session_deepest_checkpoint`.  Empty for an empty chain.
+/// with it off, the index of `session_deepest_checkpoint` and of `session_floor_checkpoint` when there is one,
+/// ascending.  Empty for an empty chain.
 std::vector<size_t> session_checkpoint_indexes(const std::vector<ConversationCheckpoint>& chain);
 /// The same with the spacing named (`spacing` <= 0: the off rule), so a test pins both rules in one run.
 std::vector<size_t> session_checkpoint_indexes(const std::vector<ConversationCheckpoint>& chain, int64_t spacing);
 // The same choice without a copy (nullptr for an empty chain).
 const ConversationCheckpoint* session_deepest_checkpoint(const std::vector<ConversationCheckpoint>& chain);
+/// The off rule's second checkpoint: the deepest one shallower than `session_deepest_checkpoint`; nullptr when
+/// there is none, or when the chain holds a pinned prefix (then the file keeps that one alone, as before).
+const ConversationCheckpoint* session_floor_checkpoint(const std::vector<ConversationCheckpoint>& chain);
 /// Whether chain item `i` is one a session file carries - the same rule as `session_checkpoint_indexes` (pass the
 /// spacing, e.g. `checkpoint_spread_tokens()`), answered WITHOUT allocating: the save's RAM reclaim probes it while
 /// the preflight runs.  The chain must be sorted by length for the spread walk; an unsorted chain is the off rule,
@@ -231,7 +239,9 @@ inline bool session_save_selected(const std::vector<ConversationCheckpoint>& cha
     for (size_t j = 1; j < n; ++j) ascending = ascending && chain[j - 1].ids.size() < chain[j].ids.size();
     if (spacing <= 0 || !ascending) {
         const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain);
-        return deepest != nullptr && (size_t) (deepest - chain.data()) == i;
+        const ConversationCheckpoint* floor = session_floor_checkpoint(chain);
+        return (deepest != nullptr && (size_t) (deepest - chain.data()) == i) ||
+               (floor != nullptr && (size_t) (floor - chain.data()) == i);
     }
     if (i + 2 >= n) return true;            // the newest two are always the file's
     if (chain[i].pinned) return true;       // and every pinned prefix, wherever it sits
@@ -331,6 +341,7 @@ bool session_file_map(const std::string& path, const SessionFileIdentity& id, Sa
 // them).  `deepest` is empty when the file holds no checkpoint.
 struct SessionPeek {
     ConversationCheckpoint live, deepest;   // ids and imgs only
+    ConversationCheckpoint floor;           // the next deepest the file holds (ids and imgs only; empty: none)
     bool cvec = false;
     uint64_t bytes = 0;
     uint32_t version = 0;

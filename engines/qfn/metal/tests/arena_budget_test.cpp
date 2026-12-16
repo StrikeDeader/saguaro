@@ -130,14 +130,30 @@ int main() {
           "inactive file cache counts", arena_avail(6.3 * kGB, 0.07 * kGB, 10.4 * kGB, 0.1 * kGB, 14.1 * kGB));
     check(std::fabs(arena_avail(6.3 * kGB, 0.07 * kGB, 10.4 * kGB, 0.1 * kGB, 2.0 * kGB) - 8.37 * kGB) < 1e6,
           "inactive anonymous memory does not (only 2 GB file-backed)", arena_avail(6.3 * kGB, 0.07 * kGB, 10.4 * kGB, 0.1 * kGB, 2.0 * kGB));
-    // shared-machine mode: macOS's memory pressure on the streamed arena (pressure_step)
-    check(pressure_step(1, 0, 0, 8 * kGB, 0).give == 1.5 * kGB, "a warn: 1.5 GB back", pressure_step(1, 0, 0, 8 * kGB, 0).give);
-    check(pressure_step(2, 1, 500, 8 * kGB, 0).give == 4 * kGB, "a critical (even right after a warn): half the arena", pressure_step(2, 1, 500, 8 * kGB, 0).give);
-    check(pressure_step(1, 1, 1500, 8 * kGB, 0).give == 0, "the same warn within 2 s: nothing more", 0);
-    check(pressure_step(1, 1, 2500, 8 * kGB, 0).give == 1.5 * kGB, "a warn that lasts: 1.5 GB every 2 s", 0);
-    check(!pressure_step(0, 0, 9000, 6 * kGB, 2 * kGB).grow && pressure_step(0, 0, 11000, 6 * kGB, 2 * kGB).grow,
-          "normal for 10 s with slots given: grow back", 0);
-    check(!pressure_step(0, 0, 60000, 8 * kGB, 0).grow, "nothing given: nothing to grow", 0);
+    // shared-machine mode: macOS's memory pressure on the streamed arena (pressure_step); the M2 Max 32 GB's numbers
+    const double P = 34.4 * kGB;
+    auto st = [&](int lv, int was, double ms, double given, double pct, double pct_gave, double floor) {
+        return pressure_step(lv, was, ms, 8 * kGB, given, P, pct, pct_gave, floor);
+    };
+    check(st(1, 0, 0, 0, 18, -1, 18).give == 1.5 * kGB, "a warn: 1.5 GB back", st(1, 0, 0, 0, 18, -1, 18).give);
+    check(st(2, 1, 500, 0, 10, 18, 18).give == 4 * kGB, "a critical (even right after a warn): half the arena", st(2, 1, 500, 0, 10, 18, 18).give);
+    check(st(1, 1, 1500, 0, 18, 18, 18).give == 0, "the same warn within 2 s: nothing more", 0);
+    check(st(1, 1, 2500, 0, 18, 18, 18).give == 1.5 * kGB, "a warn that lasts, the give-back did not count: 1.5 GB more", 0);
+    check(st(1, 1, 2500, 0, 23, 18, 18).give == 0, "a warn that lasts after the give-back raised it 18 -> 23%: nothing", 0);
+    check(st(1, 1, 2500, 0, -1, -1, -1).give == 1.5 * kGB, "no share known: every 2 s as before", 0);
+    check(st(0, 0, 9000, 2 * kGB, 40, 18, 18).grow == 0, "normal under 10 s: no grow-back yet", 0);
+    check(st(0, 0, 60000, 0, 40, 18, 18).grow == 0, "nothing given: nothing to grow", 0);
+    check(st(0, 0, 60000, 2 * kGB, 22, 18, 18).grow == 0, "22% with warn at 18%: 1.4 GB above it, less than a step: nothing", 0);
+    check(std::fabs(st(0, 0, 11000, 8 * kGB, 40, 18, 18).grow - (0.22 * P - 1.5 * kGB)) < 1e6,
+          "40% with warn at 18%: all but a step of the 22% (6.1 GB)", st(0, 0, 11000, 8 * kGB, 40, 18, 18).grow);
+    check(st(0, 0, 60000, 2 * kGB, 40, 18, -1).grow == 0, "no warn seen: the pressure gave nothing back to grow", 0);
+    // the M2 Max 32 GB in the 4-conversation soak: footprint 21.4 GB with the configured 14.4 GB arena, 2-5 GB available
+    // (macOS's 7 GB keep never there: arena_grow refuses every grow-back); the cap is the 26.8 GB working set
+    ArenaMem m2{34.4 * kGB, 26.8 * kGB, 5.9 * kGB, 3.0 * kGB};
+    check(!arena_grow(m2, 3.0 * kGB, 1.5 * kGB), "M2 Max 32 GB, 3 GB available: the fill's rule grows nothing", 0);
+    check(pressure_regrow_fits(m2, 12.0 * kGB, 6.0 * kGB, 6.1 * kGB), "M2 Max: the arena 3 GB of 14.4 (12 GB held): 6 GB back", 0);
+    check(!pressure_regrow_fits(m2, 12.0 * kGB, 6.2 * kGB, 6.1 * kGB), "M2 Max: no more than pressure_step allows", 0);
+    check(!pressure_regrow_fits(m2, 25.0 * kGB, 1.5 * kGB, 6.1 * kGB), "M2 Max: 25 GB held: the cap (26.8 - 0.5) stops it", 0);
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

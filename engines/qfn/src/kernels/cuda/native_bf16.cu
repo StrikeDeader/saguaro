@@ -1,7 +1,9 @@
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/grid_pad.hpp"
 #include "s26_tsum.cuh"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/pdl.hpp"
+#include "strata/kernels/rdna_mall.hpp"   // SAGUARO_RDNA_MALL: the MALL residency policy's load helpers (nt_w)
 
 #include <cuda_runtime.h>
 #include <cstdlib>
@@ -45,7 +47,9 @@ __device__ __forceinline__ float mmvf_warp_sum(float value) {
 
 template <int BLOCK_SIZE>
 __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
-                                    float* __restrict__ y, int n_in) {
+                                    float* __restrict__ y, int n_in, int n_out, int nt_w = 0) {
+    // grid_pad (SAGUARO_GRID_PAD): a padded workgroup exits before it indexes any weight row
+    if (blockIdx.x >= (unsigned) n_out) return;
     const int t = threadIdx.x;
     const uint16_t* row = w + (size_t) blockIdx.x * n_in;
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
@@ -55,7 +59,8 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
     __syncthreads();
     float acc = 0.0f;
     for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
-        const uint32_t weight = weights2[pair];
+        // SAGUARO_RDNA_MALL: nt_w - the weight word reads non-temporal (the policy's main stream), else the plain load
+        const uint32_t weight = rdna_mall::ld_u32(weights2 + pair, nt_w != 0);
         const float2 input = inputs2[pair];
         // Match the two ordered multiply-adds in ggml_cuda_mad, not a pair sum followed by one add.
         acc = __fmaf_rn(f32_from_bf16((uint16_t) weight), input.x, acc);
@@ -76,7 +81,9 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
 // and block reductions), so each output is bit-identical to a bf16_f32_mmvf_kernel launch of its own.
 template <int BLOCK_SIZE, int NT, bool EXACT_T = true>
 __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const uint16_t* __restrict__ w,
-                                          float* y_, int64_t ldy, int n_in, int n_tok) {
+                                          float* y_, int64_t ldy, int n_in, int n_tok, int n_out, int nt_w = 0) {
+    // grid_pad (SAGUARO_GRID_PAD): a padded workgroup exits before it indexes any weight row
+    if (blockIdx.x >= (unsigned) n_out) return;
     const float* STRATA_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
     float* STRATA_PDL_RESTRICT y = y_;
     const int t = threadIdx.x;
@@ -97,12 +104,13 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
 #pragma unroll
     for (int q = 0; q < PRE; ++q) {
         const int pair = t + q * BLOCK_SIZE;
-        wpre[q] = pair < n_in / 2 ? __ldg(weights2 + pair) : 0u;
+        // SAGUARO_RDNA_MALL: nt_w - the prefetch's weight words read non-temporal, else the read-only __ldg as before
+        wpre[q] = pair < n_in / 2 ? (nt_w ? rdna_mall::ld_u32(weights2 + pair, true) : __ldg(weights2 + pair)) : 0u;
     }
     pdl_wait();
     int q = 0;
     for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE, ++q) {
-        const uint32_t weight = q < PRE ? wpre[q] : __ldg(weights2 + pair);
+        const uint32_t weight = q < PRE ? wpre[q] : (nt_w ? rdna_mall::ld_u32(weights2 + pair, true) : __ldg(weights2 + pair));
         const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
 #pragma unroll
         for (int k = 0; k < NT; ++k) {
@@ -143,12 +151,14 @@ template <int BLOCK_SIZE, int NT, int RPB, bool TS = false, bool AUX = false>
 __global__ void bf16_f32_mmvf_rows_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
                                           float* __restrict__ y, int64_t ldy, int n_in, int n_out, int n_tok,
                                           const uint16_t* __restrict__ w_aux = nullptr, float* __restrict__ y_aux = nullptr,
-                                          int64_t ldy_aux = 0) {
+                                          int64_t ldy_aux = 0, int nt_w = 0) {
     const int t = threadIdx.x;
     int o0 = blockIdx.x * RPB;
     if constexpr (AUX) {
         if (blockIdx.x == gridDim.x - 1) { w = w_aux; y = y_aux; ldy = ldy_aux; n_out = 1; o0 = 0; }
     }
+    // grid_pad (SAGUARO_GRID_PAD): a padded workgroup exits before it indexes any weight row
+    if (o0 >= n_out) return;
     __shared__ float partials[RPB][NT][32];
     if constexpr (BLOCK_SIZE > 32) {
         if (t < 32)
@@ -171,7 +181,9 @@ __global__ void bf16_f32_mmvf_rows_kernel(const float* __restrict__ x, int64_t l
 #pragma unroll
         for (int r = 0; r < RPB; ++r) {
             if (o0 + r >= n_out) break;
-            const uint32_t weight = reinterpret_cast<const uint32_t*>(w + (size_t) (o0 + r) * n_in)[pair];
+            // SAGUARO_RDNA_MALL: nt_w - the weight word reads non-temporal (the policy's main stream), else the plain load
+            const uint32_t weight = rdna_mall::ld_u32(reinterpret_cast<const uint32_t*>(w + (size_t) (o0 + r) * n_in) + pair,
+                                                      nt_w != 0);
             const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
 #pragma unroll
             for (int k = 0; k < NT; ++k) {
@@ -230,25 +242,26 @@ __global__ void bf16_f32_mmvf_rows_kernel(const float* __restrict__ x, int64_t l
 
 template <int B>
 void launch_rows(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_in, int n_out, int n_tok,
-                 cudaStream_t st, const uint16_t* w_aux = nullptr, float* y_aux = nullptr, int64_t ldy_aux = 0) {
+                 cudaStream_t st, const uint16_t* w_aux = nullptr, float* y_aux = nullptr, int64_t ldy_aux = 0,
+                 int nt_w = 0) {
     constexpr int RPB = 4;
     const unsigned nb = (unsigned) ((n_out + RPB - 1) / RPB);
     static const bool ts = [] { const char* v = std::getenv("SAGUARO_TSUM"); return v && v[0] == '1'; }();
     if (w_aux != nullptr) {   // S26 SAGUARO_LFUSE: + one aux row block
 #define S26_AUX(TSV) \
-        if (n_tok <= 4) bf16_f32_mmvf_rows_kernel<B, 4, RPB, TSV, true><<<nb + 1, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux); \
-        else bf16_f32_mmvf_rows_kernel<B, 8, RPB, TSV, true><<<nb + 1, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux);
+        if (n_tok <= 4) bf16_f32_mmvf_rows_kernel<B, 4, RPB, TSV, true><<<grid_pad_apply(nb) + 1, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux, nt_w); \
+        else bf16_f32_mmvf_rows_kernel<B, 8, RPB, TSV, true><<<grid_pad_apply(nb) + 1, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, w_aux, y_aux, ldy_aux, nt_w);
         if (ts) { S26_AUX(true) } else { S26_AUX(false) }
 #undef S26_AUX
         return;
     }
     if (ts) {
-        if (n_tok <= 4) bf16_f32_mmvf_rows_kernel<B, 4, RPB, true><<<nb, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok);
-        else bf16_f32_mmvf_rows_kernel<B, 8, RPB, true><<<nb, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok);
+        if (n_tok <= 4) bf16_f32_mmvf_rows_kernel<B, 4, RPB, true><<<grid_pad_apply(nb), B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, nullptr, nullptr, 0, nt_w);
+        else bf16_f32_mmvf_rows_kernel<B, 8, RPB, true><<<grid_pad_apply(nb), B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, nullptr, nullptr, 0, nt_w);
         return;
     }
-    if (n_tok <= 4) bf16_f32_mmvf_rows_kernel<B, 4, RPB><<<nb, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok);
-    else bf16_f32_mmvf_rows_kernel<B, 8, RPB><<<nb, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok);
+    if (n_tok <= 4) bf16_f32_mmvf_rows_kernel<B, 4, RPB><<<grid_pad_apply(nb), B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, nullptr, nullptr, 0, nt_w);
+    else bf16_f32_mmvf_rows_kernel<B, 8, RPB><<<grid_pad_apply(nb), B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok, nullptr, nullptr, 0, nt_w);
 }
 
 int mmvf_block_size(int64_t n_in) {
@@ -276,15 +289,16 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
         return false;
     const cudaStream_t st = (cudaStream_t) stream;
     const int ni = (int) n_in, no = (int) n_out;
+    const int nt_w = rdna_mall::nt_arg(w);   // SAGUARO_RDNA_MALL: the main BF16 stream, off for a hot-set pointer
     switch (mmvf_block_size(n_in)) {
-        case 32: launch_rows<32>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
-        case 64: launch_rows<64>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
-        case 96: launch_rows<96>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
-        case 128: launch_rows<128>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
-        case 160: launch_rows<160>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
-        case 192: launch_rows<192>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
-        case 224: launch_rows<224>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
-        default: launch_rows<256>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
+        case 32: launch_rows<32>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux, nt_w); break;
+        case 64: launch_rows<64>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux, nt_w); break;
+        case 96: launch_rows<96>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux, nt_w); break;
+        case 128: launch_rows<128>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux, nt_w); break;
+        case 160: launch_rows<160>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux, nt_w); break;
+        case 192: launch_rows<192>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux, nt_w); break;
+        case 224: launch_rows<224>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux, nt_w); break;
+        default: launch_rows<256>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux, nt_w); break;
     }
     const cudaError_t result = cudaGetLastError();
     if (result != cudaSuccess)
@@ -295,22 +309,23 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
-    if (n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
-        w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
-        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows, even n_in/ldx, aligned pointers");
+    if (n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || n_out > std::numeric_limits<int>::max() ||
+        (ldx & 1) != 0 || x == nullptr || w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
+        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows, even n_in/ldx, n_out <= INT_MAX, aligned pointers");
     const cudaStream_t st = (cudaStream_t) stream;
     static const bool rows = [] { const char* v = std::getenv("SAGUARO_MMVF_ROWS"); return v && v[0] == '1'; }();
+    const int nt_w = rdna_mall::nt_arg(w);   // SAGUARO_RDNA_MALL: the main BF16 stream, off for a hot-set pointer
     if (rows && n_out >= 64) {
         const int ni = (int) n_in, no = (int) n_out;
         switch (mmvf_block_size(n_in)) {
-            case 32: launch_rows<32>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
-            case 64: launch_rows<64>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
-            case 96: launch_rows<96>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
-            case 128: launch_rows<128>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
-            case 160: launch_rows<160>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
-            case 192: launch_rows<192>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
-            case 224: launch_rows<224>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
-            default: launch_rows<256>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
+            case 32: launch_rows<32>(x, ldx, w, y, ldy, ni, no, n_tok, st, nullptr, nullptr, 0, nt_w); break;
+            case 64: launch_rows<64>(x, ldx, w, y, ldy, ni, no, n_tok, st, nullptr, nullptr, 0, nt_w); break;
+            case 96: launch_rows<96>(x, ldx, w, y, ldy, ni, no, n_tok, st, nullptr, nullptr, 0, nt_w); break;
+            case 128: launch_rows<128>(x, ldx, w, y, ldy, ni, no, n_tok, st, nullptr, nullptr, 0, nt_w); break;
+            case 160: launch_rows<160>(x, ldx, w, y, ldy, ni, no, n_tok, st, nullptr, nullptr, 0, nt_w); break;
+            case 192: launch_rows<192>(x, ldx, w, y, ldy, ni, no, n_tok, st, nullptr, nullptr, 0, nt_w); break;
+            case 224: launch_rows<224>(x, ldx, w, y, ldy, ni, no, n_tok, st, nullptr, nullptr, 0, nt_w); break;
+            default: launch_rows<256>(x, ldx, w, y, ldy, ni, no, n_tok, st, nullptr, nullptr, 0, nt_w); break;
         }
         const cudaError_t result = cudaGetLastError();
         if (result != cudaSuccess)
@@ -319,13 +334,13 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     }
 #define STRATA_MMVF_M(N) case N: \
     switch (n_tok) { \
-        case 1: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 1, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok); break; \
-        case 2: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 2, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok); break; \
-        case 3: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 3, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok); break; \
-        case 4: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok); break; \
-        case 5: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 5, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok); break; \
-        case 6: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 6, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok); break; \
-        default: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok); break; \
+        case 1: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 1, true>, dim3(grid_pad_apply((unsigned) n_out)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out, nt_w); break; \
+        case 2: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 2, true>, dim3(grid_pad_apply((unsigned) n_out)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out, nt_w); break; \
+        case 3: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 3, true>, dim3(grid_pad_apply((unsigned) n_out)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out, nt_w); break; \
+        case 4: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, true>, dim3(grid_pad_apply((unsigned) n_out)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out, nt_w); break; \
+        case 5: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 5, true>, dim3(grid_pad_apply((unsigned) n_out)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out, nt_w); break; \
+        case 6: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 6, true>, dim3(grid_pad_apply((unsigned) n_out)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out, nt_w); break; \
+        default: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3(grid_pad_apply((unsigned) n_out)), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out, nt_w); break; \
     } break
     switch (mmvf_block_size(n_in)) {
         STRATA_MMVF_M(32); STRATA_MMVF_M(64); STRATA_MMVF_M(96); STRATA_MMVF_M(128);
@@ -348,8 +363,9 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
     const cudaStream_t st = (cudaStream_t) stream;
+    const int nt_w = rdna_mall::nt_arg(w);   // SAGUARO_RDNA_MALL: the main BF16 stream, off for a hot-set pointer
 #define STRATA_MMVF_CASE(N) case N: \
-    bf16_f32_mmvf_kernel<N><<<(unsigned) n_out, N, 0, st>>>(x, w, y, (int) n_in); break
+    bf16_f32_mmvf_kernel<N><<<grid_pad_apply((unsigned) n_out), N, 0, st>>>(x, w, y, (int) n_in, (int) n_out, nt_w); break
     switch (mmvf_block_size(n_in)) {
         STRATA_MMVF_CASE(32);
         STRATA_MMVF_CASE(64);

@@ -41,8 +41,12 @@ Baidu's own encoder, `serve/ernie55_encoding.py`) and tool calls work as for the
 stays 1 (no tensor parallel; the engine turns a `--tp` above 1 down at the preflight), and the config's `"gpu"` list
 may name several cards, the layers splitting over them - that works and is intended (the 2x Tesla P40 split in §6:
 the reads unchanged, decode 12-17% over the x8 card alone from the ~9x experts in VRAM, 5,422 against ~600 on one
-card).  Text only, one request at a time; the DSpark drafter, the n-gram lookup drafter, `--threads` and tensor
-parallel are off for this model.
+card).  Text only, one request at a time; the DSpark drafter, `--threads` and tensor
+parallel are off for this model.  The prompt-lookup (suffix) drafter is not: it runs by default (`--suffix-draft N`,
+3; `0` turns it off) - it proposes the tokens that followed an earlier repeat of the context, with no draft blocks
+of its own - so the bench line's drafts (the 33% / 81% of them accepted in §6's reports) are its own, not
+DSpark's (issue #9: the bench line mislabelled them DSpark, and this page said ERNIE drafts nothing; both corrected
+in 1.3.10).
 
 - **Contexts up to 1M on elastic caches**: the caches cost what a conversation writes, not what `--max-context`
   says (§4, `SAGUARO_DS4_ELASTIC_CONV`): a pool a card (`SAGUARO_DS4_ELASTIC_BUDGET_MB`, 256 by default) backs a conversation's
@@ -161,7 +165,8 @@ FMA), 200 GB of RAM in an LXC container, models on a PCIe 4.0 NVMe running at 3.
 
 **One card** ([#12](https://github.com/ksanislo/saguaro/issues/12), Bg983HjPD992), `--bench` on GPU0 (the x8 card):
 decode **11.5** tok/s (11.2-11.8), prompts **76** (2K) / **63** (8K) tok/s; the bench line says 128K DSpark, 33% of
-drafts accepted (this page says ERNIE drafts nothing - the reporter flagged the same discrepancy in the issue).  The
+drafts accepted (the drafts are the prompt lookup's - the bench line mislabelled them DSpark and this page said
+ERNIE drafts nothing; both corrected in 1.3.10, §2).  The
 94K-token document read at 56.7 tok/s (chunk 8192, about 28 minutes, no error); two 35-37K-token code reviews wrote
 about 9.3 tok/s on GPU0.  Prompt reads by card and `--prefill-chunk` (one 35K-token prompt, then a 94K-token one, a
 fresh slot folder each):
@@ -193,9 +198,13 @@ calls (71.6 / 51.7 / 53.3% against 71.3 / 49.5 / 52.7% on the three answers; dec
 11.4 / 11.6 / 11.8; the routed experts held in RAM 16,123 / 87.7 GB against 20,863 / 112.9 GB), which suggests the
 expert profile already puts the hot experts on the card.  `--bench`'s own prompt figures read low on the split
 (9 tok/s at 2K, 8 at 8K, flagged "prompt reuse seen") where the direct 35K test read 67 - the bench's prompt
-figures, not the read (they were 76 / 63 on one card).  Greedy output (temperature 0, thinking off, 200 tokens): one
+figures, not the read (they were 76 / 63 on one card): the bench's fixed prompts had been saved into the kept-
+conversation folder by an earlier `--bench` on the same pack (the engine keeps conversations by default), and the
+split run read them back - each prompt "read" the saved conversation's checkpoint and one new token.  Corrected in
+1.3.10: `--bench` starts every session with empty kept conversations (a throwaway folder), so its prompt figures
+are cold reads again.  Greedy output (temperature 0, thinking off, 200 tokens): one
 card alone was not repeatable on two of four short prompts, so those say nothing; of the two that repeated, the math
 answer was identical on the split and the capital answer diverged at character 97 into a near-synonym wording - the
 last-bits drift CONTRIBUTING describes when experts move between CPU and GPU, not a fault.  The bench lines report
-81% of drafts accepted on the split against 33% on one card.  (`SAGUARO_DS4_PROF=1` and `SAGUARO_DS4_CPU_STATS=1`
+81% of drafts accepted on the split against 33% on one card (the prompt lookup's own drafts, §2).  (`SAGUARO_DS4_PROF=1` and `SAGUARO_DS4_CPU_STATS=1`
 print zeros for every stage on ERNIE's decode path - the reporter's logs are attached in the issue.)

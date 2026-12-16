@@ -58,6 +58,15 @@ int main() {
             CHECK(kv.first != "SAGUARO_SH_STREAM" && kv.first != "SAGUARO_PF_GEMM" &&
                   kv.first != "SAGUARO_PF_FUSED");
         }
+        // The pending and opt-in items stay out of the table until their own card tests clear them (the house rule,
+        // grid_pad.hpp:14): SAGUARO_GRID_PAD (port-grid-pad; REPORT-port-grid-pad.md's A/B on our stack is the gate),
+        // SAGUARO_Q8_ONE_COPY (gfx12-q8-onecopy: opt-in on HIP by design, SETTINGS.md's row), and the two RDNA kernel
+        // switches PLAN-arch-rdna-kernels ships opt-in until the combined mortar card load prices them
+        // (SAGUARO_KQL, SAGUARO_WMMA_GEMM).
+        for (const auto& kv : t) {
+            CHECK(kv.first != "SAGUARO_GRID_PAD" && kv.first != "SAGUARO_Q8_ONE_COPY" &&
+                  kv.first != "SAGUARO_KQL" && kv.first != "SAGUARO_WMMA_GEMM");
+        }
         for (const char* w : {"SAGUARO_Q8_PACKED"}) {
             bool found = false;
             for (const auto& kv : t) found = found || (kv.first == w && kv.second == "1");

@@ -74,11 +74,15 @@ bool same_ck(const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
     return a.ids == b.ids && a.imgs == b.imgs && a.gdn == b.gdn && a.ple == b.ple && a.tails == b.tails &&
            a.dead == b.dead && a.block_pos == b.block_pos && a.used == b.used;
 }
-// what a file written with deepest_checkpoint_only holds of `a`, against what was read back
+// what a file written with deepest_checkpoint_only holds of `a` (the off rule: the deepest and its floor),
+// against what was read back
 bool same(const SavedConversation& a, const SavedConversation& b) {
+    const std::vector<size_t> pick = session_checkpoint_indexes(a.checkpoints, 0);
     if (a.geometry != b.geometry || a.layer_lo != b.layer_lo || a.layer_hi != b.layer_hi || a.cvec != b.cvec ||
-        !same_ck(a.live, b.live) || b.checkpoints.size() != 1 || !same_ck(a.checkpoints.back(), b.checkpoints[0]) ||
+        !same_ck(a.live, b.live) || b.checkpoints.size() != pick.size() ||
         a.kv.size() != b.kv.size() || a.stage_images.size() != b.stage_images.size()) return false;
+    for (size_t j = 0; j < pick.size(); ++j)
+        if (!same_ck(a.checkpoints[pick[j]], b.checkpoints[j])) return false;
     for (size_t l = 0; l < a.kv.size(); ++l) {
         const auto &x = a.kv[l], &y = b.kv[l];
         if (x.format != y.format || x.cells != y.cells || x.heads != y.heads || x.head_dim != y.head_dim ||
@@ -148,6 +152,7 @@ int main() {
         check(session_log_peek(path("s"), id, pk, err) && pk.live.ids == s.live.ids && pk.live.imgs == s.live.imgs &&
                   pk.deepest.ids == s.checkpoints.back().ids && pk.version == 3 && !pk.cvec &&
                   pk.bytes == fs::file_size(path("s")), "the index's view: live and deepest ids");
+        check(pk.floor.ids == s.checkpoints.front().ids, "the index's view: the floor's ids (the next deepest)");
     }
     {   // the next turns append only what is new
         const SavedConversation a = conv(4000, 1), b = conv(4400, 1), c = conv(4500, 1);

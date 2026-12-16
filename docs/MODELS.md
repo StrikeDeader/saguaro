@@ -461,6 +461,9 @@ the 35B splits its layers across the cards when one card does not hold its exper
 - **Drafting and pictures:** the engine drafts with QFN's MTP drafter, built at load from the MTP block inside every
   unsloth quant (blk.40, `--mtp <shard 1>`, beside `--spec 3 --spec-min-p 0.5`); ggml-org's Q8_0 has none, so for it the
   setup downloads the drafter's own file (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2 GB, `--mtp FILE`). Every backend drafts.
+  Qwen's 12-07 updated MTP weights (unsloth's re-upload, "Update MTP weights (1207)" - the bytes the standalone
+  `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` carries) load with `--mtp <file>`: on a 2x Tesla P40 split they measured +5-7 %
+  decode on new code and about the same on edits, with no retuning (user report, issue #4).
   `--drafting off` leaves it out. Pictures are on: the setup downloads the vision tower (`mmproj-F16.gguf`, 0.9 GB) and
   builds the picture reader (vision-qfn) as for Qwen3.8-Flash-Next; the engine lends it room from its batch slots
   (`"parallel"` 2 or more) or, on one NVIDIA card answering one request at a time, from a `--vram-elastic` expert

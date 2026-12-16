@@ -847,7 +847,7 @@ void put_all(Out& o, const SavedConversation& s, const std::vector<SessionKvSour
         put_payload(o, s.stage_images[k], stage_sources ? &(*stage_sources)[k] : nullptr, pick);
 }
 
-// SessionWriteOptions::deepest_checkpoint_only: the checkpoints a file carries - the deepest one, or with
+// SessionWriteOptions::deepest_checkpoint_only: the checkpoints a file carries - the deepest one and its floor, or with
 // SAGUARO_CKPT_SPREAD on (the default) the spread set (session_checkpoint_indexes) - written for every stage (the
 // stages' lists are parallel: conversation_checkpoints_split); none when they do not line up
 std::vector<size_t> deepest_pick(const SavedConversation& s) {
@@ -1378,8 +1378,14 @@ std::vector<size_t> session_checkpoint_indexes(const std::vector<ConversationChe
             }
         return spread_keep(lens.data(), lens.size(), spacing, 2, pins.get());
     }
-    if (const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain))
-        out.push_back((size_t) (deepest - chain.data()));
+    // the off rule: the deepest, and beside it the floor (session_floor_checkpoint), in the chain's order
+    const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain);
+    if (deepest == nullptr) return out;
+    out.push_back((size_t) (deepest - chain.data()));
+    if (const ConversationCheckpoint* floor = session_floor_checkpoint(chain)) {
+        out.push_back((size_t) (floor - chain.data()));
+        std::sort(out.begin(), out.end());
+    }
     return out;
 }
 
@@ -1403,6 +1409,17 @@ const ConversationCheckpoint* session_deepest_checkpoint(const std::vector<Conve
     for (const auto& c : chain)
         if ((!any_pinned || c.pinned) && (!deepest || c.ids.size() > deepest->ids.size())) deepest = &c;
     return deepest;
+}
+
+const ConversationCheckpoint* session_floor_checkpoint(const std::vector<ConversationCheckpoint>& chain) {
+    const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain);
+    if (deepest == nullptr) return nullptr;
+    const ConversationCheckpoint* floor = nullptr;
+    for (const auto& c : chain) {
+        if (c.pinned) return nullptr;   // (a pinned prefix is the file's one resume point, as before)
+        if (c.ids.size() < deepest->ids.size() && (!floor || c.ids.size() > floor->ids.size())) floor = &c;
+    }
+    return floor;
 }
 
 uint64_t session_save_peak_bytes_total(uint64_t checkpoints_bytes, const SessionSaveLive& live) {
@@ -1613,7 +1630,12 @@ bool session_file_peek(const std::string& path, const SessionFileIdentity& id, S
     for (uint64_t i = 0; i < n; ++i) {
         ConversationCheckpoint c;
         if (!head(c, true)) return fail("payload ends early (checkpoint)");
-        if (c.ids.size() > p.deepest.ids.size()) p.deepest = std::move(c);
+        if (c.ids.size() > p.deepest.ids.size()) {
+            p.floor = std::move(p.deepest);
+            p.deepest = std::move(c);
+        } else if (c.ids.size() < p.deepest.ids.size() && c.ids.size() > p.floor.ids.size()) {
+            p.floor = std::move(c);
+        }
     }
     out = std::move(p);
     return true;

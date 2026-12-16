@@ -170,7 +170,16 @@ def drafting_choice(args, env: dict, engine_lines, answers, family: str = "") ->
         if family in ("glm", ""):
             said = "MTP" if "glm mtp:" in text else "DFlash2" if "glm dflash" in text else ""
         elif family == "deepseek":           # (the CLI's 'dspark: ...' line, the server's '... (DSpark 12 of 20)')
-            said = "DSpark" if re.search(r"^dspark|\(dspark \d", text, re.M) else ""
+            # (issue #9: the per-request line's DSpark share is the drafter's own - zero when the prompt lookup
+            #  drafts alone (ERNIE: the engine turns DSpark off, the suffix drafter runs by default,
+            #  --suffix-draft) - and a line merely carrying '(dspark 0 of 0)' made the bench say DSpark for
+            #  lookup drafts (the 2x P40 reports: "DSpark, 33% / 81% of drafts accepted").  Name what drafted.)
+            m_ds = re.search(r"\(dspark (\d+) of (\d+)", text)
+            m_lk = re.search(r"prompt lookup: (\d+) rounds", text)
+            if (m_ds is not None and int(m_ds.group(1)) + int(m_ds.group(2)) > 0) or re.search(r"^dspark", text, re.M):
+                said = "DSpark"
+            elif (m_lk is not None and int(m_lk.group(1)) > 0) or m_ds is not None:
+                said = "prompt lookup"
         elif family == "qfn":                # (QFN's INFO line: mtp=1 when its --mtp folder loaded a drafter;
             #  mtp_max=1 when its drafts are off (--mtp-max-t 1: windows of one token, prompt-lookup drafts only);
             #  no INFO line seen: what the config's args say.  Which drafter --mtp names is the folder: CYBER-FROST's
@@ -1466,6 +1475,26 @@ def throwaway_conversations(cfg: dict, folder: Path, family: str = "") -> dict:
                     a[i + 1:i + 2] = [str(folder)]
             c[key] = a
     return c
+
+
+# the one throwaway folder a plain --bench run's session keeps its conversations in (under .bench-builds, git-
+# ignored, removed with the run)
+BENCH_CONV_DIR = Path(".bench-builds") / "conversations" / "bench"
+
+
+def bench_session_conversations(cfg: dict, family: str, root: Path) -> dict:
+    """The config one plain --bench session starts with: throwaway_conversations pointed at a fresh folder under
+    root/.bench-builds - leftovers of a crashed run removed first, so the session reads no conversation at all.
+    A plain --bench ran on the config's own kept-conversation folder, and the engine keeps conversations by
+    default (SAGUARO_DS4_SLOT_KEEP, the pack's slots): a run saved the bench's own fixed prompts there, and the
+    next run on the same pack took them back - the prompts "read" the conversation's pre-last-token checkpoint
+    and one new token, ~7-9 tok/s prompt lines and "prompt reuse seen" (issue #9: the 2x P40 split's --bench
+    read its 2K / 8K prompts back from the folder the one-card run kept, 9 / 8 tok/s where the read itself ran
+    67).  --compare got throwaway folders on 12-01 (defect 1); the plain run gets them too, and the user's own
+    conversations are neither read by a bench nor written to it.  The caller removes the folder with the run."""
+    conv = root / BENCH_CONV_DIR
+    shutil.rmtree(conv, ignore_errors=True)   # (a crashed run's leftovers: never read back)
+    return throwaway_conversations(cfg, conv, family)
 
 
 def start_command(root: Path, cfg: dict, cfg_file: Path):

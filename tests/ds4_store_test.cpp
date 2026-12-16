@@ -5,10 +5,13 @@
 // order (hits at once, each miss as its read lands, a failed read read in place), put() and acquire(); and layers of
 // different sizes: each expert's slot its own size, the budget spent by those bytes, eviction within a size, RAM
 // given back across sizes, two layers of one size whose matrices split it otherwise, the room kept (in the budget and
-// in RAM) for a size that holds none.
+// in RAM) for a size that holds none.  And the recent-pick guess signal (src/ds4/ds4_prefetch_recent.hpp,
+// SAGUARO_DS4_PREFETCH_RECENT): the ring's most-recent-picks order, the recents-then-heat candidates, and the
+// store's queue over guesses fed in that order (a guessed read that becomes demand promoted, stale ones dropped).
 // Usage: ds4_store_test [dir] (the fake model's files are written there, ~2 MB, and removed; default: the current
 // directory - a file system that enforces O_DIRECT's alignment, ext4 or xfs, tests the unbuffered reads for real).
 // Build: g++ -std=c++17 -O2 -pthread -I src/ds4 tests/ds4_store_test.cpp
+#include "ds4_prefetch_recent.hpp"
 #include "ds4_store.hpp"
 
 #if !defined(_WIN32)
@@ -416,6 +419,102 @@ void test_queue(const Model& m) {
         EXPECT(wait_for([&] { return st.has(0, 5) && st.has(2, 6); }));
         EXPECT(st.held() == 3);
     }
+}
+
+// SAGUARO_DS4_PREFETCH_RECENT (ds4_prefetch_recent.hpp): the ring keeps each layer's most recent picks, newest
+// first and distinct (a re-pick moves an expert to the front, stamped with the window that picked it), and the
+// candidate order is the recents then the heat, deduped, at most 2 * keep (qfn_prefetch.cpp's list_locked)
+void test_prefetch_recent_book() {
+    using maya::ds4::RecentPicks;
+    using maya::ds4::prefetch_candidates;
+    RecentPicks rp;
+    rp.init({8, 8}, 3);
+    EXPECT(rp.keep() == 3);
+    std::vector<int> out;
+    rp.list(0, out);
+    EXPECT(out.empty());   // (cold start: nothing recorded, nothing to guess)
+    const int w1[3] = {5, 3, 9};   // (9 out of the layer's range: not kept)
+    rp.record(0, w1, 3, 10);
+    out.clear();
+    rp.list(0, out);
+    EXPECT(out.size() == 2 && out[0] == 3 && out[1] == 5);   // (the last recorded of a window leads)
+    EXPECT(rp.last(0, 5) == 11 && rp.last(0, 3) == 11 && rp.last(0, 9) == 0);   // (the stamp: win + 1)
+    const int w2[2] = {3, 4};
+    rp.record(0, w2, 2, 11);
+    out.clear();
+    rp.list(0, out);
+    EXPECT(out.size() == 3 && out[0] == 4 && out[1] == 3 && out[2] == 5);   // (3 re-picked: to the front; 4 newest)
+    const int w3[1] = {7};
+    rp.record(0, w3, 1, 12);
+    out.clear();
+    rp.list(0, out);
+    EXPECT(out.size() == 3 && out[0] == 7 && out[1] == 4 && out[2] == 3);   // (the ring keeps the last 3: 5 gone)
+    rp.record(1, w3, 1, 12);
+    out.clear();
+    rp.list(1, out);
+    EXPECT(out.size() == 1 && out[0] == 7);   // (another layer's pick does not leak into layer 0's list)
+    // the candidates: the recents first (newest first), then the heat, deduped, at most 2 * keep
+    std::vector<int> heat = {3, 6, 7, 1, 2, 0, 5};   // (3 and 7 are recent already; 0 and 5 past the cap)
+    std::vector<int> cand;
+    prefetch_candidates(rp, 0, heat, cand);
+    EXPECT(cand.size() == 6 && cand[0] == 7 && cand[1] == 4 && cand[2] == 3 && cand[3] == 6 && cand[4] == 1 &&
+           cand[5] == 2);   // ([7, 4, 3] then 6, 1, 2 - 0 and 5 are 2 * keep past)
+    prefetch_candidates(rp, 0, {}, cand);
+    EXPECT(cand.size() == 3 && cand[0] == 7);   // (no heat: the recents alone)
+    RecentPicks off;
+    off.init({8}, 0);
+    const int w4[1] = {1};
+    off.record(0, w4, 1, 0);
+    prefetch_candidates(off, 0, {2}, cand);
+    EXPECT(cand.empty());   // (the switch off: nothing recorded, nothing handed)
+    EXPECT(off.picks == 0);
+}
+
+// the same signal through the store: the guesses arrive in the recent-pick order (the recents newest first, then
+// the heat, then the gate's); the queue's rules are the store's as before - a guessed read that becomes demand is
+// promoted ahead of the other guesses, a guess still queued once the token is past its layer is dropped unread
+void test_prefetch_recent_queue(const Model& m) {
+    Gate gate;
+    Mk k;
+    k.readers = 1;
+    k.gate = &gate;
+    ExpertStore st;
+    EXPECT(make_store(m, k, st));
+    // layer 0's recents (newest first): 5, then 3; the gate's guesses add 6 and 7 - fed in that order
+    gate.close(0, 5);
+    EXPECT(st.guess(0, 5));
+    EXPECT(wait_for([&] { return gate.count() == 1; }));   // (the reader holds 5's first read)
+    EXPECT(st.guess(0, 3));
+    EXPECT(st.guess(0, 6));
+    EXPECT(st.guess(0, 7));
+    // the token arrives at layer 0: its picks are the recent 3 (its guess becomes demand) and 4 (a miss)
+    const int d[2] = {3, 4};
+    ExpertStore::Hold h;
+    st.begin(0, d, 2, h);
+    EXPECT(h.st[0] == ExpertStore::kMiss && h.st[1] == ExpertStore::kMiss);
+    EXPECT(st.counts().guess_used.load() == 1);   // (3: its guess asked for)
+    EXPECT(st.cancel_stale(1) == 2);   // (6 and 7 - still all queued: dropped unread; 5 is being read: it finishes)
+    EXPECT(st.counts().cancelled.load() == 2);
+    gate.open(0, 5);
+    std::vector<int> out;
+    while (st.next(h, out, true)) {
+    }
+    EXPECT(h.st[0] == ExpertStore::kHit && h.st[1] == ExpertStore::kHit);
+    st.release(h);
+    EXPECT(wait_for([&] { return st.has(0, 3) && st.has(0, 5) && st.has(0, 4); }));
+    const std::vector<ExpertStore::ReadNote> n = gate.seen();
+    EXPECT(n.size() == 9);   // (5's three, 3's three, 4's three - 6's and 7's dropped unread)
+    for (const auto& x : n) EXPECT(!(x.layer == 0 && (x.e == 6 || x.e == 7)));
+    // (the order: 5's first read (held), then 3's three - the promoted guess, ahead of the queue's rest - then
+    //  4's three (the demand read), then 5's other two)
+    EXPECT(n[0].layer == 0 && n[0].e == 5 && n[0].guess);
+    EXPECT(n[1].layer == 0 && n[1].e == 3 && !n[1].guess);
+    EXPECT(n[2].layer == 0 && n[2].e == 3 && !n[2].guess);
+    EXPECT(n[3].layer == 0 && n[3].e == 3 && !n[3].guess);
+    EXPECT(n[4].layer == 0 && n[4].e == 4 && !n[4].guess);
+    EXPECT(n[7].layer == 0 && n[7].e == 5 && n[7].guess);
+    EXPECT(n[8].layer == 0 && n[8].e == 5 && n[8].guess);
+    EXPECT(st.held() == 3);   // (3, 4, 5)
 }
 
 void test_preload(const Model& m) {
@@ -1274,6 +1373,8 @@ int main(int argc, char** argv) {
     test_lfu(m);
     test_pinned(m);
     test_queue(m);
+    test_prefetch_recent_book();
+    test_prefetch_recent_queue(m);
     test_preload(m);
     test_shrink(m);
     test_split(m);

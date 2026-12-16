@@ -2388,8 +2388,10 @@ class StrataEngine:
         (the one holding the prompt's start, else empty, else least recent), then the slot's own BT lines until
         BDONE.  A slot left alone decodes at solo speed in place, on its own sessions, so there is no solo-vs-slot split and no copy between the two homes
         either way.  PLAN-solo-loop-removal step 4: the main context's solo leg is gone with the engine's decode
-        loop - an admission a slot could not hold (BADM 0 ram / solo) waits for a running request to end and tries
-        a slot again; with nothing running to give its memory back, it fails.  Several requests run at once; the
+        loop - an admission a slot could not hold (BADM 0 ram / solo) waits for a running request to end, or for
+        the engine's own give to complete (paul-kv-giveway-164k-2, RCA item C: it is never failed for memory -
+        ContextTooLong and device faults are the only request-time refusals left), and tries a slot again.  Several
+        requests run at once; the
         control lines (prompt reading, admission) are taken one request at a time - and a long prompt read gives way
         at a chunk boundary to a waiting request with a much shorter prompt (#656: `BYIELD <slot>`; the part read
         waits in a slot and the read goes on after).  A consumer that stops early leaves the engine in step: an
@@ -2616,8 +2618,9 @@ class StrataEngine:
                     # conversation the main-context read left there.  The engine's marker says which refusal:
                     # 'ram' (no RAM to pin the slot's context) or 'solo' (no VRAM / no slot budget - the card's
                     # expert cache gave all it can).  The main context's solo leg is gone with the decode loop:
-                    # the request waits for a running one to end and tries a slot again (its prompt is read
-                    # again into it); with nothing running to give its memory back, it fails.
+                    # the request waits for a running one to end - or, with nothing running, for the engine's own
+                    # give to complete (paul-kv-giveway-164k-2, RCA item C) - and tries a slot again (its prompt
+                    # is read again into it); it is never failed for memory.
                     adm_why = self._ctl_result[2] if self._ctl_result and len(self._ctl_result) >= 3 else None
                     if not cont and adm_why in ("ram", "solo"):
                         self.ctl.release()
@@ -2791,6 +2794,8 @@ class StrataEngine:
 
     ROOM_ELDER_TRIES = 3      # PLAN-room-wait-bound: a request no slot has memory for becomes an elder after this
     ROOM_ELDER_WAIT_S = 60.0  # many refusals, or after this long waiting for room - whichever is first
+    NO_ROOM_WAIT_S = 2.0      # paul-kv-giveway-164k-2 (RCA item C): with nothing running, how long a request waits
+                              # for the engine's own give to complete before a slot is tried again
 
     def _room_elder_set(self, cancel) -> None:
         """PLAN-room-wait-bound: this request has waited for room long enough (or too many times): from now on new
@@ -2811,14 +2816,17 @@ class StrataEngine:
     def _leave_slot(self, slot: int, why: str, cancel, left: int, tries: int = 0, since: float = 0.0, plen: int = 0):
         """A slot has no memory for its request: the slot is freed, and the request waits until one of the requests
         that was running ends - that gives its memory back - yielding None heartbeats, then a slot is tried again.
-        With nothing running there is no memory coming back (the admission already gave the card all it can), so the
-        request fails.  Always returns False: a slot is tried again - the main context is no longer a home (PLAN-solo-
-        loop-removal step 4).  `tries`: how many times a slot has refused this request's memory, `since`: when it
-        first waited for room - after ROOM_ELDER_TRIES refusals or ROOM_ELDER_WAIT_S seconds (whichever is first) the
-        request becomes an elder: new requests that have not started wait behind it (_room_elder_set), so the running
-        ones end and it gets the room.  `plen`: the prompt's tokens - a conversation that cannot fit the context even
-        alone (PLAN-room-wait-bound) is refused at once with its sizes, not waited for.  Call it without the control
-        lines; the slot is the caller's no more."""
+        With nothing running the engine's own give may still be completing (a settle parking conversations, the RAM
+        tier giving, a card still busy), so the request waits NO_ROOM_WAIT_S for that course - heartbeats out - and
+        is then handed back for another slot try: it is NEVER failed for memory (paul-kv-giveway-164k-2, RCA item C:
+        a conversation within --max-context is not refused at request time; ContextTooLong and device faults are the
+        only request-time refusals left).  Always returns False: a slot is tried again - the main context is no
+        longer a home (PLAN-solo-loop-removal step 4).  `tries`: how many times a slot has refused this request's
+        memory, `since`: when it first waited for room - after ROOM_ELDER_TRIES refusals or ROOM_ELDER_WAIT_S seconds
+        (whichever is first) the request becomes an elder: new requests that have not started wait behind it
+        (_room_elder_set), so the running ones end and it gets the room.  `plen`: the prompt's tokens - a conversation
+        that cannot fit the context even alone (PLAN-room-wait-bound) is refused at once with its sizes, not waited
+        for.  Call it without the control lines; the slot is the caller's no more."""
         self.slot_live[slot] = None
         with self.slot_cv:
             self.slot_busy[slot] = False
@@ -2836,29 +2844,41 @@ class StrataEngine:
         print(f"[saguaro] slot {slot} could not hold this conversation"
               f" ({'no RAM' if why == 'ram' else 'no VRAM / no slot budget'}): it "
               + (f"waits for one of {len(before)} running requests to end" if before else
-                 "fails: nothing else runs to give its memory back, and the admission already rested the parked "
-                 "conversations and shrank the cache before it refused"), flush=True)
+                 "waits for the engine's own give to complete, then tries a slot again (a conversation within the "
+                 "context is never refused for memory)"), flush=True)
         self.no_room += 1
         try:
             beat = time.monotonic()
+            idle_since = 0.0 if before else time.monotonic()   # (nothing ran when this wait began: item C's wait)
             while not cancel.is_set():
                 if not self.alive():                    # (exit_code() waits for the end of a running one)
                     raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
                 if (tries >= self.ROOM_ELDER_TRIES
                         or (since and time.monotonic() - since >= self.ROOM_ELDER_WAIT_S)):
                     self._room_elder_set(cancel)        # new requests wait behind it from here on
+                retry = False
                 with self.slot_cv:
                     if any(not self.slot_busy[b] or self.slot_live[b] is not live for b, live in before.items()):
                         return False                    # a request ended: its memory is back, a slot is tried again
                     if not before:
-                        break                           # nothing runs and nothing ended: no room is coming back
-                    self.slot_cv.wait(timeout=0.5)
+                        # paul-kv-giveway-164k-2 (RCA item C): nothing is running, but the engine's own give may
+                        # still be completing - the request waits its course here (heartbeats out below), then the
+                        # caller tries a slot again and the engine's give has completed.  It is never failed for
+                        # memory: ContextTooLong and device faults are the only request-time refusals left.
+                        if time.monotonic() - idle_since >= self.NO_ROOM_WAIT_S:
+                            retry = True
+                        else:
+                            self.slot_cv.wait(timeout=0.2)
+                    else:
+                        self.slot_cv.wait(timeout=0.5)
+                if retry:
+                    yield None                          # a heartbeat on every retry: the wait never goes silent
+                    return False
                 if time.monotonic() - beat >= 10.0:
                     beat = time.monotonic()
                     yield None
             else:
                 return False                            # cancelled: the caller's cancel check ends the request
-            raise_bad_finish("ram" if why == "ram" else "vram")
         finally:
             self.no_room -= 1
 

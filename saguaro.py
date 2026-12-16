@@ -118,6 +118,8 @@ import qwen4_fit as Q4F  # noqa: E402  the Qwen4 family on saguaro-qfn: its cata
 import ram_budget as RB  # noqa: E402  "How much RAM can Saguaro use?": the shared question's rule and words
 import host_mem as HM  # noqa: E402  "How much RAM may this process use?": MemAvailable under the cgroup limits of a
 #  container or a systemd slice (port-cgroup-free-mem; the C++ twin the engines go through is maya/platform/host_ram.hpp)
+import build_stamp as BS  # noqa: E402  the engine build stamp (PLAN-build-stamp-1310): one hash of everything an
+#  engine target is built from, compiled into it, written to build/<target>.stamp, and --update's clean-rebuild rule
 
 WIN = S.WIN
 ME = "START-SAGUARO.bat" if WIN else "./saguaro.sh"      # how this is started, for the messages
@@ -634,6 +636,18 @@ DS4_QUANTS = {"gguf-q8": "UD-Q8_K_XL", "gguf-q4": "UD-Q4_K_XL", "maya-s": "Maya-
               "abliterated-256g": "Mix-256G", "gguf-iq1_s": "UD-IQ1_S", "gguf-iq1_m": "UD-IQ1_M",
               "gguf-iq2_xxs": "UD-IQ2_XXS", "gguf-q2_k_xl": "UD-Q2_K_XL", "gguf-iq3_xxs": "UD-IQ3_XXS",
               "gguf-iq3_s": "UD-IQ3_S", "gguf-q3_k_xl": "UD-Q3_K_XL"}
+# DeepSeek-V4.1-Flash-1214: DeepSeek's 2026-12 checkpoint, the successor of DeepSeek-V4.1-Flash-1017 - the same
+# deepseek41 architecture, the same engine (saguaro-ds4) and the same UD-IQ2_XXS layout (6 shards, the Engram tables
+# Q5_K in the last shard), a new checkpoint's weights, its own chat template (it changed tool calling: parallel tool
+# calls, so the pack writes the GGUF's own tokenizer.chat_template for it) and its own DSpark drafter (a dflash GGUF,
+# converted to dspark.bin + dspark.json by tools/ds4/drafter_pack_gguf.py).  Its own model id: --model
+# DeepSeek-V4.1-Flash-1214; its files pinned in download_gguf.json's "DeepSeek-V4.1-Flash-1214" section (the manager's
+# at /opt/llm/models/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS, --model-dir).  One quant: UD-IQ2_XXS (--ds4-quant
+# gguf-iq2_xxs, the same key 1017's uses; the manifest section and the model folder tell the two checkpoints apart).
+DS4_1214 = "DeepSeek-V4.1-Flash-1214"
+DS4_1214_SECTION = "DeepSeek-V4.1-Flash-1214"        # the key in tools/ds4/download_gguf.json holding its files
+DS4_1214_QUANT = "gguf-iq2_xxs"                      # its one quant (UD-IQ2_XXS)
+DS4_1214_MODEL_NAME = "deepseek-v4.1-flash-1214"     # the config's model_name (the API's id)
 DS4_MAYA = ("maya-s", "maya-m", "maya-xs")
 # unsloth's UD-Q4_K_XL is no longer in the setup's list (the owner, v1.1.34): --ds4-quant gguf-q4 and an install of it
 # work as before; the list shows it only on a PC that has it set up
@@ -2031,10 +2045,13 @@ def check_intel_pc(a) -> dict:
             "yes": bool(getattr(a, "yes", False) or getattr(a, "check", False))}
 
 
-def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: str = "saguaro-ik2") -> dict | None:
+def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: str = "saguaro-ik2",
+                         clean: bool = False) -> dict | None:
     """The Intel build of `target` in build-sycl/: CMake + Ninja with oneAPI's DPC++ compiler (icx on Windows, inside
     Visual Studio's environment; icpx on Linux), in the environment oneAPI's setvars gives.  The stamp keeps the
     runtime's folders (lib_dirs: the engine starts without setvars).  soft: an update's rebuild (refresh_engine).
+    clean (PLAN-build-stamp-1310 item 2): --clean-first drops the target's objects before building - the clean
+    rebuild of the shared build-sycl/ folder (UPDATE 1: a stamp mismatch never rebuilds incrementally).
 
     oneMKL (the engine's product path where its libraries are found): the engine looks first in a folder `mkl`
     beside itself (build-sycl/mkl), then on PATH / MKLROOT (Linux: the library path, MKLROOT's lib), and runs its
@@ -2061,6 +2078,12 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
             f"-DCMAKE_CXX_COMPILER={comp.as_posix()}", "-S", str(ROOT), "-B", str(BUILD),
             "-DCMAKE_BUILD_TYPE=Release", "-DMAYA_ENABLE_SYCL=ON", "-DMAYA_BUILD_TESTS=OFF",
             f"-DMAYA_GGML_DIR={llama.as_posix()}"]
+    # The engine build stamp (PLAN-build-stamp-1310 item 1): this tree + these options hashed, compiled into the
+    # engine and written to build/<target>.stamp once the build works (the same stamp for the oneMKL / no-oneMKL
+    # configure below - the tree and the compiler are what the stamp names).
+    stamp_opts = engine_stamp_options("intel", pc.get("archs") or [], host_compiler=str(comp))
+    stamp = BS.compute_stamp(ROOT, target, stamp_opts)
+    conf += [f"-DSAGUARO_BUILD_STAMP={stamp}"]
     mkl = intel_onemkl(env)
     if not mkl and not soft and offer_intel_onemkl(pc):
         env = S.oneapi_env(one, vcvars) or env
@@ -2070,7 +2093,8 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
     jobs = max(1, min(8, (os.cpu_count() or 4) // 2))
     say(f"  Compiling Saguaro ({target}) for Intel Arc with {comp.name} ... (some minutes; the GPU's own compile of "
         "the kernels happens once more at the first start, about a minute)")
-    build = [cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)]
+    build = [cmake, "--build", str(BUILD), "--target", target] + (["--clean-first"] if clean else []) + \
+        ["-j", str(jobs)]
     # (-U: oneMKL is looked for anew at every configure - a folder kept from an earlier build may have moved or
     #  gone with an update of oneAPI, and the build would stop at a library that is no longer there)
     conf += ["-UMAYA_MKL_*"]
@@ -2101,6 +2125,7 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
             "gpu_ids": [g["index"] for g in pc.get("gpus") or []], "lib_dirs": libs or one["lib_dirs"],
             "date": time.strftime("%Y-%m-%d %H:%M"), "targets": [target], "onemkl": bool(mkl)}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    BS.write_stamp(BUILD / f"{target}.stamp", target, stamp_opts, stamp)   # (item 1: build/<target>.stamp)
     ok(f"engine compiled: {exe_for_target(target)}" + (" (with oneMKL)" if mkl else " (Saguaro's own kernels, no oneMKL)"))
     return meta
 
@@ -3070,7 +3095,7 @@ def choose_family(a, prev: dict) -> str:
     if getattr(a, "qwen4_quant", None) and not a.model:   # (--qwen4-quant alone names the model too)
         return "qwen4"
     if a.model:
-        return {DS4: "deepseek", MM3: "minimax", QFN: "qfn", HY4: "hy4", LING: "ling", IK2: "ik2",
+        return {DS4: "deepseek", DS4_1214: "deepseek", MM3: "minimax", QFN: "qfn", HY4: "hy4", LING: "ling", IK2: "ik2",
                 ERNIE: "ernie", QWEN4: "qwen4"}.get(a.model, "glm")
     metal = getattr(a, "backend", None) == "metal"
     if a.gguf_dir and prev and setup_family(prev) not in ("glm", None, ""):   # (a setup again of a QFN / other config:
@@ -3353,8 +3378,48 @@ def host_compiler_defs(host_compiler) -> list:
     return conf
 
 
+def stamp_toolkit(backend: str, nvcc=None, rocm=None) -> str:
+    """The toolkit version string the engine's build stamp carries (PLAN-build-stamp-1310 item 1: the stamp hashes
+    the toolkit version too, so an engine compiled with a different toolkit is not the tree's).  Best effort: "" when
+    it cannot be read (a fake install's nvcc, a toolkit that will not answer) - the stamp then names the tree and the
+    options, and a hand cmake says "unknown" through CMake's SAGUARO_BUILD_STAMP default."""
+    try:
+        if backend == "cuda" and nvcc:
+            v = S.nvcc_version(nvcc)
+            if v:
+                return f"cuda {v[0]}.{v[1]}"
+        elif backend == "hip" and rocm:
+            for name in ("version", "version-dev"):
+                p = Path(str(rocm)) / ".info" / name
+                if p.is_file():
+                    t = p.read_text(errors="replace").strip()
+                    if t:
+                        return f"rocm {t.splitlines()[0][:40]}"
+    except Exception:                                     # (a probe that raises is a probe that read nothing)
+        pass
+    return ""
+
+
+def engine_stamp_options(backend: str, archs, nvcc=None, rocm=None, host_compiler=None,
+                         isa_floor: str | None = None) -> dict:
+    """The build's options record the stamp hashes alongside the tree (PLAN-build-stamp-1310 item 1): what changes
+    the compiled output without a source file changing - the backend, the build type, the archs, the toolkit's
+    version, the host compiler, the ISA floor and the ggml/llama.cpp commit.  Stored in build/<target>.stamp so
+    --update recomputes the expected stamp with the very same record (item 2)."""
+    opts = {"backend": backend, "build_type": "Release", "archs": [str(a) for a in (archs or [])],
+            "ggml": getattr(S, "LLAMA_CPP_COMMIT", "")}
+    tk = stamp_toolkit(backend, nvcc=nvcc, rocm=rocm)
+    if tk:
+        opts["toolkit"] = tk
+    if host_compiler:
+        opts["host_compiler"] = str(host_compiler)
+    if isa_floor:
+        opts["isa_floor"] = str(isa_floor)
+    return opts
+
+
 def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, soft=False,
-                   target: str = "maya", isa_floor: str | None = None) -> dict | None:
+                   target: str = "maya", isa_floor: str | None = None, clean: bool = False) -> dict | None:
     """cmake configure + build of the `maya` target (DeepSeek: `maya-ds4`) in build/; the exact commands are
     printed as they run.  soft: an update's rebuild (refresh_engine) - a failure stops with the reason and says that
     the engine from before is not started (#805)."""
@@ -3409,12 +3474,22 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
             fail("saguaro-qfn's C++ is compiled by clang-cl (LLVM) on Windows, and clang-cl is not installed",
                  LLVM_GET)
         conf += [f"-DCMAKE_C_COMPILER={clang_cl}", f"-DCMAKE_CXX_COMPILER={clang_cl}"]
+    # The engine build stamp (PLAN-build-stamp-1310 item 1): this tree + these options hashed, compiled into the
+    # engine (-DSAGUARO_BUILD_STAMP, printed on its first load line) and written to build/<target>.stamp once the
+    # build works; --update rebuilds the engine from a clean build dir when the tree's stamp is not it (item 2).
+    stamp_opts = engine_stamp_options("cuda", archs, nvcc=nvcc, host_compiler=host_compiler, isa_floor=isa_floor)
+    stamp = BS.compute_stamp(ROOT, target, stamp_opts)
+    conf += [f"-DSAGUARO_BUILD_STAMP={stamp}"]
     # (CMake's compiler checks see only the chosen cards, numbered as nvidia-smi numbers them)
     env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(str(i) for i in gpu_ids))
     # nvcc takes 2-4 GB per job on the big kernels: half the threads, and no more jobs than RAM / 4 GB
     jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
     fresh_qfn_build(BUILD / "qfn")        # (an engines/qfn cache of before the SAGUARO_* rename cannot re-configure)
-    build = [cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)]
+    # clean (PLAN-build-stamp-1310 item 2): --clean-first drops this target's objects before building, so a stamp
+    # mismatch rebuilds it with nothing stale to link - the shared build/ folder's equivalent of a clean build dir
+    # (saguaro-qfn's own build/qfn folder is moved aside by the caller instead: a whole folder, nothing stale).
+    build = [cmake, "--build", str(BUILD), "--target", target] + (["--clean-first"] if clean else []) + \
+        ["-j", str(jobs)]
     say("  Compiling the engine for " + ", ".join(f"sm_{x}" for x in archs) + " (a few minutes) ...")
     stopped = cmake_steps(conf, build, env, "build-saguaro.bat", nvcc=nvcc)
     if stopped:
@@ -3426,6 +3501,7 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
             "llama": str(llama), "lib_dirs": cuda_lib_dirs(nvcc), "date": time.strftime("%Y-%m-%d %H:%M"),
             "targets": sorted({target} | (set(old.get("targets") or ["maya"]) if same else set()))}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    BS.write_stamp(BUILD / f"{target}.stamp", target, stamp_opts, stamp)   # (item 1: build/<target>.stamp)
     ok(f"engine compiled: {exe_for_target(target)}")
     if target == QFN_TARGET:
         drop_stale_kq_libs(exe_for_target(target).parent)   # (an older install's kernel libraries, never loaded again)
@@ -3673,7 +3749,8 @@ def copy_hip_dlls(bindir: Path, dest: Path) -> None:
                 warn(f"could not copy {dll.name} next to {dest} ({e})")
 
 
-def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str = "maya") -> dict | None:
+def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str = "maya",
+                       clean: bool = False) -> dict | None:
     cmake = pick_cmake()
     if not cmake:
         fail("CMake 3.24 or newer is needed")
@@ -3702,11 +3779,20 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
         conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}"]
     if not WIN and root == Path("/usr"):   # a distribution's ROCm: CMake's HIP check looks for hip-lang under this root
         conf.append(f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}")
+    # The engine build stamp (PLAN-build-stamp-1310 item 1), as compile_engine's for CUDA: this tree + these options
+    # hashed, compiled into the engine and written to build/<target>.stamp once the build works.
+    stamp_opts = engine_stamp_options("hip", pc["archs"], rocm=root)
+    stamp = BS.compute_stamp(ROOT, target, stamp_opts)
+    conf += [f"-DSAGUARO_BUILD_STAMP={stamp}"]
     jobs = max(1, min(4, (os.cpu_count() or 4) // 2))
     fresh_qfn_build(BUILD / "qfn")        # (an engines/qfn cache of before the SAGUARO_* rename cannot re-configure)
     say("  Compiling Saguaro for AMD " + ", ".join(pc["archs"]) + " ...")
     vcvars = S.find_vcvars(cuda=False) if WIN else None
-    if cmake_steps(conf, [cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)], env,
+    # clean (PLAN-build-stamp-1310 item 2): --clean-first drops this target's objects before building (saguaro-qfn's
+    # own build/qfn folder is moved aside by the caller instead - a whole folder, nothing stale).
+    hip_build = [cmake, "--build", str(BUILD), "--target", target] + (["--clean-first"] if clean else []) + \
+        ["-j", str(jobs)]
+    if cmake_steps(conf, hip_build, env,
                    "build-saguaro-hip.bat", vcvars=vcvars):
         if soft:
             # (not the engine compiled before: it is from the older source, and this version's server and config
@@ -3729,6 +3815,7 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
             "lib_dirs": [str(bindir if WIN else root / "lib")], "date": time.strftime("%Y-%m-%d %H:%M"),
             "targets": sorted({target} | (set(old.get("targets") or ["maya"]) if same else set()))}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    BS.write_stamp(BUILD / f"{target}.stamp", target, stamp_opts, stamp)   # (item 1: build/<target>.stamp)
     ok(f"engine compiled: {exe_for_target(target)}")
     return meta
 
@@ -3770,6 +3857,11 @@ def compile_engine_metal_qfn(llama: Path, src: str, soft=False) -> dict | None:
     conf = [cmake] + (["-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={ninja}"] if ninja else [])
     conf += ["-S", str(ROOT / "engines" / "qfn" / "metal"), "-B", str(out), "-DCMAKE_BUILD_TYPE=Release",
              f"-DMETAL_CPP_DIR={mcpp}", f"-DSAGUARO_GGML_DIR={llama}"]
+    # The engine build stamp (PLAN-build-stamp-1310 item 1): engines/qfn's tree (this Metal build's own project) +
+    # these options hashed, compiled into saguaro-qfn and written to build/<target>.stamp once the build works.
+    stamp_opts = engine_stamp_options("metal", [])
+    stamp = BS.compute_stamp(ROOT, QFN_TARGET, stamp_opts)
+    conf += [f"-DSAGUARO_BUILD_STAMP={stamp}"]
     fresh_qfn_build(out)                  # (a cache of before the SAGUARO_* rename cannot re-configure)
     say(f"  Compiling QFN's engine ({QFN_TARGET}: {QFN}, {QWEN4}) for Apple Silicon (Metal) "
         "... (a few minutes first time)")
@@ -3788,14 +3880,18 @@ def compile_engine_metal_qfn(llama: Path, src: str, soft=False) -> dict | None:
             "targets": sorted({QFN_TARGET} |
                               (set(old.get("targets") or []) if same else set()))}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    BS.write_stamp(BUILD / f"{QFN_TARGET}.stamp", QFN_TARGET, stamp_opts, stamp)   # (item 1: build/<target>.stamp)
     ok(f"engine compiled: {qfn_exe()}")
     return meta
 
 
-def compile_engine_metal(llama: Path, src: str, soft=False, target: str = "maya") -> dict | None:
+def compile_engine_metal(llama: Path, src: str, soft=False, target: str = "maya",
+                         clean: bool = False) -> dict | None:
     """`maya-metal` (GLM-5.3-Flash on ggml's Metal backend) in build-metal/; the commands are printed as they run.
     soft: an update's rebuild (refresh_engine) - a failure stops with the reason and says that the engine from before
-    is not started (#805)."""
+    is not started (#805).  clean (PLAN-build-stamp-1310 item 2): --clean-first drops the target's objects before
+    building - the shared build-metal/ folder's clean rebuild (saguaro-qfn's own build/qfn folder is moved aside by
+    the caller instead)."""
     cmake = pick_cmake()
     if cmake is None:
         fail("CMake 3.24 or newer is needed", f"pip installs one into .venv: run {ME} --setup")
@@ -3808,8 +3904,14 @@ def compile_engine_metal(llama: Path, src: str, soft=False, target: str = "maya"
              f"-DMAYA_GGML_DIR={llama}", "-DCMAKE_BUILD_TYPE=Release"]
     if target == QFN_TARGET:
         return compile_engine_metal_qfn(llama, src, soft)
+    # The engine build stamp (PLAN-build-stamp-1310 item 1): this tree + these options hashed for the maya-metal
+    # target, compiled into the engine and written to build/maya-metal.stamp once the build works.
+    stamp_opts = engine_stamp_options("metal", [])
+    stamp = BS.compute_stamp(ROOT, "maya-metal", stamp_opts)
+    conf += [f"-DSAGUARO_BUILD_STAMP={stamp}"]
     say("  Compiling Saguaro for Apple Silicon (Metal) ... (a few minutes first time)")
-    if cmake_steps(conf, [cmake, "--build", str(BUILD), "--target", "maya-metal", "-j", str(os.cpu_count() or 4)],
+    if cmake_steps(conf, [cmake, "--build", str(BUILD), "--target", "maya-metal"] +
+                   (["--clean-first"] if clean else []) + ["-j", str(os.cpu_count() or 4)],
                    dict(os.environ), ""):
         if soft:
             # (the engine from before would run under this version's server and config: not started - #805)
@@ -3824,6 +3926,7 @@ def compile_engine_metal(llama: Path, src: str, soft=False, target: str = "maya"
             "date": time.strftime("%Y-%m-%d %H:%M"),
             "targets": sorted({"maya-metal"} | (set(old.get("targets") or []) if same else set()))}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    BS.write_stamp(BUILD / "maya-metal.stamp", "maya-metal", stamp_opts, stamp)   # (item 1: build/<target>.stamp)
     ok(f"engine compiled: {EXE}")
     return meta
 
@@ -3870,6 +3973,16 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
                           isa_floor=getattr(a, "isa_floor", None) or None)   # (#1 item 9: --isa-floor, if given)
 
 
+def version_engine_targets() -> dict:
+    """The engines this version builds, by their resolved path -> stamp target.  refresh_engine's M1 check and
+    engine_stamp_verdict share this one map, so the two cannot disagree about what "one of this version's builds"
+    is: a config naming any other file is an engine built elsewhere, and neither the refresh nor the stamp verdict
+    can check or rebuild it here."""
+    return {DS4_EXE.resolve(): "maya-ds4", MM3_EXE.resolve(): "maya-mm3", HY4_EXE.resolve(): HY4_TARGET,
+            IK2_EXE.resolve(): IK2_TARGET, LING_EXE.resolve(): LING_TARGET, qfn_exe().resolve(): QFN_TARGET,
+            EXE.resolve(): "maya"}
+
+
 def refresh_engine(cfg: dict) -> str | None:
     """At a start: the engine's source changed since it was compiled (a git pull) - compile what changed.  Also when
     the stamp has this source but not this target: another model's start compiled only its own engine after the pull
@@ -3887,9 +4000,7 @@ def refresh_engine(cfg: dict) -> str | None:
     if cfg.get("backend") == "metal":
         refresh_metal_inputs(cfg)                      # (the reader and the drafter's file: not in the engine's stamp)
     meta = read_json(STAMP)
-    own = {DS4_EXE.resolve(): "maya-ds4", MM3_EXE.resolve(): "maya-mm3", HY4_EXE.resolve(): HY4_TARGET,
-           IK2_EXE.resolve(): IK2_TARGET, LING_EXE.resolve(): LING_TARGET, qfn_exe().resolve(): QFN_TARGET,
-           EXE.resolve(): "maya"}
+    own = version_engine_targets()
     if not meta:
         return f"no build stamp in {STAMP.parent}: nothing to compare the engine with"
     if exe not in own:
@@ -3951,6 +4062,119 @@ def refresh_engine(cfg: dict) -> str | None:
              f"{ME} --setup --rebuild finds the compiler and compiles the engine again")
     gpu_ids = meta.get("gpu_ids") or (cfg.get("gpu") if isinstance(cfg.get("gpu"), list) else [0])
     compile_engine(meta["archs"], gpu_ids, nvcc, meta.get("host_compiler"), llama, src, soft=True, target=target)
+
+
+def engine_stamp_target(cfg: dict) -> str | None:
+    """The build-stamp target of the engine a config runs (PLAN-build-stamp-1310): the engine program's file name
+    mapped to its CMake target (saguaro-qfn -> saguaro-qfn, saguaro-ds4 -> maya-ds4, tools/build_stamp.py's table).
+    None: a config with no engine, or one this version does not stamp - then --update falls back to the source-hash
+    refresh (refresh_engine) exactly as before."""
+    exe = cfg.get("exe")
+    if not exe:
+        return None
+    return BS.target_for_program(Path(str(exe)).name)
+
+
+def engine_stamp_verdict(cfg: dict) -> tuple:
+    """(--update, PLAN-build-stamp-1310 item 2) Is the engine a config runs the one the checked-out tree compiles
+    now?  Returns (verdict, target, expected):
+      ("current", target, expected) - the built engine's stamp IS the tree's: nothing to rebuild, and a matching
+                                       stamp costs seconds (no compile is even started);
+      ("rebuild", target, expected) - the built engine's stamp record differs from the tree's - or there is none
+                                       (the plan: "differs (or is missing)"): rebuild it from a clean build dir
+                                       (stamp_clean_rebuild), because an incremental build can link an object a
+                                       missed dependency left stale (the bug class 7aeacdff52 fixed narrowly for
+                                       the *_qwen4.cu copies);
+      ("unknown", target, None)     - the engine is not one this version stamps, or its file is not one of this
+                                       version's builds (built elsewhere): nothing to compare here - the
+                                       source-hash refresh (refresh_engine) answers as before (M1), and the
+                                       rebuild it does writes the record the next --update reads.
+    The decision itself is tools/build_stamp.verdict - the one function the bench/card guard reads too, so the two
+    cannot drift.  The expected stamp is recomputed from the checked-out tree with the options the engine was built
+    with (the stamp file's own record), so a change anywhere in the target's tree - a source, a header, an included
+    .cu, a CMake file - moves it, and an unchanged tree keeps it (tools/build_stamp.py: the one hash the build,
+    --update, the server's /health and the bench guard all read)."""
+    target = engine_stamp_target(cfg)
+    if target is None or target not in BS.ENGINE_STAMP_INPUTS:
+        return ("unknown", target, None)
+    exe = cfg.get("exe")
+    if not exe or Path(str(exe)).resolve() not in version_engine_targets():
+        return ("unknown", target, None)          # (an engine built elsewhere: refresh_engine's M1 answer stands)
+    rec = BS.read_stamp(BUILD / f"{target}.stamp")
+    verdict, expected = BS.verdict(ROOT, target, rec)
+    return (verdict, target, expected)
+
+
+def stamp_clean_rebuild(cfg: dict, target: str, expected: str | None) -> None:
+    """--update's clean rebuild (PLAN-build-stamp-1310 item 2, UPDATE 1's "always ... never incrementally" on
+    EVERY backend): the engine is rebuilt from a clean build dir, so no object a missed dependency left stale can
+    link into it.  saguaro-qfn builds into its own build/qfn folder: that folder is moved aside, the engine
+    configured and built fresh into its place, and the folder from before deleted once the build worked (put back
+    when it did not - the update's rollback restores the engine and the stamp with it).  The top project's engines
+    share their backend's build folder (build/, build-metal/, build-sycl/), which cannot be moved aside per engine
+    without taking the others with it: they rebuild with --clean-first, which drops the target's own objects before
+    compiling.  Prints which engine and which stamps moved.  Returns None - or the source refresh's "nothing to
+    compare" answer when the install holds no build info at all (the fallback below): --update then says the engine
+    is not checked, as it always has."""
+    meta = read_json(STAMP)
+    if not meta:
+        # (nothing names the compiler, the archs or llama.cpp: a clean rebuild cannot run - the source refresh's
+        #  "no build stamp, nothing to compare" answer stands, as it always has: the "engine not checked" path)
+        return refresh_engine(cfg)
+    old = BS.read_stamp(BUILD / f"{target}.stamp")
+    old_s = (old or {}).get("stamp") or "missing"
+    say(f"  {target}: build stamp {old_s} != {expected or '(none - the engine has no record of this tree)'} - "
+        f"rebuilding it from a clean build dir ...")
+    backend = cfg.get("backend", "cuda")
+    src = S.source_hash(S.ENGINE_SOURCES)
+    llama = Path(meta.get("llama") or ROOT / "third_party" / "llama.cpp")
+    aside = None
+    if target == QFN_TARGET and (BUILD / "qfn").is_dir():
+        # (engines/qfn's own build folder: moved aside whole, so the fresh configure starts with nothing stale)
+        aside = BUILD / "qfn.stamp-prev"
+        shutil.rmtree(aside, ignore_errors=True)
+        shutil.move(str(BUILD / "qfn"), str(aside))
+    try:
+        if backend == "metal":
+            if not (llama / "ggml" / "CMakeLists.txt").exists():
+                fail(f"{target}'s Metal engine cannot be rebuilt from a clean build dir: llama.cpp's source "
+                     f"({llama}) it is compiled with is gone",
+                     f"{ME} --setup --rebuild fetches it and compiles the engine again")
+            # (saguaro-qfn's own build/qfn was moved aside above - the folder move IS the clean build; maya-metal
+            #  shares the Metal build folder and rebuilds with --clean-first)
+            compile_engine_metal(llama, src, soft=True, target=target, clean=aside is None)
+        elif backend == "intel":
+            one = S.find_oneapi()
+            if one is None or not (llama / "ggml" / "CMakeLists.txt").exists():
+                fail(f"{target}'s Intel engine cannot be rebuilt from a clean build dir: oneAPI's compiler or "
+                     f"llama.cpp's source ({llama}) it is compiled with is gone",
+                     f"{ME} --setup --rebuild finds the compiler and compiles the engine again")
+            sel = meta.get("gpu_ids") or (cfg.get("gpu") if isinstance(cfg.get("gpu"), list) else [0])
+            gpu_ids = [g["index"] if isinstance(g, dict) else g for g in sel]
+            compile_engine_intel({"oneapi": one, "gpus": [{"index": i} for i in gpu_ids]}, llama, src,
+                                 soft=True, target=target, clean=aside is None)
+        elif backend == "hip":
+            root = Path(meta.get("rocm") or "/opt/rocm")
+            sel = cfg.get("gpu", [0])
+            gpu_ids = [g["index"] if isinstance(g, dict) else g for g in (sel if isinstance(sel, list) else [sel])]
+            pc = {"rocm": str(root), "archs": meta.get("archs") or [], "gpus": [{"index": i} for i in gpu_ids]}
+            if WIN and meta.get("lib_dirs"):
+                pc["rocm_bin"] = meta["lib_dirs"][0]
+            compile_engine_hip(pc, llama, src, soft=True, target=target, clean=target != QFN_TARGET)
+        else:
+            nvcc = meta.get("nvcc")
+            if not nvcc or not Path(nvcc).exists():
+                fail(f"{target}'s CUDA compiler ({nvcc}) is gone: the engine cannot be rebuilt from a clean build "
+                     f"dir", f"{ME} --setup --rebuild finds the compiler and compiles the engine again")
+            gpu_ids = meta.get("gpu_ids") or (cfg.get("gpu") if isinstance(cfg.get("gpu"), list) else [0])
+            compile_engine(meta.get("archs") or [], gpu_ids, nvcc, meta.get("host_compiler"), llama, src,
+                           soft=True, target=target, clean=target != QFN_TARGET)
+    except BaseException:
+        if aside is not None and not (BUILD / "qfn").exists():
+            shutil.move(str(aside), str(BUILD / "qfn"))     # (the build failed: the folder from before goes back)
+        raise
+    if aside is not None:
+        shutil.rmtree(aside, ignore_errors=True)            # (the build worked: the folder from before is deleted)
 
 
 def refresh_metal_inputs(cfg: dict) -> None:
@@ -4334,7 +4558,17 @@ def do_update(a) -> int:
         say(f"{p.name}: checking the engine ...")
         phase, broken, unchecked = "engine", False, None
         try:
-            unchecked = refresh_engine(cfg)
+            # (PLAN-build-stamp-1310 item 2: the engine's build stamp against the tree's - a matching stamp costs
+            #  seconds and nothing is compiled; a differing or missing one rebuilds that engine from a clean build
+            #  dir; an engine this version does not stamp, or an engine file built elsewhere, falls back to the
+            #  source-hash refresh exactly as before)
+            verdict, target, expected = engine_stamp_verdict(cfg)
+            if verdict == "current":
+                say(f"  {target}: up to date (build stamp {expected})")
+            elif verdict == "rebuild":
+                unchecked = stamp_clean_rebuild(cfg, target, expected)   # (the no-build-info fallback's answer,
+            else:                                                        #  or None: the engine was rebuilt)
+                unchecked = refresh_engine(cfg)
             phase = "vision"                                  # (the engine is current now - built or was already,
             if not refresh_vision(cfg, moved_aside=vaside is not None):   #  and the stamp says so: a reader whose
                 broken = True                                 #  build fails leaves both as the one consistent state
@@ -4630,6 +4864,14 @@ def import_catalog(models: Path) -> list:
         if m and m.get("files"):
             d = ds4_dir(nsa, models, {}, quant)
             entry(d.relative_to(models).as_posix(), d.relative_to(models).as_posix(), m)
+    m = tolerant(ds4_gguf_model, DS4_1214_QUANT, DS4_1214)   # (DeepSeek-V4.1-Flash-1214: its own UD-IQ2_XXS section)
+    if m and m.get("files"):
+        d = ds4_dir(nsa, models, {}, DS4_1214_QUANT, DS4_1214)
+        entry(d.relative_to(models).as_posix(), d.relative_to(models).as_posix(), m)
+        dr = (tolerant(read_json, DS4_GGUF_MANIFEST) or {}).get(DS4_1214_SECTION, {}).get("drafter") or {}
+        if dr.get("files"):                                 # (its dflash drafter GGUF, into the model folder's own dspark/
+            base = (d / "dspark").relative_to(models).as_posix()   #  - where ds4_1214_drafter_step looks for it)
+            add(base, base, {k: v[1] for k, v in dr["files"].items()}, {k: v[0] for k, v in dr["files"].items()})
     for spec in DS4_EXL3.values():
         files = (read_json(spec["manifest"]).get("files") or {})
         base = spec["dir"]
@@ -7733,8 +7975,14 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
                 "model": bench_model_name(cfg), "date": time.strftime("%Y-%m-%d")}
         choices = MB.choice_files(ROOT, cfg) if tokens_file else {}   # (the saved per-PC choices this run starts from)
         if not compare:
-            cmd, env = bench_start_command(cfg, tok)  # (QFN's batch driver as its server starts it; the rest: SV's)
-            here = start(cfg, cmd, env, "")
+            # (issue #9: the fixed bench prompts must never be read back as a kept conversation - a previous
+            #  --bench on the same pack saved them and the engine keeps conversations by default, so this run
+            #  "read" a handful of new tokens per prompt and printed 9 / 8 tok/s with "prompt reuse seen".
+            #  The session starts with empty kept conversations in a throwaway folder, as --compare's do;
+            #  the user's own folder is neither read nor written by the bench.)
+            bcfg = MB.bench_session_conversations(cfg, config_family(cfg), ROOT)
+            cmd, env = bench_start_command(bcfg, tok)  # (QFN's batch driver as its server starts it; the rest: SV's)
+            here = start(bcfg, cmd, env, "")
             before = MB.learned_listing(ROOT, cfg)
             run = MB.run_session(here, chats, prompts, warm, "", say,
                                  MB.SMOKE_TOKENS if smoke else MB.DECODE_TOKENS,
@@ -7783,6 +8031,7 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
         fail(str(e), "fix that, then run --bench again")
     finally:
         MB.release_locks(locks, note)
+        shutil.rmtree(ROOT / MB.BENCH_CONV_DIR, ignore_errors=True)   # (the session's throwaway conversations go with the run)
     out = ROOT / "saguaro-bench.txt"
     # (issue #4: the report says what the machine held - the small holders noted instead of refused, and, with
     #  --bench-anyway, what the check found that would have refused)
@@ -8188,17 +8437,27 @@ def _set_up(a, prev: dict) -> Path | None:
 
 
 # ------------------------------------------------------------------------------------------------ DeepSeek-V4.1-Flash
+def ds4_manifest(model: str = DS4) -> dict:
+    """The part of download_gguf.json that holds a DeepSeek model's files: DeepSeek-V4.1-Flash-1017's is the top level
+    itself; DeepSeek-V4.1-Flash-1214's is its own "DeepSeek-V4.1-Flash-1214" section (the same shape - repo, revision,
+    license, quants keyed by the quant's folder, drafter).  The two checkpoints share the UD-IQ2_XXS quant key; this
+    section and the model folder are what tell them apart."""
+    man = read_json(DS4_GGUF_MANIFEST)
+    return (man.get(DS4_1214_SECTION) or {}) if model == DS4_1214 else man
+
+
 def ds4_maya_published(quant: str) -> bool:
     """Whether Project Maya's quant of DeepSeek has its files in download_gguf.json (they are listed once uploaded)."""
     q = ((read_json(DS4_GGUF_MANIFEST).get("maya") or {}).get("quants") or {}).get(DS4_QUANTS[quant]) or {}
     return bool(q.get("files"))
 
 
-def ds4_gguf_model(quant: str) -> dict:
+def ds4_gguf_model(quant: str, model: str = DS4) -> dict:
     """A GGUF of DeepSeek as a MODELS entry (offer_download's form): its shards, sizes, sha256, repo folder - unsloth's,
     Saguaro's (the Engram tables in its own shards) or orcarouter's abliterated one ("gated": its download sends a token) -
-    and "earlier": the layouts its files had before, each in the same form (ds4_earlier)."""
-    man = read_json(DS4_GGUF_MANIFEST)
+    and "earlier": the layouts its files had before, each in the same form (ds4_earlier).  model: DS4 (1017, the top
+    level) or DS4_1214 (its own manifest section; one quant, UD-IQ2_XXS, unsloth's)."""
+    man = ds4_manifest(model)
     gated = False
     if quant in DS4_ABL:
         ab = man.get("abliterated") or {}
@@ -8223,7 +8482,7 @@ def ds4_gguf_model(quant: str) -> dict:
         q = (man.get("quants") or {}).get(DS4_QUANTS[quant]) or {}
         if not q.get("files"):
             fail(f"{DS4_GGUF_MANIFEST} is missing or damaged", "restore it (git checkout tools/ds4/download_gguf.json)")
-        about, repo, revision = (f"{DS4} as unsloth's {DS4_QUANTS[quant]} GGUF ("
+        about, repo, revision = (f"{model} as unsloth's {DS4_QUANTS[quant]} GGUF ("
                                  + (q.get("about") or f"dense weights {'BF16' if quant == 'gguf-q8' else 'Q8_0'}, "
                                                       "experts MXFP4, the Engram tables MXFP8") + ")",
                                  man["repo"], q.get("revision") or man["revision"])   # (DS4_UD: their own revision)
@@ -8431,11 +8690,51 @@ def ds4_alt_drafter() -> dict | None:
             "download_gb": sum(v[0] for v in files.values()) / 1e9, "json": dr["json"]}
 
 
-def ds4_drafter_step(a, d: Path, quant: str | None = None) -> bool:
+def ds4_1214_drafter_model() -> dict:
+    """DeepSeek-V4.1-Flash-1214's own DSpark drafter (download_gguf.json's 1214 / "drafter": unsloth's Q8_0 GGUF of it,
+    architecture dflash, no embeddings or LM head - it borrows the trunk's) as offer_download's form."""
+    man = (read_json(DS4_GGUF_MANIFEST).get(DS4_1214_SECTION) or {}).get("drafter") or {}
+    if not man.get("files"):
+        fail(f"{DS4_GGUF_MANIFEST} is missing or damaged", "restore it (git checkout tools/ds4/download_gguf.json)")
+    return {"about": "DeepSeek-V4.1-Flash-1214's DSpark drafter (it drafts a few tokens at a time for the model to "
+                     "check: faster answers on PCs where that pays), unsloth's GGUF of DeepSeek's own - converted to "
+                     "the pack's formats by tools/ds4/drafter_pack_gguf.py",
+            "format": "ds4-drafter", "repo": man["repo"], "revision": man.get("revision", ""), "folder": "",
+            "files": {k: v[0] for k, v in man["files"].items()},
+            "sha256": {k: v[1] for k, v in man["files"].items()},
+            "download_gb": sum(v[0] for v in man["files"].values()) / 1e9}
+
+
+def ds4_1214_drafter_step(a, d: Path) -> bool:
+    """1214's DSpark drafter: unsloth's dflash GGUF, in d (the model folder's own dspark/ - a flat folder has no
+    per-repo parent to share one in) when it is not there yet, downloaded then converted to dspark.bin + dspark.json
+    (drafter_pack_gguf.py - the formats pack_gguf.py --drafter reads).  The dflash GGUF is left beside them (it is the
+    pinned source, not the setup's own download).  False: not there (not downloaded): the model runs without it."""
+    if (d / "dspark.bin").is_file() and (d / "dspark.json").is_file():
+        ok(f"the DSpark drafter: {d / 'dspark.bin'}")
+        return True
+    m = ds4_1214_drafter_model()
+    dflash = [d / n for n in m["files"]]
+    if any(file_incomplete(m, f) for f in dflash) and not offer_download(a, "the DSpark drafter", d, dflash, m):
+        warn("the DSpark drafter was not downloaded: the model runs without it")
+        return False
+    say("  Converting the drafter to the pack's formats (the same values; under a minute) ...")
+    run([sys.executable, str(ROOT / "tools" / "ds4" / "drafter_pack_gguf.py"),
+         "--dflash", str(dflash[0]), "--out", str(d)])
+    if not (d / "dspark.bin").is_file():
+        fail("the drafter's conversion did not write dspark.bin", "the reason is in the messages above")
+    ok(f"the DSpark drafter: {d / 'dspark.bin'}")
+    return True
+
+
+def ds4_drafter_step(a, d: Path, quant: str | None = None, model: str = DS4) -> bool:
     """The DSpark drafter in d (beside the GGUFs' folders, shared by both): downloaded when it is not there, then made
     the GGUF path's formats (tools/ds4/drafter_pack.py: dspark.bin) - its three shards are removed after that.  A quant
     with its own drafter (ds4_quant_drafter) gets that one instead, and SAGUARO_DS4_DRAFTER=<name> (ds4_alt_drafter)
-    wins over both while the cards compare drafters.  False: not there (not downloaded): the model runs without it."""
+    wins over both while the cards compare drafters.  1214 (model): unsloth's dflash GGUF instead, converted by
+    drafter_pack_gguf.py (ds4_1214_drafter_step).  False: not there (not downloaded): the model runs without it."""
+    if model == DS4_1214:
+        return ds4_1214_drafter_step(a, d)
     alt = ds4_alt_drafter()
     if alt is not None:
         want = [d / n for n in alt["files"]]
@@ -8524,12 +8823,14 @@ def ds4_vision_blocker(pc: dict) -> str | None:
     return None
 
 
-def ds4_vision_step(a, pc: dict, d: Path, mmproj: bool = False) -> bool:
+def ds4_vision_step(a, pc: dict, d: Path, mmproj: bool = False, model: str = DS4) -> bool:
     """Step 7 for a GGUF: the vision tower in ds4_vision_dir(d) - downloaded when it is not there (shard 1 of
     DeepSeek's checkpoint, 0.97 GB, and its config.json), then made the GGUF path's file (tools/ds4/vision_pack.py:
     vision.bin, with the picture markers read from shard 2 by a 30 KB range request); the shard is removed after
     that.  mmproj (unsloth's UD quants): unsloth's mmproj-BF16.gguf (0.97 GB) instead, made into the same vision.bin.
-    False: no vision tower (skipped, cannot run here, or not downloaded): the model reads text only."""
+    model: DS4 or DS4_1214 - 1214's own tower is not pinned yet (the manifest's vision/mmproj pins are 1017's
+    checkpoint's), so its setup refuses the step rather than pack another model's tower.  False: no vision tower
+    (skipped, cannot run here, not downloaded, or 1214's unpinned): the model reads text only."""
     step(7, "images (the vision tower)")
     if a.no_vision:
         ok("skipped (--no-vision): the model reads text only")
@@ -8538,6 +8839,10 @@ def ds4_vision_step(a, pc: dict, d: Path, mmproj: bool = False) -> bool:
     if why:
         warn(f"{why}: the model reads text only - the vision tower's weights (~1 GB) are held in pinned RAM while the "
              f"model runs; with 16 GB of RAM or more {ME} --setup turns pictures on")
+        return False
+    if model == DS4_1214:                                 # (review finding 3: whether 1214's tower is 1017's is
+        warn("1214's own vision tower is not pinned yet (download_gguf.json's vision/mmproj pins are 1017's "   # unverified, and a
+             "checkpoint's): the model reads text only - pin 1214's tower in download_gguf.json to turn pictures on")
         return False
     v = ds4_vision_dir(d)
     if (v / "vision.bin").is_file() and (v / "vision.json").is_file():
@@ -8647,13 +8952,13 @@ def choose_ds4_quant(a, prev: dict) -> str:
     return keys[pick]
 
 
-def ds4_memory_gb(quant: str) -> float:
+def ds4_memory_gb(quant: str, model: str = DS4) -> float:
     """The VRAM + RAM that hold DeepSeek in these files, the context aside: the EXL3 quants' (DS4_EXL3); a Saguaro
     quant's "memory_gb" (download_gguf.json: its files but the Engram tables, which stay on the SSD, and its drafter);
-    else the GGUF's files (unsloth's); DS4_MEMORY_GB when the manifest lists none."""
+    else the GGUF's files (unsloth's); DS4_MEMORY_GB when the manifest lists none.  model: DS4 or DS4_1214."""
     if quant in DS4_EXL3:
         return float(DS4_EXL3[quant]["memory_gb"])
-    man = read_json(DS4_GGUF_MANIFEST)
+    man = ds4_manifest(model)
     q = ((man.get("maya") if quant in DS4_MAYA else man.get("abliterated") if quant in DS4_ABL else man) or {}).get(
         "quants", {}).get(DS4_QUANTS.get(quant)) or {}
     if q.get("memory_gb"):
@@ -8697,10 +9002,11 @@ def ds4_trim_files(m: dict, names: list) -> dict:
                 download_gb=sum(files.values()) / 1e9)
 
 
-def ds4_own_table(quant: str) -> str | None:
+def ds4_own_table(quant: str, model: str = DS4) -> str | None:
     """The shard of a unsloth GGUF that holds only the n-gram tables (download_gguf.json's "table"): left out, Saguaro's
-    Q6_K tables are read instead (every DeepSeek quant takes them from Saguaro's repo)."""
-    q = ((read_json(DS4_GGUF_MANIFEST).get("quants") or {}).get(DS4_QUANTS.get(quant, "")) or {})
+    Q6_K tables are read instead (every DeepSeek quant takes them from Saguaro's repo) - unless the shard is there whole
+    already, when the quant keeps its own tables (1214's Q5_K shard, read in place).  model: DS4 or DS4_1214."""
+    q = ((ds4_manifest(model).get("quants") or {}).get(DS4_QUANTS.get(quant, "")) or {})
     return Path(q["table"]).name if q.get("table") else None
 
 
@@ -8950,15 +9256,17 @@ def ds4_shards(d: Path) -> list:
     return sorted(p for p in d.glob("*.safetensors")) or sorted(p for p in d.glob("*.gguf"))
 
 
-def ds4_dir(a, models: Path, prev: dict, quant: str = "exl3") -> Path:
-    """The model's folder: --model-dir, else the folder of the DeepSeek setup before when it holds the same files
-    (its pack is inside it - its args' --pack folder, or the folder its installer recorded), else
-    <models folder>/DeepSeek-V4.1-Flash-1017 (a GGUF: .../DeepSeek-V4.1-Flash-1017-GGUF/<its folder>)."""
+def ds4_dir(a, models: Path, prev: dict, quant: str = "exl3", model: str = DS4) -> Path:
+    """The model's folder: --model-dir, else the folder of the DeepSeek setup before when it holds the same files of the
+    same model (its pack is inside it - its args' --pack folder, or the folder its installer recorded), else
+    <models folder>/DeepSeek-V4.1-Flash-1017 (a GGUF: .../DeepSeek-V4.1-Flash-1017-GGUF/<its folder>; 1214's:
+    .../DeepSeek-V4.1-Flash-1214-GGUF/<its folder>).  model: DS4 or DS4_1214 - the setup before is only reused for the
+    model it set up (its installer's "quant" names it), so a 1017 folder is never taken for 1214's."""
     if a.model_dir:
         return Path(a.model_dir).expanduser().resolve()
     args = prev.get("args") or []
     inst = prev.get("installer") or {}
-    if inst.get("ds4_quant", "exl3") == quant:
+    if inst.get("ds4_quant", "exl3") == quant and inst.get("quant", DS4) == model:
         cands = ([Path(args[args.index("--pack") + 1]).parent] if "--pack" in args[:-1] else []) + \
                 ([Path(inst["model_dir"])] if inst.get("model_dir") else [])
         for d in dict.fromkeys(cands):                 # (a setup again: the same files in place - no download;
@@ -8966,6 +9274,8 @@ def ds4_dir(a, models: Path, prev: dict, quant: str = "exl3") -> Path:
                 return d                               #  said and downloaded by ds4_model_step, only that)
     if quant in DS4_EXL3:
         return models / DS4_EXL3[quant]["dir"]
+    if model == DS4_1214:
+        return models / f"{DS4_1214}-GGUF" / DS4_QUANTS[quant]
     return models / (f"{DS4}-abliterated-GGUF" if quant in DS4_ABL else f"{DS4}-GGUF") / DS4_QUANTS[quant]
 
 
@@ -9001,16 +9311,17 @@ def ds4_link_engram(d: Path, m: dict, models: Path, prev: dict):
             break
 
 
-def ds4_model_step(a, d: Path, m: dict, announce: bool = True):
+def ds4_model_step(a, d: Path, m: dict, announce: bool = True, model: str = DS4):
     """The model's files in d (downloaded when they are not there): their list, or None when nothing was
-    downloaded.  announce=False: the step heading was printed already."""
+    downloaded.  announce=False: the step heading was printed already.  model: DS4 or DS4_1214 (the name the
+    messages and the download offer carry)."""
     if announce:
-        step(5, f"the model ({DS4})")
+        step(5, f"the model ({model})")
     files = [d / n for n in m["files"]]
-    if any(file_incomplete(m, f) for f in files) and not offer_download(a, DS4, d, files, m):
+    if any(file_incomplete(m, f) for f in files) and not offer_download(a, model, d, files, m):
         return None
     if m.get("format") == "ds4-gguf":
-        ok(f"{DS4} ({m['folder']}): {len(files)} files, {sum(f.stat().st_size for f in files) / 1e9:.1f} GB in {d}" +
+        ok(f"{model} ({m['folder']}): {len(files)} files, {sum(f.stat().st_size for f in files) / 1e9:.1f} GB in {d}" +
            (" - an earlier layout of its files, used as it is" if m.get("layout") == "earlier" else ""))
         if m.get("engram"):
             eg = sorted(m["engram"].glob("*.gguf"))
@@ -9023,17 +9334,34 @@ def ds4_model_step(a, d: Path, m: dict, announce: bool = True):
     conf = read_json(d / "config.json")
     method = (conf.get("quantization_config") or {}).get("quant_method")
     if conf.get("model_type") != "deepseek_v41" or method != "exl3":
-        fail(f"{d / 'config.json'}: a {conf.get('model_type')!r} model quantized as {method!r}, not {DS4} in EXL3 "
+        fail(f"{d / 'config.json'}: a {conf.get('model_type')!r} model quantized as {method!r}, not {model} in EXL3 "
              "(deepseek_v41, exl3)")
-    ok(f"{DS4}: {len(files)} files, {sum(f.stat().st_size for f in files) / 1e9:.1f} GB in {d}")
+    ok(f"{model}: {len(files)} files, {sum(f.stat().st_size for f in files) / 1e9:.1f} GB in {d}")
     if rotational(d):
         warn(f"{d} is on a spinning hard disk: the engine reads the Engram tables from it for every token - use an "
              "NVMe SSD (--models-dir)")
     return files
 
 
+def ds4_pack_command(d: Path, pack: Path, gguf: bool, model: str = DS4, engram: Path | None = None,
+                     drafter: Path | None = None, files: list | None = None,
+                     without: list | None = None) -> list:
+    """The pack builder's command line: pack_gguf.py for a GGUF, pack.py for safetensors.  --gguf-template only for a
+    GGUF whose own chat template is the model's (DeepSeek-V4.1-Flash-1214 changed tool calling): the pack writes that
+    template, not 1017's; every other model keeps chat_template.jinja."""
+    return ([sys.executable, str(ROOT / "tools" / "ds4" / ("pack_gguf.py" if gguf else "pack.py")),
+             "--model", str(d), "--out", str(pack)]
+            + (["--vision", str(ds4_vision_dir(d))] if gguf else [])
+            + (["--engram", str(engram)] if gguf and engram is not None else [])
+            + (["--drafter", str(drafter)] if gguf and drafter is not None else [])
+            + (["--shards"] + [Path(f).name for f in files] if gguf and files else [])
+            + (["--without"] + list(without) if gguf and without else [])
+            + (["--gguf-template"] if gguf and model == DS4_1214 else []))
+
+
 def ds4_pack_step(a, d: Path, gguf: bool = False, announce: bool = True, engram: Path | None = None,
-                  files: list | None = None, drafter: Path | None = None, without: list | None = None) -> Path:
+                  files: list | None = None, drafter: Path | None = None, without: list | None = None,
+                  model: str = DS4) -> Path:
     """tools/ds4/pack.py's pack in <model>/maya-ds4: the geometry, where every tensor sits in the safetensors (read
     in place), the Engram hash tables and the tokenizer - built again when its tools or the model's files changed, or
     (a GGUF) when the drafter or the vision tower arrived after it.  announce=False: no step heading (step 7 adds the
@@ -9060,12 +9388,7 @@ def ds4_pack_step(a, d: Path, gguf: bool = False, announce: bool = True, engram:
     say(f"  Indexing every tensor of the {'GGUF' if gguf else 'safetensors'} (the weights stay where they are), the "
         "Engram hash tables and the")
     say("  tokenizer (about a minute) ...")
-    run([sys.executable, str(ROOT / "tools" / "ds4" / ("pack_gguf.py" if gguf else "pack.py")), "--model", str(d),
-         "--out", str(pack)] + (["--vision", str(ds4_vision_dir(d))] if gguf else []) +
-        (["--engram", str(engram)] if gguf and engram is not None else []) +
-        (["--drafter", str(drafter)] if gguf and drafter is not None else []) +
-        (["--shards"] + [Path(f).name for f in files] if gguf and files else []) +
-        (["--without"] + list(without) if gguf and without else []))
+    run(ds4_pack_command(d, pack, gguf, model, engram=engram, drafter=drafter, files=files, without=without))
     missing = [f for f in need if not (pack / f).exists()]
     if missing:
         fail(f"the pack builder did not write {pack / missing[0]}", "the reason is in the messages above")
@@ -9150,17 +9473,163 @@ def ds4_ep_pairs(pc: dict, gguf: bool, hip: bool, env: dict) -> str | None:
     return ",".join(f"{i}:{i + 1}" for i in range(0, len(gpus) - 1, 2))
 
 
+def ds4_model_for(a, prev: dict) -> str:
+    """The model a DeepSeek setup runs: --model's when given, else the config before's (its installer's "quant" - a
+    bare --setup re-run on a 1214 install must not silently revert to 1017's; ERNIE's setup restores its key the same
+    way, Q.ernie_key)."""
+    if getattr(a, "model", None) is not None:
+        return DS4_1214 if a.model == DS4_1214 else DS4
+    return DS4_1214 if (prev.get("installer") or {}).get("quant") == DS4_1214 else DS4
+
+
+# The live 4x T4 + 2-socket box's tuning by the hardware class it was measured on (PLAN-ds4-stock-config-parity:
+# ref/live-1017-mangonel.json against ref/stock-1214-mangonel.json; the shape is qfn_fit's plan - a stock --setup on
+# the box a setting was measured on writes it, and no other box gets it: QFN's T4_ENV gate's own rule).  What stays
+# out and why (REPORT-ds4-stock-config-parity.md's table has every key): the engine's own defaults already (EP and
+# its pairs above, SLOT_KEEP and ELASTIC_CONV since 1.2.5, --prefill-chunk's RAM/VRAM rule at the load, SETTLE_MS
+# 0), the drafter's keys (DRAFT_VRAM / DRAFT_COST: the stock config runs --dspark none until the calibration finds
+# drafting pays, and DECODE_TRIM's bit 8 is the drafter's hand-off), the settings the server or this function writes
+# already (CUDA_DEVICE_ORDER, SLOT_DIR), and the answer-changing general ones the live box waived for itself alone
+# (SAGUARO_DS4_PREFETCH, SAGUARO_DS4_PICK_MAX - open questions for the manager, not this setup's to write).  A
+# setting the config before or --env carries wins over every class (merge_env's order in write_config_ds4).
+DS4_T4_ENV = {
+    # Every chosen card compute capability 7.5 (the Tesla T4's): the live box's per-card tuning.  The indexer's int8
+    # tensor cores on the prompt's slabs and the T4's sparse attention (docs/DIVERGENCE.md's DS4 #7 and #9: the
+    # answer shifts they carry - KL 0.0151 accepted, v7's sums against the packed kernel's FP32 - are the live box's
+    # own accepted class), then the decode's launch fusions and kernel shapes, each the same bits checked at the load
+    # (docs/SETTINGS.md's rows; src/ds4/ds4_arch_defaults.cpp's sm_75 audit: byte-identical by their load-time check,
+    # speed unmeasured per arch - which is why they are a class here and not engine defaults): the router stage and
+    # the HC split+norm fused, the HC mix+split in one launch on the side stream too, the decode's last trims
+    # (DECODE_TRIM 1|2|4 = 7, not 8 - the drafter's hand-off), the few-queries attention's rows two heads a block
+    # (the same bits at any G), the prompt's router rows 16 a block and 2 a warp, the GGUF head's activations 16 a
+    # pass, the router's BF16 weights as they are (half the bytes, gemv_f32 widens each value exactly - AMD's own
+    # default; NVIDIA's is the F32 copy), and the prompt ring at the 400 MB it was before (the unset rule sizes it
+    # from the card's link and caps it at the same figure).
+    "SAGUARO_DS4_INDEX_TC_SM75": "1",
+    "SAGUARO_DS4_ATTN_V7_T4": "1",
+    "SAGUARO_DS4_ATTN_GH": "2",
+    "SAGUARO_DS4_ROUTER_T": "16",
+    "SAGUARO_DS4_ROUTER_RW": "2",
+    "SAGUARO_DS4_HEAD_COLS": "16",
+    "SAGUARO_DS4_HC_FUSE": "2",
+    "SAGUARO_DS4_HC_MIX_SPLIT": "2",
+    "SAGUARO_DS4_ROUTE_FUSE": "2",
+    "SAGUARO_DS4_DECODE_TRIM": "7",
+    "SAGUARO_DS4_ROUTER_BF16": "1",
+    "SAGUARO_DS4_RING_MB": "400",
+}
+DS4_HOST_ENV = {
+    # A host of two sockets or more (Linux: qfn_cpu_info reads /sys, so nothing fires elsewhere): the live box's
+    # load and copy tuning (docs/DIVERGENCE.md's DS4 #4 and #10) - every card's pinned hand-off and staging buffers
+    # on its own NUMA node (solo +4.4 %, n2 +6.3 %, reads +1.5 %), the copies one part interleaved over the nodes
+    # with one pool over every core, the copies pinned while they are filled (load 96.5 -> 79 s, reads -3.4 %), the
+    # lending devices' shadows pinned, the expert data read through the direct-I/O descriptors (the engine's own
+    # Linux-only path), and no MADV_HUGEPAGE on the copies (no compaction at each fault - the same bits either way).
+    # SAGUARO_DS4_PIN_THREADS goes with it, computed: the engine's 8, the live box's 16 - the host's physical cores,
+    # capped at the engine's 32 (the cores' own figure is qfn_cpu_info's; unread: the engine's 8 stands).
+    "SAGUARO_DS4_NUMA_STAGE": "1",
+    "SAGUARO_DS4_COPY_INTERLEAVE": "1",
+    "SAGUARO_DS4_PIN_OVERLAP": "1",
+    "SAGUARO_DS4_LEND_SHADOW": "1",
+    "SAGUARO_DS4_COPY_DIRECT": "1",
+    "SAGUARO_DS4_COPY_THP": "0",
+}
+DS4_SPLIT_ENV = {
+    # Two or more cards' GGUF prompt path and lent experts (the live box's; docs/DIVERGENCE.md's DS4 #1 and #10):
+    # the prompt path's borrow of the experts' VRAM slots (7.2 GB more experts in VRAM from it alone) with the lent
+    # experts taking the fat path's sums, and the flow's own trio - the pinned copy DMA'd in place from its NUMA
+    # parts (a 28K read 88.4 -> 66.0 s on 4x T4 with the other two), the layer split's skip on the flow, and the
+    # chunk's expert outputs added over the set's own tokens (the same sums in the same order).  SAGUARO_DS4_READ_HELP
+    # goes with it, computed: the cards paired in turn i:i+n//2 - the live 0:2,1:3's own shape on four, 0:1 on two,
+    # an odd last card left without a helper (the engine skips a device no pair names, as EP_PAIRS does) - with the
+    # helper running half the prompt's streamed experts.  Measured on the 4x T4 box; wider measurement is owed
+    # (REPORT's open question) - the gate is the cards', not the model's.
+    "SAGUARO_DS4_BORROW": "1",
+    "SAGUARO_DS4_FAT_LENT": "1",
+    "SAGUARO_DS4_READ_HELP_SHARE": "0.5",
+    "SAGUARO_DS4_FLOW_DIRECT": "1",
+    "SAGUARO_DS4_YOCO_FLOW": "1",
+    "SAGUARO_DS4_COMBINE_ROWS": "1",
+}
+
+
+def ds4_tuning_env(pc: dict, gguf: bool, cpu: dict) -> dict:
+    """The live box's tuning (the classes above) for this PC's hardware: the T4 class where every chosen card is
+    compute capability 7.5 (qfn_fit.sm75_only's rule), the host class on a two-socket-or-more Linux CPU (its
+    PIN_THREADS the host's physical cores, capped at the engine's 32), the split class on two or more cards' GGUF
+    packs.  AMD gets no T4 or split class (the flow, the read helper and the T4 kernels are the live NVIDIA box's);
+    the host class is the host's own, a vendor aside.  EXL3 quants get the T4 and host classes (kernel shapes and
+    the RAM copies are theirs too; HEAD_COLS and ROUTER_BF16 are no-ops where the pack has no BF16 tensors or no
+    GGUF head) and no split class (the flow and the lent experts are a GGUF's)."""
+    env: dict = {}
+    gpus = pc.get("gpus") or []
+    hip = pc.get("backend") == "hip"
+    if not hip and QF.sm75_only(gpus):
+        env.update(DS4_T4_ENV)
+    if int(cpu.get("sockets") or 0) >= 2:
+        env.update(DS4_HOST_ENV)
+        cores = int(cpu.get("cores") or 0)
+        if cores > 0:
+            env["SAGUARO_DS4_PIN_THREADS"] = str(min(cores, 32))
+    if not hip and gguf and len(gpus) >= 2:
+        n = len(gpus)
+        env.update(DS4_SPLIT_ENV)
+        env["SAGUARO_DS4_READ_HELP"] = ",".join(f"{i}:{i + n // 2}" for i in range(n // 2))
+    return env
+
+
+DS4_PAR_MAX = 4   # (--parallel 8 measured no gain over 4 on the live 4x T4 box - docs/DIVERGENCE.md's DS4 #17)
+
+
+def ds4_parallel_default(pc: dict, quant: str) -> int:
+    """The --parallel a multi-GPU NVIDIA box's setup writes when neither --parallel nor the config before names one:
+    the cards' own count capped at DS4_PAR_MAX, lowered while that many conversations' smallest-context caches do not
+    fit what VRAM + RAM hold beyond the model's files (the same spare ds4_recommended_context counts - the engine
+    backs the caches as they grow, DS4_ELASTIC_CONV).  One GPU, AMD, a card's or the RAM's size unread: 1 - nothing
+    written, the engine's own."""
+    gpus = pc.get("gpus") or []
+    if pc.get("backend") == "hip" or len(gpus) < 2:
+        return 1
+    vrams = [float(g.get("vram_gb") or 0) for g in gpus]
+    ram = mem_gb()[0]
+    if min(vrams) <= 0 or ram <= 0:
+        return 1
+    spare = sum(vrams) + ram - ds4_memory_gb(quant)
+    n = min(len(gpus), DS4_PAR_MAX)
+    while n > 1 and n * ds4_kv_gb(DS4_CONTEXTS[0], len(gpus)) > spare:
+        n -= 1
+    return n
+
+
+def ds4_parallel(a, pc: dict, prev_args: list, quant: str) -> int:
+    """The setup's --parallel: what --parallel gives now, else what the config before wrote (1 included - it is a
+    choice), else the multi-GPU default (ds4_parallel_default).  1: nothing written."""
+    par = getattr(a, "parallel", None)
+    if par:
+        return max(1, int(par))
+    v = flag_value([str(x) for x in prev_args], "--parallel")
+    if v is not None:
+        return max(1, int(v))
+    return ds4_parallel_default(pc, quant)
+
+
 def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path, d: Path,
-                     quant: str = "exl3", vision: bool | None = None) -> Path:
+                     quant: str = "exl3", vision: bool | None = None, model: str | None = None) -> Path:
     """saguaro-ds4.json and run-saguaro-ds4.sh (an install from before 1.2.2: maya-ds4.json, found either way).  A
     setup again keeps what the config before says that this one does not
     ask: the engine settings below, the thinking level and sampling, where the server listens and its key.  vision:
-    whether the engine runs the vision tower (default: the EXL3 quant's own; a GGUF's when its pack has one)."""
+    whether the engine runs the vision tower (default: the EXL3 quant's own; a GGUF's when its pack has one).  model:
+    DS4 or DS4_1214 (default: ds4_model_for's - --model's, else the config before's)."""
     step(8, "the configuration and the start script")
     port = a.port or 8080
     hip = pc.get("backend") == "hip"
     cfg_path = CN.locate(ROOT, "maya-ds4-hip" if hip else "maya-ds4")
     old = read_json(cfg_path)
+    # DeepSeek-V4.1-Flash-1214: the config carries 1214's identity - its own model_name (the API's id) and
+    # installer.quant (the model the ds4_dir / calibration readers tell apart from 1017's); a bare re-run (no --model)
+    # reads it from the config before, so it cannot overwrite a 1214 install's identity with 1017's
+    if model is None:
+        model = ds4_model_for(a, old)
     # --tp is the tensor-parallel group: two equal GPUs per group (a GPU without an equal neighbour runs
     # its layers alone).  On one GPU that group must be the GPU itself: with --tp 2 the prompt path falls
     # back to 16-token windows, and the chunked path (--threads on there) is what makes prompts fast.
@@ -9180,6 +9649,12 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     if getattr(a, "parallel", None):   # given now: written, and a later setup keeps it
         set_arg(args, "--parallel", a.parallel)
         ok(f"answers at once: {a.parallel} (--parallel; each its own context's caches in VRAM)")
+    elif not flag_value(args, "--parallel"):   # (neither given now nor kept from the config before: the rule)
+        par = ds4_parallel_default(pc, quant)
+        if par > 1:
+            set_arg(args, "--parallel", par)
+            ok(f"answers at once: {par} (--parallel; each its own context's caches in VRAM - the cards' own count, "
+               f"capped at {DS4_PAR_MAX}: --parallel 8 measured no gain over 4 on the live 4x T4 box)")
     if not same_gpus and flag_value(old.get("args") or [], "--tp") not in (None, flag_value(args, "--tp")):
         ok(f"--tp {flag_value(args, '--tp')} for the GPU{'s' if gpus != 1 else ''} chosen now (the config before had "
            f"--tp {flag_value(old['args'], '--tp')} for GPUs {old.get('gpu')})")
@@ -9215,7 +9690,8 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     ds4_state_profile(d, pack, old, args)
     cfg = {"exe": str(DS4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            **({"backend": "hip"} if hip else {}),
-           "model_name": DS4_ABL_MODEL_NAME if quant in DS4_ABL else DS4_MODEL_NAME,
+           "model_name": (DS4_1214_MODEL_NAME if model == DS4_1214 else
+                          DS4_ABL_MODEL_NAME if quant in DS4_ABL else DS4_MODEL_NAME),
            "gpu": [g["index"] for g in pc["gpus"]],
            "sampling": dict(DS4_SAMPLING), "reasoning_effort": DS4_EFFORT,   # (the model's own, every setup)
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port}
@@ -9223,7 +9699,12 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
-    env = merge_env(ds4_ram_env(old.get("env"), a), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
+    tuning = ds4_tuning_env(pc, quant not in DS4_EXL3, qfn_cpu_info())
+    env = merge_env(tuning, ds4_ram_env(old.get("env"), a), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
+    if tuning:
+        ok("the live box's tuning for this PC's hardware: " +
+           ", ".join(sorted(k.removeprefix("SAGUARO_DS4_") for k in tuning)) +
+           " (SAGUARO_DS4_*; a setting the config before or --env carries wins)")
     ep = ds4_ep_pairs(pc, quant not in DS4_EXL3, hip, env)   # (the engine's own EP preconditions: the rule's comment)
     if ep is not None:
         env["SAGUARO_DS4_EP"] = "1"
@@ -9253,7 +9734,7 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     if kept:
         ok("kept from the config before: " + ", ".join(kept))
     cfg["log"] = str(cfg_path.with_suffix(".log"))
-    cfg["installer"] = {"family": "deepseek", "models_dir": str(models), "quant": DS4, "ds4_quant": quant,
+    cfg["installer"] = {"family": "deepseek", "models_dir": str(models), "quant": model, "ds4_quant": quant,
                         "model_dir": str(d), **ds4_ram_installer(a), "written": time.strftime("%Y-%m-%d %H:%M")}
     cal = saved_calibration(cfg, any_context=True)     # --tp and the CPU threads tuned on this PC for this quant before
     if cal is not None and isinstance(cal.get("args"), dict):
@@ -9285,27 +9766,32 @@ def set_up_ds4(a, prev: dict) -> Path | None:
     quant = choose_ds4_quant(a, prev)
     if quant in ERNIE_QUANTS:                          # (--ds4-quant ernie-*: ERNIE on this same engine - its steps)
         return set_up_ernie(a, prev, quant)
+    # DeepSeek-V4.1-Flash-1214 (--model DeepSeek-V4.1-Flash-1214): the same engine and steps as 1017's, its own
+    # checkpoint's files (download_gguf.json's "DeepSeek-V4.1-Flash-1214" section), its own folder, its own chat
+    # template and its own DSpark drafter.  model tells the readers below which checkpoint to read - and a bare
+    # --setup re-run (no --model) reads it from the config before, so it cannot revert a 1214 install to 1017's.
+    model = ds4_model_for(a, prev)
     gguf = quant not in DS4_EXL3
     pc = check_pc(a, "deepseek", gguf, quant)          # 1
     step(2, "your choices")                            # 2
-    ok(f"files: {Q.shown('deepseek', quant)}" + (" (Project Maya's quant)" if quant in DS4_MAYA else
+    ok(f"files: {model if model != DS4 else Q.shown('deepseek', quant)}" + (" (Project Maya's quant)" if quant in DS4_MAYA else
                                                  " (a gated repo: your Hugging Face token)" if quant in DS4_ABL else
                                                  " (unsloth's GGUF)" if gguf else
                                                  f" (LibertAIDAI's EXL3 quant at {DS4_EXL3[quant]['bits']} bits)"))
     vram = sum(g.get("vram_gb", 0) for g in pc["gpus"])
-    par = getattr(a, "parallel", None) or int(flag_value(prev_args, "--parallel") or 1)   # (--parallel: kept)
-    rec = ds4_recommended_context(vram, mem_gb()[0], ds4_memory_gb(quant), len(pc["gpus"]), par)
+    par = ds4_parallel(a, pc, prev_args, quant)         # (--parallel: given, kept, or the multi-GPU default)
+    rec = ds4_recommended_context(vram, mem_gb()[0], ds4_memory_gb(quant, model), len(pc["gpus"]), par)
     ctx = choose_context(a, prev_ctx, DS4_CONTEXTS, rec)
     ok(f"context: {ctx} tokens" + (" (recommended for this PC's memory)" if ctx == rec else "") +
        (f", for each of {par} conversations at once (--parallel)" if par > 1 else ""))
-    a.ds4_rb = ds4_ram_question(a, vram, ds4_memory_gb(quant), mem_gb()[0], Q.shown("deepseek", quant),
+    a.ds4_rb = ds4_ram_question(a, vram, ds4_memory_gb(quant, model), mem_gb()[0], Q.shown("deepseek", quant),
                                 prev if (prev.get("installer") or {}).get("ds4_quant") == quant else {})
     models = models_folder(a, inst)
-    d = ds4_dir(a, models, prev, quant)
+    d = ds4_dir(a, models, prev, quant, model)
     ok(f"model folder: {d}")
     llama = tools_step(a, PY_PACKAGES + ["tokenizers"])   # 3 (the pack's Engram token map normalizes with it)
     meta = build_step(a, pc, llama, "maya-ds4")      # 4
-    m = ds4_gguf_model(quant) if gguf else ds4_model(quant)
+    m = ds4_gguf_model(quant, model) if gguf else ds4_model(quant)
     if not gguf:                                       # (the Engram tables from the other EXL3 quant's folder)
         ds4_link_engram(d, m, models, prev)
     old = ds4_earlier(m, d) if gguf else None          # (an earlier layout of the files, whole: used as it is)
@@ -9315,16 +9801,19 @@ def set_up_ds4(a, prev: dict) -> Path | None:
     if upgrade:
         ds4_upgrade_note(m, d)
     shared = None
-    look = gguf and old is None and quant not in DS4_ABL and quant != "maya-xs"
+    look = gguf and old is None and quant not in DS4_ABL and quant != "maya-xs" and model != DS4_1214
     if look:                                           # (its checks of the other model's tables print under the heading)
-        step(5, f"the model ({DS4})")
+        step(5, f"the model ({model})")
         shared = ds4_shared_tables(quant, d, models, m)
     if shared:                                         # (the same Q6_K tables are there: unsloth's UD-IQ3_S <-> Saguaro's)
         ok(f"{shared['what']}: {(m['download_gb'] - shared['model']['download_gb']):.0f} GB less to download")
         m = shared["model"]
     # every DeepSeek quant takes its n-gram tables from Saguaro's repo (Q6_K): unsloth's own table shard is left out unless
-    # it is there whole already (nothing is downloaded twice), Maya-XS's tables are not among its model shards
-    own_table = ds4_own_table(quant) if gguf and old is None and not shared and quant not in DS4_ABL + DS4_MAYA else None
+    # it is there whole already (nothing is downloaded twice), Maya-XS's tables are not among its model shards.
+    # 1214 keeps its own: its Q5_K table shard is the new checkpoint's (Saguaro's Q6_K pair is 1017-derived, the wrong
+    # tables for it), so its table shard is never trimmed for a shared set - it is downloaded / read in place.
+    own_table = (ds4_own_table(quant, model) if gguf and old is None and not shared
+                 and quant not in DS4_ABL + DS4_MAYA and model != DS4_1214 else None)
     if own_table and own_table in m["files"] and not (
             (d / own_table).is_file() and (d / own_table).stat().st_size == m["files"][own_table]):
         m = ds4_trim_files(m, [own_table])
@@ -9333,7 +9822,7 @@ def set_up_ds4(a, prev: dict) -> Path | None:
     tabled = gguf and old is None and bool(own_table or quant == "maya-xs" or (quant in DS4_ABL and m.get("table")))
     if tabled and not ds4_abl_engram_there(d, models):  # (the tables follow: room for them too)
         m = dict(m, also_gb=ds4_abl_engram_gb(), also_what="Saguaro's Q6_K n-gram tables, downloaded after it")
-    files = ds4_model_step(a, d, old or m, announce=not look)             # 5
+    files = ds4_model_step(a, d, old or m, announce=not look, model=model)             # 5
     if files is None:
         return None
     if gguf and old is None and not upgrade:
@@ -9349,16 +9838,24 @@ def set_up_ds4(a, prev: dict) -> Path | None:
             return None
     if shared:
         engram, without = ds4_share_step(shared), shared["without"]
-    drafter = gguf and ds4_drafter_step(a, d.parent / "dspark", quant)   # (the EXL3 quant has its own)
+    # 1214: the drafter is the model's own dflash GGUF, converted into the model folder's dspark/ (a flat folder has
+    # no per-repo parent to share one in); every other DeepSeek: the shared dspark/ beside the quants' folders.
+    dspark = d / "dspark" if model == DS4_1214 else d.parent / "dspark"
+    drafter = gguf and ds4_drafter_step(a, dspark, quant, model)   # (the EXL3 quant has its own)
     # the drafter the pack is built with: SAGUARO_DS4_DRAFTER's one when set, else the quant's own (Maya-XS: its
-    # 2-bit one beside the shared 8 GB), else the shared one (dj None: the pack takes dspark/dspark.json)
+    # 2-bit one beside the shared 8 GB), else the shared one (dj None: the pack takes dspark/dspark.json).  1214: the
+    # converted dflash drafter, named explicitly - the pack's default is the parent's dspark/, not the model's own.
     own = (ds4_alt_drafter() or ds4_quant_drafter(quant)) if gguf else None
-    dj = d.parent / "dspark" / own["json"] if own is not None and drafter else None
-    pack = ds4_pack_step(a, d, gguf, engram=engram, files=files, drafter=dj, without=without)   # 6
+    if model == DS4_1214:
+        dj = dspark / "dspark.json" if drafter else None
+    else:
+        dj = dspark / own["json"] if own is not None and drafter else None
+    pack = ds4_pack_step(a, d, gguf, engram=engram, files=files, drafter=dj, without=without, model=model)   # 6
     if gguf:                                           # 7 (DeepSeek's checkpoint's tower, added to the pack)
-        vision = ds4_vision_step(a, pc, d, mmproj=quant in DS4_UD)   # (UD quants: unsloth's mmproj, the same tower)
+        vision = ds4_vision_step(a, pc, d, mmproj=quant in DS4_UD, model=model)   # (UD quants: unsloth's mmproj, the
+        #  same tower; 1214: refused until its own tower is pinned - the manifest's pins are 1017's)
         if vision and not ds4_pack_has_vision(pack):
-            pack = ds4_pack_step(a, d, gguf, announce=False, engram=engram, files=files, drafter=dj, without=without)
+            pack = ds4_pack_step(a, d, gguf, announce=False, engram=engram, files=files, drafter=dj, without=without, model=model)
         vision = vision and ds4_pack_has_vision(pack)
     else:
         step(7, "images (the vision tower)")
@@ -9372,7 +9869,7 @@ def set_up_ds4(a, prev: dict) -> Path | None:
         ds4_upgrade_drop(upgrade, m, d)
     if gguf:                                           # (an earlier layout's copy of the shared tables: one copy, #777)
         ds4_table_dupes(pack, d)
-    cfg_path = write_config_ds4(a, pc, meta, pack, ctx, models, d, quant, vision)   # 8
+    cfg_path = write_config_ds4(a, pc, meta, pack, ctx, models, d, quant, vision, model)   # 8
     if (drafter or not gguf) and CDS.has_drafter(read_json(cfg_path)):
         how = drafting_choice(a, "The DSpark drafter", "10-30")
         if how != "measure":
@@ -9547,8 +10044,11 @@ def ernie_recommended_context(vram: float, ram: float, need: float, parallel: in
 def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path, d: Path, quant: str) -> Path:
     """saguaro-ernie55.json and run-saguaro-ernie55.sh: the same saguaro-ds4 as DeepSeek's, reading the pack
     tools/ds4/pack_ernie55.py wrote.  A setup again keeps what the config before says that this one does not ask.
-    No drafter and no vision tower: ERNIE-5.5-Flash-Preview drafts nothing and reads text only; the sampling is
-    baidu's (ERNIE_SAMPLING, its generation_config.json - docs/ERNIE55.md says what happens without it)."""
+    No DSpark drafter and no vision tower (the engine turns DSpark off for ERNIE - the pack has no mtp.* blocks -
+    and ERNIE-5.5-Flash-Preview reads text only); the prompt-lookup (suffix) drafter runs unless --suffix-draft 0
+    turns it off (issue #9: docs/ERNIE55.md said ERNIE drafts nothing - its bench line's drafts are the lookup's).
+    The sampling is baidu's (ERNIE_SAMPLING, its generation_config.json - docs/ERNIE55.md says what happens
+    without it)."""
     step(8, "the configuration and the start script")
     port = a.port or 8080
     hip = pc.get("backend") == "hip"
@@ -9625,8 +10125,8 @@ def set_up_ernie(a, prev: dict, quant: str | None = None) -> Path | None:
     """ERNIE-5.5-Flash's steps 1-8: the PC (saguaro-ds4's reach: NVIDIA from Pascal 6.1 on - the P40 path - AMD,
     Linux), the quant this
     PC's VRAM + RAM hold, the context (up to 1M on the elastic caches, docs/ERNIE55.md), the engine (the DeepSeek
-    build), the GGUFs, the pack, the config.  No tuning and no drafter: the engine balances its own split, and the
-    model drafts nothing."""
+    build), the GGUFs, the pack, the config.  No tuning and no DSpark drafter: the engine balances its own split,
+    and what the model drafts is the prompt lookup's alone (docs/ERNIE55.md)."""
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     quant = quant or choose_ernie_quant(a, prev)
@@ -11149,9 +11649,25 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
     # T4 configs run it; --parallel N says, and a config written before keeps its value on a several-cards layout
     par = (getattr(a, "parallel", None) or (old.get("parallel") if len(pc["gpus"]) > 1 else None)
            or (2 if len(pc["gpus"]) > 1 else 1))
-    if not hip:   # (AMD forces lean slots: no VRAM budget for a slot's K/V to fail against)
-        qfn_parallel_slot_check(Q.shown("qfn", quant), int(par), ctx, QF.KV_BYTES, len(pc["gpus"]),
-                                {**lay["env"], **(old.get("env") or {}), **parse_env(a.env)})
+    if not hip and pc.get("backend") != "metal":   # (AMD forces lean slots: no VRAM budget for a slot's K/V to fail
+        #  against; Metal's engine forces lean slots too - generate.cpp's elastic_slots_mode)
+        # paul-kv-giveway-164k step 5: the expert cache's give-way room on this one card - what the auto-sized
+        # cache can hand the slot budget when a conversation's K/V needs it (the engine evicts experts down to its
+        # working minimum at admission: slower, never refused).  The cache takes what is free after the must-stay
+        # part (the dense weights, the resident K/V window, the activations, the reserve) and the slot budget made
+        # at load; all of it is give-way room (qfn_fit's constants, the engine's own sizing).
+        slot_env = {**lay["env"], **(old.get("env") or {}), **parse_env(a.env)}
+        give_mib = None
+        if len(pc["gpus"]) == 1:
+            try:
+                slot_budget = int(str(slot_env.get("SAGUARO_ELASTIC_SLOTS_MIB") or QFN_SLOT_BUDGET_MIB))
+            except ValueError:
+                slot_budget = QFN_SLOT_BUDGET_MIB
+            give_mib = int(max(0.0, float(pc["gpus"][0].get("vram_gb") or 0) - QF.dense_gib(quant)
+                               - QF.kv_vram_gib(int(lay["kv_resident"])) - QF.ACTIVATIONS_GIB - QF.RESERVE_GIB
+                               - max(0, slot_budget) / 1024.0) * 1024)
+        qfn_parallel_slot_check(Q.shown("qfn", quant), int(par), ctx, QF.KV_BYTES, len(pc["gpus"]), slot_env,
+                                give_room_mib=give_mib)
     # pictures on every layout: the elastic encoder only starts once the engine lends it the card's room, and
     # there are exactly two lend paths - the give path (the batch slots' room: answers-at-once 2 or more makes
     # --batch N, and with the GENERIC ELASTIC_* keys the engine then says "INFO vision_lend=1" and takes VLEND -
@@ -11277,17 +11793,28 @@ def qfn_context_cost(par: int, ctx: int, lay: dict) -> None:
 QFN_SLOT_BUDGET_MIB = 1024   # (the engine's SAGUARO_ELASTIC_SLOTS_MIB default a card - generate.cpp)
 
 
-def qfn_parallel_slot_check(shown: str, par: int, ctx: int, kv_bytes: int, n_cards: int, env: dict) -> None:
+def qfn_parallel_slot_check(shown: str, par: int, ctx: int, kv_bytes: int, n_cards: int, env: dict,
+                            give_room_mib: int | None = None) -> None:
     """batch-admit-fallback, the setup half (1.3.4, Paul's P40): on ONE card a batch slot holds its
     conversation's whole K/V in the card's slot budget - SAGUARO_ELASTIC_SLOTS_MIB a card, the engine's default
-    1024 MiB (the expert cache's give path may add room at runtime, but the setup does not promise what the
-    budget alone cannot back).  A context whose K/V outgrows the budget is a context a slot cannot hold: a
-    conversation that grows into it fails its admission - the engine then goes on solo (the fallback above),
-    the answer completes, but "answers at once" was not what the card backs.  Refused with the numbers, where
-    the check applies: one card, and the elastic slots on (a lean or off slot holds no VRAM arrays backed from
-    a budget - its K/V is the host's).  AMD forces lean slots whatever the env says, so the callers skip it."""
+    1024 MiB.  A context whose K/V outgrows what the card can back is a context a slot cannot hold; refused
+    with the numbers, where the check applies: one card, and the elastic slots on (a lean or off slot holds no
+    VRAM arrays backed from a budget - its K/V is the host's).  AMD forces lean slots whatever the env says, so
+    the callers skip it.
+
+    paul-kv-giveway-164k step 5 (Ken 12-15, binding): the configured limit is known at load - "if a card is
+    configured with 1M context, it damn well better be able to handle what it's configured with".  With
+    `give_room_mib` given (the caller priced the card's expert-cache give-way room: what the auto-sized cache
+    can hand the slot budget when a conversation's K/V needs it - the engine evicts experts down to its working
+    minimum at admission, slower, never refused), the check covers EVERY request, not only --parallel N: the
+    server passes --batch 1 by default and a slot answers every request (PLAN-solo-loop-removal), so one card
+    at parallel 1 admits its conversations the same way (Paul's 12-15 P40: no "parallel" key, --batch 1, a
+    164K conversation refused 72 times mid-conversation).  par conversations at once each hold their whole
+    K/V, so the need is par x ctx x the K/V a token costs, against the budget PLUS the give-way room.  Without
+    it (the caller cannot price the room) the check keeps the batch-admit-fallback's own scope: --parallel N > 1
+    against the budget alone - the conservative promise, with the way out in the message."""
     par = int(par or 1)
-    if par <= 1 or n_cards != 1:
+    if n_cards != 1:
         return
     if str(env.get("SAGUARO_ELASTIC_SLOTS") or "1") in ("", "0", "lean"):
         return
@@ -11295,16 +11822,36 @@ def qfn_parallel_slot_check(shown: str, par: int, ctx: int, kv_bytes: int, n_car
         budget_mib = int(str(env.get("SAGUARO_ELASTIC_SLOTS_MIB") or QFN_SLOT_BUDGET_MIB))
     except ValueError:
         budget_mib = QFN_SLOT_BUDGET_MIB
-    need = max(0, ctx) * max(0, kv_bytes)
-    budget = max(0, budget_mib) << 20
-    if need <= budget:
+    if give_room_mib is None:
+        if par <= 1:
+            return
+        need = max(0, ctx) * max(0, kv_bytes)
+        budget = max(0, budget_mib) << 20
+        if need <= budget:
+            return
+        fail(f"--parallel {par} on one {shown} card does not fit at {context_label(ctx)}: a batch slot holds its "
+             f"conversation's whole K/V in the card's slot budget, and {context_label(ctx)} of K/V is about "
+             f"{need / 1e9:.0f} GB against the budget's {budget / 1e9:.0f} GB (SAGUARO_ELASTIC_SLOTS_MIB, "
+             f"{max(0, budget_mib)} MiB a card)",
+             f"--parallel 1 (the one slot holds any context), a "
+             f"shorter --context, or SAGUARO_ELASTIC_SLOTS_MIB raised past {need >> 20} MiB")
         return
-    fail(f"--parallel {par} on one {shown} card does not fit at {context_label(ctx)}: a batch slot holds its "
-         f"conversation's whole K/V in the card's slot budget, and {context_label(ctx)} of K/V is about "
-         f"{need / 1e9:.0f} GB against the budget's {budget / 1e9:.0f} GB (SAGUARO_ELASTIC_SLOTS_MIB, "
-         f"{max(0, budget_mib)} MiB a card)",
-         f"--parallel 1 (the solo path streams a conversation's K/V from the host and holds any context), a "
-         f"shorter --context, or SAGUARO_ELASTIC_SLOTS_MIB raised past {need >> 20} MiB")
+    need = max(1, par) * max(0, ctx) * max(0, kv_bytes)
+    room = (max(0, budget_mib) + max(0, int(give_room_mib))) << 20
+    if need <= room:
+        return
+    per = max(1, max(0, kv_bytes))
+    fits = room // per
+    fail(f"one {shown} card does not reach {context_label(ctx)}"
+         + (f" at {par} answers at once" if par > 1 else "")
+         + f": {par} conversation{'s' if par > 1 else ''} of {context_label(ctx)} need about "
+           f"{need / 1e9:.0f} GB of slot K/V and the card backs {room / 1e9:.0f} GB of it - the slot budget "
+           f"({max(0, budget_mib)} MiB, SAGUARO_ELASTIC_SLOTS_MIB) plus the expert cache's give-way room "
+           f"({max(0, int(give_room_mib))} MiB the engine may evict experts for: slower, never refused).  A "
+           f"conversation that grows past the room is refused mid-answer, and the box decides at setup, not "
+           f"then",
+         f"a context of {context_label(int(fits))} or less (what the budget and the give-way room back), a "
+         f"card with more VRAM for the expert cache, or SAGUARO_ELASTIC_SLOTS_MIB raised")
 
 
 def qfn_check_line(quant: str, lay: dict) -> str:
@@ -11920,9 +12467,13 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     par = getattr(a, "parallel", None) or old.get("parallel")
     if not par:   # (every expert in VRAM batches well: Q4F.default_parallel)
         par = Q4F.default_parallel(fitted.get("where"), mem_gb()[0], dense) if len(cards) > 1 else 1
-    if not hip:   # (AMD forces lean slots: no VRAM budget for a slot's K/V to fail against)
+    if not hip and pc.get("backend") != "metal":   # (AMD forces lean slots: no VRAM budget for a slot's K/V to fail
+        #  against; Metal's engine forces lean slots too - generate.cpp's elastic_slots_mode)
+        # paul-kv-giveway-164k step 5: the expert cache's give-way room on this card (qwen4_fit's own expert room:
+        # the VRAM left after the must-stay part - the engine evicts experts down to its working minimum for K/V)
         qfn_parallel_slot_check(Q.shown("qwen4", f"{m}-{q}"), int(par), ctx,
-                                Q4F.kv_layers(m) * Q4F.KV_BYTES_LAYER, len(cards), env)
+                                Q4F.kv_layers(m) * Q4F.KV_BYTES_LAYER, len(cards), env,
+                                give_room_mib=int((fitted.get("expert_room_gib") or 0.0) * 1024))
     # pictures as Qwen3.8-Flash-Next's (write_config_qfn): the elastic reader, lent room by the batch slots or,
     # on one NVIDIA card at parallel 1, by a --vram-elastic expert cache; neither path: text only
     if vexe is not None and mmproj is not None:
@@ -14448,6 +14999,14 @@ def model_option(a) -> str | None:
                         "one of them")
             a.ds4_quant = given if given == ERNIE_ALIAS else key
         a.model = ERNIE                                # (choose_family and the setup read it as ERNIE's)
+    if family == "deepseek" and key is None and a.model.strip().lower() in Q.DS4_1214_IDS:
+        given = getattr(a, "ds4_quant", None)           # (DeepSeek-V4.1-Flash-1214: its own UD-IQ2_XXS)
+        if given and given not in (DS4_1214_QUANT, "gguf-iq2_xxs"):
+            return (f"--model {a.model} is {DS4_1214}, whose one quant is UD-IQ2_XXS (--ds4-quant gguf-iq2_xxs), "
+                    f"but --ds4-quant says {given}: give one of them")
+        a.model = DS4_1214                             # (choose_family and the setup read it as 1214's)
+        a.ds4_quant = DS4_1214_QUANT                   # (its one quant; --ds4-quant gguf-iq2_xxs agrees)
+        return None
     if family == "ling":                               # (Ling-3.2-air: a Maya size by its id, or the model by its
                                                        #  name - a size whose files are not listed is named, not set
                                                        #  up; a GGUF of your own: --model-dir)
@@ -15070,7 +15629,10 @@ def main() -> int:
         say(f"  The CYBER-FROST config is rewritten for {Q.QFN_ENGINE}: its context, port, sampling and model "   #  so it must not rewrite the config here either
             "files are kept; the setup builds the pack and drafter it reads.")
     if a.check:
-        ds4 = a.model in (DS4, ERNIE) or bool(a.model_dir) and exl3_folder_family(a.model_dir) is None
+        # (a bare --check re-run on a 1214 install: the config before names it, as the setup's ds4_model_for does)
+        if not a.model and (prev.get("installer") or {}).get("quant") == DS4_1214:
+            a.model = DS4_1214
+        ds4 = a.model in (DS4, ERNIE, DS4_1214) or bool(a.model_dir) and exl3_folder_family(a.model_dir) is None
         ernie = a.model == ERNIE or Q.ernie_key(prev)
         quant = (choose_ernie_quant(a, prev) if ernie else choose_ds4_quant(a, prev)) if ds4 else None
         fam = "ernie" if ernie else "deepseek" if ds4 else {HY4: "hy4", IK2: "ik2", QFN: "qfn", QWEN4: "qwen4",
