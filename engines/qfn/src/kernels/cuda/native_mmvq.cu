@@ -2376,6 +2376,14 @@ void native_q8_0_sm60_release(const void* weights) {
     owned.erase(it);
 }
 
+void native_q8_sm60_beside(int blocks_per_sm) {
+#if !defined(__HIPCC__)
+    q8sm60::beside_bps() = blocks_per_sm;
+#else
+    (void) blocks_per_sm;
+#endif
+}
+
 void native_q8_0_pack_host(const void* gguf_blocks, void* out, int n_in, int n_out) {
     const auto* blocks = static_cast<const Q80Block*>(gguf_blocks);
     auto* qs = static_cast<int8_t*>(out);

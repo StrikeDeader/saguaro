@@ -560,6 +560,7 @@ NEUTRAL: frozenset[str] = frozenset({
     "SAGUARO_QFUSE_HC",
        "SAGUARO_QFUSE_HC_LOCAL",
     "SAGUARO_QIL",
+    "SAGUARO_QSA_BESIDE",
     "SAGUARO_QSA_CLUSTER",
     "SAGUARO_QSA_DUMP",
        "SAGUARO_QSA_DUMP_LAST",

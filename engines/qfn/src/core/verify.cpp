@@ -1823,8 +1823,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool has_gdn_l = loop_on && loop_adapter().has_gdn_lora(pass, l);
                 const bool has_ab_l = loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kGdnA) ||
                                                   loop_adapter().has_lora(pass, l, LoopTarget::kGdnB));
-                const bool gdn_sidem = sidem && !has_gdn_l;
-                const bool gdn_side_proj = side_proj && !has_gdn_l;
+                // (a batch window too: the gates and the gate projection read the window's rows, no slot's state)
+                const bool gdn_sidem = side_mixer && !has_gdn_l;
+                const bool gdn_side_proj = side_mixer_mode >= 2 && !has_gdn_l;
                 const bool gdn_br = br && !has_gdn_l;
                 if (gdn_sidem) {   // the gates (a few blocks, latency-bound) beside the projections, joined below
                     if (!branch(mfork_, cs, side_, "fork")) return false;
@@ -2007,8 +2008,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     return e == nullptr || std::atoi(e) != 0;
                 }();
                 const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && (!st.kv_q4 || qb_q4);
-                if (!q8_attn) quant_in(xm, (int) N);
-                else xf_ = xm;
+                // a batch window of one conversation reads one indexer, as a solo window: the branches there too (only rows of
+                // several slots take the per-row steps on cs below)
+                const bool sidem = side_mixer && (!batch_rec_ || !rowwise);
+                const bool side_proj = side_mixer_mode >= 2 && (!batch_rec_ || !rowwise);
+                // (sidem: the indexer's branch starts first, below - it reads the float rows, and a dense product launched
+                // before it would hold the card's slots)
+                auto quant_attn = [&] {
+                    if (!q8_attn) quant_in(xm, (int) N);
+                    else xf_ = xm;
+                };
+                if (!sidem) quant_attn();
                 // SAGUARO_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
                 const bool qbr = br && qb && !has_qsa_l;
@@ -2137,13 +2147,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     idx_query(side_);
                     idx_select(side_);
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the indexer's branch could not join"; return false; }
+                    quant_attn();
                 }
                 if (side_proj) {   // the queries beside the keys and values (fork b063c13)
                     if (q_il && !il_ready && n >= 2) {   // the copy before the fork (mm(wk) / mm(wv) on cs reuse it)
                         strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, n, cs);
                         il_ready = true;
                     }
-                    if (!branch(pfork_, cs, side2_, "fork") || !q_chain(side2_)) return false;
+                    if (!branch(pfork_, cs, side2_, "fork")) return false;
+                    static const int beside = [] { const char* v = std::getenv("SAGUARO_QSA_BESIDE"); return v ? std::atoi(v) : 2; }();
+                    if (sidem) strata::kernels::native_q8_sm60_beside(beside);   // (room for the indexer's small kernels)
+                    const bool q_ok = q_chain(side2_);
+                    strata::kernels::native_q8_sm60_beside(0);
+                    if (!q_ok) return false;
                     if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the queries' branch could not join"; return false; }
                 }
                 if (!sidem) idx_key(cs);
