@@ -22,13 +22,18 @@
 // SOFTWARE.
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/native_router_pick.hpp"
+#include "strata/kernels/q8_1_finite.hpp"
+#include "resident_plan_body.cuh"
+#include "s26_tsum.cuh"
 #include "strata/core/kernel_geo.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cfloat>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
+#include <type_traits>
 
 namespace strata::kernels {
 namespace {
@@ -174,16 +179,13 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
     if (lane == 0) turbo_count(tr, (int) blockIdx.x, K, n_drop, n_skip);
     if (lane < K) weights[lane] = (lane < keep && alive_lane) ? selected * inverse_selected_sum : 0.0f;
 }
+// one row's softmax and top-k by one warp (route_multi's rows; the fused launches end in it)
 template <int NE, int K>
-__launch_bounds__(256, 1)
-__global__ void route_multi(const float* __restrict__ logits, int32_t* __restrict__ ids,
-                            float* __restrict__ weights, int n_tok, const TurboRoute tr) {
+__device__ __forceinline__ void route_row(const float* logits, int32_t* ids, float* weights,   // (no __restrict__: a fused launch wrote them)
+                                          const int tk, const int lane, const TurboRoute& tr) {
     static_assert(NE % 32 == 0 && NE / 32 <= 32 && K <= 32 && K <= NE, "experts in whole warps, at most 32 picks");
     constexpr int V = NE / 32;
-    const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
-    if (tk >= n_tok) return;
     logits += (size_t) tk * NE; ids += (size_t) tk * K; weights += (size_t) tk * K;
-    const int lane = threadIdx.x;
     const int keep = turbo_keep<K>(tr.drop, tk);
     const int bar = tr.skip != nullptr ? tr.skip[tk] : 0;
     int n_drop = 0, n_skip = 0;
@@ -251,6 +253,17 @@ __global__ void route_multi(const float* __restrict__ logits, int32_t* __restric
     if (lane == 0) turbo_count(tr, tk, K, n_drop, n_skip);
     if (lane < K) weights[lane] = (lane < keep && alive_lane) ? selected * inverse_selected_sum : 0.0f;
 }
+template <int NE, int K>
+__launch_bounds__(256, 1)
+__global__ void route_multi(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                            float* __restrict__ weights, int n_tok, const TurboRoute tr) {
+    const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
+    if (tk < n_tok) route_row<NE, K>(logits, ids, weights, tk, (int) threadIdx.x, tr);
+}
+#if !defined(__HIPCC__)
+struct P40Q81 { half2 ds; int8_t qs[32]; };
+#include "router_p40.cuh"
+#endif
 // The same contract for other (experts, top-k) shapes - Qwen3.6-35B-A3B's 256 / 8 - one warp per token, n_tok tokens
 // (8 per block).  The 512 / 10 path keeps its own kernels above (the Flash-Next bits), this template is only used
 // for the other shapes.
@@ -358,6 +371,49 @@ void native_router_geo(const float* logits, int32_t* ids, float* weights, void* 
             if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
         }
     });
+}
+bool router_plan_p40(const float* x, const uint16_t* w, float* logits, int32_t* ids, float* weights, int n_tok, const TurboRoute& tr,
+                     void* xq, const int32_t* res_layer, int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
+                     long long blob, int32_t* plan, long long capx, uint32_t* plan_err, unsigned* done, void* scratch, void* stream,
+                     const uint16_t* w_gate, float* gate) {
+#if defined(__HIPCC__)
+    return false;
+#else
+    if (n_tok < 1 || n_tok > 8 || done == nullptr || reinterpret_cast<std::uintptr_t>(x) % 16 != 0 ||
+        (w_gate != nullptr && (scratch == nullptr || gate == nullptr || reinterpret_cast<std::uintptr_t>(w_gate) % 4 != 0))) return false;
+    const ResidentPlanArgs pa{res_layer, n_expert, cache_base, slot_off, blob, plan, capx, nullptr, 0u, plan_err};
+    static const int nw = [] { const char* v = std::getenv("SAGUARO_ROUTER_P40"); return v != nullptr && std::atoi(v) == 8 ? 8 : 16; }();   // warps a block (8: 33 blocks)
+    static const bool want_dry = [] { const char* v = std::getenv("SAGUARO_ROUTER_P40_DRY"); return v == nullptr || v[0] != '0'; }();
+    const unsigned dry = scratch != nullptr && (want_dry || w_gate != nullptr) ? 1u : 0u;
+    auto go = [&](auto tc) {
+        constexpr int T = decltype(tc)::value;
+        if (nw == 16) route_plan_p40<T, 16><<<16 + dry, 512, 0, static_cast<cudaStream_t>(stream)>>>(x, w, logits, ids, weights, tr, static_cast<P40Q81*>(xq), pa, done, static_cast<float*>(scratch), w_gate, gate);
+        else route_plan_p40<T, 8><<<32 + dry, 256, 0, static_cast<cudaStream_t>(stream)>>>(x, w, logits, ids, weights, tr, static_cast<P40Q81*>(xq), pa, done, static_cast<float*>(scratch), w_gate, gate);
+    };
+    switch (n_tok) {
+        case 1: go(std::integral_constant<int, 1>{}); break;
+        case 2: go(std::integral_constant<int, 2>{}); break;
+        case 3: go(std::integral_constant<int, 3>{}); break;
+        case 4: go(std::integral_constant<int, 4>{}); break;
+        case 5: go(std::integral_constant<int, 5>{}); break;
+        case 6: go(std::integral_constant<int, 6>{}); break;
+        case 7: go(std::integral_constant<int, 7>{}); break;
+        default: go(std::integral_constant<int, 8>{}); break;
+    }
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    return true;
+#endif
+}
+bool router_p40_on() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static const bool off = [] { const char* v = std::getenv("SAGUARO_ROUTER_P40"); return v != nullptr && v[0] == '0'; }();
+    int dev = 0, major = 0;
+    return !off && cudaGetDevice(&dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major == 6;
+#endif
 }
 void native_router_geo_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream, const TurboRoute* tr) {
     ::strata::geo::with_shape([&](auto sh) {

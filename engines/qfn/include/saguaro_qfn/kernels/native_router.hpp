@@ -46,6 +46,17 @@ bool native_router_geo_fits(int64_t n_expert, int64_t k);
 void native_router_geo(const float* logits, int32_t* ids, float* weights, void* stream, const TurboRoute* tr = nullptr);
 void native_router_geo_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream,
                              const TurboRoute* tr = nullptr);
+/// P40 (router_p40.cuh; SAGUARO_ROUTER_P40=0: off): bf16_gemv_fp32_mmvf_multi (256 rows of 2048), native_router_geo_multi,
+/// quantize_q8_1_rows of x and resident_plan (no skip word) in one launch, for 1..8 rows; the same bits. `done`: one zeroed
+/// device counter of the caller's, left zero; launches that share it must be ordered. false: not taken, nothing launched.
+bool router_p40_on();
+/// scratch: kRouterP40Scratch zeroed bytes for the block that runs the tail ahead of time, or null (no such block).
+/// w_gate (with scratch): one more row (2048 bf16), gate[t] = its product with x's row t, bf16_gemv_fp32_mmvf_multi's bits.
+inline constexpr int kRouterP40Scratch = 16384;
+bool router_plan_p40(const float* x, const uint16_t* w, float* logits, int32_t* ids, float* weights, int n_tok, const TurboRoute& tr,
+                     void* xq, const int32_t* res_layer, int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
+                     long long blob, int32_t* plan, long long capx, uint32_t* plan_err, unsigned* done, void* scratch, void* stream,
+                     const uint16_t* w_gate = nullptr, float* gate = nullptr);
 // The same drop and skip after any other top-k (ranks in descending weight order): the last drop[row] picks of
 // each row, and every pick the row's skip bar leaves out, become the row's top-1 at weight 0, and the kept
 // weights are renormalised to their sum (clamped as the router's).  A row nothing is left out of is untouched -

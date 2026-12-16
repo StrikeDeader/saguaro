@@ -784,6 +784,7 @@ Verifier::~Verifier() {
     if (watch_) cudaStreamDestroy(watch_);
     if (h_commitb_) strata::core::host_free_guarded(h_commitb_);
     if (qcnt_) cudaFree(qcnt_);
+    if (rp40_) cudaFree(rp40_);
     if (d_spec_) cudaFree(d_spec_);
     if (tap_file_) std::fclose(tap_file_);
     if (tap_dev_) cudaFree(tap_dev_);
@@ -1350,6 +1351,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             if (qcnt_) cudaFree(qcnt_);
             qcnt_ = nullptr;
         }
+    }
+    if (strata::kernels::router_p40_on() &&
+        (cudaMalloc((void**) &rp40_, 256 + strata::kernels::kRouterP40Scratch) != cudaSuccess || cudaMemset(rp40_, 0, 256 + strata::kernels::kRouterP40Scratch) != cudaSuccess)) {
+        cudaGetLastError();
+        if (rp40_) cudaFree(rp40_);
+        rp40_ = nullptr;
     }
     if (all_resident_ || device_plan_) {
         bool ok2 = true;
@@ -2433,7 +2440,27 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         trv.layer = (int32_t) l;
         trv.n_expert = (int32_t) g.n_expert;
         const bool nat = native_router_enabled() && native_router_geo_fits(NE, K);
-        if (has_gate_l && w_router != nullptr) {
+        // P40: the router, the top-k, the all-resident plan and the experts' q8_1 image in one launch (router_p40.cuh)
+        bool p40_entry = false;
+        static const bool p40_prior = std::getenv("SAGUARO_ROUTE_PRIOR") != nullptr;
+        if (rp40_ != nullptr && grp < 64 && !has_gate_l && w_router != nullptr && w_router->data != nullptr && nat && ar_on() && !prof_on_ &&
+            !p40_prior && !(route_resident_cfg().margin > 0.0f) && !rs_on_ && !q8_ffn && w_sgi == nullptr && n <= 8 && NE == 256 && K == 8 &&
+            N == 2048 && !g_qdedup() && strata::kernels::cpu::expert_layout().native &&
+            !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu) {
+            // SAGUARO_P40_SHGATE (default 1): the shared expert's gate row with it, applied by the combine (as SAGUARO_LFUSE)
+            static const bool shgate = [] { const char* e = std::getenv("SAGUARO_P40_SHGATE"); return e == nullptr || e[0] != '0'; }();
+            const WeightRef* wsh = shgate && native_moe_combine_enabled() && shared_expert_native_bf16_enabled() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+            const uint16_t* wg = wsh != nullptr ? (const uint16_t*) wsh->data : nullptr;
+            try {
+                p40_entry = router_plan_p40(mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, trv,
+                                            nat_xq_ + (size_t) tb * (N / 32) * 36, hits_.d_res + l * g.n_expert, (int) g.n_expert,
+                                            hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                            plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, m_plan_err_, rp40_ + grp, rp40_ + 64, cs, wg, wg != nullptr ? sh_g_ + tb : nullptr);
+                sg_ready = p40_entry && wg != nullptr;
+            } catch (const std::exception& e) { err = "verify router (p40): " + std::string(e.what()); return false; }
+        }
+        if (p40_entry) {
+        } else if (has_gate_l && w_router != nullptr) {
             // the looped adapter's router LoRA: the logits take their delta before the top-k (the LFUSE gate-row
             // fusion steps aside above - it cannot ride this GEMV); the top-k is the stock batched path's, turbo's
             // drop / skip / residency riding along as they do there
@@ -2514,7 +2541,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         if (rs_on_ && G == 1 && n <= 8 && T <= 8)
             strata::kernels::route_marginal_stats(ids_ + tb * K, n, (int) K, rs_dev_ + ((size_t) T * (size_t) g.n_layers + (size_t) l) * 8, cs);
-        if (ar_on()) {
+        if (p40_entry) {   // (its plan is made)
+        } else if (ar_on()) {
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
@@ -2600,7 +2628,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (f.had_gu) {   // nat_xr_ exists: init carved it because this layer is folded (had_gu_any)
                 hadamard_rows(xm, nat_xr_ + (size_t) tb * N, n, N, f.had_block, had_sx_, cs);
                 quantize_q8_1_rows(nat_xr_ + (size_t) tb * N, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
-            } else if (!qdedup && !q8_ffn) {
+            } else if (!qdedup && !q8_ffn && !p40_entry) {
                 quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             }
         } else

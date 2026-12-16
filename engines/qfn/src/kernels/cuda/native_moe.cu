@@ -67,10 +67,10 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
     }
     output[col] = sum;
 }
-template<int K>
+template<int K, bool GATED = false>
 __global__ void combine_topk_vec4(const float4* __restrict__ parts4, const float* __restrict__ weights,
                                  const float4* __restrict__ shared4, float4* __restrict__ output4,
-                                 int64_t n4) {
+                                 int64_t n4, const float* __restrict__ sg = nullptr) {
     const int64_t tk = blockIdx.y;
     parts4 += tk * K * n4;
     weights += tk * K;
@@ -94,7 +94,11 @@ __global__ void combine_topk_vec4(const float4* __restrict__ parts4, const float
         sum.z = fmaf(p.z, w, sum.z);
         sum.w = fmaf(p.w, w, sum.w);
     }
-    const float4 sh = shared4[c4];
+    float4 sh = shared4[c4];
+    if constexpr (GATED) {   // the shared expert's row scaled here: sigmoid_scale_rows_vec4_kernel's product, rounded on its own
+        const float g = __fdividef(1.0f, 1.0f + __expf(-__ldg(sg + tk)));
+        sh.x = __fmul_rn(sh.x, g); sh.y = __fmul_rn(sh.y, g); sh.z = __fmul_rn(sh.z, g); sh.w = __fmul_rn(sh.w, g);
+    }
     sum.x += sh.x;
     sum.y += sh.y;
     sum.z += sh.z;
@@ -239,6 +243,17 @@ void native_moe_combine_multi_hits_gated(const float* hits, const float* weights
                                          void* stream) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 || !shared || !shared_gate)
         throw std::invalid_argument("native MoE combine (hits, gated) requires a stream, width, 1..15 experts, tokens");
+#if !defined(__HIPCC__)
+    // (the rows are whole expert rows: 0.0f + x only turns a -0 into +0, which the sum of the products does not see)
+    const std::uintptr_t ali = reinterpret_cast<std::uintptr_t>(hits) | reinterpret_cast<std::uintptr_t>(shared) | reinterpret_cast<std::uintptr_t>(output);
+    if (k == ::strata::geo::kTopK && n_embd % 4 == 0 && ali % 16 == 0) {
+        const int64_t n4 = n_embd / 4;
+        ::strata::geo::with_shape([&](auto sh) {
+            combine_topk_vec4<decltype(sh)::kTopK, true><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+                reinterpret_cast<const float4*>(hits), weights, reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4, shared_gate);
+        });
+    } else
+#endif
     combine<true, true><<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         hits, weights, shared, output, n_embd, int(k), shared_gate);
     const auto error = cudaGetLastError();
