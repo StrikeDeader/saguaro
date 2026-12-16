@@ -227,6 +227,7 @@ NEUTRAL: frozenset[str] = frozenset({
        "SAGUARO_GDN_HEAD",
     "SAGUARO_GDN_KEYHEAD",
     "SAGUARO_GDN_NOY",
+    "SAGUARO_GDN_P40",
     "SAGUARO_GDN_PIPELINE",
        "SAGUARO_GDN_PP",
     "SAGUARO_GDN_REC_HEADS",
