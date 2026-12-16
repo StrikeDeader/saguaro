@@ -263,7 +263,9 @@ engine build needs the full CUDA toolchain and was left to the manager's card ru
 
 - `7a6cf080c5` - merge of tag `v1.3.10-rc5` into `saguaro/q1-pr22-review` (clean; brings in all
   of rc5 and keeps the PR's 7-file diff exactly - verified by `git diff v1.3.10-rc5 HEAD`).
-- `REPORT-pr22-review.md` - this report (committed with it).
+- `REPORT-pr22-review.md` - this report (committed with it; note: the file was listed in the
+  repo's shared `.git/info/exclude` - outside this worktree, left untouched - so it was
+  force-added by name, `git add -f REPORT-pr22-review.md`; no `git add -A`).
 - No source file was edited by hand.
 
 ## Open questions
