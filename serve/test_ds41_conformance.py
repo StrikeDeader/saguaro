@@ -124,6 +124,21 @@ class Rendering(_CleanToolOrders):
         self.assertLess(rendered.index("RESULT_A"), rendered.index("between results"))
         self.assertLess(rendered.index("between results"), rendered.index("RESULT_B"))
 
+    def test_parallel_tool_calls_share_one_block_and_round_trip(self):
+        """1214 changed tool calling to parallel calls.  The pinned encoder (serve/ds41_encoding.py, vendored from
+        1017) already writes several invokes inside a single <｜DSML｜ calls> block and reads them back, so 1214's
+        template needs no encoder change for parallel calls: a turn's two calls both render and both survive a parse.
+        (The completion, not the whole prompt, is checked - the system prompt's tool schema carries example invokes.)"""
+        assistant = {"role": "assistant", "content": "",
+                     "tool_calls": [tool_call("a", "alpha"), tool_call("b", "beta")]}
+        completion = reference.render_message(0, [assistant], "chat")
+        self.assertEqual(completion.count("<｜DSML｜ invoke name="), 2, "both calls render in the completion")
+        self.assertEqual(completion.count("<｜DSML｜ calls>"), 1, "inside a single calls block")
+        parsed = reference.parse_message_from_completion_text(completion, "chat")
+        self.assertEqual([c["function"]["name"] for c in parsed["tool_calls"]], ["lookup", "lookup"])
+        self.assertEqual([json.loads(c["function"]["arguments"]) for c in parsed["tool_calls"]],
+                         [{"q": "alpha"}, {"q": "beta"}])
+
     def test_late_system_and_developer_keep_system_token(self):
         for role in ("system", "developer"):
             with self.subTest(role=role):

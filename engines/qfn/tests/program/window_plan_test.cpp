@@ -200,6 +200,34 @@ void state_across_chats() {
     check(grown.drafter().propose(4, c) == 4 && c[0] == big[grown.drafter().size()], "a grown index still finds the repeat");
 }
 
+// Basalt #2403's port (SAGUARO_SFX_SKIP): a slot whose drafter launch the lookup skipped has no neural drafts,
+// but with the switch on its text still carries the window; the switch off, it keeps its token's row alone.
+void lookup_alone_window() {
+    DraftPolicy pol(5);
+    const double flat[5] = {10, 11, 12, 13, 14};   // ms by rows: a wide window costs little more
+    pol.seed_costs(flat, 5, 20);
+    const Limits l0 = limits();
+    SlotText text;
+    text.follow(repeating(), 6, 1);
+    Slot m = slot(0, 0, 0);   // no neural drafts: the launch was skipped
+    m.x = 6;
+    m.text = &text.drafter();
+    Plan P = plan(l0, 1, &m, 1, pol);
+    check(P.S == 1 && !P.drafts && !P.copy[0], "the switch off: a slot without drafts keeps its token's row alone");
+    Limits l = l0;
+    l.sfx_skip = 1;
+    P = plan(l, 1, &m, 1, pol);
+    check(P.copy[0] && P.S == 5 && P.match[0] == 6 && valid(P), "the switch on: the lookup carries the window with no drafts behind it");
+    check(P.tok[1] == 7 && P.tok[4] == 10, "the copied tokens");
+    Slot m2[2] = {m, slot(1, 0, 0)};
+    m2[1].x = 11;
+    P = plan(l, 2, m2, 2, pol);
+    check(P.S == 2 && !P.copy[0] && valid(P), "beside another chat: the skipped slot keeps one row");
+    DraftPolicy bad(5);   // copies that never hold: the policy goes back to the one-row window
+    for (int i = 0; i < 40; ++i) { bad.observe(true, 5, 0, 6, 25.0); bad.observe(false, 2, 1, 0, 17.0); }
+    check(!plan(l, 1, &m, 1, bad).copy[0], "copies that fail are dropped: one row, no drafts");
+}
+
 void cells() {
     const Limits l = limits();
     check(cells_ahead(l, 1) == 7, "alone: a five-row copy, then two drafts");
@@ -225,6 +253,7 @@ int main() {
     ends();
     prompt_rows();
     copies();
+    lookup_alone_window();
     state_across_chats();
     cells();
     keeps();

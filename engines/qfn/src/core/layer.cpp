@@ -2,6 +2,7 @@
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/core/capture_lock.hpp"
+#include "strata/core/route_window.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/devnotes.hpp"
 #include "strata/core/host_ring.hpp"   // P125z2: the silent host-range event ring (pins, unpins, bound failures)
@@ -496,9 +497,12 @@ strata::kernels::doorbell_ring(db->d_seq, stream);    }    return true;}
 bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
                       const float* x, float* logits, int32_t* ids, float* weights, int n, void* stream, std::string& err) {
     using namespace strata::kernels;
-    const bool batched = native_bf16_projections && !(native_router_enabled() && native_router_geo_fits(g.n_expert, k)) &&
-                         !std::getenv("SAGUARO_ROUTE_PER_TOKEN");
-    if (!batched || n == 1) {
+    // The batched path's gate (route_window.hpp, the CPU test's predicate): a native-shaped model, the native
+    // BF16 projections off or SAGUARO_ROUTE_PER_TOKEN set, or one row's window take the per-token calls below.
+    const bool batched = route_window_batched(native_bf16_projections,
+                                              native_router_enabled() && native_router_geo_fits(g.n_expert, k),
+                                              std::getenv("SAGUARO_ROUTE_PER_TOKEN") != nullptr, n);
+    if (!batched) {
         for (int t = 0; t < n; ++t) {
             MoEBuffers mb = b;
             mb.logits = logits + t * g.n_expert; mb.ids = ids + t * k; mb.weights = weights + t * k;

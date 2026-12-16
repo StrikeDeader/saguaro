@@ -33,6 +33,8 @@
 #include <cstdint>
 #include <cstdio>
 
+#include "strata/program/root_boundary.hpp"   // (Strata #9729: root_length's leading-run option)
+
 namespace strata::program::conv_cache {
 
 /// The index in `stamps` of the chain item to drop once the chain holds more than `cap` items.  `stamps`
@@ -83,20 +85,32 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap, con
     return v;
 }
 
-/// The length of the system-prompt root checkpoint, read from the conversation itself: the first turn boundary after
-/// token 0, kept only when it lies at or past `min_root` AND a later boundary exists - the position root_at picks in
-/// generate.cpp (root_at searches below the request's last boundary, so a single-boundary conversation has no system
-/// prompt ending there, and a first boundary below `min_root` means none at all).  0 = none; the policies then pin
-/// item 0, as before.  Pure, so parked, pooled and restored chains need no stored mark.
-inline int64_t root_length(const int64_t* ids, size_t n_ids, int64_t turn_token, int64_t min_root) {
+/// The length of the system-prompt root checkpoint, read from the conversation itself: the position root_at
+/// picks in generate.cpp, kept only when it lies at or past `min_root` AND a later boundary exists - root_at
+/// searches below the request's last boundary, so a single-boundary conversation has no system prompt ending
+/// there, and a position below `min_root` means none at all.  0 = none; the policies then pin item 0, as
+/// before.  Pure, so parked, pooled and restored chains need no stored mark.
+///
+/// `leading_run` (Strata #9729 - generate.cpp passes its switch, so the root the read SAVES and the root the
+/// retention policy PINS are the same position): off (the default), the position is the FIRST turn boundary
+/// after token 0.  On, it is the end of the run of leading same-role turns (leading_run_end,
+/// root_boundary.hpp): Qwen4-35B-A3B's segment encoder writes the client's system prompt as its OWN turn after
+/// the header + tools turn - two leading system turns - so the root has to move past both or every new chat
+/// re-reads the client's system prompt.  For a single leading turn (a template that folds its system messages
+/// into the header turn, serve/chat_golden.json's shape) the two answers are identical: the fold takes the
+/// same root as before.
+inline int64_t root_length(const int64_t* ids, size_t n_ids, int64_t turn_token, int64_t min_root,
+                           bool leading_run = false) {
     if (turn_token < 0 || min_root <= 0) return 0;
-    for (size_t i = 1; i < n_ids; ++i)
-        if (ids[i] == turn_token) {
-            if ((int64_t) i < min_root) return 0;
-            for (size_t j = i + 1; j < n_ids; ++j)
-                if (ids[j] == turn_token) return (int64_t) i;
-            return 0;
-        }
+    int64_t root = -1;
+    if (leading_run)
+        root = strata::program::leading_run_end(ids, n_ids, turn_token, (int64_t) n_ids);
+    else
+        for (size_t i = 1; i < n_ids; ++i)
+            if (ids[i] == turn_token) { root = (int64_t) i; break; }
+    if (root < min_root) return 0;
+    for (size_t j = (size_t) root + 1; j < n_ids; ++j)
+        if (ids[j] == turn_token) return root;
     return 0;
 }
 

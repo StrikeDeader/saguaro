@@ -119,6 +119,32 @@ class Geometry(unittest.TestCase):
         self.assertIsNone(PG.dspark_fill(self.ista(), self.info(n_exp=64), 129280)[0])   # (another drafter)
         self.assertIsNone(PG.dspark_fill(self.ista(), self.info(), 4096)[0])             # (a vocabulary too small)
 
+    def test_1214_trunk_keys_fill_what_they_lack(self):
+        """1214's trunk GGUF carries the drafter's geometry (download_gguf.json's 1214 / "drafter": block_size 5,
+        expert_count 128, expert_used_count 3, markov_rank 256, target_layers 37,38,39) - the manifest lists no
+        noise_token_id.  The converted dflash drafter's own .json (drafter_pack_gguf.py's geometry: the file's own
+        keys, else DeepSeek-V4.1-Flash's) fills it, and the pack's ds4.txt ends with the plan's drafting arm's
+        numbers: block 5, noise 128799, markov rank 256, 128 experts top 3, target layers 37-39."""
+        geo = dict(self.FLASH, dspark_block_size=5, dspark_markov_rank=256, dspark_n_routed_experts=128,
+                   dspark_num_experts_per_tok=3, dspark_target_layer_ids=[37, 38, 39], dspark_noise_token_id=0)
+        fill, src = PG.dspark_fill(geo, self.info(config=dict(PG.DSPARK_V41_FLASH)), 129280)
+        self.assertEqual(fill, {"dspark_noise_token_id": 128799})
+        self.assertEqual(src, "the drafter's .json")
+        geo.update(fill)
+        self.assertEqual({k: geo[k] for k in PG.DSPARK_KEYS}, PG.DSPARK_V41_FLASH)
+
+    def test_1214_whole_trunk_kept_and_the_fallback_agrees(self):
+        """A trunk carrying all six (the engine reads them at ds4_model.cu:614-616): nothing to fill - and the
+        drafter's .json's fallback geometry is the same numbers, so the pack's keys are 1214's either way."""
+        geo = dict(self.FLASH, **PG.DSPARK_V41_FLASH)
+        fill, src = PG.dspark_fill(geo, self.info(config=dict(PG.DSPARK_V41_FLASH)), 129280)
+        self.assertEqual((fill, src), ({}, None))
+        self.assertEqual(PG.DSPARK_V41_FLASH["dspark_block_size"], 5)          # (the plan's numbers, pinned)
+        self.assertEqual(PG.DSPARK_V41_FLASH["dspark_markov_rank"], 256)
+        self.assertEqual(PG.DSPARK_V41_FLASH["dspark_n_routed_experts"], 128)
+        self.assertEqual(PG.DSPARK_V41_FLASH["dspark_num_experts_per_tok"], 3)
+        self.assertEqual(PG.DSPARK_V41_FLASH["dspark_target_layer_ids"], [37, 38, 39])
+
     def test_drafter_pack_records_the_checkpoints(self):
         d = Path(tempfile.mkdtemp())
         safetensors(d / DP.SHARDS[0], {"mtp.0.attn_norm.weight": ("BF16", [4], np.arange(4, dtype=np.uint16).tobytes())})

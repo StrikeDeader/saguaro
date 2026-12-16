@@ -1,21 +1,26 @@
-"""batch-admit-fallback (1.3.4, Paul's P40 at --parallel 2; rewritten for PLAN-solo-loop-removal step 4): a batch
-admission the slot's memory refuses - BADM <slot> 0 with 'ram' (no RAM to pin the slot's context) or 'solo' (no
-VRAM / no slot budget: the card's expert cache gave all it can) - never ends the answer silently, and the main
-context's solo leg to fall back to is gone with the decode loop: the driver frees the slot, waits for a running
-request to end (its memory is coming back), then tries a slot again (the prompt reads again into it); with nothing
-running to give memory back - the engine's own admission already rested the parked conversations and shrank the
-cache before it refused (step 1) - the request fails honestly with EngineOutOfRam / EngineOutOfVram, saying which
-refusal it was.  The 1.3.4 bug's shape - a budget refusal ending the request with its one token and finish length,
+"""batch-admit-fallback (1.3.4, Paul's P40 at --parallel 2; rewritten for PLAN-solo-loop-removal step 4 and for
+paul-kv-giveway-164k-2's RCA item C): a batch admission the slot's memory refuses - BADM <slot> 0 with 'ram' (no
+RAM to pin the slot's context) or 'solo' (no VRAM / no slot budget) - never ends the answer silently, and the main
+context's solo leg to fall back to is gone with the decode loop: the driver frees the slot and the request WAITS -
+for a running request to end (its memory is coming back) or, with nothing running, for the engine's own give to
+complete - then tries a slot again (the prompt reads again into it), and the request is ANSWERED.  It is never
+failed for memory: EngineOutOfRam / EngineOutOfVram are gone from this path (RCA item C - Ken 12-15: "a conversation
+that can't fit isn't a valid state"; ContextTooLong and device faults are the only request-time refusals left,
+pinned below).  The 1.3.4 bug's shape - a budget refusal ending the request with its one token and finish length,
 which the client read as max tokens - must never come back, and neither may the retired solo leg: no GEN/GENI is
 ever sent for these requests.
 
 The properties below, CPU-only against a fake engine speaking the compiled engine's lines (PP per chunk, RDONE,
 DONE, BADM with the refusal marker, T / BT / BDONE):
-  * a refusal with nothing running fails the request honestly (ram -> EngineOutOfRam, solo -> EngineOutOfVram);
+  * a refusal with nothing running is ANSWERED: the request waits the engine's own give out (heartbeats), tries a
+    slot again, and the answer completes across both admissions (ram and solo alike);
   * a refusal with another request running waits for its end, retries the slot, and the answer completes across
     both admissions;
   * an unmarked BADM 0 (a device refusal - the engine's own word, not a memory one) ends the request as before;
-  * several requests no slot has room for each fail honestly and leave the engine clean for the next one.
+  * several requests no slot has room for each wait, retry and are answered, and leave the engine clean for the
+    next one;
+  * ContextTooLong (prompt + answer > --max-context) is still refused at once, and _leave_slot's wait path no
+    longer raises EngineOutOfRam / EngineOutOfVram (source pins).
 Plus the scope pins: the engine source speaks the marker, and the setup's one-card check (saguaro.py's
 qfn_parallel_slot_check) refuses --parallel N where a slot cannot hold the context it allows.
 
@@ -120,15 +125,19 @@ REPLY = [11, 12, 257]
 
 class BatchAdmitFallback(unittest.TestCase):
     """The driver against the fake engine: what the BADM marker makes of a refused admission now that the main
-    context's solo leg is gone - wait for room, try a slot again, or fail honestly."""
+    context's solo leg is gone - wait for room (or the engine's own give), try a slot again, be answered."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.log = Path(self.tmp.name) / "requests.log"
         self.script = Path(self.tmp.name) / "fake_qfn.py"
         self.script.write_text(FAKE, encoding="utf-8")
+        # (RCA item C's wait for the engine's own give: shortened here - the shape is what is pinned, not the pace)
+        self._wait = mock.patch.object(QE.StrataEngine, "NO_ROOM_WAIT_S", 0.1)
+        self._wait.start()
 
     def tearDown(self):
+        self._wait.stop()
         self.tmp.cleanup()
 
     def run_request(self, why, ids=None, max_new=MAX_NEW, busy_other=False, fail_once=True):
@@ -175,25 +184,57 @@ class BatchAdmitFallback(unittest.TestCase):
                 eng.unload()
         return out, last, said.getvalue(), raised, busy
 
-    def test_a_refusal_with_nothing_running_fails_the_request_honestly(self):
-        """The marker's own word: with nothing running there is no memory coming back (the engine's admission
-        already rested the parked conversations and shrank the cache before it refused), so the request fails
-        EngineOutOfRam / EngineOutOfVram saying which refusal it was - never ending silently with its one token
-        and finish length (the 1.3.4 bug's shape), and never sending a GEN (the solo leg is gone)."""
-        for why, exc, said_word in (("solo", EngineOutOfVram, "no VRAM / no slot budget"),
-                                    ("ram", EngineOutOfRam, "no RAM")):
+    def test_a_refusal_with_nothing_running_is_answered(self):
+        """RCA item C (paul-kv-giveway-164k-2, Ken 12-15): with nothing running the request is NOT failed - the
+        engine's own give may still be completing, so it waits (heartbeats out) and tries a slot again; the answer
+        completes across both admissions.  EngineOutOfRam / EngineOutOfVram for a conversation within
+        --max-context are gone from this path (the old test pinned the honest failure; this one pins the answer),
+        and no GEN is ever sent (the retired solo leg)."""
+        for why in ("solo", "ram"):
             with self.subTest(why=why):
-                out, last, said, raised, busy = self.run_request(why, fail_once=False)
-                self.assertIs(type(raised), exc)
-                self.assertEqual(out, [REPLY[0]])                 # the first token the refusal came after
+                out, last, said, raised, busy = self.run_request(why, fail_once=True)
+                self.assertIsNone(raised)
+                self.assertEqual(out, REPLY)                      # the whole answer, not its first token
+                self.assertEqual(last["finish"], "stop")
+                self.assertEqual(last["generated"], len(REPLY))
                 self.assertIn("could not hold this conversation", said)
-                self.assertIn("fails: nothing else runs", said)
-                self.assertIn(said_word, said)
+                self.assertIn("waits for the engine's own give", said)
+                self.assertNotIn("fails: nothing else runs", said)
                 self.assertFalse(any(busy))
                 log = self.log.read_text().splitlines()
-                self.assertEqual(len([ln for ln in log if ln.startswith("BGEN")]), 1)
+                self.assertEqual(len([ln for ln in log if ln.startswith("BGEN")]), 2)   # the refusal and the retry
                 self.assertFalse([ln for ln in log if ln.startswith("GEN")], log)
                 self.log.write_text("")
+
+    def test_a_conversation_too_long_for_the_context_is_still_refused_at_once(self):
+        """RCA item C's keeper: the one request-time refusal for a conversation that can never be answered - its
+        prompt plus the answer cannot fit --max-context even alone (PLAN-room-wait-bound): refused at once with
+        its sizes, never waited for."""
+        cancel = threading.Event()
+        eng = QE.StrataEngine.__new__(QE.StrataEngine)
+        eng.slot_cv, eng.no_room, eng.slot_live = threading.Condition(), 0, [None, None]
+        eng.slot_busy, eng.slot_claims, eng.alive = [False, False], set(), lambda: True
+        eng.max_context = 100
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(QE.ContextTooLong):
+                for _ in eng._leave_slot(0, "solo", cancel, 60, 0, 0.0, 90):   # 90 + 60 > 100
+                    pass
+
+    def test_the_memory_refusal_is_gone_from_the_wait_path(self):
+        """Source pin (RCA item C): the request-time memory refusal for a conversation within --max-context is
+        deleted - _leave_slot's 'fails: nothing else runs' path no longer raises EngineOutOfVram / EngineOutOfRam;
+        the request waits for the engine's own give and a slot is tried again.  The refusals that remain are
+        ContextTooLong (pinned above) and device faults: the engine's own end markers (a DONE / BDONE saying vram
+        or ram, an ERR / BRE saying no RAM / no VRAM is left - raise_bad_finish / engine_refusal) and EngineDied."""
+        src = (ROOT / "serve/qfn_engine.py").read_text(encoding="utf-8")
+        self.assertNotIn("fails: nothing else runs", src)
+        self.assertNotIn("nothing runs and nothing ended: no room is coming back", src)
+        body = src.split("def _leave_slot")[1].split("def _admission_wait")[0]
+        self.assertEqual(body.count("raise_bad_finish"), 1)   # (the cancel/degenerate guard at the top - not the wait's last resort)
+        self.assertIn("if cancel.is_set() or left <= 0:", body)
+        self.assertIn("raise ContextTooLong", body)           # (the one conversation refusal that stays)
+        self.assertIn("waits for the engine's own give", src)
+        self.assertIn('if finish == "vram":', src)            # (raise_bad_finish: the device-fault ends stay)
 
     def test_a_refusal_with_another_slot_decoding_waits_and_tries_a_slot_again(self):
         """With a request running the memory is coming back: the driver waits for its end (saying so), then tries a
@@ -244,6 +285,9 @@ log = open(args[args.index("--log") + 1], "a")
 print("INFO batch_slots=3 slot_cache=1 layer_pause=1 slot_admit=1", flush=True)
 print("INFO context=262144 kv=int8 kv_resident=0 kv_bytes_token=15360 mtp=0 turbo=0 engine=0.1.49.2", flush=True)
 print("READY 262144 stop pause keepread", flush=True)
+REPLY = [11, 12, 257]
+made = 0
+seen = {}
 while True:
     line = sys.stdin.readline()
     if not line:
@@ -255,26 +299,44 @@ while True:
     if f[0] in ("GEN", "GENI"):
         log.write(f"BROKEN: the driver sent {f[0]} - the solo leg is gone\n"); log.flush()
         continue
-    ids = f[-1].split(",")
+    ids = [int(x) for x in f[-1].split(",")]
+    slot = int(f[1])
     log.write(f"BGEN {ids[0]}\n"); log.flush()
-    # no slot ever has room: nothing read, the admission refuses with the marker
-    print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 0 0 0 0 0 0.0 0", flush=True)
-    print(f"BADM {f[1]} 0 solo", flush=True)
+    conv = ids[0]
+    seen[conv] = seen.get(conv, 0) + 1
+    if seen[conv] <= 2:
+        # the engine's own give is still completing: the admission refuses with the marker (RCA item C - the
+        # request waits the give out and tries a slot again; it is never failed for memory)
+        print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 0 0 0 0 0 0.0 0", flush=True)
+        print(f"BADM {slot} 0 solo", flush=True)
+        continue
+    # the give completed: the admission goes on in the slot
+    print(f"T {REPLY[made % 3]}", flush=True)
+    made += 1
+    print(f"DONE 1 {len(ids)} 5.0 1.0 length 0 0 0 0 0 0 0 0.0 0 0", flush=True)
+    print(f"BADM {slot} 1", flush=True)
+    for _ in range(len(REPLY) - 1):
+        time.sleep(0.01)
+        print(f"BT {slot} {REPLY[made % 3]}", flush=True)
+        made += 1
+    print(f"BDONE {slot} {made} stop 1.0", flush=True)
 '''
 
 
 class SeveralWithoutRoom(unittest.TestCase):
-    """Requests no slot has room for, all at once: each waits for the others to end, finds nothing coming back,
-    and fails honestly - the retired shape had the main context answer them one after the other; the engine now
-    stays clean for the next one instead."""
+    """Requests no slot has room for, all at once: each waits the engine's own give out (paul-kv-giveway-164k-2,
+    RCA item C - it is never failed for memory), tries a slot again, and is ANSWERED; the engine stays clean for
+    the next one.  The retired shape had the main context answer them one after the other, and 1.3.7-1.3.9's had
+    them fail honestly - neither is what a conversation within --max-context gets now."""
 
     def run_all(self, n, new):
         with tempfile.TemporaryDirectory() as tmp:
             script, log = Path(tmp) / "fake.py", Path(tmp) / "log"
             script.write_text(NO_ROOM, encoding="utf-8")
             real = QE.subprocess.Popen
-            with mock.patch.object(QE.subprocess, "Popen",
-                                   lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)), \
+            with mock.patch.object(QE.StrataEngine, "NO_ROOM_WAIT_S", 0.1), \
+                    mock.patch.object(QE.subprocess, "Popen",
+                                      lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)), \
                     contextlib.redirect_stdout(io.StringIO()):
                 eng = QE.StrataEngine("saguaro-qfn", ["--batch", "3", "--log", str(log)])
                 out, err, took = {}, {}, {}
@@ -299,22 +361,22 @@ class SeveralWithoutRoom(unittest.TestCase):
                     eng.unload()
             return out, err, took, state, log.read_text().split("\n")
 
-    def test_one_alone_fails_at_once(self):
+    def test_one_alone_is_answered(self):
         out, err, took, state, log = self.run_all(1, 10)
-        self.assertIs(type(err[2]), EngineOutOfVram)
-        self.assertEqual(out[2], [])
-        self.assertLess(took[2], 5.0)
-        self.assertEqual(state, (0, False, True))            # (no_room given back, every slot free, the engine on)
+        self.assertIsNone(err[2])                         # (no memory refusal: RCA item C)
+        self.assertEqual(out[2], REPLY)                   # the answer completes
+        self.assertLess(took[2], 15.0)                    # (two waits and a retry - not a hang)
+        self.assertEqual(state, (0, False, True))         # (no_room given back, every slot free, the engine on)
         self.assertTrue([ln for ln in log if ln == f"BGEN {1000 * 2}"], log)
         self.assertFalse([ln for ln in log if ln.startswith(("GEN", "BROKEN"))], log)
 
     def test_several_do_not_stop_each_other(self):
         out, err, took, state, log = self.run_all(4, 60)
-        self.assertTrue(all(type(e) is EngineOutOfVram for e in err.values()))
-        self.assertEqual({k: out[k] for k in out}, {k: [] for k in out})
+        self.assertEqual(err, {k: None for k in range(2, 6)})
+        self.assertEqual({k: out[k] for k in out}, {k: REPLY for k in range(2, 6)})
         self.assertLess(max(took.values()), 30.0)
         self.assertEqual(state, (0, False, True))
-        for k in range(2, 6):                                 # every request reached an admission
+        for k in range(2, 6):                                 # every request reached its admissions
             self.assertTrue([ln for ln in log if ln == f"BGEN {1000 * k}"], log)
         self.assertFalse([ln for ln in log if ln.startswith(("GEN", "BROKEN"))], log)
 

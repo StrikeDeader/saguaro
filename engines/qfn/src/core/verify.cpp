@@ -1,6 +1,7 @@
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
 #include "strata/core/capture_lock.hpp"
 #include "strata/core/compiled_geo.hpp"
+#include "strata/core/route_window.hpp"
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/nonfinite.hpp"
 #include "strata/core/sm75_series.hpp"
@@ -2425,16 +2426,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 native_router_geo_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs, &trv);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
-#if defined(SAGUARO_HIP_GFX906)
-        } else if (dec_batch) {
-            // gfx906: the Coder's 256-expert router (the native router is 512 x 10 only) for the whole window in one
-            // multi-column BF16 projection and one top-k, bitwise the per-token calls (route_window_parity); ~3 ms
-            // of a ~55 ms verify window on 2x MI50.  SAGUARO_ROUTE_PER_TOKEN=1: the per-token calls.
+        } else if (dec_batch && route_window_on()) {
+            // The window router (Strata #3476's STRATA_ROUTE_WIN, ported as SAGUARO_ROUTE_WIN; route_window.hpp):
+            // a router the native one does not take (any (n_expert, k) but the compiled shape's - a pruned Coder's
+            // fewer experts, say) for the whole window in one multi-column BF16 projection and one top-k, bitwise
+            // the per-token calls (route_window_parity); ~3 ms of a ~55 ms verify window on 2x MI50 (gfx906, where
+            // the branch was compiled in before the port and stays the default, SAGUARO_ROUTE_WIN=0 the one way
+            // off).  Opt-in on every other backend (SAGUARO_ROUTE_WIN=1).  SAGUARO_ROUTE_PER_TOKEN=1: the
+            // per-token calls (moe_route_window's own fallback).
             if (!moe_route_window(wt, g, l, K, ss.moe, mixed_ + tb * N, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
                                   cs, err))
                 return false;
             turbo_drop_apply(ids_ + tb * K, w_ + tb * K, n, (int) K, trv, cs);
-#endif
         } else
         {
             // (the native router applies the drop and the skip in its own launch; any other top-k: one launch for the rows)

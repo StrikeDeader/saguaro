@@ -291,7 +291,11 @@ class SplitTest(unittest.TestCase):
                   env={"CFG": str(cfg)})
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("the Qwen4 list", p.stdout)
-        self.assertIn("switches: 16 + NOISE", p.stdout)
+        self.assertIn("switches: 18 + NOISE", p.stdout)
+        # the K-quant expert-pack switches joined the Qwen4 list with issue #16's port: their gates are shape-based
+        # and match Qwen4's expert path (the "Flash-Next-ONLY" note was stale for it)
+        self.assertIn("SAGUARO_KQ_SPLIT=1", p.stdout)
+        self.assertIn("SAGUARO_EXPERT_V2K=1", p.stdout)
         self.assertIn("a SPLIT", p.stdout)
         self.assertIn("cards (the config's gpu, nvidia-smi numbers): 0,1", p.stdout)
 

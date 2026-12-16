@@ -6,7 +6,8 @@
                                                                  config, the line driver for every other engine)
 
 Endpoints: POST /v1/chat/completions and /v1/responses (OpenAI, stream and non-stream), POST /v1/messages (Anthropic, stream and
-non-stream), POST /tokenize and /detokenize, GET /v1/models, GET /models, GET /props, GET /slots, GET /health, GET /mcp. One sequence at a time behind a FIFO (plan: one resident sequence).
+non-stream), POST /tokenize and /detokenize, POST /v1/cache/clear (empties this server's conversation cache while the engine
+runs - off without SAGUARO_CACHE_CLEAR_API=1), GET /v1/models, GET /models, GET /props, GET /slots, GET /health, GET /mcp. One sequence at a time behind a FIFO (plan: one resident sequence).
 With --slot-save-path DIR (also "slot_save_path" in the config): POST /slots/0?action=save|restore {"filename": NAME} (llama-server's
 disk-session API, Strata PR #9483's server half) - the conversation the engine holds goes to or comes back from DIR/NAME between
 two requests; an engine without session files (the line driver, the mock) or running parallel requests (the QFN engine refuses
@@ -83,6 +84,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve import ds4_vision, file_cache, gpu_map, hy4_vision, logctx, loop_guard, mm3_vision, model_api, model_pull, models, savings, turbo_live, turn_record  # noqa: E402
+import build_stamp  # noqa: E402  tools/build_stamp.py: the engine build stamp /health shows (PLAN-build-stamp-1310)
 
 ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision)   # the engines that run their vision tower themselves
 #                                                          (hy4_vision.Vision is an mm3_vision.Vision)
@@ -1768,6 +1770,24 @@ def engine_exit_words(rc):
     if 0xC0000000 <= code < 0xD0000000:
         return f"exit code 0x{code:08X} (a system error status)"
     return f"exit code {rc}"
+
+
+def engine_build_stamp(exe=None, config_path=None):
+    """The engine's build stamp (PLAN-build-stamp-1310 item 1), for /health: read from the build/<target>.stamp file
+    saguaro.py's build wrote beside the engine (tools/build_stamp.py), so the page and the API can show which tree
+    the running engine was compiled from - and --update / the bench guard compare the same number against the tree.
+    None: no engine named, an engine this version does not stamp, or no stamp file there (an engine built before the
+    stamp, or by a hand cmake that handed CMake no stamp)."""
+    if exe is None and config_path:
+        try:
+            cfg = json.loads(Path(str(config_path)).read_text(encoding="utf-8-sig"))
+            exe = cfg.get("exe") if isinstance(cfg, dict) else None   # (a config that is not an object holds no
+        except (OSError, ValueError):                                 #  engine: /health must not die on file
+            return None                                               #  content - it runs on every poll)
+    if not exe:
+        return None
+    rec = build_stamp.stamp_record_for(Path(str(exe)))
+    return (rec or {}).get("stamp")
 
 
 class StrataEngine:
@@ -6397,6 +6417,33 @@ class Service:
             out["capped"] = True
         return out
 
+    def clear_conversation_cache(self) -> dict:
+        """(Basalt #2576's shape - POST /v1/cache/clear, the ops idea for the long-running serve) Empty this
+        server's conversation cache while the engine runs: the Conversations rows and the client sessions'
+        records go, so the Monitor starts its table over and the next turn re-labels under the sidecar's rule
+        (PLAN-conv-titles step 3 - the sidecar itself, the labels kept between starts, is not this cache and
+        stays).  A row with a turn in the engine stays (its request is still reading or writing, and the engine
+        holds its K/V anyway): it is counted and left, and it leaves with the cache like any other row when its
+        turn ends and a clear comes after.  What the ENGINE holds is the engine's own - the slots' K/V on its
+        idle policy (its BIDLE), the session folder on its cap - and no wire command from here forces either:
+        the figures say what was held at the clear, so the caller sees what this did not empty.
+        (status_lock held throughout.)"""
+        with self.status_lock:
+            cleared = in_flight = held = 0
+            for k in list(self.convs.keys()):
+                c = self.convs[k]
+                if self._conv_held(c):
+                    held += 1
+                if c.stat is not None:
+                    in_flight += 1
+                    continue
+                del self.convs[k]
+                cleared += 1
+            sessions = len(self.conv_sessions)
+            self.conv_sessions.clear()
+        return {"cleared": {"conversations": cleared, "sessions": sessions},
+                "in_flight": in_flight, "engine_held": held}
+
     def _engine_context(self, convs: list) -> dict | None:
         """The Monitor's Context panel as the ENGINE's context (PLAN-context-panel): what the engine holds NOW.
         Used counts the conversations the engine holds - the rows with a turn, and the idle rows the engine still
@@ -10197,20 +10244,25 @@ def make_handler(svc: Service):
                             rec["reasoning_effort"]
                 # Hy4-flash alone: its two levels (the page offers these and no others)
                 levels = svc.template.thinking_levels() if getattr(svc.template, "hy4", False) else None
+                # (PLAN-build-stamp-1310 item 1: the engine's build stamp - which tree it was compiled from -
+                #  read from build/<target>.stamp beside it; None when there is none to show)
+                eng_stamp = engine_build_stamp(exe=getattr(getattr(svc, "engine", None), "spawn", (None,))[0],
+                                               config_path=svc.config_path)
                 self._json(200, {"status": "updating" if svc.updater.busy() else
-                                           "reloading" if svc.reloading() else "ok",
-                                 "max_context": svc.engine.max_context, "model": svc.model,
-                                 "max_text_file": text_file_limit(svc.engine.max_context),
-                                  "model_label": svc.model_label,   # (the model first: "GLM-5.3 · Maya-S24")
-                                  "model_name_pretty": svc.model_name_pretty,   # (the two parts a page names with:
-                                  "model_quant": svc.model_quant,   #  "Qwen3.8 Flash Next" + "Q8_0"; None: not said)
-                                 "images": svc.vision is not None, "api_key": bool(svc.api_key), "defaults": rec,
-                                 "version": SAGUARO_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded,
-                                 **({"thinking_levels": levels} if levels else {}),
-                                 # the web chat sends past answers' thinking back (a Qwen3.x template keeps it)
-                                 "history_thinking": bool(getattr(svc.template, "keeps_thinking", False)),
-                                 "capabilities": svc.capabilities(), "supervisor": svc.supervisor,
-                                 "engine_stale": svc.engine_stale})
+                                            "reloading" if svc.reloading() else "ok",
+                                  "max_context": svc.engine.max_context, "model": svc.model,
+                                  "max_text_file": text_file_limit(svc.engine.max_context),
+                                   "model_label": svc.model_label,   # (the model first: "GLM-5.3 · Maya-S24")
+                                   "model_name_pretty": svc.model_name_pretty,   # (the two parts a page names with:
+                                   "model_quant": svc.model_quant,   #  "Qwen3.8 Flash Next" + "Q8_0"; None: not said)
+                                  "images": svc.vision is not None, "api_key": bool(svc.api_key), "defaults": rec,
+                                  "version": SAGUARO_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded,
+                                  "engine_stamp": eng_stamp,
+                                  **({"thinking_levels": levels} if levels else {}),
+                                  # the web chat sends past answers' thinking back (a Qwen3.x template keeps it)
+                                  "history_thinking": bool(getattr(svc.template, "keeps_thinking", False)),
+                                  "capabilities": svc.capabilities(), "supervisor": svc.supervisor,
+                                  "engine_stale": svc.engine_stale})
             elif path == "/api/context":
                 # the dashboard's Context size: the range, the measured cost of the current size, a reload's state
                 if self._authorized():
@@ -10372,6 +10424,9 @@ def make_handler(svc: Service):
                     return
                 if path == "/v1/strata/cancel":
                     self._job_cancel()
+                    return
+                if path == "/v1/cache/clear":
+                    self._cache_clear()
                     return
                 if path.startswith("/slots/") and len(path) > 7:
                     self._slot_file(path[7:])            # POST /slots/<0|auto>?action=save|restore (below)
@@ -10645,6 +10700,23 @@ def make_handler(svc: Service):
             finally:
                 svc.fifo.release()
             self._json(out[0], out[1])
+
+        def _cache_clear(self):
+            """POST /v1/cache/clear - Basalt #2576's shape (merged upstream; the ops idea for the long-running
+            serve): empty the conversation cache while the engine runs.  Off without SAGUARO_CACHE_CLEAR_API=1
+            (501 naming the switch, like the disk-session API without --slot-save-path); on, the answer is what
+            Service.clear_conversation_cache emptied - the Conversations rows and the sessions' records - plus
+            the two figures that are the ENGINE's to give (in_flight: rows kept because a turn is running;
+            engine_held: conversations the engine still held at the clear - the slots' K/V goes on the engine's
+            idle policy and its session folder on its cap; there is no wire command from here to force either).
+            A body, if the client sends one, is read and set aside: the call takes no fields."""
+            if os.environ.get("SAGUARO_CACHE_CLEAR_API") != "1":
+                self._json(501, {"error": {"type": "invalid_request_error",
+                                           "message": "the cache clear API is disabled "
+                                                      "(set SAGUARO_CACHE_CLEAR_API=1 to enable it)"}})
+                return
+            self._body()
+            self._json(200, svc.clear_conversation_cache())
 
         def _props(self):
             model = parse_qs(urlsplit(self.path).query).get("model", [svc.model])[0]
@@ -11469,7 +11541,10 @@ class LoadState:
         self._advance_progress()     # (P125m: the progress the answer carries is the engine's own lines, read now)
         out = {"status": self.status, "model": self.model, "elapsed_s": int(time.time() - self.t0),
                "line": self.last_log_line(), "supervisor": self.supervisor,
-               "pct": self.pct, "step": self.step}
+               "pct": self.pct, "step": self.step,
+               # (PLAN-build-stamp-1310 item 1: the engine's build stamp, from build/<target>.stamp - which tree
+               #  the loading engine was compiled from; None when there is none to show)
+               "engine_stamp": engine_build_stamp(config_path=self.config_path)}
         if self.status == "loading" and self.switching:
             out["switch"] = True      # (P125m: a page that shows the app keeps it on screen and says "loading <model>")
         if self.status == "failed":

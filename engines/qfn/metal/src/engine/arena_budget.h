@@ -152,17 +152,38 @@ inline double arena_shrink(const ArenaMem& m, double planned, double available_n
 
 /// Shared-machine mode (1.3.4): what macOS's memory pressure asks of the streamed arena (Window::pressure_tick acts).
 /// level / was: 0 normal, 1 warn, 2 critical (was: the level last acted on); since_ms: since that action or the return
-/// to normal. A warn gives 1.5 GB, a critical half the arena, at most every 2 s at one level; normal for 10 s with
-/// slots given: grow back (arena_regrow's rule then takes only what macOS has beside its keep).
-struct PressureStep { double give = 0; bool grow = false; };
-inline PressureStep pressure_step(int level, int was, double since_ms, double arena_used, double given) {
+/// to normal; pct: macOS's own share of the RAM available now (kern.memorystatus_level, %), pct_gave: it at the last
+/// give-back; floor: it when macOS last said warn (< 0: not yet).
+///   give  a warn gives kPressureStep, a critical half the arena, at most every 2 s at one level - and a warn that lasts
+///         gives again only when the last give-back did not raise pct: macOS's level lags its own count by seconds
+///         (the M2 Max 32 GB: warn entered at 18%, the give-back took it to 23-24% at once, the warn stayed 2 s more and
+///         the old rule gave a second 1.5 GB for nothing)
+///   grow  normal for kPressureHold with slots given: what keeps pct a step (kPressureStep) above the floor after it -
+///         nothing while the load that brought the warn lasts, the rest once it eases (pressure_regrow_fits bounds it)
+constexpr double kPressureStep = 1.5 * kGB;
+constexpr double kPressureHold = 10000;   // ms
+struct PressureStep { double give = 0, grow = 0; };
+inline PressureStep pressure_step(int level, int was, double since_ms, double arena_used, double given, double phys,
+                                  double pct, double pct_gave, double floor) {
     PressureStep s;
     if (level > 0) {
-        if (!(since_ms < 2000 && was == level)) s.give = level == 2 ? arena_used / 2 : 1.5 * kGB;
+        const bool again = was == level && since_ms < 2000;
+        const bool counted = was == 1 && level == 1 && pct > pct_gave;
+        if (!again && !counted) s.give = level == 2 ? arena_used / 2 : kPressureStep;
         return s;
     }
-    s.grow = was == 0 && given > 0 && since_ms > 10000;
+    if (was == 0 && given > 0 && since_ms > kPressureHold && floor >= 0)
+        s.grow = std::max(0.0, (pct - floor) / 100 * phys - kPressureStep);
     return s;
+}
+
+/// May a grow-back after the pressure take `bytes` (this grow-back's so far) of the `limit` pressure_step allows while
+/// the process holds `footprint`?  The engine's whole footprint stays under the cap it planned the arena by
+/// (footprint_cap, with the n-gram table's reserve) - not arena_grow's rule: macOS's keep beside the arena is more than a
+/// 32 GB Mac has with the configured arena (the Qwen4 configs' SAGUARO_METAL_ARENA_GB 14.4 leaves 2-5 GB available), so
+/// a give-back by that rule was never taken back and the arena only shrank.
+inline bool pressure_regrow_fits(const ArenaMem& m, double footprint, double bytes, double limit) {
+    return bytes <= limit && footprint + bytes + arena_ple_reserve(m) <= footprint_cap(m);
 }
 
 /// The stepped fill: may the next `step` bytes of the arena be filled while macOS has `available_now` free + purgeable?

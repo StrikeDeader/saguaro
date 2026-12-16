@@ -149,9 +149,11 @@ upstream reads are renamed in the engine; a config's bare keys are rewritten at 
    (ref/PERF-LEDGER.md:249, 208). Output shift of the config class (KL 0.0115 vs the all-FP16 reference, live's own
    0.0126; a routine `--parallel 5` shift is 0.022).
 2. **The background prompt reader: a long prompt read on its own threads and streams beside running answers.**
-   Why: before it, a chat beside a 61K read got 0.14 tok/s. Where: `reader_env()` and the reader in
+   Why: before it, a chat beside a 61K read got 0.14 tok/s.    Where: `reader_env()` and the reader in
    `src/ds4/ds4_model.cu`, `SAGUARO_DS4_READER_MIN` / `SAGUARO_DS4_READER_PIECE_TOKENS` in `src/ds4/ds4_main.cpp:2176`.
-   Switch and default: `SAGUARO_DS4_READER=1` (off by default, live since 11-13). Gain: the other chat during a 61K read
+   Switch and default: `SAGUARO_DS4_READER` (on by default since 1.3.10, `=0` off; live since
+   11-13; the load turns it off with the reason where the model does not fit it - one conversation, a
+   tensor-parallel layer, no chunked prompt path). Gain: the other chat during a 61K read
    9.9-10.5 tok/s (41-49 % of solo, was 0.15), that read's first token +23 %, arrivals during a 61K read 39-46 s vs
    74-83 s (ref/PERF-LEDGER.md:556-562). Exact with no concurrency; reads are not bit-repeatable even alone (KV hash).
 3. **Elastic conversations, and idle conversation memory taken back by the experts on demand.**

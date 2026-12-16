@@ -3,6 +3,8 @@
 //
 //     build/iq_multi_parity            the checks (a ctest; needs the GPU)
 //     build/iq_multi_parity --bench    the checks, then old/new timings of both paths
+//     build/iq_multi_parity --sm75-mma SAGUARO_SM75_EXPERT_MMA's gate and tolerance check (Qwen4's geometry;
+//                                      needs an sm_75+ card, else it skips)
 //
 // (1) iq_mmvq, every format it takes, ncols 1..8 and 11 (the > 8 split): the new output must be BITWISE equal to
 //     the old one (iq_set_old_kernels), and within float rounding of a double reference built from the GPU's own
@@ -11,9 +13,14 @@
 // (2) native_expert_grouped, every gate/up format with the down formats: groups of 0..11 entries (more than a pass
 //     of GRP_NC), unused grid rows (cap_groups > groups), scattered destinations; bitwise, new vs old, the rows it
 //     must not write included.
+// (3) --sm75-mma: the INT8 tensor-core experts against the same call with the switch off - the sub-threshold
+//     groups bitwise, the mma groups within a rounding bound (the float step regroups; sm75_mma.hpp's EXACTNESS),
+//     and the gate's refusals (the types it cannot tile, the other geometry).
 //
 // Random bytes are valid codes for every format here (all grid indices are in range); only the fp16 block scales
 // are set, small enough that the grouped path's SwiGLU output keeps a finite fp16 q8_1 scale.
+#include "strata/core/emulate.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -64,6 +71,7 @@ const char* name_of(int t) {
         case 42: return "Q2_0";
         case 12: return "Q4_K";
         case 13: return "Q5_K";
+        case 14: return "Q6_K";
         case 7: return "Q5_1";
         case 8: return "Q8_0";
         default: return "?";
@@ -90,6 +98,7 @@ std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& r
                 const uint16_t h2 = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));
                 std::memcpy(&w[o + 2], &h2, 2);
             }
+            if (t == 14) std::memcpy(&w[o + 208], &h, 2);   // Q6_K: d is LAST in the 210-byte block (the head is ql)
         }
     }
     return w;
@@ -181,6 +190,7 @@ void check_mmvq(int t, int n_in, int n_out, cudaStream_t s, std::mt19937& rng) {
 struct Grouped {
     k::NativeExpertLayout L;
     int n_groups = 0, n_ent = 0, cap_groups = 0, cap_ent = 0, n_tok = 0;
+    std::vector<int32_t> start, dst;   // the host's copies (check_sm75_mma classifies the rows by them)
     std::vector<uint8_t*> blobs;
     unsigned long long* dptr = nullptr;
     int32_t *dstart = nullptr, *dn = nullptr, *ddst = nullptr, *dtok = nullptr;
@@ -203,6 +213,8 @@ struct Grouped {
         dst.resize(n_ent);
         std::iota(dst.begin(), dst.end(), 0);
         std::shuffle(dst.begin(), dst.end(), rng);
+        this->start = start;
+        this->dst = dst;
         std::vector<unsigned long long> ptr;
         for (int g = 0; g < n_groups; ++g) {
             // one blob per group: gate rows | up rows (format gu, H values) | down rows (format dt, FF values)
@@ -277,11 +289,76 @@ void check_grouped(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::m
     }
 }
 
+// SAGUARO_SM75_EXPERT_MMA (native_expert_set_sm75_mma): the INT8 tensor-core experts (mma m8n8k16, the sm75_mma
+// kernel) for the groups of >= SAGUARO_SM75_EXPERT_MMA_MIN (8) entries, against the same call with the switch off.
+// The float scale step regroups against the dp4a path - NOT bitwise (sm75_mma.hpp's EXACTNESS; the class
+// SAGUARO_MMQ_DP4A is) - so: the sub-threshold groups (the fallback's row_dot, bitwise the dp4a kernels') must
+// stay bitwise, the mma groups within a rounding bound, every written row finite, the unused grid rows the NaN the
+// memset left.  Qwen4's geometry (main's select_geometry(true)); the gate's refusals are main's other check.
+void check_sm75_mma(int gu, int dt, cudaStream_t s, std::mt19937& rng) {
+    const char* e = std::getenv("SAGUARO_SM75_EXPERT_MMA_MIN");
+    int min_rows = e ? std::atoi(e) : 8;
+    if (min_rows < 1) min_rows = 8;   // the kernel's clamp
+    Grouped G(gu, dt, 2048, 512, {1, 3, 4, 5, 0, 8, 2, 11, 1}, 8, rng);
+    k::native_expert_set_sm75_mma(1);
+    const bool takes = k::native_expert_sm75_mma_takes(G.L);
+    const auto on = G.result(false, s);
+    k::native_expert_set_sm75_mma(0);
+    const auto off = G.result(false, s);
+    std::vector<char> is_mma(G.n_ent, 0);
+    int mma_groups = 0;
+    for (size_t g = 0; g + 1 < G.start.size(); ++g) {
+        if (G.start[g + 1] - G.start[g] >= min_rows) {
+            ++mma_groups;
+            for (int32_t e = G.start[g]; e < G.start[g + 1]; ++e) is_mma[G.dst[e]] = 1;
+        }
+    }
+    size_t bad_exact = 0, nan_lost = 0, diff = 0;
+    bool finite = true;
+    double num = 0.0, den = 0.0;
+    for (size_t e = 0; e < (size_t) G.n_ent; ++e) {
+        const size_t row = (size_t) G.dst[e];
+        for (int64_t i = 0; i < 2048; ++i) {
+            const size_t o = row * 2048 + (size_t) i;
+            const float a = off[o], b = on[o];
+            finite = finite && std::isfinite(b);
+            if (is_mma[row]) {
+                diff += a != b;
+                num += std::fabs((double) a - (double) b);
+                den += std::fabs((double) b);
+            } else {
+                bad_exact += std::memcmp(&a, &b, 4) != 0;
+            }
+        }
+    }
+    for (size_t o = (size_t) G.n_ent * 2048; o < G.out_floats; ++o) {   // the unused grid rows keep their NaN
+        uint32_t u;
+        std::memcpy(&u, &on[o], 4);
+        nan_lost += u != 0xFFFFFFFFu;
+    }
+    const double rel = den > 0.0 ? num / den : 0.0;
+    const bool ok = takes && bad_exact == 0 && nan_lost == 0 && finite && rel < 1e-3;
+    std::printf("%-8s/%-7s  2048 x  512  SAGUARO_SM75_EXPERT_MMA (gate %s), %d groups of >= %d entries, %d entries: %s\n",
+                name_of(gu), name_of(dt), takes ? "takes" : "REFUSED", mma_groups, min_rows, G.n_ent,
+                ok ? "sub-threshold rows bitwise, mma rows within the bound" : "FAIL");
+    if (!ok) {
+        std::printf("  %zu sub-threshold floats not bitwise, %zu NaN rows lost, %zu mma floats of %zu differ "
+                    "(rel %.2e)%s\n",
+                    bad_exact, nan_lost, diff, (size_t) G.n_ent * 2048, rel, finite ? "" : ", non-finite outputs");
+        ++g_fail;
+    }
+}
+
 // SAGUARO_KQL (native_expert_set_mode 9): the staged-row kernels against the old ones, every SAGUARO_KQL_GU_P /
-// SAGUARO_KQL_D_P / SAGUARO_KQL_WARPS the environment picks; also with blobs 4 bytes off 16-byte alignment
-void check_kql(int gu, int dt, cudaStream_t s, std::mt19937& rng) {
+// SAGUARO_KQL_D_P / SAGUARO_KQL_WARPS the environment picks; also with blobs 4 bytes off 16-byte alignment.
+// Both compiled geometries: the staged kernels only take the layout their binary compiled for (kql_gu_fits /
+// kql_down_fits: n_embd / n_ff the shape's), so on the other one both sides run the old kernels and the arm pins
+// that no launch or layout changes - as check_grouped's off-shape arms already do.  The HIP (gfx11 / gfx12) runs
+// of this harness are the family's bitwise bar against the per-entry kernels there: the staged rows' dot is the
+// compat layer's signed dot4 and its order is the old kernels', so the same memcmp-equal holds on device.
+void check_kql(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& rng) {
     for (int skew : {0, 4}) {
-        Grouped G(gu, dt, 2560, 640, {1, 3, 4, 5, 0, 8, 2, 11, 1}, 8, rng, skew);
+        Grouped G(gu, dt, H, FF, {1, 3, 4, 5, 0, 8, 2, 11, 1}, 8, rng, skew);
         const auto a = G.result(true, s);
         k::native_expert_set_mode(9, 0);
         const auto b = G.result(false, s);
@@ -290,11 +367,12 @@ void check_kql(int gu, int dt, cudaStream_t s, std::mt19937& rng) {
         bool finite = true;
         for (size_t i = 0; i < a.size(); ++i) {
             diff += std::memcmp(&a[i], &b[i], 4) != 0;
-            if (i < (size_t) G.n_ent * 2560) finite = finite && std::isfinite(b[i]);
+            if (i < (size_t) G.n_ent * H) finite = finite && std::isfinite(b[i]);
         }
         const bool ok = diff == 0 && finite;
-        std::printf("%-8s/%-7s  2560 x  640  SAGUARO_KQL staged rows%s, %d groups, %d entries: %s\n", name_of(gu), name_of(dt),
-                    skew ? " (unaligned blobs)" : "", G.n_groups, G.n_ent, ok ? "bitwise equal to the old kernels" : "FAIL");
+        std::printf("%-8s/%-7s  %4lld x %4lld  SAGUARO_KQL staged rows%s, %d groups, %d entries: %s\n", name_of(gu), name_of(dt),
+                    (long long) H, (long long) FF, skew ? " (unaligned blobs)" : "", G.n_groups, G.n_ent,
+                    ok ? "bitwise equal to the old kernels" : "FAIL");
         if (!ok) {
             std::printf("  %zu of %zu floats differ%s\n", diff, a.size(), finite ? "" : ", non-finite outputs");
             ++g_fail;
@@ -438,9 +516,44 @@ void check_q8_1_finite(cudaStream_t s, std::mt19937& rng) {
 
 int main(int argc, char** argv) {
     const bool do_bench = argc > 1 && std::string(argv[1]) == "--bench";
+    const bool do_sm75_mma = argc > 1 && std::string(argv[1]) == "--sm75-mma";
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(18);
+    if (do_sm75_mma) {
+        // the gate's geometry is the compiled one: Qwen4's 2048 x 512, the shape UD-Q4_K_XL's experts ship at
+        strata::core::select_geometry(true);
+        int dev = 0;
+        cudaGetDevice(&dev);
+        int major = 0, minor = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        if (strata::cc_major_of(major) * 10 + strata::cc_minor_of(minor) < 75) {
+            std::printf("iq_multi_parity --sm75-mma: SKIP - the card is sm_%d%d, the path needs 7.5\n", major, minor);
+            std::printf("iq_multi_parity: %d failures\n", g_fail);
+            cudaStreamDestroy(s);
+            return g_fail ? 1 : 0;
+        }
+        const int pairs[][2] = {{12, 13}, {12, 14}, {13, 14}, {14, 14}, {8, 8}};   // UD-Q4_K_XL's shipped pairs
+        for (const auto& p : pairs) check_sm75_mma(p[0], p[1], s, rng);
+        // the gate refuses what the tensor core cannot tile: a Q5_1 down (not one of the four types), the 640-wide
+        // FF (the K-quant downs need whole 256-value super-blocks), the other geometry's n_embd.  With the switch
+        // ON, so a refusal is the layout's and not the switch's
+        k::native_expert_set_sm75_mma(1);
+        const struct Refused { int gu, dt; int64_t H, FF; const char* why; } refused[] = {
+            {12, 7, 2048, 512, "Q5_1 down"}, {12, 13, 2560, 640, "640-wide FF"}, {16, 20, 2048, 512, "IQ2_XXS gate"},
+        };
+        for (const auto& r : refused) {
+            const bool t = k::native_expert_sm75_mma_takes(k::native_expert_layout(r.gu, r.dt, r.H, r.FF));
+            std::printf("gate refuses the %s (%d/%d at %lld x %lld): %s\n", r.why, r.gu, r.dt, (long long) r.H,
+                        (long long) r.FF, t ? "FAIL" : "ok");
+            if (t) ++g_fail;
+        }
+        k::native_expert_set_sm75_mma(0);
+        std::printf("iq_multi_parity: %d failures\n", g_fail);
+        cudaStreamDestroy(s);
+        return g_fail ? 1 : 0;
+    }
     for (int t : {16, 17, 18, 20, 21, 22, 23, 29, 42, 12, 13, 7, 8}) {
         check_mmvq(t, 2560, 67, s, rng);   // the model's n_embd; 67 rows: a partial block of 4 rows
         check_mmvq(t, 1024, 5, s, rng);
@@ -456,8 +569,11 @@ int main(int argc, char** argv) {
     for (int gu : {12, 13}) check_grouped(gu, 13, 2048, 512, s, rng);   // Qwen3.6-35B-A3B's geometry
     check_grouped(8, 8, 2560, 640, s, rng);   // Flash-Next's Q8_0 pack (320 dots a gate/up row: the full-warp rows)
     for (int gu : {12, 13})
-        for (int dt : {7, 8}) check_kql(gu, dt, s, rng);
-    check_kql(8, 8, s, rng);
+        for (int dt : {7, 8}) check_kql(gu, dt, 2560, 640, s, rng);
+    check_kql(8, 8, 2560, 640, s, rng);
+    for (int gu : {12, 13})
+        for (int dt : {7, 8}) check_kql(gu, dt, 2048, 512, s, rng);   // Qwen4-35B-A3B's geometry (the 2048 shape)
+    check_kql(8, 8, 2048, 512, s, rng);
     check_q8_1_finite(s, rng);
     if (do_bench) bench(s, rng);
     std::printf("iq_multi_parity: %d failures\n", g_fail);

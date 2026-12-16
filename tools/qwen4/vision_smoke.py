@@ -177,6 +177,21 @@ def reads_after(log: pathlib.Path, anchor: str, start: int = 0, wait_s: float = 
         time.sleep(0.5)
 
 
+# why a conversation was not read back: its turn save refused by the folder (the session dir's own lines)
+SAVE_FAILED = re.compile(r"session dir: turn save \([^)]*\) failed: [^\n]*")
+DIR_CAP = re.compile(r"session dir: cap [^\n]*")
+
+
+def save_trouble(text: str) -> str:
+    """The session folder's refusals in the log - every failed turn save and the last cap line (the cap is the
+    disk's free space minus its reserve: a tmpfs /tmp filled by earlier steps leaves almost none) - or ''."""
+    failed = SAVE_FAILED.findall(text)
+    if not failed:
+        return ""
+    caps = DIR_CAP.findall(text)
+    return "; ".join(failed[-2:]) + (f" [{caps[-1]}]" if caps else "")
+
+
 def log_since(log: pathlib.Path, mark: int) -> str:
     data = log.read_bytes() if log.exists() else b""
     return (data[mark:] if len(data) >= mark else data).decode("utf-8", "replace")
@@ -220,7 +235,9 @@ def check_disk(a, cfg: dict, start, stop, log: pathlib.Path) -> tuple:
     pic_at = pic_start(tokenizer(cfg))
     ok = ("42" in first and "50" in same and bool(back) and len(r1) == 1 and r1[0][1] >= r1[0][0] - 64
           and len(r2) == 1 and r2[0][1] <= pic_at and bool(other))
-    return ok, (f"turn 1 {first!r}; restart {load_s:.0f} s; {back[0] if back else 'NO read-back line'}; same picture: "
+    trouble = "" if back else save_trouble(text)
+    return ok, (f"turn 1 {first!r}; restart {load_s:.0f} s; {back[0] if back else 'NO read-back line'}"
+                f"{f' (the folder refused the save: {trouble})' if trouble else ''}; same picture: "
                 f"prompt {r1[0][0] if r1 else '?'} = {r1[0][1] if r1 else '?'} reused + {r1[0][2] if r1 else '?'} read, "
                 f"{same!r} ({same_s:.1f} s); another picture: {r2[0][1] if r2 else '?'} reused (picture at {pic_at}), "
                 f"{other!r} ({other_s:.1f} s)")

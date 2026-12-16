@@ -58,11 +58,16 @@ int main() {
         deny_alloc = true;
         auto freed = session_save_reclaim(chain, cache, live, floor, [] { return std::optional<uint64_t>(0); }, 0);
         deny_alloc = false;
-        check(chain.size() == 1 && same(chain[0], before), "selected checkpoint unchanged under pressure");
-        check(chain[0].gdn.data() == storage, "checkpoint moved without copying storage");
-        check(freed.checkpoints == 3 && freed.parked == 2 && cache.size() == 1, "pins survive, other entries reclaimed");
+        // (the off rule's file: the deepest and its floor - one of the 100s, the first seen; a pin keeps it alone)
+        const size_t kept = pin ? 1 : 2;
+        check(chain.size() == kept && same(*session_deepest_checkpoint(chain), before),
+              "selected checkpoint unchanged under pressure");
+        check(pin || chain[0].ids.size() + chain[1].ids.size() == 400, "the floor survives beside it");
+        check(session_deepest_checkpoint(chain)->gdn.data() == storage, "checkpoint moved without copying storage");
+        check(freed.checkpoints == 4 - kept && freed.parked == 2 && cache.size() == 1, "pins survive, other entries reclaimed");
         check(cache.evictions() == 2 && cache.retained_bytes() == 0, "cache accounting and retained buffers");
-        check(freed.bytes == bytes_before - cache.bytes() + chain_bytes - chain[0].bytes(), "released byte accounting");
+        size_t kept_bytes = 0; for (const auto& c : chain) kept_bytes += c.bytes();
+        check(freed.bytes == bytes_before - cache.bytes() + chain_bytes - kept_bytes, "released byte accounting");
         check(session_deepest_checkpoint(chain)->ids == before.ids, "same file selection after reclaim");
         auto again = session_save_reclaim(chain, cache, live, floor, [] { return std::optional<uint64_t>(0); }, 0);
         check(again.bytes == 0 && again.checkpoints == 0 && again.parked == 0, "exhausted reclaim is idempotent");
@@ -74,7 +79,7 @@ int main() {
         const auto before = chain;
         const auto bytes = cache.bytes(); auto sl = live;
         if (mode == 2) sl.state_bytes = UINT64_MAX;
-        const uint64_t need = session_save_peak_bytes(session_deepest_checkpoint(chain), sl);
+        const uint64_t need = session_save_peak_bytes(std::vector<const ConversationCheckpoint*>{&chain[0], &chain[1]}, sl);
         auto r = session_save_reclaim(chain, cache, sl, floor, [&]() -> std::optional<uint64_t> {
             if (mode == 1) return std::nullopt;
             return mode == 2 ? 0 : need + floor + (mode == 3 ? 1 : 0);
@@ -88,7 +93,7 @@ int main() {
         auto* selected_storage = chain[1].gdn.data();
         ConversationCache cache(1u << 20, 10); park(cache, 10); park(cache, 20);
         std::vector<ConversationKv> kv(1); kv[0].v.resize(100); cache.retain(std::move(kv), 100);
-        const auto need = session_save_peak_bytes(session_deepest_checkpoint(chain), live);
+        const auto need = session_save_peak_bytes(std::vector<const ConversationCheckpoint*>{&chain[0], &chain[1]}, live);
         int probes = 0;
         auto r = session_save_reclaim(chain, cache, live, floor, [&]() -> std::optional<uint64_t> {
             return probes++ >= sufficient_after ? need + floor : 0;

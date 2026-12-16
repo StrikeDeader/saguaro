@@ -316,7 +316,9 @@ def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda",
     the SSD as they route (slow); None: it cannot run here (the line says why)."""
     m = model(key)
     w = weights_gib(key, quant, gguf)
-    out = {"weights_gib": round(w, 1), "per_card_gib": None}
+    out = {"weights_gib": round(w, 1), "per_card_gib": None,
+           "expert_room_gib": 0.0}   # (the expert cache's give-way room - paul-kv-giveway-164k step 5: a dense
+    #  model has no experts, its cache is empty and there is nothing to give the slot budget)
     if backend == "metal":
         return metal_fit(key, quant, cards, ram_gb, ctx, w, out, vision, grow)
     cards = [float(c) for c in cards][:max_cards(key)]
@@ -343,6 +345,8 @@ def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda",
                 "why": f"{name}: {w:.1f} GB of weights over {n} card(s), about {need:.1f} GB each"}
     experts = w - dense
     room = sum(c - need for c in cards)
+    out["expert_room_gib"] = round(max(0.0, room), 1)   # (the auto-sized cache's room: what the engine's give path
+    #  may evict experts for when a conversation's K/V needs the VRAM - paul-kv-giveway-164k step 5)
     eg = engram_gib(key, quant)
     tier = max(0.0, ram_gb - RAM_SPARE_GB)
     least = min_ram_gib(quant)       # (the 64K floor: the least that runs at all, measured; a longer context asks the menu)

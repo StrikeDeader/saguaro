@@ -19,8 +19,24 @@ namespace strata::spec {
 class SuffixDrafter {
 public:
     static constexpr int WAYS = 4;
+    /// The widest proposal count a lookup window can carry (the verify window's cap, strata/kernels' kVerifyMaxT):
+    /// a proposal never holds more than window - 1 tokens, so a test against LONG_ORDER can never pass in a window
+    /// of 8 or narrower - the narrowest window that can is 9 (Basalt #2403's fix's shape).
+    static constexpr int LONG_ORDER = 8;
 
     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19);
+
+    /// The proposals that let a lookup window replace a drafter's launch (Basalt #2403): as many as the window
+    /// carries (window - 1 tokens), and no more than LONG_ORDER when the window is wider.
+    static constexpr int fill_tokens(int window) { return window - 1 < LONG_ORDER ? window - 1 : LONG_ORDER; }
+
+    /// Whether a lookup proposal may replace this round's drafter launch (Basalt #2403): a long match behind the
+    /// tail, proposals that fill the window (fill_tokens), and a policy that trusts the lookup.  A request whose
+    /// grammar is on never skips: the grammar may prune every lookup proposal, and the launch is what leaves the
+    /// neural drafts behind them.  (This tree has no grammar-carrying requests; the gate keeps the port's shape.)
+    static constexpr bool replaces_launch(int match, int proposals, int window, bool policy_trusts, bool grammar) {
+        return window >= 2 && !grammar && policy_trusts && match >= 2 * LONG_ORDER && proposals >= fill_tokens(window);
+    }
 
     void reset();
     /// Add tokens to the history (the prompt, then every accepted token).

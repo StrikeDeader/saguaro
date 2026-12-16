@@ -203,6 +203,14 @@ ERNIE = "ERNIE-5.5-Flash"
 ERNIE_QUANTS = {"ernie-xs": "Maya-XS", "ernie-s": "Maya-S", "ernie-m": "Maya-M"}
 OTHERS.update({("deepseek", k): f"{ERNIE} {v}" for k, v in ERNIE_QUANTS.items()})
 OTHER_QUANTS.update({("deepseek", k): v for k, v in ERNIE_QUANTS.items()})
+# DeepSeek-V4.1-Flash-1214 on saguaro-ds4: DeepSeek's 2026-12 checkpoint, the successor of DeepSeek-V4.1-Flash-1017 -
+# the same deepseek41 engine and the same UD-IQ2_XXS layout, a new checkpoint's weights, its own chat template (parallel
+# tool calls) and its own DSpark drafter.  A deepseek-family config of a model of its own (as ERNIE's): --model
+# DeepSeek-V4.1-Flash-1214, its one quant --ds4-quant gguf-iq2_xxs; saguaro.py's DS4_1214 and download_gguf.json's
+# "DeepSeek-V4.1-Flash-1214" section carry its files.  resolve() names it deepseek with no quant key; saguaro.py's
+# resolve_model reads the name and sets the model (its quant then asked or defaulted to gguf-iq2_xxs).
+DS4_1214 = "DeepSeek-V4.1-Flash-1214"
+DS4_1214_IDS = ("deepseek-v4.1-flash-1214", "ds4-1214", "deepseek-v4.1-1214", "deepseek-1214")
 
 
 def ernie_key(cfg_or_inst: dict) -> str | None:
@@ -447,6 +455,8 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
     for k, v in ERNIE_QUANTS.items():                  # (ernie-xs, ernie-maya-xs, ERNIE-5.5-Flash-Maya-XS ...)
         if low in (k, f"ernie-{v.lower()}", f"ernie-5.5-flash-{v.lower()}"):
             return "deepseek", k
+    if low in DS4_1214_IDS or low == DS4_1214.lower():
+        return "deepseek", None                        # (DeepSeek-V4.1-Flash-1214: its own UD-IQ2_XXS, no quant key)
     for f in ("deepseek", "minimax", "hy4"):
         if low == MODEL[f].lower():
             return f, None

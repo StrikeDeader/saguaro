@@ -833,9 +833,10 @@ static uint64_t resident_bytes(const uint8_t* p, uint64_t len) {
     return r;
 }
 
-uint64_t ExpertStream::give_way(uint64_t bytes, int* experts) {
+uint64_t ExpertStream::give_way(uint64_t bytes, int* experts, bool by_size) {
     int n = 0;
-    uint64_t given = 0, freed = 0;   // the slots' bytes, and what of them was in RAM (counted against `bytes`)
+    uint64_t given = 0, freed = 0;   // the slots' bytes, and what of them was in RAM (counted against `bytes`, or given: by_size)
+    const uint64_t& counted = by_size ? given : freed;
     if (cx_ != nullptr && bytes > 0) {
         std::unique_lock<std::mutex> g(mu_);
         drain_locked(g);
@@ -843,7 +844,7 @@ uint64_t ExpertStream::give_way(uint64_t bytes, int* experts) {
         std::vector<int> live(cls_.size(), 0);
         for (int s = 0; s < (int) slots_.size(); ++s)
             if (!retired_[(size_t) s] && !in_region(s)) ++live[(size_t) cls_of(s)];
-        for (int c = (int) chunks_.size() - 1; c >= 0 && freed < bytes; --c) {
+        for (int c = (int) chunks_.size() - 1; c >= 0 && counted < bytes; --c) {
             mtl::Buffer& b = chunks_[(size_t) c];
             std::vector<int> in;   // the chunk's slots still inside it, the last first
             for (int s = 0; s < (int) slots_.size(); ++s)
@@ -851,7 +852,7 @@ uint64_t ExpertStream::give_way(uint64_t bytes, int* experts) {
             std::sort(in.begin(), in.end(), [&](int x, int y) { return host_[(size_t) x] > host_[(size_t) y]; });
             uint64_t end = b.bytes;
             for (int s : in) {
-                if (freed >= bytes || in_region(s)) break;
+                if (counted >= bytes || in_region(s)) break;
                 const int ci = cls_of(s);
                 if (!retired_[(size_t) s]) {
                     if (live[(size_t) ci] <= min_slots_) break;
@@ -902,7 +903,7 @@ uint64_t ExpertStream::grow_back(const std::function<bool(uint64_t)>& room, int*
             std::sort(mine.begin(), mine.end(), [&](int x, int y) { return host_[(size_t) x] < host_[(size_t) y]; });
             uint64_t take = 0, end = b.bytes;
             size_t k = 0;
-            for (; k < mine.size() && room(take + slot_bytes(mine[k])); ++k) {
+            for (; k < mine.size() && room(back + take + slot_bytes(mine[k])); ++k) {   // (room: this call's bytes so far)
                 take += slot_bytes(mine[k]);
                 end = (uint64_t) (host_[(size_t) mine[k]] - b.as<uint8_t>()) + slot_bytes(mine[k]);
             }

@@ -24,6 +24,7 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/rdna_mall.hpp"   // SAGUARO_RDNA_MALL: the drafter's weights are the hot set (mark_hot)
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -405,6 +406,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         cudaMemcpy(dense_, grt.dense.data(), grt.dense.size(), cudaMemcpyHostToDevice);
         vram_ += grt.dense.size();
         if (q4_ && !make_q4_dense(grt.dense, err)) return false;
+        // SAGUARO_RDNA_MALL: the drafter's dense tensors are the hot set - their loads stay normal (rdna_mall.hpp)
+        for (const auto& t : tensors_) strata::kernels::rdna_mall::mark_hot((const uint8_t*) dense_ + t.off);
+        for (const auto& q : q4_off_) strata::kernels::rdna_mall::mark_hot((const uint8_t*) dense4_ + q.second);
         grt.dense = {};
     } else if (shared == nullptr) {
         std::ifstream idx(rt_dir + "/dense.txt");
@@ -444,6 +448,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         cudaMemcpy(dense_, blob.data(), blob.size(), cudaMemcpyHostToDevice);
         vram_ += blob.size();
         if (q4_ && !make_q4_dense(blob, err)) return false;
+        // SAGUARO_RDNA_MALL: the drafter's dense tensors are the hot set - their loads stay normal (rdna_mall.hpp)
+        for (const auto& t : tensors_) strata::kernels::rdna_mall::mark_hot((const uint8_t*) dense_ + t.off);
+        for (const auto& q : q4_off_) strata::kernels::rdna_mall::mark_hot((const uint8_t*) dense4_ + q.second);
     }
     // ---- the 512 routed experts, one blob each
     if (shared == nullptr && gguf_src_) {

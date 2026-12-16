@@ -174,6 +174,19 @@ class Serving(unittest.TestCase):
             self.assertTrue(prompt.endswith("<|im_start|>assistant\n<think>" if case["expect"]["reasoning"]
                                             else "<|im_start|>assistant\n<think></think>"), (case["name"], prompt[-60:]))
 
+    def test_medium_end_to_end(self):
+        """A client's "medium" - OpenAI's word, the one upstream Strata answered HTTP 400 for - never reaches
+        Qwen4's template, which knows xhigh / high / low / off only: the server maps it to the template's "high"
+        (QWEN4_EFFORT, via _qwen4_kwargs) on the request's own reasoning_effort and on chat_template_kwargs
+        alike, and the rendered prompt says the level (the template raises on a level beside its own)."""
+        svc, eng, tok = service("x")
+        for req in ({"messages": USER, "reasoning_effort": "medium"},
+                    {"messages": USER, "chat_template_kwargs": {"reasoning_effort": "medium"}}):
+            msgs, tools, kw = openai_to_messages(req)
+            ids, _thinking, _max_new = svc.prepare(msgs, tools, kw, 2000)
+            prompt = tok.decode(ids)
+            self.assertIn("Reasoning effort is set to high.", prompt, req)
+
     def test_hermes_history_renders_the_tool_turn(self):
         case = next(c for c in FIX["cases"] if c["name"].startswith("hermes"))
         svc, eng, tok = service(case["output"])

@@ -30,6 +30,22 @@ public:
 
     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19);
 
+    // The drafter-launch skip's two predicates (SAGUARO_DS4_SFX_SKIP; Basalt #2403's port through QFN's
+    // engines/qfn's include/strata/spec/suffix_drafter.hpp, quoted there): the widest proposal count a lookup
+    // window can carry - a proposal never holds more than window - 1 tokens, so a test against LONG_ORDER can
+    // never pass in a window of 8 or narrower (the narrowest window that can is 9) - and whether a proposal may
+    // replace this round's neural draft launch: a long match behind the tail (2 x LONG_ORDER), proposals that
+    // fill the window's own room, and a policy that trusts the lookup.  QFN's fifth gate is the request's grammar
+    // (a grammar may prune every proposal, and the launch is what leaves the neural drafts behind them); this
+    // tree has no grammar-carrying requests, so the port drops that argument.
+    /// The widest proposal count a lookup window can carry: window - 1 tokens, no more than LONG_ORDER.
+    static constexpr int fill_tokens(int window) { return window - 1 < LONG_ORDER ? window - 1 : LONG_ORDER; }
+
+    /// Whether a lookup proposal may replace this round's neural draft launch (Basalt #2403).
+    static constexpr bool replaces_launch(int match, int proposals, int window, bool policy_trusts) {
+        return window >= 2 && policy_trusts && match >= 2 * LONG_ORDER && proposals >= fill_tokens(window);
+    }
+
     void reset();
     /// Synchronize the history to `tokens[0..n)`: extends incrementally if the current history is a prefix, else resets.
     void sync(const int32_t* tokens, size_t n);

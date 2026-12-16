@@ -53,3 +53,13 @@ inline bool strata_pf_padded_gemm_available() { return false; }
 bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
                            int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                            void* stream = nullptr);
+
+/// The SAGUARO_WMMA_GEMM startup line's answer (generate.cpp; the SAGUARO_ROUTE_WIN pattern): 0 = this build
+/// carries no WMMA GEMM kernels at all (CMAKE_HIP_ARCHITECTURES has no gfx11 / gfx12 target, the false-returning
+/// stub is compiled), 1 = the current device runs them (the gfx11 / gfx12 entries of the arch table, the same
+/// gate strata_wmma_gemm_dispatch checks), 2 = the build carries them but the device is another arch.
+#if defined(SAGUARO_USE_HIP)
+int strata_wmma_gemm_status();
+#else
+inline int strata_wmma_gemm_status() { return 0; }   // wmma_gemm.cu is part of the AMD builds only
+#endif

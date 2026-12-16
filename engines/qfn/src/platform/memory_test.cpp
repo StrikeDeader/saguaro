@@ -11,6 +11,11 @@
 #include <windows.h>
 #include <psapi.h>
 #pragma comment(lib, "psapi.lib")
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#include <algorithm>
+#include <vector>
 #endif
 
 namespace {
@@ -101,8 +106,80 @@ int file_tier_prefers_direct_cases() {
     return fail;
 }
 
+// #I9 (ik_llama #3096): prefault_writable populates the region's pages (mincore: a fresh region is not fully
+// resident before, all resident after) from several threads and from one, and leaves the bytes zero - a fresh
+// mapping's own value, so prefaulting is invisible to whatever reads the arena next
+int prefault_cases() {
+#if defined(_WIN32)
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const uint64_t page = si.dwPageSize != 0 ? si.dwPageSize : 4096;
+#else
+    const uint64_t page = (uint64_t) sysconf(_SC_PAGE_SIZE);
+#endif
+    int fail = 0;
+    const uint64_t bytes = 64ull << 20;
+    // page-aligned: mincore (the residency check) takes one, and malloc's large chunks are not aligned
+#if defined(_WIN32)
+    void* p = VirtualAlloc(nullptr, (SIZE_T) bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* p = nullptr;
+    if (posix_memalign(&p, 4096, (size_t) bytes) != 0) p = nullptr;
+#endif
+    if (p == nullptr) return 1;
+    auto check = [&](const char* what, int threads, bool fresh) {
+#if !defined(_WIN32)
+        const size_t np = (size_t) (bytes / page);
+        std::vector<unsigned char> vec(np, 0);
+        size_t resident_before = 0;
+        bool had_before = false;
+        if (fresh) {   // nothing has touched the region yet: the residency the prefault must bring is absent
+            had_before = mincore(p, (size_t) bytes, vec.data()) == 0;
+            if (had_before)
+                for (unsigned char c : vec)
+                    if (c & 1) ++resident_before;
+        }
+#endif
+        strata::platform::prefault_writable(p, bytes, threads);
+        bool zeroed = true;
+        uint8_t* base = (uint8_t*) p;
+        for (uint64_t at = 0; at < bytes; at += page)
+            if (base[at] != 0) { zeroed = false; break; }
+        std::printf("prefault_writable %-28s -> bytes %s\n", what, zeroed ? "untouched (zero)" : "CHANGED");
+        fail |= !zeroed;
+#if !defined(_WIN32)
+        std::fill(vec.begin(), vec.end(), 0);
+        const bool now = mincore(p, (size_t) bytes, vec.data()) == 0;
+        bool all = now;
+        if (now)
+            for (unsigned char c : vec)
+                if ((c & 1) == 0) { all = false; break; }
+        std::printf("prefault_writable %-28s -> pages %s\n", what,
+                    !now ? "mincore failed" : all ? "all resident" : "NOT all resident");
+        fail |= !all;
+        if (fresh && had_before) {
+            std::printf("prefault_writable %-28s -> resident before: %zu of %zu pages\n", what,
+                        resident_before, np);
+            fail |= resident_before == np;   // a fresh region must not arrive fully resident, or the check proves nothing
+        }
+#endif
+    };
+    check("4 threads", 4, true);
+    check("1 thread (serial)", 1, false);
+    check("64 threads (more than chunks)", 64, false);
+    strata::platform::prefault_writable(nullptr, bytes, 4);   // no-ops, must not crash
+    strata::platform::prefault_writable(p, 0, 4);
+#if defined(_WIN32)
+    VirtualFree(p, 0, MEM_RELEASE);
+#else
+    std::free(p);
+#endif
+    return fail;
+}
+
 int main() {
     int fail_keeps = file_cache_keeps_cases() | file_tier_prefers_direct_cases();
+    int fail_pref = prefault_cases();
     const uint64_t bytes = 256ull << 20;
     void* p = std::malloc(bytes);
     if (p == nullptr) return 2;
@@ -110,7 +187,7 @@ int main() {
     const strata::platform::LockResult r = strata::platform::lock_resident(p, bytes);
     std::printf("lock_resident: ok=%d locked=%llu MiB (%s)\n", (int) r.ok, (unsigned long long) (r.locked_bytes >> 20),
                 r.note.c_str());
-    int fail = !(r.ok && r.locked_bytes == bytes) | fail_keeps;
+    int fail = !(r.ok && r.locked_bytes == bytes) | fail_keeps | fail_pref;
 #if defined(_WIN32)
     PROCESS_MEMORY_COUNTERS pmc{};
     GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc);

@@ -424,6 +424,20 @@ def write_tokenizer(out: pathlib.Path, kv: dict, template: str | None):
         (out / "chat_template.jinja").write_text(template, encoding="utf-8")
 
 
+def choose_chat_template(repo_template: pathlib.Path, kv: dict, use_gguf: bool) -> str | None:
+    """The chat template written into tokenizer/.  --gguf-template (a model whose template is not 1017's -
+    DeepSeek-V4.1-Flash-1214 changed tool calling): the GGUF's own tokenizer.chat_template.  Otherwise the repo's
+    chat_template.jinja - so a GGUF and a safetensors pack chat alike - and the GGUF's own when that file is absent."""
+    if use_gguf:
+        text = kv.get("tokenizer.chat_template")
+        if not text:
+            raise SystemExit("--gguf-template: this GGUF carries no tokenizer.chat_template")
+        return text
+    if repo_template.exists():
+        return repo_template.read_text(encoding="utf-8")
+    return kv.get("tokenizer.chat_template")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True, help="the directory of the GGUF's shards")
@@ -438,6 +452,9 @@ def main() -> int:
     ap.add_argument("--without", nargs="+", default=[],
                     help="shards of the split left out on purpose: they hold only its Engram tables, which --engram's "
                          "set gives instead (orcarouter's shard 2: the setup takes Maya's Q6_K tables for it)")
+    ap.add_argument("--gguf-template", action="store_true",
+                    help="write the GGUF's own tokenizer.chat_template instead of chat_template.jinja: a model whose "
+                         "template is not 1017's (DeepSeek-V4.1-Flash-1214 changed tool calling)")
     a = ap.parse_args()
     if a.without and not a.engram:
         raise SystemExit("--without: the Engram tables then come from --engram's set - name it")
@@ -670,10 +687,10 @@ def main() -> int:
         for name, dt, fi, off, nb, shape in tensors:
             f.write("t %s %s %d %d %d %s\n" % (name, dt, fi, off, nb, " ".join(map(str, shape))))
     nl, cols = write_engram(out / "engram.bin", kv, vocab)
-    # the server's chat template (pack.py's, so both formats chat alike); the GGUF's own when it is not there
-    template = pathlib.Path(__file__).resolve().parent / "chat_template.jinja"
-    write_tokenizer(out / "tokenizer", kv,
-                    template.read_text(encoding="utf-8") if template.exists() else kv.get("tokenizer.chat_template"))
+    # the server's chat template (pack.py's, so both formats chat alike); the GGUF's own when it is not there, or
+    # --gguf-template's: the model's own (1214 changed tool calling)
+    repo_template = pathlib.Path(__file__).resolve().parent / "chat_template.jinja"
+    write_tokenizer(out / "tokenizer", kv, choose_chat_template(repo_template, kv, a.gguf_template))
     by = {}
     for t in tensors:
         by[t[1]] = by.get(t[1], 0) + t[4]

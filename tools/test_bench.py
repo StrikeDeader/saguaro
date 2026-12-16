@@ -418,6 +418,26 @@ class BenchStandard(unittest.TestCase):
         # (drafts offered but no line naming the drafter: drafting was on)
         self.assertEqual(MB.drafting_choice([], {}, [], a, "hy4"), "drafting on, 75% of drafts accepted")
 
+    def test_drafting_choice_of_ernie_drafts_are_the_lookups(self):
+        # (issue #9: ERNIE runs DSpark off (the engine turns it off; the pack has no mtp.* blocks) and the
+        #  prompt lookup on by default (--suffix-draft 3): the engine's per-request line carries DSpark's own
+        #  share - zero - plus its lookup line, and the bench said DSpark for any '(dspark <digit' (the 2x P40
+        #  reports: "DSpark, 33% / 81% of drafts accepted").  Name what actually drafted.)
+        a = [MB.parse_done("DONE 256 9 1 2 length 84 256 0".split())]   # 84 of 256 kept: 33%
+        ernie = ["saguaro ds4 serve: drafts 84 of 256 kept (DSpark 0 of 0); 1.3 tokens a round",
+                 "saguaro ds4 serve: prompt lookup: 31 rounds, 84 of its 256 drafts kept (in the above)"]
+        self.assertEqual(MB.drafting_choice([], {}, ernie, a, "deepseek"), "prompt lookup, 33% of drafts accepted")
+        # (the lookup's rounds alone say it too: the drafts offered are the lookup's)
+        self.assertEqual(MB.drafting_choice([], {}, ernie[1:], a, "deepseek"), "prompt lookup, 33% of drafts accepted")
+        # (DSpark's own share over zero - DeepSeek's default: DSpark, as before)
+        ds = ["maya ds4 serve: drafts 150 of 200 kept (DSpark 150 of 200); 1.6 tokens a round"]
+        self.assertEqual(MB.drafting_choice([], {}, ds, a, "deepseek"), "DSpark, 33% of drafts accepted")
+        # (both ran: DSpark is there, so the line names it - the lookup's share rides in the sums)
+        self.assertEqual(MB.drafting_choice([], {}, ds + ernie[1:], a, "deepseek"), "DSpark, 33% of drafts accepted")
+        # (the lookup off and DSpark off: nothing drafted, nothing said)
+        self.assertEqual(MB.drafting_choice(["--suffix-draft", "0"], {},
+                                            ["saguaro ds4 serve: ready"], [], "deepseek"), "no drafting")
+
     def test_bench_header_names_the_version_file(self):
         # (the header's "Saguaro v..." must be the installed VERSION file's line, never a stale or upstream string)
         ver = (Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="utf-8").strip()
@@ -1100,6 +1120,55 @@ class OneCommandPerSide(unittest.TestCase):
         this = MB.engine_start_fingerprint(["saguaro qfn: expert_slots=2443 batch_slots=2"])
         other = MB.engine_start_fingerprint(["saguaro qfn: expert_slots=2886"])
         self.assertNotEqual(this, other)                                         # (what bench_compare refuses on)
+
+
+class PlainBenchKeptConversations(unittest.TestCase):
+    """Issue #9: a plain --bench ran on the config's own kept-conversation folder, and the engine keeps
+    conversations by default (SAGUARO_DS4_SLOT_KEEP): a previous run on the same pack had saved the bench's own
+    fixed prompts there, so this run read them back - the prompts' pre-last-token checkpoint matched and each
+    "read" one new token: 9 / 8 tok/s prompt lines and "prompt reuse seen" on the 2x P40 split, where the reads
+    themselves ran 67 tok/s.  The 12-01 sweep's defect 1 gave --compare throwaway folders; a plain run gets them
+    too, and the user's own conversations are neither read by a bench nor written to it."""
+
+    def test_the_session_starts_with_a_fresh_throwaway_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            slots = root / "pack" / "slots"
+            slots.mkdir(parents=True)
+            (slots / "slot-1.meta").write_text("kept")                     # (the user's own kept conversation)
+            cfg = {"args": ["--pack", str(root / "pack")],
+                   "env": {"SAGUARO_DS4_SLOT_DIR": str(slots), "SAGUARO_DS4_SLOT_KEEP": "1"}}
+            c = MB.bench_session_conversations(cfg, "deepseek", root)
+            conv = root / MB.BENCH_CONV_DIR
+            self.assertEqual(c["env"]["SAGUARO_DS4_SLOT_DIR"], str(conv))
+            self.assertEqual(c["env"]["SAGUARO_DS4_SLOT_KEEP"], "1")       # (only the folder moves; keeping stays set)
+            self.assertTrue(conv.is_dir())                                 # (fresh and empty: the engine finds nothing)
+            self.assertEqual(list(conv.iterdir()), [])
+            self.assertEqual(cfg["env"]["SAGUARO_DS4_SLOT_DIR"], str(slots))   # (the config itself stays untouched)
+            self.assertEqual([p.name for p in slots.iterdir()], ["slot-1.meta"])  # (the user's folder: not written)
+
+    def test_a_crashed_runs_leftovers_are_gone_before_the_session(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            conv = root / MB.BENCH_CONV_DIR
+            conv.mkdir(parents=True)
+            (conv / "slot-9.meta").write_text("stale")
+            c = MB.bench_session_conversations({"args": []}, "deepseek", root)
+            self.assertEqual(list(Path(c["env"]["SAGUARO_DS4_SLOT_DIR"]).iterdir()), [])
+
+    def test_a_default_folder_config_is_redirected_too(self):
+        # (a hand-made config names no SAGUARO_DS4_SLOT_DIR: the engine's default is the shared pack's slots -
+        #  the read-back happened on exactly such configs, so the redirect cannot wait for one)
+        with tempfile.TemporaryDirectory() as d:
+            c = MB.bench_session_conversations({"args": ["--pack", "/m/p"]}, "deepseek", Path(d))
+            self.assertEqual(c["env"]["SAGUARO_DS4_SLOT_DIR"], str(Path(d) / MB.BENCH_CONV_DIR))
+
+    def test_the_plain_bench_wires_it_and_removes_the_folder(self):
+        import inspect
+        src = inspect.getsource(maya.bench)
+        self.assertIn("MB.bench_session_conversations", src)               # (the session starts from the
+        self.assertIn("bench_start_command(bcfg", src)                     #  throwaway config, ...)
+        self.assertIn("shutil.rmtree(ROOT / MB.BENCH_CONV_DIR", src)       # (and the folder goes with the run)
 
 
 if __name__ == "__main__":

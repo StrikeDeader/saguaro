@@ -2834,6 +2834,13 @@ int main(int argc, char** argv) {
     // engine installs (include/maya/platform/fatal_trace.hpp), at main's start like src/ds4/ds4_main.cpp:4575,
     // before the model loads; the serve loop's SIGINT/SIGTERM handler and the stall watchdog stay as they were
     maya::platform::install_fatal_trace();
+#ifndef SAGUARO_BUILD_STAMP
+#define SAGUARO_BUILD_STAMP "unknown"
+#endif
+    // The engine's first load line: the build stamp it was compiled from (PLAN-build-stamp-1310) - the digest
+    // saguaro.py's build hashed this tree with, written to build/<target>.stamp and shown in /health; --update
+    // rebuilds the engine from a clean build dir when the tree's stamp is not this one.  "unknown": no saguaro.py.
+    std::fprintf(stderr, "saguaro: build stamp %s\n", SAGUARO_BUILD_STAMP);
     std::string gguf, ids_file, prompt, tok_bin = "llama-tokenize";
     ling::Options opt;
     int n_predict = 0;

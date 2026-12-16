@@ -87,6 +87,19 @@ int main() {
         // an old candidate at the same depth as a shallower one keeps the first seen (ties do not duplicate)
         eq(i64(slot_grid_settle_off({144, 144, 253}, 2)), {0, 2}, "settle off: equal lengths keep one");
     }
+    {   // the same rule at the solo path's hand-off (both knobs off): beside this turn's checkpoint (best) the slot
+        // gets the deepest of the conversation's points at or below where the read began, shallower than best.
+        // The 3-turn case restored from disk: the file held t1's point (13162), t2's read saved 13573 - both go in.
+        auto one = [&](ptrdiff_t got, ptrdiff_t want, const char* what) {
+            ++checks;
+            if (got != want) { ++bad; std::printf("FAIL %s: %td, want %td\n", what, got, want); }
+        };
+        one(handoff_old_point({13162}, 13573), 0, "hand-off: t1's point beside t2's");
+        one(handoff_old_point({100, 13162, 9000}, 13573), 1, "hand-off: the deepest old point");
+        one(handoff_old_point({13573}, 13573), -1, "hand-off: best itself is not copied twice");
+        one(handoff_old_point({}, 13573), -1, "hand-off: nothing below the read: none");
+        one(handoff_old_point({0, 500}, 400), -1, "hand-off: empty or deeper than best: none");
+    }
     if (bad) return 1;
     std::printf("slot_grid_test OK (%d checks)\n", checks);
 }

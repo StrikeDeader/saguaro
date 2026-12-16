@@ -24,11 +24,14 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/grid_pad.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8il.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/mmvq_il_table.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/rdna_mall.hpp"   // SAGUARO_RDNA_MALL: the MALL residency policy's load helpers (nt_w)
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/compiled_geo.hpp"
 #include "s26_tsum.cuh"
@@ -262,6 +265,7 @@ __global__ void native_q5_k_mmvq_kernel(const Q5KBlock* __restrict__ w,
     constexpr int BLOCKS_PER_ITER = VDR * WARPS * WARP / QI;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
+    if (row0 >= n_out) return;   // grid_pad (SAGUARO_GRID_PAD): a padded workgroup exits before row indexing
     const int blocks_per_row = n_in / QK;
     float tmp[ROWS] = {};
     for (int kbx = tid / (QI / VDR); kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
@@ -330,6 +334,7 @@ __global__ void native_q2_0_mmvq_kernel(const Q20Block* __restrict__ w,
     constexpr int BLOCKS_PER_ITER = WARPS * WARP / 2;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
+    if (row0 >= n_out) return;   // grid_pad (SAGUARO_GRID_PAD): a padded workgroup exits before row indexing
     const int blocks_per_row = n_in / 64;
     float tmp[ROWS] = {};
     for (int kbx = tid / 2; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
@@ -418,6 +423,7 @@ __global__ void native_q3_k_mmvq_kernel(const Q3KBlock* __restrict__ w,
     constexpr int BLOCKS_PER_ITER = WARPS * WARP / 16;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
+    if (row0 >= n_out) return;   // grid_pad (SAGUARO_GRID_PAD): a padded workgroup exits before row indexing
     const int blocks_per_row = n_in / 256;
     float tmp[ROWS] = {};
     for (int kbx = tid / 16; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
@@ -511,6 +517,7 @@ __global__ void native_iq4_xs_mmvq_kernel(const IQ4XSBlock* __restrict__ w,
     constexpr int BLOCKS_PER_ITER = 4 * WARPS * WARP / 32;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
+    if (row0 >= n_out) return;   // grid_pad (SAGUARO_GRID_PAD): a padded workgroup exits before row indexing
     const int blocks_per_row = n_in / 256;
     float tmp[ROWS] = {};
     for (int kbx = tid / 8; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
@@ -606,6 +613,7 @@ __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
     constexpr int BLOCKS_PER_ITER = VDR * WARPS * WARP / QI;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
+    if (row0 >= n_out) return;   // grid_pad (SAGUARO_GRID_PAD): a padded workgroup exits before row indexing
     const int blocks_per_row = n_in / QK;
     float tmp[ROWS] = {};
     for (int kbx = tid / (QI / VDR); kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
@@ -681,6 +689,7 @@ __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
     constexpr int BLOCKS_PER_ITER = WARPS * WARP / 32;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
+    if (row0 >= n_out) return;   // grid_pad (SAGUARO_GRID_PAD): a padded workgroup exits before row indexing
     const int blocks_per_row = n_in / 256;
     float tmp[ROWS] = {};
     for (int kbx = tid / 32; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
@@ -714,11 +723,12 @@ __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
 // Q4_0/Q5_0 correction consumes the original-input sum stored in Q8_1, exactly
 // as the pinned CUDA dot does; a signed-integer code substitution would differ.
 __device__ __forceinline__ float small_q8_dot(const Q40Block* __restrict__ w,
-                                             const Q81Block* __restrict__ x, int iqs) {
+                                             const Q81Block* __restrict__ x, int iqs, bool nt_w = false) {
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        const int v = load_int_b2(w->qs, iqs + i);
+        // SAGUARO_RDNA_MALL: nt_w - the weight's code words read non-temporal (the policy's main stream)
+        const int v = rdna_mall::ld_b2pair((const uint16_t*) w->qs + 2 * (iqs + i), nt_w);
         const int vi0 = (v >> 0) & 0x0f0f0f0f;
         const int vi1 = (v >> 4) & 0x0f0f0f0f;
         sumi = STRATA_DP4A(vi0, reinterpret_cast<const int*>(x->qs)[iqs + i], sumi);
@@ -730,12 +740,13 @@ __device__ __forceinline__ float small_q8_dot(const Q40Block* __restrict__ w,
 }
 
 __device__ __forceinline__ float small_q8_dot(const Q50Block* __restrict__ w,
-                                             const Q81Block* __restrict__ x, int iqs) {
+                                             const Q81Block* __restrict__ x, int iqs, bool nt_w = false) {
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        const int vl = load_int_b2(w->qs, iqs + i);
-        const int vh = load_int_b2(w->qh, 0) >> (4 * (iqs + i));
+        // SAGUARO_RDNA_MALL: nt_w - the weight's code words read non-temporal (the policy's main stream)
+        const int vl = rdna_mall::ld_b2pair((const uint16_t*) w->qs + 2 * (iqs + i), nt_w);
+        const int vh = rdna_mall::ld_b2pair((const uint16_t*) w->qh, nt_w) >> (4 * (iqs + i));
         int vi0 = (vl >> 0) & 0x0f0f0f0f;
         vi0 |= (vh << 4) & 0x00000010;
         vi0 |= (vh << 11) & 0x00001000;
@@ -755,11 +766,12 @@ __device__ __forceinline__ float small_q8_dot(const Q50Block* __restrict__ w,
 }
 
 __device__ __forceinline__ float small_q8_dot(const Q80Block* __restrict__ w,
-                                             const Q81Block* __restrict__ x, int iqs) {
+                                             const Q81Block* __restrict__ x, int iqs, bool nt_w = false) {
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        const int v = load_int_b2(w->qs, iqs + i);
+        // SAGUARO_RDNA_MALL: nt_w - the weight's code words read non-temporal (the policy's main stream)
+        const int v = rdna_mall::ld_b2pair((const uint16_t*) w->qs + 2 * (iqs + i), nt_w);
         const int u = reinterpret_cast<const int*>(x->qs)[iqs + i];
         sumi = STRATA_DP4A(v, u, sumi);
     }
@@ -769,12 +781,13 @@ __device__ __forceinline__ float small_q8_dot(const Q80Block* __restrict__ w,
 }
 
 __device__ __forceinline__ float small_q8_dot(const IQ4NLBlock* __restrict__ w,
-                                             const Q81Block* __restrict__ x, int iqs) {
+                                             const Q81Block* __restrict__ x, int iqs, bool nt_w = false) {
     const int* q8 = reinterpret_cast<const int*>(x->qs) + iqs;
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        const int2 v = iq4_table_lookup(load_int_b2(w->qs, iqs + i));
+        // SAGUARO_RDNA_MALL: nt_w - the weight's code words read non-temporal (the policy's main stream)
+        const int2 v = iq4_table_lookup(rdna_mall::ld_b2pair((const uint16_t*) w->qs + 2 * (iqs + i), nt_w));
         sumi = STRATA_DP4A(v.x, q8[i], sumi);
         sumi = STRATA_DP4A(v.y, q8[i + 4], sumi);
     }
@@ -788,11 +801,12 @@ template<typename Weight, int Qi, bool SmallK>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
                                          const Q81Block* __restrict__ x,
-                                         float* __restrict__ y, int n_in, int n_out) {
+                                         float* __restrict__ y, int n_in, int n_out, int nt_w = 0) {
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = 2 * WARPS * WARP / Qi;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
+    if (row0 >= n_out) return;   // grid_pad (SAGUARO_GRID_PAD): a padded workgroup exits before row indexing
     const int blocks_per_row = n_in / 32;
     float tmp[ROWS] = {};
     for (int kbx = tid / (Qi / 2); kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
@@ -801,7 +815,7 @@ __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
                 const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
-                tmp[i] += small_q8_dot(w + block, x + kbx, kqs);
+                tmp[i] += small_q8_dot(w + block, x + kbx, kqs, nt_w != 0);   // nt_w: SAGUARO_RDNA_MALL's weight stream
             }
         }
     }
@@ -1185,6 +1199,7 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
         if (bxi >= n_out / ROWS) { bxi -= n_out / ROWS; w = w2; y = y2; }
     }
     const int row0 = ROWS * bxi;
+    if (row0 >= n_out) return;   // grid_pad (SAGUARO_GRID_PAD): a padded workgroup exits before row indexing
     const int blocks_per_row = n_in / F::DIV;
     const int x_stride = n_in / Q8K;                   // Q8_1 blocks per activation column
     float tmp[NCOLS][ROWS] = {};
@@ -1281,6 +1296,10 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
 // eligible Q8_0 matrix gets packed planes and runs q8sm60::kernel, which never reaches this mapping - so the switch bites
 // only where the GGUF-layout exact kernels run (SAGUARO_Q8_SM60=0, or a shape the packed path declines), and the two must be
 // benched together (q8_gemv_bench, or the sweep with SAGUARO_Q8_SM60=0/1 x SAGUARO_SM61_Q8ROWS1=0/1).
+// The sm_61 defaults table (core/nv_defaults.cpp) also sets SAGUARO_SM75_Q8ROWS1=1, so dev_class reads it on sm_6x too -
+// the Pascal twin above keeps working (p40_sweep.sh's arms set it and its identity gate checks its log line, which only
+// SAGUARO_SM61_Q8ROWS1 prints); with the table's row the rule fires on a P40 by default, and the card A/B (table off /
+// on) is what admits it.
 bool sm75_q8rows1_env() { const char* v = std::getenv("SAGUARO_SM75_Q8ROWS1"); return v != nullptr && v[0] == '1'; }
 bool sm61_q8rows1_env() {   // named once (as "saguaro q8 sm60:"), so a sweep can see the switch took effect on this card
     static const bool on = [] {
@@ -1305,7 +1324,7 @@ int dev_class() {   // 1 = gfx12, 2 = sm_86 (or sm_75 / sm_6x with their Q8ROWS1
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
             ((major == 8 && minor == 6) || (strata::is_sm75(major, minor) && sm75_q8rows1_env()) ||
-             (major == 6 && sm61_q8rows1_env())))   // Pascal (P40 / P100) with SAGUARO_SM61_Q8ROWS1=1
+             (major == 6 && (sm61_q8rows1_env() || sm75_q8rows1_env()))))   // Pascal (P40 / P100): SAGUARO_SM61_Q8ROWS1 (the sweep's twin) or SAGUARO_SM75_Q8ROWS1 (the sm_61 table's row)
             c = 2;
 #endif
         (void) cudaGetLastError();
@@ -1500,7 +1519,7 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     if (!g_multi_exact) {
         constexpr int NW = NCOLS <= 4 ? 4 : 2;
         const unsigned blocks = unsigned((std::size_t(n_out) + 1) / 2);
-        launch_pdl(native_mmvq_multi_kernel<F, NCOLS, NW, 2, false, false>, dim3(blocks), dim3(WARP, NW), 0, s, w, x, y, n_in, n_out,
+        launch_pdl(native_mmvq_multi_kernel<F, NCOLS, NW, 2, false, false>, dim3(grid_pad_apply(blocks)), dim3(WARP, NW), 0, s, w, x, y, n_in, n_out,
                    (const typename F::Block*) nullptr, (float*) nullptr);
         return;
     }
@@ -1515,14 +1534,14 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
     if ((rows1 || q8_0_rows1<F>(n_in, n_out)) && n_in / F::DIV >= F::BPI) {
-        if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
-        else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+        if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, false>, dim3(grid_pad_apply(unsigned(n_out))), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+        else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, false>, dim3(grid_pad_apply(unsigned(n_out))), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
         return;
     }
     constexpr int ROWS = 2;
     const unsigned blocks = unsigned((std::size_t(n_out) + ROWS - 1) / ROWS);
-    if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, true, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
-    else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, false, false>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+    if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, true, false>, dim3(grid_pad_apply(blocks)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
+    else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS, false, false>, dim3(grid_pad_apply(blocks)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
 }
 
 template<typename F>
@@ -1940,12 +1959,13 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* w = static_cast<const Weight*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+    const int nt_w = rdna_mall::nt_arg(weights);   // SAGUARO_RDNA_MALL: off for a hot-set pointer (the drafter's, the dflash head's)
     const dim3 threads(WARP, WARPS);
     if (n_in / 32 < 2 * WARPS * WARP / Qi) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        native_small_mmvq_kernel<Weight, Qi, true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_small_mmvq_kernel<Weight, Qi, true><<<grid_pad_apply(blocks), threads, 0, s>>>(w, x, y, n_in, n_out, nt_w);
     } else {
-        native_small_mmvq_kernel<Weight, Qi, false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_small_mmvq_kernel<Weight, Qi, false><<<grid_pad_apply(unsigned(n_out)), threads, 0, s>>>(w, x, y, n_in, n_out, nt_w);
     }
     launch_check();
 }
@@ -2403,7 +2423,17 @@ void native_q8_0_packed_unregister(const void* gguf_weights) {
 
 bool native_q8_0_one_copy() {
 #if defined(__HIPCC__)
-    return false;
+    // gfx12 / RDNA4 (HIP): opt-in only - SAGUARO_Q8_ONE_COPY=1, and the packed kernel (SAGUARO_Q8_PACKED, the gfx12
+    // default) must be the decode reader: the planes are the matrix's only copy and native_q8_0_packed_kernel reads
+    // them (q8_packed_mmvq), the prompt path's dequant reads them through native_q8_0_planes_of (dequant_bf16.cu).
+    // The default stays off because the prompt path's quantized MMQ (SAGUARO_DENSE_MMQ, HIP-only) multiplies on the
+    // GGUF blocks with no planes reader - native_dense.cpp's per-matrix guard (q8_one_copy_rule.hpp) keeps a matrix
+    // two-copy while that switch is on.  See REPORT-gfx12-q8-onecopy.md.
+    static const bool on = [] {
+        const char* v = std::getenv("SAGUARO_Q8_ONE_COPY");
+        return v && v[0] == '1' && native_q8_0_packed_enabled();
+    }();
+    return on;
 #else
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_Q8_ONE_COPY");
@@ -2648,9 +2678,9 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dim3 threads(WARP, WARPS);
     if (n_in / QK < VDR * WARPS * WARP / QI) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        native_q5_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_q5_k_mmvq_kernel<true><<<grid_pad_apply(blocks), threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        native_q5_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_q5_k_mmvq_kernel<false><<<grid_pad_apply(unsigned(n_out)), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
     launch_check();
 }
@@ -2774,9 +2804,9 @@ void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dim3 threads(WARP, WARPS);
     if (n_in / 64 < WARPS * WARP / 2) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        native_q2_0_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_q2_0_mmvq_kernel<true><<<grid_pad_apply(blocks), threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        native_q2_0_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_q2_0_mmvq_kernel<false><<<grid_pad_apply(unsigned(n_out)), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
     launch_check();
 }
@@ -2814,9 +2844,9 @@ void native_q3_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dim3 threads(WARP, WARPS);
     if (n_in / 256 < WARPS * WARP / 16) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        native_q3_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_q3_k_mmvq_kernel<true><<<grid_pad_apply(blocks), threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        native_q3_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_q3_k_mmvq_kernel<false><<<grid_pad_apply(unsigned(n_out)), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
     launch_check();
 }
@@ -2854,9 +2884,9 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dim3 threads(WARP, WARPS);
     if (n_in / 256 < 4 * WARPS * WARP / 32) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        native_iq4_xs_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_iq4_xs_mmvq_kernel<true><<<grid_pad_apply(blocks), threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        native_iq4_xs_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_iq4_xs_mmvq_kernel<false><<<grid_pad_apply(unsigned(n_out)), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
     launch_check();
 }
@@ -2894,9 +2924,9 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dim3 threads(WARP, WARPS);
     if (n_in / 256 < WARPS * WARP / 16) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        native_q4_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_q4_k_mmvq_kernel<true><<<grid_pad_apply(blocks), threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        native_q4_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_q4_k_mmvq_kernel<false><<<grid_pad_apply(unsigned(n_out)), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
     launch_check();
 }
@@ -2935,9 +2965,9 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dim3 threads(WARP, WARPS);
     if (n_in / 256 < WARPS * WARP / 32) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        native_q6_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_q6_k_mmvq_kernel<true><<<grid_pad_apply(blocks), threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
-        native_q6_k_mmvq_kernel<false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_q6_k_mmvq_kernel<false><<<grid_pad_apply(unsigned(n_out)), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
     launch_check();
 }
@@ -3228,9 +3258,9 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
     using F = SmallTraits<Q80Block, 8>;
     const dim3 threads(WARP, WARPS);
     if (s26_tsum_on())
-        native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, true><<<unsigned(2 * n_out), threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
+        native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, true><<<grid_pad_apply(unsigned(2 * n_out)), threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
     else
-        native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, true><<<unsigned(2 * n_out), threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
+        native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, true><<<grid_pad_apply(unsigned(2 * n_out)), threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2);
 }
 
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
@@ -3391,255 +3421,12 @@ void native_q8_1_interleave(const void* x_q8_1, void* x_il, int n_in, int ncols,
     launch_check();
 }
 
-namespace {
-// Rows a warp at 2-4 columns ([ncols - 2]) by the matrix's row count, in classes: below 2048 (the keys' 512), 4096 (the
-// output projections' 2560), 8192 (the gate projection's 6144), 12288 (qkv's 10240), and more (the queries' 12288, the
-// head's 248K); 0: native_mmvq's kernels. The fork tuned its table on an RTX 3090. This one is read off
-// mmvq_il_parity --bench on an RTX 3060 (sm_86) and an RTX 5070 (sm_120) together: per cell the rows count (1/2/4) whose
-// worse card still takes at least 3% off native_mmvq's time, else 0; classes without a measured shape take their
-// neighbour's value. Every choice is bitwise the same output, so the table is only speed.
-struct IlRows { int type; uint8_t r[3][5]; };
-constexpr IlRows kIlRowsShared[] = {   // sm_86 + sm_120, and the fallback for every other sm_80+ card
-    {23, {{0, 0, 0, 0, 0}, {0, 0, 2, 4, 4}, {0, 1, 1, 1, 1}}},   // IQ4_XS
-    {12, {{0, 0, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}},   // Q4_K
-    {13, {{0, 0, 1, 1, 1}, {0, 4, 1, 1, 1}, {0, 1, 1, 1, 2}}},   // Q5_K
-    {14, {{0, 0, 1, 1, 0}, {0, 0, 1, 1, 2}, {0, 0, 1, 1, 1}}},   // Q6_K
-};
-// Per-architecture tables (P10).  A card whose compute capability (major * 10 + minor) is listed here uses its own table;
-// every other sm_80+ card uses kIlRowsShared.  sm_89 (Ada) has none yet: nobody measured it (we have no such card), so
-// it takes the shared table, which sits between the measured sm_86 and sm_120.  To add one, run
-// `mmvq_il_parity --bench --emit-table` on the card (docs/MMVQ_IL_TABLE.md), paste the printed block as a
-// `constexpr IlRows kIlRows_89[]` and add {89, kIlRows_89, sizeof(kIlRows_89) / sizeof(IlRows)} below.  Each choice
-// is bitwise the same output, so a table is only speed.  Without a rebuild: SAGUARO_MMVQ_IL_ROWS (see il_env_rows).
-// Volta (sm_70): read off mmvq_il_parity --bench on a V100-SXM2-32GB (two runs, mean), the same rule - per cell the
-// rows count whose every measured shape takes at least 3% off native_mmvq's time (e.g. the Q5_K head at 3 columns
-// 1094 -> 821 us, Q6_K 12288 rows 68.9 -> 47.9 us), else 0; unmeasured classes take a neighbour's value (PR 1401)
-constexpr IlRows kIlRows_70[] = {
-    {23, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 4, 2, 2, 2}}},   // IQ4_XS
-    {12, {{0, 2, 2, 4, 4}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q4_K
-    {13, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 1, 2, 2, 2}}},   // Q5_K
-    {14, {{0, 1, 1, 1, 1}, {0, 2, 2, 2, 2}, {0, 2, 2, 4, 2}}},   // Q6_K
-};
-// Pascal (sm_60), read off mmvq_il_parity --bench --emit-table on a Tesla P100-PCIE-16GB (three runs, identical
-// tables), the same 3% rule.  Pascal has no dp4a (strata_dp4a: four vmad), so the kernels are compute-bound and more rows a
-// warp (weights and activations reused across rows) win 15-35% on the large shapes.  Bitwise equal to native_mmvq.
-constexpr IlRows kIlRows_60[] = {
-    {23, {{0, 4, 4, 4, 4}, {2, 4, 2, 4, 4}, {1, 1, 1, 1, 1}}},   // IQ4_XS
-    {12, {{0, 4, 4, 4, 4}, {0, 2, 2, 2, 2}, {0, 0, 0, 4, 4}}},   // Q4_K
-    {13, {{0, 2, 2, 2, 2}, {0, 4, 2, 2, 4}, {0, 2, 2, 2, 2}}},   // Q5_K
-    {14, {{0, 2, 2, 2, 4}, {0, 0, 0, 4, 4}, {0, 0, 0, 4, 4}}},   // Q6_K
-};
-// Pascal with dp4a (sm_61), read off mmvq_il_parity --bench --emit-table on a Tesla P40 (three runs: a cell is non-zero
-// only where every run picked a rows count that takes at least 3% off native_mmvq's time; where the runs disagreed on
-// the count, the one that won twice).  E.g. IQ4_XS 2560x10240 at 2 columns 112 -> 65 us, Q6_K 12288x2560 at 4
-// columns 189 -> 127 us, the Q5_K head at 3 columns 2545 -> 1766 us.  Bitwise equal to native_mmvq.
-constexpr IlRows kIlRows_61[] = {
-    {23, {{2, 4, 4, 4, 4}, {4, 4, 4, 4, 4}, {2, 2, 2, 2, 2}}},   // IQ4_XS
-    {12, {{2, 0, 4, 4, 4}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // Q4_K
-    {13, {{2, 0, 4, 4, 4}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // Q5_K
-    {14, {{0, 0, 2, 2, 2}, {0, 4, 4, 4, 4}, {2, 4, 2, 2, 2}}},   // Q6_K
-    {11, {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {1, 1, 1, 1, 1}}},   // Q3_K
-    // Q8_0 (SAGUARO_SM61_Q8IL, the batched decode rows): 2 rows a warp wherever n_out >= 2048 (the measured 61
-    // cells' home), small matrices keep native_mmvq's kernels.  Not card-measured yet - every cell is bitwise
-    // native_mmvq (q8il_rows_test here, mmvq_il_parity's Q8_0 cases on the card), so this row is speed alone:
-    // retune it with mmvq_il_parity --bench --emit-table on the P40.  1.3.6 ships Q8_0 IL off on sm_61 (the
-    // p40-nonfinite-136 blocker), so these rows apply only under SAGUARO_SM61_Q8IL=1; no other card has Q8_0 rows.
-    {8,  {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q8_0
-};
-// RTX 30-series (sm_86), 143-dense: read off mmvq_il_parity --bench --emit-table on an RTX A4000 with the engine's real
-// shapes (the output projections have 6144 inputs, not 4096), per cell the rows count whose worst measured shape is under
-// 0.97 of native_mmvq's time. The four older rows are the shared table's; Q3_K (the Q2_0 pack's main dense type) is new.
-constexpr IlRows kIlRows_86[] = {
-    {23, {{0, 0, 0, 0, 0}, {0, 0, 2, 4, 4}, {0, 1, 1, 1, 1}}},   // IQ4_XS
-    {12, {{0, 0, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}},   // Q4_K
-    {13, {{0, 0, 1, 1, 1}, {0, 4, 1, 1, 1}, {0, 1, 1, 1, 2}}},   // Q5_K
-    {14, {{0, 0, 1, 1, 0}, {0, 0, 1, 1, 2}, {0, 0, 1, 1, 1}}},   // Q6_K
-    {11, {{1, 2, 2, 2, 2}, {1, 1, 1, 2, 2}, {1, 1, 1, 1, 1}}},   // Q3_K (two runs; 2560x10240 at 4 columns 120 -> 70 us)
-};
-// RTX PRO 5000 Blackwell (sm_120), 147-verify: read off mmvq_il_parity --bench --emit-table with the engine's shapes, the
-// same 3% rule; it takes the interleaved kernels in more cells than the shared table (e.g. the Q5_K head at 2 columns
-// 507 -> 367 us, IQ4_XS 2560x10240 at 3 columns 20.7 -> 14.9 us).  Bitwise equal to native_mmvq.
-constexpr IlRows kIlRows_120[] = {
-    {23, {{0, 1, 2, 2, 2}, {0, 4, 4, 4, 4}, {0, 2, 2, 4, 2}}},   // IQ4_XS
-    {12, {{0, 0, 2, 1, 1}, {0, 2, 4, 2, 2}, {0, 2, 2, 2, 2}}},   // Q4_K
-    {13, {{0, 1, 2, 1, 1}, {0, 1, 4, 2, 4}, {0, 1, 2, 1, 2}}},   // Q5_K
-    {14, {{0, 0, 2, 1, 1}, {0, 0, 4, 2, 4}, {0, 2, 2, 2, 2}}},   // Q6_K
-    {11, {{0, 1, 2, 2, 2}, {0, 2, 4, 2, 2}, {0, 2, 2, 2, 2}}},   // Q3_K
-};
-// Turing (sm_75): read off mmvq_il_parity --bench --emit-table on an RTX 2080 Ti 22 GB (SM 1650 MHz), the same 3% rule.
-// The plain multi-column kernels are bound by dp4a throughput on Turing from 2 columns on (IQ4_XS 2560x10240 at 4
-// columns 81.1 -> 37.4 us, the Q5_K head 1671 -> 1045 us); bitwise equal to native_mmvq.  No one-column table here:
-// the engine's dedicated single-column kernels (native_q3_k_mmvq) sum in another order, and the gain was 0.5%.
-constexpr IlRows kIlRows_75[] = {
-    {23, {{2, 2, 2, 2, 2}, {2, 2, 4, 2, 4}, {2, 2, 2, 2, 2}}},   // IQ4_XS
-    {12, {{0, 4, 2, 4, 4}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q4_K
-    {13, {{0, 4, 2, 2, 4}, {1, 4, 2, 2, 2}, {1, 1, 2, 2, 2}}},   // Q5_K
-    {14, {{0, 0, 1, 2, 1}, {0, 2, 2, 4, 4}, {0, 4, 4, 4, 4}}},   // Q6_K
-    {11, {{1, 2, 4, 4, 4}, {1, 2, 4, 4, 4}, {1, 2, 2, 2, 2}}},   // Q3_K
-};
-// Qwen4-35B-A3B's Turing table: its head (248320 x 2048, the n_out >= 12288 class) on a T4: 2 columns 3.01 -> 2.71 ms at
-// 2 rows a warp, 4 columns 3.26 -> 3.12 ms (opus-pathb-perf micro/il_bench; every rows count is bitwise the same)
-constexpr IlRows kIlRows_75_qwen4[] = {
-    {23, {{2, 2, 2, 2, 2}, {2, 2, 4, 2, 4}, {2, 2, 2, 2, 2}}},   // IQ4_XS
-    {12, {{0, 4, 2, 4, 4}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q4_K
-    {13, {{0, 4, 2, 2, 4}, {1, 4, 2, 2, 2}, {1, 1, 2, 2, 2}}},   // Q5_K
-    {14, {{0, 0, 1, 2, 2}, {0, 2, 2, 4, 4}, {0, 4, 4, 4, 2}}},   // Q6_K
-    {11, {{1, 2, 4, 4, 4}, {1, 2, 4, 4, 4}, {1, 2, 2, 2, 2}}},   // Q3_K
-};
-static_assert(sizeof(kIlRows_75_qwen4) == sizeof(kIlRows_75), "the two Turing tables: the same types");
-// 147-verify: 5-8 columns (a verify window of 5+ rows) by n_out class, per architecture; 0 = native_mmvq's kernels.  Every
-// choice is bitwise native_mmvq's output (mmvq_il_parity, T 1-8), so a table is only speed.  Measured on an RTX PRO 5000
-// Blackwell (sm_120) with mmvq_il_parity --bench --emit-table; other cards have no table yet and keep native_mmvq's
-// kernels at 5+ columns.  SAGUARO_MMVQ_IL_WIDE=0 turns the 5-8 column path off.
-struct IlRows58 { int type; uint8_t r[4][5]; };
-constexpr IlRows58 kIlRows58_120[] = {   // 4 = 2 rows a warp here (launch_il_rows)
-    {23, {{0, 4, 4, 4, 4}, {0, 4, 2, 4, 2}, {0, 4, 2, 4, 2}, {0, 4, 2, 2, 2}}},   // IQ4_XS
-    {12, {{0, 2, 4, 4, 4}, {0, 4, 4, 4, 4}, {0, 2, 2, 2, 2}, {0, 4, 2, 4, 4}}},   // Q4_K
-    {13, {{0, 2, 2, 2, 4}, {0, 4, 2, 4, 2}, {0, 2, 4, 2, 2}, {0, 2, 4, 2, 2}}},   // Q5_K
-    {14, {{0, 2, 4, 4, 4}, {0, 4, 2, 4, 2}, {0, 2, 4, 2, 2}, {0, 4, 4, 4, 2}}},   // Q6_K
-    {11, {{0, 2, 4, 2, 4}, {0, 2, 2, 4, 4}, {0, 2, 2, 2, 4}, {0, 4, 2, 2, 2}}},   // Q3_K
-};
-// Pascal (sm_61) for 5..8 columns (the verify window past four rows), Q8_0 only, SAGUARO_SM61_Q8IL: the same
-// 2-rows-a-warp default as its 2..4-column cells, small matrices 0.  A design default off-card, speed only
-// (bitwise native_mmvq, mmvq_il_parity's Q8_0 cases T 5-8); 1.3.6 ships Q8_0 IL off on sm_61, so these rows apply
-// only under SAGUARO_SM61_Q8IL=1, and SAGUARO_MMVQ_IL_WIDE=0 turns the whole 5..8-column path off.  No other card has
-// 5..8-column Q8_0 rows.
-constexpr IlRows58 kIlRows58_61[] = {
-    {8, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q8_0 (4 = 2 rows a warp)
-};
-struct Il58Arch { int cc; const IlRows58* t; size_t n; };
-constexpr Il58Arch kIl58Arch[] = {
-    {120, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},
-    {1201, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},   // a 12.0 card with 80+ SMs (il_cc)
-    {61, kIlRows58_61, sizeof(kIlRows58_61) / sizeof(IlRows58)},   // the P40's batched Q8_0 rows (SAGUARO_SM61_Q8IL)
-};
-// One column: rows a warp by n_out class, 0 = native_mmvq's single-column kernels (SAGUARO_MMVQ_IL_T1=0 turns this off).
-struct Il1Rows { int type; uint8_t r[5]; };
-constexpr Il1Rows kIl1Rows_86[] = {
-    {11, {0, 1, 1, 1, 1}},   // Q3_K: 2560x10240 60 -> 43 us, 6144x2560 30 -> 26 us on the A4000
-};
-// Tesla P40 (sm_61), the same three runs: IQ4_XS 2560x10240 102 -> 58 us, the Q5_K head 1754 -> 1507 us
-constexpr Il1Rows kIl1Rows_61[] = {
-    {23, {2, 2, 4, 4, 4}},   // IQ4_XS
-    {13, {0, 0, 0, 2, 2}},   // Q5_K
-    {11, {0, 0, 2, 2, 2}},   // Q3_K
-};
-// T4, Qwen4-35B-A3B's Q6_K head (248320 x 2048; Qwen4 only): 3.12 -> 2.50 ms at 4 rows a warp (2: 2.54, 1: 2.84;
-// micro/il_bench, bitwise the same)
-constexpr Il1Rows kIl1Rows_75[] = {
-    {14, {0, 0, 0, 0, 4}},   // Q6_K
-};
-struct Il1Arch { int cc; const Il1Rows* t; size_t n; };
-constexpr Il1Arch kIl1Arch[] = {
-    {61, kIl1Rows_61, sizeof(kIl1Rows_61) / sizeof(Il1Rows)},
-    {86, kIl1Rows_86, sizeof(kIl1Rows_86) / sizeof(Il1Rows)},
-    {75, kIl1Rows_75, sizeof(kIl1Rows_75) / sizeof(Il1Rows)},   // (Qwen4-35B-A3B only: il_rows)
-};
-bool il_env_on(const char* name) {
-    const char* v = std::getenv(name);
-    return v == nullptr || v[0] != '0';
-}
-bool il_t1_on() { static const bool on = il_env_on("SAGUARO_MMVQ_IL_T1"); return on; }
-bool il_q3k_on() { static const bool on = il_env_on("SAGUARO_MMVQ_IL_Q3K"); return on; }
-// Pascal (sm_61, the P40): Q8_0 joins the interleaved multi-row family for the verify window's batched rows (the
-// decoding chats + MTP draft rows): one weight-block load, one dp4a chain per column, bitwise the per-row kernel
-// (q8il_rows_test off-card, mmvq_il_parity's Q8_0 cases on the card).
-//
-// 1.3.6 rc1 blocker (p40-nonfinite-136): ON by default on sm_61 this kernel made the P40's logits non-finite at every
-// position - a prompt window at 0, a decode window at 29, every request - while 1.3.5, with no Q8_0 IL path, is fine.
-// The manager's bisect isolated it: SAGUARO_SM61_Q8IL=0 makes the greedy output bitwise 1.3.5's.  The arithmetic is
-// the per-row kernel's own (q8il.hpp's q8il_dot is small_q8_dot's expression, and q8il_rows_test pins the batched
-// walk and a byte-wise scalar reference bit for bit), and a bounded int32 dot plus two fp16 block scales cannot yield
-// a non-finite, so the cause is this card's execution of the batched kernel, not the math.  Paul's box is the only
-// sm_61 build path and it builds with CUDA 12.0 (CUDA 13 dropped sm_61), so a codegen fix can be neither reproduced
-// nor verified on this cardless box.  Q8_0 IL therefore ships default OFF on sm_61 for 1.3.6: unset or =0 keeps Q8_0
-// on native_mmvq's per-row kernels (bitwise 1.3.5), =1 opts the kernel back in (the SAGUARO_SM61_Q8ROWS1 idiom) for
-// the manager's on-card investigation and retune.  Only 6.1 has a Q8_0 table, so no other card takes the kernel
-// unless a test names rows for type 8 with SAGUARO_MMVQ_IL_ROWS / native_mmvq_il_tune.
-bool sm61_q8il_on() {
-    static const bool on = [] { const char* v = std::getenv("SAGUARO_SM61_Q8IL"); return v != nullptr && v[0] == '1'; }();
-    return on;
-}
-struct IlArch { int cc; const IlRows* t; size_t n; };
-constexpr IlArch kIlArch[] = {
-    {60, kIlRows_60, sizeof(kIlRows_60) / sizeof(IlRows)},   // Pascal GP100: measured on a Tesla P100
-    {61, kIlRows_61, sizeof(kIlRows_61) / sizeof(IlRows)},   // Pascal with dp4a: measured on a Tesla P40
-    {75, kIlRows_75, sizeof(kIlRows_75) / sizeof(IlRows)},   // Turing: measured on an RTX 2080 Ti
-    {70, kIlRows_70, sizeof(kIlRows_70) / sizeof(IlRows)},   // Volta: PR 1401, measured on a V100-SXM2
-    {86, kIlRows_86, sizeof(kIlRows_86) / sizeof(IlRows)},   // 143-dense: RTX A4000 with the real shapes (Q3_K added)
-    // 147-verify: RTX PRO 5000 Blackwell (110 SMs).  Only 12.0 cards with 80+ SMs (il_cc's 1201) take it: the shared table
-    // was measured on an RTX 5070 (48 SMs) and stays that card's
-    {1201, kIlRows_120, sizeof(kIlRows_120) / sizeof(IlRows)},
-};
-// SAGUARO_MMVQ_IL_ROWS="type:ncols:r0,r1,r2,r3,r4;..." overrides single rows of the table for every card (type = ggml
-// type 23/12/13/14, ncols 2-4, r* = rows a warp 0/1/2/4 for the five n_out classes).  Parsed once.
-struct IlEnvRow { int type, ncols; uint8_t r[5]; };
-const std::vector<IlEnvRow>& il_env_rows() {
-    static const std::vector<IlEnvRow> v = [] {
-        std::vector<IlEnvRow> out;
-        const char* e = std::getenv("SAGUARO_MMVQ_IL_ROWS");
-        if (!e) return out;
-        std::string str(e);
-        size_t pos = 0;
-        while (pos < str.size()) {
-            size_t end = str.find(';', pos);
-            if (end == std::string::npos) end = str.size();
-            int t = 0, n = 0, r[5] = {0, 0, 0, 0, 0}, used = 0;
-            if (std::sscanf(str.substr(pos, end - pos).c_str(), "%d:%d:%d,%d,%d,%d,%d%n", &t, &n, &r[0], &r[1], &r[2], &r[3],
-                            &r[4], &used) >= 7 && n >= 1 && n <= 4) {
-                IlEnvRow x{t, n, {}};
-                bool ok = true;
-                for (int i = 0; i < 5; ++i) { ok = ok && (r[i] == 0 || r[i] == 1 || r[i] == 2 || r[i] == 4); x.r[i] = (uint8_t) r[i]; }
-                if (ok) out.push_back(x);
-                else std::fprintf(stderr, "saguaro: SAGUARO_MMVQ_IL_ROWS: rows must be 0/1/2/4 - entry ignored\n");
-            } else {
-                std::fprintf(stderr, "saguaro: SAGUARO_MMVQ_IL_ROWS: cannot read '%s' (type:ncols:r0,r1,r2,r3,r4) - ignored\n",
-                             str.substr(pos, end - pos).c_str());
-            }
-            pos = end + 1;
-        }
-        return out;
-    }();
-    return v;
-}
-}  // namespace
-// The rows a warp for a card of compute capability `cc` (major * 10 + minor); 0: native_mmvq's kernels.  Pure, so a test
-// can check every architecture's table without that card.
+// The rows a warp for a card of compute capability `cc` (major * 10 + minor); 0: native_mmvq's kernels.  The tables,
+// the lookup and the per-card switches live in strata/kernels/mmvq_il_table.hpp now - pure, so
+// src/kernels/arch_kernel_map_test.cpp prints every architecture's map without that card - and the tables are
+// retuned with mmvq_il_parity --bench --emit-table (docs/MMVQ_IL_TABLE.md).
 int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
-    if (ncols < 1 || ncols > 8) return 0;
-    const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
-    if (ncols > 4) {   // 147-verify: 5..8 columns, only where a card measured its table
-        static const bool wide = il_env_on("SAGUARO_MMVQ_IL_WIDE");
-        if (!wide) return 0;
-        if (type == 11 && !il_q3k_on()) return 0;
-        if (type == 8 && !sm61_q8il_on()) return 0;   // SAGUARO_SM61_Q8IL off (1.3.6 default; =1 opts in): Q8_0 keeps native_mmvq's kernels
-        for (const Il58Arch& a : kIl58Arch)
-            if (a.cc == cc)
-                for (size_t i = 0; i < a.n; ++i)
-                    if (a.t[i].type == type) return a.t[i].r[ncols - 5][cls];
-        return 0;
-    }
-    for (const IlEnvRow& e : il_env_rows())
-        if (e.type == type && e.ncols == ncols) return e.r[cls];
-    if (ncols == 1) {   // 143-dense: one column (the plain q8_1 blocks, no interleaved copy); SAGUARO_MMVQ_IL_T1=0 turns it off
-        if (!il_t1_on()) return 0;
-        for (const Il1Arch& a : kIl1Arch)
-            if (a.cc == cc && (cc != 75 || strata::geo::kQwen4))
-                for (size_t i = 0; i < a.n; ++i)
-                    if (a.t[i].type == type) return a.t[i].r[cls];
-        return 0;
-    }
-    if (type == 11 && !il_q3k_on()) return 0;   // SAGUARO_MMVQ_IL_Q3K=0: Q3_K keeps native_mmvq's kernels
-    if (type == 8 && !sm61_q8il_on()) return 0;   // SAGUARO_SM61_Q8IL off (1.3.6 default; =1 opts in): Q8_0 keeps native_mmvq's kernels
-    const IlRows* t = kIlRowsShared;
-    size_t n = sizeof(kIlRowsShared) / sizeof(IlRows);
-    static const bool own120 = il_env_on("SAGUARO_MMVQ_IL_120");   // 147-verify: =0 gives a big 12.0 card the shared table again
-    for (const IlArch& a : kIlArch)
-        if (a.cc == cc && a.t != nullptr && (cc != 1201 || own120)) { t = a.t; n = a.n; }
-    if (t == kIlRows_75 && strata::geo::kQwen4) t = kIlRows_75_qwen4;
-    for (size_t i = 0; i < n; ++i)
-        if (t[i].type == type) return t[i].r[ncols - 2][cls];
-    return 0;
+    return il_table::rows_for(cc, type, ncols, n_out);
 }
 namespace {
 int il_cc() {
@@ -3666,20 +3453,6 @@ int g_tune_rows = 0;   // native_mmvq_il_tune (tests, benchmarks): rows a warp f
 void native_mmvq_il_tune(int rows) { g_tune_rows = rows; }
 
 namespace {
-// sm_80 and newer (measured on sm_86 and sm_120), Volta (sm_70) and Pascal (sm_60, sm_61), each with its own table
-// above; Turing takes kIlRows_75 by default since K1 (SAGUARO_SM75_PERF=0 puts it back on native_mmvq's kernels)
-// Volta (PR 1401): ON by default on a V100-class card since K1 (the interleaved kernels are "bitwise equal to
-// native_mmvq's, mmvq_il_parity"; PR 1401's author measured them on a V100-SXM2) - SAGUARO_SM70_TABLE=0 keeps
-// native_mmvq's kernels there, =1 forces the table (unchanged); the card confirmation rides the manager's V100 list.
-bool sm70_opt_in() { const char* v = std::getenv("SAGUARO_SM70_TABLE"); return v == nullptr || std::atoi(v) != 0; }
-// Pascal (sm_60, GP100): the same interleaved kernels (bitwise equal to native_mmvq's, mmvq_il_parity), its own table
-// kIlRows_60.  SAGUARO_SM60_TABLE=0 keeps native_mmvq's kernels on a P100; any other value (or unset) uses the table.
-// SAGUARO_SM75_IL=0 / 1 forces the table off / on; unset it follows SAGUARO_SM75_PERF, on by default (Turing only)
-bool sm75_il_on(int major, int minor) { return strata::sm75_switch("SAGUARO_SM75_IL", major, minor); }
-bool sm60_table_on() { const char* v = std::getenv("SAGUARO_SM60_TABLE"); return v == nullptr || std::atoi(v) != 0; }
-// Pascal (sm_61: Tesla P40 / P4, GTX 10 series; native dp4a): the same interleaved kernels (bitwise equal to
-// native_mmvq's, mmvq_il_parity), its own table kIlRows_61.  SAGUARO_SM61_TABLE=0 keeps native_mmvq's kernels.
-bool sm61_table_on() { const char* v = std::getenv("SAGUARO_SM61_TABLE"); return v == nullptr || std::atoi(v) != 0; }
 bool il_arch_ok() {
     static int ok[16] = {};   // 0 unknown, 1 yes, -1 no, by device ordinal
     int dev = 0;
@@ -3689,8 +3462,7 @@ bool il_arch_ok() {
         int minor = 0;
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
         ok[dev] = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                   (major >= 8 || (major == 7 && minor == 0 && sm70_opt_in()) || (major == 7 && minor == 5 && sm75_il_on(major, minor)) ||
-                    (major == 6 && minor == 0 && sm60_table_on()) || (major == 6 && minor == 1 && sm61_table_on()))) ? 1 : -1;
+                   il_table::arch_allowed(major, minor)) ? 1 : -1;
     }
     return ok[dev] > 0;
 }
@@ -3777,7 +3549,7 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
 
 // SAGUARO_SM61_Q8IL, the engine's view: enabled() is the choice for this device (the switch, and a Q8_0 table
 // exists only on cc 6.1); taken() counts the calls the kernel took - 0 proves it never ran.
-bool native_mmvq_sm61_q8il_enabled() { return sm61_q8il_on() && il_cc() == 61; }
+bool native_mmvq_sm61_q8il_enabled() { return il_table::sm61_q8il_on() && il_cc() == 61; }
 unsigned long long native_mmvq_sm61_q8il_taken() { return g_q8il.load(std::memory_order_relaxed); }
 
 #else  // HIP: no interleaved path

@@ -9,6 +9,7 @@
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/dmtp.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/rdna_mall.hpp"   // SAGUARO_RDNA_MALL: the draft head is the hot set (mark_hot)
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -556,6 +557,8 @@ bool DmtpDrafter::bind(EmbedFn embed, const void* head_w, int head_type, int64_t
     const OnDevice on_device(device_);
     embed_ = std::move(embed);
     head_w_ = head_w;
+    // SAGUARO_RDNA_MALL: the draft head is the hot set - its loads stay normal (rdna_mall.hpp)
+    strata::kernels::rdna_mall::mark_hot(head_w);
     head_type_ = head_type;
     n_dvocab_ = head_rows;
     dvocab_ = vocab_dev;

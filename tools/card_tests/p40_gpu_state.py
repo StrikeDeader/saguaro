@@ -38,7 +38,9 @@ THROTTLE_PREFIX = "clocks_throttle_reasons."
 # move continuously and say nothing the clocks and the throttle reasons do not already say
 SIG_KEYS = ("clocks.sm", "clocks.mem", "clocks.max.sm", "clocks.max.mem", "performance_state", "power.limit")
 # what a sample of a run is taken from: the two taken while the engine was up (the measured figures belong to that
-# state); the "before" sample is the card at rest, whose idle clocks never match a hot one
+# state); the "before" sample is taken with the engine up too - p40_sweep.sh samples it after the run's warm-up
+# request, because a sample taken between runs catches the resting card's idle clocks (sm=544 mem=405 on a P40),
+# which never match a hot one - and it is printed, and the pairing fallback's, never a pair's compared state
 HOT_SAMPLES = ("during", "after")
 BLANKS = ("", "n/a", "n.a.", "not supported", "not available", "unsupported", "null", "none")
 SHORT = {"clocks.sm": "sm", "clocks.mem": "mem", "clocks.max.sm": "maxsm", "clocks.max.mem": "maxmem",

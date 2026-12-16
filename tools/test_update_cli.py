@@ -1,7 +1,8 @@
 """tools/test_update_cli.py - U1: the stock update path for a supervised install (llama-swap / systemd),
 ./saguaro.sh --update, on a fake install (a throwaway git repo + build dirs + stamp files): it moves the checkout
-to the ref, rebuilds only the engines whose source changed (the vision binaries' stamp rule too), keeps the engine
-from before when a build fails, handles several configs (the install's own and the ones a supervisor names with
+to the ref, rebuilds every engine whose build stamp record is not the tree's - or has none (the plan's "differs
+(or is missing)": a clean rebuild, never incremental) - and keeps the engine from before when a build fails
+(the vision binaries' stamp rule too), handles several configs (the install's own and the ones a supervisor names with
 --config / --configs-dir), and two installs on one box do not touch each other's files.  The server's stale-engine
 warning (U1 step 2) is checked where it lives: serve/update.py's engine_stale_note, and serve/server.py's wiring of
 it.  H: the Windows file-in-use rule (a running engine .exe cannot be replaced there, though it can be renamed -
@@ -29,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 import saguaro as SG  # noqa: E402
+import build_stamp as BS  # noqa: E402  the engine build stamp records the fake installs carry
 
 HAVE_GIT = shutil.which("git") is not None
 
@@ -174,11 +176,28 @@ class UpdateOnAFakeInstall(unittest.TestCase):
     def test_only_the_stale_target_is_rebuilt(self):
         inst = FakeInstall(self.tmp / "prod")
         inst.write_stamp({"src": "new", "archs": ["70"], "nvcc": str(inst.nvcc), "gpu_ids": [0],
-                          "llama": str(inst.root / "llama"), "targets": ["maya"]})   # (GLM's is current, DeepSeek's
-        built = []                                                          #  was never compiled from this source)
+                          "llama": str(inst.root / "llama"), "targets": ["maya"]})
+        # (GLM's engine carries the build stamp record of THIS tree - its build stamp says current; DeepSeek's has
+        #  none, so the plan's "(or is missing)" rebuilds it from a clean build dir)
+        BS.write_stamp(inst.build / "maya.stamp", "maya", {}, BS.compute_stamp(inst.root, "maya", {}))
+        built = []
         rc = inst.run_update(built)
         self.assertEqual((rc, built), (0, ["maya-ds4"]))
         self.assertEqual(sorted(inst.stamp_meta()["targets"]), ["maya", "maya-ds4"])
+
+    def test_a_mismatching_stamp_record_rebuilds_through_do_update(self):
+        """(REVIEW NIT 4: do_update's verdict wiring itself, driven end to end on the fake install - a record
+        that differs from the tree's takes the clean rebuild, a record that is the tree's builds nothing.)"""
+        inst = FakeInstall(self.tmp / "prod")
+        BS.write_stamp(inst.build / "maya.stamp", "maya", {}, "0" * 32)            # (not the tree's)
+        BS.write_stamp(inst.build / "maya-ds4.stamp", "maya-ds4", {},
+                       BS.compute_stamp(inst.root, "maya-ds4", {}))                # (the tree's)
+        built = []
+        rc = inst.run_update(built)
+        self.assertEqual(rc, 0)
+        self.assertEqual(built, ["maya"])                                          # (only the differing
+        self.assertEqual(inst.exe["glm"].read_text(), "engine-maya-after")         #  record's engine ...)
+        self.assertEqual(inst.exe["ds4"].read_text(), "engine-ds4-before")         #  (... is rebuilt)
 
     def test_a_failed_build_keeps_the_previous_engine(self):
         inst = FakeInstall(self.tmp / "prod")
@@ -199,6 +218,9 @@ class UpdateOnAFakeInstall(unittest.TestCase):
         inst.build.joinpath("saguaro-mm3").write_text("engine-mm3-before")
         inst.write_stamp({"src": "new", "archs": ["70"], "nvcc": str(inst.nvcc), "gpu_ids": [0],
                           "llama": str(inst.root / "llama"), "targets": ["maya", "maya-ds4"]})
+        for t in ("maya", "maya-ds4"):                               # (the install's own engines are current:
+            BS.write_stamp(inst.build / f"{t}.stamp", t, {},         #  their build stamp records say so - only
+                           BS.compute_stamp(inst.root, t, {}))       #  the named config's engine is stale)
         built = []
         rc = inst.run_update(built, config_paths=[elsewhere / "saguaro-mm3.json"], configs_dir=elsewhere)
         self.assertEqual(rc, 0)
@@ -246,7 +268,7 @@ class UpdateOnAFakeInstall(unittest.TestCase):
         hip, hexe, hstamp = self.hip_install(inst)
         built = []
 
-        def fake_compile_hip(pc, llama, src, soft=False, target="maya"):
+        def fake_compile_hip(pc, llama, src, soft=False, target="maya", clean=False):
             built.append(target)
             hexe.write_text("engine-maya-after")
             hstamp.write_text(json.dumps({"src": src, "archs": pc["archs"], "rocm": pc["rocm"],
@@ -321,11 +343,14 @@ class UpdateOnAFakeInstall(unittest.TestCase):
                                                    "installer": {"family": "qfn", "qwen4_engine": "saguaro-qfn-qwen4"}}))
         checked = []
         new = inst.build / "qfn" / "saguaro-qfn"
-        with patch.object(SG, "refresh_engine", side_effect=lambda c: checked.append(c["exe"])), \
+        # (the renamed engine has no build stamp record: --update's clean rebuild compiles IT - the engine the
+        #  config now names - and that is the one checked here)
+        with patch.object(SG, "compile_engine",
+                          side_effect=lambda *a, **k: checked.append(str(new)) or {}), \
                 patch.object(SG, "refresh_vision", return_value=True):
             rc, warns, oks = self.update_said(inst)
         self.assertEqual(rc, 0)
-        self.assertEqual(checked, [str(new)])                        # (the engine checked is the new one)
+        self.assertEqual(checked, [str(new)])                        # (the engine rebuilt is the new one)
         cfg = json.loads(inst.configs["glm"].read_text())
         self.assertEqual(cfg["exe"], str(new))                       # (and the config says so on disk)
         self.assertNotIn("qwen4_engine", cfg["installer"])
@@ -578,6 +603,7 @@ class UpdateWithAnEngineInUse(unittest.TestCase):
         inst = FakeInstall(self.tmp / "prod", models=("glm",), ext=".exe")
         inst.write_stamp({"src": "new", "archs": ["70"], "nvcc": str(inst.nvcc), "gpu_ids": [0],
                           "llama": str(inst.root / "llama"), "targets": ["maya"]})
+        BS.write_stamp(inst.build / "maya.stamp", "maya", {}, BS.compute_stamp(inst.root, "maya", {}))
         built = []
         exe = inst.exe["glm"]
         rc, warns, oks = self.run_win(inst, {str(exe), str(self.aside_of(exe))}, built)
@@ -753,6 +779,7 @@ class UpdateWithAnEngineInUse(unittest.TestCase):
         inst = FakeInstall(self.tmp / "prod", models=("glm",), ext=".exe")
         inst.write_stamp({"src": "new", "archs": ["70"], "nvcc": str(inst.nvcc), "gpu_ids": [0],
                           "llama": str(inst.root / "llama"), "targets": ["maya"]})
+        BS.write_stamp(inst.build / "maya.stamp", "maya", {}, BS.compute_stamp(inst.root, "maya", {}))
         leftover = self.aside_of(inst.exe["glm"])
         leftover.write_text("engine-glm-older")
         built = []

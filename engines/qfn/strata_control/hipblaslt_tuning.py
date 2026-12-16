@@ -37,6 +37,9 @@ AUTO_ARCHS = ("gfx1151",)
 ENGINE_VAR = "SAGUARO_HIPBLASLT_TUNING"       # what the engine reads: the path of one table
 TABLE_DIR = "tuning"                         # inside an engine package
 HEADER = "STRATA_HIPBLASLT_TUNING_V1"
+#: The Maya-era spelling the tables in tools/hip carry - and what tools/hip/tune_hipblaslt writes (the engine's
+#: loader dual-reads both, src/prefill/hipblaslt_tuning.hpp; docs/design/arch14/legacy-names.md).
+LEGACY_HEADER = "MAYA_HIPBLASLT_TUNING_V1"
 OFF_WORDS = ("off", "0", "no", "false", "none", "disable", "disabled")
 ON_WORDS = ("on", "1", "yes", "true", "force", "enable", "enabled")
 _NAME = re.compile(r"^(gfx[0-9a-f]+)-hipblaslt-(\d+)\.txt$")
@@ -62,13 +65,14 @@ def version_from_header(rocm_root) -> int | None:
 
 
 def header_ok(path: Path, arch: str, version: int) -> bool:
-    """The file's own second line must name the same architecture and version as its file name (the engine checks it again)."""
+    """The file's own second line must name the same architecture and version as its file name (the engine checks it again).
+    Either magic loads (HEADER, or the tools/hip tables' LEGACY_HEADER - the engine dual-reads both)."""
     try:
         with open(path, encoding="utf-8") as f:
             head = [f.readline().strip(), f.readline().strip()]
     except OSError:
         return False
-    return f"{HEADER} {arch} {version}" in head
+    return any(f"{magic} {arch} {version}" in head for magic in (HEADER, LEGACY_HEADER))
 
 
 def tables_in(folder) -> dict[tuple[str, int], Path]:
@@ -101,7 +105,8 @@ def stage_tables(stage, archs, version: int | None, source) -> list[str]:
         if path is None:
             continue
         if not header_ok(path, arch, version):
-            raise SystemExit(f"{path}: the second line does not say '{HEADER} {arch} {version}'")
+            raise SystemExit(f"{path}: the second line does not say '{HEADER} {arch} {version}' (or the legacy "
+                             f"'{LEGACY_HEADER} {arch} {version}')")
         (stage / TABLE_DIR).mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, stage / TABLE_DIR / path.name)
         copied.append(path.name)
@@ -132,7 +137,8 @@ def check_stage(stage, archs) -> list[str]:
             elif version is not None and int(m.group(2)) != version:
                 problems.append(f"tuning/{path.name} is for hipBLASLt {m.group(2)}, this package carries {version}")
             elif not header_ok(path, m.group(1), int(m.group(2))):
-                problems.append(f"tuning/{path.name}: the header line does not say '{HEADER} {m.group(1)} {m.group(2)}'")
+                problems.append(f"tuning/{path.name}: the header line does not say '{HEADER} {m.group(1)} {m.group(2)}' "
+                                f"(or the legacy '{LEGACY_HEADER} {m.group(1)} {m.group(2)}')")
     return problems
 
 

@@ -1,19 +1,23 @@
-// strata/core/nv_defaults.hpp - the per-architecture defaults of switches that are exact (bitwise) on NVIDIA sm_86 and sm_60.
+// strata/core/nv_defaults.hpp - the per-architecture defaults of switches that are faster or equal on the card and stay within
+// the output's rounding spread on NVIDIA sm_86, sm_75, sm_60 and sm_61.
 //
 // 148-nv measured every switch of the 0.1.45 bit-exact ON set, one at a time and in the stacked set, on an RTX 3060, an RTX A4000
-// (sm_86) and a Tesla P100 (sm_60): a switch is in a table only when its token ids equal the default's and it was faster on that
-// architecture (5+ interleaved pairs of fresh engines, noise arm, equal expert-cache slots; notes-148-nv.md).  The identity gate
-// (10 prompts + exact_pp 4K/20K, fixed flags) is IDENTICAL with the whole table on.  Switches that change bits, hang or lost speed
-// on a card (SAGUARO_EXCHANGE_ROTATE, SAGUARO_PCIE_BALANCE, SAGUARO_QSA_WARP, ...) are not in any table.
+// (sm_86) and a Tesla P100 (sm_60) (5+ interleaved pairs of fresh engines, noise arm, equal expert-cache slots; notes-148-nv.md).
+// A switch is in a table only when it is faster or equal on that architecture AND its output stays within the rounding spread: the
+// KL against the default's is within the run-to-run / re-ordering noise, not necessarily bit-identical, and Q8_0 is exact.  The
+// identity gate (10 prompts + exact_pp 4K/20K, fixed flags) is IDENTICAL with the whole table on (every member measured so far is
+// bit-exact).  Switches that hang, lost speed, or move the output beyond the rounding spread - or move Q8_0 off exact - on a card
+// (SAGUARO_EXCHANGE_ROTATE, SAGUARO_PCIE_BALANCE, SAGUARO_QSA_WARP, ...) are not in any table.
 //
 //   SAGUARO_SM86_PERF=0   turns the sm_86 table off (cards of compute capability 8.6: RTX 3050-3090, RTX A2000-A6000)
 //   SAGUARO_SM60_PERF=0  turns the sm_60 table off (Pascal GP100: Tesla P100)
 //   SAGUARO_SM75_STACK=0  turns the sm_75 table off (Turing: Tesla T4, RTX 20).  ON by default since K1: the live 4x T4
 //       box has run it through its config's env since 0.1.45 and every member is exact; its per-card A/B stays open
 //       (members dropped with NAME=0).
-//   SAGUARO_SM61_DEFAULTS=0  turns the sm_61 table off (Pascal GP102: Tesla P40, GTX 10).  That table is EMPTY for now -
-//       its key exists so the P40 sweep (tools/card_tests/p40_sweep.sh) has one switch to measure into and one to turn
-//       the result off with; while it is empty SAGUARO_SM61_DEFAULTS changes nothing either way.
+//   SAGUARO_SM61_DEFAULTS=0  turns the sm_61 table off (Pascal GP102: Tesla P40, GTX 10).  The table holds the switches
+//       measured on a P40 - SAGUARO_PATTN_SM60 and SAGUARO_DENSE_F32 - plus the staged / decode-once expert family
+//       (SAGUARO_KQ_SPLIT, SAGUARO_EXPERT_V2K, SAGUARO_SM75_Q8ROWS1); the P40 sweep (tools/card_tests/p40_sweep.sh)
+//       measures the further candidates into it and the start-up line names what was set.
 //
 // A switch the user set (to anything, including 0) is never overridden.  Applied once at start, before any engine code reads its
 // switches; the table is used only when every visible CUDA device has the same compute capability.

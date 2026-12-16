@@ -19,6 +19,140 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.3.10-rc5 (unreleased)
+
+- **Changed: a configured context the box's RAM cannot guarantee for every conversation at once is a warning at
+  load, not a refusal.** The load line gives the numbers and the context the RAM holds for all conversations
+  together; the server starts as before. Refusing such a config, with an explicit override, comes with 1.4's memory
+  accounting.
+- **Fixed: one conversation could be charged twice for VRAM** when its next turn came back for the batch slot that
+  still held its last turn: the slot's old copy now gives way first (saved, then released), so a long conversation
+  on a single 24 GB card keeps growing instead of being refused around 180K tokens.
+- **Fixed (Mac): a long conversation could be refused at about half its configured context** once the engine's
+  memory passed its footprint cap. The K/V now grows past the cap up to `--max-context` (macOS compresses and swaps,
+  slower, not stopped), and the load checks that every slot's K/V at the configured context can be mapped, failing
+  at load with the numbers if it cannot.
+- **The release gate's long-context step:** the last growth turn now lands inside the configured context, and the
+  recall question runs with thinking off so its short answer budget cannot run out.
+- **Fixed: a long conversation within `--max-context` could be refused with "the GPU had no free memory for this
+  request"** (seen on a 24 GB P40 at ~164K tokens, Qwen4). A conversation's K/V now has one owner: the solo
+  session's VRAM is released before its batch slot is sized, so it is no longer charged twice. A request that needs
+  room waits while the expert cache gives way and is then answered; the request-time memory refusal is gone (only
+  "context too long" and device faults end a request). The DeepSeek and GLM expert caches also give way beyond the
+  room sized at load.
+- **Fixed: a ~180K-token conversation on a 24 GB P40 was still refused at the first 1.3.10 candidate** ("no VRAM is left for this
+  request's context (180268 tokens)", Qwen4, with the K/V already in the pinned host tier): the conversation's own
+  context backing - the VRAM-side arrays that grow with it (the follow pools' page tables and pooled keys, the
+  block-score scratch, the RoPE rows) - asked the expert cache for room only when the card was "quiet", and a read
+  in flight or a second conversation decoding is never quiet. That relief now gives the cache the whole shortfall
+  down to its working minimum (an evicted expert computes from the RAM tier - slower, never wrong, never refused),
+  while the routine gives keep their quiet gate and floor. And the configured `--max-context` is now guaranteed at
+  load: a streamed conversation's pinned K/V copy grows with the conversation, so the load proves the box's RAM can
+  pin the sessions' whole-context copies before anything serves - a box that cannot hold its configured context
+  rejects the config at load with the numbers and the context it does hold, never a conversation mid-answer.
+- **The release gate has a long-context step on every host**: one conversation grown in agent-style turns to 200K
+  tokens, one to the configured maximum, both restored from disk and continued, and two long conversations at once.
+  Any refusal or truncation fails the gate.
+- **Every engine target carries a build stamp**: one hash of everything the target is built from - every source,
+  header, included `.cu` and CMake file of its tree, plus the build's options and toolkit version - compiled into
+  the binary, printed on its first load line, shown in `/health` (`engine_stamp`) and written to
+  `build/<target>.stamp`. The stamp's role is "which tree built this binary" (the load line, `/health`, the bench
+  harness's check) - it does NOT prove every object in the binary is fresh. So `--update` rebuilds an engine whose
+  stamp differs from the tree's - or has none - from a CLEAN build dir, never incrementally (a matching stamp costs
+  seconds and compiles nothing), and the card harness (`bench/card-1310/run_batch.py`) refuses to measure an engine
+  whose stamp is not the tree's: a measurement on a stale engine measures a build nobody can reproduce.
+- **The DeepSeek engine's background prompt reader is on by default** (`SAGUARO_DS4_READER`, `=0` off): a long
+  prompt's run of chunks goes through the cards beside the running answers - the other chat during a 61K read
+  9.9-10.5 tok/s (41-49 % of solo, was 0.15), that read's first token +23 %, arrivals during a 61K read 39-46 s
+  vs 74-83 s; exact with no concurrency (docs/DIVERGENCE.md's DS4 #2). The engine turns it off with the reason
+  where the model does not fit it (one conversation, a tensor-parallel layer, no chunked prompt path).
+- **`SAGUARO_SM61_EXPERT_GRP` is on by default on a P40** (the sm_61 defaults table; `=0` off): issue #16's
+  grouped-dp4a expert kernel for Qwen4's Q4_K / Q5_K / Q6_K / Q8_0 experts. Measured on a P40 with UD-Q4_K_XL:
+  decode +4-5 %; the GPU parity test PASSes at per-case relative L1 ~1e-7 - the same terms as the per-entry
+  kernels in another summation order, so greedy answers can differ (the accuracy gate is the KL / checkable-question
+  set, not greedy equality).
+- **The DeepSeek setup writes the live 4x T4 + 2-socket box's tuning by the hardware it detects**: every card
+  compute capability 7.5 gets the box's per-card tuning (the indexer's and the router's int8 tensor cores, the T4's
+  sparse attention, and the launch-fusion / kernel-shape family - each the same bits checked at the load), a
+  two-socket-or-more Linux host the NUMA staging and the copy/pin tuning (load 96.5 -> 79 s, reads -3.4 %), and a
+  several-card GGUF install the read helper, the borrow and the flow's trio (a 28K read 88.4 -> 66.0 s).
+  `--parallel` defaults to the cards' own count, capped at 4 and lowered while the conversations' caches do not
+  fit; `--prefill-chunk` stays the engine's own RAM/VRAM rule. A config's or `--env`'s own settings always win.
+- **New opt-in `SAGUARO_Q8_ONE_COPY=1` on RDNA4 (gfx12): the packed Q8_0 copy becomes the only copy of the eligible
+  dense Q8_0 matrices.** The gfx12 packed-kernel default keeps a second, packed copy of Qwen4's 50 dense Q8_0
+  matrices (+510 MiB), which cut the expert cache 3922 -> 3658 slots; with the switch the loader uploads only the
+  packed planes and gives that VRAM back to the expert cache. Per-matrix, and opt-in only on the HIP path; the
+  prompt path's quantized MMQ (`SAGUARO_DENSE_MMQ=1`) has no planes reader, so matrices stay two-copy while it is
+  on. Default off; the card A/B is not yet measured.
+- **New opt-in `SAGUARO_SFX_SKIP=1`: the batch pump can skip an MTP draft launch when the prompt-lookup drafter
+  holds a long reliable match** (port of Basalt #2403). A slot whose lookup match clears the floor (the 2xLONG_ORDER
+  match floor, the window's own room, the policy's trust at lookup_rate >= 0.90) replaces its next neural draft
+  launch with the lookup's proposal; the plan follows the text while drafts are not ready, a skipped round's lesson
+  is taken at the verdict, and the idle line reports the skip rate. Only fires at copy_active_max 1; default off;
+  the four-arm card A/B (skip off/on crossed with `SAGUARO_MTP_DRAFT_PASSES` off/on, greedy answers byte-equal,
+  decode not slower) is not yet measured.
+- **New opt-in `SAGUARO_DS4_SFX_SKIP=1`: the DeepSeek-V4.1 engine can skip a round's DSpark block draft launch
+  when its prompt lookup (`--suffix-draft`) holds a long reliable match** (the same port of Basalt #2403, on DS4's
+  draft chain). A round whose lookup match clears the floor (the 2xLONG_ORDER match floor, the window's own room,
+  the draft policy's trust at lookup_rate >= 0.90 over its measured windows) verifies the lookup's proposal instead
+  of DSpark's drafts; the skipped round's lesson is taken at the verdict, the drafter's rings still seed with what
+  verify keeps, and the round counts as the lookup's own (`lk_kept`/`lk_offered` at DONE). Verification is exact
+  for any window, so the greedy answers are byte-equal on vs off; drawn drafts (`SAGUARO_DS4_DSPARK_SAMPLE=1`)
+  keep their launch. Needs the prompt lookup on (`--suffix-draft`); default off; the four-arm card A/B (skip off/on
+  crossed with `SAGUARO_DS4_DRAFT_COST` off/on, greedy answers byte-equal, decode not slower) is not yet measured,
+  as QFN's above is.
+- **New opt-in `SAGUARO_GRID_PAD=1`: the native MMVQ and bf16 launch grids pad on RDNA4** (port of Strata #2492).
+  A grid that sits just under a whole multiple of the device's wave slots (a 4095-block decode grid on a 4096-slot
+  device, for one) pads up, and the padded workgroups exit before row indexing, so greedy answers stay
+  byte-identical; the packed Q8_0/Q6_K family is deliberately left unpadded. Upstream measured +14.6-22 % on these
+  launches on RDNA4 cards; not yet measured on our stack. Default off.
+- **Fixed: every new chat re-read the client's system prompt.** The prompt cache's root checkpoint - the point a new
+  chat of the same client mounts through instead of re-reading - was named by the first turn boundary after token 0,
+  but Qwen4's segment encoder writes the client's system prompt as its OWN turn after the header + tools turn, so
+  the root left it out (Strata #9729). The root is now the end of the run of leading same-role turns, and the
+  retention policy pins the same root the read saved; `SAGUARO_CACHE_ROOT_RUN=0` restores the first-boundary scan.
+  The card effect (the re-read saved) is not yet measured.
+- **Tools: the card batch runner (`bench/card-138/`) runs the card A/B batch end to end.** It turns production off
+  per host before the first load, re-checks before every load and restores it at the end or on any failure; a
+  failed load marks its ports FAIL-LOAD instead of ending the batch; and the keep/drop verdict reads all four
+  figures - decode, the 8K/32K reads and the resumed TTFT: a port that wins reads by >= 3 % beyond the noise band
+  with decode flat is KEEP-WIN, one that loses any figure beyond the band is the DROP candidate. Its 36-check unit
+  test runs CPU-only.
+- **Tools: `tools/qwen4/engram_check.py` checks a PLE-table GGUF against the engine loader's contract** (header-only
+  Python, no engine, no GPU): the exact-name lookup, the format set, the row-byte geometry at both widths and the
+  file's size/offset arithmetic as `PleTable::open` demands them. `--flash-next` checks the 160-wide geometry and
+  `--selftest` runs synthetic accept/refusal cases.
+- **Fixed: `--bench`'s prompt figures were the run's own saved prompts read back one token at a time.** The engine
+  keeps conversations by default and a `--bench` run saved its own fixed prompts there with the per-prompt
+  checkpoint, so the next run on the same pack read them back: a 2x P40 split printed 9 / 8 tok/s prompt lines with
+  "prompt reuse seen" where the reads themselves ran 67 tok/s (a first run on a fresh folder read 76 / 63). The
+  plain `--bench` now starts from a fresh throwaway conversations folder, as `--compare`'s have. The bench line
+  also names what drafted - the split's prompt-lookup drafts (33 % / 81 % accepted; ERNIE runs the engine's DSpark
+  off) were labelled DSpark and now say "prompt lookup" - and ERNIE's decode profiling reports real stage times
+  instead of 0.00 ms everywhere (its layer path marked no stages and the CPU lane's IQ path counted no phases, both
+  behind the existing profiling switches, off unchanged). The fix's card effect is not yet measured.
+- **Fixed: the P40 sweep's "before" card sample was taken between runs, catching the resting card at its idle
+  clocks** (sm=544 mem=405 on a P40), and the idle-clock befores fed the table's drift drops and SIGN-SPLIT rows;
+  the sample is taken after the load's warm-up request has the card up, so a run pairs with the hot state its
+  figures belong to. The sweep's default run folder also resolves with no `HOME` (a `systemd-run` unit gets neither
+  `HOME` nor `XDG_CACHE_HOME`): `XDG_CACHE_HOME`, else `$HOME/.cache`, else the passwd database's home for this
+  uid, else a named stop; `--out` unchanged. `docs/MODELS.md` records the updated MTP weights: +5-7 % decode on
+  the 2x P40 split, measured with the standalone file and no retuning.
+- **New opt-in `SAGUARO_ARENA_PREFAULT=1`: a fresh expert arena of 8 GiB or more is populated by touching its
+  pages from several threads before the serial lock (mlock / VirtualLock) walks it** (idea ported from
+  ik_llama.cpp #3096, credited in NOTICE.md; no code copied): one zero byte per page, so the region
+  stays byte-identical to a fresh mapping; the width is `SAGUARO_ARENA_PREFAULT_THREADS` (default 8, clamped 1..32).
+  Upstream measured the serial populate at ~40 GB/s whatever the thread count against ~120 GB/s for pages touched
+  from several (387 GiB: 10.7 s -> 3.4 s); not yet measured on our stack. The switch is for the arena's serial-lock
+  paths only - the default load path already populates through the parallel load readers - and a re-bound
+  shared-file arena (another engine serving from it) is never prefaulted. Default off.
+- **New `POST /v1/cache/clear` (opt-in `SAGUARO_CACHE_CLEAR_API=1`): the server's conversation cache can be
+  emptied while the engine runs** - the Monitor's conversation rows and the client sessions' records, keeping a row
+  with a turn running and answering what the engine still holds (`engine_held`) rather than claiming it (no wire
+  command from the server forces the engine's own tiers). An ops lever for the long-running serve instead of a
+  restart (the idea of Basalt #2576, no code copied, credited in NOTICE.md). Default off; not yet witnessed on a
+  real engine.
+
 ### Saguaro 1.3.9 (2026-12-14)
 
 **Fixes**

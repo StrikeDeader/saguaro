@@ -44,6 +44,7 @@
 #include "ds4_q6k.cuh"
 #include "ds4_pool.hpp"
 #include "ds4_path_policy.hpp"
+#include "ds4_prefetch_recent.hpp"   // (SAGUARO_DS4_PREFETCH_RECENT: the conversation's recent picks lead the guesses)
 #include "ds4_prefill_stats.hpp"
 #include "ds4_prompt_mem.hpp"
 #include "ds4_read_group.hpp"        // (SAGUARO_DS4_READ_GROUP: the layer-major chunk groups - the order and the byte maths)
@@ -2230,6 +2231,20 @@ struct Model::Impl {
     std::thread service;
     std::atomic<bool> quit{false};
     bool sync_decode = std::getenv("SAGUARO_DS4_SYNC") != nullptr;
+    // port-ds4-zero-copy-combine (the DS4 half of QFN's SAGUARO_ZERO_COPY_COMBINE,
+    // engines/qfn/src/core/verify.cpp:454-462): the host-routed decode's combine reads the CPU lane's weighted part
+    // straight out of the pinned h_part block instead of a cudaMemcpyAsync into d.cpu_part first, so that layer's H2D
+    // copy and the VRAM round-trip are gone - as QFN's removes its copy_rows_from_mapped launch and its parts_out
+    // VRAM round-trips.  The async path needs no switch: its CPU part already arrives in the host-mapped Resp block
+    // and exl3's moe_down / win_experts read it in place (src/kernels/cuda/exl3.cu:963-966).  The prompt path's
+    // moe_combine is all-device already (run_set streams the CPU-lane experts into VRAM), so there is nothing there
+    // to remove.  ERNIE-5.5's ernie_moe has the same shape (h_part -> d.e_cpu -> ernie_combine) and is left alone:
+    // a different model, outside this brief.  Opt-in until the card A/B: the exact class (the same values the copy
+    // moved, added in the same order), but a kernel reading its operand over PCIe is not free, and QFN measured
+    // +0.6 % on 4x T4 and +1.1 % on an RX 9070 XT (byte-identical on both) against noise on a P40.  SAGUARO_DS4_SYNC
+    // (or DS4_ASYNC_T < 16) gates the path itself
+    bool zc_combine = std::getenv("SAGUARO_DS4_ZERO_COPY_COMBINE") != nullptr &&
+                      std::atoi(std::getenv("SAGUARO_DS4_ZERO_COPY_COMBINE")) != 0;
     // a window of one through moe_gate_up / moe_down (DS4_MOE_TOKEN=0: win_experts, whose down rows run
     // before the wait for the CPU lane - the same bits, no faster)
     bool moe_token_path = std::getenv("SAGUARO_DS4_MOE_TOKEN") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_MOE_TOKEN")) != 0;
@@ -2272,8 +2287,22 @@ struct Model::Impl {
     int ahead_extra = std::getenv("SAGUARO_DS4_AHEAD_EXTRA") ? std::atoi(std::getenv("SAGUARO_DS4_AHEAD_EXTRA")) : 0;
     // (DS4_AHEAD_ORDER=0: the CPU lane computes a layer's experts in expert order, not the ones asked for early first)
     bool ahead_order = std::getenv("SAGUARO_DS4_AHEAD_ORDER") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_AHEAD_ORDER")) != 0;
+    // SAGUARO_DS4_PREFETCH_RECENT=<n> (0 / unset: off - the gate-only guesses): n the conversation's most recent
+    // picks a layer keeps for the guesses (1..64; ds4_prefetch_recent.hpp, QFN's recent-pick signal ported -
+    // qfn_prefetch.cpp's record / list_locked): the recents - then the profile's heat - lead the gate's guesses in
+    // the lookahead's prefetches (ahead_ask) and DS4_PREFETCH's ring copies (xp_ask).  A pick one token old is this
+    // conversation's expert; the gate's guesses are wrong by a whole window too (qfn_prefetch.cpp:40).  The same
+    // experts are computed either way - only fetched / staged earlier or on another lane (the placement class)
+    int pf_recent = [] {
+        const char* v = saguaro_env("DS4_PREFETCH_RECENT");
+        const int n = v != nullptr ? std::atoi(v) : 0;
+        return n <= 0 ? 0 : std::min(n, 64);
+    }();
+    RecentPicks pf_rec;   // (the service thread's: record at each request's picks, list at the next layers' guesses)
+    std::vector<int> pf_ids, pf_heatv, pf_cand;   // (the service thread's scratch: the picks, a layer's heat, its candidates)
     std::vector<uint8_t> ahead_fl;     // [layer][1024]: 1 the top-k guess, 2 any guess, a layer before; 4 two layers before;
-                                       // 8 asked for (prefetch)
+                                       // 8 asked for (prefetch); 16 DISK_SKIP_AUTO read it cold; 32 a recent-pick guess
+                                       // (SAGUARO_DS4_PREFETCH_RECENT)
     std::vector<uint8_t> ahead_rank;   // [layer][1024]: 1 + the expert's rank in the guess a layer before (0: not guessed)
     std::vector<unsigned> ahead_for;   // [layer]: the request (seq) its flags are for
     std::thread pf_th;
@@ -2755,12 +2784,16 @@ struct Model::Impl {
     std::vector<Held> held_list;
     int held_seq = -1, held_k = -1, held_per = 0;   // (the plan it belongs to: its conversation, next chunk, chunk)
     int64_t held_at = -1;
-    // ---- DS4_READER=1: a prompt's device run (run_dev_chunks on every card) beside decode, the rest of the read
-    // exclusive (the serve loop's gate) - logs/maya/PLAN-ds4-reader.md
+    // ---- DS4_READER: a prompt's device run (run_dev_chunks on every card) beside decode, the rest of the read
+    // exclusive (the serve loop's gate) - logs/maya/PLAN-ds4-reader.md.  On by default since 1.3.10 (the live
+    // box's background reader, docs/DIVERGENCE.md's DS4 #2: exact with no concurrency - reads are not bit-
+    // repeatable even alone, the KV hash - and the other chat during a 61K read 0.15 -> 9.9-10.5 tok/s); the
+    // load gates it (rd_setup: --parallel 2 or more, a chunked prompt path, no tensor-parallel layer, and the
+    // streams and buffers must make) and says the reason when it turns off.  SAGUARO_DS4_READER=0 off.
     static bool reader_env() {
         static const bool on = [] {
             const char* v = saguaro_env("DS4_READER");
-            return v != nullptr && std::atoi(v) != 0;
+            return v == nullptr || std::atoi(v) != 0;
         }();
         return on;
     }
@@ -5609,8 +5642,11 @@ struct Model::Impl {
         // the host side of the CPU lane and the Engram rows
         const int cols = (pk.eg_ngram - 1) * pk.eg_heads;
         const size_t hpk = (size_t) (g.ernie ? kErniePicks : kPicks);   // (ERNIE-5.5's picks: its own stride)
+        // (SAGUARO_DS4_ZERO_COPY_COMBINE: h_part host-mapped, the combine reading it where it lies - the host and
+        //  every device see the same address, as ns_alloc's mapped registration and cudaHostAlloc's both promise)
         if (!halloc(h_x, (size_t) kWin * g.dim, err) || !halloc(h_w, (size_t) kWin * hpk, err) ||
-            !halloc(h_part, (size_t) kWin * g.dim, err) || !halloc(h_idx, (size_t) kWin * hpk, err) ||
+            !(zc_combine ? hmap(h_part, (size_t) kWin * g.dim, err) : halloc(h_part, (size_t) kWin * g.dim, err)) ||
+            !halloc(h_idx, (size_t) kWin * hpk, err) ||
             !halloc(h_emb, (size_t) std::max(kWin, chunk) * g.dim, err) ||
             !halloc(h_eg, (size_t) std::max(1, pk.eg_layers) * eg_cap * cols * (pk.eg_hd + pk.eg_hd / 32) + 64, err))
             return false;
@@ -5842,6 +5878,14 @@ struct Model::Impl {
         // the experts: VRAM slots in what each device has left (after the PCIe lane's staging slots), the rest on the host
         if (!lane_alloc(err)) return false;
         if (!xp_alloc(err)) return false;   // (DS4_PREFETCH's rings: off, nothing)
+        if (pf_recent > 0 && ahead_mode <= 0 && xp_dist <= 0) {   // (no guesses to lead: the signal has nothing to order)
+            std::fprintf(stderr, "saguaro ds4: DS4_PREFETCH_RECENT off: neither DS4_AHEAD nor DS4_PREFETCH is on\n");
+            pf_recent = 0;
+        } else if (pf_recent > 0)
+            std::fprintf(stderr, "saguaro ds4: DS4_PREFETCH_RECENT=%d: the conversation's %d recent picks a layer (newest first) "
+                                 "lead the lookahead's prefetches and the ring's copies - then the profile's heat, then the "
+                                 "gate's guesses; the same experts are computed, only fetched / staged earlier or on another lane\n",
+                         pf_recent, pf_recent);
         if (!ep_reserve(err)) return false;   // (DS4_EP: the partners' pools out of the expert room)
         if (!place_experts(err)) return false;
         if (ep_on && !ep_select(err)) return false;
@@ -6037,6 +6081,11 @@ struct Model::Impl {
             ahead_fl.assign(L.size() * 1024, 0);
             ahead_rank.assign(L.size() * 1024, 0);
             ahead_for.assign(L.size(), 0);
+            if (pf_recent > 0) {   // (SAGUARO_DS4_PREFETCH_RECENT: the recents ring, one per layer of L)
+                std::vector<int> pf_nexp(L.size());
+                for (size_t i = 0; i < L.size(); ++i) pf_nexp[i] = L[i].n_exp;
+                pf_rec.init(pf_nexp, pf_recent);
+            }
             if (hc_fuse && !hc_fuse_win && !hc_fuse_check(err)) return false;   // (no request yet)
             if (hc_fuse_win && !(hc_fuse_check(err, 1, true) && hc_fuse_check(err, kWin, true)))   // (=2: a window too)
                 return false;
@@ -11763,6 +11812,78 @@ struct Model::Impl {
         if (head >= 0) return (size_t) head == di ? el_take_group((size_t) head, n, why) : 0;
         return el_take_solo(di, n, why);
     }
+    // paul-kv-giveway-164k-2 (RCA item E): the pool is short and the load-sized take band [floor, top) is spent -
+    // the expert cache BEYOND the band gives too.  The band's floor steps down (toward the tail's start: every
+    // expert slot can go), what is already given is re-indexed with it (its pinned pages and check sums move), and
+    // el_take's take runs again - the taken experts compute from the RAM tier or the file, slower, never refused
+    // (the RULE: a conversation's K/V wins over the cache; the same working minimum QFN's admission and GLM's
+    // pool_give give to).  The shape checks el_take_refusal runs at load stand (DS4_RECENT, DS4_COPY_SWAP, the
+    // layer shapes, a read in flight, DS4_ELASTIC_TAKE=0's opt-out) - but the room el_rmax sized at load does not:
+    // the room asked for now is what the pool lacks.  Returns the granules the band can still give (0: it could
+    // not step - no room below top, or the shape refuses).
+    size_t el_deep_take(size_t di, size_t bytes) {
+        if (el == nullptr || di >= elt.size() || bytes == 0 || !el_take_env()) return 0;
+        if (rd_live.load(std::memory_order_acquire)) return 0;   // (DS4_READER: never under a read's device run)
+        if (recent_n > 0 || copy_swap) return 0;   // (the load's shape checks, re-asked: they do not change at runtime)
+        ElTake& t = elt[di];
+        if (t.top == 0) return 0;   // (no room below the prompt path's)
+        const size_t G = el->gran;
+        // one card's band steps down by X (a granule multiple, at most the room it has): the given granules keep
+        // their pages - the indices move with the floor
+        auto step = [&](size_t d, size_t X) {
+            ElTake& q = elt[d];
+            X = std::min(X, q.floor);
+            if (q.top == 0 || X == 0) return;
+            const size_t shift = X / G;
+            if (!q.spg.empty() || !q.sum.empty()) {
+                std::vector<uint8_t*> old_spg;
+                old_spg.swap(q.spg);
+                q.spg.assign(old_spg.size() + shift, nullptr);
+                for (size_t i = 0; i < old_spg.size(); ++i) q.spg[i + shift] = old_spg[i];
+                if (!q.sum.empty()) {
+                    std::vector<uint64_t> old_sum;
+                    old_sum.swap(q.sum);
+                    q.sum.assign(old_sum.size() + shift, 0);
+                    for (size_t i = 0; i < old_sum.size(); ++i) q.sum[i + shift] = old_sum[i];
+                }
+            }
+            q.floor -= X;
+            q.on = true;
+        };
+        // (bl20's rule: a tensor-parallel group's member never gives alone - its granules' experts the head never
+        //  marked would leave the tabs pointing at bytes that are no longer mapped.  A group gives as one from its
+        //  head, and the head's own check (el_group_take_refusal) includes the room el_rmax sized at load, which
+        //  this path steps past: a member of a multi-member group steps only where every member's take room was
+        //  asked at load - and then every member's band steps by the SAME room (the group's tails lay out
+        //  identically, el_group_even), so the group's give - the least any member can - reaches what was asked.)
+        for (const Group& grp : groups) {
+            bool in = false;
+            for (int m : grp.mem)
+                if (m == (int) di) in = true;
+            if (!in) continue;
+            if (grp.mem.size() < 2) break;   // (a one-member group: di acts alone, as always)
+            if (!el_group_take_refusal(di, false).empty()) return 0;
+            for (int m : grp.mem)
+                if (el_rmax.size() <= (size_t) m || el_rmax[(size_t) m] == 0) return 0;
+            const size_t X = std::min(bytes, t.floor) / G * G, floor0 = t.floor;
+            for (int m : grp.mem)
+                if ((size_t) m < elt.size()) step((size_t) m, X);
+            if (t.floor == floor0) return 0;   // (nothing stepped: no room below)
+            std::fprintf(stderr, "saguaro ds4: elastic: CUDA%d: the pool is short - the take band steps down %.0f MB "
+                                 "(the expert cache beyond the load's take room gives too: its experts compute from "
+                                 "the RAM tier or the file); band now %.0f..%.0f MB\n",
+                         devs[di].id, (double) (floor0 - t.floor) / 1e6, (double) t.floor / 1e6, (double) t.top / 1e6);
+            return (t.top - t.floor) / G;
+        }
+        const size_t X = std::min(bytes, t.floor) / G * G;
+        if (X == 0) return t.lo > t.floor ? (t.lo - t.floor) / G : 0;
+        step(di, X);
+        std::fprintf(stderr, "saguaro ds4: elastic: CUDA%d: the pool is short - the take band steps down %.0f MB "
+                             "(the expert cache beyond the load's take room gives too: its experts compute from the "
+                             "RAM tier or the file); band now %.0f..%.0f MB\n",
+                     devs[di].id, (double) X / 1e6, (double) t.floor / 1e6, (double) t.top / 1e6);
+        return (t.top - t.floor) / G;
+    }
     // card di takes back up to n granules from the pool's free ones, their experts in VRAM again (the cards quiet)
     size_t el_give_back_solo(size_t di, size_t n, const char* why, const std::vector<size_t>* also_bad = nullptr) {
         if (di >= elt.size() || !elt[di].on || n == 0 || elt[di].lo >= elt[di].top) return 0;
@@ -12110,12 +12231,28 @@ struct Model::Impl {
         size_t added = 0;
         int cur = 0;
         cudaGetDevice(&cur);
-        const bool ok = el->grow(s, tokens, added);
+        bool ok = el->grow(s, tokens, added);
+        // paul-kv-giveway-164k-2 (RCA item E): the pool is short - the expert cache beyond the load-sized take
+        // room gives too (el_deep_take: the band's floor steps down, what is given is re-indexed with it) and the
+        // take runs again: a conversation's K/V wins over the cache (RULE), its taken experts compute from the
+        // RAM tier or the file, slower, never refused.  (A take needs quiet cards and no read in flight; a take
+        // that cannot run now leaves the shortfall to the caller's next round - el_room's loop.)
+        bool deep = false;
+        if (!ok) {
+            for (size_t di = 0; di < devs.size(); ++di) {
+                const size_t lack = el->lack(s, (int) di, tokens), have = el->idle[di].size();
+                if (lack <= have) continue;
+                if (el_deep_take(di, (lack - have) * el->gran) > 0) deep = true;
+                el_take(di, std::max(lack - have, (size_t) 1), "a conversation grows");
+            }
+            if (deep) ok = el->grow(s, tokens, added);
+        }
         cudaSetDevice(cur);
         if (!ok) {
             cudaGetLastError();
             err = "DS4_ELASTIC_CONV: conversation " + std::to_string(s) + " to " + std::to_string(tokens) +
-                  " positions: the pool has " + std::to_string(el->idle_bytes() >> 20) + " MiB free, too little";
+                  " positions: the pool has " + std::to_string(el->idle_bytes() >> 20) + " MiB free, too little" +
+                  (deep ? " (the expert cache beyond the load's take room gave all it can)" : "");
             return false;
         }
         std::fprintf(stderr, "saguaro ds4: elastic conversation %d takes %.0f MB: %lld positions backed (%.0f MB) (%.1f ms); %s\n",
@@ -13691,6 +13828,17 @@ struct Model::Impl {
     }
 
     void cpu_experts_iq(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx, const int* ord) {
+        // (DS4_CPU_STATS: the phases as the EXL3 lane's dispatcher times them - the timing takes the flow off, as
+        //  the dispatcher's does, so the steps' batches are the phases' walls.  ERNIE's IQ experts ran the flow with
+        //  no counters here, so the CPU lane's line printed zeros for every phase (issue #9))
+        static const bool stats = std::getenv("SAGUARO_DS4_CPU_STATS") != nullptr;
+        double tph = stats ? now_ms() : 0.0;
+        auto phase = [&](int i) {
+            if (!stats) return;
+            const double t = now_ms();
+            cpu_ph_ms[i] += t - tph;
+            tph = t;
+        };
         const int E = g.edim(), FF = g.ff, FFh = FF / NH, Eh = E / NH, ne = (int) ents.size();
         const int RB = lane_rows(ne * FFh, 8), RD = lane_rows(ne * Eh, 8);   // rows a job: gate / up, down
         const int GB = (FFh + RB - 1) / RB, DB = (Eh + RD - 1) / RD;
@@ -13743,8 +13891,9 @@ struct Model::Impl {
                     gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act(en, i));
                 }
         }
+        // DS4_CPU_STATS times the phases, so it takes the steps as steps too (as the EXL3 lane's dispatcher does)
         static const bool flow =
-            std::getenv("SAGUARO_DS4_CPU_FLOW") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_CPU_FLOW")) != 0;
+            !stats && (std::getenv("SAGUARO_DS4_CPU_FLOW") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_CPU_FLOW")) != 0);
         static const bool flow_check = flow && std::getenv("SAGUARO_DS4_CPU_FLOW_CHECK") != nullptr;
         const int J0 = ne * GB, J2 = ne * DB;
         // step 0: entry (ord ? ord[j / GB] : j / GB)'s gate / up band j % GB over node X's rows (part X's rows of
@@ -13784,9 +13933,13 @@ struct Model::Impl {
             std::function<void(int)> f[4];
             for (int X = 0; X < NH; ++X) f[X] = [&, X](int j) { step0(X, j); };
             run_nodes(J0, f);
+            phase(0);   // (gate / up)
             for (int j = 0; j < ne; ++j) step1(j);
+            phase(1);   // (the h quantized for the down - the line's "bands" is this step for an IQ expert, whose
+                        //  gate / up writes h whole; phase 3, the EXL3 lane's down bands, an IQ expert has none)
             for (int X = 0; X < NH; ++X) f[X] = [&, X](int j) { step2(X, j); };
             run_nodes(J2, f);
+            phase(2);   // (down)
         };
         if (!flow || ne > kSlots) {
             run_steps();
@@ -15291,6 +15444,33 @@ struct Model::Impl {
             if (file_read(n, e)) return &n;
         return nullptr;
     }
+    // (SAGUARO_DS4_PREFETCH_RECENT) a layer's heat candidates: the profile's hottest of it (the top pf_recent by
+    // routed count, the lower expert first among equals) - the fallback behind the recents in the guess order
+    // (qfn_prefetch.cpp's heat step; prof stands in for the profile file)
+    void pf_heat(int j, std::vector<int>& out) {
+        out.clear();
+        if (pf_recent <= 0 || j < 0 || j >= (int) L.size()) return;
+        const Layer& n = L[(size_t) j];
+        const int ne = std::min(n.n_exp, g.n_exp);
+        const uint32_t* pr = prof.data() + (size_t) j * g.n_exp;
+        for (int e = 0; e < ne; ++e) {
+            const uint32_t c = pr[e];
+            if (c == 0) continue;
+            size_t k = 0;
+            while (k < out.size()) {   // (the kept, hottest first: e takes the first place below it)
+                const int o = out[k];
+                if (pr[o] > c || (pr[o] == c && o < e)) {
+                    ++k;
+                    continue;
+                }
+                break;
+            }
+            if ((int) k < (int) out.size() || (int) out.size() < pf_recent) {
+                if ((int) k < (int) out.size()) out.insert(out.begin() + (ptrdiff_t) k, e);
+                if ((int) out.size() > pf_recent) out.pop_back();
+            }
+        }
+    }
     // lookahead on the CPU lane: request r (layer li, seq) carries the device's guesses for the next layers - the
     // guessed experts read from the files asked for now (each once a window), the guesses kept for the hit counts
     std::vector<std::pair<const void*, size_t>> pf_want;
@@ -15306,6 +15486,30 @@ struct Model::Impl {
                 std::memset(fl, 0, 1024);
                 std::memset(rk, 0, 1024);
                 ahead_for[(size_t) j] = seq + (unsigned) a;
+            }
+            // (SAGUARO_DS4_PREFETCH_RECENT: the conversation's recent picks of this layer - then the profile's
+            //  heat - lead the gate's guesses: a pick one token old is this conversation's expert.  The same
+            //  filters as the gate's below; the recents get no rank and no gate hit bit, so the gate's counts
+            //  stay the gate's - their own recall rides ahead_fl's bit 32)
+            if (pf_recent > 0 && a <= ahead_mode) {
+                pf_heat(j, pf_heatv);
+                prefetch_candidates(pf_rec, (size_t) j, pf_heatv, pf_cand);
+                for (int e : pf_cand) {
+                    if (e < 0 || e >= n.n_exp || e >= (int) n.slot.size()) continue;
+                    if ((fl[e] & 8) || !file_read(n, e)) continue;   // (asked for already this request; not from the files)
+                    const bool sto = store && store->covers(j);
+                    if (sto && !store_ahead) continue;   // (the RAM store's experts: DS4_STORE_AHEAD's rule, as the gate's)
+                    fl[e] |= 8 | 32;
+                    if (disk_skip_auto && j < g.nl && sk_auto.on.load(std::memory_order_relaxed) && !in_ram(n, e))
+                        fl[e] |= 16;
+                    ++st.pf_recent;
+                    if (sto) {
+                        store->guess(j, e);   // (the store's guess queue takes them in this order)
+                        continue;
+                    }
+                    for (int q = 0; q < 3; ++q) pf_want.push_back({mx_mat(n, e, q), mx_part_bytes(n, q)});
+                    ip_note_expert(n, e);   // (the Windows trimmer: prefetched pages enter this process's working set)
+                }
             }
             for (int t = 0; t < T; ++t)
                 for (int i = 0; i < m; ++i) {
@@ -15430,11 +15634,27 @@ struct Model::Impl {
             std::lock_guard<std::mutex> lk(xp_mu);
             for (int a = 1; a <= xp_dist && n < xp_max; ++a) {
                 const int m = std::min(std::min(r.na[a - 1], a == 1 ? kAhead1 : kPicks), xp_rank), j = li + a;
-                if (m <= 0 || j >= (int) L.size()) continue;
+                if (j >= (int) L.size()) continue;
                 const Layer& nx = L[(size_t) j];
                 if (!xp_layer_ok(nx) || nx.dev != L[(size_t) li].dev || xp_dev[(size_t) nx.dev].n == 0 || nx.ram.empty() ||
                     nx.vram_tab == nullptr)
                     continue;
+                // (SAGUARO_DS4_PREFETCH_RECENT: the conversation's recent picks of this layer - then the profile's
+                //  heat - lead the gate's guesses in the queue, the same filters; the recents get no rank bit)
+                if (pf_recent > 0) {
+                    pf_heat(j, pf_heatv);
+                    prefetch_candidates(pf_rec, (size_t) j, pf_heatv, pf_cand);
+                    for (int e : pf_cand) {
+                        if (n >= xp_max) break;
+                        if (e < 0 || e >= nx.n_exp || !ep_swappable(ep_owned(nx, e)) || nx.slot[(size_t) e] >= 0 ||
+                            nx.ram[(size_t) e] < 0 || e == nx.sw_in || xp_held(j, e))
+                            continue;
+                        xp_q.push_back({j, e, a, seq});
+                        ++n;
+                        ++st.pf_recent;
+                    }
+                }
+                if (m <= 0) continue;
                 for (int i = 0; i < m && n < xp_max; ++i)
                     for (int t = 0; t < T && n < xp_max; ++t) {
                         const int e = r.ahead[t][(a - 1) * kAhead1 + i];
@@ -18946,6 +19166,7 @@ struct Model::Impl {
                             st.ahead_hit_k += fl[e] & 1;
                             st.ahead_hit += (fl[e] & 6) != 0;
                             st.ahead_hit2 += (fl[e] >> 2) & 1;
+                            st.pf_recent_hit += (fl[e] >> 5) & 1;   // (SAGUARO_DS4_PREFETCH_RECENT: the recent-pick guess's own recall)
                         }
                         const bool light = dsk && r.w[t][i] < disk_skip_w * wsum;
                         if (aon && !light) ++heavy;
@@ -19037,6 +19258,17 @@ struct Model::Impl {
                         ++st.ahead_rank_n[rk[e] - 1];
                         st.ahead_rank_hit[rk[e] - 1] += hit;
                     }
+                }
+                if (pf_recent > 0) {   // (SAGUARO_DS4_PREFETCH_RECENT: this request's picks - the conversation's
+                                       //  latest at this layer, stamped with the request's seq - before the guesses
+                                       //  for the next layers, as qfn_prefetch's record goes before its ask)
+                    pf_ids.clear();
+                    for (int t = 0; t < T; ++t)
+                        for (int i = 0; i < l.k_exp; ++i) {
+                            const int e = r.ids[t][i];
+                            if (e >= 0 && e < l.n_exp) pf_ids.push_back(e);
+                        }
+                    pf_rec.record((size_t) li, pf_ids.data(), (int) pf_ids.size(), next);
                 }
                 if (ahead_mode > 0 && !ahead_for.empty()) ahead_ask(li, r, next, T);
                 if (xp_dist > 0) xp_ask(li, r, next, T);
@@ -27597,6 +27829,10 @@ struct Model::Impl {
         const int D = g.dim, FI = g.inter;
         if (!mv(d, {job(l.dw1, d.x, d.e_dg, T, D, FI), job(l.dw3, d.x, d.e_du, T, D, FI)}, err)) return false;
         situ_mul(d.e_dg, d.e_du, (size_t) T * FI, g.situ_b, g.situ_l, d.e_dh, d.st);
+        // (DS4_PROF: the gate / up and the SiTU in 3's; no routing, no shared expert and no CPU lane - 2 and 4 stay
+        //  empty, the down and the post fall in 5's (issue #9: ERNIE's decode path called prof_mark nowhere))
+        prof_mark(d, 3);
+        prof_mark(d, 4);
         return mv(d, {job(l.dw2, d.e_dh, d.moe_out, T, FI, D)}, err);
     }
     // the latent MoE, host-routed: the routers and fc1 on the device, the picks to the host, the shared expert while the
@@ -27620,6 +27856,8 @@ struct Model::Impl {
         const double tw = now_ms();
         CK(cudaEventSynchronize(d.ev));
         st.gpu_wait_ms += now_ms() - tw;
+        // (DS4_PROF: the routing and the shared expert, the picks' wait for the host included - 2's)
+        prof_mark(d, 2);
         ErnieCombine cm;
         ErnieGather ga;
         uint32_t* pr = prof.data() + (size_t) l.il * g.n_exp;
@@ -27728,6 +27966,8 @@ struct Model::Impl {
                                 vn[i], FF, E));
             if (!mv_n(d, j.data(), (int) j.size(), err)) return false;
         }
+        // (DS4_PROF: the VRAM experts' gate / up, SiTU and down, the picks' grouping on the host before them - 3's)
+        prof_mark(d, 3);
         if (!ents.empty() || rx_go) {
             const double tc = now_ms();
             std::fill(h_part, h_part + (size_t) T * E, 0.0f);
@@ -27780,6 +28020,8 @@ struct Model::Impl {
             }
             CK(cudaMemcpyAsync(d.e_cpu, h_part, (size_t) T * E * 4, cudaMemcpyHostToDevice, s));
         }
+        // (DS4_PROF: the CPU lane's and the helper's calls - ERNIE's decode waits for them here, 4's)
+        prof_mark(d, 4);
         ernie_combine(d.e_ed, cm, ents.empty() && !rx_go ? nullptr : d.e_cpu, T, E, d.e_latsum, s);
         Finish fl;
         fl.w = l.lat_norm;
@@ -27804,6 +28046,10 @@ struct Model::Impl {
             err = "ERNIE-5.5: a tensor-parallel layer, a multi step or a draft block is not covered yet";
             return false;
         }
+        // (DS4_PROF's stages where the DeepSeek layer's sit - 0 between layers, 1 after the attention, 5 after the
+        //  down and the post; 2-4 inside ernie_moe / ernie_dense.  This path called prof_mark nowhere, so ERNIE's
+        //  decode printed zeros for every stage (issue #9))
+        prof_mark(d, 0);
         // the attention: this block's pre / post / comb from the streams (the RMS's epsilon outside the root: -eps)
         hc_mix(d.h, l.hca_fn, H * D, (2 + H) * H, T, -g.eps, d.mix, s);
         hc_split(d.mix, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps, T, d.a_pre, d.a_post, d.a_comb, s);
@@ -27812,6 +28058,7 @@ struct Model::Impl {
         hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
         if (dump_l != nullptr) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
+        prof_mark(d, 1);
         // the FFN
         hc_mix(d.h, l.hcf_fn, H * D, (2 + H) * H, T, -g.eps, d.mix, s);
         hc_split(d.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, d.f_pre, d.f_post, d.f_comb, s);
@@ -27819,6 +28066,7 @@ struct Model::Impl {
         if (!(l.n_exp == 0 ? ernie_dense(l, d, T, err) : ernie_moe(l, d, T, err))) return false;
         hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
+        prof_mark(d, 5);
         return true;
     }
 
@@ -28324,9 +28572,15 @@ struct Model::Impl {
                 for (int e = 0; e < D; ++e) o[e] += wv * y[e];
             }
             st.cpu_ms += now_ms() - tc;
-            CK(cudaMemcpyAsync(d.cpu_part, h_part, (size_t) T * D * 4, cudaMemcpyHostToDevice, s));
+            // (SAGUARO_DS4_ZERO_COPY_COMBINE: no copy into d.cpu_part - the combine below reads h_part where the CPU
+            //  lane wrote it.  The fence is the publish's: the block's stores ordered before the launch that reads
+            //  them, as the service thread's release fence before its seq is.  What ordered h_part's rewrite against
+            //  this layer's reads was the copy sitting in the stream; with it gone, the next layer's route D2H copies
+            //  and their cudaEventSynchronize(d.ev) still follow this combine in s, so the rewrite stays after it)
+            if (zc_combine) std::atomic_thread_fence(std::memory_order_seq_cst);
+            else CK(cudaMemcpyAsync(d.cpu_part, h_part, (size_t) T * D * 4, cudaMemcpyHostToDevice, s));
         }
-        combine(d.ed, ents.empty() ? nullptr : d.cpu_part, d.sh_out, cm, T, D, d.moe_out, s);
+        combine(d.ed, ents.empty() ? nullptr : (zc_combine ? h_part : d.cpu_part), d.sh_out, cm, T, D, d.moe_out, s);
         if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
         ablate(d, d.moe_out, T, s);
         hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
@@ -29405,6 +29659,9 @@ bool Model::verify(int y, const std::vector<int>& d, float t, float tp, int tk, 
 }
 int Model::verify_max() const { return kWin; }
 bool Model::drafts_sampled() const { return p_->drafts_q; }
+bool Model::drafts_sampled_at(float temperature) const {   // (draft()'s own reading of its arguments, before any ran)
+    return temperature > 0.0f && p_->sample_drafts && p_->pen_n <= 0;
+}
 int64_t Model::pos() const { return p_->pos; }
 int64_t Model::max_context() const { return p_->o.max_context; }
 int Model::vocab() const { return p_->g.vocab; }

@@ -1079,16 +1079,29 @@ bool session_log_peek(const std::string& path, const SessionFileIdentity& id, Se
     };
     auto fail = [&] { error = "session log: the token ids could not be read"; return false; };
     if (!read_ids(0)) return fail();
-    size_t deepest = SIZE_MAX, deepest_a = 0;
-    for (size_t j = 0, a = 6; j < sk.images[0].cks.size(); ++j, a += 6)   // (ids + five state arrays each)
-        if (deepest == SIZE_MAX || sk.arrays[a].size > sk.arrays[deepest_a].size) { deepest = j; deepest_a = a; }
+    // and the next deepest's (the floor, SessionPeek::floor)
+    size_t deepest = SIZE_MAX, deepest_a = 0, floor = SIZE_MAX, floor_a = 0;
+    for (size_t j = 0, a = 6; j < sk.images[0].cks.size(); ++j, a += 6) {   // (ids + five state arrays each)
+        if (deepest == SIZE_MAX || sk.arrays[a].size > sk.arrays[deepest_a].size) {
+            floor = deepest; floor_a = deepest_a;
+            deepest = j; deepest_a = a;
+        } else if (sk.arrays[a].size < sk.arrays[deepest_a].size &&
+                   (floor == SIZE_MAX || sk.arrays[a].size > sk.arrays[floor_a].size)) {
+            floor = j; floor_a = a;
+        }
+    }
     if (deepest != SIZE_MAX && !read_ids(deepest_a)) return fail();
+    if (floor != SIZE_MAX && !read_ids(floor_a)) return fail();
     out = {};
     out.live.ids = std::move(sk.images[0].live.c.ids);
     out.live.imgs = std::move(sk.images[0].live.c.imgs);
     if (deepest != SIZE_MAX) {
         out.deepest.ids = std::move(sk.images[0].cks[deepest].c.ids);
         out.deepest.imgs = std::move(sk.images[0].cks[deepest].c.imgs);
+    }
+    if (floor != SIZE_MAX) {
+        out.floor.ids = std::move(sk.images[0].cks[floor].c.ids);
+        out.floor.imgs = std::move(sk.images[0].cks[floor].c.imgs);
     }
     out.cvec = sk.images[0].s.cvec;
     out.bytes = o.size;

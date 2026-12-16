@@ -82,6 +82,22 @@ QTYPES = {"Q8_0": (8, 32, 34), "Q2_K": (10, 256, 84), "Q3_K": (11, 256, 110), "Q
 DENSE_KEEP = ("markov_head", "confidence_head", "norm", "hc_", "ffn.gate.", "attn_sink")
 E2M1 = np.array([0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12], dtype=np.float32)
 
+# A drafter tensor's place in dspark.bin: the block's plain tensors (sorted), then each role's routed experts (w1,
+# w3, w2) back to back in expert order - the engine reads expert e of a role at the first one's offset + e x its size,
+# as the GGUF stacks them.  drafter_pack.py's main and drafter_pack_gguf.py's converter both order with this.
+EXPERT_RE = re.compile(r"(mtp\.\d+\.ffn\.experts\.)(\d+)\.(w[123])\.weight$")
+
+
+def order(head):
+    """(name, packed) pairs for `head`'s tensor names in dspark.bin's order; packed: the next expert of the role
+    follows at once (no alignment padding between them)."""
+    plain = sorted(t for t in head if t.startswith("mtp.") and not t.endswith(".scale") and not EXPERT_RE.match(t))
+    ex = [EXPERT_RE.match(t) for t in head if EXPERT_RE.match(t)]
+    roles = sorted({(m.group(1), m.group(3)) for m in ex}, key=lambda pr: (pr[0], "w1w3w2".index(pr[1])))
+    n = {pr: 1 + max(int(m.group(2)) for m in ex if (m.group(1), m.group(3)) == pr) for pr in roles}
+    return [(t, False) for t in plain] + [("%s%d.%s.weight" % (p, i, r), i < n[(p, r)] - 1)
+                                          for p, r in roles for i in range(n[(p, r)])]
+
 
 def dspark_config(d: pathlib.Path) -> dict:
     """The drafter's geometry (config.json's dspark_* keys: block size, noise token, Markov rank, experts) when the
@@ -191,18 +207,6 @@ def main() -> int:
     if a.requant:
         return requant(d, a.requant, a.experts, a.dense, a.lib, a.jobs, a.out)
     entries, off = [], 0
-    exp = re.compile(r"(mtp\.\d+\.ffn\.experts\.)(\d+)\.(w[123])\.weight$")
-
-    def order(head):
-        """The block's tensors, then each role's experts (w1, w3, w2) back to back in expert order - the engine reads
-        expert e of a role at the first one's offset + e x its size, as the GGUF stacks them."""
-        plain = sorted(t for t in head if t.startswith("mtp.") and not t.endswith(".scale") and not exp.match(t))
-        ex = [exp.match(t) for t in head if exp.match(t)]
-        roles = sorted({(m.group(1), m.group(3)) for m in ex}, key=lambda pr: (pr[0], "w1w3w2".index(pr[1])))
-        n = {pr: 1 + max(int(m.group(2)) for m in ex if (m.group(1), m.group(3)) == pr) for pr in roles}
-        return [(t, False) for t in plain] + [("%s%d.%s.weight" % (p, i, r), i < n[(p, r)] - 1)
-                                              for p, r in roles for i in range(n[(p, r)])]
-
     with (d / "dspark.bin.part").open("wb") as f:
         for name in SHARDS:
             raw, head, base = shard(d / name)

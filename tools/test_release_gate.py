@@ -33,11 +33,12 @@ import release_gate as RG  # noqa: E402
 BETA = "/opt/llm/saguaro-beta"
 GGUF = "/opt/llm/models/qwen4/shard1.gguf"
 WIN_BETA = r"C:\llm\saguaro-beta"
-STEP_NAMES = ("update", "build-log", "report", "served-smoke", "monitor", "page", "restart-saves", "long-answer")
+STEP_NAMES = ("update", "build-log", "report", "served-smoke", "monitor", "page", "restart-saves", "long-answer",
+              "long-ctx")
 # the win host's steps, in order: the cardless-VM steps the plan names (update, check, setup, build-log, probe,
 # update-running), then the model steps, which SKIP while nvidia-smi does not answer
 WIN_STEP_NAMES = ("update", "check", "setup", "build-log", "probe", "update-running",
-                  "served-smoke", "monitor", "page", "restart-saves", "long-answer")
+                  "served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx")
 # the production install as a path component (the beta install's name contains it as a substring, so the
 # lookahead keeps /opt/llm/saguaro-beta out of the match)
 PROD_RE = re.compile(re.escape(RG.PRODUCTION) + r"(?![\w-])")
@@ -47,7 +48,7 @@ def knobs(**kw) -> argparse.Namespace:
     d = dict(beta=BETA, gguf=GGUF, exe=None, port=8091, gpu="0", mtp="3", split_gpus=0, engine_args="",
              ctx=16384, config=None, load=False, steady_s=120, saves_items="disk", start_timeout=600,
              metrics_url=None, prod_key="", cuda_arch="86", long_tokens=6000,
-             soak=False, no_soak=False, soak_min=20)
+             soak=False, no_soak=False, soak_min=20, longctx_tokens=200000, longctx_timeout=3600)
     d.update(kw)
     return argparse.Namespace(**d)
 
@@ -324,6 +325,36 @@ class LongAnswerStep(unittest.TestCase):
     def test_the_port_knob_reaches_it(self):
         self.assertIn("--port 8123", steps(port=8123)["long-answer"])
 
+class LongCtxStep(unittest.TestCase):
+    """The long-ctx step (PLAN-gate-longctx, the 12-15 RCA's item D): tools/qwen4/long_ctx_check.py on the
+    install's own config - the configured context proved (one conversation to 200K, one to the configured
+    --max-context, a restart with each restored from --session-dir, two >=128K at once) - the tool's server on
+    the gate's own port, prod-clear around it like every model step."""
+
+    def test_the_long_ctx_check_on_the_install_config(self):
+        s = steps()["long-ctx"]
+        self.assertIn("tools/qwen4/long_ctx_check.py", s)
+        self.assertIn('--config "$CFG"', s)
+        self.assertIn('--root "$BETA"', s)
+        self.assertIn("--port 8091", s)
+        self.assertIn("--long-tokens 200000", s)                             # (the plan: 200K)
+        self.assertIn("--long-tokens 262144", steps(longctx_tokens=262144)["long-ctx"])
+        self.assertIn("--timeout 3600", s)
+        self.assertIn("--timeout 600", steps(longctx_timeout=600)["long-ctx"])
+
+    def test_the_step_follows_long_answer_and_is_a_model_step(self):
+        names = [name for name, _ in RG.steps_for("mangonel", "v1.3.0-rc8", knobs())]
+        self.assertIn("long-ctx", names)
+        self.assertGreater(names.index("long-ctx"), names.index("long-answer"))
+        self.assertIn("long-ctx", RG.MODEL_STEPS)                            # (prod-clear around it, the holds, the win card gate)
+
+    def test_the_win_step_skips_without_a_card_and_runs_the_tool(self):
+        s = win_steps()["long-ctx"]
+        self.assertIn("SKIP long-ctx:", s)
+        self.assertIn('tools\\qwen4\\long_ctx_check.py --config "$CFG" --root "$BETA" --port 8091 '
+                      '--long-tokens 200000 --timeout 3600', s)
+        self.assertLess(s.index("SKIP long-ctx:"), s.index("saguaro-*.json"))   # (the SKIP precedes the work)
+
 class LoadStep(unittest.TestCase):
     def test_the_parity_load_command(self):
         s = steps(load=True)["load"]
@@ -345,7 +376,8 @@ class ProdClear(unittest.TestCase):
         for host in ("mangonel", "mortar", "paul"):
             for name, script in RG.steps_for(host, "v1.3.0-rc8", knobs()):
                 self.assertEqual("CLAIM release-gate" in script,
-                                 name in ("served-smoke", "monitor", "page", "restart-saves", "long-answer", "soak"),
+                                 name in ("served-smoke", "monitor", "page", "restart-saves", "long-answer",
+                                          "long-ctx", "soak"),
                                  (host, name))
             d = dict(RG.steps_for(host, "v1.3.0-rc8", knobs(load=True)))
             self.assertIn("CLAIM release-gate", d["load"])
@@ -440,7 +472,7 @@ class InflightWait(unittest.TestCase):
             self.assertIn('live.get("queued")', s, host)                   #  plan reads, not the log's silence)
             self.assertLess(s.index("gate_metrics_idle() {"), s.index(stop), host)
         d = dict(RG.steps_for("mangonel", "v1.3.0-rc8", knobs()))
-        for name in ("served-smoke", "monitor", "page", "restart-saves", "long-answer", "soak"):   # (every model step, not only the smoke)
+        for name in ("served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx", "soak"):   # (every model step, not only the smoke)
             self.assertIn("gate_metrics_idle", d[name], name)
 
     def test_the_wait_is_ten_minutes_then_away_never_a_stop(self):
@@ -533,9 +565,10 @@ class RunHost(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(rows[-1]["verdict"], "PASS")
         holds = [s for h, s in self.calls if h == "mangonel"]
-        self.assertEqual(holds, ["touch /tmp/paul.hold", "rm -f /tmp/paul.hold"] * 7)   # (7 model steps: smoke, monitor, page, saves, long-answer, load, soak)
+        self.assertEqual(holds, ["touch /tmp/paul.hold", "rm -f /tmp/paul.hold"] * 8)   # (8 model steps: smoke, monitor, page, saves, long-answer, long-ctx, load, soak)
         # (the hold pairs around each model step, in order)
-        for tool in ("served_smoke.py", "vision_smoke.py", "long_answer_check.py", "parity_load.py", "ckpt_reuse_bench.py"):
+        for tool in ("served_smoke.py", "vision_smoke.py", "long_answer_check.py", "long_ctx_check.py",
+                     "parity_load.py", "ckpt_reuse_bench.py"):
             i = next(i for i, (h, s) in enumerate(self.calls) if h == "paul" and tool in s)
             self.assertEqual(self.calls[i - 1], ("mangonel", "touch /tmp/paul.hold"), tool)
             self.assertEqual(self.calls[i + 1], ("mangonel", "rm -f /tmp/paul.hold"), tool)
@@ -756,7 +789,7 @@ class WinModelSteps(unittest.TestCase):
     passes) while nvidia-smi does not answer, so a cardless VM never pays for a model load."""
 
     def test_the_card_gate_skips_before_anything_else(self):
-        for name in ("served-smoke", "monitor", "page", "restart-saves", "long-answer", "soak"):
+        for name in ("served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx", "soak"):
             s = win_steps()[name]
             self.assertIn("Get-Command nvidia-smi", s)
             self.assertIn(f"SKIP {name}:", s)
@@ -1151,6 +1184,103 @@ class SoakParsing(unittest.TestCase):
         self.assertIn("1 pass(es), 3 answer(s)", line)
         self.assertIn("first-turn p50/p90 1.00/1.00 s", line)
         self.assertIn("resume 3.00/3.00 s", line)                  # (the error request is counted, not pooled)
+
+
+class LongCtxParsing(unittest.TestCase):
+    """The long-ctx step's pass/fail parsing over recorded lines (the plan gate-longctx: "unit tests of the
+    step's pass/fail parsing against recorded log lines - the Paul 12-15 lines in ref/ must FAIL it"): the
+    refusal words the plan names, the engine's own admission-failure lines (generate.cpp:18178's err texts,
+    :28836's could-not-hold line, BADM with its ram/solo marker per :29078's rule), the 1.3.4 bug's shape (a
+    budget refusal ending a request with its one token and finish length - test_batch_admit_fallback.py's
+    words), the needle (truncation's detector) and the restore's own evidence."""
+
+    # ref/RCA-paul-164k-20261215.md's recorded lines, verbatim (the 12-15 16:26-18:14 PST run on Paul's P40):
+    PAUL_LINES = [
+        "elastic slots: the slot budget (SAGUARO_ELASTIC_SLOTS_MIB) has no room for 164374 cells in slot 0",
+        "BADM 0 0 solo: the solo session still holds it",
+        "the GPU had no free memory for this request (the engine goes on); try it again",
+    ]
+
+    def test_the_paul_12_15_lines_fail_it(self):
+        """The plan's pin: the Paul 12-15 lines FAIL the parser - a build that repeats them fails the gate."""
+        for line in self.PAUL_LINES:
+            self.assertEqual(RG.longctx_refusal_lines(line), [line.strip()], line)
+        self.assertEqual(len(RG.longctx_refusal_lines("\n".join(self.PAUL_LINES))), 3)
+
+    def test_the_engine_own_refusal_lines(self):
+        bad = RG.longctx_refusal_lines(
+            "saguaro serve: batch admission failed: elastic slots: the slot budget "
+            "(SAGUARO_ELASTIC_SLOTS_MIB) has no room for 164374 cells in slot 0\n"
+            "saguaro serve: batch admission failed: no RAM is left to pin 164374 cells of context in slot 0\n"
+            "saguaro serve: batch admission failed: no VRAM is left for 164374 cells of context in slot 0 "
+            "(the card's expert cache gave all it can)\n"
+            "saguaro serve: slot 0 could not hold the conversation (the slot budget): the solo session "
+            "still holds it (BADM 0 0 solo)\n"
+            "BADM 0 0 ram\n"
+            "the GPU had no free memory for this request (the engine goes on); try it again")
+        self.assertEqual(len(bad), 6)
+        joined = "\n".join(bad)
+        self.assertIn("has no room for 164374 cells", joined)
+        self.assertIn("no RAM is left", joined)
+        self.assertIn("no VRAM is left", joined)
+        self.assertIn("could not hold the conversation", joined)
+        self.assertIn("BADM 0 0 ram", joined)
+        self.assertIn("no free memory", joined)
+
+    def test_a_plain_end_is_not_a_refusal(self):
+        """A bare BADM 0 is the request ending as the engine said (a device refusal, nonfinite - generate.cpp's
+        rule: a memory refusal always says solo or ram), BADM 1 the slot continues in the batch windows, and
+        the run's own lines (the context source, a turn save, a start) are not refusals."""
+        clean = RG.longctx_refusal_lines(
+            "BADM 0 0\n"
+            "BADM 3 1\n"
+            "DONE 0 164374 1234.5 0.0 stop 0 0 0 0 0 0 0 0.0 0\n"
+            "INFO ctx_source=disk ctx_reused=163000 ctx_prompt=164374\n"
+            "saguaro serve: session dir: turn save (a): 164374 tokens, 12 MiB written, 0 MiB already in "
+            "its file, 1 MiB hashed, 0 MiB compared with its file, 100.0 ms in the background; the capture "
+            "took the serve thread 5.0 ms\n"
+            "saguaro generate: session is up (engine 0.1.66)\n"
+            "saguaro generate: resident budget: this 24.00 GiB host has no room for any tier beside the "
+            "weights - parking what it can")
+        self.assertEqual(clean, [])
+
+    def test_the_disguised_refusal(self):
+        """The 1.3.4 bug's shape (test_batch_admit_fallback.py): a budget refusal ending the request with its
+        one token and finish length, which the client reads as max tokens - finish=length below max_tokens."""
+        why = RG.longctx_answer_verdict("length", 1, 48)
+        self.assertIsNotNone(why)
+        self.assertIn("below max_tokens", why)
+        self.assertIsNone(RG.longctx_answer_verdict("length", 48, 48))   # (the budget's own end: honest)
+        self.assertIsNone(RG.longctx_answer_verdict("stop", 12, 48))
+        self.assertIsNotNone(RG.longctx_answer_verdict(None, 12, 48))    # (no finish: not finished)
+        self.assertIsNotNone(RG.longctx_answer_verdict("cancel", 12, 48))
+
+    def test_the_needle_verdict(self):
+        """The needle checked in the last turn (the plan): the planted fact still there, the answer finished,
+        the end honest - and the disguise outranks the needle (a refusal's one token never carries it)."""
+        self.assertIsNone(RG.longctx_needle_verdict("stop", 12, 256,
+                                                    "The vault code is ZULU-7-4412.", "ZULU-7-4412"))
+        why = RG.longctx_needle_verdict("stop", 12, 256, "I do not know.", "ZULU-7-4412")
+        self.assertIn("needle is gone", why)                          # (truncation's detector)
+        why = RG.longctx_needle_verdict("length", 256, 256, "ZULU-7-4412 and then some rambling ...",
+                                        "ZULU-7-4412")
+        self.assertIn("truncated", why)                               # (the budget ran out: the needle turn asks for one line)
+        why = RG.longctx_needle_verdict("length", 1, 256, "", "ZULU-7-4412")
+        self.assertIn("below max_tokens", why)                        # (the 1.3.4 shape, first)
+
+    def test_the_restore_evidence(self):
+        """The post-restart turn's own lines: the engine's ctx_source=disk/ram (generate.cpp:26034), the
+        session folder's restore event, the cache's line, the server's read-back lines (qfn_engine.py:870,
+        vision_smoke's check_disk anchors).  ctx_source=gpu is the live session - not a restore."""
+        got = RG.longctx_restore_lines(
+            "INFO ctx_source=disk ctx_reused=163000 ctx_prompt=164374\n"
+            "INFO sess_event=restored sess_tokens=164374 sess_bytes=1 sess_ms=1234.0 sess_why=request\n"
+            "conversation cache: restored 164374 tokens (live) in 1.2 s\n"
+            "reading conv 3 back from disk (1.2 s)\n"
+            "read back a saved conversation from the session folder")
+        self.assertEqual(len(got), 5)
+        self.assertEqual(RG.longctx_restore_lines("INFO ctx_source=gpu ctx_reused=163000 ctx_prompt=164374\n"),
+                         [])
 
 
 class TagRules(unittest.TestCase):

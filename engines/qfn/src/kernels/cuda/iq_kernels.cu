@@ -10,7 +10,9 @@
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/rdna_mall.hpp"   // SAGUARO_RDNA_MALL: the MALL residency policy's load helpers (nt_w)
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/sm75_mma.hpp"   // the INT8 tensor-core decode experts' shared arithmetic (SAGUARO_SM75_EXPERT_MMA)
 #include "strata/kernels/lane_xor.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "s26_tsum.cuh"
@@ -876,6 +878,25 @@ template<int TY> inline bool split_off() { return kq_type<TY> && !kq_split_on();
 template<int TY> inline constexpr bool kTqType = (TY == 144 || TY == 145 || TY == 146);
 // the trellis types stage their int8 codebook (4 KB) too, but only where it pays: tq_stage_on() below (compute capability 6.0)
 template<int TY> inline constexpr bool kStageIqGrid = (TY == 16 || TY == 17 || TY == 18 || TY == 19 || TY == 21 || TY == 22 || TY == 29 || kTqType<TY>);
+// The decode-once (Split) family's coverage, for the staged-expert path the sm_75 / sm_61 defaults tables turn on
+// (core/nv_defaults.cpp).  Every i-quant the engine's expert ladders use has a Split: IQ2_XXS 16, IQ2_XS 17,
+// IQ3_XXS 18, IQ1_S 19, IQ4_NL 20, IQ3_S 21, IQ2_S 22, IQ4_XS 23, IQ1_M 29 (kSplit below; each load/apply mirrors
+// Fmt<TY>::dot's operations in order, so a column is bitwise the per-entry kernel's).  They are never split_off -
+// kq_type is the K-quants only - so the decode-once path is unconditional for them (the K-quants Q4_K 12 / Q5_K 13 /
+// Q6_K 14 / Q8_0 8 take SplitK but run per-entry unless SAGUARO_KQ_SPLIT=1, the kq_type comment above).  kStageIqGrid
+// puts the seven grid formats' codebook grid in shared memory once a block (the grouped kernels also stage it through
+// GridOf/DotG's LDS mode); IQ3_XXS 18 / IQ3_S 21 additionally wait on SAGUARO_IQ_STAGE_TABLES - measured noise on a
+// P100 and 3-13% slower on a 3090 Ti (stage_tables_on's comment) - so the P40 card load decides, not the default.
+// IQ4_NL 20 / IQ4_XS 23 read the 16-value kvalues_iq4nl codebook - a 16-byte table in ggml-common.h (a __device__
+// table in CUDA builds; s_gemv.cu also keeps a __constant__ copy), trivially L1-resident, no grid to stage (GridOf<23>
+// says "no grid"), and Q2_0 42 has none.  Bitwise proof per type: qwen4_quant_exact
+// (Qwen4's 2048 x 512, GPU and CPU, the decode-once kernels against the per-entry ones and the format's reference
+// dot) covers IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / IQ4_XS; iq_multi_parity (Flash-Next's
+// shape, GPU) covers IQ4_NL and the rest.  Q2_K 10 and Q3_K 11 are in no format list - this tree has no expert or
+// dense GEMV kernel for them (the NT512 note at the grouped experts says so; Q3_K appears only as the Q2_0 file's
+// token_embd dequant, dq_q3_k) - so there is nothing here to stage for them and adding them is new kernel work, not
+// an extension of this family (docs/QUANT-PLAN.md's 2026-10-06 "decode kernels ... Q2_K 10 and Q3_K 11" line is the
+// Maya-era plan, not this tree).
 
 template<> inline constexpr bool kSplit<16> = true;
 template<> struct Split<16> {   // IQ2_XXS
@@ -1284,13 +1305,15 @@ template<> struct Split<42> {   // Q2_0
 template<int TY> struct S27;
 template<> struct S27<12> {   // Q4_K
     struct W { int v[2]; uint16_t aux[2]; half2 dm; };
-    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
+    // nt_w (SAGUARO_RDNA_MALL): the weight's code words read non-temporal (the policy's main expert stream); the
+    // block's scales and d stay on the plain loads (a few bytes a block, and k_scale_min is shared with other callers)
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, bool nt_w = false) {
         const block_q4_K* b = (const block_q4_K*) vbq + kbx;
         W r;
         const int bq8_offset = QR4_K * ((iqs / 2) / (QI8_1 / 2));
         const int* q4 = (const int*) (b->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
-        r.v[0] = q4[0];
-        r.v[1] = q4[4];
+        r.v[0] = rdna_mall::ld_i32(q4, nt_w);
+        r.v[1] = rdna_mall::ld_i32(q4 + 4, nt_w);
         k_scale_min(b->scales, bq8_offset, r.aux);
         r.dm = b->dm;
         return r;
@@ -1314,16 +1337,16 @@ template<> struct S27<12> {   // Q4_K
 };
 template<> struct S27<13> {   // Q5_K
     struct W { int vl[2]; int vh[2]; uint16_t aux[2]; half2 dm; };
-    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, bool nt_w = false) {   // nt_w: see S27<12>
         const block_q5_K* b = (const block_q5_K*) vbq + kbx;
         W r;
         const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
         const int* ql = (const int*) (b->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
         const int* qh = (const int*) (b->qh + 4 * ((iqs / 2) % 4));
-        r.vl[0] = ql[0];
-        r.vl[1] = ql[4];
-        r.vh[0] = qh[0] >> bq8_offset;
-        r.vh[1] = qh[4] >> bq8_offset;
+        r.vl[0] = rdna_mall::ld_i32(ql, nt_w);
+        r.vl[1] = rdna_mall::ld_i32(ql + 4, nt_w);
+        r.vh[0] = rdna_mall::ld_i32(qh, nt_w) >> bq8_offset;
+        r.vh[1] = rdna_mall::ld_i32(qh + 4, nt_w) >> bq8_offset;
         k_scale_min(b->scales, bq8_offset, r.aux);
         r.dm = b->dm;
         return r;
@@ -1347,12 +1370,12 @@ template<> struct S27<13> {   // Q5_K
 };
 template<> struct S27<7> {   // Q5_1
     struct W { int vl[VDR_Q5_1]; int qh; half2 dm; };
-    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, bool nt_w = false) {   // nt_w: see S27<12>
         const block_q5_1* b = (const block_q5_1*) vbq + kbx;
         W r;
 #pragma unroll
-        for (int i = 0; i < VDR_Q5_1; ++i) r.vl[i] = get_int_b4(b->qs, iqs + i);
-        r.qh = get_int_b4(b->qh, 0);
+        for (int i = 0; i < VDR_Q5_1; ++i) r.vl[i] = rdna_mall::ld_i32((const int*) b->qs + iqs + i, nt_w);
+        r.qh = rdna_mall::ld_i32((const int*) b->qh, nt_w);
         r.dm = b->dm;
         return r;
     }
@@ -1384,11 +1407,11 @@ template<> struct S27<7> {   // Q5_1
 };
 template<> struct S27<8> {   // Q8_0
     struct W { int q[VDR_Q8_0]; float d; };
-    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, bool nt_w = false) {   // nt_w: see S27<12>
         const block_q8_0* b = (const block_q8_0*) vbq + kbx;
         W r;
 #pragma unroll
-        for (int i = 0; i < VDR_Q8_0; ++i) r.q[i] = get_int_b2(b->qs, iqs + i);
+        for (int i = 0; i < VDR_Q8_0; ++i) r.q[i] = rdna_mall::ld_b2pair((const uint16_t*) b->qs + 2 * (iqs + i), nt_w);
         r.d = __half2float(b->d);
         return r;
     }
@@ -1402,13 +1425,13 @@ template<> struct S27<8> {   // Q8_0
 };
 template<> struct S27<14> {   // Q6_K: vec_dot_q6_K_q8_1 split at its q8_1 reads (Qwen4-35B-A3B UD-Q4_K_XL downs 16-39)
     struct W { int vl, vh; int8_t sc[QR6_K]; float d; };
-    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, bool nt_w = false) {   // nt_w: see S27<12>
         const block_q6_K* b = (const block_q6_K*) vbq + kbx;
         const int scale_offset = (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
         const int vh_shift = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
         W r;
-        r.vl = get_int_b2(b->ql, iqs);
-        r.vh = get_int_b2(b->qh, (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4)) >> vh_shift;
+        r.vl = rdna_mall::ld_b2pair((const uint16_t*) b->ql + 2 * iqs, nt_w);
+        r.vh = rdna_mall::ld_b2pair((const uint16_t*) b->qh + 2 * ((QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4)), nt_w) >> vh_shift;
 #pragma unroll
         for (int i = 0; i < QR6_K; ++i) r.sc[i] = b->scales[scale_offset + 4 * i];
         r.d = __half2float(b->d);
@@ -4009,7 +4032,7 @@ __global__ void __launch_bounds__(NT) s27_gu_kernel(const unsigned long long* __
                                                     const int32_t* __restrict__ n_groups,
                                                     const int32_t* __restrict__ ent_tok,
                                                     const block_q8_1* __restrict__ xq, NativeExpertLayout L,
-                                                    float* __restrict__ gate, float* __restrict__ up) {
+                                                    float* __restrict__ gate, float* __restrict__ up, int nt_w) {
     static_assert(NT == 256 || (NT == 512 && kGuNt512Type<TG>), "s27_gu_kernel: NT = 512 is for the K-quant and Q8_0 formats");
     using F = Fmt<TG>;
     using S = S27<TG>;
@@ -4061,7 +4084,7 @@ __global__ void __launch_bounds__(NT) s27_gu_kernel(const unsigned long long* __
             const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
             typename S::W w[RPW];
 #pragma unroll
-            for (int q = 0; q < RPW; ++q) w[q] = S::load(wr[q], kbx, iqs);
+            for (int q = 0; q < RPW; ++q) w[q] = S::load(wr[q], kbx, iqs, nt_w != 0);   // nt_w: SAGUARO_RDNA_MALL's weight stream
 #pragma unroll
             for (int q = 0; q < RPW; ++q)
 #pragma unroll
@@ -4102,7 +4125,7 @@ __global__ void __launch_bounds__(NT) s27_down_kernel(const unsigned long long* 
                                                       const int32_t* __restrict__ n_groups,
                                                       const int32_t* __restrict__ ent_dst,
                                                       const block_q8_1* __restrict__ hq, NativeExpertLayout L,
-                                                      float* __restrict__ out) {
+                                                      float* __restrict__ out, int nt_w) {
     static_assert(NT == 256 || (NT == 512 && kGuNt512Type<TD>), "s27_down_kernel: NT = 512 is for the K-quant and Q8_0 formats");
     using F = Fmt<TD>;
     using S = S27<TD>;
@@ -4147,7 +4170,7 @@ __global__ void __launch_bounds__(NT) s27_down_kernel(const unsigned long long* 
             const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
             typename S::W w[RPW];
 #pragma unroll
-            for (int q = 0; q < RPW; ++q) w[q] = S::load(wr[q], kbx, iqs);
+            for (int q = 0; q < RPW; ++q) w[q] = S::load(wr[q], kbx, iqs, nt_w != 0);   // nt_w: SAGUARO_RDNA_MALL's weight stream
 #pragma unroll
             for (int q = 0; q < RPW; ++q)
 #pragma unroll
@@ -4182,7 +4205,8 @@ __global__ void __launch_bounds__(NT) s27_down_kernel(const unsigned long long* 
 template<int TG, int TD, bool LX, int RG, int RD, bool TS>
 void s27_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                 const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
-                const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, long long nh) {
+                const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, long long nh,
+                int mall_nt = 0) {   // mall_nt: SAGUARO_RDNA_MALL's weight-stream flag for the kernels below
     // SAGUARO_GU_NT512 (the port): the commit's gate per half - n_embd 2048 and a K-quant / Q8_0 type (a Q5_1 down
     // is not in its gate and keeps the 256-thread kernel); NT = 512 spreads the same rows over 16 warps,
     // bit-identical.  The grids' x are exact: n_ff % 32 == 0 is checked at the entry and n_embd is 2048 here.
@@ -4190,36 +4214,36 @@ void s27_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s,
     if (nt) {
         if constexpr (kGuNt512Type<TG>) {
             const dim3 g((unsigned) (2 * L.n_ff / ((512 / 32) * RG)), (unsigned) cap_groups);
-            s27_gu_kernel<TG, LX, RG, TS, 512><<<g, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            s27_gu_kernel<TG, LX, RG, TS, 512><<<g, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, mall_nt);
         } else {
             const dim3 ggu((unsigned) (2 * L.n_ff / (GU_ROWS * RG)), (unsigned) cap_groups);
-            s27_gu_kernel<TG, LX, RG, TS><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            s27_gu_kernel<TG, LX, RG, TS><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, mall_nt);
         }
     } else {
         const dim3 ggu((unsigned) (2 * L.n_ff / (GU_ROWS * RG)), (unsigned) cap_groups);
-        s27_gu_kernel<TG, LX, RG, TS><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        s27_gu_kernel<TG, LX, RG, TS><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, mall_nt);
     }
     s26_swiglu_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, hq, nh);
     if (nt) {
         if constexpr (kGuNt512Type<TD>) {
             const dim3 g((unsigned) (L.n_embd / ((512 / 32) * RD)), (unsigned) cap_groups);
-            s27_down_kernel<TD, LX, RD, TS, 512><<<g, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            s27_down_kernel<TD, LX, RD, TS, 512><<<g, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, mall_nt);
         } else {
             const dim3 gd((unsigned) (L.n_embd / (8 * RD)), (unsigned) cap_groups);
-            s27_down_kernel<TD, LX, RD, TS><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            s27_down_kernel<TD, LX, RD, TS><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, mall_nt);
         }
     } else {
         const dim3 gd((unsigned) (L.n_embd / (8 * RD)), (unsigned) cap_groups);
-        s27_down_kernel<TD, LX, RD, TS><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        s27_down_kernel<TD, LX, RD, TS><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, mall_nt);
     }
 }
 template<int TG, int TD>
 void s27_launch_ts(bool ts, const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s,
                    const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                    const int32_t* ent_dst, const int32_t* ent_tok, const block_q8_1* X, float* gate, float* up, float* h,
-                   block_q8_1* hq, float* out, long long nh) {
-    if (ts) s27_launch<TG, TD, true, 4, 4, true>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh);
-    else s27_launch<TG, TD, true, 4, 4, false>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh);
+                   block_q8_1* hq, float* out, long long nh, int mall_nt = 0) {
+    if (ts) s27_launch<TG, TD, true, 4, 4, true>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh, mall_nt);
+    else s27_launch<TG, TD, true, 4, 4, false>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh, mall_nt);
 }
 
 // ---- EXPDEC launch: knobs, shapes, rows per block
@@ -4367,6 +4391,12 @@ bool expdec_down(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, cu
 // for Q8_0).  Here a warp first copies its P consecutive rows into shared memory with 16-byte loads, all in flight at
 // once, then runs Fmt<TY>::dot on them: each original lane's calls in its order, then warp_sum's butterfly (the levels
 // >= 32 / P inside the thread), so every output is the row_dot bits.  P rows a warp in sub-warps of 32 / P lanes.
+// On a HIP build (AMD wave32, gfx11 / gfx12) the family runs as written: Fmt<TY>::dot's __dp4a is the compat layer's
+// signed dot4 - __builtin_amdgcn_sudot4 with both operands signed, the same four signed x signed products accumulated
+// mod 2^32 as __builtin_amdgcn_sdot4 / v_dot4_i32_i8 (include/maya/hip_compat/intrinsics.hpp; its parity against the
+// byte-wise CPU reference is tests/hip/intrinsics.cpp's signed dot4 arm) - and the shuffles / barriers / streaming
+// loads map the same way.  The default stays off on RDNA until the card A/B clears it (SAGUARO_KQL=1..3 switches it
+// on); the bitwise bar against the per-entry kernels is iq_multi_parity's KQL arms, which run on the HIP build too.
 template<int TY> struct KqlBlk;
 template<> struct KqlBlk<12> { static constexpr int bytes = sizeof(block_q4_K); };
 template<> struct KqlBlk<13> { static constexpr int bytes = sizeof(block_q5_K); };
@@ -4399,6 +4429,17 @@ int kql_gu_rows(int gt) { static const int v = env_int_or("SAGUARO_KQL_GU_P", 0)
 // unset: 4 for Q5_1 (80 registers), 2 for Q8_0 (4 takes 128: two blocks an SM)
 int kql_d_rows(int dt) { static const int v = env_int_or("SAGUARO_KQL_D_P", 0); return v == 1 || v == 2 || v == 4 ? v : dt == 8 ? 2 : 4; }
 int kql_warps() { static const int v = env_int_or("SAGUARO_KQL_WARPS", 8); return v == 4 ? 4 : 8; }
+
+// The wave32 tuning constants of the family (HIP RDNA, gfx11 / gfx12, and every wave32 target the same code runs
+// on).  Rows per wave (P, SAGUARO_KQL_GU_P / SAGUARO_KQL_D_P) keep the compiled defaults above: on wave32 the
+// sub-warp split (32 / P lanes a row), the per-lane item order and the two reduction levels are the Turing kernel's,
+// so every output is the per-entry kernel's bit for bit (iq_multi_parity's KQL arms compare them on device).  The
+// LDS budget is what a wave32 workgroup may claim - 64 KiB, the same limit the glm_batch WMMA tiles are sized
+// against - and the static_asserts in kql_gu_p / kql_down_p pin every compiled geometry inside it; the NT512
+// variant's launch checks it at run time and falls through to the 256-thread kernel (the same rows, the same bits)
+// when 16 warps x P x RB would not fit.
+constexpr int kKqlMaxWarps = 8;                 // the 256-thread variants' most (SAGUARO_KQL_WARPS is 4 or 8)
+constexpr size_t kKqlLdsBudget = (size_t) 64 * 1024;
 
 // One warp: rows src[0 .. P) (contiguous, P * RB bytes) into s_w, 16 bytes a lane-load when aligned.
 template<int BYTES>
@@ -4576,24 +4617,30 @@ __global__ void __launch_bounds__(NT) kql_down_kernel(const unsigned long long* 
 
 // the compiled geometry only (n_embd kGeoN, n_ff kGeoFF): the dot counts are template constants.  Qwen4's FF 512 also
 // takes Q5_K downs (whole 256-blocks a row; Flash-Next's 640 cannot hold them)
+bool kql_gu_type(int t) { return t == 12 || t == 13 || t == 8; }
+bool kql_down_type(int t) { return t == 7 || t == 8 || (KG::kQwen4 && t == 13); }
 bool kql_gu_fits(const NativeExpertLayout& L) {
     return (kql_bits() & 1) && !g_old_kernels && L.n_embd == kGeoN && L.n_ff == kGeoFF && L.tail_off == 0 && L.had_block == 0 &&
-           (L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 8);
+           kql_gu_type(L.gu_type);
 }
 bool kql_down_fits(const NativeExpertLayout& L) {
     return (kql_bits() & 2) && !g_old_kernels && L.n_embd == kGeoN && L.n_ff == kGeoFF && L.tail_off == 0 && L.had_block == 0 &&
-           (L.d_type == 7 || L.d_type == 8 || (KG::kQwen4 && L.d_type == 13));
+           kql_down_type(L.d_type);
 }
 template<int TG, int P>
 void kql_gu_p(int64_t gy, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
               const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L, float* gate, float* up) {
     constexpr int K = kGeoN / Fmt<TG>::qk * Fmt<TG>::ipb, RB = (K / Fmt<TG>::ipb) * KqlBlk<TG>::bytes;
     static_assert(kGeoN % Fmt<TG>::qk == 0 && (2 * kGeoFF) % (8 * P) == 0 && (2 * kGeoFF) % (4 * P) == 0, "kql gate/up tiles");
+    // the wave32 LDS budget: the staged rows of the 256-thread variants at their most (kKqlMaxWarps warps)
+    static_assert((size_t) kKqlMaxWarps * P * RB <= kKqlLdsBudget, "kql gate/up staged rows exceed the wave32 LDS budget");
     // SAGUARO_GU_NT512 (the port): the commit's gate - n_embd 2048 and a K-quant / Q8_0 gate/up (KQL's types all
-    // are): the same rows over 16 warps a block, bit-identical; the kernel reads its warp count from blockDim.x
+    // are): the same rows over 16 warps a block, bit-identical; the kernel reads its warp count from blockDim.x.
+    // The LDS budget is checked at run time (16 warps x P x RB): over it - Q8_0 at P 2 on the 2048 shape - the
+    // launch falls through to the 256-thread kernel below, the same rows in the same order, the same bits.
     if constexpr (kGuNt512Type<TG>) {
         static_assert((2 * kGeoFF) % (16 * P) == 0, "kql gate/up tiles at 16 warps");
-        if (gu_nt512() && L.n_embd == 2048) {
+        if (gu_nt512() && L.n_embd == 2048 && (size_t) 16 * P * RB <= kKqlLdsBudget) {
             const dim3 grid((unsigned) (2 * L.n_ff / (16 * P)), (unsigned) gy);
             kql_gu_kernel<TG, K, P, 512><<<grid, 512, (size_t) 16 * P * RB, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             return;
@@ -4608,11 +4655,14 @@ void kql_down_p(int64_t gy, cudaStream_t s, const unsigned long long* grp_ptr, c
                 const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L, float* out) {
     constexpr int K = kGeoFF / Fmt<TD>::qk * Fmt<TD>::ipb, RB = (K / Fmt<TD>::ipb) * KqlBlk<TD>::bytes;
     static_assert(kGeoFF % Fmt<TD>::qk == 0 && kGeoN % (8 * P) == 0 && kGeoN % (4 * P) == 0, "kql down tiles");
+    // the wave32 LDS budget: the staged rows of the 256-thread variants at their most (kKqlMaxWarps warps)
+    static_assert((size_t) kKqlMaxWarps * P * RB <= kKqlLdsBudget, "kql down staged rows exceed the wave32 LDS budget");
     // SAGUARO_GU_NT512 (the port): the commit's gate - n_embd 2048 and a K-quant / Q8_0 down (the Q5_1 is not in
-    // its gate and keeps the 256-thread kernel): the same rows over 16 warps a block, bit-identical
+    // its gate and keeps the 256-thread kernel): the same rows over 16 warps a block, bit-identical; the LDS
+    // budget is checked at run time as in kql_gu_p (over it, the fall-through below runs the same rows)
     if constexpr (kGuNt512Type<TD>) {
         static_assert(kGeoN % (16 * P) == 0, "kql down tiles at 16 warps");
-        if (gu_nt512() && L.n_embd == 2048) {
+        if (gu_nt512() && L.n_embd == 2048 && (size_t) 16 * P * RB <= kKqlLdsBudget) {
             const dim3 grid((unsigned) (L.n_embd / (16 * P)), (unsigned) gy);
             kql_down_kernel<TD, K, P, 512><<<grid, 512, (size_t) 16 * P * RB, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             return;
@@ -4643,10 +4693,345 @@ void kql_down(int64_t gy, cudaStream_t s, const unsigned long long* grp_ptr, con
 #undef STRATA_KQL_D
 }
 
+// ---------------------------------------------------------------- SAGUARO_SM75_EXPERT_MMA: the INT8 tensor-core decode
+// experts (include/strata/kernels/sm75_mma.hpp's arithmetic).  A group with >= SAGUARO_SM75_EXPERT_MMA_MIN entries
+// (default 8: MTP --spec 3 over 2-4 chats routes that many rows an expert a step) runs its gate/up and down on
+// m8n8k16 s8.s8.s32 tiles - the weights read as their GGUF blocks' codes, the activations the decode quantizer's own
+// q8_1 blocks, every 32-value chunk accumulated in exact int32, the float scale step the header's.  The float step
+// is NOT bitwise the dp4a kernels' (the header comment's EXACTNESS says where it differs): opt-in, the class
+// SAGUARO_MMQ_DP4A is, judged with tools/qfn/kl.py.  Smaller groups in the same call keep row_dot's bit-for-bit row
+// dot (the lane-strided calls + warp_sum every staged kernel reproduces), so one launch serves the whole group mix.
+// Off by default; a compute capability 7.5+ card (SAGUARO_EMULATE_CC counts, as the sm75 series' checks do); the
+// mma itself is guarded to __CUDA_ARCH__ >= 750 and HIP never takes the branch.
+int g_sm75_mma = -1;   // native_expert_set_sm75_mma (the bench / the parity harness); -1 = SAGUARO_SM75_EXPERT_MMA
+bool sm75_mma_mode() {
+    if (g_sm75_mma >= 0) return g_sm75_mma != 0;
+    static const bool on = env_on("SAGUARO_SM75_EXPERT_MMA");
+    return on;
+}
+int sm75_mma_min() {
+    static const int v = env_int_or("SAGUARO_SM75_EXPERT_MMA_MIN", 8);
+    return v >= 1 ? v : 8;
+}
+bool sm75_mma_type(int ty) { return ty == 12 || ty == 13 || ty == 14 || ty == 8; }
+bool sm75_mma_device() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (!per_dev[dev]) {
+        int major = 0, minor = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        (void) cudaGetLastError();
+        per_dev[dev] = 1 + (strata::cc_major_of(major) > 7 || (strata::cc_major_of(major) == 7 && strata::cc_minor_of(minor) >= 5) ? 1 : 0);
+    }
+    return per_dev[dev] == 2;
+#endif
+}
+// One line on stderr the first time the branch fires - the card test's proof it ran, with the choices in force (the
+// plan's step 4; expdec_note's pattern).
+void sm75_mma_note(const NativeExpertLayout& L, cudaStream_t s) {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    int dev = -1;
+    cudaGetDevice(&dev);
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (s != nullptr) cudaStreamIsCapturing(s, &cs);
+    std::fprintf(stderr, "saguaro sm75-mma: CUDA%d expert decode: INT8 tensor cores (mma m8n8k16, SAGUARO_SM75_EXPERT_MMA) "
+                         "for groups of >= %d entries (SAGUARO_SM75_EXPERT_MMA_MIN); gate/up and down Q4_K / Q5_K / Q6_K / "
+                         "Q8_0 at n_embd %lld n_ff %lld (gu %d, down %d); smaller groups keep the dp4a kernels' bits; the "
+                         "float scale step regroups (not bitwise)%s\n",
+                 dev, sm75_mma_min(), (long long) L.n_embd, (long long) L.n_ff, L.gu_type, L.d_type,
+                 cs != cudaStreamCaptureStatusNone ? ", captured into a graph" : "");
+}
+// The compiled geometry only (n_embd kGeoN, n_ff kGeoFF), the four types, whole 256-value super-blocks for the
+// K-quant downs (Flash-Next's 640 cannot hold them - such a layout never exists there), no NVFP4 tail and no APR
+// Hadamard (their hq / rotated inputs are not this path's q8_1 reads).
+bool sm75_mma_fits(const NativeExpertLayout& L, cudaStream_t s) {
+    if (!sm75_mma_mode() || g_old_kernels) return false;
+    if (L.n_embd != kGeoN || L.n_ff != kGeoFF || L.tail_off != 0 || L.had_block > 0) return false;
+    if (!sm75_mma_type(L.gu_type) || !sm75_mma_type(L.d_type)) return false;
+    if (sm75mma::superblocked(L.d_type) && L.n_ff % 256 != 0) return false;
+    if (!sm75_mma_device()) return false;
+    if (s != nullptr) sm75_mma_note(L, s);   // takes()'s query (s == nullptr) must not eat the one-shot line: the
+    return true;                             // card test's proof is the launch's, not the query's
+}
+
+#if !defined(__HIPCC__)
+namespace {
+
+constexpr int kSm75Wave = 16;    // entries staged a wave (two m8 tiles)
+constexpr int kSm75Rows = 128;   // output rows a block owns (8 warps x 16)
+
+static_assert(sizeof(block_q4_K) == sm75mma::block_bytes(sm75mma::TY_Q4_K), "sm75-mma: the Q4_K block");
+static_assert(sizeof(block_q5_K) == sm75mma::block_bytes(sm75mma::TY_Q5_K), "sm75-mma: the Q5_K block");
+static_assert(sizeof(block_q6_K) == sm75mma::block_bytes(sm75mma::TY_Q6_K), "sm75-mma: the Q6_K block");
+static_assert(sizeof(block_q8_0) == sm75mma::block_bytes(sm75mma::TY_Q8_0), "sm75-mma: the Q8_0 block");
+static_assert(sizeof(block_q8_1) == 36, "sm75-mma: the q8_1 block");
+static_assert((2 * kGeoFF) % kSm75Rows == 0 && kGeoN % kSm75Rows == 0, "sm75-mma: the blocks' rows tile the geometry");
+
+// d = A (8 entries x 16 k, row) * B (16 k x 8 rows, col) + d, int32 - the PTX ISA's m8n8k16, the fragment layouts
+// src/prefill/moe_fused.cu's sm_75 branch documents for the m16n8k32 it decomposes into (a lane: A entry lane/4 at
+// k 4*tig.., B row lane/4 at k 4*tig.., D entry lane/4 at rows 2*tig and 2*tig+1).  A build below 750 gets a trap,
+// not silence: the host gate (a 7.5+ card, emulated included) must never launch this, and if one does the card
+// says so.
+__device__ __forceinline__ void mma8_s8(int& c0, int& c1, uint32_t a, uint32_t b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+        : "+r"(c0), "+r"(c1) : "r"(a), "r"(b));
+#else
+    (void) c0; (void) c1; (void) a; (void) b;
+    __trap();
+#endif
+}
+
+// the gate/up row's byte offset inside the blob (row < n_ff: gate; else up - native_expert_layout's up_off)
+__device__ __forceinline__ size_t sm75_gu_off(int rw, const NativeExpertLayout& L, size_t rb) {
+    const int nf = (int) L.n_ff;
+    const bool is_up = rw >= nf;
+    return (is_up ? (size_t) L.up_off : 0) + (size_t) (is_up ? rw - nf : rw) * rb;
+}
+
+// One half (GU: gate | up, n_ff rows each, entry e's activation at ent_tok[e]'s X row; down: the n_embd outputs,
+// entry e's activation at the entry slot's hq row, the store to ent_dst[e]'s row), one type.  A block owns 128 rows
+// of one group, a warp 16 of them (two n8 tiles: B reads row n0 + 8*t8 + g, the float step's D rows are
+// n0 + 8*t8 + 2*t + j), a wave 16 entries' activations staged in shared memory (rows past the wave's count clone
+// the last - their stores are masked).  The staged row's pad (XW % 32 == 4) makes the A reads' banks (4g + t)
+// conflict-free across the quad's 8 entries and 4 k positions.
+template<int TY, bool GU>
+__global__ void __launch_bounds__(256) sm75_mma_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                       const int32_t* __restrict__ grp_start,
+                                                       const int32_t* __restrict__ n_groups,
+                                                       const int32_t* __restrict__ ent_tok,
+                                                       const int32_t* __restrict__ ent_dst,
+                                                       const block_q8_1* __restrict__ xq,
+                                                       const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                       float* __restrict__ gate, float* __restrict__ up,
+                                                       float* __restrict__ out, int min_rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    constexpr int RW = GU ? kGeoN : kGeoFF;   // the row's values (gate/up: n_embd; down: n_ff)
+    constexpr int XB = RW / 32;               // 32-value chunks (= q8_1 blocks) a row
+    constexpr int BB = sm75mma::block_bytes(TY);
+    constexpr int NB = sm75mma::superblocked(TY) ? RW / 256 : RW / 32;   // weight blocks a row (= row_dot's nb)
+    constexpr int RB = NB * BB;               // bytes a row (iq_row_bytes's own product)
+    constexpr int PADW = ((4 - XB * 9) % 32 + 32) % 32;
+    constexpr int XW = XB * 9 + PADW;         // words a staged row
+    constexpr int XS = XW * 4;
+    static_assert(kSm75Wave * XS <= 48 * 1024, "sm75-mma: the staged activations fit the static shared memory");
+    __shared__ __align__(16) uint8_t s_x[kSm75Wave * XS];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+    const int n0 = (int) blockIdx.x * kSm75Rows + warp * 16;
+    const int ng = *n_groups;
+    size_t offB[2], offS[2][2];   // this lane's B row / its two D rows' byte offsets (the rows are the block's)
+#pragma unroll
+    for (int t8 = 0; t8 < 2; ++t8) {
+        const int rwB = n0 + 8 * t8 + g;
+        offB[t8] = GU ? sm75_gu_off(rwB, L, RB) : (size_t) L.down_off + (size_t) rwB * RB;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int rwS = n0 + 8 * t8 + 2 * t + j;
+            offS[t8][j] = GU ? sm75_gu_off(rwS, L, RB) : (size_t) L.down_off + (size_t) rwS * RB;
+        }
+    }
+    for (int gi = blockIdx.y; gi < ng; gi += gridDim.y) {
+        const int e0 = grp_start[gi], e1 = grp_start[gi + 1];
+        const uint8_t* p = (const uint8_t*) grp_ptr[gi];
+        if (e1 - e0 < min_rows) {   // the dp4a kernels' bit-for-bit row dot: row_dot's own calls, lane-strided, + warp_sum
+            for (int rr = 0; rr < 16; ++rr) {
+                const int row = n0 + rr;
+                const uint8_t* wrow = p + (GU ? sm75_gu_off(row, L, RB) : (size_t) L.down_off + (size_t) row * RB);
+                for (int e = e0; e < e1; ++e) {
+                    const block_q8_1* x = GU ? xq + (size_t) ent_tok[e] * XB : hq + (size_t) e * XB;
+                    const float s = row_dot<TY>(wrow, x, NB, lane);
+                    if (lane == 0) {
+                        if (GU) {
+                            const int nf = (int) L.n_ff;
+                            const bool is_up = row >= nf;
+                            (is_up ? up : gate)[(size_t) e * nf + (is_up ? row - nf : row)] = s;
+                        } else {
+                            out[(size_t) ent_dst[e] * L.n_embd + row] = s;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        for (int w0 = e0; w0 < e1; w0 += kSm75Wave) {
+            const int wr = min(kSm75Wave, e1 - w0);
+            int* sx = (int*) s_x;
+            for (int i = tid; i < kSm75Wave * XB * 9; i += 256) {   // the wave's q8_1 rows, word a thread (4-byte loads:
+                const int r = i / (XB * 9), j = i % (XB * 9);       // the rows are 36 * XB bytes, a multiple of 4)
+                const int e = w0 + min(r, wr - 1);
+                const int* src = GU ? (const int*) (xq + (size_t) ent_tok[e] * XB) : (const int*) (hq + (size_t) e * XB);
+                sx[r * XW + j] = src[j];
+            }
+            __syncthreads();
+            float row_sum[2][2][2], acc_d[2][2][2], acc_m[2][2][2];
+            int dd[2][2][2][2];   // [mi][t8][Q6_K's k half][j] - the mma's int32 D, reset per chunk (or per group)
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+                for (int t8 = 0; t8 < 2; ++t8)
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        row_sum[mi][t8][j] = 0.0f;
+                        acc_d[mi][t8][j] = 0.0f;
+                        acc_m[mi][t8][j] = 0.0f;
+                        dd[mi][t8][0][j] = 0;
+                        dd[mi][t8][1][j] = 0;
+                    }
+            for (int c = 0; c < XB; ++c) {
+                const int sb = c >> 3, gg = c & 7;   // the super-block and the 32-value group (Q8_0: the block IS the chunk)
+                const size_t boff = sm75mma::superblocked(TY) ? (size_t) sb * BB : (size_t) c * BB;
+                int aw[2][2], sad[2][2];   // [mi][ks]: the lane's A word and its 4-code sum, then the quad's
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    const int xr = mi * 8 + g;   // the staged wave row of this lane's mma entry
+#pragma unroll
+                    for (int ks = 0; ks < 2; ++ks) aw[mi][ks] = sx[xr * XW + c * 9 + 1 + 4 * ks + t];
+                    sad[mi][0] = sm75mma::sum4(aw[mi][0]);
+                    sad[mi][1] = sm75mma::sum4(aw[mi][1]);
+#pragma unroll
+                    for (int ks = 0; ks < 2; ++ks) {
+                        int v = sad[mi][ks];
+                        v += __shfl_xor_sync(0xffffffffu, v, 1);
+                        v += __shfl_xor_sync(0xffffffffu, v, 2);
+                        sad[mi][ks] = v;
+                    }
+                }
+#pragma unroll
+                for (int t8 = 0; t8 < 2; ++t8) {
+                    const uint8_t* blkB = p + offB[t8] + boff;
+                    const uint8_t* blkS0 = p + offS[t8][0] + boff;
+                    const uint8_t* blkS1 = p + offS[t8][1] + boff;
+#pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+                        const float d8 = sm75mma::ld_h(s_x + (mi * 8 + g) * XS + c * 36);   // the entry's activation d
+#pragma unroll
+                        for (int ks = 0; ks < 2; ++ks) {
+                            uint32_t b;
+                            if constexpr (TY == sm75mma::TY_Q6_K) b = sm75mma::frag_q6(blkB, 2 * gg + ks, 4 * t);
+                            else if constexpr (TY == sm75mma::TY_Q8_0) b = sm75mma::frag_q8(blkB, 16 * ks + 4 * t);
+                            else b = sm75mma::frag_qk45(blkB, TY == sm75mma::TY_Q5_K, gg, 16 * ks + 4 * t);
+                            const int dk = (TY == sm75mma::TY_Q6_K) ? ks : 0;   // Q6_K: the two k halves are two
+                            mma8_s8(dd[mi][t8][dk][0], dd[mi][t8][dk][1], (uint32_t) aw[mi][ks], b);   // groups, apart
+                        }
+                        if constexpr (TY == sm75mma::TY_Q6_K) {
+#pragma unroll
+                            for (int ks = 0; ks < 2; ++ks) {
+                                const int gg16 = 2 * gg + ks;
+#pragma unroll
+                                for (int j = 0; j < 2; ++j) {
+                                    const uint8_t* bs = j ? blkS1 : blkS0;
+                                    sm75mma::step_q6(acc_d[mi][t8][j], d8, dd[mi][t8][ks][j], sad[mi][ks],
+                                                     (int) (int8_t) bs[192 + gg16]);
+                                    dd[mi][t8][ks][j] = 0;
+                                }
+                            }
+                            if (gg == 7) {   // the super-block's d (LAST in the 210-byte block) folds into the row sum
+#pragma unroll
+                                for (int j = 0; j < 2; ++j) {
+                                    const uint8_t* bs = j ? blkS1 : blkS0;
+                                    sm75mma::super_q6(row_sum[mi][t8][j], sm75mma::ld_h(bs + 208), acc_d[mi][t8][j]);
+                                    acc_d[mi][t8][j] = 0.0f;
+                                }
+                            }
+                        } else if constexpr (TY == sm75mma::TY_Q8_0) {
+#pragma unroll
+                            for (int j = 0; j < 2; ++j) {
+                                const uint8_t* bs = j ? blkS1 : blkS0;
+                                sm75mma::step_q8(row_sum[mi][t8][j], sm75mma::ld_h(bs), d8,
+                                                 dd[mi][t8][0][j] + dd[mi][t8][1][j]);
+                                dd[mi][t8][0][j] = 0;
+                                dd[mi][t8][1][j] = 0;
+                            }
+                        } else {   // Q4_K / Q5_K: the q and min terms ride to the super-block's d / dmin fold
+#pragma unroll
+                            for (int j = 0; j < 2; ++j) {
+                                const uint8_t* bs = j ? blkS1 : blkS0;
+                                int sc, mn;
+                                sm75mma::qk_scale_min(bs + 4, gg, sc, mn);
+                                sm75mma::step_qk45(acc_d[mi][t8][j], acc_m[mi][t8][j], d8, dd[mi][t8][0][j] + dd[mi][t8][1][j],
+                                                   sad[mi][0] + sad[mi][1], sc, mn);
+                                dd[mi][t8][0][j] = 0;
+                                dd[mi][t8][1][j] = 0;
+                            }
+                            if (gg == 7) {
+#pragma unroll
+                                for (int j = 0; j < 2; ++j) {
+                                    const uint8_t* bs = j ? blkS1 : blkS0;
+                                    sm75mma::super_qk45(row_sum[mi][t8][j], sm75mma::ld_h(bs), sm75mma::ld_h(bs + 2),
+                                                        acc_d[mi][t8][j], acc_m[mi][t8][j]);
+                                    acc_d[mi][t8][j] = 0.0f;
+                                    acc_m[mi][t8][j] = 0.0f;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+                for (int t8 = 0; t8 < 2; ++t8) {
+                    const int e_abs = w0 + mi * 8 + g;
+                    if (e_abs < e1) {
+                        const int row = n0 + 8 * t8 + 2 * t;
+#pragma unroll
+                        for (int j = 0; j < 2; ++j) {
+                            if (GU) {
+                                const int nf = (int) L.n_ff;
+                                const bool is_up = row + j >= nf;
+                                (is_up ? up : gate)[(size_t) e_abs * nf + (is_up ? row + j - nf : row + j)] =
+                                    row_sum[mi][t8][j];
+                            } else {
+                                out[(size_t) ent_dst[e_abs] * L.n_embd + row + j] = row_sum[mi][t8][j];
+                            }
+                        }
+                    }
+                }
+            __syncthreads();   // the wave's s_x is read until here; the next wave stages over it
+        }
+    }
+#else
+    __trap();
+#endif
+}
+
+template<int TY>
+void sm75_mma_gu(int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                 const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
+                 float* gate, float* up) {
+    const dim3 grid((unsigned) (2 * L.n_ff / kSm75Rows), (unsigned) cap_groups);
+    sm75_mma_kernel<TY, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, nullptr, X, nullptr, L, gate,
+                                                   up, nullptr, sm75_mma_min());
+}
+template<int TY>
+void sm75_mma_down(int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                   const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
+                   float* out) {
+    const dim3 grid((unsigned) (L.n_embd / kSm75Rows), (unsigned) cap_groups);
+    sm75_mma_kernel<TY, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, nullptr, ent_dst, nullptr, hq, L,
+                                                    nullptr, nullptr, out, sm75_mma_min());
+}
+
+}  // namespace
+#endif  // !__HIPCC__
+
+#if SAGUARO_KGEO_QWEN4
+#include "sm61_expert_grp.cuh"
+#endif
 template<int TG>
 void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
                float* gate, float* up) {
+#if SAGUARO_KGEO_QWEN4
+    if constexpr (TG == 8 || TG == 12 || TG == 13 || TG == 14) if (sm61_grp_launch<TG, true>(grid.y, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up)) return;
+#endif
     // SAGUARO_GU_NT512 (the port of Niko1221/Strata's c0120dde4): its gate - n_embd 2048 and a K-quant / Q8_0
     // gate/up (kSplit is false for these, so below is the kernel they run): the same rows over 16 warps a block,
     // bit-identical; the grid's x is the kernel's own, its per-row guard taking any remainder
@@ -4738,6 +5123,9 @@ template<int TD>
 void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
                  float* out) {
+#if SAGUARO_KGEO_QWEN4
+    if constexpr (TD == 8 || TD == 12 || TD == 13 || TD == 14) if (sm61_grp_launch<TD, false>(grid.y, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, nullptr)) return;
+#endif
     // SAGUARO_GU_NT512 (the port): its gate - n_embd 2048 and a K-quant / Q8_0 down (kSplit is false for these, so
     // below is the kernel they run; the Q5_1 is not in its gate): the same rows over 16 warps a block, bit-identical
     if constexpr (kGuNt512Type<TD>) {
@@ -5969,6 +6357,36 @@ bool native_expert_expdec_takes(const NativeExpertLayout& L, bool& gu, bool& dow
     return gu || down;
 }
 
+void native_expert_set_sm75_mma(int on) { g_sm75_mma = on != 0; }
+int native_expert_sm75_mma() { return sm75_mma_mode() ? 1 : 0; }
+bool native_expert_sm75_mma_takes(const NativeExpertLayout& L) { return sm75_mma_fits(L, nullptr); }
+
+// The startup line's answers (generate.cpp; the SAGUARO_ROUTE_WIN pattern): the bits, and per a layer's format
+// which kernel decode picks - the staged kernel or the per-entry one, and the first gate the latter fails when
+// the bits cover it (kql_gu_fits / kql_down_fits's own order via kql_gu_type / kql_down_type, so the two never
+// drift).  Outside the file's anonymous namespace like the entry points it serves (core/kernel_geo.hpp's
+// dispatch reaches both shape copies' definitions).
+int native_expert_kql_bits() { return kql_bits(); }
+KqlPick native_expert_kql_pick(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int had_block) {
+    KqlPick p;
+    p.k_geo_n = kGeoN;
+    p.k_geo_ff = kGeoFF;
+    const int bits = kql_bits();
+    if (bits == 0) return p;
+    NativeExpertLayout L = native_expert_layout(gu_type, d_type, n_embd, n_ff);
+    L.had_block = had_block;   // verify.cpp's own setting (the down fold; the gu half reads the same field)
+    auto why = [&](bool gu) {
+        if (g_old_kernels) return 1;
+        if (L.n_embd != kGeoN || L.n_ff != kGeoFF) return 2;
+        if (L.tail_off != 0) return 3;
+        if (L.had_block != 0) return 4;
+        return (gu ? kql_gu_type(L.gu_type) : kql_down_type(L.d_type)) ? 0 : 5;
+    };
+    if (bits & 1) { p.gu = kql_gu_fits(L); p.why_gu = p.gu ? 0 : why(true); }
+    if (bits & 2) { p.down = kql_down_fits(L); p.why_down = p.down ? 0 : why(false); }
+    return p;
+}
+
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
@@ -5995,9 +6413,49 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         check("native_expert_grouped (v2)");
         return;
     }
-    // SAGUARO_KQL (kql_gu_kernel above): either half alone, the other on the kernels below; bitwise the same outputs
+    // The sm61-grp precedence (sm61_expert_grp.cuh's sm61_grp_precedence): with SAGUARO_SM61_EXPERT_GRP=1 and
+    // SAGUARO_SM61_EXPERT_GRP_SM75=1 both on, on a compute capability 7.5 card the grouped dp4a kernel takes the
+    // calls it covers ahead of the branches below - the sm75 mma's, KQL's and V2K's, and the fused SwiGLU's - which
+    // check grp_wins and yield (the plan's precedence for the T4 A/B; the T4 defaults table is unchanged, and a P40
+    // keeps today's precedence).  False everywhere else, and in the other geo's copy there is no kernel at all.
+#if SAGUARO_KGEO_QWEN4
+    const bool grp_wins = sm61_grp_precedence(L);
+#else
+    const bool grp_wins = false;
+#endif
+    // SAGUARO_SM75_EXPERT_MMA (sm75_mma_kernel above): the groups of >= sm75_mma_min() entries on the INT8 tensor
+    // cores, the smaller ones on row_dot's bits in the same launch; the SwiGLU / q8_1 passes the KQL branch runs
+    // (v1: the separate two, else the fused one - had_block is 0 in the gate, so no rotated h), the bench's phases.
+    // It yields to the grouped kernel when the sm61-grp precedence is on (grp_wins).
+#if !defined(__HIPCC__)
+    if (sm75_mma_fits(L, s) && !grp_wins) {
+        const long long nh = (long long) cap_entries * L.n_ff;
+        if (g_exp_phase != 2) {
+#define STRATA_SM75_GU(T) if (L.gu_type == T) { sm75_mma_gu<T>(cap_groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); }
+#define STRATA_SM75_D(T) if (L.d_type == T) { sm75_mma_down<T>(cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); }
+            STRATA_SM75_GU(12) else STRATA_SM75_GU(13) else STRATA_SM75_GU(14) else STRATA_SM75_GU(8)
+#undef STRATA_SM75_GU
+            check("native_expert_grouped/gu (sm75 mma)");
+            if (g_grouped_v1) {   // the default path's SwiGLU + q8_1 passes, unchanged
+                swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, nh);
+                quantize_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);
+            } else {
+                swiglu_q8_1_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, grp_start, n_groups,
+                                                                                        (int) L.n_ff, hq);
+            }
+            check("native_expert_grouped/swiglu (sm75 mma)");
+        }
+        if (g_exp_phase == 1) return;
+        STRATA_SM75_D(12) else STRATA_SM75_D(13) else STRATA_SM75_D(14) else STRATA_SM75_D(8)
+#undef STRATA_SM75_D
+        check("native_expert_grouped/down (sm75 mma)");
+        return;
+    }
+#endif
+    // SAGUARO_KQL (kql_gu_kernel above): either half alone, the other on the kernels below; bitwise the same outputs.
+    // It yields to the grouped kernel when the sm61-grp precedence is on (grp_wins above).
     const bool kgu = kql_gu_fits(L), kdn = kql_down_fits(L);
-    if (kgu || kdn) {
+    if ((kgu || kdn) && !grp_wins) {
         const int64_t gy = (g_grouped_v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
         const long long nh = (long long) cap_entries * L.n_ff;
         if (g_exp_phase != 2) {
@@ -6055,24 +6513,28 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         return false;
 #endif
     }();
-    // Qwen3.6-35B-A3B (n_embd 2048, n_ff 512, Q4_K / Q5_K gate+up, Q5_K down): the same kernels, the geometry only sizes the grid
+    // Qwen3.6-35B-A3B (n_embd 2048, n_ff 512, Q4_K / Q5_K gate+up, Q5_K down): the same kernels, the geometry only sizes the grid.
+    // The branch yields to the grouped kernel when the sm61-grp precedence is on (grp_wins above).
     const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && L.d_type == 13;
-    if (v2k && (L.gu_type == 12 || L.gu_type == 13) &&
+    if (v2k && !grp_wins && (L.gu_type == 12 || L.gu_type == 13) &&
         (((L.d_type == 7 || L.d_type == 8) && L.n_embd == kGeoN && L.n_ff == kGeoFF) || q36geo)) {
         static const bool ts = [] { const char* v = std::getenv("SAGUARO_TSUM"); return v && v[0] == '1'; }();
         const long long nh = (long long) cap_entries * L.n_ff;
-#define STRATA_V2K(G, D) s27_launch_ts<G, D>(ts, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh)
+        // SAGUARO_RDNA_MALL: the expert stream is a main weight stream - non-temporal when the policy is on (the
+        // drafter's Q2_0 experts never reach here: V2K's gate is Q4_K / Q5_K gate-up only)
+        const int mall_nt = rdna_mall::on() ? 1 : 0;
+#define STRATA_V2K(G, D) s27_launch_ts<G, D>(ts, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh, mall_nt)
         if (q36geo) {
             // the gate/up of the V2K path (4 rows per warp, the chunk's activations in LDS) + SwiGLU/q8_1, and the old down kernel:
             // for n_ff 512 the new down kernel measured slower (15.1 vs 13.4 us per layer on gfx1201, R9700)
             if (gu_nt512()) {   // SAGUARO_GU_NT512 (the port): q36geo's n_embd is 2048 and Q4_K / Q5_K are in the commit's gate; its down takes launch_down's own NT = 512 branch
                 const dim3 g5((unsigned) (2 * L.n_ff / (16 * 4)), (unsigned) cap_groups);
-                if (L.gu_type == 12) s27_gu_kernel<12, true, 4, false, 512><<<g5, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-                else s27_gu_kernel<13, true, 4, false, 512><<<g5, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                if (L.gu_type == 12) s27_gu_kernel<12, true, 4, false, 512><<<g5, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, mall_nt);
+                else s27_gu_kernel<13, true, 4, false, 512><<<g5, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, mall_nt);
             } else {
                 const dim3 ggu((unsigned) (2 * L.n_ff / (GU_ROWS * 4)), (unsigned) cap_groups);
-                if (L.gu_type == 12) s27_gu_kernel<12, true, 4, false><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-                else s27_gu_kernel<13, true, 4, false><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                if (L.gu_type == 12) s27_gu_kernel<12, true, 4, false><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, mall_nt);
+                else s27_gu_kernel<13, true, 4, false><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, mall_nt);
             }
             s26_swiglu_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, hq, nh);
             const int dr = (!g_old_kernels && !g_no_sub16_gu) ? dn_sub_rows(13) : 8;   // Qwen4's FF 512: the 8-lane rows
@@ -6125,7 +6587,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #else
     const bool gs_layout = true;
 #endif
-    if (gs_layout && g_exp_phase == 0 && !v1 && gu_swiglu_on() && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
+    if (gs_layout && g_exp_phase == 0 && !v1 && !grp_wins && gu_swiglu_on() && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
         switch (L.gu_type) {
 #define STRATA_GS(T) case T: gs_done = launch_gu_swiglu<T>(L, gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq); break;
             STRATA_GU_FMTS(STRATA_GS)
@@ -6698,6 +7160,11 @@ namespace strata::kernels {
     KGX(void, native_expert_set_expdec_params, (const NativeExpertExpdecParams& p), (p)) \
     KGX(NativeExpertExpdecParams, native_expert_expdec_params, (), ()) \
     KGX(bool, native_expert_expdec_takes, (const NativeExpertLayout& L, bool& gu, bool& down), (L, gu, down)) \
+    KGX(void, native_expert_set_sm75_mma, (int on), (on)) \
+    KGX(int, native_expert_sm75_mma, (), ()) \
+    KGX(bool, native_expert_sm75_mma_takes, (const NativeExpertLayout& L), (L)) \
+    KGX(int, native_expert_kql_bits, (), ()) \
+    KGX(KqlPick, native_expert_kql_pick, (int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int had_block), (gu_type, d_type, n_embd, n_ff, had_block)) \
     KGX(bool, gemm_iq_f16_grouped, (int ty, const void* W, size_t expert_bytes, int n_out, int K, const void* X, int ldx, const int32_t* bounds, int n_experts, int max_rows, float* Y, int ldy, void* stream), (ty, W, expert_bytes, n_out, K, X, ldx, bounds, n_experts, max_rows, Y, ldy, stream)) \
     KGX(void, iq_set_old_kernels, (bool old), (old)) \
     KGX(bool, iq_old_kernels, (), ())
