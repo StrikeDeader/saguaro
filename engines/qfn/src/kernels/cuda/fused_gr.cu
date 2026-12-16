@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <type_traits>
+#include <unordered_map>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2255,11 +2256,40 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_fast_kernel(GrMulti m, const
     if (m.a[0].q8_mixed != nullptr) gr_q8_tail(m, d0);   // S26 SAGUARO_QFUSE
 }
 
+#if !defined(__HIPCC__)
+#include "hc_p40.cuh"
+std::unordered_map<const void*, HcP40Pack>& hc_p40_registry() {
+    static std::unordered_map<const void*, HcP40Pack> r;
+    return r;
+}
+// true: launched (both projections have their packed copy; the inject rows are in the down copy, or there are none)
+template <int T> bool launch_hc_p40(const GrMulti& m, float* part, float* ssg, cudaStream_t st, unsigned long long* stamp_buf, int stamp_i0) {
+    if constexpr (!kHcP40Shape) return false;
+    else {
+        const auto& reg = hc_p40_registry();
+        if (reg.empty()) return false;
+        const FusedGrArgs& a = m.a[0];
+        const auto dn = reg.find(a.q8_down), up = reg.find(a.q8_up);
+        if (dn == reg.end() || up == reg.end() || a.up_type != 8) return false;
+        const bool inj = a.q8_inject != nullptr;
+        if (inj ? dn->second.rows != LR + HC || a.q8_inject != a.q8_down + (size_t) LR * (D / 32) * Q8B : a.w_inject != nullptr) return false;
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+        hc_p40_down<T><<<dim3(LR / (WARPS * 4) + (inj ? 1 : 0), Q8_NKC), THREADS, 0, st>>>(m, dn->second.w, dn->second.rows, part, ssg);
+        hc_p40_mid<T><<<2 * T, LR / 2 + HC / 2, 0, st>>>(m, part, ssg);
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+        hc_p40_up<T><<<UPM_BLOCKS, 128, 0, st>>>(m, up->second.w);
+        return true;
+    }
+}
+#endif
 template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cudaStream_t st, unsigned long long* stamp_buf,
                                   int stamp_i0) {
     // SAGUARO_HC_Q8_COALESCED is NOT pushed here: q8_coal_init runs at engine init (Verifier::init), never from a
     // launch path - a cudaMemcpyToSymbol inside a graph capture fails on HIP.  g_q8_coal's device default (0) is
     // what the kernels read until then, so the off path is the 2-byte read exactly as bl38 shipped it.
+#if !defined(__HIPCC__)
+    if (launch_hc_p40<T>(m, part, ssg, st, stamp_buf, stamp_i0)) return;
+#endif
     static const bool ts = [] { const char* v = std::getenv("SAGUARO_TSUM"); return v && v[0] == '1'; }();
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
     if (ts) gr_down_q8_fast_kernel<T, 4><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
@@ -2319,6 +2349,37 @@ void fused_gr_set_fast(int on) { g_gr_fast = on; }
 // on the 9070 XT, at the switch's default 0.  The off path copies nothing: g_q8_coal's device default is already
 // 0, so a card that has not asked for the coalesced read (the T4 box among them) runs exactly the kernels it ran
 // before, byte for byte.  Per device (a layer split's stages each run the read on their own card) and idempotent.
+void* hc_p40_pack(const void* q8, int rows, bool up) {
+#if defined(__HIPCC__)
+    (void) q8; (void) rows; (void) up;
+    return nullptr;
+#else
+    if constexpr (!kHcP40Shape) return nullptr;
+    else {
+        static const bool off = [] { const char* v = std::getenv("SAGUARO_HC_P40"); return v != nullptr && v[0] == '0'; }();
+        int dev = 0, major = 0;
+        if (off || q8 == nullptr || (up ? rows != D : rows != LR && rows != LR + HC) || cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || major != 6 ||
+            hc_p40_registry().count(q8)) return nullptr;
+        const size_t bytes = up ? (size_t) D * (LR + 16) : (size_t) rows * (D + D / 32 * 4);
+        void* out = nullptr;
+        if (cudaMalloc(&out, bytes) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+        if (up) hc_p40_pack_up<<<D * 32 / 256, 256>>>((const uint8_t*) q8, (uint8_t*) out);
+        else hc_p40_pack_down<<<(unsigned) ((size_t) rows * Q8_NKC * 32 + 255) / 256, 256>>>((const uint8_t*) q8, (uint8_t*) out, rows);
+        if (cudaDeviceSynchronize() != cudaSuccess) { cudaGetLastError(); cudaFree(out); return nullptr; }
+        hc_p40_registry()[q8] = HcP40Pack{(const uint8_t*) out, rows};
+        return out;
+    }
+#endif
+}
+void hc_p40_forget(const void* q8) {
+#if !defined(__HIPCC__)
+    hc_p40_registry().erase(q8);
+#else
+    (void) q8;
+#endif
+}
+
 void q8_coal_init() {
     int dev = 0;
     cudaGetDevice(&dev);
@@ -3191,6 +3252,8 @@ bool fused_gr_read_persist(const FusedGrArgs*, int, void*) { return false; }
     KGX(bool, fused_gr_read_multi, (const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,                    \
                                   unsigned long long* stamp_buf, int stamp_i0), (a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0)) \
     KGX(void, fused_gr_set_fast, (int on), (on))                                                                         \
+    KGX(void*, hc_p40_pack, (const void* q8, int rows, bool up), (q8, rows, up))                                         \
+    KGX(void, hc_p40_forget, (const void* q8), (q8))                                                                     \
     KGX(void, q8_coal_init, (), ())                                                                                      \
     KGX(void, fused_gr_check, (), ())                                                                                    \
     KGX(int, fused_gr_variant, (), ())                                                                                   \

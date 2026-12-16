@@ -133,6 +133,93 @@ inline bool launch(const int8_t* qs, const half* d, const Q81Block* x, float* y,
     return true;
 }
 
+// The same planes and shared activations with the GGUF-layout kernel's order of additions, so its bits (n_in a multiple of
+// 1024). There part p of a row (8 bytes and their scale) belongs to lane p % 32 of warp p / 32 % 4: a thread folds its parts
+// in ascending order, a lane adds the four warps in order, and the warp's tree pairs lanes 16, 8, 4, 2 and 1 apart. Here a
+// thread stands for two neighbouring lanes - the 16 bytes it loads are theirs - and the tree's last step adds its own two sums.
+constexpr int XT = 16;   // threads a row
+template<int NCOLS>
+__launch_bounds__(THREADS)
+__global__ void kernel_exact(const int8_t* __restrict__ qs, const half* __restrict__ dpl, const Q81Block* __restrict__ x,
+                             float* __restrict__ y, int n_in, int n_out) {
+    extern __shared__ int4 q8sm60_smem[];
+    int8_t* sx = reinterpret_cast<int8_t*>(q8sm60_smem);
+    float* sd = reinterpret_cast<float*>(sx + std::size_t(NCOLS) * n_in);
+    const int nb = n_in / 32;
+    for (int b = int(threadIdx.x); b < NCOLS * nb; b += THREADS) {
+        const Q81Block* xb = x + b;
+        const int* src = reinterpret_cast<const int*>(xb->qs);
+        int* dst = reinterpret_cast<int*>(sx + std::size_t(b) * 32);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) dst[i] = src[i];
+        sd[b] = __low2float(xb->ds);
+    }
+    __syncthreads();
+    constexpr int RPB = THREADS / XT;
+    const int lane = int(threadIdx.x) % XT, rloc = int(threadIdx.x) / XT;
+    const int its = n_in / 1024;
+    const int groups = (n_out + RPB - 1) / RPB;
+    for (int g = int(blockIdx.x); g < groups; g += int(gridDim.x)) {
+        const int row = g * RPB + rloc;
+        float r0[NCOLS], r1[NCOLS];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) r0[j] = r1[j] = 0.0f;
+        if (row < n_out) {
+            const int4* w = reinterpret_cast<const int4*>(qs + std::size_t(row) * n_in) + lane;
+            const half* d = dpl + std::size_t(row) * nb + (lane >> 1);
+            for (int v = 0; v < 4; ++v) {
+                float t0[NCOLS], t1[NCOLS];
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) t0[j] = t1[j] = 0.0f;
+                for (int it = 0; it < its; ++it) {
+                    const int c = XT * v + 4 * XT * it;
+                    const int4 wv = __ldg(w + c);
+                    const float dw = __half2float(d[c >> 1]);
+#pragma unroll
+                    for (int j = 0; j < NCOLS; ++j) {
+                        const int4 xv = reinterpret_cast<const int4*>(sx + std::size_t(j) * n_in)[lane + c];
+                        const float dd = __fmul_rn(dw, sd[j * nb + ((lane + c) >> 1)]);
+                        t0[j] = __fmaf_rn(dd, float(STRATA_DP4A(wv.y, xv.y, STRATA_DP4A(wv.x, xv.x, 0))), t0[j]);
+                        t1[j] = __fmaf_rn(dd, float(STRATA_DP4A(wv.w, xv.w, STRATA_DP4A(wv.z, xv.z, 0))), t1[j]);
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) { r0[j] += t0[j]; r1[j] += t1[j]; }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            float a = r0[j], b = r1[j];
+#pragma unroll
+            for (int o = XT / 2; o > 0; o >>= 1) { a += __shfl_xor_sync(0xffffffffu, a, o, 32); b += __shfl_xor_sync(0xffffffffu, b, o, 32); }
+            if (lane == 0 && row < n_out) y[std::size_t(j) * n_out + row] = a + b;
+        }
+    }
+}
+
+template<int NCOLS>
+void launch_exact_n(const int8_t* qs, const half* d, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
+    const int groups = (n_out + THREADS / XT - 1) / (THREADS / XT);
+    const int grid = (std::min)(groups, sm_count() * blocks_per_sm());
+    kernel_exact<NCOLS><<<unsigned(grid), THREADS, smem_bytes(NCOLS, n_in), s>>>(qs, d, x, y, n_in, n_out);
+}
+// false: a shape kernel_exact does not take
+inline bool launch_exact(const int8_t* qs, const half* d, const Q81Block* x, float* y, int n_in, int n_out, int ncols,
+                         cudaStream_t s) {
+    if (n_in % 1024 != 0 || ncols < 1 || ncols > 8 || smem_bytes(ncols, n_in) > MAX_SMEM) return false;
+    switch (ncols) {
+        case 1: launch_exact_n<1>(qs, d, x, y, n_in, n_out, s); break;
+        case 2: launch_exact_n<2>(qs, d, x, y, n_in, n_out, s); break;
+        case 3: launch_exact_n<3>(qs, d, x, y, n_in, n_out, s); break;
+        case 4: launch_exact_n<4>(qs, d, x, y, n_in, n_out, s); break;
+        case 5: launch_exact_n<5>(qs, d, x, y, n_in, n_out, s); break;
+        case 6: launch_exact_n<6>(qs, d, x, y, n_in, n_out, s); break;
+        case 7: launch_exact_n<7>(qs, d, x, y, n_in, n_out, s); break;
+        default: launch_exact_n<8>(qs, d, x, y, n_in, n_out, s); break;
+    }
+    return true;
+}
+
 // GGUF Q8_0 blocks (34 bytes, 2-byte aligned) -> the packed planes, on the device (the head's 0.6 GiB stays off the host)
 __global__ void pack_kernel(const Q80Block* __restrict__ blocks, int8_t* __restrict__ qs, half* __restrict__ d,
                             std::size_t count) {

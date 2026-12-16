@@ -2113,7 +2113,7 @@ __global__ void native_q8_0_packed_kernel(const int8_t* __restrict__ qs, const h
     }
 }
 
-struct Q8Packed { const int8_t* qs; const half* d; int n_in, n_out; };
+struct Q8Packed { const int8_t* qs; const half* d; int n_in, n_out; bool exact = false; };   // exact: the GGUF layout's bits (native_q8_0_sm60_pack_exact)
 std::unordered_map<const void*, Q8Packed>& q8_packed_registry() {
     static std::unordered_map<const void*, Q8Packed> registry;
     return registry;
@@ -2150,6 +2150,12 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
             validate_pointer(x_q8_1);
             validate_pointer(y);
             validate_stream(stream);
+            if (found->second.exact) {
+                if (!q8sm60::launch_exact(found->second.qs, found->second.d, static_cast<const Q81Block*>(x_q8_1), y, n_in,
+                                          n_out, ncols, static_cast<cudaStream_t>(stream))) return false;
+                launch_check();
+                return true;
+            }
             if (q8sm60::launch(found->second.qs, found->second.d, static_cast<const Q81Block*>(x_q8_1), y, n_in,
                                n_out, ncols, static_cast<cudaStream_t>(stream))) {
                 launch_check();
@@ -2350,6 +2356,14 @@ bool native_q8_0_sm60_pack(const void* weights, int n_in, int n_out, const char*
 }
 bool native_q8_0_sm60_pack_quiet(const void* weights, int n_in, int n_out, const char* what) {
     return q8_sm60_pack_impl(weights, n_in, n_out, what, true);
+}
+
+bool native_q8_0_sm60_pack_exact(const void* weights, int n_in, int n_out, const char* what) {
+    if (n_in % 1024 != 0 || !q8_sm60_pack_impl(weights, n_in, n_out, what, true)) return false;
+#if !defined(__HIPCC__)
+    q8_packed_registry()[weights].exact = true;
+#endif
+    return true;
 }
 
 namespace {

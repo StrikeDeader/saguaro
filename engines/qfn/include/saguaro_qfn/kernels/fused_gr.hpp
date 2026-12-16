@@ -79,6 +79,11 @@ void fused_gr_set_fast(int on);
 /// path (the default) copies nothing, so the Q8 read's 2-byte path - what the T4 box runs - is untouched; per device
 /// and idempotent, so a layer split's stages each get their own card's symbol.
 void q8_coal_init();
+/// P40 (hc_p40.cuh): a second copy of a Q8_0 hc down (`rows` = hc_lr, or hc_lr + hc with the inject rows behind it) or up
+/// projection in the order the Pascal read takes it. Returns the copy (the caller frees it after hc_p40_forget) or null
+/// (another card or shape, SAGUARO_HC_P40=0, no VRAM): fused_gr_read_multi then reads the GGUF's blocks as before.
+void* hc_p40_pack(const void* q8, int rows, bool up);
+void hc_p40_forget(const void* q8);
 /// The multi read's variants (#315; not main's opt-in SAGUARO_GR_V3 read, which sums in another order), all computing
 /// every output with the plain read's operations in its order, so bitwise the plain read's and the single-token
 /// read's: plain (0.1.31's default: the norm one block per token, the down projection on 41 blocks), split (the norm

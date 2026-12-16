@@ -116,6 +116,8 @@ void native_q8_0_packed_unregister(const void* gguf_weights);
 /// native_q8_0_sm60_pack_quiet is the same with no line for a success (the caller sums several up).
 bool native_q8_0_sm60_pack(const void* weights, int n_in, int n_out, const char* what);
 bool native_q8_0_sm60_pack_quiet(const void* weights, int n_in, int n_out, const char* what);
+/// As _quiet, for a matrix the GGUF-layout kernels served so far: its products keep their bits (n_in a multiple of 1024).
+bool native_q8_0_sm60_pack_exact(const void* weights, int n_in, int n_out, const char* what);
 /// The same for a matrix that nothing but native_mmvq reads (the MTP drafter's draft head subset): where every column
 /// count takes the Pascal kernel and the planes stay 16-byte aligned, they replace the GGUF blocks in the matrix's own
 /// allocation (the same byte count, staged through the host: no second copy); otherwise a packed copy as
