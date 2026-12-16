@@ -175,11 +175,13 @@ inline bool sm61_grp_precedence(const NativeExpertLayout& L) {
     const bool dn = L.d_type == 8 || L.d_type == 12 || L.d_type == 13 || L.d_type == 14;
     return gu && dn && L.down_off % 16 == 0;
 }
+#include "expert_p40.cuh"
 template<int T, bool GU>
 bool sm61_grp_launch(unsigned gy, cudaStream_t s, const unsigned long long* gp, const int32_t* gs, const int32_t* ng, const int32_t* ent,
                      const block_q8_1* x, const NativeExpertLayout& L, float* o0, float* o1) {
     if (!sm61_expert_grp_on() || L.n_embd != kGeoN || L.n_ff != kGeoFF || L.tail_off || kGeoN != 2048) return false;
     if (!sm61_grp_cc_ok() || L.down_off % 16 != 0) return false;   // the host's half of the alignment: fall through
+    if (sm61_grp_dev_class() != 3 && p40_expert_launch<T, GU>(gy, s, gp, gs, ng, ent, x, L, o0, o1)) return true;   // the same values, fewer stalls
     constexpr int W = GU ? 16 : 8, RB = GU ? 16 : 32;
     const unsigned rows = (unsigned) (GU ? 2 * L.n_ff : L.n_embd);
     sm61_grp_kernel<T, GU, W, RB><<<dim3(rows / RB, gy), W * RB, 0, s>>>(gp, gs, ng, ent, x, L, o0, o1);
