@@ -2171,6 +2171,9 @@ bool scores_thread_on() {
     return ok[dev] == 1;
 }
 
+#if !defined(__HIPCC__)
+#include "scores_p40.cuh"
+#endif
 bool scores_halve_on() {
     static const int env = [] { const char* v = std::getenv("SAGUARO_SCORES_HALVE"); return v ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
     if (env >= 0) return env != 0;
@@ -2205,6 +2208,13 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
         // QSAROWS: SAGUARO_QSA_ROWS=1 (exactly) takes block_scores_rows_kernel for calls of up to 4 queries - the same bits
         static const bool rows_env = [] { const char* v = std::getenv("SAGUARO_QSA_ROWS"); return v != nullptr && v[0] == '1' && v[1] == '\0'; }();
         if (rows_env && qsa_block_scores_rows(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream)) return;
+#if !defined(__HIPCC__)
+        if (!f16 && scores_p40(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores, (cudaStream_t) stream)) {   // Pascal: the same bits
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores p40: %s\n", cudaGetErrorString(e)); std::exit(1); }
+            return;
+        }
+#endif
         static std::atomic<bool> halve_said{false};
         if (scores_halve_on() && f16) idx_fp16_pass_over(halve_said, "halving (SAGUARO_SCORES_HALVE)");   // the multi kernel: the same bits
         else if (scores_halve_on()) {   // Turing: block_scores_halve_kernel, the same bits
@@ -3124,6 +3134,8 @@ __global__ void __launch_bounds__(TK_T) block_topk_sample_kernel(const float* __
     }
 }
 
+#include "topk_p40.cuh"
+
 // The prompt path's one-read top-k: SAGUARO_TOPK_SAMPLE=0 / 1 forces it off / on for any card; unset it is a Turing kernel
 // of the series (on by default on a 7.5 card since K1; SAGUARO_SM75_PERF=0 puts it back).  (As submitted in #2093 it was on for every CUDA card; same ids, but only measured
 // on an RTX 2080 Ti, so the other cards keep the wide kernel.)
@@ -3224,6 +3236,10 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
             block_topk_sample_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
             block_topk_wide_kernel<true><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
         } else
+#endif
+#if !defined(__HIPCC__)
+        if (topk_p40_on()) block_topk_p40_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        else
 #endif
         block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     } else

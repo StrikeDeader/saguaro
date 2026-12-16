@@ -772,6 +772,9 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
 #pragma unroll
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
+#if !defined(__HIPCC__)
+#include "attn_p40.cuh"
+#endif
 #endif  // STRATA_ATTN_PRE75_BUILT
 
 __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict__ part_acc,
@@ -1007,6 +1010,9 @@ int attn_merge_v2() {
         const char* v = std::getenv("SAGUARO_ATTN_MERGE_V2");
         return v != nullptr && *v != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
+#if defined(STRATA_ATTN_PRE75_BUILT) && !defined(__HIPCC__)
+    if (env < 0 && attn_p40_on()) return 1;   // Pascal: 25 -> 18 us at four queries, and the drafter's 512 chunks are not walked
+#endif
     return env >= 0 ? env : (daily_attn() ? 1 : 0);
 }
 
@@ -1096,6 +1102,12 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     if (kernel < 0 && kv_mode == 1 && attn_v3_on())   // (the parity harness names its kernel: never the environment)
         attn_chunk_q8_v3_kernel<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
                                                           scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    else
+#endif
+#if defined(STRATA_ATTN_PRE75_BUILT) && !defined(__HIPCC__)
+    if (kernel < 0 && kv_mode == 1 && pre && attn_p40_on())   // Pascal: pre75's bits with the scales and rows in shared memory
+        attn_chunk_p40<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc,
+                                                 part_m, part_l, n_chunks, (int) cap, stride);
     else
 #endif
     if (kv_mode == 3)
