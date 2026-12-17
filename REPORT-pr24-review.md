@@ -10,7 +10,10 @@ Commits on top of the PR base:
 |---|---|
 | `5bef960aed` | step 3 - the `SAGUARO_SM61_DENSE_MMQ_SKIP` / `SAGUARO_PREFILL_MMQ_SKIP` class exclusion + its test + registration |
 | `2d181da86d` | step 4a - merge `saguaro/q1-bf16-kl-harness` (the BF16-reference KL harness: `tools/qfn/bf16_ref.py`, the `tools/qfn/kl.py` it drives) |
-| (this commit) | step 5 + the report |
+| `322b2aab71` | step 5 + the report |
+| `acbc64ef37` | fix pass (REVIEW-RESULT F1) - `kl.py`'s 99.9th-percentile KL: `summary()`'s `kl_p999`, the table's `KL p99.9` column, the BF16 ranking's `p99.9`, `--json`'s `kl_p999` |
+| `18f794a8bd` | fix pass (REVIEW-RESULT F2) - the 8K/32K/128K KL depth set `tools/qfn/kl-set-qwen4-depths.json` + its generator `tools/qfn/make_kl_depths.py` |
+| (this commit) | fix pass - this report: the N1 cite (CMakeLists.txt:2632), §4's KL arms on the depth set, the open questions' resolutions (F1/F2 done, the `hc_*` no-op noted) |
 
 ---
 
@@ -69,7 +72,7 @@ this route - see open questions.)
 
 - **Compile gate**: the whole function and its call site sit under
   `#if defined(SAGUARO_PREFILL_MMQ) && !defined(__HIPCC__) && defined(SAGUARO_PRE75_BUILD)` (gemm.cu:1694, 1877).
-  - `SAGUARO_PREFILL_MMQ` is the compile-def set for CUDA builds (`engines/qfn/CMakeLists.txt:2626`, inside
+  - `SAGUARO_PREFILL_MMQ` is the compile-def set for CUDA builds (`engines/qfn/CMakeLists.txt:2632`, inside
     `SAGUARO_NATIVE_EXPERTS` + `SAGUARO_ENABLE_CUDA`); the CMake *option* of the same name (CMakeLists.txt:103,
     requires HIP, CMakeLists.txt:154-155) is a separate opt-in for the fused-MoE sources and does not gate this.
   - `SAGUARO_PRE75_BUILD` is directory-wide in a pre-sm_75 build (`CMakeLists.txt:398`, `add_compile_definitions`
@@ -182,28 +185,35 @@ branch (the `saguaro/q1-bf16-kl-harness` merge, step 4a).
 ### A. The BF16 reference - once, CPU, no GPU (on the box holding the ~70 GB checkpoint)
 
 ```
-python3 tools/qfn/bf16_ref.py --model <BF16_QWEN4_DIR> --out <REF_DIR> --set tools/qfn/kl-set-qwen4.json --dry-run   # the plan + the model check, touches nothing
-python3 tools/qfn/bf16_ref.py --model <BF16_QWEN4_DIR> --out <REF_DIR> --set tools/qfn/kl-set-qwen4.json
+python3 tools/qfn/bf16_ref.py --model <BF16_QWEN4_DIR> --out <REF_DIR> --set tools/qfn/kl-set-qwen4-depths.json --dry-run   # the plan + the model check, touches nothing
+python3 tools/qfn/bf16_ref.py --model <BF16_QWEN4_DIR> --out <REF_DIR> --set tools/qfn/kl-set-qwen4-depths.json
 ```
 
-6 prompts, 100286 tokens, 6178 scored positions (the frozen `kl-set-qwen4.json`).  Probe the runtime first with
-`--only prose-ops --cap 64`; `--dtype fp32` gives a higher-precision reference.  Writes a `kl.py` reference directory
+3 prompts - `yaml-8k` / `code-cpp-32k` / `prose-ops-128k` at exactly 8192 / 32768 / 131072 tokens, 172032 tokens,
+3090 scored positions (`tools/qfn/kl-set-qwen4-depths.json`, derived from the frozen `kl-set-qwen4.json` by
+`tools/qfn/make_kl_depths.py` - the 8K/32K/128K the plan places the KL arms at; the frozen set's 6 prompts of
+~9.5K-29K stay for the per-document detail the plan does not ask for).  Probe the runtime first with
+`--only yaml-8k --cap 64` (the 128K prompt's CPU forward is the long pole); `--dtype fp32` gives a
+higher-precision reference.  Writes a `kl.py` reference directory
 (`logpos.tsv`, `first.<k>`, `meta.json` with `bf16_reference: true`).
 
 ### B. P40 (GPU 1) KL arms - per quant Q in {UD-Q4_K_XL: `<P40_CFG_Q4>`, UD-Q6_K: `<P40_CFG_Q6>`}
 
 ```
-python3 tools/qfn/kl.py run --config <P40_CFG_Q> --set tools/qfn/kl-set-qwen4.json --out <RUN_Q>_off  --env SAGUARO_SM61_DENSE_MMQ=0
-python3 tools/qfn/kl.py run --config <P40_CFG_Q> --set tools/qfn/kl-set-qwen4.json --out <RUN_Q>_on   --env SAGUARO_SM61_DENSE_MMQ=1
-python3 tools/qfn/kl.py run --config <P40_CFG_Q> --set tools/qfn/kl-set-qwen4.json --out <RUN_Q>_skip --env SAGUARO_SM61_DENSE_MMQ=1 --env SAGUARO_SM61_DENSE_MMQ_SKIP=ssm_beta_alpha,attn_k,attn_q,attn_qkv_gate
+python3 tools/qfn/kl.py run --config <P40_CFG_Q> --set tools/qfn/kl-set-qwen4-depths.json --out <RUN_Q>_off  --env SAGUARO_SM61_DENSE_MMQ=0
+python3 tools/qfn/kl.py run --config <P40_CFG_Q> --set tools/qfn/kl-set-qwen4-depths.json --out <RUN_Q>_on   --env SAGUARO_SM61_DENSE_MMQ=1
+python3 tools/qfn/kl.py run --config <P40_CFG_Q> --set tools/qfn/kl-set-qwen4-depths.json --out <RUN_Q>_skip --env SAGUARO_SM61_DENSE_MMQ=1 --env SAGUARO_SM61_DENSE_MMQ_SKIP=ssm_beta_alpha,attn_k,attn_q,attn_qkv_gate
 python3 tools/qfn/kl.py compare <REF_DIR> <RUN_Q>_off <RUN_Q>_on <RUN_Q>_skip --prompts
 ```
 
-`compare` prints, per arm and per prompt + `ALL`, ranked by closeness to BF16: **mean KL** (`KL mean`), **KL p99**,
-**KL max**, **top-1** and **flips** (the top-1 change rate = `flips`/`pos` = 1 - top1), confident top-1, PPL/dPPL and
-the first-token KL.  Confirm the arm from `<RUN_Q>_on/engine.log`: the skip line
+The 128K prompt needs the engine's context >= 131072 (the read-speed arm's 131072 depth asks the same of the
+config).  `compare` prints, per arm and per prompt + `ALL`, ranked by closeness to BF16: **mean KL** (`KL mean`),
+**KL p99**, **KL p99.9**, **KL max**, **top-1** and **flips** (the top-1 change rate = `flips`/`pos` = 1 - top1),
+confident top-1, PPL/dPPL and the first-token KL; the BF16 ranking line carries `p99.9` beside `p99`, and
+`compare --json` writes `kl_p999` in every summary.  Confirm the arm from `<RUN_Q>_on/engine.log`: the skip line
 ("SAGUARO_SM61_DENSE_MMQ_SKIP: ... stay on the FP16 route") and the MMQ-on line ("the Q8_0 dense projections read the
-prompt through the int8 MMQ").
+prompt through the int8 MMQ").  Note the skip arm's effective exclusions on Qwen4 are `attn_k`, `attn_q`,
+`attn_qkv_gate` - `ssm_beta_alpha` and the `hc_*` classes never reach either MMQ route (open question 3).
 
 ### C. P40 read speed - 8K/32K/128K, per arm (`speed.py` inherits the shell env; set the arm per invocation)
 
@@ -219,9 +229,9 @@ PR's "+13-15 %" is this reading.  (It samples VRAM with `nvidia-smi`; that is th
 ### D. mortar's HIP path - the same three arms (runtime enable `SAGUARO_DENSE_MMQ`, skip `SAGUARO_PREFILL_MMQ_SKIP`)
 
 ```
-python3 tools/qfn/kl.py run --config <HIP_CFG_Q> --set tools/qfn/kl-set-qwen4.json --out <HRUN_Q>_off  --env SAGUARO_DENSE_MMQ=0
-python3 tools/qfn/kl.py run --config <HIP_CFG_Q> --set tools/qfn/kl-set-qwen4.json --out <HRUN_Q>_on   --env SAGUARO_DENSE_MMQ=1
-python3 tools/qfn/kl.py run --config <HIP_CFG_Q> --set tools/qfn/kl-set-qwen4.json --out <HRUN_Q>_skip --env SAGUARO_DENSE_MMQ=1 --env SAGUARO_PREFILL_MMQ_SKIP=ssm_beta_alpha,attn_k,attn_q,attn_qkv_gate
+python3 tools/qfn/kl.py run --config <HIP_CFG_Q> --set tools/qfn/kl-set-qwen4-depths.json --out <HRUN_Q>_off  --env SAGUARO_DENSE_MMQ=0
+python3 tools/qfn/kl.py run --config <HIP_CFG_Q> --set tools/qfn/kl-set-qwen4-depths.json --out <HRUN_Q>_on   --env SAGUARO_DENSE_MMQ=1
+python3 tools/qfn/kl.py run --config <HIP_CFG_Q> --set tools/qfn/kl-set-qwen4-depths.json --out <HRUN_Q>_skip --env SAGUARO_DENSE_MMQ=1 --env SAGUARO_PREFILL_MMQ_SKIP=ssm_beta_alpha,attn_k,attn_q,attn_qkv_gate
 python3 tools/qfn/kl.py compare <REF_DIR> <HRUN_Q>_off <HRUN_Q>_on <HRUN_Q>_skip --prompts
 ```
 
@@ -230,8 +240,9 @@ python3 tools/qfn/kl.py compare <REF_DIR> <HRUN_Q>_off <HRUN_Q>_on <HRUN_Q>_skip
 MMQ's runtime enable is `SAGUARO_DENSE_MMQ` (gemm.cu:1623) - `SAGUARO_PREFILL_MMQ` at runtime (prefill.cpp:1435)
 gates the *routed-expert* MMQ, a different path.  The commands use the dense one, which is what PR #24 mirrors.
 
-**Metric mapping**: mean KL -> `KL mean`; top-1 change rate -> `flips`/`pos`; read speed -> `speed.py` prompt-read
-tok/s.  The 99.9th-percentile KL is **not** a printed column - see open questions.
+**Metric mapping**: mean KL -> `KL mean`; 99.9th-percentile KL -> `KL p99.9` (the table's column, the BF16
+ranking's `p99.9`, and `kl_p999` in `compare --json`); top-1 change rate -> `flips`/`pos` (= 1 - `top1`); read
+speed -> `speed.py` prompt-read tok/s.
 
 ## 5. CPU tests run and their results
 
@@ -254,6 +265,11 @@ a generous timeout.
 
 `serve/test_legacy_env_warn.py` was **not** run (the plan names the six above; it checks the same `env_switches.py`
 currency that `--check` already confirmed).
+
+The fix pass (REVIEW-RESULT's F1/F2, commits `acbc64ef37` / `18f794a8bd`) added CPU-only verifications of its own -
+`py_compile`, `summary()`'s percentiles, a synthetic reference + runs through `kl.py compare`, an independent
+re-derivation of the depth set with `kl.cuts`, and both harness tools' `--dry-run` over the new set; FIX-REPORT.md
+maps each finding to its fix.
 
 ## What changed - files
 
@@ -293,7 +309,10 @@ Step 4a (commit `2d181da86d`, the merge): `tools/qfn/bf16_ref.py` (new), `tools/
 ## GPU work left to the manager (not run here)
 
 1. **The item-4 card check**: the BF16 reference (A), the P40 KL arms + compare (B), the P40 read-speed arms (C),
-   mortar's HIP arms (D) - for UD-Q4_K_XL and UD-Q6_K.
+   mortar's HIP arms (D) - for UD-Q4_K_XL and UD-Q6_K.  The KL arms run the depth set
+   (`tools/qfn/kl-set-qwen4-depths.json`): the engine's context must be >= 131072 for the 128K prompt, and the
+   reference's 128K CPU forward is the long pole (probe with `--only yaml-8k --cap 64` first).  The plan's
+   99.9th-percentile metric is in place (`KL p99.9` / `kl_p999`, fix pass F1) - the KL arms can run as-is.
 2. **A CUDA / HIP build** of the engine to compile-verify `gemm.cu` (no `nvcc`/`hipcc` in this worktree, so the C++
    changes are verified by reading, the host header's `g++` compile, and the `check_pre75` / `check_hip_compat` source
    scans - not by a full build).
@@ -302,20 +321,25 @@ Step 4a (commit `2d181da86d`, the merge): `tools/qfn/bf16_ref.py` (new), `tools/
 
 ## Open questions
 
-1. **99.9th-percentile KL**: `kl.py compare` prints `KL mean`, `KL p99` (99th) and `KL max` - the plan's
-   99.9th-percentile is not a printed column, and `--json` carries the summaries, not the raw per-position KLs.  p99
-   and max bracket it.  An exact p99.9 would be a one-line addition to `summary()` (`tools/qfn/kl.py:442`, beside
-   `kl_p99`: `s[int(0.999 * (len(s) - 1))]`); the harness was left unmodified because item 4 scopes this step to the
-   commands.  Decide whether p99 + max suffice or p99.9 must be added.
-2. **"8K/32K/128K" vs the frozen KL set**: `kl-set-qwen4.json` holds 6 prompts of ~9.5K-29K tokens (no 128K), so the
-   KL arms report per prompt + `ALL` over that range.  "8K/32K/128K" matches the PR's *speed*-benchmark lengths, so it
-   is mapped to `speed.py --depths 8192,32768,131072`; the KL uses the frozen set.  If the KL is wanted at exactly
-   8K/32K/128K, the prompt set would need those lengths.
-3. **`ssm_beta_alpha` is a no-op on the Qwen4 prompt path**: `ssm_beta`/`ssm_alpha` run through `bf16_proj` ->
-   `Gemm::bf16` (prefill.cpp:4451/4453), not the MMQ route, so the arm's effective exclusions are `attn_k`, `attn_q`,
-   `attn_qkv_gate` (-> `attn_qkv` + `attn_gate`).  The knob still recognises `ssm_beta_alpha` (harmless where nothing
-   reaches MMQ).  Confirm this is what the manager intends, or whether the GDN-gate Q8_0 rows (read by `gdn_ab_multi_q8`,
-   a different path) are also meant to be excluded.
+1. **99.9th-percentile KL - done (fix pass, `acbc64ef37`)**: `summary()` now carries `kl_p999` beside `kl_p99`
+   (`s[int(0.999 * (len(s) - 1))]`, the same index rule as p99); `compare`'s table has the `KL p99.9` column, the BF16
+   ranking prints `p99.9` beside `p99`, and `--json` carries `kl_p999` in every summary - the plan's per-arm metric is
+   in place before the KL arms run.
+2. **"8K/32K/128K" vs the frozen KL set - done (fix pass, `18f794a8bd`)**: `tools/qfn/kl-set-qwen4-depths.json`
+   (generator `tools/qfn/make_kl_depths.py`, derived from the frozen set alone - no tokenizer, no engine):
+   `yaml-8k` / `code-cpp-32k` / `prose-ops-128k` at exactly 8192 / 32768 / 131072 tokens, the tails and scored windows
+   the frozen prompts' (1030 each, <= short_read 1038, the engine's split unchanged); §4's KL arms now run it.  The
+   128K prompt needs the engine's context >= 131072 - the read-speed arm's 131072 depth asks the same.  "8K/32K/128K"
+   still maps to `speed.py --depths 8192,32768,131072` for the read-speed arms (§4C, the frozen set is its token
+   source).  The frozen set stays for the per-document detail the plan does not ask for.
+3. **`ssm_beta_alpha` and the `hc_*` classes are no-ops on the Qwen4 prompt path**: `ssm_beta`/`ssm_alpha` run through
+   `bf16_proj` -> `Gemm::bf16` (prefill.cpp:4451/4453), not the MMQ route, and the `hc_*` projections run through
+   `bf16_proj` -> `Gemm::bf16` too (prefill.cpp:3170-3175, the `hc_q8_to_bf16` expansion), never through
+   `Gemm::native`, so they never reach either MMQ route (REVIEW-RESULT D2).  The arm's effective exclusions on Qwen4
+   are `attn_k`, `attn_q`, `attn_qkv_gate` (-> `attn_qkv` + `attn_gate`).  The knob still recognises
+   `ssm_beta_alpha` and `hc_*` (harmless where nothing reaches MMQ; the mapping is tested).  Confirm this is what the
+   manager intends, or whether the GDN-gate Q8_0 rows (read by `gdn_ab_multi_q8`, a different path) are also meant to
+   be excluded.
 4. **`native_mmq_sm61` ends the engine on a launch error** (gemm.cu:1793-1794, `std::exit(1)`) rather than falling
    back to FP16, unlike its allocation/sizing/shape failures - and unlike the HIP `native_mmq`, which has no final
    check.  Intended (a wrong int8 product should not pass silently) or should it fall back?
