@@ -1588,6 +1588,21 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   target_link_libraries(gdn_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME gdn_parity COMMAND gdn_parity --selftest)
 
+  # PR #23's GDN step kernel (gdn_step_p40) against the kernel it replaces (gdn_step_norm_multi_kernel), bitwise
+  # and kernel time, on real Qwen4 GDN shapes through the engine's own entry point (tests/kernels/
+  # p40_gdn_step_test.cu).  CUDA only; the binary runs itself twice on the device (SAGUARO_GDN_P40 off/on, the
+  # same seeds) and compares the two output streams word for word, so the switch - read once per process - is
+  # honoured.  Exits 77 (skip) off a Pascal (cc 6.x) card, where the kernel PR #23 adds never runs.  With no model
+  # file it runs the engine's compiled Qwen4-35B-A3B config; the manager builds and runs it on the card host
+  # (REPORT-pr23-kernel-check.md).
+  if(SAGUARO_BUILD_TESTS AND SAGUARO_ENABLE_CUDA)
+    add_executable(p40_gdn_step_test tests/kernels/p40_gdn_step_test.cu)
+    target_include_directories(p40_gdn_step_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(p40_gdn_step_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME p40_gdn_step_test COMMAND p40_gdn_step_test)
+    set_tests_properties(p40_gdn_step_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  endif()
+
   # v100/gdn-chunk: the chunked GDN prompt recurrence vs the token recurrence and a host reference (GPU,
   # synthetic, no model).  The chunked path changes the summation order - FP32-level, not bit-exact - so the
   # test asserts measured error bounds, and --selftest pins them.
