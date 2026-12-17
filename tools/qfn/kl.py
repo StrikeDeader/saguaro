@@ -439,7 +439,8 @@ def summary(n, agree, conf, conf_agree, kls, nll_r, nll_a, fkl, fagree):
     n1 = max(n, 1)
     return {"positions": n, "top1": agree / n1, "top1_conf": conf_agree / max(conf, 1), "conf": conf,
             "flips": n - agree, "conf_flips": conf - conf_agree, "kl": sum(kls) / n1,
-            "kl_p99": s[int(0.99 * (len(s) - 1))] if s else float("nan"), "kl_max": s[-1] if s else float("nan"),
+            "kl_p99": s[int(0.99 * (len(s) - 1))] if s else float("nan"),
+            "kl_p999": s[int(0.999 * (len(s) - 1))] if s else float("nan"), "kl_max": s[-1] if s else float("nan"),
             "ppl_ref": math.exp(nll_r / n1), "ppl": math.exp(nll_a / n1),
             "first_kl": sum(fkl) / len(fkl) if fkl else float("nan"),
             "first_kl_max": max(fkl) if fkl else float("nan"), "first_agree": fagree, "first_n": len(fkl)}
@@ -499,7 +500,7 @@ def cmd_compare(a):
         print(f"reference: {a.ref}   (KL = KL(ref || run) over ref's top-{TOPK} per scored position; conf = positions where "
               f"ref's top-2 gap >= {RULE['conf_gap']} nats; first = full-vocab KL / same argmax after the whole prompt)")
     hdr = (f"{'run':10s} {'prompt':12s} {'pos':>5s} {'top1':>7s} {'flips':>5s} {'conf top1':>9s} {'KL mean':>9s} "
-           f"{'KL p99':>8s} {'KL max':>7s} {'PPL':>7s} {'dPPL':>7s} {'first KL':>9s} {'first=':>6s}")
+           f"{'KL p99':>8s} {'KL p99.9':>9s} {'KL max':>7s} {'PPL':>7s} {'dPPL':>7s} {'first KL':>9s} {'first=':>6s}")
     allres, verdicts = {}, []
     for d in a.runs:
         meta, run = read_run(d)
@@ -511,7 +512,8 @@ def cmd_compare(a):
             if seg != "ALL" and not a.prompts:
                 continue
             print(f"{name:10s} {seg:12s} {v['positions']:5d} {100 * v['top1']:6.2f}% {v['flips']:5d} "
-                  f"{100 * v['top1_conf']:8.2f}% {v['kl']:9.6f} {v['kl_p99']:8.5f} {v['kl_max']:7.4f} {v['ppl']:7.4f} "
+                  f"{100 * v['top1_conf']:8.2f}% {v['kl']:9.6f} {v['kl_p99']:8.5f} {v['kl_p999']:9.5f} "
+                  f"{v['kl_max']:7.4f} {v['ppl']:7.4f} "
                   f"{100 * (v['ppl'] / v['ppl_ref'] - 1):+6.2f}% {v['first_kl']:9.6f} {v['first_agree']:3d}/{v['first_n']}")
         verdicts.append(f"{name:10s} {verdict(r['ALL'])}")
         for l in meta.get("engine_lines", []):
@@ -526,7 +528,8 @@ def cmd_compare(a):
         dead = [k for k in allres if k not in scored]
         for name, r in sorted(scored.items(), key=lambda kv: (kv[1]["ALL"]["kl"], -kv[1]["ALL"]["top1"])):
             v = r["ALL"]
-            print(f"{name:10s} KL {v['kl']:.6f}  p99 {v['kl_p99']:.5f}  top1 {100 * v['top1']:.2f}%  "
+            print(f"{name:10s} KL {v['kl']:.6f}  p99 {v['kl_p99']:.5f}  p99.9 {v['kl_p999']:.5f}  "
+                  f"top1 {100 * v['top1']:.2f}%  "
                   f"confident top1 {100 * v['top1_conf']:.2f}%  PPL {v['ppl']:.4f} "
                   f"({100 * (v['ppl'] / v['ppl_ref'] - 1):+.2f}%)  first KL {v['first_kl']:.6f}")
         for name in dead:
