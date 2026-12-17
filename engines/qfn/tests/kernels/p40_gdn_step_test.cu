@@ -21,6 +21,10 @@
 //                                          from T/2 on, the state read only               (gdn_step_p40<false>)
 //   commit   n_keep T,    t_out_begin 0:   the whole window recursed, every output and the
 //                                          updated state written                          (gdn_step_p40<false>)
+// Time, not just bits: each arm then times its own kernel - per window size, the warm-up then 1000 launches each
+// bracketed by CUDA events, the median - and the parent prints old us, new us and the ratio, plus the per-token
+// share of a decode step (the T=1 time x the GDN layer count, so the reader can turn it into a % of decode at
+// their measured tok/s).
 // --perturb: the on arm adds 1 ulp to one output word, which must make the test fail.
 // Exit 0: every output identical; 1: a difference; 77: not a Pascal (compute capability 6.x) card - the kernel PR
 // #23 adds never runs there; 2: error.
@@ -49,6 +53,7 @@ namespace {
 
 constexpr int TMAX = 8;   // GP_MAXT: the widest window the kernel PR #23 switches takes
 constexpr float EPS = 1e-6f;   // the engine's GDN output-norm eps (verify.cpp)
+constexpr int kWarm = 100, kLaunches = 1000;   // the timing's warm-up launches and timed launches per window size
 
 struct Case {
     int T, shape, nk, tb;   // nk < 0: n_keep null; else the device word's value
@@ -113,7 +118,7 @@ Geo load_geo(const std::string& gguf) {
 }
 
 struct Rec {
-    int32_t kind;   // 0: a case's records; 2: the arm is done
+    int32_t kind;   // 0: a case's records; 1: a timing record (the median us of one window size); 2: the arm is done
     int32_t T;
     int32_t shape;
     int32_t n_y;    // output words
@@ -189,12 +194,10 @@ int run_arm(const std::string& gguf, bool on, bool perturb, int fd) {
 
     std::vector<float> st0(n_st), h((size_t) TMAX * geo.C), gate(n_gb), beta(n_gb), z(n_vd);
     std::vector<float> y, y2;
-    bool perturbed = !perturb;
-    const std::vector<Case> cases = case_list();
-    for (const Case& c : cases) {
-        // the seeded inputs: the state a normal(0, 0.5), the conv output's q/k rows L2-normalised as gdn_conv
-        // leaves them and its v rows O(1), the gates negative (the decay exp(gate) < 1), beta (0, 1], z and the
-        // gamma normal - the same words in both arms
+    // the seeded inputs: the state a normal(0, 0.5), the conv output's q/k rows L2-normalised as gdn_conv leaves
+    // them and its v rows O(1), the gates negative (the decay exp(gate) < 1), beta (0, 1], z normal - the same
+    // words in both arms, per case
+    auto fill = [&](const Case& c) {
         std::mt19937 rng(0x9e3779b9u ^ (uint32_t) (c.T * 131 + c.shape * 97 + 13));
         std::normal_distribution<float> nd(0.0f, 1.0f);
         for (auto& x : st0) x = 0.5f * nd(rng);
@@ -215,12 +218,20 @@ int run_arm(const std::string& gguf, bool on, bool perturb, int fd) {
             }
             for (int i = 0; i < geo.vd; ++i) z[(size_t) t * geo.vd + i] = nd(rng);
         }
+    };
+    auto upload = [&](const Case& c) {
         ck(cudaMemcpy(d_state, st0.data(), n_st * 4, cudaMemcpyHostToDevice), "state");
         ck(cudaMemcpy(d_h, h.data(), (size_t) c.T * geo.C * 4, cudaMemcpyHostToDevice), "h");
         ck(cudaMemcpy(d_gate, gate.data(), (size_t) c.T * geo.h_v * 4, cudaMemcpyHostToDevice), "gate");
         ck(cudaMemcpy(d_beta, beta.data(), (size_t) c.T * geo.h_v * 4, cudaMemcpyHostToDevice), "beta");
         ck(cudaMemcpy(d_z, z.data(), (size_t) c.T * geo.vd * 4, cudaMemcpyHostToDevice), "z");
         if (c.nk >= 0) ck(cudaMemcpy(d_nk, &c.nk, 4, cudaMemcpyHostToDevice), "n_keep");
+    };
+    bool perturbed = !perturb;
+    const std::vector<Case> cases = case_list();
+    for (const Case& c : cases) {
+        fill(c);
+        upload(c);
         ck(cudaMemset(d_y, 0xFF, (size_t) c.T * geo.vd * 4), "y");
         k::gdn_step_norm_multi(d_state, d_h, geo.C, d_gate, d_beta, d_z, d_gamma, EPS, d_y, geo.h_k, geo.h_v, c.T,
                                c.nk >= 0 ? d_nk : nullptr, (void*) st, c.tb);
@@ -238,6 +249,41 @@ int run_arm(const std::string& gguf, bool on, bool perturb, int fd) {
         if (!write_all(fd, &r, sizeof r) || !write_all(fd, y.data(), y.size() * 4) ||
             !write_all(fd, y2.data(), y2.size() * 4))
             return 2;
+    }
+    // ---- the time: per window size, the commit shape (n_keep T, t_out_begin 0 - at T 1 the self-commit decode a
+    // decode step runs once per GDN layer, state written; at T > 1 the whole window with its state), the warm-up
+    // then 1000 launches each bracketed by CUDA events, the median of the 1000.  The state drifts over the launches
+    // (each writes the state); the recurrence is contractive (the gates' exp < 1) and no kernel branch reads a
+    // value, so the drift cannot bend the times.
+    for (int T : {1, 2, 4, 8}) {
+        const Case c{T, 3, T, 0};
+        fill(c);
+        upload(c);
+        auto launch = [&] {
+            k::gdn_step_norm_multi(d_state, d_h, geo.C, d_gate, d_beta, d_z, d_gamma, EPS, d_y, geo.h_k, geo.h_v,
+                                   T, d_nk, (void*) st, 0);
+        };
+        for (int i = 0; i < kWarm; ++i) launch();
+        ck(cudaStreamSynchronize(st), "warm-up");
+        std::vector<cudaEvent_t> ev((size_t) 2 * kLaunches);
+        for (auto& e : ev) ck(cudaEventCreate(&e), "event");
+        for (int i = 0; i < kLaunches; ++i) {
+            ck(cudaEventRecord(ev[(size_t) 2 * i], st), "event record");
+            launch();
+            ck(cudaEventRecord(ev[(size_t) 2 * i + 1], st), "event record");
+        }
+        ck(cudaStreamSynchronize(st), "timing sync");
+        std::vector<double> us((size_t) kLaunches);
+        for (int i = 0; i < kLaunches; ++i) {
+            float ms = 0;
+            ck(cudaEventElapsedTime(&ms, ev[(size_t) 2 * i], ev[(size_t) 2 * i + 1]), "event elapsed");
+            us[(size_t) i] = (double) ms * 1000.0;
+        }
+        for (auto& e : ev) cudaEventDestroy(e);
+        std::nth_element(us.begin(), us.begin() + kLaunches / 2, us.end());
+        const double med = us[(size_t) kLaunches / 2];
+        Rec r{1, T, 3, 0, 0, {0, 0, 0}};
+        if (!write_all(fd, &r, sizeof r) || !write_all(fd, &med, sizeof med)) return 2;
     }
     const Rec done{2, 0, 0, 0, 0, {0, 0, 0}};
     if (!write_all(fd, &done, sizeof done)) return 2;
@@ -294,7 +340,8 @@ int main(int argc, char** argv) {
                     "%d GDN layers of %d (%d QSA, interval 4)\n",
                     geo.src.c_str(), geo.S, geo.h_k, geo.h_v, geo.h_v, geo.S * 4, geo.C, geo.vd, geo.n_gdn,
                     geo.n_layers, geo.n_qsa);
-        std::printf("p40_gdn_step_test: %zu cases (windows 1, 2, 4, 8 x window/decode/partial/commit)%s\n",
+        std::printf("p40_gdn_step_test: %zu cases (windows 1, 2, 4, 8 x window/decode/partial/commit) + the time "
+                    "per window size%s\n",
                     cases.size(), perturb ? "  (--perturb: one word of the on arm +1 ulp, must FAIL)" : "");
         std::fflush(stdout);
 
@@ -325,6 +372,8 @@ int main(int argc, char** argv) {
             close(fds[a][1]);
         }
         std::vector<Tally> tally(cases.size());
+        double old_us[9] = {0}, new_us[9] = {0};   // the median per window size, indexed by T (1, 2, 4, 8)
+        bool seen[9] = {false, false, false, false, false, false, false, false, false};
         bool proto = true;
         size_t idx = 0;   // both arms write the cases in case_list()'s order, so the streams pair by position
         for (;;) {
@@ -337,6 +386,18 @@ int main(int argc, char** argv) {
                 break;
             }
             if (ra.kind == 2) continue;   // done
+            if (ra.kind == 1) {           // a timing record: the median us of one window size, one per arm
+                double oa = 0, ob = 0;
+                if (ra.T < 1 || ra.T > 8 || seen[ra.T] || !read_all(fds[0][0], &oa, sizeof oa) ||
+                    !read_all(fds[1][0], &ob, sizeof ob)) {
+                    proto = false;
+                    break;
+                }
+                old_us[ra.T] = oa;
+                new_us[ra.T] = ob;
+                seen[ra.T] = true;
+                continue;
+            }
             if (ra.kind != 0 || idx >= cases.size() || ra.T != cases[idx].T || ra.shape != cases[idx].shape) {
                 proto = false;
                 break;
@@ -358,7 +419,7 @@ int main(int argc, char** argv) {
                 std::printf("  T=%d %-8s: %lld output and %lld state words differ\n", ra.T, shape_name(ra.shape), dy,
                             ds);
         }
-        if (idx != cases.size()) proto = false;   // an arm stopped early
+        if (idx != cases.size() || !(seen[1] && seen[2] && seen[4] && seen[8])) proto = false;   // a stream came up short
         int st[2] = {0, 0};
         for (int a = 0; a < 2; ++a) {
             close(fds[a][0]);
@@ -383,6 +444,21 @@ int main(int argc, char** argv) {
             words += t.y_words + t.st_words;
             bad += t.y_diffs + t.st_diffs;
         }
+        std::printf("  the time: median of %d launches a window size after a %d-launch warm-up, the commit shape "
+                    "(n_keep T, t_out_begin 0) - at T 1 the self-commit decode a decode step runs once per GDN "
+                    "layer, at T > 1 the whole window with its state.  ratio = old / new (> 1: PR #23's kernel is "
+                    "faster).\n",
+                    kLaunches, kWarm);
+        std::printf("   %2s %10s %10s %14s\n", "T", "old us", "new us", "ratio old/new");
+        for (int T : {1, 2, 4, 8})
+            std::printf("   %2d %10.2f %10.2f %13.3fx\n", T, old_us[T], new_us[T],
+                        new_us[T] > 0 ? old_us[T] / new_us[T] : 0.0);
+        const double gdn_old = (double) geo.n_gdn * old_us[1], gdn_new = (double) geo.n_gdn * new_us[1];
+        std::printf("  %d GDN layers: a decode step runs the T=1 call %d times - old %.1f us of GDN per token, new "
+                    "%.1f us.  At R tok/s the decode step is 1e6/R us, so the GDN share is %.1f x R / 1e4 %% old vs "
+                    "%.1f x R / 1e4 %% new, and the gain %.1f x R / 1e4 %% of the step is what the end-to-end claim "
+                    "(+0.3-0.6 %%) has to beat.\n",
+                    geo.n_gdn, geo.n_gdn, gdn_old, gdn_new, gdn_old, gdn_new, gdn_old - gdn_new);
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::printf("p40_gdn_step_test: %s (%lld words differ of %lld, %.1f s)\n", bad ? "FAIL" : "PASS", bad, words,
                     secs);
