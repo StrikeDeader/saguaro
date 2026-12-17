@@ -5,6 +5,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/core/compiled_geo.hpp"
 #include "strata/program/repeatable.hpp"
+#include "strata/prefill/mmq_dense_skip.hpp"
 #if defined(SAGUARO_PREFILL_MMQ) && (defined(__HIPCC__) || defined(SAGUARO_PRE75_BUILD))
 #include "strata/prefill/moe_mmq.hpp"
 #endif
@@ -1615,7 +1616,7 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 
 #if defined(SAGUARO_PREFILL_MMQ) && defined(__HIPCC__)
 bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int64_t T, int64_t N, int64_t K,
-                      int64_t ldy) {
+                      int64_t ldy, const char* tensor_name) {
     namespace mmq = strata::prefill::mmq;
     constexpr int64_t kRows = 1024, kMaxK = 8192;
     static const bool enabled = [] {
@@ -1623,6 +1624,17 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
         return e && e[0] == '1';
     }();
     if (!enabled || mmq_failed_ || !mmq::built() || !mmq::fits(type, N)) return false;
+    // SAGUARO_PREFILL_MMQ_SKIP: the listed tensor classes stay on the FP16 route instead of this MMQ (the review's
+    // KL arms); the engine names them once so the arm that is running is on the record.  Empty (default): nothing skipped.
+    static const std::string skip_list = [] {
+        const char* e = std::getenv("SAGUARO_PREFILL_MMQ_SKIP");
+        std::string v = e != nullptr ? e : "";
+        if (!v.empty())
+            std::fprintf(stderr, "prefill gemm: SAGUARO_PREFILL_MMQ_SKIP: the %s classes stay on the FP16 route; the "
+                                 "other dense classes take the int8 MMQ (SAGUARO_DENSE_MMQ=1)\n", v.c_str());
+        return v;
+    }();
+    if (tensor_name != nullptr && strata::prefill::mmq_dense_skipped(skip_list, tensor_name)) return false;
     // K must be a multiple of 256: llama.cpp's MMQ loads the weights in 256-value K chunks, and the
     // chunk past a partial row reads past the row (the next row's bytes - or, for the last weight
     // row, bytes past the tensor, which no caller guarantees to be zeros). The MoE path is safe
@@ -1700,13 +1712,25 @@ __global__ void mmq_bounds_kernel(int32_t* d, int32_t rows) { d[0] = 0; d[1] = r
 }  // namespace
 
 bool Gemm::native_mmq_sm61(const uint16_t* X, int type, const void* W, float* Y, int64_t T, int64_t N, int64_t K,
-                           int64_t ldy) {
+                           int64_t ldy, const char* tensor_name) {
     namespace mmq = strata::prefill::mmq;
     constexpr int64_t kRows = 4096, kMinT = 256;
     static const bool enabled = [] { const char* v = std::getenv("SAGUARO_SM61_DENSE_MMQ"); return v != nullptr && std::atoi(v) != 0; }();
+    if (!enabled || mmq_failed_) return false;
+    // SAGUARO_SM61_DENSE_MMQ_SKIP: the listed tensor classes stay on the FP16 route instead of this MMQ (the review's
+    // KL arms); the engine names them once so the arm that is running is on the record.  Empty (default): nothing skipped.
+    static const std::string skip_list = [] {
+        const char* e = std::getenv("SAGUARO_SM61_DENSE_MMQ_SKIP");
+        std::string v = e != nullptr ? e : "";
+        if (!v.empty())
+            std::fprintf(stderr, "prefill gemm: SAGUARO_SM61_DENSE_MMQ_SKIP: the %s classes stay on the FP16 route; the "
+                                 "other eligible Q8_0 dense classes take the int8 MMQ (SAGUARO_SM61_DENSE_MMQ=1)\n", v.c_str());
+        return v;
+    }();
+    if (tensor_name != nullptr && strata::prefill::mmq_dense_skipped(skip_list, tensor_name)) return false;
     // (whole 256-value K tiles and 128-row tiles: nothing reads past a row or takes the fallback tiles)
-    if (!enabled || mmq_failed_ || type != 8 || T < kMinT || K % 256 != 0 || N % 128 != 0 || current_cc() != 61 ||
-        !mmq::built() || !mmq::fits(type, N))
+    if (type != 8 || T < kMinT || K % 256 != 0 || N % 128 != 0 || current_cc() != 61 || !mmq::built() ||
+        !mmq::fits(type, N))
         return false;
     cudaStream_t st = (cudaStream_t) stream_;
     const auto up = [](size_t v) { return (v + 255) & ~(size_t) 255; };
@@ -1801,7 +1825,7 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 }
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
-                  int64_t ldy, float beta, int64_t ldx) {
+                  int64_t ldy, float beta, int64_t ldx, const char* tensor_name) {
 #ifdef SAGUARO_USE_HIP
     // S23 (opt-in SAGUARO_PF_PAD=1, with SAGUARO_PF_GEMM=1 on chunks of SAGUARO_PF_SWITCH_MIN_T+ tokens): the weight
     // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory
@@ -1840,7 +1864,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         // than ending the engine.
         const uint16_t* Xu = unpad_x(X, T, K, ldx);
         if (Xu != nullptr) {
-            native(Xu, ggml_type, W_blocks, Y, T, N, K, ldy, beta, 0);
+            native(Xu, ggml_type, W_blocks, Y, T, N, K, ldy, beta, 0, tensor_name);
             return;
         }
         std::fprintf(stderr, "prefill gemm: a padded X (ldx %lld, K %lld) has no path on this card and could not be "
@@ -1848,10 +1872,10 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         std::exit(1);
     }
 #if defined(SAGUARO_PREFILL_MMQ) && defined(__HIPCC__)
-    if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
+    if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy, tensor_name)) return;
 #endif
 #if defined(SAGUARO_PREFILL_MMQ) && !defined(__HIPCC__) && defined(SAGUARO_PRE75_BUILD)
-    if (beta == 0.0f && native_mmq_sm61(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
+    if (beta == 0.0f && native_mmq_sm61(X, ggml_type, W_blocks, Y, T, N, K, ldy, tensor_name)) return;
 #endif
     if (N * K > scratch_elems_) {
         // Too large for the scratch at once: in row slices.

@@ -3141,7 +3141,8 @@ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
     if (w->native_type == 30)   // Qwen4 UD-Q8_K_XL's BF16 rows (read in place): the BF16 GEMM, X as the FP16 image
         gm.bf16(X, (const uint16_t*) w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx, true);
     else
-    gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx);
+        // the name drives the MMQ route's SAGUARO_*_MMQ_SKIP class exclusion (a listed class stays on this FP16 route)
+        gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx, name.c_str());
     if (ct) g_cold.end("native", name, T, w->ne1, w->ne0);
     return true;
 }
