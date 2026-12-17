@@ -1,111 +1,151 @@
-# FIX-REPORT.md - REVIEW-RESULT.md's findings, fixed (bf16-kl-harness)
+# FIX-REPORT.md - REVIEW-RESULT.md's findings, fixed (saguaro/q1-pr24-review fix pass)
 
-Review: REVIEW-RESULT.md (verdict FIX-FIRST: M1 the no-safetensors guard is a dead branch, M2 the BF16
-closeness ranking crowns a run with zero scored positions, L1 a silently-ignoring `logits_to_keep` writes a
-wrong reference, L2 not crash-safe, N1 `--cap` accepts negatives, O1/O2 observations). This run fixed **every
-finding, one commit each**: M1 `b6bce22431`, M2 `69d3a95c7f`, L1 `1604de038c`, L2 `859a48e23e`, N1
-`6ed5768620`; the two observations are recorded below as no-change. Everything CPU-only, inside this worktree:
-no GPU, no engine, no CUDA/HIP binary, no `nvidia-smi`; temp files and test output under `scratch/` (gitignored).
-The plan names no test modules, so none were run (the house convention); the verifications below are the review's
-own probes re-run plus a new stubbed-torch CPU test (`scratch/fix_l1l2_test.py`, gitignored) for L1/L2.
+Review: REVIEW-RESULT.md (verdict FIX-FIRST on plan conformance: **F1** the 99.9th-percentile KL - a required
+per-arm metric of PLAN item 4 - deferred by the coder; **F2** the KL arms' required "at 8K/32K/128K" coverage
+deferred; deviations **D1** (the MMQ/skip log fires at the first MMQ run, not "at load") and **D2** (the `hc_*`
+skip classes are a no-op on the Qwen4 prompt path, unflagged); nit **N1** (REPORT §2.3 cites
+engines/qfn/CMakeLists.txt:2626 for the `SAGUARO_PREFILL_MMQ=1` compile-def; the line is 2632)).
 
-## M1 - the "no safetensors" guard was a dead branch - FIXED
+This pass fixed **F1 and F2 with the substantive option, and N1 and D2 in the report; D1 is left to the manager's
+confirmation the review itself asks for**: F1 `acbc64ef37`, F2 `18f794a8bd`, the report fixes (N1, D2, §4's commands,
+the open questions' resolutions) `b400f3b615`.  Everything CPU-only, inside this worktree: no GPU, no engine, no
+CUDA/HIP binary, no `nvidia-smi`; temp files and test output under `scratch/` (gitignored).  This file supersedes
+the bf16-kl-harness cycle's FIX-REPORT.md (that one stays in history, merge `2d181da86d`).
 
-Commit `b6bce22431` (`tools/qfn/bf16_ref.py` + the REPORT line the review flagged).
+## F1 - the 99.9th-percentile KL, a required per-arm metric, deferred - FIXED
 
-* `model_check`'s guard was `if not idx and not shards:` with `idx` a `pathlib.Path` - always truthy - so the
-  branch never fired and a config-only model dir passed the pre-flight check, then failed deep inside
-  `from_pretrained` instead of stopping with the source note. Now `if not idx.exists() and not shards:`.
-* Verified (the review's own probe, re-run): `--dry-run --model scratch/review-noshards` (a dir holding only
-  config.json) prints `no safetensors (no model.safetensors.index.json, no *.safetensors)` + the source note,
-  rc 1; a dir with a shard (`scratch/m1-ok`) still passes, rc 0. The plan's requirement - "stops with the source
-  note when the files are absent" - now holds for both absence shapes (nosuchdir already worked).
-* REPORT-bf16-kl-harness.md's dry-run test line (the review: "contradicted by this run") corrected in the same
-  commit: it now says the config-only case was verified after the M1 fix, naming the dead-branch cause.
+Commit `acbc64ef37` (`tools/qfn/kl.py`), the review's own option one: add the metric, not a sign-off.
 
-## M2 - the BF16 closeness ranking put a zero-scored run first - FIXED
+* `summary()` now carries `kl_p999` beside `kl_p99` - `s[int(0.999 * (len(s) - 1))]`, the review's one-liner, the
+  same index rule as p99, `nan` on an empty list - so `compare --json` carries it in every summary (per prompt and
+  `ALL`); the raw per-position KLs were never written, so a summary field was the only place the metric could live.
+* `compare`'s table gains the `KL p99.9` column (between `KL p99` and `KL max` - the BF16 path and the PASS-rule
+  path share the table), and the BF16 closeness ranking prints `p99.9` beside `p99`.
+* REPORT-pr24-review.md: the metric mapping now maps the plan's 99.9th-percentile KL to `KL p99.9` / the ranking's
+  `p99.9` / `--json`'s `kl_p999`, and open question 1's deferral is resolved (`b400f3b615`).  The review's condition
+  - "the p99.9 column (F1) must be in place before the KL arms run" - holds: it is, and the manager's list says so.
+* Verified CPU-only: `py_compile` clean; `summary()` unit-checked (`kls=range(1000)`: `kl_p99` 989.0 unchanged,
+  `kl_p999` 998.0, `kl_max` 999.0; a single value gives all three; empty gives `nan`); a synthetic end-to-end
+  (`scratch/f1_check.py`, gitignored) builds a BF16-reference dir + an identical run + a two-flip run and runs
+  `kl.py compare --prompts --json`: the new column and the ranking's `p99.9` print, the flips are caught (2, top-1
+  96.88%), `scratch/f1.json` carries `kl_p999` in every summary; the non-BF16 PASS-rule path prints the column with
+  its verdicts unchanged.  `tools/accuracy/vs_llamacpp.py` imports `kl.py` but not `summary()` (checked) - the
+  change is additive.
 
-Commit `69d3a95c7f` (`tools/qfn/kl.py`).
+## F2 - the KL arms "at 8K/32K/128K", required coverage, deferred - FIXED
 
-* `compare`'s BF16 ranking sorted on `(ALL kl, -ALL top1)`; a run whose prompts all errored (or whose positions
-  do not intersect the reference) yields `ALL` with `n = 0` and `kl = sum([])/max(n,1) = 0.0`, which sorts as
-  the closest possible run to BF16 - the ranking is this feature's answer to the plan's question, so it must not
-  crown a dead run (the old RULE path at least FAILed it on top-1 0%).
-* Fix, per the review's first option: only runs with `ALL["positions"] > 0` are ranked; the rest print after
-  the ranking, explicitly marked `no positions scored against the reference - not ranked (its prompts all failed
-  or none intersects the reference's)`. The header comment records the rule.
-* Verified: the review's fake dead run (`scratch/review-emptyrun`) against the smoke BF16 reference
-  (`scratch/smoke_ref`) now ranks below and marked after the real run (`scratch/smoke_run`, KL 0.001864) -
-  previously it printed first with `KL 0.000000 p99 nan top1 0.00%`. The non-BF16 path is untouched:
-  `compare smoke_plain smoke_run` still prints the PASS rule and the same FAIL verdict as before.
+Commits `18f794a8bd` (the set + its generator) and `b400f3b615` (the report's commands).  The review's option one:
+a prompt set that covers 128K for the KL arms - not a sign-off for the frozen-set mapping.
 
-## L1 - a silently-ignoring `logits_to_keep` would write a wrong reference - FIXED
+* `tools/qfn/kl-set-qwen4-depths.json` (frozen, committed): `yaml-8k` / `code-cpp-32k` / `prose-ops-128k` at
+  exactly 8192 / 32768 / 131072 tokens - 172032 tokens, 3 x 1030 = 3090 scored positions, `short_read` 1038,
+  `topk` 64, the frozen set's `im_start`/`im_end`.
+* `tools/qfn/make_kl_depths.py` (the generator, committed): derived from the frozen `kl-set-qwen4.json` alone - no
+  tokenizer (this worktree has none; the frozen set's ids are the token source), no engine, no GPU, no network -
+  so every host at this commit reads the same committed ids.  `yaml-8k` = `yaml-config` minus 1293 tokens taken off
+  the head's end (just before `<|im_end|>`); `code-cpp-32k` / `prose-ops-128k` = the source prompt + 3714 / 110018
+  filler tokens inserted before the turn's `<|im_start|>`.  The filler is the other four doc prompts' ask+head ids
+  (`ids[1:<|im_end|>]`, the leading `<|im_start|>` excluded) cycled from the front - `speed.py` cycles the set's
+  text the same way - and never contains `<|im_start|>`/`<|im_end|>` (`kl.cuts`, the engine's own split rule, would
+  gain a root cut and the scored window would not match the plan).
+* The tails stay the sources' byte-identical suffixes from the turn's `<|im_start|>` on, so every scored window
+  stays 1030 <= `short_read` 1038, the engine's split is unchanged and `cmd_run`'s scored-count check passes;
+  `bf16_ref.py` scores exactly the same positions.  Honest note (in the set's `note` and the generator's header):
+  in the truncated prompt the tail no longer follows the head's last token (a 1293-token gap), and in the extended
+  ones the filler sits between the head and the turn - the harness's own precedent allows it (`docs_text`
+  concatenates several documents per prompt; `speed.py`'s depth prompts are arbitrary cycles); what the set measures
+  is the scored window's KL against the BF16 reference at the three depths, not the filler's semantics.
+* The 128K prompt needs the engine's context >= 131072 - the read-speed arm's 131072 depth already asks the same of
+  the config (REPORT §4B/§4A say so, with the `--only yaml-8k --cap 64` probe, the 128K CPU forward being the long
+  pole).
+* REPORT §4A/§4B/§4D's KL arms now run the depth set; §4C's speed arms keep the frozen set as their token source
+  (the depths come from `--depths`); open question 2's deferral is resolved.  The frozen set is untouched - the
+  manager may still prefer the old mapping, but the plan's coverage is now in the tree.
+* Verified CPU-only: `make_kl_depths.py --check` (the committed file rebuilds identically from the frozen set);
+  an independent re-derivation (`scratch/f2_check.py`, gitignored - it recomputes the prompts from the frozen set,
+  not from the generator's code) checks on all three: exact length, `<|im_start|>` only at 0 and `turn_at`, one
+  `<|im_end|>`, head clean up to it, `scored == n-1-turn_at == the source's`, the byte-identical tail, and
+  `kl.cuts`' two-part split (batched head + one window); `kl.py run --dry-run` against the set rc 0
+  (`--short-read 1038`, `SAGUARO_LOGPOS_EXTRA=248046`); `bf16_ref.py --dry-run` rc 0 (3 prompts, 172032 tokens,
+  3090 scored, tails at 7161/31737/130041) and rc 1 with the source note without `--model`; `py_compile` clean.
 
-Commit `1604de038c` (`tools/qfn/bf16_ref.py`).
+## N1 - REPORT §2.3's CMakeLists cite - FIXED
 
-* After the forward (both the `logits_to_keep` path and the full-logits fallback, whose slice is always
-  `keep` rows), `cmd_ref` now checks `logits.shape[1] == keep` and fails loudly otherwise: a modeling class
-  that accepts and silently ignores the kwarg (`**kwargs`) returns the prompt's `n` rows, and the loop would
-  have written `rows[0..cap-1]` - the prompt's HEAD - while labeling them `pos = n - keep + t` with targets
-  `ids[pos+1]`, a reference `compare` cannot catch (it checks only target equality, and both sides write the
-  same target ids).
-* Verified with a stubbed-torch CPU test (`scratch/fix_l1l2_test.py`, real numpy, fake `torch`/`transformers`
-  modules, tiny synthetic set `scratch/fix-l1l2-set.json` so ids fit the fake 512-vocab): a fake model ignoring
-  the kwarg exits with the loud message and writes no rows; a fake model honoring it completes, and
-  `kl.py compare` reads its output directory back (KL 0.000000 against itself, rc 0). The `TypeError` fallback
-  (a transformers without the kwarg) is unchanged - the review marked it wasteful but correct.
+Commit `b400f3b615`: the cite corrected 2626 -> 2632.  Re-verified in-tree: line 2632 is
+`target_compile_definitions(strata_prefill PUBLIC SAGUARO_PREFILL_MMQ=1 SAGUARO_PREFILL_FUSED=1)`; 2626 is the
+`SAGUARO_ORCA_Q4KS_MMQ` line, as the review says.  The enclosing-gate claim stands (re-checked): inside
+`SAGUARO_NATIVE_EXPERTS` (CMakeLists.txt:2230) and `SAGUARO_ENABLE_CUDA` (CMakeLists.txt:2440).
 
-## L2 - not crash-safe: a mid-run failure left a half-written "reference" - FIXED
+## D1 - the MMQ/skip log fires at the first MMQ run, not "at load" - NO CHANGE (the manager confirms, per the review)
 
-Commit `859a48e23e` (`tools/qfn/bf16_ref.py`).
+The review frames D1 as a deviation, "not blocking on their own; the manager confirms": "confirm the first-run line
+suffices or move it to load."  Moving it would restructure the routes' function-local static initialisation (the
+skip-list statics sit inside `native_mmq_sm61`/`native_mmq`, gemm.cu:1726/1633, beside the PR's own MMQ-on line at
+1753-1754) - a C++ change this worktree cannot compile-verify (no `nvcc`/`hipcc`; the review's own GPU list carries
+the build).  The information is equivalent (the skip list names the classes that stay on the FP16 route; the PR's
+line names the route that took them) and the record exists before any token is generated - the first MMQ run *is*
+the first prompt read.  REPORT §3 already documents the behaviour honestly ("the engine names the list once, when
+the MMQ first runs").  Left as the review's framing asks: the manager confirms the first-run line suffices or asks
+for the move.
 
-* Per the review's suggestion, meta.json is now written **first** (before the first forward), marked
-  `"partial": true`, re-written after every prompt, and finalized at the end (`partial` removed, `total_s`
-  added). A crash mid-run (e.g. OOM on the 29 GB fallback logits) now leaves a directory whose meta.json
-  describes exactly what its logpos.tsv and `first.<k>` files hold - and since `read_run` slices rows by
-  meta's `first_line`/`end_line`, that directory is readable for the prompts that did complete instead of
-  looking like a finished reference while being unreadable. The header comment records the scheme.
-* Verified (same stubbed-torch test): a simulated OOM on prompt 2 leaves meta.json marked `partial` listing
-  only prompt 1, 3 rows in logpos.tsv, `first.0` present and `first.1` absent; a completed run's meta.json has
-  no `partial` and compares cleanly through `kl.py compare`. The review's `fail()` parallel (kl.py's `cmd_run`)
-  is not needed here: the marker + incremental rewrite covers the crash window without a signal handler.
+## D2 - the `hc_*` skip classes are a no-op on the Qwen4 prompt path - NOTED in the report, no code change
 
-## N1 - `--cap` accepts negatives - FIXED
+The review: "harmless (the knob is model-general and the mapping is tested), but whoever reads the arm should know."
+Commit `b400f3b615`: REPORT open question 3 now covers `hc_*` beside `ssm_beta_alpha` - verified in-tree: the hc
+projections run through `bf16_proj` -> `Gemm::bf16` (prefill.cpp:3170, the `hc_q8_to_bf16` expansion into the
+reused scratch - the `SAGUARO_HC_REQ8` block at 3155-3172), never through `Gemm::native`, so they never reach
+either MMQ route - and §4B states the skip arm's
+effective Qwen4 exclusions (`attn_k`, `attn_q`, `attn_qkv_gate` -> `attn_qkv` + `attn_gate`).  No code change: the
+knob stays model-general (the review's own word: harmless), and the no-op is now on the record where the arm is read.
 
-Commit `6ed5768620` (`tools/qfn/bf16_ref.py`).
+## Tests re-run (the plan's, one at a time, at the fix pass's HEAD)
 
-* `main()` now rejects `--cap < 0` with `ap.error("--cap must be >= 0")` before any work: a negative was
-  truthy, gave `keep <= 0` and an empty `range(cap)` - undefined `logits_to_keep` behaviour in transformers.
-* Verified: `--cap -5` exits 2 with the error; `--cap 0` still parses (falsy, means "no cap") and reaches the
-  model check as before.
+The fix pass touches only `tools/qfn/` (kl.py, the new generator + set), which none of the plan-named modules read -
+the re-run is insurance, and all pass as before:
 
-## O1 - the credited license file is not in the repo - NO CHANGE (observation)
+| test | result |
+|---|---|
+| `python3 tools/gen_env_switch_table.py --check` | pass (exit 0) |
+| `python3 -m unittest tools.test_repeatable_switches -v` | pass (5/5) |
+| `python3 -m unittest tools.test_engine_env_names -v` | pass (8/8) |
+| `python3 -m unittest tools.test_settings_doc -v` | pass (5/5) |
+| `python3 tools/check_hip_compat.py` | pass (exit 0) |
+| `python3 tools/check_pre75.py` | pass (exit 0; 185 Pascal-tier sources) |
+| `g++ -std=c++17 -Wall -Wextra -I engines/qfn/include engines/qfn/tests/prefill/mmq_dense_skip_test.cpp` + run | pass (all cases, no warnings) |
 
-The review notes `ref/scoria-LICENSE`, `ref/scoria-DESIGN.md` and `ref/scoria-ref_*.py` are excluded from git by
-the shared `.git/info/exclude` and exist on this box only - the house convention (PLAN, REVIEW-BRIEF and
-FIX-REPORT.md are excluded the same way; prior FIX-REPORTs record the same), and the plan's requirement is
-credit "in commit messages", which the branch's three commits all carry (the review verified: grep clean). Nothing to change in
-the tree; a merge to a box without the shared exclude will simply lack the ref/ copies, as every prior branch's
-merge did.
+Plus the fix pass's own CPU verifications listed under F1/F2 above (`py_compile`, the `summary()` unit checks, the
+synthetic `compare`, the independent set re-derivation + `kl.cuts`, both harness tools' `--dry-run`,
+`make_kl_depths.py --check`).  No test changed from "answered" to "refused/fails"; no assertion weakened.
 
-## O2 - report accuracy otherwise good - NO CHANGE (observation)
+## GPU work left to the manager (none run here)
 
-The review verified the remaining report claims on CPU and found nothing to correct beyond M1's line (fixed
-above); its own two-run ranking check (smoke_run2 above smoke_run) is consistent with the M2 fix - both runs
-score positions, so both are ranked, closest-first as before.
+1. **PLAN item 4's card check**, now executable exactly as REPORT §4 writes it: the BF16 reference on the depth set
+   (CPU, on the box holding the ~70 GB checkpoint; probe with `--only yaml-8k --cap 64` first - the 128K forward is
+   the long pole), the P40 GPU 1 KL arms off/on/skip + `compare` for UD-Q4_K_XL and UD-Q6_K (the engine's context
+   >= 131072 for the 128K prompt; the plan's mean / p99.9 / top-1-change metrics all print - F1 is in place), the
+   P40 read-speed arms at 8K/32K/128K, and mortar's HIP arms (`SAGUARO_DENSE_MMQ` on/off/skip).
+2. **A CUDA / HIP build** to compile-verify `gemm.cu` (the SKIP knob's C++ from step 3 - unchanged by this pass; no
+   `nvcc`/`hipcc` in this worktree, so it is verified here by reading, the `g++` host test and the
+   `check_pre75`/`check_hip_compat` source scans).
+3. The PR's own not-tested list: other models (Qwen3.8-Flash-Next shares the engine), a mixed card pair, images,
+   and a P100 (which keeps the FP16 route).
 
-## GPU tests owed to the manager (none run here)
+## Rules checked
 
-Unchanged from REPORT-bf16-kl-harness.md's list, with the review's two blockers now cleared (M1 fixed, so the
-probe's model check is real; M2 fixed, so the ranking cannot crown a dead run):
-
-1. First real reference generation on mangonel: probe (`--only yaml-config --cap 100`) then the full set
-   (CPU, on the box with the ~70 GB checkpoint) - settles the runtime estimate; the L1 guard and L2's partial
-   marker make a bad run there self-announcing.
-2. Engine arms: `kl.py run` per kernel/quant under comparison (GPU), then `kl.py compare <bf16-ref> <runs...>`
-   - the ranking is the plan's answer; a dead arm now prints marked instead of first.
-3. First-real-compare confirmation that a run's `first.N` is the after-the-whole-prompt row
-   (REPORT-bf16-kl-harness.md:107-110).
-
-Force-added past the shared info/exclude that names FIX-REPORT.md, the house way; named-path commits, no
-attribution lines, no sub-agents, no questions asked; relative paths only, no cd, no git stash, no git add -A.
+- **No GPU run**: no CUDA/HIP test binary, no engine, no `nvidia-smi` (never invoked).  Only CPU work: the
+  plan-named scans/tests re-run one at a time, `py_compile`, `g++`-compiled host tests, dry-runs, and the synthetic
+  compare/set checks above.
+- **Stayed inside the worktree**: relative paths only; nothing read, listed or written outside it (no `/tmp`, no
+  `/opt/llm` - the venv python was not needed, system `python3` ran everything - no other `/data/llm` folder).
+  Temp files under `scratch/` (gitignored): `f1_check.py`, `f2_check.py`, `fake-cfg.json`, `fake-model/`,
+  `f1-ref/`, `f1-off/`, `f1-on/`, `f1-plain/`, `f1.json`, `f2-run/`, `mmq_dense_skip_fixpass`.
+- **`serve/qfn_engine.py` untouched**: the fix pass changed no Python engine file (kl.py and the generator are
+  tools, not the engine; no env name was added, so the generated `serve/env_switches.py` needed no regeneration -
+  `gen_env_switch_table.py --check` confirms).
+- **Commits**: one per step that changes files (`acbc64ef37` F1, `18f794a8bd` F2, `b400f3b615` the report, this
+  one); `git add` named only the changed files (never `-A`); no `Co-Authored-By` / `Claude-Session` /
+  `Assisted-by` lines.  No code commit carries a report change and vice versa.
+- **No sub-agents**; **no `cd`**, **no `git stash`**, **no `pkill -f` / `pgrep -f`**; **unattended** - no question
+  asked, every step decided and carried through to this committed report.
+- **Rules checked: none touched** (no SPEC rule applies to a KL-metric column, a derived prompt set and report
+  text).
