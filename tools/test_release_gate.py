@@ -531,6 +531,121 @@ class InflightWait(unittest.TestCase):
             self.assertNotIn("GATE_KEY", script)
 
 
+class TmpLeftovers(unittest.TestCase):
+    """PLAN-gate-tool-fixes-1311 item 1: the 12-17 aborted rc1 gates left 63 GB (mangonel tmpfs) and 25 GB
+    (mortar tmpfs) of session saves in /tmp/qwen4-*/ and /tmp/longctx-*/.  The leftover scan on a fake /tmp:
+    the previous gate's dirs (the gate's prefixes, carrying sessions/) are listed, the ones a process holds
+    open are left alone, and cleaning removes the sessions/ and keeps the logs."""
+
+    def setUp(self):
+        (ROOT / "scratch").mkdir(exist_ok=True)
+        self.t = tempfile.TemporaryDirectory(dir=str(ROOT / "scratch"))
+        self.addCleanup(self.t.cleanup)
+        self.tmp = Path(self.t.name)
+
+    def _mk(self, name, sessions=True, log=True):
+        d = self.tmp / name
+        d.mkdir(parents=True, exist_ok=True)
+        if sessions:
+            (d / "sessions").mkdir(exist_ok=True)
+        if log:
+            (d / "server.log").write_text("log of " + name)
+        return d
+
+    def test_the_scan_finds_the_previous_gates_dirs_and_only_those(self):
+        a = self._mk("qwen4-served-1")
+        b = self._mk("longctx-2")
+        self._mk("qwen4-no-sessions", sessions=False)   # (no sessions/: nothing to clean, not listed)
+        self._mk("other-dir")                           # (not the gate's)
+        self.assertEqual(RG.leftover_session_dirs(self.tmp), [b, a])   # (sorted: longctx-2 before qwen4-served-1)
+
+    def test_a_dir_a_process_holds_open_is_left_alone(self):
+        a = self._mk("qwen4-served-1")
+        busy = {a}
+        self.assertEqual(RG.leftover_session_dirs(self.tmp, busy=lambda d: d in busy), [])
+
+    def test_cleaning_removes_the_sessions_and_keeps_the_logs(self):
+        a = self._mk("qwen4-served-1")
+        b = self._mk("longctx-2")
+        self.assertEqual(RG.clean_leftovers(self.tmp), [b, a])   # (sorted, as the scan)
+        self.assertFalse((a / "sessions").exists())
+        self.assertFalse((b / "sessions").exists())
+        self.assertEqual((a / "server.log").read_text(), "log of qwen4-served-1")
+        self.assertTrue(a.is_dir())                     # (the folder itself stays - the logs live there)
+
+    def test_the_generated_block_scans_tmp_says_so_and_runs_before_the_first_model_step(self):
+        s = steps()["served-smoke"]
+        self.assertIn("gate_tmp_leftovers", s)
+        self.assertIn("for d in /tmp/qwen4-* /tmp/longctx-*", s)
+        self.assertIn('rm -rf "$d/sessions"', s)
+        self.assertIn("logs kept", s)
+        self.assertIn("/proc/", s)                      # (the in-use check: no process has it open)
+        self.assertLess(s.index("gate_tmp_leftovers"), s.index("tools/qwen4/served_smoke.py"))
+        self.assertLess(s.index("gate_tmp_leftovers"), s.index("GATE_FREE_KB"))   # (the scan frees the room the check reads)
+        for name in ("monitor", "page", "restart-saves", "long-answer", "long-ctx", "soak"):
+            self.assertNotIn("gate_tmp_leftovers", steps()[name], name)
+
+    def test_the_mac_and_the_win_never_get_the_scan(self):
+        for name, script in RG.steps_for("mac", "v1.3.0-rc8", knobs()):
+            self.assertNotIn("gate_tmp_leftovers", script, name)
+        for name, script in RG.steps_for("win", "v1.3.0-rc8", knobs()):
+            self.assertNotIn("gate_tmp_leftovers", script, name)
+
+
+class SaveRoom(unittest.TestCase):
+    """PLAN-gate-tool-fixes-1311 item 1's room check: before a saving model step loads anything, the session
+    folder's filesystem must hold the step's largest save plus the engine's keep-free reserve - FAIL with the
+    numbers if not (12-17: a tmpfs /tmp filled by earlier steps left ~0 free and the session saves were
+    refused)."""
+
+    def test_the_arithmetic_is_the_plan_s(self):
+        ok, free, need = RG.room_for_saves(20 * 1024 * 1024, 512, 16)
+        self.assertTrue(ok)
+        self.assertEqual(need, (512 + 16 * 1024) * 1024)
+        ok, free, need = RG.room_for_saves(1024, 4096, 16)   # (a tmpfs filled by earlier steps: ~0 free)
+        self.assertFalse(ok)
+        self.assertEqual(free, 1024)
+
+    def test_every_saving_step_checks_room_before_it_loads(self):
+        for name, save in RG.STEP_SAVE_MIB.items():
+            s = steps()[name]
+            self.assertIn("df -Pk", s, name)
+            self.assertIn("SAGUARO_SESSION_KEEP_FREE_GB", s, name)
+            self.assertIn(f"({save} + GATE_KEEP_FREE_GB * 1024) * 1024", s, name)
+            self.assertIn("the session saves would be refused", s, name)
+            self.assertLess(s.index("GATE_FREE_KB"), s.index("tools/qwen4/"), name)
+
+    def test_the_steps_without_a_tmp_session_folder_do_not_check(self):
+        for name in ("monitor", "page", "load", "soak"):
+            self.assertNotIn("GATE_KEEP_FREE_GB", steps(load=True)[name], name)
+
+    def test_the_keep_free_default_is_the_engine_s_own(self):
+        self.assertEqual(RG.KEEP_FREE_GB, 16)             # (session_dir.hpp's kDirKeepFree)
+        self.assertIn('${SAGUARO_SESSION_KEEP_FREE_GB:-16}', steps()["long-ctx"])
+
+
+class OutDir(unittest.TestCase):
+    """PLAN-gate-tool-fixes-1311 item 1's --out: the gate's own out dir on the host - the step tools copy
+    their logs there and remove their temp work dirs (the session saves with them) on exit."""
+
+    def test_the_four_tools_get_the_out_dir(self):
+        for name in ("served-smoke", "restart-saves", "long-answer", "long-ctx"):
+            s = steps()[name]
+            self.assertIn('GATE_OUT="$BETA/scratch/gate-out"', s, name)
+            self.assertIn('mkdir -p "$GATE_OUT"', s, name)
+            self.assertIn('--out "$GATE_OUT"', s, name)
+
+    def test_the_out_knob_is_quoted_where_it_goes(self):
+        s = steps(out="/o d")["served-smoke"]
+        self.assertIn("GATE_OUT='/o d'", s)
+
+    def test_the_win_steps_make_and_pass_the_out_dir(self):
+        for name in ("served-smoke", "restart-saves", "long-answer", "long-ctx"):
+            s = win_steps()[name]
+            self.assertIn('$GATE_OUT = Join-Path $BETA "scratch\\gate-out"', s, name)
+            self.assertIn('--out "$GATE_OUT"', s, name)
+
+
 class RunHost(unittest.TestCase):
     """run_host with ssh_run mocked (the plan: the tests mock the ssh/systemctl calls): around Paul's box's
     model steps the agents are held over ssh to mangonel (touch before, rm after - also when the step fails or
