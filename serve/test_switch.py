@@ -32,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import models as models_mod  # noqa: E402  (LAST_GOOD: the note a successful mock start records)
 from serve.server import LoadState, serve_loading  # noqa: E402
 from serve.test_dashboard import PAGE_STUBS, ROOT  # noqa: E402  (the Node stubs for the page's modules)
-from serve.test_starting import WRAPPER, free_port, req  # noqa: E402  (the mock-engine child wrapper)
+from serve.test_starting import WRAPPER, free_port, real_wait_s, req, wait_gone  # noqa: E402  (the mock-engine child wrapper)
 
 
 class StartingSwitch(unittest.TestCase):
@@ -115,7 +115,7 @@ class SwitchStart(unittest.TestCase):
         for p in self.procs:
             if p.poll() is None:
                 p.kill()
-                p.wait(10)
+                wait_gone(p, 10)
         (ROOT / models_mod.LAST_GOOD).unlink(missing_ok=True)
         self.tmp.cleanup()
 
@@ -130,8 +130,8 @@ class SwitchStart(unittest.TestCase):
         return p, f"http://127.0.0.1:{port}"
 
     def wait_health(self, base, want, timeout=45):
-        t0, last = time.time(), None
-        while time.time() - t0 < timeout:
+        end, last = time.monotonic() + real_wait_s(timeout), None
+        while time.monotonic() < end:
             try:
                 st, _, b = req(base, "GET", "/health")
                 last = (st, json.loads(b))
@@ -163,7 +163,7 @@ class SwitchStart(unittest.TestCase):
         self.assertEqual(s, 200)
         self.assertIn("mock engine", json.loads(b)["choices"][0]["message"]["content"])
         p.send_signal(15)
-        self.assertIn(p.wait(20), (0, 143, -15))
+        self.assertIn(wait_gone(p, 20), (0, 143, -15))
 
 
 @unittest.skipUnless(shutil.which("node"), "Node.js is not installed")

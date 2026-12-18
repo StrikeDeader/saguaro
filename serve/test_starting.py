@@ -56,6 +56,32 @@ def free_port():
         return s.getsockname()[1]
 
 
+def real_wait_s(floor=15.0, ceiling=120.0):
+    """The wait budget a real-subprocess test gives a start or an end, scaled by the box's load: the floor itself
+    on an idle box, four times the load per core beyond it, never past the ceiling (the plan's REAL_WAIT_S, read
+    when the wait starts - a suite run's load moves while it runs).  The fixed 15 s waits these tests carried
+    raised subprocess.TimeoutExpired on a loaded host (mangonel's 12-18 serve runs); a fast box still finishes in
+    seconds, because every wait here polls its condition."""
+    try:
+        load = os.getloadavg()[0]
+    except OSError:
+        load = 0.0
+    return min(ceiling, max(floor, floor * load / (os.cpu_count() or 1) * 4))
+
+
+def wait_gone(p, floor=15.0):
+    """The exit code of a real server child, polling every 0.2 s up to a load-scaled budget (real_wait_s(floor)):
+    on a loaded host the child's signal handling lags, where p.wait(15) raised TimeoutExpired.  None if it never
+    ended - the caller's assertion still fails on that."""
+    end = time.monotonic() + real_wait_s(floor)
+    while time.monotonic() < end:
+        rc = p.poll()
+        if rc is not None:
+            return rc
+        time.sleep(0.2)
+    return None
+
+
 class Loading(unittest.TestCase):
     """The starting service itself, on a socket of its own (no engine anywhere near it)."""
 
@@ -364,7 +390,7 @@ class RealStart(unittest.TestCase):
         for p in self.procs:
             if p.poll() is None:
                 p.kill()
-                p.wait(10)
+                wait_gone(p, 10)
         NOTE.unlink(missing_ok=True)
         SWITCH.unlink(missing_ok=True)
         self.tmp.cleanup()
@@ -390,8 +416,8 @@ class RealStart(unittest.TestCase):
         return req(f"http://127.0.0.1:{port}", "GET", "/health")
 
     def wait_health(self, port, want, timeout=45):
-        t0, last = time.time(), None
-        while time.time() - t0 < timeout:
+        end, last = time.monotonic() + real_wait_s(timeout), None
+        while time.monotonic() < end:
             try:
                 st, _, b = self.health(port)
                 last = (st, json.loads(b))
@@ -423,14 +449,14 @@ class RealStart(unittest.TestCase):
         note = json.loads(NOTE.read_text(encoding="utf-8"))    # (a load that worked is remembered)
         self.assertEqual((Path(note["config"]).resolve(), note["model"]), (self.cfg.resolve(), "W20 Fake 9B"))
         p.send_signal(15)                                      # (SIGTERM as a supervisor's stop)
-        self.assertIn(p.wait(20), (0, 143, -15))
+        self.assertIn(wait_gone(p, 20), (0, 143, -15))
 
     def test_sigterm_while_loading_stops_at_once(self):
         p, port, _ = self.start("slow", {"W20_SLOW": "30"})
         self.wait_health(port, lambda c, b: c == 503 and b.get("status") == "loading")
         t0 = time.time()
         p.send_signal(15)
-        self.assertIn(p.wait(15), (143, -15, 1))
+        self.assertIn(wait_gone(p), (143, -15, 1))
         self.assertLess(time.time() - t0, 12)                  # (not the engine's remaining minutes)
         with self.assertRaises(urllib.error.URLError):
             self.health(port)                                  # (the port is closed with it)
@@ -448,11 +474,11 @@ class RealStart(unittest.TestCase):
         self.assertEqual(self.health(port)[0], 503)
         self.assertEqual(req(f"http://127.0.0.1:{port}", "GET", "/")[0], 200)
         p.send_signal(2)                                       # (Ctrl+C closes the standing page)
-        self.assertIn(p.wait(15), (130, 143, 1, -2, -15))
+        self.assertIn(wait_gone(p), (130, 143, 1, -2, -15))
 
     def test_a_failed_load_ends_the_process_with_exit_on_fail(self):
         p, port, _ = self.start("broken", exit_on_fail=True)
-        self.assertEqual(p.wait(30), 1)
+        self.assertEqual(wait_gone(p, 30), 1)
         out = p.communicate()[0]
         self.assertIn("the model failed to load: fake engine died", out)
         with self.assertRaises(urllib.error.URLError):
@@ -466,7 +492,7 @@ class RealStart(unittest.TestCase):
         t0 = time.time()
         h = self.wait_health(port, lambda c, b: b.get("status") == "failed", timeout=30)
         self.assertNotIn("last_good", h)                       # (llama-swap owns the starts: no button, no offer)
-        self.assertEqual(p.wait(15), 1)                        # (it ends once the check has seen it, for llama-swap
+        self.assertEqual(wait_gone(p), 1)                      # (it ends once the check has seen it, for llama-swap
         self.assertLess(time.time() - t0, 20)                  #  to retry or give up - never stands forever)
 
     def test_the_button_starts_the_last_config_that_worked(self):
@@ -477,7 +503,7 @@ class RealStart(unittest.TestCase):
         self.wait_health(port, lambda c, b: b.get("status") == "failed")
         s, _, b = req(f"http://127.0.0.1:{port}", "POST", "/api/last-good/start", {})
         self.assertEqual((s, json.loads(b)), (200, {"starting": good.name}))
-        self.assertEqual(p.wait(15), SV.RESTART_EXIT)          # (saguaro.py reads the note and starts again)
+        self.assertEqual(wait_gone(p), SV.RESTART_EXIT)        # (saguaro.py reads the note and starts again)
         note = json.loads(SWITCH.read_text(encoding="utf-8"))
         self.assertEqual((note["config"], note["why"], note["port"]), (str(good), "switch", port))
 
