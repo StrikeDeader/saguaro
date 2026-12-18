@@ -334,7 +334,7 @@ class LongCtxStep(unittest.TestCase):
     def test_the_long_ctx_check_on_the_install_config(self):
         s = steps()["long-ctx"]
         self.assertIn("tools/qwen4/long_ctx_check.py", s)
-        self.assertIn('--config "$CFG"', s)
+        self.assertIn('--config "$LONGCTX_CFG"', s)   # (the given config, or the derived VALID one - see DerivedConfig)
         self.assertIn('--root "$BETA"', s)
         self.assertIn("--port 8091", s)
         self.assertIn("--long-tokens 200000", s)                             # (the plan: 200K)
@@ -591,6 +591,86 @@ class AgentStop(unittest.TestCase):
             self.assertIn("ps -o pid=,user=,args=", s, host)
             self.assertLess(s.index("held=$(gate_vram_held)"),          # (in the fail branch, after the hold is found)
                             s.index("ps -o pid=,user=,args="), host)
+
+
+class DerivedConfig(unittest.TestCase):
+    """PLAN-gate-tool-fixes-1311 item 3 (Ken 12-17): the config the gate is given can be over-allocated for
+    the box - Paul's 2 x 512K on one P40 is the case to test - and the engine's load-time context check
+    warns.  The long-ctx step then runs with a derived VALID config: the same file with --max-context
+    reduced to what the box backs, written into the gate's out dir; the gate log names both configs.  The
+    warning's words are generate.cpp's own (the RAM check's and the per-card check's)."""
+
+    WARN_RAM = ("saguaro generate: WARNING: the configured --max-context 524288 is not guaranteed at load: "
+                "the room is short - the box may not hold every conversation at the full context at once: "
+                "it holds 700000 or less for all of them together; the load goes on (a conversation that "
+                "grows past what the RAM can pin then may be refused); lower --max-context or the "
+                "conversations at once --batch/--parallel allows to make it guaranteed\n")
+    WARN_CARD = ("saguaro generate: WARNING: CUDA0: the configured --max-context 524288 cannot be reached on "
+                 "this card even after the expert cache gives all it can (the guaranteed context is 400000 "
+                 "cells): lower --max-context to 400000 at setup - the box decides at setup, a conversation "
+                 "is never refused or truncated mid-answer (RULE: the context wins over the caches)\n")
+
+    def test_the_advice_reads_the_engine_s_own_words(self):
+        adv = RG.overalloc_advice(self.WARN_RAM + self.WARN_CARD)
+        self.assertEqual(adv, {"total": 700000, "card": 400000, "lower_to": 400000})
+        self.assertEqual(RG.overalloc_advice("the model loaded\n"),
+                         {"total": None, "card": None, "lower_to": None})
+
+    def test_paul_s_2x512k_derives_to_what_the_box_backs(self):
+        args = ["--max-context", "524288", "--session-dir", "/srv/sessions"]
+        adv = RG.overalloc_advice(self.WARN_RAM + self.WARN_CARD)
+        d = RG.derive_overalloc(args, 2, adv)
+        self.assertIsNotNone(d)
+        # (the box's 700000 cells for all conversations together, split over the 2 at once - below the
+        #  card's 400000 and the engine's own advice, both per-conversation figures)
+        self.assertEqual(d["ctx"], 350000)
+        self.assertEqual(d["args"][d["args"].index("--max-context") + 1], "350000")
+        self.assertEqual(d["args"][:2], ["--max-context", "350000"])
+        self.assertEqual(d["parallel"], 2)          # (unchanged: the split already counts them)
+        self.assertEqual(d["configured"], 524288)
+        self.assertIn("the box holds 700000 cells", d["why"])
+
+    def test_a_config_that_fits_is_not_derived(self):
+        args = ["--max-context", "131072"]
+        adv = RG.overalloc_advice("the guaranteed context is 262144 of the configured 131072 cells")
+        self.assertIsNone(RG.derive_overalloc(args, 1, adv))    # (the guaranteed context covers it)
+        self.assertIsNone(RG.derive_overalloc(args, 2, {"total": None, "card": None, "lower_to": None}))
+        self.assertIsNone(RG.derive_overalloc(["--session-dir", "/s"], 2, RG.overalloc_advice(self.WARN_RAM)))
+
+    def test_derive_longctx_config_writes_the_derived_file(self):
+        (ROOT / "scratch").mkdir(exist_ok=True)
+        t = tempfile.TemporaryDirectory(dir=str(ROOT / "scratch"))
+        self.addCleanup(t.cleanup)
+        tmp = Path(t.name)
+        cfg = tmp / "cfg.json"
+        cfg.write_text(json.dumps({"args": ["--max-context", "524288", "--session-dir", "/s"],
+                                   "parallel": 2, "port": 8080}), encoding="utf-8")
+        log = tmp / "engine.log"
+        log.write_text(self.WARN_RAM + self.WARN_CARD, encoding="utf-8")
+        out = tmp / "out" / "longctx-derived.json"
+        self.assertEqual(RG.derive_longctx_config(cfg, log, out), str(out))
+        derived = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(derived["args"][derived["args"].index("--max-context") + 1], "350000")
+        self.assertEqual(derived["args"][derived["args"].index("--session-dir") + 1], "/s")
+        self.assertEqual(derived["parallel"], 2)
+        self.assertEqual(derived["port"], 8080)                 # (the same file, only --max-context reduced)
+        # (no warning in the log: no derived file, None; an unreadable log too)
+        quiet = tmp / "quiet.log"
+        quiet.write_text("the model loaded\n", encoding="utf-8")
+        self.assertIsNone(RG.derive_longctx_config(cfg, quiet, tmp / "out2" / "x.json"))
+        self.assertFalse((tmp / "out2").exists())
+        self.assertIsNone(RG.derive_longctx_config(cfg, tmp / "nope.log", tmp / "out3" / "x.json"))
+
+    def test_the_generated_step_runs_the_derived_config_and_names_both(self):
+        s = steps()["long-ctx"]
+        self.assertIn("derive_longctx_config", s)               # (the derivation is release_gate's own, one source)
+        self.assertIn('LONGCTX_CFG="$CFG"', s)
+        self.assertIn("--config \"$LONGCTX_CFG\"", s)
+        self.assertIn("longctx-derived.json", s)
+        self.assertIn("over-allocated for this box", s)
+        self.assertIn("the gate log names both configs", s)
+        self.assertLess(s.index('LONGCTX_CFG="$DERIVED"'), s.index("tools/qwen4/long_ctx_check.py"))
+        self.assertLess(s.index("LONGCTX_LOG="), s.index("LONGCTXDERIVE"))
 
 
 class TmpLeftovers(unittest.TestCase):

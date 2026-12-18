@@ -93,6 +93,12 @@ process holds open and deletes their sessions/ (logs kept), saying so; and befor
 session folder's filesystem must hold the step's largest save plus the engine's keep-free reserve
 (SAGUARO_SESSION_KEEP_FREE_GB, 16 GB by default) - FAIL with the numbers if not, before anything loads.
 
+An over-allocated config runs the long-ctx step with a derived VALID config (PLAN-gate-tool-fixes-1311 item
+3, Ken 12-17: 2 x 512K on one P40): when the engine's load-time context check warned (read from the
+install's own engine log - the monitor step loads the model with the install's config before this step),
+the gate writes the same file with --max-context reduced to what the box backs into the gate's out dir and
+the step runs it; the gate log names both configs.
+
 The win host (the Windows 11 VM on mortar) has no GPU passthrough yet, so its steps are the ones that hold
 without a card - the steps the 1.3.5 Windows source builds never had a gate over (a tester's RTX 3070 found the
 probe PATH, the reserve and the sm_86 arch bugs).  In order:
@@ -341,6 +347,116 @@ def agent_stop_pids(ps_text: str, host: str) -> list:
         if m and host_l in m.group(1).lower():
             out.append((int(pid), args))
     return out
+
+
+# ------------------------------------------------- the over-allocated config (plan gate-tool-fixes-1311 item 3)
+#
+# Ken 12-17: the config the gate is given can be over-allocated for the box - Paul's 2 x 512K on one P40 -
+# and the engine's load-time context check warns (generate.cpp: "the configured --max-context %lld is not
+# guaranteed at load: ... it holds %lld or less for all of them together" and "the guaranteed context is
+# %lld of the configured %lld cells ... lower --max-context to %lld at setup").  The gate reads the warning
+# from the load log (the install's own engine log - the monitor step loads the model with the install's
+# config before the long-ctx step), derives a VALID config - the same file with --max-context reduced to
+# what the box backs - into the gate's out dir, and the long-ctx step runs it; the gate log names both
+# configs.  The parsing and the derivation are pure (overalloc_advice / derive_overalloc /
+# derive_longctx_config), pinned by tools/test_release_gate.py against Paul's case.
+# The engine's own warning words (the last line wins each figure):
+OVERALLOC_TOTAL_RE = re.compile(r"it holds (\d+) or less for all of them together")
+OVERALLOC_CARD_RE = re.compile(r"the guaranteed context is (\d+)")   # (the per-card warning's "(the
+                                                                     #  guaranteed context is %lld cells)"
+                                                                     #  and the load line's "... is %lld of
+                                                                     #  the configured %lld cells" alike)
+OVERALLOC_LOWER_RE = re.compile(r"lower --max-context to (\d+)")
+
+
+def overalloc_advice(text: str) -> dict:
+    """The engine's load-time over-allocation warning's figures: total - what the box holds for all
+    conversations together (the RAM check's warning); card - the guaranteed context per conversation the
+    card backs (the per-card warning); lower_to - the engine's own --max-context advice.  Last line wins
+    each; all None when the log carries no warning (the config is not over-allocated, or the engine printed
+    none - e.g. the load the log carries was not this config's)."""
+    total = card = lower_to = None
+    for m in OVERALLOC_TOTAL_RE.finditer(text):
+        total = int(m.group(1))
+    for m in OVERALLOC_CARD_RE.finditer(text):
+        card = int(m.group(1))
+    for m in OVERALLOC_LOWER_RE.finditer(text):
+        lower_to = int(m.group(1))
+    return {"total": total, "card": card, "lower_to": lower_to}
+
+
+def _flag_value(args: list, flag: str):
+    """The value of `flag` in an engine-args list (the value must precede the list's end - the same rule
+    long_ctx_check.read_max_context uses), None when the flag is not there."""
+    if flag in (args or [])[:-1]:
+        try:
+            return (args or [])[(args or []).index(flag) + 1]
+        except (ValueError, IndexError):
+            return None
+    return None
+
+
+def derive_overalloc(args: list, parallel: int, advice: dict) -> dict | None:
+    """The derived VALID config's figures (plan item 3): None when there is nothing to derive (no warning,
+    no --max-context to reduce, or the configured context already fits).  --max-context reduced to what the
+    box backs per conversation: the box's whole-conversations figure split over the configured parallel,
+    capped by the card's guaranteed context and the engine's own --max-context advice (both per-conversation
+    figures, taken at the engine's word - the warning is the engine's verdict on the configured batch);
+    parallel unchanged (the split already counts the conversations at once, and the engine's own advice
+    only lowers --max-context).  Returns (args, parallel, ctx, configured, why)."""
+    raw = _flag_value(args, "--max-context")
+    try:
+        configured = int(raw)
+    except (TypeError, ValueError):
+        return None
+    caps, why = [], []
+    if advice.get("total"):
+        caps.append(max(1, int(advice["total"]) // max(1, parallel)))
+        why.append(f"the box holds {advice['total']} cells for all conversations together "
+                   f"(split over {max(1, parallel)} at once)")
+    if advice.get("card"):
+        caps.append(int(advice["card"]))
+        why.append(f"the card guarantees {advice['card']} cells per conversation")
+    if advice.get("lower_to"):
+        caps.append(int(advice["lower_to"]))
+        why.append(f"the engine advises --max-context {advice['lower_to']}")
+    if not caps:
+        return None
+    ctx = min(caps)
+    if ctx >= configured:
+        return None
+    new_args = list(args)
+    new_args[new_args.index("--max-context") + 1] = str(ctx)
+    return {"args": new_args, "parallel": max(1, parallel), "ctx": ctx, "configured": configured,
+            "why": "; ".join(why)}
+
+
+def derive_longctx_config(cfg_path, log_path, out_path):
+    """The long-ctx step's derived config (plan item 3): read the config and the engine log (the install's
+    own - the monitor step's load wrote its over-allocation warning into it); over-allocated: write the
+    derived VALID config - the same file with --max-context reduced to what the box backs
+    (derive_overalloc) - to out_path and return its path; else None (nothing to derive: the config is not
+    over-allocated, the log carries no warning, or it cannot be read - the step then runs the given config
+    and, if the box truly cannot hold it, the step's own refusals fail it, which is the gate's point)."""
+    cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+    try:
+        parallel = int(cfg.get("parallel") or 1)
+    except (TypeError, ValueError):
+        parallel = 1
+    text = ""
+    if log_path:
+        try:
+            text = Path(log_path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+    d = derive_overalloc(list(cfg.get("args") or []), max(1, parallel), overalloc_advice(text))
+    if d is None:
+        return None
+    cfg["args"] = d["args"]
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    return str(out)
 
 
 # ------------------------------------------------------------------------------------------------ the steps
@@ -1383,10 +1499,34 @@ def _step_long_ctx(beta: str, a) -> str:
     the restore's own lines in the log), then runs two >=128K conversations at once.  Any refusal
     (EngineOutOfVram / EngineOutOfRam, "no free memory", "could not hold"), truncation (the needle gone) or
     finish=length below max_tokens fails the step - the parsing is release_gate's own (the tool imports it the
-    way the soak step's scripts do: the install is a checkout of this tree)."""
+    way the soak step's scripts do: the install is a checkout of this tree).  An over-allocated config (the
+    engine's load-time context check warns - plan gate-tool-fixes-1311 item 3, Ken 12-17: 2 x 512K on one
+    P40) runs the step with a derived VALID config instead - the same file with --max-context reduced to
+    what the box backs, written into the gate's out dir, both configs named in the log."""
     return f"""BETA={beta}
 cd "$BETA" || exit 1
-{_config_pick(a)}{_out_block(a)}.venv/bin/python tools/qwen4/long_ctx_check.py --config "$CFG" --root "$BETA" --port {a.port} --long-tokens {a.longctx_tokens} --timeout {a.longctx_timeout} --out "$GATE_OUT"
+{_config_pick(a)}{_out_block(a)}
+# PLAN-gate-tool-fixes-1311 item 3 (Ken 12-17: 2 x 512K on one P40): an over-allocated config - the
+# engine's load-time context check warns - runs the long-ctx step with a derived VALID config: the same
+# file with --max-context reduced to what the box backs, written into the gate's out dir; the gate log
+# names both configs.  The warning is read from the install's own engine log (the monitor step loaded the
+# model with this config before this step); the derivation is release_gate's own (derive_longctx_config,
+# pinned by tools/test_release_gate.py against Paul's case).
+LONGCTX_CFG="$CFG"
+LONGCTX_LOG=$(.venv/bin/python -c 'import json,sys; v=json.load(open(sys.argv[1])).get("log"); print(v if isinstance(v, str) else "")' "$CFG" 2>/dev/null)
+DERIVED=$(.venv/bin/python - "$CFG" "$LONGCTX_LOG" "$GATE_OUT/longctx-derived.json" <<'LONGCTXDERIVE'
+import sys
+sys.path.insert(0, "tools")
+import release_gate as RG
+p = RG.derive_longctx_config(sys.argv[1], sys.argv[2] or None, sys.argv[3])
+print(p or "")
+LONGCTXDERIVE
+)
+if [ -n "$DERIVED" ]; then
+  echo "the config $CFG is over-allocated for this box (the engine's load-time context check warns): the long-ctx step runs the derived config $DERIVED (--max-context reduced to what the box backs; the gate log names both configs)"
+  LONGCTX_CFG="$DERIVED"
+fi
+.venv/bin/python tools/qwen4/long_ctx_check.py --config "$LONGCTX_CFG" --root "$BETA" --port {a.port} --long-tokens {a.longctx_tokens} --timeout {a.longctx_timeout} --out "$GATE_OUT"
 """
 
 
