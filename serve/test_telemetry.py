@@ -605,6 +605,11 @@ sys.exit(S.main())
                     p.wait(timeout=30)
                 except subprocess.TimeoutExpired:
                     pass
+            if stuck is None and pidfile.exists():
+                try:
+                    stuck = int(pidfile.read_text(encoding="utf-8").strip())
+                except (OSError, ValueError):
+                    stuck = None
             if stuck is not None:
                 try:
                     os.kill(stuck, signal.SIGKILL)
