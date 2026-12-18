@@ -5009,6 +5009,8 @@ class Service:
         with self.fifo:                                  # the request in flight finishes first
             print(f"[saguaro] starting again on port {n} ...", flush=True)
             self.close_for_restart()
+            from serve import telemetry
+            telemetry.end_readers()
             os._exit(RESTART_EXIT)
 
     def _save_port(self, n: int):
@@ -5367,6 +5369,8 @@ class Service:
                   f"[saguaro] starting again with {name}'s new engine settings ...", flush=True)
             self.close_for_restart(f"the server switches to {name}" if why == "switch" else
                                    "Saguaro is starting again with new engine settings")
+            from serve import telemetry
+            telemetry.end_readers()
             os._exit(RESTART_EXIT)
 
     def storage(self) -> dict | None:
@@ -11691,6 +11695,8 @@ def _restart_after_answer(delay: float = 0.5) -> None:
     answer still goes out, and the failed engine must not outlive this start."""
     time.sleep(delay)
     end_spawned()
+    from serve import telemetry
+    telemetry.end_readers()
     os._exit(RESTART_EXIT)
 
 
