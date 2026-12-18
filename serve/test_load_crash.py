@@ -27,7 +27,7 @@ from serve import server as SV  # noqa: E402  (the module under test: its ROOT a
 from serve.server import (EngineDied, EngineStartFailed, LoadState, StrataEngine, engine_exit_words,  # noqa: E402
                           engine_log_tail, serve_loading)
 from serve.test_dashboard import PAGE_STUBS, ROOT  # noqa: E402  (the Node stubs for the page's modules)
-from serve.test_starting import req  # noqa: E402
+from serve.test_starting import real_wait_s, req, wait_gone  # noqa: E402
 
 NOTE = ROOT / models_mod.LAST_GOOD
 SWITCH = ROOT / models_mod.SWITCH_FILE
@@ -299,7 +299,7 @@ sys.exit(S.main())
         for p in self.procs:
             if p.poll() is None:
                 p.kill()
-                p.wait(10)
+                wait_gone(p, 10)
         for p in (NOTE, SWITCH):
             p.unlink(missing_ok=True)
         self.tmp.cleanup()
@@ -323,8 +323,8 @@ sys.exit(S.main())
         return p, f"http://127.0.0.1:{port}"
 
     def wait_health(self, base, want, timeout=30):
-        t0, last = time.time(), None
-        while time.time() - t0 < timeout:
+        end, last = time.monotonic() + real_wait_s(timeout), None
+        while time.monotonic() < end:
             try:
                 st, _, b = req(base, "GET", "/health")
                 last = (st, json.loads(b))
@@ -345,7 +345,7 @@ sys.exit(S.main())
         self.assertIsNone(p.poll())                                   # (a direct start stands: the port stays up)
         self.assertEqual(req(base, "GET", "/")[0], 200)               # (the crash page, on the port)
         p.send_signal(2)
-        self.assertIn(p.wait(15), (130, 143, 1, -2, -15))
+        self.assertIn(wait_gone(p), (130, 143, 1, -2, -15))
 
     def test_load_again_restarts_this_very_config(self):
         p, base = self.start({"SAGUARO_RESTART_ON_UPDATE": "1"})
@@ -353,7 +353,7 @@ sys.exit(S.main())
         self.assertEqual(h["again"], self.cfg.name)                   # (a start saguaro.py owns: the button is offered)
         s, _, b = req(base, "POST", "/api/load-again", {})
         self.assertEqual((s, json.loads(b)), (200, {"starting": self.cfg.name}))
-        self.assertEqual(p.wait(15), 76)                              # (RESTART_EXIT: saguaro.py reads the note)
+        self.assertEqual(wait_gone(p), 76)                             # (RESTART_EXIT: saguaro.py reads the note)
         note = json.loads(SWITCH.read_text(encoding="utf-8"))
         self.assertEqual((Path(note["config"]).resolve(), note["why"]), (self.cfg.resolve(), "load again"))
 
