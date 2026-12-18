@@ -72,13 +72,32 @@ live.queued == 0, up to 10 min, then AWAY (never stop with answers running) - ma
 server's API key (the gate's key handling: sent as x-api-key, never printed, never written to the host).  The
 log quiet check stays only as the fallback when /metrics does not answer (not loaded = nothing in flight).
 mangonel: the model unloaded (llama-swap stays up), /tmp/mangonel.hold;  mortar: the saguaro
-service, stopped only if it was active and started only if it was;  Paul's box: ONLY its production Qwen4 server
+service, stopped only if it was active and started only if it was, /tmp/mortar.hold;  Paul's box: ONLY its production Qwen4 server
 process (`serve/server.py ... saguaro-qwen4-35b-a3b-ud-q4_k_xl.json`, SIGTERM, wait), never llama-swap's unload
 API, and the agents held with /tmp/paul.hold on mangonel (llama-swap reloads the pinned model on demand
-afterwards);  the Mac runs its own gate locally: unchanged.  Before a model step, a card whose VRAM another process holds mostly is a FAIL
+afterwards);  the Mac runs its own gate locally: unchanged.  The holds stop no one by themselves
+(plan gate-tool-fixes-1311 item 2, 12-17 mangonel: the agents' retried requests reloaded the model through
+llama-swap 2 min after the unload): after the hold the gate stops the supervisor's agent runs on that host
+(the opencode run processes whose -m is the host's provider) and waits until none remain, THEN unloads - the
+supervisor resumes them in their sessions afterwards.  Before a model step, a card whose VRAM another process holds mostly is a FAIL
 naming it (served_smoke.py already NOTEs it; the gate fails).  On Paul's box GPU 1 is re-checked right before
 the step - llama-swap may reload at once for an in-flight request: stopped once more, else the host is AWAY with
 the reason (the step's exit 254).
+
+The step temp dirs do not survive the gate (PLAN-gate-tool-fixes-1311, the 12-17 rc1 gates' 63 GB / 25 GB of
+session saves in /tmp): the four step tools (served_smoke, vision_smoke --saves, long_answer_check,
+long_ctx_check) copy their logs to the gate's own --out dir (default <beta>/scratch/gate-out) and remove
+their temp work dir - the session saves with it - on exit, on SIGINT/SIGTERM and on an exception; the gate,
+before its first model step, lists any leftover /tmp/qwen4-*/ or /tmp/longctx-*/ of a previous gate that no
+process holds open and deletes their sessions/ (logs kept), saying so; and before a saving model step the
+session folder's filesystem must hold the step's largest save plus the engine's keep-free reserve
+(SAGUARO_SESSION_KEEP_FREE_GB, 16 GB by default) - FAIL with the numbers if not, before anything loads.
+
+An over-allocated config runs the long-ctx step with a derived VALID config (PLAN-gate-tool-fixes-1311 item
+3, Ken 12-17: 2 x 512K on one P40): when the engine's load-time context check warned (read from the
+install's own engine log - the monitor step loads the model with the install's config before this step),
+the gate writes the same file with --max-context reduced to what the box backs into the gate's out dir and
+the step runs it; the gate log names both configs.
 
 The win host (the Windows 11 VM on mortar) has no GPU passthrough yet, so its steps are the ones that hold
 without a card - the steps the 1.3.5 Windows source builds never had a gate over (a tester's RTX 3070 found the
@@ -143,6 +162,7 @@ import argparse
 import json
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -238,6 +258,206 @@ MORTAR_METRICS = "http://127.0.0.1:8080/metrics"                            # (t
 # around each of those steps (run_host).  mangonel's own hold (/tmp/mangonel.hold) is inside its step's script.
 PAUL_HOLD = ("mangonel", "/tmp/paul.hold")
 
+# ------------------------------------------------- the step temp dirs and the session folder (plan gate-tool-fixes-1311 item 1)
+#
+# The 12-17 aborted rc1 gates left 63 GB (mangonel tmpfs) and 25 GB (mortar tmpfs) of session saves in
+# /tmp/qwen4-*/ and /tmp/longctx-*/; the rc2 gates' session folder cap then fell to ~0 and restart-saves /
+# long-ctx failed.  The fix has three parts: the step tools remove their own temp dir on exit / SIGINT /
+# SIGTERM / an exception (tools/qwen4/workdir.py - the logs copied to the gate's --out dir first, the session
+# saves deleted with the folder); the gate lists any leftover of a previous gate before its first model step
+# (not in use: no process has it open) and deletes their sessions/ (logs kept), saying so; and before a model
+# step the session folder's filesystem is checked to hold the step's largest save plus the engine's keep-free
+# reserve - FAIL with the numbers if not, before anything loads.
+LEFTOVER_PREFIXES = ("qwen4-", "longctx-")   # the step tools' temp folder prefixes under /tmp
+KEEP_FREE_GB = 16        # the engine's session-folder floor (session_dir.hpp's kDirKeepFree; the host's
+                         # SAGUARO_SESSION_KEEP_FREE_GB overrides it, as it overrides the engine's own)
+# The step's largest session save, a conservative planning figure in MiB: the long-ctx step grows 200K-token
+# conversations and saves each one whole with its checkpoints (4 GiB rounds that up generously); the other
+# saving steps save short conversations.  Steps whose session folder is the install's own (not the tool's
+# temp dir under /tmp) are not here: monitor, page, soak, load.
+STEP_SAVE_MIB = {"served-smoke": 512, "restart-saves": 1024, "long-answer": 512, "long-ctx": 4096}
+
+
+def leftover_session_dirs(tmp, busy=None) -> list:
+    """The leftover /tmp/qwen4-*/ /tmp/longctx-*/ work dirs of a previous gate under `tmp` that carry a
+    sessions/ folder and no process holds open (`busy`: callable(path) -> True when in use - the gate's scan
+    checks /proc's cwd and fds; the tests fake it).  Sorted.  Their logs are kept - only their sessions/ is
+    removed (clean_leftovers does that, the plan's block the gate runs before its first model step)."""
+    tmp = Path(tmp)
+    out = []
+    if not tmp.is_dir():
+        return out
+    for d in sorted(tmp.iterdir()):
+        if not d.is_dir() or not any(d.name.startswith(p) for p in LEFTOVER_PREFIXES):
+            continue
+        if not (d / "sessions").is_dir():
+            continue
+        if busy is not None and busy(d):
+            continue
+        out.append(d)
+    return out
+
+
+def clean_leftovers(tmp, busy=None) -> list:
+    """leftover_session_dirs with each one's sessions/ removed (the logs kept), saying so - the plan item 1's
+    cleanup the gate's generated block runs on the host.  Returns the cleaned dirs, sorted."""
+    removed = []
+    for d in leftover_session_dirs(tmp, busy):
+        shutil.rmtree(d / "sessions", ignore_errors=True)
+        removed.append(d)
+    return removed
+
+
+def room_for_saves(free_kib: int, save_mib: int, keep_free_gb: int) -> tuple:
+    """(ok, free_kib, need_kib): the session folder's filesystem holds the step's largest save plus the
+    engine's keep-free reserve (the plan item 1's check before anything loads; the generated block reads the
+    free figure with df, this is the arithmetic pinned)."""
+    need_kib = (save_mib + keep_free_gb * 1024) * 1024
+    return free_kib >= need_kib, free_kib, need_kib
+
+
+# ------------------------------------------------- stopping the host's agents before the unload (plan gate-tool-fixes-1311 item 2)
+#
+# 12-17 mangonel: the gate unloaded production while the host's agents still had open sessions - their
+# retried requests reloaded the model through llama-swap 2 min later and the gate's own server found 15 MiB
+# free (the monitor step FAIL).  The hold file alone stopped no one.  After the hold the gate now stops the
+# supervisor's agent runs on that host - the opencode run processes whose -m is the host's provider (the
+# provider ids name their host) - and waits until none remain, THEN unloads; the supervisor resumes them in
+# their sessions afterwards.  Same for /tmp/mortar.hold on mortar (set it, stop mortar's agents, remove it
+# after).  The selection is agent_stop_pids below (pinned by tools/test_release_gate.py against fake ps
+# output); the generated block runs it through the install's own python (the house idiom: the soak step's
+# scripts import release_gate the same way - the install is a checkout of this tree).
+def agent_stop_pids(ps_text: str, host: str) -> list:
+    """The supervisor's agent runs on `host` to stop before its production is unloaded (the plan item 2): the
+    opencode run processes whose -m names this host's provider - the provider ids name their host
+    (-m mangonel-..., -m=mortar-...; matched case-insensitively, the host name within the -m value).
+    `ps_text` is `ps -eo pid=,args=`'s output; returns (pid, args) pairs in ps order.  The gate's own
+    processes never match: the ssh bash and the ps/python pipeline carry neither "opencode" nor a -m."""
+    out = []
+    host_l = host.lower()
+    for ln in ps_text.splitlines():
+        ln = ln.strip()
+        if not ln or "opencode" not in ln.lower():
+            continue
+        parts = ln.split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        pid, args = parts
+        m = re.search(r"(?:^|\s)-m[= ](\S+)", args)
+        if m and host_l in m.group(1).lower():
+            out.append((int(pid), args))
+    return out
+
+
+# ------------------------------------------------- the over-allocated config (plan gate-tool-fixes-1311 item 3)
+#
+# Ken 12-17: the config the gate is given can be over-allocated for the box - Paul's 2 x 512K on one P40 -
+# and the engine's load-time context check warns (generate.cpp: "the configured --max-context %lld is not
+# guaranteed at load: ... it holds %lld or less for all of them together" and "the guaranteed context is
+# %lld of the configured %lld cells ... lower --max-context to %lld at setup").  The gate reads the warning
+# from the load log (the install's own engine log - the monitor step loads the model with the install's
+# config before the long-ctx step), derives a VALID config - the same file with --max-context reduced to
+# what the box backs - into the gate's out dir, and the long-ctx step runs it; the gate log names both
+# configs.  The parsing and the derivation are pure (overalloc_advice / derive_overalloc /
+# derive_longctx_config), pinned by tools/test_release_gate.py against Paul's case.
+# The engine's own warning words (the last line wins each figure):
+OVERALLOC_TOTAL_RE = re.compile(r"it holds (\d+) or less for all of them together")
+OVERALLOC_CARD_RE = re.compile(r"the guaranteed context is (\d+)")   # (the per-card warning's "(the
+                                                                     #  guaranteed context is %lld cells)"
+                                                                     #  and the load line's "... is %lld of
+                                                                     #  the configured %lld cells" alike)
+OVERALLOC_LOWER_RE = re.compile(r"lower --max-context to (\d+)")
+
+
+def overalloc_advice(text: str) -> dict:
+    """The engine's load-time over-allocation warning's figures: total - what the box holds for all
+    conversations together (the RAM check's warning); card - the guaranteed context per conversation the
+    card backs (the per-card warning); lower_to - the engine's own --max-context advice.  Last line wins
+    each; all None when the log carries no warning (the config is not over-allocated, or the engine printed
+    none - e.g. the load the log carries was not this config's)."""
+    total = card = lower_to = None
+    for m in OVERALLOC_TOTAL_RE.finditer(text):
+        total = int(m.group(1))
+    for m in OVERALLOC_CARD_RE.finditer(text):
+        card = int(m.group(1))
+    for m in OVERALLOC_LOWER_RE.finditer(text):
+        lower_to = int(m.group(1))
+    return {"total": total, "card": card, "lower_to": lower_to}
+
+
+def _flag_value(args: list, flag: str):
+    """The value of `flag` in an engine-args list (the value must precede the list's end - the same rule
+    long_ctx_check.read_max_context uses), None when the flag is not there."""
+    if flag in (args or [])[:-1]:
+        try:
+            return (args or [])[(args or []).index(flag) + 1]
+        except (ValueError, IndexError):
+            return None
+    return None
+
+
+def derive_overalloc(args: list, parallel: int, advice: dict) -> dict | None:
+    """The derived VALID config's figures (plan item 3): None when there is nothing to derive (no warning,
+    no --max-context to reduce, or the configured context already fits).  --max-context reduced to what the
+    box backs per conversation: the box's whole-conversations figure split over the configured parallel,
+    capped by the card's guaranteed context and the engine's own --max-context advice (both per-conversation
+    figures, taken at the engine's word - the warning is the engine's verdict on the configured batch);
+    parallel unchanged (the split already counts the conversations at once, and the engine's own advice
+    only lowers --max-context).  Returns (args, parallel, ctx, configured, why)."""
+    raw = _flag_value(args, "--max-context")
+    try:
+        configured = int(raw)
+    except (TypeError, ValueError):
+        return None
+    caps, why = [], []
+    if advice.get("total"):
+        caps.append(max(1, int(advice["total"]) // max(1, parallel)))
+        why.append(f"the box holds {advice['total']} cells for all conversations together "
+                   f"(split over {max(1, parallel)} at once)")
+    if advice.get("card"):
+        caps.append(int(advice["card"]))
+        why.append(f"the card guarantees {advice['card']} cells per conversation")
+    if advice.get("lower_to"):
+        caps.append(int(advice["lower_to"]))
+        why.append(f"the engine advises --max-context {advice['lower_to']}")
+    if not caps:
+        return None
+    ctx = min(caps)
+    if ctx >= configured:
+        return None
+    new_args = list(args)
+    new_args[new_args.index("--max-context") + 1] = str(ctx)
+    return {"args": new_args, "parallel": max(1, parallel), "ctx": ctx, "configured": configured,
+            "why": "; ".join(why)}
+
+
+def derive_longctx_config(cfg_path, log_path, out_path):
+    """The long-ctx step's derived config (plan item 3): read the config and the engine log (the install's
+    own - the monitor step's load wrote its over-allocation warning into it); over-allocated: write the
+    derived VALID config - the same file with --max-context reduced to what the box backs
+    (derive_overalloc) - to out_path and return its path; else None (nothing to derive: the config is not
+    over-allocated, the log carries no warning, or it cannot be read - the step then runs the given config
+    and, if the box truly cannot hold it, the step's own refusals fail it, which is the gate's point)."""
+    cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+    try:
+        parallel = int(cfg.get("parallel") or 1)
+    except (TypeError, ValueError):
+        parallel = 1
+    text = ""
+    if log_path:
+        try:
+            text = Path(log_path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+    d = derive_overalloc(list(cfg.get("args") or []), max(1, parallel), overalloc_advice(text))
+    if d is None:
+        return None
+    cfg["args"] = d["args"]
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    return str(out)
+
 
 # ------------------------------------------------------------------------------------------------ the steps
 def steps_for(host: str, ref: str, a) -> list:
@@ -264,29 +484,38 @@ def steps_for(host: str, ref: str, a) -> list:
         steps.append(("load", _step_load(beta, a)))
     if soak_wanted(ref, a):
         steps.append(("soak", _step_soak(beta, a)))
-    return [(name, _clear_around(host, ref, a, name, script)) for name, script in steps]
+    # (plan gate-tool-fixes item 1: the first model step also carries the leftover scan - the previous
+    #  gate's /tmp/qwen4-*/ /tmp/longctx-* dirs it no longer needs are listed and their sessions/ removed)
+    first = next((i for i, (n, _) in enumerate(steps) if n in MODEL_STEPS), None)
+    return [(name, _clear_around(host, ref, a, name, script, scan=(i == first)))
+            for i, (name, script) in enumerate(steps)]
 
 
 # ------------------------------------------------------------------ clearing production off the cards (gate-prod-stop)
-def _clear_around(host: str, ref: str, a, name: str, script: str) -> str:
+def _clear_around(host: str, ref: str, a, name: str, script: str, scan: bool = False) -> str:
     """The plan (gate-prod-stop): around the steps that load a model the gate claims the cards, stops production
     and ALWAYS restores it.  The Mac is never wrapped (it runs its own gate locally)."""
     if host == "mac" or name not in MODEL_STEPS:
         return script
-    return _prod_wrap(host, ref, a) + script
+    return _prod_wrap(host, ref, a, name, scan=scan) + script
 
 
-def _prod_wrap(host: str, ref: str, a) -> str:
+def _prod_wrap(host: str, ref: str, a, name: str = "", scan: bool = False) -> str:
     """The block before a model step: claim the cards (a CLAIM line in the host's /tmp/gpu-status, removed after),
     hold the host's agents, stop production - once its own /metrics says nothing is in flight (plan
     gate-inflight-check) - and check the cards are clear.  A trap EXIT restores all of it - the script's
-    try/finally: however the step ends (pass, fail, or its own AWAY), production is back and the claim is gone."""
+    try/finally: however the step ends (pass, fail, or its own AWAY), production is back and the claim is gone.
+    The first model step's block also scans /tmp for a previous gate's leftover session saves (scan, plan
+    gate-tool-fixes item 1 - it frees room before the check below reads it), and a saving step (STEP_SAVE_MIB)
+    checks the session folder's filesystem has room before anything loads."""
     return (_claim_block(ref)
             + _restore_block(host)
-            + _hold_block(host)
+            + (_tmp_leftover_block() if scan else "")
+            + _hold_block(host, a)
             + _stop_block(host, a)
             + (_paul_recheck() if host == "paul" else "")
-            + _vram_block(host))
+            + _vram_block(host)
+            + (_save_room_block(name) if name in STEP_SAVE_MIB else ""))
 
 
 def _claim_block(ref: str) -> str:
@@ -317,6 +546,7 @@ def _restore_block(host: str) -> str:
                 "trap gate_restore EXIT\n")
     if host == "mortar":
         return ("gate_restore() {\n"
+                "  rm -f /tmp/mortar.hold\n"
                 '  if [ "$GATE_WAS_ACTIVE" = 1 ]; then\n'
                 '    sudo -n systemctl start saguaro 2>/dev/null || echo "NOTE: the saguaro service was not started again"\n'
                 "  fi\n"
@@ -327,14 +557,114 @@ def _restore_block(host: str) -> str:
             "trap gate_restore EXIT\n")
 
 
-def _hold_block(host: str) -> str:
-    """The agents held while the cards are the gate's.  mangonel's agent is local (/tmp/mangonel.hold); Paul's
-    box's agents run on mangonel and the gate holds them itself over ssh (PAUL_HOLD, run_host); mortar's plan
-    names no hold."""
-    if host == "mangonel":
-        return ("# hold the local agents while the cards are the gate's\n"
-                "touch /tmp/mangonel.hold\n")
-    return ""
+def _hold_block(host: str, a) -> str:
+    """The agents held while the cards are the gate's - and STOPPED (plan gate-tool-fixes item 2): the hold
+    file alone stopped no one (12-17 mangonel: the agents' retried requests reloaded the model through
+    llama-swap 2 min after the unload and the gate's own server found 15 MiB free).  After the hold the gate
+    stops the supervisor's agent runs on that host (the opencode run processes whose -m is the host's
+    provider - agent_stop_pids, pinned by tools/test_release_gate.py against fake ps output) and waits until
+    none remain, THEN production is unloaded; the supervisor resumes them in their sessions afterwards.
+    mangonel: /tmp/mangonel.hold; mortar: /tmp/mortar.hold (set it, stop mortar's agents, remove it after -
+    the trap); Paul's box's agents run on mangonel and the gate holds them itself over ssh (PAUL_HOLD,
+    run_host); the Mac runs its own gate locally: no hold."""
+    if host not in ("mangonel", "mortar"):
+        return ""
+    beta = shlex.quote(a.beta)
+    return (f"# hold the host's agents while the cards are the gate's, and stop them (plan\n"
+            f"# gate-tool-fixes item 2: 12-17 mangonel - the hold file stopped no one; the agents'\n"
+            f"# retried requests reloaded the model through llama-swap 2 min after the unload)\n"
+            f"touch /tmp/{host}.hold\n"
+            f"GATE_BETA={beta}\n"
+            f"GATE_PY={beta}/.venv/bin/python\n"
+            "gate_agent_pids() {\n"
+            "  ps -eo pid=,args= 2>/dev/null | \"$GATE_PY\" -c '\n"
+            "import sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import release_gate as RG\n"
+            f"for pid, _cmd in RG.agent_stop_pids(sys.stdin.read(), \"{host}\"):\n"
+            "    print(pid)' \"$GATE_BETA/tools\"\n"
+            "}\n"
+            "gate_stop_agents() {\n"
+            "  local pids i\n"
+            "  for i in $(seq 1 24); do\n"
+            "    pids=$(gate_agent_pids)\n"
+            "    [ -z \"$pids\" ] && return 0\n"
+            "    echo \"stopping this host's agents ($pids): SIGTERM - the supervisor resumes them in their sessions\"\n"
+            "    kill $pids 2>/dev/null\n"
+            "    sleep 5\n"
+            "  done\n"
+            "  pids=$(gate_agent_pids)\n"
+            "  if [ -n \"$pids\" ]; then\n"
+            "    echo \"FAIL: this host's agents still run after 2 min ($pids) - not unloading beside them: their retried requests would reload the model (12-17 mangonel)\"\n"
+            "    exit 1\n"
+            "  fi\n"
+            "}\n"
+            "gate_stop_agents\n")
+
+
+def _out_block(a) -> str:
+    """GATE_OUT (plan gate-tool-fixes item 1): the gate's own out dir on the host - the step tools copy their
+    logs there and remove their temp work dirs (the session saves with them) on exit, on SIGINT/SIGTERM and on
+    an exception.  --out names it; by default it is the beta install's scratch/gate-out (the steps' cwd)."""
+    out = shlex.quote(a.out) if getattr(a, "out", None) else '"$BETA/scratch/gate-out"'
+    return f"GATE_OUT={out}\nmkdir -p \"$GATE_OUT\"\n"
+
+
+def _tmp_leftover_block() -> str:
+    """The plan item 1's leftover scan, run before the first model step: the /tmp/qwen4-*/ /tmp/longctx-*/
+    work dirs of a previous gate that no process holds open (checked through /proc's cwd and fds) are listed
+    and their sessions/ removed - the logs kept - saying so.  The pure half of it (leftover_session_dirs /
+    clean_leftovers) is pinned by tools/test_release_gate.py against a fake /tmp."""
+    return ("# the plan gate-tool-fixes item 1: a previous (aborted) gate's step temp dirs survive in /tmp\n"
+            "# with their session saves (12-17: 63 GB on mangonel's tmpfs, 25 GB on mortar's - the next\n"
+            "# gate's session folder cap then fell to ~0).  List the leftovers no process holds open,\n"
+            "# delete their sessions/ (logs kept), saying so.\n"
+            "gate_tmp_leftovers() {\n"
+            "  local d p l t busy\n"
+            "  for d in /tmp/qwen4-* /tmp/longctx-*; do\n"
+            "    [ -d \"$d\" ] || continue\n"
+            "    [ -d \"$d/sessions\" ] || continue\n"
+            "    busy=''\n"
+            "    for p in /proc/[0-9]*; do\n"
+            "      for l in \"$p/cwd\" \"$p/fd\"/*; do\n"
+            "        t=$(readlink \"$l\" 2>/dev/null) || continue\n"
+            "        case \"$t\" in \"$d\"|\"$d\"/*) busy=1; break 2;; esac\n"
+            "      done\n"
+            "    done\n"
+            "    if [ -n \"$busy\" ]; then\n"
+            "      echo \"NOTE a leftover work dir of a previous gate is in use - left alone: $d\"\n"
+            "      continue\n"
+            "    fi\n"
+            "    echo \"leftover of a previous gate (not in use): $d - its sessions/ deleted, logs kept\"\n"
+            "    rm -rf \"$d/sessions\"\n"
+            "  done\n"
+            "}\n"
+            "gate_tmp_leftovers\n")
+
+
+def _save_room_block(name: str) -> str:
+    """The session folder's room check (plan item 1), before a saving model step loads anything: the
+    filesystem the step's session folder lives on (the tool's temp dir under /tmp) must hold the step's
+    largest save (STEP_SAVE_MIB) plus the engine's keep-free reserve (KEEP_FREE_GB; the host's
+    SAGUARO_SESSION_KEEP_FREE_GB overrides it, as it overrides the engine's own) - FAIL with the numbers if
+    not (12-17: a tmpfs /tmp filled by earlier steps left ~0 free and the session saves were refused).  The
+    arithmetic is room_for_saves, pinned by tools/test_release_gate.py."""
+    save = STEP_SAVE_MIB[name]
+    return ("# the plan gate-tool-fixes item 1: the session folder's filesystem must hold the step's largest\n"
+            f"# save ({save} MiB) plus the engine's keep-free reserve before anything loads - 12-17: a tmpfs\n"
+            "# /tmp filled by earlier steps left ~0 free and the session saves were refused\n"
+            'GATE_KEEP_FREE_GB="${SAGUARO_SESSION_KEEP_FREE_GB:-16}"\n'
+            'case "$GATE_KEEP_FREE_GB" in \'\'|*[!0-9]*) GATE_KEEP_FREE_GB=16;; esac\n'
+            'GATE_SAVE_DIR="${TMPDIR:-/tmp}"\n'
+            'GATE_FREE_KB=$(df -Pk "$GATE_SAVE_DIR" 2>/dev/null | awk \'NR==2 {print $4}\')\n'
+            'case "$GATE_FREE_KB" in \'\'|*[!0-9]*) GATE_FREE_KB=0;; esac\n'
+            f"GATE_NEED_KB=$(( ({save} + GATE_KEEP_FREE_GB * 1024) * 1024 ))\n"
+            "if [ \"$GATE_FREE_KB\" -lt \"$GATE_NEED_KB\" ]; then\n"
+            "  echo \"FAIL: the session folder's filesystem ($GATE_SAVE_DIR) has $GATE_FREE_KB KiB free; the "
+            f"{name} step needs {save} MiB for its largest save plus the engine's keep-free reserve "
+            "($GATE_NEED_KB KiB) - the session saves would be refused\"\n"
+            "  exit 1\n"
+            "fi\n")
 
 
 def _metrics_url_for(host: str, a) -> str:
@@ -519,8 +849,9 @@ def _paul_recheck() -> str:
 
 
 def _vram_block(host: str = "") -> str:
-    """The cards are the gate's now: a process holding most of a card's VRAM is a fail-fast, naming it (the
-    plan; served_smoke.py already NOTEs it - the gate does not merely note it).  nvidia-smi where there is one,
+    """The cards are the gate's now: a process holding most of a card's VRAM is a fail-fast, naming it - WHO
+    loaded them, the compute apps' pids resolved to their user and command line (plan gate-tool-fixes item 2;
+    served_smoke.py already NOTEs it - the gate fails).  nvidia-smi where there is one,
     rocm-smi on the AMD box; neither here is a NOTE, not a verdict."""
     return ("# the cards are the gate's now: another process holding most of a card's VRAM fails the step,\n"
             "# naming it (served_smoke.py already NOTEs it; the gate fails fast)\n"
@@ -538,17 +869,22 @@ def _vram_block(host: str = "") -> str:
             "      tot && used && $(used)+0 > $(tot)+0/2 { print \"GPU \" $1 \": \" $(used) \" MiB used of \" $(tot) \" MiB\" }'\n"
             "  fi\n"
             "}\n"
-            "held=$(gate_vram_held)\n"
-            'if [ -n "$held" ]; then\n'
-            '  echo "the cards are not clear: another process holds most of a card\'s VRAM:"\n'
-            '  echo "$held"\n'
-            "  if command -v nvidia-smi >/dev/null 2>&1; then\n"
-            "    nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null || true\n"
-            "  else\n"
-            "    rocm-smi --showpidgpus 2>/dev/null | head -20 || true\n"
-            "  fi\n"
-            "  exit 1\n"
-            "fi\n")
+    "held=$(gate_vram_held)\n"
+    'if [ -n "$held" ]; then\n'
+    '  echo "the cards are not clear: another process holds most of a card\'s VRAM:"\n'
+    '  echo "$held"\n'
+    "  if command -v nvidia-smi >/dev/null 2>&1; then\n"
+    "    nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null || true\n"
+    "    # (plan gate-tool-fixes item 2: say WHO loaded them - the compute apps' pids resolved to their\n"
+    "    #  user and command line, not just a pid and a process name)\n"
+    "    for pid in $(nvidia-smi --query-compute-apps=pid --format=csv,noheader,nounits 2>/dev/null); do\n"
+    '      ps -o pid=,user=,args= -p "$pid" 2>/dev/null || echo "  pid $pid (already gone)"\n'
+    "    done\n"
+    "  else\n"
+    "    rocm-smi --showpidgpus 2>/dev/null | head -20 || true\n"
+    "  fi\n"
+    "  exit 1\n"
+    "fi\n")
 
 
 def _step_update(ref: str, beta: str) -> str:
@@ -734,7 +1070,7 @@ def _step_served_smoke(beta: str, a) -> str:
     own server.py (--root) on the gate's own port."""
     return f"""BETA={beta}
 cd "$BETA" || exit 1
-{_config_pick(a)}.venv/bin/python tools/qwen4/served_smoke.py --config "$CFG" --root "$BETA" --port {a.port}
+{_config_pick(a)}{_out_block(a)}.venv/bin/python tools/qwen4/served_smoke.py --config "$CFG" --root "$BETA" --port {a.port} --out "$GATE_OUT"
 """
 
 
@@ -743,7 +1079,7 @@ def _step_restart_saves(beta: str, a) -> str:
     conversation, the server restarted, the follow-up read back from disk (and the picture items)."""
     return f"""BETA={beta}
 cd "$BETA" || exit 1
-{_config_pick(a)}.venv/bin/python tools/qwen4/vision_smoke.py --config "$CFG" --root "$BETA" --port {a.port} --saves
+{_config_pick(a)}{_out_block(a)}.venv/bin/python tools/qwen4/vision_smoke.py --config "$CFG" --root "$BETA" --port {a.port} --saves --out "$GATE_OUT"
 """
 
 
@@ -756,7 +1092,7 @@ def _step_long_answer(beta: str, a) -> str:
     for" line in the engine log."""
     return f"""BETA={beta}
 cd "$BETA" || exit 1
-{_config_pick(a)}.venv/bin/python tools/qwen4/long_answer_check.py --config "$CFG" --root "$BETA" --port {a.port} --max-tokens {a.long_tokens}
+{_config_pick(a)}{_out_block(a)}.venv/bin/python tools/qwen4/long_answer_check.py --config "$CFG" --root "$BETA" --port {a.port} --max-tokens {a.long_tokens} --out "$GATE_OUT"
 """
 
 
@@ -1163,10 +1499,34 @@ def _step_long_ctx(beta: str, a) -> str:
     the restore's own lines in the log), then runs two >=128K conversations at once.  Any refusal
     (EngineOutOfVram / EngineOutOfRam, "no free memory", "could not hold"), truncation (the needle gone) or
     finish=length below max_tokens fails the step - the parsing is release_gate's own (the tool imports it the
-    way the soak step's scripts do: the install is a checkout of this tree)."""
+    way the soak step's scripts do: the install is a checkout of this tree).  An over-allocated config (the
+    engine's load-time context check warns - plan gate-tool-fixes-1311 item 3, Ken 12-17: 2 x 512K on one
+    P40) runs the step with a derived VALID config instead - the same file with --max-context reduced to
+    what the box backs, written into the gate's out dir, both configs named in the log."""
     return f"""BETA={beta}
 cd "$BETA" || exit 1
-{_config_pick(a)}.venv/bin/python tools/qwen4/long_ctx_check.py --config "$CFG" --root "$BETA" --port {a.port} --long-tokens {a.longctx_tokens} --timeout {a.longctx_timeout}
+{_config_pick(a)}{_out_block(a)}
+# PLAN-gate-tool-fixes-1311 item 3 (Ken 12-17: 2 x 512K on one P40): an over-allocated config - the
+# engine's load-time context check warns - runs the long-ctx step with a derived VALID config: the same
+# file with --max-context reduced to what the box backs, written into the gate's out dir; the gate log
+# names both configs.  The warning is read from the install's own engine log (the monitor step loaded the
+# model with this config before this step); the derivation is release_gate's own (derive_longctx_config,
+# pinned by tools/test_release_gate.py against Paul's case).
+LONGCTX_CFG="$CFG"
+LONGCTX_LOG=$(.venv/bin/python -c 'import json,sys; v=json.load(open(sys.argv[1])).get("log"); print(v if isinstance(v, str) else "")' "$CFG" 2>/dev/null)
+DERIVED=$(.venv/bin/python - "$CFG" "$LONGCTX_LOG" "$GATE_OUT/longctx-derived.json" <<'LONGCTXDERIVE'
+import sys
+sys.path.insert(0, "tools")
+import release_gate as RG
+p = RG.derive_longctx_config(sys.argv[1], sys.argv[2] or None, sys.argv[3])
+print(p or "")
+LONGCTXDERIVE
+)
+if [ -n "$DERIVED" ]; then
+  echo "the config $CFG is over-allocated for this box (the engine's load-time context check warns): the long-ctx step runs the derived config $DERIVED (--max-context reduced to what the box backs; the gate log names both configs)"
+  LONGCTX_CFG="$DERIVED"
+fi
+.venv/bin/python tools/qwen4/long_ctx_check.py --config "$LONGCTX_CFG" --root "$BETA" --port {a.port} --long-tokens {a.longctx_tokens} --timeout {a.longctx_timeout} --out "$GATE_OUT"
 """
 
 
@@ -1550,13 +1910,22 @@ exit 0
 """)
 
 
+def _win_out() -> str:
+    """GATE_OUT (plan gate-tool-fixes item 1), PowerShell: the gate's own out dir in the install's scratch -
+    the step tools copy their logs there and remove their temp work dirs (the session saves with them) on
+    exit.  (The win model steps SKIP while nvidia-smi does not answer, so this runs before any of them
+    starts - the folder is made once, cheaply.)"""
+    return ('$GATE_OUT = Join-Path $BETA "scratch\\gate-out"\n'
+            "New-Item -ItemType Directory -Force -Path $GATE_OUT | Out-Null\n")
+
+
 def _step_served_smoke_win(beta: str, a) -> str:
     """answer / stream / thinking / tool / parallel / drafting (tools/qwen4/served_smoke.py's items): the install's
     own run config, on the gate's own port - the tool starts and stops its own server.  SKIPs without a card."""
     return (f"BETA={_psq(beta)}\n"
             + "Set-Location $BETA\n"
-            + _win_gpu_gate("served-smoke") + _win_config_pick(a)
-            + f'& ".venv\\Scripts\\python.exe" tools\\qwen4\\served_smoke.py --config "$CFG" --root "$BETA" --port {a.port}\n'
+            + _win_gpu_gate("served-smoke") + _win_config_pick(a) + _win_out()
+            + f'& ".venv\\Scripts\\python.exe" tools\\qwen4\\served_smoke.py --config "$CFG" --root "$BETA" --port {a.port} --out "$GATE_OUT"\n'
             + "exit $LASTEXITCODE\n")
 
 
@@ -1598,8 +1967,8 @@ def _step_restart_saves_win(beta: str, a) -> str:
     a card."""
     return (f"BETA={_psq(beta)}\n"
             + "Set-Location $BETA\n"
-            + _win_gpu_gate("restart-saves") + _win_config_pick(a)
-            + f'& ".venv\\Scripts\\python.exe" tools\\qwen4\\vision_smoke.py --config "$CFG" --root "$BETA" --port {a.port} --saves\n'
+            + _win_gpu_gate("restart-saves") + _win_config_pick(a) + _win_out()
+            + f'& ".venv\\Scripts\\python.exe" tools\\qwen4\\vision_smoke.py --config "$CFG" --root "$BETA" --port {a.port} --saves --out "$GATE_OUT"\n'
             + "exit $LASTEXITCODE\n")
 
 
@@ -1609,8 +1978,8 @@ def _step_long_answer_win(beta: str, a) -> str:
     "no progress for" line.  SKIPs without a card."""
     return (f"BETA={_psq(beta)}\n"
             + "Set-Location $BETA\n"
-            + _win_gpu_gate("long-answer") + _win_config_pick(a)
-            + f'& ".venv\\Scripts\\python.exe" tools\\qwen4\\long_answer_check.py --config "$CFG" --root "$BETA" --port {a.port} --max-tokens {a.long_tokens}\n'
+            + _win_gpu_gate("long-answer") + _win_config_pick(a) + _win_out()
+            + f'& ".venv\\Scripts\\python.exe" tools\\qwen4\\long_answer_check.py --config "$CFG" --root "$BETA" --port {a.port} --max-tokens {a.long_tokens} --out "$GATE_OUT"\n'
             + "exit $LASTEXITCODE\n")
 
 
@@ -1620,8 +1989,8 @@ def _step_long_ctx_win(beta: str, a) -> str:
     card."""
     return (f"BETA={_psq(beta)}\n"
             + "Set-Location $BETA\n"
-            + _win_gpu_gate("long-ctx") + _win_config_pick(a)
-            + f'& ".venv\\Scripts\\python.exe" tools\\qwen4\\long_ctx_check.py --config "$CFG" --root "$BETA" --port {a.port} --long-tokens {a.longctx_tokens} --timeout {a.longctx_timeout}\n'
+            + _win_gpu_gate("long-ctx") + _win_config_pick(a) + _win_out()
+            + f'& ".venv\\Scripts\\python.exe" tools\\qwen4\\long_ctx_check.py --config "$CFG" --root "$BETA" --port {a.port} --long-tokens {a.longctx_tokens} --timeout {a.longctx_timeout} --out "$GATE_OUT"\n'
             + "exit $LASTEXITCODE\n")
 
 
@@ -2053,8 +2422,13 @@ def main(argv=None) -> int:
                          ", Paul's box his server's own port read from the production config)")
     ap.add_argument("--key-file", default=None, metavar="F",
                     help="a file holding the production server's API key (the gate's key handling for the "
-                         "in-flight wait's /metrics reads: sent as x-api-key, never printed, never written to "
-                         "the host; --dry-run prints it masked)")
+                          "in-flight wait's /metrics reads: sent as x-api-key, never printed, never written to "
+                          "the host; --dry-run prints it masked)")
+    ap.add_argument("--out", default=None, metavar="DIR",
+                    help="the gate's own out dir on the host (default <beta>/scratch/gate-out): the step "
+                          "tools copy their logs there and remove their temp work dirs - the session saves "
+                          "with them - on exit, on SIGINT/SIGTERM and on an exception "
+                          "(PLAN-gate-tool-fixes-1311 item 1)")
     ap.add_argument("--jsonl", default=None, help=f"the gate's record (default {GATE_JSONL})")
     a = ap.parse_args(argv)
 
@@ -2112,8 +2486,16 @@ def main(argv=None) -> int:
                   "check is the fallback when /metrics does not answer - plan gate-inflight-check): "
                   "mangonel: llama-swap, read through its /upstream/<model id>/metrics; mortar: the saguaro "
                   "service, only if it was active; Paul's box: ONLY its production Qwen4 server process, read "
-                  "through its server's own port) and ALWAYS restored; a card whose VRAM another process holds "
-                  "mostly is a FAIL naming it")
+                  "through its server's own port) and ALWAYS restored; the host's agents are stopped after the "
+                  "hold and waited for before the unload (plan gate-tool-fixes item 2); a card whose VRAM "
+                  "another process holds mostly is a FAIL naming it - who loaded them, user and command line "
+                  "included");
+            print("the step temp dirs do not survive the gate (plan gate-tool-fixes item 1): before the first "
+                  "model step any leftover /tmp/qwen4-*/ or /tmp/longctx-*/ of a previous gate that no process "
+                  "holds open is listed and their sessions/ removed (logs kept); the step tools copy their logs "
+                  "to the gate's out dir and remove their temp work dirs on exit / SIGINT / SIGTERM / exception; "
+                  "and a saving model step first checks the session folder's filesystem holds its largest save "
+                  "plus the engine's keep-free reserve - FAIL with the numbers if not")
         if a.host == "paul":
             print("Paul's box's agents are held for its model steps: /tmp/paul.hold on mangonel, "
                   "touched and removed around each of them")
