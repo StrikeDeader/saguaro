@@ -18,6 +18,7 @@ Anything that cannot be read is None; nothing here can stop the server.
 """
 from __future__ import annotations
 
+import atexit
 import collections
 import ctypes
 import functools
@@ -181,6 +182,29 @@ def _reader() -> _Reader:
         if _READER is None:
             _READER = _Reader()
         return _READER
+
+
+def end_readers(grace: float = 2.0) -> None:
+    """End the NVML reader child on the way out, bounded.  A reader stuck in a driver call - a contended
+    nvmlInit under many servers starting at once - never returns to its stdin's EOF, so it outlives its
+    server (a --nvml-child was found alive 44 minutes after the run it belonged to ended); the ending
+    process kills it and waits at most `grace` seconds for it, and goes on whatever it does: the exit
+    never waits on the readings.  Registered with atexit for every process that imports this module."""
+    r = _READER
+    p = None if r is None else r.proc
+    if p is None:
+        return
+    try:
+        p.kill()
+    except OSError:
+        pass
+    try:
+        p.wait(timeout=grace)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+atexit.register(end_readers)
 
 
 # ------------------------------------------------------------------------------------------------ NVML (the reader)

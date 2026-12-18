@@ -476,5 +476,145 @@ class AmdCardNames(unittest.TestCase):
         self.assertEqual(self.run_with({}), {})
 
 
+class ReaderOnExit(unittest.TestCase):
+    """The reader child never outlives the process that started it (PLAN-serve-child-exit-hang): a reader stuck
+    in a driver call - a contended nvmlInit under many servers starting at once - never returns to its stdin's
+    EOF, so only the ending process can end it: it is killed on the way out, bounded, and the exit never waits
+    on the readings (a --nvml-child was found alive 44 minutes after its run had ended; on a loaded box the
+    NVML children of other suites' servers sat in the driver's locks for 10+ minutes)."""
+
+    STUCK = '''"""scratch: the real serve.server.main() (mock engine) whose NVML reader child hangs."""
+import json
+import os
+import sys
+import time
+
+if "--stuck" in sys.argv:
+    # (the reader child: its one info answer - as a reader that got that far gives - then the hang a contended
+    #  call makes: never answering again, never reading its stdin's EOF)
+    with open(os.environ["W20_PIDFILE"], "w", encoding="utf-8") as f:
+        f.write(str(os.getpid()))
+    try:
+        req = json.loads(sys.stdin.readline())
+    except ValueError:
+        req = None
+    if req is not None:
+        sys.stdout.write(json.dumps({"ok": True, "gpus": []}) + "\\n")
+        sys.stdout.flush()
+    time.sleep(3600)
+    raise SystemExit(0)
+
+sys.path.insert(0, os.environ["W20_ROOT"])
+import serve.telemetry as T  # noqa: E402
+import serve.server as S  # noqa: E402
+
+T._READER = T._Reader(argv=[sys.executable, "-I", "-u", os.path.abspath(__file__), "--stuck"])
+sys.argv = ["server.py", "--engine", "mock", "--config", os.environ["W20_CFG"], "--port", os.environ["W20_PORT"]]
+sys.exit(S.main())
+'''
+
+    def test_end_readers_ends_a_running_reader_promptly(self):
+        import time
+        r = T._Reader(argv=[sys.executable, "-I", "-u", "-c", "import time; time.sleep(3600)"])
+        saved = T._READER
+        T._READER = r
+        try:
+            r._start()
+            self.addCleanup(r._stop)
+            t0 = time.monotonic()
+            T.end_readers(grace=2.0)
+            self.assertLess(time.monotonic() - t0, 4.0)          # (bounded: kill, wait at most grace, go on)
+            self.assertIsNotNone(r.proc.poll())                   # (ended and reaped, not left running)
+        finally:
+            T._READER = saved
+
+    @unittest.skipIf(os.name == "nt", "POSIX: the stop signal and the process facts this test names")
+    def test_a_server_with_a_stuck_reader_ends_promptly_and_leaves_no_child(self):
+        import signal
+        import socket
+        import subprocess
+        import tempfile
+        import time
+        import urllib.error
+        import urllib.request
+        from pathlib import Path
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        wrapper = d / "wrapper.py"
+        wrapper.write_text(self.STUCK, encoding="utf-8")
+        pidfile = d / "reader.pid"
+        log = d / "run.log"
+        log.write_text("w20: the engine is thinking about its experts\n", encoding="utf-8")
+        cfg = d / "maya-w20.json"
+        cfg.write_text(json.dumps({"model_name": "W20 Fake 9B", "log": str(log)}), encoding="utf-8")
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        e = dict(os.environ, W20_ROOT=str(ROOT), W20_CFG=str(cfg), W20_PORT=str(port), W20_PIDFILE=str(pidfile))
+        e.pop("SAGUARO_SUPERVISOR", None)
+        e.pop("SAGUARO_RESTART_ON_UPDATE", None)
+        p = subprocess.Popen([sys.executable, str(wrapper)], env=e, cwd=str(ROOT),
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        stuck = None
+        try:
+            base = f"http://127.0.0.1:{port}"
+            end = time.monotonic() + 60
+            while time.monotonic() < end:
+                try:
+                    with urllib.request.urlopen(base + "/health", timeout=5) as resp:
+                        if resp.status == 200:
+                            break
+                except (urllib.error.URLError, ConnectionError, OSError):
+                    pass
+                time.sleep(0.1)
+            else:
+                self.fail(f"the server never came up (its exit: rc={p.poll()})")
+            end = time.monotonic() + 10
+            while time.monotonic() < end and not pidfile.exists():
+                time.sleep(0.05)
+            self.assertTrue(pidfile.exists(), "the stuck reader child never started")
+            stuck = int(pidfile.read_text(encoding="utf-8").strip())
+            # (the reader is in the server's process group - a stop aimed at the group reaches it too; the
+            #  server's own end is what normally ends it, bounded - the test below pins that)
+            self.assertEqual(os.getpgid(stuck), os.getpgid(p.pid))
+            t0 = time.monotonic()
+            p.send_signal(signal.SIGTERM)                        # (a supervisor's stop, the reader stuck)
+            rc = None
+            while time.monotonic() - t0 < 5.0:                   # (the plan's budget: within 5 s of the signal)
+                rc = p.poll()
+                if rc is not None:
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(rc, "the server did not end within 5 s of SIGTERM with its reader stuck")
+            self.assertIn(rc, (0, 143, -15))
+            end = time.monotonic() + 5.0
+            while time.monotonic() < end:
+                try:
+                    os.kill(stuck, 0)
+                except ProcessLookupError:
+                    break                                        # (the reader ended with its server)
+                time.sleep(0.05)
+            else:
+                self.fail(f"the stuck reader child {stuck} outlived its server")
+        finally:
+            if p.poll() is None:
+                p.kill()
+                try:
+                    p.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    pass
+            if stuck is not None:
+                try:
+                    os.kill(stuck, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+            try:
+                p.stdout.close()
+            except (OSError, ValueError, AttributeError):
+                pass
+
+
 if __name__ == "__main__":
     unittest.main()
