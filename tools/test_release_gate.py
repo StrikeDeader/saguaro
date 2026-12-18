@@ -417,7 +417,7 @@ class ProdClear(unittest.TestCase):
         self.assertIn("sudo -n systemctl stop saguaro", s)
         self.assertIn('if [ "$GATE_WAS_ACTIVE" = 1 ]; then', s)
         self.assertIn("sudo -n systemctl start saguaro", s)
-        self.assertNotIn("mangonel.hold", s)                            # (the plan names no hold for mortar)
+        self.assertNotIn("mangonel.hold", s)                            # (mortar's hold is /tmp/mortar.hold, never mangonel's)
 
     def test_paul_stops_only_its_qwen4_process_never_llama_swap(self):
         s = steps(host="paul")["served-smoke"]
@@ -529,6 +529,68 @@ class InflightWait(unittest.TestCase):
         for name, script in RG.steps_for("mac", "v1.3.0-rc8", knobs(prod_key="sekret")):
             self.assertNotIn("gate_metrics_idle", script)
             self.assertNotIn("GATE_KEY", script)
+
+
+class AgentStop(unittest.TestCase):
+    """PLAN-gate-tool-fixes-1311 item 2: 12-17 mangonel - the gate unloaded production while the host's
+    agents still had open sessions; their retried requests reloaded the model through llama-swap 2 min later
+    and the gate's own server found 15 MiB free (the monitor step FAIL).  The hold file alone stopped no
+    one: after the hold the gate stops the supervisor's agent runs on that host (the opencode run processes
+    whose -m is the host's provider) and waits until none remain, THEN unloads.  The selection is pinned
+    here against fake ps output; the generated blocks are asserted as text."""
+
+    PS = ("  4711 opencode run -m mangonel-x --dir /srv\n"
+          "  4712 opencode run -m mortar-x --dir /srv\n"
+          "  4713 opencode run -m paul-x\n"
+          "  5000 bash -s\n"
+          "  5001 saguaro-qfn --config /opt/llm/saguaro/saguaro-qwen4.json\n"
+          "  5002 opencode run -m mangonel-y extra\n")
+
+    def test_the_selection_takes_the_opencode_runs_whose_m_names_the_host(self):
+        pids = RG.agent_stop_pids(self.PS, "mangonel")
+        self.assertEqual([p for p, _ in pids], [4711, 5002])
+        self.assertIn("opencode run -m mangonel-x", pids[0][1])
+
+    def test_the_selection_takes_the_equals_form_and_ignores_other_providers(self):
+        ps = "  9 opencode run -m=mortar-1 x\n  10 opencode run -m mangonel-1 y\n  11 opencode x\n"
+        self.assertEqual([p for p, _ in RG.agent_stop_pids(ps, "mortar")], [9])
+        self.assertEqual([p for p, _ in RG.agent_stop_pids(ps, "mangonel")], [10])
+
+    def test_the_gate_s_own_processes_never_match(self):
+        # (the ssh bash and the ps/python pipeline: no "opencode", no -m)
+        ps = "  77 bash -s\n  78 ps -eo pid=,args=\n  79 /opt/llm/saguaro-beta/.venv/bin/python -c import sys\n"
+        self.assertEqual(RG.agent_stop_pids(ps, "mangonel"), [])
+
+    def test_the_generated_block_stops_and_waits_before_the_unload(self):
+        s = steps()["served-smoke"]
+        self.assertIn("touch /tmp/mangonel.hold", s)
+        self.assertIn("gate_stop_agents", s)
+        self.assertIn("kill $pids", s)
+        self.assertIn("agent_stop_pids", s)          # (the selection is release_gate's own, one source)
+        self.assertIn("still run after 2 min", s)
+        self.assertIn("SIGTERM", s)
+        self.assertLess(s.index("gate_stop_agents\n"), s.index(RG.MANGONEL_UNLOAD))
+
+    def test_mortar_holds_and_stops_its_agents_too_and_removes_the_hold_after(self):
+        s = steps(host="mortar")["served-smoke"]
+        self.assertIn("touch /tmp/mortar.hold", s)
+        self.assertIn("gate_stop_agents", s)
+        self.assertIn("agent_stop_pids", s)
+        self.assertIn("rm -f /tmp/mortar.hold", s)   # (the trap's restore removes it)
+        self.assertIn("sudo -n systemctl stop saguaro", s)
+        self.assertLess(s.index("gate_stop_agents\n"), s.index("sudo -n systemctl stop saguaro"))
+
+    def test_paul_s_script_carries_no_local_hold(self):
+        s = steps(host="paul")["served-smoke"]
+        self.assertNotIn("gate_stop_agents", s)      # (his agents run on mangonel, held by /tmp/paul.hold there)
+        self.assertNotIn("touch /tmp/paul.hold", s)
+
+    def test_the_vram_check_names_who_loaded_the_cards(self):
+        for host in ("mangonel", "mortar", "paul"):
+            s = steps(host=host)["served-smoke"]
+            self.assertIn("ps -o pid=,user=,args=", s, host)
+            self.assertLess(s.index("held=$(gate_vram_held)"),          # (in the fail branch, after the hold is found)
+                            s.index("ps -o pid=,user=,args="), host)
 
 
 class TmpLeftovers(unittest.TestCase):

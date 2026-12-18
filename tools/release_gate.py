@@ -72,10 +72,14 @@ live.queued == 0, up to 10 min, then AWAY (never stop with answers running) - ma
 server's API key (the gate's key handling: sent as x-api-key, never printed, never written to the host).  The
 log quiet check stays only as the fallback when /metrics does not answer (not loaded = nothing in flight).
 mangonel: the model unloaded (llama-swap stays up), /tmp/mangonel.hold;  mortar: the saguaro
-service, stopped only if it was active and started only if it was;  Paul's box: ONLY its production Qwen4 server
+service, stopped only if it was active and started only if it was, /tmp/mortar.hold;  Paul's box: ONLY its production Qwen4 server
 process (`serve/server.py ... saguaro-qwen4-35b-a3b-ud-q4_k_xl.json`, SIGTERM, wait), never llama-swap's unload
 API, and the agents held with /tmp/paul.hold on mangonel (llama-swap reloads the pinned model on demand
-afterwards);  the Mac runs its own gate locally: unchanged.  Before a model step, a card whose VRAM another process holds mostly is a FAIL
+afterwards);  the Mac runs its own gate locally: unchanged.  The holds stop no one by themselves
+(plan gate-tool-fixes-1311 item 2, 12-17 mangonel: the agents' retried requests reloaded the model through
+llama-swap 2 min after the unload): after the hold the gate stops the supervisor's agent runs on that host
+(the opencode run processes whose -m is the host's provider) and waits until none remain, THEN unloads - the
+supervisor resumes them in their sessions afterwards.  Before a model step, a card whose VRAM another process holds mostly is a FAIL
 naming it (served_smoke.py already NOTEs it; the gate fails).  On Paul's box GPU 1 is re-checked right before
 the step - llama-swap may reload at once for an in-flight request: stopped once more, else the host is AWAY with
 the reason (the step's exit 254).
@@ -306,6 +310,39 @@ def room_for_saves(free_kib: int, save_mib: int, keep_free_gb: int) -> tuple:
     return free_kib >= need_kib, free_kib, need_kib
 
 
+# ------------------------------------------------- stopping the host's agents before the unload (plan gate-tool-fixes-1311 item 2)
+#
+# 12-17 mangonel: the gate unloaded production while the host's agents still had open sessions - their
+# retried requests reloaded the model through llama-swap 2 min later and the gate's own server found 15 MiB
+# free (the monitor step FAIL).  The hold file alone stopped no one.  After the hold the gate now stops the
+# supervisor's agent runs on that host - the opencode run processes whose -m is the host's provider (the
+# provider ids name their host) - and waits until none remain, THEN unloads; the supervisor resumes them in
+# their sessions afterwards.  Same for /tmp/mortar.hold on mortar (set it, stop mortar's agents, remove it
+# after).  The selection is agent_stop_pids below (pinned by tools/test_release_gate.py against fake ps
+# output); the generated block runs it through the install's own python (the house idiom: the soak step's
+# scripts import release_gate the same way - the install is a checkout of this tree).
+def agent_stop_pids(ps_text: str, host: str) -> list:
+    """The supervisor's agent runs on `host` to stop before its production is unloaded (the plan item 2): the
+    opencode run processes whose -m names this host's provider - the provider ids name their host
+    (-m mangonel-..., -m=mortar-...; matched case-insensitively, the host name within the -m value).
+    `ps_text` is `ps -eo pid=,args=`'s output; returns (pid, args) pairs in ps order.  The gate's own
+    processes never match: the ssh bash and the ps/python pipeline carry neither "opencode" nor a -m."""
+    out = []
+    host_l = host.lower()
+    for ln in ps_text.splitlines():
+        ln = ln.strip()
+        if not ln or "opencode" not in ln.lower():
+            continue
+        parts = ln.split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        pid, args = parts
+        m = re.search(r"(?:^|\s)-m[= ](\S+)", args)
+        if m and host_l in m.group(1).lower():
+            out.append((int(pid), args))
+    return out
+
+
 # ------------------------------------------------------------------------------------------------ the steps
 def steps_for(host: str, ref: str, a) -> list:
     """(name, shell script) per step, in the order the gate runs them - the pure command generation the tests pin.
@@ -356,9 +393,9 @@ def _prod_wrap(host: str, ref: str, a, name: str = "", scan: bool = False) -> st
     gate-tool-fixes item 1 - it frees room before the check below reads it), and a saving step (STEP_SAVE_MIB)
     checks the session folder's filesystem has room before anything loads."""
     return (_claim_block(ref)
-            + (_tmp_leftover_block() if scan else "")
             + _restore_block(host)
-            + _hold_block(host)
+            + (_tmp_leftover_block() if scan else "")
+            + _hold_block(host, a)
             + _stop_block(host, a)
             + (_paul_recheck() if host == "paul" else "")
             + _vram_block(host)
@@ -393,6 +430,7 @@ def _restore_block(host: str) -> str:
                 "trap gate_restore EXIT\n")
     if host == "mortar":
         return ("gate_restore() {\n"
+                "  rm -f /tmp/mortar.hold\n"
                 '  if [ "$GATE_WAS_ACTIVE" = 1 ]; then\n'
                 '    sudo -n systemctl start saguaro 2>/dev/null || echo "NOTE: the saguaro service was not started again"\n'
                 "  fi\n"
@@ -403,14 +441,49 @@ def _restore_block(host: str) -> str:
             "trap gate_restore EXIT\n")
 
 
-def _hold_block(host: str) -> str:
-    """The agents held while the cards are the gate's.  mangonel's agent is local (/tmp/mangonel.hold); Paul's
-    box's agents run on mangonel and the gate holds them itself over ssh (PAUL_HOLD, run_host); mortar's plan
-    names no hold."""
-    if host == "mangonel":
-        return ("# hold the local agents while the cards are the gate's\n"
-                "touch /tmp/mangonel.hold\n")
-    return ""
+def _hold_block(host: str, a) -> str:
+    """The agents held while the cards are the gate's - and STOPPED (plan gate-tool-fixes item 2): the hold
+    file alone stopped no one (12-17 mangonel: the agents' retried requests reloaded the model through
+    llama-swap 2 min after the unload and the gate's own server found 15 MiB free).  After the hold the gate
+    stops the supervisor's agent runs on that host (the opencode run processes whose -m is the host's
+    provider - agent_stop_pids, pinned by tools/test_release_gate.py against fake ps output) and waits until
+    none remain, THEN production is unloaded; the supervisor resumes them in their sessions afterwards.
+    mangonel: /tmp/mangonel.hold; mortar: /tmp/mortar.hold (set it, stop mortar's agents, remove it after -
+    the trap); Paul's box's agents run on mangonel and the gate holds them itself over ssh (PAUL_HOLD,
+    run_host); the Mac runs its own gate locally: no hold."""
+    if host not in ("mangonel", "mortar"):
+        return ""
+    beta = shlex.quote(a.beta)
+    return (f"# hold the host's agents while the cards are the gate's, and stop them (plan\n"
+            f"# gate-tool-fixes item 2: 12-17 mangonel - the hold file stopped no one; the agents'\n"
+            f"# retried requests reloaded the model through llama-swap 2 min after the unload)\n"
+            f"touch /tmp/{host}.hold\n"
+            f"GATE_BETA={beta}\n"
+            f"GATE_PY={beta}/.venv/bin/python\n"
+            "gate_agent_pids() {\n"
+            "  ps -eo pid=,args= 2>/dev/null | \"$GATE_PY\" -c '\n"
+            "import sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import release_gate as RG\n"
+            f"for pid, _cmd in RG.agent_stop_pids(sys.stdin.read(), \"{host}\"):\n"
+            "    print(pid)' \"$GATE_BETA/tools\"\n"
+            "}\n"
+            "gate_stop_agents() {\n"
+            "  local pids i\n"
+            "  for i in $(seq 1 24); do\n"
+            "    pids=$(gate_agent_pids)\n"
+            "    [ -z \"$pids\" ] && return 0\n"
+            "    echo \"stopping this host's agents ($pids): SIGTERM - the supervisor resumes them in their sessions\"\n"
+            "    kill $pids 2>/dev/null\n"
+            "    sleep 5\n"
+            "  done\n"
+            "  pids=$(gate_agent_pids)\n"
+            "  if [ -n \"$pids\" ]; then\n"
+            "    echo \"FAIL: this host's agents still run after 2 min ($pids) - not unloading beside them: their retried requests would reload the model (12-17 mangonel)\"\n"
+            "    exit 1\n"
+            "  fi\n"
+            "}\n"
+            "gate_stop_agents\n")
 
 
 def _out_block(a) -> str:
@@ -660,8 +733,9 @@ def _paul_recheck() -> str:
 
 
 def _vram_block(host: str = "") -> str:
-    """The cards are the gate's now: a process holding most of a card's VRAM is a fail-fast, naming it (the
-    plan; served_smoke.py already NOTEs it - the gate does not merely note it).  nvidia-smi where there is one,
+    """The cards are the gate's now: a process holding most of a card's VRAM is a fail-fast, naming it - WHO
+    loaded them, the compute apps' pids resolved to their user and command line (plan gate-tool-fixes item 2;
+    served_smoke.py already NOTEs it - the gate fails).  nvidia-smi where there is one,
     rocm-smi on the AMD box; neither here is a NOTE, not a verdict."""
     return ("# the cards are the gate's now: another process holding most of a card's VRAM fails the step,\n"
             "# naming it (served_smoke.py already NOTEs it; the gate fails fast)\n"
@@ -679,17 +753,22 @@ def _vram_block(host: str = "") -> str:
             "      tot && used && $(used)+0 > $(tot)+0/2 { print \"GPU \" $1 \": \" $(used) \" MiB used of \" $(tot) \" MiB\" }'\n"
             "  fi\n"
             "}\n"
-            "held=$(gate_vram_held)\n"
-            'if [ -n "$held" ]; then\n'
-            '  echo "the cards are not clear: another process holds most of a card\'s VRAM:"\n'
-            '  echo "$held"\n'
-            "  if command -v nvidia-smi >/dev/null 2>&1; then\n"
-            "    nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null || true\n"
-            "  else\n"
-            "    rocm-smi --showpidgpus 2>/dev/null | head -20 || true\n"
-            "  fi\n"
-            "  exit 1\n"
-            "fi\n")
+    "held=$(gate_vram_held)\n"
+    'if [ -n "$held" ]; then\n'
+    '  echo "the cards are not clear: another process holds most of a card\'s VRAM:"\n'
+    '  echo "$held"\n'
+    "  if command -v nvidia-smi >/dev/null 2>&1; then\n"
+    "    nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null || true\n"
+    "    # (plan gate-tool-fixes item 2: say WHO loaded them - the compute apps' pids resolved to their\n"
+    "    #  user and command line, not just a pid and a process name)\n"
+    "    for pid in $(nvidia-smi --query-compute-apps=pid --format=csv,noheader,nounits 2>/dev/null); do\n"
+    '      ps -o pid=,user=,args= -p "$pid" 2>/dev/null || echo "  pid $pid (already gone)"\n'
+    "    done\n"
+    "  else\n"
+    "    rocm-smi --showpidgpus 2>/dev/null | head -20 || true\n"
+    "  fi\n"
+    "  exit 1\n"
+    "fi\n")
 
 
 def _step_update(ref: str, beta: str) -> str:
@@ -2267,8 +2346,16 @@ def main(argv=None) -> int:
                   "check is the fallback when /metrics does not answer - plan gate-inflight-check): "
                   "mangonel: llama-swap, read through its /upstream/<model id>/metrics; mortar: the saguaro "
                   "service, only if it was active; Paul's box: ONLY its production Qwen4 server process, read "
-                  "through its server's own port) and ALWAYS restored; a card whose VRAM another process holds "
-                  "mostly is a FAIL naming it")
+                  "through its server's own port) and ALWAYS restored; the host's agents are stopped after the "
+                  "hold and waited for before the unload (plan gate-tool-fixes item 2); a card whose VRAM "
+                  "another process holds mostly is a FAIL naming it - who loaded them, user and command line "
+                  "included");
+            print("the step temp dirs do not survive the gate (plan gate-tool-fixes item 1): before the first "
+                  "model step any leftover /tmp/qwen4-*/ or /tmp/longctx-*/ of a previous gate that no process "
+                  "holds open is listed and their sessions/ removed (logs kept); the step tools copy their logs "
+                  "to the gate's out dir and remove their temp work dirs on exit / SIGINT / SIGTERM / exception; "
+                  "and a saving model step first checks the session folder's filesystem holds its largest save "
+                  "plus the engine's keep-free reserve - FAIL with the numbers if not")
         if a.host == "paul":
             print("Paul's box's agents are held for its model steps: /tmp/paul.hold on mangonel, "
                   "touched and removed around each of them")
