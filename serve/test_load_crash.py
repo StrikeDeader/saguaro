@@ -263,7 +263,16 @@ class RealCrash(unittest.TestCase):
 
     WRAPPER = '''"""scratch: serve.server.main() with the engine dying mid-load (P125m phase 3 tests)."""
 import os
+import signal
 import sys
+
+# (A suite run in the background - `&`, nohup, setsid - has SIGINT and SIGHUP ignored, and a child inherits
+# that; the server keeps an ignored signal ignored, by design.  This test stops the child with SIGINT, so
+# the defaults come back first - the same fix test_stop.py's signals_default gives its own children.)
+for _name in ("SIGINT", "SIGHUP"):
+    _sig = getattr(signal, _name, None)
+    if _sig is not None:
+        signal.signal(_sig, signal.SIG_DFL)
 
 sys.path.insert(0, os.environ["W20_ROOT"])
 import serve.server as S  # noqa: E402
