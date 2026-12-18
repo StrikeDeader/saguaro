@@ -335,8 +335,18 @@ class TakeOver(unittest.TestCase):
 # ----------------------------------------------------------------------------------------- the real start, as a child
 WRAPPER = '''"""scratch: the real serve.server.main() with the mock engine slow or dead (issue #20 tests)."""
 import os
+import signal
 import sys
 import time
+
+# (A suite run in the background - `&`, nohup, setsid - has SIGINT and SIGHUP ignored, and a child inherits
+# that; the server keeps an ignored signal ignored, by design.  These tests stop this child with SIGINT, so
+# the defaults come back first - the same fix test_stop.py's signals_default gives its own children.  Without
+# it a background suite run's stop signal never lands and the child stands on its page for ever.)
+for _name in ("SIGINT", "SIGHUP"):
+    _sig = getattr(signal, _name, None)
+    if _sig is not None:
+        signal.signal(_sig, signal.SIG_DFL)
 
 sys.path.insert(0, os.environ["W20_ROOT"])
 import serve.server as S  # noqa: E402
