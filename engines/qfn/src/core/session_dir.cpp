@@ -164,6 +164,13 @@ SessionDir::SessionDir(Options o) : o_(std::move(o)), preload_limits_(o_.limits)
         const double g = std::atof(v);
         o_.write_budget_bytes = g > 0.0 ? (uint64_t) (g * double(1ull << 30)) : 0;
     }
+    // PLAN-disk-stall-writes (issue #16) item 3: the save writes' dirty cap - the pile of unwritten bytes the
+    // folder's writer lets stand before it blocks on a full sync of what it wrote (0: pacing off)
+    if (const char* v = std::getenv("SAGUARO_DIRTY_CAP_MB")) {
+        const long long mb = std::atoll(v);
+        o_.dirty_cap_bytes = mb > 0 ? (uint64_t) mb * (1ull << 20) : 0;
+    }
+    pacer_.configure(WritePacer::Options{o_.dirty_cap_bytes, 1.0, o_.pace_now, o_.pace_sync});
 }
 
 SessionDir::~SessionDir() {
@@ -533,6 +540,7 @@ void SessionDir::writer_loop() {
             }
         }
         if (path.empty()) path = (fs::path(o_.dir) / random_name(use_log ? kSessionLogExt : ".session")).string();
+        const bool paced = !flushing_;   // (the stop's flush is not paced: read under the lock, used after the write)
         lk.unlock();
 
         SessionWriteOptions wo = write_options();
@@ -556,6 +564,8 @@ void SessionDir::writer_loop() {
         const bool ok = use_log ? session_log_save(path, *job.image, id_of(*job.image), ls, err, wo, &st, o_.log_format)
                                 : session_file_write(path, *job.image, id_of(*job.image), written, err, wo, &st);
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        // PLAN-disk-stall-writes (issue #16) item 3: as the turn save's pace above - the writer thread's own
+        if (ok && paced) pacer_.after_write(path, use_log ? ls.written_bytes : (uint64_t) written);
 
         lk.lock();
         writing_ = nullptr;
@@ -680,6 +690,7 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
     if (!extend) path = (fs::path(o_.dir) / random_name(kSessionLogExt)).string();
     turn_busy_ = true;
     turn_writing_bytes_ = j.turn->bytes();
+    const bool paced = !flushing_;   // (the stop's flush is not paced: read under the lock, used after the write)
     lk.unlock();
     SessionWriteOptions wo = write_options();
     wo.deepest_checkpoint_only = true;
@@ -691,6 +702,10 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
     const auto t0 = std::chrono::steady_clock::now();
     const bool ok = session_log_save_turn(path, *j.turn, j.track->commit.load(), id_of(meta), ls, err, wo, &st, o_.log_format);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    // PLAN-disk-stall-writes (issue #16) item 3: the writer thread's own pace of the save writes - start
+    // writeback, or wait the dirty cap out on this file - never on a request's thread, and not at the stop's
+    // flush (its budget is the engine's to grant)
+    if (ok && paced) pacer_.after_write(path, ls.written_bytes);
     lk.lock();
     turn_busy_ = false;
     turn_writing_bytes_ = 0;

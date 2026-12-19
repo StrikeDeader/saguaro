@@ -324,6 +324,13 @@ if(SAGUARO_BUILD_CONVERSATION_TESTS)
   target_include_directories(stop_save_backlog_test PRIVATE include)
   target_link_libraries(stop_save_backlog_test PRIVATE Threads::Threads)
   add_test(NAME stop_save_backlog_test COMMAND stop_save_backlog_test)
+  # issue #16 (PLAN-disk-stall-writes) item 3: the folder's writer paces the save writes - the pacer's decisions
+  # on a fake clock and the wiring through SessionDir with a fake sync (CPU only)
+  add_executable(write_pacer_test src/core/write_pacer_test.cpp src/core/session_dir.cpp
+                 src/core/session_log.cpp src/core/conversation_file.cpp)
+  target_include_directories(write_pacer_test PRIVATE include)
+  target_link_libraries(write_pacer_test PRIVATE Threads::Threads)
+  add_test(NAME write_pacer_test COMMAND write_pacer_test)
 endif()
 
 if(SAGUARO_HIP_GFX906)

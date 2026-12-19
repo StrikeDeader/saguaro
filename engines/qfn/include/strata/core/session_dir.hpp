@@ -13,6 +13,7 @@
 
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/session_log.hpp"
+#include "strata/core/write_pacer.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -157,6 +158,15 @@ public:
         // SAGUARO_WRITE_BUDGET_GIB: the run's writes (every kind, per local day) stop past this many bytes:
         // the oldest queued turn save goes first, then new turn saves are refused.  0: no budget.
         uint64_t write_budget_bytes = 0;
+        // PLAN-disk-stall-writes (issue #16) item 3: the save writes are paced so the page cache's unwritten
+        // (dirty) pile cannot grow past what the disk takes (SAGUARO_DIRTY_CAP_MB; 0: off).  After each save
+        // write the folder's writer starts writeback (sync_file_range, without waiting); past this many bytes
+        // unwritten it blocks on a full sync of the file it just wrote before its next job - the writer thread
+        // waits, a request's path never does, and no save is dropped.  The stop's flush is not paced.
+        uint64_t dirty_cap_bytes = 512ull << 20;
+        // the pacer's seams (write_pacer_test): its clock, in seconds, and its sync (path, bytes, blocking)
+        std::function<double()> pace_now;
+        std::function<bool(const std::string&, uint64_t, bool)> pace_sync;
         // background writes go to appending files (session_log.hpp): a conversation's next save extends its own file
         // by what changed instead of writing it whole again.  Off (or unsupported): v1/v2 files, as before.
         bool append = true;
@@ -403,6 +413,7 @@ private:
     uint64_t fetch_seq_ = 0;
     std::vector<std::thread> fetchers_;
     std::thread writer_, preloader_;
+    WritePacer pacer_;   // PLAN-disk-stall-writes: the writer thread's pace of the save writes (the dirty cap)
 };
 
 } // namespace strata::core
