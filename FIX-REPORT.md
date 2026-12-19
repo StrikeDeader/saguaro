@@ -160,3 +160,8 @@ Co-Authored-By / Claude-Session / Assisted-by lines; not pushed (the branch has 
 `scratch/fix28-round5/` (`b1-verify.log`, `hip_syntax_check_demo.log`, `build-incremental.log`). This file
 replaces the fix pass's round-3 FIX-REPORT.md (8e3bfd8b7) in the tree; git history carries it, and the review's
 line citations into it read against that blob.
+## B1 closed by the manager (12-19 08:42 PST)
+The plan-named HIP syntax check ran on mangonel, where the toolchain is:
+`python3 tools/hip_syntax_check.py --rocm /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201 -j 16`
+at 525f7947c8: rc 0, "91 of 91 HIP compiles clean for gfx1201" (log scratch/mgr-hip-syntax.log).
+The round-5 review's sole ground is met; its other findings were none. Review passed (manager, MERGE).
