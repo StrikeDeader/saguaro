@@ -1,232 +1,239 @@
-# REVIEW-RESULT.md - snapshot-copy-p2p (issue #28), round-3 review of git diff 8f4c781c2e3af615ab8f5013d5c703c2071178fb..HEAD
+# REVIEW-RESULT.md - snapshot-copy-p2p (issue #28), round-4 review of git diff 8f4c781c2e3af615ab8f5013d5c703c2071178fb..HEAD
 
-FIX-FIRST - one ground, unchanged from the two prior reviews (75300eee4, 3e74178ea): the plan-named HIP syntax check
-(the Verify line, PLAN-snapshot-copy-p2p.md:20) is not run. The fix pass's disposition (FIX-REPORT.md B1, rounds
-b41406b91 and 13c21cfb1) is that the check is unrunnable on this host and is left manager-owed with its exact
-command; I re-verified that disposition first-hand at this tip (below) and endorse it as the honest handling - but
-the brief's binding rule is what it is: a required item missing or deferred by the coder is FIX-FIRST, never
-MERGE / MERGE-WITH-NITS, whatever the reason given. The p4-unit-13 precedent (5cdb514a3, 3eda7e441, df67c8a23,
-5a933fd36, as FIX-REPORT.md:16-18 records) returned FIX-FIRST on this same ground round after round with each
-FIX-REPORT the accepted disposition; a further coder round cannot run the check on a host without ROCm, so the
-ground goes to the manager with the command recorded under B1 - it is not new work for the coder. Everything else
-is clean: no high or medium finding, the prior reviews' N1/N2 are fixed and verified (below); one new low doc nit
-(N1: the FIX-REPORT's `hip_backend.cmake:101` citation is off - the line is :58).
+FIX-FIRST - one ground, unchanged from the three prior reviews (75300eee4, 3e74178ea, b939eb49b): the plan-named HIP
+syntax check (the Verify line, PLAN-snapshot-copy-p2p.md:20) is not run. The coder's disposition (FIX-REPORT.md B1,
+rounds b41406b91 / 13c21cfb1 / 8e3bfd8b7) is that the check is unrunnable on this host and is left manager-owed with
+its exact command; I re-verified that disposition first-hand at this tip (below) and endorse it as the honest
+handling - but the brief's binding rule is what it is: a required item missing or "deferred" by the coder is
+FIX-FIRST, never MERGE / MERGE-WITH-NITS, whatever the reason given. The p4-unit-13 precedent (5cdb514a3, 3eda7e441,
+df67c8a23, 5a933fd36, as FIX-REPORT.md records) returned FIX-FIRST on this same ground round after round with each
+FIX-REPORT the accepted disposition; a further coder round cannot run the check on a host without ROCm, so the ground
+goes to the manager with the command recorded under B1 - it is not new work for the coder. Everything else is clean:
+no high or medium finding, no new nit (round-3's N1 - the FIX-REPORT's `hip_backend.cmake:101` citation - is fixed
+by 74b85ffc7 and re-verified below); the three fixes, the tests and the plan's other Verify lines all re-verified
+first-hand at this tip (under "The fixes", "Tests", "My runs").
 
-Scope: the seven commits d8e3814c3 (the fixes) + 75300eee4 (review 1) + d5c2b2853 / e639a10ab (nits) + b41406b91
-(fix report 1) + 3e74178ea (review 2) + 13c21cfb1 (fix report 2) against PLAN-snapshot-copy-p2p.md (the plan of
-record: items 1-3, UPDATE 1, RULE D-054), REPORT-snapshot-copy-p2p.md and FIX-REPORT.md. The code is byte-identical
-to review 2's tip b41406b91 (`git diff b41406b91..HEAD` over engines/, CHANGELOG.md, VERSION, serve/, tools/,
-include/, src/ is empty - the delta since is FIX-REPORT.md alone), so every claim re-verified below was re-checked
-against the same bytes the two prior reviews verified; I still re-ran the CPU verification first-hand at this tip
-(under "My runs").
+Scope: the commits d8e3814c3 (the fixes) + d5c2b2853 (nit N1, EOF newlines) + e639a10ab (nit N2, report figures) +
+the review/fix-report documentation commits (75300eee4, b41406b91, 3e74178ea, 13c21cfb1, b939eb49b, 74b85ffc7,
+8e3bfd8b7) against PLAN-snapshot-copy-p2p.md (items 1-3, UPDATE 1, RULE D-054, the Verify line),
+REPORT-snapshot-copy-p2p.md and FIX-REPORT.md. The code is byte-identical to the round-3 review's tip: the only
+commit since b939eb49b is 74b85ffc7 + 8e3bfd8b7, both FIX-REPORT.md alone (`git diff b939eb49b..HEAD --stat` is
+FIX-REPORT.md only). I still re-ran the CPU verification first-hand at this tip rather than rest on the prior runs.
 
 ## Findings
 
 ### B1 (FIX-FIRST) - the plan-named HIP syntax check is not run; unrunnable on this host, manager-owed
 
 The plan's Verify line (PLAN-snapshot-copy-p2p.md:20) names four checks: CPU ctest, serve suite, CUDA sm_75 build,
-HIP syntax check. The first three are done (below). The fourth is not run by the coder in any round, and cannot be
-run by the coder or by me on this host. I re-verified the un-runnability first-hand at this tip, every step inside
-the worktree:
+HIP syntax check. The first three are done (under "Plan conformance"). The fourth is not run by the coder in any
+round, and cannot be run by the coder or by me on this host. Re-verified first-hand at this tip (8e3bfd8b7), every
+step inside the worktree:
 
-- The tool drives ROCm's clang at its own first gate: `tools/hip_syntax_check.py:94-97`
-  (`clang = rocm / "llvm" / "bin" / "clang++"`, `FileNotFoundError` when absent); `--rocm` defaults to
-  `SAGUARO_HIP_SYNTAX_ROCM` / `ROCM_PATH` / `/opt/rocm` (`hip_syntax_check.py:118`). printenv-checked in my shell:
-  neither env var is set (only `HIP_VISIBLE_DEVICES`, empty). `/opt/rocm` itself was never probed - outside the
-  worktree, barred by this run's bounds; the unset env vars and the in-worktree demo below settle un-runnability
-  without it.
-- No ROCm tree is in-tree: `git ls-files '*clang*'` names only `tools/test_setup_clangcl.py` (a test, not a
-  compiler tree).
-- The tool's second prerequisite is also absent: `--ggml` defaults to `third_party/llama.cpp`
-  (`hip_syntax_check.py:95`, gate at :98-99) - `third_party/` holds beellama.cpp, exllamav3, ggml, wheels; no
-  llama.cpp. It is gitignored (`.gitignore:34`) and setup.py-fetched at `LLAMA_CPP_COMMIT` `3cf03257f2...`
-  (`setup.py:30-31`, `get_llama_cpp()` at :773-775) - fetching it would write outside the tracked tree and still
-  would not supply ROCm.
-- In-worktree demo re-run at this tip, nothing outside the worktree touched (`--rocm` and `TMPDIR` both point
-  inside, the sanctioned venv interpreter): `TMPDIR=scratch/review28-round3/tmp
-  /opt/llm/saguaro/.venv/bin/python tools/hip_syntax_check.py --rocm scratch/review28-round3/rocm-absent <the three
-  changed files>` fails at the tool's own first gate - `FileNotFoundError:
-  scratch/review28-round3/rocm-absent/llvm/bin/clang++ not found` (`hip_syntax_check.py:97`), log
-  `scratch/review28-round3/hip_syntax_check_demo.log`. The gate is above the tool's tempdir use, so the tempdir was
-  never reached and nothing was written.
-- The check is not a GPU test either (it runs no binary and no GPU - `-fsyntax-only`), so it is not among the
-  GPU-owed tests my run instructions hand to the manager; it is simply unrunnable on this host, full stop.
+- The tool's first gate is ROCm's clang: `tools/hip_syntax_check.py:96-97` - `clang = rocm / "llvm" / "bin" /
+  "clang++"`, `raise FileNotFoundError` when absent. `--rocm` defaults to the unset `SAGUARO_HIP_SYNTAX_ROCM` /
+  `ROCM_PATH` or `/opt/rocm` (`tools/hip_syntax_check.py:118`); `printenv` shows neither variable set, and
+  `/opt/rocm` was never probed - it is outside the worktree, off-limits to this review.
+- No ROCm tree is in-tree: `git ls-files` matching clang yields only `tools/test_setup_clangcl.py`.
+- The tool's second prerequisite, the llama.cpp checkout at `third_party/llama.cpp` (`tools/hip_syntax_check.py:98`),
+  is absent here (`ls`: no such directory) - it is setup.py-fetched, not in the repository.
+- In-worktree demo re-run at this tip (TMPDIR and --rocm inside `scratch/review28-round4/`, the sanctioned venv
+  python, the three changed engines/qfn files passed explicitly): fails at the tool's own first gate -
+  `FileNotFoundError: scratch/review28-round4/rocm-absent/llvm/bin/clang++ not found`, `tools/hip_syntax_check.py:97`,
+  rc=1; the log is `scratch/review28-round4/hip_syntax_check_demo.log`. The tool's tempdir (`:100`) is never reached.
+- The check is not a GPU test either (`-fsyntax-only`, no binary produced, no device touched), so it is not among
+  the GPU-owed tests below - it is simply unrunnable on a host without ROCm.
 
-Risk evidence (the fix pass's, re-verified): the diff's only new CUDA API name is `cudaGetLastError` - zero
-occurrences in `conversation_copy.hpp` at the base (8f4c781c2), three at HEAD - and it is already mapped for the
-qfn HIP build: `engines/qfn/include/strata/platform/hip_compat/strata_hip.h:83`, `#define cudaGetLastError
-hipGetLastError` (read first-hand). `std::atexit` (`<cstdlib>`) and `std::snprintf` (`<cstdio>`) are standard with
-the headers included; the CUDA sm_75 build compiles all three changed sources (my incremental build at this tip is
-a complete no-op, rc=0, 0 Building/Linking lines, `scratch/review28-round3/build-incremental.log`). Low risk - but
-the rule does not weigh risk; running the check is the manager's.
+Risk evidence for the manager (why the omission is low-risk while still blocking): the diff's only new CUDA name is
+`cudaGetLastError` - zero occurrences in `conversation_copy.hpp` at the base 8f4c781c2, three at HEAD (the two
+calls at `engines/qfn/src/core/conversation_copy.hpp:140` and `:146`, plus the comment at `:137`) - and it is
+already mapped for the qfn HIP build: `#define cudaGetLastError hipGetLastError`,
+`engines/qfn/include/strata/platform/hip_compat/strata_hip.h:83`. `std::atexit` / `std::snprintf` are standard with
+the headers included (`engines/qfn/include/strata/program/vram_live.hpp:13` `<cstdlib>`,
+`engines/qfn/src/core/conversation_snapshot.cpp:19` `<cstdio>`). The CUDA sm_75 build compiles all three changed
+sources (the plan's own build line; my incremental build at this tip is a complete no-op, rc=0 - under "My runs").
 
-Manager-owed command (on a ROCm host; the tool's default scope is the top-level `src/*.cu`, so the engines/qfn
-files must be passed explicitly):
+Manager-owed command (unchanged from the prior rounds; run on a ROCm host, TMPDIR inside the worktree):
+`/opt/llm/saguaro/.venv/bin/python tools/hip_syntax_check.py --rocm <rocm-root>
+engines/qfn/include/strata/program/vram_live.hpp engines/qfn/src/core/conversation_copy.hpp
+engines/qfn/src/core/conversation_snapshot.cpp` (the tool's default scope is the top-level `src/*.cu`, so the three
+files are passed explicitly), and/or the engines/qfn HIP build itself: `SAGUARO_ENABLE_HIP`
+(`engines/qfn/CMakeLists.txt:102`), included at `engines/qfn/CMakeLists.txt:161` ->
+`engines/qfn/cmake/hip_backend.cmake`, where `find_package(hip CONFIG REQUIRED)` is at `:58` and the compat-header
+gate's FATAL_ERROR at `:99-102`; `find_package(hip REQUIRED)` also at `engines/qfn/CMakeLists.txt:334`. All of these
+citations re-read first-hand at this tip.
 
-    python tools/hip_syntax_check.py --rocm <rocm-install> --ggml third_party/llama.cpp \
-        engines/qfn/src/core/conversation_copy.hpp \
-        engines/qfn/include/strata/program/vram_live.hpp \
-        engines/qfn/src/core/conversation_snapshot.cpp
+No other finding. Nothing else in the range is missing, deferred or weakened (under "Plan conformance" and "Tests").
 
-and/or the engines/qfn HIP build itself as the check: `cmake -S engines/qfn -B <dir> -DSAGUARO_ENABLE_HIP=ON`
-(the option at `engines/qfn/CMakeLists.txt:102`, read first-hand; `find_package(hip REQUIRED)` at :334;
-`find_package(hip CONFIG REQUIRED)` at `cmake/hip_backend.cmake:58`, read first-hand - see N1 for the FIX-REPORT's
-off citation) on a host with ROCm's hip/hipblas.
-Also available on any CPU host: `tools/test_hip_compat.py` - the name-mapping scanner, "No ROCm or GPU needed";
-not run by the coder rounds and not run by me: it is not the plan's named check.
+## The fixes - re-verified first-hand at this tip
 
-### High / medium findings: none
+1. **Report-and-clear on copy failure** - `engines/qfn/src/core/conversation_copy.hpp:126-148`
+   (`copy_nonblocking`): on any failure return (stream creation at `:132`, enqueue at `:133`, sync at `:144`) the
+   thread's last-error slot is consumed - `(void) cudaGetLastError()` at `:140` and `:146` - before the error `e` is
+   returned; the callers report `e` unchanged. The success paths are byte-identical to the base (the restructure at
+   `:133-143` is equivalent: `queued` still returns before the sync; `progress_beat` still runs after a successful
+   enqueue). Sticky errors are not cleared by `cudaGetLastError` and still end the request at the next sync. All
+   three callers report the returned error and never re-read the slot: `transfer()`
+   (`engines/qfn/src/core/conversation_snapshot.cpp:250-256`), `copy()`
+   (`engines/qfn/src/core/conversation_state.cpp:63-70`), `conversation_kv_copy()`
+   (`engines/qfn/src/core/conversation_snapshot.cpp:469-470`). House precedents 52acea3f5 (#3350) / de7ba1407 (#5636)
+   verified by subject in the prior rounds; the mechanism is the same shape.
+2. **The heartbeat stops before the statics on every exit path** - `engines/qfn/include/strata/program/vram_live.hpp:72`:
+   `std::atexit(&stop)` before the detached thread starts. The LIFO order is correct: atexit handlers and static
+   destructors share one reverse-order stack, and the field's `static strata::program::VramLive vram_live`
+   (`engines/qfn/src/program/generate.cpp:16479`) is constructed before the beat call at `:16480`, so its destructor
+   is registered first and runs last - `stop()` always runs before the static it protects is destroyed, including on
+   `check()`'s `exit(1)` (`engines/qfn/src/kernels/cuda/kv_stream.cu:16-22`). `stop()` is idempotent and bounded
+   (`vram_live.hpp:86-89`: flag + at most 3 s wait on the shared running counter), so the two `beat()` call sites
+   (`generate.cpp:16344` the RAM-pressure monitor, `:16480` the VRAM lines) registering it twice is harmless, and the
+   normal teardown's explicit `stop()` (`generate.cpp:30454`) is unchanged. The exit chain that ended the engine is
+   re-read end to end: the failed save's stale error -> `persist_slot`'s ignored return (`generate.cpp:25179`,
+   `(void) persist_slot(...)`) -> `session_slot_fit` / `session_zero` per stage (`:25194-25201`) -> `kv_stream`
+   `check()`'s `cudaGetLastError()` + `exit(1)` (`kv_stream.cu:16-22`); with the consume at `conversation_copy.hpp:140`
+   the stale error can no longer reach that read. The SIGABRT mechanism (the beat's `last_ = fp` assignment,
+   `vram_live.hpp:45`/:57, against the destroyed static's vector) matches the frames the report quotes.
+3. **The failure line names the copy** - `engines/qfn/src/core/conversation_snapshot.cpp:252-256`: the error string
+   now appends ` (dst=%p src=%p n=%zu)` via `snprintf` into a 160-byte buffer (ample for two pointers and a size_t;
+   `<cstdio>` included at `:19`). No test or doc pins the old message shape (re-grepped `serve/`, `tools/`,
+   `engines/qfn/`: the only occurrence is the construction site itself).
 
-The three fixes were verified sound by the two prior reviews against these same bytes; I re-verified their load-
-bearing parts first-hand at this tip:
+Feature-OFF behaviour: the change set has no runtime switch, and every edit is on a failure or exit path - the copy's
+success path is byte-identical, the error-line change fires only when a copy already fails, and the atexit handler
+only acts at process exit. Nothing on a healthy path changes. Locks/threads/stdout: no new locks, no new threads;
+`stop()` takes no lock (atomics only, bounded); no new stdout writes on engine paths (the enriched line goes through
+the existing error-string logging).
 
-- **Report-and-clear** (`engines/qfn/src/core/conversation_copy.hpp:134-146`): every failure return (stream
-  creation, enqueue, sync) consumes the thread's last-error slot with `(void) cudaGetLastError()` (:140, :146)
-  before returning `e`; the caller still reports `e` unchanged. The success paths are byte-identical to the base
-  (the diff restructures only the failure arms; `if (queued) return e;` keeps the queued semantics - read in the
-  diff). All three callers report the returned error and never re-read the slot: `transfer()`
-  (`conversation_snapshot.cpp:250-256`), `copy()` (`conversation_state.cpp:63-70`), `conversation_kv_copy()`
-  (`conversation_snapshot.cpp:469`). The exit chain that the fix severs is as the report says: the give's
-  `(void) persist_slot(...)` (`generate.cpp:25179`, read first-hand) ignores the failed save, `session_zero` ->
-  `kv_stream_reset` -> `check()`'s `cudaGetLastError()` + `std::exit(1)` (`engines/qfn/src/kernels/cuda/kv_stream.cu:16-22`,
-  read first-hand). A sticky fault is not cleared by the consume (the report's claim; CUDA semantics), so D-054's
-  "request-level error only when the alternative is a crash" is untouched.
-- **atexit stop** (`engines/qfn/include/strata/program/vram_live.hpp:72`): `std::atexit(&stop)` before the thread
-  starts (read first-hand); atexit handlers and static destructors share one LIFO stack, so `stop()` runs before
-  any static constructed before the beat - the field's `static strata::program::VramLive vram_live`
-  (`generate.cpp:16479`, read first-hand) qualifies; the normal teardown's explicit `stop()`
-  (`generate.cpp:30453-30454`, read first-hand) is unchanged. `stop()` is idempotent and bounded (waits up to 3 s,
-  `vram_live.hpp:86-89`), so a repeated beat()/exit registration is harmless. The new test pins it in both
-  directions (the coder verified both; the test is CPU and passes here).
-- **Enriched failure line** (`conversation_snapshot.cpp:252-254`, read first-hand): ` (dst=%p src=%p n=%zu)` via
-  `std::snprintf` into a 160-byte stack buffer; no test or doc pins the old shape (the prior review grepped; the
-  code is unchanged since).
+## Tests - purely additive, nothing answered->refused, no assertion weakened
 
-### Nits
+The range adds two test files and their CMake registrations; no existing test is touched
+(`git diff --stat 8f4c781c2..HEAD` over the test sources shows only the two new files + `engines/qfn/CMakeLists.txt`).
 
-- **N1 (low, doc)** - FIX-REPORT.md:52-53 cites `cmake/hip_backend.cmake:101` for `find_package(hip CONFIG
-  REQUIRED)`; the actual line is `cmake/hip_backend.cmake:58` (read first-hand - :101 is the continuation of the
-  compat-header gate's FATAL_ERROR at :99-102, not a find_package). The prior review (3e74178ea) recorded "B1's citations re-checked with no inaccuracy found
-  (hip_backend.cmake:101, ...)", so the miss passed two rounds. The manager-owed command itself is unaffected
-  (the citation is context, not the command), and the engines/qfn HIP build is a manager action either way - but
-  the fix pass should not re-cite a line it has not read. No code impact.
-- No other nit: no new finding this round beyond N1. The prior reviews' nits stay fixed and re-verified at this
-  tip: round-1 N1 (d5c2b2853) - both new test files end with a trailing newline (xxd-checked: both end `7d0a`);
-  round-1 N2 (e639a10ab) - the REPORT's Step-1 figures reconcile to one cell count (4004 cells
-  `conversation_snapshot.cpp:91`; K/V 2,050,048 B; scales 64,064 B;
-  idx 512,512 B - the products at `conversation_snapshot.cpp:107-110` read first-hand; the kept-count/GGUF caveats
-  said).
+- `engines/qfn/src/program/vram_live_exit_test.cpp` (new; CPU; `TIMEOUT 60` at `engines/qfn/CMakeLists.txt:2026`):
+  a forked child starts a beat whose fn ticks, pauses 300 ms in flight, ticks again (the `vector<string>` assignment
+  - the field's crash site), prints `FN-COMPLETED`, then takes the field's `std::exit(1)` path; the parent asserts
+  the child exited 1 and `FN-COMPLETED` is in the output. It pins fix 2 directly on CPU and discriminates by
+  analysis: without the `atexit` line nothing calls `stop()` on the child's exit path, the process dies before the
+  fn's 300 ms sleep wakes and the marker is missing - the check at `vram_live_exit_test.cpp:73-74` fails. The coder
+  verified both directions in round 1 (the line removed -> FAIL; restored -> pass); I re-ran it at this tip: pass
+  (1.3 s class, under "My runs").
+- `engines/qfn/src/core/conversation_copy_fail_quiet_test.cpp` (new; GPU lane, `SKIP_RETURN_CODE 77` at
+  `engines/qfn/CMakeLists.txt:1859`): with a device visible, `copy_nonblocking` on a pointer that is neither host
+  nor device memory fails synchronously (the field's error class), and the test pins that the error is reported AND
+  the last-error slot is left clean (`cudaGetLastError()` -> `cudaSuccess` after). With no device visible the
+  device-less runtime latches `cudaErrorNoDevice` (code 100), which `cudaGetLastError()` cannot clear (the coder
+  measured this on CUDA 13.1 in round 1), so the test skips (77) - the contract is only observable where errors are
+  clearable. The skip is by design and disclosed; the contract path is GPU-owed (below).
+- Fix 3 (the message shape) has no pinning test - none existed for the old shape either, and the report says so.
 
-## Checks the brief names (each with what I did)
+## Plan conformance (binding) - every numbered item, done (commit) or missing
 
-- **Correctness bugs**: none found (above).
-- **Feature OFF unchanged**: there is no feature flag; the behavioural change is only on failure paths. The success
-  paths of `copy_nonblocking` are byte-identical (diff read); the enriched line appears only on failure; the atexit
-  registration changes exit-time behaviour on every path - which is the fix's purpose (the field crash was an exit
-  path), and the explicit teardown stop is unchanged. No existing test was modified (the diff adds two new test
-  files; `git diff --stat` over the range shows no edits to any existing test).
-- **Locks / threads / stdout**: no new locks; the detached beat thread pre-exists (the diff only adds the atexit
-  registration); no new stdout surface in engine code (the one new line is a single `snprintf` into one string).
-  The new CPU test forks and reads the child's stdout through a pipe - no interleaving risk.
-- **Generated files**: 0 lines across `serve/qfn_engine.py`, `serve/`, `tools/saguaro/`, `engines/qfn/serve/`,
-  `wire/`, `tuning/` (`git diff --name-only` over the range for those paths is empty).
-- **Tests exercise the change**: yes, directly. `vram_live_exit_test` (CPU, passes here, 1.3 s) reproduces the
-  field's exit(1)-under-a-ticking-beat and pins FN-COMPLETED-before-teardown; `conversation_copy_fail_quiet_test`
-  (GPU lane) pins report-and-clear on a real failed copy - it skips 77 with no device visible (the latched
-  `cudaErrorNoDevice` cannot be cleared; measured by the coder on CUDA 13.1), so its contract path is GPU-owed.
-  Nothing answered->refused, no assertion weakened: both test files are new; no existing test changed.
-- **No paths outside the repo, no secrets**: the code diff contains no absolute path (`grep` over the diff: none)
-  and no secret-like string (grep: none). The REPORT's build commands name `/usr/local/cuda-13.1/bin/nvcc` (a
-  compiler path, as the plan itself directs) and the sanctioned venv interpreter; no secrets anywhere.
-- **Plan conformance**: below.
+- **Item 1** (read the save path; name the faulting copy with file:line) - **done** (d8e3814c3; REPORT step 1). The
+  error string's single construction site is named (`conversation_snapshot.cpp:252`, now :252-256 with the
+  enrichment); the suspect is named - part 4, `idx_pooled`, whose src is a pointer inside the slot's VMM spool range
+  (`engines/qfn/src/core/layer.cpp:3452`), the save's one device-memory source - with the peer-VRAM, cross-card,
+  host-alias, idx-tail and VMM-rejection alternatives ruled out with citations, and the bisect's weakness (both
+  "passes" mean no save ran: `generate.cpp:20449` early-true; elastic-slots-off finds no candidate) explained. The
+  plan itself scopes the GPU confirmation to the manager's repro (item 3), so naming the suspect with the evidence
+  chain and the enriched line that will confirm it discharges the item; the root cause is deliberately not
+  speculatively fixed (a retry could escalate a clean failure to a sticky fault - the opposite of D-054), which the
+  report states.
+- **Item 2** (why a failed save ends the engine; a failed save must leave the engine running) - **done**
+  (d8e3814c3). The exit chain is named end to end (REPORT step 2; re-verified above) and fixed: the stale error is
+  consumed at its source (`conversation_copy.hpp:140`), and even an exit from another path can no longer race the
+  heartbeat (`vram_live.hpp:72`). `persist_slot`'s return remains ignored by design (`generate.cpp:25179`) - the
+  save is a cache, the give proceeds, the engine lives.
+- **Item 3** (smallest fix; CPU tests where possible; the manager repro) - **done** (d8e3814c3). Two tests added
+  (above); the repro for the manager is written with before/after expected lines, including UPDATE 1's variant with
+  `SAGUARO_P2P_HANDOFF` unset (REPORT:183-201). "A fake two-device copy where possible": the copy contract's
+  observable end (a clearable last-error slot) needs a device - the test skips 77 without one, disclosed - and the
+  CPU-observable half (the exit-race fix) is tested on CPU.
+- **UPDATE 1** (bisect follow-up: the cache save on a 2-card split; the `free(): invalid pointer` / SIGABRT) -
+  **done**. The cache-save investigation is step 1's analysis (the bisect isolates the elastic slot's give-save
+  path, REPORT:78-83); the crash is found, fixed (`vram_live.hpp:72`) and pinned by `vram_live_exit_test`; the
+  repro variant with the cache on and P2P unset is in the manager section (REPORT:189-190). The report corrects
+  UPDATE 1's first hypothesis (a status vector shared with the beat) with the frames' actual mechanism - the beat
+  only touches its own `VramLive` state; `tick()` has one caller (`generate.cpp:16506`) - which matches the code.
+- **UPDATE 1's note-only item** (P2P_HANDOFF=2's 160 MiB buffers not in the fit) - **done** as a note only
+  (REPORT:203-207), as the plan directs.
+- **RULE D-054** - **conforms**: the failed save is skipped and logged (the existing "not saved" line, now naming
+  the copy), the conversation re-reads from 0 next time (the slower logged path), the give proceeds, no
+  request-level error is introduced, and a sticky device fault still ends the request at its next sync (the consume
+  does not clear sticky errors).
+- **Verify line (PLAN:20)** - CPU ctest **done**: my eleven diff-relevant modules one at a time, GPUs hidden
+  (`CUDA_VISIBLE_DEVICES=-1`): 8 pass, 3 skip-77 as designed (under "My runs"); the round-1 full-suite triage
+  (83/296 environmental, failure set by name) stands because the code is unchanged since. Serve suite **done**: my
+  run at this tip, Ran 2070 OK skipped=24, zero FAIL/ERROR (under "My runs"). CUDA sm_75 build **done**: the plan's
+  flags are in the cache (`scratch/build-qfn/CMakeCache.txt`: Release, `CMAKE_CUDA_ARCHITECTURES=75`, nvcc
+  cuda-13.1, tests ON) and my incremental build at this tip is a complete no-op (rc=0, 0 Building/Linking lines) -
+  the tree builds with the plan's flags; the engine binary was built, never run. HIP syntax check **MISSING /
+  deferred by the coder - the sole FIX-FIRST ground** (B1).
+- **CHANGELOG line under 1.3.12, crediting issue #28** - **done** (`CHANGELOG.md:22-37`: `### Saguaro 1.3.12
+  (unreleased)` with the #28 entry; `VERSION` = `1.3.12-dev`; the ad8b6a851 pattern re-verified first-hand - that
+  commit created `### Saguaro 1.3.11 (unreleased)` + `1.3.11-dev` the same way; the gate
+  `serve/test_update.py::test_version_file_is_the_changelog_s_release` passes explicitly at this tip, under "My
+  runs"; the release owner's commit owns the final number and date).
+- **REPORT-snapshot-copy-p2p.md** - **done**, present and tracked.
+- **Named paths, plain messages, no attribution, no push** - **done**: the fix commit d8e3814c3 names its 8 files;
+  `git log --format trailers` over the range shows no Co-Authored-By / Assisted-by / Claude-Session lines; the branch
+  has no upstream configured (not pushed).
 
-## Plan conformance (every numbered item the PLAN and its binding UPDATE/RULE require)
+No PLAN-UPDATE or RCA file is named by the plan beyond UPDATE 1 (in the plan itself) and the two ref/ issue files
+(`ref/issue-28.md`, `ref/issue-28-comment-0419.md` - both present; the stray untracked root copy of the comment
+file is byte-identical to the ref/ copy, left as found). Nothing else is missing or deferred, so B1 is the only
+FIX-FIRST trigger.
 
-- **Item 1** (read the save path; name the faulting copy with file:line): **done** (d8e3814c3; REPORT Step 1 -
-  the suspect named: part 4 `idx_pooled`, src from the slot's VMM spool `layer.cpp:3452` - read first-hand; the
-  five exclusions with evidence; the bisect's weakness stated; the report's caveat that the root cause needs the
-  manager's GPU run is honest and stands).
-- **Item 2** (why a failed save ends the engine): **done** (REPORT Step 2 - the exit chain re-verified end to end
-  at this tip: `generate.cpp:25179` -> session_zero per stage -> `kv_stream.cu:16-22`'s `check()` exit(1); the
-  SIGABRT mechanism (beat vs statics at exit) verified; UPDATE 1's vector<string>-assignment hypothesis corrected
-  to the VramLive teardown race, matching the frames and the code).
-- **Item 3** (fix both with the smallest change; CPU tests; the manager's repro): **done** (d8e3814c3 - three
-  fixes, two new tests, the repro section in REPORT with the config, the two-prompt sequence, the expected
-  before/after lines, and the UPDATE 1 variant; the repro is GPU-owed, listed below).
-- **UPDATE 1** (the cache-save investigation with P2P_HANDOFF unset; find and fix the SIGABRT race; the repro
-  variant; the mode-2 note-only item): **done** (the report's Step 1/2 cover the cache-save path; the atexit fix
-  removes the SIGABRT; the repro section carries the variant; the P2P_HANDOFF=2 note is in REPORT's note-only
-  section, per the plan).
-- **RULE D-054**: **conforms** - a failed save is skipped and logged, the give proceeds, no request-level error is
-  introduced, sticky faults still end the request (the consume does not clear them).
-- **Verify: CPU ctest**: **done** - the coder's full run (296 tests, 83 failures all environmental, triaged in
-  REPORT) plus my re-run at this tip: the eleven diff-relevant modules one at a time, GPUs hidden - 8 pass
-  (`vram_live_exit_test`, `conversation_host_copy_test`, `conversation_split_failure_test`,
-  `conversation_validation_test`, `slot_sizing_test`, `session_save_reclaim_test`,
-  `conversation_cache_publication_test`, `device_error_test`), 3 skip-77 as designed (`conversation_copy_fail_quiet_test`,
-  `conversation_snapshot_test`, `conversation_copy_streams_test`); logs `scratch/review28-round3/ctest-*.log`.
-- **Verify: serve suite**: **done** - my run at this tip, NVML-stubbed (stub verified zero nvml symbols), GPUs
-  hidden, TMPDIR inside the worktree: `Ran 2070 tests in 687.291s ... OK (skipped=24)`, zero FAIL/ERROR
-  (`scratch/review28-round3/serve-suite.log`); the version gate
-  (`serve/test_update.py::test_version_file_is_the_changelog_s_release`, :112-119) passes explicitly
-  (`scratch/review28-round3/test_update.log`, 31 tests OK).
-- **Verify: CUDA sm_75 build**: **done** - the build cache matches the plan's flags
-  (`CMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc`, `CMAKE_CUDA_ARCHITECTURES=75`,
-  `SAGUARO_BUILD_TESTS`/`SAGUARO_BUILD_CONVERSATION_TESTS` ON, Release); my incremental build at this tip is a
-  complete no-op, rc=0, 0 Building/Linking lines (the engine binary built in earlier rounds, never run - not by me
-  either).
-- **Verify: HIP syntax check**: **MISSING** - the sole FIX-FIRST ground, B1 above.
-- **CHANGELOG line under 1.3.12 (credit issue #28)**: **done** (the `### Saguaro 1.3.12 (unreleased)` section,
-  issue #28 named in the entry; `VERSION` = `1.3.12-dev`; the gate passes - above).
-- **REPORT-snapshot-copy-p2p.md**: **done** (present, tracked; its claims are the ones verified here).
-- **Named paths, plain messages, no attribution, no push**: **done** - the commit messages over the range name
-  their paths; trailers grepped over `8f4c781c2..HEAD`: no Co-Authored-By / Claude-Session / Assisted-by lines;
-  the branch has no upstream (never pushed).
+## Observations for the manager (no action demanded of the coder)
 
-## Observations for the manager (no action required of the coder)
+- **O1 - the GPU/HIP-owed list** (all left to the manager per the task): the mangonel repro below with the enriched
+  `dst=/src=/n=` line and the UPDATE 1 variant; `conversation_copy_fail_quiet_test` with a device (should pass,
+  not skip); `conversation_snapshot_test` and `conversation_copy_streams_test` with a device (GPU lane); the HIP
+  syntax check on a ROCm host + the engines/qfn HIP build (B1's command), optionally `tools/test_hip_compat.py`
+  (CPU-only, not run here - it is not the plan's named check). The repro: 2 x T4, uneven 28/12 `--layer-split`,
+  `SAGUARO_P2P_HANDOFF=1`, `SAGUARO_ELASTIC_SLOTS=1`, `SAGUARO_ELASTIC_SLOTS_GIVE=1`, `SAGUARO_IDLE=1`,
+  `--batch 1 --max-context 153600 --kv int8 --kv-resident 32768 --conversation-cache-mib auto`, the issue's model;
+  a ~3.9K chat then a fresh ~35K prompt. After the fix, expected: the "not saved" line with the named copy, no
+  "kv_stream: reset" line, no exit, no SIGABRT; `src` inside the slot's VMM spool range = part 4 (the suspect),
+  `src` in a host pool piece = parts 0-3 (reopens the host-piece analysis).
+- **O2 - the disclosed queued-path follow-up** (REPORT:214-217): `copy_stream_done()`
+  (`conversation_copy.hpp:153-160`), `narrow_sync` and `order_after_queued` return sync errors without consuming
+  the slot; a queued copy's async failure could in principle leave a stale error for a later `check()`. Not the
+  field path (the save syncs inside `copy_nonblocking`, which now consumes) - left alone for the minimal change,
+  disclosed; worth a follow-up only if a queued-path exit is ever seen.
+- **O3 - the sibling `maya::program::VramLive`** (`include/maya/program/vram_live.hpp:65`, `beat()` with no
+  stop/atexit) has the same exit-race shape; out of scope for this plan (engines/qfn only), flagged as the
+  prior rounds flagged it.
+- **O4** - the stray untracked root copy of `issue-28-comment-0419.md` (identical to the ref/ copy) left as found.
+- **O5** - the tracked task files (REVIEW-RESULT.md / REPORT-snapshot-copy-p2p.md / FIX-REPORT.md) vs
+  `test_repo_tidy`: the rc-final untracking is the manager's call, as the prior rounds recorded.
+- **O6 - my run conditions**: load ~20/40 at launch, no GPU work of any kind (no CUDA/HIP binary, no engine, no
+  nvidia-smi; `CUDA_VISIBLE_DEVICES=-1` on every test run; the serve suite NVML-stubbed with the round-1 stub,
+  re-verified zero nvml symbols), one module at a time; two read-only exceptions to disclose: none beyond the
+  sanctioned venv python and the never-probed `/opt/rocm` (the demo's --rocm pointed inside the worktree); logs
+  under `scratch/review28-round4/`, no leftovers (the suite's own children exited with it).
 
-- **O1 - the GPU/HIP-owed list** (nothing in any round touched a GPU): (1) the HIP syntax check on a ROCm host -
-  B1's command above - and/or the engines/qfn HIP build (`SAGUARO_ENABLE_HIP=ON`); optionally
-  `tools/test_hip_compat.py` (CPU-only). (2) The GPU repro on mangonel (REPORT's "Repro for the manager": 2 x T4,
-  uneven 28/12 `--layer-split`, the issue's settings, the two-prompt sequence, `SAGUARO_P2P_HANDOFF=1`, and the
-  UPDATE 1 variant with it unset) - the enriched `(dst=... src=... n=...)` line is what names the failing part:
-  `src` in the slot's VMM spool range = part 4 (`idx_pooled`, the suspect); `src` in a host pool piece = parts
-  0-3 (reopens that analysis - send the line back). (3) `conversation_copy_fail_quiet_test` with a device visible
-  (should pass, not skip - the contract path). (4) `conversation_snapshot_test` and `conversation_copy_streams_test`
-  with a device (GPU lane, should pass).
-- **O2 - the disclosed queued-path follow-up** (REPORT's open question 2): `copy_stream_done`, `narrow_sync`,
-  `order_after_queued` still return sync errors without consuming the slot; not the field path (the save syncs
-  inside `copy_nonblocking`, which now consumes); left alone for the minimal change - the prior reviews endorsed
-  this, I concur.
-- **O3 - the sibling `maya::program::VramLive`** (`include/maya/program/vram_live.hpp`, no stop()/atexit) is out
-  of scope for this diff (issue #28 is the qfn engine's); flagged like the UPDATE_EXIT sibling precedent - the
-  manager's call whether the same exit-path class deserves a look there.
-- **O4 - the stray untracked root copy of `issue-28-comment-0419.md`** - left as found by every round (untracked,
-  not part of the diff; the `ref/` copy is the house location).
-- **O5 - the tracked task files** (REPORT/FIX-REPORT/REVIEW-RESULT on this branch) vs
-  `tools/test_repo_tidy.py`'s `test_no_task_files_tracked` - the rc-final untracking is the manager's policy call;
-  this task's instructions direct these files to be committed. The gate already failed on this branch's tracked
-  task files before this round (disclosed by the prior rounds, not new).
-- **O6 - the copy's root cause is deliberately not speculatively fixed** (REPORT's caveat): the skip-and-log is
-  the safe D-054 avoidance; a targeted fix (e.g. a registered bounce for a confirmed part-4/VMM cause) follows
-  the manager's GPU evidence. I concur - a speculative retry could escalate a clean failure to a sticky fault.
+## My runs (all first-hand at this tip 8e3bfd8b7, CPU only)
 
-## Rules checked
+- ctest, one module at a time, `CUDA_VISIBLE_DEVICES=-1` (logs `scratch/review28-round4/ctest-*.log`):
+  `conversation_host_copy_test`, `conversation_split_failure_test`, `conversation_validation_test`,
+  `slot_sizing_test`, `session_save_reclaim_test`, `conversation_cache_publication_test`, `device_error_test`,
+  `vram_live_exit_test` - 8 pass; `conversation_snapshot_test`, `conversation_copy_streams_test`,
+  `conversation_copy_fail_quiet_test` - skip (77) as designed.
+- Serve suite (backgrounded, setsid/nohup, `LD_PRELOAD` = the round-1 NVML stub - 0 nvml symbols - ,
+  `CUDA_VISIBLE_DEVICES=-1`, TMPDIR inside the worktree): **Ran 2070 tests, OK (skipped=24), 0 FAIL/ERROR, 868.6 s**
+  (`scratch/review28-round4/serve-suite.log`).
+- Version gate explicit: `serve.test_update` - Ran 31 tests, OK, the gate
+  `test_version_file_is_the_changelog_s_release` ran and passed (`scratch/review28-round4/test_update.log`).
+- CUDA sm_75 incremental build: `cmake --build scratch/build-qfn -j 32` - rc=0, 0 Building/Linking lines (a
+  complete no-op; the cache matches the plan's flags) (`scratch/review28-round4/build-incremental.log`). Build
+  only - no binary run, no GPU.
+- HIP syntax check demo: fails at the tool's own first gate, `tools/hip_syntax_check.py:97`, rc=1
+  (`scratch/review28-round4/hip_syntax_check_demo.log`) - under B1.
 
-Rules checked: D-054 (conforms: skip-and-log - the failed save is logged and the give proceeds,
-`generate.cpp:25179`; no request-level error introduced; sticky faults still end the request - the consume does
-not clear them. `plans/arch-next/SPEC-saguaro.md` and `tools/review_lint.py` are absent from this worktree -
-ls-checked - so the rule ids come from the plan's own RULE D-054 paragraph.)
+Rules checked: D-054 (conforms: the failed save is skipped and logged, the give proceeds - `generate.cpp:25179` -
+no request-level error is introduced, and a sticky device fault still ends the request at its next sync;
+plans/arch-next/SPEC-saguaro.md and tools/review_lint.py are absent from this worktree - ls-checked - so D-054, as
+named by the plan itself, is the only rule to check against).
 
-## My run (conditions)
-
-CPU only; one test module at a time; no GPU, no engine, no CUDA/HIP test binary, no nvidia-smi (the incremental
-build compiles only; the CUDA-visible devices were hidden with `CUDA_VISIBLE_DEVICES=-1` for every ctest and serve
-run; the NVML stub `scratch/review28/nvml-stub/libnvidia-ml.so.1` verified zero nvml symbols before use). No path
-outside the worktree read, listed or written - `/opt/rocm` was never probed (the unset env vars and the in-worktree
-demo settle B1); the interpreter is the sanctioned `/opt/llm/saguaro/.venv/bin/python`; the serve suite's TMPDIR
-pointed inside the worktree. Relative paths only; no cd, no `git stash`, no `pkill -f`/`pgrep -f`; no sub-agents;
-no questions asked. Logs under `scratch/review28-round3/` (`build-incremental.log`, `ctest-*.log` x11,
-`serve-suite.log`, `test_update.log`, `hip_syntax_check_demo.log`, `code.diff`). REVIEW-RESULT.md the only file
-written and committed (named path, never `git add -A`); no code edited; no Co-Authored-By / Claude-Session /
-Assisted-by lines.
+My run: CPU only, one module at a time, no GPU/engine/CUDA/HIP binary/nvidia-smi, nothing signalled;
+REVIEW-RESULT.md the only file written and committed (named path, never git add -A); no code edited; relative paths
+only; no cd, no git stash, no pkill -f/pgrep -f; no sub-agents; no questions asked; `scratch/review28-round4/` for
+this review's outputs; no Co-Authored-By / Claude-Session / Assisted-by lines.
