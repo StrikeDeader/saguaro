@@ -20278,6 +20278,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (stage_serving) {
                     drive_sync(*stsv[(size_t) k]->drives[0], drive);
                 }
+#if defined(SAGUARO_GPU_METAL)
+                // Metal samples a batch window's rows on the host inside the launch: a slot's penalties count over
+                // its tokens (verify.hpp set_slot_history; CUDA's batch rows take no penalties)
+                for (int t = 0; t < G.lay.S; ++t) {
+                    const BSlot& hsl = bs[(size_t) G.lay.rows[t]];
+                    stage_verifier(k).set_slot_history(G.lay.rows[t], hsl.ids.data(), (int64_t) hsl.ids.size());
+                }
+#endif
                 if (!stage_verifier(k).batch_launch_rows(G.lay.rows, G.lay.S, G.hbase, G.lay.tok, G.lay.pos, G.lay.drafts, err)) {
                     if (!vram_short(err)) {
                         std::printf("ERR %s\n", err.c_str());

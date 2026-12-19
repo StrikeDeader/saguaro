@@ -40,6 +40,7 @@
 #include <map>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace strata::core {
@@ -319,13 +320,25 @@ public:
     /// Serves the layers of the external window in flight that have rung, with no CUDA call: 1 when none is in flight
     /// or every layer is served, 0 while one is still to ring, -1 on a failure (the launching thread reports it).
     int serve_external(PoolMultiFn pool, void* user);
-    /// A slot's sampling (temperature / top_p / top_k / min_p / seed; penalties are not applied in batch windows):
+    /// A slot's sampling (temperature / top_p / top_k / min_p / seed; penalties are not applied in CUDA batch windows -
+    /// Metal applies them from set_slot_history):
     /// its row is drawn again on the last stage with Philox(seed, position), as a solo window draws it.  Greedy by
     /// default.  Set on the first stage, it reaches the last.
     void set_slot_sampling(int slot, const strata::kernels::SamplerParams& sp) {
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
         if (next_) next_->set_slot_sampling(slot, sp);
     }
+#if defined(SAGUARO_GPU_METAL)
+    /// Metal: a slot's history for its next batch window's penalties (`ids`: the tokens its sessions hold - the prompt,
+    /// then every token a window fed - most recent last; the window's own rows follow it).  Read by the host
+    /// sampler during batch_launch_rows only (the pointer must stay valid through that call; it is dropped there).
+    /// On CUDA a batch slot's penalties are not applied (sample_rows), so there is no CUDA side.
+    void set_slot_history(int slot, const int32_t* ids, int64_t n) {
+        if (slot < 0) return;
+        if ((size_t) slot >= slot_hist_.size()) slot_hist_.resize((size_t) slot + 1, {nullptr, 0});
+        slot_hist_[(size_t) slot] = {ids, n};
+    }
+#endif
     const int32_t* batch_out() const { return b_out_; }
     bool last_stage() const { return g_ != nullptr && le_ == g_->n_layers; }
     /// commit() returns without waiting for its graph (a single-GPU session sets it): the next window follows it on
@@ -638,6 +651,12 @@ private:
     bool head_sampling_ = true;          ///< set_head_sampling
 #if defined(SAGUARO_GPU_METAL)
     void* metal_ = nullptr;              ///< the Metal decode window (metal/src/engine/window.cpp): init/run/commit go there
+    std::vector<std::pair<const int32_t*, int64_t>> slot_hist_;   ///< set_slot_history (batch_launch_rows' penalties)
+    /// The Metal window picks greedily on the GPU; a sampled, penalised or biased request's rows are picked again
+    /// here on the host from the window's head logits (include/strata/kernels/host_sampler.hpp: sample_tokens'
+    /// semantics) - solo: run(), batch: batch_launch_rows()
+    bool metal_sample(int T, int64_t pos0, int32_t* out, std::string& err);
+    bool metal_sample_rows(int S, const int* rows, const int32_t* tokens, const int64_t* pos, std::string& err);
 #endif
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
