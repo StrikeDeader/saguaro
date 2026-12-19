@@ -2085,6 +2085,11 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(sampler_greedy_temp_test tests/core/sampler_greedy_temp_test.cpp)
   target_include_directories(sampler_greedy_temp_test PRIVATE include)
   add_test(NAME sampler_greedy_temp_test COMMAND sampler_greedy_temp_test)
+  # the shared host sampler (host_sampler.hpp, the Metal engine's): its fast RowSampler against the kernels' mirror -
+  # penalties, logit_bias, NaN, +-inf, ties, top_k/top_p/min_p, greedy and Gumbel (header-only, CPU)
+  add_executable(host_sampler_test tests/core/host_sampler_test.cpp)
+  target_include_directories(host_sampler_test PRIVATE include)
+  add_test(NAME host_sampler_test COMMAND host_sampler_test)
   # the serve watchdog's decision (progress.hpp's WatchdogState: the quiet limit, the file tier's allowance #1407,
   # a blocking step's allowance; header-only, CPU)
   add_executable(watchdog_test tests/core/watchdog_test.cpp)
