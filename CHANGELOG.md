@@ -24,6 +24,11 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Mac: sampling settings now take effect.** On Macs, sampling settings (temperature, top-p/top-k/min-p, seeds,
   repetition/presence/frequency penalties) now take effect; before, Metal answered greedy only. A Metal request now
   runs the shared host sampler (`host_sampler.hpp`), which mirrors the CUDA kernels' sampled path, instead of greedy.
+- **NVIDIA and AMD: repetition, presence and frequency penalties now apply to every request** (batch slots ignored
+  them before), and the loop guard's escalation takes effect. Production serves every request in a batch slot, where
+  the sampler zeroed the request's penalty window; each slot now counts its own tokens plus the window's rows - the
+  same window the solo path counts, capped at 4096 - so a penalised request changes its answer there, as it already
+  did on Mac. A greedy request without penalties is unchanged.
 
 ### Saguaro 1.3.11 (2026-12-18)
 
