@@ -130,6 +130,50 @@ class SavingsOffTheRequestPath(unittest.TestCase):
             led.close()
 
 
+    def test_a_flush_that_times_out_does_not_end_the_coalescing(self):
+        """flush(timeout) behind a stalled write returns False - and later counts still wait for the window (the
+        forced write was the flush's only, not every write after it)."""
+        disk = SlowDisk(0.4)
+        led = self.ledger()
+        SV.Ledger.SAVE_EVERY_S = 30.0
+        try:
+            with mock.patch.object(SV.os, "replace", disk.replace):
+                led.add(1000, 0, 0)
+                time.sleep(0.05)                          # (the first write is inside its sleep)
+                led.add(1000, 0, 0)
+                self.assertFalse(led.flush(timeout=0.1))  # (still behind the slow write)
+                time.sleep(1.0)                           # (the first write ends; the forced follow-up may land)
+                writes = disk.writes
+                for _ in range(5):
+                    led.add(1000, 0, 0)
+                time.sleep(0.6)
+                self.assertEqual(disk.writes, writes, "a timed-out flush left every later count forced")
+                led.close()
+            doc = json.loads(self.path.read_text())
+            self.assertEqual(doc["models"]["maya-maya-m.json"]["bands"]["base"]["requests"], 7)
+        finally:
+            SV.Ledger.SAVE_EVERY_S = 5.0
+
+    def test_a_restart_lands_the_queued_counts(self):
+        """The page's model switch / port change / update end the process with os._exit (no atexit):
+        close_for_restart closes the ledger first, so the next start reads every count."""
+        led = self.ledger()
+        SV.Ledger.SAVE_EVERY_S = 30.0
+        try:
+            led.add(1000, 0, 0)
+            time.sleep(0.1)                               # (the first write landed: the next waits for the window)
+            led.add(2000, 0, 0)
+            tok = ByteTokenizer()
+            svc = Service(MockEngine(tok, "x", max_context=4096), tok,
+                          ChatTemplate(ROOT / "serve/chat_template.jinja"), model_name="glm-5.3-flash")
+            svc.savings = led
+            svc.close_for_restart()
+            doc = json.loads(self.path.read_text())
+            self.assertEqual(doc["models"]["maya-maya-m.json"]["bands"]["base"]["requests"], 2)
+        finally:
+            SV.Ledger.SAVE_EVERY_S = 5.0
+
+
 class SlowHandle:
     """A fake slow log file: every write sleeps `delay` seconds first (the SSD's writeback behind the server's own
     log line), then records the text.  Counts the writes that went through."""
@@ -225,6 +269,41 @@ class LogOffTheRequestPath(unittest.TestCase):
             print(ln, end="", file=tee, flush=True)   # (the flush here returns before the writer is there)
         self.assertTrue(tee.drain(10))
         self.assertEqual("".join(stream.visible), "".join(lines))   # (every line made it past the buffer, in order)
+
+    def test_a_line_after_the_drain_is_still_written(self):
+        """The stop drains, then says more (a later stop line, the second Ctrl+C's, atexit's drain): the writer
+        stays up, nothing said after a drain is lost."""
+        handle = SlowHandle(0.0)
+        tee = ServerLogTee(io.StringIO(), handle)
+        tee.write("a\n")
+        self.assertTrue(tee.drain(5))
+        tee.write("b\n")
+        self.assertTrue(tee.drain(5))
+        self.assertEqual(handle.parts, ["a\n", "b\n"])
+
+    def test_a_full_queue_drops_and_says_so_never_blocks(self):
+        """A disk stuck outright with the server still talking: the queue stops at its ceiling - write() keeps
+        returning at once, the memory stays bounded - and once the disk is back the next line says how many
+        writes were dropped; the lines before the ceiling are all there, in order."""
+        block = threading.Event()
+        handle = SlowHandle(0.0, block=block)
+        tee = ServerLogTee(io.StringIO(), handle)
+        with mock.patch.object(ServerLogTee, "MAX_QUEUED_BYTES", 100):
+            t0 = time.monotonic()
+            for i in range(50):
+                tee.write(f"line {i:03d}\n")             # (9 bytes each: 11 fit, plus the one the writer holds)
+            self.assertLess(time.monotonic() - t0, 0.5, "a full log queue blocked the writer")
+            self.assertLessEqual(tee._queued, 100)
+            block.set()
+            self.assertTrue(tee.drain(5))
+            tee.write("after\n")
+            self.assertTrue(tee.drain(5))
+        kept = [p for p in handle.parts if p.startswith("line")]
+        self.assertEqual(kept, [f"line {i:03d}\n" for i in range(len(kept))])
+        notes = [p for p in handle.parts if "dropped" in p]
+        self.assertEqual(len(notes), 1)
+        self.assertIn(f"{50 - len(kept)} write(s)", notes[0])
+        self.assertEqual(handle.parts[-1], "after\n")
 
 
 if __name__ == "__main__":

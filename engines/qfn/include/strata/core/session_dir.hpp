@@ -160,9 +160,9 @@ public:
         uint64_t write_budget_bytes = 0;
         // PLAN-disk-stall-writes (issue #16) item 3: the save writes are paced so the page cache's unwritten
         // (dirty) pile cannot grow past what the disk takes (SAGUARO_DIRTY_CAP_MB; 0: off).  After each save
-        // write the folder's writer starts writeback (sync_file_range, without waiting); past this many bytes
-        // unwritten it blocks on a full sync of the file it just wrote before its next job - the writer thread
-        // waits, a request's path never does, and no save is dropped.  The stop's flush is not paced.
+        // write the folder's writer starts writeback (sync_file_range, without waiting); every this many bytes
+        // written it waits until the files written since the last wait are on the disk before its next job - the
+        // writer thread waits, a request's path never does, and no save is dropped.  The stop's flush is not paced.
         uint64_t dirty_cap_bytes = 512ull << 20;
         // the pacer's seams (write_pacer_test): its clock, in seconds, and its sync (path, bytes, blocking)
         std::function<double()> pace_now;

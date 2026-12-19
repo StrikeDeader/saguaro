@@ -170,7 +170,7 @@ SessionDir::SessionDir(Options o) : o_(std::move(o)), preload_limits_(o_.limits)
         const long long mb = std::atoll(v);
         o_.dirty_cap_bytes = mb > 0 ? (uint64_t) mb * (1ull << 20) : 0;
     }
-    pacer_.configure(WritePacer::Options{o_.dirty_cap_bytes, 1.0, o_.pace_now, o_.pace_sync});
+    pacer_.configure(WritePacer::Options{o_.dirty_cap_bytes, 0.0, o_.pace_now, o_.pace_sync});
 }
 
 SessionDir::~SessionDir() {

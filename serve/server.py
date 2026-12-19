@@ -4571,6 +4571,12 @@ class Service:
                     part.close()
             except Exception as e:  # noqa: BLE001 - ending anyway
                 print(f"[saguaro] stopping {type(part).__name__}: {e}", flush=True)
+        if self.savings is not None:   # (PLAN-disk-stall-writes: the queued counts land before os._exit skips atexit)
+            try:
+                self.savings.close()
+            except Exception as e:  # noqa: BLE001 - ending anyway
+                print(f"[saguaro] stopping: the token count did not land ({type(e).__name__}: {e})", flush=True)
+        flush_server_log()             # (the callers end with os._exit: the queued log lines first)
 
     def ensure_engine(self):
         """The engine running (the caller holds the FIFO): started again after an idle unload, or after it died in an
@@ -5011,6 +5017,7 @@ class Service:
             self.close_for_restart()
             from serve import telemetry
             telemetry.end_readers()
+            flush_server_log()                           # (os._exit skips atexit: the queued log lines first)
             os._exit(RESTART_EXIT)
 
     def _save_port(self, n: int):
@@ -5371,6 +5378,7 @@ class Service:
                                    "Saguaro is starting again with new engine settings")
             from serve import telemetry
             telemetry.end_readers()
+            flush_server_log()                           # (os._exit skips atexit: the queued log lines first)
             os._exit(RESTART_EXIT)
 
     def storage(self) -> dict | None:
@@ -11699,6 +11707,7 @@ def _restart_after_answer(delay: float = 0.5) -> None:
     end_spawned()
     from serve import telemetry
     telemetry.end_readers()
+    flush_server_log()                                   # (os._exit skips atexit: the queued log lines first)
     os._exit(RESTART_EXIT)
 
 
@@ -12219,50 +12228,71 @@ class ServerLogTee:
     event loop or any other chat.  The line order is the queue's (one writer, in order); the stop flushes
     (flush_server_log / atexit)."""
 
+    MAX_QUEUED_BYTES = 16 << 20   # (the queue's ceiling: past it a write is counted, not kept, and the next
+                                  #  line written says how many were dropped - a full queue never blocks)
+
     def __init__(self, stream, handle):
         self.stream, self.handle = stream, handle
-        self.q = queue.Queue()
-        self._stop = object()
+        self.q = queue.SimpleQueue()
+        self._lock = threading.Lock()  # (the queued bytes and the dropped count; never held across a write)
+        self._queued = 0
+        self._dropped = 0
         self.thread = threading.Thread(target=self._loop, name="saguaro-log-writer", daemon=True)
         self.thread.start()
 
+    def _out(self, text):
+        try:
+            self.handle.write(text)
+        except (OSError, ValueError):        # the log went away: the terminal still gets the line
+            pass
+        try:
+            self.stream.write(text)
+            self.stream.flush()              # (the stream is block-buffered on a pipe: without this the line
+        except (OSError, ValueError):        #  sits in the buffer until it fills - print(flush=True) has
+            pass                             #  already returned by the time the writer gets here)
+
     def _loop(self):
         while True:
-            text = self.q.get()
-            if text is self._stop:
+            item = self.q.get()
+            if isinstance(item, threading.Event):   # (a drain's marker: every line queued before it is written)
                 try:
-                    self.handle.flush()          # (the stop: whatever the handle buffered is on the file)
+                    self.handle.flush()
                 except (OSError, ValueError):
                     pass
-                return
-            try:
-                self.handle.write(text)
-            except (OSError, ValueError):        # the log went away: the terminal still gets the line
-                pass
-            try:
-                self.stream.write(text)
-                self.stream.flush()              # (the stream is block-buffered on a pipe: without this the line
-            except (OSError, ValueError):        #  sits in the buffer until it fills - print(flush=True) has
-                pass                             #  already returned by the time the writer gets here)
+                item.set()
+                continue
+            with self._lock:
+                self._queued -= len(item)
+                dropped, self._dropped = self._dropped, 0
+            if dropped:
+                self._out(f"[saguaro] log: {dropped} write(s) of this server's text were dropped: the disk was "
+                          f"behind by more than {self.MAX_QUEUED_BYTES >> 20} MiB\n")
+            self._out(item)
 
     def write(self, text):
-        self.q.put(text)                         # (the writer's to pace: a stalled disk never waits on this)
+        if not text:
+            return 0
+        with self._lock:                     # (a stalled disk never waits on this: the queue is the writer's to
+            if self._queued + len(text) > self.MAX_QUEUED_BYTES:   # pace, and a full one drops, never blocks)
+                self._dropped += 1
+                return len(text)
+            self._queued += len(text)
+            self.q.put(text)                 # (inside the lock: the queue's order is the order the bytes were counted)
         return len(text)
 
     def flush(self):
-        # (the queue is the writer thread's to drain - waiting here would put the request path back on the disk;
-        #  the stop's flush is flush_server_log())
-        try:
-            self.stream.flush()
-        except (OSError, ValueError):
-            pass
+        # (nothing here: the writer flushes after every line, and flushing the stream from the caller's thread
+        #  would put the request path back on the disk - stdout redirected to a file on the stalled SSD; the stop's
+        #  flush is flush_server_log())
+        pass
 
     def drain(self, timeout: float = 5.0) -> bool:
         """The stop: every line queued so far is written (file and terminal) when this returns.  False when the
-        writer was still behind a stalled disk when the time was up - it goes on behind the exit."""
-        self.q.put(self._stop)
-        self.thread.join(timeout)
-        return not self.thread.is_alive()
+        writer was still behind a stalled disk when the time was up - it goes on behind.  The writer stays up: a
+        line said after the drain (a later stop line, atexit's) is still written."""
+        done = threading.Event()
+        self.q.put(done)
+        return done.wait(timeout)
 
     def __getattr__(self, name):
         return getattr(self.stream, name)

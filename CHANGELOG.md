@@ -21,6 +21,16 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.3.12 (unreleased)
 
+- **A slow disk no longer stalls every chat while conversations are saved (issue #16).** On a SATA SSD the turn
+  saves filled the memory cache faster than the disk wrote it, and then the server's own small writes - its log line,
+  the token count written before each answer's end - waited behind it: 8 chats at once had gaps of up to ~30 s in
+  which none got a token. The log lines and the token count are now written by background threads, so no answer
+  waits on the disk (the count is written at most every 5 s and at the stop; the log keeps its order and is
+  flushed at the stop and before a restart). The Qwen engines' save writer now also starts the disk writing each
+  save at once and, every 512 MiB, waits for the disk itself (`SAGUARO_DIRTY_CAP_MB`, `0` off), so unwritten data
+  cannot pile up; on an NVMe the waits return at once. The before/after on a slow disk is still to be measured on
+  a card.
+
 - **Mac: sampling settings now take effect.** On Macs, sampling settings (temperature, top-p/top-k/min-p, seeds,
   repetition/presence/frequency penalties) now take effect; before, Metal answered greedy only. A Metal request now
   runs the shared host sampler (`host_sampler.hpp`), which mirrors the CUDA kernels' sampled path, instead of greedy.

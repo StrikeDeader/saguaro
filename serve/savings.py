@@ -845,13 +845,15 @@ class Ledger:
             self._force = True
             self._cv.notify_all()
             end = time.time() + timeout
-            while self._pending or self._writing:
-                left = end - time.time()
-                if left <= 0:
-                    return False
-                self._cv.wait(left)
-            self._force = False
-            return True
+            try:
+                while self._pending or self._writing:
+                    left = end - time.time()
+                    if left <= 0:
+                        return False
+                    self._cv.wait(left)
+                return True
+            finally:
+                self._force = False   # (a timed-out flush too: later counts go back to the coalescing window)
 
     def close(self):
         """The stop: write whatever is queued (coalesced), then end the writer.  Idempotent; the server's shutdown

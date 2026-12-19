@@ -2,7 +2,7 @@
 // unwritten (dirty) pile cannot grow past what the disk takes - a slow disk's stalled writeback then blocks the
 // small synchronous writes the server makes to the same filesystem (its log mid-answer, the savings count before
 // a `done` event).  The folder's writer thread (never a request's) acts after each save write: a kick starts
-// writeback without waiting, and past the dirty cap the writer blocks on a full sync of the file it just wrote.
+// writeback without waiting, and past the dirty cap the writer blocks until the files written since the last wait are on the disk.
 // CPU only, no engine: the pacer's decisions on a FAKE CLOCK, and the wiring through SessionDir with a fake
 // clock and a fake sync (the real sync_file_range/fsync never runs here).  Fails on: a decision the rules do
 // not say, a save the pacing dropped or left unlanded, or a blocking sync where a kick was due.
@@ -127,29 +127,29 @@ void test_decisions() {
     {   // (off: cap 0 - nothing ever happens, nothing is counted)
         Recorder r;
         WritePacer p(WritePacer::Options{0, 1.0, r.clock(), r.fn()});
-        for (int i = 0; i < 5; ++i) check(p.decide(1ull << 30) == PaceAction::none, "cap 0: never any action");
+        for (int i = 0; i < 5; ++i) check(p.decide("/x/f", 1ull << 30) == PaceAction::none, "cap 0: never any action");
         check(p.dirty() == 0, "cap 0: nothing counted");
     }
     {   // (the shape of a run: kicks between waits, the pile resetting at every wait)
         Recorder r;
         WritePacer p(WritePacer::Options{1000, 1.0, r.clock(), r.fn()});
-        check(p.decide(100) == PaceAction::kick, "under the cap, the first write kicks (writeback starts now)");
+        check(p.decide("/x/f", 100) == PaceAction::kick, "under the cap, the first write kicks (writeback starts now)");
         check(p.dirty() == 100, "a kick leaves the pile standing (it starts writeback; the disk finishes)");
-        check(p.decide(100) == PaceAction::none, "the next write is too soon for another kick");
+        check(p.decide("/x/f", 100) == PaceAction::none, "the next write is too soon for another kick");
         r.now = 1.0;
-        check(p.decide(100) == PaceAction::kick, "a second later, the kick is due again");
-        check(p.decide(800) == PaceAction::wait, "the pile reaches the cap: the writer waits it out");
+        check(p.decide("/x/f", 100) == PaceAction::kick, "a second later, the kick is due again");
+        check(p.decide("/x/f", 800) == PaceAction::wait, "the pile reaches the cap: the writer waits it out");
         check(p.dirty() == 0, "the wait's sync covers everything written so far: the pile resets");
-        check(p.decide(50) == PaceAction::none, "after the wait, a kick is not due yet");
+        check(p.decide("/x/f", 50) == PaceAction::none, "after the wait, a kick is not due yet");
         r.now = 2.0;
-        check(p.decide(949) == PaceAction::kick, "a second after the wait, the kick is due (the pile under the cap)");
+        check(p.decide("/x/f", 949) == PaceAction::kick, "a second after the wait, the kick is due (the pile under the cap)");
         check(p.dirty() == 999, "the kick leaves the pile standing");
-        check(p.decide(51) == PaceAction::wait, "the cap reached: wait");
+        check(p.decide("/x/f", 51) == PaceAction::wait, "the cap reached: wait");
     }
     {   // (a small cap and a steady write: every save waits - the ceiling holds, nothing is dropped)
         Recorder r;
         WritePacer p(WritePacer::Options{100, 1.0, r.clock(), r.fn()});
-        for (int i = 0; i < 10; ++i) check(p.decide(100) == PaceAction::wait, "every save over the cap waits");
+        for (int i = 0; i < 10; ++i) check(p.decide("/x/f", 100) == PaceAction::wait, "every save over the cap waits");
         check(p.dirty() == 0, "the pile never stands past the cap");
     }
     {   // (after_write performs: the sync the action says, on the file that was written)
@@ -158,9 +158,21 @@ void test_decisions() {
         check(p.after_write("/x/a", 100) == PaceAction::kick, "after_write: the first kicks");
         r.now = 5.0;
         check(p.after_write("/x/b", 2000) == PaceAction::wait, "after_write: over the cap waits");
-        check(r.calls.size() == 2, "one sync per action");
+        check(r.calls.size() == 3, "a kick, then the wait's sync of both files written since the last wait");
         check(!r.calls[0].blocking && r.calls[0].path == "/x/a" && r.calls[0].bytes == 100, "the kick: a non-blocking sync of the file");
-        check(r.calls[1].blocking && r.calls[1].path == "/x/b" && r.calls[1].bytes == 2000, "the wait: a blocking sync of the file");
+        check(r.calls[1].blocking && r.calls[1].path == "/x/a", "the wait: the earlier file's pile is synced too");
+        check(r.calls[2].blocking && r.calls[2].path == "/x/b" && r.calls[2].bytes == 2000, "the wait: a blocking sync of the file");
+        check(p.files_since_wait() == 0, "the wait leaves no file pending");
+    }
+    {   // (the default pace: a kick after every write, one entry per file however often it is extended)
+        Recorder r;
+        WritePacer p(WritePacer::Options{1000, 0.0, r.clock(), r.fn()});
+        for (int i = 0; i < 4; ++i) check(p.after_write(i % 2 ? "/x/a" : "/x/b", 100) == PaceAction::kick, "min_kick 0: every write kicks");
+        check(p.files_since_wait() == 2, "two files since the last wait");
+        check(p.after_write("/x/a", 600) == PaceAction::wait, "the cap reached: wait");
+        size_t blocking = 0;
+        for (const Recorder::Call& c : r.calls) blocking += c.blocking ? 1 : 0;
+        check(r.calls.size() == 6 && blocking == 2, "four kicks, then one blocking sync per file");
     }
 }
 
@@ -247,7 +259,7 @@ void test_folder_wiring(const fs::path& dir) {
         }
         check(!r.calls.empty(), "kick: writeback is started");
         for (const Recorder::Call& c : r.calls) check(!c.blocking, "kick: never a blocking sync under the cap");
-        check(r.calls.size() < 3, "kick: the kicks are paced (not one per save at the same clock)");
+        check(r.calls.size() == 3, "kick: the folder's writer kicks writeback after every save");
     }
     (void) tag;
 }
@@ -260,7 +272,11 @@ int main() {
 #else
     setenv("SAGUARO_CKPT_SPREAD", "0", 1);
 #endif
+#ifdef _WIN32
+    _putenv_s("SAGUARO_DIRTY_CAP_MB", "");
+#else
     unsetenv("SAGUARO_DIRTY_CAP_MB");   // (the options name the cap; no ambient value may override it)
+#endif
     test_decisions();
     const fs::path dir = fs::temp_directory_path() / ("saguaro-write-pacer-" + std::to_string(
         std::chrono::steady_clock::now().time_since_epoch().count()));
