@@ -2024,6 +2024,13 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   target_link_libraries(vram_live_exit_test PRIVATE Threads::Threads)
   add_test(NAME vram_live_exit_test COMMAND vram_live_exit_test)
   set_tests_properties(vram_live_exit_test PROPERTIES TIMEOUT 60)
+  # #28: every stage-0 snapshot call site in park_body/unpark runs under an OnDevice for its stage (source
+  # test, CPU: reads generate.cpp; the device is not mockable - the snapshot copies call the CUDA runtime)
+  add_executable(park_stage0_device_test src/program/park_stage0_device_test.cpp)
+  target_include_directories(park_stage0_device_test PRIVATE include)
+  target_compile_definitions(park_stage0_device_test PRIVATE
+    SAGUARO_GENERATE_CPP="${CMAKE_CURRENT_SOURCE_DIR}/src/program/generate.cpp")
+  add_test(NAME park_stage0_device_test COMMAND park_stage0_device_test)
   # which window-size graph is freed when the next one does not fit (#3702; header-only, CPU)
   add_executable(window_evict_test src/core/window_evict_test.cpp)
   target_include_directories(window_evict_test PRIVATE include)
