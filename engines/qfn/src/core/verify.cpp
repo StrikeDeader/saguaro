@@ -103,7 +103,10 @@ bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& 
 bool window_run_rows(void* w, const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out,
                      std::string& err);
 bool window_commit_rows(void* w, const int* keep, std::string& err);
+const float* window_logits_row(void* w, int t);
 }  // namespace strata::metal_engine
+#include "strata/gpu/runtime.hpp"            // host_view: the penalty rows' CPU address (unified memory)
+#include "strata/kernels/host_sampler.hpp"   // the sampled / penalised / biased picks (Verifier::metal_sample)
 #endif
 
 namespace strata::core {
@@ -3695,6 +3698,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     (void) pool;
     (void) user;
     if (!strata::metal_engine::window_run(metal_, T, tokens, pos0, head_sampling_, out, err)) return false;
+    // the request's sampling, penalties and bias (the window's own pick is the plain argmax); the drafts are judged
+    // by exact match against these picks, as on CUDA without SAGUARO_SPEC_PROB (whose q rows are not read here)
+    spec_q_ = nullptr;
+    spec_nq_ = 0;
+    if (head_sampling_ && !metal_sample(T, pos0, out, err)) return false;
     // PLAN-metal-slot-watchdog: issue #29's beat where the window ends, as run()'s CUDA tail gives it (verify.cpp's
     // progress_at("decode") + progress_beat below).  A Metal window is the whole model's - there is no layer split's
     // earlier stage that hands off above without one - so every finished window beats here, not per token.
@@ -4963,6 +4971,77 @@ bool Verifier::sample_rows(int S, std::string& err) {
     return true;
 }
 
+#if defined(SAGUARO_GPU_METAL)
+namespace {
+// one per thread: the verifiers of one engine sample on the thread that runs their windows
+strata::kernels::host_sampler::RowSampler& metal_row_sampler() {
+    static thread_local strata::kernels::host_sampler::RowSampler rs;
+    return rs;
+}
+}  // namespace
+
+// run()'s host-side sampling on Metal - the CUDA tail's sample_tokens over the window's T rows, from the same inputs:
+// row t's logits (the window's head, in place), its penalty row (set_history's buffer, row t at stride hist_len_), the
+// request's logit_bias, Philox(seed, pos0 + t).  A greedy request without penalties or bias keeps the window's pick
+// untouched (nothing read, nothing run).
+bool Verifier::metal_sample(int T, int64_t pos0, int32_t* out, std::string& err) {
+    const bool sampled = !strata::kernels::sampler_greedy_request(sampling_);   // #9485: NaN/tiny temperature is greedy
+    if (!(sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) return true;
+    const int32_t* hist = nullptr;
+    if (hist_d_ != nullptr && (hist = (const int32_t*) strata::gpu::host_view(hist_d_)) == nullptr) {
+        err = "verify: the penalty history is not a device allocation";
+        return false;
+    }
+    const float* bias = sampling_.logit_bias != nullptr && !logit_bias_host_.empty() ? logit_bias_host_.data() : nullptr;
+    strata::kernels::SamplerParams sp = sampling_;
+    sp.counter = (uint64_t) pos0;
+    auto& rs = metal_row_sampler();
+    for (int t = 0; t < T; ++t) {
+        const float* row = strata::metal_engine::window_logits_row(metal_, t);
+        if (row == nullptr) { err = "verify: the Metal window has no head logits for row " + std::to_string(t); return false; }
+        out[t] = rs.pick(row, (int) n_vocab_, hist ? hist + (size_t) t * (size_t) hist_len_ : nullptr, hist_len_, bias, sp, t);
+    }
+    return true;
+}
+
+// sample_rows on Metal, run inside batch_launch_rows (the window has run): a sampled slot's row draws Philox(seed,
+// its position), as on CUDA.  Unlike CUDA's sample_rows (penalty_last_n = 0), a slot's penalties apply here when the
+// engine handed over its history (set_slot_history): row t's window is the slot's tokens, then its rows of this
+// window up to t (penalty_rows' rule), so the loop guard's short repetition penalty takes effect on a batch slot.
+// A greedy slot without penalties keeps the window's pick.
+bool Verifier::metal_sample_rows(int S, const int* rows, const int32_t* tokens, const int64_t* pos, std::string& err) {
+    constexpr int kPenaltyWindowCap = 4096;   // (generate.cpp's: the most a solo window counts)
+    auto& rs = metal_row_sampler();
+    std::vector<int32_t> hrow;
+    int first = 0;
+    for (int t = 0; t < S; ++t) {
+        const int b = rows[t];
+        if (t == 0 || rows[t - 1] != b) first = t;
+        if (b < 0 || (size_t) b >= slot_sp_.size()) continue;
+        strata::kernels::SamplerParams sp = slot_sp_[(size_t) b];
+        sp.logit_bias = nullptr;   // (a batch slot takes no logit_bias: the engine refuses it there)
+        const auto hs = (size_t) b < slot_hist_.size() ? slot_hist_[(size_t) b] : std::pair<const int32_t*, int64_t>{nullptr, 0};
+        const int h = std::min(sp.penalty_last_n, kPenaltyWindowCap);
+        const bool pen = h > 0 && hs.first != nullptr;
+        if (!pen) sp.penalty_last_n = 0;
+        if (strata::kernels::sampler_greedy_request(sp) && !pen) continue;   // the window's argmax is the pick
+        const float* row = strata::metal_engine::window_logits_row(metal_, t);
+        if (row == nullptr) { err = "verify batch: the Metal window has no head logits for row " + std::to_string(t); return false; }
+        if (pen) {
+            hrow.resize((size_t) h);
+            const int n_win = t - first + 1;   // the slot's rows of this window up to t: the fed-back token, its drafts
+            std::vector<int32_t> all((size_t) n_win * (size_t) h);
+            strata::kernels::penalty_rows(hs.first, hs.second, tokens + first, n_win, h, all.data());
+            std::copy(all.end() - h, all.end(), hrow.begin());
+        }
+        sp.counter = (uint64_t) pos[t];
+        b_out_[t] = rs.pick(row, (int) n_vocab_, pen ? hrow.data() : nullptr, pen ? h : 0, nullptr, sp, 0);
+    }
+    for (auto& x : slot_hist_) x = {nullptr, 0};   // (valid through this call only)
+    return true;
+}
+#endif
+
 bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
                                  bool defer, std::string& err) {
 #if defined(SAGUARO_GPU_METAL)
@@ -4979,6 +5058,7 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     }
     (void) hbase;
     if (!strata::metal_engine::window_run_rows(metal_, rows, S, tokens, pos, b_out_, err)) return false;
+    if (!metal_sample_rows(S, rows, tokens, pos, err)) return false;   // (before the commit: the rows' picks are final)
     if (!defer && !strata::metal_engine::window_commit_rows(metal_, nullptr, err)) return false;
     b_ar_.store(ar_on(), std::memory_order_relaxed);   // #9342: the verdict this window ran with (batch_serve's reads keep the shape)
     b_running_ = true;
