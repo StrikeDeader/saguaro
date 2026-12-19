@@ -49,8 +49,11 @@ files must be passed explicitly):
         engines/qfn/src/core/conversation_snapshot.cpp
 
 and/or the engines/qfn HIP build itself as the check: `cmake -S engines/qfn -B <dir> -DSAGUARO_ENABLE_HIP=ON`
-(the option at `engines/qfn/CMakeLists.txt:102`; `find_package(hip REQUIRED)` at :334;
-`cmake/hip_backend.cmake:101` `find_package(hip CONFIG REQUIRED)` - line numbers re-verified by the review) on a
+(the option at `engines/qfn/CMakeLists.txt:102`, the backend's include at :161, `find_package(hip REQUIRED)` at
+:334; `engines/qfn/cmake/hip_backend.cmake:58` `find_package(hip CONFIG REQUIRED)` - round-3 nit N1 corrected the
+earlier `cmake/hip_backend.cmake:101` citation: the top-level file's :101 is a find_package but not the file the
+engines/qfn build includes, and in engines/qfn/cmake/hip_backend.cmake :101 is the compat-header gate's FATAL_ERROR
+continuation at :99-102) on a
 host with ROCm's hip/hipblas. Also available there or on any CPU host: `tools/test_hip_compat.py` - the
 name-mapping scanner, "No ROCm or GPU needed" (`tools/test_hip_compat.py:3`) - not run by the coder rounds: it is
 not the plan's named check and outside the run-instruction bounds (the review applied the same bounds).
