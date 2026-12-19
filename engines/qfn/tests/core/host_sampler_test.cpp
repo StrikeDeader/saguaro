@@ -205,7 +205,7 @@ int main(int argc, char** argv) {
         p.penalty_last_n = 4; p.penalty_repeat = 1.5f;
         expect(rs.pick(l.data(), nv, hist.data(), 4, nullptr, p, 0) == 7, "greedy + repeat penalty keeps the repeated id");
         p.penalty_last_n = 0;
-        expect(rs.pick(l.data(), nv, hist.data(), 4, nullptr, p, 0) == 42, "penalty_last_n 0 still penalises");
+        expect(rs.pick(l.data(), nv, hist.data(), 4, nullptr, p, 0) == 42, "penalty_last_n 0 drops the penalty");
         std::vector<float> bias((size_t) nv, 0.0f);
         bias[42] = -inf;
         expect(rs.pick(l.data(), nv, nullptr, 0, bias.data(), p, 0) == 7, "logit_bias -inf does not ban");
