@@ -13484,10 +13484,24 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::vector<strata::core::SessionKvSource> sources;
                 std::vector<std::vector<strata::core::SessionKvSource>> stage_sources;
                 // the draft K/V where a parked image keeps it: the last stage's (or the only one's)
-                if (!strata::core::conversation_snapshot_sources(meta, sources, view, park_ss(f, 0), g,
-                        use_mtp && n_st == 0 ? park_draft(f) : nullptr, e)) {
-                    std::fprintf(stderr, "saguaro serve: session dir: spill skipped (%s)\n", e.c_str());
-                    return;
+                // #28: stage 0's sources are captured on the card its session lives on (stage0_dev), not
+                // under the caller's OnDevice - a spill runs from park_body, which the give path calls
+                // under the card that ran short (the crash's mix-up: card 0's K/V read with CUDA1 current)
+                const int dev0 = stage0_dev(f);
+                {
+                    const strata::core::OnDevice on0(dev0);
+                    if (!strata::core::conversation_snapshot_sources(meta, sources, view, park_ss(f, 0), g,
+                            use_mtp && n_st == 0 ? park_draft(f) : nullptr, e)) {
+                        std::fprintf(stderr, "saguaro serve: session dir: spill skipped (%s)\n", e.c_str());
+                        return;
+                    }
+                }
+                for (auto& src : sources) {   // read on stage 0's GPU (write_now pulls the blocks on this thread)
+                    auto inner = std::move(src.read);
+                    src.read = [inner, dev0](size_t part_, size_t at, void* dst, size_t n) {
+                        const strata::core::OnDevice on_(dev0);
+                        return inner(part_, at, dst, n);
+                    };
                 }
                 for (size_t k = 0; k < n_st; ++k) {
                     const int dev = stages[k]->dev;
@@ -13737,10 +13751,24 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::vector<std::vector<strata::core::SessionKvSource>> stage_sources;
                 // the draft K/V where a parked image keeps it: the first stage's with mtp_first, else the last
                 // stage's (or the only one's) - park_body's draft0
-                if (!strata::core::conversation_snapshot_sources(meta, sources, view, park_ss(f, 0), g,
-                        use_mtp && (n_st == 0 || mtp_first) ? park_draft(f) : nullptr, e)) {
-                    std::fprintf(stderr, "saguaro serve: session dir: turn save skipped (%s)\n", e.c_str());
-                    return false;
+                // #28: stage 0's sources are captured on the card its session lives on (stage0_dev), not
+                // under the caller's OnDevice - a slot's turn save runs from persist_slot, which the give
+                // path calls under the card that ran short (the crash's mix-up)
+                const int dev0 = stage0_dev(f);
+                {
+                    const strata::core::OnDevice on0(dev0);
+                    if (!strata::core::conversation_snapshot_sources(meta, sources, view, park_ss(f, 0), g,
+                            use_mtp && (n_st == 0 || mtp_first) ? park_draft(f) : nullptr, e)) {
+                        std::fprintf(stderr, "saguaro serve: session dir: turn save skipped (%s)\n", e.c_str());
+                        return false;
+                    }
+                }
+                for (auto& src : sources) {   // read on stage 0's GPU (the capture and the folder's writer pull the blocks)
+                    auto inner = std::move(src.read);
+                    src.read = [inner, dev0](size_t part_, size_t at, void* dst, size_t n) {
+                        const strata::core::OnDevice on_(dev0);
+                        return inner(part_, at, dst, n);
+                    };
                 }
                 for (size_t k = 0; k < n_st; ++k) {
                     const int dev = stages[k]->dev;
@@ -14257,7 +14285,11 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (c == nullptr || c->stage_parts.size() != stages.size()) return;
             if ((size_t) conversations.best(c->ids, c->imgs, cvec_cached, false, loop_key_cached).tokens >= c->ids.size()) return;
             turn_main.adopt_clear();   // (PLAN-p124a2: this mount rewrites the session: a capture before it is not its bytes)
-            if (!checkpoint_restore(*c, ss, g)) return;
+            {   // #28: stage 0's checkpoint is mounted on the main context's card (SAGUARO_PRIMARY_DEVICE),
+                // not under whatever device the caller last left current
+                const strata::core::OnDevice on0(primary_device);
+                if (!checkpoint_restore(*c, ss, g)) return;
+            }
             for (size_t i = 0; i < stages.size(); ++i) {
                 const strata::core::OnDevice on(stages[i]->dev);
                 if (!checkpoint_restore(c->stage_parts[i], stages[i]->ss, g)) return;
@@ -18064,7 +18096,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             solo_ring_rest = [&](int64_t cells) -> bool {
                 for (size_t k = 0; k < bslot_ss.size(); ++k) {
                     strata::core::SessionState& u = k == 0 ? ss : stages[k - 1]->ss;
-                    const strata::core::OnDevice on_k(eslot_dev(k));
+                    // #28: stage 0's session here is the MAIN one, on the main context's card
+                    // (SAGUARO_PRIMARY_DEVICE; 0 under a layer split, eslot_dev(0)'s card)
+                    const strata::core::OnDevice on_k(k == 0 ? primary_device : eslot_dev(k));
                     if (strata::core::device_sync() != cudaSuccess) return false;
                     int64_t gave = 0;
                     for (int64_t j = 0; j < u.qsa_alloc; ++j) {
@@ -20549,7 +20583,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             j.t0 = Clock::now();
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 strata::core::SessionState& from = k == 0 ? ss : stages[k - 1]->ss;
-                const strata::core::OnDevice on_k(eslot_dev(k));
+                // #28: stage 0's session here is the MAIN one (the handover saves the solo sessions), on
+                // the main context's card (SAGUARO_PRIMARY_DEVICE; 0 under a layer split, eslot_dev(0)'s card)
+                const strata::core::OnDevice on_k(k == 0 ? primary_device : eslot_dev(k));
                 if (strata::core::device_sync() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
                 if (k == 0) j.qsa_stride = (size_t) from.qsa_alloc;   // the sessions are carved alike (as copy_to_slot assumes)
                 ConvCheckpoint ck;
@@ -25704,12 +25740,24 @@ vs.d_skip_usage = gs.d_skip_usage;
                         std::vector<std::vector<strata::core::SessionKvSource>> stage_sources;
                         // the live running state comes off the device in one synchronous copy
                         blocking("capture", sl.state_bytes == UINT64_MAX ? 0 : sl.state_bytes);
-                        if (!(n_st > 0 ? strata::core::conversation_snapshot_sources(meta, sources, view, ss, g,
-                                                                                     (const strata::core::QsaState*) nullptr, err)
-                                       : strata::core::conversation_snapshot_sources(meta, sources, view, ss, g,
-                                                                                     solo_draft(), err))) {
-                            refuse(err, strata::core::SessionError::io);
-                            continue;
+                        // #28: stage 0's sources are captured on the main context's card
+                        // (SAGUARO_PRIMARY_DEVICE), not under whatever device the loop last left current
+                        {
+                            const strata::core::OnDevice on0(primary_device);
+                            if (!(n_st > 0 ? strata::core::conversation_snapshot_sources(meta, sources, view, ss, g,
+                                                                                          (const strata::core::QsaState*) nullptr, err)
+                                           : strata::core::conversation_snapshot_sources(meta, sources, view, ss, g,
+                                                                                         solo_draft(), err))) {
+                                refuse(err, strata::core::SessionError::io);
+                                continue;
+                            }
+                        }
+                        for (auto& src : sources) {   // read on the primary's GPU (the file writer pulls the blocks)
+                            auto inner = std::move(src.read);
+                            src.read = [inner, primary_device](size_t part_, size_t at, void* dst, size_t n) {
+                                const strata::core::OnDevice on_(primary_device);
+                                return inner(part_, at, dst, n);
+                            };
                         }
                         bool stage_failed = false;
                         for (size_t k = 0; k < n_st && !stage_failed; ++k) {
@@ -25866,11 +25914,15 @@ vs.d_skip_usage = gs.d_skip_usage;
                         ConvStreams ctx_streams;
                         const bool ctx_own = park_own_ok() && add_main_streams(ctx_streams);
                         const ConvSyncScope ctx_scope(ctx_own, &ctx_streams);
-                        restored = (n_st > 0 ? strata::core::conversation_snapshot_restore(
-                                                   image, ss, g, (const strata::core::QsaState*) nullptr, err)
-                                             : strata::core::conversation_snapshot_restore(image, ss, g, solo_draft(),
-                                                                                           err)) ==
-                                   strata::core::ConversationRestore::restored;
+                        {   // #28: stage 0's session is on the main context's card
+                            // (SAGUARO_PRIMARY_DEVICE); the restore's copies and its sync run there
+                            const strata::core::OnDevice on0(primary_device);
+                            restored = (n_st > 0 ? strata::core::conversation_snapshot_restore(
+                                                       image, ss, g, (const strata::core::QsaState*) nullptr, err)
+                                                 : strata::core::conversation_snapshot_restore(image, ss, g, solo_draft(),
+                                                                                               err)) ==
+                                       strata::core::ConversationRestore::restored;
+                        }
                         for (size_t k = 0; restored && k < n_st; ++k) {   // the later stages, each on its own GPU
                             const strata::core::OnDevice on(stages[k]->dev);
                             restored = strata::core::conversation_snapshot_restore(image.stage_images[k], stages[k]->ss, g,
@@ -26897,10 +26949,16 @@ vs.d_skip_usage = gs.d_skip_usage;
                                     err) == strata::core::ConversationRestore::restored &&
                                 strata::core::device_sync() == cudaSuccess;
                 }
-                if (donor == nullptr || !stages_ok ||
-                    strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
-                        use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err) !=
-                        strata::core::ConversationRestore::restored) {
+                // #28: stage 0's part is restored on the main context's card (SAGUARO_PRIMARY_DEVICE),
+                // not under whatever device the loop left current
+                bool stage0_ok = false;
+                if (donor != nullptr && stages_ok) {
+                    const strata::core::OnDevice on0(primary_device);
+                    stage0_ok = strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
+                        use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err) ==
+                        strata::core::ConversationRestore::restored;
+                }
+                if (donor == nullptr || !stages_ok || !stage0_ok) {
                     // validated above and guarded while parking: a failure here is fatal, as for a whole restore
                     std::printf("ERR restoring a borrowed conversation prefix: %s\n",
                                 err.empty() ? "gone" : err.c_str());
@@ -26965,13 +27023,18 @@ vs.d_skip_usage = gs.d_skip_usage;
                 //  borrow's copies or a slot copy before it cannot land in it (F7: no split over its printed total))
                 strata::core::conversation_snapshot_reset_split();
                 const auto t0 = Clock::now();
-                if (strata::core::conversation_snapshot_restore(*incoming, ss, g,
-                        use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err) !=
-                    strata::core::ConversationRestore::restored) {
-                    // Already prevalidated above: a failure here is fatal, never
-                    // permission to decode from a partially restored session.
-                    std::printf("ERR restoring parked conversation: %s\n", err.c_str());
-                    return 1;
+                {   // #28: stage 0's session is on the main context's card (SAGUARO_PRIMARY_DEVICE);
+                    // the restore's copies and its sync run there, not under whatever device the
+                    // conversation switch left current
+                    const strata::core::OnDevice on0(primary_device);
+                    if (strata::core::conversation_snapshot_restore(*incoming, ss, g,
+                            use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err) !=
+                        strata::core::ConversationRestore::restored) {
+                        // Already prevalidated above: a failure here is fatal, never
+                        // permission to decode from a partially restored session.
+                        std::printf("ERR restoring parked conversation: %s\n", err.c_str());
+                        return 1;
+                    }
                 }
                 for (size_t i = 0; i < stages.size(); ++i) {   // the later stages' parts
                     const strata::core::OnDevice on(stages[i]->dev);
@@ -27204,7 +27267,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                     reread_to = resume;
                     std::fprintf(stderr, "saguaro serve: SAGUARO_CKPT_REREAD: reading %lld tokens again instead of "
                                          "restoring\n", (long long) resume);
-                } else if (c == nullptr || !checkpoint_restore(*c, ss, g) || c->stage_parts.size() != stages.size() ||
+                } else if (c == nullptr || [&] {
+                               // #28: stage 0's checkpoint is mounted on the main context's card
+                               // (SAGUARO_PRIMARY_DEVICE), not under whatever device the loop left current
+                               const strata::core::OnDevice on0(primary_device);
+                               return !checkpoint_restore(*c, ss, g);
+                           }() || c->stage_parts.size() != stages.size() ||
                            [&] {
                                for (size_t i = 0; i < stages.size(); ++i) {
                                    const strata::core::OnDevice on(stages[i]->dev);
@@ -29683,7 +29751,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                     const bool cut_own = park_own_ok() && add_main_streams(cut_streams);
                     const ConvSyncScope cut_scope(cut_own, &cut_streams);
                     (void) strata::core::device_sync();   // (nothing of the cut read may still be writing the session)
-                    bool back = checkpoint_restore(c, ss, g);
+                    bool back;
+                    {   // #28: stage 0's checkpoint is mounted on the main context's card
+                        // (SAGUARO_PRIMARY_DEVICE), not under whatever device the loop left current
+                        const strata::core::OnDevice on0(primary_device);
+                        back = checkpoint_restore(c, ss, g);
+                    }
                     for (size_t i = 0; back && i < stages.size(); ++i) {
                         const strata::core::OnDevice on(stages[i]->dev);
                         back = checkpoint_restore(c.stage_parts[i], stages[i]->ss, g);
