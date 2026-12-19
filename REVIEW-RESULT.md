@@ -1,182 +1,155 @@
-# REVIEW-RESULT: int-1312d (range 8f4c781c2..HEAD)
+# REVIEW-RESULT int-1312d - FIX-FIRST
 
 FIX-FIRST
 
-Rules checked: none touched (plans/arch-next/SPEC-saguaro.md and tools/review_lint.py are absent from this worktree)
+Read-only review of `git diff 8f4c781c2..HEAD` (8 commits: the --no-ff merge 5b160aad6 of saguaro/q1-mac-sampling's
+cc3960906a + 9af1ee5cd6, the manager's a8f647bf4 regenerating serve/env_switches.py, the prior review 99cc0dfe8
+(FIX-FIRST M1-M3), and the fix pass 7e4be41de (M1) + 0e480a265 (M3) + 47ec5d407 (M2, FIX-REPORT.md)) against
+PLAN-int-1312d.md and the closing report. The prior review's code verification stands and I re-verified its
+load-bearing claims first-hand; this review's own runs are at HEAD, CPU only (logs under scratch/review1312d-final/).
 
-Read-only review of git diff 8f4c781c2..HEAD (4 commits: the merge 5b160aad6 of saguaro/q1-mac-sampling's two commits
-cc3960906a + 9af1ee5cd6, plus the manager's a8f647bf4 regenerating serve/env_switches.py; 10 files, +637/-120) against
-PLAN-int-1312d.md and the task's ./REPORT-int-1312d.md - which does not exist in the tree or in git (the only report
-files are REPORT-int-1312c.md and the two under ref/). MERGE-STATUS.md + .merge-rc (untracked, as found) are the
-merge run's record. Every load-bearing claim re-verified first-hand; the plan's named runs re-run (CPU only).
+## The finding (blocking)
 
-## Verdict: FIX-FIRST - three plan-required items are missing (no commit carries them)
+### M1 - the serve suite is RED at HEAD: the M1 fix (CHANGELOG 1.3.12 section) breaks serve/test_update.py's version
+### consistency test, and the plan's "No VERSION bump" forbids the house fix
 
-1. The CHANGELOG line (plan: "Add a CHANGELOG line under the 1.3.12 section (create '### Saguaro 1.3.12 (unreleased)'
-   if missing)"). CHANGELOG.md has no 1.3.12 section (its newest is "### Saguaro 1.3.11 (2026-12-18)", CHANGELOG.md:22)
-   and no commit in the range touches CHANGELOG.md (git log -- CHANGELOG.md ends at 71b8f7b5c). Missing.
-2. REPORT-int-1312d.md (plan: "REPORT-int-1312d.md"; the task message names it as the coder's report). Absent from
-   the tree and from git. Missing.
-3. The nit fold (plan: "the review's nits in ref/mac-sampling-REVIEW-RESULT.md - fold the nits that are one-liners").
-   Nit 1 of that review - host_sampler_test.cpp:208's failure text "penalty_last_n 0 still penalises" says the
-   opposite of what the assertion checks (it asserts penalty_last_n 0 DROPS the penalty: pick == 42) - is a one-line
-   text fix and is NOT folded: the line stands at HEAD verbatim. (Nit 2 - verify.cpp's per-row `all` vector - is not
-   a one-liner: penalty_rows' API computes all T rows, so asking for row t alone is a signature change; leaving it
-   out is consistent with the plan's wording - noted, not counted.)
+- What fails: `serve.test_update.Pieces.test_version_file_is_the_changelog_s_release`
+  (serve/test_update.py:111-119) - `AssertionError: '1.3.11' != '1.3.12'`. The test pins VERSION (its -dev/-rc
+  suffix stripped) to the newest `### Saguaro X.Y.Z` line of CHANGELOG.md (serve/test_update.py:117). Commit
+  7e4be41de added `### Saguaro 1.3.12 (unreleased)` (CHANGELOG.md:22) while VERSION stayed 1.3.11 - the plan requires
+  both ("No VERSION bump, no tag" and the 1.3.12 section), and the plan also requires the serve suite to pass. At
+  HEAD all three cannot hold; the serve suite is the one that went red.
+- Evidence: my run at HEAD, NVML-stubbed (scratch/review1312d/nvml-stub, ELF with 0 nvml symbols), venv python:
+  `Ran 2070 tests in 672.600s / FAILED (failures=1, skipped=24)`, rc 1 - the single failure is the one above
+  (scratch/review1312d-final/serve-tests.log:3731-3748). At 99cc0dfe8 (before the CHANGELOG section) the same suite
+  was green: `Ran 2070 / OK (skipped=24)`, rc 0 (scratch/review1312d/logs/serve-tests.log, serve-tests.rc=0). The
+  test result flipped pass -> fail on a coder commit; that is the brief's FIX-FIRST class, and it also means the
+  plan's "Verify: ... the serve suite" item does not pass at HEAD.
+- The plan is internally inconsistent here, so the resolution is the manager's call, not a code fix I can point at:
+  (a) the house pattern - 2b1710775 ("Saguaro 1.3.11-rc1") added `### Saguaro 1.3.11 (unreleased)` (CHANGELOG.md:22
+  at that commit) and set VERSION=1.3.11-rc1 in the same commit; the test's own docstring (serve/test_update.py:
+  112-114) describes exactly this state ("the draft section's heading, and VERSION names the same release - its -dev
+  suffix says the release is not out yet"). VERSION=1.3.12-dev would make the suite green but deviates from the
+  plan's "No VERSION bump" wording - the manager/Ken must bless it. (b) Changing the test is a weakened assertion -
+  prohibited without Ken. (c) Deferring the CHANGELOG section to rc-final contradicts the prior review's M1
+  FIX-FIRST, which was right: the section is in the plan.
+- Process note for the manager: the fix pass knew the suite existed and declined to re-run it - FIX-REPORT.md:100-103
+  ("No other test module was run ... this run's changes (a doc line + a failure-message string) cannot alter those
+  results"). The doc line is precisely what this test reads; the regression slipped through that reasoning. Not a
+  separate finding, but the fix pass should re-run the plan's named suites after any change, doc included.
 
-Per the brief's binding plan-conformance rule, missing required items are FIX-FIRST whatever the reason. The fix is
-small: fold nit 1's text, add the CHANGELOG section + line, write the report - the code itself needs no change.
+### F2 - the plan names the closing report REPORT-int-1312d.md; at HEAD it is FIX-REPORT.md (manager to confirm)
 
-## Plan conformance (item by item)
+The plan's last item is "REPORT-int-1312d.md". No such file exists in the tree or in git; the closing report is
+FIX-REPORT.md (47ec5d407), which maps M1/M2/M3 to their dispositions and carries the GPU list (FIX-REPORT.md:12-86).
+FIX-REPORT.md:22-33 says the manager's fix instructions named `./FIX-REPORT.md` ("finding -> what you changed or why
+not") - I cannot verify that instruction from inside the worktree, and this review's own task message names
+./REPORT-int-1312d.md, which is absent. Substantively the item is met (the report exists, is complete, and
+FIX-REPORT is a recognised house file - tools/test_repo_tidy.py:12's task pattern lists the FIX-REPORT prefix), and
+the prior line's precedent treats an instructed deviation as not-FIX-FIRST (int-1312c N2, twice adjudicated). But
+the plan's filename is binding text: if Ken reads it strictly, the file must be committed under the name
+REPORT-int-1312d.md at the rc-final commit (FIX-REPORT.md:29-30 offers exactly this). Verdict impact: none - the
+verdict is FIX-FIRST on M1 regardless; this is flagged so the manager disposes of it in the same pass.
 
-1. "Merge saguaro/q1-mac-sampling (cc3960906a + 9af1ee5cd6 ...), One --no-ff merge, plain messages, no attribution"
-   - DONE (5b160aad6): parents 8f4c781c2 + 9af1ee5cd, merge-base 71b8f7b5ca; the branch's nine files are
-   byte-identical tip-to-merge (git diff 9af1ee5cd 5b160aad6 -- engines/ = 0 lines); message plain, no
-   Co-Authored-By/Claude-Session/Assisted-by trailers on any commit in the range.
-2. "fold the nits that are one-liners" - MISSING (nit 1 above; nit 2 not a one-liner, noted).
-3. "Verify: CPU ctest (incl. host_sampler_test)" - MISSING from the coder's/merge run (scratch/merge/ctest.log is
-   the MAIN tree's CPU-only configure - 86 tests, no host_sampler_test; engines/qfn was never configured there),
-   but the reviewer ran it first-hand: CUDA sm_75 configure + build rc 0 (0 "error:" lines), host_sampler_test PASS
-   (3000 rows, 9000 lists, 5691 sampled picks / 3854 not the raw argmax, 3309 greedy - identical tallies to the
-   mac-sampling review's libstdc++ run; with SAGUARO_SPEC_GUMBEL=1 PASS, 3855), and the engines/qfn CPU ctest
-   subset: 149 entries (classification: 114 link libcudart/libcuda - refused here, listed for the manager),
-   141 passed, 5 skipped by design (iq_parity_fixtures, expert_multi_test, native_hadamard_test, tq_cpu_parity,
-   tq_cpu_parity_avx2), 3 failed for the environment reasons the mac-sampling review named (platform_memory_test -
-   mlock ulimit; pool_tasks_test - NUMA timeout; pool_cores_test - NUMA layout). The diff touches no platform/pool
-   code. host_sampler_test, logit_bias_test, sampler_greedy_temp_test, window_plan_test, spec_prob_test,
-   batch_rows_test, coupled_draft_test all pass in the subset.
-4. "the serve suite" - the merge run ran it (scratch/merge/serve-tests.log: Ran 2070, FAILED failures=1 skipped=24;
-   the one failure is test_legacy_env_warn.TableCurrent.test_file_is_what_the_scan_gives - the table missed
-   SAGUARO_SPEC_GUMBEL). The manager's a8f647bf4 fixes it: gen_env_switch_table.py --check rc 0 at HEAD, and
-   serve.test_legacy_env_warn re-run alone: 13 OK. Reviewer's full-suite re-run (NVML-stubbed, CPU only,
-   backgrounded setsid/nohup - the SIGINT/SIGHUP trap's guard per the int-1312c line): Ran 2070 tests in 670.7 s,
-   OK (skipped=24), rc 0, zero FAIL:/ERROR: lines - the merge run's one failure is cleared at HEAD.
-5. "a CUDA sm_75 build of saguaro-qfn (-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc - CUDA/HIP must be
-   unchanged)" - MISSING from the merge run (its configure.log has no CUDA), reviewer ran it: the plan's exact
-   configure + build of strata/host_sampler_test/sampler_parity then all test targets, rc 0. CUDA/HIP unchanged:
-   every engine-code change is under SAGUARO_GPU_METAL (verify.cpp run()/metal_sample/metal_sample_rows/
-   batch_launch_rows' call, verify.hpp set_slot_history + members, window.cpp logits_row/head_rows_,
-   generate.cpp set_slot_history loop); the only unconditional edits are verify.hpp's <utility> include (no-op) and
-   comments; sampler_parity.cpp is a GPU test whose mirror moved verbatim (fixtures untouched: +12/-119, all
-   additions are the include, comments and `using` declarations); the merge run's check_hip_compat + check_pre75
-   logs PASS.
-6. "tools/check_non_linux.py" - the reviewer ran it: rc 0 ("31 of 32 source(s) checked ... 1 skipped", the skip is
-   mtp.cpp's missing ggml checkout; the pool.cpp/native_expert.cpp Mac-world skips are explained in the log).
-7. "Add a CHANGELOG line ..." - MISSING (verdict item 1).
-8. "No VERSION bump, no tag" - DONE (VERSION = 1.3.11; git tag --points-at HEAD empty).
-9. "REPORT-int-1312d.md" - MISSING (verdict item 2).
+## Plan conformance (every requirement the PLAN states, done/missing)
 
-No PLAN-UPDATE or RCA is named or present; no test was changed from "answered" to "refused/fails" and no assertion
-weakened (sampler_parity's fixtures are untouched; host_sampler_test is new and strict - it fails outright if no
-sampled pick ever differs from the argmax, host_sampler_test.cpp:217).
+The plan is one paragraph; each requirement below, with its commit or run:
 
-## Correctness - no findings (the code is sound; what is missing is the plan's tail)
+1. **One --no-ff merge of saguaro/q1-mac-sampling, plain messages, no attribution** - DONE. 5b160aad6, parents
+   8f4c781c2 + 9af1ee5cd6, merge-base 71b8f7b5ca; message is the single plain line "Merge saguaro/q1-mac-sampling
+   into saguaro/q1-int-1312d"; `git log 8f4c781c2..HEAD` grep for Co-Authored-By/Claude-Session/Assisted-by/
+   Signed-off: nothing (rc 1). The branch's nine files are byte-identical tip-to-merge (`git diff 9af1ee5cd
+   5b160aad6 -- <the nine files>` empty; +636/-120 over 71b8f7b5c..9af1ee5cd).
+2. **Fold the mac-sampling review's nits that are one-liners (ref/mac-sampling-REVIEW-RESULT.md)** - DONE for the
+   one that is a one-liner. Nit 1 (host_sampler_test.cpp:208's inverted failure text) folded in 0e480a265: only the
+   failure string changed ("penalty_last_n 0 drops the penalty"), the assertion (`pick == 42`) and every other line
+   untouched - I diffed it and confirmed the built binary carries the new text (strings). Nit 2 (verify.cpp:5033-5035,
+   the per-row `all` vector) is NOT folded, correctly: its remedy changes penalty_rows' signature (it computes all T
+   rows), so it is not a one-liner - the plan's "that are one-liners" exempts it, and the prior review adjudicated
+   the same ("noted, not counted"). It is Metal-only code this tree cannot build or run; stands for the manager.
+3. **Verify: CPU ctest (incl. host_sampler_test)** - DONE at HEAD, by me. host_sampler_test: pass plain (3000 rows,
+   9000 lists, 5691 sampled picks, 3854 not the raw argmax, 3309 greedy - all match the mirror) and with
+   SAGUARO_SPEC_GUMBEL=1 (3855), rc 0 both (scratch/review1312d-final/hostsampler-*.log); tallies identical to the
+   fix pass's and the prior review's runs. The CPU-only ctest subset (the prior run's 149-name regex): 98% passed,
+   3 failed - platform_memory_test (mlock ulimit), pool_tasks_test (NUMA timeout), pool_cores_test (NUMA) - exactly
+   the environment class the branch review and the prior review documented, untouched by this diff (scratch/
+   review1312d-final/ctest_cpu.log, rc 8 as before).
+4. **Verify: the serve suite** - FAILS at HEAD. See M1. (Green at 99cc0dfe8, on record; red at HEAD from 7e4be41de.)
+5. **Verify: a CUDA sm_75 build of saguaro-qfn (-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc), CUDA/HIP
+   unchanged** - DONE. The plan's exact configure is the build tree the prior review left (CMakeCache: nvcc
+   cuda-13.1, CMAKE_CUDA_ARCHITECTURES=75, SAGUARO_ENABLE_CUDA=ON); incremental `make -j16` at HEAD: rc 0, all
+   targets built, no diagnostic touching the diff (the log's single "error" grep hit is the target name
+   device_error_test; scratch/review1312d-final/build-all.log). Build only - no GPU binary run (the no-GPU rule).
+   "CUDA/HIP must be unchanged" re-verified first-hand: every new line in engines/qfn/src/core/verify.cpp sits
+   inside `#if defined(SAGUARO_GPU_METAL)` blocks (run()'s Metal early-return :3697-3712, the metal_sample/
+   metal_sample_rows block :4974-5043, batch_launch_rows' Metal path :5047-5066), the generate.cpp hunk
+   (:20281-20288, set_slot_history staging) is guarded the same way, and window.cpp is Metal-only by path; the
+   full from-configure build at 99cc0dfe8 is on record (scratch/review1312d/logs/build-all.log).
+6. **Verify: tools/check_non_linux.py** - DONE at HEAD, by me: rc 0, 640 backend entry points, 562 called, all
+   defined in CUDA + HIP + Metal (scratch/review1312d-final/check_non_linux.log).
+7. **CHANGELOG line under "### Saguaro 1.3.12 (unreleased)", section created if missing** - DONE (7e4be41de,
+   CHANGELOG.md:22-26, house bullet style, the plan's sentence carried nearly verbatim) - but it is what turns the
+   serve suite red; see M1. The item is done and must stay done; the conflict is resolved on the VERSION side or by
+   the manager, not by dropping the section.
+8. **No VERSION bump, no tag** - DONE as written (VERSION reads 1.3.11, unchanged across the range; `git tag
+   --points-at HEAD` empty) - and this is half of M1's conflict.
+9. **REPORT-int-1312d.md** - not under that name; provided as FIX-REPORT.md per the claimed manager instruction.
+   See F2 - manager to confirm the substitution or rename at the rc-final commit.
 
-Re-verified first-hand, on top of the mac-sampling review's line-by-line pass (the merge is byte-identical to the
-branch it reviewed):
+No PLAN-UPDATE or RCA is named by the plan or present in the tree; nothing else missing or deferred, so the only
+FIX-FIRST triggers are M1 (the serve suite red / the plan's verification item failing at HEAD) and, if the plan's
+filename is read as binding, F2.
 
-- Mirror vs kernels: host_philox_uniform/host_gumbel_exp/apply_penalties/sampled_k/mirror_select/mirror_pick match
-  cuda/sampler.cu's philox4x32_round/philox_uniform (sampler.cu:42-64), gumbel_exp (:72-80), apply_penalties
-  (:92-98), the top_k rounds' total order (value desc, id asc; -inf/NaN never taken; the empty-round sentinel id 0
-  at -inf, :340-381), the top_p/min_p/temperature/Philox tail (:387-434) and env_flag's SAGUARO_SPEC_GUMBEL read
-  (:1106-1112 vs host_sampler.hpp:159-165 - identical). The one deliberate mirror change - mirror_select's optional
-  bias added before the penalties - is what the kernel does (p.logit_bias ? l[v] + p.logit_bias[v] : l[v],
-  sampler.cu:357) and defaults to null (old callers unchanged).
-- RowSampler: one pass, k-entry list in the kernels' order (better, host_sampler.hpp:236), -inf/NaN never taken
-  (:238, :261), window ids bitmap-marked, skipped in the scan and scored once with their counts (:181-203,
-  out-of-range ids ignored :186), short list padded id 0 at -inf (:204-209) - the kernels' empty rounds; the tail is
-  mirror_pick. host_sampler_test pins list AND pick bitwise on 3000 random rows + seed replay + the counter+row rule
-  + effect cases; run here: pass, plain and GUMBEL.
-- Metal wiring: metal_sample (verify.cpp:4987) is run()'s CUDA tail on the same inputs (row t's logits in place via
-  window.cpp:153-155, set_history's row at hist + t*hist_len_, logit_bias_host_, Philox(seed, pos0 + t)); the
-  greedy/no-penalty/no-bias gate returns before any read (verify.cpp:4989). metal_sample_rows (verify.cpp:5012) is
-  sample_rows plus the Metal penalty window (set_slot_history's slot tokens + this window's rows up to t, capped
-  4096 as solo); a greedy slot without penalties keeps the window's pick (:5027); rows of a slot are consecutive
-  (window.cpp run_rows), so `first` is the group start; slot_hist_ is cleared after the call (verify.cpp:5040) and
-  re-set by generate.cpp before every launch (generate.cpp:20281-20288), so a stale pointer is never read;
-  BSlot::ids is only pushed in the post-window verdict (generate.cpp:19452/19625), after the launch returns.
-- Feature OFF: on CUDA/HIP the preprocessor output of verify.cpp/verify.hpp/generate.cpp is unchanged (all new code
-  under SAGUARO_GPU_METAL; <utility> is inert). On Metal, a greedy request without penalties or bias runs exactly
-  the old code (the early return reads nothing); the unconditional spec_q_/spec_nq_ clear in run()'s Metal branch
-  (verify.cpp:3703-3704) feeds nothing a greedy path reads (the q rows are CUDA's sample_tokens_spec's, never
-  called on Metal) - the drafts are judged by exact match against these picks either way.
-- lm_ bounds: logits_row guards t < head_rows_ (window.cpp:153-155); head_rows_ is Tn (solo, Tn <= MAXT) or S
-  (batch, S <= MAXT) (window.cpp:1776, :2078); lm_ is 4 * MAXT * n_vocab floats (window.cpp:795) - in bounds.
-- Locks/threads/stdout: no new locks; RowSampler is thread_local, used only by the thread running the window
-  (verify.cpp:4976-4980); the new engine code prints nothing (only err strings through the err parameter); the
-  test binary's stdout is its own.
-- Generated files: serve/qfn_engine.py 0-line (and it declares itself the source - the generator pair is absent
-  from this tree, as the int-1312c review found); serve/env_switches.py (the other generated file) changed only via
-  tools/gen_env_switch_table.py's output - --check rc 0 at HEAD; engines/qfn/serve/server.py, saguaro.py, tools/
-  all 0-line base..HEAD.
-- No paths outside the repo, no secrets in the diff (no absolute paths among the added lines; the only env read
-  the new code adds is SAGUARO_SPEC_GUMBEL - the kernels' own switch).
+## Correctness / house-rule checks (the brief's list)
 
-## Findings by severity
+- **Merge cleanliness**: re-verified (conformance item 1) - byte-identical branch content, plain messages, no
+  attribution trailers anywhere in the range.
+- **Feature OFF unchanged / byte-identical paths**: on CUDA/HIP the preprocessor sees no new line (item 5's guard
+  verification); Metal greedy-without-penalties keeps the window's pick - run() calls metal_sample only when
+  head_sampling_ (verify.cpp:3705), and metal_sample_rows continues past a slot whose request is greedy with no
+  penalty (verify.cpp:5027), both pinned bitwise by host_sampler_test's greedy tallies (3309, matching on every
+  run). No behaviour change outside SAGUARO_GPU_METAL.
+- **Locks / threads / stdout**: the diff adds no lock, no thread, no print - host_sampler.hpp is header-only
+  compute plus RowSampler's thread_local (prior review verified; the new test exercises the pick paths only).
+  Nothing to interleave.
+- **Generated files**: serve/qfn_engine.py 0-line across the range (as is serve/server.py); serve/env_switches.py
+  +1 line via the manager's regeneration (a8f647bf4) - `tools/gen_env_switch_table.py --check` rc 0 at HEAD
+  (scratch/review1312d-final/env-check.log), and the serve suite's env-table tests pass at HEAD (my run's single
+  failure is the version test, not the env table - the merge run's failure is indeed fixed).
+- **Tests really exercise the change**: host_sampler_test pins RowSampler to the mirror bitwise over 3000 rows /
+  9000 lists including the penalty_last_n=0 case whose message 0e480a265 fixed; sampler_parity (GPU, manager's)
+  pins the mirror to the kernels. The serve suite covers the CHANGELOG/VERSION contract - and caught M1, which is
+  the suite doing its job. No test was changed from answered to refused and no assertion was weakened anywhere in
+  the range (the only test-file change is the failure-string fix, which leaves the assertion intact).
+- **No paths outside the repo, no secrets** in the diff; the CHANGELOG's only path-like mention is host_sampler.hpp.
+- **VERSION / tag discipline**: 1.3.11, no tag at HEAD.
 
-### Should fix (the verdict's three items, above)
+## Observations for the manager (not findings)
 
-M1 CHANGELOG line + section missing. M2 REPORT-int-1312d.md missing. M3 nit 1 (host_sampler_test.cpp:208 text) not
-folded. All three are the coder's/manager's to close; no code change is needed for them. The manager may also fold
-nit 2 (verify.cpp:5033-5035) at its leisure - the plan's one-liner wording does not require it.
+- O1 - GPU/Metal list, unchanged from the prior review and carried by FIX-REPORT.md:74-86: the 114 engines/qfn
+  ctest entries linking libcudart/libcuda (sampler_parity + one_block/old, verify_parity, verify_batch_parity,
+  spec_verify_parity, batch_rows_parity, decode_cluster_parity among them), the Metal engine build + the Mac
+  live-checks, and an unstubbed serve run if wanted. I ran none of these (no-GPU rule); my build ran no binary.
+- O2 - tracked task files at HEAD: FIX-REPORT.md, REPORT-int-1312c.md, REVIEW-RESULT.md (tools/test_repo_tidy.py:12,22
+  will fail on them; PLAN-int-1312d.md and REVIEW-BRIEF.md are shared-exclude-ignored and untracked). The rc-final
+  untracking is the manager's policy call per the three-line precedent; this run removed no tracked task file (the
+  plan names no removal step).
+- O3 - my serve-suite run's conditions, on the record: launch load ~19.6 on 40 cores, NVML-stubbed via
+  LD_LIBRARY_PATH (stub verified: ELF, 0 nvml symbols), 672.6 s, no leftovers post-run; the prior review's green
+  run was at similar load (~20), so the red/green difference between the runs is the CHANGELOG section, not load.
+- O4 - nit 2 (verify.cpp:5033-5035) and the CUDA batch penalty_last_n=0 gap (the branch review's design question -
+  a real gap, long-standing, deliberately not carried by this line) both stand for the manager.
 
-### Nits / observations (none blocking)
+## Rules checked
 
-N1 The merge run's tools suite (scratch/merge/tools-tests.log: Ran 3067, failures=7 errors=1 skipped=44) is
-inherited + flaky classes, none from this diff (0-line under tools/): test_rename_upstream x2 (the pre-existing
-rename gate - fails identically on int-1312c and v1.3.11 per MERGE-STATUS and the int-1312b review),
-test_repo_tidy (the tracked task files REPORT-int-1312c.md + REVIEW-RESULT.md - the merge run's assertion names
-exactly those two; the rc-final untracking is the manager's policy call per the three-line precedent), and the
-setup_tui/p40_sweep_disk/sha256
-flakes (the manager's re-run note in MERGE-STATUS says setup_tui/p40 pass; the sha256-cache and ctrl-c/screen
-classes are the ones the int-1312c report named as flakes). The KL "FAIL" line at :126 is a test's printed text.
-N2 The Metal wiring (metal_sample/metal_sample_rows/set_slot_history/window logits_row) has no direct test on
-Linux - it is Metal-only code this tree cannot build or run; it rests on the two-layer parity argument this review
-re-verified (RowSampler == mirror bitwise on CPU, pinned; mirror == kernels on GPU, pinned by sampler_parity -
-which needs the manager's GPU run) plus the author's Mac live-checks (ref/REPORT-mac-sampling.md). The plan's named
-test (host_sampler_test) covers the sampler itself and passes.
-N3 test_repo_tidy fails at HEAD on the tracked task files REPORT-int-1312c.md + REVIEW-RESULT.md (the merge run's
-assertion names exactly those two, scratch/merge/tools-tests.log) and will also fail on whatever the FIX-FIRST
-closure newly tracks (REPORT-int-1312d.md, the updated REVIEW-RESULT.md) - the rc-final untracking is the manager's
-policy call per the three-line precedent. PLAN-int-1312d.md and REVIEW-BRIEF.md are untracked and covered by the
-shared info/exclude (lines 1932/41), so they never trip the test.
-N4 MERGE-STATUS.md and .merge-rc remain untracked, as found (the int-1312a/b precedent leaves them).
+Rules checked: none touched (plans/arch-next/SPEC-saguaro.md and tools/review_lint.py absent from the worktree).
 
-## Left for the manager (GPU / Metal - not run here, by the no-GPU rule)
+## My run
 
-- The 114 GPU ctest entries of engines/qfn (classification: the test binaries linking libcudart/libcuda; the full
-  list is ref/mac-sampling-REVIEW-RESULT.md's "Left for the manager", unchanged by this merge). The ones bearing
-  on this change: sampler_parity (+ sampler_parity_one_block, sampler_parity_old) - the mirror pinned to the
-  kernels on a GPU; verify_parity, verify_batch_parity, spec_verify_parity, batch_rows_parity, decode_cluster_parity.
-- The Metal engine build + the Mac live-checks (sampled/penalised/biased requests now differ from greedy; seed
-  replays; the loop guard's escalation on a batch slot) - the plan's "CUDA/HIP must be unchanged" is verified on
-  the build side here; the Metal side is the author's Mac runs plus this review's static parity.
-- A serve-suite run WITHOUT the NVML stub, if the manager wants one: the merge run's is on record (2070 tests, the
-  one failure since fixed and verified), the reviewer's re-run is stubbed (every reader child took the no-driver
-  path) - CPU only, per the run's rule.
-
-## This review's runs (CPU only, one at a time, logs under scratch/review1312d/)
-
-Conditions on the record: the box was loaded (load average 41.5 at the start, ~20 at the end; other sessions'
-suites and builds on it), 40 cores, python 3.13 (/opt/llm/saguaro/.venv).
-
-- cmake -S engines/qfn -B scratch/review1312d/build-cuda -DCMAKE_BUILD_TYPE=Release -DSAGUARO_ENABLE_CUDA=ON
-  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=75 -DSAGUARO_BUILD_TESTS=ON
-  (the plan's configure): rc 0; build of strata + host_sampler_test + sampler_parity then all test targets: rc 0,
-  zero "error:" diagnostics (every case-insensitive "error" hit in the log is an identifier or a target name -
-  device_error_test, cudaError_t).
-- host_sampler_test: pass (tallies above), plain and SAGUARO_SPEC_GUMBEL=1; also pass inside ctest (#188).
-- ctest CPU subset (149 of 263, classified by ldd): 141 passed, 5 skipped by design, 3 failed for the environment
-  reasons above (scratch/review1312d/logs/ctest_cpu.log).
-- tools/check_non_linux.py: rc 0.
-- tools/gen_env_switch_table.py --check: rc 0 (HEAD's table is what the scan gives).
-- serve.test_legacy_env_warn: 13 OK (the merge run's one failure, at HEAD).
-- serve suite (full, NVML-stubbed via LD_LIBRARY_PATH=scratch/review1312d/nvml-stub - an ELF with zero NVML
-  symbols, verified; the reader children take the no-driver path): Ran 2070 tests in 670.7 s, OK (skipped=24),
-  rc 0, zero FAIL:/ERROR: lines (scratch/review1312d/logs/serve-tests.log); no leftovers of my run (the one
-  --nvml-child alive at the end belongs to /opt/llm/saguaro, another checkout's - observed read-only, never
-  signalled).
-
-No GPU, no engine, no CUDA/HIP test binary run, no nvidia-smi; REVIEW-RESULT.md the only file written (and
-committed by named path); no code edited; relative paths only; no cd, no git stash, no pkill -f/pgrep -f; no
-sub-agents; no questions asked.
+CPU only: no GPU, no CUDA/HIP test binary run, no engine, no nvidia-smi; the CUDA sm_75 build compiled only. Ran
+the plan's named modules one at a time at HEAD: the incremental build (rc 0), host_sampler_test plain +
+SAGUARO_SPEC_GUMBEL=1 (rc 0, rc 0), the 149-entry CPU ctest subset (rc 8 - the three documented environment
+failures), tools/check_non_linux.py (rc 0), gen_env_switch_table.py --check (rc 0), the serve suite NVML-stubbed
+(Ran 2070, failures=1 - M1). REVIEW-RESULT.md the only file written and committed (named path, never git add -A);
+no code edited; relative paths only; no cd, no git stash, no pkill -f/pgrep -f; no sub-agents; no questions asked;
+logs under scratch/review1312d-final/; no Co-Authored-By / Claude-Session / Assisted-by lines.
