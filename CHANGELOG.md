@@ -19,7 +19,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.3.12 (unreleased)
+### Saguaro 1.3.12 (2026-12-19)
 
 - **A slow disk no longer stalls every chat while conversations are saved (issue #16).** On a SATA SSD the turn
   saves filled the memory cache faster than the disk wrote it, and then the server's own small writes - its log line,
