@@ -2,7 +2,9 @@
 // the kernels' mirror (mirror_select / mirror_pick, which src/kernels/sampler_parity.cpp pins to the CUDA kernels).
 // CPU only.  Random rows with penalties (repeats, -1 padding, ids outside the vocabulary), logit_bias (with -inf bans),
 // NaN, +-inf, exact ties, top_k 0..80, top_p, min_p, temperatures, greedy and Gumbel: the top_k list must be the
-// mirror's entry for entry (bitwise), and the pick the mirror's.  --bench: one row at the engine's vocabulary.
+// mirror's entry for entry (bitwise), and the pick the mirror's.  Also the batch slot's penalty window
+// (verify.cpp's sample_rows / metal_sample_rows): each row's window against the plain definition, the mirror and the
+// solo decode at the same position.  --bench: one row at the engine's vocabulary.
 #include "strata/kernels/host_sampler.hpp"
 
 #include <chrono>
@@ -78,7 +80,7 @@ int main(int argc, char** argv) {
     auto I = [&](int a, int b) { return (int) std::uniform_int_distribution<int>(a, b)(rng); };
     const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
     hs::RowSampler rs;
-    int rows = 0, picks_sampled = 0, picks_greedy = 0, lists = 0, differ_from_argmax = 0;
+    int rows = 0, picks_sampled = 0, picks_greedy = 0, lists = 0, differ_from_argmax = 0, batch_windows = 0;
     for (int it = 0; it < 3000; ++it) {
         const int nv = I(0, 9) == 0 ? I(1, 70) : I(100, 3000);   // short rows: fewer finite logits than top_k
         std::vector<float> l((size_t) nv);
@@ -212,8 +214,97 @@ int main(int argc, char** argv) {
         bias[42] = 0.0f; bias[3] = 10.0f;
         expect(rs.pick(l.data(), nv, nullptr, 0, bias.data(), p, 0) == 3, "logit_bias +10 does not lift");
     }
+    // ---- the batch slot's penalty window: verify.cpp's sample_rows (CUDA/HIP) and metal_sample_rows (Metal) give
+    // each batch slot's row t the last h tokens of the slot's tokens (set_slot_history) followed by the window's
+    // rows up to t (penalty_rows' rule), h = min(penalty_last_n, 4096) - the window a solo decode counts at that
+    // position.  Against the plain definition and the mirror: the window's contents, the pick built on it and the
+    // solo pick at the same position must agree, greedy and sampled alike; the cap bites past 4096; and the loop
+    // guard's shape - greedy, a short repetition penalty - moves the pick only with the window.
+    {
+        std::mt19937 r2(0x1312);
+        auto I2 = [&](int a, int b) { return (int) std::uniform_int_distribution<int>(a, b)(r2); };
+        const int nv = 300;
+        std::vector<float> l((size_t) nv);
+        for (float& x : l) x = (float) (I2(0, 2000) - 1000) / 100.0f;
+        l[42] = 50.0f;   // the argmax the window's repeats push down
+        for (int it = 0; it < 200; ++it) {
+            const bool capped = it < 3;   // the first three go past the 4096 cap
+            std::vector<int32_t> hist;
+            const int hl = capped ? 5000 : I2(1, 400);
+            for (int j = 0; j < hl; ++j) hist.push_back(I2(0, 11) == 0 ? 42 : (int32_t) I2(0, nv - 1));
+            const int nw = I2(1, 8);   // the window's rows: the fed token, then the slot's drafts
+            std::vector<int32_t> rows((size_t) nw);
+            for (int32_t& x : rows) x = I2(0, 11) == 0 ? 42 : (int32_t) I2(0, nv - 1);
+            SamplerParams p;
+            p.temperature = I2(0, 3) == 0 ? 0.0f : (float) (20 + I2(0, 180)) / 100.0f;
+            p.greedy = p.temperature == 0.0f;
+            p.top_k = 20;
+            p.top_p = 0.95f;
+            p.penalty_last_n = capped ? 5000 : (I2(0, 9) == 0 ? 0 : I2(1, 500));
+            p.penalty_repeat = 1.15f;
+            p.penalty_freq = (float) I2(0, 3) / 10.0f;
+            p.penalty_present = (float) I2(0, 3) / 10.0f;
+            p.seed = 7;
+            p.counter = (uint64_t) I2(0, 100000);
+            const int h = std::min(p.penalty_last_n, 4096);   // sample_rows' / metal_sample_rows' cap
+            for (int t = 0; t < nw; ++t) {
+                // the window the engine builds for row t: penalty_rows over the slot's tokens + the rows up to t
+                std::vector<int32_t> all((size_t) h * (size_t) (t + 1));
+                strata::kernels::penalty_rows(hist.data(), (int64_t) hist.size(), rows.data(), t + 1, h, all.data());
+                const std::vector<int32_t> row_t(all.end() - h, all.end());
+                // the plain definition: the last h of (the slot's tokens + the rows up to t), -1 in the front
+                std::vector<int32_t> want;
+                std::vector<int32_t> flat(hist);
+                flat.insert(flat.end(), rows.begin(), rows.begin() + t + 1);
+                const int take = (int) std::min<int64_t>((int64_t) h, (int64_t) flat.size());
+                want.insert(want.end(), flat.end() - take, flat.end());
+                want.insert(want.begin(), (size_t) h - (size_t) take, -1);
+                expect(row_t == want, "the batch slot's window differs from the plain definition");
+                if (h == 0) continue;   // no window: the old batch path's pick, no penalties
+                SamplerParams q = p;
+                q.penalty_last_n = h;
+                q.gumbel = q.gumbel || hs::gumbel_env();
+                const int got = rs.pick(l.data(), nv, row_t.data(), h, nullptr, q, 0);
+                std::vector<int> win(row_t.begin(), row_t.end());
+                int want_pick;
+                if (strata::kernels::sampler_greedy_request(q)) {
+                    want_pick = hs::mirror_select(l.data(), nv, win, q, 1).ids[0];
+                } else {
+                    const int k = hs::sampled_k(q.top_k, nv);
+                    want_pick = hs::mirror_pick(hs::mirror_select(l.data(), nv, win, q, k), k, q, 0);
+                }
+                expect(got == want_pick, "the batch slot's pick differs from the mirror's");
+                // the solo decode at the same position: the same tokens as one history, the same draw
+                expect(got == rs.pick(l.data(), nv, flat.data(), (int) flat.size(), nullptr, q, 0),
+                       "the batch slot's pick differs from the solo decode's at the same position");
+                ++batch_windows;
+            }
+        }
+        // the loop guard's shape: greedy, a short repetition penalty over the last 128 - the pick moves off the
+        // argmax the slot's tokens repeat only when the window reaches the sampler (the old batch path zeroed it)
+        {
+            const int nv2 = 1000;
+            std::vector<float> l2((size_t) nv2, 0.0f);
+            l2[42] = 5.0f;
+            l2[7] = 4.0f;
+            std::vector<int32_t> hist(128, 42);   // the slot's tokens: the argmax, repeated
+            SamplerParams p;
+            p.greedy = true;
+            p.temperature = 0.0f;
+            p.penalty_last_n = 128;
+            p.penalty_repeat = 1.5f;
+            expect(rs.pick(l2.data(), nv2, hist.data(), 128, nullptr, p, 0) == 7,
+                   "the loop guard's escalation keeps the repeated id on a batch slot");
+            p.penalty_last_n = 0;
+            expect(rs.pick(l2.data(), nv2, hist.data(), 128, nullptr, p, 0) == 42,
+                   "without the window the escalation is a no-op (the old batch path)");
+        }
+    }
+    expect(batch_windows > 0, "the batch slot window fixture built no windows");
     std::printf("host_sampler_test: %d rows, %d lists, %d sampled picks (%d not the raw argmax), %d greedy picks: %s\n",
                 rows, lists, picks_sampled, differ_from_argmax, picks_greedy, fails ? "FAILED" : "all match the mirror");
+    std::printf("host_sampler_test: %d batch slot row windows, each agreeing with the plain definition, the mirror and the solo decode\n",
+                batch_windows);
     if (differ_from_argmax == 0) { std::fprintf(stderr, "FAIL: no sampled pick differed from the argmax\n"); return 1; }
     return fails ? 1 : 0;
 }
