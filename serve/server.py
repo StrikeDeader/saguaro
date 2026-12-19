@@ -8631,7 +8631,8 @@ class Service:
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
-            book = None                                 # (the savings' count: after the lock, it writes a file)
+            book = None                                 # (the savings' count: add() below queues it for the ledger's
+                                                         #  writer thread - a slow disk never waits on this request)
             with self.status_lock:
                 stat.at_engine = False
                 self.waiting.discard(stat)
@@ -8734,7 +8735,8 @@ class Service:
                     self.active -= 1
                 self.status["busy"] = self.active > 0
             if book is not None and self.savings is not None:
-                self.savings.add(*book)
+                self.savings.add(*book)     # (queued for the ledger's writer thread, PLAN-disk-stall-writes: the
+                                            #  "done" event below goes out without waiting on the count's file)
         was = parser.state
         for ev in with_lp(parser.finish(), was):
             yield "event", ev
@@ -13075,6 +13077,9 @@ def main() -> int:
         #  open_ledger, and serve/test_savings.py pins the wiring)
         svc.savings = savings.open_ledger(p, svc.model, q, names=(svc.model_name_pretty, svc.model_quant),
                                           supervised=bool(supervisor), cfg_value=cfg.get("live_prices"))
+        import atexit
+        atexit.register(svc.savings.close)               # (PLAN-disk-stall-writes: the stop's last word - the counts
+                                                         #  add() queued land in the file before the process ends)
         threading.Thread(target=svc.finish_delete, daemon=True).start()   # (the model before, if the page deleted it)
         for alias, shadowed in svc.alias_collisions():   # F11 (review N2): an alias that is another installed
             print(f"[saguaro] warning: alias \"{alias}\" is also {shadowed}'s name - the gate answers the loaded "
@@ -13203,6 +13208,11 @@ def main() -> int:
             vision.close()
         if hub is not None:
             hub.close()
+        if svc.savings is not None:
+            try:
+                svc.savings.close()      # (PLAN-disk-stall-writes: the run's queued counts land before the stop ends)
+            except Exception as e:       # noqa: BLE001 - a count file that cannot be written is said, never fatal
+                print(f"[saguaro] stopping: the token count did not land ({type(e).__name__}: {e})", flush=True)
     except KeyboardInterrupt:                          # a second Ctrl+C: at once
         print("[saguaro] stopped at once: the engine ends as its input closes", flush=True)
         return 130

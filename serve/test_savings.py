@@ -171,10 +171,12 @@ class Counting(unittest.TestCase):
         a = SV.Ledger(self.path, "maya-gguf-q8.json", "deepseek-v4.1-flash", "UD-Q8_K_XL", prices=self.book)
         a.add(1_000_000, 900_000, 500_000, now=TUE_OFF)
         a.add(1_000_000, 0, 0, now=TUE_PEAK)
+        a.flush()                                             # (PLAN-disk-stall-writes: the count's file write is the
         self.assertAlmostEqual(a.summary()["usd"], 0.1 * 0.15 + 0.9 * 0.003 + 0.5 * 0.60 + 0.30, places=6)
         b = SV.Ledger(self.path, "maya-maya-m.json", "glm-5.3-flash", "Maya-M", prices=self.book)  # (another starts)
         self.assertEqual(b.summary()["start_usd"], 0.0)
         b.add(2_000_000, 1_000_000, 100_000, now=TUE_PEAK)                         # (no peak price for GLM)
+        b.flush()
         glm = 0.15 + 0.03 + 0.05
         r = b.report()
         self.assertAlmostEqual(r["usd"], a.summary()["usd"] + glm, places=6)
@@ -182,6 +184,8 @@ class Counting(unittest.TestCase):
         self.assertEqual(r["models"][1]["tokens"], {"input": 1_100_000, "cached": 900_000, "output": 500_000, "requests": 2})
         self.assertAlmostEqual(r["start"]["usd"], glm, places=6)
         self.assertEqual({p["model"] for p in r["prices"]}, {"deepseek-v4.1-flash", "glm-5.3-flash"})
+        a.close()
+        b.close()
 
     def test_hy4_flash_is_priced(self):
         # (the sidebar shows Saved only for a priced model: Hy4-flash had none, so its line never showed)
@@ -191,12 +195,14 @@ class Counting(unittest.TestCase):
         self.assertTrue(s["priced"])
         self.assertAlmostEqual(s["start_usd"], 0.6 * 0.035 + 0.4 * 0.0015 + 0.1 * 0.1405, places=6)
         self.assertEqual(h.report()["prices"][0]["api"], "Tencent")
+        h.close()
 
     def test_reused_never_above_the_prompt_and_unknown_models(self):
         q = SV.Ledger(self.path, "x.json", "no-such-model-9000", prices=self.book)
         q.add(100, 500, 10)
         self.assertEqual(q.report()["models"][0]["tokens"]["cached"], 100)
         self.assertEqual(q.summary(), {"usd": 0.0, "start_usd": 0.0, "priced": False})
+        q.close()
 
     def test_reset(self):
         a = SV.Ledger(self.path, "maya-maya-m.json", "glm-5.3-flash", prices=self.book)
@@ -259,6 +265,7 @@ class LedgerPath(unittest.TestCase):
             with redirect_stdout(out):
                 for _ in range(3):
                     led.add(10, 0, 5)
+                led.close()          # (PLAN-disk-stall-writes: the count's write is the writer thread's - the stop's)
             self.assertEqual(out.getvalue().count("could not save"), 1)
 
 
@@ -329,9 +336,11 @@ class OneLedgerPerInstall(unittest.TestCase):
     def test_two_configs_share_one_ledger(self):
         a = SV.Ledger(self.state, SV.entry_key("glm-5.3-flash", "Maya-M"), "glm-5.3-flash", "Maya-M", prices=self.book)
         a.add(1000, 0, 500, now=TUE_OFF)
+        a.flush()                     # (the count's file write is the writer thread's; the next start reads the file)
         b = SV.Ledger(self.state, SV.entry_key("deepseek-v4.1-flash", "UD-Q8_K_XL"),
                       "deepseek-v4.1-flash", "UD-Q8_K_XL", prices=self.book)
         b.add(2000, 0, 0, now=TUE_OFF)
+        b.flush()
         c = SV.Ledger(self.state, SV.entry_key("glm-5.3-flash", "Maya-M"), "glm-5.3-flash", "Maya-M", prices=self.book)
         self.assertEqual(set(c.doc["models"]), {SV.entry_key("glm-5.3-flash", "Maya-M"),
                                                 SV.entry_key("deepseek-v4.1-flash", "UD-Q8_K_XL")})
@@ -372,6 +381,7 @@ class OneLedgerPerInstall(unittest.TestCase):
         a = SV.Ledger(SV.state_path(self.root), SV.entry_key("glm-5.3-flash", "Maya-M"), "glm-5.3-flash",
                       "Maya-M", prices=self.book)
         a.add(1000, 0, 0, now=TUE_OFF)
+        a.flush()                     # (the count's file write is the writer thread's; a2's start reads the file)
         b = SV.Ledger(SV.state_path(beta), SV.entry_key("glm-5.3-flash", "Maya-M"), "glm-5.3-flash",
                       "Maya-M", prices=self.book)
         self.assertEqual(SV.tokens(b.doc["models"][SV.entry_key("glm-5.3-flash", "Maya-M")]["bands"])["input"], 0)
@@ -482,6 +492,7 @@ class Page(unittest.TestCase):
     def tearDown(self):
         self.httpd.shutdown()
         self.httpd.server_close()
+        self.svc.savings.close()      # (PLAN-disk-stall-writes: the count's writer thread ends with the test)
         self.tmp.cleanup()
 
     def req(self, method, path, body=None, headers=None):
@@ -507,6 +518,7 @@ class Page(unittest.TestCase):
         s, m = self.req("GET", "/metrics")
         self.assertEqual((m["savings"]["usd"], m["savings"]["priced"]), (r["usd"], True))
         self.assertIsNone(m["live"]["prompt_reused"])                     # (the Monitor's Context bar: idle now)
+        self.svc.savings.flush()                                          # (the count's file write is the writer's)
         self.assertTrue(json.loads((Path(self.tmp.name) / SV.FILE).read_text())["models"]["maya-maya-m.json"])
 
     def test_prices_from_the_page(self):
@@ -716,6 +728,7 @@ class OpenRouterPrices(unittest.TestCase):
         self.assertEqual(ref["peak"], 2.0)                                 # (the shipped table's peak factor stays)
         led.add(1_000_000, 0, 0, now=TUE_PEAK)
         self.assertAlmostEqual(led.summary()["start_usd"], 2 * 0.15, places=6)   # (peak hours: counted twice)
+        led.close()
 
     def test_a_list_that_holds_none_of_ours_is_refused(self):
         doc, why = SV.parse_openrouter(json.dumps({"data": [{"id": "other/thing", "pricing": {}}]}),
@@ -735,6 +748,7 @@ class OpenRouterPrices(unittest.TestCase):
         self.assertEqual(rep["prices_source"]["from"], "built-in")     # (the Savings line: built-in prices, <release>)
         self.assertEqual(rep["prices_source"]["release"], (ROOT / "VERSION").read_text().strip())
         self.assertEqual(led.price("glm-5.3-flash")["input"], 0.99)    # (the shipped table counts)
+        led.close()
 
     def test_on_fetches_once_a_day_on_a_thread_and_caches_with_its_time(self):
         self.repo_file.write_text(self.text("2026-10", 0.10))
