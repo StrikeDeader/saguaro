@@ -35,6 +35,10 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   sometimes crashing on the way out ("free(): invalid pointer"). The save is only a cache, so a failed one is now
   logged and skipped - the conversation is read again from the start next time - and the engine keeps running; the
   crash on exit is fixed as well. The log line now names the failed copy, to find why it fails on that PC.
+- **A two-card layer split saves the conversation when the second card is the one short of VRAM (issue #28).** The
+  failed save above came from the save itself: when the second card ran short, the first card's part of the
+  conversation was copied with the second card selected. Every save, restore and turn save of the first card's part
+  now runs on the first card, so the conversation is saved instead of read again.
 
 ### Saguaro 1.3.11 (2026-12-18)
 
