@@ -1849,6 +1849,15 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   add_test(NAME conversation_copy_streams_test COMMAND conversation_copy_streams_test)
   set_tests_properties(conversation_copy_streams_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
+  # #28: a failed snapshot copy reports its error and leaves the last-error slot clean (the stale "invalid argument"
+  # ended the engine at the next check()).  Needs a device (the slot contract is only observable where errors are
+  # clearable; with none visible the runtime latches cudaErrorNoDevice), else skips.
+  add_executable(conversation_copy_fail_quiet_test src/core/conversation_copy_fail_quiet_test.cpp)
+  target_include_directories(conversation_copy_fail_quiet_test PRIVATE include)
+  target_link_libraries(conversation_copy_fail_quiet_test PRIVATE strata_core ${_strata_gpu_runtime_target})
+  add_test(NAME conversation_copy_fail_quiet_test COMMAND conversation_copy_fail_quiet_test)
+  set_tests_properties(conversation_copy_fail_quiet_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(pinned_shared_test src/core/pinned_shared_test.cpp)
     target_link_libraries(pinned_shared_test PRIVATE strata_core ${_strata_gpu_runtime_target})
@@ -2008,6 +2017,13 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(conv_cache_test src/program/conv_cache_test.cpp)
   target_include_directories(conv_cache_test PRIVATE include)
   add_test(NAME conv_cache_test COMMAND conv_cache_test)
+  # #28: exit(1) under a ticking VramLive beat stops the beat before the statics are destroyed (header-only, CPU; the
+  # field SIGABRT was the beat's fn assigning into the destroyed VramLive's string vector after a failed save's exit)
+  add_executable(vram_live_exit_test src/program/vram_live_exit_test.cpp)
+  target_include_directories(vram_live_exit_test PRIVATE include)
+  target_link_libraries(vram_live_exit_test PRIVATE Threads::Threads)
+  add_test(NAME vram_live_exit_test COMMAND vram_live_exit_test)
+  set_tests_properties(vram_live_exit_test PROPERTIES TIMEOUT 60)
   # which window-size graph is freed when the next one does not fit (#3702; header-only, CPU)
   add_executable(window_evict_test src/core/window_evict_test.cpp)
   target_include_directories(window_evict_test PRIVATE include)

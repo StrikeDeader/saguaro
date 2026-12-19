@@ -249,7 +249,9 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error, bool cpu
     // Default handles both device allocations and device-mapped host pool aliases.
     const cudaError_t e = conversation_detail::copy_nonblocking(dst, src, n);
     if (e == cudaSuccess) return true;
-    error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
+    char where[160];   // (#28) name the copy that failed: the report said only "invalid argument", not which of a slot's parts
+    std::snprintf(where, sizeof where, " (dst=%p src=%p n=%zu)", dst, src, n);
+    error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e) + where;
     return false;
 }
 // the jobs together on threads when they can be (host_copy_threaded), else one by one as transfer();

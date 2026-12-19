@@ -19,6 +19,23 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.3.12 (unreleased)
+
+- **A slot's failed conversation save no longer ends the engine (issue #28).** On a 2-card layer split with elastic
+  slots and give on, a slot giving its VRAM to another conversation saves its conversation first; on the reporter's
+  rig the save's K/V copy failed - "conversation snapshot copy: invalid argument" - and the engine died twice over:
+  the failed copy's error stayed in the thread's last-error slot, and the next K/V stream reset's check found it -
+  "kv_stream: reset: invalid argument" - and exited; on some runs the exit then destroyed the VRAM heartbeat's state
+  under its detached 1 Hz thread, whose next tick assigned into the destroyed vector - "free(): invalid pointer",
+  SIGABRT. The save is a cache - the conversation is re-read from 0 next time - so it is now skipped and logged, the
+  give proceeds, and the engine lives: the copy reports its error and clears it from the slot (as the checkpoint
+  copy's out-of-memory fix, #3350, did for the prefill), and the heartbeat registers its stop with `atexit`, so no
+  tick runs once teardown starts, on every exit path. The failed copy's log line names it (dst/src/n) - the copy
+  itself still fails on that rig, and the named line is what a repro there identifies. Tests:
+  `conversation_copy_fail_quiet_test` (a failed copy leaves the last-error slot clean; needs a device, skips without
+  one) and `vram_live_exit_test` (an exit under a ticking heartbeat: the tick completes before the statics are
+  destroyed; CPU).
+
 ### Saguaro 1.3.11 (2026-12-18)
 
 - **AMD: the engine no longer opens the integrated chip it cannot run on.** An automatic start shows the engine only the
