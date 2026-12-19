@@ -4571,6 +4571,12 @@ class Service:
                     part.close()
             except Exception as e:  # noqa: BLE001 - ending anyway
                 print(f"[saguaro] stopping {type(part).__name__}: {e}", flush=True)
+        if self.savings is not None:   # (PLAN-disk-stall-writes: the queued counts land before os._exit skips atexit)
+            try:
+                self.savings.close()
+            except Exception as e:  # noqa: BLE001 - ending anyway
+                print(f"[saguaro] stopping: the token count did not land ({type(e).__name__}: {e})", flush=True)
+        flush_server_log()             # (the callers end with os._exit: the queued log lines first)
 
     def ensure_engine(self):
         """The engine running (the caller holds the FIFO): started again after an idle unload, or after it died in an
@@ -5011,6 +5017,7 @@ class Service:
             self.close_for_restart()
             from serve import telemetry
             telemetry.end_readers()
+            flush_server_log()                           # (os._exit skips atexit: the queued log lines first)
             os._exit(RESTART_EXIT)
 
     def _save_port(self, n: int):
@@ -5371,6 +5378,7 @@ class Service:
                                    "Saguaro is starting again with new engine settings")
             from serve import telemetry
             telemetry.end_readers()
+            flush_server_log()                           # (os._exit skips atexit: the queued log lines first)
             os._exit(RESTART_EXIT)
 
     def storage(self) -> dict | None:
@@ -8631,7 +8639,8 @@ class Service:
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
-            book = None                                 # (the savings' count: after the lock, it writes a file)
+            book = None                                 # (the savings' count: add() below queues it for the ledger's
+                                                         #  writer thread - a slow disk never waits on this request)
             with self.status_lock:
                 stat.at_engine = False
                 self.waiting.discard(stat)
@@ -8734,7 +8743,8 @@ class Service:
                     self.active -= 1
                 self.status["busy"] = self.active > 0
             if book is not None and self.savings is not None:
-                self.savings.add(*book)
+                self.savings.add(*book)     # (queued for the ledger's writer thread, PLAN-disk-stall-writes: the
+                                            #  "done" event below goes out without waiting on the count's file)
         was = parser.state
         for ev in with_lp(parser.finish(), was):
             yield "event", ev
@@ -11697,6 +11707,7 @@ def _restart_after_answer(delay: float = 0.5) -> None:
     end_spawned()
     from serve import telemetry
     telemetry.end_readers()
+    flush_server_log()                                   # (os._exit skips atexit: the queued log lines first)
     os._exit(RESTART_EXIT)
 
 
@@ -12210,30 +12221,78 @@ class ServerLogTee:
     """stdout as it was, and the same text appended to the run's log (where the engine already writes its own lines).
     This server only printed to the terminal, so a run whose window was closed - or that was started by a script - left
     no record of what it did: a request that waited minutes for its turn, an engine restarted mid-session, a queue that
-    stopped moving.  That record is what a report of a stuck server needs."""
+    stopped moving.  That record is what a report of a stuck server needs.
+
+    PLAN-disk-stall-writes (issue #16): the text goes to a queue and one writer thread - the log file (on the SSD)
+    and the terminal are both the writer's to block on, so a stalled writeback never stops a request's stream, the
+    event loop or any other chat.  The line order is the queue's (one writer, in order); the stop flushes
+    (flush_server_log / atexit)."""
+
+    MAX_QUEUED_BYTES = 16 << 20   # (the queue's ceiling: past it a write is counted, not kept, and the next
+                                  #  line written says how many were dropped - a full queue never blocks)
 
     def __init__(self, stream, handle):
         self.stream, self.handle = stream, handle
-        self.lock = threading.Lock()
+        self.q = queue.SimpleQueue()
+        self._lock = threading.Lock()  # (the queued bytes and the dropped count; never held across a write)
+        self._queued = 0
+        self._dropped = 0
+        self.thread = threading.Thread(target=self._loop, name="saguaro-log-writer", daemon=True)
+        self.thread.start()
+
+    def _out(self, text):
+        try:
+            self.handle.write(text)
+        except (OSError, ValueError):        # the log went away: the terminal still gets the line
+            pass
+        try:
+            self.stream.write(text)
+            self.stream.flush()              # (the stream is block-buffered on a pipe: without this the line
+        except (OSError, ValueError):        #  sits in the buffer until it fills - print(flush=True) has
+            pass                             #  already returned by the time the writer gets here)
+
+    def _loop(self):
+        while True:
+            item = self.q.get()
+            if isinstance(item, threading.Event):   # (a drain's marker: every line queued before it is written)
+                try:
+                    self.handle.flush()
+                except (OSError, ValueError):
+                    pass
+                item.set()
+                continue
+            with self._lock:
+                self._queued -= len(item)
+                dropped, self._dropped = self._dropped, 0
+            if dropped:
+                self._out(f"[saguaro] log: {dropped} write(s) of this server's text were dropped: the disk was "
+                          f"behind by more than {self.MAX_QUEUED_BYTES >> 20} MiB\n")
+            self._out(item)
 
     def write(self, text):
-        with self.lock:
-            try:
-                self.handle.write(text)
-            except (OSError, ValueError):                # the log went away: the terminal still gets the line
-                pass
-        return self.stream.write(text)
+        if not text:
+            return 0
+        with self._lock:                     # (a stalled disk never waits on this: the queue is the writer's to
+            if self._queued + len(text) > self.MAX_QUEUED_BYTES:   # pace, and a full one drops, never blocks)
+                self._dropped += 1
+                return len(text)
+            self._queued += len(text)
+            self.q.put(text)                 # (inside the lock: the queue's order is the order the bytes were counted)
+        return len(text)
 
     def flush(self):
-        try:
-            self.stream.flush()
-        except (OSError, ValueError):
-            pass
-        with self.lock:
-            try:
-                self.handle.flush()
-            except (OSError, ValueError):
-                pass
+        # (nothing here: the writer flushes after every line, and flushing the stream from the caller's thread
+        #  would put the request path back on the disk - stdout redirected to a file on the stalled SSD; the stop's
+        #  flush is flush_server_log())
+        pass
+
+    def drain(self, timeout: float = 5.0) -> bool:
+        """The stop: every line queued so far is written (file and terminal) when this returns.  False when the
+        writer was still behind a stalled disk when the time was up - it goes on behind.  The writer stays up: a
+        line said after the drain (a later stop line, atexit's) is still written."""
+        done = threading.Event()
+        self.q.put(done)
+        return done.wait(timeout)
 
     def __getattr__(self, name):
         return getattr(self.stream, name)
@@ -12262,9 +12321,21 @@ class StampedStdout:
         return getattr(self.stream, name)
 
 
+_SERVER_LOG_TEE: ServerLogTee | None = None      # (the run's tee, for flush_server_log at the stop)
+
+
+def flush_server_log(timeout: float = 5.0) -> bool:
+    """PLAN-disk-stall-writes: the server's own log lines - queued for the writer thread so a stalled disk never
+    stops a request - are all on the file (and the terminal) when this returns.  True when they are; False when the
+    writer was still behind (it goes on behind the exit).  No tee: nothing to flush."""
+    tee = _SERVER_LOG_TEE
+    return tee is None or tee.drain(timeout)
+
+
 def tee_server_log(path: str) -> None:
     """This server's own lines (`[saguaro] ...`) go to `path` as well as this terminal (SAGUARO_SERVER_LOG=0: terminal
     only).  The engine's stderr is already appended there, so the file tells both sides of a request."""
+    global _SERVER_LOG_TEE
     path = os.path.abspath(path)
     if not path or isinstance(sys.stdout, ServerLogTee) or isinstance(getattr(sys.stdout, "stream", None), ServerLogTee):
         return
@@ -12276,8 +12347,11 @@ def tee_server_log(path: str) -> None:
     print(f"[saguaro] this server's lines go to {path} too", flush=True)
     if isinstance(sys.stdout, StampedStdout):           # (the tee under the stamps: the file gets the times too)
         sys.stdout.stream = ServerLogTee(sys.stdout.stream, handle)
+        _SERVER_LOG_TEE = sys.stdout.stream
     else:
         sys.stdout = ServerLogTee(sys.stdout, handle)
+        _SERVER_LOG_TEE = sys.stdout
+    atexit.register(flush_server_log)                   # (the stop's flush, whatever way the process ends)
 
 
 def supervisor_name() -> str | None:
@@ -13075,6 +13149,9 @@ def main() -> int:
         #  open_ledger, and serve/test_savings.py pins the wiring)
         svc.savings = savings.open_ledger(p, svc.model, q, names=(svc.model_name_pretty, svc.model_quant),
                                           supervised=bool(supervisor), cfg_value=cfg.get("live_prices"))
+        import atexit
+        atexit.register(svc.savings.close)               # (PLAN-disk-stall-writes: the stop's last word - the counts
+                                                         #  add() queued land in the file before the process ends)
         threading.Thread(target=svc.finish_delete, daemon=True).start()   # (the model before, if the page deleted it)
         for alias, shadowed in svc.alias_collisions():   # F11 (review N2): an alias that is another installed
             print(f"[saguaro] warning: alias \"{alias}\" is also {shadowed}'s name - the gate answers the loaded "
@@ -13203,6 +13280,12 @@ def main() -> int:
             vision.close()
         if hub is not None:
             hub.close()
+        if svc.savings is not None:
+            try:
+                svc.savings.close()      # (PLAN-disk-stall-writes: the run's queued counts land before the stop ends)
+            except Exception as e:       # noqa: BLE001 - a count file that cannot be written is said, never fatal
+                print(f"[saguaro] stopping: the token count did not land ({type(e).__name__}: {e})", flush=True)
+        flush_server_log()               # (PLAN-disk-stall-writes: the stop's log lines are on the file before it ends)
     except KeyboardInterrupt:                          # a second Ctrl+C: at once
         print("[saguaro] stopped at once: the engine ends as its input closes", flush=True)
         return 130

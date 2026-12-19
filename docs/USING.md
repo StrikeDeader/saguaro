@@ -375,6 +375,10 @@ What else to pick, per workload:
 - **a small PC** (16/32 GB): `--session-saves evict` (one save per conversation instead of one per turn) with a
   modest `SAGUARO_WRITE_BUDGET_GIB`; keep the exit save on - on a small box it is the durable write that survives
   an unclean end.
+- **a slow disk for the session folder** (a SATA SSD, a USB drive): `SAGUARO_DIRTY_CAP_MB` (512 by default) keeps the
+  saves' unwritten data from piling up past what the disk takes - the folder's writer waits for the disk instead of
+  the server's own small writes (its log, the token count) waiting behind gigabytes of it, which stalled every chat
+  for up to ~30 s in issue #16's 8-chat run. A smaller value bounds it tighter; `0` leaves it to the kernel.
 
 These switches are the Qwen engines' (engines/qfn): the session-dir machinery lives in `engines/qfn/src/core`
 (`session_dir.cpp`, `session_log.cpp`). The other engines (GLM/DS4, Hy4, IK2, Ling, MM3) have their own save

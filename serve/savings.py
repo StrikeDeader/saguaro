@@ -642,7 +642,15 @@ def tokens(bands: dict) -> dict:
 
 class Ledger:
     """The running model's count (`key`: entry_key(model, quant) - the model + quant, not a config's file name) and
-    the others' from the file; one lock for both."""
+    the others' from the file; one lock for both.
+
+    PLAN-disk-stall-writes (issue #16): a finished request's count (`add`) never waits on the file - the totals are
+    kept in memory and the write goes to this ledger's writer thread, coalesced (the latest totals win), at most
+    every SAVE_EVERY_S seconds and at the stop (close/flush), atomically as before (temporary file + replace).  A
+    request path that blocked on a slow disk's write stalled every chat on it; the settings paths (set_price,
+    set_live, reset) still write at once - a person asked for that, not a client mid-stream."""
+
+    SAVE_EVERY_S = 5.0                        # (the writer writes at most this often: coalescing window)
 
     def __init__(self, path: Path | None, key: str, model: str, quant: str | None = None,
                  names: tuple | None = None, prices: PriceBook | None = None,
@@ -654,6 +662,16 @@ class Ledger:
         self.supervised = bool(supervised)    # (a supervisor owns the configs: the switch's choice goes to the ledger file)
         self.book = prices if prices is not None else PriceBook(self.path.parent if self.path else None, live=live)
         self.lock = threading.Lock()
+        self._cv = threading.Condition(self.lock)   # (the writer thread waits on it; `with self.lock` and `with
+                                                     #  self._cv` are the same lock)
+        self._io_lock = threading.Lock()      # (one file write at a time: the writer thread's and a settings save's)
+        self._pending = False                 # (add() queued a count the file does not hold yet)
+        self._doc_gen = 0                     # (bumped by every change of the doc: a write that raced one writes again)
+        self._force = False                   # (flush(): write what is queued now, delay or not)
+        self._closed = False                  # (close(): the last write, then the writer ends)
+        self._writing = False                 # (the writer is inside its file write now)
+        self._last_save = 0.0
+        self._writer: threading.Thread | None = None
         self.save_failed = False                      # (one log line for a file that cannot be written, not one per request)
         self.started = time.time()
         self.start = zero()
@@ -704,7 +722,7 @@ class Ledger:
                 self.doc["prices"].pop(model, None)
             else:
                 self.doc["prices"][model] = check_price(model, p)
-            self._save()
+        self._save_now()
 
     def set_live(self, on: bool):
         """Settings > Savings: update the prices from OpenRouter once a day, or not (the shipped table only).
@@ -725,7 +743,7 @@ class Ledger:
             if self.path is not None:
                 with self.lock:
                     self.doc["live_prices"] = on
-                    self._save()
+                self._save_now()
         elif self.config is not None:
             try:
                 p = Path(self.config)
@@ -764,7 +782,9 @@ class Ledger:
         return {}
 
     def add(self, prompt_tokens: int, reused: int, output: int, now: float | None = None):
-        """One finished request: `prompt_tokens` in all, `reused` of them from the conversation cache, `output` written."""
+        """One finished request: `prompt_tokens` in all, `reused` of them from the conversation cache, `output` written.
+        The count is kept in memory here; the file write goes to the writer thread (PLAN-disk-stall-writes: the
+        request's stream and its `done` never wait on a disk that is behind)."""
         now = time.time() if now is None else now
         reused = max(0, min(int(reused or 0), int(prompt_tokens or 0)))
         fresh = max(0, int(prompt_tokens or 0) - reused)
@@ -775,22 +795,124 @@ class Ledger:
                 c["cached"] += reused
                 c["output"] += int(output or 0)
                 c["requests"] += 1
-            self._save()
+            self._doc_gen += 1
+            if self.path is not None and not self._closed:
+                self._pending = True
+                self._ensure_writer()
+            self._cv.notify_all()
+
+    def _ensure_writer(self):
+        """The writer thread up (the first count that needs the file starts it; a ledger that only ever reads never
+        spawns one).  Called with the lock held."""
+        if self._writer is None and not self._closed:
+            self._writer = threading.Thread(target=self._save_loop, name="saguaro-savings", daemon=True)
+            self._writer.start()
+
+    def _save_loop(self):
+        """The writer thread: the counts as they stand, at most every SAVE_EVERY_S seconds, coalesced - everything
+        queued by then goes in the one write (the latest totals win).  A change of the doc during a write (another
+        request's count, a settings save) makes the next write follow at once's end; the stop (close) writes what is
+        left and ends."""
+        while True:
+            with self._cv:
+                while not self._pending:
+                    if self._closed:
+                        return
+                    self._cv.wait(0.5)
+                if self._closed and not self._pending:
+                    return
+                wait_s = self.SAVE_EVERY_S - (time.time() - self._last_save)
+                if wait_s > 0 and not (self._force or self._closed):
+                    self._cv.wait(wait_s)
+                    continue
+                gen, doc = self._doc_gen, json.dumps(self.doc, indent=1)
+                self._writing = True
+            self._write_doc(doc)
+            with self._cv:
+                self._writing = False
+                self._last_save = time.time()
+                if self._doc_gen == gen:      # (nothing changed under the write: the file holds every count)
+                    self._pending = False
+                self._cv.notify_all()
+
+    def flush(self, timeout: float = 30.0) -> bool:
+        """Write whatever add() has queued now (the stop's last word, and the tests'): one coalesced write for
+        everything queued, the delay waited out or not.  True when the file holds every count; False when the write
+        was still running when the time was up (the writer goes on with it)."""
+        with self._cv:
+            if self._writer is None:
+                return True
+            self._force = True
+            self._cv.notify_all()
+            end = time.time() + timeout
+            try:
+                while self._pending or self._writing:
+                    left = end - time.time()
+                    if left <= 0:
+                        return False
+                    self._cv.wait(left)
+                return True
+            finally:
+                self._force = False   # (a timed-out flush too: later counts go back to the coalescing window)
+
+    def close(self):
+        """The stop: write whatever is queued (coalesced), then end the writer.  Idempotent; the server's shutdown
+        and atexit call this - the file then holds every count of the run."""
+        with self._cv:
+            if self._writer is None:
+                self._closed = True
+                return
+            self._closed = True
+            self._cv.notify_all()
+            writer = self._writer
+        writer.join(30.0)          # (the write is the disk's to pace; a stop waits for it, but never for ever)
+
+    def _save_now(self, timeout: float = 30.0) -> bool:
+        """A settings change (set_price, set_live, reset): queued like a count and written by the same writer thread
+        - one writer, so no two writes ever race - and waited for: the file holds the change when this returns
+        (a person asked for it; today's synchronous write blocked just as long, and no longer on a stalled disk
+        than it did).  False when the write was still running when the time was up.  The caller holds no lock."""
+        with self.lock:
+            self._doc_gen += 1
+            if self.path is None or self._closed:
+                return True
+            self._pending = True
+            self._ensure_writer()
+            self._cv.notify_all()
+        return self.flush(timeout)
 
     def _save(self):
         if self.path is None:
             return
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)   # (the install's state folder: made at the first save)
-            tmp = self.path.with_name(self.path.name + ".tmp")
-            tmp.write_text(json.dumps(self.doc, indent=1), encoding="utf-8")
-            os.replace(tmp, self.path)
-            self.save_failed = False
-        except OSError as e:
-            if not self.save_failed:
-                print(f"[saguaro] could not save the token count ({self.path.name}): {e}; the count is kept in memory "
-                      "(SAGUARO_SAVINGS_PATH names another file, 'off' keeps none)", flush=True)
-            self.save_failed = True
+        with self._io_lock:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)   # (the install's state folder: made at the first save)
+                tmp = self.path.with_name(self.path.name + ".tmp")
+                tmp.write_text(json.dumps(self.doc, indent=1), encoding="utf-8")
+                os.replace(tmp, self.path)
+                self.save_failed = False
+            except OSError as e:
+                if not self.save_failed:
+                    print(f"[saguaro] could not save the token count ({self.path.name}): {e}; the count is kept in memory "
+                          "(SAGUARO_SAVINGS_PATH names another file, 'off' keeps none)", flush=True)
+                self.save_failed = True
+        self._last_save = time.time()
+
+    def _write_doc(self, doc: str):
+        """One write of a snapshot (the writer thread's): the temporary file and the replace, as _save does.  A
+        failure is said once (save_failed), the count stays in memory."""
+        with self._io_lock:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.path.with_name(self.path.name + ".tmp")
+                tmp.write_text(doc, encoding="utf-8")
+                os.replace(tmp, self.path)
+                self.save_failed = False
+            except OSError as e:
+                if not self.save_failed:
+                    print(f"[saguaro] could not save the token count ({self.path.name}): {e}; the count is kept in memory "
+                          "(SAGUARO_SAVINGS_PATH names another file, 'off' keeps none)", flush=True)
+                self.save_failed = True
 
     def summary(self) -> dict:
         """The sidebar's line (GET /metrics, every second): the total saved and this start's."""
@@ -845,4 +967,4 @@ class Ledger:
                                                  if self.names and self.names[0] else {})}}}
             self.start = zero()
             self.started = time.time()
-            self._save()
+        self._save_now()
