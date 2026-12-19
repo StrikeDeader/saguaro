@@ -12212,30 +12212,57 @@ class ServerLogTee:
     """stdout as it was, and the same text appended to the run's log (where the engine already writes its own lines).
     This server only printed to the terminal, so a run whose window was closed - or that was started by a script - left
     no record of what it did: a request that waited minutes for its turn, an engine restarted mid-session, a queue that
-    stopped moving.  That record is what a report of a stuck server needs."""
+    stopped moving.  That record is what a report of a stuck server needs.
+
+    PLAN-disk-stall-writes (issue #16): the text goes to a queue and one writer thread - the log file (on the SSD)
+    and the terminal are both the writer's to block on, so a stalled writeback never stops a request's stream, the
+    event loop or any other chat.  The line order is the queue's (one writer, in order); the stop flushes
+    (flush_server_log / atexit)."""
 
     def __init__(self, stream, handle):
         self.stream, self.handle = stream, handle
-        self.lock = threading.Lock()
+        self.q = queue.Queue()
+        self._stop = object()
+        self.thread = threading.Thread(target=self._loop, name="saguaro-log-writer", daemon=True)
+        self.thread.start()
 
-    def write(self, text):
-        with self.lock:
+    def _loop(self):
+        while True:
+            text = self.q.get()
+            if text is self._stop:
+                try:
+                    self.handle.flush()          # (the stop: whatever the handle buffered is on the file)
+                except (OSError, ValueError):
+                    pass
+                return
             try:
                 self.handle.write(text)
-            except (OSError, ValueError):                # the log went away: the terminal still gets the line
+            except (OSError, ValueError):        # the log went away: the terminal still gets the line
                 pass
-        return self.stream.write(text)
+            try:
+                self.stream.write(text)
+                self.stream.flush()              # (the stream is block-buffered on a pipe: without this the line
+            except (OSError, ValueError):        #  sits in the buffer until it fills - print(flush=True) has
+                pass                             #  already returned by the time the writer gets here)
+
+    def write(self, text):
+        self.q.put(text)                         # (the writer's to pace: a stalled disk never waits on this)
+        return len(text)
 
     def flush(self):
+        # (the queue is the writer thread's to drain - waiting here would put the request path back on the disk;
+        #  the stop's flush is flush_server_log())
         try:
             self.stream.flush()
         except (OSError, ValueError):
             pass
-        with self.lock:
-            try:
-                self.handle.flush()
-            except (OSError, ValueError):
-                pass
+
+    def drain(self, timeout: float = 5.0) -> bool:
+        """The stop: every line queued so far is written (file and terminal) when this returns.  False when the
+        writer was still behind a stalled disk when the time was up - it goes on behind the exit."""
+        self.q.put(self._stop)
+        self.thread.join(timeout)
+        return not self.thread.is_alive()
 
     def __getattr__(self, name):
         return getattr(self.stream, name)
@@ -12264,9 +12291,21 @@ class StampedStdout:
         return getattr(self.stream, name)
 
 
+_SERVER_LOG_TEE: ServerLogTee | None = None      # (the run's tee, for flush_server_log at the stop)
+
+
+def flush_server_log(timeout: float = 5.0) -> bool:
+    """PLAN-disk-stall-writes: the server's own log lines - queued for the writer thread so a stalled disk never
+    stops a request - are all on the file (and the terminal) when this returns.  True when they are; False when the
+    writer was still behind (it goes on behind the exit).  No tee: nothing to flush."""
+    tee = _SERVER_LOG_TEE
+    return tee is None or tee.drain(timeout)
+
+
 def tee_server_log(path: str) -> None:
     """This server's own lines (`[saguaro] ...`) go to `path` as well as this terminal (SAGUARO_SERVER_LOG=0: terminal
     only).  The engine's stderr is already appended there, so the file tells both sides of a request."""
+    global _SERVER_LOG_TEE
     path = os.path.abspath(path)
     if not path or isinstance(sys.stdout, ServerLogTee) or isinstance(getattr(sys.stdout, "stream", None), ServerLogTee):
         return
@@ -12278,8 +12317,11 @@ def tee_server_log(path: str) -> None:
     print(f"[saguaro] this server's lines go to {path} too", flush=True)
     if isinstance(sys.stdout, StampedStdout):           # (the tee under the stamps: the file gets the times too)
         sys.stdout.stream = ServerLogTee(sys.stdout.stream, handle)
+        _SERVER_LOG_TEE = sys.stdout.stream
     else:
         sys.stdout = ServerLogTee(sys.stdout, handle)
+        _SERVER_LOG_TEE = sys.stdout
+    atexit.register(flush_server_log)                   # (the stop's flush, whatever way the process ends)
 
 
 def supervisor_name() -> str | None:
@@ -13213,6 +13255,7 @@ def main() -> int:
                 svc.savings.close()      # (PLAN-disk-stall-writes: the run's queued counts land before the stop ends)
             except Exception as e:       # noqa: BLE001 - a count file that cannot be written is said, never fatal
                 print(f"[saguaro] stopping: the token count did not land ({type(e).__name__}: {e})", flush=True)
+        flush_server_log()               # (PLAN-disk-stall-writes: the stop's log lines are on the file before it ends)
     except KeyboardInterrupt:                          # a second Ctrl+C: at once
         print("[saguaro] stopped at once: the engine ends as its input closes", flush=True)
         return 130

@@ -13,6 +13,7 @@ against the mock engine, no GPU:
 """
 from __future__ import annotations
 
+import io
 import json
 import sys
 import tempfile
@@ -25,7 +26,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import savings as SV  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import ByteTokenizer, MockEngine, Service  # noqa: E402
+from serve.server import ByteTokenizer, MockEngine, ServerLogTee, Service  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -127,6 +128,103 @@ class SavingsOffTheRequestPath(unittest.TestCase):
             doc = json.loads(self.path.read_text())
             self.assertEqual(doc["prices"]["glm-5.3-flash"]["input"], 1.0)
             led.close()
+
+
+class SlowHandle:
+    """A fake slow log file: every write sleeps `delay` seconds first (the SSD's writeback behind the server's own
+    log line), then records the text.  Counts the writes that went through."""
+
+    def __init__(self, delay: float = 0.2, block: threading.Event | None = None):
+        self.delay, self.parts = delay, []
+        self.block = block
+        self.lock = threading.Lock()
+
+    def write(self, text):
+        if self.block is not None:
+            self.block.wait(10)
+        time.sleep(self.delay)
+        with self.lock:
+            self.parts.append(text)
+        return len(text)
+
+    def flush(self):
+        pass
+
+
+class BufferedStream:
+    """A stdout that is block-buffered like a pipe is: write() fills a buffer, the text is visible only after
+    flush().  The shape a queued writer must not leave lines in - print(flush=True) returns before the writer
+    thread gets to the stream, so the writer's own flush is what puts the line where a reader sees it."""
+
+    def __init__(self):
+        self.buffer, self.visible = [], []
+
+    def write(self, text):
+        self.buffer.append(text)
+        return len(text)
+
+    def flush(self):
+        self.visible.extend(self.buffer)
+        self.buffer.clear()
+
+    def writable(self):
+        return True
+
+
+class LogOffTheRequestPath(unittest.TestCase):
+    def test_a_log_write_never_waits_on_the_file(self):
+        """The reported shape: the log file is on the stalled SSD.  The server's lines are queued for the writer
+        thread - write() returns at once however slow (or blocked) the file is - and every line lands, in order."""
+        handle = SlowHandle(0.2)
+        tee = ServerLogTee(io.StringIO(), handle)
+        lines = [f"[saguaro] line {i}\n" for i in range(30)]
+        t0 = time.monotonic()
+        for ln in lines:
+            tee.write(ln)
+            tee.flush()                       # (print(..., flush=True): the flush must not put the path back on the disk)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.1, "the log write waited on the file: the request path stalls again")
+        self.assertTrue(tee.drain(10))
+        self.assertEqual(handle.parts, lines)          # (all the lines, in order)
+
+    def test_a_blocked_file_stops_nothing_and_the_order_holds(self):
+        """A write that is stuck outright (the disk gone): later lines are still queued at once, and when the file
+        comes back every line is there - the per-writer order and the whole set intact, from several threads."""
+        block = threading.Event()
+        handle = SlowHandle(0.0, block=block)
+        stream = io.StringIO()
+        tee = ServerLogTee(stream, handle)
+
+        def worker(k):
+            for i in range(25):
+                tee.write(f"w{k}-{i}\n")
+
+        threads = [threading.Thread(target=worker, args=(k,)) for k in range(4)]
+        t0 = time.monotonic()
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(5)
+        self.assertLess(time.monotonic() - t0, 1.0, "a blocked log file stopped the writers")
+        block.set()
+        self.assertTrue(tee.drain(10))
+        self.assertEqual(len(handle.parts), 100)
+        for k in range(4):
+            self.assertEqual([p for p in handle.parts if p.startswith(f"w{k}-")],
+                             [f"w{k}-{i}\n" for i in range(25)])
+        self.assertEqual(stream.getvalue().count("\n"), 100)   # (the terminal got them all too)
+
+    def test_a_queued_line_reaches_a_block_buffered_stream(self):
+        """The writer thread flushes the stream after every line: a line queued by print(...) is visible to a
+        reader of the stream without anyone flushing again (the buffer-stall shape: the line would otherwise sit
+        in the buffer until it filled - the start's lines, and the `ready:` line with them, never arriving)."""
+        stream = BufferedStream()
+        tee = ServerLogTee(stream, io.StringIO())
+        lines = [f"[saguaro] line {i}\n" for i in range(10)]
+        for ln in lines:
+            print(ln, end="", file=tee, flush=True)   # (the flush here returns before the writer is there)
+        self.assertTrue(tee.drain(10))
+        self.assertEqual("".join(stream.visible), "".join(lines))   # (every line made it past the buffer, in order)
 
 
 if __name__ == "__main__":
