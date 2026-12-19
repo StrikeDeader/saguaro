@@ -13396,6 +13396,14 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (f.slot >= 0) return *bslot_ss[k][(size_t) f.slot];
             return k == 0 ? ss : stages[k - 1]->ss;
         };
+        // #28: the card stage 0's session lives on - the one its snapshot copies must run under.  The main
+        // context's (SAGUARO_PRIMARY_DEVICE; a layer split refuses a non-zero primary, so there it is 0,
+        // the card eslot_dev(0) names), or - a --batch slot's conversation - the card its stage-0 session
+        // was carved on (the slot carves: device 0, as eslot_dev(0) says).  The park/save/restore paths
+        // below run beside callers that have selected another card (solo_vram_fit's OnDevice(eslot_dev(k)),
+        // the card that ran short): without this the stage-0 copies ran on the caller's card and failed
+        // with "invalid argument" (issue #28's crash).
+        auto stage0_dev = [&](const ParkFrom& f) { return f.slot < 0 ? primary_device : 0; };
         // a slot without its own drafter (no --batch-mtp) saves the main drafter's K/V in its place: drafts only
         // propose, and it is what that conversation drafts with after copy_from_slot too
         auto park_draft = [&](const ParkFrom& f) -> const strata::core::QsaState* {
@@ -13978,6 +13986,15 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 stage_estimate += b;
             }
+            // #28 (issue #28): every stage-0 snapshot call below - the bytes estimate, the retained-K/V
+            // capture estimate, the adopted capture's K/V count, the capture itself and the save with its
+            // sync - runs with stage 0's card current (stage0_dev), not the caller's: this park runs beside
+            // callers that have selected the card that ran short (solo_vram_fit's OnDevice(eslot_dev(k))),
+            // and the stage-0 copies failed there with "invalid argument" (ref/issue-28-p40-repro.md).
+            // The scope also covers the later stages' loop below, which selects each stage's own device
+            // inside it, and the host-only RAM admission between the estimate and the capture, which no
+            // device touches.
+            const strata::core::OnDevice on0(stage0_dev(f));
             size_t estimate = 0;
             if (!strata::core::conversation_snapshot_bytes(view, park_ss(f, 0), g, draft0, estimate, err)) {
                 std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (%s)\n", err.c_str());
