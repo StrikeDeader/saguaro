@@ -30,7 +30,6 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   save at once and, every 512 MiB, waits for the disk itself (`SAGUARO_DIRTY_CAP_MB`, `0` off), so unwritten data
   cannot pile up; on an NVMe the waits return at once. The before/after on a slow disk is still to be measured on
   a card.
-
 - **Mac: sampling settings now take effect.** On Macs, sampling settings (temperature, top-p/top-k/min-p, seeds,
   repetition/presence/frequency penalties) now take effect; before, Metal answered greedy only. A Metal request now
   runs the shared host sampler (`host_sampler.hpp`), which mirrors the CUDA kernels' sampled path, instead of greedy.
