@@ -786,6 +786,7 @@ Verifier::~Verifier() {
     if (tap_scratch_) cudaFree(tap_scratch_);
     if (h_tap_) cudaFreeHost(h_tap_);
     if (logit_bias_device_) cudaFree(logit_bias_device_);
+    if (b_hist_d_) cudaFree(b_hist_d_);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
@@ -4956,15 +4957,49 @@ void Verifier::note_never_rang(int64_t layer, cudaError_t q) const {
                  q == cudaSuccess ? "graph finished" : cudaGetErrorString(q));
 }
 
+// The batch window's rows, sampled on the last stage once its window has run: a slot's row draws
+// Philox(seed, position), as the solo window's draw for that position, and its penalties count over the slot's own
+// window - the slot's tokens (set_slot_history), then its rows of this window up to t (penalty_rows' rule), capped
+// at 4096 (generate.cpp's: the most a solo window counts), the same window the solo sample_tokens counts.  A greedy
+// request without penalties keeps the graph's pick (#9485: NaN/tiny temperature too); a penalised one - greedy or
+// sampled - is drawn here, penalties and all, so the loop guard's escalation reaches a batch slot.
 bool Verifier::sample_rows(int S, std::string& err) {
+    constexpr int kPenaltyWindowCap = 4096;
     bool any = false;
+    std::vector<int32_t> hrow;
     for (int t = 0; t < S; ++t) {
-        strata::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
-        if (strata::kernels::sampler_greedy_request(sp)) continue;   // #9485: NaN/tiny temperature too - the greedy pick is the graph's
+        const int b = last_rows_[t];
+        strata::kernels::SamplerParams sp = slot_sp_[(size_t) b];
         sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
-        sp.penalty_last_n = 0;
-        strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, nullptr, 0, sp,
-                                       m_out_ + t, cs_);
+        const auto hs = (size_t) b < slot_hist_.size() ? slot_hist_[(size_t) b]
+                                                       : std::pair<const int32_t*, int64_t>{nullptr, 0};
+        const int h = std::min(sp.penalty_last_n, kPenaltyWindowCap);
+        const bool pen = h > 0 && hs.first != nullptr;
+        if (strata::kernels::sampler_greedy_request(sp) && !pen) continue;   // the greedy pick is the graph's
+        if (pen) {
+            int first = t;
+            while (first > 0 && last_rows_[first - 1] == b) --first;
+            const int n_win = t - first + 1;   // the slot's rows of this window up to t
+            hrow.resize((size_t) h);
+            std::vector<int32_t> all((size_t) n_win * (size_t) h);
+            strata::kernels::penalty_rows(hs.first, hs.second, last_tokens_ + first, n_win, h, all.data());
+            std::copy(all.end() - h, all.end(), hrow.begin());
+            if (b_hist_d_ == nullptr &&
+                cudaMalloc((void**) &b_hist_d_, (size_t) kPenaltyWindowCap * sizeof(int32_t)) != cudaSuccess) {
+                err = "verify batch: the penalty window allocation failed";
+                return false;
+            }
+            if (cudaMemcpyAsync(b_hist_d_, hrow.data(), (size_t) h * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) !=
+                cudaSuccess) {
+                err = "verify batch: the penalty window copy failed";
+                return false;
+            }
+            sp.penalty_last_n = h;
+        } else {
+            sp.penalty_last_n = 0;
+        }
+        strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_,
+                                       pen ? b_hist_d_ : nullptr, pen ? h : 0, sp, m_out_ + t, cs_);
         any = true;
     }
     if (any && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
@@ -5005,8 +5040,8 @@ bool Verifier::metal_sample(int T, int64_t pos0, int32_t* out, std::string& err)
 }
 
 // sample_rows on Metal, run inside batch_launch_rows (the window has run): a sampled slot's row draws Philox(seed,
-// its position), as on CUDA.  Unlike CUDA's sample_rows (penalty_last_n = 0), a slot's penalties apply here when the
-// engine handed over its history (set_slot_history): row t's window is the slot's tokens, then its rows of this
+// its position), as on CUDA.  A slot's penalties apply here when the engine handed over its history
+// (set_slot_history), as on CUDA's sample_rows: row t's window is the slot's tokens, then its rows of this
 // window up to t (penalty_rows' rule), so the loop guard's short repetition penalty takes effect on a batch slot.
 // A greedy slot without penalties keeps the window's pick.
 bool Verifier::metal_sample_rows(int S, const int* rows, const int32_t* tokens, const int64_t* pos, std::string& err) {
