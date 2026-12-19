@@ -35,6 +35,12 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   `conversation_copy_fail_quiet_test` (a failed copy leaves the last-error slot clean; needs a device, skips without
   one) and `vram_live_exit_test` (an exit under a ticking heartbeat: the tick completes before the statics are
   destroyed; CPU).
+- **A two-card layer split saves the conversation when the second card is the one short of VRAM (issue #28).** The
+  "invalid argument" above came from the save itself: when the second card ran short, the first card's part of the
+  conversation was copied with the second card selected, so the copy failed, and the conversation was read again
+  from the start on its next turn. Every save, restore and turn save of the first card's part now runs on the first
+  card, so the conversation is saved instead of read again. Test: `park_stage0_device_test` (CPU, reads the engine's
+  source).
 
 ### Saguaro 1.3.11 (2026-12-18)
 

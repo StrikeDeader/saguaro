@@ -117,6 +117,7 @@ bool lambda_region(const std::vector<Line>& a, const char* needle, int& start, i
 // touches and are skipped.
 struct Site {
     int line = 0;
+    size_t col = 0;
     std::string name;
     std::string args;
 };
@@ -138,6 +139,7 @@ std::vector<Site> sites(const std::vector<Line>& a, int from, int to) {
             if (skip_it) continue;
             Site s;
             s.line = i;
+            s.col = p;
             s.name = id;
             // the arguments: from the '(' after the name to its match, across lines (nested
             // parentheses are part of the arguments and are kept)
@@ -172,15 +174,38 @@ std::vector<int> decl_lines(const std::vector<Line>& a, int from, int to) {
     return out;
 }
 
-// True when an OnDevice declaration at line L encloses the call at line C (every line from L to C
-// at least as deeply braced as L) and, when `needle` is given, its line mentions it.
-bool under(const std::vector<Line>& a, const std::vector<int>& decls, int c_line, const char* needle) {
+// True when an OnDevice declaration at line L encloses the call at line C: the brace depth at the
+// declaration is never undercut on the way to the call, character by character (a `} else {` or
+// `} {` between them closes the declaration's block even though both lines start equally deep),
+// and, when `needle` is given, the declaration's line mentions it.
+int depth_at(const std::vector<Line>& a, int line, size_t col) {
+    int d = a[line].depth;
+    for (size_t k = 0; k < col && k < a[line].code.size(); ++k) {
+        if (a[line].code[k] == '{') ++d;
+        else if (a[line].code[k] == '}') --d;
+    }
+    return d;
+}
+bool encloses(const std::vector<Line>& a, int L, size_t lcol, int C, size_t ccol) {
+    const int dd = depth_at(a, L, lcol);
+    int d = dd;
+    for (int i = L; i <= C; ++i) {
+        const size_t from = i == L ? lcol : 0;
+        const size_t to = i == C ? ccol : a[i].code.size();
+        if (i != L) d = a[i].depth;
+        for (size_t k = from; k < to && k < a[i].code.size(); ++k) {
+            if (a[i].code[k] == '{') ++d;
+            else if (a[i].code[k] == '}') { if (--d < dd) return false; }
+        }
+    }
+    return true;
+}
+bool under(const std::vector<Line>& a, const std::vector<int>& decls, const Site& x, const char* needle) {
     for (int L : decls) {
-        if (L >= c_line) continue;
-        bool encloses = true;
-        for (int i = L; i <= c_line; ++i)
-            if (a[i].depth < a[L].depth) { encloses = false; break; }
-        if (!encloses) continue;
+        if (L > x.line) continue;
+        const size_t lcol = a[L].code.find("OnDevice");
+        if (L == x.line && lcol > x.col) continue;
+        if (!encloses(a, L, lcol, x.line, x.col)) continue;
         if (needle != nullptr && a[L].code.find(needle) == std::string::npos) continue;
         return true;
     }
@@ -219,7 +244,7 @@ int main() {
         for (const Site& x : s) {
             char label[160];
             std::snprintf(label, sizeof label, "park_body:%d %s is under an OnDevice", x.line + 1, x.name.c_str());
-            check(under(a, d, x.line, nullptr), label);
+            check(under(a, d, x, nullptr), label);
         }
     }
     // C: park_body's stage-0 sites select stage0_dev
@@ -233,7 +258,7 @@ int main() {
             char label[160];
             std::snprintf(label, sizeof label, "park_body:%d stage-0 %s selects stage0_dev", x.line + 1,
                           x.name.c_str());
-            check(under(a, d, x.line, "stage0_dev"), label);
+            check(under(a, d, x, "stage0_dev"), label);
         }
         check(n >= 5, "park_body's stage-0 sites are all found");
     }
@@ -248,7 +273,7 @@ int main() {
             char label[160];
             std::snprintf(label, sizeof label, "park_body:%d later-stage %s selects st->dev", x.line + 1,
                           x.name.c_str());
-            check(under(a, d, x.line, "st->dev"), label);
+            check(under(a, d, x, "st->dev"), label);
         }
         check(n >= 3, "park_body's later-stage sites are all found");
     }
@@ -264,7 +289,7 @@ int main() {
             char label[160];
             std::snprintf(label, sizeof label, "generate.cpp:%d %s is under an OnDevice", x.line + 1,
                           x.name.c_str());
-            check(under(a, d, x.line, nullptr), label);
+            check(under(a, d, x, nullptr), label);
         }
         check(n >= 9, "every snapshot restore in the file is found");
     }
@@ -282,7 +307,7 @@ int main() {
             char label[160];
             std::snprintf(label, sizeof label, "generate.cpp:%d main-session %s selects primary_device",
                           x.line + 1, x.name.c_str());
-            check(under(a, d, x.line, "primary_device"), label);
+            check(under(a, d, x, "primary_device"), label);
         }
         check(n >= 6, "the main session's device-touching sites are all found");
     }
@@ -298,7 +323,7 @@ int main() {
             char label[160];
             std::snprintf(label, sizeof label, "generate.cpp:%d stage-0 sources %s selects dev0", x.line + 1,
                           x.name.c_str());
-            check(under(a, d, x.line, "dev0"), label);
+            check(under(a, d, x, "dev0"), label);
         }
         check(n == 2, "spill_from's and turn_capture's stage-0 sources are both found");
     }
