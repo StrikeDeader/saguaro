@@ -130,11 +130,20 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
     }
     cudaStream_t s = nullptr;
     cudaError_t e = private_stream(s);
-    if (e != cudaSuccess) return e;
-    e = strata::kernels::memcpy_async_split(dst, src, bytes, cudaMemcpyDefault, s);   // (SAGUARO_KV_HOST_ELASTIC)
-    if (e != cudaSuccess || queued) return e;
+    if (e == cudaSuccess) e = strata::kernels::memcpy_async_split(dst, src, bytes, cudaMemcpyDefault, s);   // (SAGUARO_KV_HOST_ELASTIC)
+    if (e != cudaSuccess) {
+        // (#28) Reported and cleared: the caller says `e`, and the error must not also sit in this thread's
+        // last-error slot.  A failed slot save's "invalid argument" was found ~5 ms later by the next
+        // cudaGetLastError() reader (kv_stream's check()), which printed it and exited the engine - the save was
+        // a cache, re-readable from 0, and it ended the process.  A sticky error (a sick card) is NOT cleared by
+        // this and still ends the request at its next sync, as before.
+        (void) cudaGetLastError();
+        return e;
+    }
+    if (queued) return e;
     e = cudaStreamSynchronize(s);
     core::progress_beat();   // #2049: a parked conversation is many of these; each one that lands is progress
+    if (e != cudaSuccess) (void) cudaGetLastError();   // (#28) same: a failed sync is reported, not left pending
     return e;
 }
 

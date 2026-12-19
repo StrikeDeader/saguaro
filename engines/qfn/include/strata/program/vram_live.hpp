@@ -64,6 +64,12 @@ public:
     /// a second, outside every request's path.
     template <class Fn>
     static void beat(Fn fn) {
+        // (#28) The engine's exit paths run the statics' destructors while this detached beat is still ticking: the
+        // field's failed slot save exited the engine (check()'s exit(1)) and the beat's next tick assigned into the
+        // VramLive static's destroyed string vector - free(): invalid pointer, SIGABRT.  stop() registered here runs
+        // before any static constructed before the beat is destroyed (atexit handlers and destructors share one LIFO
+        // stack), so no fn runs once teardown starts, on every exit path - not only the teardown that calls stop().
+        std::atexit(&stop);
         std::thread([fn] {
             for (;;) {
                 std::this_thread::sleep_for(std::chrono::seconds(1));
