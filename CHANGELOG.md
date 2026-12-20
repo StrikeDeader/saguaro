@@ -19,6 +19,19 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.3.13 (2026-12-20)
+
+- **A long conversation coming back no longer gets the engine stopped as hung.** When an idle conversation of
+  ~250K tokens had given its memory back and then returned, pinning its K/V again could take tens of seconds on a
+  busy host; those steps sent no heartbeat, so the server's 60 s watchdog took the work for a hang and restarted
+  the engine, cutting every running answer. Each finished pin or release step now counts as progress, and the
+  watchdog's report names the stage it was in. The wait itself is unchanged.
+- **One conversation decoding alone is a little faster:** the side branches of a batch window run beside the main
+  one when only one conversation is in it (PR #22): +2-4 % solo decode, +1.5-2.7 % with two chats on 2 x T4. On
+  the Tesla P40 this is now on by default (`SAGUARO_SIDE_MIXER=2` in the sm_61 defaults).
+- **Pascal (P40):** a GDN decode step with fewer waits on memory (PR #23), and an opt-in int8 path for the prompt's
+  Q8_0 dense projections (`SAGUARO_SM61_DENSE_MMQ=1`, PR #24; off by default, checked against a BF16 reference).
+
 ### Saguaro 1.3.12 (2026-12-19)
 
 - **A slow disk no longer stalls every chat while conversations are saved (issue #16).** On a SATA SSD the turn
