@@ -22,4 +22,5 @@ bool router_plan_p40(const float*, const uint16_t*, float*, int32_t*, float*, in
     return false;
 }
 bool native_q8_0_sm60_pack_exact(const void*, int, int, const char*) { return false; }
+void native_q8_sm60_beside(int) {}   // (1.3.13: the sm_60 Q8 launch's workgroup cap beside the indexer - a CUDA-only knob; nothing to set on Metal)
 }  // namespace strata::kernels
