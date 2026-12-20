@@ -109,6 +109,10 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             // issue #16 (1.3.11): 2 x P40 UD-Q6_K, TSUM on vs off: writing +0.4 to +1.8 %, 4 chats +4.5 %, reads flat; a
             // summation-order change (bench text identical, 6 of 620 answers differ, same score).
             {"SAGUARO_TSUM", "1"},
+            // PR #22 (1.3.13): the side mixer's branches in a lone conversation's window too. Paul's P40, UD-Q4_K_XL,
+            // default vs =2 interleaved: one chat 68.5 / 69.2 -> 70.5 / 69.9 tok/s, two chats 64.5 / 65.7 -> 69.1 / 66.5,
+            // reads equal; the same output (the branches read only the layer's input).
+            {"SAGUARO_SIDE_MIXER", "2"},
         };
     }
     return t;
