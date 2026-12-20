@@ -439,6 +439,10 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
     }
 }
 
+#if !defined(__HIPCC__)
+#include "gdn_p40.cuh"
+#endif
+
 // S25 (SAGUARO_GDN_SPLIT=1): the same recurrence with each head's 128 state columns over 4 blocks of 32 columns
 // (128 threads: the same (column, row group) threads, each with the same 32 state rows), so 4x the blocks of
 // gdn_step_norm_multi_kernel - which ran one 512-thread block per head (32 blocks) and read the 2 MB state of a layer
@@ -1271,6 +1275,16 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     }
     const dim3 g1((unsigned) h_v), b1(S, RG);
     const bool all_out = n_keep == nullptr && t_out_begin <= 0;
+#if !defined(__HIPCC__)
+    if (!xq && n_tok <= GP_MAXT && gdn_p40_on()) {   // Pascal: the same bits from a kernel that loads a window's inputs once
+        if (all_out) gdn_step_p40<true><<<g1, b1, 0, (cudaStream_t) stream>>>(state, h, conv_channels, gate, beta, z, gamma, eps, y,
+                                                                              h_k, h_v, n_tok, nullptr, 0);
+        else gdn_step_p40<false><<<g1, b1, 0, (cudaStream_t) stream>>>(state, h, conv_channels, gate, beta, z, gamma, eps, y,
+                                                                       h_k, h_v, n_tok, n_keep, t_out_begin);
+        check("gdn_step_p40");
+        return;
+    }
+#endif
     if (xq && t_out_begin < n_tok) {
         if (all_out) gdn_step_norm_multi_kernel<true, true><<<g1, b1, 0, (cudaStream_t) stream>>>(
             state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, nullptr, 0, xq);
