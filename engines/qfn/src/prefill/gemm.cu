@@ -2,9 +2,11 @@
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/gemm_autotune.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/core/compiled_geo.hpp"
 #include "strata/program/repeatable.hpp"
-#if defined(SAGUARO_PREFILL_MMQ) && defined(__HIPCC__)
+#include "strata/prefill/mmq_dense_skip.hpp"
+#if defined(SAGUARO_PREFILL_MMQ) && (defined(__HIPCC__) || defined(SAGUARO_PRE75_BUILD))
 #include "strata/prefill/moe_mmq.hpp"
 #endif
 
@@ -1617,7 +1619,7 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 
 #if defined(SAGUARO_PREFILL_MMQ) && defined(__HIPCC__)
 bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int64_t T, int64_t N, int64_t K,
-                      int64_t ldy) {
+                      int64_t ldy, const char* tensor_name) {
     namespace mmq = strata::prefill::mmq;
     constexpr int64_t kRows = 1024, kMaxK = 8192;
     static const bool enabled = [] {
@@ -1625,6 +1627,17 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
         return e && e[0] == '1';
     }();
     if (!enabled || mmq_failed_ || !mmq::built() || !mmq::fits(type, N)) return false;
+    // SAGUARO_PREFILL_MMQ_SKIP: the listed tensor classes stay on the FP16 route instead of this MMQ (the review's
+    // KL arms); the engine names them once so the arm that is running is on the record.  Empty (default): nothing skipped.
+    static const std::string skip_list = [] {
+        const char* e = std::getenv("SAGUARO_PREFILL_MMQ_SKIP");
+        std::string v = e != nullptr ? e : "";
+        if (!v.empty())
+            std::fprintf(stderr, "prefill gemm: SAGUARO_PREFILL_MMQ_SKIP: the %s classes stay on the FP16 route; the "
+                                 "other dense classes take the int8 MMQ (SAGUARO_DENSE_MMQ=1)\n", v.c_str());
+        return v;
+    }();
+    if (tensor_name != nullptr && strata::prefill::mmq_dense_skipped(skip_list, tensor_name)) return false;
     // K must be a multiple of 256: llama.cpp's MMQ loads the weights in 256-value K chunks, and the
     // chunk past a partial row reads past the row (the next row's bytes - or, for the last weight
     // row, bytes past the tensor, which no caller guarantees to be zeros). The MoE path is safe
@@ -1681,6 +1694,110 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
     return true;
 }
 #endif
+#if defined(SAGUARO_PREFILL_MMQ) && !defined(__HIPCC__) && defined(SAGUARO_PRE75_BUILD)
+// ---- sm_61, SAGUARO_SM61_DENSE_MMQ=1: the Q8_0 dense projections through llama.cpp's int8 MMQ (dp4a) ----------------
+// Pascal has no tensor cores, so cuBLAS multiplies a dequantized weight in FP32 (6.1 - 8 TFLOPS on a Tesla P40 at
+// 170 W); MMQ reads the Q8_0 weight and multiplies in int8 (10.6 - 13.9 for the same shapes, every conversion
+// included).  The activations are rounded to q8_1, as decode and the prompt's experts round theirs, so the answers can
+// differ from the FP32 route's.  No buffer of its own but the row table: the blocks and the q8_1 activations lie in the
+// dequantization scratch, the FP32 activations in the FP32 route's slice.
+namespace {
+// a one-copy matrix (Q8Planes: the codes and the scales apart) as GGUF Q8_0 blocks, a 16-bit word a thread
+__global__ void q8_planes_to_blocks_kernel(const uint16_t* __restrict__ qs, const uint16_t* __restrict__ d,
+                                           uint16_t* __restrict__ out, int64_t n_blocks) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_blocks * 17) return;
+    const int64_t b = i / 17;
+    const int k = (int) (i - b * 17);
+    out[i] = k == 0 ? d[b] : qs[b * 16 + k - 1];
+}
+__global__ void mmq_bounds_kernel(int32_t* d, int32_t rows) { d[0] = 0; d[1] = rows; }
+}  // namespace
+
+bool Gemm::native_mmq_sm61(const uint16_t* X, int type, const void* W, float* Y, int64_t T, int64_t N, int64_t K,
+                           int64_t ldy, const char* tensor_name) {
+    namespace mmq = strata::prefill::mmq;
+    constexpr int64_t kRows = 4096, kMinT = 256;
+    static const bool enabled = [] { const char* v = std::getenv("SAGUARO_SM61_DENSE_MMQ"); return v != nullptr && std::atoi(v) != 0; }();
+    if (!enabled || mmq_failed_) return false;
+    // SAGUARO_SM61_DENSE_MMQ_SKIP: the listed tensor classes stay on the FP16 route instead of this MMQ (the review's
+    // KL arms); the engine names them once so the arm that is running is on the record.  Empty (default): nothing skipped.
+    static const std::string skip_list = [] {
+        const char* e = std::getenv("SAGUARO_SM61_DENSE_MMQ_SKIP");
+        std::string v = e != nullptr ? e : "";
+        if (!v.empty())
+            std::fprintf(stderr, "prefill gemm: SAGUARO_SM61_DENSE_MMQ_SKIP: the %s classes stay on the FP16 route; the "
+                                 "other eligible Q8_0 dense classes take the int8 MMQ (SAGUARO_SM61_DENSE_MMQ=1)\n", v.c_str());
+        return v;
+    }();
+    if (tensor_name != nullptr && strata::prefill::mmq_dense_skipped(skip_list, tensor_name)) return false;
+    // (whole 256-value K tiles and 128-row tiles: nothing reads past a row or takes the fallback tiles)
+    if (type != 8 || T < kMinT || K % 256 != 0 || N % 128 != 0 || current_cc() != 61 || !mmq::built() ||
+        !mmq::fits(type, N))
+        return false;
+    cudaStream_t st = (cudaStream_t) stream_;
+    const auto up = [](size_t v) { return (v + 255) & ~(size_t) 255; };
+    const size_t w_bytes = mmq::matrix_bytes(type, N, K), xq_off = up(w_bytes + mmq::overread_bytes(type, K));
+    const size_t scratch_bytes = (size_t) scratch_elems_ * 2;
+    if (scratch_bytes <= xq_off) return false;
+    int64_t R = std::min<int64_t>({T, kRows, kXSliceElems / K});
+    while (R >= kMinT && mmq::q8_bytes(R, K) > scratch_bytes - xq_off) R /= 2;
+    if (R < kMinT) return false;
+    if (!mmq_buf_) {
+        const size_t ids_bytes = up((size_t) (kRows + mmq::ids_pad()) * 4);
+        if (cudaMalloc(&mmq_buf_, ids_bytes + 256) != cudaSuccess) {
+            cudaGetLastError();
+            mmq_buf_ = nullptr;
+            mmq_failed_ = true;
+            return false;
+        }
+        mmq_ctx_ = new mmq::Context();
+        mmq::iota((int32_t*) mmq_buf_, kRows + mmq::ids_pad(), stream_);
+        std::fprintf(stderr, "prefill gemm: the Q8_0 dense projections read the prompt through the int8 MMQ "
+                             "(SAGUARO_SM61_DENSE_MMQ=1)\n");
+    }
+    if (tc_x_elems_ < 2 * R * K) cudaStreamSynchronize(st);
+    if (!grow_tc(tc_x_, tc_x_elems_, 2 * R * K)) return false;
+    if (ldy <= 0) ldy = N;
+    const int32_t* ids = (const int32_t*) mmq_buf_;
+    int32_t* bounds = (int32_t*) ((uint8_t*) mmq_buf_ + up((size_t) (kRows + mmq::ids_pad()) * 4));
+    float* xf = reinterpret_cast<float*>(tc_x_);
+    void* xq = (uint8_t*) scratch_ + xq_off;
+    const void* w = W;
+    strata::kernels::Q8Planes pl;
+    if (strata::kernels::native_q8_0_planes_of(W, pl)) {
+        if (pl.n_in != K || pl.n_out != N) return false;
+        const int64_t nb = N * K / 32;
+        q8_planes_to_blocks_kernel<<<(unsigned) ((nb * 17 + 255) / 256), 256, 0, st>>>(
+            (const uint16_t*) pl.qs, (const uint16_t*) pl.d, scratch_, nb);
+        w = scratch_;
+    }
+    for (int64_t t0 = 0; t0 < T; t0 += R) {
+        const int64_t n = std::min<int64_t>(R, T - t0);
+        f16_to_f32(X + t0 * K, xf, n * K, st);
+        mmq::quantize(xf, nullptr, xq, type, K, K, n, stream_);
+        mmq_bounds_kernel<<<1, 1, 0, st>>>(bounds, (int32_t) n);
+        mmq::Product p;
+        p.w = w;
+        p.type = type;
+        p.w_rows = N;
+        p.w_cols = K;
+        p.expert_bytes = w_bytes;
+        p.n = 1;
+        p.xq = xq;
+        p.bounds = bounds;
+        p.ids = ids;
+        p.total_rows = n;
+        p.max_rows = n;
+        p.dst = Y + t0 * ldy;
+        p.ld_dst = ldy;
+        static_cast<mmq::Context*>(mmq_ctx_)->run(p, stream_);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "prefill gemm: int8 dense product: %s\n", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+}
+#endif
 void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy) {
 #if defined(__HIPCC__)
     const float one = 1.0f, zero = 0.0f;
@@ -1711,7 +1828,7 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 }
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
-                  int64_t ldy, float beta, int64_t ldx) {
+                  int64_t ldy, float beta, int64_t ldx, const char* tensor_name) {
 #ifdef SAGUARO_USE_HIP
     // S23 (opt-in SAGUARO_PF_PAD=1, with SAGUARO_PF_GEMM=1 on chunks of SAGUARO_PF_SWITCH_MIN_T+ tokens): the weight
     // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory
@@ -1750,7 +1867,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         // than ending the engine.
         const uint16_t* Xu = unpad_x(X, T, K, ldx);
         if (Xu != nullptr) {
-            native(Xu, ggml_type, W_blocks, Y, T, N, K, ldy, beta, 0);
+            native(Xu, ggml_type, W_blocks, Y, T, N, K, ldy, beta, 0, tensor_name);
             return;
         }
         std::fprintf(stderr, "prefill gemm: a padded X (ldx %lld, K %lld) has no path on this card and could not be "
@@ -1758,7 +1875,10 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         std::exit(1);
     }
 #if defined(SAGUARO_PREFILL_MMQ) && defined(__HIPCC__)
-    if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
+    if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy, tensor_name)) return;
+#endif
+#if defined(SAGUARO_PREFILL_MMQ) && !defined(__HIPCC__) && defined(SAGUARO_PRE75_BUILD)
+    if (beta == 0.0f && native_mmq_sm61(X, ggml_type, W_blocks, Y, T, N, K, ldy, tensor_name)) return;
 #endif
     if (N * K > scratch_elems_) {
         // Too large for the scratch at once: in row slices.

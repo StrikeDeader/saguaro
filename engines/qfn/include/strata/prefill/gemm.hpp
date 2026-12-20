@@ -63,9 +63,11 @@ public:
     /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16.  `ldx` (> K) is
     /// X's padded row stride, taken only by SAGUARO_PF_PAD's path (0 = K).
     /// On an MMQ build a beta = 0 product whose type is covered, whose K is a multiple of 256 values and whose matrix fits
-    /// the card's shared memory runs through llama.cpp's int8 MMQ instead (opt-in: SAGUARO_DENSE_MMQ=1).
+    /// the card's shared memory runs through llama.cpp's int8 MMQ instead (opt-in: SAGUARO_DENSE_MMQ=1; the sm_61 route
+    /// SAGUARO_SM61_DENSE_MMQ=1).  `tensor_name` (the GGUF-style name, e.g. "blk.5.attn_q.weight") lets the MMQ route's
+    /// SAGUARO_*_MMQ_SKIP class exclusion keep a tensor's class on this FP16 route (nullptr: no exclusion).
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
-                int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0);
+                int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0, const char* tensor_name = nullptr);
 
     /// HIP gfx103x (prompt_f16()): bf16() takes X as the FP16 image the prompt path's kernels write (set_act_f16),
     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in
@@ -117,7 +119,11 @@ private:
     uint16_t* tc_x_ = nullptr;
     int64_t tc_x_elems_ = 0;
     bool native_mmq(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
-                    int64_t ldy);
+                    int64_t ldy, const char* tensor_name);
+    /// sm_61 (SAGUARO_SM61_DENSE_MMQ=1): a Q8_0 projection through the int8 MMQ; false: not taken, nothing launched.
+    /// `tensor_name` drives SAGUARO_SM61_DENSE_MMQ_SKIP (a listed class stays on the FP16 route; nullptr: no exclusion)
+    bool native_mmq_sm61(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N,
+                         int64_t K, int64_t ldy, const char* tensor_name);
     /// A padded X (ldx > K) that no kernel above took: its T rows copied to a contiguous FP16 buffer of stride K, grown
     /// as needed; nullptr when the allocation or the copy failed (then the caller reports it).  The padded product is
     /// the gfx11 matrix cores' (SAGUARO_PF_PAD), so this is the path of another card whose activations arrived padded.

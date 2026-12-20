@@ -544,6 +544,12 @@ if(SAGUARO_BUILD_TESTS)
   target_include_directories(gemm_autotune_test PRIVATE include)
   add_test(NAME gemm_autotune_test COMMAND gemm_autotune_test)
 
+  # SAGUARO_SM61_DENSE_MMQ_SKIP / SAGUARO_PREFILL_MMQ_SKIP: the class exclusion that keeps a tensor's class on the
+  # prompt's FP16 route instead of the int8 MMQ (the review's KL arms): header-only rule, no GPU
+  add_executable(mmq_dense_skip_test tests/prefill/mmq_dense_skip_test.cpp)
+  target_include_directories(mmq_dense_skip_test PRIVATE include)
+  add_test(NAME mmq_dense_skip_test COMMAND mmq_dense_skip_test)
+
   # the auto layer split's minimum stage size (#1616): header-only rule, no GPU
   add_executable(split_rules_test tests/program/split_rules_test.cpp)
   target_include_directories(split_rules_test PRIVATE include)
