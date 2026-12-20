@@ -83,6 +83,10 @@ __global__ void kernel(const int8_t* __restrict__ qs, const half* __restrict__ d
     }
 }
 
+// A launch that runs beside another stream's small kernels asks for fewer workgroups an SM (native_q8_sm60_beside): four take
+// every slot of a Pascal SM for the whole product, and the small kernels wait in the queue behind it.  The same rows either way.
+inline int& beside_bps() { static thread_local int v = 0; return v; }
+
 // One workgroup per SM would leave too few rows in flight on a 48-SM die; four per SM is what the shapes of
 // Qwen3.8-Flash-Next measured best (SAGUARO_Q8_SM60_BPS overrides it).
 inline int blocks_per_sm() {
@@ -91,7 +95,8 @@ inline int blocks_per_sm() {
         const int n = e ? std::atoi(e) : 0;
         return n > 0 ? n : 4;
     }();
-    return v;
+    const int b = beside_bps();
+    return b > 0 && b < v ? b : v;
 }
 
 inline int sm_count() {

@@ -39,6 +39,10 @@ bool native_mmvq_multi_exact();
 void native_mmvq_set_b6_rows(int mode);
 int native_mmvq_b6_rows();
 
+/// This thread's next SAGUARO_Q8_SM60 launches: at most this many workgroups an SM (0: the default), so the small kernels of
+/// another stream find room beside them.  The same output.
+void native_q8_sm60_beside(int blocks_per_sm);
+
 // One quantization may serve multiple weight matrices sharing the same input.
 // Q8_1 stores FP16 scale and FP16 warp sum of the ORIGINAL float inputs; it does
 // not reconstruct that sum from the quantized integers.
