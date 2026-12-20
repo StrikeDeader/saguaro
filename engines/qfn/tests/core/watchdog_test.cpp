@@ -6,6 +6,8 @@
 // Metal branches now beat.
 #include "strata/core/progress.hpp"
 
+#include <cstring>
+
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -261,6 +263,54 @@ int main() {
         check(st.tick(live(kLimit), kLimit, kIoLimit) == WatchdogVerdict::Fire,
               "the pre-fix Metal loop: no beat at all, Fire at the limit");
         strata::core::progress().busy.store(false);
+    }
+
+    // hang-2111 (mangonel 12-19 21:10:43-21:11:45, v1.3.12): the serve loop ran no window for 62 s - the elastic idle
+    // give-back of a 258K conversation's host K/V (15.1 s), then slot 1's fast-lane grow (11 steps, 5.6 s), then the
+    // same 258K conversation coming back into slot 12 the queued way, its host copy pinned from zero (11 steps,
+    // 41.9 s).  No step beat, so the watchdog ended the engine at 21:11:43.2 although the grow was moving and the
+    // first window ran 16 ms after its last step.  The replay: the steps' end times from the production log
+    // ("the host copy backs ... cells now" lines), in ms after the last window's beat (21:10:43.2).
+    {
+        const int64_t steps[] = {
+            14240,                                                         // the give-back's end (21:10:57.44)
+            15695, 16344, 17014, 17917, 18191, 18747, 19076, 19342, 19660, 19866, 19961,   // slot 1 (21:10:58.9-21:11:03.2)
+            25924, 30419, 34475, 38105, 43694, 48115, 52102, 55122, 57279, 60175, 61968,   // slot 12 (21:11:09.1-21:11:45.2)
+        };
+        auto replay = [&](bool step_beats) {
+            WatchdogState st;
+            uint64_t beats = 1;
+            st.tick(samp(0, beats), kLimit, kIoLimit);
+            size_t next = 0;
+            for (int64_t t = kSec; t <= 61 * kSec; t += kSec) {   // the watchdog's 1 s samples up to the last step
+                for (; next < sizeof steps / sizeof steps[0] && steps[next] <= t; ++next)
+                    if (step_beats) ++beats;
+                if (st.tick(samp(t, beats), kLimit, kIoLimit) == WatchdogVerdict::Fire) return t;
+            }
+            return (int64_t) -1;
+        };
+        check(replay(false) == kLimit, "hang-2111 before the fix: no step beats, Fire at 60 s (21:11:43.2, as in production)");
+        check(replay(true) == -1, "hang-2111 with a beat per finished host step: the 62 s of grows keep the engine");
+    }
+    // hang-2111: a ProgressStage (generate.cpp's BatchStallPhase holds one) names its stage for the stall report
+    // while it holds the loop, nested ones name the innermost, and each exit puts the previous stage back
+    {
+        strata::core::progress_at("request");
+        strata::core::Progress& p = strata::core::progress();
+        const int64_t since0 = p.since_ms.load();
+        {
+            strata::core::ProgressStage outer("admission prepare");
+            check(std::strcmp(p.where.load(), "admission prepare") == 0, "the phase is the stage");
+            {
+                strata::core::ProgressStage inner("elastic slot grow");
+                check(std::strcmp(p.where.load(), "elastic slot grow") == 0, "the inner phase is the stage");
+                strata::core::progress_at("prompt chunk", 7, 4096);   // (a stage set inside: the scope's end restores)
+            }
+            check(std::strcmp(p.where.load(), "admission prepare") == 0, "the inner exit restores the outer");
+            check(p.detail.load() == -1 && p.chunk.load() == -1, "with its detail and chunk");
+        }
+        check(std::strcmp(p.where.load(), "request") == 0, "the outer exit restores the stage before it");
+        check(p.since_ms.load() == since0, "and its start: the stage's own duration goes on");
     }
 
     if (failures != 0) return EXIT_FAILURE;

@@ -611,7 +611,8 @@ struct BatchStallWatch {
 struct BatchStallPhase {   // the scope guard: names the operation that holds the loop on its way out
     BatchStallWatch& w;
     const char* phase;
-    explicit BatchStallPhase(BatchStallWatch& watch, const char* name) : w(watch), phase(name) {}
+    strata::core::ProgressStage stage;   // hang-2111: and in the watchdog's stall report while it holds it
+    explicit BatchStallPhase(BatchStallWatch& watch, const char* name) : w(watch), phase(name), stage(name) {}
     ~BatchStallPhase() { w.check(phase); }
 };
 

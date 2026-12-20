@@ -93,6 +93,29 @@ struct ProgressWait {
     ProgressWait(const ProgressWait&) = delete;
     ProgressWait& operator=(const ProgressWait&) = delete;
 };
+/// hang-2111: names a stage for its scope and puts the previous one back on exit, so a watchdog report taken inside
+/// says which serve-loop step held it (12-19: 42 s of host K/V pinning showed as stage "request -1").
+struct ProgressStage {
+    const char* where;
+    int64_t detail, chunk, since;
+    explicit ProgressStage(const char* name) {
+        Progress& p = progress();
+        where = p.where.load(std::memory_order_relaxed);
+        detail = p.detail.load(std::memory_order_relaxed);
+        chunk = p.chunk.load(std::memory_order_relaxed);
+        since = p.since_ms.load(std::memory_order_relaxed);
+        progress_at(name);
+    }
+    ~ProgressStage() {
+        Progress& p = progress();
+        p.where.store(where, std::memory_order_relaxed);
+        p.detail.store(detail, std::memory_order_relaxed);
+        p.chunk.store(chunk, std::memory_order_relaxed);
+        p.since_ms.store(since, std::memory_order_relaxed);
+    }
+    ProgressStage(const ProgressStage&) = delete;
+    ProgressStage& operator=(const ProgressStage&) = delete;
+};
 inline void progress_tick() { progress().ticks.fetch_add(1, std::memory_order_relaxed); }
 /// A beat that also sets (seconds > 0) or clears (0) the allowance of a blocking step: the watchdog does not fire
 /// before the allowance ends, and fires at its end if nothing beat since.
