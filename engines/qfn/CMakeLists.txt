@@ -1043,6 +1043,22 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     target_link_libraries(qsa_pattn_parity PRIVATE strata_kernels CUDA::cudart)
     add_test(NAME qsa_pattn_parity COMMAND qsa_pattn_parity)
     set_tests_properties(qsa_pattn_parity PROPERTIES SKIP_RETURN_CODE 77)
+    # the same at Qwen4-35B-A3B's shape: the exact kernels' bytes, which are the default (sm61_pattn_scores "exact");
+    # then the integer-query score kernel (8 and 16 bits) against its CPU reference
+    add_test(NAME qsa_pattn_parity_qwen4 COMMAND qsa_pattn_parity --qwen4)
+    add_test(NAME qsa_pattn_parity_int8 COMMAND qsa_pattn_parity --bits 8)
+    add_test(NAME qsa_pattn_parity_int16 COMMAND qsa_pattn_parity --bits 16)
+    set_tests_properties(qsa_pattn_parity_qwen4 qsa_pattn_parity_int8 qsa_pattn_parity_int16
+                         PROPERTIES SKIP_RETURN_CODE 77)
+    if(UNIX)   # is sm61_pattn_scores accurate enough?  (a P40; without captures of a real read it looks for bugs only)
+      add_executable(pattn_int_test tests/cuda/pattn_int/accuracy_test.cpp)
+      target_include_directories(pattn_int_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+      target_link_libraries(pattn_int_test PRIVATE strata_kernels CUDA::cudart)
+      foreach(_b 8 16)
+        add_test(NAME pattn_int_test_${_b} COMMAND pattn_int_test --bits ${_b})
+        set_tests_properties(pattn_int_test_${_b} PROPERTIES SKIP_RETURN_CODE 77)
+      endforeach()
+    endif()
   endif()
   # #512: the top-k's active-block bound (Turing's dispatch, forced on any card by SAGUARO_TOPK_ACTIVE_ANY) against
   # the capacity rule, selected ids bitwise
@@ -1541,6 +1557,13 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # is directory-scoped at the top of this file (line 41)
   target_include_directories(strata PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/conv/include")
   target_link_libraries(strata PRIVATE strata_obs strata_config strata_conv strata_platform strata_engine strata_prefill strata_spec strata_turbo strata_sched strata_model strata_mem strata_exec strata_serve ${_strata_gpu_runtime_target})
+  if(TARGET pattn_int_test)   # the engine that writes pattn_int_test's captures (not built by default)
+    add_executable(strata_pattn_capture EXCLUDE_FROM_ALL $<TARGET_PROPERTY:strata,SOURCES> tests/cuda/pattn_int/capture.cpp)
+    target_include_directories(strata_pattn_capture PRIVATE $<TARGET_PROPERTY:strata,INCLUDE_DIRECTORIES>)
+    target_link_libraries(strata_pattn_capture PRIVATE $<TARGET_PROPERTY:strata,LINK_LIBRARIES>)
+    target_link_options(strata_pattn_capture PRIVATE
+      "-Wl,--wrap=_ZN6strata7kernels15qsa_pattn_batchEPKfRKNS0_12QsaAttnPoolsEPKiS7_lRKNS0_9QsaShapesEPfmSB_lPv")
+  endif()
   if(WIN32 AND SAGUARO_ENABLE_HIP)
     # 0.2.1.2: the ROCm math libraries live in <package>\rocm\bin, which is on PATH only when the launcher starts the engine; load them on first
     # use (main() adds that folder to the DLL search first) so `strata.exe --version` works from the package folder.  amdhip64_7.dll and the

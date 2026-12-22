@@ -501,7 +501,7 @@ MECHANISM_SEEDS = {"memory_mode", "oom_priority", "ram_cap_mib", "vram_cap_mib",
                    # verify.cpp, the GDN and the prefill MMQ's readers consume them), and their old env
                    # names stay accepted through the reader's legacy_env_settings shim
                    "dirty_cap_mb", "qsa_beside", "gdn_p40", "prefill_mmq_skip", "sm61_dense_mmq",
-                   "sm61_dense_mmq_skip"}
+                   "sm61_dense_mmq_skip", "sm61_pattn_scores"}
 
 
 # --------------------------------------------------------------------------------- the completeness functions
