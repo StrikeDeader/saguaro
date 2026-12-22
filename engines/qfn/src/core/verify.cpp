@@ -1987,10 +1987,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         gg.state[gg.n] = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
                         gg.first[gg.n] = first;
                         gg.ntok[gg.n] = t - first;
+                        gg.keep[gg.n] = keep_rows ? one_ : nullptr;   // SAGUARO_BATCH_SELF_COMMIT: the window keeps its own rows, so the grouped launch takes the same keep counts the per-slot call below passes and writes each group's state inside the window (one_ = 1: a keep-rows group is one slot's one token)
                         ++gg.n;
                     }
                     strata::kernels::gdn_step_norm_groups(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
-                                                          y_, (int) HK, (int) HV, false, cs);
+                                                          y_, (int) HK, (int) HV, keep_rows, cs);
                 } else
                 if (rowwise) {   // each slot's recurrence over its own proposed-token group
                     for (int t = tb; t < te;) {

@@ -5,7 +5,9 @@
 //   2. qsa_decode_attn_batch_rows == qsa_decode_attn_batch, one call per row, each row over its OWN K/V pools
 //      (int8 codes + scales, and fp16);
 //   3. gdn_step_norm_groups    == gdn_step_norm_multi, one call per slot group, in the window (all outputs, the state
-//      untouched) and in the 1-row commit (the state written after `keep` tokens).
+//      untouched), in the 1-row commit (the state written after `keep` tokens) and in the keep-rows window
+//      (SAGUARO_BATCH_SELF_COMMIT + SAGUARO_BATCH_GDN_GROUPS: the state written inside the window after the group's
+//      one token, AND the row's output - the window's logits - matching the per-slot path's keep_rows ? one_ : nullptr).
 // Every case compares with memcmp, not a tolerance. Usage: batch_rows_parity
 #include "saguaro_qfn/core/mem_route.hpp"
 #include "saguaro_qfn/kernels/qsa.hpp"
@@ -196,14 +198,19 @@ void attn_case(int rows, bool int8) {
 }
 
 // ---- 3. the GDN recurrence ----
-void gdn_case(const std::vector<int>& ntok, bool commit) {
+// keep_window: the engine's SAGUARO_BATCH_SELF_COMMIT + SAGUARO_BATCH_GDN_GROUPS window - the window's own one-row
+// groups (each row its slot's one token) advance the state inside the window: the grouped call passes keep_rows as
+// the commit flag with gg.keep[i] = one_ (= 1 here), the per-slot call passes one_ as n_keep with t_out_begin 0, so
+// the state AND the row's output (the window's logits) must match bitwise.
+void gdn_case(const std::vector<int>& ntok, bool commit, bool keep_window = false) {
+    const bool keeps = commit || keep_window;
     const int S = 128, h_k = 16, h_v = 48;   // the artifact's geometry
     const int qk = S * h_k, C = 2 * qk + S * h_v, vd = S * h_v;
     const float eps = 1e-6f;
     int T = 0;
     for (int n : ntok) T += n;
     const int G = (int) ntok.size();
-    std::mt19937 rng(31 + T * 7 + G + commit);
+    std::mt19937 rng(31 + T * 7 + G + commit + 2 * keep_window);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<float> h((size_t) T * C), gate((size_t) T * h_v), beta((size_t) T * h_v), z((size_t) T * vd), gamma(S);
     for (auto& v : h) v = nd(rng) * 0.1f;
@@ -223,10 +230,10 @@ void gdn_case(const std::vector<int>& ntok, bool commit) {
         for (auto& v : st0[i]) v = nd(rng) * 0.1f;
         st_g[i] = up(st0[i]);
         st_r[i] = up(st0[i]);
-        const int32_t kp = commit ? ntok[i] : 0;   // a commit group keeps all of its rows here
+        const int32_t kp = keeps ? ntok[i] : 0;   // a commit group keeps all of its rows here; a keep-window group its one row (the engine's one_)
         keep[i] = up(std::vector<int32_t>{kp});
         gg.state[i] = st_g[i];
-        gg.keep[i] = commit ? keep[i] : nullptr;
+        gg.keep[i] = keeps ? keep[i] : nullptr;
         gg.first[i] = first;
         gg.ntok[i] = ntok[i];
         first += ntok[i];
@@ -241,28 +248,30 @@ void gdn_case(const std::vector<int>& ntok, bool commit) {
     ck(strata::mem_route::routed_cudaMalloc(&d_yr, (size_t) T * vd * 4), "malloc");
     ck(cudaMemset(d_y, 0, (size_t) T * vd * 4), "memset");
     ck(cudaMemset(d_yr, 0, (size_t) T * vd * 4), "memset");
-    k::gdn_step_norm_groups(gg, d_h, C, d_gate, d_beta, d_z, d_gm, eps, d_y, h_k, h_v, commit, nullptr);
+    k::gdn_step_norm_groups(gg, d_h, C, d_gate, d_beta, d_z, d_gm, eps, d_y, h_k, h_v, keeps, nullptr);
     for (int i = 0; i < G; ++i) {
         const int f = gg.first[i];
-        // the engine's per-slot call: a window group runs its rows with all outputs; a commit group (1 row) keeps them
+        // the engine's per-slot call: a window group runs its rows with all outputs; a commit group (1 row) keeps them;
+        // a keep-window group keeps its one row and writes the row's output (n_keep, t_out_begin 0)
         k::gdn_step_norm_multi(st_r[i], d_h + (size_t) f * C, C, d_gate + (size_t) f * h_v, d_beta + (size_t) f * h_v,
                                d_z + (size_t) f * vd, d_gm, eps, d_yr + (size_t) f * vd, h_k, h_v, ntok[i],
-                               commit ? keep[i] : nullptr, nullptr, 0);
+                               keeps ? keep[i] : nullptr, nullptr, 0);
     }
     ck(cudaDeviceSynchronize(), "sync");
     bool same = true;
     for (int i = 0; i < G; ++i) {
         const std::vector<float> a = down(st_g[i], st_n), b = down(st_r[i], st_n);
         same = same && std::memcmp(a.data(), b.data(), st_n * 4) == 0;
-        if (!commit) same = same && std::memcmp(a.data(), st0[i].data(), st_n * 4) == 0;   // a window leaves the state alone
+        if (!keeps) same = same && std::memcmp(a.data(), st0[i].data(), st_n * 4) == 0;   // a window leaves the state alone
     }
-    if (!commit) {
+    if (!commit || keep_window) {   // a keep-window's outputs are the window's logits: compared too
         const std::vector<float> a = down(d_y, (size_t) T * vd), b = down(d_yr, (size_t) T * vd);
         same = same && std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
     }
     char name[96], rows[64] = "";
     for (int i = 0; i < G && i < 8; ++i) std::snprintf(rows + std::strlen(rows), sizeof rows - std::strlen(rows), "%s%d", i ? "," : "", ntok[i]);
-    std::snprintf(name, sizeof name, "gdn_step_norm_groups %s, groups of %s rows", commit ? "commit" : "window", rows);
+    std::snprintf(name, sizeof name, "gdn_step_norm_groups %s, groups of %s rows",
+                  keep_window ? "keep-window" : (commit ? "commit" : "window"), rows);
     report(name, same);
 }
 }  // namespace
@@ -283,6 +292,11 @@ int main() {
     gdn_case({1}, true);
     gdn_case({1, 1, 1, 1}, true);
     gdn_case({1, 1, 1, 1, 1, 1, 1, 1}, true);
+    // the keep-rows window (SAGUARO_BATCH_SELF_COMMIT + SAGUARO_BATCH_GDN_GROUPS): the grouped launch takes the
+    // keep counts and writes the state inside the window; the per-slot path's state AND logits are the reference
+    gdn_case({1}, true, true);
+    gdn_case({1, 1, 1, 1}, true, true);
+    gdn_case({1, 1, 1, 1, 1, 1, 1, 1}, true, true);
     std::printf("%s\n", bad ? "batch_rows_parity: FAILED" : "batch_rows_parity: ok");
     return bad ? 1 : 0;
 }
