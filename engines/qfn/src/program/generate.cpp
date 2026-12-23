@@ -21715,12 +21715,13 @@ vs.d_skip_usage = gs.d_skip_usage;
         // and the new grid ones, thinned; the rest go back to the pool (both knobs off: the newest old one and the
         // new ones are kept, slot_grid_settle_off)
         auto slot_grid_settle = [&](std::vector<ConvCheckpoint>& old, int64_t resume, const std::vector<int64_t>& ids,
+                                    const std::vector<ImgKey>& pics,
                                     std::vector<ConvCheckpoint>& fresh) -> std::vector<ConvCheckpoint> {
             std::vector<ConvCheckpoint> cand, out;
             for (ConvCheckpoint& c : old) {
                 const int64_t L = (int64_t) c.ids.size();
                 bool ok = L > 0 && L <= resume &&
-                          L <= (int64_t) ids.size() && c.imgs.empty() &&
+                          L <= (int64_t) ids.size() && c.imgs == imgs_below(pics, L) &&
                           c.stage_parts.size() == stages.size();
                 for (int64_t i = 0; ok && i < L; ++i) ok = c.ids[(size_t) i] == (int32_t) ids[(size_t) i];
                 if (ok) {
@@ -21786,7 +21787,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 return 0;
             }
-            std::vector<ConvCheckpoint> checks = slot_grid_settle(sl.checks, std::min(resume, kept), r.ids, grid);
+            std::vector<ConvCheckpoint> checks = slot_grid_settle(sl.checks, std::min(resume, kept), r.ids, {}, grid);
             if (root != nullptr && !root->ids.empty() && (int64_t) root->ids.size() <= kept) checks.push_back(std::move(*root));
             if (msg != nullptr && !msg->ids.empty() && (int64_t) msg->ids.size() <= kept) checks.push_back(std::move(*msg));
             if (turn != nullptr && !turn->ids.empty() && (int64_t) turn->ids.size() <= kept) checks.push_back(std::move(*turn));
@@ -21904,10 +21905,13 @@ vs.d_skip_usage = gs.d_skip_usage;
         // P125v: the request path's `slot_source` search (generate.cpp's own: every idle slot's conversation and its
         // checkpoints), as the decision of admit_reuse.hpp - which OTHER slot holds the deepest start of this prompt.
         // `req` is never a candidate: what it holds is already its read's `resume`.  The guards are the request
-        // path's: text only (a picture conversation's cells sit at other positions than their index), a kept state
-        // (#879: not one that ran when the poison dropped), read with this control vector, and never a slot that is
-        // decoding, being read, or holding a read that gave way there (that one goes on in place).
-        auto adm_deepest_slot = [&](const std::vector<int64_t>& ids, bool images, bool yarn_plain, int req) {
+        // path's: a kept state (#879: not one that ran when the poison dropped), read with this control vector, and
+        // never a slot that is decoding, being read, or holding a read that gave way there (that one goes on in place).
+        // `pics`: the request's pictures' keys (empty: a text request, which takes nothing from a picture slot).  A
+        // state is a candidate only when the pictures below its end are the request's (place and key): their cells
+        // were then written at the same (t, h, w), so a copy of them is the state this read would have reached.
+        auto adm_deepest_slot = [&](const std::vector<int64_t>& ids, const std::vector<ImgKey>& pics, bool yarn_plain, int req) {
+            static const std::vector<int32_t> no_ids;
             std::vector<strata::program::admit_reuse::Slot> vs;
             vs.reserve(bs.size());
             for (size_t i = 0; i < bs.size(); ++i) {
@@ -21915,21 +21919,21 @@ vs.d_skip_usage = gs.d_skip_usage;
                 strata::program::admit_reuse::Slot v;
                 v.slot = (int) i;
                 v.usable = o.prompt_cache > 0 && !nan_flush && (int) i != req && s.cached && !s.active &&
-                           !s.reading && !s.partial && !s.tainted && !s.img && s.cvec == cvec_cached &&
+                           !s.reading && !s.partial && !s.tainted && (!s.img || !pics.empty()) && s.cvec == cvec_cached &&
                            !adm_queued[i] && !adm_paused[i];
-                v.ids = &s.ids;
+                v.ids = v.usable && s.imgs == imgs_below(pics, (int64_t) s.ids.size()) ? &s.ids : &no_ids;
                 if (v.usable)
                     for (const ConvCheckpoint& c : s.checks) {
                         strata::program::admit_reuse::Checkpoint k;
                         k.ids = &c.ids;
-                        k.images = !c.imgs.empty();
+                        k.images = c.imgs != imgs_below(pics, (int64_t) c.ids.size());   // (not this request's pictures)
                         k.complete = c.stage_parts.size() == stages.size();
                         k.rope_level = c.rope_level;
                         v.checks.push_back(k);
                     }
                 vs.push_back(std::move(v));
             }
-            return strata::program::admit_reuse::pick(ids, images, yarn_plain, vs);
+            return strata::program::admit_reuse::pick(ids, false, yarn_plain, vs);
         };
         // PLAN resume-first-1212: the deepest start the engine holds of this prompt - the admission's own resume
         // search (adm_prepare), cheaply, for the queue's small-read test only: the slot's own cache and
@@ -21954,7 +21958,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             const int64_t n = (int64_t) r.ids.size();
             const bool yarn_adm = yarn_rows && n <= yarn_thr;
-            held = std::max(held, adm_deepest_slot(r.ids, false, yarn_adm, r.slot).tokens);
+            held = std::max(held, adm_deepest_slot(r.ids, {}, yarn_adm, r.slot).tokens);
             if (o.prompt_cache > 0 && !nan_flush) {
                 const std::vector<int32_t> ids32(r.ids.begin(), r.ids.end());
                 held = std::max(held, conversations.best(ids32, {}, cvec_cached, yarn_adm, 0).tokens);
@@ -22008,11 +22012,15 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (sdir) {
                 for (auto& im : sdir->take_preloaded()) conversations.put(std::move(im), 0, park_clock(), true);
                 const int64_t beat = std::max(held, conversations.best(ids64, imgs, cvec_cached, plain, 0).tokens);
-                strata::core::FetchJobPtr job = sdir->take_fetch_job(ids, cvec_cached);
-                // (the reader pool's pre-read is a text request's - a picture request's file is found by the inline
-                //  fetch below, which matches its pictures' keys)
-                if (!job && sdir->best_tokens(ids, {}, cvec_cached) > beat && sdir->submit_fetch(ids, cvec_cached, beat))
+                strata::core::FetchJobPtr job;
+                // (the reader pool's pre-read is a text request's: it matches without pictures' keys, so for a picture
+                //  request it would settle for the checkpoint before the first picture and hide the deeper state the
+                //  inline fetch below finds by tokens AND keys)
+                if (imgs.empty()) {
                     job = sdir->take_fetch_job(ids, cvec_cached);
+                    if (!job && sdir->best_tokens(ids, {}, cvec_cached) > beat && sdir->submit_fetch(ids, cvec_cached, beat))
+                        job = sdir->take_fetch_job(ids, cvec_cached);
+                }
                 bool in_ram = false;
                 if (job) {
                     while (!job->ready()) {
@@ -22052,7 +22060,8 @@ vs.d_skip_usage = gs.d_skip_usage;
         // conversation another one starts with stays parked (ConversationCache::borrows); one that goes on here leaves
         // the cache.  1: restored (`ck`: the checkpoint whose running state is still to be mounted, null when it came
         // along); 0: nothing of the slot was touched; -1: the slot's sessions are half written
-        auto slot_restore = [&](int b, SavedStart& sv, const std::vector<int32_t>& ids, const ConvCheckpoint*& ck) -> int {
+        auto slot_restore = [&](int b, SavedStart& sv, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
+                                const ConvCheckpoint*& ck) -> int {
             std::string e;
             BSlot& sl = bs[(size_t) b];
             int64_t free_mib = 0;
@@ -22123,7 +22132,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             const strata::core::SavedConversation& from = sv.image ? *sv.image : *kept;
             for (size_t i = 0; i < from.checkpoints.size(); ++i) {
                 const ConvCheckpoint& c = from.checkpoints[i];
-                if ((int64_t) c.ids.size() > sv.tokens || !c.imgs.empty() ||
+                if ((int64_t) c.ids.size() > sv.tokens || c.imgs != imgs_below(imgs, (int64_t) c.ids.size()) ||
                     !std::equal(c.ids.begin(), c.ids.end(), ids.begin()))
                     continue;
                 for (size_t k = 1; k < n_st; ++k) {
@@ -22291,6 +22300,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (p[(size_t) i] != (int32_t) j.r.ids[(size_t) i]) return false;
                 return true;
             };
+            // a state of the slot also needs the request's own pictures below its end (place and key, #2228): the
+            // placeholder tokens of two different pictures are the same.  A text request takes nothing of a picture slot.
+            const bool own_usable = !sl.img || !j.imgs.empty();
+            auto own_pics = [&](const std::vector<ImgKey>& held, size_t L) { return held == imgs_below(j.imgs, (int64_t) L); };
             // --session-dir: the slot's kept conversation is saved before this prompt overwrites it (as copy_to_slot's
             // admissions: not when the prompt continues it or one of its turn checkpoints); the save needs a drain
             // (the waits in here go into the admission's line)
@@ -22303,16 +22316,16 @@ vs.d_skip_usage = gs.d_skip_usage;
             };
             // P125v: which OTHER slot holds the deepest start of this prompt (adm_deepest_slot, admit_reuse.hpp)
             const bool yarn_adm = yarn_rows && n <= yarn_thr;   // SAGUARO_YARN_ELASTIC: it stays at plain RoPE
-            auto adm_source = [&](int req) { return adm_deepest_slot(j.r.ids, j.r.img, yarn_adm, req); };
+            auto adm_source = [&](int req) { return adm_deepest_slot(j.r.ids, j.imgs, yarn_adm, req); };
             const std::vector<int32_t> next(j.r.ids.begin(), j.r.ids.end());
             SavedStart saved;
             {
                 const auto t_sv = Clock::now();
                 int64_t held = adm_source(b).tokens;
-                if (!sl.tainted && !sl.img && sl.cvec == cvec_cached) {
-                    if (sl.cached && pre(sl.ids)) held = std::max(held, (int64_t) sl.ids.size());
+                if (!sl.tainted && own_usable && sl.cvec == cvec_cached) {
+                    if (sl.cached && own_pics(sl.imgs, sl.ids.size()) && pre(sl.ids)) held = std::max(held, (int64_t) sl.ids.size());
                     for (const ConvCheckpoint& c : sl.checks)
-                        if (c.imgs.empty() && pre(c.ids)) held = std::max(held, (int64_t) c.ids.size());
+                        if (own_pics(c.imgs, c.ids.size()) && pre(c.ids)) held = std::max(held, (int64_t) c.ids.size());
                 }
                 if (!adm_saved(next, j.imgs, yarn_adm, held, saved)) return AdmEnd::fatal;
                 note("its saved conversation looked for", t_sv);
@@ -22321,7 +22334,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 const auto t_sd = Clock::now();
                 struct NoteAt { std::function<void()> f; ~NoteAt() { f(); } } sd_note{[&] { note("its old conversation saved", t_sd); }};
                 bool from_this = false;
-                for (const ConvCheckpoint& c : sl.checks) from_this = from_this || (c.imgs.empty() && pre(c.ids));
+                for (const ConvCheckpoint& c : sl.checks)
+                    from_this = from_this || (own_usable && own_pics(c.imgs, c.ids.size()) && pre(c.ids));
                 if (sl.cached && !sl.active && !strata::program::slot_ids_continue(next, sl.ids) && !from_this) {
                     if (!pipe_drain()) return AdmEnd::fatal;
                     if (saved.serial != 0) conversations.guard(saved.serial);   // (it must not make room for this one)
@@ -22358,14 +22372,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
             }
             }
-            if (o.prompt_cache > 0 && !nan_flush && !sl.tainted && !sl.img && sl.cvec == cvec_cached) {
-                if (sl.cached && !fresh && pre(sl.ids)) j.resume = (int64_t) sl.ids.size();
+            if (o.prompt_cache > 0 && !nan_flush && !sl.tainted && own_usable && sl.cvec == cvec_cached) {
+                if (sl.cached && !fresh && own_pics(sl.imgs, sl.ids.size()) && pre(sl.ids)) j.resume = (int64_t) sl.ids.size();
                 // (SAGUARO_YARN_ELASTIC: one that stays plain skips a YaRN checkpoint below the slot's deepest)
                 const bool plain = yarn_adm;
                 size_t deepest = 0;
                 for (const ConvCheckpoint& c : sl.checks) deepest = std::max(deepest, c.ids.size());
                 for (const ConvCheckpoint& c : sl.checks)
-                    if (c.imgs.empty() && c.stage_parts.size() == stages.size() && (int64_t) c.ids.size() > j.resume &&
+                    if (own_pics(c.imgs, c.ids.size()) && c.stage_parts.size() == stages.size() && (int64_t) c.ids.size() > j.resume &&
                         !(plain && strata::core::yarn_plain_skips(c.rope_level, c.ids.size(), deepest)) && pre(c.ids)) {
                         j.resume = (int64_t) c.ids.size();
                         j.ck = &c;
@@ -22375,7 +22389,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 const auto t_sv = Clock::now();
                 if (!pipe_drain()) return AdmEnd::fatal;
                 const ConvCheckpoint* ck = nullptr;
-                const int got = slot_restore(b, saved, next, ck);
+                const int got = slot_restore(b, saved, next, j.imgs, ck);
                 if (got != 0) {
                     j.resume = got > 0 ? saved.tokens : 0;
                     j.ck = ck;
@@ -22391,7 +22405,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             // this slot and the engine cannot move the admission, so the state comes over to it here and the read
             // starts where the solo path's would; the source keeps its conversation and its checkpoints for its own
             // next turn.  A copy that fails is no loss: the read starts where this slot stands, as before.
-            if (o.prompt_cache > 0 && !nan_flush && !j.r.img) {
+            if (o.prompt_cache > 0 && !nan_flush) {
                 auto src = adm_source(b);
                 if (src.slot >= 0 && src.slot != b && src.tokens > j.resume) {
                     const std::vector<ConvCheckpoint>& sc = bs[(size_t) src.slot].checks;
@@ -23065,7 +23079,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                      "admission (it goes on from its slot after it)\n", b, (long long) j.at, (long long) n);
                 return AdmEnd::paused;
             }
-            std::vector<ConvCheckpoint> grid = slot_grid_settle(sl.checks, j.resume, ids, j.grid_ck);   // SAGUARO_SLOT_GRID
+            std::vector<ConvCheckpoint> grid = slot_grid_settle(sl.checks, j.resume, ids, j.imgs, j.grid_ck);   // SAGUARO_SLOT_GRID
             // P125v: a start copied in from another slot rewrote it, like the copy-in of the old way's admission
             if (j.yarn_mv || j.resume <= 0 || j.src_copy) { turn_slot[(size_t) b].reset(); turn_slot[(size_t) b].adopt_clear(); }   // PLAN-p124a2: a restart rewrites the slot
             else turn_slot[(size_t) b].begin(j.resume);
@@ -23206,7 +23220,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             // P125v: another idle slot holds more of this prompt than the slot itself does: the queued way, which
             // copies it over into this slot before its read (the lane reads straight through the windows from what
             // this slot holds and would read those tokens again).
-            if (adm_deepest_slot(r.ids, false, yarn_rows && n <= yarn_thr, b).tokens > resume) return false;
+            if (adm_deepest_slot(r.ids, {}, yarn_rows && n <= yarn_thr, b).tokens > resume) return false;
             if (!strata::program::fast_lane::eligible_len(n, resume, fast_lane_max)) {
                 // context-aware fast-lane limit (read-stall fallback): past SAGUARO_FAST_LANE_MAX, this read still
                 // goes by lane while its rows on the lane's measured row cost stay under the prompt path's measured
@@ -23941,7 +23955,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 j.gparts.clear();
                 j.gpart_ok.clear();
-                std::vector<ConvCheckpoint> grid = slot_grid_settle(sl.checks, j.resume, ids, grid_new);
+                std::vector<ConvCheckpoint> grid = slot_grid_settle(sl.checks, j.resume, ids, j.imgs, grid_new);
                 // P125v: a start copied in from another slot rewrote it, like the copy-in of the old way's admission
                 if (j.yarn_mv || j.resume <= 0 || j.src_copy) { turn_slot[(size_t) b].reset(); turn_slot[(size_t) b].adopt_clear(); }   // PLAN-p124a2: a restart rewrites the slot
                 else turn_slot[(size_t) b].begin(j.resume);
