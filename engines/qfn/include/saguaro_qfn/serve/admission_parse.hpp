@@ -144,7 +144,8 @@ struct AdmissionParseState {
 /// cut, REPORT-p4-unit-15.md section 2).
 template <class Slot, class Part>
 bool cy_yield_line(const AdmissionParseState<Slot, Part>& st) {
-    if (strata::program::vlen_preempt::interrupts(st.vlen_pending || st.vlen_reclaim_pending ||
+    // (a reclaim interrupts once, as a command: its take-back waits for the loan these reads hold, so they go on first)
+    if (strata::program::vlen_preempt::interrupts(st.vlen_pending ||
                                                   st.vlen_cmd.load(std::memory_order_acquire) != 0))
         return true;
     if (st.in_lines.empty()) return false;

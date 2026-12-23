@@ -24862,11 +24862,15 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 cy_drop_stopped();
                 if (!cy_held.empty()) {
-                    // review 4b: a pending lend / reclaim pre-empts the held reads at the piece boundary they stopped
-                    // at.  With nothing else decoding CUDA0 is quiet now (the reads are held, no window on it), so run
-                    // the give / take-back step here and say the hold length; the reads stay held until the step is
-                    // answered, then go on.  While slots decode the pause runs the step on the pump tick below instead.
-                    if ((vlen_pending || vlen_reclaim_pending) && !batch_on() && !pipe_inflight() &&
+                    // review 4b: a pending lend pre-empts the held reads at the piece boundary they stopped at.  With
+                    // nothing else decoding CUDA0 is quiet now (the reads are held, no window on it), so run the give
+                    // step here and say the hold length; the reads stay held until the step is answered, then go on.
+                    // While slots decode the pause runs the step on the pump tick below instead.
+                    // Not for a reclaim: it was answered already (VRECLAIMED), and the cache cannot take the VRAM back
+                    // while these reads hold their loan (elastic_idle's `lent`) - holding them for it left both waiting
+                    // until the 60 s stall watch ended the engine, before the reclaim's own 120 s fuse.  The take-back
+                    // goes on at the settles after the reads.
+                    if (vlen_pending && !batch_on() && !pipe_inflight() &&
                         !in_prompt_read && !conc_serving && !share_live) {
                         double held_ms = 0.0;
                         for (const auto& j : cy_held)
@@ -24882,9 +24886,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                                          std::chrono::duration<double, std::milli>(Clock::now() - tt).count());
                             std::fflush(stderr);
                         }
-                        // (still due - a reclaim's multi-settle take-back, or a give the driver has not finished - poll
-                        // like the pump does rather than spin; the reads stay held and go on once the step is answered)
-                        if (vlen_pending || vlen_reclaim_pending) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        // (still due - a give the driver has not finished - poll like the pump does rather than spin; the
+                        // reads stay held and go on once the step is answered)
+                        if (vlen_pending) std::this_thread::sleep_for(std::chrono::milliseconds(2));
                         continue;
                     }
                     if (!yield_line || cy_served >= cy_max_lines) {
