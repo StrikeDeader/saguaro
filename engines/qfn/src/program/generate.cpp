@@ -23342,7 +23342,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                     while (!yielding && !in_lines.empty() && !in_lines.front().empty() && in_lines.front()[0] == '\x01') {
                         // PLAN-solo-loop-removal step 2: a picture reads one at a time after the queue (the position
                         // table is the read's while it runs); it stays in in_lines for adm_run's own step
-                        if (in_lines.front().rfind("\x01BGENI ", 0) == 0) break;
+                        // (the literal is split: "\x01B" is the one byte 0x1B, and the test never matched)
+                        if (in_lines.front().rfind("\x01" "BGENI ", 0) == 0) break;
                         fresh.push_back(in_lines.front().substr(1));
                         in_lines.pop_front();
                     }
@@ -23494,7 +23495,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     strata::serve::adm_lines(admission_parse_state);
                     // (a picture's line waits for adm_run's own step: it must not keep this loop going)
                     more = !in_lines.empty() && !in_lines.front().empty() && in_lines.front()[0] == '\x01' &&
-                           in_lines.front().rfind("\x01BGENI ", 0) != 0;
+                           in_lines.front().rfind("\x01" "BGENI ", 0) != 0;
                     if (!more) break;
                     continue;
                 }
