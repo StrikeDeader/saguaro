@@ -73,10 +73,18 @@ export function saveChat(c = S.current) {
   persist(c);
   emit();
 }
+// a stored record that is a chat (GitHub #38: one null record in the browser's database stopped the page's start)
+const isChat = (c) => !!c && typeof c === "object" && !!c.id && Array.isArray(c.messages);
 export async function loadChats() {
   let chats;
   try { chats = await db.all(); }
   catch (e) { dbBroken = true; chats = store.get("chats-fallback", []); }
+  const stored = Array.isArray(chats) ? chats : [];
+  chats = stored.filter(isChat);
+  for (const c of chats) c.messages = c.messages.filter((m) => m && typeof m === "object");
+  const bad = stored.length - chats.length;       // (left in the database as they are, never deleted)
+  if (bad) toast("warn", bad === 1 ? "One saved chat could not be read" : `${bad} saved chats could not be read`,
+                 "They are damaged in this browser's storage. Your other chats are here.");
   if (!chats.length) {                            // the single chat of earlier versions becomes the first one
     const old = store.get("chat", []);
     if (old.length) {
@@ -90,7 +98,7 @@ export async function loadChats() {
   }
   try { localStorage.removeItem("maya.chat"); localStorage.removeItem("strata.chat"); } catch (e) { /* ignore */ }
   for (const c of chats) for (const m of c.messages) if (!m.id) m.id = uid();
-  chats.sort((a, b) => b.updated - a.updated);
+  chats.sort((a, b) => (b.updated || 0) - (a.updated || 0));
   S.chats = chats;
   const want = store.get("current-chat", null);
   S.current = chats.find((c) => c.id === want) || chats[0] || newChatObj();

@@ -117,6 +117,9 @@ The 1.4 prereleases: the 1.4 rework, with no intended change in how a model answ
 on every host, not release candidates.
 
 **1.4.0-rc2 - fixed since rc1**
+- Web page: one damaged chat in the browser's storage no longer stops the page from starting (#38). It is skipped with a
+  note, the other chats load, and the model's name and the tools no longer wait on the chat store.
+- Qwen4: the log and `/health` show `xhigh` as `xhigh` (#38). They said `max`; the model always got `xhigh`.
 - A conversation resumed while its last save was still being written waits for that save instead of reading the whole prompt again.
 - Mac: when the server is killed or crashes, the engine now ends too. It used to keep running and hold its memory.
 - Tools: the engine runs of `tools/qfn/kl.py`, `tools/qfn/speed.py`, the calibration and `--bench` now use the config's

@@ -202,7 +202,7 @@ def hy4_tool_pictures_noted(messages: list) -> list:
     return out
 from serve.frontend import (CALL_END, CALL_START, THINK_END, MINIMAX_NS, ChatTemplate, Event, OutputParser,  # noqa: E402
                             CALL_MARK, CALL_MARK_END,
-                            EFFORT_WORDS, QWEN_EFFORT, anthropic_to_messages, check_messages,
+                            EFFORT_WORDS, QWEN4_EFFORT, QWEN_EFFORT, anthropic_to_messages, check_messages,
                             deepseek_effort_kwargs, deepseek_images,
                             effort_kwargs,
                             effort_level, effort_name, literal_tags, media_of, openai_to_messages,
@@ -10146,6 +10146,8 @@ def make_handler(svc: Service):
                         svc.default_effort) or svc.default_effort
                     if getattr(svc.template, "forced_thinking", False):
                         rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
+                    if getattr(svc.template, "qwen4", False):   # (Qwen4's own words: low / high / xhigh)
+                        rec["reasoning_effort"] = QWEN4_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
                     if getattr(svc.template, "hy4", False):   # (Hy4-flash: the level it runs at, none / high)
                         rec["reasoning_effort"] = svc.template.effort_shown(svc.default_effort) or \
                             rec["reasoning_effort"]
@@ -13184,6 +13186,8 @@ def main() -> int:
                                                      else "none")
         if getattr(svc.template, "forced_thinking", False):   # (a Qwen3.x template's own words: low / medium / xhigh)
             level = QWEN_EFFORT.get(level, level)
+        if getattr(svc.template, "qwen4", False):             # (Qwen4's own words: low / high / xhigh)
+            level = QWEN4_EFFORT.get(level, level)
         if getattr(svc.template, "hy4", False):               # (Hy4-flash: the level it runs at, none / high)
             level = svc.template.effort_shown(svc.default_effort) or level
         print(f"[saguaro] thinking level when a request names none: {level}"

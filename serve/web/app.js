@@ -123,7 +123,8 @@ function boot(h) {
   whenHealth(() => updateCtxMeter());
   if (unloaded()) whenHealth(loadTurbo);   // (P125n: the boot's loadTurbo asked nothing off the card; its Turbo loads
                                            //  with the first health after the gate opens - as Settings re-arms its rows)
-  loadChats().then(() => { if (S.view === "chat" && !S.settings) focusInput(); return h ? applyHealth(h) : null; }).then(loadMcp).then(() => {
+  // (a chat store that fails must not stop the model's name, the tools or a new chat: GitHub #38)
+  loadChats().catch((e) => { console.error("chats:", e); }).then(() => { if (S.view === "chat" && !S.settings) focusInput(); return h ? applyHealth(h) : null; }).then(loadMcp).then(() => {
     loadTurbo();                                     // (the Turbo button: on or off)
     loadUpdate();                                    // (Settings' dot when a new version is out)
     resumePending();
