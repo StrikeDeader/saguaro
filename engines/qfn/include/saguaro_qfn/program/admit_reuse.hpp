@@ -11,9 +11,10 @@
 // the deepest state the prompt continues from, with the solo path's guards, so the caller can copy it over.
 //
 // Never a slot that is decoding (its windows write its cells), being read (a read writes it), or holding a
-// read that gave way there (the same request goes on in place).  A conversation's cells sit at other positions
-// with pictures, its state was read with one control vector, and #879's tainted states are dead: those are
-// the caller's `usable`, not inferred here.
+// read that gave way there (the same request goes on in place).  A picture conversation's cells sit at other
+// positions than their index, so a state is a candidate only when the pictures below its end are the request's
+// (place and key - the caller's `usable` and the checkpoints' `images`); a state was read with one control
+// vector, and #879's tainted states are dead: those are the caller's guards, not inferred here.
 
 #include "saguaro_qfn/core/conversation_cache.hpp"   // strata::core::yarn_plain_skips
 
@@ -24,8 +25,8 @@
 
 namespace strata::program::admit_reuse {
 
-/// What one of a slot's checkpoints offers (from `BSlot::checks`: its ids, whether it was taken inside a
-/// picture conversation, whether every stage's part of it is there, and the RoPE level of the K/V it continues).
+/// What one of a slot's checkpoints offers (from `BSlot::checks`: its ids, whether the pictures below its end are
+/// NOT the request's, whether every stage's part of it is there, and the RoPE level of the K/V it continues).
 struct Checkpoint {
     const std::vector<int32_t>* ids = nullptr;
     bool images = false;
@@ -34,7 +35,8 @@ struct Checkpoint {
 };
 
 /// What one slot offers. `ids` is the whole conversation its sessions hold; `usable` is every guard that holds
-/// before a token is compared (idle, kept, untainted, no pictures, the request's control vector).
+/// before a token is compared (idle, kept, untainted, the pictures' keys below its end the request's - a slot
+/// holding pictures is no source for a text request - and the request's control vector).
 struct Slot {
     int slot = -1;
     bool usable = false;
@@ -63,11 +65,13 @@ inline bool is_prefix(const std::vector<A>& pre, const std::vector<B>& ids) {
 }
 
 /// The deepest state this prompt may continue from.  `ids` is the prompt (its last token is the slot's first
-/// row, so a source is at most n-1 tokens); `images` whether the prompt has pictures (then no slot's cells
-/// match); `yarn_plain` whether it stays at plain RoPE, which passes over a YaRN checkpoint shallower than the
-/// deepest of that slot's checkpoints (SAGUARO_YARN_ELASTIC, as the solo path applies it).  The caller's
-/// `usable` already excludes the slot being admitted to (what it holds is its read's own `resume`).  The
-/// deepest source wins, a tie the lower slot index (a deterministic choice); none when nothing reaches 1 token.
+/// row, so a source is at most n-1 tokens); `images` whether the caller rules every slot out outright (the
+/// admission passes the request's pictures' keys through the slots' `usable` / the checkpoints' `images`
+/// instead, so it passes false - a picture conversation resumes on this path now); `yarn_plain` whether it stays
+/// at plain RoPE, which passes over a YaRN checkpoint shallower than the deepest of that slot's checkpoints
+/// (SAGUARO_YARN_ELASTIC, as the solo path applies it).  The caller's `usable` already excludes the slot being
+/// admitted to (what it holds is its read's own `resume`).  The deepest source wins, a tie the lower slot index
+/// (a deterministic choice); none when nothing reaches 1 token.
 template <class Tok>
 inline Source pick(const std::vector<Tok>& ids, bool images, bool yarn_plain, const std::vector<Slot>& slots) {
     Source best;

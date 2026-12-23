@@ -127,7 +127,7 @@ struct ReadBeatState {
     const bool& nan_flush;                                 ///< the live session flushed on NaN (the same-conversation test)
 
     // ---- the injected generate.cpp-local callables (the unit-7 pattern)
-    std::function<strata::program::admit_reuse::Source(const std::vector<int64_t>&, bool, bool, int, bool)> adm_deepest_slot;   ///< R69's: the deepest state this prompt may continue from (the P125v test; the last argument is the request's own cvec - PLAN-slot-cvec-honour)
+    std::function<strata::program::admit_reuse::Source(const std::vector<int64_t>&, const std::vector<strata::core::ConversationImageKey>&, bool, int, bool)> adm_deepest_slot;   ///< R69's: the deepest state this prompt may continue from (the P125v test; the pictures' keys - empty: a text request, which takes nothing from a picture slot; the last argument is the request's own cvec - PLAN-slot-cvec-honour)
     const bool& yarn_rows;                                 ///< SAGUARO_YARN_ELASTIC: the conversation's rows move to plain (adm_deepest_slot's yarn_plain)
     const int64_t& yarn_thr;                               ///< the original context's length (the same test's bound)
     std::function<int(int, int64_t, bool, const std::function<bool(size_t)>&, int64_t)> slot_fit;   ///< R55's: back the slot for the whole read now (efit_on)
@@ -211,7 +211,7 @@ bool fl_take(const ReadBeatState<Slot, Part, Turn>& st, const std::string& l, bo
     // P125v: another idle slot holds more of this prompt than the slot itself does: the queued way, which
     // copies it over into this slot before its read (the lane reads straight through the windows from what
     // this slot holds and would read those tokens again).
-    if (st.adm_deepest_slot(r.ids, false, st.yarn_rows && n <= st.yarn_thr, b, r.cvec).tokens > resume) return false;
+    if (st.adm_deepest_slot(r.ids, {}, st.yarn_rows && n <= st.yarn_thr, b, r.cvec).tokens > resume) return false;
     if (!strata::program::fast_lane::eligible_len(n, resume, st.fast_lane_max)) {
         // context-aware fast-lane limit (read-stall fallback): past SAGUARO_FAST_LANE_MAX, this read still
         // goes by lane while its rows on the lane's measured row cost stay under the prompt path's measured
