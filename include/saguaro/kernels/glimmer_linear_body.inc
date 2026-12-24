@@ -579,7 +579,7 @@ GLM_LINEAR_DEVICE float rms_elem(float x, float scale, float w) { return (x * sc
 // std::tanh in double - today's arithmetic, bit for bit; float takes std::tanhf, the MSL-shaped
 // path a Metal build runs.  A Kahan build replaces the pair with its own compensation.
 GLM_LINEAR_DEVICE double gl_tanh(double v) { return std::tanh(v); }
-GLM_LINEAR_DEVICE float gl_tanh(float v) { return std::tanhf(v); }
+GLM_LINEAR_DEVICE float gl_tanh(float v) { return ::tanhf(v); }
 
 // ---- the head's epilogue (GL0.5), ref.py's head chain in its op order: the raw head output scaled
 // by logit_scale (f32), then - when the cap is on - the cap's reciprocal applied in f32, the tanh in

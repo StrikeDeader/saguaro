@@ -416,7 +416,7 @@ static void test_ffn_share_q() {
                 for (int j = 0; j < 32; ++j) {
                     const int want = amax == 0.0f
                                          ? 0
-                                         : (int) std::fmin(127.0f, std::fmax(-127.0f, std::roundf(a[j] / d)));
+                                         : (int) std::fmin(127.0f, std::fmax(-127.0f, ::roundf(a[j] / d)));
                     CHECK((int) (int8_t) blk[4 + j] == want, "type %d actq block %lld code %d: %d vs %d",
                           type, (long long) b, j, (int) (int8_t) blk[4 + j], want);
                 }

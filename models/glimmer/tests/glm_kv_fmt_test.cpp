@@ -61,7 +61,7 @@ static void expect_group(const float* x, uint8_t* codes, uint16_t* meta) {
     meta[0] = sb;
     meta[1] = ob;
     for (int i = 0; i < 32; ++i) {
-        float q = std::nearbyintf(x[i] / scale - offset);
+        float q = ::nearbyintf(x[i] / scale - offset);
         q = q < 0.0f ? 0.0f : (q > 15.0f ? 15.0f : q);
         const int b = i / 2, sh = 4 * (i % 2);
         codes[b] = (uint8_t) (codes[b] | (uint8_t) (((uint32_t) q) << sh));

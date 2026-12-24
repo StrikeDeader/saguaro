@@ -222,7 +222,7 @@ static void test_q81() {
             CHECK(std::fabs(got_sum - want_sum) <= 1e-2 * (1.0 + std::fabs(want_sum)), "block sum %.6g vs %.6g",
                   got_sum, want_sum);
             for (int i = 0; i < 32; ++i) {
-                const float q = amax == 0.0f ? 0.0f : std::roundf(src[i] / d);
+                const float q = amax == 0.0f ? 0.0f : ::roundf(src[i] / d);
                 const int want = (int) std::fmin(127.0f, std::fmax(-127.0f, q));
                 CHECK((int) (int8_t) raw[4 + i] == want, "block %d code %d: %d vs %d", (int) b, i,
                       (int) (int8_t) raw[4 + i], want);

@@ -77,7 +77,7 @@ NEMOCHONK_HD inline float gelu_tanh(float x) {
 /// GELU, the exact (erf) form - the other value the projector's flag can take.
 NEMOCHONK_HD inline float gelu_exact(float x) {
     constexpr float k_inv_sqrt2 = 0.7071067811865475f;        // 1 / sqrt(2)
-    return 0.5f * x * (1.0f + std::erff(x * k_inv_sqrt2));
+    return 0.5f * x * (1.0f + ::erff(x * k_inv_sqrt2));
 }
 
 /// The projector's activation, by its flag.

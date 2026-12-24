@@ -130,6 +130,7 @@ on every host, not release candidates.
   64 GB of RAM or more. It recommended 1M, then refused it at the last step. It now recommends a context
   that fits, 512K or 256K.
 - Setup no longer crashes on a config whose `"gpu"` is a plain number (`1` instead of `[1]`).
+- The engines build with GCC 13 and older again (Ubuntu 22.04 and 24.04): rc1 could not be compiled there.
 - `--update` notices every engine change. A change only under `runtime/`, or in the engine of NemoChonk and Glimmer, was
   answered with "already up to date", and the old engine went on under the new version.
 - After a cancelled `--update`, the next one builds the engine and the picture reader again. Before, it could say

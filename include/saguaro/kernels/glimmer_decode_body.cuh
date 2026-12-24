@@ -311,7 +311,7 @@ __global__ void glm_decode_tc_kernel(const GlmKvView* views, const float* q, flo
 #else
     (void) views; (void) q; (void) partials; (void) n_heads; (void) n_kv; (void) hd; (void) gqa;
     (void) splits; (void) scale; (void) fmt;
-    __builtin_trap();   // (no FP16 matrix cores on this pass: never launched - glm_decode_tc_ok() refuses)
+    __trap();   // (no FP16 matrix cores on this pass: never launched - glm_decode_tc_ok() refuses)
 #endif
 }
 

@@ -187,7 +187,7 @@ float row_parity_exact(int type, const uint8_t* row, int k, const void* act, int
         float a = 0.0f;
         for (int kb = lane; kb < nsb; kb += lpr) {
             const float v = sub_dot_exact(type, row, kb, xq + kb * 32);
-            a = std::fmaf(xd[kb], v, a);
+            a = ::fmaf(xd[kb], v, a);
         }
         acc[lane] = a;
     }

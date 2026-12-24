@@ -160,7 +160,7 @@ int main() {
         for (int i = 0; i < 32; ++i) q[i] = (float)(i - 16) * 0.37f;
         round_q8_0(q, qy, 32);
         const float dh = f16_to_f32(f32_to_f16(5.92f / 127.0f));
-        CHECK(qy[0] == -127 * dh && qy[16] == 0 && qy[17] == std::roundf(0.37f * (127.0f / 5.92f)) * dh, "q8_0 round");
+        CHECK(qy[0] == -127 * dh && qy[16] == 0 && qy[17] == ::roundf(0.37f * (127.0f / 5.92f)) * dh, "q8_0 round");
         float t[32] = {127.0f, 14.5f, -14.5f, 15.5f}, ty[32];       // amax 127: x * id = x, the .5 ties go to even
         round_q8_0(t, ty, 32);
         CHECK(ty[1] == 14 && ty[2] == -14 && ty[3] == 16 && ty[4] == 0, "q8_0 ties to even");

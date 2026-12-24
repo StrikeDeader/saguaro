@@ -87,7 +87,7 @@ inline int64_t glm_kv_int8_scale_off(int64_t head_dim) { return head_dim; }
 /// append kernel (device) and the CPU reference both use these.
 MAYA_HD inline void glm_int8_quant_value(float x, float scale, int8_t* code) {
     const float u = x / scale;
-    float r = std::nearbyintf(u);   // round-to-nearest, ties-to-even in the default mode
+    float r = ::nearbyintf(u);   // round-to-nearest, ties-to-even in the default mode
     if (r > 127.0f) r = 127.0f;
     if (r < -127.0f) r = -127.0f;
     *code = (int8_t) r;

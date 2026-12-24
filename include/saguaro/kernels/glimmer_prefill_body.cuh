@@ -254,7 +254,7 @@ __global__ void glm_prefill_tc_kernel(const GlmKvView* views, const float* q, fl
 #else
     (void) views; (void) q; (void) out; (void) n_heads; (void) n_kv; (void) hd; (void) gqa;
     (void) chunk; (void) base; (void) window; (void) scale; (void) fmt;
-    __builtin_trap();   // (no FP16 matrix cores on this pass: never launched - glm_prefill_tc_ok() refuses)
+    __trap();   // (no FP16 matrix cores on this pass: never launched - glm_prefill_tc_ok() refuses)
 #endif
 }
 
