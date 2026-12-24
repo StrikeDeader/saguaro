@@ -342,8 +342,7 @@ void launch_end() {
                             for (int t = 0; t < P.S; ++t) {
                                 const int a = P.rows[t];
                                 // the engine's need for the row's slot: its last possible row + the ask
-                                const int64_t need = std::min<int64_t>(
-                                    launch_end_cell(m[a].p + l.rows - 1, max_t), l.max_context);
+                                const int64_t need = slot_need(m[a].p, l.rows, max_t, 0, l.max_context);
                                 char msg[160];
                                 std::snprintf(msg, sizeof msg,
                                               "the need reaches the launch's ask (rows %d, alone %d, shared %d, copy "
@@ -380,10 +379,44 @@ void launch_end() {
         const int64_t ask = launch_end_cell(P.pos[1], 8);
         check(ask == 131073 && ask > backed, "the launch's ask is one past the backed edge (the log's ERR cell)");
         check(s.p + cells_ahead(l, 1) <= backed, "the base's need sat under the edge: the slot looked backed (the bug)");
-        const int64_t need = std::min<int64_t>(launch_end_cell(s.p + l.rows - 1, 8), l.max_context);
+        const int64_t need = slot_need(s.p, l.rows, 8, 0, l.max_context);
         check(need >= ask && need > backed,
               "the fixed need reaches the ask: at the edge the backed check fails - grow, give way or wait, never launch");
     }
+}
+
+// The drafter's round after the window (mtp.cpp's stage_round / chain_launch) asks one cell more than the verifier does
+// from the same row: the need covers it for every width, wherever the window's kept rows end.
+void drafter_need() {
+    for (int rows = 1; rows <= 8; ++rows)
+        for (int vt = 2; vt <= 8; ++vt)
+            for (int dt = 2; dt <= 8; ++dt)
+                for (int kept = 0; kept < rows; ++kept) {
+                    const int64_t p = 130000, need = slot_need(p, rows, vt, dt, 262144);
+                    check(launch_end_cell(p + kept, vt) <= need, "the need reaches the verifier's ask");
+                    check(drafter_end_cell(p + kept, dt) <= need, "the need reaches the drafter's ask");
+                }
+    // --spec 8 at the page edge: the verifier's ask alone stops at 131072, the drafter's is one past it
+    check(slot_need(131056, 8, 8, 0, 262144) == 131072 && slot_need(131056, 8, 8, 8, 262144) == 131073,
+          "the drafter's ask is the cell past the edge");
+    check(slot_need(262140, 8, 8, 8, 262144) == 262144, "the last cells: the need stops at the context");
+}
+
+// slot_yarn goes by what the window writes, not by the wider span its copies must back.
+void rope_cells() {
+    Limits l;
+    l.rows = 8;
+    l.max_context = 1048576;
+    l.mtp_alone = 2;
+    l.mtp_shared = 1;
+    l.mtp_active_max = 4;
+    l.copy_drafts = 0;
+    l.copy_active_max = 1;
+    const int64_t threshold = 262144, p = threshold - 6;
+    check(rope_need(l, 1, false, p) == p + cells_ahead(l, 1), "a decoding slot: its window's own cells");
+    check(rope_need(l, 1, false, p) <= threshold && slot_need(p, l.rows, 8, 8, l.max_context) > threshold,
+          "just below the threshold the conversation keeps its plain RoPE, though more cells are backed");
+    check(rope_need(l, 1, true, p) == p + 2 + kMaxRows, "a lane slot: its whole window");
 }
 
 void keeps() {
@@ -410,6 +443,8 @@ int main() {
     rank0_idle();
     cells();
     launch_end();
+    drafter_need();
+    rope_cells();
     keeps();
     std::printf("window_plan_test: %s\n", fails == 0 ? "all passed" : "FAILED");
     return fails == 0 ? 0 : 1;

@@ -333,6 +333,29 @@ int main() {
         (void) pair(backstop, &r2, &t2);
         check(backstop.refusals == 0, "the fit's floor give answers even when the walk under-asks");
     }
+    {
+        // q1-host-grow-fix2: only host RAM is short - the slot's VRAM fits, so the cache gives nothing, however often the
+        // held slot retries.  With VRAM short too it still gives.
+        int64_t cache = 2166, free_chunks = 100;
+        bool vram_short = false;
+        sf::CardHooks h;
+        h.fits = [&](bool) { return false; };
+        h.budget_free = [&] { return free_chunks; };
+        h.need = [&](int64_t) -> int64_t { return vram_short ? free_chunks + 40 : 3; };
+        h.fresh_room = [](int64_t) -> int64_t { return 0; };
+        h.quiet = [] { return true; };
+        h.rest_candidate = [] { return false; };
+        h.rest_one = [] { return false; };
+        h.wake = [] { return true; };
+        h.can_give = [&] { return cache > 0; };
+        h.host_refused = [] { return true; };
+        h.give = [&](int64_t n) { cache -= n; free_chunks += n; };
+        for (int i = 0; i < 200; ++i) check(sf::card_fit(false, true, 131073, 163840, h) == 1, "host RAM short: held");
+        check(cache == 2166, "host RAM short alone: no expert leaves its card");
+        vram_short = true;
+        (void) sf::card_fit(false, true, 131073, 163840, h);
+        check(cache < 2166, "VRAM short as well: the cache gives");
+    }
     fk::free_device(weights);
     if (fails == 0) {
         std::printf("slot_fit_pair_test: %d checks passed\n", checks);

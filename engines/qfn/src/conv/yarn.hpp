@@ -23,7 +23,7 @@
 //     map's R54, which stays in main until M15);
 //   * yarn_trim - `stages`, a std::vector<std::unique_ptr<GpuStage>>: `struct GpuStage` sits in generate.cpp's
 //     anonymous namespace (the map's R17, whose move is the manager's open question 1);
-//   * slot_yarn - `bs` / `grow_waits`, std::vector<BSlot> / std::vector<GrowWait>: both structs are declared in
+//   * slot_yarn - `bs` / `grow_waits`, std::vector<BSlot> / std::vector<grow_wait::Hold>: both structs are declared in
 //     main() (the map's R51 - the big barrier - and the grow wait beside it), and the lambda also calls main()'s
 //     slot_end / elastic_idle closures.
 // Moving any of them would drag R17 / R51 / R54 into this unit, against the map's one-unit-per-commit rule; the

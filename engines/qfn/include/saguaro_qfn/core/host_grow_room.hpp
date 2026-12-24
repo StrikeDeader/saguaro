@@ -44,7 +44,9 @@ struct RefusalPair {
     int64_t last = 0;   ///< ms (steady) of the last say; 0: never - the next refusal says its pair at once
     bool due(int64_t now_ms) const { return last == 0 || now_ms - last >= kRefusalPairMs; }
     void say(int64_t now_ms) { last = now_ms; }
-    void reset() { last = 0; }   ///< a grow made it: the next wait says its pair at once
+    /// A grow succeeded and pinned `bytes`: the next wait says its pair at once.  A step that pinned nothing (its
+    /// copy was backed already, while a later layer's is still refused) ends no wait.
+    void grew(uint64_t bytes) { if (bytes > 0) last = 0; }
 };
 
 /// D-019's host reserve for a machine whose RAM limit (min(MemTotal, cgroup)) is `limit`.

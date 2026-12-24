@@ -6,6 +6,7 @@
 #include "saguaro_qfn/core/mtp.hpp"
 #include "saguaro_qfn/core/mtp_gguf.hpp"
 #include "saguaro_qfn/core/mtp_prefill_elision.hpp"
+#include "saguaro_qfn/program/window_plan.hpp"   // drafter_end_cell: the one figure the pump's need shares
 #include "saguaro_qfn/core/pin_budget.hpp"
 #include "saguaro_qfn/kernels/qsa_prompt_attn.hpp"
 #include "saguaro_qfn/core/coupled_draft.hpp"
@@ -2421,6 +2422,7 @@ DraftTiming g_dt;
 // shared give takes the pool gate exclusive) and refuse the round if the copy still cannot cover them.
 bool MtpDrafter::host_backed_grow(int64_t end_cell, std::string& err) {
     if (st_.host_gate == nullptr) return true;   // pinned whole: always covered
+    end_cell = std::min(end_cell, st_.max_cells);   // (nothing is written past the K/V's end)
     if (st_.host_gate->backed.load(std::memory_order_relaxed) >= end_cell) return true;
     qsa_host_grow(st_, end_cell);
     if (st_.host_gate->backed.load(std::memory_order_relaxed) < end_cell) {
@@ -2503,7 +2505,11 @@ bool MtpDrafter::stage_round(int& T, const int32_t* tokens, int64_t p, int a, bo
     // P125z2: rows the round + drafts write are grown under first, and the graphs re-capture at the current host
     // bases (review #12 F1: the grow before the stale check - it can bump, and a graph it left stale would
     // otherwise survive to the gated launch and be refused there)
-    if (!host_graphs_current(p + a + max_t_ + 2, err)) return false;
+    round_refused_ = false;
+    if (!host_graphs_current(program::window_plan::drafter_end_cell(p + a, max_t_), err)) {
+        round_refused_ = true;
+        return false;
+    }
     // #783 PR-i (stuchapin909): the round runs for the cells up to the accepted row a (T = a + 1): the K/V of the rejected
     // rows is not caught up - no later read reaches a cell past the one being drafted and the next round writes it first
     if (!mtp_catchup_all()) T = a + 1;
@@ -2565,7 +2571,15 @@ bool MtpDrafter::draft_launch(int T, const int32_t* tokens, int64_t p, int a, in
     const bool cp = coupled_active_;
     int max_steps = 0;
     live_t0_ = Clock::now();
-    if (!stage_round(T, tokens, p, a, cp, max_steps, err)) return false;
+    if (!stage_round(T, tokens, p, a, cp, max_steps, err)) {
+        if (!round_refused_) return false;
+        err.clear();   // no RAM for the drafter's copy: a round without drafts, the answer goes on
+        live_min_p_ = min_p;
+        live_max_ = live_launched_ = live_n_ = live_polls_ = 0;
+        live_p_ = 1.0f;
+        live_ended_ = live_ = true;
+        return true;
+    }
     live_pss_ = ple_ss_ ? ple_ss_ : ss_;
     live_ple_ = live_pss_ != nullptr && live_pss_->ple.ready() && live_pss_->ple.table != nullptr;
     live_ple_prev_[0] = live_ple_ ? live_pss_->ple_prev[0] : 0;
@@ -2698,7 +2712,14 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     const bool cp = coupled_active_;   // coupled draft sampling for this request: its own graphs
     int max_steps = 0;
     const Clock::time_point t0 = Clock::now();
-    if (!stage_round(T, tokens, p, a, cp, max_steps, err)) return false;
+    if (!stage_round(T, tokens, p, a, cp, max_steps, err)) {
+        if (!round_refused_) return false;
+        err.clear();   // (as draft_launch: no drafts this round)
+        for (int j = 0; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
+        if (n_drafts) *n_drafts = 0;
+        sure_ = 0;
+        return true;
+    }
 
     SessionState* const pss = ple_ss_ ? ple_ss_ : ss_;
     const bool do_ple = pss != nullptr && pss->ple.ready() && pss->ple.table != nullptr;
@@ -2897,7 +2918,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     // rows this chain writes first, drop what is stale after it, re-capture what is missing (a no-op while
     // current), and only then enter the gate, check and launch. A copy that cannot be grown is a refusal the
     // caller serves through (chain_refused), not an engine exit.
-    if (!host_graphs_current(p + a + max_t_ + 2, err)) { chain_refused_ = true; return false; }
+    if (!host_graphs_current(program::window_plan::drafter_end_cell(p + a, max_t_), err)) { chain_refused_ = true; return false; }
     if (!capture_set(T, false, n_out, err)) return false;
     const Clock::time_point t0 = Clock::now();
     const int64_t NH = g_->n_head;

@@ -1306,7 +1306,7 @@ int64_t pieces_backed_cells(const HostPool& p) {
 // fix-host-grow-need: the refusal's pair (the "grows by" / "may not grow" lines below) is said once when the
 // wait begins and at most every 10 s while the refusals go on - a held slot's grow is refused and retried every
 // pump tick, and on ref/paul-0421.log's gate the pair printed ~900 times in a second.  A grow that makes it
-// (qsa_host_grow_step's success) resets the gate: the next wait says its pair at once.
+// (qsa_host_grow_step's success, with bytes pinned) resets the gate: the next wait says its pair at once.
 namespace {
 std::mutex g_pair_mu;
 strata::core::host_grow::RefusalPair g_pair;
@@ -1314,9 +1314,9 @@ int64_t pair_now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
-void pair_reset() {
+void pair_grew(uint64_t bytes) {
     std::lock_guard<std::mutex> lk(g_pair_mu);
-    g_pair.reset();
+    g_pair.grew(bytes);
 }
 }  // namespace
 bool host_make_room(uint64_t bytes, bool gate) {
@@ -1733,7 +1733,7 @@ static bool qsa_host_grow_step(const QsaState& st, int64_t cells) {
             return false;
         }
         g_host_failed = false;
-        pair_reset();   // (fix-host-grow-need: the grow made it - the next wait says its refusal pair at once)
+        pair_grew(want - have);
         return true;
     }
     // hang-2111 follow-up 2: bounded step - one call pins at most SAGUARO_KV_HOST_PIN_STEP_MIB of NEW pieces.
@@ -1825,7 +1825,7 @@ static bool qsa_host_grow_step(const QsaState& st, int64_t cells) {
                     host_arena().note_registered(p.base + p.off[i], (uint64_t) p.pinned[i] * kHostPiece);   //  arena's are contiguous from the run's base)
             strata::core::progress_beat();   // hang-2111: a finished pieces step beats (the prefix cycle's note)
             g_host_failed = false;
-            pair_reset();   // (fix-host-grow-need: the grow made it - the next wait says its refusal pair at once)
+            pair_grew(p.pinned != had ? kHostPiece : 0);
             return true;
         }
         uint64_t need = 0;   // the bytes this grow still wants (what a give-way must free at least)
@@ -3249,6 +3249,7 @@ void qsa_set_vram_elastic(bool on) {
     (void) on;
 #endif
 }
+void qsa_host_pin_clear() { g_host_failed.store(false); }
 bool qsa_host_pin_failed() {
     return g_host_failed.load();
 }

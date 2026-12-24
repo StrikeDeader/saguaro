@@ -5,6 +5,7 @@
 // progress() - the shape generate.cpp's pump gives a Metal stage - with its beats only where verify.cpp's
 // Metal branches now beat.
 #include "saguaro_qfn/core/progress.hpp"
+#include "saguaro_qfn/program/grow_wait.hpp"
 #include "saguaro_qfn/obs/batch_stall.hpp"   // hang-2111: BatchStallPhase names its stage
 
 #include <cstring>
@@ -313,6 +314,29 @@ int main() {
         }
         check(std::strcmp(p.where.load(), "request") == 0, "the outer exit restores the stage before it");
         check(p.since_ms.load() == since0, "and its start: the stage's own duration goes on");
+    }
+
+    // q1-host-grow-fix2: a slot held for memory is retried every kRetryMs and the retry beats (generate.cpp's mem_hold),
+    // so a hold outlives the limit; a window that hangs beside a held slot still ends the engine
+    {
+        namespace gw = strata::program::grow_wait;
+        const auto hold_for = [&](bool window_hangs, bool beats_wired) {
+            WatchdogState st;
+            uint64_t beats = 1;
+            st.tick(samp(0, beats), kLimit, kIoLimit);
+            gw::Hold h;
+            for (int64_t t = 0; t <= gw::kStuckMs; t += 50) {
+                if (!h.sits_out(t)) {
+                    h.hold(true, t);
+                    if (beats_wired && gw::hold_beats(window_hangs, false)) ++beats;
+                }
+                if (t % kSec == 0 && st.tick(samp(t, beats), kLimit, kIoLimit) == WatchdogVerdict::Fire) return t;
+            }
+            return (int64_t) -1;
+        };
+        check(hold_for(false, false) == kLimit, "a silent hold: Fire at the limit (the bug)");
+        check(hold_for(false, true) == -1, "a hold's retries beat: 120 s of waiting keep the engine");
+        check(hold_for(true, true) >= kLimit, "a hung window beside a held slot still fires");
     }
 
     if (failures != 0) return EXIT_FAILURE;

@@ -145,6 +145,12 @@ bool MtpPassRunner::round_begin(Round& r, std::string& err) {
     for (int z = 0; z < S; ++z) {
         if (!r.dr[z]->draft_front(r.t[z], r.tok[z], r.p[z], (int) r.a[z], err, &front_ev_[z])) {
             live_ = false;
+            if (r.dr[z]->round_refused()) {   // no RAM for its host copy: a round without drafts, for all of them
+                err.clear();
+                refused_ = true;
+                for (int y = 0; y < S; ++y) r.dr[y]->set_sure(0);
+                return true;
+            }
             return false;
         }
         SessionState* pss = r.dr[z]->ple_session();

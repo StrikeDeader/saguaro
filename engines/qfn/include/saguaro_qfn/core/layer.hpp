@@ -533,6 +533,8 @@ saguaro::mem::PregrowWiring& pregrow_wiring();
 void qsa_host_arena_ensure(const QsaState& st, int64_t cells);
 /// The last qsa_host_grow found no RAM to pin (what a "no room" after a failed slot growth means: RAM, not VRAM).
 bool qsa_host_pin_failed();
+/// Forget the last refusal, before a fit whose own answer is wanted (a fit that stops on VRAM never reaches the host).
+void qsa_host_pin_clear();
 /// P124e round 2: the elastic host copies register ONE prefix per array, so an elastic state's `host` pointers are
 /// the DEVICE bases cudaHostGetDevicePointer answered with - not the arrays' CPU addresses (a card that cannot use
 /// a registered page's host address; flat-VA cards answer with the host address and pick the pieces mode instead).

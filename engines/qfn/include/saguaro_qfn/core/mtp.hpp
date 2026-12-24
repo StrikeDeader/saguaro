@@ -189,6 +189,9 @@ public:
     /// be grown under the chain's rows, or kept being re-registered under every recapture. Nothing was launched;
     /// the caller serves on without this chain (no drafts from it) instead of ending the engine.
     bool chain_refused() const { return chain_refused_; }
+    /// The last round's staging (draft_launch, draft, draft_front) found no RAM for the drafter's host copy: nothing
+    /// was launched, and the round has no drafts instead of ending the engine.
+    bool round_refused() const { return round_refused_; }
     const int32_t* chain_tok() const { return chain_tok_; }
     /// DMTP: the head's input of the last draft step's row 0 (the final mixer's output that picked the draft; n_embd floats on the
     /// drafter's device, valid until the next round), and the head the drafts come from: the draft head's subset (weights, ggml type,
@@ -338,6 +341,7 @@ private:
     strata::core::HostLaunch host_launch(int T, bool coupled, int n_steps, Launch&& launch, std::string& err);
     bool launch_round_steps(int T, bool coupled, int n_steps, std::string& err);   ///< the round, then steps 1..n_steps-1
     bool chain_refused_ = false;
+    bool round_refused_ = false;
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
     bool capture_round(int T, bool coupled, std::string& err);

@@ -57,6 +57,25 @@ inline int64_t cells_ahead(const Limits& lim, int active) {
 /// sizes what the launch asks - the two are not the same figure and must not be confused.
 inline int64_t launch_end_cell(int64_t pos, int max_t) { return pos + max_t + 1; }
 
+/// ... and the end cell the draft round after it may ask of the drafter's copy, from the window's last kept row
+/// (mtp.cpp's stage_round and chain_launch ask this very figure).
+inline int64_t drafter_end_cell(int64_t pos, int max_t) { return pos + max_t + 2; }
+
+/// The cells a slot must have backed before its next window: what the verifier and then the drafter may ask from its
+/// last possible row, `rows` - 1 past p.  `draft_max_t` 0: no drafter.  Capped at the context.
+inline int64_t slot_need(int64_t p, int rows, int verify_max_t, int draft_max_t, int64_t max_context) {
+    const int64_t last = p + rows - 1;
+    int64_t end = launch_end_cell(last, verify_max_t);
+    if (draft_max_t > 0) end = std::max(end, drafter_end_cell(last, draft_max_t));
+    return std::min(end, max_context);
+}
+
+/// The cells that decide a slot's RoPE level (slot_yarn): what its window and drafts really write, not the wider span
+/// the copies must back - a larger figure here moves the conversation to YaRN earlier and changes its text.
+inline int64_t rope_need(const Limits& lim, int active, bool lane, int64_t p) {
+    return p + (lane ? 2 + (int64_t) kMaxRows : cells_ahead(lim, active));
+}
+
 /// A slot's text, for its copy drafts: what its sessions hold, then the token its next window feeds.
 class SlotText {
 public:

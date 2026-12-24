@@ -33,6 +33,7 @@ struct CardHooks {
     std::function<bool()> rest_one;                  // one idle slot rested (its pages back to the budget)
     std::function<bool()> wake;                      // slot_wake: the grown slot's residency restarts
     std::function<bool()> can_give;                  // give_on && the cache sits above the floor
+    std::function<bool()> host_refused;              // the last fits() was refused host RAM (null: never)
     std::function<void(int64_t chunks)> give;        // the cache gives at least `chunks` to the budget, to the floor
 };
 
@@ -54,6 +55,8 @@ inline int card_fit(bool trim, bool ring, int64_t need_cells, int64_t target_cel
     }
     if (ok) return h.wake() ? 0 : 1;
     if (!ring) return 1;   // host copies only: the RAM give-way ran inside the failed host grow
+    // only host RAM is short: the expert cache's VRAM cannot help, and each retry would drain it further
+    if (h.host_refused && h.host_refused() && !budget_short()) return 1;
     if (!h.give || !h.can_give()) return 1;
     if (!h.quiet()) return 2;
     h.give(std::max<int64_t>(h.need(target_cells) - h.budget_free(), 16));
