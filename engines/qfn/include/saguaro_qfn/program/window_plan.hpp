@@ -43,6 +43,20 @@ inline int64_t cells_ahead(const Limits& lim, int active) {
     return std::max(2, 1 + std::min(drafts, lim.rows - 1) + std::max(lim.mtp_alone, lim.mtp_shared));
 }
 
+/// The end cell a launch may ask for: the row at `pos` plus the widest window it can be kept from.
+/// verify.cpp's host_grow_rows asks this of EVERY row of a batch window (`max_t` = the verifier's max
+/// window, max_t()) - the row's K/V is read by any window that starts at it or below, so the copy must
+/// back the row plus that window's whole span.  A slot's need is sized from the last row its window may
+/// give it (`p + rows - 1`, rows = the window plan's row ceiling), capped at the context, so the grow
+/// before the window backs what the launch will ask: a host copy short of it grows, gives way (the idle
+/// conversations park) or the slot WAITS (slot_grow_or_end's BWAIT) - it never launches into a refused
+/// grow.  fix-host-grow-need (ref/paul-0421.log): the base sized the need from cells_ahead, smaller than
+/// this for every window the planner fills - at a page edge under the host reserve the slot looked
+/// "backed", the window launched, the verifier's ask (one cell past the backed edge) was refused and the
+/// engine ended (ERR: the host copy is not backed).  cells_ahead sizes the DRAFTS a window carries; this
+/// sizes what the launch asks - the two are not the same figure and must not be confused.
+inline int64_t launch_end_cell(int64_t pos, int max_t) { return pos + max_t + 1; }
+
 /// A slot's text, for its copy drafts: what its sessions hold, then the token its next window feeds.
 class SlotText {
 public:

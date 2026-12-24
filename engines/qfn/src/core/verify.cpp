@@ -10,6 +10,7 @@
 #include "saguaro_qfn/core/sm120_series.hpp"
 #include "saguaro_qfn/kernels/gfx_arch.hpp"
 #include "saguaro_qfn/core/verify.hpp"
+#include "saguaro_qfn/program/window_plan.hpp"   // fix-host-grow-need: launch_end_cell - the one end-cell figure the pump's need and host_grow_rows share
 #include "saguaro_qfn/prefill/tap_split.hpp"   // PLAN-bl36: which stage of a layer split captures which tap row
 #include "saguaro_qfn/core/window_evict.hpp"
 #include "saguaro_qfn/core/pin_budget.hpp"
@@ -3692,7 +3693,12 @@ bool Verifier::host_grow_rows(const int* rows, int S, const int64_t* pos, std::s
     for (int t = 0; t < S; ++t) {
         const SessionState* sx = slots_[(size_t) rows[t]];
         if (sx == nullptr || sx->qsa_states == nullptr) continue;
-        const int64_t end_cell = pos[t] + max_t_ + 1;   // the row plus the widest window it can be kept from
+        // fix-host-grow-need: the ask is window_plan.hpp's launch_end_cell - the ONE figure the pump sizes a
+        // slot's need from (generate.cpp's slot_grow_or_end), so the grow before the window backs what the
+        // launch asks.  The ask is not lowered: a row's K/V is read by any window that starts at it or below,
+        // up to the widest one (max_t_).  A copy that stays short is the ring's bound-fail event and a refused
+        // window - the pump holds the slot on it (host_grow_refused), never the engine.
+        const int64_t end_cell = strata::program::window_plan::launch_end_cell(pos[t], max_t_);
         for (int64_t i = sx->qsa_ord0; i < sx->qsa_ord0 + sx->qsa_alloc; ++i) {
             const QsaState& st = sx->qsa_states[i];
             if (st.host_gate == nullptr) continue;

@@ -19944,7 +19944,15 @@ vs.d_skip_usage = gs.d_skip_usage;
                                 else if (have > na)
                                     for (; n < rows_e && na - 1 + n < have && (n == 1 || slot_mtp[(size_t) b]->draft_prob(na - 1 + n) >= gate_e); ++n) gs[n] = sl.draft[(size_t) (na - 1 + n)];
                             } else if (n == 0) ++sp_differs;
-                            const int64_t p2 = L.pos[0] + na, need = p2 + strata::kernels::kVerifyMaxT + 4;
+                            const int64_t p2 = L.pos[0] + na;
+                            // fix-host-grow-need: the window ahead's need is the END CELL ITS LAUNCH MAY ASK FOR
+                            // (window_plan.hpp's launch_end_cell over its last row: the verifier's host_grow_rows
+                            // asks pos + max_t + 1 of every row it carries, p2 .. p2 + n - 1) - the base's flat
+                            // p2 + kVerifyMaxT + 4 fell short of it for a full window (the same gap as the pump's,
+                            // one path over).  Not backed: the window ahead is not made (the group's own window
+                            // runs instead, its need sized the same way) - no launch into a refused grow.
+                            const int64_t need =
+                                strata::program::window_plan::launch_end_cell(p2 + n - 1, stage_verifier(0).max_t());
                             bool ok = !wait && n >= 2 && !sl.stop && sl.produced + na + n + 1 < sl.max_new && need + 2 < o.max_context;
                             for (int j = 1; ok && j < na; ++j) ok = !is_eos(L.tok[j]);
                             if (ok && is_eos(gs[0])) ok = false;
@@ -20035,8 +20043,18 @@ vs.d_skip_usage = gs.d_skip_usage;
                             ++held;
                             continue;
                         }
-                        const int64_t need = sl.p + (sl.lane ? 2 + (int64_t) strata::kernels::kVerifyMaxT
-                                                             : strata::program::window_plan::cells_ahead(plan_limits, active_total()));
+                        // fix-host-grow-need: the need is the END CELL THE LAUNCH MAY ASK FOR (window_plan.hpp's
+                        // launch_end_cell: the verifier's host_grow_rows asks pos + max_t + 1 of every row of the
+                        // window), not cells_ahead (the drafts a window carries - smaller than the ask for every
+                        // window the planner fills: ref/paul-0421.log, a slot at a page edge under the host reserve
+                        // looked "backed" for its need, launched, and the refused ask ended the engine).  The
+                        // window may give the slot its last row at p + rows - 1; the need is capped at the context
+                        // (near max_context the copy is backed whole or the slot waits - `length` stays the only
+                        // end, CTX-2).  A lane slot's prompt rows are bounded by the same ceiling.
+                        const int64_t need = std::min<int64_t>(
+                            strata::program::window_plan::launch_end_cell(sl.p + plan_limits.rows - 1,
+                                                                          stage_verifier(0).max_t()),
+                            o.max_context);
                         if (slot_yarn(b, need, stage_quiet) == 2 ||
                             (efit_on && sl.active && slot_grow_or_end(b, need, stage_quiet) == 2)) {
                             ++held;
