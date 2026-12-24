@@ -308,32 +308,19 @@ class Wiring(unittest.TestCase):
     def test_shared_warns_and_goes_on(self):
         with mock.patch.object(OP, "os_prep_status", return_value=("warn", ["one", "two"])) as status, \
              mock.patch.object(self.SG, "warn") as warn, mock.patch.object(self.SG, "ok") as ok:
-            self.SG.os_prep_check(self.ns(ram_budget_gib=8), {}, stop=False)
+            self.SG.os_prep_check(self.ns(ram_budget_gib=8), {})
         status.assert_called_once_with("shared", need_gib=self.SG.OS_PREP_NEED_GIB)
         self.assertEqual(warn.call_count, 2)
         ok.assert_not_called()
 
-    def test_dedicated_stops_the_setup_on_a_refusal(self):
+    def test_a_pin_that_comes_up_short_warns_and_goes_on(self):
+        # (D-041: never a stop - most Linux systems start at an 8 MiB memory-lock limit)
         with mock.patch.object(OP, "os_prep_status", return_value=("refuse", ["the fix"])) as status, \
-             mock.patch.object(self.SG, "fail") as fail, mock.patch.object(self.SG, "say") as say:
+             mock.patch.object(self.SG, "warn") as warn, mock.patch.object(self.SG, "fail") as fail:
             self.SG.os_prep_check(self.ns(ram_budget_gib=None), {})
         status.assert_called_once_with("dedicated", need_gib=self.SG.OS_PREP_NEED_GIB)
-        fail.assert_called_once_with("the fix")
-        say.assert_not_called()
-
-    def test_dedicated_says_the_earlier_lines_before_stopping(self):
-        with mock.patch.object(OP, "os_prep_status", return_value=("refuse", ["first", "second"])), \
-             mock.patch.object(self.SG, "fail") as fail, mock.patch.object(self.SG, "say") as say:
-            self.SG.os_prep_check(self.ns(), {})
-        self.assertEqual(say.call_count, 1)                   # (the line before the last, in the fail style)
-        self.assertIn("[X]", say.call_args[0][0])
-        fail.assert_called_once_with("second")
-
-    def test_check_reports_a_refusal_without_stopping(self):
-        with mock.patch.object(OP, "os_prep_status", return_value=("refuse", ["the fix"])), \
-             mock.patch.object(self.SG, "warn") as warn, mock.patch.object(self.SG, "fail") as fail:
-            self.SG.os_prep_check(self.ns(ram_budget_gib=None), {}, stop=False)
-        warn.assert_called_once_with("the fix")
+        self.assertEqual(warn.call_args_list[0], mock.call("the fix"))
+        self.assertIn("slower", warn.call_args_list[-1][0][0])
         fail.assert_not_called()
 
     def test_ok_lines_are_said_as_ok(self):

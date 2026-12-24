@@ -76,7 +76,7 @@ def unit_memlock_kib(systemctl_value: str | None) -> int | None:
 
 def _shell_memlock_line(hard_kib, need: str) -> str:
     return (f"the memory-lock limit (`ulimit -l`) is {hard_kib} KiB, under the {need} the pinned RAM tier needs: "
-            f"the engine pins at most {hard_kib} and reads the rest of the tier from the SSD. Fix: a "
+            f"the engine pins at most {hard_kib} KiB and reads the rest of the tier from the SSD. Fix: a "
             f'"<user> - memlock unlimited" line in /etc/security/limits.conf, then log out and in')
 
 
@@ -109,7 +109,7 @@ def linux_memlock_verdict(hard_kib, under_unit, unit_limit_kib, need_kib, mode, 
         if short(unit):
             lines.append(
                 f"the systemd unit's LimitMEMLOCK is {unit} KiB, under the {need} the pinned RAM tier needs: the "
-                f"service pins at most {unit} and the rest of the tier is read from the SSD. Fix: a drop-in "
+                f"service pins at most {unit} KiB and the rest of the tier is read from the SSD. Fix: a drop-in "
                 f"/etc/systemd/system/{unit_name or '<the unit>'}.d/90-saguaro-memlock.conf with a '[Service]' "
                 f"section holding 'LimitMEMLOCK=infinity', then sudo systemctl daemon-reload and restart the service")
         if unit_limit_kib is not None and short(hard_kib) and hard_kib != unit_limit_kib:

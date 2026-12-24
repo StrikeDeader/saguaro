@@ -356,9 +356,9 @@ on every host, not release candidates.
   line in `/etc/security/limits.conf` then log out and in, or a `/etc/systemd/system/<unit>.d/90-saguaro-memlock.conf`
   drop-in with `LimitMEMLOCK=infinity` then `daemon-reload` and restart. On Windows the "Lock pages in memory"
   right (`SeLockMemoryPrivilege`) with the secpol.msc / gpedit.msc user-rights fix; on a Mac the wired-memory
-  limit (`iogpu.wired_limit_mb`) read and reported against the plan's need with the `sysctl` fix. A dedicated
-  install with too little room to pin stops there with the numbers and the fix - no silent fallback from a promise
-  the box did not keep; a shared one warns and starts. `--check` reports the same verdicts without stopping.
+  limit (`iogpu.wired_limit_mb`) read and reported against the plan's need with the `sysctl` fix. With too
+  little room to pin the setup says so, with the numbers and the fix, and goes on: the model runs with less of it
+  held in RAM, slower. `--check` reports the same.
 - **New (Windows): the setup says which clang-cl compiles the engine's C++** - Visual Studio's "Clang compiler for
   Windows" component or a standalone LLVM (one compiler family for the engine's sources, MSVC only as nvcc's host
   compiler) - and when neither is there, how to add the component (Visual Studio Installer › Modify › Individual

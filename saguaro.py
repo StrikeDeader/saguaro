@@ -9585,8 +9585,8 @@ def _set_up(a, prev: dict) -> Path | None:
         fail(INTEL_MODELS_ONLY, "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
     check_parallel(a, family)
     prev = setup_prev_for(a, family, prev)
-    os_prep_check(a, prev)                        # (D-020: the OS prepares for dedicated mode before anything is
-                                                  #  built - the memlock / lock-pages / wired-limit room, or stop)
+    os_prep_check(a, prev)                        # (D-020, D-041: the OS checked for dedicated mode before anything is
+                                                  #  built - the memlock / lock-pages / wired-limit room, said)
     card_hold_folder_step()
     if family == "deepseek":
         return set_up_ds4(a, prev)
@@ -12785,25 +12785,19 @@ def os_prep_mode(a, prev: dict) -> str:
     return "dedicated"
 
 
-def os_prep_check(a, prev: dict, stop: bool = True) -> None:
+def os_prep_check(a, prev: dict) -> None:
     """The OS preparation checks (tools/os_prep.py, D-020 + D-021) for this install: the OS's state read, judged
     against the smallest pinned tier every plan must clear (OS_PREP_NEED_GIB) in the install's mode
     (os_prep_mode), and said with the exact fix - the limits.conf line or the unit drop-in, the lock-pages right,
-    the VS clang component, the wired-memory limit.  A dedicated install with too little room to pin stops here
-    when `stop` (the start would not keep the pin - D-020: no silent fallback from a promise the box did not
-    keep); --check (stop=False) reports the same verdicts and goes on."""
+    the VS clang component, the wired-memory limit.  Too little room to pin is a warning in either mode (D-041,
+    which replaced D-020's stop); --check says the same."""
     mode = os_prep_mode(a, prev)
     status, lines = OP.os_prep_status(mode, need_gib=OS_PREP_NEED_GIB)
     if not lines:
         return
-    if status == "refuse":
-        if not stop:
-            status = "warn"                       # (--check: the report says it; the run does not stop)
-        else:
-            for line in lines[:-1]:
-                say(f"  [X]  {line}")
-            fail(lines[-1])
-            return
+    if status == "refuse":   # (D-041: a pin that comes up short is said, never a stop - the engine runs, slower)
+        status = "warn"
+        lines = lines + ["until that is fixed the model runs with less of it held in RAM: slower, nothing else changes"]
     for line in lines:
         (warn if status == "warn" else ok)(line)
 
@@ -17810,7 +17804,7 @@ def main() -> int:
             say(f"{ERNIE} {ERNIE_QUANTS[quant]} - about {ERNIE_MEMORY_GB[quant]:.0f} GB of VRAM + RAM hold it "
                 f"(this PC: {have:.0f} GB); a {rec} token context (its largest is 128K for now), the experts that do "
                 "not fit in VRAM read from RAM and the SSD (more RAM is faster)")
-        os_prep_check(a, setup_prev_for(a, fam, prev), stop=False)   # (D-020: the OS preparation verdicts --check
+        os_prep_check(a, setup_prev_for(a, fam, prev))   # (D-020: the OS preparation verdicts --check
                                                   #  reports too - the fix is said, the run goes on, nothing is
                                                   #  changed; the mode reads the checked family's own config)
         if fam == "glm" and a.backend != "metal":
