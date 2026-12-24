@@ -14,7 +14,7 @@ so the grow at the edge is refused.  The helper dies with this script, and the k
   B2  alone, RAM never back: after 120 s this answer ends with the figures, the engine answers the next request
   C   two answers, one at the edge: the other keeps streaming
   D   the client leaves during the wait: the slot ends at once, the next request runs
-  E   A at the next edge (163840), and at 131072 with SAGUARO_KV_HOST_PREFIX=1
+  E   A at the next edge (98304), and at 65536 with SAGUARO_KV_HOST_PREFIX=1
   F   control on --base-exe: "host copy is not backed" ends the engine (the bug)
   G   no pressure: the same greedy prompt on both engines, text and tok/s
 
@@ -39,11 +39,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cardrun                     # noqa: E402
 
-EDGE, NEXT_EDGE = 131072, 163840    # the host copy grows in steps of 32768 cells
+EDGE, NEXT_EDGE = 65536, 98304      # the host copy grows in steps of 32768 cells
 BEFORE = 4104                      # an admission backs a whole step past its prompt, so the answer must write this many
 ANSWER = 6000
 RESERVE_MIB = 4096
-HOLD_MIB = RESERVE_MIB - 200       # MemAvailable while the RAM is held
+HOLD_MIB = RESERVE_MIB - 400       # MemAvailable while the RAM is held
 FLOOR_MIB = 2560                   # the helper lets go of everything under this
 PARTS = ("A", "B1", "B2", "C", "D", "E", "F", "G")
 BAD = ("is not backed", "watchdog", "no progress for", "Aborted", "the engine had stopped")
@@ -309,7 +309,7 @@ def part_b(run: Run, back_after: float | None) -> list:
         ans.join(900 if back_after is not None else 150)
     waited, log = time.monotonic() - t0, run.since(mark)
     bad = common_faults(log, waited)
-    if len(re.findall(r"slot \d+ waits: memory\b", log)) != 1:
+    if len(re.findall(r"slot \d+ waits: memory\b", cardrun.read_log(run.srv.engine_log, mark[0]))) != 1:
         bad.append("the wait (BWAIT) was not said exactly once")
     if experts is None or after is None:
         print("  look: /metrics does not say the experts' VRAM; compare engine.log by hand", flush=True)
