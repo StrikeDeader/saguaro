@@ -286,6 +286,106 @@ void cells() {
     check(cells_ahead(l, 5) == 2, "no drafts: the token and the next");
 }
 
+// fix-host-grow-need (ref/paul-0421.log): the pump's need must reach the end cell a launch may ask for.
+// verify.cpp's host_grow_rows asks launch_end_cell(pos, max_t) of EVERY row of the window; the base sized
+// the need from cells_ahead - the drafts a window carries - smaller than the ask for every window the
+// planner fills.  At a page edge under the host reserve the slot then looked "backed", the window launched,
+// and the refused ask ended the engine (ERR: the host copy is not backed).  The need is sized from the
+// launch's end now (launch_end_cell over the slot's last possible row, capped at the context): for every
+// window shape it reaches past every row's ask, so a short copy grows / gives way / the slot waits.
+void launch_end() {
+    const DraftPolicy pol(5);
+    // every window shape: the row ceiling, the drafts alone/beside, the copy drafts, how many decode, and
+    // the verifier's widest window (the batch's max_t, 2..8).  Member 0 reads a prompt (the lane's rows),
+    // the rest decode with as many drafts as they can carry and a text that proposes.
+    std::vector<int32_t> ids(40);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = 100 + (int32_t) i;
+    std::vector<int32_t> rep = repeating();
+    int32_t dr[8][7] = {};
+    for (int b = 0; b < 8; ++b)
+        for (int j = 0; j < 7; ++j) dr[b][j] = j == 0 ? 7 : 20 + 10 * b + j;   // the first agrees with the copy's
+    for (int rows = 2; rows <= 8; ++rows)
+        for (int alone = 0; alone <= 7; ++alone)
+            for (int shared = 0; shared <= 7; ++shared)
+                for (int copy = 0; copy <= 7; ++copy)
+                    for (int active = 1; active <= 8; ++active)
+                        for (int max_t = 2; max_t <= 8; ++max_t) {
+                            Limits l;
+                            l.rows = rows;
+                            l.max_context = 100000;
+                            l.mtp_alone = alone;
+                            l.mtp_shared = shared;
+                            l.mtp_active_max = 8;
+                            l.copy_drafts = copy;
+                            l.copy_active_max = 8;
+                            Slot m[8];
+                            SlotText text;
+                            text.follow(rep, 6, 1);
+                            for (int i = 0; i < active; ++i) {
+                                m[i] = slot(i);
+                                m[i].p = 1000 * (i + 1);
+                                m[i].left = 50;
+                                m[i].draft = dr[i];
+                                m[i].n_draft = 7;
+                                m[i].n_sure = 7;
+                                if (i == 0) {
+                                    m[i].prompt = ids.data();   // the lane: a prompt still to feed
+                                    m[i].n_prompt = 40;
+                                    m[i].p = 0;
+                                } else {
+                                    m[i].text = &text.drafter();   // the copy drafts propose from it
+                                    m[i].x = 6;
+                                }
+                            }
+                            Plan P = plan(l, active, m, active, pol);
+                            check(valid(P), "the planned window is a window");
+                            for (int t = 0; t < P.S; ++t) {
+                                const int a = P.rows[t];
+                                // the engine's need for the row's slot: its last possible row + the ask
+                                const int64_t need = std::min<int64_t>(
+                                    launch_end_cell(m[a].p + l.rows - 1, max_t), l.max_context);
+                                char msg[160];
+                                std::snprintf(msg, sizeof msg,
+                                              "the need reaches the launch's ask (rows %d, alone %d, shared %d, copy "
+                                              "%d, active %d, max_t %d: row %d at %lld of slot %d)",
+                                              rows, alone, shared, copy, active, max_t, t, (long long) P.pos[t], a);
+                                check(launch_end_cell(P.pos[t], max_t) <= need, msg);
+                            }
+                        }
+    // ref/paul-0421.log's own shape, to the cell: the host copy backs 131072 (a page edge) and the reserve
+    // refuses every new page.  The slot at 131063, its window the token and one draft (the row at 131064),
+    // the verifier at its widest (max_t 8): the ask is 131064 + 8 + 1 = 131073 - one past the edge.  The
+    // base's need (p + cells_ahead = 131063 + 3 = 131066) sat under the edge: the slot looked "backed",
+    // the window launched into the refusal and the engine ended (ERR).  The fixed need
+    // (p + rows - 1 + max_t + 1 = 131079, capped at the context) reaches past the edge: the backed check
+    // fails, the grow is refused under the reserve, and the slot waits (BWAIT memory) - the engine goes on.
+    {
+        Limits l;
+        l.rows = 8;
+        l.max_context = 262144;
+        l.mtp_alone = 1;
+        l.mtp_shared = 1;
+        l.mtp_active_max = 4;
+        l.copy_drafts = 0;
+        l.copy_active_max = 1;
+        Slot s = slot(0);
+        s.p = 131063;
+        s.left = 50;
+        s.draft = dr[0];
+        s.n_draft = 1;
+        s.n_sure = 1;
+        const Plan P = plan(l, 1, &s, 1, pol);
+        check(P.S == 2 && P.pos[1] == 131064, "the window: the token and one draft, the row at 131064");
+        const int64_t backed = 131072;   // the page edge the copy stands at
+        const int64_t ask = launch_end_cell(P.pos[1], 8);
+        check(ask == 131073 && ask > backed, "the launch's ask is one past the backed edge (the log's ERR cell)");
+        check(s.p + cells_ahead(l, 1) <= backed, "the base's need sat under the edge: the slot looked backed (the bug)");
+        const int64_t need = std::min<int64_t>(launch_end_cell(s.p + l.rows - 1, 8), l.max_context);
+        check(need >= ask && need > backed,
+              "the fixed need reaches the ask: at the edge the backed check fails - grow, give way or wait, never launch");
+    }
+}
+
 void keeps() {
     const int32_t pick[4] = {5, 6, 7, 8}, tok[4] = {1, 5, 6, 9}, off[2] = {1, 6};
     const bool no[4] = {}, e1[4] = {false, true, false, false};
@@ -309,6 +409,7 @@ int main() {
     rank_share();
     rank0_idle();
     cells();
+    launch_end();
     keeps();
     std::printf("window_plan_test: %s\n", fails == 0 ? "all passed" : "FAILED");
     return fails == 0 ? 0 : 1;
