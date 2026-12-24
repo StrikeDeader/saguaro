@@ -54,6 +54,9 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
 - **Saved conversations are a cache.** A save belongs to the model, the settings and the engine version that wrote it.
   When one of those changes, the next start deletes the saves that no longer match and reads those conversations again
   from their text.
+- Mac: two chats at once could disturb each other. When a chat's short prompt was read while another chat had just been
+  read or was answering, the other chat took over a few tokens of the wrong conversation (seen as a red picture called
+  "yellow", the colour in the other chat). In every Mac version since 1.3.4; other machines were never affected.
 - **Mac: reply tokens at the right positions with pictures and parallel chats** (wrong since 1.3.4). Conversations saved
   by an older Mac build can hold the wrong positions, so the first start deletes them. NVIDIA and AMD are not affected.
 - **Mac: drafting is repeatable, and on by default.** Qwen4-35B-A3B's drafter could read its data while it was still

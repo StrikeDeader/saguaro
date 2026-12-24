@@ -136,10 +136,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     std::vector<mtl::Dispatch> ds;
     ds.reserve(2400);
     nb_ = false;
-    if (s_->pend_fold > 0) {   // the last window's commit, first
-        fold(ds, s_->pend_fold, 1 - s_->hp);
-        s_->pend_fold = 0;
-    }
+    settle_folds(true);   // the last window's commit, first
     auto P_ = [&](int l, const std::string& fn, const mtl::Constants& c = {}, const std::string& key = "") {
         return P(l, fn, c, "pc:" + (key.empty() ? fn : key));
     };

@@ -471,6 +471,12 @@ private:
     std::vector<Slot*> bslot_;                  // --batch slot b's state (add_slots)
     std::vector<Grp> last_groups_;              // the last batch window's groups (commit_rows)
     void flush_fold(Slot* x);                   // a slot's pending GDN fold run now (before a batch window or a save)
+    // Every slot's pending fold run now: its rows sit in qkvL_ / alL_ / beL_ / zL_, which the slots share and the next
+    // window overwrites, whoever's it is.  own_too false: a solo window folds its own slot's last commit() itself.
+    void settle_folds(bool own_too) {
+        for (const auto& x : slots_)
+            if (own_too || x.get() != s_ || x->pend_fold_hp >= 0) flush_fold(x.get());
+    }
     std::vector<std::pair<int, int>>* rec_ = nullptr;
     // ---- SSD streaming (stream.h): the dense weights in W_, the routed experts in the arena
     std::unique_ptr<ExpertStream> st_;
@@ -1499,6 +1505,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     if (Tn < 1 || Tn > MAXT || (head && Tn > max_t_)) { err = "metal window: window size out of range"; return false; }
     if (pos0 + Tn + 1 >= max_cells_) { err = "metal window: the window runs past the context"; return false; }
     kv_fit(pos0, pos0 + Tn + 1);
+    settle_folds(false);
     const double t0 = now_ms();
     // ---- the embeddings (CPU dequant of the token rows straight into the shared buffer), broadcast to the streams
     const ModelTensor& te = T("token_embd.weight");
@@ -2024,6 +2031,7 @@ void Window::flush_fold(Slot* x) {
 bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err) {
     mtp_src_ = nullptr;
     if (S < 1 || S > MAXT) { err = "metal window: batch window size out of range"; return false; }
+    settle_folds(true);   // (the slots outside this window too: it overwrites their rows)
     std::vector<Grp> gs;
     for (int t = 0; t < S;) {
         const int b = slot[t];
@@ -2050,7 +2058,6 @@ bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64
         s_ = g.s;
         kv_fit(g.pos0, g.pos0 + g.n + 1);
         s_ = was;
-        flush_fold(g.s);
         if (mrope_on()) mrope_fill(mropeb_.as<int32_t>() + (size_t) g.row0 * kMropebRow / 4, g.pos0, g.n, g.bix);
     }
     const double t0 = now_ms();
@@ -3078,13 +3085,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     if (pos0 + Tn + 1 >= max_cells_) { err = "metal prompt: the chunk runs past the context"; return false; }
     kv_fit(pos0, pos0 + Tn + 1, true, 1);   // (a prompt chunk: the prefill class)
     if (stream_ && !st_->ready() && !stream_arena(err)) return false;
-    if (s_->pend_fold > 0) {   // the last decode window's commit, still pending
-        std::vector<mtl::Dispatch> fd;
-        nb_ = false;
-        fold(fd, s_->pend_fold, 1 - s_->hp, partial_ ? 1 : 0);
-        cx_->run_graph(fd);
-        s_->pend_fold = 0;
-    }
+    settle_folds(true);   // the last decode window's commit, still pending
     const int T = Tn;
     // ---- the embeddings into every stream, the PLE rows
     {
