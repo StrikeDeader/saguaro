@@ -138,11 +138,11 @@ struct Array {
 uint64_t chunks_of(uint64_t size, uint64_t chunk) { return (size + chunk - 1) / chunk; }
 uint64_t chunk_len(uint64_t size, uint64_t chunk, uint64_t i) { return std::min(chunk, size - i * chunk); }
 
-template<class T> Ref flat_ref(uint64_t key, const std::vector<T>& v) {
+template<class T, class A> Ref flat_ref(uint64_t key, const std::vector<T, A>& v) {
     return {key, (uint64_t) v.size() * sizeof(T), reinterpret_cast<const uint8_t*>(v.data()), nullptr};
 }
 void state_refs(std::vector<Ref>& out, uint64_t image, uint64_t group, uint64_t layer, const ConversationCheckpoint& c) {
-    const std::vector<uint8_t>* parts[5] = {&c.gdn, &c.ple, &c.tails, &c.dead, &c.block_pos};
+    const StateBytes* parts[5] = {&c.gdn, &c.ple, &c.tails, &c.dead, &c.block_pos};
     for (uint64_t p = 0; p < 5; ++p) out.push_back(flat_ref(key_of(image, group, layer, p), *parts[p]));
 }
 bool same_ids(const ConversationCheckpoint& a, const ConversationCheckpoint& b) { return a.ids == b.ids; }
@@ -863,7 +863,7 @@ bool save_core(const std::string& path, const SavedConversation& image, const st
 
 namespace {
 struct Dest {
-    std::vector<uint8_t>* bytes = nullptr;
+    StateBytes* bytes = nullptr;
     std::vector<int32_t>* ids = nullptr;
     ConversationBuffer* buf = nullptr;
 };
@@ -871,7 +871,7 @@ struct Dest {
 std::vector<Dest> dests_of(Skeleton& sk) {
     std::vector<Dest> out;
     auto state = [&](ConversationCheckpoint& c) {
-        for (std::vector<uint8_t>* v : {&c.gdn, &c.ple, &c.tails, &c.dead, &c.block_pos}) out.push_back({v, nullptr, nullptr});
+        for (StateBytes* v : {&c.gdn, &c.ple, &c.tails, &c.dead, &c.block_pos}) out.push_back({v, nullptr, nullptr});
     };
     for (auto& im : sk.images) {
         if (!im.live.from_first) out.push_back({nullptr, &im.live.c.ids, nullptr});

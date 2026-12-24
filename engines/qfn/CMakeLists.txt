@@ -420,6 +420,12 @@ if(SAGUARO_BUILD_CONVERSATION_TESTS)
   target_include_directories(turn_save_test PRIVATE include)
   target_link_libraries(turn_save_test PRIVATE Threads::Threads)
   add_test(NAME turn_save_test COMMAND turn_save_test)
+  # the held turn captures and the freed checkpoints' RAM: bounded, named and given back (RssAnon)
+  add_executable(idle_host_ram_test src/core/idle_host_ram_test.cpp src/core/session_dir.cpp src/core/session_log.cpp
+                 src/core/conversation_file.cpp)
+  target_include_directories(idle_host_ram_test PRIVATE include)
+  target_link_libraries(idle_host_ram_test PRIVATE Threads::Threads)
+  add_test(NAME idle_host_ram_test COMMAND idle_host_ram_test)
   # issue #17 (PLAN-stop-save-backlog): a stop after 620 short requests - the fake engine's replay of that shape
   # on the session folder: the queue at the stop against one latest copy per conversation, the flush, and what
   # a superseded queued save costs (CPU only)

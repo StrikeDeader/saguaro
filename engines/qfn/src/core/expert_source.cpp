@@ -7021,6 +7021,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     arena_ = a;
     base_ = a->data();
     pinned_bytes_ = a->registered_bytes;
+    anon_bytes_ = shared_arena_file.empty() ? a->capacity : 0;
     // plan v0.3 P6: device aliases of the mapped registration, for the PCIe share of the misses
     dev_slice_.clear();
     slice_bytes_ = a->slice_bytes;
@@ -7086,6 +7087,7 @@ void ArenaExpertSource::close() {
         delete (PinnedArena*) arena_;
         arena_ = nullptr;
     }
+    anon_bytes_ = 0;
     base_ = nullptr;
     blobs_ = 0;
     n_expert_ = 0;

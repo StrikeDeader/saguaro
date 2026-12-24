@@ -1,5 +1,6 @@
 // --session-dir: a folder of session files, one per conversation (session_dir.hpp).
 #include "saguaro_qfn/core/session_dir.hpp"
+#include "saguaro_qfn/core/idle_host_ram.hpp"
 #include "saguaro_qfn/core/progress.hpp"
 #include "saguaro_qfn/platform/io_prio.hpp"
 #include "saguaro_qfn/platform/thread_name.hpp"
@@ -147,6 +148,7 @@ SessionDirCap session_dir_cap(uint64_t fixed_bytes, bool have_disk, uint64_t fre
 
 SessionDir::SessionDir(Options o) : o_(std::move(o)), preload_limits_(o_.limits) {
     preload_limits_.admit_mapped = nullptr;
+    idle_ram_givers().add(this, [this] { return drop_pre_reads(); });
     // SAGUARO_CKPT_LIVE_REUSE (session_log.hpp): a checkpoint state the file already holds as its previous live
     // state is reused instead of written again - off by default (save-write-volume: ~118 MB of state per turn)
     if (const char* v = std::getenv("SAGUARO_CKPT_LIVE_REUSE")) o_.log_format.checkpoint_live_reuse = std::atoi(v) != 0;
@@ -173,6 +175,7 @@ SessionDir::SessionDir(Options o) : o_(std::move(o)), preload_limits_(o_.limits)
 }
 
 SessionDir::~SessionDir() {
+    idle_ram_givers().remove(this);
     {
         std::lock_guard<std::mutex> lk(mu_);
         stop_ = true;
@@ -1014,6 +1017,13 @@ SessionDir::TurnWait SessionDir::wait_turn_save(const std::vector<int32_t>& ids,
 namespace {
 constexpr size_t kFetchQueueCap = 32;   // pending restores beyond this: the oldest unclaimed one is dropped
 constexpr size_t kFetchReadyCap = 32;   // settled restores kept for a later request: the oldest is dropped
+constexpr size_t kFetchReadyBytes = (size_t) 2 << 30;   // and their RAM (at most RAM/16)
+
+std::pair<size_t, uint64_t> pre_read_key(const std::vector<int32_t>& ids, bool cvec) {
+    uint64_t h = cvec ? 1469598103934665603ull : 1099511628211ull;
+    for (const int32_t t : ids) h = (h ^ (uint32_t) t) * 1099511628211ull;
+    return {ids.size(), h};
+}
 }
 
 FetchJobPtr SessionDir::submit_fetch(const std::vector<int32_t>& ids, bool cvec, int64_t beat, bool landed_only) {
@@ -1076,6 +1086,56 @@ FetchJobPtr SessionDir::take_fetch_job(const std::vector<int32_t>& ids, bool cve
     return job;
 }
 
+FetchJobPtr SessionDir::submit_pre_read(const std::vector<int32_t>& ids, bool cvec) {
+    const auto key = pre_read_key(ids, cvec);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto it = std::find(passed_.begin(), passed_.end(), key);
+        if (it != passed_.end()) { passed_.erase(it); return nullptr; }
+    }
+    return submit_fetch(ids, cvec);
+}
+
+void SessionDir::request_passed(const std::vector<int32_t>& ids, bool cvec) {
+    if (o_.fetch_threads == 0) return;
+    const auto key = pre_read_key(ids, cvec);
+    std::vector<FetchJobPtr> out;   // freed after the lock
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto matches = [&](const FetchJobPtr& j) { return j->cvec == cvec && j->ids == ids; };
+    bool found = false;
+    for (auto* q : {&fetch_ready_, &fetch_jobs_})
+        for (auto it = q->begin(); it != q->end();) {
+            if (!matches(*it) || (q == &fetch_jobs_ && (*it)->claimed.load())) { ++it; continue; }
+            found = true;
+            out.push_back(std::move(*it));
+            it = q->erase(it);
+        }
+    for (const FetchJobPtr& j : fetch_inflight_)
+        if (matches(j)) { found = true; j->claimed.store(true); }   // (not kept once read)
+    if (found) return;
+    // the reader may submit it only after this (its line was handed over first)
+    passed_.push_back(key);
+    if (passed_.size() > kFetchQueueCap) passed_.pop_front();
+}
+
+uint64_t SessionDir::pre_read_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    uint64_t n = 0;
+    for (const FetchJobPtr& j : fetch_ready_) n += j->image ? j->image->bytes() : 0;
+    return n;
+}
+
+size_t SessionDir::drop_pre_reads() {
+    std::deque<FetchJobPtr> out;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        out.swap(fetch_ready_);
+    }
+    size_t n = 0;
+    for (const FetchJobPtr& j : out) n += j->image ? j->image->bytes() : 0;
+    return n;
+}
+
 size_t SessionDir::fetch_jobs() const {
     std::lock_guard<std::mutex> lk(mu_);
     return fetch_jobs_.size() + fetch_ready_.size();   // queued for a reader, or settled and not yet taken
@@ -1109,8 +1169,14 @@ void SessionDir::fetch_loop() {
             // not read the file again.  Bounded - the oldest settled job goes.  A claimed job's request holds it
             // (settle() let it go); the pool thread drops its reference.
             if (!job->claimed.load()) {
-                while (fetch_ready_.size() >= kFetchReadyCap) fetch_ready_.pop_front();
                 fetch_ready_.push_back(job);
+                size_t held = 0;
+                for (const FetchJobPtr& j : fetch_ready_) held += j->image ? j->image->bytes() : 0;
+                while (fetch_ready_.size() > kFetchReadyCap ||
+                       (fetch_ready_.size() > 1 && held > host_ram_share(kFetchReadyBytes))) {
+                    held -= fetch_ready_.front()->image ? fetch_ready_.front()->image->bytes() : 0;
+                    fetch_ready_.pop_front();
+                }
             }
         }
     }

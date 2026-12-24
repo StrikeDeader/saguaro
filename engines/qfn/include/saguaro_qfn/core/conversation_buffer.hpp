@@ -16,7 +16,11 @@
 #include <utility>
 #include <vector>
 #if defined(__linux__)
+#include <cstdio>
 #include <sys/mman.h>
+#endif
+#if !defined(_WIN32)
+#include <unistd.h>
 #endif
 
 namespace strata::core {
@@ -49,16 +53,58 @@ inline void big_block_free(void* p, size_t n) {
     std::allocator<uint8_t>().deallocate(static_cast<uint8_t*>(p), n);
 }
 
+/// Byte storage whose large blocks go back to the OS when freed (big_block_alloc); for a conversation's running state,
+/// which a layer split cuts into parts small enough for glibc to keep in its heaps (about 18 MiB each).
+template<class T> struct BigBlockAlloc {
+    using value_type = T;
+    BigBlockAlloc() = default;
+    template<class U> BigBlockAlloc(const BigBlockAlloc<U>&) noexcept {}
+    T* allocate(size_t n) { return static_cast<T*>(big_block_alloc(n * sizeof(T))); }
+    void deallocate(T* p, size_t n) noexcept { big_block_free(p, n * sizeof(T)); }
+    template<class U> bool operator==(const BigBlockAlloc<U>&) const noexcept { return true; }
+};
+struct StateBytes : std::vector<uint8_t, BigBlockAlloc<uint8_t>> {
+    using Base = std::vector<uint8_t, BigBlockAlloc<uint8_t>>;
+    using Base::Base;
+    StateBytes() = default;
+    StateBytes(Base&& b) noexcept : Base(std::move(b)) {}
+    StateBytes(const std::vector<uint8_t>& v) : Base(v.begin(), v.end()) {}
+    friend bool operator==(const StateBytes& a, const std::vector<uint8_t>& b) {
+        return std::equal(a.begin(), a.end(), b.begin(), b.end());
+    }
+};
+
+/// `most`, but at most a sixteenth of the machine's RAM: the bound of a pool that only saves work.
+inline size_t host_ram_share(size_t most) {
+#if !defined(_WIN32)
+    const long pages = ::sysconf(_SC_PHYS_PAGES), page = ::sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page > 0) return std::min(most, (size_t) pages * (size_t) page / 16);
+#endif
+    return most;
+}
+/// This process's anonymous RAM (/proc/self/status RssAnon); 0 where there is none.
+inline size_t anon_resident_bytes() {
+    unsigned long long kib = 0;
+#if defined(__linux__)
+    if (std::FILE* f = std::fopen("/proc/self/status", "r")) {
+        char ln[256];
+        while (std::fgets(ln, sizeof ln, f) != nullptr)
+            if (std::sscanf(ln, "RssAnon: %llu kB", &kib) == 1) break;
+        std::fclose(f);
+    }
+#endif
+    return (size_t) kib << 10;
+}
+
 // The pool of whole 16 MiB snapshot segments (used by ConversationBuffer's allocator below, read-stall 11-19):
 // parks and drops no longer hand these blocks back to the allocator every switch - the pages stay mapped and the
-// next park's copy is their first writer.  SAGUARO_PARK_POOL_MIB bounds what it holds (default 8192, 0: off).
+// next park's copy is their first writer.  SAGUARO_PARK_POOL_MIB bounds what it holds (default: 8192, at most RAM/16; 0: off).
 // The freed blocks are not counted as cache RAM (they are invisible to the cache's own bytes()); the pool's cap is
 // the guard, and the RAM admission checks keep running on real availability.
 inline size_t parked_block_pool_cap() {
     static const size_t cap = [] {
         const char* e = std::getenv("SAGUARO_PARK_POOL_MIB");
-        const size_t mib = e != nullptr ? (size_t) std::atoll(e) : (size_t) 8192;
-        return mib << 20;
+        return e != nullptr ? (size_t) std::atoll(e) << 20 : host_ram_share((size_t) 8192 << 20);
     }();
     return cap;
 }

@@ -1451,6 +1451,8 @@ public:
     const std::string& note() const { return note_; }
     /// #633: set by `open` when the RAM available is less than the arena needs (a recommendation; it still loads)
     const std::string& ram_warning() const { return ram_warning_; }
+    /// The arena is this source's expert RAM tier (a mapped or shared arena is file memory: 0).
+    uint64_t resident_ram_bytes() const override { return anon_bytes_; }
     uint64_t pinned_arena_bytes() const { return pinned_bytes_; }   ///< what the driver registered (the pinned prefix, or the total by need)
     double load_gib_per_second() const { return gib_per_s_; }
     // Loader fix: the load, split.  `load_seconds()` is the wall clock of the load loop; the other two are
@@ -1479,6 +1481,7 @@ private:
     double load_read_s_ = 0.0;
     double load_copy_s_ = 0.0;
     uint64_t pinned_bytes_ = 0;
+    uint64_t anon_bytes_ = 0;
     // pin by need: set_pin_priority's pairs, and (after open) the registered ranges - sorted starts, ends and the
     // device alias of each start - plus pcie_layer's answer per layer.  `ranges_` false = the prefix rule above.
     bool pin_by_need_ = false;

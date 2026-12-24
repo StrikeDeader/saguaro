@@ -130,6 +130,10 @@ on every host, not release candidates.
   `host RAM ledger` log line counts swapped-out memory too (`VmSwap`).
 
 **1.4.0-rc2 - fixed since rc1**
+- **The engine's RAM grew with every answer** (since 1.3.x). Three things kept RAM nobody needed: a copy of each slot's
+  whole chat after its save, saved chats read ahead for a request that then did not need them (up to 32), and, with
+  several cards, freed checkpoints. They are now bounded, named in the "host RAM ledger" log line, and given back
+  before any expert, chat or context memory when RAM is short.
 - **A saved chat could be written over by a new one** (since 1.3.11). When a new chat opened with the same text as the
   chat its slot held (the same first message or system prompt), the engine took it for that chat gone back to its start:
   it dropped the rest and saved the new chat into its file. Now a request that would drop more than half of a chat is

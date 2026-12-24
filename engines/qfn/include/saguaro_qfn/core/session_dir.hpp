@@ -286,6 +286,14 @@ public:
     // queued before a pending one and not claimed are dropped (their requests have gone by: refused, or read beside
     // the slots).  nullptr when none matches: the caller reads inline with fetch(), as before.
     FetchJobPtr take_fetch_job(const std::vector<int32_t>& ids, bool cvec);
+    // The stdin reader's submit_fetch: does nothing when the request already went by (request_passed ran first).
+    FetchJobPtr submit_pre_read(const std::vector<int32_t>& ids, bool cvec);
+    // The request for `ids` has its state: a pre-read of it still queued, running or settled is of no use and its
+    // image (a running state and its checkpoints, about 190 MiB of a Qwen4-35B conversation) goes now.
+    void request_passed(const std::vector<int32_t>& ids, bool cvec);
+    // The RAM of the settled pre-reads no request took, and letting them all go (RAM short: read again if asked for).
+    uint64_t pre_read_bytes() const;
+    size_t drop_pre_reads();
     // F10: jobs queued, reading, or settled and untaken (the log line, and the tests)
     size_t fetch_jobs() const;
     // F10: a text request line's tokens and steering mode - "GEN <max_new> [key=value ...] <ids>" or
@@ -432,6 +440,7 @@ private:
     std::deque<FetchJobPtr> fetch_jobs_;                 // submitted, not yet read by a pool thread
     std::deque<FetchJobPtr> fetch_ready_;                // read, settled, waiting for their request to take them
     std::vector<FetchJobPtr> fetch_inflight_;            // popped by a pool thread, being read (a take claims it)
+    std::deque<std::pair<size_t, uint64_t>> passed_;     // requests that went by with no job yet (length, hash)
     std::condition_variable fetch_cv_;
     uint64_t fetch_seq_ = 0;
     std::vector<std::thread> fetchers_;

@@ -90,6 +90,7 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include "saguaro_qfn/core/ple_auto.hpp"   // PLAN-ple-disk-stalls item 1: --ple-io auto's decision (the pure rule)
 #include "saguaro_qfn/core/park_release.hpp"
 #include "../core/conversation_copy.hpp"   // (PLAN-p125k: the narrowed park/restore wait, `narrow_sync`)
+#include "saguaro_qfn/core/idle_host_ram.hpp"   // the RAM given back before any other
 #include "saguaro_qfn/core/resident_policy.hpp"
 #include "saguaro_qfn/core/vram_policy.hpp"
 #include "saguaro_qfn/core/vram_giveway.hpp"   // qe4: the VRAM give-way when another process takes the card
@@ -8066,13 +8067,16 @@ int main(int argc, char** argv) {
             // round 2: counted as the RAM `available` really gained across the trim (measured_give) - a claim
             // the host never saw must not stand in for the tier's give
             const auto before = strata::core::available_host_bytes();
-            const size_t pooled = strata::core::parked_block_pool_trim(0);
+            const strata::core::IdleHostGiven idle = strata::core::give_idle_host_ram();
+            const size_t pooled = idle.total();
             if (pooled > 0) {
                 const uint64_t real = strata::core::host_grow::measured_give(
                         before, strata::core::available_host_bytes(), pooled);
                 got += real;
                 std::fprintf(stderr, "saguaro: KV streaming: the park pool gives %.2f GiB of idle blocks back to a growing "
-                                     "conversation's K/V (%.2f GiB of RAM came back)\n", (double) pooled / 1073741824.0,
+                                     "conversation's K/V, the held turn captures %.2f, the untaken pre-reads %.2f (%.2f GiB of "
+                                     "RAM came back)\n", (double) idle.pool / 1073741824.0,
+                             (double) idle.captures / 1073741824.0, (double) idle.pre_reads / 1073741824.0,
                              (double) real / 1073741824.0);
             }
             if (got >= bytes) return got;
@@ -12697,14 +12701,15 @@ vs.d_skip_usage = gs.d_skip_usage;
             // manager's card run of 2026-11-26: the parks that follow a FINISHED turn save ("saved a ... in the
             // background" already printed, the weak reference gone) were the ones still crawling (checkpoints
             // 1560 ms for the 237 MB running state beside the file's writeback), so the capture must outlive the
-            // writer - it is released by the next park, a continuing request, or a rewrite site, never later.
-            std::shared_ptr<const strata::core::SessionLogTurn> adopt_cap;
+            // writer - it is released by the next park, a continuing request, or a rewrite site.
+            // The bytes live in core::turn_captures(): bounded, and given back first when RAM is short.
+            uint64_t adopt_id = 0;
             std::vector<int32_t> adopt_ids;
             bool adopt_cvec = false;
             uint64_t adopt_loop = 0;   // the looped execution mode the capture was taken under (0: stock)
             bool adopt_imgs = false;
             bool adopt_live = false;
-            void adopt_clear() { adopt_cap.reset(); adopt_ids.clear(); adopt_cvec = false; adopt_loop = 0; adopt_imgs = false; adopt_live = false; }
+            void adopt_clear() { strata::core::turn_captures().drop(std::exchange(adopt_id, 0)); adopt_ids.clear(); adopt_cvec = false; adopt_loop = 0; adopt_imgs = false; adopt_live = false; }
             void begin(int64_t at) {   // a request goes on in place from `at`
                 if (dir && track) dir->cancel_turn(track.get(), "went-on", true);   // (save-tuning: the write-behind save is stolen)
                 dirty = std::min(dirty, at); adopt_clear();
@@ -12991,8 +12996,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // would copy, and it is held (strongly, review of 2026-11-26: the slow parks are the ones right after
                 // the writer finished) until that park consumes it or a request/rewrite clears it.
                 h.adopt_clear();
-                if (!job.turn->delta()) {
-                    h.adopt_cap = job.turn;
+                // (a layer split's park never adopts one: held there it is only lost RAM)
+                if (n_st == 0 && !job.turn->delta() &&
+                    (h.adopt_id = strata::core::turn_captures().put(job.turn, job.turn->bytes())) != 0) {
                     h.adopt_ids = h.ids;
                     h.adopt_cvec = f.cvec;
                     h.adopt_loop = f.loop_key;
@@ -13109,7 +13115,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             // the device beside that save's file writeback. The hold is this park's turn's, consumed here either way.
             TurnHold& hold = f.slot < 0 ? turn_main : turn_slot[(size_t) f.slot];
             const std::shared_ptr<const strata::core::SessionLogTurn> turn_cap =
-                hold.adopt_live ? hold.adopt_cap : nullptr;
+                hold.adopt_live ? std::static_pointer_cast<const strata::core::SessionLogTurn>(
+                                      strata::core::turn_captures().take(std::exchange(hold.adopt_id, 0)))
+                                : nullptr;   // (null too when it was given back for RAM: the park copies as usual)
             const bool same_tokens = hold.adopt_cvec == f.cvec && hold.adopt_loop == f.loop_key &&
                                      hold.adopt_ids == f.ids;
             const bool no_images = f.imgs.empty() && !hold.adopt_imgs;
@@ -15102,7 +15110,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                             std::fprintf(stderr, "saguaro serve: session dir: no pre-read: a slot holds %zu tokens of "
                                                  "this request, its file %lld\n", live_best, (long long) file_best);
                     } else {
-                        pf_sdir->submit_fetch(pf_ids, pf_cvec != 0);
+                        pf_sdir->submit_pre_read(pf_ids, pf_cvec != 0);
                     }
                 }
             }
@@ -16069,17 +16077,30 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // mode only - the mmap mode's rows are the file cache, not anonymous RAM)
                 const uint64_t saves = sdir != nullptr ? sdir->pending_bytes() : 0;
                 const uint64_t ple = (uint64_t) ple_table.row_cache_rows() * ple_table.row_bytes();
-                const uint64_t named = kv + tier_b + pool + cache + saves + ple;
+                // the turn captures held for a park, the live checkpoints (the slots' whose vectors no read owns now,
+                // the main chain's, the spare ones), and what glibc has free but keeps
+                const uint64_t holds = strata::core::turn_captures().bytes();
+                const uint64_t ahead = sdir != nullptr ? sdir->pre_read_bytes() : 0;
+                uint64_t cks = ckpt_pool.bytes();
+                for (const ConvCheckpoint& c : checks) cks += c.bytes();
+                for (const BSlot& s : bs)
+                    if (!s.reading)
+                        for (const ConvCheckpoint& c : s.checks) cks += c.bytes();
+                const uint64_t heap = strata::core::heap_free_bytes();
+                const uint64_t named = kv + tier_b + pool + cache + saves + ple + holds + ahead + cks + heap;
                 const auto avail = strata::core::available_host_bytes();
                 if (anon_kib > 0)
                     std::fprintf(stderr, "saguaro batch: host RAM ledger: %.2f GiB anonymous: the K/V copies %.2f, the "
                                          "expert RAM tier %.2f, the park pool %.2f, the conversation cache %.2f, the "
-                                         "turn saves %.2f, the PLE rows %.2f, other "
+                                         "turn saves %.2f, the PLE rows %.2f, the held captures %.2f, the "
+                                         "untaken pre-reads %.2f, the "
+                                         "checkpoints %.2f, the freed heap %.2f, other "
                                          "%.2f GiB; %.2f GiB available, slot %d at %zu tokens; "
                                          "VmSwap %.2f GiB (in the total)\n",
                                  (double) anon / 1073741824.0, (double) kv / 1073741824.0, (double) tier_b / 1073741824.0,
                                  (double) pool / 1073741824.0, (double) cache / 1073741824.0,
                                  (double) saves / 1073741824.0, (double) ple / 1073741824.0,
+                                 (double) holds / 1073741824.0, (double) ahead / 1073741824.0, (double) cks / 1073741824.0, (double) heap / 1073741824.0,
                                  (double) (anon > named ? anon - named : 0) / 1073741824.0,
                                  avail ? (double) *avail / 1073741824.0 : -1.0, b, sl.ids.size(),
                                  (double) swap_kib / 1048576.0);
@@ -21848,6 +21869,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         if (own_pics(c.imgs, c.ids.size()) && pre(c.ids)) held = std::max(held, (int64_t) c.ids.size());
                 }
                 if (!adm_saved(b, next, j.imgs, yarn_adm, j.r.cvec, held, saved)) return AdmEnd::fatal;
+                if (sdir && j.imgs.empty()) sdir->request_passed(next, j.r.cvec);
                 note("its saved conversation looked for", t_sv);
             }
             if (sdir || conversations.enabled()) {
@@ -23897,6 +23919,13 @@ vs.d_skip_usage = gs.d_skip_usage;
                 fp_host_want.store(r.want);
                 fp_host_swapping = r.cause == saguaro::mem::HostCause::swap_out;
                 size_t want = r.want;
+                // (0) what is held only to save a copy later: no expert, K/V or conversation goes before it
+                if (const strata::core::IdleHostGiven idle = strata::core::give_idle_host_ram(); idle.total() > 0) {
+                    std::fprintf(stderr, "saguaro serve: mem.host_give{step=idle_host_ram,bytes=%zu,note=held turn "
+                                         "captures, untaken pre-reads and idle park blocks}\n", idle.total());
+                    want -= std::min(want, idle.total());
+                    if (want == 0) continue;
+                }
                 // (1) the expert RAM tier gives way - the table's rank 5 through the Broker
                 const size_t gave1 = hbroker->external_pressure(saguaro::mem::Where::host_pinned,
                                                                 saguaro::mem::kNoDevice, want);
@@ -24073,6 +24102,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             // the queue as one decision (the P3 exit's backlog: the asks a long prompt read queued ran all at once,
             // 7 gives in 30 ms) - run_batch: the asks before the last CLEAR stale (REVIEW N3), the gives after it
             // ONE give; then the armed regrow's retry (the CLEAR's regrow is no longer one attempt)
+            if (!reqs.empty() && reqs.back().want > 0) (void) strata::core::give_idle_host_ram();   // before the arena
             if (!reqs.empty()) (void) udrain->run_batch(reqs);
             (void) udrain->tick(std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count());
         };
@@ -24120,7 +24150,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             namespace gb = strata::core::giveback;
             if (park_lim.pool_bytes > 0)
                 conversations.set_budget((size_t) pk::budget(park_lim, strata::core::qsa_kv_host_bytes()));
-            const size_t pooled = strata::core::parked_block_pool_held();
+            const size_t pooled = strata::core::parked_block_pool_held() + strata::core::turn_captures().bytes() +
+                                  (sdir ? (size_t) sdir->pre_read_bytes() : 0);
             // P125y: with nothing parked the tick still has work: the expert tier answers host-RAM pressure and
             // grows back when the RAM is free.
             const bool tier_movable = srcp != &arena_src && src.complement_ready();
@@ -24253,12 +24284,12 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             // the freed blocks the park pool keeps mapped are RAM nobody uses: they go before any conversation
             if (pressed && pooled > 0) {
-                const size_t n = strata::core::parked_block_pool_trim(0);
+                const size_t n = strata::core::give_idle_host_ram().total();
                 char sw[64] = "";
                 if (mem.swap_used && *mem.swap_used > 0)
                     std::snprintf(sw, sizeof sw, ", %.1f GiB in swap", (double) *mem.swap_used / 1073741824.0);
                 std::fprintf(stderr, "saguaro serve: conversation cache: memory pressure (%.1f GiB free%s): %zu MiB of "
-                                     "pooled park buffers go back to the OS\n", free_gib, sw, n >> 20);
+                                     "pooled park buffers, held turn captures, and untaken pre-reads go back to the OS\n", free_gib, sw, n >> 20);
                 return;   // (the next tick samples again)
             }
             // PLAN-p125y 1): experts can always be read again from the SSD; a dropped conversation costs its whole
@@ -24349,7 +24380,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                             (unsigned long long) r.entry.tokens, (unsigned long long) r.entry.bytes,
                             pk::why_name(r.action.why));
             }
-            if (pressed) (void) strata::core::parked_block_pool_trim(0);   // (dropped entries' blocks: to the OS)
+            if (pressed) (void) strata::core::give_idle_host_ram();   // (dropped entries' blocks: to the OS)
         };
         // SAGUARO_TURN_SAVE: an idle slot whose conversation moved on since its last capture is saved where it sits
         // (persist_slot's checks; beside groups in flight only where it can sync its own streams).
@@ -24496,7 +24527,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             // (vram_reclaim: the one used longest ago, saved first; not while a read or a window is in flight)
             if (vram_reclaim && Clock::now() - metal_give_t >= std::chrono::seconds(2)) {
                 metal_give_t = Clock::now();
-                if (strata::core::model_step().window_kv_short(nullptr, 0, metal_give_why)) (void) vram_reclaim(0, -1);
+                if (strata::core::model_step().window_kv_short(nullptr, 0, metal_give_why) &&
+                    (strata::core::give_idle_host_ram().total() == 0 ||
+                     strata::core::model_step().window_kv_short(nullptr, 0, metal_give_why)))
+                    (void) vram_reclaim(0, -1);
             }
 #endif
             if (!strata::program::vlen_pause::idle_ticks(eidle_on, give_on)) return true;
@@ -24650,6 +24684,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             if ((!adm_self && (conc_serving || in_prompt_read || adm_active)) ||
                 share_live || cy_held_n > 0 || pipe_inflight()) return 2;
             ram_short = false;
+            if (strata::core::give_idle_host_ram().total() > 0) return 0;   // no conversation goes before these
             // the idle conversation used longest ago that holds more than its first cells
             // (adm_self: none looked for - the drop loop above rested the idle slots, and the one a park could still
             //  take is the conversation the fit keeps)
@@ -24795,7 +24830,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 freed += strata::core::model_step().window_kv_give(&u);
                 strata::core::session_zero(u, g, nullptr, nullptr);
             }
-            // and the whole capture its last turn save left for a park to adopt (TurnHold::adopt_cap - a host copy of
+            // and the whole capture its last turn save left for a park to adopt (TurnHold::adopt_id - a host copy of
             // the conversation's K/V, about 15 KB a token, in the same unified memory): the save above did without it or
             // took it, and nothing else adopts it once the slot holds nothing
             turn_slot[(size_t) j].adopt_clear();
@@ -25806,6 +25841,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // the rest grows as it comes (the idle tick).
                 if (vram_reclaim) {
                     const int64_t grows_to = n + std::min<int64_t>(max_new, kSoloPinAhead) + 8;
+                    if (strata::core::model_step().window_kv_short(nullptr, grows_to, metal_give_why))
+                        (void) strata::core::give_idle_host_ram();
                     while (strata::core::model_step().window_kv_short(nullptr, grows_to, metal_give_why) && vram_reclaim(0, -1) == 0) {}
                 }
             }
@@ -26105,6 +26142,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (read_inline)
                         fetched = sdir->fetch(ids32, req_imgs, want_cvec, beat, from_disk, &fetched_ram);
                 }
+                if (req_imgs.empty()) sdir->request_passed(ids32, want_cvec);
             }
             const auto parked = conversations.best(ids, req_imgs, want_cvec, yarn_plain, want_loop_key);
             // Q11: the deepest conversation this prompt is being matched against - the live one, the main chain's,
@@ -28125,7 +28163,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 auto hash_slot = [&](int b, uint64_t& h, std::string& e) -> bool {
                     h = 1469598103934665603ull;
                     auto mix = [&h](const uint8_t* p, size_t n) { for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull; };
-                    auto mixv = [&](const std::vector<uint8_t>& v) { mix(v.data(), v.size()); };
+                    auto mixv = [&](const auto& v) { mix(v.data(), v.size()); };
                     auto mixb = [&](const strata::core::ConversationBuffer& v) {
                         v.visit(0, v.size(), [&](const uint8_t* p, size_t n, size_t) { mix(p, n); return true; });
                     };

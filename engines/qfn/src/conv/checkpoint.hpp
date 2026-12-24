@@ -43,6 +43,7 @@
 
 // (the relative path: this header lives in src/conv/, conversation_copy.hpp in src/core/ - the same ../ shape
 // generate.cpp uses for it; see the note above)
+#include "saguaro_qfn/core/idle_host_ram.hpp"
 #include "../core/conversation_copy.hpp"   // strata::core::conversation_detail::narrow_sync (ConvStreams::run's wait)
 
 #include "saguaro_qfn/core/capture_lock.hpp"          // strata::core::device_sync / device_sync_override / device_sync_override_arg
@@ -263,7 +264,10 @@ inline bool checkpoint_restore(const ConvCheckpoint& c, strata::core::SessionSta
 /// is kept).  At most `cap` are kept (a batch admission drops and takes about two), the rest are freed as before.
 class CheckpointPool {
 public:
-    explicit CheckpointPool(bool on, size_t cap = 2) : on_(on), cap_(cap) {}
+    explicit CheckpointPool(bool on, size_t cap = 2) : on_(on), cap_(cap) {
+        if (on_) strata::core::idle_ram_givers().add(this, [this] { return clear(); });
+    }
+    ~CheckpointPool() { strata::core::idle_ram_givers().remove(this); }
     bool on() const { return on_; }
     void give(ConvCheckpoint&& c) {
         if (!on_ || c.gdn.empty()) return;
@@ -287,6 +291,18 @@ public:
             ++w;
         }
         v.erase(v.begin() + (std::ptrdiff_t) w, v.end());
+    }
+    size_t clear() {   // (RAM is short: the next save allocates afresh)
+        const size_t n = bytes();
+        std::lock_guard<std::mutex> lk(mu_);
+        free_.clear();
+        return n;
+    }
+    size_t bytes() {
+        std::lock_guard<std::mutex> lk(mu_);
+        size_t n = 0;
+        for (const ConvCheckpoint& c : free_) n += c.bytes();
+        return n;
     }
 private:
     static void clear_marks(ConvCheckpoint& c) {

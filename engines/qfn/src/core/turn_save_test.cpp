@@ -424,7 +424,10 @@ int main() {
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
             check(ta->saved_tokens.load() == 4000 && tb->saved_tokens.load() == -1, "handover: both saves wait out the delay");
             check(sd.land_turn(ta), "handover: A's queued save is found (persist_slot writes nothing of its own)");
-            check(sd.land_turn(ta) || ta->saved_tokens.load() == 5200, "handover: the reset's second land_turn");
+            bool again = sd.land_turn(ta);   // (false while the writer has it in hand: then it lands)
+            for (int i = 0; i < 500 && !again && ta->saved_tokens.load() != 5200; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            check(again || ta->saved_tokens.load() == 5200, "handover: the reset's second land_turn");
             sd.cancel_turn(ta.get(), "went away");   // (a later cancel - the old reset's - leaves a landed save)
             for (int i = 0; i < 200 && ta->saved_tokens.load() != 5200; ++i)
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
