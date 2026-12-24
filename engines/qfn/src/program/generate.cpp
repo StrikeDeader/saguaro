@@ -21175,7 +21175,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             for (ConvCheckpoint& c : old) {
                 const int64_t L = (int64_t) c.ids.size();
                 bool ok = L > 0 && L <= resume &&
-                          L <= (int64_t) ids.size() && c.imgs == imgs_below(pics, L) &&
+                          L <= (int64_t) ids.size() && strata::program::admit_pics::state_matches(c.imgs, pics, L) &&
                           c.stage_parts.size() == stages.size();
                 for (int64_t i = 0; ok && i < L; ++i) ok = c.ids[(size_t) i] == (int32_t) ids[(size_t) i];
                 if (ok) {
@@ -21389,14 +21389,16 @@ vs.d_skip_usage = gs.d_skip_usage;
                 strata::program::admit_reuse::Slot v;
                 v.slot = (int) i;
                 v.usable = o.prompt_cache > 0 && !nan_flush && (int) i != req && s.cached && !s.active &&
-                           !s.reading && !s.partial && !s.tainted && (!s.img || !pics.empty()) && s.cvec == cvec &&
+                           !s.reading && !s.partial && !s.tainted &&
+                           strata::program::admit_pics::slot_candidate(s.img, pics) && s.cvec == cvec &&
                            !adm_queued[i] && !adm_paused[i];
-                v.ids = v.usable && s.imgs == imgs_below(pics, (int64_t) s.ids.size()) ? &s.ids : &no_ids;
+                v.ids = v.usable && strata::program::admit_pics::state_matches(s.imgs, pics, (int64_t) s.ids.size())
+                            ? &s.ids : &no_ids;
                 if (v.usable)
                     for (const ConvCheckpoint& c : s.checks) {
                         strata::program::admit_reuse::Checkpoint k;
                         k.ids = &c.ids;
-                        k.images = c.imgs != imgs_below(pics, (int64_t) c.ids.size());   // (not this request's pictures)
+                        k.images = !strata::program::admit_pics::state_matches(c.imgs, pics, (int64_t) c.ids.size());
                         k.complete = c.stage_parts.size() == stages.size();
                         k.rope_level = c.rope_level;
                         v.checks.push_back(k);
@@ -21500,7 +21502,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // (the reader pool's pre-read is a text request's: it matches without pictures' keys, so for a picture
                 //  request it would settle for the checkpoint before the first picture and hide the deeper state the
                 //  inline fetch below finds by tokens AND keys)
-                if (imgs.empty()) {
+                if (strata::program::admit_pics::pre_read_eligible(imgs)) {
                     job = sdir->take_fetch_job(ids, cvec);
                     if (turn != strata::core::SessionDir::TurnWait::none) job.reset();   // (its pre-read looked before the save landed)
                     if (!job && sdir->best_tokens(ids, {}, cvec) > beat && sdir->submit_fetch(ids, cvec, beat, gave_up))
@@ -21617,7 +21619,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             const strata::core::SavedConversation& from = sv.image ? *sv.image : *kept;
             for (size_t i = 0; i < from.checkpoints.size(); ++i) {
                 const ConvCheckpoint& c = from.checkpoints[i];
-                if ((int64_t) c.ids.size() > sv.tokens || c.imgs != imgs_below(imgs, (int64_t) c.ids.size()) ||
+                if ((int64_t) c.ids.size() > sv.tokens ||
+                    !strata::program::admit_pics::state_matches(c.imgs, imgs, (int64_t) c.ids.size()) ||
                     !std::equal(c.ids.begin(), c.ids.end(), ids.begin()))
                     continue;
                 for (size_t k = 1; k < n_st; ++k) {
@@ -21795,8 +21798,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             };
             // a state of the slot also needs the request's own pictures below its end (place and key, #2228): the
             // placeholder tokens of two different pictures are the same.  A text request takes nothing of a picture slot.
-            const bool own_usable = !sl.img || !j.imgs.empty();
-            auto own_pics = [&](const std::vector<ImgKey>& held, size_t L) { return held == imgs_below(j.imgs, (int64_t) L); };
+            const bool own_usable = strata::program::admit_pics::slot_candidate(sl.img, j.imgs);
+            auto own_pics = [&](const std::vector<ImgKey>& held, size_t L) {
+                return strata::program::admit_pics::state_matches(held, j.imgs, (int64_t) L);
+            };
             // --session-dir: the slot's kept conversation is saved before this prompt overwrites it (as copy_to_slot's
             // admissions: not when the prompt continues it or one of its turn checkpoints); the save needs a drain
             // (the waits in here go into the admission's line)
@@ -23358,7 +23363,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         // PLAN-solo-loop-removal step 2: a picture reads one at a time after the queue (the position
                         // table is the read's while it runs); it stays in in_lines for adm_run's own step
                         // (the literal is split: "\x01B" is the one byte 0x1B, and the test never matched)
-                        if (in_lines.front().rfind("\x01" "BGENI ", 0) == 0) break;
+                        if (strata::program::admit_queue::picture(in_lines.front())) break;
                         fresh.push_back(in_lines.front().substr(1));
                         in_lines.pop_front();
                     }
@@ -23509,8 +23514,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     std::lock_guard<std::mutex> lk(in_mu);
                     strata::serve::adm_lines(admission_parse_state);
                     // (a picture's line waits for adm_run's own step: it must not keep this loop going)
-                    more = !in_lines.empty() && !in_lines.front().empty() && in_lines.front()[0] == '\x01' &&
-                           in_lines.front().rfind("\x01" "BGENI ", 0) != 0;
+                    more = !in_lines.empty() && strata::program::admit_queue::takes(in_lines.front());
                     if (!more) break;
                     continue;
                 }
@@ -24885,7 +24889,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // while these reads hold their loan (elastic_idle's `lent`) - holding them for it left both waiting
                     // until the 60 s stall watch ended the engine, before the reclaim's own 120 s fuse.  The take-back
                     // goes on at the settles after the reads.
-                    if (vlen_pending && !batch_on() && !pipe_inflight() &&
+                    if (strata::program::vlen_preempt::holds_reads(vlen_pending) && !batch_on() && !pipe_inflight() &&
                         !in_prompt_read && !conc_serving && !share_live) {
                         double held_ms = 0.0;
                         for (const auto& j : cy_held)
@@ -24903,7 +24907,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                         }
                         // (still due - a give the driver has not finished - poll like the pump does rather than spin; the
                         // reads stay held and go on once the step is answered)
-                        if (vlen_pending) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        if (strata::program::vlen_preempt::holds_reads(vlen_pending))
+                            std::this_thread::sleep_for(std::chrono::milliseconds(2));
                         continue;
                     }
                     if (!yield_line || cy_served >= cy_max_lines) {
