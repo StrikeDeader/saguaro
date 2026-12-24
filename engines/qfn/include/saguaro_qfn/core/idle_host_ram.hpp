@@ -5,6 +5,7 @@
 
 #include "saguaro_qfn/core/conversation_buffer.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -16,6 +17,9 @@
 #include <thread>
 #if defined(__GLIBC__)
 #include <malloc.h>
+#if __GLIBC_PREREQ(2, 33)   // (nested: other C libraries cannot parse the macro's call)
+#define SAGUARO_HEAP_STATS 1
+#endif
 #elif defined(__APPLE__)
 #include <malloc/malloc.h>
 #endif
@@ -96,14 +100,22 @@ private:
     uint64_t next_ = 0;
 };
 inline TurnCaptures& turn_captures() {
-    static TurnCaptures t;
+    static TurnCaptures& t = *new TurnCaptures;   // (never destroyed: its blocks go to the park pool, gone first at exit)
     return t;
 }
 
+/// What the last trim gave back: glibc goes on counting those pages as free.
+inline std::atomic<size_t>& heap_returned() {
+    static std::atomic<size_t> n{0};
+    return n;
+}
 /// The heap's freed bytes the OS has not got back (glibc; an upper bound: some may be untouched).  0 elsewhere.
 inline size_t heap_free_bytes() {
-#if defined(__GLIBC__) && __GLIBC_PREREQ(2, 33)
-    return (size_t) mallinfo2().fordblks;
+#ifdef SAGUARO_HEAP_STATS
+    const size_t all = (size_t) mallinfo2().fordblks;
+    size_t back = heap_returned().load();
+    while (back > all && !heap_returned().compare_exchange_weak(back, all)) {}   // (some of them are in use again)
+    return all - std::min(back, all);
 #else
     return 0;
 #endif
@@ -119,7 +131,7 @@ inline bool heap_trim_beside(double every_s = 60.0) {
     if (!lk.owns_lock() || busy.load()) return false;
     const auto now = std::chrono::steady_clock::now();
     if (last.time_since_epoch().count() != 0 && std::chrono::duration<double>(now - last).count() < every_s) return false;
-#if defined(__GLIBC__) && __GLIBC_PREREQ(2, 33)
+#ifdef SAGUARO_HEAP_STATS
     if (heap_free_bytes() < ((size_t) 256 << 20)) return false;
 #endif
     last = now;
@@ -130,6 +142,9 @@ inline bool heap_trim_beside(double every_s = 60.0) {
             (void) malloc_zone_pressure_relief(nullptr, 0);
 #else
             (void) malloc_trim(0);
+#ifdef SAGUARO_HEAP_STATS
+            heap_returned() = (size_t) mallinfo2().fordblks;
+#endif
 #endif
             busy = false;
         }).detach();
@@ -151,6 +166,12 @@ inline size_t drop_landed_captures(size_t bytes_wanted = SIZE_MAX) {
     const size_t got = turn_captures().drop_landed(bytes_wanted);
     if (got > 0) (void) parked_block_pool_trim(pooled);   // (their 16 MiB blocks went to the pool)
     return got;
+}
+
+/// The captures and the park pool's idle blocks, for a RAM check about to refuse: takes no owner's lock.
+inline size_t give_captures_and_pool() {
+    const size_t got = drop_landed_captures();
+    return got + parked_block_pool_trim(0);
 }
 
 /// Owners elsewhere with RAM of this kind (the session folder's untaken pre-reads): each lets go of all of it.
@@ -189,7 +210,9 @@ struct IdleHostGiven {
 inline IdleHostGiven give_idle_host_ram() {
     IdleHostGiven g;
     g.captures = drop_landed_captures();
+    const size_t pooled = parked_block_pool_held();
     g.pre_reads = idle_ram_givers().give();
+    (void) parked_block_pool_trim(pooled);   // (blocks they put there are in their own count)
     g.pool = parked_block_pool_trim(0);
     (void) heap_trim_beside();
     return g;

@@ -13245,6 +13245,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                  (long long) o.conversation_cache_min_free_mib);
                 };
                 auto admit_room = [&] {
+                    if (!admit()) (void) strata::core::give_idle_host_ram();   // before a parked conversation goes
                     while (!admit() && conversations.size() > 0 && evicted < conversations.slots() &&
                            conversations.evict_oldest())
                         ++evicted;
@@ -13311,9 +13312,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                         return false;
                     image.stage_images.push_back(std::move(part));
                 }
-                const auto mem_after = strata::core::sample_host_memory();
-                if (!strata::core::conversation_memory_admit(
-                        mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor)) {
+                const auto under_floor = [&](const auto& m) {
+                    return !strata::core::conversation_memory_admit(
+                        m ? std::optional<uint64_t>(m->available) : std::nullopt, 0, floor);
+                };
+                auto mem_after = strata::core::sample_host_memory();
+                if (under_floor(mem_after) && strata::core::give_idle_host_ram().total() > 0)
+                    mem_after = strata::core::sample_host_memory();
+                if (under_floor(mem_after)) {
                     std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (RAM floor after capture: %lld MiB needed, %s)\n",
                                  (long long) o.conversation_cache_min_free_mib, strata::platform::ram_note(mem_after).c_str());
                     if (eidle && sdir) {
@@ -20426,15 +20432,17 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (why.empty()) {
                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                 so.limits.admit = [floor](uint64_t need, std::string& w) {
-                    const auto avail = strata::core::available_host_bytes();
-                    if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
+                    if (strata::core::conversation_memory_admit(strata::core::available_host_bytes(), need, floor)) return true;
+                    if (strata::core::give_captures_and_pool() > 0 &&
+                        strata::core::conversation_memory_admit(strata::core::available_host_bytes(), need, floor)) return true;
                     w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB needed)";
                     return false;
                 };
                 const uint64_t read_floor = (uint64_t) o.conversation_cache_read_min_free_mib << 20;
                 so.limits.admit_mapped = [read_floor](uint64_t need, std::string& w) {
-                    const auto avail = strata::core::available_host_bytes();
-                    if (strata::core::conversation_memory_admit(avail, need, read_floor)) return true;
+                    if (strata::core::conversation_memory_admit(strata::core::available_host_bytes(), need, read_floor)) return true;
+                    if (strata::core::give_captures_and_pool() > 0 &&
+                        strata::core::conversation_memory_admit(strata::core::available_host_bytes(), need, read_floor)) return true;
                     w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
                         std::to_string(read_floor >> 20) + " MiB needed)";
                     return false;
@@ -25404,9 +25412,16 @@ vs.d_skip_usage = gs.d_skip_usage;
                         limits.progress = moving;
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         limits.admit = [floor, &o](uint64_t need, std::string& why) {
-                            const auto mem = strata::core::sample_host_memory();
-                            const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
-                            if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
+                            auto mem = strata::core::sample_host_memory();
+                            const auto fits = [&] {
+                                return strata::core::conversation_memory_admit(
+                                    mem ? std::optional<uint64_t>(mem->available) : std::nullopt, need, floor);
+                            };
+                            if (fits()) return true;
+                            if (strata::core::give_captures_and_pool() > 0) {
+                                mem = strata::core::sample_host_memory();
+                                if (fits()) return true;
+                            }
                             why = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
                                   std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " +
                                   strata::platform::ram_note(mem) + ")";
