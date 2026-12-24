@@ -220,6 +220,24 @@ inline bool kv_idle_give(const ArenaMem& m, double footprint, double grow, int l
     return level >= 2 || footprint + grow > footprint_cap(m);
 }
 
+/// What the expert arena gives BEFORE a prompt is read, for a K/V about to take `grow` new bytes: what macOS lacks for
+/// them above its keep and the n-gram table's reserve, never more than `grow` itself.  A batch slot's read made no room
+/// (kv_room is the solo request's): on the M2 Max 32 GB two ~100K prompts then ran 3 minutes under macOS's warn, 1.2 to
+/// 4.1 GB swapped out.  1.3.13 made room by what macOS lacked in all and gave 8 GB for a K/V of 2.3 GB.
+///
+/// `idle_ms`: how long the GPU has done nothing.  macOS holds the arena for the GPU only while it works; from 1 to 2 s
+/// after its last work the arena is ordinary idle memory and the available figure may count it as free, just before the
+/// read takes it back into use.  Then the figure is not used and the K/V's whole growth is given.  A big Mac (kBigMac)
+/// keeps a share of its RAM free as it is: there the figure decides always.
+inline constexpr double kReadPauseMs = 1000.0;
+inline bool kv_read_after_pause(const ArenaMem& m, double idle_ms) { return m.phys < kBigMac && idle_ms >= kReadPauseMs; }
+inline double kv_read_give(const ArenaMem& m, double available_now, double grow, double idle_ms) {
+    if (grow <= 0) return 0.0;
+    if (kv_read_after_pause(m, idle_ms)) return grow;
+    const double lacks = grow - (available_now - arena_keep(m) - arena_ple_reserve(m));
+    return std::min(grow, std::max(0.0, lacks));
+}
+
 /// A slot taking another conversation of `want` cells (the copy-in rewrites its K/V from cell 0): the capacity its K/V
 /// keeps - the one it has unless that is two growth steps more than the conversation needs, then the conversation's
 /// rounded up to a step (never under `first`): kv_room's trim of the solo window, for the batch slots

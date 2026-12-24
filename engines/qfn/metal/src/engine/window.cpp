@@ -265,6 +265,7 @@ public:
     // -1 not a step (the /metrics facts: a step that waits on the growth is a grow stall).  from: the first cell the
     // caller writes next - a growth copying meanwhile, or posted here, copies again from it when it lands
     void kv_fit(int64_t from, int64_t cells, bool trim = true, int step = 0);
+    double gpu_at_ms_ = -1e9;   // when the last window or prompt chunk ended (kv_pregrow: a pause before a read)
     void kv_pregrow(int64_t cells, int cls);   // PERF-9 on the Mac: a prompt's K/V sized before its first chunk (cls: its class)
     void set_max_t(int t) { max_t_ = std::min(t, MAXT); }
     // ---- the MTP draft layer (mtp.hpp's math on mac-kern's kernels; the MTP GGUF from tools/mtp_pack.py)
@@ -1834,6 +1835,7 @@ Window::~Window() {
 bool Window::finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, double t0) {
     ++win_n_[Tn];
     win_ms_[Tn] += now_ms() - t0;
+    gpu_at_ms_ = now_ms();
     win_gpu_[Tn] += last_gpu_ms_;
     static const bool prof = std::getenv("SAGUARO_METAL_PROFILE") != nullptr;
     if (prof) {
@@ -2137,6 +2139,7 @@ bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64
     last_n_disp_ = (int) cw->ds.size();
     ++win_n_[S];
     win_ms_[S] += now_ms() - t0;
+    gpu_at_ms_ = now_ms();
     win_gpu_[S] += last_gpu_ms_;
     // each group's rows: one a slot commits in the step (gdn_step's commit = 1), so its history turns here; more
     // leave the state and the conv history for the fold, whose length is the accepted prefix - commit_rows sets it
@@ -3390,6 +3393,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         cx_->run_graph(ds);
     }
     pg_ms_ += now_ms() - t0;
+    gpu_at_ms_ = now_ms();
     pg_tok_ += T;
     static const bool trace = std::getenv("SAGUARO_METAL_TRACE") != nullptr;
     if (trace) std::fprintf(stderr, "strata metal: prompt chunk pos %lld, %d rows: %.0f ms\n", (long long) pos0, T, now_ms() - t0);
@@ -3790,7 +3794,22 @@ void Window::kv_pregrow(int64_t cells, int cls) {
     cells = std::min<int64_t>(max_cells_, cells);
     if (cells <= s_->cap) return;
     const auto t0 = std::chrono::steady_clock::now();
-    kv_resize(std::min<int64_t>(max_cells_, (cells + kKvStep - 1) / kKvStep * kKvStep));
+    const int64_t to = std::min<int64_t>(max_cells_, (cells + kKvStep - 1) / kKvStep * kKvStep);
+    // room for it first, from the expert arena: a batch slot's read has no kv_room before it, and macOS's own ask is
+    // answered only once the read is over.  The quiet point is kv_resize's (it swaps the tables all the slots share);
+    // the prompt's own buffers lie in the arena.  The cells past `used` are not backed yet: they count as new.
+    if (stream_) {
+        const double grow = (double) (to - std::min(s_->cap, s_->used)) * (double) kv_cell_bytes(), avail = mac_avail_now();
+        const saguaro::mem::ArenaMem am = kv_mem();
+        const double idle = now_ms() - gpu_at_ms_, ask = saguaro::mem::kv_read_give(am, avail, grow, idle);
+        int n = 0;
+        const uint64_t freed = ask > 0.0 ? st_->give_way((uint64_t) ask, &n, true) : 0;
+        std::fprintf(stderr, "strata metal stream: room for a %lld-token read (%.2f GB of K/V, macOS has %.2f GB; by %s): the expert "
+                             "arena gave %d slots (%.2f GB of RAM); the arena is %.2f GB now\n",
+                     (long long) cells, grow / 1e9, avail / 1e9,
+                     saguaro::mem::kv_read_after_pause(am, idle) ? "the pause before it" : "what macOS has", n, freed / 1e9, st_->arena_used_bytes() / 1e9);
+    }
+    kv_resize(to);
     g_step_ns[cls == 1 ? 1 : 0].fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
                                                std::chrono::steady_clock::now() - t0).count(), std::memory_order_relaxed);
 }

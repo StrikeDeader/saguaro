@@ -171,6 +171,23 @@ int main() {
     check(pressure_regrow_fits(m2, 12.0 * kGB, 6.0 * kGB, 6.1 * kGB), "M2 Max: the arena 3 GB of 14.4 (12 GB held): 6 GB back", 0);
     check(!pressure_regrow_fits(m2, 12.0 * kGB, 6.2 * kGB, 6.1 * kGB), "M2 Max: no more than pressure_step allows", 0);
     check(!pressure_regrow_fits(m2, 25.0 * kGB, 1.5 * kGB, 6.1 * kGB), "M2 Max: 25 GB held: the cap (26.8 - 0.5) stops it", 0);
+    // room before a read (kv_read_give): what macOS lacks for the K/V's growth, never more than the growth
+    {
+        const double floor = arena_keep(m2) + arena_ple_reserve(m2), kv = 2.3 * kGB;
+        check(kv_read_give(m2, floor - 3.0 * kGB, kv, 300.0) == kv, "macOS short by more than the K/V: the arena gives the K/V's size, not more", kv);
+        check(kv_read_give(m2, floor, kv, 300.0) == kv, "nothing above macOS's keep: all of the K/V's size", kv);
+        const double part = kv_read_give(m2, floor + 1.0 * kGB, kv, 300.0);
+        check(part > 1.299 * kGB && part < 1.301 * kGB, "1 GB above the keep: only the rest", part);
+        check(kv_read_give(m2, floor + 2.4 * kGB, kv, 300.0) == 0.0, "room for the whole K/V: the arena stays", 0.0);
+        check(kv_read_give(m2, 0.0, 0.0, 60000.0) == 0.0, "a K/V that does not grow asks nothing", 0.0);
+        check(kv_read_give(m2, floor + 12.0 * kGB, kv, 60000.0) == kv, "after a pause, 12 GB said to be available: it gives", kv);
+        check(kv_read_give(m2, floor + 12.0 * kGB, kv, 999.0) == 0.0, "the same figure right after an answer: the arena stays", 0.0);
+        ArenaMem big = m2;
+        big.phys = 128.0 * kGB;
+        big.working_set = 107.0 * kGB;
+        check(kv_read_give(big, arena_keep(big) + arena_ple_reserve(big) + 12.0 * kGB, kv, 60000.0) == 0.0,
+              "a 128 GB Mac with room, after a pause: the arena stays", 0.0);
+    }
     // 1.3.11: an idle conversation's K/V gives way (kv_idle_give) - the 1.3.10 long-ctx step on the M2 Max 32 GB (cap
     // 26.8 GB): 28.7 GB held at 133365 tokens, 4.0 of it an idle slot still holding an earlier 204K conversation
     check(kv_idle_give(m2, 28.7 * kGB, 0.0, 0), "M2 Max: 28.7 GB held of the 26.8 GB cap: an idle K/V gives way", 28.7 * kGB);
