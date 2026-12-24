@@ -119,6 +119,16 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
 The 1.4 prereleases: the 1.4 rework, with no intended change in how a model answers. Test releases for the gates
 on every host, not release candidates.
 
+**1.4.0-rc3 - fixed since rc2**
+- **A running answer could end the whole engine at the end of a memory page** (1.4.0-rc2). On a host under the 4 GiB
+  RAM reserve (Paul's 31 GB P40), a conversation whose host K/V copy reached the page's end (cell 131072 of a
+  131072-cell copy) had the next window's host copy refused under the reserve, and the engine ended the whole run
+  there ("host copy is not backed") instead of waiting. A slot short of host RAM now waits for it: the copy grows in
+  bounded steps, idle conversations give their RAM back, and the slot holds and retries - the answer goes on when the
+  room comes back. A slot that nothing can help ends as its own request's error, never the engine. The host grow's
+  refusal lines are said once when the wait begins and at most every 10 s while it goes on (on the failing host they
+  printed about 900 times in a second).
+
 **1.4.0-rc2 - fixed since rc1**
 - **A saved chat could be written over by a new one** (since 1.3.11). When a new chat opened with the same text as the
   chat its slot held (the same first message or system prompt), the engine took it for that chat gone back to its start:
