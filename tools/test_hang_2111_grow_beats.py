@@ -47,7 +47,7 @@ class HostStepsBeat(unittest.TestCase):
     def test_pieces_grow_beats_on_success(self):
         pieces = self.grow[self.grow.index("const std::vector<int64_t> had = p.pinned;"):]
         i = pieces.index("strata::core::progress_beat();")
-        self.assertLess(i, pieces.index("g_host_failed = false;\n            return true;"))
+        self.assertLess(i, pieces.index("g_host_failed = false;\n            pair_grew("))
 
     def test_trim_beats(self):
         # the prefix trim beats through host_prefix_reregister_locked; the pieces give-back beats itself
