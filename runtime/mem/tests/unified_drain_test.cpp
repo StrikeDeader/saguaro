@@ -274,7 +274,8 @@ struct Seat {
     // allocation the test frees when it yields).
     int level_now = 0;
     std::vector<void*> idle_kv;
-    void arm_ops() {
+    bool running_now = false;
+    void arm_ops(UnifiedGiveDrain::Config c = {}, uint64_t phys = 0, bool by_answers = false) {
         UnifiedGiveDrain::Ops dop;
         dop.give = [this](size_t want) { return broker->external_pressure(Where::unified, 0, want); };
         dop.regrow = [this](size_t limit) {
@@ -295,7 +296,9 @@ struct Seat {
             gf::free_device(p);
             return 2 * M;
         };
-        drain = std::make_unique<UnifiedGiveDrain>(std::move(dop));
+        dop.phys = phys;
+        if (by_answers) dop.running = [this] { return running_now; };
+        drain = std::make_unique<UnifiedGiveDrain>(std::move(dop), c);
     }
     size_t limit_ = SIZE_MAX;
 
@@ -691,10 +694,12 @@ int main() {
         seat.tick(15300);
         check(seat.arena.retired() == 0 && !seat.drain->armed(), "normal again with room: the arena is whole");
         // a give disarms an armed regrow
+        seat.tick(60000);   // (long after the last step: a warn at once would be the regrow's own, and the next step wait)
         check(seat.drain->run(PressureRequest{Where::unified, 0, 3 * M, false}) == 3 * M, "a warn gives again");
         seat.drain->run(PressureRequest{Where::unified, 0, 0, false, HostCause::none, 40 * M});
         // (the pool has the room: the CLEAR's first look took it all)
         check(seat.arena.retired() == 0 && !seat.drain->armed(), "the CLEAR's first look is enough when the room is there");
+        seat.tick(90000);
         check(seat.drain->run(PressureRequest{Where::unified, 0, 3 * M, false}) == 3 * M, "warn");
         void* hog = nullptr;
         check(gf::malloc_device(&hog, 3 * M) == gf::kSuccess, "something takes the room");
@@ -728,6 +733,134 @@ int main() {
         seat.tick(10200);
         check(seat.arena.retired() == 0 && !seat.drain->armed(), "the share at the bar: the regrow goes on to the arena's size");
         gf::free_device(base);
+    }
+
+    // ---- the regrow in steps; a wait after the share fell, or after a warn that answers our own step ------------
+    {
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        UnifiedGiveDrain::Config c;
+        c.step_bytes = 1 * M;
+        seat.arm_ops(c, 64 * M);   // (a slot is 1.6 points of the share)
+        seat.arena.fill(12);
+        const PressureRequest warn{Where::unified, 0, 6 * M, false}, clear{Where::unified, 0, 0, false, HostCause::none, 40 * M};
+        seat.pct_now = 15;
+        check(seat.drain->run(warn) == 6 * M, "a warn gave 6 slots");
+        seat.pct_now = 70;
+        seat.tick(100000);
+        seat.drain->run(clear);
+        check(seat.arena.retired() == 5 && seat.drain->armed(), "the CLEAR regrows one step, not all six");
+        seat.tick(101000);
+        check(seat.arena.retired() == 5, "the next step waits its pace");
+        seat.pct_now = 68;   // the step's own share: no sign
+        seat.tick(105000);
+        check(seat.arena.retired() == 4, "the share fell by the step alone: the next step");
+        seat.level_now = 1;
+        seat.tick(110000);
+        check(seat.arena.retired() == 4, "a level above normal between two steps: no step");
+        seat.level_now = 0;
+        seat.pct_now = 40;   // 28 points for a step of 1.6
+        seat.tick(115000);
+        check(seat.arena.retired() == 4, "the share fell by more than the step: the first sign stops the regrow");
+        seat.tick(130000);
+        check(seat.arena.retired() == 4, "and it waits");
+        seat.tick(135100);
+        check(seat.arena.retired() == 3, "after the wait it goes on by itself");
+        // macOS warns 2 s after that step: our own doing
+        seat.tick(137000);
+        check(seat.drain->run(PressureRequest{Where::unified, 0, 3 * M, false}) == 0 && seat.drain->own_warns() == 1 &&
+                  seat.drain->wait_ms() == 20000.0, "a warn right after a step is the step's: the wait begins (gate 1 skips the give)");
+        (void) seat.drain->run(PressureRequest{Where::unified, 0, 3 * M, false});
+        check(seat.drain->own_warns() == 1, "the same warn's next ask is not counted again");
+        seat.drain->run(clear);
+        check(seat.arena.retired() == 3 && seat.drain->armed(), "the CLEAR arms, the step waits");
+        seat.tick(156000);
+        check(seat.arena.retired() == 3, "still inside the wait");
+        seat.tick(162100);
+        check(seat.arena.retired() == 2, "the wait over: the next step");
+        seat.tick(163000);
+        (void) seat.drain->run(PressureRequest{Where::unified, 0, 3 * M, false});
+        check(seat.drain->own_warns() == 2 && seat.drain->wait_ms() == 40000.0, "a second warn of our own: twice the wait");
+        seat.drain->run(clear);
+        for (int i = 0; i < 20; ++i) seat.tick(163000 + i * 5100);
+        check(seat.arena.retired() == 0 && !seat.drain->armed(), "with macOS quiet the arena is back at its full size, always");
+        // a warn long after the last step is somebody else's
+        seat.tick(400000);
+        (void) seat.drain->run(PressureRequest{Where::unified, 0, 3 * M, false});
+        check(seat.drain->own_warns() == 2 && seat.drain->wait_ms() == 0.0, "a later warn is not ours: the waits start over");
+        // the longest wait is bounded
+        for (int i = 0; i < 12; ++i) {
+            const double t = 1e6 + i * 1e6;
+            seat.pct_now = 15;
+            seat.tick(t);
+            (void) seat.drain->run(PressureRequest{Where::unified, 0, 1 * M, false});
+            seat.pct_now = 70;
+            seat.drain->run(clear);
+            seat.tick(t + 900000);
+            (void) seat.drain->run(PressureRequest{Where::unified, 0, 1 * M, false});
+        }
+        check(seat.drain->wait_ms() <= 160000.0, "a wait is never longer than its bound");
+    }
+
+    // ---- no step while no answer runs (macOS holds the arena only while the GPU works) ----------------------------
+    {
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        UnifiedGiveDrain::Config c;
+        c.step_bytes = 1 * M;
+        seat.arm_ops(c, 64 * M, true);
+        seat.arena.fill(12);
+        const PressureRequest clear{Where::unified, 0, 0, false, HostCause::none, 2 * M};
+        seat.running_now = true;
+        seat.pct_now = 15;
+        seat.tick(90000);
+        seat.tick(95000);
+        check(seat.drain->run(PressureRequest{Where::unified, 0, 6 * M, false}) == 6 * M, "a warn during an answer at 15%: 6 slots");
+        void* idle = nullptr;
+        check(gf::malloc_device(&idle, 2 * M) == gf::kSuccess, "an idle conversation's K/V");
+        seat.idle_kv.push_back(idle);
+        seat.running_now = false;
+        seat.pct_now = 75;   // (what macOS says 2 s after the answer: mostly the arena itself)
+        seat.tick(100000);
+        seat.drain->run(clear);
+        for (int i = 1; i <= 120; ++i) seat.tick(100000 + i * 1000);
+        check(seat.arena.retired() == 6 && seat.drain->armed(), "two idle minutes at 75%: not one step, still armed");
+        check(seat.drain->kv_yields() == 0 && seat.idle_kv.size() == 1, "and no K/V was asked for it");
+        // the next answer: the share is the idle one for a moment, then macOS warns - at a share that is just the usual one
+        seat.running_now = true;
+        seat.tick(215000);
+        check(seat.arena.retired() == 6, "an answer just began: no step yet, whatever the share");
+        seat.pct_now = 24;
+        (void) seat.drain->run(PressureRequest{Where::unified, 0, 1 * M, false});
+        const size_t given = seat.arena.retired();
+        check(seat.drain->own_warns() == 0, "a warn in the first seconds of an answer is not a step's");
+        seat.drain->run(clear);
+        seat.running_now = false;
+        seat.tick(217000);
+        seat.running_now = true;   // (a short gap between two answers does not start it over)
+        seat.pct_now = 25;
+        seat.tick(219000);
+        check(seat.arena.retired() == given, "still settling");
+        seat.tick(221000);
+        check(seat.arena.retired() == given - 1, "settled: one step, and the first seconds' warn at 24% did not bar it");
+        seat.tick(222000);
+        check(seat.arena.retired() == given - 1, "the next one at the pace");
+        for (int i = 1; i <= 3; ++i) seat.tick(221000 + i * 5000);
+        check(seat.arena.retired() == 3, "and on, past the 2 MiB the idle CLEAR allowed (its share was not real)");
+        seat.pct_now = 18;   // one more step (1.6 points) would end 1.4 above the warn's 15
+        seat.tick(241000);
+        seat.tick(246000);
+        check(seat.arena.retired() == 3 && seat.drain->armed(), "a step to where macOS last asked is not taken: the arena stays smaller");
+        seat.pct_now = 25;
+        seat.tick(251000);
+        check(seat.arena.retired() == 2, "with room again it goes on");
+        seat.pct_now = 18;
+        seat.tick(260000);
+        check(seat.arena.retired() == 2, "short again");
+        for (int i = 0; i < 4; ++i) seat.tick(401000 + i * 5000);
+        check(seat.arena.retired() == 0 && !seat.drain->armed(), "the warn's share is forgotten after 5 minutes: full size");
+        for (void* p : seat.idle_kv) gf::free_device(p);
+        seat.idle_kv.clear();
     }
 
     // ---- the monitor's CLEAR carries the hysteresis room (PressureRequest::room) ---------------------------

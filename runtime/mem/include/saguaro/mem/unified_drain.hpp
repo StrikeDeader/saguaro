@@ -133,6 +133,30 @@ inline constexpr double kUnifiedGiveSkipPct = 30.0;
 // tool-call gap is seconds; the P3 run's dropped conversations sat for minutes).
 inline constexpr uint64_t kUnifiedRegrowRetryMs = 5000;
 inline constexpr double kUnifiedKvIdleS = 30.0;
+// The regrow comes back in steps.  Measured on the M2 Max 32 GB (12-23, every other program closed, macOS normal, 70% of
+// the RAM available): 3.00 GB regrown and refilled at once brought macOS's warn 2 s later, 3.1 GB of swap-outs and 109 s
+// of warn with nothing running; the arena had given the 3 GB, and 1 GB more, back 30 s after it took them.
+// Why: macOS holds the arena's pages for the GPU only while it works.  1 to 2 s after the last answer they are ordinary
+// idle memory and count as available (16% -> 75%), and new pages then push OUR idle ones out (1.50 GB grown, 9.0 GB
+// out; 5 of 5 idle regrows that night).  So no step is taken while no answer runs, whatever the share says.
+// The first seconds of an answer do not count either: the GPU takes the whole arena back into use, the share falls from
+// 75% to 20% within a second or two and macOS may warn, with a step or without one (1.3.13 warned there once in two runs, and it took no step).
+//   settled         steps, and the share a warn is remembered by, only once answers have run for kUnifiedSettleMs;
+//   a step          at most this much per look (the looks are retry_ms apart; only its slots refill);
+//   the first sign  the available share fell this many points more than the step itself takes: no further step for a wait;
+//   the warn's share  no step that would take the share within kUnifiedWarnMarginPct of where macOS last asked during an
+//                   answer (forgotten after kUnifiedWarnForgetMs);
+//   our own warn    macOS asks within kUnifiedOwnWarnMs of a step: the next step waits, twice as long each time.
+// The waits end: with answers running, an arena short of its size is always tried again.
+inline constexpr uint64_t kUnifiedRegrowStepBytes = 500000000ull;
+inline constexpr double kUnifiedRegrowSignPct = 8.0;
+inline constexpr uint64_t kUnifiedSettleMs = 5000;
+inline constexpr uint64_t kUnifiedLapseMs = 2000;   // a pause this long between answers: the GPU's hold has lapsed
+inline constexpr double kUnifiedWarnMarginPct = 2.0;
+inline constexpr uint64_t kUnifiedWarnForgetMs = 300000;
+inline constexpr uint64_t kUnifiedOwnWarnMs = 10000;
+inline constexpr uint64_t kUnifiedRegrowWaitMs = 20000;
+inline constexpr uint64_t kUnifiedRegrowWaitMaxMs = 160000;
 
 // One regrow look (pure): the arena has `arena_given` bytes given back, the footprint cap leaves
 // `cap_room` (the room a regrow may take now: cap - footprint - the n-gram reserve, pressure_regrow_fits'
@@ -162,6 +186,15 @@ public:
     struct Config {
         double skip_pct = kUnifiedGiveSkipPct;      // gate 1's bar (the % of the RAM available)
         uint64_t retry_ms = kUnifiedRegrowRetryMs;  // the armed regrow's retry pace
+        uint64_t step_bytes = kUnifiedRegrowStepBytes;   // one look's regrow at most
+        double sign_pct = kUnifiedRegrowSignPct;         // the share's fall over a step that stops the next one
+        uint64_t settle_ms = kUnifiedSettleMs;           // answers must have run this long before a step
+        uint64_t lapse_ms = kUnifiedLapseMs;             // a longer pause starts that over
+        double warn_margin_pct = kUnifiedWarnMarginPct;  // how far above the last warn's share a step must stay
+        uint64_t warn_forget_ms = kUnifiedWarnForgetMs;  // how long that share is remembered
+        uint64_t own_warn_ms = kUnifiedOwnWarnMs;        // a give asked this soon after a step answers the step
+        uint64_t wait_ms = kUnifiedRegrowWaitMs;         // the wait after a sign or the first warn of our own
+        uint64_t wait_max_ms = kUnifiedRegrowWaitMaxMs;  // the longest wait (doubled per warn up to it)
     };
 
     // give(want): the ask through the Broker (external_pressure on Where::unified), bytes given;
@@ -183,6 +216,10 @@ public:
         std::function<int()> level;
         std::function<bool()> idle_kv;
         std::function<uint64_t()> kv_yield;
+        std::function<double()> now_ms;   // tick()'s clock, for the asks between two ticks (null: the last tick's time)
+        std::function<bool()> running;    // an answer runs: the GPU worked since the last tick (null: not known, the regrow
+                                          // goes by the CLEAR's allowance; set: by the steps' own guards)
+        uint64_t phys = 0;                // the RAM's bytes: a step's own share of it (0: the sign is not judged)
     };
 
     UnifiedGiveDrain(Ops ops) : ops_(std::move(ops)) {}
@@ -248,10 +285,15 @@ public:
                 armed_ = false;
                 return 0;
             }
-            (void) attempt(0.0);
+            (void) attempt(now());
             return 0;
         }
         ++asks_;
+        own_warn();
+        if (settled(now()) && ops_.pct) {
+            warn_pct_ = ops_.pct();
+            warn_at_ms_ = now();
+        }
         if (armed_) {   // a new give disarms the regrow: the pressure is back
             armed_ = false;
             log("mem.unified_regrow_off{given_left=" + std::to_string(ops_.arena_given ? ops_.arena_given() : 0) +
@@ -287,6 +329,13 @@ public:
     // The armed regrow's retry, at the quiet point (the serve loop's tick, about once a second; `now_ms` is
     // the caller's monotonic clock). Returns the bytes the arena grew.
     uint64_t tick(double now_ms) {
+        tick_ms_ = now_ms;
+        if (ops_.running && ops_.running()) {
+            if (run_since_ms_ < 0.0) run_since_ms_ = now_ms;
+            ran_at_ms_ = now_ms;
+        } else if (now_ms - ran_at_ms_ > static_cast<double>(cfg_.lapse_ms)) {
+            run_since_ms_ = -1.0;
+        }
         if (!armed_ || !armed_ops()) return 0;
         if (retry_at_ms_ >= 0.0 && now_ms < retry_at_ms_) return 0;
         return attempt(now_ms);
@@ -305,15 +354,43 @@ public:
     uint64_t coalesced() const { return coalesced_; }
     uint64_t regrown() const { return regrown_; }
     uint64_t kv_yields() const { return kv_yields_; }
+    uint64_t own_warns() const { return own_warns_; }
+    double wait_ms() const { return wait_ms_; }
 
 private:
     static bool mine(const PressureRequest& r) { return !r.host && r.where == Where::unified; }
 
     bool armed_ops() const { return ops_.arena_given && ops_.cap_room && ops_.regrow; }
 
+    // An answer runs, and answers have run long enough for the share to be honest.
+    bool settled(double t) const {
+        return ops_.running && ops_.running() && run_since_ms_ >= 0.0 && t - run_since_ms_ >= static_cast<double>(cfg_.settle_ms);
+    }
+
+    double now() const { return ops_.now_ms ? ops_.now_ms() : tick_ms_; }
+
+    // macOS asks for memory: soon after a regrow step it is the step it answers - the next one waits, twice as long each
+    // time.  Long after one, the pressure is somebody else's and the waits start over.
+    void own_warn() {
+        if (grew_at_ms_ < 0.0) return;
+        if (now() - grew_at_ms_ > static_cast<double>(cfg_.own_warn_ms)) {
+            wait_ms_ = 0.0;
+        } else {
+            ++own_warns_;
+            wait_ms_ = wait_ms_ <= 0.0 ? static_cast<double>(cfg_.wait_ms) : wait_ms_ * 2.0;
+            if (wait_ms_ > static_cast<double>(cfg_.wait_max_ms)) wait_ms_ = static_cast<double>(cfg_.wait_max_ms);
+            hold_until_ms_ = now() + wait_ms_;
+            log("mem.unified_regrow_own_warn{wait_s=" + fmt(wait_ms_ / 1000.0) +
+                ",note=macOS asked right after the arena's own regrow step; the next step waits}");
+        }
+        grew_at_ms_ = -1.0;
+    }
+
     // One regrow look: the idle K/V first when the cap leaves the arena too little, then the arena's offer.
     uint64_t attempt(double now_ms) {
         retry_at_ms_ = now_ms + static_cast<double>(cfg_.retry_ms);
+        if (hold_until_ms_ >= 0.0 && now_ms < hold_until_ms_) return 0;   // (a wait after a sign or a warn of our own)
+        hold_until_ms_ = -1.0;
         const uint64_t given0 = ops_.arena_given();
         const int level = ops_.level ? ops_.level() : 0;
         const bool idle = ops_.idle_kv && ops_.idle_kv();
@@ -321,14 +398,46 @@ private:
         // share at which a give is skipped as needless) lets the regrow go on - the cap and the arena's own
         // pressure_regrow_fits still bound it.  Below the bar it waits, armed (no new CLEAR comes without a give).
         const bool roomy = ops_.pct && ops_.pct() >= cfg_.skip_pct;
-        const uint64_t allow = roomy ? UINT64_MAX : allow_;
+        // (with `running` the allowance is not used: the monitor takes it from the share after a 10 s calm, often an idle
+        // engine's, which counts the arena itself as available)
+        const bool stepped = static_cast<bool>(ops_.running);
+        const uint64_t allow = roomy || stepped ? UINT64_MAX : allow_;
         UnifiedRegrowStep st = unified_regrow_step(given0, ops_.cap_room(), allow, level, idle);
         if (given0 == 0) {
             armed_ = false;
             log("mem.unified_regrow_done{regrown=" + std::to_string(regrown_) + ",note=the arena is back at its size}");
             return 0;
         }
+        if (stepped && !settled(now_ms)) {   // idle, or an answer just began: no step, no K/V asked; the next tick looks again
+            step_pct_ = -1.0;
+            retry_at_ms_ = -1.0;
+            return 0;
+        }
         if (level > 0) return 0;   // (the give side's turn; the look comes again at the next retry)
+        const double pct = ops_.pct ? ops_.pct() : -1.0;
+        if (step_pct_ >= 0.0 && pct >= 0.0 && ops_.phys > 0) {   // what the last step did to macOS's share, less its own bytes
+            const double fell = step_pct_ - pct - 100.0 * static_cast<double>(step_grew_) / static_cast<double>(ops_.phys);
+            step_pct_ = -1.0;
+            if (fell > cfg_.sign_pct) {
+                hold_until_ms_ = now_ms + static_cast<double>(cfg_.wait_ms);
+                log("mem.unified_regrow_sign{available_pct=" + fmt(pct) + ",fell=" + fmt(fell) + ",given_left=" +
+                    std::to_string(given0) + ",note=the share fell by more than the last step took; the next step waits}");
+                return 0;
+            }
+        }
+        if (stepped && warn_pct_ >= 0.0 && now_ms - warn_at_ms_ > static_cast<double>(cfg_.warn_forget_ms)) warn_pct_ = -1.0;
+        if (stepped && warn_pct_ >= 0.0 && pct >= 0.0 && ops_.phys > 0) {
+            const uint64_t next = given0 < cfg_.step_bytes ? given0 : cfg_.step_bytes;
+            const double after = pct - 100.0 * static_cast<double>(next) / static_cast<double>(ops_.phys);
+            if (after < warn_pct_ + cfg_.warn_margin_pct) {
+                if (!short_said_)
+                    log("mem.unified_regrow_short{available_pct=" + fmt(pct) + ",warn_pct=" + fmt(warn_pct_) + ",given_left=" +
+                        std::to_string(given0) + ",note=a step would take the share to where macOS last asked; the arena stays}");
+                short_said_ = true;
+                return 0;
+            }
+        }
+        short_said_ = false;
         if (st.kv_yield && ops_.kv_yield) {
             const uint64_t freed = ops_.kv_yield();
             ++kv_yields_;
@@ -338,10 +447,16 @@ private:
             st = unified_regrow_step(given0, ops_.cap_room(), allow, level, false);
         }
         if (st.grow_limit == 0) return 0;
+        if (cfg_.step_bytes > 0 && st.grow_limit > cfg_.step_bytes) st.grow_limit = cfg_.step_bytes;
         ops_.regrow(static_cast<size_t>(st.grow_limit));
         const uint64_t given1 = ops_.arena_given();
         const uint64_t grew = given0 > given1 ? given0 - given1 : 0;
         regrown_ += grew;
+        if (grew > 0) {
+            grew_at_ms_ = now_ms;
+            step_pct_ = pct;
+            step_grew_ = grew;
+        }
         allow_ = allow_ == UINT64_MAX ? allow_ : (allow_ > grew ? allow_ - grew : 0);
         if (grew > 0)
             log("mem.unified_regrow{grew=" + std::to_string(grew) + ",given_left=" + std::to_string(given1) +
@@ -351,7 +466,7 @@ private:
             spent_said_ = false;
             log("mem.unified_regrow_done{regrown=" + std::to_string(regrown_) + ",given_left=0,note=the arena is back at "
                 "its size}");
-        } else if (allow_ == 0 && !roomy && !spent_said_) {
+        } else if (allow_ == 0 && !roomy && !stepped && !spent_said_) {
             spent_said_ = true;
             log("mem.unified_regrow_wait{regrown=" + std::to_string(regrown_) + ",given_left=" + std::to_string(given1) +
                 ",note=the CLEAR's room is spent: the regrow waits, armed, for macOS's available share to reach " +
@@ -383,6 +498,18 @@ private:
     uint64_t allow_ = 0;        // the CLEAR's room left (UINT64_MAX: the cap alone)
     bool spent_said_ = false;   // the wait line said once per armed regrow
     double retry_at_ms_ = -1.0;
+    double tick_ms_ = 0.0;         // the last tick's time (now() without Ops::now_ms)
+    double grew_at_ms_ = -1.0;     // the last regrow step (< 0: none a warn could still answer)
+    double wait_ms_ = 0.0;         // the current wait after a warn of our own, doubled per warn
+    double hold_until_ms_ = -1.0;  // no regrow step before this
+    double step_pct_ = -1.0;       // the available share just before the last step
+    uint64_t step_grew_ = 0;       // that step's bytes
+    uint64_t own_warns_ = 0;
+    double warn_pct_ = -1.0;       // the share when macOS last asked while an answer ran (< 0: none remembered)
+    double warn_at_ms_ = 0.0;
+    double run_since_ms_ = -1.0;   // since when answers run without a pause of lapse_ms (< 0: none runs)
+    double ran_at_ms_ = 0.0;       // the last tick with an answer running
+    bool short_said_ = false;      // the short line said once per stand
     uint64_t given_ = 0;
     uint64_t asks_ = 0;
     uint64_t skipped_high_ = 0;
