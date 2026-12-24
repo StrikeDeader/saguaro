@@ -33,6 +33,7 @@ BLOCK_FUNCTIONS = {
     ("tools/turbo_registry.py", "migrate_turbo_config"): "server",
     ("saguaro.py", "keep_no_peer"): "other",                       # (carries it over to the next config)
     ("saguaro.py", "inherit_server_settings"): "other",            # (carries refused keys over, so they still refuse)
+    ("saguaro.py", "bench_compare"): "other",                      # (warns when the other build cannot read the block)
     ("saguaro.py", "keep_p40_expert"): "other",                    # (writes p40_expert for a P40; the engine reads it)
     ("tools/settings_schema.py", "qfn_settings_args"): "other",    # (validates; the engine reads)
     ("tools/settings_schema.py", "validate_config"): "other",
