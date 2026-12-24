@@ -187,6 +187,8 @@ def measure(a, srv: Server, max_tokens: int) -> dict:
     reply = cardrun.ask(srv.port, greedy_body(max_tokens), timeout=a.ask_timeout)
     wall = max(time.monotonic() - t0, 1e-6)
     text, finish, _cached = cardrun.answer_of(reply)
+    if not text:   # (a model still thinking at the limit: the thinking is the answer to keep)
+        text = str(((reply.get("choices") or [{}])[0].get("message") or {}).get("reasoning_content") or "")
     used = int((reply.get("usage") or {}).get("completion_tokens") or 0)
     return {"text": text, "finish": finish, "completion_tokens": used, "wall_s": round(wall, 3),
             "tok_s": round(used / wall, 2) if used else None}
@@ -257,8 +259,12 @@ def run_device_parity(a) -> dict:
     runs.append(ctest(["-R", "^(glm_model_test|nemochonk_model_test)$"]))
     for label in ("nemochonk-device", "glimmer", "gpu"):
         runs.append(ctest(["-L", label]))
-    ok = all(r.get("rc") == 0 for r in runs)
-    return {"status": "pass" if ok else "fail", "runs": runs}
+    ran = [not any("No tests were found" in ln for ln in r.get("tail", [])) and any("tests passed" in ln for ln in r.get("tail", []))
+           for r in runs]   # (ctest exits 0 when a label names no test: that is not a pass)
+    for r, one in zip(runs, ran):
+        r["ran"] = one
+    ok = all(r.get("rc") == 0 for r in runs) and any(ran)
+    return {"status": "pass" if ok else "fail", "runs": runs, "empty": [r["cmd"][-1] for r, one in zip(runs, ran) if not one]}
 
 
 # ------------------------------------------------------------------------------------------- step 2
@@ -277,14 +283,15 @@ def run_files_load(a) -> dict:
                 continue
             entry = {"model": model, "file": str(f), "status": "fail"}
             srv = Server(a, cfg, f"files/{model}/{p.stem}",
-                         overrides={"args": {a.model_flag: str(p.resolve())}})
+                         overrides={"keys": {"pack": str(p.resolve())}} if cfg.get("engine") == "model-host"
+                         else {"args": {a.model_flag: str(p.resolve())}})   # (a model-host config names its file in "pack")
             try:
                 srv.start()
                 m = measure(a, srv, a.answer_tokens)
                 answers = Path(a.out) / "answers"
                 answers.mkdir(parents=True, exist_ok=True)
                 (answers / f"{model}-{p.stem}.txt").write_text(m["text"], encoding="utf-8")
-                entry.update({"status": "pass", "completion_tokens": m["completion_tokens"],
+                entry.update({"status": "pass", "completion_tokens": m["completion_tokens"], "tok_s": m["tok_s"],
                               "answer_file": str(answers / f"{model}-{p.stem}.txt")})
             except Exception as e:
                 entry["error"] = str(e)
