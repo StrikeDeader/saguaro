@@ -23703,11 +23703,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                     paused.pop_back();
                     continue;
                 }
-                std::lock_guard<std::mutex> lk(in_mu);
-                strata::serve::adm_lines(admission_parse_state);
-                if (in_lines.empty() || in_lines.front().empty() || in_lines.front()[0] != '\x01') break;
-                const std::string l = in_lines.front().substr(1);
-                in_lines.pop_front();
+                std::string l;
+                {   // (not held for take: its wait for a turn save, adm_saved, looks at the lines too)
+                    std::lock_guard<std::mutex> lk(in_mu);
+                    strata::serve::adm_lines(admission_parse_state);
+                    if (in_lines.empty() || in_lines.front().empty() || in_lines.front()[0] != '\x01') break;
+                    l = in_lines.front().substr(1);
+                    in_lines.pop_front();
+                }
                 queued = strata::sched::adm_multi() && adm_serial == nullptr && cvec_off_b < 0 && batch_on() && l.rfind("BGENI ", 0) != 0;   // (a picture reads one at a time)
                 if (queued) next_queued = l;
                 else cur = take(l);
