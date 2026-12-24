@@ -1517,7 +1517,7 @@ class OneCommandPerSide(unittest.TestCase):
             root, other = Path(d) / "here", Path(d) / "there"
             root.mkdir(), other.mkdir()
             (other / "build-hip" / "qfn").mkdir(parents=True)
-            (other / "build-hip" / "qfn" / "saguaro-qfn").write_text("")
+            (other / "build-hip" / "qfn" / "saguaro-qfn").write_text("--settings-file")
             recorded, runs, run_session = _run_real_bench_compare(root, other, rounds=2)
             this_exe = str(root / "build-hip" / "qfn" / "saguaro-qfn")
             other_exe = str(other / "build-hip" / "qfn" / "saguaro-qfn")
@@ -1532,6 +1532,17 @@ class OneCommandPerSide(unittest.TestCase):
                 shaped.add(tuple(rest))
             self.assertEqual(len(shaped), 1)
             self.assertEqual(run_session.call_count, 4)                            # (one session per side per round)
+
+    def test_an_older_build_is_not_given_the_settings_option(self):
+        # (rc2 against v1.3.13, the Mac 12-23: "unknown argument: --settings-file", the comparison ended)
+        with tempfile.TemporaryDirectory() as d:
+            root, other = Path(d) / "here", Path(d) / "there"
+            root.mkdir(), other.mkdir()
+            (other / "build-hip" / "qfn").mkdir(parents=True)
+            (other / "build-hip" / "qfn" / "saguaro-qfn").write_text("--session-dir")
+            recorded, _runs, _rs = _run_real_bench_compare(root, other, rounds=1)
+            has = {Path(cmd[0]).is_relative_to(root): "--settings-file" in cmd for _c, cmd, _e, _f, _s in recorded}
+            self.assertEqual(has, {True: True, False: False})
 
     def test_fingerprint_reads_the_info_numbers(self):
         fp = MB.engine_start_fingerprint(["INFO engine=0 batch_slots=2 slot_cache=1",

@@ -28,6 +28,7 @@ engine, so no card is touched).
 """
 from pathlib import Path
 import json
+import os
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -569,6 +570,7 @@ class BenchPlansTheRoundsForAnAofB(unittest.TestCase):
         with _no_subprocess(), \
                 patch.object(maya, "ROOT", root), \
                 patch.object(maya, "select_build_backend"), \
+                patch.dict(os.environ, {"SAGUARO_HOLD_DIR": str(root / "no-hold")}), \
                 patch("urllib.request.urlopen", side_effect=OSError("no server on the harness's port")), \
                 patch.dict(sys.modules, {"strata_tokenizer": _fake_tokenizer_module()}), \
                 patch.object(maya.S, "gpus", return_value=[{"index": 0, "name": "Fake Card", "driver": "999.0"}]), \

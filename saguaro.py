@@ -8860,6 +8860,14 @@ def bench_build_dir(cfg: dict) -> Path | None:
     return exe.parent.parent if (exe.parent.parent / "CMakeCache.txt").exists() else None
 
 
+def engine_knows(exe, option: str) -> bool:
+    """Whether an engine binary has `option` in it: an older build ends at once on one it does not know."""
+    try:
+        return option.encode() in Path(exe).read_bytes()
+    except OSError:
+        return True
+
+
 def bench_start_command(cfg: dict, tok=None, config_path=None) -> tuple:
     """--bench's engine command and environment: QFN's batch driver started the way its server starts it
     (serve/server.py's start_qfn -> serve/qfn_engine.py: its engine_args - the config's args, the layer split,
@@ -9332,6 +9340,10 @@ def bench_compare(cfg, cfg_path, spec, rounds, start, chats, prompts, warm, base
     # difference).  The engine INFO check below is the net if a pair still loads shaped differently.
     family = config_family(cfg)
     conv = work / "conversations"
+    # (1.3.x engines end on --settings-file: that side starts without it, as its own server started it)
+    other_settings = cfg_path if family != "qfn" or engine_knows(ocfg["exe"], "--settings-file") else None
+    if other_settings is None and cfg.get("settings"):
+        warn(f"--compare {spec}: that build does not read the config's settings block; its side runs without it")
 
     def side_start(side: str, tag: str) -> tuple:
         """One side's start of one session, its command from this build's one builder and its kept conversations
@@ -9343,7 +9355,7 @@ def bench_compare(cfg, cfg_path, spec, rounds, start, chats, prompts, warm, base
         # (the settings block both sides read is the user's config's - ocfg only remaps the exe and cwd, so
         #  cfg_path serves both and the two sides' commands stay equal but for the mapped exe and the session's
         #  own folder, the 11-30 mortar fault's guard)
-        cmd, env = bench_start_command(c, tok, cfg_path)
+        cmd, env = bench_start_command(c, tok, other_settings if side == "other" else cfg_path)
         return start(c, cmd, env, "" if side == "this" else "-other")
     learned = MB.LearnedState(ROOT, cfg, work / "learned-snapshot")
     runs = {"this": [], "other": []}
