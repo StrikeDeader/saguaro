@@ -136,6 +136,8 @@ on every host, not release candidates.
   `--nvcc`, `--host-compiler` and `--isa-floor` count there. Before, it compiled for the old card.
 - Web page: one damaged chat in the browser's storage no longer stops the page from starting (#38). It is skipped with a
   note, the other chats load, and the model's name and the tools no longer wait on the chat store.
+- NemoChonk: unsloth's UD-Q2_K_XL and UD-Q3_K_XL answer. They loaded and then failed on every request ("dense weight
+  type 14"), because their shared experts are stored as Q6_K.
 - MCP tools: a call that leaves the server's name off (`replace_in_file` for `workstation__replace_in_file`, as Qwen4
   sometimes writes it) runs the one tool it can mean (#39). When it fits none or several, the model gets an error with the
   right names and can try again. Before, nothing ran and the answer just stopped.

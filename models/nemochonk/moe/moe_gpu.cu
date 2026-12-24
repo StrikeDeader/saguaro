@@ -1425,6 +1425,18 @@ void launch_dense(uint32_t wt, int epi, const DenseArgs& a, size_t T, cudaStream
         if (epi == 0) dense_kernel<kTypeIQ4_XS, 0><<<grid, thr, sh, s>>>(a);
         else if (epi == 1) dense_kernel<kTypeIQ4_XS, 1><<<grid, thr, sh, s>>>(a);
         else dense_kernel<kTypeIQ4_XS, 2><<<grid, thr, sh, s>>>(a);
+    } else if (wt == kTypeQ4_K) {
+        if (epi == 0) dense_kernel<kTypeQ4_K, 0><<<grid, thr, sh, s>>>(a);
+        else if (epi == 1) dense_kernel<kTypeQ4_K, 1><<<grid, thr, sh, s>>>(a);
+        else dense_kernel<kTypeQ4_K, 2><<<grid, thr, sh, s>>>(a);
+    } else if (wt == kTypeQ5_K) {
+        if (epi == 0) dense_kernel<kTypeQ5_K, 0><<<grid, thr, sh, s>>>(a);
+        else if (epi == 1) dense_kernel<kTypeQ5_K, 1><<<grid, thr, sh, s>>>(a);
+        else dense_kernel<kTypeQ5_K, 2><<<grid, thr, sh, s>>>(a);
+    } else if (wt == kTypeQ6_K) {
+        if (epi == 0) dense_kernel<kTypeQ6_K, 0><<<grid, thr, sh, s>>>(a);
+        else if (epi == 1) dense_kernel<kTypeQ6_K, 1><<<grid, thr, sh, s>>>(a);
+        else dense_kernel<kTypeQ6_K, 2><<<grid, thr, sh, s>>>(a);
     } else {
         throw std::runtime_error("nemochonk moe: dense weight type " + std::to_string(wt));
     }
