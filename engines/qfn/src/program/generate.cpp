@@ -24043,6 +24043,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             dop.give = [ub = ubroker.get()](size_t want) {
                 return ub->external_pressure(saguaro::mem::Where::unified, 0, want);
             };
+            dop.held = [](size_t) { return strata::core::give_idle_host_ram().total(); };
             dop.regrow = [ub = ubroker.get(), &uregrow_limit](size_t limit) {
                 uregrow_limit = (uint64_t) limit;   // (the Broker's room for this offer: the cap's, within the limit)
                 ub->regrow();
@@ -24125,7 +24126,6 @@ vs.d_skip_usage = gs.d_skip_usage;
             // the queue as one decision (the P3 exit's backlog: the asks a long prompt read queued ran all at once,
             // 7 gives in 30 ms) - run_batch: the asks before the last CLEAR stale (REVIEW N3), the gives after it
             // ONE give; then the armed regrow's retry (the CLEAR's regrow is no longer one attempt)
-            if (!reqs.empty() && reqs.back().want > 0) (void) strata::core::give_idle_host_ram();   // before the arena
             if (!reqs.empty()) (void) udrain->run_batch(reqs);
             (void) udrain->tick(std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count());
         };

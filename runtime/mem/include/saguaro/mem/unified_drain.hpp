@@ -220,6 +220,7 @@ public:
         std::function<bool()> running;    // an answer runs: the GPU worked since the last tick (null: not known, the regrow
                                           // goes by the CLEAR's allowance; set: by the steps' own guards)
         uint64_t phys = 0;                // the RAM's bytes: a step's own share of it (0: the sign is not judged)
+        std::function<size_t(size_t)> held;   // RAM held only to save work later, asked before the arena (null: none)
     };
 
     UnifiedGiveDrain(Ops ops) : ops_(std::move(ops)) {}
@@ -299,11 +300,18 @@ public:
             log("mem.unified_regrow_off{given_left=" + std::to_string(ops_.arena_given ? ops_.arena_given() : 0) +
                 ",note=macOS asked again before the arena was back; the next CLEAR arms the regrow}");
         }
+        const double p = ops_.pct ? ops_.pct() : -1.0;
+        // what is held only to save work later goes first (also when the arena is at its least); the arena gives the rest
+        const size_t held = ops_.held && (p < cfg_.skip_pct || r.insist) ? ops_.held(r.want) : 0;
+        if (held > 0) {
+            held_ += held;
+            log("mem.unified_held{want=" + std::to_string(r.want) + ",freed=" + std::to_string(held) + "}");
+            if (held >= r.want) return 0;
+        }
         if (suppressed_) {   // gate 2: the last give freed nothing - the arena is at its least
             ++skipped_dry_;
             return 0;
         }
-        const double p = ops_.pct ? ops_.pct() : -1.0;
         if (p >= cfg_.skip_pct && !r.insist) {   // gate 1: the level lags; available is high - the arena keeps its fill
             ++skipped_high_;
             if (!high_said_) {
@@ -314,7 +322,7 @@ public:
             return 0;
         }
         high_said_ = false;
-        const size_t freed = ops_.give ? ops_.give(r.want) : 0;
+        const size_t freed = ops_.give ? ops_.give(r.want - held) : 0;
         if (freed == 0) {   // gate 2: nothing came back - the arena has nothing left to give
             suppressed_ = true;
             log("mem.unified_dry{want=" + std::to_string(r.want) +
@@ -346,6 +354,7 @@ public:
     bool armed() const { return armed_; }
     uint64_t allowance() const { return armed_ ? allow_ : 0; }
     uint64_t given() const { return given_; }
+    uint64_t held_given() const { return held_; }
     uint64_t asks() const { return asks_; }
     uint64_t skipped_high() const { return skipped_high_; }
     uint64_t skipped_dry() const { return skipped_dry_; }
@@ -511,6 +520,7 @@ private:
     double ran_at_ms_ = 0.0;       // the last tick with an answer running
     bool short_said_ = false;      // the short line said once per stand
     uint64_t given_ = 0;
+    uint64_t held_ = 0;   // bytes Ops::held freed
     uint64_t asks_ = 0;
     uint64_t skipped_high_ = 0;
     uint64_t skipped_dry_ = 0;

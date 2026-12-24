@@ -1041,6 +1041,30 @@ int main() {
               "the give log carries it too: the rank-3 line before the rank-7 line (MEM-7)");
     }
 
+    // RAM held only to save work later goes before the arena, which gives the rest only
+    {
+        size_t held_now = 3 * M, asked = 0, arena_asked = 0, arena_has = 100 * M;
+        double pct = 12.0;
+        UnifiedGiveDrain::Ops dop;
+        dop.held = [&](size_t want) { asked = want; const size_t n = held_now; held_now = 0; return n; };
+        dop.give = [&](size_t want) { arena_asked = want; const size_t n = std::min(want, arena_has); arena_has -= n; return n; };
+        dop.pct = [&] { return pct; };
+        UnifiedGiveDrain d(std::move(dop));
+        PressureRequest r{};
+        r.where = Where::unified;
+        r.want = 5 * M;
+        check(d.run(r) == 2 * M && asked == 5 * M && arena_asked == 2 * M, "the held RAM first, the arena gives only the rest");
+        check(d.held_given() == 3 * M && d.given() == 2 * M, "each counted as its own");
+        held_now = 8 * M; arena_asked = 0;
+        check(d.run(r) == 0 && arena_asked == 0 && !d.suppressed(), "the held RAM covers the ask: the arena keeps its fill, and is not called dry");
+        arena_has = 0;
+        check(d.run(r) == 0 && d.suppressed(), "nothing held and an empty arena: dry");
+        held_now = 1 * M;
+        check(d.run(r) == 0 && d.held_given() == 12 * M, "a dry arena does not keep later held RAM back");
+        pct = 60.0; held_now = 1 * M; asked = 0;
+        check(d.run(r) == 0 && asked == 0 && held_now == 1 * M, "macOS has plenty: nothing is dropped");
+    }
+
     std::printf("unified_drain_test: %d checks OK\n", checks);
     return 0;
 }

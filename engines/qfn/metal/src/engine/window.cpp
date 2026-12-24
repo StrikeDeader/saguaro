@@ -29,6 +29,7 @@
 #include "saguaro_qfn/core/compiled_geo.hpp"
 #include "saguaro_qfn/core/layer.hpp"
 #include "saguaro_qfn/core/conversation_cache.hpp"
+#include "saguaro_qfn/core/idle_host_ram.hpp"   // (kv_pregrow: the RAM given back before the arena's)
 #include "saguaro_qfn/core/mem_route.hpp"   // MU-1: the process Ledger the mtl_rt route records into
 #include "saguaro/mem/reconcile.hpp"   // MU-1 (the P3 exit): the footprint reconcile the engine reports
 #include "saguaro_qfn/core/session.hpp"
@@ -3803,11 +3804,19 @@ void Window::kv_pregrow(int64_t cells, int cls) {
         const saguaro::mem::ArenaMem am = kv_mem();
         const double idle = now_ms() - gpu_at_ms_, ask = saguaro::mem::kv_read_give(am, avail, grow, idle);
         int n = 0;
-        const uint64_t freed = ask > 0.0 ? st_->give_way((uint64_t) ask, &n, true) : 0;
-        std::fprintf(stderr, "strata metal stream: room for a %lld-token read (%.2f GB of K/V, macOS has %.2f GB; by %s): the expert "
+        // the copies kept only to save a later park go first, then the park pool's idle blocks; the arena gives the rest
+        size_t held = 0;
+        if (ask >= 1.0) {
+            const size_t want = (size_t) ask;
+            held = strata::core::drop_landed_captures(want);
+            const size_t pooled = strata::core::parked_block_pool_held();
+            if (held < want && pooled > 0) held += strata::core::parked_block_pool_trim(pooled - std::min(pooled, want - held));
+        }
+        const uint64_t freed = ask > (double) held ? st_->give_way((uint64_t) (ask - (double) held), &n, true) : 0;
+        std::fprintf(stderr, "strata metal stream: room for a %lld-token read (%.2f GB of K/V, macOS has %.2f GB; by %s): kept copies gave %.2f GB, the expert "
                              "arena gave %d slots (%.2f GB of RAM); the arena is %.2f GB now\n",
                      (long long) cells, grow / 1e9, avail / 1e9,
-                     saguaro::mem::kv_read_after_pause(am, idle) ? "the pause before it" : "what macOS has", n, freed / 1e9, st_->arena_used_bytes() / 1e9);
+                     saguaro::mem::kv_read_after_pause(am, idle) ? "the pause before it" : "what macOS has", held / 1e9, n, freed / 1e9, st_->arena_used_bytes() / 1e9);
     }
     kv_resize(to);
     g_step_ns[cls == 1 ? 1 : 0].fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
