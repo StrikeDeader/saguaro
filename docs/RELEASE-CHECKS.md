@@ -86,19 +86,27 @@ Each host, in order:
    cannot run must be refused at load with numbers - the check is not wired into this step yet, and
    `force_config` is withdrawn, Ken 12-17 p3-force UPDATE 1 D-041 - the plan p0-gm-per-engine item 1 names
    the skip),
- 9. for the engines that changed, a short load run (`--load`: `tools/parity_load.py --steady-s 120`, SKIP where the
+ 9. the engine's unexplained RAM (`tools/ram_growth.py run`; 1.4.0-rc2 passed every gate, then its RAM grew ~20 MB
+   an answer overnight): `--ram-answers` short answers (default 300) on the install's own server at its own slot
+   count, prompts of mixed length and long conversations reused, then the engine's `host RAM ledger` lines of that
+   run judged. It fails when "other" (what no named holder explains, swap included) passes 4 GiB above its value
+   after warm-up, or grows over 2 MB an answer over the last half of the run, or when the lines are missing. The Mac
+   and Windows engines print no such line: NOT-RUN, recorded as that. `--release` refuses an rc whose hosts have no
+   verdict for this step. By hand over any log: `tools/ram_growth.py judge <engine.log>`,
+10. for the engines that changed, a short load run (`--load`: `tools/parity_load.py --steady-s 120`, SKIP where the
    tree has no such tool),
-10. the soak - for rc tags by default (`--soak` forces it on any ref, `--no-soak` skips it; `--soak-min N`,
+11. the soak - for rc tags by default (`--soak` forces it on any ref, `--no-soak` skips it; `--soak-min N`,
    15-30, default 20): the install's own server, then `tools/qwen4/ckpt_reuse_bench.py` in a loop for N
    minutes - the host's slot count + 2 conversations at once (overloaded on purpose), 12K-token system
    prompts, 1.5K tool results, 5-40 s gaps, 8 turns, 1024-token answers - plus the long answer (the
    `long_answer_check` step's prompt, thinking on, max_tokens 6000). PASS = no request error, no engine
    exit/restart, no "no progress for" / FATAL / illegal / out of memory / signal line in the engine log,
    every conversation finished; the report carries TTFT p50/p90 first-turn vs resume and the total answers.
+   The engine's RAM is judged over the soak too, by step 9's two rules.
 
 **Production comes off the cards before the model steps** (the plan gate-prod-stop: 1.3.4's mangonel rc1 and
 mortar rc2 failed served-smoke because production was loaded beside the beta engine). Around the model steps
-(served-smoke, monitor, page, restart-saves, long-answer, long-ctx, load, soak), per host: the cards are claimed (a
+(served-smoke, monitor, page, restart-saves, long-answer, long-ctx, ram-growth, load, soak), per host: the cards are claimed (a
 `CLAIM release-gate: <ref> <date>` line in the
 host's `/tmp/gpu-status`, removed after), production is stopped - mangonel: its model unloaded through llama-swap, which
 itself stays up (with `/tmp/mangonel.hold` holding its agents), mortar: the `saguaro` service, stopped only if it was active,

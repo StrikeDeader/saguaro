@@ -124,6 +124,11 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
 The 1.4 prereleases: the 1.4 rework, with no intended change in how a model answers. Test releases for the gates
 on every host, not release candidates.
 
+**1.4.0 - since rc2**
+- The release check now measures the engine's RAM over hundreds of answers, and fails when RAM that no part of the
+  engine accounts for keeps growing. rc2 grew by about 20 MB an answer, and no check saw it. The engine's
+  `host RAM ledger` log line counts swapped-out memory too (`VmSwap`).
+
 **1.4.0-rc2 - fixed since rc1**
 - **A saved chat could be written over by a new one** (since 1.3.11). When a new chat opened with the same text as the
   chat its slot held (the same first message or system prompt), the engine took it for that chat gone back to its start:

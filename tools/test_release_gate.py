@@ -27,6 +27,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
@@ -37,11 +38,11 @@ BETA = "/opt/llm/saguaro-beta"
 GGUF = "/opt/llm/models/qwen4/shard1.gguf"
 WIN_BETA = r"C:\llm\saguaro-beta"
 STEP_NAMES = ("update", "build-log", "report", "prod-configs", "served-smoke", "monitor", "page",
-              "restart-saves", "long-answer", "long-ctx")
+              "restart-saves", "long-answer", "long-ctx", "ram-growth")
 # the win host's steps, in order: the cardless-VM steps the plan names (update, check, setup, build-log, probe,
 # update-running), then the model steps, which SKIP while nvidia-smi does not answer
 WIN_STEP_NAMES = ("update", "check", "setup", "build-log", "probe", "update-running",
-                  "served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx")
+                  "served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx", "ram-growth")
 # the production install as a path component (the beta install's name contains it as a substring, so the
 # lookahead keeps /opt/llm/saguaro-beta out of the match)
 PROD_RE = re.compile(re.escape(RG.PRODUCTION) + r"(?![\w-])")
@@ -52,7 +53,7 @@ def knobs(**kw) -> argparse.Namespace:
              ctx=16384, config=None, load=False, steady_s=120, saves_items="disk", start_timeout=600,
              metrics_url=None, prod_key="", cuda_arch="86", long_tokens=6000,
              soak=False, no_soak=False, soak_min=20, longctx_tokens=200000, longctx_timeout=3600,
-             keep_work=False)
+             keep_work=False, ram_answers=300)
     d.update(kw)
     return argparse.Namespace(**d)
 
@@ -634,7 +635,7 @@ class ProdClear(unittest.TestCase):
             for name, script in RG.steps_for(host, "v1.3.0-rc8", knobs()):
                 self.assertEqual("CLAIM release-gate" in script,
                                  name in ("served-smoke", "monitor", "page", "restart-saves", "long-answer",
-                                          "long-ctx", "soak"),
+                                          "long-ctx", "ram-growth", "soak"),
                                  (host, name))
             d = dict(RG.steps_for(host, "v1.3.0-rc8", knobs(load=True)))
             self.assertIn("CLAIM release-gate", d["load"])
@@ -808,7 +809,8 @@ class InflightWait(unittest.TestCase):
             self.assertIn('live.get("queued")', s, host)                   #  plan reads, not the log's silence)
             self.assertLess(s.index("gate_metrics_idle() {"), s.index(stop), host)
         d = dict(RG.steps_for("mangonel", "v1.3.0-rc8", knobs()))
-        for name in ("served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx", "soak"):   # (every model step, not only the smoke)
+        for name in ("served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx", "ram-growth",
+                     "soak"):   # (every model step, not only the smoke)
             self.assertIn("gate_metrics_idle", d[name], name)
 
     def test_the_wait_is_ten_minutes_then_away_never_a_stop(self):
@@ -1215,10 +1217,10 @@ class RunHost(unittest.TestCase):
         self.assertEqual(rows[-1]["verdict"], "PASS")
         calls = without_cleanup(self.calls)
         holds = [s for h, s in calls if h == "mangonel"]
-        self.assertEqual(holds, ["touch /tmp/paul.hold", "rm -f /tmp/paul.hold"] * 8)   # (8 model steps: smoke, monitor, page, saves, long-answer, long-ctx, load, soak)
+        self.assertEqual(holds, ["touch /tmp/paul.hold", "rm -f /tmp/paul.hold"] * 9)   # (9 model steps: smoke, monitor, page, saves, long-answer, long-ctx, ram-growth, load, soak)
         # (the hold pairs around each model step, in order)
         for tool in ("served_smoke.py", "vision_smoke.py", "long_answer_check.py", "long_ctx_check.py",
-                     "parity_load.py", "ckpt_reuse_bench.py"):
+                     "ram_growth.py run", "parity_load.py", "ckpt_reuse_bench.py"):
             i = next(i for i, (h, s) in enumerate(calls) if h == "paul" and tool in s)
             self.assertEqual(calls[i - 1], ("mangonel", "touch /tmp/paul.hold"), tool)
             self.assertEqual(calls[i + 1], ("mangonel", "rm -f /tmp/paul.hold"), tool)
@@ -2145,6 +2147,67 @@ class ReleaseRefusesBeta(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertIn("refused", out)
             self.assertIn("beta", out)
+
+
+class RamGrowthStep(unittest.TestCase):
+    """The ram-growth step (PLAN-ram-growth-gate): tools/ram_growth.py on the install's own server; the judge itself
+    is tested in tools/test_ram_growth.py."""
+
+    def test_the_step_runs_the_tool_on_the_installs_own_server(self):
+        s = steps(ram_answers=400)["ram-growth"]
+        self.assertIn('tools/ram_growth.py run --config "$CFG" --port "$PORT" --answers 400', s)
+        self.assertIn("./saguaro.sh --config", s)
+        self.assertLess(s.index("kill -9 -- -"), s.index("cat saguaro-gate-ram.out"))   # (the verdict comes last)
+        self.assertTrue(s.rstrip().endswith("exit $rc"))
+        names = [n for n, _ in RG.steps_for("mangonel", "v1.3.0-beta.1", knobs())]
+        self.assertEqual(names[-1], "ram-growth")                        # (betas run it too)
+
+    def test_no_proc_is_not_run_before_any_load(self):
+        s = steps(host="mac")["ram-growth"]
+        self.assertLess(s.index("ram-growth NOT-RUN"), s.index("./saguaro.sh --config"))
+        s = win_steps()["ram-growth"]
+        self.assertIn("ram-growth NOT-RUN", s)
+        self.assertNotIn("ram_growth.py run", s)
+
+    def test_the_soak_judges_its_own_lines(self):
+        for s in (steps()["soak"], win_steps()["soak"]):
+            self.assertRegex(s, r'tools[/\\]ram_growth\.py"? judge')
+            self.assertIn('--in-run --label "soak ram-growth"', s)
+        self.assertIn('--offset "$LOG_OFFSET"', steps()["soak"])
+
+    def run_host(self, out, step="ram-growth", rc=0):
+        with tempfile.TemporaryDirectory() as t, contextlib.redirect_stdout(io.StringIO()) as said, \
+                mock.patch.object(RG, "steps_for", lambda *a: [(step, "x")]), \
+                mock.patch.object(RG, "ssh_run", lambda h, s: (rc, out)):
+            path = Path(t) / "g.jsonl"
+            RG.run_host("mac", "v1.3.0-rc8", knobs(keep_work=True), path)
+            return RG.load_rows(path)[0], said.getvalue()
+
+    def test_not_run_is_recorded_as_that_and_the_report_is_shown(self):
+        got, said = self.run_host("ram-growth NOT-RUN: no /proc\n")
+        self.assertEqual(got["steps"], {"ram-growth": "NOT-RUN"})
+        self.assertIn("NOT-RUN ram-growth", said)
+        got, said = self.run_host("ram-growth: \"other\" over 300 lines\nram-growth PASS: fine\n")
+        self.assertEqual(got["steps"], {"ram-growth": "PASS"})
+        self.assertIn('"other" over 300 lines', said)
+        got, _ = self.run_host("soak ram-growth NOT-RUN: 60 ledger lines\n", step="soak")
+        self.assertEqual(got["steps"], {"soak": "PASS"})
+        got, _ = self.run_host("ram-growth FAIL: it grows\n", rc=1)
+        self.assertEqual((got["verdict"], got["reason"]), ("FAIL", "ram-growth: ram-growth FAIL: it grows"))
+
+    def test_a_release_needs_the_step(self):
+        full = {k: "PASS" for k in STEP_NAMES + ("soak",)}
+        old = {k: v for k, v in full.items() if k != "ram-growth"}       # (rc2's rows: recorded before the step)
+        for mac, ok in ((dict(full, **{"ram-growth": "NOT-RUN"}), True), (old, False)):
+            rows = [row("v1.3.0-rc8", h, "PASS", steps=mac if h == "mac" else full) for h in RG.HOSTS]
+            latest = RG.latest_by_host(rows)
+            self.assertEqual(RG.release_plan("v1.3.0-rc8", latest)[0], ok)
+            self.assertIn("release-ready: " + ("yes" if ok else "no - the ram-growth step did not run on: mac"),
+                          RG.release_ready_line("v1.3.0-rc8", latest, "PASS"))
+
+    def test_too_few_answers_are_refused(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            run_main("mangonel", "v1.3.0-rc8", "--dry-run", "--ram-answers", "50")
 
 
 class SoakFlags(unittest.TestCase):

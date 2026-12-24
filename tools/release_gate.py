@@ -59,6 +59,14 @@ Each host, in order (each step's exit code is its verdict; a FAIL stops the host
                 tools/test_release_gate.py against the Paul 12-15 lines.  Each engine run also prints the
                 impossible-config check's skip line (longctx_impossible_skip: the check is not wired into this
                 step yet; force_config is withdrawn - Ken 12-17, UPDATE 1, D-041)
+  ram-growth   tools/ram_growth.py run (PLAN-ram-growth-gate: rc2 passed every gate, then its engine's unexplained RAM
+                grew ~20 MB an answer overnight): --ram-answers short answers (default 300) on the install's own
+                server at its own slot count, prompts of mixed length and long conversations reused, then the
+                engine's "host RAM ledger" lines of that run judged.  FAIL when "other" passes 4 GiB above its value
+                after warm-up, or grows over 2 MB an answer over the last half (robust fit), or the lines are
+                missing, or the engine restarted.  Warm-up is told from growth by the known pools: it ends when the
+                named holders are full, never by "other" itself, and is capped (that tool's docstring).  The Mac
+                and the win host have no /proc, so their engines print no ledger line: NOT-RUN, recorded as that
   load          (--load only, for the engines that changed) tools/parity_load.py --steady-s <n>
   soak          (rc tags by default; --soak forces it on any ref, --no-soak skips it; --soak-min N, 15-30,
                 default 20) the install's own server started like the other steps, then
@@ -67,9 +75,10 @@ Each host, in order (each step's exit code is its verdict; a FAIL stops the host
                 5-40 s gaps, 8 turns, 1024-token answers, plus the long answer (the long_answer_check step's
                 prompt, thinking on) - PASS = no request error, no engine exit/restart, no "no progress for" /
                 FATAL / illegal / out of memory / signal line in the engine log, every conversation finished;
-                the report carries TTFT p50/p90 first-turn vs resume and the total answers
+                the report carries TTFT p50/p90 first-turn vs resume and the total answers.  Its own ledger
+                lines are judged by the ram-growth step's two rules too
 
-Around the steps that load a model - served-smoke, monitor, page, restart-saves, long-answer, long-ctx and the load step (1.3.4: its mangonel rc1 and
+Around the steps that load a model - served-smoke, monitor, page, restart-saves, long-answer, long-ctx, ram-growth and the load step (1.3.4: its mangonel rc1 and
 mortar rc2 failed served-smoke because production was loaded beside the beta engine; Paul had to stop his Qwen4
 by hand) - the gate clears production off the cards first, per host: a CLAIM line in the host's /tmp/gpu-status
 (removed after), the host's agents held, production stopped, and ALWAYS restored (a trap EXIT - the script's
@@ -179,6 +188,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
+import ram_growth                # noqa: E402  (the ram-growth step's limits)
+
 REPO_URL = "https://github.com/ksanislo/saguaro.git"
 BETA_DEFAULT = "/opt/llm/saguaro-beta"
 PRODUCTION = "/opt/llm/saguaro"          # the gate never touches it, nor its ports
@@ -228,7 +241,8 @@ HOSTS = {
 
 # The steps that load the model (the plan gate-prod-stop): around them the gate claims the cards, stops
 # production and ALWAYS restores it.  The Mac runs its own gate locally: never wrapped.
-MODEL_STEPS = ("served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx", "load", "soak")   # monitor/page/soak start the server when none is up
+MODEL_STEPS = ("served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx", "ram-growth", "load",
+               "soak")   # monitor/page/ram-growth/soak start the server when none is up
 # The soak step's minutes (the plan gate-soak-betas: every RC that looks ready to go gets a 15-30 minute load
 # test): --soak-min N, allowed 15-30, default 20.  The step runs for rc tags by default; --soak forces it on
 # any ref (a beta's run), --no-soak skips it (a beta run, or a quick rc re-check - which then makes the rc
@@ -509,7 +523,8 @@ def steps_for(host: str, ref: str, a) -> list:
              ("page", _step_page(beta, a)),
              ("restart-saves", _step_restart_saves(beta, a)),
              ("long-answer", _step_long_answer(beta, a)),
-             ("long-ctx", _step_long_ctx(beta, a))]
+             ("long-ctx", _step_long_ctx(beta, a)),
+             ("ram-growth", _step_ram_growth(beta, a))]
     if a.load:
         steps.append(("load", _step_load(beta, a)))
     if soak_wanted(ref, a):
@@ -1292,6 +1307,29 @@ cd "$BETA" || exit 1
 """
 
 
+RAM_NOT_RUN = "NOT-RUN: the engine prints no host RAM ledger on this platform (it reads /proc)"
+
+
+def _step_ram_growth(beta: str, a) -> str:
+    """The engine's unexplained RAM over many short answers (PLAN-ram-growth-gate): tools/ram_growth.py run against
+    the install's own server, started and stopped as the monitor step does.  A Mac says NOT-RUN before any load:
+    its engine prints no ledger line."""
+    return f"""BETA={beta}
+cd "$BETA" || exit 1
+if [ "$(uname -s)" = Darwin ]; then echo "ram-growth {RAM_NOT_RUN}"; exit 0; fi
+{_config_pick(a)}{_server_up(a)}"$BETA/.venv/bin/python" tools/ram_growth.py run --config "$CFG" --port "$PORT" --answers {a.ram_answers} --wait-s {a.start_timeout} > saguaro-gate-ram.out 2>&1
+rc=$?
+{_server_down()}cat saguaro-gate-ram.out   # (last: the gate records a FAIL's last line as its reason)
+rm -f saguaro-gate-ram.out
+exit $rc
+"""
+
+
+def _step_ram_growth_win() -> str:
+    """Windows has no /proc either: its engine prints no ledger line, card or not."""
+    return f'Write-Output "ram-growth {RAM_NOT_RUN}"\nexit 0\n'
+
+
 def _step_load(beta: str, a) -> str:
     """The short load run, for the engines that changed (--load): tools/parity_load.py --steady-s <n>."""
     return f"""cd {beta} || exit 1
@@ -1588,8 +1626,17 @@ SOAKLOG
     soak_cleanup
     exit 1
   fi
+  # the engine's unexplained RAM over this run: the ram-growth step's two rules
+  RAM_OUT=$("$BETA/.venv/bin/python" tools/ram_growth.py judge "$LOG" --offset "$LOG_OFFSET" --in-run --label "soak ram-growth" 2>&1)
+  if [ $? -ne 0 ]; then
+    soak_cleanup
+    echo "$RAM_OUT"
+    exit 1
+  fi
+  echo "$RAM_OUT"
 else
   echo "soak NOTE: the config names no log file; the verdict is the bench's and the server's"
+  echo "soak ram-growth NOT-RUN: no log file to read the engine's host RAM ledger from"
 fi
 # the server still answering after the load (an engine that died mid-soak says so here or in the log scan)
 if ! curl -fsS -o /dev/null --max-time 10 "http://127.0.0.1:$PORT/health" 2>/dev/null; then
@@ -1977,7 +2024,8 @@ def steps_for_win(ref: str, a) -> list:
              ("page", _step_page_win(beta, a)),
              ("restart-saves", _step_restart_saves_win(beta, a)),
              ("long-answer", _step_long_answer_win(beta, a)),
-             ("long-ctx", _step_long_ctx_win(beta, a))]
+             ("long-ctx", _step_long_ctx_win(beta, a)),
+             ("ram-growth", _step_ram_growth_win())]
     if a.load:
         steps.append(("load", _step_load_win(beta, a)))
     if soak_wanted(ref, a):
@@ -2351,6 +2399,8 @@ if ($LASTEXITCODE -ne 0) {{ $rcAll = 1 }}
 if ($LOG -and (Test-Path $LOG)) {{
   & $py (Join-Path $soakDir "logscan.py") $LOG $LOG_OFFSET
   if ($LASTEXITCODE -ne 0) {{ $rcAll = 1 }}
+  & $py "tools\\ram_growth.py" judge $LOG --offset $LOG_OFFSET --in-run --label "soak ram-growth"
+  if ($LASTEXITCODE -ne 0) {{ $rcAll = 1 }}
 }} else {{
   Write-Output "soak NOTE: the config names no log file; the verdict is the bench's and the server's"
 }}
@@ -2430,7 +2480,7 @@ def table_text(ref: str | None, rows: list) -> str:
                 why = "no gate run recorded - a reachable host that was not run is a FAIL, not an AWAY"
             elif row.get("verdict") == "PASS":
                 verdicts[host] = "PASS"
-                why = " ".join(row.get("steps") or ())
+                why = " ".join(k if v != "NOT-RUN" else f"{k}(NOT-RUN)" for k, v in (row.get("steps") or {}).items())
             elif row.get("verdict") == "AWAY":
                 verdicts[host] = "AWAY"
                 why = row.get("reason") or "(no reason recorded)"
@@ -2464,6 +2514,13 @@ def soak_gaps(ref: str, latest: dict) -> list:
     return gaps
 
 
+def ram_gaps(ref: str, latest: dict) -> list:
+    """The hosts whose PASS row has no ram-growth verdict (a run from before the step existed: rc2 passed that way,
+    then grew all night).  NOT-RUN counts: the platform has no ledger line to judge."""
+    return [h for h in HOSTS if (row := latest.get((ref, h))) is not None and row.get("verdict") == "PASS"
+            and (row.get("steps") or {}).get("ram-growth") not in ("PASS", "NOT-RUN")]
+
+
 def release_ready_line(ref: str, latest: dict, verdict: str) -> str:
     """The table's release-ready line for a prerelease ref ("" for anything else): the full gate - the soak step
     included - passed on every host that ran.  The same rule --release enforces."""
@@ -2473,7 +2530,9 @@ def release_ready_line(ref: str, latest: dict, verdict: str) -> str:
     if kind == "beta":
         return ("  release-ready: no - a beta is an early test build, not a release candidate; cut an rc from it "
                 "and run the full gate on the rc")
-    gaps = soak_gaps(ref, latest)
+    gaps, ram = soak_gaps(ref, latest), ram_gaps(ref, latest)
+    if verdict == "PASS" and not gaps and ram:
+        return "  release-ready: no - the ram-growth step did not run on: " + ", ".join(ram)
     if verdict == "PASS" and not gaps:
         return "  release-ready: yes - the full gate, the soak step included, passed on every host that ran"
     if verdict != "PASS":
@@ -2526,6 +2585,10 @@ def release_plan(ref: str, latest: dict) -> tuple:
                        "load; it runs for rc tags by default, and --no-soak skips it on purpose, which makes the "
                        "run release-unready).  Re-run the gate on the hosts it is missing from "
                        "(tools/release_gate.py <host> <ref>), then ask again."]
+    ram = ram_gaps(ref, latest)
+    if ram:
+        return False, [f"refused: the rc {ref} has no passing gate table - the ram-growth step did not run on: "
+                       + ", ".join(ram), "Re-run the gate on them (tools/release_gate.py <host> <ref>), then ask again."]
     if not passed:
         return False, [f"refused: no test host ran the rc {ref} - every host is AWAY. A release needs basic "
                        "checks that ran; bring a host back and run the gate on it."]
@@ -2634,7 +2697,13 @@ def run_host(host: str, ref: str, a, path: Path) -> int:
             print(f"FAIL {name} (exit {rc}):")
             print("\n".join(out.strip().splitlines()[-8:]))
             break
-        print(f"PASS {name}", flush=True)
+        # the RAM report is shown on a pass too, and a platform without the ledger line is no PASS
+        ram = [ln for ln in out.splitlines() if ln.startswith(("ram-growth", "soak ram-growth"))]
+        if ram:
+            print("\n".join(ram))
+        if name == "ram-growth" and any(ln.startswith("ram-growth NOT-RUN") for ln in ram):
+            results[name] = "NOT-RUN"
+        print(f"{results[name]} {name}", flush=True)
     if not unreachable and not a.keep_work:
         try:
             rc_s, out_s = ssh_run(host, scratch_cleanup_script(host, a.beta))
@@ -2712,6 +2781,9 @@ def main(argv=None) -> int:
     ap.add_argument("--longctx-timeout", type=int, default=3600,
                     help="the long-ctx step's one-request timeout (seconds: a 200K prompt's prefill is minutes "
                          "on the slow hosts, and the pair runs two >=128K conversations at once)")
+    ap.add_argument("--ram-answers", type=int, default=ram_growth.ANSWERS_DEFAULT, metavar="N",
+                    help="the ram-growth step's short answers (default %(default)s; at least "
+                         f"{ram_growth.MIN_LINES})")
     ap.add_argument("--start-timeout", type=int, default=600, help="the monitor step's wait for the install's "
                                                                      "server to come up (seconds)")
     ap.add_argument("--metrics-url", default=None, metavar="URL",
@@ -2738,6 +2810,9 @@ def main(argv=None) -> int:
         ap.error("--soak and --no-soak contradict")
     if not SOAK_MIN_LOW <= a.soak_min <= SOAK_MIN_HIGH:
         ap.error(f"--soak-min must be {SOAK_MIN_LOW}-{SOAK_MIN_HIGH} (got {a.soak_min})")
+
+    if a.ram_answers < ram_growth.MIN_LINES:
+        ap.error(f"--ram-answers must be at least {ram_growth.MIN_LINES} (got {a.ram_answers})")
 
     if a.release:
         if a.host or a.table:
@@ -2780,7 +2855,7 @@ def main(argv=None) -> int:
         print(f"beta install: {a.beta} - the gate never writes into the production install, nor uses its ports")
         if a.host != "mac":
             print("around the model steps (served-smoke, monitor, page, restart-saves, long-answer, long-ctx, "
-                  "load, soak): the cards "
+                  "ram-growth, load, soak): the cards "
                   "are claimed "
                   f"(a CLAIM line in the host's {STATUS_FILE}, removed after), production is stopped once its own "
                   "/metrics says nothing is in flight (live.active / live.queued at 0 / 0 - up to "
