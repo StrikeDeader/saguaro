@@ -16054,12 +16054,13 @@ vs.d_skip_usage = gs.d_skip_usage;
             // (the Paul gate of 12-18 lost ~34 KiB a cell there and no line said where)
             if (FILE* f = std::fopen("/proc/self/status", "r")) {
                 char ln[256];
-                unsigned long long anon_kib = 0;
+                unsigned long long anon_kib = 0, swap_kib = 0;   // (a swapped page leaves RssAnon: count VmSwap too)
                 while (std::fgets(ln, sizeof ln, f) != nullptr)
-                    if (std::sscanf(ln, "RssAnon: %llu kB", &anon_kib) == 1) break;
+                    if (std::sscanf(ln, "RssAnon: %llu kB", &anon_kib) != 1 &&
+                        std::sscanf(ln, "VmSwap: %llu kB", &swap_kib) == 1) break;
                 std::fclose(f);
                 const uint64_t tier_b = srcp != nullptr ? srcp->resident_ram_bytes() : 0;
-                const uint64_t anon = (uint64_t) anon_kib << 10, kv = strata::core::qsa_kv_host_bytes();
+                const uint64_t anon = (uint64_t) (anon_kib + swap_kib) << 10, kv = strata::core::qsa_kv_host_bytes();
                 const uint64_t pool = strata::core::parked_block_pool_held(), cache = conversations.bytes();
                 // paul-oom-followups item 3: the run-3 "other" column's holders, named - the session folder's
                 // write-behind turn saves (the captured SessionLogTurn images queued for its writer: a whole
@@ -16074,12 +16075,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                     std::fprintf(stderr, "saguaro batch: host RAM ledger: %.2f GiB anonymous: the K/V copies %.2f, the "
                                          "expert RAM tier %.2f, the park pool %.2f, the conversation cache %.2f, the "
                                          "turn saves %.2f, the PLE rows %.2f, other "
-                                         "%.2f GiB; %.2f GiB available, slot %d at %zu tokens\n",
+                                         "%.2f GiB; %.2f GiB available, slot %d at %zu tokens; "
+                                         "VmSwap %.2f GiB (in the total)\n",
                                  (double) anon / 1073741824.0, (double) kv / 1073741824.0, (double) tier_b / 1073741824.0,
                                  (double) pool / 1073741824.0, (double) cache / 1073741824.0,
                                  (double) saves / 1073741824.0, (double) ple / 1073741824.0,
                                  (double) (anon > named ? anon - named : 0) / 1073741824.0,
-                                 avail ? (double) *avail / 1073741824.0 : -1.0, b, sl.ids.size());
+                                 avail ? (double) *avail / 1073741824.0 : -1.0, b, sl.ids.size(),
+                                 (double) swap_kib / 1048576.0);
             }
         };
         // the Monitor's STAT line while the batch windows run (the same format the maya engines print and the server's
