@@ -356,7 +356,7 @@ RowSet make_rows(std::mt19937& rng) {
         std::vector<float> v(NE);
         for (auto& x : v) {
             const float base = (rng() % 2) ? 0.5f : 1.0f;
-            x = (rng() % 3) ? base : std::nextafterf(base, 2.0f);
+            x = (rng() % 3) ? base : ::nextafterf(base, 2.0f);
         }
         add(std::move(v), true);
     }

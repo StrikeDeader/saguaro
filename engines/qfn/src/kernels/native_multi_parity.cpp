@@ -163,7 +163,7 @@ int main(int argc, char**) {
                 for (int col = 0; col < N; ++col) {
                     float s = parts[((size_t) t * c.k) * N + col] * w[(size_t) t * c.k];
                     for (int e = 1; e < c.k; ++e)
-                        s = std::fmaf(parts[((size_t) t * c.k + e) * N + col], w[(size_t) t * c.k + e], s);
+                        s = ::fmaf(parts[((size_t) t * c.k + e) * N + col], w[(size_t) t * c.k + e], s);
                     if (c.shared) s += sh[(size_t) t * N + col];
                     want[(size_t) t * N + col] = s;
                 }
@@ -250,7 +250,7 @@ int main(int argc, char**) {
                         return is_hit[r] ? 0.0f + hits[r * (size_t) N + col] : parts[r * (size_t) N + col];
                     };
                     float s = part(0) * w[(size_t) t * K];
-                    for (int e = 1; e < K; ++e) s = std::fmaf(part(e), w[(size_t) t * K + e], s);
+                    for (int e = 1; e < K; ++e) s = ::fmaf(part(e), w[(size_t) t * K + e], s);
                     want[(size_t) t * N + col] = s + sh[(size_t) t * N + col];
                 }
             ++hits_cases;

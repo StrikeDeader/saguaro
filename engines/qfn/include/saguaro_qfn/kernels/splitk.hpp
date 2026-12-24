@@ -91,8 +91,8 @@ inline float ref_mmvf_partial(const float* x, const uint16_t* wrow, int n_in, in
         float acc = 0.0f;
         for (int pair = begin + t; pair < end; pair += block) {
             const uint32_t weight = (uint32_t) wrow[2 * pair] | ((uint32_t) wrow[2 * pair + 1] << 16);
-            acc = std::fmaf(f32_from_bf16((uint16_t) weight), x[2 * pair], acc);
-            acc = std::fmaf(f32_from_bf16((uint16_t) (weight >> 16)), x[2 * pair + 1], acc);
+            acc = ::fmaf(f32_from_bf16((uint16_t) weight), x[2 * pair], acc);
+            acc = ::fmaf(f32_from_bf16((uint16_t) (weight >> 16)), x[2 * pair + 1], acc);
         }
         lane[t] = acc;
     }
@@ -133,14 +133,14 @@ inline void ref_gdn_ab_partial(const float* x, const uint16_t* wrow, int n, int 
             for (int t = 0; t < T; ++t) {
                 const float* xt = x + (int64_t) t * n + (int64_t) j * 8;
                 float a = lane[l][t];
-                a = std::fmaf(w[0], xt[0], a);
-                a = std::fmaf(w[1], xt[1], a);
-                a = std::fmaf(w[2], xt[2], a);
-                a = std::fmaf(w[3], xt[3], a);
-                a = std::fmaf(w[4], xt[4], a);
-                a = std::fmaf(w[5], xt[5], a);
-                a = std::fmaf(w[6], xt[6], a);
-                a = std::fmaf(w[7], xt[7], a);
+                a = ::fmaf(w[0], xt[0], a);
+                a = ::fmaf(w[1], xt[1], a);
+                a = ::fmaf(w[2], xt[2], a);
+                a = ::fmaf(w[3], xt[3], a);
+                a = ::fmaf(w[4], xt[4], a);
+                a = ::fmaf(w[5], xt[5], a);
+                a = ::fmaf(w[6], xt[6], a);
+                a = ::fmaf(w[7], xt[7], a);
                 lane[l][t] = a;
             }
         }

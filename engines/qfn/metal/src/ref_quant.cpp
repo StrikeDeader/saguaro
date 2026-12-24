@@ -427,7 +427,7 @@ void quantize_q8_0(const float* x, size_t n, uint8_t* out) {
         uint8_t* o = out + b * 34;
         o[0] = (uint8_t)h;
         o[1] = (uint8_t)(h >> 8);
-        for (int j = 0; j < 32; ++j) o[2 + j] = (uint8_t)(int8_t)std::roundf(x[b * 32 + j] * id);
+        for (int j = 0; j < 32; ++j) o[2 + j] = (uint8_t)(int8_t)::roundf(x[b * 32 + j] * id);
     }
 }
 

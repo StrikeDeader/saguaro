@@ -132,7 +132,7 @@ int main(int argc, char** argv) {
                 const float sp = std::log1p(std::exp(x));       // no branch, f32
                 rival[(size_t) i] = sp * a[(size_t) i];
                 if (!std::isfinite(sp)) ++wrong;
-                const float branched = x > 20.0f ? x : std::log1pf(std::exp(x));
+                const float branched = x > 20.0f ? x : ::log1pf(std::exp(x));
                 if (sp != branched) {
                     ++differing;
                     if (first_differ < 0.0f || x < first_differ) first_differ = x;

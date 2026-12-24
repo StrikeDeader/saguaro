@@ -16992,7 +16992,7 @@ struct Model::Impl {
                             float acc = 0.0f;
                             for (int c = lane; c < D / 4; c += 32)
                                 for (int e = 0; e < 4; ++e)
-                                    acc = std::fmaf(fw[(size_t) r * D + 4 * c + e], hx[(size_t) 4 * c + e], acc);
+                                    acc = ::fmaf(fw[(size_t) r * D + 4 * c + e], hx[(size_t) 4 * c + e], acc);
                             v[lane] = acc;
                         }
                         for (int o = 16; o > 0; o >>= 1) {
