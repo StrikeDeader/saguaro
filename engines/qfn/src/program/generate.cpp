@@ -17449,7 +17449,21 @@ vs.d_skip_usage = gs.d_skip_usage;
                 return saguaro::mem::mac_sample_pressure((uint64_t) strata::core::model_step().window_unified_used());
             };
 #endif
-        saguaro::mem::PressureMonitor fmonitor(fpc, fps, [&](const saguaro::mem::PressureRequest& r) {
+        saguaro::mem::PressureMonitor fmonitor(fpc, fps, [&](saguaro::mem::PressureRequest r) {
+#if defined(SAGUARO_GPU_METAL) && defined(__APPLE__)
+            // macOS warns, and a long read keeps the serve loop from the drain for minutes: from here the large turn
+            // saves waiting out their delay are written, and the captures already saved go (the arena gives the rest)
+            if (unified_drain_on && r.where == saguaro::mem::Where::unified && !r.host && r.want > 0) {
+                std::shared_ptr<strata::core::SessionDir> dir;
+                { std::lock_guard<std::mutex> lk(in_mu); dir = in_shared->sdir; }
+                if (dir) (void) dir->land_large_turns((size_t) 256 << 20);
+                if (const size_t got = strata::core::drop_landed_captures(r.want); got > 0) {
+                    std::fprintf(stderr, "saguaro serve: mem.unified_captures{want=%zu,freed=%zu,note=saved turn captures, "
+                                         "at macOS's warn}\n", r.want, got);
+                    r.want = r.want > got ? r.want - got : 1;   // (never 0: that is a CLEAR)
+                }
+            }
+#endif
             std::lock_guard<std::mutex> lk(fp_mu);
             fp_q.push_back(r);
         });

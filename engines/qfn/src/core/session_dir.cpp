@@ -947,6 +947,24 @@ bool SessionDir::already_saved(const std::shared_ptr<SessionTurnTrack>& track, c
     return false;
 }
 
+size_t SessionDir::land_large_turns(size_t min_bytes) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<const SessionTurnTrack*> large;
+    for (const SessionTurnJob& j : turn_jobs_)
+        if (j.due > now && j.turn->bytes() >= min_bytes) large.push_back(j.track.get());
+    if (large.empty()) return 0;
+    const auto mid = std::stable_partition(turn_jobs_.begin(), turn_jobs_.end(), [&](const SessionTurnJob& j) {
+        return j.due <= now || std::find(large.begin(), large.end(), j.track.get()) != large.end();
+    });
+    size_t moved = 0;
+    for (auto it = turn_jobs_.begin(); it != mid; ++it)
+        if (it->due > now) { it->due = now; ++moved; }
+    cv_.notify_all();
+    say("memory is short: " + std::to_string(moved) + " waiting turn save(s) are written now, before their delay");
+    return moved;
+}
+
 bool SessionDir::land_turn(const std::shared_ptr<SessionTurnTrack>& track) {
     if (!track) return false;
     std::lock_guard<std::mutex> lk(mu_);

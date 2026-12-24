@@ -449,6 +449,34 @@ int main() {
             check(!sd.land_turn(ta), "handover: nothing of A is queued any more");
             sd.flush();
             check(tb->saved_tokens.load() == 1500, "handover: B lands at its own time (here: the flush)");
+            // RAM short (land_large_turns): the places with a large capture are written at once, in their order; a small one waits
+            Live big, small;
+            small.turn(0, 1500, 7);
+            big.turn(0, 6000, 8);
+            auto ts = std::make_shared<SessionTurnTrack>(), tl = std::make_shared<SessionTurnTrack>();
+            SessionTurnJob s1, l1, l2;
+            s1.turn = small.capture(0); s1.track = ts; s1.seq = 1; s1.base_seq = 0; s1.label = "slot7";
+            l1.turn = big.capture(0); l1.track = tl; l1.seq = 1; l1.base_seq = 0; l1.label = "slot8";
+            const size_t least = l1.turn->bytes();
+            check(s1.turn->bytes() < least, "RAM short: the two captures differ in size");
+            const std::weak_ptr<const strata::core::SessionLogTurn> cap = l1.turn;
+            big.turn(6000, 6400, 8);
+            const SavedConversation big2 = big.s;
+            l2.turn = big.capture(6000); l2.track = tl; l2.seq = 2; l2.base_seq = 1; l2.label = "slot8";
+            check(l2.turn->bytes() < least, "RAM short: the large one's next save is a small delta");
+            sd.write_turn(std::move(s1));
+            sd.write_turn(std::move(l1));
+            sd.write_turn(std::move(l2));
+            check(sd.land_large_turns(least + 1) == 0, "RAM short: none that large, nothing moves");
+            check(sd.land_large_turns(least) == 2, "RAM short: the large capture and the delta behind it move up");
+            for (int i = 0; i < 500 && tl->saved_tokens.load() != 6400; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            check(tl->saved_tokens.load() == 6400 && !tl->gapped.load() && !tl->broken.load() && file_is(tl->path, big2),
+                  "RAM short: both landed in order, before their delay");
+            check(cap.expired(), "RAM short: the writer has let the capture go");
+            check(ts->saved_tokens.load() == -1 && sd.land_large_turns(least) == 0, "RAM short: the small one still waits; a second call moves nothing");
+            sd.flush();
+            check(ts->saved_tokens.load() == 1500, "RAM short: the small one lands too, none is dropped");
         }
         {   // the minimum length: a shorter conversation is not saved at its turns
             SessionDir::Options o3 = o2;

@@ -266,6 +266,9 @@ public:
     // caller then writes nothing itself).  Queued only: a save already mid-write is not reported, and such a
     // persist_slot falls through to a redundant-but-harmless write.
     bool land_turn(const std::shared_ptr<SessionTurnTrack>& track);
+    // RAM is short: the queued saves of every place with a capture of at least `min_bytes` waiting out its delay are
+    // written now, each place's in their order, so the captures can be let go of.  Any thread; the count moved up.
+    size_t land_large_turns(size_t min_bytes);
     // A turn save on its way to its file - running, or queued and due - is in no index yet, and (a delta holds only
     // what changed) cannot be taken back from the writer as a parked image can: a request that continues it further
     // than `beat` and than anything the folder has waits here until it is over (landed, failed or dropped), for at
