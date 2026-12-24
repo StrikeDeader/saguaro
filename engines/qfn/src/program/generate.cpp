@@ -19698,7 +19698,9 @@ vs.d_skip_usage = gs.d_skip_usage;
         // run the window: the retry re-runs it - the commit_deferred at the caller already landed what they held
         // back for this verdict).  The hold's pace: the group sits the window out until the retry is due, so a
         // card with no room is asked once per pace, not once per pump tick.
-        auto hold_slots_vram = [&](int gi, int k, const std::string& why) {
+        // fix-host-grow-need: `host` - the shortfall is the K/V host copy's grow, refused inside the launch
+        // (host_grow::refused_grow): the same hold, named for the RAM it waits for.
+        auto hold_slots_vram = [&](int gi, int k, const std::string& why, bool host = false) {
             const PGroup& G = pg[(size_t) gi];
             const auto now = Clock::now();
             for (int t = 0; t < strata::kernels::kVerifyMaxT; ++t) {
@@ -19715,13 +19717,15 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (!w.waiting) {
                     w.waiting = true;
                     w.said = now;
-                    std::fprintf(stderr, "saguaro batch: slot %d holds at position %lld: no VRAM for its window on "
+                    std::fprintf(stderr, "saguaro batch: slot %d holds at position %lld: no %s for its window on "
                                  "stage %d (%s); the request waits - the window retries when the give-way frees the "
-                                 "room, the engine goes on\n", b, (long long) sl.p, k + 1, why.c_str());
+                                 "room, the engine goes on\n", b, (long long) sl.p, host ? "RAM" : "VRAM", k + 1,
+                                 why.c_str());
                 } else if (now - w.said >= std::chrono::seconds(30)) {
                     w.said = now;
-                    std::fprintf(stderr, "saguaro batch: slot %d still holds at position %lld: no VRAM for its "
-                                 "window on stage %d (%s)\n", b, (long long) sl.p, k + 1, why.c_str());
+                    std::fprintf(stderr, "saguaro batch: slot %d still holds at position %lld: no %s for its "
+                                 "window on stage %d (%s)\n", b, (long long) sl.p, host ? "RAM" : "VRAM", k + 1,
+                                 why.c_str());
                 }
             }
         };
@@ -20116,14 +20120,21 @@ vs.d_skip_usage = gs.d_skip_usage;
                     stage_verifier(k).set_slot_history(G.lay.rows[t], hsl.ids.data(), (int64_t) hsl.ids.size());
                 }
                 if (!stage_verifier(k).batch_launch_rows(G.lay.rows, G.lay.S, G.hbase, G.lay.tok, G.lay.pos, G.lay.drafts, err)) {
-                    if (!vram_short(err)) {
+                    // fix-host-grow-need: a refused host grow inside the launch is a memory shortfall like any
+                    // other (host_grow::refused_grow - the verifier's host_grow_rows words): the group's requests
+                    // HOLD exactly as for a VRAM short (p3-refusals-row6, CTX-1: a memory shortfall is a wait,
+                    // never an end) - on 1.4.0-rc2's Paul gate this ERR ended the whole engine and lost the
+                    // answer (ref/paul-0421.log).  With the pump's need sized to the launch's ask
+                    // (launch_end_cell) the refusal should not reach here; the hold is the bound if it does.
+                    const bool vshort = vram_short(err);
+                    const bool hshort = !vshort && strata::core::host_grow::refused_grow(err);
+                    if (!vshort && !hshort) {
                         strata::platform::protocol_printf("ERR %s\n", err.c_str());
                         return false;
                     }
-                    // no VRAM for this window on stage k (nothing of it launched there): the group's requests HOLD
-                    // (p3-refusals-row6, CTX-1: a memory shortfall is a wait, never an end), their slots keep what
-                    // they hold, and the window retries at the hold's pace (the stages before k ran the window: the
-                    // retry re-runs it), the engine goes on
+                    // no VRAM / no RAM for this window on stage k (nothing of it launched there): the group's
+                    // requests HOLD, their slots keep what they hold, and the window retries at the hold's pace
+                    // (the stages before k ran the window: the retry re-runs it), the engine goes on
                     if (G.lay.drafts) {   // the commits the stages before k hold back for its verdict
                         std::vector<int> keep(bs.size(), 1);
                         for (int j = 0; j < k; ++j)
@@ -20133,7 +20144,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                             }
                     }
                     if (batch_telemetry_enabled) stage_in_flight.complete(k, Clock::now());
-                    hold_slots_vram(pick, k, err);
+                    hold_slots_vram(pick, k, err, hshort);
                     G.inflight = false;
                     // X2b (the prefetch's solo gate): a window that died after its stage 0 ran - its conversations
                     // stop counting with it (stage 0 failing added nothing yet)

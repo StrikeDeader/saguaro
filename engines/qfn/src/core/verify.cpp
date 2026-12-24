@@ -3681,6 +3681,8 @@ bool Verifier::host_grow_solo(int64_t end_cell, std::string& err) {
         if (strata::core::host_backed_covers(st.host_gate, end_cell)) continue;
         // grow first (qsa_host_grow takes the pool gate exclusive and is a cheap no-op once covered)
         if (!qsa_host_grow(st, end_cell) || !qsa_host_write_covers(st, end_cell)) {
+            // (fix-host-grow-need: this line's marker is host_grow::refused_grow's, the one the batch pump's
+            //  hold matches on host_grow_rows's refusal - a rewording breaks the match; keep them in step)
             err = "verify: a host copy is not backed for the window's rows (cell " + std::to_string(end_cell) +
                   "; the ring recorded the bound failure)";
             return false;
@@ -3697,7 +3699,8 @@ bool Verifier::host_grow_rows(const int* rows, int S, const int64_t* pos, std::s
         // slot's need from (generate.cpp's slot_grow_or_end), so the grow before the window backs what the
         // launch asks.  The ask is not lowered: a row's K/V is read by any window that starts at it or below,
         // up to the widest one (max_t_).  A copy that stays short is the ring's bound-fail event and a refused
-        // window - the pump holds the slot on it (host_grow_refused), never the engine.
+        // window - the pump holds the slot on it (host_grow::refused_grow matches this line's words), never
+        // the engine: keep the marker in host_grow_room.hpp and this string in step.
         const int64_t end_cell = strata::program::window_plan::launch_end_cell(pos[t], max_t_);
         for (int64_t i = sx->qsa_ord0; i < sx->qsa_ord0 + sx->qsa_alloc; ++i) {
             const QsaState& st = sx->qsa_states[i];
