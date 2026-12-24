@@ -150,6 +150,9 @@ on every host, not release candidates.
 - Tools: the engine runs of `tools/qfn/kl.py`, `tools/qfn/speed.py`, the calibration and `--bench` now use the config's
   `"settings"` block, as the server does (#33). Before, every key in the block was off in those runs, so a comparison
   of such a key measured nothing.
+- `--update` removes a switch from a config only when the built-in value for that config's own cards is the same.
+  Before, another card family's value was enough: on a Tesla P40 it removed `SAGUARO_MMQ_DIRECT=1`, a T4 default, and
+  long reads got slower (#34; found and traced by Bg983HjPD992).
 - `--update` moves renamed switches into the config's `"settings"` block (#34). 1.4 no longer reads 18 speed switches of
   1.3.11 from `"env"`, so a config with `SAGUARO_SPEC_PIPE=1` lost it without a word (15-29 % slower answers on two
   P40s). The update moves each one, names it, drops names that no longer do anything, and keeps a copy of the config.

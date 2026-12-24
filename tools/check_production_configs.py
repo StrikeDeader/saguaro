@@ -51,7 +51,7 @@ if str(ROOT / "tools") not in sys.path:
 import migrate_live_config as MC  # noqa: E402  the migration's own classification: one source
 
 
-def check_config(cfg: dict, defaults: dict) -> tuple:
+def check_config(cfg: dict, defaults: dict, archs=None) -> tuple:
     """One config's verdict: (fails, notes) as lists of (key, value, reason) - the fails being the env
     switches the tuning table already gives (equal to the row's default: the migration drops them), the
     notes the overrides of a row default (different: kept by the migration, the operator's call)."""
@@ -65,18 +65,17 @@ def check_config(cfg: dict, defaults: dict) -> tuple:
             if candidate in defaults:
                 default = defaults[candidate]
                 break
-        if default is None or default.value is None:
+        if default is None:
             continue
-        if MC._same(text, default.value):
-            fails.append((str(key), text, f"the tuning table already gives it ({', '.join(default.where)}: "
-                                          f"{default.value})"))
-        else:
-            notes.append((str(key), text, f"an override of the tuning default {default.value} "
-                                          f"({', '.join(default.where)})"))
+        fate, why = MC.tuning_fate(text, default, archs, env)
+        if fate == "given":
+            fails.append((str(key), text, why))
+        elif fate == "override":
+            notes.append((str(key), text, why))
     return fails, notes
 
 
-def check_after_update(paths: list, defaults: dict, work: Path, migrate=None) -> tuple:
+def check_after_update(paths: list, defaults: dict, work: Path, migrate=None, archs=None) -> tuple:
     """The configs as the stock --update leaves them: each copied into `work` (the original only read), the
     candidate's migration run over the copy, the migrated copy written beside it and checked.  Returns (rc,
     n_fails, n_notes) after printing a NOTE per key the migration removes and the check's lines on the copy."""
@@ -94,7 +93,8 @@ def check_after_update(paths: list, defaults: dict, work: Path, migrate=None) ->
             rc = 2
             continue
         try:
-            migrated, changes = migrate(cfg, defaults)
+            cards = MC.config_archs(cfg) if archs is None else archs
+            migrated, changes = migrate(cfg, defaults, cards)
         except ValueError as e:
             print(f"FAIL {path.name}: the migration cannot run on it: {e}")
             n_fails += 1
@@ -106,7 +106,7 @@ def check_after_update(paths: list, defaults: dict, work: Path, migrate=None) ->
                 n_notes += 1
                 print(f"NOTE {path.name}: {c.key}={c.value} - the stock --update's migration removes it "
                       f"({c.reason})")
-        fails, notes = check_config(migrated, defaults)
+        fails, notes = check_config(migrated, defaults, cards)
         n_fails += len(fails)
         n_notes += len(notes)
         for key, value, reason in fails:
@@ -134,9 +134,12 @@ def main(argv=None) -> int:
     ap.add_argument("--keep-work", action="store_true",
                     help="keep --after-update's work folder when it is the check's own (default: removed when "
                          "the check ends; a kept folder's path prints)")
+    ap.add_argument("--arch", action="append", default=None, metavar="ARCH",
+                    help="the cards' architecture (sm_61, gfx1201; repeat for mixed cards) instead of this machine's")
     ap.add_argument("configs", nargs="*", help="model config JSON files to check")
     a = ap.parse_args(argv)
     paths = [Path(c) for c in a.configs]
+    archs = None if a.arch is None else frozenset(a.arch)
     if a.install is not None:
         install = Path(a.install)
         if not install.is_dir():
@@ -165,7 +168,7 @@ def main(argv=None) -> int:
             work = gate_work.default_work(ROOT, "prod-configs-")
         print(f"# the configs copied to {work}, migrated there as the stock --update would")
         try:
-            rc, n_fails, n_notes = check_after_update(paths, defaults, work)
+            rc, n_fails, n_notes = check_after_update(paths, defaults, work, archs=archs)
             print(f"# {len(paths)} config(s) checked after the update's migration: {n_fails} FAIL, {n_notes} NOTE")
         finally:
             # (the check's own folder goes when the check ends - the saved conversations of a gate run's leftovers
@@ -180,7 +183,7 @@ def main(argv=None) -> int:
             print(f"{path}: cannot read: {e}", file=sys.stderr)
             rc = 2
             continue
-        fails, notes = check_config(cfg, defaults)
+        fails, notes = check_config(cfg, defaults, MC.config_archs(cfg) if archs is None else archs)
         n_fails += len(fails)
         n_notes += len(notes)
         for key, value, reason in fails:

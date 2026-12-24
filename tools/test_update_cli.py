@@ -56,6 +56,8 @@ class FakeInstall:
     shared stamp at the source before the update, and the configs naming those engines.  ext: the engines' name
     suffix - ".exe" for a Windows install (select_build_backend derives the .exe names under WIN)."""
 
+    card = "75"          # the install's card 0, a T4
+
     def __init__(self, root: Path, models=("glm", "ds4"), ext=""):
         self.root = root
         self.ext = ext
@@ -118,6 +120,7 @@ class FakeInstall:
         fakeS = SimpleNamespace(ARM=False, ENGINE_SOURCES=("src",), source_hash=lambda *_: src,
                                 arm_cpu_arch=lambda: None)
         out = [
+            patch("setup.gpus", lambda: [{"index": 0, "arch": self.card}]),   # (not this machine's own cards)
             patch.object(SG, "ROOT", self.root), patch.object(SG, "BUILD", self.build),
             patch.object(SG, "STAMP", self.stamp), patch.object(SG, "VBUILD", self.root / "build-vision"),
             patch.object(SG, "VSTAMP", self.root / "build-vision" / "MAYA-BUILD.json"),
@@ -467,6 +470,17 @@ class UpdateOnAFakeInstall(unittest.TestCase):
             rc = SG.do_update(inst.args())
         self.assertEqual((rc, inst.configs["glm"].read_text()), (0, before))
         self.assertEqual(sorted(inst.root.glob("saguaro-glm.json.bak-*-pre-live-config")), baks)
+
+    def test_a_p40s_update_keeps_the_switch_only_the_t4_row_gives(self):
+        """(GitHub #34: --update on 2x P40 removed SAGUARO_MMQ_DIRECT=1, which only the sm_75 row carries.)"""
+        inst = FakeInstall(self.tmp / "prod-p40", models=("glm",))
+        inst.card = "61"
+        cfg = {"exe": str(inst.exe["glm"]), "gpu": [0], "model_name": "glm",
+               "env": {"SAGUARO_MMQ_DIRECT": "1", "SAGUARO_DENSE_F32": "1"}}
+        inst.configs["glm"].write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+        rc, _, _ = self.update_said(inst)
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(inst.configs["glm"].read_text())["env"], {"SAGUARO_MMQ_DIRECT": "1"})
 
     def test_a_config_whose_only_env_keys_are_kept_is_still_reported(self):
         """(The rc2-upgrade-rehearsal's unknown-key and tail-skip cases: a config carrying only keys both

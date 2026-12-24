@@ -10,8 +10,10 @@ fails when a production config still carries an override the tuning table alread
 
 What it does to a config's "env" block, per key:
 
-  * a switch the TUNING table already gives - its name is a tuning/*.toml [[row]] value - is DROPPED when
-    its value equals the row's default.  Safe today and tomorrow: the engines inject the compiled tables
+  * a switch the TUNING table already gives ON THIS CONFIG'S CARDS - every card the config runs on has a
+    [[row]] with the name and the config's value, and that row's off switch is not set to 0 - is DROPPED.
+    Another card family's row gives this machine nothing (GitHub #34: a P40 lost SAGUARO_MMQ_DIRECT=1, which
+    only the sm_75 row carries); cards nobody can name here keep every key (config_archs).  Safe today and tomorrow: the engines inject the compiled tables
     themselves (engines/qfn/src/core/nv_defaults.cpp's nv_default_env and arch_defaults.cpp's
     apply_arch_defaults, both setenv(..., 0) - "the user's setting wins, whatever it is"), so a config key
     carrying the table's own value changes nothing when it goes; P3's resolver and P6's kernel registry
@@ -31,8 +33,8 @@ What it does to a config's "env" block, per key:
 
 The off switches (a row's `off_switch`, e.g. SAGUARO_SM75_STACK) are NOT row values: a config carrying one
 with its default state is kept and reported like any unknown key (the plan drops "when they equal the
-tuning row's default" - the row's values, nothing wider).  A name several rows give DIFFERENT defaults is
-ambiguous: kept and reported, never dropped (today none is - the 42 names of tuning/qfn.toml carry one
+tuning row's default" - the row's values, nothing wider).  A name the config's own cards are given DIFFERENT
+defaults for is ambiguous: kept and reported, never dropped (today none is - the 42 names of tuning/qfn.toml carry one
 value each across all seven family files; the other six families' rows are empty as of today).
 
 The Turbo note (the 1.3.x page button's record - serve/models.py's turbo_enable writes the config's
@@ -124,6 +126,7 @@ class TuningDefault(NamedTuple):
 
     value: str | None
     where: list
+    rows: tuple = ()     # ((arch, value, off_switch, cite), ...): the rows an engine applies by the card alone
 
 
 def _canonical(value) -> str:
@@ -145,6 +148,7 @@ def tuning_defaults(tuning_dir: Path | None = None) -> dict[str, TuningDefault]:
     directory = TUNING_DIR if tuning_dir is None else Path(tuning_dir)
     found: dict[str, set] = {}
     where: dict[str, list] = {}
+    rows: dict[str, list] = {}
     for path in sorted(directory.glob("*.toml")):
         try:
             data = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -153,11 +157,68 @@ def tuning_defaults(tuning_dir: Path | None = None) -> dict[str, TuningDefault]:
         for row in data.get("row") or []:
             for name, value in (row.get("values") or {}).items():
                 found.setdefault(name, set()).add(_canonical(value))
-                where.setdefault(name, []).append(f"tuning/{path.name} {row.get('arch') or '?'} row")
+                cite = f"tuning/{path.name} {row.get('arch') or '?'} row"
+                where.setdefault(name, []).append(cite)
+                if not row.get("when"):      # (a row with a condition of its own does not follow from the card)
+                    rows.setdefault(name, []).extend((arch, _canonical(value), row.get("off_switch") or "", cite)
+                                                     for arch in str(row.get("arch") or "").split("/") if arch)
     out = {}
     for name, values in found.items():
-        out[name] = TuningDefault(None if len(values) > 1 else next(iter(values)), where[name])
+        out[name] = TuningDefault(None if len(values) > 1 else next(iter(values)), where[name],
+                                  tuple(rows.get(name, ())))
     return out
+
+
+def config_archs(cfg: dict) -> frozenset | None:
+    """The architectures of the cards a config runs on, as the rows name them ("sm_61", "gfx1201"): its "gpu"
+    numbers, all of the machine's when it names none.  Empty on Metal (no rows); None when they are not known."""
+    backend = str(cfg.get("backend") or "cuda").lower()
+    if backend == "metal":
+        return frozenset()
+    if backend not in ("cuda", "hip"):
+        return None
+    import setup
+    found = {g["index"]: g["arch"] if backend == "hip" else f"sm_{g['arch']}"
+             for g in (setup.amd_gpus() if backend == "hip" else setup.gpus())}
+    g = cfg.get("gpu")
+    items = g if isinstance(g, (list, tuple)) else str(g if g is not None else "").split(",")
+    try:
+        named = [int(str(x).strip()) for x in items if str(x).strip() != ""] or list(found)
+    except ValueError:
+        return None
+    if not named or any(i not in found for i in named):
+        return None
+    return frozenset(found[i] for i in named)
+
+
+def card_default(default: TuningDefault, archs, env: dict) -> tuple | None:
+    """(value, cites) of the default EVERY one of `archs` gets from its own row, None when one gets none, when
+    they differ, or when the row's off switch is 0 in this config."""
+    values, cites = set(), []
+    for arch in sorted(archs or ()):
+        row = next((r for r in default.rows if r[0] == arch), None)
+        if row is None or (row[2] and str(env.get(row[2], "")).strip() == "0"):
+            return None
+        values.add(row[1])
+        if row[3] not in cites:
+            cites.append(row[3])
+    return (next(iter(values)), cites) if len(values) == 1 else None
+
+
+def tuning_fate(text: str, default: TuningDefault, archs, env: dict) -> tuple[str, str]:
+    """A tuning name's fate on these cards: ("given" / "override" / "none", the reason in words)."""
+    given = card_default(default, archs, env)
+    if given is not None:
+        value, cites = given
+        if _same(text, value):
+            return "given", f"the tuning table already gives it ({', '.join(cites)}: {value})"
+        return "override", f"an override of the tuning default {value} ({', '.join(cites)})"
+    rows = ", ".join(default.where)
+    if archs is None:
+        return "none", f"this config's cards are not known here - a tuning name ({rows})"
+    if not archs:
+        return "none", f"no default without a CUDA or HIP card - a tuning name ({rows})"
+    return "none", f"no single default on this config's cards - {', '.join(sorted(archs))}; the name is in {rows}"
 
 
 def _same(config_value: str, tuning_value: str) -> bool:
@@ -215,8 +276,9 @@ def _set_path(settings: dict, path: str, value) -> None:
     node[keys[-1]] = value
 
 
-def migrate(cfg: dict, defaults: dict | None = None) -> tuple[dict, list]:
+def migrate(cfg: dict, defaults: dict | None = None, archs=None) -> tuple[dict, list]:
     """The config migrated to the 1.4 form, and every key's fate as [Change] in the config's own order.
+    `archs`: the config's cards (config_archs); None = not known, every tuning name is kept.
     Pure - no file IO, nothing printed.  The returned config is a new dict when a key is dropped or moved
     (the original is untouched); the same dict when nothing changed.  A config without an "env" block has
     nothing to migrate; the "turbo" note, when one is there, is reported kept (item 8's registry is in this
@@ -260,21 +322,16 @@ def migrate(cfg: dict, defaults: dict | None = None) -> tuple[dict, list]:
             del new["env"][key]
             changes.append(Change("move", name, text, f"settings.{detail} now carries it"))
             continue
-        default = detail
-        if default.value is not None and _same(text, default.value):
+        fate, why = tuning_fate(text, detail, archs, env)
+        if fate == "given":
             if new is None:
                 new = dict(cfg)
                 new["env"] = dict(env)
             del new["env"][key]
-            changes.append(Change("drop", name, text,
-                                  f"the tuning table already gives it ({', '.join(default.where)}: "
-                                  f"{default.value})"))
+            changes.append(Change("drop", name, text, why))
             continue
-        why = (f"an override of the tuning default {default.value} ({', '.join(default.where)}) - kept: "
-               f"the operator's call; the gate check notes it") if default.value is not None else \
-            (f"a tuning name the rows give different defaults ({', '.join(default.where)}) - ambiguous, "
-             f"kept")
-        changes.append(Change("keep", name, text, why))
+        changes.append(Change("keep", name, text, f"{why} - kept"
+                              + (": the operator's call; the gate check notes it" if fate == "override" else "")))
     if isinstance(cfg.get("turbo"), dict):
         changes.append(Change("keep", "turbo", "",
                               "the 1.3.x Turbo note stays as the button's undo record (turbo_disable reads "
@@ -338,6 +395,8 @@ def main(argv=None) -> int:
                          f"{BAK_SUFFIX}; the default prints the dry run (the fates and the diff)")
     ap.add_argument("--tuning", default=None, metavar="DIR",
                     help=f"the tuning table's folder (default {TUNING_DIR.relative_to(ROOT)}/)")
+    ap.add_argument("--arch", action="append", default=None, metavar="ARCH",
+                    help="the cards' architecture (sm_61, gfx1201; repeat for mixed cards) instead of this machine's")
     ap.add_argument("configs", nargs="+", help="model config JSON files to migrate")
     a = ap.parse_args(argv)
     try:
@@ -354,7 +413,7 @@ def main(argv=None) -> int:
             print(f"{path}: cannot read: {e}", file=sys.stderr)
             rc = 2
             continue
-        new, changes = migrate(cfg, defaults)
+        new, changes = migrate(cfg, defaults, config_archs(cfg) if a.arch is None else frozenset(a.arch))
         print(render_report(path.name, changes))
         if not changed(changes):
             print(f"{path.name}: nothing to do (already migrated, or no env block)")

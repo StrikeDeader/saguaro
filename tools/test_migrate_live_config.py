@@ -105,10 +105,12 @@ class TheTuningTable(unittest.TestCase):
             '[[row]]\narch = "b"\n[row.values]\nSAGUARO_FAKE = 2\n', encoding="utf-8")
         defaults = MC.tuning_defaults(directory)
         self.assertIsNone(defaults["SAGUARO_FAKE"].value)
-        cfg, changes = MC.migrate({"env": {"SAGUARO_FAKE": "1"}}, defaults)
+        cfg, changes = MC.migrate({"env": {"SAGUARO_FAKE": "1"}}, defaults, frozenset({"a", "b"}))
         self.assertIn("SAGUARO_FAKE", cfg["env"])              # (kept: the rows disagree)
         self.assertEqual([c.action for c in changes], ["keep"])
-        self.assertIn("ambiguous", changes[0].reason)
+        self.assertIn("no single default on this config's cards - a, b", changes[0].reason)
+        self.assertNotIn("env", {k: v for k, v in MC.migrate({"env": {"SAGUARO_FAKE": "1"}}, defaults,
+                                                             frozenset({"a"}))[0].items() if v})   # (a alone: its 1)
 
 
 class TheComparison(unittest.TestCase):
@@ -132,8 +134,11 @@ class TheCoercion(unittest.TestCase):
         self.assertEqual(MC._coerce("overlap"), "overlap")
 
 
-SYNTH = {"SAGUARO_TUNE_ON": MC.TuningDefault("1", ["tuning/fake.toml sm_75 row"]),
-         "SAGUARO_TUNE_N": MC.TuningDefault("2", ["tuning/fake.toml sm_86 row"]),
+T4, P40 = frozenset({"sm_75"}), frozenset({"sm_61"})
+SYNTH = {"SAGUARO_TUNE_ON": MC.TuningDefault("1", ["tuning/fake.toml sm_75 row"],
+                                             (("sm_75", "1", "SAGUARO_FAKE_OFF", "tuning/fake.toml sm_75 row"),)),
+         "SAGUARO_TUNE_N": MC.TuningDefault("2", ["tuning/fake.toml sm_75 row"],
+                                            (("sm_75", "2", "", "tuning/fake.toml sm_75 row"),)),
          "SAGUARO_AMBIG": MC.TuningDefault(None, ["tuning/fake.toml a row", "tuning/fake.toml b row"])}
 
 
@@ -141,7 +146,7 @@ class TheRules(unittest.TestCase):
     def test_a_tuning_equal_switch_is_dropped(self):
         cfg = {"exe": "x", "args": ["--max-context", "64"], "env": {"SAGUARO_TUNE_ON": "1",
                                                                      "SAGUARO_OTHER": "1"}}
-        new, changes = MC.migrate(cfg, SYNTH)
+        new, changes = MC.migrate(cfg, SYNTH, T4)
         self.assertEqual([c.action for c in changes], ["drop", "keep"])
         self.assertEqual(changes[0].key, "SAGUARO_TUNE_ON")
         self.assertIn("the tuning table already gives it", changes[0].reason)
@@ -151,14 +156,14 @@ class TheRules(unittest.TestCase):
         self.assertTrue(MC.changed(changes))
 
     def test_a_tuning_override_is_kept_and_reported(self):
-        cfg, changes = MC.migrate({"env": {"SAGUARO_TUNE_N": "3"}}, SYNTH)
+        cfg, changes = MC.migrate({"env": {"SAGUARO_TUNE_N": "3"}}, SYNTH, T4)
         self.assertEqual([c.action for c in changes], ["keep"])
         self.assertEqual(cfg["env"], {"SAGUARO_TUNE_N": "3"})
         self.assertIn("an override of the tuning default 2", changes[0].reason)
         self.assertFalse(MC.changed(changes))
 
     def test_an_unknown_switch_is_kept_and_reported(self):
-        cfg, changes = MC.migrate({"env": {"SAGUARO_NO_HOME": "1"}}, SYNTH)
+        cfg, changes = MC.migrate({"env": {"SAGUARO_NO_HOME": "1"}}, SYNTH, T4)
         self.assertEqual([c.action for c in changes], ["keep"])
         self.assertEqual(cfg["env"], {"SAGUARO_NO_HOME": "1"})
         self.assertIn("no home yet", changes[0].reason)
@@ -169,7 +174,7 @@ class TheRules(unittest.TestCase):
         MC.SETTINGS_HOME["SAGUARO_TUNE_ON"] = "tuning_like.switch"
         try:
             cfg = {"env": {"SAGUARO_TUNE_ON": "true", "SAGUARO_NO_HOME": "x"}}
-            new, changes = MC.migrate(cfg, SYNTH)
+            new, changes = MC.migrate(cfg, SYNTH, T4)
             self.assertEqual([c.action for c in changes], ["move", "keep"])
             self.assertEqual(new["settings"], {"tuning_like": {"switch": True}})   # (coerced: "true" is a bool)
             self.assertEqual(new["env"], {"SAGUARO_NO_HOME": "x"})
@@ -185,7 +190,7 @@ class TheRules(unittest.TestCase):
         MC.SETTINGS_HOME["SAGUARO_TUNE_ON"] = "broken.switch"
         try:
             cfg = {"settings": {"broken": "a string, not a table"}, "env": {"SAGUARO_TUNE_ON": "1"}}
-            new, changes = MC.migrate(cfg, SYNTH)
+            new, changes = MC.migrate(cfg, SYNTH, T4)
             self.assertEqual([c.action for c in changes], ["keep"])
             self.assertIn("is not a table", changes[0].reason)
             self.assertEqual(new["env"], {"SAGUARO_TUNE_ON": "1"})
@@ -197,7 +202,7 @@ class TheRules(unittest.TestCase):
         note = {"since": "2026-12-14 10:00:00", "before": {}, "args": [], "env": {}, "parallel": None,
                 "applied": {"args": [], "env": {}}}
         cfg = {"env": {"SAGUARO_TUNE_ON": "1"}, "turbo": note}
-        new, changes = MC.migrate(cfg, SYNTH)
+        new, changes = MC.migrate(cfg, SYNTH, T4)
         self.assertEqual([c.action for c in changes], ["drop", "keep"])
         self.assertEqual(changes[1].key, "turbo")
         self.assertIn("item 8", changes[1].reason)
@@ -214,7 +219,7 @@ class TheRules(unittest.TestCase):
                 "applied": {"args": [], "env": {}}}
         cfg = {"exe": "x", "env": {"SAGUARO_TUNE_ON": "1"},
                "settings": {"turbo": declaration}, "turbo": note}
-        new, changes = MC.migrate(cfg, SYNTH)
+        new, changes = MC.migrate(cfg, SYNTH, T4)
         self.assertEqual([c.action for c in changes], ["drop", "keep"])
         self.assertEqual(new["settings"]["turbo"], declaration)           # (the declaration passes through)
         self.assertEqual(new["turbo"], note)                               # (the undo record stands)
@@ -225,14 +230,14 @@ class TheRules(unittest.TestCase):
 
     def test_a_config_without_an_env_block_has_nothing_to_do(self):
         cfg = {"exe": "x"}
-        new, changes = MC.migrate(cfg, SYNTH)
+        new, changes = MC.migrate(cfg, SYNTH, T4)
         self.assertEqual(changes, [])
         self.assertIs(new, cfg)
         self.assertFalse(MC.changed(changes))
 
     def test_a_bare_key_is_classified_under_its_saguaro_twin(self):
         # (the --update path renames the old prefixes before this runs; standalone, the twin's home decides)
-        cfg, changes = MC.migrate({"env": {"TUNE_ON": "1"}}, SYNTH)
+        cfg, changes = MC.migrate({"env": {"TUNE_ON": "1"}}, SYNTH, T4)
         self.assertEqual([c.action for c in changes], ["drop"])
         self.assertEqual(changes[0].key, "TUNE_ON")
         self.assertNotIn("TUNE_ON", cfg["env"])
@@ -240,21 +245,64 @@ class TheRules(unittest.TestCase):
     def test_every_key_of_the_env_gets_a_fate(self):
         env = {"SAGUARO_TUNE_ON": "1", "SAGUARO_TUNE_N": "9", "SAGUARO_AMBIG": "1", "SAGUARO_NO_HOME": "1",
                "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
-        cfg, changes = MC.migrate({"env": env}, SYNTH)
+        cfg, changes = MC.migrate({"env": env}, SYNTH, T4)
         self.assertEqual([c.key for c in changes], list(env))
         self.assertEqual([c.action for c in changes], ["drop", "keep", "keep", "keep", "keep"])
 
     def test_the_short_reason_is_the_update_lines_few_words(self):
         # (saguaro.py's do_update reports each config's fates in one line per kind, from short_reason())
         cfg, changes = MC.migrate({"env": {"SAGUARO_TUNE_ON": "1", "SAGUARO_TUNE_N": "9",
-                                           "SAGUARO_AMBIG": "1", "SAGUARO_NO_HOME": "1"}}, SYNTH)
+                                           "SAGUARO_AMBIG": "1", "SAGUARO_NO_HOME": "1"}}, SYNTH, T4)
         short = {c.action + c.key: c.short_reason() for c in changes}
         self.assertEqual(short["dropSAGUARO_TUNE_ON"], "the tuning table already gives it")
         self.assertEqual(short["keepSAGUARO_TUNE_N"], "an override of the tuning default 2")
-        self.assertEqual(short["keepSAGUARO_AMBIG"], "a tuning name the rows give different defaults")
+        self.assertEqual(short["keepSAGUARO_AMBIG"], "no single default on this config's cards")
         self.assertEqual(short["keepSAGUARO_NO_HOME"], "no home yet")
         for c in changes:
             self.assertNotIn("\n", c.short_reason())
+
+
+class TheConfigsOwnCards(unittest.TestCase):
+    """GitHub #34 (Bg983HjPD992): --update took SAGUARO_MMQ_DIRECT=1 out of a 2x P40 config because the sm_75
+    row gives it; the sm_61 row does not, so the reads lost 6 % at 8K."""
+
+    def fate(self, env, archs):
+        new, changes = MC.migrate({"env": env}, archs=archs)
+        return new["env"], changes
+
+    def test_a_p40_keeps_what_only_the_t4_row_gives(self):
+        env, changes = self.fate({"SAGUARO_MMQ_DIRECT": "1"}, P40)
+        self.assertEqual(env, {"SAGUARO_MMQ_DIRECT": "1"})
+        self.assertIn("sm_61", changes[0].reason)
+        self.assertEqual(self.fate({"SAGUARO_MMQ_DIRECT": "1"}, T4)[0], {})
+
+    def test_each_card_drops_its_own_rows_value(self):
+        self.assertEqual(self.fate({"SAGUARO_DENSE_F32": "1"}, P40)[0], {})
+        self.assertEqual(self.fate({"SAGUARO_DENSE_F32": "1"}, T4)[0], {"SAGUARO_DENSE_F32": "1"})
+
+    def test_mixed_and_unknown_cards_keep_it(self):
+        for archs in (T4 | P40, None, frozenset()):
+            with self.subTest(archs):
+                self.assertEqual(self.fate({"SAGUARO_MMQ_DIRECT": "1"}, archs)[0], {"SAGUARO_MMQ_DIRECT": "1"})
+        self.assertEqual(self.fate({"SAGUARO_SIDE_MIXER": "2"}, T4 | P40)[0], {})        # (both rows give 2)
+
+    def test_a_row_turned_off_gives_nothing(self):
+        env = {"SAGUARO_SM75_STACK": "0", "SAGUARO_MMQ_DIRECT": "1"}
+        self.assertEqual(self.fate(env, T4)[0], env)
+
+    def test_the_cards_of_a_config(self):
+        import setup
+        from unittest.mock import patch
+        nv = [{"index": 0, "arch": "75"}, {"index": 1, "arch": "61"}]
+        with patch.object(setup, "gpus", lambda: nv), \
+                patch.object(setup, "amd_gpus", lambda *a: [{"index": 0, "arch": "gfx1201"}]):
+            for cfg, want in (({"gpu": [1]}, P40), ({"gpu": "0"}, T4), ({"gpu": [0, 1]}, T4 | P40), ({}, T4 | P40),
+                              ({"gpu": [3]}, None), ({"gpu": "x"}, None), ({"gpu": [0], "backend": "metal"}, frozenset()),
+                              ({"gpu": [0], "backend": "hip"}, frozenset({"gfx1201"})), ({"backend": "sycl"}, None)):
+                with self.subTest(cfg):
+                    self.assertEqual(MC.config_archs(cfg), want)
+        with patch.object(setup, "gpus", lambda: []):
+            self.assertIsNone(MC.config_archs({"gpu": [0]}))
 
 
 class TheRealLiveConfig(unittest.TestCase):
@@ -262,7 +310,7 @@ class TheRealLiveConfig(unittest.TestCase):
         if not REF_CONFIG.is_file():   # (ref/ is local, untracked: absent in a fresh worktree - the glm_oracle rule)
             self.skipTest(f"{REF_CONFIG.relative_to(ROOT)} absent")
         cfg = json.loads(REF_CONFIG.read_text(encoding="utf-8"))
-        new, changes = MC.migrate(cfg)
+        new, changes = MC.migrate(cfg, archs=T4)
         dropped = [c for c in changes if c.action == "drop"]
         self.assertEqual([(c.key, c.value) for c in dropped], [("SAGUARO_MMQ_DIRECT", "1")])
         self.assertEqual(len(changes), len(cfg["env"]))
@@ -286,6 +334,8 @@ FIXTURE_FATES = {
     "paul-qwen4-2x512k": (0, 11),          # base + GENERIC + PASCAL_ENV: the engine injects the sm_61 row
     "mac-qwen4-metal": (0, 3),             # the Metal keys: no arch-default row for Metal
 }
+FIXTURE_CARDS = {"mangonel-qwen4-1m-x16": T4, "mortar-qwen4-hip": frozenset({"gfx1201"}),
+                 "mortar-glm-turbo": frozenset({"gfx1201"}), "paul-qwen4-2x512k": P40, "mac-qwen4-metal": frozenset()}
 
 
 class Fixtures(unittest.TestCase):
@@ -299,7 +349,7 @@ class Fixtures(unittest.TestCase):
                 cfg = json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
                 expected = json.loads((FIXTURES / f"{name}.migrated.json").read_text(encoding="utf-8"))
                 report = (FIXTURES / f"{name}.report.txt").read_text(encoding="utf-8")
-                new, changes = MC.migrate(cfg)
+                new, changes = MC.migrate(cfg, archs=FIXTURE_CARDS[name])
                 self.assertEqual(new, expected)
                 self.assertEqual(MC.render_report(name, changes) + "\n", report)
                 self.assertEqual(SS.validate_config(new, schema), [])
@@ -313,7 +363,7 @@ class Fixtures(unittest.TestCase):
         cfg = json.loads((FIXTURES / "mangonel-qwen4-1m-x16.json").read_text(encoding="utf-8"))
         ref = json.loads(REF_CONFIG.read_text(encoding="utf-8"))
         self.assertEqual(cfg, ref)                                    # (the copy, verbatim)
-        new, changes = MC.migrate(cfg)
+        new, changes = MC.migrate(cfg, archs=T4)
         dropped = [c.key for c in changes if c.action == "drop"]
         self.assertEqual(dropped, ["SAGUARO_MMQ_DIRECT"])
         self.assertNotIn("SAGUARO_MMQ_DIRECT", new["env"])
@@ -321,7 +371,7 @@ class Fixtures(unittest.TestCase):
 
     def test_the_glm_turbo_fixture_changes_nothing_and_reports_the_note(self):
         cfg = json.loads((FIXTURES / "mortar-glm-turbo.json").read_text(encoding="utf-8"))
-        new, changes = MC.migrate(cfg)
+        new, changes = MC.migrate(cfg, archs=FIXTURE_CARDS["mortar-glm-turbo"])
         self.assertEqual(new, cfg)                                    # (nothing dropped or moved)
         self.assertFalse(MC.changed(changes))
         notes = [c for c in changes if c.key == "turbo"]
@@ -355,7 +405,7 @@ class TheCli(unittest.TestCase):
     def test_the_dry_run_prints_and_writes_nothing(self):
         path = self._copy()
         before = path.read_bytes()
-        rc, out = run_main([str(path)])
+        rc, out = run_main(["--arch", "sm_75", str(path)])
         self.assertEqual(rc, 0)
         self.assertIn("drop SAGUARO_MMQ_DIRECT=1", out)
         self.assertIn("# 50 key(s): 1 dropped, 0 moved, 49 kept", out)
@@ -367,7 +417,7 @@ class TheCli(unittest.TestCase):
     def test_write_rewrites_keeps_a_bak_and_is_idempotent(self):
         path = self._copy()
         before = json.loads(path.read_text(encoding="utf-8"))
-        rc, out = run_main(["--write", str(path)])
+        rc, out = run_main(["--write", "--arch", "sm_75", str(path)])
         self.assertEqual(rc, 0)
         self.assertIn("written", out)
         baks = list(SCRATCH.glob("cfg.json.bak-*"))
@@ -378,7 +428,7 @@ class TheCli(unittest.TestCase):
         self.assertNotIn("SAGUARO_MMQ_DIRECT", after["env"])
         self.assertEqual({k: v for k, v in after.items() if k != "env"},
                          {k: v for k, v in before.items() if k != "env"})
-        rc, out = run_main(["--write", str(path)])                          # (idempotent)
+        rc, out = run_main(["--write", "--arch", "sm_75", str(path)])                          # (idempotent)
         self.assertEqual(rc, 0)
         self.assertIn("nothing to do", out)
         self.assertEqual(len(list(SCRATCH.glob("cfg.json.bak-*"))), 1)      # (no second .bak)

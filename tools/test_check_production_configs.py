@@ -37,7 +37,8 @@ SCRATCH = ROOT / "scratch" / "test_check_production_configs"
 FIXTURES = ROOT / "tests" / "fixtures" / "live_configs"
 
 
-def run_main(argv) -> tuple:
+def run_main(argv, arch="sm_75") -> tuple:
+    argv = ["--arch", arch, *argv]          # (the T4's rows, whatever card this machine has)
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         rc = CPC.main(argv)
@@ -71,9 +72,9 @@ class TheVerdicts(unittest.TestCase):
 
     def test_the_comparison_is_numeric(self):
         # (the rows carry ints, the config's env strings: "4096" against 4096 fails, "4097" notes)
-        rc, out = run_main([str(cfg_file(SCRATCH, "saguaro-a.json", {"SAGUARO_TOPK_REG_MIN_BLOCKS": "4096"}))])
+        rc, out = run_main([str(cfg_file(SCRATCH, "saguaro-a.json", {"SAGUARO_TOPK_REG_MIN_BLOCKS": "4096"}))], arch="gfx1151")
         self.assertEqual(rc, 1)
-        rc, out = run_main([str(cfg_file(SCRATCH, "saguaro-b.json", {"SAGUARO_TOPK_REG_MIN_BLOCKS": "4097"}))])
+        rc, out = run_main([str(cfg_file(SCRATCH, "saguaro-b.json", {"SAGUARO_TOPK_REG_MIN_BLOCKS": "4097"}))], arch="gfx1151")
         self.assertEqual(rc, 0)
         self.assertIn("NOTE", out)
         self.assertIn("an override of the tuning default 4096", out)
@@ -190,13 +191,14 @@ class AfterTheUpdate(unittest.TestCase):
         defaults = CPC.MC.tuning_defaults()
         self.assertIn("SAGUARO_DENSE_F32", defaults)          # (the sm_61 row Paul's beta.4 FAIL named)
 
-        def misses_it(cfg, d):                                # (a migration that leaves the key: it survives)
-            new, changes = CPC.MC.migrate(cfg, {k: v for k, v in d.items() if k != "SAGUARO_DENSE_F32"})
+        def misses_it(cfg, d, archs):                                # (a migration that leaves the key: it survives)
+            new, changes = CPC.MC.migrate(cfg, {k: v for k, v in d.items() if k != "SAGUARO_DENSE_F32"}, archs)
             return new, changes
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            rc, n_fails, _ = CPC.check_after_update([path], defaults, SCRATCH / "work", migrate=misses_it)
+            rc, n_fails, _ = CPC.check_after_update([path], defaults, SCRATCH / "work", migrate=misses_it,
+                                                   archs=frozenset({"sm_61"}))
         self.assertEqual(rc, 1, out.getvalue())
         self.assertEqual(n_fails, 1)
         self.assertIn("FAIL saguaro-qwen3.8-flash-next-iq3_s.json: SAGUARO_DENSE_F32=1", out.getvalue())
@@ -205,7 +207,8 @@ class AfterTheUpdate(unittest.TestCase):
         # ... and the real migration removes it: a NOTE, rc 0
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            rc, n_fails, _ = CPC.check_after_update([path], defaults, SCRATCH / "work2")
+            rc, n_fails, _ = CPC.check_after_update([path], defaults, SCRATCH / "work2",
+                                                   archs=frozenset({"sm_61"}))
         self.assertEqual((rc, n_fails), (0, 0), out.getvalue())
         self.assertIn("NOTE saguaro-qwen3.8-flash-next-iq3_s.json: SAGUARO_DENSE_F32=1", out.getvalue())
 

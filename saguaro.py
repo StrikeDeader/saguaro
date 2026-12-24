@@ -5356,11 +5356,11 @@ def do_update(a) -> int:
         ren = migrate_renamed_env.changed(ren_changes)
         if ren:
             cfg = ren_cfg
-        # (1.4 P6 item 10, the live-config migration: the env switches the tuning table already gives are
-        #  dropped - the engines inject the same values themselves, setenv(..., 0) - and every key left is
-        #  kept AND reported; the config's old copy is kept beside it.  tools/migrate_live_config.py owns
-        #  the rules; tools/check_production_configs.py is the gate that fails a config still carrying one)
-        live_cfg, live_changes = migrate_live_config.migrate(cfg)
+        # (1.4 P6 item 10, the live-config migration: the env switches the tuning table already gives
+        #  this config's own cards are dropped - the engines inject the same values themselves,
+        #  setenv(..., 0) - and every key left is kept AND reported; the config's old copy is kept beside it.
+        #  tools/migrate_live_config.py owns the rules; tools/check_production_configs.py is the gate that fails a config still carrying one)
+        live_cfg, live_changes = migrate_live_config.migrate(cfg, archs=migrate_live_config.config_archs(cfg))
         live = migrate_live_config.changed(live_changes)
         if live:
             cfg = live_cfg
