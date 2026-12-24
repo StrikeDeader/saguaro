@@ -17,6 +17,8 @@
 #include <vector>
 #if defined(__linux__)
 #include <cstdio>
+#endif
+#if defined(__linux__) || defined(__APPLE__)
 #include <sys/mman.h>
 #endif
 #if !defined(_WIN32)
@@ -30,10 +32,12 @@ namespace strata::core {
 // up to 32 MiB on 64-bit) puts later 16 MiB segments in its heaps, and free() keeps those pages: the Paul gate of
 // 12-18 trimmed "3.75 GiB of idle blocks" at 23:59:22 and `available` stayed 3.89 GiB (1.88 GiB at 23:42:00.000:
 // 8.46 -> 8.41).  The cut-over is glibc's own default M_MMAP_THRESHOLD (128 KiB): what glibc would map before its
-// threshold moves is mapped here always.  Non-Linux: the allocator, as before.
+// threshold moves is mapped here always.  macOS keeps freed large blocks too: 1 GiB in 16 MiB blocks still counted in
+// the process's footprint 10 s after free(), malloc_zone_pressure_relief gave 0 bytes back; munmap gave all of it
+// (macOS 27, 12-24).  Windows: the allocator, as before.
 inline constexpr size_t kBigBlockBytes = 128u << 10;
 inline void* big_block_alloc(size_t n) {
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
     if (n >= kBigBlockBytes) {
         void* p = ::mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) throw std::bad_alloc();
@@ -44,7 +48,7 @@ inline void* big_block_alloc(size_t n) {
 }
 inline void big_block_free(void* p, size_t n) {
     if (p == nullptr) return;
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
     if (n >= kBigBlockBytes) {
         ::munmap(p, n);
         return;

@@ -78,6 +78,8 @@ foreach(src ${SAGUARO_METAL_TESTS})
   add_executable(${t} ${src})
   target_link_libraries(${t} PRIVATE mtl_rt mtl_artifact)
 endforeach()
+target_include_directories(big_block_test PRIVATE ${SAGUARO_ROOT}/include)
+add_test(NAME big_block_test COMMAND big_block_test)
 
 # ---- the device runtime and the engine (mac-design) ---------------------------------------------------------------
 set(METAL_CPP_DIR "" CACHE PATH "metal-cpp headers (https://developer.apple.com/metal/cpp/), e.g. metal-cpp_26")
