@@ -1068,9 +1068,11 @@ class ExpertRamGiveback(unittest.TestCase):
     # the engine's host_make_room, host-compiled with fakes for the RAM reading and the give-way (CPU only)
     FIXTURE = r'''
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <optional>
 #include "saguaro_qfn/core/host_grow_room.hpp"
 struct HostMemoryReading { uint64_t available = 0; uint64_t limit = 0; };
@@ -1099,9 +1101,11 @@ int main(int argc, char** argv) {
         if engine_lines.compiler() is None:
             self.skipTest("a host C++ compiler is needed")
         src = (ROOT / "engines" / "qfn" / "src" / "core" / "layer.cpp").read_text(encoding="utf-8")
-        funct = engine_lines.between(src, "bool host_make_room(uint64_t bytes, bool gate) {", "\n}")
+        funct = engine_lines.between(src, "namespace {\nstd::mutex g_pair_mu;", "}  // namespace\n") + \
+            engine_lines.between(src, "bool host_make_room(uint64_t bytes, bool gate) {", "\n}")
         fixture = self.FIXTURE.replace("FUNCT", funct).replace("BODY", body)
-        return engine_lines.run_fixture(fixture, includes=(str(ROOT / "engines" / "qfn" / "include"),))
+        return engine_lines.run_fixture(fixture, includes=(str(ROOT / "engines" / "qfn" / "include"),),
+                                        extra_flags=("-Wno-unused-function",))   # (pair_grew: the grow's, not called here)
 
     def test_the_line_is_the_one_the_engine_prints(self):
         """(was a pin over layer.cpp's format string; P1 item 7: it runs the engine's own function.)
