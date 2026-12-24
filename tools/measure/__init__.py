@@ -1,0 +1,1 @@
+# tools/measure: read-only measurements over a production install's own logs and records (no server, no GPU).

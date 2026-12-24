@@ -1,0 +1,180 @@
+// src/prefill/mmq_kq_loader.cpp - opens saguaro_kq (src/prefill/mmq_kq_lib.cu), the library with the K-quant MMQ prompt
+// kernels, from the engine's own folder - once, for the first model format that asks for it (moe_mmq.cu's supported()),
+// which the engine does before it sizes the expert cache (src/program/generate.cpp).  Without the library, or with an
+// interface of another version, the K-quants keep the FP16 prompt path and the engine says so once.
+#include "saguaro_qfn/prefill/mmq_kq_abi.hpp"
+#include "saguaro_qfn/prefill/moe_mmq.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
+
+namespace strata::prefill::mmq::kq {
+namespace {
+
+struct Lib {
+    bool ok = false;
+    saguaro_kq_run_fn run = nullptr;
+    // SAGUARO_MMQ_DIRECT=1: saguaro_kq_tab, opened with this library (null: no pointer table for these types)
+    saguaro_kq_tab_has_fn tab_has = nullptr;
+    saguaro_kq_tab_run_fn tab_run = nullptr;
+};
+
+std::string own_folder() {
+#if defined(_WIN32)
+    char p[MAX_PATH] = {};
+    const DWORD n = GetModuleFileNameA(nullptr, p, MAX_PATH);
+    std::string s(p, n);
+    const size_t k = s.find_last_of("\\/");
+    return k == std::string::npos ? std::string() : s.substr(0, k + 1);
+#else
+    char p[4096] = {};
+    const ssize_t n = readlink("/proc/self/exe", p, sizeof(p) - 1);
+    std::string s(p, n > 0 ? (size_t) n : 0);
+    const size_t k = s.find_last_of('/');
+    return k == std::string::npos ? std::string() : s.substr(0, k + 1);
+#endif
+}
+
+void* sym(void* h, const char* name) {
+#if defined(_WIN32)
+    return reinterpret_cast<void*>(GetProcAddress((HMODULE) h, name));
+#else
+    return dlsym(h, name);
+#endif
+}
+
+void* open_path(const std::string& path) {
+#if defined(_WIN32)
+    return (void*) LoadLibraryA(path.c_str());
+#else
+    return dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+
+// SAGUARO_MMQ_DIRECT=1: the pointer-table instances for these types, started on every GPU now (before the expert
+// cache is sized, like saguaro_kq's); without them the resident K-quant experts keep the gather.  =2 (the gathering
+// reference) opens it too, so both arms size the same cache and only the arithmetic path differs.
+void open_tab(Lib& L, int n_dev) {
+    const std::string path = own_folder() + STRATA_KQ_TAB_LIB_NAME;
+    void* h = open_path(path);
+    if (h == nullptr) {
+        std::fprintf(stderr, "saguaro: SAGUARO_MMQ_DIRECT=1: %s not found next to the engine - the K-quant experts are "
+                             "gathered as before\n", STRATA_KQ_TAB_LIB_NAME);
+        return;
+    }
+    const auto abi = (saguaro_kq_abi_fn) sym(h, "saguaro_kq_tab_abi");
+    const auto init = (saguaro_kq_init_fn) sym(h, "saguaro_kq_tab_init");
+    const auto has = (saguaro_kq_tab_has_fn) sym(h, "saguaro_kq_tab_has");
+    const auto run = (saguaro_kq_tab_run_fn) sym(h, "saguaro_kq_tab_run");
+    if (abi == nullptr || init == nullptr || has == nullptr || run == nullptr || abi() / 100000 != STRATA_KQ_ABI_VERSION ||
+        abi() % 100000 != abi_args_size()) {
+        std::fprintf(stderr, "saguaro: SAGUARO_MMQ_DIRECT=1: %s is from another engine version - the K-quant experts are "
+                             "gathered as before\n", path.c_str());
+        return;
+    }
+    int cur = 0;
+    cudaGetDevice(&cur);
+    for (int d = 0; d < n_dev; ++d) {
+        const int e = init(d);
+        if (e != 0) {
+            std::fprintf(stderr, "saguaro: SAGUARO_MMQ_DIRECT=1: %s did not start on GPU %d (CUDA error %d) - the K-quant "
+                                 "experts are gathered as before\n", path.c_str(), d, e);
+            cudaSetDevice(cur);
+            return;
+        }
+    }
+    cudaSetDevice(cur);
+    L.tab_has = has;
+    L.tab_run = run;
+    std::fprintf(stderr, "saguaro: pointer-table K-quant prompt kernels from %s (SAGUARO_MMQ_DIRECT=%d)\n", path.c_str(),
+                 direct_mode());
+}
+
+Lib open_lib() {
+    Lib L;
+    const std::string path = own_folder() + STRATA_KQ_LIB_NAME;
+    void* h = open_path(path);
+    if (h == nullptr) {
+        std::fprintf(stderr, "saguaro: K-quant prompt kernels (SAGUARO_MMQ_KQ, on by default): %s not found next to the engine - "
+                             "these experts take the FP16 prompt path\n", STRATA_KQ_LIB_NAME);
+        return L;
+    }
+    const auto abi = (saguaro_kq_abi_fn) sym(h, "saguaro_kq_abi");
+    const auto init = (saguaro_kq_init_fn) sym(h, "saguaro_kq_init");
+    L.run = (saguaro_kq_run_fn) sym(h, "saguaro_kq_run");
+    if (abi == nullptr || init == nullptr || L.run == nullptr || abi() / 100000 != STRATA_KQ_ABI_VERSION ||
+        abi() % 100000 != abi_args_size()) {
+        std::fprintf(stderr, "saguaro: K-quant prompt kernels: %s is from another engine version - these experts take "
+                             "the FP16 prompt path\n", path.c_str());
+        L.run = nullptr;
+        return L;
+    }
+    // every GPU this engine sees: each context loads the library's kernels now, while the VRAM is still free
+    int n = 0, cur = 0;
+    cudaGetDevice(&cur);
+    if (cudaGetDeviceCount(&n) != cudaSuccess) n = 0;
+    for (int d = 0; d < n; ++d) {
+        const int e = init(d);
+        if (e != 0) {
+            std::fprintf(stderr, "saguaro: K-quant prompt kernels: %s did not start on GPU %d (CUDA error %d) - these "
+                                 "experts take the FP16 prompt path\n", path.c_str(), d, e);
+            L.run = nullptr;
+            cudaSetDevice(cur);
+            return L;
+        }
+    }
+    cudaSetDevice(cur);
+    std::fprintf(stderr, "saguaro: K-quant prompt kernels from %s (SAGUARO_MMQ_KQ)\n", path.c_str());
+    L.ok = true;
+    if (direct_mode() != 0) open_tab(L, n);
+    return L;
+}
+
+const Lib& lib() {
+    static const Lib L = open_lib();
+    return L;
+}
+
+}  // namespace
+
+bool wanted() {
+    static const bool on = [] {
+        const char* v = std::getenv("SAGUARO_MMQ_KQ");
+        return v == nullptr || v[0] != '0';   // on by default since PA9; =0 declines
+    }();
+    return on;
+}
+
+bool available() { return wanted() && lib().ok; }
+
+int run(int type, const void* args, void* stream) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    return lib().ok ? lib().run(dev, type, args, stream) : -1;
+}
+
+bool tab_has(int type) { return available() && lib().tab_has != nullptr && lib().tab_has(type) != 0; }
+
+int tab_run(int type, const void* args, const void* const* ptrs, void* stream) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    return available() && lib().tab_run != nullptr ? lib().tab_run(dev, type, args, ptrs, stream) : -1;
+}
+
+}  // namespace strata::prefill::mmq::kq

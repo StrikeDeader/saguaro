@@ -1,0 +1,152 @@
+// GitHub #36: what a state a slot holds owes a picture request before the request may go on from it
+// (include/saguaro_qfn/program/admit_pics.hpp), and the slot admission's own decision built on it
+// (include/saguaro_qfn/program/admit_reuse.hpp).
+//
+// The case it was written for: with SAGUARO_SLOT_ADMIT (the default) a conversation with a picture was read again
+// from the checkpoint before its first picture on every turn, even for an identical request - 15,270 tokens, 0
+// reused, 10.6 s; after, 15,265 reused, 1.0 s.  Three causes, all here: the reader pool's pre-read matched without
+// the pictures' keys, the slots' own states were skipped for any picture conversation, and the restore dropped the
+// checkpoints that hold pictures.  A picture is its PLACE and its KEY (#2228): the placeholder tokens of two
+// different pictures of the same size are the same tokens, so "same tokens" is not "same picture".
+//
+// Every case is a pure decision on plain figures - no device, no engine, no environment.
+#include "saguaro_qfn/program/admit_pics.hpp"
+
+#include "saguaro_qfn/core/conversation_cache.hpp"   // strata::core::ConversationImageKey (a picture: its place, its key)
+#include "saguaro_qfn/program/admit_reuse.hpp"       // the slot admission's own decision, built on the rules below
+
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+using strata::core::ConversationImageKey;
+using strata::program::admit_pics::imgs_below;
+using strata::program::admit_pics::pre_read_eligible;
+using strata::program::admit_pics::slot_candidate;
+using strata::program::admit_pics::state_matches;
+using strata::program::admit_reuse::pick;
+using strata::program::admit_reuse::Slot;
+
+namespace {
+int checks = 0;
+void check(bool ok, const char* label) {
+    ++checks;
+    if (!ok) { std::fprintf(stderr, "FAIL: %s\n", label); std::exit(1); }
+}
+ConversationImageKey pic(int64_t start, uint64_t hash) { return ConversationImageKey{start, hash}; }
+std::vector<int64_t> prompt(size_t n) {   // distinct tokens, so no two prefixes match by accident
+    std::vector<int64_t> p(n);
+    for (size_t i = 0; i < n; ++i) p[i] = (int64_t) (1000 + i);
+    return p;
+}
+std::vector<int32_t> first(const std::vector<int64_t>& p, size_t k) {
+    std::vector<int32_t> v(k < p.size() ? k : p.size());
+    for (size_t i = 0; i < v.size(); ++i) v[i] = (int32_t) p[i];
+    return v;
+}
+}  // namespace
+
+int main() {
+    const std::vector<int64_t> p = prompt(400);
+    const std::vector<int32_t> ids191 = first(p, 191);
+    const std::vector<int32_t> ids60 = first(p, 60);
+    const std::vector<ConversationImageKey> none;
+    // one picture at token 20 of the prompt, its key h1
+    const std::vector<ConversationImageKey> one{{20, 0xA11CE}};
+    const std::vector<ConversationImageKey> other{{20, 0xBEEF}};   // the same place, another picture
+    const std::vector<ConversationImageKey> two{{20, 0xA11CE}, {300, 0xC0DE}};
+
+    // ---- imgs_below: the keys a state ending at L was written with
+    check(imgs_below(two, 0).empty(), "no key is below token 0");
+    check(imgs_below(two, 21).size() == 1 && imgs_below(two, 21)[0].start == 20, "the key at 20 is below 21");
+    check(imgs_below(two, 20).empty(), "a key AT its end is not below it (the state was written before it)");
+    check(imgs_below(two, 21).size() == 1, "a key at 20 is below 21");
+    check(imgs_below(two, 250).size() == 1, "the key at 300 is not below 250");
+    check(imgs_below(two, 1000).size() == 2, "every key is below the end of the conversation");
+    check(imgs_below(none, 1000).empty(), "a text conversation holds no keys");
+
+    // ---- state_matches: the same picture is reused, another one is not
+    check(state_matches(one, one, 400), "the same picture, the same state: reused");
+    check(!state_matches(one, other, 400), "the same tokens and another picture's key: NOT reused");
+    check(!state_matches(one, none, 400), "a picture state is no source for a text request");
+    check(!state_matches(none, one, 400), "a text state is no source for a picture request");
+    check(state_matches(none, none, 400), "a text request goes on from a text state, as before #36");
+    // a picture replaced in the history: the conversation up to the replacement is still the same one
+    check(!state_matches(two, {{20, 0xA11CE}, {300, 0xFACE}}, 400), "a picture replaced in the history: not reused");
+    check(state_matches(imgs_below(two, 250), {{20, 0xA11CE}, {300, 0xFACE}}, 250),
+          "a state ending before the replaced picture is still the same conversation");
+    // a checkpoint of the picture conversation, and one above the picture
+    check(state_matches(imgs_below(one, 191), one, 191), "the slot's 191-token state carries the picture at 20");
+    check(!state_matches(none, one, 191), "the slot's state before its first picture is no source for the picture");
+
+    // ---- slot_candidate: a text request never takes a picture slot
+    check(!slot_candidate(true, none), "a text request never takes a picture slot");
+    check(slot_candidate(true, one), "a picture request may take a picture slot");
+    check(slot_candidate(false, none), "a text request takes a text slot");
+    check(slot_candidate(false, one), "a picture request may take a text slot (its keys match nothing there)");
+
+    // ---- the saved-file path: the reader pool's pre-read is a text request's
+    check(pre_read_eligible(none), "a text request's file may come from the reader pool's pre-read");
+    check(!pre_read_eligible(one), "a picture request's file is the inline fetch's, which matches its keys");
+
+    // ---- the slot admission's own decision (admit_reuse.hpp), on the rules above
+    {   // the reported case: slot 0 holds turn 1 of a picture conversation, its follow-up goes elsewhere
+        Slot s;
+        s.slot = 0;
+        s.usable = slot_candidate(true, one);
+        s.ids = &ids191;
+        strata::program::admit_reuse::Checkpoint k;
+        k.ids = &ids60;
+        k.images = !state_matches(imgs_below(one, 60), one, 60);   // (not this request's pictures)
+        k.complete = true;
+        s.checks.push_back(k);
+        const auto got = pick(p, false, false, {s});
+        check(got.slot == 0 && got.tokens == 191, "a picture conversation resumes past its first picture");
+        check(got.checkpoint == SIZE_MAX, "and takes the slot's whole conversation, not its shallower checkpoint");
+    }
+    {   // another picture of the same size: the same tokens, another key
+        Slot s;
+        s.slot = 0;
+        s.usable = slot_candidate(true, other);
+        s.ids = state_matches(one, other, (int64_t) ids191.size()) ? &ids191 : nullptr;
+        const auto got = pick(p, false, false, {s});
+        check(got.slot == -1 && got.tokens == 0, "another picture's key: the slot's state is no source");
+    }
+    {   // a text request beside a picture slot
+        Slot s;
+        s.slot = 0;
+        s.usable = slot_candidate(true, none);
+        s.ids = &ids191;
+        const auto got = pick(p, false, false, {s});
+        check(got.slot == -1, "a text request never takes a picture slot");
+    }
+    {   // a checkpoint inside the picture conversation, of the request's own picture
+        Slot s;
+        s.slot = 0;
+        s.usable = slot_candidate(true, one);
+        s.ids = &ids191;
+        strata::program::admit_reuse::Checkpoint k;
+        k.ids = &ids60;
+        k.images = !state_matches(imgs_below(one, 60), one, 60);
+        k.complete = true;
+        s.checks.push_back(k);
+        const auto got = pick(first(p, 100), false, false, {s});
+        check(got.slot == 0 && got.tokens == 60 && got.checkpoint == 0, "the slot's checkpoint of the same picture");
+    }
+    {   // the same, of another picture: the checkpoint is passed over and so is the slot's whole state
+        Slot s;
+        s.slot = 0;
+        s.usable = slot_candidate(true, other);
+        s.ids = state_matches(one, other, (int64_t) ids191.size()) ? &ids191 : nullptr;
+        strata::program::admit_reuse::Checkpoint k;
+        k.ids = &ids60;
+        k.images = !state_matches(imgs_below(one, 60), other, 60);
+        k.complete = true;
+        s.checks.push_back(k);
+        const auto got = pick(first(p, 100), false, false, {s});
+        check(got.slot == -1, "another picture's key: neither the slot nor its checkpoint is a source");
+    }
+
+    std::printf("admit_pics_test: %d checks\n", checks);
+    return 0;
+}

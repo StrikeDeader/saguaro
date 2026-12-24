@@ -1,0 +1,73 @@
+{
+ "exe": "/opt/llm/saguaro/build-hip/qfn/saguaro-qfn",
+ "args": [
+  "--pack",
+  "/opt/llm/models/Qwen4-35B-A3B/pack-ud-q4_k_xl",
+  "--native",
+  "/opt/llm/models/Qwen4-35B-A3B/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "--expert-cache",
+  "auto",
+  "--spec",
+  "3",
+  "--spec-min-p",
+  "0.5",
+  "--mtp",
+  "/opt/llm/models/Qwen4-35B-A3B/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "--prefill",
+  "auto",
+  "--max-context",
+  "1048576",
+  "--kv",
+  "int8",
+  "--kv-resident",
+  "32768",
+  "--vram-reserve-mib",
+  "512",
+  "--session-dir",
+  "/opt/llm/saguaro/var/models/Qwen4-35B-A3B/sessions",
+  "--conversation-cache-mib",
+  "auto",
+  "--conversation-cache-slots",
+  "auto",
+  "--conversation-cache-min-tokens",
+  "1024",
+  "--session-dir-gib",
+  "auto"
+ ],
+ "env": {
+  "SAGUARO_NO_LARGEPAGES": "1",
+  "SAGUARO_MMQ_KQ": "1",
+  "SAGUARO_PARK_FAST": "1",
+  "SAGUARO_ELASTIC_SLOTS": "1",
+  "SAGUARO_ELASTIC_SLOTS_GIVE": "1",
+  "SAGUARO_ELASTIC_IDLE": "1",
+  "SAGUARO_ELASTIC_IDLE_S": "300",
+  "SAGUARO_SLOT_GRID": "6",
+  "SAGUARO_CACHE_MESSAGE_BOUNDARY": "1"
+ },
+ "cwd": "/opt/llm/saguaro/engines/qfn",
+ "tokenizer": "/opt/llm/models/Qwen4-35B-A3B/pack-ud-q4_k_xl/tokenizer",
+ "model_name": "Qwen4-35B-A3B-UD-Q4_K_XL",
+ "arch": "qwen4exp",
+ "gpu": [
+  0
+ ],
+ "sampling": {
+  "temperature": 1.0,
+  "top_p": 0.95,
+  "top_k": 20
+ },
+ "reasoning_effort": "high",
+ "installer": {
+  "family": "qfn",
+  "engine": "saguaro-qfn",
+  "qwen4_model": "35b-a3b",
+  "qwen4_quant": "ud-q4_k_xl",
+  "quant": "UD-Q4_K_XL"
+ },
+ "backend": "hip",
+ "parallel": 2,
+ "port": 8080,
+ "host": "127.0.0.1",
+ "log": "/opt/llm/saguaro/saguaro-qwen4-35b-a3b-ud-q4_k_xl.log"
+}

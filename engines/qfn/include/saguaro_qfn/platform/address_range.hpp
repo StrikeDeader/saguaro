@@ -1,0 +1,64 @@
+// include/saguaro_qfn/platform/address_range.hpp - a reserved address range whose pages are backed only where used: the
+// elastic K/V host copies (layer.cpp's HostPool) reserve the whole context as address space and pin pieces of it.
+// The same four calls as Maya's include/saguaro/core/granule_arena.hpp (reserve_ / back_ / unback_ / unmap_):
+//   Linux / macOS: mmap(MAP_NORESERVE) - a page is backed when the driver's register touches it; madvise(MADV_DONTNEED)
+//   gives it back; munmap.
+//   Windows: VirtualAlloc(MEM_RESERVE) - address only; MEM_COMMIT before a range is registered (cudaHostRegister /
+//   hipHostRegister need committed pages; committing again is a no-op); VirtualFree(MEM_DECOMMIT) gives it back;
+//   VirtualFree(MEM_RELEASE) of the reservation's base.
+#pragma once
+
+#include <cstdint>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
+
+namespace strata::platform {
+
+/// `bytes` of address space, no RAM; nullptr when refused.
+inline void* reserve_range(uint64_t bytes) {
+#if defined(_WIN32)
+    return ::VirtualAlloc(nullptr, (SIZE_T) bytes, MEM_RESERVE, PAGE_READWRITE);
+#else
+    void* m = ::mmap(nullptr, (size_t) bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    return m == MAP_FAILED ? nullptr : m;
+#endif
+}
+
+/// The whole reservation back (`p`: what reserve_range returned).
+inline void release_range(void* p, uint64_t bytes) {
+#if defined(_WIN32)
+    (void) bytes;
+    ::VirtualFree(p, 0, MEM_RELEASE);
+#else
+    ::munmap(p, (size_t) bytes);
+#endif
+}
+
+/// Back [p, p + bytes) before the driver registers it.  Windows commits (zeroed pages); elsewhere nothing to do - the
+/// register faults the pages in.  False: the OS refused (Windows: the commit limit).
+inline bool commit_range(void* p, uint64_t bytes) {
+#if defined(_WIN32)
+    return ::VirtualAlloc(p, (SIZE_T) bytes, MEM_COMMIT, PAGE_READWRITE) != nullptr;
+#else
+    (void) p, (void) bytes;
+    return true;
+#endif
+}
+
+/// Give [p, p + bytes)'s RAM back (after it is unregistered); the addresses stay reserved, read as zero when backed again.
+inline void discard_range(void* p, uint64_t bytes) {
+#if defined(_WIN32)
+    ::VirtualFree(p, (SIZE_T) bytes, MEM_DECOMMIT);
+#else
+    (void) ::madvise(p, (size_t) bytes, MADV_DONTNEED);
+#endif
+}
+
+}  // namespace strata::platform

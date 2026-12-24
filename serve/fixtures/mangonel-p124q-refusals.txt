@@ -1,0 +1,15 @@
+# P124q (mangonel, 2026-11-28): the two live deaths a growing agent chat's next turn caused, as the card's
+# log recorded them (excerpt of the machine-local ref/mangonel-refusals.txt, which .git/info/exclude keeps
+# out of the tree - committed here so the refusal lines' shape the REPORT cites and read_backing_test pins
+# survives as evidence; the 07:49 hang's thread dump is scratch/hang-0749-gdb.txt, also machine-local).
+# Engine-side line, then the server's reaction, then the ERR that ended the engine: "the engine had
+# stopped (exit code 1)".  The 06:35 pair repeats the shape at 196608 held / 202050 reached (slot 0).
+2026-11-28 06:18:11.407 saguaro batch: slot 1: the prompt read failed: prefill: the K/V staging and the backed context hold 163840 cells, the chunk reaches 165888 (its loan was laid out for a shorter read)
+2026-11-28 06:18:11.407 [saguaro] the engine reported an error: prefill: the K/V staging and the backed context hold 163840 cells, the chunk reaches 165888 (its loan was laid out for a shorter read)
+2026-11-28 06:18:11.407 [saguaro] engine said: ERR prefill: the K/V staging and the backed context hold 163840 cells, the chunk reaches 165888 (its loan was laid out for a shorter read)
+2026-11-28 06:18:11.408 [saguaro] done: 0 tokens in 5 s (0.0 tok/s) (error, cancel=False)
+====
+2026-11-28 06:35:34.853 saguaro batch: slot 0: the prompt read failed: prefill: the K/V staging and the backed context hold 196608 cells, the chunk reaches 202050 (its loan was laid out for a shorter read)
+2026-11-28 06:35:34.853 [saguaro] the engine reported an error: prefill: the K/V staging and the backed context hold 196608 cells, the chunk reaches 202050 (its loan was laid out for a shorter read)
+2026-11-28 06:35:34.853 [saguaro] engine said: ERR prefill: the K/V staging and the backed context hold 196608 cells, the chunk reaches 202050 (its loan was laid out for a shorter read)
+2026-11-28 06:35:34.854 [saguaro] done: 0 tokens in 1 s (0.0 tok/s) (error, cancel=False)

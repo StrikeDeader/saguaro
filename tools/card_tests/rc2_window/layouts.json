@@ -1,0 +1,22 @@
+[
+ {
+  "name": "default",
+  "chats": [1, 2],
+  "args": {},
+  "env": {}
+ },
+ {
+  "name": "tp2x2",
+  "chats": [1, 2],
+  "args": {},
+  "env": {},
+  "keys": {"layout": "tp-stages"}
+ },
+ {
+  "name": "tp2x2-ep",
+  "chats": [1, 2],
+  "args": {},
+  "env": {"NEMOCHONK_EP": "1"},
+  "keys": {"layout": "tp-stages"}
+ }
+]

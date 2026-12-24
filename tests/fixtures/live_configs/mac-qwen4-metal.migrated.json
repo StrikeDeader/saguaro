@@ -1,0 +1,56 @@
+{
+ "exe": "/opt/llm/saguaro/build-metal/qfn/saguaro-qfn",
+ "args": [
+  "--pack",
+  "/opt/llm/models/Qwen4-35B-A3B/pack-ud-q4_k_xl",
+  "--native",
+  "/opt/llm/models/Qwen4-35B-A3B/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "--ple-gguf",
+  "/opt/llm/models/Qwen4-35B-A3B/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+  "--expert-profile",
+  "/opt/llm/saguaro/var/models/Qwen4-35B-A3B/expert-profile-qfn-qwen4.bin",
+  "--expert-cache",
+  "64",
+  "--prefill",
+  "auto",
+  "--spec",
+  "2",
+  "--max-context",
+  "1048576",
+  "--mmap-experts",
+  "--session-dir",
+  "/opt/llm/saguaro/var/models/Qwen4-35B-A3B/sessions",
+  "--mtp",
+  "/opt/llm/models/Qwen4-35B-A3B/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+ ],
+ "env": {
+  "SAGUARO_METAL_STREAM": "1",
+  "SAGUARO_METAL_ARENA_GB": "14.4",
+  "SAGUARO_METAL_EXPERT_PROFILE_SAVE": "/opt/llm/saguaro/var/models/Qwen4-35B-A3B/expert-profile-qfn-qwen4.bin"
+ },
+ "cwd": "/opt/llm/saguaro/engines/qfn",
+ "tokenizer": "/opt/llm/models/Qwen4-35B-A3B/pack-ud-q4_k_xl/tokenizer",
+ "model_name": "Qwen4-35B-A3B-UD-Q4_K_XL",
+ "arch": "qwen4exp",
+ "gpu": [
+  0
+ ],
+ "sampling": {
+  "temperature": 1.0,
+  "top_p": 0.95,
+  "top_k": 20
+ },
+ "reasoning_effort": "high",
+ "installer": {
+  "family": "qfn",
+  "engine": "saguaro-qfn",
+  "qwen4_model": "35b-a3b",
+  "qwen4_quant": "ud-q4_k_xl",
+  "quant": "UD-Q4_K_XL"
+ },
+ "backend": "metal",
+ "parallel": 2,
+ "port": 8080,
+ "host": "127.0.0.1",
+ "log": "/opt/llm/saguaro/saguaro-qwen4-35b-a3b-ud-q4_k_xl-metal.log"
+}

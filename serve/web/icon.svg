@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- Saguaro at sunset: line-art stalk and three arms, four points up (the four T4s) -->
+  <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f59e0b"/><stop offset=".55" stop-color="#f2643c"/><stop offset="1" stop-color="#e8508a"/></linearGradient>
+    <path id="la" d="M18.5 19.5V32.5a7.5 7.5 0 0 0 7.5 7.5H30"/>
+    <path id="ra" d="M47 21V30a7 7 0 0 1-7 7H34"/>
+    <path id="tr" d="M32 53.7V9.5"/>
+    <path id="fa" d="M39.5 30V38a5 5 0 0 1-5 5H33"/></defs>
+  <rect width="64" height="64" rx="16" fill="url(#g)"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <use href="#la" stroke="#0f2a1a" stroke-width="7.4"/><use href="#la" stroke="#4f8a4b" stroke-width="4.6"/><use href="#la" stroke="#0f2a1a" stroke-width=".8"/>
+    <g><use href="#ra" stroke="#0f2a1a" stroke-width="7.4"/><use href="#ra" stroke="#4f8a4b" stroke-width="4.6"/><use href="#ra" stroke="#0f2a1a" stroke-width=".8"/></g>
+    <use href="#tr" stroke="#0f2a1a" stroke-width="9"/><use href="#tr" stroke="#4f8a4b" stroke-width="6.2"/>
+    <path d="M30.2 11V53.7M33.8 11V53.7" stroke="#0f2a1a" stroke-width=".8"/>
+    <use href="#fa" stroke="#0f2a1a" stroke-width="7.4"/><use href="#fa" stroke="#4f8a4b" stroke-width="4.6"/><use href="#fa" stroke="#0f2a1a" stroke-width=".8"/>
+    <path d="M10 57.5H54" stroke="#0f2a1a" stroke-width="2"/>
+  </g>
+</svg>

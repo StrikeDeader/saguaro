@@ -1,0 +1,1 @@
+# tools/card_tests/rc2_window/ - the rc2 card window's runner (PLAN-rc2-window-scripts.md).

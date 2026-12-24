@@ -1,0 +1,51 @@
+{
+ "_": "Qwen4 answers as the model writes them after the generation prompt (the cases of llama.cpp PR 33626's tests/test-chat.cpp, Qwen4-35B-A3B.jinja, plus an opencode-shaped and a Hermes-shaped turn): `output` is what the engine produces after the prompt's opening (<think> when thinking is on), `expect` what the server returns.",
+ "tools": [
+  {"type": "function", "function": {"name": "special_function", "description": "I'm special",
+   "parameters": {"type": "object", "properties": {"arg1": {"type": "integer", "description": "The arg."}}, "required": ["arg1"]}}},
+  {"type": "function", "function": {"name": "special_function_with_opt", "description": "I'm special but have optional stuff",
+   "parameters": {"type": "object", "properties": {"arg1": {"type": "integer"}, "arg2": {"type": "integer"}}, "required": ["arg1"]}}},
+  {"type": "function", "function": {"name": "bash", "description": "Run a shell command",
+   "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "timeout": {"type": "integer"}, "description": {"type": "string"}}, "required": ["command", "description"]}}},
+  {"type": "function", "function": {"name": "edit", "description": "Edit a file",
+   "parameters": {"type": "object", "properties": {"filePath": {"type": "string"}, "oldString": {"type": "string"}, "newString": {"type": "string"}, "replaceAll": {"type": "boolean"}}, "required": ["filePath", "oldString", "newString"]}}}
+ ],
+ "cases": [
+  {"name": "thoughts", "request": {"messages": [{"role": "user", "content": "Hey there!"}]},
+   "output": "I'm\nthinking</think>Hello, world!\nWhat's up?",
+   "expect": {"reasoning": "I'm\nthinking", "content": "Hello, world!\nWhat's up?", "calls": []}},
+  {"name": "thinking off", "request": {"messages": [{"role": "user", "content": "Hey there!"}], "chat_template_kwargs": {"enable_thinking": false}},
+   "output": "Hello, world!\nWhat's up?",
+   "expect": {"reasoning": "", "content": "Hello, world!\nWhat's up?", "calls": []}},
+  {"name": "effort off", "request": {"messages": [{"role": "user", "content": "Hey there!"}], "reasoning_effort": "off"},
+   "output": "Hello, world!\nWhat's up?",
+   "expect": {"reasoning": "", "content": "Hello, world!\nWhat's up?", "calls": []}},
+  {"name": "call with thoughts", "request": {"messages": [{"role": "user", "content": "Hey there!"}], "tools": "all"},
+   "output": "I'm\nthinking</think><tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+   "expect": {"reasoning": "I'm\nthinking", "content": "", "calls": [["special_function", {"arg1": 1}]]}},
+  {"name": "parallel calls, thinking off", "request": {"messages": [{"role": "user", "content": "Hey there!"}], "tools": "all", "parallel_tool_calls": true, "chat_template_kwargs": {"enable_thinking": false}},
+   "output": "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=special_function_with_opt>\n<parameter=arg1>\n1\n</parameter>\n<parameter=arg2>\n2\n</parameter>\n</function>\n</tool_call>",
+   "expect": {"reasoning": "", "content": "", "calls": [["special_function", {"arg1": 1}], ["special_function_with_opt", {"arg1": 1, "arg2": 2}]]}},
+  {"name": "text then call", "request": {"messages": [{"role": "user", "content": "Hey there!"}], "tools": "all"},
+   "output": "I'm\nthinking</think>Let me check.<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>",
+   "expect": {"reasoning": "I'm\nthinking", "content": "Let me check.", "calls": [["special_function", {"arg1": 1}]]}},
+  {"name": "opencode bash call", "request": {"messages": [
+      {"role": "system", "content": "You are opencode, an interactive CLI tool that helps users with software engineering tasks."},
+      {"role": "user", "content": "Run the tests in serve/"}], "tools": "all", "reasoning_effort": "high", "stream": true},
+   "output": "The user wants the serve tests run. I'll call bash.</think><tool_call>\n<function=bash>\n<parameter=command>\npython -m unittest discover -s serve -p \"test_*.py\"\n</parameter>\n<parameter=description>\nRun the serve test suite\n</parameter>\n<parameter=timeout>\n600000\n</parameter>\n</function>\n</tool_call>",
+   "expect": {"reasoning": "The user wants the serve tests run. I'll call bash.", "content": "", "calls": [["bash", {"command": "python -m unittest discover -s serve -p \"test_*.py\"", "description": "Run the serve test suite", "timeout": 600000}]]}},
+  {"name": "opencode multi-line edit", "request": {"messages": [{"role": "user", "content": "Rename x to y in a.py"}], "tools": "all"},
+   "output": "One edit.</think><tool_call>\n<function=edit>\n<parameter=filePath>\n/src/a.py\n</parameter>\n<parameter=oldString>\ndef f(x):\n    return x\n</parameter>\n<parameter=newString>\ndef f(y):\n    return y\n</parameter>\n</function>\n</tool_call>",
+   "expect": {"reasoning": "One edit.", "content": "", "calls": [["edit", {"filePath": "/src/a.py", "oldString": "def f(x):\n    return x", "newString": "def f(y):\n    return y"}]]}},
+  {"name": "hermes tool result round trip", "request": {"messages": [
+      {"role": "system", "content": "You are Hermes."},
+      {"role": "user", "content": "What is special_function(1)?"},
+      {"role": "assistant", "content": "", "reasoning_content": "Call it.", "tool_calls": [{"id": "call_a", "type": "function", "function": {"name": "special_function", "arguments": "{\"arg1\": 1}"}}]},
+      {"role": "tool", "tool_call_id": "call_a", "content": "42"}], "tools": "all", "reasoning_effort": "low"},
+   "output": "The tool said 42.</think>special_function(1) is 42.",
+   "expect": {"reasoning": "The tool said 42.", "content": "special_function(1) is 42.", "calls": []}},
+  {"name": "json after thinking", "request": {"messages": [{"role": "user", "content": "Invoice?"}]},
+   "output": "I need to output the invoice details in JSON</think>{\"amount\": 123.45, \"date\": \"2025-12-03\"}",
+   "expect": {"reasoning": "I need to output the invoice details in JSON", "content": "{\"amount\": 123.45, \"date\": \"2025-12-03\"}", "calls": []}}
+ ]
+}

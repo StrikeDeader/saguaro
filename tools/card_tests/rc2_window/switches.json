@@ -1,0 +1,37 @@
+[
+ {
+  "model": "nc",
+  "item": "NEMOCHONK_MMVQ_IL",
+  "off": {"env": {"NEMOCHONK_MMVQ_IL": "0"}},
+  "on": {"env": {"NEMOCHONK_MMVQ_IL": "1"}},
+  "reload": true
+ },
+ {
+  "model": "nc",
+  "item": "NEMOCHONK_GDP_FUSED",
+  "off": {"env": {"NEMOCHONK_GDP_FUSED": "0"}},
+  "on": {"env": {"NEMOCHONK_GDP_FUSED": "1"}},
+  "reload": true
+ },
+ {
+  "model": "nc",
+  "item": "NEMOCHONK_GDP_ROLLBACK",
+  "off": {"env": {"NEMOCHONK_GDP_ROLLBACK": "snapshot"}},
+  "on": {"env": {"NEMOCHONK_GDP_ROLLBACK": "replay"}},
+  "reload": true
+ },
+ {
+  "model": "gl",
+  "item": "SAGUARO_GLM_MMVQ",
+  "off": {"env": {"SAGUARO_GLM_MMVQ": "0"}},
+  "on": {"env": {"SAGUARO_GLM_MMVQ": "1"}},
+  "reload": true
+ },
+ {
+  "model": "gl",
+  "item": "GLM_TP_FUSE",
+  "off": {"env": {"GLM_TP_FUSE": "0"}},
+  "on": {"env": {"GLM_TP_FUSE": "1"}},
+  "reload": true
+ }
+]

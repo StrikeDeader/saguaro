@@ -1,0 +1,50 @@
+{
+ "_": "4x T4: tensor parallel over the four cards, chunk 2048, the experts placed by the learned scores; GPU clocks locked (docs/HY4-FLASH.md). Paths are relative to the Saguaro folder (cwd); the setup writes absolute ones.",
+ "exe": "bin/saguaro-hy4",
+ "args": [
+  "--pack",
+  "models/Hy4-Flash-Maya-S-IQ2_S/pack",
+  "--max-context",
+  "131072",
+  "--tp",
+  "4",
+  "--chunk",
+  "2048",
+  "--reserve-gb",
+  "0.5"
+ ],
+ "env": {
+  "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+  "SAGUARO_HY4_Q4X": "0",
+  "SAGUARO_HY4_Q4X_FILE": "var/Hy4-Flash-Maya-S-IQ2_S/hy4-cpu-lane.txt",
+  "SAGUARO_HY4_ROUTE_FILE": "var/Hy4-Flash-Maya-S-IQ2_S/hy4-prompt-route.txt",
+  "SAGUARO_HY4_DRAFT_FILE": "var/Hy4-Flash-Maya-S-IQ2_S/hy4-drafting.txt",
+  "SAGUARO_HY4_HOT_FILE": "data/hy4-expert-hot-Hy4-Flash-Maya-S.bin",
+  "SAGUARO_HY4_HOT": "1",
+  "SAGUARO_HY4_SLOT_DIR": "var/Hy4-Flash-Maya-S-IQ2_S/sessions",
+  "SAGUARO_HY4_SLOT_GB": "16",
+  "SAGUARO_HY4_VISION_F16": "1"
+ },
+ "cwd": ".",
+ "tokenizer": "models/Hy4-Flash-Maya-S-IQ2_S/pack/tokenizer",
+ "model_name": "Hy4-Flash-Maya-S-IQ2_S",
+ "gpu": [
+  0,
+  1,
+  2,
+  3
+ ],
+ "sampling": {
+  "temperature": 0.9,
+  "top_p": 1.0
+ },
+ "reasoning_effort": "high",
+ "host": "127.0.0.1",
+ "log": "logs/Hy4-Flash-Maya-S-IQ2_S.log",
+ "installer": {
+  "family": "hy4",
+  "quant": "Hy4-Flash-Maya-S",
+  "hy4_quant": "maya-s",
+  "model_dir": "models/Hy4-Flash-Maya-S-IQ2_S"
+ }
+}

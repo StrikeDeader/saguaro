@@ -1,0 +1,607 @@
+# tuning/mm3.toml - the MiniMax-M3.1 family's compiled tuning table source
+# (PLAN-p6-tuning-tomls.md; ref/PLAN-migration.md P6 item 2: "tuning/*.toml for every
+# family with the class tree; capabilities declared per class, not inherited; tuning cuts
+# (CFG-5)"; ARCH 4, 4.1; SPEC CFG-5; DECISIONS D-005, D-001, D-027).
+#
+# Emitted together with the other six family files from one data set: the class tree is
+# hardware (CFG-5) and identical in all seven; tools/test_tuning_tomls.py pins all seven
+# trees identical to each other and to the compiled generator's data
+# (tools/gen_tuning_table.py), and pins every row's values against the C++ sources the
+# `source` lines cite.  Nothing reads these files yet - the engines don't (the plan's
+# "No behaviour change"); P3's resolver and P6's kernel registry (items 3, 6) consume
+# them.  The values' names stay SAGUARO_* until P6 item 5's names.csv classifies them.
+#
+# Layout (schema = 1):
+#   [policy]    the per-family compiled policy constants, each citing its decision
+#   [[class]]   the CFG-5 class tree: id, match, tuning_parent, arch_specific,
+#               tuning_cut, adjusters, [class.capabilities] - all twelve declared per
+#               class, never inherited
+#   [[row]]     the family's compiled default tables as they are today: arch, class,
+#               off_switch, when, source (the lines the values moved from), note,
+#               [row.values]
+
+schema = 1
+family = "mm3"
+
+[policy]
+answer_reserve_cells = 32768   # D-001 "answer_reserve 32K, compiled per family";
+                               # tools/gen_tuning_table.py:33-36 (ARCH 3 ModelSpec)
+recent_s = 120.0               # D-027: ONE compiled recency window for all families
+                               # (DS4's 120 s elastic hold folded in); tools/gen_tuning_table.py:38-46
+
+# ---- the class tree (CFG-5; ARCH 4.1) - identical in all seven family files, pinned ----
+#
+# Capabilities are DECLARED per class and never inherited (CFG-5): every class carries all
+# twelve, the true set below is that class's own declaration.  The tuning_parent link
+# carries TUNING values only (CFG-5); a class may cut a field from the parent (tuning_cut:
+# nv.c61 cuts fp16, CFG-5's own example - sm_61 runs FP16 at 1/64 rate).  The chains are
+# the hardware lineages: NVIDIA Pascal->Turing->Ampere->Ada->Hopper->Blackwell linear;
+# AMD's RDNA lineage chained (rdna2<-rdna3<-rdna35<-rdna4) with gcn5 and cdna roots of
+# their own; Apple M1<-M2<-M3/M4; the CPU feature accumulations.  A root's parent is the
+# backend generic (ARCH 4.1's resolve order ends there).  arch_specific: the `a` classes
+# whose arch-specific (`a`) kernels run only on their exact class (CFG-5).  Adjusters are
+# tuning fields registered on a class (ARCH 4.1); inert on every other class.
+
+[[class]]
+id = "nv.c60"
+match = "sm_60"
+tuning_parent = ""   # root: the backend generic (ARCH 4.1)
+arch_specific = false
+tuning_cut = []
+adjusters = ["pattn_sm60"]   # ARCH 4.1; inert elsewhere
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = false
+mma_f16 = false
+mma_i8 = false
+bf16 = false
+cp_async = false
+fp8 = false
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = false
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = false
+
+[[class]]
+id = "nv.c61"
+match = "sm_61/62"
+tuning_parent = "nv.c60"
+arch_specific = false
+tuning_cut = ["fp16"]   # not taken from the parent (CFG-5)
+adjusters = ["expert_grp"]   # ARCH 4.1; inert elsewhere
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = true
+#   __dp4a is from 6.1 (engines/qfn/include/saguaro_qfn/kernels/dp4a.hpp:7); sm_60 takes the vmad fallback
+mma_f16 = false
+mma_i8 = false
+bf16 = false
+cp_async = false
+fp8 = false
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = false
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = false
+
+[[class]]
+id = "nv.c70"
+match = "sm_70/72"
+tuning_parent = "nv.c61"
+arch_specific = false
+tuning_cut = []
+adjusters = []
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = true
+mma_f16 = true   # Volta's FP16 tensor cores
+mma_i8 = false
+bf16 = false
+cp_async = false
+fp8 = false
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = false
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = false
+
+[[class]]
+id = "nv.c75"
+match = "sm_75"
+tuning_parent = "nv.c70"
+arch_specific = false
+tuning_cut = []
+adjusters = []
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = true
+mma_f16 = true
+mma_i8 = true   # the int8 TC needs sm_75+ (src/ds4/ds4_arch_defaults.cpp:38-40)
+bf16 = false
+cp_async = false
+fp8 = false
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = false
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = false
+
+[[class]]
+id = "nv.c80"
+match = "sm_80/86/87"
+tuning_parent = "nv.c75"
+arch_specific = false
+tuning_cut = []
+adjusters = []
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = true
+mma_f16 = true
+mma_i8 = true
+bf16 = true   # Ampere: BF16 is sm_80+
+cp_async = true   # cp.async is sm_80+
+fp8 = false
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = false
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = false
+
+[[class]]
+id = "nv.c89"
+match = "sm_89"
+tuning_parent = "nv.c80"
+arch_specific = false
+tuning_cut = []
+adjusters = []
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = true
+mma_f16 = true
+mma_i8 = true
+bf16 = true
+cp_async = true
+fp8 = true   # Ada's FP8
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = false
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = false
+
+[[class]]
+id = "nv.c90a"
+match = "sm_90a"
+tuning_parent = "nv.c89"
+arch_specific = true   # the `a` kernels run only on this exact class (CFG-5)
+tuning_cut = []
+adjusters = []
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = true
+mma_f16 = true
+mma_i8 = true
+bf16 = true
+cp_async = true
+fp8 = true
+wgmma_sm90a = true   # the name says it: sm_90a only (CFG-5's `a` class)
+tcgen05_sm100a = false
+wmma_gfx11 = false
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = false
+
+[[class]]
+id = "nv.c100a"
+match = "sm_100a/103a"
+tuning_parent = "nv.c90a"
+arch_specific = true   # the `a` kernels run only on this exact class (CFG-5)
+tuning_cut = []
+adjusters = []
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = true
+mma_f16 = true
+mma_i8 = true
+bf16 = true
+cp_async = true
+fp8 = true
+wgmma_sm90a = false   # sm_100 does not get wgmma_sm90a (ARCH 4.1:417) - declared false, never inherited
+tcgen05_sm100a = true   # the sm_100a/103a tensor-core generation (CFG-5)
+wmma_gfx11 = false
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = false
+
+[[class]]
+id = "nv.c120"
+match = "sm_120/121"
+tuning_parent = "nv.c100a"
+arch_specific = false
+tuning_cut = []
+adjusters = []
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = true
+mma_f16 = true
+mma_i8 = true
+bf16 = true
+cp_async = true
+fp8 = true   # Blackwell consumer's FP8; no wgmma, no tcgen05 (CFG-5 maps tcgen05 to sm_100a/103a)
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = false
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = false
+
+[[class]]
+id = "amd.gcn5"
+match = "gfx900/906"
+tuning_parent = ""   # root: the backend generic (ARCH 4.1)
+arch_specific = false
+tuning_cut = []
+adjusters = []
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = false
+mma_f16 = false
+mma_i8 = false
+bf16 = false
+cp_async = false
+fp8 = false
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = false
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = false
+
+[[class]]
+id = "amd.cdna"
+match = "gfx908/90a/94x"
+tuning_parent = ""   # root: the backend generic (ARCH 4.1)
+arch_specific = false
+tuning_cut = []
+adjusters = []
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = false
+mma_f16 = false
+mma_i8 = false
+bf16 = false
+cp_async = false
+fp8 = false
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = false
+wmma_gfx12 = false
+mfma = true   # CDNA's matrix fused multiply-add (gfx908+)
+simdgroup_mm = false
+
+[[class]]
+id = "amd.rdna2"
+match = "gfx103x"
+tuning_parent = ""   # root: the backend generic (ARCH 4.1)
+arch_specific = false
+tuning_cut = []
+adjusters = []
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = false
+mma_f16 = false
+mma_i8 = false
+bf16 = false
+cp_async = false
+fp8 = false
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = false
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = false
+
+[[class]]
+id = "amd.rdna3"
+match = "gfx110x"
+tuning_parent = "amd.rdna2"
+arch_specific = false
+tuning_cut = []
+adjusters = []
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = false
+mma_f16 = false
+mma_i8 = false
+bf16 = false
+cp_async = false
+fp8 = false
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = true
+#   gfx1100/1101/1102/1103 are in the WMMA list (engines/qfn/include/saguaro_qfn/kernels/gfx_arch.hpp:23-26)
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = false
+
+[[class]]
+id = "amd.rdna35"
+match = "gfx115x"
+tuning_parent = "amd.rdna3"
+arch_specific = false
+tuning_cut = []
+adjusters = []
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = false
+mma_f16 = false
+mma_i8 = false
+bf16 = false
+cp_async = false
+fp8 = false
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = true   # gfx1150/1151 are in the WMMA list (gfx_arch.hpp:23-26)
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = false
+
+[[class]]
+id = "amd.rdna4"
+match = "gfx120x"
+tuning_parent = "amd.rdna35"
+arch_specific = false
+tuning_cut = []
+adjusters = ["q8_packed"]   # ARCH 4.1; inert elsewhere
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = false
+mma_f16 = false
+mma_i8 = false
+bf16 = false
+cp_async = false
+fp8 = false
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = false   # RDNA4 does not get wmma_gfx11 (ARCH 4.1:418) - declared false, never inherited
+wmma_gfx12 = true   # gfx1200/1201 are the gfx12 WMMA targets (gfx_arch.hpp:28-31)
+mfma = false
+simdgroup_mm = false
+
+[[class]]
+id = "apple7"
+match = "M1"
+tuning_parent = ""   # root: the backend generic (ARCH 4.1)
+arch_specific = false
+tuning_cut = []
+adjusters = []
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = false
+mma_f16 = false
+mma_i8 = false
+bf16 = false
+cp_async = false
+fp8 = false
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = false
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = true
+#   the tree's Metal kernels use the simdgroup matrix ops unconditionally (engines/qfn/metal/kernels/mma.metal); the Mac serves QFN's Metal build (ARCH 17.1)
+
+[[class]]
+id = "apple8"
+match = "M2"
+tuning_parent = "apple7"
+arch_specific = false
+tuning_cut = []
+adjusters = []
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = false
+mma_f16 = false
+mma_i8 = false
+bf16 = false
+cp_async = false
+fp8 = false
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = false
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = true   # as apple7 - declared, never inherited (CFG-5)
+
+[[class]]
+id = "apple9"
+match = "M3/M4"
+tuning_parent = "apple8"
+arch_specific = false
+tuning_cut = []
+adjusters = []
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = false
+mma_f16 = false
+mma_i8 = false
+bf16 = false
+cp_async = false
+fp8 = false
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = false
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = true   # as apple7 - declared, never inherited (CFG-5)
+
+[[class]]
+id = "x86.avx1"
+match = ""
+tuning_parent = ""   # root: the backend generic (ARCH 4.1)
+arch_specific = false
+tuning_cut = []
+adjusters = []
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = false
+mma_f16 = false
+mma_i8 = false
+bf16 = false
+cp_async = false
+fp8 = false
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = false
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = false
+
+[[class]]
+id = "x86.avx2"
+match = ""
+tuning_parent = "x86.avx1"
+arch_specific = false
+tuning_cut = []
+adjusters = []
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = false
+mma_f16 = false
+mma_i8 = false
+bf16 = false
+cp_async = false
+fp8 = false
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = false
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = false
+
+[[class]]
+id = "x86.avx512"
+match = ""
+tuning_parent = "x86.avx2"
+arch_specific = false
+tuning_cut = []
+adjusters = []
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = false
+mma_f16 = false
+mma_i8 = false
+bf16 = false
+cp_async = false
+fp8 = false
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = false
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = false
+
+[[class]]
+id = "x86.avx512vnni"
+match = ""
+tuning_parent = "x86.avx512"
+arch_specific = false
+tuning_cut = []
+adjusters = []
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = true
+#   VNNI's vpdpbusd is the byte-dot-product-accumulate role dp4a plays on ARM (src/kernels/cpu/expert.cpp:474's s2_expert_vnni)
+mma_f16 = false
+mma_i8 = false
+bf16 = false
+cp_async = false
+fp8 = false
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = false
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = false
+
+[[class]]
+id = "arm.neon"
+match = ""
+tuning_parent = ""   # root: the backend generic (ARCH 4.1)
+arch_specific = false
+tuning_cut = []
+adjusters = []
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = false
+mma_f16 = false
+mma_i8 = false
+bf16 = false
+cp_async = false
+fp8 = false
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = false
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = false
+
+[[class]]
+id = "arm.dotprod"
+match = ""
+tuning_parent = "arm.neon"
+arch_specific = false
+tuning_cut = []
+adjusters = []
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = true   # ARM's dot product (SDOT/UDOT) is the byte-dot-product instruction
+mma_f16 = false
+mma_i8 = false
+bf16 = false
+cp_async = false
+fp8 = false
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = false
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = false
+
+[[class]]
+id = "arm.i8mm"
+match = ""
+tuning_parent = "arm.dotprod"
+arch_specific = false
+tuning_cut = []
+adjusters = []
+
+[class.capabilities]   # declared, never inherited (CFG-5): all twelve, every class
+dp4a = false
+mma_f16 = false
+mma_i8 = true   # i8mm's SMMLA is the int8 matrix multiply
+bf16 = false
+cp_async = false
+fp8 = false
+wgmma_sm90a = false
+tcgen05_sm100a = false
+wmma_gfx11 = false
+wmma_gfx12 = false
+mfma = false
+simdgroup_mm = false
+
+# ---- the family's rows ----
+#
+# No arch-default table exists for this family today: MiniMax-M3.1's kernel choice is compile-time
+# (src/mm3/mm3_kernels.cu's build-time selection), not an env-injected default. The rows arrive by
+# calibration (CFG-6) and reviewed promotion (D-005), or with the P7 MM3 port.
+
+# No [[row]] entries: nothing to move yet (the report lists what stays compiled and
+# why).  A row joins with the first calibrated or measured value (CFG-6).
+

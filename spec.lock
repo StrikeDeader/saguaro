@@ -1,0 +1,168 @@
+# spec.lock - VER-1/VER-3: one line per DECIDED rule of ref/SPEC-saguaro.md (round 4, D-001..D-039).
+#
+#   <ID>: <test-id> [<test-id>...]   the tests pinned to the rule; a test-id is a path, optionally
+#                                    path::Class.method (Python) or path (a C/C++ test binary); the
+#                                    file carries a `@rule <ID>` tag (VER-3: dropping one fails)
+#   <ID>: pending: Pn                the phase (ref/PLAN-migration.md) whose work lands its tests /
+#                                    gate step (VER-1); CI reports pending but does not fail on it
+#                                    until the phase's exit; the pending list may only shrink
+#   <ID>: process                    the rule's verify is process/review: no test or gate step applies
+#
+# tools/spec/trace.py --check verifies this file (and the tree's @rule tags against it).
+#
+# p3-l1-scenarios (PLAN-p3-l1-scenarios): P3's L1 is the libraries on gpu::fake -
+# runtime/tests/p3_scenarios_test.cpp drives the P3 libraries the way the engine will call them;
+# main() runs on the fakes only after P4 splits generate.cpp (ARCH 0: P3's code is libraries
+# called from main()), so the engine-integrated behaviour is card G4/GM (P4).
+#
+# The P3 rules still pending after this plan, with why (the pending list may only shrink by
+# landing tests - VER-1; these carry no test yet, so their lines stand):
+#   LIFE-2/3/4/6/7/14  the engine's request-lifecycle transitions (admit/restore/read/decode/idle/
+#                       drop) - their tests are the engine/serve-side integration (P4/P5), not P3's
+#                       L1 library scope
+#   LIFE-I1..I4        the architecture invariants (one state per conversation; no copy outside the
+#                       record; every transition logs conv.transition; a pinned prefix is not
+#                       released while borrowed) - proof/review [P] and the engine-side log line
+#   SCHED-2            the lone-conversation solo-speed guarantee - [G] gate, measured on real
+#                       hardware (P5's scheduler work)
+#   DRAFT-3            the drafter state's CONTENT is engine-side (generate.cpp's park path carries
+#                       it); the pause mechanism that carries it is pinned (pause_path_test)
+#   PERS-2/PERS-5      the save path's versioned header and the saved-context-is-a-cache migration
+#                       behaviour - the session/migration territory, not landed in P3's scope
+#   OBS-3/OBS-4        the full /metrics coverage and the load's print sequence - server/engine-side
+#                       (the grow-stall and step-overhead facts are pinned by mem_worker_test; the
+#                       line builders by p3_scenarios_test/load_plan_test/memory_modes_test)
+#   PERF-7             the pointer-table A/B's 0.5 % measurement - GPU-side (the manager's card,
+#                       the release notes); the probe's selection logic is tested by
+#                       runtime/mem/tests/binding_test.cpp (untagged: the measured clause is not
+#                       landed, so the rule stays pending)
+CTX-1: serve/test_batch_admit_fallback.py::BatchAdmitFallback.test_a_refusal_with_another_slot_decoding_waits_and_tries_a_slot_again serve/test_delete_qe_refusals.py
+CTX-2: serve/test_room_wait_bound.py::TooLarge.test_a_prompt_that_cannot_fit_even_alone_is_refused_with_its_sizes serve/test_room_wait_bound.py::TooLarge.test_a_prompt_within_the_context_still_waits_and_is_answered
+CTX-3: runtime/tests/p3_scenarios_test.cpp tests/mem_planner_test.cpp engines/qfn/src/core/load_plan_test.cpp tools/test_setup_plan.py
+CTX-3a: pending: P2
+CTX-4: pending: P7
+CTX-5: pending: P2
+CTX-6: pending: P2
+CTX-7: runtime/tests/p3_scenarios_test.cpp tests/mem_planner_test.cpp engines/qfn/src/core/memory_modes_test.cpp
+CTX-8: tools/test_update_check.py::UpdatePlanCheck.test_a_valid_config_updates_as_before tools/test_update_check.py::UpdatePlanCheck.test_an_invalid_config_at_a_terminal_offers_the_three_choices_and_cancel_restores tools/test_update_check.py::UpdatePlanCheck.test_an_invalid_config_unattended_stops_without_asking
+MEM-1: pending: P2
+MEM-2: pending: P2
+MEM-3: pending: P2
+MEM-4: pending: P2
+MEM-5: runtime/tests/p3_scenarios_test.cpp engines/qfn/tests/core/grow_path_test.cpp engines/qfn/src/program/vlen_loan_test.cpp
+MEM-6: runtime/tests/p3_scenarios_test.cpp runtime/conv/tests/claims_test.cpp engines/qfn/tests/core/grow_path_test.cpp
+MEM-7: engines/qfn/src/core/giveback_policy_test.cpp
+MEM-8: engines/qfn/tests/core/evict_experts_test.cpp
+MEM-9: engines/qfn/src/core/vram_giveway_test.cpp
+MEM-10: pending: P2
+MEM-11: runtime/tests/p3_scenarios_test.cpp engines/qfn/src/core/memory_modes_test.cpp runtime/platform/tests/lock_test.cpp
+MEM-12: engines/qfn/tests/program/loan_room_test.cpp
+MEM-13: runtime/tests/p3_scenarios_test.cpp serve/test_vision_scale_server.py
+MEM-14: runtime/mem/tests/unified_drain_test.cpp
+LIFE-1: pending: P5
+LIFE-2: pending: P3
+LIFE-3: pending: P3
+LIFE-4: pending: P3
+LIFE-5: pending: P5
+LIFE-6: pending: P3
+LIFE-7: pending: P3
+LIFE-8: runtime/tests/p3_scenarios_test.cpp engines/qfn/tests/core/pause_path_test.cpp
+LIFE-9: runtime/tests/p3_scenarios_test.cpp engines/qfn/tests/core/pause_path_test.cpp
+LIFE-10: engines/qfn/src/core/park_policy_test.cpp
+LIFE-11: engines/qfn/src/core/park_policy_test.cpp engines/qfn/src/core/park_release_test.cpp engines/qfn/src/core/giveback_policy_test.cpp
+LIFE-12: tests/session_cap_test.cpp
+LIFE-13: pending: P5
+LIFE-14: pending: P3
+LIFE-15: tests/exit_save_test.cpp
+LIFE-16: engines/qfn/tests/core/device_error_test.cpp
+LIFE-I1: pending: P3
+LIFE-I2: pending: P3
+LIFE-I3: pending: P3
+LIFE-I4: pending: P3
+LIFE-I5: engines/qfn/src/program/admit_reuse_test.cpp engines/qfn/src/program/conv_identity_test.cpp
+LIFE-I6: engines/qfn/src/program/conv_identity_test.cpp
+SCHED-1: pending: P1
+SCHED-2: pending: P3
+SCHED-3: engines/qfn/src/program/conv_identity_test.cpp
+SCHED-4: pending: P5
+SCHED-5: pending: P5
+SCHED-6: pending: P5
+SCHED-7: pending: P5
+SCHED-8: pending: P5
+SCHED-9: runtime/tests/p3_scenarios_test.cpp runtime/sched/tests/displace_test.cpp engines/qfn/tests/core/pause_path_test.cpp
+SCHED-9a: runtime/tests/p3_scenarios_test.cpp runtime/sched/tests/displace_test.cpp engines/qfn/tests/core/pause_path_test.cpp
+SCHED-10: pending: P5
+SCHED-11: runtime/tests/p3_scenarios_test.cpp serve/test_p3_scenarios.py serve/test_unloaded_wait.py serve/test_line_pause.py
+SCHED-11a: pending: P5
+SCHED-12: pending: P1
+SCHED-13: pending: P5
+DRAFT-1: pending: P8
+DRAFT-2: pending: P5
+DRAFT-3: pending: P3
+DET-1: pending: P7
+DET-2: pending: P1
+DET-3: process
+DET-4: runtime/tests/p3_scenarios_test.cpp engines/qfn/tests/core/pause_path_test.cpp
+DET-5: pending: P6
+DET-6: pending: P6
+ERR-1: pending: P5
+ERR-2: pending: P5
+ERR-3: pending: P5
+ERR-4: pending: P5
+ERR-5: pending: P5
+ERR-6: pending: P5
+ERR-7: pending: P5
+ERR-8: serve/test_unloaded_wait.py
+ERR-9: pending: P5
+ERR-10: pending: P5
+ERR-11: pending: P5
+ERR-12: engines/qfn/src/core/load_plan_test.cpp runtime/platform/tests/lock_test.cpp
+ERR-13: pending: P5
+PERS-1: tests/restore_test.cpp
+PERS-2: pending: P3
+PERS-3: tests/session_cap_test.cpp
+PERS-4: tests/exit_save_test.cpp
+PERS-5: pending: P3
+OBS-1: process
+OBS-2: pending: P1
+OBS-3: pending: P3
+OBS-4: pending: P3
+OBS-5: pending: P5
+PERF-1: pending: P1
+PERF-2: pending: P6
+PERF-3: pending: P0
+PERF-4: pending: P1
+PERF-5: process
+PERF-6: pending: P0
+PERF-7: pending: P3
+PERF-8: pending: P0
+PERF-9: runtime/tests/p3_scenarios_test.cpp runtime/mem/tests/host_arena_test.cpp runtime/mem/tests/mem_worker_test.cpp
+PLAT-1: pending: P1
+PLAT-2: pending: P6
+PLAT-3: runtime/exec/tests/choose_test.cpp runtime/exec/tests/comm_test.cpp tools/bench/comm_bench/fake_test.cpp
+PLAT-4: pending: P6
+PLAT-5: runtime/tests/p3_scenarios_test.cpp engines/qfn/src/core/load_plan_test.cpp tools/test_setup_plan.py
+PLAT-6: pending: P1
+PLAT-7: pending: P1
+PLAT-8: pending: P1
+CFG-1: pending: P2
+CFG-2: pending: P2
+CFG-3: pending: P6
+CFG-4: pending: P6
+CFG-5: pending: P6
+CFG-6: pending: P6
+CFG-7: pending: P6
+BLD-1: pending: P1
+BLD-2: pending: P0
+BLD-3: pending: P0
+BLD-4: pending: P1
+BLD-5: pending: P1
+AUTH-1: pending: P5
+AUTH-2: pending: P5
+AUTH-3: process
+VER-1: tools/test_spec_trace.py
+VER-2: process
+VER-3: tools/test_spec_trace.py
+VER-4: pending: P0
+VER-5: process
+VER-6: pending: P0

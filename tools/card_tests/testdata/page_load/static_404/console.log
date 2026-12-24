@@ -1,0 +1,2 @@
+[2578426:2578426:1202/225207.143934:WARNING:sandbox/policy/linux/sandbox_linux.cc:405] InitializeSandbox() called with multiple threads in process gpu-process.
+[2578360:2578360:1202/225207.321235:WARNING:ui/base/idle/idle_linux.cc:111] None of the known D-Bus ScreenSaver services could be used.

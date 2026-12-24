@@ -1,0 +1,40 @@
+[92;1msaguaro-monitor[0m[90m Saguaro 1.2.4-pre[0m                                                                      [92;1m[ Writing · 2   ][0m
+[90mQwen3.8 Flash Next · UD-Q4_K_XL · 4 × Tesla T4 · PCIe Gen3 x16[0m
+
+[90mDECODE · TOK/S                                              PREFILL · TOK/S[0m
+ [92;1m49.6                                                       [0m[96;1m0.0        [0m
+[90m 2 chats · peak   107 · all chats   32.6                    last   70.8 · peak  134k[0m
+ [92m####%#%%%%%%%*=*.==:.%..-=-=:=:-#%%%*####%%@%+++.====:%#%%#%*+*-===#%%%*##*%#@#+++:==-==-*%@%@@@#%%%#%%@%@##-++.===--:#[0m
+ [96m                                                           =.........+=+==..............@#*++.....................-===.[0m
+ [90mTime/token[0m   16.3  [90mVRAM hit[0m   98.4%  [90mMTP kept[0m  30/66   [90mRequests[0m    743
+
+ [90mNOW[0m   [90mWriting[0m  2  [90mReading[0m  0  [90mQueued[0m  0
+ [92mthinking[0m [37mN[0m #11   "Read ./PLAN-u84a-merge.md (and ./ref/ if present) and carry it> [92m  21.7[0m ..........   136/32.0k    0:11
+ [92mthinking[0m [37mN[0m #10   "Read ./REVIEW-BRIEF.md and carry it out. The plan is ./PLAN-ds> [92m  27.9[0m ..........    46/32.0k    0:06
+
+[90m STATE    P #ID   CONVERSATION                                                TURNS    CTX     CACHE   OUT  TOK/S   TIME[0m
+ [92mthinking[0m [37mN[0m #11   "Read ./PLAN-u84a-merge.md (and ./ref/ if present) and car>     6   334k   0.4+3.6   136 [92m  21.7[0m   0:11
+ [92mthinking[0m [37mN[0m #10   "Read ./REVIEW-BRIEF.md and carry it out. The plan is ./PL>    42   105k   0.4+0.9    46 [92m  27.9[0m   0:06
+ [90mIdle    [0m - #5    "Read ./PLAN-u84a-merge.md (and ./ref/ if present) and car>   338   328k   0.4+3.5   448 [90m     -[0m     2m
+ [90mIdle    [0m - #4    "Read ./PLAN-ds4-elastic.md (and ./ref/ if present) and ca>   153   260k   0.4+2.7   469 [90m     -[0m    30m
+ [90mIdle    [0m - #9    "Read ./REVIEW-BRIEF.md and carry it out. The plan is ./PL>    51   121k   0.4+1.0   440 [90m     -[0m    47m
+[90m  +5 more conversations[0m
+
+[90m GPU   LAYERS MEMORY             USED GB LOAD  POWER W   TEMP PCIe MB/s[0m
+ [37mGPU 0 [0m 0-10   [94m#[0m[36m#[0m[93m#[0m[92m############[0m[90m#[0m 15.7/16.0  40% 70.9/70  [97m   58C[0m         2
+ [37mGPU 1 [0m 11-23  [94m#[0m[36m##[0m[93m#[0m[92m############[0m 15.7/16.0  42% 50.4/70  [97m   63C[0m         2
+ [37mGPU 2 [0m 24-35  [94m#[0m[36m#[0m[93m#[0m[92m############[0m[90m#[0m 15.7/16.0  36% 44.6/70  [97m   55C[0m         1
+ [37mGPU 3 [0m 36-47  [94m##[0m[36m#[0m[93m#[0m[95m##[0m[92m##########[0m 15.7/16.0  61% 66.9/70  [97m   61C[0m       288
+[90m All          [0m [94m#[0m[36m##[0m[93m#[0m[92m###########[0m[90m#[0m 62.9/64.0   45%  233/280    63C       293
+
+ [37mEXPERTS[0m  67.9% VRAM [92m#################################[0m[96m###############[0m   61.2 tok/s ·  12.1 ms/tok RAM ·   0.0 tok/s SSD
+ [37mCONTEXT[0m  19.3% 1.62M/8.39M [92m##[0m[96m#######[0m[93m############[0m[30m......................[0m  300k VRAM 1.32M RAM 2.22M parked ×9  4.56M free
+ [37mSYSTEM[0m CPU  46% · RAM 165.3/ 251.9 GB · disk r     3 w     1 MB/s
+
+
+
+
+
+
+
+

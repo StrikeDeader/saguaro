@@ -1,0 +1,173 @@
+{
+ "_": "Inkling-2-Mini (thinkingmachines/Inkling-2-Mini, 26B: 24 layers, layers 6..17 run three times) on saguaro-ik2 (src/ik2, docs/INKLING2-MINI.md; the engine: docs/INKLING2.md): unsloth's UD-Q4_K_XL GGUF at the repo's top - Unsloth's looped layout (general.architecture inkling2: inkling2.num_loops, inkling2.loop.core_start), which saguaro-ik2 reads; the files in Mainline_Support/ (inkling2_loop, llama.cpp master's) are not offered. Experts of layers 0-19 NVFP4 (their original bits), layers 20-23 and the dense weights Q8_0. The drafter: \"drafter\" below (the model's own; drafting auto where it runs - NVIDIA sm_80+ holding every expert, AMD; off on Volta / Turing, the offload path and two GPUs). The file pinned by revision, size and sha256: the setup checks them.",
+ "name": "Inkling-2-Mini-UD-Q4_K_XL",
+ "repo": "unsloth/Inkling-2-Mini-GGUF",
+ "revision": "ae9327c5fbc7333116ba32eee78bb5d2bbefae4f",
+ "folder": "",
+ "license": "Apache 2.0",
+ "about": "UD-Q4_K_XL: NVFP4 experts in layers 0-19, Q8_0 elsewhere; 26B parameters, 8 of 128 experts a token",
+ "vram_gb": 24,
+ "files": {
+  "Inkling-2-Mini-UD-Q4_K_XL.gguf": [
+   17629759456,
+   "e62d463c135ffe283df8d94b279a96ca145ac128b52ce854478613045bf4de15"
+  ]
+ },
+ "gguf": "Inkling-2-Mini-UD-Q4_K_XL.gguf",
+ "vision": {
+  "_": "The pictures: the model's vision tower (llama.cpp's inkling2v projector, BF16) from unsloth's repo (their mmproj-BF16.gguf, kept here under its earlier name: \"hub_names\"; a copy under either name already on the disk is used as it is), read by the image encoder vision-glm (tools/vision/inkling2v_patch.py) when a picture arrives; not with --no-vision.",
+  "repo": "unsloth/Inkling-2-Mini-GGUF",
+  "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+  "folder": "",
+  "hub_names": {
+   "mmproj-Inkling-2-Mini-BF16.gguf": "mmproj-BF16.gguf"
+  },
+  "files": {
+   "mmproj-Inkling-2-Mini-BF16.gguf": [
+    641805760,
+    "2c165c78790e78a3f45a2d1e9e931083e52ee69d45ff2a0dc9c281fdf1a666e7"
+   ]
+  },
+  "legacy_names": [
+   "mmproj-BF16.gguf"
+  ]
+ },
+ "drafter": {
+  "_": "Drafting: Inkling-2-Mini's own drafter (a DSpark-style draft model; Apache 2.0) at a pinned revision, in its two forms, the same drafter in each: unsloth's GGUF of it (llama.cpp's dflash architecture, Q8_0 matrices - on the Hub now as dspark-Inkling-2-Mini-Q8_0_Old.gguf, kept here under its earlier name: \"hub_names\"), which saguaro-ik2 reads on its fastest drafting path (\"default\" and \"amd\": what the setup fetches, on NVIDIA and on AMD - measured on both), and thinkingmachines' mtp.safetensors (BF16, from their repo: \"sources\"), which earlier setups fetched. A whole copy of the GGUF already beside the model (the same size and sha256) is not downloaded again; an earlier setup's mtp.safetensors stays on the disk beside the GGUF the setup then fetches. Read by saguaro-ik2 --draft; not with --drafting off. With --drafting auto the engine measures once on the PC whether it (or the prompt lookup) makes answers faster.",
+  "repo": "unsloth/Inkling-2-Mini-GGUF",
+  "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+  "folder": "",
+  "hub_names": {
+   "dspark-Inkling-2-Mini-Q8_0.gguf": "dspark-Inkling-2-Mini-Q8_0_Old.gguf"
+  },
+  "sources": {
+   "mtp.safetensors": [
+    "thinkingmachines/Inkling-2-Mini",
+    "5703cc202c340ac1bfcaa761345d5fd4cfc1d21c"
+   ]
+  },
+  "license": "Apache 2.0",
+  "files": {
+   "dspark-Inkling-2-Mini-Q8_0.gguf": [
+    402278560,
+    "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773"
+   ],
+   "mtp.safetensors": [
+    635801416,
+    "7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2"
+   ]
+  },
+  "default": "dspark-Inkling-2-Mini-Q8_0.gguf",
+  "amd": "dspark-Inkling-2-Mini-Q8_0.gguf"
+ },
+ "strata": {
+  "_": "Strata's .strata packs of Inkling-2-Mini (strata-engine/Inkling-2-Mini-Strata, Apache 2.0), read by saguaro-ik2 as they are (src/strata_fmt: every weight exactly as Strata's own decode gives it). Each pack folder holds the pack, the repo's tokenizer.json (the GGUFs' tokenizer, table for table) and config.json; pictures and drafting take the vision tower and the drafter as above. experts_gib: the experts as the engine holds them resident (each expert packed); kl: measured here against SQ-20 (the original weights), 2000 tokens of text (tools/ik2/kl.py, RX 9070 XT); kl_published: Strata's own (their test prompts).",
+  "repo": "strata-engine/Inkling-2-Mini-Strata",
+  "revision": "04996a1e2c45009b6a04f2af126cb6bdb2ba3587",
+  "folder": "",
+  "license": "Apache 2.0",
+  "common": {
+   "tokenizer.json": [
+    26178678,
+    "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"
+   ],
+   "config.json": [
+    2722,
+    "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2"
+   ],
+   "special_tokens_map.json": [
+    529,
+    "c16f44b3594563d82743ddb0417a2be1bfe3e2000dfad2da4b8f32554593e1a0"
+   ]
+  },
+  "packs": {
+   "strata-sq-20": {
+    "name": "Inkling-2-Mini-Strata-SQ-20",
+    "file": "Inkling-2-Mini-SQ-20.strata",
+    "size": 19346685952,
+    "sha256": "0bbfd52344f0dd4779a7807b5f73554a812f24c035e6877b63cd0d499f7e1b97",
+    "experts_gib": 14.95,
+    "kl": 0.0,
+    "about": "SQ-20: the original weights bit for bit (NVFP4 experts in layers 0-19, MXFP8 in 20-23, BF16 elsewhere) - made for 24 GB cards",
+    "kl_published": 0.0
+   },
+   "strata-sq-15": {
+    "name": "Inkling-2-Mini-Strata-SQ-15",
+    "file": "Inkling-2-Mini-SQ-15.strata",
+    "size": 14348316672,
+    "sha256": "2ea32eed533afba257e2cbee7b073dc2c3da80fe55d1d2d794779b5498e30737",
+    "experts_gib": 11.52,
+    "kl": 0.0171,
+    "about": "SQ-15: NVFP4 and 3-5-bit experts chosen per expert, 8-bit dense weights - made for 16 GB cards",
+    "kl_published": 0.0089
+   },
+   "strata-sq-10": {
+    "name": "Inkling-2-Mini-Strata-SQ-10",
+    "file": "Inkling-2-Mini-SQ-10.strata",
+    "size": 10471526400,
+    "sha256": "ac4d452ad03e4930abd9d46f9c5eec22b2f75a1da45a1e49bd24ccd58b065934",
+    "experts_gib": 8.18,
+    "kl": 0.0795,
+    "about": "SQ-10: 2-3-bit experts, 8-bit dense weights - made for 12 GB cards",
+    "kl_published": 0.0502
+   }
+  }
+ },
+ "kl": 0.0041,
+ "small": {
+  "_": "Inkling-2-Small (thinkingmachines/Inkling-2-Small, 594B, ~17B active: 48 layers, 8 of 384 experts a token) on the same engine, saguaro-ik2: the GGUF in four shards (llama.cpp PR #32187's layout, general.architecture inkling2) - gate/up experts IQ2_XXS, down IQ1_S / IQ1_M / IQ2_XS / IQ2_XXS by layer, attention Q8_0, attention output and head Q6_K, the embedding Q4_K. Its drafter (the model's own MTP block, BF16, read verbatim: arch inkling2-mtp) and its vision tower (mmproj, F16) from the same repo. Every file pinned by revision, size and sha256: the setup checks them. --model inkling-2-small sets it up (this GGUF where it fits in the PC's VRAM and RAM together, else its smaller one, \"sizes\" below).",
+  "name": "Inkling-2-Small-IQ2_XXS-mix",
+  "quant": "iq2_xxs-mix",
+  "repo": "peasantsmith/Inkling-2-Small-GGUF",
+  "revision": "929dc580eef5d7bbf32c53bcbce1c2280813f3c7",
+  "folder": "",
+  "license": "Apache 2.0",
+  "about": "IQ2_XXS-mix: 2-bit and 1-bit experts, Q8_0 / Q6_K dense weights; 594B parameters, 8 of 384 experts a token",
+  "files": {
+   "Inkling-2-Small-IQ2_XXS-mix-00001-of-00004.gguf": [47542073792, "a6db219302258a24624b8fc30d66767d3d940a4c37aacd13e5d65a7822661355"],
+   "Inkling-2-Small-IQ2_XXS-mix-00002-of-00004.gguf": [47737423904, "6142dea565316e1d1f71689fa04ade629f4b71f11d3242e042f0bf7c09c56594"],
+   "Inkling-2-Small-IQ2_XXS-mix-00003-of-00004.gguf": [47672469440, "79ef9c2084c348a5d163f950baf8960a50554c7d245029d383d7875e51e4f43a"],
+   "Inkling-2-Small-IQ2_XXS-mix-00004-of-00004.gguf": [7060083040, "8b819c2bcee20f0176e27356408dafa5481be9562794545e73c9189667bd4d2f"]
+  },
+  "gguf": "Inkling-2-Small-IQ2_XXS-mix-00001-of-00004.gguf",
+  "sizes": {
+   "iq1_s-mix": {
+    "_": "Its smaller GGUF (the same repo, three shards, the same header and layout; experts in fewer bits): the setup's where the IQ2_XXS-mix above does not fit in the PC's VRAM and RAM together; --model inkling-2-small-iq1_s-mix sets it up by name (inkling-2-small-iq2_xxs-mix the one above). The same vision tower and drafter as above.",
+    "name": "Inkling-2-Small-IQ1_S-mix",
+    "repo": "peasantsmith/Inkling-2-Small-GGUF",
+    "revision": "a2df5495e1f01de834aef1d4f8807dac830a0776",
+    "folder": "",
+    "license": "Apache 2.0",
+    "about": "IQ1_S-mix: 1-bit and 2-bit experts, Q8_0 / Q6_K dense weights; 594B parameters, 8 of 384 experts a token",
+    "files": {
+     "Inkling-2-Small-IQ1_S-mix-00001-of-00003.gguf": [44265834752, "60c2eee1690ad4708c430466c3d56aa2fbcdf37193abdf398073e6d1be06dbe3"],
+     "Inkling-2-Small-IQ1_S-mix-00002-of-00003.gguf": [44967140320, "b253703eb2cc3bda458c5b3da86c672602bfa115d33cc7810ddc200f64a5a490"],
+     "Inkling-2-Small-IQ1_S-mix-00003-of-00003.gguf": [40509324448, "49836594594cf219e07be3405cb0d59a7810d9d70fa99d138e12811199d2b37f"]
+    },
+    "gguf": "Inkling-2-Small-IQ1_S-mix-00001-of-00003.gguf"
+   }
+  },
+  "vision": {
+   "_": "The pictures: the model's vision tower (llama.cpp's inkling2 projector, F16) from the same repo, read by saguaro-vision (its Inkling-2-Small projector) only while a request's pictures are encoded - vision on demand, as Inkling-2-Mini's; not with --no-vision.  \"ready\": false would keep the setup from fetching it (pictures off).",
+   "repo": "peasantsmith/Inkling-2-Small-GGUF",
+   "revision": "929dc580eef5d7bbf32c53bcbce1c2280813f3c7",
+   "folder": "",
+   "ready": true,
+   "files": {
+    "mmproj-Inkling-2-Small-F16.gguf": [658222560, "22061516ac3a28b71438b2ecf3f0be3b2451a3bd0fc53f7c481e802c66ec4c8c"]
+   }
+  },
+  "drafter": {
+   "_": "Drafting: Inkling-2-Small's own MTP block (thinkingmachines' mtp.safetensors as a GGUF, its names and BF16 values verbatim: arch inkling2-mtp), on NVIDIA and AMD alike. Read by saguaro-ik2 --draft; not with --drafting off. With --drafting auto the engine measures once on the PC whether it (or the prompt lookup) makes answers faster, and drafting never changes the answers.",
+   "repo": "peasantsmith/Inkling-2-Small-GGUF",
+   "revision": "929dc580eef5d7bbf32c53bcbce1c2280813f3c7",
+   "folder": "",
+   "license": "Apache 2.0",
+   "files": {
+    "Inkling-2-Small-MTP-BF16.gguf": [3423427936, "db9d85f0e779cd51ce653c3d8529610b362252bb0d404b93d747ffe4218202eb"]
+   },
+   "default": "Inkling-2-Small-MTP-BF16.gguf",
+   "amd": "Inkling-2-Small-MTP-BF16.gguf"
+  }
+ }
+}

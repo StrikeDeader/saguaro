@@ -1,0 +1,659 @@
+{
+  "_": "NemoChonk in the stock setup (PLAN-nc-n1-7-setup.md; ref/PLAN-nemochonk.md row N1.7, sections 2/3/6/9; ref/DECISIONS-ken-nemochonk.md Q2/Q10 revised/Q11/Q12 revised; the 12-22 quant menu, PLAN-nc-gl-quant-menu.md). One family, two geometries - Nano (95.2B-A7B) and Flash (422B-A24B). The 12-22 menu: Nano carries the offer - first screen Q2_K + MXFP4 (ggml-org), \"more published files\" unsloth's UD-Q2_K_XL / UD-Q3_K_XL / UD-Q8_K_XL - and Flash is not offered yet (no REPORT shows Flash ran on our engine; the data stays pinned so it returns as published). UD-IQ2_XXS (two IQ4_XS tensors, dense) sits in \"held_types\": IQ4_XS is in moe_types.hpp's type_supported() since nc-gl-quant-types, but the card build's dense path (kernels/mm.cu's MmWeight / nc_ops_gpu.cu's matmul) takes F32 / BF16 / Q8_0 only and does not route IQ4_XS yet - the manager's open decision (REPORT-nc-gl-quant-types.md section 5); UD-IQ3_XXS (six Q3_K expert tensors) left the hold on 12-23 into \"others\", importable as published (the MoE path reads Q3_K on the card); UD-Q4_K_XL left the packs on 12-22 (the same composition as the MXFP4 file) into \"others\". No mmproj downloads - the model host serves no pictures in this release, text only. Every file offered or importable is a published one, pinned by Hugging Face revision and sha256 read from the HF API on 2026-12-20 (the tree entries at each repo's main; the lfs oid is the file's sha256) - Saguaro makes no quant of its own (Q2/Q11), nothing here is re-quantized. The footprint figures are the GGUF headers' own (ref/gguf-headers-nemochonk.md, read by range request - metadata only); the engine's --plan --json (N1.1) is the fit authority once it ships. Per-host defaults are TODO markers until the G3 rows exist (the manager fills them). The licence: the Mistral 5 Ecosystem Open-Weight License (a modified MIT) - LICENSE.mistral5 installs next to the model and the download notice carries condition 2's MaaS / >$1B clause (section 2). The community files (Xylolabs', magnitudedev's, unsloth's other quants) sit in \"others\" as importable as published (--import-model matches them by size and sha256).",
+ "family": "nemochonk",
+ "engine": {
+  "target": "saguaro-model",
+  "exe": "saguaro-model",
+  "planner": true
+ },
+ "license": "Mistral 5 Ecosystem Open-Weight License (a modified MIT; LICENSE.mistral5 next to the model)",
+ "license_files": [
+  "LICENSE.mistral5"
+ ],
+ "notice": [
+  "NemoChonk (Mistral 5 Nano / Flash) is under the Mistral 5 Ecosystem Open-Weight License: LICENSE.mistral5 is installed next to the model.",
+  "A Model-as-a-Service business or an organisation with over $1B in revenue needs Mistral's commercial licence before using it (the licence's condition 2)."
+ ],
+ "models": {
+  "nano": {
+   "name": "NemoChonk-Nano-95B-A7B",
+   "shown": "NemoChonk Nano 95B-A7B",
+   "context_max": 1048576,
+   "packs": {
+    "mxfp4": {
+     "_": "the primary (N1.7: \"ggml-org MXFP4\"): ggml-org's file as published - 53.38 GB, MXFP4 experts (up + down, 47,915,728,896 B) + Q8_0 dense (5,260,836,864 B) + F32/BF16 small parts. The plan's \"(+BF16 parts)\" label matches no published file (ref/gguf-headers-nemochonk.md); the BF16-dense layout is unsloth's UD-Q8_K_XL, a pack of its own below. The download is the model + the shared MTP head: no mmproj - the model host serves no pictures in this release, text only (PLAN-nc-gl-quant-menu 12-22)",
+     "shown": "MXFP4",
+     "blurb": "the primary ggml-org file - MXFP4 experts, Q8_0 dense; best for a big server that holds it whole",
+     "files": [
+      {
+       "role": "model",
+       "name": "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+       "gb": 53.38,
+       "size": 53382640032,
+       "sha256": "ddd9c24d20d8d7b0d7c0a0f20a57f547eb09296ad45817645e0c3a2baa1d6347",
+       "repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+       "revision": "f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b",
+       "folder": ""
+      },
+      {
+       "role": "mtp",
+       "name": "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+       "gb": 3.53,
+       "size": 3530462432,
+       "sha256": "36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19",
+       "repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+       "revision": "f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b",
+       "folder": "",
+       "note": "the MTP layer, self-contained (its own head + embedding); shared by every Nano pack"
+      }
+     ],
+     "weights_bytes": 53363369260,
+     "experts_bytes": 47915728896
+    },
+    "q2_k": {
+     "_": "the small file (the IQ2_M slot: IQ2_M is unpublished - Q12 revised + the nc-n0-7 amendment 64dab8bca): 44.22 GB, per layer the up projections stay MXFP4 and the down projections are Q2_K (\"mixed per layer\"); the dense part identical to the mxfp4 pack's. The download is the model + the shared MTP head: no mmproj - text only in this release",
+     "shown": "Q2_K",
+     "blurb": "the small file - Q2_K experts beside MXFP4 ones; best for one 16 GB card, the experts that do not fit stay in RAM",
+     "files": [
+      {
+       "role": "model",
+       "name": "NemoChonk-Nano-95B-A7B-Preview-Q2_K.gguf",
+       "gb": 44.22,
+       "size": 44222280096,
+       "sha256": "20c1720df89bcddcb00ffb9b27f99baa6473c96080219cee432451ac79b90505",
+       "repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+       "revision": "f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b",
+       "folder": ""
+      },
+      {
+       "role": "mtp",
+       "name": "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+       "gb": 3.53,
+       "size": 3530462432,
+       "sha256": "36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19",
+       "repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+       "revision": "f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b",
+       "folder": "",
+       "note": "the MTP layer, self-contained (its own head + embedding); shared by every Nano pack"
+      }
+     ],
+     "weights_bytes": 44203009324,
+     "experts_bytes": 38755368960
+    },
+    "ud_q2_k_xl": {
+     "_": "unsloth's UD-Q2_K_XL (PLAN-nc-gl-quant-menu 12-22's menu): 38.33 GB - the smallest file the menu offers (the 26.76 GB UD-IQ2_XXS is held below: its two IQ4_XS tensors need nc-gl-quant-types). Offered on the plan's 12-22 ggufhdr.py read of its types against the engine's type_supported(); the header's weight bytes are not on record in the worktree, so the pack carries no weights_bytes / experts_bytes rather than invented ones",
+     "shown": "UD-Q2_K_XL",
+     "blurb": "the smallest file offered; best for a small card or a laptop-class PC",
+     "files": [
+      {
+       "role": "model",
+       "name": "NemoChonk-Nano-95B-A7B-Preview-UD-Q2_K_XL.gguf",
+       "gb": 38.33,
+       "size": 38325811744,
+       "sha256": "fd09188dc98e3e33729367362be9d7287440c0c5a727de7b8f621d54efbad329",
+       "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+       "revision": "230bd63684ec5070de38c6feecec8ce2767de429",
+       "folder": ""
+      },
+      {
+       "role": "mtp",
+       "name": "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+       "gb": 3.53,
+       "size": 3530462432,
+       "sha256": "36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19",
+       "repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+       "revision": "f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b",
+       "folder": "",
+       "note": "the MTP layer, self-contained (its own head + embedding); shared by every Nano pack"
+      }
+     ]
+    },
+    "ud_q3_k_xl": {
+     "_": "unsloth's UD-Q3_K_XL (PLAN-nc-gl-quant-menu 12-22's menu): 49.91 GB - a larger file than UD-Q2_K_XL, closer to the original. Offered on the plan's 12-22 header read against type_supported(); the header's weight bytes are not on record in the worktree, so the pack carries no weights_bytes / experts_bytes rather than invented ones",
+     "shown": "UD-Q3_K_XL",
+     "blurb": "a larger file than UD-Q2_K_XL, closer to the original; best for a 24 GB card",
+     "files": [
+      {
+       "role": "model",
+       "name": "NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf",
+       "gb": 49.91,
+       "size": 49906151968,
+       "sha256": "47fc2bff47fa9bfa7298aac15229bb436e843fd4d1340b29928a1d7f48687821",
+       "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+       "revision": "230bd63684ec5070de38c6feecec8ce2767de429",
+       "folder": ""
+      },
+      {
+       "role": "mtp",
+       "name": "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+       "gb": 3.53,
+       "size": 3530462432,
+       "sha256": "36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19",
+       "repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+       "revision": "f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b",
+       "folder": "",
+       "note": "the MTP layer, self-contained (its own head + embedding); shared by every Nano pack"
+      }
+     ]
+    },
+    "ud_q8_k_xl": {
+     "_": "unsloth's UD-Q8_K_XL - the \"MXFP4 experts, BF16 everything else\" layout (ref/gguf-headers-nemochonk.md): 58.02 GB over two shards - MXFP4 experts 47,915,728,896 + BF16 dense 9,902,751,744 + F32 187,001,404. The largest file offered; the dense part at the original precision. The download is the two shards + the shared MTP head: no mmproj - text only in this release",
+     "shown": "UD-Q8_K_XL",
+     "blurb": "the largest file offered - MXFP4 experts, BF16 dense, the dense part at the original precision; best for a big server",
+     "files": [
+      {
+       "role": "model",
+       "name": "NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf",
+       "gb": 49.96,
+       "size": 49963182176,
+       "sha256": "6ec65a7884ab65aa334d30bdfd8f918a779ee9d35745221f1950abf883701392",
+       "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+       "revision": "230bd63684ec5070de38c6feecec8ce2767de429",
+       "folder": "UD-Q8_K_XL"
+      },
+      {
+       "role": "model",
+       "name": "NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00002-of-00002.gguf",
+       "gb": 8.06,
+       "size": 8061577568,
+       "sha256": "9186494fce5b6b12c1dd8a3dfc8ce05d28cc10bd8b6d5e82c95be21d1b286c26",
+       "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+       "revision": "230bd63684ec5070de38c6feecec8ce2767de429",
+       "folder": "UD-Q8_K_XL"
+      },
+      {
+       "role": "mtp",
+       "name": "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+       "gb": 3.53,
+       "size": 3530462432,
+       "sha256": "36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19",
+       "repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+       "revision": "f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b",
+       "folder": "",
+       "note": "the MTP layer, self-contained (its own head + embedding); shared by every Nano pack"
+      }
+     ],
+     "weights_bytes": 58005482044,
+     "experts_bytes": 47915728896
+    }
+   },
+   "first_screen": [
+    "q2_k",
+    "mxfp4"
+   ],
+   "held_types": {
+    "_": "PLAN-nc-gl-quant-menu (12-22): files whose tensor types the engine does not support yet. UD-IQ2_XXS stays held: its two IQ4_XS tensors are DENSE (attn / mixer) tensors, and the dense path the card build reads (kernels/mm.cu's MmWeight, nc_ops_gpu.cu's matmul) takes F32 / BF16 / Q8_0 only - IQ4_XS is in moe_types.hpp's type_supported() since nc-gl-quant-types (12-23) and the CPU dense path reads it through moe::dense_mm, but the GPU dense dispatcher does not route it to the MoE library's dense kernel yet; wiring that is the manager's open decision (REPORT-nc-gl-quant-types.md section 5). Its dense part also carries Q4_K / Q5_K / Q6_K tensors (ref/gguf-headers-nemochonk.md), which the GPU dense path takes no more than IQ4_XS. UD-IQ3_XXS left the hold on 12-23 (PLAN-int-14w.md): its six Q3_K tensors are EXPERT tensors, the MoE path reads Q3_K on the card too (moe_gpu.cu's expert dispatch), and moe_types.hpp's type_supported() carries Q3_K since nc-gl-quant-types - it is importable as published now (the menu stays as it is). The two Nano mmproj files (mmproj-BF16.gguf / mmproj-F16.gguf) left \"others\" into this hold on 12-23 (REVIEW-RESULT F2; PLAN-int-14w.md: every mmproj stays held - the model host serves no pictures in this release, text only, so no mmproj is offered, downloaded or importable until the host serves pictures), their pins byte-identical to the ones they left. The pins stay on record for the held files' return.",
+    "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+    "revision": "230bd63684ec5070de38c6feecec8ce2767de429",
+     "files": {
+      "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf": [
+       26760020512,
+       "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839"
+      ],
+      "mmproj-BF16.gguf": [
+       3375479264,
+       "6bbdcc3e5c69bc909d19fbd9f7eaaf35096018354398ec723198d932b0b1087b"
+      ],
+      "mmproj-F16.gguf": [
+       3339516384,
+       "35d858593cc3a0e5a235e830a02a1aa01956e7f9ffc515475902eef2ae8776c0"
+      ]
+     }
+   },
+   "others": {
+    "unsloth": {
+     "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+     "revision": "230bd63684ec5070de38c6feecec8ce2767de429",
+     "license": "Mistral 5 Ecosystem Open-Weight License (LICENSE.mistral5)",
+     "files": {
+      "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf": [
+       49524185280,
+       "acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d"
+      ],
+      "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf": [
+       3858659584,
+       "c874ab8b2eac25887ac94889ef1bf966f91945e35f107f020d1f1b84b94ff5c4"
+      ],
+      "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf": [
+       3530492736,
+       "634a6f417421b99bc16e02e1844e55b352406de3adbbd84e4df6fbb536ba69ce"
+      ],
+      "mtp/mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf": [
+       5113063712,
+       "fd94a3c4b2356cc464654dba3e5be4dce522ee69fc35f9d073be4e8e92fc0869"
+      ],
+      "NemoChonk-Nano-95B-A7B-Preview-UD-IQ3_XXS.gguf": [
+       41400149536,
+       "188ff74867fc4e4658269c961164232537bb8a7bc1666b6d91a780c1a5861e29"
+      ]
+     },
+      "_": "unsloth's other Nano quants, importable as published. UD-Q4_K_XL left the packs on 12-22 (PLAN-nc-gl-quant-menu: the same composition as ggml-org's MXFP4 file - MXFP4 experts, Q8_0 dense, no Q4_K tensor - so it is not offered twice); a copy on hand is still matched by --import-model. UD-Q2_K_XL / UD-Q3_K_XL / UD-Q8_K_XL are packs of the menu now, so they are not listed twice here. The two mmproj files left this list into \"held_types\" on 12-23 (REVIEW-RESULT F2; PLAN-int-14w.md: every mmproj stays held - the model host serves no pictures in this release, text only, so nothing of the tower is offered, downloaded or importable until the host serves pictures). UD-IQ3_XXS joined on 12-23 (PLAN-int-14w.md): its six Q3_K tensors are expert tensors, and the MoE path - which reads Q3_K on the card since nc-gl-quant-types - is the path they take."
+    }
+   },
+   "hosts": {
+    "_": "the hosts the per-host offer is judged on (families/qwen4.py's HARDWARE + ref/PLAN-nemochonk.md section 6). \"default\" is a TODO marker until the G3 rows exist; \"named\" names a file a decision already pins (Q12 revised). The figures are the plan's pre-engine estimates - the engine's --plan --json (N1.1) is the fit authority once it ships.",
+    "mangonel": {
+     "cards": [
+      15.0,
+      15.0,
+      15.0,
+      15.0
+     ],
+     "ram_gb": 251,
+     "backend": "cuda",
+     "arch": "sm_75",
+     "said": "4x T4 (58.7 GiB usable): the mxfp4 pack's experts 44.62 GiB + dense all on the cards (the plan's \"all experts resident\" at 1-2 conversations); the q2_k pack leaves ~15 GiB for more conversations' K/V; 1M context's indexer keys 1.16 GiB a conversation in VRAM",
+     "default": {
+      "_": "TODO (G3): the fastest published file that fits and passes the KL bar, picked from the G3 runs on our engine (Ken Q2; PLAN-nc-n1-7-setup.md: the manager fills them)",
+      "pack": null
+     }
+    },
+    "mortar": {
+     "cards": [
+      16.0
+     ],
+     "ram_gb": 96,
+     "backend": "hip",
+     "arch": "gfx1201",
+     "said": "9070 XT 16 GiB (~14.3 usable), 9800X3D AVX-512 lane: dense 4.3 GiB (Q8) + indexer keys 1.16 GiB at 1M + as many experts as fit (~11% MXFP4 slots at 5.2 GiB), the rest on the CPU lane; never pin experts (D-008)",
+     "default": {
+      "_": "TODO (G3): the fastest published file that fits and passes the KL bar, picked from the G3 runs on our engine (Ken Q2; PLAN-nc-n1-7-setup.md: the manager fills them)",
+      "pack": null
+     }
+    },
+    "paul": {
+     "cards": [
+      24.0
+     ],
+     "ram_gb": 32,
+     "backend": "cuda",
+     "arch": "sm_61",
+     "said": "P40 24 GB (~20.8 usable), ~18 GiB of RAM ours: the ud_iq2_xxs pack at <= 256K (dense 4.3 + indexer 0.29 + experts ~16 of ~30 GiB); 1M loads with the over-allocation warning, never refused (Q12)",
+     "default": {
+      "_": "TODO (G3): the fastest published file that fits and passes the KL bar, picked from the G3 runs on our engine (Ken Q2; PLAN-nc-n1-7-setup.md: the manager fills them)",
+      "pack": null
+     },
+     "named": "ud_iq2_xxs (Q12 revised, 2026-12-19; held 12-22 by PLAN-nc-gl-quant-menu.md, still held on 12-23: nc-gl-quant-types landed IQ4_XS in type_supported(), but the file's two IQ4_XS tensors are dense and the card build's dense path does not read them yet - see held_types)"
+    },
+    "mac": {
+     "cards": [
+      24.0
+     ],
+     "ram_gb": 32,
+     "backend": "metal",
+     "arch": "apple",
+     "said": "M2 Max 32 GiB unified (24.5 GiB working set): a small pack mapped + the rest of the experts from SSD (the plan's section 6 Mac row, revised: IQ2_M is unpublished - the small file is the ud_iq2_xxs pack); kernels inside metal-unify (Ken Q14), supported with a warning, never the Mac default",
+     "default": {
+      "_": "TODO (G3): the fastest published file that fits and passes the KL bar, picked from the G3 runs on our engine (Ken Q2; PLAN-nc-n1-7-setup.md: the manager fills them)",
+      "pack": null
+     }
+    }
+   },
+   "state": {
+    "_": "the state a conversation holds (ref/PLAN-nemochonk.md section 3; not from a header)",
+    "kv_bytes_per_token": 4752,
+    "index_keys_bytes_per_token": 1188,
+    "gdp_state_mb": 31.7
+   }
+  },
+  "flash": {
+   "offered": false,
+   "_not_offered": "PLAN-nc-gl-quant-menu (12-22): Flash stays out of the setup's menu until a REPORT shows Flash ran on our engine (the card round is the manager's); the packs, the community files and the pins stay on record so it returns as published. Nano carries the menu meanwhile; --model nemochonk-flash says so and stops",
+   "name": "NemoChonk-Flash-422B-A24B",
+   "shown": "NemoChonk Flash 422B-A24B",
+   "context_max": 1048576,
+   "packs": {
+    "mxfp4": {
+     "_": "the primary (Q10 revised: \"ggml-org MXFP4 233 GB\"): 233.34 GB over three shards - MXFP4 experts 215,620,780,032 B (the plan's \"215.6 GB\") + Q8_0 dense 17,266,089,984 B (its \"17 GB at Q8_0\")",
+     "files": [
+      {
+       "role": "model",
+       "name": "NemoChonk-Flash-422B-A24B-Preview-MXFP4-00001-of-00003.gguf",
+       "gb": 98.85,
+       "size": 98845376256,
+       "sha256": "b99aee8b758e19103b687a1f8404d747ce7c7a60214745b8b0235cc3b8cbc4e9",
+       "repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+       "revision": "0ae3ff0111b4c61970dbc979d863cb626a465179",
+       "folder": ""
+      },
+      {
+       "role": "model",
+       "name": "NemoChonk-Flash-422B-A24B-Preview-MXFP4-00002-of-00003.gguf",
+       "gb": 98.83,
+       "size": 98826193664,
+       "sha256": "7e22b353c5f738161ba0a637bef88ecda761139e3ab076f176ceeb63828cbed6",
+       "repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+       "revision": "0ae3ff0111b4c61970dbc979d863cb626a465179",
+       "folder": ""
+      },
+      {
+       "role": "model",
+       "name": "NemoChonk-Flash-422B-A24B-Preview-MXFP4-00003-of-00003.gguf",
+       "gb": 35.67,
+       "size": 35673117280,
+       "sha256": "b26ae2e422fd06e88257489a2d2ae50cda6ad30cd44469837f7098b9dd18e8b8",
+       "repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+       "revision": "0ae3ff0111b4c61970dbc979d863cb626a465179",
+       "folder": ""
+      },
+      {
+       "role": "mmproj",
+       "name": "mmproj-NemoChonk-Flash-422B-A24B-Preview-Q8_0.gguf",
+       "gb": 1.86,
+       "size": 1856446432,
+       "sha256": "69a40f5f796cc887cc50f19219398a8c3da85df95c0ba2a4fa501af3512e3b4b",
+       "repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+       "revision": "0ae3ff0111b4c61970dbc979d863cb626a465179",
+       "folder": "",
+       "note": "the Pixtral tower (1.7B clip, Q8_0); shared by every Flash pack"
+      },
+      {
+       "role": "mtp",
+       "name": "mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf",
+       "gb": 9.44,
+       "size": 9437354304,
+       "sha256": "93dcf84e61e6549af0ecdb3f218a8ad85c6e13410ad28ffb0d6078e63e4ebf02",
+       "repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+       "revision": "0ae3ff0111b4c61970dbc979d863cb626a465179",
+       "folder": "",
+       "note": "the MTP layer, self-contained; shared by every Flash pack"
+      }
+     ],
+     "weights_bytes": 233325390548,
+     "experts_bytes": 215620780032
+    },
+    "q2_k": {
+     "_": "Q10 revised's \"Q2_K 192 GB\": 192.12 GB over three shards - the same per-layer mix as Nano's Q2_K (up MXFP4 107,810,390,016 B, down Q2_K 66,588,770,304 B) + the Q8_0 dense",
+     "files": [
+      {
+       "role": "model",
+       "name": "NemoChonk-Flash-422B-A24B-Preview-Q2_K-00001-of-00003.gguf",
+       "gb": 80.52,
+       "size": 80524656384,
+       "sha256": "5dbf8a2bd69c76e66c10c4ef4713d6e5aea3de5aefd300ba8e0fbed161f8b51f",
+       "repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+       "revision": "0ae3ff0111b4c61970dbc979d863cb626a465179",
+       "folder": ""
+      },
+      {
+       "role": "model",
+       "name": "NemoChonk-Flash-422B-A24B-Preview-Q2_K-00002-of-00003.gguf",
+       "gb": 79.36,
+       "size": 79360428800,
+       "sha256": "449483bdc904891abcd1753f243c6c767764fd66445abcbae4b9383fd8983022",
+       "repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+       "revision": "0ae3ff0111b4c61970dbc979d863cb626a465179",
+       "folder": ""
+      },
+      {
+       "role": "model",
+       "name": "NemoChonk-Flash-422B-A24B-Preview-Q2_K-00003-of-00003.gguf",
+       "gb": 32.24,
+       "size": 32237982304,
+       "sha256": "1db5c5ee083e4f97c24599c4f020ee9968fbbb75cba424b4261341b18bf552f7",
+       "repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+       "revision": "0ae3ff0111b4c61970dbc979d863cb626a465179",
+       "folder": ""
+      },
+      {
+       "role": "mmproj",
+       "name": "mmproj-NemoChonk-Flash-422B-A24B-Preview-Q8_0.gguf",
+       "gb": 1.86,
+       "size": 1856446432,
+       "sha256": "69a40f5f796cc887cc50f19219398a8c3da85df95c0ba2a4fa501af3512e3b4b",
+       "repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+       "revision": "0ae3ff0111b4c61970dbc979d863cb626a465179",
+       "folder": "",
+       "note": "the Pixtral tower (1.7B clip, Q8_0); shared by every Flash pack"
+      },
+      {
+       "role": "mtp",
+       "name": "mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf",
+       "gb": 9.44,
+       "size": 9437354304,
+       "sha256": "93dcf84e61e6549af0ecdb3f218a8ad85c6e13410ad28ffb0d6078e63e4ebf02",
+       "repo": "ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+       "revision": "0ae3ff0111b4c61970dbc979d863cb626a465179",
+       "folder": "",
+       "note": "the MTP layer, self-contained; shared by every Flash pack"
+      }
+     ],
+     "weights_bytes": 192103770836,
+     "experts_bytes": 174399160320
+    }
+   },
+   "others": {
+    "xylolabs": {
+     "repo": "Xylolabs/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+     "revision": "310933e5b01e8a97345eccd893ec0aa0516c45bd",
+     "license": "Mistral 5 Ecosystem Open-Weight License (LICENSE.mistral5)",
+     "files": {
+      "IQ1_M/NemoChonk-Flash-422B-A24B-Preview-IQ1_M-00001-of-00003.gguf": [
+       35427493792,
+       "178fc9d64e6aa21cfc693483b7780fa2ed9c5d564137408770bf553f961c3fcc"
+      ],
+      "IQ1_M/NemoChonk-Flash-422B-A24B-Preview-IQ1_M-00002-of-00003.gguf": [
+       34527512960,
+       "1f8b3d6a7fffba4e78581ef2ecfa0a036eee9674870faf6be7050940e222f754"
+      ],
+      "IQ1_M/NemoChonk-Flash-422B-A24B-Preview-IQ1_M-00003-of-00003.gguf": [
+       34665431936,
+       "4b4e437e3b4d5e1fe79481b780392c0baf583723e2811b7163089308d90a2ec8"
+      ],
+      "IQ1_S/NemoChonk-Flash-422B-A24B-Preview-IQ1_S-00001-of-00003.gguf": [
+       44782336832,
+       "7a706d8120fb75d170312c89d0c7e8c5602bbf5c7b136ae5cfd9fed2bdd883b8"
+      ],
+      "IQ1_S/NemoChonk-Flash-422B-A24B-Preview-IQ1_S-00002-of-00003.gguf": [
+       44016439584,
+       "c52d05f28826b82baf342ab3dd6fddb78310e6914b9862fc4cea8585aad44c71"
+      ],
+      "IQ1_S/NemoChonk-Flash-422B-A24B-Preview-IQ1_S-00003-of-00003.gguf": [
+       2902302400,
+       "75a1f44cd44abecffe80580500b841f9eb492b0a7476e53a9c7b96653190176c"
+      ],
+      "IQ2_XS/NemoChonk-Flash-422B-A24B-Preview-IQ2_XS-00001-of-00004.gguf": [
+       43652615552,
+       "0fb026cb8a6cfb75f8de094e0dc385c48503b494fcc0507200b50eafdaeaa11d"
+      ],
+      "IQ2_XS/NemoChonk-Flash-422B-A24B-Preview-IQ2_XS-00002-of-00004.gguf": [
+       44960151840,
+       "448d4ed40a2eb7316a0868070e8c251a23f2bd5209f9fc5ed7b4dee10cd40867"
+      ],
+      "IQ2_XS/NemoChonk-Flash-422B-A24B-Preview-IQ2_XS-00003-of-00004.gguf": [
+       43409061184,
+       "5dccb9cf8fd320b04b098672f7b60113baa1aba714971f2c8aff0b752d3fdddc"
+      ],
+      "IQ2_XS/NemoChonk-Flash-422B-A24B-Preview-IQ2_XS-00004-of-00004.gguf": [
+       6195113408,
+       "caff6ad0d0517825db60d3ab6b05120a7c6ca9d0295dd29e53fdacf6ae0cf3e1"
+      ],
+      "IQ2_XXS/NemoChonk-Flash-422B-A24B-Preview-IQ2_XXS-00001-of-00003.gguf": [
+       41416959904,
+       "a9c3dd0d630ebeb0b72e94323c6c9855e7705469b631d14a57ef0aecc5dc689b"
+      ],
+      "IQ2_XXS/NemoChonk-Flash-422B-A24B-Preview-IQ2_XXS-00002-of-00003.gguf": [
+       40693139840,
+       "717846691fff13a1002145c938bc9ac36a7081c86632c0796e52694a3a4a8c10"
+      ],
+      "IQ2_XXS/NemoChonk-Flash-422B-A24B-Preview-IQ2_XXS-00003-of-00003.gguf": [
+       38188668416,
+       "7f2573b4bb40e054c90137dba4109e98a3e2784a36178254a95435a07be54926"
+      ],
+      "IQ3_XXS/NemoChonk-Flash-422B-A24B-Preview-IQ3_XXS-00001-of-00004.gguf": [
+       43792653280,
+       "80cc471cce36809400964c00d082076117d93fd914d7d3d2f9f61592ebaabff7"
+      ],
+      "IQ3_XXS/NemoChonk-Flash-422B-A24B-Preview-IQ3_XXS-00002-of-00004.gguf": [
+       44245675104,
+       "a22d26e0979f00cbe5b2a7545e7da96b6b8e480c9c9a70117ee3bc4493e7f33f"
+      ],
+      "IQ3_XXS/NemoChonk-Flash-422B-A24B-Preview-IQ3_XXS-00003-of-00004.gguf": [
+       44416298688,
+       "379d129153686a7f611ee18a5269cf346461d9f9643d3b754c2a6ea3b7b6461b"
+      ],
+      "IQ3_XXS/NemoChonk-Flash-422B-A24B-Preview-IQ3_XXS-00004-of-00004.gguf": [
+       42756126880,
+       "68140353f8a6661eb9f500b18be6297b96e2b2f140290a27a2b8d03edc2dd546"
+      ],
+      "MXFP4_MOE/NemoChonk-Flash-422B-A24B-Preview-MXFP4_MOE-00001-of-00006.gguf": [
+       42449836416,
+       "e6b784985241718ab94e51e6cc662f7515a47d00feb97b86a24ef52c77e885d7"
+      ],
+      "MXFP4_MOE/NemoChonk-Flash-422B-A24B-Preview-MXFP4_MOE-00002-of-00006.gguf": [
+       44362504128,
+       "f0bf00e6d28ea5e11cd3ce3f5da1779af418c188785a96f712401ef3cb670cf7"
+      ],
+      "MXFP4_MOE/NemoChonk-Flash-422B-A24B-Preview-MXFP4_MOE-00003-of-00006.gguf": [
+       44356935040,
+       "6c9359734a0dfeaabc9b2a56fa08fa9403408dae206ddd2a907082badf044aa9"
+      ],
+      "MXFP4_MOE/NemoChonk-Flash-422B-A24B-Preview-MXFP4_MOE-00004-of-00006.gguf": [
+       44356935040,
+       "115969e839e2cc74bf4aefefcaa87a40c4e660ef7629f57e57758d41ca8c9de2"
+      ],
+      "MXFP4_MOE/NemoChonk-Flash-422B-A24B-Preview-MXFP4_MOE-00005-of-00006.gguf": [
+       44459482976,
+       "fc4bfc1d3534bc88fcfde6fec3c118be3c2a03391e5322e91ba4cf2fc040b15a"
+      ],
+      "MXFP4_MOE/NemoChonk-Flash-422B-A24B-Preview-MXFP4_MOE-00006-of-00006.gguf": [
+       13358481536,
+       "4e5fe50093eb76f8710c600496785bce16584c61c477b5313c48b0c57e19e589"
+      ],
+      "Q3_K_XL/NemoChonk-Flash-422B-A24B-Preview-Q3_K_XL-00001-of-00005.gguf": [
+       42654762304,
+       "dc1e6a45e4e0ad5d571761e2b27a904afcca554d27d79fc2f50a420cf1fe4baf"
+      ],
+      "Q3_K_XL/NemoChonk-Flash-422B-A24B-Preview-Q3_K_XL-00002-of-00005.gguf": [
+       44276117504,
+       "6251a2bcdfce476794ced187e5180b9a9e57abf19cee2699c3ee6f1b28c28a10"
+      ],
+      "Q3_K_XL/NemoChonk-Flash-422B-A24B-Preview-Q3_K_XL-00003-of-00005.gguf": [
+       44002945984,
+       "6bd73bde33bbc3676fb9fb493007e1e310e6ceef627dddd7fa975920ff5ae186"
+      ],
+      "Q3_K_XL/NemoChonk-Flash-422B-A24B-Preview-Q3_K_XL-00004-of-00005.gguf": [
+       44276117504,
+       "b73a101a5d6c4eb4d038631fd4806ecbcbf504ad6f9240d0efda08bd5c9f5e4b"
+      ],
+      "Q3_K_XL/NemoChonk-Flash-422B-A24B-Preview-Q3_K_XL-00005-of-00005.gguf": [
+       21492449824,
+       "22027c035e0e27b0466a4fbedef6a0aadb0a18c823c9440ec6673ca5dd3773ed"
+      ]
+     }
+    },
+    "magnitudedev": {
+     "repo": "magnitudedev/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+     "revision": "10679fb44b8425ab3a9108fc17fd676f6a01fcd2",
+     "license": "Mistral 5 Ecosystem Open-Weight License (LICENSE.mistral5)",
+     "files": {
+      "IQ2_XXS/NemoChonk-Flash-422B-A24B-Preview-IQ2_XXS.gguf": [
+       124725932032,
+       "fa7304a0044a56d541bfe2a5164dc46fece6f37a3676a355621d52ef765dddae"
+      ],
+      "IQ3_XXS/NemoChonk-Flash-422B-A24B-Preview-IQ3_XXS.gguf": [
+       175460233216,
+       "0f1b7311344d173fc0c2a7dce67352b23810b545c0690e85cede2bd9b6f1d94e"
+      ],
+      "MXFP4/NemoChonk-Flash-422B-A24B-Preview-MXFP4-00001-of-00006.gguf": [
+       44434448384,
+       "6eda188caac194eb117db843e01f342238c52ceb7cf42b4e903662573df4f78c"
+      ],
+      "MXFP4/NemoChonk-Flash-422B-A24B-Preview-MXFP4-00002-of-00006.gguf": [
+       43463315456,
+       "6a9b8d4dfe2aa350e3b5adc3581ca226c1b67168c8bc4795388949a7bff134bb"
+      ],
+      "MXFP4/NemoChonk-Flash-422B-A24B-Preview-MXFP4-00003-of-00006.gguf": [
+       42933923840,
+       "d6762ce273223e3367b05abdf800cd36ac264eb83539f7f3488f3f630b045679"
+      ],
+      "MXFP4/NemoChonk-Flash-422B-A24B-Preview-MXFP4-00004-of-00006.gguf": [
+       43270705152,
+       "bc0ad4dea91b2d7410ea075121082439050d741a9a9378ac909291ce387e6354"
+      ],
+      "MXFP4/NemoChonk-Flash-422B-A24B-Preview-MXFP4-00005-of-00006.gguf": [
+       42933923840,
+       "b31e3402c9bb34c175ce907703dca86fc5237241ebc8eeafbfa5c6a99545fbce"
+      ],
+      "MXFP4/NemoChonk-Flash-422B-A24B-Preview-MXFP4-00006-of-00006.gguf": [
+       37857230848,
+       "4dd96ec703ac7b6461bd66609f18f3bc8d8fcc255e2cfddaf353ecf9478adcf6"
+      ],
+      "NemoChonk-Flash-422B-A24B-Preview-MTP.gguf": [
+       6521688064,
+       "3aefc95b8b5cff295229b6d0461f6fd64ed2a0ad57babf6a561792b0a663c6dc"
+      ],
+      "mmproj-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf": [
+       3394326528,
+       "5fd445b8c6d5ad7be46e17f6ff8873a3ba1e07595051cb21bd8fb12ca90674cc"
+      ]
+     }
+    }
+   },
+   "hosts": {
+    "_": "the hosts the per-host offer is judged on (families/qwen4.py's HARDWARE + ref/PLAN-nemochonk.md section 6). \"default\" is a TODO marker until the G3 rows exist; \"named\" names a file a decision already pins (Q12 revised). The figures are the plan's pre-engine estimates - the engine's --plan --json (N1.1) is the fit authority once it ships.",
+    "mangonel": {
+     "cards": [
+      15.0,
+      15.0,
+      15.0,
+      15.0
+     ],
+     "ram_gb": 251,
+     "backend": "cuda",
+     "arch": "sm_75",
+     "said": "4x T4: Flash needs ~248 GB of weights against ~243 GB of RAM capacity + 58.7 GiB of VRAM (the plan's section 9: \"only mangonel can hold it\", 5-8 tok/s ESTIMATE with a Q8-dense published quant + the AVX1 lane); the mxfp4 pack (233.34 GB) or the q2_k pack (192.12 GB) with the experts streamed",
+     "default": {
+      "_": "TODO (G3): the fastest published file that fits and passes the KL bar, picked from the G3 runs on our engine (Ken Q2; PLAN-nc-n1-7-setup.md: the manager fills them)",
+      "pack": null
+     }
+    },
+    "mortar": {
+     "cards": [
+      16.0
+     ],
+     "ram_gb": 96,
+     "backend": "hip",
+     "arch": "gfx1201",
+     "said": "9070 XT 16 GiB: Flash only with SSD streaming (the plan's section 9); not a production candidate on this host",
+     "default": {
+      "_": "TODO (G3): the fastest published file that fits and passes the KL bar, picked from the G3 runs on our engine (Ken Q2; PLAN-nc-n1-7-setup.md: the manager fills them)",
+      "pack": null
+     }
+    },
+    "paul": {
+     "cards": [
+      24.0
+     ],
+     "ram_gb": 32,
+     "backend": "cuda",
+     "arch": "sm_61",
+     "said": "P40 24 GB: Flash only with SSD streaming (the plan's section 9); not a production candidate on this host",
+     "default": {
+      "_": "TODO (G3): the fastest published file that fits and passes the KL bar, picked from the G3 runs on our engine (Ken Q2; PLAN-nc-n1-7-setup.md: the manager fills them)",
+      "pack": null
+     }
+    },
+    "mac": {
+     "cards": [
+      24.0
+     ],
+     "ram_gb": 32,
+     "backend": "metal",
+     "arch": "apple",
+     "said": "M2 Max 32 GiB: Flash does not fit the working set except by heavy SSD streaming; inside metal-unify's scope decision (Ken Q14)",
+     "default": {
+      "_": "TODO (G3): the fastest published file that fits and passes the KL bar, picked from the G3 runs on our engine (Ken Q2; PLAN-nc-n1-7-setup.md: the manager fills them)",
+      "pack": null
+     }
+    }
+   },
+   "state": {
+    "_": "the plan computes the state arithmetic for Nano (ref/PLAN-nemochonk.md section 3); it does not for Flash (its 12 DSA layers and 5632 dim are not in section 3) - Flash's per-token figures are the engine's --plan's answer (N1.1), marked TODO here rather than invented",
+    "kv_bytes_per_token": null,
+    "index_keys_bytes_per_token": null,
+    "gdp_state_mb": null
+   }
+  }
+ }
+}

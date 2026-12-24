@@ -1,0 +1,35 @@
+# tests/fixtures/mem_planner/mac.txt - the Mac production fixture (PLAN-p2-planner-report: "the Mac (M2 Max
+# 32 GiB, Metal, 2 x 512K, parallel 2; numbers from its note: K/V 3 x 524416 cells = 24.6 GB, footprint cap
+# 26.8 GB)").  The model is Qwen4-35B-A3B UD-Q4_K_XL on QFN's Metal engine.
+#
+# Machine (tools/qwen4_fit.py's HARDWARE table, the "M2 Max 32 GB" row + docs/METAL.md): 32 GiB unified - the
+#   pool IS the RAM (the "ram" line records the identity; the planner counts the pool once).  The engine leaves
+#   macOS 7 GiB beside what it holds (METAL.md; DECISIONS D-019's "macOS ~7.5 GB" is the same figure in decimal
+#   GB: 7.5e9 = 6.98 GiB).  recommendedMaxWorkingSetSize 25.0 GiB on a 32 GB M2 Max (qwen4_fit.py's METAL_SHARE
+#   note) - the note's "footprint cap 26.8 GB" is this figure in decimal GB (26843545600 = 26.84 GB, the engine
+#   load line's %.1f; window.cpp's "the engine's %.1f GB footprint cap").  iogpu.wired_limit_mb not raised
+#   (0 - the term does not bind; CTX-3a: the raised limit, read at load).
+#   CTX-3a: capacity = min(pool - OS allowance, working-set size, the raised wired limit).
+# Config: 2 conversations x 524288 context, parallel 2 (the plan's "2 x 512K" - the live context, superseding
+#   the 1M recommendation the old fixture carried; the prior review's open question 1 named this figure as the
+#   one that can change a verdict).
+# Demand: the same model/quant.  Metal's K/V: the note's own figure - 3 x 524416 cells = 24.6 GB, so
+#   24.6e9 / (3 x 524416) = 15636 B/cell (floor; the note's 0.1 GB rounding puts it at 15604-15668, and the
+#   verdict is unchanged across the range - the report records the band).  The old fixture's 13600 (qwen4_fit.py's
+#   metal_kv_gib catalog estimate) is superseded by the engine's own figure.  The reservation: kv_slot_slack 1 -
+#   the note's "3 x" at parallel 2 is (G + 1) slots, the engine's main session beside the batch slots;
+#   kv_cell_slack 128 - 524416 = (524288 + 64)/4*4 + 64, the Metal window's MAXC_ (window.cpp).  The overhead is
+#   the engine's --reserve-gib default 3.0 (qwen4_fit.py's METAL_RESERVE_GIB: compute buffers).  The experts
+#   stream from the SSD into an arena of what the working set leaves (METAL.md: UD-Q4_K_XL streams on 32 GB).
+metal 34359738368 7516192768 26843545600 0
+ram 34359738368
+max_context 524288
+parallel 2
+conversations 2
+weights_must 1407835755
+experts 23311270389
+kv_bytes_per_token 15636
+kv_resident_cells 32768
+kv_slot_slack 1
+kv_cell_slack 128
+overhead_device 3221225472

@@ -1,0 +1,14 @@
+# tools/lint/raw_alloc_allow.txt - the expiring allowlist (MEM-1, SPEC 12-15 S-2, D-039).
+#
+# One entry per line:   path<TAB>phase<TAB>reason
+#   path   - a file, or a directory with a trailing /, under engines/, relative to the repo root
+#   phase  - the milestone that removes the entry
+#   reason - why the raw calls are still there
+#
+# The list only shrinks.  engines/qfn left it in P2 (p2-route-allocs): every qfn allocation and
+# free goes through engines/qfn/include/saguaro_qfn/core/mem_route.hpp, the ledger's boundary for the
+# engine, and the route itself, the HIP name mapping (hip_compat/), the Metal project (metal/,
+# ARCH 17.1) and vendored code (third_party/) are exempt by design, not by an entry here.  Each
+# other engine joins at its P7 port with an entry that names its phase.
+#
+# (no active entries)

@@ -1,0 +1,659 @@
+// app/model_host/host_main.cpp - `saguaro-model` (host_main.hpp has the usage).
+#include "host_main.hpp"
+#include "host_plan.hpp"
+
+#include "saguaro/artifact/gguf_reader.hpp"
+#include "saguaro/platform/protocol_out.hpp"
+#include "saguaro/conv/store.hpp"
+#include "saguaro/mem/planner.hpp"
+#include "saguaro/model/model.hpp"
+#include "saguaro/sched/host_loop.hpp"
+#include "saguaro/serve/engine_server.hpp"
+#include "stop_signals.hpp"
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#ifndef MAYA_VERSION
+#define MAYA_VERSION "0"
+#endif
+
+namespace saguaro::app {
+
+namespace sm = saguaro::model;
+
+namespace {
+
+// A pack's general.architecture -> the family that serves it (the families' own spec headers name both).
+struct ArchFamily {
+    const char* arch;
+    const char* family;
+};
+constexpr ArchFamily kArchFamily[] = {{"nemochonk", "nemochonk"}, {"muse-glimmer", "glimmer"}};
+
+// The host's RAM, bytes (the machine's facts): sysconf's product on POSIX, GlobalMemoryStatusEx on Windows -
+// the same figure engines/qfn's total_physical_memory reads.
+uint64_t total_ram_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    return ::GlobalMemoryStatusEx(&ms) ? (uint64_t) ms.ullTotalPhys : 0;
+#else
+    return (uint64_t) ::sysconf(_SC_PHYS_PAGES) * (uint64_t) ::sysconf(_SC_PAGE_SIZE);
+#endif
+}
+
+struct Args {
+    std::string family, pack, session_dir, mode = "serve", layout, mtp;
+    std::vector<int> devices{0}, numa;
+    std::vector<std::pair<int, int>> p2p;
+    bool p2p_given = false;
+    uint64_t ttm_limit = 0;   // (not a flag: the seat's TTM limit, F11; 0 = none)
+    int parallel = 2, chunk = 512, draft = 0, resident = 4, keep = 64;
+    int64_t max_context = 0, cells = 0, kv_window = -1;   // -1: auto (resolve_window)
+    int turn_token = -1;
+    double save_delay = 120;
+};
+
+std::vector<int> ints(const std::string& s) {
+    std::vector<int> v;
+    std::stringstream ss(s);
+    std::string x;
+    while (std::getline(ss, x, ','))
+        if (!x.empty()) v.push_back(std::atoi(x.c_str()));
+    return v;
+}
+
+int usage() {
+    std::fprintf(stderr,
+                 "usage: saguaro-model --pack <gguf> [--mtp <gguf>] [--family <name>] [--devices 0] [--parallel N] "
+                 "[--max-context N] [--chunk N] [--draft D] [--cells N] [--session-dir D] [--resident N] "
+                 "[--keep N] [--kv-window N] [--numa 0,0,1,1] [--p2p 0-1,2-3|none] [--layout <row>] "
+                 "[--describe | --plan | --serve]\n");
+    return 2;
+}
+
+bool parse(int argc, char** argv, Args& a) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string k = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "saguaro-model: %s needs a value\n", k.c_str());
+                std::exit(usage());
+            }
+            return argv[++i];
+        };
+        if (k == "--family") a.family = next();
+        else if (k == "--pack") a.pack = next();
+        else if (k == "--mtp") a.mtp = next();
+        else if (k == "--devices") a.devices = ints(next());
+        else if (k == "--numa") a.numa = ints(next());
+        else if (k == "--layout") a.layout = next();
+        else if (k == "--p2p") {
+            a.p2p_given = true;
+            std::stringstream ss(next());
+            std::string x;
+            while (std::getline(ss, x, ',')) {
+                const size_t dash = x.find('-');
+                if (x == "none" || x.empty()) continue;
+                if (dash == std::string::npos) {
+                    std::fprintf(stderr, "saguaro-model: --p2p takes pairs a-b (or none), not %s\n", x.c_str());
+                    return false;
+                }
+                a.p2p.push_back({std::atoi(x.substr(0, dash).c_str()), std::atoi(x.substr(dash + 1).c_str())});
+            }
+        }
+        else if (k == "--parallel") a.parallel = std::atoi(next().c_str());
+        else if (k == "--max-context") a.max_context = std::atoll(next().c_str());
+        else if (k == "--chunk") a.chunk = std::atoi(next().c_str());
+        else if (k == "--draft") a.draft = std::atoi(next().c_str());
+        else if (k == "--turn-token") a.turn_token = std::atoi(next().c_str());
+        else if (k == "--save-delay") a.save_delay = std::atof(next().c_str());
+        else if (k == "--cells") a.cells = std::atoll(next().c_str());
+        else if (k == "--kv-window") {
+            a.kv_window = std::atoll(next().c_str());
+            if (a.kv_window < 0) {
+                std::fprintf(stderr, "saguaro-model: --kv-window takes the VRAM window's cells (0: all in VRAM)\n");
+                return false;
+            }
+        }
+        else if (k == "--session-dir") a.session_dir = next();
+        else if (k == "--resident") a.resident = std::atoi(next().c_str());
+        else if (k == "--keep") a.keep = std::atoi(next().c_str());
+        else if (k == "--describe") a.mode = "describe";
+        else if (k == "--plan") a.mode = "plan";
+        else if (k == "--serve") a.mode = "serve";
+        else if (k == "-h" || k == "--help") return false;
+        else {
+            std::fprintf(stderr, "saguaro-model: unknown argument %s\n", k.c_str());
+            return false;
+        }
+    }
+    if (a.devices.empty()) {
+        std::fprintf(stderr, "saguaro-model: --devices names no card\n");
+        return false;
+    }
+    if (!a.numa.empty() && a.numa.size() != a.devices.size()) {
+        std::fprintf(stderr, "saguaro-model: --numa names %zu nodes for %zu devices\n", a.numa.size(), a.devices.size());
+        return false;
+    }
+    return !a.pack.empty();
+}
+
+std::string family_of(const Args& a, std::string& err) {
+    if (!a.family.empty()) return a.family;
+    try {
+        maya::GgufFile g(a.pack);
+        const maya::MetaValue* v = g.get("general.architecture");
+        if (!v) {
+            err = a.pack + " carries no general.architecture - name the family with --family";
+            return "";
+        }
+        for (const ArchFamily& af : kArchFamily)
+            if (v->s == af.arch) return af.family;
+        err = "no registered family serves architecture '" + v->s + "' - name one with --family";
+    } catch (const std::exception& e) {
+        err = std::string("reading ") + a.pack + ": " + e.what();
+    }
+    return "";
+}
+
+const char* tier_name(sm::Tier t) { return t == sm::Tier::vram ? "vram" : t == sm::Tier::host ? "host" : "both"; }
+
+std::string jstr(const std::string& s) {
+    std::string o = "\"";
+    for (char c : s) {
+        if (c == '"' || c == '\\') o += '\\', o += c;
+        else if ((unsigned char) c < 0x20) {
+            char b[8];
+            std::snprintf(b, sizeof b, "\\u%04x", (unsigned) c);
+            o += b;
+        } else o += c;
+    }
+    return o + "\"";
+}
+
+std::string spec_json(const sm::ModelSpec& s) {
+    std::ostringstream o;
+    o << "{\"family\": " << jstr(s.info.family) << ", \"architecture\": " << jstr(s.info.architecture)
+      << ", \"name\": " << jstr(s.info.name) << ", \"trained_context\": " << s.info.trained_context
+      << ", \"vocab\": " << s.info.vocab << ", \"layers\": " << s.info.layers
+      << ", \"answer_reserve\": " << s.answer_reserve << ", \"det\": \""
+      << (s.det == sm::DeterminismClass::E0 ? "E0" : "E1") << "\", \"caps\": {\"read_beside\": "
+      << (s.caps.read_beside ? "true" : "false") << ", \"kv_host_tier\": " << (s.caps.kv_host_tier ? "true" : "false")
+      << ", \"images\": " << (s.caps.images ? "true" : "false") << ", \"drafts\": " << s.caps.drafts.size()
+      << "}, \"must\": [";
+    for (size_t i = 0; i < s.must.size(); ++i)
+        o << (i ? ", " : "") << "{\"name\": " << jstr(s.must[i].name) << ", \"bytes\": " << s.must[i].bytes
+          << ", \"quant\": " << jstr(s.must[i].quant) << ", \"layers\": [" << s.must[i].layers.begin << ", "
+          << s.must[i].layers.end << "]}";
+    o << "], \"experts\": [";
+    for (size_t i = 0; i < s.experts.size(); ++i)
+        o << (i ? ", " : "") << "{\"layers\": [" << s.experts[i].layers.begin << ", " << s.experts[i].layers.end
+          << "], \"n\": " << s.experts[i].n << ", \"bytes_per_expert\": " << s.experts[i].bytes_per_expert
+          << ", \"quant\": " << jstr(s.experts[i].quant) << "}";
+    o << "], \"state\": [";
+    for (size_t i = 0; i < s.state.size(); ++i)
+        o << (i ? ", " : "") << "{\"name\": " << jstr(s.state[i].name) << ", \"tiers\": \""
+          << tier_name(s.state[i].tiers) << "\", \"bytes_per_cell\": " << s.state[i].bytes_per_cell
+          << ", \"fixed_bytes\": " << s.state[i].fixed_bytes << ", \"layers\": [" << s.state[i].layers.begin
+          << ", " << s.state[i].layers.end << "], \"dev\": " << s.state[i].dev << "}";
+    o << "]";
+    if (s.placement) {
+        const sm::Placement& p = *s.placement;
+        o << ", \"placement\": {\"layout\": " << jstr(p.layout) << ", \"logits_dev\": " << p.logits_dev
+          << ", \"devices\": [";
+        for (size_t i = 0; i < p.devices.size(); ++i)
+            o << (i ? ", " : "") << "{\"dev\": " << p.devices[i].dev << ", \"numa\": " << p.devices[i].numa
+              << ", \"role\": " << jstr(p.devices[i].role) << ", \"layers\": [" << p.devices[i].layers.begin << ", "
+              << p.devices[i].layers.end << "], \"weight_bytes\": " << p.devices[i].weight_bytes
+              << ", \"work_bytes\": " << p.devices[i].work_bytes << ", \"slack_bytes\": " << p.devices[i].slack_bytes
+              << ", \"scratch_bytes\": " << p.devices[i].scratch_bytes
+              << ", \"host_bytes\": " << p.devices[i].host_bytes << ", \"cache_slot_bytes\": "
+              << p.devices[i].cache_slot_bytes << ", \"cache_slots\": " << p.devices[i].cache_slots
+              << ", \"cache_min_slots\": " << p.devices[i].cache_min_slots << ", \"cache_stream_bytes\": "
+              << p.devices[i].cache_stream_bytes << ", \"cache_stream_fixed_bytes\": " << p.devices[i].cache_stream_fixed_bytes
+              << ", \"cache_stream_expert_bytes\": " << p.devices[i].cache_stream_expert_bytes
+              << ", \"cache_stream_width\": " << p.devices[i].cache_stream_width << ", \"cache_stream_turns\": "
+              << p.devices[i].cache_stream_turns << "}";
+        o << "], \"notes\": [";
+        for (size_t i = 0; i < p.notes.size(); ++i) o << (i ? ", " : "") << jstr(p.notes[i]);
+        o << "]}";
+    }
+    o << "}";
+    return o.str();
+}
+
+// The spec as the planner's demand: the must weights, the experts, the per-cell parts as K/V bytes per token,
+// the fixed parts and the step's scratch as the per-device overhead.
+mem::ModelDemand demand_of(const sm::ModelSpec& s, int rows, int width) {
+    mem::ModelDemand d;
+    for (const sm::WeightGroup& w : s.must) d.weights_must_bytes += w.bytes;
+    for (const sm::ExpertGroup& e : s.experts) d.expert_bytes += (uint64_t) e.n * e.bytes_per_expert;
+    uint64_t fixed = 0;
+    for (const sm::StatePart& p : s.state) {
+        d.kv_bytes_per_token += p.bytes_per_cell;
+        fixed += p.fixed_bytes;
+    }
+    d.overhead_device_bytes = fixed * (uint64_t) rows +
+                              (uint64_t) rows * (uint64_t) width * (uint64_t) std::max<int64_t>(1, s.info.vocab) * 4;
+    if (s.scratch) d.overhead_device_bytes += s.scratch(sm::StepShape{rows, width});
+    return d;
+}
+
+mem::MachineFacts facts_of(const std::vector<int>& devs, mem::PartMemory& memory, uint64_t ttm_limit) {
+    mem::MachineFacts f;
+    for (int d : devs) {
+        size_t fr = 0, tot = 0;
+        memory.mem_info(d, &fr, &tot);
+        mem::DeviceFact df;
+        df.vram_bytes = tot;
+        f.devices.push_back(df);
+    }
+    f.ram_bytes = total_ram_bytes();
+    ttm_facts(f, ttm_limit);
+    return f;
+}
+
+// The memory plan for the spec: per card from the family's placement (host_plan.hpp), or - a family that places
+// nothing, one card - the pooled demand above.  `why`: the set cannot carry the family at all (no placement for
+// several cards, a placement outside the set); the plan's verdict is the caller's.
+struct HostPlan {
+    mem::PlanResult plan;
+    bool per_card = false;
+    std::string why;
+    CacheFit cache;   // the expert cache per card (a family that reports one)
+    bool ok() const { return plan.valid && cache.why.empty(); }
+    // (the window rule compares the caches at the full context: what is left once the conversations have grown)
+    int64_t slots() const {
+        int64_t n = 0;
+        for (int64_t v : cache.full) n += v;
+        return n;
+    }
+    bool all_cached() const {
+        for (size_t i = 0; i < cache.full.size(); ++i)
+            if (cache.full[i] < cache.all[i]) return false;
+        return true;
+    }
+    bool gives_way() const {   // some card's cache shrinks before the full context
+        for (size_t i = 0; i < cache.full.size(); ++i)
+            if (cache.full[i] < cache.slots[i]) return true;
+        return false;
+    }
+};
+
+HostPlan host_plan(const Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::PartMemory& memory) {
+    HostPlan h;
+    mem::PlanConfig pc;
+    pc.max_context = (uint64_t) ctx;
+    pc.parallel = (uint64_t) a.parallel;
+    if (spec.placement) {
+        mem::ModelDemand d;
+        h.why = card_demand(spec, a.devices, a.parallel, 1 + a.draft, &d, ctx, a.kv_window);
+        if (!h.why.empty()) return h;
+        h.per_card = true;
+        const uint64_t ram = total_ram_bytes();
+        h.plan = mem::plan(card_facts(a.devices, memory, ram, a.ttm_limit), d, pc);
+        // book as used: the conversations start at the Store's first size (initial_cells) and grow; the cache at
+        // load is sized past that, the floor checked at the full context
+        const int64_t cells0 = a.cells > 0 ? a.cells : std::min<int64_t>(ctx, 4096);
+        h.cache = cache_fit(spec, a.devices, h.plan, load_state_bytes(spec, a.devices, a.parallel, cells0));
+        return h;
+    }
+    if (a.devices.size() != 1) {
+        h.why = "family '" + spec.info.family + "' reports no placement, so it serves one card (--devices names " +
+                std::to_string(a.devices.size()) + ")";
+        return h;
+    }
+    h.plan = mem::plan(facts_of(a.devices, memory, a.ttm_limit), demand_of(spec, a.parallel, 1 + a.draft), pc);
+    return h;
+}
+
+// The K/V window when --kv-window is not given: none (every cell in VRAM) when that plan holds; else, for a family
+// with a host tier (caps.kv_host_tier), kAutoWindow cells when that plan holds - the long context costs VRAM only
+// for the window, the rest is host RAM.  QFN has no automatic rule (its setup writes --kv-resident into the config);
+// this one is the host's own, and it never changes a config that fits.
+constexpr int64_t kAutoWindow = 32768;
+
+// With an expert cache (DevicePlace::cache_slots) the window is also taken when every card's experts do not fit
+// beside the whole context's K/V and the window leaves more expert slots (the context's VRAM goes to experts; the
+// old K/V is read from the host tier) - also the host's own rule.
+void resolve_window(Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::PartMemory& memory) {
+    if (a.kv_window >= 0) return;
+    a.kv_window = 0;
+    if (!spec.caps.kv_host_tier || !spec.placement || kAutoWindow >= ctx || !memory.device_backed()) return;
+    const HostPlan full = host_plan(a, spec, ctx, memory);
+    if (!full.why.empty() || !full.per_card) return;
+    if (full.ok() && full.all_cached()) return;
+    a.kv_window = kAutoWindow;
+    const HostPlan win = host_plan(a, spec, ctx, memory);
+    const bool better = win.why.empty() && win.ok() && (!full.ok() || win.slots() > full.slots());
+    if (!better) a.kv_window = 0;   // (the window does not help: the whole context in VRAM, or refuse as before)
+}
+
+wire::Value vint(int64_t i) {
+    wire::Value v;
+    v.t = wire::Value::T::Int;
+    v.i = i;
+    return v;
+}
+wire::Value vstr(const std::string& s) {
+    wire::Value v;
+    v.t = wire::Value::T::Str;
+    v.s = s;
+    return v;
+}
+
+}  // namespace
+
+int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSeat& seat) {
+    Args a;
+    if (!parse(argc, argv, a)) return usage();
+    if (seat.rocm) a.ttm_limit = seat.ttm_limit_bytes ? seat.ttm_limit_bytes : probe_ttm_pinned_limit();
+    if (a.mode == "serve") maya::platform::protocol_init();   // fd 1 for the frames only, before any thread
+    if (a.mode == "serve") block_stop_signals();   // (before any thread: the watcher alone takes them)
+    std::string err;
+    const std::string fam_name = family_of(a, err);
+    const sm::Family* fam = fam_name.empty() ? nullptr : sm::find_family(fam_name);
+    if (!fam && err.empty()) {
+        err = "no family '" + fam_name + "' is registered (registered:";
+        for (const std::string& n : sm::family_names()) err += " " + n;
+        err += ")";
+    }
+    std::unique_ptr<mem::PartMemory> memory = memory_factory();
+    sm::ModelConfig cfg;
+    cfg.pack = a.pack;
+    // the release's separate MTP file (ModelConfig::mtp_pack): --mtp, else mtp-<the pack's file name> beside it
+    // when present (a family whose pack carries its MTP block ignores it).  Glimmer's drafter has its own name
+    // rule (dflash-<pack> beside it, the family's load_pack): no mtp-<name> probe for it
+    cfg.mtp_pack = a.mtp;
+    if (cfg.mtp_pack.empty() && fam_name != "glimmer") {
+        const std::filesystem::path pp(a.pack);
+        const std::filesystem::path side = pp.parent_path() / ("mtp-" + pp.filename().string());
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(side, ec)) cfg.mtp_pack = side.string();
+    }
+    cfg.max_context = a.max_context;
+    cfg.devices = a.devices;
+    cfg.parallel = a.parallel;
+    cfg.drafter = true;   // the drafter's parts are in the layout either way (DRAFT-3); --draft 0 offers none
+    cfg.vision = false;
+    cfg.topology = topology_of(a.devices, a.numa, a.p2p, a.p2p_given, *memory);
+    cfg.layout = a.layout;
+
+    if (a.mode != "serve") {
+        if (!fam) {
+            std::fprintf(stderr, "saguaro-model: %s\n", err.c_str());
+            return 1;
+        }
+        const sm::ModelSpec spec = fam->describe(cfg);
+        std::string out;
+        if (a.mode == "describe") {
+            out = spec_json(spec) + "\n";
+        } else {
+            const int64_t pctx = a.max_context > 0 ? a.max_context : spec.info.trained_context;
+            resolve_window(a, spec, pctx, *memory);
+            if (a.kv_window > 0 && a.kv_window < pctx)
+                std::fprintf(stderr, "saguaro-model: K/V window %lld cells on the cards, the rest in the host tier\n",
+                             (long long) a.kv_window);
+            const HostPlan hp = host_plan(a, spec, pctx, *memory);
+            if (!hp.why.empty()) {
+                std::fprintf(stderr, "saguaro-model: %s\n", hp.why.c_str());
+                return 1;
+            }
+            out = mem::to_json(hp.plan) + "\n";
+            if (hp.per_card && !memory->device_backed()) {
+                std::fprintf(stderr, "saguaro-model: the %s seat knows no card's memory - the per-card lines need the "
+                                     "device build\n", memory->name());
+            } else if (hp.per_card) {
+                std::fprintf(stderr, "%s", card_lines(hp.plan, a.devices).c_str());
+                if (hp.plan.valid) std::fprintf(stderr, "%s", cache_lines(hp.cache, a.devices).c_str());
+                if (!hp.plan.valid) std::fprintf(stderr, "saguaro-model: %s\n", refusal(hp.plan, a.devices).c_str());
+                else if (!hp.cache.why.empty()) std::fprintf(stderr, "saguaro-model: %s\n", hp.cache.why.c_str());
+            }
+        }
+        std::fwrite(out.data(), 1, out.size(), stdout);
+        return 0;
+    }
+
+    // ---- the wire 3 session
+    serve::FrameIO io(0, maya::platform::protocol_fd());
+    serve::EngineServer es(io);
+    wire::Kv caps;
+    caps["batch"] = vint(1);
+    caps["host"] = vstr("saguaro-model");
+    wire::Kv settings;
+    if (!es.handshake(fam ? fam_name : std::string("none"), MAYA_VERSION, "saguaro-model", caps, settings, err)) {
+        std::fprintf(stderr, "[host] %s\n", err.c_str());
+        return 1;
+    }
+    if (!fam) {
+        es.fatal(err);
+        return 1;
+    }
+    const sm::ModelSpec spec = fam->describe(cfg);
+    const int64_t ctx = a.max_context > 0 ? a.max_context : spec.info.trained_context;
+    std::fprintf(stderr, "[host] %s (%s): vocab %lld, context %lld, %zu state parts, %d rows, draft %d\n",
+                 fam_name.c_str(), spec.info.name.c_str(), (long long) spec.info.vocab, (long long) ctx,
+                 spec.state.size(), a.parallel, a.draft);
+    // the K/V window (QFN's --kv-resident): the per-cell Tier::both parts keep --kv-window cells on the card, the
+    // older ones in the host tier; a call's span (the read chunk + the draft width) stays within window / 2
+    resolve_window(a, spec, ctx, *memory);
+    if (a.kv_window > 0 && a.kv_window < ctx) {
+        if (!spec.caps.kv_host_tier) {
+            es.fatal("family '" + fam_name + "' has no host tier for its state (--kv-window needs caps.kv_host_tier)");
+            return 1;
+        }
+        const int64_t span = a.kv_window / 2 - (1 + a.draft) - 1;
+        if (span < 1) {
+            es.fatal("--kv-window " + std::to_string(a.kv_window) + " is too small for draft " + std::to_string(a.draft) +
+                     " (at least " + std::to_string(2 * (a.draft + 3)) + ")");
+            return 1;
+        }
+        if (a.chunk > span) {
+            std::fprintf(stderr, "[host] --chunk %d -> %lld: a read chunk stays within the K/V window's half\n", a.chunk,
+                         (long long) span);
+            a.chunk = (int) span;
+        }
+        std::fprintf(stderr, "[host] K/V window %lld cells on the card, the rest in the host tier (context %lld)\n",
+                     (long long) a.kv_window, (long long) ctx);
+    }
+    // the placement (the family's, over --devices and the facts) and the per-card plan, checked before any load:
+    // a card that does not hold its share refuses the load by name (QFN: the split is priced before load)
+    const HostPlan hp = host_plan(a, spec, ctx, *memory);
+    if (!hp.why.empty()) {
+        es.fatal(hp.why);
+        return 1;
+    }
+    const mem::PlanResult& mp = hp.plan;
+    if (spec.placement) {
+        const sm::Placement& pl = *spec.placement;
+        std::fprintf(stderr, "[host] placement %s, logits on %s\n", pl.layout.c_str(),
+                     pl.logits_dev < 0 ? "the host" : ("card " + std::to_string(pl.logits_dev)).c_str());
+        for (const sm::DevicePlace& d : pl.devices)
+            std::fprintf(stderr, "[host]   card %d (node %d): %s - weights %s, buffers %s, kernel scratch %s, slack %s, "
+                         "pinned host %s\n", d.dev, d.numa, d.role.c_str(), gib(d.weight_bytes).c_str(),
+                         gib(d.work_bytes).c_str(), gib(d.scratch_bytes).c_str(), gib(d.slack_bytes).c_str(),
+                         gib(d.host_bytes).c_str());
+        for (const std::string& n : pl.notes) std::fprintf(stderr, "[host]   note: %s\n", n.c_str());
+    }
+    if (hp.per_card && memory->device_backed()) {
+        std::fprintf(stderr, "%s", card_lines(mp, a.devices).c_str());
+        if (!mp.valid) {
+            es.fatal("the cards do not hold the model: " + refusal(mp, a.devices));
+            return 1;
+        }
+        if (hp.cache.any) std::fprintf(stderr, "%s", cache_lines(hp.cache, a.devices).c_str());
+        if (!hp.cache.why.empty()) {
+            es.fatal("the cards do not hold the expert cache's floor: " + hp.cache.why);
+            return 1;
+        }
+    } else if (hp.per_card) {
+        std::fprintf(stderr, "[host] the %s seat: the per-card lines are not checked\n", memory->name());
+    } else if (!mp.valid) {
+        std::fprintf(stderr, "[host] the memory plan is short (%s) - loading anyway, the family binds its own weights\n",
+                     mp.largest_term.c_str());
+    }
+    // the cache the plan sized (a card that holds every expert: -1, the family's all-on-card default)
+    if (hp.cache.any && memory->device_backed()) {
+        // (a cache that gives way later is a residency from the load on: every card with experts gets its count)
+        cfg.cache_slots.assign(a.devices.size(), -1);
+        for (size_t i = 0; i < a.devices.size(); ++i)
+            if (hp.cache.slot_bytes[i] && (hp.cache.slots[i] < hp.cache.all[i] || hp.gives_way()))
+                // (a card that holds all its experts: whole chunks past them, the family caps at its experts)
+                cfg.cache_slots[i] = hp.cache.slots[i] < hp.cache.all[i] ? hp.cache.slots[i]
+                                                                         : (hp.cache.all[i] + 31) / 32 * 32;
+        cfg.stream_width.assign(a.devices.size(), -1);
+        for (size_t i = 0; i < a.devices.size(); ++i)
+            if (hp.cache.width[i] > 0) cfg.stream_width[i] = hp.cache.width[i];
+    }
+    std::unique_ptr<sm::Model> model = fam->factory(cfg);
+    if (!model) {
+        es.fatal("the family's factory built no model");
+        return 1;
+    }
+    const bool check_use = hp.per_card && memory->device_backed();
+    const std::vector<uint64_t> use0 = check_use ? cards_in_use(a.devices, *memory) : std::vector<uint64_t>{};
+    const sm::Status bs = model->bind(sm::Model::BindInput{&mp, nullptr});
+    if (!bs.ok) {
+        es.fatal("bind: " + bs.message);
+        return 1;
+    }
+    if (check_use) std::fprintf(stderr, "%s", card_use_lines(mp, a.devices, *memory, use0, true, cache_bytes(hp.cache)).c_str());
+    conv::StoreConfig sc;
+    sc.initial_cells = a.cells > 0 ? a.cells : std::min<int64_t>(ctx, 4096);
+    sc.max_cells = ctx;
+    sc.window_cells = a.kv_window;
+    sc.resident = a.resident;
+    sc.keep = a.keep;
+    sc.dir = a.session_dir;
+    sc.identity = conv::spec_identity(spec, a.pack);
+    sc.part_dev = part_devices(spec, a.devices);
+    // the conversations held in host RAM (parked + host tiers) within the plan's host room (F8)
+    if (hp.per_card && memory->device_backed() && mp.host_capacity > 0) sc.keep_bytes = mp.host_capacity;
+    // book as used (QFN's give-way against its resident budget): each card's state budget is what the plan left past
+    // its must and the cache at load; a growth past it makes the family's cache give way (the budget grows by what
+    // it gave), and at a quiet point a budget the conversations no longer fill is taken back (HostConfig::on_quiet).
+    // A card allocation that fails anyway gives way its size (the card's own word over the plan's).
+    struct Budget {
+        conv::Store* store = nullptr;
+        CardBudget cards;
+    };
+    auto budget = std::make_shared<Budget>();
+    // (F5: the budget stands on every per-card plan - conversations past it park first, the idle ones --resident
+    // kept beyond the plan's rows; the cache gives way only where it was sized to)
+    const bool budgeted = hp.per_card && memory->device_backed() && mp.valid;
+    const bool book_as_used = budgeted && hp.cache.any && hp.gives_way();
+    if (budgeted) {
+        const std::vector<uint64_t> cb = cache_bytes(hp.cache);
+        std::vector<uint64_t> st;
+        for (size_t i = 0; i < a.devices.size() && i < mp.devices.size(); ++i) {
+            const uint64_t taken = mp.devices[i].must + (i < cb.size() ? cb[i] : 0);
+            st.push_back(mp.devices[i].capacity > taken ? mp.devices[i].capacity - taken : 0);
+        }
+        budget->cards.init(a.devices, st, hp.cache);
+        sc.shortfall = [budget](int dev, size_t bytes) -> uint64_t {
+            return budget->store ? budget->cards.shortfall(dev, budget->store->card_bytes(dev), bytes) : 0;
+        };
+    }
+    if (book_as_used) {
+        sm::Model* mdl = model.get();
+        budget->cards.give_way = [mdl](int dev, uint64_t b) { return mdl->give_way(dev, b); };
+        budget->cards.take_back = [mdl](int dev, uint64_t b) { return mdl->take_back(dev, b); };
+        sc.make_room = [budget](int dev, size_t bytes, bool failed) {
+            if (budget->store) budget->cards.make_room(dev, budget->store->card_bytes(dev), bytes, failed);
+        };
+    }
+    conv::Store store(spec, *memory, sc);
+    budget->store = &store;
+    const int found = store.load_dir();
+    if (found) std::fprintf(stderr, "[host] %d saved conversations in %s\n", found, a.session_dir.c_str());
+    sched::HostConfig hc;
+    hc.rows = a.parallel;
+    hc.turn_token = a.turn_token;
+    hc.save_delay_s = a.save_delay;
+    hc.max_draft = a.draft;
+    hc.chunk = a.chunk;
+    hc.head_dev = !memory->device_backed() ? -1 : spec.placement ? spec.placement->logits_dev : a.devices[0];
+    if (book_as_used)
+        hc.on_quiet = [budget] {
+            for (int d : budget->cards.devs) budget->cards.quiet(d, budget->store->card_bytes(d));
+        };
+    sched::HostLoop loop(*model, spec, store, *memory, hc, es);
+    if (!loop.ready()) {
+        es.fatal("no memory for the logits window (" + std::to_string(a.parallel) + " rows x " +
+                 std::to_string(1 + a.draft) + " cells x " + std::to_string(spec.info.vocab) + " floats) after the load");
+        return 1;
+    }
+    // a service stop: the rows end, the exit save runs (the gate: no quit() once the loop is gone)
+    auto gate = std::make_shared<std::pair<std::mutex, sched::HostLoop*>>();
+    gate->second = &loop;
+    on_stop_signal([gate] {
+        std::lock_guard lk(gate->first);
+        if (gate->second) gate->second->quit();
+    });
+    wire::Kv info;
+    info["family"] = vstr(fam_name);
+    info["model"] = vstr(spec.info.name);
+    info["vocab"] = vint(spec.info.vocab);
+    info["multi"] = vint(a.parallel);
+    info["max_context"] = vint(ctx);
+    info["draft"] = vint(model->drafter() ? std::min(a.draft, model->drafter()->max_drafts()) : 0);
+    info["memory"] = vstr(memory->name());
+    es.info(info);
+    es.ready(ctx);
+    const std::string why = es.serve(loop);
+    {
+        std::lock_guard lk(gate->first);
+        gate->second = nullptr;
+    }
+    store.save_all();
+    if (check_use) std::fprintf(stderr, "%s", card_use_lines(mp, a.devices, *memory, use0, false, cache_bytes(hp.cache)).c_str());
+    const sched::LoopStats& ls = loop.stats();
+    const conv::StoreStats& ss = store.stats();
+    // the acceptance per draft position, engine-wide (llama.cpp's n_acc_tokens_per_pos's shape - the same
+    // figures HostLoop's per-request done line carries): position i's rate over the draft rounds
+    std::string acc_pos;
+    if (ls.draft_rounds > 0) {
+        acc_pos = ", acc/pos (";
+        for (size_t i = 0; i < ls.drafts_acc_per_pos.size(); ++i) {
+            if (i) acc_pos += ", ";
+            char one[32];
+            std::snprintf(one, sizeof one, "%.3f",
+                          (double) ls.drafts_acc_per_pos[i] / (double) ls.draft_rounds);
+            acc_pos += one;
+        }
+        acc_pos += ")";
+    }
+    std::fprintf(stderr,
+                 "[host] ended (%s): %llu steps (%llu row-steps, at most %d rows), %llu tokens, drafts %llu / %llu%s, "
+                 "reads %llu tokens; conversations: %llu parked, %llu restored, %llu saved, %llu loaded, %llu dropped, "
+                 "%llu parked on a full card\n",
+                 why.c_str(), (unsigned long long) ls.steps, (unsigned long long) ls.step_rows, ls.max_rows_seen,
+                 (unsigned long long) ls.tokens, (unsigned long long) ls.drafts_accepted,
+                 (unsigned long long) ls.drafts_offered, acc_pos.c_str(),
+                 (unsigned long long) ls.prefill_tokens,
+                 (unsigned long long) ss.parks, (unsigned long long) ss.restores, (unsigned long long) ss.saves,
+                 (unsigned long long) ss.loads, (unsigned long long) ss.drops,
+                 (unsigned long long) ss.short_parks);
+    return 0;
+}
+
+}  // namespace saguaro::app

@@ -1,0 +1,9 @@
+attn/mixer  BF16     48
+attn/mixer  F32      280
+attn/mixer  Q8_0     272
+exps        MXFP4    28
+exps        Q2_K     28
+other       BF16     32
+other       F32      238
+other       Q8_0     122
+tensors in shard 1048

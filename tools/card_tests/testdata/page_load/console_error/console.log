@@ -1,0 +1,3 @@
+[2578426:2578426:1202/225207.143934:WARNING:sandbox/policy/linux/sandbox_linux.cc:405] InitializeSandbox() called with multiple threads in process gpu-process.
+[2578360:2578360:1202/225207.321235:WARNING:ui/base/idle/idle_linux.cc:111] None of the known D-Bus ScreenSaver services could be used.
+[2578360:2578360:1202/225207.500101:INFO:CONSOLE:116] "Uncaught ReferenceError: startingView is not defined", source: http://127.0.0.1:8095/web/app.js (116)

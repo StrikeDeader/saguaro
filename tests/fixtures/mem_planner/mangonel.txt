@@ -1,0 +1,51 @@
+# tests/fixtures/mem_planner/mangonel.txt - the mangonel production fixture, the pure planner's table-test
+# input (PLAN-p2-planner-report: "the live production configs as they are NOW: mangonel ... (4x T4, 251 GiB
+# RAM)").  The model is Qwen4-35B-A3B UD-Q4_K_XL on saguaro-qfn - the production model on all four hosts.
+#
+# Config: the manager's read-only copy of the live box's config sits beside this file -
+# tests/fixtures/mem_planner/mangonel-config.json (the plan: "the manager placed mangonel's"):
+#   --max-context 1048576, --kv int8, --kv-resident 32768, --vram-reserve-mib 512, --mtp (the drafter set is
+#   present), --spec 3, --vision, --ple-io ram, "parallel": 16, "gpu": [0, 1, 2, 3], "layer_split":
+#   "11,22,33", written 2026-12-05.
+# Machine (tools/qwen4_fit.py's HARDWARE table, the "4x T4" row - the fit's own tested-machine list):
+#   4x Tesla T4, 15.0 GiB each as the driver reports it (qfn_fit.py's T4_LOW_GB/T4_HIGH_GB note), 251 GiB RAM,
+#   two sockets 2+2 (the row's "peer": 2; PLAN-migration R26's "mangonel (2+2 sockets)"); the per-node MemTotal
+#   shares are the even 2+2 split - the tree carries no per-node meminfo figure.
+# Config lines: 16 conversations x 1048576 context, parallel 16 - the live config's own "parallel": 16 (the
+#   old fixture's 8 was qwen4_fit.py's SPLIT_PARALLEL note, superseded by the live config); G defaults to
+#   parallel.  layer_split 11,22,33 stages the layers across the cards; the planner's even device split is the
+#   documented simplification (the K/V pool does not depend on it).
+# Demand (Qwen4-35B-A3B UD-Q4_K_XL):
+#   the model GGUF is 24719106144 B (tools/qwen4/models.json; the 11.5 GB n-gram table is a separate file,
+#   read from RAM/SSD, never VRAM - not a planner pool).  The dense share is the catalog geometry's own estimate
+#   (qwen4_fit.py's dense_fraction): routed = 40 layers x 8 experts x 3 x 2048 x 512 = 1006632960 params;
+#   dense = 3e9 - routed = 1993367040; fraction = 1993367040/35e9; weights_must = floor(total x fraction).
+#   K/V: 11616 B/token = 11 x 1056 - the 10 full-attention (QSA) layers (40 / full_attention_interval 4) x
+#   1056 B (qwen4_fit.py's KV_BYTES_LAYER, Flash-Next's per-layer figure) plus the MTP drafter's layer (the
+#   live config's --mtp; the drafter carries its own K/V through the reservation).  The witness is the plan's
+#   Paul comparison: the planner's 17.02 GiB = 3 x 524288 x 11616 - the engine's reservation shape, (G + 1)
+#   slots x context x bytes.  The resident window: KV_RESIDENT 32768 cells (qfn_fit.py; the live config's
+#   --kv-resident 32768).  The reservation: kv_slot_slack 1 - the engine's main session beside the batch
+#   slots (generate.cpp: "--batch: every stage carves o.batch more sessions like its own"; the Metal window:
+#   "Every slot's K/V at --max-context, decided here"); kv_cell_slack 0 - the host's copies count the context's
+#   cells (the Metal window rounds up to MAXC_; the CUDA copies do not - the assumption the report records).
+#   Overheads: activations 1.4 GiB (qfn_fit.py's ACTIVATIONS_GIB, measured on the 9070 XT box) + the live
+#   config's --vram-reserve-mib 512, per card; the driver/workspace/graphs/comm owners are 0 until P2 item 2
+#   measures them (D-007, MEM-3).  The vision loan is 0 until vision-memory.json measures it (D-031), though
+#   the live config carries --vision.
+device 16106127360 0
+device 16106127360 0
+device 16106127360 1
+device 16106127360 1
+ram 269509197824
+node 134754598912
+node 134754598912
+max_context 1048576
+parallel 16
+conversations 16
+weights_must 1407835755
+experts 23311270389
+kv_bytes_per_token 11616
+kv_resident_cells 32768
+kv_slot_slack 1
+overhead_device 2040109466

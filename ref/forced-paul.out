@@ -1,0 +1,38 @@
+0, 7775 MiB
+1, 3 MiB
+beta round 1 exit 0 11:34:36
+prod round 1 exit 0 11:36:38
+prod round 2 exit 0 11:38:39
+beta round 2 exit 0 11:40:38
+watchdog: stopped prod 328900 11:32:30
+watchdog: stopped prod 328900 11:32:32
+watchdog: stopped prod 328900 11:32:34
+== /tmp/paul-bench/beta-1
+  1 at once: total   51.9 tok/s, each 51.9
+  2 at once: total   51.3 tok/s, each 26.4, 25.7
+  4 at once: total   53.3 tok/s, each 13.3, 13.3, 13.3, 13.3
+  decode (writing the answer): median 86.2 (83.6-95.6) tokens/s over 3 answers of 256 tokens (greedy, thinking off)
+  prompt reading: 2K tokens, median 854 (852-880) tokens/s
+  prompt reading: 8K tokens, median 987 (962-988) tokens/s
+== /tmp/paul-bench/prod-1
+  1 at once: total   45.0 tok/s, each 45.0
+  2 at once: total   46.4 tok/s, each 25.1, 23.2
+  4 at once: total   43.8 tok/s, each 13.8, 12.0, 11.4, 10.9
+  decode (writing the answer): median 94.4 (80.8-97.6) tokens/s over 3 answers of 256 tokens (greedy, thinking off)
+  prompt reading: 2K tokens, median 896 (846-903) tokens/s
+  prompt reading: 8K tokens, median 1038 (979-1048) tokens/s
+== /tmp/paul-bench/prod-2
+  1 at once: total   43.9 tok/s, each 43.9
+  2 at once: total   46.8 tok/s, each 25.3, 23.4
+  4 at once: total   44.2 tok/s, each 14.3, 12.0, 11.3, 11.0
+  decode (writing the answer): median 93.7 (80.9-103.2) tokens/s over 3 answers of 256 tokens (greedy, thinking off)
+  prompt reading: 2K tokens, median 911 (895-912) tokens/s
+  prompt reading: 8K tokens, median 1046 (970-1053) tokens/s
+== /tmp/paul-bench/beta-2
+  1 at once: total   49.9 tok/s, each 49.9
+  2 at once: total   52.2 tok/s, each 26.6, 26.1
+  4 at once: total   52.9 tok/s, each 13.2, 13.2, 13.2, 13.2
+  decode (writing the answer): median 93.1 (80.4-99.3) tokens/s over 3 answers of 256 tokens (greedy, thinking off)
+  prompt reading: 2K tokens, median 850 (827-881) tokens/s
+  prompt reading: 8K tokens, median 986 (959-988) tokens/s
+paul prod back: '51' 11:41:19

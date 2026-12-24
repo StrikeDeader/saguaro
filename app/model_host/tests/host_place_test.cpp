@@ -1,0 +1,608 @@
+// app/model_host/tests/host_place_test.cpp - the model host's device set on CPU over gpu::fake's cards: the families'
+// placement reports (NemoChonk and Glimmer on their tiny packs, one card and several), the per-card plan the host
+// checks (runtime/mem's planner over the report), a refusal by the card that does not fit, the conversation store's
+// parts allocated on their own cards (the fake's per-card free figure), and a family that places nothing kept to one
+// card.
+#include "../host_plan.hpp"
+#include "saguaro/conv/store.hpp"
+#include "saguaro/mem/part_memory.hpp"
+#include "toy_family.hpp"
+
+#include "glimmer/glm_model.hpp"
+#include "glimmer/glm_spec.hpp"
+#include "glimmer/ref/fixture.hpp"
+#include "nemochonk/model/nc_spec.hpp"
+#include "nemochonk/ref/fixture.hpp"
+
+#include "gpu_fake.hpp"
+
+#include <map>
+#if defined(_WIN32)
+#include <process.h>   // _getpid: the unique temp paths (the CRT's own)
+#define TEST_GETPID() _getpid()
+#else
+#include <unistd.h>   // the unique temp paths' getpid
+#define TEST_GETPID() ::getpid()
+#endif
+#include <filesystem>
+#include <cstdio>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace sm = saguaro::model;
+namespace fake = maya::gpu::fake;
+using namespace saguaro;
+
+namespace {
+
+int g_fail = 0, g_checks = 0;
+#define CHECK(c, ...)                                                 \
+    do {                                                              \
+        ++g_checks;                                                   \
+        if (!(c)) {                                                   \
+            ++g_fail;                                                 \
+            std::fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
+            std::fprintf(stderr, __VA_ARGS__);                        \
+            std::fprintf(stderr, "\n");                               \
+        }                                                             \
+    } while (0)
+
+uint64_t used(int dev) {
+    size_t f = 0, t = 0;
+    fake::mem_get_info(&f, &t, dev);
+    return (uint64_t) (t - f);
+}
+
+void shape(int cards, size_t vram) {
+    fake::Config fc;
+    fc.device_count = cards;
+    fc.vram_bytes = vram;
+    fc.numa_nodes = 2;
+    fake::configure(fc);
+}
+
+// the config the host builds: the cards, the facts (mangonel's pairs: two a node, P2P inside a pair)
+sm::ModelConfig config(const std::string& pack, std::vector<int> devs, mem::PartMemory& m, const std::string& layout = "") {
+    sm::ModelConfig cfg;
+    cfg.pack = pack;
+    cfg.devices = devs;
+    cfg.parallel = 2;
+    std::vector<int> numa;
+    for (int d : devs) numa.push_back(d / 2);
+    cfg.topology = app::topology_of(devs, numa, {{0, 1}, {2, 3}}, true, m);
+    cfg.layout = layout;
+    return cfg;
+}
+
+mem::PlanResult card_plan(const sm::ModelSpec& s, const std::vector<int>& devs, mem::PartMemory& m, int64_t ctx,
+                          std::string* why = nullptr) {
+    mem::ModelDemand d;
+    const std::string w = app::card_demand(s, devs, 2, 4, &d);
+    if (why) *why = w;
+    mem::PlanConfig pc;
+    pc.max_context = (uint64_t) ctx;
+    pc.parallel = 2;
+    return mem::plan(app::card_facts(devs, m, 64ull << 30), d, pc);
+}
+
+void nemochonk_cases() {
+    const std::string pack = nemochonk::ref::fixture("tiny-mx.blk.gguf");
+    shape(4, 1ull << 30);
+    auto m = mem::make_device_part_memory();
+
+    // one card: the placement is the single layout on it, every device part on it (no behaviour change)
+    const sm::ModelSpec one = nemochonk::model::describe(config(pack, {0}, *m));
+    CHECK(one.placement && one.placement->devices.size() == 1 && one.placement->devices[0].dev == 0,
+          "nemochonk one card: one device in the report");
+    CHECK(one.placement && one.placement->logits_dev == 0, "nemochonk one card: logits on card 0");
+    {
+        sm::ModelConfig plain;
+        plain.pack = pack;
+        const sm::ModelSpec old = nemochonk::model::describe(plain);
+        CHECK(old.state.size() == one.state.size(), "nemochonk one card: the same parts as without facts");
+        for (size_t i = 0; i < one.state.size() && i < old.state.size(); ++i)
+            CHECK(one.state[i].name == old.state[i].name && one.state[i].bytes_per_cell == old.state[i].bytes_per_cell &&
+                      one.state[i].fixed_bytes == old.state[i].fixed_bytes,
+                  "nemochonk one card: part %zu unchanged", i);
+        for (const sm::StatePart& p : one.state)
+            CHECK(p.dev == (p.tiers == sm::Tier::host ? -1 : 0), "nemochonk one card: %s on card %d", p.name.c_str(), p.dev);
+    }
+
+    // four cards, exec::choose: four stages, the head (and MTP) on the last, each block's parts on its stage's card
+    const std::vector<int> devs{0, 1, 2, 3};
+    const sm::ModelSpec four = nemochonk::model::describe(config(pack, devs, *m));
+    CHECK(four.placement && four.placement->devices.size() == 4, "nemochonk four cards: four stages (%zu)",
+          four.placement ? four.placement->devices.size() : 0);
+    if (four.placement && four.placement->devices.size() == 4) {
+        const sm::Placement& pl = *four.placement;
+        std::set<int> seen;
+        int prev_end = 0;
+        for (const sm::DevicePlace& d : pl.devices) {
+            seen.insert(d.dev);
+            CHECK(d.layers.begin == prev_end && d.layers.end > d.layers.begin, "nemochonk four: stages continue");
+            prev_end = d.layers.end;
+            CHECK(d.weight_bytes > 0 && d.work_bytes > 0, "nemochonk four: card %d has bytes", d.dev);
+            CHECK(d.numa == d.dev / 2, "nemochonk four: card %d on node %d", d.dev, d.numa);
+        }
+        CHECK(seen.size() == 4, "nemochonk four: four distinct cards");
+        CHECK(pl.logits_dev == pl.devices.back().dev, "nemochonk four: logits on the head's card");
+        std::set<int> part_cards;
+        for (const sm::StatePart& p : four.state) {
+            if (p.tiers == sm::Tier::host) {
+                CHECK(p.dev == -1, "nemochonk four: host part %s on the host", p.name.c_str());
+                continue;
+            }
+            part_cards.insert(p.dev);
+            if (p.layers.end > p.layers.begin) {   // a block's part: on the card that runs the block
+                int want = -1;
+                for (const sm::DevicePlace& d : pl.devices)
+                    if (p.layers.begin >= d.layers.begin && p.layers.begin < d.layers.end) want = d.dev;
+                if (want < 0) want = pl.devices.back().dev;   // the MTP block's: the last stage
+                CHECK(p.dev == want, "nemochonk four: %s on card %d, its block's card is %d", p.name.c_str(), p.dev, want);
+            }
+        }
+        CHECK(part_cards.size() > 1, "nemochonk four: the parts spread over the cards");
+
+        // the per-card plan: every line its own card's report
+        std::string why;
+        const mem::PlanResult ok = card_plan(four, devs, *m, 4096, &why);
+        CHECK(why.empty(), "nemochonk four: the demand builds (%s)", why.c_str());
+        CHECK(ok.valid && ok.devices.size() == 4, "nemochonk four: the plan fits 1 GiB cards at 4096");
+        for (size_t i = 0; i < ok.devices.size() && i < 4; ++i)
+            CHECK(ok.devices[i].must >= pl.devices[i].weight_bytes + pl.devices[i].work_bytes,
+                  "nemochonk four: card %zu's must holds its report", i);
+        CHECK(ok.devices.size() == 4 && ok.devices[3].must > ok.devices[0].must,
+              "nemochonk four: the head's card carries the logits window and the head");
+
+        // G1: a card's kernel scratch (DevicePlace::scratch_bytes) is booked in its must, that card's alone - and a
+        // card that holds its stage without it but not with it refuses by name
+        {
+            size_t k = 0;
+            for (size_t i = 0; i < ok.devices.size(); ++i)
+                if (ok.devices[i].need > ok.devices[k].need) k = i;
+            const size_t o = (k + 1) % 4;
+            sm::ModelSpec sc = four;
+            // on top of what the model books itself (a CUDA build's fused mixer books its own; a CPU build none)
+            sc.placement->devices[k].scratch_bytes += 64ull << 20;
+            const mem::PlanResult with = card_plan(sc, devs, *m, 4096);
+            CHECK(with.devices.size() == 4 && with.devices[k].must == ok.devices[k].must + (64ull << 20) &&
+                      with.devices[o].must == ok.devices[o].must,
+                  "nemochonk four: the kernel scratch booked on its card");
+            const uint64_t margin = (1ull << 30) - ok.devices[k].have;
+            shape(4, (size_t) (ok.devices[k].need + (32ull << 20) + margin));
+            auto fit = mem::make_device_part_memory();
+            const mem::PlanResult a = card_plan(four, devs, *fit, 4096), b = card_plan(sc, devs, *fit, 4096);
+            CHECK(a.valid && !b.valid && b.devices.size() == 4 && !b.devices[k].ok && b.devices[o].ok,
+                  "nemochonk four: the scratch refuses card %zu alone (%d %d)", k, (int) a.valid, (int) b.valid);
+            const std::string r = app::refusal(b, devs);
+            CHECK(r.find("card " + std::to_string(k) + " needs") != std::string::npos, "the scratch's refusal: %s", r.c_str());
+            shape(4, 1ull << 30);
+        }
+
+        // a refusal: the same report on 48 MiB cards - a card that does not hold its stage names itself
+        shape(4, 48ull << 20);
+        auto small = mem::make_device_part_memory();
+        const mem::PlanResult bad = card_plan(four, devs, *small, 4096);
+        CHECK(!bad.valid, "nemochonk four on 48 MiB cards: refused");
+        const std::string r = app::refusal(bad, devs);
+        CHECK(r.find("card ") != std::string::npos && r.find("needs") != std::string::npos, "the refusal names the card: %s",
+              r.c_str());
+        std::fprintf(stderr, "[nemochonk] the refusal: %s\n", r.c_str());
+
+        // a placement outside the set is the host's refusal, not a plan
+        std::string w2;
+        mem::ModelDemand d2;
+        w2 = app::card_demand(four, {0, 1}, 2, 4, &d2);
+        CHECK(!w2.empty(), "a placement on cards outside --devices is refused");
+    }
+
+    // the store: every part's region on its own card (the fake's per-card bytes)
+    shape(4, 1ull << 30);
+    {
+        auto dm = mem::make_device_part_memory();
+        conv::StoreConfig sc;
+        sc.initial_cells = 64;
+        sc.max_cells = 4096;
+        sc.part_dev = app::part_devices(four, devs);
+        conv::Store store(four, *dm, sc);
+        std::vector<uint64_t> before;
+        for (int d = 0; d < 4; ++d) before.push_back(used(d));
+        std::string err;
+        conv::Record* rec = store.create(1, err);
+        CHECK(rec != nullptr, "nemochonk four: a conversation's parts allocate (%s)", err.c_str());
+        if (rec) {
+            std::vector<uint64_t> want(4, 0);
+            for (size_t i = 0; i < four.state.size(); ++i) {
+                const sm::StatePart& p = four.state[i];
+                const sm::PartRegion& reg = p.tiers == sm::Tier::host ? rec->views[i].host : rec->views[i].vram;
+                CHECK(reg.dev == sc.part_dev[i], "part %s's region on card %d (placed %d)", p.name.c_str(), reg.dev,
+                      sc.part_dev[i]);
+                if (reg.dev >= 0) want[(size_t) reg.dev] += reg.bytes;
+            }
+            for (int d = 0; d < 4; ++d)
+                CHECK(used(d) - before[(size_t) d] >= want[(size_t) d] && want[(size_t) d] > 0,
+                      "card %d holds its parts (%llu of %llu)", d, (unsigned long long) (used(d) - before[(size_t) d]),
+                      (unsigned long long) want[(size_t) d]);
+            CHECK(store.ensure_cells(*rec, 1000, err), "the parts grow on their cards");
+            for (size_t i = 0; i < four.state.size(); ++i)
+                if (four.state[i].tiers != sm::Tier::host) CHECK(rec->views[i].vram.dev == sc.part_dev[i], "grown on its card");
+        }
+    }
+
+    // a layout the family does not know: the report carries no card and the reason
+    const sm::ModelSpec odd = nemochonk::model::describe(config(pack, devs, *m, "tp-sideways"));
+    CHECK(odd.placement && odd.placement->devices.empty() && !odd.placement->notes.empty(),
+          "nemochonk: an unknown layout reports no card");
+    std::string w3;
+    mem::ModelDemand d3;
+    w3 = app::card_demand(odd, devs, 2, 4, &d3);
+    CHECK(w3.find("tp-sideways") != std::string::npos, "the host's refusal carries the family's reason: %s", w3.c_str());
+}
+
+void glimmer_cases() {
+    const std::string pack = glimmer::ref::fixture("tiny-glimmer.gguf");
+    shape(4, 1ull << 30);
+    auto m = mem::make_device_part_memory();
+    {
+        // the drafter as the config's second file (the host's --mtp, the config's "mtp_pack"), as NemoChonk's MTP
+        // GGUF is: a pack alone in its folder declares no drafter; with the drafter named it does; a named file that
+        // is not there is the empty spec (bind names the error)
+        const std::filesystem::path d = std::filesystem::temp_directory_path() /
+                                        ("glm-mtp-" + std::to_string((long) TEST_GETPID()));
+        std::filesystem::create_directories(d);
+        std::filesystem::copy_file(pack, d / "tiny-glimmer.gguf", std::filesystem::copy_options::overwrite_existing);
+        sm::ModelConfig c = config((d / "tiny-glimmer.gguf").string(), {0}, *m);
+        const sm::ModelSpec alone = sm::glimmer::describe_config(c);
+        CHECK(alone.info.layers > 0 && alone.caps.drafts.empty(), "glimmer: the pack alone declares no drafter");
+        c.mtp_pack = glimmer::ref::fixture("tiny-dflash.gguf");
+        const sm::ModelSpec named = sm::glimmer::describe_config(c);
+        CHECK(named.caps.drafts.size() == 1 && named.caps.drafts[0] == sm::DraftKind::dflash &&
+                  named.state.size() > alone.state.size(),
+              "glimmer: the drafter named by the config's second file");
+        c.mtp_pack = (d / "missing-dflash.gguf").string();
+        CHECK(sm::glimmer::describe_config(c).info.layers == 0, "glimmer: a named drafter that is not there");
+        std::filesystem::remove_all(d);
+    }
+    const sm::ModelSpec one = sm::glimmer::describe_config(config(pack, {0}, *m));
+    CHECK(one.placement && one.placement->devices.size() == 1, "glimmer one card: one device");
+    CHECK(one.state.size() >= 2 && one.state[0].name == "kv_global" && one.state[0].dev == 0, "glimmer one card: the kPart* order on card 0");
+    for (const std::string lay : {"layer-split", "exec"}) {
+        const std::vector<int> devs{0, 1, 2, 3};
+        const sm::ModelSpec s = sm::glimmer::describe_config(config(pack, devs, *m, lay));
+        CHECK(s.placement && !s.placement->devices.empty(), "glimmer %s: placed (%s)", lay.c_str(),
+              s.placement && !s.placement->notes.empty() ? s.placement->notes[0].c_str() : "");
+        if (!s.placement || s.placement->devices.empty()) continue;
+        const sm::Placement& pl = *s.placement;
+        CHECK(s.state.size() >= 2 * pl.devices.size(), "glimmer %s: two parts a member", lay.c_str());
+        for (size_t mi = 0; mi < pl.devices.size() && 2 * mi + 1 < s.state.size(); ++mi) {
+            CHECK(s.state[2 * mi].dev == pl.devices[mi].dev && s.state[2 * mi + 1].dev == pl.devices[mi].dev,
+                  "glimmer %s: member %zu's parts on card %d", lay.c_str(), mi, pl.devices[mi].dev);
+            CHECK(pl.devices[mi].weight_bytes > 0, "glimmer %s: member %zu has weights", lay.c_str(), mi);
+        }
+        std::string why;
+        const mem::PlanResult r = card_plan(s, devs, *m, 1024, &why);
+        CHECK(why.empty() && r.valid, "glimmer %s: the per-card plan fits (%s)", lay.c_str(), why.c_str());
+        std::fprintf(stderr, "[glimmer %s] %s: %s", lay.c_str(), pl.layout.c_str(), app::card_lines(r, devs).c_str());
+    }
+}
+
+void toy_cases() {
+    // a family that places nothing: its parts on the set's first card, no per-card demand (the host keeps it to one)
+    sm::ModelConfig cfg;
+    const sm::ModelSpec s = toy::describe(cfg);
+    CHECK(!s.placement, "the toy reports no placement");
+    const std::vector<int> pd = app::part_devices(s, {3});
+    for (size_t i = 0; i < pd.size(); ++i)
+        CHECK(pd[i] == (s.state[i].tiers == sm::Tier::host ? -1 : 3), "toy part %zu on the first card", i);
+    mem::ModelDemand d;
+    CHECK(!app::card_demand(s, {0, 1}, 2, 1, &d).empty(), "no placement: no per-card demand");
+}
+
+
+// ---- the store's runs and the K/V window (StoreConfig::window_cells), on the host seat: a block-major part (2 runs)
+// grows, slides and parks run by run; a windowed part keeps the newest cells in its VRAM region and the rest in its
+// host region; a VRAM-only part grows to the context; every position's bytes survive growth, slides and a park
+uint8_t pat(size_t part, int64_t p, int64_t run, size_t i) { return (uint8_t) (part * 131 + p * 7 + run * 59 + i * 3); }
+
+uint8_t* cell_at(const sm::StatePart& sp, const sm::PartView& v, int64_t p, int64_t run) {
+    const size_t rb = (size_t) (sp.bytes_per_cell / (uint64_t) std::max(1, sp.blocks));
+    if (p < v.split) return static_cast<uint8_t*>(v.host.base) + (size_t) (run * v.host.cells + p) * rb;
+    return static_cast<uint8_t*>(v.vram.base) + (size_t) (run * v.vram.cells + p - v.split) * rb;
+}
+
+void write_cells(const sm::ModelSpec& s, const conv::Record& r, int64_t p0, int64_t p1) {
+    for (size_t k = 0; k < s.state.size(); ++k) {
+        const sm::StatePart& sp = s.state[k];
+        if (!sp.bytes_per_cell) continue;
+        const size_t rb = (size_t) (sp.bytes_per_cell / (uint64_t) std::max(1, sp.blocks));
+        for (int64_t p = p0; p < p1; ++p)
+            for (int64_t b = 0; b < std::max(1, sp.blocks); ++b)
+                for (size_t i = 0; i < rb; ++i) cell_at(sp, r.views[k], p, b)[i] = pat(k, p, b, i);
+    }
+}
+
+int bad_cells(const sm::ModelSpec& s, const conv::Record& r, int64_t p1) {
+    int bad = 0;
+    for (size_t k = 0; k < s.state.size(); ++k) {
+        const sm::StatePart& sp = s.state[k];
+        if (!sp.bytes_per_cell) continue;
+        const size_t rb = (size_t) (sp.bytes_per_cell / (uint64_t) std::max(1, sp.blocks));
+        for (int64_t p = 0; p < p1; ++p)
+            for (int64_t b = 0; b < std::max(1, sp.blocks); ++b)
+                for (size_t i = 0; i < rb; ++i) bad += cell_at(sp, r.views[k], p, b)[i] != pat(k, p, b, i);
+    }
+    return bad;
+}
+
+void window_cases() {
+    sm::ModelSpec s;
+    s.info.family = "window-test";
+    sm::StatePart kv{"kv", sm::Tier::both, 8, 0, {}, {}, 0, 2};   // block-major: 2 runs of 4 B a cell
+    sm::StatePart keys{"keys", sm::Tier::vram, 4, 0, {}, {}, 0, 1};
+    sm::StatePart fixed{"fixed", sm::Tier::vram, 0, 64, {}, {}, 0, 1};
+    s.state = {kv, keys, fixed};
+    auto hm = mem::make_host_part_memory();
+    for (int64_t window : {int64_t(0), int64_t(64)}) {
+        conv::StoreConfig sc;
+        sc.initial_cells = 16;
+        sc.max_cells = 1024;
+        sc.window_cells = window;
+        sc.host_step_cells = 32;
+        sc.part_dev = {0, 0, 0};
+        conv::Store store(s, *hm, sc);
+        std::string err;
+        conv::Record* r = store.create(1, err);
+        CHECK(r != nullptr, "window %lld: create (%s)", (long long) window, err.c_str());
+        if (!r) continue;
+        int64_t pos = 0;
+        bool ok = true;
+        for (int64_t need : {int64_t(10), int64_t(40), int64_t(70), int64_t(130), int64_t(300), int64_t(1000)}) {
+            ok &= store.ensure_cells(*r, need + 4, err);
+            write_cells(s, *r, pos, need);
+            pos = need;
+            ok &= bad_cells(s, *r, pos) == 0;
+            if (window > 0) {
+                ok &= r->views[0].vram.cells <= window && r->views[0].split + r->views[0].vram.cells >= need + 4;
+                ok &= r->views[0].split == 0 || r->views[0].host.cells >= r->views[0].split;
+            }
+        }
+        CHECK(ok, "window %lld: every position's bytes kept through growth and slides (%s)", (long long) window,
+              err.c_str());
+        if (window > 0) {
+            CHECK(r->views[0].split > 0 && r->views[0].vram.cells == window,
+                  "window: the K/V slid (split %lld, VRAM cells %lld)", (long long) r->views[0].split,
+                  (long long) r->views[0].vram.cells);
+            CHECK(r->views[1].split == 0 && r->views[1].vram.cells >= 1000, "window: the VRAM-only part grew to %lld",
+                  (long long) r->views[1].vram.cells);
+        }
+        r->fed.assign((size_t) pos, 7);
+        CHECK(store.park(*r, err) && r->tier == conv::Tier::host, "window %lld: parks", (long long) window);
+        CHECK(store.make_resident(*r, err), "window %lld: comes back (%s)", (long long) window, err.c_str());
+        CHECK(bad_cells(s, *r, pos) == 0, "window %lld: every position's bytes after park + restore", (long long) window);
+        if (window > 0)
+            CHECK(r->views[0].split > 0 && r->views[0].vram.cells <= window, "window: restored slid (split %lld)",
+                  (long long) r->views[0].split);
+        ok = store.ensure_cells(*r, pos + 24, err);
+        write_cells(s, *r, pos, pos + 20);
+        CHECK(ok && bad_cells(s, *r, pos + 20) == 0, "window %lld: decodes on after the restore", (long long) window);
+        // G4: a read anew on the slid record (the loop's reuse 0 after a failed restore): the window back over
+        // cell 0, and a read from 0 lands in it
+        store.restart(*r);
+        CHECK(r->fed.empty() && r->views[0].split == 0 && r->views[1].split == 0, "window %lld: restart at 0",
+              (long long) window);
+        ok = store.ensure_cells(*r, 44, err);
+        write_cells(s, *r, 0, 40);
+        CHECK(ok && bad_cells(s, *r, 40) == 0, "window %lld: a read from 0 after the restart", (long long) window);
+    }
+
+    // the plan: a windowed part's VRAM is the window, its K/V the host tier's; the VRAM-only part at the context
+    // (a 16M context on 512 MiB cards: every cell in VRAM does not fit, the window does)
+    shape(4, 512ull << 20);
+    auto dm = mem::make_device_part_memory();
+    sm::ModelSpec ps = s;
+    ps.info.vocab = 16;
+    ps.placement = sm::Placement{};
+    ps.placement->layout = "single";
+    ps.placement->devices.push_back(sm::DevicePlace{0, 0, "stage 0", {}, 1 << 20, 1 << 20, 0, 0});
+    ps.placement->logits_dev = 0;
+    for (sm::StatePart& p : ps.state) p.dev = 0;
+    const int64_t ctx = 1 << 24;
+    mem::ModelDemand full, win;
+    CHECK(app::card_demand(ps, {0}, 2, 1, &full, ctx, 0).empty() &&
+              app::card_demand(ps, {0}, 2, 1, &win, ctx, 4096).empty(),
+          "window plan: demands");
+    mem::PlanConfig pc;
+    pc.max_context = (uint64_t) ctx;
+    pc.parallel = 2;
+    const mem::PlanResult a = mem::plan(app::card_facts({0}, *dm, 64ull << 30), full, pc);
+    const mem::PlanResult b = mem::plan(app::card_facts({0}, *dm, 64ull << 30), win, pc);
+    CHECK(a.devices.size() == 1 && a.devices[0].guarantee == 2ull * ctx * 12,
+          "window plan: all in VRAM books 2 x 16M x 12 B (%llu)",
+          (unsigned long long) (a.devices.empty() ? 0 : a.devices[0].guarantee));
+    CHECK(b.devices.size() == 1 && b.devices[0].guarantee == 2ull * ctx * 4 + 2ull * 4096 * 8,
+          "window plan: the VRAM-only part at 16M + the K/V's window (%llu)",
+          (unsigned long long) (b.devices.empty() ? 0 : b.devices[0].guarantee));
+    CHECK(b.kv_pinned == 2ull * ctx * 8 && b.pinned_need == b.kv_pinned,
+          "window plan: the K/V's whole context against host RAM (%llu)", (unsigned long long) b.kv_pinned);
+    CHECK(!a.valid && b.valid, "window plan: 16M fits a 512 MiB card only with the window (%d, %d)", (int) a.valid,
+          (int) b.valid);
+}
+// F6: a slide moves the window's kept half down in place - the card never holds a second window (the plan's
+// transient is half the largest part). A counting seat over the host one: the device bytes' peak through slides.
+struct CountingMemory final : mem::PartMemory {
+    std::unique_ptr<mem::PartMemory> m = mem::make_host_part_memory();
+    std::map<void*, size_t> live;
+    uint64_t now = 0, peak = 0;
+    void* alloc(int dev, size_t bytes) override {
+        void* p = m->alloc(dev, bytes);
+        if (p && dev >= 0) live[p] = bytes, now += bytes, peak = std::max(peak, now);
+        return p;
+    }
+    void release(void* p, int dev) override {
+        auto it = live.find(p);
+        if (it != live.end()) now -= it->second, live.erase(it);
+        m->release(p, dev);
+    }
+    uint64_t pinned_now = 0, pinned_peak = 0;
+    std::map<void*, size_t> pinned;
+    void* alloc_pinned(size_t bytes) override {
+        void* p = m->alloc_pinned(bytes);
+        if (p) pinned[p] = bytes, pinned_now += bytes, pinned_peak = std::max(pinned_peak, pinned_now);
+        return p;
+    }
+    void release_pinned(void* p) override {
+        auto it = pinned.find(p);
+        if (it != pinned.end()) pinned_now -= it->second, pinned.erase(it);
+        m->release_pinned(p);
+    }
+    bool copy(void* d, int dd, const void* s, int sd, size_t n) override { return m->copy(d, dd, s, sd, n); }
+    bool device_backed() const override { return false; }
+    void mem_info(int dev, size_t* f, size_t* t) override { m->mem_info(dev, f, t); }
+    const char* name() const override { return "counting"; }
+};
+
+void slide_in_place() {
+    sm::ModelSpec s;
+    s.info.family = "window-test";
+    s.state = {sm::StatePart{"kv", sm::Tier::both, 8, 0, {}, {}, 0, 2}};
+    CountingMemory cm;
+    conv::StoreConfig sc;
+    sc.initial_cells = 16;
+    sc.max_cells = 4096;
+    sc.window_cells = 64;
+    sc.host_step_cells = 64;
+    sc.part_dev = {0};
+    conv::Store store(s, cm, sc);
+    std::string err;
+    conv::Record* r = store.create(1, err);
+    CHECK(r != nullptr, "slide: create");
+    if (!r) return;
+    bool ok = store.ensure_cells(*r, 60, err);
+    write_cells(s, *r, 0, 56);
+    const uint64_t full = cm.now, before = cm.peak;
+    int64_t pos = 56;
+    for (int64_t need : {int64_t(80), int64_t(120), int64_t(200), int64_t(400)}) {
+        ok &= store.ensure_cells(*r, need + 4, err);
+        write_cells(s, *r, pos, need);
+        pos = need;
+        ok &= bad_cells(s, *r, pos) == 0;
+    }
+    CHECK(ok && r->views[0].split > 0, "slide: the window slid, every byte kept (%s)", err.c_str());
+    CHECK(cm.peak == before && cm.now == full, "slide: in place - the device peak stays %llu (got %llu, now %llu)",
+          (unsigned long long) before, (unsigned long long) cm.peak, (unsigned long long) cm.now);
+}
+// F8: a windowed conversation parks without copying its host tier (it stays in RAM, kept with the record: only the
+// VRAM window's cells come over), comes back with every byte, and saves to a file streamed from the regions that
+// a second store reads back whole
+void park_keeps_the_host_tier() {
+    sm::ModelSpec s;
+    s.info.family = "window-test";
+    s.state = {sm::StatePart{"kv", sm::Tier::both, 8, 0, {}, {}, 0, 2}, sm::StatePart{"keys", sm::Tier::vram, 4, 0, {}, {}, 0, 1},
+               sm::StatePart{"fixed", sm::Tier::vram, 0, 64, {}, {}, 0, 1}};
+    const std::string dir =
+        (std::filesystem::temp_directory_path() / ("host_place_test_park_" + std::to_string(TEST_GETPID()))).string();
+    CountingMemory cm;
+    conv::StoreConfig sc;
+    sc.initial_cells = 16;
+    sc.max_cells = 4096;
+    sc.window_cells = 64;
+    sc.host_step_cells = 64;
+    sc.part_dev = {0, 0, 0};
+    sc.dir = dir;
+    sc.identity = "park-test";
+    std::string err;
+    int64_t pos = 0;
+    {
+        conv::Store store(s, cm, sc);
+        conv::Record* r = store.create(1, err);
+        CHECK(r != nullptr, "park: create");
+        if (!r) return;
+        bool ok = true;
+        for (int64_t need : {int64_t(40), int64_t(120), int64_t(400), int64_t(1000)}) {
+            ok &= store.ensure_cells(*r, need + 4, err);
+            write_cells(s, *r, pos, need);
+            pos = need;
+        }
+        r->fed.assign((size_t) pos, 7);
+        CHECK(ok && r->views[0].split > 0, "park: the window slid (%s)", err.c_str());
+        void* host = r->views[0].host.base;
+        const uint64_t pinned = cm.pinned_now, peak = cm.pinned_peak;
+        CHECK(store.park(*r, err) && r->tier == conv::Tier::host, "park: parks (%s)", err.c_str());
+        CHECK(r->kept.size() == 3 && r->kept[0].base == host && cm.pinned_now == pinned && cm.pinned_peak == peak,
+              "park: the host tier kept in place, nothing copied (%llu -> %llu pinned)", (unsigned long long) pinned,
+              (unsigned long long) cm.pinned_now);
+        CHECK(r->parked[0].size() == (size_t) (pos - r->kept_split[0]) * 8, "park: only the window's cells came over");
+        CHECK(store.save(*r, err), "park: saves the parked record (%s)", err.c_str());
+        CHECK(store.make_resident(*r, err) && bad_cells(s, *r, pos) == 0 && r->views[0].host.base == host,
+              "park: back with every byte, the same host tier (%s)", err.c_str());
+        r->dirty = true;
+        CHECK(store.save(*r, err), "park: saves the device record, streamed (%s)", err.c_str());
+    }
+    {
+        conv::Store store(s, cm, sc);
+        CHECK(store.load_dir() == 1, "park: the file reads back");
+        conv::Match m = store.match(std::vector<int32_t>((size_t) pos + 1, 7), 1);
+        const bool res = m.rec && store.make_resident(*m.rec, err);
+        CHECK(res && bad_cells(s, *m.rec, pos) == 0, "park: the file's conversation has every byte (%d %d %d: %s)",
+              (int) !!m.rec, (int) res, res ? bad_cells(s, *m.rec, pos) : -1, err.c_str());
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+// G3: the cache gives way at most down to its floor - a refusal past it gives what is left (whole slots), is
+// counted and said once, and a quiet point's take-back opens the floor again
+void budget_floor() {
+    app::CacheFit f;
+    f.slots = {10};
+    f.floor = {4};
+    f.slot_bytes = {100};
+    app::CardBudget b;
+    b.init({3}, {1000}, f);
+    uint64_t cache = 10 * 100, asked = 0;
+    b.give_way = [&](int, uint64_t want) {
+        asked += want;
+        const uint64_t n = std::min<uint64_t>(cache, (want + 99) / 100 * 100);
+        cache -= n;
+        return n;
+    };
+    b.take_back = [&](int, uint64_t want) {
+        const uint64_t n = std::min<uint64_t>(want / 100 * 100, 1000 - cache);
+        cache += n;
+        return n;
+    };
+    CHECK(b.make_room(3, 1000, 250, false) == 300 && cache == 700, "floor: a growth gives way whole slots");
+    CHECK(b.make_room(3, 1250, 900, true) == 300 && cache == 400 && b.floor_hits == 1,
+          "floor: a refusal past the floor gives only down to it (cache %llu)", (unsigned long long) cache);
+    CHECK(b.make_room(3, 1250, 100, true) == 0 && cache == 400 && b.floor_hits == 2, "floor: at the floor nothing more");
+    CHECK(b.quiet(3, 0) == 0 && b.quiet(3, 0) > 0 && cache > 400 && b.make_room(3, 0, 100, true) == 100, "floor: the take-back opens it again");
+
+    // G5: a quiet point right after a growth keeps that growth's worth (no give-way / take-back round per step)
+    app::CardBudget h;
+    h.init({3}, {1000}, f);
+    cache = 1000;
+    h.give_way = b.give_way;
+    h.take_back = b.take_back;
+    CHECK(h.make_room(3, 1000, 250, false) == 300, "hysteresis: a growth gives way");
+    CHECK(h.quiet(3, 1100) == 0 && cache == 700, "hysteresis: the quiet point right after a give-way takes nothing");
+    CHECK(h.make_room(3, 1300, 100, false) == 100 && h.quiet(3, 1100) == 0, "hysteresis: nor after the next growth");
+    CHECK(h.quiet(3, 1100) == 300 && cache == 900, "hysteresis: the next quiet point with no growth takes it back");
+}
+}  // namespace
+
+int main() {
+    try {
+        slide_in_place();
+        budget_floor();
+        park_keeps_the_host_tier();
+        nemochonk_cases();
+        glimmer_cases();
+        toy_cases();
+        window_cases();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "FAIL: %s\n", e.what());
+        ++g_fail;
+    }
+    std::fprintf(stderr, "host_place_test: %d checks, %d failed\n", g_checks, g_fail);
+    return g_fail ? 1 : 0;
+}

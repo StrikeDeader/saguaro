@@ -1,0 +1,496 @@
+// app/model_host/host_plan.hpp - the model host's device set: the topology facts the families place against, each
+// state part's card, and the per-card memory plan from the family's placement report (include/saguaro/model/
+// model.hpp's Placement) checked by runtime/mem's planner, card by card.
+//
+// QFN's shape (engines/qfn: the layer split's stages priced from the pack before load - src/exec/split_search.cpp -
+// and the load refused by the card that does not hold its stage, the K/V of a stage's layers on the stage's card):
+// the family places, the host checks every card's line before anything is allocated - the weights and buffers the
+// family reports for the card, the fixed state of the guaranteed conversations whose parts live there, the per-cell
+// state at the full context on that card, the logits window on the head's card.  Pure: no allocation, no device.
+#pragma once
+
+#include "saguaro/exec/facts.hpp"
+#include "saguaro/mem/part_memory.hpp"
+#include "saguaro/mem/planner.hpp"
+#include "saguaro/mem/pressure.hpp"
+#include "saguaro/model/model.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#if defined(__linux__)   // (probe_ttm_pinned_limit's sysconf - the TTM probe is Linux's own)
+#include <unistd.h>
+#endif
+
+namespace saguaro::app {
+
+// Per card, beside what the family reports: the CUDA/HIP context's allocator slack and the kernel libraries'
+// workspaces the families do not count (a named overhead, the planner's overhead_device).
+inline constexpr uint64_t kCardMarginBytes = 256ull << 20;
+
+// The P2P figure a flag or the probe's yes stands for (GB/s): exec's pick reads only "> 0" (the pair has P2P);
+// run_main's value, a PCIe 3.0 x16 peer copy.
+inline constexpr double kPeerGbs = 10.0;
+
+// The facts for `devices` (in their order): VRAM from the memory seat's total, the NUMA node and the P2P pairs from
+// the flags when given (`numa`: one node per device; `p2p`: device-id pairs), else the seat's probe.
+inline exec::TopologyFacts topology_of(const std::vector<int>& devices, const std::vector<int>& numa,
+                                       const std::vector<std::pair<int, int>>& p2p, bool p2p_given,
+                                       mem::PartMemory& memory) {
+    exec::TopologyFacts t;
+    int maxd = 0;
+    for (int d : devices) maxd = std::max(maxd, d);
+    t.links.p2p_gbs.assign((size_t) maxd + 1, std::vector<double>((size_t) maxd + 1, 0.0));
+    for (size_t i = 0; i < devices.size(); ++i) {
+        exec::DeviceFact f;
+        f.id = devices[i];
+        size_t fr = 0, tot = 0;
+        memory.mem_info(devices[i], &fr, &tot);
+        f.vram_bytes = tot;
+        f.numa_node = i < numa.size() ? numa[i] : memory.numa_node(devices[i]);
+        t.devices.push_back(f);
+    }
+    if (p2p_given) {
+        for (auto [a, b] : p2p)
+            if (a >= 0 && b >= 0 && a <= maxd && b <= maxd && a != b)
+                t.links.p2p_gbs[(size_t) a][(size_t) b] = t.links.p2p_gbs[(size_t) b][(size_t) a] = kPeerGbs;
+    } else {
+        for (int a : devices)
+            for (int b : devices)
+                if (a != b && memory.can_access_peer(a, b)) t.links.p2p_gbs[(size_t) a][(size_t) b] = kPeerGbs;
+    }
+    return t;
+}
+
+// Each state part's card on the host's set: -1 a host part, the family's card, or the set's first card for a family
+// that places nothing (model::kAnyDevice).
+inline std::vector<int> part_devices(const model::ModelSpec& s, const std::vector<int>& devices) {
+    std::vector<int> d;
+    for (const model::StatePart& p : s.state)
+        d.push_back(p.tiers == model::Tier::host ? -1 : p.dev == model::kAnyDevice ? devices.at(0) : p.dev);
+    return d;
+}
+
+// The card's index in `devices` (-1: not in the set).
+inline int index_of(const std::vector<int>& devices, int dev) {
+    for (size_t i = 0; i < devices.size(); ++i)
+        if (devices[i] == dev) return (int) i;
+    return -1;
+}
+
+// The device allocator's rounding of one allocation (cudaMalloc / hipMalloc: a large one takes whole 2 MiB pages,
+// a small one shares a pooled page - counted at its 512 B alignment).  An estimate of the driver's behaviour.
+inline uint64_t alloc_slack(uint64_t bytes) {
+    const uint64_t g = bytes >= (1ull << 20) ? (2ull << 20) : 512;
+    return (bytes + g - 1) / g * g - bytes;
+}
+
+// The planner's demand from a placement, one line per card of `devices` (MachineFacts' order).  `rows` x `width`:
+// the step's shape (the logits window: rows x width x vocab f32 on the head's card).  `ctx` the context,
+// `window` the Store's VRAM window of the per-cell Tier::both parts (StoreConfig::window_cells; 0 or >= ctx: all
+// in VRAM): a windowed part's VRAM is rows x window cells on its card, its whole K/V in the host tier (QFN's
+// --kv-resident planning, engines/qfn/src/program/generate.cpp plan_demand: kv_resident_cells + the pinned total).
+// Per card beside the family's report: each state allocation's rounding, and the growth's transient (the Store
+// grows a part by a new region, the copy, then the old one freed: the largest part's half at the context).
+// Empty string, or why the placement does not fit the set (a card outside it, a part on no card of it, no card).
+inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>& devices, int rows, int width,
+                               mem::ModelDemand* out, int64_t ctx = 0, int64_t window = 0) {
+    mem::ModelDemand d;
+    if (!s.placement) return "the family reports no placement";
+    const model::Placement& pl = *s.placement;
+    if (pl.devices.empty())
+        return pl.notes.empty() ? std::string("the family placed nothing on these cards") : pl.notes.front();
+    d.device_must_bytes.assign(devices.size(), 0);
+    d.device_kv_bytes_per_token.assign(devices.size(), 0);
+    for (const model::DevicePlace& dp : pl.devices) {
+        const int i = index_of(devices, dp.dev);
+        if (i < 0) return "the placement names card " + std::to_string(dp.dev) + ", not one of --devices";
+        d.device_must_bytes[(size_t) i] += dp.weight_bytes + dp.work_bytes + dp.slack_bytes + dp.scratch_bytes;
+        d.weights_must_bytes += dp.weight_bytes;
+        d.overhead_host_bytes += dp.host_bytes;
+        if (dp.cache_slots > 0 && dp.cache_slot_bytes > 0) {   // the card's expert cache: sized into what is left
+            if (d.device_expert_bytes.empty()) d.device_expert_bytes.assign(devices.size(), 0);
+            d.device_expert_bytes[(size_t) i] += (uint64_t) dp.cache_slots * dp.cache_slot_bytes;
+            d.expert_bytes += (uint64_t) dp.cache_slots * dp.cache_slot_bytes;
+        }
+    }
+    const bool windowing = window > 0 && (ctx <= 0 || window < ctx);
+    const uint64_t R = (uint64_t) std::max(1, rows);
+    const uint64_t cells = (uint64_t) std::max<int64_t>(1, ctx);
+    if (windowing) {
+        d.kv_resident_cells = (uint64_t) window;
+        d.device_window_bytes_per_token.assign(devices.size(), 0);
+        d.device_pinned_bytes_per_token.assign(devices.size(), 0);
+    }
+    std::vector<uint64_t> transient(devices.size(), 0);
+    const std::vector<int> pdev = part_devices(s, devices);
+    for (size_t k = 0; k < s.state.size(); ++k) {
+        const model::StatePart& p = s.state[k];
+        if (pdev[k] < 0) {   // the host tier: per cell in the pinned total, fixed in the host's overhead
+            d.kv_bytes_per_token += p.bytes_per_cell;
+            d.overhead_host_bytes += p.fixed_bytes * R;
+            continue;
+        }
+        const int i = index_of(devices, pdev[k]);
+        if (i < 0)
+            return "state part " + p.name + " is placed on card " + std::to_string(pdev[k]) + ", not one of --devices";
+        const bool win = windowing && p.bytes_per_cell > 0 && p.tiers == model::Tier::both;
+        uint64_t full = p.fixed_bytes;   // the region's size at the context (the window's for a windowed part)
+        if (win) {
+            d.device_window_bytes_per_token[(size_t) i] += p.bytes_per_cell;
+            d.device_pinned_bytes_per_token[(size_t) i] += p.bytes_per_cell;
+            d.kv_bytes_per_token += p.bytes_per_cell;
+            full = (uint64_t) window * p.bytes_per_cell;
+        } else if (p.bytes_per_cell > 0) {
+            d.device_kv_bytes_per_token[(size_t) i] += p.bytes_per_cell;
+            full = cells * p.bytes_per_cell;
+        }
+        d.device_must_bytes[(size_t) i] += p.fixed_bytes * R + alloc_slack(full) * R;
+        if (p.bytes_per_cell > 0) transient[(size_t) i] = std::max(transient[(size_t) i], (full + 1) / 2);
+    }
+    for (size_t i = 0; i < devices.size(); ++i) d.device_must_bytes[i] += transient[i];
+    if (pl.logits_dev >= 0) {
+        const int i = index_of(devices, pl.logits_dev);
+        if (i < 0)
+            return "the logits window is placed on card " + std::to_string(pl.logits_dev) + ", not one of --devices";
+        d.device_must_bytes[(size_t) i] += (uint64_t) std::max(1, rows) * (uint64_t) std::max(1, width) *
+                                           (uint64_t) std::max<int64_t>(1, s.info.vocab) * 4;
+    }
+    d.overhead_device_bytes = kCardMarginBytes;
+    *out = std::move(d);
+    return {};
+}
+
+// ROCm's TTM pages_limit in bytes (DMA-pinned host memory is at most it: /sys/module/ttm's parameter, else
+// amdgpu's; 0 = unknown, the term does not bind) - QFN's probe_ttm_pinned_limit, engines/qfn/src/program/generate.cpp.
+inline uint64_t probe_ttm_pinned_limit() {
+#if defined(__linux__)
+    for (const char* path : {"/sys/module/ttm/parameters/pages_limit", "/sys/module/amdgpu/parameters/pages_limit"}) {
+        std::FILE* f = std::fopen(path, "r");
+        if (!f) continue;
+        unsigned long long pages = 0;
+        const bool ok = std::fscanf(f, "%llu", &pages) == 1;
+        std::fclose(f);
+        if (!ok || pages == 0) continue;
+        const long page = sysconf(_SC_PAGE_SIZE);
+        return (uint64_t) pages * (uint64_t) (page > 0 ? page : 4096);
+    }
+#endif
+    return 0;
+}
+
+// The TTM term of the facts on a ROCm seat (F11): the limit, and the margin QFN's probe_host_facts keeps under it
+// for the desktop's own GTT (mem::ttm_margin_bytes, rocm-pressure-swap); the planner's capacity_pinned is then
+// min(host capacity, limit - margin) and a pinned total past it refuses (CTX-3a).
+inline void ttm_facts(mem::MachineFacts& f, uint64_t limit) {
+    f.ttm_pinned_limit_bytes = limit;
+    f.ttm_margin_bytes = limit ? mem::ttm_margin_bytes(limit) : 0;
+}
+
+// The machine's facts for the per-card check: each card's FREE bytes (what this process can still take - another
+// program's allocations included), the host's RAM.
+inline mem::MachineFacts card_facts(const std::vector<int>& devices, mem::PartMemory& memory, uint64_t ram_bytes,
+                                    uint64_t ttm_limit = 0) {
+    mem::MachineFacts f;
+    for (int d : devices) {
+        size_t fr = 0, tot = 0;
+        memory.mem_info(d, &fr, &tot);
+        mem::DeviceFact df;
+        df.vram_bytes = fr;
+        f.devices.push_back(df);
+    }
+    f.ram_bytes = ram_bytes;
+    ttm_facts(f, ttm_limit);
+    return f;
+}
+
+inline std::string gib(uint64_t b) {
+    char s[32];
+    std::snprintf(s, sizeof s, "%.2f GiB", (double) b / (double) (1ull << 30));
+    return s;
+}
+
+// The per-card lines, one a card.
+inline std::string card_lines(const mem::PlanResult& r, const std::vector<int>& devices) {
+    std::string o;
+    for (size_t i = 0; i < r.devices.size() && i < devices.size(); ++i) {
+        const mem::DeviceLine& l = r.devices[i];
+        o += "card " + std::to_string(devices[i]) + ": must " + gib(l.must) + " + per-cell state at the context " +
+             gib(l.guarantee) + " = " + gib(l.need) + " of " + gib(l.have) + " room" +
+             (l.ok ? "" : " - SHORT by " + gib(l.need - l.have)) + "\n";
+    }
+    return o;
+}
+
+// The expert cache per card (DevicePlace::cache_*): the slots the plan's room past each card's need holds (QFN's
+// --expert-cache auto: the cache is what the card has left), against the family's floor. One entry per `devices`
+// entry (0 where the card reports no cache); `why` names the cards below their floor (the plan otherwise valid).
+inline constexpr int64_t kStreamMinWidth = 8;   // the narrowest stream stage the host books (CacheFit)
+
+struct CacheFit {
+    // slots: at load (the conversations' state at its first size - book as used); full: with every conversation at
+    // the context (what the floor is checked against; slots - full experts give way by then)
+    std::vector<int64_t> slots, all, floor, full;
+    std::vector<uint64_t> slot_bytes, stream;   // stream: the stage a short card holds beside its slots (0: none)
+    std::vector<int64_t> width;                 // the stage's width booked (0: none, -1: the family's whole stage)
+    bool any = false;
+    std::string why;
+};
+
+// The state the conversations hold at load per card (book as used): `rows` conversations at `cells` positions
+// (the Store's initial_cells), each per-cell part on its card, with its allocation's rounding.
+inline std::vector<uint64_t> load_state_bytes(const model::ModelSpec& s, const std::vector<int>& devices, int rows,
+                                              int64_t cells) {
+    std::vector<uint64_t> b(devices.size(), 0);
+    const std::vector<int> pdev = part_devices(s, devices);
+    for (size_t k = 0; k < s.state.size(); ++k) {
+        const int i = pdev[k] < 0 ? -1 : index_of(devices, pdev[k]);
+        if (i < 0 || !s.state[k].bytes_per_cell) continue;
+        const uint64_t one = (uint64_t) std::max<int64_t>(1, cells) * s.state[k].bytes_per_cell;
+        b[(size_t) i] += (one + alloc_slack(one)) * (uint64_t) std::max(1, rows);
+    }
+    return b;
+}
+
+// `load_state` (load_state_bytes; empty: the cache at load is the one at full length): the conversations' state at
+// load per card - the slots at load are sized past the must and that, the ones at full past the whole need.
+inline CacheFit cache_fit(const model::ModelSpec& s, const std::vector<int>& devices, const mem::PlanResult& r,
+                          const std::vector<uint64_t>& load_state = {}) {
+    CacheFit f;
+    f.slots.assign(devices.size(), 0);
+    f.full.assign(devices.size(), 0);
+    f.all.assign(devices.size(), 0);
+    f.floor.assign(devices.size(), 0);
+    f.slot_bytes.assign(devices.size(), 0);
+    f.stream.assign(devices.size(), 0);
+    f.width.assign(devices.size(), 0);
+    std::vector<uint64_t> stream(devices.size(), 0), st_fixed(devices.size(), 0), st_expert(devices.size(), 0);
+    std::vector<int64_t> st_width(devices.size(), 0), st_turns(devices.size(), 0);
+    if (!s.placement) return f;
+    for (const model::DevicePlace& dp : s.placement->devices) {
+        const int i = index_of(devices, dp.dev);
+        if (i < 0 || dp.cache_slots <= 0 || dp.cache_slot_bytes == 0) continue;
+        f.any = true;
+        f.all[(size_t) i] += dp.cache_slots;
+        f.floor[(size_t) i] += dp.cache_min_slots;
+        f.slot_bytes[(size_t) i] = std::max<uint64_t>(f.slot_bytes[(size_t) i], dp.cache_slot_bytes);
+        stream[(size_t) i] += dp.cache_stream_bytes;
+        st_fixed[(size_t) i] += dp.cache_stream_fixed_bytes;
+        st_expert[(size_t) i] = std::max(st_expert[(size_t) i], dp.cache_stream_expert_bytes);
+        st_width[(size_t) i] = std::max(st_width[(size_t) i], dp.cache_stream_width);
+        st_turns[(size_t) i] = std::max<int64_t>(st_turns[(size_t) i], dp.cache_stream_turns);
+    }
+    for (size_t i = 0; i < devices.size() && i < r.devices.size(); ++i) {
+        if (!f.slot_bytes[i]) continue;
+        const mem::DeviceLine& l = r.devices[i];
+        auto slots_in = [&](uint64_t need, uint64_t st) {
+            const uint64_t room = l.capacity > need + st ? l.capacity - need - st : 0;
+            return std::min<int64_t>(f.all[i], (int64_t) (room / f.slot_bytes[i]));
+        };
+        // a card short of its experts at the full context books the stream stage first (from load: it streams once
+        // its cache gives way), the slots in what is left - the stage only as wide as the card's shortfall (the
+        // most misses one layer can have; at least kStreamMinWidth, at most the family's width): a layer's misses
+        // past it run on the CPU lane, so the width costs speed, never an answer
+        f.full[i] = slots_in(l.need, 0);
+        if (f.full[i] < f.all[i]) {
+            if (st_expert[i] && st_width[i] > 0) {
+                f.width[i] = std::min<int64_t>(st_width[i], std::max<int64_t>(kStreamMinWidth, f.all[i] - f.full[i]));
+                const uint64_t turn = (uint64_t) f.width[i] * st_expert[i];
+                f.stream[i] = st_fixed[i] + (uint64_t) std::max<int64_t>(1, st_turns[i]) * (turn + alloc_slack(turn));
+            } else {
+                f.width[i] = -1;
+                f.stream[i] = stream[i];
+            }
+            f.full[i] = slots_in(l.need, f.stream[i]);
+        }
+        const uint64_t at_load = i < load_state.size() ? std::min(l.need, l.must + load_state[i]) : l.need;
+        f.slots[i] = std::max(f.full[i], slots_in(at_load, f.stream[i]));
+        if (r.valid && f.full[i] < f.floor[i])
+            f.why += std::string(f.why.empty() ? "" : "; ") + "card " + std::to_string(devices[i]) + " holds " +
+                     std::to_string(f.full[i]) + " expert slots past its need, its floor is " +
+                     std::to_string(f.floor[i]) + " (" + gib((uint64_t) (f.floor[i] - f.full[i]) * f.slot_bytes[i]) +
+                     " short)";
+    }
+    return f;
+}
+
+inline std::string cache_lines(const CacheFit& f, const std::vector<int>& devices) {
+    std::string o;
+    for (size_t i = 0; i < devices.size() && i < f.slots.size(); ++i)
+        if (f.slot_bytes[i])
+            o += "card " + std::to_string(devices[i]) + ": expert cache " + std::to_string(f.slots[i]) + " of " +
+                 std::to_string(f.all[i]) + " slots at load (" + gib((uint64_t) f.slots[i] * f.slot_bytes[i]) +
+                 ", floor " + std::to_string(f.floor[i]) + ")" +
+                 (f.slots[i] < f.all[i] ? "; the rest from host RAM" : "; every expert on the card") +
+                 (f.full[i] < f.slots[i] ? "; at the full context " + std::to_string(f.slots[i] - f.full[i]) +
+                                               " give way (" + std::to_string(f.full[i]) + " left)"
+                  : f.full[i] == f.all[i] ? std::string() : "; the same at the full context") +
+                 (f.stream[i] ? ", a stream stage of " + gib(f.stream[i]) +
+                                    (f.width[i] > 0 ? " (" + std::to_string(f.width[i]) + " wide)" : std::string())
+                              : std::string()) + "\n";
+    return o;
+}
+
+// What each card holds now against what the plan booked for it (the device seat): `base` its bytes in use before the
+// load; at bind (no conversation yet) the family's allocation against the card's must, later against must + the
+// per-cell state at the context. A card past its booking says so: the plan missed an allocation.
+inline std::vector<uint64_t> cards_in_use(const std::vector<int>& devices, mem::PartMemory& memory) {
+    std::vector<uint64_t> u;
+    for (int d : devices) {
+        size_t fr = 0, tot = 0;
+        memory.mem_info(d, &fr, &tot);
+        u.push_back(tot > fr ? (uint64_t) (tot - fr) : 0);
+    }
+    return u;
+}
+
+inline std::vector<uint64_t> cache_bytes(const CacheFit& f) {
+    std::vector<uint64_t> b(f.slots.size(), 0);
+    for (size_t i = 0; i < b.size(); ++i) b[i] = (uint64_t) f.slots[i] * f.slot_bytes[i] + f.stream[i];
+    return b;
+}
+
+// Book as used, per card (QFN's give-way against its resident budget): `state` is what the plan left the
+// conversations past the card's must and its cache at load; a growth past it makes the family's cache give way
+// (the budget grows by what it gave), a quiet point takes back what the conversations no longer fill. The cache
+// never gives way below its floor (G3: `room` = (slots at load - floor) x slot bytes): past it the allocation is
+// refused (the store parks or the request fails), logged once a card. A quiet point right after a give-way takes
+// nothing back (G5: a read that grows chunk by chunk would give way and take back once a chunk); the next quiet
+// point with no give-way between takes it.
+struct CardBudget {
+    std::vector<int> devs;
+    std::vector<uint64_t> state, room, given;
+    std::vector<char> gave;   // a give-way since the last quiet point
+    std::vector<char> floor_said;
+    std::function<uint64_t(int dev, uint64_t bytes)> give_way, take_back;   // the family's (Model::give_way/take_back)
+    uint64_t floor_hits = 0;
+
+    void init(const std::vector<int>& d, const std::vector<uint64_t>& st, const CacheFit& f) {
+        devs = d;
+        state = st;
+        state.resize(d.size(), 0);
+        room.assign(d.size(), 0);
+        given.assign(d.size(), 0);
+        gave.assign(d.size(), 0);
+        floor_said.assign(d.size(), 0);
+        for (size_t i = 0; i < d.size() && i < f.slots.size(); ++i)
+            room[i] = f.slots[i] > f.floor[i] ? (uint64_t) (f.slots[i] - f.floor[i]) * f.slot_bytes[i] : 0;
+        slot.assign(d.size(), 0);
+        for (size_t i = 0; i < d.size() && i < f.slot_bytes.size(); ++i) slot[i] = f.slot_bytes[i];
+    }
+    int index(int dev) const {
+        for (size_t i = 0; i < devs.size(); ++i)
+            if (devs[i] == dev) return (int) i;
+        return -1;
+    }
+    uint64_t shortfall(int dev, uint64_t used, uint64_t bytes) const {
+        const int i = index(dev);
+        if (i < 0) return 0;
+        const uint64_t b = state[(size_t) i];
+        return used + bytes > b ? used + bytes - b : 0;
+    }
+    // `bytes` more on `dev` beside `used`: the cache gives way what the budget is short (failed: the card refused
+    // it, `bytes` itself), at most down to its floor; the bytes it gave
+    uint64_t make_room(int dev, uint64_t used, uint64_t bytes, bool failed) {
+        const int i = index(dev);
+        if (i < 0 || !give_way) return 0;
+        const size_t k = (size_t) i;
+        uint64_t want = failed ? bytes : shortfall(dev, used, bytes);
+        if (!want) return 0;
+        const uint64_t left = room[k] > given[k] ? room[k] - given[k] : 0;
+        const uint64_t cap = slot[k] ? left / slot[k] * slot[k] : left;   // (whole slots: the family rounds up)
+        if (want > cap) {
+            ++floor_hits;
+            if (!floor_said[k])
+                std::fprintf(stderr, "[host] card %d: the expert cache is at its floor - a conversation's %.2f MiB is "
+                             "refused past it (it parks, or the request fails)\n", dev, (double) bytes / (1 << 20));
+            floor_said[k] = 1;
+            want = cap;
+            if (!want) return 0;
+        }
+        const uint64_t got = give_way(dev, want);
+        state[k] += got;
+        given[k] += got;
+        if (got) gave[k] = 1;
+        if (got || failed)
+            std::fprintf(stderr, "[host] card %d: the expert cache gave way %.2f MiB for a conversation's %.2f MiB%s\n",
+                         dev, (double) got / (1 << 20), (double) bytes / (1 << 20), failed ? " (the card refused it)" : "");
+        return got;
+    }
+    // a quiet point: the budget the conversations no longer fill back to the cache; the bytes it took
+    uint64_t quiet(int dev, uint64_t used) {
+        const int i = index(dev);
+        if (i < 0 || !take_back) return 0;
+        const size_t k = (size_t) i;
+        if (gave[k]) return gave[k] = 0, 0;   // (a growth under way: the next quiet point)
+        if (state[k] <= used) return 0;
+        const uint64_t got = take_back(dev, state[k] - used);
+        state[k] -= std::min(state[k], got);
+        given[k] -= std::min(given[k], got);
+        if (got) {
+            floor_said[k] = 0;
+            std::fprintf(stderr, "[host] card %d: the expert cache took back %.2f MiB\n", dev, (double) got / (1 << 20));
+        }
+        return got;
+    }
+
+private:
+    std::vector<uint64_t> slot;
+};
+
+inline std::string card_use_lines(const mem::PlanResult& r, const std::vector<int>& devices, mem::PartMemory& memory,
+                                  const std::vector<uint64_t>& base, bool at_bind,
+                                  const std::vector<uint64_t>& cache = {}, bool* over = nullptr) {
+    const std::vector<uint64_t> now = cards_in_use(devices, memory);
+    auto mib = [](uint64_t b) {
+        char t[32];
+        std::snprintf(t, sizeof t, "%.1f MiB", (double) b / (1 << 20));
+        return std::string(t);
+    };
+    std::string o;
+    for (size_t i = 0; i < r.devices.size() && i < devices.size() && i < base.size(); ++i) {
+        const uint64_t used = now[i] > base[i] ? now[i] - base[i] : 0;
+        const uint64_t booked = (at_bind ? r.devices[i].must : r.devices[i].need) + (i < cache.size() ? cache[i] : 0);
+        o += "[host] card " + std::to_string(devices[i]) + ": allocated " + mib(used) + (at_bind ? " at bind" : "") +
+             " of " + mib(booked) + " booked" + (at_bind ? " (must + expert cache)" : " (must + per-cell state at the context + expert cache)");
+        if (used > booked) {
+            o += " - PAST THE PLAN by " + mib(used - booked);
+            if (over) *over = true;
+        }
+        o += "\n";
+    }
+    return o;
+}
+
+// The refusal's words for an invalid plan: the card that does not fit, by how much, and the planner's suggestions.
+inline std::string refusal(const mem::PlanResult& r, const std::vector<int>& devices) {
+    std::string why;
+    for (size_t i = 0; i < r.devices.size() && i < devices.size(); ++i) {
+        const mem::DeviceLine& l = r.devices[i];
+        if (l.ok) continue;
+        why += std::string(why.empty() ? "" : "; ") + "card " + std::to_string(devices[i]) + " needs " + gib(l.need) +
+               " (weights + buffers + fixed state + slack " + gib(l.must) + ", per-cell state at the context " +
+               gib(l.guarantee) + "), it has " + gib(l.have);
+    }
+    if (r.pinned_need > r.host_pinned_capacity)   // (F11: on ROCm the pinned total is at most TTM's limit)
+        why += std::string(why.empty() ? "" : "; ") + "the conversations' host tier needs " + gib(r.pinned_need) +
+               " of pinned host memory, the pinned room is " + gib(r.host_pinned_capacity) +
+               (r.host_pinned_capacity < r.host_capacity ? " (ROCm's TTM pages_limit, less its margin)" : "") +
+               " - a smaller --max-context or --parallel, or a larger TTM pages_limit";
+    if (why.empty()) why = "the plan is short on " + r.largest_term + " by " + gib(r.shortfall);
+    if (r.suggestions.max_context > 0)
+        why += "; at --parallel " + std::to_string(r.g) + " a --max-context up to " +
+               std::to_string(r.suggestions.max_context) + " fits";
+    if (r.suggestions.max_g > 0 && r.suggestions.max_g < r.g)
+        why += "; at this context --parallel " + std::to_string(r.suggestions.max_g) + " fits";
+    if (r.suggestions.max_context == 0 && r.suggestions.max_g == 0 && r.pinned_need <= r.host_pinned_capacity)
+        why += "; no context fits: the weights alone are past a card - more cards, or a smaller quant";
+    return why;
+}
+
+}  // namespace saguaro::app

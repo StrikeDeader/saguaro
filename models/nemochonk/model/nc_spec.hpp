@@ -1,0 +1,284 @@
+// models/nemochonk/model/nc_spec.hpp - the NemoChonk family's declaration (ref/ARCH-saguaro.md 3; PLAN-nemochonk
+// section 7's ModelSpec): N0.2's loader ModelSpec (the section 3 / 6 numbers loader_test already holds) bridged
+// onto the runtime's ModelSpec seat (include/saguaro/model/model.hpp).
+//
+// Pure: the pack's header and tensor directory only, no GPU, no allocation.  describe() is total - a pack that
+// will not declare lands the empty spec (the family's identity, zeros) and bind() names the error.
+//
+//   caps    read_beside, keep_read, layer_pause; images through the external Pixtral tower (N1.6) when the pack
+//           has an mmproj beside it (not known from the GGUF: off until N1.6 wires it); kv_host_tier (Q7: the
+//           main K/V rows past a VRAM window stream from host RAM, N1.4); parallel {layer_split, cpu_lane}
+//           (tp later, P9); drafts {mtp} when the pack carries the MTP block; turbo {} (Q13)
+//   must    the trunk's dense weights (one group over the trunk's layers), the MTP block's dense weights, the
+//           head (one tensor, the empty range); the embedding stays in host RAM (section 4) - not a must
+//   experts 28 + 1 groups of 512 x bytes-an-expert (MXFP4 3.342 MB; the file's own type)
+//   state   nc_state.hpp's parts, one per block: kv.<b> (both tiers, 528 B a cell), index_keys.<b> (128 B) +
+//           index_scales.<b> (4 B) in VRAM, gdp.<b> (fixed, both tiers) + gdp_window.<b> (the verify window,
+//           VRAM, when steps can be wider than one token), mtp_h (the drafter's h rows), nc_meta (host, 64 B)
+//   det     E1; answer_reserve 32768 (the table's family row, else the plan's compiled value)
+#pragma once
+
+#include "nemochonk/kernels/gdp_chunk.hpp"
+#include "nemochonk/loader/gguf_loader.hpp"
+#include "nemochonk/model/nc_model.hpp"   // NcOptions (the factory's planned shape), part_devices()
+#include "nemochonk/model/nc_place.hpp"
+#include "nemochonk/model/nc_scratch.hpp"
+#include "nemochonk/model/nc_state.hpp"
+#include "saguaro/config/tuning_table_generated.hpp"
+#include "saguaro/model/model.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace nemochonk::model {
+
+// The kernels' scratch a stage's card reserves at bind (NcModel::reserve_kernel_scratch), booked from the geometry:
+// every dense product's widest input / output, the MoE inputs and picks, the GDP scan's workspace, the MQA workspace
+// - an upper bound of the shape bind measures from the bound matrices (ops::nc_kernel_scratch_bytes sizes both).
+inline size_t stage_kernel_scratch(const NcPlacement& p, const NcCosts& c, const loader::Geometry& g, int s,
+                                   size_t max_T) {
+    ops::KernelScratchShape k;
+    k.rows = (int64_t) max_T;
+    const int64_t shexp = g.expert_hidden * std::max<int64_t>(1, g.n_shared);
+    for (int64_t w : {g.dim, g.n_heads * g.head_dim, g.gdp_v_heads * g.gdp_v_dim, g.hidden_dim, shexp, g.latent})
+        k.mm_in = std::max(k.mm_in, w);
+    for (int64_t w : {g.n_heads * g.head_dim, g.dim, g.hidden_dim, shexp, g.gdp_channels(), g.latent,
+                      g.gdp_qk_heads * g.gdp_v_dim})
+        k.mm_out = std::max(k.mm_out, w);
+    bool moe = false, gdp = false, attn = false;
+    for (const NcBlockCost& bc : c.blocks) {
+        const int sb = p.stage_of_block(bc.mtp ? p.n_trunk : bc.block);
+        // (EP: the pair partner runs picks too - a one-card stage's pairing only; a TP stage's members run
+        // the block together, no pair-partner booking)
+        moe |= bc.n_experts > 0 &&
+               (sb == s || ((sb ^ 1) == s && p.stages[(size_t) s].tp == 1 && p.stages[(size_t) sb].tp == 1));
+        if (sb != s) continue;
+        gdp |= bc.mixer == 'g';
+        attn |= bc.mixer != 'g';
+    }
+    if (moe) {
+        k.moe_in = std::max(g.dim, g.latent);
+        k.moe_items = (int64_t) max_T * g.topk * g.expert_hidden;
+    }
+    size_t gdp_ws = 0;
+    if (gdp) {   // the tier is the card's (gdp_chunk_path at bind): the largest workspace any tier takes
+        k.gdp_rh = g.gdp_qk_heads;
+        for (int t : {(int) kernels::GdpChunkTier::Fma, (int) kernels::GdpChunkTier::Sm75}) {
+            ops::KernelScratchShape kt = k;
+            kt.gdp_tier = t;
+            gdp_ws = std::max(gdp_ws, ops::nc_kernel_scratch_bytes(p.stages[(size_t) s].dev, kt));
+        }
+    }
+    if (attn) k.mqa_heads = (int) g.n_heads, k.mqa_dim = (int) g.head_dim, k.mqa_topk = (int) g.idx_topk;
+    return std::max(gdp_ws, ops::nc_kernel_scratch_bytes(p.stages[(size_t) s].dev, k));
+}
+
+namespace sm = saguaro::model;
+
+inline constexpr const char* kFamily = "nemochonk";
+inline constexpr int kMaxDraftDepth = 3;   // the MTP head's trained depth (params.json mtp.depth)
+
+inline int64_t answer_reserve_cells(std::string_view family) {
+    for (const saguaro::config::FamilyAnswerReserve& row : saguaro::config::kAnswerReserve)
+        if (family == row.family) return row.cells;
+    return 32768;   // no nemochonk row yet; PLAN-nemochonk section 7's compiled value
+}
+
+// nc_state.hpp's layout as the runtime's StateParts (names, shapes, tiers, the block each belongs to)
+inline std::vector<sm::StatePart> state_parts(const StateLayout& lay) {
+    std::vector<sm::StatePart> out;
+    for (const PartDesc& d : lay.parts) {
+        sm::StatePart p;
+        p.name = d.name;
+        p.tiers = d.tier;
+        p.bytes_per_cell = d.per_cell;
+        p.fixed_bytes = d.fixed;
+        p.layers = d.block >= 0 ? sm::LayerRange{d.block, d.block + 1} : sm::LayerRange{};
+        out.push_back(p);
+    }
+    return out;
+}
+
+inline sm::ModelSpec empty_spec() {
+    sm::ModelSpec s;
+    s.info.family = kFamily;
+    s.info.architecture = "nemochonk";
+    return s;
+}
+
+// The per-(row, token) forward workspace the Model's layer walk holds (nc_model.cpp's scratch), re-derived from
+// the geometry: the stream stack x3, the f32 activations, the GDP's qkv / conv / core rows, the attention's q /
+// o rows and one row's logits.  The model's own sizing until the planner sizes it (the seat's note).
+inline uint64_t per_slot_bytes(const loader::Geometry& g) {
+    const int64_t E = g.dim, S = g.n_stream, C = g.gdp_channels();
+    const int64_t hv = g.gdp_qk_heads * g.gdp_v_dim, attn = g.n_heads * g.head_dim;
+    const int64_t f32 = 3 * S * E + 8 * E + 3 * C + 4 * hv + 2 * attn + g.idx_heads * g.idx_dim +
+                        std::max<int64_t>(g.hidden_dim, g.expert_hidden) + g.vocab_size;
+    return (uint64_t) f32 * 4;
+}
+
+// The placement as the runtime's report (model.hpp's Placement): a stage a card - its blocks' dense weights and
+// routed experts (all of them on the card: NcOptions::residency off, the factory's default), the head and the MTP
+// block on the last; its scratch carve at the factory's planned shape (NcOptions' max_chunk / max_rows x max_width /
+// score_budget, the context), as bind() carves it.  The parts' cards: part_devices().
+inline sm::Placement placement_report(const NcPlacement& pl, const NcCosts& c, const loader::Geometry& g, int64_t ctx) {
+    const NcOptions o;
+    sm::Placement r;
+    r.layout = std::string(layout_name(pl.layout)) + " (" + pl.row + ")";
+    for (int s = 0; s < pl.n(); ++s) {
+        const NcStage& st = pl.stages[(size_t) s];
+        const bool last = s + 1 == pl.n();
+        const NcStageNeed need = stage_need(pl, c, s);
+        sm::DevicePlace d;
+        d.dev = st.dev;
+        d.numa = st.numa;
+        d.layers = sm::LayerRange{st.b0, st.b1};
+        d.role = "stage " + std::to_string(s) + " blocks " + std::to_string(st.b0) + "-" + std::to_string(st.b1) +
+                 (last ? " + head" + std::string(g.has_mtp ? " + mtp" : "") : "");
+        // the trunk's routed experts as the card's cache (stage_cache: the host sizes the slots into what is left);
+        // the stream stage the residency's reads use, booked with it
+        const NcStageCache kc = stage_cache(pl, c, s);
+        d.weight_bytes = need.dense + need.experts - kc.experts;
+        d.cache_slot_bytes = kc.slot_bytes + (2ull << 20) / kExpertChunk;   // (a chunk's 2 MiB rounding, a slot's share)
+        d.cache_slots = kc.slots;
+        d.cache_min_slots = (kc.slots + kCacheFloorDiv - 1) / kCacheFloorDiv;
+        const size_t max_T = (size_t) std::max(o.max_chunk, o.max_rows * o.max_width);
+        const uint64_t carve =
+            plan_scratch(g, stage_shape(g, st.b0, st.b1, last, (int) max_T, o.max_rows, ctx, o.score_budget)).total;
+        const NcStageBuffers bufs = stage_buffers(pl, c, g, s, max_T, o.mqa_splits);
+        d.work_bytes = carve + bufs.total();
+        d.slack_bytes = need.slack + upload_slack(carve) + bufs.slack;   // (the carve: one allocation)
+        d.scratch_bytes = bufs.kernel_scratch + stage_kernel_scratch(pl, c, g, s, max_T) +
+                          head_tiles(c, s, pl.n(), NcModel::kHeadTile) + stage_split_pool_bytes(pl, c, s, max_T) +
+                          stage_ep_bytes(pl, c, g, s, max_T);
+        d.cache_stream_bytes = kc.stream + kc.stream_slack;   // (only a card short of its experts streams)
+        d.cache_stream_fixed_bytes = kc.stream_fixed;
+        d.cache_stream_expert_bytes = kc.stream_expert;
+        d.cache_stream_width = kc.width;
+        d.cache_stream_turns = 2;
+        // the hand-off to the next stage across sockets bounces through pinned host slots (nc_comm.hpp's NcHandoff:
+        // 2 x 8 MiB); a peer copy holds none
+        if (!last && st.handoff == ex::CommKind::HostBounce) d.host_bytes = 2ull * (8ull << 20);
+        d.host_bytes += kc.pin;   // (the pinned ring: host RAM, booked whether or not the card streams - 27 MB)
+        r.devices.push_back(d);
+    }
+    r.logits_dev = pl.head_dev();
+    r.notes = pl.notes;
+    return r;
+}
+
+inline sm::ModelSpec describe_loaded(const loader::Loaded& L, bool mtp_on = true, bool windows = true,
+                                     const NcPlacement* placed = nullptr) {
+    const loader::Geometry& g = L.geo;
+    const loader::ModelSpec ls = loader::describe(g, L.expert, L.dense, L.metadata_only ? nullptr : &L.tensor_types);
+    sm::ModelSpec s = empty_spec();
+    s.info.name = ls.name;
+    s.info.trained_context = ls.context;
+    s.info.vocab = ls.vocab;
+    s.info.layers = ls.trunk_blocks;
+
+    sm::Caps& c = s.caps;
+    c.read_beside = true;
+    c.keep_read = true;
+    c.layer_pause = true;
+    c.images = false;   // N1.6: the Pixtral tower rides the external vision process, wired there
+    c.kv_host_tier = true;
+    c.parallel = {sm::ParallelMode::layer_split, sm::ParallelMode::cpu_lane};
+    if (ls.mtp) c.drafts = {sm::DraftKind::mtp};
+    c.turbo = {};
+
+    const std::string dq = ls.dense_quant;
+    s.must.push_back({"trunk", (uint64_t) std::max<int64_t>(0, ls.dense_trunk), dq, {0, ls.trunk_blocks}});
+    if (ls.mtp)
+        s.must.push_back({"mtp", (uint64_t) std::max<int64_t>(0, ls.dense_mtp), dq,
+                          {ls.trunk_blocks, ls.trunk_blocks + 1}});
+    s.must.push_back({"head", (uint64_t) std::max<int64_t>(0, ls.head_bytes), dq, {0, 0}});
+
+    for (const loader::Block& b : g.blocks) {
+        if (b.ffn != 'm') continue;
+        sm::ExpertGroup e;
+        e.layers = {b.index, b.index + 1};
+        e.n = (int) g.n_experts;
+        e.bytes_per_expert = (uint64_t) ls.expert_bytes;
+        e.quant = ls.expert_quant;
+        e.staging_bytes = (uint64_t) ls.expert_bytes * (uint64_t) g.topk;   // one token's picks in flight
+        s.experts.push_back(e);
+    }
+
+    // the state parts: nc_state.hpp's layout, one part per block (a layer split places each on its card;
+    // a TP placement's parts per member - PLAN-nc-speed-ep).  The layout's TP width comes from the
+    // placement's groups - which must be one width (bind refuses a mixed-width placement by name,
+    // nc_model.cpp); describe-only, but the guard keeps the spec honest about what bind will refuse: a
+    // mixed-width placement is described at the unsplit width (the parts every single / layer-split bind
+    // builds), not at stage 0's
+    int tp = 1;
+    if (placed && !placed->stages.empty()) {
+        tp = placed->stages[0].n_members();
+        for (const NcStage& st : placed->stages)
+            if (st.n_members() != tp) tp = 1;
+    }
+    const StateLayout lay = make_layout(g, false, false, mtp_on && ls.mtp, windows, 1 + kMaxDraftDepth, tp);
+    s.state = state_parts(lay);
+    if (placed) {
+        const std::vector<int> devs = part_devices(lay, *placed);
+        for (size_t i = 0; i < s.state.size(); ++i) s.state[i].dev = devs[i];
+    }
+    const uint64_t slot = per_slot_bytes(g);
+    s.scratch = [slot](const sm::StepShape& sh) { return slot * (uint64_t) std::max(1, sh.rows) * (uint64_t) std::max(1, sh.width); };
+    s.det = sm::DeterminismClass::E1;
+    s.answer_reserve = answer_reserve_cells(kFamily);
+    return s;
+}
+
+// ARCH 3's describe(): the pack is the GGUF (a single shard; the loader names a split file's refusal). The
+// two-file layout: a pack without the MTP block plus mtp_pack declares the MTP block too (the reader checks
+// the second file's tensors; the declaration counts them like the one file's).
+inline sm::ModelSpec describe(const sm::ModelConfig& cfg) {
+    try {
+        loader::Loaded L = loader::load(cfg.pack, "", "", "");
+        std::optional<loader::MtpLoaded> M;
+        if (!L.geo.has_mtp && !cfg.mtp_pack.empty()) {
+            M = loader::load_mtp(cfg.mtp_pack, L.geo);
+            L.geo = loader::with_mtp_block(L.geo);
+            for (const auto& kv : M->tensor_types) L.tensor_types[kv.first] = kv.second;
+        }
+        // the placement over the config's device set (bind() places with the same function); a set the family
+        // cannot place on reports a placement with no card and the reason
+        NcCosts costs = price(L, M ? &*M : nullptr);
+        costs.head_split = NcModel::head_split_on(costs.head_type, costs.head_in);   // (bind's split)
+        costs.pair_split = NcModel::pair_split_on();
+        costs.ep = NcModel::ep_on();
+        NcPlacement pl;
+        const std::string why = place_config(cfg, costs, L.geo, &pl, serving_balance(cfg, L.geo));
+        if (why.empty()) {
+            // a TP placement (PLAN-nc-speed-ep): the pair split is the layer split's pair mechanism - a
+            // group's members run the block together, not across stages - so the booking prices it off.
+            // The expert parallel is wired within the group's pair (bind's MoE build: the group's rank 1
+            // is the far card of each MoE layer's pool pick, both members compute their picks at once),
+            // so it stays priced on for a pair group; a wider group keeps the experts whole on rank 0
+            // (priced off - the member booking's whole-experts line)
+            for (const NcStage& st : pl.stages)
+                if (st.n_members() > 1) {
+                    costs.pair_split = false;
+                    if (st.n_members() != 2) costs.ep = false;
+                }
+        }
+        sm::ModelSpec s = describe_loaded(L, cfg.drafter, cfg.drafter || cfg.lookup, why.empty() ? &pl : nullptr);
+        if (!cfg.drafter) s.caps.drafts.clear();   // the drafter off: its parts left the layout above
+        if (why.empty()) {
+            s.placement = placement_report(pl, costs, L.geo, cfg.max_context > 0 ? cfg.max_context : L.geo.context);
+        } else {
+            s.placement = sm::Placement{};
+            s.placement->layout = "none";
+            s.placement->notes.push_back("nemochonk: " + why);
+        }
+        return s;
+    } catch (const std::exception&) {
+        return empty_spec();
+    }
+}
+
+}  // namespace nemochonk::model

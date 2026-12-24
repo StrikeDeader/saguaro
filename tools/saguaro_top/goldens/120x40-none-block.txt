@@ -1,0 +1,40 @@
+saguaro-monitor Saguaro 1.2.4-pre                                                                      [ Writing · 2   ]
+Qwen3.8 Flash Next · UD-Q4_K_XL · 4 × Tesla T4 · PCIe Gen3 x16
+
+DECODE · TOK/S                                              PREFILL · TOK/S
+ 49.6                                                       0.0        
+ 2 chats · peak   107 · all chats   32.6                    last   70.8 · peak  134k
+ ▇▆▆▇▇▆▇▇▇▇▇▇▇▅▄▅▁▄▄▂▁█▁▁▂▄▂▃▂▄▂▃▆▇▇▇▆▆▆▆▆▇▇█▇▄▅▅▁▄▃▄▃▂▇▇▇▇▇▇▆▅▅▃▃▃▃▇▇▇▇▆▇▆▅▇▆█▆▅▅▅▂▃▃▃▄▄▂▆▇█▇███▆▇▇▇▆▇▇█▇█▇▆▃▄▄▁▄▄▃▃▃▂▇
+                                                            ▃▁▁▁▁▁▁▁▁▁▄▃▅▃▃▁▁▁▁▁▁▁▁▁▁▁▁▁▁█▆▅▅▅▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▂▄▃▃▁
+ Time/token   16.3  VRAM hit   98.4%  MTP kept  30/66   Requests    743
+
+ NOW   Writing  2  Reading  0  Queued  0
+ thinking N #11   "Read ./PLAN-u84a-merge.md (and ./ref/ if present) and carry it…   21.7 ░░░░░░░░░░   136/32.0k    0:11
+ thinking N #10   "Read ./REVIEW-BRIEF.md and carry it out. The plan is ./PLAN-ds…   27.9 ░░░░░░░░░░    46/32.0k    0:06
+
+ STATE    P #ID   CONVERSATION                                                TURNS    CTX     CACHE   OUT  TOK/S   TIME
+ thinking N #11   "Read ./PLAN-u84a-merge.md (and ./ref/ if present) and car…     6   334k   0.4+3.6   136   21.7   0:11
+ thinking N #10   "Read ./REVIEW-BRIEF.md and carry it out. The plan is ./PL…    42   105k   0.4+0.9    46   27.9   0:06
+ Idle     - #5    "Read ./PLAN-u84a-merge.md (and ./ref/ if present) and car…   338   328k   0.4+3.5   448      -     2m
+ Idle     - #4    "Read ./PLAN-ds4-elastic.md (and ./ref/ if present) and ca…   153   260k   0.4+2.7   469      -    30m
+ Idle     - #9    "Read ./REVIEW-BRIEF.md and carry it out. The plan is ./PL…    51   121k   0.4+1.0   440      -    47m
+  +5 more conversations
+
+ GPU   LAYERS MEMORY             USED GB LOAD  POWER W   TEMP PCIe MB/s
+ GPU 0  0-10   ████████████████ 15.7/16.0  40% 70.9/70    58°C         2
+ GPU 1  11-23  ████████████████ 15.7/16.0  42% 50.4/70    63°C         2
+ GPU 2  24-35  ████████████████ 15.7/16.0  36% 44.6/70    55°C         1
+ GPU 3  36-47  ████████████████ 15.7/16.0  61% 66.9/70    61°C       288
+ All           ████████████████ 62.9/64.0   45%  233/280   63°C       293
+
+ EXPERTS  67.9% VRAM ████████████████████████████████████████████████   61.2 tok/s ·  12.1 ms/tok RAM ·   0.0 tok/s SSD
+ CONTEXT  19.3% 1.62M/8.39M █████████████████████░░░░░░░░░░░░░░░░░░░░░░  300k VRAM 1.32M RAM 2.22M parked ×9  4.56M free
+ SYSTEM CPU  46% · RAM 165.3/ 251.9 GB · disk r     3 w     1 MB/s
+
+
+
+
+
+
+
+

@@ -1,0 +1,11 @@
+# migrate_live_config: mortar-qwen4-hip
+keep SAGUARO_NO_LARGEPAGES=1: no home yet - not a tuning row value, no settings key (PLAN-p6-names-classify owns the names)
+keep SAGUARO_MMQ_KQ=1: no home yet - not a tuning row value, no settings key (PLAN-p6-names-classify owns the names)
+keep SAGUARO_PARK_FAST=1: no home yet - not a tuning row value, no settings key (PLAN-p6-names-classify owns the names)
+keep SAGUARO_ELASTIC_SLOTS=1: no home yet - not a tuning row value, no settings key (PLAN-p6-names-classify owns the names)
+keep SAGUARO_ELASTIC_SLOTS_GIVE=1: no home yet - not a tuning row value, no settings key (PLAN-p6-names-classify owns the names)
+keep SAGUARO_ELASTIC_IDLE=1: no home yet - not a tuning row value, no settings key (PLAN-p6-names-classify owns the names)
+keep SAGUARO_ELASTIC_IDLE_S=300: no home yet - not a tuning row value, no settings key (PLAN-p6-names-classify owns the names)
+keep SAGUARO_SLOT_GRID=6: no home yet - not a tuning row value, no settings key (PLAN-p6-names-classify owns the names)
+keep SAGUARO_CACHE_MESSAGE_BOUNDARY=1: no home yet - not a tuning row value, no settings key (PLAN-p6-names-classify owns the names)
+# 9 key(s): 0 dropped, 0 moved, 9 kept

@@ -1,0 +1,185 @@
+# Every push and pull request: the Python tests (server, installer, tools) and the AMD build's CUDA-name check - no GPU
+# needed. The engine's CUDA build and its GPU tests run on the maintainers' V100s before a merge (CONTRIBUTING.md).
+name: tests
+
+# By hand only (Actions tab, or gh workflow run): every push started it and mailed its failures.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      # llama.cpp's gguf-py at the commit the installer pins (setup.py LLAMA_CPP_COMMIT), where tools/_paths.py looks;
+      # its tools/mtmd for the picture reader's patch tests (tools/test_inkling2v_patch.py)
+      - uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 3cf03257f219afbe7334045ff7c6a06ac68c627d
+          path: third_party/llama.cpp
+          sparse-checkout: |
+            gguf-py
+            tools/mtmd
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # a venv, as installs run: saguaro.py started from a system Python hands itself to ./saguaro.sh (os.execve)
+      - name: Python packages
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet numpy jinja2 regex pyyaml tqdm psutil 'jsonschema>=4.18,<5'
+      # VER-1/VER-3: every DECIDED rule of ref/SPEC-saguaro.md carries pinned tests or a pending: Pn line in
+      # spec.lock; a DECIDED rule with neither, a pin no test carries any more, or a grown pending list fails
+      # here (the report of coverage and the pending list goes to the run log)
+      - name: Spec trace - rule coverage and spec.lock (CPU only)
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/spec/trace.py --check'
+      - name: The AMD build's CUDA names all mapped (include/saguaro/hip_compat)
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/check_hip_compat.py'
+      # (the Pascal tier's other half of the same reading: no runner can build CUDA for sm_61, so 1.2.5's unguarded
+      #  __nanosleep in saguaro-ik2 reaches a release - tools/check_pre75.py reads the sources instead)
+      - name: The Pascal-tier engines guard every sm_70+ device intrinsic (CPU only)
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/check_pre75.py'
+      # (MEM-1 / ARCH 5.1: raw allocations live only at the ledger's boundary - engines/qfn routes through
+      #  strata::mem_route and left the expiring allowlist in P2; the tools discover below runs the lint's own test too)
+      - name: No raw allocation under engines/ outside the ledger's boundary (CPU only)
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/lint/raw_alloc.py'
+      # (#31: the Windows SDK's macros - far, small, pascal, ERROR ... - replace an identifier of that name in a Windows
+      #  build; no runner here compiles for Windows on every push, so tools/check_win_macros.py reads the sources)
+      - name: No Windows SDK macro word used as an identifier in the Windows-compiled sources (CPU only)
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/check_win_macros.py'
+      # (the tools discover below picks this up too; the own step so a docs gap names itself in the run log)
+      - name: Every setting serve/ and saguaro.py reads is on docs/SETTINGS.md (CPU only)
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/test_settings_doc.py'
+      # (the tools discover below picks this up too; the own step so a models-doc gap names itself in the run log)
+      - name: Every model and quant the setup offers is on docs/MODELS.md, with its context menu (CPU only)
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/test_models_doc.py'
+      # (same idea one level up: docs/USING.md's API list vs the routes serve/server.py really registers)
+      - name: Every route serve/server.py answers is on docs/USING.md (CPU only)
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/test_api_doc.py'
+      - name: GLM memory policy and RAM planner (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude tests/glm_memory_test.cpp -o "$RUNNER_TEMP/glm_memory_test"
+          "$RUNNER_TEMP/glm_memory_test"
+      - name: GLM speculative verify-window commit invariants (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude tests/glm_verify_commit_test.cpp -o "$RUNNER_TEMP/glm_verify_commit_test"
+          "$RUNNER_TEMP/glm_verify_commit_test"
+      # (the upstream MAYA_GLM_NO_REUSE and multi-NUMA diagnostics steps (tests/glm_dsa/*) are not taken:
+      #  Saguaro dropped the glm-dsa tree in M1 and its tests came in with it)
+      - name: DeepSeek CPU row preparation (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_cpu_prepare_rows_test.cpp -o "$RUNNER_TEMP/ds4_cpu_prepare_rows_test"
+          "$RUNNER_TEMP/ds4_cpu_prepare_rows_test"
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -DDS4_CPU_PREPARE_STUB_TEST=1 tests/ds4_cpu_prepare_rows_test.cpp src/ds4/ds4_iq_cpu.cpp -o "$RUNNER_TEMP/ds4_cpu_prepare_stub_test"
+          "$RUNNER_TEMP/ds4_cpu_prepare_stub_test"
+      - name: DeepSeek layer-major chunk grouping (SAGUARO_DS4_READ_GROUP) (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_read_group_test.cpp -o "$RUNNER_TEMP/ds4_read_group_test"
+          "$RUNNER_TEMP/ds4_read_group_test"
+      - name: Ling slot-order regression, restore-point validation, NUMA & direct-read (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -Iinclude -Isrc/ling -Isrc/ds4 tests/ling_unit_test.cpp -o "$RUNNER_TEMP/ling_unit_test"
+          "$RUNNER_TEMP/ling_unit_test"
+      - name: Saved conversations' disk reads off the serve thread, every engine's use (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -Iinclude tests/restore_test.cpp -o "$RUNNER_TEMP/restore_test"
+          (cd "$RUNNER_TEMP" && ./restore_test)
+      - name: The exit save's estimate and budget, every engine's (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -Iinclude tests/exit_save_test.cpp -o "$RUNNER_TEMP/exit_save_test"
+          "$RUNNER_TEMP/exit_save_test"
+      - name: Saved-conversation folder cap, one policy for every engine (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -Iinclude tests/session_cap_test.cpp -o "$RUNNER_TEMP/session_cap_test"
+          TMPDIR="$RUNNER_TEMP" "$RUNNER_TEMP/session_cap_test"
+      - name: Equal prompt chunks, every engine's read loop (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude -Iengines/qfn/include tests/prompt_chunks_test.cpp -o "$RUNNER_TEMP/prompt_chunks_test"
+          "$RUNNER_TEMP/prompt_chunks_test"
+      - name: Hy4 tensor-parallel Summer startup race (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -DHY4_TP_HOST_ONLY tests/hy4_tp_summer_test.cpp src/hy4/hy4_tp.cpp -o "$RUNNER_TEMP/hy4_tp_summer_test"
+          "$RUNNER_TEMP/hy4_tp_summer_test"
+      - name: Server tests
+        # (the wire's bounded fuzz and the replay's Python half ride this discovery too:
+        #  serve/test_wire_fuzz.py, serve/test_wire_replay.py - PLAN-p5-fuzz-replay item 3; the
+        #  bounded fuzz run's 60 s budget is SAGUARO_WIRE_FUZZ_SECONDS, the long run stays a tool)
+        # a hang prints every thread's stack (faulthandler, after 10 minutes, repeated) and ends the
+        # step at 25 minutes instead of the job's 40 with nothing to read (1360 tests took ~14 min on 11-30)
+        timeout-minutes: 25
+        run: |
+          cat > "$RUNNER_TEMP/run_server_tests.py" <<'PYEOF'
+          import faulthandler, sys, unittest
+          faulthandler.dump_traceback_later(600, repeat=True, file=sys.stderr)
+          unittest.main(module=None, argv=["x", "discover", "-s", "serve", "-p", "test_*.py", "-t", ".", "-v"])
+          PYEOF
+          "$RUNNER_TEMP/venv/bin/python" -X faulthandler "$RUNNER_TEMP/run_server_tests.py" 2>&1 | tee "$RUNNER_TEMP/server-tests.log" | grep -vE "^\[maya\]" | cut -c1-300
+          exit "${PIPESTATUS[0]}"
+      - name: Installer and tools tests
+        # (the wire C++ fuzz target's bounded run and the replay's C++ half ride this discovery too:
+        #  tools/test_wire_cpp_fuzz.py, tools/test_wire_cpp_replay.py - host compiler only, CPU only)
+        run: '"$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tools -p "test_*.py"'
+
+  # The C++ test suite that needs no GPU: the top-level ctest's CPU registrations (CMakeLists.txt's host-code
+  # blocks - 84 on a Linux runner), configured with no CUDA/HIP and run with the GPU hidden.  The GPU parity
+  # tests, the engine gates and the device selftests stay on the maintainers' cards (CONTRIBUTING.md); this job
+  # never configures a toolkit, so it cannot reach them.  engines/qfn's own CPU suite is a follow-up: it builds
+  # and runs GPU-free, but its two NUMA-split pool tests (pool_tasks_test, pool_cores_test) assume a single-node
+  # topology and fail on a multi-node host - see docs/design/arch14/gpuless-ci.md.
+  cpu-ctest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      # ggml-cpu for the native-expert lane (CMakeLists.txt's MAYA_GGML_DIR), at the commit the installer pins;
+      # only its ggml/ subdir is read (the CPU blocks add_subdirectory it and link ggml-cpu - nothing else)
+      - uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 3cf03257f219afbe7334045ff7c6a06ac68c627d
+          path: third_party/llama.cpp
+          sparse-checkout: |
+            ggml
+      - name: Configure (no CUDA/HIP - the CPU blocks only)
+        # MAYA_BUILD_TESTS defaults OFF (tests/CMakeLists.txt was never committed), so the job says it; the
+        # expert_parity test registers only where pack/full/experts.bin exists, so it is absent here, not skipped
+        run: cmake -B "$RUNNER_TEMP/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DMAYA_BUILD_TESTS=ON -DMAYA_GGML_DIR="$GITHUB_WORKSPACE/third_party/llama.cpp"
+      - name: Build the CPU test programs
+        run: |
+          cmake --build "$RUNNER_TEMP/build"
+          # the eleven EXCLUDE_FROM_ALL test programs are not in `all`; built by name (the block's own comment:
+          # "a build without the suite builds it by name")
+          cmake --build "$RUNNER_TEMP/build" --target ds4_engram_reader_test ds4_multi_attn_plan_test ds4_prompt_mem_test ds4_cpu_prepare_rows_test ds4_cpu_prepare_stub_test hipblaslt_table_list_test env_report_test env_switch_test idle_gate_test glm_live_pf_test granule_arena_test
+      - name: PERF-9 step overhead budget (Release-only seat, CPU only)
+        # the hot-path budget's micro-benchmark (tests/perf/step_overhead.cpp; SPEC PERF-9,
+        # ref/ARCH-saguaro.md 2.4): its CMake seat exists only for Release builds, and this job
+        # configures exactly that - the named step so the verdict is visible in the run log before
+        # the full ctest run below (which includes it too)
+        run: ctest --test-dir "$RUNNER_TEMP/build" -R "^step_overhead$" --output-on-failure
+      - name: ctest, the GPU hidden
+        # CUDA_VISIBLE_DEVICES= hides any card the runner happens to have: these are the CPU registrations
+        run: CUDA_VISIBLE_DEVICES= ctest --test-dir "$RUNNER_TEMP/build" --output-on-failure
+
+  # The QFN engine (engines/qfn) compiled for AMD (gfx1201) in AMD's ROCm 7.1 image: a HIP compile break fails here.
+  # No GPU on the runner - the HIP parity tests (ctest) run on an AMD card (tools/qfn/build_hip.sh).
+  qfn-hip-compile:
+    if: github.event_name == 'workflow_dispatch'   # (manual until Ken decides: a ~20 GB ROCm image a run)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container: rocm/dev-ubuntu-24.04:7.1-complete
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 3cf03257f219afbe7334045ff7c6a06ac68c627d
+          path: third_party/llama.cpp
+      - name: Build tools
+        run: apt-get update -qq && apt-get install -y -qq cmake ninja-build git > /dev/null
+      - name: saguaro-qfn and its tests for gfx1201
+        run: ROCM=/opt/rocm HIP_ARCHS=gfx1201 bash tools/qfn/build_hip.sh "$RUNNER_TEMP/build-qfn-hip"

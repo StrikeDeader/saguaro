@@ -1,0 +1,415 @@
+/* Saguaro UI - the Monitor: the speed and what runs now, the experts' tiers, what fills each GPU, the hardware and
+   the recent requests. */
+
+.mon__scroll { flex: 1; min-height: 0; overflow-y: auto; }
+.mon__page { max-width: 1120px; margin: 0 auto; padding: 28px 32px 56px; display: flex; flex-direction: column; gap: 20px; }
+.mon > .chat-head:not(.chat-head--float) + .mon__scroll .mon__page { padding-top: 8px; }
+.mon__head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.mon__head h1 { margin: 0; font-size: var(--st-fs-xl); font-weight: 600; letter-spacing: -.01em; line-height: 1.3; }
+.mon__head > div:first-child { min-width: 0; }   /* (so the model line can ellipsise instead of widening the header) */
+/* the static model line (Monitor redesign 8): it never changes while the page ticks, and it keeps its height
+   before the first /metrics arrives, so the header never jumps */
+.mon__model { margin: 2px 0 0; font-size: var(--st-fs-sm); line-height: 1.45; min-height: calc(1.45 * var(--st-fs-sm));
+              color: var(--st-ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mon__model b { color: var(--st-ink-soft); font-weight: 500; }
+.mon__acts { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.pill { display: inline-flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px; border-radius: var(--st-r-pill); background: var(--st-surface-2);
+        color: var(--st-ink-soft); font-size: var(--st-fs-sm); font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pill--accent { background: var(--st-accent-tint); color: var(--st-accent-text); }
+.pill--accent .status__dot { background: var(--st-accent); }
+.pill--info { background: var(--st-info-tint); color: var(--st-info-text); }
+.pill--info .status__dot { background: var(--st-info); }
+.pill--warn { background: var(--st-warn-tint); color: var(--st-warn-text); }
+.pill--warn .status__dot { background: var(--st-warn); }
+.pill--danger { background: var(--st-danger-tint); color: var(--st-danger-text); }
+.pill--danger .status__dot { background: var(--st-danger); }
+.pill--ok { background: var(--st-ok-tint); color: var(--st-ok-text); }
+.pill--ok .status__dot { background: var(--st-ok); }
+/* the header's state pill (Monitor redesign 3): a fixed-width slot - a state word and a count never move the
+   header - with the dot pulsing only while the engine works (Writing / Reading); a phone gives the width back */
+.mon__acts .pill { min-width: 156px; }
+.mon__acts .pill--accent .status__dot, .mon__acts .pill--info .status__dot { animation: pulse 1.6s infinite; }
+.mon__wait { color: var(--st-ink-muted); }
+.banners { display: flex; flex-direction: column; gap: 8px; }
+.mon__h2 { margin: 8px 0 -4px; font-size: var(--st-fs-base); font-weight: 600; }
+
+.card { position: relative; display: flex; flex-direction: column; gap: 16px; padding: 20px 22px; border-radius: var(--st-r-lg);
+        background: var(--st-surface); border: 1px solid var(--st-line); min-width: 0; }
+.card.is-stale { opacity: .8; }
+.card__head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.card__title { font-size: var(--st-fs-base); font-weight: 600; }
+.card__sub { font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
+.card__note { margin: 0; font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
+.card__note--tip { padding: 10px 12px; border-radius: var(--st-r-row); background: var(--st-surface-2); color: var(--st-ink-soft); }
+
+/* stable numbers (PLAN-m1-monitor-numbers): a .slot is sized to the largest plausible value, so nothing resizes when
+   the value changes - with tnum one `ch` is exactly one digit. .lbl is the label above a value, .u its small unit. */
+.slot { display: inline-block; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.w4 { min-width: 4ch; } .w5 { min-width: 5ch; } .w6 { min-width: 6ch; } .w7 { min-width: 7ch; }
+.lbl { font-size: 11.5px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--st-ink-muted);
+       white-space: nowrap; display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.u { margin-left: 3px; font-size: .78em; font-weight: 500; letter-spacing: 0; color: var(--st-ink-muted); }
+
+/* the top row (Monitor redesign 4): the Now card is matched to the Throughput card's height - one stretched
+   grid row, the Now list scrolling inside its own box instead of growing the row. Narrow: one column, and the
+   list keeps its natural height again (nothing to match the height to). */
+.mon__top { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 16px; align-items: stretch; }
+.card--wide { gap: 14px; }
+@media (max-width: 1020px) {
+  .mon__top { grid-template-columns: minmax(0, 1fr); }
+  .nlist { contain: none; flex: none; max-height: none; }
+  .row2 { grid-template-columns: minmax(0, 1fr); }
+}
+/* the Throughput card (PLAN-m1 2): fixed hero tracks, the unit in the label, a slot-sized figure and one fixed
+   18px sub-line a hero - nothing wraps or moves when the state or a number changes */
+.speeds { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 24px; }
+.speed { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.key { display: inline-block; width: 10px; flex: none; }
+.key--line { height: 3px; border-radius: 2px; background: var(--st-accent); }
+.key--dash { height: 0; border-top: 2px dashed var(--st-info); }
+.stat__value small { margin-left: 6px; font-size: var(--st-fs-base); font-weight: 500; letter-spacing: 0; color: var(--st-ink-muted); }
+.hval { display: flex; align-items: baseline; white-space: nowrap; line-height: 1.05; }
+.hval .slot { font-weight: 600; letter-spacing: -.025em; text-align: left; }
+.hval--big .slot { font-size: var(--st-fs-hero); min-width: 4.1ch; }
+.hval--mid { padding-top: 12px; }
+.hval--mid .slot { font-size: var(--st-fs-display); min-width: 4.6ch; }
+.hsub { height: 18px; font-size: var(--st-fs-sm); color: var(--st-ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hsub b { color: var(--st-ink-soft); font-weight: 600; }
+.chart-wrap { position: relative; }
+.chart { position: relative; height: 84px; border-bottom: 1px solid var(--st-line); }
+.chart::before { content: ""; position: absolute; inset: 0; opacity: .55;
+                 background: repeating-linear-gradient(to bottom, transparent 0 27px, var(--st-line) 27px 28px); }
+.chart__empty { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
+.chart-wrap.is-empty .chart__empty { display: flex; }
+.chart__ax { display: flex; justify-content: space-between; margin-top: 4px; font-size: 11px; color: var(--st-ink-muted); }
+.spark { display: block; width: 100%; height: 32px; color: var(--st-accent); overflow: visible; }
+.spark--hero { position: absolute; inset: 4px 0 0; width: 100%; height: calc(100% - 4px); }
+.spark__area { fill: currentColor; opacity: .12; }
+.spark__line { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; }
+.spark__line--dash { stroke: var(--st-info); stroke-dasharray: 3 2; }
+.spark[data-tone="warn"] { color: var(--st-warn); }
+.spark[data-tone="info"] { color: var(--st-info); }
+/* the KPI strip: four fixed tiles with dividers, the same slots - on a phone 2x2 */
+.kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-top: 1px solid var(--st-line); margin: 0 -22px -20px; }
+.kpi { padding: 12px 22px 14px; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.kpi + .kpi { border-left: 1px solid var(--st-line); }
+/* (ui-drafts-kept2: a KPI label is text alone - as a block its .lbl overflow ellipsises instead of clipping the
+   last letter when a long drafter name widens the tile's label; the icon labels elsewhere keep their flex) */
+.kpi .lbl { display: block; }
+.kval { font-size: var(--st-fs-xl); font-weight: 600; letter-spacing: -.01em; white-space: nowrap; }
+.kval .slot { min-width: 3.6ch; }
+.stat__label { font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
+.stat__value--text { white-space: normal; overflow-wrap: anywhere; }
+.stat__note { font-size: var(--st-fs-sm); color: var(--st-ink-muted); font-variant-numeric: tabular-nums; }
+.stat__value { font-size: var(--st-fs-stat); font-weight: 600; letter-spacing: -.01em; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.stat__value small { margin-left: 4px; font-size: var(--st-fs-sm); }
+
+/* the Now card (Monitor redesign 4): a three-cell counter strip over a list of fixed-height rows that scroll
+   inside the card - one layout for 0, 1 or N chats, nothing appearing or disappearing with the state */
+.nowc { gap: 12px; }
+.counters { display: grid; grid-template-columns: repeat(3, 1fr); background: var(--st-surface-2); border-radius: var(--st-r-md); }
+.counter { padding: 8px 12px; display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.counter + .counter { border-left: 1px solid var(--st-line); }
+.counter b { font-size: var(--st-fs-lg); font-weight: 600; font-variant-numeric: tabular-nums; }
+.counter.is-zero b { color: var(--st-ink-muted); font-weight: 500; }   /* (a zero shows, muted: never a gap) */
+.nlist { flex: 1 1 0; min-height: 0; contain: size; overflow-y: auto; display: flex; flex-direction: column; margin: 0 -8px; }
+.nrow { display: grid; grid-template-columns: 84px minmax(0, 1fr) auto 44px; grid-template-rows: 22px 18px;
+        column-gap: 10px; row-gap: 6px; align-items: center; padding: 10px 8px; border-radius: var(--st-r-row); }
+.nrow:hover { background: var(--st-surface-2); }
+.nrow + .nrow { border-top: 1px solid var(--st-line); border-radius: 0; }
+.nrow > :nth-child(1) { grid-area: 1 / 1; }
+.nrow__who { grid-area: 1 / 2 / 2 / 4; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+             font-size: var(--st-fs-sm); color: var(--st-ink-soft); }
+.nrow__who b { font-weight: 600; color: var(--st-ink); margin-right: 4px; }
+.nrow > :nth-child(3) { grid-area: 1 / 4; font-weight: 600; font-size: var(--st-fs-sm); }
+.nrow__bar { grid-area: 2 / 1 / 3 / 3; }
+.nrow__meta { grid-area: 2 / 3; font-size: var(--st-fs-xs); white-space: nowrap; }
+.nrow > :nth-child(6) { grid-area: 2 / 4; font-size: var(--st-fs-xs); }
+/* the mockup's .meter, named .nmeter here: app.css already spends .meter on the chat header's context meter */
+.nmeter { display: block; height: 4px; border-radius: var(--st-r-pill); background: var(--st-surface-3); overflow: hidden; }
+.nmeter i { display: block; height: 100%; background: var(--st-accent); border-radius: inherit; transition: width .4s cubic-bezier(.2, .7, .2, 1); }
+.nmeter--info i { background: var(--st-info); }
+.nempty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+          color: var(--st-ink-muted); font-size: var(--st-fs-sm); text-align: center; }
+.nempty b { color: var(--st-ink-soft); font-weight: 600; }
+
+/* the context (PLAN-m5-monitor-context, PROPOSAL change 6): a headline of used / capacity with the share on the
+   right, one segmented bar, a fixed four-column legend grid; the QFN facts go into a closed disclosure (the two
+   <dl> lines and the fixed-layout table of the turn saves). GLM keeps its KV streaming window marker. (GLM: KV
+   streaming's VRAM window marked) */
+.row2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+/* an engine with no expert tiers (dense: no STAT; ik2's drafts-only STAT; hy4 experts=0) renders no Experts
+   card, and the lone Context card would sit half-width with a column of nothing beside it - :only-child spans
+   the row (this rule is outside the 1020px fold, whose single column is what the span gives there anyway) */
+.row2 > :only-child { grid-column: 1 / -1; }
+.big { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; white-space: nowrap; }
+.big__n { font-size: 28px; font-weight: 600; letter-spacing: -.02em; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.big__n .u { font-size: var(--st-fs-base); margin-left: 6px; }
+.big__p { font-size: var(--st-fs-lg); font-weight: 600; color: var(--st-ink-soft); font-variant-numeric: tabular-nums; }
+.sbar { display: flex; gap: 2px; height: 12px; border-radius: var(--st-r-pill); overflow: hidden; background: var(--st-surface-3); }
+.sbar i { display: block; height: 100%; min-width: 0; transition: width 400ms var(--st-ease); }
+/* PLAN-ctx-bar-unbacked: the bar's segments are positioned so they paint above the unbacked tail, and the tail is
+   anchored at the bar's RIGHT edge (right: 0) and grows leftwards with its width - it is out of the flex flow, so
+   it takes no share of the in-use segments and no gap.  Where the two meet, the in-use is on top.  Scoped to
+   .sbar--tail, the class the Context card adds only when the tail is rendered: a bar without a tail - the
+   per-request fallback bar, the Experts card - keeps the base rule above, untouched. */
+.sbar--tail { position: relative; }
+.sbar--tail > i { position: relative; z-index: 1; }
+.sbar--tail > i.c-unbacked { position: absolute; top: 0; bottom: 0; right: 0; z-index: 0; }
+/* every colour also on .sw.x: the legend swatches are <i class="sw c-vram">, and the base .sw rule (below, in
+   the legend block) sits after these at equal specificity - unprefixed, it would grey every new swatch out */
+.c-vram, .sw.c-vram { background: var(--st-accent); } .c-ram, .sw.c-ram { background: var(--st-info); }
+/* PLAN-context-panel-held: the file-cache tier wears the PARKED colour - it is context out of the engine's slots
+   the OS holds in RAM, beside the engine's own park, counted off nothing */
+.c-parked, .sw.c-parked, .c-filecache, .sw.c-filecache { background: var(--st-warn); } .c-free, .sw.c-free { background: transparent; }
+.c-reused, .sw.c-reused { background: var(--st-accent); } .c-fresh, .sw.c-fresh { background: var(--st-info); }
+.c-written, .sw.c-written { background: var(--st-ok); }
+/* PLAN-ctx-bar-unbacked: the configured context the host cannot back - red, and no legend swatch of its own (the
+   card keeps its four cells: the colour and the hover title are all the tail gets) */
+.c-unbacked { background: var(--st-danger); }
+.lgrid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.lgrid--3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.lcell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.lcell .lbl { text-transform: none; letter-spacing: 0; font-size: var(--st-fs-xs); font-weight: 500; }
+.lcell b { font-size: var(--st-fs-base); font-weight: 600; white-space: nowrap; }
+.lcell .dim { font-size: var(--st-fs-xs); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sw.c-free { box-shadow: inset 0 0 0 1.5px var(--st-ink-muted); }
+.card details:not([class]) { border-top: 1px solid var(--st-line); padding-top: 10px; }
+.card details:not([class]) > summary { cursor: pointer; font-size: var(--st-fs-sm); color: var(--st-ink-muted); list-style: none;
+                                      display: flex; align-items: center; gap: 6px; user-select: none; }
+.card details:not([class]) > summary::-webkit-details-marker { display: none; }
+.card details:not([class]) > summary::before { content: ""; width: 6px; height: 6px; border-right: 1.5px solid currentColor;
+                                               border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); transition: transform .15s; }
+.card details:not([class])[open] > summary::before { transform: rotate(45deg); }
+.card details:not([class]) > summary:hover { color: var(--st-ink-soft); }
+.dl { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 16px; margin: 12px 0 0; font-size: var(--st-fs-sm); }
+.dl dt { color: var(--st-ink-muted); } .dl dd { margin: 0; text-align: right; font-weight: 600; white-space: nowrap; }
+.dl dd .dim { font-weight: 400; color: var(--st-ink-muted); }
+.t-saves td { height: 30px; }
+.ctx__track { position: relative; }
+.ctx__track--win { padding-top: 22px; }
+.ctx__win { position: absolute; top: 16px; bottom: -4px; width: 2px; margin-left: -1px; border-radius: 1px; background: var(--st-ink-soft); z-index: 1; }
+.ctx__win > span { position: absolute; bottom: calc(100% + 2px); left: 50%; transform: translateX(-50%); font-size: 11px; font-weight: 600;
+                   color: var(--st-ink-soft); white-space: nowrap; }
+/* the experts (PROPOSAL change 7): the same headline + sbar + legend grid shape as the Context card, and the
+   per-token readings as mini tiles without sub text - the sentence each tile used to print is its tooltip, and a
+   zero dims its sparkline */
+.e-vram, .sw.e-vram { background: var(--st-accent); } .e-ram, .sw.e-ram { background: var(--st-info); }
+.e-ssd, .sw.e-ssd { background: var(--st-warn); }
+.big__p.dim { font-weight: 500; font-size: var(--st-fs-sm); }
+.mtiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.mtiles--4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.mtile { background: var(--st-surface-2); border-radius: var(--st-r-md); padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.mtile b { font-size: var(--st-fs-lg); font-weight: 600; white-space: nowrap; }
+.mtile .spark { margin-top: 4px; height: 24px; }
+.mtile.is-zero .spark { opacity: .35; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 28px; font-size: var(--st-fs-md); color: var(--st-ink-muted); }
+.legend--sm { gap: 6px 20px; font-size: var(--st-fs-sm); }
+.legend > span, .legend__item { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+.legend b { color: var(--st-ink); font-weight: 600; }
+.sw { width: 10px; height: 10px; flex: none; border-radius: 3px; background: var(--gm-c, var(--st-ink-muted)); }
+.sw--free { background: transparent; box-shadow: inset 0 0 0 1.5px var(--st-ink-muted); }
+
+/* what fills the GPUs: one hue a part, in the bar's order (each next to the next told apart under the three colour
+   blindnesses, on both themes); the expert pool keeps the experts' VRAM colour, the CUDA context a neutral grey, free the
+   bare track */
+.gpumap { --gm-weights: #3987e5; --gm-kv: #199e70; --gm-act: #c98500; --gm-prompt: #1aa3be; --gm-tp: #5566d0; --gm-drafter: #d55181;
+          --gm-pool: var(--st-accent); --gm-helper: #a273d1; --gm-vision: #008300; --gm-other: #d95926; --gm-used: var(--st-accent);
+          --gm-rest: color-mix(in srgb, var(--st-ink-muted) 60%, var(--st-surface-3)); }
+[data-theme="light"] .gpumap { --gm-weights: #2a78d6; --gm-kv: #1baf7a; --gm-act: #eda100; --gm-prompt: #0b8fa8; --gm-tp: #3c4bb4;
+                               --gm-drafter: #e87ba4; --gm-other: #eb6834; }
+.gpumap .sw { background: var(--gm-c); }
+.gpumap .sw--free { background: transparent; }
+/* the GPU table (PLAN-m4-monitor-gpus, PROPOSAL change 5): one header row of uppercase labels over fixed tracks
+   92 | 1fr | 92 | 78 | 78 | 58 | 92 (GPU | Memory | Used GB | Load | Power | Temp | PCIe in), 46px rows carrying
+   nothing but numbers with a mini meter under Load and Power, and a totals row "All". No live value moves a
+   column, and a reading the card does not have (ADDENDUM 8) is a "–" in the same slot. */
+.gtab { display: flex; flex-direction: column; font-size: var(--st-fs-sm); margin: 0 -10px; }
+.ghead, .grow { display: grid; grid-template-columns: 92px minmax(120px, 1fr) 92px 78px 78px 58px 92px;
+                column-gap: 14px; align-items: center; }
+.ghead { padding: 0 10px 8px; border-bottom: 1px solid var(--st-line); }
+.ghead .lbl { justify-content: flex-end; }
+.ghead .lbl:first-child, .ghead .lbl:nth-child(2) { justify-content: flex-start; }
+.grow { height: 46px; padding: 0 10px; border-bottom: 1px solid var(--st-line); color: var(--st-ink-soft); }
+button.grow { width: 100%; border: 0; border-bottom: 1px solid var(--st-line); border-radius: 0; background: transparent;
+              color: inherit; font: inherit; text-align: left; padding: 0 10px; cursor: pointer; }
+button.grow:hover, div.grow:hover { background: var(--st-surface-2); }
+.grow__id { display: flex; flex-direction: column; line-height: 1.2; min-width: 0; }
+.grow__id b { color: var(--st-ink); font-weight: 600; }
+.grow__id .dim { font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.grow b { font-weight: 600; color: var(--st-ink); }
+.grow .r { text-align: right; white-space: nowrap; }
+.gbar { display: flex; gap: 2px; height: 16px; border-radius: 5px; overflow: hidden; background: var(--st-surface-3); }
+.gbar i { position: relative; display: block; height: 100%; min-width: 2px; background: var(--gm-c, var(--st-surface-3));
+          flex: 0 1 auto; }
+.gbar i[data-k="free"] { background: transparent; min-width: 0; }
+.gbar__lent { position: absolute; top: 0; right: 0; bottom: 0; width: 0;
+              background: repeating-linear-gradient(135deg, rgba(255, 255, 255, .6) 0 3px, transparent 3px 7px); }
+.gtab[data-focus] .gbar i { opacity: .3; }
+.gtab[data-focus="weights"] .gbar i[data-k="weights"], .gtab[data-focus="kv"] .gbar i[data-k="kv"],
+.gtab[data-focus="act"] .gbar i[data-k="act"], .gtab[data-focus="drafter"] .gbar i[data-k="drafter"],
+.gtab[data-focus="prompt"] .gbar i[data-k="prompt"], .gtab[data-focus="tp"] .gbar i[data-k="tp"],
+.gtab[data-focus="helper"] .gbar i[data-k="helper"],
+.gtab[data-focus="pool"] .gbar i[data-k="pool"], .gtab[data-focus="vision"] .gbar i[data-k="vision"],
+.gtab[data-focus="rest"] .gbar i[data-k="rest"], .gtab[data-focus="other"] .gbar i[data-k="other"],
+.gtab[data-focus="used"] .gbar i[data-k="used"] { opacity: 1; }
+.cellm { display: inline-grid; grid-template-columns: auto auto; justify-items: end; align-items: baseline; row-gap: 3px; }
+.mini { grid-column: 1 / 3; justify-self: stretch; display: block; height: 3px; width: 44px; border-radius: 2px;
+        background: var(--st-surface-3); overflow: hidden; }
+.mini i { display: block; height: 100%; background: var(--st-ink-muted); transition: width .4s; }
+/* values keep the ink colours; only a hot card colours its number (PROPOSAL 2.7) */
+.grow .is-warm { color: var(--st-warn-text); }
+.grow .is-hot { color: var(--st-danger-text); }
+.grow--tot { height: 40px; border-bottom: 0; color: var(--st-ink-muted); }
+.grow--tot b { color: var(--st-ink-soft); }
+.gpurow__detail { padding: 12px 10px 8px; }
+.gpulegend { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px 24px; font-size: var(--st-fs-sm); }
+.gpulegend__item { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; align-items: center; column-gap: 8px; }
+.gpulegend__item b { font-weight: 600; }
+.gpulegend__sub { grid-column: 2 / -1; font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
+
+/* the System strip (PLAN-m4-monitor-gpus, PROPOSAL change 8): six equal fixed tiles - label, value with its
+   unit, 24px sparkline; what the old cards' sub lines said is the tile's tooltip now. 6 across, 3 at 1020px
+   or below, 2 on a phone; the values sit in slots, so the strip never reflows between ticks */
+.sys { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; }
+.sys__tile { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 12px 14px 10px;
+             border-radius: 14px; background: var(--st-surface); border: 1px solid var(--st-line); }
+.tval { font-size: var(--st-fs-xl); font-weight: 600; letter-spacing: -.01em; white-space: nowrap; overflow: hidden; }
+.tval .slot { text-align: left; }
+.tval .u { font-size: var(--st-fs-sm); }
+.sys__tile .spark { height: 24px; margin-top: 2px; }
+@media (max-width: 1020px) { .sys { grid-template-columns: repeat(3, minmax(0, 1fr)); } }   /* (six tiles: 3 x 2) */
+@media (max-width: 767px) { .sys { grid-template-columns: repeat(2, minmax(0, 1fr)); } }     /* (… and two across on a phone) */
+
+/* the fixed tables (PLAN-m3-monitor-tables, PROPOSAL change 4 + ADDENDUM 1/3/5): table-layout:fixed with a
+   <colgroup>, 40px rows, every cell nowrap + ellipsis - a column's width comes from its track, never from what
+   fits, so a live value never moves one. The priority letter, the state badge and the flags keep the same slot
+   whatever they say; values that do not apply are a "–" in place. On a phone they scroll sideways inside
+   .twrap and keep their geometry. */
+.twrap { overflow-x: auto; margin: 0 -4px; }
+table.t { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: var(--st-fs-sm); color: var(--st-ink-soft); }
+.t th { position: sticky; top: 0; background: var(--st-surface); padding: 0 8px 8px; font-size: 11.5px; font-weight: 600;
+        letter-spacing: .06em; text-transform: uppercase; color: var(--st-ink-muted); text-align: right;
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--st-line); }
+.t td { height: 40px; padding: 0 8px; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        border-bottom: 1px solid var(--st-line); }
+.t tbody:last-of-type tr:last-child td { border-bottom: 0; }
+.t tbody tr:hover td { background: var(--st-surface-2); }
+.t .l { text-align: left; }
+.t .strong { color: var(--st-ink); font-weight: 600; }
+.t tr.is-idle td { color: var(--st-ink-muted); }
+.t tr.is-idle td.strong { color: var(--st-ink-soft); font-weight: 500; }
+.ell { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cid { color: var(--st-ink); font-weight: 600; margin-right: 8px; }
+.is-idle .cid { color: var(--st-ink-soft); font-weight: 500; }
+.cprog { display: inline-flex; align-items: center; gap: 8px; justify-content: flex-end; max-width: 100%; }
+.cprog .nmeter { flex: 1; max-width: 64px; }
+.t-conv { min-width: 820px; } .t-req { min-width: 900px; }
+.twrap.is-all { max-height: 560px; overflow-y: auto; }   /* "Show all": the fixed rows scroll inside the card */
+.more { align-self: flex-start; }
+.more-rows { display: none; } .show-more .more-rows { display: table-row-group; }
+/* the priority badge (ADDENDUM 1): H / N / L in one narrow fixed slot, "–" when the row carries no priority */
+.prio { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: var(--st-r-pill);
+        font-size: 11px; font-weight: 700; background: var(--st-surface-2); color: var(--st-ink-soft); }
+.prio--high { background: var(--st-accent-tint); color: var(--st-accent-text); }
+.prio--low { background: transparent; color: var(--st-ink-muted); box-shadow: inset 0 0 0 1px var(--st-line-strong); }
+/* the per-conversation priority control (task f1, ADDENDUM 4): the Conversations row's badge opens its H / N /
+   L choices on hover, focus or tap - to the RIGHT of the badge, inside the row's own 40px, so the fixed 28px
+   column and the row geometry never move. An absolute box IS clipped by every overflow:hidden cell between it
+   and its containing block (.pctl), so the P cell is the one td let to overflow: its only content is this
+   control - nothing to ellipsize - and hidden there would clip the choices to an 8px strip and clip away
+   their pointer events with it. (.twrap's scroll clips only outside its own box, and the choices open into
+   the table's 820px, never out of it.) The dot on the badge's corner says the level was "set here": the
+   conversation's own override - it sits inside the cell's padding box anyway and paints either way. */
+.t-conv td:first-child { overflow: visible; }
+.pctl { position: relative; display: inline-flex; align-items: center; }
+.pctl__b { all: unset; position: relative; display: inline-grid; place-items: center; cursor: pointer; }
+.pctl__b:focus-visible { outline: 2px solid var(--st-accent); outline-offset: 2px; border-radius: var(--st-r-pill); }
+.prio__set { position: absolute; top: -1px; right: -2px; width: 5px; height: 5px; border-radius: 50%;
+             background: var(--st-accent); box-shadow: 0 0 0 1.5px var(--st-surface); }
+.pctl__opts { position: absolute; left: 100%; top: 50%; transform: translateY(-50%); display: none; gap: 3px;
+              padding: 3px; background: var(--st-surface); border: 1px solid var(--st-line-strong);
+              border-radius: var(--st-r-pill); box-shadow: var(--st-shadow-soft); z-index: 6; }
+.pctl:hover .pctl__opts, .pctl:focus-within .pctl__opts, .pctl.is-open .pctl__opts { display: inline-flex; }
+.pctl__opts .prio { cursor: pointer; }
+.pctl__opts .prio.is-on { box-shadow: 0 0 0 1.5px var(--st-accent); }
+/* the flags column (ADDENDUM 3): up to three small icons with tooltips, the same fixed width whatever is set */
+.flags { display: inline-flex; gap: 6px; align-items: center; white-space: nowrap; }
+.flag { display: inline-flex; align-items: center; gap: 2px; color: var(--st-ink-muted); }
+.flag .st-icon { width: 13px; height: 13px; }
+.flag.is-warn { color: var(--st-warn-text); }
+.flag b { font-size: var(--st-fs-xs); font-weight: 600; color: var(--st-ink-soft); }
+/* PLAN-conv-titles step 4: the Conversations rows grouped by the client's session id.  A session's row shows its
+   CURRENT engine conversation, the session's label, the turn count continuing across compactions and a "compacted
+   N x" mark (its tooltip: when the last one was and the context it compacted at - over-compaction stands out); the
+   toggle opens the session's earlier conversations, each with its context and where its cache still sits.  Every
+   colour is a token, so both themes carry it. */
+.conv-extra { display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; vertical-align: middle; }
+.conv-mark { display: inline-block; padding: 1px 7px; border-radius: var(--st-r-pill); background: var(--st-surface-2);
+             color: var(--st-ink-soft); font-size: 11px; font-weight: 600; white-space: nowrap; }
+.conv-mark--compaction { background: var(--st-warn-tint); color: var(--st-warn-text); }
+.conv-toggle { all: unset; display: inline-grid; place-items: center; cursor: pointer; color: var(--st-ink-muted);
+               padding: 2px; border-radius: var(--st-r-pill); }
+.conv-toggle:hover { color: var(--st-ink); background: var(--st-surface-2); }
+.conv-toggle:focus-visible { outline: 2px solid var(--st-accent); outline-offset: 1px; }
+.conv-toggle .st-icon { width: 14px; height: 14px; }
+.conv-detail td { background: var(--st-surface-2); padding: 8px 10px 10px; }
+.conv-detail__head { font-size: var(--st-fs-xs); font-weight: 600; color: var(--st-ink-muted);
+                     text-transform: uppercase; letter-spacing: .04em; margin-bottom: 6px; }
+.conv-detail__list { display: flex; flex-direction: column; gap: 4px; }
+.conv-detail__row { display: flex; align-items: center; gap: 16px; font-size: var(--st-fs-sm); color: var(--st-ink-soft); }
+.conv-detail__row .ell { flex: 1; min-width: 0; }
+.conv-detail__row .cid { margin-right: 6px; }
+.conv-cache { display: inline-flex; align-items: baseline; gap: 3px; white-space: nowrap; }
+/* a finished request's status: a dot plus a word, no pill (the pill stays for the states that are not "Done") */
+.dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 8px; vertical-align: 1px; }
+.d-ok { background: var(--st-ok); } .d-warn { background: var(--st-warn); }
+.d-danger { background: var(--st-danger); } .d-muted { background: var(--st-ink-muted); }
+/* the totals footer strip: fixed label/value pairs, the loop guard's full story in its tooltip */
+.foot { display: flex; flex-wrap: wrap; gap: 6px 28px; padding-top: 12px; border-top: 1px solid var(--st-line);
+        font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
+.foot b { color: var(--st-ink-soft); font-weight: 600; }
+
+/* the recent requests */
+.table-wrap { overflow-x: auto; }
+.table { width: 100%; min-width: 820px; border-collapse: collapse; font-size: var(--st-fs-md); color: var(--st-ink-soft); }
+.table th { position: sticky; top: 0; background: var(--st-surface); padding: 8px 10px; border-bottom: 1px solid var(--st-line);
+            font-size: var(--st-fs-xs); font-weight: 500; color: var(--st-ink-muted); text-align: right; white-space: nowrap; }
+.table td { padding: 10px; border-bottom: 1px solid var(--st-line); text-align: right; }
+.table tr:last-child td { border-bottom: 0; }
+.table .l { text-align: left; }
+.table th:first-child, .table td:first-child { padding-left: 0; }
+.table th:last-child, .table td:last-child { padding-right: 0; }
+.table .strong { color: var(--st-ink); font-weight: 600; }
+
+@media (max-width: 767px) {
+  .mon__page { padding: calc(78px + max(10px, env(safe-area-inset-top))) 16px 40px; gap: 16px; }
+  .card { padding: 16px; }
+  .speeds { gap: 12px; }                       /* (Decode and Prefill side by side, sub-lines ellipsised) */
+  .hval--big .slot { font-size: 38px; }
+  .hval--mid { padding-top: 8px; }
+  .hval--mid .slot { font-size: 26px; }
+  .mon__acts .pill { min-width: 0; }          /* (the state slot gives its width back to the tight header) */
+  .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 0 -16px -16px; }
+  .kpi { padding: 10px 16px 12px; }
+  .kpi:nth-child(3) { border-left: 0; } .kpi:nth-child(n+3) { border-top: 1px solid var(--st-line); }
+  /* the GPU table on a phone (PROPOSAL "Phone"): line 1 is id, used, temp, PCIe; line 2 the bar. Load and power
+     drop out; the System strip keeps their totals. The rows stay fixed, so nothing reflows between ticks. */
+  .ghead { display: none; }
+  .grow { grid-template-columns: minmax(0, 1fr) auto auto auto; grid-template-rows: auto 14px;
+          column-gap: 14px; row-gap: 8px; height: auto; padding: 10px 8px; }
+  .grow__id { grid-area: 1 / 1; flex-direction: row; gap: 8px; align-items: baseline; }
+  .grow .gbar { grid-area: 2 / 1 / 3 / -1; }
+  .grow > :nth-child(3) { grid-area: 1 / 2; }
+  .grow > :nth-child(6) { grid-area: 1 / 3; }
+  .grow > :nth-child(7) { grid-area: 1 / 4; }
+  .grow > :nth-child(4), .grow > :nth-child(5) { display: none; }
+  .grow--tot { grid-template-rows: auto; }
+  .grow--tot .gbar { display: none; }
+  /* the two cards' legend grids on a phone (PROPOSAL "Phone"): the Context legend folds to 2x2, the Experts
+     three stay three, the mini tiles keep their three (tighter); four of them (DeepSeek) go to two */
+  .lgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .lgrid--3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .mtiles { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .mtiles--4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

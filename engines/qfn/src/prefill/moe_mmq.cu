@@ -1,0 +1,947 @@
+// src/prefill/moe_mmq.cu - see include/saguaro_qfn/prefill/moe_mmq.hpp.  llama.cpp's MMQ (ggml-cuda, MIT) is compiled
+// from the pinned llama.cpp checkout the build already takes ggml from; src/prefill/ggml_cuda_host.cu supplies the
+// few host symbols of ggml-cuda.cu it references.
+#include "saguaro_qfn/prefill/moe_mmq.hpp"
+
+#include "common.cuh"
+#include "mmq.cuh"
+#include "quantize.cuh"
+#if defined(SAGUARO_MMQ_TAB) && !defined(__HIPCC__)
+#include "moe_mmq_tab.hpp"   // declarations only: the tab kernels live in the per-type mmq-tab-*.cu TUs
+#endif
+
+#include "saguaro_qfn/prefill/mmq_kq_abi.hpp"
+#if !defined(GGML_USE_HIP)
+#include "saguaro_qfn/kernels/dp4a_mmq.hpp"   // the Pascal dp4a tiles (SAGUARO_MMQ_DP4A=1): CUDA-only, the HIP build excludes them
+#endif
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace strata::prefill::mmq {
+#if !defined(GGML_USE_HIP)
+// The dp4a tiles' kernel-parameter table holds exactly this many addresses (issue #13); a mismatch would silently
+// drop experts or overrun the parameter.
+static_assert(kGatherGroupMax == strata::kernels::dp4a::kTabMax,
+              "the dp4a tile table and the MMQ pointer table must hold the same number of experts");
+#endif
+namespace {
+// The Gyro trellis types (ids 144-146) are outside the type table of an upstream ggml (indexed by the id): their block
+// geometry is known here (128 weights; 34 / 26 / 30 bytes), everything else asks ggml.
+inline bool is_tq(int t) { return t >= 144 && t <= 146; }
+inline int64_t type_blck(int t) { return is_tq(t) ? 128 : (int64_t) ggml_blck_size((ggml_type) t); }
+inline size_t type_bytes(int t) { return t == 144 ? 34 : t == 145 ? 26 : t == 146 ? 30 : ggml_type_size((ggml_type) t); }
+inline const char* type_label(int t) {
+    return t == 144 ? "tq2_t" : t == 145 ? "tqk6" : t == 146 ? "tqk7" : ggml_type_name((ggml_type) t);
+}
+}  // namespace
+#if defined(SAGUARO_KQ_DSO)
+namespace kq {
+int abi_args_size() { return (int) sizeof(mmq_args); }
+}  // namespace kq
+#endif
+namespace {
+#if defined(SAGUARO_MMQ_KQUANTS)
+// MODEL-UPDATE Phase 1: the K-quant products through MMQ are on by default since PA9 (SAGUARO_MMQ_KQ=0 declines;
+// the setup wrote =1 on every config, AMD included, so a hand-made one kept the FP16 prompt path); on CUDA their
+// kernels are the saguaro_kq library (mmq_kq_loader.cpp), opened when a K-quant format is first asked for
+bool kq_ok() {
+#if defined(SAGUARO_KQ_DSO)
+    return kq::available();
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("SAGUARO_MMQ_KQ");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+#endif
+}
+#endif
+
+void ck(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "prefill mmq: %s: %s\n", what, cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+int64_t pad512(int64_t n) { return (n + 511) / 512 * 512; }
+
+// ... plus, in the same launch, the expert's 16-byte NVFP4 tail (tail -> tail_dst) and the zeroed MMQ tails after
+// the group's last slot (nz uint4 after ab_dst's and c_dst's copies): one launch per expert instead of a kernel,
+// a 16-byte copy and, per group, two memsets.
+__global__ void copy16_kernel(const uint4* __restrict__ a, int64_t na, const uint4* __restrict__ b, int64_t nb,
+                              uint4* __restrict__ ab_dst, const uint4* __restrict__ c, int64_t nc, uint4* __restrict__ c_dst,
+                              const uint4* __restrict__ tail, uint4* __restrict__ tail_dst, int64_t nz) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t n = na + nb + nc;
+    if (i < na) ab_dst[i] = a[i];
+    else if (i < na + nb) ab_dst[i] = b[i - na];
+    else if (i < n) c_dst[i - na - nb] = c[i - na - nb];
+    else if (i < n + nz) ab_dst[na + nb + (i - n)] = make_uint4(0, 0, 0, 0);
+    else if (i < n + 2 * nz) c_dst[nc + (i - n - nz)] = make_uint4(0, 0, 0, 0);
+    else if (i == n + 2 * nz && tail != nullptr) *tail_dst = *tail;
+}
+// copy16_kernel for an MMQ group: blockIdx.y is the expert (first + y); the last one (n - 1) also zeroes nz uint4
+// after its gu and d slots, and each copies its NVFP4 tail (tail_off, in uint4; tail_dst null = none)
+struct GroupArgs {
+    const uint8_t* blob[kGatherGroupMax];
+    int64_t up_off, down_off, gu_stride, d_stride, tail_off;   // in uint4
+};
+__global__ void copy16_group_kernel(GroupArgs ga, int first, int n, int64_t na, int64_t nc, int64_t nz,
+                                    uint4* __restrict__ gu_dst, uint4* __restrict__ d_dst, uint4* __restrict__ tail_dst) {
+    const int q = first + (int) blockIdx.y;
+    const uint4* src = (const uint4*) ga.blob[q];
+    uint4* ab = gu_dst + (int64_t) q * ga.gu_stride;
+    uint4* cd = d_dst + (int64_t) q * ga.d_stride;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t m = 2 * na + nc;
+    if (i < na) ab[i] = src[i];
+    else if (i < 2 * na) ab[i] = src[ga.up_off + (i - na)];
+    else if (i < m) cd[i - 2 * na] = src[ga.down_off + (i - 2 * na)];
+    else if (i < m + nz) { if (q == n - 1) ab[ga.gu_stride + (i - m)] = make_uint4(0, 0, 0, 0); }
+    else if (i < m + 2 * nz) { if (q == n - 1) cd[ga.d_stride + (i - m - nz)] = make_uint4(0, 0, 0, 0); }
+    else if (i == m + 2 * nz && tail_dst != nullptr) tail_dst[q] = src[ga.tail_off];
+}
+__global__ void copy1_kernel(const uint8_t* __restrict__ a, int64_t na, const uint8_t* __restrict__ b, int64_t nb,
+                             uint8_t* __restrict__ ab_dst, const uint8_t* __restrict__ c, int64_t nc, uint8_t* __restrict__ c_dst) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < na) ab_dst[i] = a[i];
+    else if (i < na + nb) ab_dst[i] = b[i - na];
+    else if (i < na + nb + nc) c_dst[i - na - nb] = c[i - na - nb];
+}
+
+// Strata blob: gate/up codes [1280][640 B], down codes [2560][160 B], gate/up scales [1280][40] f16, down scales
+// [2560][10] f16 (the layout of prefill/kernels.cu's blob_dequant_kernel).  A GGUF Q2_0 block is {f16 d; 16 code
+// bytes} with the same 2-bit codes in the same order, so a block is a scale and a 16-byte run of codes.
+__global__ void strata_q2_kernel(const uint8_t* __restrict__ blob, uint16_t* __restrict__ gu, uint16_t* __restrict__ dn) {
+    constexpr size_t O_D_CODES = (size_t) 1280 * 640, O_GU_SC = O_D_CODES + (size_t) 2560 * 160,
+                     O_D_SC = O_GU_SC + (size_t) 1280 * 40 * 2;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // one GGUF block
+    const int64_t n_gu = 1280LL * 40, n_d = 2560LL * 10;
+    const uint8_t* codes;
+    const uint16_t* scale;
+    uint16_t* out;
+    if (i < n_gu) {
+        const int64_t row = i / 40, b = i % 40;
+        codes = blob + row * 640 + b * 16;
+        scale = (const uint16_t*) (blob + O_GU_SC) + row * 40 + b;
+        out = gu + i * 9;
+    } else if (i < n_gu + n_d) {
+        const int64_t j = i - n_gu, row = j / 10, b = j % 10;
+        codes = blob + O_D_CODES + row * 160 + b * 16;
+        scale = (const uint16_t*) (blob + O_D_SC) + row * 10 + b;
+        out = dn + j * 9;
+    } else {
+        return;
+    }
+    const uint4 q = *(const uint4*) codes;
+    out[0] = *scale;
+    out[1] = (uint16_t) (q.x & 0xffffu);
+    out[2] = (uint16_t) (q.x >> 16);
+    out[3] = (uint16_t) (q.y & 0xffffu);
+    out[4] = (uint16_t) (q.y >> 16);
+    out[5] = (uint16_t) (q.z & 0xffffu);
+    out[6] = (uint16_t) (q.z >> 16);
+    out[7] = (uint16_t) (q.w & 0xffffu);
+    out[8] = (uint16_t) (q.w >> 16);
+}
+
+__global__ void swiglu_kernel(const float* __restrict__ gu, float* __restrict__ h, int64_t rows, int64_t n_ff,
+                              bool interleaved) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * n_ff) return;
+    const int64_t r = i / n_ff, k = i % n_ff;
+    const float* row = gu + r * 2 * n_ff;
+    const float g = interleaved ? row[2 * k] : row[k], u = interleaved ? row[2 * k + 1] : row[n_ff + k];
+    h[i] = g / (1.0f + __expf(-g)) * u;
+}
+
+// swiglu_kernel on the MMQ gate/up output with each expert's gate and up scales applied as it is read: the products
+// scale_gu_rows stored, without the pass that stored them
+__global__ void swiglu_scaled_kernel(const float* __restrict__ gu, float* __restrict__ h, int64_t rows, int64_t n_ff,
+                                     const int32_t* __restrict__ bounds, int n, const float* __restrict__ tails,
+                                     int64_t row0) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * n_ff) return;
+    const int64_t r = i / n_ff, k = i % n_ff, ra = row0 + r;
+    int q = 0;
+    while (q + 1 < n && ra >= bounds[q + 1]) ++q;
+    const float* row = gu + r * 2 * n_ff;
+    const float g = row[k] * tails[4 * q], u = row[n_ff + k] * tails[4 * q + 1];
+    h[i] = g / (1.0f + __expf(-g)) * u;
+}
+#if !defined(GGML_USE_HIP)
+// SAGUARO_MMQ_SWIGLU_Q8=1: swiglu_kernel / swiglu_scaled_kernel and ggml's quantize_mmq_q8_1 (quantize.cu, the
+// non-scatter, ids-less instance quantize() launches) in one pass, without the FP32 H.  Each value is computed by the
+// swiglu kernels' expression and the rest is quantize_mmq_q8_1 line for line (same grid, block layout, scale and
+// rounding, the same shuffle order for amax and the sum), so the q8_1 bytes are identical.  The empty asm keeps each
+// h a finished FP32 value: without it -use_fast_math (--fmad) could contract `* u` into the sum's adds as an FFMA.
+// mode: 0 split halves, 1 interleaved, 2 split with the NVFP4 gate/up scales (swiglu_scaled_kernel)
+template <int mode>
+__device__ __forceinline__ float swiglu_q8_value(const float* __restrict__ row, int64_t n_ff, int64_t k, float sg, float su) {
+    float g, u;
+    if (mode == 2) {
+        g = row[k] * sg;
+        u = row[n_ff + k] * su;
+    } else {
+        g = mode == 1 ? row[2 * k] : row[k];
+        u = mode == 1 ? row[2 * k + 1] : row[n_ff + k];
+    }
+    float h = g / (1.0f + __expf(-g)) * u;
+    asm volatile("" : "+f"(h));
+    return h;
+}
+template <mmq_q8_1_ds_layout ds_layout, int mode>
+__global__ void swiglu_quantize_q8_1_kernel(const float* __restrict__ gu, void* __restrict__ vy, int64_t n_ff,
+                                            int64_t ne0, int ne1, const int32_t* __restrict__ bounds, int n,
+                                            const float* __restrict__ tails, int64_t row0) {
+    constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
+    constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
+
+    const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
+    if (i0 >= ne0) return;
+
+    float sg = 1.0f, su = 1.0f;
+    if (mode == 2) {
+        const int64_t ra = row0 + blockIdx.x;
+        int q = 0;
+        while (q + 1 < n && ra >= bounds[q + 1]) ++q;
+        sg = tails[4 * q];
+        su = tails[4 * q + 1];
+    }
+    const float* row = gu + (int64_t) blockIdx.x * 2 * n_ff;
+    block_q8_1_mmq* y = (block_q8_1_mmq*) vy;
+
+    const int64_t k_block = i0 / QK8_1_MMQ;
+    const int64_t iqs     = i0 % QK8_1_MMQ;
+
+    float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (i0 < n_ff) {   // n_ff % 4 == 0: the 4 values are all inside or all past the row (quantize()'s ne00 test)
+        xi.x = swiglu_q8_value<mode>(row, n_ff, i0 + 0, sg, su);
+        xi.y = swiglu_q8_value<mode>(row, n_ff, i0 + 1, sg, su);
+        xi.z = swiglu_q8_value<mode>(row, n_ff, i0 + 2, sg, su);
+        xi.w = swiglu_q8_value<mode>(row, n_ff, i0 + 3, sg, su);
+    }
+    float amax = fabsf(xi.x);
+    amax = fmaxf(amax, fabsf(xi.y));
+    amax = fmaxf(amax, fabsf(xi.z));
+    amax = fmaxf(amax, fabsf(xi.w));
+#pragma unroll
+    for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+    }
+    float sum;
+    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+        sum = xi.x + xi.y + xi.z + xi.w;
+#pragma unroll
+        for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
+            sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
+        }
+    }
+    const float d_inv = 127.0f / amax;
+    char4 q;
+    q.x = roundf(xi.x*d_inv);
+    q.y = roundf(xi.y*d_inv);
+    q.z = roundf(xi.z*d_inv);
+    q.w = roundf(xi.w*d_inv);
+    const float d = 1.0f / d_inv;
+
+    const int64_t ib = k_block*ne1 + blockIdx.x;
+    char4* yqs4 = (char4*) y[ib].qs;
+    yqs4[iqs/4] = q;
+    if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
+        if (iqs % 16 == 0 && iqs < 96) {
+            y[ib].d2s6[2 + iqs/16] = sum;
+            if (iqs % 64 == 0) {
+                y[ib].d2s6[iqs/64] = d;
+            }
+        }
+    } else if (iqs % 32 == 0) {
+        if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
+            y[ib].ds4[iqs/32] = make_half2(d, sum);
+        } else {
+            y[ib].d4[iqs/32] = d;
+        }
+    }
+}
+template <mmq_q8_1_ds_layout ds_layout>
+void swiglu_quantize_launch(int mode, const float* gu, void* xq, int64_t n_ff, int64_t ne0, int64_t rows,
+                            const int32_t* bounds, int n, const float* tails, int64_t row0, cudaStream_t s) {
+    const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
+    const dim3 nb((unsigned) rows, (unsigned) block_num_y, 1), bs(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
+    if (mode == 2)
+        swiglu_quantize_q8_1_kernel<ds_layout, 2><<<nb, bs, 0, s>>>(gu, xq, n_ff, ne0, (int) rows, bounds, n, tails, row0);
+    else if (mode == 1)
+        swiglu_quantize_q8_1_kernel<ds_layout, 1><<<nb, bs, 0, s>>>(gu, xq, n_ff, ne0, (int) rows, bounds, n, tails, row0);
+    else
+        swiglu_quantize_q8_1_kernel<ds_layout, 0><<<nb, bs, 0, s>>>(gu, xq, n_ff, ne0, (int) rows, bounds, n, tails, row0);
+}
+#endif
+
+__global__ void down_row_scales_kernel(float* __restrict__ sd, const int32_t* __restrict__ bounds, int n,
+                                       const float* __restrict__ tails, int64_t nrows) {
+    const int64_t r = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= nrows) return;
+    int q = 0;
+    while (q + 1 < n && r >= bounds[q + 1]) ++q;
+    sd[r] = tails[4 * q + 2];
+}
+
+__global__ void iota_kernel(int32_t* dst, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = (int32_t) i;
+}
+
+#if defined(__HIPCC__)   // #820: only the HIP dense-MMQ path (Gemm::native_mmq) uses these two
+__global__ void f16_to_f32_kernel(const uint16_t* __restrict__ x, float* __restrict__ y, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __half2float(__ushort_as_half(x[i]));
+}
+
+__global__ void set_bounds_kernel(int32_t* d, int32_t rows) {
+    d[0] = 0;
+    d[1] = rows;
+}
+
+#endif
+
+unsigned blocks(int64_t n) { return (unsigned) ((n + 255) / 256); }
+
+#if defined(SAGUARO_MMQ_TAB) && !defined(__HIPCC__)
+// SAGUARO_MMQ_DIRECT: a group's guards (y < g.n, byte stores) and its two zero tails (y == g.n: gate/up, y == g.n + 1:
+// down; uint4 stores when `tail16`, which the host checked: both pointers and the size 16-byte aligned).  Only in a
+// SAGUARO_MMQ_TAB build: the engine loads every kernel at start (EAGER), so a build without it keeps today's image.
+__global__ void prep_group_kernel(GuardTab g, int64_t guard, uint8_t* tail_gu, uint8_t* tail_d, int64_t tail, bool tail16) {
+    const int y = (int) blockIdx.y;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (y < g.n) {
+        if (i < guard) g.p[y][i] = 0;
+        return;
+    }
+    uint8_t* t = y == g.n ? tail_gu : tail_d;
+    if (t == nullptr) return;
+    if (tail16) {
+        if (i < tail / 16) ((uint4*) t)[i] = make_uint4(0, 0, 0, 0);
+    } else if (i < tail) {
+        t[i] = 0;
+    }
+}
+
+// the pointer-table MMQ per type: the engine's own instances (CMake's SAGUARO_MMQ_TAB_TYPES, by default the native
+// packs' nine, all checked bit for bit by prefill_mmq_tab_test), then saguaro_kq_tab's (SAGUARO_MMQ_TAB_KQ_TYPES: the
+// K-quant experts, next to saguaro_kq's gathered ones).  false: no instance - that type keeps the gather
+bool run_tab(ggml_backend_cuda_context* ctx, const mmq_args* a, const mmq_x_tab* tab, cudaStream_t s) {
+    const ggml_type t = a ? a->type_x : GGML_TYPE_COUNT;
+#define STRATA_TAB_CASE(T) case T: return ctx == nullptr || mul_mat_q_tab_case<T>(*ctx, *a, *tab, s)
+    switch (t) {
+#if defined(SAGUARO_MMQ_TAB_HAS_Q2_0)
+        STRATA_TAB_CASE(GGML_TYPE_Q2_0);
+#endif
+#if defined(SAGUARO_MMQ_TAB_HAS_IQ2_XXS)
+        STRATA_TAB_CASE(GGML_TYPE_IQ2_XXS);
+#endif
+#if defined(SAGUARO_MMQ_TAB_HAS_IQ2_XS)
+        STRATA_TAB_CASE(GGML_TYPE_IQ2_XS);
+#endif
+#if defined(SAGUARO_MMQ_TAB_HAS_IQ2_S)
+        STRATA_TAB_CASE(GGML_TYPE_IQ2_S);
+#endif
+#if defined(SAGUARO_MMQ_TAB_HAS_IQ3_XXS)
+        STRATA_TAB_CASE(GGML_TYPE_IQ3_XXS);
+#endif
+#if defined(SAGUARO_MMQ_TAB_HAS_IQ3_S)
+        STRATA_TAB_CASE(GGML_TYPE_IQ3_S);
+#endif
+#if defined(SAGUARO_MMQ_TAB_HAS_IQ4_NL)
+        STRATA_TAB_CASE(GGML_TYPE_IQ4_NL);
+#endif
+#if defined(SAGUARO_MMQ_TAB_HAS_IQ4_XS)
+        STRATA_TAB_CASE(GGML_TYPE_IQ4_XS);
+#endif
+#if defined(SAGUARO_MMQ_TAB_HAS_Q8_0)
+        STRATA_TAB_CASE(GGML_TYPE_Q8_0);
+#endif
+        default: break;
+    }
+#undef STRATA_TAB_CASE
+#if defined(SAGUARO_KQ_DSO)
+    if (ctx == nullptr) return kq::tab_has((int) t);
+    const int e = kq::tab_run((int) t, a, (const void* const*) tab->p, s);
+    if (e > 0) {   // a cudaError_t (ABI 2: not covered is -2, no instance -1)
+        std::fprintf(stderr, "prefill mmq: the pointer-table K-quant library failed on type %d (error %d)\n", (int) t, e);
+        std::exit(1);
+    }
+    return e == 0;
+#else
+    return false;
+#endif
+}
+// whether run_tab has an instance for type t (no launch)
+bool tab_has_type(int t) {
+    mmq_args a{};
+    a.type_x = (ggml_type) t;
+    return run_tab(nullptr, &a, nullptr, nullptr);
+}
+#else
+bool run_tab(ggml_backend_cuda_context*, const mmq_args*, const void*, cudaStream_t) {
+    std::fprintf(stderr, "prefill mmq: this build has no pointer-table MMQ (SAGUARO_MMQ_TAB)\n");
+    std::exit(1);
+}
+bool tab_has_type(int) { return false; }
+#endif
+
+}  // namespace
+
+// mmq_nvfp4_w4a8.cu: mmq.cuh's int8 NVFP4 path, compiled for this GPU with Blackwell's FP4 MMA hidden
+void run_nvfp4_w4a8(ggml_backend_cuda_context& ctx, const mmq_args& a, cudaStream_t s);
+// mmq_nvfp4_w4a4.cu (the one unit built for 12xa): FP4 x FP4 and its activation quantizer, if this card runs it
+bool w4a4_available();
+void run_nvfp4_w4a4(ggml_backend_cuda_context& ctx, const mmq_args& a, cudaStream_t s);
+void quantize_nvfp4_w4a4(const float* x, const int32_t* ids, void* xq, float* yscale, bool aligned, int64_t cols,
+                         int64_t ld, int64_t rows, int64_t padded, cudaStream_t s);
+
+bool built() { return true; }
+
+Nvfp4Mode nvfp4_mode() {
+    static const Nvfp4Mode m = [] {
+        const char* e = std::getenv("SAGUARO_PREFILL_NVFP4");
+        if (e == nullptr || std::strcmp(e, "w4a8") == 0) return Nvfp4Mode::W4A8;
+        if (std::strcmp(e, "w4a4") == 0) return Nvfp4Mode::W4A4;
+        if (std::strcmp(e, "fp16") == 0) return Nvfp4Mode::FP16;
+        std::fprintf(stderr, "SAGUARO_PREFILL_NVFP4=%s: expected w4a8, w4a4 or fp16\n", e);
+        std::exit(1);
+    }();
+    return m;
+}
+
+bool supported(int t) {
+#if !defined(GGML_USE_HIP)
+    // the dp4a tiles answer for themselves: they are opt-in and Pascal-only, independent of llama.cpp's cases
+    if (strata::kernels::dp4a::active() && strata::kernels::dp4a::supported(t)) return true;
+#endif
+    switch ((ggml_type) t) {
+        case GGML_TYPE_Q2_0:
+#ifdef SAGUARO_ORCA_Q4KS_MMQ
+        case GGML_TYPE_Q5_0:   // #296 (Q4_K and Q5_1: SAGUARO_MMQ_KQUANTS)
+#endif
+        case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_Q8_0:   // the draft layer's dense matrices (E-9)
+#if defined(SAGUARO_MMQ_IQ1M) || defined(SAGUARO_MMQ_IQ1S)   // (the overlay's IQ1_S instance, or llama.cpp's without it)
+        case GGML_TYPE_IQ1_S:  // Qwen4's UD-IQ1_S gate/up
+#endif
+#if defined(SAGUARO_MMQ_IQ1M)
+        case GGML_TYPE_IQ1_M:  // Qwen4's UD-IQ1_S / UD-IQ1_M gate/up (the overlay's loader)
+#endif
+#ifdef SAGUARO_MMQ_TQ
+        case GGML_TYPE_TQ2_T: case GGML_TYPE_TQK6: case GGML_TYPE_TQK7:   // APR experts (agention fork's MMQ)
+#endif
+            return true;
+#ifdef SAGUARO_MMQ_KQUANTS
+        // Unsloth's UD-Q4/Q5/Q6_K_XL experts; on HIP also the dense GGUF projections (SAGUARO_DENSE_MMQ)
+        case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q5_1: case GGML_TYPE_Q6_K:
+            return kq_ok();
+#endif
+#if !defined(GGML_USE_HIP)
+        case GGML_TYPE_NVFP4:
+            return nvfp4_mode() != Nvfp4Mode::FP16;
+#endif
+        default:
+            return false;
+    }
+}
+
+bool fits(int t, int64_t w_rows) {
+#if !defined(GGML_USE_HIP)
+    // the dp4a tiles carry every shape themselves (any row count, the block alignment checked in run): there is no
+    // llama.cpp tile table to consult
+    if (strata::kernels::dp4a::active() && strata::kernels::dp4a::supported(t)) return true;
+#endif
+    if (!supported(t)) return false;
+    // mul_mat_q_case's choice: the "fallback" configs when the rows are not a multiple of 128; then
+    // mul_mat_q_switch_J's loop - a tile size whose config exists for this card and fits its shared memory
+    const bool fallback = w_rows % 128 != 0;
+    const ggml_cuda_device_info& info = ggml_cuda_info();
+    for (int id = 0; id < info.device_count; ++id) {
+        const int cc = info.devices[id].cc;
+        const size_t smpbo = info.devices[id].smpbo;
+        bool any = false;
+        for (int J = 8; J <= 128 && !any; J += 8) {
+            const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config((ggml_type) t, J, fallback, cc);
+            any = c.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(c, cc) <= smpbo;
+        }
+        if (!any) {
+            static bool said[GGML_TYPE_COUNT] = {};
+            if (t >= 0 && t < GGML_TYPE_COUNT && !said[t]) {
+                said[t] = true;
+                std::fprintf(stderr, "saguaro: prompt kernels: llama.cpp's MMQ has no tile for %s (%lld rows) on GPU %d "
+                                     "(cc %d, %zu bytes of shared memory per block): that product takes the non-MMQ path "
+                                     "(#420)\n", type_label((int) t), (long long) w_rows, id, cc, smpbo);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+size_t matrix_bytes(int t, int64_t rows, int64_t cols) {
+    return (size_t) rows * (size_t) (cols / type_blck((int) t)) * type_bytes((int) t);
+}
+
+size_t q8_bytes(int64_t rows, int64_t cols) {
+    return (size_t) rows * (size_t) pad512(cols) * sizeof(block_q8_1_mmq) / (4 * QK8_1) + 128 * sizeof(block_q8_1_mmq);
+}
+
+namespace {
+__global__ void scale_gu_rows_kernel(float* __restrict__ gu, int64_t ld, int64_t n_ff, const int32_t* __restrict__ bounds,
+                                     int n, const float* __restrict__ tails, int64_t row0) {
+    const int64_t r = row0 + blockIdx.x;
+    int q = 0;
+    while (q + 1 < n && r >= bounds[q + 1]) ++q;
+    const float sg = tails[4 * q], su = tails[4 * q + 1];
+    float* row = gu + r * ld;
+    for (int64_t k = threadIdx.x; k < 2 * n_ff; k += blockDim.x) row[k] *= k < n_ff ? sg : su;
+}
+__global__ void scale_down_rows_kernel(float* __restrict__ d, int64_t ld, const int32_t* __restrict__ bounds, int n,
+                                       const float* __restrict__ tails) {
+    const int64_t r = blockIdx.x;
+    int q = 0;
+    while (q + 1 < n && r >= bounds[q + 1]) ++q;
+    const float sd = tails[4 * q + 2];
+    float* row = d + r * ld;
+    for (int64_t k = threadIdx.x; k < ld; k += blockDim.x) row[k] *= sd;
+}
+}  // namespace
+
+bool fp4_activations(int t) {
+#if defined(GGML_USE_HIP)   // no NVFP4 MMQ on HIP (and no W4A4 unit)
+    (void) t;
+    return false;
+#else
+    if (t != GGML_TYPE_NVFP4 || nvfp4_mode() != Nvfp4Mode::W4A4) return false;
+    static const bool on = [] {
+        const bool ok = w4a4_available();
+        if (!ok) std::fprintf(stderr, "prefill mmq: SAGUARO_PREFILL_NVFP4=w4a4 needs an sm_12x card in a 12x build; W4A8\n");
+        return ok;
+    }();
+    return on;
+#endif
+}
+
+void scale_gu_rows(float* gu, int64_t ld, int64_t n_ff, const int32_t* bounds, int n, const float* tails,
+                   int64_t row0, int64_t nrows, void* stream) {
+    if (nrows <= 0 || n <= 0) return;
+    scale_gu_rows_kernel<<<(unsigned) nrows, 256, 0, (cudaStream_t) stream>>>(gu, ld, n_ff, bounds, n, tails, row0);
+    ck(cudaGetLastError(), "scale_gu_rows");
+}
+
+void scale_down_rows(float* d, int64_t ld, const int32_t* bounds, int n, const float* tails, int64_t nrows, void* stream) {
+    if (nrows <= 0 || n <= 0) return;
+    scale_down_rows_kernel<<<(unsigned) nrows, 256, 0, (cudaStream_t) stream>>>(d, ld, bounds, n, tails);
+    ck(cudaGetLastError(), "scale_down_rows");
+}
+
+void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols, int64_t ld, int64_t rows, void* stream,
+              float* yscale) {
+    if (rows <= 0) return;
+#if !defined(GGML_USE_HIP)
+    if (fp4_activations(t)) {
+        if (yscale == nullptr) { std::fprintf(stderr, "prefill mmq: NVFP4 activations need a scale buffer\n"); std::exit(1); }
+        const bool aligned = ((uintptr_t) x % 32 == 0) && ((size_t) ld * sizeof(float)) % 32 == 0;
+        quantize_nvfp4_w4a4(x, ids, xq, yscale, aligned, cols, ld, rows, pad512(cols), (cudaStream_t) stream);
+        ck(cudaGetLastError(), "quantize");
+        return;
+    }
+#endif
+    (void) yscale;
+#if !defined(GGML_USE_HIP)
+    if (strata::kernels::dp4a::active() && strata::kernels::dp4a::supported(t)) {
+        strata::kernels::dp4a::quantize(x, ids, xq, t, cols, ld, rows, pad512(cols), stream);
+        return;
+    }
+#endif
+    quantize_mmq_q8_1_cuda(x, ids, xq, (ggml_type) t, cols, ld, rows * ld, rows * ld, pad512(cols), rows, 1, 1,
+                           (cudaStream_t) stream);
+    ck(cudaGetLastError(), "quantize");
+}
+
+void quantize_scatter(const float* x, const int32_t* slot, const int32_t* src, void* xq, int t, int64_t cols, int64_t ld,
+                      int64_t tokens, int k_used, void* stream) {
+    if (tokens <= 0 || k_used <= 0) return;
+#if !defined(GGML_USE_HIP)
+    if (strata::kernels::dp4a::active() && strata::kernels::dp4a::supported(t)) {
+        strata::kernels::dp4a::quantize_scatter(x, slot, src, xq, t, cols, ld, tokens, k_used, pad512(cols), stream);
+        return;
+    }
+#endif
+    static const bool gather = [] { const char* e = std::getenv("SAGUARO_QUANT_GATHER"); return e != nullptr && std::atoi(e) != 0; }();
+    if (gather) {
+        quantize(x, src, xq, t, cols, ld, tokens * k_used, stream);
+        return;
+    }
+    quantize_scatter_mmq_q8_1_cuda(x, slot, xq, (ggml_type) t, cols, ld, pad512(cols), tokens, tokens * k_used, k_used,
+                                   (cudaStream_t) stream);
+    ck(cudaGetLastError(), "quantize_scatter");
+}
+
+Context::Context() {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    ctx_ = new ggml_backend_cuda_context(dev);
+}
+Context::~Context() { delete (ggml_backend_cuda_context*) ctx_; }
+
+void Context::run(const Product& p, void* stream) {
+    if (p.n <= 0 || p.max_rows <= 0) return;
+#if !defined(GGML_USE_HIP)
+    if (strata::kernels::dp4a::active() && strata::kernels::dp4a::supported(p.type)) {
+        // the Pascal tiles: the same tables and addressing as the launch below, the mma replaced by dp4a
+        if (!strata::kernels::dp4a::shape_ok(p.type, p.w_cols)) {
+            std::fprintf(stderr, "prefill mmq: the dp4a tiles have no %s block for %lld values per row\n",
+                         type_label(p.type), (long long) p.w_cols);
+            std::exit(1);
+        }
+        strata::kernels::dp4a::Launch l;
+        l.w = p.w;
+        if (p.tab) {
+            // the same capacity rule as the pointer-table launch below: the tile's table is a kernel parameter and
+            // holds exactly kTabMax addresses
+            if (p.n > kGatherGroupMax) {
+                std::fprintf(stderr, "prefill mmq: a pointer table holds at most %d experts (got %d)\n", kGatherGroupMax, p.n);
+                std::exit(1);
+            }
+            strata::kernels::dp4a::set_tab(l, p.tab->p, p.n);
+        }
+        l.expert_bytes = p.expert_bytes;
+        l.type = p.type;
+        l.w_rows = p.w_rows;
+        l.w_cols = p.w_cols;
+        l.n = p.n;
+        l.bounds = p.bounds;
+        l.ids = p.ids;
+        l.xq = p.xq;
+        l.dst = p.dst;
+        l.ld_dst = p.ld_dst;
+        l.max_rows = p.max_rows;
+        strata::kernels::dp4a::run(l, stream);
+        return;
+    }
+#endif
+    const ggml_type t = (ggml_type) p.type;
+    const int64_t qk = type_blck((int) t), bpr = p.w_cols / qk;
+    const mmq_args a = {(const char*) p.w, t, (const int*) p.xq, p.ids, p.bounds, p.dst, p.y_scale,
+                        p.w_cols, p.w_rows, p.total_rows, bpr, p.total_rows, p.ld_dst,
+                        p.n, p.n, p.tab ? 0 : (int64_t) (p.expert_bytes / type_bytes((int) t)), 0, 0,
+                        1, 1, 0, 0, 0,
+                        p.max_rows, p.opt_rows > 0 ? std::min(p.opt_rows, p.max_rows) : p.max_rows};
+    auto& ctx = *(ggml_backend_cuda_context*) ctx_;
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (p.tab) {
+        if (p.n > kGatherGroupMax) {
+            std::fprintf(stderr, "prefill mmq: a pointer table holds at most %d experts (got %d)\n", kGatherGroupMax, p.n);
+            std::exit(1);
+        }
+#if defined(SAGUARO_MMQ_TAB) && !defined(__HIPCC__)
+        mmq_x_tab tab{};
+        for (int z = 0; z < p.n; ++z) tab.p[z] = (const char*) p.tab->p[z];
+        if (!run_tab(&ctx, &a, &tab, s)) {
+            std::fprintf(stderr, "prefill mmq: no pointer-table MMQ for %s with %lld rows\n", type_label((int) t),
+                         (long long) p.w_rows);
+            std::exit(1);
+        }
+#else
+        run_tab(&ctx, &a, nullptr, s);
+#endif
+        ck(cudaGetLastError(), "mul_mat_q (pointer table)");
+        return;
+    }
+    switch (t) {
+#ifdef SAGUARO_ORCA_Q4KS_MMQ
+        case GGML_TYPE_Q5_0: mul_mat_q_case<GGML_TYPE_Q5_0>(ctx, a, s); break;
+#endif
+        case GGML_TYPE_Q2_0: mul_mat_q_case<GGML_TYPE_Q2_0>(ctx, a, s); break;
+        case GGML_TYPE_IQ2_XXS: mul_mat_q_case<GGML_TYPE_IQ2_XXS>(ctx, a, s); break;
+        case GGML_TYPE_IQ2_XS: mul_mat_q_case<GGML_TYPE_IQ2_XS>(ctx, a, s); break;
+        case GGML_TYPE_IQ2_S: mul_mat_q_case<GGML_TYPE_IQ2_S>(ctx, a, s); break;
+        case GGML_TYPE_IQ3_XXS: mul_mat_q_case<GGML_TYPE_IQ3_XXS>(ctx, a, s); break;
+        case GGML_TYPE_IQ3_S: mul_mat_q_case<GGML_TYPE_IQ3_S>(ctx, a, s); break;
+        case GGML_TYPE_IQ4_NL: mul_mat_q_case<GGML_TYPE_IQ4_NL>(ctx, a, s); break;
+        case GGML_TYPE_IQ4_XS: mul_mat_q_case<GGML_TYPE_IQ4_XS>(ctx, a, s); break;
+        case GGML_TYPE_Q8_0: mul_mat_q_case<GGML_TYPE_Q8_0>(ctx, a, s); break;
+#if defined(SAGUARO_MMQ_IQ1M) || defined(SAGUARO_MMQ_IQ1S)   // (the overlay's IQ1_S instance, or llama.cpp's without it)
+        case GGML_TYPE_IQ1_S: mul_mat_q_case<GGML_TYPE_IQ1_S>(ctx, a, s); break;
+#endif
+#if defined(SAGUARO_MMQ_IQ1M)
+        case GGML_TYPE_IQ1_M: mul_mat_q_case<GGML_TYPE_IQ1_M>(ctx, a, s); break;
+#endif
+#ifdef SAGUARO_MMQ_TQ
+        case GGML_TYPE_TQ2_T: mul_mat_q_case<GGML_TYPE_TQ2_T>(ctx, a, s); break;
+        case GGML_TYPE_TQK6: mul_mat_q_case<GGML_TYPE_TQK6>(ctx, a, s); break;
+        case GGML_TYPE_TQK7: mul_mat_q_case<GGML_TYPE_TQK7>(ctx, a, s); break;
+#endif
+#if defined(SAGUARO_MMQ_KQUANTS) && defined(SAGUARO_KQ_DSO)
+        case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K: case GGML_TYPE_Q5_1: {
+            const int e = kq::run((int) t, &a, s);
+            if (e != 0) {
+                std::fprintf(stderr, "prefill mmq: the K-quant library failed on type %d (error %d)\n", (int) t, e);
+                std::exit(1);
+            }
+            break;
+        }
+#elif defined(SAGUARO_MMQ_KQUANTS)
+        case GGML_TYPE_Q4_K: mul_mat_q_case<GGML_TYPE_Q4_K>(ctx, a, s); break;
+        case GGML_TYPE_Q5_K: mul_mat_q_case<GGML_TYPE_Q5_K>(ctx, a, s); break;
+        case GGML_TYPE_Q6_K: mul_mat_q_case<GGML_TYPE_Q6_K>(ctx, a, s); break;
+        case GGML_TYPE_Q5_1: mul_mat_q_case<GGML_TYPE_Q5_1>(ctx, a, s); break;
+#endif
+#if !defined(GGML_USE_HIP)   // NVFP4: CUDA only (no HIP instance, no W4A8 unit)
+        case GGML_TYPE_NVFP4:
+            if (fp4_activations(t)) run_nvfp4_w4a4(ctx, a, s);
+            else run_nvfp4_w4a8(ctx, a, s);
+            break;
+#endif
+        default:
+            std::fprintf(stderr, "prefill mmq: type %d is not covered\n", (int) t);
+            std::exit(1);
+    }
+    ck(cudaGetLastError(), "mul_mat_q");
+}
+
+// ---- SAGUARO_MMQ_DIRECT ----
+bool tab_built() {
+#if defined(SAGUARO_MMQ_TAB) && !defined(__HIPCC__)
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool tab_fits(int t, int64_t w_rows) {
+    return tab_built() && w_rows % 128 == 0 && tab_has_type(t) && fits(t, w_rows);
+}
+
+size_t overread_bytes(int t, int64_t cols) {
+    if (!supported(t)) return 0;
+    // the K tile's over-read for each (fallback=false) config on any visible GPU, the largest of them: the over-read
+    // is not monotonic in the tile length (20 blocks: 12 more with a 16-block tile, 4 with a 24-block one), so each
+    // config's own; MMQ_ITER_K's is the floor (it is the tile when no config is known)
+    const int64_t qk = type_blck((int) t), bpn = cols / qk;
+    auto over = [&](int64_t k_vram) -> int64_t {
+        const int64_t bpi = k_vram / qk;
+        return bpi > 0 ? (bpi - bpn % bpi) % bpi : 0;
+    };
+    int64_t blocks = over(MMQ_ITER_K);
+    const ggml_cuda_device_info& info = ggml_cuda_info();
+    for (int id = 0; id < info.device_count; ++id)
+        for (int J = 8; J <= 128; J += 8) {
+            const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config((ggml_type) t, J, false, info.devices[id].cc);
+            if (c.type != GGML_TYPE_COUNT) blocks = std::max<int64_t>(blocks, over(c.K_vram));
+        }
+    return (size_t) blocks * type_bytes((int) t);
+}
+
+bool whole_tiles(int t, int64_t w_rows, int n_experts) {
+    if (!supported(t) || w_rows % 128 != 0 || n_experts <= 0) return false;
+    // launch_mul_mat_q's grid: without stream-k one block per tile; with it one block per tile when the tiles fill
+    // their waves to >= 90 % (NVIDIA), else nsm blocks that split tiles along K at boundaries set by the tile count.
+    // The tile count is nty * n_experts * ntx, ntx = any positive count of J-wide column tiles (max_rows decides),
+    // and ntiles >= 9 * nsm always fills its waves to >= 90 %: the ntx below that are checked one by one.
+    const ggml_cuda_device_info& info = ggml_cuda_info();
+    for (int id = 0; id < info.device_count; ++id) {
+        const int cc = info.devices[id].cc, nsm = info.devices[id].nsm;
+        const size_t smpbo = info.devices[id].smpbo;
+        bool any = false, stream_k = false;
+        ggml_cuda_mmq_config c0 = ggml_cuda_mmq_get_config((ggml_type) t, 8, false, cc);
+        for (int J = 8; J <= 128; J += 8) {
+            const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config((ggml_type) t, J, false, cc);
+            if (c.type == GGML_TYPE_COUNT || mmq_get_nbytes_shared(c, cc) > smpbo) continue;
+            if (!any) c0 = c;
+            any = true;
+            // every tile width accumulates each output over the same K tiles in the same order
+            if (c.I != c0.I || c.K_vram != c0.K_vram || c.sram_layout != c0.sram_layout) return false;
+            stream_k = stream_k || c.stream_k;
+        }
+        if (!any) return false;
+        if (!stream_k) continue;
+        if (!GGML_CUDA_CC_IS_NVIDIA(cc) || nsm <= 0) return false;
+        const int64_t per_ntx = (w_rows / c0.I) * n_experts;
+        for (int64_t ntx = 1; per_ntx * ntx < 9 * (int64_t) nsm + per_ntx; ++ntx) {
+            const int64_t tiles = per_ntx * ntx, waves = (tiles + nsm - 1) / nsm;
+            if (100 * tiles / (nsm * waves) < 90) return false;
+        }
+    }
+    return true;
+}
+
+int direct_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("SAGUARO_MMQ_DIRECT");
+        const int m = v ? std::atoi(v) : 0;
+        if (m != 1 && m != 2) return 0;
+        if (!tab_built()) {
+            std::fprintf(stderr, "saguaro: SAGUARO_MMQ_DIRECT=%d is ignored: this build has no pointer-table MMQ "
+                                 "(CUDA with SAGUARO_MMQ_TAB only)\n", m);
+            return 0;
+        }
+        return m;
+    }();
+    return mode;
+}
+
+size_t direct_slot_guard() { return direct_mode() != 0 ? kSlotGuard : 0; }
+
+void prep_group(const GuardTab& g, size_t guard_bytes, void* tail_gu, void* tail_d, size_t tail_bytes, void* stream) {
+#if !defined(SAGUARO_MMQ_TAB) || defined(__HIPCC__)
+    // never reached: only a direct group calls it, and direct_mode() is 0 without the pointer-table MMQ
+    (void) g; (void) guard_bytes; (void) tail_gu; (void) tail_d; (void) tail_bytes; (void) stream;
+    std::fprintf(stderr, "prefill mmq: this build has no pointer-table MMQ (SAGUARO_MMQ_TAB)\n");
+    std::exit(1);
+#else
+    const int n = g.n > 0 ? std::min(g.n, kGatherGroupMax) : 0;
+    const size_t guard = n > 0 ? guard_bytes : 0;
+    const size_t tail = tail_gu || tail_d ? tail_bytes : 0;
+    if (guard == 0 && tail == 0) return;
+    GuardTab gt = g;
+    gt.n = guard > 0 ? n : 0;
+    const bool tail16 = ((uintptr_t) tail_gu | (uintptr_t) tail_d | tail_bytes) % 16 == 0;
+    const size_t span = std::max(guard, tail);
+    prep_group_kernel<<<dim3(blocks((int64_t) span), (unsigned) (gt.n + 2)), 256, 0, (cudaStream_t) stream>>>(
+        gt, (int64_t) guard, (uint8_t*) tail_gu, (uint8_t*) tail_d, (int64_t) tail, tail16);
+    ck(cudaGetLastError(), "prep_group");
+#endif
+}
+
+void gather_native(const void* gate, const void* up, size_t gu_half_bytes, const void* down, size_t d_bytes,
+                   void* gu_dst, void* d_dst, void* stream, const void* tail, void* tail_dst, size_t zero_bytes) {
+    const cudaStream_t s = (cudaStream_t) stream;
+    const bool a16 = ((uintptr_t) gate | (uintptr_t) up | (uintptr_t) down | (uintptr_t) gu_dst | (uintptr_t) d_dst |
+                      (uintptr_t) tail | (uintptr_t) tail_dst | gu_half_bytes | d_bytes | zero_bytes) % 16 == 0;
+    if (a16) {
+        const int64_t na = (int64_t) gu_half_bytes / 16, nc = (int64_t) d_bytes / 16, nz = (int64_t) zero_bytes / 16;
+        copy16_kernel<<<blocks(2 * na + nc + 2 * nz + 1), 256, 0, s>>>(
+            (const uint4*) gate, na, (const uint4*) up, na, (uint4*) gu_dst, (const uint4*) down, nc, (uint4*) d_dst,
+            (const uint4*) tail, (uint4*) tail_dst, nz);
+    } else {
+        if (tail) cudaMemcpyAsync(tail_dst, tail, 16, cudaMemcpyDeviceToDevice, s);
+        if (zero_bytes) {
+            cudaMemsetAsync((uint8_t*) gu_dst + 2 * gu_half_bytes, 0, zero_bytes, s);
+            cudaMemsetAsync((uint8_t*) d_dst + d_bytes, 0, zero_bytes, s);
+        }
+        const int64_t na = (int64_t) gu_half_bytes, nc = (int64_t) d_bytes;
+        copy1_kernel<<<blocks(2 * na + nc), 256, 0, s>>>((const uint8_t*) gate, na, (const uint8_t*) up, na,
+                                                         (uint8_t*) gu_dst, (const uint8_t*) down, nc, (uint8_t*) d_dst);
+    }
+    ck(cudaGetLastError(), "gather_native");
+}
+
+bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gu_half_bytes, size_t down_off, size_t d_bytes,
+                         void* gu_dst, size_t gu_stride, void* d_dst, size_t d_stride, void* stream, size_t tail_off,
+                         void* tail_dst, size_t zero_bytes) {
+    if (g.first < 0 || g.n <= g.first || g.n > kGatherGroupMax) return false;
+    if (tail_off == 0) tail_dst = nullptr;
+    uintptr_t a = (uintptr_t) gu_dst | (uintptr_t) d_dst | up_off | gu_half_bytes | down_off | d_bytes | gu_stride | d_stride |
+                  tail_off | (uintptr_t) tail_dst | zero_bytes;
+    for (int q = g.first; q < g.n; ++q) a |= (uintptr_t) g.blob[q];
+    if (a % 16 != 0) return false;
+    GroupArgs ga{};
+    for (int q = g.first; q < g.n; ++q) ga.blob[q] = g.blob[q];
+    ga.up_off = (int64_t) up_off / 16;
+    ga.down_off = (int64_t) down_off / 16;
+    ga.gu_stride = (int64_t) gu_stride / 16;
+    ga.d_stride = (int64_t) d_stride / 16;
+    ga.tail_off = (int64_t) tail_off / 16;
+    const int64_t na = (int64_t) gu_half_bytes / 16, nc = (int64_t) d_bytes / 16, nz = (int64_t) zero_bytes / 16;
+    const int64_t work = 2 * na + nc + 2 * nz + (tail_dst != nullptr ? 1 : 0);
+    copy16_group_kernel<<<dim3(blocks(work), (unsigned) (g.n - g.first)), 256, 0, (cudaStream_t) stream>>>(
+        ga, g.first, g.n, na, nc, nz, (uint4*) gu_dst, (uint4*) d_dst, (uint4*) tail_dst);
+    ck(cudaGetLastError(), "gather_native_group");
+    return true;
+}
+
+void gather_strata_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream) {
+    strata_q2_kernel<<<blocks(1280LL * 40 + 2560LL * 10), 256, 0, (cudaStream_t) stream>>>(blob, (uint16_t*) gu_dst,
+                                                                                         (uint16_t*) d_dst);
+    ck(cudaGetLastError(), "gather_strata_q2");
+}
+
+void swiglu_scaled(const float* gu, float* h, int64_t rows, int64_t n_ff, const int32_t* bounds, int n,
+                   const float* tails, int64_t row0, void* stream) {
+    if (rows <= 0) return;
+    swiglu_scaled_kernel<<<blocks(rows * n_ff), 256, 0, (cudaStream_t) stream>>>(gu, h, rows, n_ff, bounds, n, tails, row0);
+    ck(cudaGetLastError(), "swiglu_scaled");
+}
+void down_row_scales(float* sd, const int32_t* bounds, int n, const float* tails, int64_t nrows, void* stream) {
+    if (nrows <= 0 || n <= 0) return;
+    down_row_scales_kernel<<<blocks(nrows), 256, 0, (cudaStream_t) stream>>>(sd, bounds, n, tails, nrows);
+    ck(cudaGetLastError(), "down_row_scales");
+}
+
+bool swiglu_q8_requested() {
+    static const bool on = [] {
+        const char* v = std::getenv("SAGUARO_MMQ_SWIGLU_Q8");
+        const bool r = v != nullptr && std::atoi(v) != 0;
+        if (r) std::fprintf(stderr, "saguaro: prompt MMQ fuses SwiGLU into the down product's q8_1 quantize (SAGUARO_MMQ_SWIGLU_Q8=1)\n");
+        return r;
+    }();
+    return on;
+}
+
+bool swiglu_quantize(const float* gu, void* xq, int t, int64_t rows, int64_t n_ff, bool interleaved, const int32_t* bounds,
+                     int n, const float* tails, int64_t row0, void* stream) {
+#if defined(GGML_USE_HIP)
+    (void) gu; (void) xq; (void) t; (void) rows; (void) n_ff; (void) interleaved; (void) bounds; (void) n; (void) tails;
+    (void) row0; (void) stream;
+    return false;
+#else
+    if (fp4_activations(t) || n_ff % 4 != 0 || (tails != nullptr && interleaved)) return false;
+    if (rows <= 0) return true;
+    const int mode = tails != nullptr ? 2 : interleaved ? 1 : 0;
+    const int64_t ne0 = pad512(n_ff);
+    const cudaStream_t s = (cudaStream_t) stream;
+    switch (mmq_get_q8_1_ds_layout((ggml_type) t)) {
+        case MMQ_Q8_1_DS_LAYOUT_D4:
+            swiglu_quantize_launch<MMQ_Q8_1_DS_LAYOUT_D4>(mode, gu, xq, n_ff, ne0, rows, bounds, n, tails, row0, s);
+            break;
+        case MMQ_Q8_1_DS_LAYOUT_DS4:
+            swiglu_quantize_launch<MMQ_Q8_1_DS_LAYOUT_DS4>(mode, gu, xq, n_ff, ne0, rows, bounds, n, tails, row0, s);
+            break;
+        case MMQ_Q8_1_DS_LAYOUT_D2S6:
+            swiglu_quantize_launch<MMQ_Q8_1_DS_LAYOUT_D2S6>(mode, gu, xq, n_ff, ne0, rows, bounds, n, tails, row0, s);
+            break;
+        default:
+            return false;
+    }
+    ck(cudaGetLastError(), "swiglu_quantize");
+    return true;
+#endif
+}
+
+void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream) {
+    if (rows <= 0) return;
+    swiglu_kernel<<<blocks(rows * n_ff), 256, 0, (cudaStream_t) stream>>>(gu, h, rows, n_ff, interleaved);
+    ck(cudaGetLastError(), "swiglu");
+}
+
+void iota(int32_t* dst, int64_t n, void* stream) {
+    if (n <= 0) return;
+    iota_kernel<<<blocks(n), 256, 0, (cudaStream_t) stream>>>(dst, n);
+    ck(cudaGetLastError(), "iota");
+}
+
+#if defined(__HIPCC__)
+void f16_to_f32(const uint16_t* x, float* y, int64_t n, void* stream) {
+    if (n <= 0) return;
+    f16_to_f32_kernel<<<blocks(n), 256, 0, (cudaStream_t) stream>>>(x, y, n);
+    ck(cudaGetLastError(), "f16_to_f32");
+}
+
+void set_bounds(int32_t* dst, int32_t rows, void* stream) {
+    set_bounds_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(dst, rows);
+    ck(cudaGetLastError(), "set_bounds");
+}
+#endif
+
+}  // namespace strata::prefill::mmq

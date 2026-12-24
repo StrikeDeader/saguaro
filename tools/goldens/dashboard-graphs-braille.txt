@@ -1,0 +1,5 @@
+== spark one row (braille) ==
+⣴⣸⣄⢰⣤⣦⣇⣰
+== spark two rows (braille) ==
+⢀⢰ ⢠ ⡄⡇⢀
+⣾⣼⣆⢸⣿⣷⣇⣼

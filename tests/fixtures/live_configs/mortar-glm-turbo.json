@@ -1,0 +1,97 @@
+{
+ "exe": "/opt/llm/saguaro/build-hip/saguaro-glm",
+ "args": [
+  "--glm-pack",
+  "/opt/llm/models/GLM-5.3-Flash-Maya-L/pack",
+  "--max-context",
+  "32768",
+  "--expert-cache",
+  "auto",
+  "--prefill",
+  "auto",
+  "--kv-streaming",
+  "on"
+ ],
+ "env": {
+  "SAGUARO_GLM_RESERVE_MB": "512",
+  "SAGUARO_GLM_RAM_HEADROOM_GB": "16",
+  "SAGUARO_VRAM_RESERVE_SETUP_MB": "512",
+  "SAGUARO_GLM_SPLIT": "0",
+  "SAGUARO_HIPBLASLT_TUNING": "/opt/llm/saguaro/tools/hip/gfx1201-glm-hipblaslt-100100.txt:/opt/llm/saguaro/tools/hip/gfx1201-glm-hipblaslt-100202.txt",
+  "SAGUARO_GLM_MISS_SKIP_W": "0.16",
+  "SAGUARO_GLM_MISS_SKIP_FROM": "23",
+  "SAGUARO_GLM_RESIDENT_TOPK": "4"
+ },
+ "turbo": {
+  "since": "2026-12-14 10:00:00",
+  "before": {
+   "env": {
+    "SAGUARO_GLM_RESERVE_MB": "512",
+    "SAGUARO_GLM_RAM_HEADROOM_GB": "16",
+    "SAGUARO_VRAM_RESERVE_SETUP_MB": "512",
+    "SAGUARO_GLM_SPLIT": "0",
+    "SAGUARO_HIPBLASLT_TUNING": "/opt/llm/saguaro/tools/hip/gfx1201-glm-hipblaslt-100100.txt:/opt/llm/saguaro/tools/hip/gfx1201-glm-hipblaslt-100202.txt"
+   }
+  },
+  "args": [
+   "--glm-pack",
+   "/opt/llm/models/GLM-5.3-Flash-Maya-L/pack",
+   "--max-context",
+   "32768",
+   "--expert-cache",
+   "auto",
+   "--prefill",
+   "auto",
+   "--kv-streaming",
+   "on"
+  ],
+  "env": {
+   "SAGUARO_GLM_RESERVE_MB": "512",
+   "SAGUARO_GLM_RAM_HEADROOM_GB": "16",
+   "SAGUARO_VRAM_RESERVE_SETUP_MB": "512",
+   "SAGUARO_GLM_SPLIT": "0",
+   "SAGUARO_HIPBLASLT_TUNING": "/opt/llm/saguaro/tools/hip/gfx1201-glm-hipblaslt-100100.txt:/opt/llm/saguaro/tools/hip/gfx1201-glm-hipblaslt-100202.txt"
+  },
+  "parallel": null,
+  "applied": {
+   "args": [
+    "--glm-pack",
+    "/opt/llm/models/GLM-5.3-Flash-Maya-L/pack",
+    "--max-context",
+    "32768",
+    "--expert-cache",
+    "auto",
+    "--prefill",
+    "auto",
+    "--kv-streaming",
+    "on"
+   ],
+   "env": {
+    "SAGUARO_GLM_RESERVE_MB": "512",
+    "SAGUARO_GLM_RAM_HEADROOM_GB": "16",
+    "SAGUARO_VRAM_RESERVE_SETUP_MB": "512",
+    "SAGUARO_GLM_SPLIT": "0",
+    "SAGUARO_HIPBLASLT_TUNING": "/opt/llm/saguaro/tools/hip/gfx1201-glm-hipblaslt-100100.txt:/opt/llm/saguaro/tools/hip/gfx1201-glm-hipblaslt-100202.txt",
+    "SAGUARO_GLM_MISS_SKIP_W": "0.16",
+    "SAGUARO_GLM_MISS_SKIP_FROM": "23",
+    "SAGUARO_GLM_RESIDENT_TOPK": "4"
+   }
+  }
+ },
+ "cwd": "/opt/llm/saguaro",
+ "tokenizer": "/opt/llm/models/GLM-5.3-Flash-Maya-L/pack/tokenizer",
+ "model_name": "glm-5.3-flash",
+ "backend": "hip",
+ "gpu": [
+  0
+ ],
+ "sampling": {
+  "temperature": 1.0,
+  "top_p": 0.95
+ },
+ "reasoning_effort": "max",
+ "lib_dirs": [],
+ "port": 8080,
+ "host": "127.0.0.1",
+ "log": "/opt/llm/saguaro/saguaro-l-hip.log"
+}

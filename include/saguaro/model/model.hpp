@@ -1,0 +1,454 @@
+// include/saguaro/model/model.hpp - the model-family plug-in interface (ref/ARCH-saguaro.md 3;
+// PLAN-migration P4's seat, first built by the DS4 port's unit 1 - PLAN-p7-ds4-port-1).
+//
+// A model DECLARES everything; the runtime plans, allocates, schedules and saves (ARCH 3). This header is
+// the interface's seat in the tree: the types ARCH 3 names, with the types this tree has today filling
+// ARCH's seats where a library is not built yet (each substitution is named at its field). The families
+// live under models/<family>/ (ARCH 3: "models/<family>/register.cpp"); the first is models/ds4.
+//
+// Pure header, no allocation, no device: the registry is a map of the family's describe() and factory
+// functions, and a family's Model implementation is what the engine path calls into (ARCH 3's Model).
+#pragma once
+
+#include "saguaro/exec/facts.hpp"
+#include "saguaro/exec/plan.hpp"
+#include "saguaro/mem/planner.hpp"
+#include "saguaro/sample/types.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace saguaro::model {
+
+// ---- the outcome of every call (ARCH 3's Status; the engines' bool + err shape, one place) ------------
+
+struct Status {
+    bool ok = true;
+    std::string message;   // the failure's words (empty when ok)
+
+    static Status fail(std::string message) { return Status{false, std::move(message)}; }
+};
+
+// ---- the declaration's vocabulary (ARCH 3's Caps / StatePart / ModelSpec) ------------------------------
+
+// How a family's layers may be parallelised (ARCH 3: layer_split, tp, ep, cpu_lane; section 6).
+enum class ParallelMode : uint8_t { layer_split, tp, ep, cpu_lane };
+
+// The drafter kinds a family implements (ARCH 3: mtp, dspark, dflash; lookup/suffix are runtime-provided,
+// never a family's declaration).
+enum class DraftKind : uint8_t { mtp, dspark, dflash };
+
+// The tiers a state part may live on (ARCH 3's StatePart.tiers: vram | host | both).
+enum class Tier : uint8_t { vram, host, both };
+
+// The determinism class (SPEC 6; ARCH 3's ModelSpec.det). E1: placement-variant - the sums' order may
+// move with the placement, the result stays within the class's bar (G2's KL floor is measured per class).
+enum class DeterminismClass : uint8_t { E0, E1 };
+
+// A layer range, [begin, end).
+struct LayerRange {
+    int begin = 0;
+    int end = 0;
+};
+
+// A host share's NUMA placement (ARCH 3; CTX-3a: the host share sits on the node of its device).
+// -1: any - the runtime places it on the node of the device it serves.
+struct NumaAffinity {
+    int node = -1;
+};
+
+// What a family can do (ARCH 3's Caps). `turbo` carries the lossy features' names (ARCH's
+// turbo::Feature; the Turbo registry is P6 item 8 - until it lands the feature names are the seat).
+struct Caps {
+    bool read_beside = false;   // a read may run beside decode (ARCH 2.1's reader)
+    bool keep_read = true;      // a read in parts may keep its room between its parts
+    bool layer_pause = true;    // a run of chunks may pause at a layer boundary (LIFE-5)
+    bool images = false;        // the family has a vision tower
+    bool kv_host_tier = false;  // state parts may live in host RAM and stream (QFN K/V streaming)
+    std::vector<ParallelMode> parallel;
+    std::vector<DraftKind> drafts;
+    std::vector<std::string> turbo;
+};
+
+// One piece of a conversation's state (ARCH 3's StatePart; DRAFT-3: the drafter's parts included). A part
+// is fixed (bytes_per_cell 0) or per cell (fixed_bytes 0), never both - a family with both shapes declares
+// two parts. The runtime hands the allocated parts back to every call as SeqView::kv (PartView).
+// `dev` is the card the part's VRAM region lives on under the family's placement (ModelSpec::placement): >= 0 a
+// card of ModelConfig::devices, -1 host memory, kAnyDevice a family that places nothing (the host puts the part on
+// the first device of its set - the single-card families' shape before placements were reported).
+inline constexpr int kAnyDevice = -2;
+
+struct StatePart {
+    std::string name;               // "kv", "index_keys", "drafter", ...
+    Tier tiers = Tier::vram;        // the tiers it may live on
+    uint64_t bytes_per_cell = 0;    // per device it lives on (per the plan's layer range)
+    uint64_t fixed_bytes = 0;       // per conversation (recurrent state)
+    LayerRange layers;
+    NumaAffinity numa;              // the host share's placement (CTX-3a)
+    int dev = kAnyDevice;           // the card its region is allocated on (the placement's; see above)
+    // A per-cell region's runs: `blocks` position-major runs of bytes_per_cell / blocks bytes a cell, run b at
+    // b x region cells x that (a family's block-major layout, e.g. one run per (layer, K/V side)). 1: the region
+    // is one position-major run. The runtime grows, windows, parks and saves a region run by run.
+    int blocks = 1;
+};
+
+// ---- the family's placement report (ARCH 6: the family places its stages on the cards the host names, from
+// the facts the host learned - ModelConfig::devices + ::topology; the runtime's planner checks every card's line
+// from it, the conversation store allocates every part on its card, the logits window sits on the head's card).
+// QFN's shape: the layer split's stage per card, priced from the pack's own bytes before load (engines/qfn
+// src/exec/split_search.cpp), the K/V of a stage's layers on the stage's card, the head on the last stage's.
+
+// One card's share of the model at the planned shape.
+struct DevicePlace {
+    int dev = 0;                  // the card (ModelConfig::devices' index space)
+    int numa = -1;                // its NUMA node (the topology's; -1: not placed)
+    std::string role;             // "stage 1 blocks 7-14", "stage 0 tp 1/2", ... (the load line's words)
+    LayerRange layers;            // the layers it runs
+    uint64_t weight_bytes = 0;    // the weights the family uploads to it (dense + the routed experts kept there)
+    uint64_t work_bytes = 0;      // the family's own buffers on it at the planned shape (workspace, comm slots)
+    uint64_t slack_bytes = 0;     // the device allocator's rounding of those allocations (an estimate)
+    // the kernel library's own scratch on it at the planned shape, with its rounding: the grow-only per-card
+    // buffers kernels allocate on first use (G1: NemoChonk's matmul q8 / round, the MoE quant, the chunked GDP
+    // workspace). Booked in the card's must like work_bytes; 0: none (a family whose kernels allocate nothing).
+    uint64_t scratch_bytes = 0;
+    uint64_t host_bytes = 0;      // pinned host memory its stage holds (a hand-off's bounce slots, staging rings)
+    // The routed experts as a cache (QFN's --expert-cache auto; the planner's expert tiers): cache_slots experts
+    // of cache_slot_bytes each MAY live on this card (all of its blocks'), not in weight_bytes; the host sizes
+    // the slots into what the card has left (ModelConfig::cache_slots) and refuses below cache_min_slots - the
+    // rest the family serves from host RAM / the file. 0 slots: no cache (every routed expert in weight_bytes).
+    uint64_t cache_slot_bytes = 0;
+    int64_t cache_slots = 0;
+    int64_t cache_min_slots = 0;
+    // the VRAM a card whose cache is SHORT of its experts also holds (the stage a read's misses stream into); a card
+    // that holds every one of its experts holds none of it (the planner books it only on a short card)
+    uint64_t cache_stream_bytes = 0;
+    // the stage by its width (the misses of one layer a step it streams; past it the CPU lane computes them): a
+    // width of W holds cache_stream_fixed_bytes + cache_stream_turns allocations of W x cache_stream_expert_bytes
+    // (each with the allocator's rounding), W at most cache_stream_width (the width cache_stream_bytes is at). The
+    // host sizes it to the card's shortfall (0 per-expert: the whole stage).
+    uint64_t cache_stream_fixed_bytes = 0, cache_stream_expert_bytes = 0;
+    int64_t cache_stream_width = 0;
+    int cache_stream_turns = 0;
+};
+
+struct Placement {
+    std::string layout;               // "single", "layer-split", "tp-stages", ... (the family's row or exec's rule)
+    std::vector<DevicePlace> devices; // the cards it uses, stage order
+    int logits_dev = -1;              // the card the head writes the logits window on (-1: host memory)
+    std::vector<std::string> notes;   // why, in the load line's words
+};
+
+// The model's identity (ARCH 3's ModelInfo).
+struct ModelInfo {
+    std::string family;
+    std::string architecture;
+    std::string name;
+    int64_t trained_context = 0;
+    int64_t vocab = 0;
+    int layers = 0;
+};
+
+// Dense/shared weights per layer (ARCH 3's must: bytes, quant).
+struct WeightGroup {
+    std::string name;
+    uint64_t bytes = 0;
+    std::string quant;
+    LayerRange layers;
+};
+
+// The routed experts of the MoE layers (ARCH 3's experts: n, bytes/expert, quant, staging need).
+struct ExpertGroup {
+    LayerRange layers;
+    int n = 0;
+    uint64_t bytes_per_expert = 0;
+    std::string quant;
+    uint64_t staging_bytes = 0;   // the pinned staging the upload needs (must(h, node)'s share)
+};
+
+// The vision tower's declaration (ARCH 3: peak bytes at the tower's max input, tokens-per-picture rule).
+struct VisionSpec {
+    uint64_t peak_bytes = 0;
+    int tokens_per_picture = 1;
+};
+
+// ---- the step's shapes (ARCH 3's SeqView / Step / StepOut; section 3.1's window) ------------------------
+
+// One decode step's shape: `rows` conversations x `width` tokens each (1 + draft tokens per row).
+struct StepShape {
+    int rows = 1;
+    int width = 1;
+};
+
+// A scratch view the runtime planned for the step (ARCH 3's ScratchView).
+struct ScratchView {
+    void* ptr = nullptr;
+    size_t bytes = 0;
+    int dev = -1;
+};
+
+// The step's handle set (ARCH 3's HandleSet). The runtime's handles (streams, events, graphs) land with
+// P4's sched; until then the set is empty and the engine's own handles stay the engine's.
+struct HandleSet {};
+
+// ---- the conversation's state as the runtime hands it to a call (ARCH 3's KvView; 5.5: conversation-owned
+// K/V, rows as views). The runtime allocates every StatePart the spec declared (the planner sizes it), keeps
+// it, parks it, saves and restores it as bytes; the model reads and writes it only through these views and
+// holds no conversation state of its own ("no model holds a bound sequence", ARCH 3).
+
+// One region of one part: memory the runtime allocated. `dev` >= 0: the backend's pointer space on that
+// device; -1: host memory (the host tier, registered for DMA by mem - ARCH 5.6).
+struct PartRegion {
+    void* base = nullptr;
+    uint64_t bytes = 0;
+    int64_t cells = 0;   // the positions the region holds (0 for a fixed part)
+    int dev = -1;
+};
+
+// One state part of one conversation, in the order of ModelSpec::state. A part is either fixed
+// (bytes_per_cell 0: one region of >= fixed_bytes, in `vram` - or `host` for a host-only part) or per cell
+// (fixed_bytes 0): positions [0, split) live in `host` (the host tier; caps.kv_host_tier), positions
+// [split, split + vram.cells) in `vram`; host.cells is the host region's capacity (>= split). The layout inside
+// a region is the family's (its spec header names it), with ONE rule the runtime relies on: a per-cell region
+// is StatePart::blocks position-major runs - position p's bytes of run b at (b x region cells + p - the region's
+// first position) x bytes_per_cell / blocks - so the runtime grows a region, slides its VRAM window (the oldest
+// cells to the host region, split up) and parks or saves it by its [0, used) prefix run by run (runtime/conv's
+// Store). The window slides only for a Tier::both part, and only when the host runs one (StoreConfig::window_cells).
+// A fixed part is moved whole.
+struct PartView {
+    PartRegion vram;
+    PartRegion host;
+    int64_t split = 0;
+};
+
+struct KvView {
+    std::span<const PartView> parts;   // ModelSpec::state's order (empty: the call touches no state)
+};
+
+// ARCH 3's ResidencyView: the experts' residency a row sees (P3's experts::Residency). Empty until the
+// MoE families move their expert caches onto it; a dense family ignores it.
+struct ResidencyView {};
+
+// One conversation's row in a call (ARCH 3's SeqView - "all explicit"). `pos` is the position of the
+// row's FIRST token in this call: a prefill chunk's tokens sit at pos .. pos + n - 1, a decode row's
+// cells at pos .. pos + width - 1 (cell 0 the last sampled token, cells 1.. the drafts). The model keeps
+// no depth of its own: everything at or past `pos` in the row's state is the call's to overwrite. A family's
+// own per-cell slot below `pos` may be rewritten too when each call rewrites it from its own tokens (NemoChonk's
+// MTP slot writes cell pos - 1, nc_model.cpp:499): the cells the RUNTIME relies on - [0, pos) as the history -
+// must come out of a call as they went in, whatever positions it was sent.
+// A family whose state is recurrent may refuse a `pos` it cannot serve (NemoChonk: only 0, the state's
+// length, or a position inside its last decode window); the host (runtime/sched) only ever sends those:
+// 0, the conversation's history length, or its reply-start checkpoint (the fixed parts restored first).
+struct SeqView {
+    uint64_t conv = 0;
+    int64_t pos = 0;
+    KvView kv;
+    ResidencyView res;
+    bool turbo = false;
+};
+
+// One read chunk's context (ARCH 3's ReadCtx; the contract is ARCH 2.1's). `logits`: where the chunk's
+// LAST position's logits land (row 0, cell 0 of the runtime's window); null for a chunk whose logits
+// nobody samples (a middle chunk of a long read). The ReadPipeline's handles arrive with P4's sched.
+struct ReadCtx {
+    sample::LogitsWindow* logits = nullptr;
+    ScratchView scratch;
+    HandleSet* handles = nullptr;
+};
+
+// The model's declaration to the runtime (ARCH 3's ModelSpec: pure - from the artifact + the host
+// facts, no allocation).
+struct ModelSpec {
+    ModelInfo info;
+    Caps caps;
+    std::vector<WeightGroup> must;     // dense/shared weights per layer
+    std::vector<ExpertGroup> experts;  // per MoE layer: n, bytes/expert, quant, staging need
+    std::vector<StatePart> state;      // the conversation's state layout (DRAFT-3: drafter parts included)
+    // ScratchFn: the bytes a StepShape needs, per device (ARCH 3: rows x window x ctx).
+    std::function<uint64_t(const StepShape&)> scratch;
+    std::optional<VisionSpec> vision;
+    DeterminismClass det = DeterminismClass::E1;
+    int64_t answer_reserve = 32768;   // compiled per family (D-001; the table's row is the source)
+    // the placement over ModelConfig::devices (absent: the family places nothing - one card, every part on it)
+    std::optional<Placement> placement;
+};
+
+// THE shared step (ARCH 3; SCHED-1: any number of rows, sched only). `tokens` is [rows x width], row
+// major: row r's cell c is tokens[r * width + c], at position rows[r].pos + c. A row's cells are causal
+// among themselves (cell c sees cells < c of its own row and the row's state below rows[r].pos); rows
+// never see each other.
+struct Step {
+    std::span<const SeqView> rows;
+    std::span<const int32_t> tokens;
+    StepShape shape;
+    ScratchView scratch;
+    HandleSet& handles;
+};
+
+// The step's answer: the runtime-owned logits window (ARCH 3.1; one definition - the sampler's type). The
+// model writes cell c of row r for every (r, c) of the step's shape (the window's `rows` pointer is the
+// runtime's buffer: const in the sampler's type, written by the model) and never allocates logits. The window
+// lives on ModelSpec::placement's logits_dev (the first device without a placement; host memory on a host seat).
+struct StepOut {
+    sample::LogitsWindow logits;
+};
+
+// ---- the model-provided drafter (ARCH 8's spec::Drafter for the MTP / DSpark / DFlash heads that live with
+// the model; lookup / suffix are runtime-provided and implement the same propose()).
+namespace spec {
+
+// One conversation's draft request. `row.pos` is the anchor's position (the anchor is the last sampled
+// token, not yet in the row's state); `row.kv` carries the conversation's parts - the drafter's own parts
+// (DRAFT-3) among them. At most `max_drafts` tokens are proposed.
+struct DraftReq {
+    SeqView row;
+    int32_t anchor = 0;
+    int max_drafts = 0;
+};
+
+// The proposals: `tokens` and `q` are [reqs x stride]; `n[i]` the drafts written for request i. `q` holds
+// each drafted token's draft probability (rejection sampling's q, D-010; single-token q). It may be empty
+// when the method is exact match. A drafter whose method needs the full q distribution writes `q_window`
+// (a second runtime-owned window, ARCH 3.1's drafting note) when it is non-null. The host verifies drafts as
+// point masses today (the sampler's qbuf null: exact for a greedy draft chain, which both families' MTP heads
+// are); a sampling drafter needs its `q` passed to the verify - the host's follow-up when one exists.
+struct DraftOut {
+    std::span<int32_t> tokens;
+    std::span<float> q;
+    std::span<int> n;
+    int stride = 0;
+    sample::LogitsWindow* q_window = nullptr;
+};
+
+class ModelDrafter {
+public:
+    virtual ~ModelDrafter() = default;
+    virtual DraftKind kind() const = 0;
+    // The most drafts one propose() offers a row (DFlash: block - 1); the spec controller picks the width.
+    virtual int max_drafts() const = 0;
+    virtual Status propose(std::span<const DraftReq> reqs, DraftOut& out) = 0;
+};
+
+}  // namespace spec
+
+// vision::Tower: P3's seat (the external vision process today). A family without one answers nullptr.
+namespace vision {
+class Tower;
+}
+
+// ---- the Model (ARCH 3's class) -------------------------------------------------------------------------
+
+class Model {
+public:
+    virtual ~Model() = default;
+
+    // ARCH 3's bind() names (const mem::Plan&, mem::Bindings&, experts::Residency&, exec::Plan&). What
+    // this tree has: mem::PlanResult (the planner's verdict, runtime/mem/planner.hpp) and exec::Plan
+    // (runtime/exec/plan.hpp); experts::Residency is P3's (not built - the DS4 port's unit 3 moves the
+    // engine's expert cache onto it) and the binding verdicts the engine reads at load (runtime/mem/
+    // binding.hpp). Unit 1's bind() carries what exists; units 2-3 split it into ARCH's four as the
+    // libraries land. The weights upload into buffers the planner allocated - no allocation inside
+    // (ARCH 3); until the planner sizes the engine's buffers (units 2-3), bind() loads the engine as it
+    // loads today, its own memory recorded through the Ledger route (src/ds4/ds4_mem_route.hpp).
+    struct BindInput {
+        const mem::PlanResult* plan = nullptr;   // the planner's verdict (may be null: the engine plans itself today)
+        const exec::Plan* exec = nullptr;        // the execution plan (may be null)
+    };
+    virtual Status bind(const BindInput& in) = 0;
+
+    // One read chunk for one conversation (ARCH 3; the contract is 2.1's): the chunk's tokens at
+    // row.pos .. row.pos + n - 1 into the row's state, the last position's logits into ctx.logits when set.
+    virtual Status prefill(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) = 0;
+
+    // THE shared step: any number of rows (1 + draft tokens each); sched only (SCHED-1).
+    // Both calls return with their logits COMPLETE in the window: the host copies and samples them at once (a
+    // family that launches on its own non-blocking stream synchronizes it before returning).
+    virtual Status decode(const Step& step, StepOut& out) = 0;
+
+    // MTP / DSpark / DFlash heads live with the model; valid after bind(), owned by the model.
+    virtual spec::ModelDrafter* drafter() { return nullptr; }
+    virtual vision::Tower* tower() { return nullptr; }
+
+    // A quiet point: no row in flight (the host calls it when its loop goes idle). A family with a cache to
+    // settle (NemoChonk's expert refill) does it here, off every step's path.
+    virtual void quiet() {}
+
+    // Book as used (QFN's give-way, engines/qfn/src/program/generate.cpp's resident budget): the conversations start
+    // small and grow; a card short of room for a growth asks the family to give `bytes` of VRAM on `dev` back from
+    // what it can (NemoChonk: its expert cache, coldest chunks first - those experts fall to the CPU lane); the bytes
+    // freed. take_back: at a quiet point the card has `bytes` free past its reserve again - the family may take up
+    // to that back (its cache regrown to at most the load's size); the bytes taken. Both between steps only.
+    virtual uint64_t give_way(int /*dev*/, uint64_t /*bytes*/) { return 0; }
+    virtual uint64_t take_back(int /*dev*/, uint64_t /*bytes*/) { return 0; }
+};
+
+// ---- the family registry (ARCH 3's register_family; models/<family>/register.cpp) ------------------------
+
+// The config a family's describe() and factory take (ARCH 3's config::ModelConfig seat: the request's
+// model facts - the pack, the context, the shapes - not the runtime's settings, which the planner reads
+// from config/settings.toml).
+struct ModelConfig {
+    std::string pack;             // the model's pack (DS4: the <model>/maya-ds4 folder, or a GGUF)
+    std::string mtp_pack;         // the family's separate MTP GGUF (the release's two-file layout: mtp-<model>-*.gguf),
+                                  // read when the pack carries no MTP tensors; empty: the pack alone (nc-n1-7-setup's key)
+    int64_t max_context = 0;      // 0: the family's trained context
+    std::vector<int> devices;     // the card indices (empty: every visible)
+    // the facts the host learned about `devices` (exec's shapes: a DeviceFact per card - VRAM, NUMA node - and the
+    // P2P matrix); empty: the family knows only the indices (no NUMA, no P2P, equal cards)
+    exec::TopologyFacts topology;
+    std::string layout;           // the family's layout row, or "exec" (exec::choose); empty: the family's default
+    int tp = 1;                   // the tensor-parallel width of a group
+    int parallel = 1;             // the conversations held at once (G)
+    // the expert VRAM slots the host sized per card (DevicePlace::cache_slots), one entry per `devices` entry
+    // (-1: every slot the card reports); empty: the family's default (every expert on its card)
+    std::vector<int64_t> cache_slots;
+    std::vector<int64_t> stream_width;   // per cfg.devices entry: the stream stage's width the host booked (-1: the family's)
+    bool drafter = true;          // the family's drafter on (DS4: the DSpark blocks)
+    bool lookup = false;          // prompt-lookup drafting
+    bool vision = true;           // the vision tower, when the pack has one
+};
+
+using DescribeFn = ModelSpec (*)(const ModelConfig&);
+using Factory = std::unique_ptr<Model> (*)(const ModelConfig&);
+
+struct Family {
+    std::string family;
+    DescribeFn describe = nullptr;
+    Factory factory = nullptr;
+};
+
+// The registry: one map for the process. A re-registration replaces the family's entry (a family's
+// register.cpp is linked once per binary; the replacement exists for the tests' fakes).
+inline std::unordered_map<std::string, Family>& family_table() {
+    static std::unordered_map<std::string, Family> t;
+    return t;
+}
+
+inline void register_family(std::string_view family, DescribeFn describe, Factory factory) {
+    Family& f = family_table()[std::string(family)];
+    f.family = std::string(family);
+    f.describe = describe;
+    f.factory = factory;
+}
+
+// The family's entry, or nullptr for an unknown family (a wiring error the caller names, never a
+// memory outcome).
+inline const Family* find_family(std::string_view family) {
+    auto it = family_table().find(std::string(family));
+    return it == family_table().end() ? nullptr : &it->second;
+}
+
+inline std::vector<std::string> family_names() {
+    std::vector<std::string> out;
+    out.reserve(family_table().size());
+    for (const auto& [name, f] : family_table()) out.push_back(name);
+    return out;
+}
+
+}  // namespace saguaro::model

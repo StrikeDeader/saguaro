@@ -1,0 +1,397 @@
+// runtime/mem/unified_drain.hpp - the unified pool's drain (MU-2, PLAN-mu-2-mac-drain; 1.4 P3;
+// ref/DESIGN-metal-unify.md 6's MU-2 row: "the arena as `experts` Evictable rank 7 on unified
+// (release = give_way ..., offer = grow_back to target)"; ref/SPEC-saguaro.md MEM-9; D-008, D-046).
+//
+// MU-3 (mac_pressure.hpp) gave PressureMonitor the Mac sampler and the decision table: a warn /
+// critical posts a give ask on Where::unified, the 10 s hold + the 1.3.4 hysteresis post the CLEAR.
+// This file is the OTHER half the Mac needed - the DRAIN and the two GATES the Mac's 12-19 interim
+// measurement added (INPUT, arena-regrowth A/B, saguaro/q1-mac-arena-fill 711ae3251):
+//
+//   * the arena is the table's rank-7 Evictable on the unified pool (UnifiedArenaEvictable): the
+//     give runs through Broker::external_pressure(Where::unified, 0, want) at a quiet point and the
+//     CLEAR through Broker::regrow() (K/V first, then experts - D-008), the one mechanism (MEM-9);
+//   * GATE 1 - skip when available is high: macOS's pressure level lags its own count by seconds
+//     (the give at 46% available freed 0.00 - the level was stale), and wears the arena down on
+//     warns that no longer match the memory (16.1 -> 9.3 GB in one growth cycle). A give is
+//     skipped while the sampler's share (kern.memorystatus_level, %) stands at or above
+//     cfg.skip_pct (default kUnifiedGiveSkipPct: the warns the M2 Max measured land at 8-23%, so
+//     30% says the level lags and the arena keeps its fill - the acceptance's "the arena holds
+//     its fill on a 32 GB Mac"). An unknown share (-1) never skips: unknown is not the gate's
+//     business (the monitor's own hysteresis stands).
+//   * GATE 2 - hysteresis on a dry give: when the last give freed NOTHING (the arena is at its
+//     least layout, give_way has no slots left to retire), asking again only flogs it - the drain
+//     suppresses further gives until the pressure clears (the CLEAR resets it; the device path's
+//     two-round rule, pressure.hpp's kUnansweredRoundsToStop, is the sibling: a give that is not
+//     answered is not asked again until the state changes).
+//
+// The P3 exit's three findings on the M2 Max (gate-p3exit REPORT.md; the 1.4.0 fix, Ken: the regrow ships):
+//   * THE BACKLOG: the drain runs at the serve loop's quiet points only, and a 100K prompt read has none for
+//     three minutes - the monitor kept posting a warn's 1.5 GB every few seconds meanwhile, and at the read's
+//     end all of them ran at once (7 gives in 30 ms: the arena 12.9 -> 3.07 GB).  The damage was not the
+//     size of that give - the regrow then failed (below) and the arena stayed low.  run_batch() takes the queue
+//     as ONE decision: asks before the last CLEAR are stale (REVIEW N3's rule), the gives after it are ONE give:
+//     the largest ask of each need, summed over distinct needs.  Asks the monitor posted against the same pool
+//     figure (PressureRequest::seen) repeat one need - nothing ran between them - and are never added up (a
+//     100K read queued 21 such asks; their sum, 31.5 GB, took the arena to 3.07 GB, round 3).  A warn that
+//     outlasts the give is the monitor's again (its insist ask after the lag), and the CLEAR regrows after
+//     the hold whatever its room - what kept the arena short at load in the first cut (12-20).
+//   * THE ONE-SHOT REGROW: the CLEAR ran Broker::regrow once; with no room under the footprint cap at that
+//     instant (two idle slots' K/V held 3.9 GB) nothing tried again - the monitor posts a CLEAR only after a
+//     give.  The CLEAR now ARMS the regrow with its room (PressureRequest::room, the hysteresis's allowance)
+//     and tick() retries it every cfg.retry_ms at the quiet point until the arena is back or a new give disarms
+//     it - while macOS's level is normal; past the allowance only while the available share is at gate 1's bar.
+//   * THE IDLE K/V: the room under the cap that the arena needs back is held by conversations nobody is
+//     using.  MEM-7's table gives idle conversations (ranks 3/6) BEFORE the expert store (rank 7): when the
+//     arena is short of its room, an idle conversation's K/V (no turn for cfg.kv_idle_s, saved first - it
+//     resumes from the conversation cache or the session folder) gives back, one per retry, and the arena
+//     regrows into it (unified_regrow_step, pure).  Elastic K/V (Ken 12-18): the context is never shrunk -
+//     the conversation's cells come back when it resumes.
+//
+// Header-only and pure like the rest of runtime/mem (ARCH 0's library rule): the ops are injected -
+// the engine (generate.cpp's foreign_unified_tick) wires them to the Metal arena's give_way /
+// grow_back through the Broker, the CPU test (runtime/mem/tests/unified_drain_test.cpp) wires them
+// to a fake arena on gpu::fake's unified pool - and the drain runs on the serve thread at the
+// quiet point, never on the pressure thread (ARCH 2.1: the pressure thread posts, it never acts).
+#pragma once
+
+#include "saguaro/mem/evictable.hpp"
+#include "saguaro/mem/pressure.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace saguaro::mem {
+
+// ---- the arena as the table's rank-7 Evictable (DESIGN-metal-unify 6's MU-2 row) ------------------------
+
+// The rank of the compiled table's expert step, READ from config::kGiveWayOrder and never retyped
+// (D-002; evict_experts.cpp's give_rank_of is the engine's copy of this read). 0 when the id is not
+// in the table - a rank the Broker never walks (ranks 1..7), so the evictable would never give.
+inline GiveRank unified_arena_rank() {
+    for (size_t i = 0; i < kGiveWaySteps; ++i) {
+        if (std::strcmp(config::kGiveWayOrder[i].id, "expert_vram_cache") == 0)
+            return static_cast<GiveRank>(config::kGiveWayOrder[i].rank);
+    }
+    return 0;
+}
+
+// The streamed expert arena on a unified machine (Metal) as an Evictable: owner experts, rank 7
+// (expert_vram_cache - the arena IS the expert store there), releasable on Where::unified only.
+// The ops are the engine's seams (window_arena_give / window_arena_grow / window_unified_used) or,
+// in the CPU test, a fake arena over gpu::fake's one pool:
+//   give(want): retire slots until `want` bytes were given (give_way, by_size - stream.h:75-77's
+//               rule: an idle arena macOS compressed is mostly not resident); returns what was freed;
+//   grow(room): revive the retired slots while `room` allows (grow_back's fits lambda - the engine
+//               bounds it by the footprint cap, pressure_regrow_fits);
+//   mapped():   the arena's bytes in use now (the critical give's basis, as the sampler's pool_used).
+class UnifiedArenaEvictable : public Evictable {
+public:
+    struct Ops {
+        std::function<size_t(size_t)> give;
+        std::function<void(size_t)> grow;
+        std::function<size_t()> mapped;
+    };
+
+    explicit UnifiedArenaEvictable(Ops ops) : ops_(std::move(ops)) {}
+
+    Owner owner() const override { return Owner::experts; }
+    GiveRank rank() const override { return unified_arena_rank(); }
+    double cost_per_byte() const override { return 1.0; }   // breaks ties inside a rank only (MEM-7)
+
+    size_t releasable(Where where, int) const override {
+        if (where != Where::unified || !ops_.mapped) return 0;
+        return ops_.mapped();
+    }
+
+    size_t release(Where where, int, size_t want, QuietPoint) override {
+        if (where != Where::unified || want == 0 || !ops_.give) return 0;
+        const size_t got = ops_.give(want);
+        return got < want ? got : want;
+    }
+
+    void offer(Where where, int, size_t room) override {
+        if (where != Where::unified || room == 0 || !ops_.grow) return;
+        ops_.grow(room);
+    }
+
+private:
+    Ops ops_;
+};
+
+// ---- the gated drain (the two gates above) -----------------------------------------------------------------
+
+// The share at or above which a give ask is skipped (gate 1): the M2 Max's warns measured at 8-23%
+// available, the stale 46% one freed nothing - 30% separates "macOS is short" from "the level lags".
+inline constexpr double kUnifiedGiveSkipPct = 30.0;
+// The regrow's retry pace at the quiet point (the drain's tick runs about once a second), and how long a
+// conversation's turn must have ended before its K/V gives back so the arena can regrow (an agent's
+// tool-call gap is seconds; the P3 run's dropped conversations sat for minutes).
+inline constexpr uint64_t kUnifiedRegrowRetryMs = 5000;
+inline constexpr double kUnifiedKvIdleS = 30.0;
+
+// One regrow look (pure): the arena has `arena_given` bytes given back, the footprint cap leaves
+// `cap_room` (the room a regrow may take now: cap - footprint - the n-gram reserve, pressure_regrow_fits'
+// bound), the CLEAR's allowance has `allow` left, macOS's level is `level` (0 normal) and an idle
+// conversation's K/V can give back (`idle_kv`).
+//   nothing  while macOS is not normal (a warn / critical is the give side's), with nothing given, or the
+//            allowance spent;
+//   kv       the arena wants more than the cap leaves and an idle conversation holds K/V: it gives first
+//            (MEM-7: idle conversations rank before the expert store), the regrow then takes the room;
+//   grow     the regrow's limit: what the arena wants back, within the allowance and the cap's room.
+struct UnifiedRegrowStep {
+    bool kv_yield = false;
+    uint64_t grow_limit = 0;
+};
+inline UnifiedRegrowStep unified_regrow_step(uint64_t arena_given, uint64_t cap_room, uint64_t allow, int level,
+                                             bool idle_kv) {
+    UnifiedRegrowStep s;
+    if (level > 0 || arena_given == 0 || allow == 0) return s;
+    const uint64_t need = arena_given < allow ? arena_given : allow;
+    if (cap_room < need && idle_kv) s.kv_yield = true;
+    s.grow_limit = need < cap_room ? need : cap_room;
+    return s;
+}
+
+class UnifiedGiveDrain {
+public:
+    struct Config {
+        double skip_pct = kUnifiedGiveSkipPct;      // gate 1's bar (the % of the RAM available)
+        uint64_t retry_ms = kUnifiedRegrowRetryMs;  // the armed regrow's retry pace
+    };
+
+    // give(want): the ask through the Broker (external_pressure on Where::unified), bytes given;
+    // regrow(limit): the CLEAR's regrow through the Broker (regrow: K/V first, then experts - D-008), the
+    // arena's offer bounded by `limit`; pct(): the share of the RAM available now (%, -1 unknown) - gate 1's
+    // figure, read at the quiet point (the ask's beat sampled it up to a second earlier; the level lags, so
+    // the fresh figure is the honest one); log(): the house logger's sink (the test captures the lines).
+    // The armed regrow's figures (null: the regrow is the CLEAR's one attempt, the pre-P3-exit shape):
+    // arena_given(): the arena's bytes given back now; cap_room(): the room under the footprint cap now;
+    // level(): macOS's level now (0 normal, 1 warn, 2 critical); idle_kv(): an idle conversation holds K/V
+    // that may give back; kv_yield(): it gives back (saved first), the bytes the footprint lost.
+    struct Ops {
+        std::function<size_t(size_t)> give;
+        std::function<void(size_t)> regrow;
+        std::function<double()> pct;
+        std::function<void(std::string_view)> log;
+        std::function<uint64_t()> arena_given;
+        std::function<uint64_t()> cap_room;
+        std::function<int()> level;
+        std::function<bool()> idle_kv;
+        std::function<uint64_t()> kv_yield;
+    };
+
+    UnifiedGiveDrain(Ops ops) : ops_(std::move(ops)) {}
+    UnifiedGiveDrain(Ops ops, Config cfg) : ops_(std::move(ops)), cfg_(cfg) {}
+
+    // The queue the serve loop drained, as ONE decision (the backlog fix above): the asks before the last
+    // CLEAR are stale; gives after it run as one give (the largest ask per need, summed over distinct needs); a batch whose last word is a
+    // CLEAR regrows (and arms). Returns the bytes the arena gave.
+    size_t run_batch(const std::vector<PressureRequest>& reqs) {
+        size_t from = 0;
+        for (size_t i = 0; i < reqs.size(); ++i)
+            if (mine(reqs[i]) && reqs[i].want == 0) from = i;
+        PressureRequest give{};
+        size_t gives = 0;
+        const PressureRequest* clear = nullptr;
+        std::vector<std::pair<uint64_t, size_t>> needs;   // (the pool figure seen, the largest ask against it)
+        for (size_t i = from; i < reqs.size(); ++i) {
+            if (!mine(reqs[i])) continue;
+            if (reqs[i].want == 0) { clear = &reqs[i]; continue; }
+            if (gives++ == 0) give = reqs[i];
+            give.insist = give.insist || reqs[i].insist;
+            bool same = false;
+            for (auto& [seen, want] : needs)
+                if (reqs[i].seen != 0 && seen == reqs[i].seen) {
+                    want = want > reqs[i].want ? want : reqs[i].want;
+                    same = true;
+                }
+            if (!same) needs.emplace_back(reqs[i].seen, reqs[i].want);
+        }
+        if (gives > 1) {
+            give.want = 0;
+            for (const auto& n : needs) give.want += n.second;
+            coalesced_ += gives - 1;
+            log("mem.unified_coalesce{asks=" + std::to_string(gives) + ",needs=" + std::to_string(needs.size()) +
+                ",want=" + std::to_string(give.want) +
+                ",note=the asks queued while no quiet point came run as one give: the largest ask of each need (asks "
+                "posted against the same pool figure repeat one need), summed over distinct needs}");
+        }
+        if (gives > 0) {
+            if (clear != nullptr) ++stale_clears_;   // (a clear followed by gives: the gives are the news)
+            return run(give);
+        }
+        if (clear != nullptr) return run(*clear);
+        return 0;
+    }
+
+    // One posted ask. Returns the bytes the arena gave (0: a CLEAR, or a gate skipped it).
+    size_t run(const PressureRequest& r) {
+        if (!mine(r)) return 0;   // not the unified pool's ask
+        if (r.want == 0) {
+            ++clears_;
+            const uint64_t given = given_;
+            suppressed_ = false;   // gate 2 resets with the pressure: the arena may answer again
+            log("mem.unified_clear{given=" + std::to_string(given) + ",asks=" + std::to_string(asks_) +
+                ",skipped_high=" + std::to_string(skipped_high_) + ",skipped_dry=" + std::to_string(skipped_dry_) +
+                ",room=" + std::to_string(r.room) +
+                ",note=the pressure cleared: the regrow is K/V first, then experts, retried until the arena is back}");
+            armed_ = true;
+            allow_ = r.room > 0 ? r.room : UINT64_MAX;   // (a CLEAR without a room: the cap alone bounds it)
+            retry_at_ms_ = -1.0;
+            if (!armed_ops()) {   // the bare shape: one regrow attempt, bounded by the Broker's room only
+                if (ops_.regrow) ops_.regrow(allow_);
+                armed_ = false;
+                return 0;
+            }
+            (void) attempt(0.0);
+            return 0;
+        }
+        ++asks_;
+        if (armed_) {   // a new give disarms the regrow: the pressure is back
+            armed_ = false;
+            log("mem.unified_regrow_off{given_left=" + std::to_string(ops_.arena_given ? ops_.arena_given() : 0) +
+                ",note=macOS asked again before the arena was back; the next CLEAR arms the regrow}");
+        }
+        if (suppressed_) {   // gate 2: the last give freed nothing - the arena is at its least
+            ++skipped_dry_;
+            return 0;
+        }
+        const double p = ops_.pct ? ops_.pct() : -1.0;
+        if (p >= cfg_.skip_pct && !r.insist) {   // gate 1: the level lags; available is high - the arena keeps its fill
+            ++skipped_high_;
+            if (!high_said_) {
+                high_said_ = true;
+                log("mem.unified_skip{available_pct=" + fmt(p) + ",bar=" + fmt(cfg_.skip_pct) +
+                    ",note=macOS's level lags its own count; the arena is not worn down while the share stands high}");
+            }
+            return 0;
+        }
+        high_said_ = false;
+        const size_t freed = ops_.give ? ops_.give(r.want) : 0;
+        if (freed == 0) {   // gate 2: nothing came back - the arena has nothing left to give
+            suppressed_ = true;
+            log("mem.unified_dry{want=" + std::to_string(r.want) +
+                ",note=the last give-back freed nothing; the arena is not asked again until the pressure clears}");
+            return 0;
+        }
+        given_ += freed;
+        log("mem.unified_give{want=" + std::to_string(r.want) + ",freed=" + std::to_string(freed) + "}");
+        return freed;
+    }
+
+    // The armed regrow's retry, at the quiet point (the serve loop's tick, about once a second; `now_ms` is
+    // the caller's monotonic clock). Returns the bytes the arena grew.
+    uint64_t tick(double now_ms) {
+        if (!armed_ || !armed_ops()) return 0;
+        if (retry_at_ms_ >= 0.0 && now_ms < retry_at_ms_) return 0;
+        return attempt(now_ms);
+    }
+
+    // ---- the state the log and the test read -----------------------------------------------------------
+    bool suppressed() const { return suppressed_; }
+    bool armed() const { return armed_; }
+    uint64_t allowance() const { return armed_ ? allow_ : 0; }
+    uint64_t given() const { return given_; }
+    uint64_t asks() const { return asks_; }
+    uint64_t skipped_high() const { return skipped_high_; }
+    uint64_t skipped_dry() const { return skipped_dry_; }
+    uint64_t clears() const { return clears_; }
+    uint64_t stale_clears() const { return stale_clears_; }
+    uint64_t coalesced() const { return coalesced_; }
+    uint64_t regrown() const { return regrown_; }
+    uint64_t kv_yields() const { return kv_yields_; }
+
+private:
+    static bool mine(const PressureRequest& r) { return !r.host && r.where == Where::unified; }
+
+    bool armed_ops() const { return ops_.arena_given && ops_.cap_room && ops_.regrow; }
+
+    // One regrow look: the idle K/V first when the cap leaves the arena too little, then the arena's offer.
+    uint64_t attempt(double now_ms) {
+        retry_at_ms_ = now_ms + static_cast<double>(cfg_.retry_ms);
+        const uint64_t given0 = ops_.arena_given();
+        const int level = ops_.level ? ops_.level() : 0;
+        const bool idle = ops_.idle_kv && ops_.idle_kv();
+        // the CLEAR's room spent, the arena still short: macOS's available share at gate 1's bar or above (the
+        // share at which a give is skipped as needless) lets the regrow go on - the cap and the arena's own
+        // pressure_regrow_fits still bound it.  Below the bar it waits, armed (no new CLEAR comes without a give).
+        const bool roomy = ops_.pct && ops_.pct() >= cfg_.skip_pct;
+        const uint64_t allow = roomy ? UINT64_MAX : allow_;
+        UnifiedRegrowStep st = unified_regrow_step(given0, ops_.cap_room(), allow, level, idle);
+        if (given0 == 0) {
+            armed_ = false;
+            log("mem.unified_regrow_done{regrown=" + std::to_string(regrown_) + ",note=the arena is back at its size}");
+            return 0;
+        }
+        if (level > 0) return 0;   // (the give side's turn; the look comes again at the next retry)
+        if (st.kv_yield && ops_.kv_yield) {
+            const uint64_t freed = ops_.kv_yield();
+            ++kv_yields_;
+            log("mem.unified_kv_yield{freed=" + std::to_string(freed) + ",arena_given=" + std::to_string(given0) +
+                ",note=an idle conversation's K/V gave back (saved first; it resumes from the cache or the session "
+                "folder) so the arena regrows}");
+            st = unified_regrow_step(given0, ops_.cap_room(), allow, level, false);
+        }
+        if (st.grow_limit == 0) return 0;
+        ops_.regrow(static_cast<size_t>(st.grow_limit));
+        const uint64_t given1 = ops_.arena_given();
+        const uint64_t grew = given0 > given1 ? given0 - given1 : 0;
+        regrown_ += grew;
+        allow_ = allow_ == UINT64_MAX ? allow_ : (allow_ > grew ? allow_ - grew : 0);
+        if (grew > 0)
+            log("mem.unified_regrow{grew=" + std::to_string(grew) + ",given_left=" + std::to_string(given1) +
+                ",allow_left=" + (allow_ == UINT64_MAX ? std::string("cap") : std::to_string(allow_)) + "}");
+        if (given1 == 0) {
+            armed_ = false;
+            spent_said_ = false;
+            log("mem.unified_regrow_done{regrown=" + std::to_string(regrown_) + ",given_left=0,note=the arena is back at "
+                "its size}");
+        } else if (allow_ == 0 && !roomy && !spent_said_) {
+            spent_said_ = true;
+            log("mem.unified_regrow_wait{regrown=" + std::to_string(regrown_) + ",given_left=" + std::to_string(given1) +
+                ",note=the CLEAR's room is spent: the regrow waits, armed, for macOS's available share to reach " +
+                fmt(cfg_.skip_pct) + "%}");
+        }
+        return grew;
+    }
+
+    static std::string fmt(double v) {
+        char b[32];
+        std::snprintf(b, sizeof b, "%.0f", v);
+        return b;
+    }
+
+    void log(std::string_view line) const {
+        if (ops_.log) {
+            ops_.log(line);
+        } else {
+            const std::string s(line);
+            std::fprintf(stderr, "%s\n", s.c_str());
+        }
+    }
+
+    Ops ops_;
+    Config cfg_;
+    bool suppressed_ = false;   // gate 2's state: the last give freed nothing
+    bool high_said_ = false;    // gate 1's skip said once per stand (the log's one-line-per-event shape)
+    bool armed_ = false;        // the CLEAR armed the regrow; a give disarms it
+    uint64_t allow_ = 0;        // the CLEAR's room left (UINT64_MAX: the cap alone)
+    bool spent_said_ = false;   // the wait line said once per armed regrow
+    double retry_at_ms_ = -1.0;
+    uint64_t given_ = 0;
+    uint64_t asks_ = 0;
+    uint64_t skipped_high_ = 0;
+    uint64_t skipped_dry_ = 0;
+    uint64_t clears_ = 0;
+    uint64_t coalesced_ = 0;
+    uint64_t stale_clears_ = 0;   // CLEARs whose gives followed in the same batch: no log line (the gives are the news), counted here
+    uint64_t regrown_ = 0;
+    uint64_t kv_yields_ = 0;
+};
+
+}  // namespace saguaro::mem

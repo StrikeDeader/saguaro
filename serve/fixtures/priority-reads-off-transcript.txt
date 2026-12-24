@@ -1,0 +1,3 @@
+BGEN 0 4000 reused=0
+BGEN 0 3000 reused=0
+BGEN 0 500 reused=0

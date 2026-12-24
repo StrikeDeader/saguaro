@@ -1,0 +1,29 @@
+# tests/fixtures/mem_planner/paul.txt - Paul's production fixture, the pure planner's table-test input
+# (PLAN-p2-planner-report: "Paul (P40 24 GB GPU 1, 31 GB RAM, 2 x 512K)" and the known comparison "Paul:
+# 17.02 vs 14.82 GiB").  The model is Qwen4-35B-A3B UD-Q4_K_XL on saguaro-qfn (as mangonel's).
+#
+# Machine (tools/qwen4_fit.py's HARDWARE table, the "Tesla P40" row): one Tesla P40, 24.0 GiB, sm_61, CUDA
+#   12.x (docs/RELEASE-CHECKS.md: "Paul's box | Tesla P40 (sm_61, CUDA 12 ...)").  RAM: the plan's 31 GB -
+#   the box's live figure (CHANGELOG's Paul row: "31 GB RAM + a Tesla P40"; the old fixture's 32 GiB was the
+#   fit table's).  One node (the tree carries no NUMA figure for Paul's box).  NVIDIA: no TTM limit.  The
+#   plan's "GPU 1" is the box's own numbering; the planner's device id is a label and stays 0, as before.
+# Config: 2 conversations x 524288 context, parallel 2 (the plan's "2 x 512K").
+# Demand: as mangonel's, K/V 11616 B/token = 11 x 1056, the reservation (G + 1) slots x context
+#   (kv_slot_slack 1), kv_cell_slack 0.  This fixture is the plan's witness: the planner's figure
+#   17.02 GiB = 3 x 524288 x 11616, against the engine's load line 14.82 GiB - the engine backs less than it
+#   reserves at load (engines/qfn/include/saguaro_qfn/core/kv_ctx_guarantee.hpp: reserved vs backed); the report
+#   records the pair.  Overheads: activations 1.4 GiB (qfn_fit.py's ACTIVATIONS_GIB) + the documented
+#   --vram-reserve-mib default 700 (qfn_fit.py's RESERVE_GIB) - the plan names no reserve for Paul's box
+#   (the assumption the report records), per card.
+device 25769803776 0
+ram 33285996544
+node 33285996544
+max_context 524288
+parallel 2
+conversations 2
+weights_must 1407835755
+experts 23311270389
+kv_bytes_per_token 11616
+kv_resident_cells 32768
+kv_slot_slack 1
+overhead_device 2237241754

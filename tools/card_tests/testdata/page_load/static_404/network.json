@@ -1,0 +1,2 @@
+[{"url": "http://127.0.0.1:8095/web/app.js", "status": 404},
+ {"url": "http://127.0.0.1:8095/web/app.css", "error": "net::ERR_ABORTED"}]

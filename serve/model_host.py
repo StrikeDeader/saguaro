@@ -1,0 +1,488 @@
+"""serve/model_host.py - the server's driver for `saguaro-model`, the generic model host (PLAN-migration P4 item 3 /
+MU-6; ref/ARCH-saguaro.md section 1's wire 3): a family with a Model (include/saguaro/model/model.hpp) served by
+the host, over serve/engine_client.py's frame mode.
+
+The engine protocol the Service drives (generate(ids, max_new, sampling, cancel) yielding token ids and None
+heartbeats; `multi`, `max_context`, `last`, `info`) on top of the host's batch protocol - QFN's (wire/schema.toml):
+every request is a bgen the HOST places (D-003), answered by bplace with its slot handle; the slot's frames
+(batch_token, bq/bwait, brp, bra, bre, bdone) come back on that slot's queue.  A request that leaves early sends
+bstop and drains to its bdone before the slot's queue is used again (QE's "STOP + drain to this slice's DONE").
+
+A config selects it with "engine": "model-host" (or an exe named saguaro-model*); "family", "pack", "devices",
+"numa", "p2p", "layout", "parallel", "max_context", "draft", "chunk", "session_dir", "resident", "keep", "save_delay",
+"kv_window", "mtp_pack" become the host's flags.
+"tokenizer": "bytes" serves a pack without a tokenizer (the test packs): ByteIdTokenizer below.
+"tokenizer": "gguf" builds it from the pack itself (tokenizer.ggml.* + tokenizer.chat_template): gguf_tokenizer_dir
+writes tools/strata_tokenizer.py's tokenizer/ folder once into the server's var folder, keyed by the pack's content
+sample, and the server reads that as any pack's tokenizer folder.  "tokenizer": "<dir>" names a folder as before.
+"kv_window" (the VRAM window of the K/V, in cells; --kv-window) keeps the newest cells on the cards and the rest in
+the host tier, so a 1M context costs VRAM only for what a conversation uses (QFN's --kv-resident).
+"""
+from __future__ import annotations
+
+import os
+import queue
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+from serve import logit_bias as bias_api
+from serve.engine_client import EngineClient, _read_frame
+
+__all__ = ["ModelHostEngine", "ByteIdTokenizer", "host_args", "is_model_host", "gguf_tokenizer_dir"]
+
+MAX_SLOTS = 256
+
+
+def is_model_host(cfg: dict) -> bool:
+    exe = str(cfg.get("exe") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return cfg.get("engine") == "model-host" or exe.startswith("saguaro-model")
+
+
+def host_args(cfg: dict) -> list[str]:
+    """The host's command line from a config."""
+    args = [str(cfg["exe"]), "--serve", "--pack", str(cfg["pack"])]
+    if cfg.get("family"):
+        args += ["--family", str(cfg["family"])]
+    if cfg.get("mtp_pack"):            # the release's separate MTP GGUF (absent: mtp-<pack name> beside the pack)
+        args += ["--mtp", str(cfg["mtp_pack"])]
+    devs = cfg.get("devices")
+    if devs is not None:
+        args += ["--devices", ",".join(str(d) for d in (devs if isinstance(devs, list) else [devs]))]
+    numa = cfg.get("numa")             # the cards' NUMA nodes, one per device (absent: the host's probe)
+    if numa is not None:
+        args += ["--numa", ",".join(str(n) for n in (numa if isinstance(numa, list) else [numa]))]
+    p2p = cfg.get("p2p")               # the P2P pairs [[0, 1], [2, 3]] ([] = none; absent: the host's probe)
+    if p2p is not None:
+        args += ["--p2p", ",".join(f"{int(a)}-{int(b)}" for a, b in p2p) or "none"]
+    if cfg.get("layout"):              # the family's layout row, or "exec" (absent: the family's default)
+        args += ["--layout", str(cfg["layout"])]
+    for key, flag in (("parallel", "--parallel"), ("max_context", "--max-context"), ("draft", "--draft"),
+                      ("chunk", "--chunk"), ("cells", "--cells"), ("session_dir", "--session-dir"),
+                      ("resident", "--resident"), ("keep", "--keep"), ("save_delay", "--save-delay"),
+                      ("kv_window", "--kv-window")):
+        if cfg.get(key) is not None:
+            args += [flag, str(cfg[key])]
+    return args
+
+
+def _pack_sample(path: Path) -> str:
+    """A pack file's content key: its size and a hash of its whole GGUF metadata block (the header and every key up to
+    the tensor table's end - the tokenizer's tokens, merges and template are all in it, past any first MiB: F10),
+    and of its last MiB."""
+    import hashlib
+    from gguf_reader import GGUFFile
+    size = path.stat().st_size
+    end = GGUFFile(path).header_end
+    h = hashlib.sha256(str(size).encode())
+    with open(path, "rb") as f:
+        left = end
+        while left > 0:
+            b = f.read(min(left, 16 << 20))
+            if not b:
+                break
+            h.update(b)
+            left -= len(b)
+        if size > end + (1 << 20):
+            f.seek(size - (1 << 20))
+            h.update(f.read(1 << 20))
+    return h.hexdigest()[:16]
+
+
+def gguf_tokenizer_dir(pack, var_dir) -> Path:
+    """The pack's tokenizer folder built from the GGUF itself ("tokenizer": "gguf"): tools/strata_tokenizer.py's
+    extract() (vocab.json, merges.txt, token_type.json, tokenizer.json with the pre-tokenizer, the GGUF's
+    chat_template.jinja) written once under <var_dir>/tokenizers/<pack stem>-<content key>/tokenizer, then reused.
+    Two starts at once each extract into their own temporary folder and rename it into place; the folder in place is
+    only ever a finished one (a rename), so the second's rename fails onto it and that start uses it (F9)."""
+    pack = Path(pack)
+    out = Path(var_dir) / "tokenizers" / f"{pack.stem}-{_pack_sample(pack)}"
+    tdir = out / "tokenizer"
+    if (tdir / "vocab.json").is_file() and (tdir / "tokenizer.json").is_file():
+        return tdir
+    import shutil
+    import strata_tokenizer as ST
+    tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
+    shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        ST.extract(str(pack), str(tmp))
+        out.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.rename(tmp, out)   # (fails onto a folder another start put there first)
+        except OSError:
+            if not (tdir / "vocab.json").is_file():
+                raise
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return tdir
+
+
+class ByteIdTokenizer:
+    """One id per UTF-8 byte INSIDE a small vocabulary: the specials take the ids 248.. (bytes that never occur in
+    UTF-8), so a 256-entry test vocabulary serves a chat.  The pack's own tokenizer replaces it for a real model."""
+    SPECIALS = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
+    BASE = 248
+    special_tokens = {s: 248 + k for k, s in enumerate(SPECIALS)}
+    special_ids = {"eos": BASE + 1}
+
+    def encode(self, text, parse_special=False, plain=()):
+        if not parse_special:
+            return list(text.encode("utf-8"))
+        out, i = [], 0
+        while i < len(text):
+            for k, s in enumerate(self.SPECIALS):
+                if text.startswith(s, i) and not any(a <= i < b for a, b in plain):
+                    out.append(self.BASE + k)
+                    i += len(s)
+                    break
+            else:
+                j = i
+                while j < len(text) and text[j] != "<":
+                    j += 1
+                j = max(j, i + 1)
+                out.extend(text[i:j].encode("utf-8"))
+                i = j
+        return out
+
+    def decode(self, ids, errors="replace"):
+        raw = bytearray()
+        for t in ids:
+            t = int(t)
+            raw += self.SPECIALS[t - self.BASE].encode() if self.BASE <= t < self.BASE + len(self.SPECIALS) \
+                else bytes([t & 0xFF])
+        return raw.decode("utf-8", errors=errors)
+
+
+def _sampling_kv(sampling: dict, stop_ids) -> dict:
+    """The request's sampling as the bgen's kv (QE's sampling_keys names); no temperature = greedy."""
+    kv = {}
+    t = sampling.get("temperature")
+    if isinstance(t, (int, float)) and float(t) > 0.0:
+        kv["temperature"] = float(t)
+        for k in ("top_p", "min_p"):
+            v = sampling.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                kv[k] = float(v)
+        tk = sampling.get("top_k")
+        if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
+            kv["top_k"] = tk if 1 <= tk <= 64 else 64
+    pens = {"repetition_penalty": "penalty_repeat", "frequency_penalty": "penalty_freq",
+            "presence_penalty": "penalty_present"}
+    on = False
+    for k, w in pens.items():
+        v = sampling.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) != (1.0 if k == "repetition_penalty" else 0.0):
+            kv[w] = float(v)
+            on = True
+    if on:
+        n = sampling.get("penalty_last_n")
+        kv["penalty_last_n"] = n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 64
+    seed = sampling.get("seed")
+    if isinstance(seed, int) and not isinstance(seed, bool) and seed > 0:
+        kv["seed"] = seed
+    if stop_ids:
+        kv["stop"] = ",".join(str(int(s)) for s in stop_ids)
+    return kv
+
+
+def _identity_fields(sampling: dict) -> dict:
+    """The request's conversation key, its generation tail and its rank as the bgen's own fields (QE's
+    sampling_keys: _conv_id -> conv=, _gen_tail -> gt=, _rank -> rank=; absent = anonymous, rank 5)."""
+    out = {}
+    cid = sampling.get("_conv_id")
+    if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0:
+        out["conv"] = cid
+    gt = sampling.get("_gen_tail")
+    if isinstance(gt, int) and not isinstance(gt, bool) and gt > 0:
+        out["gt"] = gt
+    rk = sampling.get("_rank")
+    if isinstance(rk, int) and not isinstance(rk, bool) and 0 <= rk <= 9:
+        out["rank"] = rk
+    return out
+
+
+class ModelHostEngine:
+    """One `saguaro-model` process, driven over wire 3."""
+
+    QUIET_S = 0.5          # a heartbeat (None) when the slot has been quiet this long
+    PLACE_S = 120.0        # the bplace answer's wait
+    DRAIN_S = 60.0         # an early leave's drain to its bdone
+    QUIT_S = 15.0          # the stop's grace for quit, then for SIGTERM (QFN's close: SAGUARO_SHUTDOWN_S, 15 s)
+
+    def __init__(self, cfg: dict, stop_ids=(), log_path=None, env=None, died=RuntimeError, overflow=ValueError,
+                 turn_token=None):
+        """`died` / `overflow`: the server's EngineDied / ContextOverflow (serve/server.py passes its own; the request
+        path catches them by name, as QFN's driver's deaths are re-cast there - _as_death).  `turn_token`: the
+        tokenizer's turn-start id (<|im_start|>): the host keeps a read's reply-start checkpoint before the prompt's
+        last one (QFN's held_prefix)."""
+        self.args = host_args(cfg)
+        if isinstance(turn_token, int) and turn_token >= 0:
+            self.args += ["--turn-token", str(turn_token)]
+        self.stop_ids = [int(s) for s in stop_ids]
+        self.log_path, self.env = log_path, env
+        self.Died, self.Overflow = died, overflow
+        self.proc = None
+        self._start()
+
+    def _start(self):
+        log = open(self.log_path, "ab") if self.log_path else subprocess.DEVNULL
+        try:
+            self.proc = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
+                                         env=self.env, bufsize=0)
+        finally:
+            if log is not subprocess.DEVNULL:
+                log.close()                            # (the child holds its own copy)
+        self.client = EngineClient(self.proc, mode="frame")
+        try:
+            self.hello = self.client.handshake({})
+        except Exception:
+            self._kill()
+            raise
+        self.info: dict = {}
+        self.max_context = 0
+        from serve import wire
+        while True:                                    # the load: info, then ready (or fatal)
+            try:
+                name, fields = wire.decode_frame(_read_frame(self.proc.stdout))
+            except EOFError:
+                code = self.proc.wait(timeout=30)
+                self._kill()
+                raise RuntimeError(f"the model host ended during its load (exit {code}); see its log") from None
+            if name == "info":
+                self.info.update(fields.get("entries") or {})
+            elif name == "ready":
+                self.max_context = int(fields.get("max_context") or 0)
+                break
+            elif name == "fatal":
+                self._kill()
+                raise RuntimeError(f"the model host refused to load: {fields.get('msg')}")
+        self.multi = int(self.info.get("multi") or 1)
+        self.family = self.info.get("family")
+        self.control: queue.Queue = queue.Queue()
+        self._placed: queue.Queue = queue.Queue()
+        self._intake = threading.Lock()
+        self._tls = threading.local()
+        self.client.ended = False                      # (the client starts ended: the stream is open from here)
+        self.client.open(lines=self.control, slot_queues=[queue.Queue() for _ in range(MAX_SLOTS)],
+                         on_message=self._on_message)
+        self.slots = self.client.slot_queues           # (the reader's own list: a placement replaces its entry)
+        self._errs = threading.Thread(target=self._control_loop, args=(self.control,), daemon=True)
+        self._errs.start()
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None and not self.client.ended
+
+    def exit_code(self):
+        return self.proc.poll() if self.proc is not None else None
+
+    def restart(self):
+        """The Service's restart of a dead host (ensure_engine): the same command line, a fresh stream."""
+        self.close()
+        self._start()
+
+    def _gone(self, what=None):
+        return self.Died(f"the model host {what or 'is gone'} ({self.client.last_err or 'its pipe closed'})")
+
+    # ---- the stream
+
+    def _on_message(self, name, fields):
+        """The reader thread, in frame order.  Each placement reads its own queue (QE's pump, qfn_engine.py:1552-1557):
+        the host may place a bgen on a handle the moment the previous request's bdone is out, before that consumer
+        read its tail - the frames before this bplace stay in the old queue, the rest are the new request's."""
+        if name == "bplace":
+            slot = fields.get("slot")
+            q = None
+            if isinstance(slot, int) and 0 <= slot < MAX_SLOTS:
+                q = self.slots[slot] = queue.Queue()
+            self._placed.put((fields, q))
+            return True
+        slot = fields.get("slot")
+        if isinstance(slot, int) and 0 <= slot < MAX_SLOTS:
+            self.slots[slot].put((name, fields))
+            return True
+        if name == "badm":
+            self._placed.put((fields, None))
+            return True
+        return False
+
+    def _control_loop(self, control):
+        while True:
+            item = control.get()
+            if item is None:
+                return
+            name, fields = item
+            if name == "err":
+                print(f"[saguaro] model host: {fields.get('msg')}", flush=True)
+
+    # ---- the engine protocol
+
+    @property
+    def last(self) -> dict:
+        return getattr(self._tls, "last", {})
+
+    @last.setter
+    def last(self, v: dict):
+        self._tls.last = v
+
+    @property
+    def reused(self):
+        return getattr(self._tls, "reused", None)
+
+    @reused.setter
+    def reused(self, v):
+        self._tls.reused = v
+
+    def _refusal(self, msg: str):
+        """A bre's text as the server's kind (QE: an engine ERR is the request's ValueError): the context (ERR-1,
+        ContextOverflow with OpenAI's wording), a failed model step (the engine's fault: EngineDied, the next request
+        restarts it), else the request's ValueError."""
+        if "does not fit the context" in msg or "positions, the context is" in msg:
+            return self.Overflow(f"maximum context length is {self.max_context} tokens; {msg}")
+        if msg.startswith(("prefill:", "decode:", "the device failed:")):
+            return self.Died(f"the model host failed a step: {msg}")
+        return ValueError(f"the model host refused the request: {msg}")
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        if embeddings is not None:
+            raise ValueError("the model host serves no pictures yet")
+        self.reused = None
+        fields = {"max_new": int(max_new), "tokens": [int(t) for t in ids],
+                  "sampling": _sampling_kv(sampling or {}, self.stop_ids)}
+        fields.update(_identity_fields(sampling or {}))
+        if sampling and bias_api.engine_key(sampling.get("logit_bias")):
+            # (the host's sampler takes no bias yet: a ban the client asked for is refused, never dropped - ERR-2)
+            raise ValueError("logit_bias is not supported by the model host yet")
+        if not self.alive():
+            raise self._gone()
+        with self._intake:
+            self.client.send_message("bgen", fields)
+            try:
+                placed, q = self._placed.get(timeout=self.PLACE_S)
+            except queue.Empty:
+                # (F14: a late bplace would answer the NEXT request and every placement after it: the stream is out
+                #  of step for good - the host is stopped, its exit save kept, and the next request starts a fresh one)
+                self._stop_host()
+                raise self._gone("did not place the request in time") from None
+        if placed.get("ok") is False:
+            raise ValueError(f"the model host refused the request ({placed.get('reason')})")
+        if q is None:
+            raise self._gone("placed the request on a handle out of range")
+        slot = int(placed["slot"])
+        done, err, stopped, produced = False, None, False, 0
+        t0 = time.time()
+        stats = {"prompt": len(ids), "mode": placed.get("mode")}
+        try:
+            while True:
+                if cancel.is_set() and not stopped:
+                    self._stop(slot, q)
+                    stopped = True
+                try:
+                    item = q.get(timeout=self.QUIET_S)
+                except queue.Empty:
+                    if not self.alive():
+                        raise self._gone() from None
+                    if not stopped:
+                        yield None                     # a heartbeat
+                    continue
+                if item is None:
+                    raise self._gone()
+                name, f = item
+                if name == "batch_token":
+                    for t in f.get("tokens") or ():
+                        produced += 1
+                        if not stopped:
+                            yield int(t)
+                elif name == "bra":
+                    self.reused = int(f.get("reused") or 0)
+                    stats.update(reused=self.reused, prompt_ms=float(f.get("read_ms") or 0.0),
+                                 wait_ms=float(f.get("wait_ms") or 0.0))
+                elif name == "bre":
+                    err = f.get("msg")
+                elif name == "bdone":
+                    done = True
+                    if f.get("finish") == "cancel" and not stopped:
+                        # (nobody here asked: the host's own stop ended the request - a death, never a short reply)
+                        raise self._gone("stopped")
+                    self.last = dict(stats, generated=int(f.get("produced") or produced), finish=f.get("finish"),
+                                     decode_ms=float(f.get("ms") or 0.0),
+                                     drafts_accepted=f.get("drafts_accepted"), drafts_offered=f.get("drafts_offered"),
+                                     total_ms=(time.time() - t0) * 1000)
+                    if f.get("finish") == "error":
+                        raise self._refusal(err or "no reason given")
+                    return
+        finally:
+            if not done:
+                if not stopped:
+                    try:
+                        self._stop(slot, q)
+                    except Exception:
+                        pass
+                end = time.monotonic() + self.DRAIN_S
+                while time.monotonic() < end:
+                    try:
+                        item = q.get(timeout=0.5)
+                    except queue.Empty:
+                        if not self.alive():
+                            break
+                        continue
+                    if item is None or item[0] == "bdone":
+                        break
+
+    def _stop(self, slot: int, q):
+        """bstop, only while the handle is still this request's (QE's _release_slot_when_done, qfn_engine.py:2339):
+        placed again, this request has ended already (its bdone is in q), and a bstop would stop the request placed
+        there now.  The host hands handles out in turn (engine_server.cpp's take_slot), so a freed handle is not
+        placed again before every other one was - the window between this check and the host reading the bstop."""
+        if self.slots[slot] is q:
+            self.client.cancel_slot(slot)
+
+    def close(self):
+        self._stop_host()
+
+    def _stop_host(self):
+        """End the host: quit (its rows end, its exit save runs), then SIGTERM (the same clean stop, for a host whose
+        reader no longer reads), then SIGKILL - QFN's close (qfn_engine.py:3554: STOP + QUIT, SAGUARO_SHUTDOWN_S of
+        grace, then SIGKILL) with the SIGTERM step QFN skips: its engine ignores SIGTERM, the host takes it."""
+        if self.proc is None or self.proc.poll() is not None:
+            self._kill()
+            return
+        try:
+            self.client.send_message("quit")
+        except Exception:
+            pass
+        for step in ("quit", "term"):
+            try:
+                self.proc.wait(timeout=self.QUIT_S)
+                break
+            except subprocess.TimeoutExpired:
+                if step == "quit":
+                    print("[saguaro] model host: quit did not end it; SIGTERM", flush=True)
+                    try:
+                        self.proc.terminate()
+                    except OSError:
+                        pass
+        if self.proc.poll() is None:
+            print("[saguaro] model host: SIGTERM did not end it; killing it", flush=True)
+        self._kill()
+
+    def _kill(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill()
+            try:
+                self.proc.wait(timeout=10)
+            except Exception:
+                pass
+        if self.proc and self.proc.poll() is not None and self.proc.stdin:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+            rd = getattr(getattr(self, "client", None), "reader", None)
+            if rd is not None:
+                rd.join(timeout=2)                     # (its stdout is the reader's until EOF ends it)
+            if rd is None or not rd.is_alive():
+                try:
+                    self.proc.stdout.close()
+                except OSError:
+                    pass

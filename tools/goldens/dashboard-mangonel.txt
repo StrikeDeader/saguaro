@@ -1,0 +1,46 @@
+== throughput ==
+    █▀▀ ▟▀▙  ▟▀▜▖   tok/s
+    ▀▀▙  ▄▛  █▗█▌   
+    ▄ █ ▟▘▄ ▄█▛▐▌   
+    ▝▀▘ ▀▀▀ ▀▝▀▀    
+ 2 chats · peak  71.7 · all chats 106.8
+prefill   200 tok/s · last   200 · peak 1,578
+▃▇▇▇▇▄▄▄▁▁▁▄▆▆▇▇▇▆▇▇▄▄▅▅▃▃▄▆▇▇▇███▇▇▇▇██▃▄▄▃▁▄▃▆
+▃▁▁▁▁▁▁▁▄▃▅▃▁▁▁▁▁▁▁▁▁▁▁█▆▅▅▅▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▂▄▃▃
+Time/token   16.3 ms                                    VRAM hit   95.9%                        
+Drafts kept   54%                                       Requests    743                         
+== now ==
+  Writing  2  Reading  0  Queued  0
+ Thinking  N  #11      21.7     0:11
+ Thinking  N  #10      27.9     0:06
+== conversations ==
+ STATE     PRIORITY #ID    CONVERSATION       TURNS   CTX CACHE GB       OUT TOK/S     TIME
+ Thinking  Normal   #11    Read ./PLAN-u84a-…     6  334k   3.9 GB       136  21.7     0:11
+ Thinking  Normal   #10    Read ./REVIEW-BRI…    42  105k   1.2 GB        46  27.9     0:06
+ Idle      –        #5     Read ./PLAN-u84a-…   338  328k   3.9 GB   448 out     –       2m
+ Idle      –        #4     Read ./PLAN-ds4-e…   153  260k   3.1 GB   469 out     –      30m
+ Idle      –        #9     Read ./REVIEW-BRI…    51  121k   1.4 GB   440 out     –      47m
+  5 more idle
+== context ==
+1.62M / 8.39M tokens   19.3%
+███████████████████████░░░░░░░░░░░░░░░░░░░░░░░░░
+■ In VRAM           300k · 3.5 GB
+■ Streamed in RAM  1.32M · 15.5 GB
+■ Parked in RAM    2.22M · 26.1 GB · 9 chats
+· Free             4.56M
+== experts ==
+████████████████████████████████████████████████
+■ VRAM       16,677 experts · 48.7 GB
+■ Pinned RAM 7,899  experts · 71.7 GB
+■ SSD only   0      experts          
+
+Promoted  0.00/tok   ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁
+From RAM  12.08/tok  ▇▄▄▅▂▃█▄▄▂▃▇▃▃▂▆
+From SSD  0.00/tok   ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁
+== gpus ==
+GPU  Load                                VRAM              Power    Temp                    PCIe
+0 …  ━━━━━━━━━━  40%          15.7 /    16 GB      71 /     70 W   58 °C  Gen3 x16 ·    1.7 MB/s
+1 …  ━━━━━━━━━━  42%          15.7 /    16 GB      50 /     70 W   63 °C  Gen3 x16 ·    1.7 MB/s
+2 …  ━━━━━━━━━━  36%          15.7 /    16 GB      45 /     70 W   55 °C  Gen3 x16 ·    1.2 MB/s
+3 …  ━━━━━━━━━━  61%          15.7 /    16 GB      67 /     70 W   61 °C  Gen3 x16 ·    288 MB/s
+All  ━━━━━━━━━━  45% mean     62.9 /    64 GB     233 /    280 W   63 °C      Gen3 ·    293 MB/s

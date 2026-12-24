@@ -1,0 +1,73 @@
+# NemoChonk - Mistral 5 Nano and Flash
+
+**NemoChonk** is Mistral 5's mixture-of-experts family. It is new in 1.4.0 and runs on Saguaro's model host, the
+program `saguaro-model`. There are two sizes:
+
+- **Nano** - [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview):
+  95.2 B parameters, 6.7 B used for each token.
+- **Flash** - [NemoChonk-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview):
+  422 B parameters, 24 B used for each token. The setup does not offer it yet: nobody has run it on Saguaro's engine.
+
+What to know first:
+
+- **Text only for now.** The model itself can read pictures. Saguaro refuses them for this model.
+- **NVIDIA and AMD.** There is no Mac version.
+- **Not fully tuned yet.** Speed figures for the release are not published yet.
+- **An extra model.** It is no PC's default. Pick NemoChonk in the setup's model list, or run
+  `./saguaro.sh --setup --model nemochonk`.
+
+Back to [the models](../MODELS.md) and the [README](../../README.md).
+
+## The licence
+
+The weights are under Mistral's **Mistral 5 Ecosystem Open-Weight** licence. You may use, copy, change, share and sell
+them, and fine-tune them, if you keep the notice with every copy. One condition: **a business that runs a
+Model-as-a-Service, or an organisation with more than $1B in revenue, needs Mistral's commercial licence before any
+use.** Read `LICENSE.mistral5` in the model's repository before you use it.
+
+## The files
+
+Saguaro makes no quant of its own for this family. It reads the published files as they are, and checks each download
+against its sha256. The setup offers the same Nano files on every PC, with the size of each and whether it fits yours. A
+file that is too big gives a warning and asks you to confirm.
+
+| File | From | Size | |
+| --- | --- | ---: | --- |
+| MXFP4 | [ggml-org](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF) | 53.4 GB | first screen |
+| Q2_K | ggml-org | 44.2 GB | first screen; part of the experts in Q2_K |
+| UD-Q2_K_XL | [unsloth](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) | 38.3 GB | under "more published files", the smallest |
+| UD-Q3_K_XL | unsloth | 49.9 GB | under "more published files" |
+| UD-Q8_K_XL | unsloth | 58.0 GB | under "more published files", the largest |
+
+The drafter (MTP, 3.53 GB, from ggml-org) comes with every file. unsloth's UD-Q4_K_XL holds the same experts as MXFP4,
+so it is not in the menu; you can import it.
+
+## Where the experts live
+
+The most-used experts are kept in VRAM, others in RAM, and the rest is read from the SSD. Experts that are not on a
+card are computed by the CPU. With several cards the layers are shared out over them. Two cards that can copy directly
+to each other work as a pair and share their experts.
+
+## Context
+
+Up to 1,048,576 tokens (1M), the length the model was trained for. The K/V (the memory of the conversation) is INT8.
+For Nano:
+
+| | Per token | 1M | Where it lives |
+| --- | ---: | ---: | --- |
+| K/V | 4,752 B | 4.98 GB | the newest part in VRAM, the rest in RAM |
+| Search keys | 1,188 B | 1.25 GB | VRAM |
+
+## Thinking and sampling
+
+- **Reasoning effort:** low, high or max. The default is high.
+- **Sampling defaults** (the model card's): temperature 1.0, top_p 1.0, min_p 0.005.
+- **Tool calls** work through the OpenAI- and Anthropic-compatible APIs, as for the other models.
+- **Drafting** is off unless the config asks for it (`"draft"`).
+
+## Not supported yet
+
+- Pictures.
+- The Mac.
+- Turbo.
+- `logit_bias`: a request that sets it is refused with a message.

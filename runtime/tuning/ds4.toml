@@ -1,0 +1,87 @@
+# runtime/tuning/ds4.toml - the DS4 family's compiled per-arch default rows (1.4 P6 item 6, started
+# early: PLAN-p6-arch-rows; ARCH 4: "Compiled tuning tables tuning/<backend>.toml -> generated struct
+# Tuning"; SPEC CFG-4's resolution order, CFG-5's classes; D-005).
+#
+# GENERATED C++: include/saguaro/config/arch_rows_generated.hpp, written by tools/gen_tuning_table.py
+# (--check verifies it); the lookup that reads it is src/ds4/ds4_arch_defaults.cpp's ds4_default_env
+# (both the compute-capability and the gcnArchName shapes).  The rows are that file's hand-written
+# tables moved here value for value - PLAN-p6-arch-rows: "Do not change any value" - and
+# tools/tuning/arch_rows_equiv.py proves every (arch, key) pair resolves the same before and after.
+# The row fields are runtime/tuning/qfn.toml's (the lookup's name here is "cuda" / "hip" - the two
+# ds4_default_env shapes); the evidence and the admission rule are ds4_arch_defaults.hpp's, quoted
+# above each row.
+#
+# The tables ship EMPTY (ds4_arch_defaults.hpp): every DS4 switch candidate in the tree is either
+# already the shipped default (the indexer's int8 TC on gfx11, SAGUARO_DS4_ATTN_V7 on 7.x,
+# SAGUARO_DS4_ATTN_WMMA on gfx11 / gfx12), documented answer-changing in the last bits (the int8-TC
+# indexer family - KL 0.0151 accepted, not byte-identical; SAGUARO_DS4_ATTN_V7_T4, v7's tensor-core
+# sums against the packed kernel's FP32 per row), or byte-identical by its load-time check but
+# unmeasured for speed per arch (the launch-fusion family, SAGUARO_DS4_ROUTE_FUSE and neighbours).
+# Which members are measured-exact per arch is the manager's card task (open question 3 of
+# ref/REPORT-ds4-qfn-ideas.md); the rows exist so that load has one switch to measure into and one to
+# turn the result off with - QFN's sm_61 table's own story while p40_sweep.sh fills it.  While a row
+# is empty its off-switch changes nothing either way.
+
+schema = 1
+
+# ---- the CUDA rows (ds4_default_env(major, minor)) ----
+
+# Tesla P40 / P4 (Pascal GP102).  Empty today, and the reason is the audit this table exists for
+# (DESIGN-per-arch-kernels.md's per-arch rules, as ref/REPORT-ds4-qfn-ideas.md's Brief 2 reads it):
+# no tensor-core switch exists on sm_61 - the indexer's int8 TC needs sm_75+ / gfx11+ and the sparse
+# attention's v7 needs 7.x, its mma 8.0+ (a Pascal card takes the FP32 / DP4A kernels, the sm_61 tier
+# note in CMakeLists.txt) - so the only candidates are the launch-fusion family (SAGUARO_DS4_ROUTE_FUSE
+# and neighbours: byte-identical by their load-time check, speed unmeasured per arch, and ROUTE_FUSE
+# refuses a wave64 build).  A member joins when it is measured exact AND faster on a P40 (the manager's
+# combined card load, open question 3 of the study); drop one with NAME=0.
+[[row]]
+lookup = "cuda"
+backend = "cuda"
+targets = ["sm_61"]
+class = "nv.c61"
+off_switch = "SAGUARO_DS4_SM61_DEFAULTS"
+note = "empty today: no tensor-core switch exists on sm_61; the launch-fusion family waits for a P40 measurement"
+values = {}
+
+# Tesla T4 (Turing) - the EP box's card.  Empty today; the candidates and their classes, for the card
+# load to settle: SAGUARO_DS4_INDEX_TC_SM75 (the indexer's int8 TC, docs/DIVERGENCE.md #7:
+# answer-changing in the last bits, KL 0.0151 accepted against the par5 calibrator's 0.0258 - not
+# byte-identical), SAGUARO_DS4_ATTN_V7_T4 (v7's attention in the T4's 64 KB, docs/DIVERGENCE.md #9:
+# v7's tensor-core sums against the packed kernel's FP32 per row - a rounding class), the launch-fusion
+# family (as the sm_61 row: load-check exact, speed unmeasured per arch).  The EP box's tuned set is
+# the manager's card measurement; sm_70 (V100) is no arch we own a box of and stays out of the table.
+[[row]]
+lookup = "cuda"
+backend = "cuda"
+targets = ["sm_75"]
+class = "nv.c75"
+off_switch = "SAGUARO_DS4_SM75_DEFAULTS"
+note = "empty today: the T4's candidates (int8-TC indexer, v7 attention, launch fusion) wait for the card load"
+values = {}
+
+# ---- the HIP / RDNA row (ds4_default_env(gcn_arch)) ----
+
+# RDNA4 (the RX 9070 / 9070 XT are gfx1201, the 9060 (XT) gfx1200).  Empty today: what differs on
+# gfx12 is SAGUARO_DS4_INDEX_TC_GFX12=1 (the indexer's int8 TC's own _gfx12 WMMA path, opt-in today,
+# src/ds4/ds4_kernels.cu:4813-4817 - the indexer's sums differ from the CUDA cores' in the last bits,
+# the same class as the sm_75 row's candidate) and the launch-fusion family (as the sm_61 row).
+# SAGUARO_DS4_ATTN_WMMA and the indexer's TC need no row here: they are already on by default on gfx11
+# / gfx12 in ds4_kernels.cu.  A member joins when it is measured exact AND faster on a 9070 XT; drop
+# one with NAME=0.  The two targets share the one gfx12 row (one row each here, empty either way).
+[[row]]
+lookup = "hip"
+backend = "hip"
+targets = ["gfx1200"]
+class = "amd.rdna4"
+off_switch = "SAGUARO_DS4_GFX12_DEFAULTS"
+note = "empty today: the gfx12 candidates (int8-TC indexer, launch fusion) wait for a 9070 XT measurement"
+values = {}
+
+[[row]]
+lookup = "hip"
+backend = "hip"
+targets = ["gfx1201"]
+class = "amd.rdna4"
+off_switch = "SAGUARO_DS4_GFX12_DEFAULTS"
+note = "empty today: the gfx12 candidates (int8-TC indexer, launch fusion) wait for a 9070 XT measurement"
+values = {}

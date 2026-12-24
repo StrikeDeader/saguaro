@@ -1,0 +1,109 @@
+# Generated, not source: deterministic build products of tools/ (see docs/).
+# tiny-qwen4exp.gguf is ~113 MB, over GitHub's 100 MB file limit -- regenerate with
+#   python tools/make_tiny_model.py
+bench/tiny-*.gguf
+bench/wide-*.gguf
+bench/micro/*.exe
+bench/micro/*.obj
+bench/micro/*.bin
+bench/micro/*.dll
+bench/micro/*.txt
+*.log
+!serve/testdata/*.log
+!tools/card_tests/testdata/page_load/*/*.log
+build*/
+# the --update checkout moves stale untracked leftovers that shadowed the build's include paths into
+# .update-aside-<date>/ (saguaro.py's stale_shadows): kept, never deleted, but not source either
+.update-aside-*/
+pack/
+logs/
+__pycache__/
+.pytest_cache/
+*.pyc
+
+# working scratch of a deploy check run (PLAN-deploy-checks.md)
+scratch/
+
+# plan v0.3 P1 (repository hygiene, review E1): profiler captures and large diagnostic dumps stay out of git.
+*.nsys-rep
+*.sqlite
+*.npz
+*.occ1
+td.log
+
+# created by setup.py on the user's machine
+/.venv/
+/build/
+/third_party/llama.cpp/
+# the downloaded models stay out; models/fake is source (the fake model of PLAN-p1-gpu-fake), so it is re-included
+/models/*
+!/models/fake/
+!/models/nemochonk/
+!/models/nemochonk/ref/
+!/models/__init__.py
+/packs/
+/mtp/
+/run-*.bat
+/run-*.sh
+/strata-*.json
+/strata-*.log
+/maya-*.json
+/maya-*.json.prev
+/saguaro-*.json
+/saguaro-*.json.prev
+/.maya-switch.json
+/.saguaro-last-good.json
+/.saguaro-update-blocked.json
+/token-savings.json*
+/vision-memory.json
+/run-maya-*.sh
+/run-maya-*.bat
+/maya-report.txt
+/maya-bench.txt
+/saguaro-report.txt
+/saguaro-bench.json
+/saguaro-bench.txt
+/saguaro-bench.log
+/saguaro-bench-results.txt
+/.bench-builds/
+/.bench-logs/
+/build-strata.bat
+/build-maya*.bat
+/build-saguaro*.bat
+/build-vision-glm.bat
+/build-engine.log
+/build-vision.log
+
+# image encoder (setup.py --vision): build output and the generated build script
+build-vision*/
+build-vision.bat
+
+# setup.py outputs (engine, downloads) and release builds
+/engine/
+/build-release*/
+/dist/
+*.done
+/third_party/*.zip
+
+# what the engines and the server write while they run
+/var/
+/data/ik2-drafting.txt
+/data/ik2-draft-ids-*.txt
+/data/hy4-*.txt
+/data/hy4-expert-hot-*.bin
+/data/glm-link-cpu-cal.txt
+/data/hy4-cpu-lane.txt
+/data/hy4-cpu-lane.txt.new
+/data/vram-room.json
+# the nightly check and the saved answers: each machine's own (tools/maya_nightly.py, tools/maya_golden.py)
+/saguaro-nightly.json
+/saguaro-nightly-results.txt
+/saguaro-nightly-status.txt
+/saguaro-nightly.lock
+/saguaro-nightly-*.log
+/saguaro-nightly-*.tokens.json
+/data/golden/
+/third_party/metal-cpp/
+/third_party/metal-cpp_*.zip
+/.python/
+/third_party/llama.cpp-*/

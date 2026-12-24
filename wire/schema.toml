@@ -1,0 +1,1229 @@
+# wire/schema.toml - the one source of every engine<->server message (PLAN-p5-wire-schema, item 1;
+# ref/ARCH-saguaro.md section 1's "Wire 3" (D-006), ref/DECISIONS.md D-006).
+#
+# tools/wire/gen.py reads this file and emits the codecs - runtime/wire/wire_gen.{hpp,cpp} (C++) and
+# serve/wire/wire_gen.py (Python) - plus docs/WIRE.md.  Nothing here is hand-edited downstream: the
+# generated files carry a "GENERATED - do not edit" header and `gen.py --check` fails CI while they
+# differ from this schema.  Nothing switches to the wire yet: the interim text protocol (ARCH 1.2,
+# serve/qfn_engine.py's line parser and the engine's protocol_out writers) stays in charge until P5
+# wires these codecs in (item 3: EngineClient).  Item 2's two-stage startup handshake (hello /
+# hello_ack, D-006) lands here as the library in both languages - serve/wire/handshake.py and
+# runtime/wire/handshake.hpp - and is not called by the live engine yet.
+#
+# The messages below are what the interim line protocol carries today, listed from the current code:
+# serve/qfn_engine.py's parsers (_pump, _ready_pump, _control, generate_batched) and the engine's
+# protocol_printf writers (engines/qfn/src/program/generate.cpp, engines/qfn/include/saguaro_qfn/platform/
+# protocol_out.hpp).  Each message's `line` note shows its text form today; the wire form is the frame
+# format below, which does not depend on the text.  The two handshake messages (hello, hello_ack) are
+# the D-006 addition: no line protocol carries them today (docs/design/arch14/D-handshake.md: there is
+# no version check today).  The three lifecycle messages at the end (paused, resumed, bwait) are the
+# P5 item 10 addition: the interim line protocol's pause half - BPAUSE/BRESUME/BWAIT (ARCH 1.2, P3
+# item 5; the branch saguaro/q1-p3-line-protocol, whose driver half never entered this tree's base) -
+# rides the wire from here on, and the wire frames are where that line protocol was dropped
+# (PLAN-p5-drop-line-protocol; ref/PLAN-migration.md P5 item 10).
+#
+# FRAMING (ref/ARCH-saguaro.md "Wire 3"):
+#   frame   = u32 length | u8 kind | header | optional binary payload      (all integers little-endian)
+#             length counts the bytes AFTER the length field: kind + header + payload.
+#   TOKEN   (the hot message; kinds marked frame = "token"): a fixed binary header
+#             {u32 req, u16 n, u16 flags} + n x i32 tokens; no JSON.  n is the token count.
+#   every other kind: the header is a NUL-terminated UTF-8 JSON object of the message's fields; when a
+#             message carries a binary payload (its one "tokens" field) the object also holds the
+#             integer "bin" = the payload's byte count, and the payload follows the NUL.
+#   A bad length or an unknown kind fails loudly (wire_error / WireError) - there is no
+#   resynchronisation: the protocol fd pair is rebuilt (ARCH 1, "Protocol fd").
+#
+# FIELD TYPES:  i32 i64 u16 u32 f64 bool str  (JSON scalars)
+#               tokens  the binary payload: n x i32 token ids (at most one per message)
+#               ints    a JSON array of i64
+#               kv      a JSON object of string -> (i64 | f64 | bool | str): today's k=v lines
+#
+# KINDS are stable ids on the wire (u8).  1-2 are the TOKEN frames; 3-4 the startup handshake
+# (hello engine->server, hello_ack server->engine, D-006); 20-30 are the server->engine commands;
+# 40+ the engine->server events.  A kind is never reused for another message.
+
+[meta]
+name = "saguaro-wire"
+proto = 3
+
+# ---------------------------------------------------------------- TOKEN frames (hot path) --------
+
+[[message]]
+name = "token"
+kind = 1
+direction = "engine->server"
+frame = "token"
+line = "T <id>  (serve/qfn_engine.py _control's T branch; generate.cpp's BT/T writers)"
+note = "One generated token, solo request.  flags = 0.  req = the request's id."
+
+[[message.field]]
+name = "req"
+type = "u32"
+
+[[message.field]]
+name = "tokens"
+type = "tokens"
+
+[[message.field]]
+name = "flags"
+type = "u16"
+
+[[message]]
+name = "batch_token"
+kind = 2
+direction = "engine->server"
+frame = "token"
+line = "BT <slot> <id>  (SLOT_LINES; generate.cpp:19170/19263)"
+note = "One generated token in batch slot <slot>.  flags carries the slot (0..65535); req = request id."
+
+[[message.field]]
+name = "req"
+type = "u32"
+
+[[message.field]]
+name = "tokens"
+type = "tokens"
+
+[[message.field]]
+name = "flags"
+type = "u16"
+
+# ------------------------------------------------- startup handshake (D-006, PLAN-p5-handshake) ----
+# The two-stage handshake ARCH section 1 describes: stage 1 the engine announces its schema version
+# and capabilities, stage 2 the server sends the settings it resolved.  Either side refuses a proto
+# or schema_hash mismatch with one clear line carrying both values (ERR-12).  The libraries that
+# build and check these frames are serve/wire/handshake.py and runtime/wire/handshake.hpp; the live
+# engine does not speak them yet (P5 item 3 wires the wire in).
+
+[[message]]
+name = "hello"
+kind = 3
+direction = "engine->server"
+note = "Stage 1 of the startup handshake (D-006): the engine announces the wire proto and the schema hash it was generated from, its family, version and build stamp, and its capabilities (the kv the server checks before it sends settings).  No line-protocol form today: the engines print no handshake at all (docs/design/arch14/D-handshake.md section 0)."
+
+[[message.field]]
+name = "proto"
+type = "u32"
+
+[[message.field]]
+name = "schema_hash"
+type = "str"
+
+[[message.field]]
+name = "family"
+type = "str"
+
+[[message.field]]
+name = "version"
+type = "str"
+
+[[message.field]]
+name = "build_stamp"
+type = "str"
+
+[[message.field]]
+name = "caps"
+type = "kv"
+
+[[message]]
+name = "hello_ack"
+kind = 4
+direction = "server->engine"
+note = "Stage 2 of the startup handshake (D-006): the server answers with the proto and schema hash it was generated from (the engine checks them; a mismatch stops the load with both values, ERR-12) and the settings it resolved for this engine.  No line-protocol form today (D-handshake.md section 0)."
+
+[[message.field]]
+name = "proto"
+type = "u32"
+
+[[message.field]]
+name = "schema_hash"
+type = "str"
+
+[[message.field]]
+name = "settings"
+type = "kv"
+
+# ------------------------------------------------------------- commands (server -> engine) --------
+
+[[message]]
+name = "gen"
+kind = 20
+direction = "server->engine"
+line = "GEN <max_new> [k=v ...] <id,id,...>  (server.py:2590-2594, qfn_engine.py:3095; generate.cpp:25246's GEN parse: the optional sampling keys sit between max_new and the ids)"
+note = "A solo request: read the prompt, make max_new tokens.  sampling = the optional key table (temperature, top_p, top_k, min_p, penalty_*, seed, cvec, ckpt, cont, pin, img_keys, turbo_*, ...; absent key = default).  conv/gt are the identity fields (LIFE-I5; PLAN-p5-conv-identity item 1): conv = the server's conversation id, a lookup hint and display key only - the engine matches a request's conversation by its prompt's start, never by the id; gt = the open reply's generation tail, the prompt's last gt tokens are the reply in progress and the conversation's key is the prompt minus them.  The line carries them as conv=/gt= keys among the sampling keys (the engine's key parse skips unknown keys until an intake reads them).  rank = the request's rank 0-9 (P5 item 4, SCHED-4): in the text line it rides the k=v table as `rank=N`; absent = the default 5."
+
+[[message.field]]
+name = "max_new"
+type = "i64"
+
+[[message.field]]
+name = "rank"
+type = "i32"
+optional = true
+
+[[message.field]]
+name = "sampling"
+type = "kv"
+optional = true
+
+[[message.field]]
+name = "conv"
+type = "i64"
+optional = true
+
+[[message.field]]
+name = "gt"
+type = "i64"
+optional = true
+
+[[message.field]]
+name = "tokens"
+type = "tokens"
+
+[[message]]
+name = "geni"
+kind = 21
+direction = "server->engine"
+line = "GENI <max_new> [k=v ...] <file> <id,id,...>  (server.py:2590-2594, qfn_engine.py:3095; generate.cpp:25293's GENI parse: the same keys, and the file is the first token without an '=')"
+note = "A picture request: the embeddings' file path plus the prompt tokens.  conv/gt: the identity fields, as for gen (LIFE-I5).  rank rides the k=v table as `rank=N`; absent = the default 5."
+
+[[message.field]]
+name = "max_new"
+type = "i64"
+
+[[message.field]]
+name = "rank"
+type = "i32"
+optional = true
+
+[[message.field]]
+name = "file"
+type = "str"
+
+[[message.field]]
+name = "sampling"
+type = "kv"
+optional = true
+
+[[message.field]]
+name = "conv"
+type = "i64"
+optional = true
+
+[[message.field]]
+name = "gt"
+type = "i64"
+optional = true
+
+[[message.field]]
+name = "tokens"
+type = "tokens"
+
+[[message]]
+name = "bgen"
+kind = 22
+direction = "server->engine"
+line = "BGEN <max_new> [k=v ...] <id,id,...>  (qfn_engine.py:2574/2584; generate.cpp:20985's BGEN parse, 20932's conv_place: the engine-placed form names no slot - the engine places the row and reports it on BPLACE (20923).  The optional sampling keys, conv=/gt= among them, sit between max_new and the ids.  A line that names the slot is the old form's, and the engine honours it)"
+note = "A request admitted into a batch slot: its prompt is read and decoded in that slot.  The engine places it (SCHED-3, D-003 - the server sends the tokens, the rank and the conversation hint and never picks a row): the engine-placed form of the line drops <slot>, the engine chooses the row and reports the placement on BPLACE (kind 74).  A line that names the slot is the old form's, and the engine honours it (tools/qwen4/restore_check.py and tools/test_bench.py send it directly).  conv/gt: the identity fields, as for gen (LIFE-I5).  rank = the request's rank 0-9 (P5 item 4, SCHED-4): in the text line it rides the k=v table as `rank=N`; absent = the default 5.  logit_bias (batch-logit-bias): the request's token biases ride the k=v table as `logit_bias=<id>:<bias>,<id>:<bias>,...` - ids decimal and ascending, each bias -100..100 printed %.9g (serve/logit_bias.py engine_key, server.py sampling_keys' bias_key), -100 a ban (the engine's -inf, saguaro_qfn/core/logit_bias.hpp); absent = no bias.  The slot applies it before the penalties and the temperature, a greedy row taking the biased argmax.  prio (P4, SAGUARO_PRIORITY_READS): the request's queue level rides the k=v table as `prio=0|1|2` (low, normal, high), sent only with the switch on; the engine cuts a low or normal read in flight for a queued high admission (BRA <slot> 0 yield kept=<n>; the driver sends the line again and the read goes on in its slot) and never gives a high read's turn away; absent = none (the read schedules as before).  Up to one entry per vocabulary id (the slot keeps the bias dense, so the count costs nothing at sampling time; a 100K-entry ban is ~1.1 MB of line, carried whole - no line cap on either side): a list longer than the vocabulary, an id outside it, a duplicate or a bad value refuses the line (BQ <slot> 0, then ERR logit_bias: <reason>; the server refuses the same first, a 400) - never truncated."
+
+[[message.field]]
+name = "slot"
+type = "i32"
+optional = true
+
+[[message.field]]
+name = "max_new"
+type = "i64"
+
+[[message.field]]
+name = "rank"
+type = "i32"
+optional = true
+
+[[message.field]]
+name = "sampling"
+type = "kv"
+optional = true
+
+[[message.field]]
+name = "conv"
+type = "i64"
+optional = true
+
+[[message.field]]
+name = "gt"
+type = "i64"
+optional = true
+
+[[message.field]]
+name = "tokens"
+type = "tokens"
+
+[[message]]
+name = "bgeni"
+kind = 23
+direction = "server->engine"
+line = "BGENI <max_new> [k=v ...] <embeddings file> <id,id,...>  (qfn_engine.py:2574; as for bgen: the engine-placed form names no slot, the engine places it and reports the row on BPLACE)"
+note = "A picture request admitted into a batch slot.  As for bgen: the engine places it (the engine-placed form drops <slot>, the placement is reported on BPLACE; the old form's pinned slot is honoured), and conv/gt are the identity fields (LIFE-I5).  rank = the request's rank 0-9 (P5 item 4, SCHED-4): in the text line it rides the k=v table as `rank=N`; absent = the default 5.  logit_bias: as for bgen (`logit_bias=<id>:<bias>,...`, up to one entry per vocabulary id).  prio: as for bgen (`prio=0|1|2`, the switch on only)."
+
+[[message.field]]
+name = "slot"
+type = "i32"
+optional = true
+
+[[message.field]]
+name = "max_new"
+type = "i64"
+
+[[message.field]]
+name = "rank"
+type = "i32"
+optional = true
+
+[[message.field]]
+name = "file"
+type = "str"
+
+[[message.field]]
+name = "sampling"
+type = "kv"
+optional = true
+
+[[message.field]]
+name = "conv"
+type = "i64"
+optional = true
+
+[[message.field]]
+name = "gt"
+type = "i64"
+optional = true
+
+[[message.field]]
+name = "tokens"
+type = "tokens"
+
+[[message]]
+name = "stop"
+kind = 24
+direction = "server->engine"
+line = "STOP  (qfn_engine.py _control; generate.cpp:15749)"
+note = "End the request in flight at its next token (the engine answers with its DONE)."
+
+[[message]]
+name = "bstop"
+kind = 25
+direction = "server->engine"
+line = "BSTOP <slot>  (qfn_engine.py:2173; generate.cpp:24738)"
+note = "End batch slot <slot> at its next window; the engine answers BDONE (or BRA 0 cancel kept=<n>)."
+
+[[message.field]]
+name = "slot"
+type = "i32"
+
+[[message]]
+name = "byield"
+kind = 26
+direction = "server->engine"
+line = "BYIELD <slot>  (qfn_engine.py:2534; generate.cpp:24772)"
+note = "A prompt read gives way to a waiting request; the engine answers YIELDED when the read ended."
+
+[[message.field]]
+name = "slot"
+type = "i32"
+
+[[message]]
+name = "vram_target"
+kind = 27
+direction = "server->engine"
+line = "VRAM [<reserve_mib>]  (qfn_engine.py:1889; generate.cpp's vram_command)"
+note = "Set (or, bare, query) the VRAM reserve between requests; the engine answers a vram_report."
+
+[[message.field]]
+name = "reserve_mib"
+type = "i64"
+optional = true
+
+[[message]]
+name = "vlend"
+kind = 28
+direction = "server->engine"
+line = "VLEND <mib>  (serve/server.py:12409; generate.cpp:15753)"
+note = "The picture encoder lends the model card's VRAM: keep <mib> MiB free for it.  Answered by vlent (or ERR)."
+
+[[message.field]]
+name = "mib"
+type = "i64"
+
+[[message]]
+name = "vreclaim"
+kind = 29
+direction = "server->engine"
+line = "VRECLAIM  (serve/server.py; generate.cpp:15753)"
+note = "Take the encoder's lend back.  Answered by vreclaimed (or ERR)."
+
+[[message]]
+name = "quit"
+kind = 30
+direction = "server->engine"
+line = "QUIT  (serve/server.py:3039; generate.cpp:24820)"
+note = "Save the conversations, free the memory, exit (the server's shutdown path)."
+
+# -------------------------------------------------------------- events (engine -> server) --------
+
+[[message]]
+name = "ready"
+kind = 40
+direction = "engine->server"
+line = "READY <max_context> stop  (generate.cpp:16198; qfn_engine.py:1195)"
+note = "The load finished: the context window, and whether STOP is honoured.  Before it: info lines."
+
+[[message.field]]
+name = "max_context"
+type = "i64"
+
+[[message.field]]
+name = "stop"
+type = "bool"
+
+[[message]]
+name = "info"
+kind = 41
+direction = "engine->server"
+line = "INFO <k>=<v> ...  (qfn_engine.py:1191/1405; generate.cpp's INFO writers)"
+note = "An engine fact, any time: engine=, batch_slots=, slot_admit=, sess_event=..., exit_save_s=..., vision_lend=...  The keys are the engine's to choose, so the wire form is a k=v map; values are i64 | f64 | bool | str."
+
+[[message.field]]
+name = "entries"
+type = "kv"
+
+[[message]]
+name = "pp"
+kind = 42
+direction = "engine->server"
+line = "PP <done> <total> <ms> <rate> new_read=<n> read_ms=<ms> rid=<id> [stage_ms=<ms>]  (generate.cpp:14578/26769; qfn_engine.py:2054)"
+note = "Prompt-read progress: done of total tokens, the read's clock, the mean prefill rate."
+
+[[message.field]]
+name = "done"
+type = "i64"
+
+[[message.field]]
+name = "total"
+type = "i64"
+
+[[message.field]]
+name = "ms"
+type = "f64"
+
+[[message.field]]
+name = "rate"
+type = "f64"
+optional = true
+
+[[message.field]]
+name = "new_read"
+type = "i64"
+
+[[message.field]]
+name = "read_ms"
+type = "f64"
+
+[[message.field]]
+name = "rid"
+type = "i64"
+
+[[message.field]]
+name = "stage_ms"
+type = "f64"
+optional = true
+
+[[message]]
+name = "resume"
+kind = 43
+direction = "engine->server"
+line = "RESUME <reused>  (generate.cpp; qfn_engine.py:2067)"
+note = "The read on these lines continues from <reused> prompt tokens already held (printed before the first PP)."
+
+[[message.field]]
+name = "reused"
+type = "i64"
+
+[[message]]
+name = "reused"
+kind = 44
+direction = "engine->server"
+line = "REUSED <n>  (generate.cpp:28295)"
+note = "The prompt will be read; the first window comes next."
+
+[[message.field]]
+name = "tokens_read"
+type = "i64"
+
+[[message]]
+name = "rhb"
+kind = 45
+direction = "engine->server"
+line = "RHB rid=<id> stage=<s> done=<n> new=<n> reused=<n> pass=<i>/<n> ms=<ms> stage_ms=<ms> pos0=<n> chunk=<n> [slot=<b>]  (generate.cpp:14224; qfn_engine.py:1810)"
+note = "Read heartbeat, about four times a second while a prompt is read (U5)."
+
+[[message.field]]
+name = "rid"
+type = "i64"
+
+[[message.field]]
+name = "stage"
+type = "str"
+
+[[message.field]]
+name = "done"
+type = "i64"
+
+[[message.field]]
+name = "new"
+type = "i64"
+
+[[message.field]]
+name = "reused"
+type = "i64"
+
+[[message.field]]
+name = "pass_i"
+type = "i64"
+
+[[message.field]]
+name = "pass_n"
+type = "i64"
+
+[[message.field]]
+name = "ms"
+type = "f64"
+
+[[message.field]]
+name = "stage_ms"
+type = "f64"
+optional = true
+
+[[message.field]]
+name = "pos0"
+type = "i64"
+optional = true
+
+[[message.field]]
+name = "chunk"
+type = "i64"
+optional = true
+
+[[message.field]]
+name = "slot"
+type = "i32"
+optional = true
+
+[[message]]
+name = "rdone"
+kind = 46
+direction = "engine->server"
+line = "RDONE rid=<id> new=<n> ms=<ms> [stage_ms=<ms>]  (generate.cpp:28262; qfn_engine.py _rdone)"
+note = "The read on the control lines ended (per-request stats)."
+
+[[message.field]]
+name = "rid"
+type = "i64"
+
+[[message.field]]
+name = "new"
+type = "i64"
+
+[[message.field]]
+name = "ms"
+type = "f64"
+
+[[message.field]]
+name = "stage_ms"
+type = "f64"
+optional = true
+
+[[message]]
+name = "done"
+kind = 47
+direction = "engine->server"
+line = "DONE <produced> <prompt> <prompt_ms> <decode_ms> <finish> <draft_acc> <draft_off> <resume> <hits> <lookups> <ram_reads> <file_reads> <file_mb> <read_n> <offload> <chain> [chunk=...] [experts_streamed=...] [paused_layer=... paused_chunk=... paused_at=...]  (generate.cpp:29133; qfn_engine.py _parse_done)"
+note = "A request ended: its figures.  finish: stop | length | cancel | nonfinite | ...  The bracketed fields are the engine's newer suffixes.  paused_layer/paused_chunk/paused_at (P125j, appended last) say WHERE a cancelled request's read paused between two layers of a chunk (layer l of chunk c, at token p) - the cancel response names the pause position from them (server.py:7810-7815); absent unless the read paused."
+
+[[message.field]]
+name = "produced"
+type = "i64"
+
+[[message.field]]
+name = "prompt"
+type = "i64"
+
+[[message.field]]
+name = "prompt_ms"
+type = "f64"
+
+[[message.field]]
+name = "decode_ms"
+type = "f64"
+
+[[message.field]]
+name = "finish"
+type = "str"
+
+[[message.field]]
+name = "draft_accepted"
+type = "i64"
+
+[[message.field]]
+name = "draft_offered"
+type = "i64"
+
+[[message.field]]
+name = "resume"
+type = "i64"
+
+[[message.field]]
+name = "hits"
+type = "i64"
+
+[[message.field]]
+name = "lookups"
+type = "i64"
+
+[[message.field]]
+name = "ram_reads"
+type = "i64"
+
+[[message.field]]
+name = "file_reads"
+type = "i64"
+
+[[message.field]]
+name = "file_mb"
+type = "f64"
+
+[[message.field]]
+name = "read_tokens"
+type = "i64"
+
+[[message.field]]
+name = "offload"
+type = "i64"
+
+[[message.field]]
+name = "chain"
+type = "str"
+
+[[message.field]]
+name = "chunk"
+type = "i64"
+optional = true
+
+[[message.field]]
+name = "experts_streamed"
+type = "i64"
+optional = true
+
+[[message.field]]
+name = "paused_layer"
+type = "i64"
+optional = true
+
+[[message.field]]
+name = "paused_chunk"
+type = "i64"
+optional = true
+
+[[message.field]]
+name = "paused_at"
+type = "i64"
+optional = true
+
+[[message]]
+name = "bdone"
+kind = 48
+direction = "engine->server"
+line = "BDONE <slot> <produced> <finish> <ms> [<hits> <lookups> <drafts_acc> <drafts_off>]  (generate.cpp:18562; qfn_engine.py:2130)"
+note = "Batch slot <slot>'s request ended, with its own figures (the last four: engine 0.1.50+)."
+
+[[message.field]]
+name = "slot"
+type = "i32"
+
+[[message.field]]
+name = "produced"
+type = "i64"
+
+[[message.field]]
+name = "finish"
+type = "str"
+
+[[message.field]]
+name = "ms"
+type = "f64"
+
+[[message.field]]
+name = "hits"
+type = "i64"
+optional = true
+
+[[message.field]]
+name = "lookups"
+type = "i64"
+optional = true
+
+[[message.field]]
+name = "drafts_accepted"
+type = "i64"
+optional = true
+
+[[message.field]]
+name = "drafts_offered"
+type = "i64"
+optional = true
+
+[[message]]
+name = "badm"
+kind = 49
+direction = "engine->server"
+line = "BADM <slot> <ok> [<reason>]  (generate.cpp:20122/29458; qfn_engine.py:2085)"
+note = "An admission ended without decoding: ok=1 the slot took the request and stopped it, ok=0 a refusal (reason: ram | solo | vram | ...)."
+
+[[message.field]]
+name = "slot"
+type = "i32"
+
+[[message.field]]
+name = "ok"
+type = "bool"
+
+[[message.field]]
+name = "reason"
+type = "str"
+optional = true
+
+[[message]]
+name = "bq"
+kind = 50
+direction = "engine->server"
+line = "BQ <slot> <admit>  (generate.cpp:20860; qfn_engine.py:2089)"
+note = "SAGUARO_SLOT_ADMIT: admit=1 the prompt is read beside the slots, on the slot's own lines."
+
+[[message.field]]
+name = "slot"
+type = "i32"
+
+[[message.field]]
+name = "admit"
+type = "bool"
+
+[[message]]
+name = "brp"
+kind = 51
+direction = "engine->server"
+line = "BRP <slot> <pos> <total> <mib> <ms> new_read=<n> read_ms=<ms> [stage_ms=<ms>]  (generate.cpp:19138/22140; SLOT_LINES)"
+note = "A slot's read progress (the slot leg's PP)."
+
+[[message.field]]
+name = "slot"
+type = "i32"
+
+[[message.field]]
+name = "pos"
+type = "i64"
+
+[[message.field]]
+name = "total"
+type = "i64"
+
+[[message.field]]
+name = "mib"
+type = "f64"
+
+[[message.field]]
+name = "ms"
+type = "f64"
+
+[[message.field]]
+name = "new_read"
+type = "i64"
+
+[[message.field]]
+name = "read_ms"
+type = "f64"
+
+[[message.field]]
+name = "stage_ms"
+type = "f64"
+optional = true
+
+[[message]]
+name = "bra"
+kind = 52
+direction = "engine->server"
+line = "BRA <slot> 1 prompt=<n> reused=<n> read_ms=<ms> wait_ms=<ms> [stage_ms=<ms>] | BRA <slot> 0 <reason> [kept=<n>]  (generate.cpp:19168/21291/21686; qfn_engine.py:1482)"
+note = "A slot's read ended: ok=1 it finished (the figures), ok=0 it was refused or stopped (reason: ram | solo | cancel | yield - P4's priority cut, the driver sends the BGEN again; kept = the tokens the slot still holds)."
+
+[[message.field]]
+name = "slot"
+type = "i32"
+
+[[message.field]]
+name = "ok"
+type = "bool"
+
+[[message.field]]
+name = "prompt"
+type = "i64"
+optional = true
+
+[[message.field]]
+name = "reused"
+type = "i64"
+optional = true
+
+[[message.field]]
+name = "read_ms"
+type = "f64"
+optional = true
+
+[[message.field]]
+name = "wait_ms"
+type = "f64"
+optional = true
+
+[[message.field]]
+name = "stage_ms"
+type = "f64"
+optional = true
+
+[[message.field]]
+name = "reason"
+type = "str"
+optional = true
+
+[[message.field]]
+name = "kept"
+type = "i64"
+optional = true
+
+[[message]]
+name = "bre"
+kind = 53
+direction = "engine->server"
+line = "BRE <slot> <msg>  (generate.cpp; SLOT_LINES)"
+note = "A slot's read errored (the words go to the log and the request)."
+
+[[message.field]]
+name = "slot"
+type = "i32"
+
+[[message.field]]
+name = "msg"
+type = "str"
+
+[[message]]
+name = "yielded"
+kind = 54
+direction = "engine->server"
+line = "YIELDED <slot> <tokens_read>  (generate.cpp:29130; qfn_engine.py:2093)"
+note = "The read gave way (BYIELD): <tokens_read> tokens were read before it stopped."
+
+[[message.field]]
+name = "slot"
+type = "i32"
+
+[[message.field]]
+name = "tokens_read"
+type = "i64"
+
+[[message]]
+name = "err"
+kind = 55
+direction = "engine->server"
+line = "ERR <msg>  (everywhere; qfn_engine.py:1397/2097)"
+note = "A request or the engine failed; the words end the request (a fatal ERR ends the engine - P124s)."
+
+[[message.field]]
+name = "msg"
+type = "str"
+
+[[message]]
+name = "fatal"
+kind = 56
+direction = "engine->server"
+line = "FATAL <msg>  (generate.cpp:25190)"
+note = "An unrecoverable failure after the device state changed: the engine says so and ends."
+
+[[message.field]]
+name = "msg"
+type = "str"
+
+[[message]]
+name = "bstat"
+kind = 57
+direction = "engine->server"
+line = "BSTAT <windows> <rows> <active> <elapsed_ms>  (generate.cpp:16848; qfn_engine.py:797)"
+note = "The batch windows' verifier sample (opt-in): windows seen, rows processed, rows active, the window's clock."
+
+[[message.field]]
+name = "windows"
+type = "i64"
+
+[[message.field]]
+name = "processed_rows"
+type = "i64"
+
+[[message.field]]
+name = "active_rows"
+type = "i64"
+
+[[message.field]]
+name = "elapsed_ms"
+type = "i64"
+
+[[message]]
+name = "pstat"
+kind = 58
+direction = "engine->server"
+line = "PSTAT <stages> <elapsed_us> <us>...  (generate.cpp:19839; qfn_engine.py:811)"
+note = "Host scheduling spans: how many stages, the window's clock, each stage's in-flight microseconds."
+
+[[message.field]]
+name = "stages"
+type = "i64"
+
+[[message.field]]
+name = "elapsed_us"
+type = "i64"
+
+[[message.field]]
+name = "in_flight_us"
+type = "ints"
+
+[[message]]
+name = "stat"
+kind = 59
+direction = "engine->server"
+line = "STAT tok_s=... ms_tok=... [vram_hit=...] [v]ram_fetch=... disk=... promo=... vram_used=... ... active=<n>  (generate.cpp:16816; qfn_engine.py _parse_stat)"
+note = "The batch windows' Monitor sample (tiers: vram_hit, the drafts).  Today's line spells the third key vram_fetch or ram_fetch with the tier; the wire form names it ram_fetch.  vram_hit is the share of routed experts found in VRAM (0..1; the dashboard's tier series and a PROM_STAT gauge read it), emitted only when the tier sample has a hit rate - optional."
+
+[[message.field]]
+name = "tok_s"
+type = "f64"
+
+[[message.field]]
+name = "ms_tok"
+type = "f64"
+
+[[message.field]]
+name = "vram_hit"
+type = "f64"
+optional = true
+
+[[message.field]]
+name = "ram_fetch"
+type = "f64"
+
+[[message.field]]
+name = "disk"
+type = "f64"
+
+[[message.field]]
+name = "promo"
+type = "f64"
+
+[[message.field]]
+name = "vram_used"
+type = "i64"
+
+[[message.field]]
+name = "vram_slots"
+type = "i64"
+
+[[message.field]]
+name = "ram_used"
+type = "i64"
+
+[[message.field]]
+name = "ram_gb"
+type = "f64"
+
+[[message.field]]
+name = "vram_gb"
+type = "f64"
+
+[[message.field]]
+name = "disk_gb"
+type = "f64"
+
+[[message.field]]
+name = "draft_acc"
+type = "i64"
+
+[[message.field]]
+name = "draft_off"
+type = "i64"
+
+[[message.field]]
+name = "active"
+type = "i32"
+
+[[message]]
+name = "hmem"
+kind = 60
+direction = "engine->server"
+line = "HMEM <pinned> <whole> <slots> <bytes>...  (qfn_engine.py:1450)"
+note = "RAM for the K/V host copies: pinned bytes, the whole, then each slot's bytes."
+
+[[message.field]]
+name = "pinned"
+type = "i64"
+
+[[message.field]]
+name = "whole"
+type = "i64"
+
+[[message.field]]
+name = "slot_bytes"
+type = "ints"
+
+[[message]]
+name = "kmem"
+kind = 61
+direction = "engine->server"
+line = "KMEM <cards> (<device> <total> <free> [<givable>])...  (qfn_engine.py:1459)"
+note = "Context memory per card.  Today's line repeats one record per card; the wire form keeps four parallel lists (same order)."
+
+[[message.field]]
+name = "devices"
+type = "ints"
+
+[[message.field]]
+name = "totals"
+type = "ints"
+
+[[message.field]]
+name = "frees"
+type = "ints"
+
+[[message.field]]
+name = "givables"
+type = "ints"
+
+[[message]]
+name = "bidle"
+kind = 62
+direction = "engine->server"
+line = "BIDLE <slot>  (generate.cpp; qfn_engine.py:1441)"
+note = "SAGUARO_ELASTIC_IDLE parked the slot's conversation: it holds nothing."
+
+[[message.field]]
+name = "slot"
+type = "i32"
+
+[[message]]
+name = "vram_report"
+kind = 63
+direction = "engine->server"
+line = "VRAM dev=<n> pci=<s> total=... free=... weights=... kv=... ...  |  VRAM reserve_mib=... ...  (generate.cpp:16067/16390/16603; qfn_engine.py:1902)"
+note = "The answer to a vram_target: the card's memory map (dev=...) or the reserve state (reserve_mib=...).  The keys are the engine's, so the wire form is a k=v map."
+
+[[message.field]]
+name = "entries"
+type = "kv"
+
+[[message]]
+name = "vlent"
+kind = 64
+direction = "engine->server"
+line = "VLENT free_mib=<n> cache_mib=<n>  (generate.cpp:18218)"
+note = "The VLEND landed: the card's free MiB and what the expert cache still maps."
+
+[[message.field]]
+name = "free_mib"
+type = "i64"
+
+[[message.field]]
+name = "cache_mib"
+type = "i64"
+
+[[message]]
+name = "vreclaimed"
+kind = 65
+direction = "engine->server"
+line = "VRECLAIMED cache_mib=<n>  (generate.cpp:18051)"
+note = "The VRECLAIM landed: what the expert cache still maps."
+
+[[message.field]]
+name = "cache_mib"
+type = "i64"
+
+[[message]]
+name = "session"
+kind = 66
+direction = "engine->server"
+line = "SESSION <done> <total>  (generate.cpp:24888)"
+note = "Session save/restore progress: done of total."
+
+[[message.field]]
+name = "done"
+type = "i64"
+
+[[message.field]]
+name = "total"
+type = "i64"
+
+[[message]]
+name = "swait"
+kind = 67
+direction = "engine->server"
+line = "SWAIT <phase> <seconds>  (generate.cpp:24895)"
+note = "A session step waits <seconds> more in <phase> (the shutdown budget's countdown)."
+
+[[message.field]]
+name = "phase"
+type = "str"
+
+[[message.field]]
+name = "seconds"
+type = "i64"
+
+[[message]]
+name = "saved"
+kind = 68
+direction = "engine->server"
+line = "SAVED <entries> <bytes> <ms>  (generate.cpp:25067)"
+note = "The conversations were saved: how many, how many bytes, how long."
+
+[[message.field]]
+name = "entries"
+type = "i64"
+
+[[message.field]]
+name = "bytes"
+type = "i64"
+
+[[message.field]]
+name = "ms"
+type = "f64"
+
+[[message]]
+name = "restored"
+kind = 69
+direction = "engine->server"
+line = "RESTORED <entries> <bytes> <ms>  (generate.cpp:25219)"
+note = "The session file was restored: how many, how many bytes, how long."
+
+[[message.field]]
+name = "entries"
+type = "i64"
+
+[[message.field]]
+name = "bytes"
+type = "i64"
+
+[[message.field]]
+name = "ms"
+type = "f64"
+
+[[message]]
+name = "serr"
+kind = 70
+direction = "engine->server"
+line = "SERR <kind> <published> <msg>  (generate.cpp:24881)"
+note = "A session error: its kind, whether the request saw it, and the words."
+
+[[message.field]]
+name = "kind"
+type = "str"
+
+[[message.field]]
+name = "published"
+type = "bool"
+
+[[message.field]]
+name = "msg"
+type = "str"
+
+# ------------------------------------------------------- the lifecycle (P5 item 10, ARCH 1.2) --------
+# The interim line protocol's pause half, carried as wire-3 frames: BPAUSE / BRESUME / BWAIT (ARCH
+# section 1.2, P3 item 5 - the branch saguaro/q1-p3-line-protocol; its driver half never entered this
+# tree's base, and no engine prints the lines).  ARCH's wire events are paused{cause, bytes} /
+# resumed{ms} (and queued{pos, reason} for the wait); the frames keep the line protocol's slot, since
+# the slot's record stays reserved through a pause and is freed only by the slot's bdone (P3-BREAKDOWN
+# Q8).  The server treats all three as heartbeats with their reason (SCHED-11): a paused request never
+# times out by itself, and the slot is released only on bdone.
+
+[[message]]
+name = "paused"
+kind = 71
+direction = "engine->server"
+line = "BPAUSE <slot> <cause> <bytes>  (ARCH 1.2; the interim line protocol's form - no engine prints it today)"
+note = "The engine paused slot <slot>'s conversation: its row and VRAM are released (<bytes>), and the slot id stays reserved for that conversation.  cause: memory | game | vision | card_in_use | deadlock_break.  ARCH's paused{cause, bytes}."
+
+[[message.field]]
+name = "slot"
+type = "i32"
+
+[[message.field]]
+name = "cause"
+type = "str"
+
+[[message.field]]
+name = "bytes"
+type = "i64"
+
+[[message]]
+name = "resumed"
+kind = 72
+direction = "engine->server"
+line = "BRESUME <slot> <paused_ms>  (ARCH 1.2; the interim line protocol's form - no engine prints it today)"
+note = "Slot <slot>'s conversation resumed: it was paused <paused_ms> ms.  ARCH's resumed{ms}."
+
+[[message.field]]
+name = "slot"
+type = "i32"
+
+[[message.field]]
+name = "paused_ms"
+type = "i64"
+
+[[message]]
+name = "bwait"
+kind = 73
+direction = "engine->server"
+line = "BWAIT <slot> <reason>  (ARCH 1.2; the interim line protocol's form - no engine prints it today)"
+note = "An admission or growth on slot <slot> is waiting (memory, game, vision encode, card in use).  reason: memory | game | vision | card_in_use | deadlock_break.  ARCH's queued{pos, reason}, slot-shaped."
+
+[[message.field]]
+name = "slot"
+type = "i32"
+
+[[message.field]]
+name = "reason"
+type = "str"
+
+[[message]]
+name = "bplace"
+kind = 74
+direction = "engine->server"
+line = "BPLACE <slot> <mode> <tier> [conv=<id>]  (PLAN-p5-conv-identity item 1: the engine's BGEN intake writes it once the engine places - generate.cpp; qfn_engine.py's line parser reads it)"
+note = "The engine's placement report for one admitted batch request (LIFE-I6, SCHED-3): the row it placed the request in, the conversation's mode (continue / branch / new - the continuation match's answer, LIFE-I5), the tier the prefix came from as the placement saw it at intake (slot: the row's own held state serves the prompt's start; none: a fresh read - the read's own source, an idle slot's copy or the RAM / session-file cache, rides the lines that report the read), and the conversation id the request was given (a display key only; absent for an anonymous request).  The reused tokens and the read's time ride the lines that already carry them (BRA's reused= / read_ms=, RHB, BDONE and DONE).  This plan's addition: no line protocol carries it until the engine's BGEN intake reports its placement."
+
+[[message.field]]
+name = "slot"
+type = "i32"
+
+[[message.field]]
+name = "mode"
+type = "str"
+
+[[message.field]]
+name = "tier"
+type = "str"
+
+[[message.field]]
+name = "conv"
+type = "i64"
+optional = true

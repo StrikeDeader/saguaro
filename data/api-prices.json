@@ -1,0 +1,94 @@
+{
+ "as_of": "2026-12",
+ "prices": {
+  "deepseek-v4.1-flash": {
+   "api": "DeepSeek",
+   "openrouter": "deepseek/deepseek-v4.1-flash-1017",
+   "match": "deepseek[-_.]?v?4\\.1[-_.]?flash|deepseek[-_.]flash",
+   "input": 0.15,
+   "cached": 0.003,
+   "output": 0.6,
+   "peak": 2.0
+  },
+  "glm-5.3-flash": {
+   "api": "Z.ai",
+   "openrouter": "z-ai/glm-5.3-flash",
+   "match": "glm[-_.]?5\\.3[-_.]?flash",
+   "input": 0.15,
+   "cached": 0.03,
+   "output": 0.5
+  },
+  "minimax-m3.1-flash": {
+   "api": "MiniMax",
+   "openrouter": "minimax/minimax-m3.1-flash",
+   "match": "minimax[-_.]?m3\\.1[-_.]?flash",
+   "input": 0.15,
+   "cached": 0.015,
+   "output": 0.6
+  },
+  "hy4-flash": {
+   "api": "Tencent",
+   "openrouter": "tencent/hy4-flash",
+   "match": "(?:^|[/_.-])hy[-_.]?4[-_.]?flash",
+   "input": 0.07,
+   "cached": 0.003,
+   "output": 0.281
+  },
+  "qwen3.8-flash": {
+   "api": "Qwen",
+   "openrouter": "qwen/qwen3.8-flash",
+   "match": "qwen[-_.]?3\\.?8[-_.]?flash",
+   "input": 0.15,
+   "cached": 0.016,
+   "output": 0.47
+  },
+  "inkling-2-mini": {
+   "api": "Thinking Machines",
+   "openrouter": "thinkingmachines/inkling-2-mini",
+   "match": "inkling[-_.]?2[-_.]?mini",
+   "input": 0.06,
+   "cached": 0.012,
+   "output": 0.24
+  },
+  "qwen4-35b-a3b": {
+   "api": "Qwen Cloud",
+   "openrouter": "qwen/qwen4-35b-a3b",
+   "match": "qwen[-_.]?4[-_.]?35b[-_.]?a3b",
+   "input": 0.06,
+   "cached": 0.003,
+   "output": 0.36
+  },
+  "ling-3.2-air": {
+   "api": "Inclusion AI",
+   "openrouter": "inclusionai/ling-3.2-air",
+   "match": "ling[-_.]?3\\.2[-_.]?air",
+   "input": 0.5,
+   "cached": 0.05,
+   "output": 1.0
+  },
+  "ernie-5.5-flash-preview": {
+   "api": "Baidu",
+   "openrouter": "baidu/ernie-5.5-flash-preview",
+   "match": "ernie[-_.]?5\\.5[-_.]?flash",
+   "input": 0.28,
+   "cached": 0.028,
+   "output": 1.13
+  },
+  "nemochonk-nano": {
+   "api": "Mistral",
+   "openrouter": "mistralai/mistral-5-nano",
+   "match": "nemo[-_.]?chonk[-_.]?nano",
+   "input": 0.042,
+   "cached": 0.005,
+   "output": 0.12
+  },
+  "nemochonk-flash": {
+   "api": "Mistral",
+   "openrouter": "mistralai/mistral-5-flash",
+   "match": "nemo[-_.]?chonk[-_.]?flash",
+   "input": 0.084,
+   "cached": 0.01,
+   "output": 0.24
+  }
+ }
+}

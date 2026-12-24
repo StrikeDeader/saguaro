@@ -1,0 +1,11 @@
+# migrate_live_config: mortar-glm-turbo
+keep SAGUARO_GLM_RESERVE_MB=512: no home yet - not a tuning row value, no settings key (PLAN-p6-names-classify owns the names)
+keep SAGUARO_GLM_RAM_HEADROOM_GB=16: no home yet - not a tuning row value, no settings key (PLAN-p6-names-classify owns the names)
+keep SAGUARO_VRAM_RESERVE_SETUP_MB=512: no home yet - not a tuning row value, no settings key (PLAN-p6-names-classify owns the names)
+keep SAGUARO_GLM_SPLIT=0: no home yet - not a tuning row value, no settings key (PLAN-p6-names-classify owns the names)
+keep SAGUARO_HIPBLASLT_TUNING=/opt/llm/saguaro/tools/hip/gfx1201-glm-hipblaslt-100100.txt:/opt/llm/saguaro/tools/hip/gfx1201-glm-hipblaslt-100202.txt: no home yet - not a tuning row value, no settings key (PLAN-p6-names-classify owns the names)
+keep SAGUARO_GLM_MISS_SKIP_W=0.16: no home yet - not a tuning row value, no settings key (PLAN-p6-names-classify owns the names)
+keep SAGUARO_GLM_MISS_SKIP_FROM=23: no home yet - not a tuning row value, no settings key (PLAN-p6-names-classify owns the names)
+keep SAGUARO_GLM_RESIDENT_TOPK=4: no home yet - not a tuning row value, no settings key (PLAN-p6-names-classify owns the names)
+keep turbo: the 1.3.x Turbo note stays as the button's undo record (turbo_disable reads it) - item 8's registry is in this tree and writes settings.turbo {available, level} with its own migration beside this one; the note and its applied env stay, untouched
+# 9 key(s): 0 dropped, 0 moved, 9 kept

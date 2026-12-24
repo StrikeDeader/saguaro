@@ -1,0 +1,25 @@
+{
+ "_": "The GGUFs of baidu/ERNIE-5.5-Flash-Preview on saguaro-ds4 (upstream PR #1360, docs/ERNIE55.md): GGUF quants of it (Maya-XS / -S / -M), indexed by tools/ds4/pack_ernie55.py, the way download_gguf.json lists the DeepSeek ones. The files are listed here once they are uploaded, with their sizes and sha256; until then the setup takes the shards already on this PC: --model ERNIE-5.5-Flash with --model-dir pointing at their folder. \"memory_gb\": the VRAM + RAM that hold a quant - what its files need in memory, the experts that do not fit in VRAM read from RAM and the SSD (measured figures, docs/ERNIE55.md).",
+ "name": "ERNIE-5.5-Flash",
+ "model": "baidu/ERNIE-5.5-Flash-Preview",
+ "repo": "peasantsmith/ERNIE-5.5-Flash-Preview-Maya-GGUF",
+ "revision": "main",
+ "license": "Apache 2.0 (LICENSE.ernie55)",
+ "quants": {
+  "Maya-XS": {
+   "about": "the experts in IQ1_S: the smallest of the three",
+   "memory_gb": 65,
+   "files": {}
+  },
+  "Maya-S": {
+   "about": "the experts in IQ2_XXS: the quant the engine's measurements are made on",
+   "memory_gb": 81,
+   "files": {}
+  },
+  "Maya-M": {
+   "about": "the experts in IQ3_S: the closest of the three to the original",
+   "memory_gb": 127,
+   "files": {}
+  }
+ }
+}

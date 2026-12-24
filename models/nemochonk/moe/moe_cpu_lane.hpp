@@ -1,0 +1,56 @@
+// models/nemochonk/moe/moe_cpu_lane.hpp - NemoChonk (Mistral 5 Nano) MoE, job N0.8: the CPU lane - the
+// RAM-resident experts' rows on the x86 tiers (AVX1 / AVX2 / AVX-512, plus the scalar reference), one
+// body per tier (moe/moe_lane_kern.inc, DS4's ds4_mx_kern.inc pattern), bit-identical across tiers (DS4's
+// rule): the only tier-specific part is the MXFP4 experts' exact int32 32-block dots - exact integers
+// (|D| <= 48768), so every width gives the same numbers - and the f32 epilogue and the block-order
+// accumulation are one shared baseline function (moe_cpu_lane.cpp's finish), outside any tier, so the
+// tier never changes an answer.  The numbers are the CPU core's (moe.hpp): the activations are
+// act_quant's (the golden's q8_0_act / quantize_row_q8_K rules - the lane quantises nothing itself),
+// each row's dot the core's qrow_dot op for op (MXFP4: the per-32 exact int dot times
+// (act_scale * weight_scale) in f32, summed in f32 in block order; the Q8_K-activation types (Q2_K, IQ3_S,
+// and since N1.3 the UD packs' Q4_K / Q5_K / Q6_K and IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ1_S): ggml's generic rows
+// through wblock256, on every tier - vector IQ rows are a follow-up, DS4's ds4_iq512_kern.inc /
+// iq_avx1_kern.inc the idea source), the up's relu^2 tanh clamp the core's relu2_one.  A baseline build
+// (no FMA target, as this project's x86 baseline) gives the core's bits exactly; an FMA-compiled
+// consumer of moe.hpp may contract its accumulate one ulp a block (the bars absorb that).  The tier is
+// picked at first use by CPUID, deterministically (no measurement, no SAGUARO_* knob - CFG-2); the
+// scalar tier always runs.  No GPU.
+#pragma once
+
+#include "nemochonk/moe/moe_types.hpp"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace nemochonk::moe::lane {
+
+// the tiers: scalar always; the x86 ones run where the CPU and the OS take them (tier_ok)
+enum Tier { kScalar = 0, kAvx1, kAvx2, kAvx512, kTiers };
+constexpr int kMaxN = 8;   // activations a call takes (DS4's rows_n cap)
+
+bool tier_ok(int t);
+const char* tier_name(int t);
+int tier();   // the default: the highest tier this CPU runs (deterministic order avx512 > avx2 > avx1)
+
+// y[i][r - r0] for rows [r0, r1) (0 <= r0 <= r1 <= out) and activations i < nt (1 <= nt <= kMaxN).  wt
+// one of the lane's expert types (MXFP4 / Q2_K / IQ3_S; the core's own types - F32 / F16 / BF16 / Q8_0 -
+// are refused, as the device refuses F32 / BF16 experts), wrow the expert's rows (row_bytes(wt, in)
+// apart), ac[i] / ad[i] the core's act_quant(wt, x_i)'s codes and scales (act_blocks(wt, in) scales).
+// up applies the relu^2 tanh clamp (clamp), down does not.  in a multiple of 32 (256 for Q2_K / IQ3_S,
+// as moe_forward guards).  Throws std::runtime_error on a bad geometry or type; a tier the CPU does not
+// run falls back to the scalar one (the bits are the same either way).
+void up_tier(int t, uint32_t wt, const uint8_t* wrow, size_t in, size_t out, const int8_t* const* ac,
+             const float* const* ad, int nt, float* const* y, float clamp, int r0, int r1);
+void down_tier(int t, uint32_t wt, const uint8_t* wrow, size_t in, size_t out, const int8_t* const* ac,
+               const float* const* ad, int nt, float* const* y, int r0, int r1);
+// the same on the default tier
+inline void up(uint32_t wt, const uint8_t* wrow, size_t in, size_t out, const int8_t* const* ac,
+               const float* const* ad, int nt, float* const* y, float clamp, int r0, int r1) {
+    up_tier(tier(), wt, wrow, in, out, ac, ad, nt, y, clamp, r0, r1);
+}
+inline void down(uint32_t wt, const uint8_t* wrow, size_t in, size_t out, const int8_t* const* ac,
+                 const float* const* ad, int nt, float* const* y, int r0, int r1) {
+    down_tier(tier(), wt, wrow, in, out, ac, ad, nt, y, r0, r1);
+}
+
+}  // namespace nemochonk::moe::lane

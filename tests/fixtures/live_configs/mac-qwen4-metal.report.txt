@@ -1,0 +1,5 @@
+# migrate_live_config: mac-qwen4-metal
+keep SAGUARO_METAL_STREAM=1: no home yet - not a tuning row value, no settings key (PLAN-p6-names-classify owns the names)
+keep SAGUARO_METAL_ARENA_GB=14.4: no home yet - not a tuning row value, no settings key (PLAN-p6-names-classify owns the names)
+keep SAGUARO_METAL_EXPERT_PROFILE_SAVE=/opt/llm/saguaro/var/models/Qwen4-35B-A3B/expert-profile-qfn-qwen4.bin: no home yet - not a tuning row value, no settings key (PLAN-p6-names-classify owns the names)
+# 3 key(s): 0 dropped, 0 moved, 3 kept

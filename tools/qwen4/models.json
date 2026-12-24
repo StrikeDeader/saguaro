@@ -1,0 +1,487 @@
+{
+ "_": "The Qwen4 family on saguaro-qfn (the qwen4exp graph), on QFN's engine compiled for the model's sizes: the compiled path is the only one (the q36 runtime driver is gone), and that engine is built for Qwen4-35B-A3B's sizes alone - a dense model or a Flash-Next-sized one is refused by it, so the catalog names no such model. A model is offered once \"released\" is true and \"repo\" names its weights. Qwen4-35B-A3B is released (2026-12-03): unsloth's GGUFs (\"gguf\": repo + revision pinned) - each unsloth quant a folder of two files, the model and its n-gram (engram) table; a quant whose files are not that pair says what each file is in \"roles\" (\"header\": metadata only, \"model\": weights, \"table\": the n-gram table alone, \"model+table\": weights and the table, whose bytes are \"engram_bytes\") - ggml-org's Q8_0 since its 2026-12-04 re-upload: a header shard, then the table and part of the weights, then the rest, the table read on demand from RAM / the page cache, never VRAM; \"engram\": the same table at other precisions, optional swaps (unsloth's engram/README.md: a quant needs none of them); \"mtp\": the MTP drafter, a file of its own (\"drafting\": false until the engine drafts with it); \"mmproj\": the picture tower, downloaded while \"pictures\" is true (read by vision-qfn); sizes and sha256 from the Hugging Face tree at the pinned revision. Unreleased models (\"released\": false) are made by tools/qwen4_dayone.py (convert at llama.cpp PR 33626, quantize: \"bpw\" sizes them) - added here only when the compiled engine can run their sizes. \"ladder\": the setup's quant menu, one pick per card size, checked against the fit by tools/test_setup_qwen4.py; \"aliases\": short names for --qwen4-quant. \"default_context\": the quant menu's basis; the setup's context default is tools/qwen4_fit.py default_context() - the largest of \"contexts\" the quant runs at (its weights and the resident K/V window, --kv-resident's newest 32768 cells, on the cards) and a full conversation's int8 K/V (the QSA layers x 1,056 B a token, ~10.3 GiB at 1M) pinned in the RAM the CPU-side experts, the n-gram table and 8 GB leave. The gguf revision is pinned to unsloth's 2026-12-07 re-upload (the updated MTP draft layer built into every quant's shard 1, blk.40; the previous release's revision was 85a51187d937d87d799be9a10fa30732ee31432c, same sizes, new MTP bytes only): --update grafts the new blk.40 bytes into files of that previous revision (tools/qwen4_graft.py, ported from the repo's MTP/graft_mtp.py, Apache-2.0) instead of re-downloading them.",
+ "llama_cpp": {
+  "pr": 33626,
+  "repo": "https://github.com/ggml-org/llama.cpp",
+  "commit": "c1ba741d4b2f9f4a05b3689f21ccfd74c59e3b06",
+  "fetch": "pull/33626/head",
+  "check": "conversion/qwen4exp.py registers Qwen4MoeForCausalLM and Qwen4ForCausalLM"
+ },
+ "license": "the Qwen4 license (named by the repo at release; the setup shows it)",
+ "sampling": {
+  "temperature": 1.0,
+  "top_p": 0.95,
+  "top_k": 20
+ },
+ "sampling_no_thinking": {
+  "temperature": 0.7,
+  "top_p": 0.8,
+  "top_k": 20,
+  "presence_penalty": 1.5
+ },
+ "effort": "high",
+ "contexts": [
+  32768,
+  65536,
+  131072,
+  262144,
+  524288,
+  1048576
+ ],
+ "default_context": 65536,
+ "models": {
+  "35b-a3b": {
+   "name": "Qwen4-35B-A3B",
+   "repo": "Qwen/Qwen4-35B-A3B",
+   "revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+   "released": true,
+   "license": "apache-2.0",
+   "kind": "moe",
+   "architectures": [
+    "Qwen4MoeForConditionalGeneration",
+    "Qwen4MoeForCausalLM"
+   ],
+   "params_b": 35,
+   "active_b": 3,
+   "engram_b": 20,
+   "geometry": {
+    "hidden_size": 2048,
+    "num_hidden_layers": 40,
+    "num_experts": 256,
+    "num_experts_per_tok": 8,
+    "moe_intermediate_size": 512,
+    "shared_expert_intermediate_size": 512,
+    "full_attention_interval": 4,
+    "hc_lowrank": 256,
+    "ple_layer_ids": [
+     2
+    ]
+   },
+   "gguf": {
+    "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    "revision": "400b9113d44de8dfb8541a690aebbeaf8f597d3b",
+    "license": "apache-2.0"
+   },
+   "quants": {
+    "ud-iq1_s": {
+     "type": "UD-IQ1_S",
+     "folder": "UD-IQ1_S",
+     "files": {
+      "Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf": [
+       9752076384,
+       "4356054864a5999aabbf931e13198f0c05bc3e9a65f95ab625caa412a2ce25ee"
+      ],
+      "Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf": [
+       11520258240,
+       "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      ]
+     }
+    },
+    "ud-iq1_m": {
+     "type": "UD-IQ1_M",
+     "folder": "UD-IQ1_M",
+     "files": {
+      "Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf": [
+       10825818208,
+       "0853d8fb30bf39283ae641ace1a882db3525618c7a3e08c0dd56c9d4655810fe"
+      ],
+      "Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.gguf": [
+       11520258240,
+       "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      ]
+     }
+    },
+    "ud-iq2_xxs": {
+     "type": "UD-IQ2_XXS",
+     "folder": "UD-IQ2_XXS",
+     "files": {
+      "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf": [
+       11876524128,
+       "a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b"
+      ],
+      "Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf": [
+       11520258240,
+       "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      ]
+     }
+    },
+    "ud-iq2_xs": {
+     "type": "UD-IQ2_XS",
+     "folder": "UD-IQ2_XS",
+     "files": {
+      "Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf": [
+       12954108000,
+       "790e2aa968be66f52fd0a0c0d34d41f7f4c1695e63bdb6e72212027076a2b155"
+      ],
+      "Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf": [
+       11520258240,
+       "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      ]
+     }
+    },
+    "ud-iq2_s": {
+     "type": "UD-IQ2_S",
+     "folder": "UD-IQ2_S",
+     "files": {
+      "Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf": [
+       14020075616,
+       "b3564a9210e118b22a3062d741ab28a8e1038f6a94ae9b8e0ae3217cb368f8c4"
+      ],
+      "Qwen4-35B-A3B-UD-IQ2_S-00002-of-00002.gguf": [
+       11520258240,
+       "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      ]
+     }
+    },
+    "ud-iq2_m": {
+     "type": "UD-IQ2_M",
+     "folder": "UD-IQ2_M",
+     "files": {
+      "Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf": [
+       15092736096,
+       "8d1e8959bfc6d8311ddb67caf71b3334fccff0d74550abccf89b92babd1327cd"
+      ],
+      "Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf": [
+       11520258240,
+       "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      ]
+     }
+    },
+    "ud-q2_k_xl": {
+     "type": "UD-Q2_K_XL",
+     "folder": "UD-Q2_K_XL",
+     "files": {
+      "Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf": [
+       16161538144,
+       "f24fad17c2c44302e95b501338790ab60b71da283e91460c4222a420cf01d406"
+      ],
+      "Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf": [
+       11520258240,
+       "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      ]
+     }
+    },
+    "ud-iq3_xxs": {
+     "type": "UD-IQ3_XXS",
+     "folder": "UD-IQ3_XXS",
+     "files": {
+      "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf": [
+       17214963808,
+       "baf836c679dd4613b4a91948a70e9aa7ca7ce4f5195083f9e46b60b6c0cd9f30"
+      ],
+      "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf": [
+       11520258240,
+       "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      ]
+     }
+    },
+    "ud-iq3_s": {
+     "type": "UD-IQ3_S",
+     "folder": "UD-IQ3_S",
+     "files": {
+      "Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf": [
+       18288935008,
+       "f90fbe8b2910dab37fb5302320f68282c760370834011f3b914f07641f02380b"
+      ],
+      "Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf": [
+       11520258240,
+       "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      ]
+     }
+    },
+    "ud-q3_k_xl": {
+     "type": "UD-Q3_K_XL",
+     "folder": "UD-Q3_K_XL",
+     "files": {
+      "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf": [
+       19360743520,
+       "8f74f0d5a9dda914c5dc2046249002d529cdbb84155559514921779d68b61810"
+      ],
+      "Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf": [
+       11520258240,
+       "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      ]
+     }
+    },
+    "ud-iq4_xs": {
+     "type": "UD-IQ4_XS",
+     "folder": "UD-IQ4_XS",
+     "files": {
+      "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf": [
+       20516282464,
+       "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"
+      ],
+      "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf": [
+       11520258240,
+       "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      ]
+     }
+    },
+    "ud-iq4_nl": {
+     "type": "UD-IQ4_NL",
+     "folder": "UD-IQ4_NL",
+     "files": {
+      "Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf": [
+       21581766752,
+       "4bf992f33edca0846495fd2ca4cf2ebd1bebca039447bebeb0d990d816b6d119"
+      ],
+      "Qwen4-35B-A3B-UD-IQ4_NL-00002-of-00002.gguf": [
+       11520258240,
+       "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      ]
+     }
+    },
+    "ud-q4_k_s": {
+     "type": "UD-Q4_K_S",
+     "folder": "UD-Q4_K_S",
+     "files": {
+      "Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf": [
+       22655508576,
+       "abc32169ddeeec56f2a246a9372d2456ffe03073b5ef0fd901a9f38fe77f3080"
+      ],
+      "Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf": [
+       11520258240,
+       "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      ]
+     }
+    },
+    "ud-q4_k_m": {
+     "type": "UD-Q4_K_M",
+     "folder": "UD-Q4_K_M",
+     "files": {
+      "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf": [
+       23664328800,
+       "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433"
+      ],
+      "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf": [
+       11520258240,
+       "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      ]
+     }
+    },
+    "ud-q4_k_xl": {
+     "type": "UD-Q4_K_XL",
+     "folder": "UD-Q4_K_XL",
+     "files": {
+      "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": [
+       24719106144,
+       "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"
+      ],
+      "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf": [
+       11520258240,
+       "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      ]
+     }
+    },
+    "ud-q5_k_s": {
+     "type": "UD-Q5_K_S",
+     "folder": "UD-Q5_K_S",
+     "files": {
+      "Qwen4-35B-A3B-UD-Q5_K_S-00001-of-00002.gguf": [
+       25898205792,
+       "e65c5fe755ffb60147fd533a185d310a0a25d09237537dd8081a0d8595401f46"
+      ],
+      "Qwen4-35B-A3B-UD-Q5_K_S-00002-of-00002.gguf": [
+       15360344256,
+       "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e"
+      ]
+     }
+    },
+    "ud-q5_k_m": {
+     "type": "UD-Q5_K_M",
+     "folder": "UD-Q5_K_M",
+     "files": {
+      "Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf": [
+       27017822816,
+       "c771c1adb2327a9948a272853e727b2e416a2e8f05b1f2dd4dfc73a9cb05db5d"
+      ],
+      "Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf": [
+       15360344256,
+       "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e"
+      ]
+     }
+    },
+    "ud-q5_k_xl": {
+     "type": "UD-Q5_K_XL",
+     "folder": "UD-Q5_K_XL",
+     "files": {
+      "Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf": [
+       27838636640,
+       "22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3"
+      ],
+      "Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf": [
+       15360344256,
+       "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e"
+      ]
+     }
+    },
+    "ud-q6_k": {
+     "type": "UD-Q6_K",
+     "folder": "UD-Q6_K",
+     "files": {
+      "Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf": [
+       29186981984,
+       "7a514ffeccea084e8e3713aac9b63f0df1d14c39b2aa806b845ae2645d4d550a"
+      ],
+      "Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf": [
+       21760487616,
+       "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+      ]
+     }
+    },
+    "ud-q6_k_xl": {
+     "type": "UD-Q6_K_XL",
+     "folder": "UD-Q6_K_XL",
+     "files": {
+      "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf": [
+       30450999392,
+       "106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33"
+      ],
+      "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf": [
+       21760487616,
+       "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+      ]
+     }
+    },
+    "ud-q8_k_xl": {
+     "type": "UD-Q8_K_XL",
+     "folder": "UD-Q8_K_XL",
+     "files": {
+      "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf": [
+       40530169952,
+       "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8"
+      ],
+      "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf": [
+       21760487616,
+       "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+      ]
+     }
+    },
+    "q8_0": {
+     "type": "Q8_0",
+     "folder": "",
+     "repo": "ggml-org/Qwen4-35B-A3B-GGUF",
+     "revision": "06c1bf24df22f0045948928730f4ac8169a81f30",
+     "files": {
+      "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf": [
+       10948032,
+       "b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97"
+      ],
+      "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf": [
+       42619392576,
+       "3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7"
+      ],
+      "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf": [
+       6373625248,
+       "1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d"
+      ]
+     },
+     "roles": {
+      "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf": "header",
+      "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf": "model+table",
+      "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf": "model"
+     },
+     "engram_bytes": 11520258048,
+     "mtp_in_file": false,
+     "kld": "0.036 (94.0 % same top token, ggml-org's README)"
+    }
+   },
+   "default_quant": "ud-q4_k_xl",
+   "ladder": [
+    {
+     "quant": "ud-iq1_m",
+     "card_gb": 8
+    },
+    {
+     "quant": "ud-iq2_xxs",
+     "card_gb": 12
+    },
+    {
+     "quant": "ud-iq2_m",
+     "card_gb": 16
+    },
+    {
+     "quant": "ud-iq3_xxs",
+     "card_gb": 20
+    },
+    {
+     "quant": "ud-q4_k_xl",
+     "card_gb": 24
+    },
+    {
+     "quant": "ud-q6_k",
+     "card_gb": 32
+    },
+    {
+     "quant": "q8_0",
+     "card_gb": null
+    }
+   ],
+   "aliases": {
+    "q4": "ud-q4_k_xl",
+    "q6": "ud-q6_k",
+    "q8": "q8_0",
+    "q2": "ud-iq2_m",
+    "q3": "ud-iq3_xxs",
+    "q1": "ud-iq1_m"
+   },
+   "mtp": {
+    "folder": "MTP",
+    "files": {
+     "mtp-Qwen4-35B-A3B-Q8_0.gguf": [
+      2006805984,
+      "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"
+     ]
+    }
+   },
+   "dmtp": {
+    "repo": "Piggy12/Qwen4-35B-A3B-dmtp",
+    "revision": "dfa64aaed366e4e7082ab7959e0b1bd47c29d3fe",
+    "license": "apache-2.0",
+    "folder": "DMTP",
+    "files": {
+     "config.json": [
+      5154,
+      "2c94bf59925f95942182737c0875e79b4a50ddf47cdbf02ad842a7db7e57eaaa"
+     ],
+     "model.safetensors": [
+      717727840,
+      "63b3df9128975077d50b8242fa595bb0608e8fea17b44f04013b424acfbe4c6a"
+     ]
+    }
+   },
+   "mmproj": {
+    "folder": "",
+    "files": {
+     "mmproj-F16.gguf": [
+      899283200,
+      "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"
+     ]
+    }
+   },
+   "engram": {
+    "folder": "engram",
+    "files": {
+     "Qwen4-35B-A3B-engram-BF16.gguf_file": [
+      40960917696,
+      "a58ad32bc6398722fb79ea3a67f3cce6ac43888cec3842aefd0e10d52016a68f"
+     ],
+     "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file": [
+      11520258240,
+      "da740466adc6ca45106b7bb1612a6f47be3c0079364be382c299aa001287ba2b"
+     ],
+     "Qwen4-35B-A3B-engram-Q5_1.gguf_file": [
+      15360344256,
+      "00cb6246372f4365b26eeda2fbda9c73f3a4292477e856be90e61aaf5759d0ae"
+     ],
+     "Qwen4-35B-A3B-engram-Q8_0.gguf_file": [
+      21760487616,
+      "0d6fdae2bf06db3dc0275cc307f147b2b4f74d0c1406f22713a6ee45ce4e31ec"
+     ]
+    }
+   },
+   "drafting": true,
+   "pictures": true
+  }
+ }
+}
