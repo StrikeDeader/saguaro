@@ -692,7 +692,7 @@ class StampCoversTheTree(unittest.TestCase):
     def test_every_compiled_folder_is_in_the_list(self):
         need = {"maya": ("src", "include", "runtime"), "maya-ds4": ("src", "include", "runtime"),
                 "saguaro-model": ("src", "include", "runtime", "app", "models/nemochonk", "models/glimmer"),
-                "saguaro-qfn": ("include", "runtime", "engines/qfn/src", "engines/qfn/include")}
+                "saguaro-qfn": ("src", "include", "runtime", "engines/qfn/src", "engines/qfn/include")}
         for target, parts in need.items():
             for part in parts:
                 self.assertTrue((self.REPO / part).is_dir(), part)
@@ -702,7 +702,7 @@ class StampCoversTheTree(unittest.TestCase):
         import re
         s = (self.REPO / "engines" / "qfn" / "CMakeLists.txt").read_text(encoding="utf-8")
         s = re.sub(r"(?m)^\s*#.*$", "", s)
-        tops = {m.split("/")[0] for m in re.findall(r"include_directories\([^)]*?\.\./\.\./([A-Za-z_][\w/]*)\)", s)}
+        tops = {m.split("/")[0] for m in re.findall(r'include_directories\([^)]*?\.\./\.\./([A-Za-z_][\w/]*)"?\)', s)}
         self.assertTrue(tops)
         self.assertLessEqual(tops, set(BS.ENGINE_STAMP_INPUTS["saguaro-qfn"]))
 
