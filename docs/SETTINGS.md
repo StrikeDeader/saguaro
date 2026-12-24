@@ -2360,6 +2360,7 @@ untested and refused unless this is set when the setup or `--check` runs (in the
 | Variable | Default | What it does |
 |---|---|---|
 | `SAGUARO_HIP_ALLOW_ROCM6` | unset (ROCm 6 refused) | `1`: the setup goes on with a ROCm 6.x, with a warning (untested: the build or the engine may fail); the build then takes hipBLAS 2's `HIPBLAS_V2` API and leaves out `hipblasSetWorkspace`, which hipBLAS 2 does not have |
+| `SAGUARO_HIP_COPY_STAMP` | on | AMD on Linux, the Qwen engine: ROCm's runtime stamps each copy with its times, so it marks the copy finished and reuses its signal; without it the engine's RAM grows by about 10 MB an answer. `0` turns it off |
 
 ## Qwen3.8-Flash-Next (saguaro-qfn)
 

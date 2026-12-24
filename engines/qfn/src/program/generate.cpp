@@ -273,6 +273,9 @@ namespace strata::metal_engine { void set_model_shard(const char* shard1); void 
 
 #include <array>
 #include <chrono>
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 #include <csignal>
 #include <algorithm>
 #include <memory>
@@ -539,6 +542,25 @@ cudaError_t adapt_copy_h2d(void* dst, const void* src, size_t bytes, cudaStream_
     }
 #endif
     return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, st);
+}
+// AMD on Linux: copies carry a timestamp, kernels do not.  ROCm's runtime (7.1, rocvirtual.cpp ActiveSignal) reuses a
+// stream's signals only past ones it marked done, and a plain copy that finished before anyone waited on it is never
+// marked: from then on every command with a signal adds one for good (about 12 MB of RAM an answer).  A stamped copy
+// is marked.  The runtime asks its tracer callback which kinds of command to stamp (0 = yes): copies (operation 1) only.
+// SAGUARO_HIP_COPY_STAMP=0 turns it off; a profiler that registers its own callback later replaces this one.
+void hip_stamp_copies() {
+#if (defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)) && !defined(_WIN32)
+    const char* e = std::getenv("SAGUARO_HIP_COPY_STAMP");
+    if (e != nullptr && e[0] == '0') return;
+    using Callback = int (*)(int domain, uint32_t operation, void* data);
+    auto* reg = reinterpret_cast<void (*)(Callback)>(dlsym(RTLD_DEFAULT, "hipRegisterTracerCallback"));
+    if (reg == nullptr) {
+        std::fprintf(stderr, "saguaro: AMD: this ROCm has no tracer callback: the engine's RAM may grow with every answer\n");
+        return;
+    }
+    reg([](int domain, uint32_t operation, void*) { return domain == 2 && operation == 1 ? 0 : 1; });
+    std::fprintf(stderr, "saguaro: AMD: copies carry a timestamp, so ROCm reuses its signals\n");
+#endif
 }
 int pin_blobs(std::vector<std::pair<uintptr_t, uintptr_t>> r, std::vector<void*>& live) {
     int failed = 0;   // ranges left pageable (a copy from them still works, through the driver's staging)
@@ -2831,6 +2853,7 @@ int main(int argc, char** argv) {
 #define SAGUARO_BUILD_STAMP "unknown"
 #endif
     std::fprintf(stderr, "saguaro: build stamp %s\n", SAGUARO_BUILD_STAMP);
+    hip_stamp_copies();
 #if (defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)) && !defined(_WIN32)
     // AMD, a file-backed arena (SAGUARO_ARENA_MMAP): ROCclr copies a pageable source of 1 MiB or more by locking its
     // pages in place (a GPU userptr), and keeps them - so every expert the VRAM fill copied from the mapped

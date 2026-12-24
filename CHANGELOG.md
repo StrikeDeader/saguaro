@@ -135,9 +135,9 @@ on every host, not release candidates.
   several cards, freed checkpoints. They are now bounded, named in the "host RAM ledger" log line, and given back
   before any expert, chat or context memory when RAM is short.
   On AMD cards under Linux a fourth one grew by about 10 MB an answer inside ROCm's own runtime: its list of finished
-  commands was never reused (12.8 million entries after 900 answers). The Qwen engine now starts with
-  `GPU_FORCE_BLIT_COPY_SIZE=1048576`: on an RX 9070 XT its RAM no longer grew over 500 answers, at the same
-  speed. Not measured with several AMD cards. A value you set yourself is kept.
+  commands was never reused (12.8 million entries after 900 answers). The Qwen engine now has the runtime stamp its
+  copies, which marks them finished. On an RX 9070 XT speed stayed the same. Not measured with several AMD cards.
+  `SAGUARO_HIP_COPY_STAMP=0` turns it off.
 - **A saved chat could be written over by a new one** (since 1.3.11). When a new chat opened with the same text as the
   chat its slot held (the same first message or system prompt), the engine took it for that chat gone back to its start:
   it dropped the rest and saved the new chat into its file. Now a request that would drop more than half of a chat is
