@@ -691,7 +691,7 @@ class StampCoversTheTree(unittest.TestCase):
 
     def test_every_compiled_folder_is_in_the_list(self):
         need = {"maya": ("src", "include", "runtime"), "maya-ds4": ("src", "include", "runtime"),
-                "saguaro-model": ("src", "include", "runtime", "app", "models"),
+                "saguaro-model": ("src", "include", "runtime", "app", "models/nemochonk", "models/glimmer"),
                 "saguaro-qfn": ("include", "runtime", "engines/qfn/src", "engines/qfn/include")}
         for target, parts in need.items():
             for part in parts:
@@ -713,8 +713,23 @@ class StampCoversTheTree(unittest.TestCase):
 
     def test_setups_own_source_list_names_the_same_folders(self):
         import setup as SU
-        for part in ("src", "include", "runtime", "app", "models", "engines/qfn/src", "engines/qfn/include"):
+        for part in ("src", "include", "runtime", "app", "models/nemochonk", "models/glimmer", "engines/qfn/src", "engines/qfn/include"):
             self.assertIn(part, SU.ENGINE_SOURCES)
+
+    def test_no_list_reaches_the_downloaded_models(self):
+        """An install keeps its models in models/<name>: a list that names models/ reads every one of them into memory
+        at each start (2026-12-24: 56 GB on a 91 GB PC, the server never answered)."""
+        import setup as SU
+        lists = dict(BS.ENGINE_STAMP_INPUTS, setup=SU.ENGINE_SOURCES)
+        for name, parts in lists.items():
+            for part in parts:
+                self.assertNotIn(part.rstrip("/"), ("", ".", "models"), name)
+        with tempfile.TemporaryDirectory(dir=_scratch_root()) as d:
+            root = _fake_tree(Path(d))
+            was = {t: BS.compute_stamp(root, t, {}) for t in BS.ENGINE_STAMP_INPUTS}
+            (root / "models" / "Some-Model").mkdir(parents=True)
+            (root / "models" / "Some-Model" / "x.gguf").write_bytes(b"weights")
+            self.assertEqual(was, {t: BS.compute_stamp(root, t, {}) for t in BS.ENGINE_STAMP_INPUTS})
 
     def test_a_change_under_runtime_moves_the_stamp(self):
         with tempfile.TemporaryDirectory(dir=_scratch_root()) as d:

@@ -54,7 +54,7 @@ ENGINE_STAMP_INPUTS = {
     "maya-metal": TOP_ENGINE_TREE,
     "saguaro-ik2": TOP_ENGINE_TREE,
     "saguaro-ling": TOP_ENGINE_TREE,
-    "saguaro-model": TOP_ENGINE_TREE + ("app", "models"),   # (the model host: NemoChonk, Glimmer)
+    "saguaro-model": TOP_ENGINE_TREE + ("app", "models/nemochonk", "models/glimmer"),   # (the model host: NemoChonk, Glimmer)
     "saguaro-qfn": ("CMakeLists.txt", "cmake", "include", "runtime",
                     "engines/qfn/CMakeLists.txt", "engines/qfn/cmake",
                     "engines/qfn/src", "engines/qfn/include",
