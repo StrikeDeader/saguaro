@@ -1303,6 +1303,22 @@ int64_t pieces_backed_cells(const HostPool& p) {
 // engine.  A refusal here is the refused pin the callers already handle: the idle conversations and the
 // conversation cache give way (ram_reclaim), the fit retries, and only when nothing is left does THAT request end
 // with the numbers (D-053/D-054).  `gate` false: the load's first step (no reserve check - the load has its own).
+// fix-host-grow-need: the refusal's pair (the "grows by" / "may not grow" lines below) is said once when the
+// wait begins and at most every 10 s while the refusals go on - a held slot's grow is refused and retried every
+// pump tick, and on ref/paul-0421.log's gate the pair printed ~900 times in a second.  A grow that makes it
+// (qsa_host_grow_step's success) resets the gate: the next wait says its pair at once.
+namespace {
+std::mutex g_pair_mu;
+strata::core::host_grow::RefusalPair g_pair;
+int64_t pair_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+void pair_reset() {
+    std::lock_guard<std::mutex> lk(g_pair_mu);
+    g_pair.reset();
+}
+}  // namespace
 bool host_make_room(uint64_t bytes, bool gate) {
     static const uint64_t ask_reserve = [] {
         const char* v = std::getenv("SAGUARO_HOST_GROW_RESERVE_MIB");
@@ -1316,23 +1332,40 @@ bool host_make_room(uint64_t bytes, bool gate) {
     const std::optional<uint64_t> av = rd->available;
     uint64_t got = 0;
     const uint64_t ask = strata::core::host_grow::ask(av, bytes, std::max(ask_reserve, reserve));
-    if (ask > 0) {
-        got = host_relief(ask);
+    if (ask > 0) got = host_relief(ask);
+    // (the give-way ran whatever the verdict says; the LINES ride the verdict: the "grows by" line as today
+    //  when the grow may go on, and with the refusal's pair below when it may not)
+    const auto say_grows = [&] {
         std::fprintf(stderr, "saguaro: KV streaming: the host copy grows by %.2f GiB with %.2f GiB of RAM available: the "
                              "expert RAM tier gave %.2f GiB back (%.2f asked)\n", (double) bytes / 1073741824.0,
                      (double) *av / 1073741824.0, (double) got / 1073741824.0, (double) ask / 1073741824.0);
+    };
+    if (!gate) {
+        if (ask > 0) say_grows();
+        return true;
     }
-    if (!gate) return true;
     const std::optional<uint64_t> after = got > 0 ? available_host_bytes() : av;
     const strata::core::host_grow::Verdict v = strata::core::host_grow::judge(after, bytes, reserve);
-    if (v.fits) return true;
-    std::fprintf(stderr, "saguaro: KV streaming: the host copy may not grow by %.2f GiB: %.2f GiB of RAM available after "
-                         "the give-way (%.2f GiB given), short by %.2f GiB under the host reserve of %.2f GiB (D-019: "
-                         "max(4 GiB, 10 %% of %.2f GiB)) - refused before the kernel's OOM killer would act; the idle "
-                         "conversations give way next, then this request ends with these numbers (D-053/D-054)\n",
-                 (double) bytes / 1073741824.0, after ? (double) *after / 1073741824.0 : 0.0,
-                 (double) got / 1073741824.0, (double) v.short_by / 1073741824.0, (double) reserve / 1073741824.0,
-                 (double) rd->limit / 1073741824.0);
+    if (v.fits) {
+        if (ask > 0) say_grows();
+        return true;
+    }
+    {   // (fix-host-grow-need: the pair, once per wait then at most every 10 s - the refusals go on, the
+         //  waiting slot's BWAIT and the engine's lines carry the state; this is the diagnostic beside them)
+        std::lock_guard<std::mutex> lk(g_pair_mu);
+        const int64_t now = pair_now_ms();
+        if (g_pair.due(now)) {
+            g_pair.say(now);
+            say_grows();
+            std::fprintf(stderr, "saguaro: KV streaming: the host copy may not grow by %.2f GiB: %.2f GiB of RAM available after "
+                             "the give-way (%.2f GiB given), short by %.2f GiB under the host reserve of %.2f GiB (D-019: "
+                             "max(4 GiB, 10 %% of %.2f GiB)) - refused before the kernel's OOM killer would act; the idle "
+                             "conversations give way next, then this request ends with these numbers (D-053/D-054)\n",
+                         (double) bytes / 1073741824.0, after ? (double) *after / 1073741824.0 : 0.0,
+                         (double) got / 1073741824.0, (double) v.short_by / 1073741824.0, (double) reserve / 1073741824.0,
+                         (double) rd->limit / 1073741824.0);
+        }
+    }
     return false;
 }
 }  // namespace
@@ -1700,6 +1733,7 @@ static bool qsa_host_grow_step(const QsaState& st, int64_t cells) {
             return false;
         }
         g_host_failed = false;
+        pair_reset();   // (fix-host-grow-need: the grow made it - the next wait says its refusal pair at once)
         return true;
     }
     // hang-2111 follow-up 2: bounded step - one call pins at most SAGUARO_KV_HOST_PIN_STEP_MIB of NEW pieces.
@@ -1791,6 +1825,7 @@ static bool qsa_host_grow_step(const QsaState& st, int64_t cells) {
                     host_arena().note_registered(p.base + p.off[i], (uint64_t) p.pinned[i] * kHostPiece);   //  arena's are contiguous from the run's base)
             strata::core::progress_beat();   // hang-2111: a finished pieces step beats (the prefix cycle's note)
             g_host_failed = false;
+            pair_reset();   // (fix-host-grow-need: the grow made it - the next wait says its refusal pair at once)
             return true;
         }
         uint64_t need = 0;   // the bytes this grow still wants (what a give-way must free at least)

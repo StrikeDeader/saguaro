@@ -34,6 +34,19 @@ inline bool refused_grow(const std::string& e) {
     return e.find("host copy is not backed") != std::string::npos;
 }
 
+/// fix-host-grow-need: the pace of the grow's refusal pair - the "the host copy grows by ... / the host copy
+/// may not grow ..." lines (layer.cpp's host_make_room).  ref/paul-0421.log: a held slot's grow is refused and
+/// retried every pump tick - the pair printed ~900 times in a second around one slot's wait.  The pair is said
+/// once when the wait begins (the gate's `last` is 0: never said, or reset by a grow that made it) and at most
+/// every kRefusalPairMs while the refusals go on.  Pure: the caller keeps the stamp (and the lock around it).
+inline constexpr int64_t kRefusalPairMs = 10000;
+struct RefusalPair {
+    int64_t last = 0;   ///< ms (steady) of the last say; 0: never - the next refusal says its pair at once
+    bool due(int64_t now_ms) const { return last == 0 || now_ms - last >= kRefusalPairMs; }
+    void say(int64_t now_ms) { last = now_ms; }
+    void reset() { last = 0; }   ///< a grow made it: the next wait says its pair at once
+};
+
 /// D-019's host reserve for a machine whose RAM limit (min(MemTotal, cgroup)) is `limit`.
 inline uint64_t reserve_bytes(uint64_t limit) { return std::max(kReserveFloorBytes, limit / 10); }
 
