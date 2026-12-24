@@ -14,7 +14,7 @@ so the grow at the edge is refused.  The helper dies with this script, and the k
   B2  alone, RAM never back: after 120 s this answer ends with the figures, the engine answers the next request
   C   two answers, one at the edge: the other keeps streaming
   D   the client leaves during the wait: the slot ends at once, the next request runs
-  E   A at the next edge (163840), and at 131072 with SAGUARO_KV_HOST_PREFIX=1
+  E   A at a later edge (167936), and at 135168 with SAGUARO_KV_HOST_PREFIX=1
   F   control on --base-exe: "host copy is not backed" ends the engine (the bug)
   G   no pressure: the same greedy prompt on both engines, text and tok/s
 
@@ -39,8 +39,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cardrun                     # noqa: E402
 
-EDGE, NEXT_EDGE = 131072, 163840
-BEFORE = 470                       # the prompt ends this many tokens before the edge: time to take the RAM
+EDGE, NEXT_EDGE = 135168, 167936    # K/V grow steps (4096 cells)
+BEFORE = 4104                      # an admission backs a whole step past its prompt, so the answer must write this many
+ANSWER = 6000
 RESERVE_MIB = 4096
 HOLD_MIB = RESERVE_MIB - 200       # MemAvailable while the RAM is held
 FLOOR_MIB = 2560                   # the helper lets go of everything under this
@@ -269,7 +270,7 @@ WAITS = r"slot \d+ waits at \d+ tokens"
 
 
 def at_the_edge(run: Run, edge: int, seed: str) -> Answer:
-    ans = Answer(run.a.port, conversation(run.a.port, edge - BEFORE, seed), 1500)
+    ans = Answer(run.a.port, conversation(run.a.port, edge - BEFORE, seed), ANSWER)
     ans.start()
     ans.wait_tokens(1, 3600)
     return ans
@@ -287,8 +288,9 @@ def part_a(run: Run, edge: int = EDGE) -> list:
     bad = common_faults(log, 900)
     if "gives its pinned RAM back" not in log and "parks its" not in log:
         bad.append("the idle conversation did not give its RAM (was the grow refused at all? see engine.log)")
-    if ans.is_alive() or ans.error or len(ans.at) < BEFORE + 200:
-        bad.append(f"the answer did not go on past the edge: {len(ans.at)} tokens, {ans.error}")
+    backed = [int(x) for x in re.findall(r"the host copy backs (\d+) cells", log)]
+    if ans.is_alive() or ans.error or max(backed, default=0) <= edge:
+        bad.append(f"the answer did not go on past the edge: {len(ans.at)} pieces, finish {ans.finish}, {ans.error}")
     return bad
 
 
@@ -328,7 +330,7 @@ def part_b(run: Run, back_after: float | None) -> list:
 
 
 def part_c(run: Run) -> list:
-    other = Answer(run.a.port, conversation(run.a.port, 4000, "other"), 6000)
+    other = Answer(run.a.port, conversation(run.a.port, 4000, "other"), 16000)
     mark = run.mark()
     ans = at_the_edge(run, EDGE, "edge")
     other.start()
