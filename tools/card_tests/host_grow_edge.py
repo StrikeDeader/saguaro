@@ -14,7 +14,7 @@ so the grow at the edge is refused.  The helper dies with this script, and the k
   B2  alone, RAM never back: after 120 s this answer ends with the figures, the engine answers the next request
   C   two answers, one at the edge: the other keeps streaming
   D   the client leaves during the wait: the slot ends at once, the next request runs
-  E   A at a later edge (167936), and at 135168 with SAGUARO_KV_HOST_PREFIX=1
+  E   A at the next edge (163840), and at 131072 with SAGUARO_KV_HOST_PREFIX=1
   F   control on --base-exe: "host copy is not backed" ends the engine (the bug)
   G   no pressure: the same greedy prompt on both engines, text and tok/s
 
@@ -39,7 +39,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cardrun                     # noqa: E402
 
-EDGE, NEXT_EDGE = 135168, 167936    # K/V grow steps (4096 cells)
+EDGE, NEXT_EDGE = 131072, 163840    # the host copy grows in steps of 32768 cells
 BEFORE = 4104                      # an admission backs a whole step past its prompt, so the answer must write this many
 ANSWER = 6000
 RESERVE_MIB = 4096
