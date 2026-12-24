@@ -27,6 +27,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -179,7 +180,14 @@ def main(argv: list) -> int:
                                      "chat_template_kwargs": {"enable_thinking": False}})
         text, finish, _ = cardrun.answer_of(reply)
         res["answered"], res["tail"] = bool(text), text[-40:]
-        res["after"] = vram_used(a.port)
+        # the engine renews its /metrics figure at most every SAGUARO_VRAM_REPORT_S (5 s): a grow just before the
+        # answer's end shows in the next one
+        end = time.time() + 12
+        while True:
+            res["after"] = vram_used(a.port)
+            if not (res["before"] and res["after"]) or res["after"]["used"] > res["before"]["used"] or time.time() > end:
+                break
+            time.sleep(1)
         # both logs: an engine says its elastic words on its own stderr, and a NOTE wire line (hy4's
         # "elastic KV rows off") reaches the serve log as "[saguaro] ..." instead
         res["evidence"] = elastic_evidence(srv.read_engine_log() + "\n" + srv.read_serve_log())
