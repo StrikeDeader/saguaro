@@ -21018,6 +21018,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             // over (what its own session file holds is the conversation it kept before)
             std::string src_note;
             bool src_copy = false;
+            bool other_conv = false;              // it only opens like the slot's conversation (slot_leaves_conversation)
             int yarn_to = 0;                      // SAGUARO_YARN_ELASTIC: its level from the first read on
             bool yarn_mv = false;                 //   reached from plain at `resume` (moved at the set-up)
             bool started = false, have_ck = false;
@@ -21831,9 +21832,12 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (sdir || conversations.enabled()) {
                 const auto t_sd = Clock::now();
                 struct NoteAt { std::function<void()> f; ~NoteAt() { f(); } } sd_note{[&] { note("its old conversation saved", t_sd); }};
-                bool from_this = false;
+                int64_t from_at = 0;
                 for (const ConvCheckpoint& c : sl.checks)
-                    from_this = from_this || (own_usable && own_pics(c.imgs, c.ids.size()) && pre(c.ids));
+                    if (own_usable && own_pics(c.imgs, c.ids.size()) && pre(c.ids)) from_at = std::max(from_at, (int64_t) c.ids.size());
+                j.other_conv = from_at > 0 && sl.cached && !strata::program::slot_ids_continue(next, sl.ids) &&
+                               strata::program::slot_leaves_conversation((int64_t) sl.ids.size(), from_at);
+                const bool from_this = from_at > 0 && !j.other_conv;
                 if (sl.cached && !sl.active && !strata::program::slot_ids_continue(next, sl.ids) && !from_this) {
                     if (!pipe_drain()) return AdmEnd::fatal;
                     if (saved.serial != 0) conversations.guard(saved.serial);   // (it must not make room for this one)
@@ -22470,7 +22474,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             std::vector<ConvCheckpoint> grid = slot_grid_settle(sl.checks, j.resume, ids, j.imgs, j.grid_ck);   // SAGUARO_SLOT_GRID
             // P125v: a start copied in from another slot rewrote it, like the copy-in of the old way's admission
-            if (j.yarn_mv || j.resume <= 0 || j.src_copy) { turn_slot[(size_t) b].reset(); turn_slot[(size_t) b].adopt_clear(); }   // PLAN-p124a2: a restart rewrites the slot
+            if (j.yarn_mv || j.resume <= 0 || j.src_copy || j.other_conv) { turn_slot[(size_t) b].reset(); turn_slot[(size_t) b].adopt_clear(); }   // PLAN-p124a2: a restart rewrites the slot
             else turn_slot[(size_t) b].begin(j.resume);
             if (ckpt_pool.on())
                 for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
@@ -23176,7 +23180,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 j.gpart_ok.clear();
                 std::vector<ConvCheckpoint> grid = slot_grid_settle(sl.checks, j.resume, ids, j.imgs, grid_new);
                 // P125v: a start copied in from another slot rewrote it, like the copy-in of the old way's admission
-                if (j.yarn_mv || j.resume <= 0 || j.src_copy) { turn_slot[(size_t) b].reset(); turn_slot[(size_t) b].adopt_clear(); }   // PLAN-p124a2: a restart rewrites the slot
+                if (j.yarn_mv || j.resume <= 0 || j.src_copy || j.other_conv) { turn_slot[(size_t) b].reset(); turn_slot[(size_t) b].adopt_clear(); }   // PLAN-p124a2: a restart rewrites the slot
                 else turn_slot[(size_t) b].begin(j.resume);
                 if (ckpt_pool.on())
                     for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));

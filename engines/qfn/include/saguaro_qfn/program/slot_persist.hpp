@@ -27,4 +27,9 @@ inline bool slot_persist_wanted(bool cached, bool from_this_slot, const std::vec
     return true;
 }
 
+/// A request that starts from a checkpoint `at` tokens into the slot's conversation of `held` and drops more than half of
+/// it: another conversation that opens the same way (a shared system prompt or first message), not an edit of this one.
+/// The held one is saved as when any other conversation takes the slot, and its file is not written over.
+inline bool slot_leaves_conversation(int64_t held, int64_t at) { return at < held - at; }
+
 } // namespace strata::program

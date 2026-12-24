@@ -120,6 +120,10 @@ The 1.4 prereleases: the 1.4 rework, with no intended change in how a model answ
 on every host, not release candidates.
 
 **1.4.0-rc2 - fixed since rc1**
+- **A saved chat could be written over by a new one** (since 1.3.11). When a new chat opened with the same text as the
+  chat its slot held (the same first message or system prompt), the engine took it for that chat gone back to its start:
+  it dropped the rest and saved the new chat into its file. Now a request that would drop more than half of a chat is
+  another chat, and the old one is kept in RAM and on disk.
 - Setup and `--update` check the memory plan on the cards the config uses, not on every card in the PC. Before, a small
   second card (3 GB, for example) could end the setup with "this model cannot run on this machine", or stop an update.
 - Setup no longer stops on the context it recommended itself: Qwen4-35B-A3B on one NVIDIA card of 8, 10 or 12 GB with

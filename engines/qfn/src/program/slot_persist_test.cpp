@@ -4,6 +4,7 @@
 #include <cstdio>
 
 using strata::program::slot_ids_continue;
+using strata::program::slot_leaves_conversation;
 using strata::program::slot_persist_wanted;
 
 static int fails = 0;
@@ -34,6 +35,13 @@ int main() {
     CHECK(slot_persist_wanted(true, false, a, b, {&b, &a_turn, nullptr}));
     // shutdown: nothing comes next
     CHECK(slot_persist_wanted(true, false, a, none, {}));
+
+    // P40, 12-23: a second chat that opened like a saved 198,851-token one was written over its file
+    CHECK(slot_leaves_conversation(198851, 255));
+    CHECK(slot_leaves_conversation(8000, 3000));
+    // the last answers asked again, a tail rewritten: the same conversation
+    CHECK(!slot_leaves_conversation(198851, 190000));
+    CHECK(!slot_leaves_conversation(8000, 4000));
 
     if (fails == 0) std::printf("slot_persist_test: ok\n");
     return fails == 0 ? 0 : 1;
