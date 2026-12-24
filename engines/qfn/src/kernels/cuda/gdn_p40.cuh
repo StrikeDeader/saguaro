@@ -100,8 +100,11 @@ __global__ void __launch_bounds__(S * RG) gdn_step_p40(float* __restrict__ state
     }
 }
 
-inline bool gdn_p40_on() {   // a Pascal card, unless SAGUARO_GDN_P40=0
-    static const bool asked = [] { const char* v = std::getenv("SAGUARO_GDN_P40"); return v == nullptr || v[0] != '0'; }();
+inline bool gdn_p40_on() {   // a Pascal card, unless the gdn_p40 setting is off (was SAGUARO_GDN_P40=0)
+    // env-reads-1313-settings: the setting gdn_p40 now (the old env name still applies through the
+    // reader's shim); the store's default is on, the env-unset behaviour (global scope: this .cuh is
+    // included inside verify_kernels.cu's namespace, which takes the header at global scope)
+    static const bool asked = ::strata::core::kernel_switches().gdn_p40;
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
     int dev = 0, maj = 0;
     if (!asked || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;

@@ -178,8 +178,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_p40(const float* __restric
         for (int d = 0; d < CT; ++d) pa[h * HD + d] = acc[d][h];
 }
 
-inline bool attn_p40_on() {   // a Pascal card, unless SAGUARO_ATTN_P40=0
-    static const bool asked = [] { const char* v = std::getenv("SAGUARO_ATTN_P40"); return v == nullptr || v[0] != '0'; }();
+inline bool attn_p40_on() {   // a Pascal card, unless the attn_p40 setting is off (was SAGUARO_ATTN_P40=0)
+    static const bool asked = ::strata::core::kernel_switches().attn_p40;
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
     int dev = 0, maj = 0;
     if (G != 8) return false;   // Qwen4's eight query heads a key head: the value pass's split (four heads, two columns a thread)

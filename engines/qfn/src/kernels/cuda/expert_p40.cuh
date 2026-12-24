@@ -1,4 +1,9 @@
-// src/kernels/cuda/expert_p40.cuh - the Q5_K gate / up product of the Qwen4 experts for a P40, sm61_grp_kernel's values bit for bit.
+// src/kernels/cuda/expert_p40.cuh - the Q5_K gate / up and Q6_K gate / up and down products of the Qwen4 experts for a P40,
+// the pre-1.4 sm61_grp_kernel's values bit for bit (the reporter's issue #16 summation order - NOT row_dot's tree, so not
+// token-identical to SAGUARO_SM61_EXPERT_GRP=0's).  Since 1.4 (PLAN-sm61-q5k-q6k-experts) sm61_grp_kernel itself runs
+// row_dot's tree, and these kernels - which were measured faster than the smem-staged kernel they mirror - sit behind
+// the p40_expert setting, on by default again (D-063, issue #34): on it, they take the Q5_K / Q6_K gate/up and Q6_K
+// down calls with these (old) values; off it, sm61_grp_kernel takes them with row_dot's bits.
 // sm61_grp_kernel copies 16 rows to shared memory: 25 KB a block, so two blocks fit an SM and 16 of its 64 warps run - too few to
 // hide a DRAM load.  Here a lane takes its 16-byte pieces straight to registers (the next piece in flight while it computes on this
 // one), shared memory holds the activations only, and up to EB tokens of an expert share one read and one decode of its weights.
@@ -101,8 +106,10 @@ __device__ __forceinline__ void p40_q6_take(const uint32_t* v, int al, uint32_t*
     uint32_t c[5];
 #pragma unroll
     for (int i = 0; i < 5; ++i) c[i] = w1 ? v[i + 1] : v[i];
+    // 64-bit shifts, not __funnelshift_r (a CUDA-only intrinsic): the HIP build compiles this source too
+    // (sm61_expert_grp.cuh's Q6_K / Q8_0 branches, s2_expert_grouped.cu's load_x_chunk); odd is 0 or 16, < 32.
 #pragma unroll
-    for (int i = 0; i < 4; ++i) o[i] = __funnelshift_r(c[i], c[i + 1], odd);
+    for (int i = 0; i < 4; ++i) o[i] = (uint32_t) ((((unsigned long long) c[i + 1] << 32) | c[i]) >> odd);
 }
 __device__ __forceinline__ void p40_q6_load(const uint8_t* b, int h, int c, int q, P40Q6& r) {
     p40_q6_raw(b + 64 * h + 32 * c + 16 * q, r.v[0]);
@@ -264,7 +271,12 @@ __global__ void __launch_bounds__(NW * 32) p40_gu_q6_kernel(const unsigned long 
 
 // false: not this shape or type (sm61_grp_kernel takes it).  gy: the launch's group rows, 8 for a one-row window (an expert has one entry there)
 inline bool p40_expert_on() {
-    static const bool on = [] { const char* v = std::getenv("SAGUARO_P40_EXPERT"); return v == nullptr || v[0] != '0'; }();
+    static const bool on = [] {
+        // settings-1311-env-to-toml: the p40_expert setting (was SAGUARO_P40_EXPERT)
+        const bool yes = ::strata::core::kernel_switches().p40_expert;
+        if (yes) std::fprintf(stderr, "saguaro p40-expert: the grouped expert kernel's Qwen4 Q5_K / Q6_K gate / up and Q6_K down on the fewer-waits register kernels where the sm_61 and shape guards allow (the p40_expert setting off turns it off)\n");
+        return yes;
+    }();
     return on;
 }
 template<int T, bool GU>

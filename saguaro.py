@@ -17382,9 +17382,9 @@ def main() -> int:
                                         "used); it must be writable - the pack (Inkling: the tokenizer folder) is "
                                         "written inside it")
     ap.add_argument("--ds4-quant", choices=list(DS4_QUANTS) + [DS4_ABL_ALIAS] + list(ERNIE_QUANTS) + [ERNIE_ALIAS],
-                    help=f"{DS4}'s files: maya-s = Project Maya's quant (the experts in 2-3 bits; the default once "
-                         "published; maya-m: 3.4 bits, once published; maya-xs: ~1.6 bits, with its own "
-                         "2-bit drafter: the whole model in a 128 GB PC's memory), gguf-q8 = unsloth's UD-Q8_K_XL GGUF, gguf-q4 = its UD-Q4_K_XL "
+                    help=f"{DS4}'s files: gguf-iq2_xxs = unsloth's UD-IQ2_XXS GGUF (the default where VRAM + RAM hold its "
+                         "166 GB, else gguf-iq1_s, 123 GB); maya-s = Project Maya's GGUF (the experts in 2-3 bits), "
+                         "maya-xs = its ~1.6-bit one, with its own 2-bit drafter; gguf-q8 = unsloth's UD-Q8_K_XL GGUF, gguf-q4 = its UD-Q4_K_XL "
                          "(dense weights Q8_0: less VRAM; chosen by hand only, not in the setup's list), gguf-iq1_s / gguf-iq1_m / "
                          "gguf-q2_k_xl / gguf-iq3_xxs / gguf-iq3_s / gguf-q3_k_xl = its other UD quants (experts "
                          "1.6-3.5 bits; the last one chosen by hand only), exl3 = LibertAIDAI's EXL3 quant at 2.9 bits, exl3-3.5 = its "
@@ -17392,8 +17392,8 @@ def main() -> int:
                          "abliterated-128g / abliterated-256g = orcarouter's abliterated model (its refusals removed) "
                          "as its Mix-128G / Mix-256G GGUF (~114 / ~236 GB of VRAM + RAM, with the Maya quants' Q6_K n-gram "
                          "tables; a gated repo: HF_TOKEN or `hf auth login`), abliterated = the one that fits this "
-                         "PC; ernie-xs / ernie-s / ernie-m = ERNIE-5.5-Flash's Maya quants on the same engine "
-                         "(docs/ERNIE55.md), ernie = the size this PC's memory holds; a Saguaro "
+                         "PC; ernie-xs / ernie-s / ernie-m = ERNIE-5.5-Flash's Maya-XS / -S / -M quants on the same engine "
+                         "(docs/ERNIE55.md), ernie = the size this PC's memory holds; a Maya-S / -M / -XS "
                          "quant also as --model deepseek-maya-s / -maya-m / -maya-xs")
     ap.add_argument("--mm3-quant", choices=list(MM3_QUANTS) + list(Q.MM3_QUANT_ALIASES),
                     help=f"{MM3}'s files: exl3 = Mia-AiLab's EXL3 quant at 3.5 bits (NVIDIA; pictures, DSpark), "

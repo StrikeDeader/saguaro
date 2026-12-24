@@ -3,12 +3,13 @@
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "resident_plan_body.cuh"
-#include "strata/kernels/verify_kernels.hpp"
-#include "strata/core/kernel_geo.hpp"
-#include "strata/core/emulate.hpp"
-#include "strata/kernels/q8_1_finite.hpp"   // #606: q8_1_ds
-#include "strata/kernels/dp4a.hpp"
-#include "strata/kernels/pdl.hpp"
+#include "saguaro_qfn/kernels/verify_kernels.hpp"
+#include "saguaro_qfn/core/kernel_geo.hpp"
+#include "saguaro_qfn/core/kernel_settings.hpp"   // env-reads-1313-settings: gdn_p40.cuh's gdn_p40_on reads the store (global scope: the .cuh is included inside a namespace)
+#include "saguaro_qfn/core/emulate.hpp"
+#include "saguaro_qfn/kernels/q8_1_finite.hpp"   // #606: q8_1_ds
+#include "saguaro_qfn/kernels/dp4a.hpp"
+#include "saguaro_qfn/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

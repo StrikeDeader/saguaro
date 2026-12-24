@@ -119,10 +119,11 @@ private:
     uint16_t* tc_x_ = nullptr;
     int64_t tc_x_elems_ = 0;
     bool native_mmq(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
-                    int64_t ldy);
-    /// sm_61 (SAGUARO_SM61_DENSE_MMQ=1): a Q8_0 projection through the int8 MMQ; false: not taken, nothing launched
+                    int64_t ldy, const char* tensor_name);
+    /// sm_61 (the sm61_dense_mmq setting, was SAGUARO_SM61_DENSE_MMQ=1): a Q8_0 projection through the int8 MMQ; false: not taken, nothing launched.
+    /// `tensor_name` drives sm61_dense_mmq_skip (was SAGUARO_SM61_DENSE_MMQ_SKIP; a listed class stays on the FP16 route; nullptr: no exclusion)
     bool native_mmq_sm61(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N,
-                         int64_t K, int64_t ldy);
+                         int64_t K, int64_t ldy, const char* tensor_name);
     /// A padded X (ldx > K) that no kernel above took: its T rows copied to a contiguous FP16 buffer of stride K, grown
     /// as needed; nullptr when the allocation or the copy failed (then the caller reports it).  The padded product is
     /// the gfx11 matrix cores' (SAGUARO_PF_PAD), so this is the path of another card whose activations arrived padded.

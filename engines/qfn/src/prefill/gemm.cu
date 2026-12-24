@@ -1,12 +1,15 @@
-// src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
-#include "strata/prefill/gemm.hpp"
-#include "strata/prefill/gemm_autotune.hpp"
-#include "strata/kernels/dequant_bf16.hpp"
-#include "strata/kernels/native_mmvq.hpp"
-#include "strata/core/compiled_geo.hpp"
-#include "strata/program/repeatable.hpp"
+// src/prefill/gemm.cu - see include/saguaro_qfn/prefill/gemm.hpp.
+#include "saguaro_qfn/core/mem_route.hpp"
+#include "saguaro_qfn/core/kernel_settings.hpp"   // env-reads-1313-settings: prefill_mmq_skip / sm61_dense_mmq / sm61_dense_mmq_skip read the store
+#include "saguaro_qfn/prefill/gemm.hpp"
+#include "saguaro_qfn/prefill/gemm_autotune.hpp"
+#include "saguaro_qfn/kernels/dequant_bf16.hpp"
+#include "saguaro_qfn/kernels/native_mmvq.hpp"
+#include "saguaro_qfn/core/compiled_geo.hpp"
+#include "saguaro_qfn/program/repeatable.hpp"
+#include "saguaro_qfn/prefill/mmq_dense_skip.hpp"
 #if defined(SAGUARO_PREFILL_MMQ) && (defined(__HIPCC__) || defined(SAGUARO_PRE75_BUILD))
-#include "strata/prefill/moe_mmq.hpp"
+#include "saguaro_qfn/prefill/moe_mmq.hpp"
 #endif
 
 #ifdef SAGUARO_USE_HIP
@@ -1695,7 +1698,8 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
 }
 #endif
 #if defined(SAGUARO_PREFILL_MMQ) && !defined(__HIPCC__) && defined(SAGUARO_PRE75_BUILD)
-// ---- sm_61, SAGUARO_SM61_DENSE_MMQ=1: the Q8_0 dense projections through llama.cpp's int8 MMQ (dp4a) ----------------
+// ---- sm_61, sm61_dense_mmq=true (env-reads-1313-settings; was SAGUARO_SM61_DENSE_MMQ=1): the Q8_0 dense
+// projections through llama.cpp's int8 MMQ (dp4a) ----
 // Pascal has no tensor cores, so cuBLAS multiplies a dequantized weight in FP32 (6.1 - 8 TFLOPS on a Tesla P40 at
 // 170 W); MMQ reads the Q8_0 weight and multiplies in int8 (10.6 - 13.9 for the same shapes, every conversion
 // included).  The activations are rounded to q8_1, as decode and the prompt's experts round theirs, so the answers can
@@ -1715,13 +1719,28 @@ __global__ void mmq_bounds_kernel(int32_t* d, int32_t rows) { d[0] = 0; d[1] = r
 }  // namespace
 
 bool Gemm::native_mmq_sm61(const uint16_t* X, int type, const void* W, float* Y, int64_t T, int64_t N, int64_t K,
-                           int64_t ldy) {
+                           int64_t ldy, const char* tensor_name) {
     namespace mmq = strata::prefill::mmq;
     constexpr int64_t kRows = 4096, kMinT = 256;
-    static const bool enabled = [] { const char* v = std::getenv("SAGUARO_SM61_DENSE_MMQ"); return v != nullptr && std::atoi(v) != 0; }();
+    // env-reads-1313-settings: the setting sm61_dense_mmq now (was SAGUARO_SM61_DENSE_MMQ - the old env
+    // name still applies through the reader's shim); the store's default is off, the env-unset behaviour
+    static const bool enabled = ::strata::core::kernel_switches().sm61_dense_mmq;
+    if (!enabled || mmq_failed_) return false;
+    // sm61_dense_mmq_skip (env-reads-1313-settings; was SAGUARO_SM61_DENSE_MMQ_SKIP - the old env name
+    // still applies through the reader's shim): the listed tensor classes stay on the FP16 route instead of
+    // this MMQ (the review's KL arms); the engine names them once so the arm that is running is on the
+    // record.  Empty (default): nothing skipped.
+    static const std::string skip_list = [] {
+        std::string v = ::strata::core::kernel_switches().sm61_dense_mmq_skip;
+        if (!v.empty())
+            std::fprintf(stderr, "prefill gemm: sm61_dense_mmq_skip: the %s classes stay on the FP16 route; the "
+                                 "other eligible Q8_0 dense classes take the int8 MMQ (sm61_dense_mmq=true)\n", v.c_str());
+        return v;
+    }();
+    if (tensor_name != nullptr && strata::prefill::mmq_dense_skipped(skip_list, tensor_name)) return false;
     // (whole 256-value K tiles and 128-row tiles: nothing reads past a row or takes the fallback tiles)
-    if (!enabled || mmq_failed_ || type != 8 || T < kMinT || K % 256 != 0 || N % 128 != 0 || current_cc() != 61 ||
-        !mmq::built() || !mmq::fits(type, N))
+    if (type != 8 || T < kMinT || K % 256 != 0 || N % 128 != 0 || current_cc() != 61 || !mmq::built() ||
+        !mmq::fits(type, N))
         return false;
     cudaStream_t st = (cudaStream_t) stream_;
     const auto up = [](size_t v) { return (v + 255) & ~(size_t) 255; };
@@ -1733,7 +1752,7 @@ bool Gemm::native_mmq_sm61(const uint16_t* X, int type, const void* W, float* Y,
     if (R < kMinT) return false;
     if (!mmq_buf_) {
         const size_t ids_bytes = up((size_t) (kRows + mmq::ids_pad()) * 4);
-        if (cudaMalloc(&mmq_buf_, ids_bytes + 256) != cudaSuccess) {
+        if (strata::mem_route::routed_cudaMalloc(&mmq_buf_, ids_bytes + 256) != cudaSuccess) {
             cudaGetLastError();
             mmq_buf_ = nullptr;
             mmq_failed_ = true;
@@ -1742,7 +1761,7 @@ bool Gemm::native_mmq_sm61(const uint16_t* X, int type, const void* W, float* Y,
         mmq_ctx_ = new mmq::Context();
         mmq::iota((int32_t*) mmq_buf_, kRows + mmq::ids_pad(), stream_);
         std::fprintf(stderr, "prefill gemm: the Q8_0 dense projections read the prompt through the int8 MMQ "
-                             "(SAGUARO_SM61_DENSE_MMQ=1)\n");
+                             "(sm61_dense_mmq=true)\n");
     }
     if (tc_x_elems_ < 2 * R * K) cudaStreamSynchronize(st);
     if (!grow_tc(tc_x_, tc_x_elems_, 2 * R * K)) return false;
@@ -1866,7 +1885,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy, tensor_name)) return;
 #endif
 #if defined(SAGUARO_PREFILL_MMQ) && !defined(__HIPCC__) && defined(SAGUARO_PRE75_BUILD)
-    if (beta == 0.0f && native_mmq_sm61(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
+    if (beta == 0.0f && native_mmq_sm61(X, ggml_type, W_blocks, Y, T, N, K, ldy, tensor_name)) return;
 #endif
     if (N * K > scratch_elems_) {
         // Too large for the scratch at once: in row slices.

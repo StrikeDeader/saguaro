@@ -783,8 +783,8 @@ Verifier::~Verifier() {
     if (watch_ev_) cudaEventDestroy(watch_ev_);
     if (watch_) cudaStreamDestroy(watch_);
     if (h_commitb_) strata::core::host_free_guarded(h_commitb_);
-    if (qcnt_) cudaFree(qcnt_);
-    if (rp40_) cudaFree(rp40_);
+    if (qcnt_) strata::mem_route::routed_cudaFree(qcnt_);
+    if (rp40_) strata::mem_route::routed_cudaFree(rp40_);
     if (d_spec_) cudaFree(d_spec_);
     if (tap_file_) std::fclose(tap_file_);
     if (tap_dev_) cudaFree(tap_dev_);
@@ -1353,9 +1353,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         }
     }
     if (strata::kernels::router_p40_on() &&
-        (cudaMalloc((void**) &rp40_, 256 + strata::kernels::kRouterP40Scratch) != cudaSuccess || cudaMemset(rp40_, 0, 256 + strata::kernels::kRouterP40Scratch) != cudaSuccess)) {
+        (strata::mem_route::routed_cudaMalloc((void**) &rp40_, 256 + strata::kernels::kRouterP40Scratch) != cudaSuccess || cudaMemset(rp40_, 0, 256 + strata::kernels::kRouterP40Scratch) != cudaSuccess)) {
         cudaGetLastError();
-        if (rp40_) cudaFree(rp40_);
+        if (rp40_) strata::mem_route::routed_cudaFree(rp40_);
         rp40_ = nullptr;
     }
     if (all_resident_ || device_plan_) {
@@ -2210,7 +2210,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         il_ready = true;
                     }
                     if (!branch(pfork_, cs, side2_, "fork")) return false;
-                    static const int beside = [] { const char* v = std::getenv("SAGUARO_QSA_BESIDE"); return v ? std::atoi(v) : 2; }();
+                    // env-reads-1313-settings: the setting qsa_beside now (was SAGUARO_QSA_BESIDE; the old env
+                    // name still applies through the reader's shim); the kernel's own guard takes 0 or less
+                    static const int beside = (int) ::strata::core::kernel_switches().qsa_beside;
                     if (sidem) strata::kernels::native_q8_sm60_beside(beside);   // (room for the indexer's small kernels)
                     const bool q_ok = q_chain(side2_);
                     strata::kernels::native_q8_sm60_beside(0);
@@ -2464,8 +2466,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             !p40_prior && !(route_resident_cfg().margin > 0.0f) && !rs_on_ && !q8_ffn && w_sgi == nullptr && n <= 8 && NE == 256 && K == 8 &&
             N == 2048 && !g_qdedup() && strata::kernels::cpu::expert_layout().native &&
             !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu) {
-            // SAGUARO_P40_SHGATE (default 1): the shared expert's gate row with it, applied by the combine (as SAGUARO_LFUSE)
-            static const bool shgate = [] { const char* e = std::getenv("SAGUARO_P40_SHGATE"); return e == nullptr || e[0] != '0'; }();
+            // p40_shgate (default true; was SAGUARO_P40_SHGATE, default 1): the shared expert's gate row with it, applied by the combine (as SAGUARO_LFUSE)
+            static const bool shgate = ::strata::core::kernel_switches().p40_shgate;
             const WeightRef* wsh = shgate && native_moe_combine_enabled() && shared_expert_native_bf16_enabled() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
             const uint16_t* wg = wsh != nullptr ? (const uint16_t*) wsh->data : nullptr;
             try {

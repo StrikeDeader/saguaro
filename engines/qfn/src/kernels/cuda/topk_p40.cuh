@@ -1,4 +1,4 @@
-// src/kernels/cuda/topk_p40.cuh - a decode window's block top-k for Pascal (SAGUARO_TOPK_P40), the ids of block_topk_kernel.
+// src/kernels/cuda/topk_p40.cuh - a decode window's block top-k for Pascal (the topk_p40 setting), the ids of block_topk_kernel.
 // Included by qsa_select.cu inside its anonymous namespace.
 //
 // block_topk_wide_kernel reads a query's scores six times on one SM (15,000 blocks at 60K cells), and between its passes one
@@ -285,8 +285,8 @@ __global__ void __launch_bounds__(TK_T) block_topk_p40_kernel(const float* __res
     if (!ok) tk_wide_body(reinterpret_cast<int (*)[256]>(pool), sc, n_kv, n_bid, width, out);
 }
 
-inline bool topk_p40_on() {   // a Pascal card, unless SAGUARO_TOPK_P40=0
-    static const bool asked = [] { const char* v = std::getenv("SAGUARO_TOPK_P40"); return v == nullptr || v[0] != '0'; }();
+inline bool topk_p40_on() {   // a Pascal card, unless the topk_p40 setting is off (was SAGUARO_TOPK_P40=0)
+    static const bool asked = ::strata::core::kernel_switches().topk_p40;
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
     int dev = 0, maj = 0;
     if (!asked || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;

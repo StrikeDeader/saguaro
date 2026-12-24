@@ -298,8 +298,28 @@ NativeDense::~NativeDense() {
                 if (b != nullptr && std::find(weights_.begin(), weights_.end(), b) != weights_.end()) b = nullptr;
     for (const void* p : packed_keys_) strata::kernels::native_q8_0_packed_unregister(p);
     for (const void* p : hc_p40_keys_) strata::kernels::hc_p40_forget(p);
-    if (scratch_) cudaFree(scratch_);
-    for (void* p : weights_) cudaFree(p);
+    for (const void* p : qkv_packed_keys_) strata::kernels::native_q8_0_sm60_release(p);   // (the packed planes the kernel side owns)
+    if (scratch_) strata::mem_route::routed_cudaFree(scratch_);
+    for (void* p : weights_) strata::mem_route::routed_cudaFree(p);
+}
+
+void NativeDense::release_second_copies() {
+    for (size_t i = 0; i < hc_p40_keys_.size(); ++i) {
+        strata::kernels::hc_p40_forget(hc_p40_keys_[i]);
+        void* p = hc_p40_copies_[i];
+        if (p != nullptr) {
+            auto it = std::find(weights_.begin(), weights_.end(), p);
+            if (it != weights_.end()) *it = nullptr;   // (the destructor's cudaFree of a null is a no-op)
+            strata::mem_route::routed_cudaFree(p);
+        }
+    }
+    hc_p40_keys_.clear();
+    hc_p40_copies_.clear();
+    for (const void* p : qkv_packed_keys_) strata::kernels::native_q8_0_sm60_release(p);
+    qkv_packed_keys_.clear();
+    second_copy_default_ = false;
+    second_copy_forced_ = false;
+    second_copy_bytes_ = 0;
 }
 
 bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
@@ -543,7 +563,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 err = "native dense (SAGUARO_HC_Q8): quantizing the projections failed"; return false;
             }
         }
-        if (hc_q8_env()) {   // P40 (SAGUARO_HC_P40, hc_p40.cuh): a second copy of the down / up projections in the Pascal read's order
+        if (hc_q8_env()) {   // P40 (settings' hc_p40, was SAGUARO_HC_P40; hc_p40.cuh): a second copy of the down / up projections in the Pascal read's order
+            // settings-1311-env-to-toml: the switch is the config's "settings" block now (kernel_settings.hpp's
+            // store, published at load): "auto" the measured default, "on" forced, "off" the GGUF-layout read
+            const std::string hc_mode = ::strata::core::kernel_switches().hc_p40;
+            const bool hc_forced = hc_mode == "on";   // the env's "=1 (or any other value) forces; unset/empty is the default"
             size_t np = 0;
             uint64_t nb = 0;
             for (int pass = 0; pass < 2; ++pass)   // (the merged down + inject parents first: their down view shares the address)
@@ -556,10 +580,15 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     if (p == nullptr) continue;
                     weights_.push_back(p);
                     hc_p40_keys_.push_back(ref.hc_q8);
+                    hc_p40_copies_.push_back(p);
                     ++np;
                     nb += (uint64_t) ref.ne1 * (uint64_t) (ref.ne0 + ref.ne0 / 32 * (up ? 2 : 4));
                 }
-            if (np) std::fprintf(stderr, "native dense: SAGUARO_HC_P40: %zu hyper-connection projections packed for the Pascal read, %.0f MiB more VRAM\n", np, (double) nb / 1048576.0);
+            if (np) {
+                second_copy_bytes_ += nb;
+                if (hc_forced) second_copy_forced_ = true; else second_copy_default_ = true;
+                std::fprintf(stderr, "native dense: hc_p40: %zu hyper-connection projections packed for the Pascal read, %.0f MiB more VRAM\n", np, (double) nb / 1048576.0);
+            }
         }
         if (hc_q8_env()) {   // the scratches of hc_bf16_view (rows without a bf16 copy), here and not on first use
             uint64_t elems = 0;
@@ -626,9 +655,12 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             vi->second.native_type = p.native_type;
             vi->second.native_q8_1 = p.native_q8_1;
         }
-        // P40 (SAGUARO_QKV_PACKED, default on where the Pascal Q8_0 kernel runs; 0: off): a merged qkv/gate view gets its
+        // P40 (settings' qkv_packed, was SAGUARO_QKV_PACKED; default on where the Pascal Q8_0 kernel runs; "off"): a merged qkv/gate view gets its
         // own packed planes, as every other Q8_0 projection (the GGUF rows stay: the prompt path's GEMMs read them)
-        if (const char* qp = std::getenv("SAGUARO_QKV_PACKED"); qp == nullptr || qp[0] != '0') {
+        // (settings-1311-env-to-toml: kernel_settings.hpp's store - "auto" the measured default, "on" forced, "off" the GGUF-layout kernel)
+        const std::string qkv_mode = ::strata::core::kernel_switches().qkv_packed;
+        if (qkv_mode != "off") {
+            const bool qkv_forced = qkv_mode == "on";   // the env's "=1 (or any other value) forces; unset/empty is the default"
             size_t np = 0;
             uint64_t nb = 0;
             for (const auto& [vn, mv] : table.merged_views()) {
@@ -637,10 +669,15 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     !(vn.ends_with(".attn_qkv.weight") || vn.ends_with(".attn_gate.weight"))) continue;
                 const WeightRef& r = vi->second;
                 if (!strata::kernels::native_q8_0_sm60_pack_exact(r.native_data, (int) r.ne0, (int) r.ne1, vn.c_str())) continue;
+                qkv_packed_keys_.push_back(r.native_data);
                 ++np;
                 nb += (uint64_t) r.ne0 / 32 * 34 * (uint64_t) r.ne1;
             }
-            if (np) std::fprintf(stderr, "native dense: SAGUARO_QKV_PACKED: %zu merged qkv / gate views packed for the Pascal kernel, %.0f MiB more VRAM\n", np, (double) nb / 1048576.0);
+            if (np) {
+                second_copy_bytes_ += nb;
+                if (qkv_forced) second_copy_forced_ = true; else second_copy_default_ = true;
+                std::fprintf(stderr, "native dense: qkv_packed: %zu merged qkv / gate views packed for the Pascal kernel, %.0f MiB more VRAM\n", np, (double) nb / 1048576.0);
+            }
         }
         if (packed_count)
             std::fprintf(stderr, "native dense: SAGUARO_Q8_PACKED=1 packed %zu Q8_0 matrices for decode (+%.1f MiB)\n",

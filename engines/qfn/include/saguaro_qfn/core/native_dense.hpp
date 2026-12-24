@@ -81,6 +81,11 @@ private:
     std::vector<void*> weights_;
     std::vector<const void*> packed_keys_;   // GGUF-layout pointers registered with SAGUARO_Q8_PACKED=1 (or one-copy planes)
     std::vector<const void*> hc_p40_keys_;   // SAGUARO_HC_P40: the projections with a packed copy
+    std::vector<void*> hc_p40_copies_;       // their packed copies, parallel to hc_p40_keys_ (the GGUF keys stay resident)
+    std::vector<const void*> qkv_packed_keys_;   // SAGUARO_QKV_PACKED: the merged qkv / gate views with packed planes
+    bool second_copy_default_ = false;       // at least one packed with its switch unset
+    bool second_copy_forced_ = false;        // at least one packed with its switch =1
+    uint64_t second_copy_bytes_ = 0;         // the second copies' device bytes
     size_t packed_copies_ = 0;   // second (packed) allocations in weights_
     void* scratch_ = nullptr;
     uint64_t bytes_ = 0;

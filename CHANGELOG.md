@@ -117,8 +117,21 @@ The 1.4 prereleases: the 1.4 rework, with no intended change in how a model answ
 on every host, not release candidates.
 
 **1.4.0-rc2 - fixed since rc1**
+- Setup and `--update` check the memory plan on the cards the config uses, not on every card in the PC. Before, a small
+  second card (3 GB, for example) could end the setup with "this model cannot run on this machine", or stop an update.
+- Setup no longer stops on the context it recommended itself: Qwen4-35B-A3B on one NVIDIA card of 8, 10 or 12 GB with
+  64 GB of RAM or more. It recommended 1M, then refused it at the last step. It now recommends a context
+  that fits, 512K or 256K.
+- Setup no longer crashes on a config whose `"gpu"` is a plain number (`1` instead of `[1]`).
+- After a cancelled `--update`, the next one builds the engine and the picture reader again. Before, it could say
+  "up to date" and keep the old ones under the new version.
+- Setup after a card change compiles the engine for the new card when it also moves an older build folder to Ninja, and
+  `--nvcc`, `--host-compiler` and `--isa-floor` count there. Before, it compiled for the old card.
 - Web page: one damaged chat in the browser's storage no longer stops the page from starting (#38). It is skipped with a
   note, the other chats load, and the model's name and the tools no longer wait on the chat store.
+- MCP tools: a call that leaves the server's name off (`replace_in_file` for `workstation__replace_in_file`, as Qwen4
+  sometimes writes it) runs the one tool it can mean (#39). When it fits none or several, the model gets an error with the
+  right names and can try again. Before, nothing ran and the answer just stopped.
 - Qwen4: the log and `/health` show `xhigh` as `xhigh` (#38). They said `max`; the model always got `xhigh`.
 - A conversation resumed while its last save was still being written waits for that save instead of reading the whole prompt again.
 - Mac: when the server is killed or crashes, the engine now ends too. It used to keep running and hold its memory.

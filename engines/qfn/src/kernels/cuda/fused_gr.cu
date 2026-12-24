@@ -2356,17 +2356,17 @@ void* hc_p40_pack(const void* q8, int rows, bool up) {
 #else
     if constexpr (!kHcP40Shape) return nullptr;
     else {
-        static const bool off = [] { const char* v = std::getenv("SAGUARO_HC_P40"); return v != nullptr && v[0] == '0'; }();
+        static const bool off = ::strata::core::kernel_switches().hc_p40 == "off";   // settings-1311-env-to-toml: was SAGUARO_HC_P40=0
         int dev = 0, major = 0;
         if (off || q8 == nullptr || (up ? rows != D : rows != LR && rows != LR + HC) || cudaGetDevice(&dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || major != 6 ||
             hc_p40_registry().count(q8)) return nullptr;
         const size_t bytes = up ? (size_t) D * (LR + 16) : (size_t) rows * (D + D / 32 * 4);
         void* out = nullptr;
-        if (cudaMalloc(&out, bytes) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+        if (strata::mem_route::routed_cudaMalloc(&out, bytes) != cudaSuccess) { cudaGetLastError(); return nullptr; }
         if (up) hc_p40_pack_up<<<D * 32 / 256, 256>>>((const uint8_t*) q8, (uint8_t*) out);
         else hc_p40_pack_down<<<(unsigned) ((size_t) rows * Q8_NKC * 32 + 255) / 256, 256>>>((const uint8_t*) q8, (uint8_t*) out, rows);
-        if (cudaDeviceSynchronize() != cudaSuccess) { cudaGetLastError(); cudaFree(out); return nullptr; }
+        if (cudaDeviceSynchronize() != cudaSuccess) { cudaGetLastError(); strata::mem_route::routed_cudaFree(out); return nullptr; }
         hc_p40_registry()[q8] = HcP40Pack{(const uint8_t*) out, rows};
         return out;
     }

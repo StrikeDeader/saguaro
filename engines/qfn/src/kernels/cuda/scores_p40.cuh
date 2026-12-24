@@ -1,4 +1,4 @@
-// src/kernels/cuda/scores_p40.cuh - a decode window's block scores for Pascal (SAGUARO_SCORES_P40), the bits of
+// src/kernels/cuda/scores_p40.cuh - a decode window's block scores for Pascal (the scores_p40 setting), the bits of
 // block_scores_multi_kernel.  Included by qsa_select.cu inside its anonymous namespace.
 //
 // There a warp owns a block: four queries of four heads are 16 dots of 128 terms, 64 multiply-adds a lane, and 80 shuffles to
@@ -85,9 +85,10 @@ __global__ void __launch_bounds__(SC_W * 32) block_scores_p40_kernel(const float
     }
 }
 
-// the SMs of a Pascal card (two blocks of block_scores_p40_kernel fill one), 0: another card, or SAGUARO_SCORES_P40=0
+// the SMs of a Pascal card (two blocks of block_scores_p40_kernel fill one), 0: another card, or the
+// scores_p40 setting off (was SAGUARO_SCORES_P40=0)
 inline int scores_p40_sms() {
-    static const bool asked = [] { const char* v = std::getenv("SAGUARO_SCORES_P40"); return v == nullptr || v[0] != '0'; }();
+    static const bool asked = ::strata::core::kernel_switches().scores_p40;
     static int per_dev[64];   // 0 unknown, -1 no
     int dev = 0, maj = 0, n = 0;
     if (!asked || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;

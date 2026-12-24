@@ -181,7 +181,10 @@ bool sm61_grp_launch(unsigned gy, cudaStream_t s, const unsigned long long* gp, 
                      const block_q8_1* x, const NativeExpertLayout& L, float* o0, float* o1) {
     if (!sm61_expert_grp_on() || L.n_embd != kGeoN || L.n_ff != kGeoFF || L.tail_off || kGeoN != 2048) return false;
     if (!sm61_grp_cc_ok() || L.down_off % 16 != 0) return false;   // the host's half of the alignment: fall through
-    if (sm61_grp_dev_class() != 3 && p40_expert_launch<T, GU>(gy, s, gp, gs, ng, ent, x, L, o0, o1)) return true;   // the same values, fewer stalls
+    // the p40_expert setting (on by default again - D-063, issue #34; PLAN-sm61-q5k-q6k-experts made it opt-in):
+    // on, the three combos it covers
+    // take the pre-1.4 grouped kernel's values - the reporter's order, NOT row_dot's tree - with fewer waits
+    if (sm61_grp_dev_class() != 3 && p40_expert_launch<T, GU>(gy, s, gp, gs, ng, ent, x, L, o0, o1)) return true;
     constexpr int W = GU ? 16 : 8, RB = GU ? 16 : 32;
     const unsigned rows = (unsigned) (GU ? 2 * L.n_ff : L.n_embd);
     sm61_grp_kernel<T, GU, W, RB><<<dim3(rows / RB, gy), W * RB, 0, s>>>(gp, gs, ng, ent, x, L, o0, o1);
