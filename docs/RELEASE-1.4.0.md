@@ -81,5 +81,15 @@ is beside it (`.bak-<date>-...`). Conversations saved by 1.4 start fresh.
 - **Turbo is the one mode that trades accuracy for speed.** It is available only when the model's config says so, and
   each chat turns it on for itself.
 
+## Thanks
+
+- **StrikeDeader** wrote the Tesla P40 speed work (#19 to #25) and three fixes for pictures and memory (#35 to #37).
+- **Bg983HjPD992** tested release after release on two Tesla P40s and traced faults to their cause, last the settings
+  that `--update` moved without the card's own defaults (#34).
+- **Maro-Valenday** found the web page that stopped at one damaged chat (#38), the tool names without their server's
+  name (#39) and the Windows build error (#40).
+- **MrPopyk**, **glook9001** and **jimdawdy-hub** sent speed reports and test runs on Tesla T4s and other Turing cards
+  (#2, #5, #6, #18, #27 to #29).
+
 The full upgrade list is in [UPGRADING-1.4.md](UPGRADING-1.4.md). The changelog entry is in
 [CHANGELOG.md](../CHANGELOG.md).

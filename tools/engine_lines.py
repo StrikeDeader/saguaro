@@ -57,7 +57,7 @@ def run_fixture(fixture: str, includes: tuple[str, ...] = (), timeout: int = 120
         src, exe = p / "fixture.cpp", p / "fixture"
         src.write_text(fixture, encoding="utf-8")
         build = subprocess.run([cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror",
-                                *[f"-I{inc}" for inc in (str(ROOT / "include"), *includes)],
+                                *[f"-I{ROOT / inc}" for inc in ("include", *includes)],
                                 *extra_flags, str(src), "-o", str(exe)],
                                capture_output=True, text=True, timeout=timeout)
         if build.returncode != 0:
