@@ -8324,6 +8324,10 @@ class Service:
                     if finish == "length" and eng_last is not engine_last0 \
                             and isinstance(eng_last, dict) and eng_last.get("finish") == "stop":
                         finish = "stop"
+                    if finish == "length" and eng_last is not engine_last0 and isinstance(eng_last, dict) \
+                            and eng_last.get("memory_end") and not cancel.is_set():
+                        print(f"[saguaro] {eng_last['memory_end']}", flush=True)
+                        yield "event", Event("content", ("\n\n" if answered else "") + eng_last["memory_end"])
                     if cancel.is_set():
                         finish = "cancel"
                 except EngineDied as e:

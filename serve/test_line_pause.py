@@ -378,6 +378,31 @@ class LinePause(unittest.TestCase):
         self.assertEqual(eng.pause_paused, {})                   # (the pause ended with the slot)
         self.assertIn("BSTOP", self.log.read_text().splitlines())
 
+    def test_a_memory_end_keeps_the_text_and_says_why(self):
+        """D-054: nothing could make room, so the engine ended this one answer (`BWAIT <slot> memory_end ...`, BDONE
+        `memory`): no error - the text so far, then the note with the figures, as `length`; the slot is free and the
+        next request runs."""
+        end = ('    print(f"BWAIT {slot} memory", flush=True)\n'
+               '    print(f"BWAIT {slot} memory_end tokens=131072 available_mib=3990 reserve_mib=4096 "\n'
+               '          "context_mib=5120 waited_s=120", flush=True)\n'
+               '    print(f"BDONE {slot} {made} memory 1.0", flush=True)\n    made = 0\n')
+        fake = FAKE_PAUSE.replace('    print(f"BDONE {slot} {made} stop 1.0", flush=True)\n', end)
+        fake = fake.replace("REPLY = [11, 12, 300, 301]", "REPLY = [72, 105, 33, 33]")   # (the byte tokenizer's text)
+        eng = self.engine(fake, extra=("--pause-s", "0.1"))
+        tok = ByteTokenizer()
+        eng.tokenizer = tok
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        for _turn in range(2):
+            with contextlib.redirect_stdout(io.StringIO()):
+                items = list(svc.run(list(PROMPT), False, None, MAX_NEW, {}, threading.Event()))
+            text = "".join(v.text for k, v in items if k == "event" and v.kind == "content")
+            done = [v for k, v in items if k == "done"]
+            self.assertTrue(text.startswith(tok.decode([72, 105, 33, 33])), text)
+            self.assertIn("131,072 tokens of context: no memory for it to grow for 120 s", text)
+            self.assertIn("3,990 MiB of RAM available, of which 4,096 MiB", text)
+            self.assertEqual(done[0]["finish"], "length")
+            self.assertFalse(any(eng.slot_busy))
+
     def test_the_pause_facts_reach_the_metrics(self):
         """MEM-9's cause/bytes/length in /metrics (OBS-1: the Monitor page itself stays clean): the seconds
         paused per cause (the BRESUME lines' paused_ms) and the bytes paused right now per cause."""

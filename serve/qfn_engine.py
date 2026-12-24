@@ -394,6 +394,19 @@ class ContextTooLong(ValueError):
     code = "context_length_exceeded"
 
 
+def memory_end_note(figures: list[str]) -> str:
+    """The answer's last line when the engine ended it for memory (`BWAIT <slot> memory_end key=value ...`)."""
+    v = dict(f.split("=", 1) for f in figures if "=" in f)
+    n = {k: int(x) for k, x in v.items() if x.lstrip("-").isdigit()}
+    said = ""
+    if n.get("available_mib", -1) >= 0:
+        said = (f" The machine had {n['available_mib']:,} MiB of RAM available, of which {n.get('reserve_mib', 0):,} MiB is "
+                f"kept free for the system; the conversations hold {n.get('context_mib', 0):,} MiB.")
+    return (f"(The answer was stopped at {n.get('tokens', 0):,} tokens of context: no memory for it to grow for "
+            f"{n.get('waited_s', 120)} s, and nothing left that could give some.{said} The conversation is kept - free "
+            "some memory and ask it to continue.)")
+
+
 def raise_bad_finish(finish) -> None:
     """The request's end the engine reported as a failure of its own: #879's non-finite logits.  The memory ends
     (`vram`, `ram`) are gone from here (the ERR set's Removed list, CTX-1; D-053): the engine waits for memory
@@ -2728,6 +2741,7 @@ class StrataEngine:
         #  generate_batched read _bplace (the local `slot` is assigned only after _control returns)
         phase = "none"            # (admit -> queued -> slot)
         stop_sent = False
+        memory_end: list[str] = []
         yields, refused = 0, 0
         again = False       # ... or waited for room and tries a slot again
         room_tries = 0      # PLAN-room-wait-bound: how many times a slot refused this request's memory ...
@@ -3025,6 +3039,8 @@ class StrataEngine:
                                 stop_sent = True
                             continue
                         yield t
+                    elif line.startswith(f"BWAIT {slot} memory_end "):   # the figures of the memory end that follows
+                        memory_end = line.split()[3:]
                     elif line.startswith(PAUSE_LINES):  # P3's interim pause/wait lines (ARCH 1.2): a heartbeat
                         yield None                       #  carrying the reason; the slot stays reserved until
                                                          #  its BDONE (Q8: BPAUSE does not free the slot record)
@@ -3032,6 +3048,8 @@ class StrataEngine:
                         phase = "none"
                         f = line.split()
                         self._apply_bdone(f)
+                        if f[3:4] == ["memory"]:    # (D-054: nothing could make room; the server says it in the answer)
+                            self.last = {**self.last, "memory_end": memory_end_note(memory_end)}
                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
                         mine = self._owns_slot(slot, sq)        # (placed again already: the new request's tables)
                         if mine:
