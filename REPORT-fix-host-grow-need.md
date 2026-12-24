@@ -40,10 +40,13 @@ The wait path the plan asked to check (read, not changed - it now receives the r
 (~20041) -> `slot_fit` returns 1 (`h.fits = fit(target) || fit(need)`, `target = slot_grow_target(...)`) -> else
 `ram_reclaim` (~24628: parks idle conversations, evicts the oldest cache entry; 0 gave / 1 exhausted / 2 busy) ->
 gave-but-still-short or busy -> BWAIT (`kRetryMs` pace), return 2, the window retries. An idle conversation in the
-other slot does give its RAM (reclaim parks it). A lone slot nothing can help: the engine never ends it mid-answer
-(`grow_wait_test` pins `decide()`: `EndMemory` only when the give-way is exhausted, nothing else holds memory, and
-nothing was produced yet); the request ends driver-side as D-053/D-054 says (`serve/qfn_engine.py`
-`ROOM_IDLE_REFUSALS_MAX` / `_leave_slot`) - `serve/qfn_engine.py` untouched.
+other slot does give its RAM (reclaim parks it).
+
+**Corrected (q1-host-grow-fix2):** this report first said a lone slot nothing can help ends driver-side
+(`ROOM_IDLE_REFUSALS_MAX`) and that `decide()` ruled the engine's side. Neither was so: `decide()` was never called, the
+driver's bound covers admissions only, and the wait did not beat, so the 60 s watchdog ended the engine under it. Now a
+hold beats at its retry pace, and `grow_wait::StuckClock` ends one answer (`memory`, text and conversation kept) after
+120 s in which nothing could give, no other answer ran and the free RAM did not rise.
 
 **Step 4 - `10e2509ddd`: the refusal pair's pace.**
 - `host_grow_room.hpp`: `kRefusalPairMs = 10000` and `RefusalPair` (`due`/`say`/`reset`).
@@ -64,8 +67,7 @@ nothing was produced yet); the request ends driver-side as D-053/D-054 says (`se
   10 s, at most every 10 s, reset by a grow that makes it) and `refused_grow` matching the verifier's two refusal
   strings and nothing else (a VRAM OOM, a context over-run, an empty error).
 
-**CHANGELOG - `2bce094c3a`:** a new "**1.4.0-rc3 - fixed since rc2**" section (VERSION is 1.4.0-rc2, which shipped
-without this fix), one user-facing bullet. If the cut lands elsewhere, the section moves as a unit.
+**CHANGELOG - `2bce094c3a`:** one user-facing bullet (moved into "### Saguaro 1.4.0" by q1-host-grow-fix2).
 
 ## Step 1's table: every caller that sizes a need, and what the launch asks
 
@@ -77,7 +79,7 @@ without this fix), one user-facing bullet. If the cut lands elsewhere, the secti
 | Admission's first window (`slot_fit(b, n + 1)` ~18350/~21860/~28058, `slot_admit_fit(b, n)`) | `n + 1` (the prompt) | backs the whole prompt | None: the ask covers the prompt itself; every later window goes through the pump. Unchanged |
 | Settle's pre-back for other slots (~18543) | `bs[j].p + 2 + eslot_step` | - | A best-effort pre-back, not a window's need; the pump re-sizes at launch. Unchanged |
 | VRAM budget low-water (`slots_low_water` ~17110, `cells_ahead`) | `cells_ahead` | - (VRAM ring, not a host copy) | The plan's guardrail: VRAM-ring needs unchanged. Unchanged |
-| Drafter (`mtp.cpp` `stage_round` ~2506, `chain_launch` ~2900) | `p + a + max_t_ + 2` (`host_backed_grow`) | the drafter's own graphs ask the same | None: +2 covers the ask; a refusal is absorbed (`chain_refused_` / skipped round), never ends the engine. Unchanged |
+| Drafter (`mtp.cpp` `stage_round` ~2506, `chain_launch` ~2900) | `p + a + max_t_ + 2` (`host_backed_grow`) | the drafter's own graphs ask the same | **Corrected (q1-host-grow-fix2):** one cell more than the verifier asks from the same row, so at the widest window it ran past the need, and a refusal in `stage_round` ended the engine (only `chain_launch` absorbed it). **Fixed:** `slot_need` covers `drafter_end_cell`, and a refused drafter grow is a round without drafts |
 | Verifier batch (`host_grow_rows` ~3692; only call site `stage_batch` ~4978) | - (this IS the ask) | `launch_end_cell(pos[t], max_t_)` - now the same function | Stage 0's `max_t` is the max across stages (`batch_mtp ? kVerifyMaxT : max(o.spec, min(o.batch, kVerifyMaxT))`, ~12044); `kVerifyMaxT = 8`, wide (`kVerifyWideMaxT = 64`) is solo-only |
 | Verifier solo (`host_grow_solo` ~3675, ask `pos0 + T + 1`, from `run` ~3723/3792 and `prelaunch` ~3802) | - | same value | The solo CLI path (`ver.run` at ~27095/28892/30875); serve only uses `batch_launch_rows`. A refusal there ends that CLI request - D-053's shape, not the engine. Unchanged |
 
@@ -113,8 +115,8 @@ Host pool context: pages = `ceil(max_cells / page_size)` with `max_cells = o.max
    slot holds (BWAIT) and the answer goes on when room returns - no "host copy is not backed", no engine end; the
    refusal pair at most once per 10 s while a wait goes on.
 2. **The give-way's live paths:** a slot that waits mid-answer and gets its RAM back when another conversation
-   ends (reclaim's "gave" branch), and the driver-side D-053 end for a lone slot (`ROOM_IDLE_REFUSALS_MAX`) still
-   firing where the engine's wait cannot be answered.
+   ends (reclaim's "gave" branch), and the engine's 120 s bound for a lone slot. Both are parts of
+   `tools/card_tests/host_grow_edge.py`.
 3. **The release gates** (docs/TESTING.md): 4x T4 / RX 9070 XT / P40 rounds; the engine parity tests on Tesla
    V100s before a merge (CONTRIBUTING.md:58-61); the HIP ctest run on an AMD card (`tools/qfn/build_hip.sh`);
    `tools/ci/check.sh` + `tools/ci/t1.py` on a GPU box; `tools/card_tests/`.

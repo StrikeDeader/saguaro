@@ -54,6 +54,11 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
 - **Saved conversations are a cache.** A save belongs to the model, the settings and the engine version that wrote it.
   When one of those changes, the next start deletes the saves that no longer match and reads those conversations again
   from their text.
+- **An answer that runs out of RAM waits instead of ending the engine.** When a long chat (131,072 tokens, 163,840 and
+  so on) needed more RAM for its context while the machine was near its 4 GiB reserve, the engine stopped with "host
+  copy is not backed" and every answer was lost (seen on a 31 GB PC with a P40). Now that answer waits, idle chats give
+  their RAM, and it goes on when there is room; other answers keep running. If nothing can make room for 120 s and no
+  other answer is running, that one answer ends. Its text and conversation are kept, and a note gives the numbers.
 - Mac: two chats at once could disturb each other. When a chat's short prompt was read while another chat had just been
   read or was answering, the other chat took over a few tokens of the wrong conversation (seen as a red picture called
   "yellow", the colour in the other chat). In every Mac version since 1.3.4; other machines were never affected.
@@ -118,16 +123,6 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
 
 The 1.4 prereleases: the 1.4 rework, with no intended change in how a model answers. Test releases for the gates
 on every host, not release candidates.
-
-**1.4.0-rc3 - fixed since rc2**
-- **A running answer could end the whole engine at the end of a memory page** (1.4.0-rc2). On a host under the 4 GiB
-  RAM reserve (Paul's 31 GB P40), a conversation whose host K/V copy reached the page's end (cell 131072 of a
-  131072-cell copy) had the next window's host copy refused under the reserve, and the engine ended the whole run
-  there ("host copy is not backed") instead of waiting. A slot short of host RAM now waits for it: the copy grows in
-  bounded steps, idle conversations give their RAM back, and the slot holds and retries - the answer goes on when the
-  room comes back. A slot that nothing can help ends as its own request's error, never the engine. The host grow's
-  refusal lines are said once when the wait begins and at most every 10 s while it goes on (on the failing host they
-  printed about 900 times in a second).
 
 **1.4.0-rc2 - fixed since rc1**
 - **A saved chat could be written over by a new one** (since 1.3.11). When a new chat opened with the same text as the
