@@ -15,7 +15,7 @@ class DenseLaunchTypes(unittest.TestCase):
         s = SRC.read_text(encoding="utf-8")
         body = s[s.index("void launch_dense("):]
         body = body[:body.index("nemochonk moe: dense weight type")]
-        for t in ("F32", "BF16", "Q8_0", "Q4_K", "Q5_K", "Q6_K"):
+        for t in ("F32", "F16", "BF16", "Q8_0", "Q3_K", "IQ4_XS", "Q4_K", "Q5_K", "Q6_K"):
             for epi in (0, 1, 2):
                 self.assertTrue(re.search(rf"dense_kernel<kType{t}, {epi}>", body), f"{t}, epilogue {epi}")
 

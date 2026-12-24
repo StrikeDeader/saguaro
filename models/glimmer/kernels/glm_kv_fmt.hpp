@@ -13,7 +13,7 @@
 // low/high are the group's f32 min/max; the scale and the offset ("the FP16 fractional offset" - a
 // zero-point that is not a multiple of the scale) round to FP16 round-to-nearest-even, the tree's
 // f16_bits.hpp converter (the numpy-oracle-verified one); x / scale and the dequant evaluate in f32.
-// rtne is std::nearbyintf / nearbyintf - round-to-nearest, ties-to-even in the default mode, which is
+// rtne is nearbyintf - round-to-nearest, ties-to-even in the default mode, which is
 // what the spec's "rtne" names.  The formula's domain: the FP16 scale caps a group's span at 15 x 65504
 // (above it the spec's scale overflows); the trained model's post-QK-norm K and post-v_proj V stay
 // orders of magnitude below that - the QAT ran with this formula.

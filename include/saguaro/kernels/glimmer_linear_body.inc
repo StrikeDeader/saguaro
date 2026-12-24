@@ -606,7 +606,7 @@ GLM_LINEAR_DEVICE float head_epilogue(float raw, float logit_scale, float softca
 
 /// Round to nearest, ties to even - the spec's "rtne", the mode nearbyint uses by default (the same
 /// expression dp4a_mmq.hpp's rint_even carries: __double2int_rn on a CUDA device, std::nearbyint
-/// elsewhere - gl0-3a's glm_kv_fmt.hpp compiles std::nearbyintf as device code under hipcc).
+/// elsewhere - gl0-3a's glm_kv_fmt.hpp compiles nearbyintf as device code under hipcc).
 GLM_LINEAR_DEVICE int rint_even_i(double v) {
 #if defined(__CUDA_ARCH__)
     return __double2int_rn(v);
