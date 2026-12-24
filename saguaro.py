@@ -4027,7 +4027,7 @@ def lived_build_targets(cfg: dict, meta: dict, backend: str, target: str) -> lis
     one being rebuilt.  Read before the folder is moved aside - exe_for_target's paths name the folder as it is."""
     names = set(meta.get("targets") or [])
     names.add(target)
-    for name in ("maya", "maya-ds4", "maya-mm3", HY4_TARGET, IK2_TARGET, LING_TARGET, QFN_TARGET):
+    for name in ("maya", "maya-ds4", "maya-mm3", HY4_TARGET, IK2_TARGET, LING_TARGET, MODEL_HOST_TARGET, QFN_TARGET):
         try:
             if exe_for_target(name).exists():
                 names.add(name)

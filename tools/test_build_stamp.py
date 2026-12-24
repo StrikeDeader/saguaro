@@ -679,7 +679,53 @@ class StampFileTest(unittest.TestCase):
         self.assertEqual(BS.target_for_program("saguaro-ds4"), "maya-ds4")
         self.assertEqual(BS.target_for_program("saguaro-glm"), "maya")
         self.assertEqual(BS.target_for_program("saguaro-ds4.exe"), "maya-ds4")
+        self.assertEqual(BS.target_for_program("saguaro-model"), "saguaro-model")
         self.assertIsNone(BS.target_for_program("some-custom-engine"))
+
+
+class StampCoversTheTree(unittest.TestCase):
+    """A fix whose only change lies in a folder no list names would be answered "already up to date" and leave the
+    old engine running under the new version (found on the Mac 2026-12-23: runtime/ was in no list)."""
+
+    REPO = Path(__file__).resolve().parents[1]
+
+    def test_every_compiled_folder_is_in_the_list(self):
+        need = {"maya": ("src", "include", "runtime"), "maya-ds4": ("src", "include", "runtime"),
+                "saguaro-model": ("src", "include", "runtime", "app", "models"),
+                "saguaro-qfn": ("include", "runtime", "engines/qfn/src", "engines/qfn/include")}
+        for target, parts in need.items():
+            for part in parts:
+                self.assertTrue((self.REPO / part).is_dir(), part)
+                self.assertIn(part, BS.ENGINE_STAMP_INPUTS[target], f"{target}: {part}")
+
+    def test_every_folder_qfns_cmake_reaches_outside_its_own_is_in_the_list(self):
+        import re
+        s = (self.REPO / "engines" / "qfn" / "CMakeLists.txt").read_text(encoding="utf-8")
+        s = re.sub(r"(?m)^\s*#.*$", "", s)
+        tops = {m.split("/")[0] for m in re.findall(r"include_directories\([^)]*?\.\./\.\./([A-Za-z_][\w/]*)\)", s)}
+        self.assertTrue(tops)
+        self.assertLessEqual(tops, set(BS.ENGINE_STAMP_INPUTS["saguaro-qfn"]))
+
+    def test_every_engine_program_is_stamped(self):
+        import saguaro as SGR
+        for exe, target in SGR.version_engine_targets().items():
+            self.assertIn(target, BS.ENGINE_STAMP_INPUTS, str(exe))
+
+    def test_setups_own_source_list_names_the_same_folders(self):
+        import setup as SU
+        for part in ("src", "include", "runtime", "app", "models", "engines/qfn/src", "engines/qfn/include"):
+            self.assertIn(part, SU.ENGINE_SOURCES)
+
+    def test_a_change_under_runtime_moves_the_stamp(self):
+        with tempfile.TemporaryDirectory(dir=_scratch_root()) as d:
+            root = _fake_tree(Path(d))
+            f = root / "runtime" / "mem" / "x.hpp"
+            f.parent.mkdir(parents=True)
+            f.write_text("a")
+            old = {t: BS.compute_stamp(root, t, {}) for t in BS.ENGINE_STAMP_INPUTS}
+            f.write_text("b")
+            for t, was in old.items():
+                self.assertNotEqual(was, BS.compute_stamp(root, t, {}), t)
 
 
 if __name__ == "__main__":

@@ -45,7 +45,7 @@ STAMP_LEN = 32                                    # hex characters kept (128 bit
 # maya-ds4, maya-mm3, maya-hy4, maya-metal, saguaro-ik2, saguaro-ling) share one tree; engines/qfn's target has
 # its own, plus the top CMakeLists.txt and cmake/ that build it as their add_subdirectory sub-build since P1.3
 # (a change there changes how it is built).  A part a tree does not have is skipped (ENGINE_SOURCES' rule, per target).
-TOP_ENGINE_TREE = ("CMakeLists.txt", "cmake", "src", "include", "third_party/ggml")
+TOP_ENGINE_TREE = ("CMakeLists.txt", "cmake", "src", "include", "runtime", "third_party/ggml")
 ENGINE_STAMP_INPUTS = {
     "maya": TOP_ENGINE_TREE,
     "maya-ds4": TOP_ENGINE_TREE,
@@ -54,7 +54,8 @@ ENGINE_STAMP_INPUTS = {
     "maya-metal": TOP_ENGINE_TREE,
     "saguaro-ik2": TOP_ENGINE_TREE,
     "saguaro-ling": TOP_ENGINE_TREE,
-    "saguaro-qfn": ("CMakeLists.txt", "cmake",
+    "saguaro-model": TOP_ENGINE_TREE + ("app", "models"),   # (the model host: NemoChonk, Glimmer)
+    "saguaro-qfn": ("CMakeLists.txt", "cmake", "include", "runtime",
                     "engines/qfn/CMakeLists.txt", "engines/qfn/cmake",
                     "engines/qfn/src", "engines/qfn/include",
                     "engines/qfn/third_party", "engines/qfn/metal"),
@@ -70,6 +71,7 @@ PROGRAM_TARGETS = {
     "saguaro-ik2": "saguaro-ik2",
     "maya-ik2": "saguaro-ik2",          # the target's old name (the program kept its own)
     "saguaro-ling": "saguaro-ling",
+    "saguaro-model": "saguaro-model",
     "saguaro-qfn": "saguaro-qfn",
 }
 
