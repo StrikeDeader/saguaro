@@ -177,6 +177,9 @@ def config_archs(cfg: dict) -> frozenset | None:
         return frozenset()
     if backend not in ("cuda", "hip"):
         return None
+    root = str(Path(__file__).resolve().parents[1])
+    if root not in sys.path:   # (run as a script: only tools/ is on it)
+        sys.path.insert(0, root)
     import setup
     found = {g["index"]: g["arch"] if backend == "hip" else f"sm_{g['arch']}"
              for g in (setup.amd_gpus() if backend == "hip" else setup.gpus())}
