@@ -177,7 +177,6 @@ struct SlotView {
     const std::vector<int32_t>* held = nullptr;
     int group = 0;
     uint64_t used = 0;
-    bool full = false;   ///< it holds a conversation that draws nothing here (`held` null): not an empty slot
 };
 
 /// What of `prompt` the slot's held stream serves (QE's _held_of, the engine's own rule): the whole held
@@ -369,8 +368,8 @@ inline Decision decide(const std::vector<int32_t>& prompt, int64_t hint, bool tu
     // 5. an empty slot before evicting a held one, then the least recently used.
     size_t chosen = free.front();
     for (size_t i : free) {
-        const bool ha = slots[i].full || (slots[i].held != nullptr && !slots[i].held->empty());
-        const bool hb = slots[chosen].full || (slots[chosen].held != nullptr && !slots[chosen].held->empty());
+        const bool ha = slots[i].held != nullptr && !slots[i].held->empty();
+        const bool hb = slots[chosen].held != nullptr && !slots[chosen].held->empty();
         const int bi = busy_in(i), bc = busy_in(chosen);
         if (bi != bc) { if (bi < bc) chosen = i; continue; }
         if (ha != hb) { if (!ha) chosen = i; continue; }

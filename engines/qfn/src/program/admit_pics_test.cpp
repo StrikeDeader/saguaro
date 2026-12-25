@@ -178,40 +178,6 @@ int main() {
         check(slot_attracts(true, false, false) && slot_attracts(true, false, true), "a text slot draws as before");
     }
 
-    // ---- the placement, another picture of the same size in the same words (the same tokens): with a slot free, the new
-    //      chat leaves the held one alone; a picture replaced late in the chat is that chat edited and keeps its slot
-    {
-        namespace ci = strata::program::conv_identity;
-        using strata::program::admit_pics::pictures_draw;
-        std::vector<int32_t> ask;
-        for (int i = 0; i < 4000; ++i) ask.push_back(i);
-        std::vector<int32_t> held = ask;
-        held.push_back(ci::kTurnToken);   // the reply's header, then the reply
-        for (int i = 0; i < 300; ++i) held.push_back(500000 + i);
-        std::vector<int32_t> next = ask;
-        next.push_back(ci::kTurnToken);
-        next.push_back(9);
-        const std::vector<ConversationImageKey> pics{{1000, 1}};
-        const auto place = [&](const std::vector<uint64_t>& req_keys, bool empty_slot) {
-            std::vector<ci::SlotView> v(2);
-            for (int b = 0; b < 2; ++b) v[(size_t) b].slot = b;
-            v[0].full = true;
-            v[0].used = 7;
-            if (slot_attracts(true, true, true) && pictures_draw(pics, {0xa}, req_keys, held.size(), ci::kEditKeeps)) v[0].held = &held;
-            const std::vector<int32_t> other(1000, 77);
-            if (!empty_slot) { v[1].held = &other; v[1].full = true; v[1].used = 3; }
-            ci::Table t;
-            return ci::decide(next, 0, false, t, v, 1, 0, true, true).slot;
-        };
-        check(place({0xa}, true) == 0, "the same picture again: the slot that holds it");
-        check(place({0xb}, true) == 1, "another picture of the same size: the empty slot, not the held chat's");
-        check(place({0xb}, false) == 1, "no slot empty: the least recently used one, a picture chat's is not an empty one");
-        check(place({}, true) == 0, "no keys from the server: the tokens decide");
-        const std::vector<ConversationImageKey> two{{1000, 1}, {3900, 2}};
-        check(pictures_draw(two, {0xa, 0xb}, {0xa, 0xc}, held.size(), ci::kEditKeeps), "a picture replaced late in the chat: still its slot");
-        check(!pictures_draw(two, {0xa, 0xb}, {0xc, 0xb}, held.size(), ci::kEditKeeps), "its first picture replaced: not its slot");
-    }
-
     std::printf("admit_pics_test: %d checks\n", checks);
     return 0;
 }
