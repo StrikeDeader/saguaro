@@ -23,6 +23,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -146,6 +147,28 @@ class TestPackager(PackageCase):
                 self.assertTrue((staging / "qfn" / "saguaro-qfn").is_file())
 
 
+    def test_check_manifest_normalizes_the_paths_it_checks(self):
+        """NITS-141 p11-prebuilt-packages N2: the checked manifest carries the normalised path, so the install (which
+        copies item["path"] raw) copies the same file verify_payload checked - a manifest spelling a path with a
+        backslash no longer makes the two disagree (the sha256 was checked against one file, install would have copied
+        another).  The file entry and the entrypoint are both normalised in place."""
+        manifest = {"format": BP.PACKAGE_FORMAT, "version": "1", "platform": "linux-x86_64", "backend": "cuda",
+                    "entrypoints": {"t": "sub\\file"},
+                    "files": [{"path": "sub\\file", "sha256": "0" * 64, "bytes": 0}]}
+        checked = BP._check_manifest(manifest)
+        self.assertEqual(checked["files"][0]["path"], "sub/file")        # (normalised in place: verify and install agree)
+        self.assertEqual(checked["entrypoints"]["t"], "sub/file")        # (the entrypoint too)
+        self.assertEqual(BP._plain_relative(checked["files"][0]["path"]), checked["files"][0]["path"])
+
+    def test_check_manifest_still_rejects_a_path_leaving_the_package(self):
+        """The normalisation above does not loosen the check: a "../" path is still a refusal."""
+        manifest = {"format": BP.PACKAGE_FORMAT, "version": "1", "platform": "linux-x86_64", "backend": "cuda",
+                    "entrypoints": {"t": "../evil"},
+                    "files": [{"path": "../evil", "sha256": "0" * 64, "bytes": 0}]}
+        with self.assertRaises(BP.PackageError):
+            BP._check_manifest(manifest)
+
+
 class TestInstall(PackageCase):
     @unittest.skipUnless(shutil.which("zstd"), "no zstd program here: a .tar.zst package needs it")
     def test_package_install_lookup_finds_the_engine(self):
@@ -233,6 +256,54 @@ class TestInstall(PackageCase):
         import build_stamp as BS
         self.assertIsNone(BS.read_stamp(engine_dir / "saguaro-qfn.stamp"))   # no stamp written: --update rebuilds
         self.assertIsNotNone(SG.find_installed_engine(engine_dir, "saguaro-qfn"))
+
+    def test_a_target_the_package_does_not_carry_falls_back_to_the_first(self):
+        """NITS-141 p11-prebuilt-packages N1: `primary` was the requested target even when the package carries no
+        such engine (the `target or` in the else branch named an engine that is not there); it falls back to the
+        package's first entrypoint instead."""
+        b = make_build_dir(self.root)
+        engine_dir = self.root / "engine"
+        record = SG.install_engine_package(self.pack(b, self.root / "p.zip"), engine_dir, target="no-such-engine")
+        self.assertEqual(record["primary"], "saguaro-qfn")               # (the package's one entrypoint, not the absent one)
+
+    def test_a_backslash_manifest_path_installs_the_verified_file(self):
+        """NITS-141 p11-prebuilt-packages N2, end to end: a crafted package whose manifest spells a path with a
+        backslash, beside a literal-backslash decoy member - the sha256 is the verified (slash) file's, but install
+        copied the raw path, i.e. the decoy.  The check normalises the path, so install copies the file that was
+        checked and the decoy never reaches the engine dir."""
+        import hashlib
+        import zipfile
+        benign, evil = b"BENIGN-ENGINE", b"EVIL-ENGINE"
+        pkg = self.root / "crafted.zip"
+        manifest = {"format": BP.PACKAGE_FORMAT, "version": "1", "platform": "linux-x86_64", "backend": "cuda",
+                    "toolchain": "cuda 12.8", "archs": ["75"], "targets": ["t"],
+                    "entrypoints": {"t": "sub\\file"},
+                    "files": [{"path": "sub\\file", "mode": 0o644,
+                               "sha256": hashlib.sha256(benign).hexdigest(), "bytes": len(benign)}]}
+        with zipfile.ZipFile(pkg, "w") as zf:
+            zf.writestr(BP.MANIFEST_NAME, json.dumps(manifest))
+            zf.writestr("sub/file", benign)                               # (the verified file)
+            zf.writestr("sub\\file", evil)                                # (the decoy: a literal-backslash member)
+        engine_dir = self.root / "engine"
+        SG.install_engine_package(pkg, engine_dir)
+        installed = engine_dir / "sub" / "file"
+        self.assertTrue(installed.is_file())
+        self.assertEqual(installed.read_bytes(), benign)                  # (the file the sha256 was checked against)
+        self.assertFalse((engine_dir / "sub\\file").exists())             # (the decoy never reached the engine dir)
+
+
+class TestEngineExeIn(PackageCase):
+    def test_engine_exe_in_names_the_engine_the_backend_builds(self):
+        """NITS-141 p11-prebuilt-packages N5: engine_exe_in names the engine the way exe_for_target does - read from
+        the exe globals, so a backend that renames an engine (the Mac's GLM engine is maya-metal, not saguaro-glm)
+        is named the way the build really puts it down, instead of a stem hardcoded here."""
+        d = self.root / "build"
+        self.assertEqual(SG.engine_exe_in(d, "maya"), d / SG.EXE.stem)             # (whatever this backend's GLM engine is)
+        with mock.patch.object(SG, "EXE", SG.BUILD / "maya-metal"):
+            self.assertEqual(SG.engine_exe_in(d, "maya"), d / "maya-metal")        # (the Mac's name, not saguaro-glm)
+        self.assertEqual(SG.engine_exe_in(d, "maya-ds4"), d / "saguaro-ds4")
+        self.assertEqual(SG.engine_exe_in(d, "saguaro-qfn"), d / "qfn" / "saguaro-qfn")
+        self.assertEqual(SG.engine_exe_in(d, "saguaro-model"), d / "saguaro-model")   # (identity: the target is the name)
 
 
 if __name__ == "__main__":

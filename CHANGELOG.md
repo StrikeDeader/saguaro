@@ -204,6 +204,15 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
   step, launches, card-to-card messages, file and line for every figure), names the two that cannot work, and
   checks the formula against the measured 22.1 tokens/s. Nothing to install; the numbers are estimates until the
   card runs behind them.
+- Setup no longer trusts a model file it checked a moment ago. Its "verified" record was keyed on the file's size
+  and modification time alone, and on ZFS a same-size rewrite can keep both, so a file damaged in place kept passing
+  the check with no warning - setup would use a corrupt model. The record now also carries the file's change time
+  and its inode, and a file written in the last few seconds is checked again on the next run instead of cached, so a
+  damaged file is re-checked while an unchanged one still is not read again.
+- On Windows, the setup's stop now names the check that refused it. The OS-prep checks merge into one run of lines and
+  the last of them headlines the stop; a refusing check (the room to pin RAM) ahead of a later check that only warns
+  (which clang-cl compiles the engine) could let the warning headline the stop before. Refusals merge last now, so the
+  stop headlines the refusal.
 
 ### Saguaro 1.4.0-beta (prerelease)
 

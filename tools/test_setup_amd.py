@@ -422,6 +422,26 @@ class VisionFiles(unittest.TestCase):
             self.assertEqual(maya.vision_files_dir(a, m, d / "models" / "m", d / "models"),
                              d / "models" / "m" / "vision")
 
+    def test_an_unpinned_vision_file_stops_rather_than_fetch_unverified(self):
+        """NITS-141 glm-unsloth-prep #2: a vision file the catalog pins no sha256 for cannot be verified -
+        offering it is an unverified fetch (the URL the entry's folder builds 404s for a file not there, and
+        one that lands is installed unchecked).  The step stops naming the file.  Every GLM entry pins both
+        files today, so one entry's pin is dropped here to stand in for an entry that does not - the unsloth
+        prep this guard is for."""
+        vision = dict(maya.MODELS["Maya-L"]["vision"])
+        vision["sha256"] = {vision["mmproj"]: vision["sha256"][vision["mmproj"]]}   # (vocab left unpinned)
+        entry = {**maya.MODELS["Maya-L"], "vision": vision}
+        said = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, \
+                patch.object(maya, "MODELS", {**maya.MODELS, "Maya-L": entry}), \
+                patch.object(maya, "ROOT", Path(d) / "install"), patch.object(maya.S, "UI", None), \
+                patch("sys.stdout", said):
+            (Path(d) / "models" / "m").mkdir(parents=True)
+            a = SimpleNamespace(no_vision=False, download_model=True, yes=False, rebuild=False, vision_dir=None)
+            with self.assertRaises(SystemExit):
+                maya.vision_step(a, {"gpus": []}, {}, Path(d), Path(d) / "models" / "m", "Maya-L", Path(d) / "models")
+        self.assertIn(vision["vocab"], said.getvalue())        # (it names the file with no published sha256)
+
 
 class PackCheck(unittest.TestCase):
     """A pack an older Strata / Maya install left in the model's folder is never reused or written into."""

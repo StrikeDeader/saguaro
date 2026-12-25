@@ -228,7 +228,9 @@ class Quant35(unittest.TestCase):
             for n in m["sources"]:
                 self.assertTrue(Path.samefile(d / n, have / n))   # (a hard link, not a copy)
                 self.assertIsNone(maya.file_incomplete(m, d / n))
-            self.assertEqual(json.loads((d / maya.VERIFIED).read_text()), book)
+            dbook = json.loads((d / maya.VERIFIED).read_text())   # (the record restated at the new name: the link moved the inode's ctime)
+            for n in m["sources"]:
+                self.assertTrue(maya.verified_match(dbook[n], (d / n).stat()), n)
 
 
 GPUS3 = [{"index": i, "name": "RTX 5060 Ti", "vram_gb": 15.9} for i in range(3)]
@@ -807,6 +809,23 @@ class LiveBoxParity(unittest.TestCase):
         gpus = [{**self.T4, "index": i} for i in range(8)]
         self.assertEqual(maya.ds4_parallel_default({"gpus": gpus}, "gguf-iq2_xxs"), maya.DS4_PAR_MAX)
         self.assertEqual(maya.ds4_parallel_default({"gpus": gpus[:2]}, "gguf-iq2_xxs"), 2)
+
+    def test_parallel_default_reads_the_checkpoint_footprint(self):
+        """NITS-141 int-1310d N1: the --parallel default computed its spare against the hardcoded 1017 footprint -
+        ds4_memory_gb(quant) with its default model - while the recommendation beside it (ds4_recommended_context)
+        read the model's own, so on a 1214 install the default could name one conversation more than the footprint
+        holds.  It reads the checkpoint the setup runs now: ds4_memory_gb(quant, model)."""
+        gpus = [{**self.T4, "index": i} for i in range(4)]
+        asked = []
+        def fake(quant, model=maya.DS4):
+            asked.append(model)
+            return 1e9 if model == maya.DS4_1214 else 1.0    # (1214's files leave no spare; 1017's leave all of it)
+        with patch.object(maya, "ds4_memory_gb", fake), patch.object(maya, "mem_gb", return_value=(40.0, 30.0)):
+            n_1017 = maya.ds4_parallel_default({"gpus": gpus, "backend": "cuda"}, "gguf-iq2_xxs", maya.DS4)
+            n_1214 = maya.ds4_parallel_default({"gpus": gpus, "backend": "cuda"}, "gguf-iq2_xxs", maya.DS4_1214)
+        self.assertEqual(asked, [maya.DS4, maya.DS4_1214])   # (the model reaches the footprint, not the 1017 default)
+        self.assertEqual(n_1017, 4)                          # (1 GB of files: the 4 caches fit - the cards' own count)
+        self.assertEqual(n_1214, 1)                          # (1214's files leave no spare: down to the engine's own 1)
 
     def test_pin_threads_follow_the_cores(self):
         """PIN_THREADS is the host's physical cores capped at the engine's 32 (the live box's 16 on 16 cores);
@@ -2354,6 +2373,27 @@ class Model1214(unittest.TestCase):
         # a contradictory --ds4-quant is refused
         a = args(model="DeepSeek-V4.1-Flash-1214", ds4_quant="gguf-q8")
         self.assertIsNotNone(maya.model_option(a))
+
+    def test_the_quant_menu_names_the_checkpoint_a_re_run_is_on(self):
+        """NITS-141 ds4-1214-pack n1: the quant menu's prompt named the hardcoded 1017 ("Which files of
+        DeepSeek-V4.1-Flash-1017?") even on a bare --setup re-run of a 1214 install (no --model), where
+        ds4_model_for reads 1214 from the config before (its docstring: a bare re-run "must not silently revert
+        to 1017's").  The prompt names the checkpoint the setup runs."""
+        titles = []
+
+        def pick(title, intro, opts, default, yes, *x):
+            titles.append(title)
+            return default
+
+        def prompt_for(prev):
+            with patch.object(maya.S, "gpus", return_value=[{"arch": 86}]), \
+                    patch.object(maya, "choose", pick), patch.object(maya.S, "UI", None):
+                maya.choose_ds4_quant(args(model=None, yes=False, check=False), prev)
+            return titles[-1]
+
+        self.assertIn("1214", prompt_for({"installer": {"quant": maya.DS4_1214}}))
+        self.assertNotIn("1017", prompt_for({"installer": {"quant": maya.DS4_1214}}))
+        self.assertIn("1017", prompt_for({}))                       # (a 1017 install: unchanged)
 
     def test_folder_and_the_1017_one_is_not_reused(self):
         models = Path("/m")

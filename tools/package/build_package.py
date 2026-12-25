@@ -298,6 +298,10 @@ def _check_manifest(manifest: dict) -> dict:
         if not isinstance(item, dict):
             raise PackageError("a file entry is not an object")
         rel = _plain_relative(item.get("path"))
+        item["path"] = rel                        # (NITS-141 p11 N2: the path the check passed is the path every consumer
+                                                  #  uses - verify_payload re-normalises it, but install copies it raw, so a
+                                                  #  manifest spelling a path with a backslash would have install copy a
+                                                  #  different file than the one the sha256 was checked against)
         digest = str(item.get("sha256", "")).lower()
         if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
             raise PackageError(f"{rel} has no valid sha256")
@@ -310,9 +314,11 @@ def _check_manifest(manifest: dict) -> dict:
     entrypoints = manifest["entrypoints"]
     if not isinstance(entrypoints, dict) or not entrypoints:
         raise PackageError("the manifest names no entrypoint")
-    for target, rel in entrypoints.items():
-        if _plain_relative(rel) not in paths:
+    for target, rel in list(entrypoints.items()):
+        norm = _plain_relative(rel)
+        if norm not in paths:
             raise PackageError(f"the entrypoint {target} -> {rel} is not in the file list")
+        entrypoints[target] = norm                # (the same: the install maps an entrypoint through the normalised path)
     return manifest
 
 

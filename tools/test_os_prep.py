@@ -279,6 +279,18 @@ class Merge(unittest.TestCase):
     def test_no_verdicts_is_ok(self):
         self.assertEqual(OP.merge_verdicts([]), ("ok", []))
 
+    def test_refusing_lines_come_last_so_the_headline_is_a_refusal(self):
+        """NITS-141 p11-os-prep N3: a refusing verdict before a merely-warning one must not leave the warn line
+        last - the setup headlines the merged last line as the failure reason, so the refusing line goes last
+        (Windows: the lock-pages right refuses while the clang component only warns)."""
+        status, lines = OP.merge_verdicts([
+            {"status": "refuse", "lines": ["the lock-pages right"]},
+            {"status": "warn", "lines": ["no clang-cl"]},
+        ])
+        self.assertEqual(status, "refuse")
+        self.assertEqual(lines, ["no clang-cl", "the lock-pages right"])   # (warn first, refusal last)
+        self.assertEqual(lines[-1], "the lock-pages right")                # (the fail() headline is the refusal)
+
 
 class Wiring(unittest.TestCase):
     """saguaro.py's os_prep_mode / os_prep_check: the mode's rule, and what the setup and --check do with a

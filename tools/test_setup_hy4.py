@@ -373,12 +373,13 @@ class Steps(unittest.TestCase):
         d.mkdir(parents=True)
         for k, v in body.items():
             (d / k).write_bytes(v)
+            os.utime(d / k, ns=(0, 0))                               # (cacheable: a just-written file is not cached - NITS-141 A1's young-mtime rule)
         with patch.object(maya, "offer_download", side_effect=AssertionError("nothing to download")):
             files = maya.hy4_model_step(args(), d, "maya-s", self.root / "models")
         self.assertEqual(files, {"trunk": d / TRUNK, "ngram": d / NGRAM, "mmproj": d / MMPROJ})
         self.assertTrue((d / maya.VERIFIED).exists())
         (d / TRUNK).write_bytes(b"x" * 64)                              # (the right size, damaged)
-        os.utime(d / TRUNK, ns=(0, 0))                                  # (NOTE 3 item 5 / REPORT-int-14b item 6: as in test_setup_ling - a same-tick rewrite on ZFS would let sha256_checked's (size, mtime_ns) book skip the re-check; set explicitly so it never does)
+        os.utime(d / TRUNK, ns=(0, 0))                                  # (NOTE 3 item 5 / REPORT-int-14b item 6 / NITS-141 A1: on ZFS this rewrite can land in the verified write's mtime tick; the record's ctime_ns and inode catch it either way - the mtime is set explicitly so the size + mtime fields alone never carry the hit)
         with patch.object(maya, "fail", side_effect=SystemExit) as f:
             self.assertRaises(SystemExit, maya.hy4_model_step, args(), d, "maya-s", self.root / "models")
         self.assertIn("sha256 does not match", f.call_args[0][0])

@@ -66,12 +66,80 @@ class PackGuardTests(unittest.TestCase):
     def test_sha256_is_read_once(self):
         import hashlib
         want = hashlib.sha256(self.shards[0].read_bytes()).hexdigest()
+        self.age(self.shards[0], -3600)                                 # (cacheable: a just-written file's mtime is too young to cache - see the next tests)
         self.assertTrue(maya.sha256_checked(self.shards[0], want))
         with patch.object(maya, "sha256_ok", side_effect=AssertionError("read again")):
             self.assertTrue(maya.sha256_checked(self.shards[0], want))
         with open(self.shards[0], "ab") as f:            # changed: read again, and no longer the published file
             f.write(b"x")
         self.assertFalse(maya.sha256_checked(self.shards[0], want))
+
+    def test_sha256_cache_key_sees_a_same_tick_rewrite(self):
+        """NITS-141 A1: on ZFS mtime_ns can fail to advance between two same-size writes, so a size + mtime key
+        skips the re-check and a file corrupted in place at the same size keeps passing.  The record's size and
+        mtime_ns match the rewrite (the ZFS tick made visible with os.utime); the record's ctime_ns does not, and
+        the check re-hashes.  (ZFS holds a file's times within one timestamp tick - the sleep crosses to the next.)"""
+        import hashlib
+        import time
+        want = hashlib.sha256(self.shards[0].read_bytes()).hexdigest()
+        self.age(self.shards[0], -3600)
+        st = self.shards[0].stat()
+        self.assertTrue(maya.sha256_checked(self.shards[0], want))
+        book = json.loads((self.d / maya.VERIFIED).read_text(encoding="utf-8"))
+        self.assertEqual(book[self.shards[0].name]["size"], st.st_size)        # (the old size + mtime key would match...)
+        self.assertEqual(book[self.shards[0].name]["mtime_ns"], st.st_mtime_ns)
+        time.sleep(0.05)                                                       # (a new timestamp tick)
+        self.shards[0].write_bytes(b"GGUF" + b"\xff" * 1024)                      # (same size, other bytes)
+        os.utime(self.shards[0], ns=(st.st_atime_ns, st.st_mtime_ns))          # (the ZFS tick: mtime stands still)
+        self.assertNotEqual(self.shards[0].stat().st_ctime_ns, st.st_ctime_ns) # (ctime moved where mtime stood still)
+        with patch.object(maya, "sha256_ok", wraps=maya.sha256_ok) as rehash:
+            self.assertFalse(maya.sha256_checked(self.shards[0], want))
+        rehash.assert_called_once()                                            # (re-hashed, not skipped)
+
+    def test_sha256_cache_key_sees_a_replaced_file(self):
+        """NITS-141 A1, the other rewrite: a replacement file (a download manager's, an mv -f) has a new inode;
+        with the mtime rolled back to the record's, only the inode field catches it."""
+        import hashlib
+        want = hashlib.sha256(self.shards[0].read_bytes()).hexdigest()
+        self.age(self.shards[0], -3600)
+        st = self.shards[0].stat()
+        self.assertTrue(maya.sha256_checked(self.shards[0], want))
+        fresh = self.d / "fresh"
+        fresh.write_bytes(b"GGUF" + b"\xff" * 1024)
+        os.utime(fresh, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertNotEqual(fresh.stat().st_ino, st.st_ino)
+        os.replace(fresh, self.shards[0])
+        with patch.object(maya, "sha256_ok", wraps=maya.sha256_ok) as rehash:
+            self.assertFalse(maya.sha256_checked(self.shards[0], want))
+        rehash.assert_called_once()
+
+    def test_a_just_written_file_is_not_cached(self):
+        """NITS-141 A1: a file whose mtime is younger than SHA256_CACHE_YOUNG_S seconds is never cached - a
+        same-tick in-place rewrite may not advance mtime - so the next check re-hashes it."""
+        import hashlib
+        want = hashlib.sha256(self.shards[0].read_bytes()).hexdigest()
+        self.assertTrue(maya.sha256_checked(self.shards[0], want))             # (just written: mtime young)
+        self.assertFalse((self.d / maya.VERIFIED).exists())                    # (nothing cached)
+        with patch.object(maya, "sha256_ok", wraps=maya.sha256_ok) as again:
+            self.assertTrue(maya.sha256_checked(self.shards[0], want))
+        again.assert_called_once()                                              # (read again)
+
+    def test_a_link_keeps_a_good_record_and_never_a_stale_one(self):
+        src, dst = self.shards[0], self.d / "other" / self.shards[0].name
+        dst.parent.mkdir()
+        for stale in (False, True):
+            stamp = maya.verified_stamp(src.stat())
+            if stale:
+                stamp["ctime_ns"] -= 1        # (the file was rewritten since it was checked)
+            (self.d / maya.VERIFIED).write_text(json.dumps({src.name: stamp}), encoding="utf-8")
+            (dst.parent / maya.VERIFIED).unlink(missing_ok=True)
+            dst.unlink(missing_ok=True)
+            stamp.update({} if stale else {"ctime_ns": src.stat().st_ctime_ns})   # (the unlink moved it)
+            (self.d / maya.VERIFIED).write_text(json.dumps({src.name: stamp}), encoding="utf-8")
+            maya.link_checked(src, dst)
+            for p in (src, dst):
+                seen = json.loads((p.parent / maya.VERIFIED).read_text()) if (p.parent / maya.VERIFIED).exists() else {}
+                self.assertEqual(maya.verified_match(seen.get(p.name) or {}, p.stat()), not stale, (stale, p))
 
     def test_setup_builds_a_stale_pack_again(self):
         built = []
@@ -106,6 +174,7 @@ class VerifiedCacheTests(unittest.TestCase):
         self.f = self.d / "m.gguf"
         self.body = b"GGUF" + b"\1" * 1024
         self.f.write_bytes(self.body)
+        os.utime(self.f, (time.time() - 3600,) * 2)   # (a file written just now is not cached)
         self.want = hashlib.sha256(self.body).hexdigest()
 
     def test_a_current_record_is_not_read_again(self):

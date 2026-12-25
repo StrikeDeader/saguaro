@@ -308,7 +308,7 @@ class Steps(unittest.TestCase):
             (d / S_NAME).write_bytes(body)
             self.assertEqual(maya.ling_model_step(args(), d, "maya-s"), d / S_NAME)
             (d / S_NAME).write_bytes(b"GGUF" + b"\2" * 252)   # (the same size, other bytes)
-            os.utime(d / S_NAME, ns=(0, 0))   # (NOTE 3 item 5 / REPORT-int-14b item 6: on ZFS this rewrite can land in the verified write's mtime tick, and sha256_checked's (size, mtime_ns) book would skip the re-check - the mtime is set explicitly so the SystemExit always comes)
+            os.utime(d / S_NAME, ns=(0, 0))   # (NOTE 3 item 5 / REPORT-int-14b item 6 / NITS-141 A1: on ZFS this rewrite can land in the verified write's mtime tick; sha256_checked's record now carries ctime_ns and inode, which catch it either way - the mtime is set explicitly so the size + mtime fields alone never carry the hit)
             with self.assertRaises(SystemExit):
                 maya.ling_model_step(args(), d, "maya-s")
 

@@ -4248,8 +4248,10 @@ def engine_exe_in(engine_dir, target: str) -> Path:
     ext = ".exe" if WIN else ""
     if target == QFN_TARGET:
         return Path(engine_dir) / "qfn" / (QFN_TARGET + ext)
-    prog = {"maya": "saguaro-glm", "maya-ds4": "saguaro-ds4", "maya-mm3": "saguaro-mm3",
-            "maya-hy4": "saguaro-hy4"}.get(target, target)
+    # (the engine's own name, read from the exe_for_target globals so a renamed engine follows the backend - the Mac's
+    #  GLM engine is maya-metal, not saguaro-glm - instead of a stem hardcoded here; .stem drops the .exe)
+    prog = {"maya": EXE.stem, "maya-ds4": DS4_EXE.stem, "maya-mm3": MM3_EXE.stem,
+            "maya-hy4": HY4_EXE.stem}.get(target, target)
     return Path(engine_dir) / (prog + ext)
 
 
@@ -4309,7 +4311,9 @@ def install_engine_package(archive, engine_dir=None, *, target: str | None = Non
                             "version": manifest["version"]}}
         (engine_dir / "MAYA-BUILD.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
     exe = {tgt: engine_dir / rel for tgt, rel in manifest["entrypoints"].items()}
-    primary = target if target in exe else (target or next(iter(exe), None))
+    primary = target if target in exe else next(iter(exe), None)   # (NITS-141 p11 N1: a target the package does not
+                                                                   #  carry falls back to the first entrypoint, not to
+                                                                   #  the absent target's own name)
     return {"engine_dir": engine_dir, "targets": manifest["targets"], "exe": exe, "stamp": stamp,
             "backend": manifest["backend"], "toolchain": manifest["toolchain"], "archs": manifest["archs"],
             "version": manifest["version"], "primary": primary}
@@ -5788,6 +5792,7 @@ def sha256_ok(path: Path, want):
 
 VERIFIED = ".maya-verified.json"                   # in a model folder: the files whose sha256 matched, by size, time,
                                                    #  inode, change time and the sha (verified_stamp)
+SHA256_CACHE_YOUNG_S = 5                           # a file written less than this ago is checked again next time
 
 
 def verified_stamp(st) -> dict:
@@ -5817,6 +5822,23 @@ def verified_match(seen: dict, st) -> bool:
     return all(k in seen and seen[k] == v for k, v in verified_stamp(st).items())
 
 
+def link_checked(src: Path, dst: Path) -> None:
+    """os.link(src, dst), and src's VERIFIED record - when it still held - stamped again for both names: the link
+    itself moves the change time, and a 100 GB file is not read again for that."""
+    seen = read_json(src.parent / VERIFIED).get(src.name) or {}
+    held = verified_match(seen, src.stat())   # (before the link: afterwards a stale record cannot be told from a moved ctime)
+    os.link(src, dst)
+    if not held:
+        return
+    for p in (src, dst):
+        book = read_json(p.parent / VERIFIED)
+        book[p.name] = {**seen, **verified_stamp(p.stat())}
+        try:
+            (p.parent / VERIFIED).write_text(json.dumps(book, indent=1), encoding="utf-8")
+        except OSError:
+            pass
+
+
 def sha256_checked(path: Path, want) -> bool:
     """sha256_ok, read once: a file that matched is remembered (VERIFIED) with its size, modification
     time, inode and change time and the sha256 it matched, and not read again until any of them changes
@@ -5831,11 +5853,12 @@ def sha256_checked(path: Path, want) -> bool:
     matched = sha256_ok(path, want)
     if matched is None:
         return False
-    book[path.name] = {**verified_stamp(st), "sha256": matched}
-    try:
-        (path.parent / VERIFIED).write_text(json.dumps(book, indent=1), encoding="utf-8")
-    except OSError:
-        pass
+    if time.time() - st.st_mtime >= SHA256_CACHE_YOUNG_S:      # (a just-written file: a same-tick rewrite may not move mtime)
+        book[path.name] = {**verified_stamp(st), "sha256": matched}
+        try:
+            (path.parent / VERIFIED).write_text(json.dumps(book, indent=1), encoding="utf-8")
+        except OSError:
+            pass
     return True
 
 
@@ -6849,6 +6872,14 @@ def vision_step(a, pc, meta, llama: Path, d: Path, quant: str, models: Path | No
         fail(f"--vision-dir {a.vision_dir} lacks " + ", ".join(p.name for p in missing),
              f"put {need} there, or leave --vision-dir out to download them")
     if missing:
+        # (a vision file the catalog pins no sha256 for cannot be verified - offering it is an unverified fetch,
+        #  a URL the entry's folder builds 404s for a file not there, and one that lands is installed unchecked;
+        #  stop naming it instead.  Every GLM entry pins both files today - NITS-141 glm-unsloth-prep #2)
+        unpinned = [p.name for p in missing if not m["sha256"].get(p.name)]
+        if unpinned:
+            fail("no sha256 is published for " + ", ".join(unpinned) + ", the vision encoder's own - it cannot be "
+                 "verified", "the model's vision entry names every file with its sha256; restore that pin, or "
+                 "--vision-dir the files from a folder of yours")
         repo, rev = m.get("repo", spec["repo"]), m.get("revision", spec["revision"])
         src_url = {p: hf_url(repo, rev, m["folder"], p.name) for p in missing}
         where = f" (folder {m['folder']}/)" if m["folder"] else " (the repo's top)"
@@ -10324,7 +10355,8 @@ def choose_ds4_quant(a, prev: dict) -> str:
     while True:
         options, keys, default = _menu_screen(first, more, None, want, shown, about,
                                               lambda p: gb[p], lambda p: None, "drafter")
-        pick = keys[choose(f"Which files of {DS4}?",
+        # (the checkpoint this setup runs: 1214 on a bare re-run of a 1214 install)
+        pick = keys[choose(f"Which files of {ds4_model_for(a, prev)}?",
                            ["The GGUFs run on any NVIDIA GPU from Pascal 6.1 on (Tesla P40 / GTX 10)",
                             " and on AMD, whatever the memory: the experts that do not",
                             "fit in VRAM are read from RAM and "
@@ -10474,18 +10506,10 @@ def ds4_abl_engram_step(a, d: Path, models: Path) -> Path | None:
             e.mkdir(parents=True, exist_ok=True)
             for f in files:
                 if not (e / f).exists():
-                    os.link(src / f, e / f)
+                    link_checked(src / f, e / f)
         except OSError as x:
             warn(f"the Engram tables of {src} could not be linked into {e} ({x}): downloaded instead")
             break
-        book, theirs = read_json(e / VERIFIED), read_json(src / VERIFIED)   # (the same files: checked there once)
-        for f in files:
-            if f in theirs and theirs[f].get("size") == (e / f).stat().st_size:
-                book[f] = theirs[f]
-        try:
-            (e / VERIFIED).write_text(json.dumps(book, indent=1), encoding="utf-8")
-        except OSError:
-            pass
         if not checked(files):
             fail(f"{src}: the Engram tables do not match their published sha256", "delete them and run the setup again")
         ok(f"the n-gram (Engram) tables: the Maya quants' Q6_K, linked from {src} (no second copy) into {e}")
@@ -10696,18 +10720,9 @@ def ds4_link_engram(d: Path, m: dict, models: Path, prev: dict):
                 continue
             try:
                 d.mkdir(parents=True, exist_ok=True)
-                os.link(src, dst)
+                link_checked(src, dst)
             except OSError:
                 continue
-            seen = read_json(o / VERIFIED).get(name)
-            if seen:   # (a hard link: the same file, its stamp and check still hold - an older record
-                       #  without the inode / change time is checked again, never trusted)
-                book = read_json(d / VERIFIED)
-                book[name] = seen
-                try:
-                    (d / VERIFIED).write_text(json.dumps(book, indent=1), encoding="utf-8")
-                except OSError:
-                    pass
             ok(f"{name}: linked from {o} (the same Engram table for every quant)")
             break
 
@@ -10982,7 +10997,7 @@ def ds4_tuning_env(pc: dict, gguf: bool, cpu: dict) -> dict:
 DS4_PAR_MAX = 4   # (--parallel 8 measured no gain over 4 on the live 4x T4 box - docs/DIVERGENCE.md's DS4 #17)
 
 
-def ds4_parallel_default(pc: dict, quant: str) -> int:
+def ds4_parallel_default(pc: dict, quant: str, model: str = DS4) -> int:
     """The --parallel a multi-GPU NVIDIA box's setup writes when neither --parallel nor the config before names one:
     the cards' own count capped at DS4_PAR_MAX, lowered while that many conversations' smallest-context caches do not
     fit what VRAM + RAM hold beyond the model's files (the same spare ds4_recommended_context counts - the engine
@@ -10995,14 +11010,17 @@ def ds4_parallel_default(pc: dict, quant: str) -> int:
     ram = mem_gb()[0]
     if min(vrams) <= 0 or ram <= 0:
         return 1
-    spare = sum(vrams) + ram - ds4_memory_gb(quant)
+    # (the checkpoint's own files - model threaded through, NITS-141 int-1310d N1: the spare was computed against
+    #  the hardcoded 1017 footprint while ds4_recommended_context beside it read the model's, so a 1214 install's
+    #  --parallel default could name one conversation more than the footprint holds)
+    spare = sum(vrams) + ram - ds4_memory_gb(quant, model)
     n = min(len(gpus), DS4_PAR_MAX)
     while n > 1 and n * ds4_kv_gb(DS4_CONTEXTS[0], len(gpus)) > spare:
         n -= 1
     return n
 
 
-def ds4_parallel(a, pc: dict, prev_args: list, quant: str) -> int:
+def ds4_parallel(a, pc: dict, prev_args: list, quant: str, model: str = DS4) -> int:
     """The setup's --parallel: what --parallel gives now, else what the config before wrote (1 included - it is a
     choice), else the multi-GPU default (ds4_parallel_default).  1: nothing written."""
     par = getattr(a, "parallel", None)
@@ -11011,7 +11029,7 @@ def ds4_parallel(a, pc: dict, prev_args: list, quant: str) -> int:
     v = flag_value([str(x) for x in prev_args], "--parallel")
     if v is not None:
         return max(1, int(v))
-    return ds4_parallel_default(pc, quant)
+    return ds4_parallel_default(pc, quant, model)
 
 
 def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path, d: Path,
@@ -11051,7 +11069,7 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         set_arg(args, "--parallel", a.parallel)
         ok(f"answers at once: {a.parallel} (--parallel; each its own context's caches in VRAM)")
     elif not flag_value(args, "--parallel"):   # (neither given now nor kept from the config before: the rule)
-        par = ds4_parallel_default(pc, quant)
+        par = ds4_parallel_default(pc, quant, model)
         if par > 1:
             set_arg(args, "--parallel", par)
             ok(f"answers at once: {par} (--parallel; each its own context's caches in VRAM - the cards' own count, "
@@ -11181,7 +11199,7 @@ def set_up_ds4(a, prev: dict) -> Path | None:
                                                  " (unsloth's GGUF)" if gguf else
                                                  f" (LibertAIDAI's EXL3 quant at {DS4_EXL3[quant]['bits']} bits)"))
     vram = sum(g.get("vram_gb", 0) for g in pc["gpus"])
-    par = ds4_parallel(a, pc, prev_args, quant)         # (--parallel: given, kept, or the multi-GPU default)
+    par = ds4_parallel(a, pc, prev_args, quant, model)   # (--parallel: given, kept, or the multi-GPU default)
     rec = ds4_recommended_context(vram, mem_gb()[0], ds4_memory_gb(quant, model), len(pc["gpus"]), par)
     ctx = choose_context(a, prev_ctx, DS4_CONTEXTS, rec)
     ok(f"context: {ctx} tokens" + (" (recommended for this PC's memory)" if ctx == rec else "") +
@@ -15000,18 +15018,9 @@ def link_published(dst: Path, size: int, sha: str, places: list) -> Path | None:
             if not sha256_checked(src, sha):
                 continue
             dst.parent.mkdir(parents=True, exist_ok=True)
-            os.link(src, dst)
+            link_checked(src, dst)
         except OSError:
             continue
-        seen = read_json(src.parent / VERIFIED).get(src.name)
-        if seen:   # (a hard link: the same file, its stamp and check still hold - an older record
-                   #  without the inode / change time is checked again, never trusted)
-            book = read_json(dst.parent / VERIFIED)
-            book[dst.name] = seen
-            try:
-                (dst.parent / VERIFIED).write_text(json.dumps(book, indent=1), encoding="utf-8")
-            except OSError:
-                pass
         ok(f"{dst.name}: linked from {src.parent} (the same file, one copy)")
         return src
     return None

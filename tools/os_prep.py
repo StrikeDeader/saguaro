@@ -335,16 +335,21 @@ def mac_wired_limit_state():
 
 # ------------------------------------------------------------------------------------------------ gather
 def merge_verdicts(verdicts: list) -> tuple:
-    """(status, lines) over several verdicts: the lines in order, the status the worst of them ("refuse" beats
-    "warn" beats "ok")."""
-    status, lines = "ok", []
+    """(status, lines) over several verdicts: the status the worst of them ("refuse" beats "warn" beats "ok").
+    The lines keep their verdict order within their severity, with the refusing verdicts' lines LAST: the setup
+    headlines the last line (os_prep_check's fail), and a refusal must be that headline even when a later verdict
+    only warns - Windows's lock-pages refuses while the clang component merely warns, and the warn must not become
+    the failure reason (NITS-141 p11-os-prep N3)."""
+    status, lines, refusing = "ok", [], []
     for v in verdicts:
-        lines += v["lines"]
         if v["status"] == "refuse":
             status = "refuse"
-        elif v["status"] == "warn" and status != "refuse":
-            status = "warn"
-    return status, lines
+            refusing += v["lines"]
+        else:
+            if v["status"] == "warn" and status != "refuse":
+                status = "warn"
+            lines += v["lines"]
+    return status, lines + refusing
 
 
 def os_prep_status(mode: str, need_gib=None) -> tuple:
