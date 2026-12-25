@@ -1258,17 +1258,17 @@ struct GlimmerModel::Impl {
         // graphs bake the buffers' bases, so a grow that re-bases them bumps the generation every key
         // carries - a stale graph is re-captured, never replayed.  (The route's steps run on the owned
         // buffers - a step never carves its ScratchView - so this and ensure_lanes are the only re-bases.)
-        bool rebased = false;
-        if (m > M(0).w.cap) wait_steps();   // (the buffers go)
+        // (some buffers go; before the first does: an allocation below may throw, and leaves the cards unlike)
+        if (std::any_of(members.begin(), members.end(), [m](const auto& mp) { return m > mp->w.cap; })) {
+            wait_steps();
+            ++ws_gen;
+        }
         for (auto& mp : members) {
             gm::set_device(mp->g.dev);
-            const int64_t old = mp->w.cap;
             mp->w.owned(m);
             const int64_t tp = placement.stages[(size_t) mp->g.stage].tp;
             if (mp->w.staged && tp > 1) mp->tp_recv.ensure((size_t) (2 * tp * mp->w.cap * E) * sizeof(float));
-            if (mp->w.cap != old) rebased = true;
         }
-        if (rebased) ++ws_gen;
         build_comms(m);
         x_host.resize((size_t) m * (size_t) E);
         slot_parts.resize((size_t) m);
