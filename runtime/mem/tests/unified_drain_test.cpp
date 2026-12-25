@@ -1100,6 +1100,25 @@ int main() {
         check(d.run(r) == 0 && asked == 0 && held_now == 1 * M, "macOS has plenty: nothing is dropped");
     }
 
+    // a warn at a high share: skipped while an answer runs, answered at once in a pause on a small Mac
+    for (const uint64_t phys : {(uint64_t) 34359738368ull, (uint64_t) 137438953472ull}) {
+        bool run_now = true;
+        size_t gave = 0;
+        UnifiedGiveDrain::Ops dop;
+        dop.give = [&](size_t want) { gave += want; return want; };
+        dop.pct = [] { return 45.0; };
+        dop.running = [&] { return run_now; };
+        dop.phys = phys;
+        UnifiedGiveDrain d(std::move(dop));
+        PressureRequest r{};
+        r.where = Where::unified;
+        r.want = 2 * M;
+        check(d.run(r) == 0 && gave == 0 && d.skipped_high() == 1, "an answer runs, the share is high: skipped");
+        run_now = false;
+        const bool small = phys < 64000000000ull;
+        check(d.run(r) == (small ? 2 * M : 0) && gave == (small ? 2 * M : 0), "a pause: the small Mac gives at once, a big one goes by the share");
+    }
+
     std::printf("unified_drain_test: %d checks OK\n", checks);
     return 0;
 }

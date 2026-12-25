@@ -318,8 +318,9 @@ public:
                 ",note=macOS asked again before the arena was back; the next CLEAR arms the regrow}");
         }
         const double p = ops_.pct ? ops_.pct() : -1.0;
+        const bool high = p >= cfg_.skip_pct && !r.insist && !resting();
         // what is held only to save work later goes first (also when the arena is at its least); the arena gives the rest
-        const size_t held = ops_.held && (p < cfg_.skip_pct || r.insist) ? ops_.held(r.want) : 0;
+        const size_t held = ops_.held && !high ? ops_.held(r.want) : 0;
         if (held > 0) {
             held_ += held;
             log("mem.unified_held{want=" + std::to_string(r.want) + ",freed=" + std::to_string(held) + "}");
@@ -329,7 +330,7 @@ public:
             ++skipped_dry_;
             return 0;
         }
-        if (p >= cfg_.skip_pct && !r.insist) {   // gate 1: the level lags; available is high - the arena keeps its fill
+        if (high) {   // gate 1: the level lags; available is high - the arena keeps its fill
             ++skipped_high_;
             if (!high_said_) {
                 high_said_ = true;
@@ -387,6 +388,11 @@ private:
     static bool mine(const PressureRequest& r) { return !r.host && r.where == Where::unified; }
 
     bool armed_ops() const { return ops_.arena_given && ops_.cap_room && ops_.regrow; }
+
+    // No answer runs on a small Mac: macOS counts the resting arena as free, so a high share says nothing about its warn
+    // (M2 Max 32 GB, 12-24: warned at 36 to 46 % in pauses, 0.4 to 1 GB swapped out while gate 1 waited).
+    bool resting() const { return ops_.running && !ops_.running() && ops_.phys > 0 && ops_.phys < kSmallMac; }
+    static constexpr uint64_t kSmallMac = 64000000000ull;
 
     // An answer runs, and answers have run long enough for the share to be honest.
     bool settled(double t) const {
