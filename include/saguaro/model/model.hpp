@@ -118,6 +118,9 @@ struct DevicePlace {
     // buffers kernels allocate on first use (G1: NemoChonk's matmul q8 / round, the MoE quant, the chunked GDP
     // workspace). Booked in the card's must like work_bytes; 0: none (a family whose kernels allocate nothing).
     uint64_t scratch_bytes = 0;
+    // of all the above, a wide prompt read's buffers: left out with ModelConfig::wide_read = false, reads then take
+    // the family's slower path
+    uint64_t read_bytes = 0;
     uint64_t host_bytes = 0;      // pinned host memory its stage holds (a hand-off's bounce slots, staging rings)
     // The routed experts as a cache (QFN's --expert-cache auto; the planner's expert tiers): cache_slots experts
     // of cache_slot_bytes each MAY live on this card (all of its blocks'), not in weight_bytes; the host sizes
@@ -143,6 +146,11 @@ struct Placement {
     std::vector<DevicePlace> devices; // the cards it uses, stage order
     int logits_dev = -1;              // the card the head writes the logits window on (-1: host memory)
     std::vector<std::string> notes;   // why, in the load line's words
+    // dense weights a card that is short may read from pinned host memory, in units of host_unit_bytes: how many
+    // this placement does (ModelConfig::host_units) and the most it can (0: the family has no such path here)
+    uint64_t host_unit_bytes = 0;
+    uint64_t host_unit_slot = 0;   // what one takes on the card while it stands there (ModelConfig::host_units_loaded)
+    int64_t host_units = 0, host_units_max = 0;
 };
 
 // The model's identity (ARCH 3's ModelInfo).
@@ -260,6 +268,7 @@ struct ReadCtx {
     sample::LogitsWindow* logits = nullptr;
     ScratchView scratch;
     HandleSet* handles = nullptr;
+    double decode_share = -1;   // read_begin(): the read stands back for steps under way for up to this share of its own time (< 0: never)
 };
 
 // The model's declaration to the runtime (ARCH 3's ModelSpec: pure - from the artifact + the host
@@ -270,6 +279,9 @@ struct ModelSpec {
     std::vector<WeightGroup> must;     // dense/shared weights per layer
     std::vector<ExpertGroup> experts;  // per MoE layer: n, bytes/expert, quant, staging need
     std::vector<StatePart> state;      // the conversation's state layout (DRAFT-3: drafter parts included)
+    // The state's fixed parts serve every position up to this many before the one they stand at (a ring's slack past
+    // its window; 0: only that one, a recurrent state). A checkpoint that close to a prompt's end needs no read of its own.
+    int64_t rewind = 0;
     // ScratchFn: the bytes a StepShape needs, per device (ARCH 3: rows x window x ctx).
     std::function<uint64_t(const StepShape&)> scratch;
     std::optional<VisionSpec> vision;
@@ -332,6 +344,9 @@ public:
     virtual DraftKind kind() const = 0;
     // The most drafts one propose() offers a row (DFlash: block - 1); the spec controller picks the width.
     virtual int max_drafts() const = 0;
+    // The step's drafts may follow acceptance and cost (sched::DraftWidth): the family's steps were measured at every
+    // width.  Else each step verifies all of them.
+    virtual bool width_by_cost() const { return false; }
     virtual Status propose(std::span<const DraftReq> reqs, DraftOut& out) = 0;
 };
 
@@ -371,6 +386,31 @@ public:
     // family that launches on its own non-blocking stream synchronizes it before returning).
     virtual Status decode(const Step& step, StepOut& out) = 0;
 
+    // A read under way beside steps, on threads of its own: prefill() cut in two.  One at a time; what `row`, `chunk` and
+    // `ctx` point to stays the caller's until read_finish(), which waits for the read's end and carries its Status.  The
+    // caller asks read_landed() at least a few times a second: a part of the read's work is done in it.
+    virtual bool reads_beside() const { return false; }
+    virtual Status read_begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) { return prefill(row, chunk, ctx); }
+    virtual bool read_landed() { return true; }
+    virtual Status read_finish() { return {}; }
+
+    // Steps under way at once: a model over several stages of cards takes the next group of rows while a later stage
+    // still works on the one before.  The host sends one step a lane, a conversation in one lane at most, and calls
+    // everything here from one thread; prefill() and the drafter may be called for other rows meanwhile.  Steps
+    // land in the order they began.  A model of one stage keeps the defaults: begin() is the whole step.
+    virtual int lanes() const { return 1; }
+    // Once, before the first step: the largest step a lane will carry (buffers, prepared stages).
+    virtual Status reserve(const StepShape& /*largest*/) { return {}; }
+    // After reserve(): the shapes steps will have, the most usual first.  What a shape's first step would pay for is
+    // done here, before a chat waits on it; a few seconds at most.
+    virtual void warm(std::span<const StepShape> /*shapes*/) {}
+    // Starts a step; what `step` and `out` point to stays the caller's until finish().  A failure leaves nothing under way.
+    virtual Status begin(int /*lane*/, const Step& step, StepOut& out) { return decode(step, out); }
+    // Would finish() return without waiting?
+    virtual bool landed(int /*lane*/) { return true; }
+    // Waits until the lane's logits are complete and the lane is free.
+    virtual Status finish(int /*lane*/) { return {}; }
+
     // MTP / DSpark / DFlash heads live with the model; valid after bind(), owned by the model.
     virtual spec::ModelDrafter* drafter() { return nullptr; }
     virtual vision::Tower* tower() { return nullptr; }
@@ -378,12 +418,14 @@ public:
     // A quiet point: no row in flight (the host calls it when its loop goes idle). A family with a cache to
     // settle (NemoChonk's expert refill) does it here, off every step's path.
     virtual void quiet() {}
+    // The prompt tokens a prefill() call takes best, once bound (0: the host's default).
+    virtual int read_chunk() const { return 0; }
 
     // Book as used (QFN's give-way, engines/qfn/src/program/generate.cpp's resident budget): the conversations start
     // small and grow; a card short of room for a growth asks the family to give `bytes` of VRAM on `dev` back from
     // what it can (NemoChonk: its expert cache, coldest chunks first - those experts fall to the CPU lane); the bytes
-    // freed. take_back: at a quiet point the card has `bytes` free past its reserve again - the family may take up
-    // to that back (its cache regrown to at most the load's size); the bytes taken. Both between steps only.
+    // freed. (A model of several lanes may be asked with steps under way.) take_back: at a quiet point the card has `bytes` free past its reserve again - the family may take up
+    // to that back (its cache regrown to at most the load's size); the bytes taken.
     virtual uint64_t give_way(int /*dev*/, uint64_t /*bytes*/) { return 0; }
     virtual uint64_t take_back(int /*dev*/, uint64_t /*bytes*/) { return 0; }
 };
@@ -409,7 +451,11 @@ struct ModelConfig {
     // (-1: every slot the card reports); empty: the family's default (every expert on its card)
     std::vector<int64_t> cache_slots;
     std::vector<int64_t> stream_width;   // per cfg.devices entry: the stream stage's width the host booked (-1: the family's)
+    int64_t host_units = 0;       // the weight units kept in pinned host memory (Placement::host_units)
+    int64_t host_units_loaded = 0;   // ... of them on the card from the load until the conversations need the room (give_way)
     bool drafter = true;          // the family's drafter on (DS4: the DSpark blocks)
+    int draft = -1;               // the most drafts a row a step (-1: the drafter's own most)
+    bool wide_read = true;        // the wide read's buffers, where the family has one (DevicePlace::read_bytes)
     bool lookup = false;          // prompt-lookup drafting
     bool vision = true;           // the vision tower, when the pack has one
 };

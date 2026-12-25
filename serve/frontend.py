@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import copy
+import functools
 import os
 import re
 import threading
@@ -654,10 +655,25 @@ def literal_tags(specials) -> dict[str, str]:
     return {s: chr(LITERAL_MARK0 + k) for k, s in enumerate(names)}
 
 
+@functools.lru_cache(maxsize=16)
+def _tag_groups(names: tuple[str, ...]) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """The literals by their first 8 characters: a vocabulary has a thousand reserved ones that open alike, and a long
+    chat's text is searched for a few openings instead of for each of them, every turn."""
+    groups: dict[str, list[str]] = {}
+    for s in names:
+        groups.setdefault(s[:8], []).append(s)
+    return tuple((k, tuple(v)) for k, v in groups.items())
+
+
+def _tags_in(text: str, tags: dict[str, str]) -> list[str]:
+    """The literals of `tags` that `text` has, in the order of `tags`."""
+    found = {s for start, names in _tag_groups(tuple(tags)) if start in text for s in names if s in text}
+    return [s for s in tags if s in found] if found else []
+
+
 def _mark(text: str, tags: dict[str, str]) -> str:
-    for tag, mark in tags.items():
-        if tag in text:
-            text = text.replace(tag, mark)
+    for tag in _tags_in(text, tags):
+        text = text.replace(tag, tags[tag])
     return text
 
 
@@ -673,7 +689,7 @@ def _mark_deep(v, tags: dict[str, str]):
 
 def _has_tag(v, tags: dict[str, str]) -> bool:
     if isinstance(v, str):
-        return any(tag in v for tag in tags)
+        return bool(_tags_in(v, tags))
     if isinstance(v, dict):
         return any(_has_tag(x, tags) for x in v.values())
     if isinstance(v, list):

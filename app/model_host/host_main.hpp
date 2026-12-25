@@ -30,6 +30,7 @@
 #pragma once
 
 #include "saguaro/mem/part_memory.hpp"
+#include "saguaro/sample/picker.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -43,6 +44,8 @@ using MemoryFactory = std::unique_ptr<mem::PartMemory> (*)();
 struct HostSeat {
     bool rocm = false;
     uint64_t ttm_limit_bytes = 0;
+    // the GPU build's token picks on the head's card (null: on the host)
+    std::unique_ptr<sample::WindowPicker> (*make_picker)(mem::PartMemory& memory, int head_dev) = nullptr;
 };
 
 // The program; `memory` builds the part memory the conversations live in (the device seat in a GPU build, the

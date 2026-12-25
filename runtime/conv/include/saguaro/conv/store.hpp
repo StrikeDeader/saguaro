@@ -23,7 +23,10 @@
 //           (model.hpp's SeqView contract; a family's own slot at pos - 1 is rewritten from its token each call).
 //           QFN's edited_prefix (an edit deep in the history going on from the slot's own state) is NOT ported:
 //           a recurrent state cannot roll back to an arbitrary position, so such an edit reads from 0.
-// Anything else reads from position 0 (the model's "pos 0 starts over").
+// Anything else reads from position 0 (the model's "pos 0 starts over") - or from a ROOT: the shared opening of an
+// earlier chat (root.hpp: its system prompt and tools), kept as a parked copy of the whole state at that position
+// (QFN's root checkpoint and its borrow, generate.cpp's slot_restore; there it lives inside the donor conversation,
+// here it is a record of its own, so it outlives the donor and is saved like one). A new chat copies it and reads on.
 //
 // THE LAYOUT RULE the Store relies on (model.hpp's PartView): a per-cell region is position-major - position p's
 // bytes_per_cell bytes at (p - region start) * bytes_per_cell - so the Store grows a region and parks it by its
@@ -36,17 +39,20 @@
 // in use costs nothing. The slide keeps [need - window / 2, need) on the card (the family's PartArena::ensure
 // rule, models/nemochonk/model/nc_state.cpp). The other per-cell parts (VRAM-only) grow to the context.
 //
-// One owner: the sched thread (ARCH 2.1). No locks.
+// One owner: the sched thread (ARCH 2.1). No locks: the session folder's threads (session_io.hpp) work on jobs, and
+// service() takes over what they finished. A record whose file is being written lends its host memory to the writer;
+// everything here that changes or frees that memory stops the write first (claim).
 #pragma once
 
 #include "saguaro/mem/part_memory.hpp"
+#include "saguaro/conv/session_io.hpp"
 #include "saguaro/model/model.hpp"
 
 #include <chrono>
 #include <cstdint>
 #include <span>
 #include <functional>
-#include <ostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -62,6 +68,11 @@ struct StoreConfig {
     int keep = 64;                 // conversations kept at all (conv_identity.hpp's kMaxRecords); past it the
                                    // LRU idle one is saved (with a session dir) or dropped
     std::string dir;               // the session dir (empty: no files)
+    uint64_t dir_keep_free = 16000000000ull;   // what a save leaves free on the session dir's disk (QFN's kDirKeepFree;
+                                   // 0: no floor): the oldest files that are nothing else leave for it, or the save is refused
+    std::function<uint64_t()> disk_free;       // tests: the disk's free bytes
+    std::function<void(bool write)> io_tap;    // tests: SessionIo's
+    int readers = 4;               // files read at once
     std::string identity;          // the model's identity (family + pack + state layout): a file of another drops
     std::vector<int> part_dev;     // each part's device (the plan's; -1 for a host part)
     // The VRAM window of the per-cell Tier::both parts (QFN's --kv-resident: the newest cells on the card, the
@@ -78,6 +89,8 @@ struct StoreConfig {
     // conversations there (0: within it). Past it the idle device conversations park first (least recent first),
     // then make_room. Empty: no budget (only a refused allocation parks).
     std::function<uint64_t(int dev, size_t bytes)> shortfall;
+    int booked_rows = 0;           // the conversations whose fixed parts the plan booked with the load; more of them
+                                   // count against the budget (0: a fixed part is asked for in full, held ones uncounted)
     // The host RAM the conversations held in memory may take (F8: parked bytes + host tiers); past it the LRU idle
     // one goes to its file or leaves, as past `keep`. 0: no bound.
     uint64_t keep_bytes = 0;
@@ -85,6 +98,7 @@ struct StoreConfig {
 
 struct Record {
     uint64_t id = 0;
+    bool root = false;               // a shared opening (see above): never a conversation, only copied from
     int64_t hint = 0;                // the server's conversation id (a display key only, LIFE-I5)
     std::vector<int32_t> fed;        // the tokens the state holds, position order
     std::vector<int32_t> ckpt_tokens;   // the reply-start checkpoint's prompt (empty: none)
@@ -100,6 +114,11 @@ struct Record {
     std::vector<model::PartRegion> kept;
     std::vector<int64_t> kept_split;
     std::string file;                // file tier (and the last save's path)
+    std::shared_ptr<Save> save;      // its file being written (null: none)
+    bool leaving = false;            // ... and then its memory goes: it is past `keep`
+    std::shared_ptr<Fetch> fetch;    // file tier: its file being read
+    std::shared_ptr<std::pair<Record, std::vector<std::vector<uint8_t>>>> fetched;   // ... into here
+    std::string fetch_err;           // file tier: why the last read failed
     bool dirty = false;              // the state changed since `file` was written (a save writes it anew)
     std::chrono::steady_clock::time_point idle_at{};   // its last turn's end (the turn save's clock)
 };
@@ -113,6 +132,7 @@ struct Match {
 
 struct StoreStats {
     uint64_t parks = 0, restores = 0, saves = 0, loads = 0, drops = 0, grows = 0, unslides = 0;
+    uint64_t roots = 0, root_uses = 0;   // shared openings kept / copied into a new chat
     uint64_t short_parks = 0;   // idle conversations parked because a card refused an allocation (dev_alloc)
     uint64_t park_bytes = 0, restore_bytes = 0;
     double park_ms = 0, restore_ms = 0;
@@ -134,8 +154,16 @@ public:
     bool make_resident(Record& r, std::string& err);
     // Every per-cell part able to hold positions [0, need). False when need > max_cells or the memory is short.
     bool ensure_cells(Record& r, int64_t need, std::string& err);
-    // The reply-start checkpoint: the fixed parts' bytes now, at pos = prompt.size() (the read's tokens so far).
+    // The reply-start checkpoint: the fixed parts' bytes now, for pos = prompt.size(): the state stands there, or at
+    // most rewind() positions past it.
     bool checkpoint(Record& r, std::span<const int32_t> prompt, std::string& err);
+    int64_t rewind() const { return spec_.rewind; }
+    // The state at r's position (a read standing at its prompt's root) kept as a root; the LRU one past kMaxRoots leaves.
+    bool save_root(const Record& r, std::string& err);
+    // The longest root `prompt` starts with (and goes on past), or null.
+    Record* find_root(std::span<const int32_t> prompt) const;
+    // The root's state into `r`, a record at position 0. False with `err`: r is at position 0 again.
+    bool mount_root(Record& r, Record& root, std::string& err);
     // Roll the fixed parts back to the checkpoint (the caller then reads from ckpt_tokens.size()).
     bool restore_checkpoint(Record& r, std::string& err);
     // The next write at `pos` (a reuse that rolled back: a checkpoint restore, a shorter match): every windowed
@@ -147,41 +175,64 @@ public:
     // The record starts over at position 0 (G4: a read anew after a failed checkpoint restore or unslide): no
     // tokens, no checkpoint, every windowed part's window back over cell 0 (nothing to copy back: no cell is kept).
     void restart(Record& r);
+    // Whether the last create / make_resident / ensure_cells / mount_root failed for want of memory (else: a copy, a file).
+    bool short_of_memory() const { return short_; }
     bool park(Record& r, std::string& err);   // device -> host
-    // -> file (the record stays on its tier); a record whose file is current (not dirty) is not written again
+    // Whether r's card bytes fit in host RAM within keep_bytes (a pause in the middle of an answer).
+    bool can_park(const Record& r) const;
+    // file -> host on a reader thread: the state now (asked again after service()). stopped: r is not a file.
+    IoState fetch(Record& r);
+    // Its file written in the background (true: under way, or the file is current; it stays on its tier).
+    bool begin_save(Record& r, std::string& err);
+    // The record is about to be used: a write of it stops (it stays dirty and is written after its next turn).
+    void claim(Record& r);
+    // The threads' finished work taken over, up to `budget` card bytes handed to the writer; true: something moved.
+    bool service(size_t budget);
+    bool io_pending() const;   // a save or a fetch is under way
+    SessionIo* io() const { return io_.get(); }
+    // begin_save, and its end waited for
     bool save(Record& r, std::string& err);
+    void wait_io();   // every save and fetch under way ended
     void drop(Record& r);
     // After a turn: the LRU idle records past `resident` park, past `keep` are saved (with a dir) or dropped.
     void settle();
-    // At exit: every record saved (with a dir). At start: the dir's files indexed as file-tier records.
+    // At exit: the records saved (with a dir), the latest used first, within exit_save_s(). At start: the dir's
+    // files indexed as file-tier records.
     void save_all();
+    double exit_save_s() const;
     int load_dir();
 
     model::KvView kv(const Record& r) const { return model::KvView{std::span<const model::PartView>(r.views)}; }
     std::vector<Record*> records();
     const StoreStats& stats() const { return stats_; }
     uint64_t device_bytes(const Record& r) const;   // its regions' bytes (device tier)
-    uint64_t card_bytes(int dev) const;   // every device-tier record's per-cell regions on card `dev` (the fixed
-                                          // parts are the plan's must: one set a row, not grown)
+    uint64_t card_bytes(int dev) const;   // every device-tier record's per-cell regions on card `dev`, and the
+                                          // fixed parts past the plan's one set a row (StoreConfig::booked_rows)
     const model::ModelSpec& spec() const { return spec_; }
     const StoreConfig& config() const { return cfg_; }
     void touch(Record& r) { r.stamp = ++tick_; }
 
 private:
     bool alloc_views(Record& r, int64_t cells, std::string& err);
-    void* dev_alloc(int dev, size_t bytes, const Record* self);
+    void* dev_alloc(int dev, size_t bytes, const Record* self, bool fixed = false);
+    uint64_t fixed_past(int dev, uint64_t more) const;
     Record* lru_idle_device(const Record* self) const;
     bool park_for_room(const Record* self);
     bool windowed(size_t i) const;
     bool host_reserve(Record& r, size_t i, int64_t cells, std::string& err);
     bool slide(Record& r, int64_t need, std::string& err);
+    int each_fixed(Record& r, const std::function<bool(size_t, const model::PartRegion&)>& copy) const;
     void recount(Record& r);
     void free_views(Record& r);
     std::vector<std::vector<uint8_t>> bytes_of(const Record& r, std::string& err) const;
     // part i's cells [from, used) (or its fixed bytes) into `out`, run-major
     bool part_to_host(const Record& r, size_t i, int64_t from, std::vector<uint8_t>& out, std::string& err) const;
-    // the parts in the file format, streamed run by run from the regions (and a parked record's kept host tiers)
-    bool write_parts(std::ostream& o, const Record& r, std::string& err) const;
+    // the file's pieces, run by run where they lie (F8: a 1M conversation's host tier is tens of GB, never copied)
+    std::vector<Piece> pieces_of(const Record& r) const;
+    bool dir_room(uint64_t need, std::string& err);   // QFN's make_room_locked
+    void leave(Record& r);      // its memory goes: to its file, or for good
+    void to_file(Record& r);
+    void saved(Record& r);      // r.save has ended: its result taken over
     uint64_t host_held(const Record& r) const;   // its bytes in host RAM (parked, kept, its views' host tiers)
     void release_kept(Record& r);
     bool fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes, std::string& err);
@@ -196,6 +247,8 @@ private:
     std::vector<Record*> recs_;
     uint64_t next_id_ = 1, tick_ = 0;
     StoreStats stats_;
+    bool short_ = false;
+    std::unique_ptr<SessionIo> io_;   // (with a dir; last: its threads end first)
 };
 
 // The identity a session file carries: the family, the pack's name and content sample (each file's size, first

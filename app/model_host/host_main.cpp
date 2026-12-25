@@ -23,6 +23,7 @@
 #include <unistd.h>
 #endif
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -75,10 +76,15 @@ struct Args {
     std::vector<std::pair<int, int>> p2p;
     bool p2p_given = false;
     uint64_t ttm_limit = 0;   // (not a flag: the seat's TTM limit, F11; 0 = none)
-    int parallel = 2, chunk = 512, draft = 0, resident = 4, keep = 64;
+    int parallel = 2, chunk = 0, draft = 0, resident = 4, keep = 64;
     int64_t max_context = 0, cells = 0, kv_window = -1;   // -1: auto (resolve_window)
-    int turn_token = -1;
+    int turn_token = -1, root_token = -1;
+    int64_t root_min = 2048;
+    double decode_share = 0;
+    double keep_free_gb = 16;
     double save_delay = 120;
+    bool draft_fixed = false;       // every step verifies all drafts
+    std::string pick = "card";      // where tokens are picked: card, host, or check (both, the differences logged)
 };
 
 std::vector<int> ints(const std::string& s) {
@@ -94,8 +100,10 @@ int usage() {
     std::fprintf(stderr,
                  "usage: saguaro-model --pack <gguf> [--mtp <gguf>] [--family <name>] [--devices 0] [--parallel N] "
                  "[--max-context N] [--chunk N] [--draft D] [--cells N] [--session-dir D] [--resident N] "
+                 "[--prompt-cache-root N] [--decode-share X] [--save-delay S] [--session-keep-free-gb N] "
                  "[--keep N] [--kv-window N] [--numa 0,0,1,1] [--p2p 0-1,2-3|none] [--layout <row>] "
-                 "[--settings-file <config>] [--json] [--describe | --plan | --serve]\n");
+                 "[--settings-file <config>] [--json] [--draft-fixed] [--pick card|host|check] "
+                 "[--describe | --plan | --serve]\n");
     return 2;
 }
 
@@ -133,7 +141,19 @@ bool parse(int argc, char** argv, Args& a) {
         else if (k == "--max-context") a.max_context = std::atoll(next().c_str());
         else if (k == "--chunk") a.chunk = std::atoi(next().c_str());
         else if (k == "--draft") a.draft = std::atoi(next().c_str());
+        else if (k == "--draft-fixed") a.draft_fixed = true;
+        else if (k == "--pick") {
+            a.pick = next();
+            if (a.pick != "card" && a.pick != "host" && a.pick != "check") {
+                std::fprintf(stderr, "saguaro-model: --pick takes card, host or check, not %s\n", a.pick.c_str());
+                return false;
+            }
+        }
         else if (k == "--turn-token") a.turn_token = std::atoi(next().c_str());
+        else if (k == "--root-token") a.root_token = std::atoi(next().c_str());
+        else if (k == "--prompt-cache-root") a.root_min = std::atoll(next().c_str());
+        else if (k == "--decode-share") a.decode_share = std::atof(next().c_str());
+        else if (k == "--session-keep-free-gb") a.keep_free_gb = std::atof(next().c_str());
         else if (k == "--save-delay") a.save_delay = std::atof(next().c_str());
         else if (k == "--cells") a.cells = std::atoll(next().c_str());
         else if (k == "--kv-window") {
@@ -237,6 +257,14 @@ std::string settings_seed(Args& a, const std::string& path) {
     if (err.empty()) err = seed("keep", [&](int64_t v) { a.keep = (int) v; });
     if (err.empty()) err = seedf("save_delay", [&](double v) { a.save_delay = v; });
     if (err.empty()) err = seed("kv_window", [&](int64_t v) { a.kv_window = v; });
+    if (err.empty()) err = seed("prompt_cache_root", [&](int64_t v) { a.root_min = v; });
+    if (err.empty()) err = seedf("decode_share", [&](double v) { a.decode_share = v; });
+    if (err.empty()) err = seedf("session_keep_free_gb", [&](double v) { a.keep_free_gb = v; });
+    if (err.empty()) err = str("pick", a.pick);
+    if (err.empty() && a.pick != "card" && a.pick != "host" && a.pick != "check")
+        err = "the config's \"pick\" is card, host or check, not " + a.pick;
+    if (const strata_fmt::JVal* v = j.get("draft_fixed"))   // (host_args: any true value)
+        a.draft_fixed = v->t == strata_fmt::JVal::BOOL ? v->bv() : (v->t == strata_fmt::JVal::NUM && v->f() != 0);
     if (!err.empty()) return err;
     // devices / numa: one number or a list of them (host_args writes a list).  The config's list
     // REPLACES the defaults (Args' devices starts at {0}; appending to it would name card 0 twice).
@@ -460,6 +488,11 @@ constexpr int64_t kAutoWindow = 32768;
 // beside the whole context's K/V and the window leaves more expert slots (the context's VRAM goes to experts; the
 // old K/V is read from the host tier) - also the host's own rule.
 void resolve_window(Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::PartMemory& memory) {
+    if (memory.unified()) {   // one pool: a host tier frees nothing and is slower to read
+        if (a.kv_window > 0) std::fprintf(stderr, "[host] --kv-window is not used on unified memory: the whole context's K/V stays in the one pool\n");
+        a.kv_window = 0;
+        return;
+    }
     if (a.kv_window >= 0) return;
     a.kv_window = 0;
     if (!spec.caps.kv_host_tier || !spec.placement || kAutoWindow >= ctx || !memory.device_backed()) return;
@@ -470,6 +503,100 @@ void resolve_window(Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::PartMe
     const HostPlan win = host_plan(a, spec, ctx, memory);
     const bool better = win.why.empty() && win.ok() && (!full.ok() || win.slots() > full.slots());
     if (!better) a.kv_window = 0;   // (the window does not help: the whole context in VRAM, or refuse as before)
+}
+
+// The plan with as many of the family's host units (Placement::host_unit_bytes, read over the link) as cover the cards'
+// shortfall (cfg and spec follow); false when they do not cover it.
+bool hold_units(const Args& a, const sm::Family& fam, sm::ModelConfig& cfg, sm::ModelSpec& spec, int64_t ctx,
+                mem::PartMemory& memory, HostPlan* hp) {
+    if (memory.unified()) return false;
+    while (spec.placement && spec.placement->host_unit_bytes && spec.placement->host_units < spec.placement->host_units_max) {
+        uint64_t miss = 0;
+        for (const mem::DeviceLine& l : hp->plan.devices)
+            if (!l.ok) miss += l.need - l.have;
+        if (!miss) return false;   // something else is short: the refusal names it
+        const uint64_t unit = spec.placement->host_unit_bytes;
+        const int64_t had = spec.placement->host_units;
+        cfg.host_units = std::min(spec.placement->host_units_max, had + (int64_t) ((miss + unit - 1) / unit));
+        spec = fam.describe(cfg);
+        if (!spec.placement || spec.placement->host_units <= had) return false;
+        *hp = host_plan(a, spec, ctx, memory);
+        if (!hp->why.empty()) return false;
+        if (!hp->ok()) continue;
+        // (a family may need less beside held units: back to the fewest that do)
+        for (;;) {
+            uint64_t spare = UINT64_MAX;
+            for (const mem::DeviceLine& l : hp->plan.devices) spare = std::min(spare, l.have - l.need);
+            const int64_t fewer = spec.placement->host_units - (int64_t) (spare / unit);
+            if (fewer >= spec.placement->host_units || fewer < 1) return true;
+            sm::ModelConfig c = cfg;
+            c.host_units = fewer;
+            sm::ModelSpec s = fam.describe(c);
+            const HostPlan less = host_plan(a, s, ctx, memory);
+            if (!less.why.empty() || !less.ok()) return true;
+            cfg = c, spec = std::move(s), *hp = less;
+        }
+    }
+    return false;
+}
+
+// The held units that stand on the card at load, book as used: what the conversations' first state leaves of the room
+// they need at the full context.  A cache of units to the budget (CardBudget): floor 0, it gives way as they grow.
+void load_units(const Args& a, sm::ModelConfig& cfg, const sm::ModelSpec& spec, int64_t ctx, HostPlan* hp) {
+    const uint64_t slot = spec.placement->host_unit_slot;
+    if (a.devices.size() != 1 || slot == 0 || hp->cache.any) return;
+    const int64_t cells0 = a.cells > 0 ? a.cells : std::min<int64_t>(ctx, 4096);
+    const mem::DeviceLine& l = hp->plan.devices[0];
+    const uint64_t taken = l.must + load_state_bytes(spec, a.devices, a.parallel, cells0)[0];
+    const int64_t n = l.capacity > taken ? std::min(spec.placement->host_units, (int64_t) ((l.capacity - taken) / slot)) : 0;
+    if (n <= 0) return;
+    cfg.host_units_loaded = n;
+    CacheFit& f = hp->cache;
+    f.name = "host-held weights:", f.one = "one";
+    f.any = true;
+    f.slots = {n};
+    f.all = {spec.placement->host_units};
+    f.full = f.floor = f.width = {0};
+    f.slot_bytes = {slot};
+    f.stream = {0};
+}
+
+// The plan with the K/V window resolved.  Cards that are short keep some dense weights in host memory; if that is not
+// enough or not offered, the wide read's buffers go (cfg and spec follow): slower prompts, not a refusal.
+HostPlan fit_plan(Args& a, const sm::Family& fam, sm::ModelConfig& cfg, sm::ModelSpec& spec, int64_t ctx,
+                  mem::PartMemory& memory) {
+    const int64_t window = a.kv_window;
+    resolve_window(a, spec, ctx, memory);
+    HostPlan hp = host_plan(a, spec, ctx, memory);
+    if (hp.why.empty() && hp.per_card && !hp.ok() && memory.device_backed()) {
+        sm::ModelConfig held = cfg;
+        sm::ModelSpec s = spec;
+        HostPlan with = hp;
+        if (hold_units(a, fam, held, s, ctx, memory, &with)) {
+            load_units(a, held, s, ctx, &with);
+            cfg = held;
+            spec = std::move(s);
+            return with;
+        }
+    }
+    uint64_t read = 0;
+    if (spec.placement)
+        for (const sm::DevicePlace& d : spec.placement->devices) read += d.read_bytes;
+    if (!hp.why.empty() || !hp.per_card || hp.ok() || read == 0 || !memory.device_backed()) return hp;
+    sm::ModelConfig small = cfg;
+    small.wide_read = false;
+    sm::ModelSpec s = fam.describe(small);
+    Args b = a;
+    b.kv_window = window;
+    resolve_window(b, s, ctx, memory);
+    HostPlan without = host_plan(b, s, ctx, memory);
+    if (!without.why.empty() || !without.ok()) return hp;   // (the refusal names the full need)
+    std::fprintf(stderr, "[host] the wide prompt read's buffers (%s over the cards) do not fit: prompts read in short passes\n",
+                 gib(read).c_str());
+    a.kv_window = b.kv_window;
+    cfg = small;
+    spec = std::move(s);
+    return without;
 }
 
 wire::Value vint(int64_t i) {
@@ -537,6 +664,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     cfg.max_context = a.max_context;
     cfg.devices = a.devices;
     cfg.parallel = a.parallel;
+    cfg.draft = a.draft;
     cfg.drafter = true;   // the drafter's parts are in the layout either way (DRAFT-3); --draft 0 offers none
     cfg.vision = false;
     cfg.topology = topology_of(a.devices, a.numa, a.p2p, a.p2p_given, *memory);
@@ -547,17 +675,16 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
             std::fprintf(stderr, "saguaro-model: %s\n", err.c_str());
             return 1;
         }
-        const sm::ModelSpec spec = fam->describe(cfg);
+        sm::ModelSpec spec = fam->describe(cfg);
         std::string out;
         if (a.mode == "describe") {
             out = spec_json(spec) + "\n";
         } else {
             const int64_t pctx = a.max_context > 0 ? a.max_context : spec.info.trained_context;
-            resolve_window(a, spec, pctx, *memory);
+            const HostPlan hp = fit_plan(a, *fam, cfg, spec, pctx, *memory);
             if (a.kv_window > 0 && a.kv_window < pctx)
                 std::fprintf(stderr, "saguaro-model: K/V window %lld cells on the cards, the rest in the host tier\n",
                              (long long) a.kv_window);
-            const HostPlan hp = host_plan(a, spec, pctx, *memory);
             if (!hp.why.empty()) {
                 std::fprintf(stderr, "saguaro-model: %s\n", hp.why.c_str());
                 return 1;
@@ -592,14 +719,15 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         es.fatal(err);
         return 1;
     }
-    const sm::ModelSpec spec = fam->describe(cfg);
+    sm::ModelSpec spec = fam->describe(cfg);
     const int64_t ctx = a.max_context > 0 ? a.max_context : spec.info.trained_context;
     std::fprintf(stderr, "[host] %s (%s): vocab %lld, context %lld, %zu state parts, %d rows, draft %d\n",
                  fam_name.c_str(), spec.info.name.c_str(), (long long) spec.info.vocab, (long long) ctx,
                  spec.state.size(), a.parallel, a.draft);
     // the K/V window (QFN's --kv-resident): the per-cell Tier::both parts keep --kv-window cells on the card, the
     // older ones in the host tier; a call's span (the read chunk + the draft width) stays within window / 2
-    resolve_window(a, spec, ctx, *memory);
+    const HostPlan hp = fit_plan(a, *fam, cfg, spec, ctx, *memory);
+    int64_t chunk_max = INT32_MAX;
     if (a.kv_window > 0 && a.kv_window < ctx) {
         if (!spec.caps.kv_host_tier) {
             es.fatal("family '" + fam_name + "' has no host tier for its state (--kv-window needs caps.kv_host_tier)");
@@ -611,17 +739,12 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
                      " (at least " + std::to_string(2 * (a.draft + 3)) + ")");
             return 1;
         }
-        if (a.chunk > span) {
-            std::fprintf(stderr, "[host] --chunk %d -> %lld: a read chunk stays within the K/V window's half\n", a.chunk,
-                         (long long) span);
-            a.chunk = (int) span;
-        }
+        chunk_max = span;
         std::fprintf(stderr, "[host] K/V window %lld cells on the card, the rest in the host tier (context %lld)\n",
                      (long long) a.kv_window, (long long) ctx);
     }
     // the placement (the family's, over --devices and the facts) and the per-card plan, checked before any load:
     // a card that does not hold its share refuses the load by name (QFN: the split is priced before load)
-    const HostPlan hp = host_plan(a, spec, ctx, *memory);
     if (!hp.why.empty()) {
         es.fatal(hp.why);
         return 1;
@@ -680,7 +803,8 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         es.fatal("bind: " + bs.message);
         return 1;
     }
-    if (check_use) std::fprintf(stderr, "%s", card_use_lines(mp, a.devices, *memory, use0, true, cache_bytes(hp.cache)).c_str());
+    if (check_use) std::fprintf(stderr, "%s", card_use_lines(mp, a.devices, *memory, use0, true, cache_bytes(hp.cache), nullptr,
+                                                              spec.placement ? &*spec.placement : nullptr).c_str());
     conv::StoreConfig sc;
     sc.initial_cells = a.cells > 0 ? a.cells : std::min<int64_t>(ctx, 4096);
     sc.max_cells = ctx;
@@ -688,6 +812,8 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     sc.resident = a.resident;
     sc.keep = a.keep;
     sc.dir = a.session_dir;
+    sc.dir_keep_free = (uint64_t) (std::max(0.0, a.keep_free_gb) * 1e9);
+    sc.readers = std::min(4, std::max(1, a.parallel));
     sc.identity = conv::spec_identity(spec, a.pack);
     sc.part_dev = part_devices(spec, a.devices);
     // the conversations held in host RAM (parked + host tiers) within the plan's host room (F8)
@@ -713,6 +839,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
             st.push_back(mp.devices[i].capacity > taken ? mp.devices[i].capacity - taken : 0);
         }
         budget->cards.init(a.devices, st, hp.cache);
+        sc.booked_rows = a.parallel;
         sc.shortfall = [budget](int dev, size_t bytes) -> uint64_t {
             return budget->store ? budget->cards.shortfall(dev, budget->store->card_bytes(dev), bytes) : 0;
         };
@@ -732,14 +859,27 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     sched::HostConfig hc;
     hc.rows = a.parallel;
     hc.turn_token = a.turn_token;
+    hc.root_token = a.root_token;
+    hc.root_min = a.root_min;
+    hc.decode_share = a.decode_share;
     hc.save_delay_s = a.save_delay;
     hc.max_draft = a.draft;
-    hc.chunk = a.chunk;
+    hc.fixed_draft = a.draft_fixed || !(model->drafter() && model->drafter()->width_by_cost());
+    const int best = model->read_chunk();   // known once the weights are bound
+    if (const char* v = std::getenv("SAGUARO_STEP_LANES")) hc.lanes = std::atoi(v);   // 1: one step at a time (tests)
+    const int chunk = a.chunk > 0 ? a.chunk : best > 0 ? best : 512;
+    hc.chunk = (int) std::min<int64_t>(chunk, chunk_max);
+    if (hc.chunk < chunk)
+        std::fprintf(stderr, "[host] read chunk %d -> %d: a read chunk stays within the K/V window's half\n", chunk, hc.chunk);
     hc.head_dev = !memory->device_backed() ? -1 : spec.placement ? spec.placement->logits_dev : a.devices[0];
     if (book_as_used)
         hc.on_quiet = [budget] {
             for (int d : budget->cards.devs) budget->cards.quiet(d, budget->store->card_bytes(d));
         };
+    std::unique_ptr<sample::WindowPicker> picker;
+    if (seat.make_picker && hc.head_dev >= 0 && a.pick != "host") picker = seat.make_picker(*memory, hc.head_dev);
+    hc.picker = picker.get();
+    hc.check_picks = a.pick == "check";
     sched::HostLoop loop(*model, spec, store, *memory, hc, es);
     if (!loop.ready()) {
         es.fatal("no memory for the logits window (" + std::to_string(a.parallel) + " rows x " +
@@ -768,6 +908,11 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         std::lock_guard lk(gate->first);
         gate->second = nullptr;
     }
+    if (const double s = store.exit_save_s(); s > 0) {   // the server waits that long (QFN's INFO exit_save_s)
+        wire::Kv x;
+        x["exit_save_s"] = vint((int64_t) std::ceil(s));
+        es.info(x);
+    }
     store.save_all();
     if (check_use) std::fprintf(stderr, "%s", card_use_lines(mp, a.devices, *memory, use0, false, cache_bytes(hp.cache)).c_str());
     const sched::LoopStats& ls = loop.stats();
@@ -789,14 +934,28 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     std::fprintf(stderr,
                  "[host] ended (%s): %llu steps (%llu row-steps, at most %d rows), %llu tokens, drafts %llu / %llu%s, "
                  "reads %llu tokens; conversations: %llu parked, %llu restored, %llu saved, %llu loaded, %llu dropped, "
-                 "%llu parked on a full card\n",
+                 "%llu parked on a full card, %llu shared openings kept, %llu used; short of memory: %llu answers waited, "
+                 "%llu paused, %llu ended\n",
                  why.c_str(), (unsigned long long) ls.steps, (unsigned long long) ls.step_rows, ls.max_rows_seen,
                  (unsigned long long) ls.tokens, (unsigned long long) ls.drafts_accepted,
                  (unsigned long long) ls.drafts_offered, acc_pos.c_str(),
                  (unsigned long long) ls.prefill_tokens,
                  (unsigned long long) ss.parks, (unsigned long long) ss.restores, (unsigned long long) ss.saves,
                  (unsigned long long) ss.loads, (unsigned long long) ss.drops,
-                 (unsigned long long) ss.short_parks);
+                 (unsigned long long) ss.short_parks, (unsigned long long) ss.roots, (unsigned long long) ss.root_uses,
+                 (unsigned long long) ls.held, (unsigned long long) ls.paused, (unsigned long long) ls.memory_ends);
+    std::fprintf(stderr, "[host] picks: %llu on the card, %llu on the host%s\n", (unsigned long long) ls.picks_card,
+                 (unsigned long long) ls.picks_host,
+                 hc.check_picks ? (", " + std::to_string(ls.picks_differ) + " tokens differ").c_str() : "");
+    for (size_t r = 0; r < ls.by_rows.size(); ++r) {
+        const sched::LoopStats::StepTime& t = ls.by_rows[r];
+        if (!t.steps) continue;
+        const double n = (double) t.steps;
+        std::fprintf(stderr, "[host] steps of %zu chats: %llu, width %.1f; ms a step: draft %.1f, verify %.1f, "
+                     "picks %.1f, one every %.1f; by width: %s\n", r + 1, (unsigned long long) t.steps, (double) t.width / n,
+                     t.draft_ms / n, t.verify_ms / n, t.pick_ms / n, t.every_ms / n,
+                     loop.draft_widths().table((int) r + 1).c_str());
+    }
     return 0;
 }
 

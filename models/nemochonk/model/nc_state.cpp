@@ -417,7 +417,11 @@ size_t PartArena::host_bytes_touched() const {
     size_t n = 0;
     for (const Map& m : maps_) {
         if (!m.p) continue;
+#if defined(__APPLE__)
+        std::vector<char> vec((m.n + pg - 1) / pg);
+#else
         std::vector<unsigned char> vec((m.n + pg - 1) / pg);
+#endif
         if (::mincore(m.p, m.n, vec.data()) != 0) continue;
         for (unsigned char c : vec) n += (c & 1) ? pg : 0;
     }

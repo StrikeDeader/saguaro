@@ -94,33 +94,28 @@ inline float candidate_score(const float* l, int v, const Params& p, const int* 
     return apply_penalties(x, history_count(hrow, hlen, v), p);
 }
 
-// The top_k list of one row: k rounds of an argmax over the not-yet-taken.  The scan is the kernel's: value-
-// seeded at -inf, strict `>` walking `v` ascending, so the LOWEST index wins a tie, NaN and -inf are never
-// picked (`s > bv` fails from -inf and for NaN alike), and a round that finds nothing yields the sentinel -
-// stored as id 0 with the -inf value, and id 0 counts as taken from then on, as `sampler_kernel` does.  The
-// mask hook skips a disallowed candidate exactly like a taken one; `nullptr` skips nothing (QFN today), which
-// keeps the reference engine bit-identical.
+// The top_k list of one row, as `sampler_kernel`'s k rounds of an argmax over the not-yet-taken give it: descending, the
+// LOWEST index first among equals, NaN and -inf never picked, and a round with no candidate left yields id 0 with the
+// -inf value.  One pass here, over a sorted short list: a later index enters only strictly above the list's last score
+// and stands behind its equals.  The mask hook skips a disallowed candidate; `nullptr` skips nothing (QFN today),
+// which keeps the reference engine bit-identical.
 inline void select_row(const float* l, int nv, const Params& p, const int* history, int history_len,
                        const MaskHook* mask, SelList& out) {
     const int k = sampled_k(p.top_k, nv);
     int hlen = 0;
     const int* hrow = penalty_window(history, history_len, p.penalty_last_n, &hlen);
-    std::vector<float> s((size_t) nv);
-    for (int v = 0; v < nv; ++v) s[(size_t) v] = candidate_score(l, v, p, hrow, hlen);
-    std::vector<char> taken((size_t) nv, 0);
-    out.n = 0;
-    for (int i = 0; i < k; ++i) {
-        float bv = -std::numeric_limits<float>::infinity();
-        int best = nv;   // the "no candidate" index: it loses every comparison to a real one
-        for (int v = 0; v < nv; ++v) {
-            if (taken[(size_t) v] || !mask_allows(mask, v)) continue;
-            if (s[(size_t) v] > bv) { bv = s[(size_t) v]; best = v; }
+    for (int i = 0; i < k; ++i) out.ids[(size_t) i] = 0, out.logit[(size_t) i] = -std::numeric_limits<float>::infinity();
+    out.n = k;
+    for (int v = 0; v < nv; ++v) {
+        const float x = candidate_score(l, v, p, hrow, hlen);
+        if (!(x > out.logit[(size_t) (k - 1)]) || !mask_allows(mask, v)) continue;
+        int at = k - 1;
+        for (; at > 0 && x > out.logit[(size_t) (at - 1)]; --at) {
+            out.ids[(size_t) at] = out.ids[(size_t) (at - 1)];
+            out.logit[(size_t) at] = out.logit[(size_t) (at - 1)];
         }
-        const int id = best < nv ? best : 0;
-        taken[(size_t) id] = 1;
-        out.ids[(size_t) out.n] = id;
-        out.logit[(size_t) out.n] = bv;
-        ++out.n;
+        out.ids[(size_t) at] = v;
+        out.logit[(size_t) at] = x;
     }
 }
 

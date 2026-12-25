@@ -220,6 +220,8 @@ void EngineServer::queued(int slot, bool admitted) {
     if (!admitted) io_.write(wire::encode_bwait(wire::Bwait{slot, "rows"}));
 }
 
+void EngineServer::waiting(int slot, const char* reason) { io_.write(wire::encode_bwait(wire::Bwait{slot, reason})); }
+
 void EngineServer::read_progress(int slot, int64_t pos, int64_t total, double ms, int64_t fresh) {
     io_.write(wire::encode_brp(wire::Brp{slot, pos, total, 0.0, ms, fresh, ms, std::nullopt}));
 }

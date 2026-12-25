@@ -66,6 +66,16 @@ public:
         if (dev < 0 || cudaSetDevice(dev) != cudaSuccess) return;
         be_->mem_get_info(dev, f, t);
     }
+    bool unified() override {
+#if defined(MAYA_USE_HIP)
+        return false;   // (an APU's carve-out is a region of its own beside the RAM)
+#else
+        int yes = 0;
+        if (cudaDeviceGetAttribute(&yes, cudaDevAttrIntegrated, 0) == cudaSuccess) return yes != 0;
+        cudaGetLastError();
+        return false;
+#endif
+    }
     const char* name() const override { return be_->name(); }
     // the card's PCI bus id -> sysfs' numa_node (QFN's numa_node_of_pci, engines/qfn/src/platform/numa.cpp:51)
     int numa_node(int dev) override {

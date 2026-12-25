@@ -4,8 +4,9 @@
 // QFN is the reference (engines/qfn/src/program/generate.cpp's batch path): the loop's turn is QFN's -
 //   drain the commands (BGEN / BSTOP intake, generate.cpp:24689-24760), admit into free rows (the BQ answer,
 //   24756), read the admitted prompts in chunks between the decode steps (the slot reads beside the running
-//   rows: stage_prefill 20763, the BRA line 19080), one decode step over every decoding row x (1 + drafts)
-//   (pump 19540 / regroup 19439: ONE window for all rows - SCHED-1, no solo path), the picks verified by the one
+//   rows: stage_prefill 20763, the BRA line 19080), one decode step a lane over an even share of the decoding
+//   rows x (1 + drafts) (pump 19540; one lane: every row - SCHED-1, no solo path; QFN's groups are fixed slots that
+//   regroup 19439 evens out, here a group is formed anew from the free rows), the picks verified by the one
 //   sampler (QFN's verify.cpp through runtime/sample, D-010), the tokens out (BT 19208), a finished row out
 //   (BDONE 18443: stop / length / cancel), its conversation kept (persist_slot 20073 -> conv::Store).
 // What QFN has no answer for, invented here and named: the conversation is a record the rows view (ARCH 5.5 -
@@ -21,8 +22,13 @@
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/model/model.hpp"
+#include "saguaro/sample/picker.hpp"
 #include "saguaro/sample/sampler.hpp"
 
+#include "saguaro/sched/draft_width.hpp"
+#include "saguaro/sched/grow_wait.hpp"
+
+#include <algorithm>
 #include <functional>
 #include <chrono>
 #include <condition_variable>
@@ -38,13 +44,26 @@ namespace saguaro::sched {
 struct HostConfig {
     int rows = 2;            // decode rows (the conversations decoded at once; SCHED-3's free rows)
     int max_draft = 0;       // drafts a row a step (0: off; capped by the drafter's max_drafts())
+    bool fixed_draft = false;   // verify every draft; else the step's width follows acceptance and cost (draft_width.hpp)
+    sample::WindowPicker* picker = nullptr;   // picks on the head's card (the caller's; null: every row on the host)
+    bool check_picks = false;   // tests: the host picks every row too, a difference is logged and counted
+    int lanes = 0;           // steps under way at once, at most the model's lanes() (0: those)
+    int group_min = 2;       // ... each with this many chats at least: one step over few chats beats two smaller ones
     int chunk = 512;         // prompt tokens a prefill call
+    // Beside decoding rows, one row's call at a time.  0: a call of about beside_ms (at least 512 tokens), then one step.
+    // Above 0 (QFN: SAGUARO_BATCH_DECODE_SHARE, 0.5; 1 for its reads on a layer split): decoding gets up to this share of the
+    // read's time - within the call where the model reads beside steps (Model::reads_beside), else after such a call.
+    double decode_share = 0;
+    double beside_ms = 1000;
     int head_dev = 0;        // the device the logits window lives on (the head's; -1: host)
     double age_step_s = 60;  // ARCH 7's admission aging: +1 rank a step, at most +3, at most 9
     double save_delay_s = 120;  // a conversation idle this long is saved to the session dir (QFN's turn-save
                                 // delay), while the loop has nothing else to do; < 0: only at exit
     int32_t turn_token = -1; // the turn-start id (<|im_start|>): the reply-start checkpoint stands before the
                              // prompt's last one (QFN's held_prefix); -1: one token before the prompt's end
+    int32_t root_token = -1; // the turn-start id the shared opening is found by (conv/root.hpp); -1: turn_token
+    int64_t root_min = 2048; // a shorter opening is read again (QFN's --prompt-cache-root); 0: no roots
+    int64_t retry_ms = grow_wait::kRetryMs, stuck_ms = grow_wait::kStuckMs;   // (tests shorten them)
     std::function<void()> on_quiet;   // the host's own quiet point before the family's (book as used: take_back)
 };
 
@@ -67,6 +86,7 @@ public:
     virtual ~Events() = default;
     virtual void placed(int slot, const char* mode, const char* tier, int64_t hint) = 0;     // bplace
     virtual void queued(int slot, bool admitted) = 0;                                         // bq (+ bwait)
+    virtual void waiting(int /*slot*/, const char* /*reason*/) {}                              // bwait
     virtual void read_progress(int slot, int64_t pos, int64_t total, double ms, int64_t fresh) = 0;   // brp
     virtual void read_done(int slot, int64_t prompt, int64_t reused, double read_ms, double wait_ms) = 0;   // bra
     virtual void token(int slot, int32_t tok) = 0;                                            // batch_token
@@ -82,6 +102,7 @@ struct LoopStats {
     uint64_t steps = 0, step_rows = 0, prefill_calls = 0, prefill_tokens = 0, tokens = 0;
     uint64_t drafts_offered = 0, drafts_accepted = 0, admitted = 0, finished = 0, cancelled = 0;
     int max_rows_seen = 0;
+    uint64_t held = 0, paused = 0, memory_ends = 0;   // answers that waited for memory / gave theirs meanwhile / ended for it
     double host_us = 0;   // the loop's own time around the model calls (ARCH 2.4's budget, summed)
     // The acceptance per draft position, engine-wide (llama.cpp's n_acc_tokens_per_pos, speculative.cpp:195:
     // a round that accepted a drafts credits position i for every i < a).  drafts_acc_per_pos[i] counts the
@@ -90,6 +111,15 @@ struct LoopStats {
     // figure the engine's done line and the ended line carry).
     std::vector<uint64_t> drafts_acc_per_pos;
     uint64_t draft_rounds = 0;
+    // The decode steps by their chats (index chats - 1): how many, their summed width, and the time in the drafter,
+    // the verify call and the picks.
+    struct StepTime {
+        uint64_t steps = 0, width = 0;
+        double draft_ms = 0, verify_ms = 0, pick_ms = 0;
+        double every_ms = 0;   // the step's share of the clock: since it began or the step before ended, the later
+    };
+    std::vector<StepTime> by_rows;
+    uint64_t picks_card = 0, picks_host = 0, picks_differ = 0;   // chats' steps picked on each side; check_picks' differences (tokens)
 };
 
 class HostLoop {
@@ -111,17 +141,23 @@ public:
     bool idle() const;         // no row, nothing queued
     bool ready() const { return window_ != nullptr; }   // false: the logits window did not allocate (the load fails)
     const LoopStats& stats() const { return stats_; }
+    const DraftWidth& draft_widths() const { return widths_; }
     int vocab() const { return vocab_; }
 
 private:
     using Clock = std::chrono::steady_clock;
-    enum class Phase : uint8_t { reading, decoding };
+    // opening: admitted, its conversation still to come (its file is being read, or memory for it is short)
+    enum class Phase : uint8_t { opening, reading, decoding };
     struct Row {
         bool used = false;
         Submit req;
         conv::Record* rec = nullptr;
-        Phase phase = Phase::reading;
+        Phase phase = Phase::opening;
+        conv::Match match;          // opening: the conversation it goes on from
+        grow_wait::Hold hold;       // memory is short: the row sits out, the others go on
+        int64_t wide_next = 0;      // room for drafts was refused: asked again then
         int64_t reused = 0;
+        int64_t root_at = -1;       // the prompt's shared opening ends here (-1: none, or the state is past it)
         int64_t ckpt_at = -1;       // the read's checkpoint position (-1: none this read)
         int32_t pending = 0;        // the last sampled token, not yet in the state
         int64_t produced = 0;
@@ -138,8 +174,29 @@ private:
         // done line's "acc/pos" figure (accepted / rounds).
         std::vector<int64_t> acc_pos;
         int64_t rounds = 0;
+        DraftRates rates;           // the chat's recent acceptance by draft probability
         bool cancel = false;
+        int lane = -1;              // the step it is in
+        uint64_t turn = 0;          // its last step: the group takes the chats that waited longest
         Clock::time_point t_submit, t_admit, t_first;
+    };
+    // One step under way: a group of the decoding chats, from its drafts to its picks.
+    struct Group {
+        std::vector<Row*> rows;
+        std::vector<int> nd, want;        // per row: the drafts verified, and asked for
+        std::vector<int32_t> tokens;      // rows x width
+        std::vector<float> dq;            // rows x max_draft: the drafts' probabilities
+        std::vector<int32_t> first;       // per row: its first draft, -1: none
+        int asked = 0;                    // rows the drafter was asked for
+        std::vector<model::SeqView> views;
+        model::HandleSet handles;
+        model::StepOut out;
+        float* window = nullptr;          // the lane's part of the logits window
+        int width = 1;
+        int64_t depth = 0;
+        bool alone = false, beside_read = false;   // no other step / a prompt read ran meanwhile
+        double draft_ms = 0;
+        Clock::time_point t0, t_model;
     };
     struct Pending {
         Submit req;
@@ -149,17 +206,36 @@ private:
 
     void drain();
     void admit();
+    void read_rows(double& model_ms, bool& worked);
     bool read_one(Row& r);
-    bool decode_all();
+    bool read_ended(model::Status st);   // the call that stood in reading_ is over: its row goes on
+    bool reads_beside() const { return cfg_.decode_share > 0 && m_.reads_beside(); }
+    bool open(Row& r);            // its conversation back, or a new one; false: it waits
+    /// Memory for `r` is short (or it is paused): it holds, or - nothing can help any more - one answer ends.
+    void hold(Row& r, const std::string& what);
+    bool resume(Row& r);          // a held row's conversation on the cards again; false: it holds on
+    void pause_newest();          // every running row holds: the newest gives its card memory to the others
+    double hold_due() const;      // seconds to the next held row's retry (< 0: none)
+    bool any_row() const;
+    bool open_with_root(Row& r);   // at position 0: a kept root copied in; true: another row reads it now, wait
+    bool decoding() const;
+    int64_t read_chunk() const;
+    /// Fills the free lanes: each takes the free decoding chats that waited longest, an even share of all of them.
+    bool start_groups();
+    void begin_group(int lane, std::vector<Row*> rows);
+    void finish_group(int lane);
+    bool decode_turn();   // fills the lanes and finishes the oldest step, with those of any other that has landed
     void finish(Row& r, const char* why);
     void fail(Row& r, const std::string& msg, bool drop_conv);
     int effective_rank(const Pending& p, Clock::time_point now) const;
+    void keep_checkpoint(Row& r);
     bool emit(Row& r, int32_t tok);   // true when the reply ended at this token
-    float* window_host(int rows, int width);
+    /// Every row's tokens: on the card where it can, else that row's logits are copied and picked here.  False: a copy failed.
+    bool pick_rows(std::span<sample::PickRow> rows);
+    bool pick_on_host(const sample::PickRow& r, int32_t* out);
     bool device_lost();   // after a failed model call: does the head's device still answer a copy?
     void end_lost(const std::string& msg);
-    double save_idle();   // one due turn save (the session dir): 0 when one was written, else the seconds to the
-                          // next due one (< 0: none)
+    double save_due();    // the turn saves that are due begin (the session dir); the seconds to the next one (< 0: none)
 
     model::Model& m_;
     model::ModelSpec spec_;
@@ -169,14 +245,35 @@ private:
     Events& ev_;
     model::spec::ModelDrafter* drafter_ = nullptr;
     sample::Sampler sampler_;
+    DraftWidth widths_{1, 1};
     int vocab_ = 0, max_width_ = 1;
 
     std::vector<Row> rows_;
     std::deque<Pending> queue_;
+    size_t read_next_ = 0;        // the reading rows take turns beside decoding ones
+    double read_rate_ = 0;        // prompt tokens a ms, measured (0: not yet)
+    double decode_due_ms_ = 0;    // decode time owed since the last read beside it
+    struct Reading {
+        Row* row = nullptr;       // whose call is under way (null: none)
+        int64_t pos = 0, n = 0;
+        model::SeqView view;
+        sample::LogitsWindow logits;
+        model::ReadCtx ctx;
+    } reading_;
+    grow_wait::StuckClock stuck_;
     // the logits window (ARCH 3.1: the runtime's, planned for the largest step) and its host copy
+    // the last cell is the prompt read's: steps may be under way while a read ends
     float* window_ = nullptr;
     size_t window_floats_ = 0;
-    std::vector<float> window_host_;
+    float* read_cell_ = nullptr;
+    std::vector<Group> groups_;   // [lane]
+    static size_t group_count(size_t chats, int group_min, size_t lanes) {
+        return std::clamp(chats / (size_t) std::max(1, group_min), size_t(1), lanes);
+    }
+    std::deque<int> under_way_;   // the lanes in the order they began
+    uint64_t turn_ = 0;
+    Clock::time_point last_done_{};
+    std::vector<float> window_host_;   // one row at a time, sized by the first that needs it
     std::vector<int32_t> hist_;   // penalty_rows' scratch
 
     mutable std::mutex mu_;
@@ -185,6 +282,7 @@ private:
     std::vector<std::pair<int, uint64_t>> in_cancel_;   // (slot, arrival order)
     uint64_t seq_ = 0;
     bool quit_ = false;
+    bool io_ = false;             // the session folder's threads have something for the loop
     LoopStats stats_;
 };
 

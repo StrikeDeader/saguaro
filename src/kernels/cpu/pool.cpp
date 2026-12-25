@@ -54,6 +54,9 @@ std::vector<int> physical_cores(bool skip_first) {
             }
         }
     }
+#elif defined(__APPLE__)
+    // No SMT on Apple Silicon, and macOS binds no thread to a core (pin_this_thread): the numbers only count.
+    for (unsigned i = 0; i < std::thread::hardware_concurrency(); ++i) cores.push_back((int) i);
 #else
     // The logical CPUs this process may run on, ONE PER PHYSICAL CORE (issue #40): SMT siblings share a core's
     // load/store bandwidth, so a worker on each would put two workers on one core, as the Windows branch above
@@ -99,7 +102,7 @@ void pin_this_thread(int core) {
     if (core < 0) return;
 #if defined(_WIN32)
     SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << (core & 63));
-#else
+#elif !defined(__APPLE__)   // (macOS has no thread affinity)
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(core, &set);
@@ -116,6 +119,8 @@ long long pin_current_thread(int core) {
     // why the caller must not treat it as a restorable value.
     const DWORD_PTR prev = SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << (core & 63));
     return prev == 0 ? -1 : (long long) prev;
+#elif defined(__APPLE__)
+    return -1;
 #else
     cpu_set_t prev;
     CPU_ZERO(&prev);
@@ -132,7 +137,7 @@ void restore_thread_affinity(long long previous) {
     if (previous <= 0) return;
 #if defined(_WIN32)
     SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) previous);
-#else
+#elif !defined(__APPLE__)
     cpu_set_t set;
     CPU_ZERO(&set);
     for (int i = 0; i < 64; ++i)

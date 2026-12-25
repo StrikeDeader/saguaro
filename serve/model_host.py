@@ -10,7 +10,7 @@ bstop and drains to its bdone before the slot's queue is used again (QE's "STOP 
 
 A config selects it with "engine": "model-host" (or an exe named saguaro-model*); "family", "pack", "devices",
 "numa", "p2p", "layout", "parallel", "max_context", "draft", "chunk", "session_dir", "resident", "keep", "save_delay",
-"kv_window", "mtp_pack" become the host's flags.
+"kv_window", "prompt_cache_root", "decode_share", "session_keep_free_gb", "mtp_pack" become the host's flags.
 "tokenizer": "bytes" serves a pack without a tokenizer (the test packs): ByteIdTokenizer below.
 "tokenizer": "gguf" builds it from the pack itself (tokenizer.ggml.* + tokenizer.chat_template): gguf_tokenizer_dir
 writes tools/strata_tokenizer.py's tokenizer/ folder once into the server's var folder, keyed by the pack's content
@@ -33,6 +33,8 @@ from serve.engine_client import EngineClient, _read_frame
 __all__ = ["ModelHostEngine", "ByteIdTokenizer", "host_args", "is_model_host", "gguf_tokenizer_dir"]
 
 MAX_SLOTS = 256
+MEMORY_END = ("(The answer was stopped here: no memory for its context to grow for 120 s, and nothing left that could "
+              "give some. The conversation is kept - ask it to continue.)")
 
 
 def is_model_host(cfg: dict) -> bool:
@@ -61,9 +63,13 @@ def host_args(cfg: dict) -> list[str]:
     for key, flag in (("parallel", "--parallel"), ("max_context", "--max-context"), ("draft", "--draft"),
                       ("chunk", "--chunk"), ("cells", "--cells"), ("session_dir", "--session-dir"),
                       ("resident", "--resident"), ("keep", "--keep"), ("save_delay", "--save-delay"),
-                      ("kv_window", "--kv-window")):
+                      ("kv_window", "--kv-window"), ("prompt_cache_root", "--prompt-cache-root"),
+                      ("decode_share", "--decode-share"), ("session_keep_free_gb", "--session-keep-free-gb"),
+                      ("pick", "--pick")):
         if cfg.get(key) is not None:
             args += [flag, str(cfg[key])]
+    if cfg.get("draft_fixed"):         # every step verifies all drafts (absent: the width follows acceptance and cost)
+        args.append("--draft-fixed")
     return args
 
 
@@ -208,17 +214,22 @@ class ModelHostEngine:
     QUIET_S = 0.5          # a heartbeat (None) when the slot has been quiet this long
     PLACE_S = 120.0        # the bplace answer's wait
     DRAIN_S = 60.0         # an early leave's drain to its bdone
+    keeps_stopped_read = True   # a stopped request's conversation stays at the token it reached: the next goes on there
+    closes_thinking = False     # (the host reads no _think_budget: the server closes the thinking, Service.host_close)
     QUIT_S = 15.0          # the stop's grace for quit, then for SIGTERM (QFN's close: SAGUARO_SHUTDOWN_S, 15 s)
 
     def __init__(self, cfg: dict, stop_ids=(), log_path=None, env=None, died=RuntimeError, overflow=ValueError,
-                 turn_token=None):
+                 turn_token=None, root_token=None):
         """`died` / `overflow`: the server's EngineDied / ContextOverflow (serve/server.py passes its own; the request
         path catches them by name, as QFN's driver's deaths are re-cast there - _as_death).  `turn_token`: the
         tokenizer's turn-start id (<|im_start|>): the host keeps a read's reply-start checkpoint before the prompt's
-        last one (QFN's held_prefix)."""
+        last one (QFN's held_prefix).  `root_token`: the turn-start id a prompt's shared opening is found by, for a
+        family whose template has no <|im_start|>."""
         self.args = host_args(cfg)
         if isinstance(turn_token, int) and turn_token >= 0:
             self.args += ["--turn-token", str(turn_token)]
+        if isinstance(root_token, int) and root_token >= 0:
+            self.args += ["--root-token", str(root_token)]
         self.stop_ids = [int(s) for s in stop_ids]
         self.log_path, self.env = log_path, env
         self.Died, self.Overflow = died, overflow
@@ -226,6 +237,7 @@ class ModelHostEngine:
         self._start()
 
     def _start(self):
+        self.exit_save = None              # (when, seconds): the host's own word at quit
         log = open(self.log_path, "ab") if self.log_path else subprocess.DEVNULL
         try:
             self.proc = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
@@ -314,6 +326,8 @@ class ModelHostEngine:
             name, fields = item
             if name == "err":
                 print(f"[saguaro] model host: {fields.get('msg')}", flush=True)
+            elif name == "info" and "exit_save_s" in (fields.get("entries") or {}):
+                self.exit_save = (time.monotonic(), float(fields["entries"]["exit_save_s"]))
 
     # ---- the engine protocol
 
@@ -333,6 +347,15 @@ class ModelHostEngine:
     def reused(self, v):
         self._tls.reused = v
 
+    def collect_tail(self, on: bool = True):
+        """QFN's: a cut answer's next pass takes the tokens the host wrote past the consumer's last one (take_spill),
+        so its prompt runs one token past the kept state and continues it."""
+        self._tls.collect = on
+
+    def take_spill(self):
+        spill, self._tls.spill = getattr(self._tls, "spill", None), None
+        return spill
+
     def _refusal(self, msg: str):
         """A bre's text as the server's kind (QE: an engine ERR is the request's ValueError): the context (ERR-1,
         ContextOverflow with OpenAI's wording), a failed model step (the engine's fault: EngineDied, the next request
@@ -347,6 +370,9 @@ class ModelHostEngine:
         if embeddings is not None:
             raise ValueError("the model host serves no pictures yet")
         self.reused = None
+        self._tls.own_pp = None
+        self._tls.collect, self._tls.spill = False, None
+        on_read = getattr(self._tls, "on_read", None)     # (the server's read counter: Service._note_read)
         fields = {"max_new": int(max_new), "tokens": [int(t) for t in ids],
                   "sampling": _sampling_kv(sampling or {}, self.stop_ids)}
         fields.update(_identity_fields(sampling or {}))
@@ -371,7 +397,13 @@ class ModelHostEngine:
         slot = int(placed["slot"])
         done, err, stopped, produced = False, None, False, 0
         t0 = time.time()
-        stats = {"prompt": len(ids), "mode": placed.get("mode")}
+        stats = {"prompt": len(ids), "prompt_tokens": len(ids), "mode": placed.get("mode")}
+
+        def book(f):
+            self.last = dict(stats, generated=int(f.get("produced") or produced), finish=f.get("finish"),
+                             decode_ms=float(f.get("ms") or 0.0),
+                             drafts_accepted=f.get("drafts_accepted"), drafts_offered=f.get("drafts_offered"),
+                             total_ms=(time.time() - t0) * 1000)
         try:
             while True:
                 if cancel.is_set() and not stopped:
@@ -393,8 +425,19 @@ class ModelHostEngine:
                         produced += 1
                         if not stopped:
                             yield int(t)
+                elif name == "brp":                    # the read's progress: the page, the Monitor, the log line
+                    new, ms = int(f.get("new_read") or 0), float(f.get("read_ms") or 0.0)
+                    rate = new / (ms / 1000.0) if new and ms > 0 else None
+                    self._tls.own_pp = ((int(f["pos"]), int(f["total"])), rate)
+                    if on_read is not None:
+                        on_read(new, rate, False, False, ms or None)
+                    if not stopped:
+                        yield None
                 elif name == "bra":
                     self.reused = int(f.get("reused") or 0)
+                    new, ms = max(0, len(ids) - self.reused), float(f.get("read_ms") or 0.0)
+                    if on_read is not None:
+                        on_read(new, new / (ms / 1000.0) if new and ms > 0 else None, True, False, ms or None)
                     stats.update(reused=self.reused, prompt_ms=float(f.get("read_ms") or 0.0),
                                  wait_ms=float(f.get("wait_ms") or 0.0))
                 elif name == "bre":
@@ -404,10 +447,9 @@ class ModelHostEngine:
                     if f.get("finish") == "cancel" and not stopped:
                         # (nobody here asked: the host's own stop ended the request - a death, never a short reply)
                         raise self._gone("stopped")
-                    self.last = dict(stats, generated=int(f.get("produced") or produced), finish=f.get("finish"),
-                                     decode_ms=float(f.get("ms") or 0.0),
-                                     drafts_accepted=f.get("drafts_accepted"), drafts_offered=f.get("drafts_offered"),
-                                     total_ms=(time.time() - t0) * 1000)
+                    book(f)
+                    if f.get("finish") == "memory":    # (D-054: nothing could make room; the server says it in the answer)
+                        self.last = {**self.last, "memory_end": MEMORY_END}
                     if f.get("finish") == "error":
                         raise self._refusal(err or "no reason given")
                     return
@@ -418,6 +460,7 @@ class ModelHostEngine:
                         self._stop(slot, q)
                     except Exception:
                         pass
+                spill = [] if getattr(self._tls, "collect", False) else None
                 end = time.monotonic() + self.DRAIN_S
                 while time.monotonic() < end:
                     try:
@@ -426,8 +469,15 @@ class ModelHostEngine:
                         if not self.alive():
                             break
                         continue
+                    if item is not None and item[0] == "batch_token" and spill is not None:
+                        spill += [int(t) for t in item[1].get("tokens") or ()]
+                    if item is not None and item[0] == "bdone":
+                        # (the server leaves at the stop token, before the bdone: these are still its figures -
+                        #  without them every answer that ended by itself reported 0 cached tokens)
+                        book(item[1])
                     if item is None or item[0] == "bdone":
                         break
+                self._tls.spill = spill
 
     def _stop(self, slot: int, q):
         """bstop, only while the handle is still this request's (QE's _release_slot_when_done, qfn_engine.py:2339):
@@ -453,7 +503,7 @@ class ModelHostEngine:
             pass
         for step in ("quit", "term"):
             try:
-                self.proc.wait(timeout=self.QUIT_S)
+                self._wait_exit(self.QUIT_S)
                 break
             except subprocess.TimeoutExpired:
                 if step == "quit":
@@ -465,6 +515,21 @@ class ModelHostEngine:
         if self.proc.poll() is None:
             print("[saguaro] model host: SIGTERM did not end it; killing it", flush=True)
         self._kill()
+
+    def _wait_exit(self, grace: float):
+        """`grace` seconds for the host to end, longer once it says how long its exit save may take (QFN's close)."""
+        t0 = time.monotonic()
+        while True:
+            said = self.__dict__.get("exit_save")
+            end = max(t0 + grace, said[0] + said[1] + grace if said else 0.0)
+            left = end - time.monotonic()
+            if left <= 0:
+                raise subprocess.TimeoutExpired("quit", grace)
+            try:
+                self.proc.wait(timeout=min(left, 1.0))
+                return
+            except subprocess.TimeoutExpired:
+                continue
 
     def _kill(self):
         if self.proc and self.proc.poll() is None:

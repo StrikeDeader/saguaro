@@ -240,6 +240,7 @@ struct CacheFit {
     std::vector<int64_t> width;                 // the stage's width booked (0: none, -1: the family's whole stage)
     bool any = false;
     std::string why;
+    std::string name = "expert cache", one = "expert";
 };
 
 // The state the conversations hold at load per card (book as used): `rows` conversations at `cells` positions
@@ -323,10 +324,10 @@ inline std::string cache_lines(const CacheFit& f, const std::vector<int>& device
     std::string o;
     for (size_t i = 0; i < devices.size() && i < f.slots.size(); ++i)
         if (f.slot_bytes[i])
-            o += "card " + std::to_string(devices[i]) + ": expert cache " + std::to_string(f.slots[i]) + " of " +
+            o += "card " + std::to_string(devices[i]) + ": " + f.name + " " + std::to_string(f.slots[i]) + " of " +
                  std::to_string(f.all[i]) + " slots at load (" + gib((uint64_t) f.slots[i] * f.slot_bytes[i]) +
                  ", floor " + std::to_string(f.floor[i]) + ")" +
-                 (f.slots[i] < f.all[i] ? "; the rest from host RAM" : "; every expert on the card") +
+                 (f.slots[i] < f.all[i] ? "; the rest from host RAM" : "; every " + f.one + " on the card") +
                  (f.full[i] < f.slots[i] ? "; at the full context " + std::to_string(f.slots[i] - f.full[i]) +
                                                " give way (" + std::to_string(f.full[i]) + " left)"
                   : f.full[i] == f.all[i] ? std::string() : "; the same at the full context") +
@@ -369,9 +370,11 @@ struct CardBudget {
     std::vector<char> floor_said;
     std::function<uint64_t(int dev, uint64_t bytes)> give_way, take_back;   // the family's (Model::give_way/take_back)
     uint64_t floor_hits = 0;
+    std::string name = "expert cache";
 
     void init(const std::vector<int>& d, const std::vector<uint64_t>& st, const CacheFit& f) {
         devs = d;
+        name = f.name;
         state = st;
         state.resize(d.size(), 0);
         room.assign(d.size(), 0);
@@ -407,8 +410,8 @@ struct CardBudget {
         if (want > cap) {
             ++floor_hits;
             if (!floor_said[k])
-                std::fprintf(stderr, "[host] card %d: the expert cache is at its floor - a conversation's %.2f MiB is "
-                             "refused past it (it parks, or the request fails)\n", dev, (double) bytes / (1 << 20));
+                std::fprintf(stderr, "[host] card %d: the %s is at its floor - a conversation's %.2f MiB is "
+                             "refused past it (it parks, or the request fails)\n", dev, name.c_str(), (double) bytes / (1 << 20));
             floor_said[k] = 1;
             want = cap;
             if (!want) return 0;
@@ -418,8 +421,8 @@ struct CardBudget {
         given[k] += got;
         if (got) gave[k] = 1;
         if (got || failed)
-            std::fprintf(stderr, "[host] card %d: the expert cache gave way %.2f MiB for a conversation's %.2f MiB%s\n",
-                         dev, (double) got / (1 << 20), (double) bytes / (1 << 20), failed ? " (the card refused it)" : "");
+            std::fprintf(stderr, "[host] card %d: the %s gave way %.2f MiB for a conversation's %.2f MiB%s\n",
+                         dev, name.c_str(), (double) got / (1 << 20), (double) bytes / (1 << 20), failed ? " (the card refused it)" : "");
         return got;
     }
     // a quiet point: the budget the conversations no longer fill back to the cache; the bytes it took
@@ -431,10 +434,11 @@ struct CardBudget {
         if (state[k] <= used) return 0;
         const uint64_t got = take_back(dev, state[k] - used);
         state[k] -= std::min(state[k], got);
+        room[k] += got > given[k] ? got - given[k] : 0;   // (past the load's size: it can give that way too)
         given[k] -= std::min(given[k], got);
         if (got) {
             floor_said[k] = 0;
-            std::fprintf(stderr, "[host] card %d: the expert cache took back %.2f MiB\n", dev, (double) got / (1 << 20));
+            std::fprintf(stderr, "[host] card %d: the %s took back %.2f MiB\n", dev, name.c_str(), (double) got / (1 << 20));
         }
         return got;
     }
@@ -445,7 +449,8 @@ private:
 
 inline std::string card_use_lines(const mem::PlanResult& r, const std::vector<int>& devices, mem::PartMemory& memory,
                                   const std::vector<uint64_t>& base, bool at_bind,
-                                  const std::vector<uint64_t>& cache = {}, bool* over = nullptr) {
+                                  const std::vector<uint64_t>& cache = {}, bool* over = nullptr,
+                                  const model::Placement* pl = nullptr) {
     const std::vector<uint64_t> now = cards_in_use(devices, memory);
     auto mib = [](uint64_t b) {
         char t[32];
@@ -461,6 +466,12 @@ inline std::string card_use_lines(const mem::PlanResult& r, const std::vector<in
         if (used > booked) {
             o += " - PAST THE PLAN by " + mib(used - booked);
             if (over) *over = true;
+        }
+        if (at_bind && pl) {   // (must holds the conversations' first state and the logits window too: not there yet)
+            uint64_t load = i < cache.size() ? cache[i] : 0;
+            for (const model::DevicePlace& d : pl->devices)
+                if (d.dev == devices[i]) load += d.weight_bytes + d.work_bytes + d.slack_bytes + d.scratch_bytes;
+            o += "; the load itself " + mib(load) + " booked";
         }
         o += "\n";
     }

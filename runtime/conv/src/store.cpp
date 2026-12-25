@@ -2,6 +2,10 @@
 #include "saguaro/conv/store.hpp"
 
 #include <algorithm>
+#include <map>
+#include <future>
+#include <functional>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -22,6 +26,8 @@ const char* tier_name(Tier t) {
 
 namespace {
 
+constexpr int kMaxRoots = 8;          // the shared openings kept (one a client and project)
+constexpr int64_t kRootHint = -1;     // a root's file: the hint no conversation has (the server's ids are > 0)
 constexpr char kMagic[8] = {'S', 'G', 'C', 'V', '0', '0', '0', '1'};
 
 double ms_since(std::chrono::steady_clock::time_point t0) {
@@ -61,7 +67,6 @@ bool copy_cells(mem::PartMemory& m, const model::StatePart& p, const model::Part
     return true;
 }
 
-void put_u64(std::ostream& o, uint64_t v) { o.write(reinterpret_cast<const char*>(&v), 8); }
 bool get_u64(std::ifstream& in, uint64_t& v) { return (bool) in.read(reinterpret_cast<char*>(&v), 8); }
 
 }  // namespace
@@ -115,9 +120,13 @@ Store::Store(const model::ModelSpec& spec, mem::PartMemory& memory, StoreConfig 
     cfg_.part_dev.resize(spec_.state.size(), 0);
     for (size_t i = 0; i < spec_.state.size(); ++i)
         if (spec_.state[i].tiers == model::Tier::host) cfg_.part_dev[i] = -1;
+    if (!cfg_.dir.empty())
+        io_ = std::make_unique<SessionIo>(
+            [this](void* d, const void* p, int dev, size_t n) { return mem_.copy(d, -1, p, dev, n); }, cfg_.readers, cfg_.io_tap);
 }
 
 Store::~Store() {
+    io_.reset();   // (the writer reads the records' memory)
     for (Record* r : recs_) {
         free_views(*r);
         delete r;
@@ -148,7 +157,20 @@ uint64_t Store::card_bytes(int dev) const {
             if (g.dev == dev) n += g.bytes;
         }
     }
-    return n;
+    return n + fixed_past(dev, 0);
+}
+
+// The fixed parts' bytes on `dev`, `more` with them, past the ones booked with the load.
+uint64_t Store::fixed_past(int dev, uint64_t more) const {
+    if (cfg_.booked_rows <= 0) return 0;
+    uint64_t have = more, booked = 0;
+    for (size_t i = 0; i < spec_.state.size(); ++i) {
+        if (per_cell(spec_.state[i]) || spec_.state[i].tiers == model::Tier::host || cfg_.part_dev[i] != dev) continue;
+        booked += (uint64_t) cfg_.booked_rows * spec_.state[i].fixed_bytes;
+        for (const Record* r : recs_)
+            if (r->tier == Tier::device && i < r->views.size()) have += primary(spec_.state[i], r->views[i]).bytes;
+    }
+    return have > booked ? have - booked : 0;
 }
 
 Match Store::match(std::span<const int32_t> prompt, int64_t hint) const {
@@ -159,7 +181,7 @@ Match Store::match(std::span<const int32_t> prompt, int64_t hint) const {
         return !h.empty() && h.size() < prompt.size() && std::equal(h.begin(), h.end(), prompt.begin());
     };
     for (Record* r : recs_) {
-        if (r->busy) continue;
+        if (r->busy || r->root) continue;
         int64_t len = 0;
         bool ck = false;
         if (starts(r->fed)) len = (int64_t) r->fed.size();
@@ -199,12 +221,14 @@ bool Store::park_for_room(const Record* self) {
     return true;
 }
 
-void* Store::dev_alloc(int dev, size_t bytes, const Record* self) {
+void* Store::dev_alloc(int dev, size_t bytes, const Record* self, bool fixed) {
     if (dev < 0) return mem_.alloc(dev, bytes);
+    // (what the budget has to find: a booked row's fixed part has its room)
+    const auto ask = [&] { return fixed && cfg_.booked_rows > 0 ? (size_t) (fixed_past(dev, bytes) - fixed_past(dev, 0)) : bytes; };
     if (cfg_.shortfall)
-        while (cfg_.shortfall(dev, bytes) > 0 && park_for_room(self)) {
+        while (ask() > 0 && cfg_.shortfall(dev, ask()) > 0 && park_for_room(self)) {
         }
-    if (cfg_.make_room) cfg_.make_room(dev, bytes, false);
+    if (cfg_.make_room && ask() > 0) cfg_.make_room(dev, ask(), false);
     if (void* b = mem_.alloc(dev, bytes)) return b;
     if (cfg_.make_room) {
         cfg_.make_room(dev, bytes, true);
@@ -216,14 +240,16 @@ void* Store::dev_alloc(int dev, size_t bytes, const Record* self) {
 }
 
 bool Store::alloc_views(Record& r, int64_t cells, std::string& err) {
+    short_ = false;
     r.views.assign(spec_.state.size(), model::PartView{});
     for (size_t i = 0; i < spec_.state.size(); ++i) {
         const model::StatePart& p = spec_.state[i];
         const int dev = p.tiers == model::Tier::host ? -1 : cfg_.part_dev[i];
         const int64_t pc = windowed(i) ? std::min(cells, cfg_.window_cells) : cells;   // (the window's cap)
         const size_t bytes = per_cell(p) ? (size_t) pc * p.bytes_per_cell : (size_t) p.fixed_bytes;
-        void* b = dev_alloc(dev, bytes, &r);
+        void* b = dev_alloc(dev, bytes, &r, !per_cell(p));
         if (!b) {
+            short_ = true;
             err = "conv: no memory for part " + p.name + " (" + std::to_string(bytes) + " bytes on " +
                   (dev < 0 ? std::string("the host") : "device " + std::to_string(dev)) + ")";
             free_views(r);
@@ -284,6 +310,7 @@ bool Store::host_reserve(Record& r, size_t i, int64_t cells, std::string& err) {
     const size_t bytes = (size_t) nc * p.bytes_per_cell;
     void* b = mem_.alloc_pinned(bytes);
     model::PartRegion fresh{b, bytes, nc, -1};
+    short_ = !b;
     if (!b || !copy_cells(mem_, p, fresh, 0, h, 0, r.views[i].split)) {
         if (b) mem_.release_pinned(b);
         err = "conv: no host memory for part " + p.name + "'s host tier (" + std::to_string(bytes) + " bytes)";
@@ -336,12 +363,14 @@ Record* Store::create(int64_t hint, std::string& err) {
 }
 
 bool Store::ensure_cells(Record& r, int64_t need, std::string& err) {
+    short_ = false;
     if (need <= r.cells) return true;
     if (need > cfg_.max_cells) {
         err = "conv: the conversation needs " + std::to_string(need) + " positions, the context is " +
               std::to_string(cfg_.max_cells);
         return false;
     }
+    claim(r);
     int64_t cells = std::max<int64_t>(1, cfg_.initial_cells);
     while (cells < need) cells *= 2;
     cells = std::min(cells, cfg_.max_cells);
@@ -359,6 +388,7 @@ bool Store::ensure_cells(Record& r, int64_t need, std::string& err) {
         const size_t bytes = (size_t) want * p.bytes_per_cell;
         void* b = dev_alloc(reg.dev, bytes, &r);
         const model::PartRegion fresh{b, bytes, want, reg.dev};
+        short_ = !b;
         if (!b || !copy_cells(mem_, p, fresh, 0, reg, 0, reg.cells)) {
             if (b) mem_.release(b, reg.dev);
             recount(r);
@@ -412,38 +442,36 @@ std::vector<std::vector<uint8_t>> Store::bytes_of(const Record& r, std::string& 
     return out;
 }
 
-// The file's parts (u64 size + bytes each, run-major over the conversation's cells) written from where they lie: a
-// device record's host tier and VRAM region, a parked one's kept host tier and parked bytes - through a bounded
-// staging buffer for device memory, never a whole part's copy (F8: a 1M conversation's host tier is tens of GB).
-bool Store::write_parts(std::ostream& o, const Record& r, std::string& err) const {
-    const int64_t used = (int64_t) r.fed.size();
-    std::vector<uint8_t> stage;
-    auto put = [&](const void* src, int dev, size_t n) {
-        if (dev < 0) {
-            o.write(static_cast<const char*>(src), (std::streamsize) n);
-            return true;
-        }
-        for (size_t at = 0; at < n;) {
-            const size_t k = std::min<size_t>(n - at, 16u << 20);
-            stage.resize(k);
-            if (!mem_.copy(stage.data(), -1, static_cast<const uint8_t*>(src) + at, dev, k)) return false;
-            o.write(reinterpret_cast<const char*>(stage.data()), (std::streamsize) k);
-            at += k;
-        }
-        return true;
+// The file (load_dir / read_file's format): the header, the parts (u64 size + bytes each, run-major over the
+// conversation's cells), the checkpoint's fixed parts.
+std::vector<Piece> Store::pieces_of(const Record& r) const {
+    std::vector<Piece> out;
+    auto own = [&](const void* p, size_t n) {
+        if (out.empty() || out.back().src) out.emplace_back();
+        Piece& o = out.back();
+        o.own.insert(o.own.end(), static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n);
+        o.n = o.own.size();
     };
-    put_u64(o, spec_.state.size());
+    auto u64 = [&](uint64_t v) { own(&v, 8); };
+    auto ids = [&](const std::vector<int32_t>& v) { u64(v.size()), own(v.data(), v.size() * 4); };
+    auto lent = [&](const void* p, int dev, size_t n) {
+        if (n) out.push_back(Piece{{}, p, dev, n});
+    };
+    own(kMagic, 8);
+    u64(cfg_.identity.size());
+    own(cfg_.identity.data(), cfg_.identity.size());
+    u64((uint64_t) r.hint);
+    ids(r.fed);
+    ids(r.ckpt_tokens);
+    const int64_t used = (int64_t) r.fed.size();
+    u64(spec_.state.size());
     for (size_t i = 0; i < spec_.state.size(); ++i) {
         const model::StatePart& p = spec_.state[i];
         const bool kept = r.tier == Tier::host && i < r.kept.size() && r.kept[i].base;
         if (r.tier == Tier::host && !kept) {
-            put_u64(o, r.parked[i].size());
-            o.write(reinterpret_cast<const char*>(r.parked[i].data()), (std::streamsize) r.parked[i].size());
-            continue;
-        }
-        if (r.tier != Tier::device && !kept) continue;
-        bool ok = true;
-        if (per_cell(p) && p.tiers != model::Tier::host) {
+            u64(r.parked[i].size());
+            lent(r.parked[i].data(), -1, r.parked[i].size());
+        } else if (per_cell(p) && p.tiers != model::Tier::host) {
             // host cells [0, h) then the rest, run by run (copy_cells' layout: run k at k x a region's cells)
             const model::PartRegion& hr = kept ? r.kept[i] : r.views[i].host;
             const int64_t split = kept ? r.kept_split[i] : r.views[i].split;
@@ -451,30 +479,26 @@ bool Store::write_parts(std::ostream& o, const Record& r, std::string& err) cons
                                             : std::min<int64_t>(used, split + r.views[i].vram.cells) - std::min(split, used);
             const int64_t h = kept ? split : std::min(split, used), u = h + std::max<int64_t>(0, tail_cells);
             const size_t rb = run_bytes(p);
-            put_u64(o, (uint64_t) u * p.bytes_per_cell);
-            for (int64_t k = 0; k < runs(p) && ok; ++k) {
-                if (h) ok = put(static_cast<const uint8_t*>(hr.base) + (size_t) (k * hr.cells) * rb, -1, (size_t) h * rb);
-                if (!ok || u == h) continue;
-                if (kept)
-                    ok = put(r.parked[i].data() + (size_t) (k * (u - h)) * rb, -1, (size_t) (u - h) * rb);
-                else {
+            u64((uint64_t) u * p.bytes_per_cell);
+            for (int64_t k = 0; k < runs(p); ++k) {
+                lent(static_cast<const uint8_t*>(hr.base) + (size_t) (k * hr.cells) * rb, -1, (size_t) h * rb);
+                if (kept) {
+                    lent(r.parked[i].data() + (size_t) (k * (u - h)) * rb, -1, (size_t) (u - h) * rb);
+                } else {
                     const model::PartRegion& vr = r.views[i].vram;
-                    ok = put(static_cast<const uint8_t*>(vr.base) + (size_t) (k * vr.cells) * rb, vr.dev,
-                             (size_t) (u - h) * rb);
+                    lent(static_cast<const uint8_t*>(vr.base) + (size_t) (k * vr.cells) * rb, vr.dev, (size_t) (u - h) * rb);
                 }
             }
         } else {
             const model::PartRegion& reg = primary(p, r.views[i]);
             const size_t n = std::min<size_t>(part_bytes(i, used), reg.bytes);
-            put_u64(o, n);
-            ok = !n || put(reg.base, reg.dev, n);
-        }
-        if (!ok) {
-            err = "conv: the copy of part " + p.name + " to the file failed";
-            return false;
+            u64(n);
+            lent(reg.base, reg.dev, n);
         }
     }
-    return true;
+    u64(r.ckpt_fixed.size());
+    for (const auto& b : r.ckpt_fixed) u64(b.size()), own(b.data(), b.size());
+    return out;
 }
 
 uint64_t Store::host_held(const Record& r) const {
@@ -482,6 +506,7 @@ uint64_t Store::host_held(const Record& r) const {
     for (const auto& b : r.parked) n += b.size();
     for (const auto& k : r.kept) n += k.base ? k.bytes : 0;
     for (const auto& v : r.views) n += v.host.base ? v.host.bytes : 0;
+    for (const auto& c : r.ckpt_fixed) n += c.size();
     return n;
 }
 
@@ -554,41 +579,121 @@ bool Store::fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes
     return true;
 }
 
+// `copy` over the fixed parts, the cards at once (a first token waits for a restore): the first part that failed, or -1.
+int Store::each_fixed(Record& r, const std::function<bool(size_t, const model::PartRegion&)>& copy) const {
+    std::map<int, std::vector<size_t>> of;   // [card] its parts
+    for (size_t i = 0; i < spec_.state.size(); ++i)
+        if (!per_cell(spec_.state[i])) of[primary(spec_.state[i], r.views[i]).dev].push_back(i);
+    std::atomic<int> bad{-1};
+    const auto run = [&](const std::vector<size_t>& parts) {
+        for (const size_t i : parts)
+            if (!copy(i, primary(spec_.state[i], r.views[i]))) {
+                bad = (int) i;
+                return;
+            }
+    };
+    std::vector<std::future<void>> others;
+    for (auto it = of.begin(); it != of.end(); ++it)
+        if (it != of.begin()) others.push_back(std::async(std::launch::async, run, std::cref(it->second)));
+    if (!of.empty()) run(of.begin()->second);
+    for (auto& f : others) f.get();
+    return bad;
+}
+
 bool Store::checkpoint(Record& r, std::span<const int32_t> prompt, std::string& err) {
-    r.ckpt_fixed.assign(spec_.state.size(), {});
-    for (size_t i = 0; i < spec_.state.size(); ++i) {
-        if (per_cell(spec_.state[i])) continue;
-        const model::PartRegion& reg = primary(spec_.state[i], r.views[i]);
+    claim(r);
+    r.ckpt_fixed.resize(spec_.state.size());   // (the last turn's memory again: fresh pages cost more than the copy)
+    const int bad = each_fixed(r, [&](size_t i, const model::PartRegion& reg) {
         r.ckpt_fixed[i].resize(reg.bytes);
-        if (reg.bytes && !mem_.copy(r.ckpt_fixed[i].data(), -1, reg.base, reg.dev, reg.bytes)) {
-            err = "conv: the checkpoint copy of part " + spec_.state[i].name + " failed";
-            r.ckpt_fixed.clear();
-            r.ckpt_tokens.clear();
-            return false;
-        }
+        return !reg.bytes || mem_.copy(r.ckpt_fixed[i].data(), -1, reg.base, reg.dev, reg.bytes);
+    });
+    if (bad >= 0) {
+        err = "conv: the checkpoint copy of part " + spec_.state[(size_t) bad].name + " failed";
+        r.ckpt_fixed.clear();
+        r.ckpt_tokens.clear();
+        return false;
     }
     r.ckpt_tokens.assign(prompt.begin(), prompt.end());
     return true;
 }
 
+bool Store::save_root(const Record& r, std::string& err) {
+    for (Record* q : recs_)
+        if (q->root && q->fed == r.fed) return touch(*q), true;
+    std::vector<std::vector<uint8_t>> b = bytes_of(r, err);
+    if (b.empty()) return false;
+    auto* x = new Record;
+    x->id = next_id_++;
+    x->root = true;
+    x->hint = kRootHint;
+    x->fed = r.fed;
+    x->parked = std::move(b);
+    x->tier = Tier::host;
+    x->dirty = true;
+    x->idle_at = std::chrono::steady_clock::now();
+    touch(*x);
+    recs_.push_back(x);
+    ++stats_.roots;
+    for (;;) {
+        int n = 0;
+        Record* v = nullptr;
+        for (Record* q : recs_)
+            if (q->root) {
+                ++n;
+                if (!v || q->stamp < v->stamp) v = q;
+            }
+        if (n <= kMaxRoots) break;
+        drop(*v);
+    }
+    return true;
+}
+
+Record* Store::find_root(std::span<const int32_t> prompt) const {
+    Record* best = nullptr;
+    for (Record* r : recs_)
+        if (r->root && r->fed.size() < prompt.size() && (!best || r->fed.size() > best->fed.size()) &&
+            std::equal(r->fed.begin(), r->fed.end(), prompt.begin()))
+            best = r;
+    return best;
+}
+
+bool Store::mount_root(Record& r, Record& root, std::string& err) {
+    short_ = false;
+    if (root.tier == Tier::file) {   // (the caller's to read first: fetch)
+        err = "conv: the shared opening is not in memory";
+        return false;
+    }
+    const int64_t used = (int64_t) root.fed.size();
+    if (!ensure_cells(r, std::min(used + 1, cfg_.max_cells), err)) return false;
+    r.fed = root.fed;
+    if (!fill_views(r, root.parked, err)) {
+        restart(r);
+        return false;
+    }
+    touch(root);
+    ++stats_.root_uses;
+    return true;
+}
+
 bool Store::restore_checkpoint(Record& r, std::string& err) {
+    claim(r);
     if (r.ckpt_tokens.empty() || r.ckpt_fixed.size() != spec_.state.size()) {
         err = "conv: no checkpoint";
         return false;
     }
-    for (size_t i = 0; i < spec_.state.size(); ++i) {
-        if (per_cell(spec_.state[i])) continue;
-        const model::PartRegion& reg = primary(spec_.state[i], r.views[i]);
-        if (!mem_.copy(reg.base, reg.dev, r.ckpt_fixed[i].data(), -1, std::min<size_t>(reg.bytes, r.ckpt_fixed[i].size()))) {
-            err = "conv: the checkpoint restore of part " + spec_.state[i].name + " failed";
-            return false;
-        }
+    const int bad = each_fixed(r, [&](size_t i, const model::PartRegion& reg) {
+        return mem_.copy(reg.base, reg.dev, r.ckpt_fixed[i].data(), -1, std::min<size_t>(reg.bytes, r.ckpt_fixed[i].size()));
+    });
+    if (bad >= 0) {
+        err = "conv: the checkpoint restore of part " + spec_.state[(size_t) bad].name + " failed";
+        return false;
     }
     r.fed = r.ckpt_tokens;
     return true;
 }
 
 bool Store::unslide(Record& r, int64_t pos, std::string& err) {
+    claim(r);
     bool moved = false;
     for (size_t i = 0; i < spec_.state.size(); ++i) {
         if (!windowed(i)) continue;
@@ -608,6 +713,7 @@ bool Store::unslide(Record& r, int64_t pos, std::string& err) {
 }
 
 void Store::restart(Record& r) {
+    claim(r);
     r.fed.clear();
     r.ckpt_tokens.clear();
     r.ckpt_fixed.clear();
@@ -620,6 +726,7 @@ void Store::restart(Record& r) {
 
 bool Store::park(Record& r, std::string& err) {
     if (r.tier != Tier::device) return true;
+    claim(r);
     const auto t0 = std::chrono::steady_clock::now();
     // a windowed part's host tier stays where it is (F8: already in RAM - a 1M conversation's is tens of GB): only
     // its VRAM region's cells come over; every other part as before
@@ -652,39 +759,39 @@ bool Store::park(Record& r, std::string& err) {
 
 bool Store::make_resident(Record& r, std::string& err) {
     if (r.tier == Tier::device) return true;
-    const auto t0 = std::chrono::steady_clock::now();
-    const Tier was = r.tier;
-    std::vector<std::vector<uint8_t>> bytes;
-    Record tmp;
-    if (was == Tier::file && !read_file(r.file, tmp, false, &bytes, err)) {
-        drop(r);   // a file that does not read is gone for good (D-013)
-        return false;
+    short_ = false;
+    if (r.tier == Tier::file) {
+        while (fetch(r) != IoState::failed && r.tier == Tier::file) {
+            io_->wait_change(0.01);
+            service(0);
+        }
+        if (r.tier == Tier::file) {
+            err = r.fetch_err;
+            drop(r);   // a file that does not read is gone for good (D-013)
+            return false;
+        }
     }
-    const std::vector<std::vector<uint8_t>>& src = was == Tier::file ? bytes : r.parked;
+    claim(r);
+    const auto t0 = std::chrono::steady_clock::now();
     int64_t cells = cfg_.initial_cells;
     while (cells < (int64_t) r.fed.size() + 1 && cells < cfg_.max_cells) cells = std::min(cells * 2, cfg_.max_cells);
-    // the memory first: a shortage leaves the record on its tier (its file or its parked bytes kept) - the request
-    // reads anew, and the conversation is still there for the next one
-    if (!alloc_views(r, cells, err)) return false;
-    if (!fill_views(r, src, err)) {
-        if (was == Tier::host)   // (a kept host tier stays the parked record's)
-            for (size_t i = 0; i < r.views.size() && i < r.kept.size(); ++i)
-                if (r.kept_split[i] && !r.kept[i].base && r.views[i].host.base)
-                    r.kept[i] = r.views[i].host, r.views[i].host = model::PartRegion{}, r.views[i].split = 0;
+    // the memory first: a shortage leaves the record parked - the conversation is still there for the next try
+    if (!alloc_views(r, cells, err)) {
+        r.tier = Tier::host;
+        return false;
+    }
+    if (!fill_views(r, r.parked, err)) {
+        for (size_t i = 0; i < r.views.size() && i < r.kept.size(); ++i)   // (a kept host tier stays the parked record's)
+            if (r.kept_split[i] && !r.kept[i].base && r.views[i].host.base)
+                r.kept[i] = r.views[i].host, r.views[i].host = model::PartRegion{}, r.views[i].split = 0;
         free_views(r);
-        r.tier = was;
+        r.tier = Tier::host;
         return false;
     }
     r.kept.clear();
     r.kept_split.clear();
     uint64_t n = 0;
-    for (const auto& x : src) n += x.size();
-    if (was == Tier::file) {
-        ++stats_.loads;
-        r.ckpt_tokens = std::move(tmp.ckpt_tokens);   // the file's checkpoint comes back with it
-        r.ckpt_fixed = std::move(tmp.ckpt_fixed);
-        r.dirty = false;   // (the file stays until a save replaces it: a crash before then keeps this turn's start)
-    }
+    for (const auto& x : r.parked) n += x.size();
     r.parked.clear();
     ++stats_.restores;
     stats_.restore_bytes += n;
@@ -692,58 +799,168 @@ bool Store::make_resident(Record& r, std::string& err) {
     return true;
 }
 
-bool Store::save(Record& r, std::string& err) {
+bool Store::can_park(const Record& r) const {
+    if (!cfg_.keep_bytes) return true;
+    uint64_t n = device_bytes(r);
+    for (const Record* x : recs_) n += x->tier == Tier::file ? (x->fetch ? x->fetch->bytes : 0) : host_held(*x);
+    return n <= cfg_.keep_bytes;
+}
+
+// ---- the session folder (session_io.hpp's threads)
+
+IoState Store::fetch(Record& r) {
+    if (r.tier != Tier::file) return IoState::stopped;
+    if (!r.fetch) {
+        if (!r.fetch_err.empty()) return IoState::failed;
+        auto f = std::make_shared<Fetch>();
+        auto got = std::make_shared<std::pair<Record, std::vector<std::vector<uint8_t>>>>();
+        std::error_code ec;
+        f->bytes = fs::file_size(r.file, ec);
+        if (ec) f->bytes = 0;
+        f->read = [this, got, path = r.file](std::string& err) { return read_file(path, got->first, false, &got->second, err); };
+        r.fetched = got;
+        r.fetch = f;
+        io_->fetch(f);
+    }
+    return IoState::running;
+}
+
+// QFN's make_room_locked (engines/qfn/src/core/session_dir.cpp): the least recently used files that nothing uses leave
+// until the write fits; one that would not fit even without all of them evicts nothing and is refused.
+bool Store::dir_room(uint64_t need, std::string& err) {
+    uint64_t avail = 0;
+    if (cfg_.disk_free) {
+        avail = cfg_.disk_free();
+    } else {
+        std::error_code ec;
+        const fs::space_info si = fs::space(cfg_.dir, ec);
+        if (ec) return true;   // (not known: the write finds out)
+        avail = si.available;
+    }
+    avail -= std::min(avail, io_->owed());
+    const uint64_t want = need > UINT64_MAX - cfg_.dir_keep_free ? UINT64_MAX : need + cfg_.dir_keep_free;
+    if (avail >= want) return true;
+    std::vector<std::pair<Record*, uint64_t>> may;
+    uint64_t give = 0;
+    for (Record* r : recs_) {
+        if (r->tier != Tier::file || r->busy || r->fetch) continue;
+        std::error_code ec;
+        const uint64_t n = fs::file_size(r->file, ec);
+        may.emplace_back(r, ec ? 0 : n);
+        give += may.back().second;
+    }
+    if (avail + give < want) {
+        err = "conv: no room in the session folder: " + std::to_string(need >> 20) + " MiB to write, " +
+              std::to_string(avail >> 20) + " MiB free on its disk, " + std::to_string(cfg_.dir_keep_free >> 20) +
+              " MiB of that kept free, " + std::to_string(give >> 20) + " MiB in files that could go";
+        return false;
+    }
+    std::sort(may.begin(), may.end(), [](const auto& a, const auto& b) {   // (roots last, as in settle)
+        return a.first->root != b.first->root ? b.first->root : a.first->stamp < b.first->stamp;
+    });
+    for (auto& [r, n] : may) {
+        if (avail >= want) break;
+        std::fprintf(stderr, "[host] the session folder's disk is short: a saved conversation of %zu tokens leaves\n",
+                     r->fed.size());
+        avail += n;
+        drop(*r);
+    }
+    return true;
+}
+
+bool Store::begin_save(Record& r, std::string& err) {
     if (cfg_.dir.empty()) {
         err = "conv: no session dir";
         return false;
     }
-    if (r.tier == Tier::file) return true;
+    if (r.tier == Tier::file || r.save) return true;
     std::error_code ec;
     if (!r.dirty && !r.file.empty() && fs::exists(r.file, ec)) return true;   // (its file is current)
     fs::create_directories(cfg_.dir, ec);
     char name[64];
     std::snprintf(name, sizeof name, "conv-%016llx.sgcv",
                   (unsigned long long) fnv(r.fed.data(), r.fed.size() * 4, fnv(&r.id, 8, (uint64_t) r.stamp)));
-    const std::string path = (fs::path(cfg_.dir) / name).string();
-    const std::string tmp = path + ".part";
-    {
-        std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
-        o.write(kMagic, 8);
-        put_u64(o, cfg_.identity.size());
-        o.write(cfg_.identity.data(), (std::streamsize) cfg_.identity.size());
-        put_u64(o, (uint64_t) r.hint);
-        put_u64(o, r.fed.size());
-        o.write(reinterpret_cast<const char*>(r.fed.data()), (std::streamsize) (r.fed.size() * 4));
-        put_u64(o, r.ckpt_tokens.size());
-        o.write(reinterpret_cast<const char*>(r.ckpt_tokens.data()), (std::streamsize) (r.ckpt_tokens.size() * 4));
-        if (!write_parts(o, r, err)) {
-            o.close();
-            fs::remove(tmp, ec);
-            return false;
-        }
-        put_u64(o, r.ckpt_fixed.size());
-        for (const auto& b : r.ckpt_fixed) {
-            put_u64(o, b.size());
-            o.write(reinterpret_cast<const char*>(b.data()), (std::streamsize) b.size());
-        }
-        o.close();   // (the final flush's failure counts too)
-        if (!o) {
-            err = "conv: writing " + tmp + " failed";
-            fs::remove(tmp, ec);
-            return false;
-        }
-    }
-    fs::rename(tmp, path, ec);
-    if (ec) {
-        err = "conv: " + ec.message();
-        fs::remove(tmp, ec);
-        return false;
-    }
-    if (!r.file.empty() && r.file != path) fs::remove(r.file, ec);
-    r.file = path;
-    r.dirty = false;
-    ++stats_.saves;
+    auto s = std::make_shared<Save>();
+    s->path = (fs::path(cfg_.dir) / name).string();
+    s->old = r.file;
+    s->pieces = pieces_of(r);
+    for (const Piece& p : s->pieces) s->bytes += p.n;
+    if (!dir_room(s->bytes, err)) return false;
+    r.save = s;
+    io_->save(std::move(s));
     return true;
+}
+
+void Store::saved(Record& r) {
+    const std::shared_ptr<Save> s = std::move(r.save);
+    const bool leaving = r.leaving;
+    r.save = nullptr;
+    r.leaving = false;
+    if (s->state == IoState::done) {
+        r.file = s->path;
+        r.dirty = false;
+        ++stats_.saves;
+        if (leaving) to_file(r);
+    } else if (s->state == IoState::failed) {
+        std::fprintf(stderr, "[host] save: %s%s\n", s->err.c_str(), leaving ? " - the conversation is dropped" : "");
+        r.idle_at = std::chrono::steady_clock::now();   // (tried again after another delay)
+        if (leaving) drop(r);
+    }
+}
+
+void Store::claim(Record& r) {
+    if (!r.save) return;
+    r.leaving = false;
+    io_->stop(*r.save);
+    saved(r);
+}
+
+bool Store::service(size_t budget) {
+    if (!io_) return false;
+    bool moved = budget && io_->feed(budget) > 0;
+    for (size_t i = 0; i < recs_.size();) {
+        Record* r = recs_[i];
+        if (r->save && r->save->state != IoState::queued && r->save->state != IoState::running) {
+            saved(*r), moved = true;
+        } else if (r->fetch && (r->fetch->state == IoState::done || r->fetch->state == IoState::failed)) {
+            const auto got = std::move(r->fetched);
+            if (r->fetch->state == IoState::done) {
+                r->parked = std::move(got->second);
+                r->ckpt_tokens = std::move(got->first.ckpt_tokens);   // the file's checkpoint comes back with it
+                r->ckpt_fixed = std::move(got->first.ckpt_fixed);
+                r->tier = Tier::host;
+                r->dirty = false;   // (the file stays until a save replaces it)
+                ++stats_.loads;
+            } else {
+                r->fetch_err = r->fetch->err.empty() ? "conv: the file did not read" : r->fetch->err;
+            }
+            r->fetch = nullptr;
+            r->fetched = nullptr;
+            moved = true;
+        }
+        if (i < recs_.size() && recs_[i] == r) ++i;   // (saved() may have dropped it)
+    }
+    return moved;
+}
+
+bool Store::io_pending() const {
+    return std::any_of(recs_.begin(), recs_.end(), [](const Record* r) { return r->save || r->fetch; });
+}
+
+void Store::wait_io() {
+    while (io_pending())
+        if (!service(SIZE_MAX)) io_->wait_change(0.01);
+}
+
+bool Store::save(Record& r, std::string& err) {
+    if (!begin_save(r, err)) return false;
+    if (!r.save) return true;
+    const std::shared_ptr<Save> s = r.save;
+    while (s->state == IoState::queued || s->state == IoState::running)
+        if (!io_->feed(SIZE_MAX)) io_->wait_change(0.01);
+    err = s->err;
+    saved(r);
+    return s->state == IoState::done;
 }
 
 bool Store::read_file(const std::string& path, Record& r, bool header_only, std::vector<std::vector<uint8_t>>* bytes,
@@ -833,6 +1050,7 @@ int Store::load_dir() {
         }
         r->id = next_id_++;
         r->tier = Tier::file;
+        r->root = r->hint == kRootHint;
         r->file = e.path().string();
         touch(*r);
         recs_.push_back(r);
@@ -846,6 +1064,7 @@ int Store::load_dir() {
 }
 
 void Store::forget(Record& r) {
+    if (r.save) io_->stop(*r.save);   // (the writer lets go of its memory; a fetch under way owns what it reads into)
     recs_.erase(std::remove(recs_.begin(), recs_.end(), &r), recs_.end());
     free_views(r);
     release_kept(r);
@@ -853,6 +1072,10 @@ void Store::forget(Record& r) {
 }
 
 void Store::drop(Record& r) {
+    if (r.save) {
+        io_->stop(*r.save);
+        if (r.save->state == IoState::done) r.file = r.save->path;
+    }
     if (!r.file.empty()) {
         std::error_code ec;
         fs::remove(r.file, ec);
@@ -880,27 +1103,38 @@ void Store::settle() {
             drop(*v);
         }
     }
-    // the conversations in memory (device + host) past `keep`: the LRU idle one goes to its file, or leaves
+    // the conversations in memory (device + host) past `keep`: the LRU idle one goes to its file, or leaves. The
+    // files are written beside the running chats, so for the RAM bound they start an eighth early
+    const uint64_t soft = cfg_.dir.empty() ? cfg_.keep_bytes : cfg_.keep_bytes - cfg_.keep_bytes / 8;
     for (;;) {
         int held = 0;
         uint64_t bytes = 0;
         Record* v = nullptr;
         for (Record* r : recs_) {
-            if (r->tier == Tier::file) continue;
-            ++held;
+            if (r->tier == Tier::file) {
+                bytes += r->fetch ? r->fetch->bytes : 0;
+                continue;
+            }
+            if (r->leaving) continue;
+            held += !r->root;
             bytes += host_held(*r);
-            if (!r->busy && (!v || r->stamp < v->stamp)) v = r;
+            // (a root leaves only for room, and after every idle conversation: QFN pins its root the same way)
+            if (!r->busy && (!v || r->root < v->root || (r->root == v->root && r->stamp < v->stamp))) v = r;
         }
-        if ((held <= cfg_.keep && (!cfg_.keep_bytes || bytes <= cfg_.keep_bytes)) || !v) break;
-        std::string err;
-        if (!cfg_.dir.empty() && save(*v, err)) {
-            free_views(*v);
-            release_kept(*v);
-            v->parked.clear();
-            v->tier = Tier::file;
-        } else {
-            drop(*v);
+        const bool room = !cfg_.keep_bytes || bytes <= soft;
+        if ((held <= cfg_.keep && room) || !v || (v->root && room)) break;
+        leave(*v);
+    }
+    // the bound itself holds: a disk slower than the chats' growth is waited for
+    while (cfg_.keep_bytes && io_) {
+        uint64_t bytes = 0;
+        bool any = false;
+        for (Record* r : recs_) {
+            bytes += r->tier == Tier::file ? (r->fetch ? r->fetch->bytes : 0) : host_held(*r);
+            any |= r->leaving;
         }
+        if (!any || bytes <= cfg_.keep_bytes) break;
+        if (!service(SIZE_MAX)) io_->wait_change(0.01);
     }
     // the files past four times `keep`: the oldest leave (the cross-model LRU of ARCH 10 is the follow-up)
     for (;;) {
@@ -909,19 +1143,58 @@ void Store::settle() {
         for (Record* r : recs_) {
             if (r->tier != Tier::file) continue;
             ++files;
-            if (!v || r->stamp < v->stamp) v = r;
+            if (!r->busy && !r->fetch && (!v || r->stamp < v->stamp)) v = r;
         }
         if (files <= 4 * cfg_.keep || !v) break;
         drop(*v);
     }
 }
 
+void Store::to_file(Record& r) {
+    free_views(r);
+    release_kept(r);
+    r.parked.clear();
+    r.tier = Tier::file;
+}
+
+void Store::leave(Record& r) {
+    std::string err;
+    if (!begin_save(r, err)) {
+        if (!cfg_.dir.empty()) std::fprintf(stderr, "[host] save: %s - the conversation is dropped\n", err.c_str());
+        drop(r);
+    } else if (r.save) {
+        r.leaving = true;
+    } else {
+        to_file(r);
+    }
+}
+
+double Store::exit_save_s() const {
+    if (!io_) return 0;
+    uint64_t n = 0;
+    for (const Record* r : recs_)
+        if (r->tier != Tier::file && r->dirty && !r->fed.empty())
+            for (size_t i = 0; i < spec_.state.size(); ++i) n += part_bytes(i, (int64_t) r->fed.size());
+    return n ? exit_save_budget_s(n, io_->rate()) : 0;
+}
+
 void Store::save_all() {
     if (cfg_.dir.empty()) return;
-    for (Record* r : recs_) {
-        if (r->fed.empty() || r->tier == Tier::file) continue;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(exit_save_s());
+    std::vector<Record*> by_use;
+    for (Record* r : recs_)
+        if (!r->fed.empty() && r->tier != Tier::file) by_use.push_back(r);
+    std::sort(by_use.begin(), by_use.end(), [](const Record* a, const Record* b) { return a->stamp > b->stamp; });
+    for (Record* r : by_use) {
         std::string err;
-        if (!save(*r, err)) std::fprintf(stderr, "[host] save: %s\n", err.c_str());
+        if (!begin_save(*r, err)) std::fprintf(stderr, "[host] save: %s\n", err.c_str());
+    }
+    auto open = [&] { return std::count_if(recs_.begin(), recs_.end(), [](const Record* r) { return r->save != nullptr; }); };
+    while (open() && std::chrono::steady_clock::now() < end)
+        if (!service(SIZE_MAX)) io_->wait_change(0.01);
+    if (const auto left = open()) {
+        std::fprintf(stderr, "[host] the exit save's time is over: %lld conversations stay as last saved\n", (long long) left);
+        for (Record* r : records()) claim(*r);
     }
 }
 

@@ -66,6 +66,7 @@ public:
     // ---- sched::Events (the sched thread)
     void placed(int slot, const char* mode, const char* tier, int64_t hint) override;
     void queued(int slot, bool admitted) override;
+    void waiting(int slot, const char* reason) override;
     void read_progress(int slot, int64_t pos, int64_t total, double ms, int64_t fresh) override;
     void read_done(int slot, int64_t prompt, int64_t reused, double read_ms, double wait_ms) override;
     void token(int slot, int32_t tok) override;

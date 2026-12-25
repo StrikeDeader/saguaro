@@ -158,6 +158,10 @@ if(MAYA_ENABLE_METAL)   # (the CUDA / AMD options do not apply to this build)
   include(cmake/metal_backend.cmake)
   return()
 endif()
+option(MAYA_KERNELS_METAL "Build the shared kernels' Metal backend (src/kernels/metal) beside the CPU one" OFF)
+if(MAYA_KERNELS_METAL)
+  include(cmake/metal_kernels.cmake)
+endif()
 
 if(MAYA_ENABLE_CUDA)
   # The default has to be set BEFORE enable_language(CUDA): that call fills CMAKE_CUDA_ARCHITECTURES with nvcc's own
@@ -533,6 +537,10 @@ if(MAYA_BUILD_TESTS)
   target_include_directories(scheduler_test PRIVATE runtime/sched/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(scheduler_test PRIVATE maya_warnings)
   add_test(NAME scheduler_test COMMAND scheduler_test)
+  add_executable(draft_width_test runtime/sched/tests/draft_width_test.cpp runtime/sched/src/draft_width.cpp)
+  target_include_directories(draft_width_test PRIVATE runtime/sched/include)
+  target_link_libraries(draft_width_test PRIVATE maya_warnings)
+  add_test(NAME draft_width_test COMMAND draft_width_test)
   # port-cgroup-free-mem: the one RAM helper for the src/ engines' decisions - MemAvailable under the cgroup
   # limits, v2 and v1, on fixture directories standing in for /proc and /sys/fs/cgroup (no GPU, no CUDA)
   add_executable(host_ram_test tests/host_ram_test.cpp)
@@ -1192,6 +1200,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                           src/kernels/cuda/elementwise.cu
                           src/kernels/cuda/bf16_gemv.cu
                           src/kernels/cuda/native_mmvq.cu
+                          src/kernels/cuda/mmvq_tc.cu
                           src/kernels/cuda/native_bf16.cu
                           src/kernels/cuda/native_moe.cu
                           src/kernels/cuda/native_router.cu
@@ -1298,7 +1307,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   target_include_directories(maya_kernels PRIVATE third_party/ggml)
   # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.
   if(MAYA_ENABLE_CUDA)
-    set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
+    set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/mmvq_tc.cu src/kernels/cuda/native_bf16.cu
       src/kernels/cuda/native_moe.cu
       src/kernels/cuda/native_router.cu
       src/kernels/cuda/native_rope.cu
@@ -3667,7 +3676,9 @@ find_package(Threads REQUIRED)
 add_library(saguaro_wire STATIC runtime/wire/wire_gen.cpp runtime/wire/handshake.cpp)
 target_include_directories(saguaro_wire PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runtime/wire)
 target_link_libraries(saguaro_wire PRIVATE maya_warnings)
-add_library(saguaro_host STATIC runtime/conv/src/store.cpp runtime/sched/src/host_loop.cpp
+add_library(saguaro_host STATIC runtime/conv/src/store.cpp runtime/conv/src/session_io.cpp
+                                runtime/sched/src/host_loop.cpp
+                                runtime/sched/src/draft_width.cpp
                                 runtime/serve/src/engine_server.cpp runtime/mem/src/part_memory_host.cpp
                                 app/model_host/host_main.cpp)
 target_include_directories(saguaro_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runtime/conv/include
@@ -3680,6 +3691,17 @@ target_include_directories(saguaro_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runti
 target_include_directories(saguaro_host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(saguaro_host PUBLIC saguaro_wire maya_sample maya_mem_planner maya_exec_choose maya_artifact
                                           Threads::Threads PRIVATE maya_warnings)
+if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+  # the picks on the head's card (saguaro/sample/picker.hpp) over QFN's sampler kernels
+  add_library(saguaro_sample_gpu STATIC runtime/sample/src/device_picker.cpp engines/qfn/src/kernels/cuda/sampler.cu)
+  target_include_directories(saguaro_sample_gpu PUBLIC engines/qfn/include ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/include
+    PRIVATE ${_maya_gpu_include_directories})
+  target_link_libraries(saguaro_sample_gpu PUBLIC maya_sample ${_maya_gpu_runtime_target})
+  if(MAYA_ENABLE_HIP)
+    set_source_files_properties(engines/qfn/src/kernels/cuda/sampler.cu PROPERTIES LANGUAGE HIP)
+    target_link_libraries(saguaro_sample_gpu PRIVATE maya_hip_runtime)
+  endif()
+endif()
 add_executable(saguaro-model app/model_host/main.cpp)
 target_link_libraries(saguaro-model PRIVATE saguaro_host nemochonk_model glimmer_model qfn_model maya_warnings)
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
@@ -3690,11 +3712,40 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                    runtime/mem/src/device_arena_backend.cpp)
   target_compile_definitions(saguaro-model PRIVATE SAGUARO_HOST_DEVICE=1)
   target_include_directories(saguaro-model PRIVATE ${_maya_gpu_include_directories})
-  target_link_libraries(saguaro-model PRIVATE ${_maya_gpu_runtime_target})
+  target_link_libraries(saguaro-model PRIVATE saguaro_sample_gpu ${_maya_gpu_runtime_target})
   if(MAYA_ENABLE_HIP)
     target_link_libraries(saguaro-model PRIVATE maya_hip_runtime)
     target_compile_definitions(saguaro-model PRIVATE SAGUARO_HOST_HIP=1)
   endif()
+elseif(MAYA_KERNELS_METAL)
+  target_sources(saguaro-model PRIVATE runtime/mem/src/part_memory_device.cpp)
+  target_compile_definitions(saguaro-model PRIVATE SAGUARO_HOST_DEVICE=1)
+  target_link_libraries(saguaro-model PRIVATE maya_metal_runtime)
+endif()
+if(MAYA_BUILD_TESTS AND (MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP))
+  # the card's picks against the host reference; 77: no card (skipped)
+  add_executable(device_picker_test runtime/sample/tests/device_picker_test.cpp runtime/mem/src/part_memory_device.cpp
+                                    runtime/mem/src/backend_cuda.cpp)
+  target_include_directories(device_picker_test PRIVATE ${_maya_gpu_include_directories})
+  target_link_libraries(device_picker_test PRIVATE saguaro_sample_gpu Threads::Threads maya_warnings)
+  if(MAYA_ENABLE_HIP)
+    target_link_libraries(device_picker_test PRIVATE maya_hip_runtime)
+  endif()
+  add_test(NAME device_picker_test COMMAND device_picker_test)
+  set_tests_properties(device_picker_test PROPERTIES LABELS device SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # Glimmer on a real pack (skipped without --pack): the wide prompt read against the walk and the shared drafter pass
+  # against single ones; a read beside steps against the same in turn
+  foreach(_t glm_read_device_test glm_read_beside_test)
+    add_executable(${_t} models/glimmer/tests/${_t}.cpp runtime/mem/src/part_memory_device.cpp
+                         runtime/mem/src/backend_cuda.cpp)
+    target_include_directories(${_t} PRIVATE ${_maya_gpu_include_directories})
+    target_link_libraries(${_t} PRIVATE saguaro_host glimmer_model ${_maya_gpu_runtime_target} maya_warnings)
+    if(MAYA_ENABLE_HIP)
+      target_link_libraries(${_t} PRIVATE maya_hip_runtime)
+    endif()
+    add_test(NAME ${_t} COMMAND ${_t})
+    set_tests_properties(${_t} PROPERTIES LABELS glimmer-device SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endforeach()
 endif()
 if(MAYA_BUILD_TESTS)
   # the toy family (app/model_host/tests): the loop's CPU tests, on the host seat and on the device seat over

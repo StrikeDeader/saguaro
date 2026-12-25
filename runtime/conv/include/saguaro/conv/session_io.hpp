@@ -1,0 +1,99 @@
+// runtime/conv/include/saguaro/conv/session_io.hpp - the session folder's threads: one writer, a few readers (QFN's
+// SessionDir writer and fetch pool, engines/qfn/src/core/session_dir.cpp).  The sched thread never waits for the disk:
+// it queues a file, hands over the card bytes in pieces (feed) and learns the end (Save::state, Fetch::state).
+//
+// A Save writes from the record's own host memory: whoever changes or frees that memory first calls stop(), which
+// returns once the writer has let go of it (QFN's claim).
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace saguaro::conv {
+
+enum class IoState : uint8_t { queued, running, done, failed, stopped };
+
+// A file's piece: bytes of its own, host memory that stays put, or card memory (dev >= 0).
+struct Piece {
+    std::vector<uint8_t> own;
+    const void* src = nullptr;
+    int dev = -1;
+    size_t n = 0;
+};
+
+struct Save {
+    std::string path, old;           // `old`: the file this one replaces ("" or == path: none)
+    std::vector<Piece> pieces;       // file order
+    uint64_t bytes = 0;
+    std::atomic<uint64_t> written{0};
+    std::atomic<IoState> state{IoState::queued};
+    std::string err;                 // read once state is failed
+    // SessionIo's own
+    std::atomic<bool> stop{false};
+    std::deque<std::vector<uint8_t>> fed;   // the card bytes, file order (under SessionIo's lock)
+    size_t fed_bytes = 0, piece = 0, at = 0;   // ... and the sched thread's place in them
+};
+
+struct Fetch {
+    std::function<bool(std::string& err)> read;   // on a reader thread; touches only what it owns
+    uint64_t bytes = 0;
+    std::atomic<IoState> state{IoState::queued};
+    std::string err;
+};
+
+class SessionIo {
+public:
+    using CardCopy = std::function<bool(void* dst, const void* src, int dev, size_t n)>;
+    // `tap`: tests - called on the io threads before each block written and each file read
+    SessionIo(CardCopy copy, int readers, std::function<void(bool write)> tap = {});
+    ~SessionIo();   // queued work is dropped, running work stopped
+    void on_change(std::function<void()> f);   // called on the io threads: a job ended, or the writer wants card bytes
+
+    void save(std::shared_ptr<Save> s);
+    void fetch(std::shared_ptr<Fetch> f);
+    // The sched thread: up to `budget` card bytes to the save under way. The bytes handed over.
+    size_t feed(size_t budget);
+    // The save ends here if it has not ended yet, and the writer no longer reads its pieces.
+    void stop(Save& s);
+    void wait_change(double seconds);   // until a job ends or the writer wants bytes
+    uint64_t owed() const;              // the bytes queued saves still have to write
+    bool writing() const;
+    double rate() const { return rate_.load(); }   // the disk's measured bytes a second (0: not yet)
+
+private:
+    void writer();
+    void reader();
+    void run(Save& s);
+    void tell();
+
+    CardCopy copy_;
+    std::function<void(bool)> tap_;
+    int readers_n_;
+    std::mutex call_mu_;                // held through a call of on_change_: its owner may go once it is unset
+    std::function<void()> on_change_;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    bool end_ = false;
+    std::deque<std::shared_ptr<Save>> saves_;   // the front one is being written
+    std::deque<std::shared_ptr<Fetch>> fetches_;
+    std::vector<std::vector<uint8_t>> spare_;   // the card pieces' buffers, used again
+    std::atomic<double> rate_{0};
+    std::thread writer_;
+    std::vector<std::thread> readers_;
+};
+
+// QFN's exit_save_budget_s (session_dir.hpp): how long the exit may write.
+inline double exit_save_budget_s(uint64_t bytes, double rate) {
+    const double s = (double) bytes / (rate > 0 ? rate : 100e6) * 1.5 + 5.0;
+    return s < 10.0 ? 10.0 : s > 600.0 ? 600.0 : s;
+}
+
+}  // namespace saguaro::conv

@@ -4828,6 +4828,15 @@ class Service:
         ink = getattr(template, "inkling", False)
         close = [i for m in (INK_END, INK_MODEL, INK_TEXT) for i in _special_ids(m)] if ink else []
         self.ink_close = close if len(close) == 3 else None
+        # what ends the reasoning on an engine that closes none itself (the model host): the model's own end token -
+        # Muse Glimmer's is its message's end and the next header's opening, so it picks the recipient (a tool or the
+        # user) itself; host_think: (<|message|>, the header text a reasoning message has)
+        self.host_close, self.host_think = [self.think_end_id] if self.think_end_id is not None else None, None
+        if getattr(template, "glimmer", False):
+            eom, start, msg = (_special_ids(s) for s in ("<|eom|>", "<|start|>", "<|message|>"))
+            if eom and start and msg:
+                self.host_close = [eom[0], start[0], *self.tok.encode("assistant", parse_special=False)]
+                self.host_think = (msg[0], "to=self")
         self.ink_marks = [i for m in (INK_TEXT, INK_CALL, INK_END, INK_EOS) + INK_OTHER_TEXT
                           for i in _special_ids(m)] if ink else []
         # the tokens the engine itself ends a request at, whatever the server does (see THINK_RESTARTS): a pack
@@ -5581,14 +5590,19 @@ class Service:
     def think_budget_info(self) -> dict:
         """The dashboard's Thinking budget: tokens (0 = no limit), whether this model has a think block at all."""
         return {"budget": int(self.think_budget or 0),
-                "supported": self.think_end_id is not None and getattr(self, "engine_kind", None) != "ik2",
+                "supported": self._has_think_budget(),
                 "saved": bool(self.config_path)}
+
+    def _has_think_budget(self) -> bool:
+        if not getattr(getattr(self, "engine", None), "closes_thinking", True):
+            return self.host_close is not None
+        return self.think_end_id is not None and getattr(self, "engine_kind", None) != "ik2"   # (ik2 reads none)
 
     def set_think_budget(self, value) -> dict:
         """The dashboard's Thinking budget: 0 or 256..262144 tokens.  It applies from the next request (think_budget is
         read per request, no restart) and is saved into the run config - marked as the user's own, so a setup or a
         switch keeps it."""
-        if self.think_end_id is None or getattr(self, "engine_kind", None) == "ik2":   # (saguaro-ik2 reads none)
+        if not self._has_think_budget():
             raise ValueError("this model has no thinking budget")
         n = maya_quants.check_thinking_budget(value)
         self.think_budget = n
@@ -7545,6 +7559,7 @@ class Service:
         hard = (sampling or {}).get("_think_hard")      # (no engine close: here at the latest - Inkling 2)
         close = list((sampling or {}).get("_think_close") or [think_end])   # (what closes it: Inkling 2's three marks)
         leaves = set((sampling or {}).get("_think_marks") or ())   # (other tokens that end the reasoning)
+        head = (sampling or {}).get("_think_head")      # (the message's header says whether it is reasoning: Glimmer)
         soft_text = self._guard_piece() if isinstance(soft, int) and isinstance(think_end, int) else None
         tail_text = ""
         read_s = fair_read_seconds() if getattr(self.engine, "multi", 0) else 0.0
@@ -7648,9 +7663,10 @@ class Service:
                         continue
                     produced.append(t)
                     if soft_text is not None:
-                        if t == think_end or t in leaves:
+                        if head and t == head[0] and head[1] not in tail_text or t == think_end or t in leaves:
                             soft_text = None            # (closed: by the model, or the engine's budget)
                         else:
+                            head = None if head and t == head[0] else head
                             tail_text = (tail_text + (soft_text(t) or ""))[-16:]
                             if len(produced) >= soft and (think_boundary(tail_text) or
                                                           isinstance(hard, int) and len(produced) >= hard) \
@@ -8127,7 +8143,8 @@ class Service:
                 in_think = bool(thinking) and self.think_end_id is not None   # (tracked with no budget too, #786)
                 alt_end = getattr(self, "think_end_id_alt", None)   # (P124q: MiniMax's plain "</think>" too, if its
                 # vocabulary holds both names: sampling it means the same end as the canonical token above)
-                budgeted = in_think and self.think_budget > 0   # (0 = no budget: the end token is still tracked)
+                host = bool(thinking) and not getattr(self.engine, "closes_thinking", True)   # (closed in _sliced)
+                budgeted = in_think and self.think_budget > 0 and not host   # (0: the end token is still tracked)
                 # The thinking budget is the config's ("thinking_budget"); a request's max_tokens (or the context
                 # left) lowers it only when that output limit is tiny, THINK_TINY_LIMIT (1024) tokens or fewer - a
                 # side request such as a title, which must still get an answer: a reserve is kept for it (a quarter,
@@ -8142,6 +8159,11 @@ class Service:
                 if budgeted:
                     think_budget, soft = self.lowered_think_budget(
                         think_budget, max_new, 1, reserve_answer=bool(getattr(self.template, "qwen4", False)))
+                if host and self.host_close and self.think_budget > 0:
+                    b, s_ = self.lowered_think_budget(self.think_budget, max_new, len(self.host_close))
+                    sampling = {**(sampling or {}), "_think_budget": b, "_think_soft": s_ or b, "_think_hard": b,
+                                "_think_end": self.host_close[0], "_think_close": self.host_close,
+                                "_think_head": self.host_think}
                 if bool(thinking) and self.ink_close and max_new and int(max_new) <= THINK_TINY_LIMIT:
                     # Inkling 2 (saguaro-ik2 closes no thinking itself): the same reserve for the answer as above -
                     # the server closes the reasoning at a sentence's or line's end past it, at the latest halfway
@@ -8182,7 +8204,8 @@ class Service:
                         # (serve/loop_guard.py; a fresh one for a run again; leaves tool calls alone; the hesitation
                         # score - short prose lines again and again closing the thinking - behind
                         # SAGUARO_LOOP_GUARD_HESITATION, off by default (1.3.8's integration default), 1 turns it on)
-                        guard = loop_guard.ToolSafeGuard(self.think_end_id, parser.state == "reasoning",
+                        guard = loop_guard.ToolSafeGuard(self.host_close[0] if self.host_think else self.think_end_id,
+                                                         parser.state == "reasoning",
                                                          piece=self._guard_piece(),
                                                          hesitation=loop_guard.Hesitation()
                                                          if loop_guard.hesitation_on() else None) \
@@ -8379,7 +8402,8 @@ class Service:
                                     ids_k, thinks = [*ids_k, self.think_end_id], False
                                     sampling = {k: v for k, v in (sampling or {}).items()
                                                 if k not in ("_think_budget", "_think_soft", "_think_end", "_think_stops",
-                                                             "_think_hard", "_think_marks", "_think_close")}
+                                                             "_think_hard", "_think_marks", "_think_close",
+                                                             "_think_head")}
                                 steer = self.tok.encode(loop_guard.keep_steer(kept)) if thinks else []
                                 seg["next"] = list(seg["prompt"]) + seg["ids"] + ids_k + steer
                                 sampling = loop_guard.block_sampling(sampling, kept)
@@ -13334,7 +13358,10 @@ def main() -> int:
             turn = tok.encode("<|im_start|>", parse_special=True)
             engine = model_host.ModelHostEngine(cfg, stop_ids, log_path=cfg.get("log"), env=child_env(cfg),
                                                died=EngineDied, overflow=ContextOverflow,
-                                               turn_token=turn[0] if len(turn) == 1 else None)
+                                               turn_token=turn[0] if len(turn) == 1 else None,
+                                               root_token=next((e[0] for s_ in ("<|im_start|>", "<|start|>", "[INST]")
+                                                                for e in [tok.encode(s_, parse_special=True)]
+                                                                if len(e) == 1), None))
             print(f"[saguaro] model host: {engine.family} ({engine.info.get('model')}), "
                   f"{engine.multi} rows, context {engine.max_context}, drafts {engine.info.get('draft')}", flush=True)
         elif kind == "batch":
@@ -13425,7 +13452,7 @@ def main() -> int:
               flush=True)
     svc.think_budget = int(cfg["thinking_budget"] if cfg.get("thinking_budget") is not None else
                            cfg["reasoning_budget_tokens"] if kind == "batch" and cfg.get("reasoning_budget_tokens") else
-                           maya_quants.default_thinking_budget(cfg))         if svc.think_end_id is not None else 0
+                           maya_quants.default_thinking_budget(cfg))         if svc._has_think_budget() else 0
     if maya_quants.family_of(cfg) == "ik2":             # (saguaro-ik2 closes no thinking at a budget)
         svc.think_budget = 0
     svc.idle_unload_s = max(0.0, a.idle_unload if a.idle_unload is not None else float(cfg.get("idle_unload_s") or 0))
@@ -13438,7 +13465,7 @@ def main() -> int:
         svc.asker_pending = "the first request since the load"   # (the load's "who asked" line: on its first request)
     if svc.think_budget:
         print(f"[saguaro] thinking budget: {svc.think_budget} tokens (then the answer)", flush=True)
-    elif svc.think_end_id is not None:
+    elif svc._has_think_budget():
         print("[saguaro] thinking budget: no limit (the model ends its own reasoning)", flush=True)
     svc.model_management = model_management_setting(cfg)   # ("model_management": true: llama.cpp's load/unload/sse)
     if svc.model_management:
