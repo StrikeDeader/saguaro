@@ -413,6 +413,20 @@ def graft_model_file(path, fetch=http_fetch, say=print):
     #  own bytes - never trusted; setup-api-small-141 item 3)
     if rec.get("sha256") == new_sha and matches(rec, st):
         return {"action": "already", "written": 0, "sha": new_sha, "kept": True, "fast": True}
+    if rec.get("sha256") == new_sha and rec.get("size") == st.st_size:   # (it was the current one: its own bytes say
+        h = hashlib.sha256()                                             #  whether it still is, nothing is downloaded)
+        try:
+            say(f"  {name}: checking the file ({st.st_size / 1e9:.1f} GB) ...")
+            with open(path, "rb") as f:
+                while c := f.read(CHUNK):
+                    h.update(c)
+        except OSError as e:
+            say(f"  {name}: kept as it is ({e})")
+            return {"action": "kept", "error": str(e)}
+        if h.hexdigest() == new_sha:
+            write_verified(path, new_sha)
+            say(f"  {name}: already the current file")
+            return {"action": "already", "written": 0, "sha": new_sha, "kept": True}
     try:
         res = (refresh_mtp_file(path, ent["path"], old_sha, new_sha, fetch=fetch) if ent.get("mtp")
                else graft_file(path, ent["path"], old_sha, new_sha, fetch=fetch))

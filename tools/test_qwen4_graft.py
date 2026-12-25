@@ -315,6 +315,19 @@ class ModelFile(unittest.TestCase):
         self.assertEqual(res["action"], "patched")       # (hashed: the previous release's bytes -> grafted)
         self.assertEqual(self.f.read_bytes(), self.new)
 
+    def test_an_older_record_of_the_current_file_needs_no_download(self):
+        self.f.write_bytes(self.new)
+        st = self.f.stat()
+        (self.qdir / QG.VERIFIED).write_text(json.dumps({SHARD: {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                                                                 "sha256": sha(self.new)}}))
+
+        def no_fetch(url, start, end, out):
+            raise AssertionError("the current file must not fetch")
+        res = QG.graft_model_file(self.f, fetch=no_fetch, say=self.say)
+        self.assertEqual((res["action"], res["written"]), ("already", 0))
+        self.assertIn("checking the file", self.said[0])
+        self.assertTrue(QG.graft_model_file(self.f, fetch=no_fetch, say=self.say)["fast"])   # (its record is whole now)
+
     def test_unknown_file_left_alone(self):
         """A shard 2 (unchanged since the release before) or another source's file: nothing to do, nothing said."""
         other = self.qdir / SHARD2

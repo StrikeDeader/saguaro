@@ -174,6 +174,9 @@ class Guard:
         name = os.path.basename(os.fsdecode(cmd[0])) if cmd else "?"
         if event != "os.system" and name.removesuffix(".exe") in READERS:
             return
+        if event != "os.system" and name == "sysctl" and len(cmd) == 3 and os.fsdecode(cmd[1]) == "-n" and \
+                "=" not in os.fsdecode(cmd[2]):                                        # (macOS: one value, read)
+            return
         if cmd and os.path.isabs(cmd[0]) and self.inside(os.path.realpath(cmd[0])):    # (the preview's own empty stand-in)
             return
         self.refuse("run", " ".join(os.fsdecode(c) for c in cmd[:6]))

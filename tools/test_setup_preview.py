@@ -729,6 +729,7 @@ class TestGuard(unittest.TestCase):
             "rmtree": lambda: shutil.rmtree(o / "tree", ignore_errors=True), "tempfile": lambda: tempfile.mkstemp(dir=o),
             "run": lambda: subprocess.run(["touch", str(o / "new")]), "system": lambda: os.system(f"touch {o / 'new'}"),
             "Popen": lambda: subprocess.Popen([sys.executable, "-c", "pass"]),
+            "sysctl set": lambda: subprocess.run(["sysctl", "-n", "vm.none=1"]),
             "spawn": lambda: os.posix_spawn("/bin/true", ["true"], {}),
         }
         before = model_state(self.out)
@@ -738,10 +739,18 @@ class TestGuard(unittest.TestCase):
                     call()
                 self.assertIn("refused in a preview", str(e.exception))
                 self.assertTrue(g.refused)
-                self.assertTrue(name in ("run", "system", "Popen", "spawn") or str(self.out) in g.refused[0], g.refused)
+                self.assertTrue(name in ("run", "system", "Popen", "spawn", "sysctl set") or str(self.out) in g.refused[0], g.refused)
             self.assertEqual(before, model_state(self.out), name)
         self.assertEqual(mine.read_text(), "mine")
         f.write_text("after")                                  # (a preview over: nothing is refused any more)
+
+    def test_a_sysctl_value_is_read(self):
+        with sp.preview_guard.Guard(self.root) as g:
+            try:
+                subprocess.run(["sysctl", "-n", "kern.ostype"], capture_output=True)
+            except FileNotFoundError:
+                pass                                           # (no sysctl here: it was not refused)
+        self.assertEqual(g.refused, [])
 
     def test_the_mirror_takes_the_writes(self):
         self.root = self.root.resolve()
