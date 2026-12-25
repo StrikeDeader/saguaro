@@ -106,6 +106,8 @@ target_link_libraries(strata_core_metal PUBLIC strata_gpu_metal)
 add_executable(runtime_hello metal/tests/runtime_hello.cpp)
 target_link_libraries(runtime_hello PRIVATE strata_core_metal)
 add_test(NAME runtime_hello COMMAND runtime_hello)
+add_test(NAME runtime_hello_fault COMMAND runtime_hello fault)
+add_test(NAME runtime_hello_fault_silent COMMAND runtime_hello fault silent)
 # the host sampler the engine picks sampled / penalised / biased tokens with (include/saguaro_qfn/kernels/host_sampler.hpp)
 # against the kernels' mirror (CPU, header-only).  runtime/sample/include: host_sampler.hpp reads the sampler
 # chain header, which since p8-one-sampler aliases the runtime's one sampler (saguaro::sample).

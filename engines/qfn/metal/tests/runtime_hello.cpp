@@ -5,6 +5,8 @@
 //      is live (each replay reads the buffers' current contents, as a CUDA graph does)
 //   3. host_device_pointer: a kernel writes a mapped host buffer that the host reads without a copy
 //   4. the cost of replaying a 1,000-dispatch window
+//   5. `runtime_hello fault` / `runtime_hello fault silent`: a command buffer that counts as failed (with `silent` it never
+//      signals, either).  Every wait must return the error, on every stream, and none may hang
 #include "saguaro_qfn/core/graph.hpp"
 #include "saguaro_qfn/gpu/metal.hpp"
 #include "saguaro_qfn/gpu/runtime.hpp"
@@ -39,7 +41,42 @@ static double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-int main() {
+static int fault_test(bool silent) {
+    std::string err;
+    MTL::ComputePipelineState* p = gpu::metal::pipeline("hello", kSrc, "axpy", err);
+    CHECK(p, "pipeline: %s", err.c_str());
+    if (!p) return 1;
+    const uint32_t N = 1 << 16;
+    const gpu::metal::Grid groups{N / 256, 1, 1}, threads{256, 1, 1};
+    gpu::Stream s = nullptr, s2 = nullptr;
+    gpu::Event e = nullptr;
+    float *x = nullptr, *y = nullptr;
+    CHECK(gpu::stream_create(&s, 0) == gpu::kSuccess && gpu::stream_create(&s2, 0) == gpu::kSuccess, "streams");
+    CHECK(gpu::event_create(&e, 0) == gpu::kSuccess, "event");
+    CHECK(gpu::malloc_device((void**) &x, N * 4) == gpu::kSuccess && gpu::malloc_device((void**) &y, N * 4) == gpu::kSuccess, "malloc");
+    CHECK(gpu::memset_device(x, 0, N * 4) == gpu::kSuccess, "a good fill");
+    gpu::metal::fail_next_submit(silent);
+    const Axpy a{(uint64_t) (uintptr_t) x, (uint64_t) (uintptr_t) y, 2.0f, N};
+    CHECK(gpu::metal::dispatch(s, p, &a, sizeof a, groups, threads) == gpu::kSuccess, "dispatch");
+    CHECK(gpu::event_record(e, s) == gpu::kSuccess, "record");
+    CHECK(gpu::stream_wait_event(s2, e, 0) == gpu::kSuccess, "wait on the other stream");
+    const double t0 = now_ms();
+    gpu::Error q = gpu::kNotReady;
+    while (q == gpu::kNotReady && now_ms() - t0 < 10000) q = gpu::event_query(e);
+    CHECK(q == gpu::kErrorLaunchFailure, "event_query: %s", gpu::error_string(q));
+    CHECK(gpu::event_synchronize(e) == gpu::kErrorLaunchFailure, "event_synchronize");
+    CHECK(gpu::stream_synchronize(s) == gpu::kErrorLaunchFailure, "stream_synchronize");
+    CHECK(gpu::stream_synchronize(s2) == gpu::kErrorLaunchFailure, "the waiting stream");
+    CHECK(gpu::device_synchronize() == gpu::kErrorLaunchFailure, "device_synchronize");
+    float h[4];
+    CHECK(gpu::memcpy_sync(h, y, sizeof h, gpu::kDeviceToHost) == gpu::kErrorLaunchFailure, "memcpy_sync");
+    CHECK(gpu::memset_async(y, 0, 16, s2) == gpu::kErrorLaunchFailure, "new work");
+    std::printf("5. a failed command buffer: %s after %.1f ms\n", g_fail ? "FAIL" : "every wait returned the error", now_ms() - t0);
+    return g_fail ? 1 : 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && !std::strcmp(argv[1], "fault")) return fault_test(argc > 2);
     std::string err;
     MTL::ComputePipelineState* p_axpy = gpu::metal::pipeline("hello", kSrc, "axpy", err);
     MTL::ComputePipelineState* p_scale = gpu::metal::pipeline("hello", kSrc, "scale", err);

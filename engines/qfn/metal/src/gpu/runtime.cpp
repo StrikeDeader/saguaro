@@ -25,8 +25,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -64,9 +66,21 @@ struct Op {
 
 }  // namespace
 
+/// A stream's progress: the event its command buffers signal, and those not yet seen to end well.
+struct Timeline {
+    MTL::SharedEvent* ev = nullptr;
+    std::mutex mu;   // taken last
+    struct Sent { uint64_t value; MTL::CommandBuffer* cb; bool fail; };   // the value it signals, the retained buffer, a test's failure
+    std::deque<Sent> open;   // oldest first
+    ~Timeline() {
+        for (Sent& s : open) s.cb->release();
+        if (ev) ev->release();
+    }
+};
+
 struct EventImpl {
-    MTL::SharedEvent* ev = nullptr;   // the recording stream's timeline
-    uint64_t value = 0;               // 0: never recorded (complete, as a fresh CUDA event)
+    std::shared_ptr<Timeline> tl;   // the recording stream's
+    uint64_t value = 0;             // 0: never recorded (complete, as a fresh CUDA event)
 };
 
 struct GraphImpl {
@@ -82,7 +96,7 @@ struct StreamImpl {
     MTL::CommandQueue* q = nullptr;
     MTL::CommandBuffer* cb = nullptr;
     MTL::ComputeCommandEncoder* enc = nullptr;
-    MTL::SharedEvent* tl = nullptr;
+    std::shared_ptr<Timeline> tl;
     uint64_t submitted = 0;   // the timeline value the last committed command buffer signals
     int pending = 0;          // dispatches in the open command buffer
     GraphImpl* rec = nullptr;
@@ -102,6 +116,8 @@ struct Runtime {
     metal::Stats stats;
     std::mutex streams_mu;   // taken before a stream's own mutex, never inside one
     std::set<StreamImpl*> streams;
+    std::atomic<int> fail_next{0};    // a test's: 1 the next buffer counts as failed, 2 and signals nothing
+    std::atomic<bool> lost{false};   // a command buffer failed: its results are missing, so nothing after it counts
 };
 
 Runtime& rt() {
@@ -127,8 +143,9 @@ StreamImpl* make_stream() {
     auto* s = new StreamImpl;
     s->q = rt().dev->newCommandQueue();
     s->q->addResidencySet(rt().rs);
-    s->tl = rt().dev->newSharedEvent();
-    s->tl->setSignaledValue(0);
+    s->tl = std::make_shared<Timeline>();
+    s->tl->ev = rt().dev->newSharedEvent();
+    s->tl->ev->setSignaledValue(0);
     s->fence = rt().dev->newFence();
     std::lock_guard<std::mutex> lk(rt().streams_mu);
     rt().streams.insert(s);
@@ -180,20 +197,57 @@ MTL::ComputeCommandEncoder* encoder(StreamImpl* s) {
     }
     return s->enc;
 }
+/// The error every call returns once a command buffer has failed (as CUDA's, it stays: the process starts again).
+Error state() { return rt().lost.load(std::memory_order_acquire) ? fail(kErrorLaunchFailure) : kSuccess; }
+
+/// Takes the ended buffers up to value `v` off the timeline and notes a failure; false: one of them has not ended.
+bool reap(Timeline& t, uint64_t v) {
+    std::lock_guard<std::mutex> lk(t.mu);
+    while (!t.open.empty() && t.open.front().value <= v) {
+        const auto [value, cb, failed] = t.open.front();
+        const MTL::CommandBufferStatus st = cb->status();
+        if (st < MTL::CommandBufferStatusCompleted) return false;
+        if (st == MTL::CommandBufferStatusError || failed) {
+            if (!rt().lost.exchange(true))
+                std::fprintf(stderr, "strata metal runtime: command buffer failed: %s\n",
+                             cb->error() ? cb->error()->localizedDescription()->utf8String() : "no reason given");
+            if (t.ev->signaledValue() < value) t.ev->setSignaledValue(value);   // what waits for it must not hang
+        }
+        cb->release();
+        t.open.pop_front();
+    }
+    return true;
+}
+
 void flush(StreamImpl* s) {
     std::lock_guard<std::recursive_mutex> lk(s->mu);
     if (!s->cb) return;
     end_encoder(s);
-    s->cb->encodeSignalEvent(s->tl, ++s->submitted);
+    const int inject = rt().fail_next.exchange(0);
+    ++s->submitted;
+    if (inject != 2) s->cb->encodeSignalEvent(s->tl->ev, s->submitted);
+    {
+        std::lock_guard<std::mutex> lt(s->tl->mu);
+        s->tl->open.push_back({s->submitted, s->cb, inject != 0});   // (its reference goes along)
+    }
     s->cb->commit();
-    s->cb->release();
     s->cb = nullptr;
     s->pending = 0;
+    reap(*s->tl, s->submitted);   // a stream nobody waits for keeps no ended buffers
 }
-Error wait_value(MTL::SharedEvent* ev, uint64_t v) {
-    while (ev->signaledValue() < v) std::this_thread::yield();
+/// The event tells that the work is over, the buffer's status (some 65 us later) whether it was done.
+Error wait_value(Timeline& t, uint64_t v) {
+    for (uint32_t n = 1; t.ev->signaledValue() < v; ++n) {
+        if (n % 1024 == 0) reap(t, v);   // a failed buffer may never signal
+        std::this_thread::yield();
+    }
+    while (!reap(t, v)) std::this_thread::yield();
     ++rt().stats.host_syncs;
-    return kSuccess;
+    return state();
+}
+Error query_value(Timeline& t, uint64_t v) {
+    if (!reap(t, v)) return kNotReady;
+    return state();
 }
 
 void check_purged(const Alloc* a, const char* what) {
@@ -207,6 +261,7 @@ void check_purged(const Alloc* a, const char* what) {
 }
 
 Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n) {
+    if (const Error e = state(); e != kSuccess) return e;
     std::lock_guard<std::recursive_mutex> lk(s->mu);
     size_t od = 0, os = 0;
     const Alloc* ad = find(dst, &od);
@@ -226,7 +281,7 @@ Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n) {
     // ordinary host memory on one side: the stream's earlier work must be complete first (the conservative CUDA
     // pageable-memory semantics: the call returns when the copy is done)
     flush(s);
-    wait_value(s->tl, s->submitted);
+    if (const Error e = wait_value(*s->tl, s->submitted); e != kSuccess) return e;
     uint8_t* d = ad ? ad->cpu + od : (uint8_t*) dst;
     const uint8_t* sp = as ? as->cpu + os : (const uint8_t*) src;
     std::memcpy(d, sp, n);
@@ -234,6 +289,7 @@ Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n) {
 }
 
 Error encode_fill(StreamImpl* s, void* p, int value, size_t n) {
+    if (const Error e = state(); e != kSuccess) return e;
     std::lock_guard<std::recursive_mutex> lk(s->mu);
     size_t off = 0;
     const Alloc* a = find(p, &off);
@@ -250,6 +306,7 @@ Error encode_fill(StreamImpl* s, void* p, int value, size_t n) {
 }
 
 Error encode_dispatch(StreamImpl* s, const Op& o) {
+    if (const Error e = state(); e != kSuccess) return e;
     std::lock_guard<std::recursive_mutex> lk(s->mu);
     MTL::ComputeCommandEncoder* e = encoder(s);
     e->setComputePipelineState(o.pipe);
@@ -265,15 +322,15 @@ Error encode_dispatch(StreamImpl* s, const Op& o) {
 Error record_event(EventImpl* e, StreamImpl* s) {
     std::lock_guard<std::recursive_mutex> lk(s->mu);
     flush(s);   // CUDA submits on launch: a recorded event must become complete without a further call
-    e->ev = s->tl;
+    e->tl = s->tl;
     e->value = s->submitted;
-    return kSuccess;
+    return state();
 }
 Error wait_event(StreamImpl* s, EventImpl* e) {
     if (!e || e->value == 0) return kSuccess;
     std::lock_guard<std::recursive_mutex> lk(s->mu);
     end_encoder(s);
-    open_cb(s)->encodeWait(e->ev, e->value);
+    open_cb(s)->encodeWait(e->tl->ev, e->value);
     return kSuccess;
 }
 
@@ -383,17 +440,17 @@ Error device_count(int* n) { *n = rt().dev ? 1 : 0; return kSuccess; }
 Error device_synchronize() {
     Runtime& r = rt();
     S(nullptr);
-    std::vector<std::pair<MTL::SharedEvent*, uint64_t>> ends;
+    std::vector<std::pair<std::shared_ptr<Timeline>, uint64_t>> ends;
     {
         std::lock_guard<std::mutex> lk(r.streams_mu);
         for (StreamImpl* s : r.streams) {
             std::lock_guard<std::recursive_mutex> ls(s->mu);
             flush(s);
-            if (s->tl->signaledValue() < s->submitted) ends.push_back({s->tl->retain(), s->submitted});
+            ends.push_back({s->tl, s->submitted});
         }
     }
-    for (auto& [tl, v] : ends) { wait_value(tl, v); tl->release(); }
-    return kSuccess;
+    for (auto& [tl, v] : ends) wait_value(*tl, v);
+    return state();
 }
 Error mem_get_info(size_t* free_b, size_t* total_b) {
     // the GPU's budget is the working set the OS grants this process; what is free is that minus what is allocated
@@ -492,8 +549,8 @@ Error memset_device(void* p, int value, size_t bytes) {
     StreamImpl* s = S(nullptr);
     const Error e = encode_fill(s, p, value, bytes);
     flush(s);
-    wait_value(s->tl, s->submitted);
-    return e;
+    const Error w = wait_value(*s->tl, s->submitted);
+    return e != kSuccess ? e : w;
 }
 Error memset_async(void* p, int value, size_t bytes, Stream st) {
     StreamImpl* s = S(st);
@@ -510,8 +567,8 @@ Error memcpy_sync(void* dst, const void* src, size_t bytes, CopyKind) {
     StreamImpl* s = S(nullptr);
     const Error e = encode_copy(s, dst, src, bytes);
     flush(s);
-    wait_value(s->tl, s->submitted);
-    return e;
+    const Error w = wait_value(*s->tl, s->submitted);
+    return e != kSuccess ? e : w;
 }
 Error memcpy_2d_async(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height, CopyKind k, Stream st) {
     for (size_t r = 0; r < height; ++r) {   // skeleton: one copy per row (rare in the engine)
@@ -543,8 +600,7 @@ Error stream_destroy(Stream s) {
         rt().streams.erase(s);
     }
     flush(s);
-    wait_value(s->tl, s->submitted);
-    s->tl->release();
+    wait_value(*s->tl, s->submitted);
     s->fence->release();
     s->q->release();
     delete s;
@@ -553,12 +609,12 @@ Error stream_destroy(Stream s) {
 Error stream_synchronize(Stream st) {
     StreamImpl* s = S(st);
     flush(s);
-    return wait_value(s->tl, s->submitted);
+    return wait_value(*s->tl, s->submitted);
 }
 Error stream_query(Stream st) {
     StreamImpl* s = S(st);
     flush(s);
-    return s->tl->signaledValue() >= s->submitted ? kSuccess : kNotReady;
+    return query_value(*s->tl, s->submitted);
 }
 Error stream_wait_event(Stream st, Event e, unsigned) {
     StreamImpl* s = S(st);
@@ -576,7 +632,7 @@ Error launch_host_func(Stream st, HostFn fn, void* arg) {
     StreamImpl* s = S(st);
     if (s->rec) return fail(kErrorUnsupported);
     flush(s);
-    wait_value(s->tl, s->submitted);
+    if (const Error e = wait_value(*s->tl, s->submitted); e != kSuccess) return e;
     fn(arg);
     return kSuccess;
 }
@@ -593,8 +649,8 @@ Error event_record(Event e, Stream st) {
     }
     return record_event(e, s);
 }
-Error event_query(Event e) { return !e->ev || e->ev->signaledValue() >= e->value ? kSuccess : kNotReady; }
-Error event_synchronize(Event e) { return e->ev ? wait_value(e->ev, e->value) : kSuccess; }
+Error event_query(Event e) { return e->tl ? query_value(*e->tl, e->value) : state(); }
+Error event_synchronize(Event e) { return e->tl ? wait_value(*e->tl, e->value) : state(); }
 Error event_elapsed_ms(float* ms, Event, Event) { *ms = 0.0f; return fail(kErrorUnsupported); }
 
 Error begin_capture(Stream st) {
@@ -701,6 +757,7 @@ Error dispatch(Stream st, MTL::ComputePipelineState* p, const void* args, size_t
 }
 
 Stats stats() { return rt().stats; }
+void fail_next_submit(bool silent) { rt().fail_next = silent ? 2 : 1; }
 
 }  // namespace metal
 }  // namespace strata::gpu

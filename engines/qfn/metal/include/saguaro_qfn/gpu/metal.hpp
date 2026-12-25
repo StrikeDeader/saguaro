@@ -40,5 +40,7 @@ struct Stats {
     uint64_t dispatches = 0, command_buffers = 0, blits = 0, host_syncs = 0;
 };
 Stats stats();
+/// For tests: the next command buffer counts as failed; with `silent` it does not signal its event either.
+void fail_next_submit(bool silent);
 
 }  // namespace strata::gpu::metal
