@@ -272,6 +272,7 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
   more memory than a T4, get Hy4-Flash's four-card layout and its 131K context instead of 32K. Two cards that each hold all of
   Inkling 2 Mini set up on one of them instead of stopping. On a small card Qwen offers the quant with the most context.
   The advice to lock the clocks now goes to every NVIDIA layer split. Not run on these cards; checked with pretend PCs.
+- **The Monitor shows load, power and temperature with a single graphics card too** (#41, thanks to fdh-jewe).
 
 ### Saguaro 1.4.0-beta (prerelease)
 
