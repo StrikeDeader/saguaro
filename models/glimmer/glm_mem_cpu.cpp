@@ -77,7 +77,7 @@ int device_cc(int) { return 0; }
 
 bool graphs_native() { return false; }
 
-void* stream_create() { return nullptr; }
+void* stream_create(bool) { return nullptr; }
 void stream_destroy(void*) {}
 void stream_sync(void*) {}
 

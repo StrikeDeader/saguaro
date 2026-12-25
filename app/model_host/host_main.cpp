@@ -80,7 +80,7 @@ struct Args {
     int64_t max_context = 0, cells = 0, kv_window = -1;   // -1: auto (resolve_window)
     int turn_token = -1, root_token = -1;
     int64_t root_min = 2048;
-    double decode_share = 0;
+    double decode_share = -1;   // -1: 1 where the model reads beside its steps, else 0
     double keep_free_gb = 16;
     double save_delay = 120;
     bool draft_fixed = false;       // every step verifies all drafts
@@ -866,7 +866,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     hc.turn_token = a.turn_token;
     hc.root_token = a.root_token;
     hc.root_min = a.root_min;
-    hc.decode_share = a.decode_share;
+    hc.decode_share = a.decode_share >= 0 ? a.decode_share : model->reads_beside() ? 1 : 0;
     hc.save_delay_s = a.save_delay;
     hc.max_draft = a.draft;
     hc.fixed_draft = a.draft_fixed || !(model->drafter() && model->drafter()->width_by_cost());

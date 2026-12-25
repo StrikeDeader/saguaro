@@ -161,11 +161,18 @@ bool graphs_native() {
 #endif
 }
 
-void* stream_create() {
+void* stream_create(bool first) {
     cudaStream_t s = nullptr;
     // Blocking, not cudaStreamNonBlocking: the TP protocol's legacy-stream copies and the hand-off's
     // syncs order on these streams through the legacy stream's implicit sync (glm_mem.hpp's note) - a
     // non-blocking stream would take that ordering away from the protocol.
+#if !defined(SAGUARO_GPU_METAL) && !defined(MAYA_USE_HIP)
+    int low = 0, top = 0;
+    if (first && cudaDeviceGetStreamPriorityRange(&low, &top) == cudaSuccess) {
+        ok(cudaStreamCreateWithPriority(&s, 0, top), "cudaStreamCreateWithPriority");
+        return (void*) s;
+    }
+#endif
     ok(cudaStreamCreate(&s), "cudaStreamCreate");
 #if defined(SAGUARO_GPU_METAL)
     own_streams().push_back(s);

@@ -13,7 +13,7 @@ Short names: `gen` = `engines/qfn/src/program/generate.cpp`, `qe` = `serve/qfn_e
 |---|---|---|---|---|---|
 | New chat with a known system text | `gen` 22102 (`root_scan`), 21624 (`slot_restore`) | new here: `runtime/conv/include/saguaro/conv/root.hpp`, `store` `save_root` / `mount_root`, `loop` `open_with_root` | card check | - | yes |
 | `cached_tokens` in the reply | `qe` BDONE after the stop | new here: `mh` `generate`; it was lost whenever an answer ended by itself | - | - | yes |
-| Decode beside a prompt read | on a layer split: the read on a thread of its own beside the slot groups (20858 on); else reads of about a second, then decode for 0.5 x that time (27428) | one setting, `decode_share`. Above 0 the read has its own threads (`Model::read_begin`) and stands back between two layers while a step is in its stage, for at most that share of its time (`glm_stage_gate.hpp`). At 0 (the default): `loop` `read_chunk`'s small calls, one step after each | card measurement (`parity3.py`), then a default | S | yes |
+| Decode beside a prompt read | on a layer split: the read on a thread of its own beside the slot groups (20858 on); else reads of about a second, then decode for 0.5 x that time (27428) | one setting, `decode_share`. Above 0 the read has its own threads (`Model::read_begin`) and stands back between two layers while a step is in its stage, for at most that share of its time (`glm_stage_gate.hpp`). At 0: `loop` `read_chunk`'s small calls, one step after each. Default: 1 where the model reads beside its steps, else 0. Four T4 (2 + 2), a 27.8K read beside one answer: 39.7 s and 14.2 pieces/s at 0.5, 43.8 s and 16.9 at 1, 52.1 s and 2.4 at 0 (alone: 29.2 s, 38); at 1 with the steps' streams first (a later base): 39.5 s and 19.2, 40.6 s and 17.0 without (alone: 25 s, 37) | - | - | - |
 | Read chunk follows free VRAM | `gen` 3097 | partly: `main` takes `read_chunk()` (2,048), fixed at the start | larger chunks when room allows, if they measure faster | S | some |
 | Read uses every card of a split | `gen` 945 (`--prefill-pipe`) | missing: one chunk passes all stages before the next starts (`loop` `read_one`) | chunks pipelined from stage to stage (**host**) | L | yes, on 4 cards |
 | No host sync a layer | - | not checked here; the prompt read belongs to another branch | - | - | - |
@@ -52,8 +52,8 @@ Short names: `gen` = `engines/qfn/src/program/generate.cpp`, `qe` = `serve/qfn_e
 
 ## What is missing, in the order an agent host needs it
 
-1. **Decode beside a read** (host). Measure `decode_share` 0, 0.5 and 1 with one chat answering while another reads
-   30K tokens. Turn it on if the answers gain more than the read loses. From `gen` 27428.
+1. **A short prompt beside a long read and an answer** (host). A 3K prompt has its first token after 14-17 s there, 3.8 s
+   alone: the reading chats take turns by calls of 2048 tokens, whatever each has left.
 2. **Both card pairs busy, and pipelined reads** (host). Needs steps in flight per stage in the loop and a model call
    that returns before its last stage ends. The largest item, and only for 2+2 cards.
 3. **Parking and unparking in slices** (host). The copy between RAM and the cards of a long chat still holds every chat

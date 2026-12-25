@@ -71,7 +71,8 @@ bool graphs_native();
 /// null-stream device sync becomes a no-op - glimmer_linear.cu:66-72, glm_attn.cu:52-57 - and the TP
 /// protocol's legacy-stream copies order on it: a created stream is blocking, so the legacy stream's
 /// implicit sync with it is the protocol's ordering, glm_tp_comm.hpp's stream_sync included).  Throws.
-void* stream_create();
+/// first: its launches go before other streams' that wait for the card (CUDA; elsewhere no difference).
+void* stream_create(bool first = false);
 void stream_destroy(void* s);
 void stream_sync(void* s);
 

@@ -1532,7 +1532,7 @@ struct GlimmerModel::Impl {
                     gm::set_device(mp->g.dev);
                     mp->w.staged = true;
                     mp->w.layers = std::max<int64_t>(1, mp->g.layer_end - mp->g.layer_begin);
-                    mp->stream = gm::stream_create();
+                    mp->stream = gm::stream_create(true);   // (a read beside the steps lets them go first, as in QFN)
                     mk::gemv_q_reserve(mp->stream);   // before a stage is captured
                     mp->mark = gm::event_create(mp->g.dev);
                 }
