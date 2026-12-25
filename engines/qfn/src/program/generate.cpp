@@ -229,6 +229,7 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include "saguaro_qfn/program/vlen_pause.hpp"
 #include "saguaro_qfn/program/vlen_preempt.hpp"
 #include "saguaro_qfn/program/fast_lane.hpp"
+#include "saguaro_qfn/program/turn_bases.hpp"   // what a turn save may leave out (TurnHold)
 #include "saguaro_qfn/program/stall_watch.hpp"   // PLAN-no-hard-stalls step 2: the batch stall detector's policy
 #include "saguaro_qfn/program/admit_reuse.hpp"
 #include "saguaro_qfn/program/conv_identity.hpp"   // PLAN-p5-conv-identity item 5: the engine's continuation identity and placement
@@ -11731,6 +11732,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             uint64_t seq = 0;
             int64_t tokens = -1;            // the tokens of the last capture
             int64_t dirty = INT64_MAX;      // the first position written since (INT64_MAX: nothing reported = unknown)
+            strata::program::TurnBases bases;   // what still stands of the captures a save can continue
             std::vector<int32_t> ids;
             Clock::time_point retry{};
             int again = 0;                  // captures of the same turn whose save failed
@@ -11755,9 +11757,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             void adopt_clear() { strata::core::turn_captures().drop(std::exchange(adopt_id, 0)); adopt_ids.clear(); adopt_cvec = false; adopt_loop = 0; adopt_imgs = false; adopt_live = false; }
             void begin(int64_t at) {   // a request goes on in place from `at`
                 if (dir && track) dir->cancel_turn(track.get(), "went-on", true);   // (save-tuning: the write-behind save is stolen)
-                dirty = std::min(dirty, at); adopt_clear();
+                dirty = std::min(dirty, at); bases.wrote(at); adopt_clear();
             }
-            void forget() { track.reset(); tokens = -1; dirty = INT64_MAX; ids.clear(); seq = 0; }
+            void forget() { track.reset(); tokens = -1; dirty = INT64_MAX; bases.clear(); ids.clear(); seq = 0; }
             void reset() {   // another conversation, or the place starts over: what is queued lands now
                 if (dir && track) dir->land_turn(track);
                 forget();
@@ -11981,16 +11983,19 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // conversation went on or away, the budget ran out, the turn was too short) - the file holds
                     // only what landed, so the keep mask is capped at the landed save and the cells since are
                     // recaptured: this save lands as a delta onto the file's current commit instead of being
-                    // skipped and the one after it whole.  (Nothing ever landed: a whole capture to a new file,
-                    // which is where the skip-and-whole path led anyway.)
-                    const int64_t landed = h.track->saved_tokens.load();
-                    if (h.track->gapped.load() && landed < h.tokens) {
-                        if (landed < 0) {
+                    // skipped and the one after it whole.  Nothing landed yet: the first save, a whole capture, is still
+                    // on its way (turns that follow within the delay) and stands for the file.  Neither: whole again.
+                    if (h.track->gapped.load()) {
+                        const int64_t landed = h.track->saved_tokens.load();
+                        const uint64_t base = landed >= 0 ? h.track->written_seq.load() : h.dir ? h.dir->whole_on_its_way(h.track.get()) : 0;
+                        const int64_t stands = base > 0 ? h.bases.same_as(base) : -1;
+                        if (stands < 0) {
                             h.reset_for(f.ids);
                             lim = 0;
                         } else {
-                            lim = std::min(lim, landed);
+                            lim = std::min(lim, landed >= 0 ? std::min(landed, stands) : stands);
                             rebase = true;
+                            h.bases.settle(base);
                         }
                     }
                     while (same < lim && h.ids[(size_t) same] == f.ids[(size_t) same]) ++same;
@@ -12035,6 +12040,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 h.ids.assign(f.ids.begin(), f.ids.end());
                 h.tokens = (int64_t) f.ids.size();
                 h.dirty = INT64_MAX;
+                h.bases.settle(h.track->written_seq.load());
+                h.bases.captured(h.seq, h.tokens);
                 // PLAN-p124a2: only a whole capture holds every K/V byte and the whole running state the next park
                 // would copy, and it is held (strongly, review of 2026-11-26: the slow parks are the ones right after
                 // the writer finished) until that park consumes it or a request/rewrite clears it.

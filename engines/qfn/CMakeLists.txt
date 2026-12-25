@@ -434,6 +434,10 @@ if(SAGUARO_BUILD_CONVERSATION_TESTS)
   target_link_libraries(park_release_test PRIVATE Threads::Threads)
   add_test(NAME park_release_test COMMAND park_release_test)
   # per-turn saves of a conversation that stays where it is: capture, delta, a request mid-save, a kill
+  # what a turn save may leave out of a capture (header-only, CPU)
+  add_executable(turn_bases_test src/program/turn_bases_test.cpp)
+  target_include_directories(turn_bases_test PRIVATE include)
+  add_test(NAME turn_bases_test COMMAND turn_bases_test)
   add_executable(turn_save_test src/core/turn_save_test.cpp src/core/session_dir.cpp src/core/session_log.cpp
                  src/core/conversation_file.cpp)
   target_include_directories(turn_save_test PRIVATE include)
