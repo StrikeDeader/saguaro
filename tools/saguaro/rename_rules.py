@@ -479,6 +479,15 @@ EXC_TEXT = [
     ("runtime/exec/include/saguaro/exec/facts.hpp", re.compile(r"strata/core/pcie_fast_link\.hpp")),    # the same figure, the facts' own comment
     ("runtime/mem/include/saguaro/mem/binding_selftest_core.hpp", re.compile(r"strata::|strata/")),     # the engine's real strata/core/vmm.hpp and its strata::core::Vmm*
     ("runtime/mem/include/saguaro/mem/pressure.hpp", re.compile(r"strata/core/host_pressure\.hpp")),     # the engine's real storm-line header
+    ("app/model_host/main.cpp", re.compile(r"strata::kernels")),          # the picks on the card: the engine's own sampler kernels
+    ("runtime/sample/tests/device_picker_test.cpp", re.compile(r"strata::kernels")),   # the same kernels against the host's picks
+    ("models/glimmer/kernels/dflash2_metal.cpp", re.compile(r"strata::gpu")),          # the engine's own Metal runtime
+    ("models/glimmer/tests/glm_attn_metal_test.cpp", re.compile(r"strata::gpu")),
+    ("models/glimmer/tests/glm_dflash2_metal_test.cpp", re.compile(r"strata::gpu")),
+    ("models/glimmer/tests/glm_head_metal_test.cpp", re.compile(r"strata::gpu")),
+    ("models/glimmer/tests/glm_read_metal_test.cpp", re.compile(r"strata::gpu")),
+    ("src/kernels/metal/glimmer_linear_metal_test.cpp", re.compile(r"strata::gpu")),
+    ("src/kernels/metal/launch.hpp", re.compile(r"strata::gpu")),
     ("runtime/mem/platform/mac/mac_memory.hpp", re.compile(r"strata/platform/mac_memory\.hpp")),         # records the engine's real (now gone) mac_memory.hpp
     ("runtime/mem/src/binding_selftest.cpp", re.compile(r"strata::|strata/|strata_engine")),             # the engine links it into its real strata_engine target
     ("runtime/platform/include/saguaro/platform/lock.hpp", re.compile(r"strata::")),               # the engine's real strata::mem_route route
