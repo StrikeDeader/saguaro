@@ -7104,13 +7104,18 @@ class Service:
                              + " reads pictures, not videos")
         if images and getattr(self.engine, "images", False):
             # host-pictures-141 step 2: the model host's family tower reads the pictures itself (the seat's
-            # encode).  The server decodes them (serve/families/nemochonk.py over serve/preprocess.py's base),
+            # encode).  The server decodes them (the family's preprocessor - serve/families/nemochonk.py or
+            # serve/families/glimmer.py over serve/preprocess.py's base; gl-pictures-141 step 2),
             # swaps each template marker for the picture's image tokens, and writes the IMG1 blob
             # (serve/img1.py) with each picture's start; the driver sends the blob's path as the request's
             # embeddings (the host's bgeni).  The blob goes with the request: run()'s finally unlinks it.
             if any(kind == "video" for kind, _ in media):
                 raise ValueError(f"{self.model} on the model host reads pictures, not videos")
-            pics = nemochonk.prepare_pictures(self, images)
+            # gl-pictures-141 step 2: the family's own prepare and marker swap (NemoChonk's [IMG] and
+            # Glimmer's <|patch|> - each family's serve/families/ module); the rest of the step is the
+            # family's.
+            prep = glimmer if getattr(self.template, "glimmer", False) else nemochonk
+            pics = prep.prepare_pictures(self, images)
             # (host-pictures-141 step 4) each picture's key: the first 64 bits of the hash of its sides and
             # prepared pixels - the bytes the tower reads, so two sources that decode to the same picture carry the
             # same key, and a key fits the host's uint64 (its wire takes at most 16 hex chars per key).
@@ -7118,7 +7123,7 @@ class Service:
             # only while its own keys are a prefix of these: a changed picture is another chat (QFN #2228 / #36)
             given["_img_keys"] = [hashlib.sha256(b"%dx%d " % (p.width, p.height) + p.rgb).hexdigest()[:16]
                                   for p in pics]
-            ids, starts = nemochonk.expand_ids(self, ids, pics)
+            ids, starts = prep.expand_ids(self, ids, pics)
             d = getattr(self, "host_pics_dir", None)
             if d is None:
                 d = self.host_pics_dir = picture_dir("saguaro-host-pictures-")

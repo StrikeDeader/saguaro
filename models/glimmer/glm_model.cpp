@@ -1714,8 +1714,26 @@ struct GlimmerModel::Impl {
     // ---- the walk over m slots: tokens (host) at pos with slot_parts set; the final norm in the last
     // stage's members' cur
 
-    void walk(const int32_t* tokens, int64_t m) {
+    void walk(const int32_t* tokens, int64_t m, std::span<const sm::PictureRows> pics = {}, int64_t pos0 = 0) {
         mk::embd_norm(type_embd, w_embd, tokens, eps, E, m, x_host.data(), nullptr);
+        // gl-pictures-141 step 2: a read's picture rows replace the pad tokens' embeddings at their
+        // positions (ReadCtx::pictures, set by prefill; absolute positions, intersected with this walk's
+        // span).  The embedding stands everywhere else; a picture the walk does not cover is left alone.
+        // (NemoChonk's splice's rule, nc_model.cpp:1950 - the rows land in x_host here because the walk's
+        // h2d below copies it to every member; a chunk may hold part of a span, the positions never move.)
+        if (!pics.empty()) {
+            for (const sm::PictureRows& p : pics) {
+                if (p.n_embd != E)
+                    throw std::runtime_error("glimmer: the picture rows are " + std::to_string(p.n_embd) +
+                                             "-wide, the model's embedding is " + std::to_string(E) + "-wide");
+                const int64_t lo = std::max<int64_t>(p.pos, pos0);
+                const int64_t hi = std::min<int64_t>(p.pos + p.n, pos0 + m);
+                if (lo >= hi) continue;
+                std::memcpy(x_host.data() + (size_t)(lo - pos0) * (size_t) E,
+                            p.rows + (size_t)(lo - p.pos) * (size_t) p.n_embd,
+                            (size_t)(hi - lo) * (size_t) E * sizeof(float));
+            }
+        }
         const size_t act = (size_t) m * (size_t) E * sizeof(float);
         for (int mi : placement.stages.front().members) {
             Member& mb = M(mi);
@@ -2733,7 +2751,8 @@ struct GlimmerModel::Impl {
         for (int64_t t0 = 0; t0 < n; t0 += kReadSub) {
             const int64_t m = std::min<int64_t>(kReadSub, n - t0);
             for (int64_t s = 0; s < m; ++s) set_slots(s, row.pos + t0 + s, row.kv.parts.data());
-            walk(chunk.data() + t0, m);
+            // gl-pictures-141 step 2: the read's picture rows (absolute positions) for this walk's splice
+            walk(chunk.data() + t0, m, rc.pictures, row.pos + t0);
             feed_drafter({&row, 1}, m);
             if (t0 + m == n && rc.logits) head_into(m - 1, 1, const_cast<float*>(rc.logits->rows));
         }
