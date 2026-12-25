@@ -11,6 +11,24 @@ behind one server and one web UI, tuned for older multi-GPU hardware (NVIDIA Tur
 AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 
+### Saguaro 1.4.1-rc2 (prerelease)
+
+- Qwen, chats with pictures: the next turn of a chat with a picture goes back to the slot that holds it instead of
+  reading everything again (#42, thanks to StrikeDeader).
+- Qwen: a chat's memory in RAM that grew while another chat's step was being recorded on the GPU could end the engine
+  ("operation failed due to a previous error during capture"). Fixed (#43, thanks to StrikeDeader).
+- **Qwen: a request that is short of memory gets it from idle chats first.** Chats that nobody is using are saved and
+  give up their memory before a request is refused. A refusal now says how much was missing.
+- Qwen: after an answer cut at the output limit, the model saw your next message as part of its own answer. It now sees
+  a closed answer and a new message.
+- **Glimmer: faster drafting with several chats.** Each chat drafts as many tokens as it has use for, and up to 7 chats
+  share one step.
+- Glimmer and NemoChonk: several copies of one model behind one server, one per GPU or group of GPUs (`"copies"` in the
+  model's config). Off by default.
+- NemoChonk reads pictures when the config names the model's `mmproj` file (`"mmproj"`). The pictures are read on the
+  CPU, which is slow, so the setup does not turn it on.
+- MiniMax-M3.1: a prompt read that ended could leave recorded GPU work pointing at memory it had given back.
+
 ### Saguaro 1.4.1-rc1 (2026-12-25, prerelease)
 
 - MCP tools: when the output limit ends the answer right after a tool call the model had finished, the call now runs and
