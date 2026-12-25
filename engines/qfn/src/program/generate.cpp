@@ -20810,7 +20810,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             };
             // the slot cannot be backed for this prompt: the server reads it in the main context when nothing else runs
             auto no_room = [&](const std::string& why) {
-                std::fprintf(stderr, "saguaro batch: slot %d cannot hold this prompt: %s\n", b, why.c_str());
+                std::fprintf(stderr, "saguaro batch: slot %d has no room for this prompt %s: %s\n", b,
+                             room_later ? "yet, the request waits and is tried again" : "now", why.c_str());
                 // a memory shortfall is a wait (CTX-1): the server asks again, and counts only the answers without more=1
                 // towards its last resort (qfn_engine.py _leave_slot)
                 std::string lack;

@@ -106,6 +106,8 @@ class HostGrowEdge(unittest.TestCase):
 
     def test_the_faults_in_a_log(self):
         self.assertEqual(H.common_faults("slot 0 waits at 131063 tokens", 90), [])
+        self.assertEqual(H.common_faults("slot 1 has no room for this prompt yet, the request waits and is tried again: "
+                                         "elastic slots: the slot is not backed for this conversation", 90), [])
         self.assertTrue(H.common_faults("verify: slot 1's host copy is not backed for the window's rows", 90))
         self.assertTrue(H.common_faults("the host copy may not grow\n" * 900, 60))
 

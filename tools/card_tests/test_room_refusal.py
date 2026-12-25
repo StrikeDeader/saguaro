@@ -53,10 +53,10 @@ class FakeHold:
 
 
 class FakeAnswer:
-    gap = 1.0
+    gap, error = 1.0, None
 
     def __init__(self, *_a):
-        self.at, self.error = [1.0], None
+        self.at = [1.0]
 
     def start(self): pass
     def wait_tokens(self, *_a): pass
@@ -66,8 +66,9 @@ class FakeAnswer:
 
 
 class RoomRefusal(unittest.TestCase):
-    def arm(self, name="new", refuse=lambda n, held: None, cached=lambda n: n, gap=1.0):
+    def arm(self, name="new", refuse=lambda n, held: None, cached=lambda n: n, gap=1.0, error=None, log=""):
         run = FakeRun()
+        run.log = log
 
         def count(_port, messages):
             return sum(len(m["content"]) for m in messages) // 3, 262144
@@ -89,9 +90,9 @@ class RoomRefusal(unittest.TestCase):
         a = SimpleNamespace(port=1, leave_mib=3700, max_gap=30.0)
         with patch.object(R.H, "Run", lambda *_a: run), patch.object(R.H, "RamHold", FakeHold), \
                 patch.object(R.H, "available_mib", lambda: 3910), \
-                patch.object(R.H, "Answer", type("A", (FakeAnswer,), {"gap": gap})), \
+                patch.object(R.H, "Answer", type("A", (FakeAnswer,), {"gap": gap, "error": error})), \
                 patch.object(R.cardrun, "ask", ask), patch.object(R.cardrun, "tokenize_count", count), \
-                contextlib.redirect_stdout(io.StringIO()):
+                contextlib.redirect_stdout(io.StringIO()) as self.out:
             return R.one_arm(a, name, "x")
 
     def test_all_answered(self):
@@ -111,6 +112,17 @@ class RoomRefusal(unittest.TestCase):
     def test_lost_tokens_and_a_stalled_answer_fail(self):
         self.assertTrue(any("tokens reused" in x for x in self.arm(cached=lambda n: 0)))
         self.assertTrue(any("stood still" in x for x in self.arm(gap=90.0)))
+
+    def test_a_wait_for_memory_is_no_fault_and_an_answer_ended_by_an_error_is(self):
+        self.assertEqual(self.arm(log="slot 1 cannot hold this prompt: elastic slots: the slot is not backed for this "
+                                      "conversation\n"), [])
+        self.assertTrue(any("ended with" in x for x in self.arm(error="the engine stopped")))
+
+    def test_a_standstill_names_its_cause_and_is_said_for_the_old_engine(self):
+        log = "prompts are read into their slots, the slots waiting for each read: an expert source that stages its blobs\n"
+        self.assertTrue(any("wait for each read: an expert source" in x for x in self.arm(gap=90.0, log=log)))
+        self.assertEqual(self.arm("base", refuse=lambda n, held: NUMBERS if held and n < 60000 else None, gap=90.0), [])
+        self.assertIn("not counted): 96K", self.out.getvalue())
 
     def test_the_old_engine_must_show_the_fault(self):
         self.assertEqual(self.arm("base", refuse=lambda n, held: NUMBERS if held else None), [])

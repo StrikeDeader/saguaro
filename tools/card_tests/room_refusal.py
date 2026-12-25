@@ -36,6 +36,7 @@ import host_grow_edge as H         # noqa: E402
 
 WORK_S = 520                       # then the server's stop: up to 60 s more
 REFUSED = "refused this conversation's memory"
+WAITS = re.compile(r"the slots waiting for each read: (.*)")   # the engine's start line: no answer runs beside a read
 NUMBERS = re.compile(r"at least ([\d,]+) MiB more is needed, ([\d,]+) MiB are available and ([\d,]+) MiB")
 WORDS = ("harbor valve ledger copper window signal orchard bridge paper engine river lantern market shelf cable "
          "garden printer station winter bottle meadow circuit anchor violin tunnel pepper ladder mirror").split()
@@ -112,12 +113,17 @@ class Arm:
         finally:
             end = time.monotonic() if ans.is_alive() else max(ans.at[-1], t0)
             gap, n = ans.longest_gap(t0, end), sum(x > t0 for x in ans.at)
+            error = ans.error              # (before leave: the closed socket is an error too)
             ans.leave()
             print(f"  the running answer: {n} tokens meanwhile, longest pause {gap:.1f} s", flush=True)
-            if ans.error and REFUSED in ans.error:
-                self.refused.append(("the running answer", bool(NUMBERS.search(ans.error))))
+            if error and REFUSED in error:
+                self.refused.append(("the running answer", bool(NUMBERS.search(error))))
+            elif error:
+                self.bad.append(f"{name}: the running answer ended with {error[:200]}")
             elif gap > self.a.max_gap:
-                self.bad.append(f"{name}: the running answer stood still for {gap:.1f} s")
+                why = WAITS.search(self.run.since((0, 0)))
+                self.bad.append(f"{name}: the running answer stood still for {gap:.1f} s"
+                                + (f" (this engine's answers wait for each read: {why.group(1)})" if why else ""))
 
     def last_resort(self, ram: H.RamHold, name: str, messages: list, want: str, cached_min: int,
                     how=None) -> dict:
@@ -159,6 +165,8 @@ class Arm:
         log = self.run.since((0, 0))
         bad = [f"the log says '{w}'" for w in H.BAD if w in log]
         if self.base:
+            for x in self.bad:
+                print(f"  the old engine too (not counted): {x}", flush=True)
             return bad if self.refused else bad + ["the old engine refused nothing: this set-up does not show the fault"]
         bad += self.bad
         bad += [f"{n}: refused without the numbers" for n, numbers in self.refused if not numbers]
