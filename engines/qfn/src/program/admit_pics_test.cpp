@@ -15,7 +15,7 @@
 #include "saguaro_qfn/core/conversation_cache.hpp"   // strata::core::ConversationImageKey (a picture: its place, its key)
 #include "saguaro_qfn/program/admit_reuse.hpp"       // the slot admission's own decision, built on the rules below
 #include "saguaro_qfn/program/conv_identity.hpp"     // the placement's decision (which slot a request is sent to)
-#include "saguaro_qfn/program/picture_keys.hpp"      // a picture request's keys
+#include "saguaro_qfn/program/picture_keys.hpp"      // a picture request's marks
 
 #include <algorithm>
 #include <cstdio>
@@ -29,7 +29,7 @@ using strata::program::admit_pics::pre_read_eligible;
 using strata::program::admit_pics::slot_attracts;
 using strata::program::admit_pics::slot_candidate;
 using strata::program::admit_pics::state_matches;
-using strata::program::read_picture_keys;
+using strata::program::read_picture_marks;
 using strata::program::admit_reuse::pick;
 using strata::program::admit_reuse::Slot;
 
@@ -158,7 +158,6 @@ int main() {
     //      0, the next one in line took slot 1, and both conversations were read again (75K tokens: 13K reused)
     {
         namespace ci = strata::program::conv_identity;
-        const std::vector<int32_t> other{-1};
         const auto place = [&](const std::vector<std::vector<int32_t>>& chat, const std::vector<std::vector<ConversationImageKey>>& pics,
                                const std::vector<int32_t>& next, const std::vector<ConversationImageKey>& req, int busy_from) {
             std::vector<ci::SlotView> v(4);
@@ -169,8 +168,9 @@ int main() {
                 v[(size_t) b].group = b / 2;
                 v[(size_t) b].used = (uint64_t) (b == 0 ? 1 : 10 + b);   // slot 0 is the least recently used
                 if (ids.empty()) continue;
+                v[(size_t) b].full = true;
                 const int64_t shared = std::max(ci::held_prefix(ids, next), ci::edited_prefix(ids, next));
-                v[(size_t) b].held = slot_attracts(pics[(size_t) b], req, shared) ? &ids : &other;
+                v[(size_t) b].held = slot_attracts(pics[(size_t) b], req, shared) ? &ids : nullptr;
             }
             ci::Table t;
             return ci::decide(next, 0, false, t, v, 2, 2, true, true);
@@ -194,9 +194,17 @@ int main() {
         check(d.slot != 0 && d.reused == 0, "another picture's chat takes an empty slot, not the one with the same tokens");
         d = place(chat, pics, chat[0], {{3000, 70}}, 4);
         check(d.slot == 0, "the same picture's goes to the slot that holds it");
+        // a new text chat: slot 0 holds pictures and is the newer one, slot 1 an older text chat - neither is empty
+        std::vector<ci::SlotView> v(2);
+        const std::vector<int32_t> text(1000, 77);
+        v[0].full = v[1].full = true;
+        v[0].used = 9;
+        v[1].slot = 1, v[1].used = 3, v[1].held = &text;
+        ci::Table t;
+        check(ci::decide(chat[0], 0, false, t, v, 1, 0, true, true).slot == 1, "a picture chat's slot is not an empty one to a text request");
     }
 
-    // ---- the keys conv_place reads from the request's embeddings file
+    // ---- the marks conv_place reads from the request's embeddings file
     {
         const std::string path = "admit_pics_test.dsi";
         const auto write = [&](float second) {
@@ -213,15 +221,28 @@ int main() {
         const std::vector<int32_t> prompt{1, 9, 9, 9, 9, 2, 9, 9, 9, 9, 3};
         std::vector<ConversationImageKey> a, b;
         write(2.0f);
-        check(read_picture_keys(path, prompt, 9, {}, a) && a.size() == 2 && a[0].start == 1 && a[1].start == 6, "each picture has its place");
+        check(read_picture_marks(path, prompt, 9, {}, a) && a.size() == 2 && a[0].start == 1 && a[1].start == 6, "each picture has its place");
         write(3.0f);
-        check(read_picture_keys(path, prompt, 9, {}, b) && a[0] == b[0] && !(a[1] == b[1]), "and the key of its own rows");
-        check(!read_picture_keys(path, {1, 9, 9, 9, 9, 2}, 9, {}, b), "a file with more pictures than the prompt has no keys");
-        check(read_picture_keys(path, prompt, 9, {7, 8}, a) && a[0].hash != a[1].hash, "the server's keys are taken when they come");
+        check(read_picture_marks(path, prompt, 9, {}, b) && a[0] == b[0] && !(a[1] == b[1]), "and the key of its own rows");
+        check(!read_picture_marks(path, std::vector<int32_t>{1, 9, 9, 9, 9, 2}, 9, {}, b), "a file with more pictures than the prompt has no keys");
+        check(read_picture_marks(path, prompt, 9, {7, 8}, a) && a[0].hash != a[1].hash, "the server's keys are taken when they come");
         write(2.0f);
-        check(read_picture_keys(path, prompt, 9, {7, 8}, b) && a == b, "and then the rows do not count");
+        check(read_picture_marks(path, prompt, 9, {7, 8}, b) && a == b, "and then the rows do not count");
+        {   // a large picture: its first rows are its mark, the next picture's header is found after all of them
+            std::FILE* f = std::fopen(path.c_str(), "wb");
+            check(f != nullptr, "the embeddings file is written");
+            for (int k = 0; k < 2; ++k) {
+                const int32_t hdr[5] = {0x31455653, 4, 2, 2, 5000};
+                std::vector<float> rows(20000, 1.0f);
+                rows[0] = (float) k;
+                std::fwrite(hdr, sizeof(int32_t), 5, f);
+                std::fwrite(rows.data(), sizeof(float), rows.size(), f);
+            }
+            std::fclose(f);
+            check(read_picture_marks(path, prompt, 9, {}, a) && a.size() == 2 && a[0].hash != a[1].hash, "two large pictures, two marks");
+        }
         std::remove(path.c_str());
-        check(!read_picture_keys(path, prompt, 9, {}, b), "no file, no keys");
+        check(!read_picture_marks(path, prompt, 9, {}, b), "no file, no keys");
     }
 
     std::printf("admit_pics_test: %d checks\n", checks);

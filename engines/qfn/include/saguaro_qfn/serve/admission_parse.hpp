@@ -45,7 +45,7 @@
 #include "saguaro_qfn/prefill/prefill.hpp"     // strata::prefill::Prefill (read_share_set's set_cpu_pool)
 #include "saguaro_qfn/program/admit_pics.hpp"      // which slots a picture request may be drawn to (conv_place)
 #include "saguaro_qfn/program/conv_identity.hpp"   // PLAN-p5-conv-identity item 5: the placement (conv_place)
-#include "saguaro_qfn/program/picture_keys.hpp"    // a picture request's keys (conv_place)
+#include "saguaro_qfn/program/picture_keys.hpp"    // a picture request's marks (conv_place)
 #include "saguaro_qfn/program/vlen_preempt.hpp"   // the pending lend / reclaim's interrupt (cy_yield_line)
 #include "saguaro_qfn/sched/group_policy.hpp"  // strata::sched::prompt_pool_of (read_share_set)
 #include "saguaro_qfn/spec/controller.hpp"     // strata::spec::kRankMin/kRankMax/kRankDefault (AdmReq's rank)
@@ -375,23 +375,22 @@ void conv_place(const AdmissionParseState<Slot, Part>& st, std::string& l) {
     if (groups < 1 || st.bs.empty() || (int) st.bs.size() % groups != 0) groups = 1;
     const int gsv = groups > 1 ? (int) st.bs.size() / groups : 0;
     std::vector<ci::SlotView> sv(st.bs.size());
-    static const std::vector<int32_t> other_pictures{-1};   // (no prompt starts with it)
     std::vector<strata::core::ConversationImageKey> pics;   // the request's, read once and only when a slot's tokens match
     bool pics_read = false, pics_ok = false;
     for (size_t i = 0; i < st.bs.size(); ++i) {
         sv[i].slot = (int) i;
         sv[i].busy = st.bs[i].active || st.bs[i].reading || (st.slot_waits && st.slot_waits((int) i));
         // what the slot's state can serve: the tokens its sessions hold (cached).  A picture conversation's serve a
-        // picture request with the same pictures in the shared part; with others the slot still counts as held
+        // picture request with the same pictures in the shared part; one that serves nothing is still not an empty slot
+        sv[i].full = st.bs[i].cached && !st.bs[i].ids.empty();
         if (st.bs[i].cached && !st.bs[i].img) sv[i].held = &st.bs[i].ids;
         else if (st.bs[i].cached && bimg) {
             const int64_t shared = sv[i].busy ? 0 : std::max(ci::held_prefix(st.bs[i].ids, prompt), ci::edited_prefix(st.bs[i].ids, prompt));
             if (shared > 0 && !pics_read) {
                 pics_read = true;
-                pics_ok = strata::program::read_picture_keys(emb, prompt, kImagePad, img_keys, pics);
+                pics_ok = strata::program::read_picture_marks(emb, prompt, kImagePad, img_keys, pics);
             }
-            const bool same = shared == 0 || (pics_ok && strata::program::admit_pics::slot_attracts(st.bs[i].imgs, pics, shared));
-            sv[i].held = same ? &st.bs[i].ids : &other_pictures;
+            if (shared == 0 || (pics_ok && strata::program::admit_pics::slot_attracts(st.bs[i].pic_marks, pics, shared))) sv[i].held = &st.bs[i].ids;
         }
         {   // (paul-oom-140b6: the stdin reader's pre-read skip reads this)
             std::lock_guard<std::mutex> lk(st.live_mu);

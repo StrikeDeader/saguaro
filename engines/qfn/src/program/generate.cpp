@@ -14953,6 +14953,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             // the conversation's pictures' keys (what the main context keeps as live_imgs): its saves carry them, so a
             // picture conversation comes back from disk only through the hash-checked restore, as the main's does
             std::vector<ImgKey> imgs;
+            std::vector<ImgKey> pic_marks;   ///< the same pictures as the placement compares them (read_picture_marks)
             // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
             // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
             // the slot's tokens only up to there - the slot's K/V up to it plus this state continue from it
@@ -19987,6 +19988,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             std::vector<const float*> row_ptr;
             std::vector<int32_t> pos3;
             std::vector<ImgKey> imgs;
+            std::vector<ImgKey> pic_marks;   ///< the slot's pic_marks once it is read
             const ConvCheckpoint* ck = nullptr;   // the slot's checkpoint to restore before the first read
             // P125v: the start of its prompt came from ANOTHER idle slot, copied into this one at the set-up
             // (admit_reuse.hpp): where it came from (what the admitted line says) and that this slot's file starts
@@ -20710,6 +20712,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             j.row_ptr.assign((size_t) n, nullptr);
             j.pos3.assign((size_t) cells * 3, 0);
             j.imgs.clear();
+            if (!strata::program::read_picture_marks(j.r.emb, j.r.ids, (int32_t) kImagePad, j.r.img_keys, j.pic_marks)) j.pic_marks.clear();
             auto put = [&](int64_t c, int64_t t, int64_t h, int64_t w) {
                 j.pos3[(size_t) c * 3] = (int32_t) t;
                 j.pos3[(size_t) c * 3 + 1] = (int32_t) h;
@@ -21600,6 +21603,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 rr->delta = j.pos3[(size_t) j.n * 3] - (int32_t) j.n;
                 strata::kernels::slot_rope_set(b, std::move(rr));
                 sl.img = true;   // (a picture's conversation: never reused from the slot by tokens alone)
+                sl.pic_marks = j.pic_marks;
                 sl.imgs = j.imgs;   // (its saves carry the picture's keys: the restore matches by hash, #2228)
             } else {
                 strata::kernels::slot_rope_set(b, nullptr);   // text: the identity
