@@ -230,6 +230,10 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
 - **Muse Glimmer: a faster route for the linear layers, the drafter and the output head, off until measured.**
   `SAGUARO_GLM_MMVQ=1` moves them onto the kernels QFN's decode runs. Answers move in the last bits with it on;
   unset, nothing changes.
+- **See the whole setup without changing anything.** `./saguaro.sh --setup --preview` walks every question and says
+  what it would download, build and write instead of doing it, then shows what was chosen, why it was recommended and
+  the config it would have written. `--preview-pc NAME` pretends another PC (`--preview-pc list`), `--all-text` prints
+  every model's menu text.
 
 ### Saguaro 1.4.0-beta (prerelease)
 

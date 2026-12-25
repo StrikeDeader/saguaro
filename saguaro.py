@@ -17511,6 +17511,8 @@ def monitor_requested(argv: list) -> bool:
 
 
 def main() -> int:
+    import setup_preview                                    # (PLAN-setup-preview-141: --setup --preview walks the
+    PREVIEW_PCS = setup_preview.PCS                         #  setup's own screens with every action said, not done)
     argv = sys.argv[1:]
     if monitor_requested(argv):
         return monitor_view(argv)          # (the terminal Monitor: set up nothing, start nothing)
@@ -17533,6 +17535,21 @@ def main() -> int:
                     help="take the recommended answers (the model download still needs --download-model)")
     ap.add_argument("--plain", action="store_true",
                     help="the setup in plain text, the answers typed (not on the setup's own screen)")
+    ap.add_argument("--preview", action="store_true",
+                    help="with --setup: walk the setup's own screens from the first question to the last without "
+                         "changing anything - every download, build, pack, write, tuning and start is said "
+                         "('would download X (N GB) ...', 'would write ...', 'would build ...') instead of done, and "
+                         "nothing is written outside a temporary folder the preview removes: no config, no download, "
+                         "no build, no service, no unload of a running model, no change to an installed model or "
+                         "stamp.  At the end: what was chosen, why it was recommended, and the config the setup "
+                         "would have written")
+    ap.add_argument("--preview-pc", metavar="NAME",
+                    help="with --preview: pretend this hardware instead of the PC's own (the setup's checks, "
+                         "recommendations and menus are worked out for it): " +
+                         ", ".join(sorted(PREVIEW_PCS)) + " - or `list` to show the table")
+    ap.add_argument("--all-text", action="store_true",
+                    help="with --preview: print every model's menu text for the chosen PC without asking, for "
+                         "reading and for tests")
     ap.add_argument("--import-model", metavar="FOLDER",
                     help="use model files downloaded some other way (a download manager, a copy from another PC, a "
                          "Hugging Face cache): finds Saguaro's published files in FOLDER by size and sha256 (any names, "
@@ -17768,6 +17785,17 @@ def main() -> int:
                     help="end the card hold (with --hold-token: only the hold that carries it)")
     ap.add_argument("--hold-status", action="store_true", help="show the card hold, if there is one")
     a = ap.parse_args()
+    if a.preview_pc == "list":                              # (the pretend hardware table, on its own)
+        return setup_preview.preview_pc_list()
+    if a.preview and not a.setup:
+        ap.error("--preview goes with --setup: it walks the setup's screens")
+    if a.preview_pc is not None and not a.preview:
+        ap.error("--preview-pc goes with --preview")
+    if a.all_text and not a.preview:
+        ap.error("--all-text goes with --preview")
+    if a.preview_pc is not None and a.preview_pc != "list" and a.preview_pc not in PREVIEW_PCS:
+        ap.error(f"--preview-pc {a.preview_pc}: no such pretend PC - one of " + ", ".join(sorted(PREVIEW_PCS)) +
+                 ", or `list` for the table")
     if a.hold_cards is not None or a.release_cards or a.hold_status:
         return card_hold_cli(a, ap)
     for flag, v in (("--cards", a.cards), ("--until", a.until), ("--for", a.hold_for), ("--who", a.who)):
@@ -17841,6 +17869,13 @@ def main() -> int:
         return bench(have[0], version, a.compare, max(1, a.bench_rounds), max(0.0, a.bench_wait),
                      parallel=a.bench_parallel == "on", **more)
 
+    if a.preview:                                        # (PLAN-setup-preview-141: the setup's own screens from the
+        have_p = configs() if a.config is None else [a.config.resolve()]   #  first question to the last, every action
+        if a.backend:                                    #  said instead of done - before anything below that could
+            have_p = [p for p in have_p                  #  move a config, touch a model or start a server
+                      if read_json(p).get("backend", "cuda") == a.backend]
+        prev_p = read_json(have_p[0]) if have_p else {}
+        return setup_preview.run_preview(a, prev_p, version)
     if not a.check:                                      # (1.2.2 on an existing install: the maya-<model>.json
         renamed = migrate_config_names()                 #  configs move to the saguaro- name once, sidecars with
         if renamed:                                      #  them; --check reads and reports, and rewrites nothing)

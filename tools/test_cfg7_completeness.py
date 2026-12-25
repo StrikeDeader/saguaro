@@ -171,6 +171,7 @@ FLAG_PINS = {
         "--tokenizer": K("tokenizer"),
     },
     "saguaro.py": {
+        "--all-text": X(ACTION),
         "--allow": K("allow"),
         "--api-key": K("api_key"),
         "--backend": K("backend"),
@@ -229,6 +230,8 @@ FLAG_PINS = {
         "--nvcc": X(BUILD),
         "--parallel": K("parallel"),
         "--plain": X(ACTION),
+        "--preview": X(ACTION),
+        "--preview-pc": X(ACTION),
         "--port": K("port"),
         "--qwen4-quant": X(INSTALL),
         "--ram-budget-gib": K("ram_budget_gib"),

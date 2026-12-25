@@ -4,6 +4,13 @@ The setup in detail: what its first run does, starting again and updating, its o
 fails. Once it runs, [what we ask a tester to run and send for a release](TESTING.md). Back to the
 [README](../README.md).
 
+**Looking before touching:** `./saguaro.sh --setup --preview` walks the setup's own screens - every question from the
+first to the last - and says what the setup would do ("would download X (N GB) ...", "would write ...", "would build
+...") instead of doing it: nothing is changed, and at the end a summary shows what would have been chosen, why it was
+recommended, and the config it would have written. `--preview-pc NAME` picks pretend hardware instead of this PC's
+(`1x16gb`, `1x24gb`, `2x24gb-p40`, `4x-t4`, `9070xt-96gb`, `mac-48gb`; `--preview-pc list` shows the table), and
+`--preview --all-text` prints every model's menu text for that PC at once, without asking.
+
 ## What you need
 
 | | |
