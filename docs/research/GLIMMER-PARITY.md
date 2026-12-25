@@ -52,8 +52,9 @@ Short names: `gen` = `engines/qfn/src/program/generate.cpp`, `qe` = `serve/qfn_e
 
 ## What is missing, in the order an agent host needs it
 
-1. **A short prompt beside a long read and an answer** (host). A 3K prompt has its first token after 14-17 s there, 3.8 s
-   alone: the reading chats take turns by calls of 2048 tokens, whatever each has left.
+1. **A short prompt beside a long read and an answer** (host). The read with the least left goes first (QFN's
+   `SAGUARO_READ_YIELD` order, one without a call for 20 s before it), but only once the running call of up to 4,096
+   tokens is over. QFN's yield inside a run is not ported.
 2. **Both card pairs busy, and pipelined reads** (host). Needs steps in flight per stage in the loop and a model call
    that returns before its last stage ends. The largest item, and only for 2+2 cards.
 3. **Parking and unparking in slices** (host). The copy between RAM and the cards of a long chat still holds every chat

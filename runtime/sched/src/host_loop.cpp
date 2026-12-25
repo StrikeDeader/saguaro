@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <thread>
+#include <tuple>
 #include <cstdio>
 
 namespace saguaro::sched {
@@ -217,10 +218,19 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
         model_ms += ms_between(a, Clock::now());
         worked = true;
     }
-    const size_t first = read_next_;
-    for (size_t k = 0; k < rows_.size(); ++k) {
-        const size_t i = (first + k) % rows_.size();
-        Row& r = rows_[i];
+    read_order_.clear();
+    for (Row& r : rows_)
+        if (r.used && r.phase == Phase::reading && !r.cancel) read_order_.push_back(&r);
+    if (decoding()) {
+        const auto now = Clock::now();
+        const auto key = [&](const Row* r) {
+            const bool starved = ms_between(r->t_read, now) >= cfg_.read_starve_s * 1000;
+            return std::tuple(!starved, starved ? (int64_t) 0 : (int64_t) (r->req.prompt.size() - r->rec->fed.size()), r->t_read);
+        };
+        std::sort(read_order_.begin(), read_order_.end(), [&](const Row* a, const Row* b) { return key(a) < key(b); });
+    }
+    for (Row* const row : read_order_) {
+        Row& r = *row;
         if (!r.used || r.phase != Phase::reading || r.cancel || r.hold.sits_out(now_ms())) continue;
         const bool beside = decoding();
         if (beside && decode_due_ms_ > 0) return;
@@ -231,7 +241,6 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
         const double ms = ms_between(a, Clock::now());
         model_ms += ms;
         decode_due_ms_ = beside && !reading_.row ? cfg_.decode_share * ms : 0;
-        read_next_ = i + 1;
         if (beside) return;
     }
 }
@@ -405,6 +414,7 @@ bool HostLoop::open(Row& r) {
     r.hold.clear();
     r.reused = (int64_t) rec->fed.size();
     r.phase = Phase::reading;
+    r.t_read = Clock::now();
     if (r.reused == 0)
         r.root_at = conv::root_scan(r.req.prompt, cfg_.root_token >= 0 ? cfg_.root_token : cfg_.turn_token, cfg_.root_min);
     // the reply-start checkpoint: before the prompt's last turn start (QFN's held_prefix,
@@ -625,6 +635,7 @@ bool HostLoop::read_ended(model::Status st) {
     const int64_t pos = reading_.pos, n = reading_.n, total = (int64_t) r.req.prompt.size();
     const bool last = pos + n == total;
     reading_.row = nullptr;
+    r.t_read = Clock::now();
     ++stats_.prefill_calls;
     stats_.prefill_tokens += (uint64_t) n;
     if (!st.ok) {

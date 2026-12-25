@@ -55,6 +55,7 @@ struct HostConfig {
     // read's time - within the call where the model reads beside steps (Model::reads_beside), else after such a call.
     double decode_share = 0;
     double beside_ms = 1000;
+    double read_starve_s = 20;   // beside decoding rows the read with the least left goes first, one that got no call for this long before it (QFN's)
     int head_dev = 0;        // the device the logits window lives on (the head's; -1: host)
     double age_step_s = 60;  // ARCH 7's admission aging: +1 rank a step, at most +3, at most 9
     double save_delay_s = 120;  // a conversation idle this long is saved to the session dir (QFN's turn-save
@@ -184,7 +185,7 @@ private:
         bool cancel = false;
         int lane = -1;              // the step it is in
         uint64_t turn = 0;          // its last step: the group takes the chats that waited longest
-        Clock::time_point t_submit, t_admit, t_first;
+        Clock::time_point t_submit, t_admit, t_first, t_read;   // t_read: its read's last call, or its start
     };
     // One step under way: a group of the decoding chats, from its drafts to its picks.
     struct Group {
@@ -256,7 +257,7 @@ private:
 
     std::vector<Row> rows_;
     std::deque<Pending> queue_;
-    size_t read_next_ = 0;        // the reading rows take turns beside decoding ones
+    std::vector<Row*> read_order_;   // read_rows' scratch
     double read_rate_ = 0;        // prompt tokens a ms, measured (0: not yet)
     double decode_due_ms_ = 0;    // decode time owed since the last read beside it
     struct Reading {

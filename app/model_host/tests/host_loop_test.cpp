@@ -290,24 +290,25 @@ void beside_cases(bool device) {
         r.run();
         CHECK((r.ev.s[0].read == V{800, 899, 900}));   // (a call ends at the reply-start checkpoint)
     }
-    {
+    for (const double starve : {20.0, 0.0}) {   // the read with the least left first; every one starved: in turns
         Rig r(device, 3, 0, 4, 64, "", 800, -1, toy::kContext, nullptr, 2048,
-              [](conv::StoreConfig&, sched::HostConfig& hc) { hc.beside_ms = 0; });
+              [=](conv::StoreConfig&, sched::HostConfig& hc) { hc.beside_ms = 0, hc.read_starve_s = starve; });
         r.submit(0, prompt_of(4, 20), 400);
         for (int i = 0; i < 4; ++i) r.loop->step();
         CHECK(r.ev.s[0].toks.size() >= 2);
         r.ev.reads.clear();
-        r.submit(1, prompt_of(5, 600), 3);
-        r.submit(2, prompt_of(6, 600), 3);
+        r.submit(1, prompt_of(5, 980), 3);
+        while (r.ev.s[1].read.empty() && r.ev.s[1].error.empty()) r.loop->step();
+        r.submit(2, prompt_of(6, 300), 3);
         r.run();
-        for (int s : {1, 2}) CHECK(r.ev.s[s].read.size() == 3 && r.ev.s[s].read[0] == 512 && r.ev.s[s].finish == "length");
-        int last = -1;
+        CHECK(r.ev.s[1].read.size() == 3 && r.ev.s[2].read.size() == 2 && r.ev.s[1].read[0] == 512);
+        std::vector<int> order;
         for (size_t i = 0; i < r.ev.reads.size(); ++i) {
             if (r.ev.reads[i] < 0) continue;
-            CHECK(i == 0 || r.ev.reads[i - 1] < 0);            // never two calls in a row
-            CHECK(r.ev.reads[i] != last || r.ev.s[3 - last].read.size() == 3);   // in turns
-            last = r.ev.reads[i];
+            CHECK(i == 0 || r.ev.reads[i - 1] < 0);   // never two calls in a row
+            order.push_back(r.ev.reads[i]);
         }
+        CHECK(order == (starve > 0 ? std::vector<int>{1, 2, 2, 1, 1} : std::vector<int>{1, 1, 2, 1, 2}));
         CHECK(r.ev.s[0].toks.size() == 400);
     }
     for (const double share : {0.0, 1e9}) {   // one step a call, or the share of its time first (here: the whole answer)
