@@ -6374,8 +6374,9 @@ int main(int argc, char** argv) {
     // (its K/V pages), follow pools and backing park to the host tier (the conversation saved first, resuming from
     // the host tier / disk later: no loss), and the fit retries.  0: room was made, try again; 1: nothing left to
     // give; 2: not now (a read or windows in flight).  `k`: the short card;  `keep`: the slot asking (-1: the solo
-    // session).  Only a device fault ends the request (the caller's sticky check).  Set with the batch slots
-    std::function<int(size_t, int)> vram_reclaim;
+    // session).  Only a device fault ends the request (the caller's sticky check).  `may_lose`: when no idle
+    // conversation is left that can be saved, the one used longest ago goes without a save.  Set with the batch slots
+    std::function<int(size_t, int, bool)> vram_reclaim;
 #if defined(SAGUARO_GPU_METAL)
     // 1.3.11: on the Mac vram_reclaim gives an idle conversation's K/V back to the unified memory (window.cpp:
     // window_kv_give) when the decode window says memory is short (window_kv_short) - this is why, for its line
@@ -15023,6 +15024,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // VRAM, and the counter measures VRAM gives; its returns count when the conversation gave way through one
         // of the slot paths first.
         strata::program::IdleVram idle_vram(bs.size());
+        strata::program::FailedSaves failed_saves(bs.size());   // (vram_reclaim's)
         strata::program::ReturnAfterGive return_after_give(saguaro::config::kRecentS, "qfn");
         // PLAN-p5-conv-identity item 5 (LIFE-I5, LIFE-I6, SCHED-3; D-003): the engine's conversation table and the
         // slots' last use - the continuation identity and the placement (conv_identity.hpp, pick_slot's order over
@@ -16013,7 +16015,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // paul-kv-180k-2 (SPEC MEM-7's give-way order, D-002's recency split, CTX-1): then an IDLE
                     // conversation's VRAM (saved first, resumes later: no loss), longest idle first, the fit retried
                     bool fit = false;
-                    while (vram_reclaim && !fit && vram_reclaim(k, -1) == 0) {
+                    while (vram_reclaim && !fit && vram_reclaim(k, -1, true) == 0) {
                         strata::core::qsa_slot_budget_chunks(eslot_dev(k), &fr, nullptr);
                         (void) fresh_room(k, std::max<int64_t>(strata::core::session_vram_need(u, cells, rope_cells) - fr, 16));
                         fit = strata::core::session_vram_fit(u, cells, rope_cells);
@@ -19259,9 +19261,10 @@ vs.d_skip_usage = gs.d_skip_usage;
         // written, nothing parked), 2: its turn save is on its way - the slot stays until it has ended (it may fail).  The elastic-idle line then says the slot was
         // GIVEN BACK, not that its tokens were parked (the plan's 12-11: 64 of 68 releases took the skip path,
         // and the line read "parked in 0 ms" where the conversation only lived on, saved on disk)
+        // `busy`: when given, set where false means "not tried, the engine is busy" and not "the save failed"
         auto persist_slot = [&](int b, bool from_this_slot, const std::vector<int32_t>& next, bool exiting,
                                 const char* why, bool ram = false, bool light = false, bool turn = false,
-                                bool eidle = false, int* skip = nullptr) -> bool {
+                                bool eidle = false, int* skip = nullptr, bool* busy = nullptr) -> bool {
             strata::obs::BatchStallPhase _stp(stall_watch, "save a slot's conversation");   // PLAN-no-hard-stalls: phase marker
             if (!(sdir || (ram && conversations.enabled())) || b < 0 || b >= (int) bs.size()) return true;
             BSlot& sl = bs[(size_t) b];
@@ -19315,6 +19318,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             if (!e.empty()) {
                 if (!turn) std::fprintf(stderr, "saguaro batch: slot %d's conversation not saved (%s)\n", b, e.c_str());
+                if (busy) *busy = true;
                 return false;
             }
             if (!turn)
@@ -23227,7 +23231,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                                "%.2f GB", (double) strata::metal_engine::window_arena_given() / 1e9,
                               (double) strata::metal_engine::window_arena_regrow_room() / 1e9);
                 metal_give_why = why;
-                if (vram_reclaim(0, keep) != 0) return 0;
+                if (vram_reclaim(0, keep, false) != 0) return 0;   // (memory is not short: an unsaved one stays)
                 (void) saguaro::mem::mac_task_memory(m1);
                 return m0.footprint > m1.footprint ? m0.footprint - m1.footprint : 0;
             };
@@ -23733,7 +23737,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (strata::core::model_step().window_kv_short(nullptr, 0, metal_give_why) &&
                     (strata::core::give_idle_host_ram().total() == 0 ||
                      strata::core::model_step().window_kv_short(nullptr, 0, metal_give_why)))
-                    (void) vram_reclaim(0, -1);
+                    (void) vram_reclaim(0, -1, true);
             }
 #endif
             if (!strata::program::vlen_pause::idle_ticks(eidle_on, give_on)) return true;
@@ -24019,7 +24023,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // (the caller retries the fit);  1: nothing left to give;  2: not now (a read or window in flight - the
         // request is refused as today).  Only a device fault ends the request: a failed sync here is the caller's
         // sticky check's, as ram_reclaim's is.
-        vram_reclaim = [&](size_t k, int keep) -> int {
+        vram_reclaim = [&](size_t k, int keep, bool may_lose) -> int {
             if (k >= bslot_ss.size()) return 1;
             if (conc_serving || in_prompt_read || adm_active ||
                 share_live || cy_held_n > 0 || pipe_inflight()) return 2;
@@ -24050,15 +24054,33 @@ vs.d_skip_usage = gs.d_skip_usage;
                 cc[(size_t) b].turn_end = idle_vram.turn_end(b);   // (0.0: never ended a turn this run - fall back to t0)
                 if (cc[(size_t) b].turn_end == 0.0) cc[(size_t) b].turn_end = cc[(size_t) b].t0;
             }
-            const int j = strata::program::idle_vram_pick(cc, keep, -1, strata::program::AdmitGive::Never);
-            if (j < 0) return 1;
+            // write-before-drop (LIFE-11): the save is what makes the give safe.  Where it fails (persist_slot says why)
+            // the next coldest gives instead; when only such ones are left, the coldest goes without a save if the
+            // caller may lose one - saved conversations are a cache, and memory that is short must come from somewhere
+            // (FailedSaves: when a failed save is tried again)
+            const auto folder_bytes = [&] { return sdir ? sdir->bytes() : (uint64_t) 0; };
+            std::vector<char> unsavable(bs.size(), 0);
+            if (failed_saves.any()) {
+                const uint64_t folder = folder_bytes();
+                for (size_t b = 0; b < bs.size(); ++b)
+                    unsavable[b] = bs[b].cached && failed_saves.waits((int) b, cc[b].t0, folder, park_clock());
+            }
+            strata::program::GivePick give;
+            for (;;) {
+                give = strata::program::idle_vram_give(cc, unsavable, keep, may_lose);
+                if (give.slot < 0) return 1;
+                if (give.unsaved || !bs[(size_t) give.slot].cached) break;
+                bool busy = false;
+                if (persist_slot(give.slot, false, {}, false, "it gives its VRAM to another conversation", true,
+                                 /*light=*/false, /*turn=*/false, /*eidle=*/false, /*skip=*/nullptr, &busy)) break;
+                if (busy) return 2;
+                failed_saves.note(give.slot, cc[(size_t) give.slot].t0, folder_bytes(), park_clock());
+                unsavable[(size_t) give.slot] = 1;
+            }
+            const int j = give.slot;
             BSlot& sj = bs[(size_t) j];
             const size_t held = sj.ids.size();
-            // write-before-drop (LIFE-11): the save is what makes the give safe - if it fails, the slot keeps its
-            // conversation and the give-way ends (1: nothing left to give), the request refused rather than the
-            // conversation dropped; persist_slot has already said why on stderr.
-            if (sj.cached && !persist_slot(j, false, {}, false, "it gives its VRAM to another conversation", true))
-                return 1;
+            failed_saves.clear(j);
 #if defined(SAGUARO_GPU_METAL)
             // the decode window's K/V of the slot back to its first capacity, then the session starts over
             uint64_t freed = 0;
@@ -24096,14 +24118,18 @@ vs.d_skip_usage = gs.d_skip_usage;
             sj.checks.clear();
 #if defined(SAGUARO_GPU_METAL)
             std::fprintf(stderr, "saguaro batch: memory is short (%s): idle slot %d parks its %zu tokens - its K/V gives "
-                                 "%.2f GB back; it resumes from the conversation cache or the session folder, nothing lost\n",
-                         metal_give_why.c_str(), j, held, (double) freed / 1e9);
+                                 "%.2f GB back; %s\n",
+                         metal_give_why.c_str(), j, held, (double) freed / 1e9,
+                         give.unsaved ? "it was NOT saved (its save failed): it is read again when it comes back"
+                                      : "it resumes from the conversation cache or the session folder, nothing lost");
 #else
             std::fprintf(stderr, "saguaro batch: no VRAM left for %s's context: idle slot %d parks its %zu tokens - its "
                                  "K/V window, follow pools and backing give way to the host tier (%.2f -> %.2f GiB "
-                                 "pinned for K/V); it resumes from there, nothing lost\n",
+                                 "pinned for K/V); %s\n",
                          keep < 0 ? "the solo session" : ("slot " + std::to_string(keep)).c_str(), j, held, pinned0,
-                         (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+                         (double) strata::core::qsa_kv_host_bytes() / 1073741824.0,
+                         give.unsaved ? "it was NOT saved (its save failed): it is read again when it comes back"
+                                      : "it resumes from there, nothing lost");
 #endif
             conv_table.forget_slot(j);   // PLAN-p5-conv-identity item 5: the conversations keyed to the slot leave with its state
             strata::platform::protocol_printf("BIDLE %d\n", j);   // (the server: the slot holds nothing now)
@@ -24114,7 +24140,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         };
         struct RamReclaimScope {   // (its captures end with this scope)
             std::function<int(int, bool)>& f;
-            std::function<int(size_t, int)>& v;
+            std::function<int(size_t, int, bool)>& v;
             ~RamReclaimScope() { f = nullptr; v = nullptr; }
         } ram_reclaim_scope{ram_reclaim, vram_reclaim};
         // --serve is driven by its server over stdin (QUIT, or EOF when the server is gone): a SIGTERM / SIGINT sent to
@@ -25094,7 +25120,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     const int64_t grows_to = n + std::min<int64_t>(max_new, kSoloPinAhead) + 8;
                     if (strata::core::model_step().window_kv_short(nullptr, grows_to, metal_give_why))
                         (void) strata::core::give_idle_host_ram();
-                    while (strata::core::model_step().window_kv_short(nullptr, grows_to, metal_give_why) && vram_reclaim(0, -1) == 0) {}
+                    while (strata::core::model_step().window_kv_short(nullptr, grows_to, metal_give_why) && vram_reclaim(0, -1, true) == 0) {}
                 }
             }
 #endif

@@ -215,6 +215,38 @@ int main() {
         CHECK(rag3.count() == 1);
     }
 
+    // a slot whose save failed is passed over; it goes without a save only when nothing else is left and one may be lost
+    {
+        using strata::program::FailedSaves;
+        using strata::program::idle_vram_give;
+        // 0 idle (t=5), 1 idle (t=9), 2 idle and coldest (t=2), 3 busy and colder still
+        const std::vector<ConvCand> c = {{0, false, true, 5.0, 5.0}, {1, false, true, 9.0, 9.0}, {2, false, true, 2.0, 2.0},
+                                         {3, true, true, 0.5, 0.5}};
+        auto is = [](strata::program::GivePick p, int slot, bool unsaved) { return p.slot == slot && p.unsaved == unsaved; };
+        CHECK(is(idle_vram_give(c, {0, 0, 0, 0}, -1, true), 2, false));   // no failure: the coldest, saved
+        CHECK(is(idle_vram_give(c, {0, 0, 1, 0}, -1, true), 0, false));   // it cannot be saved: the next coldest
+        CHECK(is(idle_vram_give(c, {1, 0, 1, 0}, -1, true), 1, false));
+        CHECK(is(idle_vram_give(c, {1, 1, 1, 0}, -1, true), 2, true));    // only such ones left: the coldest, unsaved
+        CHECK(is(idle_vram_give(c, {1, 1, 1, 0}, -1, false), -1, false)); // ... and none where memory is not short
+        CHECK(is(idle_vram_give(c, {1, 0, 1, 0}, 1, true), 2, true));     // the slot asking never gives
+        CHECK(is(idle_vram_give(c, {1, 1, 1, 1}, 2, true), 0, true));     // a busy one never goes, saved or not
+        CHECK(is(idle_vram_give({c[3]}, {1}, -1, true), -1, false));
+        CHECK(is(idle_vram_give({{0, false, false, 1.0, 1.0}}, {1}, -1, true), -1, false));   // it holds nothing
+
+        FailedSaves f(2);
+        CHECK(!f.any() && !f.waits(0, 5.0, 100, 1000.0));
+        f.note(0, 5.0, 100, 1000.0);
+        CHECK(f.any());
+        CHECK(f.waits(0, 5.0, 100, 1002.0));    // the next look, 2 s on: not again
+        CHECK(f.waits(0, 5.0, 400, 1029.0));    // (the folder grew: no reason to try)
+        CHECK(!f.waits(0, 5.0, 100, 1030.0));   // after 30 s
+        CHECK(!f.waits(0, 6.0, 100, 1002.0));   // the conversation went on
+        CHECK(!f.waits(0, 5.0, 99, 1002.0));    // the folder got smaller
+        CHECK(!f.waits(1, 5.0, 100, 1002.0));   // another slot
+        f.clear(0);
+        CHECK(!f.any() && !f.waits(0, 5.0, 100, 1002.0));
+    }
+
     if (fails) return 1;
     std::printf("evict_conversations_test: %d checks OK\n", checks);
     return 0;

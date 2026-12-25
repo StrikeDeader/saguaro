@@ -108,6 +108,54 @@ inline int idle_vram_pick(const std::vector<ConvCand>& c, int keep, int admit, A
     return vram_park_pick(pc, keep, admit, ag);
 }
 
+// What a give-way does next: the slot that gives (-1: nothing left to give), and whether it goes without a save.
+struct GivePick {
+    int slot = -1;
+    bool unsaved = false;
+};
+
+// idle_vram_pick with the slots whose save failed (`unsavable`, one flag per slot) passed over: the next coldest one
+// gives instead.  Only when none but those are left does the coldest of them go without a save - and only if the caller
+// may lose one (`may_lose`: memory is short; a regrow of the expert arena may not).
+inline GivePick idle_vram_give(std::vector<ConvCand> c, const std::vector<char>& unsavable, int keep, bool may_lose) {
+    const std::vector<ConvCand> all = c;
+    for (size_t i = 0; i < c.size() && i < unsavable.size(); ++i) c[i].busy = c[i].busy || unsavable[i];
+    const int j = idle_vram_pick(c, keep, -1, AdmitGive::Never);
+    if (j >= 0) return {j, false};
+    if (!may_lose) return {};
+    const int u = idle_vram_pick(all, keep, -1, AdmitGive::Never);
+    return {u, u >= 0};
+}
+
+// The slots whose last save failed: the write runs on the serving thread, so it is not tried again at every look, but
+// after kRetryS, or once the conversation changed (`t0`: its last request's start) or the folder got smaller.
+class FailedSaves {
+public:
+    static constexpr double kRetryS = 30.0;
+    explicit FailedSaves(size_t slots) : at_(slots) {}
+    void note(int slot, double t0, uint64_t folder_bytes, double now_s) { at_.at((size_t) slot) = {true, t0, folder_bytes, now_s}; }
+    void clear(int slot) { at_.at((size_t) slot) = {}; }
+    bool any() const {
+        for (const Failed& f : at_)
+            if (f.set) return true;
+        return false;
+    }
+    // True while the slot's save is not worth another try.
+    bool waits(int slot, double t0, uint64_t folder_bytes, double now_s) const {
+        const Failed& f = at_.at((size_t) slot);
+        return f.set && f.t0 == t0 && folder_bytes >= f.folder_bytes && now_s - f.when < kRetryS;
+    }
+
+private:
+    struct Failed {
+        bool set = false;
+        double t0 = 0.0;
+        uint64_t folder_bytes = 0;
+        double when = 0.0;
+    };
+    std::vector<Failed> at_;
+};
+
 // The idle-VRAM evictable (MEM-7 (3)/(6)): the per-slot turn-end stamps the split reads.  The serve
 // loop notes a slot's turn where the slot's turn ends (generate.cpp's slot_end - every ending of a
 // slot); a slot never stamped falls back to its t0 (the lambda passes what it knows).

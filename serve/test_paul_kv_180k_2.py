@@ -395,7 +395,7 @@ class EngineSourcePins(unittest.TestCase):
         pin: after the budget's spare and the cache's deep give, the fit asks vram_reclaim and RETRIES
         the fit after every park; the refusal stands only where the park loop ended with nothing fitted.  The
         rc2 shape - the cache's give and then an immediate refusal, the idle ring never reached - is gone."""
-        self.assertIn("while (vram_reclaim && !fit && vram_reclaim(k, -1) == 0) {", self.src)
+        self.assertIn("while (vram_reclaim && !fit && vram_reclaim(k, -1, true) == 0) {", self.src)
         self.assertIn("fit = strata::core::session_vram_fit(u, cells, rope_cells);", self.src)
         self.assertIn("if (!fit) return false;", self.src)
         # the cache's deep give is now a step, not the last word (the old early return is gone)
@@ -408,9 +408,9 @@ class EngineSourcePins(unittest.TestCase):
         """pin: the park saves the conversation FIRST (persist_slot - disk / the RAM conversation cache), then
         gives its ring, follow pools and backing back (session_slot_fit to 1 cell + session_zero), then tells
         the server (BIDLE - the driver empties the slot's held conversation) and refills the caches."""
-        body = self.src.split("vram_reclaim = [&](size_t k, int keep) -> int {")[1] \
+        body = self.src.split("vram_reclaim = [&](size_t k, int keep, bool may_lose) -> int {")[1] \
                         .split("struct RamReclaimScope")[0]
-        i_save = body.find('persist_slot(j, false, {}, false, "it gives its VRAM to another conversation", true)')
+        i_save = body.find('persist_slot(give.slot, false, {}, false, "it gives its VRAM to another conversation", true,')
         i_trim = body.find("(void) strata::core::session_slot_fit(u, 1, true);")
         i_zero = body.find("strata::core::session_zero(u, g, nullptr, nullptr);", i_trim)   # (the CUDA branch's: mac-slotgive's Metal #if branch parks with window_kv_give and zeroes with its own session_zero earlier in the body, so this pin - the CUDA give-way's order - finds its zero past the trim)
         i_bidle = body.find('strata::platform::protocol_printf("BIDLE %d\\n", j);')
@@ -426,7 +426,7 @@ class EngineSourcePins(unittest.TestCase):
         """pin: the slot asking keeps its place (keep); the idle conversation used longest ago (D-002, sl.t0)
         parks first; only a slot holding a ring on the short card is a candidate (a resting slot's ring is at 1,
         a host-copy-only slot has no VRAM to give); a read or window in flight answers 2 - not now."""
-        body = self.src.split("vram_reclaim = [&](size_t k, int keep) -> int {")[1] \
+        body = self.src.split("vram_reclaim = [&](size_t k, int keep, bool may_lose) -> int {")[1] \
                         .split("struct RamReclaimScope")[0]
         # (q1-rc3-fixes: the choice moved to vram_park_pick.hpp - the admission's own slot is a candidate too,
         #  serve/test_paul_kv_rc3.py.  p3-evict-conversations: the candidates are the conversations'
@@ -434,11 +434,11 @@ class EngineSourcePins(unittest.TestCase):
         #  them, the same pick as before; the busy set only grew - paused, reading and stopping slots too)
         self.assertIn("cc[(size_t) b].busy = sl.active || sl.reading || sl.partial || adm_queued[(size_t) b] ||", body)
         self.assertIn("cc[(size_t) b].holds = bslot_ss[k][(size_t) b]->slot_cells > 1;", body)
-        self.assertIn("const int j = strata::program::idle_vram_pick(cc, keep, -1, strata::program::AdmitGive::Never);", body)
+        self.assertIn("give = strata::program::idle_vram_give(cc, unsavable, keep, may_lose);", body)
         self.assertIn("if (conc_serving || in_prompt_read || adm_active ||", body)
         self.assertIn("share_live || cy_held_n > 0 || pipe_inflight()) return 2;", body)
         # the declaration beside ram_reclaim's, with the same 0/1/2 contract
-        self.assertIn("std::function<int(size_t, int)> vram_reclaim;", self.src)
+        self.assertIn("std::function<int(size_t, int, bool)> vram_reclaim;", self.src)
 
     def test_only_a_device_fault_ends_the_request(self):
         """pin: the refusal site keeps the sticky check BEFORE the ERR (a poisoned context names the fault and
@@ -449,7 +449,7 @@ class EngineSourcePins(unittest.TestCase):
         i_sticky = self.src.find('strata::core::device_fatal_if_sticky("main_vram_fit before the measurement read");')
         self.assertGreater(i_sticky, 0)
         self.assertNotIn("ERR no VRAM is left for this request's context", self.src)
-        body = self.src.split("vram_reclaim = [&](size_t k, int keep) -> int {")[1] \
+        body = self.src.split("vram_reclaim = [&](size_t k, int keep, bool may_lose) -> int {")[1] \
                         .split("struct RamReclaimScope")[0]
         self.assertIn("if (strata::core::device_sync() != cudaSuccess) return 1;", body)
         # and the scope ends vram_reclaim's captures with ram_reclaim's
