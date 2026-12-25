@@ -6,8 +6,9 @@ the program `saguaro-model`.
 
 - **Text only for now.** The model itself can read pictures and video. Saguaro refuses them for this model.
 - **NVIDIA and AMD.** There is no Mac version.
-- **Not fully tuned yet.** On 4x Tesla T4 the default file writes only about 1 token/s: it is there to
-  try the model, not for daily work yet. Speed is the main work of 1.4.1.
+- **Not fully tuned yet.** On 4x Tesla T4 the default file writes only about 1 token/s\*.
+  **\* An early speed, not how it will stay:** 1.4.0 makes the model work, and its performance work comes in the next
+  point release, 1.4.1.
 - **An extra model.** It is no PC's default. Pick Muse Glimmer in the setup's model list, or run
   `./saguaro.sh --setup --model glimmer`.
 

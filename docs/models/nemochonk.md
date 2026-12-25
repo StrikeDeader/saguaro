@@ -12,8 +12,9 @@ What to know first:
 
 - **Text only for now.** The model itself can read pictures. Saguaro refuses them for this model.
 - **NVIDIA and AMD.** There is no Mac version.
-- **Not tuned yet.** On 4x Tesla T4 it writes about 22 tokens/s with the MXFP4 file, 8 with Q2_K and about 1 with
-  unsloth's UD files. Speed is the main work of 1.4.1.
+- **Not tuned yet.** On 4x Tesla T4 it writes about 22 tokens/s\* with the MXFP4 file, 8\* with Q2_K and about 1\*
+  with unsloth's UD files. **\* Early speeds, not how it will stay:** the performance work comes in the next point
+  release, 1.4.1.
 - **An extra model.** It is no PC's default. Pick NemoChonk in the setup's model list, or run
   `./saguaro.sh --setup --model nemochonk`.
 

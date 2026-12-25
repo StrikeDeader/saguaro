@@ -19,7 +19,8 @@ This section says what 1.4 is for a user. The prerelease section below lists the
 setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
 
 - **Two new models: NemoChonk Nano (Mistral 5) and Muse Glimmer 1.5 30B (Meta),** on a new shared engine program,
-  `saguaro-model`. Text only for now, on NVIDIA and AMD, not on the Mac, and not fully tuned yet. With several cards the
+  `saguaro-model`. Text only for now, on NVIDIA and AMD, not on the Mac, and not tuned yet: the performance work
+  comes in 1.4.1. With several cards the
   layers are shared out over them. Contexts go up to 1M. NemoChonk Nano's output (MXFP4) matches llama.cpp's at KL 0.0037
   (the same top token at 97.9 % of 2K positions). The setup offers both (`--model nemochonk`, `--model glimmer`); they
   are no PC's default. [NemoChonk](docs/models/nemochonk.md), [Glimmer](docs/models/glimmer.md).
