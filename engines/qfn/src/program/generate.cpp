@@ -15021,7 +15021,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             // the folder's reader pool is joined here rather than on the reader thread past main.
             std::shared_ptr<strata::core::SessionDir> sdir;
             std::atomic<bool> prefetch{false};
-            // paul-oom-140b6: what each batch slot held at the last placement (conv_place), for the pre-read's skip:
+            // paul-oom-140b6: what each batch slot held at the last placement (conv_place) or the end of its last answer
+            // (slot_end), for the pre-read's skip:
             // a file no deeper than a slot's own state is never read here (Paul's 1.4.0-beta.6 gate pre-read its
             // 5.99 GB 305,560-token save every turn while slot 0 held 321,179 tokens of the same conversation - an
             // owned-buffer copy as large as the live K/V, beside it, with 4.5 GiB free).  A stale snapshot only
@@ -18712,6 +18713,13 @@ vs.d_skip_usage = gs.d_skip_usage;
             // cache's next candidate and re-admits (re-claims) when it resumes; a dropped one's claim goes with
             // it.  Idempotent - a slot the claim book does not hold is a no-op.
             grow_claims.release((saguaro::conv::ConvId) b + 1);
+            if (keep && !sl.img && !sl.tainted && o.prompt_cache > 0) {
+                // what the slot holds now, before the client can answer: the turn save writes the same tokens, so against
+                // the last placement's snapshot the file looked deeper and the next turn pre-read it whole
+                std::lock_guard<std::mutex> lk(in_shared->live_mu);
+                if (in_shared->live.size() < bs.size()) in_shared->live.resize(bs.size());
+                in_shared->live[(size_t) b] = sl.ids;
+            }
             if (sl.lane) {
                 const strata::program::fast_lane::ReadEnd e = strata::program::fast_lane::read_end(fin);
                 if (sl.lane_ctl) {
