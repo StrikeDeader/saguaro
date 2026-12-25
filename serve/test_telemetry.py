@@ -203,6 +203,16 @@ class Sampler(unittest.TestCase):
         self.assertNotIn("gpu_procs", s)
         json.dumps(t.snapshot())
 
+    def test_one_card_is_listed_too(self):
+        """The Monitor's row of a GPU takes load, power and temperature from the list (issue #41)."""
+        r = reader()
+        self.addCleanup(r._stop)
+        with quiet():
+            s = T.Telemetry(gpu_index=0, reader=r, start=False).sample()
+        self.assertEqual([(g["index"], g["util"], g["temp"], g["power"]) for g in s["gpus"]],
+                         [(0, s["gpu_util"], s["gpu_temp"], s["gpu_power"])])
+        self.assertIsNotNone(s["gpu_power"])
+
     def test_without_nvml(self):
         r = reader(absent=True)
         # (nor an AMD card: AmdSysfs and AmdWindows have those)

@@ -142,7 +142,7 @@ function Banners({m}) {
   }
   const gpus = (m.hardware || {}).gpus || [{index: null, temp: (m.hardware || {}).gpu_temp}];
   for (const g of gpus) {
-    if (g.temp != null && g.temp >= 87) out.push(["warn", `${g.index == null ? "The GPU" : `GPU ${g.index}`} is at ${fmt(g.temp)} °C: it may slow itself down to cool off.`]);
+    if (g.temp != null && g.temp >= 87) out.push(["warn", `${g.index == null || gpus.length === 1 ? "The GPU" : `GPU ${g.index}`} is at ${fmt(g.temp)} °C: it may slow itself down to cool off.`]);
   }
   // the GPU card's restart advice (memory the expert pool could have at the next start) lives here (PROPOSAL
   // change 5: notes and advice go to the tooltip or Banners - this is the slot for it), not under the rows;
