@@ -4334,18 +4334,22 @@ void region_self_check(uint64_t footprint, std::vector<std::string>& say) {
 // a take that never saw the arena stand still publishes nothing - the last good report stands and the skip is
 // said.  No lock is held over the walk: an answer must never wait for a report.
 void mem_report_once() {
+    static saguaro::mem::ReportStill still;   // (the reporter thread's alone)
     const auto t0 = std::chrono::steady_clock::now();
     (void) mtl::ledger_route::settle();   // (the report's own re-measure: its moves are the report's - the gate opens after it)
     auto& L = strata::mem_route::ledger();
     struct Take {
         std::string mem, line;
         int64_t gap = 0;
+        uint64_t before = 0, after = 0;   // the footprint at the take's start and end (0: unknown)
         bool checked = false;
         std::vector<std::string> say;   // the lines this report would print, held until the gate answers
     };
     Take t;
     const bool quiet = mtl::ledger_route::take_if_quiet([&t, &L] {
         t.say.clear();
+        saguaro::mem::MacProcessMemory m0;
+        t.before = saguaro::mem::mac_task_memory(m0) ? m0.footprint : 0;
         uint64_t heap = 0, other = 0;
         (void) saguaro::mem::mac_host_footprint(&heap, &other);
         L.set_overhead(saguaro::mem::Where::unified, 0, "host_heap", heap);
@@ -4372,6 +4376,7 @@ void mem_report_once() {
             use.footprint = m.footprint;
             use.footprint_valid = true;
         }
+        t.after = use.footprint;
         const saguaro::mem::Reconciler rec(L);
         const saguaro::mem::ReconcileResult r = rec.reconcile(use);
         t.gap = r.footprint_gap;
@@ -4395,13 +4400,15 @@ void mem_report_once() {
         }
         return;
     }
+    // (the gate sees the arena only; the K/V or a turn save moves memory too: such a take gives no verdict)
+    if (t.checked && t.before && !still.judge(t.before, t.after)) t.checked = false, t.line.clear();
     MemReport& out = mem_report_slot();
     {
         std::lock_guard<std::mutex> lk(out.mu);
         out.mem = t.mem;
-        out.gap = t.gap;
+        if (t.checked) out.gap = t.gap;
         out.line = t.line;
-        out.have = t.checked;
+        out.have = out.have || t.checked;
         out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         ++out.seq;
     }

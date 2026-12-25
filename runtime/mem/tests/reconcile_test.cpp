@@ -410,6 +410,17 @@ int main() {
         check(!ad.baselined(7) && !ad.figure(7, &fig) && !ad.used(7, &fig), "and has no figure");
     }
 
+    {   // a report during which the memory moved gives no verdict, but never more than five in a row
+        ReportStill still;
+        check(still.judge(20 * GiB, 20 * GiB + (100ull << 20)), "memory that stood still is judged");
+        check(!still.judge(20 * GiB, 18 * GiB) && !still.judge(18 * GiB, 20 * GiB), "given back or grown meanwhile: no verdict");
+        check(still.judge(20 * GiB, 20 * GiB), "the next quiet report is judged");
+        int skipped = 0;
+        while (skipped < 100 && !still.judge(20 * GiB, 18 * GiB)) ++skipped;
+        check(skipped == 5, "always moving: judged after five without a verdict");
+        check(!still.judge(20 * GiB, 18 * GiB), "and the count starts over");
+    }
+
     led.free_block(b);
     led.free_block(hp);
     led.free_block(hn);

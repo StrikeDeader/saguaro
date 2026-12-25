@@ -118,6 +118,28 @@ inline int64_t magnitude(int64_t v) { return v < 0 ? -v : v; }
 
 }  // namespace reconcile_detail
 
+// A report whose figures are read one after another (the Mac's takes about a second) compares nothing when the memory
+// moved meanwhile: the ledger's half is from before the move, the platform's from after it (M2 Max 32 GB: gaps of up to
+// 8 GB, gone in the next report).  judge(): the platform's figure at the report's start and end; false: this report gives no
+// verdict.  Memory that never stands still is judged all the same at every kMaxSkips + 1st report.
+class ReportStill {
+public:
+    static constexpr uint64_t kMoved = 128ull << 20;   // half the host bound
+    static constexpr int kMaxSkips = 5;
+    bool judge(uint64_t before, uint64_t after) {
+        const uint64_t moved = before > after ? before - after : after - before;
+        if (moved <= kMoved || skips_ >= kMaxSkips) {
+            skips_ = 0;
+            return true;
+        }
+        ++skips_;
+        return false;
+    }
+
+private:
+    int skips_ = 0;
+};
+
 // The reconciler (ARCH 5.1's shape: `Reconcile reconcile(const ProcessUse&)` - composition, not a
 // Ledger method: the Ledger keeps the allocation API, the Reconciler reads it). Header-only like the
 // rest of the pure runtime pieces. One caller thread (the load path / the timer tick); the ledger's
