@@ -244,7 +244,7 @@ class EngineSourcePins(unittest.TestCase):
         self.assertNotIn("ERR no VRAM is left for this request's context", self.src)
         fit = self.src.split("main_vram_fit = [&](int64_t cells, int64_t rope_cells) -> bool {")[1].split("return true;\n            };")[0]
         i_give = fit.find("give(k, std::max<int64_t>(strata::core::session_vram_need(u, cells, rope_cells) - fr, 16), 0);")
-        i_loop = fit.find("while (vram_reclaim && !fit && vram_reclaim(k, -1, true) == 0) {")
+        i_loop = fit.find("while (vram_reclaim && !fit && vram_reclaim(k, -1, false) == 0) {")
         self.assertTrue(0 < i_give < i_loop)
         self.assertIn("if (!fit && give_on && gv[k].lo > 0) {", fit)
 

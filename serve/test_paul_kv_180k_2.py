@@ -395,7 +395,7 @@ class EngineSourcePins(unittest.TestCase):
         pin: after the budget's spare and the cache's deep give, the fit asks vram_reclaim and RETRIES
         the fit after every park; the refusal stands only where the park loop ended with nothing fitted.  The
         rc2 shape - the cache's give and then an immediate refusal, the idle ring never reached - is gone."""
-        self.assertIn("while (vram_reclaim && !fit && vram_reclaim(k, -1, true) == 0) {", self.src)
+        self.assertIn("while (vram_reclaim && !fit && vram_reclaim(k, -1, false) == 0) {", self.src)
         self.assertIn("fit = strata::core::session_vram_fit(u, cells, rope_cells);", self.src)
         self.assertIn("if (!fit) return false;", self.src)
         # the cache's deep give is now a step, not the last word (the old early return is gone)

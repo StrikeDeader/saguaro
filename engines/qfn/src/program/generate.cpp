@@ -16015,7 +16015,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // paul-kv-180k-2 (SPEC MEM-7's give-way order, D-002's recency split, CTX-1): then an IDLE
                     // conversation's VRAM (saved first, resumes later: no loss), longest idle first, the fit retried
                     bool fit = false;
-                    while (vram_reclaim && !fit && vram_reclaim(k, -1, true) == 0) {
+                    while (vram_reclaim && !fit && vram_reclaim(k, -1, false) == 0) {
                         strata::core::qsa_slot_budget_chunks(eslot_dev(k), &fr, nullptr);
                         (void) fresh_room(k, std::max<int64_t>(strata::core::session_vram_need(u, cells, rope_cells) - fr, 16));
                         fit = strata::core::session_vram_fit(u, cells, rope_cells);
