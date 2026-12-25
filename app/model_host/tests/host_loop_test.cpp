@@ -99,7 +99,7 @@ struct Gate final : mem::PartMemory {
     void* alloc(int dev, size_t bytes) override {
         if (short_ || (dev >= 0 && (bytes > cap || card > cap - bytes))) return nullptr;
         void* p = m->alloc(dev, bytes);
-        if (p && dev >= 0) card += sizes[p] = bytes;
+        if (p && dev >= 0) card += sizes[p] = bytes, most = std::max(most, card);
         return p;
     }
     void release(void* p, int dev) override {
@@ -112,7 +112,11 @@ struct Gate final : mem::PartMemory {
         return m->copy(d, dd, s, sd, n);
     }
     bool device_backed() const override { return m->device_backed(); }
-    void mem_info(int dev, size_t* f, size_t* t) override { m->mem_info(dev, f, t); }
+    size_t total = 0, most = 0;   // total: what mem_info says the card has; most: the highest use
+    void mem_info(int dev, size_t* f, size_t* t) override {
+        if (total) *t = total, *f = total > card ? total - card : 0;
+        else m->mem_info(dev, f, t);
+    }
     const char* name() const override { return m->name(); }
 };
 
@@ -450,6 +454,19 @@ void memory_cases(bool device) {
         r.submit(1, next, 10);
         r.run();
         CHECK(r.ev.s[1].reused == (int64_t) (p1.size() + got.size()) - 1 && r.ev.s[1].toks == toy::toy_greedy(next, 10));
+    }
+    {   // the card runs full though the allocations would pass: they stop at the floor, the chats take turns
+        const size_t floor = one / 4;
+        Rig r(device, 3, 3, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, [=](conv::StoreConfig& sc, sched::HostConfig& hc) {
+            hc.stuck_ms = 20000;
+            sc.card_floor = floor;
+        });
+        r.mem->total = r.mem->card + one + one / 2 + floor;
+        r.submit(0, p1, 300);
+        r.submit(1, p2, 300);
+        r.run();
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(p1, 300) && r.ev.s[1].toks == toy::toy_greedy(p2, 300));
+        CHECK(r.loop->stats().held > 0 && r.mem->most + floor <= r.mem->total);
     }
     {   // cancelled while it waits
         Rig r(device, 2, 0);

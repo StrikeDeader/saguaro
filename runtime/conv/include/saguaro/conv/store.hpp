@@ -89,6 +89,7 @@ struct StoreConfig {
     // conversations there (0: within it). Past it the idle device conversations park first (least recent first),
     // then make_room. Empty: no budget (only a refused allocation parks).
     std::function<uint64_t(int dev, size_t bytes)> shortfall;
+    size_t card_floor = 0;         // bytes a card keeps free past the conversations: the kernels' own allocations
     int booked_rows = 0;           // the conversations whose fixed parts the plan booked with the load; more of them
                                    // count against the budget (0: a fixed part is asked for in full, held ones uncounted)
     // The host RAM the conversations held in memory may take (F8: parked bytes + host tiers); past it the LRU idle
@@ -215,6 +216,7 @@ public:
 private:
     bool alloc_views(Record& r, int64_t cells, std::string& err);
     void* dev_alloc(int dev, size_t bytes, const Record* self, bool fixed = false);
+    void* card_take(int dev, size_t bytes);
     uint64_t fixed_past(int dev, uint64_t more) const;
     Record* lru_idle_device(const Record* self) const;
     bool park_for_room(const Record* self);

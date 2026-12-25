@@ -821,6 +821,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     sc.readers = std::min(4, std::max(1, a.parallel));
     sc.identity = conv::spec_identity(spec, a.pack);
     sc.part_dev = part_devices(spec, a.devices);
+    if (memory->device_backed() && !memory->unified()) sc.card_floor = 128u << 20;
     // the conversations held in host RAM (parked + host tiers) within the plan's host room (F8)
     if (hp.per_card && memory->device_backed() && mp.host_capacity > 0) sc.keep_bytes = mp.host_capacity;
     // book as used (QFN's give-way against its resident budget): each card's state budget is what the plan left past

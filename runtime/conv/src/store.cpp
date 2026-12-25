@@ -221,6 +221,16 @@ bool Store::park_for_room(const Record* self) {
     return true;
 }
 
+// The card's own word: past card_floor it counts as refused (another process may have taken what the plan left).
+void* Store::card_take(int dev, size_t bytes) {
+    if (cfg_.card_floor) {
+        size_t fr = 0, tot = 0;
+        mem_.mem_info(dev, &fr, &tot);
+        if (tot && fr < bytes + cfg_.card_floor) return nullptr;
+    }
+    return mem_.alloc(dev, bytes);
+}
+
 void* Store::dev_alloc(int dev, size_t bytes, const Record* self, bool fixed) {
     if (dev < 0) return mem_.alloc(dev, bytes);
     // (what the budget has to find: a booked row's fixed part has its room)
@@ -229,13 +239,13 @@ void* Store::dev_alloc(int dev, size_t bytes, const Record* self, bool fixed) {
         while (ask() > 0 && cfg_.shortfall(dev, ask()) > 0 && park_for_room(self)) {
         }
     if (cfg_.make_room && ask() > 0) cfg_.make_room(dev, ask(), false);
-    if (void* b = mem_.alloc(dev, bytes)) return b;
+    if (void* b = card_take(dev, bytes)) return b;
     if (cfg_.make_room) {
         cfg_.make_room(dev, bytes, true);
-        if (void* b = mem_.alloc(dev, bytes)) return b;
+        if (void* b = card_take(dev, bytes)) return b;
     }
     while (park_for_room(self))
-        if (void* b = mem_.alloc(dev, bytes)) return b;
+        if (void* b = card_take(dev, bytes)) return b;
     return nullptr;
 }
 
