@@ -175,6 +175,7 @@ class BatchAdmitFallback(unittest.TestCase):
                                                   {}, threading.Event()):
                         if t is not None:
                             out.append(t)
+                    self.freed_at_answer = self.freed_at
                 except EngineOutOfVram as e:            # (EngineOutOfRam is an EngineOutOfVram)
                     raised = e
             finally:
@@ -204,6 +205,33 @@ class BatchAdmitFallback(unittest.TestCase):
                 self.assertEqual(len([ln for ln in log if ln.startswith("BGEN")]), 2)   # the refusal and the retry
                 self.assertFalse([ln for ln in log if ln.startswith("GEN")], log)
                 self.log.write_text("")
+
+    def bgens(self):
+        return len([ln for ln in self.log.read_text().splitlines() if ln.startswith("BGEN")])
+
+    def test_memory_on_its_way_back_does_not_count_towards_the_last_resort(self):
+        """`BRA <slot> 0 ram more=1` (12-25: a save still landing): tried again past the three refusals that end a
+        request, until ROOM_MORE_WAIT_S is over; then the last resort says it was RAM."""
+        with mock.patch.object(QE.StrataEngine, "ROOM_MORE_WAIT_S", 1.5):
+            out, _, said, raised, busy = self.run_request("ram more=1", fail_once=False)
+        self.assertEqual(out, [])
+        self.assertIsInstance(raised, EngineOutOfRam)
+        self.assertIn("no RAM to pin its context", str(raised))
+        self.assertIn("waits for memory that is on its way back", said)
+        self.assertGreater(self.bgens(), 5)
+        self.assertFalse(any(busy))
+
+    def test_memory_on_its_way_back_is_not_waited_for_behind_a_running_request(self):
+        out, _, _, raised, _ = self.run_request("ram more=1", busy_other=True)
+        self.assertIsNone(raised)
+        self.assertEqual(out, REPLY)
+        self.assertIsNone(self.freed_at_answer)       # answered while the other slot was still running
+
+    def test_the_true_last_resort_still_ends_the_request(self):
+        out, _, _, raised, _ = self.run_request("ram", fail_once=False)
+        self.assertEqual(out, [])
+        self.assertIsInstance(raised, EngineOutOfRam)
+        self.assertEqual(self.bgens(), 3)
 
     def test_a_conversation_too_long_for_the_context_is_still_refused_at_once(self):
         """RCA item C's keeper: the one request-time refusal for a conversation that can never be answered - its

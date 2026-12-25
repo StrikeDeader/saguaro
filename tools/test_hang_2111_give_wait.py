@@ -41,7 +41,7 @@ class RamReclaimPicksThroughHostGiveWait(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.gen = GEN.read_text(encoding="utf-8")
-        cls.pick = _body(cls.gen, "int j = -1;\n            if (!adm_self) {", "const double pinned0 =")
+        cls.pick = _body(cls.gen, "h.pick = [&](bool source) {", "h.park = [&](int j)")
 
     def test_the_pick_is_host_give_picks(self):
         self.assertIn("strata::program::host_give_pick(cc, keep)", self.pick)
@@ -54,7 +54,7 @@ class RamReclaimPicksThroughHostGiveWait(unittest.TestCase):
             self.assertIn(flag, self.pick)
         self.assertIn("cc[(size_t) b].queued =", self.pick)
         # the in-use set minus the admission state stays the busy exclusion
-        self.assertIn("cc[(size_t) b].busy = sl.active || sl.reading || sl.partial;", self.pick)
+        self.assertIn("cc[(size_t) b].busy = sl.active || sl.reading || sl.partial ||", self.pick)
 
 
 class EidleTickReChecksBeforeGivingBack(unittest.TestCase):

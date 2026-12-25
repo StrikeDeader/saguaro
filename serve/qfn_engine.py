@@ -3004,7 +3004,7 @@ class StrataEngine:
                             room_since = room_since or time.monotonic()
                             yield from self._leave_slot(gone, adm["why"], cancel, left,
                                                               room_tries, room_since, len(prompt), room_idle, q=sq,
-                                                              rank=rank)
+                                                              rank=rank, more=bool(adm.get("more")))
                         elif adm.get("why") == "yield" and not cancel.is_set():
                             # P4: the engine cut this read at a chunk boundary for a queued high request (prio=); it
                             # kept its part in the slot (kept=<n>).  It goes again: the placement routes the same
@@ -3219,6 +3219,7 @@ class StrataEngine:
     ROOM_ELDER_WAIT_S = 60.0  # many refusals, or after this long waiting for room - whichever is first
     NO_ROOM_WAIT_S = 2.0      # paul-kv-giveway-164k-2 (RCA item C): with nothing running, how long a request waits
                               # for the engine's own give to complete before a slot is tried again
+    ROOM_MORE_WAIT_S = 300.0  # how long an engine may say "memory is on its way back" (a disk that hangs says it for ever)
     ROOM_IDLE_REFUSALS_MAX = 2  # wait-forever-refusal (D-053's last resort - the one site a memory refusal is
                               # allowed, and only where the engine's own state says no give-way can run): the room
                               # refusals IN A ROW with nothing running to give
@@ -3249,7 +3250,7 @@ class StrataEngine:
                 self.slot_cv.notify_all()
 
     def _leave_slot(self, slot: int, why: str, cancel, left: int, tries: int = 0, since: float = 0.0,
-                    plen: int = 0, room_idle=None, q=None, rank=None):
+                    plen: int = 0, room_idle=None, q=None, rank=None, more: bool = False):
         """A slot has no memory for its request: the slot is freed, and the request waits until one of the requests
         that was running ends - that gives its memory back - yielding None heartbeats, then a slot is tried again.
         With nothing running the engine's own give may still be completing (a settle parking conversations, the RAM
@@ -3270,7 +3271,9 @@ class StrataEngine:
         alone (PLAN-room-wait-bound) is refused at once with its sizes, not waited for.  `room_idle`: the caller's
         [count] of the refusals in a row with nothing running - bumped here, reset when a running request ends (its
         memory is back: the wait is making progress).  Call it without the control lines; the slot is the caller's no
-        more.  `q`: the refused placement's queue - a slot placed again since is the new request's, left alone."""
+        more.  `q`: the refused placement's queue - a slot placed again since is the new request's, left alone.
+        `more`: the engine says memory is on its way back (a save landing, a card busy): a slot is tried again after
+        NO_ROOM_WAIT_S whatever runs, and for ROOM_MORE_WAIT_S such refusals do not count towards the last resort."""
         with self.slot_cv:
             if self._owns_slot(slot, q):
                 self.slot_live[slot] = None
@@ -3289,7 +3292,8 @@ class StrataEngine:
                 f"maximum context length is {ctx:,} tokens; this conversation's prompt ({plen:,} tokens) and the "
                 f"{left:,} tokens still allowed do not fit it even alone, so waiting for a slot cannot answer it; "
                 "requests are never truncated")
-        if not before and room_idle is not None:
+        more = more and (not since or time.monotonic() - since < self.ROOM_MORE_WAIT_S)
+        if not before and room_idle is not None and not more:
             # wait-forever-refusal (D-053, Ken 12-18): a memory refusal is allowed ONLY when nothing could make the
             # request viable - every give-way exhausted and the only other outcome an OOM kill.  The engine's own
             # state says that here: its admission's synchronous give ran inside every refusal that led here (it
@@ -3316,7 +3320,8 @@ class StrataEngine:
                     + "; send a shorter conversation, run fewer at once, or start the engine with more memory")
         print(f"[saguaro] slot {slot} could not hold this conversation"
               f" ({'no RAM' if why == 'ram' else 'no VRAM / no slot budget'}): it "
-              + (f"waits for one of {len(before)} running requests to end" if before else
+              + ("waits for memory that is on its way back, then tries a slot again" if more else
+                 f"waits for one of {len(before)} running requests to end" if before else
                  f"waits for the engine's own give to complete, then tries a slot again (one refusal alone never "
                  f"ends a conversation that fits the context; room refusals with nothing running: "
                  f"{room_idle[0] if room_idle is not None else 0}/{self.ROOM_IDLE_REFUSALS_MAX + 1} - the last "
@@ -3324,7 +3329,8 @@ class StrataEngine:
         self.no_room += 1
         try:
             beat = time.monotonic()
-            idle_since = 0.0 if before else time.monotonic()   # (nothing ran when this wait began: item C's wait)
+            short = more or not before      # (nothing ran when this wait began, or room is coming: item C's wait)
+            idle_since = time.monotonic()
             while not cancel.is_set():
                 if not self.alive():                    # (exit_code() waits for the end of a running one)
                     raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
@@ -3340,7 +3346,7 @@ class StrataEngine:
                         if room_idle is not None:
                             room_idle[0] = 0
                         return False                    # a slot is tried again
-                    if not before:
+                    if short:
                         # paul-kv-giveway-164k-2 (RCA item C): nothing is running, but the engine's own give may
                         # still be completing - the request waits its course here (heartbeats out below), then the
                         # caller tries a slot again and the engine's give has completed.  It is never failed for
@@ -3401,6 +3407,8 @@ class StrataEngine:
                                 out["kept"] = max(0, int(x[5:]))
                             except ValueError:
                                 pass
+                        elif x == "more=1":       # a memory refusal while memory is on its way back
+                            out["more"] = True
                     return out
                 kv = dict(x.partition("=")[::2] for x in f[3:] if "=" in x)
 

@@ -2767,6 +2767,10 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(host_give_wait_test src/program/host_give_wait_test.cpp)
   target_include_directories(host_give_wait_test PRIVATE include)
   add_test(NAME host_give_wait_test COMMAND host_give_wait_test)
+  # what gives way, and in which order, before an admission is refused for memory (header-only, CPU)
+  add_executable(admit_room_test src/program/admit_room_test.cpp)
+  target_include_directories(admit_room_test PRIVATE include)
+  add_test(NAME admit_room_test COMMAND admit_room_test)
   # p3-evict-conversations: the conversations' evictables - MEM-7's ranks (1)/(3)/(6) as the adapter the three
   # reclaim lambdas decide through (the ranks read from the compiled table, never retyped): the recent_s rank
   # split, write-before-drop, never an active or reading slot, and the return-after-give counter (one .cpp, CPU)
