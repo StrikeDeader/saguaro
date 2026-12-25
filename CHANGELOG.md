@@ -11,8 +11,7 @@ behind one server and one web UI, tuned for older multi-GPU hardware (NVIDIA Tur
 AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 
-### Saguaro 1.4.0
-<!-- TODO(rc cut): the release date goes in the heading above, "### Saguaro 1.4.0 (YYYY-MM-DD)" -->
+### Saguaro 1.4.0 (2026-12-24)
 
 1.4 replaces the 1.3 line. Its main change is how memory is handled: a conversation that needs more memory waits for
 it instead of being refused, and a config that asks for more than the machine has gets a warning instead of a stop.

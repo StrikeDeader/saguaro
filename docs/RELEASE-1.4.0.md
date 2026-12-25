@@ -11,7 +11,9 @@ To upgrade from any 1.3.x, run `./saguaro.sh --update` and restart Saguaro. Use 
 
 - **Two new models: NemoChonk Nano and Muse Glimmer 1.5 30B.** [NemoChonk Nano](models/nemochonk.md) is Mistral 5's 95B
   mixture-of-experts model, [Muse Glimmer](models/glimmer.md) is Meta's dense 30B. Both run on NVIDIA and AMD, on a new
-  shared engine program, `saguaro-model`. There is no Mac version. They are text only for now and not fully tuned yet.
+  shared engine program, `saguaro-model`. There is no Mac version. They are text only for now and not tuned yet:
+  on 4x Tesla T4 NemoChonk Nano writes about 22 tokens/s with its MXFP4 file, 8 with Q2_K and about 1 with unsloth's
+  UD files; Muse Glimmer writes about 1 token/s. Speed is the main work of 1.4.1.
   The setup offers published files for both, shows the size of each and says whether it fits your PC: pick one in the
   model list, or run `./saguaro.sh --setup --model nemochonk` or `--model glimmer`. The setup shows the licence notice
   before the download.
@@ -78,6 +80,9 @@ is beside it (`.bak-<date>-...`). Conversations saved by 1.4 start fresh.
 - **No expert is left out unless you ask for it.** Up to 1.4.0-rc1, a config with one conversation at a time could skip
   rarely used experts that were not in VRAM, on NVIDIA cards and the RX 9070 series. That is off now;
   `SAGUARO_ROUTE_TAIL_SKIP=7` in the config's `"env"` turns it back on.
+- **AMD: the RAM of a finished long chat stays with the engine.** The next chat uses it again, so it does not keep
+  growing: each parallel chat holds at most what its longest conversation needed. Unloading the model (by hand or with
+  `idle_unload_s`) gives it back. NVIDIA cards give it back when the chat ends. We plan to fix this in 1.4.1.
 - **Turbo is the one mode that trades accuracy for speed.** It is available only when the model's config says so, and
   each chat turns it on for itself.
 

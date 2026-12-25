@@ -15,10 +15,11 @@
 
 <p align="center">
   GLM-5.3-Flash · DeepSeek-V4.1-Flash · MiniMax-M3.1-Flash · Qwen3.8-Flash-Next · Qwen4-35B-A3B · Hy4-Flash · Inkling 2 Mini<br>
+  <b>New:</b> <a href="docs/models/nemochonk.md">NemoChonk Nano</a> · <a href="docs/models/glimmer.md">Muse Glimmer 1.5 30B</a><br>
   One gaming GPU or a multi-card server: what doesn't fit on the cards runs from RAM and SSD. Your AI, fully local.
 </p>
 
-<p align="center"><sub>New in 1.4.0, text only and not fully tuned yet: <a href="docs/models/glimmer.md">Muse Glimmer 1.5 30B</a> - Meta's dense 30B - and <a href="docs/models/nemochonk.md">NemoChonk Nano</a> - Mistral 5's 95B mixture-of-experts. NVIDIA and AMD, not the Mac. What each needs: their pages.</sub></p>
+<p align="center"><sub>The two new models in 1.4.0 are Mistral 5's 95B mixture-of-experts and Meta's dense 30B: text only, on NVIDIA and AMD, not the Mac. They work but are not tuned yet. On 4x Tesla T4 NemoChonk Nano writes about 22 tokens/s (MXFP4), Muse Glimmer only about 1. Speed is the main work of 1.4.1.</sub></p>
 
 <br>
 
@@ -49,8 +50,8 @@ Then open **http://127.0.0.1:8080**. Windows: `START-SAGUARO.bat` ([Windows guid
 | Ling-3.2-air | ✓ | ✓ | ✓ | |
 | ERNIE-5.5-Flash | | ✓ | | |
 | Qwen4-35B-A3B | ✓ | ✓ | ✓ | ✓ |
-| NemoChonk | | | | |
-| Muse Glimmer 1.5 30B | | | | |
+| NemoChonk Nano (new) | ✓ | | | |
+| Muse Glimmer 1.5 30B (new) | ✓ | | | |
 
 <sub>Our test machines, run before every release; an empty cell means not verified yet, not that it won't run - how fast each one runs each model: **[Speeds](docs/SPEEDS.md)**. The engines also build for other NVIDIA and AMD cards and Windows -
 see [what you need](docs/SETUP.md#what-you-need) and the [models](docs/MODELS.md). Have one of these machines and a new release: [here is what to test and send](docs/TESTING.md).</sub>
@@ -124,6 +125,10 @@ see [what you need](docs/SETUP.md#what-you-need) and the [models](docs/MODELS.md
   [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) by Thinking Machines
   ([unsloth's GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)): Apache 2.0. Their
   engines, `saguaro-hy4` and `saguaro-ik2`, are built here for Turing cards and AVX1 CPUs.
+  [NemoChonk Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) by Mistral AI: Mistral 5 Ecosystem
+  Open-Weight License ([LICENSE.mistral5](LICENSE.mistral5)).
+  [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) by Meta: Apache 2.0 with the Muse
+  Glimmer Usage Policy.
 - The dashboard's font: Outfit (SIL Open Font License 1.1, `serve/web/fonts/OFL.txt`); its icons:
   [Lucide](https://lucide.dev) (ISC License, `serve/web/LICENSE.lucide.txt`); its UI library:
   [Preact](https://preactjs.com) (MIT License) with [htm](https://github.com/developit/htm) (Apache License 2.0),
