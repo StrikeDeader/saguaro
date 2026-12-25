@@ -1,7 +1,9 @@
 // GitHub #43, no card: resizing a host K/V copy (and giving the YaRN rows back) beside another thread's open graph
 // capture.  The engine's own code (layer.cpp) runs on a stand-in runtime with CUDA's rule: a device-wide wait while a
-// stream of that card captures is refused and invalidates the capture.  One run per mode: prefix | pieces.
-#include "../../src/core/layer.cpp"
+// stream of that card captures is refused and invalidates the capture.  The linker puts it in the runtime's place (--wrap,
+// CMakeLists.txt).  One run per mode: prefix | pieces.
+#include "saguaro_qfn/core/capture_lock.hpp"
+#include "saguaro_qfn/core/layer.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -17,31 +19,28 @@ thread_local cudaError_t last = cudaSuccess;
 }  // namespace
 
 // ---- the stand-in runtime
-// (guarded_waits.hpp names each call's place; the engine code above keeps that)
-#undef cudaDeviceSynchronize
-#undef cudaHostUnregister
 extern "C" {
-cudaError_t cudaGetDeviceCount(int* n) { *n = 1; return cudaSuccess; }
-cudaError_t cudaGetDevice(int* d) { *d = 0; return cudaSuccess; }
-cudaError_t cudaSetDevice(int) { return cudaSuccess; }
-cudaError_t cudaDeviceGetAttribute(int* v, cudaDeviceAttr, int) { *v = 1; return cudaSuccess; }
-cudaError_t cudaGetLastError(void) { const cudaError_t e = last; last = cudaSuccess; return e; }
-cudaError_t cudaHostRegister(void*, size_t, unsigned) {
+cudaError_t __wrap_cudaGetDeviceCount(int* n) { *n = 1; return cudaSuccess; }
+cudaError_t __wrap_cudaGetDevice(int* d) { *d = 0; return cudaSuccess; }
+cudaError_t __wrap_cudaSetDevice(int) { return cudaSuccess; }
+cudaError_t __wrap_cudaDeviceGetAttribute(int* v, cudaDeviceAttr, int) { *v = 1; return cudaSuccess; }
+cudaError_t __wrap_cudaGetLastError(void) { const cudaError_t e = last; last = cudaSuccess; return e; }
+cudaError_t __wrap_cudaHostRegister(void*, size_t, unsigned) {
     int n = refuse_register.load();
     while (n > 0 && !refuse_register.compare_exchange_weak(n, n - 1)) {}
     return n > 0 ? cudaErrorMemoryAllocation : cudaSuccess;
 }
-cudaError_t cudaHostUnregister(void*) { return cudaSuccess; }
-cudaError_t cudaHostGetDevicePointer(void** d, void* h, unsigned) { *d = h; return cudaSuccess; }
-cudaError_t cudaDeviceSynchronize(void) {
+cudaError_t __wrap_cudaHostUnregister(void*) { return cudaSuccess; }
+cudaError_t __wrap_cudaHostGetDevicePointer(void** d, void* h, unsigned) { *d = h; return cudaSuccess; }
+cudaError_t __wrap_cudaDeviceSynchronize(void) {
     ++waits;
     if (capturing.load() == 0) return cudaSuccess;
     ++spoiled;
     ++refused;
     return last = cudaErrorStreamCaptureUnsupported;
 }
-cudaError_t cudaStreamBeginCapture(cudaStream_t, cudaStreamCaptureMode) { spoiled = 0; ++capturing; return cudaSuccess; }
-cudaError_t cudaStreamEndCapture(cudaStream_t, cudaGraph_t* g) {
+cudaError_t __wrap_cudaStreamBeginCapture(cudaStream_t, cudaStreamCaptureMode) { spoiled = 0; ++capturing; return cudaSuccess; }
+cudaError_t __wrap_cudaStreamEndCapture(cudaStream_t, cudaGraph_t* g) {
     --capturing;
     *g = nullptr;
     return spoiled.load() > 0 ? cudaErrorStreamCaptureInvalidated : cudaSuccess;
@@ -85,9 +84,7 @@ int main(int argc, char** argv) {
 #endif
     using namespace strata::core;
     static QsaState st;
-    uint8_t* arr[8] = {};
-    st.host_elastic = host_pool_make({1024, 1024}, 1 << 20, 4, arr, st);
-    check(st.host_elastic == 0 && host_prefix_mode() == prefix, "the pool stands, in the mode asked for");
+    check(qsa_test_host_pool(st, {1024, 1024}, 1 << 20, 4), "the pool stands");
     check(qsa_host_grow(st, 32768), "the first step");
     if (prefix) {
         beside_capture("grow", [&] { return qsa_host_grow(st, 400000) && qsa_host_backed_cells(st) >= 400000; });
@@ -102,14 +99,8 @@ int main(int argc, char** argv) {
         check(qsa_host_grow(st, 1200000), "a larger copy");
     }
     beside_capture("trim", [&] { return qsa_host_trim(st, 4096) > 0; });
-    {   // the YaRN rows of a card, given back on a read's set-up thread
-        static RopeGrow rows;
-        rows.cells = 1;
-        g_rope_owners.push_back(RopeOwner{});
-        g_rope_owners.back().yarn = &rows;
-        beside_capture("YaRN rows", [&] { (void) yarn_trim_device(rows.cos.device()); return true; });
-        g_rope_owners.clear();
-    }
+    qsa_test_yarn_rows();   // a card's YaRN rows, given back on a read's set-up thread
+    beside_capture("YaRN rows", [&] { (void) qsa_rope_yarn_trim(); return true; });
     std::printf("host_resize_capture_test %s: %d failures\n", prefix ? "prefix" : "pieces", failures);
     return failures == 0 ? 0 : 1;
 }

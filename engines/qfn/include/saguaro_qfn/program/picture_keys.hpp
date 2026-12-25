@@ -28,42 +28,46 @@ inline uint64_t picture_grid_hash(int64_t n, int64_t nx, int64_t ny) {
 /// The first bytes of a picture's rows its mark takes: the tower attends over the whole picture, so its first rows
 /// already differ, and the placement runs on the serving thread (whole files: 0.1 s for 8 pictures of 1024 tokens).
 inline constexpr size_t kPictureMarkBytes = 16 << 10;
+/// One picture's mark, from its rows (at least the first kPictureMarkBytes of their `bytes`) or the server's key.
+inline uint64_t picture_mark(int64_t n, int64_t nx, int64_t ny, const void* rows, size_t bytes, const uint64_t* server_key) {
+    const uint64_t grid = picture_grid_hash(n, nx, ny);
+    return server_key != nullptr ? picture_hash(server_key, sizeof *server_key, grid)
+                                 : picture_hash(rows, std::min(bytes, kPictureMarkBytes), grid);
+}
 
 /// The marks of the prompt's pictures, from the request's embeddings file.  false: the file cannot be read or does not
 /// fit the prompt (the read refuses the request with its own words).
-template <class Token>
-bool read_picture_marks(const std::string& path, const std::vector<Token>& prompt, int32_t image_pad,
-                              const std::vector<uint64_t>& server_keys, std::vector<core::ConversationImageKey>& out) {
+inline bool read_picture_marks(const std::string& path, const std::vector<int32_t>& prompt, int32_t image_pad,
+                               const std::vector<uint64_t>& server_keys, std::vector<core::ConversationImageKey>& out) {
     out.clear();
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) return false;
-    std::vector<uint64_t> grid, rows;
-    std::vector<int64_t> cells;
-    std::vector<char> buf(kPictureMarkBytes);
+    struct Picture { int64_t n, nx, ny; size_t bytes, at; };
+    std::vector<Picture> pics;
+    std::vector<char> rows;   // each picture's first rows
     int32_t hdr[5];
     bool ok = true;
     for (size_t got; ok && (got = std::fread(hdr, sizeof(int32_t), 5, f)) != 0;) {
         ok = got == 5 && hdr[0] == 0x31455653 && hdr[1] > 0 && hdr[4] > 0;
         if (!ok) break;
-        uint64_t h = picture_grid_hash(hdr[1], hdr[2], hdr[3]);
-        grid.push_back(h);
-        cells.push_back(hdr[1]);
-        const size_t bytes = (size_t) hdr[1] * (size_t) hdr[4] * sizeof(float), n = std::min(bytes, buf.size());
-        ok = std::fread(buf.data(), 1, n, f) == n && std::fseek(f, (long) (bytes - n), SEEK_CUR) == 0;
-        if (ok) h = picture_hash(buf.data(), n, h);
-        rows.push_back(h);
+        const size_t bytes = (size_t) hdr[1] * (size_t) hdr[4] * sizeof(float), n = std::min(bytes, kPictureMarkBytes), at = rows.size();
+        rows.resize(at + n);
+        ok = std::fread(rows.data() + at, 1, n, f) == n && std::fseek(f, (long) (bytes - n), SEEK_CUR) == 0;
+        pics.push_back({hdr[1], hdr[2], hdr[3], bytes, at});
     }
     std::fclose(f);
     size_t k = 0;
     for (size_t i = 0; ok && i < prompt.size();) {
         if (prompt[i] != image_pad) { ++i; continue; }
-        ok = k < cells.size();
+        ok = k < pics.size();
         if (!ok) break;
-        out.push_back({(int64_t) i, server_keys.size() == cells.size()
-                                        ? picture_hash(&server_keys[k], sizeof(uint64_t), grid[k]) : rows[k]});
-        i += (size_t) cells[k++];
+        const Picture& c = pics[k];
+        out.push_back({(int64_t) i, picture_mark(c.n, c.nx, c.ny, rows.data() + c.at, c.bytes,
+                                                 server_keys.size() == pics.size() ? &server_keys[k] : nullptr)});
+        i += (size_t) c.n;
+        ++k;
     }
-    return ok && k == cells.size();
+    return ok && k == pics.size();
 }
 
 }  // namespace strata::program

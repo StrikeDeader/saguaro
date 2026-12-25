@@ -20712,7 +20712,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             j.row_ptr.assign((size_t) n, nullptr);
             j.pos3.assign((size_t) cells * 3, 0);
             j.imgs.clear();
-            if (!strata::program::read_picture_marks(j.r.emb, j.r.ids, (int32_t) kImagePad, j.r.img_keys, j.pic_marks)) j.pic_marks.clear();
+            j.pic_marks.clear();
             auto put = [&](int64_t c, int64_t t, int64_t h, int64_t w) {
                 j.pos3[(size_t) c * 3] = (int32_t) t;
                 j.pos3[(size_t) c * 3 + 1] = (int32_t) h;
@@ -20732,6 +20732,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                     else
                         h = fnv1a(j.emb_rows.data() + im.off, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
                     j.imgs.push_back({(int64_t) i, h});
+                    j.pic_marks.push_back({(int64_t) i, strata::program::picture_mark(im.n, im.nx, im.ny, j.emb_rows.data() + im.off,
+                                                                                      (size_t) im.n * (size_t) g.n_embd * sizeof(float),
+                                                                                      j.r.img_keys.size() == imgs.size() ? &j.r.img_keys[k - 1] : nullptr)});
                 }
                 for (int64_t t = 0; t < im.n; ++t)
                     if ((int64_t) i + t >= n || j.r.ids[(size_t) i + (size_t) t] != kImagePad)

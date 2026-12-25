@@ -224,7 +224,7 @@ int main() {
         check(read_picture_marks(path, prompt, 9, {}, a) && a.size() == 2 && a[0].start == 1 && a[1].start == 6, "each picture has its place");
         write(3.0f);
         check(read_picture_marks(path, prompt, 9, {}, b) && a[0] == b[0] && !(a[1] == b[1]), "and the key of its own rows");
-        check(!read_picture_marks(path, std::vector<int32_t>{1, 9, 9, 9, 9, 2}, 9, {}, b), "a file with more pictures than the prompt has no keys");
+        check(!read_picture_marks(path, {1, 9, 9, 9, 9, 2}, 9, {}, b), "a file with more pictures than the prompt has no keys");
         check(read_picture_marks(path, prompt, 9, {7, 8}, a) && a[0].hash != a[1].hash, "the server's keys are taken when they come");
         write(2.0f);
         check(read_picture_marks(path, prompt, 9, {7, 8}, b) && a == b, "and then the rows do not count");
@@ -240,6 +240,11 @@ int main() {
             }
             std::fclose(f);
             check(read_picture_marks(path, prompt, 9, {}, a) && a.size() == 2 && a[0].hash != a[1].hash, "two large pictures, two marks");
+            const std::vector<float> rows(20000, 0.0f);
+            std::vector<float> second(20000, 1.0f);
+            check(a[1].hash == strata::program::picture_mark(4, 2, 2, second.data(), second.size() * sizeof(float), nullptr) &&
+                  a[1].hash != strata::program::picture_mark(4, 2, 2, rows.data(), rows.size() * sizeof(float), nullptr),
+                  "the read's mark, from its rows in memory, is the file's");
         }
         std::remove(path.c_str());
         check(!read_picture_marks(path, prompt, 9, {}, b), "no file, no keys");

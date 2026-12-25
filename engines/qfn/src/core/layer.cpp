@@ -3573,6 +3573,18 @@ int64_t qsa_rope_yarn_trim() {
     return n;
 }
 
+bool qsa_test_host_pool(QsaState& st, const std::vector<uint64_t>& per, int64_t pages, int64_t page_size) {
+    uint8_t* arr[8] = {};
+    st.host_elastic = host_pool_make(per, pages, page_size, arr, st);
+    return st.host_elastic >= 0;
+}
+void qsa_test_yarn_rows() {
+    std::lock_guard<std::mutex> lk(g_rope_mu);
+    g_rope_grow.push_back(std::make_unique<RopeGrow>());
+    g_rope_grow.back()->cells = 1;
+    g_rope_owners.push_back({nullptr, nullptr, 0, 0, 0, g_rope_grow.back().get()});
+}
+
 bool qsa_rope_move(const QsaShapes& s, const std::vector<std::pair<const QsaState*, int64_t>>& states, void* stream,
                    const int32_t* thw) {
     const int64_t P = 32768;   // cells per pass
