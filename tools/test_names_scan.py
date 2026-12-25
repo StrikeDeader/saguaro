@@ -4,6 +4,10 @@ wherever they sit.  (p6-names-classify item 5: the tool had no committed tests -
 negative tests were never committed; these reconstruct them on fixtures so a classification regression
 fails here instead of in the inventory.)
 
+names-union-141 takes over the other scanner's test for the one read kind only it found: the
+built-name table (P7) - a comprehension building SAGUARO_ names from bare keys reads through its
+environ.get loop, and a table never read through yields nothing.
+
     python -m unittest tools.test_names_scan -v
 """
 import shutil
@@ -54,13 +58,93 @@ print("SAGUARO_MSG_IN_TEST")
 OLD = "STRATA_OLD_STYLE"
 """
 
+CPP_GLOB = """\
+int probe() {
+    // headers in *.hpp and *.metal, see /* the glob note */
+    auto a = std::getenv("SAGUARO_AFTER_GLOB_COMMENT");
+    const char* s = "/* not a comment */";
+    auto b = std::getenv("SAGUARO_AFTER_STRING_GLOB");
+    return a && b ? 0 : 0;
+}
+"""
+
+CPP_HELPERS = """\
+void helpers() {
+    set_legacy("SAGUARO_HELPER_SET");
+    unset_legacy("SAGUARO_HELPER_UNSET");
+    _putenv_s("SAGUARO_HELPER_PUTENV", "1");
+    const char* label = "SAGUARO_HELPER_LABEL";
+}
+"""
+
+SETTINGS_FIXTURE = """\
+const char* legacy_name = upper_name("dirty_cap_mb");
+"""
+
+ARCH_ROWS_FIXTURE = """\
+const ArchDefaultRow kQfnNvRows[] = {
+    {"sm_75", "SAGUARO_FIXTURE_NV_STACK", &kQfnNvValues[9], 9},
+};
+const ArchDefaultRow kQfnArchRows[] = {
+    {"gfx12", "SAGUARO_FIXTURE_OTHER_ROW", &kQfnArchValues[0], 0},
+};
+"""
+
+METAL_PROBE = """\
+#include <cstdlib>
+int probe() { return std::getenv("SAGUARO_FIXTURE_METAL") != nullptr; }
+"""
+
+MODELS_FIXTURE = """\
+#include <cstdlib>
+int probe() { return std::getenv("SAGUARO_FIXTURE_MODELS") != nullptr; }
+"""
+
+RUNTIME_FIXTURE = """\
+#include <cstdlib>
+int probe() { return std::getenv("SAGUARO_FIXTURE_RUNTIME") != nullptr; }
+"""
+
+PY_TREES = """\
+NAMES = (
+    "SAGUARO_LONE_CONTINUATION",
+)
+"""
+
+PY_CACHE = """\
+import re
+OLD = re.compile(r"MAYA_OLD_NAME")
+value = cache.get("MAYA_ENABLE_CUDA")
+"""
+
+# the built-name table (names-union-141, P7 - taken over from the other scanner's test): a comprehension
+# builds SAGUARO_ names from bare keys, assigned to a constant and read through a loop that environ.get's
+# the loop variable (settings_schema.py's DEAD_SWITCHES / dead_switch_note).  LIVE is built but never read
+# through: no read occurrence.
+PY_BUILT = """\
+import os
+KEYS = ("alpha", "beta")
+DEAD = {**{"SAGUARO_" + k.upper(): k for k in KEYS},
+      **{"SAGUARO_" + k: None for k in ("GAMMA",)}}
+LIVE = {"SAGUARO_" + k: k for k in ("DELTA",)}
+on = [k for k in DEAD if str(os.environ.get(k) or "") != ""]
+print(on, LIVE)
+"""
+
 
 class Fixture(unittest.TestCase):
     def setUp(self):
         SCRATCH.mkdir(exist_ok=True)
         self.root = Path(tempfile.mkdtemp(dir=str(SCRATCH)))
         for rel, body in (("src/probe.cpp", CPP_PROBE), ("tests/fixture.cpp", CPP_FIXTURE),
-                          ("tools/helper.py", PY_HELPER), ("tests/test_fixture.py", PY_FIXTURE)):
+                          ("tools/helper.py", PY_HELPER), ("tests/test_fixture.py", PY_FIXTURE),
+                          ("src/glob.cpp", CPP_GLOB), ("tests/helpers.cpp", CPP_HELPERS),
+                          ("engines/qfn/include/saguaro_qfn/core/settings_file.hpp", SETTINGS_FIXTURE),
+                          ("include/saguaro/config/arch_rows_generated.hpp", ARCH_ROWS_FIXTURE),
+                          ("src/probe.metal", METAL_PROBE), ("models/probe.cpp", MODELS_FIXTURE),
+                          ("runtime/probe.cpp", RUNTIME_FIXTURE),
+                          ("tools/table.py", PY_TREES), ("tools/cacheprobe.py", PY_CACHE),
+                          ("tools/built.py", PY_BUILT)):
             p = self.root / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(body, encoding="utf-8")
@@ -136,6 +220,79 @@ class PositiveControlTests(Fixture):
         py = NS.scan_py(self.root)
         bad = [o for o in cpp + py if o.kind == "unclassified"]
         self.assertEqual(bad, [])
+
+
+class NewReadKindTests(Fixture):
+    """The kinds step 2 taught the scanner (names-scanner-141): each is a read the old scan missed."""
+
+    def cpp_list(self):
+        return NS.scan_cpp(self.root)
+
+    def test_a_block_opener_in_a_line_comment_swallows_nothing(self):
+        # (a /* inside a // comment opens no block, and one inside a string either: the reads after
+        #  them still read - the old pass lost checkpoint.hpp's ADAPT_JOB_CPU read this way)
+        by_name = {o.name: o for o in self.cpp_list()}
+        self.assertEqual(by_name["SAGUARO_AFTER_GLOB_COMMENT"].kind, "read")
+        self.assertEqual(by_name["SAGUARO_AFTER_GLOB_COMMENT"].shape, "getenv")
+        self.assertEqual(by_name["SAGUARO_AFTER_STRING_GLOB"].kind, "read")
+
+    def test_helper_writes_and_a_bare_label(self):
+        # (set_legacy / unset_legacy / _putenv_s set, they do not read; a bare literal assigned to a
+        #  variable is a label, not a read)
+        by_name = {o.name: o for o in self.cpp_list()}
+        for name in ("SAGUARO_HELPER_SET", "SAGUARO_HELPER_UNSET", "SAGUARO_HELPER_PUTENV"):
+            self.assertEqual(by_name[name].kind, "write", name)
+            self.assertEqual(by_name[name].shape, "setenv-family", name)
+        self.assertEqual(by_name["SAGUARO_HELPER_LABEL"].kind, "nonread")
+        self.assertEqual(by_name["SAGUARO_HELPER_LABEL"].shape, "string-assign")
+
+    def test_upper_name_builds_a_read(self):
+        # (R9: upper_name("dirty_cap_mb") builds SAGUARO_DIRTY_CAP_MB, getenv'd through the built name)
+        o = [o for o in self.cpp_list() if o.name == "SAGUARO_DIRTY_CAP_MB"][0]
+        self.assertEqual(o.kind, "read")
+        self.assertEqual(o.shape, "upper-name")
+
+    def test_only_kqfnnvrows_off_switch_reads(self):
+        # (R10: a kQfnNvRows row's off_switch is read through off(row->off_switch); another table's
+        #  row is descriptive only)
+        by_name = {o.name: o for o in self.cpp_list()}
+        self.assertEqual(by_name["SAGUARO_FIXTURE_NV_STACK"].kind, "read")
+        self.assertEqual(by_name["SAGUARO_FIXTURE_NV_STACK"].shape, "arch-row-off-switch")
+        self.assertEqual(by_name["SAGUARO_FIXTURE_OTHER_ROW"].kind, "nonread")
+        self.assertEqual(by_name["SAGUARO_FIXTURE_OTHER_ROW"].shape, "arch-row-off-switch")
+
+    def test_metal_models_and_runtime_trees_are_scanned(self):
+        # (the old CPP_TREES / CPP_EXT missed .metal, models/ and runtime/ - SAGUARO_GLM_GRAPHS sat
+        #  in models/ uninventoried)
+        by_name = {o.name: o for o in self.cpp_list()}
+        for name in ("SAGUARO_FIXTURE_METAL", "SAGUARO_FIXTURE_MODELS", "SAGUARO_FIXTURE_RUNTIME"):
+            self.assertEqual(by_name[name].kind, "read", name)
+
+    def test_a_lone_single_member_continuation_is_a_string_seq(self):
+        o = self.py()["SAGUARO_LONE_CONTINUATION"]
+        self.assertEqual(o.kind, "nonread")
+        self.assertEqual(o.shape, "string-seq")
+
+    def test_re_compile_and_dict_get_are_not_reads(self):
+        # (an old-prefix name in a re.compile pattern is rename-rule data; a .get() on a dict other
+        #  than os.environ is a CMake cache, not env)
+        by_name = {o.name: o for o in NS.scan_py(self.root)}
+        self.assertEqual(by_name["MAYA_OLD_NAME"].kind, "nonread")
+        self.assertEqual(by_name["MAYA_OLD_NAME"].shape, "regex-pattern")
+        self.assertEqual(by_name["MAYA_ENABLE_CUDA"].kind, "nonread")
+        self.assertEqual(by_name["MAYA_ENABLE_CUDA"].shape, "dict-get")
+
+    def test_a_built_name_table_reads_through_its_loop(self):
+        # (names-union-141, P7 - taken over from the other scanner's test: the comprehension builds
+        #  SAGUARO_<KEY> from the bare keys; the loop that environ.get's the loop variable over the
+        #  table is the read site - a name the warning loop reads is a name read.  LIVE is built but
+        #  never read through, so it has no occurrence.)
+        py = self.py()
+        for name in ("SAGUARO_ALPHA", "SAGUARO_BETA", "SAGUARO_GAMMA"):
+            self.assertEqual(py[name].kind, "read", name)
+            self.assertEqual(py[name].shape, "built-table", name)
+        self.assertEqual(len({py[n].line for n in ("SAGUARO_ALPHA", "SAGUARO_BETA", "SAGUARO_GAMMA")}), 1)
+        self.assertNotIn("SAGUARO_DELTA", py)
 
 
 class SecondArgLiteral(unittest.TestCase):
