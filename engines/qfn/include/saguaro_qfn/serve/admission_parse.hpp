@@ -188,6 +188,18 @@ struct AdmReq {
     int prio = -1;
 };
 
+/// #2228's img_keys=<hex>,<hex>,...: one key a picture, in prompt order; a malformed list is none.
+inline void parse_img_keys(const char* q, std::vector<uint64_t>& keys) {
+    keys.clear();
+    while (*q != '\0') {
+        char* qe = nullptr;
+        const unsigned long long v = std::strtoull(q, &qe, 16);
+        if (qe == q || (*qe != ',' && *qe != '\0')) { keys.clear(); return; }
+        keys.push_back((uint64_t) v);
+        q = *qe == ',' ? qe + 1 : qe;
+    }
+}
+
 /// One BGEN/BGENI line parsed into its AdmReq (the moved adm_parse, verbatim modulo the state reads): the
 /// slot + max_new, the request path's keys (the sampling ones; the rest are its own), the BGENI embeddings
 /// path and the id list.  false: not our line, or one this cannot parse.
@@ -248,18 +260,7 @@ bool adm_parse(const AdmissionParseState<Slot, Part>& st, const std::string& l, 
         else if (key == "penalty_freq") freq = fv;
         else if (key == "penalty_present") pres = fv;
         else if (key == "seed") seed = std::strtoull(val, nullptr, 10);
-        else if (key == "img_keys") {
-            r.img_keys.clear();
-            const char* q = val;
-            while (*q != '\0') {
-                char* qe = nullptr;
-                const unsigned long long v = std::strtoull(q, &qe, 16);
-                if (qe == q) { r.img_keys.clear(); break; }
-                r.img_keys.push_back((uint64_t) v);
-                q = *qe == ',' ? qe + 1 : qe;
-                if (*qe != ',' && *qe != '\0') { r.img_keys.clear(); break; }
-            }
-        }
+        else if (key == "img_keys") parse_img_keys(val, r.img_keys);
     }
     if (r.img) {   // the embeddings file: the first token without an '=' (as GENI takes it)
         while (*e == ' ') ++e;
@@ -335,6 +336,7 @@ void conv_place(const AdmissionParseState<Slot, Part>& st, std::string& l) {
     std::vector<int64_t> ids;
     std::string pe;
     int64_t hint = 0, gt = 0;
+    std::vector<uint64_t> img_keys;
     strata::turbo::Turbo tb;
     const char* e = e1;
     for (;;) {   // the keys (the request path's sampling keys; conv= and gt= are this plan's, the turbo
@@ -350,6 +352,7 @@ void conv_place(const AdmissionParseState<Slot, Part>& st, std::string& l) {
         const char* val = tok.c_str() + eq + 1;
         if (key == "conv") hint = std::strtoll(val, nullptr, 10);
         else if (key == "gt") gt = std::strtoll(val, nullptr, 10);
+        else if (key == "img_keys") parse_img_keys(val, img_keys);
         else if (key == "turbo_drop" || key == "turbo_skip") strata::turbo::turbo_key(tb, key, val);
     }
     if (bimg) {   // the embeddings file: the first token without an '=' (as adm_parse takes it)
@@ -372,8 +375,12 @@ void conv_place(const AdmissionParseState<Slot, Part>& st, std::string& l) {
         sv[i].slot = (int) i;
         sv[i].busy = st.bs[i].active || st.bs[i].reading || (st.slot_waits && st.slot_waits((int) i));
         // what the slot's state can serve: the tokens its sessions hold (cached).  A picture conversation's draw a
-        // picture request only, and the read compares the pictures' keys before it goes on from that state (#36)
-        sv[i].held = strata::program::admit_pics::slot_attracts(st.bs[i].cached, st.bs[i].img, bimg) ? &st.bs[i].ids : nullptr;
+        // picture request only, one with its pictures; the read compares them again before it goes on from it (#36)
+        const Slot& bi = st.bs[i];
+        const bool draws = strata::program::admit_pics::slot_attracts(bi.cached, bi.img, bimg) &&
+                           strata::program::admit_pics::pictures_draw(bi.imgs, bi.img_keys, img_keys, bi.ids.size(), ci::kEditKeeps);
+        sv[i].held = draws ? &bi.ids : nullptr;
+        sv[i].full = bi.cached && !bi.ids.empty();
         {   // (paul-oom-140b6: the stdin reader's pre-read skip reads this)
             std::lock_guard<std::mutex> lk(st.live_mu);
             if (st.live.size() < st.bs.size()) st.live.resize(st.bs.size());

@@ -52,6 +52,18 @@ inline bool slot_attracts(bool cached, bool slot_has_pics, bool picture_request)
     return cached && (!slot_has_pics || picture_request);
 }
 
+/// The server's picture keys ride the request's line (img_keys, prompt order), so the placement can tell another
+/// picture before the read does: false when one of the held pictures differs before kEditKeeps of the held tokens -
+/// two chats that open alike, not one chat edited.  A side without keys (an older server) is judged by its tokens.
+template <class K>
+inline bool pictures_draw(const std::vector<K>& held, const std::vector<uint64_t>& held_keys,
+                          const std::vector<uint64_t>& req_keys, size_t held_tokens, double edit_keeps) {
+    if (held_keys.size() != held.size() || req_keys.empty()) return true;
+    for (size_t i = 0; i < held.size() && i < req_keys.size(); ++i)
+        if (held_keys[i] != req_keys[i]) return (double) held[i].start >= edit_keeps * (double) held_tokens;
+    return true;
+}
+
 /// The reader pool's pre-read is a text request's: it matches a conversation by its tokens alone, so for a
 /// picture request it would settle for the checkpoint before the first picture and hide the deeper state the
 /// inline fetch finds by tokens AND keys.  A picture request's file is that fetch's.

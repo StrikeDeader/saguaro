@@ -14953,6 +14953,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             // the conversation's pictures' keys (what the main context keeps as live_imgs): its saves carry them, so a
             // picture conversation comes back from disk only through the hash-checked restore, as the main's does
             std::vector<ImgKey> imgs;
+            std::vector<uint64_t> img_keys;   ///< the server's key of each of `imgs` (conv_place compares them)
             // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
             // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
             // the slot's tokens only up to there - the slot's K/V up to it plus this state continue from it
@@ -21600,6 +21601,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 rr->delta = j.pos3[(size_t) j.n * 3] - (int32_t) j.n;
                 strata::kernels::slot_rope_set(b, std::move(rr));
                 sl.img = true;   // (a picture's conversation: never reused from the slot by tokens alone)
+                sl.img_keys = j.r.img_keys;
                 sl.imgs = j.imgs;   // (its saves carry the picture's keys: the restore matches by hash, #2228)
             } else {
                 strata::kernels::slot_rope_set(b, nullptr);   // text: the identity
