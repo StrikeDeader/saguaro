@@ -43,4 +43,61 @@ void sync_dev(int dev);
 /// pinned slots, stream syncs) - the runtime's CUDA / HIP calls on a card build, memcpy on the CPU backend.
 saguaro::exec::DeviceApi* device_api();
 
+// ---- PLAN-gl-speed-graphs's technique 1: the per-card streams and the step-graph capture / replay
+// (glm_graphs.hpp names the decisions; this is the backend's half).  One API, one implementation per
+// build - the glm_mem pattern above: the CUDA runtime (glm_mem.cu; a HIP build reaches the same names
+// through the compat header's maps, include/saguaro/hip_compat/cuda_runtime.h:137-270) or the CPU backend
+// (glm_mem_cpu.cpp, which refuses: the model's graph path reads device_backend() / graph_backend()
+// before any of these, so the CPU tests never reach them).
+
+/// True when the backend can capture and replay step graphs (a CUDA / HIP build).
+bool graph_backend();
+
+/// The card's compute capability (major * 10 + minor), per device ordinal; 0 where the backend has no
+/// such notion.  The Volta guard reads it: upstream refuses graphs below Volta (ggml-cuda.cu:4404-4417)
+/// and this lane takes the reference's split - the async-stream half on a pre-Volta card, graphs where
+/// the card allows (glm_graphs.hpp's graph_mode).
+int device_cc(int dev);
+
+/// True when the backend's graphs are native: the HIP build (upstream's HIP backend compiles the same
+/// sources with graphs on by default, GGML_HIP_GRAPHS - ggml/CMakeLists.txt:216 per
+/// ref/UPSTREAM-glimmer.md:81-84 - and has no pre-Volta class to guard).  The CUDA build answers false:
+/// its caller applies the Volta guard to device_cc's answer.
+bool graphs_native();
+
+/// One card's launch stream (the member's stream under the route: the kernel entries take it and their
+/// null-stream device sync becomes a no-op - glimmer_linear.cu:66-72, glm_attn.cu:52-57 - and the TP
+/// protocol's legacy-stream copies order on it: a created stream is blocking, so the legacy stream's
+/// implicit sync with it is the protocol's ordering, glm_tp_comm.hpp's stream_sync included).  Throws.
+void* stream_create();
+void stream_destroy(void* s);
+void stream_sync(void* s);
+
+/// The capture, in QFN's shape (engines/qfn/src/core/mtp.cpp:1586-1604's finish_capture): begin on `s`
+/// (ThreadLocal), the body launches into `s`, end hands back the graph, instantiate the exec.  A refusal
+/// is false, never a throw - a capture that cannot record is company, not an engine end (generate.cpp's
+/// graphs_stale's rule, :9500-9505), and the caller falls back to the direct walk for the step.
+bool capture_begin(void* s);
+bool capture_end(void* s, void** graph);
+bool graph_instantiate(void* graph, void** exec);
+/// The explicit upload (mtp.cpp:1600-1602's note: the first launch's implicit one blocked behind a
+/// device-side spin).  False on a refusal - the upload is a head start, the launch still works without.
+bool graph_upload(void* exec, void* s);
+/// One replay.  Throws on a failure: by here the graph is instantiated and the stream the step's work
+/// was ordered on - a failed launch is the step's error, the caller's refusal like any other.
+void graph_launch(void* exec, void* s);
+/// Destroys in QFN's order (graph.cpp:37-46's note: an exec's destroy BLOCKS until its launches
+/// completed - destroy the exec before the graph, after the step's sync).
+void graph_destroy(void* graph);
+void graph_exec_destroy(void* exec);
+
+/// The async copies the route's walk issues on a member's stream (the synchronous copies above stay the
+/// direct path's): pinned H2D (the staging the captured memcpy nodes read), D2D, a cross-card D2D (the
+/// taps' gather - the runtime's peer copy, the same shape CardDeviceApi::copy runs) and the 2D D2D (the
+/// head's window gather).  All throw on a failure, as the family's copies do.
+void h2d_async(void* dst, const void* src, size_t bytes, void* s);
+void d2d_async(void* dst, const void* src, size_t bytes, void* s);
+void d2d_peer_async(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes, void* s);
+void d2d_2d_async(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t rows, void* s);
+
 }  // namespace glimmer::model

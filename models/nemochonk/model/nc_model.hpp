@@ -34,6 +34,7 @@
 #include "nemochonk/model/nc_dev.hpp"
 #include "nemochonk/model/nc_comm.hpp"
 #include "nemochonk/model/nc_experts.hpp"
+#include "nemochonk/model/nc_graph.hpp"
 #include "nemochonk/model/nc_ops.hpp"
 #include "nemochonk/model/nc_place.hpp"
 #include "nemochonk/model/nc_scratch.hpp"
@@ -159,6 +160,9 @@ public:
     // N2: the rollback mode this model's verify windows run under (the test's assertion that the arm engaged,
     // and the manager's A/B read): replay_on()'s answer
     bool gdp_replay_active() const { return replay_on(); }
+    // R2's fused decode chain's effective answer, named so gdp_layer's `fused` and the graph key read one value
+    // (speed-int-141's graph-key audit): the option's arm or the env's, vetoed by the env's off
+    bool gdp_fused_active() const;
     size_t weight_device_bytes() const;
     // the bound placement, each state part's card, and the bytes each member runtime's card holds (weights +
     // scratch; the flattened stages_ order - one per card a stage names, PLAN-nc-speed-ep)
@@ -254,6 +258,11 @@ private:
     void reserve_kernel_scratch();   // this host thread's kernel scratch on every stage card (cheap when held)
     uint64_t kscratch_gen_ = 0;
     int stage_first(int s) const { return stage_first_[(size_t) s]; }
+    // whether a decode step of this shape is captured as one CUDA / HIP graph and replayed (PLAN-nc-speed-graphs
+    // R1); false today - the DSA layer's n0 / position is still a host launch parameter, so a captured graph would
+    // bake the first step's n0 and replay it stale (nc_graph.hpp's header and REPORT-nc-speed-graphs.md name the
+    // work that unblocks it).  The cache, the key and the invalidation are real and tested (tests/graph_fake_test.cpp).
+    bool can_capture(int T, int width) const;
 
     sm::ModelConfig cfg_;
     NcOptions opt_;
@@ -284,6 +293,7 @@ private:
     // job 141: the lane's persistent workers (moe/moe_lane_pool.hpp), made at the first lane dispatch under
     // NEMOCHONK_LANE_POOL (off until a card measures it), destroyed with the model between steps
     std::unique_ptr<moe::LanePool> lane_pool_;
+    graph::GraphCache graph_cache_;   // the decode step's captured graphs (PLAN-nc-speed-graphs R1), keyed by shape
     std::vector<int32_t> host_tokens_;
     bool bound_ = false;
     bool mtp_on_ = false;

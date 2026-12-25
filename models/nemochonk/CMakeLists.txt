@@ -86,7 +86,7 @@ endif()
 # N0 libraries, model/nc_state.cpp the state parts' layout and views, model/nc_dev.cpp the memory seat,
 # model/register.cpp the registry entry; the composite ops one implementation per build - model/nc_ops_cpu.cpp
 # (the parity tests' backend) or model/nc_ops_gpu.cu (CUDA / HIP single source).
-set(NEMOCHONK_MODEL_SRC model/nc_dev.cpp model/nc_state.cpp model/nc_model.cpp model/nc_experts.cpp model/register.cpp)
+set(NEMOCHONK_MODEL_SRC model/nc_dev.cpp model/nc_state.cpp model/nc_model.cpp model/nc_experts.cpp model/nc_graph.cpp model/register.cpp)
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   list(APPEND NEMOCHONK_MODEL_SRC model/nc_ops_gpu.cu)
 else()
@@ -101,6 +101,10 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   target_compile_definitions(nemochonk_model PUBLIC NEMOCHONK_MODEL_GPU=1)
   target_include_directories(nemochonk_model PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(nemochonk_model PUBLIC ${_maya_gpu_runtime_target})
+  # PLAN-nc-ud-fast-routes: the native MMVQ family (src/kernels/cuda/native_mmvq.cu - the kernels
+  # nc_ops_gpu.cu's dense route lands on; the glimmer_kernels link's shape, models/glimmer/
+  # CMakeLists.txt)
+  target_link_libraries(nemochonk_model PUBLIC maya_kernels)
   if(MAYA_ENABLE_HIP)   # (the root's HIP GLOB covers src/ bench/ tests/ only)
     set_source_files_properties(model/nc_ops_gpu.cu PROPERTIES LANGUAGE HIP)
     target_link_libraries(nemochonk_model PRIVATE maya_hip_runtime)
@@ -212,6 +216,17 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(nemochonk_mm_il_table_test PRIVATE nemochonk_kernels)
   add_test(NAME nemochonk_mm_il_table_test COMMAND nemochonk_mm_il_table_test)
   set_tests_properties(nemochonk_mm_il_table_test PROPERTIES LABELS nemochonk)
+
+  # PLAN-nc-ud-fast-routes: the dense route's decision off card - mm_route.hpp (the family's acceptance
+  # set over glm_mmvq.hpp's route(), the gl-fast-routes merge's helper) per type x rows x card x
+  # alignment, the switch's off arm, the row groups and the consistency with the helper; no card, no
+  # GPU (the decision is the pure header model/nc_ops_gpu.cu's matmul / matmul_multi read).  The
+  # include directory is the root's (glm_mmvq.hpp lives under include/saguaro/kernels/)
+  add_executable(nemochonk_mm_route_test tests/mm_route_test.cpp)
+  target_include_directories(nemochonk_mm_route_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+  target_link_libraries(nemochonk_mm_route_test PRIVATE nemochonk_kernels)
+  add_test(NAME nemochonk_mm_route_test COMMAND nemochonk_mm_route_test)
+  set_tests_properties(nemochonk_mm_route_test PROPERTIES LABELS nemochonk)
 
   # PLAN-nc-speed-ep: the family's TP group Comm off card - nc_tp_comm.hpp (the port of gl-speed-tp's
   # GlmTpComm, saguaro/q1-gl-speed-tp) over a fake device layer whose copies move the bytes: the plan's
@@ -392,7 +407,7 @@ if(MAYA_BUILD_TESTS)
     # underneath), the Model's memory seat on the fake's per-card allocator: the CPU build only (a card build's
     # kernel libraries read real device memory)
     if(NOT (MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP))
-      set(NEMOCHONK_MODEL_FAKE_SRC model/nc_dev.cpp model/nc_state.cpp model/nc_model.cpp model/nc_experts.cpp model/nc_ops_cpu.cpp)
+      set(NEMOCHONK_MODEL_FAKE_SRC model/nc_dev.cpp model/nc_state.cpp model/nc_model.cpp model/nc_experts.cpp model/nc_graph.cpp model/nc_ops_cpu.cpp)
       add_executable(nemochonk_model_place_fake_test tests/model_place_fake_test.cpp ${NEMOCHONK_MODEL_FAKE_SRC})
       target_compile_definitions(nemochonk_model_place_fake_test PRIVATE NEMOCHONK_MODEL_GPU=1 NEMOCHONK_MODEL_FAKE=1)
       target_include_directories(nemochonk_model_place_fake_test PRIVATE ${PROJECT_SOURCE_DIR}/src/gpu/fake/compat
@@ -439,6 +454,19 @@ if(MAYA_BUILD_TESTS)
       add_test(NAME nemochonk_tp_kq_test COMMAND nemochonk_tp_kq_test)
       set_tests_properties(nemochonk_tp_kq_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures
                            LABELS nemochonk)
+      # PLAN-nc-speed-graphs step 3: the decode step's graph capture mechanism on gpu::fake - the cache's key,
+      # the re-capture on a key change, the invalidation a placement change calls, and the count / byte caps are
+      # backend-independent and are exercised here (the capturing itself is the manager's card A/B, see
+      # REPORT-nc-speed-graphs.md).  The fake backend's begin / launch are no-ops (nc_graph.cpp): this tests the
+      # cache, not the device.  Only nc_graph.cpp is compiled (the mechanism has no other dependency under the
+      # fake), so this needs no fixtures and no device library.
+      add_executable(nemochonk_graph_fake_test tests/graph_fake_test.cpp model/nc_graph.cpp)
+      target_compile_definitions(nemochonk_graph_fake_test PRIVATE NEMOCHONK_MODEL_FAKE=1)
+      target_include_directories(nemochonk_graph_fake_test PRIVATE ${PROJECT_SOURCE_DIR}/models
+                             ${PROJECT_SOURCE_DIR}/include)
+      target_link_libraries(nemochonk_graph_fake_test PRIVATE maya_warnings)
+      add_test(NAME nemochonk_graph_fake_test COMMAND nemochonk_graph_fake_test)
+      set_tests_properties(nemochonk_graph_fake_test PROPERTIES LABELS nemochonk)
     endif()
     # nc-mtp-second-file: the two-file layout on the tiny goldens - the main pack without the MTP block + the
     # MTP block's own GGUF (either name map) give the one-file pack's logits, entries, greedy stream and drafts
@@ -499,6 +527,16 @@ if(MAYA_BUILD_TESTS)
                                                                       maya_warnings)
     add_test(NAME nemochonk_mm_gemv_parity_device_test COMMAND nemochonk_mm_gemv_parity_device_test)
     set_tests_properties(nemochonk_mm_gemv_parity_device_test PROPERTIES LABELS nemochonk-device)
+    # PLAN-nc-ud-fast-routes: the native MMVQ route's values on a card - the accepted K-quants' dense rows
+    # through the model's own entries (NEMOCHONK_MMVQ=1) against the CPU core's dense_mm, the group walk's
+    # layout bitwise, and the IL kernels bitwise native_mmvq where the card's table has a cell.  It needs a
+    # card: label nemochonk-device, the manager runs it (a CPU-only build never registers it)
+    add_executable(nemochonk_mm_native_route_device_test tests/mm_native_route_device_test.cpp)
+    target_include_directories(nemochonk_mm_native_route_device_test PRIVATE ${_maya_gpu_include_directories})
+    target_link_libraries(nemochonk_mm_native_route_device_test PRIVATE nemochonk_model ${_maya_gpu_runtime_target}
+                                                                        maya_warnings)
+    add_test(NAME nemochonk_mm_native_route_device_test COMMAND nemochonk_mm_native_route_device_test)
+    set_tests_properties(nemochonk_mm_native_route_device_test PROPERTIES LABELS nemochonk-device)
   endif()
   # N0.5: the device kernels' bodies on the CPU (their own subdirectory: it compiles kernels/dsa.cu as C++)
   add_subdirectory(tests/device)

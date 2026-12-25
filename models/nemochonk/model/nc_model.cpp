@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -1129,6 +1130,12 @@ bool gdp_fused_env_off() {
 }
 }  // namespace
 
+// R2's fused decode chain's effective answer (gdp_layer's `fused`, and speed-int-141's graph key): the option's
+// arm or the env's, vetoed by the env's off - one place, so the key and the step cannot drift
+bool NcModel::gdp_fused_active() const {
+    return (opt_.gdp_fused || gdp_fused_env_on()) && !gdp_fused_env_off();
+}
+
 // cur (T, E) in the pass's row-major order; y (T, E) - the member's partial under a TP group (the pass's
 // in-pair all-reduce sums them).  Rows x w tokens: a read is one row; a decode step's rows all have the
 // step's width.  The layer runs position-major (position j's rows adjacent) so the conv and the recurrence
@@ -1208,7 +1215,7 @@ void NcModel::gdp_layer(int blk, int rank, const float* cur, float* y, std::vect
     // serialise the chunk into one block).  The fused step takes every step-loop shape but a window
     // over several rows (its window slots are one row's), which keeps the plain loop's per-position
     // copies.  Both entries decline what they do not cover, and a decline falls to the plain path.
-    const bool fused = (opt_.gdp_fused || gdp_fused_env_on()) && !gdp_fused_env_off();
+    const bool fused = gdp_fused_active();
     float* q = f(G_Q, (size_t) T * hd);
     float* kk = f(G_K, (size_t) T * rhd);
     float* vv = f(G_V, (size_t) T * rhv);
@@ -1640,6 +1647,7 @@ bool lane_pool_on() {
     if (g_lane_pool < 0) {
         const char* e = std::getenv("NEMOCHONK_LANE_POOL");
         g_lane_pool = e ? std::atoi(e) : 0;
+        if (g_lane_pool) std::fprintf(stderr, "nemochonk: NEMOCHONK_LANE_POOL on: the CPU lane keeps its workers\n");
     }
     return g_lane_pool != 0;
 }
@@ -2301,6 +2309,24 @@ sm::Status NcModel::prefill_logits(const sm::SeqView& row, std::span<const int32
     }
 }
 
+// Whether a decode step of this shape is captured as one graph and replayed (PLAN-nc-speed-graphs R1).  The
+// conditions a captured step needs are checked here; the one that is not yet met is named.  Until it is, the step
+// runs eagerly (decode()'s body lambda) - a graph is only an optimization, never a second arithmetic.
+bool NcModel::can_capture(int T, int width) const {
+    if (T <= 0 || width <= 0) return false;
+    if (!graph_cache_.supported()) return false;   // the CPU build / gpu::fake, or an sm_61 card (the P40)
+    if (!dev::on_device()) return false;
+    if (tap_) return false;   // a tap copies a seam to the host mid-step (nc_model.cpp's tap_ calls)
+    // The DSA layer's n0 / position is still a host launch parameter: attn_layer passes n0 to index_scores_i8,
+    // index_picks and mqa_i8 (nc_model.cpp:940-963), and mqa_i8 plans its split geometry sp from n0 + T
+    // (nc_ops_gpu.cu:497-503), so a captured graph would bake the first step's n0 and replay it stale as the
+    // context grows; the A_SCORE tile's width (nc) grows with the context too.  Capture is taken once n0 /
+    // positions move to device memory and the launch shapes are fixed at their maximum (the per-thread default
+    // stream makes the kernels' null-stream launches capturable; REPORT-nc-speed-graphs.md names the work and what
+    // the card A/B then measures).  Until then the step runs eagerly.
+    return false;
+}
+
 sm::Status NcModel::decode(const sm::Step& step, sm::StepOut& out) {
     if (!bound_) return sm::Status::fail("nemochonk: decode before bind");
     const int R = step.shape.rows, w = step.shape.width;
@@ -2326,13 +2352,30 @@ sm::Status NcModel::decode(const sm::Step& step, sm::StepOut& out) {
             rows[(size_t) r].off = r * w;
         }
         const int T = R * w;
-        pass(rows, step.tokens.data(), T, window, nullptr, false, nullptr);
-        const float* h = f(S_H, 0);
-        if (lw.width == w) {
-            head_into(h, const_cast<float*>(lw.rows), T);
-        } else {
-            for (int r = 0; r < R; ++r) head_into(h + (size_t) r * w * geo_.E, const_cast<float*>(lw.cell_at(r, 0)), w);
+        // The step's body: the layer walk and the head into the caller's window.  One lambda so the captured path
+        // and the eager path run the same code (PLAN-nc-speed-graphs R1: a graph is only an optimization over the
+        // eager step, never a second arithmetic).
+        auto body = [&] {
+            pass(rows, step.tokens.data(), T, window, nullptr, false, nullptr);
+            const float* h = f(S_H, 0);
+            if (lw.width == w) {
+                head_into(h, const_cast<float*>(lw.rows), T);
+            } else {
+                for (int r = 0; r < R; ++r)
+                    head_into(h + (size_t) r * w * geo_.E, const_cast<float*>(lw.cell_at(r, 0)), w);
+            }
+        };
+        // CUDA / HIP graph capture: the decode step as one graph per StepKey, replayed; re-captured
+        // on a key change; invalidated when the placement moves an expert (give_way / take_back, quiet's refill).
+        // can_capture() gates it - false today, the DSA layer's n0 / position is a host launch parameter (its
+        // comment) - so the eager path below is what runs until that moves to device memory.  A failed capture
+        // falls through to the eager path; the eager path is always correct.
+        if (can_capture(T, w)) {
+            const graph::StepKey key{T, w, ep_on(), pair_split_on(), gdp_fused_active(), gdp_replay_active()};
+            std::string err;
+            if (graph_cache_.run(key, nullptr, body, err)) return {};
         }
+        body();
         return {};
     } catch (const std::exception& e) {
         return sm::Status::fail(std::string("nemochonk decode: ") + e.what());
@@ -2440,7 +2483,10 @@ std::unique_ptr<sm::Model> make_model(const sm::ModelConfig& cfg) {
 }
 
 void NcModel::quiet() {
-    if (experts_) experts_->refill();   // the residency's quiet point: the hottest misses into the coldest slots
+    // the residency's quiet point: the hottest misses into the coldest slots.  A refill that swapped changes which
+    // experts are resident, so a layer may move between the on-card and the lane path - the captured graphs (when
+    // capture is on) are stale and re-capture on the next step (PLAN-nc-speed-graphs step 3).
+    if (experts_ && experts_->refill() > 0) graph_cache_.invalidate();
 }
 
 // book as used: the expert cache gives way to a conversation's growth (whole 32-slot chunks, coldest first:
@@ -2469,6 +2515,9 @@ uint64_t NcModel::give_way(int dev, uint64_t bytes) {
     const int64_t w_next = sw ? std::min<int64_t>(kStreamCap, std::max<int64_t>(sw->second, short_now + kExpertChunk)) : 0;
     const uint64_t widen = sw && w_next > sw->second ? (uint64_t) (w_next - sw->second) * 2 * sb + 2 * (2ull << 20) : 0;
     const size_t got = experts_->give_vram(dev, (size_t) ((bytes + widen + booked - 1) / booked * sb));
+    // give_vram turns the pair's EP off when the card goes short (NcExperts::ep_off) and moves experts: the captured
+    // graphs are stale and re-capture on the next step (PLAN-nc-speed-graphs step 3)
+    if (got) graph_cache_.invalidate();
     const uint64_t gave = got / sb * booked;
     if (!sw || !got) return gave;
     const int64_t w = std::min<int64_t>(kStreamCap, std::max<int64_t>(sw->second, experts_->cacheable(dev) -
@@ -2492,6 +2541,9 @@ uint64_t NcModel::take_back(int dev, uint64_t bytes) {
         if (x.first == dev) base = x.second;
     const uint64_t widened = sw && sw->second > base ? (uint64_t) (sw->second - base) * 2 * sb : 0;
     const size_t got = experts_->take_vram(dev, (size_t) ((bytes + widened) / booked * sb));
+    // take_vram turns the pair's EP back on once both pools hold every expert again (NcExperts::ep_on) and moves
+    // experts: the captured graphs are stale and re-capture on the next step (PLAN-nc-speed-graphs step 3)
+    if (got) graph_cache_.invalidate();
     uint64_t took = got / sb * booked;
     if (sw && got) {
         const int64_t w = std::min<int64_t>(sw->second, std::max<int64_t>(base, experts_->cacheable(dev) -

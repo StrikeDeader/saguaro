@@ -242,6 +242,9 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
 - **RAM given back to a growing conversation is only what it asks for,** saved read-aheads last. On Windows the turn
   captures and the parked pool are now capped by the PC's RAM as on Linux. `--update` keeps a speed setting when its
   off switch is set for the whole machine.
+- **NemoChonk and Muse Glimmer: faster routes, off until measured on a card.** `NEMOCHONK_MMVQ=1` runs the UD files'
+  Q4_K / Q5_K / Q6_K dense rows on QFN's kernels; `SAGUARO_GLM_GRAPHS=1` replays Glimmer's decode step as captured
+  graphs. Each says so in the log at load.
 
 ### Saguaro 1.4.0-beta (prerelease)
 

@@ -27,6 +27,7 @@
 // themselves and rows never meet (SCHED-1).
 #include "glm_model.hpp"
 
+#include "glm_graphs.hpp"
 #include "glm_mem.hpp"
 #include "glm_spec.hpp"
 
@@ -43,6 +44,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -58,6 +60,7 @@ namespace gl = ::glimmer::loader;
 namespace gm = ::glimmer::model;
 namespace mk = maya::kernels;
 namespace sm = saguaro::model;
+namespace gg = saguaro::model::glimmer::graphs;
 
 namespace {
 
@@ -172,8 +175,21 @@ struct Work {
     // the CPU slice's host staging
     std::vector<float> h_pre, h_part, h_act;
     std::vector<uint8_t> h_preq, h_actq;
+    // the graph route's pinned staging (glm_graphs.hpp): the append plan and the views, re-resolved every
+    // step into these - the captured memcpy nodes read them at replay, so they must be pinned and at a
+    // stable address (the reference's graph-stability note, UPSTREAM-glimmer.md:118-122: the views memcpy
+    // at glm_attn.cu:512-514).  Only the route uses them (graph_stage is set at bind when it is on); the
+    // direct path keeps the vectors above, untouched.
+    bool graph_stage = false;
+    void* views_pin = nullptr;   // [pin_cap * kv_n] GlmKvView
+    void* plan_pin = nullptr;    // [pin_cap] GlmAppendPlan
+    int64_t pin_cap = 0;
 
-    ~Work() { gm::pinned_free(pos); }
+    ~Work() {
+        gm::pinned_free(pos);
+        gm::pinned_free(views_pin);
+        gm::pinned_free(plan_pin);
+    }
     float* f(int b) const { return (float*) p[b]; }
 
     void host(int64_t m) {
@@ -182,6 +198,13 @@ struct Work {
             pos = nullptr;
             pos = (int64_t*) gm::pinned_alloc((size_t) m * sizeof(int64_t));
             pos_cap = m;
+        }
+        if (graph_stage && m > pin_cap) {
+            gm::pinned_free(views_pin);
+            gm::pinned_free(plan_pin);
+            views_pin = gm::pinned_alloc((size_t) m * (size_t) d.kv_n * sizeof(mk::GlmKvView));
+            plan_pin = gm::pinned_alloc((size_t) m * sizeof(gk::GlmAppendPlan));
+            pin_cap = m;
         }
         views_host.resize((size_t) m * (size_t) d.kv_n);
         plan_host.resize((size_t) m);
@@ -234,7 +257,9 @@ struct Work {
 bool fused_tp_switch() {
     static const bool on = [] {
         const char* v = std::getenv("GLM_TP_FUSE");
-        return v != nullptr && v[0] == '1';
+        const bool set = v != nullptr && v[0] == '1';
+        if (set) std::fprintf(stderr, "glimmer: GLM_TP_FUSE on: a card group's sums run as reduce-scatter + all-gather\n");
+        return set;
     }();
     return on;
 }
@@ -367,6 +392,16 @@ struct GlimmerModel::Impl {
         }
     }
     ~Impl() {
+        // the route's handles first, in QFN's order (graph.cpp:37-46: an exec's destroy BLOCKS until its
+        // launches completed - drain the cards, then destroy the execs, then the streams the members own).
+        // Guarded on the route being on: with it off there is nothing to drain or destroy (the walk
+        // device-syncs every entry, the cache is never filled, the members' streams are null), and the
+        // unconditional drain made the OFF path no longer the literal old code (REVIEW-RESULT's N4).
+        if (graph_route != gg::kGraphsOff) {
+            for (auto& mp : members) gm::sync_dev(mp->g.dev);
+            for (auto& cs : graph_cache) gm::graph_exec_destroy(cs.exec);
+            graph_cache.clear();
+        }
         drafter.reset();
         df2.reset();
         members.clear();
@@ -391,9 +426,12 @@ struct GlimmerModel::Impl {
         std::unique_ptr<gk::GlmTpComm> comm;
         DevBuf recv;                                // the comm's receive slots
         DevBuf sums;                                // the fused path's chunk-sum buffer (PLAN-gl-speed-collectives)
+        void* stream = nullptr;                     // the member's launch stream (the graph route; null direct)
         ~Member() {
             gm::set_device(g.dev);   // the buffers below free on their own card
             comm.reset();
+            gm::stream_destroy(stream);
+            stream = nullptr;
         }
     };
 
@@ -438,6 +476,28 @@ struct GlimmerModel::Impl {
     int cpu_type = -1;
     int64_t cpu_threads = 1;
     double cpu_ms = 0;
+
+    // ---- the graph route (glm_graphs.hpp; PLAN-gl-speed-graphs's technique 1) ------------------------
+    // The decode step's device work, captured per (member, segment, shape key) and replayed: the switch,
+    // the mode, the segment plan and the pure decisions are glm_graphs.hpp's (pinned by
+    // tests/glm_graphs_test.cpp); this is the model's half - the streams, the pinned staging, the capture
+    // / replay passes and the fallbacks.  The direct walk (walk()) above is untouched: the route OFF is
+    // today's path byte for byte (the A/B's old arm).
+    gg::GraphMode graph_route = gg::kGraphsOff;
+    std::vector<gg::SegSpec> segs;                  // the step's segment plan (bind; the placement is fixed)
+    std::vector<std::vector<int>> seg_xin;          // [member][segment] the residual state at its entry
+    std::vector<std::vector<int64_t>> splits_stage; // [member][member-local layer] this step's split counts
+    struct CapturedSeg {
+        void* exec = nullptr;
+        gg::GraphKey key;
+    };
+    std::vector<CapturedSeg> graph_cache;           // [segment * members + member]
+    uint64_t ws_gen = 0;                            // bumped when a workspace buffer re-bases (QFN's epoch)
+    int graph_fails = 0;                            // consecutive capture refusals (3 disables the route)
+    bool graphs_dead = false;                       // the route refused for this model; the walk serves
+    std::vector<int> tap_sources;                   // members whose taps copy feeds the drafter
+    int64_t staged_m = 0;                           // the m the staging / the bodies hold
+    float* logits_win = nullptr;                    // the step's logits window the head writes
 
     // the drafter
     std::unique_ptr<gk::Dflash2> df2;
@@ -784,10 +844,18 @@ struct GlimmerModel::Impl {
     }
 
     void grow(int64_t m) {
+        // the graph route's staleness (QFN's host_epoch's shape, generate.cpp:9498-9509): the captured
+        // graphs bake the buffers' bases, so a grow that re-bases them bumps the generation every key
+        // carries - a stale graph is re-captured, never replayed.  (The route's steps run on the owned
+        // buffers - run_graph_step never carves the step's ScratchView - so this is the only re-base.)
+        bool rebased = false;
         for (auto& mp : members) {
             gm::set_device(mp->g.dev);
+            const int64_t old = mp->w.cap;
             mp->w.owned(m);
+            if (mp->w.cap != old) rebased = true;
         }
+        if (rebased) ++ws_gen;
         build_comms(m);
         x_host.resize((size_t) m * (size_t) E);
         slot_parts.resize((size_t) m);
@@ -870,6 +938,54 @@ struct GlimmerModel::Impl {
                 return b;
             };
         }
+        // the graph route (PLAN-gl-speed-graphs's technique 1; glm_graphs.hpp names the decisions, its
+        // test pins them): the switch, the backend's facts, the placement - one answer for the binding.
+        // The streams are created here (blocking: the TP protocol's legacy-stream copies order on them -
+        // glm_mem.hpp's note) and the pinned staging rides the grow below.
+        {
+            const int sw = gg::graph_switch_value(std::getenv("SAGUARO_GLM_GRAPHS"));
+            int min_cc = 0;
+            for (size_t i = 0; i < placement.members.size(); ++i) {
+                const int cc = gm::device_cc(placement.members[i].dev);
+                if (i == 0 || cc < min_cc) min_cc = cc;
+            }
+            graph_route = gg::graph_mode(sw, gm::device_backend(), placement.cpu_slice(), gm::graphs_native(),
+                                         min_cc);
+            if (graph_route != gg::kGraphsOff) {
+                std::vector<int> stage_tp;
+                std::vector<int64_t> stage_layers;
+                for (const GlmStage& st : placement.stages) {
+                    stage_tp.push_back(st.tp);
+                    stage_layers.push_back(st.layer_end - st.layer_begin);
+                }
+                segs = gg::segment_plan((int) placement.stages.size(), stage_tp.data(), stage_layers.data(),
+                                        placement.cpu_slice());
+                if (segs.empty()) graph_route = gg::kGraphsOff;   // defensive: the plan refuses only what is off already
+                else std::fprintf(stderr, "glimmer: SAGUARO_GLM_GRAPHS on: the decode step replays captured graphs\n");
+                std::vector<int> member_stage;
+                for (const GlmMember& g : placement.members) member_stage.push_back(g.stage);
+                seg_xin = gg::segment_entry_xin(segs, member_stage);
+                graph_cache.assign(segs.size() * std::max<size_t>(1, placement.members.size()), CapturedSeg{});
+                splits_stage.assign(placement.members.size(), {});
+                for (size_t i = 0; i < placement.members.size(); ++i)
+                    splits_stage[i].assign((size_t) std::max<int64_t>(0, placement.members[i].layer_end -
+                                                                           placement.members[i].layer_begin), 0);
+                for (auto& mp : members) {
+                    gm::set_device(mp->g.dev);
+                    mp->w.graph_stage = true;
+                    mp->stream = gm::stream_create();
+                }
+                // the taps' sources: the stages whose range holds a tap layer (their front member's copy
+                // feeds the drafter's ring; the runner drains them before feed_drafter reads it)
+                for (const GlmStage& st : placement.stages) {
+                    bool has = false;
+                    for (int64_t il = st.layer_begin; il < st.layer_end; ++il)
+                        if (n_taps && tap_of_layer[(size_t) il] >= 0) has = true;
+                    if (has) tap_sources.push_back(st.members.front());
+                }
+            }
+        }
+
         // the planner-sized bind: the rows the plan guarantees x the widest step, allocated now (nothing
         // grows on the decode path for a step inside the plan)
         int64_t cap = kReadSub;
@@ -993,57 +1109,61 @@ struct GlimmerModel::Impl {
         }
     }
 
-    void attention(Member& mb, int64_t il, int64_t m) {
+    // One member's layer attention run, in the walk's order.  `stream` null is the direct path (the
+    // entries device-sync every launch); the graph route passes the member's stream, the pinned staging
+    // (graph_stage) and the split count the staging resolved (splits - the entry's policy reads the same
+    // staging, so the two agree; the graph bakes the value the key carries).
+    void attention(Member& mb, int64_t il, int64_t m, void* stream, bool graph_stage, int64_t splits) {
         Work& w = mb.w;
         const LayerW& W = mb.layers[(size_t) (il - mb.g.layer_begin)];
         const bool local = is_local[(size_t) il] != 0;
         const int64_t qd = w.d.qdim, kd = w.d.kdim;
         if (quant_path) {
             mk::qkv_gate(W.type_qkvg, W.w_q, W.w_gate, W.w_k, W.w_v, w.f(B_CUR), w.p[B_XQ], w.f(B_Q), w.f(B_GATE),
-                         w.f(B_KK), w.f(B_VV), E, qd, qd, kd, kd, m, nullptr);
+                         w.f(B_KK), w.f(B_VV), E, qd, qd, kd, kd, m, stream);
         } else {
-            mk::gemv(W.type_qkvg, W.w_q, w.f(B_CUR), w.f(B_Q), E, qd, m, nullptr);
-            mk::gemv(W.type_qkvg, W.w_gate, w.f(B_CUR), w.f(B_GATE), E, qd, m, nullptr);
-            mk::gemv(W.type_qkvg, W.w_k, w.f(B_CUR), w.f(B_KK), E, kd, m, nullptr);
-            mk::gemv(W.type_qkvg, W.w_v, w.f(B_CUR), w.f(B_VV), E, kd, m, nullptr);
+            mk::gemv(W.type_qkvg, W.w_q, w.f(B_CUR), w.f(B_Q), E, qd, m, stream);
+            mk::gemv(W.type_qkvg, W.w_gate, w.f(B_CUR), w.f(B_GATE), E, qd, m, stream);
+            mk::gemv(W.type_qkvg, W.w_k, w.f(B_CUR), w.f(B_KK), E, kd, m, stream);
+            mk::gemv(W.type_qkvg, W.w_v, w.f(B_CUR), w.f(B_VV), E, kd, m, stream);
         }
         stage_stores(mb, il, m);
         gk::GlmStepBufs bufs;
         bufs.q_normed = w.f(B_QN);
         bufs.k_normed = w.f(B_KN);
         bufs.views = (mk::GlmKvView*) w.p[B_VIEWS];
-        bufs.views_host = w.views_host.data();
+        bufs.views_host = graph_stage ? (mk::GlmKvView*) w.views_pin : w.views_host.data();
         bufs.plan = (gk::GlmAppendPlan*) w.p[B_PLAN];
-        bufs.plan_host = w.plan_host.data();
+        bufs.plan_host = graph_stage ? (gk::GlmAppendPlan*) w.plan_pin : w.plan_host.data();
         bufs.partials = w.f(B_PART);
         const mk::GlmAttnShapes shapes{m, w.d.heads, w.d.kv_n, hd};
         gk::glm_attn_decode_step(w.f(B_Q), w.f(B_KK), w.f(B_VV), w.f(B_GATE), W.q_norm, W.k_norm, w.pos, local,
                                  rope_base, eps, local ? w.rings.data() : nullptr, local ? nullptr : w.globals.data(),
-                                 shapes, local ? fmt.ring : fmt.global, 0, bufs, w.f(B_AOUT), w.f(B_GATED), nullptr,
-                                 nullptr);
+                                 shapes, local ? fmt.ring : fmt.global, splits, bufs, w.f(B_AOUT), w.f(B_GATED),
+                                 nullptr, stream);
         if (quant_path) {
-            mk::quantize_q8_1(w.f(B_GATED), w.p[B_GATEDQ], qd, m, nullptr);
-            mk::gemv_q(W.type_o, W.w_o, w.p[B_GATEDQ], w.f(B_Y), qd, E, m, nullptr);
+            mk::quantize_q8_1(w.f(B_GATED), w.p[B_GATEDQ], qd, m, stream);
+            mk::gemv_q(W.type_o, W.w_o, w.p[B_GATEDQ], w.f(B_Y), qd, E, m, stream);
         } else {
-            mk::gemv(W.type_o, W.w_o, w.f(B_GATED), w.f(B_Y), qd, E, m, nullptr);
+            mk::gemv(W.type_o, W.w_o, w.f(B_GATED), w.f(B_Y), qd, E, m, stream);
         }
     }
 
     // The card's FFN rows (after the first sandwich has written res / pre / preq).
-    void ffn_card(Member& mb, int64_t il, int64_t m) {
+    void ffn_card(Member& mb, int64_t il, int64_t m, void* stream) {
         Work& w = mb.w;
         const LayerW& W = mb.layers[(size_t) (il - mb.g.layer_begin)];
         const int64_t fn = w.d.f_n;
         if (quant_path) {
-            mk::gemv_q(W.type_up, W.w_up, w.p[B_PREQ], w.f(B_UP), E, fn, m, nullptr);
-            mk::gemv_q(W.type_gg, W.w_gg, w.p[B_PREQ], w.f(B_GT), E, fn, m, nullptr);
-            mk::swiglu(w.f(B_GT), w.f(B_UP), w.f(B_ACT), w.p[B_ACTQ], fn, m, nullptr);
-            mk::gemv_q(W.type_down, W.w_down, w.p[B_ACTQ], w.f(B_DOWN), fn, E, m, nullptr);
+            mk::gemv_q(W.type_up, W.w_up, w.p[B_PREQ], w.f(B_UP), E, fn, m, stream);
+            mk::gemv_q(W.type_gg, W.w_gg, w.p[B_PREQ], w.f(B_GT), E, fn, m, stream);
+            mk::swiglu(w.f(B_GT), w.f(B_UP), w.f(B_ACT), w.p[B_ACTQ], fn, m, stream);
+            mk::gemv_q(W.type_down, W.w_down, w.p[B_ACTQ], w.f(B_DOWN), fn, E, m, stream);
         } else {
-            mk::gemv(W.type_up, W.w_up, w.f(B_PRE), w.f(B_UP), E, fn, m, nullptr);
-            mk::gemv(W.type_gg, W.w_gg, w.f(B_PRE), w.f(B_GT), E, fn, m, nullptr);
-            mk::swiglu(w.f(B_GT), w.f(B_UP), w.f(B_ACT), nullptr, fn, m, nullptr);
-            mk::gemv(W.type_down, W.w_down, w.f(B_ACT), w.f(B_DOWN), fn, E, m, nullptr);
+            mk::gemv(W.type_up, W.w_up, w.f(B_PRE), w.f(B_UP), E, fn, m, stream);
+            mk::gemv(W.type_gg, W.w_gg, w.f(B_PRE), w.f(B_GT), E, fn, m, stream);
+            mk::swiglu(w.f(B_GT), w.f(B_UP), w.f(B_ACT), nullptr, fn, m, stream);
+            mk::gemv(W.type_down, W.w_down, w.f(B_ACT), w.f(B_DOWN), fn, E, m, stream);
         }
     }
 
@@ -1054,7 +1174,7 @@ struct GlimmerModel::Impl {
         const LayerW& W = mb.layers[(size_t) (il - mb.g.layer_begin)];
         if (quant_path) gm::d2h(w.h_preq.data(), w.p[B_PREQ], mk::q8_1_bytes(E, m));
         else gm::d2h(w.h_pre.data(), w.p[B_PRE], (size_t) m * (size_t) E * sizeof(float));
-        ffn_card(mb, il, m);   // asynchronous on a card: the CPU's share below runs beside it
+        ffn_card(mb, il, m, nullptr);   // asynchronous on a card: the CPU's share below runs beside it
         gk::CpuSliceStats stats;
         if (quant_path)
             gk::ffn_share_q(cpu_type, W.h_gg, W.h_up, W.h_down, w.h_preq.data(), w.h_actq.data(), w.h_part.data(), E,
@@ -1097,7 +1217,7 @@ struct GlimmerModel::Impl {
                 }
                 for (int mi : st.members) {
                     gm::set_device(M(mi).g.dev);
-                    attention(M(mi), il, m);
+                    attention(M(mi), il, m, nullptr, false, 0);
                 }
                 if (tp) all_reduce(st, B_Y, m);
                 for (int mi : st.members) {
@@ -1107,7 +1227,7 @@ struct GlimmerModel::Impl {
                     mk::sandwich(mb.w.f(B_Y), mb.w.f(mb.w.xin), W.post_attn_norm, W.ffn_norm, post_eps, eps,
                                  mb.w.f(B_RES), mb.w.f(B_PRE), quant_path ? mb.w.p[B_PREQ] : nullptr, E, m, nullptr);
                     if (placement.cpu_slice() && !tp) ffn_with_cpu(mb, il, m);
-                    else ffn_card(mb, il, m);
+                    else ffn_card(mb, il, m, nullptr);
                 }
                 if (tp) all_reduce(st, B_DOWN, m);
                 for (int mi : st.members) {
@@ -1158,25 +1278,33 @@ struct GlimmerModel::Impl {
 
     // The head over slots [first, first + n) into win (n cells x vocab): every last-stage member's vocab
     // rows, straight into the window on one card holding the whole head, else through its shard buffer.
-    void head_into(int64_t first, int64_t n, float* win) {
-        for (int mi : placement.stages.back().members) {
-            Member& mb = M(mi);
-            gm::set_device(mb.g.dev);
-            const float* h = mb.w.f(B_CUR) + (size_t) first * (size_t) E;
-            const bool direct = !mb.w.d.hwin;
-            float* out = direct ? win : mb.w.f(B_HWIN);
-            const int64_t vocab = direct ? V : mb.g.v_n;
-            if (quant_path) {
-                mk::quantize_q8_1(h, mb.w.p[B_HQ], E, n, nullptr);
-                gk::head_q(mb.type_head, mb.w_head, mb.w.p[B_HQ], out, E, vocab, n, 1, 0, vocab, logit_scale, softcap,
-                           nullptr);
-            } else {
-                gk::head(mb.type_head, mb.w_head, h, out, E, vocab, n, 1, 0, vocab, logit_scale, softcap, nullptr);
-            }
-            if (!direct)
+    // `stream` null is the direct path (the window gather synchronous); the graph route passes the
+    // member's stream (the gather an async 2D copy on it - captured with the segment).
+    void head_into_member(Member& mb, int64_t first, int64_t n, float* win, void* stream) {
+        gm::set_device(mb.g.dev);
+        const float* h = mb.w.f(B_CUR) + (size_t) first * (size_t) E;
+        const bool direct = !mb.w.d.hwin;
+        float* out = direct ? win : mb.w.f(B_HWIN);
+        const int64_t vocab = direct ? V : mb.g.v_n;
+        if (quant_path) {
+            mk::quantize_q8_1(h, mb.w.p[B_HQ], E, n, stream);
+            gk::head_q(mb.type_head, mb.w_head, mb.w.p[B_HQ], out, E, vocab, n, 1, 0, vocab, logit_scale, softcap,
+                       stream);
+        } else {
+            gk::head(mb.type_head, mb.w_head, h, out, E, vocab, n, 1, 0, vocab, logit_scale, softcap, stream);
+        }
+        if (!direct) {
+            if (stream)
+                gm::d2d_2d_async(win + mb.g.v0, (size_t) V * sizeof(float), out,
+                                 (size_t) mb.g.v_n * sizeof(float), (size_t) mb.g.v_n * sizeof(float), (size_t) n,
+                                 stream);
+            else
                 gm::d2d_2d(win + mb.g.v0, (size_t) V * sizeof(float), out, (size_t) mb.g.v_n * sizeof(float),
                            (size_t) mb.g.v_n * sizeof(float), (size_t) n);
         }
+    }
+    void head_into(int64_t first, int64_t n, float* win) {
+        for (int mi : placement.stages.back().members) head_into_member(M(mi), first, n, win, nullptr);
     }
 
     // Every position's taps into its row's drafter ring (rows' slots contiguous: [first, first + n)).
@@ -1219,6 +1347,362 @@ struct GlimmerModel::Impl {
             return;
         }
         grow(m);
+    }
+
+    // ---- the graph route's runner (PLAN-gl-speed-graphs's technique 1; glm_graphs.hpp names the
+    // decisions) ----------------------------------------------------------------------------------------
+    //
+    // The step's device work in SEGMENTS: the host-driven points stay on the host - the TP groups'
+    // all-reduces (GlmTpComm's push / complete), a stage boundary's hand-off (GlmHandoff's push /
+    // complete), embd_norm's host embedding read, the input copy, the drafter's own work - and every
+    // run between two of those is one graph per (member, segment, shape key), captured in QFN's shape
+    // (engines/qfn/src/core/mtp.cpp:1586-1604's finish_capture: begin / end / instantiate / upload) and
+    // re-captured when the baked facts move (engines/qfn/src/program/generate.cpp:9498-9509's
+    // graphs_stale: "the captured graphs bake the host bases; ... they are stale - refuse to replay
+    // them").  The bodies below are the walk's own calls in the walk's order, on the member's stream:
+    // the entries' null-stream device sync becomes a no-op (glimmer_linear.cu:66-72, glm_attn.cu:52-57),
+    // which is the technique's whole win - the ~1,190 sync'd launches a step (UPSTREAM-glimmer.md:63-71)
+    // become segment-graph launches plus the protocols' own data dependencies.  The walk above is
+    // untouched: the route OFF is today's path byte for byte (the A/B's old arm).
+
+    // The members a segment runs over: its stage's (the head: the last stage's - the plan's seg.stage).
+    std::vector<int> seg_members(const gg::SegSpec& seg) const {
+        return placement.stages[(size_t) seg.stage].members;
+    }
+
+    // The step's host staging (the plan's "the step's host reads move off the critical path"): per
+    // member, per layer, the append plan and the views resolved into the pinned staging - the same
+    // inline resolution the entries run (glm_store.hpp) - the global store's depth bookkeeping (the
+    // entry's, glm_attn.cu:500-503) and the split-count policy's answer per layer (the entry's step 5,
+    // glm_attn.cu:517-522).  Pure host work over host descriptors: no device sync anywhere in it.
+    void stage_step(int64_t m) {
+        for (auto& mp : members) {
+            Member& mb = *mp;
+            Work& w = mb.w;
+            const mk::GlmAttnShapes shapes{m, w.d.heads, w.d.kv_n, hd};
+            gk::GlmAppendPlan* const plan = (gk::GlmAppendPlan*) w.plan_pin;
+            mk::GlmKvView* const views = (mk::GlmKvView*) w.views_pin;
+            for (int64_t k = 0; k < (int64_t) mb.layers.size(); ++k) {
+                const int64_t il = mb.g.layer_begin + k;
+                stage_stores(mb, il, m);
+                const bool local = is_local[(size_t) il] != 0;
+                for (int64_t r = 0; r < m; ++r) {
+                    const bool ok = local ? gk::glm_ring_plan(w.rings[(size_t) r], shapes, w.pos[r], &plan[r])
+                                          : gk::glm_global_plan(w.globals[(size_t) r], shapes, w.pos[r], &plan[r]);
+                    if (!ok) throw std::runtime_error("glimmer: a step's position has no room in a K/V store");
+                }
+                if (!local) {
+                    for (int64_t r = 0; r < m; ++r) {   // the entry's depth bookkeeping, in its place
+                        const int64_t n = w.pos[r] + 1;
+                        if (w.globals[(size_t) r].n < n) w.globals[(size_t) r].n = n;
+                    }
+                }
+                if (local) gk::glm_ring_views(w.rings.data(), w.pos, shapes, m, views);
+                else gk::glm_global_views(w.globals.data(), shapes, m, views);
+                int64_t nsplits = 1;
+                for (int64_t u = 0; u < m * w.d.kv_n; ++u)
+                    nsplits = std::max(nsplits, mk::glimmer_attn_splits_for(views[u].len));
+                splits_stage[(size_t) mb.index][(size_t) k] = nsplits;
+            }
+        }
+    }
+
+    // One segment's body - the walk's calls, in the walk's order, on the member's stream.  The caller
+    // sets mb.w.xin to the segment's entry state first (seg_xin: a segment captured alone still reads
+    // the residual buffer the walk would have it read).
+    void seg_attention(Member& mb, const GlmStage& st, int64_t il, void* stream, bool taps) {
+        if (taps && n_taps && tap_of_layer[(size_t) il] >= 0) {
+            // the walk's taps gather (its :970-977), as one async 2D copy on the member's stream
+            Member& src = M(st.members.front());
+            Member& dm = M(placement.drafter_member);
+            const size_t row = (size_t) E * sizeof(float);
+            gm::set_device(src.g.dev);
+            gm::d2d_2d_async(dm.w.f(B_TAPS) + (size_t) tap_of_layer[(size_t) il] * (size_t) E,
+                             (size_t) (n_taps * E) * sizeof(float), src.w.p[src.w.xin], row, row, staged_m, stream);
+        }
+        const int64_t k = il - mb.g.layer_begin;
+        attention(mb, il, staged_m, stream, true, splits_stage[(size_t) mb.index][(size_t) k]);
+    }
+    void seg_sandwich1(Member& mb, int64_t il, void* stream) {
+        Work& w = mb.w;
+        const LayerW& W = mb.layers[(size_t) (il - mb.g.layer_begin)];
+        mk::sandwich(w.f(B_Y), w.f(w.xin), W.post_attn_norm, W.ffn_norm, post_eps, eps, w.f(B_RES), w.f(B_PRE),
+                     quant_path ? w.p[B_PREQ] : nullptr, E, staged_m, stream);
+        ffn_card(mb, il, staged_m, stream);
+    }
+    void seg_sandwich2(Member& mb, int64_t il, void* stream) {
+        Work& w = mb.w;
+        const LayerW& W = mb.layers[(size_t) (il - mb.g.layer_begin)];
+        const float* next_w = il + 1 < mb.g.layer_end ? mb.layers[(size_t) (il + 1 - mb.g.layer_begin)].attn_norm
+                                                      : mb.next_norm;
+        const int xout = w.xin == B_X ? B_X2 : B_X;
+        mk::sandwich(w.f(B_DOWN), w.f(B_RES), W.post_ffw_norm, next_w, post_eps, eps, w.f(xout), w.f(B_CUR),
+                     nullptr, E, staged_m, stream);
+        w.xin = xout;
+    }
+    // The hand-off's staging (the walk's boundary block, :1014-1034): the source stages its whole
+    // hand-off contiguous as the segment's last copies; the destination splits it into B_X / B_CUR as
+    // its first.  The push / complete stays on the host between the two segments (the protocol is the
+    // step's data dependency - glm_handoff.hpp's two phases).
+    void seg_handoff_out(Member& src, void* stream) {
+        const size_t act = (size_t) staged_m * (size_t) E * sizeof(float);
+        char* const hand = (char*) src.w.p[B_HAND];
+        gm::d2d_async(hand, src.w.p[src.w.xin], act, stream);
+        gm::d2d_async(hand + act, src.w.p[B_CUR], act, stream);
+    }
+    void seg_handoff_in(Member& dst, void* stream) {
+        const size_t act = (size_t) staged_m * (size_t) E * sizeof(float);
+        gm::d2d_async(dst.w.p[B_X], dst.w.p[B_HAND], act, stream);
+        gm::d2d_async(dst.w.p[B_CUR], (char*) dst.w.p[B_HAND] + act, act, stream);
+        dst.w.xin = B_X;
+    }
+
+    void run_segment(const gg::SegSpec& seg, int mi, void* stream) {
+        Member& mb = M(mi);
+        Work& w = mb.w;
+        const GlmStage& st = placement.stages[(size_t) seg.stage];
+        const int n_stages = (int) placement.stages.size();
+        switch (seg.kind) {
+            case gg::kSegWhole: {
+                // the whole step as one graph (the plan's phrase): the input norm, every layer, the head
+                mk::rms_norm(w.f(B_X), mb.layers[0].attn_norm, eps, E, staged_m, w.f(B_CUR), stream);
+                for (int64_t il = 0; il < n_layer; ++il) {
+                    seg_attention(mb, st, il, stream, true);
+                    seg_sandwich1(mb, il, stream);
+                    seg_sandwich2(mb, il, stream);
+                }
+                head_into_member(mb, 0, staged_m, logits_win, stream);
+                break;
+            }
+            case gg::kSegStage: {
+                if (seg.stage == 0)
+                    mk::rms_norm(w.f(B_X), mb.layers[0].attn_norm, eps, E, staged_m, w.f(B_CUR), stream);
+                else
+                    seg_handoff_in(mb, stream);
+                for (int64_t il = st.layer_begin; il < st.layer_end; ++il) {
+                    seg_attention(mb, st, il, stream, true);
+                    seg_sandwich1(mb, il, stream);
+                    seg_sandwich2(mb, il, stream);
+                }
+                if (seg.stage + 1 < n_stages) seg_handoff_out(mb, stream);
+                break;
+            }
+            case gg::kSegTpAttn: {
+                if (seg.stage == 0 && seg.layer == 0)
+                    mk::rms_norm(w.f(B_X), mb.layers[0].attn_norm, eps, E, staged_m, w.f(B_CUR), stream);
+                else if (seg.layer == 0 && seg.stage > 0)
+                    seg_handoff_in(mb, stream);
+                seg_attention(mb, st, st.layer_begin + seg.layer, stream, mi == (int) st.members.front());
+                break;
+            }
+            case gg::kSegTpFfn:
+                seg_sandwich1(mb, st.layer_begin + seg.layer, stream);
+                break;
+            case gg::kSegTpSandwich: {
+                seg_sandwich2(mb, st.layer_begin + seg.layer, stream);
+                // stage on the front member only: handoff_phase pushes from the front member's B_HAND
+                // (every member's residual is identical after the stage's all-reduces), so the other
+                // members' staging copies are redundant device work at every boundary - the walk stages
+                // from the front alone (:1127), so this keeps the two alike (REVIEW-RESULT's N3)
+                if (mi == (int) st.members.front() && seg.layer + 1 == st.layer_end - st.layer_begin &&
+                    seg.stage + 1 < n_stages)
+                    seg_handoff_out(mb, stream);
+                break;
+            }
+            case gg::kSegHead:
+                head_into_member(mb, 0, staged_m, logits_win, stream);
+                break;
+        }
+    }
+
+    // The hand-off's two phases (glm_handoff.hpp), minus the staging the segments carry: every push
+    // issued, then every one completed (the walk's block's protocol half, :1020-1029).
+    void handoff_phase(int si) {
+        Member& src = M(placement.stages[(size_t) si].members.front());
+        const std::vector<std::unique_ptr<gk::GlmHandoff>>& hs = handoffs[(size_t) si];
+        const size_t act = (size_t) staged_m * (size_t) E * sizeof(float);
+        char* const hand = (char*) src.w.p[B_HAND];
+        gm::set_device(src.g.dev);
+        for (size_t di = 0; di < hs.size(); ++di) {
+            Member& dst = M(placement.stages[(size_t) si + 1].members[di]);
+            if (!hs[di]->push(nullptr, dst.w.p[B_HAND], hand, 2 * act))
+                throw std::runtime_error("the stage hand-off's push refused on card " +
+                                         std::to_string(dst.g.dev));
+        }
+        for (size_t di = 0; di < hs.size(); ++di) {
+            Member& dst = M(placement.stages[(size_t) si + 1].members[di]);
+            if (!hs[di]->complete(nullptr))
+                throw std::runtime_error("the stage hand-off refused on card " + std::to_string(dst.g.dev));
+        }
+    }
+
+    // One segment's baked facts (QFN's host_epoch's shape): the step's cells, the segment's layers'
+    // split counts, the workspace generation, the logits window (the head-carrying segments).  The
+    // split counts ride exactly (graph_key_match memcmp's - a collision would replay a graph at the
+    // wrong split count, and the split count is the bits: glimmer_splitk.hpp's "the order is the
+    // contract"); the per-segment scope keeps a layer's split change to that layer's segments.
+    gg::GraphKey seg_key(const gg::SegSpec& seg, int mi, int64_t m, const void* logits) {
+        gg::GraphKey k;
+        k.m = m;
+        k.gen = ws_gen;
+        k.logits = (seg.kind == gg::kSegWhole || seg.kind == gg::kSegHead) ? logits : nullptr;
+        const GlmStage& st = placement.stages[(size_t) seg.stage];
+        const Member& mb = M(mi);
+        const int64_t base = mb.g.layer_begin;
+        switch (seg.kind) {
+            case gg::kSegWhole:
+                k.splits = splits_stage[(size_t) mi].data();
+                k.n_splits = (int) splits_stage[(size_t) mi].size();
+                break;
+            case gg::kSegStage:
+                k.splits = splits_stage[(size_t) mi].data() + (st.layer_begin - base);
+                k.n_splits = (int) (st.layer_end - st.layer_begin);
+                break;
+            case gg::kSegTpAttn: {
+                const int64_t il = st.layer_begin + seg.layer;
+                k.splits = splits_stage[(size_t) mi].data() + (il - base);
+                k.n_splits = 1;
+                break;
+            }
+            default:
+                break;   // the FFN / sandwich / head segments bake no split count
+        }
+        return k;
+    }
+
+    // The capture pass (QFN's session_capture's shape, session.cpp:598-702: capture once per shape, the
+    // replay launches): every segment whose key moved is re-captured, the matched ones kept.  A
+    // refusal - the card will not capture, or the body threw - is false: the caller falls back to the
+    // direct walk for the step (generate.cpp:9500-9505's company rule).
+    bool capture_segments(int64_t m, const void* logits) {
+        for (size_t i = 0; i < segs.size(); ++i) {
+            const gg::SegSpec& seg = segs[i];
+            for (int mi : seg_members(seg)) {
+                Member& mb = M(mi);
+                gm::set_device(mb.g.dev);
+                CapturedSeg& cs = graph_cache[i * (size_t) placement.n() + (size_t) mi];
+                const gg::GraphKey key = seg_key(seg, mi, m, logits);
+                if (cs.exec && gg::graph_key_match(cs.key, key)) continue;
+                gm::graph_exec_destroy(cs.exec);
+                cs.exec = nullptr;
+                mb.w.xin = seg_xin[(size_t) mi][i];   // the segment's entry state (the simulation's)
+                void* graph = nullptr;
+                void* exec = nullptr;
+                bool ok = gm::capture_begin(mb.stream);
+                if (ok) {
+                    bool body_ok = true;
+                    try {
+                        run_segment(seg, mi, mb.stream);
+                    } catch (...) {
+                        body_ok = false;
+                    }
+                    const bool ended = gm::capture_end(mb.stream, &graph);
+                    ok = body_ok && ended;
+                    if (ok) ok = gm::graph_instantiate(graph, &exec);
+                }
+                if (graph) gm::graph_destroy(graph);
+                if (!ok) return false;
+                // the explicit upload + the sync after it (mtp.cpp:1600-1602: the first launch's
+                // implicit one blocked behind a device-side spin)
+                gm::graph_upload(exec, mb.stream);
+                gm::stream_sync(mb.stream);
+                cs.exec = exec;
+                cs.key = key;
+            }
+        }
+        return true;
+    }
+
+    // The step on the route: staging, capture (once per shape), replay, the protocols between the
+    // segments, the drafter, the head.  A failure answer is the capture refusal the caller falls back
+    // on; a staging refusal throws (the direct walk refuses the same step the same way).
+    sm::Status run_graph_step(const sm::Step& step, sm::StepOut& out) {
+        const int64_t rows = (int64_t) step.rows.size(), w = step.shape.width;
+        const int64_t m = rows * w;
+        staged_m = m;
+        logits_win = const_cast<float*>(out.logits.rows);
+        // the workspace: the owned buffers (the route never carves the step's ScratchView - a carve
+        // re-bases per step and the captured graphs bake their bases; the owned buffers are grow-stable
+        // and the generation catches the grow)
+        grow(m);
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t c = 0; c < w; ++c)
+                set_slots(r * w + c, step.rows[(size_t) r].pos + c, step.rows[(size_t) r].kv.parts.data());
+        stage_step(m);
+        // the input: the host's embedding read + the copy (the walk's front loop, unchanged)
+        mk::embd_norm(type_embd, w_embd, step.tokens.data(), eps, E, m, x_host.data(), nullptr);
+        const size_t act = (size_t) m * (size_t) E * sizeof(float);
+        for (int mi : placement.stages.front().members) {
+            Member& mb = M(mi);
+            gm::set_device(mb.g.dev);
+            gm::h2d(mb.w.p[B_X], x_host.data(), act);
+            mb.w.xin = B_X;
+        }
+        if (graph_route == gg::kGraphsCapture) {
+            if (!capture_segments(m, out.logits.rows)) {
+                if (++graph_fails >= 3 && !graphs_dead) {
+                    graphs_dead = true;
+                    std::fprintf(stderr,
+                                 "glimmer: the decode step's graphs are off for this model (the capture "
+                                 "refused %d times running); the direct walk serves the steps\n",
+                                 graph_fails);
+                }
+                return sm::Status::fail("glimmer: the step's graph capture refused");
+            }
+            graph_fails = 0;
+        }
+        // the replay: the segments in plan order, the protocols between them (the walk's order).  The
+        // head segment is skipped here: the tail below launches it once, after the drafter's taps have
+        // landed - the walk's order (walk, feed_drafter, head); launching it in the loop as well paid
+        // the head GEMV twice per step in every multi-segment plan (REVIEW-RESULT's N2).
+        for (size_t i = 0; i < segs.size(); ++i) {
+            const gg::SegSpec& seg = segs[i];
+            if (seg.kind == gg::kSegHead) continue;
+            const GlmStage& st = placement.stages[(size_t) seg.stage];
+            for (int mi : seg_members(seg)) {
+                Member& mb = M(mi);
+                gm::set_device(mb.g.dev);
+                mb.w.xin = seg_xin[(size_t) mi][i];
+                if (graph_route == gg::kGraphsCapture) {
+                    gm::graph_launch(graph_cache[i * (size_t) placement.n() + (size_t) mi].exec, mb.stream);
+                } else {
+                    run_segment(seg, mi, mb.stream);   // streams-only: the body, direct on the stream
+                }
+            }
+            // the host protocol the segment is followed by (glm_graphs.hpp's seg_protocol - the same
+            // function the test pins): the TP all-reduces, and the stage boundary's hand-off - carried
+            // by kSegStage AND by a TP stage's last kSegTpSandwich (REVIEW-RESULT's F1: without the TP
+            // trigger the payload is staged and consumed but never pushed)
+            switch (gg::seg_protocol(seg, (int) placement.stages.size(), st.layer_end - st.layer_begin)) {
+                case gg::kProtoAllReduceY: all_reduce(st, B_Y, m); break;
+                case gg::kProtoAllReduceDown: all_reduce(st, B_DOWN, m); break;
+                case gg::kProtoHandoff: handoff_phase(seg.stage); break;
+                default: break;
+            }
+        }
+        // the tail: the whole-step plan's head is inside the graph - drain, then the drafter; the
+        // multi-segment plan's head comes last, after the drafter's taps have landed (the sources'
+        // streams drained - the copies crossed cards)
+        if (segs.back().kind == gg::kSegHead) {
+            if (df2 && !tap_sources.empty())
+                for (int mi : tap_sources) gm::sync_dev(M(mi).g.dev);
+            for (int64_t r = 0; r < rows; ++r) feed_drafter(step.rows[(size_t) r], r * w, w);
+            const size_t last = segs.size() - 1;
+            for (int mi : seg_members(segs[last])) {
+                Member& mb = M(mi);
+                gm::set_device(mb.g.dev);
+                mb.w.xin = seg_xin[(size_t) mi][last];
+                if (graph_route == gg::kGraphsCapture)
+                    gm::graph_launch(graph_cache[last * (size_t) placement.n() + (size_t) mi].exec, mb.stream);
+                else
+                    run_segment(segs[last], mi, mb.stream);
+            }
+        } else {
+            sync_all();   // the whole-step graph (the taps' copies included) has landed
+            for (int64_t r = 0; r < rows; ++r) feed_drafter(step.rows[(size_t) r], r * w, w);
+        }
+        sync_all();
+        return {};
     }
 
     sm::Status do_prefill(const sm::SeqView& row, std::span<const int32_t> chunk, sm::ReadCtx& rc) {
@@ -1264,6 +1748,18 @@ struct GlimmerModel::Impl {
             if (t < 0 || t >= V) return fail("token " + std::to_string(t) + " is outside the vocabulary");
         for (int64_t r = 0; r < rows; ++r)
             if (sm::Status st = check_row(step.rows[(size_t) r], w); !st.ok) return st;
+        // the graph route (PLAN-gl-speed-graphs's technique 1; glm_graphs.hpp names the decisions): the
+        // step's device work captured per shape and replayed.  A capture refusal falls back to the
+        // direct walk for this step (generate.cpp:9500-9505's company rule - a detour, not a restart);
+        // the route OFF is the walk below, untouched (the A/B's byte-identical arm).
+        if (graph_route != gg::kGraphsOff && !graphs_dead) {
+            try {
+                const sm::Status st = run_graph_step(step, out);
+                if (st.ok) return st;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "glimmer: the graph step fell back to the direct walk (%s)\n", e.what());
+            }
+        }
         workspace(step.scratch, m);
         for (int64_t r = 0; r < rows; ++r)
             for (int64_t c = 0; c < w; ++c)

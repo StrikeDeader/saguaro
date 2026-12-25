@@ -3744,7 +3744,8 @@ if(MAYA_BUILD_TESTS)
     add_executable(saguaro-model-fake app/model_host/tests/fake_main.cpp runtime/mem/src/part_memory_device.cpp
                    runtime/mem/src/backend_cuda.cpp models/nemochonk/model/nc_dev.cpp models/nemochonk/model/nc_state.cpp
                    models/nemochonk/model/nc_model.cpp models/nemochonk/model/nc_experts.cpp
-                   models/nemochonk/model/nc_ops_cpu.cpp models/nemochonk/model/register.cpp)
+                   models/nemochonk/model/nc_graph.cpp models/nemochonk/model/nc_ops_cpu.cpp
+                   models/nemochonk/model/register.cpp)
     target_compile_definitions(saguaro-model-fake PRIVATE NEMOCHONK_MODEL_GPU=1 NEMOCHONK_MODEL_FAKE=1)
     target_include_directories(saguaro-model-fake PRIVATE src/gpu/fake/compat src/gpu/fake ${CMAKE_CURRENT_SOURCE_DIR}/models
                                ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)

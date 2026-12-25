@@ -236,6 +236,16 @@ if(MAYA_BUILD_TESTS)
                          SKIP_RETURN_CODE 77 TIMEOUT 900)
   endif()
 
+  # PLAN-gl-speed-graphs's decision test: the graph route's pure half (glm_graphs.hpp's switch / mode /
+  # segment plan / key / entry-state simulation - the decisions glm_model.cpp's graph path takes), so it
+  # needs no device and runs in every build under the glimmer label (the glm_mmvq_route_test pattern).
+  # The device half (the captured graphs' own replay on a card) is the manager's card A/B,
+  # REPORT-gl-speed-graphs.md's.
+  add_executable(glm_graphs_test tests/glm_graphs_test.cpp)
+  target_link_libraries(glm_graphs_test PRIVATE glimmer_ref maya_warnings)
+  add_test(NAME glm_graphs_test COMMAND glm_graphs_test)
+  set_tests_properties(glm_graphs_test PROPERTIES LABELS glimmer)
+
   # GL0.5's kernel tests: the synthetic ones (incl. the runtime's sampler over the head's window) need
   # no fixtures; the golden-parity one reads the tiny goldens
   add_executable(glimmer_head_test tests/head_test.cpp)

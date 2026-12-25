@@ -29,6 +29,7 @@
 #include "saguaro/kernels/native_mmvq.hpp"  // the family the decode GEMVs route to (native_mmvq / IL)
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
@@ -348,7 +349,9 @@ void* routed_stream(void* stream) { return stream != nullptr ? stream : (void*) 
 bool glm_mmvq_on() {
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_GLM_MMVQ");
-        return v != nullptr && v[0] != '0';
+        const bool set = v != nullptr && v[0] != '0';
+        if (set) std::fprintf(stderr, "glimmer: SAGUARO_GLM_MMVQ on: the quantised products run on the MMVQ kernels\n");
+        return set;
     }();
     return on;
 }

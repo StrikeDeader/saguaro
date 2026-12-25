@@ -66,4 +66,33 @@ saguaro::exec::DeviceApi* device_api() {
     return &api;
 }
 
+// ---- the route's backend half (glm_graphs.hpp): the CPU backend has no graphs - the model's graph path
+// reads device_backend() / graph_backend() before any of these (glm_model.cpp's do_decode), so the refusals
+// below are the second line, never the first (the family's one-API-one-implementation-per-build rule).
+
+bool graph_backend() { return false; }
+
+int device_cc(int) { return 0; }
+
+bool graphs_native() { return false; }
+
+void* stream_create() { return nullptr; }
+void stream_destroy(void*) {}
+void stream_sync(void*) {}
+
+bool capture_begin(void*) { return false; }
+bool capture_end(void*, void**) { return false; }
+bool graph_instantiate(void*, void**) { return false; }
+bool graph_upload(void*, void*) { return false; }
+void graph_launch(void*, void*) { throw std::runtime_error("glimmer model: graph launch on the CPU backend"); }
+void graph_destroy(void*) {}
+void graph_exec_destroy(void*) {}
+
+void h2d_async(void* dst, const void* src, size_t bytes, void*) { h2d(dst, src, bytes); }
+void d2d_async(void* dst, const void* src, size_t bytes, void*) { d2d(dst, src, bytes); }
+void d2d_peer_async(void* dst, int, const void* src, int, size_t bytes, void*) { d2d(dst, src, bytes); }
+void d2d_2d_async(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t rows, void*) {
+    d2d_2d(dst, dpitch, src, spitch, width, rows);
+}
+
 }  // namespace glimmer::model

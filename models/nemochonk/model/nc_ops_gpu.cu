@@ -5,18 +5,23 @@
 // mtp.cu's rms norm and per-head attention launches, moe_gpu.cu's moe_gpu_run over the layer's buffer plan.
 // The element kernels here (add, scale, the int8 stores) run the libraries' inline quantizers (NEMOCHONK_HD),
 // one thread a value / a row: the Model's wiring, not tuned kernels (N1.2 owns the fusion).
+// The dense matmuls additionally carry the native MMVQ route (PLAN-nc-ud-fast-routes.md): the accepted
+// K-quants' rows (kernels/mm_route.hpp's decision over glm_mmvq.hpp's route()) onto native_mmvq's family -
+// NEMOCHONK_MMVQ, off until measured, off = today's path byte for byte (the route's own note at mmvq_on).
 #include "nemochonk/model/nc_ops.hpp"
 
 #include "nemochonk/kernels/dsa_device.hpp"
 #include "nemochonk/kernels/gdp.hpp"
 #include "nemochonk/kernels/gdp_chunk.hpp"
 #include "nemochonk/kernels/mm.hpp"
+#include "nemochonk/kernels/mm_route.hpp"
 #include "nemochonk/kernels/mqa_device.hpp"
 #include "nemochonk/model/nc_dev.hpp"
 #include "nemochonk/moe/moe_buffers.hpp"
 #include "nemochonk/moe/moe_act.hpp"
 #include "nemochonk/moe/moe_gpu.cuh"
 #include "nemochonk/mtp/mtp.hpp"
+#include "saguaro/kernels/native_mmvq.hpp"
 #if NEMOCHONK_MMQ
 #include "saguaro/prefill/moe_mmq.hpp"
 #endif
@@ -24,6 +29,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <type_traits>
 #include <stdexcept>
@@ -35,6 +41,9 @@
 namespace nemochonk::model::ops {
 
 namespace k = nemochonk::kernels;
+namespace mmr = nemochonk::kernels::mm_route;   // the dense route's decision (kernels/mm_route.hpp)
+namespace gmm = maya::kernels::glm_mmvq;        // the route helper this family reuses (glm_mmvq.hpp)
+namespace nm = maya::kernels;                   // the native MMVQ family the route lands on (native_mmvq.hpp)
 
 namespace {
 
@@ -123,11 +132,150 @@ bool mm_type(uint32_t t, k::MmWeight& w) {
     return true;
 }
 
+// ---- the native MMVQ route (PLAN-nc-ud-fast-routes.md): the UD files' K-quants' dense rows onto the
+// native family.  The decision is kernels/mm_route.hpp's (the family's acceptance set over
+// glm_mmvq.hpp's route() - the gl-fast-routes merge's helper, reused not written twice); this is the
+// backend's wiring - the switch, the card's compute capability, the q8_1 image's scratch - and the
+// launches the route's answer names.  The call shape is QFN's (engines/qfn/src/core/verify.cpp:1784-
+// 1804's quant_in and :1812-1826's mm lambda: quantise once, then native_mmvq, or
+// native_q8_1_interleave + native_mmvq_il where the rows-a-warp table says the interleaved kernel
+// takes the shape; the wide window's column groups of 8 are the same file's mmvq_columns :1386-1395,
+// kVerifyMaxT = 8 at engines/qfn/include/saguaro_qfn/kernels/verify_kernels.hpp:22, and the one-column
+// shape is engines/qfn/src/core/layer.cpp:211-213); the row-group walk is gl-fast-routes' gemv_q's
+// (src/kernels/cuda/glimmer_linear.cu).
+//
+// NEMOCHONK_MMVQ: the one switch (the plan's "behind the existing NemoChonk switch if one fits, else
+// one new switch, default OFF until measured" - none of the family's fits: NEMOCHONK_MMVQ_IL is the
+// family kernels' rows-a-warp table, NEMOCHONK_MMQ the Q8_0 prompt-chunk route).  Unset or =0 keeps
+// today's path byte for byte - the K-quants refused at bind as today, the Q8_0 / F32 / BF16 rows on
+// the family's own kernels exactly as today; any other value routes.  gl-fast-routes' glm_mmvq_on's
+// shape (src/kernels/cuda/glimmer_linear.cu).  One reader for the whole route - mat_supported's
+// acceptance and matmul / matmul_multi's walk ask it rather than reading the environment again.
+bool mmvq_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("NEMOCHONK_MMVQ");
+        const bool set = v != nullptr && v[0] != '0';
+        if (set) std::fprintf(stderr, "nemochonk: NEMOCHONK_MMVQ on: the K-quant dense rows run on the MMVQ kernels\n");
+        return set;
+    }();
+    return on;
+}
+
+// This device's compute capability for the tables (major * 10 + minor), per device ordinal; 0 off
+// CUDA - the HIP build has no IL kernel (native_mmvq.hpp's note, QFN's own rule), so a HIP card's
+// route answer is native_mmvq's multi-column kernels (the 9070 XT's answer, glm_mmvq.hpp's gfx1201
+// note).  gl-fast-routes' device_cc (src/kernels/cuda/glimmer_linear.cu) and kernels/mm.cu's il_cc's
+// shape; the query is idempotent and the race benign (mm.cu's note).
+int route_cc() {
+#if defined(__HIPCC__)
+    return 0;
+#else
+    static int cc[16] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 0;
+    if (cc[dev] == 0) {
+        int maj = 0, mnr = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            cudaGetLastError();
+            return 0;
+        }
+        cc[dev] = maj * 10 + mnr;
+    }
+    return cc[dev];
+#endif
+}
+
+// The stream a routed call enqueues on: the caller's, or the legacy one when the caller passed null
+// (native_mmvq's contract: an explicit non-null stream, native_mmvq.hpp:11 - this file's launches ride
+// the null stream, and cudaStreamLegacy orders them the same way).  gl-fast-routes' routed_stream
+// (src/kernels/cuda/glimmer_linear.cu).
+void* routed_stream(void* stream) { return stream != nullptr ? stream : (void*) cudaStreamLegacy; }
+
+// The route's scratch, per card: the round's q8_1 image, the IL copy and the staging for matmul_multi's
+// strided segments.  Had only when the switch is on (off = today's path byte for byte); grow-only,
+// reserved at bind then (kernel_scratch_reserve books the shape's widest, so a captured step allocates
+// nothing - the mmq_dev_ pattern beside it); the on-demand growth in the walk is the fallback for a
+// shape the booking did not cover.
+struct RouteScratch {
+    dev::Buf q8_1, il, stage;
+};
+RouteScratch route_scratch_[kMaxCards];
+RouteScratch& route_scr(int d) {
+    if (d < 0 || d >= kMaxCards)
+        throw std::runtime_error("nemochonk model: card index past the route scratch table");
+    return route_scratch_[d];
+}
+
+// The round's q8_1 image: x (rows, n_in) quantised once for every weight the call reads (QFN's
+// quant_in's shape: column groups of kVerifyMaxT = 8 - native_quantize_q8_1's ncols contract is 1..8 -
+// into the one packed image, row j's blocks at j * n_in / 32, native_mmvq.hpp:17).  The card's
+// scratch, grown on demand.
+const uint8_t* route_quantise(const float* x, int64_t rows, int64_t n_in, void* stream) {
+    RouteScratch& R = route_scr(dev::current_device());
+    const size_t xr = nm::native_q8_1_bytes((int) n_in, 1);
+    R.q8_1.grow((size_t) rows * xr);
+    uint8_t* const xq = R.q8_1.as<uint8_t>();
+    void* const s = routed_stream(stream);
+    for (int64_t c0 = 0; c0 < rows; c0 += 8) {
+        const int64_t m = rows - c0 < 8 ? rows - c0 : 8;
+        nm::native_quantize_q8_1(x + (size_t) c0 * (size_t) n_in, xq + (size_t) c0 * xr, (int) n_in, (int) m,
+                             (cudaStream_t) s);
+    }
+    return xq;
+}
+
+// One mat's routed walk over the q8_1 image: a call of more than kRouteMaxRows rows runs in ROW
+// GROUPS of route_group()'s size (gl-fast-routes step 1's widening, glm_mmvq.hpp's note - the native
+// family's column ceiling is 8), each group's own route() answer deciding its launch: 2..4 rows take
+// the interleaved kernel where the card's table has a cell (QFN's shape, verify.cpp:1812-1825:
+// native_q8_1_interleave's copy of the group's blocks, then native_mmvq_il), the rest native_mmvq's
+// multi-column kernels.  The output layout is unchanged: group g's rows land at y + r0 * ldy
+// (native_mmvq's own column contract: output column j is y + j * n_out, native_mmvq.hpp:17-18).  ldy
+// past n_out (matmul_multi's strided segments) stages the call's rows and copies them in -
+// matmul_multi's own fallback's shape.
+void route_walk(const Mat& m, const uint8_t* xq, float* y, int64_t ldy, int64_t rows, void* stream) {
+    void* const s = routed_stream(stream);
+    const int64_t xr = (int64_t) nm::native_q8_1_bytes((int) m.in, 1);
+    const int cc = route_cc();
+    RouteScratch& R = route_scr(dev::current_device());
+    float* yw = y;
+    if (ldy != m.out) {
+        R.stage.grow((size_t) rows * (size_t) m.out * sizeof(float));
+        yw = R.stage.as<float>();
+    }
+    try {
+        for (int64_t r0 = 0; r0 < rows; r0 += gmm::route_group(rows)) {
+            const int64_t rc = rows - r0 < gmm::route_group(rows) ? rows - r0 : gmm::route_group(rows);
+            const gmm::Route route = mmr::route(true, cc, m.type, rc, m.in, m.out);
+            const uint8_t* const xg = xq + (size_t) r0 * (size_t) xr;
+            float* const yg = yw + (size_t) r0 * (size_t) m.out;
+            if (route == gmm::kMmvqIl) {
+                const size_t ilb = nm::native_q8_1_il_bytes((int) m.in, (int) rc);
+                R.il.grow(ilb);
+                uint8_t* const xil = R.il.as<uint8_t>();
+                nm::native_q8_1_interleave(xg, xil, (int) m.in, (int) rc, (cudaStream_t) s);
+                nm::native_mmvq_il((int) m.type, m.w, xg, xil, yg, (int) m.in, (int) m.out, (int) rc,
+                                   (cudaStream_t) s);
+            } else {
+                nm::native_mmvq((int) m.type, m.w, xg, yg, (int) m.in, (int) m.out, (int) rc, (cudaStream_t) s);
+            }
+        }
+    } catch (const std::exception& e) {
+        throw std::runtime_error(std::string("nemochonk model: the native MMVQ route: ") + e.what());
+    }
+    if (yw != y) dev::copy2d(y, (size_t) ldy * 4, yw, (size_t) m.out * 4, (size_t) m.out * 4, (size_t) rows);
+}
+
 }  // namespace
 
 bool mat_supported(uint32_t type) {
     k::MmWeight w;
-    return mm_type(type, w);
+    if (mm_type(type, w)) return true;
+    // the native route's types (PLAN-nc-ud-fast-routes.md): the accepted K-quants load when the route
+    // is on - the route is their card kernel (matmul's routed walk reads their GGUF blocks unmodified);
+    // off, they are refused at bind as today ("no dense matmul on this backend")
+    return mmvq_on() && mmr::accepted(type);
 }
 
 #if NEMOCHONK_MMQ
@@ -214,6 +362,23 @@ void matmul(const Mat& m, const float* x, float* y, int64_t rows) {
             return;
         }
 #endif
+    // the native MMVQ route (PLAN-nc-ud-fast-routes.md): the accepted K-quants' dense rows onto the
+    // native family - the activation quantised once (QFN's quant_in's shape), the call walked in row
+    // groups, each group's own route() answer deciding its launch.  The first group's answer decides
+    // the call (the gates - the switch, the type, n_in's block alignment - do not depend on the row
+    // count, glm_mmvq.hpp's note); a shape the route declines (n_in past the type's block) has no
+    // kernel here either, and names the shape rather than throwing the generic line.
+    if (mmvq_on() && mmr::accepted(m.type)) {
+        if (mmr::route(true, route_cc(), m.type, gmm::route_group(rows), m.in, m.out) != gmm::kOldKernel) {
+            const uint8_t* const xq = route_quantise(x, rows, m.in, nullptr);
+            route_walk(m, xq, y, m.out, rows, nullptr);
+            return;
+        }
+        throw std::runtime_error("nemochonk model: ggml type " + std::to_string(m.type) + " at n_in " +
+                                 std::to_string(m.in) +
+                                 " cannot take the native route (n_in must be a multiple of the type's block)"
+                                 " and the GPU dense path is F32 / BF16 / Q8_0");
+    }
     k::MmWeight w;
     if (!mm_type(m.type, w))
         throw std::runtime_error("nemochonk model: no device matmul for ggml type " + std::to_string(m.type) +
@@ -232,10 +397,30 @@ void release_scratch() {
     ep_release();
     for (int d = 0; d < kMaxCards; ++d) act_arena(d) = ActArena{};
     mmq_release();
+    for (int d = 0; d < kMaxCards; ++d) route_scratch_[d] = RouteScratch{};
 }
 
 void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows) {
     if (rows <= 0) return;
+    // the native MMVQ route's group (PLAN-nc-ud-fast-routes.md): a group of accepted K-quant weights
+    // over one input - the activation quantised once for the group (qkv_gate's shape,
+    // src/kernels/cuda/glimmer_linear.cu: quantise once, every projection reading that one buffer,
+    // the route's answer each projection's own), each weight's own row-group walk over the one image.
+    // The group's weights must all be accepted and share the input width; anything else keeps today's
+    // path (the per-weight matmul below, each of which routes on its own when it can).
+    if (mmvq_on() && n > 0) {
+        bool all = true;
+        for (int i = 0; i < n && all; ++i)
+            all = mmr::accepted(outs[i].m->type) && outs[i].m->in == outs[0].m->in;
+        if (all && mmr::route(true, route_cc(), outs[0].m->type, gmm::route_group(rows), outs[0].m->in,
+                              outs[0].m->out) != gmm::kOldKernel) {
+            const uint8_t* const xq = route_quantise(x, rows, outs[0].m->in, nullptr);
+            for (int i = 0; i < n; ++i)
+                route_walk(*outs[i].m, xq, outs[i].y,
+                           outs[i].ldy ? outs[i].ldy : outs[i].m->out, rows, nullptr);
+            return;
+        }
+    }
     bool same = n <= k::kMmSegMax;
     for (int i = 0; i < n && same; ++i) same = outs[i].m->type == moe::kTypeQ8_0 && outs[i].m->in == outs[0].m->in;
 #if NEMOCHONK_MMQ
@@ -810,6 +995,16 @@ size_t nc_kernel_scratch_bytes(int dev, const KernelScratchShape& s) {
     b += k::gdp_chunk_ws_bytes(s.rows, s.gdp_rh, (k::GdpChunkTier) s.gdp_tier);
     b += (size_t) s.rows * sizeof(int) + mqa_ws_bytes(s);
     b += (size_t) s.rows * (size_t) s.mm_out * sizeof(float);   // matmul_multi's staging
+    // the native route's scratch (PLAN-nc-ud-fast-routes.md): the q8_1 image at the shape's widest,
+    // the IL copy and the route's staging for matmul_multi's strided segments - booked only when the
+    // switch is on (off = today's path byte for byte; gl-fast-routes 3f2bb09302's shape) and the
+    // shape could route at all (the route's own 256 block alignment, glm_mmvq.hpp's route(); the
+    // walk's on-demand growth is the fallback for what the booking does not cover)
+    if (mmvq_on() && s.rows > 0 && s.mm_in > 0 && s.mm_in % 256 == 0) {
+        b += (size_t) s.rows * nm::native_q8_1_bytes((int) s.mm_in, 1);
+        b += nm::native_q8_1_il_bytes((int) s.mm_in, 4);
+        b += (size_t) s.rows * (size_t) s.mm_out * sizeof(float);
+    }
 #if NEMOCHONK_MMQ
     if (s.rows >= kMmqMinRows && s.mm_in % 256 == 0)
         b += maya::prefill::mmq::q8_bytes(s.rows, s.mm_in) + (size_t) (s.rows + maya::prefill::mmq::IDS_PAD) * 4 + 16;
@@ -840,6 +1035,16 @@ bool kernel_scratch_reserve(int dev, const KernelScratchShape& s) {
         if (!M.ctx) M.ctx = new maya::prefill::mmq::Context();
     }
 #endif
+    // the native route's scratch (PLAN-nc-ud-fast-routes.md): the q8_1 image and the IL copy at the
+    // shape's widest, and the route's staging - reserved only when the switch is on (off = today's
+    // path byte for byte) so a step allocates nothing (the walk's on-demand growth is the fallback
+    // for a shape the booking did not cover)
+    if (mmvq_on() && s.rows > 0 && s.mm_in > 0 && s.mm_in % 256 == 0) {
+        RouteScratch& R = route_scratch_[dev];
+        R.q8_1.grow((size_t) s.rows * nm::native_q8_1_bytes((int) s.mm_in, 1));
+        R.il.grow(nm::native_q8_1_il_bytes((int) s.mm_in, 4));
+        R.stage.grow((size_t) s.rows * (size_t) s.mm_out * sizeof(float));
+    }
     return ok;
 }
 
