@@ -233,7 +233,7 @@ def plan(a, arms: list) -> list:
         bad.append("--leave-mib is under 3200: too near the 2.5 GiB floor")
     for arm, exe in (("new", os.environ.get("SAGUARO_TEST_EXE")), ("base", a.base_exe)):
         if arm in arms and not (exe and Path(exe).exists()):
-            bad.append(f"no engine for {arm} ({'SAGUARO_TEST_EXE' if arm == 'new' else '--base-exe'})")
+            bad.append(f"no engine for {arm}: " + ("set SAGUARO_TEST_EXE" if arm == "new" else "--base-exe is missing"))
     try:
         tc = cardrun.test_config(cfg, Path(a.out), a.port)
         print(f"port {a.port}, folder {Path(a.out).resolve()}\nargs {' '.join(map(str, tc['args']))}")

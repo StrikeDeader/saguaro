@@ -2281,7 +2281,12 @@ tools/test_ds4_w4a8_switch.py	SAGUARO_DS4_MXFP4_WMMA_FP8
 tools/test_ds4_w4a8_switch.py	SAGUARO_DS4_NO_LIGHT
 tools/test_ds4_w4a8_switch.py	SAGUARO_DS4_NO_TC
 tools/test_iq_pack.py	SAGUARO_GGUF_PY
+tools/test_names_scan.py	SAGUARO_AFTER_GLOB_COMMENT
+tools/test_names_scan.py	SAGUARO_AFTER_STRING_GLOB
 tools/test_names_scan.py	SAGUARO_COMMENTED_OUT
+tools/test_names_scan.py	SAGUARO_FIXTURE_METAL
+tools/test_names_scan.py	SAGUARO_FIXTURE_MODELS
+tools/test_names_scan.py	SAGUARO_FIXTURE_RUNTIME
 tools/test_names_scan.py	SAGUARO_PY_READ
 tools/test_names_scan.py	SAGUARO_REAL_READ
 tools/test_rename_upstream.py	SAGUARO_DS4_PROMPT_SKIP
