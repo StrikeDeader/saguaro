@@ -504,7 +504,7 @@ void SessionDir::writer_loop() {
             if (!flushing_ && over_budget_locked()) {
                 SessionTurnJob j = std::move(turn_jobs_.front());
                 turn_jobs_.pop_front();
-                j.track->gapped = true;
+                j.track->gap(j.seq);
                 char b[240];
                 std::snprintf(b, sizeof b, "turn save (%s) dropped: the day's write budget (%.1f GiB) is spent; "
                                  "the conversation's next save re-bases on its file", j.label.c_str(),
@@ -622,7 +622,7 @@ void SessionDir::write_turn(SessionTurnJob job) {
         // save-tuning: a save the policy refuses leaves the track gapped - the conversation's next capture
         // re-bases on the file's last landed save instead of continuing a chain that never landed
         if (o_.turn_save_min_tokens > 0 && job.turn->meta.live.ids.size() < o_.turn_save_min_tokens) {
-            job.track->gapped = true;
+            job.track->gap(job.seq);
             say("turn save (" + job.label + ") dropped: shorter than " + std::to_string(o_.turn_save_min_tokens) +
                 " tokens (SAGUARO_TURN_SAVE_MIN_TOKENS); its next turn is saved when it is longer");
             note_locked("turn_dropped", job.turn->meta.live.ids.size(), 0, 0, "min tokens");
@@ -630,7 +630,7 @@ void SessionDir::write_turn(SessionTurnJob job) {
             return;
         }
         if (over_budget_locked()) {
-            job.track->gapped = true;
+            job.track->gap(job.seq);
             char b[240];
             std::snprintf(b, sizeof b, "turn save (%s) dropped: the day's write budget (%.1f GiB) is spent; "
                              "the conversation's next save re-bases on its file", job.label.c_str(),
@@ -655,16 +655,22 @@ void SessionDir::cancel_turn(SessionTurnTrack* track, const char* why, bool only
         // a due save is left to the writer (it is about to land, or lands now); only the write-behind ones go
         if (it->track.get() == track && it->due > now && (!only_deltas || it->turn->delta())) {
             note_locked("turn_dropped", it->turn->meta.live.ids.size(), 0, 0, why);
+            track->gap(it->seq);   // the file holds only what landed: the next capture re-bases on it
             it = turn_jobs_.erase(it);
             dropped = true;
         } else {
             ++it;
         }
     }
-    if (dropped) {
-        track->gapped = true;   // the file holds only what landed: the next capture re-bases on it
-        cv_.notify_all();
-    }
+    if (dropped) cv_.notify_all();
+}
+
+uint64_t SessionDir::whole_on_its_way(const SessionTurnTrack* track) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    uint64_t seq = turn_writing_ && turn_writing_track_ == track && !turn_writing_->delta() ? turn_writing_seq_ : 0;
+    for (const SessionTurnJob& j : turn_jobs_)
+        if (j.track.get() == track && !j.turn->delta()) seq = std::max(seq, j.seq);
+    return seq;
 }
 
 void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
@@ -735,6 +741,8 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
     if (!extend) path = (fs::path(o_.dir) / random_name(kSessionLogExt)).string();
     turn_busy_ = true;
     turn_writing_ = j.turn;
+    turn_writing_track_ = j.track.get();
+    turn_writing_seq_ = j.seq;
     const bool paced = !flushing_;   // (the stop's flush is not paced: read under the lock, used after the write)
     lk.unlock();
     SessionWriteOptions wo = write_options();
@@ -756,6 +764,7 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
     turn_writing_.reset();
     turn_taken_.reset();
     turn_taken_track_.reset();
+    turn_writing_track_ = nullptr;
     if (ok) {
         note_rate_locked(ls.written_bytes, ms / 1000.0);
         // (the file moved on: every track naming it - this job's own and any other place's - takes its commit;
@@ -767,7 +776,7 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
         j.track->written_seq = j.seq;
         j.track->saved_tokens = (int64_t) meta.live.ids.size();
         j.track->broken = false;
-        j.track->gapped = false;   // save-tuning: the file holds this save now - the gap is closed
+        j.track->gapped = j.track->dropped_seq.load() > j.seq;   // save-tuning: closed, but for a capture after this one
         char b[400];
         std::snprintf(b, sizeof b, "turn save (%s): %zu tokens, %llu MiB written, %llu MiB already in its file, %llu MiB "
                       "hashed, %llu MiB compared with its file, %.0f ms in the background; the capture took the "

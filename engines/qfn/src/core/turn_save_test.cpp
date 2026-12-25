@@ -327,6 +327,45 @@ int main() {
             for (const auto& e : events) if (e.find(w) != std::string::npos) return true;
             return false;
         };
+        // turns that follow each other within the delay: the first save, whole, still waits when the second turn's
+        // delta is dropped - the third turn's continues the waiting one instead of a second whole capture
+        {
+            SessionDir::Options o5 = o2;
+            o5.dir = (fs::path(o2.dir) / "waiting").string();
+            fs::create_directories(o5.dir);
+            SessionDir sd(o5);
+            sd.open();
+            Live live5;
+            live5.turn(0, 3000, 6);
+            auto tr5 = std::make_shared<SessionTurnTrack>();
+            SessionTurnJob w, d, e;
+            w.turn = live5.capture(0); w.track = tr5; w.seq = 1; w.label = "slot1";
+            sd.write_turn(std::move(w));
+            check(sd.whole_on_its_way(tr5.get()) == 1, "a queued whole capture is on its way");
+            live5.turn(3000, 3300, 7);
+            d.turn = live5.capture(3000); d.track = tr5; d.seq = 2; d.base_seq = 1; d.label = "slot1";
+            sd.write_turn(std::move(d));
+            sd.cancel_turn(tr5.get(), "went on", true);
+            check(tr5->gapped.load() && sd.whole_on_its_way(tr5.get()) == 1, "the dropped delta leaves it there");
+            live5.turn(3300, 3700, 8);
+            e.turn = live5.capture(3000); e.track = tr5; e.seq = 3; e.base_seq = 2; e.rebased = true; e.label = "slot1";
+            sd.write_turn(std::move(e));
+            sd.flush();
+            check(sd.files() == 1 && tr5->saved_tokens.load() == 3700 && !tr5->gapped.load() &&
+                  !tr5->broken.load() && file_is(tr5->path, live5.s), "both land, the delta onto the whole one's file");
+            check(sd.whole_on_its_way(tr5.get()) == 0, "nothing is on its way any more");
+            // a whole capture that lands after a later delta was dropped does not close the gap
+            w = {}; d = {};
+            w.turn = live5.capture(0); w.track = tr5; w.seq = 4; w.label = "slot1";
+            sd.write_turn(std::move(w));
+            live5.turn(3700, 3900, 9);
+            d.turn = live5.capture(3700); d.track = tr5; d.seq = 5; d.base_seq = 4; d.label = "slot1";
+            sd.write_turn(std::move(d));
+            sd.cancel_turn(tr5.get(), "went on", true);
+            sd.flush();
+            check(tr5->saved_tokens.load() == 3700 && tr5->gapped.load(), "a later dropped capture keeps the gap open");
+            fs::remove_all(o5.dir);
+        }
         {
             Live live2;
             live2.turn(0, 3000, 1);

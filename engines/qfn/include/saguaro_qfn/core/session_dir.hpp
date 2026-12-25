@@ -42,6 +42,11 @@ struct SessionTurnTrack {
     // the minimum length - so the file holds only what landed.  The next capture re-bases its keep mask on
     // the landed save (the cells since are recaptured) instead of continuing a chain that never landed.
     std::atomic<bool> gapped{false};
+    std::atomic<uint64_t> dropped_seq{0};   // the newest capture dropped (a save before it that lands leaves the gap)
+    void gap(uint64_t seq) {
+        if (dropped_seq.load() < seq) dropped_seq = seq;
+        gapped = true;
+    }
     std::atomic<int64_t> saved_tokens{-1};
     std::string path;                       // (the writer's)
 };
@@ -226,6 +231,9 @@ public:
     // A due or running save is never touched (what is queued lands).  Each dropped save marks the track gapped:
     // the conversation's next capture re-bases its keep mask on the file's last landed save.
     void cancel_turn(SessionTurnTrack* track, const char* why, bool only_deltas = false);
+    // The track's whole capture that is queued or being written: its seq (0: none).  Until it lands the next captures
+    // can continue it: it is written before them.
+    uint64_t whole_on_its_way(const SessionTurnTrack* track) const;
     // Whether `image` is safe on disk: written (its file, or a newer file of the same conversation, is in the folder),
     // or still on its way there.
     enum class Saved { no, queued, writing, yes };
@@ -433,6 +441,8 @@ private:
     // wait): the job is out of turn_jobs_ and turn_busy_ is not set yet, so the drains (flush,
     // flush_until) count it here
     bool turn_waiting_ = false;
+    const SessionTurnTrack* turn_writing_track_ = nullptr;   // the running turn save's, and its seq
+    uint64_t turn_writing_seq_ = 0;
     std::shared_ptr<const SessionLogTurn> turn_writing_;   // the running turn save's capture (pending_bytes, wait_turn_save)
     uint64_t rate_bytes_ = 0;                   // write_rate: bytes written and seconds spent by this run's writes
     double rate_s_ = 0.0;
