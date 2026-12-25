@@ -15,9 +15,14 @@ The steps:
                   --measure-rounds answers of --measure-tokens a side.  The side that IS today's default
                   (the switch table's own claim, checked against the code it cites) rides the model's one
                   default load instead of a load of its own;
-  layouts       - the NemoChonk layouts of --layouts on the window's cards: one chat and two chats a side,
-                  the per-card busy % sampled at 10 Hz beside each run (draft_measure.BusySampler at
-                  interval 0.1).  An arm that changes nothing IS the default arm and shares its load;
+  layouts       - the --layouts (a JSON table of config/env arms) arms of THIS run's machine (an arm's
+                  "machine" names it; "model" picks its config, nc/gl) on the window's cards: --matrix-rounds
+                  loads each (the arms alternating, the odd rounds reversed), each load the arm's chats'
+                  decodes and one read per --read-sizes (a NEW prompt each), the per-card busy % sampled at
+                  10 Hz beside each run (draft_measure.BusySampler at interval 0.1), the step's ms and the
+                  drafter's acceptance off the engine's done lines; every load first checks the engine's
+                  layout line (PLAN-speed-matrix-141's step 3) against what was asked - an arm whose line
+                  does not match is NOT-RUN, never a number;
   glimmer       - one verify pass timed at --verify-rows rows (the draft width is rows minus
                   --rows-offset), drafted vs undrafted greedy identical, the draft acceptance off the
                   engine's own done line, and one and two chats.  Arms on the same settings share a load.
@@ -67,6 +72,9 @@ def _log(msg: str) -> None:
     under shared/ are authoritative either way, but the log is the manager's first debugging surface)."""
     with _PRINT_LOCK:
         print(msg, flush=True)
+
+
+machine_of = L.machine_of
 
 
 def _register(srv):
@@ -240,12 +248,17 @@ def run_chats(a, srv: Server, n: int, max_tokens: int) -> list:
     return results
 
 
-def wait_done_line(srv: Server, timeout_s: float = 10.0):
+def wait_done_line(srv: Server, timeout_s: float = 10.0, mark: int | None = None):
     """The engine's done line for the request that just finished - the engine writes it as the request ends,
-    so the log can lag the API's answer by a moment; poll for it (draft_measure reads the same line)."""
+    so the log can lag the API's answer by a moment; poll for it (draft_measure reads the same line).
+    `mark` scopes the poll to the log fragment written after that byte offset (the matrix rows' own request,
+    so an earlier request's line is never mistaken for this one's)."""
+    def read() -> str:
+        return cardrun.read_log(srv.engine_log, mark) if mark is not None else srv.read_engine_log()
+
     t0 = time.monotonic()
     while time.monotonic() - t0 < timeout_s:
-        line = DM.last_done_line(srv.read_engine_log()) or ""
+        line = DM.last_done_line(read()) or ""
         done = DM.parse_done_line(line)
         if done:
             return done
@@ -414,6 +427,10 @@ class Run:
         self._live[load["key"]] = srv
         try:
             srv.start()
+            if load["role"]["kind"] == "layout":
+                why = layout_check(srv)
+                if why:                              # (the engine's line does not say what was asked: never a number)
+                    return "not-run", [], why
             results = [self.one_measure(srv, m) for m in load["measures"]]
             return "pass", results, None
         except Exception as e:
@@ -470,6 +487,10 @@ class Run:
             else:
                 results, busy, vendor = go(), None, None
             return dict(m, results=results, busy_avg=busy, vendor=vendor)
+        if m["kind"] == "decode":
+            return measure_decode(a, srv, m["n"])
+        if m["kind"] == "read":
+            return measure_read(a, srv, m["size"], m["seed"], srv.tc)
         return dict(m, error=f"unknown measure {m.get('kind')!r}")
 
     # -- the files-load lanes
@@ -618,50 +639,239 @@ def run_switches(a) -> dict:
 
 
 # ------------------------------------------------------------------------------------------- step 4
+def layout_want(srv: "Server") -> dict:
+    """What the arm asked of the engine (PLAN-speed-matrix-141's step 3): the layout name (the config's
+    "layout" key, when it names one) and the engine card set (the config's "devices", else its --devices -
+    the engine's indices 0..n-1 in that order).  A config that names no cards asks no cards: the check
+    then covers the layout name and the line's presence alone."""
+    tc = srv.tc
+    want = {"layout": tc.get("layout"), "devs": None}
+    devs = tc.get("devices")
+    if devs is None:
+        args = [str(x) for x in (tc.get("args") or [])]
+        for i, arg in enumerate(args):
+            if arg == "--devices" and i + 1 < len(args):
+                devs = [int(x) for x in str(args[i + 1]).split(",") if x.strip()]
+                break
+            if arg.startswith("--devices="):
+                devs = [int(x) for x in arg.split("=", 1)[1].split(",") if x.strip()]
+                break
+    if devs:
+        want["devs"] = set(range(len(devs)))
+    return want
+
+
+def parse_layout_line(line: str) -> dict | None:
+    """The engine's layout line (PLAN-speed-matrix-141's step 3; host_main prints it as
+    "[host]   note: layout: name=<layout> (<row>) stages=<i>:[<cards>]b<b0>-<b1>[tp<w>;...] head=<dev> ...")
+    parsed into {"name", "row", "stages": [{"cards", "b0", "b1", "tp"}], "head", ...switches}; None when
+    the line is not one of these."""
+    i = line.find("layout: ")
+    if i < 0:
+        return None
+    out = {"stages": []}
+    for tok in line[i + len("layout: "):].split():
+        if tok.startswith("(") and tok.endswith(")") and "name" in out:
+            out["row"] = tok[1:-1]
+            continue
+        if "=" not in tok:
+            continue
+        k, v = tok.split("=", 1)
+        if k == "name":
+            out["name"] = v
+        elif k == "stages":
+            for part in v.split(";"):
+                try:
+                    idx, rest = part.split(":", 1)
+                    cards_s, rest = rest.split("]", 1)
+                    cards = [int(x) for x in cards_s[1:].split(",") if x.strip()]
+                    tp = 1
+                    if "tp" in rest:
+                        rest, w = rest.split("tp")
+                        tp = int(w)
+                    b0_s, b1_s = rest.lstrip("b").split("-")
+                    out["stages"].append({"cards": cards, "b0": int(b0_s), "b1": int(b1_s), "tp": tp})
+                except (ValueError, IndexError):
+                    return None
+            if not out["stages"]:
+                return None
+        else:
+            try:
+                out[k] = int(v)
+            except ValueError:
+                out[k] = v
+    return out if "name" in out else None
+
+
+def layout_check(srv: "Server") -> str | None:
+    """None when the engine's layout line says what the arm asked (PLAN-speed-matrix-141's step 3); else
+    the reason it does not.  An arm whose line does not match what was asked is NOT-RUN, never a number:
+    a missing line, an unreadable one, a layout name that is not the asked one, or cards that are not the
+    asked ones all come back as a reason."""
+    line = None
+    for ln in cardrun.read_log(srv.engine_log).splitlines():
+        if "layout: " in ln:
+            line = ln
+    if line is None:
+        return "the engine did not say its layout at load (no 'layout: ' note in the engine log)"
+    got = parse_layout_line(line)
+    if got is None:
+        return f"the engine's layout line is not one this runner can read: {line.strip()}"
+    want = layout_want(srv)
+    # the asked layout names the engine's layout name (NC: tp-stages; GL: tp) or its row id (GL's
+    # mangonel-tp2x2) - either answers for it
+    if want["layout"] and want["layout"] not in (got.get("name"), got.get("row")):
+        return (f"the engine loaded layout '{got.get('name')}' ({got.get('row')}), "
+                f"not the '{want['layout']}' that was asked")
+    if want["devs"] is not None:
+        cards = sorted({c for st in got["stages"] for c in st["cards"]})
+        asked = sorted(want["devs"])
+        if cards != asked:
+            return f"the engine's cards {cards} are not the {asked} that were asked"
+    return None
+
+
+def measure_decode(a, srv: Server, n: int) -> dict:
+    """One load's decode of n chats (PLAN-speed-matrix-141's step 2: "decode of one chat and two chats"):
+    the chats' tokens/s with the per-card busy % sampled beside them, and the engine's own done line for
+    the request that just ended - the step's milliseconds and the drafter's acceptance are the engine's
+    figures, never this tool's estimate."""
+    mark = cardrun.log_mark(srv.engine_log)
+
+    def go():
+        return run_chats(a, srv, n, a.chat_tokens)
+
+    results, busy, vendor = busy_around(go)
+    facts = wait_done_line(srv, mark=mark)   # poll: the engine writes the line as the request ends, so a
+    # one-shot read can miss it and empty ms_step / drafter (REVIEW-RESULT F2)
+    return {"kind": "decode", "chats": n, "tok_s": [m.get("tok_s") for m in results],
+            "busy_avg": busy, "vendor": vendor, "texts": [m["text"] for m in results],
+            "ms_step": DM.ms_per_step(facts), "drafter": DM.drafter_acc(facts),
+            "launches_per_step": None}   # (the engine reports no launch count - the manager's profile does)
+
+
+def measure_read(a, srv: Server, size: int, seed: str, cfg: dict) -> dict:
+    """One read of a NEW `size`-token prompt (built on this server's /tokenize, a fresh seed every call so
+    no two reads share a prefix): the prompt's tokens over the wall is the read's tok/s, the busy % beside
+    it, max_tokens 1 so the decode adds one token and not a paragraph."""
+    try:
+        msgs, count = DM.new_read(srv.port, size, seed, reply_cap=8)
+    except Exception as e:
+        return {"kind": "read", "tokens": size, "error": f"the body could not be built: {e}"}
+    body = {"messages": msgs, "temperature": 0, "max_tokens": 1}
+    mc = cfg.get("max_context")
+    if mc:
+        why = cardrun.context_guard(int(mc), count, 1)
+        if why:
+            return {"kind": "read", "tokens": size, "prompt_tokens": count, "error": why}
+    mark = cardrun.log_mark(srv.engine_log)
+
+    def go():
+        t0 = time.monotonic()
+        reply = cardrun.ask(srv.port, body, timeout=a.ask_timeout)
+        return reply, time.monotonic() - t0
+
+    try:
+        (reply, wall), busy, vendor = busy_around(go)
+    except Exception as e:
+        return {"kind": "read", "tokens": size, "prompt_tokens": count, "error": str(e)}
+    facts = wait_done_line(srv, mark=mark)   # poll, same as measure_decode (REVIEW-RESULT F2)
+    usage = reply.get("usage") or {}
+    pt = usage.get("prompt_tokens") or count
+    return {"kind": "read", "tokens": size, "prompt_tokens": pt, "wall_s": round(wall, 3),
+            "read_tok_s": round(pt / wall, 2) if pt and wall > 0 else None,
+            "busy_avg": busy, "vendor": vendor, "done": facts,
+            "launches_per_step": None}   # (the engine reports no launch count - the manager's profile does)
+
+
+def _mean(vals: list) -> float | None:
+    vals = [v for v in vals if v is not None]
+    return round(sum(vals) / len(vals), 2) if vals else None
+
+
+def _busy_mean(loads: list, key: str) -> list | None:
+    """The per-card mean busy % over the loads' per-load means (a card missing from a load averages over
+    the loads it is in; None everywhere when no load sampled)."""
+    per = {}
+    for load in loads:
+        for row in load.get("rows", []):
+            for i, v in enumerate(row.get(key) or []):
+                if v is not None:
+                    per.setdefault(i, []).append(v)
+    if not per:
+        return None
+    return [round(sum(per[i]) / len(per[i]), 1) if per.get(i) else None for i in range(max(per) + 1)]
+
+
 def run_layouts(a) -> dict:
+    """The plan's layout loads (loads.py: each arm of this machine --matrix-rounds times, the odd rounds reversed,
+    so a drift in the box hits every arm alike), one row per arm over its loads."""
+    try:
+        sizes = L.read_sizes(a)
+    except ValueError as e:
+        return {"status": "fail", "error": str(e), "layouts": [], "errors": [], "machine": machine_of(a)}
     run = Run(a)
-    if not a.nc_config:
-        return {"status": "fail", "error": "--nc-config is needed for the layout arms"}
-    loads = run.mine("layouts")
-    recs = {l["key"]: run.limited("layouts", l) for l in loads}
-    rows, baseline_text = [], None
-    default_name = next((arm.get("name") or "arm" for arm in run.layouts
-                         if L.is_default_arm(run.cfgs.get("nc") or {}, L.arm_overrides(arm))), None)
-    for arm in run.layouts:
-        name = arm.get("name") or "arm"
-        load = next((l for l in loads if _serves(l, kind="layout", arm=name)), None)
-        entry = {"item": f"nc:{name}", "model": "nc", "arm": name, "arms": []}
-        if load is None:
-            errors_note = f"nc:{name}: no load in the plan"
-            rows.append(dict(entry, arms=[], tok_s=None, identical=None, error=errors_note))
+    machine = machine_of(a)
+    arms = [arm for arm in run.layouts if L.arm_on_machine(arm, machine)]
+    errors = [f"{arm.get('name', 'arm')}: no config for model {m!r} (--{m}-config)"
+              for arm in arms for m in [str(arm.get("model", "nc"))] if not run.cfgs.get(m)]
+    entries = {}
+    for load in run.mine("layouts"):
+        rec = run.limited("layouts", load)
+        role = load["role"]
+        if role["kind"] != "layout":                 # (the drift pair's second load: the summary reads its record)
             continue
-        rec = recs[load["key"]]
-        if rec.get("status") != "pass":
-            rows.append(dict(entry, arms=[], tok_s=None, identical=None,
-                             error=f"{rec.get('status')}: {rec.get('error')}"))
-            continue
-        for n in arm.get("chats") or [1]:
-            res = _chats_of(rec, int(n))
-            results = (res or {}).get("results") or []
-            entry["arms"].append({"chats": n, "tok_s": [m.get("tok_s") for m in results],
-                                  "busy_avg": (res or {}).get("busy_avg"),
-                                  "vendor": (res or {}).get("vendor"),
-                                  "texts": [m.get("text") for m in results]})
-            if n == 1 and baseline_text is None:
-                baseline_text = next((m.get("text") for m in results if m.get("text")), None)
-        solo = next((x for x in entry["arms"] if x["chats"] == 1 and x["tok_s"]), None)
-        entry["tok_s"] = round(sum(solo["tok_s"]) / len(solo["tok_s"]), 2) if solo and solo["tok_s"] else None
-        # every text must equal the baseline, empty ones included: an arm that answered nothing (None/"")
-        # is NOT identical - the safe direction ("turn OFF by default"), never a shipped "OK"
-        entry["identical"] = (baseline_text is not None
-                              and all(t == baseline_text for x in entry["arms"] for t in x["texts"]))
-        entry["load"] = load["key"]
+        entry = entries.setdefault(role["item"], {"item": role["item"], "machine": machine, "model": load["model"],
+                                                  "name": role["arm"], "arm": load["spec"], "loads": []})
+        status = rec.get("status")
+        entry["loads"].append({"round": role["round"], "load": load["key"],
+                               "status": status if status in ("pass", "not-run") else "fail",
+                               "why": rec.get("error"), "rows": rec.get("results") or []})
+    rows, baseline = [], {}                          # (each model answers its own text)
+    for entry in entries.values():
+        arm, loads = entry["arm"], entry["loads"]
+        bad = [ld for ld in loads if ld["status"] == "fail"]
+        notrun = [ld for ld in loads if ld["status"] == "not-run"]
+        solo = [r for ld in loads for r in ld["rows"] if r.get("kind") == "decode" and r.get("chats") == 1]
+        duo = [r for ld in loads for r in ld["rows"] if r.get("kind") == "decode" and r.get("chats") == 2]
+        entry["status"] = "fail" if bad else ("not-run" if notrun else "pass")
+        entry["why"] = (bad or notrun)[0]["why"] if (bad or notrun) else None
+        # PLAN-speed-matrix-141's step 3: a NOT-RUN arm never carries a number - its engine's line did not
+        # say what was asked, so nothing it could have answered is a measurement of what was asked
+        measured = entry["status"] != "not-run"
+        entry["tok_s"] = _mean([_mean(r["tok_s"]) for r in solo]) if solo and measured else None
+        entry["tok_s_2chat"] = _mean([_mean(r["tok_s"]) for r in duo]) if duo and measured else None
+        entry["ms_step"] = _mean([r.get("ms_step") for r in solo]) if measured else None
+        entry["drafter"] = next((r["drafter"] for r in solo if r.get("drafter")), None) if measured else None
+        # the manager's ruling (PLAN-speed-matrix-141, 12-24): "launches a step" is NOT measured by the
+        # harness - the column stays null with its reason, and the table names the profiler figure as the
+        # source; no launch counter goes into the engine
+        entry["launches_per_step"] = None
+        entry["launches_why"] = ("not measured by the harness - the engine reports no launch count; the "
+                                 "source is the profiler figure in ref/NEXT-nc-speed.md")
+        entry["busy_avg"] = _busy_mean(loads, "busy_avg") if measured else None
+        for size in sizes:
+            reads = [r for ld in loads for r in ld["rows"] if r.get("kind") == "read" and r.get("tokens") == size]
+            entry[f"read_{size}_tok_s"] = _mean([r.get("read_tok_s") for r in reads]) if measured else None
+            rerr = next((r["error"] for r in reads if r.get("error")), None)
+            if rerr:
+                entry.setdefault("read_errors", {})[size] = rerr
+        texts = [t for r in solo for t in (r.get("texts") or [])]
+        if texts:
+            baseline.setdefault(entry["model"], texts[0])
+        baseline_text = baseline.get(entry["model"])
+        # a NOT-RUN arm has no texts to compare: identical is unknown, not "NO"
+        entry["identical"] = (None if entry["status"] == "not-run" else
+                              (baseline_text is not None and bool(texts)
+                               and all(t == baseline_text for t in texts)))
         rows.append(entry)
-    default_row = next((r for r in rows if r.get("arm") == default_name and not r.get("error")), None) \
-        or next((r for r in rows if not r.get("error")), None)
+    default_by_model = {}
+    for row in rows:
+        default_by_model.setdefault(row["model"], row)
     for row in rows:
         # every row carries itself in the table - the baseline too (off = on = its own tok/s, 0% change),
         # so the summary never renders the first layout row as Nones
+        default_row = default_by_model.get(row["model"])
         off_t = default_row.get("tok_s") if default_row else None
         on_t = row.get("tok_s")
         row["off"], row["on"] = off_t, on_t
@@ -669,8 +879,13 @@ def run_layouts(a) -> dict:
         row["verdict"] = ("turn OFF by default"
                           if row.get("identical") is False or (on_t is not None and off_t and on_t < off_t)
                           else ("OK" if on_t is not None else "no measurement"))
-    ok = bool(rows) and not any(r.get("error") for r in rows)
-    return {"status": "pass" if ok else "fail", "layouts": rows}
+    if not arms:
+        ok = not errors
+    else:
+        ok = (not errors and bool(rows)
+              and all(r["status"] == "pass" for r in rows)
+              and not any(r.get("read_errors") for r in rows))
+    return {"status": "pass" if ok else "fail", "layouts": rows, "errors": errors, "machine": machine}
 
 
 # ------------------------------------------------------------------------------------------- step 5

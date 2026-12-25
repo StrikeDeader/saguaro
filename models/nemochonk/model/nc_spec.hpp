@@ -167,6 +167,27 @@ inline sm::Placement placement_report(const NcPlacement& pl, const NcCosts& c, c
     }
     r.logits_dev = pl.head_dev();
     r.notes = pl.notes;
+    // PLAN-speed-matrix-141's step 3: the engine says its layout at load - which cards share the matrices
+    // (each stage's TP group and its blocks), the head, and the switches the placement priced under (ep,
+    // pair-split); the runner matches the arm it asked for against this line, and an arm whose line does
+    // not match what was asked is NOT-RUN, never a number
+    std::string lay = "layout: name=" + r.layout + " stages=";
+    for (int s = 0; s < pl.n(); ++s) {
+        const NcStage& st = pl.stages[(size_t) s];
+        if (s) lay += ";";
+        lay += std::to_string(s) + ":[";
+        for (int rk = 0; rk < st.n_members(); ++rk) {
+            if (rk) lay += ",";
+            lay += std::to_string(st.member_dev(rk));
+        }
+        lay += "]b" + std::to_string(st.b0) + "-" + std::to_string(st.b1);
+        if (st.tp > 1) lay += "tp" + std::to_string(st.tp);
+    }
+    lay += " head=" + std::to_string(pl.head_dev());
+    lay += std::string(" mtp=") + (g.has_mtp ? "on" : "off");
+    lay += std::string(" ep=") + (c.ep ? "on" : "off");
+    lay += std::string(" pair-split=") + (c.pair_split ? "on" : "off");
+    r.notes.push_back(lay);
     return r;
 }
 

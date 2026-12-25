@@ -231,6 +231,46 @@ class CtxBody(unittest.TestCase):
         self.assertIn(DM.CTX_QUESTION, msgs[1]["content"])
 
 
+class NewRead(unittest.TestCase):
+    """PLAN-speed-matrix-141's step 2: the reads at 2K and 8K with NEW prompts each time."""
+
+    def test_a_new_seed_is_a_new_prompt(self):
+        # the seed rides in the reference line: two seeds build different prompts (no cached prefix between
+        # reads), the question stays the question
+        measure = lambda msgs: (sum(len(str(m.get("content") or "")) for m in msgs) // 5, 40000)
+        msgs_a, _ = park_build.build(2048, "seed-a", DM.CTX_QUESTION, "", measure)
+        msgs_b, _ = park_build.build(2048, "seed-b", DM.CTX_QUESTION, "", measure)
+        self.assertNotEqual(msgs_a[0]["content"], msgs_b[0]["content"])
+        self.assertEqual(msgs_a[1]["content"], msgs_b[1]["content"])
+
+    def test_new_read_restores_the_reply_cap(self):
+        # new_read sizes the body under the reply cap and restores park_build's module constant
+        real = park_build.measure_with_server
+        park_build.measure_with_server = lambda port: (lambda msgs: (len(str(msgs)) // 5, 40000))
+        before = park_build.MAX_TOKENS
+        try:
+            msgs, count = DM.new_read(8099, 2048, "seed-x", reply_cap=8)
+        finally:
+            park_build.measure_with_server = real
+        self.assertEqual(park_build.MAX_TOKENS, before)
+        self.assertGreater(count, 0)
+        self.assertEqual(len(msgs), 2)
+
+    def test_ms_per_step_and_drafter_acc(self):
+        facts = DM.parse_done_line(
+            "[host] slot 0 done (stop): 25 tokens in 310.0 ms, 10 steps; drafts 15 of 25 accepted "
+            "(1.50 per step); accepted by position 1:8/9 2:7/9; 7 solo steps: verify 0.31 ms/step, "
+            "draft 0.10 ms/step")
+        self.assertIsNotNone(facts)
+        self.assertEqual(DM.ms_per_step(facts), 31.0)
+        acc = DM.drafter_acc(facts)
+        self.assertEqual((acc["offered"], acc["accepted"], acc["acc_per_step"]), (25, 15, 1.5))
+        self.assertEqual(acc["pos"], [(1, 8, 9), (2, 7, 9)])
+        self.assertIsNone(DM.ms_per_step(None))
+        self.assertIsNone(DM.ms_per_step({"steps": 0, "decode_ms": 0.0}))
+        self.assertIsNone(DM.drafter_acc(None))
+
+
 class Verdict(unittest.TestCase):
     def test_pass(self):
         off = arm("off", 0, 0, [row(f=facts(DONE_OFF), completion=30)])

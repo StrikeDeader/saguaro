@@ -7,6 +7,7 @@ a fake model server (the HTTP shapes cardrun speaks: /health, /v1/models, /token
         [--answer TEXT] [--answer-from-env VAR] [--completion-tokens N] [--tok-delay SEC]
         [--tok-delay-from-env VAR] [--ready-delay SEC] [--fail-load] [--hang] [--lifetime SEC]
         [--done-offered N] [--done-accepted N] [--done-steps N] [--verify-ms X] [--draft-ms X]
+        [--done-delay SEC] [--config PATH] [--layout-line TEXT]
     python3 tools/card_tests/rc2_window/fakes.py fake_ctest [--rc 0] [--names A B ...] [--fail A ...]
 
 The knobs are the test's: --answer-from-env makes the answer follow an environment variable (two switch
@@ -15,6 +16,11 @@ that is slower), --hang never answers (the runner's step time limit), --fail-loa
 (health.sh's rule), --lifetime ends the process on its own (a test that kills its runner leaves nothing
 behind).  The done line is draft_measure.DONE_RE's shape, written to --engine-log per request, so the
 Glimmer step's acceptance reading is exercised on the same regex the card run reads.
+
+The layout line (PLAN-speed-matrix-141's step 3) is written once at load: --layout-line TEXT emits TEXT
+(an empty string emits nothing - the NOT-RUN arm's engine that stays silent or lies), and with no
+--layout-line the line is synthesised from --config's own layout and devices (the fake engine's stand-in
+for the real one's: one stage over the engine's cards, the config's layout name).
 """
 from __future__ import annotations
 
@@ -42,6 +48,34 @@ def _done_line(tokens: int, steps: int, offered: int, accepted: int, verify_ms: 
             f"drafts {accepted} of {offered or tokens} accepted ({per} per step); "
             f"accepted by position {pos}; "
             f"{steps} solo steps: verify {verify_ms} ms/step, draft {draft_ms} ms/step")
+
+
+def _synth_layout_line(cfg_path: str) -> str:
+    """A layout line that says what the config asked (PLAN-speed-matrix-141's step 3; the fake engine's
+    stand-in for the real one's): the config's layout name and one stage over the engine's cards 0..n-1
+    (its "devices", else its --devices, else four)."""
+    cfg = {}
+    try:
+        with open(cfg_path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except (OSError, ValueError):
+        cfg = {}
+    devs = cfg.get("devices")
+    if devs is None:
+        args = [str(x) for x in (cfg.get("args") or [])]
+        for i, arg in enumerate(args):
+            if arg == "--devices" and i + 1 < len(args):
+                devs = [int(x) for x in str(args[i + 1]).split(",") if x.strip()]
+                break
+            if arg.startswith("--devices="):
+                devs = [int(x) for x in arg.split("=", 1)[1].split(",") if x.strip()]
+                break
+    if not devs:
+        devs = [0, 1, 2, 3]
+    cards = ",".join(str(i) for i in range(len(devs)))
+    lay = str(cfg.get("layout") or "auto")
+    return (f"layout: name={lay} (fake) stages=0:[{cards}]b0-32tp{len(devs)} "
+            f"head={len(devs) - 1} mtp=on ep=on pair-split=on drafter=none")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -127,6 +161,8 @@ class Handler(BaseHTTPRequestHandler):
                                           "finish_reason": "stop"}],
                              "usage": usage})
         if f.engine_log:
+            if f.done_delay:
+                time.sleep(f.done_delay)   # the log lags the API's answer (REVIEW-RESULT F2): the reader polls
             offered = min(f.done_offered, tokens)
             accepted = min(f.done_accepted, offered) if f.done_offered else 0
             line = _done_line(tokens, f.done_steps, offered, accepted, f.verify_ms, f.draft_ms)
@@ -161,11 +197,18 @@ class Fakes:
         # --hang-out-contains: this one load's /health never says ready (a load that hangs: the runner's
         # per-file / per-arm limit is what ends it)
         self.hang_out_contains = a.hang_out_contains or ""
+        self.done_delay = a.done_delay
 
 
 def run_fake_server(a) -> int:
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
     srv.fakes = Fakes(a)
+    if a.engine_log and (a.layout_line is not None or a.config):
+        line = a.layout_line if a.layout_line is not None else (
+            _synth_layout_line(a.config) if a.config else "")
+        if line:
+            with open(a.engine_log, "a", encoding="utf-8") as fh:
+                fh.write(f"[host]   note: {line}\n")
     if a.lifetime:
         def bye():
             time.sleep(a.lifetime)
@@ -221,6 +264,14 @@ def main(argv=None) -> int:
         ap.add_argument("--hang-out-contains", default=None,
                         help="this server's /health never says ready when its --out folder holds this text "
                              "(a load that hangs - the runner's per-file / per-arm limit ends it)")
+        ap.add_argument("--done-delay", type=float, default=0.0,
+                        help="seconds between the answer and the done line in the engine log (the log lagging "
+                             "the API's answer - the reader must poll for the line, not read it once)")
+        ap.add_argument("--config", default=None,
+                        help="the test config to synthesise the layout line from (its layout and devices)")
+        ap.add_argument("--layout-line", default=None,
+                        help="the layout note to print at load verbatim (an empty string prints none: "
+                             "the engine that stays silent or lies, the NOT-RUN arm's)")
     else:
         ap.add_argument("--rc", type=int, default=0)
         ap.add_argument("--names", nargs="*", default=["glm_model_test", "nemochonk_model_test",

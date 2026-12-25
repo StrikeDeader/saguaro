@@ -59,7 +59,7 @@ import loads as L  # noqa: E402
 STEP_ORDER = L.STEP_ORDER
 STEP_NUMBERS = {str(i + 1): name for i, name in enumerate(STEP_ORDER)}
 DEFAULT_LIMIT_S = {"device-parity": 45 * 60, "files-load": 4 * 3600, "switches": 3 * 3600,
-                   "layouts": 90 * 60, "glimmer": 75 * 60}
+                   "layouts": 4 * 3600, "glimmer": 75 * 60}
 DEFAULT_CLOCKS_CMD = "sudo -n llm-gpu-clocks lock"
 
 
@@ -72,6 +72,9 @@ def parse_args(argv=None):
     ap.add_argument("--nc-files", nargs="*", default=[], help="the offered NemoChonk GGUF paths (step 2)")
     ap.add_argument("--gl-files", nargs="*", default=[], help="the offered Glimmer GGUF paths (step 2)")
     ap.add_argument("--cards", default="0,1,2,3", help="the window's cards (the hold must cover them)")
+    ap.add_argument("--machine", default="auto", choices=["auto", "quad", "pair", "single"],
+                    help="the machine the arms belong to (auto: quad for 3+ cards, pair for 2, single for 1; "
+                         "the layout arms of the other machines are skipped)")
     ap.add_argument("--out", default="scratch/rc2_window", help="the run's folder")
     ap.add_argument("--steps", default=",".join(STEP_ORDER),
                     help="comma list of step names or numbers 1-5 (default: all, in order)")
@@ -95,6 +98,12 @@ def parse_args(argv=None):
     ap.add_argument("--measure-tokens", type=int, default=512, help="step 3's answer length per side")
     ap.add_argument("--measure-rounds", type=int, default=3, help="step 3's answers per side")
     ap.add_argument("--chat-tokens", type=int, default=256, help="step 4/5 chat answers' length")
+    ap.add_argument("--matrix-rounds", type=int, default=2,
+                    help="step 4: the layout arms' loads each - the arms alternate per round (the odd rounds "
+                         "run in reverse), so drift hits every arm alike (PLAN-speed-matrix-141's step 2)")
+    ap.add_argument("--read-sizes", default="2048,8192",
+                    help="step 4: the reads' prompt sizes in tokens, a NEW prompt built per read "
+                         "(comma list; empty: no reads)")
     ap.add_argument("--verify-rows", default="4,8,16", help="step 5: the verify-pass row widths")
     ap.add_argument("--rows-offset", type=int, default=1, help="step 5: draft width = rows minus this")
     ap.add_argument("--draft-width", type=int, default=15, help="step 5: the shipped draft width to draft at")
@@ -261,7 +270,8 @@ def run_worker(a) -> int:
     except Exception as e:
         result = {"status": "fail", "error": f"{type(e).__name__}: {e}"}
     result = {"step": a.step, "status": result.get("status", "fail"),
-              "seconds": round(time.time() - t0, 1), "ts": time.strftime("%Y-%m-%dT%H:%M:%S"), **result}
+              "seconds": round(time.time() - t0, 1), "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+              "machine": L.machine_of(a), **result}
     write_result_file(a.out, a.step, result)
     print(f"[window] step {a.step}: {result['status']} in {result['seconds']} s", flush=True)
     return 0 if result["status"] == "pass" else 1
@@ -338,11 +348,11 @@ def run_step(a, name: str) -> dict:
             result = None
     seconds = round(time.monotonic() - t0, 1)
     if timed_out:
-        return {"step": name, "status": "timeout", "seconds": seconds,
+        return {"step": name, "status": "timeout", "seconds": seconds, "machine": L.machine_of(a),
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "error": f"the step's {limit} s limit ended it; its process group was stopped"}
     if result is None:
-        result = {"step": name, "status": "fail", "seconds": seconds,
+        result = {"step": name, "status": "fail", "seconds": seconds, "machine": L.machine_of(a),
                   "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
                   "error": f"the step's process ended (exit {proc.returncode}) without a result; "
                            f"see {log_path}"}
@@ -366,14 +376,68 @@ def summary_rows(done: dict, drift: dict | None = None) -> list:
     return L.apply_drift(rows, drift or {})
 
 
+def matrix_section(done: dict) -> list:
+    """PLAN-speed-matrix-141's step 4: the table at the end - the best setup on THIS run's machine and what
+    each switch is worth there.  One run is one machine (window.py --machine), so the section names it; the
+    best is the measured arm with the most tokens/s on one chat (a NOT-RUN arm carries no number and is
+    never the best).  The switches' worth is their change % on this machine."""
+    lay = done.get("layouts", {}).get("layouts") or []
+    machine = done.get("layouts", {}).get("machine") or "?"
+    sw = done.get("switches", {}).get("switches") or []
+    if not lay and not sw:
+        return []                      # neither step ran: nothing to say about the matrix
+    lines = ["", f"## the matrix - {machine}", ""]
+    measured = [r for r in lay if r.get("status") == "pass" and r.get("tok_s") is not None]
+    if measured:
+        best = max(measured, key=lambda r: r["tok_s"])
+        lines.append(f"best setup on {machine}: {best.get('item', '?')} "
+                     f"({best['tok_s']} tok/s on one chat)")
+    else:
+        lines.append(f"best setup on {machine}: no measured arm")
+    if lay:
+        sizes = sorted({int(k[len("read_"):-len("_tok_s")]) for r in lay for k in r
+                        if k.startswith("read_") and k.endswith("_tok_s")})
+        head = ["setup", "status", "tok/s 1 chat", "tok/s 2 chats", "ms a step"]
+        head += [f"{s // 1024}K read" if s >= 1024 else f"{s} read" for s in sizes]
+        head += ["busy %", "drafter", "why"]
+        lines += ["", "| " + " | ".join(head) + " |", "|" + "|".join(["---"] * len(head)) + "|"]
+        for r in sorted(lay, key=lambda r: (-(r["tok_s"] or 0), r.get("item", ""))):
+            busy = r.get("busy_avg")
+            busy_s = ",".join(str(b) for b in busy) if busy else "-"
+            d = r.get("drafter") or {}
+            drafter_s = (f"{d.get('acc_per_step')}/step" if d.get("acc_per_step") is not None else "-")
+            row = [str(r.get("item", "?")), str(r.get("status", "?")),
+                   str(r.get("tok_s") if r.get("status") != "not-run" else "-"),
+                   str(r.get("tok_s_2chat") if r.get("status") != "not-run" else "-"),
+                   str(r.get("ms_step") if r.get("status") != "not-run" else "-")]
+            for s in sizes:
+                row.append(str(r.get(f"read_{s}_tok_s") if r.get("status") != "not-run" else "-"))
+            row += [busy_s, drafter_s, str(r.get("why") or "-")]
+            lines.append("| " + " | ".join(row) + " |")
+        # the manager's ruling (PLAN-speed-matrix-141, 12-24): "launches a step" is not measured by the
+        # harness - the column stays null with its reason, and the table names the profiler figure as the
+        # source (no launch counter goes into the engine)
+        lines += ["", "launches a step: not measured by the harness - the engine reports no launch count; "
+                      "the source is the profiler figure in ref/NEXT-nc-speed.md "
+                      "(1603 launches/step on the NC path)"]
+    if sw:
+        lines += ["", f"what each switch is worth on {machine}:", "",
+                  "| switch | change % | identical? | verdict |", "|---|---|---|---|"]
+        for s in sw:
+            ident = "-" if s.get("identical") is None else ("yes" if s["identical"] else "NO")
+            lines.append(f"| {s.get('item', '?')} | {s.get('change_pct')} | {ident} "
+                         f"| {s.get('verdict', '?')} |")
+    return lines
+
+
 def render_summary(done: dict, drift: dict | None = None, planned_drift=()) -> str:
     lines = ["# rc2 card window - the summary", "",
              "| item | off | on | change % | identical? | verdict |",
              "|---|---|---|---|---|---|"]
     for r in summary_rows(done, drift):
         ident = "-" if r.get("identical") is None else ("yes" if r["identical"] else "NO")
-        lines.append(f"| {r.get('item', '?')} | {r.get('off')} | {r.get('on')} | {r.get('change_pct')} "
-                     f"| {ident} | {r.get('verdict', '?')} |")
+        off, on, change = ("-" if r.get(k) is None else r.get(k) for k in ("off", "on", "change_pct"))
+        lines.append(f"| {r.get('item', '?')} | {off} | {on} | {change} | {ident} | {r.get('verdict', '?')} |")
     if drift or planned_drift:
         lines += ["", "## the drift pair (each model's default arm, measured at the front and the end)", ""]
         for model, d in sorted(drift.items()):
@@ -387,6 +451,7 @@ def render_summary(done: dict, drift: dict | None = None, planned_drift=()) -> s
             lines.append(f"- {model}: the plan carries a drift load but the pair was never measured "
                          f"(no pass record - it failed, timed out or never ran): every gain of {model} "
                          f"ships unguarded")
+    lines += matrix_section(done)
     lines += ["", "## the steps", ""]
     for name in STEP_ORDER:
         r = done.get(name)

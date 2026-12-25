@@ -281,6 +281,37 @@ def ctx_messages(n_tokens: int, max_tokens: int, measure):
         park_build.MAX_TOKENS = old
 
 
+def new_read(port: int, tokens: int, seed: str, reply_cap: int = 8):
+    """A NEW prompt of (about) `tokens` tokens for one read (PLAN-speed-matrix-141's step 2: "reads at 2K
+    and 8K with NEW prompts each time"): park_build's builder with `seed` - the seed rides in the reference
+    line, so a different seed is a different prompt the server has never read (no cached-prefix read).
+    Sized by the server's own /tokenize (park_build's secant solve), under the reply cap.  Returns
+    (messages, measured token count)."""
+    old = park_build.MAX_TOKENS
+    park_build.MAX_TOKENS = int(reply_cap)
+    try:
+        return park_build.build(int(tokens), seed, CTX_QUESTION, "", park_build.measure_with_server(port))
+    finally:
+        park_build.MAX_TOKENS = old
+
+
+def ms_per_step(facts: dict) -> float | None:
+    """The step's milliseconds off a done line (the request's decode wall over its steps) - the plan's
+    "ms a step"; None when the line reports no decode time or no steps."""
+    if not facts or not facts.get("steps"):
+        return None
+    return round(facts["decode_ms"] / facts["steps"], 3)
+
+
+def drafter_acc(facts: dict) -> dict | None:
+    """The drafter's acceptance off a done line (the plan's "drafter acceptance"): offered, accepted, the
+    accepted per step and the by-position figures, verbatim; None when the line reports none."""
+    if not facts:
+        return None
+    return {"offered": facts["offered"], "accepted": facts["accepted"],
+            "acc_per_step": facts["acc_per_step"], "pos": facts["pos"]}
+
+
 def measure_prompt(srv, port: int, model: str, name: str, messages: list, max_tokens: int,
                    vendor: str, timeout: int) -> dict:
     """One solo request on a running arm: the wall time around it, the busy samples during it, and the

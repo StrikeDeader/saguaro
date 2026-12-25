@@ -1,22 +1,163 @@
 [
  {
-  "name": "default",
+  "name": "quad-layers",
+  "machine": "quad",
+  "model": "nc",
   "chats": [1, 2],
   "args": {},
-  "env": {}
+  "env": {},
+  "keys": {"layout": "layer-split"}
  },
  {
-  "name": "tp2x2",
+  "name": "quad-layers-ps0",
+  "machine": "quad",
+  "model": "nc",
+  "chats": [1, 2],
+  "args": {},
+  "env": {"NEMOCHONK_PAIR_SPLIT": "0"},
+  "keys": {"layout": "layer-split"}
+ },
+ {
+  "name": "quad-layers-ep0",
+  "machine": "quad",
+  "model": "nc",
+  "chats": [1, 2],
+  "args": {},
+  "env": {"NEMOCHONK_EP": "0"},
+  "keys": {"layout": "layer-split"}
+ },
+ {
+  "name": "quad-tp2x2",
+  "machine": "quad",
+  "model": "nc",
   "chats": [1, 2],
   "args": {},
   "env": {},
   "keys": {"layout": "tp-stages"}
  },
  {
-  "name": "tp2x2-ep",
+  "name": "quad-tp2x2-ep0",
+  "machine": "quad",
+  "model": "nc",
   "chats": [1, 2],
   "args": {},
-  "env": {"NEMOCHONK_EP": "1"},
+  "env": {"NEMOCHONK_EP": "0"},
   "keys": {"layout": "tp-stages"}
+ },
+ {
+  "name": "quad-tp4",
+  "machine": "quad",
+  "model": "nc",
+  "chats": [1, 2],
+  "args": {},
+  "env": {},
+  "keys": {"layout": "tp"}
+ },
+ {
+  "name": "pair-layers",
+  "machine": "pair",
+  "model": "nc",
+  "chats": [1, 2],
+  "args": {},
+  "env": {},
+  "keys": {"layout": "layer-split"}
+ },
+ {
+  "name": "pair-layers-ps0",
+  "machine": "pair",
+  "model": "nc",
+  "chats": [1, 2],
+  "args": {},
+  "env": {"NEMOCHONK_PAIR_SPLIT": "0"},
+  "keys": {"layout": "layer-split"}
+ },
+ {
+  "name": "pair-layers-ep0",
+  "machine": "pair",
+  "model": "nc",
+  "chats": [1, 2],
+  "args": {},
+  "env": {"NEMOCHONK_EP": "0"},
+  "keys": {"layout": "layer-split"}
+ },
+ {
+  "name": "pair-tp2",
+  "machine": "pair",
+  "model": "nc",
+  "chats": [1, 2],
+  "args": {},
+  "env": {},
+  "keys": {"layout": "tp"}
+ },
+ {
+  "name": "single",
+  "machine": "single",
+  "model": "nc",
+  "chats": [1, 2],
+  "args": {},
+  "env": {}
+ },
+ {
+  "name": "quad-gl-tp2x2",
+  "machine": "quad",
+  "model": "gl",
+  "chats": [1, 2],
+  "args": {},
+  "env": {},
+  "keys": {"layout": "mangonel-tp2x2"}
+ },
+ {
+  "name": "quad-gl-tp4",
+  "machine": "quad",
+  "model": "gl",
+  "chats": [1, 2],
+  "args": {},
+  "env": {},
+  "keys": {"layout": "mangonel-tp4"}
+ },
+ {
+  "name": "quad-gl-tp2",
+  "machine": "quad",
+  "model": "gl",
+  "chats": [1, 2],
+  "args": {},
+  "env": {},
+  "keys": {"layout": "mangonel-tp2-pair", "devices": [0, 1]}
+ },
+ {
+  "name": "quad-gl-layers",
+  "machine": "quad",
+  "model": "gl",
+  "chats": [1, 2],
+  "args": {},
+  "env": {},
+  "keys": {"layout": "layer-split"}
+ },
+ {
+  "name": "pair-gl-tp2",
+  "machine": "pair",
+  "model": "gl",
+  "chats": [1, 2],
+  "args": {},
+  "env": {},
+  "keys": {"layout": "mangonel-tp2-pair"}
+ },
+ {
+  "name": "pair-gl-layers",
+  "machine": "pair",
+  "model": "gl",
+  "chats": [1, 2],
+  "args": {},
+  "env": {},
+  "keys": {"layout": "layer-split"}
+ },
+ {
+  "name": "single-gl",
+  "machine": "single",
+  "model": "gl",
+  "chats": [1, 2],
+  "args": {},
+  "env": {},
+  "keys": {"layout": "single"}
  }
 ]

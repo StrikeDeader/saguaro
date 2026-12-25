@@ -411,6 +411,26 @@ inline std::string place_config(const ModelConfig& cfg, const gl::Pack& pack, bo
     return place(g, plan, o, out);
 }
 
+// The layout in one line, as NemoChonk's (the speed matrix reads it: tools/card_tests/rc2_window/steps.py
+// parse_layout_line): the cards sharing each stage's matrices, its layers, the head's card, the drafter's.
+inline std::string layout_line(const GlmPlacement& pl) {
+    std::string lay = std::string("layout: name=") + layout_name(pl.layout) + " (" + pl.row + ") stages=";
+    for (size_t si = 0; si < pl.stages.size(); ++si) {
+        const GlmStage& st = pl.stages[si];
+        if (si) lay += ";";
+        lay += std::to_string(si) + ":[";
+        for (size_t k = 0; k < st.members.size(); ++k) {
+            if (k) lay += ",";
+            lay += std::to_string(pl.members[(size_t) st.members[k]].dev);
+        }
+        lay += "]b" + std::to_string(st.layer_begin) + "-" + std::to_string(st.layer_end);
+        if (st.tp > 1) lay += "tp" + std::to_string(st.tp);
+    }
+    lay += " head=" + std::to_string(pl.members[(size_t) pl.stages.back().members.front()].dev);
+    return lay + (pl.drafter_member >= 0
+                      ? " drafter=" + std::to_string(pl.members[(size_t) pl.drafter_member].dev) : " drafter=none");
+}
+
 // The placement as the runtime's report (model.hpp's Placement): a member a card - its weights (glm_place.hpp's
 // device_need from the dominant type, scaled to the pack's exact trunk + head bytes; the drafter's on its card),
 // its TP receive slots and its workspace at the bind's planned slots (max(16, parallel x 16): glm_model.cpp's
@@ -463,6 +483,7 @@ inline Placement placement_report(const gl::Pack& p, const GlmPlacement& pl, int
         r.devices.push_back(dp);
     }
     r.logits_dev = pl.members[(size_t) pl.stages.back().members.front()].dev;
+    r.notes.push_back(layout_line(pl));
     return r;
 }
 

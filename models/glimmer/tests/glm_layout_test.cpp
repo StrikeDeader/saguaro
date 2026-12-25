@@ -394,6 +394,12 @@ int main() {
                       p.stages[0].tp == 2 && p.stages[0].within == ex::CommKind::Peer &&
                       p.stages[0].handoff == ex::CommKind::HostBounce,
                   "mangonel-tp2x2: TP2 inside each pair (Peer), the hand-off across the sockets (bounce)");
+            {   // the line the speed matrix checks an arm by (steps.py parse_layout_line)
+                const std::string line = sg::layout_line(p);
+                CHECK(line.rfind("layout: name=tp-stages (mangonel-tp2x2) stages=0:[0,1]b0-", 0) == 0 &&
+                          line.find("tp2;1:[2,3]b") != std::string::npos && line.find(" head=") != std::string::npos,
+                      "the layout line: %s", line.c_str());
+            }
             CHECK(place_row("mangonel-tp4", &p).empty() && p.layout == sg::GlmLayout::tp && p.stages.size() == 1 &&
                       p.stages[0].tp == 4 && p.stages[0].within == ex::CommKind::HostBounce,
                   "mangonel-tp4 stays selectable: one stage of four, its all-reduce crossing the sockets");

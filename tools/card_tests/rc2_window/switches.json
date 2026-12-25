@@ -7,7 +7,7 @@
   "reload": true,
   "default_arm": "on",
   "default_value": "1",
-  "default_evidence": "models/nemochonk/kernels/mm_il_table.hpp:155"
+  "default_evidence": "models/nemochonk/kernels/mm_il_table.hpp:156"
  },
  {
   "model": "nc",
@@ -17,7 +17,7 @@
   "reload": true,
   "default_arm": "on",
   "default_value": "1",
-  "default_evidence": "models/nemochonk/model/nc_model.cpp:1114"
+  "default_evidence": "models/nemochonk/model/nc_model.cpp:1118"
  },
  {
   "model": "nc",
@@ -27,7 +27,7 @@
   "reload": true,
   "default_arm": "on",
   "default_value": "replay",
-  "default_evidence": "models/nemochonk/model/nc_model.cpp:2082"
+  "default_evidence": "models/nemochonk/model/nc_model.cpp:2119"
  },
  {
   "model": "gl",
@@ -37,7 +37,7 @@
   "reload": true,
   "default_arm": "on",
   "default_value": "1",
-  "default_evidence": "src/kernels/cuda/glimmer_linear.cu:293"
+  "default_evidence": "src/kernels/cuda/glimmer_linear.cu:350"
  },
  {
   "model": "gl",

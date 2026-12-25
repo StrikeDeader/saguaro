@@ -90,7 +90,7 @@ class WindowCase(unittest.TestCase):
              "reload": True}]))
         self.layouts = self.dir / "layouts.json"
         self.layouts.write_text(json.dumps([
-            {"name": "default", "chats": [1]},
+            {"name": "default", "chats": [1, 2]},
             {"name": "tp2x2", "chats": [1, 2], "keys": {"layout": "tp-stages"}}]))
 
     def tearDown(self):
@@ -98,6 +98,7 @@ class WindowCase(unittest.TestCase):
 
     def server_cmd(self, extra=()) -> str:
         return (f"{sys.executable} {FAKES} fake_server --port {{port}} --engine-log {{log}} "
+                "--config {config} "
                 "--answer-from-env FAKE_ANSWER --tok-delay-from-env FAKE_DELAY "
                 "--completion-tokens 8 --lifetime 120 " + " ".join(extra))
 
@@ -173,9 +174,16 @@ class TestFullRun(WindowCase):
         self.assertEqual([c["chats"] for c in gl["chats"]], [1, 2])
         lay = done["layouts"]["layouts"]
         self.assertEqual([r["item"] for r in lay], ["nc:default", "nc:tp2x2"])
-        self.assertEqual([len(x["texts"]) for x in lay[1]["arms"]], [1, 2],
-                         "the 2-chat arm must actually run two chats")
-        self.assertTrue(lay[1]["identical"], "the 2-chat arm's texts must compare per text, not list-to-list")
+        for r in lay:
+            self.assertEqual(len(r["loads"]), 2, "two loads each (PLAN-speed-matrix-141's step 2)")
+            kinds = [(x["kind"], x.get("chats"), x.get("tokens"))
+                     for ld in r["loads"] for x in ld["rows"]]
+            self.assertEqual(kinds, [("decode", 1, None), ("decode", 2, None),
+                                     ("read", None, 2048), ("read", None, 8192)] * 2,
+                             "each load: one chat, two chats, a 2K and an 8K read")
+            self.assertIsNotNone(r["ms_step"], "the step's ms come off the engine's done line")
+            self.assertIsNotNone(r["drafter"], "the drafter acceptance comes off the done line too")
+        self.assertTrue(lay[1]["identical"], "the texts must compare per text, not list-to-list")
         self.assertEqual(lay[0]["off"], lay[0]["on"], "the baseline row carries itself as off")
         self.assertEqual(lay[0]["change_pct"], 0.0)
         self.assertEqual(lay[0]["verdict"], "OK")
@@ -189,6 +197,20 @@ class TestFullRun(WindowCase):
         loads = self.plan()
         self.assertEqual(self.records(), sorted(l["key"] for l in loads),
                          "every planned load ran once and every record it wrote is its own")
+        # PLAN-speed-matrix-141's step 4: the table at the end - the best setup on this run's machine and
+        # what each switch is worth there
+        self.assertIn("## the matrix - quad", summary)
+        self.assertIn("best setup on quad:", summary)
+        self.assertTrue(any(ln.startswith("| nc:") and "| pass |" in ln for ln in summary.splitlines()),
+                        "the matrix lists every layout arm with its status")
+        self.assertIn("what each switch is worth on quad:", summary)
+        # the manager's ruling (PLAN-speed-matrix-141, 12-24): "launches a step" is not measured by the
+        # harness - the column stays null with its reason, and the table names the profiler figure as the
+        # source (no launch counter goes into the engine)
+        for r in lay:
+            self.assertIsNone(r["launches_per_step"])
+            self.assertIn("NEXT-nc-speed", r["launches_why"])
+        self.assertIn("ref/NEXT-nc-speed.md", summary)
 
 
 class TestFailingStep(WindowCase):
@@ -277,6 +299,141 @@ class TestGuard(WindowCase):
         self.assertIn("WARNING", p.stderr)
 
 
+class TestMachines(WindowCase):
+    """PLAN-speed-matrix-141's step 1: the machines (quad / pair / single) and the layout arms of each -
+    an arm runs only on its own machine, every result carries the machine."""
+
+    def matrix(self):
+        self.layouts.write_text(json.dumps([
+            {"name": "q-layers", "machine": "quad", "model": "nc", "chats": [1],
+             "keys": {"layout": "layer-split"}},
+            {"name": "p-layers", "machine": "pair", "model": "nc", "chats": [1],
+             "keys": {"layout": "layer-split"}},
+            {"name": "p-tp2", "machine": "pair", "model": "nc", "chats": [1],
+             "keys": {"layout": "tp"}},
+            {"name": "s", "machine": "single", "model": "nc", "chats": [1]},
+            {"name": "any", "chats": [1]}]))
+
+    def test_a_pair_run_takes_only_the_pair_arms(self):
+        self.matrix()
+        p = self.run_runner(["--steps", "layouts", "--cards", "0,1"], expect=0)
+        rows = self.by_step()["layouts"]["layouts"]
+        self.assertEqual([r["item"] for r in rows], ["nc:p-layers", "nc:p-tp2", "nc:any"])
+        self.assertEqual(self.by_step()["layouts"]["machine"], "pair")
+        for r in rows:
+            self.assertEqual(r["machine"], "pair")
+
+    def test_a_single_run_takes_only_the_single_arms(self):
+        self.matrix()
+        self.run_runner(["--steps", "layouts", "--cards", "0"], expect=0)
+        rows = self.by_step()["layouts"]["layouts"]
+        self.assertEqual([r["item"] for r in rows], ["nc:s", "nc:any"])
+        self.assertEqual(self.by_step()["layouts"]["machine"], "single")
+
+    def test_a_quad_run_takes_the_quad_arms(self):
+        self.matrix()
+        self.run_runner(["--steps", "layouts", "--cards", "0,1,2,3"], expect=0)
+        rows = self.by_step()["layouts"]["layouts"]
+        self.assertEqual([r["item"] for r in rows], ["nc:q-layers", "nc:any"])
+        self.assertEqual(self.by_step()["layouts"]["machine"], "quad")
+
+    def test_machine_can_be_named_against_the_cards(self):
+        self.matrix()
+        self.run_runner(["--steps", "layouts", "--cards", "0,1", "--machine", "quad"], expect=0)
+        rows = self.by_step()["layouts"]["layouts"]
+        self.assertEqual([r["item"] for r in rows], ["nc:q-layers", "nc:any"])
+
+
+class TestLayoutLine(WindowCase):
+    """PLAN-speed-matrix-141's step 3: the engine says its layout at load; an arm whose line does not
+    match what was asked is NOT-RUN, never a number."""
+
+    def arms(self):
+        self.layouts.write_text(json.dumps([
+            {"name": "want-tp", "chats": [1], "keys": {"layout": "tp-stages"}},
+            {"name": "any", "chats": [1]}]))
+
+    def test_a_line_that_says_another_layout_is_not_run(self):
+        self.arms()
+        line = "layout: name=single (fake) stages=0:[0]b0-32 head=0 mtp=on ep=on pair-split=on"
+        self.run_runner(["--steps", "layouts", "--server-cmd",
+                         self.server_cmd([f'--layout-line="{line}"'])], expect=1)
+        rows = {r["item"]: r for r in self.by_step()["layouts"]["layouts"]}
+        self.assertEqual(rows["nc:want-tp"]["status"], "not-run")
+        self.assertIsNone(rows["nc:want-tp"]["tok_s"], "NOT-RUN never carries a number")
+        self.assertIn("single", rows["nc:want-tp"]["why"])
+        self.assertEqual(rows["nc:any"]["status"], "pass", "the arm the line answers for still measures")
+
+    def test_a_silent_engine_is_not_run(self):
+        self.arms()
+        self.run_runner(["--steps", "layouts", "--server-cmd",
+                         self.server_cmd(["--layout-line="])], expect=1)
+        rows = {r["item"]: r for r in self.by_step()["layouts"]["layouts"]}
+        for r in rows.values():
+            self.assertEqual(r["status"], "not-run")
+            self.assertIsNone(r["tok_s"])
+        self.assertIn("did not say", rows["nc:any"]["why"])
+
+    def test_a_matching_line_measures(self):
+        self.arms()
+        self.run_runner(["--steps", "layouts"], expect=0)
+        rows = {r["item"]: r for r in self.by_step()["layouts"]["layouts"]}
+        self.assertEqual(rows["nc:want-tp"]["status"], "pass")
+        self.assertIsNotNone(rows["nc:want-tp"]["tok_s"])
+
+    def test_a_multi_stage_line_is_parsed_stage_by_stage(self):
+        """REVIEW-RESULT F3: the real engines print MULTI-stage lines for the tp-stages / tp layouts (NC
+        tp-stages on 4 cards: stages=0:[0,1]b0-32tp2;1:[2,3]b33-64tp2; GL tp2x2 likewise, with a drafter=;
+        a layer split is four single-card stages) - pin the shape the engine actually prints, not only the
+        single-stage line the fake synthesises."""
+        sys.path.insert(0, str(HERE))
+        import steps
+        nc = ("[host]   note: layout: name=tp-stages stages=0:[0,1]b0-32tp2;1:[2,3]b33-64tp2 "
+              "head=3 mtp=on ep=off pair-split=off")
+        got = steps.parse_layout_line(nc)
+        self.assertEqual(got["name"], "tp-stages")
+        self.assertEqual(got["stages"], [{"cards": [0, 1], "b0": 0, "b1": 32, "tp": 2},
+                                         {"cards": [2, 3], "b0": 33, "b1": 64, "tp": 2}])
+        self.assertEqual(got["head"], 3)
+        self.assertEqual(got["ep"], "off")
+        gl = ("[host]   note: layout: name=tp-stages (mangonel-tp2x2) "
+              "stages=0:[0,1]b0-32tp2;1:[2,3]b33-64tp2 head=1 drafter=0")
+        got = steps.parse_layout_line(gl)
+        self.assertEqual(got["name"], "tp-stages")
+        self.assertEqual(got["row"], "mangonel-tp2x2")
+        self.assertEqual(len(got["stages"]), 2)
+        self.assertEqual(got["drafter"], 0)
+        split = ("[host]   note: layout: name=layer-split stages=0:[0]b0-16;1:[1]b17-32;"
+                 "2:[2]b33-48;3:[3]b49-64 head=3 mtp=on ep=on pair-split=on")
+        got = steps.parse_layout_line(split)
+        self.assertEqual([st["cards"] for st in got["stages"]], [[0], [1], [2], [3]])
+        self.assertEqual([st["tp"] for st in got["stages"]], [1, 1, 1, 1])
+        self.assertEqual([(st["b0"], st["b1"]) for st in got["stages"]],
+                         [(0, 16), (17, 32), (33, 48), (49, 64)])
+
+
+class TestLateDoneLine(WindowCase):
+    """REVIEW-RESULT F2: the engine writes its done line as the request ends, so the log can lag the API's
+    answer by a moment - the matrix rows poll for the line (wait_done_line, scoped to their own mark) and
+    never lose ms a step or the drafter acceptance to that lag."""
+
+    def test_a_done_line_that_lags_the_answer_still_fills_the_row(self):
+        self.run_runner(["--steps", "layouts", "--server-cmd",
+                         self.server_cmd(["--done-delay", "0.4"])], expect=0)
+        rows = self.by_step()["layouts"]["layouts"]
+        self.assertTrue(rows)
+        for r in rows:
+            for ld in r["loads"]:
+                for row in ld["rows"]:
+                    if row["kind"] == "decode":
+                        self.assertIsNotNone(row["ms_step"],
+                                             "the done line lagged the answer; the row polls for it")
+                        self.assertIsNotNone(row["drafter"], "the drafter acceptance comes off the same line")
+                    else:
+                        self.assertIsNotNone(row["done"],
+                                             "the read's done line lagged the answer; the row polls for it")
+
+
 class TestVerdicts(WindowCase):
     def test_a_switch_that_answers_differently_or_is_slower_ships_off(self):
         self.switches.write_text(json.dumps([
@@ -305,7 +462,7 @@ class TestVerdicts(WindowCase):
             {"name": "default", "chats": [1]},
             {"name": "empty", "chats": [1, 2], "env": {"FAKE_ANSWER": ""}}]))
         self.run_runner(["--steps", "4"], expect=0)
-        rows = {r["arm"]: r for r in self.by_step()["layouts"]["layouts"]}
+        rows = {r["name"]: r for r in self.by_step()["layouts"]["layouts"]}
         self.assertIs(rows["empty"]["identical"], False)
         self.assertEqual(rows["empty"]["verdict"], "turn OFF by default")
         self.assertTrue(rows["default"]["identical"])
@@ -351,7 +508,8 @@ class TestSharedDefault(WindowCase):
     def test_the_side_that_is_the_default_rides_the_models_one_default_load(self):
         self.switches.write_text(json.dumps([self.CLAIMED]))
         self.run_runner(["--steps", "3,4"], expect=0)
-        self.assertEqual(self.records(), ["nc-default", "nc-default-drift", "nc-layout-tp2x2",
+        self.assertEqual(self.records(), ["nc-default", "nc-default-drift", "nc-layout-default-r1",
+                                          "nc-layout-default-r2", "nc-layout-tp2x2-r1", "nc-layout-tp2x2-r2",
                                           "nc-nemochonk_mmvq_il-off"])
         row = self.by_step()["switches"]["switches"][0]
         self.assertEqual(row["default_arm"], "on")
@@ -359,10 +517,13 @@ class TestSharedDefault(WindowCase):
         self.assertEqual(row["sources"]["off"], "nc-nemochonk_mmvq_il-off")
         self.assertTrue(row["identical"])
         self.assertEqual(self.record("nc-default")["default"], True)
-        # the next step reuses the record the earlier one left: the layouts step runs on the default load
-        # the switches step already measured, so it does not load it again
-        self.assertIn("reused", (self.out / "logs" / "layouts.log").read_text(),
-                      "the layouts step reuses the model's default load, it does not load it twice")
+        # the layout arms alternate over loads of their own: none rides the default load
+        self.assertNotIn("reused", (self.out / "logs" / "layouts.log").read_text())
+
+    def test_the_layout_rounds_alternate(self):
+        keys = [l["key"] for l in self.plan(["--steps", "4"])]
+        self.assertEqual(keys, ["nc-layout-default-r1", "nc-layout-tp2x2-r1", "nc-layout-tp2x2-r2",
+                                "nc-layout-default-r2"])
 
     def test_an_unverifiable_default_claim_loads_both_sides(self):
         bad = dict(self.CLAIMED, default_evidence="tools/card_tests/rc2_window/layouts.json:1")
@@ -397,15 +558,14 @@ class TestSharedDefault(WindowCase):
             side, why = L.default_side(sw, cfg)
             self.assertEqual(side, sw["default_arm"], f"{sw['item']}: {why}")
 
-    def test_the_layouts_default_arm_and_the_glimmer_draft_width_share_arms(self):
-        # the shipped layouts table's "default" arm IS the model's default load, and Glimmer's verify16
-        # (draft 16 - 1) IS the drafted arm (draft --draft-width 15): both merge into one load
+    def test_the_glimmer_draft_width_shares_arms(self):
+        # Glimmer's verify16 (draft 16 - 1) IS the drafted arm (draft --draft-width 15): one load
         loads = self.plan(["--steps", "3,4,5"])
         by_what = {}
         for l in loads:
             for role in l["serves"]:
                 by_what.setdefault(role.get("what") or role.get("arm"), []).append(l["key"])
-        self.assertEqual(by_what.get("default"), ["nc-default"])
+        self.assertEqual(by_what.get("default"), ["nc-layout-default-r1", "nc-layout-default-r2"])
         self.assertEqual(by_what.get("drafted"), ["gl-verify16"],
                          "the drafted arm (draft 15) rides the 16-row verify load (draft 16 - 1)")
         self.assertEqual(by_what.get("chats1"), ["gl-verify16"])

@@ -9,11 +9,12 @@ length matters.  Three rules live here:
   * ONE LOAD, SEVERAL MEASUREMENTS - the greedy identity answer, the speed answers and the one-chat and
     two-chat runs of one arm share ONE server.  A load's measure list is the UNION of everything every
     selected step asked of that arm (merge_loads), so a step that runs alone still finds the whole arm.
+    The layout matrix is the exception: its arms alternate over --matrix-rounds loads of their own.
   * THE DEFAULT ARM IS MEASURED ONCE PER MODEL - the run's default (the config's own settings, no
     override) is the arm of every switch whose real default IS that setting.  That is READ OFF THE CODE the
     switch table cites (default_side / verify_evidence), never assumed: a citation that does not resolve to
-    the switch's own getenv line in the tree makes the switch unshared, so both sides load.  Every layout
-    and Glimmer arm whose overrides change nothing is the default arm too (is_default_arm).
+    the switch's own getenv line in the tree makes the switch unshared, so both sides load.  Every
+    Glimmer arm whose overrides change nothing is the default arm too (is_default_arm).
   * A SECOND DEFAULT LOAD AT THE END OF EACH MODEL'S BLOCK - the drift pair.  Two default loads of the same
     settings bracket the box's drift; a verdict whose claimed gain is inside that drift is "not decided",
     never "faster" (apply_drift, read by window.py's summary).
@@ -51,11 +52,37 @@ COST = {
     "load_gl_min": 5.0,           # one Glimmer load
     "load_file_min": 12.0,        # one offered GGUF (~28 GB, over a card pair)
     "answer_min_512": 2.0,        # one greedy answer of 512 tokens (prefill included)
+    "read_min_1k": 0.2,           # 1,024 tokens of a new prompt read
     "two_chat": 1.5,              # two concurrent chats cost this x one chat, not 2 x
 }
 COST_KEYS = tuple(COST)
 
 SLUG_RE = re.compile(r"[^a-z0-9._-]+")
+
+
+def machine_of(a) -> str:
+    """The machine this run measures: --machine when named, else the card count's own - one card "single", two
+    "pair", three or more "quad".  The layout arms of the other machines are skipped."""
+    named = getattr(a, "machine", None) or "auto"
+    if named != "auto":
+        return named
+    n = len([c for c in str(a.cards).split(",") if c.strip()])
+    return "single" if n <= 1 else ("pair" if n == 2 else "quad")
+
+
+def arm_on_machine(arm: dict, machine: str) -> bool:
+    """A layout arm belongs to this machine when its "machine" names it (a name or a list of names); an arm with no
+    "machine" runs on every machine."""
+    want = arm.get("machine")
+    return want is None or (want == machine if isinstance(want, str) else machine in want)
+
+
+def read_sizes(a) -> list:
+    """--read-sizes as integers; ValueError when it is not a comma list of them."""
+    try:
+        return [int(x) for x in str(getattr(a, "read_sizes", "") or "").split(",") if x.strip()]
+    except ValueError:
+        raise ValueError(f"--read-sizes {a.read_sizes!r} is not a comma list of integers") from None
 
 
 def slug(text) -> str:
@@ -104,6 +131,16 @@ def m_speed(tokens, rounds: int) -> dict:
 def m_chats(tokens, n: int, busy: bool = False) -> dict:
     """n concurrent greedy answers of `tokens`, the per-card busy % sampled beside them when `busy`."""
     return {"kind": "chats", "tokens": int(tokens), "n": int(n), "busy": bool(busy)}
+
+
+def m_decode(max_tokens, n: int) -> dict:
+    """The matrix's decode of n chats: tokens/s, busy %, the step's ms and the drafter off the done line."""
+    return {"kind": "decode", "max_tokens": int(max_tokens), "n": int(n)}
+
+
+def m_read(size, seed: str) -> dict:
+    """The matrix's read of a NEW prompt of `size` tokens."""
+    return {"kind": "read", "size": int(size), "seed": seed}
 
 
 def measure_key(m: dict) -> str:
@@ -277,19 +314,23 @@ def build_loads(a, names, cfgs: dict, switches: list, layouts: list) -> list:
                     {"kind": "switch", "model": model, "item": item, "side": s},
                     supplies=[{"item": item, "side": s}])
 
-    # -- step 4, layouts: an arm that changes nothing is the default arm; the others load (their chats)
-    if "layouts" in names and cfgs.get("nc"):
-        for arm in layouts:
-            ov = arm_overrides(arm)
-            chats = [m_chats(a.chat_tokens, int(n), busy=True) for n in (arm.get("chats") or [1])]
-            name = arm.get("name") or "arm"
-            if is_default_arm(cfgs["nc"], ov):
-                add("layouts", "nc", "default", {}, chats,
-                    {"kind": "layout", "model": "nc", "item": f"nc:{name}", "arm": name, "default": True},
-                    arm=name)
-            else:
-                add("layouts", "nc", f"layout-{name}", ov, chats,
-                    {"kind": "layout", "model": "nc", "item": f"nc:{name}", "arm": name}, arm=name)
+    # -- step 4, layouts: this machine's arms, --matrix-rounds loads each, the odd rounds reversed.  Never shared with
+    #    another arm's load: the rounds alternate so that a drift in the box hits every arm alike
+    if "layouts" in names:
+        machine = machine_of(a)
+        arms = [arm for arm in layouts if arm_on_machine(arm, machine) and cfgs.get(str(arm.get("model", "nc")))]
+        try:
+            sizes = read_sizes(a)
+        except ValueError:
+            sizes = []                               # (the step itself refuses it)
+        for rnd in range(max(1, int(getattr(a, "matrix_rounds", 2)))):
+            for arm in (arms if rnd % 2 == 0 else reversed(arms)):
+                model, name = str(arm.get("model", "nc")), arm.get("name") or "arm"
+                add("layouts", model, f"layout-{name}-r{rnd + 1}", arm_overrides(arm),
+                    [m_decode(a.chat_tokens, int(n)) for n in (arm.get("chats") or [1, 2])]
+                    + [m_read(size, f"{model}-{name}-r{rnd}-{size}") for size in sizes],
+                    {"kind": "layout", "model": model, "item": f"{model}:{name}", "arm": name, "round": rnd},
+                    arm=name, spec=arm)
 
     # -- step 5, glimmer: one verify load per row width, the undrafted and drafted identity loads, and the
     #    one/two-chat loads.  Arms that land on the same settings (the draft width's verify row and the
@@ -351,6 +392,9 @@ def _group_of(load: dict, cfgs: dict) -> tuple:
         return (load["model"], "default")
     if kind in ("file", "switch-pair"):
         return (load["model"], kind + "-" + hashlib.sha1(
+            json.dumps(load["overrides"], sort_keys=True).encode()).hexdigest()[:8])
+    if kind == "layout":                             # (every layout load is its own server)
+        return (load["model"], f"{slug(load['label'])}-" + hashlib.sha1(
             json.dumps(load["overrides"], sort_keys=True).encode()).hexdigest()[:8])
     if is_default_arm(cfgs.get(load["model"]) or {}, load["overrides"]):
         return (load["model"], "default")
@@ -441,12 +485,14 @@ def assign_keys(loads: list) -> None:
 
 # ------------------------------------------------------------------------------------------- the minutes
 def measure_min(m: dict, cost: dict) -> float:
-    per = m["tokens"] / 512.0 * cost["answer_min_512"]
+    if m["kind"] == "read":
+        return m["size"] / 1024.0 * cost["read_min_1k"]
+    per = m.get("tokens", m.get("max_tokens")) / 512.0 * cost["answer_min_512"]
     if m["kind"] == "id":
         return per
     if m["kind"] == "speed":
         return per * m["rounds"]
-    if m["kind"] == "chats":
+    if m["kind"] in ("chats", "decode"):
         return per * (cost["two_chat"] if m["n"] >= 2 else 1.0)
     return per
 
@@ -582,6 +628,10 @@ def describe_measure(m: dict) -> str:
     if m["kind"] == "chats":
         return f"{m['n']} chat{'s' if m['n'] != 1 else ''} x {m['tokens']} tok" + \
                (" + busy" if m.get("busy") else "")
+    if m["kind"] == "decode":
+        return f"{m['n']} chat{'s' if m['n'] != 1 else ''} x {m['max_tokens']} tok + busy"
+    if m["kind"] == "read":
+        return f"read {m['size']} tok"
     return m["kind"]
 
 
