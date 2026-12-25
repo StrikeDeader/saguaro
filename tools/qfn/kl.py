@@ -20,7 +20,8 @@
 # not printed for that reference (Ken 12-15: for a rounding-order-only kernel change the bar is the BF16
 # model, not the previous kernel; idea from scoria's ref/ref_kld.py).  A run with no scored positions
 # (every prompt errored, or none intersects the reference) is not ranked - its vacuous KL 0.0 would sort
-# first - it prints after the ranking, marked.
+# first - it prints after the ranking, marked.  A reference still marked "partial" (a bf16_ref.py run
+# that crashed before finalizing) prints a warning: its scores cover only the prompts it holds.
 # run: the engine's split of a prompt is pinned (--batch 1, SAGUARO_CACHE_MESSAGE_BOUNDARY=0 - see FIXED/FIXED_ENV) so
 # it scores exactly the set's planned tail; a prompt that still fails (the engine's answer, or its scored count
 # differing from the set) is marked in meta.json and the run goes on - compare reads the rest, and the run exits 1.
@@ -305,6 +306,17 @@ def cmd_run(a):
             (out / "meta.json").write_text(json.dumps(meta, indent=1))
         raise SystemExit(f"{a.out}: {msg}; see {out}/engine.log")
 
+    def send(line):
+        """One line to the engine's stdin.  An engine that answers ERR and then exits leaves a narrow
+        window: p.poll() can still say "running" when the next write lands, and the BrokenPipeError
+        traceback would end the run with meta.json unwritten - this fails the run cleanly instead,
+        keeping what scored (NITS-141 kl-qwen4-fix 2)."""
+        try:
+            p.stdin.write(line)
+            p.stdin.flush()
+        except OSError as e:
+            fail(f"the engine's pipe broke ({e!r}) - it exited around an answer")
+
     t0 = time.time()
     if wait_for(("READY",), 1800) is None:
         fail("the engine did not get READY")
@@ -320,8 +332,7 @@ def cmd_run(a):
         if (only and pr["name"] not in only) or a.greedy_only:
             continue
         n0, t1 = nlines(), time.time()
-        p.stdin.write("GEN 1 " + ",".join(map(str, pr["ids"])) + "\n")
-        p.stdin.flush()
+        send("GEN 1 " + ",".join(map(str, pr["ids"])) + "\n")
         done = wait_for(("DONE", "ERR"), 1800)
         n1 = nlines()
         # a per-prompt failure marks the prompt in meta.json and the run goes on (a compare reads the rest); only a
@@ -352,8 +363,7 @@ def cmd_run(a):
                 continue
             head = pr["ids"][:len(pr["ids"]) - pr["scored"]]
             t1 = time.time()
-            p.stdin.write(f"GEN {a.greedy} " + ",".join(map(str, head)) + "\n")
-            p.stdin.flush()
+            send(f"GEN {a.greedy} " + ",".join(map(str, head)) + "\n")
             toks = []
             while True:
                 l = wait_for(("T ", "DONE", "ERR"), 1800)
@@ -364,8 +374,7 @@ def cmd_run(a):
                 toks.append(int(l.split()[1]))
             meta["greedy"].append({"name": pr["name"], "tokens": toks, "s": round(time.time() - t1, 1)})
             print(f"{pr['name']:12s} greedy {len(toks)} tokens, {time.time() - t1:6.1f} s", flush=True)
-    p.stdin.write("QUIT\n")
-    p.stdin.flush()
+    send("QUIT\n")
     try:
         p.wait(timeout=300)
     except subprocess.TimeoutExpired:
@@ -508,6 +517,9 @@ def verdict_floor(v, f):
 def cmd_compare(a):
     ref_meta = json.loads((pathlib.Path(a.ref) / "meta.json").read_text())
     bf16 = bool(ref_meta.get("bf16_reference"))   # a BF16 model reference (tools/qfn/bf16_ref.py), not an engine run
+    if ref_meta.get("partial"):   # bf16_ref.py marks meta.json "partial" from the start and clears it only
+        print(f"WARNING: the reference {a.ref} is marked partial - its run did not finish; it holds only "
+              f"the prompts it lists, and every score and the ranking are over that incomplete set.")
     _, ref = read_run(a.ref)
     if bf16:
         print(f"reference: {a.ref}   (the BF16 model's own distributions - tools/qfn/bf16_ref.py; "
@@ -537,6 +549,25 @@ def cmd_compare(a):
         for l in meta.get("engine_lines", []):
             if "slots" in l or "K-quant" in l:
                 print(f"    {l[:150]}")
+        # the prompts that did not get compared, counted (NITS-141 kl-qwen4-fix 1): a prompt marked
+        # failed in a meta.json simply drops out of compare(), and a run of some prompts (--only)
+        # leaves the rest of the reference's prompts unscored - both were silent
+        ref_names = [pr["name"] for pr in ref_meta.get("prompts", [])]
+        not_scored = [n for n in ref_names if n not in r]
+        if not_scored:
+            ref_failed = {pr["name"] for pr in ref_meta.get("prompts", []) if pr.get("error")}
+            run_failed = {pr["name"] for pr in meta.get("prompts", []) if pr.get("error")}
+            cats = {"failed in the reference": [], "failed in the run": [], "not carried by the run": []}
+            for n in not_scored:
+                if n in ref_failed:
+                    cats["failed in the reference"].append(n)
+                elif n in run_failed:
+                    cats["failed in the run"].append(n)
+                else:
+                    cats["not carried by the run"].append(n)
+            why = [f"{k}: {', '.join(v)}" for k, v in cats.items() if v]
+            print(f"{name}: {len(not_scored)} of {len(ref_names)} reference prompts not scored"
+                  + (" (" + "; ".join(why) + ")" if why else ""))
     if bf16:
         print("\nthe reference is the BF16 model: RULE's PASS/FAIL is the kernel-against-kernel bar and does not "
               "apply - the question is closeness, ranked by mean KL (lower = closer), then top-1:")

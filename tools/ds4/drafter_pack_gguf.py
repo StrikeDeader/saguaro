@@ -195,7 +195,7 @@ def convert(dflash: pathlib.Path, out: pathlib.Path, trunk: pathlib.Path | None 
                 tensors[target] = (tname, shape, nbytes, data)
     if unmapped:
         raise SystemExit("%s: %d tensors this does not map (refused, not guessed): %s - run --list and add them to "
-                         "map_name()" % (dflash.name, len(unmapped), ", ".join(unmapped[:12])))
+                         "map_name() / map_top()" % (dflash.name, len(unmapped), ", ".join(unmapped[:12])))
     # the markov head the engine's TP-head check reads: BF16 (dequantise a Q8_0 one)
     for name, (dt, shape, nbytes, data) in list(tensors.items()):
         if ".markov_head." in name and dt == "Q8_0":
@@ -223,8 +223,8 @@ def convert(dflash: pathlib.Path, out: pathlib.Path, trunk: pathlib.Path | None 
 
 
 def listing(dflash: pathlib.Path) -> int:
-    """What the dflash file holds and how map_name() reads it: every tensor, its type and shape, and the mtp.* name it
-    would become (or "UNMAPPED").  The check the real file needs before the conversion is trusted."""
+    """What the dflash file holds and how map_name() / map_top() read it: every tensor, its type and shape, and the
+    mtp.* name it would become (or "UNMAPPED").  The check the real file needs before the conversion is trusted."""
     g = pg.Gguf(dflash)
     print("%s: architecture %r, %d tensors" % (dflash.name, g.kv.get("general.architecture"), len(g.tensors)))
     last = max((int(m.group(1)) for name, _, _, _ in g.tensors if (m := BLOCK.match(name))), default=-1)

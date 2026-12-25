@@ -68,21 +68,22 @@ ledger below - message strings, test-table rows and fixtures, each with its reas
 the (file, name) pairs' occurrences that match no read shape; a read at another line of the same file is
 still a read (shapes are checked first).
 
-The classes (item 2), applied in this order (the rules and the reviewed overrides are the classification's
-record; Ken reviews the BEHAVIOUR-CHANGING-DELETE rows):
-  DEAD                     the reviewed DEAD_NAMES ledger: documented or set, read nowhere (each verified)
+The classes (item 2).  classify() applies them in this order (the rules and the reviewed overrides are the
+classification's record; Ken reviews the BEHAVIOUR-CHANGING-DELETE rows):
   BEHAVIOUR-CHANGING-DELETE  the reviewed BCD_NAMES ledger: a near-miss / experiment switch with in-tree
                              evidence it is slated (DIVERGENCE.md cites each); deleting it changes behaviour
                              for anyone who set it - Ken reviews
-  DEBUG                    a dev-only knob: a TRACE/PROF/DUMP/VERBOSE/STATS/CHECK/VERIFY/LOGIT/BENCH/CALIB/
-                             GOLDEN/PARITY/TEST/DEBUG/LOG/NSYS token segment, or read only from tools/,
-                             bench/ and tests
   KEEP-SETTING              a user/deployment knob: set by a repo config's env (checked before the tokens,
                              so a config's own knob stays a setting even with a debug token in its name),
                              or a path/file/dir/key/template suffix (_FILE, _DIR, _PATH, _TEMPLATE,
                              _API_KEY, _KEY; checked after the DEBUG tokens, so KV_VERIFY_FILE is DEBUG)
                              -> a settings.toml key (CFG-1/2)
+  DEBUG                    a dev-only knob: a TRACE/PROF/DUMP/VERBOSE/STATS/CHECK/VERIFY/LOGIT/BENCH/CALIB/
+                             GOLDEN/PARITY/TEST/DEBUG/LOG/NSYS token segment, or read only from tools/,
+                             bench/ and tests
   TUNING                    the rest: a per-arch/per-model constant -> a tuning/*.toml row (CFG-2)
+DEAD is not a classify() step: the DEAD_NAMES ledger's names are documented or set, read nowhere (each
+verified), carry no read site, and are written as their own rows.
 """
 from __future__ import annotations
 
@@ -846,6 +847,17 @@ def read_names(occs) -> dict:
     return out
 
 
+def unique_sites(occs):
+    """Occurrences sorted by (file, line), each site listed once: a line that reads one name twice (two
+    getenv calls on one line) is one site in the lists (NITS-141 p6-names-classify 2)."""
+    out, seen = [], set()
+    for o in sorted(occs, key=lambda o: (o.file, o.line)):
+        if (o.file, o.line) not in seen:
+            seen.add((o.file, o.line))
+            out.append(o)
+    return out
+
+
 def configs_setting(root: Path = ROOT) -> dict:
     """{name: [config files]} - the repo configs' "env" blocks (item 1's "the configs that set each")."""
     out = {}
@@ -869,7 +881,7 @@ def write_inventory(occs, path: Path) -> int:
     cfgs = configs_setting()
     lines = ["name\treads\tconfigs"]
     for name in sorted(reads):
-        sites = ";".join(f"{o.file}:{o.line}" for o in sorted(reads[name], key=lambda o: (o.file, o.line)))
+        sites = ";".join(f"{o.file}:{o.line}" for o in unique_sites(reads[name]))
         lines.append(f"{name}\t{sites}\t{';'.join(cfgs.get(name, []))}")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -893,7 +905,8 @@ def write_inventory(occs, path: Path) -> int:
 #             KEEP-SETTING (a repo config's env block sets it, or a path/dir/file/key/template token),
 #             DEBUG (a dev-only token segment - TRACE/PROF/DUMP/VERBOSE/STATS/CHECK/VERIFY/LOGIT/BENCH/
 #             CALIB/GOLDEN/PARITY/TEST/DEBUG/LOG/LOGS/NSYS - or read only from tools/, bench/ and
-#             tests), TUNING (the rest).  In that order; the config-set check comes before the tokens,
+#             tests), TUNING (the rest).  The last four in that order (DEAD is a separate ledger: read
+#             nowhere, written as its own rows); the config-set check comes before the tokens,
 #             so a config's own knob stays a setting even when its name carries a debug token.
 
 DOC_ROW = re.compile(r'^\|\s*`(SAGUARO_[A-Za-z0-9_]+)`\s*\|([^|]*)\|(.*)\|\s*$', re.M)
@@ -971,19 +984,26 @@ def second_arg_literal(src: str, i: int):
     """The second argument's literal of the call whose opening bracket is the innermost one before the
     name literal at src position i - the code's own default where the helper takes one (env_num("X", 4),
     store_env("X", 1), os.environ.get("X", d), ...).  Same line only; None when there is none or it is
-    not a literal."""
-    depth, j = 0, i
-    while j >= 0:
-        c = src[j]
-        if c in ")]}":
-            depth += 1
+    not a literal.  The bracket scan tracks string literals, so a ) or ( inside one is not a bracket
+    (NITS-141 p6-names-classify 6: the old backward count read one and lost the call)."""
+    stack, quote, k = [], None, 0
+    while k < i:
+        c = src[k]
+        if quote:
+            if c == "\\":
+                k += 1
+            elif c == quote:
+                quote = None
+        elif c in "\"'":
+            quote = c
         elif c in "([{":
-            if depth == 0:
-                break
-            depth -= 1
-        j -= 1
-    if j < 0:
+            stack.append(k)
+        elif c in ")]}" and stack:
+            stack.pop()
+        k += 1
+    if not stack:
         return None
+    j = stack[-1]
     depth, quote, args, start, k, n = 0, None, [], j + 1, j + 1, len(src)
     while k < n:
         c = src[k]
@@ -1154,7 +1174,7 @@ def write_csv(occs, path: Path):
     rows = [["name", "where_read", "default", "does", "class"]]
     counts = {}
     for name in sorted(reads):
-        sites = sorted(reads[name], key=lambda o: (o.file, o.line))
+        sites = unique_sites(reads[name])
         where = ";".join(f"{o.file}:{o.line}" for o in sites)
         documented = doc.get(name)
         dflt = (extract_default(sites[0], cache) or (documented[0] if documented else None) or "unset")

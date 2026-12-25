@@ -273,6 +273,7 @@ class DrafterPackGguf(unittest.TestCase):
             conv.convert(dflash, self.dir / "out")
         self.assertIn("some_unknown_thing", str(cm.exception))
         self.assertIn("some_top_unknown", str(cm.exception))
+        self.assertIn("map_name() / map_top()", str(cm.exception))   # the advice names both maps (NITS-141 ds4-1214-dflash-map N1)
 
     def test_a_q8_0_markov_head_is_dequantised_to_bf16(self):
         """The engine's TP-head check wants the markov embed BF16; a Q8_0 one is dequantised here (the Q8_0 file's is

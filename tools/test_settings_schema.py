@@ -270,6 +270,36 @@ class SchemaSelfCheck(unittest.TestCase):
             'schema = 1\n[settings.x]\ntype = "int"\nrule = "CTX-1"\ndoc = "d"\ndefault = 0\n'
             "min = 5\nmax = 1\n", "inverted"))
 
+    def test_a_default_that_is_not_its_type_is_refused(self):
+        # NITS-141 p2a-settings-toml N2: load_schema checked a leaf's default for presence, never shape
+        self.assertIn("default", self._refused(
+            'schema = 1\n[settings.x]\ntype = "int"\nrule = "CTX-1"\ndoc = "d"\ndefault = "abc"\n',
+            "int default"))
+        self.assertIn("default", self._refused(
+            'schema = 1\n[settings.x]\ntype = "bool"\nrule = "CTX-1"\ndoc = "d"\ndefault = 1\n',
+            "bool default"))
+        self.assertIn("default", self._refused(
+            'schema = 1\n[settings.x]\ntype = ["int", "bool"]\nrule = "CTX-1"\ndoc = "d"\ndefault = "s"\n',
+            "union default"))
+
+    def test_a_default_outside_its_range_is_refused(self):
+        self.assertIn("default", self._refused(
+            'schema = 1\n[settings.x]\ntype = "int"\nrule = "CTX-1"\ndoc = "d"\ndefault = 9\n'
+            "min = 0\nmax = 5\n", "range"))
+
+    def test_an_array_default_with_a_bad_item_is_refused(self):
+        self.assertIn("default", self._refused(
+            'schema = 1\n[settings.x]\ntype = "array"\nrule = "CTX-1"\ndoc = "d"\n'
+            'item_type = "int"\ndefault = [1, "two"]\n', "array default"))
+
+    def test_a_default_equal_to_the_sentinel_is_kept(self):
+        # the sentinel is how TOML writes "unset" (the key's own default): full_context_conversations'
+        # "parallel" and the ram_budget_gib/vram_reserve_mib rows' "auto" are exactly this shape
+        p = self.dir / "schema.toml"
+        p.write_text('schema = 1\n[settings.x]\ntype = "int"\nrule = "CTX-1"\ndoc = "d"\n'
+                     'default = "parallel"\nsentinel = "parallel"\n', encoding="utf-8")
+        self.assertEqual(SS.load_schema(p)["x"]["default"], "parallel")
+
 
 class CompleteFileFields(unittest.TestCase):
     """The entry additions 1.4 P6's complete file needs (PLAN-p6-settings-complete): `replaces`, `free`

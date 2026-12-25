@@ -26,8 +26,9 @@ and asserts:
   * (PLAN-p5-handshake) a frame that decodes to hello or hello_ack ALSO goes through the handshake
     library's check entry (serve/wire/handshake.py: check_engine_hello / check_hello_ack), which
     must return or raise WireError (HandshakeError is one) - never a wrong answer, never anything
-    else.  The corpus carries the handshake library's own frames too, so the check's accept path is
-    exercised beside its refusal path.
+    else; a returned value that is not the frame's own decoded object fails the run.  The corpus
+    carries the handshake library's own frames too, so the check's accept path is exercised beside
+    its refusal path.
 Exit 0 clean, 1 on the first violation (the offending input is printed under scratch/ too, for the
 reproducer).  Deterministic per --seed.
 """
@@ -113,14 +114,21 @@ def check(rng: random.Random, it: int, data: bytes) -> bool:
     if checker is not None:
         # PLAN-p5-handshake: the handshake library's check entries share the wire's contract -
         # return, or raise WireError (HandshakeError is one); never a wrong answer, never anything
-        # else.  A mismatched proto/schema_hash refuses loudly; a matching one returns.
+        # else.  A mismatched proto/schema_hash refuses loudly; a matching one returns.  The return
+        # is pinned against the frame's own decoded object (NITS-141 p5-handshake N2: "returned or
+        # raised" alone would pass a checker answering with a wrong dict - the library returns the
+        # decoded object unchanged today, and this pins that pass-through).
         try:
-            checker(data)
+            got = checker(data)
         except wire.WireError:
             pass                                        # a loud refusal: the answer
         except Exception as e:                          # noqa: BLE001 - that is the point
             raise SystemExit(f"iteration {it}: the {name} handshake check raised "
                              f"{type(e).__name__}: {e}\ninput: {data!r}")
+        else:
+            if got != obj:
+                raise SystemExit(f"iteration {it}: the {name} handshake check returned {got!r}, "
+                                 f"not the frame's own decoded object {obj!r}\ninput: {data!r}")
     return True
 
 

@@ -111,7 +111,9 @@ MORTAR_ROWS = (
          kernel="models/glimmer/kernels/cpu_slice.cpp (the AVX-512 tier on the 9800X3D)",
          measures="the slice's CpuSliceStats (ms, macs) at shares {5, 10, 15, 20, 25}% beside the "
                   "card's ms a step, feeding tools/glimmer/slice_share.py's crossover (the plan's "
-                  "figures: ~24 ms card, ~19 ms CPU at 10% -> s* ~= 12.6%)",
+                  "figures: ~24 ms card, ~19 ms CPU at 10% -> s* ~= 12.6%); the q8_1 form takes each "
+                  "share as a whole 32-row window (slice_share.rows_for_share_q8 - ffn_share_q "
+                  "refuses any other)",
          candidates=("cpu_slice_share",),
          seam="the slice bench on the 9800X3D (glimmer_cpu_slice_test's ffn_share path with stats) "
               "+ the card's decode step time - owed: the bench harness (the stats API exists)",
@@ -249,7 +251,8 @@ def grade(row: dict, figure) -> str:
     that does not meet its bar is "fail", the batch never hides it."""
     kind = row["bar"]["kind"]
     if kind == "rel":                       # the parity rows: worst rel against the CPU twin
-        return "pass" if figure <= BAR_REL else "fail"
+        rel = figure.get("worst_rel", 1.0) if isinstance(figure, dict) else figure
+        return "pass" if rel <= BAR_REL else "fail"
     if kind == "chunk":                     # the WMMA chunk row: the rels at chunk > 64 + timing
         return "pass" if (figure.get("worst_rel", 1.0) <= BAR_REL
                           and figure.get("time_delta_pct", 99.0) <= 2.0) else "fail"

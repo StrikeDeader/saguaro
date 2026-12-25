@@ -213,6 +213,9 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
   the last of them headlines the stop; a refusing check (the room to pin RAM) ahead of a later check that only warns
   (which clang-cl compiles the engine) could let the warning headline the stop before. Refusals merge last now, so the
   stop headlines the refusal.
+- **The KL compare tool warns about an unfinished reference.** Comparing an engine run against a BF16 reference whose
+  own run crashed part way now prints a warning: `tools/qfn/kl.py compare` says the reference is marked partial and
+  covers only the prompts it holds, so the scores and the ranking are over that incomplete set.
 
 ### Saguaro 1.4.0-beta (prerelease)
 

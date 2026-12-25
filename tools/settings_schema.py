@@ -104,7 +104,8 @@ def _tn(value) -> str:
 def load_schema(path=None) -> dict:
     """The schema file as a tree: {key: entry}, an entry's subtables under "fields" (empty for a leaf).
     Raises ValueError on a schema file that is not one: a wrong version, an entry without its type /
-    rule / doc (a leaf also without its default), an unknown type, an inverted range, a table with a
+    rule / doc (a leaf also without its default), an unknown type, a leaf default that is not a value
+    its type takes (nor its sentinel, where it has one), an inverted range, a table with a
     default of its own (a table's default is assembled from its fields')."""
     path = Path(path) if path is not None else SCHEMA_PATH
     try:
@@ -209,6 +210,8 @@ def _entry(name, table, where, top=True) -> dict:
     sentinel = own.get("sentinel")
     if sentinel is not None and not isinstance(sentinel, str):
         raise ValueError(f"{where}: settings key {name!r}: sentinel must be a string")
+    if "default" in own:
+        _check_default(name, own, where)
     if union:
         if "item_type" in own:
             raise ValueError(f"{where}: settings key {name!r}: item_type belongs to an array")
@@ -220,6 +223,31 @@ def _entry(name, table, where, top=True) -> dict:
     elif "item_type" in own:
         raise ValueError(f"{where}: settings key {name!r}: item_type belongs to an array")
     return out
+
+
+def _check_default(name, own, where):
+    """A leaf's default must be a value the key takes (NITS-141 p2a-settings-toml N2: load_schema
+    checked a top-level leaf's default for presence, never its shape): one of its type's values
+    within its range / choices - or, for a key with a sentinel, the sentinel itself (TOML has no
+    null, so a default that means "unset" is written as the sentinel string, e.g.
+    full_context_conversations' "parallel").  Same checks validate() applies to a user's value."""
+    t, d = own["type"], own["default"]
+    sentinel = own.get("sentinel")
+    if sentinel is not None and d == sentinel:
+        return
+    lo, hi, choices = own.get("min"), own.get("max"), own.get("choices")
+    if t == "array":
+        it = own.get("item_type")
+        if isinstance(d, list) and all(_matches(it, x, lo, hi, choices) for x in d):
+            return
+        raise ValueError(f"{where}: settings key {name!r}: default {d!r} is not an array of {it} "
+                         f"within its range / choices")
+    members = t if isinstance(t, list) else (t,)
+    if any(_matches(m, d, lo, hi, choices) for m in members):
+        return
+    raise ValueError(f"{where}: settings key {name!r}: default {d!r} is not a "
+                     f"{' or '.join(members)}"
+                     + (f" or the sentinel {sentinel!r}" if sentinel is not None else ""))
 
 
 def removed_keys_found(settings) -> list:

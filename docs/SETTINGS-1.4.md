@@ -36,10 +36,9 @@ The engines carry the same defaults compiled in.
 ## This machine's tuning
 
 `./saguaro.sh --calibrate` measures what only your PC can answer: the share of the work sent over PCIe, the number of
-CPU threads, the draft floor and so on, depending on the engine. A value is kept only when it is clearly faster. It
-goes into the config, and a setup again keeps it.
-
-The measurement is also written to `var/tuning/<device>.toml`. The Qwen engine reads that file when it loads.
+CPU threads, the draft floor and so on, depending on the engine. A value is kept only when it is clearly faster.
+It is written to the machine's own file, `var/tuning/<device>.toml`; your config is not touched. The Qwen engine
+reads that file when it loads.
 
 - It holds tuning values only, never a setting that changes answers.
 - It is ignored, with one line in the log, when it was made for another driver version. Calibrate again then.

@@ -102,6 +102,21 @@ def rows_for_share(share: float, n_ff: int = N_FF) -> int:
     return rows
 
 
+def rows_for_share_q8(share: float, n_ff: int = N_FF) -> int:
+    """rows_for_share rounded to a multiple of 32 rows: the q8_1 form (ffn_share_q) quantises act
+    in 32-value blocks, so its window must be a multiple of 32 - cpu_slice.cpp's ffn_share_q refuses
+    any other (NITS-141 gl0-9-tuning M1: rows_for_share's round(share * n_ff) is generally not one,
+    10% of 19968 is 1997).  Rounding moves the share by at most 16/n_ff of a point (0.08 at
+    Glimmer's 19968 rows); a positive share stays at least one 32-row block.  The wiring that feeds
+    ffn_share_q (GL1.2's planner, the mortar slice_overlap bench) takes its rows from here."""
+    if not 0.0 <= share <= 1.0:
+        raise ValueError(f"share {share} is not in [0, 1]")
+    rows = rows_for_share(share, n_ff)
+    if rows == 0:
+        return 0
+    return max(32, int(round(rows / 32)) * 32)
+
+
 def evaluate(card_ms: float, macs_per_ms: float, shares, n_embd: int = N_EMBD, n_ff: int = N_FF) -> list:
     """The batch's table: per candidate share, the CPU's ms, the step's ms and whether the CPU hides
     (the plan's Q8 figures are read off this).  shares: an iterable of fractions in [0, 1]."""

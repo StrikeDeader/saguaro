@@ -39,6 +39,19 @@ class GeometryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             SS.rows_for_share(1.5)
 
+    def test_rows_for_share_q8(self):
+        # the q8_1 form (ffn_share_q) refuses a window that is not a multiple of 32 rows
+        # (cpu_slice.cpp's throw): rows_for_share_q8 rounds to one (NITS-141 gl0-9-tuning M1)
+        self.assertEqual(SS.rows_for_share_q8(0.0), 0)
+        self.assertEqual(SS.rows_for_share_q8(1.0), SS.N_FF)   # 19968 is a multiple of 32
+        self.assertEqual(SS.rows_for_share_q8(0.10), 1984)     # 1997 -> 62 * 32
+        self.assertEqual(SS.rows_for_share_q8(0.05), 992)      # 998 -> 31 * 32
+        self.assertEqual(SS.rows_for_share_q8(1e-9), 32)       # a positive share is a block
+        for s in (0.05, 0.10, 0.15, 0.20, 0.25):               # the batch's shares
+            self.assertEqual(SS.rows_for_share_q8(s) % 32, 0)
+        with self.assertRaises(ValueError):
+            SS.rows_for_share_q8(1.5)
+
     def test_the_refusals(self):
         with self.assertRaises(ValueError):
             SS.ffn_macs(-0.1)

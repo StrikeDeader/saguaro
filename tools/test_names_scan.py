@@ -138,5 +138,39 @@ class PositiveControlTests(Fixture):
         self.assertEqual(bad, [])
 
 
+class SecondArgLiteral(unittest.TestCase):
+    def test_the_plain_shape_reads_the_default(self):
+        src = 'env_num("EXAMPLE_KNOB", 4)'
+        self.assertEqual(NS.second_arg_literal(src, src.find('"EXAMPLE_KNOB"')), "4")
+
+    def test_a_get_with_a_literal_default(self):
+        src = 'os.environ.get("EXAMPLE_KNOB", 3)'
+        self.assertEqual(NS.second_arg_literal(src, src.find('"EXAMPLE_KNOB"')), "3")
+
+    def test_a_bracket_inside_a_string_is_not_a_bracket(self):
+        # the name is this call's third argument; the second is 7.  The old backward count read the )
+        # inside "x)y" as a bracket, ran past the call's own ( and answered None.
+        src = 'h("x)y", 7, "EXAMPLE_KNOB", 8)'
+        self.assertEqual(NS.second_arg_literal(src, src.find('"EXAMPLE_KNOB"')), "7")
+
+    def test_no_call_before_the_name_answers_none(self):
+        self.assertIsNone(NS.second_arg_literal('"EXAMPLE_KNOB", 4', 0))
+
+
+class UniqueSites(unittest.TestCase):
+    def test_one_site_per_file_line(self):
+        occs = [NS.Occ("a.cpp", 20, "EXAMPLE_KNOB", "read", "getenv"),
+                NS.Occ("a.cpp", 10, "EXAMPLE_KNOB", "read", "getenv"),
+                NS.Occ("a.cpp", 10, "EXAMPLE_KNOB", "read", "atoi(getenv)")]
+        sites = NS.unique_sites(occs)
+        self.assertEqual([(o.file, o.line) for o in sites], [("a.cpp", 10), ("a.cpp", 20)])
+
+    def test_sorted_by_file_and_line(self):
+        occs = [NS.Occ("b.cpp", 5, "EXAMPLE_KNOB", "read", "getenv"),
+                NS.Occ("a.cpp", 9, "EXAMPLE_KNOB", "read", "getenv")]
+        sites = NS.unique_sites(occs)
+        self.assertEqual([(o.file, o.line) for o in sites], [("a.cpp", 9), ("b.cpp", 5)])
+
+
 if __name__ == "__main__":
     unittest.main()
