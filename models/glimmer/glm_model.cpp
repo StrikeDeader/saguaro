@@ -704,8 +704,14 @@ struct GlimmerModel::Impl {
         host_ring.build(M(0).g.dev, held_stride(held));
     }
     void load_held(HeldFfn& h) {
-        h.card = gm::dev_alloc(h.bytes);
-        gm::h2d(h.card, h.host ? h.host : h.src, h.bytes);
+        void* to = gm::dev_alloc(h.bytes);
+        try {
+            gm::h2d(to, h.host ? h.host : h.src, h.bytes);
+        } catch (...) {
+            gm::dev_free(to);
+            throw;
+        }
+        h.card = to;   // (only whole: settle_held lets the layer read it)
     }
     uint64_t give_way(int dev, uint64_t bytes) {
         uint64_t got = 0;
@@ -713,7 +719,11 @@ struct GlimmerModel::Impl {
         for (size_t i = held.size(); i-- > 0 && got < bytes;) {
             HeldFfn& h = held[i];
             if (!h.card) continue;
-            pin(h);
+            try {
+                pin(h);
+            } catch (const std::exception&) {   // (no host memory for it: what has left so far is the room given)
+                break;
+            }
             if (!got) sync_all();
             gm::dev_free(std::exchange(h.card, nullptr));
             got += held_slot_bytes(h.bytes);
