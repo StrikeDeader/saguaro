@@ -29,6 +29,7 @@
 
 #include "dflash2_body.inc"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -119,6 +120,102 @@ __global__ void df2_gemv_wide_kernel(const W* w, const float* x, float* y, int n
         }
 }
 
+#ifndef __HIPCC__
+/// The same product on FP16 matrix cores (sm_75+), for BF16 weights: a block is two tiles of 16 outputs by four parts of
+/// the inputs over G groups of 8 rows.  x goes through shared memory as FP16 once a block; a lane reads 8 weights (16
+/// bytes) of its two rows and spends them over four steps - the inputs' order inside a sum is free.
+constexpr int kTcTiles = 2, kTcParts = 4, kTcStep = 32 * kTcParts;   // inputs a block takes at a time
+
+__device__ __forceinline__ uint32_t half_pair(float a, float b) {
+    const auto h = [](float v) { return (uint32_t) __half_as_ushort(__float2half_rn(fminf(fmaxf(v, -65504.0f), 65504.0f))); };
+    return h(a) | h(b) << 16;
+}
+__device__ __forceinline__ uint32_t bf16_pair_half(uint32_t u) {
+    const half2 h = __floats2half2_rn(__uint_as_float(u << 16), __uint_as_float(u & 0xFFFF0000u));
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+template <int G>
+__global__ __launch_bounds__(kTcTiles * kTcParts * 32, 2) void df2_gemv_tc_kernel(
+    const uint16_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int n_in, int n_out, int rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    __shared__ uint4 s_x[kTcParts][G * 8 * 4];   // [part][row][lane & 3]: 8 inputs
+    __shared__ float s_sum[kTcTiles * (kTcParts - 1)][G * 4][32];
+    const int t = threadIdx.x, l = t & 31, q = l & 3, wid = t >> 5, part = wid % kTcParts, tile = wid / kTcParts;
+    const int out0 = (blockIdx.x * kTcTiles + tile) * 16, row0 = blockIdx.y * 8 * G;
+    const uint16_t* wp[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) wp[r] = w + (size_t) (out0 + 8 * r + l / 4 < n_out ? out0 + 8 * r + l / 4 : n_out - 1) * n_in + 32 * part + 8 * q;
+    float acc[G][4];
+#pragma unroll
+    for (int g = 0; g < G; ++g) acc[g][0] = acc[g][1] = acc[g][2] = acc[g][3] = 0.0f;
+    for (int i = 0; i < n_in; i += kTcStep) {
+        const uint4 v[2] = {*reinterpret_cast<const uint4*>(wp[0] + i), *reinterpret_cast<const uint4*>(wp[1] + i)};
+        __syncthreads();
+        for (int k = t; k < kTcParts * G * 8 * 4; k += kTcTiles * kTcParts * 32) {   // k: 8 inputs of one row
+            const int p = k / (G * 32), r = (k / 4) % (G * 8), row = row0 + r;
+            uint4 o = make_uint4(0, 0, 0, 0);
+            if (row < rows) {
+                const float4* const f = reinterpret_cast<const float4*>(x + (size_t) row * n_in + i + 32 * p + 8 * (k & 3));
+                const float4 a = f[0], b = f[1];
+                o = make_uint4(half_pair(a.x, a.y), half_pair(a.z, a.w), half_pair(b.x, b.y), half_pair(b.z, b.w));
+            }
+            s_x[p][r * 4 + (k & 3)] = o;
+        }
+        __syncthreads();
+        const uint32_t a[4][2] = {{bf16_pair_half(v[0].x), bf16_pair_half(v[1].x)}, {bf16_pair_half(v[0].y), bf16_pair_half(v[1].y)},
+                                  {bf16_pair_half(v[0].z), bf16_pair_half(v[1].z)}, {bf16_pair_half(v[0].w), bf16_pair_half(v[1].w)}};
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const uint4 b4 = s_x[part][g * 32 + l];
+            const uint32_t b[4] = {b4.x, b4.y, b4.z, b4.w};
+            float(&d)[4] = acc[g];
+#pragma unroll
+            for (int s = 0; s < 4; ++s)
+                asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[s][0]), "r"(a[s][1]), "r"(b[s]));
+        }
+    }
+    if (part != 0) {
+#pragma unroll
+        for (int k = 0; k < G * 4; ++k) s_sum[tile * (kTcParts - 1) + part - 1][k][l] = acc[k / 4][k % 4];
+    }
+    __syncthreads();
+    if (part != 0) return;
+#pragma unroll
+    for (int k = 0; k < G * 4; ++k) {
+        float s = acc[k / 4][k % 4];
+#pragma unroll
+        for (int p = 0; p < kTcParts - 1; ++p) s += s_sum[tile * (kTcParts - 1) + p][k][l];
+        const int out = out0 + 8 * ((k >> 1) & 1) + l / 4, row = row0 + 8 * (k / 4) + 2 * q + (k & 1);
+        if (out < n_out && row < rows) y[(size_t) row * n_out + out] = s;
+    }
+#endif
+}
+
+/// The launch, where the card and the shape take it.  T4, 1664 outputs of 6656 inputs: 90 us for 16 rows against 172,
+/// 140 for 32 against 268, 158 for 60 against 456; the inputs' rounding to FP16 is ~8e-4 of the output's RMS.
+bool df2_gemv_tc(const uint16_t* w, const float* x, float* y, int n_in, int n_out, int rows, cudaStream_t s) {
+    int dev = 0;
+    static int cc[16] = {};
+    if (n_in % kTcStep != 0 || (uintptr_t) w % 16 != 0 || (uintptr_t) x % 16 != 0 || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+    if (cc[dev] == 0) {
+        int maj = 0, mnr = 0;
+        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev);
+        cc[dev] = maj * 10 + mnr;
+    }
+    if (cc[dev] < 75) return false;
+    const auto go = [&]<int G>() {
+        const dim3 grid((unsigned) ((n_out + 16 * kTcTiles - 1) / (16 * kTcTiles)), (unsigned) ((rows + 8 * G - 1) / (8 * G)));
+        df2_gemv_tc_kernel<G><<<grid, kTcTiles * kTcParts * 32, 0, s>>>(w, x, y, n_in, n_out, rows);
+    };
+    if (rows <= 16) go.template operator()<2>();
+    else go.template operator()<4>();
+    return true;
+}
+#endif
+
 /// n_in is a multiple of 32 (the gate's), so every four-value read is aligned.
 void df2_gemv_wide(int type, const void* w, const float* x, float* y, int64_t n_in, int64_t n_out,
                    int64_t rows, void* stream) {
@@ -126,6 +223,13 @@ void df2_gemv_wide(int type, const void* w, const float* x, float* y, int64_t n_
     constexpr int warps = 4;
     const dim3 grid((unsigned) ((n_out + kWideOut * warps - 1) / (kWideOut * warps)),
                     (unsigned) ((rows + kWideRows - 1) / kWideRows));
+#ifndef __HIPCC__
+    if (type == maya::kernels::kBF16 &&
+        df2_gemv_tc((const uint16_t*) w, x, y, (int) n_in, (int) n_out, (int) rows, (cudaStream_t) stream)) {
+        check("glimmer::kernels::df2_gemv_wide");
+        return sync("glimmer::kernels::df2_gemv_wide", stream);
+    }
+#endif
     if (type == maya::kernels::kBF16)
         df2_gemv_wide_kernel<<<grid, warps * 32, 0, (cudaStream_t) stream>>>(
             (const uint16_t*) w, x, y, (int) n_in, (int) n_out, (int) rows);
