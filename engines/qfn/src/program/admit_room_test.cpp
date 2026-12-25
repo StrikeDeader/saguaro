@@ -5,6 +5,7 @@
 // nothing can give ends the request.
 #include "admit_room.hpp"
 #include "slot_saves.hpp"
+#include "slot_fit_card.hpp"
 #include "saguaro_qfn/program/host_give_wait.hpp"
 
 #include <algorithm>
@@ -175,6 +176,26 @@ Answer request(Machine& m, int b, int64_t cells) {
 }  // namespace
 
 int main() {
+    {   // a running answer's grow on several cards: only the idle conversations of the short card give
+        std::vector<int> free = {9, 0, 1}, idle = {5, 2, 1}, asked;   // each needs 2; an idle one gives 1
+        const auto stop = [&] { for (int k = 0; k < 3; ++k) if (free[(size_t) k] < 2) return k; return -1; };
+        const auto grow = [&](int r) {
+            asked.clear();
+            return strata::program::slot_fit::room_from_idle(r, [&] { return stop() < 0 ? 0 : 1; }, stop, [&](int k) {
+                asked.push_back(k);
+                if (idle[(size_t) k] == 0) return 1;
+                --idle[(size_t) k];
+                ++free[(size_t) k];
+                return 0;
+            });
+        };
+        CHECK(grow(1) == 0 && asked == (std::vector<int>{1, 1, 2}) && idle[0] == 5);
+        CHECK(grow(0) == 0 && asked.empty());
+        CHECK(grow(2) == 2 && asked.empty());          // the card is busy: nobody is asked
+        free = {9, 0, 0};
+        idle = {5, 0, 3};
+        CHECK(grow(1) == 1 && asked == std::vector<int>{1} && idle[2] == 3);   // card 1 has none left: card 2 keeps its own
+    }
     {   // 12-25 10:03: 98,895 tokens beside an idle conversation of 162,824, 3.14 GiB available, 2.63 GiB of saves
         Machine m;
         m.avail = 3.14;

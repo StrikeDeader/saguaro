@@ -16,7 +16,8 @@ public:
     static constexpr double kRetryS = 30.0;    // a direct write runs on the serving thread: a failed one waits this long
     static constexpr double kAgainS = 3.0;     // what made a save fail may pass: the last try comes this much later
     static constexpr double kLandS = 60.0;     // a save on its way for longer hangs
-    static constexpr double kForgetS = 60.0;   // a gap between two looks after which the count starts over
+    static constexpr double kForgetS = 180.0;  // a gap between two looks after which the count starts over (the Mac's
+                                               // regrow may look only every 160 s)
 
     void on_way(int slot, double t0, double now) {
         One& o = at(slot, t0);
@@ -43,10 +44,11 @@ public:
         const One* o = find(slot, t0);
         return o && o->first >= 0.0 && !o->direct && now - o->first >= kAgainS && now - o->last <= kForgetS;
     }
-    // Not worth another try yet: it failed a moment ago and the folder got no smaller.
+    // Not worth another try yet: it failed a moment ago and the folder got no smaller.  The second try comes soon: until
+    // it failed too the conversation holds its memory.
     bool waits(int slot, double t0, uint64_t folder_bytes, double now) const {
         const One* o = find(slot, t0);
-        return o && o->first >= 0.0 && folder_bytes >= o->folder && now - o->last < kRetryS && !try_direct(slot, t0, now);
+        return o && o->first >= 0.0 && folder_bytes >= o->folder && now - o->last < (o->last == o->first ? kAgainS : kRetryS) && !try_direct(slot, t0, now);
     }
     // It may go without a save, when nothing else gives.
     bool may_go(int slot, double t0, double now) const {
@@ -75,11 +77,14 @@ private:
     std::vector<One> all_;
 };
 
+// Seconds before a turn save that failed `n` times over is captured anew: each costs a whole capture.
+inline int recapture_pause_s(int n) { return n >= 5 ? 600 : 30 << (n < 0 ? 0 : n); }
+
 // Whether the saves under way are worth waiting for: not once nothing of them landed for kLandS (a hung disk).
 class SavesPending {
 public:
     bool worth_waiting(uint64_t pending_bytes, double now) {
-        if (since_ < 0.0 || pending_bytes < least_ || now - seen_ > SlotSaves::kForgetS) since_ = now;
+        if (since_ < 0.0 || least_ == 0 || pending_bytes < least_ || now - seen_ > SlotSaves::kLandS) since_ = now;
         least_ = pending_bytes;
         seen_ = now;
         return pending_bytes > 0 && now - since_ < SlotSaves::kLandS;

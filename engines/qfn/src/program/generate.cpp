@@ -11732,6 +11732,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             int64_t dirty = INT64_MAX;      // the first position written since (INT64_MAX: nothing reported = unknown)
             std::vector<int32_t> ids;
             Clock::time_point retry{};
+            int again = 0;                  // captures of the same turn whose save failed
             // PLAN-p124a2: the WHOLE capture of the last turn save here, for the park that follows the turn to adopt
             // (park::adopt_turn_capture) instead of copying the same K/V a second time - or at least to reuse its
             // running state (park::reuse_turn_state) when only the K/V cannot be aliased. It is the park's own turn:
@@ -15946,8 +15947,10 @@ vs.d_skip_usage = gs.d_skip_usage;
         // `floor`: the cache gives what the budget still lacks down to it (0 for an admission or a grow, give_floor
         // for the routine fits).  The Broker's walk runs first (MEM-7's order), but the fit is the authority on
         // backing: the walk's ask is an estimate and a grow inside the claim asks nothing (q1-fix-140b4-pair).
+        int fit_card = -1;   // the card the last slot_fit stopped at (-1: none)
         auto slot_fit = [&](int b, int64_t need, bool trim, const std::function<bool(size_t)>& quiet,
                             int64_t floor) -> int {
+            fit_card = -1;
             strata::obs::BatchStallPhase _stp(stall_watch, "elastic slot grow");   // PLAN-no-hard-stalls: phase marker
             const int64_t target = strata::core::slot_grow_target(need, eslot_step, o.max_context);
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -15989,7 +15992,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 h.host_refused = [] { return strata::core::qsa_host_pin_failed(); };
                 h.give = [&, k](int64_t chunks) { (void) give(k, chunks, floor); };
                 const int r = strata::program::slot_fit::card_fit(trim, u.slot_cells >= 0, need, target, h);
-                if (r != 0) return r;   // (1: no memory; 2: the card is busy)
+                if (r != 0) { fit_card = (int) k; return r; }   // (1: no memory; 2: the card is busy)
             }
             return 0;
         };
@@ -17727,8 +17730,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                 r = slot_fit(b, need, false, quiet, 0);
             }
             // VRAM: what the table left - the idle conversations it did not ask, last those without a safe save
-            for (size_t k = 0; vram_reclaim && k < bslot_ss.size() && r == 1 && !strata::core::qsa_host_pin_failed(); ++k)
-                while (r == 1 && vram_reclaim(k, b, true) == 0) r = slot_fit(b, need, false, quiet, 0);
+            if (vram_reclaim)
+                r = strata::program::slot_fit::room_from_idle(r, [&] { return slot_fit(b, need, false, quiet, 0); }, [&] {
+                    if (fit_card < 0 || strata::core::qsa_host_pin_failed()) return -1;
+                    int64_t fr = 0;
+                    strata::core::qsa_slot_budget_chunks(eslot_dev((size_t) fit_card), &fr, nullptr);
+                    const bool is_short = strata::core::session_slot_need(*bslot_ss[(size_t) fit_card][(size_t) b], need) > fr;
+                    return is_short || strata::core::qsa_dev_pin_failed() ? fit_card : -1;
+                }, [&](int k) { return vram_reclaim((size_t) k, b, true); });
             if (r == 0) {
                 sl.bwait_mem = false;   // (the wait is served: the slot grew; a later shortfall says BWAIT again)
                 grow_waits[(size_t) b].clear();
@@ -23625,8 +23634,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                     adm_queued[b] || adm_paused[b] || adm_reading == (int) b || adm_stop_of[b] != nullptr || sl.ids.empty())
                     continue;
                 const bool same = h.tokens == (int64_t) sl.ids.size() && h.ids == sl.ids;
-                if (same && !(h.track && h.track->broken.load())) continue;   // saved as it stands
-                if (now < h.retry + std::chrono::seconds(same ? 30 : 0)) continue;   // (a save that failed: tried again)
+                if (same && !(h.track && h.track->broken.load())) {   // saved as it stands
+                    if (h.track && h.track->saved_tokens.load() >= h.tokens) h.again = 0;
+                    continue;
+                }
+                if (now < h.retry + std::chrono::seconds(same ? strata::program::recapture_pause_s(h.again) : 0)) continue;
+                h.again = same ? h.again + 1 : 0;   // (a save that failed is captured again, ever later)
                 h.retry = now + std::chrono::milliseconds(500);
                 (void) persist_slot((int) b, false, {}, false, "its turn ended", false, flying, true);
             }
@@ -24063,7 +24076,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // (the Mac: the decode window's K/V past its first capacity - there is no ring; slot_cells stays -1)
                 cc[(size_t) b].holds = strata::core::model_step().window_kv_holds(bslot_ss[k][(size_t) b].get());
 #else
-                cc[(size_t) b].holds = bslot_ss[k][(size_t) b]->slot_cells > 1;   // (a resting slot's ring is already at 1)
+                // (a resting slot's ring is already at 1, but the rest of its context is still on the card)
+                cc[(size_t) b].holds = bslot_ss[k][(size_t) b]->slot_cells > 1 || bslot_ss[k][(size_t) b]->resting;
 #endif
                 cc[(size_t) b].t0 = std::chrono::duration<double>(sl.t0.time_since_epoch()).count();
                 cc[(size_t) b].turn_end = idle_vram.turn_end(b);   // (0.0: never ended a turn this run - fall back to t0)
@@ -25119,7 +25133,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     const int64_t grows_to = n + std::min<int64_t>(max_new, kSoloPinAhead) + 8;
                     if (strata::core::model_step().window_kv_short(nullptr, grows_to, metal_give_why))
                         (void) strata::core::give_idle_host_ram();
-                    while (strata::core::model_step().window_kv_short(nullptr, grows_to, metal_give_why) && vram_reclaim(0, -1, true) == 0) {}
+                    while (strata::core::model_step().window_kv_short(nullptr, grows_to, metal_give_why) && vram_reclaim(0, -1, false) == 0) {}   // (a measurement read)
                 }
             }
 #endif

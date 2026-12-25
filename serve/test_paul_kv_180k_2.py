@@ -433,7 +433,7 @@ class EngineSourcePins(unittest.TestCase):
         #  evictables' face (ConvCand, cc) and the pick is idle_vram_pick's - vram_park_pick's rules over
         #  them, the same pick as before; the busy set only grew - paused, reading and stopping slots too)
         self.assertIn("cc[(size_t) b].busy = sl.active || sl.reading || sl.partial || adm_queued[(size_t) b] ||", body)
-        self.assertIn("cc[(size_t) b].holds = bslot_ss[k][(size_t) b]->slot_cells > 1;", body)
+        self.assertIn("cc[(size_t) b].holds = bslot_ss[k][(size_t) b]->slot_cells > 1 || bslot_ss[k][(size_t) b]->resting;", body)
         self.assertIn("cc, slot_saves, keep, may_lose, sdir ? sdir->bytes() : 0, park_clock(),", body)
         self.assertIn("if (conc_serving || in_prompt_read || adm_active ||", body)
         self.assertIn("share_live || cy_held_n > 0 || pipe_inflight()) return 2;", body)
