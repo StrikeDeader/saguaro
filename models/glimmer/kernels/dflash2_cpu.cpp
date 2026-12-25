@@ -317,6 +317,12 @@ Dflash2::~Dflash2() {
     delete[] pos_;
 }
 
+size_t dflash2_state_bytes(const DFlash2Geometry& g, int) {
+    return (size_t) g.n_layer * 2 * (size_t) g.kv_heads * (size_t) (g.window + g.block) * (size_t) g.head_dim * sizeof(float) +
+           scratch_floats(scratch_plan(g)) * sizeof(float) +
+           (size_t) ((g.block - 1) * g.top_k + std::max<int64_t>(kCtxChunk, g.block)) * sizeof(std::int32_t);
+}
+
 void Dflash2::alloc_scratch() {
     const ScratchPlan p = scratch_plan(g_);
     scr_ = new float[scratch_floats(p)];
@@ -420,7 +426,7 @@ void Dflash2::context(const float* taps, int64_t n, int64_t pos0) {
     have_ctx_ = std::max(have_ctx_, pos0 + n);
 }
 
-void Dflash2::block(const float* taps, int64_t n_new, int64_t pos0, int32_t anchor, float* fn) {
+void Dflash2::block(const float* taps, int64_t n_new, int64_t pos0, int32_t anchor, float* fn, int64_t /*want*/) {
     if (w_.fc == nullptr)
         throw std::runtime_error("glimmer::kernels::Dflash2: weights not bound");
     if (embd_ == nullptr)
@@ -444,7 +450,7 @@ void Dflash2::block(const float* taps, int64_t n_new, int64_t pos0, int32_t anch
         float* kr = ring_ + (size_t) l * 2 * (size_t) NKV * (size_t) slots * (size_t) HD;
         float* vr = kr + (size_t) NKV * (size_t) slots * (size_t) HD;
         rms_norm(inpL_, w_.attn_norm[l], g_.eps, N, B, xn_, nullptr);
-        gemv(kF32, w_.attn_conv_proj[l], xn_, dyn_, N, projected, B, nullptr);
+        gemv(w_.conv_type, w_.attn_conv_proj[l], xn_, dyn_, N, projected, B, nullptr);
         df2_conv(xn_, dyn_, projected, w_.attn_conv_base[l], nullptr, xn2_, B, N, g_.conv_group,
                  g_.conv_kernel, nullptr);
         gemv(w_.matrix_type, w_.q[l], xn2_, q_, N, NH * HD, B, nullptr);
@@ -459,7 +465,7 @@ void Dflash2::block(const float* taps, int64_t n_new, int64_t pos0, int32_t anch
                  w_.attn_conv_base[l] + (size_t) N * (size_t) g_.conv_kernel, inpL_, inpL_, B, N,
                  g_.conv_group, g_.conv_kernel, nullptr);
         rms_norm(inpL_, w_.ffn_norm[l], g_.eps, N, B, xn_, nullptr);
-        gemv(kF32, w_.ffn_conv_proj[l], xn_, dyn_, N, projected, B, nullptr);
+        gemv(w_.conv_type, w_.ffn_conv_proj[l], xn_, dyn_, N, projected, B, nullptr);
         df2_conv(xn_, dyn_, projected, w_.ffn_conv_base[l], nullptr, xn2_, B, N, g_.conv_group,
                  g_.conv_kernel, nullptr);
         gemv(w_.matrix_type, w_.gate[l], xn2_, gate_, N, I, B, nullptr);
@@ -475,7 +481,7 @@ void Dflash2::block(const float* taps, int64_t n_new, int64_t pos0, int32_t anch
 }
 
 void Dflash2::select(const float* fn, int32_t anchor, const DFlash2Head& hd, int32_t* drafts,
-                     float* probs) {
+                     float* probs, int64_t want) {
     if (w_.sel_hidden == nullptr)
         throw std::runtime_error("glimmer::kernels::Dflash2: weights not bound");
     if (fn == nullptr || hd.win == nullptr || hd.w == nullptr || drafts == nullptr || probs == nullptr)
@@ -485,13 +491,14 @@ void Dflash2::select(const float* fn, int32_t anchor, const DFlash2Head& hd, int
             "glimmer::kernels::Dflash2::select: the head's vocabulary disagrees with the geometry");
     if (hd.width < 1)
         throw std::invalid_argument("glimmer::kernels::Dflash2::select: the window width is below 1");
-    const int64_t N = g_.n_embd, B = g_.block, R = g_.rank, TK = g_.top_k;
+    const int64_t N = g_.n_embd, R = g_.rank, TK = g_.top_k;
+    const int64_t D = want > 0 ? std::min<int64_t>(want, g_.block - 1) : g_.block - 1;   // the drafts made
     const float* rows = fn + N;   // the block's mask rows 1..B-1
-    head(hd.type, hd.w, rows, hd.win, N, hd.vocab, B - 1, hd.width, 0, hd.vocab, hd.logit_scale,
+    head(hd.type, hd.w, rows, hd.win, N, hd.vocab, D, hd.width, 0, hd.vocab, hd.logit_scale,
          hd.softcap, nullptr);
-    df2_topk(hd.win, hd.width * hd.vocab, hd.vocab, B - 1, TK, topval_, toptok_, nullptr);
-    gemv(kF32, w_.sel_hidden, rows, hp_, N, R, B - 1, nullptr);
-    df2_select(hp_, topval_, toptok_, w_.pred_cb, w_.succ_cb, R, TK, hd.vocab, B - 1, anchor, drafts,
+    df2_topk(hd.win, hd.width * hd.vocab, hd.vocab, D, TK, topval_, toptok_, nullptr);
+    gemv(w_.conv_type, w_.sel_hidden, rows, hp_, N, R, D, nullptr);
+    df2_select(hp_, topval_, toptok_, w_.pred_cb, w_.succ_cb, R, TK, hd.vocab, D, anchor, drafts,
                probs, nullptr);
 }
 
@@ -500,6 +507,30 @@ void Dflash2::draft(const float* taps, int64_t n_new, int64_t pos0, int32_t anch
     std::vector<float> fn((size_t) g_.block * (size_t) g_.n_embd);
     block(taps, n_new, pos0, anchor, fn.data());
     select(fn.data(), anchor, hd, drafts, probs);
+}
+
+// The CPU backend runs a shared pass's conversations one after another: its results are the reference.
+void Dflash2::reserve(int) {}
+
+void Dflash2::draft_chats(const DFlash2Chat* chats, int64_t m, int64_t want, const DFlash2Head& hd, float* fn,
+                          int32_t* drafts, float* probs) {
+    const int64_t D = want > 0 ? std::min<int64_t>(want, g_.block - 1) : g_.block - 1;
+    float* const own = ring_;
+    for (int64_t i = 0; i < m; ++i) {
+        ring_ = chats[i].ring;
+        block(nullptr, 0, chats[i].pos, chats[i].anchor, fn, D);
+        select(fn, chats[i].anchor, hd, drafts + i * D, probs + i * D, D);
+    }
+    ring_ = own;
+}
+
+void Dflash2::context_chats(const float* taps, const DFlash2Chat* chats, int64_t m, int64_t n) {
+    float* const own = ring_;
+    for (int64_t i = 0; i < m; ++i) {
+        ring_ = chats[i].ring;
+        context(taps + (size_t) (i * n) * g_.taps.size() * (size_t) g_.n_embd, n, chats[i].pos);
+    }
+    ring_ = own;
 }
 
 }  // namespace glimmer::kernels

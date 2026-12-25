@@ -229,6 +229,7 @@ struct DFlash2Head {
 /// counts and the non-null weights (a mismatch throws, QFN's rule); the tensor shapes are the
 /// loader's contract - the entries read the GGUF blocks at the geometry's shapes.
 struct DFlash2Weights {
+    int conv_type = kF32;        ///< attn_conv_proj / ffn_conv_proj / sel_hidden: F32, or BF16 as the file holds them
     int matrix_type = -1;        ///< the matrices' ggml type (Q4_K as published; the tiny fixture F32)
     const void* fc = nullptr;              ///< (n_embd, taps * n_embd)
     const float* enc_norm = nullptr;       ///< (n_embd) enc.output_norm.weight
@@ -237,12 +238,26 @@ struct DFlash2Weights {
     std::vector<const void*> gate, up, down;  ///< per layer: (n_ff, n_embd) x2, (n_embd, n_ff)
     std::vector<const float*> attn_norm, ffn_norm;  ///< per layer: (n_embd)
     std::vector<const float*> q_norm, k_norm;       ///< per layer: (head_dim)
-    std::vector<const void*> attn_conv_proj, ffn_conv_proj;  ///< per layer: (conv stride, n_embd) F32 (widened)
+    std::vector<const void*> attn_conv_proj, ffn_conv_proj;  ///< per layer: (conv stride, n_embd) of conv_type
     std::vector<const float*> attn_conv_base, ffn_conv_base; ///< per layer: F32, [2][conv_kernel][n_embd] (side, tap, channel - channel fastest)
-    const float* sel_hidden = nullptr;    ///< (rank, n_embd) F32 (widened) selector_hidden.weight
-    const float* pred_cb = nullptr;       ///< (vocab, rank) F32 (widened) selector_predecessor.weight
+    const void* sel_hidden = nullptr;     ///< (rank, n_embd) of conv_type, selector_hidden.weight
+    int cb_type = kF32;                   ///< the codebooks': F32, or the file's BF16 (the CUDA / HIP backend)
+    const float* pred_cb = nullptr;       ///< (vocab, rank) of cb_type: selector_predecessor.weight
     const float* succ_cb = nullptr;       ///< (vocab, rank) F32 (widened) selector_successor.weight
 };
+
+constexpr int kDf2Chats = 8;   ///< the most conversations one pass drafts for
+
+/// One conversation of a shared pass: its ring (ring_bytes(), the caller's), the anchor token and its position.
+struct DFlash2Chat {
+    float* ring = nullptr;
+    int64_t pos = 0;
+    int32_t anchor = 0;
+};
+
+/// The device bytes a Dflash2 of this geometry holds once reserve(chats) ran: the scratch (its own ring comes with the
+/// first round without a caller's).
+size_t dflash2_state_bytes(const DFlash2Geometry& g, int chats);
 
 /// The DFlash-2 drafter: the geometry's gate at construction, the weights and the target's
 /// embedding bound after, then context() / block() / select() (draft() is the block + select
@@ -250,6 +265,7 @@ struct DFlash2Weights {
 /// space); the taps rows and the head's window are the caller's.
 class Dflash2 {
 public:
+    void* stream() const { return stream_; }   ///< what its rounds launch on (null: the default stream)
     explicit Dflash2(const DFlash2Geometry& geom);   ///< throws std::invalid_argument on a failing gate
     ~Dflash2();
     Dflash2(const Dflash2&) = delete;
@@ -274,7 +290,7 @@ public:
                (size_t) g_.head_dim * sizeof(float);
     }
     /// The ring + the scratch's bytes (the whole state the class owns).
-    size_t state_bytes() const { return ring_bytes() + scratch_bytes_; }
+    size_t state_bytes() const { return (own_ring_ ? ring_bytes() : 0) + scratch_bytes_; }
 
     /// A new request: the ring is empty again and the positions restart.
     void reset();
@@ -294,19 +310,34 @@ public:
     /// the anchor's embedding and the mask's (block - 1) at positions pos0 + n_new ... + block - 1 -
     /// through the layers, the final norm's rows (block, n_embd) into `fn` (row 0 is the anchor's).
     /// The block's own keys stay out of the ring (a rejection rolls nothing back).
-    void block(const float* taps, int64_t n_new, int64_t pos0, int32_t anchor, float* fn);
+    /// `want` (0: all) is how many drafts select() will be asked for: rows past it may be left unset in fn.
+    void block(const float* taps, int64_t n_new, int64_t pos0, int32_t anchor, float* fn, int64_t want = 0);
 
     /// One round's tail over the final norm's rows 1..block-1: the head into the window's cell 0
     /// (the unsplit head - vocab_off 0, vocab_len vocab), the top-k over the window's rows, the
     /// selector's gate and walk from `anchor`.  `drafts` / `probs` get block - 1 entries.  A TP
     /// split runs GL0.5's head() per member into the one window first, then df2_topk + df2_select
     /// over the merged rows (the tests hold the merged picks equal to the unsplit's).
+    /// Only the first `want` drafts (0: all block - 1) are made; the walk runs forward, so they are the same.
     void select(const float* fn, int32_t anchor, const DFlash2Head& hd, int32_t* drafts,
-                float* probs);
+                float* probs, int64_t want = 0);
 
     /// block() then select() - the unsplit round: block - 1 drafts and their probabilities.
     void draft(const float* taps, int64_t n_new, int64_t pos0, int32_t anchor,
                const DFlash2Head& hd, int32_t* drafts, float* probs);
+
+    /// Scratch for `chats` conversations a pass (at most kDf2Chats; 1 from the start).  Call it at load: more
+    /// conversations than this still draft, in passes of this many.
+    void reserve(int chats);
+
+    /// The first `want` drafts of `m` conversations in shared passes, each with its own ring and position; every
+    /// ring holds its conversation's context up to pos.  Same drafts as one conversation at a time, up to rounding.
+    /// fn: m x block x n_embd floats, hd.win: m x want x width x vocab; drafts / probs: [m][want].
+    void draft_chats(const DFlash2Chat* chats, int64_t m, int64_t want, const DFlash2Head& hd, float* fn,
+                     int32_t* drafts, float* probs);
+
+    /// context() for `m` conversations: `n` rows of taps each, one conversation after the other, chat i's from chats[i].pos.
+    void context_chats(const float* taps, const DFlash2Chat* chats, int64_t m, int64_t n);
 
 private:
     DFlash2Geometry g_;
@@ -325,8 +356,14 @@ private:
     std::int32_t* toptok_ = nullptr;
     std::int32_t* pos_ = nullptr;    ///< the chunk's / the block's positions (the backend's space)
     size_t scratch_bytes_ = 0;
+    void* stream_ = nullptr;         ///< the class's own stream (CUDA / HIP): a round's launches run on it, one sync an entry
+    std::vector<float> mask_row_;    ///< the mask token's embedding, dequantised once (CUDA / HIP)
     int64_t have_ctx_ = 0;    ///< the positions the ring holds (the next context row's position)
+    int chats_ = 1;                  ///< the conversations the scratch holds
     void alloc_scratch();
+    void block_pass(const DFlash2Chat* chats, int64_t m, int64_t want, float* fn);
+    void select_pass(const float* fn, int64_t fn_rows, const DFlash2Chat* chats, int64_t m, int64_t D,
+                     const DFlash2Head& hd, int32_t* drafts, float* probs);
 };
 
 }  // namespace glimmer::kernels
