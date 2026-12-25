@@ -54,8 +54,26 @@ public:
     saguaro::model::Status bind(const saguaro::model::Model::BindInput& in) override;
     saguaro::model::Status prefill(const saguaro::model::SeqView& row, std::span<const int32_t> chunk,
                                    saguaro::model::ReadCtx& ctx) override;
+    // The wide read beside the stage route's steps: it stands back between two layers while a step is in the same stage.
+    bool reads_beside() const override;
+    saguaro::model::Status read_begin(const saguaro::model::SeqView& row, std::span<const int32_t> chunk,
+                                      saguaro::model::ReadCtx& ctx) override;
+    bool read_landed() override;
+    saguaro::model::Status read_finish() override;
     saguaro::model::Status decode(const saguaro::model::Step& step, saguaro::model::StepOut& out) override;
+    // A lane a stage (the stage route): begin() enqueues the step on every stage's cards, finish() waits for its head.
+    int lanes() const override;
+    void warm(std::span<const saguaro::model::StepShape> shapes) override;
+    saguaro::model::Status reserve(const saguaro::model::StepShape& largest) override;
+    saguaro::model::Status begin(int lane, const saguaro::model::Step& step, saguaro::model::StepOut& out) override;
+    bool landed(int lane) override;
+    saguaro::model::Status finish(int lane) override;
     saguaro::model::spec::ModelDrafter* drafter() override;
+    int read_chunk() const override;
+    uint64_t give_way(int dev, uint64_t bytes) override;
+    uint64_t take_back(int dev, uint64_t bytes) override;
+    /// The steps of this process whose recorded route failed, so that the direct walk ran them: right answers, slowly.
+    static int64_t fallen_steps();
 
     // The family's declaration over the bound pack and placement (the empty spec before a successful bind):
     // the parts per member (describe_placed), the scratch the model carves from a step's ScratchView.
@@ -68,6 +86,8 @@ public:
     double cpu_slice_ms() const;
 
 private:
+    friend std::vector<GlmMemberBytes> bind_bytes(const saguaro::model::ModelConfig&, ::glimmer::loader::Pack,
+                                                  const GlmPlacement&);
     struct Impl;
     std::unique_ptr<Impl> p_;
 };

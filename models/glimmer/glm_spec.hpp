@@ -145,6 +145,9 @@ inline int64_t drafter_ring_bytes(const gl::DFlashGeometry& d) {
 
 // ---- the per-slot scratch estimate (ARCH 3's ScratchFn: bytes for a StepShape per device) -------------------
 
+// The places a lone card's host-held FFN matrices pass through on the card (glm_model.cpp's HostRing).
+inline constexpr int kHostSlots = 2;
+
 // One slot's forward workspace (a decode cell or a read position): the buffers glm_model.cpp's
 // Impl::grow() sizes per slot - the f32 activations (x, x2, cur, y, res, pre, down: 7 x E; q, gate,
 // attn_out, gated, qn: 5 x qdim; kn, k, v: 3 x kdim; up, gt, act: 3 x FF), the split-K partials at the
@@ -255,6 +258,7 @@ inline ModelSpec describe(const gl::Pack& p, const KvOverride& kv_override = {})
             kl.fixed_bytes = (uint64_t) local_fixed_bytes(g, f.ring);
             kl.layers = LayerRange{0, (int) ls.layers};
             s.state.push_back(kl);
+            s.rewind = 16;   // the rings' slots past the window, the drafter's too
             if (ls.has_drafter) {
                 StatePart dkv;
                 dkv.name = "drafter_kv";
@@ -408,7 +412,10 @@ inline std::string place_config(const ModelConfig& cfg, const gl::Pack& pack, bo
     }
     if (plan.stages.empty())
         return "layout " + lay + " has no plan on these cards" + (plan.notes.empty() ? "" : ": " + plan.notes.front());
-    return place(g, plan, o, out);
+    const std::string why = place(g, plan, o, out);
+    if (why.empty() && out->n() == 1 && !out->cpu_slice())
+        out->host_ffn = std::clamp<int64_t>(cfg.host_units, 0, 3 * g.n_layer);
+    return why;
 }
 
 // The layout in one line, as NemoChonk's (the speed matrix reads it: tools/card_tests/rc2_window/steps.py
@@ -431,59 +438,72 @@ inline std::string layout_line(const GlmPlacement& pl) {
                       ? " drafter=" + std::to_string(pl.members[(size_t) pl.drafter_member].dev) : " drafter=none");
 }
 
-// The placement as the runtime's report (model.hpp's Placement): a member a card - its weights (glm_place.hpp's
-// device_need from the dominant type, scaled to the pack's exact trunk + head bytes; the drafter's on its card),
-// its TP receive slots and its workspace at the bind's planned slots (max(16, parallel x 16): glm_model.cpp's
-// grow), the logits window on the last stage's first card (head_into's window).
-inline Placement placement_report(const gl::Pack& p, const GlmPlacement& pl, int parallel) {
-    const gl::Geometry& g = p.geo;
-    const gl::Quant uniform = gl::quant_for(p.model.dominant);
-    const GlmTypes t{uniform, uniform, uniform, uniform, uniform, uniform};
-    const GlmKvBytes kv = kv_bytes(g, 0, 0);
-    const gl::ModelSpec ls = gl::describe(g, uniform, &p.model.tensor_types, p.has_drafter ? &p.dgeo : nullptr,
-                                          p.has_drafter ? gl::quant_for(p.drafter.dominant) : gl::Quant{},
-                                          p.has_drafter ? &p.drafter.tensor_types : nullptr);
-    const int64_t slots = std::max<int64_t>(16, (int64_t) std::max(1, parallel) * 16);
-    const uint64_t drafter_bytes = p.has_drafter ? (uint64_t) std::max<int64_t>(0, ls.drafter_total) : 0;
-    // the estimate's scale: the pack's exact trunk + head bytes over the dominant-type figure of the whole model on
-    // one card (Q4_K_M mixes Q6_K rows in; a TP member's replicated K/V heads keep their own bytes)
-    double scale = 1.0;
-    {
-        exec::Plan one;
-        exec::StagePlan st;
-        st.devs = {0};
-        st.layer_end = (int) g.n_layer;
-        one.stages.push_back(st);
-        GlmPlaceOpts o;
-        o.ffn_align = pack_ffn_align(p);
-        GlmPlacement solo;
-        const uint64_t exact = (uint64_t) std::max<int64_t>(0, ls.per_layer) * (uint64_t) g.n_layer +
-                               (uint64_t) std::max<int64_t>(0, ls.head_bytes);
-        if (place(g, one, o, &solo).empty()) {
-            const uint64_t est = device_need(solo, 0, g, t, kv, 0, 0, 0).weights;
-            if (est > 0 && exact > 0) scale = (double) exact / (double) est;
-        }
-    }
-    const uint64_t per_slot =
-        per_slot_bytes(g, p.has_drafter ? (int64_t) p.dgeo.target_layers.size() : 0, !f32_path(p));
+// The bytes of the FFN matrices a placement keeps in host memory (glm_place.hpp's host_ffn_at).
+inline uint64_t host_ffn_bytes(const gl::Pack& p, const GlmPlacement& pl) {
+    uint64_t b = 0;
+    const char* const names[] = {"ffn_up.weight", "ffn_gate.weight", "ffn_down.weight"};
+    for (int64_t il = 0; pl.host_ffn > 0 && il < p.geo.n_layer; ++il)
+        for (int k = 0; k < 3; ++k)
+            if (host_ffn_at(pl.host_ffn, p.geo.n_layer, il, k)) {
+                const auto it = p.model.tensors.find("blk." + std::to_string(il) + "." + names[k]);
+                int be = 0, bb = 0;
+                if (it == p.model.tensors.end()) continue;
+                maya::block_geometry(it->second->type, be, bb);
+                if (be > 0) b += (uint64_t) it->second->elements() / (uint64_t) be * (uint64_t) bb;
+            }
+    return b;
+}
+
+// What bind() puts on one member's card, and the host memory it pins for it.
+struct GlmMemberBytes {
+    uint64_t weights = 0, work = 0;   // as asked for
+    uint64_t slack = 0;               // the allocator's rounding and the kernels' code
+    uint64_t late = 0;                // the kernels' scratch, allocated by the first calls
+    uint64_t read = 0;                // of these, the wide read's
+    uint64_t host = 0;
+};
+// Per member, from the sizes bind() allocates by (glm_model.cpp).
+std::vector<GlmMemberBytes> bind_bytes(const ModelConfig& cfg, gl::Pack pack, const GlmPlacement& pl);
+
+// An FFN matrix's bytes where a placement can keep some in host memory (one card, no CPU slice), else 0.
+inline uint64_t host_unit(const gl::Pack& p, GlmPlacement pl) {
+    if (pl.n() != 1 || pl.cpu_slice()) return 0;
+    pl.host_ffn = 3 * p.geo.n_layer;
+    return host_ffn_bytes(p, pl) / (uint64_t) pl.host_ffn;
+}
+
+// The placement as the runtime's report (model.hpp's Placement).
+inline Placement placement_report(const GlmPlacement& pl, const std::vector<GlmMemberBytes>& bytes, uint64_t unit) {
     Placement r;
     r.layout = std::string(layout_name(pl.layout)) + " (" + pl.row + ")";
     for (int mi = 0; mi < pl.n(); ++mi) {
         const GlmMember& m = pl.members[(size_t) mi];
-        const GlmDeviceNeed d = device_need(pl, mi, g, t, kv, drafter_bytes, 0, slots);
-        const uint64_t own = mi == pl.drafter_member ? drafter_bytes + (m.v_n < g.vocab ? rows_bytes(t.head, g.embd, g.vocab) : 0) : 0;
+        const GlmMemberBytes& b = bytes[(size_t) mi];
         DevicePlace dp;
         dp.dev = m.dev;
         dp.layers = LayerRange{(int) m.layer_begin, (int) m.layer_end};
         dp.role = "stage " + std::to_string(m.stage) + " layers " + std::to_string(m.layer_begin) + "-" +
                   std::to_string(m.layer_end) + (m.tp > 1 ? " tp " + std::to_string(m.rank) + "/" + std::to_string(m.tp) : "") +
                   (m.v_n > 0 ? " + head" : "") + (mi == pl.drafter_member ? " + drafter" : "");
-        dp.weight_bytes = (uint64_t) ((double) (d.weights - own) * scale) + own;
-        dp.work_bytes = d.comm + per_slot * (uint64_t) slots;
+        dp.weight_bytes = b.weights;
+        dp.work_bytes = b.work;
+        dp.slack_bytes = b.slack;
+        dp.scratch_bytes = b.late;
+        dp.read_bytes = b.read;
+        dp.host_bytes = b.host;
         r.devices.push_back(dp);
     }
     r.logits_dev = pl.members[(size_t) pl.stages.back().members.front()].dev;
     r.notes.push_back(layout_line(pl));
+    if (unit > 0) {
+        r.host_unit_bytes = unit;
+        r.host_units_max = 3 * pl.stages.back().layer_end;
+        r.host_units = pl.host_ffn;
+        r.host_unit_slot = held_slot_bytes(unit);
+        if (pl.host_ffn > 0)
+            r.notes.push_back(std::to_string(pl.host_ffn) + " of " + std::to_string(r.host_units_max) +
+                              " FFN matrices are read from host memory: the card does not hold them all");
+    }
     return r;
 }
 

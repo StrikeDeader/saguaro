@@ -5,6 +5,8 @@
 // here - the runtime owns them (ARCH 3 / 5.5); this is the Model's own weights and step workspace only.
 #pragma once
 
+#include <functional>
+#include <vector>
 #include <cstddef>
 
 namespace saguaro::exec {
@@ -58,11 +60,11 @@ bool graph_backend();
 /// and this lane takes the reference's split - the async-stream half on a pre-Volta card, graphs where
 /// the card allows (glm_graphs.hpp's graph_mode).
 int device_cc(int dev);
+/// The card memory the kernels' code, the runtime's queues and small scratch take beside the family's buffers.
+size_t kernel_room();
 
-/// True when the backend's graphs are native: the HIP build (upstream's HIP backend compiles the same
-/// sources with graphs on by default, GGML_HIP_GRAPHS - ggml/CMakeLists.txt:216 per
-/// ref/UPSTREAM-glimmer.md:81-84 - and has no pre-Volta class to guard).  The CUDA build answers false:
-/// its caller applies the Volta guard to device_cc's answer.
+/// True when the backend's graphs are native: Metal only.  CUDA and HIP answer false and their caller applies the
+/// Volta guard to device_cc's answer, which is 0 on HIP: streams measured faster than captured graphs there.
 bool graphs_native();
 
 /// One card's launch stream (the member's stream under the route: the kernel entries take it and their
@@ -98,6 +100,41 @@ void graph_exec_destroy(void* exec);
 void h2d_async(void* dst, const void* src, size_t bytes, void* s);
 void d2d_async(void* dst, const void* src, size_t bytes, void* s);
 void d2d_peer_async(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes, void* s);
+/// One capture over several cards' streams: begin joins every stream to the first one's capture by events, end
+/// joins them back and hands out one graph; a launch on streams[0] replays all cards, with no host in between.
+/// The events live in `ev` until the graph is destroyed.  CUDA only (false elsewhere).
+bool capture_begin_all(const std::vector<int>& devs, const std::vector<void*>& streams, std::vector<void*>& ev);
+bool capture_end_all(const std::vector<int>& devs, const std::vector<void*>& streams, std::vector<void*>& ev,
+                     void** graph);
+/// `to` waits, on its card, for everything `from` holds now.
+void stream_after(int to_dev, void* to, int from_dev, void* from, std::vector<void*>& ev);
+void events_destroy(std::vector<void*>& ev);
+/// Reusable events (the prompt read's pipeline): record marks what `s` holds now, wait holds `s` on its card until
+/// the last mark is reached, sync holds the host.
+void* event_create(int dev);
+void event_destroy(void* e);
+void event_record(int dev, void* e, void* s);
+void event_wait(int dev, void* s, void* e);
+void event_sync(void* e);
+/// Would event_sync return without waiting?
+bool event_done(void* e);
+/// A copy between any two cards that a capture accepts (cudaMemcpyPeerAsync is refused while capturing).
+void copy_cards_async(void* dst, const void* src, size_t bytes, void* s);
 void d2d_2d_async(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t rows, void* s);
+/// The two halves of a card-to-card copy through our own pinned memory: neither blocks the host, which the driver's
+/// staged copy between cards without peer access does (~3 ms a call).
+void d2h_async(void* dst, const void* src, size_t bytes, void* s);
+void h2d_2d_async(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t rows, void* s);
+
+/// A prepared stage: a stage's launches over its cards, made ready once and launched as often as its buffers are filled
+/// anew.  `body` enqueues them on `streams` ([card], the front first) and keeps the events it makes in the vector it is
+/// given.  Null: this backend prepares nothing over these cards (a HIP build over several, the CPU), and the caller runs
+/// the body itself at every launch.  Throws what the body throws.
+using StageBody = std::function<void(std::vector<void*>& ev)>;
+struct PreparedStage;
+PreparedStage* stage_prepare(const std::vector<int>& devs, const std::vector<void*>& streams, const StageBody& body);
+/// On the front card's stream, which then holds the work of all the stage's cards.
+void stage_launch(PreparedStage* p, int front_dev, void* front_stream);
+void stage_destroy(PreparedStage* p);
 
 }  // namespace glimmer::model

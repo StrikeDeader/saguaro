@@ -137,13 +137,23 @@ __global__ void glm_qk_norm_kernel(const float* __restrict__ x, const float* __r
 // ---- the merge: one q row per thread, the splits in order (glimmer_splitk.hpp's contract) ----
 __global__ void glm_attn_merge_kernel(const float* __restrict__ partials, float* __restrict__ out,
                                       int64_t n_heads, int64_t n_kv, int64_t hd, int64_t gqa, int64_t splits) {
-    const int64_t unit = blockIdx.x;
+    // one warp per q row, the lanes over its dimensions: glm_splitk_merge_row's operations in its order
+    const int64_t unit = blockIdx.x, r = blockIdx.y, lane = threadIdx.x;
     const int64_t row = unit / n_kv, kv = unit % n_kv;
-    const int64_t split_stride = glm_splitk_partial_stride(gqa, hd);
-    for (int64_t r = threadIdx.x; r < gqa; r += blockDim.x) {
-        const float* p = partials + unit * splits * split_stride + r * (2 + hd);
-        float* o = out + (row * n_heads + kv * gqa + r) * hd;
-        glm_splitk_merge_row(p, split_stride, splits, hd, o);
+    const int64_t stride = glm_splitk_partial_stride(gqa, hd);
+    const float* p = partials + unit * splits * stride + r * (2 + hd);
+    float* o = out + (row * n_heads + kv * gqa + r) * hd;
+    __shared__ float wt[kGlmMaxSplits];
+    float m = p[0];
+    for (int64_t s = 1; s < splits; ++s) m = fmaxf(m, p[s * stride]);
+    for (int64_t s = lane; s < splits; s += 32) wt[s] = expf(p[s * stride] - m);
+    __syncthreads();
+    float l = 0.0f;
+    for (int64_t s = 0; s < splits; ++s) l += p[s * stride + 1] * wt[s];
+    for (int64_t d = lane; d < hd; d += 32) {
+        float a = 0.0f;
+        for (int64_t s = 0; s < splits; ++s) a += p[s * stride + 2 + d] * wt[s];
+        o[d] = l > 0.0f ? a / l : 0.0f;
     }
 }
 
@@ -198,9 +208,14 @@ void glimmer_attn_decode_splitk(const GlmKvView* views, const float* q, float* o
     if (tc) {
         if (units > 2147483647LL || splits > 65535)
             throw std::invalid_argument("glimmer_attn_decode_splitk: grid too large");
-        glm_decode_tc_kernel<glm_decode_detail::StdLoader><<<dim3((unsigned) units, (unsigned) splits), 32, 0,
-            (cudaStream_t) stream>>>(views, q, partials, shapes.n_heads, shapes.n_kv, shapes.head_dim,
-                                     shapes.gqa(), splits, scale, fmt);
+        if (shapes.head_dim <= 128)
+            glm_decode_tc_kernel<glm_decode_detail::StdLoader, 128><<<dim3((unsigned) units, (unsigned) splits), 32, 0,
+                (cudaStream_t) stream>>>(views, q, partials, shapes.n_heads, shapes.n_kv, shapes.head_dim,
+                                         shapes.gqa(), splits, scale, fmt);
+        else
+            glm_decode_tc_kernel<glm_decode_detail::StdLoader, 256><<<dim3((unsigned) units, (unsigned) splits), 32, 0,
+                (cudaStream_t) stream>>>(views, q, partials, shapes.n_heads, shapes.n_kv, shapes.head_dim,
+                                         shapes.gqa(), splits, scale, fmt);
     } else {
         const int64_t rows_units = units * shapes.gqa();
         if (rows_units > 2147483647LL || splits > 65535)
@@ -210,7 +225,7 @@ void glimmer_attn_decode_splitk(const GlmKvView* views, const float* q, float* o
                                             shapes.gqa(), splits, scale, fmt);
     }
     check("glimmer_attn_decode_splitk");
-    glm_attn_merge_kernel<<<(unsigned) units, 128, 0, (cudaStream_t) stream>>>(partials, out, shapes.n_heads,
+    glm_attn_merge_kernel<<<dim3((unsigned) units, (unsigned) shapes.gqa()), 32, 0, (cudaStream_t) stream>>>(partials, out, shapes.n_heads,
                                                                                shapes.n_kv, shapes.head_dim,
                                                                                shapes.gqa(), splits);
     check("glimmer_attn_decode_splitk:merge");

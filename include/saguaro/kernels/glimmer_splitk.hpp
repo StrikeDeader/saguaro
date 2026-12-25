@@ -30,14 +30,16 @@ namespace maya::kernels {
 
 /// The target keys per split and the split ceiling (tuning constants: GL0.9's pass may re-pick them; the
 /// partials' layout does not depend on the value, only on the count).
-inline constexpr int64_t kGlmSplitChunk = 1024;
+inline constexpr int64_t kGlmSplitChunk = 32;
 inline constexpr int64_t kGlmMaxSplits = 64;
 
-/// The split count for `len` keys: one per ~kGlmSplitChunk, clamped to [1, kGlmMaxSplits].
+/// The split count for `len` keys: one per kGlmSplitChunk rounded up to a power of two, clamped to
+/// [1, kGlmMaxSplits].  A split is one warp, so few splits leave a card idle on a short chat; powers of two
+/// keep the captured graphs valid until the length doubles.
 MAYA_HD inline int64_t glimmer_attn_splits_for(int64_t len) {
-    if (len <= kGlmSplitChunk) return 1;
-    const int64_t s = (len + kGlmSplitChunk - 1) / kGlmSplitChunk;
-    return s < kGlmMaxSplits ? s : kGlmMaxSplits;
+    int64_t s = 1;
+    while (s < kGlmMaxSplits && s * kGlmSplitChunk < len) s *= 2;
+    return s;
 }
 
 /// Split `s` of `splits` over [0, len): [begin, end), the ranges tiling exactly and in order.

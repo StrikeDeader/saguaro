@@ -21,10 +21,15 @@
 // No llama.cpp source is lifted here, so this file carries no MIT notice (the native_flash_attn.cu
 // rule: a lifted kernel keeps its notice).
 #include "glimmer/kernels/glm_attn.hpp"
+#include "glimmer/kernels/glm_read.hpp"
 
 #include "saguaro/kernels/glimmer_attn.hpp"
 #include "saguaro/kernels/glimmer_decode_body.cuh"
 #include "saguaro/kernels/glimmer_prefill_body.cuh"
+#include "saguaro/kernels/rdna_device.hpp"
+#if defined(MAYA_USE_HIP)
+#include "glm_rdna4.cuh"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -177,7 +182,24 @@ bool tc_device_ok() {
 /// templated decode bodies.  The fmt argument the kernels carry is kGlmKvInt4G32; the loader ignores it.
 struct Int4Loader {
     MAYA_HD static float load(const void* rec, maya::kernels::GlmKvFmt, int64_t head_dim, int64_t d) {
+#if defined(__CUDA_ARCH__)
+        // glm_int4_g32_load with the group's two FP16 fields read as one word and converted in hardware
+        const uint8_t* r = (const uint8_t*) rec;
+        const int g = (int) d >> 5, i = (int) d & 31;
+        const uint32_t q = (r[g * 16 + (i >> 1)] >> (4 * (i & 1))) & 0xFu;
+        const uint32_t meta = *(const uint32_t*) (r + (head_dim >> 1) + 4 * g);
+        return ((float) q + __half2float(__ushort_as_half((unsigned short) (meta >> 16)))) *
+               __half2float(__ushort_as_half((unsigned short) meta));
+#elif defined(__HIP_DEVICE_COMPILE__)
+        const uint8_t* r = (const uint8_t*) rec;
+        const int g = (int) d >> 5, i = (int) d & 31;
+        const uint32_t q = (r[g * 16 + (i >> 1)] >> (4 * (i & 1))) & 0xFu;
+        const uint32_t meta = *(const uint32_t*) (r + (head_dim >> 1) + 4 * g);
+        return ((float) q + (float) __builtin_bit_cast(_Float16, (unsigned short) (meta >> 16))) *
+               (float) __builtin_bit_cast(_Float16, (unsigned short) meta);
+#else
         return glm_int4_g32_load(rec, head_dim, d);
+#endif
     }
 };
 
@@ -205,7 +227,13 @@ __global__ void glm_rope_kernel(float* __restrict__ x, const int64_t* __restrict
     for (int64_t j = 0; lane + 32 * j < npairs; ++j) {
         if (j > 0)
             for (int64_t s = 0; s < 32; ++s) theta = theta * ts;   // the walk's next 32 pairs
+#if defined(MAYA_USE_HIP)
+        double sd, cd;
+        sincos((double) theta, &sd, &cd);   // one range reduction for both
+        const float c = (float) cd, sn = (float) sd;
+#else
         const float c = (float) cos((double) theta), sn = (float) sin((double) theta);
+#endif
         const int64_t pair = lane + 32 * j;
         for (int64_t h = 0; h < heads; ++h) {
             float* rh = x + (row * heads + h) * hd;
@@ -263,16 +291,86 @@ __global__ void glm_append_kernel(const float* __restrict__ k, const float* __re
 // carries its own copy - glimmer_decode_body.cuh's note) ----
 __global__ void glm_int4_merge_kernel(const float* __restrict__ partials, float* __restrict__ out,
                                       int64_t n_heads, int64_t n_kv, int64_t hd, int64_t gqa, int64_t splits) {
-    const int64_t unit = blockIdx.x;
+    // one warp per q row, the lanes over its dimensions: glm_splitk_merge_row's operations in its order
+    const int64_t unit = blockIdx.x, r = blockIdx.y, lane = threadIdx.x;
     const int64_t row = unit / n_kv, kv = unit % n_kv;
-    const int64_t split_stride = maya::kernels::glm_splitk_partial_stride(gqa, hd);
-    for (int64_t r = threadIdx.x; r < gqa; r += blockDim.x) {
-        const float* p = partials + unit * splits * split_stride + r * (2 + hd);
-        float* o = out + (row * n_heads + kv * gqa + r) * hd;
-        maya::kernels::glm_splitk_merge_row(p, split_stride, splits, hd, o);
+    const int64_t stride = maya::kernels::glm_splitk_partial_stride(gqa, hd);
+    const float* p = partials + unit * splits * stride + r * (2 + hd);
+    float* o = out + (row * n_heads + kv * gqa + r) * hd;
+    __shared__ float wt[maya::kernels::kGlmMaxSplits];
+    float m = p[0];
+    for (int64_t s = 1; s < splits; ++s) m = fmaxf(m, p[s * stride]);
+    for (int64_t s = lane; s < splits; s += 32) wt[s] = expf(p[s * stride] - m);
+    __syncthreads();
+    float l = 0.0f;
+    for (int64_t s = 0; s < splits; ++s) l += p[s * stride + 1] * wt[s];
+    for (int64_t d = lane; d < hd; d += 32) {
+        float a = 0.0f;
+        for (int64_t s = 0; s < splits; ++s) a += p[s * stride + 2 + d] * wt[s];
+        o[d] = l > 0.0f ? a / l : 0.0f;
     }
 }
 
+#if defined(MAYA_USE_HIP)
+#include "glm_decode_rdna4.cuh"
+#endif
+
+/// The split-K decode on gfx12's matrix cores, where the card, the shape and the format have it.
+bool decode_rdna4(const GlmKvView* views, const float* q, float* out, const GlmAttnShapes& shapes, int fmt,
+                  int64_t splits, float* partials, void* stream) {
+#if defined(MAYA_USE_HIP)
+    if (shapes.head_dim != 128 || shapes.gqa() != 16 || (fmt != kGlmKvF16 && fmt != kGlmKvInt4G32) ||
+        !maya::kernels::rdna4_device())
+        return false;
+    const int64_t units = shapes.rows * shapes.n_kv;
+    if (!q || !out || !partials) throw std::invalid_argument("glm_kv_decode_splitk: null q, out or partials");
+    if (splits < 1 || splits > maya::kernels::kGlmMaxSplits || units > 2147483647LL)
+        throw std::invalid_argument("glm_kv_decode_splitk: splits outside [1, kGlmMaxSplits], or the grid too large");
+    need_views(views, units, fmt, shapes.head_dim);
+    const float scale = (float) (1.0 / std::sqrt((double) shapes.head_dim));
+    const dim3 grid((unsigned) units, (unsigned) splits);
+    if (fmt == kGlmKvInt4G32)
+        glm_decode_rdna4_kernel<true><<<grid, 32, 0, (cudaStream_t) stream>>>(views, q, partials, shapes.n_heads, shapes.n_kv, splits, scale);
+    else
+        glm_decode_rdna4_kernel<false><<<grid, 32, 0, (cudaStream_t) stream>>>(views, q, partials, shapes.n_heads, shapes.n_kv, splits, scale);
+    check("glm_kv_decode_splitk");
+    glm_int4_merge_kernel<<<dim3((unsigned) units, (unsigned) shapes.gqa()), 32, 0, (cudaStream_t) stream>>>(
+        partials, out, shapes.n_heads, shapes.n_kv, shapes.head_dim, shapes.gqa(), splits);
+    check("glm_kv_decode_splitk:merge");
+    sync("glm_kv_decode_splitk", stream);
+    return true;
+#else
+    (void) views; (void) q; (void) out; (void) shapes; (void) fmt; (void) splits; (void) partials; (void) stream;
+    return false;
+#endif
+}
+
+}  // namespace
+
+namespace {
+// `pos` as the kernel reads it: on the card, or pinned
+void rope_launch(float* x, const int64_t* pos, int64_t rows, int64_t heads, int64_t head_dim, float rope_base, void* stream) {
+    const float ts = glm_rope_theta_scale(rope_base, head_dim);
+    if (rows > 2147483647LL) throw std::invalid_argument("glm_rope_step: too many rows");
+    glm_rope_kernel<<<(unsigned) rows, 32, 0, (cudaStream_t) stream>>>(x, pos, rows, heads, head_dim, ts);
+    check("glm_rope_step");
+    sync("glm_rope_step", stream);
+}
+// `plan` on the card
+void append_launch(const float* k, const float* v, const GlmAppendPlan* plan, const GlmAttnShapes& shapes, int fmt,
+                   const char* what, void* stream) {
+    const int64_t blocks = (shapes.rows * shapes.n_kv * 2 + 3) / 4;
+    if (blocks > 2147483647LL) throw std::invalid_argument(std::string(what) + ": too many records");
+    glm_append_kernel<<<(unsigned) blocks, 128, 0, (cudaStream_t) stream>>>(
+        k, v, plan, shapes.rows, shapes.n_kv, shapes.head_dim, fmt, glm_span_stride(shapes, fmt) / shapes.n_kv);
+    check(what);
+    sync(what, stream);
+}
+void merge_launch(const float* partials, float* out, const GlmAttnShapes& s, int64_t splits, void* stream) {
+    glm_int4_merge_kernel<<<dim3((unsigned) (s.rows * s.n_kv), (unsigned) s.gqa()), 32, 0, (cudaStream_t) stream>>>(
+        partials, out, s.n_heads, s.n_kv, s.head_dim, s.gqa(), splits);
+    check("glm_decode_splitk:merge");
+}
 }  // namespace
 
 void glm_rope_step(float* x, const int64_t* pos, int64_t rows, int64_t heads, int64_t head_dim, float rope_base,
@@ -284,11 +382,7 @@ void glm_rope_step(float* x, const int64_t* pos, int64_t rows, int64_t heads, in
             "glm_rope_step: needs non-null x, heads >= 1, head_dim a multiple of 32 in [32, 256] and a "
             "positive finite rope_base");
     need_pos(pos, rows, "glm_rope_step");
-    const float ts = glm_rope_theta_scale(rope_base, head_dim);
-    if (rows > 2147483647LL) throw std::invalid_argument("glm_rope_step: too many rows");
-    glm_rope_kernel<<<(unsigned) rows, 32, 0, (cudaStream_t) stream>>>(x, pos, rows, heads, head_dim, ts);
-    check("glm_rope_step");
-    sync("glm_rope_step", stream);
+    rope_launch(x, pos, rows, heads, head_dim, rope_base, stream);
 }
 
 void glm_ring_append(const float* k, const float* v, const GlmRingStore* stores, const int64_t* pos,
@@ -312,14 +406,7 @@ void glm_ring_append(const float* k, const float* v, const GlmRingStore* stores,
     cudaMemcpyAsync(plan, plan_host, (size_t) shapes.rows * sizeof(GlmAppendPlan), cudaMemcpyHostToDevice,
                     (cudaStream_t) stream);
     check("glm_ring_append:plan");
-    const int64_t records = shapes.rows * shapes.n_kv * 2;
-    const int64_t blocks = (records + 3) / 4;
-    if (blocks > 2147483647LL) throw std::invalid_argument("glm_ring_append: too many records");
-    glm_append_kernel<<<(unsigned) blocks, 128, 0, (cudaStream_t) stream>>>(
-        k, v, plan, shapes.rows, shapes.n_kv, shapes.head_dim, stores[0].fmt,
-        glm_span_stride(shapes, stores[0].fmt) / shapes.n_kv);
-    check("glm_ring_append");
-    sync("glm_ring_append", stream);
+    append_launch(k, v, plan, shapes, stores[0].fmt, "glm_ring_append", stream);
 }
 
 void glm_global_append(const float* k, const float* v, const GlmGlobalStore* stores, const int64_t* pos,
@@ -348,14 +435,7 @@ void glm_global_append(const float* k, const float* v, const GlmGlobalStore* sto
     cudaMemcpyAsync(plan, plan_host, (size_t) shapes.rows * sizeof(GlmAppendPlan), cudaMemcpyHostToDevice,
                     (cudaStream_t) stream);
     check("glm_global_append:plan");
-    const int64_t records = shapes.rows * shapes.n_kv * 2;
-    const int64_t blocks = (records + 3) / 4;
-    if (blocks > 2147483647LL) throw std::invalid_argument("glm_global_append: too many records");
-    glm_append_kernel<<<(unsigned) blocks, 128, 0, (cudaStream_t) stream>>>(
-        k, v, plan, shapes.rows, shapes.n_kv, shapes.head_dim, stores[0].fmt,
-        glm_span_stride(shapes, stores[0].fmt) / shapes.n_kv);
-    check("glm_global_append");
-    sync("glm_global_append", stream);
+    append_launch(k, v, plan, shapes, stores[0].fmt, "glm_global_append", stream);
 }
 
 void glm_int4_decode_splitk(const GlmKvView* views, const float* q, float* out, const GlmAttnShapes& shapes,
@@ -370,9 +450,14 @@ void glm_int4_decode_splitk(const GlmKvView* views, const float* q, float* out, 
     if (units > 2147483647LL || splits > 65535)
         throw std::invalid_argument("glm_int4_decode_splitk: grid too large");
     if (tc_device_ok()) {
-        maya::kernels::glm_decode_tc_kernel<Int4Loader><<<dim3((unsigned) units, (unsigned) splits), 32, 0,
-            (cudaStream_t) stream>>>(views, q, partials, shapes.n_heads, shapes.n_kv, shapes.head_dim,
-                                     shapes.gqa(), splits, scale, (maya::kernels::GlmKvFmt) kGlmKvInt4G32);
+        if (shapes.head_dim <= 128)
+            maya::kernels::glm_decode_tc_kernel<Int4Loader, 128><<<dim3((unsigned) units, (unsigned) splits), 32, 0,
+                (cudaStream_t) stream>>>(views, q, partials, shapes.n_heads, shapes.n_kv, shapes.head_dim,
+                                         shapes.gqa(), splits, scale, (maya::kernels::GlmKvFmt) kGlmKvInt4G32);
+        else
+            maya::kernels::glm_decode_tc_kernel<Int4Loader, 256><<<dim3((unsigned) units, (unsigned) splits), 32, 0,
+                (cudaStream_t) stream>>>(views, q, partials, shapes.n_heads, shapes.n_kv, shapes.head_dim,
+                                         shapes.gqa(), splits, scale, (maya::kernels::GlmKvFmt) kGlmKvInt4G32);
     } else {
         const int64_t rows_units = units * shapes.gqa();
         if (rows_units > 2147483647LL)
@@ -382,16 +467,25 @@ void glm_int4_decode_splitk(const GlmKvView* views, const float* q, float* out, 
                                      shapes.gqa(), splits, scale, (maya::kernels::GlmKvFmt) kGlmKvInt4G32);
     }
     check("glm_int4_decode_splitk");
-    glm_int4_merge_kernel<<<(unsigned) units, 128, 0, (cudaStream_t) stream>>>(partials, out, shapes.n_heads,
-                                                                                shapes.n_kv, shapes.head_dim,
-                                                                                shapes.gqa(), splits);
-    check("glm_int4_decode_splitk:merge");
+    merge_launch(partials, out, shapes, splits, stream);
     sync("glm_int4_decode_splitk", stream);
 }
 
 void glm_kv_decode_splitk(const GlmKvView* views, const float* q, float* out, const GlmAttnShapes& shapes,
                           int fmt, int64_t splits, float* partials, void* stream) {
     need_fmt(fmt);
+    if (decode_rdna4(views, q, out, shapes, fmt, splits, partials, stream)) return;
+    if (glm_decode_supported(shapes, fmt)) {
+        need_dims(shapes);
+        if (!q || !out || !partials) throw std::invalid_argument("glm_kv_decode_splitk: null q, out or partials");
+        if (splits < 1 || splits > maya::kernels::kGlmMaxSplits)
+            throw std::invalid_argument("glm_kv_decode_splitk: splits outside [1, kGlmMaxSplits]");
+        need_views(views, shapes.rows * shapes.n_kv, fmt, shapes.head_dim);
+        glm_decode_partials(views, q, partials, shapes, fmt, splits, stream);
+        merge_launch(partials, out, shapes, splits, stream);
+        sync("glm_kv_decode_splitk", stream);
+        return;
+    }
     if (fmt == kGlmKvInt4G32) {
         glm_int4_decode_splitk(views, q, out, shapes, splits, partials, stream);
         return;
@@ -455,21 +549,23 @@ void glm_attn_decode_step(const float* q, const float* k, const float* v, const 
     need_fmt(fmt);
     if (!q || !k || !v || !gate || !q_norm_w || !k_norm_w || !attn_out || !gated_out)
         throw std::invalid_argument("glm_attn_decode_step: null buffer");
-    if (!bufs.q_normed || !bufs.k_normed || !bufs.views || !bufs.views_host || !bufs.plan || !bufs.plan_host ||
-        !bufs.partials)
+    const bool staged = bufs.pos_card != nullptr;
+    if (!bufs.q_normed || !bufs.k_normed || !bufs.views || !bufs.plan || !bufs.partials ||
+        (!staged && (!bufs.views_host || !bufs.plan_host)))
         throw std::invalid_argument(
             "glm_attn_decode_step: null scratch (the device backend needs the views / plan staging)");
-    need_pos(pos, shapes.rows, "glm_attn_decode_step");
+    if (staged && splits == 0) throw std::invalid_argument("glm_attn_decode_step: a staged step needs its split count");
+    if (!staged) need_pos(pos, shapes.rows, "glm_attn_decode_step");
     if (!std::isfinite(eps) || eps < 0.0f)
         throw std::invalid_argument("glm_attn_decode_step: needs a finite eps >= 0");
-    if (is_local && (!rings || !std::isfinite(rope_base) || rope_base <= 0.0f))
+    if (is_local && ((!staged && !rings) || !std::isfinite(rope_base) || rope_base <= 0.0f))
         throw std::invalid_argument(
             "glm_attn_decode_step: a local layer needs the ring stores and a positive rope_base");
-    if (!is_local && !globals)
+    if (!is_local && !staged && !globals)
         throw std::invalid_argument("glm_attn_decode_step: a global layer needs the global stores");
     if (splits != 0 && (splits < 1 || splits > maya::kernels::kGlmMaxSplits))
         throw std::invalid_argument("glm_attn_decode_step: splits outside [1, kGlmMaxSplits] (0 is the policy)");
-    for (int64_t r = 0; r < shapes.rows; ++r) {
+    for (int64_t r = 0; !staged && r < shapes.rows; ++r) {
         const int st_fmt = is_local ? rings[r].fmt : globals[r].fmt;
         if (st_fmt != fmt) throw std::invalid_argument("glm_attn_decode_step: a store's format != fmt");
     }
@@ -487,13 +583,18 @@ void glm_attn_decode_step(const float* q, const float* k, const float* v, const 
                                        eps, stream);
 
     // 2. the RoPE (the local layers only), in place on the scratch
-    if (is_local) {
+    if (is_local && staged) {
+        rope_launch(bufs.q_normed, bufs.pos_card, shapes.rows, shapes.n_heads, shapes.head_dim, rope_base, stream);
+        rope_launch(bufs.k_normed, bufs.pos_card, shapes.rows, shapes.n_kv, shapes.head_dim, rope_base, stream);
+    } else if (is_local) {
         glm_rope_step(bufs.q_normed, pos, shapes.rows, shapes.n_heads, shapes.head_dim, rope_base, stream);
         glm_rope_step(bufs.k_normed, pos, shapes.rows, shapes.n_kv, shapes.head_dim, rope_base, stream);
     }
 
     // 3. the append (the ring or the global store), then the depth bookkeeping
-    if (is_local) {
+    if (staged) {
+        append_launch(bufs.k_normed, v, bufs.plan, shapes, fmt, "glm_attn_decode_step:append", stream);
+    } else if (is_local) {
         glm_ring_append(bufs.k_normed, v, rings, pos, shapes, bufs.plan, bufs.plan_host, stream);
     } else {
         glm_global_append(bufs.k_normed, v, globals, pos, shapes, bufs.plan, bufs.plan_host, stream);
@@ -504,14 +605,16 @@ void glm_attn_decode_step(const float* q, const float* k, const float* v, const 
     }
 
     // 4. the views: resolved host-side, staged, copied to the backend space the decode reads
-    if (is_local)
-        glm_ring_views(rings, pos, shapes, shapes.rows, bufs.views_host);
-    else
-        glm_global_views(globals, shapes, shapes.rows, bufs.views_host);
-    need_views(bufs.views_host, shapes.rows * shapes.n_kv, fmt, shapes.head_dim);   // the decode's checks, on the staging
-    cudaMemcpyAsync(bufs.views, bufs.views_host, (size_t) shapes.rows * shapes.n_kv * sizeof(GlmKvView),
-                    cudaMemcpyHostToDevice, (cudaStream_t) stream);
-    check("glm_attn_decode_step:views");
+    if (!staged) {
+        if (is_local)
+            glm_ring_views(rings, pos, shapes, shapes.rows, bufs.views_host);
+        else
+            glm_global_views(globals, shapes, shapes.rows, bufs.views_host);
+        need_views(bufs.views_host, shapes.rows * shapes.n_kv, fmt, shapes.head_dim);   // the decode's checks, on the staging
+        cudaMemcpyAsync(bufs.views, bufs.views_host, (size_t) shapes.rows * shapes.n_kv * sizeof(GlmKvView),
+                        cudaMemcpyHostToDevice, (cudaStream_t) stream);
+        check("glm_attn_decode_step:views");
+    }
 
     // 5. the split count: given, or the policy over the longest view
     int64_t nsplits = splits;

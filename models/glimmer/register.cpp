@@ -14,7 +14,7 @@ namespace saguaro::model::glimmer {
 // the family's shape with zeros (the empty spec); bind() names the error.
 ModelSpec describe_config(const ModelConfig& cfg) {
     try {
-        const ::glimmer::loader::Pack p = ::glimmer::loader::load_pack(cfg.pack, cfg.mtp_pack, "");   // (the drafter: the config's second file, else dflash-* beside the pack)
+        ::glimmer::loader::Pack p = ::glimmer::loader::load_pack(cfg.pack, cfg.mtp_pack, "");   // (the drafter: the config's second file, else dflash-* beside the pack)
         // the placement over the config's device set (bind() places with the same place_config): the parts per
         // member on their cards, the per-card report; a set the family cannot place on reports a placement with
         // no card and the reason
@@ -34,7 +34,8 @@ ModelSpec describe_config(const ModelConfig& cfg) {
         }
         ModelSpec s = describe_placed(p, pl, {}, cfg.drafter);
         place_parts(s, pl);
-        s.placement = placement_report(p, pl, cfg.parallel);
+        const uint64_t unit = host_unit(p, pl);
+        s.placement = placement_report(pl, bind_bytes(cfg, std::move(p), pl), unit);
         return s;
     } catch (...) {
         return empty_spec();

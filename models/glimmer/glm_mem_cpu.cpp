@@ -72,6 +72,7 @@ saguaro::exec::DeviceApi* device_api() {
 
 bool graph_backend() { return false; }
 
+size_t kernel_room() { return 0; }
 int device_cc(int) { return 0; }
 
 bool graphs_native() { return false; }
@@ -91,8 +92,28 @@ void graph_exec_destroy(void*) {}
 void h2d_async(void* dst, const void* src, size_t bytes, void*) { h2d(dst, src, bytes); }
 void d2d_async(void* dst, const void* src, size_t bytes, void*) { d2d(dst, src, bytes); }
 void d2d_peer_async(void* dst, int, const void* src, int, size_t bytes, void*) { d2d(dst, src, bytes); }
+bool capture_begin_all(const std::vector<int>&, const std::vector<void*>&, std::vector<void*>&) { return false; }
+bool capture_end_all(const std::vector<int>&, const std::vector<void*>&, std::vector<void*>&, void**) { return false; }
+void stream_after(int, void*, int, void*, std::vector<void*>&) {}
+void events_destroy(std::vector<void*>& ev) { ev.clear(); }
+void* event_create(int) { return nullptr; }
+void event_destroy(void*) {}
+void event_record(int, void*, void*) {}
+void event_wait(int, void*, void*) {}
+void event_sync(void*) {}
+void copy_cards_async(void* dst, const void* src, size_t bytes, void*) { d2d(dst, src, bytes); }
 void d2d_2d_async(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t rows, void*) {
     d2d_2d(dst, dpitch, src, spitch, width, rows);
 }
+
+void d2h_async(void* dst, const void* src, size_t bytes, void*) { d2h(dst, src, bytes); }
+void h2d_2d_async(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t rows, void*) {
+    d2d_2d(dst, dpitch, src, spitch, width, rows);
+}
+
+bool event_done(void*) { return true; }
+PreparedStage* stage_prepare(const std::vector<int>&, const std::vector<void*>&, const StageBody&) { return nullptr; }
+void stage_launch(PreparedStage*, int, void*) {}
+void stage_destroy(PreparedStage*) {}
 
 }  // namespace glimmer::model

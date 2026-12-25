@@ -92,6 +92,7 @@ struct GlmPlacement {
     std::vector<GlmStage> stages;
     std::vector<GlmMember> members;
     int64_t cpu_j0 = 0, cpu_j1 = 0;      // the CPU's FFN rows (single-card stages only); empty: no slice
+    int64_t host_ffn = 0;                // FFN matrices a lone card reads from pinned host memory (host_ffn_at's)
     int drafter_member = -1;             // the drafter's card (-1: no drafter)
     int vision_member = -1;              // the card that takes the vision activation loan during an encode
     bool cpu_slice() const { return cpu_j1 > cpu_j0; }
@@ -102,6 +103,12 @@ struct GlmPlacement {
         return -1;
     }
 };
+
+// Whether matrix k (up 0, gate 1, down 2) of layer il is one of the `n` in host memory: spread evenly over the layers.
+inline bool host_ffn_at(int64_t n, int64_t all, int64_t i) { return n > 0 && (i + 1) * n / all > i * n / all; }
+inline bool host_ffn_at(int64_t n, int64_t n_layer, int64_t il, int k) { return host_ffn_at(n, 3 * n_layer, 3 * il + k); }
+// What one takes on the card, allocated by itself: whole 2 MiB pages.
+inline uint64_t held_slot_bytes(uint64_t b) { return (b + (2u << 20) - 1) >> 21 << 21; }
 
 // The parts' indices under a placement (member-major; one member = glm_spec.hpp's kPart*).
 inline int part_global(int member) { return 2 * member; }

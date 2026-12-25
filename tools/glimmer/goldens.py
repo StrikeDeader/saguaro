@@ -284,7 +284,7 @@ def check(out: pathlib.Path, fixtures: pathlib.Path = FIXTURES) -> int:
         toks_df = [int(t) for t in G_df["dflash.tokens"]]
         taps = taps_from(R, [int(t) for t in G_df["dflash.target_layers"]])
         mdf = ref.DFlashModel(out / "tiny-dflash.gguf", out / man["model"])
-        R_df = mdf.forward(toks_df, taps, int(G_df["dflash.anchor"]), int(G_df["dflash.mask"]))
+        R_df = mdf.forward(toks_df, taps, int(G_df["dflash.anchor"].item()), int(G_df["dflash.mask"].item()))
         L_df = {k: v for k, v in G_df.items() if k.startswith("dflash.")}
         worse_df = {k: v for k, v in compare_dflash(L_df, R_df).items() if v > BARS["f32"]}
         if worse_df:

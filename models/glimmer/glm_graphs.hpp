@@ -36,14 +36,14 @@
 // engines/, so there is nothing to register in serve/env_switches.py / config/env_reads_allow.txt;
 // check_env_ban and gen_env_switch_table --check are both rc 0 with the read present, the same profile
 // as the nemochonk model's direct env reads - a model reading its own knob; REPORT-gl-speed-graphs.md's
-// "Where the read lives"): unset or 0 keeps today's walk exactly (the byte-identical arm the A/B
-// compares against); 1 takes graphs where the card allows them; 2 forces graphs even pre-Volta (the P40
+// "Where the read lives"): 0 keeps the direct walk (the arm the A/B compares against); 1, the default, takes
+// graphs where the card allows them; 2 forces graphs even pre-Volta (the P40
 // experiment - ref/UPSTREAM-glimmer.md:477-480's open question 2: whether Pascal graph replay measures
 // worse than the async-stream-only arm is a card question).  The pre-Volta arm is the reference's own
 // split: upstream refuses graphs below Volta (ggml-cuda.cu:4404-4417) "so on the P40 the win is the
 // async-stream half only" - SAGUARO_GLM_GRAPHS=1 on a pre-Volta card runs the walk on per-card streams
-// with no capture (the per-entry device syncs gone, the launches still one per op), and the HIP build has
-// no pre-Volta class (upstream's HIP backend carries graphs on by default, GGML_HIP_GRAPHS).
+// with no capture (the per-entry device syncs gone, the launches still one per op); the HIP build
+// takes the same arm (measured faster than capture on an RX 9070 XT), 2 captures there too.
 //
 // The refusals.  A CPU-slice placement (glm_place.hpp:94-97) keeps the direct walk: its FFN runs a host
 // round trip inside the step (glm_model.cpp's ffn_with_cpu - d2h, the host's rows, h2d, the join), which
@@ -67,13 +67,14 @@ enum GraphMode : int {
     kGraphsCapture = 2, ///< the segments captured and replayed (the plan's technique)
 };
 
-/// The switch's value: 0 (or a null env) keeps the direct walk; 1 graphs where the card allows; 2 forces
-/// graphs even pre-Volta.  Only "1" and "2" turn the route on - an unknown value keeps the direct walk
+/// The switch's value: 0 keeps the direct walk; 1 (or a null env) graphs where the card allows; 2 forces
+/// graphs even pre-Volta; 3 the streams alone (tests: the stages launched, not prepared).  Only these turn the route on - an unknown value keeps the direct walk
 /// (the dark-launch rule: a typo must not change a serving path's behaviour).
 inline int graph_switch_value(const char* env) {
-    if (env == nullptr) return 0;
+    if (env == nullptr) return 1;
     if (env[0] == '1' && (env[1] == '\0')) return 1;
     if (env[0] == '2' && (env[1] == '\0')) return 2;
+    if (env[0] == '3' && (env[1] == '\0')) return 3;
     return 0;
 }
 
@@ -83,6 +84,7 @@ inline int graph_switch_value(const char* env) {
 /// member card's compute capability (major * 10 + minor; 0 where the backend has no such notion).
 inline GraphMode graph_mode(int sw, bool device_backend, bool cpu_slice, bool graphs_native, int min_cc) {
     if (sw == 0 || !device_backend || cpu_slice) return kGraphsOff;
+    if (sw == 3) return kGraphsStreams;
     if (graphs_native || min_cc >= 70 || sw == 2) return kGraphsCapture;
     return kGraphsStreams;
 }

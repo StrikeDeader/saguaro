@@ -98,6 +98,10 @@ struct GlmStepBufs {
     GlmAppendPlan* plan = nullptr;
     GlmAppendPlan* plan_host = nullptr;
     float* partials = nullptr;
+    /// Set: the positions, `views` and `plan` are already on the card, checked by their maker (glm_ring_plan /
+    /// glm_global_plan and the views).  The step then reads no host memory and copies nothing: `pos`, the stores and
+    /// the host staging may be null, `splits` must be given.  CUDA / HIP only.
+    const int64_t* pos_card = nullptr;
 };
 
 /// The fused decode step, one layer, all rows: QK-norm (q and k, the shared kernel) -> RoPE (local

@@ -142,7 +142,7 @@ __global__ void glm_prefill_tc_kernel(const GlmKvView* views, const float* q, fl
     // pass 1: each row's score maximum over the valid range [k_lo, p]
     for (int64_t p0 = k_lo; p0 <= p; p0 += 16) {
         const int64_t n_val = p - p0 + 1 < 16 ? p - p0 + 1 : 16;
-        glm_decode_detail::stage_tile<Loader>(view, p0, n_val, hd, lane, fmt, sKV, true);
+        glm_decode_detail::stage_tile<Loader, (int) glm_decode_detail::kTileStride>(view, p0, n_val, hd, lane, fmt, sKV, true);
         __syncwarp();
 #if defined(MAYA_USE_HIP)
         wmma_f8 s = wmma_f8{};
@@ -179,7 +179,7 @@ __global__ void glm_prefill_tc_kernel(const GlmKvView* views, const float* q, fl
     // pass 2: P against the final maximum, the O accumulator with no rescale, l as P's row sums
     for (int64_t p0 = k_lo; p0 <= p; p0 += 16) {
         const int64_t n_val = p - p0 + 1 < 16 ? p - p0 + 1 : 16;
-        glm_decode_detail::stage_tile<Loader>(view, p0, n_val, hd, lane, fmt, sKV, true);
+        glm_decode_detail::stage_tile<Loader, (int) glm_decode_detail::kTileStride>(view, p0, n_val, hd, lane, fmt, sKV, true);
         __syncwarp();
 #if defined(MAYA_USE_HIP)
         wmma_f8 s = wmma_f8{};
@@ -213,7 +213,7 @@ __global__ void glm_prefill_tc_kernel(const GlmKvView* views, const float* q, fl
             }
         }
         __syncwarp();
-        glm_decode_detail::stage_tile<Loader>(view, p0, n_val, hd, lane, fmt, sKV, false);   // the V tile
+        glm_decode_detail::stage_tile<Loader, (int) glm_decode_detail::kTileStride>(view, p0, n_val, hd, lane, fmt, sKV, false);   // the V tile
         __syncwarp();
 #if defined(MAYA_USE_HIP)
         for (int64_t tt = 0; tt < ntile; ++tt) {

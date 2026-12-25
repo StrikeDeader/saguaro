@@ -25,6 +25,8 @@
 
 #include <cuda_runtime.h>
 
+#include "saguaro/kernels/stream_scratch.hpp"
+
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -123,25 +125,10 @@ int64_t row_chunk(int64_t rows) { return rows <= 16 ? rows : 8; }
 // shard is kept: the epilogue writes exactly [vocab_off, vocab_off + vocab_len), so a TP split's
 // members still concatenate to the unsplit head bitwise.
 //
-// The routed dot's device scratch, per device: grown on demand, never shrunk (the
-// src/kernels/cuda/glimmer_linear.cu il_scratch pattern).  rows * vocab_len floats - the window's own
-// used cells are rows * width * vocab and width >= 1, so the scratch never exceeds what the call
-// writes anyway.
-float* dot_scratch(std::size_t bytes) {
-    static float* buf[16] = {};
-    static std::size_t have[16] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
-    if (have[dev] < bytes) {
-        void* p = nullptr;
-        if (cudaMalloc(&p, bytes) != cudaSuccess) {
-            cudaGetLastError();
-            return nullptr;
-        }
-        buf[dev] = (float*) p;
-        have[dev] = bytes;
-    }
-    return buf[dev];
+// The routed dot's device scratch, rows * vocab_len floats.
+float* dot_scratch(std::size_t bytes, void* stream) {
+    static maya::kernels::StreamScratch s;
+    return (float*) s.get(bytes, stream);
 }
 
 /// The routed head's epilogue: the body's head_epilogue - the very call the fused kernels above run -
@@ -197,7 +184,9 @@ void head_q(int type, const void* w, const void* xq, float* win, int64_t n_in, i
     // shape the route refuses - an uncovered type, n_in off the type's block, the switch off - keeps
     // the fused kernel below, byte for byte.
     if (maya::kernels::glm_mmvq_routes(type, n_in, vocab_len)) {
-        float* const dot = dot_scratch((size_t) rows * (size_t) vocab_len * sizeof(float));
+        // (a whole-row window takes the dots itself: the epilogue goes value by value, in place)
+        const bool in_place = width == 1 && vocab_len == vocab;
+        float* const dot = in_place ? win : dot_scratch((size_t) rows * (size_t) vocab_len * sizeof(float), stream);
         if (dot != nullptr) {
             gemv_q(type, w, (const uint8_t*) xq, dot, n_in, vocab_len, rows, stream);
             const int64_t n = rows * vocab_len;
