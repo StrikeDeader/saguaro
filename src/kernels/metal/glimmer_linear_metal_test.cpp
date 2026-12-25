@@ -166,9 +166,9 @@ static void test_small(int64_t n, int64_t rows) {
 
 int main(int argc, char** argv) try {
     if (argc > 1 && !std::strcmp(argv[1], "--compile")) {
-        std::vector<std::string> fns = {"quantize_q8_1", "silu_mul", "rms_norm", "sandwich"};
-        for (const char* t : {"0", "1", "12"}) for (const char* q : {"_true_r", "_false_r"}) for (int r = 1; r <= 8; ++r)
-            fns.push_back(std::string("gemv_t") + t + q + std::to_string(r));
+        std::vector<std::string> fns = {"quantize_q8_1", "silu_mul", "rms_norm", "sandwich", "gemv_q4k", "mma_prep", "mma_q4k_t1", "mma_q4k_t3", "mma_bf16"};
+        for (const char* t : {"0_true", "0_false", "1_true", "1_false", "12_false", "30_true", "30_false"}) for (int r = 1; r <= 8; ++r)
+            fns.push_back(std::string("gemv_t") + t + "_r" + std::to_string(r));
         for (const std::string& f : fns) {
             std::string err;
             if (!gpu::metal::pipeline("glimmer_linear", kSource, f.c_str(), err)) { std::printf("FAIL %s: %s\n", f.c_str(), err.c_str()); return 1; }
