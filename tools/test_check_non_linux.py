@@ -556,6 +556,70 @@ class StubSyntaxPhase(unittest.TestCase):
             self.assertIn("FAIL stub syntax", out.getvalue())
 
 
+class MissingHeaderVerdicts(unittest.TestCase):
+    """PLAN-old-compiler-gate item 5: a source skipped for a missing header is a skip only when the header is
+    one another system provides; a header the tree HAS means the check's own include list lacks the path that
+    resolves it (generate.cpp was skipped for src/strata_fmt/sf_json.h, which is in the tree) - a FAIL, never
+    a skip.  The verdicts run against a fake compiler that answers with the compile's fatal-error line."""
+
+    def _fake_cc(self, root: Path, missing: str) -> str:
+        fake = root / "fake-cc"
+        fake.write_text(f'#!/bin/bash\necho "gen.cpp:1:10: fatal error: {missing}: No such file or directory" '
+                        f'>&2\nexit 1\n', encoding="utf-8")
+        fake.chmod(fake.stat().st_mode | 0o111)
+        return str(fake)
+
+    def _mini_repo(self, root: Path, in_tree: bool):
+        (root / "src").mkdir(parents=True)
+        if in_tree:
+            (root / "src" / "found_hdr.h").write_text("#pragma once\n")
+        stubs = root / "stubs"
+        stubs.mkdir()
+        src = root / "engines" / "qfn" / "src" / "program" / "gen.cpp"
+        src.parent.mkdir(parents=True)
+        src.write_text('#include "found_hdr.h"\nint x;\n')
+        return src, stubs
+
+    @unittest.skipIf(sys.platform == "win32", "the fake compiler is a shell script")
+    def test_a_missing_header_that_is_in_the_tree_is_a_fail(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            src, stubs = self._mini_repo(root, in_tree=True)
+            base = {"repo": root, "cc": self._fake_cc(root, "found_hdr.h"), "stubs": str(stubs)}
+            path, status, detail = C._compile_metal_one((src, str(root / "out"), base, None))
+            self.assertEqual(path, src)
+            self.assertEqual(status, "fail")
+            self.assertIn("found_hdr.h", detail)
+            self.assertIn("src/found_hdr.h", detail, "the fail names the tree's file")
+
+    @unittest.skipIf(sys.platform == "win32", "the fake compiler is a shell script")
+    def test_a_missing_header_no_box_has_is_still_a_skip(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            src, stubs = self._mini_repo(root, in_tree=False)
+            base = {"repo": root, "cc": self._fake_cc(root, "zzz_no_such_header.h"), "stubs": str(stubs)}
+            _path, status, detail = C._compile_metal_one((src, str(root / "out"), base, None))
+            self.assertEqual(status, "skip")
+            self.assertIn("this box does not have", detail)
+
+    def test_the_tree_json_reader_is_found_by_the_include_it_was_written_with(self):
+        # (the plan's case: generate.cpp reaches it as "strata_fmt/sf_json.h", the tree keeps it at
+        # src/strata_fmt/sf_json.h, and the check's include list lacked the repo root's src/)
+        got = C.header_in_tree(REPO, "strata_fmt/sf_json.h")
+        self.assertEqual(got, REPO / "src" / "strata_fmt" / "sf_json.h")
+        self.assertIsNone(C.header_in_tree(REPO, "zzz_no_such_header.h"))
+        self.assertIsNone(C.header_in_tree(REPO, "<mach-o/dyld.h>"))
+
+    def test_host_includes_carries_the_repo_src(self):
+        inc = C.host_includes(REPO / "engines" / "qfn" / "src" / "program" / "generate.cpp",
+                              {"repo": REPO, "stubs": str(REPO)}, None)
+        self.assertIn(f"-I{REPO / 'src'}", inc)
+        self.assertIn(f"-I{REPO / 'runtime' / 'platform' / 'include'}", inc,
+                      "generate.cpp's saguaro/platform/lock.hpp (the qfn build carries this path)")
+        self.assertIn(f"-I{REPO / 'runtime' / 'conv' / 'include'}", inc,
+                      "generate.cpp's saguaro/conv/claims.hpp (strata's own target_include_directories)")
+
+
 class RealTree(unittest.TestCase):
     def test_the_real_tree_is_clean_on_the_textual_side(self):
         # (the compile side of the real tree is the three-minute run this module does not repeat: the plan's proof

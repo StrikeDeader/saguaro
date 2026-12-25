@@ -74,11 +74,53 @@ float f16_to_f32(uint16_t h) {
     return out;
 }
 
+// f32_to_f16 needs _Float16, which GCC has only from 12 (Ubuntu 22.04's GCC 11 - the old-compiler gate's box -
+// does not know it at all); the software conversion below is round-to-nearest-even, the same rule the hardware
+// type rounds by, so a compiler without _Float16 gets the same bits (the parity tests generate and read through
+// this one function, so both sides agree whatever the compiler).
+#if !defined(__FLT16_MANT_DIG__)
+static uint16_t f32_to_f16_soft(float f) {
+    uint32_t bits;
+    std::memcpy(&bits, &f, 4);
+    const uint32_t sign = (bits >> 31) & 1u;
+    const int exp_field = (int)((bits >> 23) & 0xFFu);
+    const uint32_t man = bits & 0x7FFFFFu;
+    if (exp_field == 0xFFu) {                       // inf / NaN: a NaN stays one (quieted), with the payload's top bits
+        return (uint16_t)((sign << 15) | 0x7C00u | (man >> 13) | (man ? 0x0200u : 0u));
+    }
+    const int exp = exp_field - 127;
+    if (exp_field == 0)                             // a float zero / subnormal: far below the half's smallest, it rounds to zero
+        return (uint16_t)(sign << 15);
+    if (exp > 15)                                   // overflow: the largest float's rounds reach inf
+        return (uint16_t)((sign << 15) | 0x7C00u);
+    if (exp >= -14) {                               // a normal half: 13 mantissa bits out, round to nearest even
+        uint32_t q = man >> 13, rem = man & 0x1FFFu;
+        if (rem > 0x1000u || (rem == 0x1000u && (q & 1u)))
+            q += 1;                                 // (the carry into the exponent is the packed ADD's own - an OR
+        return (uint16_t)((sign << 15) | (((uint32_t)(exp + 15) << 10) + q));   //  would not carry when exp is odd)
+    }
+    // a subnormal half (or zero): the implicit bit shifts down with the exponent, same rounding
+    const int shift = -exp - 1;
+    if (shift >= 63)
+        return (uint16_t)(sign << 15);
+    const uint64_t v = 0x800000u | man;
+    uint64_t q = v >> shift;
+    const uint64_t rem = v & ((1ull << shift) - 1), half = 1ull << (shift - 1);
+    if (rem > half || (rem == half && (q & 1u)))
+        q += 1;
+    return (uint16_t)((sign << 15) | (uint32_t)q);
+}
+#endif
+
 uint16_t f32_to_f16(float f) {
+#if defined(__FLT16_MANT_DIG__)
     _Float16 h = (_Float16)f;
     uint16_t r;
     std::memcpy(&r, &h, 2);
     return r;
+#else
+    return f32_to_f16_soft(f);
+#endif
 }
 
 float bf16_to_f32(uint16_t h) {

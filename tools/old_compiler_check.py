@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""tools/old_compiler_check.py - the old-compiler check (PLAN-old-compiler-gate item 1): the tree built the way an
+old PC builds it - Ubuntu 22.04's GCC 11, CUDA 12.0, sm_61 (ref/old.sh + ref/Dockerfile are the hand-made check
+that shows why: 1.4.0-rc1 did not compile there, nor with GCC 13 or CUDA 12.0, and nothing noticed before the
+install on a PC with GCC 13) - inside a container, so the box itself needs no old toolchain: only docker.
+
+The image is built when missing (ref/Dockerfile's base - nvidia/cuda:12.0.1-devel-ubuntu22.04 - plus cmake and
+ninja from pip, the project needing cmake >= 3.24 where Ubuntu 22.04's apt has 3.22, and git for the
+FetchContent fallback).  The container then does what ref/old.sh did, from a clean build folder under
+scratch/old-compiler-gate/build (removed after, --keep keeps it for inspection; the FetchContent clone of the
+pinned llama.cpp is cached under scratch/old-compiler-gate/fetchcontent, so a later run needs no network):
+
+  * the engines: one configure with MAYA_ENABLE_CUDA=ON, the --arch architectures (61 by default - Paul's P40),
+    MAYA_BUILD_TESTS=OFF, SAGUARO_QFN=ON, and EVERY engine target built - the list comes from
+    tools/build_stamp.py's ENGINE_STAMP_INPUTS, not typed again (a target this configure does not have - maya-metal
+    is Apple's alone - is named and skipped, never a silent drop);
+  * the CPU tests: a second configure with MAYA_ENABLE_CUDA=OFF, MAYA_BUILD_TESTS=ON, built with -k 0 so every
+    test's own break shows, not the first one's.
+
+The llama.cpp checkout the engines take ggml and the MMQ kernel sources from is the tree's own third_party/
+llama.cpp when it has one; where it does not (a fresh clone ignores it), CMake's FetchContent fetches the pinned
+commit under scratch/old-compiler-gate/fetchcontent and the engines are pointed there - the first run needs the
+network, later runs reuse the clone.
+
+Every FAILED target is printed with its first error line (the full logs stay under scratch/old-compiler-gate/
+logs/).  Exit 0 all built, 1 a target failed or a configure stopped, 3 no docker (a plain line: the check needs
+it and nothing ran).  The container never gets a card: docker run carries no --gpus - the compile needs none,
+and the cards serve other work (the manager's rule).
+
+    python3 tools/old_compiler_check.py [-j N] [--arch 61] [--keep]
+
+The pure parts (the target list, the failure parsing) are pinned by tools/test_old_compiler_check.py against a
+fake docker - no docker is needed to test this tool.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import build_stamp as BS  # noqa: E402  (the engine target list: ENGINE_STAMP_INPUTS, not typed again)
+
+IMAGE = "saguaro-old-compiler-gate:cuda12.0.1-ubuntu22.04"
+OUT = ROOT / "scratch" / "old-compiler-gate"          # the tool's own scratch: image/, build/, logs/, fetchcontent/
+DOCKERFILE = """# tools/old_compiler_check.py's image: ref/Dockerfile's base (Ubuntu 22.04, GCC 11, CUDA 12.0)
+# plus cmake / ninja from pip (the project needs cmake >= 3.24; Ubuntu 22.04's apt has 3.22) and git (the
+# FetchContent fallback clones the pinned llama.cpp when the tree has no third_party/llama.cpp).
+FROM nvidia/cuda:12.0.1-devel-ubuntu22.04
+RUN apt-get update -qq && apt-get install -y -qq python3 python3-pip git >/dev/null \\
+    && rm -rf /var/lib/apt/lists/* \\
+    && python3 -m pip install --no-cache-dir -q cmake ninja
+"""
+
+ERROR_LINE = re.compile(r"error:|CMake Error|undefined reference", re.IGNORECASE)
+
+
+def engine_targets() -> list:
+    """The engine targets the check builds: tools/build_stamp.py's ENGINE_STAMP_INPUTS keys - the list comes
+    from there, not typed again (a target this configure does not have is named and skipped by the run)."""
+    return sorted(BS.ENGINE_STAMP_INPUTS)
+
+
+def first_error_line(text: str) -> str:
+    """The first error line of a build log: the first line carrying an error marker (a compiler's "error:", a
+    CMake "Error", a linker's "undefined reference"), else the first non-empty line.  Ninja's own "FAILED:"
+    marker and the command line under it are not the error - the compiler's line under them is."""
+    for ln in text.splitlines():
+        if ln.startswith("FAILED:"):
+            continue
+        if ERROR_LINE.search(ln):
+            return ln.strip()
+    for ln in text.splitlines():
+        if ln.strip() and not ln.startswith("FAILED:"):
+            return ln.strip()
+    return "(the log is empty)"
+
+
+def failed_cpu_targets(text: str) -> list:
+    """The (target, first error line) pairs of one `ninja -k 0` log: every "FAILED:" block's target - the
+    CMakeFiles/<target>.dir in its command line, the command's first word when there is none - with the block's
+    first error line.  Order of first appearance, one entry per target."""
+    out, cur, lines = [], None, []
+
+    def flush():
+        if cur is not None:
+            line = first_error_line("\n".join(lines)) if any(ln.strip() for ln in lines) else "(no output)"
+            for i, (t, _) in enumerate(out):
+                if t == cur:
+                    return
+            out.append((cur, line))
+
+    for ln in text.splitlines():
+        if ln.startswith("FAILED: "):
+            flush()
+            m = re.search(r"CMakeFiles/([^/]+)\.dir/", ln)
+            cur = m.group(1) if m else ln[len("FAILED: "):].split()[0]
+            lines = []
+        elif cur is not None:
+            lines.append(ln)
+    flush()
+    return out
+
+
+def docker_state() -> tuple:
+    """(ok, detail): is docker there and answering?  The check builds and runs a container for every compile,
+    so a missing binary or a daemon that does not answer is "cannot run here", never a verdict on the tree."""
+    if shutil.which("docker") is None:
+        return False, "no docker on this box"
+    p = subprocess.run(["docker", "version", "--format", "{{.Server.Version}}"],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        return False, "docker's daemon does not answer"
+    return True, p.stdout.strip()
+
+
+def ensure_image(keep_logs) -> int:
+    """The image built when missing (0 built / already there, 1 the build itself failed - the tail of its log
+    is printed).  keep_logs is the image's build log path."""
+    if subprocess.run(["docker", "image", "inspect", IMAGE], capture_output=True).returncode == 0:
+        return 0
+    print(f"old-compiler-check: building the image {IMAGE} (Ubuntu 22.04, GCC 11, CUDA 12.0 - once)", flush=True)
+    ctx = OUT / "image"
+    ctx.mkdir(parents=True, exist_ok=True)
+    (ctx / "Dockerfile").write_text(DOCKERFILE, encoding="utf-8")
+    keep_logs.parent.mkdir(parents=True, exist_ok=True)
+    with open(keep_logs, "w", encoding="utf-8", errors="replace") as fh:
+        rc = subprocess.run(["docker", "build", "-t", IMAGE, str(ctx)], stdout=fh,
+                            stderr=subprocess.STDOUT, cwd=str(ROOT)).returncode
+    if rc != 0:
+        text = keep_logs.read_text(encoding="utf-8", errors="replace")
+        print("old-compiler-check: the image build failed (the tail of the log):")
+        for ln in text.splitlines()[-12:]:
+            print(f"  {ln}")
+        return 1
+    return 0
+
+
+def run_script(jobs: int, arch: str, keep: bool) -> Path:
+    """The container's build script (scratch/old-compiler-gate/run.sh, run at /src/scratch/... inside the
+    container - the tree is mounted at /src).  Two clean build folders under build/: the engines (one configure,
+    every stamp target built on its own so a failure is that target's alone) and the CPU tests (one configure,
+    one -k 0 ninja so every break shows).  Markers on stdout for the caller; the full output in logs/."""
+    targets = " ".join(engine_targets())
+    script = f"""#!/bin/bash
+# generated by tools/old_compiler_check.py - the old-compiler container's build (PLAN-old-compiler-gate item 1):
+# the engines (every build_stamp.py target, one by one) then the CPU tests, from clean folders under build/.
+set -u
+SRC=/src
+OUT=$SRC/scratch/old-compiler-gate
+BUILD=$OUT/build
+LOGS=$OUT/logs
+J={jobs}
+ARCH={arch}
+rm -rf "$BUILD"
+mkdir -p "$BUILD" "$LOGS" "$OUT/fetchcontent"
+# the llama.cpp checkout the engines take ggml (and the MMQ kernel sources) from: the tree's own when it has
+# one, else where the pinned commit lands when CMake's FetchContent fetches it (the first configure - the
+# engines/qfn sub-build reads SAGUARO_QFN_GGML_DIR only after the top build's fetch, so one configure serves).
+GGML=$SRC/third_party/llama.cpp
+if [ ! -d "$GGML" ]; then
+  GGML=$OUT/fetchcontent/maya_llamacpp-src
+fi
+GGML_OPTS=(-DSAGUARO_QFN_GGML_DIR=$GGML)
+if [ -d "$SRC/third_party/llama.cpp" ]; then
+  GGML_OPTS+=(-DMAYA_GGML_DIR=$SRC/third_party/llama.cpp)
+fi
+FC="-DFETCHCONTENT_BASE_DIR=$OUT/fetchcontent"
+rc=0
+echo "PHASE configure-cuda"
+if cmake -S "$SRC" -B "$BUILD/cuda" -G Ninja -DCMAKE_BUILD_TYPE=Release \\
+     -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=$ARCH -DMAYA_NATIVE_EXPERTS=ON \\
+     -DMAYA_BUILD_TESTS=OFF -DSAGUARO_QFN=ON "${{GGML_OPTS[@]}}" $FC > "$LOGS/configure-cuda.log" 2>&1; then
+  echo "CONFIGURE cuda rc=0"
+  HAVE=$(ninja -C "$BUILD/cuda" -t targets all 2>/dev/null | cut -d: -f1 | sort -u)
+  for t in {targets}; do
+    if printf '%s\\n' "$HAVE" | grep -qx -- "$t"; then
+      echo "PHASE engine $t"
+      if ninja -C "$BUILD/cuda" -j "$J" "$t" > "$LOGS/engine-$t.log" 2>&1; then
+        echo "ENGINE $t rc=0"
+      else
+        echo "ENGINE $t rc=1"
+        rc=1
+      fi
+    else
+      echo "ENGINE-NOT-IN-BUILD $t"
+    fi
+  done
+else
+  echo "CONFIGURE cuda rc=1"
+  rc=1
+fi
+echo "PHASE configure-cpu"
+if cmake -S "$SRC" -B "$BUILD/cpu" -G Ninja -DCMAKE_BUILD_TYPE=Release \\
+     -DMAYA_ENABLE_CUDA=OFF -DMAYA_BUILD_TESTS=ON "${{GGML_OPTS[@]}}" $FC > "$LOGS/configure-cpu.log" 2>&1; then
+  echo "CONFIGURE cpu rc=0"
+  echo "PHASE cpu-tests"
+  if ninja -C "$BUILD/cpu" -k 0 -j "$J" > "$LOGS/cpu-tests.log" 2>&1; then
+    echo "CPU-TESTS rc=0"
+  else
+    echo "CPU-TESTS rc=1"
+    rc=1
+  fi
+else
+  echo "CONFIGURE cpu rc=1"
+  rc=1
+fi
+if [ "{1 if keep else 0}" = 0 ]; then
+  rm -rf "$BUILD"
+fi
+echo "DONE rc=$rc"
+exit $rc
+"""
+    path = OUT / "run.sh"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(script, encoding="utf-8")
+    return path
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="the old-compiler check (PLAN-old-compiler-gate item 1): the tree "
+                                             "built with Ubuntu 22.04's GCC 11 / CUDA 12.0 / the given arch in a "
+                                             "docker container - every engine target (build_stamp.py's list) and "
+                                             "the CPU tests")
+    ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count(),
+                    help=f"the container build's parallelism (default: this box's {os.cpu_count()})")
+    ap.add_argument("--arch", default="61", help="the CUDA architectures (default 61 - Paul's P40; the plan's "
+                                                 "sm_61, the arch 1.4.0-rc1's CUDA 12.0 build broke on)")
+    ap.add_argument("--keep", action="store_true",
+                    help="keep the build folders under scratch/old-compiler-gate/build after the run "
+                         "(they are removed otherwise; the FetchContent clone under fetchcontent/ stays either way)")
+    a = ap.parse_args(argv)
+    if a.jobs < 1:
+        ap.error("-j must be at least 1")
+
+    ok, detail = docker_state()
+    if not ok:
+        print(f"old-compiler-check: NOT RUN - {detail}: the check builds the Ubuntu 22.04 / CUDA 12.0 image and "
+              f"compiles inside it with docker, and nothing was run")
+        return 3
+    OUT.mkdir(parents=True, exist_ok=True)
+    if ensure_image(OUT / "logs" / "image-build.log") != 0:
+        return 1
+    run_script(a.jobs, a.arch, a.keep)
+    # the tree at /src inside the container: no card ever (no --gpus - the compile needs none, and the cards
+    # serve other work).  The run's markers stream to the caller and are kept for the verdict below.
+    logs = OUT / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    markers = []
+    with open(logs / "docker-run.log", "w", encoding="utf-8", errors="replace") as fh:
+        p = subprocess.Popen(["docker", "run", "--rm", "-v", f"{ROOT}:/src", "-w", "/src",
+                              "-e", "HOME=/tmp", IMAGE, "bash", "/src/scratch/old-compiler-gate/run.sh"],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                             errors="replace", cwd=str(ROOT))
+        with p.stdout:
+            for line in p.stdout:
+                print(line, end="")
+                fh.write(line)
+                markers.append(line.rstrip("\n"))
+        rc = p.wait()
+    fails = report_failures(logs, markers)
+    if rc != 0 and fails == 0:
+        # the container died before the script's first verdict marker (an image that will not start, a killed
+        # run): the run's own output is above and in logs/docker-run.log
+        print("FAILED the run itself: the container's script left no verdict marker - see logs/docker-run.log")
+        fails = 1
+    if not a.keep:
+        shutil.rmtree(OUT / "build", ignore_errors=True)
+    if rc == 0 and fails == 0:
+        print("old-compiler-check: PASS - every engine target and the CPU tests built (Ubuntu 22.04, GCC 11, "
+              f"CUDA 12.0, sm_{a.arch})")
+        return 0
+    print(f"old-compiler-check: FAIL - {fails} target(s) failed; the logs are under {OUT / 'logs'}")
+    return 1
+
+
+def report_failures(logs: Path, markers: list) -> int:
+    """Every FAILED target with its first error line (the plan's ask), from the run's own markers and the logs
+    the container wrote; the count printed.  A marker the run did not leave (a docker run that died before the
+    script's first echo) is the run's failure, named as such."""
+    n = 0
+    for m in markers:
+        if m.startswith("ENGINE ") and m.endswith("rc=1"):
+            t = m.split()[1]
+            lg = logs / f"engine-{t}.log"
+            line = first_error_line(lg.read_text(encoding="utf-8", errors="replace")) if lg.is_file() \
+                else "(no log)"
+            print(f"FAILED {t}: {line}")
+            n += 1
+        elif m.startswith("ENGINE-NOT-IN-BUILD "):
+            print(f"NOTE {m.split()[1]}: not a target of this configure (maya-metal is Apple's alone) - skipped")
+        elif m in ("CONFIGURE cuda rc=1", "CONFIGURE cpu rc=1"):
+            name = m.split()[1]
+            lg = logs / f"configure-{name}.log"
+            line = first_error_line(lg.read_text(encoding="utf-8", errors="replace")) if lg.is_file() \
+                else "(no log)"
+            print(f"FAILED configure {name}: {line}")
+            n += 1
+        elif m == "CPU-TESTS rc=1":
+            lg = logs / "cpu-tests.log"
+            if lg.is_file():
+                for t, line in failed_cpu_targets(lg.read_text(encoding="utf-8", errors="replace")):
+                    print(f"FAILED cpu-tests {t}: {line}")
+                    n += 1
+    return n
+
+
+if __name__ == "__main__":
+    sys.exit(main())

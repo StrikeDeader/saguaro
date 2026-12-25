@@ -45,7 +45,8 @@ linker resolves.  __APPLE__ is not defined on top: against glibc's headers that 
 world does (thread_name.hpp's Apple branch calls the pthread_setname_np Apple's libSystem declares).  Three
 verdicts are this box's limit, named and skipped, never hidden - the qfn-metal CI job compiles them with the real
 ggml and SDK: a source that includes ggml.h with no checkout; one that includes a header only another system
-provides; one that does not compile here but does as it lands (a platform header, kernels/cpu/pool_affinity_
+provides (a header the tree HAS is a FAIL, not a skip - the check's own include list lacks the path that
+resolves it, PLAN-old-compiler-gate item 5); one that does not compile here but does as it lands (a platform header, kernels/cpu/pool_affinity_
 linux.hpp, declares nothing for it in a world that is neither __linux__ nor __APPLE__).  One that fails in both
 is a FAIL (the Mac build would break at the compile); with no compiler on the box the Metal side SKIPs, named,
 and the other side still runs.  The Metal side's definitions are a textual parse (the Mac's toolchain is not here
@@ -240,13 +241,49 @@ def host_includes(path: Path, base: dict, ggml: Path | None) -> list:
     #  the shared sources read - mem_route.hpp -> saguaro/mem; saguaro_qfn/kernels/sampler.hpp aliases saguaro/sample,
     #  and the Mac sampling's host_sampler.hpp reads its rng; MU-5: runtime/mem itself, as engines/qfn/cmake/backend_metal.cmake
     #  puts it PUBLIC, for the shared sources' platform/mac/mac_memory.hpp)
+    # (old-compiler-gate 5: the repo root's src/ - generate.cpp reaches the tree's JSON reader through it
+    #  ("strata_fmt/sf_json.h" = src/strata_fmt/sf_json.h), the way the qfn build's own strata target puts it
+    #  (engines/qfn/CMakeLists.txt's target_include_directories(strata PRIVATE .../../../src)); without it the
+    #  include resolved nowhere and generate.cpp was skipped for a header the tree has.  And the runtime's
+    #  include directories generate.cpp's own target carries - platform/include's saguaro/platform/lock.hpp
+    #  (p3-memory-modes) and conv/include's saguaro/conv/claims.hpp (p3-grow-path), the qfn build's
+    #  include_directories / target_include_directories(strata PRIVATE ...) paths this list did not have)
     inc = [f"-I{d}" for d in (base["stubs"], qfn / "metal/include", qfn / "include",
                               qfn / "src", qfn / "src" / "core", qfn / "third_party/ggml",
-                              repo / "include", repo / "runtime" / "mem" / "include",
-                              repo / "runtime" / "mem", repo / "runtime" / "sample" / "include")]
+                              repo / "include", repo / "src",
+                              repo / "runtime" / "mem" / "include",
+                              repo / "runtime" / "mem", repo / "runtime" / "sample" / "include",
+                              repo / "runtime" / "platform" / "include",
+                              repo / "runtime" / "conv" / "include")]
     if ggml is not None:
         inc += [f"-I{ggml / 'ggml/include'}", f"-I{ggml / 'ggml/src'}", f"-I{ggml / 'ggml/src/ggml-cpu'}"]
     return inc
+
+
+MISSING_HEADER_RE = re.compile(r"fatal error:\s*'?([^'\n:]+?)'?:\s*No such file or directory")
+
+
+def header_in_tree(repo: Path, name: str) -> Path | None:
+    """The tree's file an unresolved #include names - the name as the include wrote it, matched as a path suffix
+    under the repo's source roots ("strata_fmt/sf_json.h" is src/strata_fmt/sf_json.h) - or None.  A missing
+    header that is in the tree is the check's own include list's gap, not a header only another system provides:
+    it is a FAIL, never a skip (PLAN-old-compiler-gate item 5)."""
+    name = name.strip().strip("'\"")
+    if not name or name.startswith(("/", "<")) or "\\" in name:
+        return None
+    tail = Path(name)
+    for root in (repo / "src", repo / "include", repo / "engines", repo / "runtime"):
+        if not root.is_dir():
+            continue
+        try:
+            for p in root.rglob(tail.name):
+                parts = p.parts
+                if p.is_file() and len(parts) >= len(tail.parts) \
+                        and parts[-len(tail.parts):] == tuple(tail.parts):
+                    return p
+        except OSError:
+            continue
+    return None
 
 
 def check_one(args) -> tuple:
@@ -550,7 +587,16 @@ def _compile_metal_one(args) -> tuple:
     first = "\n  ".join([ln for ln in (p.stdout + p.stderr).splitlines() if ln.strip()][:6])
     if re.search(r"fatal error:.*No such file or directory", p.stdout + p.stderr):
         # a header only another system provides (<mach/mach.h> on a Mac): this box's limit, named as the
-        # ggml ones are, not a break of the tree - the qfn-metal CI job compiles it with the real SDK
+        # ggml ones are, not a break of the tree - the qfn-metal CI job compiles it with the real SDK.  A
+        # header the tree HAS is no such limit: the check's own include list lacks the path that resolves
+        # it, and a skip there would hide a real gap (PLAN-old-compiler-gate item 5 - generate.cpp was
+        # skipped for src/strata_fmt/sf_json.h, which is in the tree), so it is a FAIL naming the file.
+        m = MISSING_HEADER_RE.search(p.stdout + p.stderr)
+        in_tree = header_in_tree(base["repo"], m.group(1)) if m else None
+        if in_tree is not None:
+            return path, "fail", (f"includes {m.group(1).strip()}, which is in the tree "
+                                  f"({in_tree.relative_to(base['repo'])}): the check's include list lacks the "
+                                  f"path that resolves it - a skip would hide it:\n  " + first)
         return path, "skip", ("includes a header this box does not have (the Mac's SDK provides it; the "
                               "qfn-metal CI job compiles it with the real SDK):\n  " + first)
     # a name or a type this box's world cannot place: retry as it lands - the same flags with __linux__ in.

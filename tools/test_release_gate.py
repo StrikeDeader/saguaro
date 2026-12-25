@@ -2395,5 +2395,44 @@ class RunAs(unittest.TestCase):
         self.assertEqual(RG.remote_shell("win"),
                          ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "-"])
 
+class OldCompilerPrecheck(unittest.TestCase):
+    """PLAN-old-compiler-gate item 2: the gate's old-compiler step - tools/old_compiler_check.py on this
+    checkout, run before any host - and so before any card step - is touched.  The check's own verdict is the
+    step's (a failed target refuses the deployment), and no docker - its exit 3 - is NOT-RUN, never a refusal."""
+
+    def _run(self, rc):
+        calls = []
+
+        def fake(cmd):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, rc)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            verdict = RG.old_compiler_precheck(run=fake)
+        return verdict, out.getvalue(), calls
+
+    def test_the_command_is_the_tool_with_this_python(self):
+        _, _, calls = self._run(0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1:], [str(RG.ROOT / "tools" / "old_compiler_check.py")])
+        self.assertEqual(calls[0][0], sys.executable)
+
+    def test_pass(self):
+        verdict, out, _ = self._run(0)
+        self.assertEqual(verdict, 0)
+        self.assertIn("old compiler", out)
+
+    def test_a_failed_target_refuses_the_deployment(self):
+        verdict, out, _ = self._run(1)
+        self.assertEqual(verdict, 2)
+        self.assertIn("refused", out)
+
+    def test_no_docker_is_not_run_not_a_refusal(self):
+        verdict, out, _ = self._run(3)
+        self.assertEqual(verdict, 0)
+        self.assertIn("NOT-RUN", out)
+
+
 if __name__ == "__main__":
     unittest.main()

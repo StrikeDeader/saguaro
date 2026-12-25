@@ -44,6 +44,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cmath>   // the body's gl_tanh (std::tanh in double, ::tanhf in float): the old-compiler gate
+                   // (tools/old_compiler_check.py) caught the body's std::tanhf - GCC 11's libstdc++ does not
+                   // declare it (GCC 12 added it) and nvcc 12.0's device pass does not either; ::tanhf is the
+                   // same libm function where std::tanhf exists, and the body takes it directly
 
 // The act_i8 helpers below are called from device code (glimmer_linear.cu's dot_act_i8 and quantise kernel),
 // so under nvcc / hipcc they are host + device.  __host__ / __device__ are nvcc's own language extensions

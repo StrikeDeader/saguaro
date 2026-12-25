@@ -184,6 +184,63 @@ class TuHashAndRecords(ScratchDir):
         # a compiler that will not preprocess: None - the source-alone fallback, the one verify takes too
         self.assertIsNone(ST.dep_closure("/nonexistent/cc", [], [str(src)], cwd=str(self.dir)))
 
+    @unittest.skipIf(os.name == "nt", "the fake nvcc is a shell script")
+    def test_dep_closure_retries_the_dep_options_through_the_host_driver(self):
+        # (PLAN-old-compiler-gate item 4: nvcc 12.0 refuses '-MD'/'-MMD' when '-E' is also specified - "nvcc
+        # fatal" - so every .cu TU's closure pass fell to the source-alone fallback ("would not preprocess it"
+        # in stamp_cc) and the included files, the included .cu BLD-5 exists for, stayed out of the hash.  The
+        # fake refuses exactly that and takes the -Xcompiler pass-through, writing the same dep file.)
+        src = self.dir / "k.cu"
+        inc = self.dir / "k_body.inc"
+        src.write_text('#include "k_body.inc"\n')
+        inc.write_text("int x;\n")
+        calls = self.dir / "calls"
+        fake = self.dir / "fake-nvcc"
+        fake.write_text(f"""#!/bin/bash
+echo "call: $*" >> "{calls}"
+all="$*"
+case "$all" in
+  *-Xcompiler=-MMD*) mode=pass ;;
+  *) mode=direct ;;
+esac
+if [ "$mode" = direct ]; then
+  case "$all" in
+    *-MMD*) echo "nvcc fatal   : '-MD'/'-MMD' is not supported when '-E' is also specified" >&2
+            exit 1 ;;
+  esac
+fi
+out=
+if [ "$mode" = pass ]; then
+  for a in "$@"; do case "$a" in -Xcompiler=-MF,*) out="${{a#-Xcompiler=-MF,}}";; esac; done
+else
+  prev=
+  for a in "$@"; do [ "$prev" = "-MF" ] && out="$a"; prev="$a"; done
+fi
+src=
+for a in "$@"; do case "$a" in *.cu) src="$a";; esac; done
+printf 'obj: %s {inc}\\n' "$src" > "$out"
+""".replace("{inc}", str(inc)), encoding="utf-8")
+        fake.chmod(fake.stat().st_mode | 0o111)
+        closure = ST.dep_closure(str(fake), ["-x", "cu"], [str(src)], cwd=str(self.dir))
+        self.assertIsNotNone(closure)
+        self.assertEqual([Path(p).name for p in closure], ["k.cu", "k_body.inc"])
+        # the direct pass went first and was refused; the pass-through ran second, with the dep options
+        logged = calls.read_text().splitlines()
+        self.assertEqual(len(logged), 2)
+        self.assertIn("-MMD", logged[0])
+        self.assertNotIn("-Xcompiler", logged[0])
+        self.assertIn("-Xcompiler=-MMD", logged[1])
+        self.assertIn("-Xcompiler=-MF,", logged[1])
+
+    @unittest.skipIf(os.name == "nt", "the fake nvcc is a shell script")
+    def test_dep_closure_fails_open_when_both_passes_refuse(self):
+        src = self.dir / "k.cu"
+        src.write_text("int x;\n")
+        fake = self.dir / "fake-nvcc"
+        fake.write_text("#!/bin/bash\necho 'nvcc fatal: no' >&2\nexit 1\n", encoding="utf-8")
+        fake.chmod(fake.stat().st_mode | 0o111)
+        self.assertIsNone(ST.dep_closure(str(fake), [], [str(src)], cwd=str(self.dir)))
+
 
 # ---------------------------------------------------------------- verify's verdicts
 # (synthetic manifests: the entries name a compiler that cannot run, so verify and the record both take the

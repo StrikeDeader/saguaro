@@ -167,13 +167,20 @@ textual backend-definitions phase still runs and can refuse the checkout (exit 1
 check-non-linux-links: the old help said the whole check SKIPs); --dry-run prints and runs nothing, so it
 never reaches the pre-check.
 
+Then, before any host - and so before any card step - is touched, the gate runs tools/old_compiler_check.py on
+the same checkout (PLAN-old-compiler-gate item 2): the tree built with the old PC's own toolchain - Ubuntu
+22.04's GCC 11, CUDA 12.0, sm_61 - in a docker container (1.4.0-rc1 did not compile there, and nothing noticed
+before the install on a PC with GCC 13).  A failed target refuses the deployment here; where docker does not
+exist the step is NOT-RUN (a plain line, the gate proceeds - the check needs a box with docker).  --dry-run
+never reaches it either.
+
 The beta install is set up once with the stock commands (its model, its own port, beside production); the gate
 updates its code and runs the checks.  The served-smoke and restart-saves steps run the install's own run config
 (--config, or its most recently used saguaro-*.json) on the gate's own port.
 
 Exit code: 0 a PASS or a recorded AWAY, 1 a FAIL, 2 nothing ran (unknown host, the production
-install as --beta, an unreachable host, a step's own AWAY - its exit 254 - the non-Linux stubs pre-check refusing
-the checkout, or --release refused).
+install as --beta, an unreachable host, a step's own AWAY - its exit 254 - the non-Linux stubs pre-check or the
+old-compiler pre-check refusing the checkout, or --release refused).
 The pure parts (the steps' command generation, the table, the release plan) need no ssh and no GPU:
 tools/test_release_gate.py.
 """
@@ -2941,7 +2948,33 @@ def main(argv=None) -> int:
               f"non-Linux stubs drifted from the Linux definitions (12-05, numa_bind); fix it before the gate "
               f"deploys {a.ref}")
         return 2
+    # the old-compiler pre-check (PLAN-old-compiler-gate item 2, the module docstring): the same box, before any
+    # host - and so before any card step - is touched.  (NOT-RUN, exit 0 - where docker does not exist.)
+    if old_compiler_precheck() != 0:
+        return 2
     return run_host(a.host, a.ref, a, path)
+
+
+def old_compiler_precheck(run=None) -> int:
+    """The old-compiler step (PLAN-old-compiler-gate item 2): tools/old_compiler_check.py on this checkout,
+    before any host - and so before any card step - is touched.  A tree that does not build on an old PC's own
+    toolchain (Ubuntu 22.04's GCC 11, CUDA 12.0, sm_61 - the box 1.4.0-rc1's install broke on, with nothing
+    noticing before the install) is not deployed to find that out on the host.  The check's own verdict is the
+    step's: 0 pass, 1 a target failed (the gate refuses - 2), 3 no docker (NOT-RUN: a plain line, the gate
+    proceeds - the check needs a box with docker).  `run` is the command runner (tools/test_release_gate.py
+    fakes it); the check's own output streams to the gate's."""
+    run = run or subprocess.run
+    print("--- old compiler (local: tools/old_compiler_check.py on this checkout) ---", flush=True)
+    rc = run([sys.executable, str(ROOT / "tools" / "old_compiler_check.py")]).returncode
+    if rc == 3:
+        print("NOT-RUN: no docker on this box - the old-compiler check could not run; the gate proceeds")
+        return 0
+    if rc != 0:
+        print(f"refused: the old-compiler check failed on this checkout - the tree does not build on an old "
+              f"PC's toolchain (Ubuntu 22.04's GCC 11 / CUDA 12.0 / sm_61; 1.4.0-rc1 did not compile there and "
+              f"nothing noticed before the install on a PC with GCC 13); fix it before the gate deploys")
+        return 2
+    return 0
 
 
 def _mask_key(script: str, a) -> str:

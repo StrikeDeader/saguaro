@@ -158,12 +158,28 @@ def parse_dep_file(text: str, cwd: Path) -> list:
     return deps
 
 
+def _dep_pass(compiler: str, flags, s, tmp, cwd, passthrough: bool):
+    """One closure pass: the compiler preprocessing the source with its own depfile mechanism.  Direct:
+    `-E -MMD -MF <tmp>`.  `passthrough`: the dep options go through the compiler's host-driver pass-through
+    (`-Xcompiler=-MMD -Xcompiler=-MF,<tmp>` - nvcc, hipcc, clang), for the compilers that refuse -MMD under -E
+    (nvcc 12.0: "'-MD'/'-MMD' is not supported when '-E' is also specified")."""
+    if passthrough:
+        cmd = [compiler, "-E", *flags, "-Xcompiler=-MMD", f"-Xcompiler=-MF,{tmp}", str(s)]
+    else:
+        cmd = [compiler, "-E", "-MMD", "-MF", tmp, *flags, str(s)]
+    return subprocess.run(cmd, cwd=str(cwd), stdout=subprocess.DEVNULL,
+                          stderr=subprocess.PIPE, timeout=900)
+
+
 def dep_closure(compiler: str, flags, sources, cwd=".") -> list | None:
     """The include closure of a translation unit, computed by the COMPILER itself (`-E -MMD -MF <tmp>` per
     source, the entries unioned, sorted): the build system's depfile is what BLD-5 exists to distrust (12-15: it
     missed an included .cu), so the record's closure comes from the compiler's own preprocessor.  System headers
-    are out (-MMD, not -MD).  None when the pass cannot run or a source will not preprocess - the record then
-    covers the source alone, the fallback verify takes too, so the two agree."""
+    are out (-MMD, not -MD).  A compiler that refuses -MMD under -E (nvcc 12.0 does - the closure pass of every
+    .cu TU then fell to the source-alone fallback, "would not preprocess it" in stamp_cc, and the included files
+    stayed out of the hash) gets the pass once more with the dep options through its host-driver pass-through
+    (-Xcompiler), the same mechanism.  None when both passes fail or a source will not preprocess - the record
+    then covers the source alone, the fallback verify takes too, so the two agree."""
     closure = []
     for s in sources:
         try:
@@ -172,9 +188,9 @@ def dep_closure(compiler: str, flags, sources, cwd=".") -> list | None:
         except OSError:
             return None
         try:
-            p = subprocess.run([compiler, "-E", "-MMD", "-MF", tmp, *flags, str(s)],
-                               cwd=str(cwd), stdout=subprocess.DEVNULL,
-                               stderr=subprocess.PIPE, timeout=900)
+            p = _dep_pass(compiler, flags, s, tmp, cwd, False)
+            if p.returncode != 0:
+                p = _dep_pass(compiler, flags, s, tmp, cwd, True)
             if p.returncode != 0:
                 return None
             try:

@@ -224,6 +224,9 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
   take: an arena move during it re-takes the report (at most 3 takes), and an arena that never stands still keeps
   the last good report and says so (`mem.report_skipped`). No lock is held over the walk - an answer never waits
   for a report.
+- **The release check builds on an older system first.** Before a release reaches any PC, every engine and the CPU
+  tests are compiled in an Ubuntu 22.04 / GCC 11 / CUDA 12.0 container (`tools/old_compiler_check.py`; skipped, and
+  said so, where docker is missing). 1.4.0-rc1 did not compile there and nothing noticed.
 
 ### Saguaro 1.4.0-beta (prerelease)
 

@@ -576,8 +576,11 @@ GLM_LINEAR_DEVICE float rms_scale(float mean, float eps) { return 1.0f / sqrtf(m
 GLM_LINEAR_DEVICE float rms_elem(float x, float scale, float w) { return (x * scale) * w; }
 
 // The epilogue's accumulator hooks: the tanh at the accumulator's precision.  double takes
-// std::tanh in double - today's arithmetic, bit for bit; float takes std::tanhf, the MSL-shaped
-// path a Metal build runs.  A Kahan build replaces the pair with its own compensation.
+// std::tanh in double - today's arithmetic, bit for bit; float takes the global ::tanhf - the
+// MSL-shaped path a Metal build runs, and the one name every compiler here has: std::tanhf is
+// GCC 12+'s libstdc++ (Ubuntu 22.04's GCC 11 does not know it, the old-compiler gate's catch) and
+// nvcc 12.0's device pass does not know it either, while ::tanhf is the same libm function
+// std::tanhf wraps where it exists.  A Kahan build replaces the pair with its own compensation.
 GLM_LINEAR_DEVICE double gl_tanh(double v) { return std::tanh(v); }
 GLM_LINEAR_DEVICE float gl_tanh(float v) { return ::tanhf(v); }
 
