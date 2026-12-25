@@ -241,6 +241,28 @@ class Preview:
         def save_settings(s):
             self.would("write", f"{S.settings_path()}")
 
+        # the state folders and small files the config writers make in the install: named, not made
+        mkdir, write_bytes = Path.mkdir, Path.write_bytes
+
+        def ours(p) -> bool:
+            p = Path(os.path.abspath(p))
+            return p.is_relative_to(maya.ROOT) and not p.is_relative_to(self.root) and not p.exists()
+
+        def make_dir(path, *args, **kw):
+            if not ours(path):
+                return mkdir(path, *args, **kw)
+            if ("create", str(path)) not in self.actions:
+                self.would("create", str(path))
+
+        def write_file(path, data):
+            if not ours(path):
+                return write_bytes(path, data)
+            self.would("write", str(path))
+            return len(data)
+
+        self._p(Path, "mkdir", make_dir)
+        self._p(Path, "write_bytes", write_file)
+
         self._p(S, "pip_install", pip_install)
         self._p(S, "get_llama_cpp", get_llama_cpp)
         self._p(S, "download", download)
