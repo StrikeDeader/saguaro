@@ -488,9 +488,9 @@ inline GlmDeviceNeed device_need(const GlmPlacement& p, int mi, const gl::Geomet
 // bound by the cards' memory speed: a card's time a step goes with the weight bytes it reads - its layers, its head rows
 // and, when writing, the drafter.  A read uses the layers alone.
 
-// How much of the pace is writing's; the rest is reading's.  Measured on 2 + 2 T4s, 26 -> 35 of 52 layers first: writing
-// +5 % (4 chats) and +13 % (8), an 8.6K read -3 %.  A read the layers' time really bounds would lose more: weigh it anew.
-constexpr double kWriteShare = 0.75;
+// How much of the pace is writing's; the rest is reading's.  Measured on 2 + 2 T4s, 26 -> 35 of 52 layers first: long
+// reads 21 % slower (both pairs work at once: the fuller one sets the pace), 4 chats writing +2 %, 8 chats ~ +12 %.
+constexpr double kWriteShare = 0.25;
 
 struct SplitScore {
     double pace = 0;    // the slowest stage's bytes, reading and writing weighed (less is faster)
