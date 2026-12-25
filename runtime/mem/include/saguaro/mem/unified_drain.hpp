@@ -152,6 +152,9 @@ inline constexpr double kUnifiedKvIdleS = 30.0;
 //   the warn's share  no step that would take the share within kUnifiedWarnMarginPct of where macOS last asked during an
 //                   answer (forgotten after kUnifiedWarnForgetMs);
 //   our own warn    macOS asks within kUnifiedOwnWarnMs of a step: the next step waits, twice as long each time.
+//   our warn's size  the arena stays one step below the size at which a step of its own brought the warn, until the share
+//                   at that size would be kUnifiedSizeFreePct better than then (a K/V shrank, a program closed), or for
+//                   kUnifiedSizeForgetMs (M2 Max 32 GB, 12-24: 47 of 113 warns came within 10 s of a step, at the same sizes again).
 // The waits end: with answers running, an arena short of its size is always tried again.
 inline constexpr uint64_t kUnifiedRegrowStepBytes = 500000000ull;
 inline constexpr double kUnifiedRegrowSignPct = 8.0;
@@ -160,6 +163,8 @@ inline constexpr uint64_t kUnifiedLapseMs = 2000;   // a pause this long between
 inline constexpr double kUnifiedWarnMarginPct = 2.0;
 inline constexpr uint64_t kUnifiedWarnForgetMs = 300000;
 inline constexpr uint64_t kUnifiedOwnWarnMs = 10000;
+inline constexpr double kUnifiedSizeFreePct = 8.0;
+inline constexpr uint64_t kUnifiedSizeForgetMs = 1800000;
 inline constexpr uint64_t kUnifiedRegrowWaitMs = 20000;
 inline constexpr uint64_t kUnifiedRegrowWaitMaxMs = 160000;
 
@@ -206,6 +211,8 @@ public:
         double warn_margin_pct = kUnifiedWarnMarginPct;  // how far above the last warn's share a step must stay
         uint64_t warn_forget_ms = kUnifiedWarnForgetMs;  // how long that share is remembered
         uint64_t own_warn_ms = kUnifiedOwnWarnMs;        // a give asked this soon after a step answers the step
+        double size_free_pct = kUnifiedSizeFreePct;      // this much more share frees the size our own warn set
+        uint64_t size_forget_ms = kUnifiedSizeForgetMs;  // how long that size is remembered
         uint64_t wait_ms = kUnifiedRegrowWaitMs;         // the wait after a sign or the first warn of our own
         uint64_t wait_max_ms = kUnifiedRegrowWaitMaxMs;  // the longest wait (doubled per warn up to it)
     };
@@ -409,6 +416,13 @@ private:
             wait_ms_ = 0.0;
         } else {
             ++own_warns_;
+            if (grew_share_ >= 0.0) {
+                size_set_ = true;
+                size_given_ = grew_given_;
+                size_share_ = grew_share_;
+                size_at_ms_ = now();
+                size_said_ = false;
+            }
             wait_ms_ = wait_ms_ <= 0.0 ? static_cast<double>(cfg_.wait_ms) : wait_ms_ * 2.0;
             if (wait_ms_ > static_cast<double>(cfg_.wait_max_ms)) wait_ms_ = static_cast<double>(cfg_.wait_max_ms);
             hold_until_ms_ = now() + wait_ms_;
@@ -416,6 +430,30 @@ private:
                 ",note=macOS asked right after the arena's own regrow step; the next step waits}");
         }
         grew_at_ms_ = -1.0;
+    }
+
+    double share_of(uint64_t bytes) const { return 100.0 * static_cast<double>(bytes) / static_cast<double>(ops_.phys); }
+
+    // Would the next step bring the arena back to the size at which its own step made macOS warn, with no more room than then?
+    bool at_warn_size(uint64_t given0, double pct, double now_ms) {
+        if (now_ms - size_at_ms_ > static_cast<double>(cfg_.size_forget_ms)) {
+            size_set_ = false;
+            return false;
+        }
+        const uint64_t next = given0 < cfg_.step_bytes ? given0 : cfg_.step_bytes;
+        if (pct < 0.0 || given0 - next >= size_given_ + cfg_.step_bytes / 2) return false;   // still a step below it
+        const double there = given0 > size_given_ ? pct - share_of(given0 - size_given_) : pct + share_of(size_given_ - given0);
+        if (there >= size_share_ + cfg_.size_free_pct) {
+            size_set_ = false;
+            log("mem.unified_regrow_size_free{available_pct=" + fmt(pct) + ",then_pct=" + fmt(size_share_) +
+                ",note=more memory is free than when macOS warned at this size; the arena grows on}");
+            return false;
+        }
+        if (!size_said_)
+            log("mem.unified_regrow_size{available_pct=" + fmt(pct) + ",then_pct=" + fmt(size_share_) + ",given_left=" +
+                std::to_string(given0) + ",note=one more step is the size at which macOS warned; the arena stays below it}");
+        size_said_ = true;
+        return true;
     }
 
     // One regrow look: the idle K/V first when the cap leaves the arena too little, then the arena's offer.
@@ -470,6 +508,7 @@ private:
             }
         }
         short_said_ = false;
+        if (stepped && size_set_ && at_warn_size(given0, pct, now_ms)) return 0;
         if (st.kv_yield && ops_.kv_yield) {
             const uint64_t freed = ops_.kv_yield();
             ++kv_yields_;
@@ -488,6 +527,8 @@ private:
             grew_at_ms_ = now_ms;
             step_pct_ = pct;
             step_grew_ = grew;
+            grew_given_ = given1;
+            grew_share_ = pct >= 0.0 && ops_.phys > 0 ? pct - share_of(grew) : -1.0;
         }
         allow_ = allow_ == UINT64_MAX ? allow_ : (allow_ > grew ? allow_ - grew : 0);
         if (grew > 0)
@@ -537,6 +578,13 @@ private:
     double step_pct_ = -1.0;       // the available share just before the last step
     uint64_t step_grew_ = 0;       // that step's bytes
     uint64_t own_warns_ = 0;
+    uint64_t grew_given_ = 0;      // the arena's bytes still given after the last step
+    double grew_share_ = -1.0;     // the share that step should have left
+    bool size_set_ = false;        // a step of our own brought a warn: its size (as bytes given), share and time
+    uint64_t size_given_ = 0;
+    double size_share_ = -1.0;
+    double size_at_ms_ = 0.0;
+    bool size_said_ = false;       // the size line said once per warn
     double warn_pct_ = -1.0;       // the share when macOS last asked while an answer ran (< 0: none remembered)
     double warn_at_ms_ = 0.0;
     double run_since_ms_ = -1.0;   // since when answers run without a pause of lapse_ms (< 0: none runs)

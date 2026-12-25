@@ -898,6 +898,47 @@ int main() {
         seat.idle_kv.clear();
     }
 
+    // ---- the size at which a step of our own made macOS warn is remembered -----------------------------------------
+    for (const bool freed : {false, true}) {
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        UnifiedGiveDrain::Config c;
+        c.step_bytes = 1 * M;
+        seat.arm_ops(c, 64 * M, true);
+        seat.arena.fill(12);
+        const PressureRequest clear{Where::unified, 0, 0, false, HostCause::none, 40 * M};
+        seat.running_now = true;
+        seat.pct_now = 15;
+        (void) seat.drain->run(PressureRequest{Where::unified, 0, 6 * M, false});   // (not settled: no share remembered)
+        seat.pct_now = 25;
+        seat.tick(100000);
+        seat.drain->run(clear);
+        seat.tick(106000);
+        seat.tick(111100);
+        check(seat.arena.retired() == 4, "two steps while an answer runs");
+        seat.tick(113000);
+        seat.pct_now = 15;
+        (void) seat.drain->run(PressureRequest{Where::unified, 0, 2 * M, false});
+        check(seat.drain->own_warns() == 1 && seat.arena.retired() == 6, "macOS warns 2 s after the second: it gives two slots");
+        seat.pct_now = 26;
+        seat.drain->run(clear);
+        double t = 113000;
+        for (int i = 0; i < 40; ++i) seat.tick(t += 5100);
+        check(seat.arena.retired() == 5 && seat.drain->armed(), "one step back, then it stays a step below that size");
+        t = 113000 + 400000;   // the warn's share (5 minutes) is forgotten, the size is not
+        for (int i = 0; i < 10; ++i) seat.tick(t += 5100);
+        check(seat.arena.retired() == 5, "also when the warn's share is forgotten");
+        if (freed) {
+            seat.pct_now = 45;
+            for (int i = 0; i < 10; ++i) seat.tick(t += 5100);
+            check(seat.arena.retired() == 0 && !seat.drain->armed(), "much more memory free: back to its full size");
+        } else {
+            t = 113000 + 1801000;
+            for (int i = 0; i < 10; ++i) seat.tick(t += 5100);
+            check(seat.arena.retired() == 0 && !seat.drain->armed(), "half an hour later it is tried again: full size");
+        }
+    }
+
     // ---- the monitor's CLEAR carries the hysteresis room (PressureRequest::room) ---------------------------
     {
         gf::configure(mac_shape());
