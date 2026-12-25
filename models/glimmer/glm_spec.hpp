@@ -463,7 +463,7 @@ struct GlmMemberBytes {
     uint64_t host = 0;
 };
 // Per member, from the sizes bind() allocates by (glm_model.cpp).
-std::vector<GlmMemberBytes> bind_bytes(const ModelConfig& cfg, gl::Pack pack, const GlmPlacement& pl);
+std::vector<GlmMemberBytes> bind_bytes(const ModelConfig& cfg, gl::Pack pack, const GlmPlacement& pl, int* window_rows = nullptr);
 
 // An FFN matrix's bytes where a placement can keep some in host memory (one card, no CPU slice), else 0.
 inline uint64_t host_unit(const gl::Pack& p, GlmPlacement pl) {
@@ -473,7 +473,7 @@ inline uint64_t host_unit(const gl::Pack& p, GlmPlacement pl) {
 }
 
 // The placement as the runtime's report (model.hpp's Placement).
-inline Placement placement_report(const GlmPlacement& pl, const std::vector<GlmMemberBytes>& bytes, uint64_t unit) {
+inline Placement placement_report(const GlmPlacement& pl, const std::vector<GlmMemberBytes>& bytes, uint64_t unit, int window_rows = 0) {
     Placement r;
     r.layout = std::string(layout_name(pl.layout)) + " (" + pl.row + ")";
     for (int mi = 0; mi < pl.n(); ++mi) {
@@ -493,6 +493,7 @@ inline Placement placement_report(const GlmPlacement& pl, const std::vector<GlmM
         dp.host_bytes = b.host;
         r.devices.push_back(dp);
     }
+    r.window_rows = window_rows;
     r.logits_dev = pl.members[(size_t) pl.stages.back().members.front()].dev;
     r.notes.push_back(layout_line(pl));
     if (unit > 0) {

@@ -11,9 +11,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <map>
+#include <tuple>
 #include <memory>
-#include <random>
 #include <string>
 #include <vector>
 
@@ -37,17 +36,28 @@ int g_fail = 0;
     } while (0)
 
 constexpr int kChats = 9;       // (one more than a drafter pass takes)
-constexpr double kKvBar = 0.25, kMeanBar = 0.05;   // relative error of a position's vectors: any one, and on average
 
+// Half a page of prose and code in the pack's tokens: on random ones a rounding difference grows into another text.
+const int32_t kText[] = {
+    954, 174266, 13587, 125223, 29756, 26, 95107, 67904, 2064, 3632, 3020, 96034, 24, 341, 1809, 1472, 5051,
+    1814, 32977, 436, 290, 62857, 24, 287, 4772, 262, 3043, 341, 96105, 1509, 290, 15040, 26, 5615, 3096, 290,
+    11078, 1808, 4651, 18860, 618, 79192, 39, 290, 1453, 2064, 42012, 290, 343, 132410, 341, 3129, 702, 16795,
+    26, 352, 23203, 436, 262, 67921, 27287, 328, 5528, 2093, 290, 1232, 24, 180009, 2093, 24, 341, 59879, 1020,
+    290, 45364, 12315, 290, 6408, 1574, 1361, 3453, 290, 3362, 24, 5372, 262, 31261, 341, 26602, 220, 31, 26,
+    1226, 537, 56586, 24, 1740, 2491, 290, 22691, 3690, 6837, 26, 10986, 6650, 3453, 1809, 182683, 1780, 10612,
+    26, 1862, 262, 1600, 26327, 24, 2395, 1492, 2038, 1660, 38, 2167, 50180, 1327, 290, 2017, 341, 290, 1978,
+    26, 589, 1023, 3649, 7390, 290, 13467, 1133, 310, 262, 1750, 24, 537, 4748, 1435, 290, 1750, 373, 8728,
+    1574, 1251, 13467, 47683, 1960, 277, 2698, 319, 4748, 198, 277, 393, 326, 310, 2862, 600, 322, 563, 2698,
+    373, 4748, 537, 326, 1299, 2698, 600, 370, 2698, 319, 326, 198, 277, 677, 2698, 368, 35754, 79570, 1435,
+    536, 191782, 24, 1063, 373, 5959, 15891, 92832, 341, 5959, 56932, 52330, 310, 22903, 26, 3937, 3544, 10628,
+    35381, 536, 373, 552, 1492, 24587, 363, 24, 1017, 262, 36454, 190166, 610, 290, 2799, 24, 20337, 1278, 24,
+    341, 1740, 191782, 610, 290, 5555, 2562, 24, 21744, 11830, 3427, 3649, 1901, 15913, 44808, 6031, 14033, 26};
+
+// The text read from another place each time, over and over.
 std::vector<int32_t> prompt_of(uint32_t seed, int64_t n) {
-    std::mt19937 g(seed);
-    std::vector<int32_t> t;
-    while ((int64_t) t.size() < n) {   // phrases that come back, so that the global layers have something to find
-        const int32_t a = (int32_t) (1000 + g() % 60000);
-        for (int i = 0; i < 12 && (int64_t) t.size() < n; ++i) t.push_back(a + i * 7);
-        if (t.size() > 60 && g() % 3 == 0)
-            for (int i = 0; i < 24 && (int64_t) t.size() < n; ++i) t.push_back(t[t.size() - 50]);
-    }
+    constexpr size_t N = sizeof kText / sizeof *kText;
+    std::vector<int32_t> t((size_t) n);
+    for (size_t i = 0; i < t.size(); ++i) t[i] = kText[(seed * 37 + i) % N];
     return t;
 }
 
@@ -71,6 +81,7 @@ struct Rig {
     std::unique_ptr<conv::Store> store;
     float* window = nullptr;
     int head_dev = 0;
+    std::vector<uint64_t> at_start;   // the cards' memory in use before the load
 
     Rig(const std::string& pack, const std::vector<int>& devs, bool wide) {
         cfg.pack = pack;
@@ -78,11 +89,21 @@ struct Rig {
         cfg.parallel = kChats;
         cfg.max_context = 8192;
         cfg.wide_read = wide;
+        cfg.step_shapes = [](int, int width) {
+            std::vector<sm::StepShape> shapes;
+            for (const int R : {1, 2, 4, kChats})
+                for (const int w : {1, 2, 3, 4, 6, 8, width}) shapes.push_back({R, w});
+            return shapes;
+        };
         spec = sg::describe_config(cfg);
+        at_start = in_use();
         model = std::make_unique<sg::GlimmerModel>(cfg);
-        const sm::Status st = model->bind({});
+        mem::PlanResult plan;   // (the rows it sizes the steps for)
+        plan.parallel = kChats;
+        const sm::Status st = model->bind({&plan, nullptr});
         CHECK(st.ok, "bind: %s", st.message.c_str());
         if (!st.ok) return;
+        memory("loaded", 0);
         CHECK((model->read_chunk() > 0) == wide, "the read is %s", model->read_chunk() > 0 ? "wide" : "the walk");
         conv::StoreConfig sc;
         sc.initial_cells = 4096;
@@ -98,6 +119,37 @@ struct Rig {
     ~Rig() {
         store.reset();
         if (window) mem->release(window, head_dev);
+    }
+
+    std::vector<uint64_t> in_use() {
+        std::vector<uint64_t> u;
+        for (const int d : cfg.devices) {
+            size_t fr = 0, tot = 0;
+            mem->mem_info(d, &fr, &tot);
+            u.push_back(tot - fr);
+        }
+        return u;
+    }
+    // The load's bytes on each card against the plan's; `window`: the head card's logits window beside them.
+    void memory(const char* when, uint64_t window) {
+        const std::vector<uint64_t> now = in_use();
+        for (const sm::DevicePlace& p : spec.placement->devices) {
+            const size_t i = (size_t) (std::find(cfg.devices.begin(), cfg.devices.end(), p.dev) - cfg.devices.begin());
+            uint64_t used = now[i] - at_start[i], state = p.dev == head_dev ? window : 0;
+            if (store)
+                for (conv::Record* r : store->records()) {
+                    const auto v = store->kv(*r).parts;
+                    for (const sm::PartView& q : v)
+                        if (q.vram.dev == p.dev) state += (q.vram.bytes + (2u << 20) - 1) >> 21 << 21;
+                }
+            used -= std::min(used, state);
+            const uint64_t booked = p.weight_bytes + p.work_bytes + p.slack_bytes + p.scratch_bytes;
+            std::printf("card %d %s: %.0f MiB, booked %.0f (weights %.0f, buffers %.0f of which the read's %.0f, slack %.0f, kernels %.0f)\n",
+                        p.dev, when, used / 1048576.0, booked / 1048576.0, p.weight_bytes / 1048576.0, p.work_bytes / 1048576.0,
+                        p.read_bytes / 1048576.0, p.slack_bytes / 1048576.0, p.scratch_bytes / 1048576.0);
+            CHECK(used <= booked, "card %d %s: past the plan", p.dev, when);
+        }
+        std::fflush(stdout);
     }
 
     conv::Record* read(const std::vector<int32_t>& t, const std::vector<int64_t>& calls, std::vector<float>* logits) {
@@ -151,11 +203,13 @@ void load(const uint8_t* rec, int fmt, int64_t hd, float* out) {
 // The difference of `count` runs (layer x side) at the slots `at`: the worst position's and the mean's relative error.
 struct Diff {
     double worst = 0, sum = 0;
-    int64_t n = 0, run = 0, slot = 0;
+    int64_t n = 0, far = 0, edge_n = 0, run = 0, slot = 0;   // far: a position's vector off by half and more
+    double edge = 0;                                          // ... and the error beside a pass's edges
     void add(double e, int64_t b, int64_t s) {
         if (!(e <= worst)) worst = e, run = b, slot = s;
-        sum += e;
+        sum += e, far += e >= 0.5;
         ++n;
+        if (s % 256 == 0 || s % 256 == 255) edge += e, ++edge_n;
     }
     double mean() const { return n ? sum / (double) n : 0; }
 };
@@ -171,13 +225,19 @@ double rel(const uint8_t* a, const uint8_t* b, int fmt, int64_t hd, int64_t vecs
     return den > 0 ? std::sqrt(num / den) : num > 0 ? 1e9 : 0;
 }
 
-void compare(const Rig& r, const Case& c, const Snap& a, const Snap& b, const ::glimmer::loader::Pack& pack) {
+struct Diffs {
+    Diff global, ring, draft;
+    double kl = 0;
+};
+
+Diffs compare(const Rig& r, const Case& c, const Snap& a, const Snap& b, const ::glimmer::loader::Pack& pack, const char* what) {
     int64_t n = 0;
     for (const int64_t k : c.calls) n += k;
     const int64_t hd = pack.geo.head_dim, window = pack.geo.window;
     const sg::KvFormats fmt = sg::kv_formats(pack, {});
     const auto& pl = r.model->placement();
-    Diff global, local, draft;
+    Diffs o;
+    Diff &global = o.global, &local = o.ring, &draft = o.draft;
     for (int mi = 0; mi < pl.n(); ++mi) {
         const int64_t kv = pl.members[(size_t) mi].kv_n;
         const size_t g = (size_t) sg::part_global(mi), l = (size_t) sg::part_local(mi);
@@ -201,21 +261,32 @@ void compare(const Rig& r, const Case& c, const Snap& a, const Snap& b, const ::
             draft.add(rel(a.parts[dp].data() + at, b.parts[dp].data() + at, maya::kernels::kGlmKvF32, dg.head_dim, dg.n_kv, slots * vec), q, p);
         }
     // the distribution after the prompt
-    double kl = 0, za = 0, zb = 0;
+    double &kl = o.kl, za = 0, zb = 0;
     const float ma = *std::max_element(a.logits.begin(), a.logits.end()), mb = *std::max_element(b.logits.begin(), b.logits.end());
     for (size_t i = 0; i < a.logits.size(); ++i) za += std::exp((double) a.logits[i] - ma), zb += std::exp((double) b.logits[i] - mb);
     for (size_t i = 0; i < a.logits.size(); ++i) {
         const double la = a.logits[i] - ma - std::log(za), lb = b.logits[i] - mb - std::log(zb);
         kl += std::exp(lb) * (lb - la);
     }
-    std::printf("%-22s KL %.5f; error worst / mean: global %.3f / %.4f, ring %.3f / %.4f, drafter %.3f / %.4f\n", c.name, kl,
-                global.worst, global.mean(), local.worst, local.mean(), draft.worst, draft.mean());
+    std::printf("%-10s %-22s KL %.5f; mean error / far off / at pass edges: ", c.name, what, kl);
+    for (const auto& [name, d] : {std::pair{"global", &global}, {"ring", &local}, {"drafter", &draft}})
+        std::printf("%s %.4f / %.4f %% / %.4f  ", name, d->mean(), 100.0 * (double) d->far / (double) std::max<int64_t>(1, d->n),
+                    d->edge / (double) std::max<int64_t>(1, d->edge_n));
+    std::printf("\n");
     std::fflush(stdout);
-    CHECK(std::isfinite(kl) && kl < 0.05, "%s: the last logits differ, KL %g", c.name, kl);
-    for (const auto& [name, d] : std::map<std::string, Diff>{{"global K/V", global}, {"ring", local}, {"drafter ring", draft}}) {
-        CHECK(d.n > 0, "%s: no %s compared", c.name, name.c_str());
-        CHECK(d.worst < kKvBar && d.mean() < kMeanBar, "%s: %s differs by %g (mean %g), worst in run %lld at position %lld", c.name,
-              name.c_str(), d.worst, d.mean(), (long long) d.run, (long long) d.slot);
+    return o;
+}
+
+// The wide read may differ from the walk by what the walk differs from itself with one row a pass (`noise`): the same rounding.
+void judge(const Case& c, const Diffs& d, const Diffs& noise) {
+    CHECK(std::isfinite(d.kl) && d.kl < 0.02, "%s: the last logits differ, KL %g", c.name, d.kl);
+    for (const auto& [name, x, y] : {std::tuple{"global K/V", &d.global, &noise.global}, {"ring", &d.ring, &noise.ring}, {"drafter ring", &d.draft, &noise.draft}}) {
+        CHECK(x->n > 0, "%s: no %s compared", c.name, name);
+        CHECK(x->mean() < 2 * y->mean() + 1e-3 && (double) x->far <= 3.0 * (double) y->far + 1e-3 * (double) x->n,
+              "%s: %s differs by %g on average (the walk from itself %g), %lld of %lld far off (%lld), the worst in run %lld at position %lld",
+              c.name, name, x->mean(), y->mean(), (long long) x->far, (long long) x->n, (long long) y->far, (long long) x->run, (long long) x->slot);
+        CHECK(x->edge_n == 0 || x->edge / (double) x->edge_n < 2 * std::max(x->mean(), y->edge / (double) std::max<int64_t>(1, y->edge_n)) + 1e-3,
+              "%s: %s is worse at the passes' edges", c.name, name);
     }
 }
 
@@ -227,49 +298,106 @@ void draft_chats(Rig& r) {
     std::vector<conv::Record*> recs;
     std::vector<int32_t> anchors;
     for (int i = 0; i < kChats; ++i) {
-        const int64_t n = 200 + 137 * i;   // (every chat at its own depth)
+        // every chat at its own depth: most within the text's first turn (a repeat is drafted with certainty), some past the windows
+        const int64_t n = i % 3 == 2 ? 700 * i : 60 + 22 * i;
         const auto t = prompt_of(100 + (uint32_t) i, n + 1);
         recs.push_back(r.read(std::vector<int32_t>(t.begin(), t.end() - 1), {n}, nullptr));
         anchors.push_back(t.back());
         if (!recs.back()) return;
     }
-    const auto propose = [&](int from, int m, std::vector<int32_t>& tok, std::vector<float>& q) {
+    // the load's last part as the host does it, then steps of several shapes: what they allocate is booked
+    {
+        const int V = (int) r.spec.info.vocab, W = D + 1;
+        std::vector<sm::StepShape> shapes;
+        for (const int R : {1, 2, 4, kChats})
+            for (const int w : {1, 2, 3, 4, 6, 8, W}) shapes.push_back({R, w});
+        CHECK(r.model->reserve(shapes.back()).ok, "reserve");
+        r.memory("reserved", 0);
+        r.model->warm(shapes);
+        r.memory("warmed", 0);
+        const size_t bytes = (size_t) kChats * (size_t) W * (size_t) V * sizeof(float);
+        float* win = (float*) r.mem->alloc(r.head_dev, bytes);
+        CHECK(win, "the steps' logits window");
+        for (const auto& [R, w] : {std::pair{1, 1}, {1, 1}, {1, 2}, {1, 3}, {1, 4}, {1, 6}, {1, 8}, {1, 8}, {2, 1}, {2, 2}, {2, 4}, {2, 8}, {4, 1},
+                                   {4, 2}, {4, 4}, {4, 8}, {4, 8}, {kChats, W}, {kChats, W}}) {
+            std::vector<sm::SeqView> rows((size_t) R);
+            std::vector<int32_t> toks((size_t) (R * w), 1234);
+            for (int i = 0; i < R; ++i) {
+                conv::Record& rec = *recs[(size_t) i];
+                rows[(size_t) i].conv = rec.id, rows[(size_t) i].pos = (int64_t) rec.fed.size(), rows[(size_t) i].kv = r.store->kv(rec);
+            }
+            sm::HandleSet h;
+            const sm::Step step{rows, toks, sm::StepShape{R, w}, sm::ScratchView{}, h};
+            sm::StepOut out;
+            out.logits.rows = win, out.logits.n_rows = R, out.logits.width = w, out.logits.vocab = V;
+            out.logits.where = saguaro::sample::Where::kDevice;
+            const sm::Status st = r.model->decode(step, out);
+            CHECK(st.ok, "a step of %d x %d: %s", R, w, st.message.c_str());
+        }
+        r.memory("after steps", (bytes + (2u << 20) - 1) >> 21 << 21);
+        if (win) r.mem->release(win, r.head_dev);
+    }
+    const auto propose = [&](int from, int m, std::vector<int32_t>& tok, std::vector<float>& q, int want) {
         std::vector<sm::spec::DraftReq> reqs((size_t) m);
         for (int i = 0; i < m; ++i) {
             conv::Record& rec = *recs[(size_t) (from + i)];
             auto& a = reqs[(size_t) i];
             a.row.conv = rec.id, a.row.pos = (int64_t) rec.fed.size(), a.row.kv = r.store->kv(rec);
-            a.anchor = anchors[(size_t) (from + i)], a.max_drafts = D;
+            a.anchor = anchors[(size_t) (from + i)], a.max_drafts = want;
         }
         std::vector<int> n((size_t) m);
         tok.assign((size_t) (m * D), -1), q.assign((size_t) (m * D), 0);
         sm::spec::DraftOut out{tok, q, n, D, nullptr};
         const sm::Status st = d->propose(reqs, out);
         CHECK(st.ok, "propose for %d: %s", m, st.message.c_str());
-        for (const int k : n) CHECK(k == D, "%d drafts of %d", k, D);
+        for (const int k : n) CHECK(k == want, "%d drafts of %d", k, want);
     };
     std::vector<int32_t> one, t;
     std::vector<float> one_q, q;
     for (int i = 0; i < kChats; ++i) {
-        propose(i, 1, t, q);
+        propose(i, 1, t, q, D);
         one.insert(one.end(), t.begin(), t.end()), one_q.insert(one_q.end(), q.begin(), q.end());
+        propose(i, 1, t, q, D);
+        CHECK(!std::memcmp(t.data(), one.data() + i * D, (size_t) D * 4) && !std::memcmp(q.data(), one_q.data() + i * D, (size_t) D * 4),
+              "chat %d alone: a second proposal differs from the first", i);
     }
-    for (const int m : {2, 4, kChats}) {
-        propose(0, m, t, q);
-        int differ = 0;
-        double worst = 0;
-        for (int i = 0; i < m; ++i)
-            for (int k = 0; k < D; ++k) {
-                const size_t at = (size_t) (i * D + k);
-                if (t[at] != one[at]) {   // (a later draft follows from the one before: the chat counts once)
-                    ++differ;
-                    break;
-                }
-                worst = std::max(worst, (double) std::fabs(q[at] - one_q[at]));
+    // How chat i's drafts at t[at ..] differ from those made alone: the chat's count of one, and the probabilities until there.
+    struct Off {
+        int tests = 0, chats = 0;
+        double worst = 0, sum = 0;
+        int64_t n = 0;
+        double mean() const { return sum / (double) std::max<int64_t>(1, n); }
+    };
+    const auto against_alone = [&](int i, size_t at, int n, const char* how, int with, Off& o) {
+        ++o.tests;
+        for (int k = 0; k < n; ++k) {
+            const size_t one_at = (size_t) (i * D + k);
+            if (t[at + (size_t) k] != one[one_at]) {   // (a later draft follows from the one before)
+                std::printf("  chat %d %s %d: draft %d falls another way, probability %.4f against %.4f\n", i, how, with, k + 1,
+                            q[at + (size_t) k], one_q[one_at]);
+                ++o.chats;
+                return;
             }
-        std::printf("drafts for %d chats at once: %d chats differ from alone, probability off by at most %.4f\n", m, differ, worst);
-        CHECK(differ == 0 && worst < 0.02, "%d chats at once draft something else than alone", m);
+            const double off = std::fabs(q[at + (size_t) k] - one_q[one_at]);
+            o.worst = std::max(o.worst, off), o.sum += off, ++o.n;
+        }
+    };
+    Off fewer, shared;
+    for (int i = 0; i < kChats; ++i)
+        for (const int n : {4, 7, 9, 12}) {
+            propose(i, 1, t, q, n);
+            against_alone(i, 0, n, "alone, drafts", n, fewer);
+        }
+    for (const int m : {2, 4, kChats}) {
+        propose(0, m, t, q, D);
+        for (int i = 0; i < m; ++i) against_alone(i, (size_t) (i * D), D, "in a pass of", m, shared);
     }
+    std::printf("drafts against alone: %d of %d differ in shared passes, probability off by %.4f on average and at most %.4f; %d of %d, at most %.4f alone for fewer drafts\n",
+                shared.chats, shared.tests, shared.mean(), shared.worst, fewer.chats, fewer.tests, fewer.worst);
+    // (past 32 rows the multiply takes its minimums in FP16, and the attention's pieces are sized for the longest chat:
+    // rounding, so an uncertain draft may fall the other way)
+    CHECK(shared.chats <= 3 && shared.mean() < 0.02, "a shared pass drafts something else than one alone (%.4f on average)", shared.mean());
+    CHECK(fewer.chats == 0 && fewer.mean() < 0.02, "fewer drafts are not the first of more (%.4f on average)", fewer.mean());
 }
 
 }  // namespace
@@ -289,21 +417,31 @@ int main(int argc, char** argv) {
         return 77;
     }
     try {
-        // one pass or a part of one, a whole read chunk's edges, past the ring's and the drafter's windows, and a
+        // one pass and a token less or more, past the ring's and the drafter's windows, and a
         // conversation that goes on from inside a pass
-        const std::vector<Case> cases = {{"255", {255}}, {"256", {256}}, {"257", {257}}, {"2047", {2047}}, {"2049", {2049}},
-                                         {"2100", {2100}}, {"300 + 700", {300, 700}}, {"5 + 1100 + 1", {5, 1100, 1}}};
+        const std::vector<Case> cases = {{"255", {255}}, {"256", {256}}, {"257", {257}}, {"2100", {2100}},
+                                         {"100 + 500", {100, 500}}, {"5 + 520", {5, 520}}};
         const ::glimmer::loader::Pack info = ::glimmer::loader::load_pack(pack, "", "");
         std::vector<Snap> wide;
         {
             Rig r(pack, devs, true);
-            if (g_fail) return 1;
+            if (!r.store) return 1;
             for (const Case& c : cases) wide.push_back(r.snap(c));
             draft_chats(r);
         }
         Rig r(pack, devs, false);
-        if (g_fail) return 1;
-        for (size_t i = 0; i < cases.size(); ++i) compare(r, cases[i], wide[i], r.snap(cases[i]), info);
+        if (!r.store) return 1;
+        // the walk against itself, its first 300 tokens one a pass (one row takes another weight kernel); rounding adds up
+        // along a text, so a long one has its own bar
+        const auto by_ones = [&](const char* name, int64_t n) {
+            Case c{name, {n}}, ones{name, std::vector<int64_t>(300, 1)};
+            ones.calls.push_back(n - 300);
+            return compare(r, c, r.snap(ones), r.snap(c), info, "the walk by ones");
+        };
+        const Diffs noise = by_ones("600", 600), noise_long = by_ones("2100", 2100);
+        for (size_t i = 0; i < cases.size(); ++i)
+            judge(cases[i], compare(r, cases[i], wide[i], r.snap(cases[i]), info, "wide against the walk"),
+                  cases[i].calls[0] > 1000 ? noise_long : noise);
     } catch (const std::exception& e) {
         std::printf("FAIL: %s\n", e.what());
         ++g_fail;

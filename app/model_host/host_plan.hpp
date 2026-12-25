@@ -158,7 +158,8 @@ inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>
         const int i = index_of(devices, pl.logits_dev);
         if (i < 0)
             return "the logits window is placed on card " + std::to_string(pl.logits_dev) + ", not one of --devices";
-        d.device_must_bytes[(size_t) i] += (uint64_t) std::max(1, rows) * (uint64_t) std::max(1, width) *
+        // (and a prompt read's own cell)
+        d.device_must_bytes[(size_t) i] += ((uint64_t) std::max({1, rows, pl.window_rows}) * (uint64_t) std::max(1, width) + 1) *
                                            (uint64_t) std::max<int64_t>(1, s.info.vocab) * 4;
     }
     d.overhead_device_bytes = kCardMarginBytes;

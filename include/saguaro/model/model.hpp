@@ -144,6 +144,7 @@ struct DevicePlace {
 struct Placement {
     std::string layout;               // "single", "layer-split", "tp-stages", ... (the family's row or exec's rule)
     std::vector<DevicePlace> devices; // the cards it uses, stage order
+    int window_rows = 0;              // the rows of every lane's largest step together (0: the parallel rows)
     int logits_dev = -1;              // the card the head writes the logits window on (-1: host memory)
     std::vector<std::string> notes;   // why, in the load line's words
     // dense weights a card that is short may read from pinned host memory, in units of host_unit_bytes: how many
@@ -455,6 +456,9 @@ struct ModelConfig {
     int64_t host_units_loaded = 0;   // ... of them on the card from the load until the conversations need the room (give_way)
     bool drafter = true;          // the family's drafter on (DS4: the DSpark blocks)
     int draft = -1;               // the most drafts a row a step (-1: the drafter's own most)
+    // The steps the host will ask for over this many lanes and up to this width (empty: parallel x width): reserve()'s and
+    // warm()'s, for the plan.
+    std::function<std::vector<StepShape>(int lanes, int width)> step_shapes;
     bool wide_read = true;        // the wide read's buffers, where the family has one (DevicePlace::read_bytes)
     bool lookup = false;          // prompt-lookup drafting
     bool vision = true;           // the vision tower, when the pack has one

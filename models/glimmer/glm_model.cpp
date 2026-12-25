@@ -55,6 +55,7 @@
 #include <exception>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -85,6 +86,7 @@ constexpr int kReadSlots = 6;   // (read_slots / read_lanes: a card with matrice
 // scratch (measured on a T4; the other kernels': gm::kernel_room).
 constexpr size_t kPage = 2u << 20;
 constexpr size_t kDrafterRoom = 16u << 20;
+constexpr size_t kPreparedLayer = 288u << 10;   // a prepared stage, a layer (273 measured on a T4)
 constexpr int kShortReadLanes = 1, kShortReadSlots = 3;   // with matrices in host memory: HostRing serves one pass after the other
 constexpr int kReadLanes = 2;   // passes a stage has under way: one computes while the other's sums cross the cards
 
@@ -775,7 +777,8 @@ struct GlimmerModel::Impl {
         uint64_t gen = 0, used = 0;
         gm::PreparedStage* ready = nullptr;
     };
-    static constexpr size_t kPrepared = 64;         // a stage
+    static constexpr size_t kPrepared = 64, kPreparedMore = 8;   // a stage: the most, and those beside the usual shapes'
+    size_t prepared_cap = kPrepared;
     // A prepared stage holds for one split count a layer, so a step takes one of two: a chat outgrows the first once.
     static constexpr int64_t kFewSplits = 16;
     static int64_t step_splits(int64_t len) {
@@ -1286,6 +1289,19 @@ struct GlimmerModel::Impl {
         type_embd = (int) t->type;
     }
 
+    void pick_route() {
+        const int sw = gg::graph_switch_value(std::getenv("SAGUARO_GLM_GRAPHS"));
+        int min_cc = 0;
+        for (size_t i = 0; i < placement.members.size(); ++i) {
+            const int cc = gm::device_cc(placement.members[i].dev);
+            if (i == 0 || cc < min_cc) min_cc = cc;
+        }
+        graph_route = gg::graph_mode(sw, gm::device_backend(), placement.cpu_slice(), gm::graphs_native(),
+                                     min_cc);
+        // (a replayed graph would read the ring's slots without its events)
+        if (placement.host_ffn > 0 && graph_route == gg::kGraphsCapture) graph_route = gg::kGraphsStreams;
+    }
+
     void make_members() {
         members.clear();
         weight_bytes_of.assign(placement.members.size(), 0);
@@ -1296,6 +1312,16 @@ struct GlimmerModel::Impl {
         }
         read_lanes = placement.host_ffn > 0 ? kShortReadLanes : kReadLanes;
         read_slots = placement.host_ffn > 0 ? kShortReadSlots : kReadSlots;
+    }
+
+    // The stages held ready, a stage of the placement: the usual shapes', for a short chat and a long one, and a few more.
+    size_t prepared_most() const {
+        std::set<int64_t> cells;
+        if (cfg.step_shapes)
+            for (const sm::StepShape& s : cfg.step_shapes(lanes(), (int) (1 + most_drafts()))) cells.insert((int64_t) s.rows * s.width);
+        std::set<std::pair<int64_t, int64_t>> kinds;   // the split counts of a local layer and of a global one
+        for (const int64_t len : {int64_t(1), window, ctx}) kinds.insert({step_splits(std::min(len, window)), step_splits(len)});
+        return cells.empty() ? kPrepared : std::min(kPrepared, cells.size() * kinds.size() + kPreparedMore);
     }
 
     // The largest step: every conversation with all its drafts.
@@ -1320,9 +1346,10 @@ struct GlimmerModel::Impl {
     }
 
     // bind_bytes(): bind's own steps, listing what they allocate.
-    std::vector<GlmMemberBytes> list_bytes(gl::Pack p) {
+    std::vector<GlmMemberBytes> list_bytes(gl::Pack p, int& window_rows) {
         pack = std::move(p);
         set_geometry();
+        pick_route();
         make_members();
         std::vector<GlmMemberBytes> out(members.size());
         std::vector<std::vector<size_t>> weights(members.size());
@@ -1340,8 +1367,17 @@ struct GlimmerModel::Impl {
         const int64_t m = read_rows_switch();
         const size_t pass = (size_t) (m * E) * sizeof(float);
         const bool wide = gm::device_backend() && reads_wide();
+        // the steps: their largest, and how many stages the load and the first steps make ready
+        std::vector<sm::StepShape> shapes;
+        if (cfg.step_shapes) shapes = cfg.step_shapes(lanes(), (int) (1 + most_drafts()));
+        if (shapes.empty()) shapes = {sm::StepShape{(int) most_chats(), (int) (1 + most_drafts())}};
+        const int64_t rows = (int64_t) shapes.back().rows * shapes.back().width;
+        window_rows = shapes.back().rows * lanes();
+        const auto prepared_of = [&](const GlmStage& st) {
+            return graph_route == gg::kGraphsCapture ? prepared_most() * (size_t) (st.layer_end - st.layer_begin) * kPreparedLayer : 0;
+        };
         for (auto& mp : members) {
-            const Member& mb = *mp;
+            Member& mb = *mp;
             const GlmStage& st = placement.stages[(size_t) mb.g.stage];
             GlmMemberBytes& o = out[(size_t) mb.index];
             const bool drafter_here = mb.index == placement.drafter_member;
@@ -1361,7 +1397,16 @@ struct GlimmerModel::Impl {
             if (slabbed()) own = {std::accumulate(own.begin(), own.end(), size_t(0), [](size_t a, size_t b) { return a + slab_bytes(b); })};
             sum(own, o.weights);
             std::vector<size_t> work;
+            const bool staged = graph_route != gg::kGraphsOff;
+            const auto [t0, t1] = taps_of(st);
+            if (staged && drafts && t1 > t0 && mb.index == st.members.front()) mb.w.d.n_taps = n_taps;
             for (int b = 0; b < kNBuf; ++b) work.push_back(std::max<size_t>(buf_bytes(b, mb.w.d, step_slots()), 1));
+            if (staged) {
+                work.push_back(staged_bytes(mb.w.d, std::max<int64_t>(1, st.layer_end - st.layer_begin), step_slots()));
+                if (mb.index == placement.stages.back().members.front()) work.push_back((size_t) (rows * V) * sizeof(float));
+                if (drafter_here)
+                    for (int l = 0; l < lanes(); ++l) work.push_back((size_t) (n_taps * rows * E) * sizeof(float));
+            }
             if (st.tp > 1) {
                 const size_t recv = (size_t) (2 * st.tp * step_slots() * E) * sizeof(float);
                 work.insert(work.end(), {recv, recv});   // the walk's and the step graph's
@@ -1380,7 +1425,7 @@ struct GlimmerModel::Impl {
             if (!held.empty()) work.push_back(kHostSlots * held_stride(held));
             for (const HeldFfn& h : held) o.host += h.bytes;
             sum(work, o.work);
-            if (gm::device_backend()) o.late = gm::kernel_room() + (drafter_here ? kDrafterRoom : 0);
+            if (gm::device_backend()) o.late = gm::kernel_room() + (drafter_here ? kDrafterRoom : 0) + prepared_of(st);
             if (!wide) continue;
             std::vector<size_t> read;
             for (int l = 0; l < read_lanes; ++l)
@@ -1461,17 +1506,9 @@ struct GlimmerModel::Impl {
         // The streams are created here (blocking: the TP protocol's legacy-stream copies order on them -
         // glm_mem.hpp's note) and the pinned staging rides the grow below.
         {
-            const int sw = gg::graph_switch_value(std::getenv("SAGUARO_GLM_GRAPHS"));
-            if (sw == 0) std::fprintf(stderr, "glimmer: SAGUARO_GLM_GRAPHS=0: the decode step waits after every operation\n");
-            int min_cc = 0;
-            for (size_t i = 0; i < placement.members.size(); ++i) {
-                const int cc = gm::device_cc(placement.members[i].dev);
-                if (i == 0 || cc < min_cc) min_cc = cc;
-            }
-            graph_route = gg::graph_mode(sw, gm::device_backend(), placement.cpu_slice(), gm::graphs_native(),
-                                         min_cc);
-            // (a replayed graph would read the ring's slots without its events)
-            if (placement.host_ffn > 0 && graph_route == gg::kGraphsCapture) graph_route = gg::kGraphsStreams;
+            pick_route();
+            if (graph_route == gg::kGraphsOff && gm::device_backend())
+                std::fprintf(stderr, "glimmer: the decode step runs without prepared steps (SAGUARO_GLM_GRAPHS=0, or part of it on the CPU): it waits after every operation\n");
             if (graph_route != gg::kGraphsOff) {
                 std::vector<int> stage_tp;
                 std::vector<int64_t> stage_layers;
@@ -1512,6 +1549,7 @@ struct GlimmerModel::Impl {
         if (in.plan && in.plan->parallel > 0) cap = std::max<int64_t>(cap, (int64_t) in.plan->parallel * kReadSub);
         grow(cap);
         reserve_steps();
+        prepared_cap = prepared_most();
         place_held();
         build_read();
         bound = true;
@@ -2179,7 +2217,7 @@ struct GlimmerModel::Impl {
             ++held;
             if (!oldest || p.used < oldest->used) oldest = &p;
         }
-        if (held >= kPrepared) {
+        if (held >= prepared_cap) {
             gm::stage_destroy(oldest->ready);
             prepared.erase(prepared.begin() + (oldest - prepared.data()));
         }
@@ -2219,7 +2257,7 @@ struct GlimmerModel::Impl {
             for (const int64_t len : {int64_t(1), ctx})
                 for (int si = 0; si < (int) placement.stages.size(); ++si) {
                     const int64_t m = (int64_t) s.rows * s.width;
-                    if (prepare_off || m > lane_cap || prepared.size() >= kPrepared * placement.stages.size() ||
+                    if (prepare_off || m > lane_cap || prepared.size() >= prepared_cap * placement.stages.size() ||
                         ms_since(t0) > kBudgetMs)
                         break;
                     const GlmStage& st = placement.stages[(size_t) si];
@@ -2965,9 +3003,10 @@ const GlmPlacement& GlimmerModel::placement() const { return p_->placement; }
 uint64_t GlimmerModel::give_way(int dev, uint64_t bytes) { return p_->give_way(dev, bytes); }
 uint64_t GlimmerModel::take_back(int dev, uint64_t bytes) { return p_->take_back(dev, bytes); }
 
-std::vector<GlmMemberBytes> bind_bytes(const sm::ModelConfig& cfg, gl::Pack pack, const GlmPlacement& pl) {
+std::vector<GlmMemberBytes> bind_bytes(const sm::ModelConfig& cfg, gl::Pack pack, const GlmPlacement& pl, int* window_rows) {
     GlimmerModel plan(cfg, {}, &pl);
-    return plan.p_->list_bytes(std::move(pack));
+    int rows = 0;
+    return plan.p_->list_bytes(std::move(pack), window_rows ? *window_rows : rows);
 }
 
 std::vector<uint64_t> GlimmerModel::member_bytes() const {

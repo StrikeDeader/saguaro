@@ -133,7 +133,7 @@ size_t kernel_room() {
 #if defined(MAYA_USE_HIP)
     return 160u << 20;   // measured on an RX 9070 XT (ROCm 7.1): up to 154 MiB
 #else
-    return 32u << 20;   // measured on a T4
+    return 48u << 20;   // measured on a T4
 #endif
 }
 int device_cc(int dev) {

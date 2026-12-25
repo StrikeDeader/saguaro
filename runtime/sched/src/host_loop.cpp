@@ -63,17 +63,12 @@ HostLoop::HostLoop(model::Model& m, const model::ModelSpec& spec, conv::Store& s
         r.pos_tested.assign((size_t) cfg_.max_draft, 0);
     }
     const int lanes = std::clamp(cfg_.lanes > 0 ? std::min(cfg_.lanes, m_.lanes()) : m_.lanes(), 1, cfg_.rows);
-    int lane_rows = 1;
-    for (size_t chats = 1; chats <= (size_t) cfg_.rows; ++chats) {
-        const size_t groups = group_count(chats, cfg_.group_min, (size_t) lanes);
-        lane_rows = std::max(lane_rows, (int) ((chats + groups - 1) / groups));
-    }
-    if (const model::Status st = m_.reserve(model::StepShape{lane_rows, max_width_}); !st.ok) {
+    const std::vector<model::StepShape> usual = step_shapes(cfg_, lanes, max_width_);
+    const int lane_rows = usual.back().rows;
+    if (const model::Status st = m_.reserve(usual.back()); !st.ok) {
         std::fprintf(stderr, "[host] the model has no room for its steps: %s\n", st.message.c_str());
         return;   // (not ready)
     }
-    std::vector<model::StepShape> usual;
-    for (const auto& [rows, width] : DraftWidth::shapes(lane_rows, max_width_)) usual.push_back(model::StepShape{rows, width});
     m_.warm(usual);
     // the logits window: rows x (1 + max draft) x vocab, on the head's device (ARCH 3.1's planned owner "logits")
     const size_t lane_floats = (size_t) lane_rows * (size_t) max_width_ * (size_t) std::max(1, vocab_);
@@ -92,6 +87,17 @@ HostLoop::HostLoop(model::Model& m, const model::ModelSpec& spec, conv::Store& s
             }
             cv_.notify_one();
         });
+}
+
+std::vector<model::StepShape> HostLoop::step_shapes(const HostConfig& cfg, int lanes, int width) {
+    int lane_rows = 1;
+    for (size_t chats = 1; chats <= (size_t) std::max(1, cfg.rows); ++chats) {
+        const size_t groups = group_count(chats, cfg.group_min, (size_t) lanes);
+        lane_rows = std::max(lane_rows, (int) ((chats + groups - 1) / groups));
+    }
+    std::vector<model::StepShape> out;
+    for (const auto& [rows, w] : DraftWidth::shapes(lane_rows, width)) out.push_back(model::StepShape{rows, w});
+    return out;
 }
 
 HostLoop::~HostLoop() {

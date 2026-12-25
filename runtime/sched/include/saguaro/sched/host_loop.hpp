@@ -144,7 +144,13 @@ public:
     const DraftWidth& draft_widths() const { return widths_; }
     int vocab() const { return vocab_; }
 
+    /// The steps this loop asks the model for over `lanes` lanes, up to `width` cells a row; the last is the largest.
+    static std::vector<model::StepShape> step_shapes(const HostConfig& cfg, int lanes, int width);
+
 private:
+    static size_t group_count(size_t chats, int group_min, size_t lanes) {
+        return std::clamp(chats / (size_t) std::max(1, group_min), size_t(1), lanes);
+    }
     using Clock = std::chrono::steady_clock;
     // opening: admitted, its conversation still to come (its file is being read, or memory for it is short)
     enum class Phase : uint8_t { opening, reading, decoding };
@@ -267,9 +273,6 @@ private:
     size_t window_floats_ = 0;
     float* read_cell_ = nullptr;
     std::vector<Group> groups_;   // [lane]
-    static size_t group_count(size_t chats, int group_min, size_t lanes) {
-        return std::clamp(chats / (size_t) std::max(1, group_min), size_t(1), lanes);
-    }
     std::deque<int> under_way_;   // the lanes in the order they began
     uint64_t turn_ = 0;
     Clock::time_point last_done_{};

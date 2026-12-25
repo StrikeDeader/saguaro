@@ -87,7 +87,7 @@ public:
 
 private:
     friend std::vector<GlmMemberBytes> bind_bytes(const saguaro::model::ModelConfig&, ::glimmer::loader::Pack,
-                                                  const GlmPlacement&);
+                                                  const GlmPlacement&, int*);
     struct Impl;
     std::unique_ptr<Impl> p_;
 };

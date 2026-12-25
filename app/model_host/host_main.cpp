@@ -665,6 +665,11 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     cfg.devices = a.devices;
     cfg.parallel = a.parallel;
     cfg.draft = a.draft;
+    cfg.step_shapes = [rows = a.parallel](int lanes, int width) {
+        sched::HostConfig h;
+        h.rows = rows;
+        return sched::HostLoop::step_shapes(h, std::clamp(lanes, 1, std::max(1, rows)), width);
+    };
     cfg.drafter = true;   // the drafter's parts are in the layout either way (DRAFT-3); --draft 0 offers none
     cfg.vision = false;
     cfg.topology = topology_of(a.devices, a.numa, a.p2p, a.p2p_given, *memory);

@@ -35,7 +35,9 @@ ModelSpec describe_config(const ModelConfig& cfg) {
         ModelSpec s = describe_placed(p, pl, {}, cfg.drafter);
         place_parts(s, pl);
         const uint64_t unit = host_unit(p, pl);
-        s.placement = placement_report(pl, bind_bytes(cfg, std::move(p), pl), unit);
+        int window_rows = 0;
+        const std::vector<GlmMemberBytes> bytes = bind_bytes(cfg, std::move(p), pl, &window_rows);
+        s.placement = placement_report(pl, bytes, unit, window_rows);
         return s;
     } catch (...) {
         return empty_spec();
