@@ -458,6 +458,31 @@ class UnloadedWait(unittest.TestCase):
             self.assertEqual(out["max_wait_s"], body["max_wait_s"], body)
         self.assertNotIn("max_wait_s", model_api.chat_to_openai({"messages": []}))
 
+    def test_an_ollama_clients_body_deadline_ends_the_wait_too(self):
+        # (p3-unloaded-wait 3, end to end: /api/chat's body max_wait_s used to be dropped by the Ollama->OpenAI
+        #  translation, so an Ollama client's deadline was ignored; it rides the translation now and the deadline
+        #  ends the wait as wait_expired - ERR-10, the same 503 the OpenAI path's test above pins)
+        self.hold()
+        self.svc.start_telemetry = lambda: None           # (no GPU readings: NVML may hang here)
+        self.svc.model_management = True                  # (the /api routes' own gate; the request itself is F11's:
+        httpd = serve(self.svc, port=0)                   #  a name no installed model has, answered by the loaded one)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        body = json.dumps({"model": "nope", "messages": [{"role": "user", "content": "hi"}],
+                           "stream": False, "max_wait_s": 0.5}).encode()
+        req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/api/chat", body,
+                                     {"Content-Type": "application/json"})
+        t0 = time.monotonic()
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                self.fail(f"the request was answered ({r.status}) while the card is held and no deadline had run")
+        except urllib.error.HTTPError as e:
+            out = json.loads(e.read() or b"{}")
+            self.assertEqual(e.code, 503)
+            self.assertEqual(out["error"].get("code"), "wait_expired")
+        self.assertGreaterEqual(time.monotonic() - t0, 0.4)
+        self.assertFalse(self.log.exists(), "nothing loaded while the card is held")
+
     def test_a_request_after_an_idle_unload_waits_too(self):
         # (the story as it happens: the model was loaded and the idle unload ended it - the card held, the next
         #  request waits; the driver's own release wait is not part of this)
@@ -483,6 +508,38 @@ class UnloadedWait(unittest.TestCase):
             self.svc.ensure_engine()
         self.assertIn(CARD_IN_USE, str(ctx.exception))
         self.assertFalse(self.log.exists(), "no load was attempted")
+
+    def test_a_float_telemetry_reading_is_read_not_refused(self):
+        # (p3-unloaded-wait 2: the guard accepts a float reading - the figure must come back as MiB, not a
+        #  TypeError from `float >> int` that would escape _ensure_engine (it catches only CardInUse) as a 400
+        #  "malformed request", a wrong answer from a telemetry reading)
+        cards = [{k: float(v) if k in ("used", "total") else v for k, v in c.items()}
+                 for c in FakeTelemetry(1024).now["vram"]]
+        self.svc.telemetry = mock.Mock(now={"vram": cards})
+        self.assertEqual(self.svc._cards_free_mib(), {0: (1024, CARD_MIB)})
+        with self.assertRaises(CardInUse):        # (and the check still refuses while held, on the float reading)
+            self.svc.ensure_engine()
+        self.assertFalse(self.log.exists(), "no load was attempted")
+
+    def test_the_plan_query_runs_outside_the_start_lock(self):
+        # (p3-unloaded-wait 4: the engine's --plan query - up to PLAN_NEED_QUERY_S on a slow or stuck one - used
+        #  to run inside the _engine_start lock (the card check's first read): the lock was held for the query's
+        #  full span before the start began, every request waiting for the start queued behind it, and /api/ps'
+        #  "weights are loading" (lock.locked()) claimed a load that had not begun.  The query now warms the
+        #  cache before the lock; the card check inside reads the cache - the query runs once, outside.)
+        seen = []
+        real = self.svc._ask_plan_cards
+
+        def spy(spawn):
+            seen.append(self.svc._engine_start.locked())
+            return real(spawn)
+
+        self.svc._ask_plan_cards = spy
+        self.svc.restart_engine = lambda: None          # (the start itself is not this test's story)
+        self.svc.ensure_engine()
+        self.assertEqual(seen, [False], "the plan query ran inside the start lock")
+        self.svc.ensure_engine()                        # (the second start: the cache answers, no second query)
+        self.assertEqual(seen, [False])
 
     def test_without_a_plan_need_the_start_is_todays(self):
         # (the engine answers no plan need - a build without --plan: today's start, the card held or not)

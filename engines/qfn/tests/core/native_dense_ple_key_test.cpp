@@ -7,6 +7,7 @@
 //   2. A quantized key row (the Q2_0 / UD-Q4_K_XL packs: a shape-only row) + a Q8_0 GGUF key: unchanged - the key
 //      stays skipped and is served natively.
 //   3. index_code_bits on a missing row and a missing index.
+//   4. served_weight_bytes counts the hyper-connection Q8_0 copies the load uploads after the VRAM gate (B12).
 // Synthetic files at small dimensions; needs a CUDA device for the arena (exits 77 without one).
 #include "saguaro_qfn/core/mem_route.hpp"
 #include "gguf_fixture.hpp"
@@ -18,6 +19,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -101,6 +103,11 @@ void load(const fs::path& pack, const std::string& shard, Loaded& l) {
 }  // namespace
 
 int main() {
+    // B12 (nits-g3): the hc Q8_0 copies the load uploads after the VRAM gate are in served_weight_bytes' demand;
+    // SAGUARO_HC_Q8=1 makes hc_q8_env() true whatever the card's arch (the fixture's qwen4exp arch sets kQwen4 on
+    // a Qwen4 build; the env keeps the section's expectation independent of that and of the card).  Sections 1-2
+    // carry no hc tensor, so the switch changes nothing there.
+    ::setenv("SAGUARO_HC_Q8", "1", 1);
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("native_dense_ple_key_test: no CUDA device, skipped\n");
@@ -163,6 +170,23 @@ int main() {
         std::set<std::string> skip{QKV};
         check(NativeDense::keep_unquantized_ple_key((tmp.path / "none").string(), skip, err) && skip.size() == 1,
               "no key in the skip set: the index is not read");
+    }
+
+    std::printf("4. served_weight_bytes counts the hc Q8_0 copies the load uploads after the gate (B12)\n");
+    {
+        const char* HC = "blk.0.hc_attn_down.weight";
+        const std::string shard = (tmp.path / "hc.gguf").string();
+        fixture::write(shard, arch_keys(), {{QKV, {NE0, NE1}, 8, 1}, {HC, {NE0, NE1}, 8, 2}});
+        uint64_t bytes = 0;
+        std::string err;
+        check(NativeDense::served_weight_bytes({shard}, false, bytes, err),
+              "served_weight_bytes reads the headers: " + err);
+        // The served matrix's device bytes (Q8_0 256x4: 256/32*34*4, under the granule) + the hc Q8_0 copy of the
+        // same size - the B12 fix: the load uploads the hc rows after the gate and the served suffix set alone
+        // missed them (~0.3-0.5 GiB on Qwen4), so the gate could pass a load that then failed.
+        const uint64_t one = NE0 / 32 * 34 * NE1;
+        check(bytes == 2 * one, "the hc Q8_0 copy is in the demand (asked " + std::to_string(2 * one) +
+                                    ", got " + std::to_string(bytes) + ")");
     }
 
     std::printf(g_fail ? "native_dense_ple_key_test: %d FAILED\n" : "native_dense_ple_key_test: all passed\n", g_fail);

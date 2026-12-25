@@ -6,6 +6,11 @@ this module pins the engine half on CPU:
 - the parse: adm_parse's cvec=0|1 branch, host-compiled and run (tools/engine_lines.py) - a loaded vector
   keeps the request's 0, an engine without one reads every request as on (the state its conversations were
   all read with, as the main path's want_cvec does), and a request with no key keeps the default (on);
+- the GEN/GENI refusal branch, host-compiled and run (slot-cvec-honour review nit 2: the parse pin above
+  anchors on the BGEN path - BGEN/BGENI's cvec key; this is the other half's refusal, generate.cpp's):
+  while a vector-off request runs the flag is that request's alone, so a GEN/GENI line is refused with
+  its ERR GEN line and not processed; with no vector-off request the branch does not fire, and a BGEN
+  line never matches it;
 - the start-up note that said a cvec=0 is ignored is gone, and the reservation's toggle is in the source
   (the flag's off-on behaviour itself needs a loaded vector and a card - listed in the REPORT as owed).
 
@@ -70,6 +75,60 @@ int main() {
         run = engine_lines.run_fixture(fixture)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.splitlines(), ["ok"], run.stdout)
+
+    def test_the_gen_refusal_branch(self):
+        """The engine's own GEN/GENI refusal branch, host-compiled and run (CPU only, no engine build):
+        while a vector-off request runs (cvec_off_b >= 0) a GEN/GENI line is refused with its ERR GEN
+        line and not processed - the measurement is not run beside the reserved request.  With no
+        vector-off request running the branch does not fire, and a BGEN line never matches it (the BGEN
+        half's own refusal is the branch above this one; its cvec key's parse is pinned by
+        test_adm_parse_reads_the_cvec_key).  The statements are generate.cpp's own, extracted by the
+        branch's unique guard; the fixture's `continue` binds to the case loop exactly as the engine's
+        binds to the serve loop's next line read."""
+        if engine_lines.compiler() is None:
+            self.skipTest("a host C++ compiler is needed")
+        src = (ROOT / "engines/qfn/src/program/generate.cpp").read_text(encoding="utf-8")
+        guard = 'if (cvec_off_b >= 0 && (line.rfind("GEN ", 0) == 0 || line.rfind("GENI ", 0) == 0)) {'
+        self.assertEqual(src.count(guard), 1, "the GEN/GENI refusal branch's guard is not unique")
+        stmts = engine_lines.between(src, guard, "                continue;\n            }")
+        if "ERR GEN" not in stmts:
+            raise AssertionError("the extracted branch lost the ERR GEN line - the anchors drifted")
+        fixture = r'''
+#include <cstdarg>
+#include <cstdio>
+#include <string>
+namespace strata { namespace platform {
+void protocol_printf(const char* fmt, ...) {   // (the protocol fd's writer, stood in for by stdout: the format and its args are the engine's own)
+    va_list ap; va_start(ap, fmt); vprintf(fmt, ap); va_end(ap);
+} } }
+static int cvec_off_b;   // (the engine's reserved slot: -1 while no vector-off request runs)
+struct Case { int off; const char* line; };
+int main() {
+    const Case cases[] = {
+        {3, "GEN 1 1,2"},        // (a vector-off request runs: the measurement is refused)
+        {3, "GENI 1 f 1,2"},     // (the picture line too)
+        {-1, "GEN 1 1,2"},       // (nothing reserved: the branch does not fire)
+        {-1, "BGEN 0 8 1,2"},    // (BGEN is not GEN's prefix)
+        {3, "BGEN 0 8 1,2"},     // (and not this branch's even while one runs)
+    };
+    for (int i = 0; i < (int) (sizeof cases / sizeof cases[0]); ++i) {
+        cvec_off_b = cases[i].off;
+        const std::string line = cases[i].line;
+        std::printf("CASE %d\n", i);
+        STMTS
+        std::printf("PROCESSED %d\n", i);
+    }
+    return 0;
+}
+'''.replace("STMTS", stmts)
+        run = engine_lines.run_fixture(fixture)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        err = "ERR GEN: the engine is running a request without its control vector"
+        self.assertEqual(
+            run.stdout.splitlines(),
+            ["CASE 0", err, "CASE 1", err,
+             "CASE 2", "PROCESSED 2", "CASE 3", "PROCESSED 3", "CASE 4", "PROCESSED 4"],
+            run.stdout)
 
     def test_the_start_up_note_is_gone_and_the_toggle_is_in(self):
         """The engine no longer says a request's cvec=0 is ignored at start-up (the plan drops the note),

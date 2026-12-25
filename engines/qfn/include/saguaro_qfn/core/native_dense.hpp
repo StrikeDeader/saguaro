@@ -40,6 +40,9 @@ public:
     /// walk and filters as `weight_bytes_for` (eligible name, supported type, 2-D, each rounded to the granule), but
     /// reading the GGUF headers only: no canonical table, no device, no weights loaded.  The plan at load prices the
     /// must-stay weights with it before the weights move (the pack's real dense size, not qwen4_fit's estimate).
+    /// B12 (nits-g3): beside them, the hyper-connection Q8_0 copies `load`'s hc_q8_env() block uploads from the same
+    /// headers (the Q8_0 hc rows, Qwen4's ssm_beta_alpha / ple_value rows and its Q4_K / Q6_K hc_*_up rows) - the
+    /// served set alone under-priced them and the gate could pass a load that then failed.
     /// An estimate of the served set: a matrix `load` would refuse (an incompatible one) is counted here too - the
     /// load refuses it either way, with its own error.
     static bool served_weight_bytes(const std::vector<std::string>& shards, bool include_ple_key,

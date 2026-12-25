@@ -138,7 +138,10 @@ private:
     mtl::Buffer smap_;
     uint64_t arena_bytes_ = 0;
     uint64_t standalone_bytes_ = 0;
-    uint64_t arena_live_ = 0;
+    // atomic: the Mac sampler reads it from the pressure thread (generate.cpp's fps.mac -> window_unified_used ->
+    // arena_used_bytes) while the serve thread mutates it (the fill, the give and the take-back) - mu-2-mac-drain
+    // N1: a benign sampler race until now, but a threads nit; the load/store keep it a defined one.
+    std::atomic<uint64_t> arena_live_ = 0;
     // the I/O threads
     std::vector<std::thread> io_;
     std::mutex mu_;

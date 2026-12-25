@@ -147,6 +147,15 @@ class ServerSide(unittest.TestCase):
                 self.assertEqual(status, 400, b)
                 self.assertIn("turbo", b["error"]["message"])
 
+    def test_true_without_a_config_reads_as_off(self):
+        """B14 (nits-g3; SPEC DET-6): `true` is the API's opt-in for the MODEL's level - the registry's own word
+        for it (turbo_registry.resolve).  A server with no run config has no model level to consult and `true`
+        names no parts of its own (unlike a dict ask): the request runs exact, there being no config whose word
+        could make Turbo available - and no 400 either (there is no config to refuse on behalf of)."""
+        self.assertIsNone(self.chat(turbo=True))
+        self.assertIsNone(self.messages_api(turbo=True))
+        self.assertIsNone(self.responses_api(turbo=True))
+
     def test_the_api_never_borrows_the_pages_turbo(self):
         # PLAN-p124s: with the sidecar ON (POST /api/turbo/options stores it) and the page's last choice ON,
         # a /v1/chat/completions, a /v1/messages and a /v1/responses request without Turbo fields run with
@@ -300,7 +309,13 @@ class ConfigMakesItAvailable(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tok = ByteTokenizer()
-        cls.engine = RecordingEngine(cls.tok, "ok", max_context=32768)
+
+        class TurboTaker(RecordingEngine):          # (B14: the level a `true` ask runs at, read off the engine's sampling)
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                self.last_sampling = dict(sampling or {})
+                yield from super().generate(ids, max_new, sampling, cancel, embeddings)
+
+        cls.engine = TurboTaker(cls.tok, "ok", max_context=32768)
         cls.svc = Service(cls.engine, cls.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         cls.d = Path(tempfile.mkdtemp())
         cls.p = glm_cfg(cls.d)
@@ -315,7 +330,10 @@ class ConfigMakesItAvailable(unittest.TestCase):
         shutil.rmtree(cls.d, ignore_errors=True)
 
     def setUp(self):
-        M.write(self.p, M.read(self.p))                      # (as it was: no declaration)
+        cfg = M.read(self.p)                      # (B14: a true restore, as the comment always meant - a test's
+        if isinstance(cfg.get("settings"), dict):  #  declaration never leaks into the next one's run)
+            cfg["settings"].pop("turbo", None)
+        M.write(self.p, cfg)                      # (as it was: no declaration)
 
     def declare(self, turbo):
         cfg = M.read(self.p)
@@ -354,6 +372,41 @@ class ConfigMakesItAvailable(unittest.TestCase):
         self.assertFalse(self.svc.turbo_available())
         with self.assertRaises(ValueError):
             self.svc.check_request({"messages": [], "turbo": {"drop": 1}})
+
+    def test_true_is_the_models_level_where_it_is_available(self):
+        """B14 (nits-g3; SPEC DET-6): `true` - the API's opt-in for the model's level - reaches the gate (the
+        registry's resolve()) and runs at the config's level, canonical, where the config makes Turbo available;
+        the config's level is its ceiling as it is for a dict ask.  Before this the shape check refused `true`
+        before the gate ever saw it (the 400 above passed on the shape error, not on the availability)."""
+        self.declare({"available": True, "level": {"drop": 3, "skip": "off"}})
+        self.assertTrue(self.svc.turbo_available())
+        req = {"messages": [], "turbo": True}
+        self.svc.check_request(req)
+        self.assertEqual(req["turbo"], {"drop": 3, "skip": "off"})          # (the model's level, canonical)
+        self.assertEqual(T.turbo_keys({"turbo": req["turbo"]}), " turbo_drop=3")
+        self.declare({"available": True, "level": {"drop": 1}})
+        req = {"messages": [], "turbo": True}
+        self.svc.check_request(req)
+        self.assertEqual(req["turbo"], {"drop": 1, "skip": "off"})          # (the config's level is the ceiling)
+
+    def test_true_is_refused_where_it_is_not_available(self):
+        """The same 400 a dict ask gets where the config does not make Turbo available - the gate's, by name."""
+        self.declare({"available": False, "level": {"drop": 3}})
+        req = {"messages": [], "turbo": True}
+        with self.assertRaises(ValueError) as cm:
+            self.svc.check_request(req)
+        self.assertIn("does not make Turbo available", str(cm.exception))
+        status, b = self.post("/v1/chat/completions",
+                              {"messages": [{"role": "user", "content": "hi"}], "turbo": True})
+        self.assertEqual(status, 400, b)
+        self.assertIn("does not make Turbo available", b["error"]["message"])
+
+    def test_true_over_http_runs_at_the_models_level(self):
+        self.declare({"available": True, "level": {"drop": 2, "skip": "ssd"}})
+        status, b = self.post("/v1/chat/completions",
+                              {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, "turbo": True})
+        self.assertEqual(status, 200, b)
+        self.assertEqual(self.engine.last_sampling.get("turbo"), {"drop": 2, "skip": "ssd"})
 
     def test_an_exact_request_is_never_refused(self):
         """An exact request never pays for the config either: nothing asked, nothing read, nothing refused."""

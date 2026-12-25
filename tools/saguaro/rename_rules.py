@@ -385,6 +385,9 @@ EXC_TEXT = [
     ("serve/test_paul_kv_180k.py", re.compile(r"strata(?:::|/)|strata::|strata/|\"strata\"")),
     # pins generate.cpp's real strata::core / strata::program / strata::platform lines
     ("serve/test_paul_kv_180k_2.py", re.compile(r"strata(?:::|/)|strata::|\"strata\"")),
+    # both pin generate.cpp's real strata:: lines, and their compiled stand-ins declare the engine's real namespaces
+    ("serve/test_slot_cvec.py", re.compile(r"strata::|namespace strata")),
+    ("tools/test_pr19_vram_gate.py", re.compile(r"strata::|namespace strata")),
     # pins generate.cpp's real strata::core::qsa_slot_rest line
     ("serve/test_paul_kv_giveway.py", re.compile(r"strata(?:::|/)|strata::|\"strata\"")),
     # pins generate.cpp and the engine's real include/strata/program/vram_park_pick.hpp

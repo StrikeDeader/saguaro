@@ -41,6 +41,14 @@ class Pure(unittest.TestCase):
         g = model_api.generate_to_openai({"prompt": "p", "system": "s"})
         self.assertEqual([m["role"] for m in g["messages"]], ["system", "user"])
         self.assertTrue(g["stream"])                      # (streamed unless told not to)
+        # (p3-unloaded-wait 3: the body's max_wait_s - the client's wait deadline, a top-level field like
+        #  priority's - rides the translation; it used to be dropped, so an Ollama client's body deadline was
+        #  ignored.  check_request reads it as ever: the body's first, the X-Saguaro-Max-Wait header under it)
+        o = model_api.chat_to_openai({"messages": [{"role": "user", "content": "hi"}],
+                                      "max_wait_s": 12.5, "priority": "high"})
+        self.assertEqual((o["max_wait_s"], o["priority"]), (12.5, "high"))
+        self.assertEqual(model_api.generate_to_openai({"prompt": "p", "max_wait_s": 3})["max_wait_s"], 3)
+        self.assertNotIn("max_wait_s", model_api.chat_to_openai({"messages": []}))   # (absent stays absent)
 
     def test_translator(self):
         t = model_api.Translator("m:latest", "chat")

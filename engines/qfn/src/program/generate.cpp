@@ -2677,7 +2677,8 @@ int main(int argc, char** argv) {
         // bytes beside them (the load uploads them either way), the routed experts from the layout (the
         // pack's real expert bytes).  The served set's PLE key follows the load's --native resolution
         // (native_ple_key on, --no-ple off); the load's skip handling beyond this (the SAGUARO_HC_Q8
-        // requantization) is env- and split-dependent and stays the load's.
+        // requantization) is env- and split-dependent and stays the load's - B12 (nits-g3):
+        // served_weight_bytes counts the hc_q8_env() block's GGUF Q8_0 hc rows too, as at the load gate below.
         std::set<std::string> skip;
         uint64_t native_must = 0;
         if (!o.native_preset.empty()) {
@@ -4040,7 +4041,10 @@ int main(int argc, char** argv) {
         // below, with the load's own shards and PLE key): the same walk and filters, read from the GGUF
         // headers only - no table, no device, no weights loaded.  They are must-stay VRAM beside the arena's
         // (the skip set took them out of it), so the demand carries them (the report's own guarantee point
-        // counts them: wt.report().arena_bytes + native_dense.allocated_bytes() below).
+        // counts them: wt.report().arena_bytes + native_dense.allocated_bytes() below).  B12 (nits-g3):
+        // served_weight_bytes now carries the hyper-connection Q8_0 copies the load uploads after this gate
+        // too (the hc_q8_env() block's GGUF rows - not in the served suffix set); its bf16 requantization
+        // block stays the load's (it needs the canonical table).
         uint64_t native_must = 0;
         if (!o.native_dense_gguf.empty()) {
             if (!strata::core::NativeDense::served_weight_bytes(o.native_dense_gguf, o.native_ple_key, native_must, err)) {
@@ -17571,7 +17575,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             sl.active = sl.lane = sl.lane_ctl = sl.lane_tail = false;
             sl.bwait_mem = false;   // (p3-grow-path: the slot's turn ends, so any memory wait with it - QE clears the slot's BWAIT on its BDONE too)
-            grow_waits[(size_t) b].waiting = false;   // (1.3.11: a memory wait ends with the slot)
+            grow_waits[(size_t) b] = {};   // (1.3.11: a memory wait ends with the slot - its pacing too)
             ram_short = false;
             mem_stuck.reset();   // (its memory can go to the others now)
             sl.lane_ids.clear();
@@ -19058,7 +19062,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 for (int t = 0; t < strata::kernels::kVerifyMaxT; ++t) {
                     if (G.lay.first[t] < 0) continue;
                     const int b = G.slot[t];
-                    grow_waits[(size_t) b].waiting = false;
+                    grow_waits[(size_t) b] = {};   // (the hold served: the wait AND its pacing end - a later shortfall holds anew, at a fresh pace (grow-or-wait N3))
                     bs[(size_t) b].bwait_mem = false;
                 }
                 stage_group[(size_t) k] = pick;
@@ -23891,7 +23895,11 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (j < 0) return 1;
             BSlot& sj = bs[(size_t) j];
             const size_t held = sj.ids.size();
-            if (sj.cached) (void) persist_slot(j, false, {}, false, "it gives its VRAM to another conversation", true);
+            // write-before-drop (LIFE-11): the save is what makes the give safe - if it fails, the slot keeps its
+            // conversation and the give-way ends (1: nothing left to give), the request refused rather than the
+            // conversation dropped; persist_slot has already said why on stderr.
+            if (sj.cached && !persist_slot(j, false, {}, false, "it gives its VRAM to another conversation", true))
+                return 1;
 #if defined(SAGUARO_GPU_METAL)
             // the decode window's K/V of the slot back to its first capacity, then the session starts over
             uint64_t freed = 0;

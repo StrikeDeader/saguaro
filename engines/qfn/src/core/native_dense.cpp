@@ -251,6 +251,12 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
 // (native_mmvq_weight_bytes, rounded to the granule), with no canonical table and no device.  The plan's
 // must-stay weights price the native dense with it before the weights move; a repeated name is skipped
 // rather than refused (`load` refuses it, and the plan is an estimate, not the load's verdict).
+// B12 (nits-g3): beside the served matrices, the hyper-connection Q8_0 copies `load`'s hc_q8_env() block
+// uploads from the same shard headers after the gate (the Q8_0 hc rows, Qwen4's merged ssm_beta_alpha /
+// ple_value rows and its Q4_K / Q6_K hc_*_up rows - none of them in eligible's suffix set, so the served
+// walk alone under-priced them by ~0.3-0.5 GiB on Qwen4 and the gate could pass a load that then failed).
+// The same predicates as `load`'s block, minus its canonical-table lookups (the estimate counts a matrix
+// `load` would refuse, as above); the bf16 requantization block stays the load's (it needs the table).
 bool NativeDense::served_weight_bytes(const std::vector<std::string>& shards, bool include_ple_key,
                                       uint64_t& out, std::string& err) {
     out = 0;
@@ -266,6 +272,25 @@ bool NativeDense::served_weight_bytes(const std::vector<std::string>& shards, bo
                 if (tensor.shape.size() != 2) continue;
                 total += alloc_bytes(strata::kernels::native_mmvq_weight_bytes(
                     tensor.type, (int) tensor.shape[0], (int) tensor.shape[1]));
+            }
+        }
+        if (hc_q8_env()) {
+            std::set<std::string> hc_seen;
+            for (const auto& path : shards) {
+                strata::GgufFile gguf(path);
+                for (const auto& tensor : gguf.tensors()) {
+                    if (tensor.shape.size() != 2) continue;
+                    const bool ab = ::strata::geo::kQwen4 && (tensor.name.ends_with(".ssm_beta_alpha.weight") ||
+                                                              tensor.name == "blk.1.ple_value.weight");
+                    const bool kq_up = ::strata::geo::kQwen4 && (tensor.type == 12 || tensor.type == 14) &&
+                                       tensor.name.ends_with("_up.weight") && hc_q8_name(tensor.name);
+                    if (((tensor.type != 8 || !(hc_q8_name(tensor.name) || ab)) && !kq_up)) continue;
+                    if (!hc_seen.insert(tensor.name).second) continue;
+                    total += kq_up
+                        ? (uint64_t) strata::kernels::native_mmvq_weight_bytes(
+                              (int) tensor.type, (int) tensor.shape[0], (int) tensor.shape[1])
+                        : (uint64_t) tensor.shape[0] / 32 * 34 * (uint64_t) tensor.shape[1];
+                }
             }
         }
         out = total;

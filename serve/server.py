@@ -1660,7 +1660,10 @@ def check_request_sampling(req: dict) -> None:
     # (OpenAI's extra-body form: a top-level field), checked and kept in its canonical form; absent = exact
     # (PLAN-p124s: only the app's own chats take the model's live Turbo - Service.check_request), off = exact too
     if "turbo" in req:
-        req["turbo"] = turbo_live.normalize_turbo(req.get("turbo"))
+        # B14 (nits-g3; SPEC DET-6): `true` is the API's opt-in for the MODEL's level - the registry's own word
+        # for it (turbo_registry.opt_in / resolve).  It passes the shape check here and Service.check_request's
+        # availability gate resolves it against the model's config; every other shape is the normalizer's 400.
+        req["turbo"] = True if req.get("turbo") is True else turbo_live.normalize_turbo(req.get("turbo"))
 
 
 def logit_bias_of(value, vocab_size: int | None = None) -> dict[int, float]:
@@ -4925,7 +4928,14 @@ class Service:
         # model's config makes Turbo available.  A request that asks where the config does not is refused
         # (ERR-2's 400); where it does, the config's level is the ceiling the request runs at.  Only a request
         # that asks pays for reading the config - an exact one never does.
-        if turbo_live.turbo_on(req.get("turbo")):
+        # B14 (nits-g3; SPEC DET-6): `true` is the request's opt-in for the MODEL's level (turbo_registry's
+        # resolve(): the ask at the config's level as its ceiling) - the gate resolves it against the config
+        # like a dict ask's, and the 400 above is its where the config does not make it available.  A server
+        # with no run config has no model level to consult and `true` names no parts of its own (unlike a dict
+        # ask): it reads as off - the request runs exact, there being no config whose word could say otherwise.
+        if req.get("turbo") is True and not self.config_path:
+            req["turbo"] = None
+        if turbo_live.turbo_on(req.get("turbo")) or req.get("turbo") is True:
             level = self.turbo_level(req["turbo"])
             if level is None:
                 raise ValueError("turbo: this model's config does not make Turbo available "
@@ -5154,6 +5164,15 @@ class Service:
         CardInUse, and the request waits (Service._ensure_engine)."""
         if not hasattr(self.engine, "alive") or self.engine.alive():
             return
+        # p3-unloaded-wait 4: the plan's need query - the engine's `--plan --json`, up to PLAN_NEED_QUERY_S on a
+        # slow or stuck one - used to run inside the _engine_start lock (the card check's first read), so the
+        # lock was held for the query's full span before the start began: every request waiting for the start
+        # queued behind it, and /api/ps' "weights are loading" (lock.locked()) claimed a load that had not begun.
+        # The need is a property of the spawn command, not of the start: asked here it warms the cache
+        # _check_card_room reads inside the lock - the query itself unchanged (once per command, its answer or
+        # its absence cached).  Two threads arriving at once may each run it: the answer is the same and the
+        # query changes nothing the start reads.
+        self._plan_cards()
         with self._engine_start:
             if self.engine.alive():                      # (another request started it meanwhile)
                 return
@@ -5234,7 +5253,8 @@ class Service:
             return None
         key = repr(spawn)
         if self._plan_need_key != key:
-            self._plan_need_key, self._plan_need = key, self._ask_plan_cards(spawn)
+            self._plan_need = self._ask_plan_cards(spawn)   # (before its key: a second thread that sees the key has the answer)
+            self._plan_need_key = key
         return self._plan_need
 
     def _ask_plan_cards(self, spawn):
@@ -5332,7 +5352,7 @@ class Service:
                 held = procs.get(pid)
                 if isinstance(held, int) and not isinstance(held, bool) and held > 0:
                     used -= held
-            out[index] = (int((total - used) >> 20), int(total >> 20))
+            out[index] = (int((total - used) // (1 << 20)), int(total // (1 << 20)))   # (a float reading: no >>)
         return out or None
 
     def _check_card_room(self):
@@ -6655,7 +6675,9 @@ class Service:
                 "free": max(0, cap - used - (parked_tok or 0)),
                 # PLAN-ctx-bar-unbacked: the part of the configured context the host cannot back now - the bar's red
                 # tail, anchored at its right edge.  Absent when the engine reports no whole-context K/V figure or
-                # the RAM cannot be read (then the segment is hidden, as it is when everything fits)
+                # the RAM cannot be read (then the segment is hidden, as it is when everything fits) - and the panel
+                # itself needs the engine's VRAM lines, so on an engine without them the figure still rides /health
+                # and the prometheus gauges (their own presence rule; ctx-bar-unbacked N2's comment there).
                 **({"unbacked": ub} if ub else {}),
                 # (QFN turn saves: each place's last saved position and time - main, slotN)
                 **({"turn_saves": dict(getattr(eng, "turn_saves", None) or {})} if getattr(eng, "turn_saves", None) else {})}
@@ -6782,7 +6804,12 @@ class Service:
                      voc.get("suspect", 0)))
         # PLAN-ctx-bar-unbacked: the part of the configured context the host cannot back now (the Monitor's red
         # tail) and the two numbers behind it, read live like the panel's.  Absent while the engine reports no
-        # whole-context K/V figure or the RAM cannot be read
+        # whole-context K/V figure or the RAM cannot be read.  Presence follows the live read, as /health's
+        # context_unbacked does (always present where the figure is readable) - not the Context panel's, which
+        # carries `unbacked` only when the panel itself exists (its VRAM-lines contract: no lines, no panel, no
+        # bar to tint).  The two surfaces can therefore disagree in presence on an engine that reports the
+        # whole-context figure but no VRAM lines; that is the panel's contract, not a second reading (ctx-bar-
+        # unbacked N2): the gauges and /health say what the box's RAM says, the page says it where it can draw it.
         ub = self._context_unbacked()
         if ub:
             rows += [("saguaro_context_unbacked_bytes", "gauge",
@@ -11205,7 +11232,12 @@ def make_handler(svc: Service):
                     sampling["_turn"] = kw["_turn"]
                 sampling["_conv_label"] = kw.get("_conv_label")   # (the Monitor's conversation row: its first words)
                 effective = {**svc.sampling_defaults, **svc.shared, **sampling}
-                config = {**req, **{k: effective[k] for k in ("temperature", "top_p") if k in effective}}
+                # B14 (nits-g3): the reply's Turbo label reads the level the run RESOLVED to (sampling's - what
+                # the engine's line took), not the raw ask: the other dialects resolve in place, so a `true` ask
+                # (the model's level) and a clamped dict ask both label what ran (DET-6: a lossy answer is never
+                # mistaken for an exact one).  A request with no turbo field keeps no turbo key, as before.
+                config = {**req, **{k: effective[k] for k in ("temperature", "top_p") if k in effective},
+                          **({"turbo": sampling["turbo"]} if "turbo" in req else {})}
                 run = svc.run(ids, thinking, tools, max_new, sampling, cancel)
                 save = (lambda out: svc.responses.put(owner, out, history)) if req.get("store") and persist else None
                 events = response_events(svc.model, config, run, len(ids), persist=save, response_id=response_id,
