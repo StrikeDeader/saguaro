@@ -582,7 +582,12 @@ struct GlimmerModel::Impl {
         // device-syncs every entry, the cache is never filled, the members' streams are null), and the
         // unconditional drain made the OFF path no longer the literal old code (REVIEW-RESULT's N4).
         if (graph_route != gg::kGraphsOff) {
-            for (auto& mp : members) gm::sync_dev(mp->g.dev);
+            for (auto& mp : members) {
+                try {
+                    gm::sync_dev(mp->g.dev);
+                } catch (...) {   // (a failed card: the engine ends for it already)
+                }
+            }
             for (auto& ps : prepared) gm::stage_destroy(ps.ready);
             prepared.clear();
             step_lanes.clear();
