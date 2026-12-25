@@ -888,6 +888,7 @@ struct Model::Impl {
                 }
                 d.kg_slots = 0;
             }
+        graphs_clear();
         while (ctx_give(1.0)) {
         }
     }
