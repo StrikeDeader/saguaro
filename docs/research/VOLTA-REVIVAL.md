@@ -35,7 +35,7 @@ gains are worked out from bytes per token, launches per step and our measured ti
 The first two have **no plan document in this worktree or in any git ref** (searched: file names,
 branches, commit messages, docs); their scope is inferred from the names and from the related fused
 work merged elsewhere (`NEMOCHONK_GDP_FUSED` / `NEMOCHONK_GDP_ROLLBACK` / `NEMOCHONK_MMVQ_IL` /
-`SAGUARO_GLM_MMVQ`, all in this tree and off by default pending a card window, `CHANGELOG.md:233-238`).
+`SAGUARO_GLM_MMVQ`, all in this tree, off by default when this was written; `SAGUARO_GLM_MMVQ` is on since 1.4.1).
 `speed-matrix-141` (branch `saguaro/q1-speed-matrix-141`) is the per-card measurement-layout job;
 `speed-single-card-141` (branch `saguaro/q1-speed-single-card-141`) produced the single-card decode
 map (~15.7 GB/token, ~1,190 device syncs per step for Glimmer) and the HIP dp4a / lane-pool work.
@@ -140,7 +140,7 @@ GEMV stages the one activation row into shared as Q8_K and grid-strides outputs,
 per output, no prepack (`models/nemochonk/kernels/mm.cu:60-120`); QFN's MMQ path reads GGUF's native
 layout (`engines/qfn/src/kernels/cuda/iq_kernels.cu`). The decode route decision (MMVQ vs per-row) is
 a pinned pure function with `kRouteMaxRows = 4` (`include/saguaro/kernels/glm_mmvq.hpp:62`), switch
-`SAGUARO_GLM_MMVQ` off until the card window measures it (`glimmer_linear.cu:287-296`).
+`SAGUARO_GLM_MMVQ`, on since 1.4.1 (measured on T4, P40 and RX 9070 XT).
 
 **Where it pays.** Nowhere standalone — this is the prerequisite of a tensor-core decode GEMM
 (idea 3's family). SIMT GEMV reads weights once per output regardless of order; fragment order only
@@ -281,8 +281,7 @@ for: the wait must poll the driver not memory (5,907,703 spins / 500 ms never ra
 `wait_ms` event poll costs 0.021 ms), a graph re-reads input buffers but NOT kernel arguments, and
 captured-body buffers must be allocated before `record` and never reallocated (`graph.hpp:20-35`).
 The host cost it removes: 10-22 µs per launch (`graph.hpp:33-35`). Glimmer and NemoChonk have **no**
-graphs in this base: `SAGUARO_GLM_GRAPHS` / `StepKey` do not exist here (checked: not in the tree,
-and the graph commits are not ancestors of `77d85c6a6c`); the Glimmer graph work (`gl-speed-graphs`)
+graphs in the base this was written on (`77d85c6a6c`; 1.4.1 has Glimmer's, `SAGUARO_GLM_GRAPHS`, on by default); the Glimmer graph work (`gl-speed-graphs`)
 was FIX-FIRST in the int-speed-a review and merged on `saguaro/q1-speed-int-141`; the NemoChonk one
 (`nc-speed-graphs`) is blocked pending a manager decision. The Glimmer decode step pays ~1,190
 device syncs per step (`REPORT-speed-single-card-141.md`, branch `saguaro/q1-speed-single-card-141`).

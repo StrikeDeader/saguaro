@@ -37,7 +37,7 @@
   "reload": true,
   "default_arm": "on",
   "default_value": "1",
-  "default_evidence": "src/kernels/cuda/glimmer_linear.cu:351"
+  "default_evidence": "src/kernels/cuda/glimmer_linear.cu:414"
  },
  {
   "model": "gl",
@@ -47,6 +47,6 @@
   "reload": true,
   "default_arm": "off",
   "default_value": "0",
-  "default_evidence": "models/glimmer/glm_model.cpp:259"
+  "default_evidence": "models/glimmer/glm_model.cpp:409"
  }
 ]

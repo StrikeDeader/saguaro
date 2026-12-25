@@ -6,9 +6,8 @@ the program `saguaro-model`.
 
 - **Text only for now.** The model itself can read pictures and video. Saguaro refuses them for this model.
 - **NVIDIA and AMD.** There is no Mac version.
-- **Not fully tuned yet.** On 4x Tesla T4 the default file writes only about 1 token/s\*.
-  **\* An early speed, not how it will stay:** 1.4.0 makes the model work, and its performance work comes in the next
-  point release, 1.4.1.
+- **Speed so far,** on 4x Tesla T4 with the default file and sampling: 27 tokens/s for one chat, 44 for two and 54 for
+  four together (one short run each, 1.4.1 in work). Tuning goes on.
 - **An extra model.** It is no PC's default. Pick Muse Glimmer in the setup's model list, or run
   `./saguaro.sh --setup --model glimmer`.
 

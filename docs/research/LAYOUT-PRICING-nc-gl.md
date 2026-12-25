@@ -81,8 +81,7 @@ which is why the CPU slice is expensive per row.
 Caveat on every TP row: the family is routed (app/model_host/host_main.cpp:49) but its decode walk
 still issues every op on a null stream, device-synced per entry (models/glimmer/glm_model.cpp's 31 nullptr call sites;
 ref/UPSTREAM-glimmer.md:59-69), so these assume Technique 1's per-card streams land (g); the MMVQ route
-is also off by default (SAGUARO_GLM_MMVQ, tools/card_tests/rc2_window/switches.json:25-27), leaving the
-per-row GEMV (src/kernels/cuda/glimmer_linear.cu:139-154) - the rates above are the bandwidth-bound
+was also off by default (SAGUARO_GLM_MMVQ), leaving the per-row GEMV. Both are in and on since 1.4.1; the rates above are the bandwidth-bound
 floor, not today's kernel.
 
 ## 3. The two that do not exist
