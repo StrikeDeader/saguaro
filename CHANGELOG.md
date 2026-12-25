@@ -234,17 +234,20 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
 - **Muse Glimmer is several times faster.** Its weight products, output head and drafter now run on kernels made for each
   card: the T4's INT8 matrix units, the P40's INT8 dot products, the RX 9070 XT's own instructions. A decode step is
   prepared once and replayed, prompts are read 2,048 tokens at a time, and the next token is picked on the card. On
-  4 x T4 with Meta's Q4_K: one chat writes about 39 tokens a second at the default sampling, two chats about 61 together,
-  four 72 to 80, eight about 100; a code answer without thinking ran at 62-64. An 8K prompt is read at about 800 tokens a second or more.
-  `SAGUARO_GLM_MMVQ=0` and `SAGUARO_GLM_GRAPHS=0` bring the old route back; the log says so at load.
+  4 x T4 with Meta's Q4_K at the default sampling: one chat writes about 38 tokens a second, two chats 53 to 58 together,
+  four 84 to 88, eight about 90; a code answer without thinking ran at 62-64. An 8K prompt is read at about 1,150 tokens a
+  second. `SAGUARO_GLM_MMVQ=0` and `SAGUARO_GLM_GRAPHS=0` bring the old route back; the log says so at load.
 - **Muse Glimmer drafts as many tokens as pay off.** The number follows how many drafts hold and what a step costs, and the
   drafter rests while its drafts cost more than they win. `"draft_fixed": true` in the config keeps the fixed number.
 - **NemoChonk and Muse Glimmer: chats share what they have in common.** A new chat with a system prompt already read starts
   from it, also after a restart (8.5K tokens with 2.6K shared: first token after 6.7 s instead of 9.5 s on 4 x T4). Saved
   chats are read and written in the background, a stopped answer goes on where it stopped, a thinking budget now works,
-  and a chat short of memory waits for room instead of failing.
-- **Muse Glimmer: a long prompt can be read beside running answers.** `"decode_share"` in the config (0 to 1, off at 0)
-  lets the answers go on while another chat reads. Its gain is not measured yet.
+  and a chat short of memory waits for room instead of failing. 128 MiB of each card stay free past the chats, so another
+  program that takes some memory no longer ends the engine.
+- **Muse Glimmer: a long prompt is read beside running answers.** On 4 x T4 (two pairs) a 27.8K prompt took 39.5 s beside
+  an answer (about 25 s alone), and the answer went on at 19 tokens a second (34 alone); before, it nearly stood still. Among
+  several prompts the one with the least left goes first, and none waits more than about 20 s for its turn.
+  `"decode_share": 0` in the config brings the old order back.
 - **Muse Glimmer on one smaller card:** what does not fit stays in RAM and is read from there each step, as little as the
   context in use needs, instead of a refusal.
 - **See the whole setup without changing anything.** `./saguaro.sh --setup --preview` walks every question and says
