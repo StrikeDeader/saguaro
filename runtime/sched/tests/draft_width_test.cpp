@@ -63,18 +63,18 @@ const char kToolCall[] =
     "46a7776b74774e77747777e77774277a3222d7777777b71576b74677a7764b67777e77777777e77777777a3777c677673b77755p7375"
     "77777777777a6777f777777777l777777777763475k77777777774777p777777777777777g5777777777i77777777";
 
-struct Machine { double draft, bare, cell; };   // ms: the draft pass, a step without it, each further cell of a chat
+struct Machine { double draft, bare, cell, brief = 0.8; };   // ms: the draft pass, a step without it, each further cell of a chat; a short pass's share of a full one
 
 struct Replay {
-    std::vector<int> asked;   // per step
+    std::vector<int> asked;   // per step: the drafts, 0: none
     int unused = 0;           // draft passes of which the step took none
     double ms = 0;
     int tokens = 0;
 };
 
 /// The policy over chats of recorded text side by side, until the first ends; mode 0: as written, 1: always drafting,
-/// 2: never.
-Replay replay(const std::vector<std::string>& chats, const Machine& m, int mode = 0) {
+/// 2: never.  full: every proposal at its full length.
+Replay replay(const std::vector<std::string>& chats, const Machine& m, int mode = 0, bool full = false) {
     struct Chat {
         const char* s;
         std::vector<float> p;   // the recorded step's proposal,
@@ -101,14 +101,19 @@ Replay replay(const std::vector<std::string>& chats, const Machine& m, int mode 
         std::vector<DraftRates*> rates;
         for (Chat& x : c) rates.push_back(&x.rates);
         const bool ask = mode == 0 ? w.propose(rates, rows, 0) : mode == 1;
+        const int most = full ? 15 : w.ask(rates);
+        const double draft = m.draft * (most < 15 ? m.brief : 1.0);
         int width = 1;
         double ms = m.bare;
         std::vector<int> ok((size_t) rows, 0);
         if (ask) {
             std::vector<DraftWidth::RowDrafts> d;
-            for (Chat& x : c) d.push_back({std::span<const float>(x.p).subspan(std::min((size_t) x.at, x.p.size())), &x.rates});
+            for (Chat& x : c) {
+                const auto p = std::span<const float>(x.p).subspan(std::min((size_t) x.at, x.p.size()));
+                d.push_back({p.first(std::min(p.size(), (size_t) most)), &x.rates});
+            }
             width = w.choose(d, rows, 0);
-            ms += m.draft + m.cell * (width - 1);
+            ms += draft + m.cell * (width - 1);
             for (size_t i = 0; i < c.size(); ++i) {
                 const int offered = std::min((int) d[i].p.size(), width - 1), holds = c[i].holds - c[i].at;
                 ok[i] = std::min(holds, offered);
@@ -116,9 +121,9 @@ Replay replay(const std::vector<std::string>& chats, const Machine& m, int mode 
                     w.observe_row(c[i].rates, d[i].p.first(seen), std::min(holds, (int) seen));
                 w.observe_proposal(c[i].rates, ok[i], rows, rows, width, 0);
             }
-            w.observe_cost(rows, width, 0, ms, m.draft);
+            w.observe_cost(rows, width, 0, ms, draft);
         } else w.observe_undrafted(rows, 0, ms);
-        out.asked.push_back(ask);
+        out.asked.push_back(ask ? most : 0);
         out.unused += ask && width == 1;
         out.ms += ms;
         for (size_t i = 0; i < c.size(); ++i) {
@@ -224,12 +229,51 @@ int main() {
         for (int i = 0; i < 300; ++i) hopeless += i % 3 ? "a321" : "a5431";
         const Machine mac{51, 117, 8};
         const Replay before = replay({hopeless}, mac), all = replay({hopeless + kToolCall}, mac);
-        const auto asked = std::count(before.asked.begin(), before.asked.end(), 1);
+        const auto asked = before.asked.size() - std::count(before.asked.begin(), before.asked.end(), 0);
         CHECK(asked < 300 / 8 + 20);
-        CHECK(before.unused <= asked);
+        CHECK(before.unused <= (int) asked);
         const auto from = all.asked.begin() + 300;
-        CHECK(std::count(from, from + 12, 1) >= 4);
+        CHECK(std::count(from, from + 12, 0) <= 8);
         CHECK(std::count(from + 12, all.asked.end(), 0) <= 2);
+    }
+    // the length asked for, on the T4s and on a Mac with one and two chats: against always asking for all it wins on prose
+    // and loses nowhere (the mean over like machines: a replay's widths hang on small differences)
+    struct Text { std::vector<std::string> chats; double least; };
+    const Text texts[] = {{{kThinking}, 1.0}, {{kProse}, 1.0}, {{kCode}, 0.995}, {{kToolCall}, 0.995}, {{kProse, kThinking}, 1.0},
+                          {{kProse, kCode}, 0.995}, {{kCode, kToolCall}, 0.995}, {{std::string(kProse) + kCode + kProse + kToolCall}, 1.0}};
+    for (const Machine& like : {Machine{13, 46, 1.1, 0.95}, Machine{30, 105, 4}, Machine{57, 135, 14, 0.79}})
+        for (const Text& t : texts) {
+            double gain = 0, brief = 0;
+            int n = 0;
+            for (const double bare : {0.8, 1.0, 1.2})
+                for (const double cell : {0.6, 0.8, 1.0, 1.25, 1.5}) {
+                    const Machine m{like.draft, like.bare * bare, like.cell * cell, like.brief};
+                    const Replay x = replay(t.chats, m), all = replay(t.chats, m, 0, true);
+                    gain += x.tokens / x.ms / (all.tokens / all.ms);
+                    brief += (double) std::count(x.asked.begin(), x.asked.end(), 7) / (double) x.asked.size();
+                    ++n;
+                }
+            std::printf("  ask, draft %.0f x %.2f: gain %.3f, %.0f %% of the steps short\n", like.draft, like.brief, gain / n, 100 * brief / n);
+            CHECK(gain / n > t.least);
+        }
+    {   // prose is asked for short; when code follows, one short proposal that holds brings the full ones back
+        const Machine mac{30, 105, 4};
+        const Replay prose = replay({kProse}, mac), both = replay({std::string(kProse) + kCode}, mac);
+        const size_t from = prose.asked.size();
+        CHECK(std::count(prose.asked.begin() + 40, prose.asked.end(), 7) > (long) (from - 40) * 3 / 4);
+        const auto code = both.asked.begin() + (long) from;
+        CHECK(std::count(code, code + 6, 15) >= 1);
+        CHECK(std::count(code + 40, both.asked.end(), 7) == 0);   // (its first 30 steps hold 0 to 4 drafts but for two)
+    }
+    {   // one chat that needs them all: all; a narrow drafter: never more than it has
+        DraftRates calm, wide;
+        calm.longer = 0;
+        DraftRates* const c[] = {&calm, &wide};
+        CHECK(DraftWidth(2, 16).ask(std::span(c, 1)) == 7);
+        CHECK(DraftWidth(2, 16).ask(c) == 15);
+        CHECK(DraftWidth(2, 4).ask(std::span(c, 1)) == 3);
+        calm.resting = true;
+        CHECK(DraftWidth(2, 16).ask(std::span(c, 1)) == 15);
     }
     {   // the steps to expect: one chat's first, up to the full width, each once and in range
         auto s = DraftWidth::shapes(2, 16);

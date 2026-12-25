@@ -48,7 +48,8 @@ struct HostConfig {
     sample::WindowPicker* picker = nullptr;   // picks on the head's card (the caller's; null: every row on the host)
     bool check_picks = false;   // tests: the host picks every row too, a difference is logged and counted
     int lanes = 0;           // steps under way at once, at most the model's lanes() (0: those)
-    int group_min = 2;       // ... each with this many chats at least: one step over few chats beats two smaller ones
+    int group_min = 4;       // ... each with this many chats at least: on two T4 pairs one step over 6 chats beats two over 3
+                             // (103 against 95 tok/s); at 4 and at 8 chats both ways are level
     int chunk = 512;         // prompt tokens a prefill call
     // Beside decoding rows, one row's call at a time.  0: a call of about beside_ms (at least 512 tokens), then one step.
     // Above 0 (QFN: SAGUARO_BATCH_DECODE_SHARE, 0.5; 1 for its reads on a layer split): decoding gets up to this share of the

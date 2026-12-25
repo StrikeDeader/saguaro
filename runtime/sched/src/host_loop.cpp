@@ -820,9 +820,10 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
         for (Row* r : live)
             if (left_of(*r) > 0) could.push_back(&r->rates);
         const bool drafting = cfg_.fixed_draft || widths_.propose(could, R, depth);
+        const int most = cfg_.fixed_draft ? cfg_.max_draft : widths_.ask(could);
         for (int i = 0; drafting && i < R; ++i) {
             Row& r = *live[(size_t) i];
-            const int left = left_of(r);
+            const int left = std::min(left_of(r), most);
             if (left <= 0) continue;
             model::spec::DraftReq q;
             q.row.conv = r.rec->id;

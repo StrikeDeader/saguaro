@@ -9,6 +9,7 @@
 
 #include "saguaro/kernels/f16_bits.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -128,6 +129,18 @@ static float ref_bf16(uint16_t h) {
     return (float) (s ? -v : v);
 }
 
+/// The conv, norm + rope and K ring against these references: 1e-6 of the largest value, for a card sums them in FP32 (FP64
+/// runs at 1/32 rate there) while the references and the CPU backend sum in double.
+static bool near_all(const float* got, const float* want, size_t n) {
+    float top = 0, off = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(got[i])) return false;
+        top = std::max(top, std::fabs(want[i]));
+        off = std::max(off, std::fabs(got[i] - want[i]));
+    }
+    return off <= 1e-6f * top;
+}
+
 static void test_widen() {
     const uint16_t pats[] = {0x0000, 0x8000, 0x3F80, 0xBF80, 0x4000, 0xC000, 0x0001, 0x007F,
                              0x7F7F, 0xFF7F, 0x7F80, 0xFF80, 0x7C00, 0x7FC0, 0x3586, 0x3800};
@@ -188,12 +201,13 @@ static void test_conv() {
             }
             want[(size_t) r * H + (size_t) c] = (float) acc;
         }
-    CHECK(out == want, "conv side 0 differs");
+    CHECK(near_all(out.data(), want.data(), want.size()), "conv side 0 differs");
 
     // side 1 with the residual, out over resid in place
     std::vector<float> res_copy = resid;
     df2_conv(x.data(), dyn.data() + kernel * groups, 2 * kernel * groups, base.data() + kernel * H,
              res_copy.data(), res_copy.data(), rows, H, group, kernel, nullptr);
+    std::vector<float> with_resid(res_copy.size());
     for (int64_t r = 0; r < rows; ++r)
         for (int64_t c = 0; c < H; ++c) {
             double acc = 0.0;
@@ -203,10 +217,9 @@ static void test_conv() {
                                 dyn[(size_t) r * 2 * kernel * groups + kernel * groups + o * groups + c / group];
                 acc += (double) w * (double) x[(size_t) (r - o) * H + (size_t) c];
             }
-            const float v = (float) acc + resid[(size_t) r * H + (size_t) c];
-            CHECK(res_copy[(size_t) r * H + (size_t) c] == v, "conv side 1 + resid differs at %lld/%lld",
-                  (long long) r, (long long) c);
+            with_resid[(size_t) r * H + (size_t) c] = (float) acc + resid[(size_t) r * H + (size_t) c];
         }
+    CHECK(near_all(res_copy.data(), with_resid.data(), with_resid.size()), "conv side 1 + resid differs");
     // a single tap: the block's front row is the input row itself (base + dyn at tap 0)
     std::vector<float> one((size_t) H);
     for (int64_t c = 0; c < H; ++c) one[(size_t) c] = x[(size_t) c];
@@ -269,7 +282,7 @@ static void test_norm_rope() {
             }
         }
     }
-    CHECK(qo == want, "norm_rope q differs");
+    CHECK(near_all(qo.data(), want.data(), want.size()), "norm_rope q differs");
     for (int64_t r = 0; r < rows; ++r) {
         const float* tb = tab.data() + (size_t) r * HD;
         for (int64_t h = 0; h < kh; ++h) {
@@ -281,7 +294,7 @@ static void test_norm_rope() {
                 wk[(size_t) i] = v0 * c - v1 * s;
                 wk[(size_t) (HD / 2 + i)] = v0 * s + v1 * c;
             }
-            CHECK(std::memcmp(ko.data() + ((size_t) r * kh + h) * HD, wk.data(), HD * 4) == 0,
+            CHECK(near_all(ko.data() + ((size_t) r * kh + h) * HD, wk.data(), (size_t) HD),
                   "norm_rope k differs at row %lld head %lld", (long long) r, (long long) h);
         }
     }
@@ -317,7 +330,7 @@ static void test_kv_ring() {
                         vin.data() + ((size_t) r * heads + h) * HD, HD * 4);
         }
     }
-    CHECK(kring == wk, "kv ring K differs");
+    CHECK(near_all(kring.data(), wk.data(), wk.size()), "kv ring K differs");
     CHECK(vring == wv, "kv ring V differs");
 }
 

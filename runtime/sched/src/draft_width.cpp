@@ -22,6 +22,9 @@ constexpr int kMemory = 24;              // the proposals a chat's gain is avera
 constexpr int kRestMemory = 6;           // ... and while the drafter rests: one ask that wins much brings it back
 constexpr double kAskCost = 0.05;        // a resting drafter is asked as often as this share of the steps' time allows
 constexpr int kAskLeast = 4, kAskMost = 16;   // ... in steps
+constexpr int kShortWidth = 8;           // a short proposal fills this width (one of kWidths): the drafter's last layer and head run its rows only
+constexpr double kLongAlpha = 0.125;     // EMA weight of a proposal in the share that held all of a short one
+constexpr double kLongLeast = 0.05;      // ... and the share from which the proposals are full: each one cut costs a step
 constexpr double kGain = 1.01;           // a wider window must win by this much
 
 // The widths a step runs at, and the widest: each (rows x width) shape costs the model a graph, so not every width is one.
@@ -67,10 +70,16 @@ bool DraftWidth::propose(std::span<DraftRates* const> chats, int step_rows, long
     return ask;
 }
 
+int DraftWidth::ask(std::span<DraftRates* const> chats) const {
+    const bool all = std::any_of(chats.begin(), chats.end(), [](const DraftRates* r) { return r->resting || r->longer >= kLongLeast; });
+    return (all ? max_width_ : std::min(kShortWidth, max_width_)) - 1;
+}
+
 void DraftWidth::observe_proposal(DraftRates& own, int extra, int asked, int step_rows, int width, long long depth) const {
     const double bare = bare_ms(step_rows, depth);
     const double won = extra * bare / std::max(1, step_rows) - (cost_ms(step_rows, width, depth) - bare) / std::max(1, asked);
     own.asked += 1;
+    own.longer += kLongAlpha * ((extra >= kShortWidth - 1 ? 1.0 : 0.0) - own.longer);
     own.won += (won - own.won) / std::min(own.asked, own.resting ? kRestMemory : kMemory);
 }
 
