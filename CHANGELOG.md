@@ -216,6 +216,14 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
 - **The KL compare tool warns about an unfinished reference.** Comparing an engine run against a BF16 reference whose
   own run crashed part way now prints a warning: `tools/qfn/kl.py compare` says the reference is marked partial and
   covers only the prompts it holds, so the scores and the ranking are over that incomplete set.
+- **Mac: the 2 s memory report no longer over-reports while the expert arena grows.** The report composes the
+  kernel's region walk and the Ledger's copy of the records at two instants; an arena grow or give-way landing
+  between them (a region mapped, a record moved) made the report count bytes the copy did not know - one 12-23
+  run's report stood 2039 MiB over the real footprint while the arena grew back 790 slots, holding 20 untagged
+  regions with records=0, and was right again 6 s later. The report now carries a change counter around its whole
+  take: an arena move during it re-takes the report (at most 3 takes), and an arena that never stands still keeps
+  the last good report and says so (`mem.report_skipped`). No lock is held over the walk - an answer never waits
+  for a report.
 
 ### Saguaro 1.4.0-beta (prerelease)
 

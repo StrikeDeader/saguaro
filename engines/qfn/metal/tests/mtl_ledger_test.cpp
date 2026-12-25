@@ -337,6 +337,159 @@ void test_set_overhead() {
     check(driver == 7, "set_overhead: another name is its own row");
 }
 
+// ---- ledger-report-race-141: the report's gate ------------------------------------------------------------------
+//
+// The 12-23 Mac run: one 2 s memory report was 2039 MiB over the real footprint while the expert arena grew
+// back 790 slots - it held 20 untagged 128 MiB regions with records=0, and 6 s later it was right again.  The
+// report (window.cpp's mem_report_once) composes the kernel's region walk and the records' copy at two
+// instants; the tests below drive that composition on Linux with a fake walk (the real walk is macOS's
+// mac_untagged_regions - this file IS the Linux path the gate runs on: the counter, the gate and the check
+// are platform-free) that changes the arena in the middle of the walk.  The old, ungated composition shows
+// the gap; the gated take re-takes and does not.
+
+void test_report_gate() {
+    lr::use(nullptr);
+    lr::use_probe(all_charged);
+    FakeContext cx;
+    using R = lr::Region;
+    const uintptr_t A = 0x7100000000ull, B = 0x7200000000ull, C = 0x7300000000ull, D = 0x7400000000ull;
+    const uint64_t M = 1ull << 20, HEAD = 256 * M, TAIL = 128 * M;   // TAIL: the 12-23 report's regions' size
+
+    // ---- the counter moves with the records and the arena's regions --------------------------------------------
+    const uint64_t c0 = lr::change_count();
+    mtl::Buffer pin = cx.alloc(4096, Owner::weights);
+    check(lr::change_count() == c0 + 1, "gate: a record in moves the counter");
+    cx.free(pin);
+    check(lr::change_count() == c0 + 2, "gate: a record out moves the counter");
+    lr::note_region_change();
+    check(lr::change_count() == c0 + 3, "gate: the arena's region move moves the counter");
+    check(!lr::note_free((void*) 0xfeedface), "gate: an unknown handle is not found");
+    check(lr::change_count() == c0 + 3, "gate: a no-op un-record moves nothing");
+    lr::fallback().set_overhead(Where::unified, 0, "gate_probe", 1);
+    check(lr::change_count() == c0 + 3, "gate: the report's own overhead writes do not move it (they are the report's)");
+    (void) lr::settle();
+    const uint64_t c1 = lr::change_count();
+    (void) lr::settle();
+    check(lr::change_count() == c1, "gate: a settle that moved nothing moves nothing");
+
+    // ---- the old code shows the gap: a region mapped after the copy (grow_back's order) -------------------------
+    // The chunk's record covers the 256 MiB head; the arena's grow has mapped the 128 MiB tail and its pages
+    // are charged, but the rewrap that would record the tail has not landed.  The walk (the kernel's view)
+    // holds both regions; the records' copy (check_regions' snapshot) knows only the head - exactly the
+    // interleaving the ungated report could hit.  The tail reads as an untagged region with records=0 and its
+    // charged bytes are booked as unrecorded: the 12-23 report's shape, and its 2039 MiB of over-report.
+    mtl::Buffer chunk = cx.wrap((void*) A, HEAD, Owner::experts);
+    {
+        std::vector<R> walked = {R{A, A + HEAD, HEAD, HEAD}, R{A + HEAD, A + HEAD + TAIL, TAIL, TAIL}};
+        uint64_t unrec = 0;
+        const auto bad = lr::check_regions(walked, 64 * M, &saguaro::mem::owner_name, &unrec);
+        check(unrec == TAIL, "gate/old: the tail the copy does not know is booked as unrecorded - the gap");
+        check(bad.size() == 1 && bad[0].records == 0 && bad[0].biggest == "unrecorded",
+              "gate/old: the region shows records=0, named unrecorded - the 12-23 report's shape");
+    }
+    // the grow lands: the rewrap moves the record over head + tail (the counter with it)
+    cx.rewrap(chunk, HEAD + TAIL);
+
+    // ---- the new code does not: the gated take, the fake walk changing the arena in the middle ------------------
+    // The walk emits the head, the arena maps the tail mid-walk (grow_back's mmap seat: the region change),
+    // and the walk emits the tail.  The first take's copy cannot know the tail - the ungated report would
+    // publish exactly the gap above - but the counter moved, so the gate re-takes; the second take lands the
+    // grow's rewrap first, and the third (the rewrap's own moves also landed inside the second take) is of a
+    // settled arena: consistent, and the report it would publish is right.
+    mtl::Buffer chunk2 = cx.wrap((void*) B, HEAD, Owner::kv);
+    int takes = 0;
+    uint64_t unrec1 = 0, unrec = 0;
+    std::vector<lr::Mismatch> bad1, bad;
+    uint64_t attempts = 0;
+    const bool quiet = lr::take_if_quiet(
+        [&] {
+            ++takes;
+            std::vector<R> walked{R{B, B + HEAD, HEAD, HEAD}};
+            if (takes == 1) {
+                lr::note_region_change();   // (grow_back's mmap landed mid-walk: the tail is mapped and charged)
+            } else if (takes == 2) {
+                cx.rewrap(chunk2, HEAD + TAIL);   // (the grow's rewrap lands before the next take's copy)
+            }
+            walked.push_back(R{B + HEAD, B + HEAD + TAIL, TAIL, TAIL});   // the walk's view: the tail is there
+            bad = lr::check_regions(walked, 64 * M, &saguaro::mem::owner_name, &unrec);
+            if (takes == 1) {
+                unrec1 = unrec;
+                bad1 = bad;
+            }
+            return true;
+        },
+        lr::kReportTries, &attempts);
+    check(unrec1 == TAIL && bad1.size() == 1 && bad1[0].records == 0,
+          "gate/new: the first take DID see the gap (the fake walk changed the arena in it)");
+    check(quiet, "gate/new: the gated take re-took until the arena stood still");
+    check(attempts == (uint64_t) lr::kReportTries, "gate/new: bounded - the takes ran, the last one published");
+    check(unrec == 0 && bad.empty(), "gate/new: the published take is consistent - no gap, no records=0 region");
+
+    // ---- one clean re-take: the whole grow lands inside the first take ------------------------------------------
+    // Both halves (the region and the record) move during the first take: its own result is already
+    // consistent, but the counter moved - the gate still re-takes once and publishes the stable second take.
+    mtl::Buffer chunk4 = cx.wrap((void*) D, HEAD, Owner::scratch);
+    int takes2 = 0;
+    uint64_t unrec2 = 0, attempts2 = 0;
+    std::vector<lr::Mismatch> bad2;
+    const bool quiet2 = lr::take_if_quiet(
+        [&] {
+            ++takes2;
+            if (takes2 == 1) {
+                lr::note_region_change();
+                cx.rewrap(chunk4, HEAD + TAIL);
+            }
+            const std::vector<R> walked{R{D, D + HEAD + TAIL, HEAD + TAIL, HEAD + TAIL}};
+            bad2 = lr::check_regions(walked, 64 * M, &saguaro::mem::owner_name, &unrec2);
+            return true;
+        },
+        lr::kReportTries, &attempts2);
+    check(quiet2 && takes2 == 2 && attempts2 == 2, "gate/new: a move during one take re-takes once");
+    check(unrec2 == 0 && bad2.empty(), "gate/new: the re-taken report is consistent");
+
+    // ---- the other order: a record taken away before the walk (give_way's order) --------------------------------
+    // The chunk's rewrap (the give-way's first half) has landed - the record shrank to the head - but the
+    // kernel still charges the full region (the tail's drop is the second half, not done).  The walk sees
+    // bytes the record no longer covers: booked under charged by the tail.  The gate re-takes; the second
+    // walk is of the dropped tail's absence and the report is consistent.
+    mtl::Buffer chunk3 = cx.wrap((void*) C, HEAD + TAIL, Owner::other);
+    int takes3 = 0;
+    uint64_t unrec3 = 0, attempts3 = 0;
+    std::vector<lr::Mismatch> bad3;
+    const bool quiet3 = lr::take_if_quiet(
+        [&] {
+            ++takes3;
+            if (takes3 == 1) cx.rewrap(chunk3, HEAD);   // (give_way's rewrap lands mid-take: the record shrinks)
+            R full{C, C + HEAD + TAIL, HEAD + TAIL, HEAD + TAIL};
+            if (takes3 > 1) { full.hi = C + HEAD; full.charged = HEAD; full.resident = HEAD; }   // (the tail's drop completed)
+            bad3 = lr::check_regions({full}, 64 * M, &saguaro::mem::owner_name, &unrec3);
+            return true;
+        },
+        lr::kReportTries, &attempts3);
+    check(takes3 == 2 && bad3.empty() && unrec3 == 0 && quiet3,
+          "gate/new: the record-taken-away order re-takes once and publishes consistently");
+    check(attempts3 == 2, "gate/new: the give-way order needed exactly the two takes");
+
+    // ---- the arena never stands still: the gate gives up (the report keeps its last good one and says so) --------
+    uint64_t attempts4 = 0;
+    const bool never = lr::take_if_quiet([&] { lr::note_region_change(); return true; }, lr::kReportTries, &attempts4);
+    check(!never && attempts4 == (uint64_t) lr::kReportTries,
+          "gate/new: churn through every take answers false - the report keeps its last good one");
+
+    // ---- a take that failed is not churn: the gate answers at once ------------------------------------------------
+    uint64_t attempts5 = 0;
+    const bool failed = lr::take_if_quiet([&] { return false; }, lr::kReportTries, &attempts5);
+    check(!failed && attempts5 == 1, "gate/new: a failed take (the walk could not run) is answered at once");
+
+    cx.free(chunk);
+    cx.free(chunk2);
+    cx.free(chunk3);
+    cx.free(chunk4);
+    check(lr::owner_bytes(Owner::experts) == 0 && lr::owner_bytes(Owner::kv) == 0 &&
+              lr::owner_bytes(Owner::other) == 0 && lr::owner_bytes(Owner::scratch) == 0,
+          "gate: the test's arena left nothing booked");
+}
+
 }  // namespace
 
 int main() {
@@ -350,6 +503,7 @@ int main() {
     test_resident_booking();
     test_set_overhead();
     test_region_check();
+    test_report_gate();
     test_real_probe();
     test_settle_race();
     std::printf("mtl_ledger_test: %d checks OK\n", checks);

@@ -34,6 +34,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -168,6 +169,52 @@ inline Tag tag_of(Owner owner) {
     return Tag{owner, kNoConv, kDev, kNoNode};
 }
 
+// ---- the change counter and the report's gate (ledger-report-race-141) --------------------------------------
+//
+// The 12-23 Mac run: one 2 s memory report was 2039 MiB over the real footprint while the expert arena grew
+// back 790 slots - it held 20 untagged 128 MiB regions with records=0, and 6 s later it was right again.
+// The report composes two views at two instants: the kernel's region walk (mac_memory.hpp's
+// mac_untagged_regions, hundreds of ms over a big process) and the records' copy (the tracked() snapshot
+// check_regions takes, and the Ledger's table the mem rows read).  An arena move between them - a region
+// mapped after the copy (grow_back mmaps the tail, THEN rewraps the record over it), or a record taken
+// away before the walk (give_way rewraps, then drops the tail; a free un-records before the release, F2) -
+// leaves the walk seeing bytes the copy does not know: regions with records=0, their charged bytes booked
+// as unrecorded (host_untagged), the report over by their sum.
+//
+// The fix is a counter, not a lock: every record move below bumps it, and the arena bumps it alongside its
+// raw region mappings (stream.cpp's give_way / grow_back / make_arena / standalone_region).  The report
+// reads the counter around its whole take (walk + copy + table); a move during the take means the views
+// are not of one instant - it re-takes, bounded, then keeps the last good report and says so.  No lock is
+// held over the walk: an answer must never wait for a report (the counter is one atomic, and the takes
+// run on the reporter thread alone).
+inline std::atomic<uint64_t>& change_seq() {
+    static std::atomic<uint64_t> s{0};
+    return s;
+}
+inline uint64_t change_count() { return change_seq().load(std::memory_order_acquire); }
+inline void bump_change() { change_seq().fetch_add(1, std::memory_order_acq_rel); }
+// The arena's raw region mappings (stream.cpp's mmap / munmap / MAP_FIXED seats): a region can move before
+// its record does (grow_back maps, then rewraps) or after (give_way rewraps, then drops the tail), so the
+// mapping itself - not only the record - moves the counter.
+inline void note_region_change() { bump_change(); }
+
+// The report's take under the gate: `take` composes the region walk and the records' copy; the counter is
+// read around it and a move during it re-takes, at most `tries` takes (kReportTries by default).  False
+// when the take itself failed (the walk could not run - not churn), or when the arena never stood still
+// through the takes: the report then keeps its last good one and says so.  `attempts` (optional): the
+// takes run, for the test and the skip's line.
+inline constexpr int kReportTries = 3;
+template <typename Fn>
+bool take_if_quiet(Fn&& take, int tries = kReportTries, uint64_t* attempts = nullptr) {
+    for (int i = 1; i <= tries; ++i) {
+        if (attempts != nullptr) *attempts = (uint64_t) i;
+        const uint64_t c0 = change_count();
+        if (!take()) return false;
+        if (change_count() == c0) return true;
+    }
+    return false;
+}
+
 // Record one allocation the caller already made (Context::alloc / alloc_lazy / wrap, after the MTLBuffer
 // exists): the buffer's handle keys the record (its free finds it), the bytes go into the Ledger under the
 // owner.  A null handle or zero bytes records nothing (an empty Buffer has nothing to count).
@@ -179,6 +226,7 @@ inline void note_alloc(void* handle, size_t bytes, Owner owner) {
     if (handle == nullptr || bytes == 0) return;
     std::lock_guard lock(tracked_mu());
     tracked()[handle] = Record{bytes, owner};
+    bump_change();   // (the report's gate: the records moved - ledger-report-race-141)
     (void) ledger().note_alloc(Where::unified, kDev, kNoNode, bytes, tag_of(owner));
 }
 
@@ -193,6 +241,7 @@ inline bool note_free(void* handle) {
     if (it == tracked().end()) return false;
     const Record r = it->second;
     tracked().erase(it);
+    bump_change();   // (the report's gate: the records moved - ledger-report-race-141)
     if (r.bytes > 0) (void) ledger().note_free(Where::unified, kDev, kNoNode, r.bytes, tag_of(r.owner));
     return true;
 }
@@ -210,6 +259,7 @@ inline void note_alloc_resident(void* handle, const void* ptr, size_t bytes, Own
     const size_t booked = (size_t) probe()(ptr, bytes);
     std::lock_guard lock(tracked_mu());
     tracked()[handle] = Record{booked, owner, ptr, bytes};
+    bump_change();   // (the report's gate: the records moved - ledger-report-race-141)
     if (booked > 0) (void) ledger().note_alloc(Where::unified, kDev, kNoNode, booked, tag_of(owner));
 }
 
@@ -235,6 +285,7 @@ inline uint64_t settle() {
         Record& r = it->second;
         if (p.now > r.bytes) (void) ledger().note_alloc(Where::unified, kDev, kNoNode, p.now - r.bytes, tag_of(r.owner));
         if (p.now < r.bytes) ledger().note_free(Where::unified, kDev, kNoNode, r.bytes - p.now, tag_of(r.owner));
+        if (p.now != r.bytes) bump_change();   // (the report's gate: the records moved - ledger-report-race-141; a settle that moved nothing moves nothing)
         r.bytes = p.now;
         total += p.now;
     }

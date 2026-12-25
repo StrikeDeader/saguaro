@@ -4253,9 +4253,11 @@ void window_step_facts(double* decode_s, double* prefill_s, uint64_t* stalls) {
 // MU-1 (the P3 exit): the ledger reconciled against phys_footprint - on the reporter thread, never the serve thread.
 // The first cut ran it at the park tick: the resident records' mincore (the weights map and the arena, ~35 GB) and
 // the heap's region walk cost the serve loop ~20 ms a decode window (31.6 tok/s against the base's 46 - the live
-// acceptance of c0cdd93fd).  The reporter refreshes every 2 s on its own thread (settle and the walk are read-only:
-// settle CAN probe a range being munmap'd between its snapshot and its probe - safe: mincore never faults and the
-// identity re-check discards the stale move, test_settle_race pins it); the park tick prints the newest.  `mem`: the INFO mem= value (owner@unified:bytes, the overheads beside the owners), `gap`: the
+// acceptance of c0cdd93fd).  The reporter refreshes every 2 s on its own thread (settle re-measures the resident
+// records - it CAN probe a range being munmap'd between its snapshot and its probe, safe: mincore never faults and
+// the identity re-check discards the stale move, test_settle_race pins it; the walk and the records' copy are gated
+// against the arena moving through them, ledger-report-race-141, at mem_report_once below); the park tick prints
+// the newest.  `mem`: the INFO mem= value (owner@unified:bytes, the overheads beside the owners), `gap`: the
 // footprint less the ledger, `line`: the Reconciler's log line when the gap is past its bound (empty otherwise).
 namespace {
 struct MemReport {
@@ -4274,7 +4276,9 @@ MemReport& mem_report_slot() {
 // prompt region) against the resident records in each, on the reporter thread after the settle.  A region the two
 // disagree on by over 64 MiB is logged, named by its biggest record; the walk is ~450 regions and re-probes only the
 // records a region boundary cuts.  The summary line comes at most every 30 s, and at once when the mismatches change.
-void region_self_check(uint64_t footprint) {   // (also books the unrecorded untagged regions: host_untagged)
+// The lines are collected into `say` (ledger-report-race-141: the report's gate prints them only when the take was
+// quiet - a retried take must not print a report that was never published); host_untagged is booked either way.
+void region_self_check(uint64_t footprint, std::vector<std::string>& say) {
     static std::vector<saguaro::mem::MacRegion> walk;
     static std::vector<mtl::ledger_route::Region> regions;
     static std::chrono::steady_clock::time_point said{};
@@ -4299,68 +4303,117 @@ void region_self_check(uint64_t footprint) {   // (also books the unrecorded unt
     uint64_t res = 0, com = 0;
     mtl::ledger_route::booked_split(&res, &com);
     const double Mi = 1048576.0;
-    std::fprintf(stderr, "mem.region_check{untagged_regions=%zu,charged_mib=%.0f,mismatches=%zu,kernel_untagged_mib=%.0f,"
-                         "kernel_malloc_mib=%.0f,kernel_gpu_mapped_mib=%.0f,kernel_other_mib=%.0f,footprint_mib=%.0f,"
-                         "booked_resident_mib=%.0f,booked_committed_mib=%.0f}\n",
-                 regions.size(), charged / Mi, bad.size(), tot.untagged / Mi, tot.malloc / Mi, tot.gpu / Mi, tot.other / Mi,
-                 footprint / Mi, res / Mi, com / Mi);
+    {
+        char b[512];
+        std::snprintf(b, sizeof b,
+                      "mem.region_check{untagged_regions=%zu,charged_mib=%.0f,mismatches=%zu,kernel_untagged_mib=%.0f,"
+                      "kernel_malloc_mib=%.0f,kernel_gpu_mapped_mib=%.0f,kernel_other_mib=%.0f,footprint_mib=%.0f,"
+                      "booked_resident_mib=%.0f,booked_committed_mib=%.0f}\n",
+                      regions.size(), charged / Mi, bad.size(), tot.untagged / Mi, tot.malloc / Mi, tot.gpu / Mi, tot.other / Mi,
+                      footprint / Mi, res / Mi, com / Mi);
+        say.emplace_back(b);
+    }
     int n = 0;
     for (const auto& m : bad) {
         if (++n > 8) break;
-        std::fprintf(stderr, "mem.region_mismatch{range=0x%lx-0x%lx,charged_mib=%.0f,resident_mib=%.0f,booked_mib=%.0f,"
-                             "records=%d,biggest=%s}\n",
-                     (unsigned long) m.region.lo, (unsigned long) m.region.hi, m.region.charged / 1048576.0,
-                     m.region.resident / 1048576.0, m.booked / 1048576.0, m.records, m.biggest.c_str());
+        char b[320];
+        std::snprintf(b, sizeof b,
+                      "mem.region_mismatch{range=0x%lx-0x%lx,charged_mib=%.0f,resident_mib=%.0f,booked_mib=%.0f,"
+                      "records=%d,biggest=%s}\n",
+                      (unsigned long) m.region.lo, (unsigned long) m.region.hi, m.region.charged / 1048576.0,
+                      m.region.resident / 1048576.0, m.booked / 1048576.0, m.records, m.biggest.c_str());
+        say.emplace_back(b);
     }
 }
 
+// ledger-report-race-141: the take under the gate.  The report composes the kernel's region walk and the
+// records' copy at two instants (the walk alone is hundreds of ms over a big process); an arena move between
+// them - a region mapped after the copy, or a record taken away before the walk - makes the two disagree, and
+// the 12-23 run's report was 2039 MiB over the real footprint that way (20 untagged regions with records=0).
+// The change counter (mtl_ledger.hpp) is read around the whole take: a move during it re-takes (bounded), and
+// a take that never saw the arena stand still publishes nothing - the last good report stands and the skip is
+// said.  No lock is held over the walk: an answer must never wait for a report.
 void mem_report_once() {
     const auto t0 = std::chrono::steady_clock::now();
-    (void) mtl::ledger_route::settle();
+    (void) mtl::ledger_route::settle();   // (the report's own re-measure: its moves are the report's - the gate opens after it)
     auto& L = strata::mem_route::ledger();
-    uint64_t heap = 0, other = 0;
-    (void) saguaro::mem::mac_host_footprint(&heap, &other);
-    L.set_overhead(saguaro::mem::Where::unified, 0, "host_heap", heap);
-    L.set_overhead(saguaro::mem::Where::unified, 0, "host_other", other);
-    {
-        saguaro::mem::MacProcessMemory pm;
-        region_self_check(saguaro::mem::mac_task_memory(pm) ? pm.footprint : 0);   // (sets host_untagged)
+    struct Take {
+        std::string mem, line;
+        int64_t gap = 0;
+        bool checked = false;
+        std::vector<std::string> say;   // the lines this report would print, held until the gate answers
+    };
+    Take t;
+    const bool quiet = mtl::ledger_route::take_if_quiet([&t, &L] {
+        t.say.clear();
+        uint64_t heap = 0, other = 0;
+        (void) saguaro::mem::mac_host_footprint(&heap, &other);
+        L.set_overhead(saguaro::mem::Where::unified, 0, "host_heap", heap);
+        L.set_overhead(saguaro::mem::Where::unified, 0, "host_other", other);
+        {
+            saguaro::mem::MacProcessMemory pm;
+            region_self_check(saguaro::mem::mac_task_memory(pm) ? pm.footprint : 0, t.say);   // (sets host_untagged)
+        }
+        std::map<std::string, uint64_t> rows;
+        for (const auto& v : L.table().views) {
+            for (const auto& o : v.owners)
+                if (o.conv == saguaro::mem::kNoConv) rows[saguaro::mem::owner_name(o.owner)] += o.current;
+            for (const auto& [name, bytes] : v.overhead_rows) rows[name] += bytes;
+        }
+        std::string mem;
+        for (const auto& [name, bytes] : rows) {
+            if (!mem.empty()) mem += ",";
+            mem += name + "@unified:" + std::to_string(bytes);
+        }
+        t.mem = std::move(mem);
+        saguaro::mem::ProcessUse use;
+        saguaro::mem::MacProcessMemory m;
+        if (saguaro::mem::mac_task_memory(m)) {
+            use.footprint = m.footprint;
+            use.footprint_valid = true;
+        }
+        const saguaro::mem::Reconciler rec(L);
+        const saguaro::mem::ReconcileResult r = rec.reconcile(use);
+        t.gap = r.footprint_gap;
+        t.line = r.footprint_over_bound ? r.log_line : std::string();
+        t.checked = r.footprint_checked;
+        return true;
+    });
+    if (!quiet) {
+        // the arena moved through every take: the last good report stands (window_mem_report keeps serving it,
+        // /metrics and the park tick with it) and the skip is said - at most every 30 s, the churn's own pace.
+        static std::chrono::steady_clock::time_point skip_said{};
+        static bool skip_init = false;
+        const auto now = std::chrono::steady_clock::now();
+        if (!skip_init || now - skip_said >= std::chrono::seconds(30)) {
+            skip_init = true;
+            skip_said = now;
+            std::fprintf(stderr,
+                         "mem.report_skipped{takes=%d,the arena moved through the report} - the last good report "
+                         "stands, INFO mem= is not refreshed\n",
+                         mtl::ledger_route::kReportTries);
+        }
+        return;
     }
-    std::map<std::string, uint64_t> rows;
-    for (const auto& v : L.table().views) {
-        for (const auto& o : v.owners)
-            if (o.conv == saguaro::mem::kNoConv) rows[saguaro::mem::owner_name(o.owner)] += o.current;
-        for (const auto& [name, bytes] : v.overhead_rows) rows[name] += bytes;
-    }
-    std::string mem;
-    for (const auto& [name, bytes] : rows) {
-        if (!mem.empty()) mem += ",";
-        mem += name + "@unified:" + std::to_string(bytes);
-    }
-    saguaro::mem::ProcessUse use;
-    saguaro::mem::MacProcessMemory m;
-    if (saguaro::mem::mac_task_memory(m)) {
-        use.footprint = m.footprint;
-        use.footprint_valid = true;
-    }
-    const saguaro::mem::Reconciler rec(L);
-    const saguaro::mem::ReconcileResult r = rec.reconcile(use);
     MemReport& out = mem_report_slot();
-    std::lock_guard<std::mutex> lk(out.mu);
-    out.mem = mem;
-    out.gap = r.footprint_gap;
-    out.line = r.footprint_over_bound ? r.log_line : std::string();
-    out.have = r.footprint_checked;
-    out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    ++out.seq;
+    {
+        std::lock_guard<std::mutex> lk(out.mu);
+        out.mem = t.mem;
+        out.gap = t.gap;
+        out.line = t.line;
+        out.have = t.checked;
+        out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        ++out.seq;
+    }
+    for (const std::string& s : t.say) std::fputs(s.c_str(), stderr);
     // the report goes out from here, not at the serve loop's park tick: a 100K prompt read has no park tick for
     // minutes, and /metrics' gap then stood still at its pre-read value (round 3's live run: 35 samples, one figure).
     // An INFO after READY is the engine's fact whatever the thread (protocol_write: one write, the line whole).
-    if (r.footprint_checked)
-        strata::platform::protocol_printf("INFO mem=%s saguaro_reconcile_footprint_gap_bytes=%lld\n", mem.c_str(),
-                                          (long long) r.footprint_gap);
+    if (t.checked)
+        strata::platform::protocol_printf("INFO mem=%s saguaro_reconcile_footprint_gap_bytes=%lld\n", t.mem.c_str(),
+                                          (long long) t.gap);
     else
-        strata::platform::protocol_printf("INFO mem=%s\n", mem.c_str());
+        strata::platform::protocol_printf("INFO mem=%s\n", t.mem.c_str());
 }
 }  // namespace
 bool window_mem_report(std::string& mem, int64_t* gap, std::string& line, uint64_t* seq) {

@@ -470,6 +470,7 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
     for (uint64_t b : csize) {   // anonymous memory wrapped no-copy: a prompt's buffers can alias a region of it
         void* m = mmap(nullptr, (size_t) b, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
         if (m == MAP_FAILED) { err = "metal stream: cannot map the arena"; return false; }
+        mtl::ledger_route::note_region_change();   // (the report's gate: a region joined the process - ledger-report-race-141)
         chunks_.push_back(cx.wrap(m, (size_t) b, saguaro::mem::Owner::experts));
         arena_bytes_ += b;
     }
@@ -780,6 +781,7 @@ uint8_t* ExpertStream::standalone_region(uint64_t bytes) {
     const uint64_t sz = (bytes + PAGE - 1) / PAGE * PAGE;
     void* m = mmap(nullptr, (size_t) sz, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     if (m == MAP_FAILED) return nullptr;
+    mtl::ledger_route::note_region_change();   // (the report's gate: a region joined the process - ledger-report-race-141)
     region_slots_.clear();
     region_ = (uint8_t*) m;
     region_bytes_ = 0;   // fresh zero pages; nothing in the arena to empty
@@ -906,6 +908,10 @@ uint64_t ExpertStream::give_way(uint64_t bytes, int* experts, bool by_size) {
                     munmap(p + end, (size_t) (old - end));
                     tail_held_[(size_t) c] = 0;
                 }
+                // (the report's gate: the tail left the process's regions - or tried to.  The rewrap above
+                // already moved the records; this move is the regions' half, so a report whose walk ran
+                // between the two re-takes instead of publishing the tail as unrecorded - ledger-report-race-141)
+                mtl::ledger_route::note_region_change();
             }
         }
         given_ += given;
@@ -943,6 +949,11 @@ uint64_t ExpertStream::grow_back(const std::function<bool(uint64_t)>& room, int*
             // takes only what it gets (the old rule) - and says so, the line the P3 exit's run never had.
             const int fixed = tail_held_[(size_t) c] ? MAP_FIXED : 0;
             void* m = mmap(p + b.bytes, (size_t) want, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | fixed, -1, 0);
+            // (the report's gate: the tail joined the process's regions BEFORE the rewrap below records it -
+            // a report whose walk ran in between would see the tail with no record over it (the 12-23
+            // report's regions with records=0); the mapping itself moves the counter, so the report re-takes
+            // - ledger-report-race-141)
+            mtl::ledger_route::note_region_change();
             if (m != (void*) (p + b.bytes)) {   // the address range past the chunk is taken: it stays as it is
                 if (m != MAP_FAILED) munmap(m, (size_t) want);
                 std::fprintf(stderr, "strata metal stream: the expert arena cannot grow back %.2f GB at its chunk %d: the "
