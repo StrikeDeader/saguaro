@@ -542,6 +542,15 @@ EXC_TEXT = [
     ("models/qfn/tests/qfn_store_test.cpp", re.compile(r"strata::")),                              # the store test loads the QFN engine's real strata::core::qwen4_35b_a3b geometry
     ("tests/chain_load_test.cpp", re.compile(r"strata::")),                                        # pins the Metal engine's real strata::metal_engine chain symbols (ChainHcSrc / ModelFile / ModelTensor, chain_span / chain_moe_rebase / chain_chunk_of)
     ("tools/test_stdout_lint.py", re.compile(r"strata::")),                                        # the lint's fixture quotes the engine's real strata::platform::protocol_printf / protocol_write lines
+    # ranks-docs-names-141 step 3 (PLAN-ranks-docs-names-141): models/qfn - OUR tree's QFN family seat - compiles
+    # against the engine's real headers (models/qfn/CMakeLists.txt's -I engines/qfn/include; the engine keeps
+    # namespace strata::, INTERNAL_SKIP_PATHS below), so every strata:: below IS the engine's real declaration
+    # (strata::core::ModelGeometry / geometry_from_gguf / qwen4_35b_a3b, strata::GgufFile, strata::model_family,
+    # strata::ModelFamily) and no maya::core:: twin exists: a strata->maya pass would name namespaces that are
+    # not declared anywhere and break the build.  The exception list, not a reword - the way every entry above
+    # does it.  Kept, reported by --check.  One-line reason per entry
+    ("models/qfn/qfn_spec.hpp", re.compile(r"strata::")),                # the engine's real strata::core::ModelGeometry / strata::GgufFile / strata::model_family (family_layout.hpp, geometry.hpp, gguf_reader.hpp, model_family.hpp)
+    ("models/qfn/tests/qfn_spec_test.cpp", re.compile(r"strata::")),     # checks the engine's real strata::core::qwen4_35b_a3b / ModelGeometry shapes against the declaration
 ]
 # (the header folders' own rename, rename_folders.py: an exception for a header holds at its new place too)
 EXC_TEXT += [("include/saguaro/" + p[len("include/maya/"):], rx) for p, rx in EXC_TEXT if p.startswith("include/maya/")]

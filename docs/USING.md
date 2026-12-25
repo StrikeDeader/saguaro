@@ -34,6 +34,15 @@ Back to the [README](../README.md).
   at once, an answer being written takes it at its next pause point or from its next turn where the engine cannot
   pause - and a key may not raise a conversation above its own ceiling. Details:
   [SETTINGS.md](SETTINGS.md).
+- **Ranks:** a finer queue order than the three levels: a request can ask `"rank": 0-9` - the body field or the
+  `X-Saguaro-Rank` header, the body winning (the Ollama routes `/api/chat` and `/api/generate` read the header
+  only) - and waiting requests are ordered by rank, highest first; a waiting
+  request's rank rises slowly the longer it waits, and rank 0 runs only while nothing else runs or waits. A key's
+  `"max_rank"` and the run config's `"rank_ceiling"` cap what a request may ask: a higher ask is lowered, never
+  refused; anything that is not an integer 0-9 is a 400. A request that names no rank
+  takes its level's (high 8, normal 5, low 2, under the same ceiling); the levels keep their own step-aside
+  behaviour. Running answers share speed by rank only with `SAGUARO_RANK_SHARE=1`.
+  Details and an example: [SETTINGS.md](SETTINGS.md).
 - **Responses API:** `/v1/responses` supports text/image conversations, streaming, function tool calls,
   schema-validated output, background tasks with cancellation/replay, and optional shared in-memory history
   (`store:true`, `previous_response_id`). Responses are not stored by default. Options and limits:
@@ -163,7 +172,9 @@ high, xhigh or max`, DeepSeek also takes its 1-100 budget as a number -, the sam
 `repeat_penalty`), `penalty_last_n` (`repeat_last_n`), `logit_bias` (an engine that applies biases; a Qwen batch slot takes up to one entry per token id - a standing ban of a whole script included), `logprobs`
 with `top_logprobs` 0-20 (an engine that reports them: the ones `/health`'s capabilities count), `ignore_eos`
 (runs to `max_tokens`, [SETTINGS.md](SETTINGS.md#writing-to-max_tokens-ignore_eos)), `priority` (and the
-`X-Saguaro-Priority` header, which a body field beats), `max_wait_s` (and the `X-Saguaro-Max-Wait` header, which
+`X-Saguaro-Priority` header, which a body field beats), `rank` (and the `X-Saguaro-Rank` header, which a body
+field beats; an integer 0-9, the request's queue rank under its key's ceiling - [SETTINGS.md](SETTINGS.md)),
+`max_wait_s` (and the `X-Saguaro-Max-Wait` header, which
 a body field beats; the Ollama routes `/api/chat` and `/api/generate` read the header only: the seconds this request
 may wait for its turn - when they run out the answer is a 503 whose code is `wait_expired`, one the client may retry;
 without one a waiting request has no deadline, and its stream carries heartbeats saying what it waits for. It is not
@@ -209,7 +220,7 @@ heartbeats and keep the 503 that names the reason.
 `input_schema`) and `tool_choice` (`{"type": "none" | "any"}`, or `{"type": "tool", "name": ...}`), the thinking
 as `thinking: {"type": "disabled"}` or `{"type": "enabled", "budget_tokens": N}` (under 2K of budget asks Low,
 under 8K High, else Max) or `output_config: {"effort": "low" | "medium" | "high"}`, and `priority` /
-`X-Saguaro-Priority` like the OpenAI route.
+`X-Saguaro-Priority`, `rank` / `X-Saguaro-Rank` like the OpenAI route.
 
 ```bash
 curl -s localhost:8080/v1/messages -H "x-api-key: $KEY" \
@@ -226,7 +237,7 @@ curl -s localhost:8080/v1/messages -H "x-api-key: $KEY" \
 `["reasoning.encrypted_content"]` is accepted only with `reasoning.effort` `"none"`), `stream`, `store`,
 `previous_response_id`, `background` (with `store: true`; then cancel and replay are above), `metadata` (16
 string pairs), `prompt_cache_key`, `client_metadata`, `text` (JSON-schema-validated output), `truncation` (only
-`disabled`), `service_tier` (only `auto` - OpenAI's billing tier, nothing like `priority`), `priority` and
+`disabled`), `service_tier` (only `auto` - OpenAI's billing tier, nothing like `priority`), `priority`, `rank` and
 `turbo`. Any other field is a 400 that names it - the [RESPONSES.md](RESPONSES.md) list is what it takes.
 
 ```bash

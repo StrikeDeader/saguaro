@@ -94,8 +94,8 @@ class StdoutLintTest(unittest.TestCase):
                 "void f() {",
                 "    std::fprintf(stderr, \"hi\\n\");",
                 "    std::fputs(\"hi\", stderr);",
-                "    strata::platform::protocol_printf(\"ERR %s\\n\", \"x\");",
-                "    strata::platform::protocol_write(buf.data(), buf.size());",
+                "    maya::platform::protocol_printf(\"ERR %s\\n\", \"x\");",
+                "    maya::platform::protocol_write(buf.data(), buf.size());",
                 "}",
                 "",
             ]))

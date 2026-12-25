@@ -425,6 +425,43 @@ stream (`strata_conv`, which only the app's own chats are sent), so what either 
 choice that no longer has a row to set - the conversation left the server's memory - is a 404 the page says out
 loud; the chat's next turn starts a new one.
 
+**Request rank** (`rank`). A request can ask for a finer queue order than the three levels: the body field
+`"rank"` - an integer 0-9, the default 5 - or the `X-Saguaro-Rank` header, where the body wins when a request
+sends both. A value that is not an integer 0-9 - a fraction, a word, a bool, anything outside 0-9 - is a 400 that
+names the field. Every API reads the header: `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/api/chat`
+and `/api/generate`. The body field works on the three `/v1` routes; on the two Ollama routes `/api/chat` and
+`/api/generate` it is dropped - there the header is the only way to set the rank, and a body value neither takes
+effect nor is a 400.
+
+What a rank does today: waiting requests are ordered by rank - the highest rank waiting is admitted next, first
+come first served inside one rank - and a waiting request's rank rises slowly with its wait (one step per 60 s of
+waiting, up to three steps above its base and never past 9; rank 0 never rises), so a long-waiting request climbs
+toward the ranks above it. Rank 0 means "idle time only": a rank-0 request is admitted only when nothing else is
+running or waiting AND no rank 1 or higher request has finished in the last `SAGUARO_PRIORITY_IDLE_S` seconds
+(the same grace the low level's idle rule uses; default 5, `0` = no grace) - it is held, never refused for
+waiting. Ranks order who is admitted next. They share speed between running answers only with `SAGUARO_RANK_SHARE=1`
+(off by default, the Qwen engine).
+
+The ceiling: a request may LOWER its rank, never raise it past its principal's ceiling - the key's `"max_rank"`
+(an `"api_key"` entry may carry it like `max_priority`, see *A key's own priority* above), else the run config's
+`"rank_ceiling"` (int 0-9, default 5; a bad value refuses to start the server), else 5. A higher ask is lowered
+to the ceiling and the log says so once per key (`[saguaro] rank 8 asked, kept to the ceiling 2 for key
+ 'agents'`); a lower ask is kept. How the ranks and the levels relate: a request that names
+no rank takes its level's - high 8, normal 5, low 2 - under the same ceiling, so with the default ceiling a high
+request stays at 5; a rank the request names is used as it is. The priority levels
+keep their own behaviour (a low answer stepping aside at its next token, the H/N/L conversation control,
+`max_priority`): ranks do not move it, and the two coexist - a request's
+level still decides whether it may step a running answer aside, its rank decides who is admitted next from the
+waiting ones. `SAGUARO_PRIORITY_READS` (off by default) is about those levels' prompt reads, not ranks: on, the
+driver's read queue orders its waiters by the request's level - a high read goes first - and a lower read in
+flight gives way when a high request arrives; ranks order admission whether it is on or off.
+
+```bash
+curl -s localhost:8080/v1/chat/completions -H "Authorization: Bearer $KEY" \
+  -d '{"model": "glm-5.3-flash", "messages": [{"role": "user", "content": "Hi"}],
+       "max_tokens": 200, "rank": 2}'
+```
+
 
 **An agent's alias at low** (the example below was validated with `llama-swap -validate` on llama-swap v260):
 ONE entry for the model with the agent's alias on it, and the field set by `filters: setParamsByID:` keyed to that
@@ -2662,7 +2699,7 @@ the engine's one start line names the choice and its figures. The same tokens ei
 | `"tokenizer"` | the pack's tokenizer | the folder with the `tokenizer.json` the server encodes prompts with |
 | `"host"` | 127.0.0.1 | the address to listen on |
 | `"port"` | 8080 | the port to listen on; `--port` wins over it. Settings > Network saves a new port here, and it applies at once when the server was started by `saguaro.py` (`SAGUARO_RESTART_ON_UPDATE` above), else at the next start |
-| `"api_key"` | unset: no key | the keys the server accepts (comma-separated or a list); empty but present warns. A list entry may also be an object `{"key": "...", "priority": "low", "max_priority": "low", "name": "agents"}` giving that key's requests a default level, a ceiling and a label - see *A key's own priority* above |
+| `"api_key"` | unset: no key | the keys the server accepts (comma-separated or a list); empty but present warns. A list entry may also be an object `{"key": "...", "priority": "low", "max_priority": "low", "max_rank": 2, "name": "agents"}` giving that key's requests a default level, a priority ceiling, a rank ceiling (see *Request rank* above) and a label - see *A key's own priority* above |
 | `"cors_origins"` | unset | origins allowed CORS on `/v1/*` (a wildcard is said as a warning without an API key) |
 | `"allow"` | unset: every client | the client networks the server answers, e.g. `"192.168.40.0/22"` (a list, or comma-separated; a bare address is one host). Others are closed before a byte is read and logged once; this PC (loopback) is always let in. Behind a proxy on the same PC (llama-swap) every client is loopback - filter there instead. Also `--allow` / `SAGUARO_ALLOW`; `./saguaro.sh --setup --allow 192.168.40.0/22` (or a start with `--allow`) writes it here and a setup again keeps it (`--allow ''`: every client). Settings > Network shows and saves it: a change is validated the same way and new connections follow it at once, no restart |
 | `"priority_idle_s"` | unset: 5 | the low-priority idle grace, seconds: the same as `SAGUARO_PRIORITY_IDLE_S` (see Request priority above; `0` = no grace). Settings > Network shows and saves it; it applies at once, and the environment variable or this config's `"env"` entry keep the lead at the next start |
