@@ -11641,9 +11641,10 @@ vs.d_skip_usage = gs.d_skip_usage;
         // The park/save/restore paths below run beside callers that have selected another card (the card that ran
         // short): without this the stage-0 copies ran on the caller's card and failed with "invalid argument".
         auto stage0_dev = [&](const ParkFrom& f) { return f.slot < 0 ? primary_device : eslot_dev(0); };
-        auto spill_from = [&](const ParkFrom& f) {
+        auto spill_from = [&](const ParkFrom& f) -> bool {   // false: nothing of it was written
             strata::obs::BatchStallPhase _stp(stall_watch, "spill a conversation to disk");   // PLAN-no-hard-stalls: phase marker
-            if (!sdir || f.ids.empty()) return;
+            if (f.ids.empty()) return true;
+            if (!sdir) return false;
             std::string e;
             try {
                 const size_t n_st = stages.size();
@@ -11665,7 +11666,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (!strata::core::conversation_snapshot_sources(meta, sources, view, strata::conv::park_ss(session_identity_state, f, 0), g,
                             use_mtp && n_st == 0 ? strata::conv::park_draft(session_identity_state, f) : nullptr, e)) {
                         std::fprintf(stderr, "saguaro serve: session dir: spill skipped (%s)\n", e.c_str());
-                        return;
+                        return false;
                     }
                 }
                 for (auto& src : sources) {   // read on stage 0's GPU (write_now pulls the blocks on this thread)
@@ -11685,7 +11686,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                             use_mtp && k + 1 == n_st ? strata::conv::park_draft(session_identity_state, f) : nullptr, e)) {
                         std::fprintf(stderr, "saguaro serve: session dir: spill skipped (stage CUDA%d: %s)\n", dev,
                                      e.c_str());
-                        return;
+                        return false;
                     }
                     for (auto& src : ps) {   // read on the stage's GPU
                         auto inner = std::move(src.read);
@@ -11703,10 +11704,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (sdir->write_now(meta, sources, stage_sources, bytes, e, &f.checks)) {
                     session_identity_state.ckpt_usage.w_save++;
                     session_identity_state.ckpt_usage.w_save_bytes += bytes;
+                    return true;
                 }   // (write_now logs its own result)
             } catch (const std::bad_alloc&) {
                 std::fprintf(stderr, "saguaro serve: session dir: spill skipped (allocation failed)\n");
             }
+            return false;
         };
         // SAGUARO_TURN_SAVE (on): after every turn the conversation is saved where it sits - the main session or a batch
         // slot - without parking it: its state is captured here (the running state whole, of the K/V only what was
@@ -12054,11 +12057,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                 return false;
             }
         };
-        auto spill_current = [&]() {
+        auto spill_current = [&]() -> bool {
             // P125j: never spill a conversation whose read is paused between two layers: its file could
             // not carry the saved rows, and the half-written cells must not look complete on a reload.
-            if (!sdir || !live_ok || live.empty() || spill_skip_rewind || read_pause.pos >= 0) return;
-            spill_from(ParkFrom{live, live_imgs, checks, cvec_cached, loop_key_cached, -1});
+            if (!sdir || !live_ok || live.empty() || spill_skip_rewind || read_pause.pos >= 0) return false;
+            return spill_from(ParkFrom{live, live_imgs, checks, cvec_cached, loop_key_cached, -1});
         };
         // `eidle` (1.3.5, eidle-nonblocking): the elastic-idle save (SAGUARO_ELASTIC_IDLE) - never a synchronous
         // direct disk write on the calling (batch) thread and never a dropped conversation: a refusal KEEPS the
@@ -12068,7 +12071,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             strata::obs::BatchStallPhase _stp(stall_watch, "park a conversation");   // PLAN-no-hard-stalls: phase marker
             if (f.ids.empty()) return true;
             state_note(f);
-            auto spill = [&]() { if (f.slot < 0) spill_current(); else spill_from(f); };
+            // straight to disk; false: a slot's conversation that is saved nowhere (the solo session goes on without)
+            auto spill = [&]() -> bool { return f.slot < 0 ? (spill_current(), true) : spill_from(f); };
             // " (batch slot N)" after a slot's lines; the main sessions' lines as they were
             const std::string who = f.slot < 0 ? std::string() : " (batch slot " + std::to_string(f.slot) + ")";
             // #2049: parking copies the outgoing conversation's running checkpoints and K/V into host memory, which
@@ -12089,7 +12093,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                          "the batch)\n", f.slot, f.ids.size());
                     return false;
                 }
-                spill(); return true;   // parking off: disk only
+                return spill();   // parking off: disk only
             }
             // the shared pool: what the live K/V does not hold right now
             if (park_lim.pool_bytes > 0)
@@ -12174,8 +12178,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (stage CUDA%d: %s)\n",
                                  st->dev, err.c_str());
                     err.clear();
-                    if (eidle) return false;   // 1.3.5: KEEP the slot (the capture cannot even be priced)
-                    return true;
+                    return !eidle && f.slot < 0;   // 1.3.5: KEEP the slot (the capture cannot even be priced)
                 }
                 if (!stage_reuse[k].kv.empty()) {
                     size_t r = 0;
@@ -12203,8 +12206,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (!strata::core::conversation_snapshot_bytes(view, strata::conv::park_ss(session_identity_state, f, 0), g, draft0, estimate, err)) {
                 std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (%s)\n", err.c_str());
                 err.clear(); // A recoverable miss must not poison the batched draft prefill's error channel.
-                if (eidle) return false;   // 1.3.5: KEEP the slot (the capture cannot even be priced)
-                return true;
+                return !eidle && f.slot < 0;   // 1.3.5: KEEP the slot (the capture cannot even be priced)
             }
             const size_t fresh_estimate = estimate;
             if (!reuse.kv.empty() && !strata::core::conversation_snapshot_capture_bytes(
@@ -12232,8 +12234,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                  f.slot, estimate >> 20);
                     return false;
                 }
-                spill();
-                return true;
+                return spill();
             }
             const auto t0 = Clock::now();
             strata::core::conversation_snapshot_reset_split();   // (PLAN-p124a: this line counts this park only)
@@ -12273,8 +12274,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                              "capture (%s)\n", f.slot, additional >> 20, strata::platform::ram_note(mem).c_str());
                         return false;
                     }
-                    spill();
-                    return true;
+                    return spill();
                 };
                 auto say_evicted = [&] {
                     std::fprintf(stderr, "saguaro serve: conversation cache: evicted %zu parked conversation%s to admit this snapshot (%zu MiB plus %lld MiB floor)\n",
@@ -12297,8 +12297,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                              "Mac's %llu MiB of RAM: saved to disk instead)\n", estimate >> 20,
                                      (unsigned long long) (m->limit >> 20));
                         if (eidle) return false;   // 1.3.5: KEEP the slot, never a direct write on the batch thread
-                        spill();
-                        return true;
+                        return spill();
                     }
                 }
 #endif
@@ -12382,8 +12381,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                              "capture is dropped, the slot is not evicted)\n", f.slot);
                         return false;
                     }
-                    spill();
-                    return true;
+                    return spill();
                 }
                 // P125j: a read paused between two layers parks WITH its conversation: the chunk's record
                 // and its rows go into the parked image (counted in its bytes, admitted above) and come
@@ -12439,18 +12437,18 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // longer sees it - its file would pose the half-written cells above the pause as complete, the
                 // exact corruption the never-write rule exists to prevent (write_now has no pause guard). The
                 // read falls back to a re-read: the honest unsaved the policy promises.
-                if (!stored && !parked_paused && !eidle) spill();   // 1.3.5: the elastic-idle save never spills
+                const bool lost = !stored && !parked_paused && !eidle && !spill();   // 1.3.5: the elastic-idle save never spills
                 const std::string split = strata::core::conversation_snapshot_take_split(park_ms);   // (read-stall instrumentation; wait = outside the split, PLAN-p124a)
                 std::fprintf(stderr, "saguaro serve: conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu%s; %s\n",
                              stored ? "parked" : "skipped", f.ids.size(), park_ms,
                              conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes, reused_bytes,
                              who.c_str(), split.c_str());
-                if (eidle && !stored) return false;   // 1.3.5: the cache refused the capture - KEEP the slot
+                if (lost || (eidle && !stored)) return false;   // 1.3.5: the cache refused the capture - KEEP the slot
             } catch (const std::bad_alloc&) {
                 // The active state has not been touched. Continue with normal
                 // prompt processing rather than killing a serving process.
                 std::fprintf(stderr, "saguaro serve: conversation cache: allocation failed; skip parking\n");
-                if (eidle) return false;   // 1.3.5: KEEP the slot (the capture would not allocate)
+                if (eidle || f.slot >= 0) return false;   // 1.3.5: KEEP the slot (the capture would not allocate)
             }
             return true;
         };
@@ -14932,7 +14930,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             // retries it every kRetryMs (grow_wait.hpp).  The flag keeps the line from flooding the pipe; it clears
             // when the slot grows (the wait is served) and when its turn ends (slot_end).
             bool bwait_mem = false;
-            Clock::time_point asks_until{};   ///< its own request was refused for now and asks again before this
+            Clock::time_point asks_until{};   ///< its own request was refused for now and asks again before this ...
+            Clock::time_point asks_from{};    ///< ... since then: kept from giving way once, not for as long as it asks
             int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
             std::array<int32_t, strata::kernels::kVerifyMaxT> draft{}; ///< the slot's next MTP proposal
             bool draft_ready = false;
@@ -17297,6 +17296,13 @@ vs.d_skip_usage = gs.d_skip_usage;
         // the last admission without room: RAM was what it lacked; something will still give, so its request asks again
         bool room_ram = false, room_later = false;
         bool source_gave = false;   // what the admission's prompt starts from (a slot, a RAM copy) gave its memory for it
+        Clock::time_point unsaved_from{}, unsaved_last{};   // when the give-way first had only unsaved ones left, and last
+        // answers run beside `asker`: a conversation is not written straight to disk on this thread then
+        const auto beside = [&](int asker) {
+            for (size_t i = 0; i < bs.size(); ++i)
+                if ((int) i != asker && (bs[i].active || bs[i].reading)) return true;
+            return false;
+        };
         uint64_t adm_copy = 0;      // the RAM copy it is about to restore: kept until nothing else gives
         int give_last = -1;   // the slot an admission's prompt starts from: parked only when nothing else can give
         auto admit_room_for = [&](int b, int64_t cells, bool trim, int keep) -> bool {
@@ -19250,7 +19256,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // refusal after the capture hands the host image to the session folder's background writer.
         // `skip` (PLAN-context-panel-held): when given, the evict-skip-saved writes below say through it what
         // they skipped - 1: the conversation's newest saved copy already holds exactly these ids (nothing was
-        // written, nothing parked), 2: its turn save is in flight.  The elastic-idle line then says the slot was
+        // written, nothing parked), 2: its turn save is on its way - the slot stays until it has ended (it may fail).  The elastic-idle line then says the slot was
         // GIVEN BACK, not that its tokens were parked (the plan's 12-11: 64 of 68 releases took the skip path,
         // and the line read "parked in 0 ms" where the conversation only lived on, saved on disk)
         auto persist_slot = [&](int b, bool from_this_slot, const std::vector<int32_t>& next, bool exiting,
@@ -19283,7 +19289,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     }
                     // (its queued turn save lands now: the handover's TurnHold::reset would drop a write-behind
                     //  save, and the conversation would then be neither parked nor on disk - the 0-reused turns)
-                    if (sdir->land_turn(hold.track, &sl.ids)) {
+                    if (sdir->land_turn(hold.track, skip ? &sl.ids : nullptr)) {   // (without `skip` the slot goes now: one in hand may still fail)
                         std::fprintf(stderr, "saguaro batch: slot %d's conversation turn save in flight: it lands now, "
                                              "no write (%s)\n", b, why);
                         if (skip) *skip = 2;
@@ -19326,7 +19332,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 err = "allocation failed";
                 ok = false;
             }
-            if (!ok && !turn) std::fprintf(stderr, "saguaro batch: slot %d's conversation not saved (%s)\n", b, err.c_str());
+            if (!ok && !turn) std::fprintf(stderr, "saguaro batch: slot %d's conversation not saved (%s)\n", b,
+                                              err.empty() ? "no room for its copy, no write" : err.c_str());
             err.clear();
             return ok;
         };
@@ -19860,7 +19867,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (j < 0) return 0;
             BSlot& sj = bs[(size_t) j];
             // (one that cannot be saved stays: ram_reclaim takes it last)
-            if (sj.cached && !persist_slot(j, false, {}, false, "it gives its VRAM to the give-way table", true)) return 0;
+            if (sj.cached && !persist_slot(j, false, {}, false, "it gives its VRAM to the give-way table", true,
+                                             /*light=*/false, /*turn=*/false, /*eidle=*/beside(j))) return 0;
             const int dev = eslot_dev(k);
             const double pinned0 = (double) strata::core::qsa_kv_host_bytes() / 1073741824.0;
             int64_t fr0 = 0, made0 = 0;
@@ -20933,7 +20941,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                                                   : eidle_on && slot_fit(b, n + 1, false, all_quiet, 0) == 0;
                     if (!in_place) {
                         if (goes_on && room_later) {
-                            sl.asks_until = Clock::now() + std::chrono::seconds(6);   // (the server asks again after 2 s)
+                            const auto t_ask = Clock::now();   // (the server asks again after 2 s)
+                            if (t_ask - sl.asks_from > std::chrono::seconds(60)) sl.asks_from = t_ask;
+                            sl.asks_until = sl.asks_from + std::chrono::seconds(6);
                             return no_room("memory for its context is on its way back (the conversation it holds stays)");
                         }
                         if (!slot_admit_fit(b, n, fe, adm_keep)) {
@@ -23818,6 +23828,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                     eidle_seen[(size_t) b].since = now;   // kept; tried again after another idle stretch
                     continue;
                 }
+                if (skip == 2) {   // (its save may still fail: the slot goes at a later try, once the file is there)
+                    eidle_seen[(size_t) b].since = now;
+                    continue;
+                }
                 const double park_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_p).count();
                 std::string note;
                 for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -23849,7 +23863,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                                          "expert cache is short of slots"
                                                        : "SAGUARO_ELASTIC_IDLE_S",
                                  sl.ids.size(),
-                                 skip == 1 ? "already saved on disk" : "its turn save is in flight",
+                                 "already saved on disk",
                                  note.c_str(), drain_ms);
                 else
                     std::fprintf(stderr, "saguaro batch: elastic idle: slot %d idle %.0f s (%s): its %zu tokens parked in %.0f ms "
@@ -23884,8 +23898,11 @@ vs.d_skip_usage = gs.d_skip_usage;
             // is queued is passed over (host_give_wait.hpp)
             const Clock::time_point give_t = Clock::now();
             std::vector<char> unsavable(bs.size(), 0);
+            bool soon = false;      // the last pick passed over one only because its own request asks again in a moment
+            bool landing = false;   // a conversation stays only until its save on the way has ended
             h.pick = [&](bool own, bool unsaved) {
                 if (own && vloan.out()) own = false;   // (the picture's loan comes back within seconds: slot_admit_fit waits)
+                soon = false;
                 std::vector<strata::program::HostGiveCand> cc(bs.size());
                 for (int b = 0; b < (int) bs.size(); ++b) {
                     const BSlot& sl = bs[(size_t) b];
@@ -23893,21 +23910,37 @@ vs.d_skip_usage = gs.d_skip_usage;
                     cc[(size_t) b].busy = sl.active || sl.reading || sl.partial || (!own && b == give_last) ||
                                           (!unsaved && unsavable[(size_t) b]);
                     cc[(size_t) b].queued = adm_queued[(size_t) b] || adm_paused[(size_t) b] ||
-                                            adm_reading == b || adm_stop_of[(size_t) b] != nullptr || give_t < sl.asks_until;
+                                            adm_reading == b || adm_stop_of[(size_t) b] != nullptr;
                     bool big = false;
                     for (const auto& v : bslot_ss)
                         big = big || v[(size_t) b]->slot_cells > 1 ||
                               strata::core::session_host_backed_cells(*v[(size_t) b]) > ehost_step;
                     cc[(size_t) b].holds_host = big;
+                    if (give_t < sl.asks_until && !cc[(size_t) b].queued) {
+                        soon = soon || (keep >= 0 && big && b != keep && !cc[(size_t) b].busy);
+                        cc[(size_t) b].queued = true;
+                    }
                     cc[(size_t) b].t0 = std::chrono::duration<double>(sl.t0.time_since_epoch()).count();
                 }
                 return strata::program::host_give_pick(cc, keep);
+            };
+            h.soon = [&] { return soon || landing; };
+            h.unsaved_later = [&] {   // (what failed its save may have been a passing thing: the next try or two first)
+                if (keep < 0) return false;   // (the solo session has no later try)
+                if (give_t - unsaved_last > std::chrono::seconds(10)) unsaved_from = give_t;
+                unsaved_last = give_t;
+                return give_t - unsaved_from < std::chrono::seconds(3);
             };
             h.park = [&](int j, bool unsaved) -> int {
                 const double pinned0 = (double) strata::core::qsa_kv_host_bytes() / 1073741824.0;
                 BSlot& sj = bs[(size_t) j];
                 const size_t held = sj.ids.size();
-                if (sj.cached && !unsaved && !persist_slot(j, false, {}, false, "it gives its memory to another conversation", true)) {
+                int skip = 0;
+                const bool saved = !sj.cached || unsaved ||
+                                   persist_slot(j, false, {}, false, "it gives its memory to another conversation", true,
+                                                /*light=*/false, /*turn=*/false, /*eidle=*/beside(keep), &skip);
+                landing = landing || skip == 2;
+                if (!saved || skip == 2) {   // (a save on its way may still fail: then the next try writes it)
                     unsavable[(size_t) j] = 1;
                     return strata::program::admit_room::kUnsaved;
                 }
@@ -23949,7 +23982,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                     const bool copy = adm_copy != 0 && e.serial == adm_copy;
                     if (e.paused || (copy ? !own : e.keep)) continue;
                     if (!e.on_disk && !unsaved && sdir) (void) sdir->expedite(conversations.shared_serial(e.serial).get());
-                    if (!e.on_disk && (!unsaved || (sdir && sdir->saved(conversations.shared_serial(e.serial)) !=
+                    // (without a session folder no file will ever come)
+                    if (!e.on_disk && sdir && (!unsaved || (sdir->saved(conversations.shared_serial(e.serial)) !=
                                                                 strata::core::SessionDir::Saved::no))) continue;
                     if (copy) conversations.unguard();
                     if (!conversations.drop(e.serial)) {
@@ -23967,7 +24001,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             };
             h.saves_pending = [&] { return sdir && sdir->pending_bytes() > 0; };
             strata::program::admit_room::Give gave = strata::program::admit_room::give_one(h);
-            if (keep < 0 && gave == strata::program::admit_room::kLanding) {   // (the solo session has no later try)
+            if (keep < 0 && sdir && (gave == strata::program::admit_room::kLanding || (landing && gave != strata::program::admit_room::kGave))) {   // (the solo session has no later try)
                 sdir->flush();
                 gave = strata::program::admit_room::kGave;
             }

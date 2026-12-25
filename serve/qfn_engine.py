@@ -2989,6 +2989,7 @@ class StrataEngine:
                         phase = "slot" if cont else "none"
                         direct = True
                         if cont:
+                            live["_room"] = "held"           # (_leave_slot: a running request, not an attempt)
                             self._room_elder_leave(cancel)   # PLAN-room-wait-bound: answered in a slot now - the
                             #                                 requests waiting behind it go on
                             self.last = adm["figures"]
@@ -3280,6 +3281,8 @@ class StrataEngine:
         `lack`: what the engine said it was short of (short_mib / available_mib / reserve_mib)."""
         with self.slot_cv:
             if self._owns_slot(slot, q):
+                if self.slot_live[slot] is not None:
+                    self.slot_live[slot]["_room"] = "refused"   # (who waits for this slot sees no memory come back)
                 self.slot_live[slot] = None
                 self.slot_busy[slot] = False
                 self.slot_claims.discard(slot)
@@ -3297,9 +3300,9 @@ class StrataEngine:
                 f"{left:,} tokens still allowed do not fit it even alone, so waiting for a slot cannot answer it; "
                 "requests are never truncated")
         coming = more
-        if before and room_idle is not None:
+        if any((live or {}).get("_room") == "held" for live in before.values()) and room_idle is not None:
             room_idle[1] = 0.0
-        elif more and room_idle is not None:
+        elif more and not before and room_idle is not None:
             room_idle[1] = room_idle[1] or time.monotonic()
             more = time.monotonic() - room_idle[1] < self.ROOM_MORE_WAIT_S
             if more:
@@ -3326,7 +3329,7 @@ class StrataEngine:
                 raise (EngineOutOfRam if why == "ram" else EngineOutOfVram)(
                     f"the engine refused this conversation's memory {room_idle[0]} times in a row with nothing "
                     f"running to give memory back and its give-way exhausted - "
-                    + (f"saves still held RAM after {self.ROOM_MORE_WAIT_S:.0f} s of waiting for them" if coming else
+                    + (f"the memory on its way did not come within {self.ROOM_MORE_WAIT_S:.0f} s" if coming else
                        "no idle conversation or save holds RAM any more" if why == "ram" else
                        "the expert cache at its working minimum, the idle conversations parked")
                     + (ram if why == "ram" else
@@ -3357,10 +3360,13 @@ class StrataEngine:
                     self._room_elder_set(cancel)        # new requests wait behind it from here on
                 retry = False
                 with self.slot_cv:
-                    if any(not self.slot_busy[b] or self.slot_live[b] is not live for b, live in before.items()):
+                    ended = [live for b, live in before.items()
+                             if not self.slot_busy[b] or self.slot_live[b] is not live]
+                    if ended:
                         # wait-forever-refusal: a request ended - its memory is back, the wait makes progress,
-                        #  the refusals in a row start over
-                        if room_idle is not None:
+                        #  the refusals in a row start over.  One that was itself refused gave nothing back: two
+                        #  that both do not fit would start each other's count over for ever
+                        if room_idle is not None and any((live or {}).get("_room") != "refused" for live in ended):
                             room_idle[:] = [0, 0.0]
                         return False                    # a slot is tried again
                     if short:

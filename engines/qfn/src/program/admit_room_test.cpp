@@ -30,9 +30,10 @@ struct Slot {
     double vram_mib = 0;                  // what it holds of the card's slot budget
     bool active = false, queued = false, saved = false;
     double t0 = 0;
-    bool unsavable = false;               // its save fails
+    bool unsavable = false;               // its save fails (a full disk, no room for a copy)
+    double asks_for_s = 0;                // its own refused request asks again: kept that long
 };
-struct Save { double bytes; double due_s; int slot; bool in_hand = false; };   // a turn save: due_s from now
+struct Save { double bytes; double due_s; int slot; bool in_hand = false, fails = false; };   // a turn save: due_s from now
 
 struct Machine {
     double avail = 0;                     // MemAvailable, GiB
@@ -42,7 +43,8 @@ struct Machine {
     std::vector<Save> saves;
     double kept_in_ram = 0;               // the conversation cache's one entry
     bool kept_on_disk = true, kept_is_own = false;   // its file is written; the prompt restores from it
-    bool knows_running_save = true;       // a park recognizes the save the writer has in hand
+    bool folder = true;                   // a session folder
+    int unsaved_tries = 0;                // the give-way had only unsaved ones left
     int full_parks = 0, blocked = 0;      // parks that copied the conversation; ones that wrote it on the serve thread
     bool share_live = false;
     int source = -1;                      // the slot the prompt starts from
@@ -76,24 +78,32 @@ struct Machine {
         };
         h.idle_ram = [&] { return false; };
         std::vector<char> failed(slot.size(), 0);
+        bool soon = false;
+        bool landing = false;
+        h.soon = [&] { return soon || landing; };
+        h.unsaved_later = [&] { return unsaved_tries++ == 0; };
         h.pick = [&](bool own, bool unsaved) {
             std::vector<strata::program::HostGiveCand> cc;
-            for (size_t i = 0; i < slot.size(); ++i)
+            soon = false;
+            for (size_t i = 0; i < slot.size(); ++i) {
                 cc.push_back({(int) i, slot[i].active || (!own && (int) i == source) || (!unsaved && failed[i]),
-                              slot[i].pinned > kStep || slot[i].vram_mib > 1, slot[i].queued, slot[i].t0});
+                              slot[i].pinned > kStep || slot[i].vram_mib > 1, slot[i].queued || slot[i].asks_for_s > 0, slot[i].t0});
+                soon = soon || (slot[i].asks_for_s > 0 && (int) i != b && !cc.back().busy && cc.back().holds_host);
+            }
             return strata::program::host_give_pick(cc, b);
         };
         h.park = [&](int j, bool unsaved) -> int {
             Slot& s = slot[(size_t) j];
             bool on_way = false;
             for (Save& v : saves)
-                if (v.slot == j && (!v.in_hand || knows_running_save)) { v.due_s = 0; on_way = true; }
-            if (!on_way && !s.saved && !unsaved) {
+                if (v.slot == j && !s.saved) { v.due_s = 0; on_way = true; }
+            if (on_way && !unsaved) { landing = true; failed[(size_t) j] = 1; return ar::kUnsaved; }
+            if (!s.saved && !unsaved) {
                 if (s.unsavable) { failed[(size_t) j] = 1; return ar::kUnsaved; }
                 ++full_parks;                              // a copy in RAM, or no RAM for one: written while all wait
                 if (avail < gib(s.tokens) + kReserve) ++blocked;
             }
-            lost = lost || (unsaved && !on_way && !s.saved);
+            lost = lost || (unsaved && !s.saved);
             avail += gib(s.pinned - kStep);
             budget_mib += s.vram_mib;
             s = Slot{};
@@ -101,7 +111,7 @@ struct Machine {
             return ar::kParked;
         };
         h.evict = [&](bool own, bool unsaved) {
-            if (kept_in_ram <= 0 || (kept_is_own && !own) || (!kept_on_disk && !unsaved)) return false;
+            if (kept_in_ram <= 0 || (kept_is_own && !own) || (!kept_on_disk && folder && !unsaved)) return false;
             if (!kept_on_disk) lost = true;
             avail += kept_in_ram;
             kept_in_ram = 0;
@@ -113,7 +123,11 @@ struct Machine {
     ar::Room admit(int b, int64_t cells) {
         return ar::make_room([&] { return fit(b, cells); }, [&] { return give(b); });
     }
-    void pass(double s) {   // the writer lands what is due, one save at a time
+    void pass(double s) {
+        for (Slot& x : slot) x.asks_for_s = std::max(x.asks_for_s - s, 0.0);
+        write(s);
+    }
+    void write(double s) {   // the writer lands what is due, one save at a time
         while (s > 0 && !saves.empty()) {
             Save& v = saves.front();
             if (v.due_s > 0) { const double w = std::min(s, v.due_s); for (Save& x : saves) x.due_s -= w; s -= w; continue; }
@@ -121,7 +135,7 @@ struct Machine {
             v.bytes -= w * write_gib_s;
             landed += w * write_gib_s;
             s -= w;
-            if (v.bytes <= 1e-9) { avail += landed; landed = 0; saves.erase(saves.begin()); }
+            if (v.bytes <= 1e-9) { avail += landed; landed = 0; slot[(size_t) v.slot].saved = !v.fails; saves.erase(saves.begin()); }
         }
     }
     double landed = 0;
@@ -217,10 +231,10 @@ int main() {
         CHECK(m.parked == (std::vector<int>{2, 0}));
     }
     {   // the idle neighbour's save starts the moment RAM is short: its park must not become a second, whole one
-        for (const bool knows : {true, false}) {
+        for (const double budget : {1e9, 50.0}) {      // short of RAM; of the card's budget too
             Machine m;
             m.avail = 3.14;
-            m.knows_running_save = knows;
+            m.budget_mib = budget;
             m.slot = {{162824, steps(162824), 512, false, false, false, 1}, {0, 98304, 0, false, false, false, 2}};
             m.saves = {{1.60, 110, 0}, {1.03, 118, 1}};
             CHECK(request(m, 1, 98896).ok);
@@ -234,6 +248,18 @@ int main() {
         CHECK(request(m, 2, 98896).ok);
         CHECK(m.full_parks == 0 && !m.lost);
     }
+    {   // the save on its way fails: the conversation is still in its slot, and is written before that goes
+        for (const double avail : {3.14, 12.0}) {
+            Machine m;
+            m.avail = avail;
+            m.budget_mib = 50;
+            m.slot = {{162824, steps(162824), 512, false, false, false, 1}, {0, 98304, 0, false, false, false, 2}};
+            m.saves = {{1.60, 110, 0, false, true}};
+            const Answer a = request(m, 1, 98896);
+            CHECK(a.ok && a.refusals > 0 && a.waited_s < 10);
+            CHECK(m.parked == std::vector<int>{0} && m.full_parks == 1 && !m.lost);
+        }
+    }
     {   // a conversation whose save fails is passed over; it goes, without a save, only before a refusal
         Machine m;
         m.avail = 4.1;
@@ -243,6 +269,29 @@ int main() {
         CHECK(m.parked == std::vector<int>{2} && !m.lost);
         CHECK(request(m, 1, 160000).ok);
         CHECK(m.parked == (std::vector<int>{2, 0}) && m.lost);
+        CHECK(m.unsaved_tries == 2);               // "not now" once before it went
+    }
+    {   // a slot kept only because its own request asks again is "not now": the other one waits until it may give
+        for (const double avail : {4.5, 12.0}) {   // short of RAM; short of the card's budget only
+            Machine m;
+            m.avail = avail;
+            m.budget_mib = 300;
+            m.slot = {{90000, 98304, 400, false, false, true, 1}, {0, kStep, 0, false, false, false, 2}};
+            m.slot[0].asks_for_s = 7;              // (its request was cancelled: nobody takes the stamp back)
+            const Answer a = request(m, 1, 98896);
+            CHECK(a.ok && a.refusals == 4 && a.waited_s == 8);
+            CHECK(m.parked == std::vector<int>{0} && !m.lost);
+        }
+    }
+    {   // without a session folder another conversation's RAM copy goes before the prompt's own slot
+        Machine m;
+        m.avail = 4.1;
+        m.folder = m.kept_on_disk = false;
+        m.kept_in_ram = 1.5;
+        m.source = 0;
+        m.slot = {{90000, 98304, 400, false, false, true, 1}, {0, kStep, 0, false, false, false, 2}};
+        CHECK(m.admit(1, 98896) == ar::Room::backed);
+        CHECK(m.kept_in_ram == 0 && m.parked.empty());
     }
     {   // the RAM copy the prompt itself restores from outlives every other way out; one on disk goes before a wait
         Machine m;

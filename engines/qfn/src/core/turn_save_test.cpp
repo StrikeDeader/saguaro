@@ -12,6 +12,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <csignal>
+#include <sys/resource.h>
+#endif
 
 using namespace strata::core;
 namespace fs = std::filesystem;
@@ -512,6 +516,45 @@ int main() {
             sw.flush();
             check(!sw.land_turn(ta, &ids) && sw.already_saved(ta, ids, {}, false), "in hand: landed, it is the file");
         }
+#ifndef _WIN32
+        {   // ... and that save fails: its place asks again, hears "write it", and the conversation is not lost
+            std::mutex m;
+            std::condition_variable cv;
+            bool in = false, go = false;
+            SessionDir::Options ow = o2;
+            ow.dir = (dir / "inhandfail").string();
+            ow.turn_save_delay = std::chrono::seconds(100);
+            ow.write_block = [&] { std::unique_lock<std::mutex> l(m); in = true; cv.notify_all(); cv.wait(l, [&] { return go; }); };
+            SessionDir sw(ow);
+            sw.open();
+            Live a;
+            a.turn(0, 6000, 9);
+            const auto ids = a.s.live.ids;
+            auto ta = std::make_shared<SessionTurnTrack>();
+            SessionTurnJob ja;
+            ja.turn = a.capture(0); ja.track = ta; ja.seq = 1; ja.base_seq = 0; ja.label = "slot9";
+            sw.write_turn(std::move(ja));
+            sw.land_large_turns(1);
+            {
+                std::unique_lock<std::mutex> l(m);
+                check(cv.wait_for(l, std::chrono::seconds(10), [&] { return in; }), "in hand, fails: the writer is in it");
+            }
+            check(sw.land_turn(ta, &ids) && !sw.already_saved(ta, ids, {}, false), "in hand, fails: on its way, not saved");
+            const auto was_sig = std::signal(SIGXFSZ, SIG_IGN);
+            struct rlimit was;
+            getrlimit(RLIMIT_FSIZE, &was);
+            struct rlimit none = was;
+            none.rlim_cur = 1;
+            setrlimit(RLIMIT_FSIZE, &none);        // (as a full disk: the write fails)
+            { std::lock_guard<std::mutex> l(m); go = true; }
+            cv.notify_all();
+            sw.flush();
+            setrlimit(RLIMIT_FSIZE, &was);
+            std::signal(SIGXFSZ, was_sig);
+            check(ta->broken.load() && !sw.land_turn(ta, &ids) && !sw.already_saved(ta, ids, {}, false),
+                  "in hand, fails: the next question is answered with \"write it\"");
+        }
+#endif
         {   // the minimum length: a shorter conversation is not saved at its turns
             SessionDir::Options o3 = o2;
             o3.dir = (dir / "mintok").string();

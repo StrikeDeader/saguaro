@@ -88,6 +88,7 @@ class RoomRefusal(unittest.TestCase):
         FakeHold.held = False
         a = SimpleNamespace(port=1, leave_mib=3700, max_gap=30.0)
         with patch.object(R.H, "Run", lambda *_a: run), patch.object(R.H, "RamHold", FakeHold), \
+                patch.object(R.H, "available_mib", lambda: 3910), \
                 patch.object(R.H, "Answer", type("A", (FakeAnswer,), {"gap": gap})), \
                 patch.object(R.cardrun, "ask", ask), patch.object(R.cardrun, "tokenize_count", count), \
                 contextlib.redirect_stdout(io.StringIO()):
@@ -117,6 +118,7 @@ class RoomRefusal(unittest.TestCase):
 
     def test_the_dry_run_refuses_another_card(self):
         with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out, \
+                patch.object(R.H, "available_mib", lambda: 3910), \
                 patch.object(R, "engines_up", lambda: []), patch.dict(os.environ, {"SAGUARO_TEST_EXE": sys.executable}):
             exe = str(Path(d) / "saguaro-qfn")
             cfg = {"exe": exe, "arch": "qwen4exp", "port": 8080, "parallel": 2, "gpu": [0], "log": d + "/l",

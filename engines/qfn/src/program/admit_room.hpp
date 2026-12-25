@@ -30,6 +30,8 @@ struct GiveHooks {
     // the idle conversation to park, -1: none (own: also the one the asking prompt starts from; unsaved: also one
     // whose save failed)
     std::function<int(bool own, bool unsaved)> pick;
+    std::function<bool()> soon;          // one was passed over that may go in a moment (its save lands, its request asks again)
+    std::function<bool()> unsaved_later; // too early to drop a conversation without a save: the next tries come first
     std::function<int(int slot, bool unsaved)> park;    // a Park (unsaved: it goes without a save)
     std::function<bool(bool own, bool unsaved)> evict;  // the oldest conversation kept in RAM only for a return was
                                                         // dropped: one on disk, else (unsaved) any.  Never waits
@@ -59,9 +61,12 @@ inline Give give_one(const GiveHooks& h) {
     if (r < 0) return kNothing;
     if (host && h.evict(false, false)) return kGave;
     if (host && h.saves_pending()) return kLanding;
+    if (h.soon()) return kBusy;
     if ((r = idle(true, false)) == kGave) return kGave;
     if (r < 0) return kNothing;
+    if (h.soon()) return kBusy;
     if (host && h.evict(true, false)) return kGave;
+    if (h.pick(true, true) >= 0 && h.unsaved_later()) return kBusy;
     if (idle(true, true) == kGave) return kGave;
     return host && h.evict(true, true) ? kGave : kNothing;
 }
