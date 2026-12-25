@@ -14,6 +14,7 @@
 
 #include "saguaro_qfn/core/conversation_cache.hpp"   // strata::core::ConversationImageKey (a picture: its place, its key)
 #include "saguaro_qfn/program/admit_reuse.hpp"       // the slot admission's own decision, built on the rules below
+#include "saguaro_qfn/program/conv_identity.hpp"     // the placement's decision (which slot a request is sent to)
 
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +23,7 @@
 using strata::core::ConversationImageKey;
 using strata::program::admit_pics::imgs_below;
 using strata::program::admit_pics::pre_read_eligible;
+using strata::program::admit_pics::slot_attracts;
 using strata::program::admit_pics::slot_candidate;
 using strata::program::admit_pics::state_matches;
 using strata::program::admit_reuse::pick;
@@ -145,6 +147,35 @@ int main() {
         s.checks.push_back(k);
         const auto got = pick(first(p, 100), false, false, {s});
         check(got.slot == -1, "another picture's key: neither the slot nor its checkpoint is a source");
+    }
+
+    // ---- the placement (conv_place): every slot holds a picture chat, the chat of slot 0 has ended, and slot 1's chat
+    //      sends its next turn while slots 2 and 3 answer.  When a picture slot looked empty here, the turn went to slot
+    //      0, the next one in line took slot 1, and both conversations were read again (75K tokens: 13K reused)
+    {
+        namespace ci = strata::program::conv_identity;
+        std::vector<std::vector<int32_t>> chat(4);
+        for (int c = 0; c < 4; ++c)
+            for (int i = 0; i < 6000; ++i) chat[(size_t) c].push_back(100000 * (c + 1) + i);
+        std::vector<int32_t> next = chat[1];
+        for (int i = 0; i < 200; ++i) next.push_back(900000 + i);
+        const auto place = [&](bool picture_request) {
+            std::vector<ci::SlotView> v(4);
+            for (int b = 0; b < 4; ++b) {
+                v[(size_t) b].slot = b;
+                v[(size_t) b].busy = b >= 2;
+                v[(size_t) b].group = b / 2;
+                v[(size_t) b].used = (uint64_t) (10 + b);
+                v[(size_t) b].held = slot_attracts(true, true, picture_request) ? &chat[(size_t) b] : nullptr;
+            }
+            ci::Table t;
+            return ci::decide(next, 0, false, t, v, 2, 2, true, true);
+        };
+        const ci::Decision d = place(true);
+        check(d.slot == 1 && d.reused == 6000, "a picture chat's next turn goes to the slot that holds it");
+        check(place(false).reused == 0, "a text request is not drawn to a picture slot");
+        check(!slot_attracts(false, false, false) && !slot_attracts(false, true, true), "a slot that holds nothing draws nothing");
+        check(slot_attracts(true, false, false) && slot_attracts(true, false, true), "a text slot draws as before");
     }
 
     std::printf("admit_pics_test: %d checks\n", checks);

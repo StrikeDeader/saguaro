@@ -45,6 +45,13 @@ inline bool slot_candidate(bool slot_has_pics, const std::vector<K>& req) {
     return !slot_has_pics || !req.empty();
 }
 
+/// The placement (conv_place) names a request's slot by what the slots hold: whether this one's tokens may draw it.
+/// A picture conversation's draw a picture request only.  Tokens are enough to name the slot: the read then asks
+/// state_matches before it goes on from that state.
+inline bool slot_attracts(bool cached, bool slot_has_pics, bool picture_request) {
+    return cached && (!slot_has_pics || picture_request);
+}
+
 /// The reader pool's pre-read is a text request's: it matches a conversation by its tokens alone, so for a
 /// picture request it would settle for the checkpoint before the first picture and hide the deeper state the
 /// inline fetch finds by tokens AND keys.  A picture request's file is that fetch's.
