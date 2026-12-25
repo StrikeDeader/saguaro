@@ -26,6 +26,9 @@
 #include "saguaro/kernels/dp4a.hpp"   // sm_60: __dp4a -> the vmad fallback (the plan keeps sm_60 on q8_1, but the
                                    // source still compiles for it; sm_61+ and HIP take nothing from it)
 #include "saguaro/kernels/glm_mmvq.hpp"     // the decode route's decision + the rows-a-warp tables (step 1)
+#include "saguaro/kernels/mmvq_tc.hpp"      // 2..64 rows on int8 tensor cores (sm_75)
+#include "saguaro/kernels/stream_scratch.hpp"
+#include "saguaro/kernels/rdna_device.hpp"
 #include "saguaro/kernels/native_mmvq.hpp"  // the family the decode GEMVs route to (native_mmvq / IL)
 
 #include <cmath>
@@ -125,15 +128,30 @@ __device__ float dot_act_i8(int type, const uint8_t* w, int64_t n_in, const uint
 // moved there in GL0.5 so the head's kernel runs the very same one): one weight row against one
 // activation row, the CPU backend's accumulation order.
 
-/// One thread per (row, 32-value block): the body's quantise, so a block's scale, codes and butterfly
-/// sum are the CPU backend's bits.
+/// One 32-value block by one warp, a lane a value: detail::quantize_q81_block's bits (the max is order-free, the
+/// sum is the butterfly it reproduces).
+__device__ __forceinline__ void quantize_q81_warp(float x, detail::Q81Block* out) {
+    const int lane = (int) (threadIdx.x & 31);
+    float amax = fabsf(x), sum = x;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+    }
+    const float d = fminf(amax / 127.0f, 65504.0f);
+    if (lane == 0) {
+        out->d = maya::kernels::f16_from_f32(d);
+        out->sum = maya::kernels::f16_from_f32(detail::clamp_fp16(sum));
+    }
+    out->qs[lane] = amax == 0.0f ? (int8_t) 0 : (int8_t) fmaxf(-127.0f, fminf(127.0f, roundf(x / d)));
+}
+
+/// One warp per (row, 32-value block).
 __global__ void quantize_q81_kernel(const float* x, uint8_t* xq, int64_t n_in, int64_t rows) {
-    const int64_t gid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t gid = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int64_t nb = n_in / 32;
     if (gid >= rows * nb) return;
-    const int64_t r = gid / nb, b = gid % nb;
-    detail::quantize_q81_block(x + (size_t) r * (size_t) n_in + b * 32,
-                               (detail::Q81Block*) (xq + (size_t) r * (size_t) nb * 36) + b);
+    quantize_q81_warp(x[gid * 32 + (threadIdx.x & 31)], (detail::Q81Block*) xq + gid);
 }
 
 /// One thread per (row, output): the whole weight row's dot in this thread's order (dot_f32_act).
@@ -202,25 +220,36 @@ __global__ void mmv_q_i8_kernel(int type, const uint8_t* w, const uint8_t* xq, f
     y[(size_t) r * (size_t) n_out + (size_t) o] = v;
 }
 
-/// One warp per row: the double sum of f32 squares by a shuffle tree, then the scale and (x * scale) * w -
+/// The sum of p[i]^2 over a row, by a block of warps: f32 lane sums, a shuffle tree per warp, the warps' sums in
+/// order.  f32 because Turing runs f64 at 1/32 rate; a lane adds n / blockDim.x terms, so the rounding stays small.
+/// `ws` is the block's shared scratch (one float per warp).  Ends with every thread holding the sum.
+__device__ __forceinline__ float block_sum_sq(const float* p, int64_t n, float* ws) {
+    float acc = 0.0f;
+    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) acc += p[i] * p[i];
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    if ((threadIdx.x & 31) == 0) ws[threadIdx.x >> 5] = acc;
+    __syncthreads();
+    float t = 0.0f;
+    for (unsigned w = 0; w < (blockDim.x >> 5); ++w) t += ws[w];
+    __syncthreads();   // ws may be written again after this
+    return t;
+}
+constexpr unsigned kNormThreads = 256;
+
+/// One block per row: the f32 sum of squares (block_sum_sq), then the scale and (x * scale) * w -
 /// ggml-cpu's per-element op order, the reduction's add order per this backend (glimmer_linear.hpp's
 /// numerics note).  w null is the weightless norm.
 __global__ void rms_norm_kernel(const float* x, const float* w, float eps, int64_t n, float* y) {
     const int64_t row = blockIdx.x;
     const float* p = x + (size_t) row * (size_t) n;
     float* o = y + (size_t) row * (size_t) n;
-    double acc = 0.0;
-    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) acc += (double) p[i] * (double) p[i];
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
-    __shared__ double ssum;
-    if (threadIdx.x == 0) ssum = acc;
-    __syncthreads();
-    const float scale = detail::rms_scale(detail::rms_mean(ssum, n), eps);
+    __shared__ float ws[kNormThreads / 32];
+    const float scale = detail::rms_scale(block_sum_sq(p, n, ws) / (float) n, eps);
     for (int64_t i = threadIdx.x; i < n; i += blockDim.x)
         o[i] = detail::rms_elem(p[i], scale, w ? w[i] : 1.0f);
 }
 
-/// One warp per row, the whole sandwich: the post-norm of y into the dynamic shared pa (n floats), the
+/// One block per row, the whole sandwich: the post-norm of y into the dynamic shared pa (n floats), the
 /// residual into res_out, the pre-norm of the residual into pre, and - when quant - the q8_1 of pre.  The
 /// quantise reads the body's block quantise, so its bits are the CPU backend's given the same pre.
 /// post_w / pre_w null is a weightless norm - the element is (x * scale) * 1.0, the CPU backend's
@@ -236,24 +265,15 @@ __global__ void sandwich_kernel(const float* y, const float* xin, const float* p
     float* rr = res_out + (size_t) row * (size_t) n;
     float* pr = pre + (size_t) row * (size_t) n;
 
-    double acc = 0.0;
-    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) acc += (double) yr[i] * (double) yr[i];
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
-    __shared__ double ss[2];
-    if (threadIdx.x == 0) ss[0] = acc;
-    __syncthreads();
-    const float sc1 = detail::rms_scale(detail::rms_mean(ss[0], n), eps_post);
+    __shared__ float ws[kNormThreads / 32];
+    const float sc1 = detail::rms_scale(block_sum_sq(yr, n, ws) / (float) n, eps_post);
     for (int64_t i = threadIdx.x; i < n; i += blockDim.x)
         pa[i] = detail::rms_elem(yr[i], sc1, post_w ? post_w[i] : 1.0f);
     __syncthreads();
     for (int64_t i = threadIdx.x; i < n; i += blockDim.x) rr[i] = pa[i] + xr[i];
 
-    acc = 0.0;
-    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) acc += (double) rr[i] * (double) rr[i];
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
-    if (threadIdx.x == 0) ss[1] = acc;
-    __syncthreads();
-    const float sc2 = detail::rms_scale(detail::rms_mean(ss[1], n), eps);
+    __syncthreads();   // the sum reads every lane's residual
+    const float sc2 = detail::rms_scale(block_sum_sq(rr, n, ws) / (float) n, eps);
     for (int64_t i = threadIdx.x; i < n; i += blockDim.x)
         pr[i] = detail::rms_elem(rr[i], sc2, pre_w ? pre_w[i] : 1.0f);
     __syncthreads();
@@ -263,6 +283,59 @@ __global__ void sandwich_kernel(const float* y, const float* xin, const float* p
         detail::Q81Block* out = (detail::Q81Block*) preq;
         for (int64_t b = threadIdx.x; b < nb; b += blockDim.x)
             detail::quantize_q81_block(pr + b * 32, out + (size_t) row * (size_t) nb + b);
+    }
+}
+
+/// The sandwich for n <= kWideNorm x 8 and 32 | n: 1024 threads hold their up to 8 values in registers, so a row
+/// is read once and nothing waits on a store; a warp holds whole 32-value blocks for the quantise.
+constexpr unsigned kWideNorm = 1024;
+__global__ void sandwich_wide_kernel(const float* __restrict__ y, const float* __restrict__ xin,
+                                     const float* __restrict__ post_w, const float* __restrict__ pre_w,
+                                     float eps_post, float eps, float* __restrict__ res_out,
+                                     float* __restrict__ pre, uint8_t* __restrict__ preq, int n, int quant) {
+    const int t = (int) threadIdx.x;
+    const size_t at = (size_t) blockIdx.x * (size_t) n;
+    __shared__ float ws[kWideNorm / 32];
+    auto total = [&](float acc) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+        if ((t & 31) == 0) ws[t >> 5] = acc;
+        __syncthreads();
+        float s = 0.0f;
+        for (unsigned w = 0; w < kWideNorm / 32; ++w) s += ws[w];
+        __syncthreads();
+        return s;
+    };
+    float a[8], b[8], wp[8], wn[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int i = t + j * (int) kWideNorm;
+        const bool in = i < n;
+        a[j] = in ? y[at + i] : 0.0f;
+        b[j] = in ? xin[at + i] : 0.0f;
+        wp[j] = in && post_w ? post_w[i] : 1.0f;
+        wn[j] = in && pre_w ? pre_w[i] : 1.0f;
+    }
+    float acc = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc += a[j] * a[j];
+    const float sc1 = detail::rms_scale(total(acc) / (float) n, eps_post);
+    acc = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        a[j] = detail::rms_elem(a[j], sc1, wp[j]) + b[j];
+        acc += a[j] * a[j];
+    }
+    const float sc2 = detail::rms_scale(total(acc) / (float) n, eps);
+    detail::Q81Block* q = (detail::Q81Block*) preq + (size_t) blockIdx.x * (size_t) (n / 32);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int i = t + j * (int) kWideNorm;
+        if (i >= n) break;   // a whole warp's: 32 divides n
+        const float v = detail::rms_elem(a[j], sc2, wn[j]);
+        res_out[at + i] = a[j];
+        pre[at + i] = v;
+        if (quant) quantize_q81_warp(v, q + (i >> 5));
     }
 }
 
@@ -289,12 +362,11 @@ int64_t row_chunk(int64_t rows) { return rows <= 16 ? rows : 8; }
 // fallback list (glm_mmvq.hpp).
 
 
-// This device's compute capability for the tables (major * 10 + minor), per device ordinal; 0 off CUDA -
-// the HIP build has no IL kernel (native_mmvq.cu's HIP stubs, QFN's own rule), so a HIP card's route
-// answer is native_mmvq's multi-column kernels (the 9070 XT's answer, glm_mmvq.hpp's gfx1201 note).
+// This device's compute capability for the tables (major * 10 + minor), per device ordinal; on HIP
+// kCcRdna4 for a gfx12 card (mmvq_tc runs there, the IL kernels do not), else 0.
 int device_cc() {
 #if defined(__HIPCC__)
-    return 0;
+    return rdna4_device() ? kCcRdna4 : 0;
 #else
     static int cc[16] = {};
     int dev = 0;
@@ -312,26 +384,18 @@ int device_cc() {
 #endif
 }
 
-// The interleaved copy's device scratch, per device (the Q8_1 blocks stay the caller's - only the copy
-// is ours; QFN's callers own theirs, engines/qfn/src/core/verify.cpp:1144).  Grown on demand, never
-// shrunk; a growth leaves the old buffer to the runtime (the decode walk device-syncs every entry on a
-// null stream, so the old buffer is idle by the next call, and the sizes settle after the first layer's
-// widest shape - at most a couple of growths per device, a few hundred KB).
-uint8_t* il_scratch(std::size_t bytes) {
-    static uint8_t* buf[16] = {};
-    static std::size_t have[16] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
-    if (have[dev] < bytes) {
-        void* p = nullptr;
-        if (cudaMalloc(&p, bytes) != cudaSuccess) {
-            cudaGetLastError();
-            return nullptr;
-        }
-        buf[dev] = (uint8_t*) p;
-        have[dev] = bytes;
-    }
-    return buf[dev];
+// The interleaved copy's device scratch (the Q8_1 blocks stay the caller's - only the copy is ours).
+uint8_t* il_scratch(std::size_t bytes, void* stream) {
+    static StreamScratch s;
+    return (uint8_t*) s.get(bytes, stream);
+}
+
+// mmvq_tc's activation copy: made once, sized for 64 rows of 33280 values (the drafter's five taps), so a captured
+// graph never meets an allocation or a moved buffer.  nullptr: a wider matrix, or no room.
+uint8_t* tc_scratch(std::size_t bytes, void* stream) {
+    constexpr std::size_t kBytes = std::size_t(64 / 8) * (33280 / 32) * 320;
+    static StreamScratch s;
+    return bytes > kBytes ? nullptr : (uint8_t*) s.get(kBytes, stream);
 }
 
 // The stream a routed call enqueues on: the caller's, or the legacy one when the caller passed null
@@ -342,25 +406,24 @@ void* routed_stream(void* stream) { return stream != nullptr ? stream : (void*) 
 }  // namespace
 
 // SAGUARO_GLM_MMVQ: the one switch (registered in serve/env_switches.py by tools/gen_env_switch_table.py,
-// allowlisted in config/env_reads_allow.txt): unset or =0 keeps the per-row kernel for every entry -
-// today's path, byte for byte (PLAN-gl-fast-routes.md step 4: the route is off until it is measured on
-// a card); any other value routes.  One reader for the whole lane - the family's own kernels (the
+// allowlisted in config/env_reads_allow.txt): 0 keeps the per-row kernel for every entry; unset or
+// any other value routes (measured on T4, P40 and RX 9070 XT, docs/PERF-LEDGER.md 12-25).  One reader for the whole lane - the family's own kernels (the
 // drafter's projections, the head's dot) ask glm_mmvq_on() rather than reading the environment again.
 bool glm_mmvq_on() {
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_GLM_MMVQ");
-        const bool set = v != nullptr && v[0] != '0';
-        if (set) std::fprintf(stderr, "glimmer: SAGUARO_GLM_MMVQ on: the quantised products run on the MMVQ kernels\n");
-        return set;
+        const bool off = v != nullptr && v[0] == '0';
+        if (off) std::fprintf(stderr, "glimmer: SAGUARO_GLM_MMVQ=0: the quantised products run on the plain kernels\n");
+        return !off;
     }();
     return on;
 }
 
 void quantize_q8_1(const float* x, void* xq, int64_t n_in, int64_t rows, void* stream) {
     if (rows <= 0 || n_in <= 0 || n_in % 32 != 0) return;
-    const int64_t n = rows * (n_in / 32);
-    const int blocks = (int) ((n + kThreads - 1) / kThreads);
-    quantize_q81_kernel<<<blocks, (int) kThreads, 0, (cudaStream_t) stream>>>(x, (uint8_t*) xq, n_in,
+    const int64_t n = rows * n_in;   // a lane a value
+    const int blocks = (int) ((n + 255) / 256);
+    quantize_q81_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(x, (uint8_t*) xq, n_in,
                                                                               rows);
     check("maya::kernels::quantize_q8_1");
     sync("maya::kernels::quantize_q8_1", stream);
@@ -383,15 +446,23 @@ void gemv(int type, const void* w, const float* x, float* y, int64_t n_in, int64
     }
 }
 
-void gemv_q(int type, const void* w, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t rows,
-            void* stream) {
+void gemv_q_reserve(void* stream) {
+    if (glm_mmvq_on() && glm_mmvq::tc_takes(device_cc(), 12, 8, 256, 4096)) tc_scratch(1, routed_stream(stream));
+}
+
+namespace {
+// gemv_q's body.  `tc_ready` (may be null): whether tc_scratch already holds this xq's rows, for callers that multiply
+// one activation by several matrices in a row (qkv_gate).
+void gemv_q_routed(int type, const void* w, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t rows,
+                   void* stream, bool* tc_ready) {
     require(type, n_in);
     if (rows <= 0) return;
     // The MMVQ route (glm_mmvq.hpp): the decode window's bandwidth-bound path, and - PLAN-gl-fast-routes.md
     // step 1 - the reads' and the wide verifies' too, in ROW GROUPS.  native_mmvq's own shape check wants
     // int n_in / n_out, so a shape that does not fit stays on the per-row kernel rather than truncating;
     // the route's window (1..4 rows to the interleaved kernel, 5..kRouteMaxGroupRows to the family's
-    // multi-column kernels), the type's block and the switch are glm_mmvq::route's.  A call of more than
+    // multi-column kernels; on sm_75 2..64 rows of Q4_K / Q5_K to the tensor cores, mmvq_tc.hpp), the
+    // type's block and the switch are glm_mmvq::route's.  Any other call of more than
     // kRouteMaxGroupRows rows walks in groups of route_group()'s size (8 - the family's column ceiling,
     // native_mmvq.hpp:15-16, and QFN's own group for a wide window, verify.cpp's mmvq_columns :1386-1395),
     // each group's own answer; the gates do not depend on the row count, so the first group's answer
@@ -399,16 +470,33 @@ void gemv_q(int type, const void* w, const void* xq, float* y, int64_t n_in, int
     if (glm_mmvq_routes(type, n_in, n_out)) {
         void* const s = routed_stream(stream);
         const int64_t xr = (int64_t) q8_1_row_bytes(n_in);
-        for (int64_t r0 = 0; r0 < rows; r0 += glm_mmvq::route_group(rows)) {
-            const int64_t rc = rows - r0 < glm_mmvq::route_group(rows) ? rows - r0 : glm_mmvq::route_group(rows);
-            const glm_mmvq::Route route = glm_mmvq::route(glm_mmvq_on(), device_cc(), type, rc, n_in, n_out);
+        const int cc = device_cc();
+        int64_t rc = 0;
+        for (int64_t r0 = 0; r0 < rows; r0 += rc) {
+            rc = glm_mmvq::route_group(cc, type, rows - r0, n_in, n_out);
+            const glm_mmvq::Route route = glm_mmvq::route(glm_mmvq_on(), cc, type, rc, n_in, n_out, true);
             const uint8_t* const xg = (const uint8_t*) xq + (size_t) r0 * (size_t) xr;
             float* const yg = y + (size_t) r0 * (size_t) n_out;
+            if (route == glm_mmvq::kMmvqTc) {
+                uint8_t* const xt = mmvq_tc_supported(type, w, (int) n_in, (int) rc)
+                                        ? tc_scratch(mmvq_tc_act_bytes((int) n_in, (int) rc), s)
+                                        : nullptr;
+                if (xt != nullptr) {
+                    const bool whole = rc == rows;   // the copy holds the caller's every row
+                    if (!(whole && tc_ready != nullptr && *tc_ready)) mmvq_tc_prepare(xg, xt, (int) n_in, (int) rc, s);
+                    if (tc_ready != nullptr) *tc_ready = whole;
+                    mmvq_tc(type, w, xt, yg, (int) n_in, (int) n_out, (int) rc, s);
+                    check("maya::kernels::gemv_q");
+                    sync("maya::kernels::gemv_q", stream);
+                    continue;
+                }
+                rc = glm_mmvq::route_group(rc);   // the family's plain kernels, 8 rows at a time
+            }
             if (route == glm_mmvq::kMmvqIl) {
                 // QFN's interleaved shape (verify.cpp:1812-1825): the copy of the group's q8_1 blocks, then
                 // the rows-a-warp kernel over it.  No scratch (allocation failed): the family's plain
                 // kernel - the same route's family, just without the interleaved copy.
-                uint8_t* const xil = il_scratch(native_q8_1_il_bytes((int) n_in, (int) rc));
+                uint8_t* const xil = il_scratch(native_q8_1_il_bytes((int) n_in, (int) rc), s);
                 if (xil != nullptr) {
                     native_q8_1_interleave(xg, xil, (int) n_in, (int) rc, s);
                     native_mmvq_il(type, w, xg, xil, yg, (int) n_in, (int) n_out, (int) rc, s);
@@ -437,6 +525,13 @@ void gemv_q(int type, const void* w, const void* xq, float* y, int64_t n_in, int
     }
 }
 
+}  // namespace
+
+void gemv_q(int type, const void* w, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t rows,
+            void* stream) {
+    gemv_q_routed(type, w, xq, y, n_in, n_out, rows, stream, nullptr);
+}
+
 // The fusion is the composition, as on the CPU backend: the activation quantised once, all four reading
 // that one buffer.  (The bitwise fused-vs-unfused check in models/glimmer's tests/linear_test.cpp holds
 // here too, the entries being the same launches in the same order.)  The four gemv_q calls are the routed
@@ -447,10 +542,11 @@ void qkv_gate(int type, const void* wq, const void* w_gate, const void* wk, cons
               int64_t n_q, int64_t n_gate, int64_t n_k, int64_t n_v, int64_t rows, void* stream) {
     require(type, n_in);
     quantize_q8_1(x, xq, n_in, rows, stream);
-    gemv_q(type, wq, xq, y_q, n_in, n_q, rows, stream);
-    gemv_q(type, w_gate, xq, y_gate, n_in, n_gate, rows, stream);
-    gemv_q(type, wk, xq, y_k, n_in, n_k, rows, stream);
-    gemv_q(type, wv, xq, y_v, n_in, n_v, rows, stream);
+    bool tc_ready = false;
+    gemv_q_routed(type, wq, xq, y_q, n_in, n_q, rows, stream, &tc_ready);
+    gemv_q_routed(type, w_gate, xq, y_gate, n_in, n_gate, rows, stream, &tc_ready);
+    gemv_q_routed(type, wk, xq, y_k, n_in, n_k, rows, stream, &tc_ready);
+    gemv_q_routed(type, wv, xq, y_v, n_in, n_v, rows, stream, &tc_ready);
 }
 
 void silu_mul(const float* gate, const float* up, float* act, int64_t n, void* stream) {
@@ -470,7 +566,7 @@ void swiglu(const float* gate, const float* up, float* act, void* actq, int64_t 
 void rms_norm(const float* x, const float* w, float eps, int64_t n, int64_t rows, float* y,
               void* stream) {
     if (rows <= 0 || n <= 0) return;
-    rms_norm_kernel<<<(unsigned) rows, 32, 0, (cudaStream_t) stream>>>(x, w, eps, n, y);
+    rms_norm_kernel<<<(unsigned) rows, kNormThreads, 0, (cudaStream_t) stream>>>(x, w, eps, n, y);
     check("maya::kernels::rms_norm");
     sync("maya::kernels::rms_norm", stream);
 }
@@ -480,7 +576,14 @@ void sandwich(const float* y, const float* xin, const float* post_w, const float
     if (rows <= 0 || n <= 0) return;
     // the quantise needs n a multiple of 32, as quantize_q8_1's own guard has it
     const int quant = preq != nullptr && n % 32 == 0 ? 1 : 0;
-    sandwich_kernel<<<(unsigned) rows, 32, (size_t) n * sizeof(float), (cudaStream_t) stream>>>(
+    if (n % 32 == 0 && n <= (int64_t) kWideNorm * 8) {
+        sandwich_wide_kernel<<<(unsigned) rows, kWideNorm, 0, (cudaStream_t) stream>>>(
+            y, xin, post_w, pre_w, eps_post, eps, res_out, pre, (uint8_t*) preq, (int) n, quant);
+        check("maya::kernels::sandwich");
+        sync("maya::kernels::sandwich", stream);
+        return;
+    }
+    sandwich_kernel<<<(unsigned) rows, kNormThreads, (size_t) n * sizeof(float), (cudaStream_t) stream>>>(
         y, xin, post_w, pre_w, eps_post, eps, res_out, pre, (uint8_t*) preq, n, quant);
     check("maya::kernels::sandwich");
     sync("maya::kernels::sandwich", stream);

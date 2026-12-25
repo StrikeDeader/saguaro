@@ -10,14 +10,16 @@
 // the family QFN's decode runs (the reference call shape: engines/qfn/src/core/layer.cpp:211-213 for one
 // column, engines/qfn/src/core/verify.cpp:1812-1825 for a multi-row window: quantize once, then
 // native_mmvq, or native_q8_1_interleave + native_mmvq_il where the per-arch table says the interleaved
-// kernel takes the shape).  This header decides, per call, which of the three paths a decode GEMV takes:
+// kernel takes the shape).  This header decides, per call, which of the four paths a decode GEMV takes:
 //
 //   kOldKernel - the per-row kernel (the fallback: an uncovered type, a shape native MMVQ's own check
-//                would refuse, or SAGUARO_GLM_MMVQ unset / =0 - the one switch, read in the backend and
-//                registered in serve/env_switches.py; off until measured, PLAN-gl-fast-routes.md step 4);
+//                would refuse, or SAGUARO_GLM_MMVQ=0 - the one switch, read in the backend and
+//                registered in serve/env_switches.py; on by default);
 //   kMmvq      - native_mmvq on the caller's q8_1 blocks (the family's plain kernels);
 //   kMmvqIl    - native_mmvq_il on an interleaved copy of the same blocks (native_q8_1_interleave),
-//                the rows-a-warp table's answer for this card.
+//                the rows-a-warp table's answer for this card;
+//   kMmvqTc    - mmvq_tc (int8 tensor cores, mmvq_tc.hpp) for up to 64 rows at once: a drafted verify
+//                window and the prompt reads.  Its outputs match native_mmvq to float rounding, not bitwise.
 //
 // The window.  The route serves the decode GEMVs: 1..4 rows (PLAN-gl-speed-mmvq.md step 1 - one chat's
 // token, two chats' tokens, the small verify heads the tree's decode walks issue; the IL tables'
@@ -46,11 +48,8 @@
 //     p40-nonfinite-136 blocker, docs/MMVQ_IL_TABLE.md:49-52), so the P40's Q8_0 keeps native_mmvq's
 //     kernels exactly as QFN ships them, and opting the kernel back in is the engine's switch
 //     (SAGUARO_SM61_Q8IL=1), not this table's;
-//   gfx1201 (RX 9070 XT) - no row: the IL kernels are CUDA-only in this tree (QFN's own rule,
-//     engines/qfn/src/kernels/cuda/native_mmvq.cu:1564 "the HIP paths keep native_mmvq's kernels", and
-//     its HIP stubs at :3574-3591), so the 9070 XT's decode runs native_mmvq's multi-column kernels -
-//     the same family and the same call QFN's HIP build runs.  A measured gfx1201 IL table is card work
-//     (the A/B measures whether it is owed).
+//   gfx1201 (RX 9070 XT) - no row: the IL kernels are CUDA-only in this tree.  One row (and k / v under 5) runs
+//     native_mmvq, the rest the matrix cores (tc_takes, cc 1200).
 //
 // Every other compute capability (sm_60, sm_70, sm_80+, ...) reads 0 here - native_mmvq's kernels, the
 // family's plain path - until a measured table is carried; QFN's per-arch tables (mmvq_il_table.hpp's
@@ -163,9 +162,27 @@ inline int rows_for(int cc, int type, int ncols, int64_t n_out) {
     return 0;
 }
 
+/// The rows one tensor-core launch pair takes (mmvq_tc.hpp's kMmvqTcMaxRows).
+inline constexpr int64_t kRouteMaxTcRows = 64;
+
+/// True where mmvq_tc is the fastest kernel, measured with models/glimmer/tests/glm_rows_bench.cpp over Glimmer's shapes, Q4_K
+/// and Q5_K: on a T4 (sm_75, tensor cores) from 2 rows, on a P40 (sm_61, INT8 dot products) from one, on an RX 9070 XT (1200,
+/// rdna_device.hpp's kCcRdna4) from 2, 5 for a matrix of few rows (k / v).  No other generation has been measured: none takes it.
+inline bool tc_takes(int cc, int type, int64_t rows, int64_t n_in, int64_t n_out) noexcept {
+    if ((cc != 75 && cc != 61 && cc != 1200) || (type != 12 && type != 13) || n_in % 256 != 0) return false;
+    return rows >= (cc == 61 ? 1 : cc == 1200 && n_out < 1024 ? 5 : 2);
+}
+
+/// The rows the next launch of a call takes with `rows` left on this card and shape: up to 64 where the tensor-core
+/// kernel runs, else route_group()'s.
+inline int64_t route_group(int cc, int type, int64_t rows, int64_t n_in, int64_t n_out) noexcept {
+    if (tc_takes(cc, type, rows, n_in, n_out)) return rows < kRouteMaxTcRows ? rows : kRouteMaxTcRows;
+    return route_group(rows);
+}
+
 /// The route's answer for one GEMV call, or for one ROW GROUP of a wider call (the backend walks a call
 /// of more than kRouteMaxRows rows in groups of route_group()'s size and asks per group).  `on` is the
-/// SAGUARO_GLM_MMVQ switch's value (the backend reads it; unset or =0 forces the per-row kernel), `cc`
+/// SAGUARO_GLM_MMVQ switch's value (the backend reads it; =0 forces the per-row kernel), `cc`
 /// the card's compute capability (0 off CUDA - the HIP build has no IL kernel, glimmer_linear.cu's
 /// device_cc), `rows` the call's (or the group's) row count, `n_in` / `n_out` the shape.  n_in must
 /// also be a multiple of the type's block (the library's min_n_in: 256 / 64 / 32) for native MMVQ's own
@@ -175,9 +192,10 @@ inline int rows_for(int cc, int type, int ncols, int64_t n_out) {
 /// that routes at all routes in every group: only the ANSWER changes with the rows (1..4 may take the
 /// interleaved kernel; 5..kRouteMaxGroupRows has no cell in this lane's tables and takes native_mmvq's
 /// multi-column kernels).
-enum Route : int { kOldKernel = 0, kMmvq = 1, kMmvqIl = 2 };
+enum Route : int { kOldKernel = 0, kMmvq = 1, kMmvqIl = 2, kMmvqTc = 3 };
 
-inline Route route(bool on, int cc, int type, int64_t rows, int64_t n_in, int64_t n_out) {
+/// `tc`: the caller can launch mmvq_tc (Glimmer's gemv_q); without it kMmvqTc is never the answer.
+inline Route route(bool on, int cc, int type, int64_t rows, int64_t n_in, int64_t n_out, bool tc = false) {
     if (!on) return kOldKernel;
     if (rows < 1) return kOldKernel;
     if (!mmvq_type_covered(type)) return kOldKernel;
@@ -188,6 +206,7 @@ inline Route route(bool on, int cc, int type, int64_t rows, int64_t n_in, int64_
         default: break;
     }
     if (n_in % be != 0) return kOldKernel;
+    if (tc && tc_takes(cc, type, rows, n_in, n_out)) return kMmvqTc;
     if (rows >= 2 && rows <= kRouteMaxRows && rows_for(cc, type, (int) rows, n_out) != 0) return kMmvqIl;
     return kMmvq;
 }

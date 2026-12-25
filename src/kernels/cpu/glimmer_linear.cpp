@@ -44,6 +44,8 @@ float norm_row(const float* x, float* y, const float* w, float eps, int64_t n) {
 
 }  // namespace
 
+void gemv_q_reserve(void*) {}
+
 void quantize_q8_1(const float* x, void* xq, int64_t n_in, int64_t rows, void* stream) {
     (void) stream;
     if (rows <= 0 || n_in <= 0 || n_in % 32 != 0) return;

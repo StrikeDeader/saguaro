@@ -87,8 +87,8 @@ enum WeightType : int {
     kQ2_0 = 42,
 };
 
-/// The route's one switch, SAGUARO_GLM_MMVQ, read once per process (glm_mmvq.hpp's rule: unset or "0"
-/// keeps the per-row kernel for every shape - today's path, byte for byte; any other value routes).
+/// The route's one switch, SAGUARO_GLM_MMVQ, read once per process (glm_mmvq.hpp's rule: "0" keeps the
+/// per-row kernel for every shape; unset or any other value routes).
 /// One reader for the whole lane: the CUDA / HIP backend defines it here's counterpart in
 /// src/kernels/cuda/glimmer_linear.cu (the read the env lint and tools/gen_env_switch_table.py scan -
 /// they cover src/ and engines/, not this header), and the family's own kernels - the drafter's
@@ -96,6 +96,10 @@ enum WeightType : int {
 /// decision in one place.  The CPU backend has no counterpart and never calls it or glm_mmvq_routes
 /// below (nothing on the CPU side routes), so a CPU translation unit that did would not link.
 bool glm_mmvq_on();
+
+/// Allocates what the multi-row route needs on the current card for launches on `stream` (2.5 MB where it runs mmvq_tc, else nothing), so that no
+/// captured gemv_q allocates.  A call that finds nothing reserved still works.  No-op on the CPU backend.
+void gemv_q_reserve(void* stream);
 
 /// True when a GEMV of this shape would take the route at all: the switch on, the type one
 /// native_mmvq reads, n_in a multiple of the type's block, and n_in / n_out inside native MMVQ's int
