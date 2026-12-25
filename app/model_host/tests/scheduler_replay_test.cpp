@@ -47,6 +47,8 @@
 #include <map>
 #include <span>
 #include <string>
+#include <chrono>
+#include <thread>
 #include <vector>
 
 namespace sm = saguaro::model;
@@ -158,6 +160,14 @@ struct Rig {
         for (int i = from; i < to && !loop->idle(); ++i) {
             ev.step = i;
             loop->step();
+        }
+    }
+    // the same by the clock: a request that waits for memory looks again after a while, not after a number of steps
+    void run_for(double seconds) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+        while (!loop->idle() && std::chrono::steady_clock::now() < end) {
+            loop->step();
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
     }
 };
@@ -709,8 +719,8 @@ void mix3() {
 }
 
 // Mix 4: a grow refused.  Phase 1 reads a short conversation in; phase 2 continues it while the memory
-// refuses the grow (the real host_loop ends the request); phase 3 retries with the memory back (the
-// real host_loop serves it).  The simulation compares the hl side (fail + retry to the back of the
+// refuses the grow (the real host_loop lets it wait, as the Scheduler does); phase 3 has the memory back and
+// a second request with the same prompt (the real host_loop serves both).  The simulation compares the hl side (fail + retry to the back of the
 // queue) with the sch side (the counted wait).
 void mix4() {
     const auto p1 = prompt_of(9, 8);
@@ -729,17 +739,18 @@ void mix4() {
     check((int) cont.size() == 57, "mix4: the continuation is 57 tokens");
 
     // phase 2: the grow refused while the continuation reads (the third chunk's ensure_cells grows
-    // past 32 cells - the refusal the real host_loop ends the request with)
+    // past 32 cells)
     r.mem->short_ = true;
     r.submit(1, cont, 5);
-    r.run();
-    check(r.ev.finish.count(1) && r.ev.finish[1] == "error",
-          "mix4: the real host_loop ends the refused request with an error");
+    r.run_for(0.5);
+    check(!r.ev.finish.count(1), "mix4: the real host_loop lets the refused request wait");
     r.mem->short_ = false;
 
-    // phase 3: the memory back - the same continuation is served (the conversation kept its fed cells)
+    // phase 3: the memory back - the one that waited goes on, and the same continuation again is served
     r.submit(2, cont, 5);
-    r.run();
+    r.run_for(30);
+    check(r.ev.finish.count(1) && r.ev.finish[1] == "length" && r.ev.toks[1] == toy::toy_greedy(cont, 5),
+          "mix4: the request that waited is served in full");
     check(r.ev.finish.count(2) && r.ev.finish[2] == "length", "mix4: the retry is served");
     check(r.ev.toks[2] == toy::toy_greedy(cont, 5), "mix4: the retry's tokens are the greedy continuation");
 
@@ -759,7 +770,7 @@ void mix4() {
     Sim hl = run_sim(false);
     Sim sch = run_sim(true);
 
-    check(hl.failed_count == 1 && hl.had_error, "mix4: the hl side ended the refused request once (the real loop's shape)");
+    check(hl.failed_count == 1 && hl.had_error, "mix4: the hl side ended the refused request once (the loop before 1.4.1)");
     check(sch.failed_count == 0, "mix4: the sch side never ended a request - it waited (SCHED-11)");
     check(sch.first_tok.count(0) && sch.tps.count(0), "mix4: the sch side served the refused request");
     check(hl.first_tok.count(0) && sch.first_tok.count(0), "mix4: both sides produced a first token");
