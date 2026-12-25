@@ -79,12 +79,11 @@ Every check is BUILT from what exists, called and never copied:
                 3 s - the engine's same-instant saguaro_reconcile_footprint_gap_bytes is checked every 5 s
                 during movement, and at each quiet point the engine's gap is recorded as agreeing with the
                 external one within 64 MiB; the same 256 MiB bars at the quiet points) and the MU-2
-                arena-regrow scenario (PLAN-migration P3 items 15/18; DESIGN-metal-unify 4).  mu1-reconcile is
-                the tool's own: this tool generates the scenario (the server on the gate's own port from the
-                install's own config, the conversations, tools/mu1_quiet.py's quiet-point sampler at each
-                phase) - no script on the host is needed for it.  arena-regrow's --mac-scenario names a script
-                on the Mac; it is run as `bash <script> <name>` and its exit code is the verdict; without it
-                arena-regrow is NOT-RUN with that pointer, and the Mac's verdict is INCOMPLETE, not PASS.
+                arena-regrow scenario (PLAN-migration P3 items 15/18; DESIGN-metal-unify 4): after long
+                conversations the expert arena must come back WHILE ANSWERS RUN (no step is taken idle), and
+                the short answers' speeds are recorded.  This tool generates both (the server on the gate's own
+                port from the install's own config; tools/mu1_quiet.py's quiet-point sampler at each phase,
+                tools/arena_regrow.py) - no script on the host is needed.
 
 The card protocol (the plan: copy how release_gate does it) - around every check that loads a model the script
 claims the cards (a "CLAIM p3-exit-<host>: ..." line in the host's /tmp/gpu-status, removed by the script's own
@@ -133,8 +132,7 @@ no card, no server; the MU-1 sampler's feeds (the metrics body, the footprint fi
 too, so the quiet / moving / disagreeing-engine-gap verdicts are pinned without a server or a card.
 
     python tools/p3_exit.py mangonel --g3-baseline v1.3.10          # the P3 exit on mangonel, over ssh
-    python tools/p3_exit.py mac --mac-scenario ~/p3-scenarios.sh    # the Mac (mu1-reconcile is the tool's
-                                                                    # own; --mac-scenario is arena-regrow's)
+    python tools/p3_exit.py mac                                     # the Mac (its two scenarios included)
     python tools/p3_exit.py mortar --dry-run                        # the plan, nothing run
     python tools/p3_exit.py --table                                 # the recorded per-host table
 
@@ -220,12 +218,6 @@ METRIC_RECORDED = ("saguaro_quiet_wait_seconds", "saguaro_return_after_give_tota
 # map), the folder the top project's Release test build writes its tests into.  --build-dir still overrides.
 BUILD_DIR_BY_BACKEND = {"hip": "build-hip", "metal": "build-metal", "intel": "build-sycl"}
 BUILD_DIR_DEFAULT = "build"
-# The Mac scenarios the manager's --mac-scenario script runs.  mu1-reconcile is NOT one of them any more: its
-# quiet-point method is the tool's own now (PLAN-p3-mu1-quiet-point - _mu1_scenario_script generates it), and
-# it does not share the sampler with arena-regrow (whose verdict is the arena growing back off the engine log,
-# not the reconcile).  (name, timing) - arena-regrow's lone-chat >= 38 tok/s line is a speed figure, so the
-# guard runs before it.
-MAC_SCENARIOS = (("arena-regrow", True),)
 
 
 def claim_tag(host: str) -> str:
@@ -448,30 +440,20 @@ def _step_overhead_script(a) -> str:
             + "exit $rc\n")
 
 
-def _mac_scenario_script(a, name: str) -> str:
-    """One Mac scenario check: the manager's script on the Mac, run as `bash <script> <name>`, its exit code
-    the verdict (the arena-regrow scenario - PLAN-migration P3 items 15/18)."""
-    return (f"if [ ! -f {shlex.quote(a.mac_scenario)} ]; then\n"
-            + f'  echo "the Mac scenario script {a.mac_scenario} is not on the host"\n'
-            + "  exit 1\n"
-            + "fi\n"
-            + f'bash {shlex.quote(a.mac_scenario)} {name}\n')
-
-
-# The mu1-reconcile scenario's body (PLAN-p3-mu1-quiet-point), generated around its tokens.  A plain template
+# The Mac scenarios: one head (the scenario's own server, loaded) and a body each, generated around their tokens.  A plain template
 # with @TOKENS@ rather than an f-string: the body carries awk/python heredoc braces and bash's own ${VAR}s,
 # which an f-string would have to double every one of - the tokens keep the bash readable as bash.
-MU1_SCENARIO_TEMPLATE = r"""BETA=@BETA@
+MAC_SERVER_TEMPLATE = r"""BETA=@BETA@
 cd "$BETA" || exit 1
 PY="$BETA/.venv/bin/python"
 MQ="$BETA/tools/mu1_quiet.py"
 if [ ! -f "$MQ" ]; then
-  echo "the install carries no tools/mu1_quiet.py - the MU-1 quiet-point sampler is not in this build; the mu1-reconcile check is the tool's own (PLAN-p3-mu1-quiet-point) and needs it"
+  echo "the install carries no tools/mu1_quiet.py - the MU-1 quiet-point sampler is not in this build; the Mac scenarios need it"
   exit 1
 fi
 GATE_OUT="${XDG_CACHE_HOME:-$HOME/.cache}/saguaro-p3-exit"; mkdir -p "$GATE_OUT"
 @PICK@SRC_CFG="$CFG"
-RUN="$GATE_OUT/run-mu1-reconcile-$(date +%m%d-%H%M%S)"; mkdir -p "$RUN/sessions"
+RUN="$GATE_OUT/run-@NAME@-$(date +%m%d-%H%M%S)"; mkdir -p "$RUN/sessions"
 CFG="$RUN/cfg.json"
 LOG="$RUN/engine.log"
 PORT=@PORT@
@@ -536,7 +518,10 @@ trace() { grep -nE 'arena|gave back|grew back|gave way|K/V .*grew|mem\.|memory p
 mark() { wc -l < "$LOG" 2>/dev/null | tr -d ' '; }
 say "loaded; arena $(arena_now) GB"
 say "METRICS after-first-chat: $("$PY" "$MQ" metrics --config "$CFG" --port "$PORT")"
+"""
 
+# The mu1-reconcile scenario's body (PLAN-p3-mu1-quiet-point).
+MU1_SCENARIO_TEMPLATE = r"""
 POINT_FAIL=0; MOVE_FAIL=0; WP=""
 point() {   # point NAME - at a quiet moment (tools/mu1_quiet.py's quiet: no arena or K/V movement in the
             # engine log for QUIET_S and the external footprint steady within 64 MiB over 3 s): the ledger
@@ -614,19 +599,24 @@ say "mu1-reconcile FAIL (points $([ "$POINT_FAIL" = 0 ] && echo pass || echo FAI
 # results are read.
 """
 
+# The arena-regrow scenario's body (MU-2): tools/arena_regrow.py against the head's server; its exit code is the
+# verdict, its figures ride after the marker.  The run folder is kept as mu1-reconcile's is.
+REGROW_SCENARIO_TEMPLATE = r"""
+RC=0
+"$PY" "$BETA/tools/arena_regrow.py" --config "$CFG" --port "$PORT" --log "$LOG" --steps "$RUN/steps.txt" \
+  --json "$RUN/regrow.json" || RC=$?
+echo "--- arena / memory trace ---" | tee -a "$RUN/steps.txt"
+trace | tee -a "$RUN/steps.txt"
+stop_srv
+if [ -f "$RUN/regrow.json" ]; then echo "@MARK@"; cat "$RUN/regrow.json"; echo; fi
+exit $RC
+"""
 
-def _mu1_scenario_script(a) -> str:
-    """The mu1-reconcile scenario (PLAN-p3-mu1-quiet-point, the manager's ruling 12-20): the tool's own - no
-    script on the host.  The Mac's method in the tree: the server starts on the gate's own port from a copy of
-    the install's own config (the run's folder carries the log, the sessions and the profile save - nothing
-    written in the tree), the engine's pid comes from the config's exe, the load is one short chat + the
-    arena's line + a settle, then four quiet points (at-load / after-100K / after-give-way / after-drop) -
-    each taken by tools/mu1_quiet.py's point at a quiet moment (the external footprint against the ledger's
-    total within the bar, the engine's same-instant gap agreeing with the external one) - and the engine's
-    gap watched every 5 s during each ~100K conversation (every sample within the bar).  The bars and the
-    timing are mu1_quiet's own (the one source).  Its exit code is the verdict; its samples ride after the
-    marker for the results file."""
-    return (MU1_SCENARIO_TEMPLATE
+
+def _mac_scenario_script(a, name: str, body: str) -> str:
+    """One Mac scenario: the server head and the body, their tokens filled in."""
+    return ((MAC_SERVER_TEMPLATE + body)
+            .replace("@NAME@", name)
             .replace("@BETA@", shlex.quote(a.beta))
             .replace("@PICK@", RG._config_pick(a))
             .replace("@WRAP@", _wrap("mac", a, "claim"))
@@ -643,6 +633,25 @@ def _mu1_scenario_script(a) -> str:
             .replace("@CLEANSESS@", "" if getattr(a, "keep_work", False)
                      else 'rm -rf "$RUN/sessions" 2>/dev/null; ')
             .replace("@MARK@", MEASURED_MARK))
+
+
+def _mu1_scenario_script(a) -> str:
+    """The mu1-reconcile scenario (PLAN-p3-mu1-quiet-point, the manager's ruling 12-20): the tool's own - no
+    script on the host.  The Mac's method in the tree: the server starts on the gate's own port from a copy of
+    the install's own config (the run's folder carries the log, the sessions and the profile save - nothing
+    written in the tree), the engine's pid comes from the config's exe, the load is one short chat + the
+    arena's line + a settle, then four quiet points (at-load / after-100K / after-give-way / after-drop) -
+    each taken by tools/mu1_quiet.py's point at a quiet moment (the external footprint against the ledger's
+    total within the bar, the engine's same-instant gap agreeing with the external one) - and the engine's
+    gap watched every 5 s during each ~100K conversation (every sample within the bar).  The bars and the
+    timing are mu1_quiet's own (the one source).  Its exit code is the verdict; its samples ride after the
+    marker for the results file."""
+    return _mac_scenario_script(a, "mu1-reconcile", MU1_SCENARIO_TEMPLATE)
+
+
+def _regrow_scenario_script(a) -> str:
+    """The arena-regrow scenario (MU-2): the arena comes back while answers run - tools/arena_regrow.py."""
+    return _mac_scenario_script(a, "arena-regrow", REGROW_SCENARIO_TEMPLATE)
 
 
 def checks_for(host: str, a) -> list:
@@ -699,18 +708,10 @@ def checks_for(host: str, a) -> list:
                 + _wrap(host, a, "full") + RG._step_served_smoke(a.beta, a)))
     add("step-overhead", wrap="none", script=_step_overhead_script(a))
     if host == "mac":
-        # mu1-reconcile is the tool's own (PLAN-p3-mu1-quiet-point): the generated quiet-point scenario, no
-        # script on the host needed - --mac-scenario stays arena-regrow's
+        # both are the tool's own: generated scenarios, no script on the host.  arena-regrow's answers are a speed
+        # figure too, so the guard runs before it
         add("mu1-reconcile", timing=False, wrap="claim", script=_mu1_scenario_script(a))
-        for name, timing in MAC_SCENARIOS:
-            if a.mac_scenario:
-                add(name, timing=timing, wrap="claim", script=_mac_scenario_script(a, name))
-            else:
-                add(name, timing=timing, wrap="claim",
-                    notrun=(f"no --mac-scenario named - the {name} scenario (MU-2: the arena-regrow scenario, "
-                            f"DESIGN-metal-unify 4; the reference is saguaro/q1-mac-arena-fill, not merged "
-                            f"code) has no tool in this tree; fix: --mac-scenario <the script on the Mac, run "
-                            f"as `bash <script> {name}>"))
+        add("arena-regrow", timing=True, wrap="claim", script=_regrow_scenario_script(a))
     # WHAT DEPENDS ON WHAT (PLAN-p3-exit-arena-na: a FAIL in one check must not stop the independent checks
     # after it).  The whole graph, one edge:
     #   gs -> everything else.  GS is the stamp gate (a clean build of THIS tree, the card claim, the clock
@@ -1087,10 +1088,6 @@ def main(argv=None) -> int:
     ap.add_argument("--g3-baseline", default=None,
                     help="the G3 baseline: a git ref or a Saguaro folder (PERF-1 is always against the "
                          "previous release, e.g. v1.3.10); without it g3 is recorded NOT-RUN")
-    ap.add_argument("--mac-scenario", default=None, metavar="SCRIPT",
-                    help="the Mac's scenario script (run as `bash <script> <name>`): the arena-regrow scenario "
-                          "(MU-2); without it arena-regrow is recorded NOT-RUN.  mu1-reconcile is the tool's own "
-                          "(PLAN-p3-mu1-quiet-point) and needs no script on the host")
     ap.add_argument("--resume-g1", action="store_true",
                     help="the G1 check resumes the runs already in its cache folder instead of starting over "
                           "(PLAN-g1-no-stale-resume: G1 runs FRESH by default, because the 12-22 exit resumed "

@@ -7,9 +7,8 @@ results files land in a temp dir under scratch/ - nothing is written outside it.
 What is pinned, per the plan's asks:
   * the per-host check list (the plan's P3 Exit: GM, G1, G3, G4, step_overhead, the grow-stall read; the Mac's
     MU-1 reconcile + arena-regrow scenarios), in run order, gs first;
-  * the missing inputs are NOT-RUN with their pointer, never passed silently (g3 without --g3-baseline,
-    arena-regrow without --mac-scenario - mu1-reconcile needs no script on the host any more: its quiet-point
-    method is the tool's own, PLAN-p3-mu1-quiet-point);
+  * the missing inputs are NOT-RUN with their pointer, never passed silently (g3 without --g3-baseline);
+    the Mac's two scenarios are the tool's own and need no script on the host;
   * the MU-1 quiet-point sampler (tools/mu1_quiet.py) on fake metrics/footprint feeds: a quiet point passes
     (the ledger within 256 MiB of the external footprint, the engine's same-instant gap agreeing with the
     external one within 64 MiB), a point under movement never reaches quiet and FAILs, a disagreeing or a
@@ -99,14 +98,14 @@ def scratch_dir() -> Path:
 
 
 def knobs(**kw) -> argparse.Namespace:
-    d = dict(beta=BETA, config=None, note="P3 exit (1.4.0)", g3_baseline=None, mac_scenario=None,
+    d = dict(beta=BETA, config=None, note="P3 exit (1.4.0)", g3_baseline=None,
              metrics_url=None, prod_key="", port=8091, longctx_tokens=200000, longctx_timeout=3600,
              build_dir=None, start_timeout=600, out="scratch/p3-exit", hold_unloaded=None)
     d.update(kw)
     return argparse.Namespace(**d)
 
 
-FULL = dict(g3_baseline="v1.3.10", mac_scenario="/tmp/p3-scenarios.sh")
+FULL = dict(g3_baseline="v1.3.10")
 HOLD_SPEC = "http://127.0.0.1:8080,Qwen4-35B-A3B-UD-Q4_K_XL,/home/ken/.config/llama-swap-claude-key"
 
 
@@ -196,8 +195,7 @@ class CheckTable(unittest.TestCase):
             self.assertIn("refused:", buf.getvalue())
 
     def test_mu1_reconcile_is_the_tools_own_and_needs_no_script_on_the_host(self):
-        # PLAN-p3-mu1-quiet-point: the quiet-point method is the tool's own now - mu1-reconcile runs with no
-        # --mac-scenario (the generated scenario needs nothing on the host but the install itself)
+        # PLAN-p3-mu1-quiet-point: the generated scenario needs nothing on the host but the install itself
         c = [x for x in P.checks_for("mac", knobs()) if x["name"] == "mu1-reconcile"][0]
         self.assertIsNone(c["notrun"])
         s = c["script"]
@@ -210,21 +208,24 @@ class CheckTable(unittest.TestCase):
         self.assertIn("--quiet-s 8", s)
         self.assertIn("--maxwait 240", s)
         self.assertIn("sleep 5", s)                     # the engine gap watched every 5 s during movement
-        self.assertNotIn("p3-scenarios.sh", s)          # ... and no script on the host is run for it
 
-    def test_arena_regrow_without_a_script_is_not_run_with_its_pointer(self):
+    def test_arena_regrow_is_the_tools_own_too(self):
         c = [x for x in P.checks_for("mac", knobs()) if x["name"] == "arena-regrow"][0]
-        self.assertIsNone(c["script"])
-        self.assertIn("--mac-scenario", c["notrun"])
-        self.assertIn("arena-regrow", c["notrun"])
+        self.assertIsNone(c["notrun"])
+        s = c["script"]
+        self.assertIn('tools/arena_regrow.py" --config "$CFG"', s)
+        self.assertIn("CLAIM p3-exit-mac:", s)
+        self.assertIn("run-arena-regrow-", s)
+        self.assertIn("SAGUARO_CACHE_CLEAR_API=1", s)   # the drop
+        self.assertIn(P.MEASURED_MARK, s)
+        self.assertNotIn("moving_verdict", s)           # none of mu1-reconcile's body
 
-    def test_arena_regrow_with_a_script_runs_it_with_its_name(self):
-        for name, _t in P.MAC_SCENARIOS:
-            c = [x for x in P.checks_for("mac", knobs(**FULL)) if x["name"] == name][0]
-            self.assertIn("bash /tmp/p3-scenarios.sh " + name, c["script"])
-        # mu1-reconcile runs the tool's own scenario even when --mac-scenario is named (the method is the tool's)
-        c = [x for x in P.checks_for("mac", knobs(**FULL)) if x["name"] == "mu1-reconcile"][0]
-        self.assertNotIn("p3-scenarios.sh", c["script"])
+    def test_the_mac_scenarios_are_bash_with_every_token_filled(self):
+        for c in P.checks_for("mac", knobs()):
+            if c["name"] in ("mu1-reconcile", "arena-regrow"):
+                self.assertNotRegex(c["script"], r"@[A-Z]+@")
+                r = subprocess.run(["bash", "-n"], input=c["script"], text=True, capture_output=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_the_dependency_graph_is_gs_and_nothing_else(self):
         """PLAN-p3-exit-arena-na: a FAIL must not stop the independent checks.  The graph is one edge - gs ->
@@ -1284,11 +1285,14 @@ class RunHost(unittest.TestCase):
         self.assertNotIn("disturbed", g32)
 
     def test_mac_mu1_reconcile_is_the_tools_own_and_its_samples_ride_along(self):
-        # (mu1-reconcile needs no --mac-scenario: the generated scenario is the check; its samples - the points
+        # (the generated scenario is the check; its samples - the points
         # and the movement windows - ride after the marker into the results file, and its exit code the verdict)
         def ssh(host, script):
             if script.startswith("cat " + RG.STATUS_FILE):
                 return 0, ""
+            if "tools/arena_regrow.py" in script:
+                return 0, ("arena-regrow PASS: back\n" + P.MEASURED_MARK + "\n"
+                           + json.dumps({"ok": True, "tps_before": 38.0, "tps_last_after": 36.0}) + "\n")
             if "tools/mu1_quiet.py" in script:      # (the mu1-reconcile scenario: the tool's own)
                 return 0, ('POINT at-load: ledger 20566 MiB, phys_footprint 20585 MiB, diff -19 MiB '
                            '(bound 256) -> PASS\n'
@@ -1297,8 +1301,6 @@ class RunHost(unittest.TestCase):
                            + json.dumps({"points": [{"kind": "point", "name": "at-load", "ok": True,
                                                      "diff_mib": -19.0}], "moving": []})
                            + "\nmu1-reconcile PASS\n")
-            if "p3-scenarios.sh" in script:         # (arena-regrow: the manager's script on the Mac)
-                return 0, "arena-regrow PASS\n"
             if "curl" in script:
                 body = {"engine": {"saguaro_grow_stall_total": 0, "saguaro_step_host_seconds_decode": 0.001,
                                    "saguaro_step_host_seconds_prefill": 0.02}}
@@ -1311,6 +1313,7 @@ class RunHost(unittest.TestCase):
         self.assertEqual(by["mu1-reconcile"]["verdict"], "PASS")
         self.assertEqual(by["mu1-reconcile"]["measured"]["points"][0]["name"], "at-load")
         self.assertEqual(by["arena-regrow"]["verdict"], "PASS")
+        self.assertEqual(by["arena-regrow"]["measured"]["tps_last_after"], 36.0)
 
     def test_the_default_runner_is_the_release_gate_ssh_run(self):
         """The P3 exit's checks run through release_gate's ssh_run (run_host's default) - the same runner, so
