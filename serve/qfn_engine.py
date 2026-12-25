@@ -1004,13 +1004,14 @@ class TurnReuse:
         with self.lock:
             return bool(self.ring)
 
-    def splice(self, messages, prompt, head, at) -> tuple[list[int], int] | None:
+    def splice(self, messages, prompt, head, at, ends=()) -> tuple[list[int], int] | None:
         """-> (the tokens to send for this request instead of `prompt`, how many of them are the reply's - every
         token the engine made for it), or None for `prompt` as it is.  `messages` the
         request's own, `prompt` its prompt as rendered, `head` the tokens of the same prompt up to and including the
         reply it carries back - the template rendered over those messages with no generation prompt (Service.
         prepare renders it to find where the reply's spelling ends) - and `at` the index of that reply in `messages`
-        (Service._reply_index's).
+        (Service._reply_index's).  `ends`: the token ids that end a turn; the template's closing of the reply (its
+        `<|im_end|>` and newline) goes back in after the engine's tokens, less what they already hold of it.
 
         Every remembered turn is tried, newest first: a side request of its own (a title, a summary) answered
         between two turns of this chat must not hide the chat's record.  A record whose history ends anywhere but
@@ -1050,7 +1051,11 @@ class TurnReuse:
             if prompt[:hist] != ids[:hist]:
                 why = why or "the history moved"
                 continue
-            out = list(ids) + list(gen) + list(prompt[hn:])
+            # (an answer cut at max_tokens holds no <|im_end|>, a finished one not the newline after it)
+            close = next((k for k in range(hn - 1, hist - 1, -1) if head[k] in ends), hn)
+            if close < hn and gen[-1] == head[close]:
+                close += 1
+            out = list(ids) + list(gen) + list(prompt[close:])
             if len(out) != len(prompt):       # (REVIEW-RESULT L3: a verbatim client - it sent the engine's own
                 with self.lock:               #  tokens back, so the splice hands back the prompt unchanged and
                     self.hits += 1            #  prepare keeps it as it is: counting that would overstate hits)
