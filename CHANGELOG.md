@@ -137,9 +137,10 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
   setting is lives in `config/quality.toml`; the measurements live in their own table, `data/setting-measurements.json`,
   which the measuring tools append to when they are run with `--record` (a number with its card class, its source and
   its conditions, never a guess); `tools/quality_check.py` gates both so no row can drift from the settings schema.
-- **Mac, fixes: GPU work that macOS stops is now noticed.** Before, the engine could go on with wrong numbers; now it ends
-  with the reason in the log, starts again, and the request gets a "try again" answer. GPU copies, fills and kernels always
-  run in the order given, and a wait for the whole GPU waits for all of its queues. Same text and speed for Qwen on an M2 Max.
+- **Mac, fixes.** The engine gives memory back at macOS's first ask, also while no answer runs, and stays below the size at
+  which macOS last asked. A GPU job that macOS ends is a clear error in the log, never wrong text: the engine starts again
+  and the request gets a "try again" answer. GPU copies, fills and kernels always run in the order given.
+- **A saved conversation removed because the folder holds its 64 files now says so,** instead of naming the size limit.
 - **Mac: a cancelled prompt read stops at its next chunk.** A read that was cancelled (or given way to a shorter
   request) ran to its end before - 47 s on a 45K read on an M2 Max; it now stops where it is. macOS's memory asks are
   answered between a prompt read's chunks instead of waiting for the read's end (a warn 4 s into a 129K read no longer
