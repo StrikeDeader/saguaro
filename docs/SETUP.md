@@ -11,6 +11,9 @@ recommended, and the config it would have written. `--preview-pc NAME` picks pre
 (`1x16gb`, `1x24gb`, `2x24gb-p40`, `4x-t4`, `9070xt-96gb`, `mac-48gb`; `--preview-pc list` shows the table), and
 `--preview --all-text` prints every model's menu text for that PC at once, without asking.
 
+A card that is not in our test table - a Tesla T40, an RTX 2080 Ti, another? The one-page guide for trying Saguaro on
+it, what to check before and what to send after: [TRY-YOUR-CARD.md](TRY-YOUR-CARD.md).
+
 ## What you need
 
 | | |

@@ -26,8 +26,8 @@ run's own child-output files stay under the ignored scratch/ (the suite's starts
 box's live hold; every port the suite binds is an ephemeral one, bind(..., 0) - no two modules can meet on a
 port), and the slowest modules go first so the tail is not one module alone.  `-j 1` (or `--serial`) is the old
 one-process run; `--results-out PATH` writes the per-test verdict list (one `test id<TAB>ok|skipped|failed|errored[<TAB>reason]`
-line per test, sorted) the two runs are compared with - the equivalence proof of PLAN-tools-suite-fast.md.  No
-module runs alone: ALONE_MODULES below - the plan's "modules that cannot share the machine" list - is empty.
+line per test, sorted) the two runs are compared with - the equivalence proof of PLAN-tools-suite-fast.md.  ALONE_MODULES
+below lists the modules that cannot share the machine, each with its reason.
 test_page_check was on it while its chromium aborts went unexplained; the root cause turned out to be the worker
 temp dirs' path length, not machine contention, and the module shares the machine again.  The mechanism stays for
 a module that genuinely cannot share one: its child would run before the parallel wave, one at a time, its output
@@ -71,7 +71,7 @@ SLOW_FIRST = ("test_rename_upstream", "card_tests.test_port_batch", "test_page_c
               "test_setup_tui", "test_raw_alloc_lint", "test_hip_compat", "qwen4.test_restore_check")
 
 # (PLAN-tools-suite-fast.md: "modules that cannot share the machine run alone, listed by name with the reason."
-#  Empty.  The one module ever listed here, test_page_check, failed for a reason nothing to do with sharing the
+#  test_page_check was once listed: it failed for a reason nothing to do with sharing the
 #  machine: chromium's headless singleton socket lives at <TMPDIR>/org.chromium.Chromium.XXXXXX/SingletonSocket
 #  - a UNIX socket whose path the kernel caps at 107 chars (sun_path, NUL included) - and this runner put the
 #  children's TMPDIR under scratch/, where <root>/scratch/saguaro-tests-par-XXXXXXXX/w0 is 75 chars on this
@@ -86,9 +86,9 @@ SLOW_FIRST = ("test_rename_upstream", "card_tests.test_port_batch", "test_page_c
 #  child under the runner's work dir (scratch/exp_parent_discover.py: the same child passes from a 56-char
 #  TMPDIR whether the parent ran discovery or not).  The fix is the worker temp dirs moving to the system temp
 #  (run_parallel below: 34 chars, 28 under the cap at any checkout depth, the serial path's own precedent); the
-#  module shares the machine again and the list is empty.  The mechanism stays for a module that genuinely
-#  cannot share one.)
-ALONE_MODULES = ()
+#  module shares the machine again.)
+# (test_setup_preview compares the whole install tree before and after: another module's build files would show in it)
+ALONE_MODULES = ("test_setup_preview",)
 
 
 def venv_python() -> str:
@@ -249,7 +249,7 @@ def run_parallel(jobs: int, results_out: str | None, target: str) -> int:
     scratch/ the latter overflowed the kernel's 107-char sun_path cap and killed test_page_check's page loads,
     ALONE_MODULES above has the account; the run's child-output files stay under scratch/); the slowest modules
     start first (SLOW_FIRST); any ALONE_MODULES run before the wave, one at a time, each in its own child with
-    its output to files (the list is empty - see ALONE_MODULES above)."""
+    its output to files."""
     os.chdir(ROOT)
     suite = discover()
     units = module_units(suite)

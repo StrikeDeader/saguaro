@@ -248,6 +248,7 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
 - **A long prompt that was paused reads on in the same steps,** so its answer is the one an unpaused read gives.
 - **AMD on Linux: the expert cache is sized from the card's real free memory,** counting what the desktop and other
   programs hold. Before, it could fill the card past the planned reserve.
+- **A guide for trying Saguaro on a card we have not tested:** [docs/TRY-YOUR-CARD.md](docs/TRY-YOUR-CARD.md).
 
 ### Saguaro 1.4.0-beta (prerelease)
 
