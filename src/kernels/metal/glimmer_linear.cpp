@@ -5,6 +5,8 @@
 #include "saguaro/kernels/glimmer_linear.hpp"
 
 #include <initializer_list>
+#include <map>
+#include <mutex>
 #include <string>
 
 #include "saguaro/kernels/glimmer_linear_body.inc"
@@ -47,12 +49,28 @@ void require(int type, int64_t n_in) {
                                  std::to_string(type) + "'s block");
 }
 
+/// A stream's room for mma_prep's output (a stream's launches run in order, so one is enough).  A graph keeps the address it
+/// was recorded with: outgrown room stays.
+const uint8_t* cells(void* stream, size_t n) {
+    constexpr size_t kCell = 1152, kLeast = 2 * (33280 / 64);   // 16 rows of the widest input, the drafter's five taps: 1.2 MB
+    struct Room { void* p = nullptr; size_t n = 0; };
+    static std::mutex mu;
+    static std::map<void*, Room> rooms;
+    std::lock_guard<std::mutex> lk(mu);
+    Room& r = rooms[stream];
+    if (r.n < n) {
+        r.n = std::max(n, kLeast);
+        metal::check("mma_prep room", metal::gpu::malloc_device(&r.p, r.n * kCell));
+    }
+    return (const uint8_t*) r.p;
+}
+
 // Q4_K by q8_1 activations: up to four matrices over the same rows in one launch.  y_row 0: each part's own n_out.
 void q4k_rows(std::initializer_list<GemvPart> parts, const void* x, int64_t n_in, int64_t rows, int64_t y_row, float scale, float cap,
               void* stream) {
     const size_t xrow = q8_1_row_bytes(n_in);
     for (int64_t r = 0; r < rows;) {   // a last row alone takes the one-row kernel
-        const int64_t left = rows - r, m = left > 1 && left % 8 == 1 ? left - 1 : left, outs = m == 1 ? 12 : 24;   // a threadgroup's outputs
+        const int64_t left = rows - r, m = left > 1 && left % 8 == 1 ? left - 1 : left, outs = m == 1 ? 12 : m <= 8 ? 32 : 96;   // a threadgroup's outputs
         GemvArgs a{nullptr, (const uint8_t*) x + (size_t) r * xrow, nullptr, weight_bytes(kQ4_K, n_in, 1), xrow, (uint64_t) y_row,
                    (uint32_t) n_in, 0, scale, cap, cap > 0.0f ? 1.0f / cap : 0.0f, (uint32_t) m, {}};
         uint32_t groups = 0;
@@ -61,7 +79,13 @@ void q4k_rows(std::initializer_list<GemvPart> parts, const void* x, int64_t n_in
             a.parts[i] = {p.w, p.y + r * (y_row ? y_row : p.n_out), p.n_out, (uint32_t) ((p.n_out + outs - 1) / outs)};
             groups += a.parts[i++].groups;
         }
-        metal::launch("glimmer_linear", kSource, m == 1 ? "gemv_q4k" : "mma_q4k", a, {groups, (uint32_t) ((m + 7) / 8)}, m == 1 ? 128 : 32, stream);
+        if (m > 1) {
+            GemvArgs prep = a;
+            prep.w = cells(stream, (size_t) (n_in / 64) * (size_t) ((m + 7) / 8));
+            metal::launch("glimmer_linear", kSource, "mma_prep", prep, {(uint32_t) (n_in / 64), (uint32_t) ((m + 7) / 8)}, 32, stream);
+            a.x = prep.w;
+        }
+        metal::launch("glimmer_linear", kSource, m == 1 ? "gemv_q4k" : m <= 8 ? "mma_q4k_t1" : "mma_q4k_t3", a, {groups, (uint32_t) ((m + 7) / 8)}, 128, stream);
         r += m;
     }
 }

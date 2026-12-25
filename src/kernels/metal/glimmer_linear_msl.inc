@@ -142,48 +142,62 @@ constant int T = 3;
     }
 }
 
-// The same product for 2 to 8 activation rows on the GPU's 8 x 8 matrices: a simdgroup owns TILES tiles of 8 outputs (4 leave the GPU short of threads, 2 repeat too much) and walks
-// the whole input, 64 weights (sub-blocks 2p and 2p + 1) a round.  Lane l holds matrix row fm and the columns fn, fn + 1
-// (the lane layout and the interleaved byte order are llama.cpp's kernel_mul_mv_mma and muse-glimmer-apple-silicon's Q4_K
-// version of it, both MIT).  Integer activations keep every product and sum exact, as in gemv_q4k.  16 rows in one pass
-// (two activation tiles) were slower than two passes on an M2 Max: the registers spill.
-constant int TILES = 3;
-inline half2 exact_half(ushort2 q) { return as_type<half2>(q | ushort2(0x6400)) - 1024.0h; }   // q < 1024
-[[max_total_threads_per_threadgroup(32)]] kernel void mma_q4k(constant GemvArgs& a [[buffer(0)]],
+// Q4_K by q8_1, eight activation rows a tile, on the matrix units.  A simdgroup owns TILES x 8 outputs, four of them
+// a threadgroup, and walks the whole input, 64 weights (sub-blocks 2p and 2p + 1) a round.  One tile keeps the GPU's cores
+// busy at eight rows, three save input reads when sixteen rows give twice the threadgroups.  Lane l holds matrix row fm and the
+// columns fn, fn + 1 (the lane layout and the interleaved byte order are llama.cpp's kernel_mul_mv_mma and
+// muse-glimmer-apple-silicon's Q4_K version of it, both MIT).  Integer activations keep every product and sum exact, as in
+// gemv_q4k.  mma_prep lays the eight rows out once a launch as the lanes read them: unpacking them in every simdgroup
+// took a quarter of the time.
+struct Cell {   // 64 values of eight rows, by sub-block (32 values)
+    half2 b[2][32][4];   // [lane][step]: the lane's two rows
+    float2 dx[2][4], xm[2][4];   // [pair of rows]: the scale, and the scale x the values' sum
+};   // 1,152 bytes: kCell in glimmer_linear.cpp
+[[max_total_threads_per_threadgroup(32)]] kernel void mma_prep(constant GemvArgs& a [[buffer(0)]],
         uint2 g [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
+    device Cell& o = ((device Cell*) a.w)[g.y * (a.n_in / 64) + g.x];
+    const uint fm = ((l >> 2) & 4) + ((l >> 1) & 3), fn = ((l >> 2) & 2) * 2 + (l & 1) * 2;
+    const uint at = 4 + 8 * (fm >> 1) + 2 * (fm & 1);
+    for (int h = 0; h < 2; ++h) {
+        short2 u = 0;
+        half2 b[4];
+        float2 dx;
+        for (int e = 0; e < 2; ++e) {
+            device const uchar* y = a.x + ulong(min(g.y * 8 + fn + e, a.rows - 1)) * a.xrow + g.x * 72 + h * 36;
+            const char4 v = as_type<char4>(ushort2(*(device const ushort*) (y + at), *(device const ushort*) (y + at + 4)));
+            for (int i = 0; i < 4; ++i) b[i][e] = half(v[i]);
+            u[e] = short(v.x) + short(v.y) + short(v.z) + short(v.w);
+            dx[e] = float(*(device const half*) y);
+        }
+        for (int i = 0; i < 4; ++i) o.b[h][l][i] = b[i];
+        u += simd_shuffle_xor(u, 2); u += simd_shuffle_xor(u, 4); u += simd_shuffle_xor(u, 16);
+        if (fm == 0) o.dx[h][fn >> 1] = dx, o.xm[h][fn >> 1] = dx * float2(u);
+    }
+}
+template <int TILES>
+[[max_total_threads_per_threadgroup(128)]] kernel void mma_q4k(constant GemvArgs& a [[buffer(0)]],
+        uint2 g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint l [[thread_index_in_simdgroup]]) {
     const uint fm = ((l >> 2) & 4) + ((l >> 1) & 3), fn = ((l >> 2) & 2) * 2 + (l & 1) * 2;
     uint tg = g.x;   // g.y: the eight rows
     const GemvPart part = part_of(a, tg);
-    const uint o0 = tg * 8 * TILES;
+    const uint o0 = (tg * 4 + sg) * 8 * TILES;
     if (o0 >= part.n_out) return;
     device const uchar* w[TILES];
     for (int t = 0; t < TILES; ++t) w[t] = part.w + ulong(min(o0 + 8 * t + fm, part.n_out - 1)) * a.wrow;
-    device const uchar* x0 = a.x + ulong(min(g.y * 8 + fn, a.rows - 1)) * a.xrow;
-    device const uchar* x1 = a.x + ulong(min(g.y * 8 + fn + 1, a.rows - 1)) * a.xrow;
-    const uint at = 4 + 8 * (fm >> 1) + 2 * (fm & 1);
+    device const Cell* cell = (device const Cell*) a.x + g.y * (a.n_in / 64);
     float2 acc[TILES];
     for (int t = 0; t < TILES; ++t) acc[t] = 0.0f;
     for (uint c = 0; c < a.n_in / 64; ++c) {
         const uint p = c & 3, sh = (p & 1) * 16;
         const bool low = p < 2;
-        half2 b[2][4];   // [sub-block][step]: the two activation rows' values
-        float2 dx[2];
-        short4 u = 0;
+        device const Cell& e = cell[c];
+        half2 b[2][4];
+        float2 dx[2], xm[2];
         for (int h = 0; h < 2; ++h) {
-            device const uchar* y0 = x0 + c * 72 + h * 36;
-            device const uchar* y1 = x1 + c * 72 + h * 36;
-            const char4 v0 = as_type<char4>(ushort2(*(device const ushort*) (y0 + at), *(device const ushort*) (y0 + at + 4)));
-            const char4 v1 = as_type<char4>(ushort2(*(device const ushort*) (y1 + at), *(device const ushort*) (y1 + at + 4)));
-            const half4 f0 = half4(v0), f1 = half4(v1);
-            b[h][0] = half2(f0.x, f1.x), b[h][1] = half2(f0.y, f1.y), b[h][2] = half2(f0.z, f1.z), b[h][3] = half2(f0.w, f1.w);
-            const short4 s0 = short4(v0), s1 = short4(v1);
-            u[2 * h] = s0.x + s0.y + s0.z + s0.w, u[2 * h + 1] = s1.x + s1.y + s1.z + s1.w;
-            dx[h] = float2(*(device const half*) y0, *(device const half*) y1);
+            const half2x4 z = *(device const half2x4*) e.b[h][l];
+            b[h][0] = z[0].xy, b[h][1] = z[0].zw, b[h][2] = z[1].xy, b[h][3] = z[1].zw;
+            dx[h] = e.dx[h][fn >> 1], xm[h] = e.xm[h][fn >> 1];
         }
-        u += simd_shuffle_xor(u, 2);   // the lanes that share these two rows
-        u += simd_shuffle_xor(u, 4);
-        u += simd_shuffle_xor(u, 16);
-        const float2 sum[2] = {float2(u.xy), float2(u.zw)};
         for (int t = 0; t < TILES; ++t) {
             device const uint* k = (device const uint*) (w[t] + (c >> 2) * 144);
             const uint s0 = k[1] >> sh, s1 = k[2] >> sh, s2 = k[3] >> sh;
@@ -195,15 +209,15 @@ inline half2 exact_half(ushort2 q) { return as_type<half2>(q | ushort2(0x6400)) 
             for (int h = 0; h < 2; ++h) {
                 simdgroup_float8x8 m = make_filled_simdgroup_matrix<float, 8>(0.0f);
                 for (int i = 0; i < 4; ++i) {
-                    const ushort2 qw = as_type<ushort2>(q[i >> 1]) >> ushort(8 * (i & 1));
-                    const half2 f = exact_half(qw & ushort2(h ? 0xF0 : 0x0F));   // (the high nibbles stay in place: 16 q)
+                    const uint qv = (q[i >> 1] >> (8 * (i & 1))) & (h ? 0x00F000F0u : 0x000F000Fu);
+                    const half2 f = as_type<half2>(qv | 0x64006400u) - 1024.0h;   // exact: q < 1024 (the high nibbles stay in place: 16 q)
                     simdgroup_half8x8 ma, mb;
                     ma.thread_elements()[0] = f.x, ma.thread_elements()[1] = f.y;
                     mb.thread_elements()[0] = b[h][i].x, mb.thread_elements()[1] = b[h][i].y;
                     simdgroup_multiply_accumulate(m, ma, mb, m);
                 }
                 const float2 dot = float2(m.thread_elements()[0], m.thread_elements()[1]);
-                acc[t] = fma(dx[h], fma(float2(ws[h]), dot, -wm[h] * sum[h]), acc[t]);
+                acc[t] += dx[h] * ws[h] * dot - wm[h] * xm[h];
             }
         }
     }
@@ -214,6 +228,8 @@ inline half2 exact_half(ushort2 q) { return as_type<half2>(q | ushort2(0x6400)) 
             if (o < part.n_out && row < a.rows) part.y[ulong(row) * (a.yrow ? a.yrow : part.n_out) + o] = a.cap > 0.0f ? precise::tanh(v * a.inv_cap) * a.cap : v;
         }
 }
+template [[host_name("mma_q4k_t1")]] kernel void mma_q4k<1>(constant GemvArgs&, uint2, uint, uint);
+template [[host_name("mma_q4k_t3")]] kernel void mma_q4k<3>(constant GemvArgs&, uint2, uint, uint);
 
 [[max_total_threads_per_threadgroup(256)]] kernel void quantize_q8_1(constant QuantArgs& a [[buffer(0)]],
         uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
