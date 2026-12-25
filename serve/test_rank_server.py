@@ -174,5 +174,59 @@ class CheckRequestRank(unittest.TestCase):
         self.assertIn("rank 8 asked, kept to the ceiling 3 for key 'agents'", text)
 
 
+class CheckRequestLegacyRank(unittest.TestCase):
+    """rank-share-141 (D-018's old-class map): when the request names no rank, its queue level names it -
+    high / normal / low map to 8 / 5 / 2 (ranks.LEGACY_RANKS).  An explicit rank is never remapped; the
+    principal's ceiling clamps the derived rank like any ask (SCHED-4)."""
+
+    def setUp(self):
+        self.tok = ByteTokenizer()
+        self.engine = MockEngine(self.tok, "ok")
+        self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+
+    def rank_of(self, req):
+        self.svc.check_request(req)
+        return req["_rank"]
+
+    def test_high_maps_to_8(self):
+        self.svc.rank_ceiling = 8   # (the run's ceiling authorises rank 8; at the default 5 the map's 8 is
+        self.assertEqual(self.rank_of({"priority": "high"}), 8)   # (clamped - the test below pins that case)
+
+    def test_low_maps_to_2(self):
+        self.assertEqual(self.rank_of({"priority": "low"}), 2)
+
+    def test_normal_maps_to_the_default_5(self):
+        self.assertEqual(self.rank_of({"priority": "normal"}), 5)
+        self.assertEqual(self.rank_of({}), 5)   # (no level named either: the run's default normal)
+
+    def test_the_header_level_maps_too(self):
+        self.svc.rank_ceiling = 9
+        self.assertEqual(self.rank_of({"_priority_header": "high"}), 8)
+        self.assertEqual(self.rank_of({"_priority_header": "low"}), 2)
+
+    def test_an_explicit_rank_is_never_remapped(self):
+        self.svc.rank_ceiling = 9
+        self.assertEqual(self.rank_of({"priority": "high", "rank": 3}), 3)
+        self.assertEqual(self.rank_of({"priority": "low", "rank": 4}), 4)
+        self.assertEqual(self.rank_of({"priority": "high", "_rank_header": "4"}), 4)
+
+    def test_the_ceiling_clamps_the_mapped_rank(self):
+        self.svc.rank_ceiling = 5
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            self.assertEqual(self.rank_of({"priority": "high"}), 5)
+        self.assertIn("rank 8 from the queue level, kept to the ceiling 5", log.getvalue())
+
+    def test_the_key_ceiling_clamps_the_mapped_rank(self):
+        self.assertEqual(self.rank_of({"priority": "high", "_key_max_rank": 6}), 6)
+        self.assertEqual(self.rank_of({"priority": "low", "_key_max_rank": 1}), 1)
+
+    def test_a_capped_level_maps_at_its_cap(self):
+        # (the priority cap runs first: a key capped at normal maps its request at 5)
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            self.assertEqual(self.rank_of({"priority": "high", "_key_max_priority": 1}), 5)
+
+
 if __name__ == "__main__":
     unittest.main()

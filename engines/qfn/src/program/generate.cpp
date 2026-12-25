@@ -5801,7 +5801,19 @@ int main(int argc, char** argv) {
                                [] { const char* v = std::getenv("SAGUARO_SFX_SKIP"); return v != nullptr && std::atoi(v) == 1; }()
                                    ? 1
                                    : 0;
+        // rank-share-141 (SCHED-6's step-level share; the switch SAGUARO_RANK_SHARE, default off): between answers
+        // that are being written, a higher rank gets a larger share of the speed - the decode windows' draft depth
+        // follows the rank weight (window_plan's plan's stretch) and the starvation guard bounds the idle-time
+        // pause.  Off, the windows' steps are today's, whatever the ranks.
+        plan_limits.rank_share =
+            [] { const char* v = std::getenv("SAGUARO_RANK_SHARE"); return v != nullptr && std::atoi(v) == 1; }()
+                ? 1
+                : 0;
     }
+    if (plan_limits.rank_share)
+        std::fprintf(stderr, "saguaro generate: SAGUARO_RANK_SHARE: the decode windows' draft depth follows the rank "
+                             "weight (w(r) = 2^((r-5)/2)) while answers share the card; a slot never sits out past "
+                             "8 steps\n");
     if (batch_mtp && o.batch > 0)
         std::fprintf(stderr, "saguaro generate: --batch-mtp: %d group%s of %d slots: up to %d drafts for a conversation alone, %d each "
                              "beside others (SAGUARO_PIPED_MTP_DRAFTS) while at most %d decode (SAGUARO_PIPED_MTP_MAX), windows of "
@@ -14978,6 +14990,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             // P5 item 4 (SCHED-4/6/8): the request's rank 0-9 (the rank=N key; the default 5): the decode
             // windows' plan reads it - the SCHED-6 share and the SCHED-8 idle-time pause (window_plan.hpp)
             int rank = strata::spec::kRankDefault;
+            // rank-share-141 step 4: the decode windows the group took without this slot's request moving - 0
+            // when its last window carried its row (the starvation guard in window_plan's plan reads it; the
+            // pump keeps it per window of the slot's group, a fresh request seating it at 0)
+            int64_t steps_since_row = 0;
         };
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
         // PLAN-slot-cvec-honour (review F1): the slot running a request that asked for the exact answer
@@ -15105,6 +15121,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             m.slot = b;
             m.active = sl.active;
             m.rank = sl.rank;   // P5 item 4 (SCHED-6/8): the decode windows' share and idle-time rule
+            m.since_row = sl.steps_since_row;   // rank-share-141 step 4: the starvation guard's figure
             if (!sl.active) return m;
             m.x = sl.x;
             m.p = sl.p;
@@ -18980,6 +18997,20 @@ vs.d_skip_usage = gs.d_skip_usage;
                     G.round = {};
                     for (int a = 0; a < count; ++a)
                         if (G.lay.first[a] == 0) G.round = plan_round(G.lay, a);
+                    // rank-share-141 step 4: the group's starvation bookkeeping - a slot of the group whose request
+                    // took no row in this window counts a step without moving (the guard in window_plan's plan reads
+                    // the figure); one that moved resets.  (The pump rotates the group's slots, so every slot is
+                    // planned into a window every few steps; the figure bounds the rest - a paused rank-0 answer
+                    // goes on, slower, never frozen.)
+                    for (int j = 0; j < GS; ++j) {
+                        const int b = gm(pick, j);
+                        if (!bs[(size_t) b].active) continue;
+                        bool moved = false;
+                        for (int a = 0; a < count; ++a)
+                            if (G.slot[a] == b) { moved = G.lay.first[a] >= 0; break; }
+                        if (moved) bs[(size_t) b].steps_since_row = 0;
+                        else ++bs[(size_t) b].steps_since_row;
+                    }
                     G.hbase = strata::program::batch_groups::piped_mtp_hbase(pick, pm_group_rows);
                     G.lane = std::any_of(members, members + count, [](const auto& m) { return m.n_prompt > 0; });
                     G.wait0 = ver.ms_wait;
@@ -20612,6 +20643,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             sl.max_new = j.r.max_new;
             sl.turbo = j.r.turbo;
             sl.rank = j.r.rank;   // P5 item 4 (SCHED-4): the request's rank rides into its decode windows
+            sl.steps_since_row = 0;   // rank-share-141 step 4: a fresh request starts at no gap
             sl.t0 = Clock::now();
             sl.cvec = j.r.cvec;   // (PLAN-slot-cvec-honour: the state its read ran with - the request's own, not the global's)
             if (sl.lane) {

@@ -13,12 +13,19 @@
 #include "saguaro_qfn/spec/suffix_drafter.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
 namespace strata::program::window_plan {
 
 inline constexpr int kMaxRows = 8;   // kVerifyMaxT
+
+// rank-share-141 step 4: a slot is never starved - every running answer moves at least every kStarveEvery steps.
+// The bound reads the member's since_row (the windows the group took without its row, the caller's bookkeeping):
+// a member at the gap is not held (the SCHED-8 pause breaks) and, with more members than the window holds, the
+// ones longest without a row are placed first.
+inline constexpr int64_t kStarveEvery = 8;
 
 struct Limits {
     int rows = kMaxRows;        ///< rows of a window
@@ -30,6 +37,10 @@ struct Limits {
     int copy_active_max = 0;    ///< with more conversations than this no slot copies
     int sfx_skip = 0;           ///< Basalt #2403's port (SAGUARO_SFX_SKIP): a slot whose drafter launch the lookup
                                 ///< skipped carries a lookup-only window (no neural drafts); 0: never
+    int rank_share = 0;         ///< rank-share-141 (SAGUARO_RANK_SHARE, the switch): the decode share's lever on -
+                                ///< the draft depth follows the rank weight (plan's stretch) and the starvation
+                                ///< guard stands (kStarveEvery); 0 (the default): the windows' steps are today's,
+                                ///< whatever the ranks
 };
 
 /// Whether the slots draft while `active` conversations decode.
@@ -107,6 +118,9 @@ struct Slot {
     bool active = false;
     int rank = spec::kRankDefault;       ///< its request's base rank 0-9 (P5 item 4, SCHED-6/8: the decode
                                          ///< share and the idle-time rule; the default 5 = today's behaviour)
+    int64_t since_row = 0;               ///< rank-share-141 step 4: the windows the group took without this
+                                         ///< member's row (0: its last window carried it) - the starvation
+                                         ///< guard's figure (kStarveEvery); the caller keeps it, plan() only reads it
     int32_t x = 0;                       ///< the token it feeds, at position p
     int64_t p = 0;
     int64_t left = 0;                    ///< tokens to its max_new
@@ -137,9 +151,31 @@ struct Plan {
 /// the same rank).  A rank-0 member's decode is paused while a rank >= 1 member decodes beside it (SCHED-8: rank 0
 /// runs in idle time only - the request that arrived is paused at the next window; its prompt read is not, admission
 /// having gated it already); it takes its rows back on a window where no rank >= 1 decodes beside it.
+/// With the switch on (lim.rank_share, SAGUARO_RANK_SHARE) and the ranks differing, a member's shared draft depth
+/// stretches by its weight's share of the mean (rank-share-141, SCHED-6's step-level share): the higher rank drafts
+/// deeper into the window's slack, the lower ranks keep today's width; off, or every rank equal, the steps are
+/// today's whatever the ranks.  With the switch on a slot is never starved either (rank-share-141 step 4): the
+/// SCHED-8 pause breaks at kStarveEvery windows without a row, and members beyond the window's rows place
+/// longest-idle first - every running answer moves at least every kStarveEvery steps.
 inline Plan plan(const Limits& lim, int active, const Slot* members, int count, const spec::DraftPolicy& policy) {
     Plan P;
     const int max_rows = std::min(lim.rows, kMaxRows);
+    // rank-share-141 step 4: more members than the window holds - with the switch on, the ones longest without a
+    // row are placed first (a stable order: ties keep the input's), so the window rotates by need and no running
+    // answer sits out past the guard; off, the truncation is today's (the first members in the input's order).
+    Slot picked[kMaxRows];
+    if (count > kMaxRows) {
+        if (lim.rank_share != 0) {
+            std::vector<int> idx((size_t) count);
+            for (int t = 0; t < count; ++t) idx[(size_t) t] = t;
+            std::stable_sort(idx.begin(), idx.end(),
+                             [&](int a, int b) { return members[(size_t) a].since_row > members[(size_t) b].since_row; });
+            for (int t = 0; t < kMaxRows; ++t) picked[(size_t) t] = members[(size_t) idx[(size_t) t]];
+        } else {
+            for (int t = 0; t < kMaxRows; ++t) picked[(size_t) t] = members[(size_t) t];
+        }
+        members = picked;
+    }
     count = std::min(count, kMaxRows);
     const bool on = drafting(lim, active);
     int rank_hi = 0;                                        // SCHED-8: active members at a rank >= 1
@@ -148,15 +184,51 @@ inline Plan plan(const Limits& lim, int active, const Slot* members, int count, 
     int32_t copied[kMaxRows][kMaxRows] = {};
     int want[kMaxRows] = {}, give[kMaxRows] = {}, live = 0;
     bool paused[kMaxRows] = {};
+    // SCHED-8: a rank-0 member's decode is paused while any rank >= 1 decodes beside it - no rows, and it takes
+    // no window budget (it is not decoding).  Its prompt read (n_prompt > 0) is never paused.  rank-share-141
+    // step 4: with the switch on, the guard bounds the pause - a member at kStarveEvery windows without a row
+    // is not paused (it goes on, slower: one window in eight, never frozen); off, the pause stands unbounded.
     for (int t = 0; t < count; ++t) {
         const Slot& s = members[t];
-        if (!s.active) continue;
-        // SCHED-8: a rank-0 member's decode is paused while any rank >= 1 decodes beside it - no rows, and it
-        // takes no window budget (it is not decoding).  Its prompt read (n_prompt > 0) is never paused.
-        if (s.rank == spec::kRankMin && s.n_prompt <= 0 && rank_hi > 0) {
+        if (s.active && s.rank == spec::kRankMin && s.n_prompt <= 0 && rank_hi > 0 &&
+            !(lim.rank_share != 0 && s.since_row >= kStarveEvery))
             paused[t] = true;
-            continue;
+    }
+    // rank-share-141 step 3 (SCHED-6's step-level share, the SAGUARO_RANK_SHARE switch): the stretch factors -
+    // each drafting member's weight over the mean weight of the members that can draft this window (active, not
+    // paused, no prompt rows left, with MTP drafts).  Every weight equal (every request at one rank - the
+    // feature-neutral case): no factors at all, today's caps; the switch off: no factors either.  A member's
+    // shared draft cap then stretches by its factor into the window's slack - never below today's cap (the lower
+    // ranks keep exactly today's width; the scarce rows still split by the weight through split_by_rank below),
+    // never above the alone width (the drafter already prepares that many drafts per slot - generate.cpp's
+    // set_max_drafts - and cells_ahead/slot_need span 1 + max(mtp_alone, mtp_shared), so the stretched window
+    // stays inside the grow/RoPE sizing: one code path, no second sizing).
+    double factor[kMaxRows] = {};
+    if (lim.rank_share != 0 && on) {
+        int n_el = 0;
+        double w0 = 0.0, sum = 0.0;
+        bool all_same = true;
+        for (int t = 0; t < count; ++t) {
+            const Slot& s = members[t];
+            if (!s.active || paused[t] || s.n_prompt > 0 || s.n_draft <= 0) continue;
+            const double w = spec::rank_share_weight(s.rank);
+            if (n_el == 0) w0 = w;
+            else if (w != w0) all_same = false;
+            sum += w;
+            ++n_el;
         }
+        if (n_el > 0 && !all_same) {
+            const double mean = sum / n_el;
+            for (int t = 0; t < count; ++t) {
+                const Slot& s = members[t];
+                if (!s.active || paused[t] || s.n_prompt > 0 || s.n_draft <= 0) continue;
+                factor[t] = spec::rank_share_weight(s.rank) / mean;
+            }
+        }
+    }
+    for (int t = 0; t < count; ++t) {
+        const Slot& s = members[t];
+        if (!s.active || paused[t]) continue;
         ++live;
         if (s.n_prompt > 0) {
             want[t] = (int) std::clamp<int64_t>(std::min(s.n_prompt - 1, lim.max_context - s.p - 1), 0, kMaxRows);
@@ -169,7 +241,10 @@ inline Plan plan(const Limits& lim, int active, const Slot* members, int count, 
         // window to weigh it against).  The switch off, a slot without drafts takes no rows past its token's.
         const bool lookup_alone = s.n_draft <= 0 && lim.sfx_skip > 0 && s.text != nullptr && active <= lim.copy_active_max;
         if (!on || (s.n_draft <= 0 && !lookup_alone)) continue;
-        int w = s.n_draft > 0 ? (active == 1 ? std::min(s.n_sure, lim.mtp_alone) : std::min(s.n_draft, lim.mtp_shared)) : 0;
+        int cap = active == 1 ? lim.mtp_alone : lim.mtp_shared;
+        if (factor[t] > 1.0 && lim.mtp_alone > cap)   // (rank-share-141: the stretch, into the window's slack)
+            cap = std::max(cap, std::min((int) std::lround(cap * factor[t]), lim.mtp_alone));
+        int w = s.n_draft > 0 ? (active == 1 ? std::min(s.n_sure, cap) : std::min(s.n_draft, cap)) : 0;
         if (s.text != nullptr && active <= lim.copy_active_max) {
             const int k = s.text->propose(std::min(lim.copy_drafts, max_rows - 1), copied[t]);
             P.match[t] = s.text->last_match();

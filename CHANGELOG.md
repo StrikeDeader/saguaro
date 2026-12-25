@@ -236,6 +236,9 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
   every model's menu text.
 - **NemoChonk's and Muse Glimmer's setup checks the memory plan** with the engine it just built, before the first
   start: it says what does not fit and offers the nearest pair that does. Keeping the config is always accepted.
+- **Ranks, one step further.** A request with a queue level but no rank now gets that level's rank (high 8, normal 5,
+  low 2, within its ceiling). On QFN and Qwen4, `SAGUARO_RANK_SHARE=1` gives a higher-ranked answer more of each step's
+  drafts, and no running answer waits more than 8 steps; off until measured.
 
 ### Saguaro 1.4.0-beta (prerelease)
 

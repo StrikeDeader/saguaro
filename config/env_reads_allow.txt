@@ -810,6 +810,7 @@ engines/qfn/src/program/generate.cpp	SAGUARO_RAM_ADAPT_CACHED_W
 engines/qfn/src/program/generate.cpp	SAGUARO_RAM_ADAPT_PER_LAYER
 engines/qfn/src/program/generate.cpp	SAGUARO_RAM_ADAPT_PROMPT_W
 engines/qfn/src/program/generate.cpp	SAGUARO_RAM_ADAPT_SKIP_TOP
+engines/qfn/src/program/generate.cpp	SAGUARO_RANK_SHARE
 engines/qfn/src/program/generate.cpp	SAGUARO_READ_YIELD
 engines/qfn/src/program/generate.cpp	SAGUARO_READ_YIELD_AHEAD
 engines/qfn/src/program/generate.cpp	SAGUARO_READ_YIELD_CHUNK

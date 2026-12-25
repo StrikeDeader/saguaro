@@ -251,6 +251,59 @@ void rank_share() {
     check(P.n[0] == 4 && P.first[1] == -1, "a rank-0 beside one decoding: paused (SCHED-8), the other full");
 }
 
+// Two plans the same window: the rows and every member's share, row for row.
+bool same_plan(const Plan& a, const Plan& b, int count) {
+    if (a.S != b.S || a.active != b.active || a.drafts != b.drafts) return false;
+    for (int t = 0; t < a.S; ++t)
+        if (a.rows[t] != b.rows[t] || a.tok[t] != b.tok[t] || a.pos[t] != b.pos[t]) return false;
+    for (int t = 0; t < count; ++t)
+        if (a.first[t] != b.first[t] || a.n[t] != b.n[t] || a.copy[t] != b.copy[t]) return false;
+    return true;
+}
+
+// rank-share-141 step 3 (SCHED-6's step-level share, the SAGUARO_RANK_SHARE switch): the draft depth follows the
+// rank weight - with the switch on and the ranks differing, the higher rank's shared cap stretches into the
+// window's slack while the lower ranks keep today's width; off, or every rank equal, the steps are today's, row
+// for row (the neutrality the plan names, at the default rank and at a non-default one alike).
+void rank_share_lever() {
+    const DraftPolicy pol(5);
+    Limits l = limits();   // mtp_alone 2, mtp_shared 1, rows 8
+    Slot m[3] = {slot(0), slot(1), slot(2)};
+    m[0].rank = 8;   // the voice request; the two agents at the default 5
+    Limits on = l;
+    on.rank_share = 1;
+    Plan P = plan(on, 3, m, 3, pol);
+    Plan Q = plan(l, 3, m, 3, pol);   // (the switch off: today's steps, mixed ranks and all)
+    check(Q.n[0] == 2 && Q.n[1] == 2 && Q.n[2] == 2 && Q.S == 6 && valid(Q),
+          "the switch off: the equal widths and the split today gives, mixed ranks and all");
+    check(P.n[0] == 3 && P.n[1] == 2 && P.n[2] == 2 && P.S == 7 && valid(P),
+          "the switch on: the higher rank drafts deeper into the slack, the agents keep today's width");
+    check(P.tok[1] == 20 && P.tok[3] == 11 && P.tok[5] == 12 && P.pos[0] == 100 && P.pos[6] == 301,
+          "the stretched window's rows are the slots' own");
+    // the stretch stops at the alone width: with mtp_alone 1 there is no wider drafting to stretch into
+    Limits tight = l;
+    tight.mtp_alone = 1;
+    tight.rank_share = 1;
+    check(same_plan(plan(tight, 3, m, 3, pol), plan(l, 3, m, 3, pol), 3),
+          "the stretch never passes the alone width: today's steps");
+    // every rank equal - at the default and at a non-default rank: the steps are today's, with the switch on
+    Slot e[3] = {slot(0), slot(1), slot(2)};
+    check(same_plan(plan(on, 3, e, 3, pol), Q, 3), "all rank 5, switch on: today's steps row for row");
+    for (Slot& s : e) s.rank = 8;
+    check(same_plan(plan(on, 3, e, 3, pol), Q, 3), "all rank 8, switch on: today's steps row for row");
+    // the rows-short case keeps the weighted split on top of the stretch (the scarce rows still split by weight)
+    Limits short_rows = l;
+    short_rows.mtp_shared = 3;
+    short_rows.rank_share = 1;
+    Slot r[3] = {slot(0), slot(1), slot(2)};
+    r[0].rank = 9;
+    r[1].rank = 5;
+    r[2].rank = 1;
+    Plan R = plan(short_rows, 3, r, 3, pol);
+    check(R.n[0] >= 4 && R.S == 8 && valid(R), "rows short with the switch on: the higher rank's drafts win, the "
+          "window still fills");
+}
+
 // P5 item 4 (SCHED-8): rank 0 runs in idle time only - a rank-0 member's decode is paused at the window a
 // rank >= 1 decodes beside it, and runs again when the box is idle.  A rank-0 prompt read is not paused.
 void rank0_idle() {
@@ -277,6 +330,96 @@ void rank0_idle() {
     q[0].p = 0;
     Plan Q = plan(l, 2, q, 2, pol);
     check(Q.first[0] >= 0 && Q.n[0] == 4, "a rank-0's prompt read is not paused (admission gated it)");
+}
+
+// rank-share-141 step 4: a slot is never starved - every running answer moves at least every kStarveEvery steps.
+// The guard reads the member's since_row (the caller's bookkeeping: the windows the group took without its row).
+// The pause arm: a paused rank-0 member at the gap takes its row - it goes on, slower (one window in eight),
+// never frozen; off, the pause stands unbounded, as today.  The placement arm: with more members than the window
+// holds, the ones longest without a row go in first, and every member moves inside the guard.
+void starvation_guard() {
+    const DraftPolicy pol(5);
+    Limits l = limits();
+    l.rank_share = 1;
+    // the pause arm
+    Slot m[2] = {slot(0), slot(1)};
+    m[0].rank = 0;
+    m[1].rank = 5;
+    for (int64_t gap = 0; gap < kStarveEvery; ++gap) {
+        m[0].since_row = gap;
+        check(plan(l, 2, m, 2, pol).first[0] == -1, "a rank-0 paused beside a rank 5: held under the guard");
+    }
+    m[0].since_row = kStarveEvery;
+    Plan P = plan(l, 2, m, 2, pol);
+    check(P.first[0] >= 0 && P.n[0] >= 1 && valid(P), "at the guard the paused one takes its row: it moves");
+    Limits off = l;
+    off.rank_share = 0;
+    m[0].since_row = 1000;
+    check(plan(off, 2, m, 2, pol).first[0] == -1, "the switch off: the pause stands unbounded, as today");
+    // the placement arm: 16 members against the window's 8 rows - the longest without a row go in first
+    Slot many[16];
+    for (int b = 0; b < 16; ++b) many[b] = slot(b);
+    int64_t gap[16] = {};
+    for (int round = 0; round < 24; ++round) {
+        for (int b = 0; b < 16; ++b) many[b].since_row = gap[b];
+        Plan W = plan(l, 16, many, 16, pol);
+        check(W.S <= 8 && valid(W), "the window holds its rows");
+        bool placed[16] = {};
+        for (int t = 0; t < W.S; ++t) placed[W.rows[t]] = true;   // (the rows name the slots)
+        for (int b = 0; b < 16; ++b) {
+            if (placed[b]) {
+                check(gap[b] < kStarveEvery, "a member that moved resets its gap");
+                gap[b] = 0;
+            } else {
+                ++gap[b];
+                check(gap[b] <= kStarveEvery, "no member sits out past the guard");
+            }
+        }
+    }
+    // ... and off, the truncation is today's: the first members in the input's order, the rest never placed
+    int64_t ogap[16] = {};
+    for (int round = 0; round < 8; ++round) {
+        for (int b = 0; b < 16; ++b) many[b].since_row = ogap[b];
+        Plan W = plan(off, 16, many, 16, pol);
+        bool placed[16] = {};
+        for (int t = 0; t < W.S; ++t) placed[W.rows[t]] = true;
+        for (int b = 0; b < 16; ++b) {
+            if (placed[b]) ogap[b] = 0;
+            else ++ogap[b];
+        }
+    }
+    bool all_first = true;
+    for (int b = 0; b < 16; ++b) all_first = all_first && (b < 8 ? ogap[b] == 0 : ogap[b] == 8);
+    check(all_first, "the switch off: the input's first members every window, the rest never placed (today's "
+                     "truncation - the engine's pump never passes more members than the window holds)");
+}
+
+// rank-share-141 step 5, the plan's scenarios on a fake step: one chat alone keeps full speed whatever its rank
+// (the stretch needs contention - alone, the cap is already the alone width and one member's mean is its own
+// weight), and a high answer that ends leaves the equal-rank answers planning as today.
+void lone_and_ending() {
+    const DraftPolicy pol(5);
+    Limits l = limits();
+    l.rank_share = 1;
+    Slot s = slot(0);
+    Plan ref = plan(l, 1, &s, 1, pol);   // (the lone rank-5 chat: mtp_alone's drafts)
+    check(ref.n[0] == 3 && ref.S == 3, "the lone chat at full width");
+    for (int rank : {0, 2, 8, 9}) {
+        Slot q = slot(0);
+        q.rank = rank;
+        check(same_plan(plan(l, 1, &q, 1, pol), ref, 1), "a lone chat keeps full speed whatever its rank");
+    }
+    // a high answer that ends: the two agents at the default plan as today (equal widths, the round-robin)
+    Slot m[3] = {slot(0), slot(1), slot(2)};
+    m[0].rank = 8;
+    Plan before = plan(l, 3, m, 3, pol);
+    check(before.n[0] == 3 && before.S == 7, "1 high + 2 normal: the high's window is the stretched one");
+    m[0].active = false;
+    Plan after = plan(l, 2, m + 1, 2, pol);
+    check(after.n[0] == 2 && after.n[1] == 2 && after.S == 4 && valid(after),
+          "the high answer ends: the equal-rank answers keep today's widths");
+    Slot eq[2] = {slot(1), slot(2)};
+    check(same_plan(after, plan(l, 2, eq, 2, pol), 2), "the high answer ends: as the two alone would plan");
 }
 
 void cells() {
@@ -440,7 +583,10 @@ int main() {
     lookup_alone_window();
     state_across_chats();
     rank_share();
+    rank_share_lever();
     rank0_idle();
+    starvation_guard();
+    lone_and_ending();
     cells();
     launch_end();
     drafter_need();

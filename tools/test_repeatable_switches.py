@@ -93,6 +93,7 @@ REVIEW: dict[str, str] = {
 # is in neither list fails test_every_switch_read_is_classified; a switch this list still names but the tree no longer
 # reads fails test_neutral_has_nothing_stale (rename or delete it here in the same change).
 NEUTRAL: frozenset[str] = frozenset({
+    "SAGUARO_RANK_SHARE",   # (shares the decode step among several answers: --repeatable runs without batch slots)
     # (the nine SAGUARO_*_P40 / P40_* / HC_P40 / QKV_PACKED neutrals left with the reads:
     # settings-1311-env-to-toml converted them to the config's "settings" block - the P40 family's
     # keys - and the env switch table no longer carries them)

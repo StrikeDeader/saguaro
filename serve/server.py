@@ -4899,21 +4899,29 @@ class Service:
                 raise ValueError("max_wait_s: a number of seconds above 0")
             req["_max_wait_s"] = secs
         # P5 item 4 (SCHED-4, D-035): the request's rank 0-9.  The body's "rank", else the X-Saguaro-Rank header
-        # the handler passed in (the body wins), else the default 5.  The principal's ceiling - the key's own
-        # "max_rank", else the run config's "rank_ceiling", else 5 - caps it: a client may LOWER its rank (an
-        # agent being polite, D-018), never raise it above the ceiling; a higher ask is clamped and logged (one
-        # line per key, as the priority cap's).  A bad value of either is the 400.  The effective rank rides the
-        # wire-3 request frame (the gen/geni/bgen/bgeni messages' optional "rank" field) once the wire carries it,
-        # and the engine's admission and the per-rank expert counters read it from here.
+        # the handler passed in (the body wins); the request names no rank, its queue level names it (rank-share-
+        # 141, D-018's old-class map: high / normal / low -> 8 / 5 / 2, ranks.LEGACY_RANKS, so the old classes
+        # carry their precedence into the rank system - the decode share and the rank-ordered admission - without
+        # a client asking one; normal -> 5 is the default, so only a high/low level changes anything, and an
+        # explicit rank is never remapped).  The principal's ceiling - the key's own "max_rank", else the run
+        # config's "rank_ceiling", else 5 - caps it, the derived rank included (SCHED-4: never above the
+        # ceiling): a client may LOWER its rank (an agent being polite, D-018), never raise it above the
+        # ceiling; a higher ask is clamped and logged (one line per key, as the priority cap's).  A bad value of
+        # either is the 400.  The effective rank rides the wire-3 request frame (the gen/geni/bgen/bgeni messages'
+        # optional "rank" field) once the wire carries it, and the engine's admission and the per-rank expert
+        # counters read it from here.
         want, where = req.get("rank"), "rank"
         if want is None and req.get("_rank_header") is not None:
             want, where = req.get("_rank_header"), "X-Saguaro-Rank header"
         ceiling = req.get("_key_max_rank")
         if ceiling is None:
             ceiling = self.rank_ceiling
-        rank = ranks.RANK_DEFAULT if want is None else ranks.parse_rank(want, where)
+        if want is None:
+            rank = ranks.LEGACY_RANKS[PRIORITY_NAMES.get(level, "normal")]   # (rank-share-141: the level's rank)
+        else:
+            rank = ranks.parse_rank(want, where)
         if rank > ceiling:
-            self._note_rank_cap(req.get("_key_label"), rank, ceiling)
+            self._note_rank_cap(req.get("_key_label"), rank, ceiling, derived=want is None)
             rank = ceiling
         req["_rank"] = rank
         # PLAN-p124s: the model's live Turbo (control panel, sidecar) is the web app's own chats' setting only - an
@@ -4985,16 +4993,17 @@ class Service:
     def _note_priority_cap(self, label, asked, cap, what="priority"):
         return auth.note_priority_cap(self, label, asked, cap, what)   # (serve/auth.py: the one line per key)
 
-    def _note_rank_cap(self, label, asked, ceiling):
+    def _note_rank_cap(self, label, asked, ceiling, derived=False):
         """A request held to its principal's rank ceiling (P5 item 4, SCHED-4 / D-035): one line for the whole run
-        per key (and one for the keyless - the server's own ceiling), naming the rank asked and the one kept -
+        per key (and one for the keyless - the server's own ceiling), naming the rank asked (or `derived` from the
+        request's queue level) and the one kept -
         never the key itself (`label` is the key's name, or a short hash when it has none, as the priority
         cap's is).  Its own once-per-label set: a key capped on its priority never hides the rank's line."""
         mark = label if label is not None else ""
         if mark in self._rank_cap_said:
             return
         self._rank_cap_said.add(mark)
-        print(f"[saguaro] rank {asked} asked, kept to the ceiling {ceiling}"
+        print(f"[saguaro] rank {asked} {'from the queue level' if derived else 'asked'}, kept to the ceiling {ceiling}"
               + (f" for key '{label}'" if label is not None else " (no key: the server's rank ceiling)"),
               flush=True)
 
