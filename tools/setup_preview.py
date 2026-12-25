@@ -224,6 +224,7 @@ class Preview:
     # ---- the action primitives: said, not done
     def _patch_actions(self) -> None:
         maya = _maya()
+        import make_profile
         import setup as S
 
         def pip_install(packages, what):
@@ -242,11 +243,13 @@ class Preview:
             self.would("write", f"{S.settings_path()}")
 
         # the state folders and small files the config writers make in the install: named, not made
-        mkdir, write_bytes = Path.mkdir, Path.write_bytes
+        mkdir, write_bytes, exists, copyfile = Path.mkdir, Path.write_bytes, Path.exists, shutil.copyfile
+        shape_of, ranking = maya.qfn_profile_shape, make_profile.write_profile
+        copied: dict[str, str] = {}   # the copy that was only named -> the file it would hold
 
         def ours(p) -> bool:
             p = Path(os.path.abspath(p))
-            return p.is_relative_to(maya.ROOT) and not p.is_relative_to(self.root) and not p.exists()
+            return p.is_relative_to(maya.ROOT) and not p.is_relative_to(self.root) and not exists(p)
 
         def make_dir(path, *args, **kw):
             if not ours(path):
@@ -260,8 +263,27 @@ class Preview:
             self.would("write", str(path))
             return len(data)
 
+        def copy_file(src, dst, **kw):
+            if not ours(dst):
+                return copyfile(src, dst, **kw)
+            self.would("write", str(dst))
+            copied[str(dst)] = str(src)
+            return dst
+
         self._p(Path, "mkdir", make_dir)
         self._p(Path, "write_bytes", write_file)
+        self._p(shutil, "copyfile", copy_file)
+        def write_profile(path, *args, **kw):
+            if not ours(path):
+                return ranking(path, *args, **kw)
+            self.would("write", str(path))
+            copied[str(path)] = str(self.root / f"profile-{len(copied)}.bin")
+            return ranking(copied[str(path)], *args, **kw)
+
+        self._p(make_profile, "write_profile", write_profile)
+        # (the setup asks for the copy it just made, and reads a profile's shape from it)
+        self._p(Path, "exists", lambda p, **kw: str(p) in copied or exists(p, **kw))
+        self._p(maya, "qfn_profile_shape", lambda p: shape_of(copied.get(str(p), p)))
 
         self._p(S, "pip_install", pip_install)
         self._p(S, "get_llama_cpp", get_llama_cpp)

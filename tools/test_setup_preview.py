@@ -30,6 +30,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -522,6 +523,31 @@ class TestPretendPcs(PreviewRun):
                     self.assert_walked_or_refused(text, exc, model, pc_name)
                     if exc is None:
                         self.assertIn("would ", text, f"{pc_name} / {model}: the setup would have done nothing")
+
+
+class TestProfiles(PreviewRun):
+    """An expert profile the setup copies or ranks itself is only named, and the setup still reads its shape."""
+
+    setUp = TestPretendPcs.setUp
+
+    def test_named_not_made_and_still_readable(self):
+        import make_profile as MP
+        seen = {}
+
+        def set_up(a, prev):
+            var = maya.ROOT / "var" / "models" / "X"
+            var.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(maya.QFN_PROFILE, var / "copied.bin")
+            MP.write_profile(str(var / "ranked.bin"), [(0, 0)], 4, 2)
+            for n in ("copied.bin", "ranked.bin"):
+                seen[n] = ((var / n).exists(), maya.qfn_profile_shape(var / n))
+            raise SystemExit(1)
+
+        with patch.object(maya, "set_up", set_up):
+            _rc, exc, text = self.run_preview(self.fake, preview_args(preview_pc=next(iter(sp.PCS)), backend="cuda", model="qwen"))
+        self.assertEqual(exc, 1)
+        self.assertEqual(seen, {"copied.bin": (True, maya.qfn_profile_shape(maya.QFN_PROFILE)), "ranked.bin": (True, (2, 4))})
+        self.assertIn("ranked.bin", text)
 
 
 class TestWindowsPath(PreviewRun):
