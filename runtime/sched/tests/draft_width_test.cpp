@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <initializer_list>
 #include <string>
 
 using namespace saguaro::sched;
@@ -64,48 +63,69 @@ const char kToolCall[] =
     "46a7776b74774e77747777e77774277a3222d7777777b71576b74677a7764b67777e77777777e77777777a3777c677673b77755p7375"
     "77777777777a6777f777777777l777777777763475k77777777774777p777777777777777g5777777777i77777777";
 
-struct Machine { double draft, bare, cell; };   // ms: the draft pass, a step without it, each further cell
+struct Machine { double draft, bare, cell; };   // ms: the draft pass, a step without it, each further cell of a chat
 
 struct Replay {
     std::vector<int> asked;   // per step
-    int unused = 0;           // proposals of which the step took none
+    int unused = 0;           // draft passes of which the step took none
     double ms = 0;
     int tokens = 0;
 };
 
-/// The policy over `seqs` in a row; mode 0: as written, 1: always drafting, 2: never.
-Replay replay(std::initializer_list<const char*> seqs, const Machine& m, int mode = 0) {
-    DraftWidth w(1, 16);
-    DraftRates r;
-    Replay out;
-    for (const char* s : seqs)
-        for (; *s != 0;) {
-            const int holds = *s++ - 'a';
-            std::vector<float> p;
+/// The policy over chats of recorded text side by side, until the first ends; mode 0: as written, 1: always drafting,
+/// 2: never.
+Replay replay(const std::vector<std::string>& chats, const Machine& m, int mode = 0) {
+    struct Chat {
+        const char* s;
+        std::vector<float> p;   // the recorded step's proposal,
+        int holds = -1, at = 0; // how much of it holds, and the place in it
+        DraftRates rates;
+        bool next() {
+            if (at <= holds) return true;
+            if (*s == 0) return false;
+            holds = *s++ - 'a';
+            at = 0;
+            p.clear();
             for (; *s >= '0' && *s <= '7'; ++s) p.push_back(((float) (*s - '0') + 0.5f) / 8.0f);
-            for (int at = 0; at <= holds;) {   // a step inside a recorded one sees the rest of its proposal
-                const bool ask = mode == 0 ? w.propose(r, 1, 0) : mode == 1;
-                int width = 1, ok = 0;
-                double ms = m.bare;
-                if (ask) {
-                    const std::span<const float> rest = std::span<const float>(p).subspan((size_t) at);
-                    const DraftWidth::RowDrafts d{rest, &r};
-                    width = w.choose({&d, 1}, 1, 0);
-                    ok = std::min(holds - at, width - 1);
-                    ms += m.draft + m.cell * (width - 1);
-                    if (!rest.empty())
-                        w.observe_row(r, rest.first((size_t) std::max(1, width - 1)), std::min(holds - at, std::max(1, width - 1)));
-                    w.observe_proposal(r, ok, 1, 1, width, 0);
-                    w.observe_cost(1, width, 0, ms, m.draft);
-                } else w.observe_undrafted(1, 0, ms);
-                out.asked.push_back(ask);
-                out.unused += ask && width == 1;
-                out.ms += ms;
-                out.tokens += ok + 1;
-                at += ok + 1;
-            }
+            return true;
         }
-    return out;
+    };
+    const int rows = (int) chats.size();
+    DraftWidth w(rows, 16);
+    std::vector<Chat> c;
+    for (const std::string& s : chats) c.push_back({s.c_str(), {}, -1, 0, {}});
+    Replay out;
+    for (;;) {
+        for (Chat& x : c)
+            if (!x.next()) return out;
+        std::vector<DraftRates*> rates;
+        for (Chat& x : c) rates.push_back(&x.rates);
+        const bool ask = mode == 0 ? w.propose(rates, rows, 0) : mode == 1;
+        int width = 1;
+        double ms = m.bare;
+        std::vector<int> ok((size_t) rows, 0);
+        if (ask) {
+            std::vector<DraftWidth::RowDrafts> d;
+            for (Chat& x : c) d.push_back({std::span<const float>(x.p).subspan(std::min((size_t) x.at, x.p.size())), &x.rates});
+            width = w.choose(d, rows, 0);
+            ms += m.draft + m.cell * (width - 1);
+            for (size_t i = 0; i < c.size(); ++i) {
+                const int offered = std::min((int) d[i].p.size(), width - 1), holds = c[i].holds - c[i].at;
+                ok[i] = std::min(holds, offered);
+                if (const size_t seen = std::min(d[i].p.size(), (size_t) std::max(1, offered)); seen > 0)
+                    w.observe_row(c[i].rates, d[i].p.first(seen), std::min(holds, (int) seen));
+                w.observe_proposal(c[i].rates, ok[i], rows, rows, width, 0);
+            }
+            w.observe_cost(rows, width, 0, ms, m.draft);
+        } else w.observe_undrafted(rows, 0, ms);
+        out.asked.push_back(ask);
+        out.unused += ask && width == 1;
+        out.ms += ms;
+        for (size_t i = 0; i < c.size(); ++i) {
+            out.tokens += ok[i] + 1;
+            c[i].at += ok[i] + 1;
+        }
+    }
 }
 
 int main() {
@@ -165,7 +185,7 @@ int main() {
         auto steps = [&](int n, int hold) {
             int asked = 0;
             for (int i = 0; i < n; ++i) {
-                if (!w.propose(r, 1, 0)) {
+                if (!w.propose(std::vector<DraftRates*>{&r}, 1, 0)) {
                     w.observe_undrafted(1, 0, 45);
                     continue;
                 }
@@ -192,11 +212,18 @@ int main() {
             std::printf("  draft %.0f, bare %.0f, cell %.1f ms: %.1f tok/s, best %.1f\n", m.draft, m.bare, m.cell, 1e3 * rate(0), 1e3 * best);
             CHECK(rate(0) > 0.93 * best);
         }
+    {   // eight chats of mixed text (a T4's 8-row steps): the step drafts for all of them where that pays
+        const std::vector<std::string> mixed = {kThinking, kProse, kCode, kToolCall, kProse, kThinking, kThinking, kProse};
+        const Machine m{27, 66, 12};
+        const auto rate = [&](int mode) { const Replay x = replay(mixed, m, mode); return x.tokens / x.ms; };
+        std::printf("  8 chats: %.1f tok/s, always drafting %.1f, never %.1f\n", 1e3 * rate(0), 1e3 * rate(1), 1e3 * rate(2));
+        CHECK(rate(0) > 0.95 * std::max(rate(1), rate(2)));
+    }
     {   // text whose drafts never hold, then a tool call: the drafter rests, and is back at once when it begins
         std::string hopeless;
         for (int i = 0; i < 300; ++i) hopeless += i % 3 ? "a321" : "a5431";
         const Machine mac{51, 117, 8};
-        const Replay before = replay({hopeless.c_str()}, mac), all = replay({hopeless.c_str(), kToolCall}, mac);
+        const Replay before = replay({hopeless}, mac), all = replay({hopeless + kToolCall}, mac);
         const auto asked = std::count(before.asked.begin(), before.asked.end(), 1);
         CHECK(asked < 300 / 8 + 20);
         CHECK(before.unused <= asked);

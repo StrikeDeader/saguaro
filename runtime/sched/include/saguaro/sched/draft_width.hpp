@@ -20,6 +20,7 @@ struct DraftRates {
     double won = 0;      // ms the recent proposals won against a bare step, on average
     int asked = 0;       // proposals so far
     int skipped = 0;     // steps since the last one
+    bool resting = false;   // the last one was only a try
     void observe(std::span<const float> p, int accepted, double keep);
 };
 
@@ -34,8 +35,9 @@ public:
     /// The width (1 + drafts) for `step_rows` rows, at most 1 + the longest proposal; rows without drafts count in the cost.
     int choose(std::span<const RowDrafts> drafts, int step_rows, long long depth) const;
 
-    /// Whether to ask the drafter for this chat: while its recent proposals won time, else now and then.
-    bool propose(DraftRates& r, int step_rows, long long depth) const;
+    /// Whether this step drafts, for all its chats or none (one width serves them all, so a chat that drafts alone pays
+    /// for every row): while their recent proposals won time together, else now and then.
+    bool propose(std::span<DraftRates* const> chats, int step_rows, long long depth) const;
 
     /// After a step no row was drafted for: its time is what a step costs without the drafter.
     void observe_undrafted(int step_rows, long long depth, double ms);

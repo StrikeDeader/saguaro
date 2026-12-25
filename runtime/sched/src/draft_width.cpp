@@ -48,10 +48,22 @@ DraftWidth::DraftWidth(int max_rows, int max_width)
     : max_rows_(std::max(1, max_rows)), max_width_(std::max(1, max_width)),
       cost_((size_t) (kDepths * max_rows_ * max_width_)), bare_((size_t) (kDepths * max_rows_)) {}
 
-bool DraftWidth::propose(DraftRates& r, int step_rows, long long depth) const {
+bool DraftWidth::propose(std::span<DraftRates* const> chats, int step_rows, long long depth) const {
+    if (chats.empty()) return false;
     const int every = (int) std::clamp(std::ceil(draft_ms_ / (kAskCost * bare_ms(step_rows, depth))), (double) kAskLeast, (double) kAskMost);
-    const bool ask = r.asked < kTrial || r.won > 0 || r.skipped + 1 >= every;
-    r.skipped = ask ? 0 : r.skipped + 1;
+    double won = 0;
+    bool trial = false;
+    int skipped = 0;
+    for (const DraftRates* r : chats) {
+        won += r->won;
+        trial |= r->asked < kTrial;
+        skipped = std::max(skipped, r->skipped + 1);
+    }
+    const bool rest = !trial && won <= 0, ask = !rest || skipped >= every;
+    for (DraftRates* r : chats) {
+        r->resting = rest;
+        r->skipped = ask ? 0 : r->skipped + 1;
+    }
     return ask;
 }
 
@@ -59,7 +71,7 @@ void DraftWidth::observe_proposal(DraftRates& own, int extra, int asked, int ste
     const double bare = bare_ms(step_rows, depth);
     const double won = extra * bare / std::max(1, step_rows) - (cost_ms(step_rows, width, depth) - bare) / std::max(1, asked);
     own.asked += 1;
-    own.won += (won - own.won) / std::min(own.asked, own.won > 0 ? kMemory : kRestMemory);
+    own.won += (won - own.won) / std::min(own.asked, own.resting ? kRestMemory : kMemory);
 }
 
 double DraftWidth::rate(const DraftRates& own, double p) const {
