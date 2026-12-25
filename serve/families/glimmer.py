@@ -114,6 +114,10 @@ def video_max_seconds() -> float:
 # construction.
 
 IMAGE_MARK = G.IMAGE_MARK   # the template's picture placeholder ("<|patch|>", G.IMAGE_ID 200092 - the vision path swaps it)
+VIDEO_MARK = G.VIDEO_MARK   # the template's video placeholder ("<|video|>", G.VIDEO_ID 200091 - the vision path swaps it;
+                            # gl-pictures-141 step 3: a video's frames are pictures, and the marker is the
+                            # video's own token repeated for their spans - the picture path's rule, repeated
+                            # for <|patch|>)
 
 
 def grid_tokens(width: int, height: int, max_tokens: int = TOKENS_PER_PICTURE) -> tuple[int, int]:
@@ -198,24 +202,43 @@ class GlimmerPreprocessor(Preprocessor):
         return Picture(a.tobytes(), im.width, im.height, self.placeholder_span(im.height, im.width))
 
 
-def expand_ids(svc, ids: list[int], pics: list[Picture]) -> tuple[list[int], list[int]]:
-    """The template's <|patch|> markers -> each picture's image tokens.  -> (ids, starts): the prompt with
-    every marker's single token replaced by the picture's span, and each picture's `start` - the position of
-    the first image token of its span (IMG1's record; the host splices the tower's rows there).
+def expand_ids(svc, ids: list[int], pics: list[Picture],
+               vframes: list[list[Picture]] = ()) -> tuple[list[int], list[int]]:
+    """The template's <|patch|> markers -> each picture's image tokens, and the <|video|> markers -> each
+    video's frames' tokens (gl-pictures-141 step 3: every frame a picture of VIDEO_TOKENS_PER_FRAME tokens,
+    the video's own <|video|> marker repeated for them).  -> (ids, starts): the prompt with every marker's
+    single token replaced by the picture's (or the video's frames') spans, and each picture's `start` - the
+    position of the first image token of its span (IMG1's record; the host splices the tower's rows there).
 
-    The marker is the vocabulary's image token: the template writes <|patch|> and the pack's tokenizer names
-    it special (encode(parse_special=True) answers one token).  A tokenizer that does not name it cannot
-    place the rows, and the request is refused by name (never silently dropped - CTX-8).  Markers the prompt
-    does not carry, or more markers than pictures: the legacy path's wording ("the prompt and its images do
-    not match")."""
+    The blob's pictures are the request's images then the videos' frames (the server's order), and
+    starts[i] is the start of blob picture i: the images' starts in prompt order, then the frames' starts in
+    prompt order.  The prompt's order interleaves them; the positions carry the prompt, the blob's order is
+    the server's (the host matches the tower's records to the starts, not to the order).
+
+    The markers are the vocabulary's media tokens: the template writes <|patch|> / <|video|> and the pack's
+    tokenizer names them special (encode(parse_special=True) answers one token each).  A tokenizer that does
+    not name one cannot place the rows, and the request is refused by name (never silently dropped - CTX-8).
+    Markers the prompt does not carry, or more markers than pictures or videos: the legacy path's wording
+    ("the prompt and its images / videos do not match")."""
     mark_ids = svc.tok.encode(IMAGE_MARK, parse_special=True)
     if len(mark_ids) != 1:
         raise ValueError("the pack's tokenizer does not name the template's picture marker (" + IMAGE_MARK +
                          ") as one token, so the pictures' rows cannot be placed")
     mark = mark_ids[0]
+    # (the video marker is named only when a video is prepared: a picture-only request neither needs it nor
+    # should a tokenizer that does not name it refuse it - the template writes <|video|> only for video
+    # parts, and user text's are escaped, so a request without videos carries no video marker)
+    vmark = None
+    if vframes:
+        vmark_ids = svc.tok.encode(VIDEO_MARK, parse_special=True)
+        if len(vmark_ids) != 1:
+            raise ValueError("the pack's tokenizer does not name the template's video marker (" + VIDEO_MARK +
+                             ") as one token, so the videos' frames cannot be placed")
+        vmark = vmark_ids[0]
     out: list[int] = []
-    starts: list[int] = []
-    k = 0
+    starts_img: list[int] = []
+    starts_vid: list[int] = []
+    k = j = 0
     for t in ids:
         if t == mark:
             if k >= len(pics):
@@ -225,14 +248,26 @@ def expand_ids(svc, ids: list[int], pics: list[Picture]) -> tuple[list[int], lis
             n = pics[k].n
             if n <= 0:
                 raise ValueError(f"a picture carries no image tokens ({pics[k].width} x {pics[k].height})")
-            starts.append(len(out))
+            starts_img.append(len(out))
             out.extend([mark] * n)
             k += 1
+        elif vmark is not None and t == vmark:
+            if j >= len(vframes):
+                raise ValueError("the prompt and its videos do not match")
+            frames = vframes[j]
+            if not frames:
+                raise ValueError("a video carries no frames")
+            for f in frames:
+                starts_vid.append(len(out))
+                out.extend([vmark] * f.n)
+            j += 1
         else:
             out.append(t)
     if k != len(pics):
         raise ValueError("the prompt and its images do not match")
-    return out, starts
+    if j != len(vframes):
+        raise ValueError("the prompt and its videos do not match")
+    return out, starts_img + starts_vid
 
 
 def prepare_pictures(svc, images: list) -> list[Picture]:
@@ -253,3 +288,73 @@ def prepare_pictures(svc, images: list) -> list[Picture]:
             raise ValueError(f"the picture could not be read ({e})") from None
         pics.append(prep.prepare(data))
     return pics
+
+
+def video_frame_side() -> int:
+    """A frame's side in pixels: the square grid a frame's VIDEO_TOKENS_PER_FRAME tokens are, at the tower's
+    cell - 16 x 16 cells of 28 pixels, the 448.  grid_tokens(448, 448) is (16, 16), so the tower takes every
+    frame at this size without resizing it again (the test pins the two together)."""
+    return (PATCH * MERGE) * int(math.isqrt(VIDEO_TOKENS_PER_FRAME))
+
+
+def prepare_videos(svc, videos: list) -> list[list[Picture]]:
+    """The request's video sources -> each video's frames as pictures (gl-pictures-141 step 3: the family's
+    video rule - VIDEO_FPS a second, at most VIDEO_MAX_FRAMES frames with the tail dropped, not refused
+    (video_frames' rule), every frame a picture of VIDEO_TOKENS_PER_FRAME tokens on the tower's grid).
+
+    The frames are the server's own, and mtmd's video is frames too (the pin's chunks are images - it has no
+    video chunk type), so the tower reads every frame as the picture it is: ffmpeg extracts them at the
+    family's fps (no ffmpeg: the clear error below), each scaled to the tower's grid with its LANCZOS - the
+    tower's resize algorithm, the closest the server has; a stretch, no padding, as the tower's own resize
+    is).  The sources load through the server's own loader (serve/server.py's Vision.load: the body limit,
+    the network paths' refusal); a source that cannot be read, a format Saguaro does not read, or a video
+    ffmpeg cannot decode is a ValueError (the 400's wording, as the readers' refusals)."""
+    import os
+    import shutil
+    import subprocess
+    import tempfile
+    if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+        raise ValueError("videos need ffmpeg and ffprobe on this PC (Linux: sudo apt install ffmpeg; Windows: winget "
+                         "install Gyan.FFmpeg; macOS: brew install ffmpeg), then restart Saguaro")
+    from serve.server import Vision   # (lazy: serve/server.py imports this module)
+    side = video_frame_side()
+    n_px = side * side * 3
+    out: list[list[Picture]] = []
+    for src in videos:
+        try:
+            data = Vision.load(src)
+        except ValueError:
+            raise
+        except Exception as e:   # noqa: BLE001 - whatever the loader raises for a source it cannot read
+            raise ValueError(f"the video could not be read ({e})") from None
+        if Vision.video_container(data) is None:
+            # (the engine path's rule: only MP4 / MOV, WebM / MKV or AVI reach ffmpeg - anything else, a
+            # playlist is text, could make it open other files or URLs while it reads)
+            raise ValueError("this video's format is not one Saguaro reads: send MP4, MOV, WebM, MKV or AVI")
+        # the file ffmpeg reads (the bytes are already in memory), unlinked whatever happens
+        fd, tmp = tempfile.mkstemp(prefix="saguaro-glimmer-video-", suffix=".vid")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            # the frames at the family's fps, at most the family's cap (the tail is dropped), each scaled to
+            # the tower's grid with its LANCZOS; raw RGB24 out, one frame after another
+            try:
+                r = subprocess.run(
+                    ["ffmpeg", "-v", "error", "-protocol_whitelist", "file", "-i", tmp,
+                     "-vf", f"fps={VIDEO_FPS:g},scale={side}:{side}:flags=lanczos",
+                     "-frames:v", str(VIDEO_MAX_FRAMES), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                    capture_output=True, timeout=300)
+            except subprocess.TimeoutExpired:
+                raise ValueError("the video could not be read (ffmpeg took longer than 300 s)") from None
+        finally:
+            os.unlink(tmp)
+        if r.returncode != 0:
+            err = r.stderr.decode("utf-8", "replace").strip()
+            raise ValueError("the video could not be read: " +
+                             (err.splitlines()[-1] if err else "ffmpeg failed"))
+        frames = [Picture(r.stdout[o:o + n_px], side, side, VIDEO_TOKENS_PER_FRAME)
+                  for o in range(0, len(r.stdout) - n_px + 1, n_px)]
+        if not frames:
+            raise ValueError("the video carries no frames")
+        out.append(frames)
+    return out

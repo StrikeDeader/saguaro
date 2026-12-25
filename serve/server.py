@@ -7099,35 +7099,41 @@ class Service:
         media = media_of(messages)
         images = (deepseek_images(messages) if getattr(self.template, "deepseek", False)
                   else [src for kind, src in media if kind == "image"])
+        videos = [src for kind, src in media if kind == "video"]
         if isinstance(self.vision, mm3_vision.Vision) and any(kind == "video" for kind, _ in media):
             raise ValueError(("Hy4-flash" if isinstance(self.vision, hy4_vision.Vision) else "MiniMax-M3.1")
                              + " reads pictures, not videos")
-        if images and getattr(self.engine, "images", False):
+        if (images or videos) and getattr(self.engine, "images", False):
             # host-pictures-141 step 2: the model host's family tower reads the pictures itself (the seat's
             # encode).  The server decodes them (the family's preprocessor - serve/families/nemochonk.py or
             # serve/families/glimmer.py over serve/preprocess.py's base; gl-pictures-141 step 2),
             # swaps each template marker for the picture's image tokens, and writes the IMG1 blob
             # (serve/img1.py) with each picture's start; the driver sends the blob's path as the request's
             # embeddings (the host's bgeni).  The blob goes with the request: run()'s finally unlinks it.
-            if any(kind == "video" for kind, _ in media):
+            # gl-pictures-141 step 3: Glimmer also reads videos - a video's frames are pictures (the
+            # family's rule: 2 fps, at most 600 frames, 256 tokens a frame; ffmpeg extracts them), and the
+            # blob carries them after the pictures, each frame with its own start.
+            if videos and not getattr(self.template, "glimmer", False):
                 raise ValueError(f"{self.model} on the model host reads pictures, not videos")
             # gl-pictures-141 step 2: the family's own prepare and marker swap (NemoChonk's [IMG] and
             # Glimmer's <|patch|> - each family's serve/families/ module); the rest of the step is the
             # family's.
             prep = glimmer if getattr(self.template, "glimmer", False) else nemochonk
             pics = prep.prepare_pictures(self, images)
+            vframes = glimmer.prepare_videos(self, videos) if videos else []
             # (host-pictures-141 step 4) each picture's key: the first 64 bits of the hash of its sides and
             # prepared pixels - the bytes the tower reads, so two sources that decode to the same picture carry the
             # same key, and a key fits the host's uint64 (its wire takes at most 16 hex chars per key).
             # The drivers send them as the request's strata_img_keys, and the host's store matches a record
             # only while its own keys are a prefix of these: a changed picture is another chat (QFN #2228 / #36)
+            all_pics = pics + [f for v in vframes for f in v]
             given["_img_keys"] = [hashlib.sha256(b"%dx%d " % (p.width, p.height) + p.rgb).hexdigest()[:16]
-                                  for p in pics]
-            ids, starts = prep.expand_ids(self, ids, pics)
+                                  for p in all_pics]
+            ids, starts = prep.expand_ids(self, ids, pics, vframes)
             d = getattr(self, "host_pics_dir", None)
             if d is None:
                 d = self.host_pics_dir = picture_dir("saguaro-host-pictures-")
-            self.embeddings.path = str(img1.write(d / f"req-{uuid.uuid4().hex[:12]}.img1", pics, starts))
+            self.embeddings.path = str(img1.write(d / f"req-{uuid.uuid4().hex[:12]}.img1", all_pics, starts))
         elif images and isinstance(self.vision, ENGINE_VISION):
             # DeepSeek: the engine encodes the pictures itself; each placeholder the template wrote (user text's are
             # plain text, see render_ids) becomes its picture's span, the resized pixels go in the GENI file
