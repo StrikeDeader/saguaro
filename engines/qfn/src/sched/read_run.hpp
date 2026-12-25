@@ -100,6 +100,13 @@ struct ReadRunState {
     bool& have_msg;                     ///< j.have_msg: msg_ck holds
     bool& have_ck;                      ///< j.have_ck: turn_ck holds
     const std::vector<strata::conv::ImgKey>& imgs;   ///< j.imgs: the read's picture keys (the checkpoints' imgs picks)
+    // kept-read-plan-141: the chunk plans of the read's segments.  keep_plan: the plan the slot kept at the read's
+    // stop (adm_prepare's pickup) - run() reads on in its chunks while the read stands in the segment it was
+    // planned in, and spends it when that segment is read (a stop inside it keeps it for the next run).  seg_plan:
+    // the plan run() makes for the segment it reads - keep_stopped_read keeps it in the slot when a stop keeps the
+    // read, so the read's next BGEN goes on with the same chunks.
+    strata::conv::ConvCheckpoint::PromptPlan& keep_plan;   ///< j.keep_plan: the plan the slot kept (run's verdict)
+    strata::conv::ConvCheckpoint::PromptPlan& seg_plan;    ///< j.seg_plan: the plan run() makes for its segment
 
     // the value the region reads once and the callables it reaches through (never reassigned - the copies call
     // the same code the captures called)

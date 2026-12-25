@@ -245,6 +245,7 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
 - **NemoChonk and Muse Glimmer: faster routes, off until measured on a card.** `NEMOCHONK_MMVQ=1` runs the UD files'
   Q4_K / Q5_K / Q6_K dense rows on QFN's kernels; `SAGUARO_GLM_GRAPHS=1` replays Glimmer's decode step as captured
   graphs. Each says so in the log at load.
+- **A long prompt that was paused reads on in the same steps,** so its answer is the one an unpaused read gives.
 
 ### Saguaro 1.4.0-beta (prerelease)
 

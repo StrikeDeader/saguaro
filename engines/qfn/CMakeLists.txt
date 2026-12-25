@@ -2724,6 +2724,12 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(read_stop_test src/program/read_stop_test.cpp)
   target_include_directories(read_stop_test PRIVATE include)
   add_test(NAME read_stop_test COMMAND read_stop_test)
+  # kept-read-plan-141: a read kept in its slot at a stop goes on with the SAME chunk plan - the keep carries the
+  # segment's PromptPlan, the slot's own kept state picks it up, run() validates it and reads on in its chunks
+  # (header-only, CPU; the plan rule is pipe_auto's real one)
+  add_executable(kept_read_plan_test src/program/kept_read_plan_test.cpp)
+  target_include_directories(kept_read_plan_test PRIVATE include)
+  add_test(NAME kept_read_plan_test COMMAND kept_read_plan_test)
   # which --batch slot conversation --session-dir saves before the slot is overwritten (header-only, CPU)
   add_executable(slot_persist_test src/program/slot_persist_test.cpp)
   target_include_directories(slot_persist_test PRIVATE include)

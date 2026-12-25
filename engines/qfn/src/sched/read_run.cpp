@@ -14,7 +14,9 @@
 #include "saguaro_qfn/core/mtp.hpp"            // strata::core::MtpDrafter (the drafter's device / idle / kv_restore / set_prompt_len / kv_state)
 #include "saguaro_qfn/core/on_device.hpp"      // strata::core::OnDevice (the per-stage device wraps)
 #include "saguaro_qfn/core/session.hpp"        // strata::core::session_zero / SessionState
+#include "saguaro_qfn/platform/protocol_out.hpp" // strata::platform::protocol_printf (the replanned read's one INFO line)
 #include "saguaro_qfn/prefill/prefill.hpp"     // strata::prefill::Prefill (run's methods, log_plan, the batch-reads statics)
+#include "saguaro_qfn/program/kept_plan.hpp"   // strata::program::kept_plan (the verdict on the plan the slot kept at a stop)
 #include "saguaro_qfn/program/read_stop.hpp"   // strata::program::read_stop (before_run / run_end)
 #include "saguaro_qfn/program/repeatable.hpp"  // strata::program::repeatable (br_max's bl33 gate)
 
@@ -104,11 +106,45 @@ bool read(ReadRunState& st, std::string& err) {
                   std::to_string(st.read_end) + ")";
             return false;
         }
-        const int64_t a = st.at, c = st.sp.plan_chunk(z - a, a);
+        // kept-read-plan-141: a read this slot kept at a stop goes on with the SAME chunk plan the uninterrupted
+        // read of its prompt would have used - the plan the keep left in the job (adm_prepare's pickup from the
+        // slot) - not a plan of the rest, which lands on other chunk boundaries (mangonel: 11,775 tokens went on
+        // in ~2048-token chunks where the uninterrupted read uses 1024).  The carried plan's validation is the
+        // request path's read_part rule as a pure rule (kept_plan.hpp): the same segment on the same grid, the
+        // plan's chunk within the buffers' cap, the pipe setting unchanged.  A plan that no longer fits is
+        // planned again, as today - and says so on one INFO line (the plan is spent below, so at most one per
+        // admission).  Use::no - no plan kept, a changed prompt, a resume on a later segment - also plans
+        // again, but silently: the INFO is for the plan that no longer fits (the PLAN's item 2), and item 1's
+        // forget cases say nothing, so a segment mismatch logs no line (the card check should know: the
+        // absence of the INFO line is not proof the kept plan was used).
+        const int64_t a = st.at;
+        const bool fits = st.keep_plan.chunk <= st.sp.chunk();
+        const bool same_pipe = strata::prefill::Prefill::pipe_key(st.keep_plan.pipe) ==
+                               strata::prefill::Prefill::pipe_key(strata::prefill::Prefill::pipe_setting());
+        const strata::program::kept_plan::Use use =
+            strata::program::kept_plan::verdict(st.keep_plan, a, z, fits, same_pipe);
+        if (use == strata::program::kept_plan::Use::again)
+            strata::platform::protocol_printf(
+                "INFO read_plan_replanned=1 slot=%d at=%lld to=%lld kept_chunk=%lld cap=%lld fits=%d same_pipe=%d\n",
+                st.b, (long long) a, (long long) z, (long long) st.keep_plan.chunk, (long long) st.sp.chunk(),
+                fits ? 1 : 0, same_pipe ? 1 : 0);
+        int64_t c;
+        if (use == strata::program::kept_plan::Use::yes) c = st.keep_plan.chunk;
+        else c = st.sp.plan_chunk(z - a, a);
         if (c > 0) {
             const bool chunked = c < std::min(z - a, st.sp.chunk());
-            if (chunked) strata::prefill::Prefill::log_plan(z - a, c, st.sp.stage_count());
+            if (chunked && use != strata::program::kept_plan::Use::yes)
+                strata::prefill::Prefill::log_plan(z - a, c, st.sp.stage_count());
             st.sp.force_chunk(c, z - a <= c, chunked);
+            st.seg_plan.chunk = c;
+            st.seg_plan.from = a;
+            st.seg_plan.to = z;
+            st.seg_plan.lend = 0;   // (this read lends nothing - the loan is the admission's, not the segment's; the
+                                    //  request path's writer records its read's last lend's loan there (generate.cpp:
+                                    //  plan.lend = seg_lend), and nothing on the keep path reads the field)
+            st.seg_plan.pipe = strata::prefill::Prefill::pipe_setting();
+            st.seg_plan.single = z - a <= c;
+            st.seg_plan.chunked = chunked;
         }
         const bool ok = st.sp.run(st.ids.data() + a, z - a, a, err);
         st.grid_collect();
@@ -116,6 +152,9 @@ bool read(ReadRunState& st, std::string& err) {
         const int64_t stopped = st.sp.stopped_at();
         st.at = strata::program::read_stop::run_end(a, z, stopped);
         st.paused = stopped >= 0;
+        // The kept plan is spent once its segment is read (or it was never this read's); a run a stop ended
+        // inside the segment keeps it - the read goes on from its chunk boundary in the same chunks.
+        if (!(use == strata::program::kept_plan::Use::yes && st.paused)) st.keep_plan = {};
         return true;
     };
     if (st.read_end <= st.at) return true;   // (the slot's windows read it all: nothing was lent)

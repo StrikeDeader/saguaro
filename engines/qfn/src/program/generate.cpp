@@ -183,6 +183,7 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include "saguaro_qfn/core/native_dense.hpp"
 #include "saguaro_qfn/program/batch_read.hpp"
 #include "saguaro_qfn/program/read_stop.hpp"   // layer-pause-reuse-zero: a stopped slot read keeps every token it read
+#include "saguaro_qfn/program/kept_plan.hpp"   // kept-read-plan-141: a read kept in its slot goes on with the same chunk plan
 #include "saguaro_qfn/program/batch_gate.hpp"
 #include "saguaro_qfn/program/slot_persist.hpp"
 #include "saguaro_qfn/program/session_opts.hpp"
@@ -14963,6 +14964,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             // that state (a checkpoint, a parked conversation), so it is not kept as a cache when it ends
             bool tainted = false;
             ConvCheckpoint::PromptPlan partial_plan;   ///< --prefill-pipe: the segment it stopped in, read on in its chunks
+            // kept-read-plan-141: the prompt length partial_plan was planned for (the read keep_stopped_read kept;
+            // -1: no plan) - a changed prompt length forgets the plan (adm_prepare's pickup)
+            int64_t partial_plan_n = -1;
             // SAGUARO_SLOT_ADMIT: its prompt is being read into its sessions beside the decoding groups; adm_log: the
             // admission's line waits for its first token (BGEN at adm_t0, read in adm_read_ms after adm_wait_ms queued)
             bool reading = false, adm_log = false;
@@ -19988,6 +19992,12 @@ vs.d_skip_usage = gs.d_skip_usage;
             int yarn_to = 0;                      // SAGUARO_YARN_ELASTIC: its level from the first read on
             bool yarn_mv = false;                 //   reached from plain at `resume` (moved at the set-up)
             bool started = false, have_ck = false;
+            // kept-read-plan-141: the chunk plans of the read's segments.  seg_plan: the plan read_run's run()
+            // makes for the segment it is reading - keep_stopped_read keeps it in the slot when a stop keeps the
+            // read, so the read's next BGEN goes on with the same chunks.  keep_plan: the plan adm_prepare picks
+            // up from the slot's keep - run() reads on in its chunks while the read stands in the segment the
+            // plan was made in (read_run's run()).
+            ConvCheckpoint::PromptPlan seg_plan, keep_plan;
             ConvCheckpoint turn_ck;
             // SAGUARO_CACHE_MESSAGE_BOUNDARY: one more checkpoint at the turn boundary before the last message (msg_at)
             int64_t msg_at = -1;
@@ -20204,7 +20214,8 @@ vs.d_skip_usage = gs.d_skip_usage;
         // when it holds one.  0: nothing kept (the caller drops the read as before).
         auto keep_stopped_read = [&](int b, const strata::serve::AdmReq& r, int64_t resume, int64_t kept,
                                      std::vector<ConvCheckpoint>& grid, ConvCheckpoint* root, ConvCheckpoint* msg,
-                                     ConvCheckpoint* turn) -> int64_t {
+                                     ConvCheckpoint* turn,
+                                     const ConvCheckpoint::PromptPlan& seg_plan) -> int64_t {
             BSlot& sl = bs[(size_t) b];
             const int64_t n = (int64_t) r.ids.size();
             if (strata::program::read_stop::kept(kept, n, r.img, sl.tainted) == 0 || sl.active) {   // (a picture is never
@@ -20232,6 +20243,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                               //  for pictures is never matched by a text prompt again)
             sl.imgs.clear();
             sl.cvec = r.cvec;   // (PLAN-slot-cvec-honour: what the stopped read ran with - the request's own state, honest in the slot's cache)
+            // kept-read-plan-141 (step 1): the segment's chunk plan goes with the kept read - the mechanism the
+            // request path's checkpoints carry their segment's plan with (generate.cpp's read_part) - so the read's
+            // next BGEN goes on in the same chunks instead of planning the rest again.  partial_plan_n: the prompt
+            // length it was planned for (a changed prompt length forgets it, adm_prepare's pickup).
+            sl.partial_plan = seg_plan;
+            sl.partial_plan_n = n;
             turn_slot[(size_t) b].reset();          // PLAN-p124a2: what the slot holds now is its file's next whole write
             turn_slot[(size_t) b].adopt_clear();
             if (ckpt_pool.on()) {                   // (a root/message/turn checkpoint above `kept` was not taken along)
@@ -20292,7 +20309,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::vector<ConvCheckpoint> grid;
                 ConvCheckpoint root, msg, turn;
                 adm_keep_checkpoints(j, j.at, grid, root, msg, turn);
-                const int64_t kept = keep_stopped_read(b, j.r, j.resume, j.at, grid, &root, &msg, &turn);
+                const int64_t kept = keep_stopped_read(b, j.r, j.resume, j.at, grid, &root, &msg, &turn, j.seg_plan);
                 if (kept == 0) {
                     sl.reading = false;
                     sl.ids.clear();
@@ -20890,8 +20907,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
             }
             }
+            // kept-read-plan-141: the resume came from this slot's own kept ids (a G10 keep's state) - the read
+            // this slot kept at a stop may go on with the chunk plan the keep left in it (the pickup below)
+            bool kept_own = false;
             if (o.prompt_cache > 0 && !nan_flush && !sl.tainted && own_usable && sl.cvec == j.r.cvec) {   // (PLAN-slot-cvec-honour: the request's own state)
-                if (sl.cached && !fresh && own_pics(sl.imgs, sl.ids.size()) && pre(sl.ids)) j.resume = (int64_t) sl.ids.size();
+                if (sl.cached && !fresh && own_pics(sl.imgs, sl.ids.size()) && pre(sl.ids)) {
+                    j.resume = (int64_t) sl.ids.size();
+                    kept_own = true;
+                }
                 // (SAGUARO_YARN_ELASTIC: one that stays plain skips a YaRN checkpoint below the slot's deepest)
                 const bool plain = yarn_adm;
                 size_t deepest = 0;
@@ -20965,6 +20988,19 @@ vs.d_skip_usage = gs.d_skip_usage;
                 strata::program::conv_cache::history_rewrite_note(
                     ("batch slot " + std::to_string(b)).c_str(), j.r.ids, sl.ids, j.resume);
             j.at = j.resume;
+            // kept-read-plan-141 (step 1): a read this slot kept at a stop (G10, keep_stopped_read) goes on with
+            // the SAME chunk plan the uninterrupted read of this prompt would have used - the segment's PromptPlan
+            // the keep left in the slot (sl.partial_plan), the mechanism the request path's resume_plan and its
+            // checkpoints' plans use (generate.cpp's read_part).  Only the slot's own kept state continues it: a
+            // changed prompt length (the plan was planned for another n), a start restored from elsewhere or
+            // copied in from another slot, or a dropped slot forgets it - the plan is consumed either way.  run()
+            // checks the rest (the chunk grid, the segment end, the buffers' cap, the pipe) before it reads on in
+            // the kept chunks (read_run.cpp).
+            if (strata::program::kept_plan::keep_matches(sl.partial_plan, kept_own, sl.partial_plan_n, n,
+                                                         (int64_t) sl.ids.size(), j.resume))
+                j.keep_plan = sl.partial_plan;
+            sl.partial_plan = {};
+            sl.partial_plan_n = -1;
             if (yarn_rows) {   // the level it reads on at (a move runs at the set-up, with the slot's state restored)
                 const int from = j.resume == 0 ? 0 : j.ck != nullptr ? j.ck->rope_level : bslot_ss[0][(size_t) b]->rope_level;
                 // (a picture conversation's cells sit at other positions than their index, so it moves at the (t, h, w)
@@ -21153,7 +21189,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                     kept = keep_stopped_read(b, j.r, j.resume, j.at, grid,
                                              j.have_root && (int64_t) j.root_ck.ids.size() <= j.at ? &j.root_ck : nullptr,
                                              j.have_msg && (int64_t) j.msg_ck.ids.size() <= j.at ? &j.msg_ck : nullptr,
-                                             j.have_ck && (int64_t) j.turn_ck.ids.size() <= j.at ? &j.turn_ck : nullptr);
+                                             j.have_ck && (int64_t) j.turn_ck.ids.size() <= j.at ? &j.turn_ck : nullptr,
+                                             j.seg_plan);
                 }
                 if (kept == 0) end_slot();
                 cvec_release(b);   // (PLAN-slot-cvec-honour: the reservation ends with the read - a no-op unless it was the reserved one)
@@ -21384,6 +21421,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 adm_main_dev, n_st,
                 j.started, j.ck, j.resume, j.at, j.read_end, j.root_at, j.msg_at, j.turn_at, j.yarn_to, j.yarn_mv,
                 j.root_ck, j.msg_ck, j.turn_ck, j.have_root, j.have_msg, j.have_ck, j.imgs,
+                j.keep_plan, j.seg_plan,
                 stages.size(),
                 [&](size_t k) -> int { return stages[k]->dev; },
                 stage_stream, grid_collect, imgs_below,
@@ -21488,7 +21526,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                         kept = keep_stopped_read(b, j.r, j.resume, kept, grid,
                                                  j.have_root && (int64_t) j.root_ck.ids.size() <= kept ? &j.root_ck : nullptr,
                                                  j.have_msg && (int64_t) j.msg_ck.ids.size() <= kept ? &j.msg_ck : nullptr,
-                                                 j.have_ck && (int64_t) j.turn_ck.ids.size() <= kept ? &j.turn_ck : nullptr);
+                                                 j.have_ck && (int64_t) j.turn_ck.ids.size() <= kept ? &j.turn_ck : nullptr,
+                                                 j.seg_plan);
                     }
                     if (kept == 0) end_slot();
                     cvec_release(b);   // (PLAN-slot-cvec-honour: the stopped read's forwards have landed above; the vector goes back on)
@@ -22190,7 +22229,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     std::vector<ConvCheckpoint> grid;
                     ConvCheckpoint root, msg, turn;
                     adm_keep_checkpoints(j, done_at, grid, root, msg, turn);
-                    const int64_t kept = keep_stopped_read(b, j.r, j.resume, done_at, grid, &root, &msg, &turn);
+                    const int64_t kept = keep_stopped_read(b, j.r, j.resume, done_at, grid, &root, &msg, &turn, j.seg_plan);
                     if (kept == 0) end_slot();
                     std::fprintf(stderr, "saguaro batch: slot %d: its admission was cancelled during the read (%.0f ms)%s\n",
                                  b, j.read_ms,
