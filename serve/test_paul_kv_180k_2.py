@@ -410,7 +410,7 @@ class EngineSourcePins(unittest.TestCase):
         the server (BIDLE - the driver empties the slot's held conversation) and refills the caches."""
         body = self.src.split("vram_reclaim = [&](size_t k, int keep, bool may_lose) -> int {")[1] \
                         .split("struct RamReclaimScope")[0]
-        i_save = body.find('persist_slot(give.slot, false, {}, false, "it gives its VRAM to another conversation", true,')
+        i_save = body.find('save_for_give(c, "it gives its VRAM to another conversation", keep, direct)')
         i_trim = body.find("(void) strata::core::session_slot_fit(u, 1, true);")
         i_zero = body.find("strata::core::session_zero(u, g, nullptr, nullptr);", i_trim)   # (the CUDA branch's: mac-slotgive's Metal #if branch parks with window_kv_give and zeroes with its own session_zero earlier in the body, so this pin - the CUDA give-way's order - finds its zero past the trim)
         i_bidle = body.find('strata::platform::protocol_printf("BIDLE %d\\n", j);')
@@ -434,7 +434,7 @@ class EngineSourcePins(unittest.TestCase):
         #  them, the same pick as before; the busy set only grew - paused, reading and stopping slots too)
         self.assertIn("cc[(size_t) b].busy = sl.active || sl.reading || sl.partial || adm_queued[(size_t) b] ||", body)
         self.assertIn("cc[(size_t) b].holds = bslot_ss[k][(size_t) b]->slot_cells > 1;", body)
-        self.assertIn("give = strata::program::idle_vram_give(cc, unsavable, keep, may_lose);", body)
+        self.assertIn("cc, slot_saves, keep, may_lose, sdir ? sdir->bytes() : 0, park_clock(),", body)
         self.assertIn("if (conc_serving || in_prompt_read || adm_active ||", body)
         self.assertIn("share_live || cy_held_n > 0 || pipe_inflight()) return 2;", body)
         # the declaration beside ram_reclaim's, with the same 0/1/2 contract

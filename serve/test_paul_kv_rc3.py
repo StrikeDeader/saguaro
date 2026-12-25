@@ -224,7 +224,7 @@ class EngineSourcePins(unittest.TestCase):
         # p3-evict-conversations: the pick's face moved to idle_vram_pick (the conversations' evictables'
         # ConvCand, cc) - vram_park_pick's rules over them.  PLAN-p3-delete-solo-session: no admission reads in the
         # main context, so no admission's own slot is offered (admit_slot / admit_give are gone with it)
-        self.assertIn("give = strata::program::idle_vram_give(cc, unsavable, keep, may_lose);",
+        self.assertIn("cc, slot_saves, keep, may_lose, sdir ? sdir->bytes() : 0, park_clock(),",
                       self.body)
         self.assertNotIn("admit_slot", self.src)
         self.assertNotIn("admit_give", self.src)
@@ -232,7 +232,7 @@ class EngineSourcePins(unittest.TestCase):
     def test_the_park_settles_without_the_take_back(self):
         self.assertIn("elastic_idle(q, false, -1);", self.body)
         self.assertNotIn("elastic_idle(q, true, -1);", self.body)
-        i_save = self.body.find('persist_slot(give.slot, false, {}, false, "it gives its VRAM to another conversation", true,')
+        i_save = self.body.find('save_for_give(c, "it gives its VRAM to another conversation", keep, direct)')
         i_trim = self.body.find("(void) strata::core::session_slot_fit(u, 1, true);")
         self.assertGreater(i_save, 0)
         self.assertLess(i_save, i_trim)                      # (still saved before it parks: no loss)

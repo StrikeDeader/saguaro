@@ -4,6 +4,7 @@
 // The server's side is qfn_engine.py's _leave_slot: a refusal is tried again 2 s later, the third in a row that says
 // nothing can give ends the request.
 #include "admit_room.hpp"
+#include "slot_saves.hpp"
 #include "saguaro_qfn/program/host_give_wait.hpp"
 
 #include <algorithm>
@@ -31,6 +32,7 @@ struct Slot {
     bool active = false, queued = false, saved = false;
     double t0 = 0;
     bool unsavable = false;               // its save fails (a full disk, no room for a copy)
+    bool disk_only = false;               // no room for its copy: only a direct write saves it
     double asks_for_s = 0;                // its own refused request asks again: kept that long
 };
 struct Save { double bytes; double due_s; int slot; bool in_hand = false, fails = false; };   // a turn save: due_s from now
@@ -44,7 +46,9 @@ struct Machine {
     double kept_in_ram = 0;               // the conversation cache's one entry
     bool kept_on_disk = true, kept_is_own = false;   // its file is written; the prompt restores from it
     bool folder = true;                   // a session folder
-    int unsaved_tries = 0;                // the give-way had only unsaved ones left
+    strata::program::SlotSaves rec;
+    strata::program::SavesPending pending;
+    double now = 1000;
     int full_parks = 0, blocked = 0;      // parks that copied the conversation; ones that wrote it on the serve thread
     bool share_live = false;
     int source = -1;                      // the slot the prompt starts from
@@ -81,7 +85,7 @@ struct Machine {
         bool soon = false;
         bool landing = false;
         h.soon = [&] { return soon || landing; };
-        h.unsaved_later = [&] { return unsaved_tries++ == 0; };
+        h.unsaved_later = [&](int j) { return !rec.may_go(j, slot[(size_t) j].t0, now); };
         h.pick = [&](bool own, bool unsaved) {
             std::vector<strata::program::HostGiveCand> cc;
             soon = false;
@@ -97,9 +101,16 @@ struct Machine {
             bool on_way = false;
             for (Save& v : saves)
                 if (v.slot == j && !s.saved) { v.due_s = 0; on_way = true; }
-            if (on_way && !unsaved) { landing = true; failed[(size_t) j] = 1; return ar::kUnsaved; }
+            if (on_way && !unsaved) { rec.on_way(j, s.t0, now); landing = landing || !rec.hangs(j, s.t0, now); failed[(size_t) j] = 1; return ar::kUnsaved; }
             if (!s.saved && !unsaved) {
-                if (s.unsavable) { failed[(size_t) j] = 1; return ar::kUnsaved; }
+                bool direct = true;
+                for (size_t i = 0; i < slot.size(); ++i) direct = direct && ((int) i == b || !slot[i].active);
+                direct = direct || rec.try_direct(j, s.t0, now);
+                if (s.unsavable || (s.disk_only && !direct)) {
+                    rec.failed(j, s.t0, 0, now, direct);
+                    failed[(size_t) j] = 1;
+                    return ar::kUnsaved;
+                }
                 ++full_parks;                              // a copy in RAM, or no RAM for one: written while all wait
                 if (avail < gib(s.tokens) + kReserve) ++blocked;
             }
@@ -117,13 +128,18 @@ struct Machine {
             kept_in_ram = 0;
             return true;
         };
-        h.saves_pending = [&] { return !saves.empty(); };
+        h.saves_pending = [&] {
+            double b = 0;
+            for (const Save& s : saves) b += s.bytes * 1e9;
+            return pending.worth_waiting((uint64_t) b, now);
+        };
         return ar::give_one(h);
     }
     ar::Room admit(int b, int64_t cells) {
         return ar::make_room([&] { return fit(b, cells); }, [&] { return give(b); });
     }
     void pass(double s) {
+        now += s;
         for (Slot& x : slot) x.asks_for_s = std::max(x.asks_for_s - s, 0.0);
         write(s);
     }
@@ -131,6 +147,7 @@ struct Machine {
         while (s > 0 && !saves.empty()) {
             Save& v = saves.front();
             if (v.due_s > 0) { const double w = std::min(s, v.due_s); for (Save& x : saves) x.due_s -= w; s -= w; continue; }
+            if (write_gib_s <= 0) return;
             const double w = std::min(s, v.bytes / write_gib_s);
             v.bytes -= w * write_gib_s;
             landed += w * write_gib_s;
@@ -267,9 +284,35 @@ int main() {
                   {90000, 98304, 400, false, false, true, 3}};
         CHECK(request(m, 1, 60000).ok);
         CHECK(m.parked == std::vector<int>{2} && !m.lost);
-        CHECK(request(m, 1, 160000).ok);
+        const Answer a = request(m, 1, 160000);
+        CHECK(a.ok && a.waited_s == 4);            // "not now" until its second failed try
         CHECK(m.parked == (std::vector<int>{2, 0}) && m.lost);
-        CHECK(m.unsaved_tries == 2);               // "not now" once before it went
+    }
+    {   // beside a running answer: no room for a copy, but the disk takes it - one direct write before it would be dropped
+        for (const double avail : {4.5, 12.0}) {
+            Machine m;
+            m.avail = avail;
+            m.budget_mib = 300;
+            m.slot = {{90000, 98304, 400, false, false, false, 1}, {0, kStep, 0, false, false, false, 2},
+                      {5000, kStep, 0, true, false, false, 3}};
+            m.slot[0].disk_only = true;
+            const Answer a = request(m, 1, 98896);
+            CHECK(a.ok && a.waited_s == 4);
+            CHECK(m.parked == std::vector<int>{0} && m.full_parks == 1 && !m.lost);
+        }
+    }
+    {   // a hung disk: its save never ends - after a minute the conversation goes, no request is refused for it
+        for (const double avail : {4.5, 12.0}) {
+            Machine m;
+            m.avail = avail;
+            m.budget_mib = 300;
+            m.write_gib_s = 0;
+            m.slot = {{90000, 98304, 400, false, false, false, 1}, {0, kStep, 0, false, false, false, 2}};
+            m.saves = {{0.9, 0, 0, true}};
+            const Answer a = request(m, 1, 98896);
+            CHECK(a.ok && a.waited_s >= 60 && a.waited_s <= 64);
+            CHECK(m.parked == std::vector<int>{0} && m.lost);
+        }
     }
     {   // a slot kept only because its own request asks again is "not now": the other one waits until it may give
         for (const double avail : {4.5, 12.0}) {   // short of RAM; short of the card's budget only
