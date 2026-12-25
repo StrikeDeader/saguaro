@@ -147,6 +147,12 @@ def _options(req: dict, out: dict):
             out[k] = req[k]
     if req.get("priority") is not None and "priority" not in out:
         out["priority"] = req["priority"]          # (R122: the queue level, a top-level field of both bodies)
+    if req.get("max_wait_s") is not None:
+        out["max_wait_s"] = req["max_wait_s"]      # (SCHED-11 / ERR-10: the client's own deadline for its waits,
+        #  a top-level field of Ollama's bodies too - docs/USING.md says every route honours it, and the queue,
+        #  the engine and the card another program holds all read it.  The body beats the X-Saguaro-Max-Wait
+        #  header, which _mapi_chat stamps in after this; Service.check_request reads and validates the value,
+        #  so a bad one is the 400 it is everywhere else)
     if req.get("think") is False:                  # (the OpenAI path reads chat_template_kwargs, not Anthropic's "thinking")
         out["chat_template_kwargs"] = {"enable_thinking": False}
     fmt = req.get("format")

@@ -7,8 +7,10 @@ capability-class inheritance ... untested cards must work").
 
 Emits include/saguaro/config/kernel_registry_generated.hpp:
 
-  * the 25 CFG-5 capability classes (tuning_schema.load("qfn")'s class tree - the same data
-    tools/test_tuning_tomls.py pins), each with its OWN declared capabilities (never inherited,
+  * the 25 CFG-5 capability classes (tuning_schema.load(<family>)'s class tree - the same data
+    tools/test_tuning_tomls.py pins - --family picks the tuning file, the seven trees being
+    pinned identical to each other; the GLM merge's ops read tuning/glm.toml's,
+    DESIGN-p7-glm-kernels §5 unit 1), each with its OWN declared capabilities (never inherited,
     CFG-5), its backend and its targets (the class tree's match string, expanded per class);
   * the kernel-variant table below: each variant declares the capabilities it needs (the CFG-5
     vocabulary), the backend it serves and the class its kernels are exact for ("" = any class
@@ -22,15 +24,19 @@ The variant table is this file's data (the house pattern of tools/gen_tuning_tab
 class metadata): one entry per kernel family today's selection answers - the interleaved decode
 kernels (mmvq_il_table.hpp / arch_kernel_map_test), the AMD matrix-core prompt kernels
 (gfx_arch.hpp's WMMA lists), the FP16 / int8 tensor-core prompt kernels (DESIGN's per-arch map),
-the Metal simdgroup kernels (engines/qfn/metal/kernels/mma.metal) and the GL0.4 shared linear rows
+the Metal simdgroup kernels (engines/qfn/metal/kernels/mma.metal), the GL0.4 shared linear rows
 (glimmer_linear - the embedding read, the fused [q, gate, k, v] projection, the sandwich, SwiGLU,
-the q8_1 activation quantise; portable-only today, the reads' MMQ being QFN's kernels as they are) -
-each with the portable variant its class falls back to.  The engines do not read the header yet
-(wiring the launch paths is card work); the pick table is pinned by tools/test_kernel_registry.py
-and the engine's own kernel_registry_test, CPU only.
+the q8_1 activation quantise; portable-only today, the reads' MMQ being QFN's kernels as they are)
+and the GLM merge's two prompt ops (glm_prompt_attn /
+glm_prompt_experts, DESIGN-p7-glm-kernels §3.2: the mla_attn_* family and the MMQ / RDNA4-fused /
+PF_WMMA / dp4a expert paths), inert until the GLM port wires pick() (R7: the env switches they
+replace stay) - each with the portable variant its class falls back to.  The engines do not read the
+header yet (wiring the launch paths is card work); the pick table is pinned by
+tools/test_kernel_registry.py and the engine's own kernel_registry_test, CPU only.
 
     python3 tools/gen_kernel_registry.py           (writes the header)
     python3 tools/gen_kernel_registry.py --check   (exit 1 while it is not what this file gives)
+    python3 tools/gen_kernel_registry.py --family glm   (the class tree from tuning/glm.toml)
 
 CPU only, no engine, no GPU.
 """
@@ -226,6 +232,61 @@ KERNEL_VARIANTS = (
          note="the q8_1 activation path (gl0-4's linear kernels) - the fallback a class declaring no "
               "int8 dot gets (sm_60, Metal, and the HIP classes until the iu8 WMMA / dot4 variants "
               "land), per the plan's sm_60 and Metal keep q8_1"),
+    # ---- the GLM merge's two prompt ops (P7 GLM kernels merge, A9 2.1; DESIGN-p7-glm-kernels
+    # §3.2).  pick()'s needs are an AND over the twelve, so a variant that today serves "gfx11 or
+    # gfx12" cannot be one entry; the table registers each path under the capability its DEFAULT
+    # class declares (f16q <- wmma_gfx11: today's default on the other gfx11 parts; wmma2 <-
+    # wmma_gfx12: today's default on RDNA4), which answers the same pick on every class the
+    # selection code names (glm_prefill.cu's mla_attn_path / moe_wmma_on, glm_batch.cu's tc_ok and
+    # mla_wmma2_arch probes, moe_fused_rdna4.cu's gfx12 gate).  The env A/Bs they replace
+    # (SAGUARO_GLM_MLA_WMMA / SAGUARO_GLM_MLA_F16 / SAGUARO_GLM_PREFILL_ATTN / SAGUARO_PF_WMMA)
+    # stay until the GLM port wires pick() (R7); the registration is additive and inert.
+    dict(op="glm_prompt_attn", quant="", needs=("wmma_gfx11",), exact_class="", backend="hip",
+         portable=False,
+         note="rocWMMA attention on FP16 q_abs (mla_attn_f16q, glm_batch.cu) - today's default on the "
+              "gfx11 parts other than gfx1151 (glm_prefill.cu's mla_attn_path); "
+              "SAGUARO_GLM_PREFILL_ATTN=f16q forces it, and it stays reachable there until the port "
+              "wires pick()"),
+    dict(op="glm_prompt_attn", quant="", needs=("wmma_gfx12",), exact_class="", backend="hip",
+         portable=False,
+         note="wave32 WMMA F32 attention (mla_attn_wmma2, glm_batch.cu) - today's default on gfx12 "
+              "(RDNA4) and on gfx1151; a class-level pick cannot split gfx1150 (f16q today) from "
+              "gfx1151 (wmma2 today) inside amd.rdna35, which declares wmma_gfx11 only - the env "
+              "switch keeps that A/B until the port wires pick()"),
+    dict(op="glm_prompt_attn", quant="", needs=("mfma",), exact_class="", backend="hip",
+         portable=False,
+         note="the MFMA twin of mla_attn_wmma2 on CDNA3/4 (gfx942 / gfx950) - today an opt-in "
+              "(SAGUARO_GLM_PREFILL_ATTN=mfma; the default there is the F32 kernel)"),
+    dict(op="glm_prompt_attn", quant="", needs=("mma_f16",), exact_class="", backend="cuda",
+         portable=False,
+         note="FP16 tensor-core prompt attention (mla_attn_tc_kernel, glm_batch.cu's tc_ok probe) - "
+              "today's default on sm_70+ (the T4 runs it); the tcreg / wmma / v70 A/Bs stay until "
+              "the port wires pick()"),
+    dict(op="glm_prompt_attn", quant="", needs=(), exact_class="", backend="", portable=True,
+         note="the F32 kernel - the portable path: sm_60 / sm_61 (Pascal, no tensor cores) and every "
+              "part with neither WMMA nor tensor cores (RDNA2 takes the F32 kernel whatever is "
+              "asked, glm_prefill.cu)"),
+    dict(op="glm_prompt_experts", quant="", needs=("wmma_gfx12",), exact_class="", backend="hip",
+         portable=False,
+         note="the RDNA4 int8-WMMA fused MoE (moe_fused_rdna4.cu) - today's choice on gfx12 at GLM's "
+              "geometry (E=4096, FF=2048; rdna4::available()); other compiled architectures retain "
+              "MMQ until validated separately (moe_fused_rdna4.cu:705)"),
+    dict(op="glm_prompt_experts", quant="", needs=("mma_f16",), exact_class="nv.c70", backend="cuda",
+         portable=False,
+         note="the Volta grouped-WMMA FP16-tensor-core prompt experts (iq_kernels.cu's PF_WMMA "
+              "section) - today's probe is Volta-only (major==7 and minor==0, glm_prefill.cu's "
+              "moe_wmma_on: Turing and newer run MMQ on the int8 tensor cores, where the FP16 tiles "
+              "are not measured) and opt-in via SAGUARO_PF_WMMA (the default is MMQ), so the variant "
+              "runs only on its exact class"),
+    dict(op="glm_prompt_experts", quant="", needs=("dp4a",), exact_class="", backend="cuda",
+         portable=False,
+         note="the dp4a product path (iq_kernels.cu's dp4a dequant/GEMV products + glm_fast.cu's "
+              "dp4a path) - MMQ's products on sm_61+ are dp4a-based; PF_WMMA replaces them on Volta "
+              "only"),
+    dict(op="glm_prompt_experts", quant="", needs=(), exact_class="", backend="", portable=True,
+         note="the llama.cpp MMQ wrapper (moe_mmq.cu, CUDA+HIP) - today's base/default everywhere: "
+              "the fallback on sm_60 (no dp4a: the vmad path), the base on HIP, and the base whenever "
+              "PF_WMMA is off"),
 )
 
 # The ops the registry carries, in the table's order (the test pins every one answers a pick).
@@ -238,9 +299,28 @@ OPS = tuple(dict.fromkeys(v["op"] for v in KERNEL_VARIANTS))
 # kernel_registry_test pins the compiled side against today's selection, tools/test_kernel_registry.py
 # this side).  A card no class names: classify returns "" and pick falls back to the portable
 # kernel with one log line (PLAN item 3), never an abort.
+#
+# The class tree comes from --family's tuning file (the GLM merge's ops read tuning/glm.toml's -
+# DESIGN-p7-glm-kernels §5 unit 1; the seven family trees are pinned identical to each other by
+# tools/test_tuning_tomls.py, so the answer is the same under any family).
+
+_FAMILY = "qfn"
+_CLASSES_CACHE = None
+
+
+def set_family(family: str) -> None:
+    """Point the registry at a tuning family's class tree (--family; the trees are pinned
+    identical, so this changes the cited provenance, not the answers)."""
+    global _FAMILY, _CLASSES_CACHE
+    _FAMILY = family
+    _CLASSES_CACHE = None
+
 
 def _classes() -> list:
-    return TS.load("qfn")["class"]
+    global _CLASSES_CACHE
+    if _CLASSES_CACHE is None:
+        _CLASSES_CACHE = TS.load(_FAMILY)["class"]
+    return _CLASSES_CACHE
 
 
 def classify_cc(major: int, minor: int) -> str:
@@ -377,9 +457,11 @@ def render(classes: list) -> str:
     a("//")
     a("// GENERATED - do not edit by hand:  python3 tools/gen_kernel_registry.py   (writes this file;")
     a("// --check verifies it).  The source data is tools/gen_kernel_registry.py: the CFG-5 class")
-    a("// tree (tuning/qfn.toml, read through tools/tuning_schema.py - the same data")
-    a("// tools/test_tuning_tomls.py pins) and the kernel-variant table.  The engines do not read")
-    a("// this header yet (wiring the launch paths is card work); the pick table is pinned by")
+    a("// tree (the --family tuning file, read through tools/tuning_schema.py - the seven family")
+    a("// trees are pinned identical to each other, so the answers are the same under any of them;")
+    a("// the GLM merge's ops read tuning/glm.toml's, DESIGN-p7-glm-kernels 5 unit 1) and the")
+    a("// kernel-variant table.  The engines do not read this header yet (wiring the launch paths")
+    a("// is card work); the pick table is pinned by")
     a("// tools/test_kernel_registry.py and engines/qfn's kernel_registry_test, CPU only.")
     a("//")
     a("// Each kernel variant declares the capabilities it needs (the 12 of CFG-5, below); pick")
@@ -687,9 +769,14 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--check", action="store_true",
                     help="exit 1 while either generated file is not what this file gives")
+    ap.add_argument("--family", default="qfn", choices=TS.FAMILIES,
+                    help="the tuning family whose CFG-5 class tree feeds the registry (the seven "
+                         "trees are pinned identical to each other; the GLM merge's ops read "
+                         "tuning/glm.toml's - DESIGN-p7-glm-kernels §5 unit 1)")
     a = ap.parse_args(argv)
+    set_family(a.family)
     try:
-        data = TS.load("qfn")
+        data = TS.load(a.family)
     except TS.TuningError as exc:
         print(f"gen_kernel_registry: {exc}", file=sys.stderr)
         return 2

@@ -1463,6 +1463,38 @@ int main() {
         }
         fs::remove_all(de);
     }
+    {   // save-race-followups (a): turn_save_ahead - the wait's look without the waiting (the serve
+        // loop checks it per request per turn: the wait is the request's state, not a block of it).
+        // A queued turn save is what a request continuing it deeper waits for; `beat` is the floor, and
+        // ids the save does not continue are not waited for.  (A save that lands, fails or waits out
+        // its delay: turn_save_test, where the writer is real.)
+        const fs::path da = fs::temp_directory_path() / ("strata-sessiondir-ahead-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(da);
+        {
+            // not opened: no writer thread, the job stays queued (as the land_turn test's stays)
+            SessionDir sd(opts(da, id));
+            const auto ids = tokens(250000, 500);
+            auto next = ids; next.push_back(7);
+            check(sd.turn_save_ahead(next, {}, false, 0) == 0, "ahead: nothing queued, nothing to wait for");
+            auto turn = std::make_shared<SessionLogTurn>();
+            turn->meta.live.ids = ids;
+            turn->meta.cvec = false;
+            auto trk = std::make_shared<SessionTurnTrack>();
+            SessionTurnJob job;
+            job.turn = turn;
+            job.track = trk;
+            job.seq = 1;
+            job.base_seq = 0;
+            job.label = "ahead";
+            sd.write_turn(std::move(job));
+            check(sd.turn_save_ahead(next, {}, false, 0) == 500, "ahead: a queued save is what a continuing request waits for");
+            check(sd.turn_save_ahead(next, {}, false, 500) == 0, "ahead: a save no deeper than what is held is not waited for");
+            const auto other = tokens(260000, 500);
+            check(sd.turn_save_ahead(other, {}, false, 0) == 0, "ahead: ids the save does not continue are not waited for");
+        }
+        fs::remove_all(da);
+    }
     fs::remove_all(dir);
     std::printf("session_dir_test: %d checks passed\n", checks);
     return 0;

@@ -197,11 +197,17 @@ def resolve(cfg, request) -> dict | None:
     """The level THIS request runs Turbo at, or None (exact).  `request` is the request's (or the chat's) `turbo`
     field: `true` (the model's level), a level dict naming the parts it wants, or nothing (off).  The answer is
     the ask at the model's config level as its ceiling - and only where the config makes Turbo available at all:
-    nothing lossy runs unless the request's chat opted in AND the config makes it available (DET-6)."""
+    nothing lossy runs unless the request's chat opted in AND the config makes it available (DET-6).  A config
+    that makes Turbo available but sets no level refuses a lossy ask (ValueError, the handler's 400) instead of
+    reading the missing level as drop 0 and answering exact, unlabelled (p6-turbo N1)."""
     top = level_of(cfg)
     want = dict(top) if request is True else opt_in(request)
     if want is None or not available(cfg):
         return None
+    if not isinstance(_turbo(cfg).get("level"), dict) \
+            and any(m.on(want.get(m.name, m.default)) for m in MODES):
+        raise ValueError('turbo: this model\'s config makes Turbo available but sets no level '
+                         '(settings: {"turbo": {"available": true, "level": {...}}})')
     out = {}
     for m in MODES:
         asked = want.get(m.name)

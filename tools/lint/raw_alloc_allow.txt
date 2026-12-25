@@ -11,4 +11,9 @@
 # ARCH 17.1) and vendored code (third_party/) are exempt by design, not by an entry here.  Each
 # other engine joins at its P7 port with an entry that names its phase.
 #
-# (no active entries)
+# The first non-engines/ entry is src/ds4/'s (the DS4 port, PLAN-p7-ds4-port-1): the lint's scan
+# covers engines/ only today, so the entry is the port's record until the scan extends - extending
+# it would name the other src/ engines' phases too (the manager's call; the sibling ports' rows).
+src/ds4/	P7 DS4 port units 2-3	The engine's raw allocation calls: dalloc/halloc/hmap record through the Ledger already (src/ds4/ds4_mem_route.hpp); the 48 direct cudaMalloc/cudaHostAlloc sites of ds4_model.cu (the elastic VMM pool, the AR buffers, the helper GPU, the scratch) stay raw until units 2-3 route them; the entry leaves at the row's end (the per-engine exit list)
+
+# (no other active entries)

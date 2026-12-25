@@ -69,16 +69,35 @@ int main(int argc, char** argv) {
                                                    L);
             std::printf("expert index %s verified against %s\n", verify_ix.c_str(), file.c_str());
         }
-        const nemochonk::loader::ModelSpec s =
+        nemochonk::loader::ModelSpec s =
             nemochonk::loader::describe(L.geo, L.expert, L.dense,
-                                        L.metadata_only ? nullptr : &L.tensor_types);
+                                        L.metadata_only ? nullptr : &L.tensor_types,
+                                        L.unresolved_blk.empty() ? nullptr : &L.unresolved_blk,
+                                        L.expert_blocks.empty() ? nullptr : &L.expert_blocks);
+        if (!L.metadata_only) {
+            // F2: what only the file itself knows - the topology, the licence keys, the unresolved
+            // tensors and the tally that identifies every one of them (NR12)
+            s.mtp_topology = L.mtp_topology;
+            s.license_checked = true;
+            for (const auto& kv : L.license) s.license.push_back(kv);
+            s.unresolved = L.unresolved;
+            s.tensors_mapped = (int)L.tensors.size();
+            s.tensors_unresolved = (int)L.unresolved.size();
+        }
         if (describe) {
             std::fputs(nemochonk::loader::to_json(s, file, L.metadata_only, L.names_map).c_str(), stdout);
         } else {
-            std::printf("%s: %d blocks (%d trunk%s), %ld params trunk / %ld routed, experts %s %ld B, layout %s\n",
+            std::printf("%s: %d blocks (%d trunk%s), %ld params trunk / %ld routed, experts %s %ld B, layout %s",
                         file.c_str(), s.blocks_total, s.trunk_blocks, s.mtp ? ", MTP" : "",
                         (long)s.params_trunk, (long)s.params_routed, s.expert_quant.c_str(), (long)s.expert_bytes,
                         s.layout.c_str());
+            if (s.expert_mixed)
+                std::printf(", experts mixed over %zu blocks", s.expert_block_infos.size());
+            if (!s.mtp_topology.empty())
+                std::printf(", mtp %s", s.mtp_topology.c_str());
+            if (s.tensors_unresolved)
+                std::printf(", %d unresolved tensors (warning)", s.tensors_unresolved);
+            std::printf("\n");
         }
         if (!build_ix.empty()) {
             const nemochonk::loader::ExpertIndex ix = nemochonk::loader::build_expert_index(L);

@@ -3,6 +3,10 @@
   "f32": 1e-05,
   "mx": 0.01
  },
+ "flash_sha256": {
+  "flash-mx.blk.gguf": "cebe67d5493a37a16199379f07e9cbeb4b914d01df52451395d911586bfdefed",
+  "flash-q2k.blk.gguf": "8b40ab94cfa372d89a93fa6126e7b0515283c4e452f671b286d72a9a5d880ed8"
+ },
  "gguf_sha256": {
   "tiny-f32.blk.gguf": "76d304fa4fef6fa83b20ccb5a6296c4d909cfce499eaa0447bfa7cedb882daf3",
   "tiny-mx.blk.gguf": "53ea9c8209d26fe1487c6fa015919bcc53f4aa570bbcde66b0c34a01ff39b1ce",

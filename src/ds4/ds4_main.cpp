@@ -31,6 +31,7 @@
 // `LP <id> <logprob> <id>:<logprob> ...` line after each T line: the token's log-probability and its row's k most likely
 // (ds4_logprobs.hpp; INFO logprobs=20 says the engine has them).
 #include "ds4_arch_defaults.hpp"
+#include "ds4_broker.hpp"   // (PLAN-p7-ds4-port-3: the Broker's driver - SAGUARO_DS4_BROKER, off by default)
 #include "ds4_evt.hpp"
 #include "ds4_logprobs.hpp"
 #include "ds4_marks.hpp"
@@ -2862,6 +2863,72 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             for (size_t i = (size_t) keep; i < order.size(); ++i) el_release(order[i]);
             m.el_give_back_surplus(true);
         };
+        // PLAN-p7-ds4-port-3 step 2: the Broker's driver on this scheduling thread, behind
+        // SAGUARO_DS4_BROKER, OFF by default - today's ds4_elastic path (el_room / el_idle_victim /
+        // el_release / el_give_back_surplus / el_idle_trim) stays the default; with the switch on the
+        // governance path (claims + the Broker's table walk + the settle give-back) runs at the seats
+        // below.  One thread calls the driver - this one (broker.hpp:13-14's contract); a reader's
+        // growth asks ride the Broker's queue (post from any thread, answered here at the quiet
+        // points).  The driver governs, the pool backs: every figure comes through the hooks below
+        // from the pool's own books (Model::el_* - the pool's figures, read or wrapped, no new device
+        // call) and the serve loop's state.
+        const bool broker_on = [] {
+            const char* v = std::getenv("SAGUARO_DS4_BROKER");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        std::unique_ptr<maya::ds4::BrokerDriver> drv;
+        if (broker_on && m.elastic()) {
+            maya::ds4::GovHooks h;
+            h.pool_free = [&](int di) { return m.el_idle_bytes(di); };
+            h.conv = [&](int conv) {
+                maya::ds4::ConvView v;
+                v.idle = seq_rid[(size_t) conv] < 0;
+                v.idle_ms = seq_rid[(size_t) conv] < 0 ? now_ms() - seq_idle_t[(size_t) conv] : 0.0;
+                v.used = seq_used[(size_t) conv];
+                return v;
+            };
+            h.conv_held = [&](int conv, int di) { return m.el_conv_held(conv, di); };
+            h.release_conv = [&](int conv) {
+                // (the engine's el_release shape: set aside, the slot note, seq_release - the
+                //  conversation's whole backing back to the pool; the bytes given are its held bytes)
+                size_t got = 0;
+                for (int di = 0; di < (int) m.el_n_devs(); ++di) got += m.el_conv_held(conv, di);
+                el_release(conv);
+                return got;
+            };
+            h.expert_releasable = [&](int di) { return m.el_take_releasable(di); };
+            h.take_experts = [&](int di, size_t want) { return m.el_take_n(di, want, "the Broker's table walk"); };
+            h.pool_surplus = [&](int di, size_t band) { return m.el_surplus(di, band); };
+            h.give_back_tail = [&](int di, size_t bytes) {
+                return m.el_give_back_n(di, bytes, "the settle's give-back");
+            };
+            int64_t pool_cells = 0, bytes_per_cell = 0;
+            m.el_claim_geometry(pool_cells, bytes_per_cell);
+            if (pool_cells <= 0 || bytes_per_cell <= 0) {
+                std::fprintf(stderr, "saguaro ds4 serve: SAGUARO_DS4_BROKER: the pool's claim geometry is not set "
+                                     "(%lld cells, %lld bytes a position) - the governance path stays off\n",
+                             (long long) pool_cells, (long long) bytes_per_cell);
+            } else {
+                try {
+                    drv = std::make_unique<maya::ds4::BrokerDriver>(std::move(h), (int) m.el_n_devs(), nseq,
+                                                                    pool_cells, bytes_per_cell);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "saguaro ds4 serve: SAGUARO_DS4_BROKER: the driver refused to seat (%s) - "
+                                         "the governance path stays off\n", e.what());
+                }
+            }
+            if (drv != nullptr) {
+                const int keep_drv = [] {
+                    const char* v = std::getenv("SAGUARO_DS4_ELASTIC_KEEP");
+                    return v != nullptr ? std::max(0, std::atoi(v)) : 2;
+                }();
+                drv->set_keep_recent(keep_drv);   // (the engine's own ELASTIC_KEEP figure: the settle's keep set)
+                std::fprintf(stderr, "saguaro ds4 serve: SAGUARO_DS4_BROKER: the governance path is on - claims at "
+                                     "admission, the Broker's table walk (MEM-7) for growth, the settle give-back at "
+                                     "quiet points (%d conversations, %zu cards, the pool's %lld cells)\n",
+                             nseq, m.el_n_devs(), (long long) pool_cells);
+            }
+        }
         const auto penalties = [&](const Req& r) {   // (and its logit_bias: the request's picks, set before each)
             m.set_penalties(r.pen_n < 0 ? INT_MAX : r.pen_n,
                             std::isfinite(r.pen_repeat) && r.pen_repeat > 0.0f ? r.pen_repeat : 1.0f,
@@ -3055,11 +3122,36 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             // DS4_ELASTIC_CONV: its prompt backed before it is read; one the pool cannot hold (idle conversations
             // given back first) waits for a running request to end.  With none running the read goes ahead: every
             // other conversation gave its memory back, and a prompt the whole pool cannot hold fails in its read
-            if (m.elastic() && !el_room(best, (int64_t) r.ids.size() + 64) && !acts.empty()) {
-                std::fprintf(stderr, "saguaro ds4 serve: request %lld (%zu tokens) waits: the elastic pool holds too "
-                                     "little until a running request ends\n", r.rid, r.ids.size());
-                waiting.push_front(ln);
-                return false;
+            // PLAN-p7-ds4-port-3 step 3 (SAGUARO_DS4_BROKER): the claim is booked at admission (MEM-6:
+            // min(max_context, prompt + min(max_new, answer_reserve), the compiled ds4 reserve) and the Broker
+            // grows the prompt's immediate backing through the table (MEM-7's victim order).  The claim never
+            // refuses (D-001/CTX-1) - a wait is a wait, today's wait shape stands.  (The engine's
+            // context_too_long check - CTX-2's only refusal - runs before admission, so kAtMaxContext cannot
+            // arise here; a kAtMaxContext answer would be the defensive kWait below.)
+            if (m.elastic()) {
+                bool room;
+                std::string e;
+                if (drv != nullptr) {
+                    const int64_t need = (int64_t) r.ids.size() + 64;
+                    std::vector<maya::ds4::GovTarget> targets;
+                    for (int di = 0; di < (int) m.el_n_devs(); ++di) {
+                        const size_t lack = m.el_grow_lack(best, di, need);
+                        if (lack > 0) targets.push_back({di, lack});
+                    }
+                    const int64_t max_new = r.max_new > 0 ? r.max_new : m.max_context() - (int64_t) r.ids.size();
+                    const maya::ds4::GovDecision d =
+                        drv->admit(best, (int64_t) r.ids.size(), max_new, m.max_context(), targets);
+                    room = d == maya::ds4::GovDecision::kBacked &&
+                           (m.seq_reserve(best, need + 8192, e) || m.seq_reserve(best, need, e));
+                } else {
+                    room = el_room(best, (int64_t) r.ids.size() + 64);
+                }
+                if (!room && !acts.empty()) {
+                    std::fprintf(stderr, "saguaro ds4 serve: request %lld (%zu tokens) waits: the elastic pool holds too "
+                                         "little until a running request ends\n", r.rid, r.ids.size());
+                    waiting.push_front(ln);
+                    return false;
+                }
             }
             bind(best);
             if (bg != nullptr)   // (DS4_CHECK_READER: a conversation taken at a piece boundary is no longer an idle one)
@@ -3287,6 +3379,51 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                      return !x->reading && !x->done;
                                  }) >= 2;
                     const auto room = [&]() -> bool {
+                        // PLAN-p7-ds4-port-3 step 3 (SAGUARO_DS4_BROKER): the claim's growth check at the
+                        // step boundary (piece 3, ARCH 5.4) - inside the claim, growth always succeeds
+                        // (MEM-6); at the claim's edge the Broker's table walk gives way (MEM-7's victim
+                        // order); at max_context the answer ends `length` (CTX-2's only end).  A wait
+                        // (kWait/kWaitVision) falls to the interim's end-newest shape below: DESIGN piece 4 -
+                        // the wait becomes a counted heartbeat (SCHED-11) and the end-an-answer give-way a
+                        // pause via the park path (LIFE-8; SCHED-9); until then the 1.3.10 item E interim
+                        // holds.  (DS4_DBG_GIVEWAY_AT's forcing applies to the default path.)
+                        if (drv != nullptr) {
+                            const int64_t pos = m.seq_pos(a.seq);
+                            const int64_t need = pos + 128;
+                            std::vector<maya::ds4::GovTarget> targets;
+                            for (int di = 0; di < (int) m.el_n_devs(); ++di) {
+                                const size_t lack = m.el_grow_lack(a.seq, di, need);
+                                if (lack > 0) targets.push_back({di, lack});
+                            }
+                            const maya::ds4::GovDecision d = drv->grow(a.seq, pos + 1, targets);
+                            if (d == maya::ds4::GovDecision::kAtMaxContext) {
+                                a.done = true;   // (finish "length" - the claim reached max_context)
+                                std::fprintf(stderr, "saguaro ds4 serve: request %lld ends at %lld positions: its "
+                                                     "claim reached max_context (CTX-2's only end)\n",
+                                             a.r.rid, (long long) pos);
+                                return false;
+                            }
+                            if (d != maya::ds4::GovDecision::kBacked) return false;   // (a wait: the interim below)
+                            std::string e;
+                            if (m.seq_reserve(a.seq, need + 8192, e) || m.seq_reserve(a.seq, need, e)) return true;
+                            // (F-B: the claim's pool check is a prediction - the Broker is the authority on the
+                            //  bytes (claims.hpp's book_grant note) and nothing ties charged_cells to the pool's
+                            //  free list.  When the reserve still fails inside the claim, give way the way the
+                            //  default path's el_room does: free the shortfall through the table (MEM-7's ranks;
+                            //  the running conversation is never its own victim - MEM-5's idle gate) and retry
+                            //  once; only when the table cannot cover it does the answer fall to the
+                            //  end-newest shape below.)
+                            bool gave = false;
+                            for (int di = 0; di < (int) m.el_n_devs(); ++di) {
+                                const size_t lack = m.el_grow_lack(a.seq, di, need + 8192);
+                                if (lack == 0) continue;
+                                const saguaro::mem::GrowResult g =
+                                    drv->broker().grow((saguaro::mem::ConvId) a.seq + 1,
+                                                       saguaro::mem::Where::device, di, lack);
+                                if (g.outcome == saguaro::mem::GrowOutcome::granted) gave = true;
+                            }
+                            return gave && (m.seq_reserve(a.seq, need + 8192, e) || m.seq_reserve(a.seq, need, e));
+                        }
                         const bool ok = el_room(a.seq, m.seq_pos(a.seq) + 128);
                         const bool fire = ok && armed && m.seq_backed(a.seq) > dbg_gw;
                         armed = false;
@@ -3900,6 +4037,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // after every event: a STOP of a prompt waiting for its turn (ended now, the conversation before it kept), the
         // requests ended (their conversations to the requests waiting), then the next turn - or, none running, idle
         settle = [&] {
+            // (PLAN-p7-ds4-port-3 step 2: the quiet point - the Broker's growth queue answered here,
+            //  the reader's thread having posted; ARCH 2.3's flag check: an idle boundary costs one
+            //  flag check, the pump runs only when an ask stands)
+            if (drv != nullptr && drv->broker().growth_queued()) drv->quiet_point();
             for (auto& ap : acts)   // (a background read's STOP is its run's cancel)
                 if (ap->reading && !ap->done && !ap->bg && in.stopped(ap->r.rid)) read_turn(*ap, 0, false);
             bool freed = false;
@@ -3917,14 +4058,27 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             if (freed) end_if_broken();   // (the other conversations' state is the same GPUs': lost with it)
             if (freed) admit_waiting();
-            if (freed && !acts.empty() &&   // (DS4_ELASTIC_TAKE: past the hysteresis; not while a prompt holds its room)
-                std::none_of(acts.begin(), acts.end(), [](const std::unique_ptr<Act>& x) { return x->reading; }))
+            // PLAN-p7-ds4-port-3 step 3 (SAGUARO_DS4_BROKER): the give-back at the quiet point (piece
+            // 5) - the driver's settle: the idle conversations' surplus past keep_recent through
+            // Broker::settle (the table's one mechanism, MEM-7), the pool's tail surplus with the
+            // compiled band (kSettleHysteresisBytes; 0 when idle), regrow after (D-008).  The default
+            // path keeps today's shape (el_give_back_surplus / el_idle_trim).
+            if (drv != nullptr) {
+                if (freed && acts.empty()) {
+                    drv->settle(/*idle*/ true);
+                } else if (freed && !acts.empty() &&   // (not while a prompt holds its room)
+                           std::none_of(acts.begin(), acts.end(), [](const std::unique_ptr<Act>& x) { return x->reading; })) {
+                    drv->settle(/*idle*/ false);
+                }
+            } else if (freed && !acts.empty() &&   // (DS4_ELASTIC_TAKE: past the hysteresis; not while a prompt holds its room)
+                       std::none_of(acts.begin(), acts.end(), [](const std::unique_ptr<Act>& x) { return x->reading; })) {
                 m.el_give_back_surplus(false);
+            }
             if (!acts.empty()) {
                 queue_turn();
                 return;
             }
-            if (freed) el_idle_trim();
+            if (freed && drv == nullptr) el_idle_trim();   // (the driver's settle(true) above ran the idle give-back)
             if (quit) {
                 eng.stop();
                 return;

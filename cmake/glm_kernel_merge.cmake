@@ -3,8 +3,10 @@
 # already carries every op they duplicate (the qwen4exp-era per-model copies: DESIGN-p7-glm-kernels
 # §3.4's dead closure, re-verified caller-by-caller on this tree).  GLM points at the shared kernels
 # by these files leaving the build; nothing in the live tree calls them (header-include + function-name
-# greps across src/ tests/ tools/ serve/, the survivors being their own parity harnesses and the four
-# inert --native-* CLI flags in src/program/generate.cpp, parsed and never consumed).
+# greps across src/ tests/ tools/ serve/, re-run on int-14s for the merge's part 2: the survivors are
+# their own parity harnesses and the six inert --native-* CLI flags in src/program/generate.cpp -
+# --native-bf16, --native-bf16-extra, --native-moe-combine, --native-flash-attn-short, --native-rope,
+# --native-router - parsed at :6039-6049 and never consumed; the deletion pass removes all six).
 #
 # This is the one place the G3 flips: a file whose removal regresses a measured G3 arm past the bar
 # (R5: "a slower file stays in models/glm") comes back by deleting its entry here - no env knob, no

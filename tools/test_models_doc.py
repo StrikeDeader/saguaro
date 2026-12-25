@@ -79,7 +79,9 @@ DOC_NAMES = {
 
 # the setup's questions, per family: the (family, key) pairs it offers on a PC that can run everything
 OFFERED = {
-    "glm": [("glm", k) for k in maya.MODELS if k not in maya.MODELS_BY_HAND],
+    # (the unlisted UD quants - unsloth's ladder, PLAN-glm-unsloth-prep - are catalogue entries the setup's screen
+    #  does not offer until part B passes, so the page is not asked for them yet)
+    "glm": [("glm", k) for k in maya.MODELS if k not in maya.MODELS_BY_HAND and k not in maya.UNLISTED],
     "deepseek": [("deepseek", k) for k in ds4_keys()],
     "minimax": [("minimax", k) for k in ("exl3", "gguf-xs", "gguf-s")
                 if k == "exl3" or maya.mm3_gguf_published(k)],

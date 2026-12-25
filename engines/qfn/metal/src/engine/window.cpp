@@ -15,6 +15,7 @@
 // block's projections run on the GPU; its norms, gate and conv (10240 values) on the CPU between two command buffers
 // (layer 0 | layers 1..47 + head).
 #include "model_file.hpp"
+#include "chain_load.hpp"   // the loading rules shared with the timing tools (PLAN-mac-chain-tools); prompt_chain.inc's pc_unit_of moved there as chain_dq_unit
 #include "mtl_rt.h"
 #include "resource_path.h"
 #include "ref_quant.h"

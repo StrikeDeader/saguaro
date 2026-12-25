@@ -12,13 +12,15 @@
 //       share, the prompt chunk/pipe, the adaptive tier's timing and the batch slots to their repeatable values.
 //       PLAN-solo-loop-removal step 3: the batch slots pin to 1 - the one slot every request answers on, the same
 //       path the installs run, with the window shapes fixed (the auto knobs below pinned off, the drafts exact).
-//   repeatable() / set_repeatable(bool) - the mode's flag.  generate.cpp's apply_repeatable(Options&) sets it from the
+//   repeatable() / set_repeatable(bool) - the mode's flag.  The engine's apply_repeatable(Options&) (saguaro_qfn/config/
+//       since the map's M1) sets it from the
 //       parsed options; the engine's env-switch lambdas (elastic give/idle, adapt overlap/lag, route priors, the
 //       batch-reads-beside-slots path) read it and force themselves off, because those switches are read through
 //       `static const` lambdas the mode cannot reach from Options alone.
 //
-// RepeatableView mirrors the Options fields apply() reads and writes (generate.cpp's Options is the engine's, with the
-// CUDA-dependent members this header must not pull in); apply_repeatable(Options&) maps one to the other.  The CI unit
+// RepeatableView mirrors the Options fields apply() reads and writes (the engine's Options - saguaro_qfn/config/'s since
+// the map's M1 - is the engine's, with the CUDA-dependent members this header must not pull in);
+// apply_repeatable(Options&) maps one to the other.  The CI unit
 // test (src/program/repeatable_test.cpp) drives apply() directly - no GPU, no engine.
 #pragma once
 

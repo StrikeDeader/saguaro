@@ -278,6 +278,14 @@ public:
     enum class TurnWait { none, over, gave_up };   // nothing to wait for / look in the folder again / fetch landed_only
     TurnWait wait_turn_save(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec,
                             int64_t beat, std::chrono::milliseconds limit, const std::function<bool()>& step);
+    // save-race-followups (a): wait_turn_save's look WITHOUT the waiting: how far a turn save on its
+    // way to its file (running, or queued and due) continues `ids`, when that is deeper than `beat`
+    // and than anything the folder holds; 0: nothing to wait for.  A request's wait for its save is
+    // its own state, checked once per loop turn through this (the serve loop goes on admitting,
+    // decoding and stopping for everyone else meanwhile); wait_turn_save is the same look plus the
+    // waiting, for a caller with no loop to check back (the main context's GEN path).
+    int64_t turn_save_ahead(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs,
+                            bool cvec, int64_t beat) const;
     // F10: queue the file a request's prompt continues for the reader pool (the stdin reader calls this when a
     // text GEN/BGEN line arrives, so several returning conversations' files read together while the serve loop is
     // still on another request).  nullptr when the folder has no reader pool (fetch_threads 0) or the ids are
@@ -419,6 +427,10 @@ private:
     uint64_t cap_bytes_ = 0;
     bool cap_said_ = false;
     bool turn_busy_ = false;
+    // save-race-followups (b): a turn save waiting for a pre-read of its file to finish (turn_write's
+    // wait): the job is out of turn_jobs_ and turn_busy_ is not set yet, so the drains (flush,
+    // flush_until) count it here
+    bool turn_waiting_ = false;
     std::shared_ptr<const SessionLogTurn> turn_writing_;   // the running turn save's capture (pending_bytes, wait_turn_save)
     uint64_t rate_bytes_ = 0;                   // write_rate: bytes written and seconds spent by this run's writes
     double rate_s_ = 0.0;

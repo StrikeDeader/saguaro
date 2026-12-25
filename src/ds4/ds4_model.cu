@@ -11,6 +11,8 @@
 //   h = post * moe + comb^T h;  pre = f_pre
 // and after the last layer logits = head(rmsnorm(sum_s pre[s] h[s])).
 #include "ds4_model.hpp"
+#include "ds4_mem_route.hpp"   // (PLAN-p7-ds4-port-1 unit 1: the engine's allocations through the Ledger - MEM-1)
+#include "saguaro/mem/load_overheads.hpp"   // (fix pass 3, the review's item 8: the named overheads at load - MEM-3)
 #include "ds4_borrow.hpp"
 #include "ds4_elastic_group.hpp"
 #include "ds4_ep.hpp"
@@ -1226,6 +1228,33 @@ struct WinPlan {
 // (DS4_READER) the conversation a background prompt read's device run writes, on its threads; -1 everywhere else
 static thread_local int g_rd_seq = -1;
 
+// The engine's real device-query backend (fix pass 3, the review's items 5 + 8): make_cuda_backend() - the
+// designated takeover QFN's route names for the rejecting observer (engines/qfn/include/saguaro_qfn/core/mem_route.hpp:
+// the P2 placeholder, "make_cuda_backend() is the designated takeover").  The route's Ledger keeps its rejecting
+// observer_backend() - the engine makes the raw calls itself (MEM-1, observe-only, unit 1's wiring) - and this
+// backend serves the engine's own components that need a real device query: the elastic pool's VMM family
+// (MANAGER RULING 12-21 Q3) and the load-time overhead meter's mem_get_info (MEM-3).  It never allocates for the
+// engine.  Leaked, never destroyed: the pool's and the meter's windows can outlive their callers' scope (the
+// route's ledger() note, same reason).
+saguaro::mem::Backend& mem_real_backend() {
+    static saguaro::mem::Backend* b = saguaro::mem::make_cuda_backend();
+    return *b;
+}
+
+// The load-time overhead meter (fix pass 3, the review's item 8; MEM-3, D-007): the named load steps'
+// free-memory deltas into the Ledger under their names (OverheadKind: driver_context, blas_ws, graph_pool,
+// comm, vision_tower, drafter).  Over the route's Ledger - note_overhead is pure recording, it touches no
+// backend (ledger.hpp) - and the real backend above for the mem_get_info reads; the Ledger's rejecting
+// observer is never consulted.  The engine seats begin/end around the load steps this engine has; the two
+// kinds it has no step for are not seated (graph_pool: this engine's graphs are runtime captures, SAGUARO_
+// DS4_GRAPHS, never a load-time pool; drafter: the DSpark blocks' bytes ride the experts' placement and the
+// layer blobs' load, no step of their own) - a kind with no window records nothing, as the meter states.
+// Leaked, never destroyed: a window can outlive its scope (the same note as mem_real_backend).
+saguaro::mem::OverheadMeter& mem_overheads() {
+    static saguaro::mem::OverheadMeter m(mem_route::ledger(), mem_real_backend());
+    return m;
+}
+
 }  // namespace
 
 // ------------------------------------------------------------------ the model
@@ -1571,8 +1600,18 @@ struct Model::Impl {
             if (d.tail != nullptr && d.shadow == nullptr)
                 th.emplace_back([this, &d] {
                     cudaSetDevice(d.id);
-                    if ((d.shadow = (uint8_t*) ns_alloc(d.tail_bytes, ns_node(d), false)) != nullptr) return;   // (DS4_NUMA_STAGE)
-                    if (cudaHostAlloc((void**) &d.shadow, d.tail_bytes, cudaHostAllocPortable) != cudaSuccess) {
+                    if ((d.shadow = (uint8_t*) ns_alloc(d.tail_bytes, ns_node(d), false)) != nullptr) {
+                        // (the Ledger's record - the review's NIT-1: ns_alloc records nothing itself, its
+                        // central callers hmap/halloc record after it; this direct caller records here, the
+                        // same shape as halloc - the rounded pages ns_alloc mapped, on the device's node.
+                        // The shadow is never freed: it lives for the run, recorded and kept.)
+                        const int node = ns_node(d);
+                        mem_route::track_alloc(d.shadow, mem_route::Where::host_pinned, mem_route::kNoDevice,
+                                               node >= 0 ? node : mem_route::kNoNode,
+                                               (d.tail_bytes + 4095) & ~(size_t) 4095, mem_route::ambient_tag());
+                        return;
+                    }
+                    if (mem_route::routed_cudaHostAlloc((void**) &d.shadow, d.tail_bytes, cudaHostAllocPortable) != cudaSuccess) {
                         cudaGetLastError();
                         d.shadow = nullptr;
                     }
@@ -1657,7 +1696,7 @@ struct Model::Impl {
     void read_help_release() {
         for (auto& h : read_help_hold) {
             cudaSetDevice(h.first);
-            cudaFree(h.second);
+            mem_route::routed_cudaFree(h.second);   // (the placeholder is a routed_cudaMalloc pointer - un-record before the raw free, F2)
         }
         read_help_hold.clear();
     }
@@ -2074,7 +2113,10 @@ struct Model::Impl {
         std::vector<int> ids;
         for (const Dev& d : devs) ids.push_back(d.id);
         el = std::make_unique<elastic::Pool>();
-        if (!el->init(ids, o.seqs)) {
+        // (fix pass 3, item 9: the conversations' K/V is charged to the Ledger under each conversation's kv
+        // tag - conversation-owned K/V, DESIGN piece 2.  The route's Ledger, observe-only: the pool makes the
+        // VMM calls through the backend and records them here, nothing is admitted on the Ledger)
+        if (!el->init(ids, o.seqs, &mem_real_backend(), &mem_route::ledger())) {
             el.reset();
             std::fprintf(stderr, "saguaro ds4: elastic KV: no virtual memory on these GPUs - every conversation's KV "
                                  "allocated whole, as without it%s\n", asked > 0 ? " (DS4_ELASTIC_CONV=1)" : "");
@@ -3200,7 +3242,11 @@ struct Model::Impl {
         if (rc_th.joinable()) rc_th.join();
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
-            for (void* p : d.allocs) cudaFree(p);
+            // (the Ledger's un-record before the raw free - the route's F2 shape; untracked pointers pass through)
+            for (void* p : d.allocs) {
+                mem_route::untrack(p);
+                cudaFree(p);
+            }
             if (d.st) cudaStreamDestroy(d.st);
             if (d.ev) cudaEventDestroy(d.ev);
         }
@@ -3259,6 +3305,9 @@ struct Model::Impl {
             }
         }
         d.allocs.push_back(v);
+        // (the Ledger's record: the device bytes under the ambient owner scope - unit 1's route, MEM-1.
+        // The raw call above stays: the direct-site routing is units 2-3's, the allowlist entry names it.)
+        mem_route::track_alloc(v, mem_route::Where::device, d.id, mem_route::kNoNode, b, mem_route::ambient_tag());
         if (acct) *acct += b;
         else d.scratch += b;
         p = (T*) v;
@@ -3365,6 +3414,9 @@ struct Model::Impl {
 #endif
     }
     void hfree(void* p) {
+        // (the Ledger's un-record before the raw free - the route's F2 shape; a pointer the route never
+        // saw, a direct host allocation the direct-site routing (units 2-3) has not covered yet, passes through)
+        mem_route::untrack(p);
         size_t b = 0;
         {
             std::lock_guard<std::mutex> lk(ns_mu);
@@ -3381,12 +3433,22 @@ struct Model::Impl {
     // host-mapped memory (the same address on the host and every device), zeroed
     template <class T>
     bool hmap(T*& p, size_t n, std::string& err, int node = -1) {
-        void* v = ns_alloc(n * sizeof(T) + 64, node, true);
-        if (v == nullptr && cudaHostAlloc(&v, n * sizeof(T) + 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
-            err = "host-mapped memory (" + std::to_string((n * sizeof(T)) >> 20) + " MiB)";
-            return false;
+        const size_t b = n * sizeof(T) + 64;
+        void* v = ns_alloc(b, node, true);
+        size_t bytes = b;
+        if (v == nullptr) {
+            if (cudaHostAlloc(&v, b, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                err = "host-mapped memory (" + std::to_string((n * sizeof(T)) >> 20) + " MiB)";
+                return false;
+            }
+        } else {
+            bytes = (b + 4095) & ~(size_t) 4095;   // (ns_alloc's pages are rounded; the record carries what was mapped)
         }
-        std::memset(v, 0, n * sizeof(T) + 64);
+        std::memset(v, 0, b);
+        // (the Ledger's record: the host-mapped bytes on their NUMA node under the ambient owner scope -
+        // unit 1's route, MEM-1; hfree un-records before its raw free)
+        mem_route::track_alloc(v, mem_route::Where::host_pinned, mem_route::kNoDevice,
+                               node >= 0 ? node : mem_route::kNoNode, bytes, mem_route::ambient_tag());
         host_allocs.push_back(v);
         p = (T*) v;
         return true;
@@ -3528,9 +3590,9 @@ struct Model::Impl {
                     if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) ok = false;
                 }
                 cudaSetDevice(b.home);
-                if (ok && (cudaMalloc(&v, b.bytes) != cudaSuccess || cudaMemset(v, 0, b.bytes) != cudaSuccess)) {
+                if (ok && (mem_route::routed_cudaMalloc(&v, b.bytes) != cudaSuccess || cudaMemset(v, 0, b.bytes) != cudaSuccess)) {
                     (void) cudaGetLastError();
-                    if (v != nullptr) cudaFree(v);
+                    if (v != nullptr) mem_route::routed_cudaFree(v);   // (the failure path: routed_cudaMalloc tracks only on success, so an untracked v passes through; a memset-failed v is un-recorded here - F2)
                     v = nullptr;
                 }
             }
@@ -3550,6 +3612,7 @@ struct Model::Impl {
                         if (*f == old) *f = v;
             auto it = std::find(host_allocs.begin(), host_allocs.end(), old);
             if (it != host_allocs.end()) host_allocs.erase(it);
+            mem_route::untrack(old);   // (the moved AR row is a tracked hmap pointer - un-record before the raw free, F2)
             cudaFreeHost(old);
             moved += b.bytes;
         }
@@ -3567,11 +3630,21 @@ struct Model::Impl {
     template <class T>
     bool halloc(T*& p, size_t n, std::string& err, int node = -1) {
         rd_sync_note("a pinned allocation");
-        void* v = ns_alloc(n * sizeof(T) + 64, node, false);
-        if (v == nullptr && cudaHostAlloc(&v, n * sizeof(T) + 64, cudaHostAllocPortable) != cudaSuccess) {
-            err = "cudaHostAlloc " + std::to_string((n * sizeof(T)) >> 20) + " MiB failed";
-            return false;
+        const size_t b = n * sizeof(T) + 64;
+        void* v = ns_alloc(b, node, false);
+        size_t bytes = b;
+        if (v == nullptr) {
+            if (cudaHostAlloc(&v, b, cudaHostAllocPortable) != cudaSuccess) {
+                err = "cudaHostAlloc " + std::to_string((n * sizeof(T)) >> 20) + " MiB failed";
+                return false;
+            }
+        } else {
+            bytes = (b + 4095) & ~(size_t) 4095;   // (ns_alloc's pages are rounded; the record carries what was mapped)
         }
+        // (the Ledger's record: the pinned bytes on their NUMA node under the ambient owner scope - unit 1's
+        // route, MEM-1; hfree un-records before its raw free)
+        mem_route::track_alloc(v, mem_route::Where::host_pinned, mem_route::kNoDevice,
+                               node >= 0 ? node : mem_route::kNoNode, bytes, mem_route::ambient_tag());
         host_allocs.push_back(v);
         p = (T*) v;
         return true;
@@ -4527,6 +4600,11 @@ struct Model::Impl {
         for (size_t i = 0; i < ids.size(); ++i) {
             Dev& d = devs[i];
             d.id = ids[i];
+            // (fix pass 3, the review's item 8; MEM-3: the driver context's delta - the device's whole setup step,
+            // the context creation included on a lazy-init driver, the streams' and the exl3 scratch's beside it.
+            // Whatever the window's own first query creates stands in the baseline: the figure is the step's delta,
+            // MEM-3's approximate source, clamped at zero and labelled in the Ledger's overhead rows)
+            mem_overheads().begin(d.id);
             CK(cudaSetDevice(d.id));
             // the layers' streams at the device's greatest priority: the expert cache's and the prompt path's other
             // streams (the least, the default) never hold a multiprocessor a layer's kernel could take.
@@ -4571,6 +4649,7 @@ struct Model::Impl {
                              d.id, n, bad, now_ms() - t0, ((double) f0 - (double) f1) / 1048576.0);
             }
             CK(mem_info(&d.free0, &d.total));
+            mem_overheads().end(d.id, saguaro::mem::OverheadKind::driver_context);   // (item 8: the step's delta lands under its name)
         }
         late_read();   // (#1026: what this PC's start and requests took after the plan before - kept free beside it)
         // abliteration: the direction read once, a copy on every device (projected out at each hc_post: ablate())
@@ -4784,7 +4863,7 @@ struct Model::Impl {
                     if (held) continue;
                     void* ptr = nullptr;
                     CK(cudaSetDevice(d.id));
-                    if (cudaMalloc(&ptr, w.second) == cudaSuccess) {
+                    if (mem_route::routed_cudaMalloc(&ptr, w.second) == cudaSuccess) {
                         read_help_hold.push_back({w.first, ptr});
                         CK(mem_info(&d.free0, &d.total));
                     } else
@@ -4944,6 +5023,10 @@ struct Model::Impl {
                          o.prefill_chunk == 0 ? "leave --prefill-chunk out for chunks"
                                               : "leave --tp 1 out, or pass --threads on, for chunks");
         // the vision tower on the first GPU, before the split: the layers get what it leaves
+        // (fix pass 3, the review's item 8; MEM-3: the tower's runtime delta on the first GPU - the window
+        //  opens only when the tower is asked for and closes after it whether it loaded or not: a tower
+        //  that failed and released leaves the window at ~0, a measured zero)
+        if (o.vision) mem_overheads().begin(devs[0].id);
         if (o.vision && !load_vision(err)) {   // (a tower that cannot load leaves the model reading text: said loudly,
             if (o.vision_only) return false;   // and the server is told pictures are off - info_lines)
             std::fprintf(stderr, "saguaro ds4: WARNING: the vision tower did not load (%s): pictures are OFF, the model reads "
@@ -4953,7 +5036,11 @@ struct Model::Impl {
             vt.release();
             img_tok = -1;
         }
-        if (o.vision_only) return true;
+        if (o.vision) mem_overheads().end(devs[0].id, saguaro::mem::OverheadKind::vision_tower);
+        if (o.vision_only) {   // (the tower-only load: print what it measured - driver_context + vision_tower)
+            if (!mem_overheads().samples().empty()) std::fputs(mem_overheads().load_table().c_str(), stderr);
+            return true;
+        }
 
         // layers: roles and the sources they read
         if (!o.dspark) g.n_mtp = 0;
@@ -6062,13 +6149,15 @@ struct Model::Impl {
         }
         {
             void* m = nullptr;
-            if (cudaHostAlloc(&m, sizeof(Req) * kRing, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+            if (mem_route::routed_cudaHostAlloc(&m, sizeof(Req) * kRing, cudaHostAllocMapped | cudaHostAllocPortable) !=
+                cudaSuccess) {
                 err = "host-mapped memory for the decode path's requests";
                 return false;
             }
             host_allocs.push_back(m);
             reqs = (Req*) m;
-            if (cudaHostAlloc(&m, sizeof(Resp) * kRing, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+            if (mem_route::routed_cudaHostAlloc(&m, sizeof(Resp) * kRing, cudaHostAllocMapped | cudaHostAllocPortable) !=
+                cudaSuccess) {
                 err = "host-mapped memory for the decode path's answers";
                 return false;
             }
@@ -6162,7 +6251,15 @@ struct Model::Impl {
         if (cp_pin_last()) cp_pin();   // (#589: after every pinned buffer above, before the paths are timed)
         if (!read_help_setup(err)) return false;   // (DS4_READ_HELP: needs the copies' pins)
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
+        // (fix pass 3, the review's item 8; MEM-3: the comm step's delta - the peer-AR transport's buffers, one
+        // sample per device (the step is a single call across the pairs; each device's window closes after it, so
+        // each sample is that device's share).  Opt-in: unset DS4_HIP_PEER_AR returns before any allocation and
+        // the windows close at zero - a measured zero, the step seated either way.  A failing step leaves the
+        // windows open: nothing is recorded, and the next load's begin() replaces them)
+        for (size_t di = 0; di < devs.size(); ++di) mem_overheads().begin(devs[di].id);
         if (!init_peer_ar(err)) return false; // after expert placement: optional scratch does not shrink the expert cache
+        for (size_t di = 0; di < devs.size(); ++di)
+            mem_overheads().end(devs[di].id, saguaro::mem::OverheadKind::comm);
 #endif
         // Opt-in startup work only: a calibration of one representative layer does not prepare every
         // CPU format, nor both one-token and multi-token backends. Never defer their parity checks to a
@@ -6202,6 +6299,9 @@ struct Model::Impl {
         blas_warm_start();
         p2p_place();
         late_check(true);   // (#1026: what the start took after the experts' plan, against the reserve)
+        // (fix pass 3, the review's item 8; MEM-3: the named overheads this load measured - the figures D-007
+        //  subtracts.  Printed only when a window closed: a load that measured nothing prints nothing)
+        if (!mem_overheads().samples().empty()) std::fputs(mem_overheads().load_table().c_str(), stderr);
         return true;
     }
 
@@ -6484,6 +6584,7 @@ struct Model::Impl {
                         if (e != nullptr) cudaEventDestroy(e);
                 }
                 while (d.allocs.size() > m0[di].allocs) {
+                    mem_route::untrack(d.allocs.back());   // (the Ledger's un-record before the raw free)
                     cudaFree(d.allocs.back());
                     d.allocs.pop_back();
                 }
@@ -6526,7 +6627,7 @@ struct Model::Impl {
         cudaEvent_t e0 = nullptr, e1 = nullptr;
         double best = 0;
         cudaSetDevice(d.id);
-        if (cudaHostAlloc(&h, nb, cudaHostAllocPortable) == cudaSuccess && cudaMalloc(&v, nb) == cudaSuccess &&
+        if (mem_route::routed_cudaHostAlloc(&h, nb, cudaHostAllocPortable) == cudaSuccess && mem_route::routed_cudaMalloc(&v, nb) == cudaSuccess &&
             cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
             std::memset(h, 0, nb);
             for (int rep = 0; rep < 4; ++rep) {
@@ -6540,8 +6641,8 @@ struct Model::Impl {
         }
         if (e0) cudaEventDestroy(e0);
         if (e1) cudaEventDestroy(e1);
-        if (v) cudaFree(v);
-        if (h) cudaFreeHost(h);
+        if (v) mem_route::routed_cudaFree(v);   // (the probe's scratch: routed allocs, un-recorded before the raw free - F2)
+        if (h) mem_route::routed_cudaFreeHost(h);
         cudaGetLastError();
         link_bw[d.id] = best;
         return best;
@@ -6664,11 +6765,15 @@ struct Model::Impl {
                 CK(cudaEventCreateWithFlags(&c.filled[i], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&c.freed[i], cudaEventDisableTiming));
             }
+            // (fix pass 3, the review's item 8; MEM-3: the cuBLAS handle's delta - the handle + the workspace it
+            // lazily takes on the first gemm.  The window's own first query stands in the baseline, as above)
+            mem_overheads().begin(d.id);
             if (cublasCreate(&c.blas) != CUBLAS_STATUS_SUCCESS) c.blas = nullptr;   // (alloc_chunks_fit destroys a made one)
             if (c.blas == nullptr || cublasSetStream(c.blas, d.st) != CUBLAS_STATUS_SUCCESS) {
                 err = "cuBLAS on CUDA" + std::to_string(d.id);
                 return false;
             }
+            mem_overheads().end(d.id, saguaro::mem::OverheadKind::blas_ws);   // (item 8: the step's delta lands under its name)
             // (the hand-offs between groups: none where one group holds every layer - a chunk's h alone is 80 KB a row)
             const bool hands = d.mi == 0 && groups.size() > 1;
             for (int sl = 0; sl < 2; ++sl) {
@@ -6952,9 +7057,9 @@ struct Model::Impl {
             for (int m = 0; m < l0.nm; ++m)
                 if (member(l0, m).dev == di) FF = std::max(FF, member(l0, m).ffn);
         static const int R = std::getenv("SAGUARO_DS4_FAT_PIECE") ? std::max(64, std::atoi(std::getenv("SAGUARO_DS4_FAT_PIECE"))) : 1024;
-        if (cudaSetDevice(d.id) != cudaSuccess || cudaMalloc(&c.fat_w, (size_t) 2 * FF * D * 2) != cudaSuccess ||
-            cudaMalloc(&c.fat_x, (size_t) R * D * 2) != cudaSuccess ||
-            cudaMalloc(&c.fat_gu, (size_t) R * 2 * FF * 4) != cudaSuccess) {
+        if (cudaSetDevice(d.id) != cudaSuccess || mem_route::routed_cudaMalloc(&c.fat_w, (size_t) 2 * FF * D * 2) != cudaSuccess ||
+            mem_route::routed_cudaMalloc(&c.fat_x, (size_t) R * D * 2) != cudaSuccess ||
+            mem_route::routed_cudaMalloc(&c.fat_gu, (size_t) R * 2 * FF * 4) != cudaSuccess) {
             cudaGetLastError();
             std::fprintf(stderr, "saguaro ds4: CUDA%d: no VRAM for the busy experts' path (%.0f MB): the tiles take them\n", d.id,
                          ((double) 2 * FF * D * 2 + (double) R * D * 2 + (double) R * 2 * FF * 4) / 1e6);
@@ -8849,6 +8954,8 @@ struct Model::Impl {
     }
 
     bool place_experts(std::string& err) {
+        // (the Ledger's owner scope: every allocation this phase makes is the experts' - unit 1's route, MEM-1)
+        const mem_route::Scope owner_scope(saguaro::mem::Owner::experts);
         // a mixed-precision quant (layers with experts in several layouts): every expert of those layers
         // in VRAM, in its class's arena - one GPU, no lending of the experts' room (the prompt path keeps its own)
         bool mixed = false;
@@ -9393,7 +9500,7 @@ struct Model::Impl {
                     for (uint8_t x : l.cls) n += x == c;
                     const size_t step = align256(l.cblob[c]);
                     void* v = nullptr;
-                    if (cudaMalloc(&v, (size_t) n * step) != cudaSuccess) {
+                    if (mem_route::routed_cudaMalloc(&v, (size_t) n * step) != cudaSuccess) {
                         err = "cudaMalloc of layer " + std::to_string(l.il) + "'s class " + std::to_string(c) + " (" +
                               std::to_string(n) + " experts) failed";
                         return false;
@@ -9465,7 +9572,7 @@ struct Model::Impl {
                 Dev& d = devs[(size_t) x.dev];
                 cudaSetDevice(d.id);
                 void* v = nullptr;
-                if (cudaMalloc(&v, (size_t) l.n_main * unit(x)) != cudaSuccess) {
+                if (mem_route::routed_cudaMalloc(&v, (size_t) l.n_main * unit(x)) != cudaSuccess) {
                     err = "cudaMalloc of layer " + std::to_string(l.il) + "'s " + std::to_string(l.n_main) +
                           " experts on CUDA" + std::to_string(d.id) + " failed";
                     return false;
@@ -9627,8 +9734,8 @@ struct Model::Impl {
         for (int t = 0; t < 12; ++t)
             th.emplace_back([&] {
                 uint8_t *stage = nullptr, *stage2 = nullptr;
-                cudaHostAlloc((void**) &stage, maxb, cudaHostAllocPortable);
-                cudaHostAlloc((void**) &stage2, maxb, cudaHostAllocPortable);
+                mem_route::routed_cudaHostAlloc((void**) &stage, maxb, cudaHostAllocPortable);
+                mem_route::routed_cudaHostAlloc((void**) &stage2, maxb, cudaHostAllocPortable);
                 for (;;) {
                     const size_t i = next.fetch_add(1);
                     if (i >= jobs.size() || failed.load()) break;
@@ -9659,8 +9766,8 @@ struct Model::Impl {
                         std::fprintf(stderr, "saguaro ds4: experts %zu / %zu (%.1f GB, %.2f GB/s)\n", i, jobs.size(), db / 1e9,
                                      db / 1e6 / std::max(1.0, now_ms() - t0));
                 }
-                if (stage) cudaFreeHost(stage);
-                if (stage2) cudaFreeHost(stage2);
+                if (stage) mem_route::routed_cudaFreeHost(stage);
+                if (stage2) mem_route::routed_cudaFreeHost(stage2);
             });
         for (auto& t : th) t.join();
         if (failed.load()) {
@@ -10680,11 +10787,11 @@ struct Model::Impl {
         const size_t b = (size_t) (pin_room_gb() * 1073741824.0);
         if (b == 0) return true;
         void* p = nullptr;
-        if (cudaHostAlloc(&p, b, cudaHostAllocPortable) != cudaSuccess || p == nullptr) {
+        if (mem_route::routed_cudaHostAlloc(&p, b, cudaHostAllocPortable) != cudaSuccess || p == nullptr) {
             cudaGetLastError();
             return false;
         }
-        cudaFreeHost(p);
+        mem_route::routed_cudaFreeHost(p);
         return true;
     }
     bool zc_ok(const Layer& l, int e) const {   // expert e pulled in place: it has a pinned copy
@@ -10791,8 +10898,8 @@ struct Model::Impl {
             th.emplace_back([&] {
                 std::vector<uint8_t> region(maxr);
                 uint8_t *stage = nullptr, *stage2 = nullptr;
-                cudaHostAlloc((void**) &stage, maxb, cudaHostAllocPortable);
-                cudaHostAlloc((void**) &stage2, maxb, cudaHostAllocPortable);
+                mem_route::routed_cudaHostAlloc((void**) &stage, maxb, cudaHostAllocPortable);
+                mem_route::routed_cudaHostAlloc((void**) &stage2, maxb, cudaHostAllocPortable);
                 int cur_dev = -1;
                 for (;;) {
                     const size_t i = next.fetch_add(1);
@@ -10862,8 +10969,8 @@ struct Model::Impl {
                         std::fprintf(stderr, "saguaro ds4: experts %zu / %zu (%.1f GB, %.2f GB/s)\n", i, jobs.size(),
                                      db / 1e9, db / 1e6 / std::max(1.0, now_ms() - t0));
                 }
-                if (stage) cudaFreeHost(stage);
-                if (stage2) cudaFreeHost(stage2);
+                if (stage) mem_route::routed_cudaFreeHost(stage);
+                if (stage2) mem_route::routed_cudaFreeHost(stage2);
             });
         for (auto& t : th) t.join();
         if (failed.load()) {
@@ -12093,11 +12200,90 @@ struct Model::Impl {
                              devs[di].id, (double) (el->held_dev((int) di) * el->gran) / 1e6,
                              (double) (el->made[di] * el->gran) / 1e6, (double) (el->taken_in[di] * el->gran) / 1e6);
     }
+    // PLAN-p7-ds4-port-3 (the Broker driver's thin reads/writes over the pool's books - src/ds4/ds4_broker.hpp):
+    // every figure below is the pool's own book, read or wrapped here; none adds a device call the legacy path
+    // does not make (the driver governs, the pool backs).
+    size_t el_n_devs() const { return el == nullptr ? 0 : el->ids.size(); }
+    // the pool's free granule bytes on card di - the Broker's free-bytes source (the bytes that back a
+    // growth without a give-way, ARCH 5.3's "free bytes first")
+    size_t el_idle_bytes(int di) const {
+        if (el == nullptr || di < 0 || (size_t) di >= el->idle.size()) return 0;
+        return el->idle[(size_t) di].size() * el->gran;
+    }
+    // the bytes conversation s holds on card di (a victim's releasable; MEM-5: only an idle one is a victim)
+    size_t el_conv_held(int s, int di) const {
+        if (el == nullptr || s < 0 || s >= (int) el->seqs.size()) return 0;
+        size_t n = 0;
+        for (const auto& b : el->seqs[(size_t) s].b)
+            if (b.di == di) n += b.h.size() * el->gran;
+        return n;
+    }
+    // the bytes the pool lacks on card di, past its free list, to back s to `tokens` (0: not short there)
+    size_t el_grow_lack(int s, int di, int64_t tokens) const {
+        if (el == nullptr || s < 0 || s >= (int) el->seqs.size() || di < 0 || (size_t) di >= el->idle.size()) return 0;
+        const size_t lack = el->lack(s, di, tokens), have = el->idle[(size_t) di].size();
+        return lack > have ? (lack - have) * el->gran : 0;
+    }
+    // the pool's surplus bytes on card di above max(budget, backed + band) - the tail give-back's figure
+    // (el_give_back_surplus's arithmetic, the band named by the caller: kSettleHysteresisBytes, or 0 when idle)
+    size_t el_surplus(int di, size_t band_bytes) const {
+        if (el == nullptr || di < 0 || (size_t) di >= devs.size()) return 0;
+        const size_t hold = (size_t) di < el_hold_g.size() ? el_hold_g[di] : 0;   // (DS4_DBG_TAKE_HOLD: kept)
+        const size_t taken = el->taken_in[di] > hold ? el->taken_in[di] - hold : 0;
+        if (taken == 0) return 0;
+        const size_t total = el->made[di] + el->taken_in[di], free = el->idle[di].size();
+        const size_t backed = el->held_dev(di);
+        if (free + backed != total) return 0;   // (the pool's books wrong: nothing given back - its own check)
+        const size_t H = band_bytes / el->gran;
+        const size_t keep = std::max(el->made[di], backed + H);
+        return total > keep ? std::min(taken, total - keep) * el->gran : 0;
+    }
+    // give `bytes` of the pool's granules on card di back to the expert tail; returns the bytes given
+    size_t el_give_back_n(int di, size_t bytes, const char* why) {
+        if (el == nullptr || bytes == 0) return 0;
+        const size_t got = el_give_back((size_t) di, bytes / el->gran, why);
+        return got * el->gran;
+    }
+    // take `bytes` of the expert tail on card di into the pool; returns the bytes taken
+    size_t el_take_n(int di, size_t bytes, const char* why) {
+        if (el == nullptr || bytes == 0) return 0;
+        const size_t got = el_take((size_t) di, bytes / el->gran, why);
+        return got * el->gran;
+    }
+    // the expert tail's takeable bytes on card di (above its floor - el_take's reach; [lo, top) is given)
+    size_t el_take_releasable(int di) const {
+        if (el == nullptr || di < 0 || (size_t) di >= elt.size() || !elt[(size_t) di].on) return 0;
+        const ElTake& t = elt[(size_t) di];
+        return t.lo > t.floor ? t.lo - t.floor : 0;
+    }
+    // the ClaimBook's sizing: the pool's capacity in positions and a position's bytes (the claim's
+    // prediction's units - the Broker is the authority on bytes, claims.hpp's book_grant note)
+    void el_claim_geometry(int64_t& pool_cells, int64_t& bytes_per_cell) const {
+        pool_cells = 0;
+        bytes_per_cell = 0;
+        if (el == nullptr || el->seqs.empty()) return;
+        double bpc = 0;
+        for (const auto& b : el->seqs[0].b) bpc += (double) b.rb / (double) std::max<int64_t>(1, b.ratio);
+        // (NIT-2: no buffer geometry - or under a byte a position - is "geometry not set": both stay 0
+        //  and the seat's guard keeps governance off.  A 1-byte fallback would seat a degenerate
+        //  geometry (pool_cells = total / 1, astronomically large): the claim's pool check would never
+        //  bind, grow would always answer kInside and the table walk for claim growth never fire - a
+        //  silent degradation to no-governance.  It would also truncate to 0 below a byte, dividing by
+        //  zero in pool_cells below.)
+        if (bpc < 1.0) return;
+        bytes_per_cell = (int64_t) bpc;
+        size_t total = 0;
+        for (size_t di = 0; di < el->made.size(); ++di) total += (el->made[di] + el->taken_in[di]) * el->gran;
+        pool_cells = (int64_t) (total / (size_t) bytes_per_cell);
+    }
     static int64_t el_budget_tokens() {
         const char* v = saguaro_env("DS4_ELASTIC_CONV_TOKENS");
         return v != nullptr && std::atoll(v) > 0 ? std::atoll(v) : 1048576;
     }
     bool el_fill(int n, std::string& err) {
+        // (the Ledger's owner scope: the elastic pool's granules are the conversations' K/V - unit 1's
+        // route, MEM-1; the claim-spanning growth is unit 2's)
+        const mem_route::Scope owner_scope(saguaro::mem::Owner::kv);
         const int64_t T = std::min<int64_t>(el_budget_tokens(), (int64_t) n * o.max_context);
         el_whole_dev.assign(devs.size(), 0.0);
         el_pool_dev.assign(devs.size(), 0.0);
@@ -12525,16 +12711,16 @@ struct Model::Impl {
         if (rw_scr.empty() || rw_rows < x_cap()) {
             for (size_t di = 0; di < rw_scr.size(); ++di) {
                 cudaSetDevice(devs[di].id);
-                cudaFree(rw_scr[di]);
+                mem_route::routed_cudaFree(rw_scr[di]);
             }
             rw_scr.assign(devs.size(), nullptr);
             rw_rows = x_cap();   // (a chunk's new source rows at most)
             for (size_t di = 0; di < devs.size(); ++di) {
                 cudaSetDevice(devs[di].id);
-                if (cudaMalloc((void**) &rw_scr[di], rw_rows * (ckv_rb() + ik_rb())) != cudaSuccess) {
+                if (mem_route::routed_cudaMalloc((void**) &rw_scr[di], rw_rows * (ckv_rb() + ik_rb())) != cudaSuccess) {
                     cudaGetLastError();
                     for (uint8_t*& b : rw_scr) {
-                        if (b) cudaFree(b);
+                        if (b) mem_route::routed_cudaFree(b);
                         b = nullptr;
                     }
                     rw_scr.clear();
@@ -13236,7 +13422,7 @@ struct Model::Impl {
             return p;
         }
         void* v = nullptr;
-        if (cudaMalloc(&v, need) == cudaSuccess) {
+        if (mem_route::routed_cudaMalloc(&v, need) == cudaSuccess) {
             src = kVisFree;
             return (uint8_t*) v;
         }
@@ -13256,7 +13442,7 @@ struct Model::Impl {
         } else if (src == kVisTail) {
             return borrow_end();   // (the experts under it read back into their slots)
         } else if (src == kVisFree) {
-            cudaFree(p);
+            mem_route::routed_cudaFree(p);
         }
         return true;
     }
@@ -15939,7 +16125,7 @@ struct Model::Impl {
         std::vector<void*> bufs;
         auto take = [&](auto*& p, size_t n) {
             void* v = nullptr;
-            const bool ok = cudaMalloc(&v, n) == cudaSuccess;
+            const bool ok = mem_route::routed_cudaMalloc(&v, n) == cudaSuccess;
             if (ok) bufs.push_back(v);
             p = (std::remove_reference_t<decltype(p)>) v;
             return ok;
@@ -15950,7 +16136,7 @@ struct Model::Impl {
                   take(dout, (size_t) D * 4) && take(dsg, (size_t) FF * 4) && take(dsu, (size_t) FF * 4) &&
                   take(dsh, (size_t) FF * 4) && take(dsho, (size_t) D * 4) && take(dw, (size_t) kPicks * 4) &&
                   take(dp, (size_t) kPicks * 8);
-        if (ok && cudaMallocHost((void**) &back, (size_t) 2 * D * 4) != cudaSuccess) {
+        if (ok && mem_route::routed_cudaMallocHost((void**) &back, (size_t) 2 * D * 4) != cudaSuccess) {
             back = nullptr;
             ok = false;
         }
@@ -15995,8 +16181,8 @@ struct Model::Impl {
             shared.assign(back + D, back + 2 * D);
         } else
             (void) cudaGetLastError();
-        for (void* v : bufs) cudaFree(v);
-        if (back != nullptr) cudaFreeHost(back);
+        for (void* v : bufs) mem_route::routed_cudaFree(v);   // (the take lambda's routed buffers - un-record before the raw free, F2)
+        if (back != nullptr) mem_route::routed_cudaFreeHost(back);
         if (ev != nullptr) cudaEventDestroy(ev);
         delete in;
         if (!ok && err.empty())
@@ -16035,9 +16221,9 @@ struct Model::Impl {
         cudaEvent_t ev = nullptr;
         if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) ev = nullptr;
         bool ok = ev != nullptr;
-        if (ok && cudaMallocHost((void**) &stage, part_b + blob) != cudaSuccess) stage = nullptr, ok = false;
-        if (ok && cudaMallocHost((void**) &back, dev_bytes) != cudaSuccess) back = nullptr, ok = false;
-        if (ok && cudaMalloc((void**) &dv, dev_bytes + down_b) != cudaSuccess) dv = nullptr, ok = false;
+        if (ok && mem_route::routed_cudaMallocHost((void**) &stage, part_b + blob) != cudaSuccess) stage = nullptr, ok = false;
+        if (ok && mem_route::routed_cudaMallocHost((void**) &back, dev_bytes) != cudaSuccess) back = nullptr, ok = false;
+        if (ok && mem_route::routed_cudaMalloc((void**) &dv, dev_bytes + down_b) != cudaSuccess) dv = nullptr, ok = false;
         const uint8_t *ps[3] = {}, *ws[3] = {};
         if (ok) {
             size_t o = 0;
@@ -16084,9 +16270,9 @@ struct Model::Impl {
                              (back[2 * u + 3 * kGuard + i] != 0xA5);
         } else
             (void) cudaGetLastError();
-        if (dv != nullptr) cudaFree(dv);
-        if (back != nullptr) cudaFreeHost(back);
-        if (stage != nullptr) cudaFreeHost(stage);
+        if (dv != nullptr) mem_route::routed_cudaFree(dv);
+        if (back != nullptr) mem_route::routed_cudaFreeHost(back);
+        if (stage != nullptr) mem_route::routed_cudaFreeHost(stage);
         if (ev != nullptr) cudaEventDestroy(ev);
         if (!ok) return fail("a CUDA error");
         std::string fmt;
@@ -16129,9 +16315,9 @@ struct Model::Impl {
         cudaEvent_t ev = nullptr;
         if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) ev = nullptr;
         bool ok = ev != nullptr;
-        if (ok && cudaMallocHost((void**) &stage, l.blob) != cudaSuccess) stage = nullptr, ok = false;
-        if (ok && cudaMallocHost((void**) &back, dev_bytes) != cudaSuccess) back = nullptr, ok = false;
-        if (ok && cudaMalloc((void**) &dv, dev_bytes) != cudaSuccess) dv = nullptr, ok = false;
+        if (ok && mem_route::routed_cudaMallocHost((void**) &stage, l.blob) != cudaSuccess) stage = nullptr, ok = false;
+        if (ok && mem_route::routed_cudaMallocHost((void**) &back, dev_bytes) != cudaSuccess) back = nullptr, ok = false;
+        if (ok && mem_route::routed_cudaMalloc((void**) &dv, dev_bytes) != cudaSuccess) dv = nullptr, ok = false;
         const bool read = ok && stage_streamed(l, m, e, stage);
         bool submitted = false;   // (anything on the stream: its end waited for before any free)
         std::string cerr;
@@ -16164,9 +16350,9 @@ struct Model::Impl {
             for (size_t i = 0; i < kGuard; ++i) bad_guard += (back[i] != 0xA5) + (back[kGuard + u + i] != 0xA5);
         } else
             (void) cudaGetLastError();
-        if (dv != nullptr) cudaFree(dv);
-        if (back != nullptr) cudaFreeHost(back);
-        if (stage != nullptr) cudaFreeHost(stage);
+        if (dv != nullptr) mem_route::routed_cudaFree(dv);
+        if (back != nullptr) mem_route::routed_cudaFreeHost(back);
+        if (stage != nullptr) mem_route::routed_cudaFreeHost(stage);
         if (ev != nullptr) cudaEventDestroy(ev);
         if (!read && ok) return fail("not staged");
         if (!ok) return fail(cerr.empty() ? "a CUDA error" : cerr);
@@ -16251,13 +16437,13 @@ struct Model::Impl {
             float* in = nullptr;
             uint8_t *out = nullptr, *back = nullptr;
             unsigned* cnt = nullptr;
-            if (cudaMalloc((void**) &in, n_in * 4) != cudaSuccess || cudaMalloc((void**) &out, 2 * set_bytes) != cudaSuccess ||
-                cudaMalloc((void**) &cnt, (size_t) T * 4) != cudaSuccess ||
-                cudaMallocHost((void**) &back, 2 * set_bytes) != cudaSuccess) {
+            if (mem_route::routed_cudaMalloc((void**) &in, n_in * 4) != cudaSuccess || mem_route::routed_cudaMalloc((void**) &out, 2 * set_bytes) != cudaSuccess ||
+                mem_route::routed_cudaMalloc((void**) &cnt, (size_t) T * 4) != cudaSuccess ||
+                mem_route::routed_cudaMallocHost((void**) &back, 2 * set_bytes) != cudaSuccess) {
                 (void) cudaGetLastError();
-                if (in != nullptr) cudaFree(in);
-                if (out != nullptr) cudaFree(out);
-                if (cnt != nullptr) cudaFree(cnt);
+                if (in != nullptr) mem_route::routed_cudaFree(in);
+                if (out != nullptr) mem_route::routed_cudaFree(out);
+                if (cnt != nullptr) mem_route::routed_cudaFree(cnt);
                 return fail_at("its buffers");
             }
             std::vector<float> hin(n_in);
@@ -16332,10 +16518,10 @@ struct Model::Impl {
                               std::to_string(at) + ")";
                     }
                 }
-            cudaFree(in);
-            cudaFree(out);
-            cudaFree(cnt);
-            cudaFreeHost(back);
+            mem_route::routed_cudaFree(in);
+            mem_route::routed_cudaFree(out);
+            mem_route::routed_cudaFree(cnt);
+            mem_route::routed_cudaFreeHost(back);
             if (!bad.empty()) return fail_at(bad);
             std::fprintf(stderr, "saguaro ds4: CUDA%d HC msn check%s: %d runs (layers %d %d; attention and FFN; random / edges / "
                                  "large): the mixes, pre, post, comb, the pre copy, x%s the two launches' bit for bit "
@@ -16399,14 +16585,14 @@ struct Model::Impl {
             float* in = nullptr;
             uint8_t *out = nullptr, *back = nullptr;
             cudaEvent_t ev = nullptr;
-            if (cudaMalloc((void**) &in, n_in * 4) != cudaSuccess ||
-                cudaMalloc((void**) &out, 2 * set_bytes) != cudaSuccess ||
-                cudaMallocHost((void**) &back, 2 * set_bytes) != cudaSuccess ||
+            if (mem_route::routed_cudaMalloc((void**) &in, n_in * 4) != cudaSuccess ||
+                mem_route::routed_cudaMalloc((void**) &out, 2 * set_bytes) != cudaSuccess ||
+                mem_route::routed_cudaMallocHost((void**) &back, 2 * set_bytes) != cudaSuccess ||
                 cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
                 (void) cudaGetLastError();
-                if (in != nullptr) cudaFree(in);
-                if (out != nullptr) cudaFree(out);
-                if (back != nullptr) cudaFreeHost(back);
+                if (in != nullptr) mem_route::routed_cudaFree(in);
+                if (out != nullptr) mem_route::routed_cudaFree(out);
+                if (back != nullptr) mem_route::routed_cudaFreeHost(back);
                 if (ev != nullptr) cudaEventDestroy(ev);
                 return fail_at("its buffers");
             }
@@ -16558,9 +16744,9 @@ struct Model::Impl {
                         for (size_t o = at[kRegions - 1] + rb[kRegions - 1]; o < set_bytes && bad.empty(); ++o)
                             if (A[o] != 0xA5) bad = where("the last guard", o);
                     }
-            cudaFree(in);   // (every run ended cleanly)
-            cudaFree(out);
-            cudaFreeHost(back);
+            mem_route::routed_cudaFree(in);   // (every run ended cleanly)
+            mem_route::routed_cudaFree(out);
+            mem_route::routed_cudaFreeHost(back);
             cudaEventDestroy(ev);
             if (!bad.empty()) return fail_at(bad);
             std::string kinds;
@@ -16602,14 +16788,14 @@ struct Model::Impl {
         float* in = nullptr;
         uint8_t *out = nullptr, *back = nullptr;
         cudaEvent_t ev = nullptr;
-        if (cudaMalloc((void**) &in, std::max<size_t>(1, hin.size()) * 4) != cudaSuccess ||
-            cudaMalloc((void**) &out, 2 * set_bytes) != cudaSuccess ||
-            cudaMallocHost((void**) &back, 2 * set_bytes) != cudaSuccess ||
+        if (mem_route::routed_cudaMalloc((void**) &in, std::max<size_t>(1, hin.size()) * 4) != cudaSuccess ||
+            mem_route::routed_cudaMalloc((void**) &out, 2 * set_bytes) != cudaSuccess ||
+            mem_route::routed_cudaMallocHost((void**) &back, 2 * set_bytes) != cudaSuccess ||
             cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
             (void) cudaGetLastError();
-            if (in != nullptr) cudaFree(in);
-            if (out != nullptr) cudaFree(out);
-            if (back != nullptr) cudaFreeHost(back);
+            if (in != nullptr) mem_route::routed_cudaFree(in);
+            if (out != nullptr) mem_route::routed_cudaFree(out);
+            if (back != nullptr) mem_route::routed_cudaFreeHost(back);
             if (ev != nullptr) cudaEventDestroy(ev);
             why = what + ": its buffers";
             return false;
@@ -16643,9 +16829,9 @@ struct Model::Impl {
             for (size_t o = prev; o < set_bytes && why.empty(); ++o)
                 if (A[o] != 0xA5) why = what + ": the last guard byte " + std::to_string(o);
         }
-        cudaFree(in);   // (the run ended cleanly)
-        cudaFree(out);
-        cudaFreeHost(back);
+        mem_route::routed_cudaFree(in);   // (the run ended cleanly)
+        mem_route::routed_cudaFree(out);
+        mem_route::routed_cudaFreeHost(back);
         cudaEventDestroy(ev);
         return recorded && why.empty();
     }
@@ -16835,10 +17021,10 @@ struct Model::Impl {
                 for (float& v : hin) v = rnd();
                 float *src = nullptr, *dst = nullptr, *back = nullptr;
                 cudaEvent_t ea = nullptr, eb = nullptr;
-                bool ok = cudaSetDevice(a.id) == cudaSuccess && cudaMalloc((void**) &src, r0 + r1) == cudaSuccess &&
+                bool ok = cudaSetDevice(a.id) == cudaSuccess && mem_route::routed_cudaMalloc((void**) &src, r0 + r1) == cudaSuccess &&
                           cudaEventCreateWithFlags(&ea, cudaEventDisableTiming) == cudaSuccess &&
-                          cudaSetDevice(b.id) == cudaSuccess && cudaMalloc((void**) &dst, r0 + r1) == cudaSuccess &&
-                          cudaMallocHost((void**) &back, r0 + r1) == cudaSuccess &&
+                          cudaSetDevice(b.id) == cudaSuccess && mem_route::routed_cudaMalloc((void**) &dst, r0 + r1) == cudaSuccess &&
+                          mem_route::routed_cudaMallocHost((void**) &back, r0 + r1) == cudaSuccess &&
                           cudaEventCreateWithFlags(&eb, cudaEventDisableTiming) == cudaSuccess;
                 const unsigned sq = ++d_xseq;
                 bool recorded = false;
@@ -16884,11 +17070,11 @@ struct Model::Impl {
                 } else if (std::memcmp(back, hin.data(), r0 + r1) != 0)
                     why = "the rows differ";
                 cudaSetDevice(a.id);
-                if (src != nullptr) cudaFree(src);
+                if (src != nullptr) mem_route::routed_cudaFree(src);
                 if (ea != nullptr) cudaEventDestroy(ea);
                 cudaSetDevice(b.id);
-                if (dst != nullptr) cudaFree(dst);
-                if (back != nullptr) cudaFreeHost(back);
+                if (dst != nullptr) mem_route::routed_cudaFree(dst);
+                if (back != nullptr) mem_route::routed_cudaFreeHost(back);
                 if (eb != nullptr) cudaEventDestroy(eb);
                 if (!why.empty()) {
                     err = "DS4_DECODE_TRIM check: the drafter's hand-off CUDA" + std::to_string(a.id) + " -> CUDA" +
@@ -16958,11 +17144,12 @@ struct Model::Impl {
                 for (size_t i = 0; i < nw; ++i) fw[i] = bf16_to_f32(hw[i]);
                 for (auto& v : hx) v = rnd();
                 float *dw = nullptr, *dx = nullptr, *dy = nullptr;
-                if (cudaMalloc((void**) &dw, nw * 4) != cudaSuccess || cudaMalloc((void**) &dx, hx.size() * 4) != cudaSuccess ||
-                    cudaMalloc((void**) &dy, 2 * y16.size() * 4) != cudaSuccess) {
+                if (mem_route::routed_cudaMalloc((void**) &dw, nw * 4) != cudaSuccess ||
+                    mem_route::routed_cudaMalloc((void**) &dx, hx.size() * 4) != cudaSuccess ||
+                    mem_route::routed_cudaMalloc((void**) &dy, 2 * y16.size() * 4) != cudaSuccess) {
                     (void) cudaGetLastError();
-                    if (dw) cudaFree(dw);
-                    if (dx) cudaFree(dx);
+                    if (dw) mem_route::routed_cudaFree(dw);
+                    if (dx) mem_route::routed_cudaFree(dx);
                     return fail_at("its buffers");
                 }
                 CK(cudaMemcpy(dw, fw.data(), nw * 4, cudaMemcpyHostToDevice));
@@ -17028,9 +17215,9 @@ struct Model::Impl {
                                     why = "the pair kernel (" + std::to_string(T) + " rows) against the single one";
                                 }
                     }
-                cudaFree(dw);
-                cudaFree(dx);
-                cudaFree(dy);
+                mem_route::routed_cudaFree(dw);
+                mem_route::routed_cudaFree(dx);
+                mem_route::routed_cudaFree(dy);
                 if (!ok) return fail_at(why);
                 prev = &l;
                 ++layers;
@@ -17095,14 +17282,14 @@ struct Model::Impl {
             float* in = nullptr;
             uint8_t *out = nullptr, *back = nullptr;
             cudaEvent_t ev = nullptr;
-            if (cudaMalloc((void**) &in, n_in * 4) != cudaSuccess ||
-                cudaMalloc((void**) &out, 2 * set_bytes) != cudaSuccess ||
-                cudaMallocHost((void**) &back, 2 * set_bytes) != cudaSuccess ||
+            if (mem_route::routed_cudaMalloc((void**) &in, n_in * 4) != cudaSuccess ||
+                mem_route::routed_cudaMalloc((void**) &out, 2 * set_bytes) != cudaSuccess ||
+                mem_route::routed_cudaMallocHost((void**) &back, 2 * set_bytes) != cudaSuccess ||
                 cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
                 (void) cudaGetLastError();
-                if (in != nullptr) cudaFree(in);
-                if (out != nullptr) cudaFree(out);
-                if (back != nullptr) cudaFreeHost(back);
+                if (in != nullptr) mem_route::routed_cudaFree(in);
+                if (out != nullptr) mem_route::routed_cudaFree(out);
+                if (back != nullptr) mem_route::routed_cudaFreeHost(back);
                 if (ev != nullptr) cudaEventDestroy(ev);
                 return fail_at("its buffers");
             }
@@ -17290,9 +17477,9 @@ struct Model::Impl {
                     },
                     c.logits == 0 ? (size_t) n : 1024, c.logits == 0 ? (size_t) an : 1024, l.k_exp);
             }
-            cudaFree(in);   // (every run ended cleanly)
-            cudaFree(out);
-            cudaFreeHost(back);
+            mem_route::routed_cudaFree(in);   // (every run ended cleanly)
+            mem_route::routed_cudaFree(out);
+            mem_route::routed_cudaFreeHost(back);
             cudaEventDestroy(ev);
             if (!bad.empty()) return fail_at(bad);
             std::string ids;
@@ -17601,7 +17788,7 @@ struct Model::Impl {
              (pk.gguf ? gg::prepare(helper_st) : x3::prepare(helper_st));
         auto dev = [&](size_t b) -> void* {
             void* p = nullptr;
-            if (!ok || cudaMalloc(&p, align256(b)) != cudaSuccess) {
+            if (!ok || mem_route::routed_cudaMalloc(&p, align256(b)) != cudaSuccess) {
                 ok = false;
                 return nullptr;
             }
@@ -17623,8 +17810,8 @@ struct Model::Impl {
         helper_n_groups = (int*) dev(4);
         void* m = nullptr;
         if (ok && !helper_fail("flags") &&
-            cudaHostAlloc(&m, 4096 + (size_t) kRing * kWin * D * 4, cudaHostAllocMapped | cudaHostAllocPortable) ==
-                cudaSuccess) {
+            mem_route::routed_cudaHostAlloc(&m, 4096 + (size_t) kRing * kWin * D * 4,
+                                            cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
             host_allocs.push_back(m);
             std::memset(m, 0, 4096);
             helper_flags = (unsigned*) m;
@@ -17645,7 +17832,8 @@ struct Model::Impl {
             // Allocate the full requested budget before layer/expert placement. Every later mem_info sees it,
             // including the drafter's independent pool; no optimistic free0 reservation can be counted twice.
             cudaSetDevice(helper_id);
-            const bool allocated = !helper_fail("pool") && cudaMalloc((void**) &helper_pool, helper_cap) == cudaSuccess;
+            const bool allocated =
+                !helper_fail("pool") && mem_route::routed_cudaMalloc((void**) &helper_pool, helper_cap) == cudaSuccess;
             cudaSetDevice(cur);
             if (!allocated) { err = "DS4_HELPER_SHARED: cannot reserve its requested expert pool"; return false; }
             helper_allocs.push_back(helper_pool);
@@ -17713,7 +17901,7 @@ struct Model::Impl {
         cudaGetDevice(&cur);
         bool ok = cudaSetDevice(helper_id) == cudaSuccess;
         if (ok && helper_used > 0 && helper_pool == nullptr) {   // shared pool was reserved before placement
-            ok = !helper_fail("pool") && cudaMalloc((void**) &helper_pool, helper_used) == cudaSuccess;
+            ok = !helper_fail("pool") && mem_route::routed_cudaMalloc((void**) &helper_pool, helper_used) == cudaSuccess;
             if (ok) helper_allocs.push_back(helper_pool);
         }
         if (ok && hr_bytes > 0) {   // (the recent slots: after the profile's, each layer's hr_want blobs in a row)
@@ -17742,14 +17930,14 @@ struct Model::Impl {
             std::vector<unsigned long long> t((size_t) l.n_exp, 0ull);
             for (int e = 0; e < l.n_exp; ++e) t[(size_t) e] = (unsigned long long) l.helper[(size_t) e];
             void* p = nullptr;
-            ok = cudaMalloc(&p, align256(t.size() * 8)) == cudaSuccess;
+            ok = mem_route::routed_cudaMalloc(&p, align256(t.size() * 8)) == cudaSuccess;
             if (!ok) break;
             helper_allocs.push_back(p);
             ok = cudaMemcpy(p, t.data(), t.size() * 8, cudaMemcpyHostToDevice) == cudaSuccess;
             l.helper_tab = (unsigned long long*) p;
             if (ok && l.hr_n > 0) {   // (its pinned mirror: the table the next 'tables' job copies, recent slots too)
                 void* m = nullptr;
-                ok = cudaHostAlloc(&m, t.size() * 8, cudaHostAllocPortable) == cudaSuccess;
+                ok = mem_route::routed_cudaHostAlloc(&m, t.size() * 8, cudaHostAllocPortable) == cudaSuccess;
                 if (!ok) break;
                 host_allocs.push_back(m);
                 std::memcpy(m, t.data(), t.size() * 8);
@@ -17851,7 +18039,7 @@ struct Model::Impl {
                   cudaStreamCreateWithFlags(&hr_st, cudaStreamNonBlocking) == cudaSuccess &&
                   cudaEventCreateWithFlags(&hr_fill_ev, cudaEventDisableTiming) == cudaSuccess &&
                   cudaEventCreateWithFlags(&hr_tab_ev, cudaEventDisableTiming) == cudaSuccess &&
-                  cudaHostAlloc(&m, maxb, cudaHostAllocPortable) == cudaSuccess;
+                  mem_route::routed_cudaHostAlloc(&m, maxb, cudaHostAllocPortable) == cudaSuccess;
         cudaSetDevice(cur);
         if (!ok) {
             err = "DS4_HELPER_RECENT: its stream, events or " + std::to_string(maxb >> 20) +
@@ -18449,7 +18637,7 @@ struct Model::Impl {
             return;
         }
         if (helper_keep) return;   // (kept already: a recent slot's fill still copying into it - DS4_HELPER_RECENT)
-        for (void* p : helper_allocs) cudaFree(p);
+        for (void* p : helper_allocs) mem_route::routed_cudaFree(p);   // (the helper's device memory: un-record before the raw free, F2)
         helper_allocs.clear();
         cudaStreamDestroy(helper_st);
         helper_st = nullptr;
@@ -19562,7 +19750,7 @@ struct Model::Impl {
             if (ln_force.empty() &&
                 pcie::baseline_lane_off(ln_force, pcie::cal_get(ln_file, lane_scope_key((int) di) + " | lane"))) continue;
             void* v = nullptr;
-            if (cudaMalloc(&v, (size_t) D.slots * stride) != cudaSuccess) {   // (none: this GPU's CPU lane alone)
+            if (mem_route::routed_cudaMalloc(&v, (size_t) D.slots * stride) != cudaSuccess) {   // (none: this GPU's CPU lane alone)
                 cudaGetLastError();
                 continue;
             }
@@ -19589,6 +19777,7 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         auto it = std::find(d.allocs.begin(), d.allocs.end(), (void*) D.vram);
         if (it != d.allocs.end()) d.allocs.erase(it);
+        mem_route::untrack(D.vram);   // (the CPU lane's VRAM is a routed_cudaMalloc pointer - un-record before the raw free, F2; the erase above keeps the central teardown loops from seeing it)
         cudaFree(D.vram);
         D.vram = nullptr;
     }
@@ -20438,6 +20627,7 @@ struct Model::Impl {
                             (void*) b.out}) {
                 auto it = std::find(d.allocs.begin(), d.allocs.end(), p);
                 if (it != d.allocs.end()) d.allocs.erase(it);
+                mem_route::untrack(p);   // (these are dalloc'd - recorded at dalloc's track_alloc - and the erase above keeps the central teardown loops from un-recording them; F2: un-record before the raw free)
                 cudaFree(p);
             }
             if (!C.cost.ok()) continue;
@@ -21641,11 +21831,11 @@ struct Model::Impl {
                         vmm::release(vflags[(size_t) m]);
 #endif
                     } else {
-                        if (a[m].recv) hipFree(a[m].recv);
-                        if (a[m].flags) hipFree(a[m].flags);
+                        if (a[m].recv) mem_route::routed_cudaFree(a[m].recv);
+                        if (a[m].flags) mem_route::routed_cudaFree(a[m].flags);
                     }
-                    if (a[m].error) hipFree(a[m].error);
-                    if (a[m].failure) hipFree(a[m].failure);
+                    if (a[m].error) mem_route::routed_cudaFree(a[m].error);
+                    if (a[m].failure) mem_route::routed_cudaFree(a[m].failure);
                     hipGetLastError();
                 }
             };
@@ -21702,14 +21892,17 @@ struct Model::Impl {
                     cudaSetDevice(d.id);
 #endif
                 } else {
-                    ok = hipExtMallocWithFlags((void**) &a[m].recv, 2 * a[m].stride * sizeof(float),
-                                               hipDeviceMallocUncached) == hipSuccess &&
-                         hipExtMallocWithFlags((void**) &a[m].flags,
-                                               2 * kPeerArBlocks * kPeerArFlagStride * sizeof(unsigned),
-                                               hipDeviceMallocUncached) == hipSuccess;
+                    // (the uncached / fine-grained shapes route too - the review's remainder: the raw call
+                    // stays, the record rides mem_route::route_record_device, the free is routed_cudaFree)
+                    const size_t recv_b = 2 * a[m].stride * sizeof(float);
+                    const size_t flags_b = 2 * kPeerArBlocks * kPeerArFlagStride * sizeof(unsigned);
+                    ok = hipExtMallocWithFlags((void**) &a[m].recv, recv_b, hipDeviceMallocUncached) == hipSuccess;
+                    if (ok) mem_route::route_record_device(a[m].recv, recv_b);
+                    ok = ok && hipExtMallocWithFlags((void**) &a[m].flags, flags_b, hipDeviceMallocUncached) == hipSuccess;
+                    if (ok) mem_route::route_record_device(a[m].flags, flags_b);
                 }
-                ok = ok && hipMalloc((void**) &a[m].error, sizeof(unsigned)) == hipSuccess &&
-                     hipMalloc((void**) &a[m].failure, sizeof(PeerArFailure)) == hipSuccess;
+                ok = ok && mem_route::routed_cudaMalloc(&a[m].error, sizeof(unsigned)) == hipSuccess &&
+                     mem_route::routed_cudaMalloc(&a[m].failure, sizeof(PeerArFailure)) == hipSuccess;
                 if (ok) ok = hipMemset(a[m].flags, 0, 2 * kPeerArBlocks * kPeerArFlagStride * sizeof(unsigned)) == hipSuccess &&
                              hipMemset(a[m].error, 0, sizeof(unsigned)) == hipSuccess &&
                              hipMemset(a[m].failure, 0, sizeof(PeerArFailure)) == hipSuccess &&
@@ -21731,7 +21924,8 @@ struct Model::Impl {
                 // Respect an explicit AR2 setting, including 0. Unset: compare its exact-F32 mode too.
                 if (saguaro_env("DS4_AR2") == nullptr) {
                     const size_t bytes = size_t(ar2_group.nm) * ar2_group.slots * kAr2Blocks * 16 * sizeof(unsigned);
-                    if (hipHostMalloc((void**) &progress, bytes, hipHostMallocMapped | hipHostMallocPortable) == hipSuccess) {
+                    if (mem_route::routed_cudaHostAlloc(&progress, bytes,
+                                                        hipHostMallocMapped | hipHostMallocPortable) == hipSuccess) {
                         std::memset(progress, 0, bytes);
                         ar2_group.pflags = progress;
                         ar2_group.ar2 = 1;
@@ -21758,7 +21952,7 @@ struct Model::Impl {
                                  ids[0], ids[1], !result.valid ? "failed validation"
                                                                : "did not finish within its budget (DS4_PEER_AR_PROBE_MS)");
                     release();
-                    if (progress) hipHostFree(progress);
+                    if (progress) mem_route::routed_cudaFreeHost(progress);
                     continue;
                 }
                 if (result.complete && result.selected == PeerTransport::ar2) {
@@ -21766,7 +21960,7 @@ struct Model::Impl {
                     host_allocs.push_back(progress);
                     progress = nullptr;
                 }
-                if (progress) hipHostFree(progress);
+                if (progress) mem_route::routed_cudaFreeHost(progress);
                 if (!result.complete || result.selected != PeerTransport::peer) { release(); continue; }
             }
             for (int m = 0; m < 2; ++m) {
@@ -23835,7 +24029,7 @@ struct Model::Impl {
             return false;
         }
         void* st_p = nullptr;
-        c.lm_pinned = cudaHostAlloc(&st_p, state_b, cudaHostAllocPortable) == cudaSuccess;
+        c.lm_pinned = mem_route::routed_cudaHostAlloc(&st_p, state_b, cudaHostAllocPortable) == cudaSuccess;
         if (!c.lm_pinned) {
             cudaGetLastError();
             st_p = os::anon_alloc(state_b, -1, 1);
@@ -23848,7 +24042,7 @@ struct Model::Impl {
         }
         c.lc = (uint8_t*) os::anon_alloc(lc_bytes, -1, 1);
         if (c.lc == nullptr) {
-            if (c.lm_pinned) cudaFreeHost(st_p);
+            if (c.lm_pinned) mem_route::routed_cudaFreeHost(st_p);
             else os::anon_free(st_p, state_b);
             std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: host RAM would not hold the read's layer "
                                           "cache (%.1f GB)", sw, (double) lc_bytes / 1e9);
@@ -23889,7 +24083,7 @@ struct Model::Impl {
             cudaStreamSynchronize(c.cs);          // copies done, every read the run issued done - a failed run's too)
             for (size_t i = c.base; i < c.n_read; ++i)
                 while (fit(c, i).left.load(std::memory_order_acquire) != 0) c.io->wait_any(500);
-            if (c.lm_pinned) cudaFreeHost(c.lm_state);
+            if (c.lm_pinned) mem_route::routed_cudaFreeHost(c.lm_state);
             else os::anon_free(c.lm_state, c.lm_state_bytes);
             os::anon_free(c.lc, c.lc_bytes);
             c.lm_state = c.lc = nullptr;
@@ -24387,7 +24581,7 @@ struct Model::Impl {
         const int nt = (int) std::min<size_t>(jobs.size(), 8);
         while ((int) rf_stage.size() < nt) {   // (pinned staging, kept for the next run)
             uint8_t* p = nullptr;
-            if (cudaHostAlloc((void**) &p, rf_bytes, cudaHostAllocPortable) != cudaSuccess) break;
+            if (mem_route::routed_cudaHostAlloc((void**) &p, rf_bytes, cudaHostAllocPortable) != cudaSuccess) break;
             host_allocs.push_back(p);
             rf_stage.push_back(p);
         }
@@ -24397,7 +24591,7 @@ struct Model::Impl {
         for (const Job& j : jobs) tp = tp || L[(size_t) j.layer].nm > 1;
         while (tp && rf_half.size() < rf_stage.size()) {
             uint8_t* p = nullptr;
-            if (cudaHostAlloc((void**) &p, rf_bytes, cudaHostAllocPortable) != cudaSuccess) break;
+            if (mem_route::routed_cudaHostAlloc((void**) &p, rf_bytes, cudaHostAllocPortable) != cudaSuccess) break;
             host_allocs.push_back(p);
             rf_half.push_back(p);
         }
@@ -29696,6 +29890,18 @@ bool Model::seq_reserve(int s, int64_t tokens, std::string& err) { return p_->se
 void Model::seq_release(int s) { p_->seq_release(s); }
 bool Model::el_take_for(int s, int64_t tokens) { return p_->el_take_for(s, tokens); }
 void Model::el_give_back_surplus(bool idle) { p_->el_give_back_surplus(idle); }
+// PLAN-p7-ds4-port-3 (the Broker driver's thin reads/writes over the pool's books)
+size_t Model::el_n_devs() const { return p_->el_n_devs(); }
+size_t Model::el_idle_bytes(int di) const { return p_->el_idle_bytes(di); }
+size_t Model::el_conv_held(int s, int di) const { return p_->el_conv_held(s, di); }
+size_t Model::el_grow_lack(int s, int di, int64_t tokens) const { return p_->el_grow_lack(s, di, tokens); }
+size_t Model::el_surplus(int di, size_t band_bytes) const { return p_->el_surplus(di, band_bytes); }
+size_t Model::el_give_back_n(int di, size_t bytes, const char* why) { return p_->el_give_back_n(di, bytes, why); }
+size_t Model::el_take_n(int di, size_t bytes, const char* why) { return p_->el_take_n(di, bytes, why); }
+size_t Model::el_take_releasable(int di) const { return p_->el_take_releasable(di); }
+void Model::el_claim_geometry(int64_t& pool_cells, int64_t& bytes_per_cell) const {
+    p_->el_claim_geometry(pool_cells, bytes_per_cell);
+}
 size_t Model::el_force_take(size_t mb) {
     size_t n = 0;
     if (p_->el == nullptr) return 0;

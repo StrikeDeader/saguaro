@@ -19,6 +19,14 @@
 .set-row__ctl--two { flex-wrap: wrap; justify-content: flex-end; }
 .set-block { display: flex; flex-direction: column; gap: 10px; padding: 18px 0; border-bottom: 1px solid var(--st-line); }
 .set-block:last-child { border-bottom: 0; }
+/* Speed and accuracy (PLAN-settings-quality-page-1): the measurements under each setting's row - this
+   server's card class first (its row marked --here), the rest in the table's order */
+.qual-measured { margin: 2px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 10px; }
+.qual-measured__row { font-size: var(--st-fs-sm); color: var(--st-ink-muted); line-height: 1.5; }
+.qual-measured__head { color: var(--st-ink-soft); font-weight: 500; }
+.qual-measured__row--here .qual-measured__head { color: var(--st-accent-text); }
+.qual-measured__src { display: block; }
+.qual-turbo-h { margin: 22px 0 0; font-size: var(--st-fs-lg); font-weight: 600; }
 .set-split { display: flex; justify-content: space-between; gap: 16px; font-size: var(--st-fs-md); font-weight: 500; }
 .set-split b { font-weight: 600; }
 .set-split--muted { font-size: var(--st-fs-xs); font-weight: 400; color: var(--st-ink-muted); }

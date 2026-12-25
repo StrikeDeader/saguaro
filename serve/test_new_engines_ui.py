@@ -30,6 +30,7 @@ HY4_SRC = (ROOT / "src" / "hy4" / "hy4_main.cpp").read_text(encoding="utf-8")
 HY4_FLAGS = set(re.findall(r'a == "(--[a-z0-9-]+)"', HY4_SRC))
 HY4_BARE = {"--mtp", "--dfly2", "--serve", "--top", "--verbose", "--room-report"}
 QFN_SRC = (ROOT / "engines" / "qfn" / "src" / "program" / "generate.cpp").read_text(encoding="utf-8")
+BATCH_STATS_SRC = (ROOT / "engines" / "qfn" / "include" / "saguaro_qfn" / "obs" / "batch_stats.hpp").read_text(encoding="utf-8")
 QFN_FLAGS = set(re.findall(r'a == "(--[a-z0-9-]+)"', QFN_SRC))    # every flag saguaro-qfn's parser knows
 
 
@@ -779,9 +780,9 @@ console.log(JSON.stringify({{shares: sv.tierShares(n, eng), set: mon.tierSet(eng
         (contextFacts from engine.context_ram / engine.slot_memory / context.turn_saves)."""
         self.assertIn("mtp_max=%d mtp=%d lookup=%d vram_free_mib=%lld", QFN_SRC)    # (T6a: INFO says mtp=)
         self.assertIn('"STAT tok_s=%.2f ms_tok=%.2f %sram_fetch=%.3f disk=%.3f promo=%.3f "',
-                      QFN_SRC)                                                      # (T6a: STAT says promo=)
+                      BATCH_STATS_SRC)                                               # (T6a: STAT says promo=)
         self.assertIn("vram_used=%lld vram_slots=%lld ram_used=%lld ram_gb=%.1f vram_gb=%.1f disk_gb=%.1f ",
-                      QFN_SRC)                                                      # (P125s: disk= / disk_gb= are read now)
+                      BATCH_STATS_SRC)                                               # (P125s: disk= / disk_gb= are read now)
         eng = info_of("INFO engine_kind=qfn experts=13824 vram_slots=16384 vram_gb=50.8 ram_slots=0 ram_gb=63.4")
         stat = {k: float(v) for k, v in info_of(
             "STAT tok_s=21.40 ms_tok=46.73 vram_hit=0.9512 ram_fetch=0.487 disk=0.000 promo=0.031 vram_used=4096 "

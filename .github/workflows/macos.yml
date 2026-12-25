@@ -1,6 +1,7 @@
 # Every push and pull request: the experimental Metal engines (Apple Silicon) built on GitHub's macOS runner and their
 # small tests - no model files. The `metal` job is maya-metal with its tests on the repository's synthetic GLM fixture.
-# The `qfn-metal` job configures and builds the QFN Metal engine (engines/qfn/metal, the Mac install's) with the same
+# The `qfn-metal` job configures and builds the QFN Metal engine (engines/qfn's CMake with SAGUARO_BACKEND=metal,
+# the Mac install's) with the same
 # CMake options saguaro.py's Metal set-up uses and runs its no-GPU tests: the hosted runner's GPU is not ours to rely on, so that
 # job builds and links only. For maya-metal the runner is a virtual Mac: the first step says whether Metal is usable
 # there; without a Metal GPU the GPU tests are skipped (the CPU ones still run).
@@ -131,7 +132,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # llama.cpp at the commit the installer pins (setup.py:28 LLAMA_CPP_COMMIT), as in the maya job above: its ggml
-      # is what CMakeLists wants for SAGUARO_GGML_DIR (engines/qfn/metal/CMakeLists.txt:79-81, 90)
+      # is what CMakeLists wants for SAGUARO_GGML_DIR (engines/qfn/cmake/backend_metal.cmake)
       - uses: actions/checkout@v4
         with:
           repository: ggml-org/llama.cpp
@@ -156,16 +157,16 @@ jobs:
           mkdir -p third_party "$RUNNER_TEMP/metal-cpp.tmp"
           unzip -q "$RUNNER_TEMP/metal-cpp_26.zip" -d "$RUNNER_TEMP/metal-cpp.tmp"
           mv "$RUNNER_TEMP/metal-cpp.tmp/metal-cpp" third_party/metal-cpp
-      # the documented way (engines/qfn/metal/CMakeLists.txt:11) with the setup's options; no -G Ninja: the runner's
-      # default generator plus `cmake --build` does the same jobs with nothing to install
+      # the documented way (engines/qfn/cmake/backend_metal.cmake's header) with the setup's options; no -G Ninja:
+      # the runner's default generator plus `cmake --build` does the same jobs with nothing to install
       - name: Configure qfn-metal
         run: >-
-          cmake -S engines/qfn/metal -B build-qfn-metal -DCMAKE_BUILD_TYPE=Release
+          cmake -S engines/qfn -B build-qfn-metal -DSAGUARO_BACKEND=metal -DCMAKE_BUILD_TYPE=Release
           -DMETAL_CPP_DIR="$GITHUB_WORKSPACE/third_party/metal-cpp"
           -DSAGUARO_GGML_DIR="$GITHUB_WORKSPACE/third_party/llama.cpp"
-      # everything the project defines (the strata engine -> saguaro-qfn, runtime_hello, and the tests/*.cpp that CMake
-      # glob-builds, engines/qfn/metal/CMakeLists.txt:43-49): compiling the parity/bench programs too is the point -
-      # a test that no longer compiles is exactly the silent breakage this job is for. The setup builds only
+      # everything the backend defines (the strata engine -> saguaro-qfn, runtime_hello, and the tests/*.cpp that
+      # CMake glob-builds, engines/qfn/cmake/backend_metal.cmake): compiling the parity/bench programs too is the
+      # point - a test that no longer compiles is exactly the silent breakage this job is for. The setup builds only
       # the engine (its installer's speed); CI has the time and the breakage history.
       - name: Build the engine and its tests
         run: cmake --build build-qfn-metal -j "$(sysctl -n hw.ncpu)"
@@ -176,7 +177,8 @@ jobs:
       # the engine's no-GPU unit test (tests/*.cpp with no ctest registration; exit 0 = every check passed). The
       # folder's other one, arena_budget_test, moved with the policy it tests to runtime/mem/tests/mac_facts_test.cpp
       # (MU-5, 1.4 P3 item 17) in the top-level ctest suite; the other programs in that folder run MSL through mtl_rt
-      # and are contributor-Mac territory, as is runtime_hello (ctest's only entry, engines/qfn/metal/CMakeLists.txt).
+      # and are contributor-Mac territory, as are runtime_hello, host_sampler_test and slot_logit_bias_test
+      # (ctest's entries, engines/qfn/cmake/backend_metal.cmake).
       - name: CPU tests
         timeout-minutes: 5
         run: |

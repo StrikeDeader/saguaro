@@ -174,11 +174,34 @@ this request only, for A/B tests without a restart - on a layer split's QFN / Qw
 plans this prompt's chunks by R ([SETTINGS.md](SETTINGS.md), `--prefill-pipe`). A non-streaming answer that has
 to wait for the model is padded with spaces before its JSON, so patient clients keep the connection.
 
+`chat_template_kwargs` also takes `preserve_thinking` - which past answers' thinking the prompt keeps. `false`
+leaves out every past turn's reasoning but the last user message's on and after, `"none"` every past turn's (for
+very long agent runs); the default keeps it all, and with it the prompt's prefix, so the engine's cache holds.
+Qwen4, Qwen3.x and Ling honour it through their own templates, and NemoChonk through the server's (its template has
+no switch); the others (GLM-5.x, DeepSeek-V4.1, ERNIE-5.5-Flash, MiniMax-M3.1, Inkling 2, Muse Glimmer, Hy4-flash)
+are never silent about an asked mode - one log line per run per mode names the model and the modes it honours, and
+`/health` carries the list (`"preserve_thinking"`). A value that is neither true, false nor "none" is a 400.
+
 ```bash
 curl -s localhost:8080/v1/chat/completions -H "Authorization: Bearer $KEY" \
   -d '{"model": "glm-5.3-flash", "messages": [{"role": "user", "content": "Hi"}],
        "max_tokens": 200, "reasoning_effort": "high", "stream": true}'
 ```
+
+**Waiting for a card another program holds.** A request that arrives while the model is unloaded asks the engine
+for its memory plan (`--plan --settings-file <config> --json`, in the engine's own environment - the config's
+cards) and compares, card by card, what the load MUST keep in VRAM on that card (its share of the weights, and
+the picture encoder's loan on card 0) against the memory that card has free. Short - another program holds it -
+no load is attempted (the game wins) and the request WAITS: heartbeats every second carrying
+`"card in use by another program"`, and the load starts by itself when the memory frees. It is never refused
+for that. The experts are never waited for: the planner puts them in VRAM only when there is room, so waiting
+for them would make a healthy machine wait for ever. The free figure counts what this server's own engine gives
+back - an idle unload's engine is gone but the driver may still list its memory - so only a *foreign* process
+holds a card. Three things turn the wait off and go back to starting at once, as they always did: an engine
+whose planner has no `--plan`, or whose plan carries no per-card figure; a card whose must-stay part is larger
+than the card itself (the load's own warning speaks, it is never waited out); and a machine whose cards the
+telemetry cannot read. Pictures, a load asked for from the Models page and Ollama's preloads cannot wait with
+heartbeats and keep the 503 that names the reason.
 
 **`/v1/messages` reads:** `model`, `system` (a string or text blocks), `messages` (text, `thinking`,
 `tool_use` and `tool_result` blocks, images and videos as `source` blocks), `max_tokens` (0 / -1: the rest),
@@ -348,6 +371,7 @@ models there; every other row answers normally.
 | POST | `/api/turbo` | `{"on": true|false}` |
 | GET | `/api/turbo/options` | the live per-request Turbo: the model's `drop`/`skip`, whether Skip is supported |
 | POST | `/api/turbo/options` | `{"turbo": {"drop": N, "skip": "off"|"ssd"|"ram"}}` or `{"turbo": null}` |
+| GET | `/api/quality` | the "Speed and accuracy" page: the rounding and Turbo table with this server's values and card class |
 | GET | `/api/models` | the Models page: every config, the running one, each one's engine settings |
 | POST | `/api/models/settings` | edits a model's settings (`"dry_run": true` previews) |
 | POST | `/api/models/switch` | `{"file": ...}` - switches; Saguaro starts again with it |

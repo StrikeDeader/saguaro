@@ -40,6 +40,12 @@ TINY_FILES = {"tiny-f32.blk.gguf": ("f32", "blk"), "tiny-mx.blk.gguf": ("mx", "b
 # the two-file layout's fixtures (nc-mtp-second-file): the main pack without the MTP block and the MTP block's
 # own GGUF under either name map; the manifest pins their sha256 under "split_sha256"
 SPLIT_FILES = ("tiny-mx.trunk.gguf", "tiny-mx.mtp.blk.gguf", "tiny-mx.mtp.orig.gguf", "tiny-mx.mtp.nextn.gguf")
+# the tiny Flash geometry's fixtures (nc-flash-geometry): the 52-block block map at the tiny dimensions, the
+# uniform one and the per-block mixed expert types. No llama.cpp goldens (the pin carries none for this
+# geometry) - the C++ tests read the files' own geometry and the describe() figures, not a seam.
+FLASH_MOE = sorted((set(range(52)) - {0, 1, 50, 51} - {2, 6, 10, 14, 18, 22, 26, 31, 35, 39, 43, 47}) | {52})
+FLASH_FILES = {"flash-mx.blk.gguf": {},
+               "flash-q2k.blk.gguf": {i: ("MXFP4", "Q2_K") for i in FLASH_MOE}}
 
 
 def write_split(out: pathlib.Path) -> dict:
@@ -320,6 +326,13 @@ def check(out: pathlib.Path, fixtures: pathlib.Path = FIXTURES) -> int:
             print(f"{fn}: sha256 {got} != manifest {man['gguf_sha256'][fn]}", file=sys.stderr)
             bad += 1
     tiny.write(out / "tiny-mx-mixed.blk.gguf", "mx-mixed", "blk")
+    for fn, types in FLASH_FILES.items():
+        tiny.write(out / fn, "mx", "blk", geo=geometry.flash(), expert_types=types or None)
+        want = man.get("flash_sha256", {}).get(fn)
+        got = tiny.sha256(out / fn)
+        if want is None or got != want:
+            print(f"{fn}: sha256 {got} != manifest {want}", file=sys.stderr)
+            bad += 1
     # PLAN-nc-tp-col-cut's derived fixtures (like mx-mixed's: written, not manifest-pinned - the tests that
     # read them pin greedy identity against the stock tiny's tokens, no goldens of their own):
     #   tiny-mx-kq: the stock tiny with Q6_K on the column-cut tensors whose rows are whole 256-blocks

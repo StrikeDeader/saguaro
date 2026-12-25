@@ -25,6 +25,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SWEEP = ROOT / "tools" / "card_tests" / "p40_sweep.sh"
 GENERATE_CPP = ROOT / "engines" / "qfn" / "src" / "program" / "generate.cpp"
+BATCH_STATS_HPP = ROOT / "engines" / "qfn" / "include" / "saguaro_qfn" / "obs" / "batch_stats.hpp"
 
 
 def matcher():
@@ -139,6 +140,7 @@ class EngineFormatTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.src = GENERATE_CPP.read_text(encoding="utf-8", errors="replace")
+        cls.batch_src = BATCH_STATS_HPP.read_text(encoding="utf-8", errors="replace")
 
     def test_engine_writes_the_batch_admitted_line(self):
         self.assertIn('"saguaro batch: slot %d admitted beside the decoding slots: %lld prompt tokens (%lld reused) "',
@@ -146,7 +148,7 @@ class EngineFormatTest(unittest.TestCase):
 
     def test_engine_writes_the_batch_answer_done_line(self):
         self.assertIn("\"saguaro batch: slot %d's answer done (%s): %lld generated in %.1f ms (%.1f tok/s), \"",
-                      self.src)
+                      self.batch_src)
 
     def test_engine_writes_the_serve_summary_line(self):
         self.assertIn('"saguaro serve: prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s), "',

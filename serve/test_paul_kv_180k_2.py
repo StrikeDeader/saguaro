@@ -388,6 +388,7 @@ class EngineSourcePins(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.src = (ROOT / "engines/qfn/src/program/generate.cpp").read_text(encoding="utf-8")
+        cls.batch_src = (ROOT / "engines/qfn/include/saguaro_qfn/obs/batch_stats.hpp").read_text(encoding="utf-8")
 
     def test_the_solo_vram_fit_parks_idle_conversations_and_retries(self):
         """(PLAN-p3-delete-solo-session: the fit is main_vram_fit, a GEN 1 measurement read's; the same give-way.)
@@ -475,9 +476,9 @@ class EngineSourcePins(unittest.TestCase):
         holds the conversation's whole K/V once more) and the PLE row cache's resident rows.  The ledger now
         names both (sdir->pending_bytes(), the folder's own count) and the host guarantee counts the turn
         save's whole capture beside the park pool's image (two conversation images a cell)."""
-        self.assertIn("const uint64_t saves = sdir != nullptr ? sdir->pending_bytes() : 0;", self.src)
-        self.assertIn("ple_table.row_cache_rows() * ple_table.row_bytes()", self.src)
-        self.assertIn("turn saves %.2f, the PLE rows %.2f", self.src)
+        self.assertIn("const uint64_t saves = stats.sdir != nullptr ? stats.sdir->pending_bytes() : 0;", self.batch_src)
+        self.assertIn("stats.ple_table.row_cache_rows() * stats.ple_table.row_bytes()", self.batch_src)
+        self.assertIn("turn saves %.2f, the PLE rows %.2f", self.batch_src)
         self.assertIn("const uint64_t image = kv_host_one_conv + kv_host_one_conv;", self.src)
         self.assertIn("whole capture %.1f KiB", self.src)
 

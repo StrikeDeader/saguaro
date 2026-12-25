@@ -17,7 +17,8 @@ import os
 import shutil
 from pathlib import Path
 
-VERIFIED = ".maya-verified.json"          # the same record saguaro.py keeps: a file whose sha256 matched, by size and time
+VERIFIED = ".maya-verified.json"          # the same record saguaro.py keeps: a file whose sha256 matched, by size, time,
+                                          #  inode, change time and the sha (stamp below - setup-api-small-141 item 3)
 MIN_UNLISTED = 1 << 20                     # a GGUF the table lists by sha256 only is read from this size on
 SHARED_SMALL = 16 << 20                    # a file below this that several models share is only placed beside a model
 
@@ -128,15 +129,30 @@ def same_drive(a: Path, b: Path) -> bool:
 
 
 def record(dest: Path) -> None:
-    """dest's sha256 matched: remember it as saguaro.py does (its size and modification time), so it is not read again."""
+    """dest's sha256 matched: remember it as saguaro.py does (its size, modification time, inode and change
+    time - stamp() below, the same rule saguaro.py's verified_stamp keeps: an older record without the
+    inode / change time is checked again, never trusted - setup-api-small-141 item 3), so it is not read again."""
     book_path = dest.parent / VERIFIED
     try:
         book = json.loads(book_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         book = {}
     st = dest.stat()
-    book[dest.name] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    book[dest.name] = stamp(st)
     book_path.write_text(json.dumps(book, indent=1), encoding="utf-8")
+
+
+def stamp(st) -> dict:
+    """The identity a VERIFIED record keys a file on - the same rule saguaro.py's verified_stamp keeps
+    (size and modification time, plus the inode and the change time wherever the system reports them)."""
+    s = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    ino = getattr(st, "st_ino", None)
+    ctime_ns = getattr(st, "st_ctime_ns", None)
+    if ino is not None:
+        s["ino"] = ino
+    if ctime_ns is not None:
+        s["ctime_ns"] = ctime_ns
+    return s
 
 
 def place(path: Path, real: Path, size: int, entries: list, models: Path, copy: bool, say) -> dict:

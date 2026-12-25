@@ -4,7 +4,7 @@
 #
 #   metal/tests/gyro_parity.sh BUILD_DIR GGUF PACK_DIR [LAYERS...] [--experts-first N]
 #
-# BUILD_DIR   the metal build (cmake -S metal -B build-metal; ninja expert_parity moe_mm_parity)
+# BUILD_DIR   the metal build (cmake -S engines/qfn -B build-metal/qfn -DSAGUARO_BACKEND=metal ...; ninja expert_parity moe_mm_parity)
 # GGUF        a Gyro file; a sparse copy works (header + the experts of the layers named, see docs/GYRO.md "Testing a file that
 #             does not fit": the first 16 experts of each layer with --experts-first 16)
 # PACK_DIR    the pack tools/iq_pack.py --compat-bf16 made from it (hadamard.txt carries the rotation's signs)

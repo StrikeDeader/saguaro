@@ -63,6 +63,10 @@ For Nano:
 ## Thinking and sampling
 
 - **Reasoning effort:** low, high or max. The default is high.
+- **A past answer's thinking can be left out:** `chat_template_kwargs: {"preserve_thinking": false}` drops every
+  past turn's reasoning but the last user message's on and after, `"none"` every past turn's (very long agent
+  runs). The default keeps it all, and with it the prompt's prefix, so the engine's cache holds. The other models:
+  [USING.md](../USING.md).
 - **Sampling defaults** (the model card's): temperature 1.0, top_p 1.0, min_p 0.005.
 - **Tool calls** work through the OpenAI- and Anthropic-compatible APIs, as for the other models.
 - **Drafting** is off unless the config asks for it (`"draft"`).

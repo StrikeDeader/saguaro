@@ -17,11 +17,37 @@
 // rest take it) and is safe to construct and to call: nothing it does touches a device.  On a CUDA/HIP build the
 // seam's call sites are compiled out, so today no call site reaches CudaStep - it is the interface the CUDA/HIP
 // path is routed through as MU-6 lands, and its methods are the contract each host entry point will satisfy.
+//
+// MU-6 part 1 (PLAN-p4-qfn-model-1): the BIND.  bind() hands the seat the host's handles - the Verifier, the
+// WeightTable and VerifyHits its init takes, the ModelGeometry, the head, the CPU expert pool the window's layers
+// are served from - and the methods that map onto a host entry point then forward to it: the decode window's
+// lifecycle (window_init/window_run/window_copy_logits -> Verifier::init/run/copy_logits) and the conversation
+// checkpoints (window_checkpoint_save/restore -> conversation_snapshot.hpp's conversation_checkpoint_save/
+// restore).  The rest stay seats, each naming at its body why the seam's signature cannot carry the host entry
+// point's arguments yet (the batch windows' commit/rows, the prompt read's Prefill, the MTP drafter's register/
+// load/prefill/draft, the K/V pools, the host facts) - routing those is MU-6's routing unit (part 2), which
+// deletes the seam's #if sites and has the shared code call the Model.  Unbound, every method keeps MU-6a's seat
+// behaviour (the kSeat report, false/null), so the bind changes nothing until a caller binds one - and on a
+// CUDA/HIP build today no call site reaches CudaStep at all (the seam's #if arms are compiled out), which is
+// exactly why the bind lands ahead of its routing.
 #pragma once
 
 #include "saguaro_qfn/core/step.hpp"
 
 namespace strata::core {
+
+// The host's handles the seat forwards to (all owned by the host, never by the step; all may be null - an
+// unbound method keeps the seat's report).  Forward-declared so this header stays dependency-free (the .cpp
+// includes the defining headers): Verifier / VerifyHits / PoolMultiFn from saguaro_qfn/core/verify.hpp, WeightTable
+// from saguaro_qfn/core/weights.hpp, NativeHead from verify.hpp's own forward declaration.
+class Verifier;
+class WeightTable;
+class NativeHead;
+struct VerifyHits;
+// verify.hpp's PoolMultiFn, spelled out so the header needs no include (the .cpp's call binds it to the real
+// alias - the same type or a compile error, never a silent mismatch).
+using CudaStepPoolFn = void (*)(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
+                                float* out, int64_t layer);
 
 class CudaStep : public Step {
 public:
@@ -31,6 +57,21 @@ public:
     CudaStep& operator=(const CudaStep&) = delete;
 
     StepKind kind() const override { return StepKind::kCuda; }
+
+    // MU-6 part 1: the bind (see the header's note).  The step borrows the handles; the caller keeps them alive
+    // across every call the step serves.  bind() may be called again (a re-bind replaces; nothing caches across
+    // the swap - each method reads bind_ at its top).
+    struct Bind {
+        Verifier* ver = nullptr;            ///< the decode window (verify.cpp's Verifier)
+        const WeightTable* wt = nullptr;    ///< the weights Verifier::init takes
+        const ModelGeometry* g = nullptr;   ///< the geometry the checkpoint free functions take
+        const VerifyHits* hits = nullptr;   ///< the expert hits Verifier::init takes (null: the default's)
+        const NativeHead* head = nullptr;   ///< the head (null: the canonical head runs per token)
+        CudaStepPoolFn pool = nullptr;      ///< the CPU expert pool the window's layers are served from
+        void* pool_user = nullptr;          ///< the pool's user word
+    };
+    void bind(const Bind& b) { bind_ = b; }
+    bool bound() const { return bind_.ver != nullptr; }
 
     // -- the decode window's lifecycle.  On CUDA/HIP there is no Metal window: the handle window_create hands
     //    back is the bound Verifier's slot (null until MU-6 binds one), and the seat methods stand in for the
@@ -94,6 +135,8 @@ private:
     // The decode window's handle slot (the seam's `void* w`).  On CUDA/HIP it is the bound Verifier's handle, or
     // null when none is bound (the seat).  MU-6's routing binds it.
     void* window_ = nullptr;
+    // MU-6 part 1: the host's handles the mapped methods forward to (bind(); unbound: the seat's report).
+    Bind bind_;
 };
 
 }  // namespace strata::core

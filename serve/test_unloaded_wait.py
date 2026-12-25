@@ -5,15 +5,32 @@ deadline (SCHED-11: X-Saguaro-Max-Wait / max_wait_s) ends the wait as wait_expir
 attempted while the foreign process holds the memory (the game wins).  A start failure that is not memory keeps
 today's F2 shape, and without a plan need or a free-memory reading the start is today's.
 
+PLAN-wait-for-card-real (1.4.1) makes the wait work with the REAL engines.  Two things it pins here, both of which
+the old code got wrong and the old tests could not see:
+
+  * the question.  The server asked the engine `--plan --json` alone; the real Qwen engine exits 2 there
+    ("--plan needs --settings-file <config>"), so the need came back unknown and the wait NEVER STARTED
+    (ref/finding.txt 1).  It now asks the way the setup does (saguaro.py's plan_verdict): `--plan
+    --settings-file <config> --json` in the engine's own environment, whose CUDA_VISIBLE_DEVICES /
+    HIP_VISIBLE_DEVICES are the config's cards.
+  * what is compared.  The plan's need is not a figure a healthy machine can be waited on.  What is compared is
+    each card's MUST-STAY part (`devices[].must_bytes`) against that card's free memory, and the free figure
+    counts what this server's own engine gives back.
+
+The stand-in answers EXACTLY the way the real engine answers - the same exit codes and the same JSON shape, pinned
+against a recorded real answer (serve/fixtures/mem_plan_real.json, a real engine's `--plan --facts --json`), and
+one test runs the real binary when it is there (SAGUARO_REAL_ENGINE, else build/ or scratch/qfnbuild/).
+
 The foreign holder is the telemetry's free-memory figure (a stand-in the test sets and releases - the card cannot
-be read on a CPU box, and the check reads exactly that figure); the plan's need is the stand-in engine's
-`--plan --json` (models/fake/saguaro_fake.py).  Everything runs against saguaro-fake through the real driver and
-the real server - no GPU, no engine build, no mocks of the engine protocol (ARCH-saguaro 15's L2 line).
+be read on a CPU box, and the check reads exactly that figure).  Everything runs against saguaro-fake through the
+real driver and the real server - no GPU, no engine build, no mocks of the engine protocol (ARCH-saguaro 15's L2
+line).
 
     python -m unittest serve.test_unloaded_wait -v
 """
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -35,26 +52,53 @@ from serve.server import (CARD_IN_USE, ByteTokenizer, CardInUse, EngineDied, Ser
 import serve.server as SV  # noqa: E402
 
 SCRIPT = ROOT / "models" / "fake" / "saguaro_fake.py"
+RECORDED = ROOT / "serve" / "fixtures" / "mem_plan_real.json"
+# The one line the engine's WeightTable::pool_bytes reads from a pack (tools/pack_index.py's header) - the pack
+# figure the recorded answer was priced with.  A real engine's --plan prices the pack's dense tensors, so the
+# real-binary test writes this beside the config it records with.
+RECORDED_PACK_INDEX = "# align 256 pool 6442450944 tensors 1\n"
 KNOBS = ("SAGUARO_FAKE_VRAM_MIB", "SAGUARO_FAKE_ADMIT_FAIL", "SAGUARO_FAKE_ADMIT_WHY",
-         "SAGUARO_FAKE_CHUNK", "SAGUARO_FAKE_CHUNK_MS", "SAGUARO_FAKE_PLAN_MIB")
+         "SAGUARO_FAKE_CHUNK", "SAGUARO_FAKE_CHUNK_MS", "SAGUARO_FAKE_PLAN_MIB", "SAGUARO_FAKE_PLAN_MUST_MIB")
 CARD_MIB = 24576          # the stand-in's card (its plan need: the whole of it)
+MIB = 1 << 20
+
+# The real engine, when it is there: the env var first, then the two conventional build places of this tree.
+_REAL_EXE = next((p for p in (os.environ.get("SAGUARO_REAL_ENGINE"),
+                              str(ROOT / "build" / "saguaro-qfn"),
+                              str(ROOT / "scratch" / "qfnbuild" / "saguaro-qfn")) if p and Path(p).is_file()), None)
+
+
+class FakeProc:
+    """A stand-in for the engine's Popen: the pid the card-room check reads to tell this server's own memory from a
+    foreign process's."""
+
+    def __init__(self, pid):
+        self.pid = pid
 
 
 class FakeTelemetry:
-    """The server's telemetry stand-in: the card's free-memory figure the check reads - what the foreign process
-    leaves free, or None when the card cannot say (no readings: today's start measures nothing).  `touch()` is the
-    sampler's wake the wait uses to keep the reading fresh."""
+    """The server's telemetry stand-in: the card's own readings - the Monitor's map of a GPU's source, what the
+    card-room check reads - with this much free of the card's total.  `ours_mib` is the memory this server's own
+    engine still holds on it (an idle unload's give-back, counted as free) and `pid` the process holding it.
+    `touch()` is the sampler's wake the wait uses to keep the reading fresh."""
 
-    def __init__(self, free_mib, total_mib=CARD_MIB):
+    def __init__(self, free_mib, total_mib=CARD_MIB, index=0, ours_mib=0, pid=0):
         self.free_mib, self.total_mib = free_mib, total_mib
+        self.index, self.ours_mib, self.pid = index, ours_mib, pid
         self.touchs = 0
 
     @property
     def now(self):
+        """The card's readings as NVML gives them: `used` is everything on the card, this server's own engine's
+        bytes among them (`ours_mib`, listed under `pid` in `procs`) - so the free figure the check reads is
+        `free_mib` plus whatever it counts back."""
         if self.free_mib is None:
             return {}
         total = self.total_mib << 20
-        return {"gpu_mem_total": total, "gpu_mem_used": total - (self.free_mib << 20)}
+        used = total - (self.free_mib << 20)
+        return {"gpu_mem_total": total, "gpu_mem_used": used,
+                "vram": [{"index": self.index, "pci": None, "name": "fake", "used": used, "total": total,
+                          "procs": ({self.pid: self.ours_mib << 20} if self.ours_mib else None)}]}
 
     def touch(self):
         self.touchs += 1
@@ -70,6 +114,25 @@ class FakeTok(ByteTokenizer):
         for t in ids:
             raw += self.SPECIALS[t - 256].encode() if 256 <= t < 256 + len(self.SPECIALS) else bytes([t & 0xFF])
         return raw.decode("utf-8", errors=errors)
+
+
+def shape(obj):
+    """The key structure of a JSON answer: the sorted tuple of its unique (path, type) pairs.  What "answers
+    exactly like the real one" means here - the same keys at the same places, whatever the figures and whatever
+    the number of entries an array carries (the stand-in plans one card, the real engine one per card)."""
+    out = set()
+
+    def walk(o, path):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                out.add((f"{path}.{k}", "object" if isinstance(v, (dict, list)) else type(v).__name__))
+                walk(v, f"{path}.{k}")
+        elif isinstance(o, list):
+            for v in o:
+                walk(v, f"{path}[]")
+
+    walk(obj, "")
+    return tuple(sorted(out))
 
 
 class UnloadedWait(unittest.TestCase):
@@ -91,13 +154,20 @@ class UnloadedWait(unittest.TestCase):
 
             self.addCleanup(restore)
         os.environ["SAGUARO_QUEUE_PING_S"] = "0.05"       # the wait's heartbeats come fast in a test
+        # the model config the engine is spawned with: --settings-file is what the engine's --plan needs (the
+        # server passes the config's absolute path, CFG-1's qfn_settings_args)
+        self.cfg = Path(self.tmp.name) / "saguaro-fake.json"
+        self.cfg.write_text(json.dumps({"model": "saguaro-fake", "args": ["--max-context", "4096"]}),
+                            encoding="utf-8")
         real = QE.subprocess.Popen
+        self.real_popen = real                           # (the stand-in's start replaces Popen for the whole test;
         patcher = mock.patch.object(QE.subprocess, "Popen",
                                     lambda cmd, **kw: real([sys.executable, str(SCRIPT), *cmd[1:]], **kw))
-        patcher.start()
+        patcher.start()                                  #  the real-binary test puts it back for its own run)
         self.addCleanup(patcher.stop)
         self.tok = FakeTok()
-        self.eng = QE.StrataEngine("saguaro-fake", ["--batch", "2", "--log", str(self.log)], lazy=True)
+        self.eng = QE.StrataEngine("saguaro-fake", ["--batch", "2", "--log", str(self.log),
+                                                    "--settings-file", str(self.cfg)], lazy=True)
         self.addCleanup(self.eng.unload)
         self.svc = Service(self.eng, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         self.svc.unloaded = True                          # the model is unloaded: the request's load is the story
@@ -129,6 +199,171 @@ class UnloadedWait(unittest.TestCase):
         while time.monotonic() < deadline and not pred():
             time.sleep(0.02)
         return pred()
+
+    def spawn(self):
+        """The engine's spawn tuple, as the card-room check reads it."""
+        return self.eng.spawn
+
+    # ---- the question: the one the setup asks ----------------------------------------------------------
+
+    # @rule MEM-9
+    def test_the_old_question_gets_nothing_and_the_new_one_answers(self):
+        """PLAN-wait-for-card-real step 1, the bug itself: `--plan --json` with no --settings-file is exit 2 on the
+        real engine (and the stand-in answers exactly as the real one does now), so the need came back unknown and
+        the wait never started.  The question the server asks carries the config, and its answer carries the
+        per-card must-stay figure."""
+        old = subprocess.run([sys.executable, str(SCRIPT), "--plan", "--json"], capture_output=True, text=True)
+        self.assertEqual(old.returncode, 2, "the engine refuses the question without the config")
+        self.assertIn("--plan needs --settings-file", old.stderr)
+        self.assertNotIn("devices", old.stdout)
+        new = subprocess.run([sys.executable, str(SCRIPT), "--plan", "--settings-file", str(self.cfg), "--json"],
+                             capture_output=True, text=True)
+        self.assertEqual(new.returncode, 0, new.stderr)
+        plan = json.loads(new.stdout)
+        self.assertIn("must_bytes", plan["devices"][0], "the answer carries the must-stay part")
+
+    def test_the_plan_question_is_asked_with_the_config_and_the_engines_own_environment(self):
+        """(what _ask_plan_cards runs: --settings-file from the spawn's argv, the spawn's environment - the config's
+        cards in it - and its own folder)."""
+        spawn = (self.eng.spawn[0], self.eng.spawn[1], self.eng.spawn[2], self.eng.spawn[3],
+                 {"CUDA_VISIBLE_DEVICES": "2,5"}, False, None)
+        self.eng.spawn = spawn
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen["cmd"], seen["env"], seen["cwd"], seen["stdin"] = cmd, kw.get("env"), kw.get("cwd"), kw.get("stdin")
+            raise SV.subprocess.TimeoutExpired(cmd, 1)
+
+        with mock.patch.object(SV.subprocess, "run", fake_run):
+            self.assertIsNone(self.svc._plan_cards())
+        self.assertEqual(seen["cmd"], [str(spawn[0]), "--plan", "--settings-file", str(self.cfg), "--json"],
+                         "the question is the setup's own (saguaro.py's plan_verdict)")
+        self.assertEqual(seen["env"], spawn[4], "the engine's own environment: the config's cards in it")
+        self.assertEqual(seen["cwd"], spawn[2])
+        self.assertIs(seen["stdin"], SV.subprocess.DEVNULL)
+        self.svc._plan_need_key = None                    # (the timeout's empty answer is not cached away)
+
+    def test_a_config_the_command_names_nothing_is_no_wait(self):
+        """(an engine spawned without --settings-file: no config for the plan to read - today's start, the card
+        held or not)."""
+        args = [a for a in self.eng.spawn[1] if a not in ("--settings-file", str(self.cfg))]
+        self.eng.spawn = (self.eng.spawn[0], args, *self.eng.spawn[2:])
+        self.hold()
+        self.assertIsNone(self.svc._plan_cards())
+        self.svc._check_card_room()                       # (no CardInUse: nothing to measure against)
+
+    # ---- what is compared: the must-stay part, card by card --------------------------------------------
+
+    # @rule MEM-9
+    def test_the_must_stay_part_is_compared_and_the_room_the_experts_would_take_is_not(self):
+        """Step 2: the plan's need is not a figure a healthy machine can be waited on - a card whose must fits but
+        whose need does not loads now, where the old code (which compared the whole need) waited for ever."""
+        os.environ["SAGUARO_FAKE_PLAN_MIB"] = str(CARD_MIB)        # the need: the card's whole
+        os.environ["SAGUARO_FAKE_PLAN_MUST_MIB"] = "8192"          # the must-stay part: 8 GiB of it
+        self.hold(free_mib=10000)                                  # 10 GiB free: the must fits, the need does not
+        cards = self.svc._plan_cards()
+        self.assertEqual([c["must_mib"] for c in cards], [8192], cards)
+        self.svc._check_card_room()                                # (no CardInUse: the load starts)
+        items, errors, th, cancel = self.run_request(self.tok.encode("hi"))
+        th.join(60)
+        self.assertFalse(th.is_alive())
+        self.assertFalse(errors, errors)
+        self.assertTrue(self.eng.alive(), "the load started: the experts' room is never waited for")
+
+    def test_a_card_that_can_never_hold_its_must_is_not_waited_for(self):
+        """Step 3: a card whose must-stay part is over its own capacity can never hold the load - waiting cannot
+        help, and the start's own line speaks (D-041: over-allocation is reported, never refused)."""
+        os.environ["SAGUARO_FAKE_PLAN_MUST_MIB"] = str(CARD_MIB + 4096)
+        self.hold()
+        self.svc._check_card_room()                                # (no CardInUse)
+        items, errors, th, cancel = self.run_request(self.tok.encode("hi"))
+        th.join(60)
+        self.assertFalse(th.is_alive())
+        self.assertFalse(errors, errors)
+        self.assertTrue(self.eng.alive())
+
+    def test_the_plan_s_device_is_the_card_the_environment_names(self):
+        """(the engine's device 0 is CUDA_VISIBLE_DEVICES' first, not the driver's 0: a two-card run's plan is
+        priced per card and read per card)."""
+        idx = self.svc._plan_card_index
+        self.assertEqual(idx(0, {"CUDA_VISIBLE_DEVICES": "2,5"}), 2)
+        self.assertEqual(idx(1, {"CUDA_VISIBLE_DEVICES": "2,5"}), 5)
+        self.assertEqual(idx(0, {"HIP_VISIBLE_DEVICES": "1"}), 1)
+        self.assertEqual(idx(0, {}), 0, "no variable: the engine sees every card in the driver's order")
+        self.assertIsNone(idx(3, {"CUDA_VISIBLE_DEVICES": "2,5"}), "a device past the list is no card")
+        self.assertIsNone(idx("x", {}))
+
+    def test_the_free_figure_counts_what_this_server_s_own_engine_gives_back(self):
+        """Step 3: an idle unload's engine is gone but the driver may still list its memory - those bytes are ours,
+        not a foreign process's, and a card they fill is not "held by another program"."""
+        pid = 4242
+        saved = self.eng.proc
+        self.addCleanup(setattr, self.eng, "proc", saved)
+        self.eng.proc = FakeProc(pid)
+        os.environ["SAGUARO_FAKE_PLAN_MUST_MIB"] = "8192"
+        self.svc._plan_need_key = None
+        self.svc.telemetry = FakeTelemetry(free_mib=1024, ours_mib=8192, pid=pid)
+        self.assertEqual(self.svc._cards_free_mib(), {0: (1024 + 8192, CARD_MIB)})
+        self.svc._check_card_room()                       # (ours gives the card back: 9216 free over the 8192 must)
+        self.svc.telemetry = FakeTelemetry(free_mib=1024, pid=pid)
+        with self.assertRaises(CardInUse):
+            self.svc._check_card_room()                   # (a foreign process holds it: the card is short)
+
+    def test_the_plan_answer_without_a_must_field_is_no_wait(self):
+        """(an engine whose planner predates devices[].must_bytes: no wait - the additive field is what is read)."""
+        old = mock.Mock(returncode=0,
+                        stdout=json.dumps({"valid": True,
+                                           "devices": [{"id": 0, "need_bytes": 1 << 30, "have_bytes": 2 << 30}]}))
+        self.hold()
+        with mock.patch.object(SV.subprocess, "run", mock.Mock(return_value=old)):
+            self.assertIsNone(self.svc._plan_cards())
+            self.svc._check_card_room()                   # (no CardInUse: the old engine's plan says nothing)
+        self.svc._plan_need_key = None
+
+    # ---- the shape: the stand-in answers exactly like the real engine ----------------------------------
+
+    def test_the_stand_in_answers_the_recorded_real_answer_s_shape(self):
+        """Step 5: the fake engine must answer exactly like the real one - the recorded answer of a real engine's
+        `--plan --settings-file <config> --json --facts <recorded cards>` (serve/fixtures/mem_plan_real.json) is
+        the fixture.  The old stand-in answered {"need_mib": N}, a shape no real engine has: that is why the old
+        tests passed while the wait never started."""
+        self.assertTrue(RECORDED.is_file(), f"the recorded real answer is missing ({RECORDED})")
+        real = json.loads(RECORDED.read_text(encoding="utf-8"))
+        r = subprocess.run([sys.executable, str(SCRIPT), "--plan", "--settings-file", str(self.cfg), "--json"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        fake = json.loads(r.stdout)
+        self.assertEqual(shape(fake), shape(real),
+                         "the stand-in's answer and the real engine's do not carry the same keys")
+        self.assertIn("must_bytes", fake["devices"][0])
+        self.assertNotIn("need_mib", fake, "the old, invented shape is gone")
+
+    @unittest.skipUnless(_REAL_EXE, "the real engine is not built here (SAGUARO_REAL_ENGINE=<path to saguaro-qfn>)")
+    def test_the_real_engine_answers_the_plan_the_same_way(self):
+        """(the real binary when it is there: the recorded answer re-recorded from it, and the stand-in's shape
+        against it.  `--facts` is the recorded machine, so this needs no GPU and no driver - the planner is pure
+        arithmetic over the config and the facts, which is why it is testable at all)."""
+        facts = ROOT / "serve" / "fixtures" / "mem_plan_real_facts.json"
+        pack = Path(self.tmp.name) / "pack" / "full"
+        pack.mkdir(parents=True)
+        (pack / "index.txt").write_text(RECORDED_PACK_INDEX, encoding="utf-8")
+        cfg = Path(self.tmp.name) / "recorded.json"
+        cfg.write_text(json.dumps({"args": ["--max-context", "32768", "--batch", "1", "--pack", str(pack)]}),
+                       encoding="utf-8")
+        with mock.patch.object(SV.subprocess, "Popen", self.real_popen):    # (not the stand-in's start)
+            r = subprocess.run([_REAL_EXE, "--plan", "--settings-file", str(cfg), "--json", "--facts", str(facts)],
+                               capture_output=True, text=True, timeout=300)
+            f = subprocess.run([sys.executable, str(SCRIPT), "--plan", "--settings-file", str(cfg), "--json"],
+                               capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        real = json.loads(r.stdout)
+        self.assertEqual(real, json.loads(RECORDED.read_text(encoding="utf-8")),
+                         "the real engine no longer answers what was recorded (the fixture is stale)")
+        self.assertEqual(f.returncode, 0, f.stderr)
+        self.assertEqual(shape(json.loads(f.stdout)), shape(real),
+                         "the stand-in's answer and the real engine's do not carry the same keys")
+
+    # ---- the wait itself --------------------------------------------------------------------------------
 
     # @rule MEM-9
     # @rule SCHED-11
@@ -212,6 +447,16 @@ class UnloadedWait(unittest.TestCase):
             self.assertEqual(out["error"].get("code"), "wait_expired")
         self.assertGreaterEqual(time.monotonic() - t0, 0.4)
         self.assertFalse(self.log.exists(), "nothing loaded while the card is held")
+
+    def test_an_ollama_body_s_max_wait_s_is_the_deadline_too(self):
+        # (PLAN-wait-for-card-real step 4: /api/chat and /api/generate honour max_wait_s in the body as well -
+        # docs/USING.md says every route does; the Ollama bodies went through without it)
+        from serve import model_api
+        for body in ({"messages": [{"role": "user", "content": "hi"}], "max_wait_s": 3},
+                     {"prompt": "hi", "max_wait_s": "3"}):
+            out = model_api.chat_to_openai(body) if "messages" in body else model_api.generate_to_openai(body)
+            self.assertEqual(out["max_wait_s"], body["max_wait_s"], body)
+        self.assertNotIn("max_wait_s", model_api.chat_to_openai({"messages": []}))
 
     def test_a_request_after_an_idle_unload_waits_too(self):
         # (the story as it happens: the model was loaded and the idle unload ended it - the card held, the next

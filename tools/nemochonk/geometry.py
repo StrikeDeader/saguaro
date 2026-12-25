@@ -195,3 +195,32 @@ NANO_PARAMS = {
 
 def nano(with_mtp: bool = True) -> Geometry:
     return from_params(NANO_PARAMS, with_mtp)
+
+
+# Mistral 5 Flash (NemoChonk-Flash-422B-A24B) at the tiny fixture's scale: the real file's 52-block
+# block map (ref/PLAN-nemochonk.md 3F, re-derived from the GGUF headers) at the tiny model's dimensions,
+# plus the two config values Flash's files carry that Nano's do not - the GDP decay floor
+# ssm.decay_min = -20 and the router bias in logit space. The block map: the 12 DSA blocks (every one
+# also MoE) at 3, 7, 11, 15, 19, 23, 27, 32, 36, 40, 44, 48; the dense FFN at 0, 1, 50, 51; the 12
+# FFN-less GDP blocks at 2, 6, 10, 14, 18, 22, 26, 31, 35, 39, 43, 47; the other 24 GDP blocks carry
+# MoE; MTP = blk.52. 92 sublayers = 40 GDP + 12 DSA mixers and 36 MoE + 4 dense FFN sublayers: no job
+# may assume 40 blocks, and the roles below are what the fixture's file carries (the role-map test).
+FLASH_PARAMS = {
+    "dim": 128, "n_layers": 92, "head_dim": 64, "hidden_dim": 256, "n_heads": 4, "n_kv_heads": 1,
+    "norm_eps": 1e-05, "vocab_size": 256, "tied_embeddings": False, "max_position_embeddings": 4096,
+    "dsa": {"topk": 8, "n_heads": 4, "head_dim": 32, "norm_eps": 1e-06},
+    "moe": {"num_experts": 16, "num_experts_per_tok": 4, "routed_scale": 3.16, "expert_hidden_dim": 96,
+            "num_shared_experts": 1, "expert_latent_dim": 64, "renorm_strategy": "NORMALIZED_SIGMOID",
+            "router_bias_space": "logit"},
+    "mtp": {"n_layers": 1, "depth": 3, "is_moe": True, "norm_strategy": "megatron", "shortcut_moe": True,
+            "dsa": {"topk": 8, "n_heads": 4, "head_dim": 32, "norm_eps": 1e-06}},
+    "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-",
+    "squared_relu_tanh_clamp_scale": 16.0,
+    "gdp": {"n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4,
+            "decay": {"activation": "softplus", "lower_bound": -20.0}, "num_householder": 3},
+    "residual": {"wide_residual": {"num_residuals": 3, "retention": {"init": 0.999, "max_forget": 0.1}}},
+}
+
+
+def flash() -> Geometry:
+    return from_params(FLASH_PARAMS)

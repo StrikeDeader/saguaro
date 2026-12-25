@@ -26,6 +26,12 @@
 namespace nemochonk::kernels {
 
 /// Geometry of one GDP layer.  Nano: d = 128, h = 24, v = 64, r = 3, conv = 4.
+///
+/// F3 (PLAN-nemochonk-flash 4F row N0.3): every field is an hparam of the file, never a constant of a
+/// particular model - d = ssm.state_size, h = ssm.group_count, v = ssm.inner_size / ssm.time_step_rank,
+/// conv = ssm.conv_kernel, r = params.json's num_householder (the one value the GGUF does not carry).  A
+/// loaded file's numbers reach the kernels through loader/layer_shapes.hpp's gdp_shapes(); the two named
+/// Configs below are the shipped geometries, and gdp_channels() is the q + k + v width the conv runs over.
 struct GdpShapes {
     int64_t d = 0;     ///< qk_head_dim: the state's contracted axis (q/k rows), 128
     int64_t h = 0;     ///< heads; q, k and v share one head count, 24
@@ -33,6 +39,9 @@ struct GdpShapes {
     int64_t r = 0;     ///< householder updates per token, 3
     int64_t conv = 0;  ///< causal conv kernel size, 4
 };
+
+inline constexpr GdpShapes kGdpNano{128, 24, 64, 3, 4};     ///< 24 heads, 16,896 conv channels
+inline constexpr GdpShapes kGdpFlash{128, 40, 64, 3, 4};    ///< 40 heads, 28,160 conv channels
 
 inline int64_t gdp_channels(const GdpShapes& s) { return s.h * s.d + s.r * s.h * (s.d + s.v); }
 inline int64_t gdp_state_elems(const GdpShapes& s) { return s.d * s.h * s.v; }   ///< per row
@@ -67,7 +76,9 @@ void gdp_beta_gate(float* beta, int64_t n, void* stream);
 ///   gg    (rows, h)  gdp_step's `decay` input (it forms exp(gg) itself)
 ///
 /// has_floor false applies no clip (the tiny model and Nano ship no decay lower bound); with it, the
-/// value is clipped to [lo, 0] (ref.py clips only when the bound is present and negative).
+/// value is clipped to [lo, 0] (ref.py clips only when the bound is present and negative).  `lo` and
+/// `has_floor` are the file's own ssm.decay_min - absent in Nano's files (no clip), -20.0 in Flash's
+/// (clip to [-20, 0]); F3 reads it from the metadata through layer_shapes.hpp's decay_floor().
 void gdp_decay_prep(float* gg, const float* raw, const float* dt_bias, const float* a_log, int64_t rows,
                     int64_t h, double lo, bool has_floor, void* stream);
 

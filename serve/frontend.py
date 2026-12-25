@@ -49,6 +49,55 @@ class GenerationTag(jinja2.ext.Extension):
 QWEN4_EFFORT = {"low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh"}
 
 
+# PLAN-nc-preserve-thinking: a client's preserve_thinking (chat_template_kwargs {"preserve_thinking": false}) - which
+# past turns' reasoning a request leaves in.  QFN is the reference (tools/qwen4/chat_template.jinja:175): "with
+# preserve_thinking=false, reasoning survives only on and after the last user turn".
+def preserve_thinking_mode(value) -> str:
+    """A client's preserve_thinking -> "keep" / "drop" / "none": absent, None, true or the word "keep" keep every
+    past turn's reasoning (the default - the prompt's prefix, and with it the engine's cache, holds); false or the
+    word "drop" leaves out every past turn's reasoning but the last user message's on and after, as QFN's template
+    does it; "none" leaves out every past turn's reasoning (the plan's step 2, for very long agent runs - only on
+    request, never a default).  Anything else is a ValueError with plain words - the server answers 400 with them."""
+    if value is None or value is True:
+        return "keep"
+    if value is False:
+        return "drop"
+    if isinstance(value, str):
+        word = value.strip().lower()
+        if word in ("keep", "true"):
+            return "keep"
+        if word in ("drop", "false"):
+            return "drop"
+        if word == "none":
+            return "none"
+    raise ValueError(f"unsupported preserve_thinking value: {value!r}, expected true, false or none")
+
+
+def drop_past_thinking(messages: list[dict], mode: str) -> list[dict]:
+    """The messages with their past turns' reasoning left out: mode "drop" does it as tools/qwen4/chat_template.jinja
+    does it with preserve_thinking=false (QFN is the reference, quoted at preserve_thinking_mode) - the reasoning of
+    the turns after the last user message stays, no user message, all of it (serve/qwen4_encoding.py's own words: "A
+    tool or system message does not begin a new user task.  With no user turn, retain all reasoning rather than
+    guessing a history boundary"); mode "none" leaves out every past turn's reasoning (the plan's step 2).  Pictures,
+    tool calls and tool results are untouched; the messages the caller sent are not modified."""
+    if mode not in ("drop", "none"):
+        raise ValueError(f"preserve_thinking mode {mode!r} is not one to drop by")
+    last_user = -1
+    if mode == "drop":
+        for i, m in enumerate(messages):
+            if m.get("role") == "user":
+                last_user = i
+    out = list(messages)
+    for i, m in enumerate(out):
+        if m.get("role") == "assistant" and (mode == "none" or i < last_user) \
+                and ("reasoning_content" in m or "reasoning" in m):
+            m = dict(m)
+            m.pop("reasoning_content", None)
+            m.pop("reasoning", None)
+            out[i] = m
+    return out
+
+
 class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 
@@ -116,6 +165,14 @@ class ChatTemplate:
             # (its template keeps a past turn's reasoning: it renders a past turn's reasoning_content as
             # [THINK] ... [/THINK] ahead of the turn, the history goes back as the model wrote it)
             self.keeps_thinking = True
+        # PLAN-nc-preserve-thinking: which preserve_thinking modes this model's renderer honours - /health's entry,
+        # and Service.prepare's report for the modes it does not (an ignored option is never silence).  keep is the
+        # default for every template; a template that reads preserve_thinking honours the false itself (Qwen4's is
+        # the reference) and "none" is served by drop_past_thinking (every past turn's reasoning out, then the false
+        # for the shape); NemoChonk's template has no switch of its own, so render() leaves the reasoning out for it
+        # in both modes; the others honour none but keeping.
+        self.preserve_thinking_modes = ("keep", "drop", "none") if (self.mistral5 or "preserve_thinking" in self.source) \
+            else ("keep",)
         # ERNIE-5.5-Flash (tools/ds4/ernie55_chat_template.jinja): rendered by baidu's own renderer
         # (serve/ernie55_encoding.py); <ernie:think> reasoning, tool calls in <ernie:tool_call> invoke blocks
         # (OutputParser(ernie=True)); reasoning_effort low / medium / high, thinking off its closed think block
@@ -187,6 +244,16 @@ class ChatTemplate:
         if kwargs.get("reasoning_effort") == AUTO:
             kwargs.pop("reasoning_effort")
             name = None
+        # PLAN-nc-preserve-thinking: as render() does - the encoder reads the switch (Qwen4's own rule for the
+        # false; "none", which has no word in QFN's, leaves out every past turn's reasoning first); a mode this
+        # model does not honour is the default (Service.prepare said so and stripped it)
+        mode = preserve_thinking_mode(kwargs.pop("preserve_thinking", None))
+        if mode != "keep" and mode not in self.preserve_thinking_modes:
+            mode = "keep"
+        if mode in ("drop", "none"):
+            kwargs["preserve_thinking"] = False
+            if mode == "none":
+                messages = drop_past_thinking(messages, "none")
         kwargs = self._qwen4_kwargs(kwargs, name, add_generation_prompt)
         from serve.qwen4_encoding import Qwen4ChatEncoder
         extra = {"preserve_thinking": kwargs["preserve_thinking"]} if "preserve_thinking" in kwargs else {}
@@ -200,6 +267,15 @@ class ChatTemplate:
         if kwargs.get("reasoning_effort") == AUTO:   # "auto": the model's own default - the template is told nothing
             kwargs.pop("reasoning_effort")
             name = None
+        # PLAN-nc-preserve-thinking: a client's preserve_thinking (chat_template_kwargs).  "keep" (the default)
+        # changes nothing; "drop" leaves out every past turn's reasoning but the last user message's on and after
+        # and "none" (the plan's step 2) every past turn's - NemoChonk's template has no switch of its own, so its
+        # branch below drops them there; a template that reads the switch is told the false (its own rule, Qwen4's
+        # the reference), "none" dropped here first.  A mode this model does not honour was already logged and
+        # stripped (Service.prepare); a direct caller gets the default.
+        mode = preserve_thinking_mode(kwargs.pop("preserve_thinking", None))
+        if mode != "keep" and mode not in self.preserve_thinking_modes:
+            mode = "keep"
         if self.deepseek:
             # Pinned, reviewed upstream encoder: keep its roles, tool ordering,
             # namespace semantics, tasks and thinking policy in one implementation.
@@ -298,6 +374,11 @@ class ChatTemplate:
             # low / high / max by the template's own names; "thinking off" is low (there is no "off"), medium and
             # xhigh reach it by the server's map (serve/mistral5_encoding.effort_for); nothing named sets
             # nothing, and the template's own default (high) applies, as it does in the port
+            if mode != "keep":
+                # (PLAN-nc-preserve-thinking: its template keeps a past turn's reasoning as [THINK] ... [/THINK]
+                #  and has no switch of its own - the server leaves the past reasoning out here: false by QFN's
+                #  rule, "none" (the plan's step 2) every past turn's)
+                messages = drop_past_thinking(messages, mode)
             off = kwargs.pop("enable_thinking", True) is False
             level = kwargs.pop("reasoning_effort", None)
             level = name or level
@@ -316,9 +397,24 @@ class ChatTemplate:
             return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                         **kwargs)
         if self.qwen4:
+            if mode in ("drop", "none"):
+                # (PLAN-nc-preserve-thinking: its template and encoder read the switch - Qwen4's own rule for the
+                #  false, the reference the plan names: the turns after the last user message keep theirs; "none"
+                #  (the plan's step 2) has no word in QFN's - there None keeps - so every past turn's reasoning
+                #  goes here first, and the false shapes what is left)
+                kwargs["preserve_thinking"] = False
+                if mode == "none":
+                    messages = drop_past_thinking(messages, "none")
             kwargs = self._qwen4_kwargs(kwargs, name, add_generation_prompt)
             return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                         **kwargs)
+        if mode in ("drop", "none") and "preserve_thinking" in self.source:
+            # (PLAN-nc-preserve-thinking: a template that reads the switch (Qwen3.x's, Ling's) is told the false -
+            #  its own rule for it: the turns after the last query keep their reasoning; "none" (the plan's step 2)
+            #  leaves out every past turn's reasoning here first, as in the qwen4 branch)
+            kwargs["preserve_thinking"] = False
+            if mode == "none":
+                messages = drop_past_thinking(messages, "none")
         off = False
         if self.glm_effort:
             off = kwargs.pop("enable_thinking", True) is False
@@ -749,11 +845,17 @@ def openai_to_messages(req: dict, deepseek: bool = False,
         reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
         effort = req.get("reasoning_effort", reasoning.get("effort"))
         kwargs.update(deepseek_effort_kwargs(effort))
-        for key, value in (req.get("chat_template_kwargs") or {}).items():
+        ctk = req.get("chat_template_kwargs") or {}
+        for key, value in ctk.items():
             if key == "enable_thinking" and not value:
                 kwargs = {"enable_thinking": False}
             elif key == "reasoning_effort" and "enable_thinking" not in kwargs:
                 kwargs.update(deepseek_effort_kwargs(value))
+        # PLAN-nc-preserve-thinking: the vLLM form's preserve_thinking too, after the loop (an enable_thinking
+        # false replaces the kwargs whole); a value that is neither true nor false: the 400, as everywhere
+        # chat_template_kwargs is read - even for a model whose renderer ignores it (Service.prepare says so)
+        if "preserve_thinking" in ctk:
+            kwargs["preserve_thinking"] = preserve_thinking_mode(ctk["preserve_thinking"])
         choice = req.get("tool_choice")
         if tools and choice == "required":
             kwargs["_force_tool"] = ""
@@ -803,11 +905,17 @@ def openai_to_messages(req: dict, deepseek: bool = False,
     reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
     kwargs.update(effort_kwargs(req.get("reasoning_effort") or reasoning.get("effort")))
     # the vLLM / llama.cpp convention: {"chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low"}}
-    for k, v in (req.get("chat_template_kwargs") or {}).items():
+    ctk = req.get("chat_template_kwargs") or {}
+    for k, v in ctk.items():
         if k == "enable_thinking" and not v:
             kwargs = {"enable_thinking": False}
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
             kwargs.update(effort_kwargs(v))
+    # PLAN-nc-preserve-thinking: the same convention's preserve_thinking (false: the past turns' reasoning left out,
+    # QFN's rule), after the loop (an enable_thinking false replaces the kwargs whole); a value that is neither true
+    # nor false: the 400 - even for a model whose renderer ignores it (Service.prepare says so, never silence)
+    if "preserve_thinking" in ctk:
+        kwargs["preserve_thinking"] = preserve_thinking_mode(ctk["preserve_thinking"])
     # "required" / a named function: the answer starts with the call (Service.prepare; from Strata #790)
     if tools and tc == "required":
         kwargs["_force_tool"] = ""
@@ -1444,9 +1552,8 @@ class MinimaxRewriter:
         out = self._plain(rest)
         if self.key is not None:
             out += self._close_value()
-        if self.call is not None:
-            out += "</tool_call>"
-            self.call = None
+        # (an invoke still open at the end is left open for OutputParser.finish, which closes its JSON and marks the
+        #  call incomplete - the way it ends any model's cut-off call; closing it here would hide the cut)
         return out
 
     def _plain(self, s: str) -> str:
@@ -2619,7 +2726,9 @@ class OutputParser:
             out += self._scan()                 # the output ended inside a call that was already announced
             if not self.strict_tools:
                 out += self._close_scan()
-            out.append(Event("tool_call", call=self.scall, complete=not self.strict_tools))
+            # (the model never closed this call's syntax - the output ended inside it: not a complete call, in any
+            #  mode.  The MCP tool loop reads this to refuse a call the output limit cut off.)
+            out.append(Event("tool_call", call=self.scall, complete=False))
             self.buf = ""
             self._reset_scan()
             return out

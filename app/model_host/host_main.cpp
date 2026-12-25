@@ -42,11 +42,16 @@ namespace sm = saguaro::model;
 namespace {
 
 // A pack's general.architecture -> the family that serves it (the families' own spec headers name both).
+// QFN (engines/qfn's two shapes, qwen4exp; PLAN-p4-qfn-model-1 part 1): the family declares and plans
+// on every build; its Model's bind() refuses by name until MU-6's routing unit extracts the engine's
+// host API - the LegacyDriver path (serve/qfn_engine.py) serves QFN until then and until the card
+// gates pass (a build without the qfn_model library answers "no family 'qfn' is registered", as before).
 struct ArchFamily {
     const char* arch;
     const char* family;
 };
-constexpr ArchFamily kArchFamily[] = {{"nemochonk", "nemochonk"}, {"muse-glimmer", "glimmer"}};
+constexpr ArchFamily kArchFamily[] = {{"nemochonk", "nemochonk"}, {"muse-glimmer", "glimmer"},
+                                      {"qwen4exp", "qfn"}};
 
 // The host's RAM, bytes (the machine's facts): sysconf's product on POSIX, GlobalMemoryStatusEx on Windows -
 // the same figure engines/qfn's total_physical_memory reads.

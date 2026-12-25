@@ -184,6 +184,27 @@ class TheRules(unittest.TestCase):
             MC.SETTINGS_HOME.clear()
             MC.SETTINGS_HOME.update(saved)
 
+    def test_two_moved_keys_keep_both_values(self):
+        """(p6-live-config-migrate M1: the second moved key rebuilt the settings block from the config's own
+        settings again, so the first one's value was lost - and _verify did not see it.  Unreachable while
+        SETTINGS_HOME is empty; fixed before it seeds, and _verify now reads every moved key's value back.)"""
+        saved = dict(MC.SETTINGS_HOME)
+        MC.SETTINGS_HOME.clear()
+        MC.SETTINGS_HOME["SAGUARO_TUNE_ON"] = "tuning_like.switch"
+        MC.SETTINGS_HOME["SAGUARO_TUNE_LEVEL"] = "tuning_like.level"
+        try:
+            cfg = {"env": {"SAGUARO_TUNE_ON": "true", "SAGUARO_TUNE_LEVEL": "3"}}
+            new, changes = MC.migrate(cfg, SYNTH)
+            self.assertEqual([c.action for c in changes], ["move", "move"])
+            self.assertEqual(new["settings"], {"tuning_like": {"switch": True, "level": 3}})
+            self.assertEqual(new["env"], {})
+            self.assertEqual(MC._verify(Path("cfg.json"), cfg, new, changes), [])
+            lost = {**new, "settings": {"tuning_like": {"level": 3}}}   # (the first value lost: what the bug did)
+            self.assertTrue(any("SAGUARO_TUNE_ON" in p for p in MC._verify(Path("cfg.json"), cfg, lost, changes)))
+        finally:
+            MC.SETTINGS_HOME.clear()
+            MC.SETTINGS_HOME.update(saved)
+
     def test_a_move_into_a_non_table_is_kept_and_reported(self):
         saved = dict(MC.SETTINGS_HOME)
         MC.SETTINGS_HOME.clear()

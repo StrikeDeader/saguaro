@@ -348,6 +348,23 @@ public:
     bool el_take_for(int s, int64_t tokens);
     void el_give_back_surplus(bool idle);
     size_t el_force_take(size_t mb);
+    /// PLAN-p7-ds4-port-3 (the Broker driver's thin reads/writes over the pool's books - src/ds4/ds4_broker.hpp):
+    /// el_n_devs / el_idle_bytes (the pool's free granule bytes on a card - the Broker's free-bytes source); el_conv_held
+    /// (the bytes s holds on a card - a victim's releasable); el_grow_lack (the bytes the pool lacks past its free list
+    /// to back s to `tokens`); el_surplus (the pool's surplus above max(budget, backed + band) - the tail give-back's
+    /// figure); el_give_back_n / el_take_n (the pool's granules <-> a card's expert tail, the bytes given/taken);
+    /// el_take_releasable (the tail's takeable bytes above its floor); el_claim_geometry (the ClaimBook's sizing: the
+    /// pool's capacity in positions + a position's bytes).  All read or wrap the pool's own books; none adds a device
+    /// call the legacy path does not make.
+    size_t el_n_devs() const;
+    size_t el_idle_bytes(int di) const;
+    size_t el_conv_held(int s, int di) const;
+    size_t el_grow_lack(int s, int di, int64_t tokens) const;
+    size_t el_surplus(int di, size_t band_bytes) const;
+    size_t el_give_back_n(int di, size_t bytes, const char* why);
+    size_t el_take_n(int di, size_t bytes, const char* why);
+    size_t el_take_releasable(int di) const;
+    void el_claim_geometry(int64_t& pool_cells, int64_t& bytes_per_cell) const;
     int64_t seq_pos(int s) const;
     const std::vector<int32_t>& seq_tokens(int s) const;
     /// One token into each of n conversations (distinct, n <= 16, each at its own next position) through the model

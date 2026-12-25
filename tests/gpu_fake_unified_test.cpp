@@ -266,6 +266,53 @@ int main() {
         check(gf::free_device(p) == gf::kSuccess, "free");
     }
 
+    // ---- the VMM family (MANAGER RULING 12-21 Q3; DESIGN-p7-ds4 piece 1 "mem/ owns VMM"): CudaBackend's
+    // virtual-memory shapes run on the fake's driver surface - reserve address space, back it granule at a
+    // time, grant, give it back.  These are the shapes src/ds4/ds4_elastic.hpp carried; they live here now,
+    // and the DS4 elastic pool calls them through a Backend instead of a second implementation.
+    {
+        gf::configure(mac_shape());
+        std::unique_ptr<Backend> backend(make_cuda_backend());
+        bool sup = false;
+        check(backend->vmm_supported(0, &sup) == BackendError::ok && sup, "the fake offers virtual memory");
+        size_t gran = 0;
+        check(backend->vmm_granularity(0, &gran) == BackendError::ok && gran == 2 * M,
+              "the granule is the fake's 2 MiB");
+        // reserve a granule of address space, back it with one granule's chunk, map + grant + give it back
+        void* va = nullptr;
+        check(backend->vmm_reserve(0, gran, 0, &va) == BackendError::ok && va != nullptr,
+              "the reservation takes address space");
+        uint64_t h = 0;
+        check(backend->vmm_create(0, gran, &h) == BackendError::ok && h != 0, "the granule's chunk is created");
+        check(backend->vmm_map(0, va, gran, h) == BackendError::ok, "the chunk maps at the reservation");
+        check(backend->vmm_set_access(0, va, 0, gran) == BackendError::ok, "the run is granted read-write");
+        check(backend->vmm_unmap(0, va, gran) == BackendError::ok, "the mapping goes");
+        check(backend->vmm_release(h) == BackendError::ok, "the chunk is released");
+        check(backend->vmm_addr_free(va, gran) == BackendError::ok, "the address space is given back");
+        // the family is additive: a backend that does not override it refuses, so the platforms without
+        // virtual memory (the Metal build, gfx906, the DS4 route's rejecting observer) are unchanged
+        struct BareBackend final : Backend {
+            BackendError alloc_device(int, size_t, void** ptr) override { *ptr = nullptr; return BackendError::ok; }
+            BackendError free_device(void*) override { return BackendError::ok; }
+            BackendError alloc_host(size_t, bool, void** ptr) override { *ptr = nullptr; return BackendError::ok; }
+            BackendError free_host(void*) override { return BackendError::ok; }
+            BackendError register_host(void*, size_t) override { return BackendError::ok; }
+            BackendError unregister_host(void*) override { return BackendError::ok; }
+            BackendError mem_get_info(int, size_t* f, size_t* t) override { *f = 0; *t = 0; return BackendError::ok; }
+            const char* name() const override { return "bare"; }
+        };
+        BareBackend bare;
+        bool bare_sup = true;
+        check(bare.vmm_supported(0, &bare_sup) == BackendError::unsupported && !bare_sup,
+              "a backend without the family reports no virtual memory");
+        size_t bare_gran = 123;
+        check(bare.vmm_granularity(0, &bare_gran) == BackendError::unsupported && bare_gran == 0,
+              "and no granule");
+        check(bare.vmm_reserve(0, gran, 0, nullptr) == BackendError::unsupported, "no reservation");
+        check(bare.vmm_map(0, nullptr, gran, 1) == BackendError::unsupported, "no mapping");
+        check(bare.vmm_set_access(0, nullptr, 0, gran) == BackendError::unsupported, "no grant");
+    }
+
     std::printf("gpu_fake_unified_test: %d checks OK\n", checks);
     return 0;
 }

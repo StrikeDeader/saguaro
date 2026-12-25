@@ -191,7 +191,9 @@ class TestContextsAndParallel(unittest.TestCase):
                          ["deepseek", "glimmer", "glm", "ling", "minimax", "nemochonk", "qfn", "qwen4"])
         self.assertEqual(set(maya.PARALLEL_FAMILIES), set(families.parallel_families()))
         self.assertEqual(maya.PARALLEL_ENGINE_MAX,
-                         {"glm": (8, "GLM-5.3-Flash's engine takes --parallel 1..8 and its state arenas stop at 8"),
+                         {"glm": (8, "the setup's menu stops at 8 (the product's ceiling until p2-concurrency-above-8); "
+                                     "the engine's own 1..8 cap is gone (PLAN-p7-glm-port-1) - the runtime's admission "
+                                     "is the bound"),
                           "deepseek": (8, "DeepSeek-V4.1-Flash's engine needs a whole number from 1 to 8 for --parallel"),
                           "minimax": (8, "MiniMax-M3.1-Flash's engine clamps --parallel to 8"),
                           "qfn": (32, "Qwen3.8-Flash-Next's batch window holds 8 rows; a layer split runs more in "
@@ -211,12 +213,28 @@ class TestQuantsAndFiles(unittest.TestCase):
         self.assertIs(maya.MODELS, families.describe("glm").MODELS)
         self.assertEqual(list(maya.MODELS),
                          ["Maya-S-v2-IQ2_XXS", "Maya-S24", "Maya-XS-IQ1_S", "Maya-M", "Maya-M-Derisked",
-                          "Maya-L", "EXL3-3.05bpw", "EXL3-4.05bpw", "EXL3-sc_4.10bpw"])
+                          "Maya-L", "UD-IQ1_S", "UD-IQ2_XXS", "UD-IQ3_XXS", "UD-IQ4_XS",
+                          "EXL3-3.05bpw", "EXL3-4.05bpw", "EXL3-sc_4.10bpw"])
         entry = maya.MODELS["Maya-S-v2-IQ2_XXS"]
         self.assertEqual(entry["shards"], 3)
         self.assertEqual(entry["sha256"]["GLM-5.3-Flash-Maya-S-v2-IQ2_XXS-00001-of-00003.gguf"][0],
                          "e56ef50efd71d81ddf6249e08bd2ef5af96ed348c2b7a004491d46168d0ecaa7")
         self.assertEqual(entry["vision"]["mmproj"], "mmproj-GLM-5.3-Flash-F16.gguf")
+        # (PLAN-glm-unsloth-prep A1/A2/A4: unsloth's UD ladder - pinned to the repo's revision, every shard's sha256
+        #  from the HF tree; off the setup's screen until part B passes (UNLISTED); the default stays Maya-S-v2
+        #  (DEFAULT_QUANT); their vision is unsloth's mmproj-F16 with the tokenizer from the model's own GGUF)
+        self.assertEqual(families.describe("glm").UNLISTED, ("UD-IQ1_S", "UD-IQ2_XXS", "UD-IQ3_XXS", "UD-IQ4_XS"))
+        self.assertEqual(families.describe("glm").QUANTS["default"], "Maya-S-v2-IQ2_XXS")
+        self.assertEqual(families.describe("glm").DEFAULT_QUANT, "Maya-S-v2-IQ2_XXS")
+        ud = maya.MODELS["UD-IQ2_XXS"]
+        self.assertEqual((ud["repo"], ud["revision"], ud["folder"], ud["shards"]),
+                         ("unsloth/GLM-5.3-Flash-GGUF", "a38483c8cd5df544f53d70fb281afe97369d5ab6", "UD-IQ2_XXS", 4))
+        self.assertEqual(ud["download_gb"], 101.8)
+        self.assertEqual(ud["sha256"]["GLM-5.3-Flash-UD-IQ2_XXS-00001-of-00004.gguf"],
+                         "337870cefce5fb34b2aa3ade54a0fbf61676697f7f9a906670c20edde74561f4")
+        self.assertEqual(ud["vision"]["mmproj"], "mmproj-F16.gguf")
+        self.assertEqual(ud["vision"].get("vocab_from"), "model")   # (the tokenizer from the user's own GGUF)
+        self.assertNotIn("vocab", ud["vision"])                     # (no Maya file for a UD install)
 
     def test_dflash2_drafter(self):
         self.assertEqual(maya.DFLASH,

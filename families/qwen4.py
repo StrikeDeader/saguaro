@@ -376,7 +376,9 @@ def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda",
     experts = w - dense
     room = sum(c - need for c in cards)
     out["expert_room_gib"] = round(max(0.0, room), 1)   # (the auto-sized cache's room: what the engine's give path
-    #  may evict experts for when a conversation's K/V needs the VRAM - paul-kv-giveway-164k step 5)
+    #  may evict experts for when a conversation's K/V needs the VRAM - paul-kv-giveway-164k step 5.  The engine
+    #  makes the cache at load AFTER the card's slot budget, so the setup's slot check prices the room minus the
+    #  budget - saguaro.py's qwen4_give_room_mib, as write_config_qfn prices its own.)
     eg = engram_gib(key, quant)
     tier = max(0.0, ram_gb - RAM_SPARE_GB)
     least = min_ram_gib(quant)       # (the 64K floor: the least that runs at all, measured; a longer context asks the menu)

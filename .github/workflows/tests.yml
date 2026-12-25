@@ -48,6 +48,12 @@ jobs:
       #  strata::mem_route and left the expiring allowlist in P2; the tools discover below runs the lint's own test too)
       - name: No raw allocation under engines/ outside the ledger's boundary (CPU only)
         run: '"$RUNNER_TEMP/venv/bin/python" tools/lint/raw_alloc.py'
+      # (PLAN-p1-stdout-swap item 2 / PLAN-stdout-lint-141: the engine's stdout carries only protocol lines -
+      #  the engines' mains write through the protocol writer, the legacy files sit on the expiring allowlist,
+      #  and the test programs that print by design ride the lint's own rule; the tools discover below runs the
+      #  lint's own test too)
+      - name: No direct stdout write in the engines outside the protocol writer (CPU only)
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/lint/stdout_lint.py'
       # (#31: the Windows SDK's macros - far, small, pascal, ERROR ... - replace an identifier of that name in a Windows
       #  build; no runner here compiles for Windows on every push, so tools/check_win_macros.py reads the sources)
       - name: No Windows SDK macro word used as an identifier in the Windows-compiled sources (CPU only)

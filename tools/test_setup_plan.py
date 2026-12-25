@@ -156,6 +156,32 @@ class PlanCards(unittest.TestCase):
         self.assertIn("cards could not be read", why)
 
 
+class PlanJsonScan(unittest.TestCase):
+    """_plan_json reads the verdict out of an engine's answer without slicing it at every brace: a verbose
+    engine's answer made the scan quadratic (p3-update-check L2).  The decoder gets the whole answer, however
+    many objects stand before the verdict."""
+
+    def test_the_verdict_is_the_first_object_that_names_it(self):
+        text = 'INFO one\n{"note": "x", "deep": {"a": 1}}\nmore\n{"valid": true, "shortfall": 3}'
+        self.assertEqual(maya._plan_json(text), {"valid": True, "shortfall": 3})
+        self.assertEqual(maya._plan_json('{"valid": true}'), {"valid": True})
+        self.assertIsNone(maya._plan_json("no verdict here"))
+
+    def test_the_decoder_gets_the_whole_answer_at_every_brace(self):
+        text = 'a {"note": "x"} b {"also": {"deep": 1}} c\n{"valid": true}'
+        seen = []
+        real = json.JSONDecoder.raw_decode
+
+        def spy(self, s, idx=0):
+            seen.append(len(s))
+            return real(self, s, idx)
+
+        with patch.object(json.JSONDecoder, "raw_decode", spy):
+            maya._plan_json(text)
+        self.assertTrue(seen, "the scan runs")
+        self.assertEqual(set(seen), {len(text)})   # (the whole answer, not a slice per brace)
+
+
 class Check(unittest.TestCase):
     """setup_plan_check against the fake engine: what it says, what it writes and what it asks."""
 

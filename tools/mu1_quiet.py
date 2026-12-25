@@ -6,7 +6,7 @@ The method (the manager's ruling 12-20, recorded in the Mac's REPORT-mac-mu-fixe
 from the first method - the one that read the ledger and the footprint whenever the step came):
   * a point is read only at a QUIET moment: QUIET_S (8) seconds with no arena or K/V movement in the engine log
     (a give that RAN, a regrow, a refill, a give-way, a K/V growth or give-back - gives that ran, never asks
-    posted: the MAC NOTE's warn storm posts mem.pressure_mac_give every 2 s while the drain declines, and
+    posted: the MAC NOTE's warn storm posts mem.pressure_mac_ask every 2 s while the drain declines, and
     counting a posted ask as movement would void every point) AND the external footprint steady within 64 MiB
     over 3 s - the footprint check catches a refill still reading past its log line.  8 s is two whole report
     cycles (2 x 2.75 s) after the last movement plus margin.  The wait is bounded (240 s); a point with no
@@ -62,7 +62,7 @@ MU1_NEVER = 1e9          # (the sentinel for "no movement line ever": p3lib's qu
 
 # A movement line: a give that RAN (mem.unified_give - the drain's), a regrow, a refill, a give-way, a K/V
 # growth or give-back, a coalesce, a clear, a kv_yield, a held prompt's buffers.  A POSTED ASK is not movement:
-# mem.pressure_mac_give is the line the monitor posts when it asks (pressure.hpp), which the drain may decline
+# mem.pressure_mac_ask is the line the monitor posts when it asks (pressure.hpp), which the drain may decline
 # (unified_drain.hpp's gates) - the MAC NOTE (PLAN-p3-mu1-quiet-point): macOS can sit in warn posting asks
 # every 2 s that the drain declines, and counting posted asks would void every quiet point.  (p3lib-mufix.py's
 # quiet counted the posted ask too - the pre-note method the note corrects; the ran give's mem.unified_give

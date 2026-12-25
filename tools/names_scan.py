@@ -901,7 +901,8 @@ DOC_ROW = re.compile(r'^\|\s*`(SAGUARO_[A-Za-z0-9_]+)`\s*\|([^|]*)\|(.*)\|\s*$',
 # DEAD, verified by hand: documented or set, and read nowhere.  1.4 deleted all nine (p6-delete-names, per
 # ref/DELETIONS-FOR-KEN.md): the rows whose names died with them are gone from docs/SETTINGS.md and
 # serve/server.py's DELETED_ENV_NAMES names each once at load.  SAGUARO_OFFLINE's two writes (offline.py's
-# OFFLINE_ENV, serve/qfn_engine.py's ImportError fallback) went with them.  The ledger stays: a name here the tree reads again is a review
+# OFFLINE_ENV, serve/qfn_engine.py's ImportError fallback) went with them.  p7-glm-port-1 added
+# SAGUARO_GLM_BESIDE_STREAM (the plan's deletion: ref/ARCH-saguaro.md 19, only 'on' remains).  The ledger stays: a name here the tree reads again is a review
 # (tools/names_check.py fails on it), and the CSV carries the nine rows until then.
 DEAD_NAMES = {
     "SAGUARO_ALLOWED_HOSTS":
@@ -909,6 +910,11 @@ DEAD_NAMES = {
     "SAGUARO_DROP_CACHE_ON_EXIT":
         "read nowhere - deleted in 1.4; the stale hint (engines/qfn/src/core/expert_source.cpp's page_cache_hint) "
         "and its test's substring check were fixed with it, the SETTINGS.md row is gone",
+    "SAGUARO_GLM_BESIDE_STREAM":
+        "read nowhere - deleted in p7-glm-port-1 as the plan says (ref/ARCH-saguaro.md 19: only 'on' remains, "
+        "read-beside is the host's decision via the ModelSpec's caps.read_beside); the engine's gate "
+        "(prefill_beside_ok) admits every part now, the SETTINGS.md row is gone, serve/server.py's "
+        "DELETED_ENV_NAMES names it",
     "SAGUARO_KEEP_EMPTY_TURNS":
         "read nowhere - deleted in 1.4; the SETTINGS.md row is gone, serve/server.py's DELETED_ENV_NAMES names it",
     "SAGUARO_NO_PRESET":

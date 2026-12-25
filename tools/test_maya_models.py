@@ -34,6 +34,8 @@ class ModelChoice(unittest.TestCase):
         for q in ("GLM-5.3 · Maya-S:", "GLM-5.3 · Maya-S24:", "GLM-5.3 · Maya-M:", "GLM-5.3 · Maya-M-Derisked:",
                   "GLM-5.3 · Maya-L:"):   # (the model first, the tier: maya_quants)
             self.assertIn(q, text)
+        self.assertNotIn("UD-IQ", text)   # (unsloth's UD ladder stays off the setup's screen until part B passes:
+        #  families/glm.py's UNLISTED, PLAN-glm-unsloth-prep A4 - the review's nit 4's direct pin)
 
     def test_maya_m_derisked_downloads_from_its_own_repo_with_mayas_vision_files(self):
         m = maya.MODELS["Maya-M-Derisked"]

@@ -118,6 +118,10 @@ struct Geo {
     bool decay_floor = false;
     double decay_lo = 0;
     int nh = 0, hd = 0, ih = 0, idim = 0, topk = 0;
+    // the squared ReLU's tanh clamp (squared_relu_tanh_clamp_scale): the file's own figure, read at bind -
+    // the loader's validate_geometry refuses any other, so every shipped file lands 16 (the MoE library's
+    // LayerParams::clamp reads the same key); the dense FFN's clamp is this, not a literal
+    float clamp = 16.0f;
     std::vector<loader::Block> blocks;
     int n_trunk = 0;
     bool has_mtp = false;

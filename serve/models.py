@@ -982,9 +982,9 @@ def _apply(cfg: dict, settings: dict) -> dict:
         conf = _dec(s, "dspark_conf", 0, 1, "Draft confidence")
         args = set_flag(args, "--dspark-conf", f"{conf:g}") if conf is not None else drop_flag(args, "--dspark-conf")
     else:
-        # (GLM --parallel: n conversations at once (SAGUARO_GLM_SEQS); 8 is the engine's own cap -
-        #  src/program/generate.cpp takes 1..8 and glm_multi.cu's arenas stop at 8 - so the menu stops there:
-        #  p2-concurrency-above-8)
+        # (GLM --parallel: n conversations at once (SAGUARO_GLM_SEQS); the engine's own 8-cap is gone -
+        #  PLAN-p7-glm-port-1 - so the menu stopping at 8 is the product's ceiling now (until
+        #  p2-concurrency-above-8), not the engine's bound)
         par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
         args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
         if s.get("draft") not in can["draft"]:

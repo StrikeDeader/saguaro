@@ -23,7 +23,7 @@ set(QFN_METAL "${SAGUARO_ROOT}/engines/qfn/metal")
 
 add_library(ik2_mtl_rt STATIC ${QFN_METAL}/src/mtl_rt.mm)
 # MU-1: QFN's mtl_rt.mm includes mtl_ledger.hpp, which reads the Ledger's headers from runtime/mem/include and
-# (MU-5) the footprint-mode switch from runtime/mem/platform/mac/mac_memory.hpp (engines/qfn/metal/CMakeLists.txt
+# (MU-5) the footprint-mode switch from runtime/mem/platform/mac/mac_memory.hpp (engines/qfn/cmake/backend_metal.cmake
 # adds the same for mtl_rt); PUBLIC so saguaro-ik2-metal sees them too
 target_include_directories(ik2_mtl_rt PUBLIC ${QFN_METAL}/src ${SAGUARO_ROOT}/runtime/mem/include
                            ${SAGUARO_ROOT}/runtime/mem)

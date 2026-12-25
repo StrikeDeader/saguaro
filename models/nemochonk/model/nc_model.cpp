@@ -295,6 +295,7 @@ sm::Status NcModel::bind(const BindInput& in) {
         geo_.C = k::gdp_channels(geo_.gs);
         geo_.decay_floor = g.has_decay_min && g.decay_min < 0;
         geo_.decay_lo = g.decay_min;
+        geo_.clamp = (float) g.relu2_clamp_scale;
         geo_.nh = (int) g.n_heads;
         geo_.hd = (int) g.head_dim;
         geo_.ih = (int) g.idx_heads;
@@ -2031,7 +2032,7 @@ void NcModel::pass(std::vector<Row>& rows, const int32_t* tokens, int T, bool wi
                 } else {
                     ops::matmul(M.up, fin[(size_t) r], up, T);
                 }
-                k::ffn_relu2_clamp(up, (size_t) T * M.up.out, 16.0f, nullptr);
+                k::ffn_relu2_clamp(up, (size_t) T * M.up.out, geo_.clamp, nullptr);
                 if (B.sp_down) {
                     float* const ys[1] = {y[(size_t) r]};
                     B.sp_down->run(up, ys, ld0, T);

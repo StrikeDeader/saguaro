@@ -8,6 +8,9 @@
 // sequential path, the ubatch > 64 rows (#35129's class: a row's answer depends on nothing but its own inputs),
 // the prefill tiles, the dense / sparse rule, the scale and the max-subtraction the checks must be able to see,
 // and the wrong readings the checks must be able to catch.
+//
+// F4 (PLAN-nemochonk-flash 4F row N0.6) adds synth_flash(): the same library at Flash's geometry off the
+// config - 32 query heads over the one 256-wide K/V head, the scale computed by mqa_scale().
 #include "nemochonk/kernels/mqa.hpp"
 #include "nemochonk/ref/fixture.hpp"
 
@@ -374,6 +377,77 @@ static void synth_nano() {
     }
 }
 
+// F4 (PLAN-nemochonk-flash 4F row N0.6): the same library at Flash's MQA geometry off the config - 32 query
+// heads (nemochonk.attention.head_count) over the one 256-wide K/V head, top-2048 unchanged, the score scale
+// mqa_scale(256) = 1 / sqrt(256) = 1/16 computed rather than spelled.  The references are the same f64
+// transcription synth_nano uses, so a head count or a scale baked into the kernel fails here.
+static void synth_flash() {
+    const Config c = kMqaFlash;
+    CHECK(c.heads == 32 && c.dim == 256 && c.topk == 2048, "flash mqa %d %d %d", c.heads, c.dim, c.topk);
+    CHECK(c.scale == mqa_scale(256) && mqa_scale(256) == 0.0625f, "mqa_scale(256) = %g", (double) mqa_scale(256));
+    CHECK(mqa_scale(64) == 0.125f && mqa_scale(128) != 0.0625f, "mqa_scale moves with the dim");
+    CHECK(c.heads != kMqaNano.heads && c.scale == kMqaNano.scale,
+          "the query heads moved with the config but the scale did not (both are the file's)");
+
+    std::mt19937 rng(32256);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const int heads = c.heads, dim = c.dim;
+    const int rows = 3, n = 4200;
+    const int nps[] = {1, 96, 2048};
+    std::vector<float> K((size_t) n * dim), V((size_t) n * dim);
+    for (float& v : K) v = nd(rng);
+    for (float& v : V) v = nd(rng);
+    const Store st = build_store(K.data(), V.data(), n, dim);
+    std::vector<float> Kd((size_t) n * dim), Vd((size_t) n * dim);
+    for (int t = 0; t < n; ++t)
+        dequant_kv_token(st.code.data() + (size_t) t * 2 * dim, st.scale.data() + (size_t) t * 2 * st.nb, dim,
+                         Kd.data() + (size_t) t * dim, Vd.data() + (size_t) t * dim);
+
+    double worst_ref = 0.0, worst_split = 0.0;
+    for (int np : nps) {
+        std::vector<float> q((size_t) rows * heads * dim);
+        for (float& v : q) v = nd(rng);
+        std::vector<int> picks((size_t) rows * c.topk, -1), npv(rows, np);
+        for (int r = 0; r < rows; ++r) random_picks(rng, n, np, picks, (size_t) r * c.topk);
+        std::vector<float> out((size_t) rows * heads * dim);
+        mqa_decode(q.data(), st.code.data(), 2 * dim, st.scale.data(), 2 * st.nb, picks.data(), c.topk, npv.data(),
+                   rows, c, 1, out.data());
+        // the f64 reference over the gathered dequantized rows: the kernel's math, not the store's error
+        std::vector<float> g, ref((size_t) rows * heads * dim);
+        for (int r = 0; r < rows; ++r) {
+            gather_f32(Kd.data(), Vd.data(), dim, dim, picks.data() + (size_t) r * c.topk, np, dim, g);
+            for (int h = 0; h < heads; ++h)
+                ref_attn(q.data() + ((size_t) r * heads + (size_t) h) * dim, g.data(), 2 * dim, g.data() + dim,
+                         2 * dim, np, dim, ref.data() + ((size_t) r * heads + (size_t) h) * dim);
+            const Diff dr = diff(out.data() + (size_t) r * heads * dim, ref.data() + (size_t) r * heads * dim,
+                                 (size_t) heads * dim);
+            worst_ref = std::fmax(worst_ref, dr.rel());
+            CHECK(dr.rel() <= 1e-5, "flash np=%d row %d: %.3g off the f64 reference (bar 1e-5)", np, r, dr.rel());
+        }
+        // the split-K merges land on the sequential path
+        for (int s : {2, 5, 17}) {
+            std::vector<float> outs((size_t) rows * heads * dim);
+            mqa_decode(q.data(), st.code.data(), 2 * dim, st.scale.data(), 2 * st.nb, picks.data(), c.topk,
+                       npv.data(), rows, c, s, outs.data());
+            const Diff d = diff(outs.data(), out.data(), out.size());
+            worst_split = std::fmax(worst_split, d.rel());
+            CHECK(d.rel() <= 1e-6, "flash np=%d splits=%d: %.3g off the sequential path (bar 1e-6)", np, s,
+                  d.rel());
+        }
+        // and the head count is the config's: the same row read at Nano's 16 heads is a different answer
+        Config nano = kMqaNano;
+        std::vector<float> onano((size_t) heads * dim);
+        const std::vector<int> npv1 = {np};
+        mqa_decode(q.data(), st.code.data(), 2 * dim, st.scale.data(), 2 * st.nb, picks.data(), c.topk,
+                   npv1.data(), 1, nano, 1, onano.data());
+        const Diff dn = diff(onano.data(), out.data(), (size_t) heads * dim);
+        CHECK(dn.rel() > 1e-3, "flash: 16 heads give the same answer as 32 (%.3g) - the head count is invisible",
+              dn.rel());
+        std::printf("flash mqa: %d heads x %d, np=%d, ref %.2e, splits %.2e\n", heads, dim, np, worst_ref,
+                    worst_split);
+    }
+}
+
 // ---- the rows dimension (#35129's class) and the prefill tiles: a row's answer depends on nothing but its own
 // inputs, whatever the batch's shape
 static void synth_ubatch() {
@@ -478,6 +552,7 @@ int main() {
         fixtures("mx", 1e-2);
         synth_contracts();
         synth_nano();
+        synth_flash();
         synth_ubatch();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());

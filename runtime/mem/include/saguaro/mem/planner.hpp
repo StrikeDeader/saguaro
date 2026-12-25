@@ -816,8 +816,13 @@ inline std::string to_json(const PlanResult& r) {
       << ",\"devices\":[";
     for (size_t i = 0; i < r.devices.size(); ++i) {
         const DeviceLine& d = r.devices[i];
+        // must_bytes is additive (serve/server.py's card-room wait reads it): the part of the card's line that
+        // must stay in VRAM whatever the room - the weights' share and, on card 0, the vision loan.  need_bytes is
+        // must + the resident K/V window and expert_vram_bytes is what the room left over for the experts, so
+        // neither is a figure a healthy machine can be waited on (MEM-9 / D-038, PLAN-wait-for-card-real step 2).
         s << (i ? "," : "") << "{\"id\":" << d.id << ",\"need_bytes\":" << d.need << ",\"have_bytes\":" << d.have
-          << ",\"expert_vram_bytes\":" << d.expert_vram << ",\"ok\":" << (d.ok ? "true" : "false") << "}";
+          << ",\"must_bytes\":" << d.must << ",\"expert_vram_bytes\":" << d.expert_vram
+          << ",\"ok\":" << (d.ok ? "true" : "false") << "}";
     }
     s << "],\"nodes\":[";
     for (size_t i = 0; i < r.nodes.size(); ++i) {
@@ -832,9 +837,9 @@ inline std::string to_json(const PlanResult& r) {
     if (!r.valid || r.pin_failed) {
         // p3-force UPDATE 1 (CTX-7, ARCH 5.2a, D-041): the over-allocation report - the verdict's companion,
         // what the config asked, what the machine can guarantee under it, the shortfall per line and a failed
-        // pin (the load line and --update read these).  A valid, unpinned-failed plan carries NONE of them:
-        // the --plan --json bytes of a valid plan are the pre-p3-force's, byte for byte (N3/REVIEW-RESULT:
-        // the feature-off rule - UPDATE 1 has no setting, so "off" is a valid plan).
+        // pin (the load line and --update read these).  A valid, unpinned-failed plan carries NONE of them
+        // (N3/REVIEW-RESULT: the feature-off rule - UPDATE 1 has no setting, so "off" is a valid plan); the one
+        // field a valid plan gained since is devices[].must_bytes, additive and read by no over-allocation path.
         if (!r.valid) s << ",\"overallocated\":true";
         if (r.pin_failed) s << ",\"pin_failed\":true";
         s << ",\"configured\":{\"g\":" << r.configured.g << ",\"context\":" << r.configured.context << "}"

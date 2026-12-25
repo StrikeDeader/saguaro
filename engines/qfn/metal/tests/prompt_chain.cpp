@@ -17,11 +17,24 @@
 // Every dense matrix is dequantized to fp16 (dq_f16) once a chunk, before its GEMM.  After the last chunk: the final
 // HC read and the LM head on the LAST row only (the decode kernels: gr_norm / gr_down / gr_up, GEMV, argmax).
 // Left out: the PLE path and the MTP draft.
+//
+// The model loads through the ENGINE's path (PLAN-mac-chain-tools): model_file.hpp's container, the mapping
+// wrapped in overlapping chunks when the shard is bigger than one Metal buffer (chain_span sizes the
+// overlap; a layer's routed experts bind as one range at their first tensor, chain_moe_rebase), and the
+// kernel wiring (the dq unit per type, the v2 expert tiles and their indirect grids) the engine's own -
+// chain_load.hpp, so this tool and prompt_chain.inc cannot drift apart again.
 #include "coop_probe.h"
+#include "engine/chain_load.hpp"
 #include "engine/model_file.hpp"
 
 using strata::metal_engine::ModelFile;
 using strata::metal_engine::ModelTensor;   // PLAN-p8 item 5: the engine model container (was gguf::File / gguf::Tensor)
+using strata::metal_engine::chain_dq_unit;
+using strata::metal_engine::chain_moe_rebase;
+using strata::metal_engine::chain_span;
+using strata::metal_engine::dn2_tile;
+using strata::metal_engine::gu2_tile;
+using strata::metal_engine::gu2_tn;
 #include "mtl_rt.h"
 #include "ref_quant.h"
 
@@ -52,8 +65,9 @@ struct MmArgs { uint64_t gate_off, up_off, down_off, gu_stride, d_stride; uint32
 struct ArgArgs { uint32_t n_vocab, parts; };
 
 double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
-bool fmt_unit32(int t) { return t == ref::IQ4_XS || t == ref::IQ4_NL; }   // mm_gu2 needs a K chunk >= 32
-int unit_of(int t) { return t == ref::Q2_0 || t == ref::IQ3_S || t == ref::BF16 ? 16 : 32; }
+// (the dq grid's unit per type is chain_dq_unit - the engine's pc_unit_of; this file's own stale copy said
+// IQ3_XXS dequantizes at 32 where the kernel's unit is 16, and the v2 expert tiles are the engine's
+// gu2_tile / dn2_tile with gu2_tn's indirect grid)
 
 }  // namespace
 
@@ -91,7 +105,19 @@ int main(int argc, char** argv) {
         for (size_t o = 0; o < f.file_bytes; o += 16384) s += ((const uint8_t*)f.map)[o];
         std::printf("file touched in %.1f s\n", mtl::now_s() - t0);
     }
-    mtl::Buffer W = cx.wrap(f.map, f.map_bytes);
+    // the engine's way (window.cpp's init): a shard bigger than one Metal buffer is wrapped in overlapping
+    // chunks whose overlap is the largest range bound at one offset (a tensor, or a layer's routed experts
+    // bound together); the n-gram table is out of the span (the host reads it from the SSD)
+    const size_t span = chain_span(f, 48);
+    const uint64_t maxlen = cx.max_buffer_length();
+    if (f.map_bytes > maxlen && span >= maxlen / 2) {
+        std::fprintf(stderr, "%s: cannot wrap %zu bytes: the largest range bound at one offset is %zu bytes, "
+                             "which does not fit the chunks (maxBufferLength %llu)\n",
+                     argv[1], f.map_bytes, span, (unsigned long long) maxlen);
+        return 2;
+    }
+    mtl::Buffer W = cx.wrap(f.map, f.map_bytes, span);
+    if (W.handle == nullptr) { std::fprintf(stderr, "%s: cannot wrap as a Metal buffer\n", argv[1]); return 2; }
     auto T_ = [&](const std::string& name) -> const ModelTensor& {
         const ModelTensor* t = f.find(name);
         if (!t) { std::fprintf(stderr, "missing tensor %s\n", name.c_str()); std::exit(2); }
@@ -149,7 +175,14 @@ int main(int argc, char** argv) {
         return tl3(gu3);
     };
     if (dn_mode.rfind("v3:", 0) == 0) v3_tile(dn_mode, dn3);
-    const bool gu_v3 = gu_mode.rfind("v3:", 0) == 0, dn_v3 = dn_mode.rfind("v3:", 0) == 0;
+    bool gu_v3 = gu_mode.rfind("v3:", 0) == 0, dn_v3 = dn_mode.rfind("v3:", 0) == 0;
+    // the trellis experts (Gyro, type >= 144) have the v2 kernels only (the engine's v3e rule): a v3 probe
+    // on such a file falls back to v2, said once
+    if ((gu_v3 || dn_v3) && T_("blk.0.ffn_gate_exps.weight").type >= 144) {
+        std::fprintf(stderr, "the file's experts are trellis (type %d): the v2 kernels only - the v3 probe falls back\n",
+                     T_("blk.0.ffn_gate_exps.weight").type);
+        gu_v3 = dn_v3 = false;
+    }
     const char* gdn_env = std::getenv("PC_GDN");
     const std::string gdn_mode = gdn_env ? gdn_env : "scanr_4";
     mtl::Buffer qfull = F32(MT * 12288), kcur = F32(MT * 512), vcur = F32(MT * 512), iqr = F32(MT * 512), ikr = F32(MT * 128),
@@ -206,6 +239,7 @@ int main(int argc, char** argv) {
         }
     }
     meta.as<uint32_t>()[2] = gu_v3 ? NFF / (gu3[1] * gu3[3]) : NFF / 64;
+    meta.as<uint32_t>()[11] = NFF / 16;   // (the v2 K-quant gate/up tile: 16 rows, its own indirect grid)
     meta.as<uint32_t>()[5] = dn_v3 ? N / (dn3[1] * dn3[3]) : N / 64;
 
     // ---- the chunk's dispatches
@@ -241,7 +275,7 @@ int main(int argc, char** argv) {
         const int n_in = (int)t.shape[0], n_out = t.shape.size() > 1 ? (int)t.shape[1] : 1;
         DqArgs a{(uint32_t)n_in, (uint32_t)n_out, (uint32_t)ref::row_bytes(t.type, n_in), perm};
         D(P(lib, "dq_f16_" + std::to_string(t.type)), {mtl::Arg::B(W, t.offset), mtl::Arg::B(out, out_off), mtl::Arg::V(a)},
-          (n_in / unit_of(t.type) + 63) / 64, n_out, 64, "dq");
+          (n_in / chain_dq_unit(t.type) + 63) / 64, n_out, 64, "dq");
     };
     auto act16 = [&](const mtl::Buffer& x, const mtl::Buffer& xh, size_t n, const std::string& c) {
         const uint32_t nn = (uint32_t)n;
@@ -427,6 +461,10 @@ int main(int argc, char** argv) {
                       (uint32_t)ref::row_bytes(ed.type, NFF), N, NFF};
             ma.gu_stride = (uint64_t)ma.gu_row * NFF;
             ma.d_stride = (uint64_t)ma.d_row * N;
+            // the layer's routed experts bind as one range at their first tensor (the engine's moe_rebase;
+            // chain_load.hpp) when the wrap is chunked: the offsets above become relative to that base, and
+            // the expert dispatches bind the buffer at it
+            const size_t ebase = chain_moe_rebase(ma.gate_off, ma.up_off, ma.down_off, W.chunks != nullptr);
             const uint32_t ne = N;
             mtl::Dispatch g;
             g.p = P(lib, "mm_gather");
@@ -437,17 +475,16 @@ int main(int argc, char** argv) {
             push(g, "experts");
             mtl::Dispatch gu;
             gu.p = gu_v3 ? P(lib, "mm_gu3_" + std::to_string(eg.type) + "_" + gu3_for(eg.type), mtl::Constants().b(7, k4))
-                         : P(lib, "mm_gu2_" + std::to_string(eg.type) + (fmt_unit32(eg.type) ? "_16_64_32_2" : "_16_64_16_2"),
-                             mtl::Constants().i(5, 0));
-            gu.args = {mtl::Arg::B(W), mtl::Arg::B(XS), mtl::Arg::B(HS), mtl::Arg::B(tiles), mtl::Arg::V(ma)};
+                         : P(lib, "mm_gu2_" + std::to_string(eg.type) + gu2_tile(eg.type), mtl::Constants().i(5, 0));
+            gu.args = {mtl::Arg::B(W, ebase), mtl::Arg::B(XS), mtl::Arg::B(HS), mtl::Arg::B(tiles), mtl::Arg::V(ma)};
             gu.tg[0] = gu_v3 ? 32 * gu3[3] : 64;
             gu.indirect = &meta;
-            gu.ind_off = 2 * 4;
+            gu.ind_off = (!gu_v3 && gu2_tn(eg.type) == 16 ? 11 : 2) * 4;
             push(gu, "experts gu");
             mtl::Dispatch dn;
             dn.p = dn_v3 ? P(lib, "mm_down3_" + std::to_string(ed.type) + "_" + tl3(dn3), mtl::Constants().b(7, k4))
-                         : P(lib, "mm_down2_" + std::to_string(ed.type) + (ed.type == ref::IQ4_NL ? "_16_64_32_2" : "_16_64_16_2"));
-            dn.args = {mtl::Arg::B(W), mtl::Arg::B(HS), mtl::Arg::B(YE), mtl::Arg::B(tiles), mtl::Arg::V(ma)};
+                         : P(lib, "mm_down2_" + std::to_string(ed.type) + dn2_tile(ed.type));
+            dn.args = {mtl::Arg::B(W, ebase), mtl::Arg::B(HS), mtl::Arg::B(YE), mtl::Arg::B(tiles), mtl::Arg::V(ma)};
             dn.tg[0] = dn_v3 ? 32 * dn3[3] : 64;
             dn.indirect = &meta;
             dn.ind_off = 5 * 4;

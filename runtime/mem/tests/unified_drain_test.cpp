@@ -660,6 +660,41 @@ int main() {
         gf::free_device(base);
     }
 
+    // ---- between two chunks of a prompt read: gives and regrows, no idle conversation saved for it --------
+    {
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        seat.arm_ops();
+        void* base = nullptr;
+        check(gf::malloc_device(&base, 6 * M) == gf::kSuccess, "the engine's other bytes take 6");
+        seat.arena.fill(14);
+        seat.pct_now = 15;
+        seat.drain->set_mid_read(true);
+        check(seat.drain->run(PressureRequest{Where::unified, 0, 6 * M, false}) == 6 * M, "mid-read: the arena gives");
+        void* idle = nullptr;
+        void* live = nullptr;
+        check(gf::malloc_device(&idle, 4 * M) == gf::kSuccess, "an idle conversation's K/V (4 MiB)");
+        check(gf::malloc_device(&live, 1 * M) == gf::kSuccess, "1 MiB held, 1 MiB free");
+        seat.idle_kv.push_back(idle);
+        seat.drain->run(PressureRequest{Where::unified, 0, 0, false, HostCause::none, 40 * M});
+        check(seat.drain->kv_yields() == 0 && seat.idle_kv.size() == 1, "mid-read: the idle K/V is left alone");
+        check(seat.arena.retired() == 5 && seat.drain->armed(), "the arena took the free room and the regrow stays armed");
+        seat.drain->set_mid_read(false);
+        seat.tick(5100);
+        check(seat.drain->kv_yields() == 1 && seat.arena.retired() == 1, "the read over: the idle K/V gives, the arena regrows");
+        gf::free_device(live);
+        gf::free_device(base);
+    }
+
+    // ---- the between-chunk gap's own switch (SAGUARO_METAL_CHUNK_GAP): unset = no gap, set = gap ---------------
+    {
+        check(!chunk_gap_on(nullptr), "the gap's switch: unset - no gap");
+        check(!chunk_gap_on(""), "the gap's switch: empty - no gap");
+        check(!chunk_gap_on("0"), "the gap's switch: 0 - no gap");
+        check(chunk_gap_on("1"), "the gap's switch: 1 - the gap");
+        check(chunk_gap_on("2"), "the gap's switch: any nonzero is on");
+    }
+
     // ---- the idle K/V gives back so the arena regrows (the P3 exit's held slots) --------------------------
     {
         gf::configure(mac_shape());

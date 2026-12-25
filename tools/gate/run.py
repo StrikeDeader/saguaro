@@ -69,6 +69,14 @@ does not read the hold) marks the run "disturbed" in the result JSON (hold_unloa
 the verdict can drop or flag it; nothing is reloaded (the caller does that).  tools/gate/hold_unloaded.py is the mechanism; 12-20: a client
 request reloaded production Qwen4 on mangonel two minutes into a Q6_K A/B and every run then failed.
 
+PLAN-settings-quality-page-2 item 2 adds the optional --record PATH (with --record-setting KEY and
+--record-value VALUE): after a measuring gate's result JSON is written, this run's row goes into the
+measurements table the app's "Speed and accuracy" page reads (data/setting-measurements.json) through the
+ONE writer tools/setting_measurements.py's append_row - the gate's own numbers (G2's judge-mode kl_mean and
+floor_mean, G3's compare rows' percentages), the tree stamp as the commit, the result JSON as the source.
+Nothing is typed into a number; the setting, the value and the card class are the operator's, because only
+the operator knows which setting this arm measures.
+
 Nothing here starts a server or runs a card in the tool itself: GS is the checks (its "measurement" is the
 verification), the clock-lock check only READS the clock state - the driver's lock report (`nvidia-smi -q -d
 CLOCK`) first, `llm-gpu-clocks status`'s live-clock CSV as the fallback (PLAN gs-clock-under-load) - and the
@@ -101,6 +109,8 @@ import g2 as G2MOD  # noqa: E402
 import g3 as G3MOD  # noqa: E402
 import g4 as G4MOD  # noqa: E402
 import hold_unloaded as HOLD  # noqa: E402  (PLAN-bench-hold-unloaded: --hold-unloaded's mechanism)
+import setting_measurements as SM  # noqa: E402  (PLAN-settings-quality-page-2 item 2: the measurements
+#  table's schema and its one writer - --record appends this gate run's row through it)
 
 STATUS_FILE = "/tmp/gpu-status"        # the host's card log: one CLAIM line per run (tools/release_gate.py:203)
 CLOCK_CMD_DEFAULT = "sudo -n llm-gpu-clocks"   # (tools/ik2/bench.py's SAGUARO_CLOCK_CMD convention)
@@ -245,7 +255,8 @@ HOSTS = {
                   "fail, only Windows warns)",
         },
         "ci": "the Metal build is in CI on every commit (.github/workflows/macos.yml: the qfn-metal job builds "
-              "and links engines/qfn/metal, the metal job runs maya-metal's tests) - not a Mac-session run",
+              "and links engines/qfn with -DSAGUARO_BACKEND=metal, the metal job runs maya-metal's tests) - not "
+              "a Mac-session run",
     },
 }
 
@@ -871,6 +882,9 @@ def run_gate(gate: str, host: str, cfg_path: Path, *, out: Path | None = None, b
             lines.append(f"REFUSE [{name}]: {why}")
         if refusals:
             return False, lines
+        rec_why = SM.record_ready(gate_args)
+        if rec_why:
+            return False, lines + [f"REFUSE [record]: {rec_why}"]
         if hold is not None:
             try:
                 hold.start()                # the card hold, then the pre-unload (PLAN card-hold)
@@ -903,6 +917,16 @@ def run_gate(gate: str, host: str, cfg_path: Path, *, out: Path | None = None, b
             result_path = out / f"gate-{gate}-{host}-{result['config']['sha256']}.json"
             result_path.write_text(json.dumps(result, indent=1, default=str), encoding="utf-8")
             lines.append(f"result: {result_path}")
+        else:
+            result_path = None
+        rec = getattr(gate_args, "record", None)
+        if rec:
+            try:
+                written = SM.append_row(gate_row(gate, host, result, result_path, gate_args), rec)
+            except (ValueError, OSError) as e:
+                return False, lines + [f"FAIL [record]: {e}"]
+            lines.append(f"recorded: {rec} - {written['setting']}={written['value']} on "
+                         f"{written['card_class']}, {gate} {verdict}")
         lines.append(f"{verdict}: {gate} on {host} with {cfg_path.name}: {detail}")
         return ok, lines
     # ---------------------------------------------------------------- GS: the checks are the whole gate
@@ -941,6 +965,29 @@ def run_gate(gate: str, host: str, cfg_path: Path, *, out: Path | None = None, b
         lines.append(f"result: {result_path}")
     lines.append("PASS: " + verdict_line)
     return True, lines
+
+
+def gate_row(gate: str, host: str, result: dict, result_path, a) -> dict:
+    """The measurements row this gate run's result says (PLAN-settings-quality-page-2 item 2): the numbers
+    are the gate's own - G2's judge mode's kl_mean and floor_mean, G3's compare rows' percentages - and
+    the setting / value / card class are the ones --record-* named.  Nothing is typed into a number."""
+    measure = result.get("measure") if isinstance(result.get("measure"), dict) else {}
+    numbers = measure.get("numbers") if isinstance(measure.get("numbers"), dict) else {}
+    kl = (f"{numbers['kl_mean']:.6f}" if isinstance(numbers.get("kl_mean"), (int, float))
+          else SM.NOT_MEASURED)
+    kl_floor = (f"{numbers['floor_mean']:.6f}" if isinstance(numbers.get("floor_mean"), (int, float))
+                else SM.NOT_MEASURED)
+    rows = measure.get("rows") if isinstance(measure.get("rows"), list) else []
+    speed = "; ".join(f"{r['arm']} {r['pct']:+.1f}%" for r in rows
+                      if isinstance(r, dict) and isinstance(r.get("pct"), (int, float))) or SM.NOT_MEASURED
+    note = f"{gate} on {host}: {result.get('verdict')} - {result.get('rule')}"
+    if a.record_note:
+        note += f"; {a.record_note}"
+    return SM.new_row(a.record_setting, a.record_value, origin="run", date=SM.today(),
+                      commit=result.get("tree_stamp") or SM.NOT_MEASURED, kl=kl, kl_floor=kl_floor,
+                      speed=speed, source=f"run: {result_path}" if result_path else
+                      f"run: tools/gate/run.py --gate {gate} --host {host}", note=note,
+                      **{k: v for k, v in SM.record_options(a).items() if k != "note"})
 
 
 def clean_marker_of(cfg: dict, bdir: Path) -> Path | str:
@@ -985,6 +1032,7 @@ def main(argv: list) -> int:
                          "nothing is reloaded (the caller does that).  The plan names the G3 and p3_exit paths")
     for mod in GATE_MODULES.values():       # each gate's own options (PLAN item 1's --gate G0|...|G4 surface)
         mod.add_args(ap)
+    SM.add_record_args(ap)
     a = ap.parse_args(argv[1:])
     ok, lines = run_gate(a.gate, a.host, Path(a.config), out=Path(a.out), build_dir=a.build_dir,
                          arms=a.arms, dry_run=a.dry_run, claim_tag_override=a.claim_tag, engine=a.engine,

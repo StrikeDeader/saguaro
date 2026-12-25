@@ -6,6 +6,9 @@
 // indexer_top_k records (the layout's bar, the picks by the near-tie rule).  The synthetic half: the geometry the
 // tiny model cannot reach - the nano indexer's top-2048 over 1M keys, heavy ties, the dense rule, the int8 key and
 // K/V stores' round trips and section 3's byte arithmetic - plus the wrong readings the checks must be able to see.
+//
+// F4 (PLAN-nemochonk-flash 4F row N0.5) adds synth_flash(): the same library at Flash's indexer geometry off
+// the config - 8 heads x 128, the head weights' scale 1 / sqrt(1024) - with the same references.
 #include "nemochonk/kernels/dsa.hpp"
 #include "nemochonk/ref/fixture.hpp"
 
@@ -428,6 +431,113 @@ static void synth_scores() {
     }
 }
 
+// F4 (PLAN-nemochonk-flash 4F row N0.5): the same library at Flash's indexer geometry, off the config -
+// 8 heads x 128 (nemochonk.attention.indexer.head_count / .key_length) against Nano's 4 x 128, top-k 2048
+// unchanged, and the head weights' scale 1 / sqrt(8 * 128) = 1 / sqrt(1024) instead of Nano's 1 / sqrt(512).
+// The scores, the causal end, the picks and the int8 path are re-run at that geometry against the same f64
+// reference the nano half uses, so a head count or a scale that only works at Nano's numbers fails here.
+static void synth_flash() {
+    const Config c = kFlash;
+    CHECK(c.heads == 8 && c.dim == 128 && c.topk == 2048, "flash indexer %d %d %d", c.heads, c.dim, c.topk);
+    // the plan's number, and the one that tells Flash from Nano
+    CHECK(std::fabs(c.scale() - 1.0f / std::sqrt(1024.0f)) < 1e-9f, "flash scale %.9g", (double) c.scale());
+    CHECK(std::fabs(kNano.scale() - 1.0f / std::sqrt(512.0f)) < 1e-9f, "nano scale %.9g", (double) kNano.scale());
+    CHECK(c.scale() != kNano.scale(), "the scale did not move with the config");
+    CHECK(key_bytes(c.dim) == 132 && kv_bytes(kAttnDimFlash) == 528, "flash store sizes %d %d",
+          key_bytes(c.dim), kv_bytes(kAttnDimFlash));
+    // section 3's Flash state: 13 DSA layers (12 trunk + the MTP) x 528 B K/V + 132 B keys a token
+    const double kv_tok = (double) kAttnLayersFlash * kv_bytes(kAttnDimFlash);
+    const double key_tok = (double) kAttnLayersFlash * key_bytes(c.dim);
+    CHECK(kv_tok == 6864.0 && key_tok == 1716.0, "a flash token's state: %.0f B K/V, %.0f B keys", kv_tok, key_tok);
+    CHECK(std::fabs((kv_tok + key_tok) * 1048576.0 / 1e9 - 8.997) < 0.01, "1M tokens: %.3f GB",
+          (kv_tok + key_tok) * 1048576.0 / 1e9);
+
+    std::mt19937 rng(8128);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    // the scores at 8 x 128 against the f64 reference, with the head weights scaled by 1 / sqrt(1024)
+    {
+        const int rows = 32;
+        std::vector<float> iq((size_t) rows * c.heads * c.dim), ik((size_t) c.dim), iw((size_t) rows * c.heads);
+        for (float& v : iq) v = nd(rng);
+        for (float& v : ik) v = nd(rng);
+        for (float& v : iw) v = nd(rng) * c.scale();
+        double worst = 0.0, big = 0.0;
+        for (int r = 0; r < rows; ++r) {
+            const float* q = iq.data() + (size_t) r * c.heads * c.dim;
+            const float* w = iw.data() + (size_t) r * c.heads;
+            double acc = 0.0;
+            for (int h = 0; h < c.heads; ++h) {
+                double dot = 0.0;
+                for (int e = 0; e < c.dim; ++e) dot += (double) q[(size_t) h * c.dim + e] * (double) ik[e];
+                acc += std::fmax(dot, 0.0) * (double) w[h];
+            }
+            const float got = score_f32(q, ik.data(), w, c.heads, c.dim);
+            worst = std::fmax(worst, std::fabs((double) got - acc));
+            big = std::fmax(big, std::fabs(acc));
+        }
+        CHECK(big > 0 && worst / big < 1e-5, "flash score_f32 is %.3g off the f64 reference", worst / big);
+        // the int8 path against the f32 one over the same rows, by the family's rule (the worst absolute
+        // gap over the largest score - one score can cancel to nothing and say nothing about the quantizer)
+        double wi = 0.0;
+        for (int r = 0; r < rows; ++r) {
+            const float* q = iq.data() + (size_t) r * c.heads * c.dim;
+            const float* w = iw.data() + (size_t) r * c.heads;
+            std::vector<std::int8_t> kc((size_t) c.dim);
+            float ks = 0.0f;
+            quant_key(ik.data(), c.dim, kc.data(), &ks);
+            std::vector<std::int8_t> qc((size_t) c.heads * c.dim);
+            std::vector<float> qs((size_t) c.heads * (c.dim / kActBlock));
+            quant_act_q8(q, (int) (c.heads * c.dim), qc.data(), qs.data());
+            const float sf = score_f32(q, ik.data(), w, c.heads, c.dim);
+            const float si = score_i8(qc.data(), qs.data(), kc.data(), ks, w, c.heads, c.dim);
+            wi = std::fmax(wi, std::fabs((double) si - (double) sf));
+            big = std::fmax(big, std::fabs((double) sf));
+        }
+        CHECK(big > 0 && wi / big < 1.5e-2, "the flash int8 path is %.3g off the f32 one (bar 1.5e-2)", wi / big);
+        std::printf("flash scores: 8 x 128, scale 1/sqrt(1024), f32 %.3g of the f64 reference, int8 %.3g\n",
+                    worst / big, wi / big);
+    }
+
+    // the matrix and the picks at 8 x 128: the causal end, the dense rule, top-2048 over more keys
+    {
+        const int T = 4, n0 = 5, n = n0 + T;
+        std::vector<float> iq((size_t) T * c.heads * c.dim), ik((size_t) n * c.dim), iw((size_t) T * c.heads);
+        for (float& v : iq) v = nd(rng);
+        for (float& v : ik) v = nd(rng);
+        for (float& v : iw) v = nd(rng) * c.scale();
+        std::vector<float> score((size_t) T * n);
+        index_scores_f32(iq.data(), ik.data(), iw.data(), n0, T, n, c.heads, c.dim, score.data());
+        bool causal = true;
+        for (int t = 0; t < T; ++t)
+            for (int s = 0; s < n; ++s)
+                causal = causal && ((s < n0 + t + 1) == std::isfinite(score[(size_t) t * n + s]));
+        CHECK(causal, "flash: the causal end is not -inf past position n0 + t");
+        std::vector<int> picks((size_t) T * c.topk, -1), valid(T);
+        std::vector<float> margin(T), scratch((size_t) n);
+        for (int t = 0; t < T; ++t) valid[t] = n0 + t + 1;
+        index_picks(score.data(), n, n0, T, c.topk, scratch.data(), picks.data(), margin.data());
+        bool dense = true;
+        for (int t = 0; t < T; ++t)
+            for (int i = 0; i < n0 + t + 1; ++i) dense = dense && picks[(size_t) t * c.topk + i] == i;
+        CHECK(dense, "flash: a row of %d keys is not dense", n0 + T);
+        // and past the top-k: 2048 of 4096, in position order, the reference's own set
+        const int big = 4096;
+        std::vector<float> s((size_t) big);
+        std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+        for (float& v : s) v = u(rng);
+        std::vector<int> out((size_t) c.topk, -1);
+        std::vector<float> sc((size_t) big);
+        float mg = 0.0f;
+        const int w = select_picks(s.data(), big, c.topk, out.data(), &mg, sc.data());
+        CHECK(w == c.topk, "flash: wrote %d picks, expected %d", w, c.topk);
+        CHECK(std::is_sorted(out.begin(), out.begin() + w), "flash: the picks are not in position order");
+        std::vector<int> want = rank_picks(s, c.topk);
+        CHECK(std::equal(out.begin(), out.begin() + w, want.begin()), "flash: the top-2048 are not the reference's");
+        std::printf("flash picks: 8 x 128, top-%d of %d, %d picks in position order\n", c.topk, big, w);
+    }
+}
+
 // ---- the seam rule itself: a near-tie flip is explained, one our own scores rank is not
 static void synth_flips() {
     const int topk = 4, nv = 10;
@@ -482,6 +592,7 @@ int main() {
         synth_picks();
         synth_stores();
         synth_scores();
+        synth_flash();
         synth_flips();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());

@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import pathlib
 import struct
+import zlib
 from typing import Callable, Union
 
 import numpy as np
@@ -313,6 +314,20 @@ def decode(type_name: str, raw: bytes, shape) -> np.ndarray:
     else:
         raise ValueError(f"no decoder for {type_name}")
     return v.reshape(list(reversed(shape)))
+
+
+def fake_quant_bytes(type_name: str, shape, seed: int = 0) -> bytes:
+    """Deterministic filler of a quant type's exact byte size (the BLOCK table above), for the mixed-type
+    fixtures: a file's per-block expert type map and the sidecar's per-type offsets are what these prove,
+    not values - value parity for the K-quant / IQ formats is F5's, against ggml's own rows
+    (nemochonk_moe_ggml_test). Seeded by (type, seed) through a stable crc32 (Python's hash() is
+    per-process), so the same fixture writes the same bytes every run."""
+    be, bb = BLOCK[type_name]
+    n = int(np.prod(shape))
+    if n % be:
+        raise ValueError(f"{type_name}: {n} elements is not a whole number of {be}-blocks")
+    rng = np.random.default_rng([zlib.crc32(type_name.encode()) & 0xffffffff, seed & 0xffffffff])
+    return rng.integers(0, 256, size=(n // be) * bb, dtype=np.uint8).tobytes()
 
 
 def encode(type_name: str, x: np.ndarray) -> bytes:

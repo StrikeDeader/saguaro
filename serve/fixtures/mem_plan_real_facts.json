@@ -1,0 +1,14 @@
+{
+ "host": "recorded for the mem_plan_real fixture",
+ "devices": [
+   {"vram_bytes": 25769803776, "usable_bytes": 25200000000, "arch": "sm_75", "numa_node": 0},
+   {"vram_bytes": 25769803776, "usable_bytes": 25200000000, "arch": "sm_75", "numa_node": 1}
+ ],
+ "ram_bytes": 137438953472,
+ "mem_available_bytes": 120000000000,
+ "cgroup_limit_bytes": 0,
+ "node_bytes": [68719476736, 68719476736],
+ "ttm_pinned_limit_bytes": 0,
+ "ttm_margin_bytes": 0,
+ "unified": false
+}

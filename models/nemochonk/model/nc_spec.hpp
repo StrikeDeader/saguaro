@@ -197,14 +197,32 @@ inline sm::ModelSpec describe_loaded(const loader::Loaded& L, bool mtp_on = true
                           {ls.trunk_blocks, ls.trunk_blocks + 1}});
     s.must.push_back({"head", (uint64_t) std::max<int64_t>(0, ls.head_bytes), dq, {0, 0}});
 
+    // the routed experts, one group per MoE block: each block's own up / down types size its expert (the
+    // published files mix them per block - F2's map, the Q2_K pair's up MXFP4 / down Q2_K); a block the
+    // file's map does not carry (the sidecar topology's MTP block) keeps the file-level expert quant.
+    // Nano's uniform file lands the same number either way (its one quant sizes both halves)
+    const int64_t per_matrix = g.latent * g.expert_hidden;
     for (const loader::Block& b : g.blocks) {
         if (b.ffn != 'm') continue;
         sm::ExpertGroup e;
         e.layers = {b.index, b.index + 1};
         e.n = (int) g.n_experts;
-        e.bytes_per_expert = (uint64_t) ls.expert_bytes;
-        e.quant = ls.expert_quant;
-        e.staging_bytes = (uint64_t) ls.expert_bytes * (uint64_t) g.topk;   // one token's picks in flight
+        const loader::ExpertPair* ep = nullptr;
+        for (const loader::ExpertPair& p : L.expert_blocks)
+            if (p.block == b.index) ep = &p;
+        uint64_t bytes = (uint64_t) std::max<int64_t>(0, ls.expert_bytes);
+        std::string quant = ls.expert_quant;
+        if (ep) {
+            const uint64_t up = (uint64_t) loader::quant_for(ep->up).bytes((uint64_t) per_matrix);
+            const uint64_t dn = (uint64_t) loader::quant_for(ep->down).bytes((uint64_t) per_matrix);
+            if (up && dn) {
+                bytes = up + dn;
+                if (ep->up != ep->down || ep->up != ls.expert_quant) quant = ep->up + "/" + ep->down;
+            }
+        }
+        e.bytes_per_expert = bytes;
+        e.quant = quant;
+        e.staging_bytes = bytes * (uint64_t) g.topk;   // one token's picks in flight
         s.experts.push_back(e);
     }
 

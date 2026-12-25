@@ -272,14 +272,16 @@ class HipLines(FakeBuildBase):
 
 class MetalLines(FakeBuildBase):
     def test_the_metal_dev_build_is_the_setup_s_configure_line(self):
-        """engines/qfn/metal's own project - the setup's Metal path for QFN (compile_engine_metal_qfn) - into
+        """engines/qfn's one CMake with SAGUARO_BACKEND=metal (MU-8; engines/qfn/cmake/backend_metal.cmake
+        replaced metal/'s own project) - the setup's Metal path for QFN (compile_engine_metal_qfn) - into
         <dir>/qfn, target strata (its OUTPUT_NAME is saguaro-qfn)."""
         self.enter(*self.common(), patch.object(SG, "metal_cpp_step", lambda: self.root / "metal-cpp"))
         with redirect_stdout(self.quiet):
             rc = BD.main([str(self.bdir), "--backend", "metal", "--llama-dir", str(self.llama)])
         self.assertEqual(rc, 0)
         conf = self.cap.conf[0]
-        self.assertEqual(conf[conf.index("-S") + 1], str(SG.ROOT / "engines" / "qfn" / "metal"))
+        self.assertEqual(conf[conf.index("-S") + 1], str(SG.ROOT / "engines" / "qfn"))
+        self.assertIn("-DSAGUARO_BACKEND=metal", conf)
         self.assertEqual(conf[conf.index("-B") + 1], str(self.bdir / "qfn"))
         self.assertIn(f"-DMETAL_CPP_DIR={self.root / 'metal-cpp'}", conf)
         self.assertIn(f"-DSAGUARO_GGML_DIR={self.llama}", conf)

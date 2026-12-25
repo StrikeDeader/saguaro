@@ -438,6 +438,84 @@ class ToolLoop(unittest.TestCase):
         self.assertTrue(mcp[-1].get("skipped"))
         self.assertEqual(self.chunks(text)[-1]["choices"][0]["finish_reason"], "stop")
 
+    # --- the output limit falls right after a call (finish "length"): a call the parser closed still runs (#39's
+    # --- follow-up); one the limit cut off never does.  `max_tokens` at the call's own token count makes the engine
+    # --- stop right after it - before its end token - so the answer ends "length" with that call whole.
+    def test_whole_call_at_length_runs(self):
+        cs = call_script("fake__echo", text="hello from the tool")
+        n = len(ByteTokenizer().encode(cs, parse_special=True))
+        self.start(cs, "</think>\n\nThe tool said hello.")
+        code, text = self.post({"strata_mcp": True, "max_tokens": n})
+        self.assertEqual(code, 200, text)
+        cs2 = self.chunks(text)
+        mcp = [c["strata_mcp"] for c in cs2 if "strata_mcp" in c]
+        self.assertEqual([m["event"] for m in mcp], ["start", "call", "result"])
+        self.assertEqual((mcp[2]["ok"], mcp[2]["text"]), (True, "hello from the tool"))
+        content = "".join((c["choices"][0]["delta"].get("content") or "") for c in cs2)
+        self.assertEqual(content, "Let me check.The tool said hello.")
+        self.assertEqual(cs2[-1]["choices"][0]["finish_reason"], "stop")
+        self.assertIn('"call"', Path(self.log.name).read_text())
+
+    def test_whole_call_at_length_runs_nonstream(self):
+        cs = call_script("fake__echo", text="hello from the tool")
+        n = len(ByteTokenizer().encode(cs, parse_special=True))
+        self.start(cs, "</think>\n\nThe tool said hello.")
+        code, text = self.post({"strata_mcp": True, "max_tokens": n}, stream=False)
+        self.assertEqual(code, 200, text)
+        out = json.loads(text)
+        self.assertEqual(out["choices"][0]["message"]["content"], "Let me check.The tool said hello.")
+        self.assertEqual(out["choices"][0]["finish_reason"], "stop")
+        self.assertEqual([m["event"] for m in out["choices"][0]["message"]["strata_mcp"]],
+                         ["start", "call", "result"])
+        self.assertIn('"call"', Path(self.log.name).read_text())
+
+    def test_cut_call_at_length_does_not_run(self):
+        cs = call_script("fake__echo", text="hello from the tool")
+        self.start(cs, "</think>\n\nnever")
+        code, text = self.post({"strata_mcp": True, "max_tokens": 80})     # the limit falls inside the call
+        cs2 = self.chunks(text)
+        mcp = [c["strata_mcp"] for c in cs2 if "strata_mcp" in c]
+        self.assertEqual([m["event"] for m in mcp], ["start", "result"])
+        self.assertTrue(mcp[1].get("skipped"))
+        self.assertEqual(cs2[-1]["choices"][0]["finish_reason"], "length")
+        self.assertNotIn('"call"', Path(self.log.name).read_text())
+
+    def test_whole_then_cut_call_runs_neither(self):
+        cs = call_script("fake__echo", text="first")
+        full = cs + "<tool_call>\n<function=fake__echo>\n<parameter=text>\nsecond"   # then one cut off
+        n = len(ByteTokenizer().encode(full, parse_special=True))
+        self.start(full, "</think>\n\nnever")
+        code, text = self.post({"strata_mcp": True, "max_tokens": n})
+        cs2 = self.chunks(text)
+        mcp = [c["strata_mcp"] for c in cs2 if "strata_mcp" in c]
+        self.assertEqual([m["event"] for m in mcp], ["start", "start", "result", "result"])
+        self.assertTrue(all(m.get("skipped") for m in mcp if m["event"] == "result"))
+        self.assertEqual(cs2[-1]["choices"][0]["finish_reason"], "length")
+        self.assertNotIn('"call"', Path(self.log.name).read_text())
+
+    def test_round_limit_at_length(self):
+        cs = call_script("fake__echo", text="again")               # the model never stops calling
+        n = len(ByteTokenizer().encode(cs, parse_special=True))
+        self.start(cs)
+        code, text = self.post({"strata_mcp": True, "max_tokens": n})
+        mcp = [c["strata_mcp"] for c in self.chunks(text) if "strata_mcp" in c]
+        self.assertEqual(len(self.engine.prompts), 3)                # 2 rounds of tools, then the limit
+        self.assertEqual(sum(m["event"] == "call" for m in mcp), 2)
+        self.assertIn({"event": "limit", "max_rounds": 2}, mcp)
+        self.assertTrue(mcp[-1].get("skipped"))
+
+    def test_own_tool_at_length_is_unchanged(self):
+        own = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {
+            "q": {"type": "string"}}}}}]
+        cs = call_script("lookup", q="x")
+        self.start(cs, "</think>\n\nnever")
+        code, text = self.post({"strata_mcp": True, "tools": own, "max_tokens": 60})
+        cs2 = self.chunks(text)
+        calls = [tc for c in cs2 for tc in c["choices"][0]["delta"].get("tool_calls") or []]
+        self.assertEqual(calls[0]["function"]["name"], "lookup")
+        self.assertEqual(cs2[-1]["choices"][0]["finish_reason"], "length")
+        self.assertNotIn('"call"', Path(self.log.name).read_text())
+
     def test_stop_during_a_tool(self):
         """Closing the connection while a slow tool runs stops the tool (notifications/cancelled) and the loop."""
         self.start(call_script("fake__sleep", seconds=8), "</think>\n\nnever")

@@ -14,8 +14,10 @@ the config has >= 2 places and --bench-parallel is on, and bench_compare() rides
 coverage list marks the multi-chat arm measured.
 
 And PLAN-g3-baseline-tag-build (the Mac's G3 tag form): --compare <tag> builds the baseline through the baseline
-version's OWN build entry - on the Mac that is engines/qfn/metal's CMake project (the cache's home is that
-folder) with the target THAT project names (cmake_target_for_program reads it from the checked-out tree's
+version's OWN build entry - on the Mac engines/qfn's one CMake with -DSAGUARO_BACKEND=metal from MU-8 on (the
+cache's home is engines/qfn), engines/qfn/metal's own project on a pre-MU-8 baseline (other_root falls back to it
+when that checkout carries no backend_metal.cmake hook but does carry metal/CMakeLists.txt - the MU-8 review's
+F1) - with the target THAT project names (cmake_target_for_program reads it from the checked-out tree's
 CMakeLists), not the top project's saguaro-qfn, which no version's top project has on Metal; and bench_build_dir
 hands other_root the exe's own folder whenever it holds the cache, so a Mac install's shared build-metal/ (with
 maya-metal's top cache beside the metal engine's own) can no longer send the tag form down the top-project path.
@@ -177,7 +179,7 @@ class OtherBuildCmake(unittest.TestCase):
                                 'set_target_properties(saguaro-qfn-metal PROPERTIES OUTPUT_NAME saguaro-qfn)\n')
 
     def _cmakes(self, here, exe, target, build_dir=None, home=None, pre_s11=False, extra_cache="",
-                metal_cmakes=None):
+                metal_cmakes=None, metal_hook=False):
         seen = []
 
         def fake_run(cmd, **kw):
@@ -189,6 +191,10 @@ class OtherBuildCmake(unittest.TestCase):
                     old = wt / "engines" / "qfn" / "cmake"
                     old.mkdir(parents=True, exist_ok=True)
                     (old / "saguaro_old_names.cmake").write_text("")
+                if metal_hook:                    # (a post-MU-8 baseline: engines/qfn's one CMake carries the Metal
+                    cm = wt / "engines" / "qfn" / "cmake"   #  hook, so engines/qfn is its Metal entry, not metal/)
+                    cm.mkdir(parents=True, exist_ok=True)
+                    (cm / "backend_metal.cmake").write_text("")
                 if metal_cmakes is not None:      # (the Mac's baseline: engines/qfn/metal's own project)
                     metal = wt / "engines" / "qfn" / "metal"
                     metal.mkdir(parents=True, exist_ok=True)
@@ -280,6 +286,53 @@ class OtherBuildCmake(unittest.TestCase):
                                       home=here / "engines" / "qfn" / "metal",
                                       metal_cmakes=self.METAL_CMAKELISTS_RENAMED)
             self.assertEqual(self._flag(build, "--target"), "saguaro-qfn-metal")
+
+    # ---- the MU-8 review's F1: this build's cache home is engines/qfn (MU-8), but a pre-MU-8 baseline's Mac
+    # ---- engine is engines/qfn/metal's own project, and its engines/qfn has no strata target on a Mac
+
+    def test_mac_metal_a_pre_mu8_baseline_is_built_through_its_metal_project(self):
+        # (the git-ref form of the G3 round against a 1.4.0-and-older tag: this cache names engines/qfn (the
+        #  home MU-8 moved it to) while the baseline builds its Mac engine through engines/qfn/metal - its
+        #  engines/qfn's `strata` sits behind the CUDA / HIP gate a Mac configure leaves off, so other_root
+        #  configures the baseline's metal/ project instead when that checkout carries no backend_metal.cmake
+        #  hook (the one CMake's is new in MU-8) but does carry metal/CMakeLists.txt)
+        with tempfile.TemporaryDirectory() as d:
+            here = Path(d) / "here"
+            exe = here / "build-metal" / "qfn" / "saguaro-qfn"
+            cfg, build = self._cmakes(here, exe, "saguaro-qfn", home=here / "engines" / "qfn",
+                                      extra_cache="SAGUARO_BACKEND:STRING=metal\nMETAL_CPP_DIR:PATH=/m/metal-cpp\n",
+                                      metal_cmakes=self.METAL_CMAKELISTS)
+            wt = here / ".bench-builds" / self.SHA[:12]
+            self.assertEqual(self._flag(cfg, "-S"), str(wt / "engines" / "qfn" / "metal"))
+            self.assertEqual(self._flag(cfg, "-B"), str(wt / "build-metal" / "qfn"))
+            self.assertEqual(self._flag(build, "--target"), "strata")
+            self.assertIn("-DSAGUARO_BACKEND=metal", cfg)   # (carried into the old project: a harmless
+            self.assertIn("-DMETAL_CPP_DIR=/m/metal-cpp", cfg)   #  unknown cache entry there, its own options ride)
+
+    def test_mac_metal_a_post_mu8_baseline_configures_engines_qfn(self):
+        # (the fallback is for pre-MU-8 checkouts only: one that carries the hook builds its Mac engine from
+        #  engines/qfn like this build does - the copied -DSAGUARO_BACKEND=metal is honoured by its hook)
+        with tempfile.TemporaryDirectory() as d:
+            here = Path(d) / "here"
+            exe = here / "build-metal" / "qfn" / "saguaro-qfn"
+            cfg, build = self._cmakes(here, exe, "saguaro-qfn", home=here / "engines" / "qfn",
+                                      extra_cache="SAGUARO_BACKEND:STRING=metal\n", metal_hook=True)
+            wt = here / ".bench-builds" / self.SHA[:12]
+            self.assertEqual(self._flag(cfg, "-S"), str(wt / "engines" / "qfn"))
+            self.assertEqual(self._flag(build, "--target"), "strata")
+
+    def test_a_non_metal_build_keeps_its_pre_mu8_baselines_engines_qfn(self):
+        # (the fallback is scoped to a Metal build - this cache carries no SAGUARO_BACKEND=metal: a Linux
+        #  standalone compare against a pre-MU-8 baseline - which also carries metal/CMakeLists.txt - builds
+        #  the baseline's engines/qfn under the copied SAGUARO_ENABLE_* switches, as ever)
+        with tempfile.TemporaryDirectory() as d:
+            here = Path(d) / "here"
+            exe = here / "build-p40" / "saguaro-qfn"
+            cfg, build = self._cmakes(here, exe, "saguaro-qfn", home=here / "engines" / "qfn",
+                                      extra_cache="SAGUARO_ENABLE_CUDA:BOOL=ON\n", metal_cmakes=self.METAL_CMAKELISTS)
+            wt = here / ".bench-builds" / self.SHA[:12]
+            self.assertEqual(self._flag(cfg, "-S"), str(wt / "engines" / "qfn"))
+            self.assertEqual(self._flag(build, "--target"), "strata")
 
     def test_bench_build_dir_mac_layout_hands_other_root_the_own_folder(self):
         # (the wiring: bench_build_dir's answer on the Mac layout - the exe's own folder's cache, even with

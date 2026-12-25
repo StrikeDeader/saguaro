@@ -278,6 +278,19 @@ MOVED: dict[str, str] = {
     "R71": "engines/qfn/src/sched/read_run.cpp",           # sync_stages (P4 sched/ move; the map's M10 core - read (with
                                                                # its nested run), deeper and the region's five read-beat
                                                                # statics joined it, the statics as the file's accessors)
+    # P4 split's M1 (PLAN-p4-qfn-host-api step 1; the map's config/ leaf): the Options struct + its helpers moved out
+    # of generate.cpp's anonymous namespace into saguaro_qfn/config/ (include/saguaro_qfn/config/ + src/config/).  The struct
+    # rides the header; the three functions' definitions are in the two .cpp seats.
+    "R85": "engines/qfn/include/saguaro_qfn/config/options.hpp",  # Options (M1; the struct's seat)
+    "R09": "engines/qfn/src/config/options.cpp",             # apply_repeatable (M1)
+    "R13": "engines/qfn/src/config/options.cpp",             # parse_i64_list (M1)
+    "R05": "engines/qfn/src/config/env.cpp",                 # elastic_slots_mode + the read-once env helpers (M1; the
+                                                               # env reads ride the .cpp - the map's C5)
+    # P4 split's M2 (PLAN-p4-qfn-host-api step 2; the map's platform/): R25's probes + the warm-thread globals moved
+    # out of generate.cpp's anonymous namespace into saguaro_qfn/platform/ (PcieAuto rides the header).  R86's placement
+    # half moved with it, but R86's lit anchor (THE STAGES' WEIGHTS...) sits in the trim half, which stays - so, as
+    # R20, no MOVED entry is needed for R86.
+    "R25": "engines/qfn/src/platform/pcie_probe.cpp",       # probe_pcie_h2d_gbps (M2; PcieAuto's seat is the header)
 }
 
 

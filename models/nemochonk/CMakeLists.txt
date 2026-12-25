@@ -362,6 +362,15 @@ if(MAYA_BUILD_TESTS)
     add_test(NAME nemochonk_gdp_replay_test COMMAND nemochonk_gdp_replay_test)
     set_tests_properties(nemochonk_gdp_replay_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures
                      LABELS nemochonk)
+    # nc-flash-geometry: the Model-side code over the tiny Flash fixture (the 52-block block map at the tiny
+    # dimensions) - the block count and the roles, the head counts and the GDP / indexer shapes, the per-block
+    # expert types in the booking, the placement's cut over 52 trunk blocks, the dense FFN's clamp off the file
+    add_executable(nemochonk_flash_geometry_test tests/flash_geometry_test.cpp)
+    target_link_libraries(nemochonk_flash_geometry_test PRIVATE nemochonk_model nemochonk_ref maya_warnings)
+    add_test(NAME nemochonk_flash_geometry_test COMMAND nemochonk_flash_geometry_test)
+    set_tests_properties(nemochonk_flash_geometry_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures
+                     LABELS nemochonk)
+
     # N1.2: the placement, pure - the pack's prices, exec::choose's rows mapped to the family's stages, the cut
     add_executable(nemochonk_place_test tests/place_test.cpp)
     target_link_libraries(nemochonk_place_test PRIVATE nemochonk_ref maya_artifact maya_exec_comm maya_mem_planner maya_sample

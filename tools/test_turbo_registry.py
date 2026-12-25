@@ -180,7 +180,20 @@ class OptIn(unittest.TestCase):
         self.assertEqual(TR.resolve(cfg, {"drop": 1}), {"drop": 1})     # (below the ceiling: as asked)
         self.assertEqual(TR.resolve(cfg, {"drop": 9}), {"drop": 3})     # (above it: the config's)
         self.assertEqual(TR.resolve(cfg, {"drop": 2, "skip": "ram"}), {"drop": 2, "skip": "ram"})
-        self.assertEqual(TR.resolve(cfg_with(turbo={"available": True}), {"drop": 3}), None)   # (level 0: exact)
+    def test_available_without_a_level_refuses_a_lossy_ask(self):
+        """(p6-turbo N1: a config with `"turbo": {"available": true}` and no level read a request's `drop` as
+        0 - the missing level was the ceiling - and answered exact, unlabelled.  The ask is refused instead
+        (ValueError, the handler's 400); an exact request stays exact, and `skip` is refused the same way.)"""
+        cfg = cfg_with(turbo={"available": True})
+        for ask in ({"drop": 3}, {"skip": "ram"}, {"drop": 2, "skip": "ssd"}):
+            with self.subTest(ask=ask):
+                with self.assertRaises(ValueError) as cm:
+                    TR.resolve(cfg, ask)
+                self.assertIn("no level", str(cm.exception))
+        self.assertIsNone(TR.resolve(cfg, {"drop": 0}))                    # (nothing lossy asked: exact)
+        self.assertIsNone(TR.resolve(cfg, None))
+        with_level = cfg_with(turbo={"available": True, "level": {"drop": 3}})
+        self.assertEqual(TR.resolve(with_level, {"drop": 3}), {"drop": 3})  # (a level set: as before)
 
     def test_a_wrong_shape_is_the_400(self):
         for bad in ("yes", 3, ["drop"]):

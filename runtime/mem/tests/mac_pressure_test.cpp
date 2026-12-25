@@ -269,8 +269,8 @@ int main() {
         script.next = sample(2, 12, 14 * G);
         monitor.beat_at(at(t0, 8000));
         check(posted.size() == 3 && posted[2].want == 7 * G, "the critical gives half the pool in use");
-        check(logs.size() == 4 && logs[3].rfind("mem.pressure_mac_give{level=critical,bytes=7000000000", 0) == 0,
-              "the give line names the level, the bytes and the pool");
+        check(logs.size() == 4 && logs[3].rfind("mem.pressure_mac_ask{level=critical,bytes=7000000000", 0) == 0,
+              "the ask line names the level, the bytes and the pool");
 
         // the drain: the serve loop runs the asks through the table (K/V rank 3 before experts rank 7)
         uint64_t free_now = 0;
@@ -306,7 +306,7 @@ int main() {
               "over the hold within a step of the warn floor: the CLEAR, with no room of its own");
         check(!monitor.mac_pressed(), "the press is over");
         check(logs.back().rfind("mem.pressure_mac_clear{", 0) == 0 &&
-                  logs.back().find("given=10000000000") != std::string::npos,
+                  logs.back().find("asked=10000000000") != std::string::npos,
               "the clear line names the seconds and the bytes given");
 
         // the drain's regrow: K/V first, then experts (D-008)

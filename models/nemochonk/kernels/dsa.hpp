@@ -36,18 +36,30 @@
 
 namespace nemochonk::dsa {
 
-// ---- the geometry (PLAN-nemochonk section 3; tools/nemochonk/geometry.py's nano)
+// ---- the geometry (PLAN-nemochonk section 3; PLAN-nemochonk-flash 4F row N0.5).  Every field is one of the
+// file's own hparams - nothing here is a constant of a particular model: the named Configs below are the two
+// shipped geometries, and a loaded file's own numbers reach the kernels through loader/layer_shapes.hpp's
+// dsa_config() (F4).  Nano: 4 x 128, scale 1 / sqrt(512); Flash: 8 x 128, scale 1 / sqrt(1024).
 struct Config {
     int heads = 4;      // nemochonk.attention.indexer.head_count
     int dim = 128;      // nemochonk.attention.indexer.key_length
     int topk = 2048;    // nemochonk.attention.indexer.top_k
     float eps = 1e-6f;  // nemochonk.attention.layer_norm_epsilon - the DSA norms' own epsilon
+
+    // The head weights' scale, ref.py's dsa(): 1 / sqrt(heads * dim), computed - never a literal.  The caller
+    // scales indexer.weights_proj's output by it once per row (ref.py multiplies iw by it before the scores).
+    NEMOCHONK_HD inline float scale() const { return 1.0f / std::sqrt((float) (heads * dim)); }
 };
 inline constexpr Config kNano{4, 128, 2048, 1e-6f};
+inline constexpr Config kFlash{8, 128, 2048, 1e-6f};
 
-// The attention layer's own head (MQA: one K/V head) and the layers that carry a DSA (8 trunk + the MTP layer).
+// The attention layer's own head (MQA: one K/V head) and the layers that carry a DSA.  Both are the file's
+// hparams (attention.key_length, and the DSA mixer blocks' count); the named ones are Nano's - 256 over 9
+// layers - and the Flash file's own numbers come from its metadata (13 DSA layers at 256: 12 trunk + the MTP).
 inline constexpr int kAttnDimNano = 256;
 inline constexpr int kAttnLayersNano = 9;
+inline constexpr int kAttnDimFlash = 256;
+inline constexpr int kAttnLayersFlash = 13;
 
 // The activation block (Q8_0's, ggml's) and the K/V store's block (section 3's arithmetic: 256 = 2 x 128).
 inline constexpr int kActBlock = 32;

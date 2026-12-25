@@ -2836,6 +2836,33 @@ class SetupFlow(unittest.TestCase):
             self.assertIs(cfg["vram_elastic"], True)
             self.assertNotIn("vram_elastic", self.setup(Path(t2), drafting="on"))    # (text only: nothing to lend)
 
+    def test_a_mismatched_pair_is_not_announced_as_a_split(self):
+        """(setup-peer-device-mismatch N-2: two mismatched NVIDIA cards run the engine's expert-cache tier
+        (--peer-device), not the layer split - step 2's layout line said "layers split across them" and the
+        config step then said "instead of splitting the layers".  The layout line now says the tier, and the
+        config keeps its own line.)"""
+        pair = {"backend": "cuda", "gpus": [{"index": 0, "name": "RTX A5000", "vram_gb": 24.0, "arch": "86"},
+                                            {"index": 1, "name": "RTX 2070", "vram_gb": 8.0, "arch": "75"}]}
+        with tempfile.TemporaryDirectory() as t:
+            out = io.StringIO()
+            cfg = self.setup(Path(t), _pc=pair, _out=out)
+            said = out.getvalue()
+            self.assertIn("mismatched", said)                     # (the peer tier's line, as before)
+            self.assertIn("--peer-device", cfg["args"])
+            self.assertNotIn("--layer-split", cfg["args"])
+            self.assertNotIn("split across", said)                # (step 2 no longer claims the split)
+
+    def test_an_equal_pair_still_announces_the_split(self):
+        """(the peer rule's other side: two equal cards keep the layer split, and step 2 says so.)"""
+        pair = {"backend": "cuda", "gpus": [{"index": 0, "name": "RTX A5000", "vram_gb": 24.0, "arch": "86"},
+                                            {"index": 1, "name": "RTX A5000", "vram_gb": 24.0, "arch": "86"}]}
+        with tempfile.TemporaryDirectory() as t:
+            out = io.StringIO()
+            self.setup(Path(t), _pc=pair, _out=out)
+            said = out.getvalue()
+            self.assertIn("split across", said)
+            self.assertNotIn("mismatched", said)
+
     def test_no_draft_layer_no_question_and_no_mtp(self):
         with tempfile.TemporaryDirectory() as t:
             cfg = self.setup(Path(t), _nomtp=True)

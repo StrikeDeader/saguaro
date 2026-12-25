@@ -4,6 +4,10 @@
 // drafts and partial accepts, and every checkpoint slot equal to the state after exactly that many
 // rank-1 updates (llama.cpp #35025's bug class is counting tokens where updates belong).
 //
+// F3 (PLAN-nemochonk-flash 4F row N0.3) adds test_flash_shape(): the same library at Flash's shape off
+// the config - 40 heads, the 28,160 q + k + v conv channels, the decay clamped at the file's
+// ssm.decay_min = -20 while Nano's files clamp nothing.
+//
 // The f32-vs-f64 bars are the plan's "FP32 tolerances for the exact parts"; the rollback identity checks
 // are bitwise (a rollback restores a checkpoint and the continued steps replay the same inputs).
 #include "nemochonk/kernels/gdp.hpp"
@@ -314,6 +318,131 @@ static void test_step_parity() {
                 ws);
 }
 
+// F3 (PLAN-nemochonk-flash 4F row N0.3): the same library at Flash's shape, read off the config rather
+// than from Nano's constants - 40 heads (ssm.group_count), d 128 / v 64 / r 3 / conv 4, so the conv runs
+// over the 28,160 q + k + v channels, and the decay is clamped at the file's ssm.decay_min = -20 while
+// Nano's files (no key) clamp nothing.  The references are the same f64 transcriptions the tiny tests use,
+// so a shape that only works at 24 heads, or a clamp that leaks into Nano's no-floor path, fails here.
+static void test_flash_shape() {
+    const GdpShapes sh = kGdpFlash;
+    CHECK(sh.d == 128 && sh.h == 40 && sh.v == 64 && sh.r == 3 && sh.conv == 4,
+          "flash shapes %ld %ld %ld %ld %ld", (long)sh.d, (long)sh.h, (long)sh.v, (long)sh.r, (long)sh.conv);
+    // the plan's number: conv channels = q + k + v widths, 40 * (128 + 3 * (128 + 64)) = 28,160
+    CHECK(gdp_channels(sh) == 28160, "flash channels %ld", (long)gdp_channels(sh));
+    CHECK(sh.h * sh.d == 5120 && sh.r * sh.h * sh.d == 15360 && sh.r * sh.h * sh.v == 7680,
+          "flash q / k / v widths %ld %ld %ld", (long)(sh.h * sh.d), (long)(sh.r * sh.h * sh.d),
+          (long)(sh.r * sh.h * sh.v));
+    CHECK(gdp_state_elems(sh) == 40 * 128 * 64, "flash state elems %ld", (long)gdp_state_elems(sh));
+    // Nano's own shape is untouched by the above
+    CHECK(gdp_channels(kGdpNano) == 16896 && kGdpNano.h == 24, "nano channels %ld", (long)gdp_channels(kGdpNano));
+
+    std::mt19937 rng(4040);
+    // the conv front end at the real width: 28,160 channels over a few rows and tokens
+    {
+        const int64_t C = gdp_channels(sh), dc = sh.conv, rows = 2, T = 3;
+        std::vector<float> cs((size_t) rows * (dc - 1) * C), kW((size_t) C * dc), x((size_t) rows * C),
+            out((size_t) rows * C);
+        fill(cs, rng, -0.5f, 0.5f);
+        fill(kW, rng, -0.5f, 0.5f);
+        double w = 0;
+        bool slide_ok = true;
+        for (int64_t t = 0; t < T; ++t) {
+            fill(x, rng, -1, 1);
+            std::vector<std::vector<double>> st((size_t) rows), st_new((size_t) rows), o64s((size_t) rows);
+            for (int64_t row = 0; row < rows; ++row) {
+                st[row].assign(cs.begin() + (size_t) row * (dc - 1) * C,
+                               cs.begin() + (size_t) (row + 1) * (dc - 1) * C);
+                ref_conv_row(st[row], C, x.data() + (size_t) row * C, kW.data(), dc, o64s[row], st_new[row]);
+            }
+            gdp_conv_step(cs.data(), x.data(), kW.data(), out.data(), rows, C, dc, nullptr);
+            for (int64_t row = 0; row < rows; ++row) {
+                worst(w, rel(out.data() + (size_t) row * C, o64s[row]));
+                for (int64_t i = 0; i < dc - 1; ++i)
+                    for (int64_t c = 0; c < C; ++c)
+                        if (cs[((size_t) row * (dc - 1) + i) * C + c] != (float) st_new[row][i * C + c])
+                            slide_ok = false;
+            }
+        }
+        CHECK(w <= 1e-5, "flash conv: %.3g off the f64 reference (bar 1e-5)", w);
+        CHECK(slide_ok, "flash conv: the state slide differs from the reference");
+        worst(g_worst, w);
+        std::printf("  flash conv: %lld channels, worst rel %.3g, slide exact: %s\n", (long long) C, w,
+                    slide_ok ? "yes" : "NO");
+    }
+
+    // the decay clamp: Flash's -20 floor clips, Nano's absent bound clips nothing, at 40 heads
+    {
+        const int64_t dr = 3;
+        std::vector<float> raw((size_t) dr * sh.h), bias(sh.h), alog(sh.h), gg((size_t) dr * sh.h);
+        fill(raw, rng, -40, 40);
+        fill(bias, rng, -3, 3);
+        fill(alog, rng, -3, -0.05);
+        gdp_decay_prep(gg.data(), raw.data(), bias.data(), alog.data(), dr, sh.h, -20.0, true, nullptr);
+        int64_t clipped = 0, bad = 0;
+        for (int64_t r = 0; r < dr; ++r)
+            for (int64_t hh = 0; hh < sh.h; ++hh) {
+                double g = ref_softplus((double) raw[(size_t) r * sh.h + hh] + (double) bias[hh]) *
+                           (double) alog[hh];
+                const bool was = g < -20.0;
+                g = std::fmin(std::fmax(g, -20.0), 0.0);
+                if (was) ++clipped;
+                if (std::fabs((double) gg[(size_t) r * sh.h + hh] - g) > 1e-4) ++bad;
+            }
+        CHECK(clipped > 0, "flash decay: nothing reached the -20 floor - the check would prove nothing");
+        CHECK(bad == 0, "flash decay: %lld of %lld values off the clipped reference", (long long) bad,
+              (long long) (dr * sh.h));
+        // the same inputs with no floor (Nano's files): nothing is clipped, not even at 0
+        const std::vector<float> raw0 = raw;
+        gdp_decay_prep(gg.data(), raw.data(), bias.data(), alog.data(), dr, sh.h, 0.0, false, nullptr);
+        int64_t moved = 0;
+        for (int64_t r = 0; r < dr; ++r)
+            for (int64_t hh = 0; hh < sh.h; ++hh) {
+                const double g = ref_softplus((double) raw0[(size_t) r * sh.h + hh] + (double) bias[hh]) *
+                                 (double) alog[hh];
+                const double got = (double) gg[(size_t) r * sh.h + hh];
+                if (std::fabs(got - g) > 1e-4 * std::fmax(std::fabs(g), 1e-3)) ++moved;
+            }
+        CHECK(moved == 0, "no floor: %lld values differ from the unclipped reference", (long long) moved);
+        std::printf("  flash decay: %lld of %lld values clipped at -20; the no-floor path clips none\n",
+                    (long long) clipped, (long long) (dr * sh.h));
+    }
+
+    // the recurrence at 40 heads: the step's output and state against the f64 reference, token by token
+    {
+        const int64_t T = 3, S = gdp_state_elems(sh);
+        std::vector<TokenIn> toks;
+        for (int64_t t = 0; t < T; ++t) toks.push_back(make_token(sh, rng, false));
+        std::vector<float> state((size_t) S, 0.0f), o((size_t) sh.h * sh.v, 0.0f);
+        fill(state, rng, -0.5f, 0.5f);
+        std::vector<double> Sr((size_t) sh.h * sh.v * sh.d, 0.0), So;
+        for (int64_t hh = 0; hh < sh.h; ++hh)
+            for (int64_t j = 0; j < sh.v; ++j)
+                for (int64_t i = 0; i < sh.d; ++i)
+                    Sr[(hh * sh.v + j) * sh.d + i] = state[(i * sh.h + hh) * sh.v + j];
+        double wc = 0, ws = 0;
+        std::vector<float> oref((size_t) sh.h * sh.v);
+        for (int64_t t = 0; t < T; ++t) {
+            gdp_step(state.data(), toks[t].q.data(), toks[t].k.data(), toks[t].v.data(), toks[t].decay.data(),
+                     toks[t].beta.data(), o.data(), sh, 1, nullptr, 0, nullptr);
+            ref_step_token(Sr, sh.h, sh.v, sh.d, sh.r, toks[t].q.data(), toks[t].k.data(), toks[t].v.data(),
+                           toks[t].beta.data(), toks[t].decay.data(), So, oref);
+            std::vector<double> o64(oref.begin(), oref.end());
+            worst(wc, rel(o.data(), o64));
+            Sr = So;
+        }
+        std::vector<double> want((size_t) S);
+        for (int64_t hh = 0; hh < sh.h; ++hh)
+            for (int64_t j = 0; j < sh.v; ++j)
+                for (int64_t i = 0; i < sh.d; ++i)
+                    want[(i * sh.h + hh) * sh.v + j] = Sr[(hh * sh.v + j) * sh.d + i];
+        ws = rel(state.data(), want);
+        worst(g_worst, std::fmax(wc, ws));
+        CHECK(wc <= 1e-5 && ws <= 1e-5, "flash step: core %.3g state %.3g past 1e-5", wc, ws);
+        std::printf("  flash step: %lld heads, T=%lld, core worst rel %.3g, state worst rel %.3g\n",
+                    (long long) sh.h, (long long) T, wc, ws);
+    }
+}
+
 static void test_rows() {
     std::mt19937 rng(404);
     const GdpShapes sh{16, 3, 8, 3, 4};
@@ -512,6 +641,7 @@ int main() {
         test_conv();
         test_element_ops();
         test_step_parity();
+        test_flash_shape();
         test_rows();
         test_rollback_nr2();
     } catch (const std::exception& e) {

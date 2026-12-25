@@ -2,12 +2,20 @@
 still filling preallocated files): the record in the pack, the check of packs from before it, the sha256 a model file
 is checked against once, and the setup building such a pack again; no GPU, network or model downloads required.
 
+The VERIFIED cache's own rule (setup-api-small-141 item 3; ref/NITS-141.md's serious A item) is pinned in
+VerifiedCacheTests: the record keys a file on size, mtime, inode and change time, a same-size replacement or
+an in-place rewrite the mtime does not advance past is checked again, and an older record without the two
+new fields is never trusted.
+
     python -m unittest tools.test_maya_pack_guard
 """
+import hashlib
+import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -83,6 +91,79 @@ class PackGuardTests(unittest.TestCase):
             maya.pack_step(a, self.d, self.shards, self.d)
             self.assertEqual(len(built), 1)              # changed: built again
             self.assertIsNone(maya.pack_stale(self.pack, self.shards))   # and recorded anew
+
+
+class VerifiedCacheTests(unittest.TestCase):
+    """setup-api-small-141 item 3 / ref/NITS-141.md's serious A item: the VERIFIED record keys a file on
+    its size, mtime, inode and change time - a file replaced by one of equal size and mtime is checked
+    again, an in-place rewrite the mtime does not advance past is caught by the change time, and an older
+    record without the two new fields is never trusted.  No GPU, no model files (1 KB stand-ins)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.d = Path(self.tmp.name)
+        self.f = self.d / "m.gguf"
+        self.body = b"GGUF" + b"\1" * 1024
+        self.f.write_bytes(self.body)
+        self.want = hashlib.sha256(self.body).hexdigest()
+
+    def test_a_current_record_is_not_read_again(self):
+        # (the cache still works: a verified file whose stamp stands is not hashed again - the plan's
+        #  "do not make every start hash whole model files")
+        self.assertTrue(maya.sha256_checked(self.f, self.want))
+        with patch.object(maya, "sha256_ok", side_effect=AssertionError("read again")):
+            self.assertTrue(maya.sha256_checked(self.f, self.want))
+
+    def test_an_equal_size_replacement_is_checked_again(self):
+        # (the file replaced under the record: same size, the mtime pinned to the record's - only the
+        #  inode and the change time can catch it, and they do: the check reads the file again and
+        #  answers False on the new bytes)
+        self.assertTrue(maya.sha256_checked(self.f, self.want))
+        st = self.f.stat()
+        self.f.unlink()
+        self.f.write_bytes(b"GGUF" + b"\2" * 1024)
+        os.utime(self.f, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertFalse(maya.sha256_checked(self.f, self.want))
+
+    @unittest.skipIf(sys.platform == "nt",
+                     "Windows' st_ctime is the file's creation time: an in-place rewrite does not move it "
+                     "(NTFS moves the mtime on every write, so the scenario this pins - a rewrite the "
+                     "mtime does not advance past - is ZFS's, not NTFS's)")
+    def test_an_in_place_rewrite_is_checked_again(self):
+        # (the ZFS tick, ref/NITS-141.md: an in-place same-size rewrite whose mtime does not advance
+        #  past the record's - the change time moves (the sleep puts the rewrite in a later tick than
+        #  the record's), and the check reads the file again)
+        self.assertTrue(maya.sha256_checked(self.f, self.want))
+        st = self.f.stat()
+        time.sleep(0.05)
+        with open(self.f, "wb") as fh:
+            fh.write(b"GGUF" + b"\2" * 1024)
+        os.utime(self.f, ns=(st.st_atime_ns, st.st_mtime_ns))   # (the mtime pinned back to the record's)
+        self.assertFalse(maya.sha256_checked(self.f, self.want))
+
+    def test_an_older_record_without_the_new_fields_is_checked_again(self):
+        # (the plan's rule for an old cache entry: a record written by an older setup - size and mtime
+        #  and the sha it matched, no inode, no change time - that matches the file as it is: the check
+        #  reads the file again, it is never trusted.  Here the file is a same-size replacement of the
+        #  verified one, so the recheck reads new bytes and answers False.)
+        self.assertTrue(maya.sha256_checked(self.f, self.want))
+        self.f.unlink()
+        self.f.write_bytes(b"GGUF" + b"\3" * 1024)
+        st = self.f.stat()
+        book = json.loads((self.d / maya.VERIFIED).read_text())
+        book[self.f.name] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": self.want}
+        (self.d / maya.VERIFIED).write_text(json.dumps(book))
+        self.assertFalse(maya.sha256_checked(self.f, self.want))
+
+    def test_the_record_carries_the_stamp_it_matches_on(self):
+        # (what a verified record holds: the full stamp plus the sha - the fields verified_match needs)
+        self.assertTrue(maya.sha256_checked(self.f, self.want))
+        st = self.f.stat()
+        book = json.loads((self.d / maya.VERIFIED).read_text())
+        self.assertEqual(book[self.f.name], {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                                             "ino": st.st_ino, "ctime_ns": st.st_ctime_ns,
+                                             "sha256": self.want})
 
 
 if __name__ == "__main__":

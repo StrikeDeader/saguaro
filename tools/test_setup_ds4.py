@@ -219,8 +219,8 @@ class Quant35(unittest.TestCase):
             book = {}
             for n in m["sources"]:
                 (have / n).write_bytes(b"x" * m["files"][n])
-                st = (have / n).stat()
-                book[n] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+                book[n] = maya.verified_stamp((have / n).stat())   # (the full stamp: an older record
+                                                                   #  would be checked again, not trusted)
             (have / maya.VERIFIED).write_text(json.dumps(book))
             d = models / maya.DS4_35
             with patch.object(maya, "ok", lambda *x: None), patch.object(maya, "configs", return_value=[]):
@@ -1356,8 +1356,8 @@ class Gguf(unittest.TestCase):
                 f"file {i + 1} ../Engram-Q6_K/{n}\n" for i, n in enumerate(names)), encoding="utf-8")
 
             def book(where, which):
-                (where / maya.VERIFIED).write_text(json.dumps({n: {"size": (where / n).stat().st_size,
-                    "mtime_ns": (where / n).stat().st_mtime_ns} for n in which}), encoding="utf-8")
+                (where / maya.VERIFIED).write_text(json.dumps(
+                    {n: maya.verified_stamp((where / n).stat()) for n in which}), encoding="utf-8")
 
             book(e, names)
             book(d, names[:1])                                  # (the second old copy never checked: kept)

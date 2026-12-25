@@ -8,12 +8,16 @@
 // giveway_order_test; this test pins what the broker does with it: free bytes first, then the
 // table's ranks 1..7 in order with cost breaking ties inside a rank only, no refusal outcome, the
 // MEM-5 vision exception, loans in flight not reclaimable, foreign pressure through the same table
-// and regrow K/V first then experts.
+// and regrow K/V first then experts. PLAN-p7-ds4-port-3 step 1 adds the two piece-5/piece-10
+// members: settle() (the surplus give-back through the same walk) and the growth queue (post /
+// pump / drop / flag check, answered in posting order, across threads).
 #include "saguaro/mem/broker.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace saguaro::mem;
@@ -335,6 +339,177 @@ int main() {
         check(broker.evictable_count() == 0, "removed");
         GrowResult g = broker.grow(7, Where::device, 0, 100);
         check(g.outcome == GrowOutcome::needs_pause && kv.releases() == 0, "the removed evictable is never asked");
+    }
+
+    {   // settle (piece 5): the surplus give-back at a quiet point - the same table walk as grow()
+        // (MEM-7: the table's order across ranks, cost inside a rank only), one log line per give
+        // with for_conv=none (the give-back is the slot's own, not a conversation's), and zero
+        // surplus runs nothing
+        uint64_t free_now = 0;
+        Broker broker([&](Where, int) { return free_now; });
+        FakeEvictable r3(Owner::kv, 3, 1.0);
+        FakeEvictable r6(Owner::kv, 6, 1.0);
+        FakeEvictable r7(Owner::experts, 7, 1.0);
+        r3.set_releasable(1000);
+        r6.set_releasable(1000);
+        r7.set_releasable(1000);
+        broker.add(&r3);
+        broker.add(&r6);
+        broker.add(&r7);
+        collect_log(broker);
+        size_t given = broker.settle(Where::device, 0, 1200);
+        check(given == 1200, "the table walk covered the surplus");
+        check(g_lines.size() == 2, "one line per give");
+        check(g_lines[0] == "mem.give{from_owner=kv,bytes=1000,for_conv=none,rank=3}",
+              "the table's order stands: rank 3 first, for_conv none");
+        check(g_lines[1] == "mem.give{from_owner=kv,bytes=200,for_conv=none,rank=6}", "rank 6 second, partly");
+        check(r7.releases() == 0, "rank 7 was not asked (the surplus was covered)");
+        check(broker.settle(Where::device, 0, 0) == 0, "zero surplus gives nothing");
+        check(g_lines.size() == 2 && r3.releases() == 1, "the zero settle ran nothing");
+        // the slot is noted: regrow() offers its room afterwards (D-008's partner)
+        free_now = 2000;
+        FakeEvictable::offer_order_reset();
+        broker.regrow();
+        check(r3.offers() == 1 && r6.offers() == 1, "settle noted the slot: regrow offers its room");
+    }
+
+    {   // the settle band (piece 5; DESIGN-p7-ds4.md:260's verdict on ELASTIC_HYST_MB): one compiled
+        // value - 128 MB, D-027's one-value shape, never an env
+        check(kSettleHysteresisBytes == (128ull << 20), "the band is 128 MB, compiled");
+        check(kSettleHysteresisBytes == 134217728, "the band's bytes");
+    }
+
+    {   // the growth queue (piece 10; ARCH 2.1): a posted ask is answered by the owner thread's
+        // pump at its quiet point - granted from free bytes, with no evictable touched
+        uint64_t free_now = 1000;
+        Broker broker([&](Where, int) { return free_now; });
+        FakeEvictable kv(Owner::kv, 3, 1.0);
+        kv.set_releasable(1000);
+        broker.add(&kv);
+        check(broker.pump_growth() == 0, "an empty queue answers nothing");
+        check(!broker.growth_queued(), "nothing is queued");
+        auto req = std::make_shared<GrowRequest>();
+        req->conv = 7;
+        req->bytes = 400;
+        check(broker.post_growth(req), "the ask is posted");
+        check(broker.growth_queued(), "the flag check sees it (ARCH 2.3)");
+        collect_log(broker);
+        check(broker.pump_growth() == 1, "the quiet point answers it");
+        check(!broker.growth_queued(), "the queue is empty again");
+        check(req->answer.load() == static_cast<uint8_t>(GrowAnswer::granted), "the answer reads granted");
+        check(req->granted.load() == 0 && req->short_by.load() == 0, "free bytes covered it: nothing given");
+        check(kv.releases() == 0 && g_lines.empty(), "no evictable was touched, nothing logged");
+        // a zero-byte ask is refused at the door (lend()'s zero refusal's shape)
+        auto zero = std::make_shared<GrowRequest>();
+        zero->bytes = 0;
+        check(!broker.post_growth(zero), "a zero-byte ask is refused");
+        check(!broker.post_growth(nullptr), "a null ask is refused");
+        check(!broker.growth_queued(), "the refused asks queued nothing");
+    }
+
+    {   // the queue answers the waits too (MEM-5, SCHED-9): wait_vision and needs_pause land in the
+        // ask's slot, never a refusal
+        uint64_t free_now = 0;
+        Broker broker([&](Where, int) { return free_now; });
+        Loan vision;
+        vision.lender = Owner::vision;
+        vision.borrower = Owner::other;
+        vision.dev = 0;
+        vision.bytes = 4096;
+        vision.reclaim = QuietPoint::encode_end;
+        broker.lend(vision);
+        auto req = std::make_shared<GrowRequest>();
+        req->conv = 7;
+        req->dev = 0;
+        req->bytes = 4096;
+        broker.post_growth(req);
+        check(broker.pump_growth() == 1, "answered");
+        check(req->answer.load() == static_cast<uint8_t>(GrowAnswer::wait_vision),
+              "the in-flight loan holds what is missing: wait_vision (MEM-5's exception)");
+        check(req->short_by.load() == 4096, "the shortfall is in the slot");
+        Broker broker2([&](Where, int) { return free_now; });
+        auto req2 = std::make_shared<GrowRequest>();
+        req2->conv = 7;
+        req2->dev = 0;
+        req2->bytes = 4096;
+        broker2.post_growth(req2);
+        check(broker2.pump_growth() == 1 &&
+                  req2->answer.load() == static_cast<uint8_t>(GrowAnswer::needs_pause),
+              "the empty table: needs_pause");
+    }
+
+    {   // FIFO (piece 10's queue shape): asks are answered in posting order, one grow each
+        uint64_t free_now = 0;
+        Broker broker([&](Where, int) { return free_now; });
+        FakeEvictable kv(Owner::kv, 3, 1.0);
+        kv.set_releasable(300);
+        broker.add(&kv);
+        collect_log(broker);
+        for (ConvId conv = 1; conv <= 3; ++conv) {
+            auto req = std::make_shared<GrowRequest>();
+            req->conv = conv;
+            req->bytes = 100;
+            check(broker.post_growth(req), "posted");
+        }
+        check(broker.pump_growth() == 3, "all three answered");
+        check(kv.releases() == 3, "one grow per ask");
+        check(g_lines.size() == 3 &&
+                  g_lines[0] == "mem.give{from_owner=kv,bytes=100,for_conv=1,rank=3}" &&
+                  g_lines[1] == "mem.give{from_owner=kv,bytes=100,for_conv=2,rank=3}" &&
+                  g_lines[2] == "mem.give{from_owner=kv,bytes=100,for_conv=3,rank=3}",
+              "the asks ran in posting order");
+    }
+
+    {   // drop (piece 10): an asker withdraws its ask before the answer - the ask is never run
+        uint64_t free_now = 0;
+        Broker broker([&](Where, int) { return free_now; });
+        FakeEvictable kv(Owner::kv, 3, 1.0);
+        kv.set_releasable(100);
+        broker.add(&kv);
+        auto first = std::make_shared<GrowRequest>();
+        first->conv = 1;
+        first->bytes = 50;
+        auto second = std::make_shared<GrowRequest>();
+        second->conv = 2;
+        second->bytes = 50;
+        broker.post_growth(first);
+        broker.post_growth(second);
+        check(broker.drop_growth(first), "the posted ask is withdrawn");
+        check(first->answer.load() == static_cast<uint8_t>(GrowAnswer::dropped), "the slot reads dropped");
+        check(!broker.drop_growth(first), "it is not withdrawn twice");
+        check(!broker.drop_growth(nullptr), "a null ask is not withdrawn");
+        check(broker.pump_growth() == 1, "only the standing ask is answered");
+        check(second->answer.load() == static_cast<uint8_t>(GrowAnswer::granted), "the standing ask was answered");
+        check(kv.releases() == 1 && kv.last_want() == 50, "the dropped ask never ran its grow");
+        check(!broker.drop_growth(second), "after the answer the ask is off the queue: not withdrawable");
+    }
+
+    {   // the queue across threads (piece 10; ARCH 2.1): a reader's thread posts, the owner thread
+        // answers - the smoke test of the queue's one mutex (the figures are read on the owner
+        // thread, after the join, as the asker would read them)
+        uint64_t free_now = 100000;
+        Broker broker([&](Where, int) { return free_now; });
+        std::vector<std::shared_ptr<GrowRequest>> reqs;
+        std::thread poster([&] {
+            for (int i = 0; i < 50; ++i) {
+                auto req = std::make_shared<GrowRequest>();
+                req->conv = 100 + i;
+                req->bytes = 100;
+                if (!broker.post_growth(req)) std::abort();
+                reqs.push_back(req);
+            }
+        });
+        poster.join();
+        check(broker.growth_queued(), "the flag check sees the posted asks");
+        check(broker.pump_growth() == 50, "the owner thread answered them all");
+        check(!broker.growth_queued(), "the queue is empty");
+        bool all_granted = true;
+        for (const auto& req : reqs) {
+            if (req->answer.load(std::memory_order_acquire) != static_cast<uint8_t>(GrowAnswer::granted)) {
+                all_granted = false;
+            }
+        }
+        check(all_granted, "every posted ask reads granted on the owner thread");
     }
 
     std::printf("broker_test: %d checks OK\n", checks);

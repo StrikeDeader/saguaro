@@ -17,14 +17,24 @@ Resumable: <out>/results.jsonl carries one JSON line per finished step; a step t
 skipped on restart (a fail or a timeout runs again - the manager fixes and re-runs).  Each step runs as a
 child of its own process group with a time limit (--limit NAME=SECONDS or --limit-all SECONDS, defaults in
 DEFAULT_LIMIT_S): on the limit the child's whole group is stopped (SIGTERM, then SIGKILL - only pids the
-script itself started) and the step is recorded "timeout".  A step's stdout+stderr is <out>/logs/<step>.log.
-The child writes <out>/results/<step>.json; this process turns each finished step into one results.jsonl
-line and, at the end, the summary table (item | off | on | change % | identical? | verdict - slower or not
-identical ships "turn OFF by default") into <out>/summary.md and on stdout.
+script itself started) and the step is recorded "timeout".  Inside a step every LOAD has a limit of its own
+(--file-limit / --arm-limit), so one hung load costs one load and the step goes on.  A step's stdout+stderr
+is <out>/logs/<step>.log.  The child writes <out>/results/<step>.json and one record per load under
+<out>/shared/ (a PASSed record is reused, never reloaded); this process turns each finished step into one
+results.jsonl line and, at the end, the summary table (item | off | on | change % | identical? | verdict -
+slower or not identical ships "turn OFF by default", and a gain inside the drift of the model's two default
+loads ships "not decided") into <out>/summary.md and on stdout.
 
-The steps themselves are steps.py's; the fakes that walk the whole runner on a card-less box are fakes.py's
-(tools/card_tests/rc2_window/test_window.py pins the walk: a passing run, a failing step, a timeout, a
-restart in the middle).
+--plan prints the run's loads before anything starts - every load with its model, its measures and its
+expected minutes, and the total (PLAN-rc2-window-faster.md item 1: the measure of the job) - and runs
+nothing, holds no card.  Note: without --nc-config / --gl-config the plan shows only files-load and
+device-parity - build_loads skips the switches/layouts/glimmer steps whose model has no config - so pass
+the configs to --plan for the real plan.
+
+The steps themselves are steps.py's; the plan and the record book are loads.py's; the fakes that walk the
+whole runner on a card-less box are fakes.py's (tools/card_tests/rc2_window/test_window.py pins the walk: a
+passing run, a failing step, a timeout, a restart in the middle, the shared default arm, the drift verdict,
+the resume per file, the unit limits and the two-at-a-time files that are never timed).
 """
 from __future__ import annotations
 
@@ -43,8 +53,9 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / "tools"))
+import loads as L  # noqa: E402
 
-STEP_ORDER = ("device-parity", "files-load", "switches", "layouts", "glimmer")
+STEP_ORDER = L.STEP_ORDER
 STEP_NUMBERS = {str(i + 1): name for i, name in enumerate(STEP_ORDER)}
 DEFAULT_LIMIT_S = {"device-parity": 45 * 60, "files-load": 4 * 3600, "switches": 3 * 3600,
                    "layouts": 90 * 60, "glimmer": 75 * 60}
@@ -89,6 +100,19 @@ def parse_args(argv=None):
     ap.add_argument("--limit", action="append", default=[], metavar="NAME=SECONDS",
                     help="a step's time limit (name or number); repeatable")
     ap.add_argument("--limit-all", type=int, default=None, help="every step's time limit, seconds")
+    ap.add_argument("--file-limit", type=int, default=2400,
+                    help="one files-load file's limit, seconds: a hung load costs one file, not the step")
+    ap.add_argument("--arm-limit", type=int, default=1800,
+                    help="one load's (one switch side / one layout arm / one Glimmer arm) limit, seconds")
+    ap.add_argument("--card-mem-gb", type=float, default=15.5,
+                    help="one card's memory in GiB (mangonel's T4: about 15.5) - a files-load file of at "
+                         "most twice this loads on a card PAIR")
+    ap.add_argument("--pair-fit-gb", type=float, default=None,
+                    help="override the card-pair fit (default: 2 x --card-mem-gb)")
+    ap.add_argument("--plan", action="store_true",
+                    help="print the run's loads with their expected minutes and the total, and run nothing")
+    ap.add_argument("--plan-minutes", action="append", default=[], metavar="NAME=MINUTES",
+                    help="override one of the cost model's minutes (see loads.py COST); repeatable")
     ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--step", default=None, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
@@ -106,17 +130,10 @@ def limit_for(a, name: str) -> int:
 
 
 def select_steps(a) -> list:
-    out = []
-    for token in str(a.steps).split(","):
-        token = token.strip()
-        if not token:
-            continue
-        name = STEP_NUMBERS.get(token, token)
-        if name not in STEP_ORDER:
-            ap_exit(f"unknown step {token!r} (names: {', '.join(STEP_ORDER)}; numbers 1-5)")
-        if name not in out:
-            out.append(name)
-    return [s for s in STEP_ORDER if s in out]
+    try:
+        return L.select_steps(a.steps)
+    except ValueError as e:
+        ap_exit(str(e))
 
 
 def ap_exit(msg: str) -> None:
@@ -317,26 +334,42 @@ def run_step(a, name: str) -> dict:
 
 
 # ------------------------------------------------------------------------------------------- the summary
-def summary_rows(done: dict) -> list:
+def summary_rows(done: dict, drift: dict | None = None) -> list:
     rows = []
     sw = done.get("switches", {}).get("switches") or []
     for r in sw:
         rows.append(r)
     for r in done.get("layouts", {}).get("layouts") or []:
-        rows.append({"item": r.get("item"), "off": r.get("off"), "on": r.get("on"),
+        rows.append({"item": r.get("item"), "model": r.get("model") or (r.get("item") or "?").split(":")[0],
+                     "off": r.get("off"), "on": r.get("on"),
                      "change_pct": r.get("change_pct"), "identical": r.get("identical"),
                      "verdict": r.get("verdict")})
-    return rows
+    # the last clause of the plan's rule: a gain inside the drift of the model's two default loads is not
+    # a gain the box can show - the verdict is "not decided", never "faster"
+    return L.apply_drift(rows, drift or {})
 
 
-def render_summary(done: dict) -> str:
+def render_summary(done: dict, drift: dict | None = None, planned_drift=()) -> str:
     lines = ["# rc2 card window - the summary", "",
              "| item | off | on | change % | identical? | verdict |",
              "|---|---|---|---|---|---|"]
-    for r in summary_rows(done):
+    for r in summary_rows(done, drift):
         ident = "-" if r.get("identical") is None else ("yes" if r["identical"] else "NO")
         lines.append(f"| {r.get('item', '?')} | {r.get('off')} | {r.get('on')} | {r.get('change_pct')} "
                      f"| {ident} | {r.get('verdict', '?')} |")
+    if drift or planned_drift:
+        lines += ["", "## the drift pair (each model's default arm, measured at the front and the end)", ""]
+        for model, d in sorted(drift.items()):
+            same = d.get("identity_same")
+            lines.append(f"- {model}: {d.get('first_tok_s')} -> {d.get('drift_tok_s')} tok/s "
+                         f"({d.get('drift_pct')} %), identity answers "
+                         + ("the same" if same else ("DIFFERENT" if same is False else "not measured")))
+        # a planned pair with no pass record would otherwise vanish from the summary: the step still
+        # passes and every gain ships unguarded with nothing saying the pair was never measured
+        for model in sorted(m for m in planned_drift if m not in drift):
+            lines.append(f"- {model}: the plan carries a drift load but the pair was never measured "
+                         f"(no pass record - it failed, timed out or never ran): every gain of {model} "
+                         f"ships unguarded")
     lines += ["", "## the steps", ""]
     for name in STEP_ORDER:
         r = done.get(name)
@@ -347,7 +380,8 @@ def render_summary(done: dict) -> str:
             if name == "files-load":
                 files = r.get("files") or []
                 extra = (f" ({sum(1 for e in files if e['status'] == 'pass')} loaded, "
-                         f"{sum(1 for e in files if e['status'] == 'not-here')} not here, "
+                         f"{sum(1 for e in files if e['status'] == 'not-here')} not here yet, "
+                         f"{sum(1 for e in files if e['status'] == 'timeout')} timed out, "
                          f"{sum(1 for e in files if e['status'] == 'fail')} failed)")
             elif name == "glimmer":
                 vr = r.get("verify_rows") or []
@@ -360,17 +394,41 @@ def render_summary(done: dict) -> str:
 
 
 def write_summary(a, done: dict) -> None:
-    text = render_summary(done)
+    drift = L.drift_report(L.Book(a.out))
+    try:
+        planned = sorted({l["model"] for l in L.plan_for(a) if l.get("drift")})
+    except (ValueError, OSError):
+        planned = []   # no readable plan (configs missing): nothing to say the pair was planned
+    text = render_summary(done, drift, planned)
     a.out.mkdir(parents=True, exist_ok=True)
     (a.out / "summary.md").write_text(text, encoding="utf-8")
     print(text)
 
 
 # ------------------------------------------------------------------------------------------- main
+def skippable(prev: dict, a) -> tuple:
+    """(skip?, why): a PASSed step is skipped on a restart - unless it is files-load and left a file
+    "not here yet", which a later batch is exactly for (its records are kept, the rest loads)."""
+    if not prev or prev.get("status") != "pass" or a.force:
+        return False, ""
+    if prev.get("step") == "files-load":
+        left = [e.get("file") for e in (prev.get("files") or []) if e.get("status") == "not-here"]
+        if left:
+            return False, f"{len(left)} file(s) not here yet"
+    return True, ""
+
+
 def main(argv=None) -> int:
     a = parse_args(argv if argv is not None else sys.argv[1:])
     if a.worker:
         return run_worker(a)
+    if a.plan:
+        try:
+            cost = L.parse_minutes(a.plan_minutes)
+            print(L.render_plan(a, L.plan_for(a), cost), end="")
+        except (ValueError, OSError) as e:
+            ap_exit(str(e))
+        return 0
     names = select_steps(a)
     if a.summary_only:
         write_summary(a, read_results(a.out))
@@ -390,9 +448,12 @@ def main(argv=None) -> int:
     failures = 0
     for name in names:
         prev = done.get(name)
-        if prev and prev.get("status") == "pass" and not a.force:
+        skip, why = skippable(prev, a)
+        if skip:
             print(f"[window] step {name}: skip (already pass in {a.out / 'results.jsonl'}; --force re-runs)")
             continue
+        if prev and prev.get("status") == "pass" and why:
+            print(f"[window] step {name}: re-run ({why} - a later batch loads them; the records are kept)")
         result = run_step(a, name)
         append_result(a.out, result)
         done[name] = result

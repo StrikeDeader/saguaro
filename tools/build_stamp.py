@@ -47,14 +47,14 @@ STAMP_LEN = 32                                    # hex characters kept (128 bit
 # (a change there changes how it is built).  A part a tree does not have is skipped (ENGINE_SOURCES' rule, per target).
 TOP_ENGINE_TREE = ("CMakeLists.txt", "cmake", "src", "include", "runtime", "third_party/ggml")
 ENGINE_STAMP_INPUTS = {
-    "maya": TOP_ENGINE_TREE,
-    "maya-ds4": TOP_ENGINE_TREE,
+    "maya": TOP_ENGINE_TREE + ("models/glm",),        # (their families' Model + registration compile into the engine)
+    "maya-ds4": TOP_ENGINE_TREE + ("models/ds4",),
     "maya-mm3": TOP_ENGINE_TREE,
     "maya-hy4": TOP_ENGINE_TREE,
     "maya-metal": TOP_ENGINE_TREE,
     "saguaro-ik2": TOP_ENGINE_TREE,
     "saguaro-ling": TOP_ENGINE_TREE,
-    "saguaro-model": TOP_ENGINE_TREE + ("app", "models/nemochonk", "models/glimmer"),   # (the model host: NemoChonk, Glimmer)
+    "saguaro-model": TOP_ENGINE_TREE + ("app", "models/nemochonk", "models/glimmer", "models/qfn"),   # (the model host: NemoChonk, Glimmer, the QFN seat)
     "saguaro-qfn": ("CMakeLists.txt", "cmake", "src", "include", "runtime",
                     "engines/qfn/CMakeLists.txt", "engines/qfn/cmake",
                     "engines/qfn/src", "engines/qfn/include",

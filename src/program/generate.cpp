@@ -354,7 +354,7 @@ void usage() {
                  "                       or lower --max-context). Env: SAGUARO_GLM_RAM_RESIDENT=1\n"
                  "  --glm-ram-slack N    extra RAM-tier slots per MoE layer (SAGUARO_GLM_RAM_SLACK; default 16 when\n"
                  "                       resident, 0 otherwise)\n"
-                 "  --parallel N         --serve: up to N requests decode at once (1-8, default 1). One GPU decodes\n"
+                 "  --parallel N         --serve: up to N requests decode at once (1 or more, default 1). One GPU decodes\n"
                  "                       them together (each weight read once for all); a split pipelines them\n"
                  "                       across its cards. Each extra conversation keeps its own context state\n"
                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
@@ -3073,7 +3073,7 @@ static int glm_pack_generate(const Options& o) {
     // (12-03, the 9070 XT config: no rows line at all, nothing said why)
     if (o.serve && model.fast() && !mtp_rows) {
         if (model.seq_count() <= 1)
-            std::fprintf(stderr, "glm rows: the batched decode is off - one sequence state: --parallel 2..8 "
+            std::fprintf(stderr, "glm rows: the batched decode is off - one sequence state: --parallel 2 or more "
                                  "(SAGUARO_GLM_SEQS) is what lets the running requests step together\n");
         else if (!model.rows_ok() && !(maya::core::Glm5Model::split_rows_setting() > 0 && model.split_rows_ok()))
             std::fprintf(stderr, "glm rows: the batched decode is off - %s\n",
@@ -3216,8 +3216,9 @@ static int glm_pack_generate(const Options& o) {
     // of its own (prefill_begin's background: the prompt's stream, its own copy of the sequence's layout), and the
     // others go on decoding; its last token and the snapshot follow on this thread (reader_finish).  One at a time:
     // a request that arrives meanwhile waits in `pending`.  SAGUARO_GLM_PREFILL_FG=1: the prompt stops the others, as
-    // before - and so does --kv-streaming without SAGUARO_GLM_BESIDE_STREAM (the read's host copies follow the bound
-    // sequence; the switch gives the read the sequence's own, bl1)
+    // before.  (--kv-streaming's opt-out beside the decode is gone - PLAN-p7-glm-port-1 deleted
+    // SAGUARO_GLM_BESIDE_STREAM, only "on" remains: the read always takes the sequence's own host copies and
+    // residency maps into its View, bl1)
     struct Reader {
         Gen* g = nullptr;
         std::thread th;
@@ -5973,7 +5974,9 @@ int main(int argc, char** argv) {
         }
         else if (a == "--parallel") {   // the sequence states (SAGUARO_GLM_SEQS): n conversations at once
             const int n = std::atoi(next("--parallel"));
-            if (n < 1 || n > 8) { std::fprintf(stderr, "--parallel takes 1..8\n"); return 2; }
+            // (the engine's 8-cap is gone - PLAN-p7-glm-port-1: the bound is the runtime's admission's, not
+            // the engine's; the setup's menu still stops at 8, serve/models.py)
+            if (n < 1) { std::fprintf(stderr, "--parallel takes 1 or more\n"); return 2; }
             set_env("SAGUARO_GLM_SEQS", std::to_string(n).c_str());
         }
         else if (a == "--glm-ram-slack") {

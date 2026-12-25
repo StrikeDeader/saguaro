@@ -118,8 +118,10 @@ import maya_bench as MB  # noqa: E402  --bench: the speed-test standard (one ses
 import calibrate_mm3_prefill as CPF  # noqa: E402  MiniMax's: how this PC reads prompts fastest (chunk, GEMMs)
 import qfn_calibrate as CQ  # noqa: E402  QFN's: the Lamina drafter measured on and off on this PC
 import calibrate as CALH  # noqa: E402  QFN's engine family: the PCIe share, the draft floor, the CPU workers
-from families.glm import MODELS  # noqa: E402  GLM's quant catalogue (families/glm.py: the family
-#  descriptors carry the per-family data; the catalogue is imported under the name it was under)
+from families.glm import DEFAULT_QUANT, MODELS, UNLISTED  # noqa: E402  GLM's quant catalogue (families/glm.py: the family
+#  descriptors carry the per-family data; the catalogue is imported under the name it was under) - and the default's
+#  one constant (DEFAULT_QUANT; part B of PLAN-glm-unsloth-prep flips it) and the quants held off the setup's
+#  screen until part B passes (UNLISTED: downloadable by --model name, never offered, never recommended)
 from families import hy4 as HY4F  # noqa: E402  Hy4-Flash: the family descriptor's layout for the cards a PC has
 from families import ik2 as IK2F  # noqa: E402  Inkling 2 Mini: one card or two (the family descriptor)
 from families import ling as LINGF  # noqa: E402  Ling-3.2-air: the fit planner (the Models page reads the same one)
@@ -582,7 +584,8 @@ def family_target(family: str) -> str:
 
 def qfn_exe() -> Path:
     """saguaro-qfn in this backend's build folder (the top project builds engines/qfn as <build>/qfn; on a Mac
-    engines/qfn/metal's own project builds it there under the same name)."""
+    engines/qfn's Metal backend - SAGUARO_BACKEND=metal, MU-8 - configures into the same <build>/qfn folder
+    under the same target name)."""
     return BUILD / "qfn" / ("saguaro-qfn.exe" if WIN else "saguaro-qfn")
 
 
@@ -2548,8 +2551,9 @@ def glm_fit_lines(cards: list) -> list:
     if not cards:
         return []
     room = vram_and_ram(cards) - GLM_RAM_SPARE_GB
-    ggufs = sorted((q for q in MODELS if not is_exl3(q) and q not in MODELS_BY_HAND),
-                   key=lambda q: MODELS[q]["download_gb"])
+    ggufs = sorted((q for q in MODELS if not is_exl3(q) and q not in MODELS_BY_HAND and q not in UNLISTED),
+                   key=lambda q: MODELS[q]["download_gb"])   # (the unlisted UD quants are not on the setup's screen
+    #  until part B passes, so --check does not list them either: PLAN-glm-unsloth-prep A4)
     fit = [q for q in ggufs if MODELS[q]["download_gb"] <= room]
     big = [q for q in ggufs if q not in fit]
     lines = [f"GLM-5.3-Flash: VRAM + RAM hold about {room:.0f} GB of a model here (the system keeps "
@@ -2954,8 +2958,9 @@ def choose_model(a, models: Path, inst: dict) -> tuple:
         if metal:   # (the recorded folder is an EXL3 quant: as --model-dir above, it runs on NVIDIA GPUs only)
             fail("an EXL3 quant runs on NVIDIA GPUs only", f"a GGUF quant runs on Metal: {ME} --setup --model {next(iter(MODELS))}")
         return "exl3", own
-    opts = [q for q in MODELS if (q not in MODELS_BY_HAND or q == inst.get("quant"))
-            and not (metal and is_exl3(q))]   # (a chosen-by-hand download: only where it is installed; Metal: GGUFs)
+    opts = [q for q in MODELS if ((q not in MODELS_BY_HAND and q not in UNLISTED) or q == inst.get("quant"))
+            and not (metal and is_exl3(q))]   # (a chosen-by-hand or unlisted-until-part-B download: only where it
+    #  is installed; Metal: GGUFs)
     # cards of 24 GB or less: Maya-S24 (its 4-bit attention leaves ~1.5 GB more of the card for experts - decode about
     # 14% faster there), else Maya-S
     # and where VRAM + RAM (less GLM_RAM_SPARE_GB for the system) cannot hold that one, the largest GGUF quant that fits
@@ -2964,7 +2969,10 @@ def choose_model(a, models: Path, inst: dict) -> tuple:
         room = vram_and_ram(cards) - GLM_RAM_SPARE_GB if cards else None
     except Exception:  # noqa: BLE001 - no GPU tools: no card-based recommendation
         cards, room = [], None
-    rec = "Maya-S24" if cards and all(g["vram_gb"] <= 24.5 for g in cards) and "Maya-S24" in MODELS else opts[0]
+    rec = ("Maya-S24" if cards and all(g["vram_gb"] <= 24.5 for g in cards) and "Maya-S24" in MODELS
+           else DEFAULT_QUANT if DEFAULT_QUANT in opts else opts[0])   # (the default's one constant: families/glm.py's
+    #  DEFAULT_QUANT - part B flips it to unsloth's UD-IQ2_XXS when its runs pass; the fit pool below is opts, so the
+    #  unlisted UD quants are never the recommendation until part B lists them)
     if room is not None and MODELS[rec]["download_gb"] > room:
         fit = [q for q in opts if not is_exl3(q) and MODELS[q]["download_gb"] <= room]
         rec = max(fit, key=lambda q: MODELS[q]["download_gb"]) if fit else min(
@@ -3023,6 +3031,36 @@ def cached_generator(bdir: Path) -> str | None:
     m = re.search(r"^CMAKE_GENERATOR:INTERNAL=(.*)$", (bdir / "CMakeCache.txt").read_text(errors="replace"), re.M) \
         if (bdir / "CMakeCache.txt").exists() else None
     return m.group(1).strip() if m else None
+
+
+def migrate_reader_folder(bdir: Path) -> Path | None:
+    """A reader's build folder (build-vision, build-vision-qfn) configured with another generator (BLD-1): CMake
+    refuses a second generator in one folder, and this path compiles the reader from scratch either way - so the
+    folder is moved aside whole, the configure starts fresh with Ninja in its place, and the folder from before
+    is deleted once the build works (finish_reader_migration puts it back when the build does not).  Returns the
+    aside's place, or None when the folder is Ninja's or not there (update-ninja-migrate 1: --update and --setup
+    migrate the ENGINE's build folder; the readers' folders get here without one)."""
+    gen = cached_generator(bdir)
+    if gen is None or gen == "Ninja" or not bdir.exists():
+        return None
+    say(f"  {bdir.name} was configured with the {gen} generator - moving it aside and building it fresh with "
+        f"Ninja ...")
+    aside = bdir.with_name(bdir.name + ".prev")
+    shutil.rmtree(aside, ignore_errors=True)
+    shutil.move(str(bdir), str(aside))
+    return aside
+
+
+def finish_reader_migration(bdir: Path, aside: Path | None, built: bool) -> None:
+    """migrate_reader_folder's ending: the folder from before goes once the build worked, or back when it did
+    not (the failed build's own folder goes with it)."""
+    if aside is None:
+        return
+    if built:
+        shutil.rmtree(aside, ignore_errors=True)
+    else:
+        shutil.rmtree(bdir, ignore_errors=True)
+        shutil.move(str(aside), str(bdir))
 
 
 def ninja_defs(bdir: Path) -> list:
@@ -3669,7 +3707,7 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
     return meta
 
 
-METAL_CPP_URL = "https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip"   # (engines/qfn/metal: Apple's headers,
+METAL_CPP_URL = "https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip"   # (engines/qfn: Apple's headers,
 METAL_CPP_SHA256 = "4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4"   #  pinned by SHA-256)
 
 
@@ -3696,16 +3734,17 @@ def metal_cpp_step() -> Path:
 
 def compile_engine_metal_qfn(llama: Path, src: str, soft=False) -> dict | None:
     """QFN's Metal engine for Qwen3.8-Flash-Next and Qwen4-35B-A3B (it reads the sizes from the GGUF):
-    engines/qfn/metal's own CMake project in build-metal/qfn, the program saguaro-qfn (CMake target strata)."""
+    engines/qfn's one CMake with SAGUARO_BACKEND=metal (MU-8; engines/qfn/cmake/backend_metal.cmake replaced
+    metal/'s own project) configured into build-metal/qfn, the program saguaro-qfn (CMake target strata)."""
     cmake = pick_cmake()
     if cmake is None:
         fail("CMake 3.24 or newer is needed", f"pip installs one into .venv: run {ME} --setup")
     mcpp = metal_cpp_step()
     out = BUILD / "qfn"
     conf = [cmake] + ninja_defs(out)   # (BLD-1: Ninja everywhere)
-    conf += ["-S", str(ROOT / "engines" / "qfn" / "metal"), "-B", str(out), "-DCMAKE_BUILD_TYPE=Release",
-             f"-DMETAL_CPP_DIR={mcpp}", f"-DSAGUARO_GGML_DIR={llama}"]
-    # The engine build stamp (PLAN-build-stamp-1310 item 1): engines/qfn's tree (this Metal build's own project) +
+    conf += ["-S", str(ROOT / "engines" / "qfn"), "-B", str(out), "-DSAGUARO_BACKEND=metal",
+             "-DCMAKE_BUILD_TYPE=Release", f"-DMETAL_CPP_DIR={mcpp}", f"-DSAGUARO_GGML_DIR={llama}"]
+    # The engine build stamp (PLAN-build-stamp-1310 item 1): engines/qfn's tree (the one CMake's Metal backend) +
     # these options hashed, compiled into saguaro-qfn and written to build/<target>.stamp once the build works.
     stamp_opts = engine_stamp_options("metal", [])
     stamp = BS.compute_stamp(ROOT, QFN_TARGET, stamp_opts)
@@ -4819,8 +4858,8 @@ def _plan_json(text: str) -> dict | None:
     decoder = json.JSONDecoder()
     for m in re.finditer(r"\{", text):
         try:
-            value, _end = decoder.raw_decode(text[m.start():])
-        except ValueError:
+            value, _end = decoder.raw_decode(text, m.start())   # (no slice per brace: the scan was quadratic
+        except ValueError:                                       #  on a long answer, p3-update-check L2)
             continue
         if isinstance(value, dict) and "valid" in value:
             return value
@@ -5747,22 +5786,52 @@ def sha256_ok(path: Path, want):
     return got if got in [w.lower() for w in ([want] if isinstance(want, str) else want)] else None
 
 
-VERIFIED = ".maya-verified.json"                   # in a model folder: the files whose sha256 matched, by size, time and the sha
+VERIFIED = ".maya-verified.json"                   # in a model folder: the files whose sha256 matched, by size, time,
+                                                   #  inode, change time and the sha (verified_stamp)
+
+
+def verified_stamp(st) -> dict:
+    """The identity a VERIFIED record keys a file on (setup-api-small-141 item 3; ref/NITS-141.md's serious A
+    item): size and modification time, plus the inode and the change time wherever the system reports
+    them (Linux and macOS: both; Windows: the NTFS file index and the file's creation time - NTFS moves the
+    mtime on every write, so a same-size rewrite is caught there by the mtime and a replacement by the
+    index and the creation time).  The two new fields close the holes size + mtime leave: an in-place
+    same-size rewrite whose mtime does not advance past (ZFS's tick) moves the change time, and a file
+    replaced by another of equal size and mtime moves the inode.  A stat without either field (a system
+    that does not report it) keys on what it has."""
+    stamp = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    ino = getattr(st, "st_ino", None)
+    ctime_ns = getattr(st, "st_ctime_ns", None)
+    if ino is not None:
+        stamp["ino"] = ino
+    if ctime_ns is not None:
+        stamp["ctime_ns"] = ctime_ns
+    return stamp
+
+
+def verified_match(seen: dict, st) -> bool:
+    """Whether a VERIFIED record (`seen`, one file's entry) matches the file as it is now: every field
+    the current stat carries is in the record and equal to it.  An older record without the inode /
+    change time never matches a stat that has them - "check again", never "trusted" (the plan's rule for
+    an old cache entry); a record with fields of its own beyond the stamp still matches."""
+    return all(k in seen and seen[k] == v for k, v in verified_stamp(st).items())
 
 
 def sha256_checked(path: Path, want) -> bool:
-    """sha256_ok, read once: a file that matched is remembered (VERIFIED) with its size, modification time and the
-    sha256 it matched, and not read again until either changes."""
+    """sha256_ok, read once: a file that matched is remembered (VERIFIED) with its size, modification
+    time, inode and change time and the sha256 it matched, and not read again until any of them changes
+    (verified_stamp: a same-size replacement the mtime does not advance past is caught by the inode or
+    the change time; an older record without the two new fields is checked again, never trusted)."""
     book = read_json(path.parent / VERIFIED)
     st = path.stat()
     seen = book.get(path.name) or {}
-    if seen.get("size") == st.st_size and seen.get("mtime_ns") == st.st_mtime_ns:
+    if verified_match(seen, st):
         return True
     say(f"  checking {path.name}'s sha256 ...")
     matched = sha256_ok(path, want)
     if matched is None:
         return False
-    book[path.name] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": matched}
+    book[path.name] = {**verified_stamp(st), "sha256": matched}
     try:
         (path.parent / VERIFIED).write_text(json.dumps(book, indent=1), encoding="utf-8")
     except OSError:
@@ -5793,7 +5862,7 @@ def import_catalog(models: Path) -> list:
         entry(quant, quant, m)
         v = m.get("vision")
         if v:
-            add(quant, f"{quant}/{v['folder']}", v["sha256"])
+            add(quant, f"{quant}/{v['folder']}".rstrip("/"), v["sha256"])   # (folder "": the vision files sit in the model folder itself - unsloth's UD entries)
     cat.append({"label": "GLM-5.3-Flash-DFlash2", "rel": f"GLM-5.3-Flash-DFlash2/{DFLASH['file']}",
                 "size": DFLASH["bytes"], "sha": [DFLASH["sha256"].lower()]})
     quiet = contextlib.redirect_stdout(io.StringIO())
@@ -6668,56 +6737,62 @@ def compile_vision(pc, meta, llama: Path, src: str) -> bool:
         return False
     run([sys.executable, str(ROOT / "tools" / "vision" / "glm5next_patch.py"), str(llama)])
     run([sys.executable, str(ROOT / "tools" / "vision" / "inkling2v_patch.py"), str(llama)])
-    conf = [cmake] + ninja_defs(VBUILD)   # (BLD-1: Ninja everywhere; the cached generator of the folder, when it
-                                          #  is another one, stops the run naming the fix)
-    metal = pc.get("backend") == "metal"
-    archs = meta.get("archs") or pc.get("archs") or []
-    conf += ["-S", str(ROOT / "tools" / "vision"), "-B", str(VBUILD), "-DCMAKE_BUILD_TYPE=Release",
-             f"-DLLAMA_DIR={llama}"]
-    hip = pc.get("backend") == "hip"
-    env = vcvars = bindir = None
-    if hip:
-        conf += ["-DMAYA_VISION_HIP=ON",
-                 "-DMAYA_VISION_HIP_TARGETS=" + ";".join(str(x) for x in archs),
-                 "-DAMDGPU_TARGETS=" + ";".join(str(x) for x in archs),
-                 "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(str(x) for x in archs)]
-        if WIN:
-            # ggml's HIP backend compiles its kernels as C++ on Windows (CMake has no HIP language there): ROCm's
-            # clang for C and C++, in Visual Studio's environment, as the engine (compile_engine_hip)
-            root, clang, bindir, env = hip_toolchain(pc)
-            conf += [f"-DCMAKE_C_COMPILER={(clang.parent / 'clang.exe').as_posix()}",
-                     f"-DCMAKE_CXX_COMPILER={clang.as_posix()}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}"]
-            vcvars = S.find_vcvars(cuda=False)
-        else:
-            conf.append("-DCMAKE_EXE_LINKER_FLAGS=-no-pie")
-        if S.ARM and S.arm_cpu_arch():
-            conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
-    elif not metal:                                    # (macOS: ggml builds its Metal backend by default, no CUDA)
-        conf += ["-DMAYA_VISION_CUDA=ON",
-                 "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(str(x) for x in archs),
-                 f"-DCMAKE_CUDA_COMPILER={meta.get('nvcc') or pc['nvcc']}",
-                 *toolkit_root_defs(meta.get('nvcc') or pc['nvcc'])]
-        if S.ARM and S.arm_cpu_arch():
-            conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
-    if meta.get("host_compiler") and not metal and not hip:
-        conf.append(f"-DCMAKE_CUDA_HOST_COMPILER={shutil.which(meta['host_compiler']) or meta['host_compiler']}")
-    jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
-    say("  Compiling the vision encoder (llama.cpp's image library with ggml's " +
-        ("Metal backend: a minute or two" if metal else ("HIP" if hip else "CUDA") + " kernels: a few minutes") +
-        ", once) ...")
-    def steps(more=()) -> bool:
-        return not cmake_steps(conf + list(more), [cmake, "--build", str(VBUILD), "--target", "maya-vision", "-j",
-                                                   str(jobs)],
-                               dict(os.environ) if metal else env, "" if metal else "build-vision-glm.bat",
-                               vcvars=vcvars, nvcc=None if metal or hip else meta.get("nvcc") or pc["nvcc"],
-                               what="the picture reader", log="build-vision.log")
+    aside = migrate_reader_folder(VBUILD)   # (another generator's folder: moved aside, built fresh - BLD-1)
+    try:
+        conf = [cmake] + ninja_defs(VBUILD)   # (BLD-1: Ninja everywhere)
+        metal = pc.get("backend") == "metal"
+        archs = meta.get("archs") or pc.get("archs") or []
+        conf += ["-S", str(ROOT / "tools" / "vision"), "-B", str(VBUILD), "-DCMAKE_BUILD_TYPE=Release",
+                 f"-DLLAMA_DIR={llama}"]
+        hip = pc.get("backend") == "hip"
+        env = vcvars = bindir = None
+        if hip:
+            conf += ["-DMAYA_VISION_HIP=ON",
+                     "-DMAYA_VISION_HIP_TARGETS=" + ";".join(str(x) for x in archs),
+                     "-DAMDGPU_TARGETS=" + ";".join(str(x) for x in archs),
+                     "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(str(x) for x in archs)]
+            if WIN:
+                # ggml's HIP backend compiles its kernels as C++ on Windows (CMake has no HIP language there): ROCm's
+                # clang for C and C++, in Visual Studio's environment, as the engine (compile_engine_hip)
+                root, clang, bindir, env = hip_toolchain(pc)
+                conf += [f"-DCMAKE_C_COMPILER={(clang.parent / 'clang.exe').as_posix()}",
+                         f"-DCMAKE_CXX_COMPILER={clang.as_posix()}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}"]
+                vcvars = S.find_vcvars(cuda=False)
+            else:
+                conf.append("-DCMAKE_EXE_LINKER_FLAGS=-no-pie")
+            if S.ARM and S.arm_cpu_arch():
+                conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
+        elif not metal:                                    # (macOS: ggml builds its Metal backend by default, no CUDA)
+            conf += ["-DMAYA_VISION_CUDA=ON",
+                     "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(str(x) for x in archs),
+                     f"-DCMAKE_CUDA_COMPILER={meta.get('nvcc') or pc['nvcc']}",
+                     *toolkit_root_defs(meta.get('nvcc') or pc['nvcc'])]
+            if S.ARM and S.arm_cpu_arch():
+                conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
+        if meta.get("host_compiler") and not metal and not hip:
+            conf.append(f"-DCMAKE_CUDA_HOST_COMPILER={shutil.which(meta['host_compiler']) or meta['host_compiler']}")
+        jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
+        say("  Compiling the vision encoder (llama.cpp's image library with ggml's " +
+            ("Metal backend: a minute or two" if metal else ("HIP" if hip else "CUDA") + " kernels: a few minutes") +
+            ", once) ...")
+        def steps(more=()) -> bool:
+            return not cmake_steps(conf + list(more), [cmake, "--build", str(VBUILD), "--target", "maya-vision", "-j",
+                                                       str(jobs)],
+                                   dict(os.environ) if metal else env, "" if metal else "build-vision-glm.bat",
+                                   vcvars=vcvars, nvcc=None if metal or hip else meta.get("nvcc") or pc["nvcc"],
+                                   what="the picture reader", log="build-vision.log")
 
-    # only the towers and kernels the models' pictures use are compiled (tools/vision/lean.cmake); should that stop on
-    # some toolchain, all of llama.cpp's image library is, as before v1.1.78 (the build folder then keeps that choice)
-    if not steps():
-        say("  (once more, with all of llama.cpp's image library: -DMAYA_VISION_FULL=ON)")
-        if not steps(["-DMAYA_VISION_FULL=ON"]):
-            return False
+        # only the towers and kernels the models' pictures use are compiled (tools/vision/lean.cmake); should that stop on
+        # some toolchain, all of llama.cpp's image library is, as before v1.1.78 (the build folder then keeps that choice)
+        if not steps():
+            say("  (once more, with all of llama.cpp's image library: -DMAYA_VISION_FULL=ON)")
+            if not steps(["-DMAYA_VISION_FULL=ON"]):
+                finish_reader_migration(VBUILD, aside, False)
+                return False
+    except BaseException:
+        finish_reader_migration(VBUILD, aside, False)   # (a fail() between the move and the ending: the folder from before goes back, as migrate_build_folder guards the engine's)
+        raise
+    finish_reader_migration(VBUILD, aside, True)
     if bindir is not None and VEXE.exists():
         copy_hip_dlls(bindir, VEXE.parent)
     VSTAMP.write_text(json.dumps({"src": src, "archs": archs, "llama": str(llama),
@@ -6727,23 +6802,28 @@ def compile_vision(pc, meta, llama: Path, src: str) -> bool:
 
 
 def vision_files_dir(a, m: dict, d: Path, models: Path | None = None, before: Path | None = None) -> Path:
-    """Where the vision encoder's two files are: --vision-dir; else the first of <model folder>/vision, the folder the
-    config before took them from, the model folder, the folder above it and the models folder that holds both (an
-    earlier install's flat layout); else <model folder>/vision, where they are downloaded to."""
+    """Where the vision encoder's files are (the mmproj, and the vocab when the entry names one): --vision-dir; else
+    the first of <model folder>/vision, the folder the config before took them from, the model folder, the folder
+    above it and the models folder that holds both (an earlier install's flat layout); else <model folder>/vision,
+    where they are downloaded to (an entry whose folder is "" downloads to the model folder itself)."""
     if getattr(a, "vision_dir", None):
         return Path(a.vision_dir).expanduser().resolve()
     home = d / m["folder"]
+    keys = ("mmproj", "vocab") if "vocab" in m else ("mmproj",)   # (no "vocab": the tokenizer is the model's own - see vision_step)
     for c in dict.fromkeys(x for x in (home, before, d, d.parent, models) if x is not None):
-        if all((c / m[k]).is_file() and (c / m[k]).stat().st_size > 0 for k in ("mmproj", "vocab")):
+        if all((c / m[k]).is_file() and (c / m[k]).stat().st_size > 0 for k in keys):
             return c
     return home
 
 
-def vision_step(a, pc, meta, llama: Path, d: Path, quant: str, models: Path | None = None) -> dict | None:
+def vision_step(a, pc, meta, llama: Path, d: Path, quant: str, models: Path | None = None,
+                shards: list | None = None) -> dict | None:
     """The config's "vision" entry - the image encoder and its files - or None (images off).  The server starts the
     encoder only while a request's new pictures are encoded, in GPU memory the model lends it, and measures on the
     first start how much that is on this GPU (serve/server.py, vision_footprint).  On a Mac (Metal: one memory, no
-    lending) it stays resident beside the model."""
+    lending) it stays resident beside the model.  An entry whose vision has no "vocab" ("vocab_from": "model" -
+    unsloth's UD entries, PLAN-glm-unsloth-prep A2) reads its markers from the model's own first shard: it carries
+    the whole tokenizer in its metadata and maya_vision opens it vocab-only - no Maya file for a UD install."""
     step(7, "images (the vision encoder)")
     # a GGUF of your own reads pictures with the same files: the vision tower and the tokenizer are the same in
     # every GLM-5.3-Flash quant
@@ -6758,16 +6838,22 @@ def vision_step(a, pc, meta, llama: Path, d: Path, quant: str, models: Path | No
     before = read_json(CN.locate(ROOT, f"{glm_config_stem(quant)}{BACKEND_SUFFIX.get(pc.get('backend'), '')}")).get("vision")
     was = before.get("mmproj") if isinstance(before, dict) else None
     vd = vision_files_dir(a, m, d, models, Path(was).parent if was else None)
-    files = {k: vd / m[k] for k in ("mmproj", "vocab")}
+    files = {"mmproj": vd / m["mmproj"]}
+    if "vocab" in m:
+        files["vocab"] = vd / m["vocab"]
+    else:
+        files["vocab"] = (shards if shards else local_shards(spec, d))[0]
     missing = [p for p in files.values() if not p.exists() or (m["sha256"].get(p.name) and p.stat().st_size == 0)]
     if missing and getattr(a, "vision_dir", None):
+        need = f"{m['mmproj']} and {m['vocab']}" if "vocab" in m else m["mmproj"]
         fail(f"--vision-dir {a.vision_dir} lacks " + ", ".join(p.name for p in missing),
-             f"put {m['mmproj']} and {m['vocab']} there, or leave --vision-dir out to download them")
+             f"put {need} there, or leave --vision-dir out to download them")
     if missing:
         repo, rev = m.get("repo", spec["repo"]), m.get("revision", spec["revision"])
         src_url = {p: hf_url(repo, rev, m["folder"], p.name) for p in missing}
+        where = f" (folder {m['folder']}/)" if m["folder"] else " (the repo's top)"
         say(f"  The vision encoder's files ({m['download_gb']:.2f} GB) from https://huggingface.co/"
-            f"{repo} (folder {m['folder']}/), into {vd}:")
+            f"{repo}{where}, into {vd}:")
         for p in missing:
             say("    " + shell_join(["curl", "-L", "--fail", "-C", "-", "-o", str(p), src_url[p]]))
         # (--yes alone never downloads: it takes "n" here, as at the model's download)
@@ -8847,9 +8933,9 @@ def bench_build_dir(cfg: dict) -> Path | None:
     STANDALONE engines/qfn build (the P40's build-p40, tools/qfn/build.sh) has no such folder above:
     its own one holds the cache of the engines/qfn project, and other_root configures that project there (12-01:
     the P40's --compare could not build the other commit at all).  The Mac is the same standalone case:
-    engines/qfn/metal's own CMake project configures into build-metal/qfn (the exe's own folder holds its cache),
-    and build-metal/ itself may carry ANOTHER project's cache (maya-metal's, the top project with
-    MAYA_ENABLE_METAL) - taking that one would build the other checkout's TOP project and ask it for
+    engines/qfn's Metal backend (SAGUARO_BACKEND=metal, MU-8) configures into build-metal/qfn (the exe's own
+    folder holds its cache), and build-metal/ itself may carry ANOTHER project's cache (maya-metal's, the top
+    project with MAYA_ENABLE_METAL) - taking that one would build the other checkout's TOP project and ask it for
     saguaro-qfn, a target no version's top project has on Metal ("ninja: unknown target 'saguaro-qfn'", the Mac's
     1.3.13 baseline, PLAN-g3-baseline-tag-build)."""
     if config_family(cfg) != "qfn":
@@ -9642,7 +9728,7 @@ def _set_up(a, prev: dict) -> Path | None:
     d, shards, quant = got
     dflash = drafter_step(models) if draft == "dflash2" else None
     pack = metal_tokenizer_step(a, d, shards, quant) if metal else pack_step(a, d, shards, llama, quant)       # 6
-    vision = vision_step(a, pc, meta, llama, d, quant, models)  # 7
+    vision = vision_step(a, pc, meta, llama, d, quant, models, shards)  # 7
     cfg_path = write_config(a, pc, meta, pack, quant, ctx, models, vision, choice, dflash, shards[0] if metal else None,
                             rb)   # 8
     if dflash is not None and metal:                   # (the speed calibration is CUDA's: on a Mac the choice is yours)
@@ -9795,8 +9881,8 @@ def ds4_table_dupes(pack: Path, d: Path) -> list:
     """A second copy of a file the pack reads from beside the model folder (a shared Engram set: Engram-Q6_K) left in
     the model folder d under the same name - Maya-XS v1's table shards after the update to v2 (#777): a hard link to
     the shared copy takes its place, so the disk holds one copy and any path to either name still works.  Only when
-    both were checked against the same published sha256 (VERIFIED, size and time unchanged) - else left as they are.
-    The names relinked."""
+    both were checked against the same published sha256 (VERIFIED, the file's stamp unchanged - size, time,
+    inode and change time) - else left as they are.  The names relinked."""
     done = []
     for f in pack_index_files(pack) or []:
         if f.parent.resolve() == d.resolve() or not f.is_file():
@@ -9809,8 +9895,10 @@ def ds4_table_dupes(pack: Path, d: Path) -> list:
             continue
 
         def verified(p: Path) -> bool:
-            seen, st = read_json(p.parent / VERIFIED).get(p.name) or {}, p.stat()
-            return seen.get("size") == st.st_size and seen.get("mtime_ns") == st.st_mtime_ns
+            # (the full stamp, verified_match: an older record without the inode / change time is no
+            #  proof - a same-size replacement would pass size + mtime alone, and this check decides
+            #  whether a file gets replaced by a hard link to the other copy)
+            return verified_match(read_json(p.parent / VERIFIED).get(p.name) or {}, p.stat())
 
         if not (verified(old) and verified(f)):
             continue
@@ -9820,7 +9908,7 @@ def ds4_table_dupes(pack: Path, d: Path) -> list:
             os.replace(tmp, old)
             done.append(old.name)
             book, st = read_json(d / VERIFIED), old.stat()   # (the same checked file now: not read again)
-            book[old.name] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+            book[old.name] = verified_stamp(st)
             (d / VERIFIED).write_text(json.dumps(book, indent=1), encoding="utf-8")
         except OSError as x:
             tmp.unlink(missing_ok=True)
@@ -10577,7 +10665,8 @@ def ds4_link_engram(d: Path, m: dict, models: Path, prev: dict):
             except OSError:
                 continue
             seen = read_json(o / VERIFIED).get(name)
-            if seen:   # (a hard link: the same size and time - its check still holds)
+            if seen:   # (a hard link: the same file, its stamp and check still hold - an older record
+                       #  without the inode / change time is checked again, never trusted)
                 book = read_json(d / VERIFIED)
                 book[name] = seen
                 try:
@@ -12392,43 +12481,50 @@ def compile_vision_qfn(pc, meta, llama: Path, src: str) -> bool:
     if cmake is None:
         return False
     fresh_qfn_build(QFN_VBUILD)           # (a cache of before the SAGUARO_* rename cannot re-configure)
-    hip, metal = pc.get("backend") == "hip", pc.get("backend") == "metal"
-    conf = [cmake] + ninja_defs(QFN_VBUILD)   # (BLD-1: Ninja everywhere)
-    archs = meta.get("archs") or pc.get("archs") or []
-    conf += ["-S", str(ROOT / "engines" / "qfn" / "tools" / "vision"), "-B", str(QFN_VBUILD),
-             "-DCMAKE_BUILD_TYPE=Release", f"-DLLAMA_DIR={llama}", "-DSAGUARO_PORTABLE=OFF"]
-    env = vcvars = bindir = None
-    if hip:
-        conf += ["-DSAGUARO_VISION_HIP=ON", "-DSAGUARO_VISION_HIP_ARCHS=" + ";".join(str(x) for x in archs)]
-        if WIN:                                        # (ROCm's clang for the host code too, in VS's environment,
-                                                       #  as the engine and vision-glm)
-            root, clang, bindir, env = hip_toolchain(pc)
-            conf += [f"-DCMAKE_C_COMPILER={(clang.parent / 'clang.exe').as_posix()}",
-                     f"-DCMAKE_CXX_COMPILER={clang.as_posix()}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}"]
-            vcvars = S.find_vcvars(cuda=False)
-        else:
-            conf.append("-DCMAKE_EXE_LINKER_FLAGS=-no-pie")   # (ggml-hip's objects: the engine's build says the same)
-        if S.ARM and S.arm_cpu_arch():
-            conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
-    elif not metal:   # (a Mac: SAGUARO_VISION_METAL is ON by default, the shaders embedded in the program)
-        conf += ["-DSAGUARO_VISION_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(str(x) for x in archs),
-                 f"-DCMAKE_CUDA_COMPILER={meta.get('nvcc') or pc['nvcc']}",
-                 *toolkit_root_defs(meta.get("nvcc") or pc["nvcc"]),
-                 *host_compiler_defs(meta.get("host_compiler"))]   # (the engine's host g++ too: CUDA 12.0 on a P40
-        if WIN and (clang_cl := find_clang_cl()) is not None:
-            # (the engine's compiler on Windows: the reader's C++ goes to clang-cl too, as saguaro-qfn's does -
-            #  nvcc's host code stays cl; without clang-cl the line is as before and cl takes it)
-            conf += [f"-DCMAKE_C_COMPILER={clang_cl}", f"-DCMAKE_CXX_COMPILER={clang_cl}"]
-        if S.ARM and S.arm_cpu_arch():
-            conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
-    jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
-    say("  Compiling QFN's picture reader (llama.cpp's image library with " +
-        ("Metal" if metal else "HIP" if hip else "CUDA") + " kernels: " + ("a few" if metal else "10-20") +
-        " minutes, once) ...")
-    if cmake_steps(conf, [cmake, "--build", str(QFN_VBUILD), "--target", "strata-vision", "-j", str(jobs)],
-                   env, "build-vision-qfn.bat", vcvars=vcvars,
-                   nvcc=None if hip or metal else meta.get("nvcc") or pc["nvcc"]):
-        return False
+    aside = migrate_reader_folder(QFN_VBUILD)   # (another generator's folder: moved aside, built fresh - BLD-1)
+    try:
+        hip, metal = pc.get("backend") == "hip", pc.get("backend") == "metal"
+        conf = [cmake] + ninja_defs(QFN_VBUILD)   # (BLD-1: Ninja everywhere)
+        archs = meta.get("archs") or pc.get("archs") or []
+        conf += ["-S", str(ROOT / "engines" / "qfn" / "tools" / "vision"), "-B", str(QFN_VBUILD),
+                 "-DCMAKE_BUILD_TYPE=Release", f"-DLLAMA_DIR={llama}", "-DSAGUARO_PORTABLE=OFF"]
+        env = vcvars = bindir = None
+        if hip:
+            conf += ["-DSAGUARO_VISION_HIP=ON", "-DSAGUARO_VISION_HIP_ARCHS=" + ";".join(str(x) for x in archs)]
+            if WIN:                                        # (ROCm's clang for the host code too, in VS's environment,
+                                                           #  as the engine and vision-glm)
+                root, clang, bindir, env = hip_toolchain(pc)
+                conf += [f"-DCMAKE_C_COMPILER={(clang.parent / 'clang.exe').as_posix()}",
+                         f"-DCMAKE_CXX_COMPILER={clang.as_posix()}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}"]
+                vcvars = S.find_vcvars(cuda=False)
+            else:
+                conf.append("-DCMAKE_EXE_LINKER_FLAGS=-no-pie")   # (ggml-hip's objects: the engine's build says the same)
+            if S.ARM and S.arm_cpu_arch():
+                conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
+        elif not metal:   # (a Mac: SAGUARO_VISION_METAL is ON by default, the shaders embedded in the program)
+            conf += ["-DSAGUARO_VISION_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(str(x) for x in archs),
+                     f"-DCMAKE_CUDA_COMPILER={meta.get('nvcc') or pc['nvcc']}",
+                     *toolkit_root_defs(meta.get("nvcc") or pc["nvcc"]),
+                     *host_compiler_defs(meta.get("host_compiler"))]   # (the engine's host g++ too: CUDA 12.0 on a P40
+            if WIN and (clang_cl := find_clang_cl()) is not None:
+                # (the engine's compiler on Windows: the reader's C++ goes to clang-cl too, as saguaro-qfn's does -
+                #  nvcc's host code stays cl; without clang-cl the line is as before and cl takes it)
+                conf += [f"-DCMAKE_C_COMPILER={clang_cl}", f"-DCMAKE_CXX_COMPILER={clang_cl}"]
+            if S.ARM and S.arm_cpu_arch():
+                conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
+        jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
+        say("  Compiling QFN's picture reader (llama.cpp's image library with " +
+            ("Metal" if metal else "HIP" if hip else "CUDA") + " kernels: " + ("a few" if metal else "10-20") +
+            " minutes, once) ...")
+        if cmake_steps(conf, [cmake, "--build", str(QFN_VBUILD), "--target", "strata-vision", "-j", str(jobs)],
+                       env, "build-vision-qfn.bat", vcvars=vcvars,
+                       nvcc=None if hip or metal else meta.get("nvcc") or pc["nvcc"]):
+            finish_reader_migration(QFN_VBUILD, aside, False)
+            return False
+    except BaseException:
+        finish_reader_migration(QFN_VBUILD, aside, False)   # (a fail() between the move and the ending: the folder from before goes back, as migrate_build_folder guards the engine's)
+        raise
+    finish_reader_migration(QFN_VBUILD, aside, True)
     vexe = qfn_vision_exe(hip)
     if bindir is not None and vexe.exists():
         copy_hip_dlls(bindir, vexe.parent)
@@ -12887,6 +12983,27 @@ def keep_p40_expert(old: dict, cfg: dict, pascal: bool) -> None:
         cfg.setdefault("settings", {})["p40_expert"] = True
 
 
+def qfn_peer_of(lay: dict, pc: dict, quant: str, old: dict, profile_ok: bool) -> tuple | None:
+    """(bigger, smaller) when the two-mismatched-cards rule fires for this layout (plan setup-peer-device-mismatch,
+    1.3.11: two MISMATCHED NVIDIA cards run the engine's --peer-device instead of the layer split - the larger card
+    every layer and the experts that fit on it, the smaller an expert-cache tier).  The rule and its measured case:
+    families.qfn's peer_pair / peer_holds.  Where it does not fire - equal or near-equal cards, three or more, an
+    AMD or a Metal box, a larger card that cannot hold its non-expert load plus a real expert share, no expert
+    profile for the tier to start from, or the config's "no_peer" - the layout stays the layer split's, byte for
+    byte.  set_up_qfn asks it too, so step 2's layout line does not claim the split the config step may replace
+    (setup-peer-device-mismatch N-2)."""
+    if not (lay.get("layer_split") and len(pc.get("gpus") or []) == 2 and profile_ok
+            and not no_peer_of(old) and (pc.get("backend") or "cuda") == "cuda"):
+        return None
+    pair = QF.peer_pair(pc["gpus"])
+    if pair is None:
+        return None
+    big, _small = pair
+    non_expert = (QF.dense_gib(quant) + QF.kv_resident_gib(lay.get("kv_resident") or 0)
+                  + QF.ACTIVATIONS_GIB + QF.RESERVE_GIB)
+    return pair if QF.peer_holds(non_expert, float(big.get("vram_gb") or 0)) else None
+
+
 def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Path, mtp: Path | None, ctx: int,
                      models: Path, d: Path, prev: dict, vision: dict | None = None) -> Path:
     """saguaro-qwen3.8-flash-next-<quant>[-hip].json (saguaro-cyber-frost[-hip].json for CYBER-FROST, whose config
@@ -12946,20 +13063,8 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
                  "--help for the rest) and run the setup again")
     # (plan setup-peer-device-mismatch, 1.3.11: two MISMATCHED NVIDIA cards run the engine's --peer-device instead
     #  of the layer split - the larger card every layer and the experts that fit on it, the smaller an expert-cache
-    #  tier.  The rule and its measured case: tools/qfn_fit.py's peer_pair / peer_holds.  Where it does not fire -
-    #  equal or near-equal cards, three or more, an AMD or a Metal box, a larger card that cannot hold its
-    #  non-expert load plus a real expert share, no expert profile for the tier to start from, or the config's
-    #  "no_peer" - the layout stays the layer split's, byte for byte.)
-    peer = None
-    if (lay["layer_split"] and len(pc["gpus"]) == 2 and profile_ok and not no_peer_of(old)
-            and (pc.get("backend") or "cuda") == "cuda"):
-        pair = QF.peer_pair(pc["gpus"])
-        if pair:
-            big, small = pair
-            non_expert = (QF.dense_gib(quant) + QF.kv_resident_gib(lay["kv_resident"])
-                          + QF.ACTIVATIONS_GIB + QF.RESERVE_GIB)
-            if QF.peer_holds(non_expert, float(big.get("vram_gb") or 0)):
-                peer = (big, small)
+    #  tier.  The rule itself: qfn_peer_of, asked the same way by set_up_qfn's layout line.)
+    peer = qfn_peer_of(lay, pc, quant, old, profile_ok)
     if peer is not None:
         big, small = peer
         vbig, vsmall = float(big.get("vram_gb") or 0), float(small.get("vram_gb") or 0)
@@ -13170,6 +13275,19 @@ def qfn_context_cost(par: int, ctx: int, lay: dict) -> None:
 QFN_SLOT_BUDGET_MIB = 1024   # (the engine's SAGUARO_ELASTIC_SLOTS_MIB default a card - generate.cpp)
 
 
+def qwen4_give_room_mib(fitted: dict, env: dict) -> int:
+    """The expert cache's give-way room for qfn_parallel_slot_check, in MiB: fit()'s expert_room_gib - the card's
+    free room after the must-stay part - minus the card's slot budget as this config's env sets it.  The engine
+    makes the cache at load AFTER the budget (write_config_qfn prices its room the same way), so the check's
+    budget + give-way room is the room counted once: a context is not refused for room the budget already holds,
+    and one 1 GiB of K/V too long does not pass (paul-kv-giveway-164k nit 4)."""
+    try:
+        budget = int(str(env.get("SAGUARO_ELASTIC_SLOTS_MIB") or QFN_SLOT_BUDGET_MIB))
+    except ValueError:
+        budget = QFN_SLOT_BUDGET_MIB
+    return max(0, int((fitted.get("expert_room_gib") or 0.0) * 1024) - max(0, budget))
+
+
 def qwen4_slot_holds(a, prev: dict, m: str, backend: str, n_cards: int):
     """default_context's slot_holds for Qwen4: write_config_qwen4's own slot check, asked before the context is chosen -
     or None where that check does not apply (AMD and Metal force lean slots).  The env's slot keys and the answers at
@@ -13184,7 +13302,7 @@ def qwen4_slot_holds(a, prev: dict, m: str, backend: str, n_cards: int):
         try:
             with contextlib.redirect_stdout(io.StringIO()):
                 qfn_parallel_slot_check("", par, ctx, kv, n_cards, env,
-                                        give_room_mib=int((fitted.get("expert_room_gib") or 0.0) * 1024))
+                                        give_room_mib=qwen4_give_room_mib(fitted, env))
         except SystemExit:
             return False
         return True
@@ -13319,8 +13437,17 @@ def set_up_qfn(a, prev: dict) -> Path | None:
            ("" if m.get("measured") else f"; {Q.QFN_QUANTS[quant]} is not measured on AMD yet"))
         ok(f"the GPU holds the most-used experts, {qfn_ram_said(lay)}")
     else:
-        ok(f"layout: {lay['said']}" + (" - the live 4x Tesla T4 server's own split"
-                                       if lay["measured"] else " (not measured on these cards yet)"))
+        # (setup-peer-device-mismatch N-2: two mismatched cards run the engine's expert-cache tier, not the layer
+        #  split - this line must not claim what the config step may replace.  The pack's profile shape is not
+        #  known at step 2: a fresh setup's shipped profile matches this model's, so profile_ok is taken as true;
+        #  a PC whose only profile is of another shape keeps the split at the config - the one case where this
+        #  line over-promises, and the config step's own line then says the split stays.)
+        if qfn_peer_of(lay, pc, quant, prev, True):
+            ok("layout: the two cards are mismatched - the config step runs the smaller as an expert-cache tier "
+               "(--peer-device) instead of splitting the layers")
+        else:
+            ok(f"layout: {lay['said']}" + (" - the live 4x Tesla T4 server's own split"
+                                           if lay["measured"] else " (not measured on these cards yet)"))
         ok(f"the cards hold the most-used experts of their layers, {qfn_ram_said(lay)}")
     memlock_tier_warn(lay["resident_budget_gib"])        # (P3: a soft RLIMIT_MEMLOCK under the planned tier: one
                                                          #  warning with the fix - nothing is pinned differently)
@@ -13871,6 +13998,10 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     reserve = getattr(a, "vram_reserve_mib", None)
     if reserve is None:
         reserve = gpu_reserve_mib(cards)
+    ok(f"VRAM kept free on each GPU: {reserve} MiB " +
+       ("(--vram-reserve-mib)" if getattr(a, "vram_reserve_mib", None) is not None else
+        f"({gpu_reserve_why(cards)}; --vram-reserve-mib changes it)"))   # (every other family's line: a setup
+    #  again works the reserve out anew - the monitor moved to another GPU, the cards changed - and says so)
     args = ["--pack", str(pack), "--native", str(files[0])]
     if not dense:
         args += ["--expert-cache", "auto"]
@@ -13944,10 +14075,11 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     if not hip and pc.get("backend") != "metal":   # (AMD forces lean slots: no VRAM budget for a slot's K/V to fail
         #  against; Metal's engine forces lean slots too - generate.cpp's elastic_slots_mode)
         # paul-kv-giveway-164k step 5: the expert cache's give-way room on this card (families.qwen4's own expert room:
-        # the VRAM left after the must-stay part - the engine evicts experts down to its working minimum for K/V)
+        # the VRAM left after the must-stay part - the engine evicts experts down to its working minimum for K/V -
+        # minus the card's slot budget the cache is made after, qwen4_give_room_mib)
         qfn_parallel_slot_check(Q.shown("qwen4", f"{m}-{q}"), int(par), ctx,
                                 Q4F.kv_layers(m) * Q4F.KV_BYTES_LAYER, len(cards), env,
-                                give_room_mib=int((fitted.get("expert_room_gib") or 0.0) * 1024))
+                                give_room_mib=qwen4_give_room_mib(fitted, env))
     # pictures as Qwen3.8-Flash-Next's (write_config_qfn): the elastic reader, lent room by the batch slots or,
     # on one NVIDIA card at parallel 1, by a --vram-elastic expert cache; neither path: text only
     if vexe is not None and mmproj is not None:
@@ -14837,7 +14969,8 @@ def link_published(dst: Path, size: int, sha: str, places: list) -> Path | None:
         except OSError:
             continue
         seen = read_json(src.parent / VERIFIED).get(src.name)
-        if seen:   # (a hard link: the same size and time - its check still holds)
+        if seen:   # (a hard link: the same file, its stamp and check still hold - an older record
+                   #  without the inode / change time is checked again, never trusted)
             book = read_json(dst.parent / VERIFIED)
             book[dst.name] = seen
             try:

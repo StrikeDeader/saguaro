@@ -9,6 +9,11 @@
 #   kl.py build --out kl-set.json [--tokenizer DIR]   tokenize the prompt set (CPU; run once, the ids are frozen)
 #   kl.py run --config CFG.json --set kl-set.json --out DIR   one engine, every prompt once (GPUs: the lead only)
 #   kl.py compare REF_DIR RUN_DIR [...] [--json F]    the table + verdict per run against REF (the base arm)
+#                                                      [--record F --record-setting KEY --record-value VAL
+#                                                       --record-run NAME ...]  append this compare's row to
+#                                                      data/setting-measurements.json (item 2 of
+#                                                      PLAN-settings-quality-page-2; the KL, the top-1 and the
+#                                                      floor arm's KL are the compare's own)
 # REF may instead be a BF16 reference directory (tools/qfn/bf16_ref.py: the BF16 model's own logits on the
 # same set, meta.json's "bf16_reference"): compare then scores each run against the BF16 model and ranks the
 # runs by closeness to it (mean KL, top-1, PPL) - RULE's PASS/FAIL is the kernel-against-kernel bar and is
@@ -36,6 +41,8 @@ if str(ROOT / "tools") not in sys.path:
 import settings_schema  # noqa: E402  tools/settings_schema.py: the settings schema - qfn_settings_args, the one
 #  --settings-file builder the server and every engine-starting tool share (GitHub #33: a key in a config's
 #  "settings" block never reaches the engine unless the run carries the config's path)
+import setting_measurements as SM  # noqa: E402  tools/setting_measurements.py: the measurements table's
+#  schema and its one writer (--record appends this compare's row through it)
 # The prompt sources, repo-relative and fixed (every host at this commit builds the same set): the operations
 # docs, the CI's YAML, the design notes - concatenated, each prompt takes its `head` tokens from the front.
 OPS_DOCS = ["docs/USING.md", "docs/SETUP.md", "docs/TUNING.md", "docs/TROUBLESHOOTING.md",
@@ -584,9 +591,55 @@ def cmd_compare(a):
             bad = {seg: verdict_floor(v, fl[seg]) for seg, v in r.items() if seg != "ALL" and seg in fl}
             bad = {k: w for k, w in bad.items() if w}
             print(f"{name:10s} " + ("PASS" if not bad else "FAIL (" + "; ".join(f"{k}: " + ", ".join(w) for k, w in bad.items()) + ")"))
+    if a.record:
+        record_measurement(a, ref, allres)
     if a.json:
         pathlib.Path(a.json).write_text(json.dumps(allres, indent=1))
     return 0
+
+
+def record_measurement(a, ref, allres):
+    """--record: append this compare's row to data/setting-measurements.json (PLAN-settings-quality-page-2
+    item 2) through the ONE writer, tools/setting_measurements.py's append_row.  The numbers are the
+    compare's own - the run's mean KL and top-1 against the reference, and the floor arm's KL as the
+    repeat floor when --floor named one; nothing here is typed in.  One row per compare, for the run
+    --record-run names (the only run when there is one): comparing several arms and recording one of them
+    without naming it would put another arm's number under this one's value."""
+    import setting_measurements as SM
+    why = SM.record_ready(a)
+    if why:
+        raise SystemExit(why)
+    names = [n for n in allres if n != "ALL"]
+    want = a.record_run
+    if want is None:
+        if len(names) != 1:
+            raise SystemExit(f"--record compares {len(names)} runs ({', '.join(names)}): name the one to "
+                             f"record with --record-run")
+        want = names[0]
+    if want not in allres:
+        raise SystemExit(f"--record-run {want!r} is not one of the compared runs ({', '.join(names)})")
+    v = allres[want]["ALL"]
+    if not v["positions"]:
+        raise SystemExit(f"--record: run {want!r} scored no positions against {ref} - a KL of 0.0 over no "
+                         f"positions is not a measurement (its prompts all failed, or none intersects the "
+                         f"reference)")
+    floor_kl = SM.NOT_MEASURED
+    if a.floor:
+        fname = pathlib.Path(a.floor).name
+        fl = allres.get(fname)
+        if fl and fl["ALL"]["positions"]:
+            floor_kl = f"{fl['ALL']['kl']:.6f} (the floor arm {fname})"
+    source = f"run: tools/qfn/kl.py compare {ref} {want}" + (f" --json {a.json}" if a.json else "")
+    row = SM.new_row(a.record_setting, a.record_value, origin="run", date=SM.today(),
+                     commit=SM.tree_commit(), kl=f"{v['kl']:.6f}",
+                     kl_floor=floor_kl, top1=f"{100 * v['top1']:.2f}% of {v['positions']} positions",
+                     source=source, note=(f"the run {want} against {pathlib.Path(ref).name}; "
+                                          f"{verdict(v)}") + (f"; {a.record_note}" if a.record_note else ""),
+                     **{k: val for k, val in SM.record_options(a).items() if k != "note"})
+    written = SM.append_row(row, a.record)
+    print(f"recorded: {a.record} - {written['setting']}={written['value']} on "
+          f"{written['card_class']}, KL {written['kl']}, floor {written['kl_floor']}, "
+          f"top-1 {written['top1']}", flush=True)
 
 
 def main():
@@ -617,6 +670,9 @@ def main():
     p.add_argument("--prompts", action="store_true")
     p.add_argument("--json")
     p.add_argument("--floor", help="a run dir (also one of the runs, or not): verdicts again with limits widened to it")
+    SM.add_record_args(p)
+    p.add_argument("--record-run", default=None,
+                   help="which of the compared runs --record writes a row for (the only one when there is one)")
     a = ap.parse_args()
     return {"build": cmd_build, "run": cmd_run, "compare": cmd_compare}[a.cmd](a)
 

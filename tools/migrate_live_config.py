@@ -312,7 +312,10 @@ def migrate(cfg: dict, defaults: dict | None = None, archs=None) -> tuple[dict, 
             continue
         kind, detail = home
         if kind == "settings":
-            block = copy.deepcopy(cfg.get("settings")) if isinstance(cfg.get("settings"), dict) else {}
+            # (the block the moves have made so far - not the config's own settings again: a second moved key
+            #  would otherwise drop the first one's value, p6-live-config-migrate M1)
+            base = new.get("settings") if new is not None else cfg.get("settings")
+            block = copy.deepcopy(base) if isinstance(base, dict) else {}
             try:
                 _set_path(block, detail, _coerce(text))
             except ValueError as e:                       # (a home that cannot hold the value: the key stays)
@@ -373,10 +376,12 @@ def _diff(old: dict, new: dict) -> str:
 
 def _verify(path: Path, before: dict, after: dict, changes: list) -> list:
     """The rewrite checked by parsing both files (the migrate_env_names pattern): every dropped / moved
-    key is gone from the env, every kept key stands with its value, the rest of the config is untouched."""
+    key is gone from the env, every moved key's value stands at its settings path, every kept key stands
+    with its value, the rest of the config is untouched."""
     problems = []
     old_env = before.get("env") if isinstance(before.get("env"), dict) else {}
     new_env = after.get("env") if isinstance(after.get("env"), dict) else {}
+    settings = after.get("settings") if isinstance(after.get("settings"), dict) else {}
     for c in changes:
         if c.key == "turbo":
             continue                                 # (the note: reported, never touched)
@@ -384,6 +389,21 @@ def _verify(path: Path, before: dict, after: dict, changes: list) -> list:
             problems.append(f"{path.name}: {c.key} should be gone from the env, it is still there")
         if c.action == "keep" and (c.key not in new_env or new_env.get(c.key) != old_env.get(c.key)):
             problems.append(f"{path.name}: {c.key} should stand as it was, it does not")
+        if c.action == "move":
+            home = None
+            for candidate in ((c.key,) if c.key.startswith("SAGUARO_") else (c.key, "SAGUARO_" + c.key)):
+                if candidate in SETTINGS_HOME:
+                    home = SETTINGS_HOME[candidate]
+                    break
+            if home is None:
+                problems.append(f"{path.name}: {c.key} moved but no settings home names it")
+                continue
+            node = settings
+            for part in home.split("."):
+                node = node.get(part) if isinstance(node, dict) else None
+            if node != _coerce(c.value):
+                problems.append(f"{path.name}: {c.key} should stand at settings.{home} with its value, "
+                                "it does not")
     outside_before = {k: v for k, v in before.items() if k not in ("env", "settings")}
     outside_after = {k: v for k, v in after.items() if k not in ("env", "settings")}
     if outside_before != outside_after:

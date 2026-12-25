@@ -405,6 +405,19 @@ target_include_directories(saguaro_conv_claims INTERFACE
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime/conv/include
   ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(saguaro_conv_claims INTERFACE maya_warnings)
+# ---- saguaro_experts_residency ------------------------------------------------
+# PLAN-rt-experts-residency step 2 (1.4.x; the second-stage ports wait on it): experts::Residency, the one
+# place that decides where each expert lives (ARCH 1's `experts/` row; ARCH 2.1's residency thread) -
+# runtime/experts/include/saguaro/experts/residency.hpp + src/residency.cpp, namespace saguaro::experts.
+# Pure host policy: no device call, no engine, no GPU.  The bytes move through Mover (upload / drop /
+# compute on the CPU) that the engine or the arena implements; it depends on that interface, never on
+# mem::DeviceArena (which saguaro/q1-rt-device-arena is writing).  Defined OUT of the MAYA_BUILD_TESTS
+# guard like maya_mem_planner and saguaro_conv_claims, so the second-stage ports link it without tests;
+# its CPU tests (runtime/experts/tests/) sit beside it under the guard.
+add_library(saguaro_experts_residency STATIC runtime/experts/src/residency.cpp)
+target_include_directories(saguaro_experts_residency PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime/experts/include)
+target_link_libraries(saguaro_experts_residency PUBLIC maya_warnings)
 # ---- maya_exec_choose --------------------------------------------------------
 # The pure exec::choose (PLAN-migration P9 item 1; PLAT-3): one parallel plan for every engine - the layer
 # split / tensor parallel / expert parallel per card set, the link each step's traffic takes (NVLink, P2P on
@@ -512,6 +525,14 @@ if(MAYA_BUILD_TESTS)
   target_include_directories(displace_test PRIVATE runtime/sched/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(displace_test PRIVATE maya_warnings)
   add_test(NAME displace_test COMMAND displace_test)
+  # rt-scheduler: sched::Scheduler - the one decision per step (SCHED-1..6, SCHED-8, SCHED-11; LIFE-5;
+  # ARCH 2.2, 2.5, 7; D-004, D-018, D-032; Ken 12-10's no-solo-path): admission order + aging, the
+  # read-slice order, the stop, the draft split, the waits - every rule the plan names, on a simulated
+  # clock (runtime/sched/tests/scheduler_test.cpp; no GPU, no CUDA)
+  add_executable(scheduler_test runtime/sched/tests/scheduler_test.cpp)
+  target_include_directories(scheduler_test PRIVATE runtime/sched/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(scheduler_test PRIVATE maya_warnings)
+  add_test(NAME scheduler_test COMMAND scheduler_test)
   # port-cgroup-free-mem: the one RAM helper for the src/ engines' decisions - MemAvailable under the cgroup
   # limits, v2 and v1, on fixture directories standing in for /proc and /sys/fs/cgroup (no GPU, no CUDA)
   add_executable(host_ram_test tests/host_ram_test.cpp)
@@ -571,6 +592,17 @@ if(MAYA_BUILD_TESTS)
   target_include_directories(mac_facts_test PRIVATE runtime/mem)
   target_link_libraries(mac_facts_test PRIVATE maya_warnings)
   add_test(NAME mac_facts_test COMMAND mac_facts_test)
+  # mu-6b (1.4 P4 item 3; DESIGN-metal-unify section 2 rule 2): the Metal decode window's eight state parts,
+  # DECLARED as the runtime's ModelSpec::state (saguaro_qfn/core/metal_state.hpp) - the declaration the conversation
+  # store saves and restores through mem copies.  Pure header, CPU only: no GPU, no CUDA, no engine, no Metal -
+  # the fixed figures are the window's slot_alloc / checkpoint_save byte counts off the compiled geometry, both
+  # shapes (Qwen4-35B-A3B, Flash-Next) pinned here (the metal_state_test pattern)
+  add_executable(metal_state_test engines/qfn/tests/core/metal_state_test.cpp)
+  target_include_directories(metal_state_test PRIVATE
+    engines/qfn/include runtime/exec/include runtime/mem/include runtime/sample/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(metal_state_test PRIVATE maya_warnings)
+  add_test(NAME metal_state_test COMMAND metal_state_test)
   # p3-broker-lib: the give-way library (MEM-5, MEM-7, MEM-9, MEM-12; D-002, D-008, D-031): the Evictable
   # interface and the Broker over the compiled give-way table (config::kGiveWayOrder, read never retyped),
   # the order's pin (MEM-7: "The order is pinned by a test") and the broker's CPU test
@@ -703,6 +735,20 @@ if(MAYA_BUILD_TESTS)
     target_link_libraries(metal_gguf_lite_parity_test PRIVATE saguaro_artifact maya_warnings m)
     add_test(NAME metal_gguf_lite_parity_test COMMAND metal_gguf_lite_parity_test)
     set_tests_properties(metal_gguf_lite_parity_test PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    # PLAN-mac-chain-tools step 3: the engine's model-LOADING rules shared with the timing tools
+    # (engines/qfn/metal/src/engine/chain_load.hpp) pinned on Linux - tensor lookup by name over a
+    # synthetic single and SPLIT GGUF (the UD-Q4_K_XL shape: shard 1 metadata-only), the chunked wrap's
+    # span / moe_rebase / chunk-index rules and their fit property, and the HC read's Q8_0 rule (the
+    # zero-byte buffer: a file whose HC matrices are Q8_0 already, plus the stale dq unit and the v2
+    # expert tiles).  No GPU, no Metal, no model files; ref_quant.cpp supplies the real block geometry.
+    add_executable(chain_load_test
+      tests/chain_load_test.cpp
+      engines/qfn/metal/src/ref_quant.cpp)
+    target_include_directories(chain_load_test PRIVATE engines/qfn/metal/src engines/qfn/include)
+    target_include_directories(chain_load_test SYSTEM PRIVATE engines/qfn/third_party/ggml)
+    target_link_libraries(chain_load_test PRIVATE saguaro_artifact maya_warnings m)
+    add_test(NAME chain_load_test COMMAND chain_load_test)
+    set_tests_properties(chain_load_test PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   endif()
   # the X14 layer-major chunk grouping behind SAGUARO_DS4_READ_GROUP: the group order (a permutation of the run's
   # (chunk, layer) units for every size) and the byte maths (src/ds4/ds4_read_group.hpp; no GPU, no CUDA)
@@ -836,8 +882,10 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME ds4_take_fmt_test COMMAND ds4_take_fmt_test)
   # saguaro-ds4's elastic pool's HIP port arithmetic: the 2 MiB allocation step a grow asks the driver for (hy4's
   # G15) and the whole-backed-prefix grant range (hy4's G16), against the shapes grow / release / tail take /
-  # tail take-back produce (src/ds4/ds4_elastic_hip.hpp; no GPU, no CUDA - as the line above)
+  # tail take-back produce (src/ds4/ds4_elastic_hip.hpp forwards runtime/mem's saguaro/mem/vmm_step.hpp -
+  # MANAGER RULING 12-21 Q3 moved the two helpers beside the Backend VMM family; no GPU, no CUDA - as the line above)
   add_executable(ds4_elastic_test tests/ds4_elastic_test.cpp)
+  target_include_directories(ds4_elastic_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/include)
   target_link_libraries(ds4_elastic_test PRIVATE maya_warnings)
   add_test(NAME ds4_elastic_test COMMAND ds4_elastic_test)
   # the pipelined decode's round decisions (SAGUARO_DS4_PIPE, bl41; upstream 1c39385e1): the two-group scheduler's
@@ -893,12 +941,7 @@ if(MAYA_BUILD_TESTS)
    add_executable(mm3_state_gate_test tests/mm3_state_gate_test.cpp)
    target_include_directories(mm3_state_gate_test PRIVATE src/mm3)
    add_test(NAME mm3_state_gate_test COMMAND mm3_state_gate_test)
-   # bl1 (GLM: a long prompt read BESIDE running answers also under --kv-streaming): the beside-read gate's decision
-   # core - a part's truth table and the split's walk (include/saguaro/core/glm_beside_stream.hpp; no GPU)
-   add_executable(glm_beside_stream_test tests/glm_beside_stream_test.cpp)
-   target_include_directories(glm_beside_stream_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-   add_test(NAME glm_beside_stream_test COMMAND glm_beside_stream_test)
-  # saguaro-ik2's offload tier: whole layers by visits a byte, the pools sized in that order, the decode mode's
+   # saguaro-ik2's offload tier: whole layers by visits a byte, the pools sized in that order, the decode mode's
   # estimate (src/ik2/ik2_tier.hpp; no GPU)
   add_executable(ik2_tier_test tests/ik2_tier_test.cpp)
   add_test(NAME ik2_tier_test COMMAND ik2_tier_test)
@@ -984,6 +1027,25 @@ if(MAYA_BUILD_TESTS)
   add_executable(claims_test runtime/conv/tests/claims_test.cpp)
   target_link_libraries(claims_test PRIVATE saguaro_conv_claims)
   add_test(NAME claims_test COMMAND claims_test)
+  # PLAN-rt-experts-residency step 3: the five rules each pinned by a test - never an expert skipped
+  # (no Turbo here), a step's experts never dropped while it runs, the same input gives the same
+  # placement, a give-up of N bytes frees >= N or says how much it could, and the profile file formats
+  # of today's engines (STRP, DS4's raw counts, nemochonk's text, GLM's records, --dump-routing traces)
+  # read as they are (runtime/experts/tests/residency_test.cpp; no GPU, no CUDA; the fixtures are
+  # written under the build tree - inside the worktree, never a temp folder outside it).
+  add_executable(experts_residency_test runtime/experts/tests/residency_test.cpp)
+  target_link_libraries(experts_residency_test PRIVATE saguaro_experts_residency)
+  target_compile_definitions(experts_residency_test PRIVATE
+    RESIDENCY_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}/experts_residency_test_fixtures")
+  add_test(NAME experts_residency_test COMMAND experts_residency_test)
+  # PLAN-rt-experts-residency step 4: the replay simulator - a synthetic Zipf workload (no recorded
+  # routing trace is in the tree, so the plan's fallback applies) replayed through each engine's
+  # current residency rule and through experts::Residency at the same slot count; the plan's bar
+  # (not worse than QFN's) is the test's own check.  No GPU, no engine, no file I/O: a fake Mover
+  # stands in for the byte movement and a fixed-seed LCG makes the trace reproducible.
+  add_executable(experts_residency_sim_test runtime/experts/tests/residency_sim_test.cpp)
+  target_link_libraries(experts_residency_sim_test PRIVATE saguaro_experts_residency)
+  add_test(NAME experts_residency_sim_test COMMAND experts_residency_sim_test)
 endif()
 # maya-ds4's Engram reader: a batch read ahead (a prompt's next part's rows) waits behind the others, every read the
 # file's bytes (src/ds4/ds4_engram_io.hpp; a file in the temp folder, host code only)
@@ -1420,7 +1482,17 @@ int main() {
 
   add_executable(maya src/program/generate.cpp)
   set_target_properties(maya PROPERTIES OUTPUT_NAME saguaro-glm)   # the program's name (the target keeps its old one)
-  target_include_directories(maya PRIVATE ${_maya_gpu_include_directories})
+  # the GLM family's ARCH 3 seat (models/glm/, PLAN-p7-glm-port-1 unit 1): the declaration (glm_spec.hpp), the
+  # Model implementation over this engine (glm_runtime.cpp) and the registration (register.cpp) compile here -
+  # the Model needs the engine's objects. The include seats: models/ (the family's headers), the runtime's
+  # seats (model.hpp reaches the planner's verdict, the exec plan, the sampler's window type), include/ (the
+  # engine's maya/core headers; maya_engine already exports it PUBLIC, listed here as the Hy4 port lists it).
+  target_include_directories(maya PRIVATE ${_maya_gpu_include_directories}
+                           ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/models
+                           ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/include
+                           ${CMAKE_CURRENT_SOURCE_DIR}/runtime/exec/include
+                           ${CMAKE_CURRENT_SOURCE_DIR}/runtime/sample/include)
+  target_sources(maya PRIVATE models/glm/glm_runtime.cpp models/glm/register.cpp)
   target_link_libraries(maya PRIVATE maya_engine maya_prefill maya_spec ${_maya_gpu_runtime_target})
 
   # DeepSeek-V4.1-Flash (EXL3, tools/ds4/pack.py; or a GGUF, tools/ds4/pack_gguf.py): its own engine over the kernel
@@ -1438,11 +1510,27 @@ int main() {
     add_executable(maya-ds4 src/ds4/ds4_main.cpp src/ds4/ds4_model.cu src/ds4/ds4_kernels.cu src/ds4/ds4_vision.cu
                               src/ds4/ds4_gguf.cu src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp
                               src/ds4/ds4_lt.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_packinfo.cpp
-                              src/ds4/ds4_arch_defaults.cpp)
+                              src/ds4/ds4_arch_defaults.cpp
+                              # (fix pass 3, the review's item 5: the elastic pool's VMM calls are the runtime's -
+                              # the pool holds a saguaro::mem::Backend* and calls the family (MANAGER RULING 12-21
+                              # Q3); CudaBackend's implementation (the one source of the CUDA driver-entry and the
+                              # HIP hipMem* forms) compiles into the engine, its HIP half behind the probe's
+                              # SAGUARO_MEM_HIP_VMM below)
+                              runtime/mem/src/backend_cuda.cpp)
     set_target_properties(maya-ds4 PROPERTIES OUTPUT_NAME saguaro-ds4)   # the program's name (the target keeps its old one)
     # `include`: ds4_arch_defaults.cpp reads the generated per-arch rows
     # (include/saguaro/config/arch_rows_generated.hpp; PLAN-p6-arch-rows, P6 item 6)
-    target_include_directories(maya-ds4 PRIVATE include ${_maya_gpu_include_directories} third_party/ggml)
+    target_include_directories(maya-ds4 PRIVATE include ${_maya_gpu_include_directories} third_party/ggml
+                          # (PLAN-p7-ds4-port-1 unit 1: the Ledger route - src/ds4/ds4_mem_route.hpp reads
+                          # runtime/mem's headers; src/ds4 seats the family's Model - models/ds4/; models/
+                          # seats the family's declaration - models/ds4/ds4_spec.hpp; the runtime's seats
+                          # saguaro/model/model.hpp reaches - the planner, the exec plan, the sampler's type)
+                          ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/include ${CMAKE_CURRENT_SOURCE_DIR}/models
+                          ${CMAKE_CURRENT_SOURCE_DIR}/src/ds4 ${CMAKE_CURRENT_SOURCE_DIR}/runtime/exec/include
+                          ${CMAKE_CURRENT_SOURCE_DIR}/runtime/sample/include
+                          # (PLAN-p7-ds4-port-3 step 2: the Broker driver - src/ds4/ds4_broker.hpp -
+                          #  reads the conversation claim book, runtime/conv's header-only library)
+                          ${CMAKE_CURRENT_SOURCE_DIR}/runtime/conv/include)
     # the commit and the release `maya-ds4 --version` and --verbose name, written at every build (cmake/build_id.cmake:
     # git's commit, a source archive's BUILD_ID file, or -DMAYA_BUILD_ID=...; the release from VERSION)
     set(MAYA_BUILD_ID "" CACHE STRING "maya-ds4 --version's build id (empty: git's commit, or the BUILD_ID file)")
@@ -1469,6 +1557,11 @@ int main() {
     target_include_directories(maya-ds4 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
     target_link_libraries(maya-ds4 PRIVATE maya_kernels maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target}
                           ${_maya_gpu_blas_target})
+    # PLAN-p7-ds4-port-1 unit 1: the DS4 family's Model (models/ds4/ds4_runtime.cpp) and its
+    # registration (models/ds4/register.cpp) compile into the engine binary - the registrar runs at
+    # start, nothing in the engine path calls it yet (the old path stays the default until units 2-3
+    # and the card gates; the plan's "behind the existing engine path")
+    target_sources(maya-ds4 PRIVATE models/ds4/ds4_runtime.cpp models/ds4/register.cpp)
     if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)   # (the prompt path's dense GEMMs: ds4_lt.cu)
       set_source_files_properties(src/ds4/ds4_lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
       target_link_libraries(maya-ds4 PRIVATE roc::hipblaslt)
@@ -1484,12 +1577,17 @@ int main() {
       target_sources(maya-ds4 PRIVATE src/ds4/ds4_peer_calibrate.cu)
       target_link_libraries(maya-ds4 PRIVATE maya_mmq)
     endif()
-    if(MAYA_ENABLE_HIP)   # (PLAN-bl22-ds4-elastic-hip: the elastic pool (src/ds4/ds4_elastic.hpp over
-                          #  src/ds4/ds4_elastic_hip.hpp) grows the conversations' KV on hipMemAddressReserve /
-                          #  hipMemCreate / hipMemMap / hipMemSetAccess when this ROCm ships them, as saguaro-hy4's,
-                          #  saguaro-ik2's, saguaro-ling's and saguaro-glm's growing caches do; where a piece is
-                          #  missing the pool keeps refusing and every conversation's KV is allocated whole, as it
-                          #  always was on AMD - el_open's NOTE is the one message)
+    if(MAYA_ENABLE_HIP)   # (fix pass 3, the review's item 5 / MANAGER RULING 12-21 Q3: the elastic pool
+                           #  (src/ds4/ds4_elastic.hpp) is one source now - it calls the runtime's VMM family
+                           #  through a Backend* - and CudaBackend (runtime/mem/src/backend_cuda.cpp, compiled
+                           #  into the engine above) carries the two implementations: the CUDA driver-entry form
+                           #  and, on HIP, ROCm's own hipMemAddressReserve / hipMemCreate / hipMemMap /
+                           #  hipMemSetAccess where this ROCm ships them, as saguaro-hy4's, saguaro-ik2's,
+                           #  saguaro-ling's and saguaro-glm's growing caches do.  This probe decides which the
+                           #  HIP build carries (SAGUARO_MEM_HIP_VMM guards backend_cuda.cpp's hipMem* branch);
+                           #  where a piece is missing the stub branch refuses, the pool's init refuses, and
+                           #  every conversation's KV is allocated whole, as it always was on AMD - el_open's
+                           #  NOTE is the one message)
       set(_ds4_hip_vmm OFF)
       if(TARGET hip::host)
         include(CheckCXXSourceCompiles)
@@ -1519,8 +1617,8 @@ int main() {
         set(_ds4_hip_vmm ${DS4_HIP_HAS_VMM})
       endif()
       if(_ds4_hip_vmm)
-        target_compile_definitions(maya-ds4 PRIVATE SAGUARO_DS4_HIP_VMM=1)
-        message(STATUS "Saguaro: saguaro-ds4 grows its conversations' KV on HIP virtual memory")
+        target_compile_definitions(maya-ds4 PRIVATE SAGUARO_MEM_HIP_VMM=1)
+        message(STATUS "Saguaro: saguaro-ds4's mem backend grows its conversations' KV on HIP virtual memory")
       else()
         message(STATUS "Saguaro: this ROCm has no hipMemCreate / hipMemMap - saguaro-ds4 keeps its conversations' KV whole")
       endif()
@@ -2708,6 +2806,29 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(gpu_fake_unified_test PRIVATE maya_gpu_fake maya_warnings Threads::Threads)
   add_test(NAME gpu_fake_unified_test COMMAND gpu_fake_unified_test)
   set_tests_properties(gpu_fake_unified_test PROPERTIES TIMEOUT 120)
+  # (fix pass 3, the review's item 5 / MANAGER RULING 12-21 Q3: the rewired elastic pool - src/ds4/ds4_elastic.hpp
+  #  calls the runtime's VMM family through a saguaro::mem::Backend* (CudaBackend, runtime/mem/src/backend_cuda.cpp,
+  #  the one source of the CUDA driver-entry and the HIP hipMem* forms) over gpu::fake's driver surface, the
+  #  gpu_fake_unified_test pattern above - so the pool's whole path runs on CPU: init's granularity and refusals,
+  #  add/fill/grow/release, grow's all-or-nothing rollback against a failing map / grant (a FlakyBackend wrapper),
+  #  the tail's give / take-back with the bytes kept, audit, the destructor.  No GPU, no CUDA toolkit.)
+  add_executable(ds4_elastic_pool_test
+    tests/ds4_elastic_pool_test.cpp runtime/mem/src/backend_cuda.cpp)
+  target_include_directories(ds4_elastic_pool_test PRIVATE
+    src/gpu/fake/compat src/gpu/fake runtime/mem/include src/ds4)
+  target_link_libraries(ds4_elastic_pool_test PRIVATE maya_gpu_fake maya_warnings Threads::Threads)
+  add_test(NAME ds4_elastic_pool_test COMMAND ds4_elastic_pool_test)
+  set_tests_properties(ds4_elastic_pool_test PROPERTIES TIMEOUT 120)
+  # (PLAN-p7-ds4-port-3 step 2: the DS4 engine's Broker driver - src/ds4/ds4_broker.hpp - over fake
+  #  engine hooks: the claim book + the Broker's table walk + the settle give-back + the growth
+  #  queue, on the compiled give-way table.  CPU only: no GPU, no CUDA, no engine - the driver is
+  #  header-only and touches no device call; the grow_path_test pattern.  The top `include` is for
+  #  the compiled give-way table + answer_reserve.)
+  add_executable(ds4_broker_test tests/ds4_broker_test.cpp)
+  target_include_directories(ds4_broker_test PRIVATE
+    src/ds4 runtime/conv/include runtime/mem/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(ds4_broker_test PRIVATE maya_warnings)
+  add_test(NAME ds4_broker_test COMMAND ds4_broker_test)
   # p3-step-overhead (1.4 P3 item 7; SPEC PERF-9, ref/ARCH-saguaro.md 2.2 + 2.4, ref/P3-BREAKDOWN.md):
   # the hot-path budget's CI micro-benchmark - the P3 per-step library calls (the claim/growth
   # comparison, the broker's anything-queued flag, the displacement check, the pre-grow watermark,
@@ -2783,6 +2904,62 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(host_arena_test PRIVATE maya_gpu_fake maya_warnings)
   add_test(NAME host_arena_test COMMAND host_arena_test)
   set_tests_properties(host_arena_test PROPERTIES TIMEOUT 120)
+  # PLAN-rt-device-arena item 4: the DeviceArena's CPU test on gpu::fake - grow, shrink, reuse, the
+  # addresses staying, fragmentation over 10K random grow / release, a refusal answered by the give-way,
+  # a release that waits for the step's fence, and the accounting equal to what is backed.  Two things
+  # make it more than a bookkeeping test: the ops are the REAL backends (runtime/mem/src/
+  # device_arena_backend.cpp) compiled against the fake's compat shim first on the include path (the
+  # gpu_fake_binding_selftest_test pattern), so the driver's entry-point resolution and the granule's
+  # map / access / unmap / release are the code the card would run; and every write and read goes
+  # THROUGH the arena's addresses, which the fake resolves only where a granule is actually mapped.
+  # No GPU, no CUDA toolkit, no engine (the host_arena_test pattern); the top `include` is for the
+  # compiled give-way table the Broker reads.
+  add_executable(device_arena_test runtime/mem/tests/device_arena_test.cpp
+    runtime/mem/src/device_arena.cpp runtime/mem/src/device_arena_backend.cpp)
+  target_include_directories(device_arena_test PRIVATE
+    src/gpu/fake/compat src/gpu/fake runtime/mem/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(device_arena_test PRIVATE maya_gpu_fake maya_warnings Threads::Threads)
+  add_test(NAME device_arena_test COMMAND device_arena_test)
+  set_tests_properties(device_arena_test PROPERTIES TIMEOUT 120)
+  # PLAN-rt-device-arena-cardtest item 2: the DeviceArena's card test - one program, CUDA and HIP from
+  # the same source, run on a card (the seat below).  Item 4: the CPU run of the SAME program's steps on
+  # gpu::fake, so the program's own logic is tested without a card.  The fake's streams are immediate,
+  # so the busy-stream half of the fence step is not modelled here (the step says so on its line) and
+  # the kernels are compiled out (SAGUARO_ARENA_CARDTEST_FAKE compiles the file as plain C++).  The fake
+  # seat is CPU-builds-only: a GPU build compiles the one source as CUDA / HIP for the card seat, and a
+  # source file carries one language per configure.  No card, no CUDA toolkit, no engine here (the
+  # device_arena_test pattern); the limit is small so the run stays quick (the fake's granule is 64 KiB).
+  if(NOT MAYA_ENABLE_CUDA AND NOT MAYA_ENABLE_HIP)
+    add_executable(rt_device_arena_card_test_fake runtime/mem/tests/rt_device_arena_card_test.cu
+      runtime/mem/src/device_arena.cpp runtime/mem/src/device_arena_backend.cpp)
+    set_source_files_properties(runtime/mem/tests/rt_device_arena_card_test.cu PROPERTIES LANGUAGE CXX)
+    target_compile_definitions(rt_device_arena_card_test_fake PRIVATE SAGUARO_ARENA_CARDTEST_FAKE=1)
+    target_include_directories(rt_device_arena_card_test_fake PRIVATE
+      src/gpu/fake/compat src/gpu/fake runtime/mem/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(rt_device_arena_card_test_fake PRIVATE maya_gpu_fake maya_warnings Threads::Threads)
+    add_test(NAME rt_device_arena_card_test_fake COMMAND rt_device_arena_card_test_fake --max-mib 256)
+    set_tests_properties(rt_device_arena_card_test_fake PROPERTIES TIMEOUT 300)
+  endif()
+  # PLAN-rt-device-arena-cardtest item 2's card seat: the manager runs it on a card (one card; the ctest
+  # label gpu; SKIP_RETURN_CODE 77 - the program prints SKIP and exits 77 when no card is visible, which
+  # ctest reads as a skip, not a failure).  --max-mib defaults to the plan's 2048; --remap-ab is the
+  # plan's item 3 (the remap A/B under 60 s).  The AMD build compiles the one source through
+  # include/saguaro/hip_compat (maya_hip_runtime puts it first on the path and force-includes it), so every
+  # cuda* name maps to its hip one; the .cu suffix is not in the HIP glob's roots (runtime/ is not
+  # src/ bench/ tests/), so the HIP build names the file's language here.
+  if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+    add_executable(rt_device_arena_card_test runtime/mem/tests/rt_device_arena_card_test.cu
+      runtime/mem/src/device_arena.cpp runtime/mem/src/device_arena_backend.cpp)
+    target_include_directories(rt_device_arena_card_test PRIVATE
+      runtime/mem/include ${CMAKE_CURRENT_SOURCE_DIR}/include ${_maya_gpu_include_directories})
+    target_link_libraries(rt_device_arena_card_test PRIVATE
+      ${_maya_gpu_runtime_target} maya_warnings Threads::Threads)
+    if(MAYA_ENABLE_HIP)
+      set_source_files_properties(runtime/mem/tests/rt_device_arena_card_test.cu PROPERTIES LANGUAGE HIP)
+    endif()
+    add_test(NAME rt_device_arena_card_test COMMAND rt_device_arena_card_test)
+    set_tests_properties(rt_device_arena_card_test PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77 LABELS gpu)
+  endif()
   # p3-foreign-pressure step 4 (PLAN-migration P3 item 11; MEM-9, MEM-11, SCHED-11; D-008, D-038): the
   # pressure path's CPU test on gpu::fake - the fake foreign process (grab_vram / release_vram) is the
   # game-pressure case the plan names.  The pure decisions (the foreign figure, qe4's shrink restated on
@@ -3467,6 +3644,19 @@ endif()
 add_subdirectory(models/nemochonk)
 # Muse Glimmer: the family's GL0.1 reference fixtures and their ctest
 add_subdirectory(models/glimmer)
+# DS4 (DeepSeek-V4.1-Flash + ERNIE-5.5): the ARCH 3 family's declaration + the Ledger route's CPU tests
+# (PLAN-p7-ds4-port-1 unit 1; the runtime Model + the registration compile into maya-ds4 below)
+add_subdirectory(models/ds4)
+
+# GLM-5.3-Flash (glm5-next's engine; PLAN-p7-glm-port-1 unit 1): the family's ARCH 3 declaration's two CPU
+# tests (the declaration's arithmetic, the Ledger route). The Model implementation + registration compile
+# into maya (the root CMakeLists' target_sources); the engine itself is src/core/glm_*.cu.
+add_subdirectory(models/glm)
+# QFN (engines/qfn's two shapes - Qwen3.8-Flash-Next / Qwen4-35B-A3B; PLAN-p4-qfn-model-1 part 1 / MU-6):
+# the family's ARCH 3 declaration (qfn_spec.hpp - the eight state parts in the runtime's form), the Model
+# seat over today's engine (qfn_model.cpp - refuses by name until MU-6's routing unit extracts the
+# engine's host API) and their ctest. The library is CPU code; it links into saguaro-model below.
+add_subdirectory(models/qfn)
 
 # The model host (PLAN-migration P4 item 3 / MU-6; ref/ARCH-saguaro.md 1-3): `saguaro-model` serves any family
 # registered on include/saguaro/model/model.hpp over wire 3. saguaro_wire: the generated codec + the handshake
@@ -3486,9 +3676,13 @@ target_include_directories(saguaro_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runti
 target_link_libraries(saguaro_host PUBLIC saguaro_wire maya_sample maya_mem_planner maya_exec_choose maya_artifact
                                           Threads::Threads PRIVATE maya_warnings)
 add_executable(saguaro-model app/model_host/main.cpp)
-target_link_libraries(saguaro-model PRIVATE saguaro_host nemochonk_model glimmer_model maya_warnings)
+target_link_libraries(saguaro-model PRIVATE saguaro_host nemochonk_model glimmer_model qfn_model maya_warnings)
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
-  target_sources(saguaro-model PRIVATE runtime/mem/src/part_memory_device.cpp runtime/mem/src/backend_cuda.cpp)
+  # (PLAN-rt-device-arena item 3: the DeviceArena's backends - the CUDA VMM ops and the HIP dynamic pool -
+  # compile in every GPU build, so the HIP syntax check and the CUDA build see them; nothing calls them
+  # yet, the library only, as the plan says.)
+  target_sources(saguaro-model PRIVATE runtime/mem/src/part_memory_device.cpp runtime/mem/src/backend_cuda.cpp
+                   runtime/mem/src/device_arena_backend.cpp)
   target_compile_definitions(saguaro-model PRIVATE SAGUARO_HOST_DEVICE=1)
   target_include_directories(saguaro-model PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(saguaro-model PRIVATE ${_maya_gpu_runtime_target})
@@ -3511,6 +3705,14 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(host_loop_test PRIVATE saguaro_host saguaro_toy_family maya_gpu_fake maya_warnings)
   add_test(NAME host_loop_test COMMAND host_loop_test)
   set_tests_properties(host_loop_test PROPERTIES TIMEOUT 120 LABELS host)
+  # rt-scheduler step 4: the replay - host_loop.cpp's decisions recorded on the toy family for the
+  # plan's four mixes (1 chat; 2 chats + a long read; 4 chats + a stop; a grow refused), and the
+  # Scheduler's first-token times and tokens/s in the simulation shown not worse
+  # (app/model_host/tests/scheduler_replay_test.cpp; CPU only, host seat)
+  add_executable(scheduler_replay_test app/model_host/tests/scheduler_replay_test.cpp)
+  target_link_libraries(scheduler_replay_test PRIVATE saguaro_host saguaro_toy_family maya_warnings)
+  add_test(NAME scheduler_replay_test COMMAND scheduler_replay_test)
+  set_tests_properties(scheduler_replay_test PROPERTIES TIMEOUT 120 LABELS host)
   # the device set: the families' placement reports, the per-card plan, a refusal, the parts on their cards (gpu::fake)
   add_executable(host_place_test app/model_host/tests/host_place_test.cpp runtime/mem/src/part_memory_device.cpp
                                  runtime/mem/src/backend_cuda.cpp)

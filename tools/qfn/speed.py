@@ -7,6 +7,9 @@ and the memory split (VRAM in use, the engine's RSS, its RAM-tier and GPU-cache 
 
     tools/qfn/speed.py --config CFG.json --set tools/qfn/kl-set.json --out sweep.json [--depths 1024,8192,32768]
                        [--decode 256] [--repeat 2]
+                       [--record F --record-setting KEY --record-value VAL --record-card CLASS ...]
+                       (append this sweep's row to data/setting-measurements.json - item 2 of
+                        PLAN-settings-quality-page-2; the tok/s figures are the sweep's own medians)
 """
 import argparse, json, os, pathlib, re, subprocess, sys, threading, queue, time
 
@@ -17,6 +20,8 @@ if str(ROOT / "tools") not in sys.path:
 import settings_schema  # noqa: E402  tools/settings_schema.py: the settings schema - qfn_settings_args, the one
 #  --settings-file builder the server and every engine-starting tool share (GitHub #33: a key in a config's
 #  "settings" block never reaches the engine unless the run carries the config's path)
+import setting_measurements as SM  # noqa: E402  tools/setting_measurements.py: the measurements table's
+#  schema and its one writer (--record appends this sweep's row through it)
 
 
 def engine_cmd(cfg, config_path, extra):
@@ -52,6 +57,45 @@ def proc_field(pid, path, key):
     return 0
 
 
+def median(xs):
+    s = sorted(xs)
+    if not s:
+        return None
+    mid = len(s) // 2
+    return s[mid] if len(s) % 2 else (s[mid - 1] + s[mid]) / 2
+
+
+def record_measurement(a, res):
+    """--record: append this sweep's row to data/setting-measurements.json (PLAN-settings-quality-page-2
+    item 2) through the ONE writer, tools/setting_measurements.py's append_row.  The figures are the
+    sweep's own medians over its runs - the prompt read and the decode, tok/s - never typed in.  A sweep
+    measures one box's absolute speed, not a change against another build, so the row's `speed` says so
+    and the plan's "speed change %" stays "not measured" until a baseline run names one."""
+    why = SM.record_ready(a)
+    if why:
+        raise SystemExit(why)
+    runs = [r for r in res.get("runs") or [] if r.get("decode_tok_s") or r.get("prompt_tok_s")]
+    if not runs:
+        raise SystemExit(f"--record: {a.out} holds no run with a tok/s figure - nothing was measured")
+    dec = median([r["decode_tok_s"] for r in runs if r.get("decode_tok_s")])
+    prd = median([r["prompt_tok_s"] for r in runs if r.get("prompt_tok_s")])
+    parts = []
+    if prd is not None:
+        parts.append(f"prompt read {prd:.1f} tok/s")
+    if dec is not None:
+        parts.append(f"decode {dec:.2f} tok/s")
+    depths = sorted({r["depth"] for r in runs if "depth" in r})
+    note = (f"the median of {len(runs)} runs" + (f" at depths {', '.join(str(d) for d in depths)}" if depths else "")
+            + f" of {a.config}" + (f"; {a.record_note}" if a.record_note else ""))
+    row = SM.new_row(a.record_setting, a.record_value, origin="run", date=SM.today(),
+                     commit=SM.tree_commit(), speed="; ".join(parts) or SM.NOT_MEASURED,
+                     source=f"run: tools/qfn/speed.py --out {a.out}", note=note,
+                     **{k: v for k, v in SM.record_options(a).items() if k != "note"})
+    written = SM.append_row(row, a.record)
+    print(f"recorded: {a.record} - {written['setting']}={written['value']} on {written['card_class']}, "
+          f"{written['speed']}", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
@@ -61,6 +105,7 @@ def main():
     ap.add_argument("--decode", type=int, default=256)
     ap.add_argument("--repeat", type=int, default=1, help="answers per depth (fresh prompts each)")
     ap.add_argument("--arg", action="append", default=[], help="extra engine argument (repeatable)")
+    SM.add_record_args(ap)
     a = ap.parse_args()
     cfg = json.load(open(a.config))
     st = json.load(open(a.set))
@@ -165,6 +210,8 @@ def main():
     res["engine_lines"] = [l.rstrip() for l in open(out.with_suffix(".engine.log"), errors="replace")
                            if re.search(r"expert cache|resident RAM|file tier|RAM budget|VRAM|prompt chunk|GiB", l)][:40]
     out.write_text(json.dumps(res, indent=1))
+    if a.record:
+        record_measurement(a, res)
     return 0
 
 

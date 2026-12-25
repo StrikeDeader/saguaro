@@ -53,7 +53,7 @@ enum class StepKind {
 // ---- the state parts a step declares (section 2 rule 2) ------------------------------------------------------
 //
 // The figures are the Metal decode window's own (window.cpp kv_cell_bytes: the int8 K and V are 512 + 512 bytes
-// per cell per QSA layer, their scales 16 + 16, the pooled index rows 128 per four cells).  A part is DECLARED
+// per cell per QSA layer, their scales 16 + 16, the pooled index rows 128 a cell).  A part is DECLARED
 // here, not owned by the window: the store saves and restores the parts through mem copies (ARCH 3: "the model
 // never writes sessions"), and a saved conversation stays backend-specific (the layouts differ; D-013 accepts
 // drops).  CudaStep's parts are the session's own QSA/GDN buffers (the host carves them); MetalStep's are the
@@ -61,7 +61,7 @@ enum class StepKind {
 enum class StatePart {
     kKvQ8,         ///< K and V int8: 512 + 512 bytes per cell, per QSA layer
     kKvScale,      ///< the K and V int8 scales: 16 + 16 bytes per cell, per QSA layer
-    kPooled,       ///< the pooled index rows: 128 bytes per four cells, per QSA layer
+    kPooled,       ///< the pooled index rows: 128 bytes a cell, per QSA layer
     kGdn,          ///< the GDN recurrence state (fixed size)
     kConvHist,     ///< the GDN conv history (fixed size)
     kPleHist,      ///< the PLE history (fixed size)
@@ -70,12 +70,16 @@ enum class StatePart {
 };
 
 /// The bytes one cell of one QSA layer holds, for the per-cell parts (window.cpp kv_cell_bytes's figures).
-/// kKvQ8 = 512 + 512, kKvScale = 16 + 16, kPooled = 128 per four cells (32 per cell).  0 for the fixed parts.
+/// kKvQ8 = 512 + 512, kKvScale = 16 + 16, kPooled = 128 (the pooled row is idx_dim fp32 keys - 512 bytes - per
+/// idx_block = 4 cells: qsa.metal's qsa_prep strides pooled[b * ID + tid] at ID = 128 floats, qsa.hpp's contract
+/// "(max_cells/idx_block + 1, idx_dim) f32"; MU-6a's first figure here, 128 per four cells, misread the block-row
+/// stride as a per-cell one - settled by the MSL stride + kv_cell_bytes + slot_alloc, all three 128 a cell).
+/// 0 for the fixed parts.
 inline uint64_t state_part_bytes_per_cell(StatePart part) {
     switch (part) {
         case StatePart::kKvQ8: return 512 + 512;
         case StatePart::kKvScale: return 16 + 16;
-        case StatePart::kPooled: return 128 / 4;
+        case StatePart::kPooled: return 128;
         default: return 0;   // the fixed parts (gdn, conv_hist, ple_hist, indexer_tail) and mtp_kv (per set)
     }
 }

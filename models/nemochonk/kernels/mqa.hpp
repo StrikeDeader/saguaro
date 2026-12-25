@@ -23,14 +23,22 @@
 
 namespace nemochonk::mqa {
 
-// ---- the geometry (PLAN-nemochonk sections 3-4: the sparse-attention row; dsa.hpp's kAttnDimNano is the same 256)
+// ---- the geometry (PLAN-nemochonk sections 3-4; PLAN-nemochonk-flash 4F row N0.6).  The heads and the top-k
+// are the file's hparams (attention.head_count, attention.indexer.top_k), the dim is the one K/V head's
+// attention.key_length, and the scale is computed from it - never a literal (mqa_scale).  The named Configs
+// are the two shipped geometries; a loaded file's own numbers reach the kernels through
+// loader/layer_shapes.hpp's mqa_config() (F4).  Nano: 16 query heads x 256; Flash: 32 x 256.
 struct Config {
     int heads = 16;     // nemochonk.attention.head_count
     int dim = 256;      // nemochonk.attention.key_length (the one K/V head's width)
-    float scale = 0.0625f;  // 1 / sqrt(dim)
+    float scale = 0.0625f;  // mqa_scale(dim) = 1 / sqrt(dim)
     int topk = 2048;    // nemochonk.attention.indexer.top_k - the picks per row
 };
+// 1 / sqrt(dim) in f32.  Exact for the dims this family runs (64 -> 0.125, 256 -> 0.0625), which is why the
+// reference's `dot / sqrt(dim)` and the kernel's `dot * scale` agree to the sums' own rounding.
+inline constexpr float mqa_scale(int dim) { return 1.0f / std::sqrt((float) dim); }
 inline constexpr Config kMqaNano{16, 256, 0.0625f, 2048};
+inline constexpr Config kMqaFlash{32, 256, 0.0625f, 2048};
 
 // The kernels' block: the merge's shared reductions are sized by it, so no launcher passes more threads
 // (mqa_device.hpp's launchers and N0.11's shape table read it).

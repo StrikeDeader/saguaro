@@ -5,6 +5,18 @@
 // offered (no requantizing): MXFP4 / IQ3_S / IQ2-class experts x BF16 / Q8_0 dense; "IQ2_M" is the plan's
 // estimate type (2.75 bits, include/saguaro/kernels/glmd_batch.hpp:95) for the sizing rows the tree cannot
 // read from a file yet. Errors are std::runtime_error with the key / tensor / id that failed.
+//
+// F2 (ref/PLAN-nemochonk.md 7F row F2, the Flash geometry in the loader): the per-block hparam lists
+// (head_count_kv / feed_forward_length / expert_feed_forward_length) are kept as the file wrote them and
+// describe() emits them with the block roles; the expert types are read per block and per half - the
+// sidecar expert index sizes each block's up and down stride with its own type (the Q2_K file's up-MXFP4
+// / down-Q2_K pair, the Xylolabs step-ups, Q3_K_XL's bumped blocks; the Mac review's S9: one expert
+// quant for all blocks with up == down stride is gone); the three MTP topologies are told apart (none /
+// embedded / sidecar - a file that declares an MTP block but carries none of its tensors loads, the
+// missing tensors ride the separate MTP file); the licence keys are recorded as present or absent (only
+// ggml-org's headers carry them, plan section 2); and a tensor the name maps know but whose shape the
+// file does not match (magnitudedev's small BF16 output.weight, NR12) is recorded unresolved and
+// warned about, never refused (D-041), taking no part in the sizing.
 #pragma once
 
 #include "saguaro/artifact/gguf_reader.hpp"
@@ -40,11 +52,18 @@ inline bool ends_with(const std::string& s, const char* suffix) {
 }
 
 // The family's MXFP4 (39: one E8M0 scale + 16 bytes of 4-bit values, 32 values a block - ggml's
-// block_mxfp4) is absent from the maya reader's block_geometry table; the geometry is ggml's.
+// block_mxfp4) is absent from the maya reader's block_geometry table; the geometry is ggml's. So is
+// IQ1_S (19: 256 values a 50-byte block - the same figure moe/moe_types.hpp's kBytesPerBlockIQ1_S,
+// ref/fixture.hpp and tools/nemochonk/gguf.py's BLOCK table carry); the Xylolabs IQ1_S file needs it.
 inline bool block_geometry_ext(uint32_t t, int& elems, int& bytes) {
     if (t == 39) {
         elems = 32;
         bytes = 17;
+        return true;
+    }
+    if (t == 19) {
+        elems = 256;
+        bytes = 50;
         return true;
     }
     return maya::block_geometry(t, elems, bytes);
@@ -116,6 +135,9 @@ struct Geometry {
     bool has_mtp = false;
     std::string name;
     std::vector<Block> blocks;
+    // the file's per-block hparam arrays as written (F2): head_count_kv / feed_forward_length /
+    // expert_feed_forward_length, one entry per block; describe() emits them with the block roles
+    std::vector<int64_t> kv_arr, ff_arr, fe_arr;
 
     int n_trunk() const { return (int)blocks.size() - (has_mtp ? 1 : 0); }
     int count_mixer(char v) const {
@@ -285,6 +307,9 @@ inline Geometry geometry_from_meta(const std::map<std::string, maya::MetaValue>&
         g.blocks.push_back(std::move(b));
     }
     g.has_mtp = n_mtp > 0;
+    g.kv_arr = kv;
+    g.ff_arr = ff;
+    g.fe_arr = fe;
     return g;
 }
 
@@ -559,6 +584,36 @@ inline std::string blk_from_orig(const Geometry& g, const std::string& name) {
     throw std::runtime_error("release sublayer " + std::to_string(sub) + " (" + name + ") is in no block");
 }
 
+// ---- F2: the per-block expert types and the tensors the file does not match
+// One MoE block's expert quantization pair: the up tensor's type and the down tensor's type, read
+// separately from the file's tensor directory (the Mac review's S9). The published files mix them per
+// block: ggml-org's Q2_K file pairs up-MXFP4 with down-Q2_K in every block; the Xylolabs ladder files
+// quantise their first 2-4 MoE blocks one tier up (the step-ups); Q3_K_XL bumps its first 4 MoE blocks
+// to MXFP4. The sidecar expert index sizes each block's up and down stride with its own type.
+struct ExpertPair {
+    int block = 0;
+    std::string up, down;
+};
+
+// A tensor the name maps know but whose shape the file does not match the spec with (NR12: magnitudedev's
+// small BF16 output.weight, 46.1 M elements, whose role is open - QUESTIONS QF4). D-041: offered with a
+// warning, never refused; it takes no part in the sizing and is reported for setup's warning.
+struct UnresolvedTensor {
+    std::string name;               // the file's tensor name, as written
+    std::string blk_name;           // the blk name it maps to
+    std::string kind;               // the spec kind ("output.weight")
+    std::vector<int64_t> shape;     // the file's shape (GGUF order, trailing 1s stripped)
+    std::string type;               // the file's type name
+};
+
+// One MoE block's sized entry of the per-block type map: the up and down types with their per-expert
+// byte sizes (each from its own type's block geometry - the sidecar's per-type offsets' twins).
+struct ExpertBlockInfo {
+    int block = 0;
+    std::string up, down;
+    int64_t up_bytes = 0, down_bytes = 0, bytes = 0;
+};
+
 // ---- the ModelSpec (ARCH 3's struct, the plan's section 7) + describe()
 struct ModelSpec {
     std::string family = "nemochonk", architecture = "nemochonk", name;
@@ -572,6 +627,18 @@ struct ModelSpec {
     std::string expert_quant, dense_quant, layout;
     int expert_groups = 0, experts_per_group = 0, expert_topk = 0;
     int64_t expert_latent = 0, expert_hidden = 0, expert_params = 0, expert_bytes = 0, expert_bytes_total = 0;
+    // F2: the per-block type map (empty = a uniform file), the block roles, the file's per-block hparam
+    // lists, the MTP topology, the licence keys, the tensors the file does not match, and the tensor
+    // tally ("the loader test identifies every tensor before its files ship", NR12)
+    std::vector<ExpertBlockInfo> expert_block_infos;
+    bool expert_mixed = false;
+    std::vector<std::string> block_roles;
+    std::vector<int64_t> kv_per_block, ff_per_block, fe_per_block;
+    std::string mtp_topology;
+    bool license_checked = false;
+    std::vector<std::pair<std::string, std::string>> license;
+    std::vector<UnresolvedTensor> unresolved;
+    int tensors_mapped = 0, tensors_unresolved = 0;
     int kv_layers = 0;
     int64_t kv_per_layer = 0, kv_per_cell = 0;
     int index_layers = 0;
@@ -596,8 +663,15 @@ inline std::string layout_label(const std::string& expert, const std::string& de
 // describe(): the plan's section 7 numbers from the geometry. types (blk name -> type name) gives a real
 // file's per-tensor quantizations; a null types is the uniform estimate the plan's section 3/6 tables use
 // (every non-expert tensor at the dense quant, bytes accumulated in double and rounded at the end).
+// F2's two optional inputs: skip is the set of blk names the file does not match (the unresolved
+// tensors - excluded from the sizing entirely, their role is open); expert_blocks is the file's per-block
+// expert type map (each block's up and down sized with its own type; a MoE block absent from it - the
+// sidecar topology's MTP block - keeps its params and drops out of the byte totals, the separate MTP
+// file carries its own sizes).
 inline ModelSpec describe(const Geometry& g, const Quant& expert, const Quant& dense,
-                          const std::map<std::string, std::string>* types) {
+                          const std::map<std::string, std::string>* types,
+                          const std::set<std::string>* skip = nullptr,
+                          const std::vector<ExpertPair>* expert_blocks = nullptr) {
     validate_geometry(g);
     ModelSpec s;
     s.name = g.name;
@@ -610,9 +684,20 @@ inline ModelSpec describe(const Geometry& g, const Quant& expert, const Quant& d
     s.dsa_layers = g.n_dsa();
     s.moe_layers = g.n_moe();
     s.dense_layers = g.n_dense();
+    for (const Block& b : g.blocks) {
+        std::string r = b.mixer == 'g' ? "gdp" : "dsa";
+        if (b.mtp) r = "mtp";
+        else if (b.ffn == 'd') r += "+dense";
+        else if (b.ffn == 'm') r += "+moe";
+        s.block_roles.push_back(std::move(r));
+    }
+    s.kv_per_block = g.kv_arr;
+    s.ff_per_block = g.ff_arr;
+    s.fe_per_block = g.fe_arr;
     const std::vector<Spec> sp = specs(g);
     int64_t p_trunk = 0, p_routed = 0, p_mtp = 0;
     for (const auto& x : sp) {
+        if (skip && skip->count(x.blk())) continue;   // unresolved: the spec's shape is not the file's
         const int64_t n = prod(x.shape);
         if (x.block >= 0 && g.blocks[x.block].mtp) p_mtp += n;
         else {
@@ -637,13 +722,75 @@ inline ModelSpec describe(const Geometry& g, const Quant& expert, const Quant& d
     s.expert_hidden = g.expert_hidden;
     s.expert_params = per_matrix * 2;
     s.expert_bytes_total = (int64_t)s.expert_groups * g.n_experts * s.expert_bytes;
+    // F2: the per-block type map. Every MoE block's up and down are sized with their own type's block
+    // geometry; expert_mixed says the file is not one quant for all blocks (the Q2_K pair has up !=
+    // down in every block even when the pair is uniform - the Mac review's S9).
+    int64_t decode_block_experts = 0;
+    bool have_block_experts = false;
+    if (expert_blocks) {
+        for (const Block& b : g.blocks) {
+            if (b.ffn != 'm') continue;
+            const ExpertPair* ep = nullptr;
+            for (const auto& e : *expert_blocks)
+                if (e.block == b.index) ep = &e;
+            if (!ep) continue;   // the sidecar topology's MTP block: this file carries none of it
+            const Quant qu = quant_for(ep->up), qd = quant_for(ep->down);
+            ExpertBlockInfo bi;
+            bi.block = b.index;
+            bi.up = ep->up;
+            bi.down = ep->down;
+            bi.up_bytes = (int64_t)qu.bytes((uint64_t)per_matrix);
+            bi.down_bytes = (int64_t)qd.bytes((uint64_t)per_matrix);
+            if (!bi.up_bytes || !bi.down_bytes)
+                throw std::runtime_error("block " + std::to_string(b.index) + ": expert quant " +
+                                         (bi.up_bytes ? ep->down : ep->up) +
+                                         " has no block geometry for the expert shape");
+            bi.bytes = bi.up_bytes + bi.down_bytes;
+            s.expert_block_infos.push_back(bi);
+            if (!b.mtp) {
+                decode_block_experts += (int64_t)g.topk * bi.bytes;
+                have_block_experts = true;
+            }
+        }
+        if (!s.expert_block_infos.empty()) {
+            int64_t total = 0;
+            for (const auto& bi : s.expert_block_infos) total += (int64_t)g.n_experts * bi.bytes;
+            s.expert_bytes_total = total;
+            // bytes_per_expert becomes the first block's real up+down cost (the uniform file's value is
+            // that same number; a mixed file's per-block map is the source of truth)
+            s.expert_bytes = s.expert_block_infos[0].bytes;
+            // the layout label: one uniform pair reads "up/down+dense"; a file whose blocks differ
+            // reads "mixed" (the JSON's experts.blocks map is the source of truth)
+            const ExpertBlockInfo& first = s.expert_block_infos[0];
+            bool same = true, up_eq_down = first.up == first.down;
+            for (const auto& bi : s.expert_block_infos)
+                if (bi.up != first.up || bi.down != first.down) same = false;
+            if (same && up_eq_down && first.up == expert.name) {
+                // uniform: the label stays the file-level one
+            } else if (same) {
+                s.expert_quant = first.up + "/" + first.down;
+                s.layout = s.expert_quant + "+" + dense.name;
+            } else {
+                s.expert_quant = "mixed";
+                s.layout = "mixed+" + dense.name;
+            }
+            s.expert_mixed = !same || !up_eq_down || first.up != expert.name;
+        }
+    }
     double acc_trunk = 0, acc_mtp = 0, acc_head = 0, acc_emb = 0;
     for (const auto& x : sp) {
         if (x.expert) continue;
+        if (skip && skip->count(x.blk())) continue;   // unresolved: no part in the sizing
         const int64_t n = prod(x.shape);
         double b;
         if (types) {
-            const Quant q = quant_for(types->at(x.blk()));
+            const auto it = types->find(x.blk());
+            if (it == types->end()) {
+                // absent from the file (the sidecar topology's MTP block): the params count (above),
+                // the bytes ride the separate MTP file's own sizes
+                continue;
+            }
+            const Quant q = quant_for(it->second);
             const uint64_t wb = q.bytes((uint64_t)n);
             if (!wb)
                 throw std::runtime_error("tensor " + x.blk() + ": quant " + q.name + " does not divide its shape");
@@ -669,7 +816,9 @@ inline ModelSpec describe(const Geometry& g, const Quant& expert, const Quant& d
     s.gdp_state_layers = g.n_gdp();
     s.gdp_fixed = g.gdp_state_bytes();
     s.mtp_window_fixed = 4 * s.gdp_fixed;   // the plan's estimate: ~4 GDP states while drafting (section 3)
-    s.decode_experts = (int64_t)g.n_moe() * g.topk * s.expert_bytes;
+    // the per-block map sizes the decode read per block (a mixed file's blocks are not one size)
+    s.decode_experts = have_block_experts ? decode_block_experts
+                                          : (int64_t)g.n_moe() * g.topk * s.expert_bytes;
     s.decode_dense_head = s.dense_trunk + s.head_bytes;
     s.decode_total = s.decode_experts + s.decode_dense_head;
     return s;
@@ -699,10 +848,28 @@ inline std::string gib(int64_t bytes) {
     return buf;
 }
 
+inline std::string json_i64_array(const std::vector<int64_t>& v) {
+    std::string o = "[";
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (i) o += ", ";
+        o += std::to_string(v[i]);
+    }
+    return o + "]";
+}
+
 inline std::string to_json(const ModelSpec& s, const std::string& file, bool metadata_only,
                            const std::string& names_map) {
-    const int64_t gib_experts = (int64_t)s.moe_layers * s.experts_per_group * s.expert_bytes;
-    const int64_t gib_mtp_experts = s.mtp ? (int64_t)s.experts_per_group * s.expert_bytes : 0;
+    int64_t gib_experts = (int64_t)s.moe_layers * s.experts_per_group * s.expert_bytes;
+    int64_t gib_mtp_experts = s.mtp ? (int64_t)s.experts_per_group * s.expert_bytes : 0;
+    if (!s.expert_block_infos.empty()) {   // a mixed file's expert bytes are the per-block map's sum
+        gib_experts = 0;
+        gib_mtp_experts = 0;
+        for (const ExpertBlockInfo& bi : s.expert_block_infos) {
+            const int64_t b = (int64_t)s.experts_per_group * bi.bytes;
+            if (s.mtp && bi.block == s.blocks_total - 1) gib_mtp_experts += b;
+            else gib_experts += b;
+        }
+    }
     const int64_t gib_total = gib_experts + gib_mtp_experts + s.dense_trunk + s.head_bytes + s.embedding_bytes +
                               s.dense_mtp;
     std::ostringstream o;
@@ -717,15 +884,39 @@ inline std::string to_json(const ModelSpec& s, const std::string& file, bool met
     o << "  \"context\": " << s.context << ",\n";
     o << "  \"blocks\": {\"total\": " << s.blocks_total << ", \"trunk\": " << s.trunk_blocks
       << ", \"mtp\": " << (s.mtp ? "true" : "false") << ", \"gdp\": " << s.gdp_layers << ", \"dsa\": "
-      << s.dsa_layers << ", \"moe\": " << s.moe_layers << ", \"dense\": " << s.dense_layers << "},\n";
+      << s.dsa_layers << ", \"moe\": " << s.moe_layers << ", \"dense\": " << s.dense_layers;
+    if (!s.block_roles.empty()) {
+        o << ", \"roles\": [";
+        for (size_t i = 0; i < s.block_roles.size(); ++i) {
+            if (i) o << ", ";
+            o << "\"" << json_escape(s.block_roles[i]) << "\"";
+        }
+        o << "]";
+    }
+    o << "},\n";
     o << "  \"params\": {\"trunk\": " << s.params_trunk << ", \"routed\": " << s.params_routed << ", \"mtp\": "
       << s.params_mtp << ", \"total\": " << (s.params_trunk + s.params_mtp) << "},\n";
     o << "  \"quant\": {\"experts\": \"" << json_escape(s.expert_quant) << "\", \"dense\": \""
-      << json_escape(s.dense_quant) << "\", \"layout\": \"" << json_escape(s.layout) << "\"},\n";
+      << json_escape(s.dense_quant) << "\", \"layout\": \"" << json_escape(s.layout) << "\"";
+    if (s.expert_mixed) o << ", \"mixed\": true";
+    o << "},\n";
     o << "  \"experts\": {\"groups\": " << s.expert_groups << ", \"per_group\": " << s.experts_per_group
       << ", \"topk\": " << s.expert_topk << ", \"latent\": " << s.expert_latent << ", \"hidden\": "
       << s.expert_hidden << ", \"params_per_expert\": " << s.expert_params << ", \"bytes_per_expert\": "
-      << s.expert_bytes << ", \"bytes_total\": " << s.expert_bytes_total << "},\n";
+      << s.expert_bytes << ", \"bytes_total\": " << s.expert_bytes_total;
+    if (!s.expert_block_infos.empty()) {
+        // F2: the file's per-block expert type map (the sidecar's per-type offsets' twin)
+        o << ", \"blocks\": [";
+        for (size_t i = 0; i < s.expert_block_infos.size(); ++i) {
+            const ExpertBlockInfo& bi = s.expert_block_infos[i];
+            if (i) o << ", ";
+            o << "{\"block\": " << bi.block << ", \"up\": \"" << json_escape(bi.up) << "\", \"down\": \""
+              << json_escape(bi.down) << "\", \"up_bytes\": " << bi.up_bytes << ", \"down_bytes\": "
+              << bi.down_bytes << ", \"bytes\": " << bi.bytes << "}";
+        }
+        o << "]";
+    }
+    o << "},\n";
     o << "  \"state\": {\n";
     o << "    \"kv\": {\"tiers\": [\"vram\", \"host\"], \"layers\": " << s.kv_layers << ", \"bytes_per_layer\": "
       << s.kv_per_layer << ", \"bytes_per_cell\": " << s.kv_per_cell << "},\n";
@@ -744,6 +935,36 @@ inline std::string to_json(const ModelSpec& s, const std::string& file, bool met
       << ", \"dense\": " << gib(s.dense_trunk) << ", \"head\": " << gib(s.head_bytes) << ", \"embedding\": "
       << gib(s.embedding_bytes) << ", \"mtp_dense\": " << gib(s.dense_mtp) << ", \"total\": " << gib(gib_total)
       << "},\n";
+    // F2: the file's per-block hparam lists, the MTP topology, the licence keys and the tensor tally
+    if (!s.kv_per_block.empty()) {
+        o << "  \"hparams_per_block\": {\"head_count_kv\": " << json_i64_array(s.kv_per_block)
+          << ", \"feed_forward_length\": " << json_i64_array(s.ff_per_block)
+          << ", \"expert_feed_forward_length\": " << json_i64_array(s.fe_per_block) << "},\n";
+    }
+    if (!s.mtp_topology.empty())
+        o << "  \"mtp_topology\": \"" << json_escape(s.mtp_topology) << "\",\n";
+    if (s.tensors_mapped > 0)
+        o << "  \"tensors\": {\"mapped\": " << s.tensors_mapped << ", \"unresolved\": " << s.tensors_unresolved
+          << "},\n";
+    if (s.license_checked) {
+        o << "  \"license\": {\"present\": " << (s.license.empty() ? "false" : "true") << ", \"keys\": {";
+        for (size_t i = 0; i < s.license.size(); ++i) {
+            if (i) o << ", ";
+            o << "\"" << json_escape(s.license[i].first) << "\": \"" << json_escape(s.license[i].second) << "\"";
+        }
+        o << "}},\n";
+    }
+    if (!s.unresolved.empty()) {
+        o << "  \"unresolved\": [";
+        for (size_t i = 0; i < s.unresolved.size(); ++i) {
+            const UnresolvedTensor& u = s.unresolved[i];
+            if (i) o << ", ";
+            o << "{\"name\": \"" << json_escape(u.name) << "\", \"blk\": \"" << json_escape(u.blk_name)
+              << "\", \"kind\": \"" << json_escape(u.kind) << "\", \"type\": \"" << json_escape(u.type)
+              << "\", \"shape\": " << json_i64_array(u.shape) << "}";
+        }
+        o << "],\n";
+    }
     o << "  \"caps\": {\"read_beside\": true, \"keep_read\": true, \"layer_pause\": true, \"images\": true, "
       << "\"kv_host_tier\": true, \"parallel\": [\"layer_split\", \"cpu_lane\"], \"drafts\": [\"mtp\"], "
       << "\"turbo\": []},\n";
@@ -763,6 +984,15 @@ struct Loaded {
     Quant expert, dense;
     std::string layout, names_map = "blk";
     bool metadata_only = false;
+    // F2: the per-block expert types (each MoE block's up and down, read separately), the file-level
+    // mixed flag, the MTP topology ("none" / "embedded" / "sidecar"; files with tensors only), the
+    // licence keys as written (general.license*), and the tensors the file does not match
+    std::vector<ExpertPair> expert_blocks;
+    bool expert_mixed = false;
+    std::string mtp_topology;
+    std::map<std::string, std::string> license;
+    std::vector<UnresolvedTensor> unresolved;
+    std::set<std::string> unresolved_blk;
 };
 
 inline Loaded load(const std::string& path, const std::string& params_path, const std::string& expert_override,
@@ -776,6 +1006,15 @@ inline Loaded load(const std::string& path, const std::string& params_path, cons
     L.geo = geometry_from_meta(f.metadata(), "nemochonk");
     if (!params_path.empty()) read_params_json(params_path, L.geo);
     validate_geometry(L.geo);
+
+    // F2: the licence keys, as the file wrote them (plan section 2: only ggml-org's headers carry
+    // general.license*; the Xylolabs / magnitudedev headers carry none - setup's licence-by-provenance
+    // needs the absence recorded, not guessed)
+    for (const auto& [k, v] : f.metadata())
+        if (k.starts_with("general.license"))
+            L.license[k] = v.type == maya::MetaType::STRING
+                               ? v.s
+                               : std::string("<") + std::to_string((int)v.type) + ">";
 
     // the name map: every tensor is blk.* (or a blk-only global) or a release name (or an orig-only
     // global); "output.weight" is a valid name in both maps and sets neither flag; mixed is refused
@@ -799,6 +1038,17 @@ inline Loaded load(const std::string& path, const std::string& params_path, cons
         if (!L.tensors.emplace(bn, &t).second) throw std::runtime_error("two tensors map to " + bn);
     }
     const std::vector<Spec> sp = specs(L.geo);
+    // F2: the MTP topology. The file either carries the MTP block's tensors (embedded - magnitudedev's
+    // mains, and this tree's fixtures), declares the MTP block but carries none of it (sidecar -
+    // ggml-org's main pairs with its separate mtp file; the missing tensors ride that file), or
+    // declares no MTP at all (none - Xylolabs). The sidecar case loads: the MTP block's specs are
+    // not required, and every other tensor still is.
+    const int mtp_block = L.geo.has_mtp ? (int)L.geo.blocks.size() - 1 : -1;
+    const std::string mtp_prefix =
+        mtp_block >= 0 ? "blk." + std::to_string(mtp_block) + "." : std::string();
+    bool any_mtp_tensor = false;
+    for (const auto& [bn, t] : L.tensors)
+        if (!mtp_prefix.empty() && bn.starts_with(mtp_prefix)) any_mtp_tensor = true;
     if (!ts.empty()) {
         const std::set<std::string> known = [&]() {
             std::set<std::string> k;
@@ -809,14 +1059,30 @@ inline Loaded load(const std::string& path, const std::string& params_path, cons
             if (!known.count(bn)) throw std::runtime_error("unexpected tensor " + bn + " in " + path);
         for (const auto& x : sp) {
             auto it = L.tensors.find(x.blk());
-            if (it == L.tensors.end()) throw std::runtime_error("missing tensor " + x.blk() + " in " + path);
+            if (it == L.tensors.end()) {
+                if (mtp_block >= 0 && !any_mtp_tensor && x.block == mtp_block) continue;   // sidecar
+                throw std::runtime_error("missing tensor " + x.blk() + " in " + path);
+            }
             const maya::TensorInfo& t = *it->second;
-            if (strip_ones(t.shape) != std::vector<uint64_t>(x.shape.begin(), x.shape.end())) {
-                std::string e = "tensor " + x.blk() + ": shape";
+            const std::vector<uint64_t> want(x.shape.begin(), x.shape.end());
+            if (strip_ones(t.shape) != want) {
+                // NR12 / D-041: the maps know the tensor but the file's shape does not match it
+                // (magnitudedev's small BF16 output.weight - QUESTIONS QF4 keeps its role open).
+                // Identify it, warn, never refuse: it takes no part in the sizing and is reported.
+                UnresolvedTensor u;
+                u.name = t.name;
+                u.blk_name = x.blk();
+                u.kind = x.kind;
+                for (auto d : strip_ones(t.shape)) u.shape.push_back((int64_t)d);
+                u.type = maya::ggml_type_name(t.type);
+                L.unresolved.push_back(u);
+                L.unresolved_blk.insert(x.blk());
+                L.tensors.erase(it);
+                std::string e = "tensor " + x.blk() + ": the file's " + t.name + " shape";
                 for (auto d : t.shape) e += " " + std::to_string(d);
-                e += " vs";
-                for (auto d : x.shape) e += " " + std::to_string(d);
-                throw std::runtime_error(e);
+                e += " does not match the spec's; recorded unresolved, offered with a warning (D-041)";
+                std::fprintf(stderr, "nemochonk: warning: %s\n", e.c_str());
+                continue;
             }
             int be = 0, bb = 0;
             if (!block_geometry_ext(t.type, be, bb))
@@ -825,6 +1091,27 @@ inline Loaded load(const std::string& path, const std::string& params_path, cons
             L.tensor_types[x.blk()] = maya::ggml_type_name(t.type);
         }
         L.metadata_only = false;
+        L.mtp_topology = any_mtp_tensor ? "embedded" : (mtp_block >= 0 ? "sidecar" : "none");
+        // F2: the per-block expert types - each MoE block's up and down read separately from the
+        // tensor directory (the Q2_K file's pair, the step-ups, Q3_K_XL's bumped blocks; S9)
+        for (const Block& b : L.geo.blocks) {
+            if (b.ffn != 'm') continue;
+            const std::string up_name = "blk." + std::to_string(b.index) + ".ffn_up_exps.weight";
+            const std::string down_name = "blk." + std::to_string(b.index) + ".ffn_down_exps.weight";
+            auto up = L.tensor_types.find(up_name);
+            auto down = L.tensor_types.find(down_name);
+            if (up == L.tensor_types.end() || down == L.tensor_types.end()) {
+                if (b.mtp) continue;   // sidecar: the MTP block's experts ride the separate MTP file
+                throw std::runtime_error("no expert tensors for block " + std::to_string(b.index));
+            }
+            L.expert_blocks.push_back(ExpertPair{b.index, up->second, down->second});
+        }
+        for (const auto& ep : L.expert_blocks)
+            if (ep.up != ep.down) L.expert_mixed = true;
+        for (size_t i = 1; i < L.expert_blocks.size(); ++i)
+            if (L.expert_blocks[i].up != L.expert_blocks[0].up ||
+                L.expert_blocks[i].down != L.expert_blocks[0].down)
+                L.expert_mixed = true;
     } else {
         L.metadata_only = true;
     }
@@ -832,12 +1119,17 @@ inline Loaded load(const std::string& path, const std::string& params_path, cons
     std::string expert_tn, dense_tn;
     if (!L.metadata_only) {
         for (const auto& x : sp)
-            if (x.expert && expert_tn.empty()) expert_tn = L.tensor_types.at(x.blk());
+            if (x.expert && expert_tn.empty()) {
+                const auto it = L.tensor_types.find(x.blk());
+                if (it != L.tensor_types.end()) expert_tn = it->second;
+            }
         std::map<std::string, int64_t> vote;
         for (const auto& x : sp) {
             if (x.expert) continue;
-            const Quant q = quant_for(L.tensor_types.at(x.blk()));
-            vote[L.tensor_types.at(x.blk())] += (int64_t)q.bytes((uint64_t)prod(x.shape));
+            const auto it = L.tensor_types.find(x.blk());
+            if (it == L.tensor_types.end()) continue;   // sidecar MTP / unresolved: no vote
+            const Quant q = quant_for(it->second);
+            vote[it->second] += (int64_t)q.bytes((uint64_t)prod(x.shape));
         }
         for (const auto& [tn, n] : vote)
             if (dense_tn.empty() || n > vote[dense_tn]) dense_tn = tn;
@@ -974,7 +1266,10 @@ inline MtpLoaded load_mtp(const std::string& path, const Geometry& trunk) {
 }
 
 // ---- the sidecar expert index (ARCH 11: expert -> offset, built once by setup in seconds). Plain text:
-// one record per (block, expert); the up and down slices are contiguous per expert in the GGUF.
+// one record per (block, expert); the up and down slices are contiguous per expert in the GGUF. F2: each
+// block's up and down stride is sized with its own type (the Mac review's S9 - t_up and t_down read
+// separately; the Q2_K file's up-MXFP4 / down-Q2_K pair, the step-ups and Q3_K_XL's bumped blocks give
+// a block up_bytes != down_bytes, and a file's blocks differ from each other).
 struct ExpertRecord {
     int block = 0;
     std::string up_tensor, down_tensor;
@@ -1000,14 +1295,25 @@ inline ExpertIndex build_expert_index(const Loaded& L) {
         const std::string down_name = "blk." + std::to_string(b.index) + ".ffn_down_exps.weight";
         auto up = L.tensors.find(up_name);
         auto down = L.tensors.find(down_name);
-        if (up == L.tensors.end() || down == L.tensors.end())
+        if (up == L.tensors.end() || down == L.tensors.end()) {
+            // the sidecar topology's MTP block: this file carries none of its tensors - the separate
+            // MTP file indexes its own. Any other block missing them is corruption (load() refuses it).
+            if (b.mtp) continue;
             throw std::runtime_error("no expert tensors for block " + std::to_string(b.index));
-        const int64_t up_stride =
-            (int64_t) quant_for(maya::ggml_type_name(up->second->type)).bytes((uint64_t) per);
-        const int64_t down_stride =
-            (int64_t) quant_for(maya::ggml_type_name(down->second->type)).bytes((uint64_t) per);
+        }
+        // F2 (S9): the block's up and down strides are sized with the block's own types, read
+        // separately - the file's tensor directory is the authority (a metadata map that disagrees
+        // cannot move an offset), so the type id each tensor carries is what sizes its stride. This is
+        // the same pair the loader read into L.expert_blocks (built from L.tensor_types, which is the
+        // tensor's own type name); a block absent from that map (the sidecar topology's MTP block,
+        // already skipped above) keeps the file-level expert quant.
+        const std::string up_t = maya::ggml_type_name(up->second->type);
+        const std::string down_t = maya::ggml_type_name(down->second->type);
+        const int64_t up_stride = (int64_t) quant_for(up_t).bytes((uint64_t) per);
+        const int64_t down_stride = (int64_t) quant_for(down_t).bytes((uint64_t) per);
         if (!up_stride || !down_stride)
-            throw std::runtime_error("the expert quant has no geometry for the expert shape");
+            throw std::runtime_error("the expert quants " + up_t + " / " + down_t +
+                                     " have no geometry for the expert shape");
         const uint64_t up_total = (uint64_t) up_stride * L.geo.n_experts;
         const uint64_t down_total = (uint64_t) down_stride * L.geo.n_experts;
         if (up->second->offset + up_total > L.file->file_size() - L.file->data_start())

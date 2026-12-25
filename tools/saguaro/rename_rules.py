@@ -457,7 +457,15 @@ EXC_TEXT = [
     # the runtime layer wraps the engine's real API: the comments and tests below name its real headers,
     # namespaces and targets from outside engines/qfn (the root CMakeLists' two comments and the QFN build's
     # strata_warnings target the same)
-    ("CMakeLists.txt", re.compile(r"strata/artifact/gguf_reader\.hpp|strata/core/host_residency\.hpp|strata_warnings")),
+    ("CMakeLists.txt", re.compile(r"strata/artifact/gguf_reader\.hpp|strata/core/host_residency\.hpp|strata/core/metal_state\.hpp|strata_warnings")),
+    # int-141d (the merge seam): the QFN model family (models/qfn/, q1-p4-qfn-model-1's seat) reads the
+    # engine's own geometry through its real strata/ headers and strata:: symbols, and the root CMakeLists'
+    # metal_state comment - the entry above now keeps it - names the engine's real strata/core/metal_state.hpp:
+    # the same class as the entries above, a strata->maya pass would make each text false (the include stops
+    # resolving, the pin stops matching the engine's real lines).  Kept, reported by --check.  One-line reason
+    # per entry, per NOTE 3
+    ("models/qfn/qfn_spec.hpp", re.compile(r"strata::|strata/")),               # the family's geometry reader is the engine's real strata/artifact + strata/core headers and symbols
+    ("models/qfn/tests/qfn_spec_test.cpp", re.compile(r"strata::|strata/")),   # the pin test includes the engine's real strata/core/geometry.hpp and pins its strata::core figures
     ("runtime/artifact/include/saguaro/artifact/gguf_source.hpp", re.compile(r"strata::")),        # the engine's real strata::GgufModel / GgufFile / gguf_split_paths
     ("runtime/artifact/include/saguaro/artifact/qfn_source.hpp", re.compile(r"strata::")),         # the engine's real reader strata::core::WeightTable
     ("runtime/artifact/include/saguaro/artifact/source.hpp", re.compile(r"strata::")),             # strata::gguf_split_paths' contract
@@ -523,6 +531,14 @@ EXC_TEXT = [
     ("tools/test_kernel_registry.py", re.compile(r'"include" / "strata"')),                        # reads the engine's real gfx_arch.hpp through the path pieces
     ("tools/test_update_cli.py", re.compile(r'include/strata|"include" / "strata"')),              # the incident's fixture and docstring name the real untracked include/strata (rename_folders skips test_update_*)
     ("saguaro.py", re.compile(r"include/strata")),                                                 # the 12-22 incident record names the real untracked include/strata folder
+    # int-141h (the merges' own files, the rc2-test-leftovers class above): the QFN engine's and the Metal
+    # engine's real strata:: names from outside engines/qfn, where the family's protections do not reach -
+    # the store test's geometry read, the chain-load test's metal_engine pins (merge 1's new file) and the
+    # stdout lint's own fixture lines.  A strata->maya pass would make each text false.  The exception list,
+    # not a reword - kept, reported by --check
+    ("models/qfn/tests/qfn_store_test.cpp", re.compile(r"strata::")),                              # the store test loads the QFN engine's real strata::core::qwen4_35b_a3b geometry
+    ("tests/chain_load_test.cpp", re.compile(r"strata::")),                                        # pins the Metal engine's real strata::metal_engine chain symbols (ChainHcSrc / ModelFile / ModelTensor, chain_span / chain_moe_rebase / chain_chunk_of)
+    ("tools/test_stdout_lint.py", re.compile(r"strata::")),                                        # the lint's fixture quotes the engine's real strata::platform::protocol_printf / protocol_write lines
 ]
 # (the header folders' own rename, rename_folders.py: an exception for a header holds at its new place too)
 EXC_TEXT += [("include/saguaro/" + p[len("include/maya/"):], rx) for p, rx in EXC_TEXT if p.startswith("include/maya/")]

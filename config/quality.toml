@@ -1,0 +1,93 @@
+# config/quality.toml - the setting catalog behind the app's "Speed and accuracy" page
+# (PLAN-settings-quality-page-1 item 1; PLAN-settings-quality-page-2 item 3 moved the MEASUREMENTS out).
+#
+# One [[setting]] row per setting that changes answers (rounding level) and per Turbo option: the key as
+# config/settings.toml names it, one plain sentence of what it does, the default (the schema's own -
+# tools/quality_check.py holds the two together) and kind = "rounding" | "turbo".
+#
+# NO MEASUREMENT LIVES HERE.  The numbers are data/setting-measurements.json - the table the measuring
+# tools write (tools/qfn/kl.py, tools/qfn/speed.py and the card-window runner's tools/gate/run.py append to
+# it through tools/setting_measurements.py's one writer), seeded from the numbers already written down in
+# docs/, bench/results/ or CHANGELOG.md and gated by tools/quality_check.py.  A number in this file and a
+# number in that one would be two answers to the same question, so the checker refuses a [[setting]] row
+# that carries a `measured` table.  The page (serve/quality.py -> GET /api/quality -> serve/web/quality.js)
+# joins the two: this file says what a setting is and what this server's value is, that file says what it
+# measured, and the rows for this server's own card class come first.
+#
+# The keys (config/settings.toml, validated by tools/settings_schema.py):
+#   rounding - p40_expert, sm61_dense_mmq, sm61_dense_mmq_skip, prefill_mmq_skip, drafting, mtp: the
+#     switches whose own docs say the answers can differ ("not token-identical", "the review's KL arms",
+#     docs/USING.md's drafting near-ties).  The plan also named "sm61_pattn_scores" and the TC/dp4a and
+#     draft-threshold paths: no such key is in the schema (searched 12-23) - the closest names
+#     (SAGUARO_PATTN_SM60 and the sm_61 tables) are bit-exact switches outside the schema, and the
+#     draft floor (--spec-min-p) and the spec-pipe gates are outside the schema or exact ("the tokens
+#     are the same", docs/SETTINGS.md), so they have no row here (REPORT-settings-quality-page-1.md).
+#   turbo - turbo.available, turbo.level.drop, turbo.level.skip: the Turbo mode's keys (the one mode
+#     that trades accuracy for speed, docs/RELEASE-1.4.0.md).  available is the gate, not a shortcut;
+#     drop and skip are the knowledge-losing options.
+#
+# A setting with no row in data/setting-measurements.json is "not measured" on the page - shown as such,
+# never filled with a guess and never carried over from another card class.
+
+schema = 1
+
+# --------------------------------------------------------------------------------------- rounding
+
+[[setting]]
+key = "p40_expert"
+kind = "rounding"
+default = true
+doc = "The grouped expert kernel's Qwen4 Q5_K / Q6_K gate / up and Q6_K down ride on register kernels that add the same terms in another order - faster decode, but a near-tie can pick another word."
+
+[[setting]]
+key = "sm61_dense_mmq"
+kind = "rounding"
+default = false
+doc = "The prompt path's Q8_0 dense projections run through llama.cpp's int8 MMQ (dp4a) instead of dequantize + cuBLAS: faster prompt reads, but the activations round to q8_1, so greedy answers can differ."
+
+[[setting]]
+key = "sm61_dense_mmq_skip"
+kind = "rounding"
+default = ""
+doc = "Tensor classes that stay on the FP16 route instead of the int8 MMQ - the review's KL arms: leaving a sensitive class out shows whether it is what moves the answers."
+
+[[setting]]
+key = "prefill_mmq_skip"
+kind = "rounding"
+default = ""
+doc = "The HIP prompt MMQ's class exclusion - the same KL arms for the AMD prompt MMQ: the listed classes stay on the FP16 route instead of the int8 MMQ."
+
+[[setting]]
+key = "drafting"
+kind = "rounding"
+default = "auto"
+doc = "Whether and how the drafter runs: drafting proposes tokens and the verify step decides which are kept - near-identical answers, but the verify window's width shifts the logits, so a near-tie can flip."
+
+[[setting]]
+key = "mtp"
+kind = "rounding"
+default = true
+doc = "The draft layer's switch as the QFN engine reads it: false takes the draft layer's options out of every start - drafting off, the exact greedy line."
+
+# ------------------------------------------------------------------------------------------ turbo
+
+[[setting]]
+key = "turbo.available"
+kind = "turbo"
+default = false
+doc = "The model config makes Turbo available; with false the page shows no button and a request asking for it is refused."
+
+# The gate, not a shortcut: no measurement of its own (it changes no answer; it decides whether the
+# lossy mode can be asked for at all).
+
+[[setting]]
+key = "turbo.level.drop"
+kind = "turbo"
+default = 0
+doc = "Drop the N lowest router weights per token (0..9): Turbo's main shortcut - fewer experts computed per token; 0 = exact."
+
+[[setting]]
+key = "turbo.level.skip"
+kind = "turbo"
+default = "off"
+doc = "Skip experts read from SSD (\"ssd\") or not resident in VRAM (\"ram\") instead of serving them; off = exact."

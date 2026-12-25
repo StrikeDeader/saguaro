@@ -425,19 +425,19 @@ void SessionDir::flush() {
     std::unique_lock<std::mutex> lk(mu_);
     flushing_ = true;
     cv_.notify_all();
-    cv_.wait(lk, [&] { return jobs_.empty() && writing_ == nullptr && turn_jobs_.empty() && !turn_busy_; });
+    cv_.wait(lk, [&] { return jobs_.empty() && writing_ == nullptr && turn_jobs_.empty() && !turn_busy_ && !turn_waiting_; });
     flushing_ = stop_;
 }
 
 bool SessionDir::flush_until(std::chrono::steady_clock::time_point deadline, const char* what) {
     std::unique_lock<std::mutex> lk(mu_);
-    const auto queued = [&] { return jobs_.size() + turn_jobs_.size() + (writing_ != nullptr ? 1 : 0); };
+    const auto queued = [&] { return jobs_.size() + turn_jobs_.size() + (writing_ != nullptr ? 1 : 0) + (turn_waiting_ ? 1 : 0); };
     if (what != nullptr)
         say(std::string("flushing ") + std::to_string(queued()) + " session write(s) at " + what);
     const auto t0 = std::chrono::steady_clock::now();
     flushing_ = true;
     cv_.notify_all();
-    const auto done = [&] { return jobs_.empty() && writing_ == nullptr && turn_jobs_.empty() && !turn_busy_; };
+    const auto done = [&] { return jobs_.empty() && writing_ == nullptr && turn_jobs_.empty() && !turn_busy_ && !turn_waiting_; };
     bool ok = done();
     if (!ok) {
         const auto left = deadline - std::chrono::steady_clock::now();
@@ -684,6 +684,26 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
         else {
             for (size_t i = 0; i < entries_.size() && path.empty(); ++i)
                 if (entries_[i].path == j.track->path && entries_[i].log && entries_[i].state == State::idle) take(i);
+            // save-race-followups (b): the file is being read (a request's pre-read or the preload -
+            // its entry is loading): the delta waits for the read to finish and lands on it, instead
+            // of being dropped ("its file is gone or in use", the track broken, the request's wait
+            // ending "it did not land").  The read is bounded (the file's own read), the writer is
+            // the only thread that writes, and a request's thread never waits here - the queue waits.
+            // (turn_waiting_: the drains - flush, flush_until - count the wait, the job being out of
+            // turn_jobs_ and turn_busy_ not set yet; stop_ ends it at the shutdown's worst case)
+            if (path.empty()) {
+                turn_waiting_ = true;
+                cv_.wait(lk, [&] {
+                    if (stop_) return true;
+                    for (const Entry& e : entries_)
+                        if (e.path == j.track->path && e.log && e.state == State::loading) return false;
+                    return true;
+                });
+                turn_waiting_ = false;
+                cv_.notify_all();
+                for (size_t i = 0; i < entries_.size() && path.empty(); ++i)
+                    if (entries_[i].path == j.track->path && entries_[i].log && entries_[i].state == State::idle) take(i);
+            }
             if (path.empty()) why = "its file is gone or in use";
         }
     } else {
@@ -991,22 +1011,27 @@ bool SessionDir::land_turn(const std::shared_ptr<SessionTurnTrack>& track) {
     return true;
 }
 
+int64_t SessionDir::turn_save_ahead(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs,
+                                    bool cvec, int64_t beat) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto now = std::chrono::steady_clock::now();
+    // (the save first, then the folder: one that lands between the two looks is seen in the folder)
+    int64_t t = turn_writing_ ? match_image(turn_writing_->meta, ids, imgs, cvec) : 0;
+    for (const SessionTurnJob& j : turn_jobs_)
+        if (j.due <= now) t = std::max(t, match_image(j.turn->meta, ids, imgs, cvec));
+    if (t <= beat) return 0;
+    // (the folder's whole view - files and the writer's queued and running images, as best_tokens is)
+    int64_t held = 0;
+    for (const auto& e : entries_) held = std::max(held, match(e, ids, imgs, cvec));
+    for (const Job& j : jobs_) held = std::max(held, match_image(*j.image, ids, imgs, cvec));
+    if (writing_img_) held = std::max(held, match_image(*writing_img_, ids, imgs, cvec));
+    return t > held ? t : 0;
+}
+
 SessionDir::TurnWait SessionDir::wait_turn_save(const std::vector<int32_t>& ids,
                                                 const std::vector<ConversationImageKey>& imgs, bool cvec, int64_t beat,
                                                 std::chrono::milliseconds limit, const std::function<bool()>& step) {
-    const auto in_flight = [&] {
-        std::lock_guard<std::mutex> lk(mu_);
-        const auto now = std::chrono::steady_clock::now();
-        int64_t t = turn_writing_ ? match_image(turn_writing_->meta, ids, imgs, cvec) : 0;
-        for (const SessionTurnJob& j : turn_jobs_)
-            if (j.due <= now) t = std::max(t, match_image(j.turn->meta, ids, imgs, cvec));
-        return t;
-    };
-    // (the save first, then the folder: one that lands between the two looks is seen in the folder)
-    const auto ahead = [&] {
-        const int64_t t = in_flight();
-        return t > beat && t > best_tokens(ids, imgs, cvec) ? t : 0;
-    };
+    const auto ahead = [&] { return turn_save_ahead(ids, imgs, cvec, beat); };
     int64_t tokens = ahead();
     if (tokens == 0) return TurnWait::none;
     const auto t0 = std::chrono::steady_clock::now();

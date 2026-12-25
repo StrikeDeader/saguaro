@@ -41,7 +41,8 @@ OLD_REVISION = "85a51187d937d87d799be9a10fa30732ee31432c"   # the release before
 NEW_REVISION = "400b9113d44de8dfb8541a690aebbeaf8f597d3b"   # the re-upload (tools/qwen4/models.json pins it)
 CHUNK = 64 << 20
 SESSION_SAMPLE = 1 << 20        # the engine's session fingerprint samples each model file's size + first/last MiB
-VERIFIED = ".maya-verified.json"   # the same record saguaro.py keeps: a file whose sha256 matched, by size and time
+VERIFIED = ".maya-verified.json"   # the same record saguaro.py keeps: a file whose sha256 matched, by size, time,
+                                   #  inode, change time and the sha (stamp below - setup-api-small-141 item 3)
 
 # The files the 2026-12-07 re-upload changed, by name on disk: their repo path, the sha256 of the previous release's
 # version ("old"), of the current one ("new"), and their (unchanged) size.  "mtp": the standalone drafter file, which
@@ -211,12 +212,35 @@ def read_verified(path: Path) -> dict:
         return {}
 
 
+def stamp(st) -> dict:
+    """The identity a VERIFIED record keys a file on - the same rule saguaro.py's verified_stamp keeps
+    (size and modification time, plus the inode and the change time wherever the system reports them):
+    a same-size replacement the mtime does not advance past is caught by the inode or the change time
+    (ref/NITS-141.md's serious A item, setup-api-small-141 item 3)."""
+    s = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    ino = getattr(st, "st_ino", None)
+    ctime_ns = getattr(st, "st_ctime_ns", None)
+    if ino is not None:
+        s["ino"] = ino
+    if ctime_ns is not None:
+        s["ctime_ns"] = ctime_ns
+    return s
+
+
+def matches(rec: dict, st) -> bool:
+    """Whether a VERIFIED record matches the file as it is now: every field the current stat carries is
+    in the record and equal - an older record without the inode / change time never matches (check
+    again, never trusted)."""
+    return all(k in rec and rec[k] == v for k, v in stamp(st).items())
+
+
 def write_verified(path: Path, sha: str) -> None:
-    """The file's sha256 matched: remember it as saguaro.py's sha256_checked does (its size and modification time,
-    and the sha it matched - the graft's fast path reads it back), so the file is not read again."""
+    """The file's sha256 matched: remember it as saguaro.py's sha256_checked does (its size, modification
+    time, inode and change time - stamp() - and the sha it matched, the graft's fast path reads it back),
+    so the file is not read again."""
     st = path.stat()
     book = read_verified(path)
-    book[path.name] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": sha}
+    book[path.name] = {**stamp(st), "sha256": sha}
     try:
         (path.parent / VERIFIED).write_text(json.dumps(book, indent=1), encoding="utf-8")
     except OSError:
@@ -384,7 +408,10 @@ def graft_model_file(path, fetch=http_fetch, say=print):
         return {"action": "missing"}
     st = path.stat()
     rec = read_verified(path).get(name) or {}            # (the fast path: this very file is already the current one)
-    if rec.get("size") == st.st_size and rec.get("mtime_ns") == st.st_mtime_ns and rec.get("sha256") == new_sha:
+    # (the record's sha AND the file's full stamp: an older record without the inode / change time, or a
+    #  file replaced under it at equal size and mtime, is checked again - hashed and classified by its
+    #  own bytes - never trusted; setup-api-small-141 item 3)
+    if rec.get("sha256") == new_sha and matches(rec, st):
         return {"action": "already", "written": 0, "sha": new_sha, "kept": True, "fast": True}
     try:
         res = (refresh_mtp_file(path, ent["path"], old_sha, new_sha, fetch=fetch) if ent.get("mtp")

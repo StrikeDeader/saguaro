@@ -6,10 +6,23 @@
 //   token_chain <shard-1.gguf> [--ntok N] [--ctx P] [--reps R] [--skip-qsa] [--only CLASS]
 //
 // Left out: the PLE path (one table row and two small projections at one layer) and the MTP draft.
+//
+// The model loads through the ENGINE's path (PLAN-mac-chain-tools): model_file.hpp's container, the mapping
+// wrapped in overlapping chunks when the shard is bigger than one Metal buffer (chain_span sizes the
+// overlap; a layer's routed experts bind as one range at their first tensor, chain_moe_rebase), and the HC
+// read taking each matrix from its load-time Q8_0 copy or from the file's own Q8_0 tensor (chain_load.hpp).
+#include "engine/chain_load.hpp"
 #include "engine/model_file.hpp"
 
+using strata::metal_engine::ChainHcSrc;
 using strata::metal_engine::ModelFile;
 using strata::metal_engine::ModelTensor;   // PLAN-p8 item 5: the engine model container (was gguf::File / gguf::Tensor)
+using strata::metal_engine::chain_hc_copy;
+using strata::metal_engine::chain_hc_src;
+using strata::metal_engine::chain_moe_rebase;
+using strata::metal_engine::chain_q8_buf_bytes;
+using strata::metal_engine::chain_q8_copy_bytes;
+using strata::metal_engine::chain_span;
 #include "mtl_rt.h"
 #include "ref_quant.h"
 
@@ -90,7 +103,10 @@ int main(int argc, char** argv) {
     mtl::Context cx;
     std::printf("device %s; %s: %zu tensors, %.1f GB; %d token(s), context %d\n", cx.device_name().c_str(),
                 argv[1], f.tensors.size(), f.file_bytes / 1e9, ntok, ctx);
-    // fault the file in (page cache), then wrap it
+    // fault the file in (page cache), then wrap it - the engine's way (window.cpp's init): a shard bigger
+    // than one Metal buffer is wrapped in overlapping chunks whose overlap is the largest range bound at one
+    // offset (a tensor, or a layer's routed experts bound together); the n-gram table is out of the span
+    // (the host reads it from the SSD, the GPU never binds it)
     {
         const double t0 = mtl::now_s();
         madvise(f.map, f.map_bytes, MADV_WILLNEED);
@@ -98,7 +114,16 @@ int main(int argc, char** argv) {
         for (size_t o = 0; o < f.file_bytes; o += 16384) s += ((const uint8_t*)f.map)[o];
         std::printf("file touched in %.1f s\n", mtl::now_s() - t0);
     }
-    mtl::Buffer W = cx.wrap(f.map, f.map_bytes);
+    const size_t span = chain_span(f, 48);
+    const uint64_t maxlen = cx.max_buffer_length();
+    if (f.map_bytes > maxlen && span >= maxlen / 2) {
+        std::fprintf(stderr, "%s: cannot wrap %zu bytes: the largest range bound at one offset is %zu bytes, "
+                             "which does not fit the chunks (maxBufferLength %llu)\n",
+                     argv[1], f.map_bytes, span, (unsigned long long) maxlen);
+        return 2;
+    }
+    mtl::Buffer W = cx.wrap(f.map, f.map_bytes, span);
+    if (W.handle == nullptr) { std::fprintf(stderr, "%s: cannot wrap as a Metal buffer\n", argv[1]); return 2; }
     auto T = [&](const std::string& name) -> const ModelTensor& {
         const ModelTensor* t = f.find(name);
         if (!t) { std::fprintf(stderr, "missing tensor %s\n", name.c_str()); std::exit(2); }
@@ -234,10 +259,8 @@ int main(int argc, char** argv) {
     const mtl::Pipeline* pnorm = Pn(lib, "gr_norm", "gr_norm", {});
     const mtl::Pipeline* pnormc = Pn(lib, "gr_norm_comb", "gr_norm_comb", {});
     ptouch = Pn(lib, "slc_touch", "slc_touch", {});
-    const mtl::Pipeline* pdown = Pn(lib, "gr_down_8_8", "gr_down_8_8", mtl::Constants().i(1, ntok));
-    const mtl::Pipeline* pup = Pn(lib, "gr_up", "gr_up", mtl::Constants().i(1, ntok));
-    const mtl::Pipeline* pdownq = Pn(lib, "gr_down_q8_8_8", "gr_down_q8_8_8", mtl::Constants().i(1, ntok));
-    const mtl::Pipeline* pupq = Pn(lib, "gr_up_q8", "gr_up_q8", mtl::Constants().i(1, ntok));
+    // (the down / up pipelines of the 3-dispatch read are made per read by kernel name - the engine's
+    // gr_read does the same, and the up launch carries its MAXT plane stride in its args from the start)
     const mtl::Pipeline* pprep = Pn(lib, "xprep", "xprep", {});
     const mtl::Pipeline* proute = Pn(lib, "moe_route", "moe_route", {});
     const mtl::Pipeline* pswi = Pn(lib, "swiglu_prep", "swiglu_prep", {});
@@ -260,16 +283,20 @@ int main(int argc, char** argv) {
     std::map<std::string, size_t> q8off;
     mtl::Buffer Q8;
     if (hc_mode == "q8" || hc_mode == "q8_3") {
+        // the engine's load-time rule (window.cpp): the file's BF16 HC matrices are quantized once here
+        // (ggml's q8_0 rule), the Gyro file's Q6_K / IQ4_NL ones through BF16 first; a file whose HC
+        // matrices are Q8_0 in the file (Qwen4-35B-A3B's are) has no copies and the read takes the file's
+        // own tensors - the buffer still gets its page, never zero bytes (chain_q8_buf_bytes)
         size_t tot = 0;
         for (const auto& kv : f.tensors) {
             const ModelTensor& t = kv.second;
-            if (t.type != ref::BF16 || t.name.find("hc_") == std::string::npos || t.name.find("_norm") != std::string::npos) continue;
+            if (!chain_hc_copy(t.type, t.name)) continue;
             uint64_t ne = 1;
             for (uint64_t d : t.shape) ne *= d;
             q8off[t.name] = tot;
-            tot += ne / 32 * 34;
+            tot += chain_q8_copy_bytes(ne);
         }
-        Q8 = cx.alloc((tot + 4095) / 4096 * 4096);
+        Q8 = cx.alloc(chain_q8_buf_bytes(tot));
         const double t0 = mtl::now_s();
         std::vector<float> tmp;
         for (const auto& kv : q8off) {
@@ -277,12 +304,32 @@ int main(int argc, char** argv) {
             uint64_t ne = 1;
             for (uint64_t d : t.shape) ne *= d;
             tmp.resize(ne);
-            ref::dequant(ref::BF16, (const uint8_t*)f.map + t.offset, tmp.data(), ne);
+            ref::dequant(t.type, (const uint8_t*)f.map + t.offset, tmp.data(), ne);
+            // a Q6_K / IQ4_NL matrix (Gyro) goes through BF16 first: the form the pack gives the CUDA engine
+            // (tools/iq_pack.py --compat-bf16), so the Q8_0 copy below is made from the same numbers
+            if (t.type != ref::BF16)
+                for (uint64_t i = 0; i < ne; ++i) tmp[i] = ref::bf16_to_f32(ref::f32_to_bf16(tmp[i]));
             ref::quantize_q8_0(tmp.data(), ne, Q8.as<uint8_t>() + kv.second);
         }
         std::printf("HC Q8_0 copies: %zu tensors, %.1f MB, quantized in %.1f s\n", q8off.size(), tot / 1e6, mtl::now_s() - t0);
     }
     int cur_inj = 0;
+    // each HC matrix: where the read takes it - the load-time Q8_0 copy, or the file's own tensor (the
+    // engine's gr_read src()/is_q8(); chain_load.hpp).  Unusable (neither): a type the hyper-connection
+    // kernels (BF16 or Q8_0 only) cannot read - said, not bound
+    auto hc_src = [&](const ModelTensor& t) -> std::pair<const mtl::Buffer*, size_t> {
+        auto it = q8off.find(t.name);
+        const ChainHcSrc s = chain_hc_src(it != q8off.end(), t.type);
+        if (s == ChainHcSrc::Unusable) {
+            std::fprintf(stderr, "%s: the HC matrix %s is %s - the hyper-connection read takes BF16 or Q8_0 "
+                                 "only (a load-time Q8_0 copy is made from BF16 / Q6_K / IQ4_NL files)\n",
+                         argv[1], t.name.c_str(), ref::type_name(t.type));
+            std::exit(2);
+        }
+        return s == ChainHcSrc::Copy ? std::make_pair((const mtl::Buffer*)&Q8, it->second)
+                                     : std::make_pair((const mtl::Buffer*)&W, (size_t) t.offset);
+    };
+    auto is_q8 = [&](const ModelTensor& t) { return q8off.count(t.name) != 0 || t.type == ref::Q8_0; };
     auto gr_read = [&](const std::string& pre, bool apply, const Act& out, bool final_) {
         if (hc_mode != "3" && hc_mode != "q8_3") {
             const bool q8 = hc_mode == "q8";
@@ -290,6 +337,19 @@ int main(int argc, char** argv) {
             const ModelTensor& tdn = T(pre + "_down.weight");
             const ModelTensor& tup = T(pre + "_up.weight");
             const ModelTensor& tin = final_ ? tdn : T(pre + "_inject.weight");
+            // the 2-dispatch family binds ONE weight buffer for down and inject: it needs the load-time
+            // Q8_0 copies (the q8 read) or BF16 matrices (the exact-BF16 read) - a file that is neither
+            // (Qwen4-35B-A3B's HC matrices are Q8_0 in the file) says so instead of misreading
+            for (const ModelTensor* t : {&tdn, &tin, &tup}) {
+                const bool ok = q8 ? q8off.count(t->name) != 0 : t->type == ref::BF16;
+                if (!ok) {
+                    std::fprintf(stderr, "%s: the 2-dispatch %s read needs %s; %s is %s - use the default "
+                                         "3-dispatch read (--hc q8_3)\n",
+                                 argv[1], q8 ? "Q8_0" : "BF16", q8 ? "load-time Q8_0 copies" : "BF16 matrices",
+                                 t->name.c_str(), ref::type_name(t->type));
+                    std::exit(2);
+                }
+            }
             const int tt = std::min(ntok, 3);
             const std::string dn = std::string("gr_down3_") + (q8 ? "8_" : "30_") + std::to_string(tt) + "_2";
             const std::string up = std::string("gr_up3_") + (q8 ? "8" : "30");
@@ -326,10 +386,22 @@ int main(int argc, char** argv) {
         const ModelTensor& tup = T(pre + "_up.weight");
         const ModelTensor& tin = final_ ? tdn : T(pre + "_inject.weight");
         GrArgs a{N, HC, LR, (uint32_t)ntok, apply ? 1u : 0u, 1e-6f};
-        const bool q83 = hc_mode == "q8_3";
-        const mtl::Buffer& WB = q83 ? Q8 : W;
-        const size_t od = q83 ? q8off.at(tdn.name) : tdn.offset, oi = q83 ? q8off.at(tin.name) : tin.offset,
-                     ou = q83 ? q8off.at(tup.name) : tup.offset;
+        // the engine's 3-dispatch read (window.cpp's gr_read): each matrix from its own source - the
+        // load-time Q8_0 copy or the file's own tensor - and the kernel family by what down and up are
+        const auto [bd, od] = hc_src(tdn);
+        const auto [bi, oi] = hc_src(tin);
+        const auto [bu, ou] = hc_src(tup);
+        const bool q8 = is_q8(tdn) && is_q8(tup);
+        if (!q8 && (tdn.type != ref::BF16 || tup.type != ref::BF16)) {
+            // the BF16 kernel family reads down and up as BF16; a type it is not (and no Q8_0 copy made)
+            // says so instead of misreading
+            std::fprintf(stderr, "%s: the HC matrices %s (%s) and %s (%s) are neither Q8_0 nor BF16 - the "
+                                 "hyper-connection read takes Q8_0 or BF16 only\n",
+                         argv[1], tdn.name.c_str(), ref::type_name(tdn.type), tup.name.c_str(),
+                         ref::type_name(tup.type));
+            std::exit(2);
+        }
+        const bool injf = q8 && !final_ && q8off.count(tin.name) == 0 && tin.type == ref::F32;
         mtl::Dispatch d1;
         d1.p = pnorm;
         d1.args = {mtl::Arg::B(R), mtl::Arg::B(bo), mtl::Arg::B(inj[cur_inj]), mtl::Arg::B(W, tn.offset), mtl::Arg::B(xn),
@@ -347,15 +419,19 @@ int main(int argc, char** argv) {
         d1.tg[0] = 256;
         push(d1, "hc", 0);
         mtl::Dispatch d2;
-        d2.p = q83 ? pdownq : pdown;
-        d2.args = {mtl::Arg::B(WB, od), mtl::Arg::B(WB, oi), mtl::Arg::B(xn), mtl::Arg::B(lo),
+        const std::string dnf = injf ? "gr_down_q8f_8_8" : q8 ? "gr_down_q8_8_8" : "gr_down_8_8";
+        d2.p = Pn(lib, dnf, dnf + "#" + std::to_string(ntok), mtl::Constants().i(1, ntok));
+        d2.args = {mtl::Arg::B(*bd, od), mtl::Arg::B(*bi, oi), mtl::Arg::B(xn), mtl::Arg::B(lo),
                    mtl::Arg::B(inj[1 - cur_inj]), mtl::Arg::V(a)};
         d2.grid[0] = LR + HC;
         d2.tg[0] = 256;
         push(d2, "hc", (double)tdn.bytes + (final_ ? 0 : tin.bytes));
         mtl::Dispatch d3;
-        d3.p = q83 ? pupq : pup;
-        d3.args = {mtl::Arg::B(WB, ou), mtl::Arg::B(lo), mtl::Arg::B(xn), mtl::Arg::B(out.b), mtl::Arg::V(a)};
+        const std::string upf = q8 ? "gr_up_q8" : "gr_up";
+        d3.p = Pn(lib, upf, upf + "#" + std::to_string(ntok), mtl::Constants().i(1, ntok));
+        GrArgs au = a;
+        au.n_tok = MAXT;   // the plane stride of the prepared activation (the engine sets it here)
+        d3.args = {mtl::Arg::B(*bu, ou), mtl::Arg::B(lo), mtl::Arg::B(xn), mtl::Arg::B(out.b), mtl::Arg::V(au)};
         d3.grid[0] = N / 16;
         d3.tg[0] = 256;
         push(d3, "hc", (double)tup.bytes);
@@ -373,13 +449,12 @@ int main(int argc, char** argv) {
             for (const std::string& part : fin ? std::vector<std::string>{"_down", "_up"}
                                                : std::vector<std::string>{"_down", "_inject", "_up"}) {
                 const ModelTensor& tt = T(nx + part + ".weight");
-                if (q83) {
-                    uint64_t ne = 1;
-                    for (uint64_t dd : tt.shape) ne *= dd;
-                    pending.push_back({&Q8, q8off.at(tt.name), (size_t)(ne / 32 * 34) / 16 * 16});
-                } else {
-                    pending.push_back({&W, tt.offset, (size_t)tt.bytes / 16 * 16});
-                }
+                // the next read's matrices, from where this read takes them (the copy, or the file's own)
+                const auto [pb, po] = hc_src(tt);
+                uint64_t ne = 1;
+                for (uint64_t d : tt.shape) ne *= d;
+                const size_t nb = pb == &Q8 ? chain_q8_copy_bytes(ne) : (size_t) tt.bytes;
+                if (nb > 0) pending.push_back({pb, po, nb / 16 * 16});
             }
         }
     };
@@ -540,6 +615,10 @@ int main(int argc, char** argv) {
             a.n_tok = ntok;
             a.topk = TOPK;
             a.n_expert = NEXP;
+            // the layer's routed experts bind as one range at their first tensor (the engine's moe_rebase;
+            // chain_load.hpp) when the wrap is chunked: the offsets above become relative to that base, and
+            // the expert dispatches bind the buffer at it
+            const size_t ebase = chain_moe_rebase(a.gate_off, a.up_off, a.down_off, W.chunks != nullptr);
             // tiles (lanes per row, rows per lane, simdgroups): CHAIN_GU / CHAIN_DN / CHAIN_DN4 override
             const bool dq2 = td.type == ref::Q2_0;
             int gl = 32, gr = 1, gs = 4, dl = dq2 ? 8 : 4, dr = dq2 ? 1 : 2, ds_ = 4;
@@ -585,7 +664,7 @@ int main(int argc, char** argv) {
                                     std::to_string(dr) + "_" + std::to_string(ds_);
             mtl::Dispatch g;
             g.p = Pn(lib, gun, gun + (ctabf ? "#ct" : ""), mtl::Constants().b(23, ctabf));
-            g.args = {mtl::Arg::B(W), mtl::Arg::B(XF.b, XF.plane_bytes() * xkind(tg_.type)), mtl::Arg::B(h), mtl::Arg::B(plan),
+            g.args = {mtl::Arg::B(W, ebase), mtl::Arg::B(XF.b, XF.plane_bytes() * xkind(tg_.type)), mtl::Arg::B(h), mtl::Arg::B(plan),
                       mtl::Arg::V(a), mtl::Arg::B(XF.b, XF.plane_bytes() * 4)};
             g.tg[0] = 32 * gs;
             g.indirect = &plan;
@@ -599,7 +678,7 @@ int main(int argc, char** argv) {
             }
             mtl::Dispatch dd;
             dd.p = Pn(lib, dnn, dnn, {});
-            dd.args = {mtl::Arg::B(W), mtl::Arg::B(h), mtl::Arg::B(ye), mtl::Arg::B(plan), mtl::Arg::V(a), mtl::Arg::B(h)};
+            dd.args = {mtl::Arg::B(W, ebase), mtl::Arg::B(h), mtl::Arg::B(ye), mtl::Arg::B(plan), mtl::Arg::V(a), mtl::Arg::B(h)};
             dd.tg[0] = 32 * ds_;
             dd.indirect = &plan;
             dd.ind_off = P_IDN * 4;
@@ -634,15 +713,8 @@ int main(int argc, char** argv) {
         d2.tg[0] = 256;
         push(d2, "lm head", 0);
     }
-    // the producers' plane stride must be MAXT rows: gr_up's and swiglu's args carry n_tok for the stride, so the
-    // gr_up launches above use a.n_tok = ntok - patch them to MAXT (the kernels loop over GR_NTOK tokens anyway)
-    for (auto& d : ds)
-        if (d.p == pup || d.p == pupq || d.p == pnorm || d.p == pdown || d.p == pdownq) {
-            GrArgs a;
-            std::memcpy(&a, d.args.back().bytes.data(), sizeof a);
-            if (d.p == pup || d.p == pupq) a.n_tok = MAXT;
-            std::memcpy(d.args.back().bytes.data(), &a, sizeof a);
-        }
+    // (the up launches carry their MAXT plane stride in their args from the start - the engine's gr_read sets
+    // it where the launch is built; the old post-hoc patch over gr_up pipelines is gone with them)
 
     double total_bytes = 0;
     for (auto& kv : bytes_by) total_bytes += kv.second;

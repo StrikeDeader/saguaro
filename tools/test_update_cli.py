@@ -443,7 +443,10 @@ class UpdateOnAFakeInstall(unittest.TestCase):
         original = inst.configs["glm"].read_text()
         import contextlib
         oks, says, warns = [], [], []
+        # (the config's cards pinned - sm_75, the row MMQ_DIRECT=1 belongs to: a test never asks the real driver)
+        card = patch.object(SG.migrate_live_config, "config_archs", return_value=frozenset({"sm_75"}))
         with contextlib.ExitStack() as stack:
+            stack.enter_context(card)
             for p in inst.patches([]):
                 stack.enter_context(p)
             stack.enter_context(patch.object(SG, "say", side_effect=lambda *a: says.append(" ".join(map(str, a)))))
@@ -1363,6 +1366,143 @@ class VisionRefresh(unittest.TestCase):
         self.assertEqual(captured, [])
 
 
+class VisionReaderFolderMigrates(unittest.TestCase):
+    """update-ninja-migrate 1: the readers' build folders are not the engine's - --setup's and --update's engine
+    migration never touches them - so a folder configured with another generator stopped the reader's compile at
+    ninja_defs' refusal, whose text said --update or --setup "migrates" the folder: neither did.  compile_vision
+    and compile_vision_qfn now move such a folder aside themselves and build it fresh with Ninja - the folder from
+    before goes once the build works, back when it does not."""
+
+    def compile_qfn(self, generator, build_ok):
+        """compile_vision_qfn over a build folder named `generator`, cmake_steps faked: the (moved) folder is
+        configured fresh with Ninja when build_ok, else the build stops."""
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        vbuild = root / "build-vision-qfn"
+        vbuild.mkdir()
+        (vbuild / "CMakeCache.txt").write_text(f"CMAKE_GENERATOR:INTERNAL={generator}\n")
+        (vbuild / "old.o").write_text("stale")
+        said = []
+
+        def fake_steps(conf, build, env, bat_name, **kw):
+            vbuild.mkdir(exist_ok=True)
+            if build_ok:
+                (vbuild / "CMakeCache.txt").write_text("CMAKE_GENERATOR:INTERNAL=Ninja\n")
+                return None
+            return "the compiler died"
+
+        with patch.object(SG, "QFN_VBUILD", vbuild), patch.object(SG, "QFN_VSTAMP", root / "stamp.json"), \
+                patch.object(SG, "pick_cmake", return_value="/usr/bin/cmake"), \
+                patch.object(SG, "venv_tool", return_value="/usr/bin/ninja"), \
+                patch.object(SG, "mem_gb", return_value=(64.0, 64.0)), \
+                patch.object(SG, "cmake_steps", side_effect=fake_steps), \
+                patch.object(SG, "say", side_effect=lambda m="": said.append(m)):
+            SG.compile_vision_qfn({"backend": "cuda", "archs": ["86"], "nvcc": "/usr/bin/nvcc"},
+                                  {}, root / "llama", "src")
+        return vbuild, root, said
+
+    def compile_glm(self, generator, build_ok):
+        """compile_vision over a build folder named `generator`, the same fakes."""
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        vbuild = root / "build-vision"
+        vbuild.mkdir()
+        (vbuild / "CMakeCache.txt").write_text(f"CMAKE_GENERATOR:INTERNAL={generator}\n")
+        (vbuild / "old.o").write_text("stale")
+
+        def fake_steps(conf, build, env, bat_name, **kw):
+            vbuild.mkdir(exist_ok=True)
+            if build_ok:
+                (vbuild / "CMakeCache.txt").write_text("CMAKE_GENERATOR:INTERNAL=Ninja\n")
+                return None
+            return "the compiler died"
+
+        with patch.object(SG, "VBUILD", vbuild), patch.object(SG, "VEXE", vbuild / "bin" / "vision-glm"), \
+                patch.object(SG, "VSTAMP", root / "stamp.json"), \
+                patch.object(SG, "pick_cmake", return_value="/usr/bin/cmake"), \
+                patch.object(SG, "venv_tool", return_value="/usr/bin/ninja"), \
+                patch.object(SG, "mem_gb", return_value=(64.0, 64.0)), \
+                patch.object(SG, "run"), patch.object(SG, "cmake_steps", side_effect=fake_steps), \
+                patch.object(SG, "say"):
+            SG.compile_vision({"backend": "cuda", "archs": ["86"], "nvcc": "/usr/bin/nvcc"},
+                              {}, root / "llama", "src")
+        return vbuild, root
+
+    def test_a_makefiles_folder_is_moved_aside_and_built_fresh(self):
+        vbuild, root, said = self.compile_qfn("Unix Makefiles", build_ok=True)
+        self.assertTrue(any("Unix Makefiles" in s for s in said), said)   # (the line names what happened)
+        self.assertEqual((vbuild / "CMakeCache.txt").read_text(), "CMAKE_GENERATOR:INTERNAL=Ninja\n")
+        self.assertFalse((root / "build-vision-qfn.prev").exists())       # (the folder from before went with it)
+
+    def test_a_ninja_folder_is_left_alone(self):
+        vbuild, root, said = self.compile_qfn("Ninja", build_ok=True)
+        self.assertFalse(any("moving it aside" in s for s in said), said)
+        self.assertEqual((vbuild / "CMakeCache.txt").read_text(), "CMAKE_GENERATOR:INTERNAL=Ninja\n")
+        self.assertFalse((root / "build-vision-qfn.prev").exists())
+
+    def test_a_failed_build_puts_the_folder_back(self):
+        vbuild, root, said = self.compile_qfn("Unix Makefiles", build_ok=False)
+        self.assertFalse((root / "build-vision-qfn.prev").exists())       # (the folder from before is back ...)
+        self.assertEqual((vbuild / "CMakeCache.txt").read_text(),
+                         "CMAKE_GENERATOR:INTERNAL=Unix Makefiles\n")     # (... as it was, not the fresh one)
+        self.assertEqual((vbuild / "old.o").read_text(), "stale")
+
+    def test_the_glm_reader_migrates_the_same_way(self):
+        vbuild, root = self.compile_glm("Visual Studio 17 2022", build_ok=True)
+        self.assertEqual((vbuild / "CMakeCache.txt").read_text(), "CMAKE_GENERATOR:INTERNAL=Ninja\n")
+        self.assertFalse((root / "build-vision.prev").exists())
+
+    def test_a_fail_between_the_move_and_the_ending_puts_the_folder_back(self):
+        """NIT-1 (ref/review-nits-setup.md): a fail() SystemExit between the move and the ending - ninja_defs'
+        "Ninja is needed", the Windows HIP hip_toolchain path - used to strand the folder from before in .prev
+        with the original path empty and nothing putting it back; the guard migrate_build_folder already has
+        around the engine's migration puts it back here too."""
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        vbuild = root / "build-vision-qfn"
+        vbuild.mkdir()
+        (vbuild / "CMakeCache.txt").write_text("CMAKE_GENERATOR:INTERNAL=Unix Makefiles\n")
+        (vbuild / "old.o").write_text("stale")
+        with patch.object(SG, "QFN_VBUILD", vbuild), patch.object(SG, "QFN_VSTAMP", root / "stamp.json"), \
+                patch.object(SG, "pick_cmake", return_value="/usr/bin/cmake"), \
+                patch.object(SG, "venv_tool", return_value="/usr/bin/ninja"), \
+                patch.object(SG, "mem_gb", return_value=(64.0, 64.0)), \
+                patch.object(SG, "ninja_defs", side_effect=SystemExit("Ninja is needed")), \
+                patch.object(SG, "say"):
+            with self.assertRaises(SystemExit):
+                SG.compile_vision_qfn({"backend": "cuda", "archs": ["86"], "nvcc": "/usr/bin/nvcc"},
+                                      {}, root / "llama", "src")
+        self.assertFalse((root / "build-vision-qfn.prev").exists())       # (the folder from before is back ...)
+        self.assertEqual((vbuild / "CMakeCache.txt").read_text(),
+                         "CMAKE_GENERATOR:INTERNAL=Unix Makefiles\n")     # (... as it was, not the fresh one)
+        self.assertEqual((vbuild / "old.o").read_text(), "stale")
+
+    def test_a_fail_between_the_move_and_the_ending_puts_the_glm_folder_back(self):
+        """NIT-1's guard on the vision-glm reader too (compile_vision): the same fail() SystemExit between the
+        move and the ending puts the folder from before back rather than stranding it in .prev."""
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        vbuild = root / "build-vision"
+        vbuild.mkdir()
+        (vbuild / "CMakeCache.txt").write_text("CMAKE_GENERATOR:INTERNAL=Visual Studio 17 2022\n")
+        (vbuild / "old.o").write_text("stale")
+        with patch.object(SG, "VBUILD", vbuild), patch.object(SG, "VEXE", vbuild / "bin" / "vision-glm"), \
+                patch.object(SG, "VSTAMP", root / "stamp.json"), \
+                patch.object(SG, "pick_cmake", return_value="/usr/bin/cmake"), \
+                patch.object(SG, "venv_tool", return_value="/usr/bin/ninja"), \
+                patch.object(SG, "mem_gb", return_value=(64.0, 64.0)), \
+                patch.object(SG, "run"), \
+                patch.object(SG, "ninja_defs", side_effect=SystemExit("Ninja is needed")), \
+                patch.object(SG, "say"):
+            with self.assertRaises(SystemExit):
+                SG.compile_vision({"backend": "cuda", "archs": ["86"], "nvcc": "/usr/bin/nvcc"},
+                                  {}, root / "llama", "src")
+        self.assertFalse((root / "build-vision.prev").exists())       # (the folder from before is back ...)
+        self.assertEqual((vbuild / "CMakeCache.txt").read_text(),
+                         "CMAKE_GENERATOR:INTERNAL=Visual Studio 17 2022\n")
+        self.assertEqual((vbuild / "old.o").read_text(), "stale")
+
+
 def head(root: Path) -> str:
     """What the checkout is at, by tag when it names one (v1.0.1), else the short sha."""
     r = subprocess.run(["git", "-C", str(root), "describe", "--tags", "--exact-match", "HEAD"],
@@ -1605,6 +1745,25 @@ class UpdateAsidesStaleShadows(unittest.TestCase):
         self.checkout()
         with patch.object(SG, "ROOT", self.root), patch.object(SG, "say", lambda m="": self.lines.append(m)):
             self.assertEqual(SG.stale_shadows(), [])
+
+    def test_a_same_day_second_move_of_a_path_takes_a_dot_suffix(self):
+        """(update-stale-shadow N1: the same path can move aside twice in one day - do_update's re-exec, a
+        second --update the same day.  The first copy keeps its place, the second takes .1 and a third .2:
+        kept, never overwritten.)"""
+        self.leftovers()
+        with patch.object(SG, "ROOT", self.root), patch.object(SG, "say", lambda m="": self.lines.append(m)):
+            SG.stale_shadows()
+            for note in ("again", "a third"):
+                (self.root / "include" / "strata" / "core").mkdir(parents=True)
+                (self.root / "include" / "strata" / "core" / "pinned.hpp").write_text(f"// STALE copy {note}\n")
+                SG.stale_shadows()
+        self.assertEqual((self.aside() / "include" / "strata" / "core" / "pinned.hpp").read_text(),
+                         "// STALE copy\n")                          # (the first copy keeps its place)
+        self.assertEqual((self.aside() / "include" / "strata.1" / "core" / "pinned.hpp").read_text(),
+                         "// STALE copy again\n")                    # (the second takes .1 ...)
+        self.assertEqual((self.aside() / "include" / "strata.2" / "core" / "pinned.hpp").read_text(),
+                         "// STALE copy a third\n")                  # (... and a third .2)
+        self.assertFalse((self.root / "include" / "strata").exists())
 
     def test_an_untracked_file_the_ref_tracks_moves_aside_before_the_checkout(self):
         """(The rc2-upgrade-rehearsal's step 4 collision: a stale untracked file under the NEW folder names -

@@ -126,11 +126,25 @@ GENERATE_CPP = """#include "saguaro_qfn/kernels/fixture.hpp"
 int main() { strata::kernels::f_shared(0); return 0; }
 """
 
-METAL_CMAKE = """set(SAGUARO_METAL_HOST_SOURCES
-  ${S}/core/caller.cpp
-  ${S}/core/ggml_user.cpp)
-add_executable(strata ${S}/program/generate.cpp)
-"""
+# MU-8: the Mac build's host sources are read from engines/qfn's one source list - every set the check needs,
+# the fixture's entries in the ones it fills (an empty set(...) is a legal entry: the parser takes its empty list)
+QFN_SRC_SETS = ("SAGUARO_QFN_SRC_CORE", "SAGUARO_QFN_SRC_ENGINE", "SAGUARO_QFN_SRC_ENGINE_METAL",
+                "SAGUARO_QFN_SRC_PREFILL_HOST", "SAGUARO_QFN_SRC_NGRAM", "SAGUARO_QFN_SRC_SPEC",
+                "SAGUARO_QFN_SRC_TURBO", "SAGUARO_QFN_SRC_SCHED", "SAGUARO_QFN_SRC_SCHED_GPU",
+                "SAGUARO_QFN_SRC_PLATFORM", "SAGUARO_QFN_SRC_OBS", "SAGUARO_QFN_SRC_MODEL",
+                "SAGUARO_QFN_SRC_MEM", "SAGUARO_QFN_SRC_SERVE", "SAGUARO_QFN_SRC_CONV",
+                "SAGUARO_QFN_SRC_EXEC", "SAGUARO_QFN_SRC_METAL_EXTRA")
+
+
+def qfn_sources_cmake(entries_by_set: dict) -> str:
+    out = []
+    for v in QFN_SRC_SETS:
+        entries = entries_by_set.get(v)
+        out.append(f"set({v})" if not entries else f"set({v}\n  " + "\n  ".join(entries) + ")")
+    return "\n".join(out) + "\n"
+
+
+METAL_CMAKE = qfn_sources_cmake({"SAGUARO_QFN_SRC_CORE": ["src/core/caller.cpp", "src/core/ggml_user.cpp"]})
 
 # phase 3's fixtures: the beta.11 shape - a shared header's class member and the kernel library's out-of-line
 # stub for it, either in step (STUB_OK_CPP) or drifted (STUB_DRIFTED_CPP: the declaration's trailing defaulted
@@ -175,7 +189,8 @@ def fixture(root: Path, fixed: bool = False):
     (qfn / "src" / "kernels" / "cuda").mkdir(parents=True)
     (qfn / "src" / "program").mkdir(parents=True)
     (qfn / "include" / "saguaro_qfn" / "kernels" / "fixture.hpp").write_text(FIXTURE_HPP)
-    (qfn / "metal" / "CMakeLists.txt").write_text(METAL_CMAKE)
+    (qfn / "cmake").mkdir(parents=True, exist_ok=True)
+    (qfn / "cmake" / "qfn_host_sources.cmake").write_text(METAL_CMAKE)
     (qfn / "metal" / "src" / "engine" / "stubs.cpp").write_text(
         STUBS_CPP + ("void f_cuda_only(int x) { (void) x; }\nvoid f_nowhere(int x) { (void) x; }\n"
                      if fixed else "") + "}\n")
@@ -195,8 +210,10 @@ def phase1_fixture(root: Path, drifted: bool):
     (qfn / "metal" / "include" / "metal_compat").mkdir(parents=True)
     (qfn / "src" / "platform").mkdir(parents=True)
     (qfn / "src" / "core").mkdir(parents=True)
-    (qfn / "metal" / "CMakeLists.txt").write_text(
-        "set(SAGUARO_METAL_HOST_SOURCES\n  ${S}/platform/plat.cpp\n  ${S}/core/cor.cpp)\n")
+    (qfn / "cmake").mkdir(parents=True, exist_ok=True)
+    (qfn / "cmake" / "qfn_host_sources.cmake").write_text(
+        qfn_sources_cmake({"SAGUARO_QFN_SRC_PLATFORM": ["src/platform/plat.cpp"],
+                           "SAGUARO_QFN_SRC_CORE": ["src/core/cor.cpp"]}))
     plat = ("namespace strata::platform {\n"
             + ("#if defined(__linux__)\nint plat_fn(int x) { return x; }\n#else\nint plat_fn(long x) { return (int) x; }\n#endif\n"
                if drifted else "int plat_fn(int x) { return x; }\n")
@@ -335,8 +352,8 @@ void user() { strata::kernels::target(1); void (*q)(int) = &target; q(2); }
             fixture(root)
             got = [p.relative_to(root).as_posix() for p in C.host_sources_full(root)]
             self.assertEqual(got, ["engines/qfn/src/core/caller.cpp", "engines/qfn/src/core/ggml_user.cpp"])
-            cmake = root / "engines" / "qfn" / "metal" / "CMakeLists.txt"
-            moved = cmake.read_text().replace("set(SAGUARO_METAL_HOST_SOURCES", "set(SOME_OTHER_SET")
+            cmake = root / "engines" / "qfn" / "cmake" / "qfn_host_sources.cmake"
+            moved = cmake.read_text().replace("set(SAGUARO_QFN_SRC_CORE", "set(SOME_OTHER_SET")
             cmake.write_text(moved)
             with self.assertRaises(SystemExit):
                 C.host_sources_full(root)
@@ -396,8 +413,8 @@ class DefinitionsPhaseEndToEnd(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             fixture(root)
-            cmake = root / "engines" / "qfn" / "metal" / "CMakeLists.txt"
-            cmake.write_text(METAL_CMAKE.replace("set(SAGUARO_METAL_HOST_SOURCES", "set(SOME_OTHER_SET"))
+            cmake = root / "engines" / "qfn" / "cmake" / "qfn_host_sources.cmake"
+            cmake.write_text(METAL_CMAKE.replace("set(SAGUARO_QFN_SRC_CORE", "set(SOME_OTHER_SET"))
             out = io.StringIO()
             with redirect_stdout(out):
                 rc = C.backend_definitions_phase(root, C.compiler(), None)
@@ -558,10 +575,9 @@ def scratch_fixture(root: Path):
     (root / "engines/qfn/metal/include/metal_compat").mkdir(parents=True)
     (root / "engines/qfn/metal/src/engine").mkdir(parents=True)
     (root / "engines/qfn/src/platform").mkdir(parents=True)
-    (root / "engines/qfn/metal/CMakeLists.txt").write_text(
-        "set(SAGUARO_METAL_HOST_SOURCES\n"
-        "    ${S}/platform/dummy.cpp   # (the only source this fixture checks)\n"
-        ")\n")
+    (root / "engines/qfn/cmake").mkdir(parents=True, exist_ok=True)
+    (root / "engines/qfn/cmake/qfn_host_sources.cmake").write_text(
+        qfn_sources_cmake({"SAGUARO_QFN_SRC_PLATFORM": ["src/platform/dummy.cpp"]}))
     (root / "engines/qfn/src/platform/dummy.cpp").write_text("// the non-Linux world's stub\n")
     (root / "engines/qfn/metal/include/metal_compat/dummy.h").write_text("#pragma once\n")
 

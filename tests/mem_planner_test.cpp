@@ -573,6 +573,31 @@ int main() {
         CHECK(r.configured.g == 8 && r.configured.context == 1048576);
     }
 
+    // ---- devices[].must_bytes: the card's MUST-STAY part, the figure the server's card-room wait reads ----
+    // (PLAN-wait-for-card-real step 2, MEM-9 / D-038).  need_bytes is must + the resident K/V window and
+    // expert_vram_bytes is what the room left for the experts, so neither is a figure a healthy machine can be
+    // waited on: the wait compares must_bytes with the card's free memory.  Additive - every other field stands.
+    {
+        const auto f = discrete({24 * GiB}, {0}, 64 * GiB);
+        const auto d = demand(6 * GiB, 20 * GiB, 10560, /*resident=*/ 32768, /*overhead_device=*/ 512 * MiB,
+                              /*vision=*/ 1 * GiB);
+        const auto r = plan(f, d, config(65536, 4, 0));
+        CHECK(r.devices.size() == 1);
+        const DeviceLine& dl = r.devices[0];
+        CHECK(dl.must == 6 * GiB + 1 * GiB);                 // the weights' share + the vision loan on card 0
+        CHECK(dl.need == dl.must + dl.guarantee);            // and the window rides on top of it
+        const std::string j = to_json(r);
+        CHECK(j.find("\"must_bytes\":" + std::to_string(dl.must)) != std::string::npos);
+        CHECK(j.find("\"need_bytes\":" + std::to_string(dl.need)) != std::string::npos);
+        CHECK(j.find("\"have_bytes\":" + std::to_string(dl.have)) != std::string::npos);
+        CHECK(j.find("\"expert_vram_bytes\":" + std::to_string(dl.expert_vram)) != std::string::npos);
+        CHECK(j.find("\"must_bytes\":") != std::string::npos && j.find("\"must_bytes\":0,") == std::string::npos);
+        // the experts are never in the must: they are sized into what the need leaves (r.expert_vram), so a card
+        // whose must and window fill it waits for nothing the experts would take back
+        CHECK(r.expert_vram > 0 && r.expert_vram <= dl.capacity - dl.need);
+        CHECK(dl.must < dl.need && dl.must + dl.guarantee == dl.need);
+    }
+
     // ---- p3-force UPDATE 1 (CTX-7, ARCH 5.2a, D-041): over-allocation reporting - no setting, no forcing ----
     {
         // The over-allocated Mac 2 x 512K (the live fixture since p2-planner-report; was 2 x 1M): the machine

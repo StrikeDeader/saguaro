@@ -61,7 +61,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         f = self.server.fakes
         if self.path == "/health":
-            if f.ready_until and time.monotonic() < f.ready_until:
+            if f.hang_out_contains and f.hang_out_contains in f.slow_out:
+                self._send(503, {"status": "loading"})
+            elif f.ready_until and time.monotonic() < f.ready_until:
                 self._send(503, {"status": "loading"})
             elif f.fail_load:
                 self._send(500, {"status": "failed", "error": "the fake load failed"})
@@ -89,7 +91,10 @@ class Handler(BaseHTTPRequestHandler):
         if f.hang:
             time.sleep(3600)
             return
-        answer = f.answer_from_env and os.environ.get(f.answer_from_env) or f.answer
+        # a set-but-empty env var IS an answer (an arm that answers nothing - the identical check's safe
+        # direction); only an UNSET one falls back to --answer
+        env_answer = os.environ.get(f.answer_from_env) if f.answer_from_env else None
+        answer = env_answer if env_answer is not None else f.answer
         tokens = f.completion_tokens
         delay = f.tok_delay
         if f.tok_delay_from_env:
@@ -97,6 +102,8 @@ class Handler(BaseHTTPRequestHandler):
                 delay = float(os.environ.get(f.tok_delay_from_env, 0) or 0)
             except ValueError:
                 delay = 0.0
+        if f.slow_out_contains and f.slow_out_contains in f.slow_out:
+            delay = f.slow_delay
         if delay:
             time.sleep(delay * tokens)
         usage = {"prompt_tokens": 8, "completion_tokens": tokens,
@@ -146,6 +153,14 @@ class Fakes:
         self.done_steps = a.done_steps
         self.verify_ms = a.verify_ms
         self.draft_ms = a.draft_ms
+        # --slow-out-contains: a test's knob for "this one load is slow" (the drift pair's second default
+        # load, say - the runner's own out folder names the load, so the fake can tell the loads apart)
+        self.slow_out = a.out or ""
+        self.slow_out_contains = a.slow_out_contains or ""
+        self.slow_delay = a.slow_delay
+        # --hang-out-contains: this one load's /health never says ready (a load that hangs: the runner's
+        # per-file / per-arm limit is what ends it)
+        self.hang_out_contains = a.hang_out_contains or ""
 
 
 def run_fake_server(a) -> int:
@@ -198,6 +213,14 @@ def main(argv=None) -> int:
         ap.add_argument("--done-steps", type=int, default=8)
         ap.add_argument("--verify-ms", type=float, default=1.5)
         ap.add_argument("--draft-ms", type=float, default=0.4)
+        ap.add_argument("--out", default=None, help="the load's own folder (the runner's {out} placeholder)")
+        ap.add_argument("--slow-out-contains", default=None,
+                        help="every answer of THIS server is --slow-delay slow when its --out folder holds "
+                             "this text (a test's knob for one slow load: the drift pair's second one)")
+        ap.add_argument("--slow-delay", type=float, default=0.0)
+        ap.add_argument("--hang-out-contains", default=None,
+                        help="this server's /health never says ready when its --out folder holds this text "
+                             "(a load that hangs - the runner's per-file / per-arm limit ends it)")
     else:
         ap.add_argument("--rc", type=int, default=0)
         ap.add_argument("--names", nargs="*", default=["glm_model_test", "nemochonk_model_test",

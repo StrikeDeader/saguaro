@@ -1472,10 +1472,15 @@ def other_root(spec: str, here: Path, exe: Path, say, target: str | None = None,
     its cache names engines/qfn, whose `strata` target (OUTPUT_NAME saguaro-qfn, as in the P40's tools/qfn/build.sh)
     builds the exe - the top project's saguaro-qfn custom target does not exist in that project (12-01: the P40's
     --compare "cannot build at all", ninja: unknown target 'saguaro-qfn').  The same rule carries the Mac: its
-    QFN engine is built by engines/qfn/metal's own CMake project (the cache's home is that folder), whose engine
-    target is read from the checked-out tree's own CMakeLists (cmake_target_for_program - `strata` in every
-    1.2.x-1.4); the TOP project has no saguaro-qfn target on Metal in any version, so asking it is the Mac's
-    1.3.13 baseline's "ninja: unknown target 'saguaro-qfn'" (PLAN-g3-baseline-tag-build)."""
+    QFN engine is built by engines/qfn's CMake - SAGUARO_BACKEND=metal on this tree (MU-8) - and the baseline's
+    source folder is read from THIS build's cache (its home is engines/qfn on this tree's Mac builds), never
+    the baseline's own: a pre-MU-8 baseline builds its Mac engine through engines/qfn/metal's own project, and
+    its engines/qfn has no strata target on a Mac (the GPU gate; -DSAGUARO_BACKEND=metal is no option there),
+    so a checkout with no engines/qfn/cmake/backend_metal.cmake hook but a metal/CMakeLists.txt is configured
+    from engines/qfn/metal instead - the pre-MU-8 shape the cache home used to name.  The engine target is read
+    from the checked-out tree's own CMakeLists (cmake_target_for_program - `strata` in every 1.2.x-1.4); the
+    TOP project has no saguaro-qfn target on Metal in any version, so asking it is the Mac's 1.3.13 baseline's
+    "ninja: unknown target 'saguaro-qfn'" (PLAN-g3-baseline-tag-build)."""
     p = Path(spec).expanduser()
     if p.is_dir() and (p / "saguaro.py").exists():
         return p.resolve()
@@ -1501,6 +1506,19 @@ def other_root(spec: str, here: Path, exe: Path, say, target: str | None = None,
         except ValueError:
             rel = Path(".")                 # (a cache of some other checkout: the top project is all we can know)
         if rel.parts[:2] == ("engines", "qfn") and Path(tgt).stem == "saguaro-qfn":
+            if (rel == Path("engines", "qfn")
+                    and re.search(r"^SAGUARO_BACKEND:\w+=metal$", cache_text, re.M)
+                    and not (wt / rel / "cmake" / "backend_metal.cmake").exists()
+                    and (wt / rel / "metal" / "CMakeLists.txt").exists()):
+                # (the MU-8 review's F1: a Metal build against a pre-MU-8 baseline.  THIS cache's home is
+                #  engines/qfn (MU-8 moved it there), but the baseline's Mac engine is engines/qfn/metal's own
+                #  project: its engines/qfn's `strata` sits behind the CUDA / HIP gate a Mac configure leaves off,
+                #  and -DSAGUARO_BACKEND=metal means nothing there (the hook is new in MU-8) - configuring it
+                #  would die "ninja: unknown target 'strata'".  The checkout's shape says pre-MU-8: no
+                #  engines/qfn/cmake/backend_metal.cmake hook, but metal/CMakeLists.txt.  Only a Metal build falls
+                #  back - a Linux compare's cache carries no SAGUARO_BACKEND=metal, and its pre-MU-8 baseline's
+                #  engines/qfn builds under the copied SAGUARO_ENABLE_* switches as ever)
+                rel = Path("engines", "qfn", "metal")
             # (the baseline version's own build entry names its own target: read it from the checked-out tree's
             #  CMakeLists - engines/qfn and its metal/ project both build the engine as `strata` in every 1.2.x-1.4,
             #  but a version that names the target differently would fail "unknown target" the same way.  The Mac's

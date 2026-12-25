@@ -3,9 +3,11 @@
 //
 // GENERATED - do not edit by hand:  python3 tools/gen_kernel_registry.py   (writes this file;
 // --check verifies it).  The source data is tools/gen_kernel_registry.py: the CFG-5 class
-// tree (tuning/qfn.toml, read through tools/tuning_schema.py - the same data
-// tools/test_tuning_tomls.py pins) and the kernel-variant table.  The engines do not read
-// this header yet (wiring the launch paths is card work); the pick table is pinned by
+// tree (the --family tuning file, read through tools/tuning_schema.py - the seven family
+// trees are pinned identical to each other, so the answers are the same under any of them;
+// the GLM merge's ops read tuning/glm.toml's, DESIGN-p7-glm-kernels 5 unit 1) and the
+// kernel-variant table.  The engines do not read this header yet (wiring the launch paths
+// is card work); the pick table is pinned by
 // tools/test_kernel_registry.py and engines/qfn's kernel_registry_test, CPU only.
 //
 // Each kernel variant declares the capabilities it needs (the 12 of CFG-5, below); pick
@@ -407,6 +409,24 @@ constexpr KernelVariant kKernelVariants[] = {
      "the per-token INT8 activation MMQ's int8 dp4a path (src/kernels/cuda/glimmer_linear.cu's mmv_q_i8_kernel, __dp4a on sm_61+); the kernel is in the shared lane since gl0-4-shared, and this entry is the selection table the GL0.10 plan names for the 27B (the second family the design promotes a path for); the sm_75 IMMA and the iu8 WMMA accelerated variants land with their kernels after a card check"},   // needs dp4a
     {"act_mmq_i8", "", 0u, "", "", true,
      "the q8_1 activation path (gl0-4's linear kernels) - the fallback a class declaring no int8 dot gets (sm_60, Metal, and the HIP classes until the iu8 WMMA / dot4 variants land), per the plan's sm_60 and Metal keep q8_1"},   // portable
+    {"glm_prompt_attn", "", 256u, "", "hip", false,
+     "rocWMMA attention on FP16 q_abs (mla_attn_f16q, glm_batch.cu) - today's default on the gfx11 parts other than gfx1151 (glm_prefill.cu's mla_attn_path); SAGUARO_GLM_PREFILL_ATTN=f16q forces it, and it stays reachable there until the port wires pick()"},   // needs wmma_gfx11
+    {"glm_prompt_attn", "", 512u, "", "hip", false,
+     "wave32 WMMA F32 attention (mla_attn_wmma2, glm_batch.cu) - today's default on gfx12 (RDNA4) and on gfx1151; a class-level pick cannot split gfx1150 (f16q today) from gfx1151 (wmma2 today) inside amd.rdna35, which declares wmma_gfx11 only - the env switch keeps that A/B until the port wires pick()"},   // needs wmma_gfx12
+    {"glm_prompt_attn", "", 1024u, "", "hip", false,
+     "the MFMA twin of mla_attn_wmma2 on CDNA3/4 (gfx942 / gfx950) - today an opt-in (SAGUARO_GLM_PREFILL_ATTN=mfma; the default there is the F32 kernel)"},   // needs mfma
+    {"glm_prompt_attn", "", 2u, "", "cuda", false,
+     "FP16 tensor-core prompt attention (mla_attn_tc_kernel, glm_batch.cu's tc_ok probe) - today's default on sm_70+ (the T4 runs it); the tcreg / wmma / v70 A/Bs stay until the port wires pick()"},   // needs mma_f16
+    {"glm_prompt_attn", "", 0u, "", "", true,
+     "the F32 kernel - the portable path: sm_60 / sm_61 (Pascal, no tensor cores) and every part with neither WMMA nor tensor cores (RDNA2 takes the F32 kernel whatever is asked, glm_prefill.cu)"},   // portable
+    {"glm_prompt_experts", "", 512u, "", "hip", false,
+     "the RDNA4 int8-WMMA fused MoE (moe_fused_rdna4.cu) - today's choice on gfx12 at GLM's geometry (E=4096, FF=2048; rdna4::available()); other compiled architectures retain MMQ until validated separately (moe_fused_rdna4.cu:705)"},   // needs wmma_gfx12
+    {"glm_prompt_experts", "", 2u, "nv.c70", "cuda", false,
+     "the Volta grouped-WMMA FP16-tensor-core prompt experts (iq_kernels.cu's PF_WMMA section) - today's probe is Volta-only (major==7 and minor==0, glm_prefill.cu's moe_wmma_on: Turing and newer run MMQ on the int8 tensor cores, where the FP16 tiles are not measured) and opt-in via SAGUARO_PF_WMMA (the default is MMQ), so the variant runs only on its exact class"},   // exact nv.c70
+    {"glm_prompt_experts", "", 1u, "", "cuda", false,
+     "the dp4a product path (iq_kernels.cu's dp4a dequant/GEMV products + glm_fast.cu's dp4a path) - MMQ's products on sm_61+ are dp4a-based; PF_WMMA replaces them on Volta only"},   // needs dp4a
+    {"glm_prompt_experts", "", 0u, "", "", true,
+     "the llama.cpp MMQ wrapper (moe_mmq.cu, CUDA+HIP) - today's base/default everywhere: the fallback on sm_60 (no dp4a: the vmad path), the base on HIP, and the base whenever PF_WMMA is off"},   // portable
 };
 
 // ---- the fat-binary target list (PLAN item 2: "the build's CUDA/HIP target list comes

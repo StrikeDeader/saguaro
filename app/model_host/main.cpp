@@ -3,10 +3,14 @@
 
 #include "glimmer/glm_model.hpp"
 #include "nemochonk/model/nc_model.hpp"
+#include "qfn/qfn_model.hpp"
 
 int main(int argc, char** argv) {
     nemochonk::model::register_nemochonk();
     saguaro::model::glimmer::register_glimmer();
+    // (PLAN-p4-qfn-model-1 part 1: QFN's declaration + seat; its bind() refuses by name until MU-6's
+    // routing unit - the LegacyDriver path serves QFN until then)
+    saguaro::model::qfn::register_qfn();
 #if defined(SAGUARO_HOST_DEVICE) && defined(SAGUARO_HOST_HIP)
     saguaro::app::HostSeat seat;
     seat.rocm = true;   // (hipHostMalloc's pinned host tier, within TTM's pages_limit: F11)

@@ -37,7 +37,7 @@ endif()
 # purpose: the engine, its tests and the benches all compile routed sources. The Ledger's backend source
 # (runtime/mem/src/backend_cuda.cpp) is NOT compiled here yet - P2's route records allocations in the
 # Ledger, it does not allocate through it (P3's DeviceArena does); the Metal build already compiles the
-# backend for its own target (metal/CMakeLists.txt).
+# backend for its own target (cmake/backend_metal.cmake).
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/mem/include)
 # MU-5 (1.4 P3 item 17): the macOS memory samplers' one copy - runtime/mem/platform/mac/mac_memory.hpp, included as
 # "platform/mac/mac_memory.hpp" by the engine's host sources (conversation_memory, expert_source, host_telemetry,
@@ -95,6 +95,10 @@ if(SAGUARO_ENABLE_SYCL)
   add_subdirectory(sycl)
   return()
 endif()
+# One CMake (MU-8, PLAN-migration P4 item 5): engines/qfn's host sources in ONE list, with the per-backend seats
+# named apart (cmake/qfn_host_sources.cmake) - the CUDA / HIP targets below and the Metal backend
+# (cmake/backend_metal.cmake) both assemble their targets from it.
+include(cmake/qfn_host_sources.cmake)
 add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")
 # The engine build stamp (PLAN-build-stamp-1310 item 1): the top project's saguaro.py hashes engines/qfn's tree
 # (tools/build_stamp.py) and hands the digest here (one CMake since PLAN-migration P1.3: the top's cache entry,
@@ -107,6 +111,21 @@ else()
   set(_strata_build_stamp "${SAGUARO_BUILD_STAMP}")
 endif()
 add_compile_definitions(SAGUARO_BUILD_STAMP="${_strata_build_stamp}")
+# One CMake (MU-8, PLAN-migration P4 item 5): SAGUARO_BACKEND=metal configures this tree's Metal backend
+# (cmake/backend_metal.cmake, which replaces metal/'s own CMake project) and nothing below runs.  Empty (the
+# default): this tree's own SAGUARO_ENABLE_CUDA / SAGUARO_ENABLE_HIP / SAGUARO_ENABLE_SYCL switches as they
+# were.  The stamp above covers the Metal build too - metal/'s own SAGUARO_BUILD_STAMP plumbing went with its
+# CMakeLists.txt.
+set(SAGUARO_BACKEND "" CACHE STRING
+    "this tree's backend: empty (the SAGUARO_ENABLE_* options below), or metal (cmake/backend_metal.cmake)")
+if(SAGUARO_BACKEND)
+  if(NOT SAGUARO_BACKEND STREQUAL "metal")
+    message(FATAL_ERROR "SAGUARO_BACKEND='${SAGUARO_BACKEND}' is not a backend of this build; today it takes "
+                        "'metal' - the CUDA / HIP builds keep their SAGUARO_ENABLE_CUDA / SAGUARO_ENABLE_HIP switches")
+  endif()
+  include(cmake/backend_metal.cmake)
+  return()
+endif()
 # Per-object freshness (PLAN-p1-bld5-freshness / SPEC BLD-5): as the top project's switch of the same name - this
 # engine's own build (a hand cmake of engines/qfn, or the top project's ExternalProject, which hands the switch
 # through CMAKE_ARGS): tools/stamp_cc.py records each translation unit's include-closure + flags hash beside its
@@ -837,9 +856,20 @@ target_link_libraries(strata-plan PRIVATE strata_plan)
 # ---- strata_core (GPU runtime) ---------------------------------------------
 # Only built when a GPU backend is on, so the Phase 1 targets keep working without a toolkit.
 if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
-  add_library(strata_core STATIC src/core/device.cu src/core/pinned.cu src/platform/memory.cpp src/platform/numa.cpp src/platform/numa_cpus.cpp src/core/numa_place.cpp src/core/park_numa.cpp src/core/graph.cpp src/core/weights.cpp
-                               src/core/layout.cpp)
+  # P4 split's M2 (PLAN-p4-qfn-host-api step 2; the map's platform/): R25's PCIe/pool probes + PcieAuto + the
+  # warm-thread globals and R86's placement half (the NUMA_PLACE / NUMA_CARD / PARK_NUMA block) moved out of
+  # generate.cpp (include/saguaro_qfn/platform/pcie_probe.hpp + numa_placement.hpp).  Not CPU-only: the probe times real
+  # host->device copies and the placement asks the card's NUMA node - so they ride strata_core's PUBLIC GPU runtime
+  # link exactly like graph.cpp's host translation unit does, and the `#if defined(SAGUARO_USE_HIP)` lines stay
+  # verbatim (the definition rides the runtime target, as the comments beside strata_platform / strata_obs note).
+  # MU-8 (the merge with qfn-mu8-one-cmake): the sources are the one list's SAGUARO_QFN_SRC_CORE
+  # (cmake/qfn_host_sources.cmake), which carries the two platform seats since P4 split's M2.
+  add_library(strata_core STATIC ${SAGUARO_QFN_SRC_CORE})
   target_include_directories(strata_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  # numa_placement.hpp carries strata/config/options.hpp, whose settings_file.hpp reads the top tree's JSON reader
+  # (strata_fmt/sf_json.h under src/) - the same crossing strata_config takes above, so the archive takes the path
+  # too (PUBLIC: the header is public, and the strata target's own copy of the path already covers generate.cpp).
+  target_include_directories(strata_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
   # the DFlash2 drafter (src/core/dflash2.cpp, src/kernels/cuda/dflash2.cu) exists in the CUDA and HIP builds; the Metal and SYCL builds compile without it
   target_compile_definitions(strata_core PUBLIC SAGUARO_HAVE_DFLASH2=1)
   if(SAGUARO_ENABLE_CUDA AND _strata_pre75)
@@ -958,9 +988,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
                           src/kernels/cuda/dmtp.cu
                           src/kernels/cuda/mtp_head2.cu
                           src/kernels/cuda/iq_kernels.cu
-                          src/kernels/ngram.cpp
-                          src/ngram/ple_reader.cpp
-                          src/platform/direct_file.cpp)
+                          ${SAGUARO_QFN_SRC_NGRAM})
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact ${_strata_gpu_blas_target})
   # BasinKV (ported from PolyStrata, src/basinkv/): the pool's GPU tests - Quest/Sphere index parity, the
   # Radix Top-K + successor co-fetch + LRS eviction bijection, short-context bit-identicality, INT8/WHT-INT4
@@ -1140,18 +1168,10 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # already links `strata_core` - putting `gdn_layer` in core would make the two mutually dependent.  A third
   # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
-  add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
-    src/core/qfn_prefetch.cpp   # X2 (SAGUARO_QFN_PREFETCH): the decode-side guess - host bookkeeping, no device calls
-    src/core/remote_expert_opt.cu
-    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/mtp_pass.cpp src/core/mtp_gguf.cpp src/core/dflash2.cpp src/core/dmtp.cpp
-    src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
-    src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/devnotes.cpp src/core/conversation_file.cpp src/core/session_dir.cpp
-    src/core/session_log.cpp
-    src/core/step.cpp src/core/step_cuda.cpp   # MU-6a: the Step interface's one model step (model_step) + the CUDA/HIP seat.  step_metal.cpp (the MetalStep that wires strata::metal_engine behind the interface) is compiled by metal/'s own project - it is empty off Metal, so it is not listed here
-    src/program/conv_chunks.cpp   # PLAN-p3-conv-owned-kv: the conversation's own K/V chunks (Ledger-charged, CUDA-free; the engine's slot binding uses it)
-    src/program/overrides.cpp     # PLAN-p3-conv-owned-kv item 2: SAGUARO_OVERRIDE's gates (CFG-2/CFG-3), CUDA-free
-    src/program/slot_binding.cpp  # PLAN-p3-conv-owned-kv item 2: the K/V binding's verdict (PERF-7) + the binding override, CUDA-free
-    ../../runtime/mem/src/binding_selftest.cpp)   # p3-binding-probe: the load-time binding probe the engine's load calls once per device (generate.cpp)
+  # MU-8: the sources come from the one list (cmake/qfn_host_sources.cmake) - the shared engine hosts plus this
+  # backend's seat (SAGUARO_QFN_SRC_ENGINE_CUDA: the .cu companions, the CUDA step, the CUDA-only units).  The
+  # Metal backend assembles its own host archive from the same list with its seat (step_metal.cpp).
+  add_library(strata_engine STATIC ${SAGUARO_QFN_SRC_ENGINE} ${SAGUARO_QFN_SRC_ENGINE_CUDA})
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
   if(SAGUARO_BUILD_TESTS AND SAGUARO_ENABLE_CUDA AND NOT SAGUARO_HIP_GFX906)
@@ -1354,7 +1374,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # what composes them into a token.  No tokenizer - the prompt arrives as ids - because Gate C1 compares logits
   # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.
   # plan v0.3 P5: batched prompt processing (tensor-core GEMMs through cuBLAS).
-  add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)
+  add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu ${SAGUARO_QFN_SRC_PREFILL_HOST})
   if(SAGUARO_ENABLE_HIP)
     # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
     target_sources(strata_prefill PRIVATE src/prefill/wmma_gemm.cu)
@@ -1399,8 +1419,8 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # lambdas' captures became).  NOT a CPU-only unit - the moved bodies call Prefill, whose header reaches
   # <cuda_runtime.h> (prefill.hpp -> session.hpp - the coupling REPORT-p4-unit-1.md section 2 names) - so it joins
   # the GPU gate beside strata_prefill, and the Metal build compiles the file under metal_compat
-  # (metal/CMakeLists.txt's host list).
-  add_library(strata_mem STATIC src/mem/chunk_plan.cpp)
+  # (cmake/qfn_host_sources.cmake's list).
+  add_library(strata_mem STATIC ${SAGUARO_QFN_SRC_MEM})
   target_include_directories(strata_mem PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata_mem PUBLIC strata_prefill)
   # P4 item 1's fifteenth unit (PLAN-p4-unit-15; the map's R67 - serve/'s line parse): the admission parse moved
@@ -1408,7 +1428,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # explicit AdmissionParseState the moved lambdas' captures became).  NOT a CPU-only unit - read_share_set calls
   # Prefill::set_cpu_pool, whose header reaches <cuda_runtime.h> (prefill.hpp -> session.hpp - the coupling
   # REPORT-p4-unit-1.md section 2 names, the strata_mem note above) - so it joins the GPU gate beside strata_mem,
-  # and the Metal build compiles the file under metal_compat (metal/CMakeLists.txt's host list).  The unit's
+  # and the Metal build compiles the file under metal_compat (cmake/qfn_host_sources.cmake's list).  The unit's
   # twelve functions are header-inline templates (the state carries generate.cpp's main()-local BSlot/PfPart by
   # template parameter - REPORT-p4-unit-15.md section 2), so the .cpp is the library's seat: it includes the
   # header and the strata target instantiates the templates.
@@ -1421,7 +1441,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # main()-local BSlot/PfPart/TurnHold by template parameter), so read_beat.cpp is the library's second seat:
   # it holds the unit's env reads (the map's C5 - the .cpp under src/, never the include/ header) + the gate's
   # definition, and the strata target instantiates the templates.
-  add_library(strata_serve STATIC src/serve/admission_parse.cpp src/serve/read_beat.cpp)
+  add_library(strata_serve STATIC ${SAGUARO_QFN_SRC_SERVE})
   target_include_directories(strata_serve PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata_serve PUBLIC strata_prefill)
 
@@ -1431,10 +1451,10 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # include/saguaro_qfn/conv/session_identity.hpp).  NOT a CPU-only unit - disk_checks_of's state_of reads SessionState's
   # qsa_alloc through conversation_snapshot.hpp, which reaches <cuda_runtime.h> via session.hpp (the unit-12 coupling) -
   # so it joins the GPU gate beside strata_mem, and the Metal build compiles the file under metal_compat
-  # (metal/CMakeLists.txt's host list).  The moved body keeps generate.cpp's `#if defined(SAGUARO_USE_HIP)` backend-name
+  # (cmake/qfn_host_sources.cmake's list).  The moved body keeps generate.cpp's `#if defined(SAGUARO_USE_HIP)` backend-name
   # line verbatim, so the library must see the same SAGUARO_USE_HIP the strata target does: link the same GPU runtime
   # target strata links - when a GPU build (the strata_platform pattern).
-  add_library(strata_conv STATIC src/conv/session_identity.cpp)
+  add_library(strata_conv STATIC ${SAGUARO_QFN_SRC_CONV})
   target_include_directories(strata_conv PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   if(DEFINED _strata_gpu_runtime_target)
     target_link_libraries(strata_conv PRIVATE ${_strata_gpu_runtime_target})
@@ -1446,8 +1466,8 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # strata_mem coupling above) - and the types are templates over generate.cpp's file-local Drive (the map's
   # R14/R15 stay - qwen4-ep-build's territory), so every definition rides the header and the TU is the unit's
   # compilation seat; it joins the GPU gate beside strata_mem, and the Metal build seats the file under
-  # metal_compat (metal/CMakeLists.txt's host list, the unit-8/9/12 seat).
-  add_library(strata_exec STATIC src/exec/stage_serve.cpp)
+  # metal_compat (cmake/qfn_host_sources.cmake's list, the unit-8/9/12 seat).
+  add_library(strata_exec STATIC ${SAGUARO_QFN_SRC_EXEC})
   target_include_directories(strata_exec PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   if(DEFINED _strata_gpu_runtime_target)
     target_link_libraries(strata_exec PRIVATE ${_strata_gpu_runtime_target})
@@ -1474,10 +1494,9 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   target_include_directories(dflash2_attn_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(dflash2_attn_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
 
-  add_executable(strata src/program/generate.cpp src/program/evict_experts.cpp src/program/evict_conversations.cpp
-    src/program/evict_ple_cache.cpp   # p3-grow-path: the glue's Broker walks evict_registry()'s two evictables (the PLE rows + the page cache)
-    src/exec/split_search.cpp   # P4 item 1's thirteenth unit: the layer split's search moved out of generate.cpp (saguaro_qfn/exec/split_search.hpp)
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/platform/src/lock.cpp)   # p3-memory-modes (MEM-11): the platform lock library's one source, compiled into the engine (the backend_cuda.cpp shape - one source per tree's link)
+  # MU-8: the program's sources come from the one list (cmake/qfn_host_sources.cmake, SAGUARO_QFN_SRC_PROGRAM);
+  # the Metal backend's strata target adds its own seat there (SAGUARO_QFN_SRC_PROGRAM_METAL).
+  add_executable(strata ${SAGUARO_QFN_SRC_PROGRAM})
   set_target_properties(strata PROPERTIES OUTPUT_NAME saguaro-qfn)   # the program's name (the target keeps its old one)
   strata_utf8_manifest(strata)
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
@@ -1498,7 +1517,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # (saguaro/conv/claims.hpp; the same crossing the table's runtime libraries make above) - runtime/mem/include
   # is directory-scoped at the top of this file (line 41)
   target_include_directories(strata PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/conv/include")
-  target_link_libraries(strata PRIVATE strata_obs strata_conv strata_platform strata_engine strata_prefill strata_spec strata_turbo strata_sched strata_model strata_mem strata_exec strata_serve ${_strata_gpu_runtime_target})
+  target_link_libraries(strata PRIVATE strata_obs strata_config strata_conv strata_platform strata_engine strata_prefill strata_spec strata_turbo strata_sched strata_model strata_mem strata_exec strata_serve ${_strata_gpu_runtime_target})
   if(WIN32 AND SAGUARO_ENABLE_HIP)
     # 0.2.1.2: the ROCm math libraries live in <package>\rocm\bin, which is on PATH only when the launcher starts the engine; load them on first
     # use (main() adds that folder to the DLL search first) so `strata.exe --version` works from the package folder.  amdhip64_7.dll and the
@@ -2327,19 +2346,18 @@ endif()
 #     worse opt-out.  `cpu_require_expert_support()` therefore refuses at startup on a CPU without the
 #     features, and the fallback exists for tests, exactly as P2.S3 specifies.
 # Plan v0.3 P6: speculation components that need no GPU.
-add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp
-            src/spec/draft_source.cpp src/spec/draft_glue.cpp)
+add_library(strata_spec STATIC ${SAGUARO_QFN_SRC_SPEC})
 target_include_directories(strata_spec PUBLIC include)
 # P4 item 1's second unit (PLAN-p4-unit-2; the map's M4): the turbo registry moved out of generate.cpp's file
 # scope (R12 - the Turbo struct, the request line's parse, the drop/skip refusals, the g_turbo_* layout globals).
 # CPU only: no model, no GPU - the env reads, the stdio refusals and the atomics are the whole of it.
-add_library(strata_turbo STATIC src/turbo/registry.cpp)
+add_library(strata_turbo STATIC ${SAGUARO_QFN_SRC_TURBO})
 target_include_directories(strata_turbo PUBLIC include)
 # P4 item 1's third unit (PLAN-p4-unit-3; the map's M10, sched/'s first slice): the batch-group policy moved out
 # of generate.cpp's main() (R31's pure half - the Options -> batch_groups::Input adapter and the window clamp,
 # with the explicit GroupPolicy state struct the moved lambdas' captures became).  CPU only: no model, no GPU -
 # the two env reads, the arithmetic and the batch_groups library call are the whole of it.
-add_library(strata_sched STATIC src/sched/group_policy.cpp)
+add_library(strata_sched STATIC ${SAGUARO_QFN_SRC_SCHED})
 target_include_directories(strata_sched PUBLIC include)
 # The moved body keeps generate.cpp's `#if !defined(SAGUARO_USE_HIP)` line verbatim, so the library must see the
 # same SAGUARO_USE_HIP the strata target (generate.cpp) does: the definition rides the GPU runtime target's
@@ -2353,7 +2371,7 @@ endif()
 # region's ConvSyncScope/device_sync/cudaStreamSynchronize surface and call strata::prefill::Prefill, whose header
 # reaches <cuda_runtime.h> - so the file joins the library behind the GPU gate, as strata_mem's did (the same
 # GPU include seat and the PUBLIC strata_prefill link its Prefill symbols resolve through), and the Metal strata
-# target seats it in metal/CMakeLists.txt's host list.
+# target seats it in cmake/qfn_host_sources.cmake's list.
 if(DEFINED _strata_gpu_runtime_target)
   target_sources(strata_sched PRIVATE src/sched/read_run.cpp)
   target_include_directories(strata_sched PUBLIC ${_strata_gpu_include_directories})
@@ -2365,7 +2383,7 @@ endif()
 # ram_note reaches strata::core::memory_source_name (conversation_memory.cpp, compiled into the GPU-gated
 # strata_engine), so this is a static archive the CPU build compiles but never links into an executable - only the
 # GPU-gated strata target links it, ahead of strata_engine so that symbol resolves there.
-add_library(strata_platform STATIC src/platform/host_telemetry.cpp)
+add_library(strata_platform STATIC ${SAGUARO_QFN_SRC_PLATFORM})
 target_include_directories(strata_platform PUBLIC include)
 # launch_blocking keeps generate.cpp's `#if defined(SAGUARO_USE_HIP)` line verbatim, so the library must see the
 # same SAGUARO_USE_HIP the strata target does: link the same GPU runtime target strata links - when a GPU build.
@@ -2381,14 +2399,26 @@ endif()
 # links it, ahead of strata_platform so those symbols resolve there.  No GPU runtime link: batch_stall.cpp carries
 # no SAGUARO_USE_HIP guard (only stall_report's _WIN32 MiniDump arm).  SwapHome stays in generate.cpp - a
 # cudaStream_t device type the map's R08 "obs/ + exec/" scopes to exec/, consumed only by resident_stage_swaps.
-add_library(strata_obs STATIC src/obs/batch_stall.cpp)
+add_library(strata_obs STATIC ${SAGUARO_QFN_SRC_OBS})
 target_include_directories(strata_obs PUBLIC include)
 # P4 item 1's eleventh unit (PLAN-p4-unit-11; the map's M11's leaf, R24): the control vector's GGUF loader moved
 # out of generate.cpp's main() (a free host function - include/saguaro_qfn/model/control_vectors.hpp).  It needs no GPU
 # headers to compile (the host's GGUF file reads are its own); the one strata::kernels::cvec_upload call the moved
 # body carries resolves through the strata target's strata_kernels link, exactly as it did in generate.cpp.
-add_library(strata_model STATIC src/model/control_vectors.cpp)
+add_library(strata_model STATIC ${SAGUARO_QFN_SRC_MODEL})
 target_include_directories(strata_model PUBLIC include)
+# P4 split's M1 (PLAN-p4-qfn-host-api step 1; the map's config/ leaf): the Options struct (R85) + apply_repeatable
+# (R09) + parse_i64_list (R13) + the read-once env helpers (R05) moved out of generate.cpp's anonymous namespace
+# (include/saguaro_qfn/config/options.hpp + env.hpp, src/config/options.cpp + env.cpp - the env reads ride the .cpp, the
+# map's C5).  CPU only: no model, no GPU - the struct's defaults, the repeatable mapping and the env reads are the
+# whole of it (the map's config/ leaf).  strata_config is a static archive the CPU build compiles but never links
+# into an executable - only the GPU-gated strata target links it (the strata_platform pattern; the archive is
+# self-contained - every callee it reaches is inline in a header - so its link seat is free).  options.hpp reaches
+# saguaro_qfn/core/settings_file.hpp, whose JSON reader (strata_fmt/sf_json.h) lives in the top tree's src/ - the same
+# crossing the strata target makes above, so the archive takes the path too (PUBLIC: the header is public).
+add_library(strata_config STATIC ${SAGUARO_QFN_SRC_CONFIG})
+target_include_directories(strata_config PUBLIC include)
+target_include_directories(strata_config PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
 if(SAGUARO_BUILD_TESTS)
   add_executable(arch_defaults_test src/core/arch_defaults_test.cpp src/core/arch_defaults.cpp)
   target_include_directories(arch_defaults_test PRIVATE include)

@@ -7119,8 +7119,23 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
 #if defined(SAGUARO_GPU_METAL)
     {
         const auto t0 = std::chrono::steady_clock::now();
-        const bool ok = strata::core::model_step().prompt_run(impl_ ? impl_->ss : nullptr, tokens, n, pos0, embd_rows, on_chunk, err);
-        stats_.tokens += n;
+        // The stops run_impl checks before each chunk, here after each chunk but the last (the window's own loop reads the
+        // chunks; the chunk is complete then, its cells and the drafter's rows in the session).  Without them a cancelled
+        // 45K read went on to its end, 47 s on the M2 Max (12-23).
+        stopped_at_ = -1;
+        if (should_stop && should_stop()) { err = "cancelled"; return false; }
+        const auto chunk_end = [&](const float* rows, int64_t T, int64_t p0, std::string& e) -> bool {
+            if (on_chunk && !on_chunk(rows, T, p0, e)) return false;
+            const int64_t done = p0 + T - pos0;
+            if (done >= n) return true;
+            if (should_stop && should_stop()) { e = "cancelled"; return false; }
+            if (stop_at_chunk && stop_at_chunk()) { stopped_at_ = done; return false; }   // (not an error: below)
+            if (metal_chunk_gap) metal_chunk_gap();
+            return true;
+        };
+        const bool ran = strata::core::model_step().prompt_run(impl_ ? impl_->ss : nullptr, tokens, n, pos0, embd_rows, chunk_end, err);
+        const bool ok = ran || stopped_at_ >= 0;
+        stats_.tokens += stopped_at_ >= 0 ? stopped_at_ : n;
         stats_.chunks += 1;
         stats_.ms_total += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return ok;

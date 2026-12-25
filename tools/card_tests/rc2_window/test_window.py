@@ -3,13 +3,18 @@
 a fake server (fakes.py fake_server: the HTTP shapes cardrun speaks, the done line in the engine log) and a
 fake ctest (fakes.py fake_ctest) stand in for the model host and the device tests.
 
-Pinned here (PLAN-rc2-window-scripts.md's "Test" line): the whole runner goes through - every step, the
-resumable results.jsonl, the per-step logs, the summary table - including a FAILING step (a fake ctest that
-fails), a TIMEOUT (a hanging fake server ends at the step's limit and its process group is stopped, own pids
-only) and a RESTART IN THE MIDDLE (the runner is killed mid-step; the restart skips the finished step and
-finishes the rest).  Plus the guard's two refusals (the cards not held by us, the clock lock not taken), the
-"not here" file (a GGUF off disk is not a failure), and the summary's verdict rule (a switch that answers
-differently or is slower ships "turn OFF by default").
+Pinned here (PLAN-rc2-window-scripts.md's "Test" line, and PLAN-rc2-window-faster.md's "Tests" line): the
+whole runner goes through - every step, the resumable results.jsonl, the per-step logs, the summary table -
+including a FAILING step (a fake ctest that fails), a TIMEOUT (a hanging fake server ends at the step's
+limit and its process group is stopped, own pids only) and a RESTART IN THE MIDDLE (the runner is killed
+mid-step; the restart skips the finished step and finishes the rest).  Plus the guard's two refusals (the
+cards not held by us, the clock lock not taken), the "not here yet" file (a GGUF off disk is not a
+failure), the summary's verdict rule (a switch that answers differently or is slower ships "turn OFF by
+default"), and the faster window's five items: --plan (the plan's loads are exactly the loads the run
+starts), the shared default arm (a switch whose real default IS one of its arms loads that side once, off
+the model's default load - and an unverifiable claim loads both sides), the drift pair (a gain inside the
+two default loads' difference ships "not decided", never "faster"), the resume per file, the per-file and
+per-arm limits, and the two files that load at once (never a timed number).
 
 Nothing touches a GPU: the test's PATH names no nvidia-smi / rocm-smi (the busy sampler reads "none"), the
 clock lock is `true`, the card hold lives in the test's own SAGUARO_HOLD_DIR under scratch/.
@@ -28,6 +33,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+sys.path.insert(0, str(HERE))
+import loads as L  # noqa: E402
+import window as W  # noqa: E402
+
 WINDOW = str(HERE / "window.py")
 FAKES = str(HERE / "fakes.py")
 SCRATCH = ROOT / "scratch" / "rc2_window_tests"
@@ -76,8 +85,8 @@ class WindowCase(unittest.TestCase):
         self.switches = self.dir / "switches.json"
         self.switches.write_text(json.dumps([
             {"model": "nc", "item": "FAKE_SWITCH",
-             "off": {"env": {"FAKE_ANSWER": "same", "FAKE_DELAY": "0"}},
-             "on": {"env": {"FAKE_ANSWER": "same", "FAKE_DELAY": "0"}},
+             "off": {"env": {"FAKE_ARM": "off", "FAKE_ANSWER": "same", "FAKE_DELAY": "0"}},
+             "on": {"env": {"FAKE_ARM": "on", "FAKE_ANSWER": "same", "FAKE_DELAY": "0"}},
              "reload": True}]))
         self.layouts = self.dir / "layouts.json"
         self.layouts.write_text(json.dumps([
@@ -123,6 +132,17 @@ class WindowCase(unittest.TestCase):
     def by_step(self) -> dict:
         return {r["step"]: r for r in self.results()}
 
+    def plan(self, extra=()) -> list:
+        a = W.parse_args(self.base_args(extra)[2:])
+        return L.plan_for(a)
+
+    def records(self) -> list:
+        d = self.out / "shared"
+        return sorted(q.stem for q in d.glob("*.json")) if d.is_dir() else []
+
+    def record(self, key: str) -> dict:
+        return json.loads((self.out / "shared" / f"{key}.json").read_text())
+
 
 class TestFullRun(WindowCase):
     def test_the_whole_runner_goes_through(self):
@@ -165,6 +185,10 @@ class TestFullRun(WindowCase):
         self.assertTrue((self.out / "summary.md").is_file())
         self.assertIn("| item | off | on | change % | identical? | verdict |",
                       (self.out / "summary.md").read_text())
+        # the plan's loads are exactly the loads the run started: one record per planned load, no more
+        loads = self.plan()
+        self.assertEqual(self.records(), sorted(l["key"] for l in loads),
+                         "every planned load ran once and every record it wrote is its own")
 
 
 class TestFailingStep(WindowCase):
@@ -181,7 +205,7 @@ class TestFailingStep(WindowCase):
 
 class TestTimeout(WindowCase):
     def test_a_hanging_step_ends_at_its_limit_and_its_group_is_stopped(self):
-        cmd = self.base_args(["--steps", "switches", "--limit", "switches=8",
+        cmd = self.base_args(["--steps", "switches", "--limit", "switches=4",
                               "--server-cmd", self.server_cmd(["--hang"])])
         t0 = time.monotonic()
         proc = subprocess.run(cmd, env=self.env, capture_output=True, text=True, timeout=180, cwd=str(ROOT))
@@ -274,6 +298,18 @@ class TestVerdicts(WindowCase):
         summary = (self.out / "summary.md").read_text()
         self.assertIn("turn OFF by default", summary)
 
+    def test_a_layout_arm_that_answered_nothing_is_not_identical(self):
+        # REVIEW-RESULT nit 4: an arm whose texts are empty (None/"") must not pass the identical check -
+        # that ships the safe "turn OFF by default", never an "OK" for an arm that answered nothing
+        self.layouts.write_text(json.dumps([
+            {"name": "default", "chats": [1]},
+            {"name": "empty", "chats": [1, 2], "env": {"FAKE_ANSWER": ""}}]))
+        self.run_runner(["--steps", "4"], expect=0)
+        rows = {r["arm"]: r for r in self.by_step()["layouts"]["layouts"]}
+        self.assertIs(rows["empty"]["identical"], False)
+        self.assertEqual(rows["empty"]["verdict"], "turn OFF by default")
+        self.assertTrue(rows["default"]["identical"])
+
 
 class TestSummaryOnly(WindowCase):
     def test_summary_only_rebuilds_without_running(self):
@@ -284,6 +320,353 @@ class TestSummaryOnly(WindowCase):
         self.assertEqual(self.results(), before)
         self.assertIn("device-parity: pass", (self.out / "summary.md").read_text())
         self.assertIn("files-load: not run", p.stdout)
+
+
+# ----------------------------------------------------------------------- PLAN-rc2-window-faster item 1: --plan
+class TestPlan(WindowCase):
+    def test_the_plan_lists_every_load_with_its_minutes_and_the_total(self):
+        p = self.run_runner(["--plan"], expect=0)
+        self.assertIn("TOTAL", p.stdout)
+        self.assertIn("| # | load | model | cards | measures | min |", p.stdout)
+        self.assertIn("min |", p.stdout)
+        self.assertEqual(self.results(), [], "--plan runs nothing")
+        self.assertFalse((self.out / "shared").exists(), "--plan writes no record")
+        self.assertFalse((self.out / "logs").exists(), "--plan starts no step")
+
+    def test_the_plan_minutes_can_be_overridden(self):
+        p = self.run_runner(["--plan", "--plan-minutes", "load_nc_min=40"], expect=0)
+        self.assertIn("load_nc_min=40", p.stdout)
+        bad = self.run_runner(["--plan", "--plan-minutes", "nope=1"], expect=2)
+        self.assertIn("nope", bad.stderr)
+
+
+# --------------------------------------- item 2: one load several measurements; the default arm measured once
+class TestSharedDefault(WindowCase):
+    CLAIMED = {"model": "nc", "item": "NEMOCHONK_MMVQ_IL",
+               "off": {"env": {"NEMOCHONK_MMVQ_IL": "0", "FAKE_DELAY": "0"}},
+               "on": {"env": {"NEMOCHONK_MMVQ_IL": "1", "FAKE_DELAY": "0"}},
+               "reload": True, "default_arm": "on", "default_value": "1",
+               "default_evidence": "models/nemochonk/kernels/mm_il_table.hpp:155"}
+
+    def test_the_side_that_is_the_default_rides_the_models_one_default_load(self):
+        self.switches.write_text(json.dumps([self.CLAIMED]))
+        self.run_runner(["--steps", "3,4"], expect=0)
+        self.assertEqual(self.records(), ["nc-default", "nc-default-drift", "nc-layout-tp2x2",
+                                          "nc-nemochonk_mmvq_il-off"])
+        row = self.by_step()["switches"]["switches"][0]
+        self.assertEqual(row["default_arm"], "on")
+        self.assertEqual(row["sources"]["on"], "nc-default", "the on side is the default load, not its own")
+        self.assertEqual(row["sources"]["off"], "nc-nemochonk_mmvq_il-off")
+        self.assertTrue(row["identical"])
+        self.assertEqual(self.record("nc-default")["default"], True)
+        # the next step reuses the record the earlier one left: the layouts step runs on the default load
+        # the switches step already measured, so it does not load it again
+        self.assertIn("reused", (self.out / "logs" / "layouts.log").read_text(),
+                      "the layouts step reuses the model's default load, it does not load it twice")
+
+    def test_an_unverifiable_default_claim_loads_both_sides(self):
+        bad = dict(self.CLAIMED, default_evidence="tools/card_tests/rc2_window/layouts.json:1")
+        self.switches.write_text(json.dumps([bad]))
+        self.run_runner(["--steps", "3"], expect=0)
+        self.assertEqual(self.records(), ["nc-nemochonk_mmvq_il-off", "nc-nemochonk_mmvq_il-on"])
+        row = self.by_step()["switches"]["switches"][0]
+        self.assertIsNone(row["default_arm"])
+        self.assertIn("does not name", row["default_why"])
+
+    def test_a_reload_false_switch_keeps_both_sides_on_two_servers_one_record(self):
+        self.switches.write_text(json.dumps([
+            {"model": "nc", "item": "LIVE",
+             "off": {"env": {"FAKE_ARM": "off", "FAKE_ANSWER": "same"}},
+             "on": {"env": {"FAKE_ARM": "on", "FAKE_ANSWER": "same"}}, "reload": False}]))
+        self.run_runner(["--steps", "3", "--measure-rounds", "2"], expect=0)
+        self.assertEqual(self.records(), ["nc-live-pair"],
+                         "one record for the pair: both sides' servers, the rounds interleaved")
+        row = self.by_step()["switches"]["switches"][0]
+        self.assertEqual(row["sources"], {"off": "nc-live-pair", "on": "nc-live-pair"})
+        self.assertEqual(row["off_texts"], 2)
+        self.assertEqual(row["on_texts"], 2)
+        self.assertTrue(row["identical"])
+        self.assertEqual(len(list((self.out / "switches").rglob("serve.pid"))), 2,
+                         "two servers up at once - the switch is read at load, so neither side can flip")
+
+    def test_the_shipped_switch_tables_claims_all_hold_in_the_tree(self):
+        cfg = {"exe": "x", "args": ["--serve", "--model", "p.gguf"]}
+        table = json.loads((HERE / "switches.json").read_text())
+        self.assertEqual(len(table), 5)
+        for sw in table:
+            side, why = L.default_side(sw, cfg)
+            self.assertEqual(side, sw["default_arm"], f"{sw['item']}: {why}")
+
+    def test_the_layouts_default_arm_and_the_glimmer_draft_width_share_arms(self):
+        # the shipped layouts table's "default" arm IS the model's default load, and Glimmer's verify16
+        # (draft 16 - 1) IS the drafted arm (draft --draft-width 15): both merge into one load
+        loads = self.plan(["--steps", "3,4,5"])
+        by_what = {}
+        for l in loads:
+            for role in l["serves"]:
+                by_what.setdefault(role.get("what") or role.get("arm"), []).append(l["key"])
+        self.assertEqual(by_what.get("default"), ["nc-default"])
+        self.assertEqual(by_what.get("drafted"), ["gl-verify16"],
+                         "the drafted arm (draft 15) rides the 16-row verify load (draft 16 - 1)")
+        self.assertEqual(by_what.get("chats1"), ["gl-verify16"])
+        self.assertEqual(by_what.get("verify4"), ["gl-verify4"])
+
+
+# ------------------------------------------- item 2's drift pair: a gain inside the drift is "not decided"
+class TestDrift(WindowCase):
+    SWITCH = {"model": "nc", "item": "NEMOCHONK_MMVQ_IL",
+              "off": {"env": {"NEMOCHONK_MMVQ_IL": "0", "FAKE_ANSWER": "same", "FAKE_DELAY": "0.002"}},
+              "on": {"env": {"NEMOCHONK_MMVQ_IL": "1", "FAKE_ANSWER": "same", "FAKE_DELAY": "0"}},
+              "reload": True, "default_arm": "on", "default_value": "1",
+              "default_evidence": "models/nemochonk/kernels/mm_il_table.hpp:155"}
+
+    def test_a_gain_inside_the_drift_of_the_two_default_loads_ships_not_decided(self):
+        self.switches.write_text(json.dumps([self.SWITCH]))
+        # the default arm's load carries no env of its own, so the fake's answer comes from the runner's
+        # environment: both sides must answer the SAME text - the drift rule only ever touches a row that
+        # is identical (a row that answers differently already ships "turn OFF by default")
+        self.env["FAKE_ANSWER"] = "same"
+        cmd = self.server_cmd(["--out", "{out}", "--slow-out-contains", "default-drift",
+                               "--slow-delay", "0.05"])
+        self.run_runner(["--steps", "3", "--server-cmd", cmd], expect=0)
+        row = self.by_step()["switches"]["switches"][0]
+        self.assertTrue(row["identical"], "the scenario: the row's two sides answer the same text")
+        self.assertGreater(row["change_pct"], 0, "the row must claim a gain for the rule to bite")
+        drift = L.drift_report(L.Book(self.out))["nc"]
+        self.assertGreaterEqual(drift["drift_factor"], 1.0 + row["change_pct"] / 100.0,
+                                "the box moved more between its two default loads than the row claims")
+        self.assertEqual(sorted(self.records()),
+                         ["nc-default", "nc-default-drift", "nc-nemochonk_mmvq_il-off"])
+        summary = (self.out / "summary.md").read_text()
+        line = next(ln for ln in summary.splitlines() if ln.startswith("| nc:NEMOCHONK_MMVQ_IL |"))
+        self.assertIn("not decided", line)
+        self.assertIn("## the drift pair", summary)
+
+    def test_a_drift_pair_that_never_passes_says_so_in_the_summary(self):
+        # REVIEW-RESULT nit 5: a timed-out drift pair used to leave no signal at all - the step passed,
+        # the summary showed no drift section, and every gain shipped unguarded in silence
+        self.switches.write_text(json.dumps([self.SWITCH]))
+        cmd = self.server_cmd(["--out", "{out}", "--hang-out-contains", "default-drift"])
+        self.run_runner(["--steps", "3", "--arm-limit", "3", "--server-cmd", cmd], expect=0)
+        self.assertEqual(self.records(), ["nc-default", "nc-nemochonk_mmvq_il-off"],
+                         "the timed-out drift load writes no record (a fail/timeout record is re-run)")
+        summary = (self.out / "summary.md").read_text()
+        self.assertIn("## the drift pair", summary)
+        self.assertIn("never measured", summary)
+        self.assertIn("unguarded", summary)
+
+
+class TestDriftRule(unittest.TestCase):
+    """apply_drift on its own: the rule the summary applies, pinned without a run."""
+
+    ROW = {"item": "nc:X", "model": "nc", "off": 10.0, "on": 10.5, "change_pct": 5.0,
+           "verdict": "ON by default"}
+
+    def verdict(self, row, drift):
+        return L.apply_drift([row], drift)[0]["verdict"]
+
+    def test_a_gain_inside_the_drift_is_not_decided_and_a_gain_outside_it_stands(self):
+        self.assertEqual(self.verdict(self.ROW, {"nc": {"drift_factor": 1.11, "drift_pct": 10.0,
+                                                        "identity_same": True}}), "not decided")
+        self.assertEqual(self.verdict(self.ROW, {"nc": {"drift_factor": 1.02, "drift_pct": 2.0,
+                                                        "identity_same": True}}), "ON by default")
+        self.assertEqual(self.verdict(self.ROW, {"nc": {"drift_factor": None, "drift_pct": None,
+                                                        "identity_same": True}}), "ON by default")
+
+    def test_only_a_speedup_claim_is_touched_and_a_differing_identity_is_always_not_decided(self):
+        slower = dict(self.ROW, change_pct=-20.0, verdict="turn OFF by default")
+        self.assertEqual(self.verdict(slower, {"nc": {"drift_factor": 1.5, "drift_pct": -33.0,
+                                                      "identity_same": False}}),
+                         "turn OFF by default", "the safe direction stands")
+        flat = dict(self.ROW, change_pct=0.0, verdict="ON by default")
+        self.assertEqual(self.verdict(flat, {"nc": {"drift_factor": 1.5, "drift_pct": -33.0,
+                                                    "identity_same": True}}),
+                         "ON by default", "no gain claimed, nothing to decide")
+        differing = dict(self.ROW, verdict="turn OFF by default", identical=False)
+        self.assertEqual(self.verdict(differing, {"nc": {"drift_factor": 1.5, "drift_pct": 33.0,
+                                                         "identity_same": True}}),
+                         "turn OFF by default", "a row that answers differently already ships off - "
+                         "the drift rule never softens it to 'not decided'")
+        self.assertEqual(self.verdict(self.ROW, {"nc": {"drift_factor": 1.001, "drift_pct": 0.1,
+                                                        "identity_same": False}}), "not decided")
+        self.assertEqual(self.verdict(self.ROW, {}), "ON by default", "no default pair, no rule")
+
+
+class TestResumePerFile(WindowCase):
+    def test_a_second_run_loads_only_the_file_the_first_one_did_not(self):
+        self.run_runner(["--steps", "2"], expect=0)
+        first = {e["file"]: e["status"] for e in self.by_step()["files-load"]["files"]}
+        self.assertEqual(first[str(self.dir / "nc-missing.gguf")], "not-here")
+        self.assertEqual(self.records(),
+                         ["gl-file-gl-primary", "nc-file-nc-missing", "nc-file-nc-primary"])
+        # the missing file arrives: the second run loads it and reuses the two records it already has
+        (self.dir / "nc-missing.gguf").write_bytes(b"here now")
+        p = self.run_runner(["--steps", "2"], expect=0)
+        self.assertIn("reused", p.stdout)
+        second = {e["file"]: e["status"] for e in self.by_step()["files-load"]["files"]}
+        self.assertEqual(second[str(self.dir / "nc-missing.gguf")], "pass")
+        self.assertTrue((self.out / "answers" / "nemochonk-nc-missing.txt").is_file())
+        self.assertEqual(self.record("nc-file-nc-missing")["status"], "pass")
+
+    def test_force_runs_the_files_again(self):
+        self.run_runner(["--steps", "2"], expect=0)
+        p = self.run_runner(["--steps", "2", "--force"], expect=0)
+        self.assertNotIn("reused", p.stdout)
+
+
+class TestUnitLimits(WindowCase):
+    def test_one_hung_file_costs_that_file_and_the_step_goes_on(self):
+        cmd = self.base_args(["--steps", "2", "--file-limit", "2",
+                              "--server-cmd", self.server_cmd(["--ready-delay", "300"])])
+        t0 = time.monotonic()
+        p = subprocess.run(cmd, env=self.env, capture_output=True, text=True, timeout=180, cwd=str(ROOT))
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertLess(time.monotonic() - t0, 120)
+        entries = self.by_step()["files-load"]["files"]
+        self.assertEqual([e["status"] for e in entries], ["not-here", "timeout", "timeout"],
+                         "the file that is not here is recorded, the two that hang end at their limit")
+        self.assertIn("TIMEOUT", p.stdout)
+        for cfg in (self.out / "files-load").rglob("serve.pid"):
+            time.sleep(0.3)
+            with self.assertRaises(OSError):
+                os.kill(int(cfg.read_text().strip()), 0)
+
+    def test_one_hung_arm_costs_that_arm_and_the_step_goes_on(self):
+        self.switches.write_text(json.dumps([
+            {"model": "nc", "item": "HUNG",
+             "off": {"env": {"FAKE_ARM": "off", "FAKE_ANSWER": "same"}},
+             "on": {"env": {"FAKE_ARM": "on", "FAKE_ANSWER": "same"}}, "reload": True}]))
+        p = self.run_runner(["--steps", "3", "--arm-limit", "2",
+                             "--server-cmd", self.server_cmd(["--ready-delay", "300"])], expect=1)
+        self.assertIn("TIMEOUT", p.stdout + (self.out / "logs" / "switches.log").read_text())
+        rows = self.by_step()["switches"]["switches"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["verdict"], "no measurement", "a side that never answered is no verdict")
+        self.assertIsNone(rows[0]["identical"])
+
+    def test_a_finished_load_is_kept_when_a_later_one_times_out(self):
+        self.switches.write_text(json.dumps([
+            {"model": "nc", "item": "FAST",
+             "off": {"env": {"FAKE_ARM": "off", "FAKE_ANSWER": "same"}},
+             "on": {"env": {"FAKE_ARM": "on", "FAKE_ANSWER": "same"}}, "reload": True}]))
+        hang = self.server_cmd(["--out", "{out}", "--hang-out-contains", "fast-on"])
+        self.run_runner(["--steps", "3", "--arm-limit", "3", "--server-cmd", hang], expect=1)
+        self.assertEqual(self.records(), ["nc-fast-off"], "the finished load's record is kept")
+        self.assertEqual(self.record("nc-fast-off")["status"], "pass")
+        p2 = self.run_runner(["--steps", "3"], expect=0)
+        self.assertIn("reused", p2.stdout)
+        self.assertEqual(self.record("nc-fast-off")["status"], "pass")
+
+    def test_a_dead_lane_fails_the_step_instead_of_truncating(self):
+        # REVIEW-RESULT finding 2: a lane thread that died (e.g. the timeout path racing the other lane's
+        # _live mutation) used to leave the step "pass" with the lane's remaining files skipped silently;
+        # run_lanes now re-raises, so the step fails
+        import steps as S
+        run = S.Run.__new__(S.Run)
+        seen = []
+
+        def lane(step, loads, sink):
+            seen.append(loads)
+            if len(seen) == 1:
+                raise RuntimeError("boom")
+            sink.append({"key": "y"})
+
+        run.lane = lane
+        with self.assertRaises(RuntimeError):
+            run.run_lanes("files-load", [{"key": "x"}, {"key": "y"}],
+                          [[{"key": "x"}], [{"key": "y"}]])
+
+
+class TestTwoAtOnce(WindowCase):
+    """item 3: two files that fit a card pair load on both card pairs at once - and only there."""
+
+    def test_the_files_that_fit_a_pair_load_on_both_pairs_and_pin_themselves(self):
+        big = self.dir / "nc-big.gguf"
+        big.write_bytes(b"x" * 1024)
+        p = self.run_runner(["--steps", "2", "--nc-files", str(self.nc_file), str(big)], expect=0)
+        pins = {}
+        for cfg in sorted((self.out / "files-load").rglob("config.json")):
+            pins[cfg.parent.name] = json.loads(cfg.read_text()).get("gpu")
+        self.assertEqual(len(pins), 3, "all three offered files loaded")
+        self.assertEqual(sorted({str(v) for v in pins.values()}), ["[0, 1]", "[2, 3]"],
+                         "the two lanes pin the two card pairs")
+        self.assertIn("cards 0,1", p.stdout)
+        self.assertEqual(self.by_step()["files-load"]["status"], "pass")
+
+    def test_a_file_too_big_for_a_pair_runs_alone_on_every_card(self):
+        big = self.dir / "nc-huge.gguf"
+        big.write_bytes(b"x" * 4096)
+        self.run_runner(["--steps", "2", "--nc-files", str(self.nc_file), str(big),
+                         "--pair-fit-gb", "0.0000001"], expect=0)
+        cfg = json.loads((self.out / "files-load" / "file-nc-huge" / "config.json").read_text())
+        self.assertIsNone(cfg.get("gpu"), "a file too big for a pair is not pinned to a pair")
+
+    def test_no_speed_number_is_ever_measured_two_at_a_time(self):
+        # the switch, layout and Glimmer steps run one load at a time: their records carry no card pin and
+        # the runner starts one server per load (a second one beside it would move the number)
+        self.run_runner(["--steps", "3"], expect=0)
+        for cfg in (self.out / "switches").rglob("config.json"):
+            self.assertIsNone(json.loads(cfg.read_text()).get("gpu"))
+        self.assertEqual(len(list((self.out / "switches").rglob("serve.pid"))), 2,
+                         "one server per load, none beside it")
+
+
+class TestLanesKeepEveryFile(WindowCase):
+    """REVIEW-RESULT finding 1: lanes() placed only the files a card PAIR took - every other fitting file
+    (a one-file batch, a box with fewer than four cards, fitting indices with no even index) vanished from
+    the run with no lane, no record and a "pass" step.  Every present offered file must land in exactly one
+    lane: pairing promotes files, it never filters them."""
+
+    def present_and_args(self, extra=()):
+        a = W.parse_args(self.base_args(extra)[2:])
+        loads = L.plan_for(a)
+        return [l for l in loads if l["role"]["kind"] == "file" and l.get("present")], a
+
+    def assert_every_file_in_one_lane(self, present, a):
+        lane_lists = L.lanes(present, a)
+        seen = [l["key"] for ln in lane_lists for l in ln]
+        self.assertEqual(sorted(seen), sorted(l["key"] for l in present),
+                         "every present offered file is in exactly one lane - none dropped, none doubled")
+        self.assertEqual(len(seen), len(set(seen)))
+        return lane_lists
+
+    def test_one_present_file_on_four_cards_is_not_dropped(self):
+        present, a = self.present_and_args(["--nc-files", str(self.nc_file), "--gl-files"])
+        self.assertEqual([l["key"] for l in present], ["nc-file-nc-primary"],
+                         "the scenario: a batch with exactly one file present")
+        self.assert_every_file_in_one_lane(present, a)
+
+    def test_fewer_than_four_cards_runs_every_file_alone(self):
+        present, a = self.present_and_args(["--cards", "0,1"])
+        lane_lists = self.assert_every_file_in_one_lane(present, a)
+        self.assertTrue(all(l.get("cards") is None for ln in lane_lists for l in ln),
+                        "no pairing with fewer than four cards - and no file dropped")
+
+    def test_fits_with_no_even_index_are_not_dropped(self):
+        # four present files, only the ODD indices fit a pair: the pairing branch's lane_a is empty, so the
+        # old code dropped both fitting files (neither in rest nor in a lane)
+        big_a = self.dir / "nc-big-a.gguf"
+        big_a.write_bytes(b"x" * 40960)
+        big_b = self.dir / "gl-big-b.gguf"
+        big_b.write_bytes(b"x" * 40960)
+        present, a = self.present_and_args(["--nc-files", str(big_a), str(self.nc_file),
+                                            "--gl-files", str(big_b), str(self.gl_file),
+                                            "--pair-fit-gb", "0.00001"])
+        self.assertEqual([l["key"] for l in present],
+                         ["nc-file-nc-big-a", "nc-file-nc-primary", "gl-file-gl-big-b", "gl-file-gl-primary"])
+        lane_lists = self.assert_every_file_in_one_lane(present, a)
+        self.assertTrue(all(l.get("cards") is None for ln in lane_lists for l in ln),
+                        "a fitting file pairing could not place runs alone, it is not dropped")
+
+    def test_a_one_file_batch_end_to_end_records_and_answers_it(self):
+        # the review's end-to-end probe: one present file, four cards - the old run "pass"ed with no
+        # records and a restart skipped the step, so the file was never loaded, ever
+        self.run_runner(["--steps", "2", "--nc-files", str(self.nc_file), "--gl-files"], expect=0)
+        done = self.by_step()["files-load"]
+        self.assertEqual({e["file"]: e["status"] for e in done["files"]}, {str(self.nc_file): "pass"})
+        self.assertEqual(self.records(), ["nc-file-nc-primary"])
+        self.assertEqual(self.record("nc-file-nc-primary")["status"], "pass")
+        self.assertTrue((self.out / "answers" / "nemochonk-nc-primary.txt").is_file())
 
 
 if __name__ == "__main__":

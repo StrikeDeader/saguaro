@@ -522,7 +522,10 @@ class Context(unittest.TestCase):
                         cfg = maya.write_config_qwen4(a, pc, {}, "35b-a3b", q, [g], pack, rec, t / "models", d, {},
                                                       drafter=g)
                     self.assertIn(str(rec), json.loads(cfg.read_text())["args"], (vram, ram))
-        self.assertEqual([seen[v, 64] for v in (8.0, 10.0, 12.0, 16.0, 24.0)], [524288] * 3 + [1048576] * 2)
+        # (8 GB: 262144, not 524288 - the give-way room excludes the card's 1 GiB slot budget the engine makes
+        #  the expert cache after, qwen4_give_room_mib: 512K of K/V is 1 GiB too long for what the card backs)
+        self.assertEqual([seen[v, 64] for v in (8.0, 10.0, 12.0, 16.0, 24.0)],
+                         [262144, 524288, 524288] + [1048576] * 2)
 
     def test_the_slot_check_is_asked_only_where_the_writer_asks_it(self):
         for backend, cards in (("hip", 1), ("metal", 1), ("cuda", 2)):
@@ -530,6 +533,17 @@ class Context(unittest.TestCase):
         big = {"env": {"SAGUARO_ELASTIC_SLOTS_MIB": "16384"}}              # (a budget set by hand holds 1M)
         self.assertEqual(F.default_context("35b-a3b", [8.0], quant="ud-q4_k_xl", ram_gb=64,
                                            slot_holds=maya.qwen4_slot_holds(args(), big, "35b-a3b", "cuda", 1)), 1048576)
+
+    def test_the_give_way_room_excludes_the_slot_budget(self):
+        """The engine makes the expert cache at load AFTER the card's slot budget (SAGUARO_ELASTIC_SLOTS_MIB),
+        so the setup's slot check prices the room minus that budget (qwen4_give_room_mib, as write_config_qfn
+        prices its own room): the check adds the budget back, and a context is not counted against room twice -
+        nor does one 1 GiB of K/V too long pass (paul-kv-giveway-164k nit 4)."""
+        fitted = {"expert_room_gib": 6.5}
+        self.assertEqual(maya.qwen4_give_room_mib(fitted, {}), int(6.5 * 1024) - 1024)
+        self.assertEqual(maya.qwen4_give_room_mib(fitted, {"SAGUARO_ELASTIC_SLOTS_MIB": "4096"}),
+                         int(6.5 * 1024) - 4096)
+        self.assertEqual(maya.qwen4_give_room_mib({"expert_room_gib": 0.5}, {}), 0)   # (never negative)
 
 
 class Names(unittest.TestCase):
@@ -1053,6 +1067,20 @@ class Setup(unittest.TestCase):
                 maya.qwen4_pack_step(args(), d, [d / "x.gguf"], d, dense=True, q="Q4_K_M")
             self.assertEqual((pack / "tokenizer" / "chat_template.jinja").read_text(encoding="utf-8"),
                              maya.QWEN4_TEMPLATE.read_text(encoding="utf-8"))
+
+    def test_the_vram_reserve_is_announced(self):
+        """(setup-single-gpu-keep NIT-1: every other family prints "VRAM kept free ..." when it writes the
+        config - a setup again works the reserve out anew, and the monitor may have moved to another GPU since.
+        Qwen4's writer changed the config's reserve without a line.)"""
+        out = io.StringIO()
+        self.write("35b-a3b", "ud-q4_k_xl", 1, out=out)
+        self.assertIn("VRAM kept free on each GPU:", out.getvalue())
+
+    def test_the_named_reserve_is_announced(self):
+        out = io.StringIO()
+        self.write("35b-a3b", "ud-q4_k_xl", 1, out=out, vram_reserve_mib=700)
+        said = out.getvalue()
+        self.assertIn("VRAM kept free on each GPU: 700 MiB (--vram-reserve-mib)", said)
 
 
 class Qwen4Gpus(unittest.TestCase):
@@ -1830,10 +1858,6 @@ class DayOne(unittest.TestCase):
             D.model_key(None, "someone/other", None)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ImportCatalogQwen4(unittest.TestCase):
     def test_import_finds_qwen4_files_and_places_the_shared_ngram_shard_with_its_quant(self):
         import importlib.util
@@ -2026,3 +2050,7 @@ class PeerTier(unittest.TestCase):
         self.assertTrue(cfg.get("layer_split"))
         self.assertNotIn("--peer-device", cfg["args"])
         self.assertNotIn("--expert-profile", cfg["args"])
+
+
+if __name__ == "__main__":
+    unittest.main()

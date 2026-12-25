@@ -136,15 +136,16 @@ class DeletedNameWarning(unittest.TestCase):
         self.assertIn("SAGUARO_OFFLINE is no longer read", err)
         self.assertNotIn("old names", out)
 
-    def test_the_table_is_the_thirteen(self):
-        # (the four behaviour-changing deletions plus the nine DEAD names read nowhere - SAGUARO_OFFLINE is
-        #  among them now: deleted in 1.4 and named once at load like the rest)
+    def test_the_table_is_the_fourteen(self):
+        # (the four behaviour-changing deletions plus the ten DEAD names read nowhere - SAGUARO_GLM_BESIDE_STREAM
+        #  is the newest: deleted in p7-glm-port-1 as the plan says - only "on" remains - and named once at load
+        #  like the rest)
         self.assertEqual(sorted(server.DELETED_ENV_NAMES),
-                         ["SAGUARO_ALLOWED_HOSTS", "SAGUARO_DROP_CACHE_ON_EXIT", "SAGUARO_GLM_CPU_PIN",
-                          "SAGUARO_GLM_KDA_GRAPH", "SAGUARO_GLM_MULTI_BOUNDARY", "SAGUARO_KEEP_EMPTY_TURNS",
-                          "SAGUARO_NO_PRESET", "SAGUARO_OFFLINE", "SAGUARO_OWNER_ATTEST_KEY",
-                          "SAGUARO_REPLICA_START", "SAGUARO_REPLY_REUSE", "SAGUARO_SM75_Q8G_ROWS",
-                          "SAGUARO_TELEMETRY_KEY"])
+                         ["SAGUARO_ALLOWED_HOSTS", "SAGUARO_DROP_CACHE_ON_EXIT", "SAGUARO_GLM_BESIDE_STREAM",
+                          "SAGUARO_GLM_CPU_PIN", "SAGUARO_GLM_KDA_GRAPH", "SAGUARO_GLM_MULTI_BOUNDARY",
+                          "SAGUARO_KEEP_EMPTY_TURNS", "SAGUARO_NO_PRESET", "SAGUARO_OFFLINE",
+                          "SAGUARO_OWNER_ATTEST_KEY", "SAGUARO_REPLICA_START", "SAGUARO_REPLY_REUSE",
+                          "SAGUARO_SM75_Q8G_ROWS", "SAGUARO_TELEMETRY_KEY"])
         for name, note in server.DELETED_ENV_NAMES.items():
             self.assertTrue(note, f"{name} has no note")
 

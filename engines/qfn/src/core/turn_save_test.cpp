@@ -450,12 +450,12 @@ int main() {
             sd.flush();
             check(tb->saved_tokens.load() == 1500, "handover: B lands at its own time (here: the flush)");
             // RAM short (land_large_turns): the places with a large capture are written at once, in their order; a small one waits
-            Live big, small;
-            small.turn(0, 1500, 7);
+            Live big, lesser;
+            lesser.turn(0, 1500, 7);
             big.turn(0, 6000, 8);
             auto ts = std::make_shared<SessionTurnTrack>(), tl = std::make_shared<SessionTurnTrack>();
             SessionTurnJob s1, l1, l2;
-            s1.turn = small.capture(0); s1.track = ts; s1.seq = 1; s1.base_seq = 0; s1.label = "slot7";
+            s1.turn = lesser.capture(0); s1.track = ts; s1.seq = 1; s1.base_seq = 0; s1.label = "slot7";
             l1.turn = big.capture(0); l1.track = tl; l1.seq = 1; l1.base_seq = 0; l1.label = "slot8";
             const size_t least = l1.turn->bytes();
             check(s1.turn->bytes() < least, "RAM short: the two captures differ in size");
@@ -823,6 +823,175 @@ int main() {
         put(sd, l);
         check(sd.wait_turn_save(next, {}, false, 0, std::chrono::milliseconds(20000), [] { return false; }) == TurnWait::none,
               "resume race: a save waiting out its delay is not waited for (its place still holds the conversation)");
+    }
+    {   // save-race-followups (a): turn_save_ahead - wait_turn_save's look WITHOUT the waiting: the
+        // serve loop checks it per request per turn (the wait for the save is the request's state, not
+        // a block of the loop), and the admission's wait ends when this says nothing is on its way
+        Live l;
+        l.turn(0, 3000, 51);
+        std::vector<int32_t> next = l.s.live.ids;
+        next.push_back(7);
+        SessionDir::Options o2 = so;
+        o2.dir = (dir / "ahead").string();
+        SessionDir sd(o2);
+        sd.open();
+        auto tr = std::make_shared<SessionTurnTrack>();
+        check(sd.turn_save_ahead(next, {}, false, 0) == 0, "ahead: nothing in flight, nothing to wait for");
+        // a save on its way (the writer stalled inside it): its depth is what a continuing request waits for
+        stalled = 0;
+        stall = true;
+        SessionTurnJob j;
+        j.turn = l.capture(0); j.track = tr; j.seq = 1; j.base_seq = 0; j.label = "main";
+        sd.write_turn(std::move(j));
+        for (int i = 0; i < 2000 && !stalled.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        check(stalled.load() == 1, "ahead: the save runs in the background");
+        check(sd.turn_save_ahead(next, {}, false, 0) == 3000, "ahead: a save being written is what the request waits for");
+        check(sd.turn_save_ahead(next, {}, false, 3000) == 0, "ahead: a save no deeper than what is held is not waited for");
+        std::vector<int32_t> other = l.s.live.ids;
+        other[0] ^= 1;   // (a conversation this save does not continue)
+        check(sd.turn_save_ahead(other, {}, false, 0) == 0, "ahead: ids the save does not continue are not waited for");
+        stall = false;   // (the save above lands; the block below's folder must not stall in its destructor)
+        // a save still waiting out its delay is not waited for either (its place still holds the
+        // conversation).  (the folder's constructor reads the env over the option, as the
+        // resume-delay block above: the delay comes from the env)
+        SessionDir::Options o3 = so;
+        o3.dir = (dir / "ahead-delay").string();
+        o3.turn_save_delay = std::chrono::seconds(60);
+        setenv("SAGUARO_TURN_SAVE_DELAY_S", "60", 1);
+        {
+            SessionDir sd3(o3);
+            sd3.open();
+            auto tr3 = std::make_shared<SessionTurnTrack>();
+            SessionTurnJob j3;
+            j3.turn = l.capture(0); j3.track = tr3; j3.seq = 1; j3.base_seq = 0; j3.label = "main";
+            sd3.write_turn(std::move(j3));
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            check(sd3.turn_save_ahead(next, {}, false, 0) == 0, "ahead: a save waiting out its delay is not waited for");
+        }
+        setenv("SAGUARO_TURN_SAVE_DELAY_S", "0", 1);
+        // the save lands: the folder holds it, nothing to wait for any more
+        stall = false;
+        sd.flush();
+        check(sd.turn_save_ahead(next, {}, false, 0) == 0, "ahead: a landed save is in the folder, not waited for");
+        check(sd.best_tokens(next, {}, false) == 3000, "ahead: ... and the folder continues the prompt");
+    }
+    {   // save-race-followups (b): a pre-read (the reader pool's fetch_run) must not make the writer
+        // drop a queued delta (REPORT-save-race-read finding 4): the delta's file is being read (its
+        // entry is loading) when the writer reaches the delta - the writer waits for the read and the
+        // delta lands on it, instead of "its file is gone or in use", the track broken and the
+        // request's wait ending "it did not land"
+        Live l;
+        l.turn(0, 3000, 61);
+        auto tr = std::make_shared<SessionTurnTrack>();
+        SessionDir::Options o2 = so;
+        o2.dir = (dir / "preread-delta").string();
+        o2.fetch_threads = 1;
+        std::atomic<bool> reading{false}, gate{false};
+        o2.read_block = [&](const std::string&, bool begin) {
+            if (begin) {
+                reading = true;
+                for (int i = 0; i < 10000 && !gate.load(); ++i)   // the read holds the file (its entry stays loading)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        };
+        SessionDir sd(o2);
+        sd.open();
+        // turn 1 lands: the file exists
+        SessionTurnJob j1;
+        j1.turn = l.capture(0); j1.track = tr; j1.seq = 1; j1.base_seq = 0; j1.label = "slot0";
+        sd.write_turn(std::move(j1));
+        sd.flush();
+        check(sd.files() == 1 && tr->saved_tokens.load() == 3000, "preread delta: the first turn is on disk");
+        // the conversation goes on; its delta is queued (due) while the writer is stalled inside
+        // another conversation's parked write
+        l.turn(2900, 3400, 61);
+        const SavedConversation turn2 = l.s;
+        Live other;
+        other.turn(0, 1500, 62);
+        sd.write(std::make_shared<SavedConversation>(other.s));   // queued behind write_delay
+        stalled = 0;
+        stall = true;
+        sd.expedite();   // the parked write starts now: the writer stalls inside it
+        for (int i = 0; i < 2000 && !stalled.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        check(stalled.load() == 1, "preread delta: the writer is stalled inside the parked write");
+        SessionTurnJob j2;
+        j2.turn = l.capture(2900); j2.track = tr; j2.seq = 2; j2.base_seq = 1; j2.label = "slot0";
+        check(j2.turn->delta(), "preread delta: the second turn's save is a delta");
+        sd.write_turn(std::move(j2));   // due (no delay), queued behind the stalled write
+        // the request's pre-read of the conversation's file starts: the reader pool marks it loading
+        std::vector<int32_t> next = turn2.live.ids;
+        auto jf = sd.submit_fetch(next, false);
+        for (int i = 0; i < 2000 && !reading.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        check(reading.load(), "preread delta: the pre-read holds the file");
+        // the writer reaches the delta while the file is read: it must wait for the read, not drop it
+        stall = false;   // the parked write finishes; the writer takes the delta
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        check(!tr->broken.load() && tr->saved_tokens.load() == 3000,
+              "preread delta: the delta is not dropped while its file is read");
+        check(!heard("skipped: its file is gone or in use"), "preread delta: no drop is said");
+        gate = true;     // the read finishes: the delta lands on the file
+        jf->wait();
+        sd.flush();
+        check(!tr->broken.load() && tr->saved_tokens.load() == 3400 && sd.files() == 2 && file_is(tr->path, turn2),
+              "preread delta: the delta waits for the read and lands on the same file");
+        check(jf->image && jf->image->live.ids.size() == 3000,
+              "preread delta: the pre-read carries what the file held when it was read");
+    }
+    {   // save-race-followups (c): the main context's GEN path's wait, at the shape it now runs -
+        // a new conversation's first save on its way (no file exists yet: best_tokens is 0, the
+        // prompt would read from 0 while its own save lands behind it).  The request waits for the
+        // save and continues from it; given up (the limit passes with the save still on its way),
+        // nothing is on disk yet and the prompt is read - the save still lands behind it.
+        Live l;
+        l.turn(0, 2000, 71);
+        std::vector<int32_t> next = l.s.live.ids;
+        next.push_back(7);
+        SessionDir::Options o2 = so;
+        o2.dir = (dir / "gen-first-save").string();
+        SessionDir sd(o2);
+        sd.open();
+        auto tr = std::make_shared<SessionTurnTrack>();
+        stalled = 0;
+        stall = true;
+        SessionTurnJob j;
+        j.turn = l.capture(0); j.track = tr; j.seq = 1; j.base_seq = 0; j.label = "main";
+        sd.write_turn(std::move(j));
+        for (int i = 0; i < 2000 && !stalled.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        check(sd.files() == 0, "gen first save: the first save's file does not exist yet");
+        int64_t t = 0;
+        check(!sd.fetch(next, {}, false, 0, t), "gen first save: a fetch before it lands finds nothing");
+        check(sd.wait_turn_save(next, {}, false, 0, std::chrono::milliseconds(20000), [&] {
+                  if (stall.exchange(false)) return true;   // (the save lands on the first step)
+                  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                  return true;
+              }) == SessionDir::TurnWait::over, "gen first save: the request waits for the save");
+        stall = false;
+        sd.flush();
+        auto got = sd.fetch(next, {}, false, 0, t);
+        check(got && t == 2000 && same(l.s, *got), "gen first save: it continues from every token the save holds");
+        // given up: the limit passes with the save still on its way
+        Live l2;
+        l2.turn(0, 2500, 72);
+        std::vector<int32_t> next2 = l2.s.live.ids;
+        next2.push_back(7);
+        stalled = 0;
+        stall = true;
+        SessionTurnJob j2;
+        j2.turn = l2.capture(0); j2.track = std::make_shared<SessionTurnTrack>(); j2.seq = 1; j2.base_seq = 0;
+        j2.label = "main";
+        sd.write_turn(std::move(j2));
+        for (int i = 0; i < 2000 && !stalled.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        check(sd.wait_turn_save(next2, {}, false, 0, std::chrono::milliseconds(60), [] {
+                  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                  return true;
+              }) == SessionDir::TurnWait::gave_up, "gen first save: the limit passes, the request gives up");
+        t = 0;
+        check(!sd.fetch(next2, {}, false, 0, t, nullptr, true),
+              "gen first save: given up, nothing is on disk yet - the prompt is read");
+        stall = false;
+        sd.flush();
+        got = sd.fetch(next2, {}, false, 0, t);
+        check(got && t == 2500, "gen first save: the save given up on still lands");
     }
     fs::remove_all(dir);
     std::printf("turn_save_test: %d checks passed\n", checks);

@@ -22,6 +22,10 @@ the compiled pick against the engine's lookups):
     compiled one) answers today's selection - and for the defaults half, every row of
     runtime/tuning/qfn.toml records the class the registry classifies its target to, and the
     classes with no row today (rdna2, the apple ones) get none from the registry either;
+  * the GLM merge's two prompt ops (glm_prompt_attn / glm_prompt_experts; P7 GLM kernels merge,
+    DESIGN-p7-glm-kernels §3.2 / §5 unit 1): the same pick-over-data answers today's GLM
+    selection on the gate cards (mangonel sm_75 -> tc attn + dp4a experts, mortar gfx1201 ->
+    wmma2 attn + rdna4_fused experts) and on the fallback classes;
   * the fat-binary target list (PLAN item 2: "the build's CUDA/HIP target list comes from the
     registry's capability classes (sm_60..current, gfx11/12), so an untested card in a supported
     class gets the class's kernels"): the header's and cmake/kernel_targets_generated.cmake's
@@ -241,6 +245,107 @@ class PickTableTests(unittest.TestCase):
                 classified.add(cls)
         for cid in ("amd.rdna2", "apple7", "apple8", "apple9"):
             self.assertNotIn(cid, classified, f"today no row fires on {cid} - the registry adds none")
+
+
+class GlmPickTableTests(unittest.TestCase):
+    """P7 GLM kernels merge (A9 2.1; DESIGN-p7-glm-kernels §3.2 / §5 unit 1): the merge's two
+    GLM prompt ops answer today's selection on the gate cards - the registry's GLM half is pinned
+    here the way the QFN half is pinned by PickTableTests above.  The env A/Bs the ops replace
+    (SAGUARO_GLM_MLA_WMMA / SAGUARO_GLM_MLA_F16 / SAGUARO_GLM_PREFILL_ATTN / SAGUARO_PF_WMMA)
+    stay until the GLM port wires pick() (R7), so the pins are the DEFAULTS the selection code
+    lands on today (glm_prefill.cu's mla_attn_path / moe_wmma_on, glm_batch.cu's tc_ok and
+    mla_wmma2_arch probes, moe_fused_rdna4.cu's gfx12 gate)."""
+
+    def setUp(self):
+        self.variants = header_variants(read(HEADER))
+        self.tree = tree_classes()
+        self.caps_of = {cid: caps_bits(cls) for cid, cls in self.tree.items()}
+
+    def pick(self, op, class_id):
+        v = py_pick(op, "", class_id, self.variants, self.caps_of)
+        self.assertIsNotNone(v, f"{op} on {class_id}: the registry answers no pick at all")
+        return v
+
+    def test_sm75_mangonel(self):
+        # Tesla T4 (sm_75, nv.c75): today the prompt attention runs the FP16 tensor-core kernel
+        # (glm_batch.cu's tc_ok probe: major >= 7) and the expert products are MMQ's dp4a ones;
+        # the registry answers the same (the design's unit-1 test line: sm_75 -> tc/f32 attn,
+        # mmq/dp4a experts).
+        self.assertEqual(GR.classify_cc(7, 5), "nv.c75")
+        v = self.pick("glm_prompt_attn", "nv.c75")
+        self.assertFalse(v[5], "sm_75 picks the FP16 TC attention, not the portable F32 kernel")
+        self.assertTrue(v[2] & (1 << TS.CAPS.index("mma_f16")), "the pick needs mma_f16 (the tc path)")
+        self.assertEqual(v[4], "cuda", "the tc attention is CUDA's")
+        e = self.pick("glm_prompt_experts", "nv.c75")
+        self.assertFalse(e[5], "sm_75 picks the dp4a expert path, not the portable MMQ wrapper")
+        self.assertTrue(e[2] & (1 << TS.CAPS.index("dp4a")), "the pick needs dp4a")
+        self.assertNotEqual(e[3], "nv.c70", "the Volta grouped-WMMA experts do not run on Turing")
+
+    def test_gfx1201_mortar(self):
+        # Radeon AI PRO R9700 (gfx1201, amd.rdna4): today the prompt attention defaults to
+        # wmma2 (mla_wmma2_arch's c==1) and the experts to the RDNA4 fused int8-WMMA MoE at
+        # GLM's geometry (rdna4::available()); the registry answers the same (the design's
+        # unit-1 test line: gfx1201 -> wmma2 attn, rdna4_fused experts).
+        self.assertEqual(GR.classify_gfx("gfx1201"), "amd.rdna4")
+        v = self.pick("glm_prompt_attn", "amd.rdna4")
+        self.assertFalse(v[5], "gfx1201 picks the WMMA2 attention")
+        self.assertTrue(v[2] & (1 << TS.CAPS.index("wmma_gfx12")), "the pick needs wmma_gfx12")
+        self.assertFalse(v[2] & (1 << TS.CAPS.index("wmma_gfx11")), "not the gfx11 (f16q) variant")
+        e = self.pick("glm_prompt_experts", "amd.rdna4")
+        self.assertFalse(e[5], "gfx1201 picks the RDNA4 fused experts")
+        self.assertTrue(e[2] & (1 << TS.CAPS.index("wmma_gfx12")), "the fused experts need wmma_gfx12")
+
+    def test_sm61_p40(self):
+        # Tesla P40 (sm_61, nv.c61): Pascal has no tensor cores and no WMMA - the attention is
+        # the F32 kernel today (glm_batch.cu: "Pascal (sm_6x): no tensor cores - mla_attn takes
+        # the F32 kernel there") and the expert products are dp4a's (the design's "dp4a for
+        # sm_61"); the registry answers the same.
+        self.assertEqual(GR.classify_cc(6, 1), "nv.c61")
+        self.assertTrue(self.pick("glm_prompt_attn", "nv.c61")[5], "sm_61: F32 attention (portable)")
+        e = self.pick("glm_prompt_experts", "nv.c61")
+        self.assertFalse(e[5], "sm_61 picks the dp4a expert path")
+        self.assertTrue(e[2] & (1 << TS.CAPS.index("dp4a")), "the pick needs dp4a")
+
+    def test_volta_grouped_wmma_is_exact_class(self):
+        # The PF_WMMA experts (fp16_tc) are Volta-only today (moe_wmma_on probes major==7 and
+        # minor==0; "Turing and newer run MMQ on the int8 tensor cores, where the FP16 tiles are
+        # not measured") and opt-in (SAGUARO_PF_WMMA, default MMQ) - the variant is pinned to its
+        # exact class, so sm_70 is the only class that answers it and sm_75+ never do.
+        self.assertEqual(GR.classify_cc(7, 0), "nv.c70")
+        e = self.pick("glm_prompt_experts", "nv.c70")
+        self.assertFalse(e[5], "sm_70 answers the grouped-WMMA variant")
+        self.assertEqual(e[3], "nv.c70", "the variant runs only on its exact class")
+        self.assertEqual(self.pick("glm_prompt_experts", "nv.c75")[3], "",
+                         "sm_75 answers no exact-class variant")
+
+    def test_rdna2_takes_the_f32_attention_whatever_is_asked(self):
+        # RDNA2 (gfx1036, amd.rdna2) declares none of the twelve: today it takes the F32 kernel
+        # whatever SAGUARO_GLM_PREFILL_ATTN asks (glm_prefill.cu's comment) and MMQ runs the
+        # experts; the registry answers the same - both ops' portable variants.
+        self.assertEqual(GR.classify_gfx("gfx1036"), "amd.rdna2")
+        self.assertTrue(self.pick("glm_prompt_attn", "amd.rdna2")[5], "rdna2: F32 attention")
+        self.assertTrue(self.pick("glm_prompt_experts", "amd.rdna2")[5], "rdna2: MMQ experts")
+
+    def test_gfx11_default_is_f16q(self):
+        # The gfx11 parts (gfx1100-1102, amd.rdna3) default to f16q today (mla_wmma2_default's
+        # c==2 -> F16Q); the registry answers the same.  (gfx1151's wmma2 default is the
+        # documented class-level abstraction: amd.rdna35 declares wmma_gfx11 only, and a
+        # class-level pick cannot split gfx1150 from gfx1151 - the generator's note records it.)
+        self.assertEqual(GR.classify_gfx("gfx1100"), "amd.rdna3")
+        v = self.pick("glm_prompt_attn", "amd.rdna3")
+        self.assertFalse(v[5], "gfx11 picks the f16q attention")
+        self.assertTrue(v[2] & (1 << TS.CAPS.index("wmma_gfx11")), "the pick needs wmma_gfx11")
+        self.assertTrue(self.pick("glm_prompt_experts", "amd.rdna3")[5],
+                        "the fused experts are gfx12's - gfx11 keeps MMQ")
+
+    def test_the_glm_ops_fall_back_like_every_op(self):
+        # An unknown card and a backend mismatch get the ops' portable variants - the same
+        # fallback contract as the QFN ops (never an abort).
+        for op in ("glm_prompt_attn", "glm_prompt_experts"):
+            v = py_pick(op, "", "", self.variants, self.caps_of)
+            self.assertTrue(v[5], f"{op}: an unknown card gets the portable kernel")
+            self.assertTrue(py_pick(op, "", "apple9", self.variants, self.caps_of)[5],
+                            f"{op}: Metal gets the portable kernel (the GLM Metal step is MU-13)")
 
 
 class TargetListTests(unittest.TestCase):

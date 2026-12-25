@@ -138,8 +138,8 @@ class Judge(unittest.TestCase):
 
 class EngineLine(unittest.TestCase):
     def test_the_engine_prints_what_the_judge_reads(self):
-        """The format string in generate.cpp, so a reworded line fails here and not as a silent NOT-RUN."""
-        src = (Path(G.__file__).resolve().parents[1] / "engines/qfn/src/program/generate.cpp").read_text(encoding="utf-8")
+        """The format string in batch_stats.hpp, so a reworded line fails here and not as a silent NOT-RUN."""
+        src = (Path(G.__file__).resolve().parents[1] / "engines/qfn/include/saguaro_qfn/obs/batch_stats.hpp").read_text(encoding="utf-8")
         fmt = src[src.index("saguaro batch: host RAM ledger:"):]
         fmt = "".join(fmt[:fmt.index("\\n\"")].split('"')[0::2])
         for spec in ("%.2f", "%d", "%zu"):

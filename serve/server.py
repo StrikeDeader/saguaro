@@ -85,7 +85,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve import admin, auth, driver, ds4_vision, errors, expert_counters, families, file_cache, gpu_map, hy4_vision, logctx, loop_guard, mem_ledger, mm3_vision, model_api, model_pull, models, ranks, savings, turbo_live, turn_record, vision_scale  # noqa: E402
+from serve import admin, auth, driver, ds4_vision, errors, expert_counters, families, file_cache, gpu_map, hy4_vision, logctx, loop_guard, mem_ledger, mm3_vision, model_api, model_pull, models, quality, ranks, savings, turbo_live, turn_record, vision_scale  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402  (batch-logit-bias: the slot's count bound)
 from serve.gpu_map import nvml_pids  # noqa: E402  (P11 server split: moved to gpu_map.py)
 from serve.families import glimmer, mistral5, qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing, Glimmer's ATEM piece, NemoChonk's piece)
@@ -318,6 +318,40 @@ CARD_IN_USE = "card in use by another program"
 # memory before any load (MEM-9).  A plan is a manifest read, so seconds bound it; a start that cannot get the
 # answer in that time measures nothing and starts as today.
 PLAN_NEED_QUERY_S = 30.0
+
+
+def _plan_json(text: str):
+    """The memory plan's JSON out of an engine's `--plan --json` answer: the whole stdout when it is one document,
+    else the first line that decodes to a plan - a warning or a log line beside the answer does not hide it.  None
+    when there is no plan in there."""
+    try:
+        whole = json.loads(text or "")
+    except ValueError:
+        whole = None
+    if isinstance(whole, dict) and "devices" in whole:
+        return whole
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict) and "devices" in value:
+            return value
+    return None
+
+
+def _plan_mib(value):
+    """A plan figure as whole MiB (its `*_bytes` field, or a `*_mib` one the answer already carries), or None when
+    it is not a number."""
+    if value is None:
+        return None
+    try:
+        return int(int(value) >> 20)
+    except (TypeError, ValueError):
+        return None
 
 
 def text_file_limit(context: int) -> int:
@@ -3994,6 +4028,9 @@ def ik2_lt_store(cfg: dict) -> Path | None:
 DELETED_ENV_NAMES = {
     "SAGUARO_ALLOWED_HOSTS": "nothing reads it; this server reads no \"allowed_hosts\" key either (SETTINGS.md)",
     "SAGUARO_DROP_CACHE_ON_EXIT": "nothing reads it; the start's cache hint names the drop_caches command",
+    "SAGUARO_GLM_BESIDE_STREAM": "pinned to on: a prompt read beside a decode under --kv-streaming always takes "
+                                 "the read's own host copies and residency maps (the engine's opt-out is deleted; "
+                                 "read-beside is the host's decision now)",
     "SAGUARO_GLM_CPU_PIN": "the CPU lane pins itself: Linux hosts with two NUMA nodes or more, left to the OS otherwise",
     "SAGUARO_GLM_KDA_GRAPH": "pinned to the compiled default: GLM decode graphs on in CUDA builds unless "
                              "SAGUARO_GLM_DEFER_CPU is set, off in HIP builds",
@@ -4682,6 +4719,9 @@ class Service:
         #                                                  ("Q8_0"); None: this server does not say (the page's old text)
         self.supervisor = None                           # (llama-swap: it owns starts, stops, switches and configs)
         self.unknown_names = set()                       # (F11: model names no installed model has, logged once each)
+        self.preserve_thinking_ignored = set()           # (PLAN-nc-preserve-thinking: the preserve_thinking modes
+                                                         #  this model's renderer ignores, one log line each - never
+                                                         #  silence; /health names the modes it honours)
         self.engine_stale = None                         # (a git pull since the build: the engine does not match
                                                          #  this version's source - /health and About say so; a
                                                          #  supervised start never compiles, it only warns)
@@ -4703,8 +4743,8 @@ class Service:
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
         self._start_failure = None                       # (F2: (monotonic, why) of the last failed start: the
                                                          #  back-off and the 503's reason read it, ensure_engine)
-        self._plan_need_key = None                       # (MEM-9: the spawn command the cached plan need was asked
-        self._plan_need = None                           #  of; its answer in MiB, None when the engine has no --plan)
+        self._plan_need_key = None                       # (MEM-9: the spawn command the cached plan answer was asked
+        self._plan_need = None                           #  of; its per-card must-stay need in MiB, None with no --plan)
         self.vision_held = False                         # the elastic QFN encoder holds VRAM the expert cache gave it
         self.last_image_at = 0.0                         # when an image turn last ended (that encoder's idle stop)
         self._vision_enc = threading.Lock()              # the encode region of an encoder that runs beside the
@@ -4948,6 +4988,18 @@ class Service:
               + (f" for key '{label}'" if label is not None else " (no key: the server's rank ceiling)"),
               flush=True)
 
+    def _note_preserve_thinking_ignored(self, mode):
+        """PLAN-nc-preserve-thinking step 3: a preserve_thinking this model's renderer does not honour is never
+        silence - one log line per server run per mode (the F11 unknown_names pattern: a bounded set under the
+        status lock), naming the model and the modes it does honour; /health carries the same list."""
+        with self.status_lock:
+            first = mode not in self.preserve_thinking_ignored and len(self.preserve_thinking_ignored) < 16
+            if first:
+                self.preserve_thinking_ignored.add(mode)
+        if first:
+            print(f"[saguaro] preserve_thinking {mode!r} is ignored by {self.model}: this model's renderer honours "
+                  f"{', '.join(self.template.preserve_thinking_modes)} only", flush=True)
+
     def _note_prio(self, level: int, out_tokens, decode_ms, read_tokens, read_ms, wait_ms=None) -> None:
         """P4 step 4: book a finished request into its queue level's tally (written/decode tok/s, read tok/s and read
         time, and its queue wait), so the 8-agent test can split the night's tally by priority.  `level` is the
@@ -5142,74 +5194,176 @@ class Service:
                 self.fifo.set_capacity(places)
             print("[saguaro] the engine is running again", flush=True)
 
-    def _plan_need_mib(self):
-        """The load's memory need in MiB, from the engine's `--plan --json` when it answers one (the plan's figure
-        for what a load requires, without loading); None when it does not - today's start measures nothing.  Asked
-        once per spawn command (the answer is cached; a context change rewrites the command and asks again)."""
+    # ---- MEM-9 (the unloaded clause) / D-038: the card's free memory against the load's plan need -----------
+    #
+    # The question is the setup's own (saguaro.py's plan_verdict): the engine's `--plan` with the model config's
+    # `--settings-file` and the config's own cards in the environment - the spawn's env IS the engine's, so the
+    # CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES in it name the cards the plan answers for.  Asking only
+    # `--plan --json` (what this server did) is exit 2 on the real Qwen engine ("--plan needs --settings-file
+    # <config>"), the need stays unknown and the wait never starts (ref/finding.txt 1); the tests passed because
+    # the stand-in answered in the shape the server expected.
+    #
+    # What is compared is each card's MUST-STAY bytes - `devices[].must_bytes`, planner.hpp's DeviceLine::must:
+    # the weights' share and, on card 0, the vision loan - against that card's free memory.  The experts are NOT
+    # in it and are never waited for: planner.hpp sizes them into whatever the need leaves (DeviceLine::
+    # expert_vram), so a figure that grew with the room would make a healthy machine wait for ever.  A card the
+    # plan says can never hold its must (the must over the card's own capacity) is not waited for either: the
+    # start's own line speaks (D-041 - over-allocation is reported, never refused).
+    #
+    # Free memory counts what THIS server's own engine gives back (its pid's bytes come off the used figure):
+    # an idle unload's engine is gone but the driver may still list its memory, and that is ours, not foreign.
+    # (Only the engine's: a resident picture encoder holds its VRAM for good, and counting it would hide a card
+    #  that really is short.)
+
+    def _settings_file_of(self, spawn):
+        """The model config's path the engine is spawned with (`--settings-file <path>`: CFG-1's argv,
+        tools/settings_schema.py's qfn_settings_args), or None - the command names no config for the plan to read."""
+        args = [str(a) for a in (spawn[1] or [])]
+        for i, a in enumerate(args[:-1]):
+            if a == "--settings-file":
+                return args[i + 1]
+        return None
+
+    def _plan_cards(self):
+        """The load's per-card MUST-STAY need in MiB - [{"id", "must_mib", "cap_mib"}] - from the engine's
+        `--plan --settings-file <config> --json`; None when there is nothing to measure against (no --plan, no
+        settings file, an engine that could not run, an answer with no per-card must): today's start.  Asked once
+        per spawn command (the answer is cached; a context change rewrites the command and asks again)."""
         spawn = getattr(self.engine, "spawn", None)
         if not spawn:
             return None
         key = repr(spawn)
         if self._plan_need_key != key:
-            self._plan_need_key, self._plan_need = key, self._ask_plan_need_mib(spawn)
+            self._plan_need_key, self._plan_need = key, self._ask_plan_cards(spawn)
         return self._plan_need
 
-    def _ask_plan_need_mib(self, spawn) -> int | None:
-        """The engine's `--plan --json` answer as the load's need in MiB (`need_mib`, or `need_bytes`), or None:
-        no plan mode, it could not run, or its answer carries no need.  The engine's own environment and folder,
-        as its start gets them."""
-        exe, _args, cwd, _log, env = spawn[0], spawn[1], spawn[2], None, spawn[4] if len(spawn) > 4 else None
+    def _ask_plan_cards(self, spawn):
+        """The engine's plan answer as the per-card must-stay need, or None: no plan mode, no settings file, it
+        could not run, or its answer carries no per-card must (a planner from before `must_bytes`: no wait).  The
+        engine's own environment and folder, as its start gets them - the cards in it are the config's cards."""
+        exe, cwd, _log = spawn[0], spawn[2], None
+        env = spawn[4] if len(spawn) > 4 else None
+        cfg = self._settings_file_of(spawn)
+        if not cfg:
+            return None                      # (the engine's --plan needs the config: exit 2 without it)
         kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
         try:
             # stdin is not the server's: the plan is a one-shot question, and a program that reads its stdin (the
             # test fakes that answer every flag by serving) would sit on it until the timeout
-            r = subprocess.run([str(exe), "--plan", "--json"], cwd=cwd or None, env=env, stdin=subprocess.DEVNULL,
-                               capture_output=True, text=True, timeout=PLAN_NEED_QUERY_S, **kw)
+            r = subprocess.run([str(exe), "--plan", "--settings-file", str(cfg), "--json"], cwd=cwd or None,
+                               env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                               timeout=PLAN_NEED_QUERY_S, **kw)
         except (OSError, ValueError, subprocess.SubprocessError):
             return None                      # (no plan mode, or it could not run: today's start)
         if r.returncode != 0:
             return None
-        try:
-            plan = json.loads(r.stdout or "")
-        except ValueError:
+        plan = _plan_json(r.stdout or "")
+        if plan is None:
             return None
-        if not isinstance(plan, dict):
+        devices = plan.get("devices")
+        if not isinstance(devices, list) or not devices:
             return None
-        need = plan.get("need_mib")
-        if need is None and plan.get("need_bytes") is not None:
-            try:
-                need = int(plan["need_bytes"]) / (1 << 20)
-            except (TypeError, ValueError):
+        out = []
+        for d in devices:
+            if not isinstance(d, dict):
                 return None
+            must = _plan_mib(d.get("must_bytes"))
+            if must is None:
+                return None                  # (an engine whose planner has no must_bytes: no wait)
+            out.append({"id": d.get("id"), "must_mib": must, "cap_mib": _plan_mib(d.get("have_bytes"))})
+        return out or None
+
+    def _plan_card_index(self, dev_id, env):
+        """The card the telemetry reads for the plan's device `dev_id`: the engine's own numbering, mapped through
+        the CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES the spawn's environment carries (child_env: the config's
+        cards, in the order the engine stages them).  With no such variable the engine sees every card in the
+        driver's order, so its device is the card.  None when the environment names no such card."""
+        visible = []
+        for key in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"):
+            v = (env or {}).get(key)
+            if v:
+                try:
+                    visible = [int(x) for x in str(v).split(",") if str(x).strip() != ""]
+                except ValueError:
+                    return None              # (a list this cannot read: no card to measure against)
+                break
         try:
-            need = int(need)
+            d = int(dev_id)
         except (TypeError, ValueError):
             return None
-        return need if need > 0 else None
+        if d < len(visible):
+            return visible[d]
+        return d if not visible else None
 
-    def _card_free_mib(self):
-        """The cards' free memory in MiB from the telemetry the server already has (the Monitor's readings: total
-        minus used, summed over the engine's cards); None when the telemetry cannot say (no readings, no card, a
-        Mac's unified memory): today's start measures nothing."""
+    def _own_gpu_pids(self) -> set:
+        """The pids of this server's own GPU processes whose memory comes back: the model's engine WHILE its proc
+        object lives - the case the count-back reaches is an engine that ended badly and lingers (a crashed engine
+        the driver may still list memory for; that memory is ours, MEM-9: foreign is another program's).  A clean
+        idle unload is not one: close() clears the proc, so the next request's check finds no pid and simply waits
+        out the driver's release (seconds) - the safe, self-healing direction, the memory not being free until the
+        driver gives it back.  The picture encoder is NOT one: a resident encoder holds its VRAM for good, so
+        counting it would hide a card that really is short."""
+        pids = set()
+        pid = getattr(getattr(getattr(self, "engine", None), "proc", None), "pid", None)
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            pids.add(pid)
+        return pids
+
+    def _cards_free_mib(self):
+        """{card index: (free MiB, total MiB)} from the telemetry's own card readings - the Monitor's map of a GPU's
+        source - with this server's own engine's bytes counted as free (it gives the memory back).  None when the
+        telemetry cannot say (no card readings, no GPU, a Mac's unified memory): today's start measures nothing."""
         now = getattr(getattr(self, "telemetry", None), "now", None) or {}
-        total, used = now.get("gpu_mem_total"), now.get("gpu_mem_used")
-        if not isinstance(total, (int, float)) or not isinstance(used, (int, float)):
+        cards = now.get("vram")
+        if not isinstance(cards, list) or not cards:
             return None
-        return int((total - used) >> 20)
+        ours = self._own_gpu_pids()
+        out = {}
+        for c in cards:
+            if not isinstance(c, dict):
+                return None
+            used, total, index = c.get("used"), c.get("total"), c.get("index")
+            if not isinstance(used, (int, float)) or not isinstance(total, (int, float)):
+                return None
+            if not isinstance(index, int) or isinstance(index, bool):
+                return None
+            procs = c.get("procs") if isinstance(c.get("procs"), dict) else {}
+            for pid in ours:
+                held = procs.get(pid)
+                if isinstance(held, int) and not isinstance(held, bool) and held > 0:
+                    used -= held
+            out[index] = (int((total - used) >> 20), int(total >> 20))
+        return out or None
 
     def _check_card_room(self):
-        """MEM-9 (the unloaded clause) / D-038, before any load: the card's free memory against the load's plan
-        need.  Not enough - a foreign process holds the memory (the model is unloaded, so what it holds is not
-        ours): CardInUse.  No load is attempted while it holds (the game wins); the request waits and the load
-        starts by itself when the memory frees.  Without a plan need or a free-memory reading there is nothing to
-        measure against: today's start."""
-        need = self._plan_need_mib()
-        if need is None:
+        """MEM-9 (the unloaded clause) / D-038, before any load: every card's free memory against the load's
+        must-stay need on it, card by card.  Short - a foreign process holds the memory (the model is unloaded, so
+        what it holds is not ours): CardInUse.  No load is attempted while it holds (the game wins); the request
+        waits and the load starts by itself when the memory frees.  Without a plan need or a free-memory reading
+        there is nothing to measure against: today's start."""
+        cards = self._plan_cards()
+        if not cards:
             return
-        free = self._card_free_mib()
-        if free is None or free >= need:
+        free = self._cards_free_mib()
+        if not free:
             return
-        raise CardInUse(f"the card has {free} MiB free and the load needs {need} MiB: {CARD_IN_USE}")
+        spawn = getattr(self.engine, "spawn", None) or ()
+        env = spawn[4] if len(spawn) > 4 else None      # (the engine's own environment: the config's cards in it)
+        short = []
+        for c in cards:
+            idx = self._plan_card_index(c["id"], env)
+            reading = free.get(idx)
+            if reading is None:
+                return                       # (a card the telemetry does not read: nothing to measure against)
+            card_free, card_total = reading
+            if (c["cap_mib"] is not None and c["must_mib"] > c["cap_mib"]) or c["must_mib"] > card_total:
+                continue                     # (this card can never hold it: the start's own line speaks)
+            if card_free < c["must_mib"]:
+                short.append((idx, card_free, c["must_mib"]))
+        if not short:
+            return
+        idx, card_free, must = min(short, key=lambda x: x[2] - x[1])
+        raise CardInUse(f"card {idx} has {card_free} MiB free and the load needs {must} MiB of it: {CARD_IN_USE}")
 
     def _ensure_engine(self, cancel, stat):
         """ensure_engine from a request's turn (Service._answer), with MEM-9 / D-038's wait: a start that finds the
@@ -5540,6 +5694,13 @@ class Service:
         cfg = models.read(Path(self.config_path))
         return {**models.turbo_info(cfg), "engine": True, "restarts": restarts,
                 "restarting": getattr(self, "model_restart", None)}
+
+    def quality_info(self) -> dict:
+        """The "Speed and accuracy" page (PLAN-settings-quality-page-1): the rounding/Turbo table
+        (config/quality.toml, gated by tools/quality_check.py) with this server's values and card class
+        (serve/quality.py).  Read-only - changing a value from the page is part 2; the rows say where to
+        set it."""
+        return quality.info(self)
 
     def set_turbo(self, on: bool) -> dict:
         """Turbo on or off.  The engine's part (models.turbo_enable / turbo_disable: the context, the expert skipping, the
@@ -6758,6 +6919,15 @@ class Service:
         if self.default_effort and "reasoning_effort" not in kwargs and "enable_thinking" not in kwargs:
             kwargs = {**kwargs, **(deepseek_effort_kwargs(self.default_effort) if getattr(self.template, "deepseek", False)
                                   else effort_kwargs(self.default_effort))}   # the run config's thinking level
+        # PLAN-nc-preserve-thinking step 3: a preserve_thinking this model's renderer does not honour is never
+        # silence - one log line per server run per mode (_note_preserve_thinking_ignored) and the mode out of the
+        # kwargs (render() falls back to keeping for it either way; the templates that read the switch are told the
+        # false or get the reasoning dropped there, the rest would take the word for what it is not).  /health
+        # names the modes this run honours.
+        mode = kwargs.get("preserve_thinking")
+        if mode is not None and mode not in self.template.preserve_thinking_modes:
+            self._note_preserve_thinking_ignored(mode)
+            kwargs = {k: v for k, v in kwargs.items() if k != "preserve_thinking"}
         prefill = ""
         if force is not None and tools:
             # GLM's form opens with the tool's name, Qwen's with <function=NAME>, DeepSeek's DSML with its calls block
@@ -8608,7 +8778,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
     total, rounds, done = 0, 0, None
     messages = list(messages)
     while True:
-        text, reasoning, calls, own_calls = [], [], [], 0
+        text, reasoning, calls, own_calls, cut = [], [], [], 0, False
         with contextlib.closing(svc.run(ids, thinking, parse_tools, max_new, sampling, cancel)) as _inner:
             # (closed on any exit: Python 3.12 ran the inner STOP + drain only when the outer one was freed)
             for kind, x in _inner:
@@ -8623,6 +8793,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                             yield "mcp", {"event": "start", "id": call.id, "name": call.name}
                         elif ev.kind == "tool_call":
                             calls.append(call)
+                            cut = cut or not ev.complete     # the output limit cut this call off: the parser says so
                         continue                             # its argument pieces are not streamed to the client
                     if ev.kind == "tool_call":
                         own_calls += 1
@@ -8632,7 +8803,10 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                         reasoning.append(ev.text)
                 yield kind, x
         total += done["completion_tokens"]
-        run_them = calls and not own_calls and done["finish"] == "stop" and not cancel.is_set()
+        # a whole answer's calls run at "stop" as always; at "length" (the output limit fell right after them) they
+        # run too when the parser closed every one of them - a call the limit cut off (cut) means neither runs
+        run_them = (calls and not own_calls and not cancel.is_set()
+                    and (done["finish"] == "stop" or (done["finish"] == "length" and not cut)))
         if run_them and rounds >= max_rounds:
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
             run_them = False
@@ -10187,6 +10361,11 @@ def make_handler(svc: Service):
                                   **({"thinking_levels": levels} if levels else {}),
                                   # the web chat sends past answers' thinking back (a Qwen3.x template keeps it)
                                   "history_thinking": bool(getattr(svc.template, "keeps_thinking", False)),
+                                   # PLAN-nc-preserve-thinking step 3: the preserve_thinking modes this run honours
+                                   # (chat_template_kwargs {"preserve_thinking": ...}); the rest are logged once
+                                   # and ignored, never silence
+                                   "preserve_thinking": list(getattr(svc.template, "preserve_thinking_modes",
+                                                                      ("keep",))),
                                   "capabilities": svc.capabilities(), "supervisor": svc.supervisor,
                                   "engine_stale": svc.engine_stale,
                                   # PLAN-ctx-overalloc-notice: whether this run's context is over-allocated (the
@@ -10231,6 +10410,12 @@ def make_handler(svc: Service):
                                      # anyway is refused (check_request's 400)
                                      "available": svc.turbo_available(),
                                      **({"supported": False} if svc.no_live_turbo() else {})})
+            elif path == "/api/quality":
+                # the "Speed and accuracy" page (PLAN-settings-quality-page-1): the rounding/Turbo table
+                # (config/quality.toml) with this server's values and card class - read-only; changing a
+                # value from the page is part 2 (the rows say where to set it)
+                if self._authorized():
+                    self._json(200, svc.quality_info())
             elif path == "/api/models":
                 # the Models page: the configs the setup wrote, the running one, each one's engine settings
                 if self._authorized():

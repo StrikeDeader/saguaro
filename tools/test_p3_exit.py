@@ -867,15 +867,15 @@ class Mu1Quiet(unittest.TestCase):
 
     def test_a_warn_storm_of_posted_asks_still_reaches_the_quiet_point(self):
         # the MAC NOTE (PLAN-p3-mu1-quiet-point): macOS can sit in warn for 10 min posting asks every 2 s that
-        # the drain declines - a posted ask (mem.pressure_mac_give) is not movement, so the storm never voids
+        # the drain declines - a posted ask (mem.pressure_mac_ask) is not movement, so the storm never voids
         # the point: the wait stays bounded and the point passes on the steady footprint (counting posted asks
         # would burn the bound and FAIL every point - a timing failure the method exists to eliminate)
         clock = self.Clock(self.LM)
 
         def storm_log():
             # the monitor posts an ask at every read (the same-level window is 2 s): the storm never stops
-            return self.log_text([(clock.t, "mem.pressure_mac_give{level=warn,bytes=1500000000,"
-                                             "pool_used=14000000000,given_total=1500000000}")])
+            return self.log_text([(clock.t, "mem.pressure_mac_ask{level=warn,bytes=1500000000,"
+                                             "pool_used=14000000000,asked_total=1500000000}")])
 
         s = MQ.take_point("at-load", read_log=storm_log, read_footprint=lambda: 20585.0,
                           read_ledger=lambda: (20566.0, {}), read_gap=lambda: 19.7,
@@ -958,8 +958,8 @@ class Mu1Quiet(unittest.TestCase):
                    # the MAC NOTE (PLAN-p3-mu1-quiet-point): the quiet detector counts only gives that RAN,
                    # not asks posted - the drain's ran give is mem.unified_give (above); the monitor's
                    # posted-ask line is NOT movement (a warn storm posts it every 2 s while the drain declines)
-                   "mem.pressure_mac_give{level=warn,bytes=1500000000,pool_used=14000000000,"
-                   "given_total=1500000000}"):
+                   "mem.pressure_mac_ask{level=warn,bytes=1500000000,pool_used=14000000000,"
+                   "asked_total=1500000000}"):
             self.assertFalse(MQ.MOVE_RE.search(ln), ln)
 
     def test_parse_gap_walks_the_metrics_body(self):

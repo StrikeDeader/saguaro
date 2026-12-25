@@ -1249,12 +1249,14 @@ uint64_t Glm5Model::seq_layout(int64_t ctx, SeqCtx& c) const {
     return c.bytes;
 }
 
-// SAGUARO_GLM_SEQS=<n> (1..8): n - 1 more state arenas on this part, zeroed - each for SAGUARO_GLM_SEQ_CTX tokens
-// (default: the engine's context; at least 8320, at most the context).  Called by load_pack right after the first
-// arena, so the expert pool is sized from what is left.
+// SAGUARO_GLM_SEQS=<n> (1 or more; the engine's 8-cap is gone, PLAN-p7-glm-port-1): n - 1 more state arenas
+// on this part, zeroed - each for SAGUARO_GLM_SEQ_CTX tokens (default: the engine's context; at least 8320,
+// at most the context).  The bound is the runtime's admission's, not the engine's; a card that cannot back
+// the arenas says so below.  Called by load_pack right after the first arena, so the expert pool is sized
+// from what is left.
 bool Glm5Model::seq_alloc_arenas(std::string& err) {
     const char* v = getenv("SAGUARO_GLM_SEQS");
-    const int n = v ? std::max(1, std::min(8, std::atoi(v))) : 1;
+    const int n = v ? std::max(1, std::atoi(v)) : 1;
     if (n <= 1) return true;
     int64_t ctx = max_ctx_;
     if (const char* c = getenv("SAGUARO_GLM_SEQ_CTX")) ctx = std::max<int64_t>(8320, std::min<int64_t>(max_ctx_, std::atoll(c)));

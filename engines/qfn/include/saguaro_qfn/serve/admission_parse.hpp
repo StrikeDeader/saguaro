@@ -18,8 +18,8 @@
 //     model/+experts/+exec split moves it; unit 13's SplitSearchState carried the same one field the same way):
 //     read_share_set writes each stage's prompt path, so the state carries a stages[i]->sp accessor and the
 //     stage count as a value (GroupPolicy's later_stages pattern);
-//   - generate.cpp's anonymous-namespace readers the moved bodies call (parse_i64_list - R13; slot_waits,
-//     lend_want, stage_covers, batch_on, pipe_inflight - main()'s own closures): they ride in the struct as
+//   - generate.cpp's readers the moved bodies call (parse_i64_list - R13, strata::config's since the map's M1;
+//     slot_waits, lend_want, stage_covers, batch_on, pipe_inflight - main()'s own closures): they ride in the struct as
 //     std::function members + a reference, one indirection later (the unit-7 pattern).
 //
 // BSlot (R51 - the map's 4.1 split, a later unit) and PfPart (R37's construction) are main()-local types, so
@@ -67,7 +67,8 @@ namespace strata::serve {
 
 /// The explicit state for the moved admission parse: the map's sketch (in_shared/in_lines, vlen_pending /
 /// vlen_reclaim_pending, bs, the adm_* slot state) plus every other local the region's [&] captured - the
-/// Options fields (Options is generate.cpp's file-local type, so the fields ride, as GroupPolicy does), the
+/// Options fields (Options was generate.cpp's file-local type when this state landed - strata::config's since the
+/// map's M1 - so the fields ride, as GroupPolicy does), the
 /// conversation table and its clock, the read-share state, the loan-coverage readers and the injected
 /// generate.cpp-local callables.  Built in main() where the region's lambdas were; the references bind the
 /// same locals the captures had, seeing every later mutation, as the captures did.  Slot and Part are
@@ -90,7 +91,8 @@ struct AdmissionParseState {
     const std::vector<uint64_t>& slot_used;               ///< each slot's last use (conv_place's LRU view)
     const std::function<bool(int)>& slot_waits;           ///< a read is queued, held or prepared for the slot (conv_place's busy)
 
-    // ---- the Options fields (Options is generate.cpp's file-local type - the fields ride, as GroupPolicy does)
+    // ---- the Options fields (Options was generate.cpp's file-local type when this state landed - strata::config's
+    // since the map's M1 - the fields ride, as GroupPolicy does)
     const int& batch_groups;                              ///< o.batch_groups: conv_place's groups (validated there)
     const bool& prefill_head_alias;                       ///< o.prefill_head_alias: adm_lend_covers/lent_reaches' alias arm
 
@@ -126,8 +128,9 @@ struct AdmissionParseState {
     std::function<bool(const Part&, int64_t, const strata::core::SessionState*)> stage_covers;   ///< a participant's K/V staging covers reads reaching `reach`
     std::function<int64_t(int64_t)> lend_want;            ///< the slots `tokens` batched prompt tokens need
 
-    // ---- generate.cpp's anonymous-namespace reader the moved parse calls (R13 - injected per the unit-7 pattern)
-    std::function<bool(const char*, std::vector<int64_t>&, std::string&)> parse_i64_list;   ///< the id list's parse (generate.cpp's, internal linkage)
+    // ---- generate.cpp's reader the moved parse calls (R13 - injected per the unit-7 pattern; strata::config's
+    // since the map's M1, external linkage - generate.cpp injects it exactly as it injected the anon-namespace one)
+    std::function<bool(const char*, std::vector<int64_t>&, std::string&)> parse_i64_list;   ///< the id list's parse (generate.cpp injects it)
 
     // ---- batch-logit-bias + PLAN-slot-cvec-honour (int-14l: their parse/decide changes onto the moved region)
     const int64_t& n_vocab;                               ///< the verifier's vocabulary (output.weight's rows): logit_bias's bound

@@ -40,7 +40,11 @@ td.log
 !/models/fake/
 !/models/nemochonk/
 !/models/nemochonk/ref/
+!/models/glm/
+!/models/qfn/
 !/models/__init__.py
+# models/ds4 is source too (the DS4 family's declaration + the Ledger route's tests, PLAN-p7-ds4-port-1)
+!/models/ds4/
 /packs/
 /mtp/
 /run-*.bat

@@ -361,6 +361,7 @@ NEUTRAL: frozenset[str] = frozenset({
        "SAGUARO_LOOKAHEAD_STATS",
     "SAGUARO_LOOKUP_CHAIN_FIXED",
     "SAGUARO_MEMORY_LIMIT_MIB",
+    "SAGUARO_METAL_CHUNK_GAP",    # (the Mac A/B's companion: the between-chunk gap - memory, not numerics; default OFF until the Mac times it)
        "SAGUARO_METAL_EXPERT_PROFILE",
     "SAGUARO_METAL_KEEP_FREE_GB",
     "SAGUARO_METAL_LEAVE_SHARE",

@@ -25,6 +25,10 @@ ALIASES = {
     "Maya-M-Derisked": ("glm", "Maya-M-Derisked"), "Maya-L": ("glm", "Maya-L"),
     "EXL3-3.05bpw": ("glm", "EXL3-3.05bpw"), "EXL3-4.05bpw": ("glm", "EXL3-4.05bpw"),
     "EXL3-sc_4.10bpw": ("glm", "EXL3-sc_4.10bpw"),
+    # (PLAN-glm-unsloth-prep A1: unsloth's UD ladder - catalogue entries, off the setup's screen until part B
+    #  passes; --model takes them by their own name)
+    "UD-IQ1_S": ("glm", "UD-IQ1_S"), "UD-IQ2_XXS": ("glm", "UD-IQ2_XXS"),
+    "UD-IQ3_XXS": ("glm", "UD-IQ3_XXS"), "UD-IQ4_XS": ("glm", "UD-IQ4_XS"),
     "DeepSeek-V4.1-Flash-1017": ("deepseek", None), "MiniMax-M3.1-Flash": ("minimax", None),
 }
 # the setup ids (new) -> (family, key, what the picker and the dashboard show)

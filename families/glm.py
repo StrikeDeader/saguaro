@@ -14,10 +14,17 @@ IDS = ()                                    # (every --model name the map does n
 
 ENGINE = {"target": "maya", "exe": "saguaro-glm", "planner": False}
 
+# A4 (PLAN-glm-unsloth-prep): the setup's default quant - the ONE constant part B flips.  Rule D-067 moves the
+# default and the first screen to unsloth's UD-IQ2_XXS when part B's KL / speed runs pass; until then the default
+# stays Maya-S-v2-IQ2_XXS and the four UD entries below stay off the setup's screen (UNLISTED): downloadable by
+# --model name and verified by sha256 like every entry, never offered, never recommended.
+DEFAULT_QUANT = "Maya-S-v2-IQ2_XXS"
+UNLISTED = ("UD-IQ1_S", "UD-IQ2_XXS", "UD-IQ3_XXS", "UD-IQ4_XS")
+
 QUANTS = {"manifest": None,                 # (the files are pinned in MODELS below, not a download.json)
           "catalog": None,
           "shown": None,
-          "default": "Maya-S-v2-IQ2_XXS"}
+          "default": DEFAULT_QUANT}
 
 VISION = {"note": "each MODELS entry's own \"vision\": the mmproj made from the official vision tower and the "
                   "tokenizer it reads its markers with (from the entry's repo / revision when it names them)"}
@@ -30,7 +37,8 @@ GLM_METAL_CONTEXTS = [8192, 32768, 65536, 131072]   # the Mac engine (maya-metal
 DEFAULT_CONTEXT = 32768
 
 PARALLEL = {"supported": True, "max": 8,
-            "why": "GLM-5.3-Flash's engine takes --parallel 1..8 and its state arenas stop at 8"}
+            "why": "the setup's menu stops at 8 (the product's ceiling until p2-concurrency-above-8); the "
+                   "engine's own 1..8 cap is gone (PLAN-p7-glm-port-1) - the runtime's admission is the bound"}
 
 BACKENDS = ("cuda", "hip", "metal")
 MIN_CC = 60                                 # Pascal and newer (the GLM path; saguaro.py MIN_CC's own note)
@@ -179,6 +187,107 @@ MODELS = {
                            "3627575df16bd152db0f3fd7e488d270b33f3a9e6c7fa3b1b8ac381faafde882",
                        "GLM-5.3-Flash-vocab.gguf":
                            "8f53cb1bd2e631c14ef413e3284735d9e53f3c508d07a6f609e705b487105912"}}},
+    # unsloth's Dynamic 3.0 ladder, the four sizes the size match against the Maya tiers names (PLAN-glm-unsloth-prep
+    # A1): UD-IQ1_S 93.1 GB (Maya-XS has no unsloth match - their smallest is this), UD-IQ2_XXS 101.8 (Maya-S-v2's),
+    # UD-IQ3_XXS 120.4 (Maya-M's), UD-IQ4_XS 156.8 (Maya-L's).  Pinned to the repo's revision a38483c8 (main, last
+    # modified 2026-10-05); every shard's bytes and sha256 are the Hugging Face tree's at that revision (metadata
+    # only, read 2026-12-23 - scratch/hf/unsloth-glm-tree.json); the headers were read by range request the same day
+    # (scratch/hf/unsloth-glm-heads.json): every tensor type is one the loader (tools/gguf_reader.py's GGML_TYPES)
+    # and the CUDA and HIP kernels take (src/kernels/cuda/glm_fast.cu's mv_type_ok and moe_supported - one source
+    # serves both), and the Metal engine reads these GGUFs through ggml, whose Metal backend carries every type
+    # here (verified with the Maya files only; the UD types are the same ggml types).  Each quant's shard 1 is
+    # metadata only - the whole tokenizer, no tensors (9,429,984 B; the engine reads it so) - and the MTP draft
+    # block (blk.45, its experts Q2_K / Q3_K or Q3_K / Q4_K by quant) is inside the shards: no sidecar, and the
+    # default drafter (--draft mtp) reads it from there.  "memory_gb": the resident figure (GLM has no Engram
+    # tables - the model is its files; KV and the drafter add to it), the convention DeepSeek's manifest uses;
+    # today's GLM fit computes from "download_gb" and the P7 planner is to read this.  Backends: cuda / hip /
+    # metal - the family's BACKENDS, the GGUF path every Maya entry above rides.  Vision (A2): unsloth's own
+    # mmproj-F16 (F16 / F32 only - the lean maya-vision build takes it), and the tokenizer from the user's own
+    # GGUF ("vocab_from": "model" - shard 1 carries it; maya_vision opens it vocab-only): no Maya file for a UD
+    # install.  Off the setup's screen until part B passes (UNLISTED above): --model UD-IQ2_XXS & co download them.
+    "UD-IQ1_S": {
+        "about": "unsloth's UD-IQ1_S (93.1 GB), the bottom of its Dynamic 3.0 ladder: IQ1_S / IQ2_XXS / IQ3_XXS / "
+                 "IQ4_XS routed experts, Q5_K / Q6_K / Q8_0 attention and shared experts, Q4_K embedding and output, "
+                 "the MTP draft block inside the shards",
+        "repo": "unsloth/GLM-5.3-Flash-GGUF", "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+        "folder": "UD-IQ1_S", "file": "GLM-5.3-Flash-UD-IQ1_S-{i:05d}-of-{n:05d}.gguf", "shards": 3,
+        "download_gb": 93.1, "memory_gb": 93.1,
+        "sha256": {
+            "GLM-5.3-Flash-UD-IQ1_S-00001-of-00003.gguf":
+                "909a8a2dedb493c5a694facfd1e0e9a3309ac66fbb9d270c024ff5d12e0d565f",
+            "GLM-5.3-Flash-UD-IQ1_S-00002-of-00003.gguf":
+                "b99c4dd929601884ff95d9ddeb581a5ef93fd281c37c162e48b2981bf23c0830",
+            "GLM-5.3-Flash-UD-IQ1_S-00003-of-00003.gguf":
+                "9bb0ff754968d588793d795c715cc2a7d5292280ff9d0df46b7e1edd57da34a1"},
+        "vision": {
+            "repo": "unsloth/GLM-5.3-Flash-GGUF", "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+            "folder": "", "mmproj": "mmproj-F16.gguf", "vocab_from": "model", "download_gb": 1.13,
+            "sha256": {"mmproj-F16.gguf":
+                           "922b809664d6a89cc1e40bfeaa63618000edc6651baf4082ce0718a784adf947"}}},
+    "UD-IQ2_XXS": {
+        "about": "unsloth's UD-IQ2_XXS (101.8 GB): IQ2_XXS routed experts (IQ2_S / IQ3_XXS / IQ4_XS in some layers), "
+                 "Q5_K / Q6_K / Q8_0 attention and shared experts, Q4_K embedding and output, the MTP draft block "
+                 "inside the shards",
+        "repo": "unsloth/GLM-5.3-Flash-GGUF", "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+        "folder": "UD-IQ2_XXS", "file": "GLM-5.3-Flash-UD-IQ2_XXS-{i:05d}-of-{n:05d}.gguf", "shards": 4,
+        "download_gb": 101.8, "memory_gb": 101.8,
+        "sha256": {
+            "GLM-5.3-Flash-UD-IQ2_XXS-00001-of-00004.gguf":
+                "337870cefce5fb34b2aa3ade54a0fbf61676697f7f9a906670c20edde74561f4",
+            "GLM-5.3-Flash-UD-IQ2_XXS-00002-of-00004.gguf":
+                "d51a3d9ca05022d53e71753df75ee64ed5fd4e47655650ae023e9717b3ec158d",
+            "GLM-5.3-Flash-UD-IQ2_XXS-00003-of-00004.gguf":
+                "89180f13784dc1128586b98adf1ca876279881a20bc4f01747703ce352563372",
+            "GLM-5.3-Flash-UD-IQ2_XXS-00004-of-00004.gguf":
+                "9e0ef47daa1fdffce3cf2ac1594ce4634d176ad018be6e692729757f38d5fbf6"},
+        "vision": {
+            "repo": "unsloth/GLM-5.3-Flash-GGUF", "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+            "folder": "", "mmproj": "mmproj-F16.gguf", "vocab_from": "model", "download_gb": 1.13,
+            "sha256": {"mmproj-F16.gguf":
+                           "922b809664d6a89cc1e40bfeaa63618000edc6651baf4082ce0718a784adf947"}}},
+    "UD-IQ3_XXS": {
+        "about": "unsloth's UD-IQ3_XXS (120.4 GB): IQ2_S / IQ3_S routed experts (IQ4_XS in some layers), "
+                 "Q6_K / Q8_0 attention and shared experts, Q6_K embedding and output, the MTP draft block inside "
+                 "the shards",
+        "repo": "unsloth/GLM-5.3-Flash-GGUF", "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+        "folder": "UD-IQ3_XXS", "file": "GLM-5.3-Flash-UD-IQ3_XXS-{i:05d}-of-{n:05d}.gguf", "shards": 4,
+        "download_gb": 120.4, "memory_gb": 120.4,
+        "sha256": {
+            "GLM-5.3-Flash-UD-IQ3_XXS-00001-of-00004.gguf":
+                "632f4fabe03ea73d20c299c8ef00c4a16e47dd9ab3f1750a8585b92eb70dfa74",
+            "GLM-5.3-Flash-UD-IQ3_XXS-00002-of-00004.gguf":
+                "a4dba331fe92ffbd71317839cc1452c57f0b5b3f971a9e96ee5107f9a615cdac",
+            "GLM-5.3-Flash-UD-IQ3_XXS-00003-of-00004.gguf":
+                "5b728b5b263c662201ef4a4a2b12fb509fe230d012418d0ed37c220a8a5aa230",
+            "GLM-5.3-Flash-UD-IQ3_XXS-00004-of-00004.gguf":
+                "4b6d16e0d1381e1b4b7eeb6c9799671bf98153a995be12e75e3da93cd97981d2"},
+        "vision": {
+            "repo": "unsloth/GLM-5.3-Flash-GGUF", "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+            "folder": "", "mmproj": "mmproj-F16.gguf", "vocab_from": "model", "download_gb": 1.13,
+            "sha256": {"mmproj-F16.gguf":
+                           "922b809664d6a89cc1e40bfeaa63618000edc6651baf4082ce0718a784adf947"}}},
+    "UD-IQ4_XS": {
+        "about": "unsloth's UD-IQ4_XS (156.8 GB): IQ3_S / IQ4_XS routed experts (Q6_K in one layer), Q8_0 attention "
+                 "and shared experts, Q6_K / Q8_0 embedding and output, the MTP draft block inside the shards",
+        "repo": "unsloth/GLM-5.3-Flash-GGUF", "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+        "folder": "UD-IQ4_XS", "file": "GLM-5.3-Flash-UD-IQ4_XS-{i:05d}-of-{n:05d}.gguf", "shards": 5,
+        "download_gb": 156.8, "memory_gb": 156.8,
+        "sha256": {
+            "GLM-5.3-Flash-UD-IQ4_XS-00001-of-00005.gguf":
+                "c2f3b6ab98d3df844f322ea376059202d2eaeedcee1f0eff455345b86a137dbd",
+            "GLM-5.3-Flash-UD-IQ4_XS-00002-of-00005.gguf":
+                "7d64cf0395672c4322012841abec502ea7e20518299bb5e3069003f06f9e6de9",
+            "GLM-5.3-Flash-UD-IQ4_XS-00003-of-00005.gguf":
+                "7c2c63c9c30f8060428fdf2ac935dbf2ee9ad8f771d62b6ae47a7f7f2c1520e7",
+            "GLM-5.3-Flash-UD-IQ4_XS-00004-of-00005.gguf":
+                "06c90f191871317c92dd9d25a353b687aed44c50f3ac6c713e9fe410bc2d26dd",
+            "GLM-5.3-Flash-UD-IQ4_XS-00005-of-00005.gguf":
+                "66ebf9ec85e04d3f44af674ae4f694acbc89cc53db75e42f2f4d3646bf321c0d"},
+        "vision": {
+            "repo": "unsloth/GLM-5.3-Flash-GGUF", "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+            "folder": "", "mmproj": "mmproj-F16.gguf", "vocab_from": "model", "download_gb": 1.13,
+            "sha256": {"mmproj-F16.gguf":
+                           "922b809664d6a89cc1e40bfeaa63618000edc6651baf4082ce0718a784adf947"}}},
     # turboderp's EXL3 (exllamav3) quants, read in place from their safetensors: the pack (tools/exl3_pack.py) puts a
     # small GGUF of the unquantized tensors beside them.  "files": every file of the branch with its size (what is
     # downloaded, and how a download is known whole); "revision": the branch's commit the hashes belong to.

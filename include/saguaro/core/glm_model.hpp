@@ -20,7 +20,6 @@
 #pragma once
 
 #include "saguaro/artifact/gguf_reader.hpp"
-#include "saguaro/core/glm_beside_stream.hpp"
 #include "saguaro/core/glm_dflash.hpp"
 #include "saguaro/core/glm_env.hpp"
 #include "saguaro/kernels/cpu/native_expert.hpp"
@@ -1346,16 +1345,11 @@ public:
     /// decode's thread with nothing in flight.
     /// a prompt can be read beside the decode (prefill_begin's background): with --kv-streaming the read takes the
     /// sequence's own host copy and residency maps into its View (PrefillState::View's kv, bl1), so the decode
-    /// binding another sequence mid-read no longer writes into the wrong stream - on by default (bl2; the default
-    /// lives here, in the engine, as the house rule asks): SAGUARO_GLM_BESIDE_STREAM=0 opts out, and then, as
-    /// before, a streamed model's prompt is not read beside - its host copies and maps follow the bound sequence.
-    /// The rule alone is saguaro/core/glm_beside_stream.hpp (host-tested); the switch is read here
-    bool prefill_beside_ok() const {
-        static const bool beside = maya::glmenv::env_flag("SAGUARO_GLM_BESIDE_STREAM", maya::core::kBesideStreamDefault);
-        for (const Glm5Model* m = this; m != nullptr; m = m->split_next_.get())
-            if (!beside_part_ok(m->kv_ != nullptr, beside)) return false;
-        return true;
-    }
+    /// binding another sequence mid-read no longer writes into the wrong stream.  The engine's opt-out
+    /// (SAGUARO_GLM_BESIDE_STREAM) is deleted - only "on" remains (PLAN-p7-glm-port-1: read-beside is the
+    /// host's decision now, the ModelSpec's caps.read_beside) - so the gate admits every part: with the
+    /// switch on, the pure rule beside_part_ok(streamed, true) was true for every part already
+    bool prefill_beside_ok() const { return true; }
     bool prefill_begin(int64_t n, int32_t next_token, bool background, std::string& err);
     bool prefill_finish(std::string& err);
     int prefill_chunk() const;                             // tokens per chunk (0: no prompt path)

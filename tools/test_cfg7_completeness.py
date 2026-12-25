@@ -343,6 +343,11 @@ KEY_PINS = {
         "vram_elastic": K("vram_elastic"),
         "vram_segment_mib": X(ENGINE_OWN),
     },
+    "serve/quality.py": {
+        "settings": X("the settings block itself - the 'Speed and accuracy' page reads a row's key out of it to "
+                      "show this server's value (the schema's default where the block leaves it out); the block's "
+                      "name is the schema's container, not an entry"),
+    },
     "serve/savings.py": {
         "live_prices": K("live_prices"),
     },

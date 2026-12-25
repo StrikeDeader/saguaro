@@ -278,23 +278,42 @@ class ModelFile(unittest.TestCase):
         self.assertEqual(self.f.read_bytes(), self.new)
         book = json.loads((self.qdir / QG.VERIFIED).read_text())
         st = self.f.stat()
-        self.assertEqual(book[SHARD], {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": sha(self.new)})
+        self.assertEqual(book[SHARD], {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                                       "ino": st.st_ino, "ctime_ns": st.st_ctime_ns,
+                                       "sha256": sha(self.new)})
         rec = json.loads((pack / "sources.json").read_text())
         self.assertEqual(rec["files"][0]["mtime_ns"], st.st_mtime_ns)   # the record refreshed, the file's own right
         self.assertEqual(rec["files"][1], {"name": SHARD2, "size": 7, "mtime_ns": 2})   # the other file untouched
         self.assertTrue(any("updated MTP block" in s for s in self.said))
 
     def test_fast_path_without_a_read(self):
-        """The record says this very file is the current one: nothing is fetched, nothing read."""
+        """The record says this very file is the current one - its sha AND its full stamp (size, mtime,
+        inode, change time; setup-api-small-141 item 3): nothing is fetched, nothing read."""
         self.f.write_bytes(self.new)
         st = self.f.stat()
         (self.qdir / QG.VERIFIED).write_text(json.dumps({SHARD: {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                                                                 "ino": st.st_ino, "ctime_ns": st.st_ctime_ns,
                                                                  "sha256": sha(self.new)}}))
         def no_fetch(url, start, end, out):
             raise AssertionError("the fast path must not fetch")
         res = QG.graft_model_file(self.f, fetch=no_fetch, say=self.say)
         self.assertEqual(res["action"], "already")
         self.assertTrue(res["fast"])
+
+    def test_an_older_record_is_checked_again_not_trusted(self):
+        """(setup-api-small-141 item 3: a record written by an older tool - size and mtime and the sha,
+        no inode, no change time - is never trusted as the fast path: the file is hashed and classified
+        by its own bytes.  Here the file holds the previous release's bytes at the current size under a
+        record that says the current sha - the older rule (size + mtime + sha) would call it current
+        without reading; the recheck grafts it.)"""
+        self.f.write_bytes(self.old)
+        st = self.f.stat()
+        (self.qdir / QG.VERIFIED).write_text(json.dumps({SHARD: {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                                                                 "sha256": sha(self.new)}}))
+        res = QG.graft_model_file(self.f, fetch=fetch_from(self.new), say=self.say)
+        self.assertNotIn("fast", res)                    # (no fast path: the record is not trusted)
+        self.assertEqual(res["action"], "patched")       # (hashed: the previous release's bytes -> grafted)
+        self.assertEqual(self.f.read_bytes(), self.new)
 
     def test_unknown_file_left_alone(self):
         """A shard 2 (unchanged since the release before) or another source's file: nothing to do, nothing said."""

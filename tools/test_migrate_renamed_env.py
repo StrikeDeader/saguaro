@@ -111,14 +111,15 @@ class TheDeletedNames(unittest.TestCase):
     def setUp(self):
         self.deleted = MR.deleted_names()
 
-    def test_it_carries_the_13_and_none_renamed(self):
-        self.assertEqual(len(self.deleted), 13)
+    def test_it_carries_the_14_and_none_renamed(self):
+        self.assertEqual(len(self.deleted), 14)
         for name in self.deleted:
             self.assertTrue(name.startswith("SAGUARO_"), name)
             self.assertNotIn(name, MR.rename_table(), name)
             self.assertNotIn(name, SWITCHES, f"{name}: read nowhere, deleted in 1.4")
         self.assertIn("SAGUARO_ALLOWED_HOSTS", self.deleted)
         self.assertIn("SAGUARO_SM75_Q8G_ROWS", self.deleted)
+        self.assertIn("SAGUARO_GLM_BESIDE_STREAM", self.deleted)   # (p7-glm-port-1: only "on" remains)
 
 
 class ThePlanConfig(unittest.TestCase):

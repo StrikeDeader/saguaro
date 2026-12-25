@@ -499,7 +499,7 @@ class HipSetupTests(unittest.TestCase):
                 patch.object(maya.MB, "wait_quiet", return_value=[]), \
                 patch.object(maya.MB, "take_locks", return_value=[]), \
                 patch.object(maya.MB, "commit_of", return_value="test"), \
-                patch.dict(os.environ, {}, clear=True):
+                patch.dict(os.environ, {"SAGUARO_HOLD_DIR": _HOLDS.name}, clear=True):
             self.assertEqual(maya.bench(path, "test"), 0)
         proc.wait.assert_called_once_with(timeout=30)
         self.assertIn("QUIT\n", [call.args[0] for call in proc.stdin.write.call_args_list])

@@ -698,6 +698,28 @@ class StampCoversTheTree(unittest.TestCase):
                 self.assertTrue((self.REPO / part).is_dir(), part)
                 self.assertIn(part, BS.ENGINE_STAMP_INPUTS[target], f"{target}: {part}")
 
+    def test_every_model_family_the_cmake_compiles_is_in_the_list(self):
+        """The families are read out of the CMake files, so the next one cannot be forgotten: a models/<family> source
+        in an engine's own target, and a family library an engine links."""
+        import re
+        import setup as SU
+        cmake = {p: re.sub(r"(?m)#.*$", "", p.read_text(encoding="utf-8"))
+                 for p in [self.REPO / "CMakeLists.txt", *sorted((self.REPO / "models").glob("*/CMakeLists.txt"))]}
+        top = cmake[self.REPO / "CMakeLists.txt"]
+        lib_of = {lib: p.parent.name for p, s in cmake.items() if p.parent != self.REPO
+                  for lib in re.findall(r"add_library\(\s*([\w-]+)", s)}
+        found = set()
+        for target, body in re.findall(r"(?:add_executable|target_sources|target_link_libraries)\(\s*([\w-]+)([^)]*)\)", top):
+            if target not in BS.ENGINE_STAMP_INPUTS:
+                continue
+            fams = set(re.findall(r"\bmodels/([\w-]+)/", body)) | {lib_of[w] for w in body.split() if w in lib_of}
+            for fam in fams - {"fake"}:
+                found.add((target, fam))
+                self.assertIn(f"models/{fam}", BS.ENGINE_STAMP_INPUTS[target], target)
+                self.assertIn(f"models/{fam}", SU.ENGINE_SOURCES, target)
+        self.assertLessEqual({("maya", "glm"), ("maya-ds4", "ds4"), ("saguaro-model", "qfn"),
+                              ("saguaro-model", "nemochonk"), ("saguaro-model", "glimmer")}, found)   # (the reading works)
+
     def test_every_folder_qfns_cmake_reaches_outside_its_own_is_in_the_list(self):
         import re
         s = (self.REPO / "engines" / "qfn" / "CMakeLists.txt").read_text(encoding="utf-8")

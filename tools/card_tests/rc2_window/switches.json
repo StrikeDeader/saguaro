@@ -4,34 +4,49 @@
   "item": "NEMOCHONK_MMVQ_IL",
   "off": {"env": {"NEMOCHONK_MMVQ_IL": "0"}},
   "on": {"env": {"NEMOCHONK_MMVQ_IL": "1"}},
-  "reload": true
+  "reload": true,
+  "default_arm": "on",
+  "default_value": "1",
+  "default_evidence": "models/nemochonk/kernels/mm_il_table.hpp:155"
  },
  {
   "model": "nc",
   "item": "NEMOCHONK_GDP_FUSED",
   "off": {"env": {"NEMOCHONK_GDP_FUSED": "0"}},
   "on": {"env": {"NEMOCHONK_GDP_FUSED": "1"}},
-  "reload": true
+  "reload": true,
+  "default_arm": "on",
+  "default_value": "1",
+  "default_evidence": "models/nemochonk/model/nc_model.cpp:1114"
  },
  {
   "model": "nc",
   "item": "NEMOCHONK_GDP_ROLLBACK",
   "off": {"env": {"NEMOCHONK_GDP_ROLLBACK": "snapshot"}},
   "on": {"env": {"NEMOCHONK_GDP_ROLLBACK": "replay"}},
-  "reload": true
+  "reload": true,
+  "default_arm": "on",
+  "default_value": "replay",
+  "default_evidence": "models/nemochonk/model/nc_model.cpp:2082"
  },
  {
   "model": "gl",
   "item": "SAGUARO_GLM_MMVQ",
   "off": {"env": {"SAGUARO_GLM_MMVQ": "0"}},
   "on": {"env": {"SAGUARO_GLM_MMVQ": "1"}},
-  "reload": true
+  "reload": true,
+  "default_arm": "on",
+  "default_value": "1",
+  "default_evidence": "src/kernels/cuda/glimmer_linear.cu:293"
  },
  {
   "model": "gl",
   "item": "GLM_TP_FUSE",
   "off": {"env": {"GLM_TP_FUSE": "0"}},
   "on": {"env": {"GLM_TP_FUSE": "1"}},
-  "reload": true
+  "reload": true,
+  "default_arm": "off",
+  "default_value": "0",
+  "default_evidence": "models/glimmer/glm_model.cpp:236"
  }
 ]

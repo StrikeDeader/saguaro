@@ -550,6 +550,7 @@ class QfnContext(unittest.TestCase):
 
 
 QFN_CPP = (ROOT / "engines" / "qfn" / "src" / "program" / "generate.cpp").read_text(encoding="utf-8")
+BATCH_STATS_SRC = (ROOT / "engines" / "qfn" / "include" / "saguaro_qfn" / "obs" / "batch_stats.hpp").read_text(encoding="utf-8")
 QFN_KBT, QFN_CTX = 12672, 1048576         # a QFN Q8 position's bytes (12 QSA layers x 1056 B), its 1M context
 
 # saguaro-qfn's lines as T6a left them printing (the INFO main line, the engine_kind line, the solo-decode STAT, the
@@ -605,11 +606,11 @@ class QfnStatsToMonitor(unittest.TestCase):
         still passes its special lines through into engine.info / the session folder's state."""
         self.assertIn("mtp_max=%d mtp=%d lookup=%d vram_free_mib=%lld", QFN_CPP)
         # P125s: disk= and disk_gb= are read fields now (a --resident-budget-gib rig's file tier), never the old
-        # constants - the printf prints them from its computed tiers
-        self.assertIn('"STAT tok_s=%.2f ms_tok=%.2f %sram_fetch=%.3f disk=%.3f promo=%.3f "', QFN_CPP)
-        self.assertIn("vram_used=%lld vram_slots=%lld ram_used=%lld ram_gb=%.1f vram_gb=%.1f disk_gb=%.1f ", QFN_CPP)
-        self.assertNotIn("disk=0.000 promo=%.3f", QFN_CPP)
-        self.assertNotIn("disk_gb=0.0 \"", QFN_CPP)
+        # constants - the printf prints them from its computed tiers (the STAT printf moved to batch_stats.hpp)
+        self.assertIn('"STAT tok_s=%.2f ms_tok=%.2f %sram_fetch=%.3f disk=%.3f promo=%.3f "', BATCH_STATS_SRC)
+        self.assertIn("vram_used=%lld vram_slots=%lld ram_used=%lld ram_gb=%.1f vram_gb=%.1f disk_gb=%.1f ", BATCH_STATS_SRC)
+        self.assertNotIn("disk=0.000 promo=%.3f", BATCH_STATS_SRC)
+        self.assertNotIn("disk_gb=0.0 \"", BATCH_STATS_SRC)
         self.assertIn('"INFO engine_kind=qfn experts=%lld vram_slots=%lld vram_gb=%.1f ram_slots=%lld ram_gb=%.1f\\n"',
                       QFN_CPP)
 

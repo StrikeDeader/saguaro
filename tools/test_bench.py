@@ -1467,8 +1467,8 @@ class CompareBuildDir(unittest.TestCase):
             self.assertIsNone(maya.bench_build_dir({"exe": "/m/build/saguaro-ds4"}))
 
     def test_bench_build_dir_the_exes_own_cache_wins_on_a_mac(self):
-        # PLAN-g3-baseline-tag-build: the Mac's QFN engine is built by engines/qfn/metal's own project into
-        # build-metal/qfn (the exe's own folder holds its cache), and build-metal/ may carry maya-metal's top
+        # PLAN-g3-baseline-tag-build: the Mac's QFN engine is built by engines/qfn's CMake (SAGUARO_BACKEND=metal,
+        # MU-8) into build-metal/qfn (the exe's own folder holds its cache), and build-metal/ may carry maya-metal's top
         # cache beside it.  The exe's own folder's cache is the one that built this engine, so other_root gets
         # None and configures the metal project - taking the top cache would ask the other checkout's TOP
         # project for saguaro-qfn, a target no version's top project has on Metal ("ninja: unknown target",

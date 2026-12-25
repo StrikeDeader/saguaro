@@ -712,16 +712,16 @@ private:
                     ",footprint=" + std::to_string(f.footprint) + ",wired_limit=" + std::to_string(f.wired_limit) +
                     ",want=" + std::to_string(st.give) + "}");
             }
-            log("mem.pressure_mac_give{level=" + std::string(f.level == 2 ? "critical" : "warn") +
+            log("mem.pressure_mac_ask{level=" + std::string(f.level == 2 ? "critical" : "warn") +
                 ",bytes=" + std::to_string(st.give) + ",pool_used=" + std::to_string(f.pool_used) +
-                ",given_total=" + std::to_string(mac_given_) + (st.insist ? ",insist=1" : "") + "}");
+                ",asked_total=" + std::to_string(mac_given_) + (st.insist ? ",insist=1" : "") + "}");
             if (post_) post_(PressureRequest{Where::unified, 0, static_cast<size_t>(st.give), false, HostCause::none, 0,
                                              st.insist, f.pool_used});
             return;
         }
         if (st.clear) {
             log("mem.pressure_mac_clear{seconds=" +
-                fmt_secs(std::chrono::duration<double>(now - mac_since_).count()) + ",given=" +
+                fmt_secs(std::chrono::duration<double>(now - mac_since_).count()) + ",asked=" +
                 std::to_string(mac_given_) + ",room=" + std::to_string(st.grow) + "}");
             mac_t_ = now;   // the next look cfg_.mac.hold_ms later (window.cpp:3372's pattern)
             mac_given_ = 0;

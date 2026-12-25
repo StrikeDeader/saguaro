@@ -119,6 +119,65 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
   reply says its level (`saguaro_turbo`), and its caches are kept apart from exact chats. Where the config does not offer
   it, a request that asks for it is refused.
 
+### Saguaro 1.4.1 (in work)
+
+- MCP tools: when the output limit ends the answer right after a tool call the model had finished, the call now runs and
+  the turn goes on as after a normal stop; a call the limit cut off mid-way still never runs. Before, ending at the limit
+  showed the finished call as not run and ended the turn (#39, thanks to Maro-Valenday).
+- **A request no longer stops the server while its own save is written.** A prompt that continues a conversation whose
+  last turn is still being saved to its file used to hold the whole serve loop until that save landed; it now waits as
+  its own state while other conversations are admitted, decode and are stopped as usual, and it reads from what is on
+  disk if the save does not land in time. A save whose file is being read at that moment lands on the read instead of
+  being dropped. Cancelling a waiting request (`BSTOP`) ends its wait and frees its slot - before, the slot stayed
+  queued for the life of the engine and every later request for it was refused. The single-conversation path waits for
+  its turn save the same way.
+- **Settings › Speed and accuracy** (new section, read-only): the settings that can change an answer and the Turbo
+  options, each with its sentence, its default, this server's value and the measurements on record - this server's card
+  class first, "not measured" shown as such, the lossy Turbo rows marked apart, and where to set each one. What a
+  setting is lives in `config/quality.toml`; the measurements live in their own table, `data/setting-measurements.json`,
+  which the measuring tools append to when they are run with `--record` (a number with its card class, its source and
+  its conditions, never a guess); `tools/quality_check.py` gates both so no row can drift from the settings schema.
+- **Mac: a cancelled prompt read stops at its next chunk.** A read that was cancelled (or given way to a shorter
+  request) ran to its end before - 47 s on a 45K read on an M2 Max; it now stops where it is. macOS's memory asks are
+  answered between a prompt read's chunks instead of waiting for the read's end (a warn 4 s into a 129K read no longer
+  waits 4 minutes), and the monitor's log line says what it is - `mem.pressure_mac_ask`, an ask posted, not a give
+  that ran. The between-chunk drain's cost is **unmeasured** (91.0 s vs 79.3 s, one run each), so the gap has its own
+  switch, `SAGUARO_METAL_CHUNK_GAP`, **off until measured** (set it to 1 to time it); the unified drain's switch
+  (`SAGUARO_METAL_UNIFIED_DRAIN`) keeps 1.4's default.
+- **GLM: `--parallel` takes 1 or more.** The engine's own 8-cap is gone; the setup's menu still stops at 8, so that is
+  the product's ceiling now rather than the engine's bound. `SAGUARO_GLM_BESIDE_STREAM` is deleted - a prompt read
+  beside a decode under `--kv-streaming` always takes the read's own host copies now (it was on by default; only "on"
+  remains).
+- **NemoChonk Flash (422B) geometry: not offered yet.** The loader and the Model read the Flash files' own per-block
+  geometry (the 52-block block map, the per-block expert types, the file's squared-ReLU clamp) instead of Nano's
+  figures; no catalog entry, no setup path and no card measurement yet.
+- **Under the hood, nothing changes yet for two families:** the GLM and QFN family seats (`models/glm`, `models/qfn`)
+  land as declarations and refusing seats - the engines they describe are still served the way they are today.
+- **The engine's failure lines now reach the server.** Four lines the Qwen engine wrote straight to standard output
+  were landing on the wrong stream in server mode, so the server never saw them: the two "speculative verification
+  failed" errors and, on macOS, the two memory-gauge lines. They go through the engine's protocol writer now, so a
+  failed speculative step ends the conversation with a named error instead of vanishing, and the Mac memory gauges
+  reach the server as they do on every other card. A lint (`tools/lint/stdout_lint.py`, with its own test in the CI)
+  keeps the engine's standard output to protocol lines from here on.
+- A request that arrived while the model was unloaded and another program held the card now waits for it, as
+  [docs/USING.md](docs/USING.md) said it would. The server asks the engine for its memory plan with the model
+  config (`--plan --settings-file <config> --json`, in the engine's own environment) - the Qwen engine answers
+  `--plan` only that way, and without it the question was refused and no request ever waited: the load was tried
+  at once on a full card. It compares each card's must-stay share of the plan (the weights, and the picture
+  encoder's loan on card 0) with that card's free memory, and never the experts, which the planner puts in VRAM
+  only when there is room - so a healthy machine does not wait for ever. The free figure counts what this server's
+  own engine gives back, and a card that can never hold its share is not waited for. `/api/chat` and `/api/generate`
+  read `max_wait_s` in the body too, as every other route does.
+- **A past answer's thinking can be left out of the prompt** (`chat_template_kwargs: {"preserve_thinking": ...}`).
+  A history used to go back as the model wrote it, reasoning and all, whatever a client asked; now `false` leaves
+  out every past turn's reasoning but the last user message's on and after (Qwen4's rule - Qwen4, Qwen3.x and Ling
+  honour it through their own templates, and the server serves NemoChonk, whose template has no switch of its own),
+  and `"none"` every past turn's, for the very long agent runs.  The default keeps it all, and with it the prompt's
+  prefix, so the engine's cache holds.  A model whose renderer has no switch (GLM-5.x, DeepSeek-V4.1,
+  ERNIE-5.5-Flash, MiniMax-M3.1, Inkling 2, Muse Glimmer, Hy4-flash) is no longer silent about an asked mode: one
+  log line per run per mode names the model and the modes it honours, and `/health` carries the list
+  (`"preserve_thinking"`).  A value that is neither true, false nor "none" is a 400.
+
 ### Saguaro 1.4.0-beta (prerelease)
 
 The 1.4 prereleases: the 1.4 rework, with no intended change in how a model answers. Test releases for the gates

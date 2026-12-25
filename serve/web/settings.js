@@ -13,11 +13,13 @@ import {allowError, confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops,
 import {chatInstructions, clearBrowser, estimateTokens, updateCtxMeter} from "./chats.js";
 import {codeBlock, onCodeClick} from "./md.js";
 import {TurboButton, TurboLive, loadTurboLive} from "./turbo.js";
+import {Quality} from "./quality.js";
 import {CtxSlider, Icon, Kbd, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 
 const SECTIONS = [
   {id: "general", label: "General", icon: "settings"},
   {id: "model", label: "Model", icon: "cpu"},
+  {id: "quality", label: "Speed and accuracy", icon: "gauge"},
   {id: "network", label: "Network", icon: "globe"},
   {id: "savings", label: "Savings", icon: "dollar"},
   {id: "chat", label: "Chat defaults", icon: "gauge"},
@@ -596,7 +598,7 @@ export function About() {   // (exported for serve/test_dashboard.py: it walks t
 }
 
 // ------------------------------------------------------------------ the dialog
-const BODIES = {general: General, model: Model, network: Network, savings: Savings, chat: ChatDefaults, instr: Instructions, tools: Tools, connect: Connect, data: Data, about: About};
+const BODIES = {general: General, model: Model, quality: Quality, network: Network, savings: Savings, chat: ChatDefaults, instr: Instructions, tools: Tools, connect: Connect, data: Data, about: About};
 
 // the dialog's seven asks of the server.  Behind llama-swap each one is an upstream request that loads the model, so every
 // loader refuses while the gate is closed (server.js) - opening Settings over an unloaded model then asks nothing, and

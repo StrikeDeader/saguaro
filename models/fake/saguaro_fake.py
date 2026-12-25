@@ -23,12 +23,18 @@ Knobs (environment; the stand-in is a child, so a test sets them before it start
     SAGUARO_FAKE_CHUNK       prompt tokens per read chunk (default 128)
     SAGUARO_FAKE_CHUNK_MS    wall milliseconds per chunk (default 2.0)
     SAGUARO_FAKE_PLAN_MIB    the `--plan` need in MiB (default: the fake card's whole - its expert cache fills it)
+    SAGUARO_FAKE_PLAN_MUST_MIB  the `--plan` MUST-STAY part in MiB (default: the need's figure) - the bytes the
+                             load puts in VRAM whatever the room, the figure the server's card wait compares with
+                             the card's free memory (PLAN-wait-for-card-real step 2)
 
 Modes:
     --serve <args>           the engine protocol (the default; what the driver spawns)
-    --plan [--json]          the memory plan's need without loading (PLAN-p3-unloaded-wait / MEM-9: the server
-                             measures the card's free memory against it before a load): one JSON line,
-                             {"need_mib": N, "engine": "saguaro-fake"} - the shape p3-plan-at-load's engine gives
+    --plan --settings-file <config> [--json]
+                             the memory plan without loading (PLAN-p3-unloaded-wait / MEM-9: the server measures
+                             the card's free memory against it before a load).  Answered EXACTLY the way the real
+                             engine answers it - the same exit codes (2 without --settings-file, 0 valid,
+                             1 invalid) and the same JSON shape as runtime/mem's to_json, pinned against the
+                             recorded real answer in serve/fixtures/mem_plan_real.json
 """
 
 from __future__ import annotations
@@ -316,6 +322,102 @@ class SaguaroFake:
             self.serve(line)
 
 
+def _flag_value(args: list[str], name: str) -> str | None:
+    """The value of `name <value>` in argv, or None when the flag is not there (the last argument is a flag with
+    no value: the real engine's `next()` would run off the end, and so does this)."""
+    for i, a in enumerate(args[:-1]):
+        if a == name:
+            return args[i + 1]
+    return None
+
+
+def _int_flag(args: list[str], name: str, default: int) -> int:
+    """An integer flag's value in argv (`--name N`), or the default."""
+    v = _flag_value(args, name)
+    if v is None:
+        return default
+    try:
+        return int(v)
+    except ValueError:
+        return default
+
+
+def _config_args(path: str):
+    """The model config's `args` array - what the real engine reads the model and the context from at --plan
+    (engines/qfn/src/program/generate.cpp's plan_only block) - or None when the file cannot be read or is not a
+    JSON object (the caller answers with the engine's exit 2, as the engine does)."""
+    try:
+        root = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(root, dict):
+        return None
+    args = root.get("args")
+    return [str(a) for a in args] if isinstance(args, list) else []
+
+
+def plan_answer(argv: list[str]) -> int:
+    """`--plan [--settings-file <config>] [--json]`: the memory plan without loading, answered EXACTLY the way
+    the real engine answers it (PLAN-wait-for-card-real step 5) - the same contract and the same JSON shape:
+
+      * no --settings-file: the engine's own line on stderr and exit 2 ("--plan needs --settings-file <config>").
+        This is the bug the wait never started with: serve/server.py asked `--plan --json` alone, the real Qwen
+        engine exited 2, the need stayed unknown and no request ever waited (ref/finding.txt 1).
+      * a config that cannot be read or is not a JSON object: exit 2, as the engine's is.
+      * otherwise one line of the runtime/mem planner's to_json - devices[].need_bytes / have_bytes / must_bytes /
+        expert_vram_bytes / ok, the pools, the experts, the nodes, the pinned line, the shortfall, the largest term
+        and the suggestions - and exit 0 when the plan is valid, 1 when it is not: the exit codes the engine gives,
+        never a refusal.
+
+    The figures are the stand-in's, from the environment (the knobs below); the SHAPE is the real one, pinned
+    against the recorded answer in serve/fixtures/mem_plan_real.json (a real engine's --plan --facts --json)."""
+    cfg = _flag_value(argv, "--settings-file")
+    if cfg is None:
+        sys.stderr.write("saguaro generate: --plan needs --settings-file <config>: the config's args name the model "
+                         "and the context, its settings block the planner's knobs\n")
+        return 2
+    cfg_args = _config_args(cfg)
+    if cfg_args is None:
+        sys.stderr.write(f"saguaro generate: cannot open the settings file {cfg}\n")
+        return 2
+    # the config's own args, an explicit flag winning (the engine's rule: "an explicit argv flag wins")
+    argv_eff = list(argv) + list(cfg_args)
+    context = _int_flag(argv_eff, "--max-context", SPEC.context)
+    slots = max(1, _int_flag(argv_eff, "--batch", _int_flag(argv_eff, "--slots", 1)))
+    card_mib = _env_int("SAGUARO_FAKE_VRAM_MIB", 24576)
+    need_mib = _env_int("SAGUARO_FAKE_PLAN_MIB", card_mib)
+    must_mib = _env_int("SAGUARO_FAKE_PLAN_MUST_MIB", need_mib)
+    card, need, must, have = card_mib << 20, need_mib << 20, must_mib << 20, card_mib << 20
+    ok = need <= have
+    expert_vram = max(0, have - need)
+    kv_total = slots * context * SPEC.kv_bytes_token
+    plan = {"valid": ok,
+            "guarantee": {"conversations": slots, "context": context},
+            "pools": {"kv_slots": slots, "kv_cells": context, "kv_total_bytes": kv_total,
+                      "kv_window_bytes": kv_total, "kv_pinned_bytes": kv_total, "weights_must_bytes": must,
+                      "expert_bytes": 0, "overheads_bytes": 0, "vision_loan_bytes": 0},
+            "experts": {"vram_bytes": expert_vram, "ram_bytes": 0, "ssd_bytes": 0},
+            "unified": False, "unified_capacity_bytes": 0, "host_capacity_bytes": card,
+            "host_pinned_capacity_bytes": card,
+            "devices": [{"id": 0, "need_bytes": need, "have_bytes": have, "must_bytes": must,
+                         "expert_vram_bytes": expert_vram, "ok": ok}],
+            "nodes": [{"id": 0, "need_bytes": kv_total, "have_bytes": card, "ok": kv_total <= card}],
+            "pinned": {"need_bytes": 0, "have_bytes": card},
+            "shortfall_bytes": 0 if ok else need - have,
+            "largest_term": "" if ok else "device 0",
+            "suggestions": {"max_g": slots, "max_context": context, "pair_g": slots, "pair_context": context}}
+    if "--json" in argv:
+        print(json.dumps(plan))
+    else:
+        # NOT the real engine's non-JSON contract - the fake's own one-line placeholder, for a human reading a
+        # terminal.  Nothing parses this form: the server (_ask_plan_cards) and saguaro.py's plan_verdict both
+        # ask with --json, and the shape test pins only the --json answer (the real engine's non-JSON output
+        # differs - a reader must not take this line for a contract).
+        print(f"VERDICT: {'valid' if ok else 'invalid'}  need {need_mib} MiB / have {have >> 20} MiB "
+              f"(must {must_mib} MiB, experts {expert_vram >> 20} MiB)")
+    return 0 if ok else 1
+
+
 def main(argv: list[str]) -> int:
     args = argv[1:]
     slots, max_context, log_path = 1, SPEC.context, None
@@ -336,12 +438,7 @@ def main(argv: list[str]) -> int:
         else:
             i += 1   # any other flag: ignored (the stand-in answers the protocol, not the engine's full CLI)
     if "--plan" in args:
-        # --plan [--json]: the memory plan's need without loading (MEM-9 / PLAN-p3-unloaded-wait): the MiB a load
-        # requires - the fake card's whole (its expert cache fills it), or SAGUARO_FAKE_PLAN_MIB's figure.  One
-        # JSON line, the shape the server reads (need_mib).
-        need = _env_int("SAGUARO_FAKE_PLAN_MIB", _env_int("SAGUARO_FAKE_VRAM_MIB", 24576))
-        print(json.dumps({"need_mib": need, "engine": "saguaro-fake"}))
-        return 0
+        return plan_answer(args)
     SaguaroFake(slots, max_context, log_path).run()
     return 0
 
