@@ -534,6 +534,8 @@ class AtemRewriter:
                     continue
                 name = _unescape_attr(m.group(1))
                 if self.tstage == "invoke_attr":
+                    if name not in self.schemas and name.rpartition(".")[2] in self.schemas:
+                        name = name.rpartition(".")[2]   # ("read.read" for a tool "read" of no namespace: its habit)
                     self.tname = name
                     out.append(CALL_START + name)
                     self.call_open = True

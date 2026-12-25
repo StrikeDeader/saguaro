@@ -308,6 +308,17 @@ class Parser(unittest.TestCase):
                                       [(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"]),
                                      (reasoning, content, calls))
 
+    def test_a_namespace_the_tool_has_not(self):
+        # (agents, 12-25: "read.read" for the plain tool "read", about once a session; an unknown name stays as it is)
+        for said, want in (("get_weather.get_weather", "get_weather"), ("functions.get_weather", "get_weather"),
+                           ("get_weather", "get_weather"), ("a.b", "a.b")):
+            text = f"<|start|>assistant to={said}<|message|><atem:function_calls>\n" \
+                   f'<atem:invoke name="{said}">\n<atem:parameter name="city">Paris</atem:parameter>\n' \
+                   "</atem:invoke>\n</atem:function_calls><|eot|>"
+            for step in (1, 7, 1000):
+                with self.subTest(said=said, step=step):
+                    self.assertEqual([c[0] for c in self.feed(text, step)[2]], [want])
+
     def test_a_call_cut_off_by_max_tokens(self):
         # (the answer cut inside a streamed call: the pieces a client has are the call's, closed by OutputParser's
         # finish the way it ends any model's - the final event carries no parsed arguments: OutputParser's own way)
