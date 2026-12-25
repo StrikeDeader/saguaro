@@ -1465,6 +1465,17 @@ bool host_arena_set_dedicated(uint64_t ttm_limit_bytes) {
     return true;
 }
 
+/// Takes `p`'s gate exclusive and drains its card (P125z2 Part 1: exclusive first, then the sync is the last queued
+/// writer).  The capture lock is held for the sync: a device-wide wait beside another thread's open capture on this
+/// card, of whatever pool, invalidates that capture and is refused itself.
+static void host_pool_quiesce(HostPool& p) {
+    const strata::core::OnDevice on(p.dev);
+    strata::core::host_gate_lock_beside(p.gate, strata::core::capture_mutex(), [] {
+        (void) cudaDeviceSynchronize();
+        (void) cudaGetLastError();
+    });
+}
+
 // ---- p3-mem-thread-pregrow (1.4 P3 item 7) ----------------------------------------------------------------
 // The engine's VMM map hook - the wiring's back/unback/remap jobs' act (p3-pregrow-wiring: the hook the
 // engine hands PregrowWiring at its construction line).  It REFUSES every such job today, and the refusal is
@@ -1552,12 +1563,7 @@ void qsa_host_arena_ensure(const QsaState& st, int64_t cells) {
         }
         // A standing prefix must cycle to the superset: the pool's grow's protocol - gate exclusive,
         // device quiet, aliases refreshed, epoch bumped only on a move.
-        strata::core::host_gate_lock(p.gate);
-        {
-            const strata::core::OnDevice on(p.dev);
-            (void) cudaDeviceSynchronize();
-            (void) cudaGetLastError();
-        }
+        host_pool_quiesce(p);
         bool moved = false;
         bool lost = false;
         std::vector<uint8_t*> nd(p.per.size(), nullptr);
@@ -1715,12 +1721,7 @@ static bool qsa_host_grow_step(const QsaState& st, int64_t cells) {
         // P125z2 Part 1: take the pool gate EXCLUSIVE before stopping the card - no enqueue that may touch these
         // bytes can start anywhere after this point, and the ones already in the gate leave at the end of their
         // launch (never across a sync), so the device sync below really is the last queued writer.
-        if (!capped) strata::core::host_gate_lock(p.gate);
-        if (!capped) {   // (the card may be reading the current prefixes: stop it before the remap)
-            const strata::core::OnDevice on(p.dev);
-            (void) cudaDeviceSynchronize();
-            (void) cudaGetLastError();
-        }
+        if (!capped) host_pool_quiesce(p);   // (the card may be reading the current prefixes: stop it before the remap)
         bool ok = false;
         cudaError_t why = cudaSuccess;   // (P124e nit: the prefix line names the refusal too, as the pieces one does)
         bool alias_moved = false;
@@ -1730,11 +1731,12 @@ static bool qsa_host_grow_step(const QsaState& st, int64_t cells) {
             p.gate.backed.store(std::min(p.gate.backed.load(), p.backed * p.page_size), std::memory_order_release);
             strata::core::host_gate_unlock(p.gate, /*bump=*/true);
             const uint64_t gave = unlocked([&] { return host_relief(want - have); });
-            strata::core::host_gate_lock(p.gate);
+            // (nothing given, or no quiet moment on the card: the gate alone - a sync then would hold the capture lock
+            //  beside a window that spins until the serving thread, which may want that lock, answers it)
+            if (gave == 0) strata::core::host_gate_lock(p.gate);
+            else host_pool_quiesce(p);
             if (gave > 0) {
                 const strata::core::OnDevice on(p.dev);
-                (void) cudaDeviceSynchronize();
-                (void) cudaGetLastError();
                 (void) host_prefix_reregister_locked(p, target, ok, true, &why, &alias_moved);
             }
         }
@@ -1895,12 +1897,7 @@ uint64_t qsa_host_trim(const QsaState& st, int64_t cells) {
         // P125z2 Part 1: exclusive first, then the device sync: no enqueue may reach the bytes being given back,
         // in flight or about to start.  The remap moves (or shortens) the prefix, so the epoch always bumps -
         // graphs baked against the old extent re-capture rather than write past the smaller mapping.
-        strata::core::host_gate_lock(p.gate);
-        {   // nothing on the card may still read or write the bytes given back
-            const strata::core::OnDevice on(p.dev);
-            (void) cudaDeviceSynchronize();
-            (void) cudaGetLastError();
-        }
+        host_pool_quiesce(p);   // nothing on the card may still read or write the bytes given back
         const uint64_t before = g_kv_host_bytes.load();
         bool ok = false;
         (void) host_prefix_reregister_locked(p, keep, ok, false);   // a trim is not a growth step (no announce)
@@ -1932,11 +1929,7 @@ uint64_t qsa_host_trim(const QsaState& st, int64_t cells) {
     // P125z2 Part 1: exclusive first (no new enqueue against the pieces being given back), then the device sync
     // drains the queued writers; the pieces' unregistration moves no base, but the range shrinks and the epoch
     // bumps so a replayed graph re-checks its backed bound.
-    strata::core::host_gate_lock(p.gate);
-    {   // nothing on the card may still read or write the pages given back
-        const strata::core::OnDevice on(p.dev);
-        (void) cudaDeviceSynchronize();
-    }
+    host_pool_quiesce(p);   // nothing on the card may still read or write the pages given back
     const uint64_t before = g_kv_host_bytes.load();
     host_unpin_locked(p, pin_pages);
     p.gate.backed.store(pieces_backed_cells(p), std::memory_order_release);
@@ -3542,15 +3535,15 @@ int64_t qsa_rope_backed_cells(const QsaState& st, bool yarn) {
 static int64_t yarn_trim_device(int only) {
     const strata::core::QuietDevice quiet(only);
     if (!quiet.ok()) return 0;
-    std::lock_guard<std::mutex> lk(g_rope_mu);
+    const strata::core::OnDevice on(only);
+    if (strata::core::device_sync_whole() != cudaSuccess) (void) cudaGetLastError();   // (a step that read the rows has finished)
+    std::lock_guard<std::mutex> lk(g_rope_mu);   // (after the capture lock device_sync takes, never around it)
     int64_t n = 0;
     for (const RopeOwner& o : g_rope_owners) {
         RopeGrow* r = o.yarn;
         if (r == nullptr || r->cells == 0) continue;
         const int dev = r->cos.device();
         if (dev != only) continue;
-        const strata::core::OnDevice on(dev);
-        cudaDeviceSynchronize();   // (a step that read the rows has finished)
         const bool budget = qsa_slot_budget_chunks(dev, nullptr, nullptr) > 0;
         for (strata::core::VmmRange* v : {&r->cos, &r->sin})
             for (int64_t c = 0; c < v->chunks(); ++c)
@@ -3578,6 +3571,18 @@ int64_t qsa_rope_yarn_trim() {
     int64_t n = 0;
     for (const int d : devs) n += yarn_trim_device(d);
     return n;
+}
+
+bool qsa_test_host_pool(QsaState& st, const std::vector<uint64_t>& per, int64_t pages, int64_t page_size) {
+    uint8_t* arr[8] = {};
+    st.host_elastic = host_pool_make(per, pages, page_size, arr, st);
+    return st.host_elastic >= 0;
+}
+void qsa_test_yarn_rows() {
+    std::lock_guard<std::mutex> lk(g_rope_mu);
+    g_rope_grow.push_back(std::make_unique<RopeGrow>());
+    g_rope_grow.back()->cells = 1;
+    g_rope_owners.push_back({nullptr, nullptr, 0, 0, 0, g_rope_grow.back().get()});
 }
 
 bool qsa_rope_move(const QsaShapes& s, const std::vector<std::pair<const QsaState*, int64_t>>& states, void* stream,

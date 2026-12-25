@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <thread>
 
 namespace strata::core {
@@ -203,6 +204,25 @@ inline void host_gate_lock(HostGate& g) {
             break;
     }
     while ((g.lk.load(std::memory_order_acquire) & kHostGateReaders) != 0) host_gate_spin(spins);
+}
+
+/// The exclusive side without a wait: taken only when no reader and no holder is in the gate.
+inline bool host_gate_try_lock(HostGate& g) {
+    uint64_t v = 0;
+    return g.lk.compare_exchange_strong(v, kHostGateExclusive, std::memory_order_acq_rel, std::memory_order_relaxed);
+}
+
+/// Takes the gate exclusive and runs `drain` while `other` is held too, then lets `other` go (the gate stays held).
+/// Some threads enter this gate inside `other`, some take `other` inside this gate, so neither is held while the
+/// other is waited for.
+template <class Mutex, class Drain>
+inline void host_gate_lock_beside(HostGate& g, Mutex& other, Drain&& drain) {
+    for (uint64_t spins = 0;; host_gate_spin(spins)) {
+        const std::lock_guard<Mutex> hold(other);
+        if (!host_gate_try_lock(g)) continue;
+        drain();
+        return;
+    }
 }
 
 /// Releases; `bump` first moves the epoch (under the hold, where no reader is in the gate), so an epoch read

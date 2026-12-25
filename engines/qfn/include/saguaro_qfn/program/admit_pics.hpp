@@ -45,6 +45,14 @@ inline bool slot_candidate(bool slot_has_pics, const std::vector<K>& req) {
     return !slot_has_pics || !req.empty();
 }
 
+/// The placement (conv_place) names a request's slot by the tokens a slot holds.  A picture conversation's slot draws
+/// a picture request only when the pictures in the `shared` tokens are the same: two chats that ask the same thing of
+/// two pictures of one size share every token.
+template <class K>
+inline bool slot_attracts(const std::vector<K>& held, const std::vector<K>& req, int64_t shared) {
+    return imgs_below(held, shared) == imgs_below(req, shared);
+}
+
 /// The reader pool's pre-read is a text request's: it matches a conversation by its tokens alone, so for a
 /// picture request it would settle for the checkpoint before the first picture and hide the deeper state the
 /// inline fetch finds by tokens AND keys.  A picture request's file is that fetch's.

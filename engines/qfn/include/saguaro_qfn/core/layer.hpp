@@ -560,6 +560,10 @@ int64_t qsa_rope_yarn_need(const QsaState& st, int64_t cells);
 int64_t qsa_rope_backed_cells(const QsaState& st, bool yarn);
 /// No YaRN conversation is live: every YaRN table's chunks back to its card's slot budget (or freed).  Returns them.
 int64_t qsa_rope_yarn_trim();
+/// Tests only (tests/core/host_resize_capture_test.cpp): an elastic host pool for `st` of arrays with `per` bytes a page,
+/// and a card's YaRN rows that qsa_rope_yarn_trim gives back.  Neither needs a card's memory.
+bool qsa_test_host_pool(QsaState& st, const std::vector<uint64_t>& per, int64_t pages, int64_t page_size);
+void qsa_test_yarn_rows();
 /// One conversation's stored keys from plain RoPE (as the kernels computed it) to the YaRN level, its first `cells`
 /// cells per state: host copies, VRAM pools or rings, the indexer's pooled keys and spare (a streamed ring refills).
 /// The states must be quiet; `stream` runs the work (synchronized before it returns).  `thw` (host, [cell][3]): a
