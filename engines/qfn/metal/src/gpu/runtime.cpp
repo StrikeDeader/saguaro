@@ -570,8 +570,32 @@ Error memcpy_sync(void* dst, const void* src, size_t bytes, CopyKind) {
     const Error w = wait_value(*s->tl, s->submitted);
     return e != kSuccess ? e : w;
 }
+namespace {
+const char* const kCopy2d = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+struct Args { device uint4* dst; device const uint4* src; ulong dpitch, spitch, width; };   // in 16 bytes
+kernel void copy_2d(constant Args& a [[buffer(0)]], uint2 g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    const ulong x = ulong(g.x) * 256 + t;
+    if (x < a.width) a.dst[g.y * a.dpitch + x] = a.src[g.y * a.spitch + x];
+}
+)MSL";
+}  // namespace
+/// Rows of whole 16 bytes in the runtime's own memory: one launch.  Others: a copy a row.
 Error memcpy_2d_async(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height, CopyKind k, Stream st) {
-    for (size_t r = 0; r < height; ++r) {   // skeleton: one copy per row (rare in the engine)
+    if (width == 0 || height == 0) return kSuccess;
+    size_t od = 0, os = 0;
+    const Alloc *ad = find(dst, &od), *as = find(src, &os);
+    if (height > 1 && ad && as && (dpitch | spitch | width | od | os) % 16 == 0) {
+        std::string err;
+        MTL::ComputePipelineState* p = metal::pipeline("copy_2d", kCopy2d, "copy_2d", err);
+        if (!p) { std::fprintf(stderr, "strata metal runtime: copy_2d: %s\n", err.c_str()); return fail(kErrorUnsupported); }
+        check_purged(ad, "copy");
+        check_purged(as, "copy");
+        const struct { uint64_t dst, src, dpitch, spitch, width; } a{ad->gpu + od, as->gpu + os, dpitch / 16, spitch / 16, width / 16};
+        return metal::dispatch(st, p, &a, sizeof a, {(uint32_t) ((width / 16 + 255) / 256), (uint32_t) height, 1}, {256, 1, 1});
+    }
+    for (size_t r = 0; r < height; ++r) {
         const Error e = memcpy_async((uint8_t*) dst + r * dpitch, (const uint8_t*) src + r * spitch, width, k, st);
         if (e != kSuccess) return e;
     }

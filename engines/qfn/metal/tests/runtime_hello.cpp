@@ -173,6 +173,33 @@ int main(int argc, char** argv) {
         std::printf("3. kernel -> mapped host buffer, host reads it in place: %s\n", wrong ? "FAIL" : "OK");
     }
 
+    // ---- 3a. a 2D copy: whole 16 bytes a row (one launch) and odd widths (a copy a row), to device and to host memory
+    {
+        const size_t H = 7, dp = 8192, sp = 6144;
+        uint8_t *a = nullptr, *b = nullptr, *hb = nullptr;
+        CHECK(gpu::malloc_device((void**) &a, H * sp) == gpu::kSuccess && gpu::malloc_device((void**) &b, H * dp + 64) == gpu::kSuccess &&
+              gpu::host_alloc((void**) &hb, H * dp + 64, gpu::kHostAllocMapped) == gpu::kSuccess, "2d buffers");
+        uint8_t *ha = (uint8_t*) gpu::host_view(a), *vb = (uint8_t*) gpu::host_view(b);
+        for (size_t i = 0; i < H * sp; ++i) ha[i] = (uint8_t) (i * 7 + i / 251);
+        int wrong = 0;
+        for (const size_t w : {(size_t) 4096, (size_t) 4112, (size_t) 6144, (size_t) 16, (size_t) 1000, (size_t) 5})
+            for (int host = 0; host < 2; ++host) {
+                uint8_t* got = host ? hb : vb;
+                std::memset(got, 0xEE, H * dp + 64);
+                CHECK(gpu::memcpy_2d_async(host ? hb + 32 : b + 32, dp, a, sp, w, H, host ? gpu::kDeviceToHost : gpu::kDeviceToDevice, s) == gpu::kSuccess, "2d copy");
+                CHECK(gpu::stream_synchronize(s) == gpu::kSuccess, "2d sync");
+                for (size_t i = 0; i < H * dp + 64; ++i) {
+                    const bool in = i >= 32 && (i - 32) / dp < H && (i - 32) % dp < w;
+                    wrong += got[i] != (in ? ha[(i - 32) / dp * sp + (i - 32) % dp] : 0xEE);
+                }
+            }
+        CHECK(wrong == 0, "2d copy: %d wrong bytes", wrong);
+        std::printf("3a. 2D copies: %s\n", wrong ? "FAIL" : "OK");
+        gpu::free_device(a);
+        gpu::free_device(b);
+        gpu::free_host(hb);
+    }
+
     // ---- 3b. a stream's kernels, copies and fills in order (the buffers are untracked: only the stream's fence orders them)
     {
         const std::vector<float> zero(N, 0.0f);
