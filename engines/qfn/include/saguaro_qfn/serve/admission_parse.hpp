@@ -43,6 +43,7 @@
 #include "saguaro_qfn/kernels/sampler.hpp"     // strata::kernels::SamplerParams (AdmReq's sp), kSampleTempFloor
 #include "saguaro_qfn/platform/protocol_out.hpp"   // strata::platform::protocol_printf (the BQ / BPLACE lines)
 #include "saguaro_qfn/prefill/prefill.hpp"     // strata::prefill::Prefill (read_share_set's set_cpu_pool)
+#include "saguaro_qfn/program/admit_pics.hpp"      // which slots a picture request may be drawn to (conv_place)
 #include "saguaro_qfn/program/conv_identity.hpp"   // PLAN-p5-conv-identity item 5: the placement (conv_place)
 #include "saguaro_qfn/program/vlen_preempt.hpp"   // the pending lend / reclaim's interrupt (cy_yield_line)
 #include "saguaro_qfn/sched/group_policy.hpp"  // strata::sched::prompt_pool_of (read_share_set)
@@ -370,13 +371,13 @@ void conv_place(const AdmissionParseState<Slot, Part>& st, std::string& l) {
     for (size_t i = 0; i < st.bs.size(); ++i) {
         sv[i].slot = (int) i;
         sv[i].busy = st.bs[i].active || st.bs[i].reading || (st.slot_waits && st.slot_waits((int) i));
-        // what the slot's state can serve: the tokens its sessions hold (cached) - a picture conversation
-        // never comes back from its slot by tokens alone (BSlot.img), so its stream attracts nothing
-        sv[i].held = (st.bs[i].cached && !st.bs[i].img) ? &st.bs[i].ids : nullptr;
+        // what the slot's state can serve: the tokens its sessions hold (cached).  A picture conversation's draw a
+        // picture request only, and the read compares the pictures' keys before it goes on from that state (#36)
+        sv[i].held = strata::program::admit_pics::slot_attracts(st.bs[i].cached, st.bs[i].img, bimg) ? &st.bs[i].ids : nullptr;
         {   // (paul-oom-140b6: the stdin reader's pre-read skip reads this)
             std::lock_guard<std::mutex> lk(st.live_mu);
             if (st.live.size() < st.bs.size()) st.live.resize(st.bs.size());
-            if (sv[i].held != nullptr) {
+            if (st.bs[i].cached && !st.bs[i].img) {   // (the pre-read is a text request's)
                 if (st.live[i] != st.bs[i].ids) st.live[i] = st.bs[i].ids;
             } else {
                 st.live[i].clear();
