@@ -39,6 +39,7 @@ sample::Params params_from(const wire::Kv& kv, std::vector<int32_t>* stop);
 class FrameIO {
 public:
     FrameIO(int in_fd, int out_fd) : in_(in_fd), out_(out_fd) {}
+    bool await(const std::atomic<bool>& stop);   // until there is something to read (or EOF); false when `stop` came first
     bool read(std::vector<uint8_t>& frame);   // false at EOF or a short frame
     void write(const std::vector<uint8_t>& frame);
 
@@ -83,7 +84,7 @@ private:
     std::mutex smu_;
     std::set<int> live_;          // the handles in flight (taken at intake, given back at bdone)
     int next_ = 0;                // the next handle to hand out (in turn over kHandles)
-    std::atomic<bool> ended_{false};
+    std::atomic<bool> over_{false};   // the loop ended: the reader stops waiting
     bool lost_ = false;           // the device failed (lost(): fatal sent)
     std::string why_ = "quit";
 };

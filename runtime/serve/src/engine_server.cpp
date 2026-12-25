@@ -9,10 +9,15 @@
 #include <optional>
 
 #ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
 #include <io.h>
+#include <windows.h>
 #define SAGUARO_READ _read
 #define SAGUARO_WRITE _write
 #else
+#include <cerrno>
+#include <poll.h>
 #include <unistd.h>
 #define SAGUARO_READ ::read
 #define SAGUARO_WRITE ::write
@@ -81,6 +86,21 @@ sample::Params params_from(const wire::Kv& kv, std::vector<int32_t>* stop) {
 }
 
 // ---- FrameIO
+
+bool FrameIO::await(const std::atomic<bool>& stop) {
+    while (!stop) {
+#ifdef _WIN32
+        DWORD n = 0;
+        if (!PeekNamedPipe((HANDLE) _get_osfhandle(in_), nullptr, 0, nullptr, &n, nullptr) || n) return true;   // (not a pipe, or closed: read says)
+        Sleep(2);
+#else
+        pollfd p{in_, POLLIN, 0};
+        const int r = ::poll(&p, 1, 100);
+        if (r > 0 || (r < 0 && errno != EINTR)) return true;
+#endif
+    }
+    return false;
+}
 
 bool FrameIO::read(std::vector<uint8_t>& frame) {
     uint8_t head[4];
@@ -157,6 +177,7 @@ void EngineServer::reader(sched::HostLoop& loop) {
     std::vector<uint8_t> f;
     for (;;) {
         try {
+            if (!io_.await(over_)) return;   // (the loop ended by itself)
             if (!io_.read(f)) {
                 why_ = "the server closed the pipe";
                 break;
@@ -194,16 +215,16 @@ void EngineServer::reader(sched::HostLoop& loop) {
             break;
         }
     }
-    ended_ = true;
     loop.quit();
 }
 
 std::string EngineServer::serve(sched::HostLoop& loop) {
+    over_ = false;
     std::thread rd([&] { reader(loop); });
     loop.run();
-    // the reader ends at EOF or quit; an EOF it is still waiting on comes when the server closes the pipe
-    if (ended_) rd.join();
-    else rd.detach();
+    // the loop can end before the server closes the pipe; the reader never outlives it (it calls loop.quit())
+    over_ = true;
+    rd.join();
     return lost_ ? std::string("the device failed") : why_;
 }
 

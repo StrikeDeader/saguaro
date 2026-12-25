@@ -11,6 +11,7 @@
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/sched/host_loop.hpp"
+#include "saguaro/serve/engine_server.hpp"
 #include "toy_family.hpp"
 
 #include <atomic>
@@ -1233,9 +1234,37 @@ void cases(bool device) {
 #endif
 }
 
+#ifndef _WIN32
+// The loop ends while the server still holds the pipe open: serve() returns with its reader ended, so the pipe's
+// EOF after that finds nobody who would call the gone loop (it aborted at some shutdowns).
+void reader_ends_with_the_loop() {
+    for (int k = 0; k < 20; ++k) {
+        int in[2], out[2];
+        CHECK(pipe(in) == 0 && pipe(out) == 0);
+        saguaro::serve::FrameIO io(in[0], out[1]);
+        {
+            Rig r(false, 1, 0);
+            saguaro::serve::EngineServer es(io);
+            std::thread q([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2 * k));
+                r.loop->quit();
+            });
+            es.serve(*r.loop);
+            q.join();
+        }
+        close(in[1]);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        for (const int fd : {in[0], out[0], out[1]}) close(fd);
+    }
+}
+#endif
+
 }  // namespace
 
 int main() {
+#ifndef _WIN32
+    reader_ends_with_the_loop();
+#endif
     cases(false);
     cases(true);
     beside_cases(false);
