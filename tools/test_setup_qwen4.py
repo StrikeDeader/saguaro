@@ -299,6 +299,13 @@ class Ladder(unittest.TestCase):
     buffers + reserve on one card; the n-gram table in RAM), and the default per card."""
     CARDS = {8: 7.6, 12: 11.6, 16: 15.6, 20: 19.6, 24: 23.6, 32: 31.6}   # (what a card of that size reports, GB)
 
+    def test_the_ladder_keeps_the_larger_quant_where_it_costs_nothing(self):
+        """16 GB of RAM holds no row's context: the smallest row only where the larger one would spill off the cards."""
+        for cards, ram, want in (([6.0], 16, "ud-iq3_xxs"), ([16.0], 16, "ud-iq3_xxs"), ([24.0], 16, "ud-iq3_xxs"),
+                                 ([48.0], 16, "ud-q4_k_xl"), ([16.0, 16.0], 16, "ud-q4_k_xl"),
+                                 ([48.0, 48.0], 16, "ud-q4_k_xl"), ([8.0], 32, "ud-iq3_xxs"), ([48.0], 32, "ud-q4_k_xl")):
+            self.assertEqual(F.ladder_default("35b-a3b", cards, ram), want, (cards, ram))
+
     def test_each_tier_pick_fits_its_card(self):
         for q in F.offered("35b-a3b"):
             card = F.ladder_card("35b-a3b", q)

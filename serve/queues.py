@@ -25,6 +25,8 @@ import contextlib
 import threading
 import time
 
+from serve import ranks
+
 
 def start_queue_watch(svc):
     """A queue that has stopped moving says so, every QUEUE_WARN_S, with what holds the engine and what is waiting:
@@ -63,6 +65,13 @@ def start_queue_watch(svc):
 
     svc._queue_watch = threading.Thread(target=loop, daemon=True, name="strata-queue-watch")
     svc._queue_watch.start()
+
+
+def level_rank(stat, level: int) -> None:
+    """A turn's queue level moved: its rank with it, under the caller's ceiling - unless the client named the rank."""
+    from serve.server import PRIORITY_NAMES
+    if stat.rank_cap is not None:
+        stat.rank = ranks.clamp_rank(ranks.LEGACY_RANKS[PRIORITY_NAMES[level]], stat.rank_cap)
 
 
 def set_conv_priority(svc, cid, value, ceiling=None, key_label=None) -> dict | None:
@@ -105,6 +114,7 @@ def set_conv_priority(svc, cid, value, ceiling=None, key_label=None) -> dict | N
         for st in turns:
             st.prio = p
             st.priority = PRIORITY_NAMES[p]
+            level_rank(st, p)           # (read at the turn's next engine call)
     # (W3) and the place each waiting turn stands in: an entry still in the line moves to the new level,
     #  which is the reordering the control asks for; one already granted is its runner's own to move, at
     #  its next pause point. A moved entry means the grant it wins will be taken at p, so the release that

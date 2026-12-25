@@ -633,7 +633,10 @@ def ladder_default(key: str, cards: list, ram_gb: float, backend: str = "cuda") 
     for q in reversed(good):
         f = fit(key, q, cards, ram_gb, backend)
         if f["runs"] and f.get("spill_gib", 0.0) <= SSD_CACHE_RATIO * spare:
-            return q
+            ctx = default_context(key, cards, quant=q, ram_gb=ram_gb)
+            # (a larger row whole on the cards at the same context: nothing spills, so the better answers win)
+            return next((b for b in good if fit(key, b, cards, ram_gb, backend)["where"] == "vram"
+                         and default_context(key, cards, quant=b, ram_gb=ram_gb) >= ctx), q)
     for q in reversed(good):
         if fit(key, q, cards, ram_gb, backend)["runs"]:
             return q

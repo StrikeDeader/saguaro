@@ -203,6 +203,9 @@ def tree_state(fake: Path) -> dict:
     return state
 
 
+NOT_MAC = unittest.skipIf(sys.platform == "darwin", "the setup's check of an NVIDIA PC stops on macOS")
+
+
 class PreviewRun(unittest.TestCase):
     """One preview run against a fake install: the tree and the ports stand before and after, and the run ends
     with the summary or with the setup's own refusal - never with a traceback, never with a change."""
@@ -402,6 +405,7 @@ class TestT40Support(PreviewRun):
         self.assertEqual(two["context"], one["context"])
         self.assertEqual(auto["context"], one["context"])
 
+    @NOT_MAC
     def test_the_2x_t40_inkling_walk_finishes_on_one_card(self):
         """PLAN-t40-support-141 item 4 (N4), end to end: the 2x T40 Inkling walk with an explicit --gpus 0,1
         finishes - the setup says the first card holds every expert alone and the second is not used, and the
@@ -477,6 +481,7 @@ class TestT40Support(PreviewRun):
             self.assertEqual((edge["context"], edge["measured"], edge["args"]),
                              (131072, False, ["--tp", "4", "--chunk", "2048", "--reserve-gb", "0.5"]), gib)
 
+    @NOT_MAC
     def test_the_4x_t4_hy4_config_is_unchanged(self):
         """The T4 machine's Hy4-Flash config, byte for byte as the plan's base wrote it (T4_HY4_CONFIG above)."""
         saved: dict = {}
@@ -595,6 +600,7 @@ class TestRealModelFolders(PreviewRun):
                     return quant, m, e
         self.fail("no DeepSeek quant with an upgrade")
 
+    @NOT_MAC
     def test_deepseek_upgrade_keeps_the_old_files(self):
         quant, m, old = self.deepseek()
         d = self.models / "DeepSeek" / quant
@@ -617,6 +623,7 @@ class TestRealModelFolders(PreviewRun):
         _rc, exc, text = self.walk(a, prev)
         self.assertIn(f"would delete {d}", text, text[-6000:])
 
+    @NOT_MAC
     def test_deepseek_partial_download(self):
         quant, m, _old = self.deepseek()
         d = self.models / "DeepSeek" / quant
@@ -629,6 +636,7 @@ class TestRealModelFolders(PreviewRun):
         self.assertIsNone(exc, text[-3000:])
         self.assertIn("would download", text)
 
+    @NOT_MAC
     def test_minimax_pack(self):
         d = self.models / "mm3"
         quant = maya.recommended_mm3_quant() if hasattr(maya, "recommended_mm3_quant") else \
@@ -643,6 +651,24 @@ class TestRealModelFolders(PreviewRun):
         self.assertIsNone(exc, text[-3000:])
         shutil.rmtree(d / "maya-mm3")
         self.walk(a)
+
+    @NOT_MAC
+    def test_the_shipped_profile_goes_to_the_previews_folder(self):
+        """A fresh install has no var/: the shipped expert ranking is copied into the preview's own, not refused."""
+        got = []
+        real = shutil.copyfile
+
+        def copy(src, dst, **kw):
+            if Path(dst).name == "expert-profile.bin":
+                got.append(Path(dst))
+            return real(src, dst, **kw)
+        a = preview_args(preview_pc="4x-t4", backend="cuda", model="qwen3.8-flash-next")
+        maya.model_option(a)
+        with patch.object(maya.shutil, "copyfile", copy):
+            _rc, exc, text = self.walk(a)
+        self.assertIsNone(exc, text[-3000:])
+        self.assertEqual(len(got), 1, text[-3000:])
+        self.assertFalse(got[0].exists() or got[0].is_relative_to(self.models))
 
     def test_every_model_over_its_own_folder(self):
         """Each model with --model-dir / --gguf-dir on a folder with odd real files in it, and a config naming it."""

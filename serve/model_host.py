@@ -73,6 +73,38 @@ def host_args(cfg: dict) -> list[str]:
     return args
 
 
+NEW_FLAGS = {"--root-token": 1, "--prompt-cache-root": 1, "--decode-share": 1, "--session-keep-free-gb": 1, "--pick": 1,
+             "--draft-fixed": 0}       # (flags since 1.4.1 -> how many values)
+
+
+def known_args(args: list[str], env=None) -> list[str]:
+    """args without the new flags an older host does not know: --update keeps the engine from before when the new one
+    does not build, and a host ends at an argument it does not know.  Asked once a start, only when one is there."""
+    if not any(a in NEW_FLAGS for a in args):
+        return args
+    try:
+        said = subprocess.run([args[0], "--help"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+                              env=env, errors="replace")
+        text = said.stdout + said.stderr
+    except (OSError, subprocess.TimeoutExpired):
+        return args
+    if "usage: saguaro-model" not in text:
+        return args
+    out, i, left = [], 0, []
+    while i < len(args):
+        n = NEW_FLAGS.get(args[i])
+        if n is not None and args[i] not in text:
+            left.append(args[i])
+            i += 1 + n
+            continue
+        out.append(args[i])
+        i += 1
+    if left:
+        print(f"[saguaro] the model host is an older build: started without {', '.join(left)} (update it: "
+              "./saguaro.sh --update)", flush=True)
+    return out
+
+
 def _pack_sample(path: Path) -> str:
     """A pack file's content key: its size and a hash of its whole GGUF metadata block (the header and every key up to
     the tensor table's end - the tokenizer's tokens, merges and template are all in it, past any first MiB: F10),
@@ -230,6 +262,7 @@ class ModelHostEngine:
             self.args += ["--turn-token", str(turn_token)]
         if isinstance(root_token, int) and root_token >= 0:
             self.args += ["--root-token", str(root_token)]
+        self.args = known_args(self.args, env)
         self.stop_ids = [int(s) for s in stop_ids]
         self.log_path, self.env = log_path, env
         self.Died, self.Overflow = died, overflow

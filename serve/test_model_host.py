@@ -9,7 +9,9 @@ early-closed stream.
 """
 from __future__ import annotations
 
+import contextlib
 import http.client
+import io
 import json
 import queue
 import os
@@ -71,6 +73,35 @@ class HostArgsTest(unittest.TestCase):
         args = model_host.host_args({**base, "draft_fixed": True, "pick": "check"})
         self.assertIn("--draft-fixed", args)
         self.assertEqual(args[args.index("--pick") + 1], "check")
+
+
+@unittest.skipIf(sys.platform == "win32", "a shell script as the host")
+class OlderHostTest(unittest.TestCase):
+    """--update kept 1.4.0's engine: the server starts it without the flags it does not know."""
+
+    def host(self, usage):
+        p = Path(tempfile.mkdtemp()) / "saguaro-model"
+        p.write_text(f"#!/bin/sh\necho '{usage}' >&2\nexit 2\n")
+        p.chmod(0o755)
+        return str(p)
+
+    def test_new_flags_only_to_a_host_that_knows_them(self):
+        old = self.host("usage: saguaro-model --pack <gguf> [--turn-token N] [--draft D]")
+        new = self.host("usage: saguaro-model --pack <gguf> " + " ".join(f"[{f}]" for f in model_host.NEW_FLAGS))
+        rest = ["--serve", "--turn-token", "7"]
+        extra = ["--root-token", "7", "--decode-share", "0.5", "--draft-fixed"]
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(model_host.known_args([old] + extra + rest), [old] + rest)
+        self.assertIn("--root-token, --decode-share, --draft-fixed", said.getvalue())
+        self.assertEqual(model_host.known_args([new] + extra + rest), [new] + extra + rest)
+        gone = "/nowhere/saguaro-model"
+        self.assertEqual(model_host.known_args([gone] + extra), [gone] + extra)
+
+    def test_the_real_host_names_every_new_flag(self):
+        text = (Path(__file__).resolve().parents[1] / "app" / "model_host" / "host_main.cpp").read_text(encoding="utf-8")
+        usage = text[text.index("usage: saguaro-model"):text.index("return 2;")]
+        for flag in model_host.NEW_FLAGS:
+            self.assertIn(flag, usage)
 
 
 @unittest.skipUnless(TOY and Path(TOY).exists(), "MODEL_HOST_TEST_TOY names no built saguaro-model-toy")

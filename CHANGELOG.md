@@ -271,11 +271,13 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
 - **A guide for trying Saguaro on a card we have not tested:** [docs/TRY-YOUR-CARD.md](docs/TRY-YOUR-CARD.md).
 - **The setup treats every NVIDIA card by its generation and memory, not by its name.** Four Tesla T40s, or other cards with
   more memory than a T4, get Hy4-Flash's four-card layout and its 131K context instead of 32K. Two cards that each hold all of
-  Inkling 2 Mini set up on one of them instead of stopping. On a small card Qwen offers the quant with the most context.
-  The advice to lock the clocks now goes to every NVIDIA layer split. Not run on these cards; checked with pretend PCs.
+  Inkling 2 Mini set up on one of them instead of stopping. Where memory is short, Qwen4 offers the quant with the most
+  context, and the larger one where that costs no context and fits on the cards. The advice to lock the clocks comes with
+  Qwen4's and Hy4-Flash's layer splits whatever the NVIDIA cards are called. Not run on these cards; checked with pretend PCs.
 - **The Monitor shows load, power and temperature with a single graphics card too** (#41, thanks to fdh-jewe).
 - **Requests with a rank: a low-ranked request no longer stops the queue.** When a long read had given way while one waited,
-  no new request started until the low one had aged; with rank 0 this lasted for good.
+  or when a rank-0 request had waited long for memory, no new request started until the low one had aged - with rank 0 for
+  good. A conversation's own level, set on the Monitor, now moves its turns' rank too; a rank the client named stays.
 
 ### Saguaro 1.4.0-beta (prerelease)
 

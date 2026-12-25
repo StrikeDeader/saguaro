@@ -103,6 +103,7 @@ int usage() {
                  "[--prompt-cache-root N] [--decode-share X] [--save-delay S] [--session-keep-free-gb N] "
                  "[--keep N] [--kv-window N] [--numa 0,0,1,1] [--p2p 0-1,2-3|none] [--layout <row>] "
                  "[--settings-file <config>] [--json] [--draft-fixed] [--pick card|host|check] "
+                 "[--turn-token N] [--root-token N] "
                  "[--describe | --plan | --serve]\n");
     return 2;
 }

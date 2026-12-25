@@ -103,12 +103,12 @@ def measure(rows: list, every: int = 1) -> dict:
 
 
 def judge(starts: list, *, every: int = 1, in_run: bool = False, want: int = 0,
-          platform: str = sys.platform) -> tuple:
+          platform: str | None = None) -> tuple:
     """(verdict, report lines): PASS, FAIL or NOT-RUN over the last engine start.  in_run: the log part of one gate
     step, where a restart between ledger lines is itself a FAIL; want: the answers that step sent."""
     seen = [s for s in starts if s]
     if not seen:
-        if not platform.startswith("linux"):
+        if not (platform or sys.platform).startswith("linux"):
             return "NOT-RUN", ["the engine prints no host RAM ledger on this platform (it reads /proc)"]
         return "FAIL", ["no \"host RAM ledger\" line in the log: nothing was judged (the QFN engine prints it at each "
                         "batch answer's end)"]

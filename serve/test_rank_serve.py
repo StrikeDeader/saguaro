@@ -13,12 +13,14 @@ import contextlib
 import io
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate                                   # noqa: E402
-from serve.server import ByteTokenizer, MockEngine, Service               # noqa: E402
+from serve.server import (ByteTokenizer, MockEngine, PRIORITY_HIGH, PRIORITY_LOW,   # noqa: E402
+                          Service)
 from serve.test_fair import ROOT                                          # noqa: E402
 
 MIB = 1024 * 1024
@@ -49,11 +51,20 @@ class RankEndToEnd(unittest.TestCase):
         self.engine = RankEngine(self.tok)
         self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
 
-    def ask(self, req):
+    def ask(self, req, conv=None):
         """One request through the server (the test_priority harness): checked, run, and its text collected."""
         self.svc.check_request(req)
         ids, thinking, max_new = self.svc.prepare([{"role": "user", "content": "hi"}], None,
                                                   {"enable_thinking": False}, 8)
+        if conv is not None:
+            opened = self.svc._conv_open
+
+            def _conv_open(*a, **kw):
+                c = opened(*a, **kw)
+                c.priority = conv
+                return c
+            self.svc._conv_open = _conv_open
+            self.addCleanup(setattr, self.svc, "_conv_open", opened)
         text = ""
         gen = self.svc.run(ids, thinking, None, max_new, req, threading.Event())
         for kind, val in gen:
@@ -79,6 +90,45 @@ class RankEndToEnd(unittest.TestCase):
         totals = self.svc.expert_counters.totals()
         self.assertEqual((totals["hits"], totals["misses"], totals["bytes"]),
                          (6, 4, 4 * MIB))          # the two requests' figures, each under its own rank
+
+    def test_a_conversations_own_level_names_the_rank(self):
+        """The Monitor's control: its level names the turn's rank too, under the ceiling; a rank the client named
+        stays."""
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.ask({}, conv=PRIORITY_LOW)
+            self.ask({"rank": 4}, conv=PRIORITY_LOW)
+            self.ask({"priority": "low"}, conv=PRIORITY_HIGH)       # (8, held at the default ceiling 5)
+            self.svc.rank_ceiling = 9
+            self.ask({}, conv=PRIORITY_HIGH)
+        self.assertEqual([c["_rank"] for c in self.engine.calls], [2, 4, 5, 8])
+
+    def test_a_queued_turn_takes_the_new_level(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.svc.rank_ceiling = 9
+            self.svc.fifo.set_capacity(1)
+            hold, first, done = threading.Event(), threading.Event(), []
+            real = self.engine.generate
+
+            def generate(ids, max_new, sampling, cancel, embeddings=None):
+                first.set()
+                hold.wait(10)
+                yield from real(ids, max_new, sampling, cancel, embeddings)
+            self.engine.generate = generate
+            a = threading.Thread(target=lambda: done.append(self.ask({"rank": 5, "priority": "high"})))
+            a.start()
+            self.assertTrue(first.wait(10))
+            b = threading.Thread(target=lambda: done.append(self.ask({})))
+            b.start()
+            end = time.monotonic() + 10
+            while not self.svc.waiting and time.monotonic() < end:
+                time.sleep(0.005)
+            queued = next(iter(self.svc.waiting))
+            self.svc.set_conv_priority(queued.conv.id, "high")
+            hold.set()
+            a.join(10)
+            b.join(10)
+        self.assertEqual(done, ["ok", "ok"])
+        self.assertEqual(sorted(c["_rank"] for c in self.engine.calls), [5, 8])
 
 
 if __name__ == "__main__":

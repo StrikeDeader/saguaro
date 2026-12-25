@@ -4469,6 +4469,7 @@ class RequestStat:
         # request's "_rank" (the body's "rank" / the X-Saguaro-Rank header, under the principal's ceiling).
         # The per-rank expert counters (SCHED-7) read it; None: a caller that never went through it
         self.rank = None
+        self.rank_cap = None       # (the ceiling of a rank its queue level named; None: the client named the rank)
         self.key_name = None       # (1.2.5: the name of the API key that authenticated this request - what the
         #  Monitor shows beside its priority instead of the key; None: the server has no key, or it has no name)
         self.prio, self.fifo_prio = PRIORITY_NORMAL, PRIORITY_NORMAL    # (task f1: the level its step-aside
@@ -4933,6 +4934,8 @@ class Service:
             self._note_rank_cap(req.get("_key_label"), rank, ceiling, derived=want is None)
             rank = ceiling
         req["_rank"] = rank
+        if want is None:                        # (named by the level: a conversation's own level moves it, under this)
+            req["_rank_cap"] = ceiling
         # PLAN-p124s: the model's live Turbo (control panel, sidecar) is the web app's own chats' setting only - an
         # API request (_api is the handler's own marker, never the client's word) runs exact unless its OWN `turbo`
         # field asks; one of the app's chats that says off keeps off - it overrides the panel's setting for itself
@@ -7566,6 +7569,8 @@ class Service:
         while True:
             last0 = getattr(self.engine, "last", None)
             smp_call, n_call = guard.sampling(smp, len(produced), left) if guard is not None else (smp, left)
+            if stat is not None and stat.rank_cap is not None and stat.rank != (smp_call or {}).get("_rank"):
+                smp_call = {**(smp_call or {}), "_rank": stat.rank, "_priority": stat.prio}   # (the conversation's own)
             gen = self.engine.generate(cur, n_call, smp_call, cancel, embeddings=emb) if emb else \
                 self.engine.generate(cur, n_call, smp_call, cancel)
             slice_s, t0, cut, pausing, claimed = fair_slice_seconds(), None, False, False, False
@@ -8055,6 +8060,7 @@ class Service:
         stat.key_name = (sampling or {}).get("_key_name")   # (1.2.5: the key's name beside its priority in the Monitor)
         stat.rank = (sampling or {}).get("_rank")           # (P5 item 4: the request's rank - the per-rank
         #  expert counters count it; a caller that never went through check_request leaves it None = the default 5)
+        stat.rank_cap = (sampling or {}).get("_rank_cap")
         prio = request_priority(sampling)               # (R122: its place in the FIFO and the preemption rule)
         stat.cid = (sampling or {}).get("_cid")
         stat.prompt_tokens, stat.max_tokens, stat.queued_at = len(ids), max_new, my_started
@@ -8071,6 +8077,7 @@ class Service:
             cp = stat.conv.priority                     # (task f1: the conversation's OWN priority beats what this
             if cp is not None:                          #  request asked for - body, header or config default
                 prio = cp
+                srv_queue.level_rank(stat, prio)
             stat.prio = stat.fifo_prio = prio           # (its decisions and its FIFO claim start at one level;
             stat.priority = PRIORITY_NAMES[prio]        #  a set mid-answer moves them again, at the pause points)
             self.status["queued"] += 1
