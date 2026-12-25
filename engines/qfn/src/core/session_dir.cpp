@@ -1503,6 +1503,7 @@ void SessionDir::drop_entry_locked(size_t i, const char* why) {
     std::error_code ec;
     fs::remove(entries_[i].path, ec);
     const char* key = std::strstr(why, "superseded") ? "superseded" : std::strstr(why, "age") ? "age"
+                    : std::strstr(why, "file limit") ? "count"
                     : std::strstr(why, "least recently") ? "lru" : std::strstr(why, "unreadable") ? "unreadable" : "other";
     note_locked("deleted", entries_[i].peek.live.ids.size(), entries_[i].peek.bytes, 0, key);
     say(std::string("deleted ") + fs::path(entries_[i].path).filename().string() + " (" + why + ")");
@@ -1705,8 +1706,8 @@ void SessionDir::enforce_caps_locked() {
             if (evictable_locked(i) && (oldest == entries_.size() || entries_[i].seq < entries_[oldest].seq)) oldest = i;
         if (entries_.size() <= o_.max_files || oldest == entries_.size()) break;
         // name the limit this drop hit, with its number: the folder's FILE-count cap (a safety net), not the
-        // size cap above (PLAN-qfn-small-141 step 2).  "least recently" stays the drop_entry_locked key's
-        // match ("lru").
+        // size cap above (PLAN-qfn-small-141 step 2).  "file limit" is the drop_entry_locked key's
+        // match ("count").
         const std::string file_why = "least recently used, over the folder's file limit (" + std::to_string(o_.max_files) + " files)";
         drop_entry_locked(oldest, file_why.c_str());
     }

@@ -135,6 +135,12 @@ class Notes(unittest.TestCase):
         whole = self.text(sess_event="wrote", sess_tokens=149134, sess_bytes=2400 << 20, sess_ms=2700, sess_why="background")
         self.assertIn("in the background", whole)
 
+    def test_too_many_files(self):
+        f = dict(sess_event="deleted", sess_tokens="12000", sess_bytes="400000000", sess_ms="0", sess_why="count")
+        t = QE.session_event_text(f, {"max_files": 64, "max_bytes": 68_700_000_000})
+        self.assertIn("at most 64 conversations", t)
+        self.assertNotIn("68.7", t)                          # (the size was not the limit it hit)
+
     def test_turn_saved(self):
         t = self.text(sess_event="turn_saved", sess_tokens=149134, sess_bytes=310_000_000, sess_ms=420, sess_why="slot4")
         self.assertEqual(t, "saved a 149,134-token conversation after its turn (slot4): 310 MB appended (0.4 s, in the background)")

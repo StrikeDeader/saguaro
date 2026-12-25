@@ -905,6 +905,8 @@ def session_event_text(f: dict, state: dict | None) -> str | None:
                    "age": f"removed {conv} unused for {cap.get('max_age_days', '?')} days",
                    "lru": f"removed the least recently used conversation ({tokens:,} tokens) to stay under "
                           f"{human_bytes(cap.get('max_bytes', 0))}",
+                   "count": f"removed the least recently used conversation ({tokens:,} tokens): the folder holds at "
+                            f"most {cap.get('max_files', '?')} conversations",
                    "foreign": "removed a file saved by another model or other settings",
                    "stray": "removed a save an earlier run did not finish",
                    "unreadable": "removed an unreadable conversation file"}

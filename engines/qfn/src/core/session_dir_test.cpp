@@ -263,11 +263,15 @@ int main() {
     {
         SessionDir::Options o = opts(dir, id);
         o.max_files = 2;
+        std::string events;
+        o.event = [&](const std::string& e) { events += e + "\n"; };
         SessionDir sd(o);
         sd.open();
         sd.write(std::make_shared<SavedConversation>(conv(tokens(90000, 1000), 5)));
         sd.flush();
         check(sd.files() == 2 && session_files(dir) == 2, "max_files drops the least recently used");
+        check(events.find("sess_why=count") != std::string::npos && events.find("sess_why=lru") == std::string::npos,
+              "and says it was the number of files, not their size");
         int64_t t = 0;
         auto pb = b; pb.push_back(1);
         check(!sd.fetch(pb, {}, false, 0, t), "the dropped one was B: written after A, but A was RESUMED since");
