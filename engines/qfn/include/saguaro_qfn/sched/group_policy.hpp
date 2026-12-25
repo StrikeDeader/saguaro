@@ -1,22 +1,7 @@
-// include/saguaro_qfn/sched/group_policy.hpp - the batch-group policy that lived in generate.cpp's main() (P4 item 1's
-// third unit: the map's M10 - sched/'s first slice, R31's pure half; P4 item 1's fourth unit, PLAN-p4-unit-4:
-// R31's auto-resolution, resolve_groups_auto, joined it; P4 item 1's fifth unit, PLAN-p4-unit-5: R38's prompt-path
-// pool selector, prompt_pool_of, joined it; P4 item 1's sixth unit, PLAN-p4-unit-6: R61's quiet predicate,
-// stage_quiet, joined it; P4 item 1's seventh unit, PLAN-p4-unit-7: R63's decode turn, decode_turn, joined it -
-// the sections below say which is which).
-//
-// Moved from engines/qfn/src/program/generate.cpp (PLAN-p4-unit-3; ref/ARCH-saguaro.md's sched/ unit: the ranks,
-// the admission, the StepPolicy): batch_groups_for (the Options -> batch_groups::Input adapter the --batch-groups /
-// --batch-mtp resolution reads) and slots_in_windows (the --batch clamp to the slots whose windows hold at most
-// kVerifyMaxT rows).  generate.cpp includes this and calls through; nothing here reads a device, a kernel or a
-// clock - the two env reads, the arithmetic and the batch_groups library call are the whole of it - so the unit
-// test runs on the CPU alone.
-//
-// The moved lambdas captured main()'s locals by [&]; the explicit state struct below is what the move carries
-// (the map's section 4): Options and the stages are generate.cpp's file-local types, so the struct carries the
-// fields the two bodies read or write by reference, plus the two values they read once (the stage count, the
-// piped-MTP env flag) and the resolved --batch-mtp.  The bodies' statements, order and arguments are the moved
-// ones; only the capture reads go through the struct (REPORT-p4-unit-3.md lists every rewritten line).
+// include/saguaro_qfn/sched/group_policy.hpp - the batch-group policy moved out of generate.cpp's main() (P4 item 1's
+// sched/ units; docs/dev/P4-SPLIT-MAP.md's M10 - each section's own comment below names its unit).  generate.cpp
+// includes this and calls through; nothing here reads a device, a kernel or a clock - the two env reads, the
+// arithmetic and the batch_groups library call are the whole of it - so the unit test runs on the CPU alone.
 #pragma once
 
 #include "saguaro_qfn/program/batch_groups.hpp"

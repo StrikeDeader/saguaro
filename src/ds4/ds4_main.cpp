@@ -2734,10 +2734,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::atomic<long long> lines_posted{0};
         long long lines_taken = 0;
         long long lk_owner = -1;           // the request the prompt lookup's history follows (its rounds alone)
-        // DS4_READER=1 (logs/maya/PLAN-ds4-reader.md): a prompt of DS4_READER_MIN (a chunk a stage) tokens or more,
-        // with an answer running, is read on a thread of its own in pieces of DS4_READER_PIECE_TOKENS (a piece's
-        // tokens): each piece's run goes through the cards while the answers keep decoding; between two pieces the
-        // loop admits the requests that came and reads the prompts whole in one piece, as at a piece boundary
+        // DS4_READER (on by default since 1.3.10; =0 off; logs/maya/PLAN-ds4-reader.md): a prompt of
+        // DS4_READER_MIN (a chunk a stage) tokens or more, with an answer running, is read on a thread of its
+        // own in pieces of DS4_READER_PIECE_TOKENS (a piece's tokens): each piece's run goes through the cards
+        // while the answers keep decoding; between two pieces the loop admits the requests that came and reads
+        // the prompts whole in one piece, as at a piece boundary
         const bool bg_reader = m.reader_on();
         const size_t bg_min = env_count("SAGUARO_DS4_READER_MIN", m.prompt_chunk() > 0 ? m.prompt_chunk() : 8192);
         const size_t bg_piece = env_count("SAGUARO_DS4_READER_PIECE_TOKENS", (int) read_piece);

@@ -35,8 +35,6 @@ class FakeSpec:
     context: int = CONTEXT
     vocab: int = VOCAB
     kv_bytes_token: int = KV_BYTES_TOKEN
-    # the admission's own figures: the bytes a prompt's K/V costs on the fake card (the stand-in's FakeCard)
-    resident_base: int = 64 << 20          # the working set the card holds before any conversation (64 MiB)
     answer_reserve: int = 32768            # the tokens an answer may still grow into (ARCH's ModelSpec field)
     notes: dict = field(default_factory=dict)
 

@@ -848,7 +848,7 @@ void put_all(Out& o, const SavedConversation& s, const std::vector<SessionKvSour
 }
 
 // SessionWriteOptions::deepest_checkpoint_only: the checkpoints a file carries - the deepest one and its floor, or with
-// SAGUARO_CKPT_SPREAD on (the default) the spread set (session_checkpoint_indexes) - written for every stage (the
+// SAGUARO_CKPT_SPREAD on the spread set (session_checkpoint_indexes) - written for every stage (the
 // stages' lists are parallel: conversation_checkpoints_split); none when they do not line up
 std::vector<size_t> deepest_pick(const SavedConversation& s) {
     if (s.checkpoints.empty()) return {};

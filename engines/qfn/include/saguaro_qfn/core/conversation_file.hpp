@@ -208,19 +208,19 @@ bool session_file_write(const std::string& path, const SavedConversation& meta, 
                         size_t& bytes, std::string& error, const SessionWriteOptions& options = {},
                         SessionStatus* status = nullptr);
 
-// The checkpoints worth a disk write.  SAGUARO_CKPT_SPREAD off (0): the deepest one (the next turn's resume point
-// when the live tail was rewritten) and the next deepest below it, its floor (session_floor_checkpoint): in a slot
-// that is the previous turn's end-of-prompt point (slot_grid_settle_off), where a history re-rendered without an
-// earlier turn's reasoning still matches - the chat template keeps reasoning only on and after the last user turn,
-// and agent clients drop it - so a conversation that comes back from disk with its older reasoning gone resumes
-// there instead of from 0.  Older checkpoints only serve edits further back and cost ~118 MB each at this
-// geometry.  On (the default): the SPREAD set (core::spread_keep: the newest two message starts, one checkpoint
-// every N tokens back to the start, and every pinned prefix), so a conversation restored from its file re-reads at
-// most ~N tokens wherever its client diverged, instead of the whole conversation (Q11).  Ascending indexes; see
+// The checkpoints worth a disk write.  SAGUARO_CKPT_SPREAD off (0, the default): the deepest one (the next turn's
+// resume point when the live tail was rewritten) and the next deepest below it, its floor (session_floor_checkpoint):
+// in a slot that is the previous turn's end-of-prompt point (slot_grid_settle_off), where a history re-rendered
+// without an earlier turn's reasoning still matches - the chat template keeps reasoning only on and after the last
+// user turn, and agent clients drop it - so a conversation that comes back from disk with its older reasoning gone
+// resumes there instead of from 0.  Older checkpoints only serve edits further back and cost ~118 MB each at this
+// geometry.  On: the SPREAD set (core::spread_keep: the newest two message starts, one checkpoint every N tokens
+// back to the start, and every pinned prefix), so a conversation restored from its file re-reads at most ~N tokens
+// wherever its client diverged, instead of the whole conversation (Q11).  Ascending indexes; see
 // session_checkpoint_indexes.
 std::vector<ConversationCheckpoint> session_checkpoints_to_save(const std::vector<ConversationCheckpoint>& chain);
 /// The chain indexes `session_checkpoints_to_save` selects: with the spread rule on, the kept ones ascending (the
-/// chain must be sorted by length, as every caller's is; an unsorted chain falls back to the deepest-only choice);
+/// chain must be sorted by length, as every caller's is; an unsorted chain takes the off rule);
 /// with it off, the index of `session_deepest_checkpoint` and of `session_floor_checkpoint` when there is one,
 /// ascending.  Empty for an empty chain.
 std::vector<size_t> session_checkpoint_indexes(const std::vector<ConversationCheckpoint>& chain);

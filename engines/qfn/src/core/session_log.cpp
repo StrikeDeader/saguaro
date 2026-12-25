@@ -147,8 +147,9 @@ void state_refs(std::vector<Ref>& out, uint64_t image, uint64_t group, uint64_t 
 }
 bool same_ids(const ConversationCheckpoint& a, const ConversationCheckpoint& b) { return a.ids == b.ids; }
 
-// which checkpoints of each image are written (session_checkpoint_indexes: the file's deepest one, or with
-// SAGUARO_CKPT_SPREAD on the spread set - the same choice conversation_file.cpp's deepest_pick makes), or all
+// which checkpoints of each image are written (session_checkpoint_indexes: the file's off-rule pair - the deepest
+// one and its floor - or with SAGUARO_CKPT_SPREAD on the spread set - the same choice conversation_file.cpp's
+// deepest_pick makes), or all
 std::vector<size_t> picks_of(const SavedConversation& s, bool deepest_only) {
     std::vector<size_t> all(s.checkpoints.size());
     for (size_t i = 0; i < all.size(); ++i) all[i] = i;

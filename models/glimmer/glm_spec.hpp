@@ -145,13 +145,15 @@ inline int64_t drafter_ring_bytes(const gl::DFlashGeometry& d) {
 
 // ---- the per-slot scratch estimate (ARCH 3's ScratchFn: bytes for a StepShape per device) -------------------
 
-// One slot's forward workspace (a decode cell or a read position): exactly the buffers glm_model.cpp's
+// One slot's forward workspace (a decode cell or a read position): the buffers glm_model.cpp's
 // Impl::grow() sizes per slot - the f32 activations (x, x2, cur, y, res, pre, down: 7 x E; q, gate,
 // attn_out, gated, qn: 5 x qdim; kn, k, v: 3 x kdim; up, gt, act: 3 x FF), the split-K partials at the
 // policy's cap, the drafter's taps (n_taps x E), the q8_1 forms on the quantised path (xq, preq, hq: E;
 // gatedq: qdim; actq: FF), the host staging (the embedding rows, the views, the append plans, the store
-// descriptors, the position, the row pointer).  The model's own workspace until the planner hands it the
-// step's ScratchView (GL1.2); a read uses 16 slots (its sub-batch).
+// descriptors, the position, the row pointer) - except the stage hand-off's B_HAND payload (2 x E floats,
+// multi-stage placements only; placement carves the scratch exactly, so the estimate's miss is inert).
+// The model's own workspace until the planner hands it the step's ScratchView (GL1.2); a read uses 16
+// slots (its sub-batch).
 inline uint64_t per_slot_bytes(const gl::Geometry& g, int64_t n_taps, bool quant) {
     const int64_t E = g.embd, FF = g.ffn;
     const int64_t qdim = g.n_head * g.head_dim, kdim = g.n_kv * g.head_dim;

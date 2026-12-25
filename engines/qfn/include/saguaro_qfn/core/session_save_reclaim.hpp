@@ -14,8 +14,8 @@ struct SessionSaveReclaimed {
 // eviction: freed capacity is not necessarily physical RAM returned by the allocator.
 // No allocation happens here: the pressure path runs where allocating is what must not happen.
 // Preserve every explicit pin and exactly the checkpoints the file would have selected
-// (session_save_selected: the deepest one, or with SAGUARO_CKPT_SPREAD on the spread set; `spacing` names it
-// explicitly for a test, the default is the knob).
+// (session_save_selected: the off rule's pair - the deepest one and its floor - or with SAGUARO_CKPT_SPREAD on
+// the spread set; `spacing` names it explicitly for a test, the default is the knob).
 template<class Probe>
 SessionSaveReclaimed session_save_reclaim(std::vector<ConversationCheckpoint>& chain,
                                         ConversationCache& cache, const SessionSaveLive& live,

@@ -57,8 +57,6 @@ MAX_PIXELS = 4194304                         # one picture's pixels: Hy4's max, 
 HEADER = 8                                   # magic + count
 RECORD = 16                                  # start + width + height
 
-MAX_BLOB = HEADER + MAX_COUNT * (RECORD + MAX_PIXELS * 3)   # the largest blob IMG1 accepts
-
 
 def check(pictures) -> None:
     """A blob's pictures fit IMG1's limits (ValueError otherwise - a 400's wording, as the readers' refusals)."""
