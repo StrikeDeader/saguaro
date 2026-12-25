@@ -75,6 +75,16 @@ uint64_t overheads_sum(const Table& t, int dev) {
     return n;
 }
 
+// The ledger's OWN computed overheads field for one device view - the sum it accumulates into
+// DeviceTable.overheads at table() time (ledger.hpp, the `v.overheads += bytes` loop), read directly so
+// that field's arithmetic is pinned rather than recomputed from the rows (nits-g4-141 B9).
+uint64_t overheads_field(const Table& t, int dev) {
+    for (const auto& v : t.views) {
+        if (v.where == Where::device && v.dev == dev) return v.overheads;
+    }
+    return 0;
+}
+
 bool has_row(const Table& t, int dev, const char* name, uint64_t bytes) {
     for (const auto& [n, b] : overheads_of(t, dev)) {
         if (n == name && b == bytes) return true;
@@ -256,6 +266,10 @@ int main() {
         uint64_t sample_sum = 0;
         for (const auto& s : meter.samples()) sample_sum += s.bytes;
         check(overheads_sum(t, 9) == sample_sum && sample_sum == 512 * MIB, "the view and the samples agree");
+        // the ledger's OWN overheads field (its `v.overheads += bytes` accumulation) carries the same sum:
+        // without this the field's arithmetic is untested - the check above re-sums the rows itself
+        check(overheads_field(t, 9) == sample_sum && sample_sum == 512 * MIB,
+              "the ledger's computed overheads field carries the sum, not just the rows");
     }
 
     std::printf("mem_overheads_test: %d checks OK\n", checks);

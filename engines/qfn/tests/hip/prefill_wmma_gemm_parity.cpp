@@ -290,6 +290,16 @@ int main() {
         return 77;
     }
 
+    // nits-g4-141 B15: whether a big shape that comes back Skipped on this card is the by-design gfx12
+    // decline or a failed launch.  The dispatch (wmma_gemm.cu) declines the large regime on a gfx12 device
+    // so hipBLASLt answers it - but only with the step-2 kernel's opt-in OFF; with SAGUARO_WMMA_GFX12_128=1
+    // the 128x128 kernel takes every big shape (they all meet its gates: T >= 64, N >= 1024, K % 64), so a
+    // Skipped big shape then can only be a launch that failed.  The opt-in is read with the dispatch's own
+    // semantics (set and not starting with '0').
+    const bool on_gfx12 = strata::kernels::gfx_arch_is_gfx12_wmma(properties.gcnArchName);
+    const char* g12_128_env = std::getenv("SAGUARO_WMMA_GFX12_128");
+    const bool g12_128_on = g12_128_env != nullptr && g12_128_env[0] != 0 && g12_128_env[0] != '0';
+
     hipStream_t stream = nullptr;
     HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
 
@@ -350,9 +360,12 @@ int main() {
     // 956 B/lane of scratch, rocprofv3 on mortar's RX 9070 XT - and hipBLASLt answers the regime), so they skip
     // there rather than fail; SAGUARO_WMMA_GFX12_128=1 (step 2's opt-in kernel) puts a kernel back on them and
     // these check the 128x128 tiling to the same bar - the shapes span its BM 128 / BN 128 tiles and its one to
-    // four BK 64 slabs.
+    // four BK 64 slabs.  {64, 1088, 64} is the column-mask shape: every other N here is a multiple of BN 128, so
+    // the 128x128 kernel's `n >= N` store mask (wmma_gemm.cu's last-column-tile clamp) was never exercised - 1088
+    // leaves a 64-column partial last tile (nits-g4-141 C4 / wmma-gfx12-fix NIT-2).
     const std::vector<BigShape> k_big_shapes = {
         {64, 1024, 64}, {65, 1024, 128}, {127, 1024, 256}, {129, 2048, 64}, {129, 2048, 128}, {256, 2048, 256},
+        {64, 1088, 64},
     };
 
     size_t passed_count = 0;
@@ -462,8 +475,21 @@ int main() {
                     b_max_abs = std::max(b_max_abs, case_max_abs);
                     global_max_abs = std::max(global_max_abs, case_max_abs);
                 } else if (status == CaseStatus::Skipped) {
-                    skipped_count++;
-                    b_skipped++;
+                    // nits-g4-141 B15: with the step-2 kernel opted in on a gfx12 card, a Skipped big shape
+                    // is a launch that failed (the kernel meets its gates and must run), not the by-design
+                    // gfx12 decline - fail it, so a launch failure cannot exit 0 and the test can tell "the
+                    // kernel ran" from "it never launched".  Opt-in off: the decline is deliberate (hipBLASLt
+                    // answers the regime) and the skip stands.
+                    if (on_gfx12 && g12_128_on) {
+                        failure_count++;
+                        std::fprintf(stderr, "FAIL: big shape skipped on gfx12 with SAGUARO_WMMA_GFX12_128=1 - "
+                                     "the launch failed (not the by-design decline): dtype=%s T=%ld N=%ld K=%ld "
+                                     "ldy=%ld beta=%.1f\n",
+                                     dtype_str, bs.T, bs.N, bs.K, ldy, cfg.beta);
+                    } else {
+                        skipped_count++;
+                        b_skipped++;
+                    }
                 }
             }
             std::printf("  dtype=%s big T=%3ld N=%4ld K=%3ld: %zu passed, %zu skipped, max_abs=%.9g %s\n",

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import shutil
 import struct
 import sys
 import tempfile
@@ -108,6 +109,9 @@ REAL_TOP = [("fc.weight", GGML["Q8_0"], [15360, 5120]),
 class DrafterPackGguf(unittest.TestCase):
     def setUp(self):
         self.dir = pathlib.Path(tempfile.mkdtemp())
+        # the synthetic GGUF (the heavy test's stands in for the real ~216 MB file) must not stay under
+        # TMPDIR: remove the whole tree when the test is done (nits-g4-141 C11)
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
 
     def convert(self, tensors=None, **kw):
         dflash = write_dflash(self.dir / "dflash.gguf", synthetic_dflash(tensors))

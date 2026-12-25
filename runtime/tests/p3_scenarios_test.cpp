@@ -449,11 +449,15 @@ void scenario_equal_rank_break() {
                            .admitted_at = 100.0, .held = {4 * GIB}, .growing = true, .blocked = true});
         pp.track(PauseConv{.slot = 1, .id = 2, .base_rank = saguaro::config::kDefaultRank,
                            .admitted_at = 200.0, .held = {4 * GIB}, .growing = true, .blocked = true});
+        // the paused conversation carries a real position into the pause, so the checks below say what
+        // their messages say - a produced_of == 0 with set_produced never called is trivially true
+        // (nits-g4-141 B13: the same shape as scenario 4's, fixed there too)
+        pp.set_produced(2, 567);
         check(pp.on_wait(1) == WaitAction::kPauseRequested, "the FORCED deadlock asks for a pause");
         check(pp.run_boundary(), "the pause runs at the step boundary");
-        check(pp.produced_of(2) == 0, "the paused conversation keeps its position (Q18)");
+        check(pp.produced_of(2) == 567, "the paused conversation keeps its position (Q18)");
         check(pp.resume_next(), "the paused one resumes when there is room");
-        check(pp.produced_of(2) == 0, "the resume continues at the same position - no token twice (DET-4)");
+        check(pp.produced_of(2) == 567, "the resume continues at the same position - no token twice (DET-4)");
     }
 }
 
@@ -484,6 +488,9 @@ void scenario_paused_resume_no_duplicate_token() {
     // a lower-rank conversation gives way (SCHED-9): the pick is DEFERRED to the boundary
     pp.track(PauseConv{.slot = 4, .id = 8, .base_rank = saguaro::config::kDefaultRank - 1,
                        .admitted_at = 50.0, .held = {1 * GIB}});
+    // the paused conversation carries a real position into the pause, so the check below says what its
+    // message says - produced_of(8) == 0 with set_produced never called is trivially true (nits-g4-141 B13)
+    pp.set_produced(8, 4321);
     check(pp.on_wait(7) == WaitAction::kPauseRequested, "the lower-rank conversation is picked (SCHED-9)");
     check(parked.empty(), "the park is DEFERRED to the next step boundary (LIFE-8)");
     check(pp.run_boundary(), "the boundary runs the park");
@@ -494,7 +501,7 @@ void scenario_paused_resume_no_duplicate_token() {
     now += 5.0;
     check(pp.resume_next(), "the paused conversation resumes");
     check(restored.size() == 1 && restored[0] == 4, "the restore ran on the SAME slot (Q8)");
-    check(pp.produced_of(8) == 0, "the resumed conversation's position is what it paused with");
+    check(pp.produced_of(8) == 4321, "the resumed conversation's position is what it paused with");
     check(!lines.empty() && lines.back().rfind("BRESUME 4 ", 0) == 0, "the BRESUME line goes out");
 
     // the position of the conversation that kept running is untouched across the other's pause

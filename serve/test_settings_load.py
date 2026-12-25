@@ -140,13 +140,18 @@ class SettingsLoadTest(unittest.TestCase):
     def test_engine_known_keys_pin_the_schema(self):
         self.assertEqual(sorted(engine_known_keys()), sorted(settings_schema.load_schema().keys()))
 
-    # a real 1.3.10 config in the tree passes and carries the flag (the feature-off path)
+    # a real 1.3.10 config in the tree passes and carries the flag (the feature-off path).  The existence
+    # check is an assertion, not a skip: this is the one test that proves the feature-off path on the real
+    # configs, so a moved or renamed config must fail here loudly - a silent `continue` would let the test
+    # pass vacuously with nothing to load (nits-g4-141 B11).
     def test_real_configs_pass(self):
         for name in ("Hy4-Flash-Maya-S-IQ2_S.json", "Inkling-2-Mini-UD-Q4_K_XL.json"):
             path = ROOT / "configs" / name
-            if not path.exists():
-                continue
             with self.subTest(config=name):
+                self.assertTrue(
+                    path.exists(),
+                    f"{path} is missing: this test proves the feature-off path on the real 1.3.10 configs; "
+                    f"a moved or renamed config must fail here, not skip silently")
                 args = qfn_settings_args(json.loads(path.read_text(encoding="utf-8")), path)
                 self.assertEqual(args[:1], ["--settings-file"])
                 self.assertEqual(os.path.realpath(args[1]), os.path.realpath(path))

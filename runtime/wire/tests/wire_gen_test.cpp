@@ -176,6 +176,24 @@ int main() {
         ROUNDRIP(encode_swait, decode_swait, s, m2.phase == "save" && m2.seconds == 5);
     }
 
+    // ---- the engine-placed slot's lifecycle frames: paused, resumed, waiting ----
+    // (nits-g4-141 C1 / PLAN-p5-drop-line-protocol N1).  Step 1 of the drop-line protocol gave BPAUSE /
+    // BRESUME / BWAIT structs and codecs (Paused kind 71, Resumed 72, Bwait 73), but the round-trip blocks
+    // above stopped at the messages that predated them - these three were the only structs the schema carried
+    // with no encode/decode round trip here, so this test's stated property ("every message the schema gives a
+    // struct to round-trips") skipped exactly them.  The Python half (serve/test_wire_codec.py) iterates every
+    // wire.MESSAGES and did cover them; this closes the C++ half's gap (the frames are template-generated
+    // identically, so the property is now true on both halves).
+    {
+        Paused p; p.slot = 3; p.cause = "memory"; p.bytes = 1048576;
+        ROUNDRIP(encode_paused, decode_paused, p,
+                 m2.slot == 3 && m2.cause == "memory" && m2.bytes == 1048576);
+        Resumed r; r.slot = 3; r.paused_ms = 2500;
+        ROUNDRIP(encode_resumed, decode_resumed, r, m2.slot == 3 && m2.paused_ms == 2500);
+        Bwait w; w.slot = 5; w.reason = "game";
+        ROUNDRIP(encode_bwait, decode_bwait, w, m2.slot == 5 && m2.reason == "game");
+    }
+
     // ---- serr: its field is named kind, its constant is msg_kind ----
     {
         Serr s; s.kind = "read_failed"; s.published = true; s.msg = "x";

@@ -176,6 +176,26 @@ int run_arm(const std::string& gguf, bool on, bool perturb, int fd) {
                      prop.major, prop.minor);
         return 77;
     }
+    if (on) {   // nits-g4-141 C5 (pr23-kernel-check 2): the on arm must actually run PR #23's kernel.  The
+        // dispatch takes the new-kernel path only when gdn_p40_on() (gdn_p40.cuh:103) returns true - the switch
+        // this arm published above AND the two calls it makes itself (cudaGetDevice + cudaDeviceGetAttribute
+        // ComputeCapabilityMajor == 6) succeeding and reporting Pascal.  The prop.major check above reads
+        // cudaGetDeviceProperties, a different call; if gdn_p40_on()'s own query failed anomalously on a working
+        // Pascal card the on arm would fall to the OLD kernel, the two-arm compare would then pass vacuously
+        // (--perturb too: it perturbs the host copy whichever kernel ran) and PR #23's kernel would go untested.
+        // Re-check exactly gdn_p40_on()'s condition so that case is the parent's ERROR (exit 2), never a silent
+        // pass.  It mirrors the production predicate's device query; if gdn_p40_on() ever changes its gate this
+        // guard changes with it.
+        int dev = -1, maj = -1;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 ||
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || maj != 6) {
+            std::fprintf(stderr, "p40_gdn_step_test: FAIL - the on arm would run the OLD kernel: gdn_p40_on()'s "
+                                 "device query did not report Pascal (cudaGetDevice dev %d, major %d), so the "
+                                 "two-arm compare would pass without testing PR #23's kernel\n",
+                         dev, maj);
+            return 2;
+        }
+    }
     const Geo geo = load_geo(gguf);
     const int S = geo.S, qk = S * geo.h_k;
     std::mt19937 grng(0x6b09e667u);   // the output-norm weight: one per run, every case

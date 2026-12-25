@@ -150,6 +150,28 @@ class Precedence(PrioReadsOn):
         self.svc.check_request(req)
         self.assertEqual(req["_priority"], PRIORITY_NORMAL)
 
+    # nits-g4-141 C6 (p4-priority-reads-wire N2): the chain's adjacent links the tests above left open.  They
+    # pinned body/header against the model id and the model id against the key, but never the top link (body
+    # against the header - both present at once), never key against config, and never the config default at all
+    # (priority_default was set by no test, so server.py's `self.priority_default` branch was uncovered).  With
+    # these the whole order body > header > model-id > key > config > normal has a unit test per link.
+    def test_body_beats_header(self):
+        req = {"model": "glm", "messages": [], "priority": "high", "_priority_header": "low"}
+        self.svc.check_request(req)
+        self.assertEqual(req["_priority"], PRIORITY_HIGH)          # the body wins over the header, both present
+
+    def test_key_beats_config(self):
+        req = {"model": "glm", "messages": [], "_key_priority": PRIORITY_HIGH}
+        self.svc.priority_default = PRIORITY_LOW
+        self.svc.check_request(req)
+        self.assertEqual(req["_priority"], PRIORITY_HIGH)          # the key's default beats the config's
+
+    def test_config_default_is_the_floor(self):
+        req = {"model": "glm", "messages": []}
+        self.svc.priority_default = PRIORITY_HIGH
+        self.svc.check_request(req)
+        self.assertEqual(req["_priority"], PRIORITY_HIGH)          # a request naming no level runs at the config's, not normal
+
 
 class PriorityReadsFlag(unittest.TestCase):
     def test_default_off(self):

@@ -903,6 +903,7 @@ engines/qfn/tests/hip/prefill_hcd_exact_parity.cpp	SAGUARO_HIPBLASLT_TUNING
 engines/qfn/tests/hip/prefill_hipblaslt_gemm.cpp	SAGUARO_HIPBLASLT_TUNING
 engines/qfn/tests/hip/prefill_rocblas_gemm.cpp	SAGUARO_ROCBLAS_TUNING
 engines/qfn/tests/hip/prefill_wmma_gemm_parity.cpp	SAGUARO_TEST_VERBOSE
+engines/qfn/tests/hip/prefill_wmma_gemm_parity.cpp	SAGUARO_WMMA_GFX12_128
 engines/qfn/tests/hip/prefill_wmma_gemm_parity.cpp	SAGUARO_WMMA_PARITY_EXACT
 engines/qfn/tools/_paths.py	SAGUARO_GGUF_PY
 engines/qfn/tools/_paths.py	SAGUARO_INSTALL_DIR

@@ -426,6 +426,20 @@ class UnloadedWait(unittest.TestCase):
                 self.svc.check_request({"max_wait_s": bad})
         self.svc.check_request({"max_wait_s": "2.5"})     # (a number as a string is read, as elsewhere)
 
+    def test_the_max_wait_header_is_the_deadline_when_the_body_has_none(self):
+        # SCHED-11's header half (nits-g4-141 C7 / p3-unloaded-wait 5): Handler._max_wait_header stamps the
+        # X-Saguaro-Max-Wait header as _max_wait_header, and check_request reads it as the client's deadline when
+        # the body's max_wait_s is absent (server.py:4848-4850).  The header path was untested - every max_wait
+        # test above used the body - so this is the rank header's pattern (test_rank_server's _rank_header tests).
+        req = {"_max_wait_header": "0.5"}
+        self.svc.check_request(req)
+        self.assertEqual(req["_max_wait_s"], 0.5)          # the header's value, read as the body's would be
+
+    def test_the_body_max_wait_beats_the_header(self):
+        req = {"max_wait_s": 1.5, "_max_wait_header": "0.5"}
+        self.svc.check_request(req)
+        self.assertEqual(req["_max_wait_s"], 1.5)          # the body wins over the header, as the priority's does
+
     def test_a_http_request_gets_the_wait_expired_503(self):
         # (the 503 end to end: the body's max_wait_s, the deadline, the error's code - ERR-10)
         self.hold()
