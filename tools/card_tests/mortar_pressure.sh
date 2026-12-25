@@ -30,6 +30,11 @@
 # 124 GB) plus MARGIN_GIB (20 by default, the plan's margin): the step REFUSES with the numbers under that,
 # instead of the session saves refusing mid-run on a full disk.
 #
+# Before the load starts the card is read once more (gate-small-141 item 8): how much VRAM the desktop and other
+# programs already hold is said, and when that alone is under VRAM_FLOOR_MIB the step says NOT-RUN and stops
+# (exit 77 - a runner records SKIP, not FAIL) instead of a "VRAM fell under the floor" FAIL the pressure never
+# caused.  No reader answering stands this check down (the run's own sampler + verdict still apply).
+#
 # PASS (the plan's line, and the PASS/FAIL verdict lands on stdout):
 #   * no abort      - no "the engine had stopped" in the server log.  Every #267 shape fails this: a
 #                     not-drained line is fatal, and a drained one (the recovered note, P124x d) ends its
@@ -145,6 +150,66 @@ done
 [ -z "$(port_pids)" ] || { echo "port $PORT is still held by $(port_pids | tr '\n' ' ') - stop the server on it first"; exit 1; }
 
 card_hold_take "mortar_pressure.sh" "card test mortar_pressure.sh"   # (PLAN card-hold: production stays off the cards)
+
+# ---- the pre-load VRAM check (gate-small-141 item 8): how much the desktop and other programs hold ------------
+# before the engine loads.  A run that FAILs "VRAM fell under the floor" is misleading when the card was already
+# under the floor before the load - the desktop (and other programs) held the VRAM, not the pressure.  So read the
+# card here (the only point where the VRAM in use is other programs'), say how much they hold, and when that alone
+# is under the floor say NOT-RUN and stop (exit 77 - a runner records SKIP, not FAIL) instead of loading into a
+# FAIL.  amdgpu sysfs first (mortar), nvidia-smi as the fallback; a box no reader answers for stands down here and
+# the run's own sampler + VRAM-floor verdict still apply.
+"$PYTHON" - "$VRAM_FLOOR_MIB" <<'PY'
+import glob, re, shutil, subprocess, sys
+floor = int(sys.argv[1])
+def read_int(path):
+    try:
+        return int(open(path).read().split()[0])
+    except Exception:
+        return None
+def sysfs_read():                             # (total, used) MiB of the largest amdgpu card, else None
+    best = None
+    for t in glob.glob("/sys/class/drm/card[0-9]*/device/mem_info_vram_total"):
+        if "-" in t.split("/")[4]:
+            continue
+        total = read_int(t)
+        used = read_int(t.replace("vram_total", "vram_used"))
+        if total and used is not None and (best is None or total > best[0]):
+            best = (total, used)
+    return (best[0] >> 20, best[1] >> 20) if best else None
+def nvsmi_read():                             # (total, used) MiB of the largest NVIDIA card, else None
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return None
+    try:
+        out = subprocess.run([exe, "--query-gpu=memory.total,memory.used", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=15).stdout
+        rows = [tuple(int(x) for x in re.findall(r"\d+", r))[:2] for r in out.splitlines()]
+        rows = [r for r in rows if len(r) == 2]
+        if not rows:
+            return None
+        total, used = max(rows)               # max by total - the engine loads the big card
+        return total, used
+    except Exception:
+        return None
+read = sysfs_read() or nvsmi_read()
+if read is None:
+    print("VRAM before the load: no reader answered - the pre-load check stands down; the run's own sampler and "
+          "VRAM-floor verdict still apply")
+    sys.exit(0)
+total, used = read
+free = total - used
+print(f"VRAM before the load: other programs hold {used} MiB; {free} MiB free of {total} MiB (floor {floor} MiB)")
+if free < floor:
+    print(f"NOT-RUN: the desktop and other programs hold {used} MiB - only {free} MiB is free, under the {floor} "
+          f"MiB floor, before the load starts.  The pressure run would fail on VRAM the load never touched, not on "
+          f"the box under pressure.  Fix: free the VRAM (the desktop and other programs) so the card starts above "
+          f"the floor, or this box cannot run the pressure test fairly.")
+    sys.exit(77)
+PY
+prc=$?
+if [ "$prc" -eq 77 ]; then exit 77; fi
+if [ "$prc" -ne 0 ]; then echo "the pre-load VRAM check errored (rc $prc) - proceeding with the run"; fi
+
 # ---- start the server --------------------------------------------------------------------------------------
 nohup "$PYTHON" -m serve.server --config "$CFG_T" --port "$PORT" >"$SERVE_LOG" 2>&1 &
 echo $! > "$DIR/serve.pid"

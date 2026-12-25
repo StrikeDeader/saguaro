@@ -1095,6 +1095,15 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
         for (size_t i = 0; i < p.per.size(); ++i)
             host_arena().forget_registration(p.base + p.off[i]);
     g_kv_host_bytes -= had;
+    // amd-host-trim-keeps-ram: the give-back's madvise answer is kept, not dropped.  A trim that unregisters and
+    // then MADV_DONTNEEDs the run the new prefix no longer covers reports the RAM gone (g_kv_host_bytes falls) while
+    // the process still holds it when the OS refuses the discard - the pages stay populated.  The refusals are summed
+    // across the arrays and said in ONE line below (the errno + the bytes really still held); the pieces path's
+    // host_unpin_locked gives its pieces back the same way and works on the cards measured, so this is the prefix
+    // path's own answer being surfaced, not a new policy.  (The cudaHostUnregister above still drops its result: a
+    // refused or deferred unpin is the card probe tools/card_tests/host_trim_probe.cpp's job to tell apart.)
+    uint64_t refuse_bytes = 0;
+    int refuse_errno = 0;
     for (size_t i = 0; i < p.d.size(); ++i) {
         if (p.d[i] == nullptr) continue;
         (void) cudaHostUnregister(p.base + p.off[i]);
@@ -1115,9 +1124,24 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
                                     // the unregister and BEFORE any re-registration covers it again
             const uint64_t lo = kv_host_prefix_bytes(pages, p.per[i], 4096);
             const uint64_t hi = kv_host_prefix_bytes(old_backed, p.per[i], 4096);
-            if (hi > lo) strata::platform::discard_range(p.base + p.off[i] + lo, hi - lo);
+            if (hi > lo) {
+                const int de = strata::platform::discard_range(p.base + p.off[i] + lo, hi - lo);
+                if (de != 0) {
+                    refuse_bytes += hi - lo;
+                    if (refuse_errno == 0) refuse_errno = de;
+                }
+            }
         }
     }
+    if (refuse_bytes > 0)   // ONE line per trim: the errno, and the K/V bytes the OS would not release - really held
+        std::fprintf(stderr, "saguaro: KV streaming: giving K/V pages back: the OS would not release %llu bytes "
+                             "(error %d%s%s); that many K/V bytes are really still held\n",
+                     (unsigned long long) refuse_bytes, refuse_errno,
+#if defined(_WIN32)
+                     "", "");   // (GetLastError's code: strerror has no words for it)
+#else
+                     ": ", std::strerror(refuse_errno));
+#endif
     if (pages <= 0) {   // nothing registered: say so in `backed` too, or a later grow to the old size would
                         // answer "already backed" with null pointers (P124e review: the booby trap)
         p.backed = 0;

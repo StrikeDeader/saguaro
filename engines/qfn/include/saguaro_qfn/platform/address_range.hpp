@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cerrno>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -53,11 +54,14 @@ inline bool commit_range(void* p, uint64_t bytes) {
 }
 
 /// Give [p, p + bytes)'s RAM back (after it is unregistered); the addresses stay reserved, read as zero when backed again.
-inline void discard_range(void* p, uint64_t bytes) {
+/// 0 when the RAM went back; the errno when the OS refused - the pages then STAY populated, so the caller must count
+/// them as still held, not given back (the trim's give-back line names the refused bytes: amd-host-trim-keeps-ram).
+/// Windows: VirtualFree's failure code (GetLastError); 0 on success.
+inline int discard_range(void* p, uint64_t bytes) {
 #if defined(_WIN32)
-    ::VirtualFree(p, (SIZE_T) bytes, MEM_DECOMMIT);
+    return ::VirtualFree(p, (SIZE_T) bytes, MEM_DECOMMIT) ? 0 : (int) ::GetLastError();
 #else
-    (void) ::madvise(p, (size_t) bytes, MADV_DONTNEED);
+    return ::madvise(p, (size_t) bytes, MADV_DONTNEED) == 0 ? 0 : errno;
 #endif
 }
 

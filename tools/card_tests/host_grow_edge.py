@@ -9,7 +9,8 @@ A test copy of the config (cardrun.py: own port, log, sessions and state folder 
 read).  Once the answer decodes, a helper process locks RAM until MemAvailable is just under the engine's 4 GiB reserve,
 so the grow at the edge is refused.  The helper dies with this script, and the kernel frees its memory with it.
 
-  A   an idle conversation gives its RAM: the answer goes on
+  A   the answer goes on past the edge - the RAM came back: the idle conversation's is one right way out, and the
+      held turn captures, the untaken pre-reads or the PLE row cache giving it counts as much (named in the output)
   B1  alone, RAM back after 90 s: held (past the 60 s watchdog), then goes on
   B2  alone, RAM never back: after 120 s this answer ends with the figures, the engine answers the next request
   C   two answers, one at the edge: the other keeps streaming
@@ -48,6 +49,16 @@ FLOOR_MIB = 2560                   # the helper lets go of everything under this
 PARTS = ("A", "B1", "B2", "C", "D", "E", "F", "G")
 BAD = ("is not backed", "watchdog", "no progress for", "Aborted", "the engine had stopped")
 PAIR_RE = re.compile(r"the host copy may not grow")
+# The ways the engine gives the growing conversation's K/V its RAM back (the plan's part-E item: the idle
+# conversation's RAM is only ONE right way out).  Each a (name the output carries, the engine's give-way log
+# phrase(s)): the idle conversation parks / gives its pinned RAM, the held turn captures, the untaken pre-reads
+# let go, the PLE row cache gives (generate.cpp's KV-streaming grow path and the serve loop's idle_host_ram).
+RAM_GAVE_WAYS = (
+    ("the idle conversation", ("gives its pinned RAM back", "parks its")),
+    ("the held turn", ("held turn captures",)),
+    ("the pre-reads", ("pre-reads",)),
+    ("the PLE rows", ("PLE row cache gives",)),
+)
 
 
 # ---- the RAM helper: a child of its own, so every way this script ends frees the memory ------------------------------
@@ -276,6 +287,13 @@ def at_the_edge(run: Run, edge: int, seed: str) -> Answer:
     return ans
 
 
+def ram_gave(log: str) -> list:
+    """The names of the ways the engine's log says gave the growing conversation's K/V its RAM back - the idle
+    conversation's is only one right way out: the held turn captures, the untaken pre-reads and the PLE row cache
+    give it too (the plan's part-E item).  Empty when the log names none: nothing gave."""
+    return [name for name, phrases in RAM_GAVE_WAYS if any(p in log for p in phrases)]
+
+
 def part_a(run: Run, edge: int = EDGE) -> list:
     idle = Answer(run.a.port, conversation(run.a.port, 100000, "idle"), 16)
     idle.start()
@@ -286,8 +304,13 @@ def part_a(run: Run, edge: int = EDGE) -> list:
         ans.join(900)
     log = run.since(mark)
     bad = common_faults(log, 900)
-    if "gives its pinned RAM back" not in log and "parks its" not in log:
-        bad.append("the idle conversation did not give its RAM (was the grow refused at all? see engine.log)")
+    # (the plan's part-E item: the idle conversation's RAM is only one right way out - name what gave, and only
+    #  fail when nothing gave and the grow was refused with no way back)
+    gave = ram_gave(log)
+    if not gave:
+        bad.append("no RAM was given back to the growing conversation (was the grow refused at all? see engine.log)")
+    else:
+        print(f"  RAM gave: {', '.join(gave)}", flush=True)
     backed = [int(x) for x in re.findall(r"the host copy backs (\d+) cells", log)]
     if ans.is_alive() or ans.error or max(backed, default=0) <= edge:
         bad.append(f"the answer did not go on past the edge: {len(ans.at)} pieces, finish {ans.finish}, {ans.error}")

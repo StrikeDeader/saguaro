@@ -491,5 +491,58 @@ class SaguaroCli(Base):
         self.assertNotIn("nvidia-smi", r.stdout)
 
 
+MODULE_ISOLATION = """
+import importlib, json, os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[2])
+sys.path.insert(0, sys.argv[3])
+import card_hold as CH
+os.environ[CH.DIR_ENV] = sys.argv[1]
+os.environ.pop(CH.TOKEN_ENV, None)
+why, _ = CH.check_start(None)
+assert why, "the live hold must refuse while the machine's folder is the hold folder"
+m = importlib.import_module(sys.argv[4])
+m.setUpModule()
+mine = CH.hold_dirs()
+assert mine == [Path(os.environ[CH.DIR_ENV])], mine
+assert mine[0] != Path(sys.argv[1]), mine
+assert not list(mine[0].glob("*.json")), "the module's own folder must start empty"
+why, _ = CH.check_start(None)
+assert why is None, "the module's own folder must not see the machine's hold"
+print("OK")
+"""
+
+
+class ModuleHoldIsolation(unittest.TestCase):
+    """tests-ignore-card-hold: the tool test modules that reach a card hold - the setup's own start
+    (card_hold_refusal -> check_start) and --bench's ProcessHold - went red while a hold was live on the machine,
+    and their own holds landed in the machine's folder.  Each now runs with an empty SAGUARO_HOLD_DIR of its own
+    (the pattern tools/test_maya_hip.py already used; test_setup_dash's copy of it is on an unmerged line).  The
+    modules' own setUpModule runs here in a child process over a live hold in the folder SAGUARO_HOLD_DIR names:
+    the child's holds go to another, empty folder, and the machine's hold stays unseen and untouched.  No card,
+    no GPU."""
+
+    MODULES = ("test_setup_tui", "test_maya_models", "test_maya_hip", "test_maya_bench_compare")
+
+    def test_each_module_isolates_its_holds_from_a_live_machine_hold(self):
+        now = dt.datetime.now().astimezone()
+        with tempfile.TemporaryDirectory() as d:
+            machine = Path(d) / "cards.hold.d"
+            machine.mkdir()
+            hold = machine / "machine1.json"
+            hold.write_text(json.dumps({"who": "the machine's own", "reason": "a card is busy", "cards": "all",
+                                        "set_at": now.isoformat(),
+                                        "until": (now + dt.timedelta(hours=1)).isoformat(),
+                                        "token": "machine1", "pid": None}))
+            for name in self.MODULES:
+                with self.subTest(name):
+                    r = subprocess.run([sys.executable, "-c", MODULE_ISOLATION, str(machine), str(ROOT),
+                                        str(ROOT / "tools"), name],
+                                       capture_output=True, text=True, timeout=300)
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertEqual(r.stdout.strip().splitlines()[-1], "OK")
+            self.assertTrue(hold.exists())            # (the machine's hold: read by nobody, removed by nobody)
+
+
 if __name__ == "__main__":
     unittest.main()

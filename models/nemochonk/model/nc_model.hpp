@@ -48,6 +48,10 @@
 #include <string>
 #include <vector>
 
+namespace nemochonk::moe {
+class LanePool;   // moe/moe_lane_pool.hpp: the lane's persistent workers (NEMOCHONK_LANE_POOL, job 141)
+}
+
 namespace nemochonk::model {
 
 namespace sm = saguaro::model;
@@ -277,6 +281,9 @@ private:
     dev::Buf argmax_d_;   // the drafter's pick on its card
     std::vector<dev::Buf> gdp_o_;   // N2's replay readout seats, one per card (replay_o)
     std::unique_ptr<NcExperts> experts_;
+    // job 141: the lane's persistent workers (moe/moe_lane_pool.hpp), made at the first lane dispatch under
+    // NEMOCHONK_LANE_POOL (off until a card measures it), destroyed with the model between steps
+    std::unique_ptr<moe::LanePool> lane_pool_;
     std::vector<int32_t> host_tokens_;
     bool bound_ = false;
     bool mtp_on_ = false;

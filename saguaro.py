@@ -9389,12 +9389,19 @@ def bench_json(path: Path, cfg_path, cfg, base: dict, version, runs: dict, res: 
 def bench_text(version, cfg_path, cfg, ctx, gpu_text, res, drafting, runs, t_quiet, t_all) -> list:
     """saguaro-bench.txt's lines for one build."""
     total, _ = mem_gb()
+    # (g3-per-step: ms per step and draft acceptance beside tok/s - the figures that show what a pair's
+    #  expert_slots difference costs when the A/B goes on.  Both omit themselves when the answers carry nothing:
+    #  no drafting, or an answer list without the DONE fields.)
+    ms_step, (d_acc, d_off) = MB.decode_step_stats(res["answers"])
+    step_fig = f"; {ms_step:.1f} ms per step" if ms_step is not None else ""
+    if d_off > 0 and d_acc <= d_off:
+        step_fig += f", {100.0 * d_acc / d_off:.0f}% of drafts accepted ({d_acc} of {d_off})"
     lines = [f"Saguaro v{version} benchmark, {time.strftime('%Y-%m-%d %H:%M')}",
              f"GPUs: {gpu_text}; RAM {total:.0f} GB; CPU {S.cpu_info()[0]}",
              f"setup: {cfg_path.name}, context {ctx}, GPUs {cfg.get('gpu')}, drafting: {drafting}",
              f"decode (writing the answer): median {MB.fmt_stats(res['decode'])} tokens/s over "
              f"{len(res['answers']) - res['short']} answers of {MB.DECODE_TOKENS} tokens (greedy, thinking off)" +
-             (f"; {res['short']} ended early, left out" if res["short"] else "")]
+             (f"; {res['short']} ended early, left out" if res["short"] else "") + step_fig]
     lines += [f"prompt reading: {n // 1024}K tokens, median {MB.fmt_stats(s, 0)} tokens/s"
               for n, s in sorted(res["prompt"].items())]
     if res.get("parallel"):    # (the several-at-once section: absent when --compare runs no such round and when
@@ -9410,7 +9417,9 @@ def bench_compare(cfg, cfg_path, spec, rounds, start, chats, prompts, warm, base
     empty kept conversations (side_start's throwaway folders); exactness first, then the medians.  `par_plan`
     (plan_parallel's plan) and `cfg_places`: the several-at-once rounds ride along in each session when a plan is
     given (PLAN-g3-compare-parallel, issue #30) - the same round order, the same throwaway conversations - and are
-    skipped when it is None (--bench-parallel off, or the config has fewer than 2 places)."""
+    skipped when it is None (--bench-parallel off, or the config has fewer than 2 places).  The two trees'
+    engine-visible environment differences are read and printed (item 7): both arms run this build's serve
+    defaults (the 11-30 bar), so the print is what says a default the other tree changed."""
     other = MB.other_root(spec, ROOT, Path(cfg["exe"]), say, family_target(config_family(cfg)),
                           build_dir=bench_build_dir(cfg))
     ocfg = MB.map_cfg(cfg, ROOT, other)
@@ -9430,6 +9439,22 @@ def bench_compare(cfg, cfg_path, spec, rounds, start, chats, prompts, warm, base
     other_settings = cfg_path if family != "qfn" or engine_knows(ocfg["exe"], "--settings-file") else None
     if other_settings is None and cfg.get("settings"):
         warn(f"--compare {spec}: that build does not read the config's settings block; its side runs without it")
+    # (PLAN-gate-small-141 item 7: the serve code sets environment defaults for BOTH arms - both sides start from
+    #  this build's one command builder (the 11-30 bar above) - so a default the OTHER tree's serve code sets
+    #  differently cannot show in the comparison.  Read the other tree's own engine-visible environment (its serve
+    #  code, as a separate Python - start_command's subprocess pattern, the environment only) and print the
+    #  differences beside this build's, so a changed default is said even though both arms run this tree's.)
+    try:
+        oenv = MB.serve_env(other, ocfg_file)
+    except RuntimeError as e:
+        oenv = None
+        warn(f"--compare {spec}: the other build's engine-visible environment could not be read: {e}")
+    env_note = None
+    if oenv is not None:
+        _, tenv = bench_start_command(cfg, tok, cfg_path)
+        env_note = MB.serve_env_diff(tenv, oenv) or \
+            "the two builds' serve code sets the same engine-visible environment"
+        say("  serve env: " + env_note)
 
     def side_start(side: str, tag: str) -> tuple:
         """One side's start of one session, its command from this build's one builder and its kept conversations
@@ -9474,14 +9499,22 @@ def bench_compare(cfg, cfg_path, spec, rounds, start, chats, prompts, warm, base
     # measures the harness, not the builds (the 11-30 mortar batch 19b fault) - refuse the A/B.  expert_slots is
     # the one number with a tolerance: builds legitimately size their expert caches a little differently (12-01:
     # 4417 vs 4420, 4651 vs 4654, 1949 vs 1931 refused runs that measured the same thing), said in the output.
+    # (g3-per-step: past the tolerance expert_slots no longer refuses either - both runs are complete
+    #  by here (the check sits after the rounds), the rows measure the same thing, and the rows now name the
+    #  difference and carry the figures that would show it (ms per step and draft acceptance beside tok/s).
+    #  Everything else still refuses: a batch window or a one-sided number means the two sides did not start the
+    #  same engine.)
     fp = {side: MB.engine_start_fingerprint(runs[side][0]["engine_lines"]) for side in ("this", "other")}
     bad, slot_note = MB.fingerprint_pair(fp["this"], fp["other"])
-    if bad:
-        fail(f"--compare {spec}: the two sides did not start the same engine: " + ", ".join(bad) +
+    _soft, hard = MB.fingerprint_split(bad)
+    if hard:
+        fail(f"--compare {spec}: the two sides did not start the same engine: " + ", ".join(hard) +
              f" (this side's INFO said {fp['this'] or 'nothing about slots'}, the other's "
              f"{fp['other'] or 'nothing about slots'})",
              "the A/B would measure that difference, not the builds - make both sides start the same command "
              "(the config, its \"parallel\" and this version's bench_start_command), then run it again")
+    if _soft:
+        slot_note = "; ".join(x for x in (slot_note, MB.slot_over_note(fp["this"], fp["other"])) if x)
     if slot_note:
         say("  " + slot_note)
     res = {k: MB.summarize(v, prompts) for k, v in runs.items()}
@@ -9508,6 +9541,8 @@ def bench_compare(cfg, cfg_path, spec, rounds, start, chats, prompts, warm, base
     lines += MB.parallel_compare_section(par["other"], par["this"], par_size)
     if slot_note:
         lines.append("engine start: " + slot_note)
+    if env_note:
+        lines.append("serve env: " + env_note)
     lines.append("exactness (greedy tokens of every bench request, this vs other, every pairing of rounds): " +
                  verdict + ("" if not exact else " - " + "; ".join(exact)))
     for side, d in again.items():

@@ -138,8 +138,9 @@ float* round_scratch(size_t n) {
 // mm_device.hpp's cross-TU ones) ----
 
 __device__ __forceinline__ int mm_dp4a(int a, int b, int c) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
-    return __dp4a(a, b, c);
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610) || defined(MAYA_USE_HIP)
+    return __dp4a(a, b, c);   // as nc_dp4a's (moe/moe_gpu.cu): the toolkit's on CUDA sm_61+, hip_compat's on
+                              // HIP - the same int32 as the loop below on any of them
 #else
     for (int i = 0; i < 4; ++i) c += (int) (int8_t) (a >> (8 * i)) * (int) (int8_t) (b >> (8 * i));
     return c;

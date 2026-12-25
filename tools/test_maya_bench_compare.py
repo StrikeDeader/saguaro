@@ -28,7 +28,9 @@ engine, so no card is touched).
 
     python -m unittest tools.test_maya_bench_compare -v
 """
+import contextlib
 from pathlib import Path
+import io
 import json
 import os
 import sys
@@ -44,6 +46,21 @@ import saguaro as maya  # noqa: E402
 import g3 as G3  # noqa: E402  (tools/gate: the compare-line parser the A/B's several-at-once arms ride)
 from test_bench import (_barred, _no_subprocess, _fake_session, _fake_summary,  # noqa: E402
                         _qfn_cfg, _fake_tokenizer_module)
+
+# (tests-ignore-card-hold: --bench takes a card hold (CH.ProcessHold): with a hold live on the machine the tests
+#  went red on it (HeldError), and the tests' own holds landed in the machine's real hold folder.  The module's
+#  holds go to an empty SAGUARO_HOLD_DIR folder - the pattern tools/test_maya_hip.py already uses.)
+_HOLDS = tempfile.TemporaryDirectory()
+_HOLD_ENV = patch.dict(os.environ, {"SAGUARO_HOLD_DIR": _HOLDS.name})
+
+
+def setUpModule():
+    _HOLD_ENV.start()   # --bench takes a card hold: never in this machine's real hold folder
+
+
+def tearDownModule():
+    _HOLD_ENV.stop()
+    _HOLDS.cleanup()
 
 
 class KeptConversations(unittest.TestCase):
@@ -430,6 +447,187 @@ class InfoStartTolerance(unittest.TestCase):
         self.assertEqual(MB.fingerprint_pair({}, {}), ([], ""))       # (the line engines: no INFO numbers at all)
 
 
+class ExpertSlotsPastToleranceGoesOn(unittest.TestCase):
+    """g3-per-step: an expert_slots difference past the tolerance no longer refuses the A/B although
+    both runs are complete by the time the pair is read - the rows print, the difference is named ("engine
+    start:"), and the decode rows carry the figures that would show it (ms per step and draft acceptance beside
+    tok/s).  Everything else the pair disagrees on still refuses: the batch window, and an expert_slots one side
+    never said - a silent side is another engine, not a rounding of the same arena (11-30 mortar batch 19b,
+    12-01)."""
+
+    def test_split_takes_only_said_on_sides_expert_slots_out_of_the_refusals(self):
+        soft, hard = MB.fingerprint_split(["expert_slots=1000 vs 1200", "batch_slots=2 vs 1",
+                                           "expert_slots=2443 vs not said"])
+        self.assertEqual(soft, ["expert_slots=1000 vs 1200"])
+        self.assertEqual(hard, ["batch_slots=2 vs 1", "expert_slots=2443 vs not said"])
+
+    def test_over_note_names_the_difference(self):
+        note = MB.slot_over_note({"expert_slots": 1000}, {"expert_slots": 1200})
+        self.assertIn("expert_slots 1000 vs 1200 (+200)", note)
+        self.assertIn("past the 1 % / 32-slot tolerance", note)
+        self.assertEqual(MB.slot_over_note({"expert_slots": 1000}, {}), "")   # (a silent side: no note, the refusal stands)
+        self.assertEqual(MB.slot_over_note({}, {"expert_slots": 1200}), "")
+
+    def test_step_figures(self):
+        # (a step writes the answer's first token and every draft it accepts: 256 produced - 30 accepted = 226 steps)
+        ms, (acc, off) = MB.decode_step_stats([{"produced": 256, "decode_ms": 2260, "d_acc": 30, "d_off": 50},
+                                               {"produced": 128, "decode_ms": 1180, "d_acc": 10, "d_off": 20}])
+        self.assertAlmostEqual(ms, 10.0)                  # (median of 2260/226 and 1180/118)
+        self.assertEqual((acc, off), (40, 70))
+        ms, _ = MB.decode_step_stats([{"produced": 256, "decode_ms": 2048, "d_acc": 0, "d_off": 0}])
+        self.assertAlmostEqual(ms, 8.0)                   # (no drafting: every token its own step, ms per token)
+        self.assertEqual(MB.decode_step_stats([]), (None, (0, 0)))
+        self.assertEqual(MB.decode_step_stats([{"produced": 256}]), (None, (0, 0)))   # (no figures: nothing prints)
+
+    def _roots(self, d):
+        root, other = Path(d) / "here", Path(d) / "there"
+        root.mkdir(), other.mkdir()
+        (other / "build-hip" / "qfn").mkdir(parents=True)
+        (other / "build-hip" / "qfn" / "saguaro-qfn").write_text("")
+        return root, other
+
+    def _run(self, root, other, info, summary=None):
+        cfg = _qfn_cfg(root)
+        cfg_file = root / "cfg.json"
+        cfg_file.write_text(json.dumps(cfg))
+        base = {"machine": "testbox", "gpus": "?", "driver": "?", "model": "qfn ?", "date": "2026-12-16"}
+
+        def fake_run_session(*a, **k):
+            run = _fake_session()
+            run["engine_lines"] = info("other" if "-other" in str(a[0][3]) else "this")
+            return run
+
+        with _no_subprocess(), \
+                patch.object(maya, "ROOT", root), \
+                patch.object(maya.S, "cpu_info", return_value=("a CPU", 0)), \
+                patch.object(maya, "bench_start_command", lambda c, tok=None, config_path=None: (["fake-exe"], {})), \
+                patch.object(maya, "installed_version", return_value="1.2.5"), \
+                patch.object(MB, "other_root", return_value=other), \
+                patch.object(MB, "serve_env", return_value={}), \
+                patch.object(MB, "start_command", side_effect=_barred), \
+                patch.object(MB, "machine_quiet", side_effect=_barred), \
+                patch.object(MB, "LearnedState", MagicMock()), \
+                patch.object(MB, "run_session", side_effect=fake_run_session), \
+                patch.object(MB, "summarize", side_effect=summary or (lambda rs, pr: _fake_summary())), \
+                patch.object(MB, "commit_of", return_value="deadcode1"):
+            return maya.bench_compare(
+                cfg, cfg_file, "50582ac95", 1,
+                lambda c, cmd, env, tag: (cmd, env, c.get("cwd") or str(root), root / f"saguaro-bench{tag}.log"),
+                [[1, 2]], {2048: [[3, 4]]}, [5], base, "9.9.9", 65536, [], "?", 1.0, 0.0,
+                SimpleNamespace(child_env=lambda c: {}), tok=None, par_plan=None, cfg_places=1)
+
+    def test_past_tolerance_the_rows_print_and_the_difference_is_named(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, other = self._roots(d)
+            lines, records, runs = self._run(root, other,
+                                             lambda side: [f"saguaro qfn: expert_slots={1000 if side == 'this' else 1200} batch_slots=2"],
+                                             summary=lambda rs, pr: dict(
+                                                 _fake_summary(),
+                                                 answers=[{"produced": 256, "decode_ms": 2260, "d_acc": 30, "d_off": 50},
+                                                          {"produced": 128, "decode_ms": 1180, "d_acc": 10, "d_off": 20}]))
+        self.assertTrue(any("engine start:" in x and "expert_slots 1000 vs 1200 (+200)" in x and
+                            "past the 1 % / 32-slot tolerance" in x for x in lines))
+        self.assertTrue(any("10.0 ms per step" in x and "57% of drafts accepted (40 of 70)" in x
+                            for x in lines))                          # (the figures beside tok/s on the decode rows)
+        self.assertIn("compare", records[-1])                         # (the compare line rides as before)
+
+    def test_a_batch_window_difference_still_refuses(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, other = self._roots(d)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                with self.assertRaises(SystemExit):
+                    self._run(root, other,
+                              lambda side: [f"saguaro qfn: expert_slots=1000 batch_slots={2 if side == 'this' else 1}"])
+        self.assertIn("did not start the same engine", out.getvalue())
+        self.assertIn("batch_slots=2 vs 1", out.getvalue())
+
+    def test_a_sided_out_expert_slots_still_refuses(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, other = self._roots(d)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                with self.assertRaises(SystemExit):
+                    self._run(root, other,
+                              lambda side: [f"saguaro qfn: expert_slots=2443 batch_slots=2"] if side == "this"
+                              else ["READY 4096 stop multi=2"])
+        self.assertIn("expert_slots=2443 vs not said", out.getvalue())
+
+
+class ServeEnvPrinted(unittest.TestCase):
+    """PLAN-gate-small-141 item 7, run: the serve code sets environment defaults for BOTH arms of an A/B (both
+    sides start from this build's one command builder - the 11-30 bar), so a default the other tree's serve code
+    sets differently cannot show in the comparison itself.  bench_compare reads the other tree's engine-visible
+    environment (MB.serve_env - its serve code, as a separate Python; the real read is pinned in
+    tools/test_bench.py) and prints the differences beside this build's, so a changed default is said; equal
+    environments say so; a read that fails is a warning and the A/B goes on.  The orchestrator runs over the
+    fakes tools/test_bench.py's harness provides - no card, no engine, no subprocess."""
+
+    def _run(self, root, other, oenv, fail_read=False):
+        cfg = _qfn_cfg(root)
+        cfg_file = root / "cfg.json"
+        cfg_file.write_text(json.dumps(cfg))
+        base = {"machine": "testbox", "gpus": "?", "driver": "?", "model": "qfn ?", "date": "2026-12-16"}
+        with _no_subprocess(), \
+                patch.object(maya, "ROOT", root), \
+                patch.object(maya.S, "cpu_info", return_value=("a CPU", 0)), \
+                patch.object(maya, "bench_start_command", lambda c, tok=None, config_path=None: (["fake-exe"], {})), \
+                patch.object(maya, "installed_version", return_value="1.2.5"), \
+                patch.object(MB, "other_root", return_value=other), \
+                (patch.object(MB, "serve_env", return_value=oenv) if not fail_read else
+                 patch.object(MB, "serve_env", side_effect=RuntimeError("no serve code there"))), \
+                patch.object(MB, "start_command", side_effect=_barred), \
+                patch.object(MB, "machine_quiet", side_effect=_barred), \
+                patch.object(MB, "LearnedState", MagicMock()), \
+                patch.object(MB, "run_session", side_effect=lambda *a, **k: _fake_session()), \
+                patch.object(MB, "summarize", side_effect=lambda rs, pr: _fake_summary()), \
+                patch.object(MB, "commit_of", return_value="deadcode1"):
+            return maya.bench_compare(
+                cfg, cfg_file, "50582ac95", 1,
+                lambda c, cmd, env, tag: (cmd, env, c.get("cwd") or str(root), root / f"saguaro-bench{tag}.log"),
+                [[1, 2]], {2048: [[3, 4]]}, [5], base, "9.9.9", 65536, [], "?", 1.0, 0.0,
+                SimpleNamespace(child_env=lambda c: {}), tok=None, par_plan=None, cfg_places=1)
+
+    def _roots(self, d):
+        root, other = Path(d) / "here", Path(d) / "there"
+        root.mkdir(), other.mkdir()
+        (other / "build-hip" / "qfn").mkdir(parents=True)
+        (other / "build-hip" / "qfn" / "saguaro-qfn").write_text("")
+        return root, other
+
+    def test_the_diff_names_every_differing_key(self):
+        self.assertEqual(MB.serve_env_diff({"A": "1"}, {"A": "1"}), "")            # (equal: nothing to say)
+        self.assertEqual(MB.serve_env_diff({"A": "1", "B": "2"}, {"A": "9", "C": "3"}),
+                         'A: this "1", other "9"; B only in this build ("2"); '
+                         'C only in the other build ("3")')                        # (sorted, every kind named)
+
+    def test_a_difference_between_the_trees_is_named(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, other = self._roots(d)
+            lines, records, runs = self._run(root, other, {"SAGUARO_X": "1", "SAGUARO_Y": "2"})
+        # (this side's env is the fake builder's {}: both keys are the other tree's alone)
+        self.assertTrue(any(x.startswith("serve env:") and 'SAGUARO_X only in the other build ("1")' in x and
+                            'SAGUARO_Y only in the other build ("2")' in x for x in lines))
+
+    def test_equal_environments_say_so(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, other = self._roots(d)
+            lines, records, runs = self._run(root, other, {})
+        self.assertTrue(any(x.startswith("serve env:") and
+                            "the two builds' serve code sets the same engine-visible environment" in x
+                            for x in lines))
+
+    def test_a_read_that_fails_warns_and_the_ab_goes_on(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, other = self._roots(d)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                lines, records, runs = self._run(root, other, {}, fail_read=True)
+        self.assertFalse(any(x.startswith("serve env:") for x in lines))          # (nothing said: the read failed)
+        self.assertIn("could not be read", out.getvalue())                        # (... and the warning names it)
+        self.assertIn("compare", records[-1])                                     # (the A/B went on)
+
+
 # PLAN-g3-compare-parallel (issue #30): the several-at-once rounds' figures - one round's (n, engine total, each
 # answer's own tok/s) per N, the shape run_parallel returns and parallel_summary reads.
 PAR = {"places": 4, "size": 2048, "skipped": [],
@@ -560,6 +758,7 @@ class CompareRunsTheSeveralAtOnceRounds(unittest.TestCase):
                 patch.object(maya, "bench_start_command", lambda c, tok=None, config_path=None: (["fake-exe"], {})), \
                 patch.object(maya, "installed_version", return_value="1.2.5"), \
                 patch.object(MB, "other_root", return_value=other), \
+                patch.object(MB, "serve_env", return_value={}), \
                 patch.object(MB, "start_command", side_effect=_barred), \
                 patch.object(MB, "machine_quiet", side_effect=_barred), \
                 patch.object(MB, "LearnedState", MagicMock()), \

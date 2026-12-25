@@ -45,6 +45,7 @@ answer, or the pack's tokenizer is missing.
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
 import os
 import select
@@ -263,6 +264,19 @@ def engine_env(settings: dict, keep: bool, slots: str, slot_gb: float | None) ->
     if slot_gb is not None:
         env["SAGUARO_DS4_SLOT_GB"] = str(slot_gb)
     return env
+
+
+def work_folder(prefix: str) -> str:
+    """The test's work folder - the engine's saved conversations land here during a run (gate-small-141 item 2):
+    under the repo's scratch/ (a run's saves reach many GB, and /tmp is often RAM-backed; scratch/ is the house's
+    own gitignored working folder), a fresh folder per run, and removed at exit however the run ended: the saves
+    are the test's own and go with it.  The tools that keep conversations (parallel_test.py, slot_image_test.py)
+    took their folders from /tmp and left them behind - 13.8 GB of saved conversations once."""
+    scratch = Path(__file__).resolve().parents[2] / "scratch"
+    scratch.mkdir(exist_ok=True)
+    work = tempfile.mkdtemp(prefix=prefix, dir=str(scratch))
+    atexit.register(shutil.rmtree, work, True)
+    return work
 
 
 def run(exe: str, gpus: list[int], pack: str, ctx: int, slots: str, keep: bool,

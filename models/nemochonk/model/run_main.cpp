@@ -3,7 +3,7 @@
 // the parts live in nc_state.hpp's stand-in arena.
 //
 //   nemochonk_model_run --pack <gguf> --tokens <file> [--mtp <gguf>] [--cells N] [--chunk N] [--logits <out.f32>]
-//                       [--decode N] [--draft D] [--f32-ref]
+//                       [--decode N] [--draft D] [--draft-trace <file>] [--f32-ref]
 //
 //   --tokens    whitespace-separated token ids (the prompt)
 //   --mtp       the MTP block's own GGUF (the release's two-file layout), when the pack carries none
@@ -13,6 +13,9 @@
 //               only those rows are held in memory and the head runs on them alone
 //   --decode    N greedy tokens after the prompt; --draft D drafts D tokens a step with the MTP head and verifies
 //               them in one decode step (greedy acceptance), printing the acceptance
+//   --draft-trace <file>  with --draft, one DT1 line per decode step (pos anchor w acc drafts picks [q]) - the
+//               drafter's pick against the trunk's own per position; tools/nemochonk/draft_picks.py reads it
+//               (PLAN-nc-draft-accept-141).  Requesting it also asks the drafter for each draft's confidence
 //   --f32-ref   the f32 reference store (tests only; never a serving format)
 //
 // N1.2-N1.4 (the layout and the tiers the 32K smoke, G2 and the 1M growth smoke run):
@@ -59,7 +62,8 @@ static std::vector<int> ints(const std::string& s) {
 }
 
 int main(int argc, char** argv) {
-    std::string pack, mtp_pack, tokens_path, logits_path, layout = "single", save_profile, positions_path;
+    std::string pack, mtp_pack, tokens_path, logits_path, layout = "single", save_profile, positions_path,
+        draft_trace_path;
     int64_t cells = 0, kv_window = 0, max_context = 0, key_step = 4096;
     int decode_n = 0, draft = 0, refill = 0, chats = 1;
     bool park = false;
@@ -84,6 +88,7 @@ int main(int argc, char** argv) {
         else if (a == "--chunk") opt.max_chunk = std::stoi(next());
         else if (a == "--decode") decode_n = std::stoi(next());
         else if (a == "--draft") draft = std::stoi(next());
+        else if (a == "--draft-trace") draft_trace_path = next();
         else if (a == "--f32-ref") opt.kv_f32_ref = true;
         else if (a == "--devices") devices = ints(next());
         else if (a == "--layout") layout = next();
@@ -112,7 +117,8 @@ int main(int argc, char** argv) {
     }
     if (pack.empty() || tokens_path.empty()) {
         std::fprintf(stderr, "usage: nemochonk_model_run --pack <gguf> --tokens <file> [--mtp <gguf>] [--cells N] "
-                             "[--chunk N] [--logits <out.f32>] [--decode N] [--draft D] [--f32-ref]\n");
+                             "[--chunk N] [--logits <out.f32>] [--decode N] [--draft D] [--draft-trace <file>] "
+                             "[--f32-ref]\n");
         return 2;
     }
     std::vector<int32_t> prompt;
@@ -310,14 +316,26 @@ int main(int argc, char** argv) {
     dev::Buf wb((size_t) opt.max_width * V * 4);
     dev::Buf pick_d((size_t) std::max(opt.max_width, chats) * 4 + 256);
     std::vector<int32_t> picks((size_t) std::max(opt.max_width, chats));
+    // --draft-trace: one DT1 line per decode step (pos anchor w acc drafts picks [q]), the trace
+    // tools/nemochonk/draft_picks.py reads - the drafter's pick against the trunk's own per position
+    std::ofstream dtout;
+    if (!draft_trace_path.empty()) {
+        dtout.open(draft_trace_path);
+        if (!dtout.is_open()) {
+            std::fprintf(stderr, "cannot open --draft-trace %s\n", draft_trace_path.c_str());
+            return 1;
+        }
+        dtout << "# nemochonk draft-trace v1: DT1 <pos> <anchor> <w> <acc> <drafts csv> <picks csv> [<q csv>]\n";
+    }
     t0 = now();
     while ((int) out_tokens.size() < decode_n) {
         std::vector<int32_t> toks{next}, d;
+        std::vector<float> dq;   // the drafts' own confidence, filled only when the trace is open
         arena->ensure(m.layout(), pos + opt.max_width + 1);
         sv.kv = arena->kv();
         if (draft > 0 && m.drafter()) {
             sv.pos = pos;
-            st = m.draft(sv, next, draft, d);
+            st = m.draft(sv, next, draft, d, dtout.is_open() ? &dq : nullptr);
             if (!st.ok) {
                 std::fprintf(stderr, "draft: %s\n", st.message.c_str());
                 return 1;
@@ -356,6 +374,13 @@ int main(int argc, char** argv) {
         }
         drafted += (size_t) (w - 1);
         accepted += (size_t) c;
+        if (dtout.is_open() && w > 1) {   // pos and next are still the anchor's here (updated below)
+            dtout << "DT1 " << pos << " " << next << " " << w << " " << c;
+            for (int i = 1; i < w; ++i) dtout << (i == 1 ? " " : ",") << toks[(size_t) i];   // drafts
+            for (int i = 0; i < w; ++i) dtout << (i == 0 ? " " : ",") << picks[(size_t) i];  // picks
+            for (size_t i = 0; i < dq.size(); ++i) dtout << (i == 0 ? " " : ",") << dq[i];   // q (empty: omitted)
+            dtout << "\n";
+        }
         pos += c + 1;
         next = picks[(size_t) c];
         if (refill > 0 && m.experts()) m.refill_experts();   // the step end: the residency's quiet point

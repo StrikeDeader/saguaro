@@ -720,6 +720,7 @@ engines/qfn/src/program/generate.cpp	SAGUARO_GFX12_CHUNK
 engines/qfn/src/program/generate.cpp	SAGUARO_GFX12_DEFAULTS
 engines/qfn/src/program/generate.cpp	SAGUARO_HC_REQ8
 engines/qfn/src/program/generate.cpp	SAGUARO_HIP_ADAPT_KERNEL_COPY
+engines/qfn/src/program/generate.cpp	SAGUARO_HIP_COPY_STAMP
 engines/qfn/src/program/generate.cpp	SAGUARO_HIP_QUEUE_PRIME
 engines/qfn/src/program/generate.cpp	SAGUARO_HOST_CORE
 engines/qfn/src/program/generate.cpp	SAGUARO_IDX_FP16
@@ -2245,6 +2246,7 @@ tools/canonical_xcheck.py	SAGUARO_SHARD1
 tools/card_hold.py	SAGUARO_HOLD_DIR
 tools/card_hold.py	SAGUARO_HOLD_TOKEN
 tools/card_tests/cardrun.py	SAGUARO_TEST_EXE
+tools/card_tests/host_grow_edge.py	SAGUARO_TEST_EXE
 tools/card_tests/p40_repeatability.py	SAGUARO_ELASTIC_SLOTS_GIVE
 tools/card_tests/test_batch_stamp.py	SAGUARO_TEST_EXE
 tools/card_tests/test_port_batch.py	SAGUARO_ONE

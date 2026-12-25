@@ -1287,13 +1287,25 @@ class RunHost(unittest.TestCase):
         self.assertEqual(rows[-1]["verdict"], "AWAY")
         self.assertFalse([s for h, s in self.calls if s.startswith(RG.SCRATCH_CLEANUP_MARK)])
 
-    def test_a_failed_run_still_cleans_the_hosts_scratch_dirs(self):
-        """A failed run is where the mess is: the cleanup runs after it too (the verdict is already made)."""
+    def test_a_failed_run_keeps_its_logs(self):
+        """gate-keeps-failed-logs: a failed run keeps the host's scratch dirs (the cleanup is skipped) so the
+        failed step's copied logs survive for debugging - the verdict is already made, but the logs are the
+        evidence."""
         self.replies["mangonel"] = [(0, ""), (1, "the compile stopped")]
         rc, rows, _ = self.run_host("mangonel")
         self.assertEqual(rc, 1)
         self.assertEqual(rows[-1]["verdict"], "FAIL")
-        self.assertEqual(len([s for h, s in self.calls if s.startswith(RG.SCRATCH_CLEANUP_MARK)]), 1)
+        self.assertFalse([s for h, s in self.calls if s.startswith(RG.SCRATCH_CLEANUP_MARK)])
+
+    def test_a_failed_step_prints_every_line_not_just_a_tail(self):
+        """gate-keeps-failed-logs: the failed step's whole output is printed, so a FAIL line (and the reason
+        under it) is never hidden by an 8-line tail - here the FAIL sits above a long run of later lines."""
+        many = "FAIL: the cards are held for other work\n" + "".join(f"later line {i}\n" for i in range(40))
+        self.replies["mangonel"] = [(0, ""), (1, many)]
+        rc, rows, out = self.run_host("mangonel")
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL: the cards are held for other work", out)
+        self.assertIn("later line 39", out)
 
     def test_the_win_hosts_cleanup_is_powershell_and_names_the_same_dirs(self):
         rc, rows, _ = self.run_host("win")

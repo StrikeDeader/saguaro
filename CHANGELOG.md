@@ -177,6 +177,33 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
   ERNIE-5.5-Flash, MiniMax-M3.1, Inkling 2, Muse Glimmer, Hy4-flash) is no longer silent about an asked mode: one
   log line per run per mode names the model and the modes it honours, and `/health` carries the list
   (`"preserve_thinking"`).  A value that is neither true, false nor "none" is a 400.
+- **NemoChonk's decode gets the card's own four-way integer dot on AMD.** The expert and GEMV inner dots ran the
+  portable byte loop on every AMD card; they now use the card's signed dot4 where it has one (RDNA4 and the CDNA
+  parts), which is the same 32-bit result on all of them. No setting, no change to the output.
+- **NemoChonk's MoE workers can stay alive between steps** (`NEMOCHONK_LANE_POOL=1`, off until it is measured on a
+  card). A step used to start the lane's workers and join them again for every MoE layer; with the switch on they
+  are kept and handed the next layer's work, which takes the start-up ramp out of the step.
+- **`--bench` says what a step costs, not only what an answer costs.** Beside tokens per second: milliseconds per
+  step, and the share of drafts accepted when drafting is on. In a `--compare` run the two builds' engine-visible
+  environment is printed side by side, so a default one build sets and the other does not is said; and two builds
+  that size their expert caches differently no longer refuse the comparison - the difference is named in the
+  output instead, with the figures that would show what it costs.
+- **The Qwen engine says so when the operating system will not give memory back.** A trim that unmaps the pages a
+  conversation no longer covers reported that RAM as released while the process still held it whenever the OS
+  refused the discard. It now logs one line per trim with the error number and the bytes really still held.
+- **A session folder that drops a conversation says which limit it hit**, with its number: its size cap in MiB or
+  its file limit. Both used to answer "over the folder's cap".
+- **The automatic GPU choice names every card it picked.** The line listed the GPU numbers but showed only the
+  first card's name and architecture, so a second card chosen was never named.
+- **A drafting run can be measured per position.** The NemoChonk model runner takes `--draft-trace <file>`, and
+  `tools/nemochonk/draft_picks.py` reads such a trace into per-position offered / matched / reached-prefix rates
+  and the acceptance that counts - the figure the drafted-rows headline is made of.
+- **A research note on what every layout would cost, per card.**
+  [docs/research/LAYOUT-PRICING-nc-gl.md](docs/research/LAYOUT-PRICING-nc-gl.md)
+  prices each NemoChonk / Glimmer layout that exists on 4x T4, 2x T4, 1x P40 and 1x RX 9070 XT (bytes read per
+  step, launches, card-to-card messages, file and line for every figure), names the two that cannot work, and
+  checks the formula against the measured 22.1 tokens/s. Nothing to install; the numbers are estimates until the
+  card runs behind them.
 
 ### Saguaro 1.4.0-beta (prerelease)
 

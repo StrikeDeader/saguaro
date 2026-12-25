@@ -27,7 +27,6 @@ import hashlib
 import os
 import struct
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -127,7 +126,7 @@ def run(exe: str, gpus: list[int], pack: str, ctx: int, slots: str, keep: bool,
             "--dspark", "on", "--threads", "on", "--vision", "on", "--expert-profile", "none", "--serve"]
     eng = SK.Engine(exe, args, env)
     answers: dict[str, dict] = {}
-    d = tempfile.mkdtemp(prefix="ds4-pics-")
+    d = SK.work_folder("ds4-pics-")     # (pairs-leftovers: under scratch/, gone at exit)
     try:
         eng.start(timeout=1800.0)
         for name, make in steps:
@@ -197,14 +196,14 @@ def main() -> int:
         return base + answers["a"]["tokens"] + turn, one
 
     # the reference: no slots
-    ref, _ = run(a.exe, gpus, a.pack, a.ctx, tempfile.mkdtemp(), False, [
+    ref, _ = run(a.exe, gpus, a.pack, a.ctx, SK.work_folder("ds4-slots-"), False, [
         ("a", lambda _: (base, one)),
         ("b", lambda _: (b, [])),
         ("turn", turn_prompt)], max_new, settings)
     check(f"no-keep: the next turn starts over (reused {ref['turn']['reused']})", ref["turn"]["reused"] == 0)
 
     # the same, with slots
-    slots = tempfile.mkdtemp()
+    slots = SK.work_folder("ds4-slots-")
 
     def turned(answers) -> tuple[list[int], list]:
         ans = answers["a"]

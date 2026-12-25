@@ -26,6 +26,21 @@ except ImportError:
     L = T = None
 needs_textual = unittest.skipIf(T is None, "Textual is not installed (./saguaro.sh --setup installs it)")
 
+# (tests-ignore-card-hold: the setup's own start asks the card hold (card_hold_refusal -> check_start): with a hold
+#  live on the machine the tests went red on it.  The module's holds go to an empty SAGUARO_HOLD_DIR folder - the
+#  pattern tools/test_maya_hip.py already uses - so neither the machine's holds nor the tests' own touch it.)
+_HOLDS = tempfile.TemporaryDirectory()
+_HOLD_ENV = patch.dict(os.environ, {"SAGUARO_HOLD_DIR": _HOLDS.name})
+
+
+def setUpModule():
+    _HOLD_ENV.start()   # the setup's start asks the card hold: never in this machine's real hold folder
+
+
+def tearDownModule():
+    _HOLD_ENV.stop()
+    _HOLDS.cleanup()
+
 
 def events(bridge: Bridge) -> list:
     out = []

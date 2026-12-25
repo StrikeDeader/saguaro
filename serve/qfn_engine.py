@@ -3290,8 +3290,8 @@ class StrataEngine:
         print(f"[saguaro] slot {slot} could not hold this conversation"
               f" ({'no RAM' if why == 'ram' else 'no VRAM / no slot budget'}): it "
               + (f"waits for one of {len(before)} running requests to end" if before else
-                 f"waits for the engine's own give to complete, then tries a slot again (a conversation within the "
-                 f"context is never refused for one refusal; room refusals with nothing running: "
+                 f"waits for the engine's own give to complete, then tries a slot again (one refusal alone never "
+                 f"ends a conversation that fits the context; room refusals with nothing running: "
                  f"{room_idle[0] if room_idle is not None else 0}/{self.ROOM_IDLE_REFUSALS_MAX + 1} - the last "
                  "ends the request with the numbers, not a wait for ever)"), flush=True)
         self.no_room += 1
@@ -4802,8 +4802,13 @@ def hip_auto_devices(cfg: dict, env: dict) -> list[int] | None:
     if problem:
         raise SystemExit(problem)
     if visible:
-        d = next(x for x in devices if x["index"] == visible[0])
-        print(f"[saguaro] automatic GPU choice: GPU {', '.join(str(i) for i in visible)} ({d['name']}, {d['arch']}{', ...' if len(visible) > 1 else ''}); "
+        # int-1311d N7: name EVERY visible card, not only the first's - the old line listed the indices but showed
+        # just the first card's name/arch with ", ..." for the rest, so a second card chosen was never named.
+        cards = ", ".join(
+            f"GPU {i} ({(next(x for x in devices if x['index'] == i)['name'] or 'graphics card')}, "
+            f"{next(x for x in devices if x['index'] == i)['arch'] or 'unknown'})"
+            for i in visible)
+        print(f"[saguaro] automatic GPU choice: {cards}; "
               f"the engine skips cards it has no code for and integrated chips while a card of its own can run", flush=True)
     return visible
 

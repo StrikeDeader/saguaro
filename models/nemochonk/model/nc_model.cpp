@@ -14,6 +14,7 @@
 #include "nemochonk/model/nc_split.hpp"
 #include "nemochonk/moe/moe.hpp"
 #include "nemochonk/moe/moe_cpu_lane.hpp"
+#include "nemochonk/moe/moe_lane_pool.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1629,6 +1630,20 @@ int lane_threads() {
     return n;
 }
 
+// NEMOCHONK_LANE_POOL (job 141, PLAN-speed-single-card-141 step 3): the lane's workers persist between the
+// step's MoE layers (moe/moe_lane_pool.hpp; QFN's kernels/cpu/pool.hpp the idea source) instead of a spawn
+// and a join per layer - on a single-card step the per-layer spawn ramp is a measurable share of the lane's
+// wall time.  Off until a card measures it (ref/RULES.md): 0 spawns them per layer as before, 1 dispatches
+// to the model's pool.  Read once per process (moe_gpu.cu's g_gv_stage's pattern), on the step's thread.
+int g_lane_pool = -1;
+bool lane_pool_on() {
+    if (g_lane_pool < 0) {
+        const char* e = std::getenv("NEMOCHONK_LANE_POOL");
+        g_lane_pool = e ? std::atoi(e) : 0;
+    }
+    return g_lane_pool != 0;
+}
+
 // one pick on the lane: the up with its relu^2 clamp, the down into the slot (moe_cpu_lane's rows - bit for bit
 // the core's - for its types, the core's own rows for Q8_0)
 void lane_pick(const moe::Layer& L, const uint8_t* up, const uint8_t* dn, const float* x, float* slot) {
@@ -1682,7 +1697,11 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
     for (int32_t e : j.ids) j.any_lane |= !experts_->in_vram(li, e);
     if (!j.any_lane) return;
     if (T >= kStreamMinRows && dev::on_device() && experts_->layer(li).cache && stream_in(li, T, j)) return;
-    auto work = [this, li, &L, &j, k, lat, T] {
+    const bool pooled = lane_pool_on();
+    // the pool is made here, on the step's thread, at the first lane dispatch (moe_start runs one layer at a
+    // time per model - moe_finish joins the lane before the next moe_start)
+    if (pooled && !lane_pool_) lane_pool_ = std::make_unique<moe::LanePool>(lane_threads());
+    auto work = [this, li, &L, &j, k, lat, T, pooled] {
         try {
             // the lane's picks grouped by expert: each expert's rows read once, its picks up to kMaxN a call, the
             // experts spread over worker threads (every pick writes its own slot - the same numbers as one by one)
@@ -1741,11 +1760,16 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
                     if (!werr) werr = std::current_exception();
                 }
             };
-            const int nw = (int) std::min<size_t>(order.size(), (size_t) lane_threads());
-            std::vector<std::thread> pool;
-            for (int w = 1; w < nw; ++w) pool.emplace_back(worker);
-            worker();
-            for (auto& t : pool) t.join();
+            if (pooled) {
+                // the pool's workers run the same claim loop; dispatch returns when every one of them is back
+                lane_pool_->dispatch(worker);
+            } else {
+                const int nw = (int) std::min<size_t>(order.size(), (size_t) lane_threads());
+                std::vector<std::thread> pool;
+                for (int w = 1; w < nw; ++w) pool.emplace_back(worker);
+                worker();
+                for (auto& t : pool) t.join();
+            }
             if (werr) std::rethrow_exception(werr);
         } catch (...) {
             j.err = std::current_exception();

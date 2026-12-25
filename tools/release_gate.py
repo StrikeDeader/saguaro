@@ -2656,12 +2656,14 @@ def now() -> str:
 
 
 def run_host(host: str, ref: str, a, path: Path) -> int:
-    """The host's run: each step over ssh until one FAILs (its output's tail is the reason); an unreachable host
-    (ssh's own error, 255) is recorded AWAY, not FAIL; a step's own AWAY (its exit 254, the plan's GPU-1 reload
-    that will not stay off) is recorded AWAY with the script's reason.  Around Paul's box's model steps the
-    agents are held with /tmp/paul.hold on mangonel (the plan: the agents that manage it run there).  After the
-    run the gate's own scratch dirs on the host are removed (scratch_cleanup_script - the plan tools-tmp-cleanup),
-    unless --keep-work kept them or the host is unreachable (no ssh to clean it).  Returns the exit code."""
+    """The host's run: each step over ssh until one FAILs (its whole output is printed - every FAIL line, not
+    just an 8-line tail - and the record's reason is its last line); an unreachable host (ssh's own error, 255)
+    is recorded AWAY, not FAIL; a step's own AWAY (its exit 254, the plan's GPU-1 reload that will not stay off)
+    is recorded AWAY with the script's reason.  Around Paul's box's model steps the agents are held with
+    /tmp/paul.hold on mangonel (the plan: the agents that manage it run there).  After a run that passed, the
+    gate's own scratch dirs on the host are removed (scratch_cleanup_script - the plan tools-tmp-cleanup),
+    unless --keep-work kept them, the host is unreachable (no ssh to clean it), or a step FAILED - a failed run
+    keeps its scratch so the failed step's logs survive for debugging.  Returns the exit code."""
     steps = steps_for(host, ref, a)
     results, failed, tail = {}, None, ""
     away, unreachable = 0, False
@@ -2695,7 +2697,9 @@ def run_host(host: str, ref: str, a, path: Path) -> int:
         if rc != 0:
             failed, tail = name, out
             print(f"FAIL {name} (exit {rc}):")
-            print("\n".join(out.strip().splitlines()[-8:]))
+            # every line of the failed step, not just its tail: the FAIL line (and the reason under it) is
+            # what the run is judged on, and an 8-line tail hid it whenever the step logged past it
+            print(out.strip())
             break
         # the RAM report is shown on a pass too, and a platform without the ledger line is no PASS
         ram = [ln for ln in out.splitlines() if ln.startswith(("ram-growth", "soak ram-growth"))]
@@ -2704,7 +2708,9 @@ def run_host(host: str, ref: str, a, path: Path) -> int:
         if name == "ram-growth" and any(ln.startswith("ram-growth NOT-RUN") for ln in ram):
             results[name] = "NOT-RUN"
         print(f"{results[name]} {name}", flush=True)
-    if not unreachable and not a.keep_work:
+    # a failed run keeps its logs: the scratch cleanup (the plan tools-tmp-cleanup) is skipped so the failed
+    # step's copied logs (scratch/gate-out) survive for debugging; --keep-work and an unreachable host skip it too
+    if not unreachable and not a.keep_work and not failed:
         try:
             rc_s, out_s = ssh_run(host, scratch_cleanup_script(host, a.beta))
         except (OSError, subprocess.SubprocessError) as e:

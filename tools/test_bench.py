@@ -120,13 +120,18 @@ def _recording_builder(recorded):
 def _run_real_bench_compare(root, other, rounds=2):
     """Runs the REAL maya.bench_compare (saguaro.py's A/B orchestrator) over a temp this-build root and a temp
     other-build root.  Faked: MB.other_root (the other checkout's git worktree + cmake build), MB.LearnedState,
-    MB.run_session (the engine session), MB.summarize, MB.commit_of (git), maya.installed_version and the SV
-    argument's child_env.  Barred: MB.start_command - the OTHER build's own builder, what the 11-30 mortar fault
-    ran - MB.machine_quiet and every real subprocess / os.system call.  Wrapped (real underneath):
-    maya.bench_start_command.  Returns (recorded, runs, run_session): recorded is one (cfg, cmd, env, folder,
-    folder_state) per session start, folder_state the (existed, names) the session folder showed at its start."""
+    MB.run_session (the engine session), MB.summarize, MB.commit_of (git), maya.installed_version, the SV
+    argument's child_env and MB.serve_env (the OTHER build's engine-visible environment read - a subprocess like
+    start_command's - faked to THIS tree's serve code over the same config, so the two environments come out
+    equal and the line says so; the naming of a difference is pinned in tools/test_maya_bench_compare.py).
+    Barred: MB.start_command - the OTHER build's own builder, what the 11-30 mortar fault ran - MB.machine_quiet
+    and every real subprocess / os.system call.  Wrapped (real underneath): maya.bench_start_command.  Returns
+    (recorded, runs, run_session): recorded is one (cfg, cmd, env, folder, folder_state) per
+    bench_start_command call - the tree's environment read (the config's own folder, not a session's throwaway
+    one) plus one per session start - folder_state the (existed, names) the session folder showed at its start."""
     recorded = []
     builder, QE = _recording_builder(recorded)
+    real_builder = maya.bench_start_command          # (the unpatched one: the serve_env fake reuses it, unrecorded)
     cfg = _qfn_cfg(root)
     cfg_file = root / "cfg.json"
     cfg_file.write_text(json.dumps(cfg))
@@ -137,6 +142,7 @@ def _run_real_bench_compare(root, other, rounds=2):
             patch.object(maya, "bench_start_command", builder), \
             patch.object(maya, "installed_version", return_value="1.2.5"), \
             patch.object(MB, "other_root", return_value=other), \
+            patch.object(MB, "serve_env", side_effect=lambda r, f: real_builder(cfg, None, None)[1]), \
             patch.object(MB, "start_command", side_effect=_barred), \
             patch.object(MB, "machine_quiet", side_effect=_barred), \
             patch.object(MB, "LearnedState", MagicMock()), \
@@ -1370,6 +1376,20 @@ class EngineStartMatchesServer(unittest.TestCase):
             self.assertEqual(cmd, [c["exe"], "--serve"] + SV.engine_args(c))
             self.assertEqual(env, SV.engine_environment(c, cfg_file.resolve().with_name("vision-memory.json")))
 
+    def test_serve_env_reads_the_trees_engine_visible_environment(self):
+        # (PLAN-gate-small-141 item 7: the real serve_env, whose subprocess imports THIS build's serve.server -
+        #  run against this tree, its environment is exactly what the server's own engine_environment produces:
+        #  --compare prints the two trees' differences off it, so the read is the tree's server's own environment,
+        #  its command nowhere in it.)
+        import serve.server as SV
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as d:
+            cfg_file = Path(d) / "m.json"
+            c = {"exe": "maya-ds4", "gpu": [0], "args": []}
+            cfg_file.write_text(json.dumps(c))
+            self.assertEqual(MB.serve_env(root, cfg_file),
+                             SV.engine_environment(c, cfg_file.resolve().with_name("vision-memory.json")))
+
 
 class CompareBuildDir(unittest.TestCase):
     """--compare builds the other checkout with the TOP project, in the top build folder, asking for its target: the
@@ -1512,7 +1532,8 @@ class OneCommandPerSide(unittest.TestCase):
         # every build/start/probe call faked and every real subprocess barred: all four A/B sessions' commands
         # come from THIS build's one builder - the other build's own MB.start_command is barred and never runs -
         # both sides get the same command but for the mapped exe and the session's own folder, and each command
-        # carries that folder.)
+        # carries that folder.  (gate-small-141 item 7: the tree's environment read - this side of MB.serve_env's
+        # comparison - goes through the same builder, on the config itself, not a session's throwaway copy.))
         with tempfile.TemporaryDirectory() as d:
             root, other = Path(d) / "here", Path(d) / "there"
             root.mkdir(), other.mkdir()
@@ -1521,10 +1542,15 @@ class OneCommandPerSide(unittest.TestCase):
             recorded, runs, run_session = _run_real_bench_compare(root, other, rounds=2)
             this_exe = str(root / "build-hip" / "qfn" / "saguaro-qfn")
             other_exe = str(other / "build-hip" / "qfn" / "saguaro-qfn")
-            self.assertEqual(sorted(cmd[0] for _cfg, cmd, _env, _f, _s in recorded),
+            conv = root / ".bench-builds" / "conversations"
+            env_read = [e for e in recorded if not str(e[3]).startswith(str(conv))]
+            starts = [e for e in recorded if str(e[3]).startswith(str(conv))]
+            self.assertEqual(len(env_read), 1)                                    # (the one environment read ...)
+            self.assertEqual(env_read[0][1][0], this_exe)                         # (... through this build's builder too)
+            self.assertEqual(sorted(cmd[0] for _cfg, cmd, _env, _f, _s in starts),
                              sorted([this_exe, this_exe, other_exe, other_exe]))   # (2 rounds x 2 sides, the mapped exe)
             shaped = set()
-            for _cfg, cmd, _env, folder, _state in recorded:
+            for _cfg, cmd, _env, folder, _state in starts:
                 rest = list(cmd[1:])                                              # (one builder: the same arguments
                 i = rest.index("--session-dir")                                   #  but for the exe and the session's
                 self.assertEqual(rest[i + 1], str(folder))                        #  own throwaway folder)
@@ -1775,14 +1801,16 @@ class CompareFreshSessions(unittest.TestCase):
             (other / "build-hip" / "qfn" / "saguaro-qfn").write_text("")
             recorded, runs, run_session = _run_real_bench_compare(root, other, rounds=2)
             conv = root / ".bench-builds" / "conversations"
-            folders = [folder for _cfg, _cmd, _env, folder, _state in recorded]
-            self.assertEqual(len(recorded), 4)                                   # (2 rounds x 2 sides)
+            starts = [e for e in recorded if str(e[3]).startswith(str(conv))]    # (the session starts; the tree's
+            folders = [folder for _cfg, _cmd, _env, folder, _state in starts]    #  environment read used the config's own folder)
+            self.assertEqual(len(recorded), 5)                                   # (the environment read + 2 rounds x 2 sides)
+            self.assertEqual(len(starts), 4)
             self.assertEqual(len(set(folders)), 4)                                # (its own per session: none shared, none reused)
             self.assertEqual({folder.parent for folder in folders}, {conv})
             self.assertEqual({folder.name for folder in folders},
                              {"r1-this", "r1-other", "r2-this", "r2-other"})
             self.assertTrue(all(state == (True, [])                               # (fresh and empty at every start)
-                                for _cfg, _cmd, _env, _folder, state in recorded))
+                                for _cfg, _cmd, _env, _folder, state in starts))
             self.assertFalse(conv.exists())                                       # (the folders go with the run)
             self.assertEqual((len(runs["this"]), len(runs["other"])), (2, 2))
             self.assertEqual(run_session.call_count, 4)                           # (no fixed per-side start: one

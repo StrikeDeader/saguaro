@@ -44,7 +44,6 @@ import argparse
 import os
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -52,7 +51,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
-from slot_keep_test import Engine, config_env, text_tokens  # noqa: E402  (one engine process; salted real text)
+from slot_keep_test import Engine, config_env, text_tokens, work_folder  # noqa: E402  (one engine process; salted real text)
 
 
 class Multi(Engine):
@@ -249,7 +248,7 @@ def main() -> int:
         return 2
     lanes = max(1, min(8, a.lanes))
     probes = [text_tokens(tok, f"Conversation {c}.", a.len) for c in "ABCD"]
-    tmp = tempfile.mkdtemp(prefix="ds4-parallel-")
+    tmp = work_folder("ds4-parallel-")     # (pairs-leftovers: under scratch/, gone at exit - the saved conversations went with the run)
     ok = True
 
     def check(what: str, cond: bool) -> None:

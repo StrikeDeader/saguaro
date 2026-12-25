@@ -1661,7 +1661,12 @@ bool SessionDir::make_room_locked(uint64_t need, std::string* why) {
         if (oldest == entries_.size()) break;   // the rest is in use (or not ours)
         used -= std::min(used, u.entry[oldest]);
         u.entry.erase(u.entry.begin() + (std::ptrdiff_t) oldest);
-        drop_entry_locked(oldest, "least recently used, over the folder's cap");
+        // name the limit this drop hit, with its number: the folder's SIZE cap (bytes), not the file-count one
+        // (PLAN-qfn-small-141 step 2 - the same "over the folder's cap" line read as the size cap even when the
+        // 64-file limit was the one crossed, at enforce_caps_locked's count loop below).  "least recently" stays
+        // the drop_entry_locked key's match ("lru").
+        const std::string size_why = "least recently used, over the folder's size cap (" + std::to_string(cap >> 20) + " MiB)";
+        drop_entry_locked(oldest, size_why.c_str());
         ++dropped;
     }
     if (dropped) state_locked();
@@ -1685,7 +1690,11 @@ void SessionDir::enforce_caps_locked() {
         for (size_t i = 0; i < entries_.size(); ++i)
             if (evictable_locked(i) && (oldest == entries_.size() || entries_[i].seq < entries_[oldest].seq)) oldest = i;
         if (entries_.size() <= o_.max_files || oldest == entries_.size()) break;
-        drop_entry_locked(oldest, "least recently used, over the folder's cap");
+        // name the limit this drop hit, with its number: the folder's FILE-count cap (a safety net), not the
+        // size cap above (PLAN-qfn-small-141 step 2).  "least recently" stays the drop_entry_locked key's
+        // match ("lru").
+        const std::string file_why = "least recently used, over the folder's file limit (" + std::to_string(o_.max_files) + " files)";
+        drop_entry_locked(oldest, file_why.c_str());
     }
     make_room_locked(0, nullptr);
 }

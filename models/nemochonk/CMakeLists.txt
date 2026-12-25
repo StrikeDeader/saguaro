@@ -347,6 +347,12 @@ if(MAYA_BUILD_TESTS)
     target_link_libraries(nemochonk_moe_cpu_lane_test PRIVATE nemochonk_moe nemochonk_ref maya_warnings)
     add_test(NAME nemochonk_moe_cpu_lane_test COMMAND nemochonk_moe_cpu_lane_test)
     set_tests_properties(nemochonk_moe_cpu_lane_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk)
+    # job 141 (PLAN-speed-single-card-141 step 3): the lane's persistent workers - moe_lane_pool.hpp's dispatch
+    # protocol on its own (the claim loop's shape, an escaping exception, the sleep arm, the model's lifecycle)
+    add_executable(nemochonk_lane_pool_test tests/lane_pool_test.cpp)
+    target_link_libraries(nemochonk_lane_pool_test PRIVATE nemochonk_moe maya_warnings)
+    add_test(NAME nemochonk_lane_pool_test COMMAND nemochonk_lane_pool_test)
+    set_tests_properties(nemochonk_lane_pool_test PROPERTIES LABELS nemochonk)
 
     # N1.1: the Model end to end on the tiny goldens (prefill / decode / a 1-draft verify step / the MTP head,
     # the f32 reference store at the f32 bar and the int8 store, both name schemes, the parts' save / restore)
@@ -398,6 +404,11 @@ if(MAYA_BUILD_TESTS)
       add_test(NAME nemochonk_model_place_fake_test COMMAND nemochonk_model_place_fake_test)
       set_tests_properties(nemochonk_model_place_fake_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures
                            LABELS nemochonk)
+      # job 141: the same end-to-end run with the lane's persistent workers (NEMOCHONK_LANE_POOL=1) - the
+      # residency section's lane runs through moe_lane_pool.hpp's dispatch, the goldens' bits unchanged
+      add_test(NAME nemochonk_model_place_fake_test_pooled COMMAND nemochonk_model_place_fake_test)
+      set_tests_properties(nemochonk_model_place_fake_test_pooled PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures
+                           LABELS nemochonk ENVIRONMENT "NEMOCHONK_LANE_POOL=1")
       # PLAN-rc2-merge-review item 1: the rollback's replay arm against the snapshot arm's under a TP group
       # (the begin() rewind's merge resolution reads the member's staged inputs with the member's shapes) -
       # the two arms over one tp-stages placement, every call's logits and parts bit for bit

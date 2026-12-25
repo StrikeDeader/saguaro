@@ -52,6 +52,7 @@ import argparse
 import base64
 import json
 import random
+import socket
 import struct
 import sys
 import threading
@@ -162,7 +163,33 @@ def filler(n_tokens: int, seed: str) -> str:
 # --------------------------------------------------------------------------------------------- the HTTP client
 
 class Refused(Exception):
-    """The server will not take the request: an HTTP error answer, or a body that is not what was asked."""
+    """The server will not take the request: an HTTP error answer, or a body that is not what was asked.  An HTTP
+    error also carries the code as `.status` (post_stream sets it; a check can count a 503 as such)."""
+
+
+class StreamClosed(Exception):
+    """A stream's connection was closed on purpose (its stop event was set): the server reads the dropped
+    connection as the client going away and cancels its own request (serve/server.py's watch_client) - so a tool
+    that stops cancels what it started, and the stream ends as StreamClosed instead of an error."""
+
+
+def _drop_stream(r) -> None:
+    """Shut a stream's connection down AT ONCE from another thread, so a read blocked on the network ends at once
+    and the server's client-watch reads the FIN as the client going away (it cancels its own request).
+
+    shutdown(SHUT_RDWR) only - NOT close(): closing the response from here races the read it is meant to end (the
+    reader wakes on the empty socket and closes the connection itself, a plain close() from here doubles up on it
+    and http.client trips on the already-cleared file - measured: AttributeError on 3.13).  The blocked read comes
+    back empty and the response closes on the streaming thread's own path.  The socket is found through the
+    response's buffered reader (fp.raw._sock, http.client's own shape); without it there is nothing to shut down
+    and the stream runs on (the stop still ends it at the next line boundary)."""
+    try:
+        sock = getattr(getattr(r, "fp", None), "raw", None)
+        sock = getattr(sock, "_sock", None)
+        if sock is not None:
+            sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
 
 
 class Client:
@@ -203,6 +230,51 @@ class Client:
         data = json.dumps(body, ensure_ascii=False).encode()
         return self._open(urllib.request.Request(self.base + path, data=data, headers=self._headers(ctype=True)),
                           timeout or self.request_timeout)
+
+    def post_stream(self, path: str, body: dict, timeout: float | None = None, stop=None):
+        """POST a body and yield the answer's lines as they arrive (the SSE stream of /v1/chat/completions with
+        stream=True), instead of waiting for the whole answer - the streaming half of `post`, on the same client.
+        `stop`: a threading.Event; while it is unset the stream runs, when it is set the connection is closed (the
+        server reads the drop as the client going away and cancels its own request) and `StreamClosed` ends the
+        stream.  An HTTP error answer raises `Refused` carrying the status as `.status`, as everywhere here."""
+        data = json.dumps(body, ensure_ascii=False).encode()
+        req = urllib.request.Request(self.base + path, data=data, headers=self._headers(ctype=True))
+        try:
+            r = urllib.request.urlopen(req, timeout=timeout or self.request_timeout)
+        except urllib.error.HTTPError as e:
+            try:
+                payload = json.loads(e.read().decode("utf-8", "replace"))
+            except Exception:                                      # noqa: BLE001
+                payload = {}
+            msg = (payload.get("error") or {}).get("message") if isinstance(payload, dict) else None
+            err = Refused(f"HTTP {e.code}: {msg or json.dumps(payload)[:200]}")
+            err.status = e.code
+            raise err from None
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:   # (nobody listens, or no answer in time)
+            raise Refused(f"no answer from {self.base}: {getattr(e, 'reason', e)}") from None
+        done = threading.Event()
+        if stop is not None:
+            def _watch():
+                while not done.wait(0.25):
+                    if stop.is_set():
+                        _drop_stream(r)     # the server's watch reads the drop and cancels the request
+                        return
+            threading.Thread(target=_watch, daemon=True, name="stream-stop").start()
+        try:
+            with r:
+                for raw in r:
+                    yield raw.decode("utf-8", "replace")
+        except (OSError, ValueError):
+            if stop is not None and stop.is_set():
+                raise StreamClosed() from None
+            raise
+        finally:
+            done.set()
+        # the underlying stream ended on its own: when a stop was set that end is OUR close (the socket was shut
+        # down, so the read came back empty), not the answer's natural [DONE] - say it was cut, do not pass it off
+        # as a whole answer.  A natural end leaves stop unset and falls through.
+        if stop is not None and stop.is_set():
+            raise StreamClosed()
 
     def health(self) -> dict:
         code, body = self.get("/health", timeout=min(30.0, self.request_timeout))

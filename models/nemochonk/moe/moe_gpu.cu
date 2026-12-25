@@ -778,8 +778,11 @@ __global__ void __launch_bounds__(kThreads) acc_norm_kernel(const AccNormArgs a)
 // dotted with every pick.  Per (pick, row) the numbers are qrow_dot_d's: the exact int block dot times
 // (ad * ws) added in f32 in block order, then the epilogue - the same bits as dense_kernel / expert_kernel.
 __device__ __forceinline__ int nc_dp4a(int a, int b, int c) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
-    return __dp4a(a, b, c);
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610) || defined(MAYA_USE_HIP)
+    return __dp4a(a, b, c);   // CUDA: the toolkit's, sm_61 and newer.  HIP: hip_compat's (its force-included
+                              // cuda_runtime.h) - the signed dot4 of gfx11 / gfx12 and of the CDNA parts, the
+                              // portable byte path on everything else; the same int32 as the loop below on any
+                              // of them (hip_compat/intrinsics.hpp's dp4a; kernels/dp4a.hpp:13-14)
 #else
     for (int i = 0; i < 4; ++i) c += (int) (int8_t) (a >> (8 * i)) * (int) (int8_t) (b >> (8 * i));
     return c;

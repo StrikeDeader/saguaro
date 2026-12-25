@@ -137,7 +137,7 @@ class GrowOrEndWaits(unittest.TestCase):
         # a member held for memory never stops the others; only a busy card's does
         self.assertIn("if (a == strata::program::grow_wait::kCardBusy) ++card_busy;", self.gen)
         self.assertIn("group_skips(count, card_busy, can_rest)", self.gen)
-        self.assertIn("grow_waits[(size_t) b].waiting = false;", self.gen)
+        self.assertIn("grow_waits[(size_t) b] = GrowWait{};", self.gen)
         self.assertIn("bs[(size_t) b].bwait_mem = false;", self.gen)
 
     def test_the_solo_reply_grow_holds(self):
@@ -175,7 +175,7 @@ class GrowOrEndWaits(unittest.TestCase):
 
     def test_slot_end_clears_a_waiting_slots_state(self):
         # a slot's memory wait ends with the slot: a new request in it waits and says so anew
-        self.assertIn("grow_waits[(size_t) b].waiting = false;", self.slot_end)
+        self.assertIn("grow_waits[(size_t) b] = GrowWait{};", self.slot_end)
 
     def test_the_serve_loop_paces_a_wait(self):
         # with a slot waiting for room and nothing in flight, the loop polls at a pace instead of spinning

@@ -314,6 +314,67 @@ def fingerprint_pair(a: dict, b: dict) -> tuple:
     return bad, note
 
 
+def fingerprint_split(bad: list) -> tuple:
+    """(the expert_slots disagreements, the rest) of fingerprint_pair's bad (g3-per-step): expert_slots is
+    the one number with a tolerance, and past it the A/B no longer refuses - both runs are complete by the time the
+    pair is read, the rows measure the same thing (12-01), and the rows name the difference and carry the figures
+    that would show it.  Every other disagreement means the two sides did not start the same engine (11-30 mortar
+    batch 19b) and still refuses - the batch window included, and an expert_slots one side never said: a silent
+    side is another engine, not a rounding of the same arena (12-01)."""
+    soft, hard = [], []
+    for b in bad:
+        (soft if b.startswith("expert_slots=") and "not said" not in b else hard).append(b)
+    return soft, hard
+
+
+def slot_over_note(a: dict, b: dict) -> str:
+    """The expert_slots difference past the tolerance, named (g3-per-step): the A/B goes on, but the rows
+    must say the two builds started with differently sized expert caches.  "" when either side said nothing."""
+    x, y = a.get("expert_slots"), b.get("expert_slots")
+    if x is None or y is None:
+        return ""
+    return (f"expert_slots {x} vs {y} ({y - x:+d}): past the {EXPERT_SLOT_TOL_PCT * 100:g} % / "
+            f"{EXPERT_SLOT_TOL_SLOTS}-slot tolerance - the two builds started with differently sized expert caches; "
+            "both runs are complete, so the A/B went on and the rows carry the difference's figures (ms per step and "
+            "draft acceptance beside tok/s)")
+
+
+def serve_env_diff(this_env: dict, other_env: dict) -> str:
+    """The engine-visible environment differences between the two trees' serve code (PLAN-gate-small-141 item 7):
+    every key the two environments set to a different value, and every key only one of them carries, named with
+    the values.  The A/B starts both arms from THIS build's one command builder (the 11-30 bar on the other
+    build's builder), so a serve default the other tree sets differently cannot show in the comparison itself -
+    this names it, so the rows say what the two trees' serve code would differ on.  "" when the two are equal."""
+    parts = []
+    for k in sorted(set(this_env) | set(other_env)):
+        x, y = this_env.get(k), other_env.get(k)
+        if x == y:
+            continue
+        if x is None:
+            parts.append(f'{k} only in the other build ("{y}")')
+        elif y is None:
+            parts.append(f'{k} only in this build ("{x}")')
+        else:
+            parts.append(f'{k}: this "{x}", other "{y}"')
+    return "; ".join(parts)
+
+
+def decode_step_stats(answers) -> tuple:
+    """The figures the bench's answers carry beside tok/s (g3-per-step): (ms per step, (drafts accepted,
+    drafts offered)).  A step is one decode window: it writes the answer's first token and every draft it accepts, so
+    the steps an answer ran are its produced tokens minus its accepted drafts (no drafting: every token its own step,
+    and ms per step is ms per token).  The ms is the median of the answers' own decode_ms over their steps; the
+    acceptance the answers' drafts together.  (None, (0, 0)) when no answer carries the figures."""
+    per, acc, off = [], 0, 0
+    for a in answers:
+        steps = a.get("produced", 0) - a.get("d_acc", 0)
+        if a.get("decode_ms", 0) > 0 and steps > 0:
+            per.append(a["decode_ms"] / steps)
+        acc += a.get("d_acc", 0)
+        off += a.get("d_off", 0)
+    return (median(per) if per else None), (acc, off)
+
+
 def pct(new: float, base: float) -> str:
     return f"{(new - base) / base * 100.0:+.1f}%" if base > 0 else "n/a"
 
@@ -1682,6 +1743,26 @@ def start_command(root: Path, cfg: dict, cfg_file: Path):
                        cwd=str(root))
     if r.returncode:
         raise RuntimeError(f"{root}: its start command could not be read: {r.stderr.strip()[-300:]}")
+    return json.loads(r.stdout.strip().splitlines()[-1])
+
+
+def serve_env(root: Path, cfg_file: Path) -> dict:
+    """The engine-visible environment the build in `root` would start this config's engine with - its own
+    serve/server.py's engine_environment (an older build without it: child_env), run as a separate Python so its
+    modules never mix with this build's (start_command's subprocess pattern, the environment only - the command
+    is not read: an A/B's two arms start from THIS build's one command builder, the 11-30 bar).  The serve code
+    sets environment defaults for BOTH arms of an A/B, so a default the other tree sets differently cannot show
+    in the comparison (PLAN-gate-small-141 item 7); this reads the other tree's own copy so the difference can
+    be printed beside this build's."""
+    cfg_file = Path(cfg_file).resolve()
+    code = ("import json,sys; sys.path[:0]=[sys.argv[1], sys.argv[1]+'/tools']; import serve.server as SV; "
+            "c=json.load(open(sys.argv[2])); "
+            "print(json.dumps(SV.engine_environment(c, __import__('pathlib').Path(sys.argv[2]).resolve().with_name('vision-memory.json')) "
+            "if hasattr(SV, 'engine_environment') else SV.child_env(c)))")   # (start_command's environment expression, the argv left out; an older build: child_env alone)
+    r = subprocess.run([sys.executable, "-c", code, str(root), str(cfg_file)], capture_output=True, text=True,
+                       cwd=str(root))
+    if r.returncode:
+        raise RuntimeError(f"{root}: its engine-visible environment could not be read: {r.stderr.strip()[-300:]}")
     return json.loads(r.stdout.strip().splitlines()[-1])
 
 
