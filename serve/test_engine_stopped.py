@@ -29,7 +29,7 @@ from serve.test_restart_recovery import BODY, _kill_and_wait, post      # noqa: 
 ROOT = Path(__file__).resolve().parents[1]
 
 # BGEN: STOP_MODE=hang answers nothing until QUIT (a long answer under way); STOP_MODE=crash exits with code 3 (an
-# engine that dies by itself); after a restart (the marker exists) it answers.  Every BGEN touches STOP_SEEN.
+# engine that dies by itself); STOP_MODE=gpu exits as a Mac's engine does when macOS ends its GPU work; after a restart (the marker exists) it answers.  Every BGEN touches STOP_SEEN.
 ENGINE = r'''
 import os, sys
 from pathlib import Path
@@ -48,6 +48,9 @@ for line in sys.stdin:
               "BT 0 66", "BT 0 67", "BDONE 0 2 stop 1.0", sep="\n", flush=True)
     elif mode == "crash":
         os._exit(3)
+    elif mode == "gpu":
+        print("mtl: command buffer failed: Impacting Interactivity (0000000e) - macOS ended it", file=sys.stderr, flush=True)
+        os._exit(5)
 '''
 
 
@@ -69,7 +72,7 @@ class EngineStoppedOnPurpose(unittest.TestCase):
                   mock.patch.object(QE.StrataEngine, "RESTART_RETRY_S", 0.01), mock.patch.object(QE, "START_RETRIES", 0)):
             p.start()
             self.addCleanup(p.stop)
-        self.eng = _qfn_engine_class()(str(exe), [])
+        self.eng = _qfn_engine_class()(str(exe), [], log=str(d / "engine.log") if mode == "gpu" else None)
         self.addCleanup(_kill_and_wait, self.eng)
         self.svc = Service(self.eng, ByteTokenizer(), ChatTemplate(ROOT / "serve/chat_template.jinja"))
         self.svc.start_telemetry = lambda: None                        # (no GPU readings: NVML may hang here)
@@ -121,6 +124,17 @@ class EngineStoppedOnPurpose(unittest.TestCase):
         self.assertIn("the engine stopped unexpectedly (exit code 3)", log)
         self.assertIn("running out of RAM", log)
         self.assertNotIn("a request ended:", log)
+
+    def test_gpu_work_ended_by_macos_is_named(self):
+        """The log says what macOS did, not "running out of RAM"; the client gets a 503, and its next try an answer."""
+        self.start("gpu")
+        code, text = post(self.base, BODY)
+        self.assertEqual(code, 503, text)
+        log = self.log.getvalue()
+        self.assertIn("The Mac's GPU did not finish the engine's work: Impacting Interactivity", log)
+        self.assertNotIn("running out of RAM", log)
+        code, text = post(self.base, BODY)
+        self.assertEqual(code, 200, text)
 
     def test_after_an_unload_a_death_is_a_death_again(self):
         """An unload marks the stop as the server's; the next start clears it, so a later crash is not called one."""

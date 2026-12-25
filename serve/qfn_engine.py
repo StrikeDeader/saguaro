@@ -1693,6 +1693,12 @@ class StrataEngine:
             if "issue #29" in line:
                 return ("The engine stopped itself because it had stopped making progress - a hang it caught. Its log "
                         "line: " + line.strip() + " - please report it at github.com/Niko1221/Strata/issues.")
+        for line in reversed(wide.splitlines()):         # (this start's lines only)
+            if "engine started:" in line:
+                break
+            if "mtl: command buffer failed:" in line:    # a Mac: the GPU's work was ended, by macOS as a rule
+                return ("The Mac's GPU did not finish the engine's work: " + line.partition("failed:")[2].strip() +
+                        ". Send the request again.")
         proc = self.proc                                 # None while a restart has not started the next one yet
         rc = proc.poll() if proc is not None else None
         if rc is not None and rc >= 0 and self.last_err:  # its own last words on stdout: they say why

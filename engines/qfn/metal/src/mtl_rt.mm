@@ -332,6 +332,18 @@ static void encode(id<MTLComputeCommandEncoder> enc, const Dispatch& d) {
             threadsPerThreadgroup:MTLSizeMake(d.tg[0], d.tg[1], d.tg[2])];
 }
 
+// A failed command buffer ends the engine, and the server starts it again: submitting it once more is not safe, as reads,
+// folds and one-token windows update the running state in place.  serve/qfn_engine.py death_note reads this line.
+static void end_if_failed(id<MTLCommandBuffer> cb) {
+    if (cb.status == MTLCommandBufferStatusCompleted) return;
+    NSString* why = cb.error ? [cb.error localizedDescription] : @"no reason given";
+    const bool screen = [why containsString:@"Interactivity"];
+    std::fprintf(stderr, "mtl: command buffer failed: %s%s\n", [why UTF8String],
+                 screen ? " - macOS ended the engine's GPU work because the screen had to wait for it: usually another "
+                          "program keeps the GPU full" : "");
+    std::exit(5);
+}
+
 double Context::run(const std::vector<Dispatch>& ds, int reps, bool concurrent, bool barrier_between) {
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
@@ -345,10 +357,7 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool concurrent, 
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
-            std::exit(5);
-        }
+        end_if_failed(cb);
         return cb.GPUEndTime - cb.GPUStartTime;
     }
 }
@@ -364,10 +373,7 @@ double Context::run_graph(const std::vector<Dispatch>& ds) {
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
-            std::exit(5);
-        }
+        end_if_failed(cb);
         return cb.GPUEndTime - cb.GPUStartTime;
     }
 }
@@ -405,10 +411,7 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
         }
         impl_->ev_v = base + 2 * cuts.size() + 2;
         [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
-            std::exit(5);
-        }
+        end_if_failed(cb);
         return cb.GPUEndTime - cb.GPUStartTime;
     }
 }
@@ -479,10 +482,7 @@ double Context::run_icb(const std::vector<Dispatch>& ds, int reps, bool barrier_
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            std::fprintf(stderr, "mtl: icb command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
-            std::exit(5);
-        }
+        end_if_failed(cb);
         return cb.GPUEndTime - cb.GPUStartTime;
     }
 }
