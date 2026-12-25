@@ -66,7 +66,8 @@ class Arguments(unittest.TestCase):
         cfg = {"exe": "bin/saguaro-ling"}
         self.assertIsNone(cardrun.test_exe(cfg, env={}))                       # the install's, unchanged
         self.assertEqual(cardrun.test_exe(cfg, env={"SAGUARO_TEST_EXE": "build-hip/saguaro-ling"}),
-                         "build-hip/saguaro-ling")                             # a full path, kept as given
+                         str(Path("build-hip/saguaro-ling")))                  # a full path, kept as given (the
+                                                                               #  product renders it with the platform's separators)
         # a build FOLDER that exists: the config's exe basename inside it (ref/mortar-l11.sh's shape)
         build = Path(__file__).resolve().parents[2] / "scratch" / "test_exe_build"
         build.mkdir(parents=True, exist_ok=True)
@@ -80,7 +81,7 @@ class Arguments(unittest.TestCase):
         tc = cardrun.test_config(cfg, Path("scratch/out"), 8091, exe="/b/saguaro-mm3")
         self.assertNotIn("api_key", tc)
         self.assertEqual(tc["port"], 8091)
-        self.assertTrue(tc["log"].endswith("out/engine.log"))
+        self.assertTrue(tc["log"].endswith(str(Path("out", "engine.log"))))    # (the product joins paths with the platform's separators)
         self.assertEqual(tc["env"]["SAGUARO_MM3_SLOT_DIR"], A("scratch/out/sessions"))
         self.assertEqual(tc["exe"], "/b/saguaro-mm3")
         self.assertEqual(cfg["api_key"], "secret")          # the run config itself is only read

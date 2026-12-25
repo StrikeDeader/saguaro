@@ -123,10 +123,13 @@ class TuHashAndRecords(ScratchDir):
         self.assertEqual(ST.find_output(["-c", "s.cpp", "-o", "a.o"]), "a.o")
         self.assertEqual(ST.find_output(["-oa.o", "-c", "s.cpp"]), "a.o")
         self.assertIsNone(ST.find_output(["-c", "s.cpp"]))
-        self.assertEqual(ST.find_sources(["-MD", "-MT", "a.o", "-MF", "a.o.d", "-o", "a.o", "-c", "/src/k.cpp"]),
-                         ["/src/k.cpp"])
-        self.assertEqual(ST.find_sources(["-include", "pre.h", "/src/k.cpp"]), ["/src/k.cpp"])
-        self.assertEqual(ST.find_sources(["-DFOO=1", "/src/a.cpp", "/src/b.cpp"]), ["/src/a.cpp", "/src/b.cpp"])
+        # (on Windows a token starting with "/" is cl's flag - /I, /D ... - so the source there is named with a
+        #  backslash path; the parse under test is the same: a bare token with a source extension)
+        k = "/src/k.cpp" if os.name != "nt" else r"\src\k.cpp"
+        self.assertEqual(ST.find_sources(["-MD", "-MT", "a.o", "-MF", "a.o.d", "-o", "a.o", "-c", k]), [k])
+        self.assertEqual(ST.find_sources(["-include", "pre.h", k]), [k])
+        a, b = ("/src/a.cpp", "/src/b.cpp") if os.name != "nt" else (r"\src\a.cpp", r"\src\b.cpp")
+        self.assertEqual(ST.find_sources(["-DFOO=1", a, b]), [a, b])
 
     def test_find_link_output(self):
         self.assertEqual(ST.find_link_output(["-Wl,x", "a.o", "-o", "engine"]), "engine")
@@ -346,6 +349,9 @@ class VerifyVerdicts(ScratchDir):
 # ---------------------------------------------------------------- the stale-object test (plan step 3)
 
 @unittest.skipUnless(HAVE_GIT and HAVE_CMAKE and HAVE_CXX, "git, cmake and a host C++ compiler are all needed")
+@unittest.skipIf(os.name == "nt", "the test compiler is a bash script CMake cannot run on Windows; the "
+                 "stale-object verdict it checks end to end is covered by UpdateGlue's synthetic manifests "
+                 "and by stamp.py's own verify tests, which run there")
 class StaleObjectTest(ScratchDir):
     """The plan's step 3, end to end on a real CMake build: build a fake engine whose wrapper TU #includes the
     model kernel source (the 12-15 shape - kernels_qwen4.cu including <name>.cu), with the launchers on and the
@@ -507,7 +513,8 @@ class UpdateGlue(unittest.TestCase):
         # outside src/ and include/: the update moves untracked files there aside, which would change both stamps
         src = inst.root / "kernsrc" / "kern.cpp"
         src.parent.mkdir(parents=True)
-        src.write_text("int x=1;\n")
+        src.write_bytes(b"int x=1;\n")                     # (write_bytes: write_text would put \r\n on Windows
+                                                           #  and the file's bytes would no longer be the hash's)
         self._current_stamps(inst)
         comp = "/nonexistent/cc"
         rec = {"format": ST.TU_FORMAT, "object": str(inst.build / "kern.cpp.o"), "source": str(src),
@@ -538,7 +545,8 @@ class UpdateGlue(unittest.TestCase):
         with patch.object(SG, "ROOT", inst.root), patch.object(SG, "BUILD", inst.build):
             self.assertEqual(SG.engine_object_stamp_verdict(cfg), ("legacy", None))
             src = inst.root / "k.cpp"
-            src.write_text("int x=1;\n")
+            src.write_bytes(b"int x=1;\n")                 # (write_bytes: see test_a_stale_object_engine - the
+                                                           #  record's hash is of the file's exact bytes)
             comp = "/nonexistent/cc"
             rec = {"object": str(inst.build / "k.o"), "source": str(src), "sources": [str(src)], "flags": [],
                    "compiler": comp, "compiler_id": "none", "cwd": str(inst.root),

@@ -17,6 +17,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import win_syntax_check as W  # noqa: E402
@@ -50,14 +51,15 @@ class Commands(unittest.TestCase):
         for x in ("--target=x86_64-pc-windows-msvc", "-fms-compatibility", "-fsyntax-only", "-nostdinc"):
             self.assertIn(x, c)
         self.assertEqual(c[-1], f)
-        self.assertIn("/x/crt/include", c)
+        self.assertIn(str(Path("/x/crt/include")), c)   # (the path as the platform renders it: backslashes on
+                                                        #  Windows - that is what the clang there takes)
         self.assertNotIn("cuda", c)
 
     def test_cu_host_side(self):
         f = str(REPO / "engines/qfn/src/core/pinned.cu")
         c = W.command(f, entry(f, "nvcc -I/i -x cu -c x"), "clang", self.sysinc, cuda=Path("/cuda"))
         self.assertIn("--cuda-host-only", c)
-        self.assertIn("--cuda-path=/cuda", c)
+        self.assertIn(f"--cuda-path={Path('/cuda')}", c)
 
     def test_qfn_hip_forces_its_three_shims(self):
         f = str(REPO / "engines/qfn/src/program/generate.cpp")
@@ -87,6 +89,8 @@ class Commands(unittest.TestCase):
     def test_hip_skips_cuda_only_files(self):
         self.assertTrue(W.hip_skipped(str(REPO / "engines/qfn/src/prefill/mmq_kq_lib.cu")))
         self.assertTrue(W.hip_skipped("/b/mmq_tab_kq/mmq-tab-q4_k.cu"))
+        # (the same with the separators the platform writes: on Windows a database path carries backslashes)
+        self.assertTrue(W.hip_skipped(str(Path("/") / "b" / "mmq_tab_kq" / "mmq-tab-q4_k.cu")))
         self.assertTrue(W.hip_skipped(str(REPO / "src/kernels/peer_probe.cu")))
         self.assertFalse(W.hip_skipped(str(REPO / "engines/qfn/src/core/layer.cpp")))
 
@@ -95,6 +99,19 @@ class Selection(unittest.TestCase):
     def test_default_targets_per_project(self):
         self.assertEqual(W.default_targets({"/b/engines/qfn/src/core/layer.cpp": None}), W.QFN_TARGETS)
         self.assertEqual(W.default_targets({"/b/src/hy4/hy4_model.cu": None}), W.TOP_TARGETS)
+        # (the same paths as the platform writes them: on Windows a database's keys carry backslashes)
+        self.assertEqual(W.default_targets({str(Path("/") / "b" / "engines/qfn/src/core/layer.cpp"): None}),
+                         W.QFN_TARGETS)
+        self.assertEqual(W.default_targets({str(Path("/") / "b" / "src/hy4/hy4_model.cu"): None}), W.TOP_TARGETS)
+
+    def test_default_targets_sees_a_backslashed_key_on_the_windows_arm(self):
+        # (_sep() reads os.name at call time, so patching it to "nt" here walks the Windows arm on any
+        # platform: a database whose keys carry backslashes is the qfn project's when the marker matches
+        # on the slash form.  Without the '/'-marker fix the raw backslashed key is matched and this
+        # answers the top project's targets - the test fails on that code.)
+        with mock.patch.object(os, "name", "nt"):
+            self.assertEqual(W.default_targets({r"C:\b\engines\qfn\src\core\layer.cpp": None}), W.QFN_TARGETS)
+            self.assertEqual(W.default_targets({r"C:\b\src\hy4\hy4_model.cu": None}), W.TOP_TARGETS)
 
     def test_chosen_names_files_and_expands_directories(self):
         with tempfile.TemporaryDirectory() as t:

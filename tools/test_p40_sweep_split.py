@@ -92,6 +92,8 @@ def fake_smi(bin_dir, names, caps=None):
     return bin_dir
 
 
+@unittest.skipIf(os.name == "nt", "the sweep's parser and card guard run under bash; Windows' bash is the "
+                 "WSL stub - with no distribution installed, every call ends in its store message")
 class SplitTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

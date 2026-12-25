@@ -10,6 +10,7 @@ signal path (a real SIGTERM/SIGINT through a subprocess: the folder gone, the lo
 """
 from __future__ import annotations
 
+import os
 import signal
 import subprocess
 import sys
@@ -118,6 +119,9 @@ time.sleep(60)
 '''
 
 
+@unittest.skipIf(os.name == "nt",
+                 "SIGTERM/SIGINT delivery and the 128+signum exit code are POSIX - on Windows "
+                 "send_signal rejects SIGINT outright and SIGTERM does not yield 143")
 class Signals(unittest.TestCase):
     """The interrupted gate leaves no session saves behind: SIGTERM/SIGINT run the same cleanup (logs copied
     to --out, the folder removed) and exit 128+signum.  A real signal through a real child process."""

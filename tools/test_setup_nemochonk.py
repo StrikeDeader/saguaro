@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 import sys
 import tempfile
@@ -584,7 +585,7 @@ class TestSetupWiring(unittest.TestCase):
         cfg = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(path.name, "saguaro-nemochonk-nano.json")
         self.assertEqual(cfg["engine"], "model-host")
-        self.assertTrue(cfg["exe"].endswith("saguaro-model"))
+        self.assertTrue(cfg["exe"].endswith("saguaro-model" + (".exe" if os.name == "nt" else "")))
         self.assertEqual(cfg["family"], "nemochonk")             # (the host's registered name)
         self.assertEqual(cfg["model_name"], "NemoChonk-Nano-95B-A7B")
         self.assertEqual(cfg["installer"]["family"], "mistral5")  # (the server's family name for it)

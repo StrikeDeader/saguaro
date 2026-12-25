@@ -422,6 +422,9 @@ class Migration(unittest.TestCase):
     def test_read_only_folder_leaves_everything_working(self):
         if hasattr(os, "geteuid") and os.geteuid() == 0:
             self.skipTest("a read-only folder stops nobody but the owner (running as root)")
+        if os.name == "nt":
+            self.skipTest("Windows folders have no read-only bit that stops a rename (os.chmod on a folder "
+                          "sets the read-only attribute only); the rename below would simply succeed")
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             p = cfg_file(d, "maya-maya-m.json")
@@ -450,10 +453,13 @@ class Migration(unittest.TestCase):
                 maya.migrate_config_names()
             moved = d / "saguaro-maya-m.json"
             a = SimpleNamespace(port=None, host=None, api_key=None, gpu=None, gpus=None, backend="cuda", config=p)
+            # (Windows: no execv there - after_server restarts with subprocess.call, so that is faked too and
+            #  answers 0 instead of starting the real server)
             with mock.patch.object(maya, "ROOT", d), mock.patch.object(maya, "say"), \
-                    mock.patch.object(maya.os, "execv") as execv:
+                    mock.patch.object(maya.os, "execv") as execv, \
+                    mock.patch.object(maya.subprocess, "call", return_value=0) as call:
                 self.assertEqual(maya.after_server(maya.UPDATE_EXIT, a), 0)
-            argv = execv.call_args.args[1]
+            argv = (execv if execv.called else call).call_args.args[-1]
             self.assertEqual(argv[argv.index("--config") + 1], str(p))         # the path as it was given, and:
             self.assertEqual(CN.resolve(Path(argv[argv.index("--config") + 1])), moved)   # the start finds the file
 
@@ -522,9 +528,10 @@ class Notes(unittest.TestCase):
                                                              "time": time.time()}))   # a note of before the rename
             a = SimpleNamespace(port=8090, host=None, api_key=None, gpu=None, gpus=None, backend="cuda", config=None)
             with mock.patch.object(maya, "ROOT", d), mock.patch.object(maya, "say"), \
-                    mock.patch.object(maya.os, "execv") as execv:
+                    mock.patch.object(maya.os, "execv") as execv, \
+                    mock.patch.object(maya.subprocess, "call", return_value=0) as call:
                 maya.after_server(maya.RESTART_EXIT, a)
-            argv = execv.call_args.args[1]
+            argv = (execv if execv.called else call).call_args.args[-1]
             self.assertEqual(argv[argv.index("--config") + 1], str(moved))     # followed, to the moved file
             self.assertFalse((d / ".maya-switch.json").exists())               # and read once
 

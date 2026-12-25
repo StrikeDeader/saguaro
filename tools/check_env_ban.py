@@ -66,7 +66,8 @@ HEADER = '''# config/env_reads_allow.txt - the SAGUARO_* env reads that predate 
 
 
 class Site(NamedTuple):
-    """One SAGUARO_* env read: the file (relative to the tree root), the line, the name."""
+    """One SAGUARO_* env read: the file (relative to the tree root, in slash form on every platform - the
+    allowlist and git carry that form, and a Windows run's backslashes would match none of it), the line, the name."""
 
     file: str
     line: int
@@ -80,7 +81,7 @@ def _cpp_sites_in(p: Path, root: Path) -> list:
             continue
         for rx in G.READS:
             for m in rx.finditer(line):
-                sites.append(Site(str(p.relative_to(root)), i, "SAGUARO_" + m.group(1)))
+                sites.append(Site(p.relative_to(root).as_posix(), i, "SAGUARO_" + m.group(1)))
     return sites
 
 
@@ -109,7 +110,7 @@ def _sites_in_py_file(p: Path, root: Path) -> list:
             for m in rx.finditer(line):
                 if bracket and ASSIGN_TAIL.match(line[m.end():]):
                     continue
-                sites.append(Site(str(p.relative_to(root)), i, m.group(1)))
+                sites.append(Site(p.relative_to(root).as_posix(), i, m.group(1)))
     return sites
 
 

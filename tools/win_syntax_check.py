@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures as cf
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -114,7 +115,7 @@ def default_targets(by_file: dict) -> tuple:
     """What a bare run checks: engines/qfn's database its engine + kq libraries, the top project's its engine targets;
     any other database the top project's - whose target sources come back empty, and main() then checks the whole
     database instead (an unknown project's targets are not this tool's to guess)."""
-    return QFN_TARGETS if any(QFN_MARK in f for f in by_file) else TOP_TARGETS
+    return QFN_TARGETS if any(QFN_MARK in _sep(f) for f in by_file) else TOP_TARGETS
 
 
 def chosen(by_file: dict, files, targets, cfg: Path) -> set:
@@ -150,18 +151,24 @@ def flags_of(entry: dict) -> list:
     return out
 
 
+def _sep(f: str) -> str:
+    """The path with forward slashes - the markers below ("/engines/qfn/", "/mmq_tab_kq/", ...) match on them, and
+    on Windows a build's paths carry backslashes (the tool runs on Windows: that is what it checks for)."""
+    return f.replace("\\", "/") if os.name == "nt" else f
+
+
 def rel(f: str) -> str:
     try:
-        return str(Path(f).resolve().relative_to(REPO))
+        return Path(f).resolve().relative_to(REPO).as_posix()
     except ValueError:
-        return f
+        return _sep(f)
 
 
 def hip_skipped(f: str) -> bool:
     """A file the AMD build does not compile (its CUDA-only targets' sources)."""
     r = rel(f)
-    if r.startswith("engines/qfn/") or "/mmq_tab_kq/" in f:
-        return Path(f).name in QFN_HIP_SKIP or "/mmq_tab_kq/" in f
+    if r.startswith("engines/qfn/") or "/mmq_tab_kq/" in r:
+        return Path(f).name in QFN_HIP_SKIP or "/mmq_tab_kq/" in r
     return r in MAYA_HIP_SKIP
 
 
@@ -175,7 +182,7 @@ def hip_flags(f: str, arch: str, rocm: Path) -> list:
     qfn_side = r.startswith("engines/qfn/") or "ggml-tq-overlay" in f
     if qfn_side:
         out += [f'-DSAGUARO_HIP_ARCHS="{arch}"', "-DSAGUARO_PREFILL_MMQ=1"]
-        if name in QFN_HIP_GGML or "/template-instances/" in f or name == "quantize.cu":
+        if name in QFN_HIP_GGML or "/template-instances/" in r or name == "quantize.cu":
             out += ["-DGGML_USE_HIP=1", "-DSAGUARO_MMQ_KQUANTS=1"]
             if name.startswith(("moe_fused", "moe_f16_kq")):
                 out += [f"-I{COMPAT}"]
@@ -185,7 +192,7 @@ def hip_flags(f: str, arch: str, rocm: Path) -> list:
                   REPO / "engines/qfn/include/saguaro_qfn/hip_qfn_post.h"):
             out += ["-include", str(h)]
         return out
-    if r in MAYA_HIP_GGML or "/strata-ggml-cuda/" in f:   # (ggml-cuda's own sources, copied into the build dir)
+    if r in MAYA_HIP_GGML or "/strata-ggml-cuda/" in r:   # (ggml-cuda's own sources, copied into the build dir)
         return out + ["-DGGML_USE_HIP=1"]
     # (the top project's HIP flags are tools/hip_syntax_check.py's command()'s: its defines - MAYA_VERSION and the
     #  generated maya_build_id.h's -I come from the database's own flags there - plus the compat dir and its shim)
@@ -436,7 +443,7 @@ def main(argv=None) -> int:
             print("note: this build has none of the project's known targets - every source in the database instead",
                   file=sys.stderr)
             want = set(by_file)
-    want = sorted(f for f in want if f in by_file and "/third_party/" not in f
+    want = sorted(f for f in want if f in by_file and "/third_party/" not in _sep(f)
                   and (a.cu or a.hip or not f.endswith(".cu")) and not (a.hip and hip_skipped(f)))
     sdk = a.xwin / "sdk" / "include"
     res = subprocess.run([a.clang, "-print-resource-dir"], capture_output=True, text=True).stdout.strip()

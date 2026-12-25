@@ -13,6 +13,7 @@ and to the hash routes the real app.js route() lands them by), and the real chec
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -280,12 +281,25 @@ class RealPage(unittest.TestCase):
                 cls.proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 cls.proc.kill()
+                cls.proc.wait(timeout=15)       # (the kill reaped too: unlinking without it races the dying
+                                                #  process's own handles on Windows)
         cls.log.close()
-        Path(cls.log.name).unlink(missing_ok=True)
+        # (Windows cannot unlink a file another process still holds - a handle the server's children
+        #  inherited, or a scanner's brief grip.  Give it a few beats, then let the temp folder keep
+        #  the log: a leftover file is not worth failing the class over.)
+        for attempt in range(6):
+            try:
+                Path(cls.log.name).unlink(missing_ok=True)
+                break
+            except PermissionError:
+                time.sleep(0.5)
 
     def test_every_page_load_passes(self):
         r = subprocess.run([sys.executable, str(ROOT / "tools" / "page_check.py"), self.base],
-                           capture_output=True, text=True, timeout=600)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           env=dict(os.environ, PYTHONIOENCODING="utf-8"), timeout=600)
+                           # (the child's own stdout speaks the locale's codec otherwise - cp1252 on Windows
+                           #  cannot even encode the console errors decide() echoes back)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(r.stdout.startswith("PASS"), r.stdout)
         self.assertNotIn("FAIL", r.stdout)

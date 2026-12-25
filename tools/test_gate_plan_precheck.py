@@ -72,23 +72,25 @@ def write_exe(path: Path, body: str) -> Path:
 def stub_engine(facts: dict, verdicts: dict) -> Path:
     """A stub engine: --dump-facts prints `facts`; --plan --settings-file <cfg> prints the verdict its
     config's "marker" names (the fixture verdicts, not a computed plan - the plan's tool test feeds the
-    lines fixture verdicts)."""
-    return write_exe(SCRATCH / "stub-engine", f"""#!/bin/sh
-if [ "$1" = "--dump-facts" ]; then
-  cat <<'FACTS'
-{json.dumps(facts)}
-FACTS
-  exit 0
-fi
-exec {json.dumps(sys.executable)} - "$@" <<'STUB'
-import json, sys
+    lines fixture verdicts).  Windows: the .cmd beside the .py it runs - a #!/bin/sh script is not a valid
+    Win32 application there, and the configs name whatever this returns as their engine."""
+    script = SCRATCH / "stub-engine.py"
+    script.write_text(f"""import json, sys
 args = sys.argv[1:]
+if args and args[0] == "--dump-facts":
+    print(r'''{json.dumps(facts)}''')
+    sys.exit(0)
 cfg = args[args.index("--settings-file") + 1]
-marker = json.load(open(cfg)).get("marker", "valid")
+marker = json.load(open(cfg, encoding="utf-8")).get("marker", "valid")
 verdicts = json.loads(r'''{json.dumps(verdicts)}''')
 print(json.dumps(verdicts[marker]))
-STUB
-""")
+""", encoding="utf-8")
+    if os.name == "nt":
+        exe = SCRATCH / "stub-engine.cmd"
+        exe.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+        return exe
+    return write_exe(SCRATCH / "stub-engine",
+                     f'#!/bin/sh\nexec {json.dumps(sys.executable)} {json.dumps(str(script))} "$@"\n')
 
 
 def fake_install(directory: Path, engine: Path, markers: list) -> Path:
@@ -144,9 +146,10 @@ class TheVerdictLines(unittest.TestCase):
         self.assertIsNone(GP.plan_verdict("no verdict here"))
 
     def test_the_plan_command(self):
-        cmd = GP.plan_command("build/qfn/saguaro-qfn", Path("/w/cfg.json"), Path("/w/facts.json"))
-        self.assertEqual(cmd, ["build/qfn/saguaro-qfn", "--plan", "--settings-file", "/w/cfg.json",
-                               "--json", "--facts", "/w/facts.json"])
+        cfg, facts = Path("/w/cfg.json"), Path("/w/facts.json")     # (rendered as the platform writes them)
+        cmd = GP.plan_command("build/qfn/saguaro-qfn", cfg, facts)
+        self.assertEqual(cmd, ["build/qfn/saguaro-qfn", "--plan", "--settings-file", str(cfg),
+                               "--json", "--facts", str(facts)])
 
 
 class TheCollector(unittest.TestCase):
@@ -177,6 +180,8 @@ class TheCollector(unittest.TestCase):
         self.assertEqual(doc["facts"], FACTS_MANGONEL)
         self.assertEqual(doc["facts_source"], f"engine:{engine}")
 
+    @unittest.skipIf(os.name == "nt", "the probe reads /proc/meminfo or sysctl - the product's probe has no "
+                     "Windows figures, so the collector reports facts_source none on Windows")
     def test_the_probe_fallback_when_the_engine_cannot_dump(self):
         install = fake_install(SCRATCH / "prod", SCRATCH / "missing-engine", ["valid"])
         (install / "saguaro-valid.json").write_text(json.dumps(

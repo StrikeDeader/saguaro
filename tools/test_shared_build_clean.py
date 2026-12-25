@@ -86,9 +86,12 @@ class RealNinjaFolder(unittest.TestCase):
         self.run_ok([CMAKE, "-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={NINJA}", "-S", str(src), "-B", str(self.build)])
         self.run_ok([CMAKE, "--build", str(self.build), "--target", "saguaro-qfn"])
         self.run_ok([CMAKE, "--build", str(self.build), "--target", "saguaro-ds4"])
-        self.qfn = self.build / "qfn" / "saguaro-qfn"
-        self.kq = self.build / "qfn" / "libsaguaro_kq.so"
-        self.ds4 = self.build / "saguaro-ds4"
+        # (.exe on Windows: add_executable's target there builds saguaro-qfn.exe / saguaro-ds4.exe; and CMake's
+        #  shared-library prefix is "lib" on Unix but empty on Windows, so the .so is named there without it)
+        ext = ".exe" if os.name == "nt" else ""
+        self.qfn = self.build / "qfn" / f"saguaro-qfn{ext}"
+        self.kq = self.build / "qfn" / (("libsaguaro_kq.so" if os.name != "nt" else "saguaro_kq.so"))
+        self.ds4 = self.build / f"saguaro-ds4{ext}"
         for f in (self.qfn, self.kq, self.ds4):
             self.assertTrue(f.is_file(), f)
 

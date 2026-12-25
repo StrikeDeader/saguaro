@@ -6,6 +6,7 @@ uname/ulimit shells, and a non-Linux start touches nothing.
     python -m unittest tools.test_setup_memlock -v
 """
 from pathlib import Path
+import os
 import re
 import subprocess
 import sys
@@ -38,6 +39,8 @@ class UnitText(unittest.TestCase):
         self.assertGreaterEqual(sec.count("LimitMEMLOCK=infinity"), 2)   # (the unit AND the bullet)
 
 
+@unittest.skipIf(os.name == "nt", "raise_memlock is saguaro.sh's: it runs under `sh` over ulimit, /etc/security/"
+                 "limits.conf and systemd - none of which a Windows start has")
 class SaguaroShRaises(unittest.TestCase):
     """raise_memlock's logic, run through a scripted `sh`: uname/ulimit are fake shell functions; every
     `ulimit -Sl VALUE` the function makes is logged, and its whole stdout is the warning (if any)."""

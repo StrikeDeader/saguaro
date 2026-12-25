@@ -10,6 +10,7 @@ way its server does.
 from pathlib import Path
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -239,7 +240,9 @@ class BenchQfn(unittest.TestCase):
         with patch.object(maya, "BUILD", Path("/build-hip")):
             with tempfile.TemporaryDirectory() as tmp:
                 cfg = cfg_on(tmp)                                          # (backend hip, family qfn)
-                self.assertEqual(maya.bench_exe(cfg), Path("/build-hip/qfn/saguaro-qfn"))
+                # (.exe on Windows: that is what qfn_exe()/exe_for_target name the engine there)
+                self.assertEqual(maya.bench_exe(cfg),
+                                 Path("/build-hip/qfn/saguaro-qfn" + (".exe" if os.name == "nt" else "")))
 
     def test_bench_exe_does_not_drift_into_the_glm_binary(self):
         # the old bug: family "qfn" fell through family_target to "maya" and --bench swapped in saguaro-glm.
@@ -250,8 +253,10 @@ class BenchQfn(unittest.TestCase):
     def test_bench_start_command_uses_the_batch_driver(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = cfg_on(tmp)
-            cmd, env = maya.bench_start_command(cfg)
-            self.assertEqual(cmd[:2], ["/opt/llm/saguaro/bin/saguaro-qfn", "--serve"])
+            exe = str(Path(tmp) / ("saguaro-qfn.exe" if os.name == "nt" else "saguaro-qfn"))
+            cfg["exe"] = exe                                              # (an absolute path of this platform's:
+            cmd, env = maya.bench_start_command(cfg)                      #  "/opt/..." names no drive on Windows)
+            self.assertEqual(cmd[:2], [exe, "--serve"])
             a = cmd[2:]
             self.assertEqual(a[a.index("--batch") + 1], "2")               # ("parallel": 2 -> the batch driver's --batch)
             self.assertEqual(a[a.index("--mtp") + 1], cfg["args"][cfg["args"].index("--mtp") + 1])

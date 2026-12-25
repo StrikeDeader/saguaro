@@ -56,7 +56,9 @@ class FakeInstall:
 
     def __init__(self, root: Path, context="131072", planned=True):
         self.root = root
-        self.ext = ""
+        # (.exe on a Windows install: do_update's select_build_backend derives the .exe names there, so a config
+        #  naming an extension-less engine would not be one of this version's builds - and the rebuild skipped)
+        self.ext = ".exe" if SG.WIN else ""
         self.planned = planned                    # False: the build writes a plain-text engine (no --plan)
         self.verdict = dict(self.VALID)
         self.rc = 0
@@ -140,7 +142,7 @@ class FakeInstall:
 
         fakeS = SimpleNamespace(ARM=False, ENGINE_SOURCES=("src",), source_hash=lambda *_: src,
                                 arm_cpu_arch=lambda: None)
-        return [
+        out = [
             patch.object(SG, "ROOT", self.root), patch.object(SG, "BUILD", self.build),
             patch.object(SG, "STAMP", self.stamp), patch.object(SG, "VBUILD", self.root / "build-vision"),
             patch.object(SG, "VSTAMP", self.root / "build-vision" / "MAYA-BUILD.json"),
@@ -159,8 +161,25 @@ class FakeInstall:
             patch.object(SG, "venv_tool", side_effect=lambda n: "/venv/ninja" if n == "ninja" else None),
             patch.object(SG, "toolkit_root_defs", return_value=[]),
             patch.object(SG, "cuda_lib_dirs", return_value=[]),
+            # (D-021: on Windows every target's compile names clang-cl; the path is only recorded in the
+            #  configure line - the fake build never runs it.  Linux never asks.)
+            patch.object(SG, "find_clang_cl", return_value=r"C:\Program Files\LLVM\bin\clang-cl.exe"),
             patch.object(SG, "cmake_steps", side_effect=fake_steps),
         ]
+        if SG.WIN:
+            # (Windows: the fake --plan engine is a POSIX shell script and cannot be run there - a text file
+            #  named .exe is no Win32 application.  plan_verdict's subprocess boundary is faked to answer the
+            #  same way (the argv it logs, the verdict's JSON, the no-planner engine's silence); every branch
+            #  of do_update below the check is the real one.  Linux runs the real script and the real
+            #  plan_verdict.)
+            def fake_plan_verdict(exe, cfg_path, timeout=120):
+                if not self.planned:
+                    return None, "the engine could not be run (a Windows run fakes the plan check)"
+                self.arglog.write_text("--plan\n--settings-file\n" + str(cfg_path) + "\n--json\n",
+                                       encoding="utf-8")
+                return dict(self.verdict), ""
+            out.append(patch.object(SG, "plan_verdict", side_effect=fake_plan_verdict))
+        return out
 
     def run_update(self, built, ask_answer=None, unattended_attended=True, **over):
         """SG.do_update on this install; the terminal's ask answers ask_answer (a run that asks with nobody to

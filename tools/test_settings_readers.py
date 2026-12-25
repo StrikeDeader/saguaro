@@ -157,7 +157,7 @@ class TheTable(unittest.TestCase):
 
     def test_only_the_qwen_engine_is_given_the_block(self):
         """The other engines' command lines carry no --settings-file: a new one makes READER_DRIVERS wrong."""
-        givers = [str(p.relative_to(ROOT)) for p in python_files()
+        givers = [p.relative_to(ROOT).as_posix() for p in python_files()   # (as_posix: backslashes on Windows)
                   if re.search(r"""["']--settings-file["']""", p.read_text(encoding="utf-8-sig"))]
         self.assertEqual(givers, ["saguaro.py", "serve/server.py", "tools/gate_plan_precheck.py",
                                   "tools/settings_schema.py"])

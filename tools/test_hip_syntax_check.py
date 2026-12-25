@@ -204,12 +204,12 @@ class ConfigureShapeTests(unittest.TestCase):
                 "detect_root": "/work/rocm-root"}
         args = H.configure_args(Path("/work/configure"), Path("/rocm"), Path("/ggml"), "gfx1201", info)
         for want in ["-DMAYA_ENABLE_HIP=ON", "-DSAGUARO_QFN=ON", "-DCMAKE_HIP_ARCHITECTURES=gfx1201",
-                     "-DCMAKE_HIP_COMPILER=/rocm/llvm/bin/clang++",
+                     f"-DCMAKE_HIP_COMPILER={Path('/rocm/llvm/bin/clang++')}",
                      "-DCMAKE_HIP_COMPILER_ROCM_ROOT=/work/rocm-root",
                      "-DCMAKE_PREFIX_PATH=/rocm;/work/cmake-prefix",
                      f"-DCMAKE_HIP_FLAGS={H.HIP_FLAGS}", f"-DCMAKE_CXX_FLAGS={H.CXX_FLAGS}",
                      "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY",
-                     "-DMAYA_GGML_DIR=/ggml", "-DSAGUARO_QFN_GGML_DIR=/ggml",
+                     f"-DMAYA_GGML_DIR={Path('/ggml')}", f"-DSAGUARO_QFN_GGML_DIR={Path('/ggml')}",
                      "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", "-G", "Ninja"]:
             self.assertIn(want, args, f"the configure lacks {want}")
         self.assertIn("-nogpulib", H.HIP_FLAGS)

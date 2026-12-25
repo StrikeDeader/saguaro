@@ -386,7 +386,8 @@ def grow_and_check(port: int, model: str, tag: int, goal: int, a, logs: Logs) ->
 class ServerProc:
     """The install's own server.py on the gate's port (the long-ctx tool and the prepare tool share it, the plan
     p0-gm-per-engine item 2): started in its own process group, waited for until /health answers (load_timeout
-    seconds), stopped with SIGTERM to the group (SIGKILL when it does not come down).  The server's stdout goes
+    seconds), stopped with SIGTERM to the group (SIGKILL when it does not come down; on Windows - no process
+    groups, no killpg - the server process itself is ended).  The server's stdout goes
     to `out` - appended across restarts: the restart's lines follow the first engine's."""
 
     def __init__(self, root: pathlib.Path, argv: list, port: int, load_timeout: float, out):
@@ -416,16 +417,25 @@ class ServerProc:
         p, self.p = self.p, None
         if p is None:
             return
-        try:
-            os.killpg(p.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass                       # (already gone: its exit is the run's verdict, not the stop's)
+        if hasattr(os, "killpg"):                       # (POSIX: the group - the server and the engine it
+            try:                                        #  started together.  Windows has no process groups
+                os.killpg(p.pid, signal.SIGTERM)        #  and no os.killpg: the server itself is ended -
+            except ProcessLookupError:                  #  its exit ends the engine on its way out, as
+                pass                                    #  anywhere; TerminateProcess is the hard stop)
+        else:
+            try:
+                p.terminate()
+            except OSError:
+                pass                                    # (already gone: its exit is the run's verdict)
         try:
             p.wait(timeout=90)
         except Exception:              # noqa: BLE001 - TimeoutExpired or a signal's race: force it down
             try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
+                if hasattr(os, "killpg"):
+                    os.killpg(p.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                else:
+                    p.kill()
+            except (ProcessLookupError, OSError):
                 pass
             p.wait()
 

@@ -61,6 +61,8 @@ def stamp_for(cfg):
     return BS.batch_stamp(cfg, {"exe": "/x/saguaro-qfn"})
 
 
+@unittest.skipIf(os.name == "nt", "the resume rule runs under bash, from the shipped sweep scripts; Windows' "
+                 "bash is the WSL stub - with no distribution installed, every call ends in its store message")
 class SweepResume(unittest.TestCase):
     """One sweep's resume: stamped_batch() at the start, already_ran() per run."""
 

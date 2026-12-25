@@ -465,7 +465,7 @@ class NoBehaviourChangeTests(unittest.TestCase):
                     continue
                 if "third_party" in p.parts:
                     continue
-                rel = str(p.relative_to(ROOT))
+                rel = p.relative_to(ROOT).as_posix()
                 if rel in self.WIRED_ON_PURPOSE:
                     continue
                 try:

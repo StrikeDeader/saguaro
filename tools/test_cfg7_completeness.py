@@ -56,7 +56,7 @@ FLAG_FILES = ("serve/server.py", "saguaro.py")
 
 # Every module the server and the setup carry reads the model config directly (test files out: their
 # reads are fixtures), plus the QFN engine's two draft-layer modules (the review's F1).
-KEY_FILES = tuple([str(p.relative_to(ROOT)) for p in sorted((ROOT / "serve").glob("*.py"))
+KEY_FILES = tuple([p.relative_to(ROOT).as_posix() for p in sorted((ROOT / "serve").glob("*.py"))
                    if not p.name.startswith("test_")]
                   + ["saguaro.py",
                      "engines/qfn/strata_control/drafting.py",

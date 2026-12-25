@@ -82,7 +82,11 @@ import release_gate as RG  # noqa: E402
 import mu1_quiet as MQ  # noqa: E402  (the MU-1 quiet-point sampler the mu1-reconcile check is built on)
 
 BETA = "/opt/llm/saguaro-beta"
-HAS_BASH = shutil.which("bash") is not None
+# Windows' bash is the WSL stub - with no distribution installed, every call ends in its store message, so it
+# is not a bash these tests can run against (the same reason the sweep tools' bash tests skip on nt).
+HAS_BASH = os.name != "nt" and shutil.which("bash") is not None
+BASH_SKIP = ("Windows' bash is the WSL stub - with no distribution installed, every call ends in its "
+             "store message")
 
 
 def scratch_dir() -> Path:
@@ -422,6 +426,7 @@ class CardProtocol(unittest.TestCase):
         self.assertIn("ctest --test-dir build-hip -R '^step_overhead$'", c2["script"])
 
 
+@unittest.skipIf(not HAS_BASH, BASH_SKIP)
 class StepOverheadBuildDir(unittest.TestCase):
     """The step-overhead check's build-dir pick on a FAKE TREE (the plan: "test both picks with a fake
     tree"): the generated script runs locally (bash) against a fake install - a config, the build folders
@@ -572,6 +577,7 @@ class MeasuredDump(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         return p.stdout
 
+    @unittest.skipIf(not HAS_BASH, BASH_SKIP)
     def test_the_dump_takes_only_a_result_file_this_run_wrote(self):
         # the stale file of an older run (the 12-22 bug: `ls -t` took it when this run refused and wrote none)
         self.assertEqual(self.run_dump([("gate-GS-mangonel-deadbeefdeadbeef.json", 3600)]), "")
@@ -1331,6 +1337,7 @@ class RunHost(unittest.TestCase):
         self.assertIn("paul", seen)
 
 
+@unittest.skipIf(not HAS_BASH, BASH_SKIP)
 class MetricsEndpoint(unittest.TestCase):
     """The g3-metrics check against a FAKE metrics endpoint (the plan: "test with a fake metrics endpoint"):
     the generated script runs locally (bash) against a beta install the test builds in scratch/ - a config on

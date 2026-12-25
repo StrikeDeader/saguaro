@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -299,6 +300,9 @@ def run_tool(work: pathlib.Path, exe: pathlib.Path, *args: str) -> tuple:
     return r, out.getvalue()
 
 
+@unittest.skipIf(os.name == "nt",
+                 "the fake engine is a POSIX script - a #! shebang file Windows cannot exec "
+                 "(WinError 193), and the tool launches it with Popen")
 class RestoreCheckFlow(unittest.TestCase):
     def setUp(self):
         self.work = SCRATCH / f"restore-check-test-{self.id().split('.')[-1]}"

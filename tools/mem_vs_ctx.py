@@ -498,7 +498,8 @@ def stop_server(port: int, proc: subprocess.Popen | None = None, wait_s: float =
     """Stop OUR run: SIGTERM the server - the port's owner when that owner is part of our own tree (the
     server ends the engine on its way out), our own server when nothing of ours holds the port yet; a
     stranger that took the port after our server died is never signalled. Wait for the port to fall free,
-    SIGKILL whatever of our tree is still alive. True when the port is free again."""
+    SIGKILL whatever of our tree is still alive. True when the port is free again.  Windows has no
+    SIGKILL: there the leftover gets SIGTERM, which os.kill delivers as TerminateProcess - as hard."""
     pid = port_owner(port, proc_dir)
     tree = process_tree(proc.pid, proc_dir) if proc is not None else []
     if proc is not None and proc.pid not in tree:
@@ -515,10 +516,11 @@ def stop_server(port: int, proc: subprocess.Popen | None = None, wait_s: float =
     t0 = time.time()
     while time.time() - t0 < wait_s and port_owner(port, proc_dir) is not None:
         time.sleep(0.1)
-    for p in tree:
+    leftover = getattr(signal, "SIGKILL", signal.SIGTERM)   # (Windows has no SIGKILL: os.kill's SIGTERM
+    for p in tree:                                          #  there is TerminateProcess - as hard)
         if p != pid:                                      # (the owner got the TERM; leftovers get the KILL)
             try:
-                os.kill(p, signal.SIGKILL)
+                os.kill(p, leftover)
             except (ProcessLookupError, PermissionError):
                 pass
     if proc is not None:

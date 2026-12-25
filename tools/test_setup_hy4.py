@@ -281,6 +281,18 @@ LOOP
         hot_fixture = f'''
 #include <cstdio>
 #include <cstdlib>
+#ifdef _WIN32
+static int setenv(const char* k, const char* v, int) {{
+    char buf[512];
+    snprintf(buf, sizeof buf, "%s=%s", k, v);
+    return _putenv(buf);
+}}
+static int unsetenv(const char* k) {{
+    char buf[512];
+    snprintf(buf, sizeof buf, "%s=", k);
+    return _putenv(buf);
+}}
+#endif
 int main() {{
     setenv("SAGUARO_HY4_HOT", "1", 1);
     {{ {line}

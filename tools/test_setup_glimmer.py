@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -412,8 +413,9 @@ class TestHostConfig(unittest.TestCase):
         c = GL.host_config("/opt/llm/models/Muse-Glimmer-1.5-30B", "/opt/llm/saguaro/build/saguaro-model", [0, 1, 2, 3])
         self.assertTrue(model_host.is_model_host(c))
         self.assertEqual((c["family"], c["tokenizer"], c["model_name"]), ("glimmer", "gguf", "Muse-Glimmer-1.5-30B"))
-        self.assertTrue(c["pack"].endswith("/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"))
-        self.assertTrue(c["mtp_pack"].endswith("/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"))
+        # (the paths as the platform renders them: str(Path / name), backslashes on Windows)
+        self.assertTrue(c["pack"].endswith(str(Path("/") / "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")))
+        self.assertTrue(c["mtp_pack"].endswith(str(Path("/") / "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")))
         self.assertEqual((c["devices"], c["max_context"], c["parallel"]), ([0, 1, 2, 3], 1048576, 2))
         self.assertEqual(c["draft"], GL.DRAFT)                # (the host's --draft defaults to 0)
         args = model_host.host_args(c)
@@ -503,7 +505,7 @@ class TestSetupWiring(unittest.TestCase):
         cfg = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(path.name, "saguaro-muse-glimmer-1.5-30b.json")
         self.assertEqual(cfg["engine"], "model-host")
-        self.assertTrue(cfg["exe"].endswith("saguaro-model"))
+        self.assertTrue(cfg["exe"].endswith("saguaro-model" + (".exe" if os.name == "nt" else "")))
         self.assertEqual(cfg["family"], "glimmer")
         self.assertEqual(cfg["model_name"], "Muse-Glimmer-1.5-30B")
         self.assertEqual(cfg["installer"]["family"], "glimmer")

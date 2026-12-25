@@ -150,6 +150,7 @@ class SetupSaysSo(unittest.TestCase):
         out = io.StringIO()
         ps = [patch.object(maya.S, "gpus", return_value=found),
               patch.object(maya.sys, "platform", "linux"),
+              patch.object(maya, "WIN", False), patch.object(maya.S, "WIN", False),
               patch.object(maya.S, "ARM", False),
               patch.object(maya.S, "is_wsl", return_value=False),
               patch.object(maya.S, "cpu_info", return_value=("Intel(R) Xeon(R) Gold 6248R CPU @ 3.00GHz", True, True)),

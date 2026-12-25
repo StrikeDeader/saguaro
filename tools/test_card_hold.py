@@ -153,11 +153,17 @@ class Logic(Base):
             self.assertIsNotNone(CH.check_start([0], env=self.env, now=at(19))[0])
 
     def test_the_folder_setup_step(self):
-        with mock.patch.object(CH.sys, "platform", "linux"), mock.patch.object(CH, "RUN_DIR", self.d / "nope"):
+        # (the step gates on os.name as well as sys.platform, and the conf path renders with the platform's own
+        #  separators: the lines are built from the product's constants, the path itself pinned as posix text)
+        self.assertEqual(CH.TMPFILES_CONF.as_posix(), "/etc/tmpfiles.d/saguaro.conf")
+        self.assertEqual(CH.TMPFILES_LINE, "d /run/saguaro 1777 root root -")
+        with mock.patch.object(CH.os, "name", "posix"), mock.patch.object(CH.sys, "platform", "linux"), \
+                mock.patch.object(CH, "RUN_DIR", self.d / "nope"):
             lines = CH.folder_setup_lines()
-        self.assertEqual(lines, ["echo 'd /run/saguaro 1777 root root -' | sudo tee /etc/tmpfiles.d/saguaro.conf",
-                                 "sudo systemd-tmpfiles --create /etc/tmpfiles.d/saguaro.conf"])
-        with mock.patch.object(CH, "RUN_DIR", self.d):
+        self.assertEqual(lines, [f"echo '{CH.TMPFILES_LINE}' | sudo tee {CH.TMPFILES_CONF}",
+                                 f"sudo systemd-tmpfiles --create {CH.TMPFILES_CONF}"])
+        with mock.patch.object(CH.os, "name", "posix"), mock.patch.object(CH.sys, "platform", "linux"), \
+                mock.patch.object(CH, "RUN_DIR", self.d):
             self.assertEqual(CH.folder_setup_lines(), [])
 
     def test_windows_tries_the_replace_again_while_a_reader_has_the_file(self):
@@ -275,6 +281,8 @@ class Logic(Base):
         self.assertEqual([p.name for p in CH.hold_files(self.hdir)], [f"{b['token']}.json"])
         del a
 
+    @unittest.skipIf(os.name == "nt", "POSIX-only: on Windows the holds live under ProgramData and "
+                     "fallback_note returns None by design")
     def test_a_hold_in_the_tmp_folder_says_whom_it_binds(self):
         """Review R2: on the /tmp fallback a hold binds only this account's and root's starts: said when it is
         taken and in --hold-status; a hold elsewhere says nothing."""
@@ -291,14 +299,16 @@ class Logic(Base):
         self.assertFalse(any("warning:" in l for l in CH.status_lines(self.env)))
 
     def test_the_default_paths(self):
+        # (the /tmp folders compared as posix text: on a Windows run the product's paths are WindowsPath, and
+        #  as_posix renders the one text both platforms agree on)
         with mock.patch.object(CH.os, "name", "posix"), mock.patch.object(CH.sys, "platform", "linux"):
             with mock.patch.object(CH, "RUN_DIR", self.d / "run-saguaro"):          # (no /run/saguaro: /tmp)
-                self.assertEqual(CH.hold_dirs({}), [Path("/tmp/saguaro/cards.hold.d")])
+                self.assertEqual([p.as_posix() for p in CH.hold_dirs({})], ["/tmp/saguaro/cards.hold.d"])
                 (self.d / "run-saguaro").mkdir()                                   # (set up: it alone, review L2)
                 self.assertEqual(CH.hold_dirs({}), [self.d / "run-saguaro" / "cards.hold.d"])
         with mock.patch.object(CH.os, "name", "posix"), mock.patch.object(CH.sys, "platform", "darwin"):
-            self.assertEqual(CH.hold_dirs({}), [Path("/tmp/saguaro/cards.hold.d")])
-        self.assertEqual(CH.hold_dirs(self.env), [self.hdir])
+            self.assertEqual([p.as_posix() for p in CH.hold_dirs({})], ["/tmp/saguaro/cards.hold.d"])
+        self.assertEqual(CH.hold_dirs(self.env), [CH.Path(self.env[CH.DIR_ENV])])  # (the env's folder, the product's own Path)
 
     def test_asker_words(self):
         w = CH.asker_words({"User-Agent": "opencode/1.0", "X-Title": "my agent", "X-Forwarded-For": "10.0.0.5"},
@@ -344,7 +354,7 @@ class Tools(Base):
     def test_a_killed_run_ends_its_hold_at_once(self):
         p = self.holder()
         self.assertIsNotNone(CH.check_start([0], env=self.env)[0])
-        p.send_signal(signal.SIGKILL)
+        p.send_signal(getattr(signal, "SIGKILL", signal.SIGTERM))   # (Windows has no SIGKILL - SIGTERM ends it as hard)
         p.wait()
         why, notes = CH.check_start([0], env=self.env)
         self.assertIsNone(why)                        # no atexit ran - the pid check ends it

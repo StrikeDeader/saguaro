@@ -661,7 +661,7 @@ class Setup(unittest.TestCase):
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 2, gpus=cards)
         a, env = cfg["args"], cfg["env"]
         self.assertEqual(cfg["installer"]["qwen4_path"], "compiled")
-        self.assertTrue(cfg["exe"].endswith(maya.QFN_TARGET))
+        self.assertTrue(cfg["exe"].endswith(maya.QFN_TARGET + (".exe" if os.name == "nt" else "")))
         self.assertEqual(cfg["gpu"], [0, 1])
         self.assertEqual(cfg["layer_split"], "22")                      # (2 x 24 GB: layers 0-21 on GPU 0)
         self.assertEqual(cfg["layer_split"], F.layer_split("35b-a3b", cards))
@@ -1020,7 +1020,8 @@ class Setup(unittest.TestCase):
                 mock.patch.object(maya, "fail", side_effect=SystemExit) as f, self.assertRaises(SystemExit):
             maya.qwen4_engine_path("35b-a3b", [Path("x.gguf")])
         self.assertEqual(pp.call_args[0][0], maya.qfn_exe())
-        self.assertIn("saguaro-qfn does not run x.gguf", f.call_args[0][0])
+        self.assertIn("saguaro-qfn" + (".exe" if os.name == "nt" else "") + " does not run x.gguf",
+                      f.call_args[0][0])
         with mock.patch.object(maya.Q4F, "print_path", return_value={"path": "compiled", "row": "qwen4-35b-a3b"}), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(maya.qwen4_engine_path("35b-a3b", [Path("x.gguf")])["path"], "compiled")
@@ -1491,7 +1492,7 @@ class Metal(unittest.TestCase):
             self.assertEqual(cfg["installer"]["qwen4_path"], "compiled")
             self.assertNotIn("qwen4_engine", cfg["installer"])
             self.assertEqual(paths[0].kwargs.get("exe"), t / "qfn" / "saguaro-qfn")
-            self.assertTrue(cfg["tokenizer"].endswith("pack/tokenizer"))
+            self.assertTrue(cfg["tokenizer"].endswith(str(Path("pack") / "tokenizer")))
             self.assertNotIn("vision", cfg)
             self.assertIn("QFN's compiled engine for Qwen4", out)
 
@@ -1778,7 +1779,8 @@ class Metal(unittest.TestCase):
             old = {"exe": f"/i/{build}/qfn-qwen4/saguaro-qfn-qwen4", "backend": be,
                    "installer": {"qwen4_engine": "saguaro-qfn-qwen4", "qwen4_quant": "ud-iq3_xxs"}}
             self.assertTrue(maya.migrate_qwen4_engine(old))
-            self.assertEqual(old["exe"], f"/i/{build}/qfn/saguaro-qfn")
+            # (the migration rewrites the path through Path: as the platform renders it)
+            self.assertEqual(old["exe"], str(Path(f"/i/{build}/qfn/saguaro-qfn")))
             self.assertNotIn("qwen4_engine", old["installer"])
             self.assertFalse(maya.migrate_qwen4_engine(old))
         self.assertFalse(maya.migrate_qwen4_engine({"exe": "/i/build/qfn/saguaro-qfn", "backend": "cuda"}))

@@ -217,7 +217,8 @@ class RestartAfterUpdate(unittest.TestCase):
 
     def test_an_old_note_is_not_followed(self):
         got, _, left = self.after({"why": "switch", "port": 8123, "time": 0}, config=Path("/x/maya-maya-m.json"))
-        self.assertEqual(got, {"--config": "/x/maya-maya-m.json", "--backend": "cuda"})
+        # (the path as the platform renders it: after_server passes str(config), backslashes on Windows)
+        self.assertEqual(got, {"--config": str(Path("/x/maya-maya-m.json")), "--backend": "cuda"})
         self.assertFalse(left)
 
 

@@ -103,7 +103,7 @@ class HexEscapeLintTest(unittest.TestCase):
             r = run_lint(t)
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             for ext in sorted(L.EXTS):
-                self.assertIn("src/x" + ext + ":", r.stdout, ext)
+                self.assertIn(os.path.join("src", "x" + ext) + ":", r.stdout, ext)
             self.assertNotIn("src/x.py", r.stdout)
 
     def test_the_build_folders_and_third_party_are_skipped(self):
@@ -118,7 +118,8 @@ class HexEscapeLintTest(unittest.TestCase):
             write(t, "engines/qfn/src/program/x.cpp", 'const char* s = "\\x01BGENI ";\n')
             r = run_lint(t)
             self.assertEqual(r.returncode, 1)
-            self.assertIn("engines/qfn/src/program/x.cpp:1:", r.stdout)
+            self.assertIn(os.path.join("engines", "qfn", "src", "program", "x.cpp") + ":1:",
+                          r.stdout)
             self.assertIn("1 offender", r.stdout)
 
 

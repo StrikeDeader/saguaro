@@ -7,6 +7,7 @@ settings, and saguaro.py's start rewrites a config's bare DS4_* / HY4_* env keys
 
 CPU only: python -m unittest tools.test_engine_env_names -v
 """
+import os
 import re
 import shutil
 import subprocess
@@ -45,6 +46,10 @@ class EngineSources(unittest.TestCase):
         self.assertEqual(hits, [], "bare DS4_*/HY4_* env reads (use saguaro_env(\"DS4_X\") or \"SAGUARO_DS4_X\"):\n"
                          + "\n".join(hits))
 
+    @unittest.skipIf(os.name == "nt",
+                     "the fixture sets the environment with POSIX setenv/unsetenv, which the Windows C++ "
+                     "toolchains do not declare - the header itself is portable, and the guarantee is "
+                     "tested on every POSIX box")
     def test_helper_has_no_fallback(self):
         # (was a pin over the header's text; P1 item 7: it runs - a TU against the real header, host-compiled,
         # no GPU: the prefixed name answers, the bare one never does, and nothing falls back to it.  The old

@@ -19,6 +19,7 @@ from pathlib import Path
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -934,9 +935,11 @@ class ReportHandMadeEngine(unittest.TestCase):
             text = (root / "saguaro-report.txt").read_text(encoding="utf-8")
         self.assertNotIn("not compiled yet", text)
         self.assertIn("the build folder here has no stamp", text)
-        self.assertIn(str(root / "build-qfn-hand/saguaro-qfn"), text)
+        # (the report writes the home folder as ~ - on Windows the test's temp dir is under it, on Linux it is not)
+        home = str(Path.home())
+        self.assertIn(str(root / "build-qfn-hand/saguaro-qfn").replace(home, "~"), text)
         self.assertIn("strata 0.1.49.2", text)                    # (the binary answered --version, no GPU)
-        self.assertIn("its own build folder: " + str(root / "build-qfn-hand"), text)
+        self.assertIn("its own build folder: " + str(root / "build-qfn-hand").replace(home, "~"), text)
         self.assertIn("model Qwen3.8-Flash-Next (UD-Q4_K_XL), named by its GGUF", text)
         self.assertNotIn("model ? (?)", text)
 
@@ -1100,7 +1103,9 @@ class ReportBenchLog(unittest.TestCase):
             cfg["args"] += ["--pack", str(d / "pack")]
             cfg_path.write_text(json.dumps(cfg))
             text = self.report(root, cfg_path)
-        self.assertIn(f"model folder {d}: 2.9 GB of GGUF (subfolders included)", text)
+        # (the report writes the home folder as ~ - on Windows the test's temp dir is under it, on Linux it is not)
+        self.assertIn(f"model folder {str(d).replace(str(Path.home()), '~')}: 2.9 GB of GGUF "
+                      "(subfolders included)", text)
 
     def test_bench_heading_names_its_config(self):
         bench = "Saguaro v1.3.1 benchmark\nsetup: {}, context 1048576, GPUs [0, 1], drafting: MTP\n"
@@ -2736,7 +2741,7 @@ class Vision(unittest.TestCase):
             self.assertEqual(v, {"exe": str(maya.qfn_vision_exe(True)),
                                  "mmproj": str(d / "vision" / "mmproj-Qwen3.8-Flash-Next-BF16.gguf"),
                                  "model": str(files[0]), "gpu": True, **maya.QFN_VISION})
-            self.assertEqual(v["exe"].endswith("vision-qfn-hip"), True)
+            self.assertEqual(v["exe"].endswith("vision-qfn-hip" + (".exe" if os.name == "nt" else "")), True)
             self.assertEqual((v["elastic"], v["elastic_mib"], v["elastic_idle_s"], v["elastic_keep_s"],
                               v["max_tokens"]), (True, 1536, 30, 600, 1024))
 

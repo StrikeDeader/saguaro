@@ -58,9 +58,11 @@ class FakeInstall:
 
     card = "75"          # the install's card 0, a T4
 
-    def __init__(self, root: Path, models=("glm", "ds4"), ext=""):
+    def __init__(self, root: Path, models=("glm", "ds4"), ext=None):
         self.root = root
-        self.ext = ext
+        # (.exe on a Windows install: do_update's select_build_backend derives the .exe names there, so a config
+        #  naming an extension-less engine would not be one of this version's builds - and the rebuild skipped)
+        self.ext = ext if ext is not None else (".exe" if SG.WIN else "")
         root.mkdir(parents=True)
         sh(root, "init")
         (root / "VERSION").write_text("1.0.0\n")
@@ -77,7 +79,7 @@ class FakeInstall:
         self.nvcc.touch()
         (root / "llama" / "ggml").mkdir(parents=True)
         (root / "llama" / "ggml" / "CMakeLists.txt").touch()
-        self.exe = {"glm": self.build / f"saguaro-glm{ext}", "ds4": self.build / f"saguaro-ds4{ext}"}
+        self.exe = {"glm": self.build / f"saguaro-glm{self.ext}", "ds4": self.build / f"saguaro-ds4{self.ext}"}
         for m in models:
             self.exe[m].write_text(f"engine-{m}-before")
         self.configs = {}
@@ -137,6 +139,9 @@ class FakeInstall:
             patch.object(SG, "venv_tool", side_effect=lambda n: "/venv/ninja" if n == "ninja" else None),
             patch.object(SG, "toolkit_root_defs", return_value=[]),
             patch.object(SG, "cuda_lib_dirs", return_value=[]),
+            # (D-021: on Windows every target's compile names clang-cl; the path is only recorded in the
+            #  configure line - the fake build never runs it.  Linux never asks.)
+            patch.object(SG, "find_clang_cl", return_value=r"C:\Program Files\LLVM\bin\clang-cl.exe"),
             patch.object(SG, "cmake_steps", side_effect=fake_steps),
         ]
         if gen_cache is None:

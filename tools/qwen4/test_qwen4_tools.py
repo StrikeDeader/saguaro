@@ -101,7 +101,8 @@ class Crosscheck(unittest.TestCase):
         qfn = crosscheck.commands(a, [1, 2, 3], pathlib.Path("b"))
         self.assertEqual(qfn[qfn.index("--pcie-frac") + 1], "0.3")
         self.assertEqual(qfn[qfn.index("--adapt-swaps") + 1], "0")
-        self.assertEqual(qfn[qfn.index("--expert-profile") + 1], "/w/prof-run.bin")
+        self.assertEqual(qfn[qfn.index("--expert-profile") + 1], str(a.run_profile),
+                         "the compiled run reads the per-run profile, not the one it was handed")
 
     def test_dry_run(self):
         out = io.StringIO()

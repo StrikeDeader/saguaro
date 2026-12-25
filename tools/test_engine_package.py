@@ -102,7 +102,8 @@ class TestPackager(PackageCase):
         self.assertEqual(manifest["backend"], "cuda")
         self.assertEqual(manifest["entrypoints"], {"saguaro-qfn": "qfn/saguaro-qfn"})
         paths = {item["path"] for item in manifest["files"]}
-        self.assertEqual(paths, {"qfn/saguaro-qfn", "qfn/libsaguaro_kq.so", "qfn/strata-device"})
+        self.assertEqual(paths, {"qfn/saguaro-qfn", "qfn/libsaguaro_kq.so",
+                                 "qfn/strata-device" + (".exe" if SG.WIN else "")})
         for item in manifest["files"]:                                 # a sha256 + size per file
             self.assertEqual(len(item["sha256"]), 64)
             self.assertEqual(item["bytes"], (b / item["path"]).stat().st_size)
@@ -127,7 +128,8 @@ class TestPackager(PackageCase):
     def test_device_tool_rides_with_the_engine(self):
         b = make_build_dir(self.root, target="saguaro-glm", subdir="", with_lib=False, with_device=True)
         manifest = BP.build_package(b, self.root / "p.tar.zst", backend="cuda")
-        self.assertEqual({item["path"] for item in manifest["files"]}, {"saguaro-glm", "strata-device"})
+        self.assertEqual({item["path"] for item in manifest["files"]},
+                         {"saguaro-glm", "strata-device" + (".exe" if SG.WIN else "")})
 
     def test_build_dir_without_an_engine_is_refused(self):
         b = self.root / "build"
@@ -183,7 +185,7 @@ class TestInstall(PackageCase):
         self.assertTrue(engine.is_file())
         self.assertEqual(engine.read_bytes(), b"ENGINE-BYTES")
         self.assertTrue((engine_dir / "qfn" / "libsaguaro_kq.so").is_file())
-        self.assertTrue((engine_dir / "qfn" / "strata-device").is_file())
+        self.assertTrue((engine_dir / "qfn" / ("strata-device" + (".exe" if SG.WIN else ""))).is_file())
         if not SG.WIN:
             self.assertEqual(engine.stat().st_mode & 0o111, 0o111)
         # the lookup finds it, with and without a target, and not for an engine that is not there
@@ -243,7 +245,7 @@ class TestInstall(PackageCase):
     @unittest.skipUnless(shutil.which("zstd"), "no zstd program here: a .tar.zst package needs it")
     def test_tampered_device_tool_is_refused(self):
         b = make_build_dir(self.root)
-        tampered = self.tamper(self.pack(b), "qfn/strata-device", b"EVIL")
+        tampered = self.tamper(self.pack(b), "qfn/strata-device" + (".exe" if SG.WIN else ""), b"EVIL")
         with self.assertRaises(SG.EnginePackageError):
             SG.install_engine_package(tampered, self.root / "engine")
 

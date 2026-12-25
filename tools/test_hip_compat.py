@@ -78,8 +78,9 @@ class HipCompat(unittest.TestCase):
                 "#endif\n"
                 "    asm volatile(\"v_alignbit_b32 %0, %1, %2, 8\" : \"=v\"(a) : \"v\"(a), \"v\"(a));\n"   # AMD's own
                 "}\n")
-            self.assertEqual(C.ptx_in_hip(root), [("src/k.cu", 4)])
-            self.assertEqual(C.missing_headers(root), [("src/k.cu", 2, "cuda_bf16.h")])
+            self.assertEqual(C.ptx_in_hip(root), [(str(Path("src") / "k.cu"), 4)])
+            self.assertEqual(C.missing_headers(root),
+                             [(str(Path("src") / "k.cu"), 2, "cuda_bf16.h")])
 
     def test_no_dangling_declarations_in_the_repo(self):
         # the graphs port's class of break: a member declared only in CUDA-only code, used in HIP-compiled

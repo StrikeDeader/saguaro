@@ -51,6 +51,8 @@ def run(*args, env_extra=None):
     return p.returncode, p.stdout + p.stderr, (log.read_text(encoding="utf-8").splitlines() if log.exists() else [])
 
 
+@unittest.skipIf(os.name == "nt", "the tests drive build.sh under bash; Windows' bash is the WSL stub - with "
+                 "no distribution installed, every call ends in its store message")
 class TheWrapperCallsTheOneRecipe(unittest.TestCase):
     def test_it_execs_tools_build_py_with_the_setup_path(self):
         rc, out, args = run(SCRATCH / "b1", "--cuda", "/usr/local/cuda-12.8", "--arch", "61, 70")
@@ -91,6 +93,8 @@ class TheWrapperCallsTheOneRecipe(unittest.TestCase):
         self.assertEqual(args[args.index("--llama-dir") + 1], str(SCRATCH / "my llama"))
 
 class ItsOwnManners(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "run() drives build.sh under bash; Windows' bash is the WSL stub - with "
+                     "no distribution installed, every call ends in its store message")
     def test_help_lists_the_options_and_names_the_recipe(self):
         rc, out, _ = run("--help")
         self.assertEqual(rc, 0)
@@ -99,11 +103,15 @@ class ItsOwnManners(unittest.TestCase):
         self.assertNotIn("--geo", out)
         self.assertIn("tools/build.py", out)
 
+    @unittest.skipIf(os.name == "nt", "run() drives build.sh under bash; Windows' bash is the WSL stub - with "
+                     "no distribution installed, every call ends in its store message")
     def test_build_dir_twice_is_a_usage_error(self):
         rc, out, _ = run(SCRATCH / "b8", SCRATCH / "b9")
         self.assertNotEqual(rc, 0)
         self.assertIn("build dir given twice", out)
 
+    @unittest.skipIf(os.name == "nt", "run() drives build.sh under bash; Windows' bash is the WSL stub - with "
+                     "no distribution installed, every call ends in its store message")
     def test_no_build_dir_is_a_usage_error(self):
         rc, out, _ = run()
         self.assertNotEqual(rc, 0)

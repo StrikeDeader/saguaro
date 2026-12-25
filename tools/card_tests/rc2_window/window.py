@@ -17,7 +17,8 @@ Resumable: <out>/results.jsonl carries one JSON line per finished step; a step t
 skipped on restart (a fail or a timeout runs again - the manager fixes and re-runs).  Each step runs as a
 child of its own process group with a time limit (--limit NAME=SECONDS or --limit-all SECONDS, defaults in
 DEFAULT_LIMIT_S): on the limit the child's whole group is stopped (SIGTERM, then SIGKILL - only pids the
-script itself started) and the step is recorded "timeout".  Inside a step every LOAD has a limit of its own
+script itself started; on Windows, which has no process groups and no SIGHUP, the child itself) and the step
+is recorded "timeout".  Inside a step every LOAD has a limit of its own
 (--file-limit / --arm-limit), so one hung load costs one load and the step goes on.  A step's stdout+stderr
 is <out>/logs/<step>.log.  The child writes <out>/results/<step>.json and one record per load under
 <out>/shared/ (a PASSed record is reused, never reloaded); this process turns each finished step into one
@@ -217,11 +218,36 @@ def _worker_term(signum, frame):
     raise SystemExit(143)
 
 
+def _on_term(handler) -> None:
+    """The stop signals this process answers: SIGTERM always, SIGHUP where the platform has it (Windows
+    does not - signal.SIGHUP is not there to register)."""
+    signal.signal(signal.SIGTERM, handler)
+    sighup = getattr(signal, "SIGHUP", None)
+    if sighup is not None:
+        signal.signal(sighup, handler)
+
+
+def _end_child(proc, hard: bool = False) -> None:
+    """End a step's child: its whole group on POSIX (SIGTERM, or SIGKILL when `hard` - only pids this
+    script started); on Windows there is no process group and no os.killpg (and no SIGKILL), so the
+    child itself is ended - TerminateProcess either way, as hard."""
+    if hasattr(os, "killpg"):
+        sig = (getattr(signal, "SIGKILL", None) or signal.SIGTERM) if hard else signal.SIGTERM
+        try:
+            os.killpg(os.getpgid(proc.pid), sig)
+        except (OSError, ProcessLookupError):
+            pass
+    else:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+
 def run_worker(a) -> int:
     import atexit
     import steps as S
-    signal.signal(signal.SIGTERM, _worker_term)
-    signal.signal(signal.SIGHUP, _worker_term)
+    _on_term(_worker_term)
     atexit.register(S.cleanup_started)
     fn = S.STEPS.get(a.step)
     if fn is None:
@@ -252,10 +278,7 @@ _CURRENT: dict = {"proc": None}
 def _signal_parent(signum, frame):
     proc = _CURRENT.get("proc")
     if proc is not None and proc.poll() is None:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        except (OSError, ProcessLookupError):
-            pass
+        _end_child(proc)
     raise _ChildKilled(143)
 
 
@@ -294,18 +317,12 @@ def run_step(a, name: str) -> dict:
             time.sleep(0.25)
         if proc.poll() is None:
             timed_out = True
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except (OSError, ProcessLookupError):
-                pass
+            _end_child(proc)
             t1 = time.monotonic()
             while proc.poll() is None and time.monotonic() - t1 < 10.0:
                 time.sleep(0.25)
             if proc.poll() is None:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except (OSError, ProcessLookupError):
-                    pass
+                _end_child(proc, hard=True)
             try:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
@@ -439,8 +456,7 @@ def main(argv=None) -> int:
                if any(s in names for s in need) and not getattr(a, w[2:].replace("-", "_"))]
     if missing:
         ap_exit("these steps were selected but their input is missing: " + ", ".join(missing))
-    signal.signal(signal.SIGTERM, _signal_parent)
-    signal.signal(signal.SIGHUP, _signal_parent)
+    _on_term(_signal_parent)
     rc = guard(a)
     if rc != 0:
         return rc

@@ -384,6 +384,28 @@ class ServerProcStop(unittest.TestCase):
     def test_stop_without_a_process_is_a_no_op(self):
         LCC.ServerProc(pathlib.Path("."), [sys.executable], 1, 5, None).stop()
 
+    def test_stop_works_where_killpg_does_not_exist(self):
+        # (Windows has no os.killpg: stop() must not die on the attribute there - it ends the server
+        #  itself.  Simulated here by taking killpg away on any platform: a gone process stays quiet,
+        #  a live one is ended.)
+        import os
+        import subprocess as sp
+        killpg = os.killpg
+        del os.killpg
+        try:
+            p = sp.Popen([sys.executable, "-c", "pass"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+            p.wait(timeout=30)
+            srv = LCC.ServerProc(pathlib.Path("."), [sys.executable], 1, 5, _DevNull())
+            srv.p = p
+            srv.stop()   # (no AttributeError escapes: the process is gone)
+            live = sp.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            srv2 = LCC.ServerProc(pathlib.Path("."), [sys.executable], 1, 5, _DevNull())
+            srv2.p = live
+            srv2.stop()
+            self.assertIsNotNone(live.poll())          # (the live server was ended by the stop)
+        finally:
+            os.killpg = killpg
+
 
 class _DevNull:
     name = "<devnull>"

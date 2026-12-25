@@ -246,12 +246,15 @@ def read_text(path: Path):
 
 def resolve_include(inc: str, includer: str, basename_index, root: Path):
     """-> (target repo-relative path or None, how); how is relative/root/
-    fallback/ambiguous/unresolved."""
-    cand = os.path.normpath(os.path.join(os.path.dirname(includer), inc))
+    fallback/ambiguous/unresolved.  The target is spelled the tree's own way -
+    repo-relative with slashes (os.path.normpath hands back the platform's
+    separator on Windows, and cpp_layer matches its rules on slashes: a
+    backslashed target matched no layer, and the edge was silently dropped)."""
+    cand = os.path.normpath(os.path.join(os.path.dirname(includer), inc)).replace(os.sep, "/")
     if not cand.startswith("..") and (root / cand).is_file():
         return cand, "relative"
     for r in CPP_INCLUDE_ROOTS:
-        cand = os.path.normpath(os.path.join(r, inc)) if r else os.path.normpath(inc)
+        cand = (os.path.normpath(os.path.join(r, inc)) if r else os.path.normpath(inc)).replace(os.sep, "/")
         if not cand.startswith("..") and (root / cand).is_file():
             return cand, "root"
     matches = basename_index.get(os.path.basename(inc), [])

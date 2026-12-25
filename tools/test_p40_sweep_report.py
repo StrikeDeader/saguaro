@@ -44,6 +44,8 @@ def rec(sw, pair, arm, dec0, ratio=1.0, ident="0123456789abcdef", state=True):
     return r
 
 
+@unittest.skipIf(os.name == "nt", "the table is p40_sweep.sh --report-only under bash; Windows' bash is the "
+                 "WSL stub - with no distribution installed, every call ends in its store message")
 class ReportTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):

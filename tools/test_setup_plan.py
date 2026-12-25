@@ -76,10 +76,27 @@ echo "saguaro-qfn: unknown argument '--settings-file'" >&2
 exit 2
 '''
 
+# Windows has no shebangs and will not run an extension-less file ("not a valid Win32 application"), so there
+# the fake engine is a .cmd: the same argv the plan check passes, reaching the fake through this interpreter.
+# The no-plan fake speaks cmd instead of sh - the same words on stderr, the same exit 2 the plan check reads
+# from an engine from before --plan.
+NO_PLAN_WIN = "@echo off\r\necho \"saguaro-qfn: unknown argument '--plan'\" 1>&2\r\nexit /b 2\r\n"
+
 
 def fake_engine(folder: Path, name: str = "saguaro-qfn", source: str = FAKE_PLAN) -> Path:
-    """An executable fake engine at `folder`/name: the --plan the setup runs."""
+    """An executable fake engine at `folder`/name: the --plan the setup runs.  On Windows the engine is
+    `name.cmd` beside the source it runs - the plan check runs the engine by path, as it runs the real
+    saguaro-qfn.exe, and only a .cmd is a file Windows will run from a path."""
     folder.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        exe = folder / (name + ".cmd")
+        if source is NO_PLAN:
+            exe.write_text(NO_PLAN_WIN)
+            return exe
+        script = folder / (name + ".py")
+        script.write_text(source)
+        exe.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+        return exe
     exe = folder / name
     exe.write_text(source)
     exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -411,11 +428,11 @@ class SetupRunsIt(SetupFlow):
 
     def flow_plan(self, t: Path, ctx: int, **kw):
         eng = t / "build" / "qfn"
-        fake_engine(eng)
+        fake = fake_engine(eng)                                # (saguaro-qfn, or saguaro-qfn.cmd on Windows)
         models = t / "models"
         files = [t / "gguf" / n for n in maya.qfn_entry("ud-q4_k_xl")["files"]]
         out = io.StringIO()
-        with patch.object(maya, "ROOT", t), patch.object(maya, "qfn_exe", return_value=eng / "saguaro-qfn"), \
+        with patch.object(maya, "ROOT", t), patch.object(maya, "qfn_exe", return_value=fake), \
                 patch.object(maya, "check_pc", return_value=pc_hip()), \
                 patch.object(maya, "mem_gb", return_value=(91.7, 80.0)), \
                 patch.object(maya, "tools_step", return_value=t / "llama"), \

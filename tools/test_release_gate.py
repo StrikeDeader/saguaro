@@ -36,6 +36,11 @@ import release_gate as RG  # noqa: E402
 
 BETA = "/opt/llm/saguaro-beta"
 GGUF = "/opt/llm/models/qwen4/shard1.gguf"
+# Windows' bash is the WSL stub - with no distribution installed, every call ends in its store message, so it
+# is not a bash these tests can run against (the same reason the sweep tools' bash tests skip on nt).
+HAS_BASH = os.name != "nt" and shutil.which("bash") is not None
+BASH_SKIP = ("Windows' bash is the WSL stub - with no distribution installed, every call ends in its "
+             "store message")
 WIN_BETA = r"C:\llm\saguaro-beta"
 STEP_NAMES = ("update", "build-log", "report", "prod-configs", "served-smoke", "monitor", "page",
               "restart-saves", "long-answer", "long-ctx", "ram-growth")
@@ -249,7 +254,7 @@ class BuildLogStep(unittest.TestCase):
     def test_a_clean_run_and_a_stopped_one(self):
         """The generated script's logic, run here (bash only, no ssh): clean logs pass, a [X] or an error line
         fails, and a missing log (nothing compiled this run) passes."""
-        if shutil.which("bash") is None:
+        if not HAS_BASH:
             self.skipTest("no bash")
         with tempfile.TemporaryDirectory() as t:
             script = RG._step_build_log("'" + t + "'")
@@ -683,6 +688,7 @@ class ProdClear(unittest.TestCase):
         self.assertIn("--cards 1 ", steps(host="paul")["served-smoke"])          # (GPU 0 is Paul's own)
         self.assertIn("--cards all ", steps(host="mortar")["served-smoke"])
 
+    @unittest.skipIf(not HAS_BASH, BASH_SKIP)
     def test_the_card_hold_block_runs(self):
         """The block and gate_restore's part under bash, against this tree's tools/card_hold.py in a fake beta: the
         hold is written with the step's pid, the token exported, a second holder refused, the restore ends it."""
@@ -1132,6 +1138,7 @@ class SaveRoomPrecheck(unittest.TestCase):
     def test_the_margin_is_the_plan_s(self):
         self.assertEqual(RG.SAVE_CHECK_MARGIN_GB, 20)
 
+    @unittest.skipIf(not HAS_BASH, BASH_SKIP)
     def test_the_need_arithmetic_is_room_for_saves_with_the_plan_s_margin(self):
         save = 1024
         block = RG.save_room_precheck(save, "/tmp", "g4-saves")
@@ -1154,6 +1161,7 @@ class SaveRoomPrecheck(unittest.TestCase):
         self.assertIn(f"{RG.SAVE_CHECK_MARGIN_GB} GiB", block)  # (the plan's margin)
         self.assertIn(shlex.quote("/opt/my install"), block)   # (beta quoted inside - a path with a space too)
 
+    @unittest.skipIf(not HAS_BASH, BASH_SKIP)
     def test_the_real_bash_refusal_before_anything_runs(self):
         # (a save bigger than any disk: refuse with the numbers, and nothing after the block runs)
         block = RG.save_room_precheck(10 * 1024 * 1024, "/", "g4-saves")
@@ -1165,6 +1173,7 @@ class SaveRoomPrecheck(unittest.TestCase):
         self.assertIn("MiB free", r.stdout)
         self.assertNotIn("PAST", r.stdout)
 
+    @unittest.skipIf(not HAS_BASH, BASH_SKIP)
     def test_the_real_bash_passes_when_there_is_room(self):
         if shutil.disk_usage("/").free < (RG.SAVE_CHECK_MARGIN_GB + 2) * 1024 ** 3:
             self.skipTest("this box has under ~22 GiB free - the pass path needs the plan's 20 GiB margin")
@@ -1641,7 +1650,7 @@ class ProductionIsNeverTouched(unittest.TestCase):
 
 class SyntaxOfTheGeneratedScripts(unittest.TestCase):
     def test_every_script_is_valid_bash(self):
-        if shutil.which("bash") is None:
+        if not HAS_BASH:
             self.skipTest("no bash")
         for kw in ({}, {"load": True}, {"exe": "/b/e", "split_gpus": 2, "engine_args": "--x 1",
                                              "config": "/b/c.json", "mtp": "none", "gpu": "0,1", "port": 8123,

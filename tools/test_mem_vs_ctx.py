@@ -229,21 +229,24 @@ class BudgetAndConfigTests(unittest.TestCase):
                "args": ["--model", "m.gguf", "--max-context", "131072", "--threads", "8"],
                "env": {"SAGUARO_IK2_SLOT_DIR": "var/x/sessions", "CUDA_DEVICE_ORDER": "PCI_BUS_ID"},
                "gpu": [2, 3]}
-        out = MV.run_config(cfg, Path("/run/32768"), 32768)
+        run = Path("/run/32768")
+        out = MV.run_config(cfg, run, 32768)
         self.assertNotIn("api_key", out)
         self.assertEqual(out["args"], ["--model", "m.gguf", "--max-context", "32768", "--threads", "8"])
-        self.assertEqual(out["env"]["SAGUARO_IK2_SLOT_DIR"], "/run/32768/sessions")
+        # (the paths as the platform renders them: backslashes on Windows, where the tool's runs live there too)
+        self.assertEqual(out["env"]["SAGUARO_IK2_SLOT_DIR"], str(run / "sessions"))
         self.assertEqual(out["env"]["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")      # (the others stay)
-        self.assertEqual(out["log"], "/run/32768/engine.log")
+        self.assertEqual(out["log"], str(run / "engine.log"))
         self.assertEqual(out["host"], "127.0.0.1")
         self.assertEqual(out["idle_unload_s"], 0)
         self.assertEqual(cfg["args"][3], "131072")                           # (the caller's dict untouched)
         self.assertEqual(MV.gpu_cards(cfg), [2, 3])
 
     def test_run_config_qfn_session_dir_arg_and_missing_context(self):
+        run = Path("/run/1048576")
         out = MV.run_config({"args": ["--session-dir", "/var/sessions", "--gpus", "4"],
-                             "env": {}}, Path("/run/1048576"), 1048576)
-        self.assertEqual(out["args"], ["--session-dir", "/run/1048576/sessions", "--gpus", "4",
+                             "env": {}}, run, 1048576)
+        self.assertEqual(out["args"], ["--session-dir", str(run / "sessions"), "--gpus", "4",
                                        "--max-context", "1048576"])          # (appended when the config has none)
         self.assertEqual(MV.gpu_cards({"gpu": "0,2"}), [0, 2])
         self.assertEqual(MV.gpu_cards({"gpu": 1}), [1])
@@ -553,6 +556,26 @@ class StopServerTests(unittest.TestCase):
             self.assertNotIn(500, {p for p, _s in targets})
             self.assertIn((77, signal.SIGTERM), targets)           # (our own server got the TERM)
             self.assertIn((88, signal.SIGKILL), targets)           # (and our own leftover the KILL)
+
+    def test_the_leftovers_are_ended_where_sigkill_does_not_exist(self):
+        # (Windows has no signal.SIGKILL: stop_server must not die on the attribute there - the leftover
+        #  still gets ended, with the hardest signal this Python does have (os.kill's SIGTERM is
+        #  TerminateProcess on Windows).  Simulated here by taking SIGKILL away on any platform.)
+        sigkill = signal.SIGKILL
+        del signal.SIGKILL
+        try:
+            with tempfile.TemporaryDirectory() as t:
+                tmp = Path(t)
+                fake_proc(tmp, [(77, 1, "server"), (88, 77, "engine")])
+                proc = SimpleNamespace(pid=77, poll=lambda: None, wait=lambda **kw: None)
+                with mock.patch.object(os, "kill") as killed:
+                    freed = MV.stop_server(8093, proc, wait_s=0.0, proc_dir=str(tmp))
+            self.assertTrue(freed)                                # (nothing holds the port)
+            targets = {c.args for c in killed.call_args_list}
+            self.assertIn((77, signal.SIGTERM), targets)           # (our own server got the TERM)
+            self.assertIn((88, signal.SIGTERM), targets)           # (the leftover got the hardest signal left)
+        finally:
+            signal.SIGKILL = sigkill
 
 
 class PlatformTests(unittest.TestCase):

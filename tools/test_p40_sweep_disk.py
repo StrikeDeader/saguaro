@@ -56,6 +56,8 @@ def sweep(args, env=None):
                           timeout=120, cwd=str(ROOT), env=e)
 
 
+@unittest.skipIf(os.name == "nt", "p40_sweep.sh is a bash harness (df, du, traps); Windows' bash is the WSL "
+                 "stub - with no distribution installed, every call ends in its store message")
 class SweepDiskTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

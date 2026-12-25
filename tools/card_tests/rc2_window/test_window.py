@@ -669,5 +669,41 @@ class TestLanesKeepEveryFile(WindowCase):
         self.assertTrue((self.out / "answers" / "nemochonk-nc-primary.txt").is_file())
 
 
+class WindowsAbsentSignals(unittest.TestCase):
+    """The runner's stop machinery where Windows has none of it (signal.SIGHUP, os.killpg, signal.SIGKILL):
+    _on_term and _end_child must not die on the missing attributes.  Simulated here on any platform by
+    taking them away for the duration of the test."""
+
+    def setUp(self):
+        sys.path.insert(0, str(HERE))
+        import window
+        self.window = window
+
+    def test_on_term_registers_sigterm_and_skips_a_missing_sighup(self):
+        sighup = getattr(signal, "SIGHUP", None)
+        if sighup is not None:
+            del signal.SIGHUP
+        term = signal.getsignal(signal.SIGTERM)
+        try:
+            self.window._on_term(self.window._worker_term)
+            self.assertIs(signal.getsignal(signal.SIGTERM), self.window._worker_term)
+        finally:
+            signal.signal(signal.SIGTERM, term if term is not None else signal.SIG_DFL)
+            if sighup is not None:
+                signal.SIGHUP = sighup
+
+    def test_end_child_ends_a_live_child_without_killpg(self):
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        killpg, getpgid = os.killpg, os.getpgid
+        del os.killpg
+        del os.getpgid
+        try:
+            self.window._end_child(p)
+            p.wait(timeout=30)
+            self.assertIsNotNone(p.poll())          # (the child was ended by the stop)
+        finally:
+            os.killpg, os.getpgid = killpg, getpgid
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

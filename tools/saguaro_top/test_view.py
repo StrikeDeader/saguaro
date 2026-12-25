@@ -37,8 +37,8 @@ BLOCKS = "\u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588"
 
 
 def payload():
-    m = json.loads((HERE / "fixtures" / "metrics-mangonel.json").read_text())
-    h = json.loads((HERE / "fixtures" / "health-mangonel.json").read_text())
+    m = json.loads((HERE / "fixtures" / "metrics-mangonel.json").read_text(encoding="utf-8"))
+    h = json.loads((HERE / "fixtures" / "health-mangonel.json").read_text(encoding="utf-8"))
     return m, h
 
 
@@ -94,11 +94,11 @@ class Goldens(unittest.TestCase):
                     text = "\n".join(lines) + "\n"
                     path = GOLDENS / f"{w}x{hh}-{lvl}-{graph}.txt"
                     if UPDATE:
-                        path.write_text(text)
+                        path.write_text(text, encoding="utf-8")
                         continue
                     self.assertTrue(path.exists(), f"{path.name} missing - run with "
                                                    "SAGUARO_TOP_GOLDENS_UPDATE=1")
-                    self.assertEqual(path.read_text(), text, path.name)
+                    self.assertEqual(path.read_text(encoding="utf-8"), text, path.name)
 
     def test_frame_shape(self):
         m, h = payload()
@@ -118,7 +118,7 @@ class Goldens(unittest.TestCase):
                 path = GOLDENS / f"{w}x{hh}-none-{graph}.txt"
                 if UPDATE:
                     self.skipTest("updating goldens")
-                self.assertNotIn("\x1b", path.read_text(), path.name)
+                self.assertNotIn("\x1b", path.read_text(encoding="utf-8"), path.name)
 
     def test_visible_text_is_the_same_at_every_colour_level(self):
         m, h = payload()

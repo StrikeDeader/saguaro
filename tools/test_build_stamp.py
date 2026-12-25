@@ -493,8 +493,11 @@ class CleanMarkerTest(ScratchDir):
                               (SG, "cuda_lib_dirs", {"return_value": []}),
                               (SG, "engine_stamp_options", {"return_value": {"backend": "x"}}),
                               (SG, "drop_stale_kq_libs", {}),
+                              # (the env carries the device-lib path: on Windows compile_engine_hip reads it
+                              #  from the toolchain's env for the cmake line - a real toolchain always has it)
                               (SG, "hip_toolchain", {"return_value": (Path("/opt/rocm"), Path("/opt/rocm/clang"),
-                                                                     Path("/opt/rocm/bin"), {})}),
+                                                                     Path("/opt/rocm/bin"),
+                                                                     {"HIP_DEVICE_LIB_PATH": "/opt/rocm/amdgcn/bitcode"})}),
                               (SG.BS, "compute_stamp", {"return_value": "c" * 32}),
                               (SG, "cmake_steps", {"side_effect": self.steps(rc)}),
                               (SG, "say", {}), (SG, "ok", {})):
