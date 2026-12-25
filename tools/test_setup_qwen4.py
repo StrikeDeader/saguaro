@@ -898,6 +898,26 @@ class Setup(unittest.TestCase):
             self.assertEqual(maya.qfn_profile_shape(got), (41, 256))
             self.assertEqual(maya.qwen4_compiled_profile(pack, var), got)        # (kept: the engine's learned one)
 
+    def test_compiled_profile_shipped_overwrites_other_shape(self):
+        """A profile of another shape left in var/ (an earlier setup of another quant of the model): the shipped
+        QWEN4_PROFILE of this pack's shape takes its place."""
+        import struct
+        with tempfile.TemporaryDirectory() as t, contextlib.redirect_stdout(io.StringIO()):
+            t = Path(t)
+            pack, var = t / "pack", t / "var"
+            pack.mkdir(); var.mkdir()
+            rows = "".join(f"blk.{i}.attn_norm.weight 0 0 0 0 0 0 0 2048\n" for i in range(41))
+            (pack / "index.txt").write_text(rows + "blk.0.ffn_gate_inp.weight 0 0 0 0 0 0 0 256\n")
+            profile = var / "expert-profile.bin"
+            stale = struct.pack("<4sIII", b"STRP", 1, 48, 512) + b"another quant's ranking"
+            profile.write_bytes(stale)
+            shipped = t / "shipped.bin"
+            shipped.write_bytes(struct.pack("<4sIII", b"STRP", 1, 41, 256) + b"the shipped ranking")
+            with mock.patch.object(maya, "QWEN4_PROFILE", shipped):
+                self.assertEqual(maya.qwen4_compiled_profile(pack, var), profile)
+            self.assertEqual(profile.read_bytes(), shipped.read_bytes())         # (the stale one, overwritten)
+            self.assertEqual(maya.qfn_profile_shape(profile), (41, 256))
+
     def test_compiled_engine_and_target(self):
         """One engine: Qwen4 builds and runs saguaro-qfn, the target and binary Qwen3.8-Flash-Next has."""
         self.assertEqual(maya.family_target("qwen4"), maya.family_target("qfn"))

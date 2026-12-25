@@ -358,6 +358,27 @@ class ExpertProfileShapes(unittest.TestCase):
             self.assertTrue((t / "var" / "models" / d.name / "expert-profile.bin").is_file())
             self.assertIn("--expert-profile", cfg["args"])
 
+    def test_a_tier_with_no_index_to_read_goes_on_as_before(self):
+        """The pinned-tier stop names the model's own shape: with no pack index to read there is none to ask for, and
+        the config is written without --expert-profile (the engine learns on its own)."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            models, d = t / "models", t / "models" / "Qwen3.8-Flash-Next-UD-Q4_K_XL"
+            files = [t / "gguf" / n for n in maya.qfn_entry("ud-q4_k_xl")["files"]]
+            with cpu(), patch.object(maya, "ROOT", t), \
+                    patch.object(maya, "QFN_PROFILE", t / "no-such-shipped-profile.bin"), \
+                    patch.object(maya, "mem_gb", return_value=(60.0, 40.0)), \
+                    patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
+                    patch("sys.stdout", new=io.StringIO()), patch.object(maya.S, "UI", None):
+                p = maya.write_config_qfn(args(backend="cuda"), {"backend": "cuda", "gpus": [
+                    {"index": 0, "name": "RTX A5000", "vram_gb": 24.0, "arch": "86"}]}, {}, "ud-q4_k_xl", files,
+                    d / "pack", None, 65536, models, d, {})   # (no pack: no index, no shape) and the seed absent
+            cfg = json.loads(p.read_text())
+            self.assertIn("--resident-budget-gib", cfg["args"])               # (the tier stays pinned ...)
+            self.assertNotIn("--expert-profile", cfg["args"])                  # ( ... but nothing to stop on ...)
+            self.assertNotIn("--expert-profile-save", cfg["args"])             # ( ... no profile pair in the config)
+            self.assertFalse((t / "var" / "models" / d.name / "expert-profile.bin").exists())
+
 
 class YesAloneNamesDownloadModel(unittest.TestCase):
     """v1.2.1-D: --yes without --download-model answers the download question no, so the picture reader and the
