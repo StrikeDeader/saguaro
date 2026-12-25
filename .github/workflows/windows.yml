@@ -216,9 +216,11 @@ jobs:
             fi
           done
           if [ -z "$HIP_ROOT" ] && [ -d "/c/Program Files/AMD/ROCm" ]; then
-            for d in "/c/Program Files/AMD/ROCm"/*/; do
-              if [ -d "$d" ]; then HIP_ROOT="${d%/}"; fi
-            done
+            # (p1-windows-ci NIT-3: the NEWEST version, not the last in name order - a plain glob sorts lexically,
+            #  where 6.9 lands after 6.10; sort -V orders by version, as saguaro.py's windows_rocm does. printf not
+            #  ls, so the "Program Files" space is never quoted; the [ -d ] keeps an empty ROCm dir a no-op)
+            newest="$(printf '%s\n' "/c/Program Files/AMD/ROCm"/*/ | sort -V | tail -1)"
+            if [ -n "$newest" ] && [ -d "$newest" ]; then HIP_ROOT="${newest%/}"; fi
           fi
           if [ -n "$HIP_ROOT" ] && [ -f "$HIP_ROOT/bin/clang.exe" ]; then
             echo "hip=yes" >> "$GITHUB_OUTPUT"

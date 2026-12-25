@@ -43,10 +43,12 @@
 #include "saguaro/sched/displace.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 #include <vector>
 
 namespace gf = maya::gpu::fake;
@@ -263,6 +265,31 @@ static RunOut run_rows(int rows) {
     }
     backend.reset();
     sm::LedgerMutex::reset_lock_count();
+
+    // (p3-step-overhead 1: the hook counts ACQUISITIONS - a try_lock that fails is not one and must not
+    //  move the count.  std::mutex::try_lock on a mutex the calling thread already holds is UB, so a
+    //  second thread holds it while this one's try_lock fails.)
+    {
+        sm::LedgerMutex m;
+        std::atomic<int> held{0};
+        std::thread holder([&] {
+            m.lock();
+            held.store(1);
+            while (held.load() == 1) std::this_thread::yield();
+            m.unlock();
+        });
+        while (held.load() == 0) std::this_thread::yield();
+        const bool got = m.try_lock();                       // must fail: the holder owns m
+        const std::uint64_t counted = sm::LedgerMutex::locks();
+        held.store(2);                                       // let the holder unlock
+        holder.join();
+        if (got || counted != 1) {
+            std::fprintf(stderr, "FAIL: a failed try_lock %s\n",
+                         got ? "succeeded on a held mutex" : "counted as a lock");
+            out.ok = false;
+        }
+        sm::LedgerMutex::reset_lock_count();
+    }
 
     // The claims: every row is an admitted conversation at its prompt position.
     sc::ClaimBook book(kPoolCells, kBytesPerCell, "qfn");

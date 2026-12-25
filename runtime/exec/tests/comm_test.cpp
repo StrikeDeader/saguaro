@@ -401,6 +401,14 @@ int main() {
         nb.fail = 5;                                            // the library's error code: false, not a crash
         CHECK(!c->all_reduce(kStream, buf, 8, DType::BFloat16));
         CHECK(!c->send(kStream, 2, buf, 8));
+        // (p9-exec-comm N2: 0 bytes is the no-op that succeeds on every link - NullComm, PeerComm,
+        //  HostBounceComm - so NcclComm answers true even with the backend in an error state, and never
+        //  reaches the backend: the real one's count_of refuses 0 elements and would answer false)
+        CHECK(c->all_reduce(kStream, buf, 0, DType::BFloat16));
+        CHECK(c->all_gather(kStream, buf, buf, 0, DType::BFloat16));
+        CHECK(c->send(kStream, 2, buf, 0));
+        CHECK(c->recv(kStream, 2, buf, 0));
+        CHECK(nb.calls.size() == 4);                            // the four above: 0-byte verbs never reach it
     }
 
     // ---- the factory's refusals (PLAT-5: refusing lives in the caller) ----

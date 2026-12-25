@@ -1,19 +1,24 @@
 # tools/lint/raw_alloc_allow.txt - the expiring allowlist (MEM-1, SPEC 12-15 S-2, D-039).
 #
 # One entry per line:   path<TAB>phase<TAB>reason
-#   path   - a file, or a directory with a trailing /, under engines/, relative to the repo root
+#   path   - a file, or a directory with a trailing /, under engines/ or src/, relative to the repo root
 #   phase  - the milestone that removes the entry
 #   reason - why the raw calls are still there
 #
 # The list only shrinks.  engines/qfn left it in P2 (p2-route-allocs): every qfn allocation and
 # free goes through engines/qfn/include/saguaro_qfn/core/mem_route.hpp, the ledger's boundary for the
 # engine, and the route itself, the HIP name mapping (hip_compat/), the Metal project (metal/,
-# ARCH 17.1) and vendored code (third_party/) are exempt by design, not by an entry here.  Each
-# other engine joins at its P7 port with an entry that names its phase.
+# ARCH 17.1), vendored code (third_party/) and the fake backend's own CUDA-name surface
+# (src/gpu/fake/compat/, declarations and definitions, not call sites) are exempt by design, not
+# by an entry here.  Each other engine joins at its P7 port with an entry that names its phase:
+# the per-engine exit (ref/PLAN-migration.md, quoted in DESIGN-p7-ds4.md and
+# DESIGN-p7-mm3-hy4.md) removes it when the engine's allocations route through the ledger.
 #
-# The first non-engines/ entry is src/ds4/'s (the DS4 port, PLAN-p7-ds4-port-1): the lint's scan
-# covers engines/ only today, so the entry is the port's record until the scan extends - extending
-# it would name the other src/ engines' phases too (the manager's call; the sibling ports' rows).
-src/ds4/	P7 DS4 port units 2-3	The engine's raw allocation calls: dalloc/halloc/hmap record through the Ledger already (src/ds4/ds4_mem_route.hpp); the 48 direct cudaMalloc/cudaHostAlloc sites of ds4_model.cu (the elastic VMM pool, the AR buffers, the helper GPU, the scratch) stay raw until units 2-3 route them; the entry leaves at the row's end (the per-engine exit list)
-
-# (no other active entries)
+src/core/	P7	the glm engine and the core utilities allocate device and pinned memory directly until its P7 exit routes them through the ledger (the per-engine exit removes the engine's raw-alloc entry; p7-glm-port O3)
+src/ds4/	DS4-U1	DESIGN-p7-ds4.md: the unit DS4-U1 routes the engine's allocations through the ledger and deletes this entry at its exit (MEM-1)
+src/hy4/	P7	DESIGN-p7-mm3-hy4.md: the hy4 engine's entry is removed at P7, when its allocations route through mem::Ledger (p7-hy4-1)
+src/ik2/	P7	DESIGN-p7-mm3-hy4.md: the ik2 engine's entry is removed at P7, when its allocations route through mem::Ledger
+src/kernels/	P7	the kernel library's own allocations and the CPU parity tests' fake-API calls until the engines' P7 exits route them through the ledger
+src/ling/	P7	DESIGN-p7-mm3-hy4.md: the ling engine's entry is removed at P7, when its allocations route through mem::Ledger (p7-ling N3)
+src/mm3/	P7	DESIGN-p7-mm3-hy4.md: the mm3 engine's entry is removed at P7, when its allocations route through mem::Ledger (p7-mm3 5)
+src/prefill/	P7	the prefill workspace allocates directly until the P7 exits route it through the ledger

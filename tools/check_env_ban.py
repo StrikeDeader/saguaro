@@ -139,10 +139,12 @@ def render_allowlist(sites) -> str:
     return HEADER + "".join(f"{f}\t{n}\n" for f, n in pairs)
 
 
-def check(root=ROOT, allow_path=ALLOW_PATH):
+def check(root=ROOT, allow_path=ALLOW_PATH, sites=None):
     """(new, stale): the reads the tree carries that the allowlist does not - one Site per new pair,
-    its first line - and the allowlist pairs the tree no longer carries."""
-    sites = scan(root)
+    its first line - and the allowlist pairs the tree no longer carries.  `sites` is a scan's result to re-check a
+    tree you already scanned, so the caller reports its count from the same pass instead of scanning twice
+    (p2a-settings-toml N3)."""
+    sites = scan(root) if sites is None else sites
     allowed = load_allowlist(allow_path)
     now = {(s.file, s.name) for s in sites}
     new, seen = [], set()
@@ -166,7 +168,8 @@ def main(argv=None, root=ROOT, allow_path=ALLOW_PATH) -> int:
         print(f"{shown}: {len({(s.file, s.name) for s in sites})} pairs written "
               f"from {len(sites)} read sites")
         return 0
-    new, stale = check(root, allow_path)
+    sites = scan(root)
+    new, stale = check(root, allow_path, sites)
     for s in new:
         print(f"{s.file}:{s.line}: {s.name} - new SAGUARO_* env read (the ban, PLAN-p2a item 3; CFG-2): "
               "a new setting goes to config/settings.toml, never to env")
@@ -176,7 +179,7 @@ def main(argv=None, root=ROOT, allow_path=ALLOW_PATH) -> int:
             print(f"  {f}  {n}")
     if new:
         return 1
-    print(f"env ban: {len(scan(root))} reads, all in the allowlist ({len(load_allowlist(allow_path))} pairs)")
+    print(f"env ban: {len(sites)} reads, all in the allowlist ({len(load_allowlist(allow_path))} pairs)")
     return 0
 
 

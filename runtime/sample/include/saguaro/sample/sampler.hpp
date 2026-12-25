@@ -25,9 +25,9 @@
 #pragma once
 
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "saguaro/sample/accept.hpp"
@@ -145,9 +145,11 @@ private:
             rows[t].accepted = t < n_rows - 1 && toks[t] == drafts[(size_t) t] ? 1 : 0;
         }
     }
+    // (p8-one-sampler O4: caller misuse throws instead of ending the process - a serving caller answers a bad
+    //  request, the runtime's convention is a throw (runtime/wire's wire_error), and an uncaught one still
+    //  names the misuse through what())
     [[noreturn]] static void die(const char* what) {
-        std::fprintf(stderr, "saguaro::sample::Sampler: %s\n", what);
-        std::exit(1);
+        throw std::invalid_argument(std::string("saguaro::sample::Sampler: ") + what);
     }
     const Backend* backend_ = nullptr;
 };

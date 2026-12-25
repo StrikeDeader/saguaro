@@ -19,7 +19,8 @@ cards another run claims or whose clocks move under the measurement:
      in the result JSON (PLAN gate-run-preflight item 2).  The result's tree_stamp is the checkout's git tree.
   2. the config (VER-4): a config with Turbo on - the release gate never runs a Turbo config.  (force_config is
      withdrawn - Ken 12-17, p3-force UPDATE 1, D-041: over-allocation is reported, never forced; the gate has no
-     force_config handling any more.)  When the caller names the RUNNING engine's /health (gs_checks' health),
+     force_config handling any more.)  When the caller names the RUNNING engine's /health (gs_checks' health,
+     or --health-json FILE on the command line - p3-force N2: without a seam the check never ran),
      the gate never tests an unguaranteed setup: /health's overallocated / pin_failed are the engine's own
      (overallocated_health_refusal) - a config edited after the load leaves the engine over-allocated and the
      file check cannot see it.
@@ -877,7 +878,12 @@ def run_gate(gate: str, host: str, cfg_path: Path, *, out: Path | None = None, b
             inp = mod.inputs(cfg, host, engine=eng, build_dir=bdir, out=Path(out) if out else None,
                              a=gate_args)
         except ValueError as e:
-            return False, [f"REFUSE [{gate}]: {e}"]
+            # (p1-gate-fold NIT-1: the gate's own inputs erroring must not hide the GS refusals - the checks
+            #  ran before this, and their refusals are facts the operator needs, so they print first)
+            for name, why in refusals:
+                lines.append(f"REFUSE [{name}]: {why}")
+            lines.append(f"REFUSE [{gate}]: {e}")
+            return False, lines
         if dry_run:
             lines.append(f"dry-run: the GS checks, in order, then {gate}'s plan - nothing is measured, "
                          f"nothing is written")
@@ -888,7 +894,15 @@ def run_gate(gate: str, host: str, cfg_path: Path, *, out: Path | None = None, b
                 lines.append("  (the gate would refuse before measuring - the plan below is what a clean run "
                              "would issue)")
             for c in mod.plan(inp, cfg_path, python, Path(out) if out else None):
-                lines.append(f"  plan: {c if isinstance(c, str) else ' '.join(str(x) for x in (c.get('cmd', c) if isinstance(c, dict) else c))}")
+                # (p1-gate-fold NIT-2: a plan step that carries an env - g4's CFG= - must print it, or the dry run
+                #  shows a command that is not the one a run issues; the env-less shapes render exactly as before)
+                if isinstance(c, str):
+                    lines.append(f"  plan: {c}")
+                    continue
+                env = c.get('env') if isinstance(c, dict) else None
+                cmd = c.get('cmd', c) if isinstance(c, dict) else c
+                prefix = (' '.join(f"{k}={v}" for k, v in sorted(env.items())) + ' ') if env else ''
+                lines.append(f"  plan: {prefix}{' '.join(str(x) for x in cmd)}")
             return (not refusals,
                     lines + [f"DRY-RUN: {gate} would {'run' if not refusals else 'refuse before measuring'}"])
         for name, why in refusals:
@@ -1043,13 +1057,34 @@ def main(argv: list) -> int:
                          "the model loaded at the end marks the run \"disturbed\" in the result JSON; the API key is read from KEYFILE and sent as the "
                          "x-api-key header from the file (never on a command line, never in a log); at the end "
                          "nothing is reloaded (the caller does that).  The plan names the G3 and p3_exit paths")
+    ap.add_argument("--health-json", default=None, metavar="FILE",
+                    help="the RUNNING engine's parsed /health JSON, recorded to FILE (the caller that has the "
+                         "server up reads /health and writes it): the over-allocated-engine GS check then runs "
+                         "against the engine's own word - a config edited after the load leaves the engine "
+                         "over-allocated or pin-failed and the file check cannot see it (p3-force UPDATE 1, "
+                         "VER-4); a malformed or missing file refuses before any check runs.  Absent: the check "
+                         "does not run (the config check above covers the file)")
     for mod in GATE_MODULES.values():       # each gate's own options (PLAN item 1's --gate G0|...|G4 surface)
         mod.add_args(ap)
     SM.add_record_args(ap)
     a = ap.parse_args(argv[1:])
+    health = None
+    if a.health_json:
+        # p3-force N2 (nits-checks-141 B3): the check needs the RUNNING engine's /health and no caller passed
+        # it - the CLI seam is this flag, so the check can run from the command line, not only from a caller
+        # that holds the dict in hand.
+        try:
+            health = json.loads(Path(a.health_json).read_text(encoding="utf-8"))
+            if not isinstance(health, dict):
+                raise ValueError("the file is not a JSON object")
+        except (OSError, ValueError) as e:
+            print(f"REFUSE [health-json]: {a.health_json}: {e} - fix: record the RUNNING engine's /health "
+                  f"(the server's /health answers a JSON object; overallocated / pin_failed are its keys) "
+                  f"to a readable file and name it with --health-json", flush=True)
+            return 1
     ok, lines = run_gate(a.gate, a.host, Path(a.config), out=Path(a.out), build_dir=a.build_dir,
                          arms=a.arms, dry_run=a.dry_run, claim_tag_override=a.claim_tag, engine=a.engine,
-                         gate_args=a, hold_unloaded=a.hold_unloaded)
+                         gate_args=a, hold_unloaded=a.hold_unloaded, health=health)
     for ln in lines:
         print(ln, flush=True)
     return 0 if ok else 1

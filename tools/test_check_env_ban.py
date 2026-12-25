@@ -181,6 +181,31 @@ class WriteAndStale(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(EB.main([], root=self.root, allow_path=allow), 0)
 
+    def test_the_success_path_scans_the_tree_once(self):
+        # p2a-settings-toml N3: the old success line re-scanned the whole tree just to print a count; main now
+        # scans once and hands the result to check(), so the count comes from that same pass
+        (self.root / "src").mkdir()
+        (self.root / "src" / "x.cpp").write_text(_cpp_read("ROUNDTRIP"), encoding="utf-8")
+        allow = self.root / "allow.txt"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(EB.main(["--write"], root=self.root, allow_path=allow), 0)   # build the allowlist
+        real_scan, calls = EB.scan, []
+
+        def counting_scan(*a, **k):
+            calls.append(1)
+            return real_scan(*a, **k)
+
+        EB.scan = counting_scan
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = EB.main([], root=self.root, allow_path=allow)
+        finally:
+            EB.scan = real_scan
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 1, f"the tree was scanned {len(calls)} times on a clean pass - should be once")
+        self.assertIn("1 reads", out.getvalue())          # the count is right, and comes from that one scan
+
     def test_stale_pairs_are_reported_not_failed(self):
         # (an empty tree carries none of the real allowlist: every pair is stale - a warning, not a fail)
         new, stale = EB.check(self.root, EB.ALLOW_PATH)

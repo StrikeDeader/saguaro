@@ -245,8 +245,11 @@ int main() {
             }
         }
         CHECK(on_peer == 40 * 4);
-        // the cost: the step's activations to the peer and back, per layer, for the 0.45 share
-        const double per_layer = static_cast<double>(static_cast<uint64_t>(4096.0 * 1 * kPeerHotShare));
+        // the cost: the step's activations to the peer and back, per layer, for the share PLACEMENT moves -
+        // round(8 * 0.45) = 4 of 8 experts, the 0.5 they are (p9-exec-choose N2: the raw 0.45 prices a
+        // placement this code never builds)
+        const double per_layer = static_cast<double>(
+            static_cast<uint64_t>(4096.0 * 1 * static_cast<double>(std::lround(8.0 * kPeerHotShare)) / 8.0));
         const double expect = 2.0 * (per_layer * 40) / (kHostBounceDefaultGbs * 1e9) * 1000.0;
         CHECK(close_to(p.stages[0].cost_ms, expect));
         CHECK(close_to(p.total_cost_ms, expect));

@@ -201,6 +201,130 @@ int main() {
         ROUNDRIP(encode_serr, decode_serr, s, m2.kind == "read_failed" && m2.published && m2.msg == "x");
     }
 
+    // ---- the rest of the schema: every message the schema gives a struct to round-trips --------
+    // (p5-wire-schema N6 / p5-drop-line-protocol N1: the header's claim above covers ALL of them;
+    //  these blocks were missing - Paused, Resumed, Bwait and the rest - so the claim was false.)
+
+    {   // the handshake's two frames: the codec carries the proto, the hash and the k=v tables
+        Hello h; h.proto = 7; h.schema_hash = "sha256:abc123"; h.family = "qfn";
+        h.version = "1.4.2-rc1"; h.build_stamp = "test"; h.caps = Kv{{"images", vb(true)}};
+        ROUNDRIP(encode_hello, decode_hello, h,
+                 m2.proto == 7 && m2.schema_hash == h.schema_hash && m2.family == "qfn" &&
+                 m2.version == "1.4.2-rc1" && m2.build_stamp == "test" && eq_kv(m2.caps, h.caps));
+        HelloAck a; a.proto = 7; a.schema_hash = "sha256:abc123";
+        a.settings = Kv{{"max_context", vi(32768)}, {"turbo", vb(false)}};
+        ROUNDRIP(encode_hello_ack, decode_hello_ack, a,
+                 m2.proto == 7 && m2.schema_hash == a.schema_hash && eq_kv(m2.settings, a.settings));
+    }
+
+    {   // the solo request (no slot) and the picture request admitted into a slot
+        Gen g; g.max_new = 8; g.rank = 3; g.sampling = Kv{{"temperature", vd(0.7)}};
+        g.conv = 7; g.gt = 2; g.tokens = {9, 8};
+        ROUNDRIP(encode_gen, decode_gen, g,
+                 m2.max_new == 8 && m2.rank && *m2.rank == 3 && m2.sampling &&
+                 eq_kv(*m2.sampling, *g.sampling) && m2.conv && *m2.conv == 7 &&
+                 m2.gt && *m2.gt == 2 && m2.tokens == g.tokens);
+        Bgeni bi; bi.slot = 2; bi.max_new = 4; bi.file = "/emb.bin"; bi.tokens = {5, 6};
+        ROUNDRIP(encode_bgeni, decode_bgeni, bi,
+                 m2.slot && *m2.slot == 2 && m2.max_new == 4 && m2.file == "/emb.bin" &&
+                 m2.tokens == bi.tokens && !m2.sampling && !m2.conv && !m2.rank && !m2.gt);
+    }
+
+    {   // the slot commands: stop, yield, the admit switch, the idle park
+        Bstop bs; bs.slot = 5;
+        ROUNDRIP(encode_bstop, decode_bstop, bs, m2.slot == 5);
+        Byield by; by.slot = 6;
+        ROUNDRIP(encode_byield, decode_byield, by, m2.slot == 6);
+        Bq bq; bq.slot = 1; bq.admit = true;
+        ROUNDRIP(encode_bq, decode_bq, bq, m2.slot == 1 && m2.admit);
+        Bidle bd; bd.slot = 3;
+        ROUNDRIP(encode_bidle, decode_bidle, bd, m2.slot == 3);
+    }
+
+    {   // the VRAM reserve (set or, bare, the query) and the picture encoder's lend / reclaim
+        VramTarget vt; vt.reserve_mib = 2048;
+        ROUNDRIP(encode_vram_target, decode_vram_target, vt, m2.reserve_mib && *m2.reserve_mib == 2048);
+        VramTarget bare;   // the query form: no reserve named
+        ROUNDRIP(encode_vram_target, decode_vram_target, bare, !m2.reserve_mib);
+        Vlend vl; vl.mib = 512;
+        ROUNDRIP(encode_vlend, decode_vlend, vl, m2.mib == 512);
+        Vlent ve; ve.free_mib = 4096; ve.cache_mib = 1024;
+        ROUNDRIP(encode_vlent, decode_vlent, ve, m2.free_mib == 4096 && m2.cache_mib == 1024);
+        Vreclaimed vr; vr.cache_mib = 0;
+        ROUNDRIP(encode_vreclaimed, decode_vreclaimed, vr, m2.cache_mib == 0);
+    }
+
+    {   // the load's READY and the read's progress: PP, RESUME, REUSED
+        Ready rd; rd.max_context = 32768; rd.stop = true;
+        ROUNDRIP(encode_ready, decode_ready, rd, m2.max_context == 32768 && m2.stop);
+        Pp pp; pp.done = 100; pp.total = 200; pp.ms = 12.5; pp.rate = 16.0;
+        pp.new_read = 100; pp.read_ms = 12.5; pp.rid = 42; pp.stage_ms = 1.25;
+        ROUNDRIP(encode_pp, decode_pp, pp,
+                 m2.done == 100 && m2.total == 200 && m2.ms == 12.5 && m2.rate && *m2.rate == 16.0 &&
+                 m2.new_read == 100 && m2.read_ms == 12.5 && m2.rid == 42 && m2.stage_ms && *m2.stage_ms == 1.25);
+        Resume rs; rs.reused = 64;
+        ROUNDRIP(encode_resume, decode_resume, rs, m2.reused == 64);
+        Reused ru; ru.tokens_read = 32;
+        ROUNDRIP(encode_reused, decode_reused, ru, m2.tokens_read == 32);
+    }
+
+    {   // the batch slot's end and progress: BDONE, BADM, BRP
+        Bdone bd; bd.slot = 2; bd.produced = 9; bd.finish = "stop"; bd.ms = 123.5;
+        bd.hits = 100; bd.lookups = 110; bd.drafts_accepted = 3; bd.drafts_offered = 5;
+        ROUNDRIP(encode_bdone, decode_bdone, bd,
+                 m2.slot == 2 && m2.produced == 9 && m2.finish == "stop" && m2.ms == 123.5 &&
+                 m2.hits && *m2.hits == 100 && m2.lookups && *m2.lookups == 110 &&
+                 m2.drafts_accepted && *m2.drafts_accepted == 3 && m2.drafts_offered && *m2.drafts_offered == 5);
+        Badm ba; ba.slot = 3; ba.ok = false; ba.reason = "ram";
+        ROUNDRIP(encode_badm, decode_badm, ba,
+                 m2.slot == 3 && !m2.ok && m2.reason && *m2.reason == "ram");
+        Brp br; br.slot = 1; br.pos = 50; br.total = 100; br.mib = 2.5; br.ms = 8.0;
+        br.new_read = 50; br.read_ms = 8.0; br.stage_ms = 0.5;
+        ROUNDRIP(encode_brp, decode_brp, br,
+                 m2.slot == 1 && m2.pos == 50 && m2.total == 100 && m2.mib == 2.5 && m2.ms == 8.0 &&
+                 m2.new_read == 50 && m2.read_ms == 8.0 && m2.stage_ms && *m2.stage_ms == 0.5);
+    }
+
+    {   // YIELDED, FATAL and the two monitor samples: BSTAT, STAT
+        Yielded yl; yl.slot = 4; yl.tokens_read = 77;
+        ROUNDRIP(encode_yielded, decode_yielded, yl, m2.slot == 4 && m2.tokens_read == 77);
+        Fatal ft; ft.msg = "the device state changed";
+        ROUNDRIP(encode_fatal, decode_fatal, ft, m2.msg == ft.msg);
+        Bstat bst; bst.windows = 3; bst.processed_rows = 40; bst.active_rows = 12; bst.elapsed_ms = 999;
+        ROUNDRIP(encode_bstat, decode_bstat, bst,
+                 m2.windows == 3 && m2.processed_rows == 40 && m2.active_rows == 12 && m2.elapsed_ms == 999);
+        Stat st; st.tok_s = 12.5; st.ms_tok = 80.0; st.vram_hit = 0.75; st.ram_fetch = 1.5;
+        st.disk = 0.25; st.promo = 0.0; st.vram_used = 8000; st.vram_slots = 4; st.ram_used = 2048;
+        st.ram_gb = 2.0; st.vram_gb = 8.0; st.disk_gb = 1.5; st.draft_acc = 30; st.draft_off = 50;
+        st.active = 4;
+        ROUNDRIP(encode_stat, decode_stat, st,
+                 m2.tok_s == 12.5 && m2.ms_tok == 80.0 && m2.vram_hit && *m2.vram_hit == 0.75 &&
+                 m2.ram_fetch == 1.5 && m2.disk == 0.25 && m2.promo == 0.0 && m2.vram_used == 8000 &&
+                 m2.vram_slots == 4 && m2.ram_used == 2048 && m2.ram_gb == 2.0 && m2.vram_gb == 8.0 &&
+                 m2.disk_gb == 1.5 && m2.draft_acc == 30 && m2.draft_off == 50 && m2.active == 4);
+    }
+
+    {   // the session save/restore progress: SESSION, SAVED, RESTORED
+        Session se; se.done = 5; se.total = 10;
+        ROUNDRIP(encode_session, decode_session, se, m2.done == 5 && m2.total == 10);
+        Saved sv; sv.entries = 12; sv.bytes = 4096; sv.ms = 33.5;
+        ROUNDRIP(encode_saved, decode_saved, sv, m2.entries == 12 && m2.bytes == 4096 && m2.ms == 33.5);
+        Restored re; re.entries = 12; re.bytes = 4096; re.ms = 21.25;
+        ROUNDRIP(encode_restored, decode_restored, re,
+                 m2.entries == 12 && m2.bytes == 4096 && m2.ms == 21.25);
+    }
+
+    {   // the interim line protocol's pause/resume/wait (ARCH 1.2): BPAUSE, BRESUME, BWAIT
+        Paused pa; pa.slot = 4; pa.cause = "memory"; pa.bytes = 4294967296LL;
+        ROUNDRIP(encode_paused, decode_paused, pa,
+                 m2.slot == 4 && m2.cause == "memory" && m2.bytes == 4294967296LL);
+        Resumed rs; rs.slot = 4; rs.paused_ms = 1500;
+        ROUNDRIP(encode_resumed, decode_resumed, rs, m2.slot == 4 && m2.paused_ms == 1500);
+        Bwait bw; bw.slot = 4; bw.reason = "deadlock_break";
+        ROUNDRIP(encode_bwait, decode_bwait, bw,
+                 m2.slot == 4 && m2.reason == "deadlock_break");
+    }
+
     // ---- bad frames throw wire_error, loudly ----
     {
         auto good = encode_bgen(Bgen{3, 64, std::nullopt, std::nullopt, std::nullopt, std::nullopt, {9, 8}});
@@ -256,6 +380,24 @@ int main() {
         f3.push_back(Bgen::msg_kind);
         f3.insert(f3.end(), str_slot.begin(), str_slot.end()); f3.push_back(0);
         CHECK(throws([&] { decode_bgen(f3); }));
+    }
+
+    // ---- the cap binds ENCODE too (p5-wire-schema N2, p5-fuzz-replay F1) ----
+    // split_frame refuses an over-cap frame on the way in and Python's encode refuses one on the way out, but
+    // C++'s finish_frame - the sink every encode_<name> ends in - had no cap of its own: it built the giant
+    // frame and handed it back.  kMaxFrame is 1<<28, so this allocates just over it once; finish_frame refuses
+    // before it reserves any output, so the payload is the only big allocation, and a frame a run would have
+    // put on the wire is a wire_error instead - while one that fits is still built.
+    {
+        std::vector<uint8_t> over_cap(kMaxFrame, 0);                 // 256 MiB of payload: len = 2 + this
+        auto threw = false;
+        try {
+            finish_frame(Bgen::msg_kind, std::string(), over_cap);
+        } catch (const wire_error&) {
+            threw = true;
+        }
+        CHECK(threw);
+        CHECK(finish_frame(Bgen::msg_kind, "{\"a\":1}", std::vector<uint8_t>{}).size() == 4 + 1 + 7 + 1);
     }
 
     // ---- split_frame sees the parts ----

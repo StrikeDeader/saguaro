@@ -177,6 +177,21 @@ int main() {
         CHECK(!plan(f, d, config(131072, 1, 1)).valid);
     }
 
+    // ---- p2-planner L1: ram 0 leaves no proportional node split - a node gets 0, not mul_div's ~0ull ----
+    {
+        // 2 cards, one per node, ram 0 and every node share 0: node_total is 0, so the share of the room
+        // has nothing to divide - each node's capacity is 0 and the node is not ok.  The unguarded mul_div
+        // used to return its ~0ull overflow sentinel here, reporting a node of UINT64_MAX and calling it healthy.
+        const auto f = discrete({8 * GiB, 8 * GiB}, {0, 1}, 0, {0, 0});
+        const auto d = demand(0, 0, 10560);
+        const auto c = config(131072, 2, 2);
+        const auto r = plan(f, d, c);
+        CHECK(!r.valid);
+        CHECK(r.nodes.size() == 2);
+        CHECK(r.nodes[0].capacity == 0 && r.nodes[1].capacity == 0);
+        CHECK(!r.nodes[0].ok && !r.nodes[1].ok);
+    }
+
     // ---- CTX-3a's ROCm TTM (ARCH 5.2's third test): TTM 49 GB rejects 60 GB of pinned K/V ----
     {
         // 4 x 1M at 15360 B/token is exactly 60 GiB of pinned K/V; the host has 128 GiB (115.2 after the

@@ -366,8 +366,11 @@ inline PlanResult core(const MachineFacts& facts, const ModelDemand& demand, con
         if (i + 1 == node_bytes.size())
             share = sub_sat(r.host_capacity, allocated);  // the last node takes what is left: the sum is exact
         else {
-            // the node's share of the room (CTX-3a), exactly: the product needs more than 64 bits
-            share = planner_detail::mul_div(r.host_capacity, node_bytes[i], node_total);
+            // the node's share of the room (CTX-3a), exactly: the product needs more than 64 bits.
+            // node_total 0 - ram and every node share 0 - has no proportional split to make, so the
+            // node gets nothing rather than mul_div's ~0ull overflow sentinel posing as a capacity
+            // (p2-planner L1: a hand-written fixture with ram 0 used to report a node of UINT64_MAX)
+            share = node_total ? planner_detail::mul_div(r.host_capacity, node_bytes[i], node_total) : 0;
             allocated += share;
         }
         r.nodes[i].capacity = share;

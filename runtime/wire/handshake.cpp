@@ -48,7 +48,9 @@ HelloAck check_hello_ack(const std::vector<uint8_t>& frame) {
     try {
         m = decode_hello_ack(frame);
     } catch (const wire_error& e) {
-        throw handshake_error(std::string("handshake refused: the first frame is not a hello_ack: ") + e.what());
+        // (p5-handshake N1: the ack is the second frame - what the engine reads after its hello - and the
+        //  refusal names it as such; it used to say "first frame" for the second one)
+        throw handshake_error(std::string("handshake refused: the second frame is not a hello_ack: ") + e.what());
     }
     if (m.proto != (uint32_t) proto) {
         throw handshake_error("handshake refused: proto mismatch (engine " + std::to_string((uint32_t) proto)

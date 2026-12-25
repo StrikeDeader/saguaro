@@ -66,9 +66,11 @@ Every check is BUILT from what exists, called and never copied:
   g4-smoke      answer / stream / thinking / tool / parallel / drafting - tools/release_gate.py's served-smoke
                 step (tools/qwen4/served_smoke.py).
   step-overhead the PERF-9 hot-path budget's CI micro-benchmark - ctest -R '^step_overhead$' in the install's
-                OWN engine build, picked the way saguaro.sh's setup builds it (the config's backend: CUDA
-                build/qfn, HIP build-hip/qfn, Metal build-metal; --build-dir still overrides - 12-19/20: the
-                default build/ was wrong on mortar, whose install builds into build-hip).  CPU only, gpu::fake;
+                OWN top build folder, picked the way saguaro.py's setup builds the top project (the config's
+                backend: CUDA build, HIP build-hip, Metal build-metal, Intel build-sycl; --build-dir still
+                overrides - 12-19/20: the default build/ was wrong on mortar, whose install builds into
+                build-hip; p3-exit-kit-defaults 1,2: the test is registered in the top-level CMakeLists.txt,
+                never in the engine's <BUILD>/qfn subfolder).  CPU only, gpu::fake;
                 Release-only target, so a build without it fails the check naming --build-dir - a budget the
                 tree cannot show is not a pass.
   mu1-reconcile, arena-regrow   (the Mac only) the MU-1 reconcile at quiet points (PLAN-p3-mu1-quiet-point;
@@ -211,12 +213,13 @@ METRIC_REQUIRED = ("saguaro_grow_stall_total", "saguaro_step_host_seconds_decode
                    "saguaro_step_host_seconds_prefill")
 METRIC_RECORDED = ("saguaro_quiet_wait_seconds", "saguaro_return_after_give_total")
 # The step-overhead check's build-dir pick (12-19/20: the default build/ was wrong on mortar, whose install is
-# HIP and builds into build-hip): the install's OWN engine build, the way saguaro.sh's setup builds it -
-# saguaro.py's BUILD per the config's backend ({"hip": "build-hip", "metal": "build-metal"}, else "build")
-# with the QFN engine in its own <BUILD>/qfn folder (CUDA build/qfn, HIP build-hip/qfn); the plan names
-# Metal's build-metal.  --build-dir still overrides.
-BUILD_DIR_BY_BACKEND = {"hip": "build-hip/qfn", "metal": "build-metal"}
-BUILD_DIR_DEFAULT = "build/qfn"
+# HIP and builds into build-hip; p3-exit-kit-defaults 1,2: the engine's <BUILD>/qfn subfolder was wrong too -
+# step_overhead is registered in the TOP build folder (CMakeLists.txt's add_test under MAYA_BUILD_TESTS +
+# Release), never in the engine's subfolder, so the pick is saguaro.py's own BUILD per the config's backend
+# ({"hip": "build-hip", "metal": "build-metal", "intel": "build-sycl"}, else "build" - select_build_backend's
+# map), the folder the top project's Release test build writes its tests into.  --build-dir still overrides.
+BUILD_DIR_BY_BACKEND = {"hip": "build-hip", "metal": "build-metal", "intel": "build-sycl"}
+BUILD_DIR_DEFAULT = "build"
 # The Mac scenarios the manager's --mac-scenario script runs.  mu1-reconcile is NOT one of them any more: its
 # quiet-point method is the tool's own now (PLAN-p3-mu1-quiet-point - _mu1_scenario_script generates it), and
 # it does not share the sampler with arena-regrow (whose verdict is the arena growing back off the engine log,
@@ -407,12 +410,14 @@ def _metrics_script(host: str, a) -> str:
 
 
 def _step_overhead_script(a) -> str:
-    """The step_overhead check: ctest -R '^step_overhead$' in the install's OWN engine build (the PERF-9
-    budget's CI micro-benchmark - CPU only, gpu::fake, fails at 2x the ARCH 2.4 bar).  The build dir is
-    picked the way saguaro.sh's setup builds it: the install's config's backend maps to the engine's build
-    folder (BUILD_DIR_BY_BACKEND - CUDA build/qfn, HIP build-hip/qfn, Metal build-metal); --build-dir still
-    overrides.  A Release-only target: a build without it (ctest's rc 8, no tests run) fails the check naming
-    --build-dir - a budget the tree cannot show is not a pass."""
+    """The step_overhead check: ctest -R '^step_overhead$' in the install's OWN top build folder (the PERF-9
+    budget's CI micro-benchmark - CPU only, gpu::fake, fails at 2x the ARCH 2.4 bar).  step_overhead is
+    registered in the TOP-level CMakeLists.txt (under MAYA_BUILD_TESTS + Release), never in the engine's
+    <BUILD>/qfn subfolder, so the build dir is picked the way saguaro.py's setup builds the top project: the
+    install's config's backend maps to BUILD_DIR_BY_BACKEND (CUDA build, HIP build-hip, Metal build-metal,
+    Intel build-sycl - select_build_backend's own map); --build-dir still overrides.  A Release-only target: a
+    build without it (ctest's rc 8, no tests run) fails the check naming --build-dir - a budget the tree cannot
+    show is not a pass."""
     if a.build_dir:
         bdir = shlex.quote(a.build_dir)
         said = f'echo "no CTest build at $BETA/{a.build_dir} - name the install\'s build dir with --build-dir"\n'
@@ -1112,9 +1117,11 @@ def main(argv=None) -> int:
                                                                        "(release_gate's long-ctx default)")
     ap.add_argument("--longctx-timeout", type=int, default=3600, help="the gm step's one-request timeout")
     ap.add_argument("--build-dir", default=None, help="the install's build dir for the step-overhead check "
-                                                       "(default: the install's own engine build, picked from "
-                                                       "the config's backend - CUDA build/qfn, HIP "
-                                                       "build-hip/qfn, Metal build-metal)")
+                                                        "(default: the install's own top build folder, picked "
+                                                        "from the config's backend - CUDA build, HIP "
+                                                        "build-hip, Metal build-metal, Intel build-sycl: "
+                                                        "step_overhead is registered in the top-level "
+                                                        "CMakeLists.txt, not the engine's <BUILD>/qfn)")
     ap.add_argument("--out", default=OUT_DEFAULT, help=f"where the results files land (default {OUT_DEFAULT})")
     ap.add_argument("--only", default=None, metavar="A,B",
                     help="run only these checks (a re-run after a fix; the earlier run's file keeps the rest)")

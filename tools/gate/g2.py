@@ -47,6 +47,7 @@ NAT_FLOOR = 1e-3                 # p100_kl.py's own floor: noise that small cann
 DS4_SH = "tools/card_tests/ds4_w4a8_kl.sh"
 P100_KL = "tools/card_tests/p100_kl.py"
 DS4_ARMS = "off floor on"        # the floor arm IN the same session (ARCH 15.1's G2 row's ask)
+ROOT = Path(__file__).resolve().parents[2]   # the repo root: the scratch fallback lands here whatever the cwd (p1-gate-fold NIT-4)
 
 
 def add_args(ap):
@@ -136,7 +137,7 @@ def run(inp: dict, *, runner, out: Path | None = None, cfg_path=None, python=Non
             {"cmd": cmd, "exit": p.returncode, "verdict": word,
              "stdout": (p.stdout or "")[-4000:]}
     # the ds4 .sh: all three arms so the floor is this session's own; CFG= is the script's convention
-    folder = Path(out) / "g2" if out else Path("scratch") / "gate-g2"
+    folder = Path(out) / "g2" if out else ROOT / "scratch" / "gate-g2"
     folder.mkdir(parents=True, exist_ok=True)
     cmd = plan(inp, cfg_path, python)[0] + ["--out", str(folder)]
     p = runner(cmd, env={"CFG": str(cfg_path), "ARMS": DS4_ARMS})

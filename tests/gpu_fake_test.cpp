@@ -133,6 +133,22 @@ int main() {
         check(gf::free_host(q) == gf::kSuccess, "free");
     }
 
+    // ---- p1-gpu-fake 2: registered and allocated host memory are kept apart - free_host must not unmap
+    //      a registered buffer (the caller's), and host_unregister must not drop an allocation's mapping
+    {
+        gf::configure(small_vram());
+        void* a = nullptr;
+        check(gf::host_alloc(&a, 4 * M) == gf::kSuccess, "an allocation");
+        std::vector<char> plain(4 * M, 0);
+        check(gf::host_register(plain.data(), 4 * M) == gf::kSuccess, "a registration");
+        check(gf::free_host(plain.data()) == gf::kErrorInvalidValue,
+              "free_host refuses a registered buffer - the fake never mapped it");
+        check(gf::host_unregister(a) == gf::kErrorInvalidValue,
+              "host_unregister refuses an allocation - freeing it is how that goes away");
+        check(gf::host_unregister(plain.data()) == gf::kSuccess, "the registered buffer unregisters");
+        check(gf::free_host(a) == gf::kSuccess, "the allocation frees");
+    }
+
     // ---- timed no-op kernels: the launch costs wall clock and computes nothing
     {
         gf::Config c = small_vram();
@@ -235,6 +251,23 @@ int main() {
         check(gf::vmm_address_free(va, 16 * M) == gf::kSuccess, "free the addresses");
         size_t free_b = 0, total_b = 0;
         check(gf::mem_get_info(&free_b, &total_b) == gf::kSuccess && free_b == 16 * M, "the card is whole again");
+    }
+
+    // ---- p1-gpu-fake 3: a mapping may not run past its physical chunk (the range can have the room)
+    {
+        gf::Config c = small_vram();
+        c.vram_bytes = 16 * M;
+        gf::configure(c);
+        uint64_t va = 0;
+        check(gf::vmm_address_reserve(&va, 16 * M) == gf::kSuccess, "reserve");
+        uint64_t h = 0;
+        check(gf::vmm_create(&h, 8 * M) == gf::kSuccess, "an 8 MiB chunk");
+        check(gf::vmm_map(va, 8 * M, 0, h) == gf::kSuccess, "the whole chunk maps at offset 0");
+        check(gf::vmm_map(va, 8 * M, 4 * M, h) == gf::kErrorInvalidValue,
+              "offset 4 MiB + 8 MiB runs past an 8 MiB chunk: refused though the range has room");
+        check(gf::vmm_map(va, 16 * M, 0, h) == gf::kErrorInvalidValue, "16 MiB into an 8 MiB chunk: refused");
+        check(gf::vmm_release(h) == gf::kSuccess, "release");
+        check(gf::vmm_address_free(va, 16 * M) == gf::kSuccess, "free the addresses");
     }
 
     // ---- the shim: the runtime names the engines' memory code calls, on the fake

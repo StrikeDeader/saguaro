@@ -42,8 +42,11 @@ public:
         mu_.lock();
     }
     bool try_lock() {
-        locks().fetch_add(1, std::memory_order_relaxed);
-        return mu_.try_lock();
+        if (mu_.try_lock()) {                 // (p3-step-overhead 1: a failed try_lock is not an acquisition)
+            locks().fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
     }
     void unlock() { mu_.unlock(); }
 

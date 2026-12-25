@@ -2844,7 +2844,7 @@ if(MAYA_BUILD_TESTS)
       src/gpu/fake runtime/mem/include runtime/conv/include runtime/sched/include
       ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_definitions(step_overhead PRIVATE SAGUARO_MEM_LEDGER_TEST_HOOKS=1)
-    target_link_libraries(step_overhead PRIVATE maya_gpu_fake maya_warnings)
+    target_link_libraries(step_overhead PRIVATE maya_gpu_fake maya_warnings Threads::Threads)
     add_test(NAME step_overhead COMMAND step_overhead)
     set_tests_properties(step_overhead PROPERTIES TIMEOUT 300)
   endif()

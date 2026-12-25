@@ -287,6 +287,13 @@ int main() {
         auto in = t.input(99, true, 100.0);
         check(!sched::pick_victim(in).has_value(), "no grower in the table: no victim");
     }
+    {
+        Table t;  // the table is NOT exhausted: displacement is MEM-7 step (8), it waits for the table
+        t.rows = {conv(1, 5, 0.0), conv(2, 3, 1.0)};
+        auto in = t.input(1, false, 100.0);   // a lower rank exists, but the table still has bytes
+        check(!sched::pick_victim(in).has_value(),
+              "a lower rank is not displaced while the give-way table still has bytes (p3-displace-policy N1)");
+    }
 
     // ---- pick_victim: lowest rank first, then the most recently admitted (SCHED-9) -----------
     {

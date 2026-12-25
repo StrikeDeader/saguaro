@@ -17,13 +17,17 @@ Inputs (--gate G0):
 
 The measurement calls objcopy (one section at a time, sha256 of the extracted bytes) and cuobjdump (the kernel
 list); neither is copied here.  A missing section records None and fails the rule - a build without .nv_fatbin is
-not build-identical to one with it.  The kernel list is `cuobjdump --list-elf`'s output, whitespace-normalised,
-sorted, compared line for line (the fatbin's embedded modules' names; on a HIP build the manager points
-SAGUARO_G0_KERNEL_CMD at the right lister - the seam is the module's KERNEL_CMD).
+not build-identical to one with it, and a section missing on BOTH sides fails too (objcopy exits 0 with an empty
+file for a section that is not there, so an empty extraction records None; p1-gate-fold MEDIUM-1).  A failed
+kernel lister records null and fails the rule the same way - two unmeasured sides are not two equal ones.  The
+kernel list is `cuobjdump --list-elf`'s output, whitespace-normalised, sorted, compared line for line (the fatbin's
+embedded modules' names; on a HIP build the manager points SAGUARO_G0_KERNEL_CMD at the right lister - the seam is
+the module's KERNEL_CMD).
 
 The recorded comparison (the --g0-cmp-json shape, and what the result JSON's "measure" carries):
-  {"base": {"sections": {".text": "<sha256>|null", ...}, "kernels": ["...", ...]},
+  {"base": {"sections": {".text": "<sha256>|null", ...}, "kernels": ["...", ...]|null},
    "cand": {"sections": {...}, "kernels": [...]}}
+(null: the section is not in the binary / the lister failed - both fail the rule, on either side.)
 
 Pass rule (pure, `pass_rule`): every compared section present on both sides with equal sha256, and the two kernel
 lists equal.  Any difference fails and names the first one.
@@ -93,7 +97,7 @@ def section_sha(runner, binary: Path, section: str, tmp: Path) -> str | None:
     and the verdict claims byte-equal (int-14a H2 / p1-gate-fold MEDIUM-1)."""
     dest = tmp / f"{binary.name}.{section.strip('.').replace('/', '_')}.bin"
     p = runner(["objcopy", "-O", "binary", f"--only-section={section}", str(binary), str(dest)])
-    if p.returncode != 0:
+    if p.returncode != 0 or not dest.is_file() or dest.stat().st_size == 0:
         return None
     data = dest.read_bytes()
     if not data:
@@ -101,11 +105,13 @@ def section_sha(runner, binary: Path, section: str, tmp: Path) -> str | None:
     return hashlib.sha256(data).hexdigest()
 
 
-def kernels(runner, binary: Path) -> list:
-    """The kernel list: the lister's output, whitespace-normalised, non-empty lines, sorted."""
+def kernels(runner, binary: Path) -> list | None:
+    """The kernel list: the lister's output, whitespace-normalised, non-empty lines, sorted; None when the
+    lister fails (p1-gate-fold MEDIUM-1: a lister failing on BOTH sides used to compare equal as
+    "0 kernel entries equal" - an unmeasured side is not a matching one)."""
     p = runner(list(kernel_cmd()) + [str(binary)])
     if p.returncode != 0:
-        return []
+        return None
     return sorted(ln.strip() for ln in (p.stdout or "").splitlines() if ln.strip())
 
 
@@ -143,7 +149,10 @@ def pass_rule(rec: dict) -> tuple:
                            f"build-identical to one with it")
         if b != c:
             return False, f"section {s} differs (base {b[:12]} vs candidate {c[:12]}) - the move changed code"
-    bk, ck = rec["base"].get("kernels") or [], rec["cand"].get("kernels") or []
+    bk, ck = rec["base"].get("kernels"), rec["cand"].get("kernels")
+    if bk is None or ck is None:
+        return False, (f"the kernel list is missing on the {'base' if bk is None else 'candidate'} side - "
+                       f"the lister did not answer, so the kernel lists are not known equal")
     if sorted(bk) != sorted(ck):
         only_b = sorted(set(bk) - set(ck))
         only_c = sorted(set(ck) - set(bk))

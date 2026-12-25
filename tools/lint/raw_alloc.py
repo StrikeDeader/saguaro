@@ -13,9 +13,10 @@ not count, and the route's own routed_cudaMalloc does not match (the lookbehind 
 character before the token).  Frees are not flagged: the route pairs them through its tracked
 pointers, and a raw free of someone else's pointer is a pass-through by design.
 
-Scope: engines/ - the plan's lint fails on a raw allocation in engines/qfn, and the allowlist is for
-the other engines at their P7 ports.  runtime/mem is the ledger's own home ("outside mem/", ARCH
-5.1) and is not scanned.
+Scope: engines/ and src/ - the plan's lint fails on a raw allocation in engines/qfn, and the
+allowlist is for the other engines at their P7 ports: the src/ family trees join it there, each
+entry naming the P7 unit that routes the family's allocations through the ledger.  runtime/mem is
+the ledger's own home ("outside mem/", ARCH 5.1) and is not scanned.
 
 Exempt by design - the ledger's boundary, not allowlist entries (engines/qfn left the allowlist in
 P2, so an entry here would contradict MEM-1's "only shrinks"):
@@ -23,6 +24,9 @@ P2, so an entry here would contradict MEM-1's "only shrinks"):
   engines/qfn/include/saguaro_qfn/platform/hip_compat/  the name mapping itself (ARCH 14 / 17.1)
   engines/qfn/metal/                               the Metal project: its own backend (ARCH 17.1)
   engines/qfn/third_party/                         vendored code
+  src/gpu/fake/compat/                             the fake backend's own CUDA-name surface: the
+                                                   declarations and the definitions, not call sites
+                                                   (the hip_compat/ reasoning, ARCH 17.1)
 
 The expiring allowlist (MEM-1, SPEC 12-15 S-2, D-039): tools/lint/raw_alloc_allow.txt, one entry
 per line, path<TAB>phase<TAB>reason, where the phase is the milestone that removes the entry.  The
@@ -45,12 +49,13 @@ EXEMPT_DIRS = (
     "engines/qfn/include/saguaro_qfn/platform/hip_compat/",
     "engines/qfn/metal/",
     "engines/qfn/third_party/",
+    "src/gpu/fake/compat/",
 )
 EXEMPT_FILES = (
     "engines/qfn/include/saguaro_qfn/core/mem_route.hpp",
 )
 EXTS = (".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hh", ".hpp", ".mm", ".m")
-SCAN_DIR = "engines"
+SCAN_DIRS = ("engines", "src")
 
 _TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_])(" + "|".join(sorted(TOKENS, key=len, reverse=True)) + r")\s*\(")
@@ -148,37 +153,38 @@ class Allow:
 
 
 def scan(root, allow):
-    """Every raw allocation call under root/engines/ that is not exempt and not allowlisted."""
-    engines = os.path.join(root, SCAN_DIR)
+    """Every raw allocation call under root/engines/ and root/src/ that is not exempt and not allowlisted."""
     violations = []
-    if not os.path.isdir(engines):
-        return violations
-    for dirpath, dirnames, filenames in os.walk(engines):
-        rel_dir = os.path.relpath(dirpath, root).replace(os.sep, "/")
-        dirnames[:] = sorted(d for d in dirnames if rel_dir + "/" + d + "/" not in EXEMPT_DIRS)
-        for fn in sorted(filenames):
-            if not fn.endswith(EXTS):
-                continue
-            rel = fn if rel_dir == SCAN_DIR else rel_dir + "/" + fn
-            if rel in EXEMPT_FILES or allow.covers(rel):
-                continue
-            path = os.path.join(dirpath, fn)
-            try:
-                with open(path, encoding="utf-8", errors="replace") as f:
-                    text = f.read()
-            except OSError:
-                continue
-            mask = code_mask(text)
-            # blank the non-code, but keep the newlines so line numbers stay true
-            masked = "".join(c if m else ("\n" if c == "\n" else " ") for c, m in zip(text, mask))
-            for mo in _TOKEN_RE.finditer(masked):
-                line = text.count("\n", 0, mo.start()) + 1
-                violations.append((rel, line, mo.group(1)))
+    for scan_dir in SCAN_DIRS:
+        base = os.path.join(root, scan_dir)
+        if not os.path.isdir(base):
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            rel_dir = os.path.relpath(dirpath, root).replace(os.sep, "/")
+            dirnames[:] = sorted(d for d in dirnames if rel_dir + "/" + d + "/" not in EXEMPT_DIRS)
+            for fn in sorted(filenames):
+                if not fn.endswith(EXTS):
+                    continue
+                rel = fn if rel_dir == scan_dir else rel_dir + "/" + fn
+                if rel in EXEMPT_FILES or allow.covers(rel):
+                    continue
+                path = os.path.join(dirpath, fn)
+                try:
+                    with open(path, encoding="utf-8", errors="replace") as f:
+                        text = f.read()
+                except OSError:
+                    continue
+                mask = code_mask(text)
+                # blank the non-code, but keep the newlines so line numbers stay true
+                masked = "".join(c if m else ("\n" if c == "\n" else " ") for c, m in zip(text, mask))
+                for mo in _TOKEN_RE.finditer(masked):
+                    line = text.count("\n", 0, mo.start()) + 1
+                    violations.append((rel, line, mo.group(1)))
     return violations
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="MEM-1 / ARCH 5.1: no raw allocation in engines/ outside the ledger's boundary")
+    ap = argparse.ArgumentParser(description="MEM-1 / ARCH 5.1: no raw allocation in engines/ or src/ outside the ledger's boundary")
     ap.add_argument("repo", nargs="?", default=None,
                     help="repo root (default: the repo this script lives in)")
     ap.add_argument("--allowlist", default=None,
@@ -197,7 +203,7 @@ def main(argv=None):
         print(f"{rel}:{line}: raw {tok}(...) - MEM-1: the ledger makes the allocations "
               f"(engines/qfn routes through strata::mem_route, runtime/mem is its home)")
     if violations:
-        print(f"raw_alloc: {len(violations)} raw allocation call(s) under engines/ - route them "
+        print(f"raw_alloc: {len(violations)} raw allocation call(s) under engines/ and src/ - route them "
               f"(see engines/qfn/include/saguaro_qfn/core/mem_route.hpp) or allowlist them "
               f"(tools/lint/raw_alloc_allow.txt: path<TAB>phase<TAB>reason)")
         return 1

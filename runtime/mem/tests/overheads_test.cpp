@@ -134,8 +134,11 @@ int main() {
         check(meter.samples().size() == 1, "one sample");
         check(meter.samples()[0].kind == OverheadKind::driver_context && meter.samples()[0].dev == 0 &&
               meter.samples()[0].bytes == 256 * MIB, "the sample carries the delta");
-        check(has_row(led.table(), 0, "driver_context", 256 * MIB), "the ledger keeps the named row");
-        check(overheads_sum(led.table(), 0) == 256 * MIB, "the view's overheads sum");
+        Table t1 = led.table();
+        check(has_row(t1, 0, "driver_context", 256 * MIB), "the ledger keeps the named row");
+        check(overheads_sum(t1, 0) == 256 * MIB, "the view's overheads sum");
+        check(overheads_field(t1, 0) == overheads_sum(t1, 0),
+              "the ledger's own overheads total is the rows' sum (p2-overheads N2)");
     }
 
     {   // the engine's whole load, in order, across two devices: every kind measured, per-device sums
@@ -169,6 +172,8 @@ int main() {
         Table t = led2.table();
         check(overheads_sum(t, 0) == (300 + 64 + 32 + 16) * MIB, "dev 0's overheads sum");
         check(overheads_sum(t, 1) == (300 + 128 + 8) * MIB, "dev 1's overheads sum");
+        check(overheads_field(t, 0) == overheads_sum(t, 0) && overheads_field(t, 1) == overheads_sum(t, 1),
+              "the ledger's own overheads total is the rows' sum on both devices (p2-overheads N2)");
         check(has_row(t, 0, "blas_ws", 64 * MIB) && has_row(t, 0, "graph_pool", 32 * MIB) &&
               has_row(t, 0, "vision_tower", 16 * MIB), "dev 0 keeps its names");
         check(has_row(t, 1, "comm", 128 * MIB) && has_row(t, 1, "drafter", 8 * MIB), "dev 1 keeps its names");

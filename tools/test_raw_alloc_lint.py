@@ -2,10 +2,12 @@
 """tools/test_raw_alloc_lint.py - the MEM-1 / ARCH 5.1 raw-alloc lint (tools/lint/raw_alloc.py).
 
 The lint passes on the repo (engines/qfn left the allowlist in P2: every allocation goes through
-strata::mem_route), a synthetic raw call under a synthetic root fails it, the expiring allowlist
-turns a failure into a pass (file or directory entry) and a malformed entry is an error, comments,
-strings, char literals, decltype pointers and the route's own routed_* spellings never count, and
-ARCH 5.1's seven tokens are all in the list.  CPU only, no GPU, no engine.
+strata::mem_route; the src/ family trees hold their P7-port allowlist entries), a synthetic raw call
+under engines/ or under src/ of a synthetic root fails it, the expiring allowlist turns a failure
+into a pass (file or directory entry) and a malformed entry is an error, comments, strings, char
+literals, decltype pointers and the route's own routed_* spellings never count, the fake backend's
+own CUDA-name surface (src/gpu/fake/compat/) is exempt by design, and ARCH 5.1's seven tokens are
+all in the list.  CPU only, no GPU, no engine.
 """
 import os
 import subprocess
@@ -58,6 +60,27 @@ class RawAllocLintTest(unittest.TestCase):
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             self.assertIn("engines/other/src/x.cpp:2", r.stdout)
             self.assertIn("cudaMalloc", r.stdout)
+
+    def test_synthetic_violation_under_src_fails(self):
+        # p7-ling N3 and friends: the lint used to scan engines/ only, so a raw call under src/
+        # never showed and the check passed wrongly on it.
+        with tempfile.TemporaryDirectory() as t:
+            write(t, "src/newdir/x.cpp", "void f() { void* p;\n  cudaHostAlloc(&p, 8, 0);\n}\n")
+            r = run_lint(t, os.path.join(t, "missing.txt"))
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("src/newdir/x.cpp:2", r.stdout)
+            self.assertIn("cudaHostAlloc", r.stdout)
+
+    def test_fake_backend_compat_is_exempt_by_design(self):
+        # src/gpu/fake/compat/ declares and defines the CUDA names for the fake backend - the
+        # hip_compat/ reasoning (ARCH 17.1): the name mapping itself, not call sites.
+        with tempfile.TemporaryDirectory() as t:
+            write(t, "src/gpu/fake/compat/cuda_compat.cpp",
+                  "cudaError_t cudaMalloc(void** devPtr, unsigned long long size);\n"
+                  "cudaError_t cudaHostAlloc(void** p, unsigned long long s, unsigned f) {\n"
+                  "  (void) devPtr; (void) p; (void) s; (void) f; return 0;\n}\n")
+            r = run_lint(t, os.path.join(t, "missing.txt"))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_file_entry_allows(self):
         with tempfile.TemporaryDirectory() as t:

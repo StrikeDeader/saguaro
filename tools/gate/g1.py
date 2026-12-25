@@ -56,6 +56,7 @@ RULE = ("G1 greedy-identical: the fixed prompt set (short, 32K, 120K, picture) a
 PROMPTS = ("short", "32k", "120k", "picture")     # the fixed greedy prompt set (ARCH 15.1's G1 row)
 BATCH = "tools/card_tests/p40_repeatability.py"   # the batch (called, never copied)
 REPORT = "tools/card_tests/p40_repeatability_report.py"
+ROOT = Path(__file__).resolve().parents[2]   # the repo root: the scratch fallback lands here whatever the cwd (p1-gate-fold NIT-4)
 
 
 def add_args(ap):
@@ -83,7 +84,7 @@ def inputs(cfg: dict, host: str, *, engine: str, build_dir: Path, out: Path | No
         if not p.is_file():
             raise ValueError(f"--g1-runs-jsonl {judge} is not a file - fix: point it at the batch's runs.jsonl")
         return {"mode": "judge", "runs_jsonl": p}
-    return {"mode": "run", "config": None,          # filled by run_gate with the config path it loaded
+    return {"mode": "run",
             "host": host,                            # the batch's card rule: GPU 1 only on Paul's box, else the config's
             "runs": getattr(a, "g1_runs", None), "maxt": getattr(a, "g1_maxt", None),
             "arms": getattr(a, "g1_arms", "") or "",
@@ -142,7 +143,7 @@ def run(inp: dict, *, runner, out: Path | None = None, cfg_path=None, python=Non
         runs = _report_module().load_runs(inp["runs_jsonl"])
         ok, detail = judge(runs)
         return ok, detail, {"runs_jsonl": str(inp["runs_jsonl"]), "lines": len(runs)}
-    folder = Path(out) / "g1" if out else Path("scratch") / "gate-g1"
+    folder = Path(out) / "g1" if out else ROOT / "scratch" / "gate-g1"
     folder.mkdir(parents=True, exist_ok=True)
     inp = dict(inp, out=str(folder))
     cmd = plan(inp, cfg_path)[0]

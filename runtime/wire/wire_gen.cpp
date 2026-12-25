@@ -2602,6 +2602,9 @@ RawHeader split_frame(const std::vector<uint8_t>& buf) {
 std::vector<uint8_t> finish_frame(uint8_t kind, const std::string& header_json,
                                   const std::vector<uint8_t>& payload) {
     const uint32_t len = (uint32_t) (1 + header_json.size() + 1 + payload.size());
+    // the cap binds ENCODE too, as it binds split_frame (decode) and Python's encode - refuse before any output
+    // is built, so an over-cap message is a wire_error and never a giant frame on the wire (p5-wire-schema N2)
+    if (len > kMaxFrame) throw wire_error("frame: " + std::to_string(len) + " bytes over the cap");
     std::vector<uint8_t> out;
     out.reserve(5 + header_json.size() + 1 + payload.size());
     put_u32(out, len);

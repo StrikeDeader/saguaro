@@ -137,16 +137,24 @@ public:
 
     CommKind kind() const override { return CommKind::Nvlink; }
 
+    // (p9-exec-comm N2: 0 bytes is the no-op that succeeds on every link - NullComm's "nothing to move",
+    //  PeerComm's and HostBounceComm's bytes==0 - so it answers true before the backend, whose count_of
+    //  refuses 0 elements and would answer false; a nonzero size that is not a multiple of the dtype is
+    //  still the backend's refusal)
     bool all_reduce(Stream s, Buffer buf, size_t bytes, DType dt) override {
+        if (bytes == 0) return true;
         return backend_->all_reduce(comm_, buf, buf, bytes, dt, s) == 0;   // in place: NCCL allows send == recv
     }
     bool all_gather(Stream s, Buffer send, Buffer recv, size_t send_bytes, DType dt) override {
+        if (send_bytes == 0) return true;
         return backend_->all_gather(comm_, send, recv, send_bytes, dt, s) == 0;
     }
     bool send(Stream s, int peer, Buffer buf, size_t bytes) override {
+        if (bytes == 0) return true;
         return backend_->send(comm_, peer, buf, bytes, dt_, s) == 0;
     }
     bool recv(Stream s, int peer, Buffer buf, size_t bytes) override {
+        if (bytes == 0) return true;
         return backend_->recv(comm_, peer, buf, bytes, dt_, s) == 0;
     }
 

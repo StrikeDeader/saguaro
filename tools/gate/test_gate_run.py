@@ -915,6 +915,53 @@ class GateTest(unittest.TestCase):
         self.assertIn("REFUSE [gpu claim]", buf.getvalue())
         self.assertFalse(out.exists())
 
+    # ---------------------------------------------------------------- p3-force N2 (nits-checks-141 B3): the CLI's health seam
+    def test_main_health_json_runs_the_over_allocated_check(self):
+        # the check needed the RUNNING engine's /health and no caller passed it - it never ran; --health-json
+        # is the command line's seam, and an overallocated engine refuses over a clean config file.
+        self.write_build(marker=THIS, stamp=THIS)
+        self.status.write_text(f"CLAIM {G.claim_tag('somebox')}: cli test\n")
+        hf = WORK / "health-over.json"
+        hf.write_text(json.dumps({"overallocated": True}))
+        out = WORK / "cli-out"
+        with self.fake_status_file(), contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc = G.main(["tools/gate/run.py", "--gate", "GS", "--host", "somebox",
+                         "--config", str(self.make_config()), "--build-dir", str(self.build),
+                         "--out", str(out), "--health-json", str(hf)])
+        self.assertEqual(rc, 1)
+        self.assertIn("REFUSE [over-allocated engine]", buf.getvalue())
+        self.assertFalse(out.exists())
+
+    def test_main_health_json_clean_passes_and_records_the_check(self):
+        self.write_build(marker=THIS, stamp=THIS)
+        self.status.write_text(f"CLAIM {G.claim_tag('somebox')}: cli test\n")
+        hf = WORK / "health-ok.json"
+        hf.write_text(json.dumps({"overallocated": False, "pin_failed": False}))
+        out = WORK / "cli-out"
+        with self.fake_status_file(), contextlib.redirect_stdout(io.StringIO()) as buf:
+            rc = G.main(["tools/gate/run.py", "--gate", "GS", "--host", "somebox",
+                         "--config", str(self.make_config()), "--build-dir", str(self.build),
+                         "--out", str(out), "--health-json", str(hf)])
+        self.assertEqual(rc, 0, buf.getvalue())
+        result = json.loads((out / f"gate-GS-somebox-{G.config_hash(self.make_config())}.json").read_text())
+        self.assertIn("over-allocated engine", [c["name"] for c in result["checks"]])
+
+    def test_main_health_json_malformed_or_missing_refuses_with_the_fix(self):
+        self.write_build(marker=THIS, stamp=THIS)
+        self.status.write_text(f"CLAIM {G.claim_tag('somebox')}: cli test\n")
+        bad = WORK / "health-bad.json"
+        bad.write_text("[1, 2]")                     # a JSON object is what /health answers
+        out = WORK / "cli-out"
+        for path in (bad, WORK / "health-gone.json"):
+            with self.fake_status_file(), contextlib.redirect_stdout(io.StringIO()) as buf:
+                rc = G.main(["tools/gate/run.py", "--gate", "GS", "--host", "somebox",
+                             "--config", str(self.make_config()), "--build-dir", str(self.build),
+                             "--out", str(out), "--health-json", str(path)])
+            self.assertEqual(rc, 1)
+            self.assertIn("REFUSE [health-json]", buf.getvalue())
+            self.assertIn("fix:", buf.getvalue())
+            self.assertFalse(out.exists())
+
     def test_resolve_build_dir(self):
         cfg = fake_cfg()
         self.assertEqual(G.resolve_build_dir(cfg, str(self.build)), self.build)

@@ -83,6 +83,7 @@ CPP_DIR_RULES = (
     ("engines/qfn/src/artifact/", "artifact"),
     ("include/saguaro/", "runtime"),
     ("src/", "runtime"),
+    ("runtime/", "runtime"),
     ("engines/qfn/", "runtime"),
 )
 
@@ -129,7 +130,7 @@ CPP_INCLUDE_ROOTS = ("include/", "engines/qfn/include/", "src/", "engines/qfn/sr
 FALLBACK_DIRS = ("src/", "include/", "engines/qfn/src/", "engines/qfn/include/")
 
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
-PY_IMPORT_RE = re.compile(r"^\s*import\s+([A-Za-z_][A-Za-z0-9_.]*)")
+PY_IMPORT_RE = re.compile(r"^\s*import\s+(.+)$")
 PY_FROM_RE = re.compile(r"^\s*from\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\b")
 
 
@@ -196,6 +197,10 @@ def build_module_registry(root: Path):
         reg.setdefault(p.stem, "root")
     tools_dir = root / "tools"
     if tools_dir.is_dir():
+        # The folder's own head name is a module too: `import tools.x` and
+        # `from tools import x` (serve/test_*.py do both) used to resolve to
+        # nothing because only the names *under* tools/ were registered.
+        reg.setdefault("tools", "tools")
         for p in sorted(tools_dir.glob("*.py")):
             reg.setdefault(p.stem, "tools")
         for d in sorted(tools_dir.iterdir()):
@@ -300,19 +305,30 @@ def scan_py(root: Path, result: ScanResult):
         if layer is None:
             continue
         for lineno, line in enumerate(read_text(root / rel), 1):
-            m = PY_IMPORT_RE.match(line) or PY_FROM_RE.match(line)
-            if not m:
+            mi = PY_IMPORT_RE.match(line)
+            mf = None if mi else PY_FROM_RE.match(line)
+            if mi:
+                # `import a, b` and `import a as x, b`: every name on the line
+                # is a module this file imports, not just the first one.
+                names = []
+                for part in mi.group(1).split("#", 1)[0].split(","):
+                    tok = part.strip().split()
+                    if tok and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", tok[0]):
+                        names.append(tok[0])
+            elif mf:
+                names = [mf.group(1)]
+            else:
                 continue
-            result.imports_seen += 1
-            name = m.group(1)
-            head = name.split(".", 1)[0]
-            mlayer = registry.get(head)
-            if mlayer is None:
-                continue    # stdlib or third-party: not this tree's layering
-            result.imports_in_tree += 1
-            if mlayer not in PY_ALLOWED[layer]:
-                result.violations.append(
-                    Violation("import", layer, mlayer, rel, lineno, name))
+            for name in names:
+                result.imports_seen += 1
+                head = name.split(".", 1)[0]
+                mlayer = registry.get(head)
+                if mlayer is None:
+                    continue    # stdlib or third-party: not this tree's layering
+                result.imports_in_tree += 1
+                if mlayer not in PY_ALLOWED[layer]:
+                    result.violations.append(
+                        Violation("import", layer, mlayer, rel, lineno, name))
 
 
 def scan_tree(root: Path) -> ScanResult:

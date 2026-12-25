@@ -622,7 +622,14 @@ private:
         const double t_s = std::chrono::duration<double>(now.time_since_epoch()).count();
         HostUseFigures f = sample;
         if (f.psi_some_total_us) f.psi_some10 = psi_.push(t_s, *f.psi_some_total_us);   // p40-g1: our beats only
-        swapped_out_ = f.swap_out_total ? swap_out_.push(t_s, *f.swap_out_total) : 0;
+        if (f.swap_out_total) {
+            swapped_out_ = swap_out_.push(t_s, *f.swap_out_total);
+        } else {
+            // (rocm-pressure-swap N1: a failed /proc/vmstat read leaves the window's last sample standing, and
+            //  the next successful push would then count the whole gap - restart the window so it does not)
+            swap_out_.clear();
+            swapped_out_ = 0;
+        }
         HostBars bars;
         bars.floor = cfg_.host_floor;
         bars.swap_out_bar = cfg_.swap_out_bar_bytes;

@@ -320,6 +320,20 @@ void window_driver() {
         check(qout[(size_t) 0].accepted == tw0.accepted, "the window's q row decides like the twin's point mass");
         check(qprefix >= 0 && qprefix <= rows - 1, "the prefix stays in the window");
     }
+
+    // (p8-one-sampler N1: a null qbuf is every row a point mass whatever n_q claims - the row's q pointer is
+    //  never formed on the null base, which was UB and, with a stale n_q, a fault on the garbage pointer that
+    //  verify_row's null check then waved through)
+    {
+        std::vector<VerifyRowOut> nout((size_t) rows);
+        const int nprefix = verify_rows(logits.data(), rows, nv, nullptr, 0, p, drafts.data(), nullptr, rows,
+                                        nullptr, nout.data());
+        check(nprefix == prefix, "a null qbuf with a stale n_q still reads every row a point mass");
+        for (int t = 0; t < rows; ++t)
+            check(nout[(size_t) t].token == out[(size_t) t].token &&
+                      nout[(size_t) t].accepted == out[(size_t) t].accepted,
+                  "the stale-n_q null window answers exactly the n_q = 0 window");
+    }
 }
 
 // ---- 3. the distribution is unchanged (ARCH 8's statistical test, on the CPU) ----

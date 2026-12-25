@@ -166,6 +166,19 @@ def cmake_target_sources(text: str, targets) -> set:
     return found
 
 
+def named_cuda_targets(text: str):
+    """The add_executable / add_library / target_sources target names whose own source list names a .cu file directly:
+    engines/qfn's CUDA tests, parity and bench targets.  QFN_TARGETS names the engine's build targets, not these, so an
+    sm_70+ call in one was found only by a full build (sm61-nanosleep-test 4).  A file no target lists is not picked up."""
+    out = set()
+    for name, argstr in cmake_commands(text):
+        args = argstr.split()
+        if name in ("add_executable", "add_library", "target_sources") and args and not IS_PATH.match(args[0]):
+            if any(IS_PATH.match(s) and s.endswith(".cu") for s in args[1:]):
+                out.add(args[0])
+    return out
+
+
 # ------------------------------------------------------------------------------------------------ the include scan
 INCLUDE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.M)
 
@@ -226,7 +239,7 @@ def cuda_files(root: Path) -> dict:
         #  contributes no readable file.)
         test_targets = sorted({a.split()[0] for cname, a in cmake_commands(qfn_text)
                                if cname == "add_executable" and a.split() and not IS_PATH.match(a.split()[0])})
-        got = {rel for rel in cmake_target_sources(qfn_text, list(QFN_TARGETS) + test_targets)
+        got = {rel for rel in cmake_target_sources(qfn_text, set(QFN_TARGETS) | set(test_targets) | named_cuda_targets(qfn_text))
                if rel.endswith((".cu", ".cuh")) and (qfn / rel).is_file()}
         subdirs = sorted(p.as_posix() for p in (qfn / "src").glob("*") if p.is_dir()) if (qfn / "src").is_dir() else []
 
@@ -386,8 +399,8 @@ def main() -> int:
     if not bad:
         files = cuda_files(root)
         print(f"check_pre75: {len(files)} CUDA source(s) of the Pascal-tier engines (saguaro-ik2, saguaro-ling and its "
-              f"CUDA tests, saguaro-ds4, engines/qfn) - every sm_70+ intrinsic sits in a guard the sm_61 pass does "
-              f"not compile, and the sm_60 pass of engines/qfn and saguaro-ik2 calls no raw __dp4a")
+              f"CUDA tests, saguaro-ds4, engines/qfn and its CUDA tests) - every sm_70+ intrinsic sits in a guard the "
+              f"sm_61 pass does not compile, and the sm_60 pass of engines/qfn and saguaro-ik2 calls no raw __dp4a")
     return 1 if bad else 0
 
 

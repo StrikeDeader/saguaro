@@ -291,6 +291,8 @@ public:
         }
         st.reclaimed = true;
         if (queued_ > 0) --queued_;
+        loans_.erase(it);   // (p3-broker-lib N3: a returned loan leaves the map - one entry per picture
+                            //  must not live for the server's life; nothing reads a reclaimed loan again)
         return true;
     }
 
@@ -298,6 +300,10 @@ public:
         auto it = loans_.find(id);
         return it != loans_.end() && it->second.in_flight && !it->second.reclaimed;
     }
+
+    // The loans the broker holds right now - the live, not-yet-reclaimed ones.  A reclaimed loan
+    // leaves the map (p3-broker-lib N3), so this does not grow with the pictures served.
+    size_t loan_count() const { return loans_.size(); }
 
     // The step loop's one flag check (ARCH 2.2: "quiet-point work -> only if a queued
     // release/reclaim/remap exists (2.3); flag check otherwise"; ARCH 2.3: "an idle boundary costs

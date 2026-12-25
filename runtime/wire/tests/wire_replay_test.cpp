@@ -22,7 +22,7 @@
 //     language every frame's round trip is byte-identical (serve/test_wire_replay.py and
 //     runtime/wire/tests/wire_gen_test.cpp pin that);
 //   * the recorded fields survive: the hello's announcement (proto, schema hash, family, version,
-//     build stamp), the ack's proto, the token's req and ids;
+//     build stamp), the ack's proto and its recorded settings, the token's req and ids;
 //   * the same state transitions: the session logic accepts stage 1 then stage 2 in order; the
 //     stages do not cross; a data frame where a hello is expected is refused loudly
 //     (handshake_error) - never accepted.
@@ -139,6 +139,21 @@ int main(int argc, char** argv) {
         const HelloAck a = decode_hello_ack(frames[1]);
         CHECK(a.proto == (uint32_t) proto);
         CHECK(a.schema_hash == schema_hash);
+        // p5-fuzz-replay N2: the ack's recorded SETTINGS survive too - the four values
+        // record_replay.py wrote (max_context, memory_mode, turbo, sample_temp), not just the
+        // proto and the hash.  sample_temp is a real: the codec parses with strtod, so the
+        // decoded double is the one the literal 0.7 names.
+        CHECK(a.settings.size() == 4);
+        {
+            const auto mi = a.settings.find("max_context");
+            CHECK(mi != a.settings.end() && mi->second.t == Value::T::Int && mi->second.i == 32768);
+            const auto mm = a.settings.find("memory_mode");
+            CHECK(mm != a.settings.end() && mm->second.t == Value::T::Str && mm->second.s == "shared");
+            const auto tb = a.settings.find("turbo");
+            CHECK(tb != a.settings.end() && tb->second.t == Value::T::Bool && tb->second.b == false);
+            const auto st = a.settings.find("sample_temp");
+            CHECK(st != a.settings.end() && st->second.t == Value::T::Real && st->second.d == 0.7);
+        }
         const Token t = decode_token(frames[2]);
         CHECK(t.req == 305419896u);
         CHECK(t.flags == 0);

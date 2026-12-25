@@ -45,8 +45,9 @@ jobs:
       - name: The Pascal-tier engines guard every sm_70+ device intrinsic (CPU only)
         run: '"$RUNNER_TEMP/venv/bin/python" tools/check_pre75.py'
       # (MEM-1 / ARCH 5.1: raw allocations live only at the ledger's boundary - engines/qfn routes through
-      #  strata::mem_route and left the expiring allowlist in P2; the tools discover below runs the lint's own test too)
-      - name: No raw allocation under engines/ outside the ledger's boundary (CPU only)
+      #  strata::mem_route and left the expiring allowlist in P2; the src/ family trees join the allowlist at
+      #  their P7 ports; the tools discover below runs the lint's own test too)
+      - name: No raw allocation under engines/ or src/ outside the ledger's boundary (CPU only)
         run: '"$RUNNER_TEMP/venv/bin/python" tools/lint/raw_alloc.py'
       # (PLAN-p1-stdout-swap item 2 / PLAN-stdout-lint-141: the engine's stdout carries only protocol lines -
       #  the engines' mains write through the protocol writer, the legacy files sit on the expiring allowlist,

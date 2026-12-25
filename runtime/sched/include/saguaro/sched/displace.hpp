@@ -69,6 +69,9 @@ inline const ConvState* find_conv(const DisplaceInput& in, int id) {
 
 // SCHED-9: the victim pick.  Returns the victim's conversation id, or nullopt when nobody may be
 // displaced for `grower`.  The rules, in order:
+//   - the whole give-way table is exhausted (DisplaceInput.table_exhausted): displacement is MEM-7
+//     step (8) and steps (1)-(7) always come first - the same guard deadlock_break carries
+//     (p3-displace-policy N1);
 //   - strictly LOWER base rank only (SCHED-9: "Never an equal or higher base rank"); the grower
 //     itself is never a victim;
 //   - lowest rank first, then the most recently admitted (SCHED-9's order; the tie-break on equal
@@ -79,6 +82,8 @@ inline const ConvState* find_conv(const DisplaceInput& in, int id) {
 //     (exactly at the grace the conversation may be displaced again).
 // The aged rank plays no part (D-032): a lifted waiter is at its base rank here like any other.
 inline std::optional<int> pick_victim(const DisplaceInput& in) {
+    if (!in.table_exhausted) return std::nullopt;  // (p3-displace-policy N1: MEM-7 (1)-(7) first, always -
+                                                   //  displacement is step (8), as deadlock_break already guards)
     const ConvState* g = find_conv(in, in.grower);
     if (g == nullptr) return std::nullopt;  // no grower in the table: nobody to displace for
     const ConvState* best = nullptr;

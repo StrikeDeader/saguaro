@@ -247,12 +247,19 @@ int main() {
         CHECK(contains(msg2, fake_hash));
     }
 
-    // ---- the stages do not cross ----
+    // ---- the stages do not cross, and each refusal names its own frame ----
     {
         const auto ack = hello_ack({});
-        CHECK(!expect_refusal([&] { check_engine_hello(ack); }).empty());
+        const std::string msg1 = expect_refusal([&] { check_engine_hello(ack); });
+        CHECK(!msg1.empty());
+        CHECK(contains(msg1, "the first frame is not a hello"));
         const auto hello = engine_hello("qfn", "1.4.2", "s", {});
-        CHECK(!expect_refusal([&] { check_hello_ack(hello); }).empty());
+        // (p5-handshake N1: the ack is the SECOND frame - the one the engine reads after its hello - and
+        //  the stage-2 refusal names it as such, where it used to say "first frame" for the second one)
+        const std::string msg2 = expect_refusal([&] { check_hello_ack(hello); });
+        CHECK(!msg2.empty());
+        CHECK(contains(msg2, "the second frame is not a hello_ack"));
+        CHECK(!contains(msg2, "the first frame"));
     }
 
     // ---- a foreign first frame is refused ----

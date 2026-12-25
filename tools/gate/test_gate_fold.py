@@ -33,6 +33,7 @@ What is pinned (PLAN item 3, ARCH 15.1):
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -221,6 +222,62 @@ class GateFoldTest(unittest.TestCase):
 
         self.assertIsNone(M0.section_sha(fake_objcopy, Path("base.bin"), ".absent", d))
         self.assertIsNotNone(M0.section_sha(fake_objcopy, Path("base.bin"), ".text", d))
+
+    def test_g0_missing_section_on_both_sides_fails(self):
+        # p1-gate-fold MEDIUM-1: objcopy exits 0 with an EMPTY file for a section that is not there, so two
+        # builds missing the same section used to compare "byte-equal"; a missing section fails the rule on
+        # either side, both included (the measurement records None for it now - see the seams test below).
+        rec = self.g0_rec()
+        rec["base"]["sections"][".nv_fatbin"] = None
+        rec["cand"]["sections"][".nv_fatbin"] = None
+        ok, detail = M0.pass_rule(rec)
+        self.assertFalse(ok)
+        self.assertIn(".nv_fatbin", detail)
+        self.assertIn("missing", detail)
+
+    def test_g0_kernel_lister_failure_fails_not_equals(self):
+        # p1-gate-fold MEDIUM-1: a lister failing on BOTH sides used to compare equal as "0 kernel entries
+        # equal"; a null kernel list (the lister did not answer) fails on either side.
+        rec = self.g0_rec()
+        rec["base"]["kernels"] = None
+        rec["cand"]["kernels"] = None
+        ok, detail = M0.pass_rule(rec)
+        self.assertFalse(ok)
+        self.assertIn("kernel list is missing", detail)
+        rec = self.g0_rec()
+        rec["cand"]["kernels"] = None
+        ok, detail = M0.pass_rule(rec)
+        self.assertFalse(ok)
+        self.assertIn("candidate", detail)
+
+    def test_g0_measurement_seams_read_the_tools_not_the_exit_code(self):
+        """p1-gate-fold MEDIUM-1 at the measurement's two seams: objcopy's exit-0 empty file for a section
+        that is not there records None (never the empty bytes' sha two sides "share"), and a failing lister
+        records None (never [] two sides "match" with)."""
+        import tempfile
+        tmp = Path(tempfile.mkdtemp(dir=str(WORK)))
+        binary = tmp / "saguaro-qfn"
+        binary.write_bytes(b"\x7fELF fake")
+
+        def objcopy_missing(cmd):          # objcopy's real shape for a section that is not in the binary
+            Path(cmd[-1]).write_bytes(b"")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def objcopy_real(cmd):             # a section that IS there: its bytes land in dest
+            Path(cmd[-1]).write_bytes(b"\xc3\x28")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def lister_fail(cmd):
+            return SimpleNamespace(returncode=1, stdout="", stderr="boom")
+
+        def lister_ok(cmd):
+            return SimpleNamespace(returncode=0, stdout="k2.elf\nk1.elf\n", stderr="")
+
+        self.assertIsNone(M0.section_sha(objcopy_missing, binary, ".nv_fatbin", tmp))
+        self.assertEqual(M0.section_sha(objcopy_real, binary, ".text", tmp),
+                         hashlib.sha256(b"\xc3\x28").hexdigest())
+        self.assertIsNone(M0.kernels(lister_fail, binary))
+        self.assertEqual(M0.kernels(lister_ok, binary), ["k1.elf", "k2.elf"])
 
     # ---------------------------------------------------------------- G1: the greedy-identical rule
     def g1_line(self, arm, run_i, prompt, sha, text="hello"):
@@ -549,6 +606,39 @@ class GateFoldTest(unittest.TestCase):
         self.assertTrue(ok, lines)
         self.assertTrue(any(l.startswith("DRY-RUN: G3 would run") for l in lines))
         self.assertFalse((WORK / "out").exists())
+
+    # p1-gate-fold NIT-1, NIT-2, NIT-4: the gate-entry nits (run.py's dry-run print and inputs error path, g4's
+    # scratch fallback).  Each fails on the code as it was before the fix and passes on the fix.
+    def test_g4_dry_run_prints_the_cfg_env_of_the_shell_steps(self):
+        # NIT-2: g4's shell steps carry CFG= in their env; the dry run prints each step the way a run issues it,
+        # so a dropped env would show a command that is not the one run() actually issues
+        ok, lines = self.gs_pass("G4", out=WORK / "out-g4dry", dry_run=True,
+                                 gate_args=Namespace(g4_steps_json=None, g4_only="", g4_port_base=8190),
+                                 runner=FakeRunner(exploding=True))
+        self.assertTrue(ok, lines)
+        self.assertTrue(any(l.startswith("  plan:") and "CFG=" in l for l in lines), lines)
+        self.assertFalse((WORK / "out-g4dry").exists())
+
+    def test_an_input_error_does_not_hide_the_gs_refusals(self):
+        # NIT-1: the gate's own inputs erroring must not swallow the GS refusals - the GS checks ran first and
+        # their refusals are facts the operator needs, printed before why the gate's inputs were rejected
+        self.status.write_text("CLAIM release-gate: someone else\n")   # the gpu claim refuses for somebox
+        ok, lines = G.run_gate("G4", "somebox", self.make_config(), out=WORK / "out-nit1",
+                               build_dir=str(self.build), status_path=self.status, tree=self.tree,
+                               runner=FakeRunner(exploding=True),
+                               gate_args=Namespace(g4_steps_json=None, g4_only="no-such-step", g4_port_base=8190))
+        self.assertFalse(ok)
+        self.assertTrue(any(l.startswith("REFUSE [gpu claim]") for l in lines), lines)        # the GS refusal survives
+        self.assertTrue(any(l.startswith("REFUSE [G4]:") and "no-such-step" in l for l in lines), lines)
+        self.assertFalse((WORK / "out-nit1").exists())
+
+    def test_g4_plan_with_no_out_falls_back_to_the_repo_scratch(self):
+        # NIT-4: with no --out the plan's step folders are under the repo root's scratch/ (the same folder a run()
+        # with no --out uses), not a scratch/ beside whatever folder the gate was invoked from
+        steps = M4.steps_for("somebox", "pause,layer-pause")
+        inp = {"mode": "run", "steps": steps, "host": "somebox", "port_base": 8190, "keep_work": False}
+        for c in M4.plan(inp, self.make_config(), sys.executable, None):
+            self.assertEqual(Path(c["cmd"][c["cmd"].index("--out") + 1]).parent, ROOT / "scratch" / "gate-g4")
 
     def test_result_json_shape_of_a_measured_gate(self):
         kl = WORK / "kl.json"

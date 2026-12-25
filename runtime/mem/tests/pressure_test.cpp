@@ -583,6 +583,37 @@ int main() {
         check(w.push(14.0, 10 * G) == 0, "a counter that went backwards (reset) starts over");
         check(w.push(15.0, 10 * G + 8 * M) == 8 * M, "and counts again from the reset");
     }
+    {   // rocm-pressure-swap N1: a failed /proc/vmstat read clears the swap window, so the reading after the
+        // gap does not count the whole gap.  Without the clear the stale sample survives the failed beat and
+        // the next successful one measures across it - 100 MiB "in the window" the window never saw - and
+        // presses the host on a number spanning a reading it never took.
+        std::vector<PressureRequest> posted;
+        PressureMonitor::Config cfg;
+        cfg.shared_mode = true;
+        cfg.devices = 0;
+        cfg.host_step_bytes = 8 * G;
+        cfg.host_clear_after_s = 0.0;
+        PressureMonitor::Samplers samplers;
+        std::optional<uint64_t> swap_total = 0;        // the cumulative swap counter; nullopt: a failed read
+        samplers.host = [&] {
+            HostUseFigures f;
+            f.available = 52 * G;                      // roomy: the floor cause stays out of it
+            f.psi_some10 = 0.0;                        // calm PSI (no psi_some_total_us: avg10 stands as set)
+            f.swap_out_total = swap_total;
+            return f;
+        };
+        PressureMonitor monitor(cfg, samplers, [&](const PressureRequest& r) { posted.push_back(r); });
+        monitor.set_log_sink([](std::string_view) {});
+        const auto t0 = std::chrono::steady_clock::now();
+        monitor.beat_at(t0);                           // the first sample: the window counts nothing yet
+        swap_total.reset();                            // this beat's /proc/vmstat read fails
+        monitor.beat_at(t0 + std::chrono::seconds(1));
+        check(!monitor.host_pressed(), "a failed reading is unknown, not pressure: the host stands down");
+        swap_total = 100 * M;                          // the next read: 100 MiB, past the 64 MiB bar, but only
+        monitor.beat_at(t0 + std::chrono::seconds(2)); //   across the gap the window never observed
+        check(!monitor.host_pressed() && posted.empty(),
+              "the reading after a gap does not count the gap: the window restarted, nothing pressed");
+    }
     {   // the TTM line
         check(ttm_margin_bytes(46 * G) == 46 * G / 16 && ttm_margin_bytes(8 * G) == 2 * G,
               "the margin: a 16th of the limit, at least 2 GiB");

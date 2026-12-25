@@ -85,6 +85,15 @@ BETA = "/opt/llm/saguaro-beta"
 HAS_BASH = shutil.which("bash") is not None
 
 
+def scratch_dir() -> Path:
+    """The temp folders' parent, created if missing: scratch/ is git-ignored, so a FRESH checkout has no
+    scratch/ and TemporaryDirectory(dir=...) there errors out before a test runs (p3-exit-gate-kit N1).
+    The tests keep writing only under scratch/ - the fix is the mkdir, not a move to the system temp."""
+    d = ROOT / "scratch"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def knobs(**kw) -> argparse.Namespace:
     d = dict(beta=BETA, config=None, note="P3 exit (1.4.0)", g3_baseline=None, mac_scenario=None,
              metrics_url=None, prod_key="", port=8091, longctx_tokens=200000, longctx_timeout=3600,
@@ -401,10 +410,13 @@ class CardProtocol(unittest.TestCase):
         s = c["script"]
         self.assertNotIn("CLAIM", s)
         self.assertIn("--build-dir", s)                       # a build without it names the fix
-        # the default picks the install's OWN engine build (the config's backend), not build/ - 12-19/20:
-        # the default was wrong on mortar, whose HIP install builds into build-hip
-        self.assertIn('"hip": "build-hip/qfn"', s)
-        self.assertIn('"build/qfn"', s)
+        # the default picks the install's OWN top build folder (the config's backend), where step_overhead
+        # is registered - 12-19/20: the default build/ was wrong on mortar, whose HIP install builds into
+        # build-hip; p3-exit-kit-defaults 1,2: the engine's <BUILD>/qfn subfolder was wrong too (the test is
+        # in the top-level CMakeLists.txt, never in the engine's subfolder)
+        self.assertIn('"hip": "build-hip"', s)
+        self.assertIn('"build"', s)
+        self.assertNotIn("build/qfn", s)
         c2 = [x for x in P.checks_for("mortar", knobs(build_dir="build-hip"))
               if x["name"] == "step-overhead"][0]
         self.assertIn("ctest --test-dir build-hip -R '^step_overhead$'", c2["script"])
@@ -412,12 +424,12 @@ class CardProtocol(unittest.TestCase):
 
 class StepOverheadBuildDir(unittest.TestCase):
     """The step-overhead check's build-dir pick on a FAKE TREE (the plan: "test both picks with a fake
-    tree"): the generated script runs locally (bash) against a fake install - a config, the engine build
-    folders it may pick, a .venv/bin/python that is this test's python, and a fake `ctest` on PATH that
+    tree"): the generated script runs locally (bash) against a fake install - a config, the build folders
+    it may pick, a .venv/bin/python that is this test's python, and a fake `ctest` on PATH that
     records the dir it was called with.  No card, no ctest, nothing written outside scratch/."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir=str(ROOT / "scratch"))
+        self.tmp = tempfile.TemporaryDirectory(dir=str(scratch_dir()))
         self.root = Path(self.tmp.name)
         self.beta = self.root / "beta"
         (self.beta / ".venv" / "bin").mkdir(parents=True)
@@ -453,22 +465,38 @@ class StepOverheadBuildDir(unittest.TestCase):
         args = self.log.read_text().split() if self.log.exists() else []
         return p, args
 
-    def test_a_hip_install_picks_build_hip_qfn(self):
-        # mortar's shape (12-19/20): the HIP install's engine build is build-hip/qfn, not build/
-        self.tree({"backend": "hip", "exe": "build-hip/saguaro-qfn"}, build_dirs=["build-hip/qfn"])
+    def test_a_hip_install_picks_build_hip(self):
+        # mortar's shape (12-19/20): the HIP install's top build is build-hip, not build/; the test is
+        # registered there, never in the engine's build-hip/qfn subfolder (p3-exit-kit-defaults 1,2)
+        self.tree({"backend": "hip", "exe": "build-hip/saguaro-qfn"}, build_dirs=["build-hip"])
         p, args = self.run_script()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertEqual(args, ["--test-dir", "build-hip/qfn", "-R", "^step_overhead$",
+        self.assertEqual(args, ["--test-dir", "build-hip", "-R", "^step_overhead$",
                                 "--output-on-failure"])
-        self.assertIn("build-hip/qfn", p.stdout)             # the pick is named in the log
+        self.assertIn("build-hip (", p.stdout)                # the pick is named in the log
 
-    def test_a_cuda_install_picks_build_qfn(self):
+    def test_a_cuda_install_picks_build(self):
         # no backend key: CUDA is the default (saguaro.py's own pick)
-        self.tree({"exe": "build/saguaro-qfn"}, build_dirs=["build/qfn"])
+        self.tree({"exe": "build/saguaro-qfn"}, build_dirs=["build"])
         p, args = self.run_script()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertEqual(args, ["--test-dir", "build/qfn", "-R", "^step_overhead$",
+        self.assertEqual(args, ["--test-dir", "build", "-R", "^step_overhead$",
                                 "--output-on-failure"])
+
+    def test_the_pick_is_the_top_folder_where_step_overhead_lives(self):
+        # p3-exit-kit-defaults 1,2 at the shape that caught it: a fake ctest answering the real way (rc 8 -
+        # no such test - in the engine's <BUILD>/qfn subfolder, rc 0 in the top folder, where the top-level
+        # CMakeLists.txt registers it) sees the check pick the top folder and pass on the correct build.
+        ctest = self.bin / "ctest"
+        ctest.write_text('#!/bin/sh\nprev=""\ndir=""\nfor a in "$@"; do\n'
+                         '  if [ "$prev" = "--test-dir" ]; then dir="$a"; fi\n  prev="$a"\ndone\n'
+                         'case "$dir" in\n  */qfn) exit 8 ;;\n  *) exit 0 ;;\nesac\n')
+        ctest.chmod(0o755)
+        self.tree({"backend": "hip", "exe": "build-hip/saguaro-qfn"},
+                  build_dirs=["build-hip", "build-hip/qfn"])
+        p, args = self.run_script()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("build-hip (", p.stdout)
 
     def test_a_metal_install_picks_build_metal(self):
         self.tree({"backend": "metal", "exe": "build-metal/qfn/saguaro-qfn"}, build_dirs=["build-metal"])
@@ -487,18 +515,18 @@ class StepOverheadBuildDir(unittest.TestCase):
         self.assertIn("--build-dir", p.stdout)
 
     def test_a_missing_build_fails_naming_build_dir(self):
-        self.tree({"backend": "hip"})                        # the pick is build-hip/qfn: not there
+        self.tree({"backend": "hip"})                        # the pick is build-hip: not there
         p, args = self.run_script()
         self.assertEqual(p.returncode, 1)
         self.assertEqual(args, [])                           # ctest never called
         self.assertIn("--build-dir", p.stdout)
-        self.assertIn("build-hip/qfn", p.stdout)             # the missing dir is named
+        self.assertIn("build-hip", p.stdout)                 # the missing dir is named
 
     def test_a_build_without_the_target_fails_rc_8_naming_the_fix(self):
-        self.tree({"backend": "hip"}, build_dirs=["build-hip/qfn"])
+        self.tree({"backend": "hip"}, build_dirs=["build-hip"])
         p, args = self.run_script(ctest_rc=8)
         self.assertEqual(p.returncode, 8)
-        self.assertEqual(args, ["--test-dir", "build-hip/qfn", "-R", "^step_overhead$",
+        self.assertEqual(args, ["--test-dir", "build-hip", "-R", "^step_overhead$",
                                 "--output-on-failure"])
         self.assertIn("Release", p.stdout)                   # the fix is named, not a silent pass
 
@@ -511,7 +539,7 @@ class MeasuredDump(unittest.TestCase):
     REFUSE lines out of the tail.  The dump runs locally (bash) against a fake install in scratch/."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir=str(ROOT / "scratch"))
+        self.tmp = tempfile.TemporaryDirectory(dir=str(scratch_dir()))
         self.root = Path(self.tmp.name)
         (self.root / "beta" / ".venv" / "bin").mkdir(parents=True)
         py = self.root / "beta" / ".venv" / "bin" / "python"
@@ -784,7 +812,7 @@ class ArenaNotApplicable(unittest.TestCase):
         self.assertIn(P.ARENA_MARK, script)
         self.assertIn(P.ARENA_SWITCH, script)
         self.assertIn("settings", script)
-        with tempfile.TemporaryDirectory(dir=str(ROOT / "scratch")) as tmp:
+        with tempfile.TemporaryDirectory(dir=str(scratch_dir())) as tmp:
             cfg = Path(tmp) / "c.json"
             cfg.write_text(json.dumps({"env": {P.ARENA_SWITCH: "1"},
                                        "settings": {"memory_mode": "dedicated"}}), encoding="utf-8")
@@ -1036,7 +1064,7 @@ class VerdictsAndRecord(unittest.TestCase):
 
 class RunHost(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir=str(ROOT / "scratch"))
+        self.tmp = tempfile.TemporaryDirectory(dir=str(scratch_dir()))
         self.out = Path(self.tmp.name)
 
     def tearDown(self):
@@ -1318,7 +1346,7 @@ class MetricsEndpoint(unittest.TestCase):
             "live": {}}
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir=str(ROOT / "scratch"))
+        self.tmp = tempfile.TemporaryDirectory(dir=str(scratch_dir()))
         self.root = Path(self.tmp.name)
         self.beta = self.root / "beta"
         (self.beta / ".venv" / "bin").mkdir(parents=True)

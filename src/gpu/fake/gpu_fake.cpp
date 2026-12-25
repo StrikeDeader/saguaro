@@ -33,6 +33,8 @@ struct DevAlloc {
 struct HostAlloc {
     size_t bytes = 0;
     int node = 0;
+    bool registered = false;   // (p1-gpu-fake 2: host_register's caller buffer - the fake never mapped it,
+                               //  so free_host must not unmap it; host_alloc's memory is the fake's own)
 };
 struct Mapping {
     size_t placement = 0;      // where in the reserved range the mapping sits (cuMemMap's ptr, range-relative)
@@ -448,6 +450,10 @@ Error free_host(void* p) {
         set_err(kErrorInvalidValue);
         return kErrorInvalidValue;
     }
+    if (it->second.registered) {   // (p1-gpu-fake 2: registered memory is the caller's - the fake never
+        set_err(kErrorInvalidValue);   //  mapped it, so it must not munmap/free it; unregister it instead)
+        return kErrorInvalidValue;
+    }
     st().node_used[(size_t) it->second.node] -= it->second.bytes;
     host_unmap(it->first, it->second.bytes);
     st().host_allocs.erase(it);
@@ -482,7 +488,7 @@ Error host_register(void* p, size_t bytes, int node) {
         set_err(kErrorMemoryAllocation);
         return kErrorMemoryAllocation;
     }
-    s.host_allocs.emplace(p, HostAlloc{bytes, node});
+    s.host_allocs.emplace(p, HostAlloc{bytes, node, true});   // the caller's buffer: registered, not mapped
     s.node_used[node] += bytes;
     return kSuccess;
 }
@@ -492,6 +498,10 @@ Error host_unregister(void* p) {
     auto it = st().host_allocs.find(p);
     if (it == st().host_allocs.end()) {
         set_err(kErrorInvalidValue);
+        return kErrorInvalidValue;
+    }
+    if (!it->second.registered) {   // (p1-gpu-fake 2: allocated memory is the fake's own mapping - freeing
+        set_err(kErrorInvalidValue);   //  it is how it goes away, not unregistering, which would leak it)
         return kErrorInvalidValue;
     }
     st().node_used[(size_t) it->second.node] -= it->second.bytes;
@@ -723,7 +733,14 @@ Error vmm_release(uint64_t handle) {
 Error vmm_map(uint64_t va, size_t bytes, size_t offset, uint64_t handle) {
     std::lock_guard<std::mutex> g(mtx());
     State& s = st();
-    if (s.chunks.count(handle) == 0) {
+    const auto chunk = s.chunks.find(handle);
+    if (chunk == s.chunks.end()) {
+        set_err(kErrorInvalidValue);
+        return kErrorInvalidValue;
+    }
+    // (p1-gpu-fake 3: cuMemMap is pedantic on the physical side too - the bytes from the offset must fit
+    //  the chunk, or resolve_piece would hand out pointers past the chunk's real memory)
+    if (offset > chunk->second.bytes || bytes > chunk->second.bytes - offset) {
         set_err(kErrorInvalidValue);
         return kErrorInvalidValue;
     }

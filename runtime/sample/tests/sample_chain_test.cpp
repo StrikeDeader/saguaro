@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -402,6 +403,28 @@ void sampler_host() {
     for (int t = 0; t < 2; ++t) check(out2[t] == out[t], "a per-row span keeps the other rows' picks");
     check(out2[2] == sample_row(logits.data() + 2 * nv, nv, per_row[2], hist.data() + 2 * 4, 4, 2),
           "the resampled row follows its own params");
+
+    // (p8-one-sampler O4: caller misuse throws instead of ending the process, so a serving caller can answer
+    //  a bad request; the message is the die() line it replaces)
+    {
+        bool threw = false;
+        try {
+            std::vector<int32_t> outx((size_t) rows, -1);
+            sampler.sample(w, std::span<const Params>(), hist.data(), 4, outx);
+        } catch (const std::invalid_argument& e) {
+            threw = std::string(e.what()) == "saguaro::sample::Sampler: sample: no params";
+        }
+        check(threw, "sample with no params throws instead of exiting the process");
+        const std::vector<int32_t> d2{3, 7};
+        threw = false;
+        try {
+            sampler.verify(w, nullptr, 0, std::span<const int32_t>(d2.data(), d2.size()), p, nullptr, 0, nullptr);
+        } catch (const std::invalid_argument& e) {
+            threw = std::string(e.what()) ==
+                    "saguaro::sample::Sampler: verify: out_tokens is required (the device path writes it)";
+        }
+        check(threw, "verify with no out_tokens throws instead of exiting the process");
+    }
 }
 
 }  // namespace

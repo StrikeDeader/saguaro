@@ -5,8 +5,8 @@ scratch/ cannot be made): one tree with a known set of violated edges and one cl
 Rules checked here, mirroring the lint's table:
 
 - C++ layer classification: the directory prefixes (families src/{ds4,...,metal}, runtime
-  include/saguaro + src + engines/qfn, kernels, platform, artifact, tests), the test-name rule
-  for implementation files only (test_*, *_test, *_parity, *_bench, *_stress) so a shipped
+  include/saguaro + src + runtime + engines/qfn, kernels, platform, artifact, tests), the test-name
+  rule for implementation files only (test_*, *_test, *_parity, *_bench, *_stress) so a shipped
   header with a test word (src/ling/ling_parity.hpp) stays in its directory's layer;
 - the C++ direction rule: a file may include its own layer or one below (tests > families >
   runtime > kernels > platform > artifact), an upward edge is a violation;
@@ -14,8 +14,9 @@ Rules checked here, mirroring the lint's table:
   basename preferring the includer's tree; ambiguous and unresolvable are skipped and
   counted; angle-bracket includes are not scanned;
 - Python layer classification and the module registry (serve -> server,
-  engines/qfn/strata_control -> engine, tools/*.py and tools/* packages -> tools, top-level
-  *.py -> root, test_*.py -> tests), relative imports skipped, stdlib/third-party skipped;
+  engines/qfn/strata_control -> engine, tools/*.py and tools/* packages -> tools and the
+  tools/ folder's own head name -> tools, top-level *.py -> root, test_*.py -> tests), every
+  name on an `import a, b` line counted, relative imports skipped, stdlib/third-party skipped;
 - the Python rule: serve/ imports nothing outside itself; tools/ and root/ may import it;
 - warn-only: main() returns 0 with violations, on a clean tree, and with --rules/--detail.
 
@@ -159,6 +160,11 @@ class TestClassification(FakeTreeCase):
         self.assertEqual(L.cpp_layer("engines/qfn/src/core/x.cpp"), "runtime")
         self.assertEqual(L.cpp_layer("engines/qfn/include/saguaro_qfn/program/x.hpp"), "runtime")
         self.assertEqual(L.cpp_layer("engines/qfn/metal/src/engine/x.cpp"), "runtime")
+        # runtime/ is a classified layer, not skipped (p8-artifact-source N2).
+        self.assertEqual(L.cpp_layer("runtime/mem/x.hpp"), "runtime")
+        self.assertEqual(L.cpp_layer("runtime/wire/wire_gen.cpp"), "runtime")
+        # ...but a test-named implementation file inside it is still tests (stem rule).
+        self.assertEqual(L.cpp_layer("runtime/tests/p3_scenarios_test.cpp"), "tests")
         self.assertEqual(L.cpp_layer("tests/x.cpp"), "tests")
         self.assertEqual(L.cpp_layer("bench/x.cu"), "tests")
         self.assertEqual(L.cpp_layer("engines/qfn/tests/x.cpp"), "tests")
@@ -203,6 +209,9 @@ class TestClassification(FakeTreeCase):
         self.assertEqual(reg["mymod"], "tools")
         self.assertEqual(reg["pkgmod"], "tools")
         self.assertEqual(reg["rootmod"], "root")
+        # The folder's own head name is a module too (p1-layering-lint NIT-3):
+        # `from tools import engine_lines` / `import tools.lint.x` must resolve.
+        self.assertEqual(reg["tools"], "tools")
 
 
 class TestIncludeResolution(FakeTreeCase):
@@ -278,6 +287,38 @@ class TestScan(FakeTreeCase):
         self.assertIn("details:", out)
         self.assertIn("include/saguaro/kernels/up.hpp:1 -> include/saguaro/core/rc.hpp", out)
         self.assertIn("serve/srv.py:3 -> mymod", out)
+
+
+class TestImportNamesAndRuntimeScan(FakeTreeCase):
+    """p1-layering-lint NIT-1/NIT-3 + p8-artifact-source N2: `import a, b` counts both names
+    (not just the first), the registered folders' own head name resolves (`from tools import x`),
+    and runtime/ files are classified and scanned instead of skipped without a word."""
+
+    def test_comma_imports_tools_head_and_runtime_edges(self):
+        root = self.build({
+            "serve/__init__.py": "",
+            # A trailing comment must not leak into the module names.
+            "serve/s.py": "import aaa, bbb  # trailing comment\nfrom tools import ccc\n",
+            "aaa.py": "",
+            "tools/bbb.py": "",
+            "tools/ccc.py": "",
+            # runtime/ has no CPP_DIR_RULES entry before the fix -> this file was skipped.
+            "runtime/mem/r.hpp": '#include "../../../src/ds4/ds4_kern.cuh"\n',
+            "src/ds4/ds4_kern.cuh": "#pragma once\n",
+        })
+        res = L.scan_tree(root)
+        expected = [
+            ("include", "runtime", "families", "runtime/mem/r.hpp", 1, "src/ds4/ds4_kern.cuh"),
+            ("import", "server", "root", "serve/s.py", 1, "aaa"),
+            ("import", "server", "tools", "serve/s.py", 1, "bbb"),
+            ("import", "server", "tools", "serve/s.py", 2, "tools"),
+        ]
+        got = sorted((v.kind, v.from_layer, v.to_layer, v.src, v.line, v.target)
+                     for v in res.violations)
+        self.assertEqual(got, sorted(expected))
+        # Both names on the comma line counted (was 1), plus the from-import: 3 in-tree names.
+        self.assertEqual(res.imports_seen, 3)
+        self.assertEqual(res.imports_in_tree, 3)
 
 
 if __name__ == "__main__":

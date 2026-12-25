@@ -235,7 +235,11 @@ inline int verify_rows(const float* logits, int n_rows, int n_vocab, const int* 
         double ex[kSelMax];
         const int n_keep = row_probs(sel, p, ex);
         const SpecP P{sel.ids, ex, n_keep};
-        const SpecResult r = verify_row(P, d, qbuf + (size_t) t * kQStride, t < n_q, rng, (uint64_t) t, method);
+        // (p8-one-sampler N1: form the row's q pointer only where there is one - arithmetic on a null qbuf,
+        //  or past the last list (t >= n_q), is UB; verify_row reads a null row pointer as a missing list,
+        //  the point mass it already is)
+        const int32_t* row_q = (qbuf != nullptr && t < n_q) ? qbuf + (size_t) t * kQStride : nullptr;
+        const SpecResult r = verify_row(P, d, row_q, t < n_q, rng, (uint64_t) t, method);
         out[t] = VerifyRowOut{r.token, r.accepted};
     }
     int a = 0;

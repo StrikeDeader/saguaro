@@ -370,9 +370,12 @@ inline Plan choose(const ModelShape& model, const TopologyFacts& topo, const Cho
                         plan.experts.push_back(h);
                     }
                 // The peer move's cost: the step's activations to the peer and back, per layer, for the
-                // share, at the slowest peer link.
+                // share placement actually moves - on_peer of n_experts, the rounded figure above - at the
+                // slowest peer link.  (p9-exec-choose N2: pricing the raw 0.45 misprices every model whose
+                // expert count does not divide evenly - Paul's 1080 holds 4 of 8, a 0.5 share - a cost for
+                // a placement this code never builds; moe() above guarantees n_experts > 0)
                 const uint64_t per_layer = static_cast<uint64_t>(
-                    static_cast<double>(act_bytes) * batch * kPeerHotShare);
+                    static_cast<double>(act_bytes) * batch * static_cast<double>(on_peer) / model.n_experts);
                 plan.stages[si].cost_ms =
                     2.0 * detail::ms(per_layer * static_cast<uint64_t>(model.n_layers), worst);
                 plan.notes.push_back("the small card is a peer expert tier (SAGUARO_PEER_HOT's measured "

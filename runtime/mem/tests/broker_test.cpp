@@ -243,12 +243,14 @@ int main() {
         loan.name = "prompt loan";
         LoanId id = broker.lend(loan);
         check(id != kNoLoan && broker.loan_in_flight(id), "the loan is in flight from lend");
+        check(broker.loan_count() == 1, "the lent loan is held (p3-broker-lib N3)");
         check(!broker.reclaim(id), "a loan in flight is not reclaimable");
         check(broker.loan_in_flight(id), "the refused reclaim changed nothing");
         broker.note_quiet(QuietPoint::encode_end, Where::device, 0);
         check(!broker.reclaim(id), "the wrong quiet point does not reclaim it");
         broker.note_quiet(QuietPoint::decode_step_end, Where::device, 0);
         check(broker.reclaim(id), "at the lender's quiet point the loan is reclaimed");
+        check(broker.loan_count() == 0, "the reclaimed loan left the map - no entry per picture for life (p3-broker-lib N3)");
         check(!broker.loan_in_flight(id), "it is no longer in flight");
         check(!broker.reclaim(id), "a reclaimed loan is not reclaimed twice");
         check(!broker.reclaim(999999), "an unknown loan is refused");

@@ -58,6 +58,7 @@ RULE = ("G4 feature: every behaviour step (save->restart->restore, pause, end-ma
 SKIP_RC = 77                      # a step that does not apply to this engine (it says why and exits 77)
 PORT_BASE_DEFAULT = 8190          # the gate's own ports (the card tools default to 809x for their own runs)
 CARD_TESTS = Path(__file__).resolve().parents[2] / "tools" / "card_tests"
+ROOT = Path(__file__).resolve().parents[2]   # the repo root: the scratch fallback lands here whatever the cwd (p1-gate-fold NIT-4)
 
 # (step name, command builder, rule tag, hosts it belongs to).  python: the cardrun shape (config, --port, --out);
 # sh: the CFG=/--out shape.  mortar_pressure is the mortar box's own run: only on mortar, or when --g4-only names it.
@@ -117,7 +118,7 @@ def plan(inp: dict, cfg_path: Path, python: str, out: Path | None = None) -> lis
     """The commands a run would issue (the dry-run prints them; nothing runs in a dry-run)."""
     if inp["mode"] != "run":
         return [f"[judge mode: read {inp['steps_json']}, run nothing]"]
-    folder = Path(out) / "g4" if out else Path("scratch") / "gate-g4"
+    folder = Path(out) / "g4" if out else ROOT / "scratch" / "gate-g4"
     keep_work = bool(inp.get("keep_work", False))
     cmds = []
     for i, (name, kind, script, _tag) in enumerate(inp["steps"]):
@@ -189,7 +190,7 @@ def run(inp: dict, *, runner, out: Path | None = None, cfg_path=None, python=Non
         ok, detail = pass_rule(steps)
         return ok, detail, {"steps_json": str(inp["steps_json"]), "steps": steps}
     python = python or sys.executable
-    folder = Path(out) / "g4" if out else Path("scratch") / "gate-g4"
+    folder = Path(out) / "g4" if out else ROOT / "scratch" / "gate-g4"
     folder.mkdir(parents=True, exist_ok=True)
     keep_work = bool(inp.get("keep_work", False))
     recorded = []

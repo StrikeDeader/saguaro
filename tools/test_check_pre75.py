@@ -17,8 +17,9 @@ REPO = Path(__file__).resolve().parents[1]
 
 
 def fixture(root: Path):
-    """a mini repo: one ik2-shaped and one ling-shaped target in the root CMakeLists.txt, one strata-shaped one under
-    engines/qfn, a guarded / unguarded / nested / #else case per world, and a .cuh reached only through an include."""
+    """a mini repo: one ik2-shaped and one ling-shaped target in the root CMakeLists.txt, one strata-shaped build
+    target plus one CUDA test target under engines/qfn, a guarded / unguarded / nested / #else case per world, and a
+    .cuh reached only through an include."""
     (root / "src" / "ik2").mkdir(parents=True)
     (root / "src" / "ling").mkdir(parents=True)
     (root / "CMakeLists.txt").write_text(
@@ -64,7 +65,8 @@ def fixture(root: Path):
         "set(_k_srcs src/kernels/cuda/a.cu)\n"
         "add_library(qfn_kernels STATIC ${_k_srcs} src/kernels/cuda/b.cu)\n"
         "add_executable(strata src/program/generate.cpp)\n"
-        "target_link_libraries(strata PRIVATE qfn_kernels)\n")
+        "target_link_libraries(strata PRIVATE qfn_kernels)\n"
+        "add_executable(parity_test src/program/parity_test.cu)\n")   # a CUDA test target, not a build target
     (qfn / "src" / "kernels" / "cuda" / "a.cu").write_text(
         "#include \"more.cuh\"\n"
         "__global__ void tc() {\n"
@@ -95,6 +97,8 @@ def fixture(root: Path):
     (qfn / "src" / "program" / "generate.cpp").write_text("int main() { return 0; }\n")
     (qfn / "src" / "kernels" / "cuda" / "not_built.cu").write_text(
         "__device__ void x() { __nanosleep(1); }  // no target names this file: not scanned\n")
+    (qfn / "src" / "program" / "parity_test.cu").write_text(
+        "__device__ void spin_wait() { __nanosleep(200); }   // a CUDA test target's own source: offender\n")
 
 
 class CheckPre75(unittest.TestCase):
@@ -125,6 +129,7 @@ class CheckPre75(unittest.TestCase):
                 ("engines/qfn/src/kernels/cuda/b.cu", "inline PTX"),    # cp.async
                 ("engines/qfn/src/kernels/cuda/b.cu", "__match_*_sync"),
                 ("engines/qfn/src/kernels/cuda/more.cuh", "inline PTX"),   # ldmatrix: the asm body's own line
+                ("engines/qfn/src/program/parity_test.cu", "__nanosleep"),   # a CUDA test target's source: scanned
             }, f"{sorted(got)}")   # and nothing from not_built.cu: no target lists it
 
     def test_the_exception_list_quiets_a_named_pair(self):
