@@ -60,6 +60,19 @@ int main() {
     check(rt::answer_ms(true, 3400, 8000) == 2000, "what is left of the budget");
     check(rt::answer_ms(true, 3400, rt::kAnswerMs) == 0 && rt::answer_ms(true, 3400, 99999) == 0, "the budget ends");
 
+    check(rt::small_chunk(false, true, 8192, 900) == 0 && rt::small_chunk(true, false, 8192, 900) == 0, "a lone read keeps its chunk");
+    check(rt::small_chunk(true, true, 8192, 0) == 1024, "no rate yet: a careful first chunk");
+    check(rt::small_chunk(true, true, 8192, 900) == 1792 && rt::small_chunk(true, true, 8192, 100) == rt::kChunkFloor, "about 2 s of reading, never under the floor");
+    check(rt::small_chunk(true, true, 2048, 5000) == 0, "a fast card's chunk is short enough");
+    check(rt::read_gives_way(true, true, 1500, true) && !rt::read_gives_way(true, true, 900, true) && !rt::read_gives_way(true, true, 1500), "a sized chunk is a turn of its own");
+    double rate = 900;   // chunks of 0.6 s + 1.1 ms a token (a P40 whose experts are partly streamed)
+    for (int i = 0; i < 12; ++i) {
+        const double c = (double) rt::small_chunk(true, true, 8192, rate);
+        rate = 1000.0 * c / (600 + 1.1 * c);
+    }
+    const double took = 600 + 1.1 * (double) rt::small_chunk(true, true, 8192, rate);
+    check(took > 1400 && took <= rt::kPauseMs, "the size settles where a chunk takes about the pause");
+
     const Run lone_off = simulate(false, 22, 3400, 0, 0, false), lone_on = simulate(true, 22, 3400, 0, 0, false);
     check(lone_off.read_end == lone_on.read_end, "a lone read costs nothing");
     const Run s_off = simulate(false, 22, 3400, 200, 20000, false), s_on = simulate(true, 22, 3400, 200, 20000, false);

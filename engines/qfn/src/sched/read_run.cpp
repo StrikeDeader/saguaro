@@ -94,11 +94,16 @@ bool read(ReadRunState& st, std::string& err) {
         x.ple_prev[0] = st.at >= 2 ? (int32_t) st.ids[(size_t) st.at - 2] : -1;
         x.ple_prev[1] = st.at >= 1 ? (int32_t) st.ids[(size_t) st.at - 1] : -1;
     }
+    const int64_t leg_at = st.at;
     // [j.at, z): false on an error; `paused` when it stopped early (j.at is where)
     auto run = [&](int64_t z) -> bool {
         if (z <= st.at) return true;
         if (strata::program::read_stop::before_run(st.adm_stop.load(std::memory_order_acquire))) {
             st.paused = true;   // (a BSTOP taken: no next run - the read stands at j.at)
+            return true;
+        }
+        if (st.turn_chunk > 0 && st.at > leg_at && st.sp.stop_at_chunk && st.sp.stop_at_chunk()) {
+            st.paused = true;   // (the answers' turn is due: not one more chunk of the next segment first)
             return true;
         }
         if (z > st.read_end) {   // past the loan this read was given: its buffers would lie over live experts
@@ -131,7 +136,11 @@ bool read(ReadRunState& st, std::string& err) {
         int64_t c;
         if (use == strata::program::kept_plan::Use::yes) c = st.keep_plan.chunk;
         else c = st.sp.plan_chunk(z - a, a);
-        if (c > 0) {
+        if (st.turn_chunk > 0 && st.turn_chunk < std::min(c > 0 ? c : st.sp.chunk(), z - a)) {
+            // no plan is kept of it: read on with no answer beside it, the segment takes its own chunks again
+            st.sp.force_chunk(st.turn_chunk, false, c > 0);
+            st.seg_plan = {};
+        } else if (c > 0) {
             const bool chunked = c < std::min(z - a, st.sp.chunk());
             if (chunked && use != strata::program::kept_plan::Use::yes)
                 strata::prefill::Prefill::log_plan(z - a, c, st.sp.stage_count());

@@ -20095,6 +20095,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             int pauses = 0;
             double leg_ms = 0.0, turns_ms = 0.0;   // SAGUARO_READ_TURNS: its last leg, and what the answers had in its turns
             int turns = 0;
+            double leg_max_ms = 0.0;               // its longest leg that ended for a turn, and the last small chunk
+            int64_t turn_chunk = 0;
             // SAGUARO_SLOT_ADMIT_MULTI: its pieces in the prompt path's queue, the set-up thread before them, the turn
             // checkpoint's stage parts (each saved by its stage when that stage reaches turn_at)
             std::atomic<int> inflight{0};
@@ -21254,6 +21256,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto turns_apply = [&](const AdmJob& j) {
             return strata::program::read_turns::applies(read_turns_on, adm_serial != nullptr, j.r.img, cvec_off_b >= 0);
         };
+        double leg_tokens_s = 0.0;   // the last leg's read rate: sizes the chunk of a read beside decoding slots
         // the slots decode for `ms`, the read `j` waiting: less when none decodes any more, when none can (a slot held for
         // room beside a read), when a shorter admission comes (taken out of line into adm_short), a high one is queued (its read cuts `j`) or `j` is cancelled.
         // Nothing is in flight after it.  false: the engine cannot go on
@@ -21558,6 +21561,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                     return strata::conv::yarn_move(yarn_state, sx, dk, have, cks, who, e);
                 },
                 yarn_trim};
+#if !defined(SAGUARO_GPU_METAL)   // (there a chunk's cost is mostly its pass over the experts, whatever its rows)
+            rrs.turn_chunk = strata::program::read_turns::small_chunk(turns, batch_on(), sp.chunk(), leg_tokens_s);
+            if (rrs.turn_chunk > 0) j.turn_chunk = rrs.turn_chunk;
+#endif
             // PLAN-slot-cvec-honour: the reserved request's own read runs without the control vector - the flag
             // every forward reads goes off here; cvec_release puts it back at every ending of the request.
             if (b == cvec_off_b) strata::kernels::cvec_set_enabled(false);
@@ -21594,7 +21601,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 if (!give_way.load() &&
                     strata::program::read_turns::read_gives_way(
-                        turns, batch_on(), std::chrono::duration<double, std::milli>(Clock::now() - t_read).count())) {
+                        turns, batch_on(), std::chrono::duration<double, std::milli>(Clock::now() - t_read).count(),
+                        rrs.turn_chunk > 0)) {
                     for_turn = true;
                     give_way.store(true);
                 }
@@ -21708,6 +21716,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 strata::program::read_stop::End::stopped)
                 return keep_where_stopped("its read was stopped");
             j.leg_ms = read_ms;
+            if (turns && read_ms > 0.0 && j.at - at0 >= strata::program::read_turns::kChunkFloor)
+                leg_tokens_s = 1000.0 * (double) (j.at - at0) / read_ms;
+            if (paused && for_turn) j.leg_max_ms = std::max(j.leg_max_ms, read_ms);
             if (paused && for_turn) return AdmEnd::paused;   // (said once, when the read ends: turns_ms)
             if (paused) {
                 ++j.pauses;
@@ -22968,7 +22979,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                         fresh_answer = fresh_answer || bs[(size_t) cur->r.slot].active;
                         if (cur->turns > 0)
                             std::fprintf(stderr, "saguaro batch: slot %d: its read gave the answers %d turns, %.0f ms "
-                                                 "(SAGUARO_READ_TURNS)\n", cur->r.slot, cur->turns, cur->turns_ms);
+                                                 "(SAGUARO_READ_TURNS); it held them for %.0f ms at most, its last chunk "
+                                                 "size beside them %lld (0: its own)\n", cur->r.slot, cur->turns,
+                                         cur->turns_ms, cur->leg_max_ms, (long long) cur->turn_chunk);
                     }
                     if (e == AdmEnd::paused) {
                         adm_paused[(size_t) cur->r.slot] = 1;

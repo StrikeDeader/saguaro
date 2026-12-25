@@ -8,12 +8,17 @@
 // Header-only, so a host test holds the rules.
 #pragma once
 
+#include "saguaro_qfn/program/batch_read.hpp"   // beside_chunk
+
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 
 namespace strata::program::read_turns {
 
 inline constexpr double kReadMs = 2000.0;     ///< a read runs at least this long before it stops for the answers
+inline constexpr double kPauseMs = 2000.0;    ///< what one chunk of such a read may take while a slot decodes
+inline constexpr int64_t kChunkFloor = 1024;  ///< a smaller chunk pays the pass over the streamed experts too often
 inline constexpr double kAnswerMs = 10000.0;  ///< the most the answers get between two chunks of the read
 inline constexpr double kIdleMs = 50.0;       ///< with kIdleLooks: no window or draft under way for so long ...
 inline constexpr int kIdleLooks = 8;          ///< ... and at so many looks in a row (one slow step is not idleness)
@@ -27,9 +32,18 @@ inline bool applies(bool switch_on, bool serial, bool img, bool reserved) {
     return switch_on && serial && !img && !reserved;
 }
 
-/// Whether the read stops at its next chunk for the answers (`run_ms`: since this leg of it started).
-inline bool read_gives_way(bool applies, bool decoding, double run_ms) {
-    return applies && decoding && run_ms >= kReadMs;
+/// Whether the read stops at its next chunk for the answers (`run_ms`: since this leg of it started).  `small`: its
+/// chunks are sized to kPauseMs, and one a little faster must not make the leg two of them.
+inline bool read_gives_way(bool applies, bool decoding, double run_ms, bool small = false) {
+    return applies && decoding && run_ms >= (small ? kReadMs / 2 : kReadMs);
+}
+
+/// The read's chunk while a slot decodes: about kPauseMs at the rate its last leg had (`tokens_per_s`, 0: none yet), the
+/// fixed cost of a chunk included, so the size settles where a chunk takes that long.  0: the read's own chunk.
+inline int64_t small_chunk(bool applies, bool decoding, int64_t chunk, double tokens_per_s) {
+    if (!applies || !decoding) return 0;
+    const int64_t c = beside_chunk(chunk, tokens_per_s, kPauseMs, kChunkFloor) / 256 * 256;
+    return c > 0 && c < chunk ? c : 0;
 }
 
 /// How long the slots decode before the paused read goes on.  An answer that has just been admitted (`fresh`) gets the

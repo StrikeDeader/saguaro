@@ -117,6 +117,7 @@ struct ReadRunState {
     std::function<std::vector<strata::conv::ImgKey>(const std::vector<strata::conv::ImgKey>&, int64_t)> imgs_below;   ///< imgs_below(all, L): the pictures' keys below L
     std::function<bool(const std::vector<strata::core::SessionState*>&, const strata::core::QsaState*, int64_t, std::vector<strata::conv::ConvCheckpoint>*, const char*, std::string&)> yarn_move;   ///< yarn_move: the conversation's K/V to YaRN (the read's yarn arm; the lambda's defaulted seventh parameter stays defaulted at its own seat)
     std::function<void()> yarn_trim;                      ///< yarn_trim(): the YaRN rows back to the budget (the plain arm's tail)
+    int64_t turn_chunk = 0;             ///< SAGUARO_READ_TURNS: this leg's chunk while a slot decodes (0: the read's own)
 };
 
 /// The stages' device sync over the read's writers (the map's sync_stages): one ConvSyncScope + device_sync per
