@@ -88,7 +88,7 @@ uint64_t total_ram_bytes() {
 }
 
 struct Args {
-    std::string family, pack, session_dir, mode = "serve", layout, mtp, mmproj;
+    std::string family, pack, session_dir, mode = "serve", layout, mtp, mmproj, vision_exe;
     std::string settings_file;   // --settings-file <config>: the config's keys are the defaults (PLAN-model-host-plan-141)
     std::vector<int> devices{0}, numa;
     bool devices_given = false;   // (--devices was named, on the command line or in --settings-file: the default
@@ -120,7 +120,8 @@ std::vector<int> ints(const std::string& s) {
 
 int usage() {
     std::fprintf(stderr,
-                 "usage: saguaro-model --pack <gguf> [--mtp <gguf>] [--mmproj <gguf>] [--family <name>] "
+                 "usage: saguaro-model --pack <gguf> [--mtp <gguf>] [--mmproj <gguf>] [--vision-exe <path>] "
+                 "[--family <name>] "
                  "[--devices 0] [--parallel N] "
                  "[--max-context N] [--chunk N] [--draft D] [--cells N] [--session-dir D] [--resident N] "
                  "[--prompt-cache-root N] [--decode-share X] [--save-delay S] [--session-keep-free-gb N] "
@@ -145,6 +146,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (k == "--pack") a.pack = next();
         else if (k == "--mtp") a.mtp = next();
         else if (k == "--mmproj") a.mmproj = next();
+        else if (k == "--vision-exe") a.vision_exe = next();
         else if (k == "--devices") { a.devices = ints(next()); a.devices_given = true; }
         else if (k == "--numa") a.numa = ints(next());
         else if (k == "--layout") a.layout = next();
@@ -747,6 +749,10 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     // the vision tower's mmproj (host-pictures-141 step 2): by name only - the catalog's pin, written into the
     // host's config by setup; empty: the family has no tower to load and its vision fact is off
     cfg.mmproj = a.mmproj;
+    // the vision program's path (gl-pictures-141 step 1): Glimmer's tower drives an external program
+    // (vision-glimmer, QFN's reader's shape); by name only, as the mmproj is - written by setup, empty for a
+    // family whose tower is in the host
+    cfg.vision_exe = a.vision_exe;
     cfg.max_context = a.max_context;
     cfg.devices = a.devices;
     cfg.parallel = a.parallel;

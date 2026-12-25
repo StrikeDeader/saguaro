@@ -141,8 +141,8 @@ endif()
 add_library(glimmer_model glm_model.cpp register.cpp ${GLIMMER_MEM_SRC})
 target_include_directories(glimmer_model PUBLIC ${PROJECT_SOURCE_DIR}/models)
 target_link_libraries(glimmer_model PUBLIC glimmer_kernels glimmer_head glimmer_linear glimmer_dflash2
-                      glimmer_tp glimmer_cpu_slice maya_artifact maya_mem_planner maya_exec_choose maya_exec_comm
-                      maya_sample)
+                      glimmer_tp glimmer_cpu_slice glimmer_vision maya_artifact maya_mem_planner maya_exec_choose
+                      maya_exec_comm maya_sample)
 target_link_libraries(glimmer_model PRIVATE maya_warnings)
 if(MAYA_ENABLE_HIP)
   set_source_files_properties(glm_mem.cu PROPERTIES LANGUAGE HIP)
@@ -168,7 +168,10 @@ endif()
 # GL1.5: the family's vision process side (vision/glm_vision.hpp + tower.hpp) - the vision::Tower seat's
 # stub, the two ports of the pinned mtmd, the video's frame plan, the loan and the per-encode place, the
 # IMG1 / SVE1 files.  Host code only: no ggml, no device, no fixtures.
-add_library(glimmer_vision vision/glm_vision.cpp)
+# (gl-pictures-141 step 1: glm_tower.cpp + glm_proc.cpp - the family's seat adapter over the external vision
+#  program (vision-glimmer, tools/glimmer/vision) and the host's minimal child-process wrapper for it; the
+#  loan figure is glm_place.hpp's kVisionLoanEstimate, the one glm_spec.hpp's vision fact counts.)
+add_library(glimmer_vision vision/glm_vision.cpp vision/glm_tower.cpp vision/glm_proc.cpp)
 target_include_directories(glimmer_vision PUBLIC ${PROJECT_SOURCE_DIR}/models)
 # (host-pictures-141 step 1: vision/tower.hpp is the seat's definition now - include/saguaro/model/model.hpp -
 # so the library carries the seat's own include path and its headers' dependencies)
@@ -375,6 +378,19 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(glm_vision_test PRIVATE glimmer_vision maya_warnings)
   add_test(NAME glm_vision_test COMMAND glm_vision_test)
   set_tests_properties(glm_vision_test PROPERTIES LABELS glimmer TIMEOUT 300)
+
+  # gl-pictures-141 step 1: the family's seat adapter over the external vision program - the lifecycle
+  # (the lazy start, the READY width check, the ENC round trip, QUIT), the answer file, the refusals, a
+  # program that dies and is started again, and the seat's facts (the loan pinned against glm_place.hpp's
+  # figure, so the tower and the planner cannot drift).  The program is a fake (deterministic records, no
+  # mtmd, no mmproj, no device) - it runs in every build.
+  add_executable(fake_vision_reader tests/fake_vision_reader.cpp)
+  target_compile_features(fake_vision_reader PRIVATE cxx_std_17)
+  add_executable(glm_tower_test tests/glm_tower_test.cpp)
+  target_link_libraries(glm_tower_test PRIVATE glimmer_vision maya_warnings)
+  target_compile_definitions(glm_tower_test PRIVATE FAKE_VISION_READER="$<TARGET_FILE:fake_vision_reader>")
+  add_test(NAME glm_tower_test COMMAND glm_tower_test)
+  set_tests_properties(glm_tower_test PROPERTIES LABELS glimmer TIMEOUT 300)
 
   # Review S1: the split-K decode with more splits than positions at gqa 4 / 8 - an empty split writes its gqa
   # rows only (a canary tail past the partials), the answer against an f64 softmax.  No fixtures; on a card

@@ -74,6 +74,9 @@ public:
     uint64_t take_back(int dev, uint64_t bytes) override;
     /// The steps of this process whose recorded route failed, so that the direct walk ran them: right answers, slowly.
     static int64_t fallen_steps();
+    // The family's vision tower (gl-pictures-141 step 1): GlimmerTower over the external vision program
+    // (glm_tower.hpp), loaded at bind when the config names an mmproj; null otherwise (the vision fact off).
+    vision::Tower* tower() override;
 
     // The family's declaration over the bound pack and placement (the empty spec before a successful bind):
     // the parts per member (describe_placed), the scratch the model carves from a step's ScratchView.

@@ -42,6 +42,7 @@
 #include "glimmer/kernels/glm_tp_comm.hpp"
 #include "glimmer/kernels/head.hpp"
 #include "glimmer/loader/gguf_loader.hpp"
+#include "glimmer/vision/glm_tower.hpp"
 #include "saguaro/kernels/glimmer_linear.hpp"
 
 #include <algorithm>
@@ -69,6 +70,7 @@ namespace saguaro::model::glimmer {
 namespace gk = ::glimmer::kernels;
 namespace gl = ::glimmer::loader;
 namespace gm = ::glimmer::model;
+namespace gv = ::glimmer::vision;
 namespace mk = maya::kernels;
 namespace sm = saguaro::model;
 namespace gg = saguaro::model::glimmer::graphs;
@@ -490,6 +492,9 @@ struct GlimmerModel::Impl {
     GlmPlacement placement;
     gl::Pack pack;
     sm::ModelSpec spec = empty_spec();
+    // (gl-pictures-141 step 1) the family's vision tower: GlimmerTower over the external vision program,
+    // loaded at bind when the config names an mmproj (null otherwise - the vision fact off)
+    std::unique_ptr<gv::GlimmerTower> vision_tower;
 
     // the geometry
     int64_t E = 0, V = 0, FF = 0, n_layer = 0, n_head = 0, n_kv = 0, hd = 0;
@@ -1300,6 +1305,20 @@ struct GlimmerModel::Impl {
         const gl::Geometry& g = pack.geo;
         set_geometry();
         const bool with_drafter = pack.has_drafter && cfg.drafter;
+
+        // (gl-pictures-141 step 1) the family's vision tower, by name (cfg.mmproj - the catalog's pin, and
+        // cfg.vision_exe - the vision program's path; NemoChonk's pattern, nc_model.cpp:309).  Absent: the
+        // family serves no pictures and the spec's vision fact is off.  A file that is there but not a
+        // readable program or mmproj refuses the bind by name (the tower's constructor throws; bind() turns
+        // it into the Status).  Nothing is started here (Q9: nothing resident at load - the program starts
+        // at the first encode, glm_tower.hpp).
+        if (!cfg.mmproj.empty()) {
+            gv::GlimmerTower::Config vc;
+            vc.mmproj = cfg.mmproj;
+            vc.exe = cfg.vision_exe;
+            vc.n_embd = (uint64_t) E;
+            vision_tower = std::make_unique<gv::GlimmerTower>(vc);
+        }
 
         // the placement: the caller's, or exec's plan, or the config's device set as describe() placed it
         // (place_config: one card for one device)
@@ -2851,6 +2870,7 @@ sm::spec::ModelDrafter* GlimmerModel::drafter() { return p_->drafter.get(); }
 
 int64_t GlimmerModel::fallen_steps() { return g_fallen_steps; }
 int GlimmerModel::read_chunk() const { return p_->read_rows > 0 ? 4096 : 0; }
+vision::Tower* GlimmerModel::tower() { return p_->vision_tower.get(); }
 
 const sm::ModelSpec& GlimmerModel::spec() const { return p_->spec; }
 

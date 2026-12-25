@@ -53,6 +53,8 @@ def host_args(cfg: dict) -> list[str]:
         args += ["--mtp", str(cfg["mtp_pack"])]
     if cfg.get("mmproj"):              # the vision tower's mmproj (absent: the family serves no pictures)
         args += ["--mmproj", str(cfg["mmproj"])]
+    if cfg.get("vision_exe"):          # the vision program's path (gl-pictures-141: Glimmer's tower drives it;
+        args += ["--vision-exe", str(cfg["vision_exe"])]   # absent: a family whose tower is in the host)
     devs = cfg.get("devices")
     if devs is not None:
         args += ["--devices", ",".join(str(d) for d in (devs if isinstance(devs, list) else [devs]))]

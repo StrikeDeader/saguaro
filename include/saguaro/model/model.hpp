@@ -493,6 +493,9 @@ struct ModelConfig {
                                   // read when the pack carries no MTP tensors; empty: the pack alone (nc-n1-7-setup's key)
     std::string mmproj;           // the vision tower's mmproj file (host-pictures-141 step 2: NemoChonk reads it by
                                   // name; empty: the family locates its own, or has none - the vision fact is off)
+    std::string vision_exe;       // the vision program's path (gl-pictures-141 step 1: Glimmer's tower drives an
+                                  // external program - vision-glimmer, QFN's reader's shape; empty: a family whose
+                                  // tower is in the host, or has none)
     int64_t max_context = 0;      // 0: the family's trained context
     std::vector<int> devices;     // the card indices (empty: every visible)
     // the facts the host learned about `devices` (exec's shapes: a DeviceFact per card - VRAM, NUMA node - and the
