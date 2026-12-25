@@ -159,6 +159,17 @@ int main() {
         check(grown(r0) <= 24, "and the OS has it");
         check(tc.take(hold[(kAnswers - 1) % kSlots]) == nullptr, "a park after it finds none and copies as usual");
     }
+    {   // (rc2c-nits-141 A1: the budget - a small ask gives only what is needed, the rest stays)
+        TurnCaptures& tc = turn_captures();
+        auto p = [] { return std::shared_ptr<const void>(std::make_shared<int>(1)); };
+        (void) tc.put(p(), 100);
+        (void) tc.put(p(), 100);
+        check(tc.count() == 2, "two landed captures");
+        const IdleHostGiven g = give_idle_host_ram(100);
+        check(g.captures == 100 && tc.count() == 1, "the ask is met with one capture, the other stays");
+        check(g.pool == 0 && g.pre_reads == 0, "the pool and the pre-reads are not touched");
+        check(give_idle_host_ram().total() == 100 && tc.count() == 0, "the rest goes on the full give");
+    }
     {   // the bounds and the id rules
         TurnCaptures tc(100, 2);
         auto p = [] { return std::shared_ptr<const void>(std::make_shared<int>(1)); };
@@ -221,6 +232,15 @@ int main() {
         check(again != nullptr, "asked again: read again");
         again->wait();
         while (sd.fetch_jobs() < 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        {   // (rc2c-nits-141 A1: the pre-reads go LAST - a budget the captures meet keeps them)
+            TurnCaptures& tcg = turn_captures();
+            auto dummy = [] { return std::shared_ptr<const void>(std::make_shared<int>(1)); };
+            (void) tcg.put(dummy(), 64 * MI);   // (a landed capture worth 64 MiB: the ask below is met by it alone)
+            check(sd.pre_read_bytes() >= 48 * MI, "a pre-read is held");
+            const IdleHostGiven bg = give_idle_host_ram(64 * MI);
+            check(bg.captures == 64 * MI && bg.pre_reads == 0, "the budget is met with the capture");
+            check(sd.pre_read_bytes() >= 48 * MI, "the pre-read is still held: pre-reads go last");
+        }
         check(give_idle_host_ram().pre_reads >= 48 * MI, "RAM short: they go");
     }
     {   // the split's checkpoints: glibc's threshold has risen, as in a running engine

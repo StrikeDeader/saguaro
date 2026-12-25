@@ -7127,7 +7127,7 @@ int main(int argc, char** argv) {
             // round 2: counted as the RAM `available` really gained across the trim (measured_give) - a claim
             // the host never saw must not stand in for the tier's give
             const auto before = strata::core::available_host_bytes();
-            const strata::core::IdleHostGiven idle = strata::core::give_idle_host_ram();
+            const strata::core::IdleHostGiven idle = strata::core::give_idle_host_ram((size_t) bytes);
             const size_t pooled = idle.total();
             if (pooled > 0) {
                 const uint64_t real = strata::core::host_grow::measured_give(

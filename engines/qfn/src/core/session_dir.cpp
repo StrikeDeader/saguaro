@@ -1097,11 +1097,18 @@ FetchJobPtr SessionDir::submit_fetch(const std::vector<int32_t>& ids, bool cvec,
 FetchJobPtr SessionDir::take_fetch_job(const std::vector<int32_t>& ids, bool cvec) {
     std::lock_guard<std::mutex> lk(mu_);
     const auto matches = [&](const FetchJobPtr& j) { return j->ids == ids && j->cvec == cvec; };
+    // (rc2c-nits-141 A3) note the request took a pre-read: request_passed then knows it is not a request that went
+    // by with none, and does not record a passed_ key that would suppress the next pre-read of these ids
+    const auto note_taken = [&] {
+        taken_.push_back(pre_read_key(ids, cvec));
+        if (taken_.size() > kFetchQueueCap) taken_.pop_front();
+    };
     // 1. a settled job for these ids: a pool thread has already read it.  Take it - its wait() returns at once.
     for (size_t i = 0; i < fetch_ready_.size(); ++i) {
         if (matches(fetch_ready_[i])) {
             FetchJobPtr job = fetch_ready_[i];
             fetch_ready_.erase(fetch_ready_.begin() + (std::ptrdiff_t) i);
+            note_taken();
             return job;
         }
     }
@@ -1113,7 +1120,7 @@ FetchJobPtr SessionDir::take_fetch_job(const std::vector<int32_t>& ids, bool cve
     if (match_it == fetch_jobs_.end()) {
         // 3. a job a pool thread is reading right now: claim it and wait on its read rather than read the file again
         for (auto& j : fetch_inflight_)
-            if (matches(j) && !j->claimed.load()) { j->claimed.store(true); return j; }
+            if (matches(j) && !j->claimed.load()) { j->claimed.store(true); note_taken(); return j; }
         return nullptr;
     }
     FetchJobPtr job = *match_it;
@@ -1126,6 +1133,7 @@ FetchJobPtr SessionDir::take_fetch_job(const std::vector<int32_t>& ids, bool cve
     }
     fetch_jobs_.swap(kept);
     job->claimed.store(true);
+    note_taken();
     return job;
 }
 
@@ -1144,6 +1152,12 @@ void SessionDir::request_passed(const std::vector<int32_t>& ids, bool cvec) {
     const auto key = pre_read_key(ids, cvec);
     std::vector<FetchJobPtr> out;   // freed after the lock
     std::lock_guard<std::mutex> lk(mu_);
+    // (rc2c-nits-141 A3) the request took its pre-read job (take_fetch_job noted it): its job is no longer here
+    // to find - settled and taken, or claimed in the queue - so this is NOT a request that went by with none.
+    // Consume the note and record nothing: a passed_ key here would suppress the next pre-read of these ids.
+    bool took = false;
+    const auto taken_it = std::find(taken_.begin(), taken_.end(), key);
+    if (taken_it != taken_.end()) { taken_.erase(taken_it); took = true; }
     const auto matches = [&](const FetchJobPtr& j) { return j->cvec == cvec && j->ids == ids; };
     bool found = false;
     for (auto* q : {&fetch_ready_, &fetch_jobs_})
@@ -1155,7 +1169,7 @@ void SessionDir::request_passed(const std::vector<int32_t>& ids, bool cvec) {
         }
     for (const FetchJobPtr& j : fetch_inflight_)
         if (matches(j)) { found = true; j->claimed.store(true); }   // (not kept once read)
-    if (found) return;
+    if (found || took) return;
     // the reader may submit it only after this (its line was handed over first)
     passed_.push_back(key);
     if (passed_.size() > kFetchQueueCap) passed_.pop_front();

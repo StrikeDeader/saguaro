@@ -2310,8 +2310,11 @@ uint64_t vram_relief(int dev, uint64_t bytes) {
     }
     return f ? f(dev, bytes) : 0;
 }
-// P124e: the same idea for the host's RAM - a K/V grow that RAM refuses asks the resident expert tier, which gives
-// way from its coldest experts (set_host_relief in generate.cpp); returns the bytes it handed back, 0 when none.
+// P124e: the same idea for the host's RAM - a K/V grow that RAM refuses asks the give-way hook (set_host_relief in
+// generate.cpp), which takes from the evictable consumers, cheapest to refetch first: the park pool's idle blocks
+// and the held captures, then the PLE row cache, and only then the resident expert tier from its coldest experts;
+// returns the bytes it handed back, 0 when none.  (rc2c-nits-141 B8: the hook grew the pool and the PLE cache since
+// P124e - the comment said only the expert tier gave.)
 void set_host_relief(HostRelief f) {
     std::lock_guard<std::mutex> lk(g_host_relief_mu);
     g_host_relief = std::move(f);

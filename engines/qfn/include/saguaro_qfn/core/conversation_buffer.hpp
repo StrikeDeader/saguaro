@@ -21,7 +21,12 @@
 #if defined(__linux__) || defined(__APPLE__)
 #include <sys/mman.h>
 #endif
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX   // (write_pacer.hpp's pattern: windows.h's min/max macros would break the std::min below)
+#endif
+#include <windows.h>
+#else
 #include <unistd.h>
 #endif
 
@@ -80,7 +85,12 @@ struct StateBytes : std::vector<uint8_t, BigBlockAlloc<uint8_t>> {
 
 /// `most`, but at most a sixteenth of the machine's RAM: the bound of a pool that only saves work.
 inline size_t host_ram_share(size_t most) {
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};   // (the same reading platform/memory.cpp's total_physical_memory takes)
+    ms.dwLength = sizeof ms;
+    if (::GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys > 0)
+        return std::min(most, (size_t) ms.ullTotalPhys / 16);
+#else
     const long pages = ::sysconf(_SC_PHYS_PAGES), page = ::sysconf(_SC_PAGESIZE);
     if (pages > 0 && page > 0) return std::min(most, (size_t) pages * (size_t) page / 16);
 #endif

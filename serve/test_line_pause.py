@@ -403,6 +403,21 @@ class LinePause(unittest.TestCase):
             self.assertEqual(done[0]["finish"], "length")
             self.assertFalse(any(eng.slot_busy))
 
+    def test_a_memory_end_line_is_the_ends_not_a_wait(self):
+        """(rc2c-nits-141 B8) `BWAIT <slot> memory_end ...` is a growth wait's bounded-stuck END, not a wait: the
+        reasons a heartbeat carries are the protocol's own (memory, game, vision, card_in_use, deadlock_break), and
+        the end's note rides the answer (D-054). The driver records a real wait reason and leaves the END alone - no
+        'waits: memory_end' heartbeat, and no 'memory_end' left in pause_waiting for the BDONE to have to clean."""
+        eng = self.engine(FAKE_PAUSE)
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            eng._pause_line("BWAIT 0 memory")                       # a real wait: recorded and said once
+            eng._pause_line("BWAIT 0 memory_end tokens=131072 available_mib=3990 reserve_mib=4096 "
+                            "context_mib=5120 waited_s=120")          # the END: not a wait, left alone
+        self.assertEqual(eng.pause_waiting[0]["reason"], "memory")        # the END did not overwrite the wait
+        self.assertEqual(eng.last_pause["text"], "slot 0 waits: memory")  # never 'waits: memory_end'
+        self.assertNotIn("waits: memory_end", said.getvalue())
+
     def test_the_pause_facts_reach_the_metrics(self):
         """MEM-9's cause/bytes/length in /metrics (OBS-1: the Monitor page itself stays clean): the seconds
         paused per cause (the BRESUME lines' paused_ms) and the bytes paused right now per cause."""

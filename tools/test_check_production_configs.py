@@ -191,8 +191,9 @@ class AfterTheUpdate(unittest.TestCase):
         defaults = CPC.MC.tuning_defaults()
         self.assertIn("SAGUARO_DENSE_F32", defaults)          # (the sm_61 row Paul's beta.4 FAIL named)
 
-        def misses_it(cfg, d, archs):                                # (a migration that leaves the key: it survives)
-            new, changes = CPC.MC.migrate(cfg, {k: v for k, v in d.items() if k != "SAGUARO_DENSE_F32"}, archs)
+        def misses_it(cfg, d, archs, machine_env=None):           # (a migration that leaves the key: it survives)
+            new, changes = CPC.MC.migrate(cfg, {k: v for k, v in d.items() if k != "SAGUARO_DENSE_F32"}, archs,
+                                          machine_env)
             return new, changes
 
         out = io.StringIO()

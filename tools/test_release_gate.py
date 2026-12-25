@@ -597,6 +597,15 @@ class ProdConfigsStep(unittest.TestCase):
         self.assertIn(".venv/bin/python", s)               # (the install's own venv python, the house idiom)
         self.assertIn(f"BETA={BETA}", s)
 
+    def test_the_step_passes_the_host_s_cards_as_arch(self):
+        # (rc2c-nits-141 C5: the check reads the host's own cards' rows instead of probing the machine once per
+        #  config - a probe that fails (nvidia-smi not answering) left config_archs None and every key passing.
+        #  A host with no arch - mac, Metal, where config_archs is frozenset() with no probe - passes none.)
+        self.assertIn("--arch sm_75", steps("mangonel")["prod-configs"])     # (4x Tesla T4)
+        self.assertIn("--arch gfx1201", steps("mortar")["prod-configs"])     # (RX 9070 XT, HIP)
+        self.assertIn("--arch sm_61", steps("paul")["prod-configs"])         # (Tesla P40)
+        self.assertNotIn("--arch", steps("mac")["prod-configs"])             # (Metal: no arch, probes as before)
+
     def test_the_step_sits_between_report_and_the_model_steps_and_is_not_wrapped(self):
         names = [name for name, _ in RG.steps_for("mangonel", "v1.3.0-rc8", knobs())]
         self.assertGreater(names.index("prod-configs"), names.index("report"))

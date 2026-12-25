@@ -2006,6 +2006,8 @@ class StrataEngine:
             print(f"[saguaro] {self.last_pause['text']}", flush=True)
         else:                                            # BWAIT <slot> <reason>
             reason = f[2] if len(f) > 2 else "?"
+            if reason == "memory_end":                   # (rc2c-nits-141 B8) the growth wait's bounded-stuck END, not
+                return                                   #  a wait reason: the note rides the answer, the BDONE clears it
             prev = self.pause_waiting.get(slot)
             self.pause_waiting[slot] = {"reason": reason, "since": now}
             if prev is None or prev["reason"] != reason:   # said when a wait starts or its reason changes

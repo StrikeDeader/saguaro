@@ -1357,6 +1357,35 @@ int main() {
             check(t->ready() && t->image && t->image->live.ids == ids, "the settled job carries the result");
         }
         fs::remove_all(d8);
+
+        // (rc2c-nits-141 A3) a request that TOOK its pre-read is not a request that went by with none.  The old
+        // request_passed could not see the job it had taken (settled and taken: gone from every list), so it
+        // recorded a passed_ key for it - and that key suppressed the NEXT pre-read of the same ids, leaving the
+        // following request to read its conversation inline.  take_fetch_job now notes the take; request_passed
+        // consumes the note and records nothing.
+        const fs::path dA3 = fs::temp_directory_path() / ("strata-sessiondir-f10-took-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(dA3);
+        {
+            SessionDir::Options o = opts(dA3, id);
+            o.fetch_threads = 1;
+            SessionDir sd(o);
+            sd.open();
+            auto ids = tokens(810000, 300);
+            sd.write(std::make_shared<SavedConversation>(conv(ids, 1)));
+            sd.flush();
+            auto j = sd.submit_pre_read(ids, false);
+            check(j != nullptr, "A3: the reader's pre-read is started");
+            j->wait();                                   // settled and untaken: kept for the request
+            for (int i = 0; i < 5000 && sd.fetch_jobs() != 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            auto t = sd.take_fetch_job(ids, false);
+            check(t == j, "A3: the request takes its pre-read");
+            sd.request_passed(ids, false);               // the request has its state now
+            auto next = sd.submit_pre_read(ids, false);  // the next request's pre-read of the same ids
+            check(next != nullptr, "A3: a request that took its pre-read does not suppress the next one");
+            if (next != nullptr) next->wait();
+        }
+        fs::remove_all(dA3);
     }
     // stall-disk-wait: the fetch-site gate's contract.  The serve loop skips the folder's reader pool and the read
     // when best_tokens(ids) <= beat (fetch_run only takes an entry deeper than beat, and best_tokens is the same

@@ -456,6 +456,7 @@ private:
     std::deque<FetchJobPtr> fetch_ready_;                // read, settled, waiting for their request to take them
     std::vector<FetchJobPtr> fetch_inflight_;            // popped by a pool thread, being read (a take claims it)
     std::deque<std::pair<size_t, uint64_t>> passed_;     // requests that went by with no job yet (length, hash)
+    std::deque<std::pair<size_t, uint64_t>> taken_;      // (rc2c-nits-141 A3) requests that took their pre-read job: request_passed consumes these instead of recording a passed_ key, so a request that HAD a pre-read is not mistaken for one that went by with none
     std::condition_variable fetch_cv_;
     uint64_t fetch_seq_ = 0;
     std::vector<std::thread> fetchers_;

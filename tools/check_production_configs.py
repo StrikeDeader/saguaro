@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -51,10 +52,12 @@ if str(ROOT / "tools") not in sys.path:
 import migrate_live_config as MC  # noqa: E402  the migration's own classification: one source
 
 
-def check_config(cfg: dict, defaults: dict, archs=None) -> tuple:
+def check_config(cfg: dict, defaults: dict, archs=None, machine_env=None) -> tuple:
     """One config's verdict: (fails, notes) as lists of (key, value, reason) - the fails being the env
     switches the tuning table already gives (equal to the row's default: the migration drops them), the
-    notes the overrides of a row default (different: kept by the migration, the operator's call)."""
+    notes the overrides of a row default (different: kept by the migration, the operator's call).
+    `machine_env`: the process environment the engine would read a row's off switch from (os.environ
+    where the check runs); None = the config's env alone."""
     env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
     fails, notes = [], []
     for key, value in env.items():
@@ -67,7 +70,7 @@ def check_config(cfg: dict, defaults: dict, archs=None) -> tuple:
                 break
         if default is None:
             continue
-        fate, why = MC.tuning_fate(text, default, archs, env)
+        fate, why = MC.tuning_fate(text, default, archs, env, machine_env)
         if fate == "given":
             fails.append((str(key), text, why))
         elif fate == "override":
@@ -75,7 +78,7 @@ def check_config(cfg: dict, defaults: dict, archs=None) -> tuple:
     return fails, notes
 
 
-def check_after_update(paths: list, defaults: dict, work: Path, migrate=None, archs=None) -> tuple:
+def check_after_update(paths: list, defaults: dict, work: Path, migrate=None, archs=None, machine_env=None) -> tuple:
     """The configs as the stock --update leaves them: each copied into `work` (the original only read), the
     candidate's migration run over the copy, the migrated copy written beside it and checked.  Returns (rc,
     n_fails, n_notes) after printing a NOTE per key the migration removes and the check's lines on the copy."""
@@ -94,7 +97,7 @@ def check_after_update(paths: list, defaults: dict, work: Path, migrate=None, ar
             continue
         try:
             cards = MC.config_archs(cfg) if archs is None else archs
-            migrated, changes = migrate(cfg, defaults, cards)
+            migrated, changes = migrate(cfg, defaults, cards, machine_env)
         except ValueError as e:
             print(f"FAIL {path.name}: the migration cannot run on it: {e}")
             n_fails += 1
@@ -106,7 +109,7 @@ def check_after_update(paths: list, defaults: dict, work: Path, migrate=None, ar
                 n_notes += 1
                 print(f"NOTE {path.name}: {c.key}={c.value} - the stock --update's migration removes it "
                       f"({c.reason})")
-        fails, notes = check_config(migrated, defaults, cards)
+        fails, notes = check_config(migrated, defaults, cards, machine_env)
         n_fails += len(fails)
         n_notes += len(notes)
         for key, value, reason in fails:
@@ -168,7 +171,7 @@ def main(argv=None) -> int:
             work = gate_work.default_work(ROOT, "prod-configs-")
         print(f"# the configs copied to {work}, migrated there as the stock --update would")
         try:
-            rc, n_fails, n_notes = check_after_update(paths, defaults, work, archs=archs)
+            rc, n_fails, n_notes = check_after_update(paths, defaults, work, archs=archs, machine_env=os.environ)
             print(f"# {len(paths)} config(s) checked after the update's migration: {n_fails} FAIL, {n_notes} NOTE")
         finally:
             # (the check's own folder goes when the check ends - the saved conversations of a gate run's leftovers
@@ -183,7 +186,8 @@ def main(argv=None) -> int:
             print(f"{path}: cannot read: {e}", file=sys.stderr)
             rc = 2
             continue
-        fails, notes = check_config(cfg, defaults, MC.config_archs(cfg) if archs is None else archs)
+        fails, notes = check_config(cfg, defaults, MC.config_archs(cfg) if archs is None else archs,
+                                    machine_env=os.environ)
         n_fails += len(fails)
         n_notes += len(notes)
         for key, value, reason in fails:

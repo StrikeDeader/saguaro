@@ -112,11 +112,17 @@ def judge(starts: list, *, every: int = 1, in_run: bool = False, want: int = 0,
             return "NOT-RUN", ["the engine prints no host RAM ledger on this platform (it reads /proc)"]
         return "FAIL", ["no \"host RAM ledger\" line in the log: nothing was judged (the QFN engine prints it at each "
                         "batch answer's end)"]
-    if in_run and starts[-1] is not seen[0]:
+    # (rc2c-nits-141 C6, finding 7) the old "the last start is not the first start with lines" missed a restart
+    # whose earlier start printed no ledger line at all: seen[0] was then the later start's own list.  More than
+    # one start is several start marks (len(starts) > 2), or ledger lines before the first mark (starts[0]) - a
+    # previous engine's, which makes the mark after them a second start.
+    restarted = len(starts) > 2 or (len(starts) == 2 and starts[0])
+    if in_run and restarted:
         return "FAIL", ["the engine restarted during the run: its RAM started over, so growth can not be judged"]
-    rows = starts[-1]
+    rows = seen[-1]   # (C6, finding 8) the last start WITH lines: a trailing mark that settled on none (another
+                      # process's start line, a crash at the log's end) no longer judges nothing on its own
     out = []
-    if len(starts) > 2 or (len(starts) == 2 and starts[0]):
+    if restarted:
         out.append(f"the log holds {len(starts) - 1} engine start(s): the last one's lines are judged")
     if want and len(rows) < want * MIN_ANSWERED:
         return "FAIL", out + [f"only {len(rows)} ledger lines for {want} answers: too few to judge"]

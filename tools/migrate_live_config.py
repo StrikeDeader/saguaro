@@ -11,7 +11,9 @@ fails when a production config still carries an override the tuning table alread
 What it does to a config's "env" block, per key:
 
   * a switch the TUNING table already gives ON THIS CONFIG'S CARDS - every card the config runs on has a
-    [[row]] with the name and the config's value, and that row's off switch is not set to 0 - is DROPPED.
+    [[row]] with the name and the config's value, and that row's off switch is not off (the engine's own
+    reading of it, nv_defaults.cpp's off(): any value whose first character is 0 - "0" / "00" alike) in
+    the config's env or in the machine's env the engine would read - is DROPPED.
     Another card family's row gives this machine nothing (GitHub #34: a P40 lost SAGUARO_MMQ_DIRECT=1, which
     only the sm_75 row carries); cards nobody can name here keep every key (config_archs).  Safe today and tomorrow: the engines inject the compiled tables
     themselves (engines/qfn/src/core/nv_defaults.cpp's nv_default_env and arch_defaults.cpp's
@@ -33,9 +35,15 @@ What it does to a config's "env" block, per key:
 
 The off switches (a row's `off_switch`, e.g. SAGUARO_SM75_STACK) are NOT row values: a config carrying one
 with its default state is kept and reported like any unknown key (the plan drops "when they equal the
-tuning row's default" - the row's values, nothing wider).  A name the config's own cards are given DIFFERENT
-defaults for is ambiguous: kept and reported, never dropped (today none is - the 42 names of tuning/qfn.toml carry one
-value each across all seven family files; the other six families' rows are empty as of today).
+tuning row's default" - the row's values, nothing wider).  A row whose off switch is OFF gives nothing: the
+engine reads the switch from the process environment (nv_defaults.cpp's off() - any value whose first
+character is 0, "0" / "00" alike), the config's env overriding the machine's (serve/server.py's child_env),
+so the check reads the config's env first and the machine's where the config says nothing - the machine's
+env is os.environ where this runs, what --update and the gate check pass in.  A name the config's own cards
+are given DIFFERENT defaults for is ambiguous: kept and reported, never dropped (today none is - the 42
+names of tuning/qfn.toml carry one value each; the other families' rows carry none of these names:
+glimmer's 3 rows are card-conditional (`when`) with class-keyed names of their own, ds4's 3 are empty, and
+the other five families carry no rows).
 
 The Turbo note (the 1.3.x page button's record - serve/models.py's turbo_enable writes the config's
 "turbo", turbo_on / turbo_info / turbo_disable read it) is kept and reported untouched.  The 1.4 form is
@@ -69,6 +77,7 @@ import argparse
 import copy
 import difflib
 import json
+import os
 import shutil
 import sys
 import time
@@ -143,8 +152,8 @@ def _canonical(value) -> str:
 def tuning_defaults(tuning_dir: Path | None = None) -> dict[str, TuningDefault]:
     """The tuning table's names and defaults: {name: TuningDefault} over every [[row]] value of every
     tuning/*.toml.  A name the rows give one value for carries it (as a string); a name the rows give
-    different values for carries None (ambiguous).  Rows without values (the six families whose compiled
-    tables are empty as of today) contribute nothing."""
+    different values for carries None (ambiguous).  Rows without values (ds4's 3 today) contribute
+    nothing."""
     directory = TUNING_DIR if tuning_dir is None else Path(tuning_dir)
     found: dict[str, set] = {}
     where: dict[str, list] = {}
@@ -194,23 +203,39 @@ def config_archs(cfg: dict) -> frozenset | None:
     return frozenset(found[i] for i in named)
 
 
-def card_default(default: TuningDefault, archs, env: dict) -> tuple | None:
+def _switch_off(value) -> bool:
+    """A row's off switch as the ENGINE reads it (nv_defaults.cpp's off(): any value whose first
+    character is '0' - "0", "00" and "0x" all off; the migration's exact "0" would drop a row the
+    engine considers off, and a leading space is not off to either).  None (the name is not set) is
+    not off."""
+    return "" if value is None else str(value)[:1] == "0"
+
+
+def card_default(default: TuningDefault, archs, env: dict, machine_env: dict | None = None) -> tuple | None:
     """(value, cites) of the default EVERY one of `archs` gets from its own row, None when one gets none, when
-    they differ, or when the row's off switch is 0 in this config."""
+    they differ, or when the row's off switch is off (the engine's own reading of it).  The engine reads
+    the switch from the process environment, the config's env overriding the machine's (serve/server.py's
+    child_env), so the switch is read from the config's env where it is set and from `machine_env`
+    (os.environ where this runs) where it is not; None: the config's env alone."""
     values, cites = set(), []
     for arch in sorted(archs or ()):
         row = next((r for r in default.rows if r[0] == arch), None)
-        if row is None or (row[2] and str(env.get(row[2], "")).strip() == "0"):
+        if row is None:
             return None
+        sw = row[2]
+        if sw:
+            seen = env.get(sw) if sw in env else (machine_env.get(sw) if machine_env is not None else None)
+            if _switch_off(seen):
+                return None
         values.add(row[1])
         if row[3] not in cites:
             cites.append(row[3])
     return (next(iter(values)), cites) if len(values) == 1 else None
 
 
-def tuning_fate(text: str, default: TuningDefault, archs, env: dict) -> tuple[str, str]:
+def tuning_fate(text: str, default: TuningDefault, archs, env: dict, machine_env: dict | None = None) -> tuple[str, str]:
     """A tuning name's fate on these cards: ("given" / "override" / "none", the reason in words)."""
-    given = card_default(default, archs, env)
+    given = card_default(default, archs, env, machine_env)
     if given is not None:
         value, cites = given
         if _same(text, value):
@@ -279,9 +304,11 @@ def _set_path(settings: dict, path: str, value) -> None:
     node[keys[-1]] = value
 
 
-def migrate(cfg: dict, defaults: dict | None = None, archs=None) -> tuple[dict, list]:
+def migrate(cfg: dict, defaults: dict | None = None, archs=None, machine_env: dict | None = None) -> tuple[dict, list]:
     """The config migrated to the 1.4 form, and every key's fate as [Change] in the config's own order.
     `archs`: the config's cards (config_archs); None = not known, every tuning name is kept.
+    `machine_env`: the process environment the engine would read a row's off switch from (os.environ
+    where --update and the CLI run); None = the config's env alone.
     Pure - no file IO, nothing printed.  The returned config is a new dict when a key is dropped or moved
     (the original is untouched); the same dict when nothing changed.  A config without an "env" block has
     nothing to migrate; the "turbo" note, when one is there, is reported kept (item 8's registry is in this
@@ -328,7 +355,7 @@ def migrate(cfg: dict, defaults: dict | None = None, archs=None) -> tuple[dict, 
             del new["env"][key]
             changes.append(Change("move", name, text, f"settings.{detail} now carries it"))
             continue
-        fate, why = tuning_fate(text, detail, archs, env)
+        fate, why = tuning_fate(text, detail, archs, env, machine_env)
         if fate == "given":
             if new is None:
                 new = dict(cfg)
@@ -436,7 +463,8 @@ def main(argv=None) -> int:
             print(f"{path}: cannot read: {e}", file=sys.stderr)
             rc = 2
             continue
-        new, changes = migrate(cfg, defaults, config_archs(cfg) if a.arch is None else frozenset(a.arch))
+        new, changes = migrate(cfg, defaults, config_archs(cfg) if a.arch is None else frozenset(a.arch),
+                               machine_env=os.environ)
         print(render_report(path.name, changes))
         if not changed(changes):
             print(f"{path.name}: nothing to do (already migrated, or no env block)")

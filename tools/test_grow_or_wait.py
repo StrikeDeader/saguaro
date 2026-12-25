@@ -88,6 +88,36 @@ class GrowOrEndWaits(unittest.TestCase):
         self.assertIn("round_refused()", front)
         self.assertIn("return true;", front)
 
+    def test_the_host_grow_pump_wiring(self):
+        # q1-host-grow-fix2 / fix-host-grow-need: a refused HOST grow at the launch is the memory short it is,
+        # not a fatal ERR - on 1.4.0-rc2's Paul gate that ERR ended the whole engine and lost the answer
+        # (ref/paul-0421.log).  Pinned so a refactor cannot quietly drop a piece: the short is recognised as a
+        # host short and only a non-short error is fatal, the hold is told which short it is, a slot that ended
+        # since it was staged leaves its group, and the slot-fit card's host_refused hook reads the pin's own
+        # refusal flag - which each fit attempt clears first so a stale refusal cannot leak.  (mtp.cpp's
+        # round_refused_ pins live in test_a_refused_drafter_grow_is_a_round_without_drafts above.)
+        self.assertIn("const bool hshort = !vshort && strata::core::host_grow::refused_grow(err);", self.gen)
+        self.assertIn("if (!vshort && !hshort) {", self.gen)
+        self.assertIn("hold_slots_vram(pick, k, err, hshort);", self.gen)
+        self.assertIn("std::remove_if(G.slot, G.slot + count, [&](int b) { return !bs[(size_t) b].active; })", self.gen)
+        self.assertIn("h.host_refused = [] { return strata::core::qsa_host_pin_failed(); };", self.gen)
+        fits = _body(self.gen, "h.fits = [&](bool tr) {", "h.budget_free")
+        self.assertIn("strata::core::qsa_host_pin_clear();", fits)
+
+    def test_the_refusal_marker_is_shared_with_verify(self):
+        # (rc2c-nits-141 B5) the host-grow refusal's words live ONCE: host_grow_room.hpp's kRefusalMarker,
+        # which refused_grow matches on and verify.cpp's host_grow_solo / host_grow_rows build their messages
+        # from.  A rewording in one place is then a rewording in both, so the match the pump's hold relies on
+        # cannot be dropped silently (the ERR-that-ended-the-engine of ref/paul-0421.log).  Pinned so the
+        # sharing cannot be undone back into two copies of the phrase.
+        hdr = (ROOT / "engines/qfn/include/saguaro_qfn/core/host_grow_room.hpp").read_text(encoding="utf-8")
+        self.assertIn('kRefusalMarker = "host copy is not backed"', hdr)      # the one definition
+        self.assertIn("e.find(kRefusalMarker)", hdr)                        # refused_grow matches on it
+        ver = (ROOT / "engines/qfn/src/core/verify.cpp").read_text(encoding="utf-8")
+        self.assertIn("saguaro_qfn/core/host_grow_room.hpp", ver)           # verify.cpp includes it for the constant
+        self.assertEqual(ver.count("std::string(strata::core::host_grow::kRefusalMarker)"), 2)   # both messages
+        self.assertNotIn('"host copy is not backed"', ver)                  # no second copy of the words there
+
     def test_no_memory_end_in_the_grow_path(self):
         # CTX-2: `length` is max_context's alone - the grow path ends no slot for memory or the slot budget
         self.assertNotIn('"length", true)', self.grow)

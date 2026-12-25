@@ -207,13 +207,17 @@ struct IdleHostGiven {
     size_t total() const { return captures + pre_reads + pool; }
 };
 /// Everything above, back to the OS now (the heap's freed pages a moment later, not in the count).
-inline IdleHostGiven give_idle_host_ram() {
+/// `want`: at most this many bytes are given back - the caller's ask (the host_relief hook passes the K/V
+/// growth's `bytes`); SIZE_MAX = all of it.  Given captures first, then the park pool's idle blocks, then
+/// the pre-reads LAST: once `want` is met the rest stays (a pre-read dropped is a request's read-ahead lost).
+inline IdleHostGiven give_idle_host_ram(size_t want = SIZE_MAX) {
     IdleHostGiven g;
-    g.captures = drop_landed_captures();
-    const size_t pooled = parked_block_pool_held();
-    g.pre_reads = idle_ram_givers().give();
-    (void) parked_block_pool_trim(pooled);   // (blocks they put there are in their own count)
-    g.pool = parked_block_pool_trim(0);
+    g.captures = drop_landed_captures(want);
+    if (g.captures < want) g.pool = parked_block_pool_trim(0);
+    if (g.total() < want) {
+        g.pre_reads = idle_ram_givers().give();
+        (void) parked_block_pool_trim(0);   // (their own 16 MiB blocks went to the pool as they dropped: in the pre_reads count)
+    }
     (void) heap_trim_beside();
     return g;
 }

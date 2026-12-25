@@ -3,8 +3,9 @@ ref/PLAN-migration.md P6: "Live configs migrated by the stock update; no overrid
 configs"; ARCH 4's layer 4).
 
   * the tuning table's loader: every name of every tuning/*.toml [[row]] value, one default each (today's
-    42 names of qfn.toml plus GL0.9's 9 kernel-tuning names of glimmer.toml - the other six families'
-    rows are empty as of today), no ambiguous name; the off switches are NOT row values (a config
+    42 names of qfn.toml plus GL0.9's 9 kernel-tuning names of glimmer.toml - glimmer's 3 rows are
+    card-conditional (`when`) with names of their own, ds4's 3 are empty, and the other five families
+    carry no rows), no ambiguous name; the off switches are NOT row values (a config
     carrying SAGUARO_SM75_STACK is unknown to the table);
   * the value comparison: a config's string against the TOML int/float, word for word or as numbers;
   * the rules, one test per fate, over a synthetic defaults dict: a tuning-equal switch drops (the env key
@@ -287,8 +288,8 @@ class TheConfigsOwnCards(unittest.TestCase):
     """GitHub #34 (Bg983HjPD992): --update took SAGUARO_MMQ_DIRECT=1 out of a 2x P40 config because the sm_75
     row gives it; the sm_61 row does not, so the reads lost 6 % at 8K."""
 
-    def fate(self, env, archs):
-        new, changes = MC.migrate({"env": env}, archs=archs)
+    def fate(self, env, archs, machine_env=None):
+        new, changes = MC.migrate({"env": env}, archs=archs, machine_env=machine_env)
         return new["env"], changes
 
     def test_a_p40_keeps_what_only_the_t4_row_gives(self):
@@ -310,6 +311,34 @@ class TheConfigsOwnCards(unittest.TestCase):
     def test_a_row_turned_off_gives_nothing(self):
         env = {"SAGUARO_SM75_STACK": "0", "SAGUARO_MMQ_DIRECT": "1"}
         self.assertEqual(self.fate(env, T4)[0], env)
+
+    def test_a_row_off_in_the_machine_env_gives_nothing(self):
+        # (the blind review's finding 2: the engine reads the off switch from the process environment -
+        #  an operator exporting SAGUARO_SM75_STACK=0 machine-wide turns the row off there too, and
+        #  --update keeping the switch the row would give is the value kept, not lost)
+        env = {"SAGUARO_MMQ_DIRECT": "1"}
+        self.assertEqual(self.fate(env, T4, machine_env={"SAGUARO_SM75_STACK": "0"})[0], env)
+        self.assertEqual(self.fate(env, T4, machine_env={"SAGUARO_SM75_STACK": "1"})[0], {})
+        self.assertEqual(self.fate(env, T4, machine_env={})[0], {})
+        # the config's own env wins over the machine's (child_env: the config's env overrides it): the
+        # row is on there, so the switch it gives drops as usual
+        self.assertEqual(self.fate({"SAGUARO_SM75_STACK": "1", "SAGUARO_MMQ_DIRECT": "1"}, T4,
+                                   machine_env={"SAGUARO_SM75_STACK": "0"})[0],
+                         {"SAGUARO_SM75_STACK": "1"})
+
+    def test_the_off_switch_reads_as_the_engine_reads_it(self):
+        # (the blind review's finding 3: nv_defaults.cpp's off() takes any value whose first character
+        #  is '0' - "00" is off as "0" is; the migration's exact "0" would drop a row the engine
+        #  considers off.  A leading space is not off to the engine either - it does not strip)
+        env = {"SAGUARO_MMQ_DIRECT": "1"}
+        for off in ("0", "00", "0x"):
+            with self.subTest(off):
+                self.assertEqual(self.fate({"SAGUARO_SM75_STACK": off, **env}, T4)[0],
+                                 {"SAGUARO_SM75_STACK": off, "SAGUARO_MMQ_DIRECT": "1"})
+        for on in ("1", "10", " 0"):
+            with self.subTest(on):
+                self.assertEqual(self.fate({"SAGUARO_SM75_STACK": on, **env}, T4)[0],
+                                 {"SAGUARO_SM75_STACK": on})   # (the switch itself is not a row value: kept)
 
     def test_the_cards_of_a_config(self):
         import setup

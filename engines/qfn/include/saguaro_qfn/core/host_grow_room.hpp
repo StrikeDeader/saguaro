@@ -18,20 +18,26 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace strata::core::host_grow {
 
 inline constexpr uint64_t kGiB = 1ull << 30;
 inline constexpr uint64_t kReserveFloorBytes = 4ull * kGiB;   // D-019: max(4 GiB, 10 %)
 
+/// fix-host-grow-need (rc2c-nits-141 B5): the host-grow refusal's own words, defined ONCE.  verify.cpp's
+/// host_grow_rows / host_grow_solo build their message from this and refused_grow below matches on it, so
+/// the two cannot drift - a rewording is a rewording in both.  (host_grow_room_test keeps literal copies of
+/// the messages as an independent pin on the words themselves.)
+inline constexpr std::string_view kRefusalMarker = "host copy is not backed";
+
 /// fix-host-grow-need: is `e` the K/V host copy's grow being refused inside a launch - verify.cpp's
-/// host_grow_rows / host_grow_solo ("a host copy is not backed for the window's rows")?  Such a refusal is
+/// host_grow_rows / host_grow_solo (their message carries kRefusalMarker)?  Such a refusal is
 /// a memory shortfall like any other (CTX-1, D-053): the pump holds the slot's requests (BWAIT memory, the
 /// window retries at the hold's pace) - it never ends the engine the way it did on 1.4.0-rc2's Paul gate
-/// (ref/paul-0421.log: ERR, the engine stopped, the answer lost).  The marker is the refusal's own words -
-/// both sites carry them, and a change to either fails this match (and host_grow_room_test) on purpose.
+/// (ref/paul-0421.log: ERR, the engine stopped, the answer lost).
 inline bool refused_grow(const std::string& e) {
-    return e.find("host copy is not backed") != std::string::npos;
+    return e.find(kRefusalMarker) != std::string::npos;
 }
 
 /// fix-host-grow-need: the pace of the grow's refusal pair - the "the host copy grows by ... / the host copy

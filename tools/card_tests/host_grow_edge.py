@@ -69,12 +69,24 @@ def available_mib() -> int:
     raise RuntimeError("no MemAvailable in /proc/meminfo")
 
 
+def _raise_oom_adj() -> None:
+    """(rc2c-nits-141 B3) Make this process the OOM killer's first target.  The RAM helper is the sacrificial
+    holder - it locks RAM to push the engine into host growth - so if the box runs out anyway, the helper is
+    the one to lose, not the engine.  A process may always raise its own oom_score_adj (lowering it needs
+    CAP_SYS_RESOURCE) and 1000 is the maximum; best effort, a missing or unwritable file leaves the default."""
+    try:
+        Path("/proc/self/oom_score_adj").write_text("1000")
+    except OSError:
+        pass
+
+
 def hold_main(target_mib: int, parent: int, limit_mib: int) -> int:
     """Lock RAM in 64 MiB steps until MemAvailable is `target_mib` (or `limit_mib` is locked), say so, and wait."""
     libc = ctypes.CDLL(None, use_errno=True)
     libc.prctl(1, signal.SIGKILL, 0, 0, 0)           # PR_SET_PDEATHSIG: gone with the script, however it ends
     if os.getppid() != parent:
         return 1
+    _raise_oom_adj()                                 # (rc2c-nits-141 B3) be the one the OOM killer takes, not the engine
     step, held, locked = 64 << 20, [], True
     while available_mib() > target_mib and len(held) * 64 < limit_mib:
         m = mmap.mmap(-1, step, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
@@ -197,6 +209,9 @@ def common_faults(log: str, hold_s: float) -> list:
 
 class Run:
     def __init__(self, a, exe: str | None, env: dict, name: str):
+        # (rc2c-nits-141 B1) SAGUARO_TEST_EXE is process-wide: save the old value so __exit__ puts it back and
+        # a base run (part F / g-base) never leaks its exe into the next part
+        self._saved_exe = os.environ.get("SAGUARO_TEST_EXE")
         self.a, self.out = a, Path(a.out).resolve() / name
         if exe:
             os.environ["SAGUARO_TEST_EXE"] = exe
@@ -235,7 +250,15 @@ class Run:
 
     def __exit__(self, *_exc):
         self.stop_sampling.set()
-        self.srv.stop()
+        try:
+            self.srv.stop()
+        finally:
+            # (rc2c-nits-141 B1) put the old SAGUARO_TEST_EXE back, even if the stop raised: the env is
+            # process-wide, so the base run's exe must not be what the next part reads
+            if self._saved_exe is None:
+                os.environ.pop("SAGUARO_TEST_EXE", None)
+            else:
+                os.environ["SAGUARO_TEST_EXE"] = self._saved_exe
 
     def mark(self) -> tuple:
         return cardrun.log_mark(self.srv.engine_log), cardrun.log_mark(self.srv.serve_log)
@@ -401,6 +424,24 @@ def part_f(run: Run) -> list:
     return [] if hit else ["the old engine did not end with 'host copy is not backed': this set-up does not hit the bug"]
 
 
+def _g_verdict(got: list) -> list:
+    """Part G's verdict on what the two engines answered: the candidate's texts must match the base's prompt
+    for prompt, and it must not decode slower (within 3%).  Split out of part_g so the judgement is testable
+    without a card.  (rc2c-nits-141 B2) a text difference is a FAIL, not just a printed note: part G exists to
+    catch the candidate changing behaviour, so agreeing speed alone is not a pass."""
+    n = len(got) // 2
+    bad = []
+    for (_, i, t0, r0), (_, _, t1, r1) in zip(got[:n], got[n:]):
+        same = next((k for k, (x, y) in enumerate(zip(t0, t1)) if x != y), min(len(t0), len(t1)))
+        print(f"  prompt {i}: {r0:.2f} -> {r1:.2f} tok/s; the texts agree for {same} of {len(t0)} characters", flush=True)
+        if t0 != t1:
+            bad.append(f"prompt {i}: the two engines' texts differ (agree for {same} of {len(t0)} characters)")
+    old, new = sum(g[3] for g in got[:n]) / n, sum(g[3] for g in got[n:]) / n
+    if new < 0.97 * old:
+        bad.append(f"decode is slower: {old:.2f} -> {new:.2f} tok/s")
+    return bad
+
+
 def part_g(runs: list) -> list:
     got = []
     for exe, name in runs:
@@ -412,18 +453,18 @@ def part_g(runs: list) -> list:
                 if ans.error:
                     return [f"{name}: {ans.error}"]
                 got.append((name, i, "".join(ans.text), ans.rate()))
-    n = len(got) // 2
-    for (_, i, t0, r0), (_, _, t1, r1) in zip(got[:n], got[n:]):
-        same = next((k for k, (x, y) in enumerate(zip(t0, t1)) if x != y), min(len(t0), len(t1)))
-        print(f"  prompt {i}: {r0:.2f} -> {r1:.2f} tok/s; the texts agree for {same} of {len(t0)} characters", flush=True)
-    old, new = sum(g[3] for g in got[:n]) / n, sum(g[3] for g in got[n:]) / n
-    return [] if new >= 0.97 * old else [f"decode is slower: {old:.2f} -> {new:.2f} tok/s"]
+    return _g_verdict(got)
 
 
 def plan(a, parts: list) -> list:
     """What would run; the same refusals a real run makes first."""
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8"))
     bad = []
+    # (rc2c-nits-141 B1) without SAGUARO_TEST_EXE every part would run the install's engine, not the candidate
+    # this test is for, so refuse rather than silently measure the wrong build
+    if not os.environ.get("SAGUARO_TEST_EXE"):
+        bad.append("SAGUARO_TEST_EXE is not set: the test would run the install's engine, not the candidate "
+                   "(SAGUARO_TEST_EXE=<build>/qfn/saguaro-qfn)")
     if cardrun.family_of(cfg) != "qfn":
         bad.append("not a QFN config")
     if a.port == int(cfg.get("port") or 0):

@@ -5403,8 +5403,12 @@ def do_update(a) -> int:
         # (1.4 P6 item 10, the live-config migration: the env switches the tuning table already gives
         #  this config's own cards are dropped - the engines inject the same values themselves,
         #  setenv(..., 0) - and every key left is kept AND reported; the config's old copy is kept beside it.
-        #  tools/migrate_live_config.py owns the rules; tools/check_production_configs.py is the gate that fails a config still carrying one)
-        live_cfg, live_changes = migrate_live_config.migrate(cfg, archs=migrate_live_config.config_archs(cfg))
+        #  tools/migrate_live_config.py owns the rules; tools/check_production_configs.py is the gate that fails a config still carrying one.
+        #  machine_env: a row's off switch is read from the process environment the engine would see
+        #  (nv_defaults.cpp's off()), the config's env overriding the machine's - an off switch exported
+        #  machine-wide turns the row off there too, and the switch it would give is kept.)
+        live_cfg, live_changes = migrate_live_config.migrate(cfg, archs=migrate_live_config.config_archs(cfg),
+                                                             machine_env=os.environ)
         live = migrate_live_config.changed(live_changes)
         if live:
             cfg = live_cfg

@@ -230,15 +230,22 @@ def tag_kind(ref: str) -> str:
 # its steps locally instead of ssh'ing to a name the box does not resolve - 12-22) and any other ssh alias its
 # owner's ~/.ssh/config carries.  The tools' name is always among them.
 HOSTS = {
+    # "arch": the host's cards as the tuning rows name them, for the prod-configs step's --arch (rc2c-nits-141
+    # C5): the check then reads those cards' rows instead of probing the machine once per config - a probe that
+    # fails (nvidia-smi not answering) left config_archs None and the check passing every key silently.  A host
+    # with no "arch" (mac: Metal, config_archs is frozenset() with no probe) passes no --arch and probes as before.
     "mangonel": {"desc": "4x Tesla T4, CUDA 13, AVX1, llama-swap",
                  "note": "mangonel 4x T4 (CUDA 13)", "said": "mangonel",
+                 "arch": ("sm_75",),
                  "aliases": ("mangonel",)},
     "mortar": {"desc": "RX 9070 XT (HIP)",
                "note": "mortar RX 9070 XT (HIP)", "said": "mortar",
+               "arch": ("gfx1201",),
                "aliases": ("mortar",)},
     "paul": {"desc": "Tesla P40 (sm_61, CUDA 12 - the toolkit that broke 1.2.14's build)",
              "note": "Paul's Tesla P40 (CUDA 12)", "said": "Paul's box",
              "run_as": "llm",   # (the installs there belong to the service user: the steps run as it)
+             "arch": ("sm_61",),
              "aliases": ("paul", "paulish")},   # (the box's hostname is "paulish"; the tools call it "paul")
     "mac": {"desc": "Apple Silicon (Metal)",
             "note": "Mac M2 Max (Metal)", "said": "the Mac",
@@ -530,7 +537,7 @@ def steps_for(host: str, ref: str, a) -> list:
     steps = [("update", _step_update(ref, beta)),
              ("build-log", _step_build_log(beta)),
              ("report", _step_report(beta)),
-             ("prod-configs", _step_prod_configs(beta, a)),
+             ("prod-configs", _step_prod_configs(beta, a, host)),
              ("served-smoke", _step_served_smoke(beta, a)),
              ("monitor", _step_monitor(beta, a)),
              ("page", _step_page(beta, a)),
@@ -1164,7 +1171,7 @@ test -f saguaro-report.txt || {{ echo "saguaro-report.txt was not written"; exit
 """
 
 
-def _step_prod_configs(beta: str, a) -> str:
+def _step_prod_configs(beta: str, a, host: str) -> str:
     """The P6 item 10 gate check (ref/PLAN-migration.md P6: "no overrides in production configs (gate
     check)"): tools/check_production_configs.py --install over the PRODUCTION install's configs - read-only
     (the gate's production access that reads, like the in-flight /metrics wait and Paul's config's port),
@@ -1173,10 +1180,13 @@ def _step_prod_configs(beta: str, a) -> str:
     on production migrates them (1.4 P6 item 10), or the keys come out by hand.  --after-update: the check
     runs on COPIES (the beta tree's var/gate-work/) migrated by the candidate's own live-config migration -
     on a prerelease production still runs the older release, so a key the update removes is a NOTE and only
-    one surviving the migration FAILS.  The win host has no production install and no step here."""
+    one surviving the migration FAILS.  --arch (rc2c-nits-141 C5): the host's own cards, so the check reads
+    their rows instead of probing the machine once per config - a probe that fails left it passing every key
+    silently.  The win host has no production install and no step here."""
+    arch = "".join(f" --arch {shlex.quote(x)}" for x in HOSTS.get(host, {}).get("arch", ()))
     return f"""BETA={beta}
 cd "$BETA" || exit 1
-.venv/bin/python tools/check_production_configs.py --install {PRODUCTION} --after-update{_keep_work_arg(a)}
+.venv/bin/python tools/check_production_configs.py --install {PRODUCTION} --after-update{arch}{_keep_work_arg(a)}
 """
 
 

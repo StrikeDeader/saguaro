@@ -1,5 +1,6 @@
 """tools/card_tests/test_host_grow_edge.py - the host-grow edge card test's own parts, no card: the RAM helper is gone
-with its parent, the dry run starts nothing, and the log checks see the old engine's words."""
+with its parent, the dry run starts nothing and refuses without SAGUARO_TEST_EXE, a Run puts that variable back, and
+the log checks see the old engine's words."""
 import contextlib
 import io
 import json
@@ -10,6 +11,8 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -31,16 +34,75 @@ class HostGrowEdge(unittest.TestCase):
             time.sleep(0.1)
         self.assertFalse(os.path.exists(f"/proc/{pid}"))
 
+    def test_the_helper_raises_its_own_oom_score(self):
+        # (rc2c-nits-141 B3) the RAM helper is the sacrificial holder: it raises its own oom_score_adj so an
+        # OOM takes the helper, not the engine.  Run in a subprocess - so this test's own score is untouched -
+        # and read back the value the helper set
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import host_grow_edge as h; h._raise_oom_adj(); "
+                "print(open('/proc/self/oom_score_adj').read().strip())")
+        out = subprocess.run([sys.executable, "-c", code, str(HERE)], capture_output=True, text=True,
+                             check=True).stdout.strip()
+        self.assertEqual(out, "1000")
+
     def test_the_dry_run_starts_nothing(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = Path(d) / "m.json"
             cfg.write_text(json.dumps({"exe": "/x/saguaro-qfn", "port": 8080, "args": ["--max-context", "1048576"]}))
             out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                ok = H.main(["x", str(cfg), "--port", "8093", "--out", f"{d}/out", "--dry-run"])
-                live = H.main(["x", str(cfg), "--port", "8080", "--out", f"{d}/out", "--dry-run"])
+            # (rc2c-nits-141 B1) plan() now requires the candidate, so name one: this test is about the port
+            with patch.dict(os.environ, {"SAGUARO_TEST_EXE": "/x/build/qfn/saguaro-qfn"}):
+                with contextlib.redirect_stdout(out):
+                    ok = H.main(["x", str(cfg), "--port", "8093", "--out", f"{d}/out", "--dry-run"])
+                    live = H.main(["x", str(cfg), "--port", "8080", "--out", f"{d}/out", "--dry-run"])
             self.assertEqual((ok, live), (0, 1), out.getvalue())
             self.assertFalse((Path(d) / "out").exists())
+
+    def test_the_dry_run_refuses_without_the_test_exe(self):
+        # (rc2c-nits-141 B1) with no candidate named the parts would measure the install's engine, so the
+        # run refuses instead of starting - and a dry run says so before anything is launched
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "m.json"
+            cfg.write_text(json.dumps({"exe": "/x/saguaro-qfn", "port": 8080, "args": ["--max-context", "1048576"]}))
+            out = io.StringIO()
+            with patch.dict(os.environ, {}):
+                os.environ.pop("SAGUARO_TEST_EXE", None)
+                with contextlib.redirect_stdout(out):
+                    ok = H.main(["x", str(cfg), "--port", "8093", "--out", f"{d}/out", "--dry-run"])
+            self.assertEqual(ok, 1, out.getvalue())
+            self.assertIn("SAGUARO_TEST_EXE", out.getvalue())
+            self.assertFalse((Path(d) / "out").exists())
+
+    def test_the_run_restores_the_test_exe_after_it(self):
+        # (rc2c-nits-141 B1) Run points SAGUARO_TEST_EXE at its own engine while it lives; __exit__ must put
+        # the old value back so a base run does not leak its exe into the next part.  The server is never
+        # started (CardServer.stop is a no-op before start), so this needs no card
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "m.json"
+            cfg.write_text(json.dumps({"exe": "/x/saguaro-qfn", "port": 8080, "args": ["--max-context", "1048576"]}))
+            a = SimpleNamespace(config=str(cfg), out=f"{d}/out", port=8093)
+            with patch.dict(os.environ, {"SAGUARO_TEST_EXE": "/sentinel/candidate"}):
+                run = H.Run(a, "/candidate/engine", {}, "restore")
+                self.assertEqual(os.environ["SAGUARO_TEST_EXE"], "/candidate/engine")
+                run.__exit__()
+                self.assertEqual(os.environ["SAGUARO_TEST_EXE"], "/sentinel/candidate")
+                run.samples.close()
+
+    def test_part_g_fails_on_a_text_difference(self):
+        # (rc2c-nits-141 B2) part G compares the base engine's answers to the candidate's prompt for prompt:
+        # identical texts at comparable speed pass; a text difference FAILS even when the speed is fine (the
+        # candidate changed behaviour); a slow decode fails too
+        base = [("g-base", 0, "hello world", 10.0), ("g-base", 1, "second prompt", 10.0), ("g-base", 2, "third", 10.0)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            same = [("g-new", 0, "hello world", 10.0), ("g-new", 1, "second prompt", 10.0), ("g-new", 2, "third", 10.0)]
+            self.assertEqual(H._g_verdict(base + same), [])
+            diff = [("g-new", 0, "hello wrld", 10.0), ("g-new", 1, "second prompt", 10.0), ("g-new", 2, "third", 10.0)]
+            differ = H._g_verdict(base + diff)
+            slow = [("g-new", 0, "hello world", 1.0), ("g-new", 1, "second prompt", 1.0), ("g-new", 2, "third", 1.0)]
+            slower = H._g_verdict(base + slow)
+        self.assertEqual(len(differ), 1, differ)
+        self.assertIn("differ", differ[0])
+        self.assertEqual(len(slower), 1, slower)
+        self.assertIn("slower", slower[0])
 
     def test_the_faults_in_a_log(self):
         self.assertEqual(H.common_faults("slot 0 waits at 131063 tokens", 90), [])

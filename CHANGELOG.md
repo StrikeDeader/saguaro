@@ -239,6 +239,9 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
 - **Ranks, one step further.** A request with a queue level but no rank now gets that level's rank (high 8, normal 5,
   low 2, within its ceiling). On QFN and Qwen4, `SAGUARO_RANK_SHARE=1` gives a higher-ranked answer more of each step's
   drafts, and no running answer waits more than 8 steps; off until measured.
+- **RAM given back to a growing conversation is only what it asks for,** saved read-aheads last. On Windows the turn
+  captures and the parked pool are now capped by the PC's RAM as on Linux. `--update` keeps a speed setting when its
+  off switch is set for the whole machine.
 
 ### Saguaro 1.4.0-beta (prerelease)
 

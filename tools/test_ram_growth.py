@@ -112,6 +112,23 @@ class Judge(unittest.TestCase):
         self.assertEqual(v, "PASS", out)
         self.assertIn("the last one's lines are judged", out)
 
+    def test_a_restart_before_any_ledger_line_is_still_a_restart(self):
+        # (rc2c-nits-141 C6, review finding 7: the engine restarts before any answer completes, so the earlier
+        #  start printed no ledger line at all.  seen[0] is then the later start's own list and the old
+        #  "the last start is not the first start with lines" check missed the restart.)
+        v, out = judged([START, START] + [line(2) for _ in range(300)], in_run=True, want=300)
+        self.assertEqual(v, "FAIL")
+        self.assertIn("the engine restarted during the run", out)
+
+    def test_a_trailing_start_with_no_lines_judges_the_earlier_start(self):
+        # (rc2c-nits-141 C6, review finding 8: standalone judge over a log whose last start mark settled on no
+        #  ledger line - another process's start line, a crash at the log's end.  It judges the last start WITH
+        #  lines instead of NOT-RUN "0 ledger lines".)
+        v, out = judged([line(2) for _ in range(300)] + [START])
+        self.assertEqual(v, "PASS", out)
+        self.assertIn("the log holds 1 engine start", out)
+        self.assertIn("over 300 lines", out)
+
     def test_a_missing_line_is_no_pass(self):
         v, out = judged(["saguaro batch: slot 1's answer done (stop)\n"], in_run=True, want=300)
         self.assertEqual(v, "FAIL")
