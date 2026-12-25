@@ -2941,18 +2941,7 @@ struct PgGdnP { uint32_t n_tok, h_k, h_v, channels; float eps; uint32_t f32; };
 struct PgPlan { uint32_t n_ent, topk, n_expert, tm, n_blocks; };
 struct PgMm { uint64_t gate_off, up_off, down_off, gu_stride, d_stride; uint32_t gu_row, d_row, n_embd, n_ff; };
 int pg_unit(int t) { return t == ref::Q2_0 || t == ref::IQ3_S || t == ref::BF16 || t == ref::F32 ? 16 : 32; }
-// the v2 (M4) expert tiles: the K-quants need TK 128, Q8_0 / IQ4_XS TK 32 (their 32-value units), the rest TK 16
-// rows of FF a gate/up threadgroup covers (gu2_tile's TN): the indirect grid's x is NFF / this (meta[2] or meta[11])
-int gu2_tn(int t) { return t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K ? 16 : 64; }
-std::string gu2_tile(int t) {
-    if (t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K) return "_16_16_128_2";   // the M4's best (513fc615)
-    if (t == ref::Q8_0 || t == ref::IQ4_XS) return "_16_64_32_2";
-    return "_16_64_16_2";
-}
-std::string dn2_tile(int t) {
-    if (t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K) return "_16_64_128_2";   // Qwen4's K-quant down (UD-Q4_K_XL: Q5_K / Q6_K)
-    return t == ref::IQ4_NL || t == ref::Q5_1 || t == ref::Q8_0 || t == ref::IQ4_XS ? "_16_64_32_2" : "_16_64_16_2";
-}
+// (gu2_tn, gu2_tile, dn2_tile: chain_load.hpp)
 }  // namespace
 
 struct Window::PromptGemm {

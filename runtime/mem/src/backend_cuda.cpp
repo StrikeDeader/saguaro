@@ -16,7 +16,7 @@
 #include "saguaro/mem/vmm_step.hpp"   // the HIP branch's G15/G16 arithmetic (pure, no device)
 
 #include <cuda_runtime.h>
-#if !defined(MAYA_USE_HIP)
+#if !defined(MAYA_USE_HIP) && !defined(SAGUARO_GPU_METAL)
 #include <cuda.h>   // the CUDA driver API's types + cuMem* declarations (the CUDA branch's entry-point query)
 #endif
 
@@ -38,7 +38,7 @@ namespace {
 // where this ROCm ships it (the configure-time probe, SAGUARO_MEM_HIP_VMM); and a refusing stub where it does
 // not, so a HIP build without the API keeps the pre-family behaviour (the granule 0, the pool refusing).
 
-#if !defined(MAYA_USE_HIP)
+#if !defined(MAYA_USE_HIP) && !defined(SAGUARO_GPU_METAL)
 // CUDA: the driver's virtual-memory entry points, resolved through the runtime's entry-point query (no link
 // to libcuda) - ds4_elastic.hpp's Vmm, moved.  Resolved once; a driver without them reports no VMM.
 struct VmmApi {
@@ -365,7 +365,7 @@ inline BackendError vmm_op_set_access(int dev, void* base, size_t off, size_t by
     if (!hip_grant(dev, (uint64_t) (uintptr_t) base, off, bytes)) return BackendError::unknown;
     return BackendError::ok;
 }
-#else  // MAYA_USE_HIP without the configure-time probe's verdict - this ROCm does not ship the hipMem* virtual
+#else  // Metal, and MAYA_USE_HIP without the configure-time probe's verdict - this ROCm does not ship the hipMem* virtual
 // memory API: the family refuses with BackendError::unsupported and writes the out-params, exactly as the
 // interface's additive default does (backend.hpp), so the granule is 0, the DS4 pool's init refuses, and every
 // conversation's KV is allocated whole - the behaviour a HIP build without the API had before the family existed.
