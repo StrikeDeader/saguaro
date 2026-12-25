@@ -276,6 +276,30 @@ int main() {
         CHECK(sg::vision_route(a).route == sg::VisionRoute::cpu, "the host cannot hold the parked K/V: the CPU");
     }
 
+    // ---- the stages' layers by time: the stage with the head and the drafter gives layers away
+    {
+        ex::TopologyFacts four = mangonel();
+        sg::GlmPlaceOpts o = po;
+        o.drafter = true;
+        const ex::Plan even = sg::row_plan(*sg::find_layout_row("mangonel-tp2x2"), four, g);
+        const sg::GlmTypes t = sg::GlmTypes::uniform("Q4_K");
+        const std::vector<uint64_t> vram(4, 16 * GiB);
+        const uint64_t drafter = 18 * GiB / 10;
+        const auto first = [&](double share, uint64_t bytes, const std::vector<uint64_t>& v) {
+            return sg::split_by_time(g, even, o, t, bytes, v, share).stages[0].layer_end;
+        };
+        const int n = (int) g.n_layer, half = even.stages[0].layer_end;
+        std::printf("tp2x2 by time: %d of %d layers first; writing %d, 0.75 %d, 0.5 %d, 0.25 %d, reading %d\n", half, n,
+                    first(1, drafter, vram), first(0.75, drafter, vram), first(0.5, drafter, vram), first(0.25, drafter, vram),
+                    first(0, drafter, vram));
+        CHECK(first(1, drafter, vram) > half && first(1, drafter, vram) < n, "writing: layers leave the drafter's stage");
+        CHECK(first(0, drafter, vram) == half, "reading alone keeps the even split");
+        CHECK(first(1, 0, vram) <= first(1, drafter, vram), "without the drafter's work fewer leave");
+        CHECK(first(1, drafter, {}) == half && first(1, drafter, {0, 0, 0, 0}) == half, "no memory figures: the plan stays");
+        const ex::Plan c = sg::split_by_time(g, even, o, t, drafter, vram, 1);
+        CHECK(c.stages[0].layer_end == c.stages[1].layer_begin && c.stages[1].layer_end == n, "the layers stay whole");
+    }
+
     // ---- Paul: the P40 alone with the drafter, 1M allowed for one conversation
     {
         const ex::TopologyFacts pa = one_card("Tesla P40", 24 * GiB);

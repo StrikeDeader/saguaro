@@ -482,6 +482,68 @@ inline GlmDeviceNeed device_need(const GlmPlacement& p, int mi, const gl::Geomet
     return d;
 }
 
+// ---- the stages' layers by time ----------------------------------------------------------------------------------
+//
+// Reads and steps run through the stages like through a pipeline, so the slowest stage sets the pace.  The kernels are
+// bound by the cards' memory speed: a card's time a step goes with the weight bytes it reads - its layers, its head rows
+// and, when writing, the drafter.  A read uses the layers alone.
+
+// How much of the pace is writing's; the rest is reading's.  Measured on 2 + 2 T4s, 26 -> 35 of 52 layers first: writing
+// +5 % (4 chats) and +13 % (8), an 8.6K read -3 %.  A read the layers' time really bounds would lose more: weigh it anew.
+constexpr double kWriteShare = 0.75;
+
+struct SplitScore {
+    double pace = 0;    // the slowest stage's bytes, reading and writing weighed (less is faster)
+    double room = 0;    // positions of conversation the tightest card holds, relative
+};
+
+inline SplitScore split_score(const GlmPlacement& p, const gl::Geometry& g, const GlmTypes& t, uint64_t drafter_bytes,
+                              const std::vector<uint64_t>& vram, double write_share) {
+    const GlmKvBytes kv = kv_bytes(g, 1, 1);
+    double write = 0, read = 0, room = -1;
+    for (int mi = 0; mi < p.n(); ++mi) {
+        const GlmDeviceNeed d = device_need(p, mi, g, t, kv, drafter_bytes, 0, 0);
+        GlmPlacement bare = p;
+        bare.drafter_member = -1;
+        bare.members[(size_t) mi].v_n = 0;
+        write = std::max(write, (double) d.weights);
+        read = std::max(read, (double) device_need(bare, mi, g, t, kv, 0, 0, 0).weights);
+        const double left = (double) vram[(size_t) mi] - (double) d.weights;
+        const double cells = d.per_cell > 0 ? left / (double) d.per_cell : left;
+        room = room < 0 ? cells : std::min(room, cells);
+    }
+    return {write_share * write + (1.0 - write_share) * read, room};
+}
+
+// Takes layers off the last stage (it has the head and the drafter besides) while that makes the pace better and leaves
+// the conversations as much room as `plan`, whose layers go by the cards' memory.  vram: by the placement's members;
+// a card without a figure: the plan stays.
+inline exec::Plan split_by_time(const gl::Geometry& g, const exec::Plan& plan, const GlmPlaceOpts& o, const GlmTypes& t,
+                                uint64_t drafter_bytes, const std::vector<uint64_t>& vram, double write_share = kWriteShare) {
+    GlmPlacement p;
+    const size_t n = plan.stages.size();
+    if (n < 2 || !o.drafter || !place(g, plan, o, &p).empty() || (int) vram.size() != p.n() ||
+        std::count(vram.begin(), vram.end(), 0) > 0)
+        return plan;
+    const SplitScore first = split_score(p, g, t, drafter_bytes, vram, write_share);
+    std::vector<uint64_t> weight;   // the other stages share by memory, as in `plan`
+    for (size_t i = 0; i + 1 < n; ++i) weight.push_back((uint64_t) (plan.stages[i].layer_end - plan.stages[i].layer_begin));
+    exec::Plan best = plan;
+    double pace = first.pace;
+    for (int last = plan.stages[n - 1].layer_end - plan.stages[n - 1].layer_begin - 1; last >= 1; --last) {
+        exec::Plan c = plan;
+        std::vector<int> cuts = exec::detail::split_layers((int) g.n_layer - last, weight);
+        cuts.push_back((int) g.n_layer - last);
+        for (size_t i = 0; i + 1 < n; ++i) c.stages[i].layer_end = c.stages[i + 1].layer_begin = cuts[i];
+        if (!place(g, c, o, &p).empty()) continue;
+        const SplitScore s = split_score(p, g, t, drafter_bytes, vram, write_share);
+        if (s.room < first.room || s.pace >= pace) continue;   // (layers without global K/V make the room uneven)
+        pace = s.pace;
+        best = std::move(c);
+    }
+    return best;
+}
+
 // The bytes one FFN row moved to the CPU frees on the card, over every layer (gate + up rows, down column).
 inline uint64_t ffn_row_bytes(const gl::Geometry& g, const GlmTypes& t, int64_t align) {
     const uint64_t blk = rows_bytes(t.up, g.embd, align) + rows_bytes(t.gate, g.embd, align) +

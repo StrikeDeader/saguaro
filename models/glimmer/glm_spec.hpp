@@ -410,6 +410,17 @@ inline std::string place_config(const ModelConfig& cfg, const gl::Pack& pack, bo
     } else {
         return "no Glimmer layout '" + lay + "' (single, layer-split, exec, or a row of glm_layout_rows)";
     }
+    if (plan.stages.size() > 1 && drafter && pack.has_drafter) {
+        const gl::Quant q = gl::quant_for(pack.model.dominant);
+        const gl::ModelSpec ls = gl::describe(g, q, &pack.model.tensor_types, &pack.dgeo, gl::quant_for(pack.drafter.dominant),
+                                              &pack.drafter.tensor_types);
+        std::vector<uint64_t> vram;   // (place() keeps the stages' card order)
+        for (const exec::StagePlan& st : plan.stages)
+            for (const int dev : st.devs)
+                for (const exec::DeviceFact& f : topo.devices)
+                    if (f.id == dev) vram.push_back(f.vram_bytes);
+        plan = split_by_time(g, plan, o, GlmTypes{q, q, q, q, q, q}, (uint64_t) std::max<int64_t>(0, ls.drafter_total), vram);
+    }
     if (plan.stages.empty())
         return "layout " + lay + " has no plan on these cards" + (plan.notes.empty() ? "" : ": " + plan.notes.front());
     const std::string why = place(g, plan, o, out);
