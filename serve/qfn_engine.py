@@ -3814,6 +3814,7 @@ class Vision:
         self.stopped = True
         self.lock = threading.Lock()
         self.cache: dict[str, tuple[Path, int]] = {}
+        self.sources: dict[bytes, str] = {}             # an image as it came (its hash) -> its key in the cache
         # opt-in (the vision section's "elastic": true, with the engine lending its room): the encoder starts with the
         # first picture and stops after elastic_idle_s without one (VRAM back at once, VLEND/VRECLAIM); its weight
         # files stay hot in the OS file cache for elastic_keep_s after that, so the next restart loads from RAM -
@@ -4094,6 +4095,24 @@ class Vision:
                 raise ClientGone()
             out.append(self.encode(src, keep=[p for p, _ in out]))
         return out
+
+    def cached(self, raw: bytes) -> tuple[Path, int] | None:
+        """The answer known() noted for an image as it came (before normalize and the scaling, 0.4 s for a full-HD
+        screenshot), without the encoder running; else None."""
+        with self.lock:
+            key = self.sources.get(hashlib.sha256(raw).digest())
+            hit = self.cache.pop(key, None)
+            if hit is None or not hit[0].is_file():
+                return None
+            self.cache[key] = hit                                      # most recently used last
+            return hit
+
+    def known(self, raw: bytes, item: tuple[Path, int]):
+        """`raw`, an image as it came, encodes to `item` (encode()'s answer)."""
+        with self.lock:
+            self.sources[hashlib.sha256(raw).digest()] = item[0].stem
+            while len(self.sources) > 4096:
+                self.sources.pop(next(iter(self.sources)))
 
     def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
         """-> (embeddings file, number of image tokens).  `source`: what load() reads, or the image's bytes.
