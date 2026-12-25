@@ -136,6 +136,45 @@ int main() {
         std::printf("3. kernel -> mapped host buffer, host reads it in place: %s\n", wrong ? "FAIL" : "OK");
     }
 
+    // ---- 3b. a stream's kernels, copies and fills in order (the buffers are untracked: only the stream's fence orders them)
+    {
+        const std::vector<float> zero(N, 0.0f);
+        float* dz = nullptr;
+        CHECK(gpu::malloc_device((void**) &dz, N * 4) == gpu::kSuccess, "malloc z");
+        int wrong = 0;
+        for (int rep = 0; rep < 20; ++rep) {
+            gpu::memset_async(dy, 0, N * 4, s);
+            Axpy w{(uint64_t) dx, (uint64_t) dy, 1.0f, N};
+            for (int k = 0; k < 40; ++k) gpu::metal::dispatch(s, p_axpy, &w, sizeof w, groups, threads);   // y = 40 x
+            gpu::memcpy_async(dz, dy, N * 4, gpu::kDeviceToDevice, s);
+            Axpy b{(uint64_t) dz, (uint64_t) dz, 1.0f, N};
+            gpu::metal::dispatch(s, p_axpy, &b, sizeof b, groups, threads);   // z = 80 x
+            gpu::stream_synchronize(s);
+            const float* z = (const float*) gpu::host_view(dz);
+            for (uint32_t i = 0; i < N; ++i) wrong += z[i] != 80.0f * x[i];
+        }
+        CHECK(wrong == 0, "stream order: %d wrong", wrong);
+        std::printf("3b. fill, kernels, copy, kernel in stream order: %s\n", wrong ? "FAIL" : "OK");
+
+        // device_synchronize(): the work of every stream, submitted or not
+        wrong = 0;
+        for (int rep = 0; rep < 20; ++rep) {
+            gpu::memset_async(dy, 0, N * 4, s);
+            gpu::memset_async(dz, 0, N * 4, s2);
+            Axpy w{(uint64_t) dx, (uint64_t) dy, 1.0f, N}, v{(uint64_t) dx, (uint64_t) dz, 2.0f, N};
+            for (int k = 0; k < 40; ++k) {
+                gpu::metal::dispatch(s, p_axpy, &w, sizeof w, groups, threads);
+                gpu::metal::dispatch(s2, p_axpy, &v, sizeof v, groups, threads);
+            }
+            CHECK(gpu::device_synchronize() == gpu::kSuccess, "device_synchronize");
+            const float *yy = (const float*) gpu::host_view(dy), *z = (const float*) gpu::host_view(dz);
+            for (uint32_t i = 0; i < N; ++i) wrong += yy[i] != 40.0f * x[i] || z[i] != 80.0f * x[i];
+        }
+        CHECK(wrong == 0, "device_synchronize: %d wrong", wrong);
+        std::printf("3c. device_synchronize waits for two streams: %s\n", wrong ? "FAIL" : "OK");
+        gpu::free_device(dz);
+    }
+
     // ---- 4. replay cost of a 1,000-dispatch window
     {
         strata::core::CapturedGraph g;

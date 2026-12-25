@@ -28,6 +28,7 @@
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -76,6 +77,7 @@ struct GraphExecImpl {
 };
 
 struct StreamImpl {
+    std::recursive_mutex mu;       // the open command buffer: its own thread encodes, device_synchronize() on any thread submits it
     MTL::Fence* fence = nullptr;   // the buffers are untracked: Metal orders two encoders of the stream only by this
     MTL::CommandQueue* q = nullptr;
     MTL::CommandBuffer* cb = nullptr;
@@ -98,6 +100,8 @@ struct Runtime {
     std::map<std::string, MTL::ComputePipelineState*> pipes;
     std::map<std::string, MTL::Library*> libs;
     metal::Stats stats;
+    std::mutex streams_mu;   // taken before a stream's own mutex, never inside one
+    std::set<StreamImpl*> streams;
 };
 
 Runtime& rt() {
@@ -126,14 +130,16 @@ StreamImpl* make_stream() {
     s->tl = rt().dev->newSharedEvent();
     s->tl->setSignaledValue(0);
     s->fence = rt().dev->newFence();
+    std::lock_guard<std::mutex> lk(rt().streams_mu);
+    rt().streams.insert(s);
     return s;
 }
 
 StreamImpl* S(Stream s) {
     if (s) return s;
     Runtime& r = rt();
-    std::lock_guard<std::mutex> lk(r.mu);
-    if (!r.legacy) r.legacy = make_stream();
+    static std::once_flag once;   // (not under r.mu: make_stream takes streams_mu, and a stream's mutex comes before r.mu)
+    std::call_once(once, [&] { r.legacy = make_stream(); });
     return r.legacy;
 }
 
@@ -175,6 +181,7 @@ MTL::ComputeCommandEncoder* encoder(StreamImpl* s) {
     return s->enc;
 }
 void flush(StreamImpl* s) {
+    std::lock_guard<std::recursive_mutex> lk(s->mu);
     if (!s->cb) return;
     end_encoder(s);
     s->cb->encodeSignalEvent(s->tl, ++s->submitted);
@@ -200,6 +207,7 @@ void check_purged(const Alloc* a, const char* what) {
 }
 
 Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n) {
+    std::lock_guard<std::recursive_mutex> lk(s->mu);
     size_t od = 0, os = 0;
     const Alloc* ad = find(dst, &od);
     const Alloc* as = find(src, &os);
@@ -208,7 +216,7 @@ Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n) {
     if (ad && as) {   // buffer to buffer: a blit, in stream order
         end_encoder(s);
         MTL::BlitCommandEncoder* b = open_cb(s)->blitCommandEncoder();
-    b->waitForFence(s->fence);
+        b->waitForFence(s->fence);
         b->copyFromBuffer(as->buf, os, ad->buf, od, n);
         b->updateFence(s->fence);
         b->endEncoding();
@@ -226,6 +234,7 @@ Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n) {
 }
 
 Error encode_fill(StreamImpl* s, void* p, int value, size_t n) {
+    std::lock_guard<std::recursive_mutex> lk(s->mu);
     size_t off = 0;
     const Alloc* a = find(p, &off);
     if (!a) return fail(kErrorInvalidValue);
@@ -241,6 +250,7 @@ Error encode_fill(StreamImpl* s, void* p, int value, size_t n) {
 }
 
 Error encode_dispatch(StreamImpl* s, const Op& o) {
+    std::lock_guard<std::recursive_mutex> lk(s->mu);
     MTL::ComputeCommandEncoder* e = encoder(s);
     e->setComputePipelineState(o.pipe);
     if (o.big_args.empty()) e->setBytes(o.args, o.arg_bytes, 0);
@@ -253,6 +263,7 @@ Error encode_dispatch(StreamImpl* s, const Op& o) {
 }
 
 Error record_event(EventImpl* e, StreamImpl* s) {
+    std::lock_guard<std::recursive_mutex> lk(s->mu);
     flush(s);   // CUDA submits on launch: a recorded event must become complete without a further call
     e->ev = s->tl;
     e->value = s->submitted;
@@ -260,6 +271,7 @@ Error record_event(EventImpl* e, StreamImpl* s) {
 }
 Error wait_event(StreamImpl* s, EventImpl* e) {
     if (!e || e->value == 0) return kSuccess;
+    std::lock_guard<std::recursive_mutex> lk(s->mu);
     end_encoder(s);
     open_cb(s)->encodeWait(e->ev, e->value);
     return kSuccess;
@@ -367,12 +379,21 @@ const char* error_string(Error e) {
 Error get_device(int* dev) { *dev = 0; return kSuccess; }
 Error set_device(int dev) { return dev == 0 ? kSuccess : fail(kErrorInvalidValue); }
 Error device_count(int* n) { *n = rt().dev ? 1 : 0; return kSuccess; }
+/// Every stream's work, as on CUDA: what is encoded is submitted, then waited for.
 Error device_synchronize() {
     Runtime& r = rt();
-    StreamImpl* s = S(nullptr);
-    flush(s);
-    return wait_value(s->tl, s->submitted);
-    (void) r;
+    S(nullptr);
+    std::vector<std::pair<MTL::SharedEvent*, uint64_t>> ends;
+    {
+        std::lock_guard<std::mutex> lk(r.streams_mu);
+        for (StreamImpl* s : r.streams) {
+            std::lock_guard<std::recursive_mutex> ls(s->mu);
+            flush(s);
+            if (s->tl->signaledValue() < s->submitted) ends.push_back({s->tl->retain(), s->submitted});
+        }
+    }
+    for (auto& [tl, v] : ends) { wait_value(tl, v); tl->release(); }
+    return kSuccess;
 }
 Error mem_get_info(size_t* free_b, size_t* total_b) {
     // the GPU's budget is the working set the OS grants this process; what is free is that minus what is allocated
@@ -517,6 +538,10 @@ Error memcpy_async(void* dst, const void* src, size_t bytes, CopyKind, Stream st
 Error stream_create(Stream* s, unsigned) { *s = make_stream(); return kSuccess; }
 Error stream_destroy(Stream s) {
     if (!s) return kSuccess;
+    {
+        std::lock_guard<std::mutex> lk(rt().streams_mu);
+        rt().streams.erase(s);
+    }
     flush(s);
     wait_value(s->tl, s->submitted);
     s->tl->release();
