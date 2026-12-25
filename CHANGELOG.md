@@ -138,7 +138,7 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
   which the measuring tools append to when they are run with `--record` (a number with its card class, its source and
   its conditions, never a guess); `tools/quality_check.py` gates both so no row can drift from the settings schema.
 - **Mac, fixes.** The engine gives memory back at macOS's first ask, also while no answer runs, and stays below the size at
-  which macOS last asked. A GPU job that macOS ends is a clear error in the log, never wrong text: the engine starts again
+  which macOS last asked. It takes memory back three times as fast while a quarter of the RAM is free. A GPU job that macOS ends is a clear error in the log, never wrong text: the engine starts again
   and the request gets a "try again" answer. GPU copies, fills and kernels always run in the order given.
 - **A saved conversation removed because the folder holds its 64 files now says so,** instead of naming the size limit.
 - **Mac: a cancelled prompt read stops at its next chunk.** A read that was cancelled (or given way to a shorter
@@ -234,8 +234,8 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
 - **Muse Glimmer is several times faster.** Its weight products, output head and drafter now run on kernels made for each
   card: the T4's INT8 matrix units, the P40's INT8 dot products, the RX 9070 XT's own instructions. A decode step is
   prepared once and replayed, prompts are read 2,048 tokens at a time, and the next token is picked on the card. On
-  4 x T4 with Meta's Q4_K: one chat writes 27 tokens a second at the default sampling, two chats 44, four 54 together (one
-  short run each); a code answer without thinking ran at 62-64. An 8K prompt is read at about 800 tokens a second or more.
+  4 x T4 with Meta's Q4_K: one chat writes about 39 tokens a second at the default sampling, two chats about 61 together,
+  four 72 to 80, eight about 100; a code answer without thinking ran at 62-64. An 8K prompt is read at about 800 tokens a second or more.
   `SAGUARO_GLM_MMVQ=0` and `SAGUARO_GLM_GRAPHS=0` bring the old route back; the log says so at load.
 - **Muse Glimmer drafts as many tokens as pay off.** The number follows how many drafts hold and what a step costs, and the
   drafter rests while its drafts cost more than they win. `"draft_fixed": true` in the config keeps the fixed number.
