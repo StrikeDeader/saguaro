@@ -2706,7 +2706,8 @@ class StrataEngine:
         with self.slot_cv:
             def going_on(e):
                 return not (self.room_elders and len(e) > 3 and e[3] not in self.room_elders)
-            return any(e[0] * 2 <= plen for e in self.wait_lens if going_on(e))
+            return any(e[0] * 2 <= plen and not (len(e) > 4 and e[4] == ranks.RANK_MIN)   # (rank 0: idle time only)
+                       for e in self.wait_lens if going_on(e))
 
     def _high_waiting(self) -> bool:
         """P4 (SAGUARO_PRIORITY_READS): a high-priority request waits for the control lines (and is not held back
@@ -3002,7 +3003,8 @@ class StrataEngine:
                             room_tries += 1
                             room_since = room_since or time.monotonic()
                             yield from self._leave_slot(gone, adm["why"], cancel, left,
-                                                              room_tries, room_since, len(prompt), room_idle, q=sq)
+                                                              room_tries, room_since, len(prompt), room_idle, q=sq,
+                                                              rank=rank)
                         elif adm.get("why") == "yield" and not cancel.is_set():
                             # P4: the engine cut this read at a chunk boundary for a queued high request (prio=); it
                             # kept its part in the slot (kept=<n>).  It goes again: the placement routes the same
@@ -3247,7 +3249,7 @@ class StrataEngine:
                 self.slot_cv.notify_all()
 
     def _leave_slot(self, slot: int, why: str, cancel, left: int, tries: int = 0, since: float = 0.0,
-                    plen: int = 0, room_idle=None, q=None):
+                    plen: int = 0, room_idle=None, q=None, rank=None):
         """A slot has no memory for its request: the slot is freed, and the request waits until one of the requests
         that was running ends - that gives its memory back - yielding None heartbeats, then a slot is tried again.
         With nothing running the engine's own give may still be completing (a settle parking conversations, the RAM
@@ -3326,7 +3328,8 @@ class StrataEngine:
             while not cancel.is_set():
                 if not self.alive():                    # (exit_code() waits for the end of a running one)
                     raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
-                if (tries >= self.ROOM_ELDER_TRIES
+                if rank != ranks.RANK_MIN and (    # (rank 0 waits for idle time: nobody waits behind it)
+                        tries >= self.ROOM_ELDER_TRIES
                         or (since and time.monotonic() - since >= self.ROOM_ELDER_WAIT_S)):
                     self._room_elder_set(cancel)        # new requests wait behind it from here on
                 retry = False

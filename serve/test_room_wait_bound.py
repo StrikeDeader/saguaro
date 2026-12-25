@@ -392,6 +392,25 @@ class CancelWhileWaiting(RoomWaitBound):
             self.assertEqual(elder.out, [])           # no answer: it was cancelled while it waited
             self.assertEqual((eng.no_room, eng.room_blocked, eng.room_elders), (0, 0, set()))
 
+    def test_a_rank_0_request_never_becomes_the_elder(self):
+        """It runs only when no higher rank waits: behind it as an elder, they and it would wait for each other."""
+        eng, said, log = self.start_engine(NO_ROOM, ["--batch", "3"])
+        for rank, elder in ((0, False), (None, True), (5, True)):
+            hold_a_slot(eng, 1, 5.0)
+            cancel = threading.Event()
+
+            def wait(rank=rank, cancel=cancel):
+                for _ in eng._leave_slot(0, "solo", cancel, 5, tries=eng.ROOM_ELDER_TRIES, rank=rank):
+                    pass
+            t = threading.Thread(target=wait, daemon=True)
+            t.start()
+            self.assertTrue(wait_for(lambda: eng.no_room == 1))
+            self.assertEqual(wait_for(lambda: bool(eng.room_elders), timeout=0.7), elder, rank)
+            cancel.set()
+            t.join(5)
+            self.assertFalse(t.is_alive())
+            eng._room_elder_leave(cancel)
+
     def test_a_request_waiting_behind_an_elder_cancels_at_any_time(self):
         with mock.patch.object(QE.StrataEngine, "ROOM_ELDER_TRIES", 1):
             eng, said, log = self.start_engine(NO_ROOM, ["--batch", "3"])
