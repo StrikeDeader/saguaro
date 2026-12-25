@@ -27,6 +27,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
+import preview_guard  # noqa: E402
 
 # ------------------------------------------------------------------------------------------------ the pretend PCs
 # The one table of pretend hardware (--preview-pc NAME; `--preview-pc list` shows it; the tests read it too).
@@ -187,20 +188,40 @@ class Preview:
         self._old: list = []
         self._env_old: dict = {}
         self.cfg_path: Path | None = None
+        self.guard = preview_guard.Guard(self.root)
+        self.mirror = None
 
     # ---- the patches
     def _p(self, obj, name, value) -> None:
         self._old.append((obj, name, getattr(obj, name)))
         setattr(obj, name, value)
 
+    def _said(self, name: str, said: bool = True) -> None:
+        """A step that ran on the mirror: what it calls done is said as what a setup would do."""
+        maya, fn = _maya(), getattr(_maya(), name)
+
+        def run(*args, **kw):
+            ok, maya.ok = maya.ok, (lambda text: self.would("do:", text) if said else None)
+            try:
+                return fn(*args, **kw)
+            finally:
+                maya.ok = ok
+        self._p(maya, name, run)
+
     def would(self, kind: str, text: str) -> None:
-        maya = _maya()
+        maya, text = _maya(), self.mirror.shown(text)
         self.actions.append((kind, text))
         maya.say(f"  [preview] would {kind} {text}")
 
     # ---- the temporary folder
     def start(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
+        self.root = self.root.resolve()
+        (self.root / "tmp").mkdir()
+        self.guard.root = str(self.root)
+        self.guard.__enter__()
+        self.mirror = preview_guard.Mirror(self.root, _maya().ROOT)
+        self._patch_folders()
         self._patch_actions()
         if self.pc is not None:
             self._patch_hardware()
@@ -220,11 +241,38 @@ class Preview:
                 os.environ[k] = v
         self._env_old.clear()
         shutil.rmtree(self.root, ignore_errors=True)
+        self.guard.__exit__()
+
+    # ---- the real folders: seen through the mirror, named by their real paths
+    def _patch_folders(self) -> None:
+        maya, m = _maya(), self.mirror
+        import tempfile
+        import setup as S
+        self._p(tempfile, "tempdir", str(self.root / "tmp"))
+        for k in ("TMPDIR", "TEMP", "TMP"):
+            self._env_old[k] = os.environ.get(k)
+            os.environ[k] = str(self.root / "tmp")
+        for key in ("model_dir", "gguf_dir", "vision_dir"):
+            if getattr(self.a, key, None):
+                self._p(self.a, key, type(getattr(self.a, key))(str(m.folder(getattr(self.a, key)))))
+        read, dirs, usage = maya.read_json, maya.config_model_dirs, shutil.disk_usage
+        self._p(maya, "read_json", lambda path: m.config(read(path)))
+        self._p(maya, "config_model_dirs", lambda models: [m.folder(p) for p in dirs(models)])
+        self._p(shutil, "disk_usage", lambda path: usage(existing(m.real(path))))
+        self._p(S, "out", preview_guard.reader(S.out))
+        self._p(S, "say", lambda msg="", _f=S.say: _f(m.shown(msg)))
+        self._p(maya, "say", S.say)
+        for name in ("ok", "warn"):
+            f = getattr(S, name)
+            for mod in (S, maya):
+                self._p(mod, name, lambda msg, _f=f: _f(m.shown(msg)))
+        fail = S.fail
+        for mod in (S, maya):
+            self._p(mod, "fail", lambda msg, hint=None, *args, **kw: fail(m.shown(msg), m.shown(hint), *args, **kw))
 
     # ---- the action primitives: said, not done
     def _patch_actions(self) -> None:
         maya = _maya()
-        import make_profile
         import setup as S
 
         def pip_install(packages, what):
@@ -242,48 +290,39 @@ class Preview:
         def save_settings(s):
             self.would("write", f"{S.settings_path()}")
 
-        # the state folders and small files the config writers make in the install: named, not made
-        mkdir, write_bytes, exists, copyfile = Path.mkdir, Path.write_bytes, Path.exists, shutil.copyfile
-        shape_of, ranking = maya.qfn_profile_shape, make_profile.write_profile
-        copied: dict[str, str] = {}   # the copy that was only named -> the file it would hold
+        # this install's kept state for a model: a folder of the preview's, holding what the real one holds
+        kept_state, linked = maya.install_state, set()
 
-        def ours(p) -> bool:
-            p = Path(os.path.abspath(p))
-            return p.is_relative_to(maya.ROOT) and not p.is_relative_to(self.root) and not exists(p)
+        def install_state(model_dir, old=None):
+            name = Path(model_dir).name
+            real, mine = maya.ROOT / "var" / "models" / name, self.root / "var" / "models" / name
+            if name not in linked and real.is_dir() and self.mirror.links:
+                self.mirror.link(str(real), str(mine), skip=("sessions", "slots"))
+            elif name not in linked:
+                self.would("create", str(real))
+            linked.add(name)
+            here = maya.ROOT
+            maya.ROOT = self.root              # (its rule for a model folder's own var/ applied to the mirror)
+            try:
+                return kept_state(model_dir, old)
+            finally:
+                maya.ROOT = here
 
-        def make_dir(path, *args, **kw):
-            if not ours(path):
-                return mkdir(path, *args, **kw)
-            if ("create", str(path)) not in self.actions:
-                self.would("create", str(path))
+        self._p(maya, "install_state", install_state)
+        for name in ("install_state", "take_learned", "ds4_table_dupes", "ds4_share_step"):
+            self._said(name)
+        drop = maya.ds4_upgrade_drop
 
-        def write_file(path, data):
-            if not ours(path):
-                return write_bytes(path, data)
-            self.would("write", str(path))
-            return len(data)
+        def ds4_upgrade_drop(old, m, d):
+            had = [n for n in old["files"] if (d / n).exists()]
+            gone = drop(old, m, d)
+            for n in had:
+                if n in gone:
+                    self.would("delete", f"{d / n} (the earlier version's file)")
+            return gone
 
-        def copy_file(src, dst, **kw):
-            if not ours(dst):
-                return copyfile(src, dst, **kw)
-            self.would("write", str(dst))
-            copied[str(dst)] = str(src)
-            return dst
-
-        self._p(Path, "mkdir", make_dir)
-        self._p(Path, "write_bytes", write_file)
-        self._p(shutil, "copyfile", copy_file)
-        def write_profile(path, *args, **kw):
-            if not ours(path):
-                return ranking(path, *args, **kw)
-            self.would("write", str(path))
-            copied[str(path)] = str(self.root / f"profile-{len(copied)}.bin")
-            return ranking(copied[str(path)], *args, **kw)
-
-        self._p(make_profile, "write_profile", write_profile)
-        # (the setup asks for the copy it just made, and reads a profile's shape from it)
-        self._p(Path, "exists", lambda p, **kw: str(p) in copied or exists(p, **kw))
-        self._p(maya, "qfn_profile_shape", lambda p: shape_of(copied.get(str(p), p)))
+        self._p(maya, "ds4_upgrade_drop", ds4_upgrade_drop)
+        self._said("ds4_upgrade_drop", False)
 
         self._p(S, "pip_install", pip_install)
         self._p(S, "get_llama_cpp", get_llama_cpp)
@@ -366,8 +405,9 @@ class Preview:
                 p = Path(d) / folder
                 self.would("build", f"the pack ({name}) into {p}")
                 for fname, text in (files or {}).items():     # (the few pack files a config's writer reads: the
-                    (p / fname).parent.mkdir(parents=True, exist_ok=True)   #  preview's stand-ins, so the config it
-                    (p / fname).write_text(text, encoding="utf-8")           #  would have written is the real one)
+                    if not (p / fname).is_file():              #  pack's own when it is there, else stand-ins)
+                        (p / fname).parent.mkdir(parents=True, exist_ok=True)
+                        (p / fname).write_text(text, encoding="utf-8")
                 return p
             return fn
 
@@ -404,10 +444,6 @@ class Preview:
             "build", "the MTP drafting block's pack") or None)
         self._p(maya, "ik2_drafter_step", lambda *args, **kw: self.would(
             "download", "the Inkling 2 Mini drafter") or ("off", None))
-        self._p(maya, "ds4_abl_engram_step", lambda a, d, models: self.would(
-            "download", "the abliterated model's Engram tables") or None)
-        self._p(maya, "ds4_share_step", lambda plan: self.would(
-            "link", "the shared Engram tables") or None)
         self._p(maya, "mm3_companions_step", lambda a, d, hip: self.would(
             "download", "MiniMax's companion files") or None)
         self._p(maya, "qfn_mtp_step", lambda a, models: self.would("download", "Qwen3.8's MTP block") or None)
@@ -567,8 +603,11 @@ class Preview:
         # asks through ask() for the number: the menu's own record stands, the ask under it is not recorded twice.
         orig_choose, orig_ask = maya.choose, maya.ask
         self._in_choose = False
+        shown = self.mirror.shown
 
         def choose(question, intro, options, default, yes, outro=()):
+            question, intro, outro = shown(question), [shown(x) for x in intro], [shown(x) for x in outro]
+            options = [tuple(shown(x) for x in row) for row in options]
             self._in_choose = True
             try:
                 pick = orig_choose(question, intro, options, default, yes, outro)
@@ -579,6 +618,7 @@ class Preview:
             return pick
 
         def ask(question, choices, default, yes):
+            question = shown(question)
             got = orig_ask(question, choices, default, yes)
             if not self._in_choose:
                 self.answers.append((question, got, None))
@@ -646,11 +686,17 @@ class Preview:
             maya.say("What the setup would have done:")
             for kind, text in self.actions:
                 maya.say(f"  would {kind} {text}")
+        if self.guard.refused:
+            maya.say()
+            maya.say("Refused (a preview changes nothing outside its own folder):")
+            for text in dict.fromkeys(self.guard.refused):
+                maya.say(f"  {text}")
         if cfg_path is not None and cfg_path.exists():
             maya.say()
             maya.say(f"The config it would have written ({cfg_path.name}, with the preview's temporary folder "
                      "where a real setup puts its files):")
-            text = cfg_path.read_text(encoding="utf-8")
+            text = self.mirror.shown(cfg_path.read_text(encoding="utf-8").replace(
+                str(self.root / "var"), "<this folder>/var"))
             text = text.replace(str(self.root / "models"), "<the models folder>")
             text = text.replace(str(self.root / "build-hip"), "build-hip").replace(str(self.root / "build-metal"),
                      "build-metal").replace(str(self.root / "build"), "build")
@@ -661,6 +707,13 @@ class Preview:
             maya.say()
             maya.say("The setup stopped before a config (the answer above is where it stopped).")
         maya.say("=" * 72)
+
+
+def existing(path: str) -> str:
+    """path, or the nearest folder above it that is there."""
+    while not os.path.exists(path) and os.path.dirname(path) != path:
+        path = os.path.dirname(path)
+    return path
 
 
 def _textual_missing() -> bool:
@@ -712,8 +765,9 @@ def run_preview(a, prev: dict, version: str) -> int:
             a.backend = maya.first_run_backend()
         else:
             a.backend = prev.get("backend") if prev.get("backend") in ("hip", "metal", "intel") else "cuda"
-    pv.start()
     try:
+        pv.start()
+        prev = pv.mirror.config(prev)
         if getattr(a, "all_text", False):
             all_text(a, prev, pv)
             return 0
@@ -726,6 +780,10 @@ def run_preview(a, prev: dict, version: str) -> int:
         pv.cfg_path = cfg_path
         pv.summary(cfg_path)
         return 0
+    except preview_guard.Refused as e:
+        pv.summary(None)
+        maya.say(f"  [X]  the preview stopped: {pv.mirror.shown(str(e))}")
+        return 1
     finally:
         pv.stop()
 

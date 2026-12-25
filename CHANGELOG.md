@@ -254,6 +254,7 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
   what it would download, build and write instead of doing it, then shows what was chosen, why it was recommended and
   the config it would have written. `--preview-pc NAME` pretends another PC (`--preview-pc list`), `--all-text` prints
   every model's menu text.
+  A preview changes nothing outside its own folder: real model folders are only read, any other change is refused by name.
 - **NemoChonk's and Muse Glimmer's setup checks the memory plan** with the engine it just built, before the first
   start: it says what does not fit and offers the nearest pair that does. Keeping the config is always accepted.
 - **Ranks, one step further.** A request with a queue level but no rank now gets that level's rank (high 8, normal 5,
@@ -273,6 +274,8 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
   Inkling 2 Mini set up on one of them instead of stopping. On a small card Qwen offers the quant with the most context.
   The advice to lock the clocks now goes to every NVIDIA layer split. Not run on these cards; checked with pretend PCs.
 - **The Monitor shows load, power and temperature with a single graphics card too** (#41, thanks to fdh-jewe).
+- **Requests with a rank: a low-ranked request no longer stops the queue.** When a long read had given way while one waited,
+  no new request started until the low one had aged; with rank 0 this lasted for good.
 
 ### Saguaro 1.4.0-beta (prerelease)
 

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -525,29 +526,215 @@ class TestPretendPcs(PreviewRun):
                         self.assertIn("would ", text, f"{pc_name} / {model}: the setup would have done nothing")
 
 
-class TestProfiles(PreviewRun):
-    """An expert profile the setup copies or ranks itself is only named, and the setup still reads its shape."""
+def model_state(d: Path) -> dict:
+    """Every name under d with its size, times, links, blocks and sha256 (a file over 1 MB: of its first and last MB)."""
+    out = {}
+    for p in sorted(d.rglob("*")):
+        st = p.lstat()
+        what = [st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_nlink]
+        if p.is_file():
+            with open(p, "rb") as f:
+                h = hashlib.sha256(f.read(1 << 20))
+                f.seek(max(0, st.st_size - (1 << 20)))
+                h.update(f.read(1 << 20))
+            what += [st.st_blocks, h.hexdigest()]
+        elif not p.is_symlink():
+            what[1:4] = what[2:4]
+        out[str(p.relative_to(d))] = what
+    return out
 
-    setUp = TestPretendPcs.setUp
 
-    def test_named_not_made_and_still_readable(self):
-        import make_profile as MP
-        seen = {}
+def sparse(p: Path, size: int, head: bytes = b"GGUF real") -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "wb") as f:
+        f.write(head[:size])
+        f.truncate(size)
 
-        def set_up(a, prev):
-            var = maya.ROOT / "var" / "models" / "X"
-            var.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(maya.QFN_PROFILE, var / "copied.bin")
-            MP.write_profile(str(var / "ranked.bin"), [(0, 0)], 4, 2)
-            for n in ("copied.bin", "ranked.bin"):
-                seen[n] = ((var / n).exists(), maya.qfn_profile_shape(var / n))
-            raise SystemExit(1)
 
-        with patch.object(maya, "set_up", set_up):
-            _rc, exc, text = self.run_preview(self.fake, preview_args(preview_pc=next(iter(sp.PCS)), backend="cuda", model="qwen"))
-        self.assertEqual(exc, 1)
-        self.assertEqual(seen, {"copied.bin": (True, maya.qfn_profile_shape(maya.QFN_PROFILE)), "ranked.bin": (True, (2, 4))})
-        self.assertIn("ranked.bin", text)
+class TestRealModelFolders(PreviewRun):
+    """A preview over folders that hold real models, "yes" to every question: nothing there changes."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        d = Path(self.tmp.name).resolve()
+        self.fake, self.models = fake_install(d), d / "models"
+        self.models.mkdir()
+
+    def walk(self, a, prev=None, newer=0):
+        choose = maya.choose
+        before = model_state(self.models)
+        guards = []
+
+        class Guard(sp.preview_guard.Guard):
+            def __init__(g, root):
+                super().__init__(root)
+                guards.append(g)
+        with patch.object(sp.preview_guard, "Guard", Guard), \
+                patch.object(maya, "ask", lambda q, choices, default, yes: "y" if "y" in choices else default), \
+                patch.object(maya, "choose", lambda q, i, o, default, yes, outro=(): newer if q.startswith("A newer")
+                             else choose(q, i, o, default, yes, outro)):
+            rc, exc, text = self.run_preview(self.fake, a, prev)
+        self.assertEqual(before, model_state(self.models), "a preview changed a real model folder\n" + text[-3000:])
+        self.assertEqual(guards[0].refused, [], text[-3000:])
+        self.assertNotIn(str(guards[0].root) + "/disk", text)
+        return rc, exc, text
+
+    def deepseek(self):
+        """(quant, its model, the earlier layout an upgrade replaces)"""
+        for quant in maya.DS4_QUANTS:
+            if quant in maya.DS4_EXL3:
+                continue
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    m = maya.ds4_gguf_model(quant)
+            except SystemExit:                         # (not published yet)
+                continue
+            for e in m["earlier"]:
+                if e.get("upgrade"):
+                    return quant, m, e
+        self.fail("no DeepSeek quant with an upgrade")
+
+    def test_deepseek_upgrade_keeps_the_old_files(self):
+        quant, m, old = self.deepseek()
+        d = self.models / "DeepSeek" / quant
+        for n, size in old["files"].items():
+            sparse(d / n, size)
+        (d / "maya-ds4").mkdir()
+        (d / "maya-ds4" / "ds4.txt").write_text("num_hidden_layers 1\n")
+        args = dict(preview_pc="4x-t4", backend="cuda", model=maya.DS4, ds4_quant=quant)
+        a = preview_args(model_dir=str(d), **args)
+        maya.model_option(a)
+        _rc, exc, text = self.walk(a)
+        self.assertIsNone(exc, text[-3000:])
+        self.assertIn(f"would delete {d}", text, text[-6000:])
+        # the same folder named by the config before
+        a = preview_args(**args)
+        maya.model_option(a)
+        prev = {"backend": "cuda", "args": ["--pack", str(d / "maya-ds4")], "installer": {
+            "family": "deepseek", "quant": maya.DS4, "ds4_quant": quant, "models_dir": str(self.models),
+            "model_dir": str(d)}}
+        _rc, exc, text = self.walk(a, prev)
+        self.assertIn(f"would delete {d}", text, text[-6000:])
+
+    def test_deepseek_partial_download(self):
+        quant, m, _old = self.deepseek()
+        d = self.models / "DeepSeek" / quant
+        names = list(m["files"])
+        sparse(d / names[0], 1000)
+        sparse(d / names[1], m["files"][names[1]])
+        a = preview_args(preview_pc="4x-t4", backend="cuda", model=maya.DS4, ds4_quant=quant, model_dir=str(d))
+        maya.model_option(a)
+        _rc, exc, text = self.walk(a)
+        self.assertIsNone(exc, text[-3000:])
+        self.assertIn("would download", text)
+
+    def test_minimax_pack(self):
+        d = self.models / "mm3"
+        quant = maya.recommended_mm3_quant() if hasattr(maya, "recommended_mm3_quant") else \
+            next(q for q in maya.MM3_QUANTS if q != "exl3")
+        for n, size in maya.mm3_gguf_entry(quant)["files"].items():
+            sparse(d / n, size)
+        (d / "maya-mm3").mkdir()
+        (d / "maya-mm3" / "mm3.txt").write_text("mm3.real 1\n")
+        a = preview_args(preview_pc="4x-t4", backend="cuda", model="MiniMax-M3.1-Flash", mm3_quant=quant, model_dir=str(d))
+        maya.model_option(a)
+        _rc, exc, text = self.walk(a)
+        self.assertIsNone(exc, text[-3000:])
+        shutil.rmtree(d / "maya-mm3")
+        self.walk(a)
+
+    def test_every_model_over_its_own_folder(self):
+        """Each model with --model-dir / --gguf-dir on a folder with odd real files in it, and a config naming it."""
+        for model in [m for m in MODELS if m]:
+            for key in ("model_dir", "gguf_dir"):
+                with self.subTest(model=model, key=key):
+                    d = self.models / model / key
+                    sparse(d / "part-00001-of-00002.gguf", 1000)
+                    for n in ("pack/index.txt", "tokenizer/tokenizer.json", "var/sessions/a.bin", "metal/x.txt",
+                              "pack-ud-q4_k_xl/index.txt", "maya-ds4/ds4.txt", "maya-mm3/mm3.txt"):
+                        sparse(d / n, 40, b"real")
+                    a = preview_args(preview_pc="4x-t4", backend="cuda", model=model, **{key: str(d)})
+                    maya.model_option(a)
+                    prev = {"backend": "cuda", "args": ["--session-dir", str(d / "var" / "sessions")], "env": {},
+                            "installer": {"models_dir": str(self.models), "model_dir": str(d), "gguf_dir": str(d)}}
+                    self.walk(a, prev)
+
+
+class TestGuard(unittest.TestCase):
+    """Every way to change a file outside the preview's folder is refused, and named; inside it works."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        d = Path(self.tmp.name).resolve()
+        self.root, self.out = d / "root", d / "out"
+        for p in (self.root, self.out / "sub", self.out / "tree" / "in"):
+            p.mkdir(parents=True)
+        self.f = self.out / "f"
+        self.f.write_text("real")
+        (self.out / "tree" / "in" / "g").write_text("real")
+
+    def test_each_call_is_refused_outside(self):
+        f, o, mine = self.f, self.out, self.root / "mine"
+        mine.write_text("mine")
+        link = self.root / "link"
+        link.symlink_to(f)
+        fd = os.open(self.out, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        calls = {
+            "open w": lambda: open(f, "w"), "open a": lambda: open(f, "a"), "open r+": lambda: open(f, "r+"),
+            "open x": lambda: open(o / "new", "x"), "os.open": lambda: os.open(f, os.O_WRONLY),
+            "os.open create": lambda: os.open(o / "new", os.O_CREAT), "Path.open": lambda: f.open("wb"),
+            "write_text": lambda: f.write_text("x"), "write_bytes": lambda: f.write_bytes(b"x"),
+            "mkdir": lambda: (o / "new").mkdir(), "makedirs": lambda: os.makedirs(o / "a" / "b"),
+            "touch": lambda: f.touch(), "touch new": lambda: (o / "new").touch(), "utime": lambda: os.utime(f),
+            "unlink": lambda: f.unlink(), "os.remove": lambda: os.remove(f), "dir_fd": lambda: os.unlink("f", dir_fd=fd),
+            "rmdir": lambda: (o / "sub").rmdir(), "rename": lambda: f.rename(o / "g"),
+            "rename in": lambda: os.rename(f, self.root / "g"), "rename out": lambda: os.rename(mine, o / "g"),
+            "replace": lambda: os.replace(mine, f), "symlink": lambda: (o / "l").symlink_to(mine),
+            "hard link": lambda: os.link(mine, o / "l"),
+            "hard link in": lambda: os.link(f, self.root / "l", follow_symlinks=False),
+            "truncate": lambda: os.truncate(f, 0), "truncate link": lambda: os.truncate(link, 0),
+            "chmod": lambda: f.chmod(0o600), "chmod link": lambda: link.chmod(0o600), "mkfifo": lambda: os.mkfifo(o / "p"),
+            "copyfile": lambda: shutil.copyfile(mine, f), "copy": lambda: shutil.copy(mine, o / "new"),
+            "copy2": lambda: shutil.copy2(mine, o / "new"), "copytree": lambda: shutil.copytree(self.root, o / "new"),
+            "move out": lambda: shutil.move(mine, o / "new"), "move in": lambda: shutil.move(f, self.root / "g"),
+            "rmtree": lambda: shutil.rmtree(o / "tree", ignore_errors=True), "tempfile": lambda: tempfile.mkstemp(dir=o),
+            "run": lambda: subprocess.run(["touch", str(o / "new")]), "system": lambda: os.system(f"touch {o / 'new'}"),
+            "Popen": lambda: subprocess.Popen([sys.executable, "-c", "pass"]),
+            "spawn": lambda: os.posix_spawn("/bin/true", ["true"], {}),
+        }
+        before = model_state(self.out)
+        for name, call in calls.items():
+            with self.subTest(name), sp.preview_guard.Guard(self.root) as g:
+                with self.assertRaises(PermissionError) as e:
+                    call()
+                self.assertIn("refused in a preview", str(e.exception))
+                self.assertTrue(g.refused)
+                self.assertTrue(name in ("run", "system", "Popen", "spawn") or str(self.out) in g.refused[0], g.refused)
+            self.assertEqual(before, model_state(self.out), name)
+        self.assertEqual(mine.read_text(), "mine")
+        f.write_text("after")                                  # (a preview over: nothing is refused any more)
+
+    def test_the_mirror_takes_the_writes(self):
+        self.root = self.root.resolve()
+        before = model_state(self.out)
+        with sp.preview_guard.Guard(self.root) as g:
+            m = sp.preview_guard.Mirror(self.root, self.root / "install")
+            d = m.folder(self.out)
+            self.assertEqual((d / "f").read_text(), "real")
+            with open(d / "f", "a") as f:
+                f.write(" and more")
+            self.assertEqual((d / "f").read_text(), "real and more")
+            (d / "tree" / "in" / "g").write_text("mine")
+            (d / "sub").rmdir()
+            shutil.rmtree(d / "tree")
+            os.link(d / "f", d / "h")
+            self.assertEqual(m.shown(f"in {d / 'f'}"), f"in {self.f}")
+            self.assertEqual(g.refused, [])
+            shutil.rmtree(d)
+        self.assertEqual(before, model_state(self.out))
 
 
 class TestWindowsPath(PreviewRun):
