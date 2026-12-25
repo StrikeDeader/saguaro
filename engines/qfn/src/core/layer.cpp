@@ -3532,15 +3532,15 @@ int64_t qsa_rope_backed_cells(const QsaState& st, bool yarn) {
 static int64_t yarn_trim_device(int only) {
     const strata::core::QuietDevice quiet(only);
     if (!quiet.ok()) return 0;
-    std::lock_guard<std::mutex> lk(g_rope_mu);
+    const strata::core::OnDevice on(only);
+    if (strata::core::device_sync_whole() != cudaSuccess) (void) cudaGetLastError();   // (a step that read the rows has finished)
+    std::lock_guard<std::mutex> lk(g_rope_mu);   // (after the capture lock device_sync takes, never around it)
     int64_t n = 0;
     for (const RopeOwner& o : g_rope_owners) {
         RopeGrow* r = o.yarn;
         if (r == nullptr || r->cells == 0) continue;
         const int dev = r->cos.device();
         if (dev != only) continue;
-        const strata::core::OnDevice on(dev);
-        cudaDeviceSynchronize();   // (a step that read the rows has finished)
         const bool budget = qsa_slot_budget_chunks(dev, nullptr, nullptr) > 0;
         for (strata::core::VmmRange* v : {&r->cos, &r->sin})
             for (int64_t c = 0; c < v->chunks(); ++c)

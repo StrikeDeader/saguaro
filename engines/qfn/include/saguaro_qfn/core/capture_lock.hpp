@@ -68,8 +68,8 @@ inline void*& device_sync_override_arg() {
     return a;
 }
 
-inline cudaError_t device_sync() {
-    if (auto f = device_sync_override()) return f(device_sync_override_arg());
+// the whole device, whatever scope this thread is in (memory every conversation reads is given back)
+inline cudaError_t device_sync_whole() {
     // off the serving thread: in the gap between two windows (else this would hold the capture lock for as long as a
     // window spins, and the serving thread, in want of that lock for its next graph, would never answer the window)
     int dev = 0;
@@ -78,6 +78,11 @@ inline cudaError_t device_sync() {
     if (!quiet.ok()) return cudaErrorNotReady;
     std::unique_lock<std::shared_mutex> lock(capture_mutex());
     return cudaDeviceSynchronize();
+}
+
+inline cudaError_t device_sync() {
+    if (auto f = device_sync_override()) return f(device_sync_override_arg());
+    return device_sync_whole();
 }
 
 }  // namespace strata::core
