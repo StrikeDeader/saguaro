@@ -7,11 +7,14 @@
 // whole history; an edited reply reuses the reply-start checkpoint; park + restore over the resident limit; a
 // save to the session dir, a new store (a restart) and a continuation from the file; a seeded sampled request
 // repeats; stop / length; a bad prompt fails alone.
+#include "saguaro/conv/root.hpp"
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/sched/host_loop.hpp"
 #include "toy_family.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -52,17 +56,26 @@ struct Rec : sched::Events {
     struct S {
         std::vector<int32_t> toks;
         std::string finish, mode, error;
+        std::vector<int64_t> read;   // where each read call ended
         int64_t reused = -1, accepted = 0, offered = 0;
-        bool waited = false;
+        bool waited = false, held = false;
     };
     std::map<int, S> s;
     void placed(int slot, const char* mode, const char*, int64_t) override { s[slot].mode = mode; }
     void queued(int slot, bool admitted) override {
         if (!admitted) s[slot].waited = true;
     }
-    void read_progress(int, int64_t, int64_t, double, int64_t) override {}
+    void waiting(int slot, const char*) override { s[slot].held = true; }
+    std::vector<int> reads;         // the slots' read calls and steps in order (a token: -1)
+    void read_progress(int slot, int64_t pos, int64_t, double, int64_t) override {
+        s[slot].read.push_back(pos);
+        reads.push_back(slot);
+    }
     void read_done(int slot, int64_t, int64_t reused, double, double) override { s[slot].reused = reused; }
-    void token(int slot, int32_t tok) override { s[slot].toks.push_back(tok); }
+    void token(int slot, int32_t tok) override {
+        s[slot].toks.push_back(tok);
+        reads.push_back(-1);
+    }
     void done(int slot, int64_t, const char* finish, double, int64_t a, int64_t o) override {
         s[slot].finish = finish;
         s[slot].accepted = a;
@@ -74,14 +87,24 @@ struct Rec : sched::Events {
 };
 
 // The seat's memory with switches: `short_` refuses every allocation (a transient shortage), `bad_copies` fails
-// that many of the next copies.
+// that many of the next copies, `cap` bounds the card's bytes.
 struct Gate final : mem::PartMemory {
     std::unique_ptr<mem::PartMemory> m;
     bool short_ = false;
     int bad_copies = 0;
     explicit Gate(std::unique_ptr<mem::PartMemory> x) : m(std::move(x)) {}
-    void* alloc(int dev, size_t bytes) override { return short_ ? nullptr : m->alloc(dev, bytes); }
-    void release(void* p, int dev) override { m->release(p, dev); }
+    size_t cap = SIZE_MAX, card = 0;
+    std::map<void*, size_t> sizes;
+    void* alloc(int dev, size_t bytes) override {
+        if (short_ || (dev >= 0 && (bytes > cap || card > cap - bytes))) return nullptr;
+        void* p = m->alloc(dev, bytes);
+        if (p && dev >= 0) card += sizes[p] = bytes;
+        return p;
+    }
+    void release(void* p, int dev) override {
+        if (auto it = sizes.find(p); it != sizes.end()) card -= it->second, sizes.erase(it);
+        m->release(p, dev);
+    }
     bool copy(void* d, int dd, const void* s, int sd, size_t n) override {
         if (bad_copies > 0) return --bad_copies, false;
         if (toy::faults().lost) return false;   // (a sticky device error: nothing answers)
@@ -92,6 +115,95 @@ struct Gate final : mem::PartMemory {
     const char* name() const override { return m->name(); }
 };
 
+// The card's side played by the host reference; every third row is refused, so a step mixes both sides.
+struct TestPicker final : saguaro::sample::WindowPicker {
+    saguaro::sample::Sampler s;
+    int reserved = 0, calls = 0, seen = 0;
+    bool broken = false;
+    void reserve(const float*, int, int, int) override { ++reserved; }
+    bool pick(std::span<saguaro::sample::PickRow> rows, int vocab) override {
+        ++calls;
+        if (broken) return false;
+        for (saguaro::sample::PickRow& r : rows) {
+            if (++seen % 3 == 0 || !r.card_can()) continue;
+            saguaro::sample::LogitsWindow w;
+            w.rows = r.logits, w.n_rows = r.n, w.vocab = vocab;
+            s.verify(w, nullptr, 0, std::span<const int32_t>(r.drafts, (size_t) (r.n - 1)), r.p, r.hist, r.hist_len, r.out);
+            r.done = true;
+        }
+        return true;
+    }
+};
+
+// A model of several stages, played on the toy: a step begun is worked only at its finish(), so its rows, tokens and
+// window have to stand until then.  Steps land in order; `slow` ones are not landed when asked.
+struct LanedModel final : sm::Model {
+    std::unique_ptr<sm::Model> m;
+    int n;
+    bool slow = false;
+    struct Under { const sm::SeqView* rows; const int32_t* tokens; sm::StepShape shape; sm::StepOut* out; std::vector<uint64_t> convs; };
+    std::map<int, Under> under;
+    std::deque<int> order;
+    sm::StepShape largest{0, 0};
+    int most = 0, finished = 0, fail_at = -1, wrong = 0;
+    // a read under way: worked only at its read_finish(), so what it was given has to stand; it lands after `asks` questions
+    bool beside = false, reading = false;
+    int asks = 0, asked = 0, reads = 0, fail_read = -1, steps_beside = 0;
+    int64_t longest = 0;
+    const sm::SeqView* read_row = nullptr;
+    std::span<const int32_t> read_chunk_;
+    sm::ReadCtx* read_ctx = nullptr;
+    bool reads_beside() const override { return beside; }
+    sm::Status read_begin(const sm::SeqView& r, std::span<const int32_t> c, sm::ReadCtx& x) override {
+        wrong += reading || busy(r.conv) || x.decode_share <= 0;
+        reading = true, read_row = &r, read_chunk_ = c, read_ctx = &x, asked = 0;
+        longest = std::max(longest, (int64_t) c.size());
+        return {};
+    }
+    bool read_landed() override { return wrong += !reading, ++asked > asks; }
+    sm::Status read_finish() override {
+        wrong += !reading;
+        reading = false;
+        if (++reads == fail_read) return sm::Status::fail("this read fails");
+        return m->prefill(*read_row, read_chunk_, *read_ctx);
+    }
+    LanedModel(std::unique_ptr<sm::Model> inner, int lanes) : m(std::move(inner)), n(lanes) {}
+    bool busy(uint64_t conv) const {
+        for (const auto& [l, u] : under)
+            if (std::find(u.convs.begin(), u.convs.end(), conv) != u.convs.end()) return true;
+        return false;
+    }
+    sm::Status bind(const BindInput& in) override { return m->bind(in); }
+    sm::Status prefill(const sm::SeqView& r, std::span<const int32_t> c, sm::ReadCtx& x) override {
+        wrong += busy(r.conv) || reading;
+        return m->prefill(r, c, x);
+    }
+    sm::Status decode(const sm::Step& s, sm::StepOut& o) override { return ++wrong, m->decode(s, o); }
+    sm::spec::ModelDrafter* drafter() override { return m->drafter(); }
+    int lanes() const override { return n; }
+    sm::Status reserve(const sm::StepShape& s) override { return largest = s, sm::Status{}; }
+    sm::Status begin(int lane, const sm::Step& s, sm::StepOut& o) override {
+        wrong += lane < 0 || lane >= n || under.count(lane) || s.shape.rows > largest.rows || s.shape.width > largest.width;
+        Under u{s.rows.data(), s.tokens.data(), s.shape, &o, {}};
+        for (const sm::SeqView& r : s.rows) wrong += busy(r.conv) || (reading && read_row->conv == r.conv), u.convs.push_back(r.conv);
+        steps_beside += reading;
+        under[lane] = u;
+        order.push_back(lane);
+        most = std::max(most, (int) under.size());
+        return {};
+    }
+    bool landed(int lane) override { return wrong += !under.count(lane), !slow; }
+    sm::Status finish(int lane) override {
+        if (order.empty() || order.front() != lane) return ++wrong, sm::Status::fail("a step finished out of order");
+        const Under u = under[lane];
+        under.erase(lane);
+        order.pop_front();
+        if (++finished == fail_at) return sm::Status::fail("this step fails");
+        sm::HandleSet hs;
+        return m->decode({{u.rows, (size_t) u.shape.rows}, {u.tokens, (size_t) (u.shape.rows * u.shape.width)}, u.shape, {}, hs}, *u.out);
+    }
+};
+
 struct Rig {
     std::unique_ptr<Gate> mem;
     sm::ModelSpec spec;
@@ -100,11 +212,14 @@ struct Rig {
     Rec ev;
     std::unique_ptr<sched::HostLoop> loop;
     Rig(bool device, int rows, int draft, int resident = 4, int keep = 64, std::string dir = "", int chunk = 7,
-        int32_t turn = -1, int64_t max_cells = toy::kContext) {
+        int32_t turn = -1, int64_t max_cells = toy::kContext, saguaro::sample::WindowPicker* picker = nullptr,
+        int64_t root_min = 2048, std::function<void(conv::StoreConfig&, sched::HostConfig&)> set = {}, int lanes = 1,
+        int group_min = 1) {
         mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
         sm::ModelConfig cfg;
         spec = toy::describe(cfg);
         model = toy::make(cfg);
+        if (lanes > 1) model = std::make_unique<LanedModel>(std::move(model), lanes);
         model->bind({});
         conv::StoreConfig sc;
         sc.initial_cells = 16;   // small: the conversations grow
@@ -112,16 +227,23 @@ struct Rig {
         sc.resident = resident;
         sc.keep = keep;
         sc.dir = dir;
+        sc.dir_keep_free = 0;
         sc.identity = conv::spec_identity(spec, "toy");
         for (const sm::StatePart& p : spec.state) sc.part_dev.push_back(p.tiers == sm::Tier::host ? -1 : 0);
-        store = std::make_unique<conv::Store>(spec, *mem, sc);
-        store->load_dir();
         sched::HostConfig hc;
         hc.rows = rows;
         hc.max_draft = draft;
         hc.chunk = chunk;
         hc.turn_token = turn;
+        hc.root_min = root_min;
         hc.head_dev = mem->device_backed() ? 0 : -1;
+        hc.picker = picker;
+        hc.group_min = group_min;
+        hc.check_picks = picker != nullptr;
+        hc.stuck_ms = 60, hc.retry_ms = 5;
+        if (set) set(sc, hc);
+        store = std::make_unique<conv::Store>(spec, *mem, sc);
+        store->load_dir();
         loop = std::make_unique<sched::HostLoop>(*model, spec, *store, *mem, hc, ev);
     }
     void submit(int slot, std::vector<int32_t> prompt, int max_new, int32_t stop = -1, double temp = 0, uint64_t seed = 0) {
@@ -136,7 +258,8 @@ struct Rig {
         loop->submit(std::move(s));
     }
     void run(int max_steps = 100000) {
-        for (int i = 0; i < max_steps && !loop->idle(); ++i) loop->step();
+        for (int i = 0; i < max_steps && !loop->idle(); ++i)
+            if (!loop->step()) std::this_thread::sleep_for(std::chrono::microseconds(100));   // (a file, or memory)
     }
 };
 
@@ -149,6 +272,279 @@ std::vector<int32_t> prompt_of(int seed, int n) {
 std::vector<int32_t> cat(std::vector<int32_t> a, const std::vector<int32_t>& b) {
     a.insert(a.end(), b.begin(), b.end());
     return a;
+}
+
+// A read beside a decoding row: at least 512 tokens a call however slow, one reading row a turn, decode steps between;
+// the whole chunk when nothing decodes.
+void beside_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), beside" : "host seat, beside";
+    using V = std::vector<int64_t>;
+    {
+        Rig r(device, 3, 0, 4, 64, "", 800);
+        r.submit(0, prompt_of(3, 900), 4);
+        r.run();
+        CHECK((r.ev.s[0].read == V{800, 899, 900}));   // (a call ends at the reply-start checkpoint)
+    }
+    {
+        Rig r(device, 3, 0, 4, 64, "", 800, -1, toy::kContext, nullptr, 2048,
+              [](conv::StoreConfig&, sched::HostConfig& hc) { hc.beside_ms = 0; });
+        r.submit(0, prompt_of(4, 20), 400);
+        for (int i = 0; i < 4; ++i) r.loop->step();
+        CHECK(r.ev.s[0].toks.size() >= 2);
+        r.ev.reads.clear();
+        r.submit(1, prompt_of(5, 600), 3);
+        r.submit(2, prompt_of(6, 600), 3);
+        r.run();
+        for (int s : {1, 2}) CHECK(r.ev.s[s].read.size() == 3 && r.ev.s[s].read[0] == 512 && r.ev.s[s].finish == "length");
+        int last = -1;
+        for (size_t i = 0; i < r.ev.reads.size(); ++i) {
+            if (r.ev.reads[i] < 0) continue;
+            CHECK(i == 0 || r.ev.reads[i - 1] < 0);            // never two calls in a row
+            CHECK(r.ev.reads[i] != last || r.ev.s[3 - last].read.size() == 3);   // in turns
+            last = r.ev.reads[i];
+        }
+        CHECK(r.ev.s[0].toks.size() == 400);
+    }
+    for (const double share : {0.0, 1e9}) {   // one step a call, or the share of its time first (here: the whole answer)
+        Rig r(device, 2, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048,
+              [=](conv::StoreConfig&, sched::HostConfig& hc) { hc.decode_share = share; });
+        r.submit(0, prompt_of(1, 5), 60);
+        while (r.ev.s[0].toks.empty()) r.loop->step();
+        r.submit(1, prompt_of(2, 140), 4);
+        while (r.ev.s[0].finish.empty()) r.loop->step();
+        CHECK(share > 0 ? r.ev.s[1].read.size() == 1 : r.ev.s[1].read.size() >= 20);
+        r.run();
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(prompt_of(1, 5), 60) && r.ev.s[1].toks == toy::toy_greedy(prompt_of(2, 140), 4));
+    }
+}
+
+// A read under way beside the steps (Model::read_begin): the answers go on through it and every token is as alone.
+void beside_read_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), a read beside steps" : "host seat, a read beside steps";
+    const auto p1 = prompt_of(1, 5), p2 = prompt_of(2, 140), p3 = prompt_of(3, 90);
+    auto rig = [&](int lanes, int asks) {
+        auto r = std::make_unique<Rig>(device, 4, 3, 8, 64, "", 40, -1, toy::kContext, nullptr, 2048,
+                                       [](conv::StoreConfig&, sched::HostConfig& hc) { hc.decode_share = 1; }, lanes);
+        LanedModel& m = static_cast<LanedModel&>(*r->model);
+        m.beside = true, m.asks = asks;
+        return r;
+    };
+    auto of = [](Rig& r) -> LanedModel& { return static_cast<LanedModel&>(*r.model); };
+    for (const int lanes : {2, 3})
+        for (const int asks : {0, 5}) {
+            auto r = rig(lanes, asks);
+            r->submit(0, p1, 200);
+            while (r->ev.s[0].toks.empty()) r->loop->step();
+            r->submit(1, p2, 30);
+            r->submit(2, p3, 30, -1, 0.9, 7);
+            r->run();
+            Rig one(device, 1, 0);
+            one.submit(0, p3, 30, -1, 0.9, 7);
+            one.run();
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(p1, 200) && r->ev.s[1].toks == toy::toy_greedy(p2, 30));
+            CHECK(r->ev.s[2].toks == one.ev.s[0].toks);
+            CHECK(of(*r).wrong == 0 && of(*r).reads >= 7 && of(*r).longest == 40 && of(*r).steps_beside >= of(*r).reads * asks / 2);
+        }
+    {   // the answer ends first: the read lands by itself; then a stop in a read, which ends at the call's end
+        auto r = rig(2, 30);
+        r->submit(0, p1, 3);
+        while (r->ev.s[0].toks.empty()) r->loop->step();
+        r->submit(1, p2, 8);
+        r->run();
+        CHECK(r->ev.s[1].toks == toy::toy_greedy(p2, 8) && of(*r).wrong == 0);
+        r->submit(2, p1, 60);
+        while (r->ev.s[2].toks.empty()) r->loop->step();
+        r->submit(3, p3, 8);
+        while (!of(*r).reading) r->loop->step();
+        r->loop->cancel(3);
+        r->loop->step();
+        CHECK(r->ev.s[3].finish.empty());
+        r->run();
+        CHECK(r->ev.s[3].finish == "cancel" && r->ev.s[3].toks.empty() && r->ev.s[2].toks == toy::toy_greedy(p1, 60));
+        r->submit(4, p3, 8);   // its conversation holds what was read
+        r->run();
+        CHECK(r->ev.s[4].reused >= 40 && r->ev.s[4].toks == toy::toy_greedy(p3, 8) && of(*r).wrong == 0);
+    }
+    {   // a read that fails ends its own request only; a loop that goes away ends its read
+        auto r = rig(2, 2);
+        of(*r).fail_read = 2;
+        r->submit(0, p1, 80);
+        while (r->ev.s[0].toks.empty()) r->loop->step();
+        r->submit(1, p2, 8);
+        r->run();
+        CHECK(r->ev.s[1].finish == "error" && r->ev.s[0].toks == toy::toy_greedy(p1, 80) && of(*r).wrong == 0);
+        r->submit(2, p1, 80);
+        while (r->ev.s[2].toks.empty()) r->loop->step();
+        r->submit(3, p3, 8);
+        while (!of(*r).reading) r->loop->step();
+        r->loop.reset();
+        CHECK(!of(*r).reading);
+    }
+}
+
+std::string temp_dir(const char* what, bool device) {
+    const auto d = std::filesystem::temp_directory_path() /
+                   (std::string("host_loop_test-") + what + "-" + std::to_string(TEST_GETPID()) + (device ? "-d" : "-h"));
+    std::filesystem::remove_all(d);
+    return d.string();
+}
+
+// The card too small for what runs: the chats wait for each other, every answer comes out whole.
+void memory_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), memory" : "host seat, memory";
+    const auto p1 = prompt_of(31, 20), p2 = prompt_of(32, 24), p3 = prompt_of(33, 22);
+    size_t one = 0, window = 0;   // the card bytes of one grown chat, and of the loop alone
+    {
+        Rig r(device, 3, 3);
+        window = r.mem->card;
+        r.submit(0, p1, 300);
+        r.run();
+        one = r.mem->card - window;
+        CHECK(r.loop->stats().held == 0);
+    }
+    // room for one grown chat and a little: two, then three that all want to grow; also with steps under way at once
+    for (const int how : {0, 1, 2, 3}) {
+        for (const int n : {2, 3}) {
+            const int draft = how & 1 ? 3 : 0, lanes = how & 2 ? 2 : 1;
+            Rig r(device, 3, draft, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048,
+                  [](conv::StoreConfig&, sched::HostConfig& hc) { hc.stuck_ms = 20000; }, lanes);
+            if (lanes > 1) static_cast<LanedModel&>(*r.model).slow = true;
+            r.mem->cap = r.mem->card + one + one / 2;
+            const std::vector<int32_t> p[3] = {p1, p2, p3};
+            for (int s = 0; s < n; ++s) r.submit(s, p[s], 300);
+            r.run();
+            for (int s = 0; s < n; ++s)
+                CHECK(r.ev.s[s].finish == "length" && r.ev.s[s].error.empty() && r.ev.s[s].toks == toy::toy_greedy(p[s], 300));
+            CHECK(r.loop->stats().held > 0 && r.loop->stats().paused > 0 && r.loop->stats().memory_ends == 0);
+            CHECK(r.ev.s[n - 1].held);
+            if (lanes > 1) CHECK(static_cast<LanedModel&>(*r.model).wrong == 0 && static_cast<LanedModel&>(*r.model).most == 2);
+        }
+    }
+    {   // a new chat finds no room beside a running one: it waits for it, never an error
+        Rig r(device, 2, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048,
+              [](conv::StoreConfig&, sched::HostConfig& hc) { hc.stuck_ms = 20000; });
+        r.submit(0, p1, 300);
+        for (int i = 0; i < 100; ++i) r.loop->step();
+        r.mem->cap = r.mem->card;
+        r.submit(1, p2, 5);
+        for (int i = 0; i < 20; ++i) r.loop->step();
+        CHECK(r.ev.s[1].held && r.ev.s[1].toks.empty() && r.ev.s[1].finish.empty());
+        r.mem->cap = SIZE_MAX;
+        r.run();
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(p1, 300) && r.ev.s[1].toks == toy::toy_greedy(p2, 5));
+    }
+    {   // alone and nothing can give: the answer ends with what it has, its conversation goes on later
+        Rig r(device, 2, 3);
+        r.submit(0, p1, 300);
+        while (r.ev.s[0].toks.size() < 40) r.loop->step();
+        r.mem->cap = r.mem->card;
+        const auto t0 = std::chrono::steady_clock::now();
+        r.run();
+        CHECK(std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(50));   // (stuck_ms 60, from its first wait)
+        const auto got = r.ev.s[0].toks, ref = toy::toy_greedy(p1, 300);
+        CHECK(r.ev.s[0].finish == "memory" && r.ev.s[0].error.empty() && got.size() >= 40 && got.size() < 300);
+        CHECK(std::equal(got.begin(), got.end(), ref.begin()) && r.loop->stats().memory_ends == 1);
+        r.mem->cap = SIZE_MAX;
+        const auto next = cat(cat(p1, got), prompt_of(34, 3));
+        r.submit(1, next, 10);
+        r.run();
+        CHECK(r.ev.s[1].reused == (int64_t) (p1.size() + got.size()) - 1 && r.ev.s[1].toks == toy::toy_greedy(next, 10));
+    }
+    {   // cancelled while it waits
+        Rig r(device, 2, 0);
+        r.submit(0, p1, 300);
+        while (r.ev.s[0].toks.size() < 40) r.loop->step();
+        r.mem->cap = r.mem->card;
+        while (!r.ev.s[0].held) r.loop->step();
+        r.loop->cancel(0);
+        r.loop->step();
+        CHECK(r.ev.s[0].finish == "cancel" && r.loop->idle());
+    }
+}
+
+// The session folder's disk stands still: the other chats do not.
+void disk_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), disk" : "host seat, disk";
+    const auto p1 = prompt_of(41, 60), p2 = prompt_of(42, 20);
+    const std::string dir = temp_dir("disk", device);
+    std::atomic<bool> stuck{false};
+    std::atomic<int> waiting{0};
+    auto set = [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+        hc.save_delay_s = 0;
+        sc.io_tap = [&](bool) {
+            ++waiting;
+            while (stuck) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            --waiting;
+        };
+    };
+    auto until = [](const std::function<bool()>& f) {
+        for (int i = 0; i < 20000 && !f(); ++i) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        return f();
+    };
+    std::vector<int32_t> next;
+    {
+        Rig r(device, 2, 0, 4, 64, dir, 7, -1, toy::kContext, nullptr, 2048, set);
+        r.submit(0, p1, 8);
+        r.run();
+        next = cat(cat(p1, r.ev.s[0].toks), prompt_of(43, 4));
+        stuck = true;
+        r.submit(1, p2, 200);
+        CHECK(until([&] { return r.loop->step(), waiting > 0; }));   // p1's save is on its way and stands still
+        r.run();
+        CHECK(r.ev.s[1].toks == toy::toy_greedy(p2, 200) && r.store->stats().saves == 0);
+        stuck = false;   // (the save of a chat that goes on is given up, never waited to its end)
+        r.submit(2, next, 6);
+        r.run();
+        CHECK(r.ev.s[2].reused == (int64_t) next.size() - 5 && r.ev.s[2].toks == toy::toy_greedy(next, 6));
+        r.store->save_all();
+        next = cat(cat(next, r.ev.s[2].toks), prompt_of(44, 4));
+    }
+    {   // its file comes back slowly: only its own request waits
+        Rig r(device, 2, 0, 4, 64, dir, 7, -1, toy::kContext, nullptr, 2048, set);
+        CHECK(r.store->records().size() == 2);
+        stuck = true;
+        r.submit(0, next, 6);
+        r.submit(1, prompt_of(45, 12), 200);
+        for (int i = 0; i < 400 && r.ev.s[1].finish.empty(); ++i) r.loop->step();
+        CHECK(r.ev.s[1].toks == toy::toy_greedy(prompt_of(45, 12), 200) && r.ev.s[0].toks.empty());
+        stuck = false;
+        r.run();
+        CHECK(r.ev.s[0].reused == (int64_t) next.size() - 5 && r.ev.s[0].toks == toy::toy_greedy(next, 6));
+        CHECK(r.store->stats().loads == 1);
+        r.store->save_all();
+    }
+    {   // cancelled while its file is read: the conversation stays, the next request has it
+        Rig r(device, 1, 0, 4, 64, dir, 7, -1, toy::kContext, nullptr, 2048, set);
+        const auto again = cat(cat(next, toy::toy_greedy(next, 6)), prompt_of(46, 3));
+        stuck = true;
+        r.submit(0, again, 6);
+        for (int i = 0; i < 5; ++i) r.loop->step();
+        r.loop->cancel(0);
+        r.loop->step();
+        CHECK(r.ev.s[0].finish == "cancel" && r.loop->idle());
+        stuck = false;
+        r.submit(1, again, 6);
+        r.run();
+        CHECK(r.ev.s[1].reused == (int64_t) again.size() - 4 && r.ev.s[1].toks == toy::toy_greedy(again, 6));
+    }
+    {   // the loop's own thread, asleep between the threads' news: the save lands without another request
+        Rig r(device, 1, 0, 4, 64, "", 7);
+        Rig q(device, 1, 0, 4, 64, dir, 7, -1, toy::kContext, nullptr, 2048,
+              [](conv::StoreConfig&, sched::HostConfig& hc) { hc.save_delay_s = 0; });
+        const auto files = [&] {
+            int n = 0;
+            std::error_code ec;
+            for (const auto& e : std::filesystem::directory_iterator(dir, ec)) n += e.path().extension() == ".sgcv";
+            return n;
+        };
+        const int before = files();
+        std::thread t([&] { q.loop->run(); });
+        q.submit(0, prompt_of(47, 40), 5);
+        CHECK(until([&] { return files() > before; }));
+        q.loop->quit();
+        t.join();
+    }
+    std::filesystem::remove_all(dir);
 }
 
 void cases(bool device) {
@@ -169,6 +565,24 @@ void cases(bool device) {
                      (unsigned long long) a.loop->stats().steps, (unsigned long long) b.loop->stats().steps,
                      (long long) b.ev.s[0].accepted, (long long) b.ev.s[0].offered);
     }
+    {   // the picker's rows and the host's in one step: the same tokens, greedy and sampled; a dead picker: the host's
+        for (const bool broken : {false, true}) {
+            TestPicker k;
+            k.broken = broken;
+            Rig a(device, 2, 3), b(device, 2, 3, 4, 64, "", 7, -1, toy::kContext, &k);
+            for (Rig* r : {&a, &b}) {
+                r->submit(0, p1, 40);
+                r->submit(1, p2, 40, -1, 0.9, 77);
+                r->run();
+            }
+            CHECK(a.ev.s[0].toks == b.ev.s[0].toks && a.ev.s[1].toks == b.ev.s[1].toks);
+            CHECK(b.ev.s[1].toks.size() == 40);
+            const auto& st = b.loop->stats();
+            CHECK(k.reserved == 1 && k.calls > 0 && st.picks_host > 0 && st.picks_differ == 0);
+            CHECK(broken ? st.picks_card == 0 : st.picks_card > st.picks_host);
+            CHECK(a.loop->stats().picks_card == 0);
+        }
+    }
     {   // two rows in one step; a third waits for a row
         Rig r(device, 2, 3);
         r.submit(0, p1, 40);
@@ -180,6 +594,54 @@ void cases(bool device) {
         CHECK(r.ev.s[2].toks == toy::toy_greedy(prompt_of(3, 9), 10));
         CHECK(r.ev.s[2].waited);
         CHECK(r.loop->stats().max_rows_seen == 2);
+    }
+    // steps under way at once: every chat's tokens as alone, joins, a stop and a read beside them, a step that fails
+    for (const int lanes : {2, 3})
+        for (const bool slow : {false, true}) {
+            auto rig = [&](int rows) { return std::make_unique<Rig>(device, rows, 3, 8, 64, "", 7, -1, toy::kContext, nullptr, 2048, nullptr, lanes); };
+            auto of = [&](Rig& r) -> LanedModel& { return static_cast<LanedModel&>(*r.model); };
+            auto a = rig(5);
+            of(*a).slow = slow;
+            for (int i = 0; i < 5; ++i) a->submit(i, prompt_of(30 + i, 9 + 11 * i), 80 + 6 * i, -1, i % 2 ? 0.9 : 0, 100 + i);
+            for (int i = 0; i < 9; ++i) a->loop->step();
+            a->loop->cancel(3);
+            a->submit(5, prompt_of(40, 90), 20);
+            a->run();
+            for (int i = 0; i < 6; ++i) {   // each one alone, one step at a time
+                Rig one(device, 1, 0);
+                one.submit(0, i < 5 ? prompt_of(30 + i, 9 + 11 * i) : prompt_of(40, 90), i < 5 ? 80 + 6 * i : 20, -1,
+                           i < 5 && i % 2 ? 0.9 : 0, 100 + i);
+                one.run();
+                const auto &got = a->ev.s[i].toks, &want = one.ev.s[0].toks;
+                CHECK(got.size() <= want.size() && std::equal(got.begin(), got.end(), want.begin()));
+                CHECK(a->ev.s[i].finish == (i == 3 ? "cancel" : "length") && (i == 3) == (got.size() < want.size()));
+            }
+            CHECK(of(*a).wrong == 0 && of(*a).most == lanes && of(*a).under.empty());
+            CHECK(a->loop->stats().max_rows_seen <= (5 + lanes - 1) / lanes);   // an even share
+            auto b = rig(4);   // a lone chat: one lane, the same path
+            b->submit(0, p1, 30);
+            b->run();
+            CHECK(b->ev.s[0].toks == toy::toy_greedy(p1, 30) && of(*b).most == 1 && of(*b).wrong == 0);
+            auto f = rig(4);   // the failed step's chats end, the other lane's go on
+            of(*f).slow = slow;
+            of(*f).fail_at = 6;
+            for (int i = 0; i < 4; ++i) f->submit(i, prompt_of(50 + i, 12), 30);
+            f->run();
+            int ended = 0;
+            for (int i = 0; i < 4; ++i) {
+                if (f->ev.s[i].finish == "error") ++ended;
+                else CHECK(f->ev.s[i].toks == toy::toy_greedy(prompt_of(50 + i, 12), 30));
+            }
+            CHECK(ended >= 1 && ended < 4 && of(*f).wrong == 0);
+        }
+    for (const int chats : {1, 2, 3, 4, 5}) {   // two groups only with two chats each; below that one holds them all
+        Rig r(device, 5, 3, 8, 64, "", 7, -1, toy::kContext, nullptr, 2048, {}, 2, 2);
+        for (int i = 0; i < chats; ++i) r.submit(i, prompt_of(60 + i, 7), 30);
+        r.run();
+        for (int i = 0; i < chats; ++i) CHECK(r.ev.s[i].toks == toy::toy_greedy(prompt_of(60 + i, 7), 30));
+        const LanedModel& m = static_cast<LanedModel&>(*r.model);
+        CHECK(m.wrong == 0 && m.most == (chats < 4 ? 1 : 2));
+        CHECK(r.loop->stats().max_rows_seen <= 3);
     }
     {   // cancel one row mid-decode: the other goes on
         Rig r(device, 2, 0);
@@ -246,6 +708,140 @@ void cases(bool device) {
         CHECK(q.ev.s[1].reused == (int64_t) p2.size() - 1);
         CHECK(q.ev.s[1].error.empty() && q.ev.s[1].toks.size() == 6);
     }
+    {   // the shared opening: root_scan's positions
+        const int32_t T = 250;
+        auto at = [&](std::vector<int32_t> p, int64_t least = 1) { return conv::root_scan(p, T, least); };
+        CHECK(at({T, 1, 9, 9, T, 2, 9, T, 3}) == 4);
+        CHECK(at({7, T, 1, 9, 9, T, 2, 9}) == 5);         // a BOS before the first turn
+        CHECK(at({T, 1, 9, T, 1, 9, T, 2, 9}) == 6);      // two system turns
+        CHECK(at({7, 8, 9, 9, T, 2, 9}) == 4);            // the opening is no turn (Mistral's shape)
+        CHECK(at({T, 1, 9, 9, T, 2, 9}, 5) == -1);        // too short to keep
+        CHECK(at({T, 1, 9, 9}) == -1 && at({9, 9}) == -1 && at({T}) == -1 && at({}) == -1);
+        CHECK(conv::root_scan(std::vector<int32_t>{T, 1, 9, T, 2}, -1, 1) == -1);
+    }
+    {   // a new chat takes the shared opening of an earlier one, whatever became of that one
+        const int32_t T = 250;
+        auto low = [](std::vector<int32_t> p) {
+            for (int32_t& t : p) t %= 240;
+            return p;
+        };
+        auto chat = [&](int sys, int user, int n = 60) {
+            return cat(cat(cat({T, 1}, low(prompt_of(sys, n))), cat({T, 2}, low(prompt_of(user, 15)))), {T, 3});
+        };
+        auto rig = [&](int rows, std::string dir = "", int keep = 64) {
+            return std::make_unique<Rig>(device, rows, 3, 4, keep, dir, 7, T, toy::kContext, nullptr, 32);
+        };
+        const auto a = chat(20, 21), b = chat(20, 22), c = chat(20, 23), other = chat(30, 21);
+        const int64_t k = 62;
+        {
+            auto r = rig(2);
+            r->submit(0, a, 12);
+            r->run();
+            CHECK(r->ev.s[0].reused == 0 && r->store->stats().roots == 1);
+            r->submit(1, b, 12);
+            r->run();
+            CHECK(r->ev.s[1].reused == k && r->ev.s[1].toks == toy::toy_greedy(b, 12));
+            r->submit(2, other, 12);   // another system prompt: its own
+            r->run();
+            CHECK(r->ev.s[2].reused == 0 && r->ev.s[2].toks == toy::toy_greedy(other, 12));
+            CHECK(r->store->stats().roots == 2 && r->store->stats().root_uses == 1);
+            const auto next = cat(cat(b, r->ev.s[1].toks), {T, 2, 5, T, 3});   // the chat over it goes on as any
+            r->submit(3, next, 12);
+            r->run();
+            CHECK(r->ev.s[3].reused == (int64_t) b.size() + 11 && r->ev.s[3].toks == toy::toy_greedy(next, 12));
+            for (conv::Record* x : r->store->records())   // the donor (and every chat) gone
+                if (!x->root) r->store->drop(*x);
+            r->submit(4, c, 12);
+            r->run();
+            CHECK(r->ev.s[4].reused == k && r->ev.s[4].toks == toy::toy_greedy(c, 12));
+            r->mem->bad_copies = 1;   // the copy fails: read anew
+            r->submit(5, a, 12);
+            r->run();
+            CHECK(r->ev.s[5].reused == 0 && r->ev.s[5].toks == toy::toy_greedy(a, 12) && r->ev.s[5].error.empty());
+            for (int s = 40; s < 52; ++s) r->submit(s, chat(s, 21), 2);   // more openings than are kept
+            r->run();
+            int roots = 0;
+            for (const conv::Record* x : r->store->records()) roots += x->root;
+            CHECK(roots == 8);
+        }
+        {   // two chats at once: the opening is read once
+            auto r = rig(2);
+            r->submit(0, a, 12);
+            r->submit(1, b, 12);
+            r->run();
+            CHECK(r->ev.s[0].reused == 0 && r->ev.s[1].reused == k);
+            CHECK(r->ev.s[0].toks == toy::toy_greedy(a, 12) && r->ev.s[1].toks == toy::toy_greedy(b, 12));
+            CHECK(r->loop->stats().prefill_tokens == a.size() + b.size() - (size_t) k);
+        }
+        {   // ... and its reader cancelled half way: the other reads it itself
+            auto r = rig(2);
+            r->submit(0, a, 12);
+            r->submit(1, b, 12);
+            for (int i = 0; i < 3; ++i) r->loop->step();
+            r->loop->cancel(0);
+            r->run();
+            CHECK(r->ev.s[0].finish == "cancel" && r->ev.s[1].reused == 0);
+            CHECK(r->ev.s[1].toks == toy::toy_greedy(b, 12));
+        }
+        {   // the opening survives a restart, and room for one conversation in memory
+            const std::string dir = (std::filesystem::temp_directory_path() /
+                                     ("host_loop_test-root-" + std::to_string(TEST_GETPID()) + (device ? "-d" : "-h"))).string();
+            std::filesystem::remove_all(dir);
+            {
+                auto r = rig(1, dir, 1);
+                r->submit(0, a, 6);
+                r->run();
+                r->submit(1, other, 6);
+                r->run();
+                r->store->save_all();
+            }
+            auto r = rig(1, dir, 1);
+            r->submit(0, c, 12);
+            r->run();
+            CHECK(r->ev.s[0].reused == k && r->ev.s[0].toks == toy::toy_greedy(c, 12));
+            std::filesystem::remove_all(dir);
+        }
+        for (int how = 0; how < 3; ++how) {   // the folder's disk: room; short, two old files leave; short beyond them all
+            const std::string dir = (std::filesystem::temp_directory_path() /
+                                     ("host_loop_test-cap-" + std::to_string(TEST_GETPID()) + (device ? "-d" : "-h"))).string();
+            std::filesystem::remove_all(dir);
+            {
+                auto r = rig(1, dir);
+                r->submit(0, a, 6);
+                r->submit(1, other, 6);
+                r->run();
+                r->store->save_all();
+            }
+            uint64_t held = 0;
+            for (const auto& e : std::filesystem::directory_iterator(dir)) held += e.file_size();
+            auto used = [&] {
+                uint64_t n = 0;
+                for (const auto& e : std::filesystem::directory_iterator(dir)) n += e.file_size();
+                return n;
+            };
+            Rig r(device, 1, 3, 4, 64, dir, 7, T, toy::kContext, nullptr, 32, [&](conv::StoreConfig& sc, sched::HostConfig&) {
+                sc.dir_keep_free = how == 2 ? 1ull << 40 : 1000;
+                sc.disk_free = [&, how] { return how == 0 ? 1ull << 30 : 1000 + held - used(); };
+            });
+            CHECK(r.store->records().size() == 4);
+            r.submit(0, prompt_of(3, 20), 4);
+            r.run();
+            r.store->save_all();
+            int files = 0, mem = 0;
+            for (const conv::Record* x : r.store->records()) (x->tier == conv::Tier::file ? files : mem) += 1;
+            const bool written = !r.store->records().empty() && !r.store->records().back()->dirty;
+            CHECK(mem == 1 && written == (how != 2));
+            CHECK(how == 1 ? files >= 1 && files < 4 : files == 4);   // (a write that cannot fit deletes nothing)
+            if (how == 1) CHECK(used() <= held);
+            std::filesystem::remove_all(dir);
+        }
+        {   // a short opening is not kept
+            Rig r(device, 1, 3, 4, 64, "", 7, T, toy::kContext, nullptr, 100);
+            r.submit(0, a, 4);
+            r.run();
+            CHECK(r.store->stats().roots == 0);
+        }
+    }
     {   // park + restore: resident 1, two conversations taking turns
         Rig r(device, 1, 2, /*resident=*/1);
         std::vector<int32_t> h[2] = {p1, p2};
@@ -276,6 +872,7 @@ void cases(bool device) {
             next = cat(cat(p1, r.ev.s[0].toks), prompt_of(9, 4));
             r.submit(1, p2, 8);
             r.run();
+            r.store->wait_io();
             CHECK(r.store->stats().saves >= 1);
             r.store->save_all();
         }
@@ -327,9 +924,9 @@ void cases(bool device) {
             r.mem->short_ = true;
             r.submit(0, next[0], 4);
             r.run();
-            CHECK(r.ev.s[0].finish == "error");   // nothing allocates: the request fails, the conversation stays
+            CHECK(r.ev.s[0].finish == "error" && r.ev.s[0].held);   // it waited, nothing came: the conversation stays
             r.mem->short_ = false;
-            CHECK(r.store->records().size() == 1 && r.store->records()[0]->tier == conv::Tier::file);
+            CHECK(r.store->records().size() == 1 && r.store->records()[0]->tier == conv::Tier::host);
             r.submit(1, next[0], 4);
             r.run();
             CHECK(r.ev.s[1].reused == (int64_t) next[0].size() - 3 - 1);
@@ -479,7 +1076,7 @@ void cases(bool device) {
         // (a sticky error) ends the session (lost -> fatal), every request with it
         for (int sticky = 0; sticky < 2; ++sticky) {
             toy::faults() = toy::Faults{3, sticky == 1, false};
-            Rig r(device, 2, 0);
+            Rig r(device, 2, 0, 4, 64, "", 64);   // (both prompts read in the first turn)
             r.submit(0, p1, 20);
             r.submit(1, p2, 20);
             r.submit(2, prompt_of(30, 5), 5);
@@ -641,6 +1238,9 @@ void cases(bool device) {
 int main() {
     cases(false);
     cases(true);
+    beside_cases(false);
+    beside_cases(true);
+    for (const bool d : {false, true}) beside_read_cases(d), memory_cases(d), disk_cases(d);
     if (g_fail) {
         std::fprintf(stderr, "host_loop_test: %d failures\n", g_fail);
         return 1;

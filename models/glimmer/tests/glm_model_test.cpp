@@ -368,7 +368,15 @@ int main(int argc, char** argv) {
             std::vector<float> lg2;
             st = read(*m, c2, 7, all.subspan(7), &lg2);
             CHECK(st.ok, "prefill(33) at 7: %s", st.message.c_str());
-            CHECK(lg2 == lg, "a 7 + 33 chunked read equals the one-chunk read bitwise");
+            // not bitwise: the longest row of a walk sets the attention's split count, so another cut groups the same
+            // softmax sums differently (6e-7 of the logits' RMS here)
+            double cut = 0, ss = 0;
+            for (size_t i = 0; i < lg.size(); ++i) {
+                cut = std::max(cut, (double) std::fabs(lg2[i] - lg[i]));
+                ss += (double) lg[i] * lg[i];
+            }
+            cut /= std::sqrt(ss / (double) lg.size());
+            CHECK(cut <= 1e-5, "a 7 + 33 chunked read vs the one-chunk read: %.3g of the RMS", cut);
         }
 
         // ---- B. decode, every position
@@ -489,6 +497,34 @@ int main(int argc, char** argv) {
             CHECK(r <= 1e-6, "host [0, 24) + vram vs all-vram: rel %.3g", r);
             std::printf("F. host tier split 24: rel %.3g vs all-vram\n", r);
         }
+        // ---- F2. FFN matrices in host memory, some of them on the card until asked for: the same step before and
+        // after a give-way and a take-back
+        if (gm::device_backend()) {
+            sm::ModelConfig cfg;
+            cfg.pack = fixture("tiny-glimmer.gguf");
+            cfg.drafter = true;
+            cfg.host_units = 5;
+            cfg.host_units_loaded = 2;
+            sg::GlimmerModel h(cfg);
+            sm::Status st = h.bind({});
+            CHECK(st.ok, "bind with matrices in host memory: %s", st.message.c_str());
+            const auto run = [&](sg::GlimmerModel& of) {
+                Conv c(16, s, CELLS);
+                std::vector<float> l, w;
+                sm::Status r = read(of, c, 0, all.subspan(0, 30), nullptr);
+                CHECK(r.ok, "prefill: %s", r.message.c_str());
+                r = step(of, {&c}, {30}, 4, {toks[30], toks[31], toks[32], toks[33]}, w);
+                CHECK(r.ok, "step: %s", r.message.c_str());
+                return w;
+            };
+            const std::vector<float> want = run(*m);
+            CHECK(run(h) == want, "2 of 5 on the card: the step's logits are the plain model's");
+            const uint64_t one = 2u << 20;   // (a tiny matrix takes one page)
+            CHECK(h.give_way(0, 1) == one && run(h) == want, "one gave way: the same");
+            CHECK(h.give_way(0, 8 * one) == one && h.give_way(0, one) == 0 && run(h) == want, "all in host memory: the same");
+            CHECK(h.take_back(0, 5 * one - 1) == 4 * one && run(h) == want, "four came back: the same");
+            CHECK(h.take_back(0, 9 * one) == one && run(h) == want, "every one on the card: the same");
+        }
 
         // ---- G. the drafter against the dflash golden
         {
@@ -600,6 +636,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "FAIL: exception: %s\n", e.what());
         ++g_fail;
     }
+    CHECK(sg::GlimmerModel::fallen_steps() == 0, "%lld steps fell back to the direct walk", (long long) sg::GlimmerModel::fallen_steps());
     std::printf("glimmer_model_test: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -418,6 +418,24 @@ int main() {
             auto a = bind("tiny-glimmer.gguf", nullptr);
             saguaro::mem::PlanResult plan;
             plan.valid = true;
+            // the plan with FFN matrices in host memory: their bytes leave the card's weights, two places are booked
+            {
+                sm::ModelConfig hc;
+                hc.pack = fixture("tiny-glimmer.gguf");
+                hc.devices = {0};
+                hc.parallel = 1;
+                gl::Pack hp = gl::load_pack(hc.pack, "", "");
+                sg::GlmPlacement hpl;
+                CHECK(sg::place_config(hc, hp, hp.has_drafter, &hpl).empty(), "one card places");
+                const uint64_t unit = sg::host_unit(hp, hpl);
+                const auto none = sg::bind_bytes(hc, std::move(hp), hpl);
+                hpl.host_ffn = 3;
+                const auto held = sg::bind_bytes(hc, gl::load_pack(hc.pack, "", ""), hpl);
+                CHECK(held[0].weights + 3 * unit == none[0].weights && held[0].host == none[0].host + 3 * unit &&
+                          held[0].work >= none[0].work + 2 * unit,
+                      "3 matrices of %llu B leave the card's %llu for the host", (unsigned long long) unit,
+                      (unsigned long long) none[0].weights);
+            }
             plan.parallel = 4;
             auto b = bind("tiny-glimmer.gguf", nullptr, &plan);
             if (a && b) {

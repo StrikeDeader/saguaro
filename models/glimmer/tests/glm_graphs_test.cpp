@@ -6,7 +6,7 @@
 // lane's shape is glm_mmvq_route_test's (the decision pinned on CPU, the kernels on a card).
 //
 // What is pinned, and why it is the whole decision:
-//   * the switch - SAGUARO_GLM_GRAPHS: unset / 0 keeps the direct walk (the A/B's byte-identical arm);
+//   * the switch - SAGUARO_GLM_GRAPHS: 0 keeps the direct walk, unset takes the route (the A/B's byte-identical arm);
 //     only an exact "1" / "2" turns the route on (a typo must not change a serving path's behaviour);
 //   * the mode - graphs where the card allows (Volta+ on CUDA, any card on the HIP build whose graphs are
 //     native), the async-stream half pre-Volta (upstream refuses graphs below Volta, ggml-cuda.cu:4404-
@@ -48,7 +48,7 @@ static int g_fail = 0, g_checks = 0;
 
 // ---- 1. the switch: only an exact "1" / "2" turns the route on
 static void test_switch() {
-    CHECK(graph_switch_value(nullptr) == 0, "unset keeps the direct walk");
+    CHECK(graph_switch_value(nullptr) == 1, "unset takes the route");
     CHECK(graph_switch_value("") == 0, "empty keeps the direct walk");
     CHECK(graph_switch_value("0") == 0, "0 keeps the direct walk");
     CHECK(graph_switch_value("1") == 1, "1 takes the route");
@@ -58,7 +58,9 @@ static void test_switch() {
     CHECK(graph_switch_value("01") == 0, "01 is not 1");
     CHECK(graph_switch_value("11") == 0, "11 is not 1");
     CHECK(graph_switch_value("1 ") == 0, "a trailing space is not 1");
-    CHECK(graph_switch_value("3") == 0, "3 is not a route value");
+    CHECK(graph_switch_value("3") == 3, "3 launches the stages unprepared");
+    CHECK(graph_switch_value("4") == 0, "4 is not a route value");
+    CHECK(graph_mode(3, true, false, false, 75) == kGraphsStreams, "3 takes the streams where graphs would go");
 }
 
 // ---- 2. the mode: the card class, the backend, the placement
@@ -71,8 +73,8 @@ static void test_mode() {
     // a CPU-slice placement refuses (the step's host round trip cannot be captured)
     CHECK(graph_mode(1, true, true, false, 75) == kGraphsOff, "the CPU slice refuses the route");
     CHECK(graph_mode(2, true, true, true, 75) == kGraphsOff, "even a forced route refuses the CPU slice");
-    // the HIP build's graphs are native: capture at any arch, switch 1
-    CHECK(graph_mode(1, true, false, true, 0) == kGraphsCapture, "the HIP build captures (native)");
+    // a native backend captures at any arch, switch 1
+    CHECK(graph_mode(1, true, false, true, 0) == kGraphsCapture, "a native backend captures");
     CHECK(graph_mode(1, true, false, true, 61) == kGraphsCapture, "native beats the Volta guard");
     // CUDA: Volta+ captures, pre-Volta takes the async-stream half (the reference's P40 split)
     CHECK(graph_mode(1, true, false, false, 75) == kGraphsCapture, "sm_75 captures");
@@ -81,6 +83,10 @@ static void test_mode() {
     CHECK(graph_mode(1, true, false, false, 61) == kGraphsStreams, "sm_61 (Pascal) takes the streams half");
     CHECK(graph_mode(1, true, false, false, 60) == kGraphsStreams, "sm_60 takes the streams half");
     CHECK(graph_mode(1, true, false, false, 0) == kGraphsStreams, "an unknown card takes the streams half");
+    // the streams alone, on any card
+    CHECK(graph_mode(3, true, false, true, 0) == kGraphsStreams, "3 takes the streams on HIP");
+    CHECK(graph_mode(3, true, false, false, 75) == kGraphsStreams, "3 takes the streams on sm_75");
+    CHECK(graph_mode(3, true, true, true, 0) == kGraphsOff, "the CPU slice refuses 3 too");
     // the forced route: graphs even pre-Volta (the P40 experiment)
     CHECK(graph_mode(2, true, false, false, 61) == kGraphsCapture, "2 forces graphs on Pascal");
     CHECK(graph_mode(2, true, false, false, 0) == kGraphsCapture, "2 forces graphs off a known card");

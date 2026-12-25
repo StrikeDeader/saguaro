@@ -311,6 +311,28 @@ static void test_sweep_types_rows() {
     }
 }
 
+// ---- 11. the many-row kernel (mmvq_tc): only for a caller that asks for it, Q4_K / Q5_K, on sm_75 from 2 rows, on sm_61 from
+// one, on gfx12 (1200) from 2 (5 for a matrix under 1024 rows), up to 64 rows a group; every other cell keeps the answer above
+static void test_tensor_cores() {
+    for (int cc : {0, 61, 70, 75, 80, 86, 120, 1200})
+        for (int t : {0, 2, 8, 11, 12, 13, 14, 23, 42})
+            for (int64_t n_out : {128, 1024, 2048, 6656, 9984, 101024})
+                for (int64_t n_in : {2048, 6656, 9984, 6656 + 32})
+                    for (int64_t rows = 1; rows <= 130; ++rows) {
+                        const bool want = (cc == 75 || cc == 61 || cc == 1200) && (t == 12 || t == 13) && n_in % 256 == 0 &&
+                                          rows >= (cc == 61 ? 1 : cc == 1200 && n_out < 1024 ? 5 : 2);
+                        const Route plain = route(true, cc, t, rows, n_in, n_out);
+                        const Route r = route(true, cc, t, rows, n_in, n_out, true);
+                        CHECK(plain != kMmvqTc, "a caller without mmvq_tc must never be sent to it");
+                        CHECK(r == (want ? kMmvqTc : plain), "cc %d type %d rows %lld n_in %lld n_out %lld: got %d", cc,
+                              t, (long long) rows, (long long) n_in, (long long) n_out, (int) r);
+                        CHECK(route(false, cc, t, rows, n_in, n_out, true) == kOldKernel, "the switch off");
+                        const int64_t g = route_group(cc, t, rows, n_in, n_out), top = want ? 64 : 8;
+                        CHECK(g == (rows < top ? rows : top), "cc %d type %d rows %lld: group %lld", cc, t,
+                              (long long) rows, (long long) g);
+                    }
+}
+
 int main() {
     test_type_covered();
     test_window_and_switch();
@@ -323,6 +345,7 @@ int main() {
     test_glimmer_shapes();
     test_route_table_consistency();
     test_sweep_types_rows();
+    test_tensor_cores();
     std::printf("glm_mmvq_route_test: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

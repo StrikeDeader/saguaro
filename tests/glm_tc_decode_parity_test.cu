@@ -226,7 +226,7 @@ static CaseGaps run_case(GlmKvFmt fmt, const char* fn, int64_t rows, const std::
         <<<dim3((unsigned) (units * gqa), (unsigned) splits), 32>>>(
             dviews, dq, d_pw, n_heads, n_kv, hd, gqa, splits, scale, fmt);
     ck(cudaGetLastError(), "the warp path's launch");
-    glm_decode_tc_kernel<glm_decode_detail::StdLoader>
+    glm_decode_tc_kernel<glm_decode_detail::StdLoader, 256>
         <<<dim3((unsigned) units, (unsigned) splits), 32>>>(
             dviews, dq, d_pt, n_heads, n_kv, hd, gqa, splits, scale, fmt);
     ck(cudaGetLastError(), "the TC path's launch");

@@ -427,6 +427,12 @@ void window_cases() {
           "window plan: the K/V's whole context against host RAM (%llu)", (unsigned long long) b.kv_pinned);
     CHECK(!a.valid && b.valid, "window plan: 16M fits a 512 MiB card only with the window (%d, %d)", (int) a.valid,
           (int) b.valid);
+    // one pool: the seat says so, and the host then takes no window (host_main.cpp resolve_window)
+    CHECK(!dm->unified() && !mem::make_host_part_memory()->unified(), "a card with its own memory is not unified");
+    fake::Config one = fake::config();
+    one.integrated = true;
+    fake::configure(one);
+    CHECK(mem::make_device_part_memory()->unified(), "an integrated GPU's memory is unified");
 }
 // F6: a slide moves the window's kept half down in place - the card never holds a second window (the plan's
 // transient is half the largest part). A counting seat over the host one: the device bytes' peak through slides.
@@ -587,6 +593,17 @@ void budget_floor() {
     CHECK(h.quiet(3, 1100) == 0 && cache == 700, "hysteresis: the quiet point right after a give-way takes nothing");
     CHECK(h.make_room(3, 1300, 100, false) == 100 && h.quiet(3, 1100) == 0, "hysteresis: nor after the next growth");
     CHECK(h.quiet(3, 1100) == 300 && cache == 900, "hysteresis: the next quiet point with no growth takes it back");
+
+    // a cache that takes more than it held at load (idle conversations' room) gives all of it back again
+    app::CardBudget u;
+    f.floor = {0};
+    cache = 500;
+    u.give_way = b.give_way;
+    u.take_back = b.take_back;
+    f.slots = {5};
+    u.init({3}, {1000}, f);
+    CHECK(u.quiet(3, 600) == 400 && cache == 900, "past the load: idle room goes to the cache");
+    CHECK(u.make_room(3, 600, 900, false) == 900 && cache == 0 && !u.floor_hits, "past the load: and all of it comes back");
 }
 }  // namespace
 

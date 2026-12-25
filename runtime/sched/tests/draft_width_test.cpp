@@ -1,0 +1,217 @@
+// The step's draft width follows the measured acceptance and step times.
+#include "saguaro/sched/draft_width.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <initializer_list>
+#include <string>
+
+using namespace saguaro::sched;
+
+static int bad = 0;
+#define CHECK(c) do { if (!(c)) { std::printf("FAIL %d: %s\n", __LINE__, #c); ++bad; } } while (0)
+
+// `rounds` steps of `rows` chats; every draft holds while its index is below `holds`.  The last width chosen.
+static int drive(DraftWidth& w, std::vector<DraftRates>& rates, int rows, int holds, double base, double cell,
+                 int rounds) {
+    const std::vector<float> p = {0.95f, 0.8f, 0.6f, 0.45f, 0.3f, 0.2f, 0.2f};
+    int width = 0;
+    for (int i = 0; i < rounds; ++i) {
+        std::vector<DraftWidth::RowDrafts> d;
+        for (int r = 0; r < rows; ++r) d.push_back({p, &rates[(size_t) r]});
+        width = w.choose(d, rows, 1000);
+        w.observe_cost(rows, width, 1000, base + cell * rows * width);
+        for (int r = 0; r < rows; ++r)   // (width 1: the first draft against the token picked)
+            w.observe_row(rates[(size_t) r], std::span<const float>(p).first((size_t) std::max(1, width - 1)),
+                          std::min(holds, std::max(1, width - 1)));
+    }
+    return width;
+}
+
+// Recorded on Glimmer 30B (default sampling, every draft verified): a step is the count that held ('a' = 0) and the
+// drafts' probabilities in eighths, to four past the last that held.
+const char kThinking[] =
+    "h77577354646p465777777777777p777777777777777p777777777777777l777777776773344p777777777774476k77777777743773c"
+    "743437a2217a2371d5473757a6142a1235a5567b34761c736262c772772a5232c472617c736272a7427b72474c573775a2737c717374"
+    "a3337b76777h77677775777m777777777717714c724225c743222a2722b76143b32222a1651b74714c474714a2367b75277e77724325"
+    "b54245a5775b77772c747373b73515b75233a4754b45417b72152a2111b73253a2747f776745565d7174772a5772a4777d7772321b73"
+    "235a4471b74716c714267a5177a6447a4763a3776d1776222a5112c734336a3726c572513c762567a4775d4763232d5562242a5261b7"
+    "3461d5377473b73453a6776c771434b74243a2244b44377a2245a2763d7753252a6124c772257a5217c651473c572323a7522b73374b"
+    "77336a6272c737257c675312a3312a2326b33127a4474a4731b74212b74423a4725a6446a2622b34267a1375c562574c475222b76347"
+    "b22731a5741c772223a5324b73152b56257b74223b71424c753562b55715c743337d4752342a3225b65337a5775a1715b77375a6725b"
+    "67337c446533a4732a2734a7474a5715b74436b42643b63632c671625a7446a5363a6726b73726a6752b55262a7773b76242a2222d56"
+    "41626";
+const char kProse[] =
+    "k77577777732755b63777a2775i776777774636a7754c221644a5574a6417b71765d3772333b72722b72234a5537c747213a1173b743"
+    "53a2733a2435b72622b62422a1767b74473b72251b72441b77442a2445a1653a1342a5343a5344f774543462a7164a2456a6643b6477"
+    "4e67724231a2443c422215b33732a4733b76222c754471a3242b71362a2333a7633d5765574b75723a3236a3577d7775565a7771a572"
+    "7a4466c773344b74616a1765b75576c714133b45425b74771c775364b73774a6673b77735b75177d7673635b64565c766537b43772c7"
+    "71364b27226a4374a4635d7771645b76273d7452773a3371b73577e77775721d7711464b57724b73372b77342b62723a6342b73323a5"
+    "241a3433a2422a2464b73422a4236a3237a3453b42626b45452a2473b47367a2411b74441b55331d5354342a3574d3777473b65536b4"
+    "6337c725457b73332c643645a2353a4535e73536243b63743b76441c345333b23322a6722a7246a3441";
+const char kCode[] =
+    "g7777773777a5777p777777777777777d7466436c754777f676432543a4376a4764d7555375d5672252c563324d5754123b76526e377"
+    "76335e77773746d7745757c776777a3774d7776772a4767d4472544b77341d7675675e77777343a4346a5522c662635d5735337p7777"
+    "77777777767c737767c775477a5767c777747m777777774747774k77777777776674o777777777777777n777777777777567p7777777"
+    "77777777p777777777777567p777777777777777l777777777776567e57777577p777777777777777m777777777777777g7777776677"
+    "l777777777775773p777777777777777p777777777777777p777777777777777p777767777777577p777777777777775j77777777747"
+    "77j7777777776777j7777777775754p777777777777777p777777777777777p777777777777777p777777777777777j7777777777375"
+    "b76557b73577b56777n2777777777777";
+const char kToolCall[] =
+    "b74775f777775747p777777777777777p777777777777777p777777777777777l777777777777733f757577454b76675a5777f777774"
+    "232b44333a2124b72536c773321c435577b77777e77733574p777777777757657e77776637d7774545a5772a7675g7772766777b7676"
+    "6a5737e77777777b77777b77777p777777777777777p777777777777777b74375b77777f677775377e77577777d7555273c777677a27"
+    "46a7776b74774e77747777e77774277a3222d7777777b71576b74677a7764b67777e77777777e77777777a3777c677673b77755p7375"
+    "77777777777a6777f777777777l777777777763475k77777777774777p777777777777777g5777777777i77777777";
+
+struct Machine { double draft, bare, cell; };   // ms: the draft pass, a step without it, each further cell
+
+struct Replay {
+    std::vector<int> asked;   // per step
+    int unused = 0;           // proposals of which the step took none
+    double ms = 0;
+    int tokens = 0;
+};
+
+/// The policy over `seqs` in a row; mode 0: as written, 1: always drafting, 2: never.
+Replay replay(std::initializer_list<const char*> seqs, const Machine& m, int mode = 0) {
+    DraftWidth w(1, 16);
+    DraftRates r;
+    Replay out;
+    for (const char* s : seqs)
+        for (; *s != 0;) {
+            const int holds = *s++ - 'a';
+            std::vector<float> p;
+            for (; *s >= '0' && *s <= '7'; ++s) p.push_back(((float) (*s - '0') + 0.5f) / 8.0f);
+            for (int at = 0; at <= holds;) {   // a step inside a recorded one sees the rest of its proposal
+                const bool ask = mode == 0 ? w.propose(r, 1, 0) : mode == 1;
+                int width = 1, ok = 0;
+                double ms = m.bare;
+                if (ask) {
+                    const std::span<const float> rest = std::span<const float>(p).subspan((size_t) at);
+                    const DraftWidth::RowDrafts d{rest, &r};
+                    width = w.choose({&d, 1}, 1, 0);
+                    ok = std::min(holds - at, width - 1);
+                    ms += m.draft + m.cell * (width - 1);
+                    if (!rest.empty())
+                        w.observe_row(r, rest.first((size_t) std::max(1, width - 1)), std::min(holds - at, std::max(1, width - 1)));
+                    w.observe_proposal(r, ok, 1, 1, width, 0);
+                    w.observe_cost(1, width, 0, ms, m.draft);
+                } else w.observe_undrafted(1, 0, ms);
+                out.asked.push_back(ask);
+                out.unused += ask && width == 1;
+                out.ms += ms;
+                out.tokens += ok + 1;
+                at += ok + 1;
+            }
+        }
+    return out;
+}
+
+int main() {
+    {   // cells almost free and every draft holds: the full window; the same drafts failing: a short one
+        DraftWidth w(4, 8);
+        std::vector<DraftRates> r(4);
+        CHECK(drive(w, r, 1, 7, 50, 0.5, 200) == 8);
+        CHECK(drive(w, r, 1, 1, 50, 5, 200) <= 3);
+    }
+    {   // dear cells, nothing holds: no drafts
+        DraftWidth w(4, 8);
+        std::vector<DraftRates> r(4);
+        CHECK(drive(w, r, 4, 0, 40, 6, 200) == 1);
+        CHECK(drive(w, r, 4, 7, 40, 1, 800) >= 6);   // they hold again: it drafts again
+    }
+    {   // more chats, the same acceptance: never wider than alone
+        DraftWidth a(4, 8), b(4, 8);
+        std::vector<DraftRates> ra(4), rb(4);
+        const int one = drive(a, ra, 1, 3, 40, 5, 250), four = drive(b, rb, 4, 3, 40, 5, 250);
+        CHECK(four <= one);
+    }
+    {   // bounds: the longest proposal, no proposal, a single row at the table's edge
+        DraftWidth w(2, 8);
+        DraftRates r;
+        const std::vector<float> two = {0.99f, 0.99f};
+        const DraftWidth::RowDrafts d{two, &r}, none{{}, &r};
+        CHECK(w.choose({&d, 1}, 2, 0) <= 3);
+        CHECK(w.choose({&none, 1}, 1, 0) == 1);
+        CHECK(w.choose({}, 1, 50000) == 1);
+        w.observe_cost(3, 9, 0, 1.0);   // out of the table: ignored
+    }
+    {   // a proposal between two widths takes the narrower one, whatever its length or streak
+        for (const int most : {6, 8, 11}) {
+            DraftWidth w(1, most);
+            DraftRates r;
+            for (int i = 0; i < 200; ++i) {
+                const std::vector<float> p((size_t) (i % most), 0.99f);
+                const DraftWidth::RowDrafts d{p, &r};
+                const int c = w.choose({&d, 1}, 1, 0);
+                CHECK(c == 1 || c == 2 || c == 3 || c == 4 || c == 6 || c == 8 || c == most);
+                CHECK(c <= 1 + (int) p.size());
+                w.observe_cost(1, c, 0, 50 + 0.1 * c);
+                w.observe_row(r, std::span<const float>(p).first((size_t) (c - 1)), c - 1);
+            }
+        }
+    }
+    {   // one slow step does not price a width out
+        DraftWidth w(1, 8);
+        for (int i = 0; i < 20; ++i) w.observe_cost(1, 8, 0, 60);
+        w.observe_cost(1, 8, 0, 6000);
+        CHECK(w.cost_ms(1, 8, 0) < 70);
+    }
+    {   // drafts that never hold: the drafter rests but for one step in 6; when they hold again it is back
+        DraftWidth w(1, 8);
+        DraftRates r;
+        const std::vector<float> p(7, 0.5f);
+        auto steps = [&](int n, int hold) {
+            int asked = 0;
+            for (int i = 0; i < n; ++i) {
+                if (!w.propose(r, 1, 0)) {
+                    w.observe_undrafted(1, 0, 45);
+                    continue;
+                }
+                ++asked;
+                const DraftWidth::RowDrafts d{p, &r};
+                const int width = w.choose({&d, 1}, 1, 0), n_ok = std::min(hold, width - 1);
+                w.observe_row(r, std::span<const float>(p).first((size_t) std::max(1, width - 1)), std::min(hold, std::max(1, width - 1)));
+                w.observe_proposal(r, n_ok, 1, 1, width, 0);
+                w.observe_cost(1, width, 0, 60 + 3 * width, 13);
+            }
+            return asked;
+        };
+        steps(200, 0);
+        CHECK(steps(320, 0) <= 320 / 6 + 2);
+        steps(60, 7);
+        CHECK(steps(100, 7) == 100);
+    }
+    // recorded text on a T4 pair, a Mac, and a machine with a dear draft pass: within 7 % of the better of always and
+    // never drafting
+    for (const Machine& m : {Machine{13, 46, 1.1}, Machine{51, 117, 8}, Machine{80, 95, 14}})
+        for (const char* text : {kThinking, kProse, kCode, kToolCall}) {
+            const auto rate = [&](int mode) { const Replay x = replay({text}, m, mode); return x.tokens / x.ms; };
+            const double best = std::max(rate(1), rate(2));
+            std::printf("  draft %.0f, bare %.0f, cell %.1f ms: %.1f tok/s, best %.1f\n", m.draft, m.bare, m.cell, 1e3 * rate(0), 1e3 * best);
+            CHECK(rate(0) > 0.93 * best);
+        }
+    {   // text whose drafts never hold, then a tool call: the drafter rests, and is back at once when it begins
+        std::string hopeless;
+        for (int i = 0; i < 300; ++i) hopeless += i % 3 ? "a321" : "a5431";
+        const Machine mac{51, 117, 8};
+        const Replay before = replay({hopeless.c_str()}, mac), all = replay({hopeless.c_str(), kToolCall}, mac);
+        const auto asked = std::count(before.asked.begin(), before.asked.end(), 1);
+        CHECK(asked < 300 / 8 + 20);
+        CHECK(before.unused <= asked);
+        const auto from = all.asked.begin() + 300;
+        CHECK(std::count(from, from + 12, 1) >= 4);
+        CHECK(std::count(from + 12, all.asked.end(), 0) <= 2);
+    }
+    {   // the steps to expect: one chat's first, up to the full width, each once and in range
+        auto s = DraftWidth::shapes(2, 16);
+        CHECK(s.front() == std::pair(1, 1));
+        CHECK(std::count(s.begin(), s.end(), std::pair(1, 16)) == 1 && std::count(s.begin(), s.end(), std::pair(2, 16)) == 1);
+        CHECK(std::all_of(s.begin(), s.end(), [](auto x) { return x.first >= 1 && x.first <= 2 && x.second >= 1 && x.second <= 16; }));
+        std::sort(s.begin(), s.end());
+        CHECK(std::adjacent_find(s.begin(), s.end()) == s.end());
+    }
+    std::printf(bad ? "draft_width_test: %d failed\n" : "draft_width_test: ok\n", bad);
+    return bad != 0;
+}

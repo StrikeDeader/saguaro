@@ -448,6 +448,62 @@ class Serving(unittest.TestCase):
         self.assertIn('<|start|>tool get_weather<|message|><tool_output name="get_weather">', prompt)
 
 
+THOUGHTS = "\n".join(f"Point {i} is {i * i * 7919 % 9973}, not {i * 31337 % 7793}." for i in range(40))
+
+
+class ThinkingBudget(unittest.TestCase):
+    """The model host closes no thinking itself: the server does, with the message's end and the next header's
+    opening, so the model picks the recipient (a tool or the user) itself."""
+    def run_(self, *scripts, budget=20, closes=False, **req):
+        svc, eng, tok = service(*scripts)
+        eng.closes_thinking = closes
+        svc.think_budget = budget
+        return answer(svc, {"messages": ASK, "tools": TOOLS, "max_tokens": 4000, **req}), eng, tok, svc
+
+    def test_long_thinking_is_closed_and_the_call_follows(self):
+        out, eng, tok, svc = self.run_(" to=self<|message|>" + THOUGHTS + "<|eot|>",
+                                       " to=get_weather<|message|>" + atem_call() + "<|eot|>")
+        self.assertTrue(svc.think_budget_info()["supported"])
+        self.assertEqual([c[0] for c in out["calls"]], ["get_weather"])
+        self.assertEqual(len(eng.prompts), 2)
+        first, second = eng.prompts
+        self.assertEqual(second[:len(first)], first)
+        close = tok.encode("<|eom|><|start|>assistant", parse_special=True)
+        self.assertEqual(second[-len(close):], close)
+        self.assertLess(len(second) - len(first), 20 + 40)
+        self.assertTrue(out["reasoning"].startswith(THOUGHTS[:20]))
+        self.assertEqual(out["content"].strip(), "")
+
+    def test_an_answer_or_short_thinking_is_never_closed(self):
+        for first in (" to=user<|message|>" + THOUGHTS + "<|eot|>",
+                      " to=self<|message|>Hm.<|eom|><|start|>assistant to=user<|message|>" + THOUGHTS + "<|eot|>"):
+            out, eng, _, _ = self.run_(first)
+            self.assertEqual(len(eng.prompts), 1)
+            self.assertGreater(len(out["content"]), 300)
+
+    def test_a_loop_in_the_reasoning_is_closed_not_the_answer_ended(self):
+        # (the loop guard had no end-of-thinking token for Glimmer: it could only stop the whole answer)
+        svc, eng, tok = service()
+        eom, gen = tok.special_tokens["<|eom|>"], Scripted.generate
+
+        def generate(ids, *a, **kw):
+            closed = ids[-1] == eom
+            eng.scripts = ["<|start|>assistant to=user<|message|>Done.<|eot|>" if closed else
+                           (" to=self<|message|>" if not eng.prompts else "") + "Let me think. " * 200]
+            return gen(eng, ids, *a, **kw)
+        eng.generate, eng.closes_thinking = generate, False
+        out = answer(svc, {"messages": ASK, "tools": TOOLS, "max_tokens": 9000})
+        self.assertEqual(out["content"], "Done.")
+        self.assertEqual(eng.prompts[-1][-1], eom)
+        self.assertTrue(out["reasoning"].startswith("Let me think."))
+
+    def test_no_budget_and_an_engine_that_closes_itself(self):
+        text = " to=self<|message|>" + THOUGHTS + "<|eom|><|start|>assistant to=user<|message|>Ok.<|eot|>"
+        for kw in ({"budget": 0}, {"closes": True}):
+            out, eng, _, _ = self.run_(text, **kw)
+            self.assertEqual((len(eng.prompts), out["content"]), (1, "Ok."))
+
+
 class ServingHttp(unittest.TestCase):
     """The fake engine end to end through the server's APIs (the plan's last test): a tool call comes back on
     /v1/chat/completions."""

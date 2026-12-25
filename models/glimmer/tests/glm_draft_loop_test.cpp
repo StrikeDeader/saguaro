@@ -97,7 +97,7 @@ struct Rig {
     Rec ev;
     std::unique_ptr<ss::HostLoop> loop;
 
-    explicit Rig(int rows, int draft, int chunk = 512) {
+    explicit Rig(int rows, int draft, int chunk = 512, bool fixed = false, int32_t turn = -1) {
         mem = mm::make_host_part_memory();
         sm::ModelConfig cfg;
         cfg.pack = fixture("tiny-glimmer.gguf");
@@ -122,8 +122,10 @@ struct Rig {
         ss::HostConfig hc;
         hc.rows = rows;
         hc.max_draft = draft;
+        hc.fixed_draft = fixed;
         hc.chunk = chunk;
         hc.head_dev = -1;   // the host seat: the window is host memory
+        hc.turn_token = turn;
         loop = std::make_unique<ss::HostLoop>(*model, spec, *store, *mem, hc, ev);
         CHECK(loop->ready(), "the logits window allocated");
     }
@@ -326,7 +328,7 @@ int main() {
     // ---- D. the second turn: the ring survives the reuse (turn 2's read stands on turn 1's state)
     {
         const auto p1 = prompt_of(1, 23);
-        Rig plain(1, 0), drafted(1, 15);
+        Rig plain(1, 0), drafted(1, 15, 512, true);   // every step drafts, whether it pays or not
         for (auto* r : {&plain, &drafted}) {
             r->submit(0, p1, 12);
             r->run();
@@ -340,6 +342,31 @@ int main() {
               "the continuation: the drafted text differs from the undrafted");
         CHECK(drafted.ev.s[1].offered > 0, "the continuation: no drafts were offered");
         std::printf("D. the second turn (the ring across the reuse): drafted == plain\n");
+    }
+
+    // ---- D2. a next turn without the reply (a template drops the thinking): it goes on from the reply-start checkpoint.
+    // A header within the rings' slack needs no read of its own, a longer one still gets it; the text is a new chat's
+    {
+        const int32_t turn = 250;
+        for (const int header : {4, 16, 17}) {
+            const auto body = prompt_of(1, 200), head = cat({turn}, prompt_of(6, header - 1));
+            const auto next = cat(cat(body, cat({turn}, prompt_of(5, 30))), head);
+            Rig chat(1, 15, 512, true, turn), fresh(1, 15, 512, true, turn);
+            chat.submit(0, cat(body, head), 40);
+            chat.run();
+            const auto calls = chat.loop->stats().prefill_calls;
+            chat.submit(1, next, 20);
+            chat.run();
+            fresh.submit(1, next, 20);
+            fresh.run();
+            CHECK(calls == (header <= 16 ? 1u : 2u), "a %d-token header: the first turn read in %llu calls", header,
+                  (unsigned long long) calls);
+            CHECK(chat.ev.s[1].reused == (int64_t) body.size(), "a %d-token header: %lld positions reused", header,
+                  (long long) chat.ev.s[1].reused);
+            CHECK(!fresh.ev.s[1].toks.empty() && chat.ev.s[1].toks == fresh.ev.s[1].toks,
+                  "a %d-token header: the text from the checkpoint differs from a new chat's", header);
+        }
+        std::printf("D2. a turn from the reply-start checkpoint: a new chat's text, headers of 4, 16 and 17 tokens\n");
     }
 
     // ---- E. the accept path, forced: the perfect chain's drafts are the target's own picks but one,

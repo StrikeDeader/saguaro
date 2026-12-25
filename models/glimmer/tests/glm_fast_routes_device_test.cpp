@@ -53,10 +53,12 @@
 
 #include "saguaro/kernels/glimmer_linear_body.inc"
 
+#include "saguaro/kernels/mmvq_tc.hpp"
 #include "saguaro/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -142,12 +144,101 @@ void die(const char* what) {
 /// card's table enables the kernel, native_mmvq otherwise.  Writes rc rows at y.
 void routed_group(int type, const void* w, const uint8_t* xq, uint8_t* xil, float* y, int n_in,
                   int n_out, int64_t rc, void* stream) {
-    if (native_mmvq_il_supported(type, (int) rc, n_out)) {
+    if (rc > 1 && native_mmvq_il_supported(type, (int) rc, n_out)) {   // (Pascal's table also has one-row cells)
         native_q8_1_interleave(xq, xil, n_in, (int) rc, stream);
         native_mmvq_il(type, w, xq, xil, y, n_in, n_out, (int) rc, stream);
         return;
     }
     native_mmvq(type, w, xq, y, n_in, n_out, (int) rc, stream);
+}
+
+/// dot_q81_act as native_mmvq forms it.  Q4_0 / Q5_0 are codes minus 8 / 16 times the scale: that offset is taken from
+/// the activation block's stored sum - the original floats' (llama.cpp's q8_1) - not from its rounded codes.
+double dot_routed(int t, const uint8_t* w, int n_in, const uint8_t* xq) {
+    double s = dot_q81_act(t, w, n_in, xq);
+    if (t != 2 && t != 6) return s;
+    const Q81Block* x = (const Q81Block*) xq;
+    for (int b = 0; b < n_in / 32; ++b) {
+        uint16_t d;
+        std::memcpy(&d, w + (size_t) b * block_bytes_of(t), 2);
+        int codes = 0;
+        for (const int8_t c : x[b].qs) codes += c;
+        s += (t == 2 ? 8.0 : 16.0) * f32_from_f16(d) * ((double) q81_d(x + b) * codes - q81_sum(x + b));
+    }
+    return s;
+}
+
+/// Every Q4_K / Q5_K multiply Glimmer uses against the f64 dot, at its real width with weights of ordinary scales: the
+/// largest difference over the output's RMS.  This is the reference the kernels' own benches lean on (native_mmvq).
+int exact_check(void* stream) {
+    constexpr int n_in = 6656, n_out = 4096, rows = 64, checked = 96;   // the host sums `checked` output rows
+    int bad = 0;
+    std::vector<float> x((size_t) rows * n_in), y((size_t) rows * n_out);
+    std::vector<uint8_t> xq((size_t) rows * (n_in / 32) * 36);
+    for (auto& v : x) v = (float) ((std::rand() & 0xFFFF) / 32768.0 - 1.0);
+    for (size_t b = 0; b < x.size() / 32; ++b) quantize_q81_block(x.data() + b * 32, (Q81Block*) (xq.data() + b * 36));
+    void *dw = nullptr, *dxq = nullptr, *dxt = nullptr;
+    float* dy = nullptr;
+    if (cudaMalloc(&dxq, xq.size()) != cudaSuccess || cudaMalloc((void**) &dy, y.size() * 4) != cudaSuccess ||
+        cudaMalloc(&dw, (size_t) n_out * (n_in / 256) * 176) != cudaSuccess)
+        die("exact_check buffers");
+    const bool tc = mmvq_tc_supported(12, dw, n_in, 16);
+    const size_t xt = tc ? std::max(mmvq_tc_act_bytes(n_in, 64), mmq_tc_act_bytes(n_in, 64)) : 1;
+    if (cudaMalloc(&dxt, std::max(xt, native_q8_1_il_bytes(n_in, 4))) != cudaSuccess) die("exact_check copy");
+    cudaMemcpy(dxq, xq.data(), xq.size(), cudaMemcpyHostToDevice);
+    for (int t : {12, 13}) {
+        const size_t bb = (size_t) block_bytes_of(t), row_bytes = (size_t) (n_in / 256) * bb;
+        std::vector<uint8_t> w((size_t) n_out * row_bytes);
+        for (auto& v : w) v = (uint8_t) std::rand();
+        for (size_t b = 0; b < w.size() / bb; ++b) {   // d and dmin of ordinary size
+            const uint32_t head = 0x1c001400u + ((uint32_t) std::rand() & 0x01ff01ffu);
+            std::memcpy(w.data() + b * bb, &head, 4);
+        }
+        cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
+        std::vector<double> want((size_t) rows * checked);
+        double ss = 0;
+        for (int r = 0; r < rows; ++r)
+            for (int o = 0; o < checked; ++o) {
+                const double v = dot_q81_act(t, w.data() + (size_t) (o * (n_out / checked)) * row_bytes, n_in,
+                                             xq.data() + (size_t) r * (n_in / 32) * 36);
+                want[(size_t) r * checked + (size_t) o] = v;
+                ss += v * v;
+            }
+        const double rms = std::sqrt(ss / (double) want.size());
+        const auto check = [&](const char* name, int n, double bar, auto&& run) {
+            cudaMemset(dy, 0, y.size() * 4);
+            run();
+            if (cudaDeviceSynchronize() != cudaSuccess) die(name);
+            cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
+            double mx = 0;
+            for (int r = 0; r < n; ++r)
+                for (int o = 0; o < checked; ++o) {
+                    const double d = std::fabs(y[(size_t) r * n_out + (size_t) (o * (n_out / checked))] -
+                                               want[(size_t) r * checked + (size_t) o]);
+                    mx = std::isfinite(d) ? std::max(mx, d) : INFINITY;
+                }
+            const bool ok = mx / rms <= bar;
+            bad += !ok;
+            std::printf("  type %d %-14s %2d rows: max diff / rms %.2e from the f64 sum%s\n", t, name, n, mx / rms, ok ? "" : "  FAIL");
+        };
+        for (int n : {1, 2, 4, 8}) check("native_mmvq", n, 2e-5, [&] { native_mmvq(t, dw, dxq, dy, n_in, n_out, n, stream); });
+        for (int n : {2, 4})
+            if (native_mmvq_il_supported(t, n, n_out)) check("native_mmvq_il", n, 2e-5, [&] {
+                native_q8_1_interleave(dxq, dxt, n_in, n, stream);
+                native_mmvq_il(t, dw, dxq, dxt, dy, n_in, n_out, n, stream);
+            });
+        for (int n : {2, 8, 16, 20, 32, 64})
+            if (tc) check("mmvq_tc", n, n > 16 ? 1e-3 : 2e-5, [&] {
+                mmvq_tc_prepare(dxq, dxt, n_in, n, stream);
+                mmvq_tc(t, dw, dxt, dy, n_in, n_out, n, stream);
+            });
+        if (tc) check("mmq_tc", 64, 1e-3, [&] {
+            mmq_tc_prepare(dxq, dxt, n_in, 64, stream);
+            mmq_tc(t, dw, dxt, dy, n_in, n_out, 64, stream);
+        });
+    }
+    for (void* p : {dw, dxq, dxt, (void*) dy}) cudaFree(p);
+    return bad;
 }
 
 }  // namespace
@@ -165,9 +256,10 @@ int main() {
     // legacy one is it (the route passes cudaStreamLegacy for a null caller stream,
     // glimmer_linear.cu's routed_stream).
     void* const stream = (void*) cudaStreamLegacy;
+    const int exact_fails = exact_check(stream);
 
     // The device buffers, sized for the widest case.
-    const size_t w_bytes = (size_t) kNOut * (kNIn / 256) * 210;   // Q6_K is the widest block
+    const size_t w_bytes = (size_t) kNOut * (kNIn / 32) * 34;   // Q8_0 has the longest rows
     const size_t xq_bytes = (size_t) kMaxRows * (kNIn / 32) * 36;
     const size_t x_bytes = (size_t) kMaxRows * kNIn * sizeof(float);
     const size_t y_bytes = (size_t) kMaxRows * kNOut * sizeof(float);
@@ -186,12 +278,12 @@ int main() {
     std::vector<float> head_old((size_t) kMaxRows * kVocab), head_new((size_t) kMaxRows * kVocab);
     const float inv_cap = kSoftcap > 0.0f ? 1.0f / kSoftcap : 0.0f;   // head.hpp's head_inv_cap
 
-    long long cells = 0, il_cells = 0, fails = 0;
+    long long cells = 0, il_cells = 0, fails = exact_fails;
     double worst_dot = 0, worst_act = 0;
 
     for (int t : kTypes) {
         const int bb = block_bytes_of(t);
-        const size_t row_bytes = (size_t) (kNIn / 256) * bb;
+        const size_t row_bytes = (size_t) (kNIn / block_elems(t)) * bb;
         hw.assign(row_bytes * kNOut, 0);
         for (auto& v : hw) v = (uint8_t) (std::rand() & 0xFF);
         clamp_fp16(hw);
@@ -222,7 +314,7 @@ int main() {
                 for (int64_t o = 0; o < kNOut; ++o) {
                     const uint8_t* wr = hw.data() + (size_t) o * row_bytes;
                     old_q81[(size_t) r * kNOut + (size_t) o] =
-                        (float) dot_q81_act(t, wr, kNIn, xqr);
+                        (float) dot_routed(t, wr, kNIn, xqr);
                     old_f32[(size_t) r * kNOut + (size_t) o] =
                         (float) dot_f32_act(t, wr, kNIn, xr);
                 }
@@ -231,12 +323,12 @@ int main() {
                 const int64_t rc =
                     rows - r0 < glm_mmvq::route_group(rows) ? rows - r0 : glm_mmvq::route_group(rows);
                 ++cells;
-                if (native_mmvq_il_supported(t, (int) rc, kNOut)) ++il_cells;
-                if (cudaMemset(dy, 0, (size_t) rc * kNOut * sizeof(float)) != cudaSuccess) die("memset");
+                if (rc > 1 && native_mmvq_il_supported(t, (int) rc, kNOut)) ++il_cells;
+                if (cudaMemset(dy + (size_t) r0 * kNOut, 0, (size_t) rc * kNOut * sizeof(float)) != cudaSuccess) die("memset");
                 routed_group(t, dw, dxq + (size_t) r0 * (kNIn / 32) * 36, dxil,
                              dy + (size_t) r0 * kNOut, kNIn, kNOut, rc, stream);
                 if (cudaDeviceSynchronize() != cudaSuccess) die("sync");
-                if (cudaMemcpy(bq.data() + (size_t) r0 * kNOut, dy + 0,
+                if (cudaMemcpy(bq.data() + (size_t) r0 * kNOut, dy + (size_t) r0 * kNOut,
                                (size_t) rc * kNOut * sizeof(float), cudaMemcpyDeviceToHost) !=
                     cudaSuccess)
                     die("copy routed");
@@ -263,7 +355,7 @@ int main() {
             for (int64_t r = 0; r < rows; ++r) {
                 const uint8_t* xqr = hxq.data() + (size_t) r * (kNIn / 32) * 36;
                 for (int64_t o = 0; o < kVocab; ++o) {
-                    const float s = (float) dot_q81_act(t, hw.data() + (size_t) o * row_bytes, kNIn, xqr);
+                    const float s = (float) dot_routed(t, hw.data() + (size_t) o * row_bytes, kNIn, xqr);
                     head_old[(size_t) r * kVocab + (size_t) o] =
                         head_epilogue(s, kLogitScale, kSoftcap, inv_cap);
                 }

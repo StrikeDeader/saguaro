@@ -164,6 +164,27 @@ int main() {
             CHECK(s2.info.layers == NL, "the model alone still declares the trunk");
         }
 
+        // ---- the FFN matrices a short card reads from host memory: what leaves the card's figure is on the host's ----
+        {
+            sm::ModelConfig c;
+            c.pack = fixture("tiny-glimmer.gguf");
+            c.devices = {0};
+            sg::GlmPlacement pl;
+            CHECK(sg::place_config(c, p, p.has_drafter, &pl).empty(), "one card places");
+            const uint64_t unit = sg::host_unit(p, pl);
+            const sm::Placement all = sg::placement_report(pl, {sg::GlmMemberBytes{}}, unit);
+            CHECK(all.host_units == 0 && all.host_units_max == 3 * NL && all.host_unit_bytes > 0, "no unit is on the host unasked");
+            c.host_units = 2;
+            CHECK(sg::place_config(c, p, p.has_drafter, &pl).empty() && pl.host_ffn == 2, "the config's count is placed");
+            const sm::Placement two = sg::placement_report(pl, {sg::GlmMemberBytes{}}, unit);
+            CHECK(two.host_units == 2 && two.host_unit_bytes == unit && sg::host_ffn_bytes(p, pl) == 2 * unit,
+                  "the report names the count and a matrix's bytes");
+            int n = 0;
+            for (int64_t il = 0; il < 52; ++il)
+                for (int k = 0; k < 3; ++k) n += sg::host_ffn_at(23, 52, il, k);
+            CHECK(n == 23, "%d of 23 matrices picked over 52 layers", n);
+        }
+
         // ---- the empty spec: describe()'s total refusal shape ----
         {
             const sm::ModelSpec e = sg::empty_spec();

@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,13 +64,23 @@ def run(engine, ids, n, sampling=None, cancel=None):
     return [t for t in engine.generate(ids, n, sampling or {}, ev) if t is not None]
 
 
+class HostArgsTest(unittest.TestCase):
+    def test_test_switches(self):
+        base = {"exe": "saguaro-model", "pack": "p.gguf"}
+        self.assertNotIn("--draft-fixed", model_host.host_args({**base, "draft_fixed": False}))
+        args = model_host.host_args({**base, "draft_fixed": True, "pick": "check"})
+        self.assertIn("--draft-fixed", args)
+        self.assertEqual(args[args.index("--pick") + 1], "check")
+
+
 @unittest.skipUnless(TOY and Path(TOY).exists(), "MODEL_HOST_TEST_TOY names no built saguaro-model-toy")
 class HostEngineTest(unittest.TestCase):
-    def engine(self, turn_token=None, **kw):
+    def engine(self, turn_token=None, root_token=None, **kw):
         cfg = {"engine": "model-host", "exe": TOY, "pack": "toy", "family": "toy", "parallel": 2, "draft": 3}
         cfg.update(kw)
         self.log = Path(tempfile.mkdtemp()) / "host.log"
-        e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(self.log), turn_token=turn_token)
+        e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(self.log), turn_token=turn_token,
+                                       root_token=root_token)
         self.addCleanup(e.close)
         return e
 
@@ -162,6 +173,44 @@ class HostEngineTest(unittest.TestCase):
             self.assertEqual(run(e2, nxt, 4), toy_greedy(nxt, 4))
             self.assertEqual(e2.last["reused"], len(p1) + len(reply) - 1, how)
 
+    def test_exit_save_says_its_time(self):
+        d = tempfile.mkdtemp()
+        e = self.engine(parallel=1, session_dir=d, session_keep_free_gb=0)
+        self.assertIn("--session-keep-free-gb", e.args)
+        run(e, list(range(3, 40)), 8)
+        e.QUIT_S = 5.0
+        e.close()
+        self.assertGreaterEqual(e.exit_save[1], 10)
+        self.assertEqual(e.proc.returncode, 0)
+        self.assertTrue(any(Path(d).glob("*.sgcv")))
+
+    def test_a_long_exit_save_is_waited_for(self):
+        # the host's word (exit_save_s) stretches the quit's grace; without it the grace alone ends the wait
+        import subprocess
+        import sys
+        for said, ends in ((None, False), (10.0, True)):
+            e = model_host.ModelHostEngine.__new__(model_host.ModelHostEngine)
+            e.proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1.5)"])
+            self.addCleanup(e.proc.wait)
+            e.exit_save = said and (time.monotonic(), said)
+            if ends:
+                e._wait_exit(0.2)
+                self.assertEqual(e.proc.returncode, 0)
+            else:
+                self.assertRaises(subprocess.TimeoutExpired, e._wait_exit, 0.2)
+
+    def test_a_memory_end_is_said_in_the_answer(self):
+        inner = model_host.ModelHostEngine._on_message
+
+        def as_memory(eng, name, f):
+            return inner(eng, name, dict(f, finish="memory") if name == "bdone" else f)
+        with mock.patch.object(model_host.ModelHostEngine, "_on_message", as_memory):
+            e = self.engine(parallel=1)
+        p1 = list(range(3, 40))
+        self.assertEqual(run(e, p1, 8), toy_greedy(p1, 8))
+        self.assertEqual(e.last["finish"], "memory")
+        self.assertIn("no memory", e.last["memory_end"])
+
     def test_placement_timeout_stops_cleanly(self):
         # F14: a placement that times out ends the host by quit (its exit save runs, exit 0), never SIGKILL first
         class Died(RuntimeError):
@@ -222,6 +271,62 @@ class HostEngineTest(unittest.TestCase):
         self.assertEqual(e.last["reused"], len(u))
         self.assertEqual(run(e, p2, 6), toy_greedy(p2, 6))
         self.assertEqual(e.last["reused"], len(p2) - 4)
+
+    def test_new_chat_takes_the_shared_opening(self):
+        # two chats with one system prompt: the second reads only its own part; root_token alone finds the opening
+        for kw in ({"turn_token": 248}, {"root_token": 248}):
+            with self.subTest(**kw):
+                e = self.engine(prompt_cache_root=32, **kw)
+                sys_ = [248, 1] + [(i * 7) % 200 for i in range(60)] + [249, 10]
+                a, b = (sys_ + [248, 2] + [(i * k) % 200 for i in range(20)] + [249, 10, 248, 3] for k in (3, 5))
+                self.assertEqual(run(e, a, 8), toy_greedy(a, 8))
+                self.assertEqual(e.last["reused"], 0)
+                self.assertEqual(run(e, b, 8), toy_greedy(b, 8))
+                self.assertEqual(e.last["reused"], len(sys_))
+
+    def test_figures_of_an_answer_left_at_its_stop_token(self):
+        # the server closes the generator at the stop token, before the bdone: its figures are the request's all
+        # the same (they were lost: every answer that ended by itself reported 0 cached tokens)
+        e = self.engine()
+        p = list(range(10, 60))
+        r = run(e, p, 6)
+        p2 = p + r + [1, 2]
+        before = e.last
+        g = e.generate(p2, 40, {}, threading.Event())
+        got = [t for t, _ in zip((t for t in g if t is not None), range(3))]
+        self.assertIs(e.last, before)
+        g.close()
+        self.assertIsNot(e.last, before)
+        self.assertEqual((e.last["prompt_tokens"], e.last["reused"]), (len(p2), len(p) + len(r) - 1))
+        self.assertEqual(got, toy_greedy(p2, 3))
+
+    def test_a_cut_answer_hands_over_its_tail(self):
+        # QFN's collect_tail / take_spill: what the host wrote past the consumer's last token, so the next pass goes
+        # on from the kept state
+        e = self.engine()
+        p = list(range(10, 60))
+        g = e.generate(p, 40, {}, threading.Event())
+        got = [next(t for t in g if t is not None)]
+        e.collect_tail()
+        g.close()
+        spill = e.take_spill()
+        self.assertIsNone(e.take_spill())
+        got += spill
+        self.assertEqual(got, toy_greedy(p, len(got)))
+        p2 = p + got + [1, 2]
+        self.assertEqual(run(e, p2, 4), toy_greedy(p2, 4))
+        self.assertGreaterEqual(e.last["reused"], len(p) + len(got) - 1)
+
+    def test_a_read_reports_its_progress(self):
+        e = self.engine(chunk=8)
+        seen, p = [], [(i * 3) % 200 for i in range(50)]
+        e._tls.on_read = lambda n, rate=None, exact=False, prov=False, ms=None: seen.append((n, exact))
+        run(e, p, 4)
+        self.assertTrue(e._tls.own_pp and e._tls.own_pp[0][1] == len(p), e._tls.own_pp)
+        self.assertEqual(seen[-1], (len(p), True))
+        steps = [n for n, exact in seen if not exact]
+        self.assertGreater(len(steps), 2)
+        self.assertEqual(steps, sorted(steps))
 
     def test_late_stop_spares_the_next_request(self):
         # F2: a request that leaves after its bdone is out (before reading it) sends no bstop the host would apply
@@ -357,6 +462,21 @@ class HostServerTest(unittest.TestCase):
                 c.close()
                 return out
         return out
+
+    def test_cached_tokens_of_an_answer_ended_by_a_stop(self):
+        def ask(**kw):
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+            c.request("POST", "/v1/chat/completions", json.dumps(
+                {"model": "toy-64", "messages": [{"role": "user", "content": "the cached figure"}], "max_tokens": 24,
+                 "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}, **kw}),
+                {"Content-Type": "application/json"})
+            r = json.loads(c.getresponse().read())
+            m = r["choices"][0]["message"]
+            return (m.get("reasoning_content") or "") + (m.get("content") or ""), r["usage"]
+        text, _ = ask()
+        out, usage = ask(stop=[text[4:7]])
+        self.assertLess(len(out), len(text))
+        self.assertGreater((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0, 0, usage)
 
     def test_chat(self):
         a = self.chat("hello there")
@@ -707,6 +827,29 @@ class HostFakeCardsTest(unittest.TestCase):
         self.assertTrue(m and int(m.group(1)) > 0, log)
         self.assertNotIn("PAST THE PLAN", log)
 
+    def test_a_new_chat_over_a_shared_opening_answers_as_a_fresh_read(self):
+        # the root holds the recurrent layers' state at its own length
+        T = 201
+        sys_ = [T, 1] + [(i * 29 + 3) % 200 for i in range(100)]
+        a, b = (sys_ + [T, 2] + [(i * k + 7) % 200 for i in range(30)] + [T, 3] for k in (13, 17))
+        for kw in ({}, {"kv_window": 48, "cells": 16, "chunk": 16}):
+            with self.subTest(**kw):
+                kw = {"prompt_cache_root": 32, **kw}
+                fresh, both = self.chats([b], T, **kw), self.chats([a, b], T, **kw)
+                self.assertEqual(fresh[0][1], 0)
+                self.assertEqual(both[1], (fresh[0][0], len(sys_)))
+
+    def chats(self, prompts, root_token, **kw):
+        cfg = {"engine": "model-host", "exe": FAKE, "pack": FAKE_PACK, "devices": [0], "parallel": 2,
+               "draft": 0, "max_context": 2048, **kw}
+        e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(Path(tempfile.mkdtemp()) / "host.log"),
+                                       root_token=root_token,
+                                       env=dict(os.environ, MODEL_HOST_TEST_FAKE_CARDS="1"))
+        try:
+            return [(run(e, p, 24), e.last["reused"]) for p in prompts]
+        finally:
+            e.close()
+
     def test_window_regenerate_and_edit_after_a_slide(self):
         # F1: a reply longer than half the window slides it past the reply-start checkpoint; a regenerate (the
         # same prompt) and an edited reply roll back below the slide - the window comes back from the host tier
@@ -925,6 +1068,28 @@ class HostGlimmerConfigTest(unittest.TestCase):
         self.assertEqual(got["alone"][0], 0, "the pack alone carries no drafter")
         self.assertEqual(got["named"][0], 2, "the config's second file is the drafter")
         self.assertEqual(got["named"][1], got["alone"][1], "drafting answers as the plain decode does")
+
+    def test_a_new_chat_over_a_shared_opening_answers_as_a_fresh_read(self):
+        # the root holds the window layers' rings (and the drafter's) beside the global K/V
+        T = 201
+        sys_ = [T, 1] + [(i * 29 + 3) % 200 for i in range(100)]
+        a, b = (sys_ + [T, 2] + [(i * k + 7) % 200 for i in range(30)] + [T, 3] for k in (13, 17))
+        for kw in ({}, {"kv_window": 48, "cells": 16, "chunk": 16}, {"draft": 2}):
+            with self.subTest(**kw):
+                kw = {"prompt_cache_root": 32, **kw}
+                fresh, both = self.chats([b], T, **kw), self.chats([a, b], T, **kw)
+                self.assertEqual(fresh[0][1], 0)
+                self.assertEqual(both[1], (fresh[0][0], len(sys_)))
+
+    def chats(self, prompts, root_token, **kw):
+        cfg = {"engine": "model-host", "exe": GLM_BIN, "pack": GLM_PACK, "family": "glimmer", "parallel": 2,
+               "draft": 0, "max_context": 2048, **kw}
+        e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(Path(tempfile.mkdtemp()) / "host.log"),
+                                       root_token=root_token)
+        try:
+            return [(run(e, p, 24), e.last["reused"]) for p in prompts]
+        finally:
+            e.close()
 
     def test_a_stray_mtp_file_is_not_the_drafter(self):
         # (review NIT) the host's mtp-<pack name> fallback is NemoChonk's rule; Glimmer finds its drafter by its
