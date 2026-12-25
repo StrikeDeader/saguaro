@@ -26,7 +26,8 @@ namespace conv = saguaro::conv;
 namespace {
 
 constexpr int kDrafts = 5, kWide = 6;
-constexpr int64_t kLong = 12000, kShort = 700, kRoom = 16384;
+int64_t kLong = 12000, kShort = 700, kRoom = 16384, kGrow = 8192;   // --long N: a small model's sizes
+int64_t g_vocab = 61000;
 int g_fail = 0;
 
 void need(bool ok, const std::string& what) {
@@ -34,7 +35,7 @@ void need(bool ok, const std::string& what) {
 }
 void need(const sm::Status& st, const char* what) { need(st.ok, std::string(what) + ": " + st.message); }
 
-int32_t token(uint32_t chat, int64_t p) { return (int32_t) (1000 + (chat * 7919 + (uint32_t) (p % 1500) * 37) % 60000); }
+int32_t token(uint32_t chat, int64_t p) { return (int32_t) (g_vocab / 61 + (chat * 7919 + (uint32_t) (p % 1500) * 37) % (g_vocab - g_vocab / 61)); }
 
 using Bytes = std::vector<uint8_t>;
 struct Out {
@@ -67,11 +68,11 @@ struct Rig {
         need(model->bind({}), "bind");
         need(model->reserve({1, kWide}), "reserve");
         conv::StoreConfig sc;
-        sc.initial_cells = 4096, sc.max_cells = kRoom, sc.resident = 4;
+        sc.initial_cells = std::min<int64_t>(4096, kRoom), sc.max_cells = kRoom, sc.resident = 4;
         sc.identity = conv::spec_identity(spec, "beside-test");
         for (const sm::StatePart& p : spec.state) sc.part_dev.push_back(p.tiers == sm::Tier::host ? -1 : p.dev);
         store = std::make_unique<conv::Store>(spec, *mem, sc);
-        head = spec.placement->logits_dev, V = spec.info.vocab;
+        head = spec.placement->logits_dev, V = spec.info.vocab, g_vocab = std::min<int64_t>(g_vocab, V);
         for (float*& w : window) need((w = (float*) mem->alloc(head, (size_t) (V * kWide) * sizeof(float))) != nullptr, "a window");
     }
     ~Rig() {
@@ -102,7 +103,7 @@ struct Rig {
     // share: the read beside `steps` or more steps; < 0: the read alone, then `steps` steps.
     Out play(double share, int steps) {
         Out r;
-        conv::Record* c[3] = {chat(kShort + 8192), chat(kShort + 8192), chat(kLong)};
+        conv::Record* c[3] = {chat(kShort + kGrow), chat(kShort + kGrow), chat(kLong)};
         int64_t pos[2] = {kShort, kShort + 90};
         for (uint32_t i = 0; i < 2; ++i) {
             std::vector<int32_t> t;
@@ -186,7 +187,9 @@ int main(int argc, char** argv) {
     std::vector<int> devs{0, 1};
     for (int i = 1; i + 1 < argc; i += 2) {
         if (!std::strcmp(argv[i], "--pack")) pack = argv[i + 1];
-        else if (!std::strcmp(argv[i], "--devices")) {
+        else if (!std::strcmp(argv[i], "--long")) {
+            kLong = std::atoll(argv[i + 1]), kShort = kLong / 16, kRoom = kLong + 512, kGrow = kLong / 2;
+        } else if (!std::strcmp(argv[i], "--devices")) {
             devs.clear();
             for (const char* p = argv[i + 1]; *p; p += *p == ',') devs.push_back((int) std::strtol(p, (char**) &p, 10));
         }

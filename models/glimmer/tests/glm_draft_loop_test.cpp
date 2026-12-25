@@ -89,6 +89,14 @@ struct Rec final : ss::Events {
 };
 
 // ---- the rig: the served engine's shape on the host seat - the family's model, the Store, the loop
+#if defined(DRAFT_LOOP_DEVICE)
+constexpr int kHead = 0;
+std::unique_ptr<mm::PartMemory> seat_memory() { return mm::make_device_part_memory(); }
+#else
+constexpr int kHead = -1;   // the host seat: the window is host memory
+std::unique_ptr<mm::PartMemory> seat_memory() { return mm::make_host_part_memory(); }
+#endif
+
 struct Rig {
     std::unique_ptr<mm::PartMemory> mem;
     sm::ModelSpec spec;
@@ -98,7 +106,7 @@ struct Rig {
     std::unique_ptr<ss::HostLoop> loop;
 
     explicit Rig(int rows, int draft, int chunk = 512, bool fixed = false, int32_t turn = -1) {
-        mem = mm::make_host_part_memory();
+        mem = seat_memory();
         sm::ModelConfig cfg;
         cfg.pack = fixture("tiny-glimmer.gguf");
         cfg.drafter = true;
@@ -124,7 +132,7 @@ struct Rig {
         hc.max_draft = draft;
         hc.fixed_draft = fixed;
         hc.chunk = chunk;
-        hc.head_dev = -1;   // the host seat: the window is host memory
+        hc.head_dev = kHead;
         hc.turn_token = turn;
         loop = std::make_unique<ss::HostLoop>(*model, spec, *store, *mem, hc, ev);
         CHECK(loop->ready(), "the logits window allocated");
@@ -373,7 +381,7 @@ int main() {
     // so the rounds mix accepted and rejected positions - the multi-cell append, the resample, the
     // ring across mixed rounds and the booking with a > 0 are exercised, and the equality holds
     {
-        auto memx = mm::make_host_part_memory();
+        auto memx = seat_memory();
         sm::ModelConfig cfg;
         cfg.pack = fixture("tiny-glimmer.gguf");
         cfg.drafter = true;
@@ -396,7 +404,7 @@ int main() {
         hc.rows = 1;
         hc.max_draft = 15;
         hc.chunk = 512;
-        hc.head_dev = -1;
+        hc.head_dev = kHead;
         ss::HostLoop loop(wm, spec, store, *memx, hc, ev2);
         CHECK(loop.ready(), "the perfect drafter's loop allocated its window");
         const auto prompt = golden_toks;
