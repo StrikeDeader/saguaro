@@ -1731,7 +1731,10 @@ static bool qsa_host_grow_step(const QsaState& st, int64_t cells) {
             p.gate.backed.store(std::min(p.gate.backed.load(), p.backed * p.page_size), std::memory_order_release);
             strata::core::host_gate_unlock(p.gate, /*bump=*/true);
             const uint64_t gave = unlocked([&] { return host_relief(want - have); });
-            host_pool_quiesce(p);
+            // (nothing given, or no quiet moment on the card: the gate alone - a sync then would hold the capture lock
+            //  beside a window that spins until the serving thread, which may want that lock, answers it)
+            if (gave == 0) strata::core::host_gate_lock(p.gate);
+            else host_pool_quiesce(p);
             if (gave > 0) {
                 const strata::core::OnDevice on(p.dev);
                 (void) host_prefix_reregister_locked(p, target, ok, true, &why, &alias_moved);
