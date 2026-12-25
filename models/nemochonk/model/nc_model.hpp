@@ -40,6 +40,7 @@
 #include "nemochonk/model/nc_scratch.hpp"
 #include "nemochonk/model/nc_state.hpp"
 #include "nemochonk/model/nc_tp_comm.hpp"
+#include "nemochonk/model/nc_vision.hpp"
 #include "saguaro/model/model.hpp"
 
 #include <cstdint>
@@ -143,6 +144,9 @@ public:
     sm::Status prefill(const sm::SeqView& row, std::span<const int32_t> chunk, sm::ReadCtx& ctx) override;
     sm::Status decode(const sm::Step& step, sm::StepOut& out) override;
     sm::spec::ModelDrafter* drafter() override;
+    // the family's vision tower (host-pictures-141 step 2): the Pixtral tower behind the runtime's seat,
+    // loaded at bind from cfg.mmproj when the file is there; nullptr when the family has no mmproj
+    sm::vision::Tower* tower() override { return vision_.get(); }
 
     // ---- the family's own entries
     // a read with every position's logits (n x vocab, host) - G2's entry: the KL run reads every prompt
@@ -295,6 +299,11 @@ private:
     std::unique_ptr<moe::LanePool> lane_pool_;
     graph::GraphCache graph_cache_;   // the decode step's captured graphs (PLAN-nc-speed-graphs R1), keyed by shape
     std::vector<int32_t> host_tokens_;
+    // host-pictures-141 step 2: the family's tower (bind loads it from cfg.mmproj when the file is there)
+    // and the read's picture rows (prefill sets them from ReadCtx::pictures for the pass's splice; the
+    // positions are absolute in the row's state, and a pass intersects them with its chunk)
+    std::unique_ptr<NcTower> vision_;
+    std::span<const sm::PictureRows> pics_;
     bool bound_ = false;
     bool mtp_on_ = false;
     Tap tap_;

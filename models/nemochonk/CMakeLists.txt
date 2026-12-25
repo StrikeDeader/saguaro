@@ -86,7 +86,8 @@ endif()
 # N0 libraries, model/nc_state.cpp the state parts' layout and views, model/nc_dev.cpp the memory seat,
 # model/register.cpp the registry entry; the composite ops one implementation per build - model/nc_ops_cpu.cpp
 # (the parity tests' backend) or model/nc_ops_gpu.cu (CUDA / HIP single source).
-set(NEMOCHONK_MODEL_SRC model/nc_dev.cpp model/nc_state.cpp model/nc_model.cpp model/nc_experts.cpp model/nc_graph.cpp model/register.cpp)
+set(NEMOCHONK_MODEL_SRC model/nc_dev.cpp model/nc_state.cpp model/nc_model.cpp model/nc_experts.cpp model/nc_graph.cpp
+                        model/nc_vision.cpp model/register.cpp)
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   list(APPEND NEMOCHONK_MODEL_SRC model/nc_ops_gpu.cu)
 else()
@@ -95,7 +96,8 @@ endif()
 add_library(nemochonk_model STATIC ${NEMOCHONK_MODEL_SRC})
 target_include_directories(nemochonk_model PUBLIC ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
                                                   ${PROJECT_SOURCE_DIR}/third_party/ggml)
-target_link_libraries(nemochonk_model PUBLIC nemochonk_mtp nemochonk_kernels nemochonk_moe maya_artifact maya_sample
+target_link_libraries(nemochonk_model PUBLIC nemochonk_mtp nemochonk_kernels nemochonk_moe nemochonk_vision
+                                             maya_artifact maya_sample
                                              maya_mem_planner maya_exec_comm maya_warnings)
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   target_compile_definitions(nemochonk_model PUBLIC NEMOCHONK_MODEL_GPU=1)
@@ -407,15 +409,15 @@ if(MAYA_BUILD_TESTS)
     # underneath), the Model's memory seat on the fake's per-card allocator: the CPU build only (a card build's
     # kernel libraries read real device memory)
     if(NOT (MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP))
-      set(NEMOCHONK_MODEL_FAKE_SRC model/nc_dev.cpp model/nc_state.cpp model/nc_model.cpp model/nc_experts.cpp model/nc_graph.cpp model/nc_ops_cpu.cpp)
+      set(NEMOCHONK_MODEL_FAKE_SRC model/nc_dev.cpp model/nc_state.cpp model/nc_model.cpp model/nc_experts.cpp model/nc_graph.cpp model/nc_vision.cpp model/nc_ops_cpu.cpp)
       add_executable(nemochonk_model_place_fake_test tests/model_place_fake_test.cpp ${NEMOCHONK_MODEL_FAKE_SRC})
       target_compile_definitions(nemochonk_model_place_fake_test PRIVATE NEMOCHONK_MODEL_GPU=1 NEMOCHONK_MODEL_FAKE=1)
       target_include_directories(nemochonk_model_place_fake_test PRIVATE ${PROJECT_SOURCE_DIR}/src/gpu/fake/compat
                                  ${PROJECT_SOURCE_DIR}/src/gpu/fake ${PROJECT_SOURCE_DIR}/models
                                  ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/third_party/ggml)
       target_link_libraries(nemochonk_model_place_fake_test PRIVATE maya_gpu_fake nemochonk_mtp nemochonk_kernels
-                            nemochonk_moe nemochonk_ref maya_artifact maya_sample maya_mem_planner maya_exec_comm
-                            maya_warnings)
+                            nemochonk_moe nemochonk_vision nemochonk_ref maya_artifact maya_sample maya_mem_planner
+                            maya_exec_comm maya_warnings)
       add_test(NAME nemochonk_model_place_fake_test COMMAND nemochonk_model_place_fake_test)
       set_tests_properties(nemochonk_model_place_fake_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures
                            LABELS nemochonk)
@@ -433,8 +435,8 @@ if(MAYA_BUILD_TESTS)
                                  ${PROJECT_SOURCE_DIR}/src/gpu/fake ${PROJECT_SOURCE_DIR}/models
                                  ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/third_party/ggml)
       target_link_libraries(nemochonk_gdp_replay_tp_test PRIVATE maya_gpu_fake nemochonk_mtp nemochonk_kernels
-                            nemochonk_moe nemochonk_ref maya_artifact maya_sample maya_mem_planner maya_exec_comm
-                            maya_warnings)
+                            nemochonk_moe nemochonk_vision nemochonk_ref maya_artifact maya_sample maya_mem_planner
+                            maya_exec_comm maya_warnings)
       add_test(NAME nemochonk_gdp_replay_tp_test COMMAND nemochonk_gdp_replay_tp_test)
       set_tests_properties(nemochonk_gdp_replay_tp_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures
                            LABELS nemochonk)
@@ -449,8 +451,8 @@ if(MAYA_BUILD_TESTS)
                                  ${PROJECT_SOURCE_DIR}/src/gpu/fake ${PROJECT_SOURCE_DIR}/models
                                  ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/third_party/ggml)
       target_link_libraries(nemochonk_tp_kq_test PRIVATE maya_gpu_fake nemochonk_mtp nemochonk_kernels
-                            nemochonk_moe nemochonk_ref maya_artifact maya_sample maya_mem_planner maya_exec_comm
-                            maya_warnings)
+                            nemochonk_moe nemochonk_vision nemochonk_ref maya_artifact maya_sample maya_mem_planner
+                            maya_exec_comm maya_warnings)
       add_test(NAME nemochonk_tp_kq_test COMMAND nemochonk_tp_kq_test)
       set_tests_properties(nemochonk_tp_kq_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures
                            LABELS nemochonk)
@@ -467,6 +469,22 @@ if(MAYA_BUILD_TESTS)
       target_link_libraries(nemochonk_graph_fake_test PRIVATE maya_warnings)
       add_test(NAME nemochonk_graph_fake_test COMMAND nemochonk_graph_fake_test)
       set_tests_properties(nemochonk_graph_fake_test PROPERTIES LABELS nemochonk)
+      # host-pictures-141 step 2: the family's vision tower over the runtime's seat on gpu::fake - the synthetic
+      # mmproj's loan and rows (the host's sve1_read reads them back), describe()'s vision fact from cfg.mmproj,
+      # bind()'s refusals by name, and the read's splice (the rows replace the pad tokens' embeddings at the
+      # picture's positions; the wrong width refuses the read; a picture past the prompt is left alone)
+      add_executable(nemochonk_vision_seat_test tests/vision_seat_test.cpp ${NEMOCHONK_MODEL_FAKE_SRC})
+      target_compile_definitions(nemochonk_vision_seat_test PRIVATE NEMOCHONK_MODEL_GPU=1 NEMOCHONK_MODEL_FAKE=1)
+      target_include_directories(nemochonk_vision_seat_test PRIVATE ${PROJECT_SOURCE_DIR}/src/gpu/fake/compat
+                                 ${PROJECT_SOURCE_DIR}/src/gpu/fake ${PROJECT_SOURCE_DIR}/models
+                                 ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/third_party/ggml
+                                 ${PROJECT_SOURCE_DIR}/runtime/sched/include)
+      target_link_libraries(nemochonk_vision_seat_test PRIVATE maya_gpu_fake nemochonk_mtp nemochonk_kernels
+                            nemochonk_moe nemochonk_vision nemochonk_ref maya_artifact maya_sample maya_mem_planner
+                            maya_exec_comm maya_warnings)
+      add_test(NAME nemochonk_vision_seat_test COMMAND nemochonk_vision_seat_test)
+      set_tests_properties(nemochonk_vision_seat_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures
+                           LABELS nemochonk)
     endif()
     # nc-mtp-second-file: the two-file layout on the tiny goldens - the main pack without the MTP block + the
     # MTP block's own GGUF (either name map) give the one-file pack's logits, entries, greedy stream and drafts

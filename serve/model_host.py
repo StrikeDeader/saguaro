@@ -51,6 +51,8 @@ def host_args(cfg: dict) -> list[str]:
         args += ["--family", str(cfg["family"])]
     if cfg.get("mtp_pack"):            # the release's separate MTP GGUF (absent: mtp-<pack name> beside the pack)
         args += ["--mtp", str(cfg["mtp_pack"])]
+    if cfg.get("mmproj"):              # the vision tower's mmproj (absent: the family serves no pictures)
+        args += ["--mmproj", str(cfg["mmproj"])]
     devs = cfg.get("devices")
     if devs is not None:
         args += ["--devices", ",".join(str(d) for d in (devs if isinstance(devs, list) else [devs]))]
@@ -297,6 +299,12 @@ class ModelHostEngine:
             raise
         self.info: dict = {}
         self.max_context = 0
+        # (host-pictures-141 step 1: the host's announcement carries the pictures' fact - caps images=1
+        #  when the family's pack has a vision tower.  An absent key is a host that serves no pictures:
+        #  the server then refuses a picture request before it sends one, as it does for any text-only
+        #  engine.)
+        caps = self.hello.get("caps") if isinstance(self.hello, dict) else None
+        self.images = bool(caps and int(caps.get("images") or 0)) if isinstance(caps, dict) else False
         from serve import wire
         while True:                                    # the load: info, then ready (or fatal)
             try:
@@ -463,8 +471,6 @@ class ModelHostEngine:
         return ValueError(f"the model host refused the request: {msg}")
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
-        if embeddings is not None:
-            raise ValueError("the model host serves no pictures yet")
         self.reused = None
         self._tls.own_pp = None
         self._tls.collect, self._tls.spill = False, None
@@ -472,6 +478,22 @@ class ModelHostEngine:
         fields = {"max_new": int(max_new), "tokens": [int(t) for t in ids],
                   "sampling": _sampling_kv(sampling or {}, self.stop_ids)}
         fields.update(_identity_fields(sampling or {}))
+        # (host-pictures-141 step 1: a picture request is the wire's bgeni - bgen's form with the
+        #  IMG1 blob's path (the server's picture step writes it); the host's picture step encodes it
+        #  with the family's tower and the rows go in at the image tokens' places.  The identity and
+        #  sampling keys ride as they do on bgen.)
+        name = "bgen"
+        if embeddings is not None:
+            name = "bgeni"
+            fields["file"] = str(embeddings)
+        # (host-pictures-141 step 4) the request's picture keys, comma-joined hex in prompt order (the
+        # server's hash of each picture's prepared pixels - QFN #2228's img_keys): the conversation's
+        # identity - the host's store matches a record only while its own keys are a prefix of these, so
+        # a changed picture is another chat.  Absent / not a list of non-empty strings: none sent (the
+        # token match alone, as before)
+        ik = (sampling or {}).get("strata_img_keys")
+        if isinstance(ik, list) and ik and all(isinstance(k, str) and k for k in ik):
+            fields["sampling"]["img_keys"] = ",".join(ik)
         if sampling and bias_api.engine_key(sampling.get("logit_bias")):
             # (the host's sampler takes no bias yet: a ban the client asked for is refused, never dropped - ERR-2)
             raise ValueError("logit_bias is not supported by the model host yet")
@@ -479,7 +501,7 @@ class ModelHostEngine:
             raise self._gone()
         with self._intake:
             try:
-                self.client.send_message("bgen", fields)
+                self.client.send_message(name, fields)
             except EngineGone:                         # (its pipe closed since the look above)
                 raise self._gone() from None
             client, answers, end = self.client, self._placed, time.monotonic() + self.PLACE_S

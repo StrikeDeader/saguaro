@@ -262,6 +262,19 @@ struct SeqView {
     bool turbo = false;
 };
 
+// One picture's rows for a read (the host's picture step, host-pictures-141 step 1: the request's IMG1
+// blob encoded by the family's tower).  The rows replace the embedding input at positions [pos, pos + n)
+// - the picture's image-token span, `pos` absolute in the row's state (the prompt's position of the
+// picture's first image token, the IMG1 record's `start`).  A family's prefill intersects them with its
+// chunk (a chunk may hold part of a span; the positions never move); a read without pictures carries
+// none.  The rows live as long as the call (the host's encoded file outlives the read).
+struct PictureRows {
+    int64_t pos = 0;               // the picture's first image token's position
+    int64_t n = 0;                 // the rows' count (the picture's image tokens)
+    int n_embd = 0;                // each row's width
+    const float* rows = nullptr;   // n x n_embd, f32, row-major
+};
+
 // One read chunk's context (ARCH 3's ReadCtx; the contract is ARCH 2.1's). `logits`: where the chunk's
 // LAST position's logits land (row 0, cell 0 of the runtime's window); null for a chunk whose logits
 // nobody samples (a middle chunk of a long read). The ReadPipeline's handles arrive with P4's sched.
@@ -270,6 +283,7 @@ struct ReadCtx {
     ScratchView scratch;
     HandleSet* handles = nullptr;
     double decode_share = -1;   // read_begin(): the read stands back for steps under way for up to this share of its own time (< 0: never)
+    std::span<const PictureRows> pictures;   // the read's pictures' rows (empty: a text read)
 };
 
 // The model's declaration to the runtime (ARCH 3's ModelSpec: pure - from the artifact + the host
@@ -353,10 +367,45 @@ public:
 
 }  // namespace spec
 
-// vision::Tower: P3's seat (the external vision process today). A family without one answers nullptr.
+// ---- the vision tower's seat (ARCH 3's Model::tower(); host-pictures-141 step 1) ------------------------------
+//
+// The family's picture encoder. A family without pictures answers nullptr from Model::tower(). The
+// definition lives here - the interface's seat - so the host's picture step (runtime/sched's HostLoop:
+// request -> IMG1 -> encode -> the rows at the image tokens' places) calls it without naming a family;
+// models/glimmer/vision/tower.hpp (GL1.5's seat header) includes this file and adds nothing. The encode
+// is the tower's whole contract: the IMG1 blob in (serve/img1.py - one magic for every tower), one SVE1
+// embeddings file out (int32 {magic 0x31455653, n_tokens, nx, ny, n_embd} then n_tokens x n_embd
+// float32 rows, one record per picture in prompt order), false + err on anything the tower refuses.
 namespace vision {
-class Tower;
-}
+
+class Tower {
+public:
+    virtual ~Tower() = default;
+
+    // The peak the planner counts in must(d) (D-031, ref/ARCH-saguaro.md 5.8): this tower's activations at
+    // its maximum input.  Between encodes no loan exists and the room is the expert cache's (5.8); during
+    // one the broker lends these bytes and they are not reclaimable.  A tower that takes pictures never
+    // answers 0 - the planner would count nothing and the loan would be unbacked.
+    virtual uint64_t peak_bytes() const = 0;
+
+    // The tokens one picture's span carries in the prompt (the family's rule; GL1.5: 4,096).  The server
+    // scales every picture to the tower's maximum input before encoding, so this is also the worst case
+    // the loan above is sized against.
+    virtual int tokens_per_picture() const = 0;
+
+    // One encode: the IMG1 blob's pictures (serve/img1.py - one magic for every tower) -> one SVE1
+    // embeddings file, one record per picture in prompt order.  The host splices the rows into the prompt
+    // at each picture's `start` (host-pictures-141 step 1).  Nothing caches the rows: every request encodes again.
+    // False + err: the blob is not IMG1, the tower refused a picture, or the encode failed.
+    virtual bool encode(const std::string& blob, const std::string& out, std::string& err) = 0;
+
+    // Where the LAST encode ran.  Q9: the choice is made per encode, from the free VRAM at that moment -
+    // never reserved at load - so the answer is only meaningful after an encode() and is reported, not
+    // planned.  (R1's order: free VRAM now; else the K/V park, then the encode; else the CPU.)
+    virtual bool on_gpu() const = 0;
+};
+
+}  // namespace vision
 
 // ---- the Model (ARCH 3's class) -------------------------------------------------------------------------
 
@@ -440,6 +489,8 @@ struct ModelConfig {
     std::string pack;             // the model's pack (DS4: the <model>/maya-ds4 folder, or a GGUF)
     std::string mtp_pack;         // the family's separate MTP GGUF (the release's two-file layout: mtp-<model>-*.gguf),
                                   // read when the pack carries no MTP tensors; empty: the pack alone (nc-n1-7-setup's key)
+    std::string mmproj;           // the vision tower's mmproj file (host-pictures-141 step 2: NemoChonk reads it by
+                                  // name; empty: the family locates its own, or has none - the vision fact is off)
     int64_t max_context = 0;      // 0: the family's trained context
     std::vector<int> devices;     // the card indices (empty: every visible)
     // the facts the host learned about `devices` (exec's shapes: a DeviceFact per card - VRAM, NUMA node - and the

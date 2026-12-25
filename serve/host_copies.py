@@ -510,6 +510,10 @@ class HostCopies:
         return sum(have) + (len(self.copies) - len(have)) * max(have, default=1)
 
     @property
+    def images(self) -> bool:       # (one config: every copy reads pictures, or none)
+        return any(getattr(c.engine, "images", False) for c in self.copies if c.engine is not None)
+
+    @property
     def max_context(self) -> int:
         return max((c.engine.max_context for c in self.copies if c.engine is not None), default=0)
 

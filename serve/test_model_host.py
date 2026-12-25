@@ -409,6 +409,127 @@ class HostEngineTest(unittest.TestCase):
         self.assertEqual(run(e, [5, 6], 4), toy_greedy([5, 6], 4))
 
 
+@unittest.skipUnless(TOY and Path(TOY).exists(), "MODEL_HOST_TEST_TOY names no built saguaro-model-toy")
+class HostPicturesTest(unittest.TestCase):
+    """host-pictures-141 step 1, the driver's half: a picture request is the wire's bgeni - bgen's form
+    with the IMG1 blob's path - and the host's picture step answers it like any request's.  The toy family
+    with "pic" in its pack name carries the synthetic tower (app/model_host/tests/toy_family.hpp): the
+    rows the tower answers change no token the toy mixes, so the greedy answer is toy_greedy() over the
+    whole prompt - which is what makes the driver's half checkable on CPU."""
+
+    def engine(self, **kw):
+        cfg = {"engine": "model-host", "exe": TOY, "pack": "toy-pic", "family": "toy", "parallel": 2, "draft": 0}
+        cfg.update(kw)
+        self.log = Path(tempfile.mkdtemp()) / "host.log"
+        e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(self.log))
+        self.addCleanup(e.close)
+        return e
+
+    @staticmethod
+    def write_img1(path, pics):
+        """An IMG1 blob (serve/img1.py's layout): pics is [(start, w, h, rgb), ...]."""
+        import struct
+        with open(path, "wb") as f:
+            f.write(struct.pack("<4si", b"IMG1", len(pics)))
+            for start, w, h, rgb in pics:
+                f.write(struct.pack("<qii", start, w, h))
+                f.write(rgb)
+
+    def test_picture_request_and_text_right_behind_it(self):
+        e = self.engine()
+        self.assertTrue(e.images, "the host did not announce its pictures (caps images)")
+        d = Path(tempfile.mkdtemp())
+        blob = d / "pic.img1"
+        self.write_img1(blob, [(10, 2, 2, bytes([77]) * 12)])
+        prompt = list(range(10, 20)) + [250] * 4 + list(range(30, 35))   # the picture's span at 10..13
+        out = [t for t in e.generate(prompt, 6, {}, threading.Event(), embeddings=str(blob))
+               if t is not None]
+        self.assertEqual(out, toy_greedy(prompt, 6))
+        self.assertEqual(e.last["finish"], "length")
+        # a text request right behind it: it answers, the picture's rows changed nothing of it
+        p2 = list(range(60, 80))
+        self.assertEqual(run(e, p2, 5), toy_greedy(p2, 5))
+        # the same picture again: the same answer (the tower is deterministic)
+        out2 = [t for t in e.generate(prompt, 6, {}, threading.Event(), embeddings=str(blob))
+                if t is not None]
+        self.assertEqual(out2, out)
+        # and a text request still answers after both
+        self.assertEqual(run(e, p2, 5), toy_greedy(p2, 5))
+
+    def test_two_picture_requests_at_once(self):
+        e = self.engine()
+        d = Path(tempfile.mkdtemp())
+        b1, b2 = d / "a.img1", d / "b.img1"
+        self.write_img1(b1, [(10, 2, 2, bytes([11]) * 12)])
+        self.write_img1(b2, [(10, 2, 2, bytes([22]) * 12)])
+        prompt = list(range(10, 20)) + [250] * 4 + list(range(30, 35))
+        outs = {}
+
+        def go(name, blob):
+            outs[name] = [t for t in e.generate(prompt, 5, {}, threading.Event(), embeddings=str(blob))
+                          if t is not None]
+
+        th = [threading.Thread(target=go, args=(n, b)) for n, b in (("a", b1), ("b", b2))]
+        for t in th:
+            t.start()
+        for t in th:
+            t.join(60)
+        self.assertEqual(outs["a"], toy_greedy(prompt, 5))
+        self.assertEqual(outs["b"], toy_greedy(prompt, 5))
+
+    def test_a_picture_without_a_tower_is_refused(self):
+        e = self.engine(pack="toy")
+        self.assertFalse(e.images, "a family without a tower announced pictures")
+        d = Path(tempfile.mkdtemp())
+        blob = d / "pic.img1"
+        self.write_img1(blob, [(2, 2, 2, bytes([9]) * 12)])
+        with self.assertRaises(ValueError) as cm:
+            [t for t in e.generate(list(range(3, 11)), 4, {}, threading.Event(), embeddings=str(blob))
+             if t is not None]
+        self.assertIn("serves no pictures", str(cm.exception))
+        # the host goes on: a text request answers after the refusal
+        self.assertEqual(run(e, list(range(3, 11)), 4), toy_greedy(list(range(3, 11)), 4))
+
+    def test_the_picture_keys_decide_the_continuation(self):
+        # (host-pictures-141 step 4) the request's picture keys ride as the sampling's strata_img_keys
+        # (the driver sends them as the host's img_keys) and are the conversation's identity: the same
+        # history with the same keys continues (the host reuses the state), and with another keys it is
+        # another chat (the host reads the whole prompt anew) - either way the answer is the toy's greedy
+        # one over the whole prompt (its rows change no token it mixes)
+        e = self.engine()
+        d = Path(tempfile.mkdtemp())
+        blob = d / "pic.img1"
+        self.write_img1(blob, [(10, 2, 2, bytes([77]) * 12)])
+        prompt = list(range(10, 20)) + [250] * 4 + list(range(30, 35))   # the picture's span at 10..13
+        first = [t for t in e.generate(prompt, 6, {"strata_img_keys": ["a" * 16]},
+                                       threading.Event(), embeddings=str(blob)) if t is not None]
+        self.assertEqual(first, toy_greedy(prompt, 6))
+        # the same history, the same keys: the host continues the conversation - it reuses the state
+        cont = prompt + first + list(range(40, 45))
+        out = [t for t in e.generate(cont, 6, {"strata_img_keys": ["a" * 16]},
+                                     threading.Event(), embeddings=str(blob)) if t is not None]
+        self.assertEqual(out, toy_greedy(cont, 6))
+        self.assertGreater(e.last["reused"], 0)
+        # the same history, another keys: another chat - the host reads anew, no reuse
+        out2 = [t for t in e.generate(cont, 6, {"strata_img_keys": ["b" * 16]},
+                                      threading.Event(), embeddings=str(blob)) if t is not None]
+        self.assertEqual(out2, toy_greedy(cont, 6))
+        self.assertEqual(e.last["reused"], 0)
+
+    def test_the_towers_loan_is_booked_in_the_plan(self):
+        # (host-pictures-141 step 3: the loan is booked in the plan - D-031.  The toy family's "pic" spec
+        # declares its tower (1 MiB at its maximum input, app/model_host/tests/toy_family.cpp), and the
+        # host's --plan carries it in the pools; a pack without the tower books none)
+        def plan(pack):
+            out = subprocess.run([TOY, "--pack", pack, "--family", "toy", "--plan"],
+                                 capture_output=True, text=True, timeout=60)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            return json.loads(out.stdout)
+
+        self.assertEqual(plan("toy-pic")["pools"]["vision_loan_bytes"], 1 << 20)
+        self.assertEqual(plan("toy")["pools"]["vision_loan_bytes"], 0)
+
+
 def free_port() -> int:
     s = socket.socket()
     s.bind(("127.0.0.1", 0))

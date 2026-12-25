@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <set>
 #include <thread>
 #include <atomic>
@@ -307,6 +308,24 @@ sm::Status NcModel::bind(const BindInput& in) {
         geo_.n_trunk = g.n_trunk();
         geo_.has_mtp = g.has_mtp;
         if (geo_.C != g.gdp_channels()) return sm::Status::fail("nemochonk: the GDP channel count disagrees");
+        // host-pictures-141 step 2: the family's vision tower, by name (cfg_.mmproj - the catalog's pin,
+        // written into the host's config by setup).  Absent: the family serves no pictures and the spec's
+        // vision fact is off (describe() asks the same question).  A file that is there but not a readable
+        // mmproj refuses the bind by name.
+        if (!cfg_.mmproj.empty()) {
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(cfg_.mmproj, ec))
+                return sm::Status::fail("nemochonk: the mmproj " + cfg_.mmproj + " is not a file");
+            try {
+                vision_ = std::make_unique<NcTower>(cfg_.mmproj);
+            } catch (const std::exception& e) {
+                return sm::Status::fail(std::string("nemochonk: the mmproj cannot be read - ") + e.what());
+            }
+            if (vision_->geo().n_out != geo_.E)
+                return sm::Status::fail("nemochonk: the mmproj's adapter writes " +
+                                        std::to_string(vision_->geo().n_out) + "-wide rows, the model's embedding is " +
+                                        std::to_string(geo_.E) + "-wide");
+        }
         mtp_on_ = cfg_.drafter && g.has_mtp;
         layout_ = make_layout(g, opt_.kv_f32_ref, opt_.kv_f32_ref || opt_.keys_f32_ref, mtp_on_, opt_.windows,
                               opt_.max_width, tp_w_);
@@ -1954,6 +1973,22 @@ void NcModel::pass(std::vector<Row>& rows, const int32_t* tokens, int T, bool wi
         to_member(stage_first(0) + r);
         float* x0 = f(S_EMB, (size_t) T * E);
         embed(tokens, T, x0);
+        // host-pictures-141 step 2: a read's picture rows replace the pad tokens' embeddings at their
+        // positions (ReadCtx::pictures, set by prefill; absolute positions, intersected with this chunk).
+        // The embed's figure stands everywhere else; a picture the chunk does not cover is left alone.
+        if (!pics_.empty() && !rows.empty()) {
+            const int64_t base = rows[0].pos;
+            for (const sm::PictureRows& p : pics_) {
+                if (p.n_embd != E)
+                    throw std::runtime_error("nemochonk: the picture rows are " + std::to_string(p.n_embd) +
+                                             "-wide, the model's embedding is " + std::to_string(E) + "-wide");
+                const int64_t lo = std::max<int64_t>(p.pos, base);
+                const int64_t hi = std::min<int64_t>(p.pos + p.n, base + (int64_t) T);
+                if (lo >= hi) continue;
+                const float* src = p.rows + (size_t)(lo - p.pos) * (size_t) p.n_embd;
+                dev::h2d(x0 + (size_t)(lo - base) * (size_t) E, src, (size_t)(hi - lo) * (size_t) E * 4);
+            }
+        }
         dev::zero(mid[(size_t) r], (size_t) T * S * E * 4);
         k::hc_write(mid[(size_t) r], stages_[(size_t) cur_].zero_mix, stages_[(size_t) cur_].ones, x0,
                     streams[(size_t) r], T, S, E, nullptr);
@@ -2233,6 +2268,13 @@ sm::Status NcModel::prefill(const sm::SeqView& row, std::span<const int32_t> chu
     if (chunk.empty()) return {};
     try {
         stage_scratch(&ctx.scratch);
+        // host-pictures-141 step 2: the read's picture rows (absolute positions) for the pass's splice;
+        // cleared when the read ends, so a decode or a draft never sees them
+        pics_ = ctx.pictures;
+        struct ClearPics {
+            std::span<const sm::PictureRows>* pics;
+            ~ClearPics() { *pics = {}; }
+        } clear_pics{&pics_};
         const int step = std::max(1, opt_.max_chunk);
         for (size_t done = 0; done < chunk.size(); done += (size_t) step) {
             const int n = (int) std::min(chunk.size() - done, (size_t) step);

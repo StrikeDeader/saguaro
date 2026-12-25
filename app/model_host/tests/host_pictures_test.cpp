@@ -1,0 +1,569 @@
+// app/model_host/tests/host_pictures_test.cpp - the model host's picture step on the toy family's synthetic
+// tower, on CPU (host-pictures-141 step 1): the request's IMG1 blob encoded by the family's tower, the
+// rows at the image tokens' places in every read path - the first read, a read beside other chats, a
+// resumed or saved chat, two chats at once - a text answer running beside an encode, and the refusals.
+//
+// The tower is the synthetic one (toy_family.hpp): deterministic rows, no mmproj, no card.  Every case
+// runs on the host seat and again on the device seat over gpu::fake, as host_loop_test's do.
+//
+//     ctest -R host_pictures_test   (or the binary direct)
+#include "saguaro/conv/store.hpp"
+#include "saguaro/mem/part_memory.hpp"
+#include "saguaro/sched/host_loop.hpp"
+#include "toy_family.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if defined(_WIN32)
+#include <process.h>
+#define TEST_GETPID() _getpid()
+#else
+#include <unistd.h>
+#define TEST_GETPID() ::getpid()
+#endif
+
+namespace sm = saguaro::model;
+using namespace saguaro;
+
+namespace {
+
+int g_fail = 0;
+#define CHECK(c)                                                                     \
+    do {                                                                             \
+        if (!(c)) {                                                                  \
+            std::fprintf(stderr, "FAIL %s:%d: %s [%s]\n", __FILE__, __LINE__, #c, g_seat); \
+            ++g_fail;                                                                \
+        }                                                                            \
+    } while (0)
+const char* g_seat = "";
+
+struct Rec : sched::Events {
+    struct S {
+        std::vector<int32_t> toks;
+        std::string finish, mode, error;
+        int64_t reused = -1;
+    };
+    std::map<int, S> s;
+    void placed(int slot, const char* mode, const char*, int64_t) override { s[slot].mode = mode; }
+    void queued(int slot, bool) override {}
+    void read_progress(int, int64_t, int64_t, double, int64_t) override {}
+    void read_done(int slot, int64_t, int64_t reused, double, double) override { s[slot].reused = reused; }
+    void token(int slot, int32_t tok) override { s[slot].toks.push_back(tok); }
+    void done(int slot, int64_t, const char* finish, double, int64_t, int64_t) override { s[slot].finish = finish; }
+    void failed(int slot, const std::string& m) override { s[slot].error = m; }
+    std::string lost_msg;
+    void lost(const std::string& m) override { lost_msg = m; }
+};
+
+struct Rig {
+    std::unique_ptr<mem::PartMemory> mem;
+    sm::ModelSpec spec;
+    std::unique_ptr<sm::Model> model;
+    std::unique_ptr<conv::Store> store;
+    Rec ev;
+    std::unique_ptr<sched::HostLoop> loop;
+    Rig(bool device, const std::string& pack, int rows = 2, int draft = 0, int resident = 4, int keep = 64,
+        std::string dir = "", int chunk = 7) {
+        mem = device ? std::unique_ptr<mem::PartMemory>(mem::make_device_part_memory())
+                     : std::unique_ptr<mem::PartMemory>(mem::make_host_part_memory());
+        sm::ModelConfig cfg;
+        cfg.pack = pack;
+        spec = toy::describe(cfg);
+        model = toy::make(cfg);
+        model->bind({});
+        conv::StoreConfig sc;
+        sc.initial_cells = 16;
+        sc.max_cells = toy::kContext;
+        sc.resident = resident;
+        sc.keep = keep;
+        sc.dir = dir;
+        sc.identity = conv::spec_identity(spec, "toy");
+        for (const sm::StatePart& p : spec.state) sc.part_dev.push_back(p.tiers == sm::Tier::host ? -1 : 0);
+        store = std::make_unique<conv::Store>(spec, *mem, sc);
+        store->load_dir();
+        sched::HostConfig hc;
+        hc.rows = rows;
+        hc.max_draft = draft;
+        hc.chunk = chunk;
+        hc.head_dev = mem->device_backed() ? 0 : -1;
+        loop = std::make_unique<sched::HostLoop>(*model, spec, *store, *mem, hc, ev);
+    }
+    void submit(int slot, std::vector<int32_t> prompt, int max_new, const std::string& pictures = "",
+                std::vector<uint64_t> img_keys = {}) {
+        sched::Submit s;
+        s.slot = slot;
+        s.prompt = std::move(prompt);
+        s.max_new = max_new;
+        s.params.greedy = true;
+        s.params.temperature = 0.0f;
+        s.pictures = pictures;
+        s.img_keys = std::move(img_keys);
+        loop->submit(std::move(s));
+    }
+    void run(int max_steps = 100000) {
+        for (int i = 0; i < max_steps && !loop->idle(); ++i) loop->step();
+    }
+    toy::SyntheticTower* tower() { return toy::synth_tower(*model); }
+};
+
+std::vector<int32_t> prompt_of(int seed, int n) {
+    std::vector<int32_t> p;
+    for (int i = 0; i < n; ++i) p.push_back((seed * 31 + i * 7) % toy::kVocab);
+    return p;
+}
+
+std::vector<int32_t> cat(std::vector<int32_t> a, const std::vector<int32_t>& b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+}
+
+// ---- the IMG1 blob's writer (serve/img1.py's layout, little-endian) ---------------------------------------------
+
+struct Pic {
+    int64_t start = -1;
+    int width = 2, height = 2;
+    std::vector<uint8_t> rgb;   // width x height x 3
+};
+
+void put32(std::vector<uint8_t>& b, uint32_t v) {
+    b.push_back(v & 0xFF);
+    b.push_back((v >> 8) & 0xFF);
+    b.push_back((v >> 16) & 0xFF);
+    b.push_back((v >> 24) & 0xFF);
+}
+void put64(std::vector<uint8_t>& b, uint64_t v) {
+    for (int i = 0; i < 8; ++i) b.push_back((v >> (8 * i)) & 0xFF);
+}
+
+void write_img1(const std::string& path, const std::vector<Pic>& pics) {
+    std::vector<uint8_t> b;
+    b.insert(b.end(), {'I', 'M', 'G', '1'});
+    put32(b, (uint32_t) pics.size());
+    for (const Pic& p : pics) {
+        put64(b, (uint64_t) p.start);
+        put32(b, (uint32_t) p.width);
+        put32(b, (uint32_t) p.height);
+        b.insert(b.end(), p.rgb.begin(), p.rgb.end());
+    }
+    FILE* f = std::fopen(path.c_str(), "wb");
+    std::fwrite(b.data(), 1, b.size(), f);
+    std::fclose(f);
+}
+
+Pic solid(int64_t start, int v) {
+    Pic p;
+    p.start = start;
+    p.width = 2;
+    p.height = 2;
+    p.rgb.assign(2 * 2 * 3, (uint8_t) v);
+    return p;
+}
+
+std::string tmp_name(const char* tag) {
+    return (std::filesystem::temp_directory_path() /
+            (std::string("host_pictures_test-") + tag + "-" + std::to_string(TEST_GETPID()) +
+             (std::string(g_seat).find("device") == 0 ? "-d" : "-h") + ".img1"))
+        .string();
+}
+
+// A picture's prompt: `head` text tokens, the picture's `span` image tokens at `at`, `tail` text tokens.
+std::vector<int32_t> pic_prompt(const std::vector<int32_t>& head, int span, const std::vector<int32_t>& tail,
+                                int seed = 40) {
+    auto p = cat(head, std::vector<int32_t>(span, 200 + seed % 50));
+    return cat(p, tail);
+}
+
+void cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake)" : "host seat";
+    const std::string dir0 = (std::filesystem::temp_directory_path() /
+                              ("host_pictures_test-dir-" + std::to_string(TEST_GETPID()) +
+                               (device ? "-d" : "-h"))).string();
+
+    {   // the first read: the rows go in at the image tokens' places, with the right positions
+        Rig r(device, "toy-pic", 2, 0);
+        const std::string blob = tmp_name("first");
+        write_img1(blob, {solid(10, 77)});
+        const auto head = prompt_of(1, 10), tail = prompt_of(2, 5);
+        const auto prompt = pic_prompt(head, 4, tail);   // the picture's span at positions 10..13
+        r.submit(0, prompt, 6, blob);
+        r.run();
+        CHECK(r.ev.s[0].error.empty());
+        CHECK(r.ev.s[0].finish == "length");
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(prompt, 6));   // the rows change no token the toy mixes
+        CHECK(r.tower() && r.tower()->encodes() == 1);
+        CHECK(!toy::pic_log_of(*r.model).empty());
+        for (const auto& seen : toy::pic_log_of(*r.model)) {
+            CHECK(seen.count == 1);
+            CHECK(seen.spans.size() == 1 && seen.spans[0].first == 10 && seen.spans[0].second == 4);
+            CHECK(seen.n_embd == 8);
+            CHECK(seen.row_sum > 0);
+        }
+        const double sum = toy::pic_log_of(*r.model).front().row_sum;
+        std::filesystem::remove(blob);
+        {   // the same picture again: the same rows (the tower is deterministic)
+            Rig q(device, "toy-pic", 1, 0);
+            write_img1(blob, {solid(10, 77)});
+            q.submit(0, prompt, 6, blob);
+            q.run();
+            CHECK(!toy::pic_log_of(*q.model).empty() && toy::pic_log_of(*q.model).front().row_sum == sum);
+        }
+        {   // another picture: another answer's rows
+            Rig q(device, "toy-pic", 1, 0);
+            write_img1(blob, {solid(10, 99)});
+            q.submit(0, prompt, 6, blob);
+            q.run();
+            CHECK(!toy::pic_log_of(*q.model).empty() && toy::pic_log_of(*q.model).front().row_sum != sum);
+        }
+        std::filesystem::remove(blob);
+    }
+
+    {   // two pictures in one request: both at their places, in order
+        Rig r(device, "toy-pic", 1, 0);
+        const std::string blob = tmp_name("two");
+        write_img1(blob, {solid(6, 11), solid(14, 22)});
+        const auto prompt = cat(cat(prompt_of(3, 6), std::vector<int32_t>(4, 201)),
+                                cat(prompt_of(4, 4), std::vector<int32_t>(4, 202)));
+        r.submit(0, prompt, 5, blob);
+        r.run();
+        CHECK(r.ev.s[0].error.empty());
+        CHECK(r.tower()->encodes() == 1);
+        CHECK(!toy::pic_log_of(*r.model).empty());
+        const auto& seen = toy::pic_log_of(*r.model).front();
+        CHECK(seen.count == 2);
+        CHECK(seen.spans.size() == 2);
+        CHECK(seen.spans[0] == std::make_pair((int64_t) 6, (int64_t) 4));
+        CHECK(seen.spans[1] == std::make_pair((int64_t) 14, (int64_t) 4));
+        std::filesystem::remove(blob);
+    }
+
+    {   // a read beside other chats: the text answer runs beside the encode, the picture's read waits for
+        // its rows and then runs (the encode is held on the test's gate: deterministic)
+        Rig r(device, "toy-slow-pic", 2, 0);
+        toy::SyntheticTower* t = r.tower();
+        CHECK(t != nullptr);
+        t->gate = true;
+        const std::string blob = tmp_name("beside");
+        write_img1(blob, {solid(8, 33)});
+        const auto text = prompt_of(5, 20);
+        const auto prompt = pic_prompt(prompt_of(6, 8), 4, prompt_of(7, 4));
+        r.submit(0, text, 30);
+        r.submit(1, prompt, 5, blob);
+        int steps = 0;
+        bool text_ran = false;
+        for (; steps < 2000; ++steps) {   // the text row decodes (3 ms a step) while the encode is held
+            r.loop->step();
+            if (r.ev.s[0].toks.size() >= 3) {
+                text_ran = true;
+                break;
+            }
+        }
+        CHECK(text_ran);
+        CHECK(toy::pic_log_of(*r.model).empty());        // the picture's read has not run: its rows are not there
+        CHECK(r.ev.s[1].finish.empty());
+        t->gate_open = true;
+        r.run();
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(text, 30));
+        CHECK(r.ev.s[1].error.empty());
+        CHECK(r.ev.s[1].toks == toy::toy_greedy(prompt, 5));
+        CHECK(t->encodes() == 1);
+        CHECK(!toy::pic_log_of(*r.model).empty() && toy::pic_log_of(*r.model).front().spans[0].first == 8);
+        std::filesystem::remove(blob);
+    }
+
+    {   // a text request right behind a picture request: both answer, the text's never waits on a picture
+        Rig r(device, "toy-pic", 2, 0);
+        const std::string blob = tmp_name("behind");
+        write_img1(blob, {solid(10, 44)});
+        const auto prompt = pic_prompt(prompt_of(8, 10), 4, prompt_of(9, 3));
+        r.submit(0, prompt, 6, blob);
+        const auto text = prompt_of(10, 12);
+        r.submit(1, text, 8);
+        r.run();
+        CHECK(r.ev.s[0].error.empty() && r.ev.s[0].toks == toy::toy_greedy(prompt, 6));
+        CHECK(r.ev.s[1].error.empty() && r.ev.s[1].toks == toy::toy_greedy(text, 8));
+        CHECK(r.tower()->encodes() == 1);
+        std::filesystem::remove(blob);
+    }
+
+    {   // two chats at once, both pictures: one encode at a time, each answer its own picture's rows
+        Rig r(device, "toy-pic", 2, 0);
+        const std::string b1 = tmp_name("pair1"), b2 = tmp_name("pair2");
+        write_img1(b1, {solid(10, 55)});
+        write_img1(b2, {solid(10, 66)});
+        const auto p1 = pic_prompt(prompt_of(11, 10), 4, prompt_of(12, 3), 1);
+        const auto p2 = pic_prompt(prompt_of(11, 10), 4, prompt_of(12, 3), 2);
+        r.submit(0, p1, 5, b1);
+        r.submit(1, p2, 5, b2);
+        r.run();
+        CHECK(r.ev.s[0].error.empty() && r.ev.s[0].toks == toy::toy_greedy(p1, 5));
+        CHECK(r.ev.s[1].error.empty() && r.ev.s[1].toks == toy::toy_greedy(p2, 5));
+        CHECK(r.tower()->encodes() == 2);
+        std::filesystem::remove(b1);
+        std::filesystem::remove(b2);
+    }
+
+    {   // a resumed chat: the next turn reuses past its picture (QFN #36's property) and answers
+        Rig r(device, "toy-pic", 1, 0);
+        const std::string blob = tmp_name("resume");
+        write_img1(blob, {solid(10, 88)});
+        const auto prompt = pic_prompt(prompt_of(13, 10), 4, prompt_of(14, 3));
+        r.submit(0, prompt, 6, blob);
+        r.run();
+        CHECK(r.ev.s[0].error.empty());
+        const auto reply = r.ev.s[0].toks;
+        const auto t2 = cat(cat(prompt, reply), prompt_of(15, 3));
+        r.submit(1, t2, 6, blob);
+        r.run();
+        CHECK(r.ev.s[1].mode == "continue");
+        CHECK(r.ev.s[1].reused == (int64_t) (prompt.size() + reply.size() - 1));   // the last reply token was not fed
+        CHECK(r.ev.s[1].toks == toy::toy_greedy(t2, 6));
+        std::filesystem::remove(blob);
+    }
+
+    {   // a saved picture chat: a restart reads the dir, the continuation comes from the file with its picture
+        std::filesystem::remove_all(dir0);
+        std::vector<int32_t> next;
+        {
+            Rig r(device, "toy-pic", 1, 0, 4, 4, dir0);
+            const std::string blob = tmp_name("saved");
+            write_img1(blob, {solid(10, 123)});
+            const auto prompt = pic_prompt(prompt_of(16, 10), 4, prompt_of(17, 3));
+            r.submit(0, prompt, 6, blob);
+            r.run();
+            CHECK(r.ev.s[0].error.empty());
+            next = cat(cat(prompt, r.ev.s[0].toks), prompt_of(18, 3));
+            r.store->save_all();
+            std::filesystem::remove(blob);
+        }
+        {
+            Rig r(device, "toy-pic", 1, 0, 4, 4, dir0);
+            CHECK(r.store->records().size() == 1);
+            const std::string blob = tmp_name("saved2");
+            write_img1(blob, {solid(10, 123)});   // the same picture: the chat continues
+            r.submit(0, next, 6, blob);
+            r.run();
+            CHECK(r.ev.s[0].error.empty());
+            CHECK(r.ev.s[0].mode == "continue");
+            CHECK(r.ev.s[0].reused > 0);
+            CHECK(r.ev.s[0].toks == toy::toy_greedy(next, 6));
+            std::filesystem::remove(blob);
+        }
+        std::filesystem::remove_all(dir0);
+    }
+
+    {   // (host-pictures-141 step 4) a changed picture is another chat: the same history with different
+        // picture keys does not reuse (its state was read from the old picture's rows), and the first
+        // chat stays for its own pictures
+        Rig r(device, "toy-pic", 1, 0);
+        const std::string blob = tmp_name("keys1"), blob2 = tmp_name("keys2");
+        write_img1(blob, {solid(10, 201)});
+        write_img1(blob2, {solid(10, 202)});   // another picture, the same size: the same tokens
+        const auto prompt = pic_prompt(prompt_of(21, 10), 4, prompt_of(22, 3));
+        r.submit(0, prompt, 6, blob, {0xaa});
+        r.run();
+        CHECK(r.ev.s[0].error.empty());
+        CHECK(r.ev.s[0].mode == "new");
+        const auto t2 = cat(cat(prompt, r.ev.s[0].toks), prompt_of(23, 3));
+        // the same history, the same picture: the chat continues past its picture (QFN #36's property)
+        r.submit(1, t2, 6, blob, {0xaa});
+        r.run();
+        CHECK(r.ev.s[1].mode == "continue");
+        CHECK(r.ev.s[1].reused > 0);
+        CHECK(r.ev.s[1].toks == toy::toy_greedy(t2, 6));
+        std::filesystem::remove(blob);
+        std::filesystem::remove(blob2);
+    }
+
+    {   // (host-pictures-141 step 4) the keys decide, not the tokens: the same history re-sent with
+        // another picture (same size, so the same tokens) and different keys is another chat - the record
+        // would have matched on its tokens alone
+        Rig r(device, "toy-pic", 1, 0);
+        const std::string blob = tmp_name("keys3"), blob2 = tmp_name("keys4");
+        write_img1(blob, {solid(10, 211)});
+        write_img1(blob2, {solid(10, 212)});
+        const auto prompt = pic_prompt(prompt_of(24, 10), 4, prompt_of(25, 3));
+        r.submit(0, prompt, 6, blob, {0xaa});
+        r.run();
+        CHECK(r.ev.s[0].error.empty());
+        const auto t2 = cat(cat(prompt, r.ev.s[0].toks), prompt_of(26, 3));
+        r.submit(1, t2, 6, blob2, {0xbb});   // the history's picture is now the other one
+        r.run();
+        CHECK(r.ev.s[1].mode == "new");
+        CHECK(r.ev.s[1].reused == 0);
+        CHECK(r.ev.s[1].toks == toy::toy_greedy(t2, 6));
+        // and the first chat is still there for its own pictures: its continuation continues it
+        const auto t3 = cat(t2, prompt_of(27, 3));
+        r.submit(2, t3, 6, blob, {0xaa});
+        r.run();
+        CHECK(r.ev.s[2].mode == "continue");
+        CHECK(r.ev.s[2].reused > 0);
+        std::filesystem::remove(blob);
+        std::filesystem::remove(blob2);
+    }
+
+    {   // (host-pictures-141 step 4) a saved picture chat carries its keys: a restart continues it with
+        // the same keys, and takes a changed-picture request as another chat (the file-tier record's keys
+        // load with the file, and the admission re-checks them once it is resident)
+        std::filesystem::remove_all(dir0);
+        std::vector<int32_t> t2;
+        {
+            Rig r(device, "toy-pic", 1, 0, 4, 4, dir0);
+            const std::string blob = tmp_name("savedk");
+            write_img1(blob, {solid(10, 221)});
+            const auto prompt = pic_prompt(prompt_of(28, 10), 4, prompt_of(29, 3));
+            r.submit(0, prompt, 6, blob, {0xcc});
+            r.run();
+            CHECK(r.ev.s[0].error.empty());
+            t2 = cat(cat(prompt, r.ev.s[0].toks), prompt_of(30, 3));
+            r.store->save_all();
+            std::filesystem::remove(blob);
+        }
+        {   // the same keys: the saved chat continues (the keys survived the file)
+            Rig r(device, "toy-pic", 1, 0, 4, 4, dir0);
+            CHECK(r.store->records().size() == 1);
+            const std::string blob = tmp_name("savedk2");
+            write_img1(blob, {solid(10, 221)});
+            r.submit(0, t2, 6, blob, {0xcc});
+            r.run();
+            CHECK(r.ev.s[0].error.empty());
+            CHECK(r.ev.s[0].mode == "continue");
+            CHECK(r.ev.s[0].reused > 0);
+            std::filesystem::remove(blob);
+        }
+        {   // another picture, another keys: the saved chat is not this request's - a new chat reads anew
+            // (the file above still holds the first sub-block's save: this Rig loads it, and the admission's
+            // re-check takes the changed keys as another chat)
+            Rig r(device, "toy-pic", 1, 0, 4, 4, dir0);
+            CHECK(r.store->records().size() == 1);
+            const std::string blob = tmp_name("savedk3");
+            write_img1(blob, {solid(10, 222)});
+            r.submit(0, t2, 6, blob, {0xdd});
+            r.run();
+            CHECK(r.ev.s[0].error.empty());
+            // the intake's placed event reports the file-tier match as it stands - the record's keys are
+            // not in memory until its file is resident - so what the test checks is the truth the done
+            // event carries: no reuse, a fresh read of the whole prompt
+            CHECK(r.ev.s[0].reused == 0);
+            CHECK(r.ev.s[0].toks == toy::toy_greedy(t2, 6));
+            std::filesystem::remove(blob);
+        }
+        std::filesystem::remove_all(dir0);
+    }
+
+    {   // a cancel while its encode is held: the request ends, the host goes on
+        Rig r(device, "toy-slow-pic", 2, 0);
+        toy::SyntheticTower* t = r.tower();
+        t->gate = true;
+        const std::string blob = tmp_name("cancel");
+        write_img1(blob, {solid(10, 200)});
+        const auto prompt = pic_prompt(prompt_of(19, 10), 4, prompt_of(20, 3));
+        r.submit(0, prompt, 6, blob);
+        // (host-pictures-141 step 4) the encode's thread takes a moment to start - its creation and
+        // scheduling run to a millisecond or more, and these steps run in microseconds (2000 of them
+        // under a millisecond): step and yield until it holds the encode, on a wall-clock budget.  A
+        // fixed step count raced the thread's start and lost most of the time (the check below failed
+        // on one seat or the other on most runs before this)
+        const auto hold_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (t->encodes() == 0 && std::chrono::steady_clock::now() < hold_deadline) {
+            r.loop->step();
+            std::this_thread::yield();
+        }
+        CHECK(t->encodes() == 1);
+        r.loop->cancel(0);
+        t->gate_open = true;
+        r.run();
+        CHECK(r.ev.s[0].finish == "cancel");
+        const auto text = prompt_of(21, 9);
+        r.submit(1, text, 5);
+        r.run();
+        CHECK(r.ev.s[1].error.empty() && r.ev.s[1].toks == toy::toy_greedy(text, 5));
+        std::filesystem::remove(blob);
+    }
+
+    {   // the refusals: no tower, not IMG1, the tower's answer short, the rows past the prompt, no placement
+        {   // a family without a tower refuses the picture request by name
+            Rig r(device, "toy", 1, 0);
+            const std::string blob = tmp_name("notower");
+            write_img1(blob, {solid(2, 9)});
+            r.submit(0, prompt_of(22, 8), 4, blob);
+            r.run();
+            CHECK(r.ev.s[0].finish == "error");
+            CHECK(r.ev.s[0].error.find("serves no pictures") != std::string::npos);
+            std::filesystem::remove(blob);
+        }
+        {   // a blob that is not IMG1
+            Rig r(device, "toy-pic", 1, 0);
+            const std::string blob = tmp_name("garbage");
+            {
+                FILE* f = std::fopen(blob.c_str(), "wb");
+                std::fputs("not a picture", f);
+                std::fclose(f);
+            }
+            r.submit(0, prompt_of(23, 8), 4, blob);
+            r.run();
+            CHECK(r.ev.s[0].finish == "error");
+            CHECK(r.ev.s[0].error.find("IMG1") != std::string::npos);
+            std::filesystem::remove(blob);
+        }
+        {   // the tower answers fewer records than the blob has pictures
+            Rig r(device, "toy-pic", 1, 0);
+            r.tower()->drop_records = 1;
+            const std::string blob = tmp_name("shortrec");
+            write_img1(blob, {solid(6, 5), solid(14, 6)});
+            r.submit(0, cat(cat(prompt_of(3, 6), std::vector<int32_t>(4, 201)),
+                             cat(prompt_of(4, 4), std::vector<int32_t>(4, 202))), 4, blob);
+            r.run();
+            CHECK(r.ev.s[0].finish == "error");
+            CHECK(r.ev.s[0].error.find("records for") != std::string::npos);
+            std::filesystem::remove(blob);
+        }
+        {   // the picture's rows run past the prompt
+            Rig r(device, "toy-pic", 1, 0);
+            const std::string blob = tmp_name("past");
+            write_img1(blob, {solid(16, 7)});   // the prompt is 17 tokens: 16 + 4 rows do not fit in it
+            const auto prompt = prompt_of(24, 17);
+            r.submit(0, prompt, 4, blob);
+            r.run();
+            CHECK(r.ev.s[0].finish == "error");
+            CHECK(r.ev.s[0].error.find("run past the prompt") != std::string::npos);
+            std::filesystem::remove(blob);
+        }
+        {   // a blob that places no embeddings (start -1)
+            Rig r(device, "toy-pic", 1, 0);
+            const std::string blob = tmp_name("nostart");
+            Pic p = solid(-1, 8);
+            write_img1(blob, {p});
+            r.submit(0, prompt_of(25, 10), 4, blob);
+            r.run();
+            CHECK(r.ev.s[0].finish == "error");
+            CHECK(r.ev.s[0].error.find("places no embeddings") != std::string::npos);
+            std::filesystem::remove(blob);
+        }
+    }
+
+    if (g_fail == 0)
+        std::fprintf(stderr, "[%s] host_pictures_test: all checks passed\n", g_seat);
+}
+
+}  // namespace
+
+int main() {
+    toy::register_toy();
+    cases(false);
+    cases(true);
+    if (g_fail) {
+        std::fprintf(stderr, "host_pictures_test: %d FAILURES\n", g_fail);
+        return 1;
+    }
+    std::printf("host_pictures_test: OK\n");
+    return 0;
+}

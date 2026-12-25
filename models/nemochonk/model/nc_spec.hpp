@@ -5,8 +5,9 @@
 // Pure: the pack's header and tensor directory only, no GPU, no allocation.  describe() is total - a pack that
 // will not declare lands the empty spec (the family's identity, zeros) and bind() names the error.
 //
-//   caps    read_beside, keep_read, layer_pause; images through the external Pixtral tower (N1.6) when the pack
-//           has an mmproj beside it (not known from the GGUF: off until N1.6 wires it); kv_host_tier (Q7: the
+//   caps    read_beside, keep_read, layer_pause; images when cfg.mmproj names a readable mmproj (the seat's
+//           loan and tokens-per-picture rule; host-pictures-141 step 2 - the card path is N1.6's follow-up);
+//           kv_host_tier (Q7: the
 //           main K/V rows past a VRAM window stream from host RAM, N1.4); parallel {layer_split, cpu_lane}
 //           (tp later, P9); drafts {mtp} when the pack carries the MTP block; turbo {} (Q13)
 //   must    the trunk's dense weights (one group over the trunk's layers), the MTP block's dense weights, the
@@ -205,7 +206,8 @@ inline sm::ModelSpec describe_loaded(const loader::Loaded& L, bool mtp_on = true
     c.read_beside = true;
     c.keep_read = true;
     c.layer_pause = true;
-    c.images = false;   // N1.6: the Pixtral tower rides the external vision process, wired there
+    c.images = false;   // the vision fact: describe() turns it on when cfg.mmproj names a readable mmproj
+                        // (host-pictures-141 step 2; N1.6's external-tower note is the card path's follow-up)
     c.kv_host_tier = true;
     c.parallel = {sm::ParallelMode::layer_split, sm::ParallelMode::cpu_lane};
     if (ls.mtp) c.drafts = {sm::DraftKind::mtp};
@@ -307,6 +309,22 @@ inline sm::ModelSpec describe(const sm::ModelConfig& cfg) {
         }
         sm::ModelSpec s = describe_loaded(L, cfg.drafter, cfg.drafter || cfg.lookup, why.empty() ? &pl : nullptr);
         if (!cfg.drafter) s.caps.drafts.clear();   // the drafter off: its parts left the layout above
+        // host-pictures-141 step 2: the vision fact - the published mmproj's geometry sizes the loan and
+        // the tokens-per-picture rule (the seat's contract); absent or unreadable: the family serves no
+        // pictures and the host's handshake reports images off (bind refuses a file that is there but
+        // broken, by name)
+        if (!cfg.mmproj.empty()) {
+            std::string verr;
+            uint64_t peak = 0;
+            int tokens = 0;
+            if (mmproj_facts(cfg.mmproj, peak, tokens, verr) && peak > 0 && tokens > 0) {
+                s.caps.images = true;
+                sm::VisionSpec v;
+                v.peak_bytes = peak;
+                v.tokens_per_picture = tokens;
+                s.vision = v;
+            }
+        }
         if (why.empty()) {
             s.placement = placement_report(pl, costs, L.geo, cfg.max_context > 0 ? cfg.max_context : L.geo.context);
         } else {

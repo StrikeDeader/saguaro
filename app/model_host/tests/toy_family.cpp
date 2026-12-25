@@ -1,14 +1,18 @@
 // app/model_host/tests/toy_family.cpp - the toy family (toy_family.hpp has the contract it checks).
 #include "toy_family.hpp"
 
+#include "saguaro/sched/img1.hpp"
+
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <thread>
 
 namespace toy {
 
 namespace sm = saguaro::model;
+namespace sv = saguaro::sched;
 
 uint64_t mix(uint64_t h, int32_t tok) {
     h ^= (uint64_t) (uint32_t) tok + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
@@ -29,6 +33,100 @@ std::vector<int32_t> toy_greedy(const std::vector<int32_t>& prompt, int n, int32
         h = mix(h, t);
     }
     return out;
+}
+
+// ---- the synthetic tower (host-pictures-141) ---------------------------------------------------------------------
+
+SyntheticTower::SyntheticTower(int n_embd, int tokens_per_picture, uint64_t loan)
+    : n_embd_(n_embd), tokens_(tokens_per_picture), loan_(loan) {}
+
+namespace {
+// The blob's picture i's pixels (the tower reads them; the host reads the headers alone).
+bool read_pixels(const std::string& path, int index, std::vector<uint8_t>& rgb, std::string& err) {
+    std::vector<sv::Img1Header> heads;
+    if (!sv::img1_headers(path, heads, err)) return false;
+    if (index < 0 || index >= (int) heads.size()) {
+        err = "toy: no picture " + std::to_string(index);
+        return false;
+    }
+    long off = 8;   // magic + count
+    for (int i = 0; i < index; ++i) off += 16 + (long) heads[i].width * heads[i].height * 3;
+    off += 16;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        err = "toy: the picture file cannot be opened: " + path;
+        return false;
+    }
+    struct Close {
+        FILE* f;
+        ~Close() { std::fclose(f); }
+    } close{f};
+    std::fseek(f, off, SEEK_SET);
+    rgb.resize((size_t) heads[index].width * heads[index].height * 3);
+    if (!rgb.empty() && std::fread(rgb.data(), 1, rgb.size(), f) != rgb.size()) {
+        err = "toy: the picture's pixels are short";
+        return false;
+    }
+    return true;
+}
+
+void write_sve1(FILE* f, int n_tokens, int n_embd, const std::vector<uint8_t>& rgb, int which) {
+    // the rows: a deterministic fold of the picture's pixels (FNV-1a) - the answer changes when a picture
+    // does, and the same picture twice gives the same rows
+    uint64_t h = 1469598103934665603ull;
+    for (uint8_t b : rgb) {
+        h ^= b;
+        h *= 1099511628211ull;
+    }
+    const int32_t head[5] = {sv::kSve1Magic, n_tokens, n_tokens, 1, n_embd};
+    std::fwrite(head, 4, 5, f);
+    std::vector<float> rows((size_t) n_tokens * n_embd);
+    for (int r = 0; r < n_tokens; ++r)
+        for (int e = 0; e < n_embd; ++e) {
+            const int k = r * n_embd + e;
+            rows[k] = (float) (((h >> (k % 56)) ^ (uint64_t) (which * 131 + r * 17 + e)) & 0xFF) / 255.0f;
+        }
+    std::fwrite(rows.data(), 4, rows.size(), f);
+}
+}  // namespace
+
+bool SyntheticTower::encode(const std::string& blob, const std::string& out, std::string& err) {
+    ++encodes_;
+    if (!fail_msg.empty()) {
+        err = fail_msg;
+        return false;
+    }
+    if (hold_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(hold_ms));
+    if (gate.load() && !gate_open.load()) {   // the test holds the encode until it releases it
+        for (int i = 0; i < 3000 && gate.load() && !gate_open.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (gate.load() && !gate_open.load()) {
+            err = "toy: the encode's gate never opened";
+            return false;
+        }
+    }
+    std::vector<sv::Img1Header> heads;
+    if (!sv::img1_headers(blob, heads, err)) return false;
+    FILE* f = std::fopen(out.c_str(), "wb");
+    if (!f) {
+        err = "toy: the answer file cannot be written: " + out;
+        return false;
+    }
+    struct Close {
+        FILE* f;
+        ~Close() { std::fclose(f); }
+    } close{f};
+    const int write_n = (int) heads.size() - drop_records;
+    for (int i = 0; i < write_n; ++i) {
+        std::vector<uint8_t> rgb;
+        if (!read_pixels(blob, i, rgb, err)) return false;
+        write_sve1(f, tokens_, n_embd_, rgb, i);
+    }
+    return true;
+}
+
+SyntheticTower* synth_tower(sm::Model& m) {
+    return static_cast<SyntheticTower*>(m.tower());
 }
 
 namespace {
@@ -71,8 +169,12 @@ private:
 
 class ToyModel final : public sm::Model {
 public:
-    // pack "toy-slow": every decode step takes 3 ms (a row the tests can catch while it decodes)
-    explicit ToyModel(const sm::ModelConfig& cfg) : drafter_(*this), slow_(cfg.pack.find("slow") != std::string::npos) {}
+    // pack "toy-slow": every decode step takes 3 ms (a row the tests can catch while it decodes);
+    // pack "toy-pic" (or "toy-slow-pic"): the family's synthetic tower (host-pictures-141)
+    explicit ToyModel(const sm::ModelConfig& cfg)
+        : drafter_(*this),
+          tower_(cfg.pack.find("pic") != std::string::npos ? std::make_unique<SyntheticTower>() : nullptr),
+          slow_(cfg.pack.find("slow") != std::string::npos) {}
     sm::Status bind(const BindInput&) override {
         bound_ = true;
         return {};
@@ -141,6 +243,19 @@ public:
         if (!bound_) return sm::Status::fail("toy: not bound");
         float* out = ctx.logits ? const_cast<float*>(ctx.logits->rows) : nullptr;
         ++prefills;
+        // (host-pictures-141: the read's pictures' rows, as the host handed them - the test checks the
+        //  places, the counts and the bits; the toy's own math never reads them, exactly as a family's
+        //  embedding lookup is the part the rows replace)
+        if (!ctx.pictures.empty()) {
+            PicSeen s;
+            s.count = (int) ctx.pictures.size();
+            for (const sm::PictureRows& p : ctx.pictures) {
+                s.spans.push_back({p.pos, p.n});
+                s.n_embd = p.n_embd;
+                for (int64_t i = 0; i < p.n * p.n_embd; ++i) s.row_sum += p.rows[i];
+            }
+            pic_log.push_back(std::move(s));
+        }
         return run(row, chunk, out, false, false);
     }
 
@@ -171,15 +286,26 @@ public:
     }
 
     sm::spec::ModelDrafter* drafter() override { return &drafter_; }
+    sm::vision::Tower* tower() override { return tower_.get(); }   // (host-pictures-141: null without "pic")
 
     int prefills = 0, steps = 0, max_rows = 0;
+    std::vector<PicSeen> pic_log;   // every prefill that carried pictures (host-pictures-141)
 
 private:
     ToyDrafter drafter_;
+    std::unique_ptr<SyntheticTower> tower_;
     bool slow_ = false;
     int calls_ = 0;
     bool bound_ = false;
 };
+
+}  // namespace
+
+std::vector<PicSeen>& pic_log_of(sm::Model& m) {
+    return dynamic_cast<ToyModel&>(m).pic_log;
+}
+
+namespace {
 
 sm::Status ToyDrafter::propose(std::span<const sm::spec::DraftReq> reqs, sm::spec::DraftOut& out) {
     for (size_t i = 0; i < reqs.size(); ++i) {
@@ -212,6 +338,15 @@ sm::ModelSpec describe(const sm::ModelConfig& cfg) {
     s.info.vocab = kVocab;
     s.info.layers = 1;
     s.caps.drafts = {sm::DraftKind::mtp};
+    // (host-pictures-141: the "pic" pack's family declares its tower - the loan the planner counts and
+    //  the tokens-per-picture rule; the same numbers the SyntheticTower answers)
+    if (cfg.pack.find("pic") != std::string::npos) {
+        s.caps.images = true;
+        sm::VisionSpec v;
+        v.peak_bytes = 1u << 20;
+        v.tokens_per_picture = 4;
+        s.vision = v;
+    }
     s.must.push_back(sm::WeightGroup{"none", 0, "f32", {0, 1}});
     sm::StatePart cells;
     cells.name = "cells";

@@ -179,15 +179,24 @@ uint64_t Store::fixed_past(int dev, uint64_t more) const {
     return have > booked ? have - booked : 0;
 }
 
-Match Store::match(std::span<const int32_t> prompt, int64_t hint) const {
+Match Store::match(std::span<const int32_t> prompt, int64_t hint, std::span<const uint64_t> img_keys) const {
     Match best;
     bool best_hint = false;
     uint64_t best_stamp = 0;
     auto starts = [&](const std::vector<int32_t>& h) {
         return !h.empty() && h.size() < prompt.size() && std::equal(h.begin(), h.end(), prompt.begin());
     };
+    // (host-pictures-141 step 4) a record's pictures are its state's: its keys must be a prefix of the
+    // request's, or the request's pictures are not the ones its state was read from - another chat.  A
+    // file-tier record's keys are not in memory (the index reads the header only): it passes here, and the
+    // caller re-checks once the file is resident (its read loads the keys)
+    auto keys_ok = [&](const Record* r) {
+        if (r->tier == Tier::file) return true;
+        return r->img_keys.size() <= img_keys.size() &&
+               std::equal(r->img_keys.begin(), r->img_keys.end(), img_keys.begin());
+    };
     for (Record* r : recs_) {
-        if (r->busy || r->root) continue;
+        if (r->busy || r->root || !keys_ok(r)) continue;
         int64_t len = 0;
         bool ck = false;
         if (starts(r->fed)) len = (int64_t) r->fed.size();
@@ -514,6 +523,8 @@ std::vector<Piece> Store::pieces_of(const Record& r) const {
     }
     u64(r.ckpt_fixed.size());
     for (const auto& b : r.ckpt_fixed) u64(b.size()), own(b.data(), b.size());
+    u64(r.img_keys.size());   // (last: a file from before them just ends here)
+    for (uint64_t k : r.img_keys) u64(k);
     return out;
 }
 
@@ -731,6 +742,7 @@ bool Store::unslide(Record& r, int64_t pos, std::string& err) {
 void Store::restart(Record& r) {
     claim(r);
     r.fed.clear();
+    r.img_keys.clear();
     r.ckpt_tokens.clear();
     r.ckpt_fixed.clear();
     if (r.tier != Tier::device) return;
@@ -954,6 +966,7 @@ bool Store::service(size_t budget) {
                 r->parked = std::move(got->second);
                 r->ckpt_tokens = std::move(got->first.ckpt_tokens);   // the file's checkpoint comes back with it
                 r->ckpt_fixed = std::move(got->first.ckpt_fixed);
+                r->img_keys = std::move(got->first.img_keys);   // (load_dir reads the header only)
                 r->tier = Tier::host;
                 r->dirty = false;   // (the file stays until a save replaces it)
                 ++stats_.loads;
@@ -1048,6 +1061,21 @@ bool Store::read_file(const std::string& path, Record& r, bool header_only, std:
         err = "conv: " + path + " is truncated or does not match the model's state parts";
         r.ckpt_fixed.clear();
         return false;
+    }
+    // (host-pictures-141 step 4) the record's picture keys, last: a file saved before them ends after the
+    // checkpoint's parts and takes none (the token match alone, as before).  A count the file does not
+    // carry, or keys it truncates, takes none the same way - never a corrupt read
+    uint64_t nk = 0;
+    if (get_u64(in, nk) && nk <= left() / 8) {
+        r.img_keys.resize((size_t) nk);
+        for (uint64_t& k : r.img_keys) {
+            if (!get_u64(in, k)) {
+                r.img_keys.clear();
+                break;
+            }
+        }
+    } else {
+        r.img_keys.clear();
     }
     return true;
 }

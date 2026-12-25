@@ -320,40 +320,8 @@ bool dev_upload(const Weights& src, DevWeights& dst, uint8_t* room, std::string&
 
 // ---------------------------------------------------------------- the encode
 
-size_t room_for(const Geo& geo, int width, int height) {
-    if (!geo.valid()) return 0;   // (a degenerate hand-built geometry: patch or merge 0)
-    const int64_t factor = geo.factor();
-    if (width <= 0 || height <= 0 || width % factor != 0 || height % factor != 0) return 0;
-    const int64_t ps = geo.patch;
-    const int64_t ph = height / ps;
-    const int64_t pw = width / ps;
-    const int64_t n = ph * pw;
-    const int64_t d = geo.n_embd;
-    const int64_t hd = geo.d_head;
-    const int64_t f = geo.n_ff;
-    const int64_t merge = geo.merge;
-    const int64_t nm = (ph / merge) * (pw / merge);
-    auto fl = [](int64_t x) -> size_t { return static_cast<size_t>(x) * sizeof(float); };
-    size_t n_bytes = 0;
-    n_bytes += fl(n * geo.patch_in());                 // the patch matrix
-    n_bytes += fl(n * d);                              // x
-    n_bytes += fl(n * d);                              // h
-    n_bytes += fl(n * d);                              // q
-    n_bytes += fl(n * d);                              // k
-    n_bytes += fl(n * d);                              // v
-    n_bytes += fl(n * d);                              // attn
-    n_bytes += fl(n * d);                              // proj
-    n_bytes += fl(n * f);                              // gate
-    n_bytes += fl(n * f);                              // up
-    n_bytes += fl(n * (hd / 2) * 2);                   // the rotary's cos and sin (the bump's own size: hd / 2 a side)
-    // no scores region: the attention kernel recomputes its dots per pass and stages nothing (attn_kernel)
-    if (merge > 1) {
-        n_bytes += fl(nm * d * merge * merge);         // the merger's unfold
-        n_bytes += fl(nm * d);                         // the merger's output
-    }
-    n_bytes += fl(nm * geo.n_out);                     // the adapter's middle
-    return n_bytes;
-}
+// (room_for moved to pixtral.hpp as an inline - host-pictures-141 step 2: the CPU build's seat adapter
+// reads the same loan figure the device encode's scratch is sized by.)
 
 bool encode_device(const DevWeights& w, const Geo& geo, const float* d_chw, int width, int height, float* d_rows,
                    void* stream, std::string& err) {

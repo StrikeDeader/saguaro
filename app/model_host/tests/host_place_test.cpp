@@ -605,6 +605,36 @@ void budget_floor() {
     CHECK(u.quiet(3, 600) == 400 && cache == 900, "past the load: idle room goes to the cache");
     CHECK(u.make_room(3, 600, 900, false) == 900 && cache == 0 && !u.floor_hits, "past the load: and all of it comes back");
 }
+
+// host-pictures-141 step 3: the vision loan is booked in the per-card demand too - a spec whose family
+// declares a tower carries its peak into the plan (D-031: the planner counts it into the first card's must
+// and the K/V guarantee yields to it); a spec without one books none
+void vision_loan_cases() {
+    sm::ModelSpec vis;
+    vis.info.family = "pic-test";
+    vis.info.vocab = 64;
+    sm::Placement pl;
+    pl.layout = "single";
+    sm::DevicePlace dp;
+    dp.dev = 0;
+    dp.weight_bytes = 1024;
+    pl.devices.push_back(dp);
+    vis.placement = pl;
+    sm::VisionSpec v;
+    v.peak_bytes = 4096;
+    v.tokens_per_picture = 4;
+    vis.vision = v;
+    mem::ModelDemand d;
+    const std::string w = app::card_demand(vis, {0}, 2, 4, &d, 64);
+    CHECK(w.empty(), "the minimal spec places: %s", w.c_str());
+    CHECK(d.vision_loan_bytes == 4096, "the loan is booked in the card demand (%llu)",
+          (unsigned long long) d.vision_loan_bytes);
+    vis.vision.reset();
+    mem::ModelDemand d2;
+    app::card_demand(vis, {0}, 2, 4, &d2, 64);
+    CHECK(d2.vision_loan_bytes == 0, "a family without a tower books no loan");
+}
+
 }  // namespace
 
 int main() {
@@ -616,6 +646,7 @@ int main() {
         glimmer_cases();
         toy_cases();
         window_cases();
+        vision_loan_cases();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         ++g_fail;

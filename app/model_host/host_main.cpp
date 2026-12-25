@@ -70,7 +70,7 @@ uint64_t total_ram_bytes() {
 }
 
 struct Args {
-    std::string family, pack, session_dir, mode = "serve", layout, mtp;
+    std::string family, pack, session_dir, mode = "serve", layout, mtp, mmproj;
     std::string settings_file;   // --settings-file <config>: the config's keys are the defaults (PLAN-model-host-plan-141)
     std::vector<int> devices{0}, numa;
     std::vector<std::pair<int, int>> p2p;
@@ -99,7 +99,8 @@ std::vector<int> ints(const std::string& s) {
 
 int usage() {
     std::fprintf(stderr,
-                 "usage: saguaro-model --pack <gguf> [--mtp <gguf>] [--family <name>] [--devices 0] [--parallel N] "
+                 "usage: saguaro-model --pack <gguf> [--mtp <gguf>] [--mmproj <gguf>] [--family <name>] "
+                 "[--devices 0] [--parallel N] "
                  "[--max-context N] [--chunk N] [--draft D] [--cells N] [--session-dir D] [--resident N] "
                  "[--prompt-cache-root N] [--decode-share X] [--save-delay S] [--session-keep-free-gb N] "
                  "[--keep N] [--kv-window N] [--numa 0,0,1,1] [--p2p 0-1,2-3|none] [--layout <row>] "
@@ -122,6 +123,7 @@ bool parse(int argc, char** argv, Args& a) {
         if (k == "--family") a.family = next();
         else if (k == "--pack") a.pack = next();
         else if (k == "--mtp") a.mtp = next();
+        else if (k == "--mmproj") a.mmproj = next();
         else if (k == "--devices") a.devices = ints(next());
         else if (k == "--numa") a.numa = ints(next());
         else if (k == "--layout") a.layout = next();
@@ -248,6 +250,7 @@ std::string settings_seed(Args& a, const std::string& path) {
     err = str("family", a.family);
     if (err.empty()) err = str("pack", a.pack);
     if (err.empty()) err = str("mtp_pack", a.mtp);
+    if (err.empty()) err = str("mmproj", a.mmproj);
     if (err.empty()) err = str("layout", a.layout);
     if (err.empty()) err = str("session_dir", a.session_dir);
     if (!err.empty()) return err;
@@ -410,6 +413,11 @@ mem::ModelDemand demand_of(const sm::ModelSpec& s, int rows, int width) {
     d.overhead_device_bytes = fixed * (uint64_t) rows +
                               (uint64_t) rows * (uint64_t) width * (uint64_t) std::max<int64_t>(1, s.info.vocab) * 4;
     if (s.scratch) d.overhead_device_bytes += s.scratch(sm::StepShape{rows, width});
+    // host-pictures-141 step 3: the tower's loan is booked in the plan (D-031) - the planner counts it into
+    // must (the first card's line) and the K/V guarantee yields to it.  Q9: the weights stay in the tower's
+    // own RAM and go to the card per encode; only the activations are a loan, and between encodes none
+    // exists (the room is the expert cache's)
+    if (s.vision) d.vision_loan_bytes = s.vision->peak_bytes;
     return d;
 }
 
@@ -676,6 +684,9 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         std::error_code ec;
         if (std::filesystem::is_regular_file(side, ec)) cfg.mtp_pack = side.string();
     }
+    // the vision tower's mmproj (host-pictures-141 step 2): by name only - the catalog's pin, written into the
+    // host's config by setup; empty: the family has no tower to load and its vision fact is off
+    cfg.mmproj = a.mmproj;
     cfg.max_context = a.max_context;
     cfg.devices = a.devices;
     cfg.parallel = a.parallel;
@@ -727,9 +738,16 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     // ---- the wire 3 session
     serve::FrameIO io(0, maya::platform::protocol_fd());
     serve::EngineServer es(io);
+    // (host-pictures-141 step 1: the family is described before the handshake so the announcement
+    //  carries the pictures' fact - caps images=1 when the family's spec declares a vision tower;
+    //  serve/model_host.py reads it, and the server sends picture requests only to a host that
+    //  said it serves them.  describe() is total - it lands an empty spec on a pack that will not
+    //  declare, and bind() names the error below, as before)
+    sm::ModelSpec spec = fam ? fam->describe(cfg) : sm::ModelSpec{};
     wire::Kv caps;
     caps["batch"] = vint(1);
     caps["host"] = vstr("saguaro-model");
+    caps["images"] = vint(spec.vision ? 1 : 0);
     wire::Kv settings;
     if (!es.handshake(fam ? fam_name : std::string("none"), MAYA_VERSION, "saguaro-model", caps, settings, err)) {
         std::fprintf(stderr, "[host] %s\n", err.c_str());
@@ -739,7 +757,6 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         es.fatal(err);
         return 1;
     }
-    sm::ModelSpec spec = fam->describe(cfg);
     const int64_t ctx = a.max_context > 0 ? a.max_context : spec.info.trained_context;
     std::fprintf(stderr, "[host] %s (%s): vocab %lld, context %lld, %zu state parts, %d rows, draft %d\n",
                  fam_name.c_str(), spec.info.name.c_str(), (long long) spec.info.vocab, (long long) ctx,

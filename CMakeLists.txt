@@ -3756,7 +3756,8 @@ if(MAYA_BUILD_TESTS)
   # the toy family (app/model_host/tests): the loop's CPU tests, on the host seat and on the device seat over
   # gpu::fake, and `saguaro-model-toy` for the server's end-to-end test (serve/test_model_host.py)
   add_library(saguaro_toy_family STATIC app/model_host/tests/toy_family.cpp)
-  target_include_directories(saguaro_toy_family PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_include_directories(saguaro_toy_family PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                             ${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/include)
   target_link_libraries(saguaro_toy_family PUBLIC maya_sample maya_mem_planner maya_exec_choose PRIVATE maya_warnings)
   add_executable(saguaro-model-toy app/model_host/tests/toy_main.cpp)
   target_link_libraries(saguaro-model-toy PRIVATE saguaro_host saguaro_toy_family maya_warnings)
@@ -3774,6 +3775,15 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(scheduler_replay_test PRIVATE saguaro_host saguaro_toy_family maya_warnings)
   add_test(NAME scheduler_replay_test COMMAND scheduler_replay_test)
   set_tests_properties(scheduler_replay_test PROPERTIES TIMEOUT 120 LABELS host)
+  # host-pictures-141 step 1: the picture step over the toy family's synthetic tower - the request's IMG1
+  # blob encoded by the tower, the rows at the image tokens' places in every read path (first read, beside
+  # other chats, resumed and saved, two at once), a text answer running beside an encode, the refusals.
+  add_executable(host_pictures_test app/model_host/tests/host_pictures_test.cpp runtime/mem/src/part_memory_device.cpp
+                                runtime/mem/src/backend_cuda.cpp)
+  target_include_directories(host_pictures_test PRIVATE src/gpu/fake/compat src/gpu/fake)
+  target_link_libraries(host_pictures_test PRIVATE saguaro_host saguaro_toy_family maya_gpu_fake maya_warnings)
+  add_test(NAME host_pictures_test COMMAND host_pictures_test)
+  set_tests_properties(host_pictures_test PROPERTIES TIMEOUT 300 LABELS host)
   # the device set: the families' placement reports, the per-card plan, a refusal, the parts on their cards (gpu::fake)
   add_executable(host_place_test app/model_host/tests/host_place_test.cpp runtime/mem/src/part_memory_device.cpp
                                  runtime/mem/src/backend_cuda.cpp)
@@ -3805,13 +3815,13 @@ if(MAYA_BUILD_TESTS)
     add_executable(saguaro-model-fake app/model_host/tests/fake_main.cpp runtime/mem/src/part_memory_device.cpp
                    runtime/mem/src/backend_cuda.cpp models/nemochonk/model/nc_dev.cpp models/nemochonk/model/nc_state.cpp
                    models/nemochonk/model/nc_model.cpp models/nemochonk/model/nc_experts.cpp
-                   models/nemochonk/model/nc_graph.cpp models/nemochonk/model/nc_ops_cpu.cpp
-                   models/nemochonk/model/register.cpp)
+                   models/nemochonk/model/nc_graph.cpp models/nemochonk/model/nc_vision.cpp
+                   models/nemochonk/model/nc_ops_cpu.cpp models/nemochonk/model/register.cpp)
     target_compile_definitions(saguaro-model-fake PRIVATE NEMOCHONK_MODEL_GPU=1 NEMOCHONK_MODEL_FAKE=1)
     target_include_directories(saguaro-model-fake PRIVATE src/gpu/fake/compat src/gpu/fake ${CMAKE_CURRENT_SOURCE_DIR}/models
                                ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
     target_link_libraries(saguaro-model-fake PRIVATE saguaro_host maya_gpu_fake glimmer_model nemochonk_mtp nemochonk_kernels nemochonk_moe
-                          maya_artifact maya_sample maya_mem_planner maya_exec_comm maya_warnings)
+                          nemochonk_vision maya_artifact maya_sample maya_mem_planner maya_exec_comm maya_warnings)
   endif()
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)

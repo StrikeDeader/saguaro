@@ -85,10 +85,10 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve import admin, auth, driver, ds4_vision, errors, expert_counters, families, file_cache, gpu_map, hy4_vision, logctx, loop_guard, mem_ledger, mm3_vision, model_api, model_pull, models, quality, ranks, savings, turbo_live, turn_record, vision_scale  # noqa: E402
+from serve import admin, auth, driver, ds4_vision, errors, expert_counters, families, file_cache, gpu_map, hy4_vision, img1, logctx, loop_guard, mem_ledger, mm3_vision, model_api, model_pull, models, quality, ranks, savings, turbo_live, turn_record, vision_scale  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402  (batch-logit-bias: the slot's count bound)
 from serve.gpu_map import nvml_pids  # noqa: E402  (P11 server split: moved to gpu_map.py)
-from serve.families import glimmer, mistral5, qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing, Glimmer's ATEM piece, NemoChonk's piece)
+from serve.families import glimmer, mistral5, nemochonk, qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing, Glimmer's ATEM piece, NemoChonk's piece and its picture facts)
 from serve.httpserver import BadBody, Server, _backlog  # noqa: E402  (P11 server split F: Server, BadBody and _backlog moved to serve/httpserver.py - ARCH-16's "serve/http.py" line, renamed off http.py so it stops shadowing the stdlib http package when the server runs as a script)
 from serve import queues as srv_queue  # noqa: E402  (P11 server split part D: serve/queues.py - rank order, heartbeats; the plan's serve/queue.py name would shadow the stdlib queue for the file's script runs)
 import build_stamp  # noqa: E402  tools/build_stamp.py: the engine build stamp /health shows (PLAN-build-stamp-1310)
@@ -3309,7 +3309,8 @@ def exit_release_s(pid: int) -> float:
     return QE.release_budget_s(QE.process_rss_bytes(pid))
 
 
-PICTURE_DIR_PREFIXES = ("saguaro-vision-", "saguaro-ds4-pictures-", "saguaro-hy4-pictures-", "saguaro-mm3-pictures-")
+PICTURE_DIR_PREFIXES = ("saguaro-vision-", "saguaro-ds4-pictures-", "saguaro-hy4-pictures-", "saguaro-mm3-pictures-",
+                        "saguaro-host-pictures-")   # (host-pictures-141: the model host's IMG1 blobs)
 PICTURE_DIR_PID = ".saguaro-pid"       # the server that owns the folder (a second server running at once keeps its own)
 
 
@@ -7082,7 +7083,27 @@ class Service:
         if isinstance(self.vision, mm3_vision.Vision) and any(kind == "video" for kind, _ in media):
             raise ValueError(("Hy4-flash" if isinstance(self.vision, hy4_vision.Vision) else "MiniMax-M3.1")
                              + " reads pictures, not videos")
-        if images and isinstance(self.vision, ENGINE_VISION):
+        if images and getattr(self.engine, "images", False):
+            # host-pictures-141 step 2: the model host's family tower reads the pictures itself (the seat's
+            # encode).  The server decodes them (serve/families/nemochonk.py over serve/preprocess.py's base),
+            # swaps each template marker for the picture's image tokens, and writes the IMG1 blob
+            # (serve/img1.py) with each picture's start; the driver sends the blob's path as the request's
+            # embeddings (the host's bgeni).  The blob goes with the request: run()'s finally unlinks it.
+            if any(kind == "video" for kind, _ in media):
+                raise ValueError(f"{self.model} on the model host reads pictures, not videos")
+            pics = nemochonk.prepare_pictures(self, images)
+            # (host-pictures-141 step 4) each picture's key: the first 64 bits of the hash of its prepared
+            # pixels - the bytes the tower reads, so two sources that decode to the same picture carry the
+            # same key, and a key fits the host's uint64 (its wire takes at most 16 hex chars per key).
+            # The drivers send them as the request's strata_img_keys, and the host's store matches a record
+            # only while its own keys are a prefix of these: a changed picture is another chat (QFN #2228 / #36)
+            given["_img_keys"] = [hashlib.sha256(p.rgb).hexdigest()[:16] for p in pics]
+            ids, starts = nemochonk.expand_ids(self, ids, pics)
+            d = getattr(self, "host_pics_dir", None)
+            if d is None:
+                d = self.host_pics_dir = picture_dir("saguaro-host-pictures-")
+            self.embeddings.path = str(img1.write(d / f"req-{uuid.uuid4().hex[:12]}.img1", pics, starts))
+        elif images and isinstance(self.vision, ENGINE_VISION):
             # DeepSeek: the engine encodes the pictures itself; each placeholder the template wrote (user text's are
             # plain text, see render_ids) becomes its picture's span, the resized pixels go in the GENI file
             pics = []
@@ -7096,6 +7117,14 @@ class Service:
             self.embeddings.path = self.vision.write(self.vision.dir / f"req-{uuid.uuid4().hex[:12]}.dsi", pics,
                                                      starts)
         elif media:
+            if hasattr(self.engine, "images"):
+                # (host-pictures-141 step 2: the model host without the family's mmproj - its config names no
+                # tower to read, so the request is refused by name before anything is sent)
+                if any(kind == "video" for kind, _ in media):
+                    raise ValueError(f"{self.model} on the model host reads pictures, not videos")
+                raise ValueError(f"{self.model} on the model host serves no pictures (its config names no mmproj "
+                                 "file), so it cannot read images or videos: send the request without them "
+                                 "(describe the picture in text instead)")
             if self.vision is None and getattr(self.template, "hy4", False):
                 # (--vision off, a pack without the mmproj file, or no room for a picture: the engine's start says)
                 raise ValueError(f"{HY4_TEXT_ONLY} reads text only, so it cannot read images or videos: send the "
@@ -8952,6 +8981,8 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             sampling["_gen_tail"] = kw["_gen_tail"]        #  reply's opening and the turn's messages are this
         if kw.get("_turn") is not None:                    #  round's, not the first one's: the engine must
             sampling["_turn"] = kw["_turn"]                #  remember each round's own turn, not round 1's)
+        if kw.get("_img_keys"):                            # (host-pictures-141 step 4) the pictures' keys -
+            sampling["strata_img_keys"] = kw["_img_keys"]  #  the conversation's identity (QFN #2228's seam)
     yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
 
 

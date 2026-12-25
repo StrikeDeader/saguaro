@@ -23,6 +23,7 @@
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/model/model.hpp"
 #include "saguaro/sample/picker.hpp"
+#include "saguaro/sched/img1.hpp"
 #include "saguaro/sample/sampler.hpp"
 
 #include "saguaro/sched/draft_width.hpp"
@@ -30,12 +31,15 @@
 
 #include <algorithm>
 #include <functional>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -80,6 +84,15 @@ struct Submit {
     int64_t hint = 0;            // the server's conversation id (a display key; never the match)
     int rank = 5;
     uint64_t seq = 0;            // the loop's arrival order (set by submit(): a cancel ends only what came before it)
+    std::string pictures;        // the wire's bgeni `file`: the request's IMG1 blob's path (empty: a text
+                                 // request).  The host's picture step (host_loop.cpp) encodes it with the
+                                 // family's tower and the rows go in at the image tokens' places.
+    std::vector<uint64_t> img_keys;   // (host-pictures-141 step 4) the request's picture keys, in prompt
+                                      // order (the server's hash of each picture's prepared pixels - QFN
+                                      // #2228's img_keys): the conversation's identity - a record matches
+                                      // only while its own keys are a prefix of these, so a changed
+                                      // picture is another chat (conv::Store's match / Record::img_keys).
+                                      // Empty: a text request, or a client that sends none.
 };
 
 // The loop's outputs, in wire 3's words (the EngineServer writes them as frames; the tests record them).
@@ -159,6 +172,18 @@ private:
     using Clock = std::chrono::steady_clock;
     // opening: admitted, its conversation still to come (its file is being read, or memory for it is short)
     enum class Phase : uint8_t { opening, reading, decoding };
+    // One picture request's encode (the host's picture step): the IMG1 blob's path, the SVE1 answer's
+    // path the tower writes, and the completion the read waits on.  The encoder thread owns the job while
+    // it runs (the queue holds a shared_ptr); the row holds it too, and drops it (and the answer file) at
+    // finish / fail / a cancel - `abandoned` then stops the encoder before it writes.
+    struct PicJob {
+        std::string blob;   // the request's IMG1 blob (the wire's bgeni `file`)
+        std::string out;    // the tower's SVE1 answer's path (the host's temp folder)
+        std::atomic<bool> done{false};        // the encode ended (ok or not): set after err
+        std::atomic<bool> failed{false};      // the tower refused or failed: err says why
+        std::atomic<bool> abandoned{false};   // the row ended before the read: the encoder skips it
+        std::string err;                      // the tower's words (written before done / failed)
+    };
     struct Row {
         bool used = false;
         Submit req;
@@ -187,6 +212,13 @@ private:
         int64_t rounds = 0;
         DraftRates rates;           // the chat's recent acceptance by draft probability
         bool cancel = false;
+        // the picture step (host-pictures-141 step 1): a bgeni request's encode and, once the read has
+        // it, the rows built from the tower's answer (absolute positions - the IMG1 records' `start`)
+        std::shared_ptr<PicJob> pic;
+        std::vector<Img1Header> pic_heads;
+        bool pic_built = false;
+        std::vector<model::PictureRows> pic_rows;
+        std::vector<std::vector<float>> pic_bufs;
         int lane = -1;              // the step it is in
         uint64_t turn = 0;          // its last step: the group takes the chats that waited longest
         Clock::time_point t_submit, t_admit, t_first, t_read;   // t_read: its read's last call, or its start
@@ -239,6 +271,7 @@ private:
     void finish(Row& r, const char* why);
     void fail(Row& r, const std::string& msg, bool drop_conv);
     int effective_rank(const Pending& p, Clock::time_point now) const;
+    void find_state(Row& r);
     void keep_checkpoint(Row& r);
     bool emit(Row& r, int32_t tok);   // true when the reply ended at this token
     /// Every row's tokens: on the card where it can, else that row's logits are copied and picked here.  False: a copy failed.
@@ -247,6 +280,16 @@ private:
     bool device_lost();   // after a failed model call: does the head's device still answer a copy?
     void end_lost(const std::string& msg);
     double save_due();    // the turn saves that are due begin (the session dir); the seconds to the next one (< 0: none)
+    // The picture step (host-pictures-141 step 1): one encode at a time on its own thread, so a text
+    // answer keeps running beside an encode.  `encode_loop` is that thread; `pic_start` books an admitted
+    // picture request's encode; a read whose encode has not landed is skipped, never blocked on, and
+    // `pics_ready` ends the loop's wait.
+    void encode_loop();
+    void pic_start(Row& r);
+    void note_pictures(Row& r, int64_t end);
+    bool pic_build(Row& r, int64_t total, std::string& err);
+    bool pics_ready() const;
+    void pic_drop(Row& r);   // the row's encode's answer file gone (finish / fail / a cancel)
 
     model::Model& m_;
     model::ModelSpec spec_;
@@ -255,6 +298,7 @@ private:
     HostConfig cfg_;
     Events& ev_;
     model::spec::ModelDrafter* drafter_ = nullptr;
+    model::vision::Tower* tower_ = nullptr;   // the family's picture encoder (nullptr: no pictures)
     sample::Sampler sampler_;
     DraftWidth widths_{1, 1};
     int vocab_ = 0, max_width_ = 1;
@@ -283,6 +327,14 @@ private:
     Clock::time_point last_done_{};
     std::vector<float> window_host_;   // one row at a time, sized by the first that needs it
     std::vector<int32_t> hist_;   // penalty_rows' scratch
+
+    // the picture step's encoder thread (started at the first picture request, joined at the loop's end)
+    std::thread enc_th_;
+    std::mutex enc_mu_;
+    std::condition_variable enc_cv_;
+    std::deque<std::shared_ptr<PicJob>> enc_queue_;
+    bool enc_quit_ = false;
+    uint64_t enc_n_ = 0;          // the answer files' counter (the unique names)
 
     mutable std::mutex mu_;
     std::condition_variable cv_;

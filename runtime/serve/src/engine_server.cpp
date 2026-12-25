@@ -185,8 +185,49 @@ void EngineServer::reader(sched::HostLoop& loop) {
                 break;
             }
             const uint8_t kind = f.size() > 4 ? f[4] : 0;
-            if (kind == wire::Bgen::msg_kind) {
-                wire::Bgen b = wire::decode_bgen(f);
+            if (kind == wire::Bgen::msg_kind || kind == wire::Bgeni::msg_kind) {
+                // (host-pictures-141 step 1: bgeni is bgen's picture form - the same request with the
+                //  IMG1 blob's path; the host's picture step encodes it and the rows go in at the image
+                //  tokens' places, host_loop.cpp)
+                wire::Bgen b;
+                std::string pictures;
+                std::vector<uint64_t> img_keys;
+                if (kind == wire::Bgeni::msg_kind) {
+                    wire::Bgeni bi = wire::decode_bgeni(f);
+                    pictures = std::move(bi.file);
+                    b.slot = bi.slot;
+                    b.max_new = bi.max_new;
+                    b.rank = bi.rank;
+                    b.sampling = std::move(bi.sampling);
+                    b.conv = bi.conv;
+                    b.gt = bi.gt;
+                    b.tokens = std::move(bi.tokens);
+                    // (host-pictures-141 step 4) the request's picture keys, comma-joined hex in prompt
+                    // order (the server's hash of each picture's prepared pixels - QFN #2228's img_keys):
+                    // the conversation's identity (conv::Store's match).  A key that is not hex takes
+                    // none - the token match alone, as before (the server's own validation is the gate)
+                    if (b.sampling) {
+                        auto it = b.sampling->find("img_keys");
+                        if (it != b.sampling->end() && it->second.t == wire::Value::T::Str) {
+                            const std::string s = it->second.s;
+                            size_t i = 0;
+                            bool ok = !s.empty();
+                            while (ok && i <= s.size()) {
+                                const size_t j = s.find(',', i);
+                                const std::string part =
+                                    s.substr(i, j == std::string::npos ? std::string::npos : j - i);
+                                ok = !part.empty() && part.size() <= 16 &&
+                                     part.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
+                                if (ok) img_keys.push_back((uint64_t) std::strtoull(part.c_str(), nullptr, 16));
+                                if (j == std::string::npos) break;
+                                i = j + 1;
+                            }
+                            if (!ok) img_keys.clear();
+                        }
+                    }
+                } else {
+                    b = wire::decode_bgen(f);
+                }
                 const int slot = take_slot(b.slot);
                 if (slot < 0) {
                     io_.write(wire::encode_badm(wire::Badm{b.slot.value_or(-1), false, "busy"}));
@@ -199,6 +240,8 @@ void EngineServer::reader(sched::HostLoop& loop) {
                 s.params = params_from(b.sampling.value_or(wire::Kv{}), &s.stop);
                 s.hint = b.conv.value_or(0);
                 s.rank = b.rank.value_or(5);
+                s.pictures = std::move(pictures);
+                s.img_keys = std::move(img_keys);
                 loop.submit(std::move(s));
             } else if (kind == wire::Bstop::msg_kind) {
                 loop.cancel(wire::decode_bstop(f).slot);
@@ -210,8 +253,8 @@ void EngineServer::reader(sched::HostLoop& loop) {
             } else if (kind == wire::Quit::msg_kind) {
                 why_ = "quit";
                 break;
-            } else if (kind == wire::Gen::msg_kind || kind == wire::Geni::msg_kind || kind == wire::Bgeni::msg_kind) {
-                error("the model host takes bgen requests (no solo gen, no picture files yet)");
+            } else if (kind == wire::Gen::msg_kind || kind == wire::Geni::msg_kind) {
+                error("the model host takes bgen requests (no solo gen)");
             } else {
                 // vram_target / vlend / vreclaim / byield / stop: no give-way yet (the follow-up) - said, not refused
                 std::fprintf(stderr, "[host] wire: frame kind %d is not served by the model host yet\n", (int) kind);

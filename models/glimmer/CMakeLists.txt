@@ -170,7 +170,10 @@ endif()
 # IMG1 / SVE1 files.  Host code only: no ggml, no device, no fixtures.
 add_library(glimmer_vision vision/glm_vision.cpp)
 target_include_directories(glimmer_vision PUBLIC ${PROJECT_SOURCE_DIR}/models)
-target_link_libraries(glimmer_vision PRIVATE maya_warnings)
+# (host-pictures-141 step 1: vision/tower.hpp is the seat's definition now - include/saguaro/model/model.hpp -
+# so the library carries the seat's own include path and its headers' dependencies)
+target_link_libraries(glimmer_vision PUBLIC maya_artifact maya_exec_choose maya_mem_planner maya_sample
+                        PRIVATE maya_warnings)
 
 if(MAYA_BUILD_TESTS)
   # GL1.2's placement arithmetic (glm_place.hpp): the real 30B geometry on exec's fake topologies - the

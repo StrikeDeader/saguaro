@@ -163,6 +163,10 @@ inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>
                                            (uint64_t) std::max<int64_t>(1, s.info.vocab) * 4;
     }
     d.overhead_device_bytes = kCardMarginBytes;
+    // host-pictures-141 step 3: the tower's loan is booked in the plan (D-031) - the planner counts it into
+    // the first card's must and the K/V guarantee yields to it (Q9: the weights stay in the tower's RAM and
+    // go to the card per encode; only the activations are a loan)
+    if (s.vision) d.vision_loan_bytes = s.vision->peak_bytes;
     *out = std::move(d);
     return {};
 }

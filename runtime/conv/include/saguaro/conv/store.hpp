@@ -105,6 +105,13 @@ struct Record {
     bool root = false;               // a shared opening (see above): never a conversation, only copied from
     int64_t hint = 0;                // the server's conversation id (a display key only, LIFE-I5)
     std::vector<int32_t> fed;        // the tokens the state holds, position order
+    // (host-pictures-141 step 4) the pictures the state was read from, in prompt order: each one's key from
+    // the server (the hash of the picture's prepared pixels - QFN #2228's img_keys).  A record matches a
+    // request only while its keys are a prefix of the request's: a changed picture is another chat (the
+    // state after it was read from the old picture's rows, and the server re-sends every turn's pictures,
+    // so a true continuation always carries them).  Empty: a record from before the keys, or a text-only
+    // state - it matches as before (the token match alone).
+    std::vector<uint64_t> img_keys;
     std::vector<int32_t> ckpt_tokens;   // the reply-start checkpoint's prompt (empty: none)
     std::vector<std::vector<uint8_t>> ckpt_fixed;   // its fixed parts' bytes (spec order; empty for per-cell)
     Tier tier = Tier::device;
@@ -159,7 +166,10 @@ public:
     Store& operator=(const Store&) = delete;
 
     // The record an admission continues (idle records only), or none. Pure: nothing moves.
-    Match match(std::span<const int32_t> prompt, int64_t hint) const;
+    // `img_keys`: the request's picture keys (host-pictures-141 step 4; empty: a text request, or a client
+    // that sends none).  A record whose own keys are not a prefix of them does not match - its state was
+    // read from different pictures, so the request is another chat.
+    Match match(std::span<const int32_t> prompt, int64_t hint, std::span<const uint64_t> img_keys = {}) const;
     // A new conversation on the device tier at the initial capacity; null with `err` when the memory is not there.
     Record* create(int64_t hint, std::string& err);
     // Back onto the device tier (from host or file). False with `err`: a file that does not read is dropped; a
