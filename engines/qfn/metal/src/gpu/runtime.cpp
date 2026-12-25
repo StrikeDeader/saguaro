@@ -76,6 +76,7 @@ struct GraphExecImpl {
 };
 
 struct StreamImpl {
+    MTL::Fence* fence = nullptr;   // the buffers are untracked: Metal orders two encoders of the stream only by this
     MTL::CommandQueue* q = nullptr;
     MTL::CommandBuffer* cb = nullptr;
     MTL::ComputeCommandEncoder* enc = nullptr;
@@ -124,6 +125,7 @@ StreamImpl* make_stream() {
     s->q->addResidencySet(rt().rs);
     s->tl = rt().dev->newSharedEvent();
     s->tl->setSignaledValue(0);
+    s->fence = rt().dev->newFence();
     return s;
 }
 
@@ -163,10 +165,13 @@ MTL::CommandBuffer* open_cb(StreamImpl* s) {
     return s->cb;
 }
 void end_encoder(StreamImpl* s) {
-    if (s->enc) { s->enc->endEncoding(); s->enc = nullptr; }
+    if (s->enc) { s->enc->updateFence(s->fence); s->enc->endEncoding(); s->enc = nullptr; }
 }
 MTL::ComputeCommandEncoder* encoder(StreamImpl* s) {
-    if (!s->enc) s->enc = open_cb(s)->computeCommandEncoder();   // serial dispatch: each dispatch sees the last
+    if (!s->enc) {
+        s->enc = open_cb(s)->computeCommandEncoder();   // serial dispatch: each dispatch sees the last
+        s->enc->waitForFence(s->fence);
+    }
     return s->enc;
 }
 void flush(StreamImpl* s) {
@@ -203,7 +208,9 @@ Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n) {
     if (ad && as) {   // buffer to buffer: a blit, in stream order
         end_encoder(s);
         MTL::BlitCommandEncoder* b = open_cb(s)->blitCommandEncoder();
+    b->waitForFence(s->fence);
         b->copyFromBuffer(as->buf, os, ad->buf, od, n);
+        b->updateFence(s->fence);
         b->endEncoding();
         ++rt().stats.blits;
         return kSuccess;
@@ -225,7 +232,9 @@ Error encode_fill(StreamImpl* s, void* p, int value, size_t n) {
     check_purged(a, "fill");
     end_encoder(s);
     MTL::BlitCommandEncoder* b = open_cb(s)->blitCommandEncoder();
+    b->waitForFence(s->fence);
     b->fillBuffer(a->buf, NS::Range::Make(off, n), (uint8_t) value);
+    b->updateFence(s->fence);
     b->endEncoding();
     ++rt().stats.blits;
     return kSuccess;
@@ -511,6 +520,7 @@ Error stream_destroy(Stream s) {
     flush(s);
     wait_value(s->tl, s->submitted);
     s->tl->release();
+    s->fence->release();
     s->q->release();
     delete s;
     return kSuccess;
