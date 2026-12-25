@@ -149,6 +149,25 @@ class Turn3ReasoningPrefix(unittest.TestCase):
               f"(t1 checkpoint end: {len(ck1)}, t2 checkpoint end: {len(ck2)})")
         print(f"repro: t3 splice missed: {dict(self.turns.figures()['missed'])}")
 
+    def test_a_reply_cut_at_max_tokens_keeps_its_turn_end(self):
+        # the client sends the cut reply back word for word: the prompt is the template's own, its <|im_end|> included,
+        # so the turn after it still starts with what the engine holds
+        m = [{"role": "system", "content": SYS}, {"role": "user", "content": U1}]
+        held = None
+        for reply, ask in ((A1, U2), (A2, U3), (A1, U2)):
+            ids, said = self._prepare(m)
+            self.assertEqual(said, "", "nothing to put back: the client's spelling is the engine's")
+            msgs, tools, kw = openai_to_messages({"messages": m, "max_tokens": 32000})
+            self.assertEqual(ids, self.svc.render_ids(msgs, tools, kw, ""))
+            if held is not None:
+                self.assertEqual(ids[:len(held)], held, "the slot's state is continued, not read again")
+            gen = self.tok.encode("</think>" + reply, parse_special=True)      # (cut: no <|im_end|>)
+            ids = ids + gen[:1]                                                # (the closed think block is the prompt's)
+            gen = gen[1:]
+            self.turns.remember(ids, gen, 0, msgs)
+            held = ids + gen[:-1]
+            m = m + [{"role": "assistant", "content": reply}, {"role": "user", "content": ask}]
+
 
 if __name__ == "__main__":
     unittest.main()

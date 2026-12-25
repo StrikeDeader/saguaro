@@ -7056,7 +7056,7 @@ class Service:
                 at = self._reply_index(messages)
                 head = self._turn_head(messages, at, tools, kwargs) if at is not None else None
                 if head is not None:
-                    spliced = turn_reuse.splice(messages, ids, head, at)
+                    spliced = turn_reuse.splice(messages, ids, head, at, self.stop_ids)
                     if spliced is not None and len(spliced[0]) != len(ids):
                         print(f"[saguaro] the reply the client sent back is the engine's own: {len(head)} tokens of its "
                               f"spelling set aside for the {spliced[1]} the engine wrote", flush=True)
