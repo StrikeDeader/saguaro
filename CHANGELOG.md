@@ -234,8 +234,8 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
 - **Muse Glimmer is several times faster.** Its weight products, output head and drafter now run on kernels made for each
   card: the T4's INT8 matrix units, the P40's INT8 dot products, the RX 9070 XT's own instructions. A decode step is
   prepared once and replayed, prompts are read 2,048 tokens at a time, and the next token is picked on the card. On
-  4 x T4 with Meta's Q4_K at the default sampling: one chat writes about 38 tokens a second, two chats 53 to 58 together,
-  four 84 to 88, eight about 90; a code answer without thinking ran at 62-64. An 8K prompt is read at about 1,150 tokens a
+  4 x T4 with Meta's Q4_K at the default sampling: one chat writes about 37 tokens a second, two chats 62 together,
+  four 80 (200 tokens each, prompt reads included); a code answer without thinking ran at 62-64. An 8K prompt is read at about 1,150 tokens a
   second. `SAGUARO_GLM_MMVQ=0` and `SAGUARO_GLM_GRAPHS=0` bring the old route back; the log says so at load.
 - **Muse Glimmer drafts as many tokens as pay off.** The number follows how many drafts hold and what a step costs, and the
   drafter rests while its drafts cost more than they win. `"draft_fixed": true` in the config keeps the fixed number.

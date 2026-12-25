@@ -5,9 +5,10 @@ text parameters, no experts, with a context of up to 1M tokens. It is new in 1.4
 the program `saguaro-model`.
 
 - **Text only for now.** The model itself can read pictures and video. Saguaro refuses them for this model.
-- **NVIDIA and AMD.** There is no Mac version.
-- **Speed so far,** on 4x Tesla T4 with the default file and sampling: about 38 tokens/s for one chat, 53 to 58
-  for two and 84 to 88 for four together (short runs, 1.4.1 in work). Tuning goes on.
+- **NVIDIA and AMD.** The engine runs on Apple Silicon too, but the setup does not offer it there yet. On an M2 Max it
+  wrote prose at 28.4 and code at 54.3 tokens/s, and read prompts at 108 tokens/s.
+- **Speed so far,** on 4x Tesla T4 with the default file and sampling: about 37 tokens/s for one chat,
+  62 for two and 80 for four together (200 tokens each, prompt reads included). Tuning goes on.
 - **An extra model.** It is no PC's default. Pick Muse Glimmer in the setup's model list, or run
   `./saguaro.sh --setup --model glimmer`.
 
@@ -70,6 +71,6 @@ is slower.
 ## Not supported yet
 
 - Pictures and video.
-- The Mac.
+- The setup on a Mac (see above).
 - Turbo.
 - `logit_bias`: a request that sets it is refused with a message.

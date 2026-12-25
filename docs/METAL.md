@@ -12,7 +12,8 @@ pictures (`vision-glm`, the image encoder, runs on the GPU too), and it drafts
 with the model's MTP block or the DFlash2 drafter (`--draft dflash2`) when that is faster on the Mac. One conversation at a time;
 its context menu stops at 131072, the length this engine is measured to (the CUDA / HIP one goes to 1M). The setup
 offers no model beyond the ones below: DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Hy4-Flash, Ling-3.2-air,
-ERNIE-5.5-Flash, NemoChonk and Muse Glimmer are NVIDIA / AMD only for now, and picking one stops the setup with that reason.
+ERNIE-5.5-Flash, NemoChonk and Muse Glimmer are set up on NVIDIA / AMD only for now, and picking one stops the setup with that
+reason. (Muse Glimmer's engine does run on Apple Silicon: [its page](models/glimmer.md).)
 
 Qwen3.8-Flash-Next runs on the Mac too, on `saguaro-qfn`'s Metal engine (`engines/qfn/metal`): the setup offers its
 two streaming quants (`gsq-iq3_s`, `ud-q4_k_xl` - the other three of them are NVIDIA / AMD only), with no picture tower

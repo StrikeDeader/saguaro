@@ -19,7 +19,7 @@
   One gaming GPU or a multi-card server: what doesn't fit on the cards runs from RAM and SSD. Your AI, fully local.
 </p>
 
-<p align="center"><sub>The two new models in 1.4.0 are Mistral 5's 95B mixture-of-experts and Meta's dense 30B: text only, on NVIDIA and AMD, not the Mac. On 4x Tesla T4 NemoChonk Nano writes about 22 tokens/s* (MXFP4) and Muse Glimmer about 1*.<br><b>* Early speeds, not how it will stay:</b> this release makes both models work, the performance work comes in the next point release, 1.4.1, with Muse Glimmer first.</sub></p>
+<p align="center"><sub>The two newest models are Mistral 5's 95B mixture-of-experts and Meta's dense 30B: text only, set up on NVIDIA and AMD. On 4 x Tesla T4 Muse Glimmer writes about 37 tokens/s for one chat, 62 for two and 80 for four together (its default file and sampling; about 1 in 1.4.0). NemoChonk Nano writes about 22 tokens/s* (MXFP4).<br><b>* An early speed:</b> its performance work is not finished.</sub></p>
 
 <br>
 
@@ -51,9 +51,9 @@ Then open **http://127.0.0.1:8080**. Windows: `START-SAGUARO.bat` ([Windows guid
 | ERNIE-5.5-Flash | | ✓ | | |
 | Qwen4-35B-A3B | ✓ | ✓ | ✓ | ✓ |
 | NemoChonk Nano (new) | ✓* | | | |
-| Muse Glimmer 1.5 30B (new) | ✓* | | | |
+| Muse Glimmer 1.5 30B (new) | ✓ | | | |
 
-<sub>* Works, but slowly for now: its performance work comes in 1.4.1.<br>Our test machines, run before every release; an empty cell means not verified yet, not that it won't run - how fast each one runs each model: **[Speeds](docs/SPEEDS.md)**. The engines also build for other NVIDIA and AMD cards and Windows -
+<sub>* Works, but slowly for now: its performance work is not finished.<br>Our test machines, run before every release; an empty cell means not verified yet, not that it won't run - how fast each one runs each model: **[Speeds](docs/SPEEDS.md)**. The engines also build for other NVIDIA and AMD cards and Windows -
 see [what you need](docs/SETUP.md#what-you-need) and the [models](docs/MODELS.md). Have one of these machines and a new release: [here is what to test and send](docs/TESTING.md).</sub>
 
 <details>

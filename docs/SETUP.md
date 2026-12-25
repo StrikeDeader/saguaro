@@ -130,7 +130,7 @@ It first asks which model to set up:
   24 GB or one 16-23 GB AMD RDNA 3 / 4 GPU, where no Qwen3.8-Flash-Next quant runs there. Speeds:
   [INKLING2-MINI.md](INKLING2-MINI.md), and on [SPEEDS.md](SPEEDS.md) beside the other models.
 - **NemoChonk Nano** (`--model nemochonk`) and **Muse Glimmer 1.5 30B** (`--model glimmer`) - new in 1.4.0, text only and
-  not fully tuned yet, on NVIDIA (Tesla P40 / GTX 10 and newer) and AMD, not on the Mac. Both run on
+  not fully tuned yet, on NVIDIA (Tesla P40 / GTX 10 and newer) and AMD; the setup does not offer them on the Mac. Both run on
   `build/saguaro-model`. The setup asks which published file to use, with the size of each and whether it fits this PC.
   A file bigger than this PC's memory gets a warning and a question, and is never refused. The licence notice is shown
   before the download, and every file is checked against its sha256. The contexts are 32768 to 1048576, 262144 by
