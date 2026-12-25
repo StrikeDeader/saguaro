@@ -87,12 +87,18 @@ def kernel_cmd() -> tuple:
 
 
 def section_sha(runner, binary: Path, section: str, tmp: Path) -> str | None:
-    """sha256 of one section's bytes, extracted with objcopy; None when the binary has no such section."""
+    """sha256 of one section's bytes, extracted with objcopy; None when the binary has no such section.
+    objcopy exits 0 with a 0-byte file for an absent section (measured: binutils 2.44), so a 0-byte
+    extraction is absent too - else a section missing on BOTH sides hashes equal (the empty file's sha)
+    and the verdict claims byte-equal (int-14a H2 / p1-gate-fold MEDIUM-1)."""
     dest = tmp / f"{binary.name}.{section.strip('.').replace('/', '_')}.bin"
     p = runner(["objcopy", "-O", "binary", f"--only-section={section}", str(binary), str(dest)])
     if p.returncode != 0:
         return None
-    return hashlib.sha256(dest.read_bytes()).hexdigest()
+    data = dest.read_bytes()
+    if not data:
+        return None
+    return hashlib.sha256(data).hexdigest()
 
 
 def kernels(runner, binary: Path) -> list:

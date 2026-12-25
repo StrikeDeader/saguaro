@@ -126,6 +126,22 @@ class GiveWayOrderTests(unittest.TestCase):
     def test_ranks_are_one_to_nine_in_order(self):
         self.assertEqual([rank for rank, _, _ in GT.GIVE_WAY_ORDER], list(range(1, 10)))
 
+    def test_a_spaceless_what_splits_without_raising(self):
+        # (p2-tuning-gen N-2: the old min(spaces) raised a latent ValueError on a `what` with no space;
+        #  the fallback cuts at mid and inserts no space, so the literals still rebuild the wording whole)
+        saved = GT.GIVE_WAY_ORDER
+        GT.GIVE_WAY_ORDER = ((1, "gid", "x" * 200),)
+        try:
+            lines = GT._giveway_lines()
+        finally:
+            GT.GIVE_WAY_ORDER = saved
+        self.assertEqual(len(lines), 2)                      # too long for one line: it split
+        parts = []
+        for ln in lines:
+            parts += re.findall(r'"((?:[^"\\]|\\.)*)"', ln)
+        self.assertEqual(parts[0], "gid")                    # the id, then the wording in two literals
+        self.assertEqual("".join(parts[1:]), "x" * 200)      # rebuilt whole - no space inserted, no character lost
+
     def test_ids_are_unique(self):
         ids = [gid for _, gid, _ in GT.GIVE_WAY_ORDER]
         self.assertEqual(len(ids), len(set(ids)), f"duplicate give-way id: {ids}")

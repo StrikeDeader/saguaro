@@ -175,6 +175,31 @@ class ReviewLintTests(unittest.TestCase):
     def test_empty_conformance_table(self):
         self.assertEqual(review_lint.lint(EMPTY_TABLE), '"Plan conformance" table has no item rows')
 
+    def test_prefixed_verdict_with_a_missing_row_fails(self):
+        # (p0-review-lint MEDIUM-1: a verdict line with a blockquote / bullet / bold prefix was invisible -
+        #  the regex allowed only whitespace + an optional `verdict:` label - so find_verdict returned None,
+        #  the row check was skipped with it, and a MERGE review with a missing row PASSED)
+        body = ("\nRules checked: VER-6\n\n## Plan conformance\n\n| Item | Status |\n|------|--------|\n"
+                "| 1 | done (abc1234) |\n| 2 | missing |\n")
+        for verdict_line in ("> VERDICT: MERGE", "- MERGE", "**MERGE**", "- **VERDICT:** MERGE",
+                             "> - MERGE-WITH-NITS"):
+            with self.subTest(verdict_line=verdict_line):
+                text = "# REVIEW-RESULT-test\n\n" + verdict_line + body
+                self.assertIsNotNone(review_lint.find_verdict(text.splitlines()), verdict_line)
+                reason = review_lint.lint(text)
+                self.assertIsNotNone(reason, verdict_line)
+                self.assertTrue(reason.startswith("verdict MERGE"), reason)
+
+    def test_a_review_with_no_verdict_fails(self):
+        # (p0-review-lint INFO-1: a review with no recognisable verdict passed the lint - the row check was
+        #  skipped silently with the verdict; a review must state its verdict)
+        text = ("# REVIEW-RESULT-test\n\nRules checked: VER-6\n\n## Plan conformance\n\n| Item | Status |\n"
+                "|------|--------|\n| 1 | done (abc1234) |\n")
+        self.assertIsNone(review_lint.find_verdict(text.splitlines()))
+        reason = review_lint.lint(text)
+        self.assertIsNotNone(reason)
+        self.assertTrue(reason.startswith("no verdict line"), reason)
+
     def test_one_line_output_and_exit_codes(self):
         for name, text, rc_want in (
             ("pass.md", PASS, 0),

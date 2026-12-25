@@ -268,12 +268,26 @@ def check(rules, decisions, tags, lock_text, prev_lock_text, root):
                 failures.append("%s: pinned in spec.lock (%s) but no test carries @rule %s" %
                                 (rid, " ".join(lock.value), rid))
             tagged_files = {f for f, _, _ in tagged}
+            symbol_texts = {}
             for test_id in lock.value:
-                path = test_id.split("::")[0]
+                parts = test_id.split("::")
+                path = parts[0]
                 if not (Path(root) / path).exists():
                     failures.append("%s: pinned test %s does not exist" % (rid, test_id))
-                elif path not in tagged_files:
+                    continue
+                if path not in tagged_files:
                     failures.append("%s: pinned test %s does not carry @rule %s" % (rid, test_id, rid))
+                # (p0-spec-trace MEDIUM-1: the file-level check alone - a `path::Class.method` pin survived
+                #  the method's rename or replacement (the file still exists, still tagged -> the check
+                #  passed); every symbol the pin names - the Class and the method of the `Class.method`
+                #  form, each part on its own (the pair itself is not a string the file holds) - must
+                #  still be in the file's text)
+                for symbol in parts[1:]:
+                    if path not in symbol_texts:
+                        symbol_texts[path] = (Path(root) / path).read_text(encoding="utf-8", errors="replace")
+                    if any(part and part not in symbol_texts[path] for part in symbol.split(".")):
+                        failures.append("%s: pinned test %s: %r is not in %s anymore - the pin names a "
+                                        "symbol that was renamed or replaced" % (rid, test_id, symbol, path))
 
     for rid, lock in entries.items():
         if rid not in decided:

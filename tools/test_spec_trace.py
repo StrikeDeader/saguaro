@@ -215,6 +215,22 @@ class CheckTests(MiniRepo):
         failures, *_ = self.run_check(GOOD_LOCK.replace("MEM-7: test_b.cpp", "MEM-7: ghost.py"))
         self.assertTrue(any("does not exist" in f for f in failures), failures)
 
+    def test_symbol_pins_are_verified(self):
+        # (p0-spec-trace MEDIUM-1: symbol-level pins were not verified - the pin check used only
+        #  test_id.split("::")[0], so a `path::Class.method` pin survived a rename or replacement of the
+        #  method (the file still exists, still tagged -> the check passed))
+        (self.repo / "test_a.py").write_text(
+            TAG + "\nclass Held:\n    def test_the_thing(self): pass\n", encoding="utf-8")
+        good = GOOD_LOCK.replace("CTX-1: test_a.py", "CTX-1: test_a.py::Held.test_the_thing")
+        failures, *_ = self.run_check(good)
+        self.assertEqual(failures, [])
+        renamed = GOOD_LOCK.replace("CTX-1: test_a.py", "CTX-1: test_a.py::Held.test_the_thing_RENAMED")
+        failures, *_ = self.run_check(renamed)
+        self.assertTrue(any("CTX-1" in f and "renamed or replaced" in f for f in failures), failures)
+        gone_class = GOOD_LOCK.replace("CTX-1: test_a.py", "CTX-1: test_a.py::Gone.test_the_thing")
+        failures, *_ = self.run_check(gone_class)
+        self.assertTrue(any("CTX-1" in f and "renamed or replaced" in f for f in failures), failures)
+
     def test_line_for_a_proposed_rule_fails(self):
         failures, *_ = self.run_check(GOOD_LOCK + "CTX-2: pending: P1\n")
         self.assertTrue(any("CTX-2" in f and "not DECIDED" in f for f in failures), failures)

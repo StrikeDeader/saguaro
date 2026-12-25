@@ -449,6 +449,32 @@ class GateTest(unittest.TestCase):
         self.assertFalse(G.clocks_state(0, "Graphics clocks: unlocked", 1590))   # a plain word still reads
         self.assertTrue(G.clocks_state(0, "0, 1500 MHz, 40.0 W, 44.0\n1, 1500 MHz, 41.0 W, 44.0", 1500))
         self.assertIsNone(G.clocks_state(0, "", 1590))              # an empty answer: unknown
+
+    def test_malformed_clock_number_is_unknown_not_a_traceback(self):
+        # (gate-run-preflight N1: the old `[\d.]+` matched "1.2.3" and float() then raised an uncaught
+        #  ValueError - a traceback where the unknown verdict belongs)
+        self.assertIsNone(G.clocks_state(0, "0, 1.2.3 MHz, 40.0 W, 44.0", 1590))
+        self.assertIsNone(G.clocks_state(0, "0, . MHz, 40.0 W, 44.0", 1590))
+        self.assertIsNone(G._lock_block_state(["Locked Clocks", "  Graphics : 1.2.3 MHz"], 1590))
+        self.assertTrue(G.clocks_state(0, "0, 1590.0 MHz, 40.0 W, 44.0", 1590))   # a decimal still reads
+
+    def test_a_malformed_pin_env_names_the_malformed_value(self):
+        # (gate-run-preflight N2: a set but malformed SAGUARO_CLOCK_PIN_MHZ is not "no pinned SM clock is
+        #  named" - that wording sent the reader to the wrong lever)
+        cfg = {"exe": "bin/saguaro-glm", "gpu": [0, 1], "env": {"CUDA_VISIBLE_DEVICES": "0,1"}}
+        old = os.environ.get(G.CLOCK_PIN_ENV)
+        os.environ[G.CLOCK_PIN_ENV] = "not-a-number"
+        try:
+            why, note = G.clocks_refusal(cfg, "somebox", locked_ok)
+            self.assertEqual(note, "clocks: unknown")
+            self.assertIn("is set but malformed", why)
+            self.assertIn("'not-a-number'", why)
+            self.assertNotIn("no pinned SM clock is named", why)
+        finally:
+            if old is None:
+                os.environ.pop(G.CLOCK_PIN_ENV, None)
+            else:
+                os.environ[G.CLOCK_PIN_ENV] = old
         self.assertIsNone(G.clocks_state(0, "1590 MHz\n1590 MHz", 1590))   # no CSV commas: unknown
 
     # ------------------------------------------- PLAN gs-clock-under-load: the LOCK is read, not the live clock

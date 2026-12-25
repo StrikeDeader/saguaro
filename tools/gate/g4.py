@@ -135,21 +135,23 @@ def plan(inp: dict, cfg_path: Path, python: str, out: Path | None = None) -> lis
     return cmds
 
 
-def clean_step_sessions(step_out) -> list:
+def clean_step_sessions(step_out) -> tuple:
     """Delete the step's own saved conversations (PLAN-g4-pressure-cleanup): every sessions/ dir under the
     step's out folder - the logs, the prompts and the JSON stay.  The cardrun steps have no EXIT trap of their
     own, so run() sweeps them here after the step (a no-op backstop for the shell steps, which clean themselves
-    in their trap).  -> the session dirs actually removed, relative to step_out."""
+    in their trap).  -> (the session dirs actually removed, the ones whose removal FAILED, both relative to
+    step_out).  A failed removal (permissions, a mount that will not let go) used to vanish silently: the
+    record showed sessions_removed: [], indistinguishable from --keep-work (PLAN-g4-pressure-cleanup N1);
+    the failed list is recorded beside it, so the gate log names it."""
     step_out = Path(step_out)
-    removed = []
+    removed, failed = [], []
     for d in sorted(step_out.rglob("sessions")):
         if not d.is_dir():
             continue
         rel = str(d.relative_to(step_out))
         shutil.rmtree(d, ignore_errors=True)
-        if not d.exists():
-            removed.append(rel)
-    return removed
+        (removed if not d.exists() else failed).append(rel)
+    return removed, failed
 
 
 def load_steps(path: Path) -> list:
@@ -207,13 +209,14 @@ def run(inp: dict, *, runner, out: Path | None = None, cfg_path=None, python=Non
         # The step's own session saves go when the step ends - PASS or FAIL (PLAN-g4-pressure-cleanup).  The
         # shell steps deleted theirs in their EXIT trap (unless --keep-work rode through); this sweep is the
         # cardrun steps' deletion and a no-op backstop for the shell steps.  --keep-work: nothing is removed.
-        removed = [] if keep_work else clean_step_sessions(step_out)
+        # A removal that fails is recorded beside the removed list, not silent (N1).
+        removed, failed = ([], []) if keep_work else clean_step_sessions(step_out)
         recorded.append({"name": name, "rule": tag, "script": script, "rc": p.returncode,
                          "verdict": "PASS" if p.returncode == 0 else "SKIP" if p.returncode == SKIP_RC else "FAIL",
                          "out": str(step_out), "stdout": (p.stdout or "")[-1000:],
                          # (a shell step's FAIL line goes to stderr - layer_pause.sh's fail(): b10's record had
                          #  only the stdout tail, the verdict cut off)
                          "stderr": (getattr(p, "stderr", None) or "")[-1000:],
-                         "sessions_removed": removed})
+                         "sessions_removed": removed, "sessions_failed": failed})
     ok, detail = pass_rule(recorded)
     return ok, detail, {"steps": recorded, "out": str(folder)}

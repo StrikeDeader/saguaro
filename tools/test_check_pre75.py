@@ -164,6 +164,15 @@ class CheckPre75(unittest.TestCase):
                          "src/ds4/ds4_model.cu", "src/ds4/ds4_vision.cu", "src/ds4/ds4_pcie.cuh"} <= got,
                         sorted(got)[:8])
 
+    def test_the_qfn_test_executables_are_read_from_the_cmakelists(self):
+        # (sm61-nanosleep-test #4: engines/qfn's test executables were outside the scanned set -
+        #  SAGUARO_BUILD_TESTS defaults ON where tests/ and bench/micro exist, so a default Pascal build
+        #  compiles them; the target list is read from the CMakeLists, so a new test target is covered)
+        got = {f for f, worlds in C.cuda_files(REPO).items() if C.WORLD_QFN in worlds}
+        self.assertTrue({"engines/qfn/src/prefill/gdn_rec_parity.cu",
+                         "engines/qfn/tests/kernels/p40_gdn_step_test.cu",
+                         "engines/qfn/src/basinkv/basinkv_test.cu"} <= got, sorted(got)[:8])
+
     def test_the_ds4_wmma_trap_guard_is_load_bearing(self):
         # (the L5 trap shape in ds4_iq.cu's set_tc_kernel: take it away and the Pascal pass compiles the WMMA body)
         rel = "src/ds4/ds4_iq.cu"

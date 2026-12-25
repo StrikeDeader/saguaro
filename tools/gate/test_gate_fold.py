@@ -208,6 +208,20 @@ class GateFoldTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             M0.load_cmp(p)
 
+    def test_g0_section_sha_reads_a_zero_byte_extraction_as_absent(self):
+        # (int-14a H2 / p1-gate-fold MEDIUM-1: objcopy exits 0 with a 0-byte file for a section the binary
+        #  does not have (measured: binutils 2.44), so the empty file's sha256 made a section missing on
+        #  BOTH sides read as byte-equal - the missing-section detection never fired in run mode)
+        d = WORK / "g0-section-sha"
+        d.mkdir(parents=True, exist_ok=True)
+
+        def fake_objcopy(cmd):
+            Path(cmd[-1]).write_bytes(b"" if ".absent" in cmd[3] else b"\x7f\x45\x4c\x46")
+            return SimpleNamespace(returncode=0)
+
+        self.assertIsNone(M0.section_sha(fake_objcopy, Path("base.bin"), ".absent", d))
+        self.assertIsNotNone(M0.section_sha(fake_objcopy, Path("base.bin"), ".text", d))
+
     # ---------------------------------------------------------------- G1: the greedy-identical rule
     def g1_line(self, arm, run_i, prompt, sha, text="hello"):
         return {"arm": arm, "run": run_i,
@@ -422,18 +436,33 @@ class GateFoldTest(unittest.TestCase):
         (d / "sessions" / "conv.json").write_text("{}")
         (d / "serve.log").write_text("log")          # the logs, the prompts and the JSON stay
         (d / "prompt.txt").write_text("hi")
-        self.assertEqual(M4.clean_step_sessions(d), ["sessions"])
+        self.assertEqual(M4.clean_step_sessions(d), (["sessions"], []))
         self.assertFalse((d / "sessions").exists())
         self.assertTrue((d / "serve.log").exists())
         self.assertTrue((d / "prompt.txt").exists())
-        self.assertEqual(M4.clean_step_sessions(WORK / "sweep-missing"), [])   # a folder that is not there
+        self.assertEqual(M4.clean_step_sessions(WORK / "sweep-missing"), ([], []))   # a folder that is not there
+
+    def test_a_failed_removal_is_recorded_not_silent(self):
+        # (PLAN-g4-pressure-cleanup N1: a sessions/ dir that cannot be removed used to vanish - the record
+        #  showed sessions_removed: [], indistinguishable from --keep-work)
+        d = WORK / "sweep-failed"
+        (d / "sessions").mkdir(parents=True)
+        orig = M4.shutil.rmtree
+        M4.shutil.rmtree = lambda *a, **k: None          # the removal "fails": the dir is still there
+        try:
+            removed, failed = M4.clean_step_sessions(d)
+        finally:
+            M4.shutil.rmtree = orig
+        self.assertEqual(removed, [])
+        self.assertEqual(failed, ["sessions"])           # named in the record, not silent
+        self.assertTrue((d / "sessions").exists())       # left for a second look, untouched
 
     def test_clean_step_sessions_finds_the_arms_nested_session_dirs(self):
         d = WORK / "sweep-nested"                     # park-beside's shape: one sessions/ per arm
         for arm in ("on", "off"):
             (d / arm / "sessions").mkdir(parents=True)
             (d / arm / "sessions" / "conv.json").write_text("{}")
-        self.assertEqual(sorted(M4.clean_step_sessions(d)), ["off/sessions", "on/sessions"])
+        self.assertEqual(sorted(M4.clean_step_sessions(d)[0]), ["off/sessions", "on/sessions"])
         self.assertFalse((d / "on" / "sessions").exists())
         self.assertFalse((d / "off" / "sessions").exists())
 
@@ -482,6 +511,7 @@ class GateFoldTest(unittest.TestCase):
             self.assertFalse((Path(row["out"]) / "sessions").exists(), row["name"])   # the sweep deleted them
             self.assertTrue((Path(row["out"]) / "prompt.txt").exists(), row["name"])  # the prompts stay
             self.assertEqual(row["sessions_removed"], ["sessions"], row["name"])
+            self.assertEqual(row["sessions_failed"], [], row["name"])    # (the field is in the record, N1)
         runner = LeavesSaves()
         ok, detail, measure = M4.run({"mode": "run", "steps": steps, "host": "mangonel", "port_base": 8190,
                                       "keep_work": True},
@@ -491,6 +521,7 @@ class GateFoldTest(unittest.TestCase):
         for row in measure["steps"]:
             self.assertTrue((Path(row["out"]) / "sessions").exists(), row["name"])    # --keep-work: they stay
             self.assertEqual(row["sessions_removed"], [], row["name"])
+            self.assertEqual(row["sessions_failed"], [], row["name"])    # (--keep-work removed nothing, failed nothing)
         sh_cmd = next(c for c in runner.cmds if "layer_pause.sh" in " ".join(c))
         py_cmd = next(c for c in runner.cmds if "card_tests/pause.py" in " ".join(c))
         self.assertIn("--keep-work", sh_cmd)                              # the shell step was told to keep

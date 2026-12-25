@@ -10,6 +10,10 @@ review passing a change that skips required plan items.
 The lint fails (exit 1) when the review
 
   * has no "Plan conformance" table (the heading with no table under it, or a table with no item rows),
+  * has no verdict line the lint recognises - a bare or `verdict:`-labelled MERGE / MERGE-WITH-NITS /
+    FIX-FIRST, with an optional blockquote (`>`), bullet (`-`/`*`/`+`) or bold (`**`) prefix (p0-review-lint
+    MEDIUM-1 + INFO-1: a prefixed verdict used to be invisible, its missing-row check skipped with it, and
+    a review with no verdict at all passed),
   * carries a MERGE or MERGE-WITH-NITS verdict while any conformance row says missing or deferred - a required
     item missing or deferred makes the verdict FIX-FIRST, never a merge verdict (VER-6), or
   * has no "rules checked" line.
@@ -26,8 +30,12 @@ import re
 import sys
 from pathlib import Path
 
-# a verdict line: bare ("MERGE") or labelled ("VERDICT: FIX-FIRST"); MERGE-WITH-NITS must be tried before MERGE
-VERDICT = re.compile(r"^\s*(?:verdict[:\s-]*)?(MERGE-WITH-NITS|MERGE|FIX-FIRST)\b", re.IGNORECASE)
+# a verdict line: bare ("MERGE") or labelled ("VERDICT: FIX-FIRST"); MERGE-WITH-NITS must be tried before MERGE.
+# p0-review-lint MEDIUM-1: an optional blockquote / bullet / bold prefix counts ("> VERDICT: MERGE", "- MERGE",
+# "**MERGE**" were invisible before - the verdict read as absent and the row check was skipped with it); the
+# separator class takes the bold label's closing "**" ("**VERDICT:** MERGE")
+VERDICT = re.compile(r"^\s*(?:>\s*)*(?:[-*+]\s*)?(?:\*\*)?\s*(?:verdict[\s:*\-]*)?"
+                     r"(MERGE-WITH-NITS|MERGE|FIX-FIRST)\b", re.IGNORECASE)
 MERGE_VERDICTS = {"merge", "merge-with-nits"}
 HEADING = re.compile(r"^\s{0,3}#{1,6}\s")
 PLAN_CONFORMANCE_HEADING = re.compile(r"^\s{0,3}#{1,6}\s.*\bplan[\s-]+conformance\b", re.IGNORECASE)
@@ -95,6 +103,11 @@ def lint(text):
         return '"Plan conformance" table has no item rows'
 
     verdict = find_verdict(lines)
+    if verdict is None:
+        # (p0-review-lint INFO-1: a review with no recognisable verdict passed the lint - the row check was
+        #  skipped silently with the verdict; a review must state its verdict)
+        return ("no verdict line: a bare MERGE / MERGE-WITH-NITS / FIX-FIRST, or a 'verdict:'-labelled one "
+                "(an optional > / bullet / bold prefix counts)")
     if verdict in MERGE_VERDICTS:
         for lineno, cells in rows:
             m = BAD_ROW.search(" | ".join(cells))

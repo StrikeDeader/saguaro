@@ -23,8 +23,11 @@ prose may still say "far" or "small" (the preprocessor does not replace a macro 
    pascal / cdecl (and FAR / NEAR / PASCAL / CDECL / CONST / VOID / IN / OUT / OPTIONAL), rpcndr.h's small / hyper,
    combaseapi.h's interface / PURE / THIS / THIS_, winnt.h's DELETE, wingdi.h / winuser.h / winbase.h's ERROR /
    OPAQUE / TRANSPARENT / ABSOLUTE / RELATIVE / DIFFERENCE / IGNORE (a windows.h without WIN32_LEAN_AND_MEAN brings
-   them), and the MSVC math.h's DOMAIN / SING / OVERFLOW / UNDERFLOW / TLOSS / PLOSS.  A longer identifier that
-   merely contains one (`small_read`, `far_pos`, `INFINITY`) is not: the preprocessor replaces whole tokens only.
+   them), the MSVC math.h's DOMAIN / SING / OVERFLOW / UNDERFLOW / TLOSS / PLOSS, and - win-far-small-14 N3's gap -
+   winbase.h's A/W dispatch base names CreateEvent / DeleteFile / SendMessage (macros to the A or W form; the tree
+   calls the explicit LoadLibraryA / CreateFileA, never a base name, so guarding them costs nothing).  A longer
+   identifier that merely contains one (`small_read`, `far_pos`, `INFINITY`) is not: the preprocessor replaces whole
+   tokens only.
    The SDK's own names the Windows code calls (INFINITE, MAX_PATH, WINAPI, TRUE, ...) are not in the list: using
    them is what they are for.
 
@@ -74,7 +77,13 @@ from pathlib import Path
 WORDS = ("far", "near", "pascal", "cdecl", "FAR", "NEAR", "PASCAL", "CDECL", "CONST", "VOID", "IN", "OUT", "OPTIONAL",
          "small", "hyper", "interface", "PURE", "THIS", "THIS_", "DELETE",
          "ERROR", "OPAQUE", "TRANSPARENT", "ABSOLUTE", "RELATIVE", "DIFFERENCE", "IGNORE",
-         "DOMAIN", "SING", "OVERFLOW", "UNDERFLOW", "TLOSS", "PLOSS")
+         "DOMAIN", "SING", "OVERFLOW", "UNDERFLOW", "TLOSS", "PLOSS",
+         # win-far-small-14 N3 / rc-owed-small NIT-3: the Win32 A/W dispatch base names (winbase.h macros to the
+         # A or W form - CreateEvent to CreateEventA / CreateEventW).  The tree calls the explicit A forms
+         # (LoadLibraryA, CreateFileA) and never a base name, and the whole-word regex does not match an A/W-
+         # suffixed name, so guarding these costs nothing today and catches an identifier that collides with one.
+         # What the tree DOES call - CloseHandle, GetLastError, the A/W forms - stays out, as the SDK's own do
+         "CreateEvent", "DeleteFile", "SendMessage")
 
 # the source sets the Windows build compiles (windows.yml: saguaro-qfn + maya / maya-ds4 / maya-mm3 + vision-qfn).
 # N4: the Metal tree (engines/qfn/metal/) is never in it - the Mac build's own sources, no Windows build reads

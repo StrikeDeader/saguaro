@@ -152,6 +152,11 @@ HOST_CARDS = {"mangonel": 4, "p40": 1, "paul": 1, "mortar": 1, "mac": 1}
 HOST_CLOCK_PINS = {"mangonel": 1590}
 CLOCK_PIN_ENV = "SAGUARO_CLOCK_PIN_MHZ"
 
+# A clock reading's MHz value (gate-run-preflight N1): digits with an optional single decimal point.  The old
+# `[\d.]+` also matched "1.2.3", and float() then raised an uncaught ValueError - a traceback instead of the
+# unknown verdict a malformed answer deserves.
+CLOCK_MHZ_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*mhz$", re.IGNORECASE)
+
 # The driver's own lock reading (PLAN gs-clock-under-load): `nvidia-smi -q -d CLOCK`, read-only - a -q query
 # needs no root and locks or unlocks nothing.  SAGUARO_CLOCK_LOCK_CMD (the SAGUARO_CLOCK_CMD convention's
 # sibling) names another command on a box whose driver answers the lock differently; the answer is parsed by
@@ -481,7 +486,7 @@ def clocks_state(rc, output: str, pin_mhz: float | None = None):
         fields = [f.strip() for f in line.split(",")]
         if len(fields) < 2:
             return None
-        m = re.match(r"^([\d.]+)\s*mhz$", fields[1], re.IGNORECASE)
+        m = CLOCK_MHZ_RE.match(fields[1])
         if not m:
             return None
         if float(m.group(1)) != pin_mhz:
@@ -587,7 +592,7 @@ def _lock_block_state(block: list, pin_mhz: float) -> bool | None:
             for key, value in kvs:
                 if key.lower() != "graphics":
                     continue
-                m = re.match(r"^([\d.]+)\s*mhz$", value, re.IGNORECASE)
+                m = CLOCK_MHZ_RE.match(value)
                 if not m:
                     break                     # deprecated / N/A: the section says nothing either way
                 if float(m.group(1)) == pin_mhz:
@@ -670,9 +675,17 @@ def clocks_refusal(cfg: dict, host: str, runner=None, lock_run=None) -> tuple:
         rc, output = (runner or clocks_runner())()
         state = clocks_state(rc, output, pin)
     if state is None:
-        pin_words = (f"locked means every card reads the pinned SM clock ({pin:g} MHz on {host!r})"
-                     if pin is not None else
-                     f"no pinned SM clock is named for host {host!r} - {CLOCK_PIN_ENV} or a HOST_CLOCK_PINS row")
+        # (gate-run-preflight N2: a malformed SAGUARO_CLOCK_PIN_MHZ is not "no pin named" - the old wording
+        #  sent the reader to the wrong lever)
+        env_pin = os.environ.get(CLOCK_PIN_ENV)
+        if pin is not None:
+            pin_words = f"locked means every card reads the pinned SM clock ({pin:g} MHz on {host!r})"
+        elif env_pin is not None and str(env_pin).strip() != "":
+            pin_words = (f"{CLOCK_PIN_ENV} is set but malformed ({env_pin!r} is not a number) - a malformed "
+                         f"pin vouches for nothing (unknown); fix the value or unset it")
+        else:
+            pin_words = (f"no pinned SM clock is named for host {host!r} - {CLOCK_PIN_ENV} or a "
+                         f"HOST_CLOCK_PINS row")
         return (f"the clock-lock state cannot be read on a multi-card NVIDIA host ({n} cards) - the driver's "
                 f"lock reading (`{os.environ.get(CLOCK_LOCK_CMD_ENV) or CLOCK_LOCK_CMD_DEFAULT}`) and "
                 f"`{(os.environ.get('SAGUARO_CLOCK_CMD') or CLOCK_CMD_DEFAULT)} status` did not together answer "

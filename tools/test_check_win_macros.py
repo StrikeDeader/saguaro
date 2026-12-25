@@ -60,6 +60,18 @@ class WinMacros(unittest.TestCase):
         self.assertIn(("engines/qfn/include/saguaro_qfn/core/read_backing.hpp", 2, "`far` as an identifier"), got)
         self.assertEqual(sum(1 for p, _, _ in got if p.endswith("read_backing.hpp")), 2)   # (each use)
 
+    def test_win32_aw_dispatch_names_fail(self):
+        # win-far-small-14 N3 / rc-owed-small NIT-3: the A/W dispatch base names are guarded - an identifier that
+        # collides with one is an offender; the explicit A/W forms the tree actually calls are not (the regex is
+        # whole-word, so CreateEventA / SendMessageW do not match the base name they dispatch to)
+        root = self.repo({"src/h.cpp": "int CreateEvent = 0;\nvoid SendMessage() {}\nbool DeleteFile = true;\n",
+                          "src/i.cpp": "HANDLE a = CreateEventA(0, 0, 0, 0);\n"
+                                       "HANDLE b = SendMessageW(0, 0, 0, 0, 0);\n"})
+        got = self.offenders(root)
+        words = sorted({w.split("`")[1] for _, _, w in got})
+        self.assertEqual(words, ["CreateEvent", "DeleteFile", "SendMessage"])
+        self.assertEqual(sorted({p for p, _, _ in got}), ["src/h.cpp"])   # only the base-name file; the A/W forms are clean
+
     def test_prose_literals_and_longer_names_are_not_code(self):
         root = self.repo({"src/y.cpp": (
             "// a far read, a small one: the near pages\n"

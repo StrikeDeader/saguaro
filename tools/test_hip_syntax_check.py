@@ -104,6 +104,29 @@ class ScanTests(Fixture):
     def test_the_real_tree_is_clean(self):
         self.assertEqual(H.scan_missing_gpu_runtime_links(REPO), [])
 
+    def test_a_target_defined_twice_carries_the_union_of_both_definitions(self):
+        # (hip-full-build-check #2: the second add_library overwrote the first's sources - strata_mmq's shape,
+        #  a CUDA branch listing real sources and a HIP branch a variable - leaving the first unscanned)
+        qfn = self.root / "engines" / "qfn"
+        (qfn / "CMakeLists.txt").write_text(
+            FIXTURE_CMAKE + "\nadd_library(twice STATIC src/bad.cpp)\nadd_library(twice STATIC src/plain.cpp)\n",
+            encoding="utf-8")
+        self.assertIn(("twice", "src/bad.cpp"), self.scan())     # the first definition's source is scanned too
+
+    def test_each_definition_of_a_target_is_guarded_on_its_own_line(self):
+        # (the union must not let one definition's guard silence the other's sources: the CUDA-branch
+        #  definition is out of the HIP build, the unguarded one is still scanned)
+        qfn = self.root / "engines" / "qfn"
+        (qfn / "CMakeLists.txt").write_text(
+            FIXTURE_CMAKE + "\nif(SAGUARO_ENABLE_CUDA)\n  add_library(twice2 STATIC src/plain.cpp)\nendif()\n"
+            "add_library(twice2 STATIC src/bad.cpp)\n", encoding="utf-8")
+        self.assertIn(("twice2", "src/bad.cpp"), self.scan())
+        # (and the mirror: a guarded bad definition does not flag when the unguarded one reaches nothing)
+        (qfn / "CMakeLists.txt").write_text(
+            FIXTURE_CMAKE + "\nif(SAGUARO_ENABLE_CUDA)\n  add_library(twice3 STATIC src/bad.cpp)\nendif()\n"
+            "add_library(twice3 STATIC src/plain.cpp)\n", encoding="utf-8")
+        self.assertNotIn(("twice3", "src/bad.cpp"), self.scan())
+
 
 class GuardReaderTests(unittest.TestCase):
     def test_branch_chains(self):
@@ -135,6 +158,13 @@ class GuardReaderTests(unittest.TestCase):
         self.assertIs(H._eval("SAGUARO_ENABLE_CUDA AND SAGUARO_ENABLE_HIP", k), False)
         self.assertIsNone(H._eval("_saguaro_kq_dso", k))            # (an unknown variable: undecided)
         self.assertIsNone(H._eval('x STREQUAL "y"', k))              # (a form the reader does not decide)
+
+    def test_a_variable_with_and_or_not_in_its_name_is_not_split(self):
+        # (hip-full-build-check #1: split_top split OR/AND at any non-alphanumeric boundary, `_` included -
+        #  a variable named X_OR_Y was read as two fragments, X_ and _Y)
+        self.assertIsNone(H._eval("X_OR_Y", {"X_": True, "_Y": True}))   # (old shape: True via the fragments)
+        self.assertIs(H._eval("SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP", H.HIP_CONFIG), True)
+        self.assertIs(H._eval("SAGUARO_ENABLE_CUDA AND SAGUARO_PREFILL_MMQ", H.HIP_CONFIG), False)
 
     def test_multiline_condition(self):
         chains = H._guard_chains(["if(SAGUARO_ENABLE_CUDA", "   AND SAGUARO_NATIVE_EXPERTS)",

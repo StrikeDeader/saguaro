@@ -163,14 +163,20 @@ def _eval(cond: str, known: dict):
 
     def split_top(text: str, word: str):
         parts, depth, cur, i, up = [], 0, [], 0, text.upper()
+
+        def wordish(j: int) -> bool:
+            # (hip-full-build-check #1: `_` is part of an identifier - the old isalnum() boundary split
+            #  a variable named e.g. X_OR_Y at the OR, reading it as two unknown fragments)
+            return j < len(text) and (text[j].isalnum() or text[j] == "_")
+
         while i < len(text):
             c = text[i]
             if c == "(":
                 depth += 1
             elif c == ")":
                 depth -= 1
-            if depth == 0 and up.startswith(word, i) and (i == 0 or not text[i - 1].isalnum()) \
-                    and (i + len(word) >= len(text) or not text[i + len(word)].isalnum()):
+            if depth == 0 and up.startswith(word, i) and (i == 0 or not wordish(i - 1)) \
+                    and (i + len(word) >= len(text) or not wordish(i + len(word))):
                 parts.append("".join(cur))
                 cur = []
                 i += len(word)
@@ -233,8 +239,10 @@ def scan_missing_gpu_runtime_links(repo: Path) -> list:
     <cuda_runtime.h> but whose own compile carries no GPU runtime target's interface.  The beta.11 class:
     strata_exec reached cuda_runtime.h through verify.hpp without linking strata_hip_runtime, so its compile
     had no ROCm include path and hip/hip_runtime.h was not found on the card host.  Libraries only (the plan's
-    wording); a target defined twice under two backend branches shares one entry (its link lines merge - a
-    superset, so the scan can only under-flag there, the compile sweep being the authority)."""
+    wording); a target defined twice under two backend branches carries the union of both definitions'
+    sources, each guarded on its own definition line (hip-full-build-check #2: the overwrite used to leave
+    the first definition's sources unscanned - strata_mmq's shape); its link lines merge, a superset, so the
+    scan can only under-flag there, the compile sweep being the authority."""
     cmk_path = repo / QFN_REL / "CMakeLists.txt"
     text = "\n".join(_strip(ln) for ln in cmk_path.read_text(encoding="utf-8").splitlines())
     chains = _guard_chains(text.splitlines())
@@ -247,7 +255,11 @@ def scan_missing_gpu_runtime_links(repo: Path) -> list:
         kind = next((x for x in toks[1:] if x in ("STATIC", "SHARED", "MODULE", "OBJECT", "INTERFACE", "ALIAS",
                                                   "IMPORTED")), "")
         srcs = [(start, t) for t in toks[1:] if t.endswith(SRC_EXT)]
-        libs[toks[0]] = (kind, srcs)
+        # (hip-full-build-check #2: the second definition used to overwrite the first's sources - strata_mmq's
+        #  CUDA branch lists real sources, its HIP branch a variable, and the variable-only entry left the
+        #  target unscanned; the entry now carries the union, each source with the line it was defined on)
+        kind0, prev_srcs = libs.get(toks[0], ("", []))
+        libs[toks[0]] = (kind or kind0, prev_srcs + srcs)
 
     links = {}       # target -> [(scope, dep)]
     for _start, args in _located(text, "target_link_libraries"):
@@ -316,9 +328,11 @@ def scan_missing_gpu_runtime_links(repo: Path) -> list:
     for name, (kind, srcs) in sorted(libs.items()):
         if kind in NON_TARGET_KIND or not srcs:
             continue
-        if _guarded_out(chains.get(srcs[0][0], []), HIP_CONFIG):
-            continue                      # (a CUDA-only target: the HIP build never configures it)
+        # (the guard exclusion reads each source's OWN definition line: with a target defined twice, one
+        #  branch's guard must not silence the other's sources - hip-full-build-check #2)
         for _start, rel in srcs:
+            if _guarded_out(chains.get(_start, []), HIP_CONFIG):
+                continue                  # (a definition in a branch the HIP configure refuses)
             if _reaches((repo / QFN_REL / rel).resolve(), set()):
                 if not _own_has(name, 0):
                     bad.append((name, rel))

@@ -79,6 +79,22 @@ class ParseText(unittest.TestCase):
         self.assertAlmostEqual(pooled["GDN"]["ab"], 0.030)
         self.assertAlmostEqual(pooled["total"], 1.23)
 
+    def test_interleaved_merged_capture_keeps_the_by_t_block(self):
+        # (p9-branch-decode-measure 2: the flag was reset by ANY line between the header and its T block,
+        #  so a merged capture interleaving other lines - a timing line, a blank line - dropped the block)
+        text = "\n".join(["GPU stages per window width (ms):", DEC_TIMING, "",
+                          BY_T_BLOCK.split("\n", 1)[1]])
+        rec = db.parse_text(text)
+        self.assertEqual(sorted(rec["by_t"]), [1, 2, 4])
+        self.assertEqual(rec["by_t"][1]["n"], 10)
+
+    def test_merged_captures_pool_their_t_lines(self):
+        # (two captures' blocks in one text: the same width's lines pool - n and the stage sums add)
+        rec = db.parse_text(BY_T_BLOCK + "\n" + BATCH_BY_T)
+        self.assertEqual(rec["by_t"][2]["n"], 12)          # 5 from the first capture, 7 from the second
+        self.assertEqual(sorted(rec["headers"]), sorted(["GPU stages per window width (ms):",
+                                                         "saguaro batch GPU stages per window width, stage 0 (ms):"]))
+
     def test_stage_ms_line(self):
         rec = db.parse_text(STAGE_MS_LINE)
         slot = rec["stage_ms"]["all"]

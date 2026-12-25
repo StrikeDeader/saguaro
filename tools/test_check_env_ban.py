@@ -103,6 +103,22 @@ class TreeToday(unittest.TestCase):
         for p in (Path(EB.__file__).resolve(), Path(__file__).resolve()):
             self.assertEqual(EB._sites_in_py_file(p, EB.ROOT), [], str(p))
 
+    def test_the_table_driven_env_mirrors_are_pinned(self):
+        # (p11-calib-profile-reland N2 + p11-calib-profile N4: the calibrate driver's LOAD_FIELDS mirror is
+        #  read through a variable - env.get(env_name) at tools/calibrate_driver/profile.py:571 - a shape
+        #  check_env_ban's literal matching cannot see, so the gate passed rc 0 with a real env read
+        #  un-audited.  The pin: every env name the table mirrors must be a name the allowlist already
+        #  audits somewhere in the tree (the engine's own read), so a new table-driven name fails here
+        #  until it is audited - the mirror cannot outrun the ban.)
+        from calibrate_driver import profile
+        allowed = {n for _, n in EB.load_allowlist()}
+        mirrored = {name for spec in profile.LOAD_FIELDS.values()
+                    for (_flag, name) in spec.values() if name}
+        self.assertTrue(mirrored, "the pin is vacuous: LOAD_FIELDS mirrors no env name at all - update it")
+        self.assertTrue(mirrored <= allowed,
+                        f"unaudited table-driven env mirrors (the lint cannot see them; audit the engine's "
+                        f"own read or drop the mirror): {sorted(mirrored - allowed)}")
+
 
 class Detection(unittest.TestCase):
     def setUp(self):

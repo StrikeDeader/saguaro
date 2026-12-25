@@ -129,6 +129,36 @@ class SessionFolder(TempDir):
         self.assertEqual(cfg["args"][3], "/opt/prod/sessions")
 
 
+class TruncatedLogs(TempDir):
+    """Logs.text_since after a restart truncated the log (gate-longctx #2): the class docstring says a file
+    smaller than its mark reads from 0; the code used to seek min(off, size), skipping the lines written
+    while the file was smaller than the mark - a third behaviour the docstring never named."""
+
+    def test_a_truncated_file_reads_from_zero(self):
+        logs = LCC.Logs(self.d)
+        (self.d / "server.log").write_text("first engine\nsecond engine\n")
+        (self.d / "server.out").write_text("")
+        mark = logs.sizes()
+        (self.d / "server.log").write_text("fresh\n")               # (truncated across the restart: smaller than the mark)
+        self.assertIn("fresh", logs.text_since(mark))               # (reads from 0, as the docstring says)
+
+
+class RestoreItemMarking(unittest.TestCase):
+    """gate-longctx M1/#1: the restore item's evidence check used one restart-wide restart_mark for both
+    conversations - grow-200k's restore line satisfied grow-ctx's check when grow-ctx silently re-read its
+    prompt from 0.  The mark is now each conversation's own, taken before its needle turn (the ctx-file item
+    already marked per turn); #4 adds a short poll for a lagging log write before absence is declared."""
+
+    def test_the_restore_loop_marks_each_conversations_own_window(self):
+        src = (HERE / "long_ctx_check.py").read_text(encoding="utf-8")
+        self.assertNotIn("restart_mark", src)
+        i = src.index("if pending:")
+        loop = src[i:src.index("# ---- pair:", i)]
+        self.assertIn("mark = logs.sizes()", loop)                    # (the per-conversation mark)
+        self.assertLess(loop.index("mark = logs.sizes()"), loop.index("needle_turn("))   # (before the turn it evidences)
+        self.assertIn("RESTORE_EVIDENCE_TIMEOUT", loop)               # (#4: the poll before declaring absence)
+
+
 class PreparedSession(TempDir):
     """The per-release saved conversation (the plan p0-gm-per-engine item 2): the artifact prepare_long_session
     writes, read and checked by load_prepared - a wrong or stale artifact fails with the reason, never
@@ -290,6 +320,27 @@ class DryRuns(TempDir):
         self.assertEqual(r.returncode, 1)
         self.assertIn("FAIL prepared-session", r.stdout)
         self.assertFalse((work / "server.out").exists())   # (the server never started)
+
+    def test_a_malformed_config_fails_cleanly_not_as_a_traceback(self):
+        # (gate-longctx #5: the config read / args index / session-dir move ran before the run's try, so a
+        # malformed config exited with a traceback - the exit code was right, the message was not)
+        bad = self.d / "bad.json"
+        bad.write_text("{ not json")
+        r = self.run_tool("long_ctx_check.py", "--config", str(bad), "--work", str(self.d / "w-bad"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("FAIL config/setup", r.stdout)
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+
+    def test_a_config_with_no_args_fails_cleanly(self):
+        # (gate-longctx #5: the args index (read_max_context(cfg["args"])) keyed a config without "args" -
+        # a KeyError traceback; it is a clean FAIL line now)
+        noargs = self.d / "noargs.json"
+        noargs.write_text(json.dumps({"exe": "build/ds4/saguaro-ds4", "port": 8080,
+                                      "installer": {"family": "deepseek"}}))
+        r = self.run_tool("long_ctx_check.py", "--config", str(noargs), "--work", str(self.d / "w-noargs"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("FAIL config/setup", r.stdout)
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
 
     def test_the_prepare_tool_dry_run(self):
         for family in ("qfn", "deepseek", "glm"):

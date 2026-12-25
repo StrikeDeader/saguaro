@@ -162,8 +162,10 @@ Before any host is touched, the gate runs tools/check_non_linux.py on the checko
 build's platform/ and core/ sources compiled in both worlds (the Linux definitions and the non-Linux stubs a Mac
 compiles) and their symbols compared - a Linux-only signature change whose stub was not updated (12-05's
 numa_bind broke the macOS link and was found only on the Mac) refuses the deployment here, on the box with the
-compiler, instead of on a deploy.  The check SKIPs - exit 0 - on a box with no C++ compiler; --dry-run prints
-and runs nothing, so it never reaches the pre-check.
+compiler, instead of on a deploy.  The compile phases SKIP - exit 0 - on a box with no C++ compiler, but the
+textual backend-definitions phase still runs and can refuse the checkout (exit 1) there too (int-1312a N4 /
+check-non-linux-links: the old help said the whole check SKIPs); --dry-run prints and runs nothing, so it
+never reaches the pre-check.
 
 The beta install is set up once with the stock commands (its model, its own port, beside production); the gate
 updates its code and runs the checks.  The served-smoke and restart-saves steps run the install's own run config
@@ -480,7 +482,11 @@ def derive_longctx_config(cfg_path, log_path, out_path):
     derived VALID config - the same file with --max-context reduced to what the box backs
     (derive_overalloc) - to out_path and return its path; else None (nothing to derive: the config is not
     over-allocated, the log carries no warning, or it cannot be read - the step then runs the given config
-    and, if the box truly cannot hold it, the step's own refusals fail it, which is the gate's point)."""
+    and, if the box truly cannot hold it, the step's own refusals fail it, which is the gate's point).
+    Two caveats (gate-tool-fixes-1311 #5): the warning read is the install log's NEWEST (append-only,
+    last line wins each figure), so if the monitor step found the server already up it may be an earlier
+    load's, with a different config; and a config with no "log" key reads no warning at all - the step
+    NOTEs that and runs the config as given."""
     cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
     try:
         parallel = int(cfg.get("parallel") or 1)
@@ -713,16 +719,24 @@ def _hold_block(host: str, a) -> str:
             f"for pid, _cmd in RG.agent_stop_pids(sys.stdin.read(), \"{host}\"):\n"
             "    print(pid)' \"$GATE_BETA/tools\"\n"
             "}\n"
+            "# (gate-tool-fixes-1311 M1: the selection's exit status used to be dropped by $(...) - a broken\n"
+            "#  selection (the beta's python missing, or an older ref without agent_stop_pids) printed nothing\n"
+            "#  and \"[ -z ] && return 0\" proceeded to the unload, silently reopening the 12-17 race; the\n"
+            "#  status is kept now, and a broken selection fails loudly - a genuinely empty one still passes)\n"
+            "gate_agent_selection_failed() {\n"
+            "  echo \"FAIL: this host's agent selection did not run (the beta install's python, or an older ref without release_gate.agent_stop_pids) - not unloading beside agents that may still run (12-17 mangonel)\"\n"
+            "  exit 1\n"
+            "}\n"
             "gate_stop_agents() {\n"
             "  local pids i\n"
             "  for i in $(seq 1 24); do\n"
-            "    pids=$(gate_agent_pids)\n"
+            "    pids=$(gate_agent_pids) || gate_agent_selection_failed\n"
             "    [ -z \"$pids\" ] && return 0\n"
             "    echo \"stopping this host's agents ($pids): SIGTERM - the supervisor resumes them in their sessions\"\n"
             "    kill $pids 2>/dev/null\n"
             "    sleep 5\n"
             "  done\n"
-            "  pids=$(gate_agent_pids)\n"
+            "  pids=$(gate_agent_pids) || gate_agent_selection_failed\n"
             "  if [ -n \"$pids\" ]; then\n"
             "    echo \"FAIL: this host's agents still run after 2 min ($pids) - not unloading beside them: their retried requests would reload the model (12-17 mangonel)\"\n"
             "    exit 1\n"
@@ -749,23 +763,33 @@ def _tmp_leftover_block() -> str:
             "# gate's session folder cap then fell to ~0).  List the leftovers no process holds open,\n"
             "# delete their sessions/ (logs kept), saying so.\n"
             "gate_tmp_leftovers() {\n"
-            "  local d p l t busy\n"
+            "  local d probe busy\n"
             "  for d in /tmp/qwen4-* /tmp/longctx-*; do\n"
             "    [ -d \"$d\" ] || continue\n"
             "    [ -d \"$d/sessions\" ] || continue\n"
             "    busy=''\n"
-            "    for p in /proc/[0-9]*; do\n"
-            "      for l in \"$p/cwd\" \"$p/fd\"/*; do\n"
-            "        t=$(readlink \"$l\" 2>/dev/null) || continue\n"
-            "        case \"$t\" in \"$d\"|\"$d\"/*) busy=1; break 2;; esac\n"
-            "      done\n"
+            "    # (gate-tool-fixes-1311 #3: one find pass per probe instead of forking a readlink per\n"
+            "    #  /proc fd per leftover dir - the old shape was O(dirs x procs x fds) and could stall\n"
+            "    #  minutes on a busy host; find reads the links itself.  -lname's glob is fnmatch\n"
+            "    #  without FNM_PATHNAME, so \"$d/*\" covers the whole tree under d)\n"
+            "    for probe in /proc/[0-9]*/fd /proc/[0-9]*/cwd; do\n"
+            "      if [ -n \"$(find \"$probe\" \\( -lname \"$d\" -o -lname \"$d/*\" \\) -print -quit 2>/dev/null)\" ]; then\n"
+            "        busy=1; break\n"
+            "      fi\n"
             "    done\n"
             "    if [ -n \"$busy\" ]; then\n"
             "      echo \"NOTE a leftover work dir of a previous gate is in use - left alone: $d\"\n"
             "      continue\n"
             "    fi\n"
-            "    echo \"leftover of a previous gate (not in use): $d - its sessions/ deleted, logs kept\"\n"
-            "    rm -rf \"$d/sessions\"\n"
+            "    # (gate-tool-fixes-1311 #2: the delete is checked and announced after - the old line\n"
+            "    #  announced \"deleted\" before rm -rf and never checked it, so another user's leftover\n"
+            "    #  left the message wrong and the room unfreed)\n"
+            "    echo \"leftover of a previous gate (not in use): $d - deleting its sessions/, logs kept\"\n"
+            "    if rm -rf \"$d/sessions\"; then\n"
+            "      echo \"  removed: $d/sessions\"\n"
+            "    else\n"
+            "      echo \"  NOTE: $d/sessions could not be removed (another user's?) - the room check below is the judge\"\n"
+            "    fi\n"
             "  done\n"
             "}\n"
             "gate_tmp_leftovers\n")
@@ -1708,13 +1732,19 @@ def longctx_answer_verdict(finish, tokens, max_tokens) -> str | None:
     """None when the answer's end is honest; the reason when it is not.  A finish=length whose tokens are below
     the budget is the 1.3.4 bug's shape (test_batch_admit_fallback.py: "a budget refusal ending the request
     with its one token and finish length, which the client read as max tokens") - a refusal in disguise, and
-    the plan's "finish=length below max_tokens FAILS the gate"; any end other than stop/length is the request
-    not finished."""
+    the plan's "finish=length below max_tokens FAILS the gate"; a finish=length with NO token count is the
+    same check unreadable (a server omitting usage): the gate may not call it honest (gate-longctx #3), so
+    it fails too; any end other than stop/length is the request not finished."""
     if finish is None:
         return "the answer reported no finish_reason"
-    if finish == "length" and isinstance(tokens, int) and tokens < max_tokens:
-        return (f"finish=length below max_tokens ({tokens} < {max_tokens}): a refusal in disguise "
-                f"(the 1.3.4 bug's shape)")
+    if finish == "length":
+        if not isinstance(tokens, int):
+            return ("finish=length with no completion_tokens: the answer's token count is absent, so the "
+                    "1.3.4 shape (a refusal's one token ending the request with finish=length) cannot be "
+                    "ruled out - a server omitting usage does not pass the honesty check")
+        if tokens < max_tokens:
+            return (f"finish=length below max_tokens ({tokens} < {max_tokens}): a refusal in disguise "
+                    f"(the 1.3.4 bug's shape)")
     if finish not in ("stop", "length"):
         return f"finish_reason {finish!r}: the answer did not finish"
     return None
@@ -1821,6 +1851,13 @@ while IFS=$'\\t' read -r ENGINE CFG; do
   # model with this config before this step); the derivation is release_gate's own (derive_longctx_config).
   LONGCTX_CFG="$CFG"
   LONGCTX_LOG=$(.venv/bin/python -c 'import json,sys; v=json.load(open(sys.argv[1])).get("log"); print(v if isinstance(v, str) else "")' "$CFG" 2>/dev/null)
+  # (gate-tool-fixes-1311 #5: a config with no "log" key silently derived nothing - say so; and the warning
+  #  the derivation reads is the install log's NEWEST (append-only, last line wins each figure): if the
+  #  monitor step found the server already up, the newest warning may be an earlier load's, with a different
+  #  config - the derived config's echo names that)
+  if [ -z "$LONGCTX_LOG" ]; then
+    echo "NOTE long-ctx [$ENGINE]: the config names no \"log\" key - no over-allocation warning can be read, the step runs the config as given (the step's own refusals are the judge)"
+  fi
   DERIVED=$(.venv/bin/python - "$CFG" "$LONGCTX_LOG" "$GATE_OUT/longctx-derived-$ENGINE.json" <<'LONGCTXDERIVE'
 import sys
 sys.path.insert(0, "tools")
@@ -1830,7 +1867,7 @@ print(p or "")
 LONGCTXDERIVE
 )
   if [ -n "$DERIVED" ]; then
-    echo "the config $CFG is over-allocated for this box (the engine's load-time context check warns): the long-ctx step runs the derived config $DERIVED (--max-context reduced to what the box backs; the gate log names both configs)"
+    echo "the config $CFG is over-allocated for this box (the engine's load-time context check warns - the install log's newest such warning, which an earlier load with a different config could have left): the long-ctx step runs the derived config $DERIVED (--max-context reduced to what the box backs; the gate log names both configs)"
     LONGCTX_CFG="$DERIVED"
   fi
   SESS="$BETA/longctx-session-$ENGINE"
@@ -2893,7 +2930,8 @@ def main(argv=None) -> int:
         return 0
     # the non-Linux stubs pre-check (the module docstring): on this checkout, before any host is touched - a
     # tree whose non-Linux stubs drifted from its Linux definitions cannot build on the Mac, and the gate does
-    # not deploy it to find that out there.  (The check SKIPs - exit 0 - on a box with no C++ compiler.)
+    # not deploy it to find that out there.  (The compile phases SKIP on a box with no C++ compiler; the
+    #  textual backend-definitions phase still runs and can refuse the checkout - int-1312a N4.)
     print("--- stubs (local: tools/check_non_linux.py on this checkout) ---", flush=True)
     check = subprocess.run([sys.executable, str(ROOT / "tools" / "check_non_linux.py")],
                            capture_output=True, text=True)

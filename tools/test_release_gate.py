@@ -908,6 +908,12 @@ class AgentStop(unittest.TestCase):
         self.assertIn("still run after 2 min", s)
         self.assertIn("SIGTERM", s)
         self.assertLess(s.index("gate_stop_agents\n"), s.index(RG.MANGONEL_UNLOAD))
+        # (gate-tool-fixes-1311 M1: the selection's exit status is kept - a broken selection (missing beta
+        #  python, or an older ref without agent_stop_pids) fails loudly instead of printing nothing and
+        #  proceeding to the unload, the 12-17 race reopened silently)
+        self.assertIn("pids=$(gate_agent_pids) || gate_agent_selection_failed", s)
+        self.assertIn("gate_agent_selection_failed()", s)
+        self.assertEqual(s.count("gate_agent_selection_failed"), 3)   # (the definition + both call sites)
 
     def test_mortar_holds_and_stops_its_agents_too_and_removes_the_hold_after(self):
         s = steps(host="mortar")["served-smoke"]
@@ -1007,6 +1013,10 @@ class DerivedConfig(unittest.TestCase):
         self.assertIn("longctx-derived-$ENGINE.json", s)   # (int-14l: one derived config per engine - 1.4's per-engine long-ctx loop)
         self.assertIn("over-allocated for this box", s)
         self.assertIn("the gate log names both configs", s)
+        # (gate-tool-fixes-1311 #5: a config with no "log" key says so instead of silently deriving nothing,
+        #  and the derived echo names that the warning read is the install log's newest)
+        self.assertIn("the config names no", s)
+        self.assertIn("newest such warning", s)
         self.assertLess(s.index('LONGCTX_CFG="$DERIVED"'), s.index("tools/qwen4/long_ctx_check.py"))
         self.assertLess(s.index("LONGCTX_LOG="), s.index("LONGCTXDERIVE"))
 
@@ -1064,6 +1074,14 @@ class TmpLeftovers(unittest.TestCase):
         self.assertLess(s.index("gate_tmp_leftovers"), s.index("GATE_FREE_KB"))   # (the scan frees the room the check reads)
         for name in ("monitor", "page", "restart-saves", "long-answer", "long-ctx", "soak"):
             self.assertNotIn("gate_tmp_leftovers", steps()[name], name)
+        # (gate-tool-fixes-1311 #2: the delete is checked and announced after - the old line announced
+        #  "deleted" before rm -rf and never checked it)
+        self.assertIn('if rm -rf "$d/sessions"; then', s)
+        self.assertIn("could not be removed", s)
+        # (gate-tool-fixes-1311 #3: one find pass per probe instead of a readlink fork per /proc fd per
+        #  dir - the old shape was O(dirs x procs x fds) and could stall minutes on a busy host)
+        self.assertIn('-lname "$d/*"', s)
+        self.assertNotIn('for l in "$p/cwd" "$p/fd"/*', s)   # (the fork-per-fd loop is gone)
 
     def test_the_mac_and_the_win_never_get_the_scan(self):
         for name, script in RG.steps_for("mac", "v1.3.0-rc8", knobs()):
@@ -2020,6 +2038,11 @@ class LongCtxParsing(unittest.TestCase):
         self.assertIsNone(RG.longctx_answer_verdict("stop", 12, 48))
         self.assertIsNotNone(RG.longctx_answer_verdict(None, 12, 48))    # (no finish: not finished)
         self.assertIsNotNone(RG.longctx_answer_verdict("cancel", 12, 48))
+        # (gate-longctx #3: a finish=length with the token count absent reads honest at the base - the
+        # 1.3.4 shape slips through a growth turn on a server omitting usage; it fails now)
+        why = RG.longctx_answer_verdict("length", None, 48)
+        self.assertIsNotNone(why)
+        self.assertIn("no completion_tokens", why)
 
     def test_the_needle_verdict(self):
         """The needle checked in the last turn (the plan): the planted fact still there, the answer finished,

@@ -347,10 +347,16 @@ def _giveway_lines() -> list:
             continue
         mid = len(what) // 2
         spaces = [i for i, ch in enumerate(what) if ch == " "]
-        cut = min(spaces, key=lambda i: abs(i - mid))
-        # the joining space stays inside the first literal, so C++'s concatenation rebuilds `what` whole
-        lines.append(head + _cstr(what[:cut] + " "))
-        lines.append(" " * len(head) + _cstr(what[cut + 1:]) + "},")
+        if spaces:
+            cut = min(spaces, key=lambda i: abs(i - mid))
+            # the joining space stays inside the first literal, so C++'s concatenation rebuilds `what` whole
+            first, second = what[:cut] + " ", what[cut + 1:]
+        else:
+            # (p2-tuning-gen N-2: a `what` with no space at all - the old min() on the empty list raised a
+            #  latent ValueError; a plain mid cut, with no space inserted, rebuilds it whole too)
+            first, second = what[:mid], what[mid:]
+        lines.append(head + _cstr(first))
+        lines.append(" " * len(head) + _cstr(second) + "},")
     return lines
 
 

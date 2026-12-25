@@ -332,7 +332,13 @@ def main():
         if would:
             verdict, how = True, f"ninja -n: {len(would)} edge(s)"
         elif blind:
-            verdict, how = f in test, "graph: recorded input of the target's closure"
+            # (p1-bld1-deps 4: a blind folder's dry run cannot answer per input, and `f in test` is a
+            #  tautology - names is read from test - so the verdict is named for what the graph record
+            #  actually says: the file is a recorded input of the target's closure, and the dry run above
+            #  did not fail with it touched.  The per-input "touch it, ninja -n says rebuild" verdict is
+            #  only exercised on the folders whose dry run speaks.)
+            verdict, how = f in test, ("graph: recorded input of the target's closure (membership in the "
+                                       "recorded graph - not a rebuild the dry run showed)")
         else:
             verdict, how = False, "ninja -n: no edge would run"
         if not verdict:
@@ -342,8 +348,9 @@ def main():
             print(f"  ok    {f.relative_to(ROOT)} ({how})")
 
     if blind:
-        print(f"touch_each_input: {len(names)} input(s) tested, {len(names) - len(failed)} wired to the "
-              f"target's closure, {len(failed)} dangling -> {'PASS' if not failed else 'FAIL'}")
+        print(f"touch_each_input: {len(names)} input(s) tested, {len(names) - len(failed)} recorded in the "
+              f"target's closure (graph membership - a blind folder's dry run cannot answer per input), "
+              f"{len(failed)} dangling -> {'PASS' if not failed else 'FAIL'}")
     else:
         print(f"touch_each_input: {len(names)} input(s) tested, {len(names) - len(failed)} rebuild, "
               f"{len(failed)} would not -> {'PASS' if not failed else 'FAIL'}")

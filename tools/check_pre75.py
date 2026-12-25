@@ -8,9 +8,11 @@ it like src/ik2/ik2_off.cu); GitHub's runners cannot build CUDA for sm_61, so th
 The scanned set is the CMakeLists.txt targets the Pascal builds compile - saguaro-ik2 (and the ik2_kernels library it
 links) and saguaro-ling with its CUDA tests ling_kernels_test / ling_mixed_gu_test / ling_mv_heads_parity_test (and the
 maya_kernels / maya_kernels_cpu libraries they link) and maya-ds4 / saguaro-ds4 (saguaro.py's DS4_MIN_CC, Pascal
-on again since 1.2.8 P3, with its linked libraries) from the root CMakeLists.txt, strata / saguaro_kq / saguaro_kq_tab
-(qfn_engine's build targets) from engines/qfn/CMakeLists.txt - each target's .cu sources and the .cu / .cuh files they
-pull in through #include "...".
+on again since 1.2.8 P3, with its linked libraries) from the root CMakeLists.txt, and from engines/qfn/CMakeLists.txt
+strata / saguaro_kq / saguaro_kq_tab (qfn_engine's build targets) plus every test executable that file defines
+(SAGUARO_BUILD_TESTS defaults ON where tests/ and bench/micro exist, so a default Pascal build compiles them -
+sm61-nanosleep-test #4: the scan used to cover only the three library targets) - each target's .cu sources and the
+.cu / .cuh files they pull in through #include "...".
 
 Each file is read as the CUDA device pass of a Pascal card sees it: #if / #ifdef / #elif chains evaluated with
 __CUDA_ARCH__ = 610 and the build's own macros (SAGUARO_PRE75_BUILD for engines/qfn, SAGUARO_IK2_PASCAL for src/ik2,
@@ -209,14 +211,23 @@ def cuda_files(root: Path) -> dict:
             return [str(Path(rel).parent), (root / "include").as_posix(), (root / "src").as_posix(), *subdirs]
         for targets, world in ((IK2_TARGETS, WORLD_IK2), (IK2_TARGETS, WORLD_IK2_60), (LING_TARGETS, WORLD_LING),
                                (DS4_TARGETS, WORLD_DS4)):
-            got = {rel for rel in cmake_target_sources(text, targets) if rel.endswith((".cu", ".cuh"))}
+            got = {rel for rel in cmake_target_sources(text, targets)
+               if rel.endswith((".cu", ".cuh")) and (root / rel).is_file()}
             note((Path(rel).resolve().relative_to(root.resolve()).as_posix()
                   for rel in include_closure({(root / rel).as_posix() for rel in got}, bases_root)), world)
     qfn = root / "engines" / "qfn"
     qfn_cm = qfn / "CMakeLists.txt"
     if qfn_cm.exists():
-        got = {rel for rel in cmake_target_sources(qfn_cm.read_text(encoding="utf-8", errors="replace"),
-                                                   QFN_TARGETS) if rel.endswith((".cu", ".cuh"))}
+        qfn_text = qfn_cm.read_text(encoding="utf-8", errors="replace")
+        # (sm61-nanosleep-test #4: the test executables engines/qfn's CMakeLists defines are scanned too -
+        #  SAGUARO_BUILD_TESTS defaults ON where tests/ and bench/micro exist, so a default Pascal build
+        #  compiles them; the target list is read from the file, so a new test target is covered the day it
+        #  lands.  An add_executable whose source is behind an EXISTS guard the tree does not meet simply
+        #  contributes no readable file.)
+        test_targets = sorted({a.split()[0] for cname, a in cmake_commands(qfn_text)
+                               if cname == "add_executable" and a.split() and not IS_PATH.match(a.split()[0])})
+        got = {rel for rel in cmake_target_sources(qfn_text, list(QFN_TARGETS) + test_targets)
+               if rel.endswith((".cu", ".cuh")) and (qfn / rel).is_file()}
         subdirs = sorted(p.as_posix() for p in (qfn / "src").glob("*") if p.is_dir()) if (qfn / "src").is_dir() else []
 
         def bases_qfn(rel):

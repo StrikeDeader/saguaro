@@ -590,6 +590,9 @@ class TwoRunsAtOnce(unittest.TestCase):
         scratch_fixture(self.tmp)
         self.calls = []                     # (out_dir, stubs, existed_while_checking) each run's check_one saw
         self.errors = []
+        self.returns = []                   # (B3 / gate-parallel-scratch #3: each run's main() return - a
+                                            #  regression making main() exit non-zero on a clean run must
+                                            #  fail the test, and the base discarded it)
         self.barrier = threading.Barrier(2, timeout=60)
         self._patch(C, "compiler", lambda: "c++")     # (a compiler on the box or the run SKIPs, never reaching
                                                        #  check_one - and no compiler is run: the recorder is)
@@ -614,16 +617,22 @@ class TwoRunsAtOnce(unittest.TestCase):
         return args[0], "ok", ""
 
     def run_main(self):
-        with contextlib.redirect_stdout(io.StringIO()):
-            C.main([str(self.tmp)])
+        self.returns.append(C.main([str(self.tmp)]))
 
     def test_two_runs_at_once_use_different_folders(self):
-        threads = [threading.Thread(target=self.run_main) for _ in range(2)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=120)
+        # (gate-parallel-scratch #1: one redirect_stdout for both threads - two concurrent ones cross, each
+        #  swapping the process-global sys.stdout, so one run's output could land in the other's capture)
+        with contextlib.redirect_stdout(io.StringIO()):
+            threads = [threading.Thread(target=self.run_main) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=120)
         self.assertEqual(self.errors, [], "the two runs did not overlap (the barrier broke)")
+        self.assertEqual(sorted(self.returns), [0, 0],
+                         "each run's main() must return 0 on the clean fixture (B3 / gate-parallel-scratch "
+                         "#3: the base discarded the return values, so a regression making main() exit "
+                         "non-zero on a clean run passed)")
         self.assertEqual(len(self.calls), 2, "each run must reach check_one once (one source in the fixture)")
         first, second = (call[0] for call in self.calls)
         self.assertNotEqual(first, second, "two runs at once shared one work folder")

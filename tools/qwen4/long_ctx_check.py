@@ -108,6 +108,10 @@ SAVE_EVENT_RE = re.compile(r"sess_event=(turn_saved|wrote)\b.*?sess_tokens=(\d+)
 #   MIN_FINAL_FILLER        the smallest filler appended as a final turn - less and the loop grows no more.
 NEEDLE_QUESTION_TOKENS = 64
 FINAL_MARGIN = 512
+# (gate-longctx #4: seconds a turn's restore-evidence lines may take to reach the log before the restore
+# item declares their absence - the engine writes them at the request's start, so a genuine restore's line
+# is already there when the answer comes back; the poll is for a lagging writer, not for the restore itself)
+RESTORE_EVIDENCE_TIMEOUT = 30.0
 MIN_FINAL_FILLER = 256
 
 # The other production engines' own save lines (the plan p0-gm-per-engine item 1): DS4's slot keep writes a
@@ -235,7 +239,10 @@ class Logs:
             try:
                 size = p.stat().st_size if p.exists() else 0
                 with open(p, "rb") as f:
-                    f.seek(min(off, size))
+                    # (gate-longctx #2: a file smaller than its mark - truncated across a restart - reads
+                    # from 0, as the class docstring says; min(off, size) skipped the lines written while
+                    # the file was smaller than the mark, a third behaviour the docstring never named)
+                    f.seek(0 if size < off else off)
                     parts.append(f.read().decode("utf-8", "replace"))
             except OSError:
                 pass
@@ -537,56 +544,64 @@ def main() -> int:
     GW.register(work)
     work.mkdir(parents=True, exist_ok=True)
     keeper = WorkFolder(work, own=a.work is None and not a.keep_work, out=a.out).install()   # (--keep-work: kept, logs still copied)
-    cfg = json.loads(a.config.read_text(encoding="utf-8"))   # (only the port, the log and the saved conversations moved)
-    family = MQ.family_of(cfg)
-    label = RG.longctx_engine_label(family)
-    cfg, note = copied_config(cfg, family, work, a.port)
-    if note:
-        print(note)
-    cfg_path = work / "longctx.json"
-    server = [a.python, str(root / "serve" / "server.py"), "--config", str(cfg_path), "--port", str(a.port),
-              "--host", "127.0.0.1"]
-    print(f"engine: {family} ({label}): config {a.config}")
-    print(RG.longctx_impossible_skip())
-    # the per-release saved conversation (the plan p0-gm-per-engine item 2): checked against this config before
-    # the server starts - a wrong or stale artifact fails the run here, never silently grows past it
-    prepared = None
-    if a.prepared_session is not None:
-        cfg_ctx0 = read_max_context(cfg.get("args") or [])
-        prepared, why = load_prepared(a.prepared_session.resolve(), family, cfg_ctx0)
-        if prepared is None:
-            print(f"FAIL prepared-session: {why}")
+    # (gate-longctx #5: the config read, the args index and the session-dir move used to run before the run's
+    # try, so a malformed config or a missing key exited as a traceback - the exit code was right, the message
+    # was not; the setup's failures are the step's verdict too, as clean FAIL lines)
+    try:
+        cfg = json.loads(a.config.read_text(encoding="utf-8"))   # (only the port, the log and the saved conversations moved)
+        family = MQ.family_of(cfg)
+        label = RG.longctx_engine_label(family)
+        cfg, note = copied_config(cfg, family, work, a.port)
+        if note:
+            print(note)
+        cfg_path = work / "longctx.json"
+        server = [a.python, str(root / "serve" / "server.py"), "--config", str(cfg_path), "--port", str(a.port),
+                  "--host", "127.0.0.1"]
+        print(f"engine: {family} ({label}): config {a.config}")
+        print(RG.longctx_impossible_skip())
+        # the per-release saved conversation (the plan p0-gm-per-engine item 2): checked against this config before
+        # the server starts - a wrong or stale artifact fails the run here, never silently grows past it
+        prepared = None
+        if a.prepared_session is not None:
+            cfg_ctx0 = read_max_context(cfg.get("args") or [])
+            prepared, why = load_prepared(a.prepared_session.resolve(), family, cfg_ctx0)
+            if prepared is None:
+                print(f"FAIL prepared-session: {why}")
+                return 1
+            n = seed_sessions(a.prepared_session.resolve(), work)
+            print(f"prepared session: {a.prepared_session} ({prepared['target']} tokens, {len(prepared['hist'])} "
+                  f"messages, {n} session file(s) seeded into {work / 'sessions'}) - the max_context conversation "
+                  f"is restored from it, not grown live")
+        print(f"work {work}\nconfig: {json.dumps(cfg)}\nserver: {' '.join(server)}")
+        if a.dry_run:
+            print("the plan (dry run - nothing sent):")
+            if prepared is not None:
+                print(f"  items:       grow-200k (~{a.long_tokens} tokens), ctx-file (the prepared "
+                      f"{prepared['target']}-token conversation restored from the saved file), restore (restart + "
+                      f"continue grow-200k), pair (2 x ~{a.pair_tokens} at once)")
+            else:
+                print(f"  items:       grow-200k (~{a.long_tokens} tokens), grow-ctx (the configured --max-context), "
+                      f"restore (restart + continue each), pair (2 x ~{a.pair_tokens} at once)")
+            print(f"  growth:      agent-style turns of ~{a.turn_tokens}-token tool results, every answer appended "
+                  f"as answered; the needle {NEEDLE!r} planted in the first turn, checked in the last")
+            print(f"  verdicts:    release_gate's own - longctx_refusal_lines / longctx_answer_verdict / "
+                  f"longctx_needle_verdict / longctx_restore_lines")
+            keeper.cleanup()
+            return 0
+        cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+        if family == "qfn" and "--session-dir" not in (cfg.get("args") or [])[:-1]:
+            print("FAIL config: the config has no --session-dir - the restore item cannot run (the host's "
+                  "production config must carry it: the gate proves the restore path)")
+            keeper.cleanup()
             return 1
-        n = seed_sessions(a.prepared_session.resolve(), work)
-        print(f"prepared session: {a.prepared_session} ({prepared['target']} tokens, {len(prepared['hist'])} "
-              f"messages, {n} session file(s) seeded into {work / 'sessions'}) - the max_context conversation "
-              f"is restored from it, not grown live")
-    print(f"work {work}\nconfig: {json.dumps(cfg)}\nserver: {' '.join(server)}")
-    if a.dry_run:
-        print("the plan (dry run - nothing sent):")
-        if prepared is not None:
-            print(f"  items:       grow-200k (~{a.long_tokens} tokens), ctx-file (the prepared "
-                  f"{prepared['target']}-token conversation restored from the saved file), restore (restart + "
-                  f"continue grow-200k), pair (2 x ~{a.pair_tokens} at once)")
-        else:
-            print(f"  items:       grow-200k (~{a.long_tokens} tokens), grow-ctx (the configured --max-context), "
-                  f"restore (restart + continue each), pair (2 x ~{a.pair_tokens} at once)")
-        print(f"  growth:      agent-style turns of ~{a.turn_tokens}-token tool results, every answer appended "
-              f"as answered; the needle {NEEDLE!r} planted in the first turn, checked in the last")
-        print(f"  verdicts:    release_gate's own - longctx_refusal_lines / longctx_answer_verdict / "
-              f"longctx_needle_verdict / longctx_restore_lines")
-        keeper.cleanup()
-        return 0
-    cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
-    if family == "qfn" and "--session-dir" not in (cfg.get("args") or [])[:-1]:
-        print("FAIL config: the config has no --session-dir - the restore item cannot run (the host's "
-              "production config must carry it: the gate proves the restore path)")
-        keeper.cleanup()
-        return 1
-    cfg_ctx = read_max_context(cfg["args"])
-    if cfg_ctx is None:
-        print("FAIL config: the config carries no --max-context: the configured context cannot be proved "
-              "(the engine's printed guaranteed context may still name it)")
+        cfg_ctx = read_max_context(cfg["args"])
+        if cfg_ctx is None:
+            print("FAIL config: the config carries no --max-context: the configured context cannot be proved "
+                  "(the engine's printed guaranteed context may still name it)")
+            keeper.cleanup()
+            return 1
+    except Exception as e:   # noqa: BLE001 - a malformed config, a missing key or an unreadable file is the step's verdict
+        print(f"FAIL config/setup: {type(e).__name__}: {e}")
         keeper.cleanup()
         return 1
     logs = Logs(work)
@@ -687,14 +702,24 @@ def main() -> int:
         if pending:
             stop()
             start()
-            restart_mark = logs.sizes()
             for name in restore_names:
                 c = pending.get(name)
                 if c is None:
                     continue
                 t2 = time.time()
+                # (gate-longctx M1/#1: the mark is each conversation's OWN, taken before ITS turn - one
+                # restart-wide mark let grow-200k's restore line satisfy grow-ctx's check when grow-ctx
+                # silently re-read its prompt from 0; the ctx-file item above already marks per turn)
+                mark = logs.sizes()
                 nwhy, _text, nerr, _pt, _ct = needle_turn(a.port, model, c["hist"], a)
-                restored = RG.longctx_restore_lines(logs.text_since(restart_mark))
+                restored = RG.longctx_restore_lines(logs.text_since(mark))
+                # (gate-longctx #4: a lagging log write gets a short poll before absence is declared -
+                # wait_saved polls for the same reason; a genuine restore's line is already there)
+                if nerr is None and nwhy is None and not restored:
+                    end = time.time() + RESTORE_EVIDENCE_TIMEOUT
+                    while not restored and time.time() < end:
+                        time.sleep(1.0)
+                        restored = RG.longctx_restore_lines(logs.text_since(mark))
                 if nerr is not None:
                     why = f"the continued request failed: {nerr[:200]}"
                     ok = False
@@ -703,7 +728,8 @@ def main() -> int:
                     ok = False
                 elif not restored:
                     why = ("the answer came back (finish=stop, the needle recalled) but the log carries no "
-                           "restore line since the restart - the conversation was re-read from 0, not restored "
+                           "restore line in the turn's window (the conversation's own mark to now, and the "
+                           "short poll) - the conversation was re-read from 0, not restored "
                            "from the engine's saved-conversation folder (the RCA's failure lives in the "
                            "restore path)")
                     ok = False

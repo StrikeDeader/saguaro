@@ -574,7 +574,8 @@ SKIP_DIR_RE = re.compile(r"^(build[^/\\]*|.*-build|cmake-build.*)$", re.I)
 SKIP_PATHS = ("ref-configs/", "bench/results/", "engines/qfn/bench/results/", "tools/saguaro/", "docs/triage/",
               "ref/", "scratch/", "tools/test_rename_upstream.py",          # the tool's own tests and its manual
               "docs/UPSTREAM.md",                                           # must spell the old names
-              "tools/names_scan.py", "config/names.csv")                    # (the names inventory classifies them)
+              "tools/names_scan.py", "tools/test_names_scan.py",
+              "config/names.csv")                    # (the names inventory and its tests classify them)
 SKIP_NAMES = {"CHANGELOG.md", "NOTICE.md", "DIVERGENCE.md", "UPSTREAM.md"}   # (the register and the intake guide name both sides)
 # plans, reports and the review / fix notes written from them quote the old names to describe them: skipped, as
 # the register above

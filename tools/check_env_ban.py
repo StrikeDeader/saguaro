@@ -13,8 +13,12 @@ The allowlist holds (file, name) pairs, not names alone: a new name is a new rea
 name read from a new file - a read that moves is a read that gets reviewed (CFG-2). Stale pairs -
 allowlisted reads the tree no longer carries - are reported, not failed; --write drops them.
 
-Read shapes, line by line (known limits: a call split over lines, a name built at runtime, and a name
-in a dict literal are not seen; whole-line comments are out):
+Read shapes, line by line (known limits: a call split over lines, a name built at runtime, a name
+in a dict literal, and a name that reaches env.get through a VARIABLE - a table-driven read, e.g. the
+calibrate driver's LOAD_FIELDS mirror, tools/calibrate_driver/profile.py - are not seen; whole-line
+comments are out.  The table-driven shape is p11-calib-profile-reland N2 / p11-calib-profile N4's blind
+spot: the mirror cannot outrun the ban because tools/test_check_env_ban.py pins every LOAD_FIELDS env
+name to one the allowlist already audits):
   C++ - src/ and engines/, third_party/ out, the same trees, shapes and comment rule as
         tools/gen_env_switch_table.py, whose name set this agrees with (a test pins it):
           saguaro_env("<X>") reads SAGUARO_<X>;  getenv("SAGUARO_<X>") reads that name

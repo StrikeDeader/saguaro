@@ -156,7 +156,10 @@ def parse_text(text: str) -> dict:
             pending_by_t = True
             rec["headers"].append(line.strip())
             continue
-        pending_by_t = False
+        # (p9-branch-decode-measure 2: the flag is sticky.  The old code reset it on any line that was
+        #  neither a T line nor a header, so a merged capture interleaving other lines - a timing line, a
+        #  blank line - between a header and its T block dropped the whole block.  The T-line pattern is
+        #  specific (^T<width> (n=<k>):), so once a header was seen the matches that follow are by-T lines.)
         m = RE_BY_ROWS.search(line)
         if m:
             slot = rec["by_rows"].setdefault(int(m.group(1)), {})
