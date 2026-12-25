@@ -8,6 +8,8 @@
 
 #include <atomic>
 #include <cstdio>
+#include <mutex>
+#include <shared_mutex>
 #include <thread>
 #include <vector>
 
@@ -323,8 +325,66 @@ static void gated_launch_test() {
     check((g.lk.load() & (kHostGateReaders | kHostGateExclusive)) == 0, "no reader count or hold left behind");
 }
 
+// A give-back also holds the capture lock for its device sync.  Captures take the two in both orders: a capture's body
+// enters a gate, and session_capture begins its captures inside its gates.  Every thread must get through.
+static void lock_beside_test() {
+    constexpr int kIters = 3000;
+    HostGate g;
+    std::shared_mutex capture;
+    std::atomic<int> violations{0}, capturing{0};
+    std::atomic<bool> draining{false};
+    const auto body = [&] {
+        ++capturing;
+        if (draining.load()) ++violations;
+        std::this_thread::yield();
+        if (draining.load()) ++violations;
+        --capturing;
+    };
+    std::vector<std::thread> th;
+    th.emplace_back([&] {
+        for (int i = 0; i < kIters; ++i) {
+            std::shared_lock<std::shared_mutex> hold(capture);
+            strata::core::host_gate_enter(g);
+            body();
+            strata::core::host_gate_leave(g);
+        }
+    });
+    th.emplace_back([&] {
+        for (int i = 0; i < kIters; ++i) {
+            strata::core::host_gate_enter(g);
+            {
+                std::shared_lock<std::shared_mutex> hold(capture);
+                body();
+            }
+            strata::core::host_gate_leave(g);
+        }
+    });
+    th.emplace_back([&] {   // a capture of another pool: it never enters this gate
+        for (int i = 0; i < kIters; ++i) {
+            std::shared_lock<std::shared_mutex> hold(capture);
+            body();
+        }
+    });
+    int drains = 0;
+    for (int i = 0; i < 300; ++i) {
+        strata::core::host_gate_lock_beside(g, capture, [&] {
+            draining.store(true);
+            if (capturing.load() != 0) ++violations;
+            ++drains;
+            draining.store(false);
+        });
+        strata::core::host_gate_unlock(g, true);
+        std::this_thread::yield();
+    }
+    for (auto& t : th) t.join();
+    check(drains == 300, "every give-back got both locks");
+    check(violations.load() == 0, "no drain runs beside an open capture");
+    check(g.lk.load() == 0, "the gate is left free");
+}
+
 int main() {
     ordering_test();
+    lock_beside_test();
     epoch_test();
     bound_test();
     nesting_test();
