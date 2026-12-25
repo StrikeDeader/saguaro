@@ -1184,8 +1184,9 @@ class RunHost(unittest.TestCase):
     """run_host with ssh_run mocked (the plan: the tests mock the ssh/systemctl calls): around Paul's box's
     model steps the agents are held over ssh to mangonel (touch before, rm after - also when the step fails or
     the host is unreachable), a step's exit 254 is an AWAY with the script's reason, an unreachable host is
-    still an AWAY, and after the run the host's own gate scratch dirs are removed (the plan tools-tmp-cleanup),
-    unless --keep-work kept them or the host is unreachable.  The restoration itself is the script's own trap
+    still an AWAY, and after a run that passed the host's own gate scratch dirs are removed (the plan
+    tools-tmp-cleanup), unless --keep-work kept them, the host is unreachable, or the run FAILED (gate-tools-141
+    item 1: the failed step's logs stay).  The restoration itself is the script's own trap
     (asserted in ProdClear)."""
 
     def setUp(self):
@@ -1292,10 +1293,11 @@ class RunHost(unittest.TestCase):
         failed step's copied logs survive for debugging - the verdict is already made, but the logs are the
         evidence."""
         self.replies["mangonel"] = [(0, ""), (1, "the compile stopped")]
-        rc, rows, _ = self.run_host("mangonel")
+        rc, rows, out = self.run_host("mangonel")
         self.assertEqual(rc, 1)
         self.assertEqual(rows[-1]["verdict"], "FAIL")
         self.assertFalse([s for h, s in self.calls if s.startswith(RG.SCRATCH_CLEANUP_MARK)])
+        self.assertIn("the gate's scratch on mangonel is kept", out)
 
     def test_a_failed_step_prints_every_line_not_just_a_tail(self):
         """gate-keeps-failed-logs: the failed step's whole output is printed, so a FAIL line (and the reason

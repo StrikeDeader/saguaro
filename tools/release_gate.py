@@ -2710,7 +2710,10 @@ def run_host(host: str, ref: str, a, path: Path) -> int:
         print(f"{results[name]} {name}", flush=True)
     # a failed run keeps its logs: the scratch cleanup (the plan tools-tmp-cleanup) is skipped so the failed
     # step's copied logs (scratch/gate-out) survive for debugging; --keep-work and an unreachable host skip it too
-    if not unreachable and not a.keep_work and not failed:
+    if failed:
+        print(f"NOTE: the gate's scratch on {host} is kept: the run FAILED at {failed} - the step's work folder "
+              f"and its copied logs are under {a.beta}/var/gate-work and {a.beta}/scratch/gate-out")
+    elif not unreachable and not a.keep_work:
         try:
             rc_s, out_s = ssh_run(host, scratch_cleanup_script(host, a.beta))
         except (OSError, subprocess.SubprocessError) as e:
