@@ -127,6 +127,11 @@ inline cudaError_t cudaMemcpy2DAsync(void* d, size_t dp, const void* s, size_t s
                                      cudaStream_t st = nullptr) {
     return strata::gpu::memcpy_2d_async(d, dp, s, sp, w, h, k, st);
 }
+inline cudaError_t cudaMemcpy2D(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, cudaMemcpyKind k) {
+    const cudaError_t e = strata::gpu::memcpy_2d_async(d, dp, s, sp, w, h, k, nullptr);
+    const cudaError_t w8 = strata::gpu::device_synchronize();
+    return e != cudaSuccess ? e : w8;
+}
 inline cudaError_t cudaMemcpyPeerAsync(void* d, int dd, const void* s, int sd, size_t n, cudaStream_t st = nullptr) {
     return strata::gpu::memcpy_peer_async(d, dd, s, sd, n, st);
 }
