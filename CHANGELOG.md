@@ -11,115 +11,7 @@ behind one server and one web UI, tuned for older multi-GPU hardware (NVIDIA Tur
 AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 
-### Saguaro 1.4.0 (2026-12-24)
-
-1.4 replaces the 1.3 line. Its main change is how memory is handled: a conversation that needs more memory waits for
-it instead of being refused, and a config that asks for more than the machine has gets a warning instead of a stop.
-This section says what 1.4 is for a user. The prerelease section below lists the fixes of each beta. Every renamed
-setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
-
-- **Two new models: NemoChonk Nano (Mistral 5) and Muse Glimmer 1.5 30B (Meta),** on a new shared engine program,
-  `saguaro-model`. Text only for now, on NVIDIA and AMD, not on the Mac, and not tuned yet: the performance work
-  comes in 1.4.1. With several cards the
-  layers are shared out over them. Contexts go up to 1M. NemoChonk Nano's output (MXFP4) matches llama.cpp's at KL 0.0037
-  (the same top token at 97.9 % of 2K positions). The setup offers both (`--model nemochonk`, `--model glimmer`); they
-  are no PC's default. [NemoChonk](docs/models/nemochonk.md), [Glimmer](docs/models/glimmer.md).
-- **The memory runtime.** When the Qwen engine loads, it works out what the context and the number of parallel answers
-  need on each card and in RAM. If the machine is short, it says what is missing and which context fits, and loads
-  anyway; `/metrics` shows it too (`saguaro_overallocated`, `saguaro_overallocation_shortfall_bytes`). While it runs, a
-  conversation that needs more memory waits, and the expert cache and idle conversations give some back. A refusal for
-  lack of memory is the last resort. `"memory_mode": "dedicated"` in the config's `"settings"` block locks the memory at
-  load, for a machine that only runs the model; if the lock fails, the load goes on without it and says so
-  (`saguaro_pin_failed`).
-- **`--update` checks the memory plan** of every Qwen config with the new engine. A context that does not fit in VRAM
-  and RAM together gets a warning with the numbers. When a card cannot hold its own share, a terminal offers the
-  suggested context, the config as it is, or cancel; without a terminal the update stops and puts the old version back.
-- **A list of settings, `config/settings.toml`.** It names every user setting with its type, default and range. The old
-  options and config keys keep working and are still the ones to use. The newer settings (`memory_mode`,
-  `ram_cap_mib`, `vram_cap_mib`, `full_context_conversations`, `oom_priority`, `ignore_machine_profile`, `turbo`,
-  `no_peer`) and the engine switches of 1.3.11 to 1.3.13 go into the config's `"settings"` block. The Qwen engine stops
-  the load on a key it does not know and names it; `python3 tools/settings_schema.py <config.json>` checks a config
-  before a start. [docs/SETTINGS-TOML.md](docs/SETTINGS-TOML.md).
-- **Priority reads (opt-in, `SAGUARO_PRIORITY_READS=1`).** A request can ask for a queue level in its model name
-  (`"<model>:high"`, `:normal`, `:low`), for programs that cannot set a request field. The request's own `priority` and
-  the `X-Saguaro-Priority` header win over it. While a high request reads or answers, a lower one's prompt is read only
-  in the gaps, and it keeps what it has read. A low read still gets at least `SAGUARO_PRIORITY_LOW_MIN_SHARE` (0.25) of
-  a full chunk each turn. While it is on, `/metrics` counts requests by priority.
-- **Holding your GPUs for other work.** `./saguaro.sh --hold-cards "<reason>" [--cards 0,1] [--for 2h | --until HH:MM]
-  [--who NAME]` keeps Saguaro off the cards; `--hold-status` shows the holds and `--release-cards` ends them. During a
-  hold a start stops before it touches a GPU, with one line and exit code 75. A running server does not load its model
-  again and answers 503 with the reason. No hold lasts longer than 24 hours. `tools/card_hold.py guard -- CMD` puts the
-  same check in front of other programs. Under systemd use `RestartPreventExitStatus=75`.
-  [docs/USING.md](docs/USING.md#holding-your-gpus-for-other-work).
-- **Saved conversations are a cache.** A save belongs to the model, the settings and the engine version that wrote it.
-  When one of those changes, the next start deletes the saves that no longer match and reads those conversations again
-  from their text.
-- **An answer that runs out of RAM waits instead of ending the engine.** When a long chat (131,072 tokens, 163,840 and
-  so on) needed more RAM for its context while the machine was near its 4 GiB reserve, the engine stopped with "host
-  copy is not backed" and every answer was lost (seen on a 31 GB PC with a P40). Now that answer waits, idle chats give
-  their RAM, and it goes on when there is room; other answers keep running. If nothing can make room for 120 s and no
-  other answer is running, that one answer ends. Its text and conversation are kept, and a note gives the numbers.
-- Mac: two chats at once could disturb each other. When a chat's short prompt was read while another chat had just been
-  read or was answering, the other chat took over a few tokens of the wrong conversation (seen as a red picture called
-  "yellow", the colour in the other chat). In every Mac version since 1.3.4; other machines were never affected.
-- **Mac: reply tokens at the right positions with pictures and parallel chats** (wrong since 1.3.4). Conversations saved
-  by an older Mac build can hold the wrong positions, so the first start deletes them. NVIDIA and AMD are not affected.
-- **Mac: drafting is repeatable, and on by default.** Qwen4-35B-A3B's drafter could read its data while it was still
-  being written, so the same question could get another answer after a restart. That is fixed: drafted text matched
-  undrafted text on 54 of 54 checks, the same over 5 fresh starts. `--drafting off` at setup turns drafting off.
-- **Mac: 3 GB of the GPU's memory share stay free** when experts are streamed from the SSD. A larger
-  `SAGUARO_METAL_ARENA_GB` in the config is lowered to fit, and the log says so: on an M2 Max with 32 GB, 14.4 GB
-  becomes 12.79 GB. Measured there with Qwen4-35B-A3B UD-Q4_K_XL, fresh starts and 2K-token prompts: two chats at once
-  write 27.6 tokens/s together (1.3.13: 28.1), one chat 25.0 (1.3.13: 24.6).
-- **A picture question no longer waits for a running text answer.** The picture is read beside it. One picture is read
-  at a time.
-- **A long prompt with drafting no longer fails on a card that cannot use registered host memory** (#31; seen on a P40
-  under Windows with `--kv-resident`): "mtp prefill: an illegal memory access" at the end of the prompt. Past 262K tokens
-  the drafter now also uses the right positions on NVIDIA, so its drafts are accepted as often as below.
-- **The Windows build compiles again** (#31). Two names in the code clashed with names in the Windows SDK. A test now
-  finds such names. One log text changed: `ik2::k::pascal::` is now `ik2::k::pascal60::`.
-- **Tesla P40: about 5 % faster again in the Qwen engine than beta.2 and later** (#30; measured on two P40s, reading and
-  writing alike). A compiler flag meant for the other engines had reached it.
-- **Tesla P40: the faster expert kernels are on by default** (`p40_expert`; Qwen4's Q5_K and Q6_K experts). Without them a
-  P40 loses 14-22 % of its answer speed (#34). They add the same terms in another order, so a near-tie can pick another
-  word. `"p40_expert": false` in the `"settings"` block turns them off; then the answers match the plain kernel's.
-
-- **No expert is left out unless you ask for it.** A config with one conversation at a time could skip rarely used
-  experts that were not in VRAM, on NVIDIA cards and the RX 9070 series (also in 1.3.x). On a Tesla P40 that changed a
-  word of an answer after a pause. It is off by default now; `SAGUARO_ROUTE_TAIL_SKIP=7` in the config's `"env"` turns
-  it back on.
-- **A server no longer starts more open than its config says.** `api_key`, `allow`, `host` and `cors_origins` inside the
-  `"settings"` block were ignored without a word (1.4.0-rc1). Now the start stops and names the key and its right place.
-  An error in a key's priority no longer prints the key.
-
-**Upgrading from 1.3.x** - run `./saguaro.sh --update` and restart. The full list is in
-[docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md):
-
-- `--update` updates the installed configs. A switch in `"env"` that only repeats the built-in value is removed (the old
-  config is kept beside it, `.bak-<date>-pre-live-config`); others stay. `DS4_*` and `HY4_*` names get their `SAGUARO_`
-  prefix. Qwen4's draft floor moves from 0.7 to 0.5 where the config has the old value. Turbo is written into the config
-  of a model that has it set up.
-- 18 `SAGUARO_*` switches of 1.3.11 no longer work: they are settings now. 6 switches of 1.3.12 and 1.3.13 are settings
-  too, and their old names still work. `--update` moves all 24 from a config's `"env"` into its `"settings"` block.
-- The first update can stop with `could not check out v1.4.0: Aborting` when old files were copied into the folder, and
-  `git pull` does not work from the branch `main`.
-  [What to do](docs/UPGRADING-1.4.md#if-the-first-update-stops).
-- 13 switches are gone. Four now always use their earlier default (`SAGUARO_GLM_KDA_GRAPH`, `SAGUARO_GLM_CPU_PIN`,
-  `SAGUARO_GLM_MULTI_BOUNDARY`, `SAGUARO_SM75_Q8G_ROWS`); nine were never read. A start names each one it finds.
-- To go back: `./saguaro.sh --update --ref v1.3.13`. Conversations saved by 1.4 then start fresh.
-
-**Known differences**:
-
-- Text at temperature 0 is not identical to 1.3.x on every machine. **Tesla P40:** the grouped expert kernel's new order
-  of adding (above), and memory given back at other moments. **Mac:** the two fixes above. **Tesla T4 and RX 9070 XT:**
-  no cause was found in the code. A config that still sets one of the 18 switches gets the default instead;
-  `python3 tools/resolved_settings.py --arch sm_61 --config <config> --other <the 1.3 install>` lists the differences.
-- Turbo is the one mode that trades accuracy for speed. The model's config says whether it is available and at which
-  level (`settings.turbo`). A chat turns it on with the page's button, a request with its own `turbo` field. Every Turbo
-  reply says its level (`saguaro_turbo`), and its caches are kept apart from exact chats. Where the config does not offer
-  it, a request that asks for it is refused.
-
-### Saguaro 1.4.1 (in work)
+### Saguaro 1.4.1-rc1 (2026-12-25, prerelease)
 
 - MCP tools: when the output limit ends the answer right after a tool call the model had finished, the call now runs and
   the turn goes on as after a normal stop; a call the limit cut off mid-way still never runs. Before, ending at the limit
@@ -248,6 +140,9 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
   an answer (about 25 s alone), and the answer went on at 19 tokens a second (34 alone); before, it nearly stood still. Among
   several prompts the one with the least left goes first, and none waits more than about 20 s for its turn.
   `"decode_share": 0` in the config brings the old order back.
+- **Muse Glimmer can think for a long time, and the thinking counts against the token limit.** With a small `max_tokens` the
+  answer can end empty (finish reason `length`). On a puzzle-like question 2 of 4 runs were still thinking after 6,000
+  tokens; asked in plain words, 4 of 4 answered after 999 to 2,928 tokens. Leave room for it in `max_tokens`.
 - **Muse Glimmer on one smaller card:** what does not fit stays in RAM and is read from there each step, as little as the
   context in use needs, instead of a refusal.
 - **See the whole setup without changing anything.** `./saguaro.sh --setup --preview` walks every question and says
@@ -278,6 +173,114 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
 - **Requests with a rank: a low-ranked request no longer stops the queue.** When a long read had given way while one waited,
   or when a rank-0 request had waited long for memory, no new request started until the low one had aged - with rank 0 for
   good. A conversation's own level, set on the Monitor, now moves its turns' rank too; a rank the client named stays.
+
+### Saguaro 1.4.0 (2026-12-24)
+
+1.4 replaces the 1.3 line. Its main change is how memory is handled: a conversation that needs more memory waits for
+it instead of being refused, and a config that asks for more than the machine has gets a warning instead of a stop.
+This section says what 1.4 is for a user. The prerelease section below lists the fixes of each beta. Every renamed
+setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
+
+- **Two new models: NemoChonk Nano (Mistral 5) and Muse Glimmer 1.5 30B (Meta),** on a new shared engine program,
+  `saguaro-model`. Text only for now, on NVIDIA and AMD, not on the Mac, and not tuned yet: the performance work
+  comes in 1.4.1. With several cards the
+  layers are shared out over them. Contexts go up to 1M. NemoChonk Nano's output (MXFP4) matches llama.cpp's at KL 0.0037
+  (the same top token at 97.9 % of 2K positions). The setup offers both (`--model nemochonk`, `--model glimmer`); they
+  are no PC's default. [NemoChonk](docs/models/nemochonk.md), [Glimmer](docs/models/glimmer.md).
+- **The memory runtime.** When the Qwen engine loads, it works out what the context and the number of parallel answers
+  need on each card and in RAM. If the machine is short, it says what is missing and which context fits, and loads
+  anyway; `/metrics` shows it too (`saguaro_overallocated`, `saguaro_overallocation_shortfall_bytes`). While it runs, a
+  conversation that needs more memory waits, and the expert cache and idle conversations give some back. A refusal for
+  lack of memory is the last resort. `"memory_mode": "dedicated"` in the config's `"settings"` block locks the memory at
+  load, for a machine that only runs the model; if the lock fails, the load goes on without it and says so
+  (`saguaro_pin_failed`).
+- **`--update` checks the memory plan** of every Qwen config with the new engine. A context that does not fit in VRAM
+  and RAM together gets a warning with the numbers. When a card cannot hold its own share, a terminal offers the
+  suggested context, the config as it is, or cancel; without a terminal the update stops and puts the old version back.
+- **A list of settings, `config/settings.toml`.** It names every user setting with its type, default and range. The old
+  options and config keys keep working and are still the ones to use. The newer settings (`memory_mode`,
+  `ram_cap_mib`, `vram_cap_mib`, `full_context_conversations`, `oom_priority`, `ignore_machine_profile`, `turbo`,
+  `no_peer`) and the engine switches of 1.3.11 to 1.3.13 go into the config's `"settings"` block. The Qwen engine stops
+  the load on a key it does not know and names it; `python3 tools/settings_schema.py <config.json>` checks a config
+  before a start. [docs/SETTINGS-TOML.md](docs/SETTINGS-TOML.md).
+- **Priority reads (opt-in, `SAGUARO_PRIORITY_READS=1`).** A request can ask for a queue level in its model name
+  (`"<model>:high"`, `:normal`, `:low`), for programs that cannot set a request field. The request's own `priority` and
+  the `X-Saguaro-Priority` header win over it. While a high request reads or answers, a lower one's prompt is read only
+  in the gaps, and it keeps what it has read. A low read still gets at least `SAGUARO_PRIORITY_LOW_MIN_SHARE` (0.25) of
+  a full chunk each turn. While it is on, `/metrics` counts requests by priority.
+- **Holding your GPUs for other work.** `./saguaro.sh --hold-cards "<reason>" [--cards 0,1] [--for 2h | --until HH:MM]
+  [--who NAME]` keeps Saguaro off the cards; `--hold-status` shows the holds and `--release-cards` ends them. During a
+  hold a start stops before it touches a GPU, with one line and exit code 75. A running server does not load its model
+  again and answers 503 with the reason. No hold lasts longer than 24 hours. `tools/card_hold.py guard -- CMD` puts the
+  same check in front of other programs. Under systemd use `RestartPreventExitStatus=75`.
+  [docs/USING.md](docs/USING.md#holding-your-gpus-for-other-work).
+- **Saved conversations are a cache.** A save belongs to the model, the settings and the engine version that wrote it.
+  When one of those changes, the next start deletes the saves that no longer match and reads those conversations again
+  from their text.
+- **An answer that runs out of RAM waits instead of ending the engine.** When a long chat (131,072 tokens, 163,840 and
+  so on) needed more RAM for its context while the machine was near its 4 GiB reserve, the engine stopped with "host
+  copy is not backed" and every answer was lost (seen on a 31 GB PC with a P40). Now that answer waits, idle chats give
+  their RAM, and it goes on when there is room; other answers keep running. If nothing can make room for 120 s and no
+  other answer is running, that one answer ends. Its text and conversation are kept, and a note gives the numbers.
+- Mac: two chats at once could disturb each other. When a chat's short prompt was read while another chat had just been
+  read or was answering, the other chat took over a few tokens of the wrong conversation (seen as a red picture called
+  "yellow", the colour in the other chat). In every Mac version since 1.3.4; other machines were never affected.
+- **Mac: reply tokens at the right positions with pictures and parallel chats** (wrong since 1.3.4). Conversations saved
+  by an older Mac build can hold the wrong positions, so the first start deletes them. NVIDIA and AMD are not affected.
+- **Mac: drafting is repeatable, and on by default.** Qwen4-35B-A3B's drafter could read its data while it was still
+  being written, so the same question could get another answer after a restart. That is fixed: drafted text matched
+  undrafted text on 54 of 54 checks, the same over 5 fresh starts. `--drafting off` at setup turns drafting off.
+- **Mac: 3 GB of the GPU's memory share stay free** when experts are streamed from the SSD. A larger
+  `SAGUARO_METAL_ARENA_GB` in the config is lowered to fit, and the log says so: on an M2 Max with 32 GB, 14.4 GB
+  becomes 12.79 GB. Measured there with Qwen4-35B-A3B UD-Q4_K_XL, fresh starts and 2K-token prompts: two chats at once
+  write 27.6 tokens/s together (1.3.13: 28.1), one chat 25.0 (1.3.13: 24.6).
+- **A picture question no longer waits for a running text answer.** The picture is read beside it. One picture is read
+  at a time.
+- **A long prompt with drafting no longer fails on a card that cannot use registered host memory** (#31; seen on a P40
+  under Windows with `--kv-resident`): "mtp prefill: an illegal memory access" at the end of the prompt. Past 262K tokens
+  the drafter now also uses the right positions on NVIDIA, so its drafts are accepted as often as below.
+- **The Windows build compiles again** (#31). Two names in the code clashed with names in the Windows SDK. A test now
+  finds such names. One log text changed: `ik2::k::pascal::` is now `ik2::k::pascal60::`.
+- **Tesla P40: about 5 % faster again in the Qwen engine than beta.2 and later** (#30; measured on two P40s, reading and
+  writing alike). A compiler flag meant for the other engines had reached it.
+- **Tesla P40: the faster expert kernels are on by default** (`p40_expert`; Qwen4's Q5_K and Q6_K experts). Without them a
+  P40 loses 14-22 % of its answer speed (#34). They add the same terms in another order, so a near-tie can pick another
+  word. `"p40_expert": false` in the `"settings"` block turns them off; then the answers match the plain kernel's.
+
+- **No expert is left out unless you ask for it.** A config with one conversation at a time could skip rarely used
+  experts that were not in VRAM, on NVIDIA cards and the RX 9070 series (also in 1.3.x). On a Tesla P40 that changed a
+  word of an answer after a pause. It is off by default now; `SAGUARO_ROUTE_TAIL_SKIP=7` in the config's `"env"` turns
+  it back on.
+- **A server no longer starts more open than its config says.** `api_key`, `allow`, `host` and `cors_origins` inside the
+  `"settings"` block were ignored without a word (1.4.0-rc1). Now the start stops and names the key and its right place.
+  An error in a key's priority no longer prints the key.
+
+**Upgrading from 1.3.x** - run `./saguaro.sh --update` and restart. The full list is in
+[docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md):
+
+- `--update` updates the installed configs. A switch in `"env"` that only repeats the built-in value is removed (the old
+  config is kept beside it, `.bak-<date>-pre-live-config`); others stay. `DS4_*` and `HY4_*` names get their `SAGUARO_`
+  prefix. Qwen4's draft floor moves from 0.7 to 0.5 where the config has the old value. Turbo is written into the config
+  of a model that has it set up.
+- 18 `SAGUARO_*` switches of 1.3.11 no longer work: they are settings now. 6 switches of 1.3.12 and 1.3.13 are settings
+  too, and their old names still work. `--update` moves all 24 from a config's `"env"` into its `"settings"` block.
+- The first update can stop with `could not check out v1.4.0: Aborting` when old files were copied into the folder, and
+  `git pull` does not work from the branch `main`.
+  [What to do](docs/UPGRADING-1.4.md#if-the-first-update-stops).
+- 13 switches are gone. Four now always use their earlier default (`SAGUARO_GLM_KDA_GRAPH`, `SAGUARO_GLM_CPU_PIN`,
+  `SAGUARO_GLM_MULTI_BOUNDARY`, `SAGUARO_SM75_Q8G_ROWS`); nine were never read. A start names each one it finds.
+- To go back: `./saguaro.sh --update --ref v1.3.13`. Conversations saved by 1.4 then start fresh.
+
+**Known differences**:
+
+- Text at temperature 0 is not identical to 1.3.x on every machine. **Tesla P40:** the grouped expert kernel's new order
+  of adding (above), and memory given back at other moments. **Mac:** the two fixes above. **Tesla T4 and RX 9070 XT:**
+  no cause was found in the code. A config that still sets one of the 18 switches gets the default instead;
+  `python3 tools/resolved_settings.py --arch sm_61 --config <config> --other <the 1.3 install>` lists the differences.
+- Turbo is the one mode that trades accuracy for speed. The model's config says whether it is available and at which
+  level (`settings.turbo`). A chat turns it on with the page's button, a request with its own `turbo` field. Every Turbo
+  reply says its level (`saguaro_turbo`), and its caches are kept apart from exact chats. Where the config does not offer
+  it, a request that asks for it is refused.
 
 ### Saguaro 1.4.0-beta (prerelease)
 

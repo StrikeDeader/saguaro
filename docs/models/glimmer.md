@@ -65,6 +65,9 @@ is slower.
 
 - **Reasoning effort:** low, medium, high or xhigh. The default is **xhigh**. The model has no "off": asking for no
   thinking gives low.
+- **Long thinking counts against the token limit.** With a small `max_tokens` the thinking can use all of it, and the
+  answer comes back empty with the finish reason `length`. In our tests a simple look-up took 1,000 to 3,000 tokens of
+  thinking, and a puzzle-like one more than 6,000. Leave room for that in `max_tokens`.
 - **Sampling defaults** (the model's own): temperature 1.0, top_p 0.95, top_k 64.
 - **Tool calls** work through the OpenAI- and Anthropic-compatible APIs, as for the other models.
 
