@@ -776,6 +776,67 @@ class HostFakeCardsTest(unittest.TestCase):
         self.assertRegex(msg, r"card [01] needs")
         self.assertIn("SHORT", self.log.read_text())
 
+    def test_plan_from_a_settings_file(self):
+        # PLAN-model-host-plan-141: `--plan --settings-file <config> --json` - the check saguaro.py's
+        # plan_verdict runs on the config the setup just wrote (a model host's config: the host's flags are
+        # the config's top-level keys, not an args list).  The verdict is the JSON on stdout and --plan exits
+        # 0 - its old contract, which the plan never asked to change (review F1 resolution b): the exit code
+        # is not the verdict's.  Nothing loads - the device facts are
+        # driver queries.  Three verdicts on the tiny pack and the fake cards: it fits; the cards do not
+        # hold the model; and the context is too large for the pinned host memory - D-041's over-allocation
+        # (every card holds what it must, the context's full depth in host RAM is short): the verdict warns,
+        # it never refuses (D-020/D-041).
+        def plan_cfg(**over):
+            cfg = {"engine": "model-host", "exe": FAKE, "family": "nemochonk",
+                   "model_name": "NemoChonk Nano", "pack": FAKE_PACK, "tokenizer": "gguf",
+                   "parallel": 2, "max_context": 4096, "devices": [0, 1], "numa": [0, 0],
+                   "p2p": [[0, 1]], "installer": {"family": "mistral5"}}
+            cfg.update(over)
+            p = Path(tempfile.mkdtemp()) / "cfg.json"
+            p.write_text(json.dumps(cfg))
+            return p
+
+        def run_plan(cfg: Path, env_extra=None):
+            env = dict(os.environ, MODEL_HOST_TEST_FAKE_CARDS="2", MODEL_HOST_TEST_FAKE_MIB="1024")
+            env.update(env_extra or {})
+            out = subprocess.run([FAKE, "--settings-file", str(cfg), "--plan", "--json"],
+                                 capture_output=True, text=True, env=env, timeout=120)
+            return (json.loads(out.stdout) if out.stdout.strip() else None), out.returncode, out.stderr
+
+        # (1) fits: the config's keys are the host's flags - the verdict's guarantee is the config's pair,
+        #     rc 0, every card ok.  The server's and the setup's keys (engine, exe, model_name, tokenizer,
+        #     installer) are not the host's and are left to their consumers.
+        v, rc, err = run_plan(plan_cfg())
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(v["valid"], err)
+        self.assertEqual(v["guarantee"], {"conversations": 2, "context": 4096})
+        self.assertTrue(all(d["ok"] for d in v["devices"]), err)
+        # (2) does not fit: the same config on 40 MiB cards - the weights alone are past a card, so the
+        #     cards' lines are the short ones and the verdict is NOT the over-allocation-only shape (a card
+        #     that cannot hold its weights still stops - D-041's other half).  --plan still exits 0 (the
+        #     verdict, not the code, says it does not fit - review F1 resolution b).
+        v, rc, err = run_plan(plan_cfg(), env_extra={"MODEL_HOST_TEST_FAKE_MIB": "40"})
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(v["valid"], err)
+        self.assertFalse(all(d["ok"] for d in v["devices"]), err)
+        self.assertGreater(v["shortfall_bytes"], 0)
+        self.assertTrue(v["largest_term"].startswith("device"), err)
+        # (3) context too large: the windowed K/V's whole depth in pinned host RAM (a ROCm seat's TTM
+        #     pages_limit less its margin) - every card holds what it must and the host line is short:
+        #     overallocated with the devices all ok (plan_only_overallocated's shape - the setup's "keep"
+        #     and the load's warn-and-go), the suggestions the planner's own.  --plan still exits 0 (the
+        #     over-allocation warns and the load goes on - D-020/D-041; review F1 resolution b).
+        cfg = plan_cfg(max_context=2097152, kv_window=24)
+        v, rc, err = run_plan(cfg, env_extra={"MODEL_HOST_TEST_FAKE_TTM_MIB": "3072"})
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(v["valid"], err)
+        self.assertTrue(v.get("overallocated"), err)
+        self.assertTrue(all(d["ok"] for d in v["devices"]), err)
+        self.assertTrue(any(s["where"] == "host" and s["bytes"] > 0 for s in v.get("short_by", [])), err)
+        self.assertGreater(v["pinned"]["need_bytes"], v["pinned"]["have_bytes"], err)
+        self.assertGreater(v["suggestions"]["max_context"], 0, err)
+        self.assertLess(v["suggestions"]["max_context"], 2097152, err)
+
 
 # ---- Glimmer TINY over several (host-seat) cards on the CPU build: MODEL_HOST_TEST_GLM_BIN = the CPU saguaro-model,
 # MODEL_HOST_TEST_GLM_PACK = the tiny pack.  The layer split and exec's TP2 x 2 answer as one card does.
@@ -890,7 +951,15 @@ class HostGlimmerConfigTest(unittest.TestCase):
         self.assertTrue(model_host.is_model_host(cfg))
         plan = subprocess.run([a for a in model_host.host_args(cfg) if a != "--serve"] + ["--plan"],
                               capture_output=True, text=True, timeout=300)
+        # (--plan exits 0 - its old contract, which the plan never asked to change (review F1 resolution b):
+        #  the verdict is the JSON on stdout, the format the setup's check reads.  On the CPU build the host
+        #  seat knows no card's memory (mem_info says 0), so the per-card lines are invalid by construction -
+        #  the verdict is still the JSON the check reads, and the note says why.  The device build the setup
+        #  runs answers the config's real verdict.)
+        verdict = json.loads(plan.stdout)
+        self.assertFalse(verdict["valid"], plan.stderr[-2000:])
         self.assertEqual(plan.returncode, 0, plan.stderr[-2000:])
+        self.assertIn("knows no card's memory", plan.stderr)
         e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(d / "host.log"))
         try:
             self.assertEqual(e.info.get("family"), "glimmer", e.info)

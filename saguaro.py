@@ -4891,9 +4891,11 @@ def plan_verdict(exe: Path, cfg_path: Path, timeout: int = 120) -> tuple[dict | 
     largest term) and "suggestions" (the fixes it offers; {"max_context": N} is the update's choice 1).  Returns
     (the verdict, why): None when the engine cannot answer, why saying why - an engine from before the planner
     exits "unknown argument" (rc 2, the strata-device main's rule: an unknown argument ends the run before any
-    device work) and the update goes on as it did before the check.  Nothing here loads weights: the planner is
-    pure arithmetic over the config and the machine's facts (the strata-plan precedent), and an engine that does
-    not answer in time is killed, not left running."""
+    device work) and the update goes on as it did before the check.  The why is the setup's and the update's own
+    plain words plus the exit code - NEVER the engine's own text: an engine that cannot answer prints its usage
+    text, and the user gets one plain line for it, never that text (PLAN-model-host-plan-141 item 2).  Nothing
+    here loads weights: the planner is pure arithmetic over the config and the machine's facts (the strata-plan
+    precedent), and an engine that does not answer in time is killed, not left running."""
     cmd = [str(exe), "--plan", "--settings-file", str(cfg_path), "--json"]
     try:
         env = plan_engine_env(read_json(cfg_path))
@@ -4907,8 +4909,7 @@ def plan_verdict(exe: Path, cfg_path: Path, timeout: int = 120) -> tuple[dict | 
         return None, f"the engine could not be run ({e.strerror or e})"
     verdict = _plan_json(r.stdout or "")
     if verdict is None:
-        last = (r.stderr or r.stdout or "").strip().splitlines()
-        return None, f"no plan verdict in its answer (exit {r.returncode}" + (f": {last[-1][:120]}" if last else "") + ")"
+        return None, f"no plan verdict in its answer (exit {r.returncode})"
     return verdict, ""
 
 
@@ -16690,9 +16691,10 @@ def ling_vision_step(a, d: Path) -> Path | None:
 # (section 2 for NemoChonk's LICENSE.mistral5, Q16 for Glimmer's LICENSE + USAGE_POLICY.md); the config the setup
 # writes is the host_config() the setup module gives (the pack, the drafter as its second file, the tokenizer read
 # from the pack's own GGUF, the cards, the context, the conversations at once).  The fit is the host's --plan (the
-# descriptor's ENGINE planner): until the host answers the plan check's verdict format (GL1.1 / N1.1),
-# setup_plan_check is a spoken skip and the setup goes on.  Both stay EXTRA models (Q10 revised / Q17): family_fit
-# never recommends them and no PC's default moves to them; the Models page lists their configs like the others'.
+# descriptor's ENGINE planner): the host answers the plan check's verdict format (PLAN-model-host-plan-141), so
+# setup_plan_check asks it; an engine that cannot answer - a build from before it - is one plain line and the
+# setup goes on.  Both stay EXTRA models (Q10 revised / Q17): family_fit never recommends them and no PC's default
+# moves to them; the Models page lists their configs like the others'.
 
 
 def nemochonk_entry(geometry: str, pack_name: str) -> dict:
@@ -17130,8 +17132,9 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
     if got is None:
         return None
     cfg_path = write_config_nemochonk(a, pc, meta, d, geometry, pack_name, got, ctx, par, models_root, prev)
-    # CTX-3's setup half (P3 item 1): the host's --plan over the config just written.  The host's --plan is not
-    # the plan check's verdict format yet (GL1.1 / N1.1): the check is a spoken skip and the setup goes on.
+    # CTX-3's setup half (P3 item 1): the host's --plan over the config just written.  The host answers the
+    # check's verdict format (PLAN-model-host-plan-141: --plan --settings-file <config> --json, the p3-plan-at-load
+    # format); an engine that cannot answer - a build from before it - is one plain line and the setup goes on.
     def nc_reask(was_ctx, was_par):
         new_ctx = choose_context(a, was_ctx, NEMOCHONK_CONTEXTS, NEMOCHONK_DEFAULT_CONTEXT)
         return new_ctx, was_par
@@ -17183,8 +17186,9 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
     if got is None:
         return None
     cfg_path = write_config_glimmer(a, pc, meta, d, pack_name, got, ctx, par, models_root, prev)
-    # CTX-3's setup half (P3 item 1): the host's --plan over the config just written.  The host's --plan is not
-    # the plan check's verdict format yet (GL1.1): the check is a spoken skip and the setup goes on.
+    # CTX-3's setup half (P3 item 1): the host's --plan over the config just written.  The host answers the
+    # check's verdict format (PLAN-model-host-plan-141: --plan --settings-file <config> --json, the p3-plan-at-load
+    # format); an engine that cannot answer - a build from before it - is one plain line and the setup goes on.
     def gl_reask(was_ctx, was_par):
         new_ctx = choose_context(a, was_ctx, GLIMMER_CONTEXTS, GLIMMER_DEFAULT_CONTEXT)
         return new_ctx, was_par

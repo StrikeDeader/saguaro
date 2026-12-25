@@ -4,11 +4,21 @@
 //   saguaro-model --pack <gguf> [--family <name>] [--devices 0] [--parallel N] [--max-context N] [--chunk N]
 //                 [--draft D] [--cells N] [--session-dir D] [--resident N] [--keep N]
 //                 [--describe | --plan | --serve] [--turn-token ID] [--save-delay S]
+//                 [--settings-file <config>] [--json]
 //
 // --family: the registry's name; absent, the pack's general.architecture picks it (kArchFamily below).
+// --settings-file: the config to serve/plan from - the model host's config as serve/model_host.py's host_args()
+//         reads it (the host's flags are the config's top-level keys, not an args list); the config's keys are
+//         the defaults and explicit argv flags win (QFN's rule).  The reader is the tree's own JSON reader
+//         (src/strata_fmt/sf_json.h), the one engines/qfn's --plan reads its config with.  An unopenable or
+//         unparseable config: one plain line and rc 2, before any device work (PLAN-model-host-plan-141).
 // --describe: the family's ModelSpec as JSON on stdout (QFN's --describe: the facts, no load).
 // --plan: the memory planner's verdict for that spec on this machine's facts (QFN's --plan: runtime/mem's
-//         planner, the same report).
+//         planner, the same report): the verdict as JSON on stdout - the format saguaro.py's plan_verdict
+//         reads (p3-plan-at-load's --plan --json) - and --plan exits 0: the verdict is the JSON on stdout,
+//         not the exit code (the plan never asked for the exit code to be the verdict's; review F1
+//         resolution b).  Nothing loads and no kernel runs: the device facts are driver queries (QFN's
+//         --plan's own rule).  --json names the machine-readable form (the verdict is JSON either way).
 // --serve (the default): the wire 3 session on stdin / stdout (runtime/serve's EngineServer).
 // --turn-token: the tokenizer's turn-start id (<|im_start|>; the server passes it): a read keeps its reply-start
 //         checkpoint at the prompt's last one (QFN's held_prefix); absent, one token before the prompt's end.

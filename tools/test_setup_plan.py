@@ -71,7 +71,8 @@ else:
 '''
 
 NO_PLAN = '''#!/bin/sh
-echo "saguaro-qfn: unknown argument '--plan'" >&2
+echo "usage: saguaro-qfn --generate <model> [options]" >&2
+echo "saguaro-qfn: unknown argument '--settings-file'" >&2
 exit 2
 '''
 
@@ -291,12 +292,17 @@ class Check(unittest.TestCase):
         self.assertIn("--setup --rebuild", out)
 
     def test_an_engine_with_no_plan_goes_on_as_before(self):
+        """PLAN-model-host-plan-141 item 2: an engine that cannot answer - one from before --plan, printing
+        its usage text and "unknown argument" - gets ONE plain line for the user, never its usage text: the
+        engine's own words stay out of the setup's output (the exit code is the only trace of it)."""
         exe, cfg = self.engine(source=NO_PLAN), written(self.t, ctx=1048576)
         got, out, rewrites, asks = self.run_check(exe, cfg, a=args(yes=True))
         self.assertEqual(got, cfg)
         self.assertEqual(rewrites, [])
         self.assertIn("cannot answer the plan check", out)
         self.assertIn("goes on as before", out)
+        self.assertNotIn("usage", out)
+        self.assertNotIn("unknown argument", out)
 
     def test_a_config_naming_force_config_gets_the_ordinary_offer(self):
         """p3-force UPDATE 1 (Ken 12-17, D-041): force_config is withdrawn - a config still naming it is
@@ -365,6 +371,13 @@ class Check(unittest.TestCase):
         self.assertEqual(maya.config_context_parallel(self.t / "none.json"), (None, 1))
         self.assertEqual(maya.config_context_parallel(written(self.t, ctx=32768, par=3)), (32768, 3))
         self.assertEqual(maya.config_context_parallel(written(self.t, ctx=32768)), (32768, 1))
+        # (a model host's config - PLAN-model-host-plan-141: the host's flags are the config's top-level
+        #  keys, not an args list; "parallel" absent is the server's 1, as it is for the QFN configs)
+        host = self.t / "host.json"
+        host.write_text(json.dumps({"engine": "model-host", "pack": "/pack", "max_context": 32768}))
+        self.assertEqual(maya.config_context_parallel(host), (32768, 1))
+        host.write_text(json.dumps({"engine": "model-host", "pack": "/pack", "max_context": 32768, "parallel": 3}))
+        self.assertEqual(maya.config_context_parallel(host), (32768, 3))
 
     def test_the_suggestions_are_the_planners_own_three(self):
         verdict = {"suggestions": {"max_g": 2, "max_context": 524288, "pair_g": 2, "pair_context": 131072}}

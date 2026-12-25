@@ -3673,6 +3673,11 @@ add_library(saguaro_host STATIC runtime/conv/src/store.cpp runtime/sched/src/hos
 target_include_directories(saguaro_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runtime/conv/include
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/include ${CMAKE_CURRENT_SOURCE_DIR}/runtime/serve/include
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# host_main.cpp's --settings-file reader (PLAN-model-host-plan-141): the tree's own JSON reader
+# (src/strata_fmt/sf_json.h), included as "strata_fmt/sf_json.h" - the include path the engines/qfn tree
+# takes for the same reader (engines/qfn/CMakeLists.txt's settings_file_test).  PRIVATE: the header is
+# host_main.cpp's alone, no saguaro_host header carries it.
+target_include_directories(saguaro_host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(saguaro_host PUBLIC saguaro_wire maya_sample maya_mem_planner maya_exec_choose maya_artifact
                                           Threads::Threads PRIVATE maya_warnings)
 add_executable(saguaro-model app/model_host/main.cpp)

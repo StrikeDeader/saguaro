@@ -234,6 +234,8 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
   what it would download, build and write instead of doing it, then shows what was chosen, why it was recommended and
   the config it would have written. `--preview-pc NAME` pretends another PC (`--preview-pc list`), `--all-text` prints
   every model's menu text.
+- **NemoChonk's and Muse Glimmer's setup checks the memory plan** with the engine it just built, before the first
+  start: it says what does not fit and offers the nearest pair that does. Keeping the config is always accepted.
 
 ### Saguaro 1.4.0-beta (prerelease)
 

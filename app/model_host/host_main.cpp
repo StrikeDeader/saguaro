@@ -10,6 +10,8 @@
 #include "saguaro/sched/host_loop.hpp"
 #include "saguaro/serve/engine_server.hpp"
 #include "stop_signals.hpp"
+#include "strata_fmt/sf_json.h"   // the tree's JSON reader (src/strata_fmt/sf_json.h) - the one engines/qfn's
+                                  // --plan reads its config with (PLAN-model-host-plan-141: the same reader)
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -25,6 +27,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -67,6 +70,7 @@ uint64_t total_ram_bytes() {
 
 struct Args {
     std::string family, pack, session_dir, mode = "serve", layout, mtp;
+    std::string settings_file;   // --settings-file <config>: the config's keys are the defaults (PLAN-model-host-plan-141)
     std::vector<int> devices{0}, numa;
     std::vector<std::pair<int, int>> p2p;
     bool p2p_given = false;
@@ -91,7 +95,7 @@ int usage() {
                  "usage: saguaro-model --pack <gguf> [--mtp <gguf>] [--family <name>] [--devices 0] [--parallel N] "
                  "[--max-context N] [--chunk N] [--draft D] [--cells N] [--session-dir D] [--resident N] "
                  "[--keep N] [--kv-window N] [--numa 0,0,1,1] [--p2p 0-1,2-3|none] [--layout <row>] "
-                 "[--describe | --plan | --serve]\n");
+                 "[--settings-file <config>] [--json] [--describe | --plan | --serve]\n");
     return 2;
 }
 
@@ -142,6 +146,8 @@ bool parse(int argc, char** argv, Args& a) {
         else if (k == "--session-dir") a.session_dir = next();
         else if (k == "--resident") a.resident = std::atoi(next().c_str());
         else if (k == "--keep") a.keep = std::atoi(next().c_str());
+        else if (k == "--settings-file") a.settings_file = next();
+        else if (k == "--json") {}   // accepted and ignored: --plan's verdict is JSON either way (saguaro.py always passes it)
         else if (k == "--describe") a.mode = "describe";
         else if (k == "--plan") a.mode = "plan";
         else if (k == "--serve") a.mode = "serve";
@@ -160,6 +166,119 @@ bool parse(int argc, char** argv, Args& a) {
         return false;
     }
     return !a.pack.empty();
+}
+
+// --settings-file <config> (PLAN-model-host-plan-141; CTX-3 / CTX-8's check invokes the engine with it): the
+// model host's config as serve/model_host.py's host_args() reads it - the host's flags are the config's
+// top-level keys, not an args list (saguaro.py's config_context_parallel's note: "a model-host config's -
+// saguaro-model takes its flags as config keys, not args").  The reader is the tree's own
+// (src/strata_fmt/sf_json.h), the one engines/qfn's --plan reads its config with.  The config's keys are the
+// defaults; the argv parse applies over them (QFN's rule: an explicit flag wins).  The server's and the setup's
+// keys (engine, exe, model_name, tokenizer, installer, ...) are not the host's: recognised, left to their
+// consumers.  A key the host reads with the wrong type stops the run (the plain line, rc 2 - QFN's CFG-1
+// spirit); an unopenable or unparseable config likewise.
+std::string settings_seed(Args& a, const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return "cannot open the settings file " + path;
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    strata_fmt::JVal root;
+    try {
+        root = strata_fmt::json_parse(text);
+    } catch (const std::exception& e) {
+        return path + ": not valid JSON: " + e.what();
+    }
+    if (root.t != strata_fmt::JVal::OBJ) return path + ": the config is not a JSON object";
+    const strata_fmt::JVal& j = root;
+    // (a JSON null is absent, as host_args' cfg.get() reads it: the key's default stands)
+    auto str = [&j](const char* key, std::string& out) -> std::string {
+        const strata_fmt::JVal* v = j.get(key);
+        if (v == nullptr || v->t == strata_fmt::JVal::NUL) return {};
+        if (v->t != strata_fmt::JVal::STR) return std::string("the config's \"") + key + "\" is not a string";
+        out = v->s;
+        return {};
+    };
+    // a number key: absent (or null), the default stands; present, it must be a number
+    auto num = [&j](const char* key, int64_t& out) -> std::string {
+        const strata_fmt::JVal* v = j.get(key);
+        if (v == nullptr || v->t == strata_fmt::JVal::NUL) return {};
+        if (v->t != strata_fmt::JVal::NUM) return std::string("the config's \"") + key + "\" is not a number";
+        out = v->i();
+        return {};
+    };
+    auto seed = [&j, &num](const char* key, const std::function<void(int64_t)>& set) -> std::string {
+        const strata_fmt::JVal* v = j.get(key);
+        if (v == nullptr || v->t == strata_fmt::JVal::NUL) return {};
+        int64_t val = 0;
+        std::string e = num(key, val);
+        if (e.empty()) set(val);
+        return e;
+    };
+    // a fractional number key (save_delay): read as the double it is - i() would truncate 90.5 to 90
+    auto seedf = [&j](const char* key, const std::function<void(double)>& set) -> std::string {
+        const strata_fmt::JVal* v = j.get(key);
+        if (v == nullptr || v->t == strata_fmt::JVal::NUL) return {};
+        if (v->t != strata_fmt::JVal::NUM) return std::string("the config's \"") + key + "\" is not a number";
+        set(v->f());
+        return {};
+    };
+    std::string err;
+    err = str("family", a.family);
+    if (err.empty()) err = str("pack", a.pack);
+    if (err.empty()) err = str("mtp_pack", a.mtp);
+    if (err.empty()) err = str("layout", a.layout);
+    if (err.empty()) err = str("session_dir", a.session_dir);
+    if (!err.empty()) return err;
+    err = seed("parallel", [&](int64_t v) { a.parallel = (int) std::max<int64_t>(v, 0); });
+    if (err.empty()) err = seed("max_context", [&](int64_t v) { a.max_context = v; });
+    if (err.empty()) err = seed("draft", [&](int64_t v) { a.draft = (int) v; });
+    if (err.empty()) err = seed("chunk", [&](int64_t v) { a.chunk = (int) v; });
+    if (err.empty()) err = seed("cells", [&](int64_t v) { a.cells = v; });
+    if (err.empty()) err = seed("resident", [&](int64_t v) { a.resident = (int) v; });
+    if (err.empty()) err = seed("keep", [&](int64_t v) { a.keep = (int) v; });
+    if (err.empty()) err = seedf("save_delay", [&](double v) { a.save_delay = v; });
+    if (err.empty()) err = seed("kv_window", [&](int64_t v) { a.kv_window = v; });
+    if (!err.empty()) return err;
+    // devices / numa: one number or a list of them (host_args writes a list).  The config's list
+    // REPLACES the defaults (Args' devices starts at {0}; appending to it would name card 0 twice).
+    // (null is absent: the defaults stand, the list is not cleared)
+    auto ints = [&j](const char* key, std::vector<int>& out) -> std::string {
+        const strata_fmt::JVal* v = j.get(key);
+        if (v == nullptr || v->t == strata_fmt::JVal::NUL) return {};
+        out.clear();
+        if (v->t == strata_fmt::JVal::NUM) {
+            out.push_back((int) v->i());
+            return {};
+        }
+        if (v->t != strata_fmt::JVal::ARR)
+            return std::string("the config's \"") + key + "\" is not a number or a list";
+        for (const strata_fmt::JVal& e : v->a) {
+            if (e.t != strata_fmt::JVal::NUM)
+                return std::string("the config's \"") + key + "\" carries a non-number";
+            out.push_back((int) e.i());
+        }
+        return {};
+    };
+    err = ints("devices", a.devices);
+    if (err.empty()) err = ints("numa", a.numa);
+    if (!err.empty()) return err;
+    // p2p: a list of [a, b] pairs ([] = none, host_args' own mapping; absent or null: the host's probe)
+    const strata_fmt::JVal* p2p = j.get("p2p");
+    if (p2p != nullptr && p2p->t != strata_fmt::JVal::NUL) {
+        if (p2p->t != strata_fmt::JVal::ARR) {
+            return "the config's \"p2p\" is not a list of pairs";
+        } else if (p2p->a.empty()) {
+            a.p2p_given = true;   // (host_args: [] -> --p2p none)
+        } else {
+            for (const strata_fmt::JVal& pair : p2p->a) {
+                if (pair.t != strata_fmt::JVal::ARR || pair.a.size() < 2 ||
+                    pair.a[0].t != strata_fmt::JVal::NUM || pair.a[1].t != strata_fmt::JVal::NUM)
+                    return "the config's \"p2p\" carries an entry that is not an [a, b] pair";
+                a.p2p.push_back({(int) pair.a[0].i(), (int) pair.a[1].i()});
+            }
+            a.p2p_given = true;
+        }
+    }
+    return err;
 }
 
 std::string family_of(const Args& a, std::string& err) {
@@ -370,6 +489,26 @@ wire::Value vstr(const std::string& s) {
 
 int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSeat& seat) {
     Args a;
+    // --settings-file first, before the argv parse (PLAN-model-host-plan-141): the config's keys are the
+    // defaults and the explicit argv flags apply over them (QFN's rule for the config's args).  An unopenable
+    // or unparseable config stops the run here, before any device work: one plain line, rc 2 - never the
+    // usage text (the check's engine that cannot answer gets the same courtesy from the setup's side).
+    // (twice given, the last wins - as parse() keeps it, so the seeded config is the parsed one)
+    std::string settings_path;
+    bool settings_given = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--settings-file" && i + 1 < argc) {
+            settings_path = argv[++i];
+            settings_given = true;
+        }
+    }
+    if (settings_given) {
+        const std::string serr = settings_seed(a, settings_path);
+        if (!serr.empty()) {
+            std::fprintf(stderr, "saguaro-model: %s\n", serr.c_str());
+            return 2;
+        }
+    }
     if (!parse(argc, argv, a)) return usage();
     if (seat.rocm) a.ttm_limit = seat.ttm_limit_bytes ? seat.ttm_limit_bytes : probe_ttm_pinned_limit();
     if (a.mode == "serve") maya::platform::protocol_init();   // fd 1 for the frames only, before any thread
