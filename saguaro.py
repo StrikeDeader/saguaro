@@ -2289,7 +2289,8 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
             ", ".join(f"sm_{x}" for x in cards) + ")")
     vram = sum(g["vram_gb"] for g in chosen)
     ok("using " + " + ".join(gpu_label(g) for g in chosen) +
-       (f": the model's layers are split across the {len(chosen)}"
+       ("" if family in ("qfn", "qwen4") and len(chosen) == 2 and QF.peer_pair(chosen) else
+        f": the model's layers are split across the {len(chosen)}"      # (a mismatched pair: its layout comes later)
         if len(chosen) > 1 and family not in ("hy4", "ik2") else
         ": the experts are split across the two (the first holds the rest)" if len(chosen) > 1 and family == "ik2"
         else ""))

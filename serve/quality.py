@@ -48,7 +48,8 @@ CLASS_PATTERNS = (
     (re.compile(r"\bp40\b"), "sm_61"),
     (re.compile(r"\bp100\b"), "sm_60"),
     (re.compile(r"\bv100\b"), "sm_70"),
-    (re.compile(r"\ba100\b|\bh100\b"), "sm_80"),
+    (re.compile(r"\ba100\b"), "sm_80"),
+    (re.compile(r"\bh100\b"), "sm_90"),
     (re.compile(r"\bt4\b"), "sm_75"),
     (re.compile(r"\b(?:9070|r9700|gfx1201)\b"), "gfx1201"),
     (re.compile(r"\bgfx1151\b|\b8060s\b"), "gfx1151"),
@@ -62,7 +63,7 @@ CLASS_PATTERNS = (
 CLASS_LABELS = {"sm_60": "Tesla P100 (sm_60)", "sm_61": "Tesla P40 (sm_61)", "sm_70": "Volta (sm_70)",
                 "sm_75": "Tesla T4 (sm_75)", "sm_80": "A100 (sm_80)", "sm_86": "Ampere (sm_86)",
                 "sm_89": "Ada (sm_89)", "sm_90": "Hopper (sm_90)", "gfx1030": "RDNA 2 (gfx1030)",
-                "gfx1100": "RDNA 2 (gfx1100)", "gfx1101": "RDNA 2 (gfx1101)",
+                "gfx1100": "RDNA 3 (gfx1100)", "gfx1101": "RDNA 3 (gfx1101)",
                 "gfx1103": "Radeon 780M (gfx1103)",
                 "gfx1151": "Strix Halo (gfx1151)", "gfx1201": "RX 9070 XT (gfx1201)",
                 "metal": "Apple Silicon (Metal family)"}

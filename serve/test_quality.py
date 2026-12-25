@@ -216,6 +216,7 @@ class CardClass(unittest.TestCase):
         self.assertEqual(quality.card_class_of("Tesla T4"), "sm_75")
         self.assertEqual(quality.card_class_of("Tesla V100"), "sm_70")          # (Volta, not Ampere)
         self.assertEqual(quality.card_class_of("NVIDIA A100"), "sm_80")
+        self.assertEqual(quality.card_class_of("NVIDIA H100"), "sm_90")
         self.assertEqual(quality.card_class_of("AMD Radeon RX 6800"), "gfx1030")  # (RDNA 2, not RDNA 3)
         self.assertEqual(quality.card_class_of("AMD Radeon RX 6900 XT"), "gfx1030")
         self.assertEqual(quality.card_class_of("AMD Radeon 780M"), "gfx1103")     # (not Strix Halo)
