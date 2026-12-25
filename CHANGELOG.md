@@ -246,6 +246,8 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
   Q4_K / Q5_K / Q6_K dense rows on QFN's kernels; `SAGUARO_GLM_GRAPHS=1` replays Glimmer's decode step as captured
   graphs. Each says so in the log at load.
 - **A long prompt that was paused reads on in the same steps,** so its answer is the one an unpaused read gives.
+- **AMD on Linux: the expert cache is sized from the card's real free memory,** counting what the desktop and other
+  programs hold. Before, it could fill the card past the planned reserve.
 
 ### Saguaro 1.4.0-beta (prerelease)
 

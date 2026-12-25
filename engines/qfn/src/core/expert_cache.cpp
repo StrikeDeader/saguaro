@@ -2,6 +2,7 @@
 #include "saguaro_qfn/core/mem_route.hpp"
 #include "saguaro_qfn/core/capture_lock.hpp"
 #include "saguaro_qfn/core/expert_cache.hpp"
+#include "saguaro_qfn/core/card_vram.hpp"   // amd-free-vram-141: the card's real free VRAM on a Linux AMD card
 
 // #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
 // the gfx906 compat build (PR #638), which compiles this file as HIP without SAGUARO_USE_HIP
@@ -68,6 +69,68 @@ size_t device_free_bytes() {
             const unsigned long long head = (unsigned long long) gib << 30;
             const unsigned long long avail = kb << 10;
             if (avail > head && avail - head > free_b) free_b = (size_t) (avail - head);
+        }
+    }
+#endif
+#if defined(SAGUARO_USE_HIP) && defined(__linux__)
+    // amd-free-vram-141: on a DISCRETE AMD card the HIP runtime's free figure is the card minus THIS process's
+    // allocations only; the desktop's and other programs' VRAM can be invisible to it (mortar's RX 9070 XT, 12-24:
+    // the desktop held 535 MiB and the figure did not know, so the cache was sized past the card and 200 MiB stayed
+    // free instead of the 640 planned).  The amdgpu driver's own figures (mem_info_vram_used / _total, in the card's
+    // sysfs folder, reached by its PCI address and by no index) count every process; the free figure is the smaller
+    // of the two (card_vram.hpp), so neither an over-counting HIP figure nor an optimistic one enlarges the cache.
+    // An APU's VRAM is the system RAM the UMA figure above already counts - its carve-out figures are not that pool -
+    // so the integrated device is left to that path.  No sysfs (a container without it): the HIP figure stands, said
+    // once.  The PCI address and the integrated flag are resolved once per device; the sysfs figures are re-read on
+    // every call (that is the point - what the other programs hold changes).  CUDA and the gfx906 compat build are
+    // not here (SAGUARO_USE_HIP is the RDNA HIP backend only), so they are unchanged.
+    {
+        static std::atomic<int> pci_state[64];   // 0 unknown, 1 resolved discrete, 2 integrated, 3 no properties
+        // The address itself travels through atomics: two threads can race through the resolve below and both
+        // write - the same values, benign in practice, but a plain int written by one thread and read by another
+        // that saw the state flip is a strict-reading data race.  The writers store BEFORE the state's release
+        // store; a reader that acquire-loads the state as 1 is synchronised with them, so relaxed loads suffice.
+        static std::atomic<int> pci_dom[64] = {}, pci_bus[64] = {}, pci_dev[64] = {};
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+            int st = pci_state[dev].load(std::memory_order_acquire);
+            if (st == 0) {
+                cudaDeviceProp prop{};
+                int integrated = 0;
+                const bool props = cudaGetDeviceProperties(&prop, dev) == cudaSuccess;
+                const bool discrete = props &&
+                    cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess && !integrated;
+                if (discrete) {
+                    pci_dom[dev].store(prop.pciDomainID, std::memory_order_relaxed);
+                    pci_bus[dev].store(prop.pciBusID, std::memory_order_relaxed);
+                    pci_dev[dev].store(prop.pciDeviceID, std::memory_order_relaxed);
+                    st = 1;
+                } else {
+                    st = props ? 2 : 3;   // an integrated GPU, or the properties could not be read
+                }
+                (void) cudaGetLastError();
+                pci_state[dev].store(st, std::memory_order_release);
+            }
+            if (st == 1) {
+                const int dom = pci_dom[dev].load(std::memory_order_relaxed),
+                          bus = pci_bus[dev].load(std::memory_order_relaxed),
+                          fn = pci_dev[dev].load(std::memory_order_relaxed);
+                const auto card_free = strata::core::card_vram::sysfs_free_bytes("/sys", dom, bus, fn);
+                free_b = strata::core::card_vram::min_free(free_b, card_free);
+                if (!card_free) {
+                    // The plan's one INFO line is for "no sysfs" - a container that hides /sys: the card's folder
+                    // absent.  A folder present WITHOUT the amdgpu figures (a discrete card whose driver exports no
+                    // mem_info_vram_*) is not a fault: the HIP figure stands, said nowhere.
+                    static std::atomic<bool> sysfs_said{false};
+                    if (!sysfs_said.load(std::memory_order_relaxed) &&
+                        !std::filesystem::exists(strata::core::card_vram::sysfs_device_dir("/sys", dom, bus, fn))) {
+                        if (!sysfs_said.exchange(true))
+                            std::fprintf(stderr, "saguaro: the card's real VRAM use is not readable here (no amdgpu sysfs "
+                                                 "at %04x:%02x:%02x.0); the expert cache is sized from the HIP runtime's "
+                                                 "free figure\n", dom, bus, fn);
+                    }
+                }
+            }
         }
     }
 #endif
