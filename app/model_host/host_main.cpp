@@ -583,9 +583,9 @@ HostPlan fit_plan(Args& a, const sm::Family& fam, sm::ModelConfig& cfg, sm::Mode
     if (spec.placement)
         for (const sm::DevicePlace& d : spec.placement->devices) read += d.read_bytes;
     if (!hp.why.empty() || !hp.per_card || hp.ok() || read == 0 || !memory.device_backed()) return hp;
-    sm::ModelConfig small = cfg;
-    small.wide_read = false;
-    sm::ModelSpec s = fam.describe(small);
+    sm::ModelConfig narrow = cfg;
+    narrow.wide_read = false;
+    sm::ModelSpec s = fam.describe(narrow);
     Args b = a;
     b.kv_window = window;
     resolve_window(b, s, ctx, memory);
@@ -594,7 +594,7 @@ HostPlan fit_plan(Args& a, const sm::Family& fam, sm::ModelConfig& cfg, sm::Mode
     std::fprintf(stderr, "[host] the wide prompt read's buffers (%s over the cards) do not fit: prompts read in short passes\n",
                  gib(read).c_str());
     a.kv_window = b.kv_window;
-    cfg = small;
+    cfg = narrow;
     spec = std::move(s);
     return without;
 }

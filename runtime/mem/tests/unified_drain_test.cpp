@@ -1156,8 +1156,8 @@ int main() {
         r.want = 2 * M;
         check(d.run(r) == 0 && gave == 0 && d.skipped_high() == 1, "an answer runs, the share is high: skipped");
         run_now = false;
-        const bool small = phys < 64000000000ull;
-        check(d.run(r) == (small ? 2 * M : 0) && gave == (small ? 2 * M : 0), "a pause: the small Mac gives at once, a big one goes by the share");
+        const bool small_mac = phys < 64000000000ull;
+        check(d.run(r) == (small_mac ? 2 * M : 0) && gave == (small_mac ? 2 * M : 0), "a pause: the small Mac gives at once, a big one goes by the share");
     }
 
     std::printf("unified_drain_test: %d checks OK\n", checks);

@@ -305,6 +305,7 @@ KEY_PINS = {
         "p2p": X(DESC),
         "pack": X(DESC),
         "mtp_pack": X(DESC),
+        "draft_fixed": X(DESC),
     },
     "serve/qfn_engine.py": {
         "arch": X(DESC),

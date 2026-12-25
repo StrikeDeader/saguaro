@@ -1382,14 +1382,14 @@ struct GlimmerModel::Impl {
             GlmMemberBytes& o = out[(size_t) mb.index];
             const bool drafter_here = mb.index == placement.drafter_member;
             const auto sum = [&](const std::vector<size_t>& v, uint64_t& to) {
-                uint64_t rounded = 0, small = 0, asked = 0;
+                uint64_t rounded = 0, under_page = 0, asked = 0;
                 for (const size_t b : v) {
                     asked += b;
                     if (b >= (1u << 20)) rounded += (b + kPage - 1) / kPage * kPage;
-                    else small += (b + 511) / 512 * 512;   // (these share pages)
+                    else under_page += (b + 511) / 512 * 512;   // (these share pages)
                 }
                 to += asked;
-                const uint64_t slack = rounded + (small + kPage - 1) / kPage * kPage - asked;
+                const uint64_t slack = rounded + (under_page + kPage - 1) / kPage * kPage - asked;
                 o.slack += slack;
                 return asked + slack;
             };

@@ -203,11 +203,11 @@ void load(const uint8_t* rec, int fmt, int64_t hd, float* out) {
 // The difference of `count` runs (layer x side) at the slots `at`: the worst position's and the mean's relative error.
 struct Diff {
     double worst = 0, sum = 0;
-    int64_t n = 0, far = 0, edge_n = 0, run = 0, slot = 0;   // far: a position's vector off by half and more
+    int64_t n = 0, far_n = 0, edge_n = 0, run = 0, slot = 0;   // far_n: a position's vector off by half and more
     double edge = 0;                                          // ... and the error beside a pass's edges
     void add(double e, int64_t b, int64_t s) {
         if (!(e <= worst)) worst = e, run = b, slot = s;
-        sum += e, far += e >= 0.5;
+        sum += e, far_n += e >= 0.5;
         ++n;
         if (s % 256 == 0 || s % 256 == 255) edge += e, ++edge_n;
     }
@@ -270,7 +270,7 @@ Diffs compare(const Rig& r, const Case& c, const Snap& a, const Snap& b, const :
     }
     std::printf("%-10s %-22s KL %.5f; mean error / far off / at pass edges: ", c.name, what, kl);
     for (const auto& [name, d] : {std::pair{"global", &global}, {"ring", &local}, {"drafter", &draft}})
-        std::printf("%s %.4f / %.4f %% / %.4f  ", name, d->mean(), 100.0 * (double) d->far / (double) std::max<int64_t>(1, d->n),
+        std::printf("%s %.4f / %.4f %% / %.4f  ", name, d->mean(), 100.0 * (double) d->far_n / (double) std::max<int64_t>(1, d->n),
                     d->edge / (double) std::max<int64_t>(1, d->edge_n));
     std::printf("\n");
     std::fflush(stdout);
@@ -282,9 +282,9 @@ void judge(const Case& c, const Diffs& d, const Diffs& noise) {
     CHECK(std::isfinite(d.kl) && d.kl < 0.02, "%s: the last logits differ, KL %g", c.name, d.kl);
     for (const auto& [name, x, y] : {std::tuple{"global K/V", &d.global, &noise.global}, {"ring", &d.ring, &noise.ring}, {"drafter ring", &d.draft, &noise.draft}}) {
         CHECK(x->n > 0, "%s: no %s compared", c.name, name);
-        CHECK(x->mean() < 2 * y->mean() + 1e-3 && (double) x->far <= 3.0 * (double) y->far + 1e-3 * (double) x->n,
+        CHECK(x->mean() < 2 * y->mean() + 1e-3 && (double) x->far_n <= 3.0 * (double) y->far_n + 1e-3 * (double) x->n,
               "%s: %s differs by %g on average (the walk from itself %g), %lld of %lld far off (%lld), the worst in run %lld at position %lld",
-              c.name, name, x->mean(), y->mean(), (long long) x->far, (long long) x->n, (long long) y->far, (long long) x->run, (long long) x->slot);
+              c.name, name, x->mean(), y->mean(), (long long) x->far_n, (long long) x->n, (long long) y->far_n, (long long) x->run, (long long) x->slot);
         CHECK(x->edge_n == 0 || x->edge / (double) x->edge_n < 2 * std::max(x->mean(), y->edge / (double) std::max<int64_t>(1, y->edge_n)) + 1e-3,
               "%s: %s is worse at the passes' edges", c.name, name);
     }

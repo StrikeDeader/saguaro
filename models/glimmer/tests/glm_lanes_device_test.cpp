@@ -145,10 +145,10 @@ Result run(const sg::GlmPlacement& pl, const char* route, int* lanes) {
 // Quantised matrices multiplied on two streams of one card at once: each stream's products as when it runs alone.
 bool two_streams() {
     namespace mk = maya::kernels;
-    constexpr int64_t N = 4096, OUT = 4096, ROWS = 8, REPS = 12;
+    constexpr int64_t N = 4096, N_OUT = 4096, ROWS = 8, REPS = 12;
     constexpr int kQ4K = 12;
     gm::set_device(0);
-    std::vector<uint8_t> w((size_t) (N / 256 * OUT) * 144);
+    std::vector<uint8_t> w((size_t) (N / 256 * N_OUT) * 144);
     uint32_t x = 1;
     for (uint8_t& b : w) b = (uint8_t) ((x = x * 1664525u + 1013904223u) >> 24);
     for (size_t b = 0; b < w.size(); b += 144) std::memcpy(&w[b], "\x00\x20\x00\x20", 4);   // d, dmin: small and finite
@@ -160,7 +160,7 @@ bool two_streams() {
         float* y = nullptr;
         std::vector<float> want, got;
     } side[2];
-    const size_t cells = (size_t) (ROWS * OUT * REPS);
+    const size_t cells = (size_t) (ROWS * N_OUT * REPS);
     for (int i = 0; i < 2; ++i) {
         std::vector<float> f((size_t) (N * ROWS));
         for (float& v : f) v = (float) ((x = x * 1664525u + 1013904223u) >> 16) / 32768.0f - 1.0f;
@@ -173,7 +173,7 @@ bool two_streams() {
         gm::dev_free(fd);
     }
     auto enqueue = [&](Side& s, int64_t k) {
-        mk::gemv_q(kQ4K, wd, s.xq, s.y + k * ROWS * OUT, N, OUT, ROWS, s.stream);
+        mk::gemv_q(kQ4K, wd, s.xq, s.y + k * ROWS * N_OUT, N, N_OUT, ROWS, s.stream);
     };
     auto fetch = [&](Side& s, std::vector<float>& to) {
         gm::sync();
