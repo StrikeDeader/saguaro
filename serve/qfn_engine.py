@@ -2549,10 +2549,10 @@ class StrataEngine:
         `prio` (P4, SAGUARO_PRIORITY_READS): the request's queue level (PRIO_LOW..PRIO_HIGH, or None = none named) -
         with the flag on the waiters order by it (a high request's read goes first) and a lower read in flight gives
         way when a high one arrives for the lines (generate_batched's ask)."""
-        entry = [plen, time.monotonic(), new, cancel, rank,
-                 prio]   # (length, arrival, ordered: SAGUARO_ADMIT_SHORT_FIRST, whose request: the room-wait
+        entry = [plen, time.monotonic(), new, cancel, rank, prio,
+                 after_epoch]   # (length, arrival, ordered: SAGUARO_ADMIT_SHORT_FIRST, whose request: the room-wait
                          #  bound's elders, the request's rank: the admission order's key, the request's queue
-                         #  level: P4's admission order and give-way)
+                         #  level: P4's admission order and give-way, the epoch a read that gave way waits for)
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -2575,7 +2575,8 @@ class StrataEngine:
                         self.room_blocked += 1 if now_behind else -1
                         behind = now_behind
                     turn = (not behind
-                            and (after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1))
+                            and (after_epoch is None or self.ctl_epoch > after_epoch
+                                 or not self._others_can_go(entry)))
                     if turn and new and (ADMIT_SHORT_FIRST > 0 or self._rank_ordering() or self._prio_ordering()):
                         turn = self._admit_next() is entry
                     if turn and rank == ranks.RANK_MIN:
@@ -2657,6 +2658,18 @@ class StrataEngine:
                 return False
             return any(len(e) > 5 and e[5] is not None for e in self.wait_lens)
 
+    def _kept_waiting(self, e) -> bool:
+        """The waiter cannot take the control lines now, whatever its place: it is behind a room elder, or its read
+        gave way and nobody was admitted since.  The caller holds slot_cv."""
+        return (bool(self.room_elders) and len(e) > 3 and e[3] not in self.room_elders) or \
+            (len(e) > 6 and e[6] is not None and self.ctl_epoch <= e[6])
+
+    def _others_can_go(self, entry) -> bool:
+        """Whether a read that gave way has somebody to wait for.  A rank-0 waiter is nobody: it runs only when no
+        higher rank waits.  The caller holds slot_cv."""
+        return any(e is not entry and not self._kept_waiting(e)
+                   and not (len(e) > 4 and e[4] == ranks.RANK_MIN) for e in self.wait_lens)
+
     def _admit_next(self):
         """Who takes the control lines next (the caller holds slot_cv).  P5 item 4 (SCHED-5, D-032): when some
         waiter carries an explicit rank other than the default 5, the highest EFFECTIVE rank first - aged +1 per
@@ -2669,17 +2682,19 @@ class StrataEngine:
         good).  Off (unset or 0) and no ranks or levels in play: whoever gets the lock first, as before.  Only the
         order changes, never what is read.  New waiters only, as SAGUARO_ADMIT_SHORT_FIRST's: a resumed read's
         place is the epoch's (`after_epoch` - the requests waiting when it gave way go first), and the level order
-        never demotes a high read."""
+        never demotes a high read.  A waiter that cannot go now (_kept_waiting) is never named: the others would wait
+        for it, and it for them."""
         now = time.monotonic()
+        waiters = [e for e in self.wait_lens if not self._kept_waiting(e)]
         if ranks.ordering_active([(e[4] if len(e) > 4 else None) for e in self.wait_lens]):
-            return min(self.wait_lens,
+            return min(waiters, default=None,
                        key=lambda e: (-ranks.effective_rank(e[4] if len(e) > 4 else None, now - e[1]), e[1]))
         if priority_reads_on() and any(len(e) > 5 and e[5] is not None for e in self.wait_lens):
-            ordered = [e for e in self.wait_lens if len(e) > 2 and e[2]]
+            ordered = [e for e in waiters if len(e) > 2 and e[2]]
             if not ordered:
                 return None
             return min(ordered, key=lambda e: (-(e[5] if len(e) > 5 and e[5] is not None else PRIO_NORMAL), e[1]))
-        ordered = [e for e in self.wait_lens if len(e) > 2 and e[2]]
+        ordered = [e for e in waiters if len(e) > 2 and e[2]]
         if not ordered:
             return None
         return min(ordered, key=lambda e: (0 if e[0] <= ADMIT_SHORT_FIRST or now - e[1] >= ADMIT_MAX_WAIT_S else 1,

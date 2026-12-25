@@ -33,7 +33,7 @@ def engine_without_process(n=2):
     return e
 
 
-class AdmitOrderTest(unittest.TestCase):
+class WaitersCase(unittest.TestCase):
     def setUp(self):
         self.e = engine_without_process(16)
         self.order, self.cancels = [], []
@@ -79,6 +79,8 @@ class AdmitOrderTest(unittest.TestCase):
         self.until(lambda: len(self.order) == len(reqs), s=15.0)
         return self.order
 
+
+class AdmitOrderTest(WaitersCase):
     def test_short_first_puts_the_chat_before_the_agent_reads(self):
         with mock.patch.object(server, "ADMIT_SHORT_FIRST", 8192), mock.patch.object(server, "ADMIT_MAX_WAIT_S", 60.0):
             order = self.queue(("agent1", 120000), ("agent2", 190000), ("chat", 500), ("agent3", 150000))
@@ -114,6 +116,72 @@ class AdmitOrderTest(unittest.TestCase):
             self.e.ctl.release()
             self.until(lambda: len(self.order) == 2, s=15.0)
         self.assertEqual(sorted(self.order), ["chat", "continuation"])
+
+
+class GaveWayTest(WaitersCase):
+    """A read that gave way (after_epoch) and the others that wait: somebody can always go on."""
+
+    def gave_way(self, *others, after=()):
+        """A long read gives the lines back while `others` (name, rank) wait, and queues again; `after` come later."""
+        self.e._last_rank_end = 0.0                 # (nothing has run: the idle time is long over)
+        self.assertTrue(self.e.ctl.acquire(timeout=1))
+        for i, (name, r) in enumerate(others):
+            self.take(name, 100, new=True, rank=r)
+            self.until(lambda n=i + 1: len(self.e.wait_lens) == n)
+        with self.e.slot_cv:
+            epoch = self.e.ctl_epoch
+        self.take("read", 100000, after_epoch=epoch, rank=5)
+        self.until(lambda: len(self.e.wait_lens) == len(others) + 1)
+        for i, (name, r) in enumerate(after):
+            self.take(name, 100, new=True, rank=r)
+            self.until(lambda n=len(others) + 2 + i: len(self.e.wait_lens) == n)
+        self.e.ctl.release()
+
+    def test_a_low_request_it_gave_way_to_goes_first(self):
+        self.gave_way(("low", 2))
+        self.until(lambda: len(self.order) == 2)
+        self.assertEqual(self.order, ["low", "read"])
+
+    def test_a_normal_request_that_comes_later_goes_on_too(self):
+        self.gave_way(("low", 2), after=[("normal", 5)])
+        self.until(lambda: len(self.order) == 3)
+        self.assertEqual(sorted(self.order), ["low", "normal", "read"])
+
+    def test_it_does_not_wait_for_an_idle_time_request(self):
+        self.gave_way(("idle", 0))
+        self.until(lambda: "read" in self.order, 2.0)
+        self.assertEqual(self.order[0], "read")
+
+    def test_two_reads_that_gave_way_do_not_wait_for_each_other(self):
+        with self.e.slot_cv:
+            epoch = self.e.ctl_epoch
+        self.take("a", 100000, after_epoch=epoch, rank=5)
+        self.take("b", 100000, after_epoch=epoch, rank=5)
+        self.until(lambda: sorted(self.order) == ["a", "b"], 2.0)
+
+    def test_a_higher_rank_behind_a_room_elder_does_not_stop_the_elder(self):
+        elder = threading.Event()
+        self.cancels.append(elder)
+        self.assertTrue(self.e.ctl.acquire(timeout=1))
+        self.e.room_elders.add(elder)
+        self.take("high", 100, new=True, rank=9)
+        self.until(lambda: len(self.e.wait_lens) == 1)
+
+        def go():
+            gen = self.e._take_control(elder, 100, new=True, rank=5)
+            try:
+                while True:
+                    next(gen)
+            except StopIteration as s:
+                if s.value:
+                    self.order.append("elder")
+                    with self.e.slot_cv:
+                        self.e.room_elders.discard(elder)
+                    self.e.ctl.release()
+        threading.Thread(target=go, daemon=True).start()
+        self.until(lambda: len(self.e.wait_lens) == 2)
+        self.e.ctl.release()
+        self.until(lambda: self.order == ["elder", "high"])
 
 
 if __name__ == "__main__":
