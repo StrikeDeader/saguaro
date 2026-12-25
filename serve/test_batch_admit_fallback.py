@@ -228,9 +228,11 @@ class BatchAdmitFallback(unittest.TestCase):
         self.assertIsNone(self.freed_at_answer)       # answered while the other slot was still running
 
     def test_the_true_last_resort_still_ends_the_request(self):
-        out, _, _, raised, _ = self.run_request("ram", fail_once=False)
+        out, _, _, raised, _ = self.run_request("ram short_mib=251 available_mib=3910 reserve_mib=4096", fail_once=False)
         self.assertEqual(out, [])
         self.assertIsInstance(raised, EngineOutOfRam)
+        self.assertIn("at least 251 MiB more is needed, 3,910 MiB are available and 4,096 MiB", str(raised))
+        self.assertNotIn("VRAM", str(raised))
         self.assertEqual(self.bgens(), 3)
 
     def test_a_conversation_too_long_for_the_context_is_still_refused_at_once(self):

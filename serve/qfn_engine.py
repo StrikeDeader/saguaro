@@ -3004,7 +3004,8 @@ class StrataEngine:
                             room_since = room_since or time.monotonic()
                             yield from self._leave_slot(gone, adm["why"], cancel, left,
                                                               room_tries, room_since, len(prompt), room_idle, q=sq,
-                                                              rank=rank, more=bool(adm.get("more")))
+                                                              rank=rank, more=bool(adm.get("more")),
+                                                              lack=adm.get("lack"))
                         elif adm.get("why") == "yield" and not cancel.is_set():
                             # P4: the engine cut this read at a chunk boundary for a queued high request (prio=); it
                             # kept its part in the slot (kept=<n>).  It goes again: the placement routes the same
@@ -3250,7 +3251,7 @@ class StrataEngine:
                 self.slot_cv.notify_all()
 
     def _leave_slot(self, slot: int, why: str, cancel, left: int, tries: int = 0, since: float = 0.0,
-                    plen: int = 0, room_idle=None, q=None, rank=None, more: bool = False):
+                    plen: int = 0, room_idle=None, q=None, rank=None, more: bool = False, lack=None):
         """A slot has no memory for its request: the slot is freed, and the request waits until one of the requests
         that was running ends - that gives its memory back - yielding None heartbeats, then a slot is tried again.
         With nothing running the engine's own give may still be completing (a settle parking conversations, the RAM
@@ -3273,7 +3274,8 @@ class StrataEngine:
         memory is back: the wait is making progress).  Call it without the control lines; the slot is the caller's no
         more.  `q`: the refused placement's queue - a slot placed again since is the new request's, left alone.
         `more`: the engine says memory is on its way back (a save landing, a card busy): a slot is tried again after
-        NO_ROOM_WAIT_S whatever runs, and for ROOM_MORE_WAIT_S such refusals do not count towards the last resort."""
+        NO_ROOM_WAIT_S whatever runs, and for ROOM_MORE_WAIT_S such refusals do not count towards the last resort.
+        `lack`: what the engine said it was short of (short_mib / available_mib / reserve_mib)."""
         with self.slot_cv:
             if self._owns_slot(slot, q):
                 self.slot_live[slot] = None
@@ -3308,11 +3310,16 @@ class StrataEngine:
             #  engine's own state says no give-way can run (its give ran to its end inside every admission that
             #  refused, nothing is running that will give memory back) - the one site a memory refusal is allowed.
             if giveway_exhausted:
+                k = lack or {}
+                ram = " (no RAM to pin its context" + (
+                    f": at least {k['short_mib']:,} MiB more is needed, {k.get('available_mib', 0):,} MiB are available "
+                    f"and {k.get('reserve_mib', 0):,} MiB of them are kept free for the system" if "short_mib" in k else "") + ")"
                 raise (EngineOutOfRam if why == "ram" else EngineOutOfVram)(
                     f"the engine refused this conversation's memory {room_idle[0]} times in a row with nothing "
-                    f"running to give memory back and its give-way exhausted - the expert cache at its working "
-                    f"minimum, the idle conversations parked"
-                    + (" (no RAM to pin its context)" if why == "ram" else
+                    f"running to give memory back and its give-way exhausted - "
+                    + ("the idle conversations parked, their saves written" if why == "ram" else
+                       "the expert cache at its working minimum, the idle conversations parked")
+                    + (ram if why == "ram" else
                        " (no VRAM / no slot budget: the card's give-way gave all it can)")
                     + f": waiting for a slot cannot answer it - this conversation's prompt ({plen:,} tokens) and "
                     f"the {left:,} tokens still allowed need more memory than this engine can free"
@@ -3409,6 +3416,8 @@ class StrataEngine:
                                 pass
                         elif x == "more=1":       # a memory refusal while memory is on its way back
                             out["more"] = True
+                        elif x.startswith(("short_mib=", "available_mib=", "reserve_mib=")) and x.partition("=")[2].isdigit():
+                            out.setdefault("lack", {})[x.partition("=")[0]] = int(x.partition("=")[2])
                     return out
                 kv = dict(x.partition("=")[::2] for x in f[3:] if "=" in x)
 

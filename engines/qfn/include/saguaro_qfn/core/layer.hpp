@@ -533,6 +533,8 @@ saguaro::mem::PregrowWiring& pregrow_wiring();
 void qsa_host_arena_ensure(const QsaState& st, int64_t cells);
 /// The last qsa_host_grow found no RAM to pin (what a "no room" after a failed slot growth means: RAM, not VRAM).
 bool qsa_host_pin_failed();
+/// The RAM the last refused grow of a host copy lacked for its next step (bytes; 0: the pin itself failed).
+uint64_t qsa_host_pin_short();
 /// Forget the last refusal, before a fit whose own answer is wanted (a fit that stops on VRAM never reaches the host).
 void qsa_host_pin_clear();
 /// P124e round 2: the elastic host copies register ONE prefix per array, so an elastic state's `host` pointers are

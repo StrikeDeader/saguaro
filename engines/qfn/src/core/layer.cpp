@@ -748,6 +748,7 @@ bool g_host_slot = false;   // qsa_set_host_elastic_slots: the --serve --batch s
                             // load and grow with their conversations, whatever the VRAM ring does)
 bool g_host_prefix = false;   // host_elastic_on's decision: prefix mode instead of pieces (see above)
 bool g_host_prefix_forced = false;   // SAGUARO_KV_HOST_PREFIX=1 (#31): prefix mode on any card, every remap a moved alias
+std::atomic<uint64_t> g_host_short{0};
 std::atomic<bool> g_host_failed{false};   // qsa_host_pin_failed: the last qsa_host_grow ran out of RAM
 // Does registering one step's piece answer cudaHostGetDevicePointer with the piece's own address?  That is what the
 // kernels' one-pointer-per-array arithmetic needs; the attribute is a promise, this is the proof (HIP: unsupported
@@ -1374,6 +1375,7 @@ bool host_make_room(uint64_t bytes, bool gate) {
         if (ask > 0) say_grows();
         return true;
     }
+    g_host_short = v.short_by;
     {   // (fix-host-grow-need: the pair, once per wait then at most every 10 s - the refusals go on, the
          //  waiting slot's BWAIT and the engine's lines carry the state; this is the diagnostic beside them)
         std::lock_guard<std::mutex> lk(g_pair_mu);
@@ -3276,7 +3278,8 @@ void qsa_set_vram_elastic(bool on) {
     (void) on;
 #endif
 }
-void qsa_host_pin_clear() { g_host_failed.store(false); }
+void qsa_host_pin_clear() { g_host_failed.store(false); g_host_short.store(0); }
+uint64_t qsa_host_pin_short() { return g_host_short.load(); }
 bool qsa_host_pin_failed() {
     return g_host_failed.load();
 }

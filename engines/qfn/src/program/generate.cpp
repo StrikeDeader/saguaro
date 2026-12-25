@@ -20775,7 +20775,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::fprintf(stderr, "saguaro batch: slot %d cannot hold this prompt: %s\n", b, why.c_str());
                 // a memory shortfall is a wait (CTX-1): the server asks again, and counts only the answers without more=1
                 // towards its last resort (qfn_engine.py _leave_slot)
-                strata::platform::protocol_printf("BRA %d 0 %s%s\n", b, room_ram ? "ram" : "solo", room_later ? " more=1" : "");
+                std::string lack;
+                const uint64_t short_by = room_ram ? strata::core::qsa_host_pin_short() : 0;
+                if (const auto rd = short_by > 0 ? strata::core::sample_host_memory() : std::nullopt)
+                    lack = " short_mib=" + std::to_string((short_by >> 20) + 1) +
+                           " available_mib=" + std::to_string(rd->available >> 20) + " reserve_mib=" +
+                           std::to_string(strata::core::host_grow::reserve_bytes(rd->limit) >> 20);
+                strata::platform::protocol_printf("BRA %d 0 %s%s%s\n", b, room_ram ? "ram" : "solo",
+                                                  room_later ? " more=1" : "", lack.c_str());
                 return AdmEnd::done;
             };
             if (sl.active) return refuse("the slot is decoding");
@@ -20912,10 +20919,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                     const bool goes_on = o.prompt_cache > 0 && !nan_flush && sl.cached && !sl.tainted && own_usable &&
                                          sl.cvec == j.r.cvec && own_pics(sl.imgs, sl.ids.size()) && pre(sl.ids);
                     source_gave = false;
-                    const bool in_place = eidle_on && (goes_on ? admit_room_for(b, n + 1, false, adm_keep)
-                                                               : slot_fit(b, n + 1, false, all_quiet, 0) == 0);
+                    const bool in_place = goes_on ? admit_room_for(b, n + 1, false, adm_keep)
+                                                  : eidle_on && slot_fit(b, n + 1, false, all_quiet, 0) == 0;
                     if (!in_place) {
-                        if (eidle_on && goes_on && room_later)
+                        if (goes_on && room_later)
                             return no_room("memory for its context is on its way back (the conversation it holds stays)");
                         if (!slot_admit_fit(b, n, fe, adm_keep)) {
                             sl.cached = false;
