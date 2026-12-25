@@ -175,6 +175,7 @@ class BatchAdmitFallback(unittest.TestCase):
                                                   {}, threading.Event()):
                         if t is not None:
                             out.append(t)
+                    self.freed_at_answer = self.freed_at
                 except EngineOutOfVram as e:            # (EngineOutOfRam is an EngineOutOfVram)
                     raised = e
             finally:
@@ -204,6 +205,130 @@ class BatchAdmitFallback(unittest.TestCase):
                 self.assertEqual(len([ln for ln in log if ln.startswith("BGEN")]), 2)   # the refusal and the retry
                 self.assertFalse([ln for ln in log if ln.startswith("GEN")], log)
                 self.log.write_text("")
+
+    def bgens(self):
+        return len([ln for ln in self.log.read_text().splitlines() if ln.startswith("BGEN")])
+
+    def test_memory_on_its_way_back_does_not_count_towards_the_last_resort(self):
+        """`BRA <slot> 0 ram more=1` (12-25: a save still landing): tried again past the three refusals that end a
+        request, until ROOM_MORE_WAIT_S is over; then the last resort says it was RAM."""
+        with mock.patch.object(QE.StrataEngine, "ROOM_MORE_WAIT_S", 1.5):
+            out, _, said, raised, busy = self.run_request("ram more=1", fail_once=False)
+        self.assertEqual(out, [])
+        self.assertIsInstance(raised, EngineOutOfRam)
+        self.assertIn("no RAM to pin its context", str(raised))
+        self.assertIn("waits for memory that is on its way back", said)
+        self.assertGreater(self.bgens(), 5)
+        self.assertFalse(any(busy))
+
+    def test_memory_on_its_way_back_is_not_waited_for_behind_a_running_request(self):
+        out, _, _, raised, _ = self.run_request("ram more=1", busy_other=True)
+        self.assertIsNone(raised)
+        self.assertEqual(out, REPLY)
+        self.assertIsNone(self.freed_at_answer)       # answered while the other slot was still running
+
+    def leave(self, eng, room_idle, more, since):
+        with contextlib.redirect_stdout(io.StringIO()):
+            for _ in eng._leave_slot(0, "ram", threading.Event(), 5, 1, since, 10, room_idle, more=more):
+                pass
+
+    def test_a_long_wait_behind_a_running_request_leaves_the_whole_grace(self):
+        """The grace for memory on its way counts from the first such refusal with nothing running, not from the
+        request's first wait; the last resort's three are in a row; and mixing the two still ends."""
+        eng = QE.StrataEngine.__new__(QE.StrataEngine)
+        eng.slot_cv, eng.no_room, eng.slot_live = threading.Condition(), 0, [None, None]
+        eng.slot_busy, eng.slot_claims, eng.alive = [False, False], set(), lambda: True
+        eng.room_elders, eng.max_context, eng.NO_ROOM_WAIT_S = set(), 1000, 0.0
+        eng._client = lambda: mock.Mock(heartbeat_due=lambda _b: False)
+        long_ago = time.monotonic() - 2 * eng.ROOM_MORE_WAIT_S
+        idle = [0, 0.0]
+        for _ in range(6):
+            self.leave(eng, idle, True, long_ago)
+        for more in (False, False, True, False, False):
+            self.leave(eng, idle, more, long_ago)
+        self.assertEqual(idle[0], 2)
+        idle[1] -= eng.ROOM_MORE_WAIT_S                   # ... and it is over: more=1 counts now
+        with self.assertRaises(EngineOutOfRam) as e:
+            self.leave(eng, idle, True, long_ago)
+        self.assertIn("the memory on its way did not come within 300 s", str(e.exception))
+
+    def test_two_that_both_cannot_fit_both_end(self):
+        """Neither one's refusal is memory coming back for the other: whatever the engine answers, both end."""
+        for why in ("ram", "solo", "ram more=1"):
+            with self.subTest(why=why), mock.patch.object(QE.StrataEngine, "ROOM_MORE_WAIT_S", 1.0):
+                real, ended = QE.subprocess.Popen, []
+
+                def popen(cmd, **kw):
+                    return real([sys.executable, str(self.script), "--fail-why", why, *cmd[1:]], **kw)
+
+                stop = threading.Event()
+                with mock.patch.object(QE.subprocess, "Popen", popen), contextlib.redirect_stdout(io.StringIO()):
+                    eng = QE.StrataEngine("saguaro-qfn", ["--batch", "2", "--log", str(self.log)])
+
+                    def one(k):
+                        try:
+                            list(eng.generate_batched([k * 100 + i % 90 for i in range(100 * k)], MAX_NEW, {}, stop))
+                        except EngineOutOfVram as e:
+                            ended.append(type(e))
+                    try:
+                        ts = [threading.Thread(target=one, args=(k,), daemon=True) for k in (10, 14)]
+                        for t in ts:
+                            t.start()
+                        for t in ts:
+                            t.join(20)
+                        alive = sum(t.is_alive() for t in ts)
+                        stop.set()
+                        for t in ts:
+                            t.join(10)
+                    finally:
+                        eng.unload()
+                self.assertEqual(alive, 0, "one waits for ever")
+                self.assertEqual(ended, [EngineOutOfVram if why == "solo" else EngineOutOfRam] * 2)
+
+    def test_only_a_running_request_that_ends_starts_the_count_over(self):
+        """The overlap of the two above, forced: slot 1's request ends while slot 0's waits for it - refused itself
+        (nothing came back: the count stands) or answered (it starts over)."""
+        for refused in (True, False):
+            with self.subTest(refused=refused):
+                eng = QE.StrataEngine.__new__(QE.StrataEngine)
+                eng.slot_cv, eng.no_room = threading.Condition(), 0
+                eng.slot_live, eng.slot_busy = [{"q": None}, {"q": None}], [True, True]
+                eng.slot_claims, eng.alive, eng.room_elders = set(), lambda: True, set()
+                eng.max_context, eng.NO_ROOM_WAIT_S = 1000, 0.0
+                eng._client = lambda: mock.Mock(heartbeat_due=lambda _b: False)
+                eng._owns_slot = lambda _s, _q: True
+                idle = [2, 5.0]
+                t = threading.Thread(target=lambda: list(eng._leave_slot(
+                    0, "ram", threading.Event(), 5, 1, time.monotonic(), 10, idle)), daemon=True)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    t.start()
+                    while eng.slot_busy[0]:
+                        time.sleep(0.01)
+                    time.sleep(0.1)
+                    if refused:
+                        list(eng._leave_slot(1, "ram", threading.Event(), 5, 1, time.monotonic(), 10, [0, 0.0]))
+                    else:
+                        with eng.slot_cv:
+                            eng.slot_live[1], eng.slot_busy[1] = None, False
+                            eng.slot_cv.notify_all()
+                    t.join(10)
+                self.assertFalse(t.is_alive())
+                self.assertEqual(idle, [2, 5.0] if refused else [0, 0.0])
+
+    def test_a_failed_spill_is_not_a_saved_conversation(self):
+        """Source pin: park_body answers what the direct write answered; a slot's conversation is zeroed on true."""
+        src = (ROOT / "engines/qfn/src/program/generate.cpp").read_text(encoding="utf-8")
+        body = src.split("auto park_body = [&]")[1].split("auto live_from_checks = [&]")[0]
+        self.assertNotRegex(body, r"(?m)^\s*spill\(\);")
+        self.assertEqual(body.count("return spill();"), 5)
+
+    def test_the_true_last_resort_still_ends_the_request(self):
+        out, _, _, raised, _ = self.run_request("ram short_mib=251 available_mib=3910 reserve_mib=4096", fail_once=False)
+        self.assertEqual(out, [])
+        self.assertIsInstance(raised, EngineOutOfRam)
+        self.assertIn("at least 251 MiB more is needed, 3,910 MiB are available and 4,096 MiB", str(raised))
+        self.assertNotIn("VRAM", str(raised))
+        self.assertEqual(self.bgens(), 3)
 
     def test_a_conversation_too_long_for_the_context_is_still_refused_at_once(self):
         """RCA item C's keeper: the one request-time refusal for a conversation that can never be answered - its

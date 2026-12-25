@@ -1068,6 +1068,7 @@ class ExpertRamGiveback(unittest.TestCase):
     # the engine's host_make_room, host-compiled with fakes for the RAM reading and the give-way (CPU only)
     FIXTURE = r'''
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -1080,6 +1081,7 @@ static std::optional<uint64_t> g_avail;
 static std::optional<uint64_t> g_after;   // what the reading says after the give-way (unset: the give subtracted)
 static uint64_t g_limit = 33557016576ULL;   // Paul's MemTotal (free -b)
 static uint64_t g_relief = 0;
+static std::atomic<uint64_t> g_host_short{0};   // (what the refusal tells the server: short_mib)
 static std::optional<HostMemoryReading> sample_host_memory() {
     if (!g_avail) return std::nullopt;
     HostMemoryReading r;
@@ -1138,16 +1140,18 @@ int main(int argc, char** argv) {
     g_avail = 3811748659ULL;                      // 3.55 GiB available, the tier at its floor
     g_relief = 0;
     const bool late = host_make_room(step, true);
+    const uint64_t lacked = g_host_short.load();
     g_avail = 10758893650ULL;                     // 10.02 GiB (the run's first grows)
     const bool early = host_make_room(step, true);
     g_avail = 3811748659ULL;                      // 3.55 GiB, but the give-way frees 2 GiB this time
     g_after = 3811748659ULL + (2ULL << 30);
     g_relief = 2ULL << 30;
     const bool given = host_make_room(step, true);
-    std::printf("%d %d %d\n", late ? 1 : 0, early ? 1 : 0, given ? 1 : 0);
+    std::printf("%d %d %d %d\n", late ? 1 : 0, early ? 1 : 0, given ? 1 : 0,
+                (int) (lacked == step + (4ULL << 30) - 3811748659ULL));
 ''')
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(run.stdout.strip(), "0 1 1", run.stdout + run.stderr)
+        self.assertEqual(run.stdout.strip(), "0 1 1 1", run.stdout + run.stderr)
         self.assertIn("the expert RAM tier gave 0.00 GiB back", run.stderr)
         self.assertIn("the host copy may not grow by 0.03 GiB: 3.55 GiB of RAM available after the give-way "
                       "(0.00 GiB given), short by 0.48 GiB under the host reserve of 4.00 GiB (D-019", run.stderr)

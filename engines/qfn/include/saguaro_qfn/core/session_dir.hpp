@@ -263,9 +263,9 @@ public:
     // overwritten (a batch slot or the main session taken by another conversation): its queued saves move to the
     // front of the writer's queue, in their order, due now (the other places' saves keep their delay), and a
     // cancel_turn after that leaves them (it drops only saves not yet due).  Returns whether one was queued (the
-    // caller then writes nothing itself).  Queued only: a save already mid-write is not reported, and such a
-    // persist_slot falls through to a redundant-but-harmless write.
-    bool land_turn(const std::shared_ptr<SessionTurnTrack>& track);
+    // caller then writes nothing itself).  With `ids`, the writer's running save of exactly these tokens counts too.
+    // Either may still fail (the track's `broken`): the place goes once already_saved says so.
+    bool land_turn(const std::shared_ptr<SessionTurnTrack>& track, const std::vector<int32_t>* ids = nullptr);
     // RAM is short: the queued saves of every place with a capture of at least `min_bytes` waiting out its delay are
     // written now, each place's in their order, so the captures can be let go of.  Any thread; the count moved up.
     size_t land_large_turns(size_t min_bytes);
@@ -427,6 +427,8 @@ private:
     uint64_t cap_bytes_ = 0;
     bool cap_said_ = false;
     bool turn_busy_ = false;
+    std::shared_ptr<const SessionLogTurn> turn_taken_;    // the turn save the writer has in hand, from taking it to its end ...
+    std::shared_ptr<SessionTurnTrack> turn_taken_track_;  // ... and its place (land_turn)
     // save-race-followups (b): a turn save waiting for a pre-read of its file to finish (turn_write's
     // wait): the job is out of turn_jobs_ and turn_busy_ is not set yet, so the drains (flush,
     // flush_until) count it here

@@ -63,4 +63,17 @@ inline int card_fit(bool trim, bool ring, int64_t need_cells, int64_t target_cel
     return h.fits(false) && h.wake() ? 0 : 1;
 }
 
+// A running answer's grow the cards refused (fit: 1): the idle conversations of the card that is short give theirs, one at
+// a time.  `short_card`: the card the last fit() stopped at, -1 when VRAM is not what it lacked; the others have room, or
+// are asked once this one has.  `reclaim(card)`: 0 when one gave.
+inline int room_from_idle(int r, const std::function<int()>& fit, const std::function<int()>& short_card,
+                          const std::function<int(int card)>& reclaim) {
+    while (r == 1) {
+        const int k = short_card();
+        if (k < 0 || reclaim(k) != 0) break;
+        r = fit();
+    }
+    return r;
+}
+
 }  // namespace strata::program::slot_fit

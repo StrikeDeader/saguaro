@@ -218,13 +218,13 @@ class EngineSourcePins(unittest.TestCase):
         cls.src = (ROOT / "engines/qfn/src/program/generate.cpp").read_text(encoding="utf-8")
         cls.hpp = (ROOT / "engines/qfn/include/saguaro_qfn/program/vram_park_pick.hpp").read_text(encoding="utf-8")
         cls.cmake = (ROOT / "engines/qfn/CMakeLists.txt").read_text(encoding="utf-8")
-        cls.body = cls.src.split("vram_reclaim = [&](size_t k, int keep) -> int {")[1].split("struct RamReclaimScope")[0]
+        cls.body = cls.src.split("vram_reclaim = [&](size_t k, int keep, bool may_lose) -> int {")[1].split("struct RamReclaimScope")[0]
 
     def test_vram_reclaim_picks_through_vram_park_pick(self):
         # p3-evict-conversations: the pick's face moved to idle_vram_pick (the conversations' evictables'
         # ConvCand, cc) - vram_park_pick's rules over them.  PLAN-p3-delete-solo-session: no admission reads in the
         # main context, so no admission's own slot is offered (admit_slot / admit_give are gone with it)
-        self.assertIn("const int j = strata::program::idle_vram_pick(cc, keep, -1, strata::program::AdmitGive::Never);",
+        self.assertIn("cc, slot_saves, keep, may_lose, sdir ? sdir->bytes() : 0, park_clock(),",
                       self.body)
         self.assertNotIn("admit_slot", self.src)
         self.assertNotIn("admit_give", self.src)
@@ -232,7 +232,7 @@ class EngineSourcePins(unittest.TestCase):
     def test_the_park_settles_without_the_take_back(self):
         self.assertIn("elastic_idle(q, false, -1);", self.body)
         self.assertNotIn("elastic_idle(q, true, -1);", self.body)
-        i_save = self.body.find('persist_slot(j, false, {}, false, "it gives its VRAM to another conversation", true)')
+        i_save = self.body.find('save_for_give(c, "it gives its VRAM to another conversation", keep, direct)')
         i_trim = self.body.find("(void) strata::core::session_slot_fit(u, 1, true);")
         self.assertGreater(i_save, 0)
         self.assertLess(i_save, i_trim)                      # (still saved before it parks: no loss)
@@ -244,7 +244,7 @@ class EngineSourcePins(unittest.TestCase):
         self.assertNotIn("ERR no VRAM is left for this request's context", self.src)
         fit = self.src.split("main_vram_fit = [&](int64_t cells, int64_t rope_cells) -> bool {")[1].split("return true;\n            };")[0]
         i_give = fit.find("give(k, std::max<int64_t>(strata::core::session_vram_need(u, cells, rope_cells) - fr, 16), 0);")
-        i_loop = fit.find("while (vram_reclaim && !fit && vram_reclaim(k, -1) == 0) {")
+        i_loop = fit.find("while (vram_reclaim && !fit && vram_reclaim(k, -1, false) == 0) {")
         self.assertTrue(0 < i_give < i_loop)
         self.assertIn("if (!fit && give_on && gv[k].lo > 0) {", fit)
 

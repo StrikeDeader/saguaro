@@ -38,6 +38,7 @@
 
 #include "saguaro/config/tuning_table_generated.hpp"
 #include "saguaro_qfn/program/vram_park_pick.hpp"
+#include "slot_saves.hpp"
 
 #include <cstdint>
 #include <string>
@@ -106,6 +107,46 @@ inline int idle_vram_pick(const std::vector<ConvCand>& c, int keep, int admit, A
         pc[i].t0 = c[i].t0;
     }
     return vram_park_pick(pc, keep, admit, ag);
+}
+
+// What a give-way does next: the slot that gives (-1: none), whether it goes without a save that is safe on disk or in
+// RAM, and whether the engine was too busy to try.
+struct GivePick {
+    int slot = -1;
+    bool unsaved = false;
+    bool busy = false;
+};
+enum class SaveTry { Saved, OnWay, Failed, Busy };
+
+// The coldest idle slot whose conversation is saved gives; one whose save is on its way or failed is passed over for the
+// next coldest.  Only when none but those are left, and only if the caller may lose one (`may_lose`: memory is short), one
+// of them goes: first one whose save is on its way, then one whose save failed for good (SlotSaves::may_go).
+// `save(slot, direct)`: `direct` in: write straight to disk whatever runs; out: whether it did.
+template <class Save>
+GivePick idle_vram_give(const std::vector<ConvCand>& all, SlotSaves& saves, int keep, bool may_lose, uint64_t folder_bytes,
+                        double now, Save&& save) {
+    std::vector<ConvCand> c = all;
+    std::vector<char> on_way(c.size(), 0);
+    for (int j; (j = idle_vram_pick(c, keep, -1, AdmitGive::Never)) >= 0; c[(size_t) j].busy = true) {
+        const double t0 = c[(size_t) j].t0;
+        if (saves.waits(j, t0, folder_bytes, now)) continue;
+        bool direct = saves.try_direct(j, t0, now);
+        switch (save(j, direct)) {
+            case SaveTry::Saved: saves.clear(j); return {j, false, false};
+            case SaveTry::Busy: return {-1, false, true};
+            case SaveTry::OnWay: saves.on_way(j, t0, now); on_way[(size_t) j] = 1; break;
+            case SaveTry::Failed: saves.failed(j, t0, folder_bytes, now, direct); break;
+        }
+    }
+    for (const bool landing : {true, false}) {
+        if (!may_lose) break;
+        c = all;
+        for (size_t i = 0; i < c.size(); ++i)
+            c[i].busy = c[i].busy || !(landing ? on_way[i] != 0 : saves.may_go((int) i, c[i].t0, now));
+        const int j = idle_vram_pick(c, keep, -1, AdmitGive::Never);
+        if (j >= 0) { saves.clear(j); return {j, true, false}; }
+    }
+    return {};
 }
 
 // The idle-VRAM evictable (MEM-7 (3)/(6)): the per-slot turn-end stamps the split reads.  The serve

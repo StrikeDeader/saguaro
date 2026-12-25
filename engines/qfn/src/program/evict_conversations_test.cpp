@@ -215,6 +215,93 @@ int main() {
         CHECK(rag3.count() == 1);
     }
 
+    // a slot that cannot be saved is passed over; it goes without a save only when nothing else is left and one may be lost
+    {
+        using strata::program::SaveTry;
+        using strata::program::SlotSaves;
+        // 0 idle (t=5), 1 idle (t=9), 2 idle and coldest (t=2), 3 busy and colder still
+        const std::vector<ConvCand> c = {{0, false, true, 5.0, 5.0}, {1, false, true, 9.0, 9.0}, {2, false, true, 2.0, 2.0},
+                                         {3, true, true, 0.5, 0.5}};
+        std::vector<int> tried;
+        std::vector<char> direct_was;
+        auto give = [&](SlotSaves& s, std::vector<SaveTry> says, double now, bool may_lose = true, int keep = -1,
+                        bool runs = true, uint64_t folder = 100) {
+            tried.clear();
+            direct_was.clear();
+            return strata::program::idle_vram_give(c, s, keep, may_lose, folder, now, [&](int j, bool& direct) {
+                tried.push_back(j);
+                direct = direct || !runs;
+                direct_was.push_back(direct);
+                return says[(size_t) j];
+            });
+        };
+        auto is = [](strata::program::GivePick p, int slot, bool unsaved) { return p.slot == slot && p.unsaved == unsaved && !p.busy; };
+        const SaveTry ok = SaveTry::Saved, way = SaveTry::OnWay, bad = SaveTry::Failed;
+        { SlotSaves s; CHECK(is(give(s, {ok, ok, ok, ok}, 1000), 2, false)); }     // the coldest, saved
+        { SlotSaves s; CHECK(is(give(s, {ok, ok, bad, ok}, 1000), 0, false)); }    // it cannot be saved: the next coldest
+        { SlotSaves s; CHECK(is(give(s, {ok, ok, way, ok}, 1000), 0, false)); }    // nor one whose save is on its way
+        { SlotSaves s; CHECK(is(give(s, {bad, way, bad, ok}, 1000), 1, true)); }   // nothing else: the one on its way
+        { SlotSaves s; CHECK(is(give(s, {bad, way, bad, ok}, 1000, false), -1, false)); }   // ... not where none may be lost
+        { SlotSaves s; CHECK(is(give(s, {bad, ok, bad, ok}, 1000, true, 1), -1, false)); }  // the slot asking never gives
+        { SlotSaves s; const auto p = give(s, {ok, ok, SaveTry::Busy, ok}, 1000); CHECK(p.slot == -1 && p.busy); }
+        {   // all fail: none goes at its first failed look; the last try goes to disk beside a running answer; then the coldest
+            SlotSaves s;
+            const std::vector<SaveTry> all = {bad, bad, bad, bad};
+            CHECK(is(give(s, all, 1000), -1, false) && tried.size() == 3 && !direct_was[0]);
+            CHECK(is(give(s, all, 1002), -1, false) && tried.empty());
+            CHECK(is(give(s, all, 1004), 2, true) && tried.size() == 3 && direct_was[0]);
+            SlotSaves q;
+            CHECK(is(give(q, all, 1000), -1, false));
+            CHECK(is(give(q, {bad, bad, ok, bad}, 1004), 2, false));   // the disk takes it: saved, not lost
+        }
+        {   // nothing runs: the first try went to disk already; the second comes 3 s later or when the folder got smaller
+            SlotSaves s;
+            const std::vector<SaveTry> all = {bad, bad, bad, bad};
+            CHECK(is(give(s, all, 1000, true, -1, false), -1, false));
+            CHECK(is(give(s, all, 1002, true, -1, false), -1, false) && tried.empty());
+            CHECK(is(give(s, all, 1003, true, -1, false), 2, true));
+            SlotSaves q;
+            CHECK(is(give(q, all, 1000, true, -1, false), -1, false));
+            CHECK(is(give(q, {bad, bad, ok, bad}, 1002, true, -1, false, 99), 2, false));
+        }
+        for (const double every : {80.0, 160.0}) {   // looks far apart (a regrow that may lose none, then a give-way that may)
+            SlotSaves s;
+            const std::vector<SaveTry> all = {bad, bad, bad, bad};
+            CHECK(is(give(s, all, 1000, false), -1, false) && tried.size() == 3 && !direct_was[0]);
+            CHECK(is(give(s, all, 1000 + every, false), -1, false) && tried.size() == 3 && direct_was[0]);
+            CHECK(is(give(s, all, 1000 + 2 * every, true), 2, true));
+            SlotSaves q;
+            CHECK(is(give(q, all, 1000, false), -1, false));
+            CHECK(is(give(q, {bad, bad, ok, bad}, 1000 + every, false), 2, false) && direct_was[0]);   // the disk takes it
+            SlotSaves r;                                                                               // too far apart
+            CHECK(is(give(r, all, 1000, true, -1, false), -1, false));
+            CHECK(is(give(r, all, 1181, true, -1, false), -1, false) && tried.size() == 3);
+        }
+        {   // the record: slots added later, a conversation that moved on, a hung save, a long gap
+            SlotSaves s;
+            s.clear(7);
+            CHECK(!s.waits(7, 1, 0, 10) && !s.may_go(7, 1, 10) && !s.hangs(7, 1, 10) && !s.try_direct(7, 1, 10));
+            s.failed(7, 1, 0, 10, true);
+            CHECK(s.waits(7, 1, 0, 11) && !s.waits(7, 1, 0, 13) && !s.waits(7, 2, 0, 11) && !s.may_go(7, 1, 20));
+            s.failed(7, 1, 0, 40, true);
+            CHECK(s.may_go(7, 1, 40) && !s.may_go(7, 2, 40));
+            CHECK(s.waits(7, 1, 0, 69) && !s.waits(7, 1, 0, 70));   // (it failed again: the long pause)
+            s.failed(7, 1, 0, 240, true);
+            CHECK(!s.may_go(7, 1, 240));                      // the first failure was another occasion
+            for (double t = 0; t <= 58; t += 2) s.on_way(3, 1, t);
+            CHECK(!s.hangs(3, 1, 58) && s.hangs(3, 1, 60) && s.may_go(3, 1, 60) && !s.hangs(3, 2, 60));
+            s.on_way(3, 1, 500);
+            CHECK(!s.hangs(3, 1, 501));
+            strata::program::SavesPending w;
+            CHECK(!w.worth_waiting(0, 0) && w.worth_waiting(100, 1) && w.worth_waiting(100, 50));
+            CHECK(!w.worth_waiting(100, 62) && w.worth_waiting(90, 64) && !w.worth_waiting(0, 65));
+            CHECK(!w.worth_waiting(0, 100) && w.worth_waiting(80, 126));   // (nothing was pending: a new save, a new minute)
+            using strata::program::recapture_pause_s;
+            CHECK(recapture_pause_s(0) == 30 && recapture_pause_s(1) == 60 && recapture_pause_s(4) == 480);
+            CHECK(recapture_pause_s(5) == 600 && recapture_pause_s(1000) == 600);
+        }
+    }
+
     if (fails) return 1;
     std::printf("evict_conversations_test: %d checks OK\n", checks);
     return 0;

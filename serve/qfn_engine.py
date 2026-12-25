@@ -2773,8 +2773,9 @@ class StrataEngine:
         room_tries = 0      # PLAN-room-wait-bound: how many times a slot refused this request's memory ...
         room_since = 0.0    # ... and when it first waited for room (after ROOM_ELDER_TRIES / ROOM_ELDER_WAIT_S
                             # whichever is first, new requests wait behind it)
-        room_idle = [0]     # wait-forever-refusal: the refusals IN A ROW with nothing running to give memory back
-                            # (_leave_slot bumps it; a running request ending - memory coming back - resets it.  Past
+        room_idle = [0, 0.0]   # wait-forever-refusal: [0]: the refusals IN A ROW with nothing running to give memory
+                            # back, [1]: since when memory was said to be on its way with nothing running
+                            # (_leave_slot bumps [0]; a running request ending - memory coming back - resets it.  Past
                             # ROOM_IDLE_REFUSALS_MAX the need is past everything this engine can ever free: the
                             # request ends with the numbers instead of waiting for ever - the int-14a hang)
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
@@ -2988,6 +2989,7 @@ class StrataEngine:
                         phase = "slot" if cont else "none"
                         direct = True
                         if cont:
+                            live["_room"] = "held"           # (_leave_slot: a running request, not an attempt)
                             self._room_elder_leave(cancel)   # PLAN-room-wait-bound: answered in a slot now - the
                             #                                 requests waiting behind it go on
                             self.last = adm["figures"]
@@ -3004,7 +3006,8 @@ class StrataEngine:
                             room_since = room_since or time.monotonic()
                             yield from self._leave_slot(gone, adm["why"], cancel, left,
                                                               room_tries, room_since, len(prompt), room_idle, q=sq,
-                                                              rank=rank)
+                                                              rank=rank, more=bool(adm.get("more")),
+                                                              lack=adm.get("lack"))
                         elif adm.get("why") == "yield" and not cancel.is_set():
                             # P4: the engine cut this read at a chunk boundary for a queued high request (prio=); it
                             # kept its part in the slot (kept=<n>).  It goes again: the placement routes the same
@@ -3219,6 +3222,7 @@ class StrataEngine:
     ROOM_ELDER_WAIT_S = 60.0  # many refusals, or after this long waiting for room - whichever is first
     NO_ROOM_WAIT_S = 2.0      # paul-kv-giveway-164k-2 (RCA item C): with nothing running, how long a request waits
                               # for the engine's own give to complete before a slot is tried again
+    ROOM_MORE_WAIT_S = 300.0  # how long an engine may say "memory is on its way back" (a disk that hangs says it for ever)
     ROOM_IDLE_REFUSALS_MAX = 2  # wait-forever-refusal (D-053's last resort - the one site a memory refusal is
                               # allowed, and only where the engine's own state says no give-way can run): the room
                               # refusals IN A ROW with nothing running to give
@@ -3249,7 +3253,7 @@ class StrataEngine:
                 self.slot_cv.notify_all()
 
     def _leave_slot(self, slot: int, why: str, cancel, left: int, tries: int = 0, since: float = 0.0,
-                    plen: int = 0, room_idle=None, q=None, rank=None):
+                    plen: int = 0, room_idle=None, q=None, rank=None, more: bool = False, lack=None):
         """A slot has no memory for its request: the slot is freed, and the request waits until one of the requests
         that was running ends - that gives its memory back - yielding None heartbeats, then a slot is tried again.
         With nothing running the engine's own give may still be completing (a settle parking conversations, the RAM
@@ -3270,9 +3274,15 @@ class StrataEngine:
         alone (PLAN-room-wait-bound) is refused at once with its sizes, not waited for.  `room_idle`: the caller's
         [count] of the refusals in a row with nothing running - bumped here, reset when a running request ends (its
         memory is back: the wait is making progress).  Call it without the control lines; the slot is the caller's no
-        more.  `q`: the refused placement's queue - a slot placed again since is the new request's, left alone."""
+        more.  `q`: the refused placement's queue - a slot placed again since is the new request's, left alone.
+        `more`: the engine says memory is on its way back (a save landing, a card busy): a slot is tried again after
+        NO_ROOM_WAIT_S whatever runs, and for ROOM_MORE_WAIT_S with nothing running such refusals do not count
+        towards the last resort (room_idle[1]: since when).
+        `lack`: what the engine said it was short of (short_mib / available_mib / reserve_mib)."""
         with self.slot_cv:
             if self._owns_slot(slot, q):
+                if self.slot_live[slot] is not None:
+                    self.slot_live[slot]["_room"] = "refused"   # (who waits for this slot sees no memory come back)
                 self.slot_live[slot] = None
                 self.slot_busy[slot] = False
                 self.slot_claims.discard(slot)
@@ -3289,7 +3299,15 @@ class StrataEngine:
                 f"maximum context length is {ctx:,} tokens; this conversation's prompt ({plen:,} tokens) and the "
                 f"{left:,} tokens still allowed do not fit it even alone, so waiting for a slot cannot answer it; "
                 "requests are never truncated")
-        if not before and room_idle is not None:
+        coming = more
+        if any((live or {}).get("_room") == "held" for live in before.values()) and room_idle is not None:
+            room_idle[1] = 0.0
+        elif more and not before and room_idle is not None:
+            room_idle[1] = room_idle[1] or time.monotonic()
+            more = time.monotonic() - room_idle[1] < self.ROOM_MORE_WAIT_S
+            if more:
+                room_idle[0] = 0                         # (the refusals in a row start over)
+        if not before and room_idle is not None and not more:
             # wait-forever-refusal (D-053, Ken 12-18): a memory refusal is allowed ONLY when nothing could make the
             # request viable - every give-way exhausted and the only other outcome an OOM kill.  The engine's own
             # state says that here: its admission's synchronous give ran inside every refusal that led here (it
@@ -3304,11 +3322,17 @@ class StrataEngine:
             #  engine's own state says no give-way can run (its give ran to its end inside every admission that
             #  refused, nothing is running that will give memory back) - the one site a memory refusal is allowed.
             if giveway_exhausted:
+                k = lack or {}
+                ram = " (no RAM to pin its context" + (
+                    f": at least {k['short_mib']:,} MiB more is needed, {k.get('available_mib', 0):,} MiB are available "
+                    f"and {k.get('reserve_mib', 0):,} MiB of them are kept free for the system" if "short_mib" in k else "") + ")"
                 raise (EngineOutOfRam if why == "ram" else EngineOutOfVram)(
                     f"the engine refused this conversation's memory {room_idle[0]} times in a row with nothing "
-                    f"running to give memory back and its give-way exhausted - the expert cache at its working "
-                    f"minimum, the idle conversations parked"
-                    + (" (no RAM to pin its context)" if why == "ram" else
+                    f"running to give memory back and its give-way exhausted - "
+                    + (f"the memory on its way did not come within {self.ROOM_MORE_WAIT_S:.0f} s" if coming else
+                       "no idle conversation or save holds RAM any more" if why == "ram" else
+                       "the expert cache at its working minimum, the idle conversations parked")
+                    + (ram if why == "ram" else
                        " (no VRAM / no slot budget: the card's give-way gave all it can)")
                     + f": waiting for a slot cannot answer it - this conversation's prompt ({plen:,} tokens) and "
                     f"the {left:,} tokens still allowed need more memory than this engine can free"
@@ -3316,7 +3340,8 @@ class StrataEngine:
                     + "; send a shorter conversation, run fewer at once, or start the engine with more memory")
         print(f"[saguaro] slot {slot} could not hold this conversation"
               f" ({'no RAM' if why == 'ram' else 'no VRAM / no slot budget'}): it "
-              + (f"waits for one of {len(before)} running requests to end" if before else
+              + ("waits for memory that is on its way back, then tries a slot again" if more else
+                 f"waits for one of {len(before)} running requests to end" if before else
                  f"waits for the engine's own give to complete, then tries a slot again (one refusal alone never "
                  f"ends a conversation that fits the context; room refusals with nothing running: "
                  f"{room_idle[0] if room_idle is not None else 0}/{self.ROOM_IDLE_REFUSALS_MAX + 1} - the last "
@@ -3324,7 +3349,8 @@ class StrataEngine:
         self.no_room += 1
         try:
             beat = time.monotonic()
-            idle_since = 0.0 if before else time.monotonic()   # (nothing ran when this wait began: item C's wait)
+            short = more or not before      # (nothing ran when this wait began, or room is coming: item C's wait)
+            idle_since = time.monotonic()
             while not cancel.is_set():
                 if not self.alive():                    # (exit_code() waits for the end of a running one)
                     raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
@@ -3334,13 +3360,16 @@ class StrataEngine:
                     self._room_elder_set(cancel)        # new requests wait behind it from here on
                 retry = False
                 with self.slot_cv:
-                    if any(not self.slot_busy[b] or self.slot_live[b] is not live for b, live in before.items()):
+                    ended = [live for b, live in before.items()
+                             if not self.slot_busy[b] or self.slot_live[b] is not live]
+                    if ended:
                         # wait-forever-refusal: a request ended - its memory is back, the wait makes progress,
-                        #  the refusals in a row start over
-                        if room_idle is not None:
-                            room_idle[0] = 0
+                        #  the refusals in a row start over.  One that was itself refused gave nothing back: two
+                        #  that both do not fit would start each other's count over for ever
+                        if room_idle is not None and any((live or {}).get("_room") != "refused" for live in ended):
+                            room_idle[:] = [0, 0.0]
                         return False                    # a slot is tried again
-                    if not before:
+                    if short:
                         # paul-kv-giveway-164k-2 (RCA item C): nothing is running, but the engine's own give may
                         # still be completing - the request waits its course here (heartbeats out below), then the
                         # caller tries a slot again and the engine's give has completed.  It is never failed for
@@ -3401,6 +3430,10 @@ class StrataEngine:
                                 out["kept"] = max(0, int(x[5:]))
                             except ValueError:
                                 pass
+                        elif x == "more=1":       # a memory refusal while memory is on its way back
+                            out["more"] = True
+                        elif x.startswith(("short_mib=", "available_mib=", "reserve_mib=")) and x.partition("=")[2].isdigit():
+                            out.setdefault("lack", {})[x.partition("=")[0]] = int(x.partition("=")[2])
                     return out
                 kv = dict(x.partition("=")[::2] for x in f[3:] if "=" in x)
 

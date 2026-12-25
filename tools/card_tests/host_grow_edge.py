@@ -47,7 +47,7 @@ RESERVE_MIB = 4096
 HOLD_MIB = RESERVE_MIB - 400       # MemAvailable while the RAM is held
 FLOOR_MIB = 2560                   # the helper lets go of everything under this
 PARTS = ("A", "B1", "B2", "C", "D", "E", "F", "G")
-BAD = ("is not backed", "watchdog", "no progress for", "Aborted", "the engine had stopped")
+BAD = ("host copy is not backed", "watchdog", "no progress for", "Aborted", "the engine had stopped")
 PAIR_RE = re.compile(r"the host copy may not grow")
 # The ways the engine gives the growing conversation's K/V its RAM back (the plan's part-E item: the idle
 # conversation's RAM is only ONE right way out).  Each a (name the output carries, the engine's give-way log
@@ -420,7 +420,7 @@ def part_f(run: Run) -> list:
     ans = at_the_edge(run, EDGE, "alone")
     with RamHold():
         ans.join(300)
-    hit = "is not backed" in run.since(mark)
+    hit = "host copy is not backed" in run.since(mark)
     return [] if hit else ["the old engine did not end with 'host copy is not backed': this set-up does not hit the bug"]
 
 
