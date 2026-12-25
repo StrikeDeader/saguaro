@@ -227,6 +227,9 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
 - **The release check builds on an older system first.** Before a release reaches any PC, every engine and the CPU
   tests are compiled in an Ubuntu 22.04 / GCC 11 / CUDA 12.0 container (`tools/old_compiler_check.py`; skipped, and
   said so, where docker is missing). 1.4.0-rc1 did not compile there and nothing noticed.
+- **Muse Glimmer: a faster route for the linear layers, the drafter and the output head, off until measured.**
+  `SAGUARO_GLM_MMVQ=1` moves them onto the kernels QFN's decode runs. Answers move in the last bits with it on;
+  unset, nothing changes.
 
 ### Saguaro 1.4.0-beta (prerelease)
 

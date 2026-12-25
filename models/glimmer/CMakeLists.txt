@@ -223,6 +223,17 @@ if(MAYA_BUILD_TESTS)
     add_test(NAME glm_mmvq_device_test COMMAND glm_mmvq_device_test)
     # returns 77 to skip where there is no card (the manager runs it on a T4 / P40)
     set_tests_properties(glm_mmvq_device_test PROPERTIES LABELS glimmer-device SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    # PLAN-gl-fast-routes.md's on-card parity: the routed kernels against the old kernels' arithmetic,
+    # per type at rows 1, 4, 5, 16, 64, for gemv_q, the drafter's gemv and the head (the tolerance is
+    # stated in the test's note).  Same label and skip as above - built on a GPU build, run on the
+    # manager's cards, never in the CPU ctest's glimmer label.
+    add_executable(glm_fast_routes_device_test tests/glm_fast_routes_device_test.cpp)
+    target_include_directories(glm_fast_routes_device_test PRIVATE ${_maya_gpu_include_directories})
+    target_link_libraries(glm_fast_routes_device_test PRIVATE maya_kernels ${_maya_gpu_runtime_target})
+    add_test(NAME glm_fast_routes_device_test COMMAND glm_fast_routes_device_test)
+    set_tests_properties(glm_fast_routes_device_test PROPERTIES LABELS glimmer-device
+                         SKIP_RETURN_CODE 77 TIMEOUT 900)
   endif()
 
   # GL0.5's kernel tests: the synthetic ones (incl. the runtime's sampler over the head's window) need

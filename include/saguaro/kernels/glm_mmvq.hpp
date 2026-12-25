@@ -12,18 +12,22 @@
 // native_mmvq, or native_q8_1_interleave + native_mmvq_il where the per-arch table says the interleaved
 // kernel takes the shape).  This header decides, per call, which of the three paths a decode GEMV takes:
 //
-//   kOldKernel - the per-row kernel (the fallback: an uncovered type, more rows than the decode window,
-//                or the switch off - SAGUARO_GLM_MMVQ unset (the rc2 default, off until measured) or =0;
-//                the one switch is read in the backend and registered in serve/env_switches.py);
+//   kOldKernel - the per-row kernel (the fallback: an uncovered type, a shape native MMVQ's own check
+//                would refuse, or SAGUARO_GLM_MMVQ unset / =0 - the one switch, read in the backend and
+//                registered in serve/env_switches.py; off until measured, PLAN-gl-fast-routes.md step 4);
 //   kMmvq      - native_mmvq on the caller's q8_1 blocks (the family's plain kernels);
 //   kMmvqIl    - native_mmvq_il on an interleaved copy of the same blocks (native_q8_1_interleave),
 //                the rows-a-warp table's answer for this card.
 //
 // The window.  The route serves the decode GEMVs: 1..4 rows (PLAN-gl-speed-mmvq.md step 1 - one chat's
 // token, two chats' tokens, the small verify heads the tree's decode walks issue; the IL tables'
-// measured cells are 1..4 columns).  A wider window (5..16 verify rows, the reads) keeps the per-row
-// kernel until its own measurement lands - the IL family's 5..8-column cells are QFN's (mmvq_il_table.hpp's
-// kIlRows58*), not this lane's.
+// measured cells are 1..4 columns).  A wider call - the reads' sub-batches and the wide verifies,
+// 5..64 rows - runs on the same family in ROW GROUPS (PLAN-gl-fast-routes.md step 1): the native
+// family's own column ceiling is 8 (kRouteMaxGroupRows, below), so a call of more than
+// kRouteMaxRows rows is served in groups of at most 8 columns, each group's own route() answer - a
+// group of 1..4 rows keeps the interleaved kernel where this card's table has a cell, a wider group
+// takes native_mmvq's multi-column kernels.  The IL family's 5..8-column cells are QFN's
+// (mmvq_il_table.hpp's kIlRows58*), not this lane's, so this lane carries no cell past 4 columns.
 //
 // The types.  Every quant type the library accepts is one native_mmvq covers (Q4_0, Q5_0, Q8_0, Q3_K,
 // Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, Q2_0); the two element types fall back (F32, F16 - the f32 path's
@@ -60,6 +64,22 @@ namespace maya::kernels::glm_mmvq {
 
 /// The decode window the route serves, in rows (PLAN-gl-speed-mmvq.md step 1: 1-4 rows).
 inline constexpr int64_t kRouteMaxRows = 4;
+
+/// The row groups a routed call of more than kRouteMaxRows rows runs in (PLAN-gl-fast-routes.md
+/// step 1): the native family's own column ceiling - include/saguaro/kernels/native_mmvq.hpp:15-16,
+/// "ncols is the activation column/token count, 1..8" - and QFN's own group for a wide window
+/// (engines/qfn/src/core/verify.cpp's mmvq_columns, :1386-1395, chunks a window past
+/// kVerifyMaxT = 8 rows - engines/qfn/include/saguaro_qfn/kernels/verify_kernels.hpp:22 - into column
+/// groups of 8, the same call shape).  A group of 1..4 rows keeps route()'s own answer (the
+/// interleaved kernel where the card's table has a cell); a wider group takes native_mmvq's
+/// multi-column kernels.  Pure, so the CPU test pins the chunking without a card.
+inline constexpr int64_t kRouteMaxGroupRows = 8;
+
+/// The rows one launch takes for a call of `rows` rows on the routed path: `rows` itself up to
+/// kRouteMaxGroupRows, else a group of that many (the last group carries the remainder).
+inline int64_t route_group(int64_t rows) noexcept {
+    return rows < kRouteMaxGroupRows ? rows : kRouteMaxGroupRows;
+}
 
 /// True for a type native_mmvq reads - every quant type the linear library accepts (glimmer_linear.hpp's
 /// `supported` minus the two element types).  The element types (F32 0, F16 1) fall back to the per-row
@@ -143,17 +163,23 @@ inline int rows_for(int cc, int type, int ncols, int64_t n_out) {
     return 0;
 }
 
-/// The route's answer for one GEMV call.  `on` is the SAGUARO_GLM_MMVQ switch's value (the backend reads
-/// it; unset - the rc2 default - or =0 forces the per-row kernel), `cc` the card's compute capability
-/// (0 off CUDA - the HIP build has
-/// no IL kernel, glimmer_linear.cu's device_cc), `rows` the call's row count, `n_in` / `n_out` the shape.
-/// n_in must also be a multiple of the type's block (the library's min_n_in: 256 / 64 / 32) for native
-/// MMVQ's own shape check - a shape that fails it keeps the per-row kernel rather than throwing.
+/// The route's answer for one GEMV call, or for one ROW GROUP of a wider call (the backend walks a call
+/// of more than kRouteMaxRows rows in groups of route_group()'s size and asks per group).  `on` is the
+/// SAGUARO_GLM_MMVQ switch's value (the backend reads it; unset or =0 forces the per-row kernel), `cc`
+/// the card's compute capability (0 off CUDA - the HIP build has no IL kernel, glimmer_linear.cu's
+/// device_cc), `rows` the call's (or the group's) row count, `n_in` / `n_out` the shape.  n_in must
+/// also be a multiple of the type's block (the library's min_n_in: 256 / 64 / 32) for native MMVQ's own
+/// shape check - a shape that fails it keeps the per-row kernel rather than throwing.
+///
+/// The gates - the switch, the type, the block alignment - do not depend on the row count, so a call
+/// that routes at all routes in every group: only the ANSWER changes with the rows (1..4 may take the
+/// interleaved kernel; 5..kRouteMaxGroupRows has no cell in this lane's tables and takes native_mmvq's
+/// multi-column kernels).
 enum Route : int { kOldKernel = 0, kMmvq = 1, kMmvqIl = 2 };
 
 inline Route route(bool on, int cc, int type, int64_t rows, int64_t n_in, int64_t n_out) {
     if (!on) return kOldKernel;
-    if (rows < 1 || rows > kRouteMaxRows) return kOldKernel;
+    if (rows < 1) return kOldKernel;
     if (!mmvq_type_covered(type)) return kOldKernel;
     int64_t be = 32;
     switch (type) {
@@ -162,7 +188,7 @@ inline Route route(bool on, int cc, int type, int64_t rows, int64_t n_in, int64_
         default: break;
     }
     if (n_in % be != 0) return kOldKernel;
-    if (rows >= 2 && rows_for(cc, type, (int) rows, n_out) != 0) return kMmvqIl;
+    if (rows >= 2 && rows <= kRouteMaxRows && rows_for(cc, type, (int) rows, n_out) != 0) return kMmvqIl;
     return kMmvq;
 }
 

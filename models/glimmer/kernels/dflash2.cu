@@ -18,6 +18,15 @@
 // and one thread for the selector's walk (its rows chain through the predecessor, so it is serial
 // by nature).
 //
+// THE ROUTE (PLAN-gl-fast-routes.md step 2, under SAGUARO_GLM_MMVQ - off by default, off being today's
+// path byte for byte).  The drafter's matrices are quantised and their GEMVs were one thread per
+// (row, output) with the weight row's dot in that thread's double - the shape the trunk's gemv_q
+// already routes away from.  Now each input is quantised ONCE (q8_1) into the round's scratch and
+// every projection reading it goes through maya::kernels::gemv_q (the trunk's routed entry, which
+// walks a wide call in row groups); the F32 conv projections and the selector's gate keep the GEMV
+// form but run a warp per output in float; and the head call goes through head_q, whose dot is
+// routed the same way (step 3).  The drafter only proposes, so the q8_1 rounding is fine (the plan).
+//
 // Pointer space: device pointers throughout, EXCEPT the target's embedding - df2_embed dequantises
 // its rows on the HOST on every backend (linear.hpp's embd_norm precedent, the plan's "Q4_K row
 // dequant on the host"; the plan keeps the embedding in host RAM), so it takes host pointers for
@@ -104,6 +113,97 @@ void xcuda_memcpy_h2d(void* dst, const void* src, size_t n) {
         std::exit(1);
     }
     sync("glimmer::kernels::Dflash2", nullptr);
+}
+
+// ---- the route (PLAN-gl-fast-routes.md step 2).  The drafter's matrices are quantised, so each of
+// their inputs is quantised ONCE (q8_1) into the round's scratch and every projection reading that
+// input goes through maya::kernels::gemv_q - the trunk's routed entry, which walks a call wider than
+// the decode window in row groups (step 1).  The drafter only proposes, so the q8_1 rounding the route
+// brings is fine (the plan).  The switch off (its default) is today's path, byte for byte:
+// maya::kernels::gemv on the f32 activations, the weight row's dot in that thread's double.  The F32
+// weights keep the GEMV form but run a WARP per output in float (df2_gemv_f32_kernel below) instead of
+// a double per thread.
+
+/// The drafter's F32-weight GEMV: one WARP per (row, output) - the lane's strided share of the weight
+/// row and of the activation's, the products in f32, the warp's sum by the shuffle tree (offsets 16..1,
+/// the tree the norms' reductions in this file use) - where src/kernels/cuda/glimmer_linear.cu's
+/// gemv_kernel gives one thread the whole row's dot in double.  Same value up to the accumulation's
+/// shape, and the drafter only proposes, so the rounding is fine (the plan).  w is (n_out, n_in)
+/// row-major f32; the lane's return is uniform across the warp, so the tree's full mask is safe.
+__global__ void df2_gemv_f32_kernel(const float* w, const float* x, float* y, int64_t n_in,
+                                    int64_t n_out, int64_t rows) {
+    const int64_t warp = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (warp >= rows * n_out) return;
+    const int64_t r = warp / n_out, o = warp % n_out;
+    const float* wr = w + (size_t) o * (size_t) n_in;
+    const float* xr = x + (size_t) r * (size_t) n_in;
+    float s = 0.0f;
+    for (int64_t i = lane; i < n_in; i += 32) s += wr[i] * xr[i];
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xFFFFFFFFu, s, off);
+    if (lane == 0) y[(size_t) r * (size_t) n_out + (size_t) o] = s;
+}
+
+/// The drafter's F32-weight GEMV's launch: 8 warps a block, one warp per (row, output).
+void df2_gemv_f32(const float* w, const float* x, float* y, int64_t n_in, int64_t n_out, int64_t rows,
+                  void* stream) {
+    if (rows <= 0 || n_out <= 0 || n_in <= 0) return;
+    const int64_t total = rows * n_out;
+    const int warps = 8;
+    const int blocks = (int) ((total + warps - 1) / warps);
+    df2_gemv_f32_kernel<<<blocks, warps * 32, 0, (cudaStream_t) stream>>>(w, x, y, n_in, n_out, rows);
+    check("glimmer::kernels::df2_gemv_f32");
+    sync("glimmer::kernels::df2_gemv_f32", stream);
+}
+
+// The round's quantised activation's device scratch, per device: grown on demand, never shrunk (the
+// glimmer_linear.cu il_scratch pattern - one thread drives a round and every entry device-syncs, so
+// the buffer is idle by the next call).  One buffer prices the round's widest input, so every
+// projection of the round reuses it.
+uint8_t* xq_scratch(std::size_t bytes) {
+    static uint8_t* buf[16] = {};
+    static std::size_t have[16] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
+    if (have[dev] < bytes) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, bytes) != cudaSuccess) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        buf[dev] = (uint8_t*) p;
+        have[dev] = bytes;
+    }
+    return buf[dev];
+}
+
+/// True when this input's projections take the route: the switch on, the type one native_mmvq reads,
+/// n_in a multiple of its block, the shape inside native MMVQ's int range, and the round's scratch had.
+/// The caller quantises the input once when this is true; false keeps maya::kernels::gemv on the f32
+/// activations, exactly as today.
+inline bool df2_routes(int type, int64_t n_in, int64_t n_out, const uint8_t* xq) {
+    return xq != nullptr && maya::kernels::glm_mmvq_routes(type, n_in, n_out);
+}
+
+/// One of the drafter's projections.  A routed input arrives already quantised in `xq`; a null `xq`
+/// (or a shape the route refuses) is today's maya::kernels::gemv on the f32 activations.  The F32
+/// matrices are not an MMQ route at all - native_mmvq reads no element type - so the SWITCH decides
+/// their shape: a warp per output in float when it is on, today's one thread per output in double
+/// when it is off.  So the switch decides the whole drafter, as the plan's step 4 asks.
+void df2_proj(int type, const void* w, const float* x, const uint8_t* xq, float* y, int64_t n_in,
+              int64_t n_out, int64_t rows, void* stream) {
+    if (type == kF32) {
+        if (maya::kernels::glm_mmvq_on())
+            df2_gemv_f32((const float*) w, x, y, n_in, n_out, rows, stream);
+        else
+            gemv(type, w, x, y, n_in, n_out, rows, stream);   // today's path, byte for byte
+        return;
+    }
+    if (!maya::kernels::glm_mmvq_routes(type, n_in, n_out) || xq == nullptr) {
+        gemv(type, w, x, y, n_in, n_out, rows, stream);   // today's path, byte for byte
+        return;
+    }
+    gemv_q(type, w, xq, y, n_in, n_out, rows, stream);
 }
 
 }  // namespace
@@ -616,17 +716,31 @@ void Dflash2::context(const float* taps, int64_t n, int64_t pos0) {
     if (n == 0) return;
     const int64_t N = g_.n_embd, NKV = g_.kv_heads, HD = g_.head_dim, L = g_.n_layer;
     const int64_t slots = ring_slots(), tap_n = (int64_t) g_.taps.size() * N;
+    // The chunk's quantised activations (step 2): the taps rows and the encoder output are each
+    // quantised once into this scratch, and the fc and the per-layer K / V read that one buffer.
+    // The scratch is only had when the route is on, so the switch off costs no allocation either.
+    uint8_t* const xq = maya::kernels::glm_mmvq_on()
+                            ? xq_scratch((size_t) kCtxChunk * q8_1_row_bytes(std::max<int64_t>(tap_n, N)))
+                            : nullptr;
     std::vector<std::int32_t> host_pos((size_t) kCtxChunk);
     for (int64_t r0 = 0; r0 < n; r0 += kCtxChunk) {
         const int64_t m = std::min<int64_t>(kCtxChunk, n - r0);
         for (int64_t i = 0; i < m; ++i) host_pos[(size_t) i] = (int32_t) (pos0 + r0 + i);
         xcuda_memcpy_h2d(pos_, host_pos.data(), (size_t) m * sizeof(std::int32_t));
         df2_rope_table(pos_, m, g_.rope_theta, HD, ctx_tab_, nullptr);
-        gemv(w_.matrix_type, w_.fc, taps + (size_t) r0 * (size_t) tap_n, ctx_a_, tap_n, N, m, nullptr);
+        const bool fc_r = df2_routes(w_.matrix_type, tap_n, N, xq);
+        if (fc_r) quantize_q8_1(taps + (size_t) r0 * (size_t) tap_n, xq, tap_n, m, nullptr);
+        df2_proj(w_.matrix_type, w_.fc, taps + (size_t) r0 * (size_t) tap_n, fc_r ? xq : nullptr,
+                 ctx_a_, tap_n, N, m, nullptr);
         rms_norm(ctx_a_, w_.enc_norm, g_.eps, N, m, ctx_a_, nullptr);
+        // the per-layer K and V read the encoder output: quantise it once, then both read that buffer
+        const bool kv_r = df2_routes(w_.matrix_type, N, NKV * HD, xq);
+        if (kv_r) quantize_q8_1(ctx_a_, xq, N, m, nullptr);
         for (int64_t l = 0; l < L; ++l) {
-            gemv(w_.matrix_type, w_.k[l], ctx_a_, ctx_k_, N, NKV * HD, m, nullptr);
-            gemv(w_.matrix_type, w_.v[l], ctx_a_, ctx_v_, N, NKV * HD, m, nullptr);
+            df2_proj(w_.matrix_type, w_.k[l], ctx_a_, kv_r ? xq : nullptr, ctx_k_, N, NKV * HD, m,
+                     nullptr);
+            df2_proj(w_.matrix_type, w_.v[l], ctx_a_, kv_r ? xq : nullptr, ctx_v_, N, NKV * HD, m,
+                     nullptr);
             float* kr = ring_ + (size_t) l * 2 * (size_t) NKV * (size_t) slots * (size_t) HD;
             float* vr = kr + (size_t) NKV * (size_t) slots * (size_t) HD;
             df2_kv_ring(ctx_k_, ctx_v_, w_.k_norm[l], pos_, ctx_tab_, kr, vr, slots, m, NKV, HD,
@@ -650,6 +764,16 @@ void Dflash2::block(const float* taps, int64_t n_new, int64_t pos0, int32_t anch
     const int64_t HD = g_.head_dim, B = g_.block, projected = dflash2_conv_stride(g_);
     const int64_t groups = N / g_.conv_group;
     const int64_t s = pos0 + n_new;
+    // The block's quantised activations (step 2): xn2_, the attention output and the SwiGLU's act are
+    // each quantised once into this scratch and every projection reading them goes through the routed
+    // gemv_q - q, k and v read xn2_ after the attention prepare convolution (one quantise, three
+    // projections), gate and up read it again after the FFN prepare convolution rewrote it (a second
+    // quantise), the o projection reads ao_ and the down reads act_.  The route off (the default) is
+    // today's path, byte for byte.
+    uint8_t* const xq = maya::kernels::glm_mmvq_on()
+                            ? xq_scratch((size_t) B *
+                                         q8_1_row_bytes(std::max<int64_t>(N, std::max<int64_t>(I, NH * HD))))
+                            : nullptr;
     std::vector<std::int32_t> toks((size_t) B);
     block_tokens(g_, anchor, toks.data());
     df2_embed(embd_type_, embd_, toks.data(), N, B, inpL_, nullptr);
@@ -662,28 +786,40 @@ void Dflash2::block(const float* taps, int64_t n_new, int64_t pos0, int32_t anch
         float* kr = ring_ + (size_t) l * 2 * (size_t) NKV * (size_t) slots * (size_t) HD;
         float* vr = kr + (size_t) NKV * (size_t) slots * (size_t) HD;
         rms_norm(inpL_, w_.attn_norm[l], g_.eps, N, B, xn_, nullptr);
-        gemv(kF32, w_.attn_conv_proj[l], xn_, dyn_, N, projected, B, nullptr);
+        df2_proj(kF32, w_.attn_conv_proj[l], xn_, nullptr, dyn_, N, projected, B, nullptr);
         df2_conv(xn_, dyn_, projected, w_.attn_conv_base[l], nullptr, xn2_, B, N, g_.conv_group,
                  g_.conv_kernel, nullptr);
-        gemv(w_.matrix_type, w_.q[l], xn2_, q_, N, NH * HD, B, nullptr);
-        gemv(w_.matrix_type, w_.k[l], xn2_, k_, N, NKV * HD, B, nullptr);
-        gemv(w_.matrix_type, w_.v[l], xn2_, v_, N, NKV * HD, B, nullptr);
+        // q, k, v read xn2_ - the attention prepare convolution's output - so it is quantised once
+        // here and the three read that one buffer
+        const bool qkv_r = df2_routes(w_.matrix_type, N, NH * HD, xq);
+        if (qkv_r) quantize_q8_1(xn2_, xq, N, B, nullptr);
+        df2_proj(w_.matrix_type, w_.q[l], xn2_, qkv_r ? xq : nullptr, q_, N, NH * HD, B, nullptr);
+        df2_proj(w_.matrix_type, w_.k[l], xn2_, qkv_r ? xq : nullptr, k_, N, NKV * HD, B, nullptr);
+        df2_proj(w_.matrix_type, w_.v[l], xn2_, qkv_r ? xq : nullptr, v_, N, NKV * HD, B, nullptr);
         df2_norm_rope_qk(q_, k_, w_.q_norm[l], w_.k_norm[l], tab_, qn_, kblk_, B, NH, NKV, HD,
                          g_.eps, nullptr);
         df2_attention(qn_, kr, vr, kblk_, v_, s, slots, g_.window, B, NH, NKV, HD, g_.causal, ao_,
                       nullptr);
-        gemv(w_.matrix_type, w_.o[l], ao_, o_, NH * HD, N, B, nullptr);
+        const bool o_r = df2_routes(w_.matrix_type, NH * HD, N, xq);
+        if (o_r) quantize_q8_1(ao_, xq, NH * HD, B, nullptr);
+        df2_proj(w_.matrix_type, w_.o[l], ao_, o_r ? xq : nullptr, o_, NH * HD, N, B, nullptr);
         df2_conv(o_, dyn_ + (size_t) g_.conv_kernel * (size_t) groups, projected,
                  w_.attn_conv_base[l] + (size_t) N * (size_t) g_.conv_kernel, inpL_, inpL_, B, N,
                  g_.conv_group, g_.conv_kernel, nullptr);
         rms_norm(inpL_, w_.ffn_norm[l], g_.eps, N, B, xn_, nullptr);
-        gemv(kF32, w_.ffn_conv_proj[l], xn_, dyn_, N, projected, B, nullptr);
+        df2_proj(kF32, w_.ffn_conv_proj[l], xn_, nullptr, dyn_, N, projected, B, nullptr);
         df2_conv(xn_, dyn_, projected, w_.ffn_conv_base[l], nullptr, xn2_, B, N, g_.conv_group,
                  g_.conv_kernel, nullptr);
-        gemv(w_.matrix_type, w_.gate[l], xn2_, gate_, N, I, B, nullptr);
-        gemv(w_.matrix_type, w_.up[l], xn2_, up_, N, I, B, nullptr);
+        // gate and up read xn2_ again - the FFN prepare convolution rewrote it - so it is quantised
+        // again here and the two read that one buffer
+        const bool gu_r = df2_routes(w_.matrix_type, N, I, xq);
+        if (gu_r) quantize_q8_1(xn2_, xq, N, B, nullptr);
+        df2_proj(w_.matrix_type, w_.gate[l], xn2_, gu_r ? xq : nullptr, gate_, N, I, B, nullptr);
+        df2_proj(w_.matrix_type, w_.up[l], xn2_, gu_r ? xq : nullptr, up_, N, I, B, nullptr);
         swiglu(gate_, up_, act_, nullptr, I, B, nullptr);
-        gemv(w_.matrix_type, w_.down[l], act_, mlp_, I, N, B, nullptr);
+        const bool d_r = df2_routes(w_.matrix_type, I, N, xq);
+        if (d_r) quantize_q8_1(act_, xq, I, B, nullptr);
+        df2_proj(w_.matrix_type, w_.down[l], act_, d_r ? xq : nullptr, mlp_, I, N, B, nullptr);
         df2_conv(mlp_, dyn_ + (size_t) g_.conv_kernel * (size_t) groups, projected,
                  w_.ffn_conv_base[l] + (size_t) N * (size_t) g_.conv_kernel, inpL_, inpL_, B, N,
                  g_.conv_group, g_.conv_kernel, nullptr);
@@ -705,10 +841,25 @@ void Dflash2::select(const float* fn, int32_t anchor, const DFlash2Head& hd, int
         throw std::invalid_argument("glimmer::kernels::Dflash2::select: the window width is below 1");
     const int64_t N = g_.n_embd, B = g_.block, R = g_.rank, TK = g_.top_k;
     const float* rows = fn + N;   // the block's mask rows 1..B-1
-    head(hd.type, hd.w, rows, hd.win, N, hd.vocab, B - 1, hd.width, 0, hd.vocab, hd.logit_scale,
-         hd.softcap, nullptr);
+    // The head and the selector's gate are this round's last two matrices (PLAN-gl-fast-routes.md
+    // steps 2 and 3).  The head's weight is quantised like the drafter's own, so its input is
+    // quantised once and head_q - the routed entry - reads it; a shape the route refuses, and the
+    // switch off (the default), keep today's head() on the f32 activations, byte for byte.  The
+    // selector's gate is F32: it takes the warp-per-output GEMV when the route is on.
+    uint8_t* const hxq = maya::kernels::glm_mmvq_on()
+                             ? xq_scratch((size_t) (B - 1) * q8_1_row_bytes(N))
+                             : nullptr;
+    const bool h_r = df2_routes(hd.type, N, hd.vocab, hxq);
+    if (h_r) {
+        quantize_q8_1(rows, hxq, N, B - 1, nullptr);
+        head_q(hd.type, hd.w, hxq, hd.win, N, hd.vocab, B - 1, hd.width, 0, hd.vocab, hd.logit_scale,
+               hd.softcap, nullptr);
+    } else {
+        head(hd.type, hd.w, rows, hd.win, N, hd.vocab, B - 1, hd.width, 0, hd.vocab, hd.logit_scale,
+             hd.softcap, nullptr);
+    }
     df2_topk(hd.win, hd.width * hd.vocab, hd.vocab, B - 1, TK, topval_, toptok_, nullptr);
-    gemv(kF32, w_.sel_hidden, rows, hp_, N, R, B - 1, nullptr);
+    df2_proj(kF32, w_.sel_hidden, rows, nullptr, hp_, N, R, B - 1, nullptr);
     df2_select(hp_, topval_, toptok_, w_.pred_cb, w_.succ_cb, R, TK, hd.vocab, B - 1, anchor, drafts,
                probs, nullptr);
 }

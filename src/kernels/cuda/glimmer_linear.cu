@@ -274,27 +274,19 @@ __global__ void silu_mul_kernel(const float* gate, const float* up, float* act, 
 /// rows, glimmer_linear.hpp's note.
 int64_t row_chunk(int64_t rows) { return rows <= 16 ? rows : 8; }
 
-// ---- the MMVQ route (PLAN-gl-speed-mmvq.md step 1): the decode GEMVs' bandwidth-bound path.  The
-// decision is glm_mmvq.hpp's pure function (the CPU test pins it: models/glimmer/tests/
-// glm_mmvq_route_test.cpp); this is the backend's wiring - the switch, the card's compute capability,
-// the interleaved copy's scratch - and the launches the route's answer names.  The call shape is QFN's
-// (engines/qfn/src/core/verify.cpp:1812-1825's mm lambda and :1783-1803's quant_in: quantize once, then
-// native_mmvq, or native_q8_1_interleave + native_mmvq_il where the table says the interleaved kernel
-// takes the shape; the one-column shape is engines/qfn/src/core/layer.cpp:211-213).  The head
-// (models/glimmer/kernels/head.cu) keeps its own kernel - its epilogue and the vocab shard are
-// family-local - and gemv (the f32-activation entry) is not routed: native_mmvq reads no element type,
-// which is the route's whole fallback list (glm_mmvq.hpp).
+// ---- the MMVQ route (PLAN-gl-speed-mmvq.md step 1, widened by PLAN-gl-fast-routes.md step 1): the decode
+// GEMVs' and the reads' bandwidth-bound path.  The decision is glm_mmvq.hpp's pure function (the CPU test
+// pins it: models/glimmer/tests/glm_mmvq_route_test.cpp); this is the backend's wiring - the switch, the
+// card's compute capability, the interleaved copy's scratch - and the launches the route's answer names.
+// The call shape is QFN's (engines/qfn/src/core/verify.cpp:1815-1826's mm lambda and :1784-1804's
+// quant_in: quantize once, then native_mmvq, or native_q8_1_interleave + native_mmvq_il where the table
+// says the interleaved kernel takes the shape; the wide window's column groups of 8 are the same file's
+// mmvq_columns :1386-1395, and the one-column shape is engines/qfn/src/core/layer.cpp:211-213).  The head
+// (models/glimmer/kernels/head.cu) routes its own dot the same way - its epilogue and the vocab shard are
+// family-local, so it keeps its kernel and gains a scratch + an epilogue launch - and gemv (the
+// f32-activation entry) is not routed: native_mmvq reads no element type, which is the route's whole
+// fallback list (glm_mmvq.hpp).
 
-// SAGUARO_GLM_MMVQ: the one switch (registered in serve/env_switches.py by tools/gen_env_switch_table.py):
-// unset keeps the per-row kernel for every decode GEMV - the rc1 path and the switch's off arm (the card
-// A/B's old-kernel arm); rc2 ships the MMVQ route off until the card window measures it, =1 routes.
-bool mmvq_switch() {
-    static const bool on = [] {
-        const char* v = std::getenv("SAGUARO_GLM_MMVQ");
-        return v != nullptr && v[0] == '1';
-    }();
-    return on;
-}
 
 // This device's compute capability for the tables (major * 10 + minor), per device ordinal; 0 off CUDA -
 // the HIP build has no IL kernel (native_mmvq.cu's HIP stubs, QFN's own rule), so a HIP card's route
@@ -348,6 +340,19 @@ void* routed_stream(void* stream) { return stream != nullptr ? stream : (void*) 
 
 }  // namespace
 
+// SAGUARO_GLM_MMVQ: the one switch (registered in serve/env_switches.py by tools/gen_env_switch_table.py,
+// allowlisted in config/env_reads_allow.txt): unset or =0 keeps the per-row kernel for every entry -
+// today's path, byte for byte (PLAN-gl-fast-routes.md step 4: the route is off until it is measured on
+// a card); any other value routes.  One reader for the whole lane - the family's own kernels (the
+// drafter's projections, the head's dot) ask glm_mmvq_on() rather than reading the environment again.
+bool glm_mmvq_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("SAGUARO_GLM_MMVQ");
+        return v != nullptr && v[0] != '0';
+    }();
+    return on;
+}
+
 void quantize_q8_1(const float* x, void* xq, int64_t n_in, int64_t rows, void* stream) {
     if (rows <= 0 || n_in <= 0 || n_in % 32 != 0) return;
     const int64_t n = rows * (n_in / 32);
@@ -379,33 +384,41 @@ void gemv_q(int type, const void* w, const void* xq, float* y, int64_t n_in, int
             void* stream) {
     require(type, n_in);
     if (rows <= 0) return;
-    // The MMVQ route (glm_mmvq.hpp): the decode window's bandwidth-bound path.  native_mmvq's own shape
-    // check wants int n_in / n_out, so a shape that does not fit stays on the per-row kernel rather than
-    // truncating; the route's window (1..4 rows), the type's block and the switch are glm_mmvq::route's.
-    if (n_in <= (int64_t) std::numeric_limits<int>::max() &&
-        n_out <= (int64_t) std::numeric_limits<int>::max()) {
-        const glm_mmvq::Route route =
-            glm_mmvq::route(mmvq_switch(), device_cc(), type, rows, n_in, n_out);
-        if (route != glm_mmvq::kOldKernel) {
-            void* const s = routed_stream(stream);
+    // The MMVQ route (glm_mmvq.hpp): the decode window's bandwidth-bound path, and - PLAN-gl-fast-routes.md
+    // step 1 - the reads' and the wide verifies' too, in ROW GROUPS.  native_mmvq's own shape check wants
+    // int n_in / n_out, so a shape that does not fit stays on the per-row kernel rather than truncating;
+    // the route's window (1..4 rows to the interleaved kernel, 5..kRouteMaxGroupRows to the family's
+    // multi-column kernels), the type's block and the switch are glm_mmvq::route's.  A call of more than
+    // kRouteMaxGroupRows rows walks in groups of route_group()'s size (8 - the family's column ceiling,
+    // native_mmvq.hpp:15-16, and QFN's own group for a wide window, verify.cpp's mmvq_columns :1386-1395),
+    // each group's own answer; the gates do not depend on the row count, so the first group's answer
+    // decides the whole call.  The output layout is unchanged: group g's rows land at y + r0 * n_out.
+    if (glm_mmvq_routes(type, n_in, n_out)) {
+        void* const s = routed_stream(stream);
+        const int64_t xr = (int64_t) q8_1_row_bytes(n_in);
+        for (int64_t r0 = 0; r0 < rows; r0 += glm_mmvq::route_group(rows)) {
+            const int64_t rc = rows - r0 < glm_mmvq::route_group(rows) ? rows - r0 : glm_mmvq::route_group(rows);
+            const glm_mmvq::Route route = glm_mmvq::route(glm_mmvq_on(), device_cc(), type, rc, n_in, n_out);
+            const uint8_t* const xg = (const uint8_t*) xq + (size_t) r0 * (size_t) xr;
+            float* const yg = y + (size_t) r0 * (size_t) n_out;
             if (route == glm_mmvq::kMmvqIl) {
-                // QFN's interleaved shape (verify.cpp:1812-1825): the copy of the rows' q8_1 blocks, then
+                // QFN's interleaved shape (verify.cpp:1812-1825): the copy of the group's q8_1 blocks, then
                 // the rows-a-warp kernel over it.  No scratch (allocation failed): the family's plain
                 // kernel - the same route's family, just without the interleaved copy.
-                uint8_t* const xil = il_scratch(native_q8_1_il_bytes((int) n_in, (int) rows));
+                uint8_t* const xil = il_scratch(native_q8_1_il_bytes((int) n_in, (int) rc));
                 if (xil != nullptr) {
-                    native_q8_1_interleave(xq, xil, (int) n_in, (int) rows, s);
-                    native_mmvq_il(type, w, xq, xil, y, (int) n_in, (int) n_out, (int) rows, s);
+                    native_q8_1_interleave(xg, xil, (int) n_in, (int) rc, s);
+                    native_mmvq_il(type, w, xg, xil, yg, (int) n_in, (int) n_out, (int) rc, s);
                     check("maya::kernels::gemv_q");
                     sync("maya::kernels::gemv_q", stream);
-                    return;
+                    continue;
                 }
             }
-            native_mmvq(type, w, xq, y, (int) n_in, (int) n_out, (int) rows, s);
+            native_mmvq(type, w, xg, yg, (int) n_in, (int) n_out, (int) rc, s);
             check("maya::kernels::gemv_q");
             sync("maya::kernels::gemv_q", stream);
-            return;
         }
+        return;
     }
     const int64_t wr = (int64_t) weight_bytes(type, n_in, 1);
     const int64_t xr = (int64_t) q8_1_row_bytes(n_in);

@@ -4,10 +4,13 @@
 // parity (the routed kernels' own output) is glm_mmvq_device_test's, labelled glimmer-device and run on a card.
 //
 // What is pinned, and why it is the whole decision:
-//   * the switch - SAGUARO_GLM_MMVQ unset (the rc2 default: off until the card window measures it) or =0
-//     (on=false) forces the per-row kernel for every shape (the card A/B's old-kernel arm);
-//   * the window - rows 1..kRouteMaxRows (4) route; 0 and 5+ keep the per-row kernel (the reads' wider window
-//     and the empty call are not the decode GEMVs this lane serves);
+//   * the switch - SAGUARO_GLM_MMVQ unset or =0 (on=false) forces the per-row kernel for every shape (the
+//     route is off until it is measured on a card, PLAN-gl-fast-routes.md step 4; the card A/B's
+//     old-kernel arm is the unset run);
+//   * the window - rows 1..kRouteMaxRows (4) are the decode window; a call past it (the reads'
+//     sub-batches, the wide verifies) routes too, in row groups of route_group()'s size
+//     (kRouteMaxGroupRows = 8, the native family's column ceiling), each group's own answer;
+//     0 and negative rows keep the per-row kernel;
 //   * the types - every quant type native_mmvq reads routes; the two element types (F32 0, F16 1) and any
 //     unaccepted type fall back (the route's whole fallback list for quantised packs);
 //   * the block alignment - n_in must be a multiple of the type's block (256 for the K-quants and IQ4_XS, 64
@@ -59,15 +62,63 @@ static void test_window_and_switch() {
     // the switch off forces the per-row kernel for every shape, including the ones that would route
     CHECK(route(false, 75, type, 2, n_in, n_out) == kOldKernel, "SAGUARO_GLM_MMVQ=0 must force the old kernel");
     CHECK(route(false, 61, type, 1, n_in, n_out) == kOldKernel, "switch off must force the old kernel at 1 row");
-    // the window: 0 rows and 5+ rows keep the per-row kernel; 1..4 route
+    CHECK(route(false, 75, type, 16, n_in, n_out) == kOldKernel, "switch off must force the old kernel at 16 rows");
+    CHECK(route(false, 75, type, 64, n_in, n_out) == kOldKernel, "switch off must force the old kernel at 64 rows");
+    // the row count: 0 and negative keep the per-row kernel; every positive count routes
     CHECK(route(true, 75, type, 0, n_in, n_out) == kOldKernel, "0 rows must keep the old kernel");
     CHECK(route(true, 75, type, -1, n_in, n_out) == kOldKernel, "negative rows must keep the old kernel");
-    CHECK(route(true, 75, type, 5, n_in, n_out) == kOldKernel, "5 rows (past the window) must keep the old kernel");
-    CHECK(route(true, 75, type, 16, n_in, n_out) == kOldKernel, "16 rows (the reads) must keep the old kernel");
+    // PLAN-gl-fast-routes.md step 1: a call past the decode window routes too, in ROW GROUPS - the
+    // reads' sub-batches and the wide verifies.  5..kRouteMaxGroupRows rows have no cell in this lane's
+    // tables, so they take the family's multi-column kernels.
+    CHECK(route(true, 75, type, 5, n_in, n_out) == kMmvq, "5 rows (past the window) must route to native_mmvq");
+    CHECK(route(true, 75, type, 8, n_in, n_out) == kMmvq, "8 rows must route to native_mmvq");
+    CHECK(route(true, 75, type, 16, n_in, n_out) == kMmvq, "16 rows (the reads) must route");
+    CHECK(route(true, 75, type, 64, n_in, n_out) == kMmvq, "64 rows (a wide read) must route");
     CHECK(kRouteMaxRows == 4, "the decode window is 1..4 rows");
+    CHECK(kRouteMaxGroupRows == 8, "the row group is the native family's column ceiling, 8");
     // 1 row routes (the family's plain kernels - the IL path needs >= 2 columns)
     CHECK(route(true, 75, type, 1, n_in, n_out) == kMmvq, "1 row must route to native_mmvq");
     CHECK(route(true, 0, type, 1, n_in, n_out) == kMmvq, "1 row routes even off a card (cc 0)");
+}
+
+// ---- 2b. the row groups (step 1's chunking): the groups tile the call, each within the family's
+// ceiling, and a group's own answer is never the old kernel once the gates have passed.
+static void test_route_groups() {
+    CHECK(route_group(0) == 0, "route_group(0) is 0 (the caller never walks an empty call)");
+    CHECK(route_group(1) == 1, "route_group(1) == 1");
+    CHECK(route_group(4) == 4, "route_group(4) == 4");
+    CHECK(route_group(8) == 8, "route_group(8) == 8");
+    CHECK(route_group(9) == 8, "route_group(9) == 8");
+    CHECK(route_group(16) == 8, "route_group(16) == 8");
+    CHECK(route_group(64) == 8, "route_group(64) == 8");
+    for (int64_t rows = 1; rows <= 64; ++rows) {
+        int64_t left = rows;
+        int groups = 0;
+        while (left > 0) {
+            const int64_t g = route_group(left);
+            CHECK(g >= 1 && g <= kRouteMaxGroupRows, "route_group(%lld) = %lld outside 1..%lld", (long long) left,
+                  (long long) g, (long long) kRouteMaxGroupRows);
+            left -= g;
+            ++groups;
+        }
+        CHECK(groups >= 1, "%lld rows made no group", (long long) rows);
+        // the group sizes tile the call exactly (the walk above ends at 0), and the first group is the
+        // ceiling's size whenever the call is wider than it
+        CHECK(route_group(rows) == (rows < kRouteMaxGroupRows ? rows : kRouteMaxGroupRows),
+              "route_group(%lld) is not the ceiling's size", (long long) rows);
+    }
+    // once the gates pass, every group's answer routes - the gates do not depend on the row count
+    for (int64_t rows = 1; rows <= 64; ++rows) {
+        int64_t left = rows;
+        while (left > 0) {
+            const int64_t g = route_group(left);
+            for (int cc : {0, 61, 75})
+                for (int t : {2, 12, 23, 42})
+                    CHECK(route(true, cc, t, g, 1024, 4096) != kOldKernel,
+                          "a gated call's group of %lld rows (type %d cc %d) must route", (long long) g, t, cc);
+            left -= g;
+        }
+    }
 }
 
 // ---- 3. the element types and unaccepted types fall back at every row count
@@ -202,9 +253,68 @@ static void test_route_table_consistency() {
             CHECK(route(true, cc, t, 1, 256, 19968) == kMmvq, "1 row is never kMmvqIl (cc %d type %d)", cc, t);
 }
 
+// ---- 10. the whole decision swept (PLAN-gl-fast-routes.md's "Prove": a CPU test of the route decision
+// for every type x rows 1..32): every type the library accepts and every type it does not, at every row
+// count 1..32, on and off a card.  Per cell the sweep pins what the gates above pin piecewise - an
+// uncovered type falls back at every row, a covered one routes at every row, kMmvqIl appears exactly
+// where the card's table has a cell and the rows are 2..4, and the switch forces the old kernel at every
+// cell.  n_in 1024 is a multiple of every block (256 / 64 / 32), so the alignment gate never fires here.
+static void test_sweep_types_rows() {
+    const int accepted[] = {0, 1, 2, 6, 8, 11, 12, 13, 14, 16, 18, 20, 21, 22, 23, 30, 42};
+    const int cc_all[] = {0, 61, 75};
+    for (int t : accepted) {
+        for (int64_t rows = 1; rows <= 32; ++rows) {
+            for (int cc : cc_all) {
+                CHECK(route(false, cc, t, rows, 1024, 4096) == kOldKernel,
+                      "the switch off must force the old kernel (type %d rows %lld cc %d)", t, (long long) rows, cc);
+                const Route r = route(true, cc, t, rows, 1024, 4096);
+                if (!mmvq_type_covered(t)) {
+                    CHECK(r == kOldKernel, "type %d is not covered: rows %lld cc %d must fall back", t,
+                          (long long) rows, cc);
+                    continue;
+                }
+                CHECK(r != kOldKernel, "type %d cc %d rows %lld must route", t, cc, (long long) rows);
+                if (r == kMmvqIl) {
+                    CHECK(rows >= 2 && rows <= kRouteMaxRows,
+                          "kMmvqIl needs 2..4 rows (type %d rows %lld cc %d)", t, (long long) rows, cc);
+                    CHECK(rows_for(cc, t, (int) rows, 4096) != 0,
+                          "kMmvqIl needs a table cell (type %d rows %lld cc %d)", t, (long long) rows, cc);
+                } else {
+                    CHECK(r == kMmvq, "type %d cc %d rows %lld: kMmvq expected (got %d)", t, cc,
+                          (long long) rows, (int) r);
+                }
+            }
+        }
+    }
+    // the types outside the library's table, and the element types, at every row and card
+    for (int t : {3, 4, 5, 7, 9, 10, 15, 17, 19, 24, 25, 26, 27, 28, 31, 32, 40, 41, 43, 44, 99})
+        for (int64_t rows = 1; rows <= 32; ++rows)
+            for (int cc : cc_all)
+                CHECK(route(true, cc, t, rows, 1024, 4096) == kOldKernel,
+                      "type %d rows %lld cc %d must fall back", t, (long long) rows, cc);
+    // the alignment gate at every row: n_in off the type's block keeps the old kernel whatever the rows
+    for (int t : {11, 12, 13, 14, 23})
+        for (int64_t rows = 1; rows <= 32; ++rows) {
+            CHECK(route(true, 75, t, rows, 1024, 4096) != kOldKernel, "type %d rows %lld n_in 1024 must route", t,
+                  (long long) rows);
+            CHECK(route(true, 75, t, rows, 1025, 4096) == kOldKernel, "type %d rows %lld n_in 1025 must fall back", t,
+                  (long long) rows);
+        }
+    for (int64_t rows = 1; rows <= 32; ++rows) {
+        CHECK(route(true, 75, 42, rows, 1024, 4096) != kOldKernel, "Q2_0 rows %lld n_in 1024 must route",
+              (long long) rows);
+        CHECK(route(true, 75, 42, rows, 1026, 4096) == kOldKernel, "Q2_0 rows %lld n_in 1026 must fall back",
+              (long long) rows);
+        for (int t : {2, 6, 8, 20})
+            CHECK(route(true, 75, t, rows, 1024, 4096) != kOldKernel, "type %d rows %lld n_in 1024 must route", t,
+                  (long long) rows);
+    }
+}
+
 int main() {
     test_type_covered();
     test_window_and_switch();
+    test_route_groups();
     test_fallback_types();
     test_block_alignment();
     test_rows_for_gates();
@@ -212,6 +322,7 @@ int main() {
     test_table_cells();
     test_glimmer_shapes();
     test_route_table_consistency();
+    test_sweep_types_rows();
     std::printf("glm_mmvq_route_test: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -11,6 +11,14 @@
 //
 // Pointer space: device pointers throughout (the window included - the head writes the runtime's
 // LogitsWindow where it lives), as glimmer_linear.cu's gemv.
+//
+// THE ROUTE (PLAN-gl-fast-routes.md step 3, under SAGUARO_GLM_MMVQ - off by default, off being today's
+// path byte for byte).  head_q's dot - 202,048 outputs a row, one thread per (row, shard output) with
+// the whole weight row's dot in that thread's double - now goes through maya::kernels::gemv_q into a
+// scratch, and head_epilogue runs as its own small kernel over it into the window (the vocab shard
+// kept: the epilogue writes exactly [vocab_off, vocab_off + vocab_len)).  head() - the f32-activation
+// entry - keeps its fused kernel: native_mmvq reads no element type, which is the route's whole
+// fallback list (glm_mmvq.hpp), so there is nothing to route its dot to.
 #include "head.hpp"
 
 #include "saguaro/kernels/glimmer_linear_body.inc"
@@ -104,6 +112,53 @@ __global__ void head_q_kernel(int type, const uint8_t* w, const uint8_t* xq, flo
 /// most 8 rows, as linear.cu's gemv does.
 int64_t row_chunk(int64_t rows) { return rows <= 16 ? rows : 8; }
 
+// ---- the route (PLAN-gl-fast-routes.md step 3, under SAGUARO_GLM_MMVQ - off by default, off being
+// today's path byte for byte).  The head is 202,048 outputs a row and its dot was one thread per
+// (row, shard output) with the whole weight row's dot in that thread's double.  The routed shape
+// splits it in two: the DOT goes through maya::kernels::gemv_q (the trunk's routed entry - step 1's
+// row groups, the interleaved kernel where the card's table says so) into a scratch, and
+// head_epilogue runs as its own small kernel over that scratch into the window.  The two cannot be
+// one launch: native_mmvq writes a contiguous (rows, n_out) block, and the window's cell 0 of a row
+// sits at win + (r * width) * vocab + vocab_off - a strided layout the vocab shard moves.  The
+// shard is kept: the epilogue writes exactly [vocab_off, vocab_off + vocab_len), so a TP split's
+// members still concatenate to the unsplit head bitwise.
+//
+// The routed dot's device scratch, per device: grown on demand, never shrunk (the
+// src/kernels/cuda/glimmer_linear.cu il_scratch pattern).  rows * vocab_len floats - the window's own
+// used cells are rows * width * vocab and width >= 1, so the scratch never exceeds what the call
+// writes anyway.
+float* dot_scratch(std::size_t bytes) {
+    static float* buf[16] = {};
+    static std::size_t have[16] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
+    if (have[dev] < bytes) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, bytes) != cudaSuccess) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        buf[dev] = (float*) p;
+        have[dev] = bytes;
+    }
+    return buf[dev];
+}
+
+/// The routed head's epilogue: the body's head_epilogue - the very call the fused kernels above run -
+/// over the routed dot's scratch into the window's cell 0, the shard's logits at
+/// win + (r * width) * vocab + vocab_off.  Same expression, same values, so the routed head's logits
+/// are the fused kernel's up to the dot's own arithmetic.
+__global__ void head_epilogue_kernel(const float* dot, float* win, int64_t vocab, int64_t width,
+                                     int64_t vocab_off, int64_t vocab_len, float logit_scale,
+                                     float softcap, float inv_cap, int64_t rows) {
+    const int64_t gid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= rows * vocab_len) return;
+    const int64_t r = gid / vocab_len, o = gid % vocab_len;
+    win[((size_t) r * (size_t) width) * (size_t) vocab + (size_t) vocab_off + (size_t) o] =
+        detail::head_epilogue(dot[(size_t) r * (size_t) vocab_len + (size_t) o], logit_scale, softcap,
+                              inv_cap);
+}
+
 }  // namespace
 
 void head(int type, const void* w, const float* x, float* win, int64_t n_in, int64_t vocab,
@@ -136,6 +191,24 @@ void head_q(int type, const void* w, const void* xq, float* win, int64_t n_in, i
     const int64_t wr = (int64_t) weight_bytes(type, n_in, 1);
     const int64_t xr = (int64_t) q8_1_row_bytes(n_in);
     const float inv_cap = head_inv_cap(softcap);
+    // The routed head (PLAN-gl-fast-routes.md step 3): the dot through maya::kernels::gemv_q into the
+    // scratch, then the epilogue as its own kernel into the window.  gemv_q walks the rows in its own
+    // groups (step 1), so one call serves any row count; the scratch prices every row at once.  A
+    // shape the route refuses - an uncovered type, n_in off the type's block, the switch off - keeps
+    // the fused kernel below, byte for byte.
+    if (maya::kernels::glm_mmvq_routes(type, n_in, vocab_len)) {
+        float* const dot = dot_scratch((size_t) rows * (size_t) vocab_len * sizeof(float));
+        if (dot != nullptr) {
+            gemv_q(type, w, (const uint8_t*) xq, dot, n_in, vocab_len, rows, stream);
+            const int64_t n = rows * vocab_len;
+            const int blocks = (int) ((n + kThreads - 1) / kThreads);
+            head_epilogue_kernel<<<blocks, (int) kThreads, 0, (cudaStream_t) stream>>>(
+                dot, win, vocab, width, vocab_off, vocab_len, logit_scale, softcap, inv_cap, rows);
+            check("glimmer::kernels::head_q");
+            sync("glimmer::kernels::head_q", stream);
+            return;
+        }
+    }
     for (int64_t r0 = 0; r0 < rows; r0 += row_chunk(rows)) {
         const int64_t rc = rows - r0 < row_chunk(rows) ? rows - r0 : row_chunk(rows);
         const int64_t n = rc * vocab_len;

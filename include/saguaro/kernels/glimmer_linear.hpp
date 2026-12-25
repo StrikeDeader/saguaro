@@ -41,6 +41,8 @@
 // body; its dot order is per thread and agrees to within an ulp or two, as nemochonk's gdp kernels do.
 #pragma once
 
+#include "saguaro/kernels/glm_mmvq.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -48,6 +50,7 @@
                    // (tools/old_compiler_check.py) caught the body's std::tanhf - GCC 11's libstdc++ does not
                    // declare it (GCC 12 added it) and nvcc 12.0's device pass does not either; ::tanhf is the
                    // same libm function where std::tanhf exists, and the body takes it directly
+#include <limits>
 
 // The act_i8 helpers below are called from device code (glimmer_linear.cu's dot_act_i8 and quantise kernel),
 // so under nvcc / hipcc they are host + device.  __host__ / __device__ are nvcc's own language extensions
@@ -83,6 +86,32 @@ enum WeightType : int {
     kBF16 = 30,
     kQ2_0 = 42,
 };
+
+/// The route's one switch, SAGUARO_GLM_MMVQ, read once per process (glm_mmvq.hpp's rule: unset or "0"
+/// keeps the per-row kernel for every shape - today's path, byte for byte; any other value routes).
+/// One reader for the whole lane: the CUDA / HIP backend defines it here's counterpart in
+/// src/kernels/cuda/glimmer_linear.cu (the read the env lint and tools/gen_env_switch_table.py scan -
+/// they cover src/ and engines/, not this header), and the family's own kernels - the drafter's
+/// projections, the head's dot - ask it instead of reading the environment again, so the route is one
+/// decision in one place.  The CPU backend has no counterpart and never calls it or glm_mmvq_routes
+/// below (nothing on the CPU side routes), so a CPU translation unit that did would not link.
+bool glm_mmvq_on();
+
+/// True when a GEMV of this shape would take the route at all: the switch on, the type one
+/// native_mmvq reads, n_in a multiple of the type's block, and n_in / n_out inside native MMVQ's int
+/// range.  The row count and the card do not enter - glm_mmvq.hpp's gates do not depend on them - so
+/// a caller that asks this once can route every projection of the shape, and a shape the route would
+/// refuse keeps today's kernel rather than changing the activation's form for nothing.  Inline and
+/// pure over glm_mmvq.hpp's route(), so every build that includes this header has it.
+inline bool glm_mmvq_routes(int type, std::int64_t n_in, std::int64_t n_out) {
+    if (!glm_mmvq_on()) return false;
+    if (n_in > (std::int64_t) std::numeric_limits<int>::max() ||
+        n_out > (std::int64_t) std::numeric_limits<int>::max())
+        return false;
+    // one row: the gates (the switch, the type, n_in's block) are row- and card-independent, so this
+    // asks exactly "would this shape route at all"
+    return glm_mmvq::route(true, 0, type, 1, n_in, n_out) != glm_mmvq::kOldKernel;
+}
 
 /// True for a type gemv / gemv_q / embd_norm take.  The capability query only; the entries below throw on
 /// an id this returns false for.
