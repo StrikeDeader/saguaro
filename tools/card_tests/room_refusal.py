@@ -6,7 +6,7 @@
 
 A test copy of the config (cardrun.py: own port, log and sessions under --out).  Stop the box's own model first.  RAM is
 locked to --leave-mib available right after the first answer, while its save is unwritten; the holder lets go of
-everything under 2.5 GiB available, and that ends the arm.  An arm ends within 10 minutes.
+everything under 2.5 GiB available, and that ends the arm.  An arm ends within 10 minutes (--work-s).
 
   1  a 100K conversation, left idle; the RAM is held
   2  a new 53K request: the idle one has to give way
@@ -244,6 +244,7 @@ def plan(a, arms: list) -> list:
 
 
 def main(argv: list) -> int:
+    global WORK_S
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("config")
     ap.add_argument("--port", type=int, required=True)
@@ -253,8 +254,10 @@ def main(argv: list) -> int:
     ap.add_argument("--gpu", type=int, default=1)
     ap.add_argument("--leave-mib", type=int, default=3700)
     ap.add_argument("--max-gap", type=float, default=3.0)
+    ap.add_argument("--work-s", type=int, default=WORK_S, help="the longest an arm may take (SAGUARO_READ_TURNS=1: 900)")
     ap.add_argument("--dry-run", action="store_true", help="check the set-up and say the plan; start nothing")
     a = ap.parse_args(argv[1:])
+    WORK_S = a.work_s
     arms = [x for x in a.arms.split(",") if x]
     if not arms or set(arms) - {"base", "new"}:
         ap.error("--arms takes base,new")
