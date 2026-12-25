@@ -113,6 +113,12 @@ std::string spec_identity(const model::ModelSpec& spec, const std::string& pack)
     return s;
 }
 
+std::string identity_key(const std::string& identity) {
+    char out[20];
+    std::snprintf(out, sizeof out, "%016llx", (unsigned long long) fnv(identity.data(), identity.size()));
+    return out;
+}
+
 Store::Store(const model::ModelSpec& spec, mem::PartMemory& memory, StoreConfig cfg)
     : spec_(spec), mem_(memory), cfg_(std::move(cfg)) {
     if (cfg_.max_cells <= 0) cfg_.max_cells = cfg_.initial_cells;
@@ -893,6 +899,9 @@ bool Store::begin_save(Record& r, std::string& err) {
     auto s = std::make_shared<Save>();
     s->path = (fs::path(cfg_.dir) / name).string();
     s->old = r.file;
+    // (a file taken over from another engine may have this name: they number their conversations alike)
+    for (int k = 1; s->path != s->old && fs::exists(s->path, ec); ++k)
+        s->path = (fs::path(cfg_.dir) / (fs::path(name).stem().string() + "+" + std::to_string(k) + ".sgcv")).string();
     s->pieces = pieces_of(r);
     for (const Piece& p : s->pieces) s->bytes += p.n;
     if (!dir_room(s->bytes, err)) return false;
@@ -910,8 +919,14 @@ void Store::saved(Record& r) {
         r.file = s->path;
         r.dirty = false;
         ++stats_.saves;
-        if (leaving) to_file(r);
+        if (r.out) {
+            sent_.push_back(Sent{std::exchange(r.out, 0), true, r.file, (int64_t) r.fed.size()});
+            forget(r);
+        } else if (leaving) {
+            to_file(r);
+        }
     } else if (s->state == IoState::failed) {
+        if (r.out) sent_.push_back(Sent{std::exchange(r.out, 0), false, {}, 0});
         std::fprintf(stderr, "[host] save: %s%s\n", s->err.c_str(), leaving ? " - the conversation is dropped" : "");
         r.idle_at = std::chrono::steady_clock::now();   // (tried again after another delay)
         if (leaving) drop(r);
@@ -920,6 +935,7 @@ void Store::saved(Record& r) {
 
 void Store::claim(Record& r) {
     if (!r.save) return;
+    if (r.out) sent_.push_back(Sent{std::exchange(r.out, 0), false, {}, 0});   // (it stays)
     r.leaving = false;
     io_->stop(*r.save);
     saved(r);
@@ -1073,7 +1089,53 @@ int Store::load_dir() {
     return n;
 }
 
+void Store::send_out(std::span<const int32_t> prompt, int64_t id) {
+    std::string err;
+    Record* r = cfg_.dir.empty() ? nullptr : match(prompt, 0).rec;
+    if (!r || r->out || r->fetch || (r->tier != Tier::file && !begin_save(*r, err))) {
+        if (!err.empty()) std::fprintf(stderr, "[host] send out: %s\n", err.c_str());
+        sent_.push_back(Sent{id, false, {}, 0});
+    } else if (r->save) {
+        r->out = id;
+    } else {
+        sent_.push_back(Sent{id, true, r->file, (int64_t) r->fed.size()});
+        forget(*r);
+    }
+}
+
+Record* Store::adopt(const std::string& file, std::string& err) {
+    if (cfg_.dir.empty()) {
+        err = "conv: no session dir";
+        return nullptr;
+    }
+    auto r = std::make_unique<Record>();
+    if (!read_file(file, *r, true, nullptr, err)) return nullptr;
+    if ((int64_t) r->fed.size() + 1 > cfg_.max_cells) {
+        err = "conv: " + file + " is longer than this context";
+        return nullptr;
+    }
+    std::error_code ec;
+    fs::create_directories(cfg_.dir, ec);
+    // (two engines number their conversations alike: the same name may stand here already)
+    fs::path to = fs::path(cfg_.dir) / fs::path(file).filename();
+    for (int k = 1; to != fs::path(file) && fs::exists(to, ec); ++k)
+        to = fs::path(cfg_.dir) / (fs::path(file).stem().string() + "-" + std::to_string(k) + ".sgcv");
+    fs::rename(file, to, ec);
+    if (ec) {
+        err = "conv: " + file + " could not be taken over (" + ec.message() + ")";
+        return nullptr;
+    }
+    r->id = next_id_++;
+    r->tier = Tier::file;
+    r->root = r->hint == kRootHint;
+    r->file = to.string();
+    touch(*r);
+    recs_.push_back(r.get());
+    return r.release();
+}
+
 void Store::forget(Record& r) {
+    if (r.out) sent_.push_back(Sent{r.out, false, {}, 0});
     if (r.save) io_->stop(*r.save);   // (the writer lets go of its memory; a fetch under way owns what it reads into)
     recs_.erase(std::remove(recs_.begin(), recs_.end(), &r), recs_.end());
     free_views(r);
@@ -1185,7 +1247,7 @@ double Store::exit_save_s() const {
     for (const Record* r : recs_)
         if (r->tier != Tier::file && r->dirty && !r->fed.empty())
             for (size_t i = 0; i < spec_.state.size(); ++i) n += part_bytes(i, (int64_t) r->fed.size());
-    return n ? exit_save_budget_s(n, io_->rate()) : 0;
+    return n ? exit_save_budget_s(n * (uint64_t) std::max(1, cfg_.savers), io_->rate()) : 0;
 }
 
 void Store::save_all() {

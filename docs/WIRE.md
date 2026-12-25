@@ -1,7 +1,7 @@
 # WIRE - the engine<->server message schema
 
 GENERATED - do not edit by hand:  python3 tools/wire/gen.py   (--check verifies it against wire/schema.toml) (from `wire/schema.toml`, saguaro-wire proto 3,
-`sha256:5b3f15b92d95d1e3f4bd44e2432e7fffdd242ea701b2f57f467c75e34109f638` - the handshake compares proto and hash on both sides; a mismatch stops
+`sha256:156f6d4d7564a195164e9213668b54ccd4dc36834ef4046188e5aee2a4a838c2` - the handshake compares proto and hash on both sides; a mismatch stops
 the load with both values (ERR-12)).
 
 One engine process per loaded model, driven by the server over a private pipe pair, framed
@@ -47,6 +47,8 @@ resynchronisation - the protocol fd pair is rebuilt (ARCH 1, "Protocol fd").
 | 28 | `vlend` | server->engine | json | `VLEND <mib>  (serve/server.py:12409; generate.cpp:15753)` |
 | 29 | `vreclaim` | server->engine | json | `VRECLAIM  (serve/server.py; generate.cpp:15753)` |
 | 30 | `quit` | server->engine | json | `QUIT  (serve/server.py:3039; generate.cpp:24820)` |
+| 31 | `conv_out` | server->engine | json | `` |
+| 32 | `conv_in` | server->engine | json | `` |
 | 40 | `ready` | engine->server | json | `READY <max_context> stop  (generate.cpp:16198; qfn_engine.py:1195)` |
 | 41 | `info` | engine->server | json | `INFO <k>=<v> ...  (qfn_engine.py:1191/1405; generate.cpp's INFO writers)` |
 | 42 | `pp` | engine->server | json | `PP <done> <total> <ms> <rate> new_read=<n> read_ms=<ms> rid=<id> [stage_ms=<ms>]  (generate.cpp:14578/26769; qfn_engine.py:2054)` |
@@ -82,6 +84,7 @@ resynchronisation - the protocol fd pair is rebuilt (ARCH 1, "Protocol fd").
 | 72 | `resumed` | engine->server | json | `BRESUME <slot> <paused_ms>  (ARCH 1.2; the interim line protocol's form - no engine prints it today)` |
 | 73 | `bwait` | engine->server | json | `BWAIT <slot> <reason>  (ARCH 1.2; the interim line protocol's form - no engine prints it today)` |
 | 74 | `bplace` | engine->server | json | `BPLACE <slot> <mode> <tier> [conv=<id>]  (PLAN-p5-conv-identity item 1: the engine's BGEN intake writes it once the engine places - generate.cpp; qfn_engine.py's line parser reads it)` |
+| 75 | `conv_sent` | engine->server | json | `` |
 
 ## Fields
 
@@ -233,6 +236,23 @@ Take the encoder's lend back.  Answered by vreclaimed (or ERR).
 Save the conversations, free the memory, exit (the server's shutdown path).
 
 (no fields)
+
+### `conv_out` (kind 31)
+
+Several copies of one model behind one server (serve/host_copies.py): the idle conversation that <tokens> continue leaves this engine.  Its state is saved (unless its file is current), the engine forgets it without deleting the file, and answers conv_sent - from then on the file is the server's to hand to another copy (conv_in).  No line-protocol form.
+
+| field | type | |
+|---|---|---|
+| `id` | i64 |  |
+| `tokens` | tokens |  |
+
+### `conv_in` (kind 32)
+
+The saved conversation in <file> is this engine's from now on: the engine renames it into its own session folder (the rename is the change of owner) and finds it for the requests after this frame.  A file of another model or layout, or one that is gone, is left alone and said in the log.  No line-protocol form.
+
+| field | type | |
+|---|---|---|
+| `file` | str |  |
 
 ### `ready` (kind 40)
 
@@ -622,6 +642,17 @@ The engine's placement report for one admitted batch request (LIFE-I6, SCHED-3):
 | `mode` | str |  |
 | `tier` | str |  |
 | `conv` | i64 | optional |
+
+### `conv_sent` (kind 75)
+
+conv_out's answer: ok and the file the conversation is in (<held> tokens), or ok = false - no idle conversation those tokens continue, no session folder, a write that failed, or a request that took it up meanwhile; the engine then still has what it had.
+
+| field | type | |
+|---|---|---|
+| `id` | i64 |  |
+| `ok` | bool |  |
+| `file` | str |  |
+| `held` | i64 |  |
 
 ## Codecs
 

@@ -67,6 +67,8 @@ struct Rec : sched::Events {
         if (!admitted) s[slot].waited = true;
     }
     void waiting(int slot, const char*) override { s[slot].held = true; }
+    std::vector<conv::Sent> moved;
+    void sent(const conv::Sent& m) override { moved.push_back(m); }
     std::vector<int> reads;         // the slots' read calls and steps in order (a token: -1)
     void read_progress(int slot, int64_t pos, int64_t, double, int64_t) override {
         s[slot].read.push_back(pos);
@@ -531,6 +533,13 @@ void disk_cases(bool device) {
         CHECK(r.ev.s[0].reused == (int64_t) next.size() - 5 && r.ev.s[0].toks == toy::toy_greedy(next, 6));
         CHECK(r.store->stats().loads == 1);
         r.store->save_all();
+    }
+    for (const int savers : {1, 1 << 30}) {   // engines that save to one disk at once: each allows the time of all
+        Rig r(device, 1, 0, 4, 64, dir + "-savers", 7, -1, toy::kContext, nullptr, 2048,
+              [&](conv::StoreConfig& sc, sched::HostConfig& hc) { hc.save_delay_s = 100, sc.savers = savers; });
+        r.submit(0, p1, 8);
+        r.run();
+        CHECK(r.store->exit_save_s() == (savers == 1 ? 10.0 : 600.0));   // (exit_save_budget_s's bounds)
     }
     {   // cancelled while its file is read: the conversation stays, the next request has it
         Rig r(device, 1, 0, 4, 64, dir, 7, -1, toy::kContext, nullptr, 2048, set);
@@ -1279,6 +1288,69 @@ void reader_ends_with_the_loop() {
 
 }  // namespace
 
+// A conversation leaves one loop for another (several engines of a model on one machine): its file changes hands by a
+// rename, the other goes on from it as if it had read it, and what cannot move stays.
+void move_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), a move" : "host seat, a move";
+    namespace fs = std::filesystem;
+    const fs::path base = fs::temp_directory_path() / ("host_loop_move_" + std::to_string(TEST_GETPID()) + (device ? "d" : "h"));
+    fs::remove_all(base);
+    auto files = [&](const char* d) {
+        std::vector<std::string> f;
+        if (fs::exists(base / d))
+            for (const auto& e : fs::directory_iterator(base / d)) f.push_back(e.path().filename().string());
+        return f;
+    };
+    {
+        Rig a(device, 2, 3, 4, 64, (base / "a").string()), b(device, 2, 3, 4, 64, (base / "b").string());
+        const auto p = prompt_of(1, 40);
+        a.submit(0, p, 9);
+        a.run();
+        const auto next = cat(cat(p, a.ev.s[0].toks), {3, 4});
+        auto sent = [&](Rig& r, int64_t id, const std::vector<int32_t>& ids) {
+            r.ev.moved.clear();
+            r.loop->send_out(id, ids);
+            for (int i = 0; i < 20000 && r.ev.moved.empty(); ++i)
+                if (!r.loop->step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+            CHECK(r.ev.moved.size() == 1 && r.ev.moved[0].id == id);
+            return r.ev.moved.empty() ? conv::Sent{} : r.ev.moved[0];
+        };
+        CHECK(!sent(a, 7, prompt_of(9, 12)).ok);        // (nobody's)
+        const conv::Sent f = sent(a, 8, next);
+        CHECK(f.ok && fs::exists(f.file) && f.held == (int64_t) p.size() + 8);
+        CHECK(!sent(a, 9, next).ok);                    // (gone from here)
+        b.loop->take_in(f.file);
+        b.submit(0, next, 12);
+        b.run();
+        CHECK(b.ev.s[0].reused == (int64_t) p.size() + 8);
+        CHECK(b.ev.s[0].toks == toy::toy_greedy(next, 12));
+        CHECK(!fs::exists(f.file) && files("a").empty() && files("b").size() == 1);
+        // a running one stays
+        const auto more = cat(cat(next, b.ev.s[0].toks), {5});
+        b.submit(1, more, 400);
+        while (b.ev.s[1].toks.empty()) b.loop->step();
+        CHECK(!sent(b, 10, cat(cat(more, b.ev.s[1].toks), {6})).ok);
+        b.run();
+        CHECK(b.ev.s[1].toks == toy::toy_greedy(more, 400));
+        // a file that is none of this model's stands
+        fs::create_directories(base / "x");
+        { std::ofstream(base / "x" / "conv-1.sgcv") << "SGCV0001 of another"; }
+        b.loop->take_in((base / "x" / "conv-1.sgcv").string());
+        b.submit(2, p, 3);
+        b.run();
+        CHECK(b.ev.s[2].finish == "length" && files("x").size() == 1);
+    }
+    {
+        Rig a(device, 2, 0, 4, 64, "");                 // no folder: nothing leaves
+        a.submit(0, prompt_of(1, 40), 4);
+        a.run();
+        a.loop->send_out(1, cat(cat(prompt_of(1, 40), a.ev.s[0].toks), {3}));
+        for (int i = 0; i < 100 && a.ev.moved.empty(); ++i) a.loop->step();
+        CHECK(a.ev.moved.size() == 1 && !a.ev.moved[0].ok);
+    }
+    fs::remove_all(base);
+}
+
 int main() {
 #ifndef _WIN32
     reader_ends_with_the_loop();
@@ -1287,7 +1359,7 @@ int main() {
     cases(true);
     beside_cases(false);
     beside_cases(true);
-    for (const bool d : {false, true}) beside_read_cases(d), memory_cases(d), disk_cases(d);
+    for (const bool d : {false, true}) beside_read_cases(d), memory_cases(d), disk_cases(d), move_cases(d);
     if (g_fail) {
         std::fprintf(stderr, "host_loop_test: %d failures\n", g_fail);
         return 1;

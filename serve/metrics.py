@@ -622,6 +622,8 @@ class MetricsTracker:
                 # rank (P5 item 4); one with no rank counts under rank 5.
                 "expert_ranks": self.service.expert_counters.snapshot(),
                 "expert_totals": self.service.expert_counters.totals(),
+                # one row per copy of the model (serve/host_copies.py); absent for a single engine
+                **({"copies": self.service.engine.copies_view()} if hasattr(self.service.engine, "copies_view") else {}),
                 "context": self.service._engine_context(convs),   # (the engine's Context panel: PLAN-context-panel)
                 "requests": hist[::-1][:None if all_requests else 12],
                 "requests_kept": len(hist), "totals": totals, "loop_guard": guard, "hardware": hw,

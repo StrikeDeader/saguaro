@@ -1256,6 +1256,24 @@ function Conversations({m}) {
   </section>`;
 }
 
+// several engines of the model behind this server ("copies" in its config): one row each (/metrics' copies)
+function Copies({rows}) {
+  if (!rows || !rows.length) return null;
+  const tone = {ready: "ok", starting: "info", down: "warn", unloaded: "muted"};
+  return html`<section class="card">
+    <div class="card__head"><span class="card__title">Copies of the model</span>
+      <span class="card__sub">${`${rows.filter((r) => r.state === "ready").length} of ${rows.length} running`}</span></div>
+    <div class="twrap"><table class="t num">
+      <thead><tr><th class="l">Copy</th><th class="l">State</th><th>Chats</th><th title="Prompt tokens waiting to be read">To read</th>
+        <th title="Prompt tokens per second, lately">Read tok/s</th><th title="Conversations it holds in VRAM, RAM or on disk">Held</th>
+        <th title="Conversations taken over from another copy">Moved in</th></tr></thead>
+      <tbody>${rows.map((r) => html`<tr key=${r.copy}><td class="l">${`GPU ${r.gpus.join(", ")}`}</td>
+        <td class="l" title=${r.error || ""}><span class=${`pill pill--${tone[r.state] || "muted"}`}>${r.state}</span></td>
+        <td>${`${fmt(r.chats)} of ${fmt(r.parallel)}`}</td><td>${fmt(r.unread_tokens)}</td>
+        <td>${r.read_tok_s == null ? "–" : fmt(Math.round(r.read_tok_s))}</td><td>${fmt(r.held)}</td><td>${fmt(r.moved_in)}</td></tr>`)}</tbody>
+    </table></div></section>`;
+}
+
 // the header pill (Monitor redesign 3): a state word and a count only, in a fixed-width slot (css .mon__acts
 // .pill) - "Writing · 2 chats" / "Reading · 1 chat" / "Paused" / "Queued · 3" / "Idle" - the dot pulsing only
 // while the engine works; the connection states keep sidebar.js's status wording. The wording never changes the
@@ -1303,6 +1321,7 @@ export function MonitorPage() {
       ${m ? html`
         <${Banners} m=${m}/>
         <div class="mon__top"><${Throughput} m=${m}/><${Now} m=${m}/></div>
+        <${Copies} rows=${m.copies}/>
         <${Conversations} m=${m}/>
         <div class="row2"><${ContextCard} m=${m}/><${Tiers} t=${m.tiers} eng=${m.engine || {}}/></div>
         <${GpuMap} m=${m}/>

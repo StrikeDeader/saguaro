@@ -74,6 +74,7 @@ public:
     void done(int slot, int64_t produced, const char* finish, double ms, int64_t accepted, int64_t offered) override;
     void lost(const std::string& msg) override;
     void failed(int slot, const std::string& msg) override;
+    void sent(const conv::Sent& s) override;
 
 private:
     void reader(sched::HostLoop& loop);

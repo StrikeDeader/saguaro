@@ -369,6 +369,30 @@ direction = "server->engine"
 line = "QUIT  (serve/server.py:3039; generate.cpp:24820)"
 note = "Save the conversations, free the memory, exit (the server's shutdown path)."
 
+[[message]]
+name = "conv_out"
+kind = 31
+direction = "server->engine"
+note = "Several copies of one model behind one server (serve/host_copies.py): the idle conversation that <tokens> continue leaves this engine.  Its state is saved (unless its file is current), the engine forgets it without deleting the file, and answers conv_sent - from then on the file is the server's to hand to another copy (conv_in).  No line-protocol form."
+
+[[message.field]]
+name = "id"
+type = "i64"
+
+[[message.field]]
+name = "tokens"
+type = "tokens"
+
+[[message]]
+name = "conv_in"
+kind = 32
+direction = "server->engine"
+note = "The saved conversation in <file> is this engine's from now on: the engine renames it into its own session folder (the rename is the change of owner) and finds it for the requests after this frame.  A file of another model or layout, or one that is gone, is left alone and said in the log.  No line-protocol form."
+
+[[message.field]]
+name = "file"
+type = "str"
+
 # -------------------------------------------------------------- events (engine -> server) --------
 
 [[message]]
@@ -1227,3 +1251,25 @@ type = "str"
 name = "conv"
 type = "i64"
 optional = true
+
+[[message]]
+name = "conv_sent"
+kind = 75
+direction = "engine->server"
+note = "conv_out's answer: ok and the file the conversation is in (<held> tokens), or ok = false - no idle conversation those tokens continue, no session folder, a write that failed, or a request that took it up meanwhile; the engine then still has what it had."
+
+[[message.field]]
+name = "id"
+type = "i64"
+
+[[message.field]]
+name = "ok"
+type = "bool"
+
+[[message.field]]
+name = "file"
+type = "str"
+
+[[message.field]]
+name = "held"
+type = "i64"

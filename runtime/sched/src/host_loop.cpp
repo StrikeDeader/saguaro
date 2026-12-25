@@ -126,6 +126,22 @@ void HostLoop::cancel(int slot) {
     cv_.notify_one();
 }
 
+void HostLoop::send_out(int64_t id, std::vector<int32_t> tokens) {
+    {
+        std::lock_guard lk(mu_);
+        in_moves_.push_back(Move{id, std::move(tokens), {}});
+    }
+    cv_.notify_one();
+}
+
+void HostLoop::take_in(std::string file) {
+    {
+        std::lock_guard lk(mu_);
+        in_moves_.push_back(Move{0, {}, std::move(file)});
+    }
+    cv_.notify_one();
+}
+
 void HostLoop::quit() {
     {
         std::lock_guard lk(mu_);
@@ -153,7 +169,7 @@ void HostLoop::run() {
             for (const Row& r : rows_) any = any || r.used;
             if (!any && in_submit_.empty()) break;
         }
-        if (!worked && in_submit_.empty() && in_cancel_.empty() && !quit_) {
+        if (!worked && in_submit_.empty() && in_cancel_.empty() && in_moves_.empty() && !quit_) {
             lk.unlock();
             if (quiet_due && !any_row()) {   // the loop went idle: the family's quiet point (Model::quiet - a cache settles)
                 quiet_due = false;
@@ -163,7 +179,7 @@ void HostLoop::run() {
             double due = save_due();
             if (const double h = hold_due(); h >= 0) due = due < 0 ? h : std::min(due, h);
             lk.lock();
-            auto ready = [&] { return !in_submit_.empty() || !in_cancel_.empty() || quit_ || io_; };
+            auto ready = [&] { return !in_submit_.empty() || !in_cancel_.empty() || !in_moves_.empty() || quit_ || io_; };
             if (due >= 0) cv_.wait_for(lk, std::chrono::duration<double>(due), ready);
             else cv_.wait(lk, ready);
         }
@@ -178,6 +194,7 @@ bool HostLoop::step() {
     drain();
     // the session folder beside the model: finished files taken over, card bytes to the writer (little while rows run)
     bool worked = store_.service(any_row() ? (size_t) 16 << 20 : (size_t) 128 << 20);
+    for (const conv::Sent& s : store_.take_sent()) ev_.sent(s);
     if (any_row()) save_due();
     admit();
     for (Row& r : rows_)
@@ -260,13 +277,20 @@ int64_t HostLoop::read_chunk() const {
 void HostLoop::drain() {
     std::vector<Submit> subs;
     std::vector<std::pair<int, uint64_t>> cancels;
+    std::vector<Move> moves;
     bool quitting;
     {
         std::lock_guard lk(mu_);
         subs.swap(in_submit_);
         cancels.swap(in_cancel_);
+        moves.swap(in_moves_);
         quitting = quit_;
         io_ = false;
+    }
+    for (const Move& m : moves) {   // (before the requests: a conversation handed over is found by the one that follows it)
+        std::string err;
+        if (m.file.empty()) store_.send_out(m.tokens, m.id);
+        else if (!store_.adopt(m.file, err)) std::fprintf(stderr, "[host] take in: %s\n", err.c_str());
     }
     for (Submit& s : subs) {
         // the placement answer at intake (LIFE-I6): the continuation match as it stands now

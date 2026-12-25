@@ -95,6 +95,7 @@ public:
     virtual void done(int slot, int64_t produced, const char* finish, double ms, int64_t accepted,
                       int64_t offered) = 0;                                                   // bdone
     virtual void failed(int slot, const std::string& msg) = 0;                                // bre
+    virtual void sent(const conv::Sent& /*s*/) {}                                              // conv_sent
     // The device is gone (a sticky error: every later call would fail too) - the session ends (fatal); the
     // server starts a fresh engine (QFN's EngineFault: the engine ends after the failed step).
     virtual void lost(const std::string& msg) = 0;                                           // fatal
@@ -135,6 +136,8 @@ public:
     // ---- the io-in thread's side (thread-safe)
     void submit(Submit s);
     void cancel(int slot);
+    void send_out(int64_t id, std::vector<int32_t> tokens);   // conv_out: Store::send_out, the answer Events::sent
+    void take_in(std::string file);                           // conv_in: Store::adopt, before any later submit
     void quit();               // the loop ends once nothing runs (the running rows finish as cancelled)
 
     // ---- the sched thread
@@ -284,6 +287,12 @@ private:
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::vector<Submit> in_submit_;
+    struct Move {
+        int64_t id = 0;
+        std::vector<int32_t> tokens;   // out
+        std::string file;              // in ("": out)
+    };
+    std::vector<Move> in_moves_;
     std::vector<std::pair<int, uint64_t>> in_cancel_;   // (slot, arrival order)
     uint64_t seq_ = 0;
     bool quit_ = false;

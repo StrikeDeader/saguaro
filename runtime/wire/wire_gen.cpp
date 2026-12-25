@@ -958,6 +958,63 @@ Quit decode_quit_impl(const std::vector<uint8_t>& frame) {
     if (o.t != Json::T::Obj) throw wire_error("decode_quit: the header is not an object");
     return m;
 }
+// ---- conv_out (kind 31, server->engine) ----
+std::vector<uint8_t> encode_conv_out_impl(const ConvOut& m) {
+    Json o = jmk_obj();
+    std::vector<uint8_t> payload;
+        o.obj.push_back(std::pair<std::string, Json>{"id", jmk_i((int64_t) m.id)});
+    {
+        for (const int32_t x : m.tokens) put_i32(payload, x);
+        o.obj.push_back(std::pair<std::string, Json>{"bin", jmk_i((int64_t) payload.size())});
+    }
+    return finish_frame(ConvOut::msg_kind, dump(o), payload);
+}
+ConvOut decode_conv_out_impl(const std::vector<uint8_t>& frame) {
+    RawHeader h = split_frame(frame);
+    if (h.kind != ConvOut::msg_kind) throw wire_error("decode_conv_out: kind " + std::to_string(h.kind) + " is not conv_out's");
+    ConvOut m;
+    Json o = JsonParse(h.json).parse();
+    if (o.t != Json::T::Obj) throw wire_error("decode_conv_out: the header is not an object");
+    {
+        const Json* p = jget(o, "id");
+        if (p == nullptr) throw wire_error("conv_out: missing field 'id'");
+        const Json& v = *p;
+        m.id = jnum(v, "id");
+    }
+    {
+        const Json* bin = jget(o, "bin");
+        if (bin != nullptr && jnum(*bin, "bin") != (int64_t) h.payload.size())
+            throw wire_error("conv_out.bin: the header's bin does not match the payload");
+        m.tokens.resize(h.payload.size() / 4);
+        for (size_t k = 0; k < m.tokens.size(); ++k) {
+            int32_t v;
+            std::memcpy(&v, h.payload.data() + k * 4, 4);
+            m.tokens[k] = v;
+        }
+    }
+    return m;
+}
+// ---- conv_in (kind 32, server->engine) ----
+std::vector<uint8_t> encode_conv_in_impl(const ConvIn& m) {
+    Json o = jmk_obj();
+    std::vector<uint8_t> payload;
+        o.obj.push_back(std::pair<std::string, Json>{"file", jmk_s(m.file)});
+    return finish_frame(ConvIn::msg_kind, dump(o), payload);
+}
+ConvIn decode_conv_in_impl(const std::vector<uint8_t>& frame) {
+    RawHeader h = split_frame(frame);
+    if (h.kind != ConvIn::msg_kind) throw wire_error("decode_conv_in: kind " + std::to_string(h.kind) + " is not conv_in's");
+    ConvIn m;
+    Json o = JsonParse(h.json).parse();
+    if (o.t != Json::T::Obj) throw wire_error("decode_conv_in: the header is not an object");
+    {
+        const Json* p = jget(o, "file");
+        if (p == nullptr) throw wire_error("conv_in: missing field 'file'");
+        const Json& v = *p;
+        m.file = jstr(v, "file");
+    }
+    return m;
+}
 // ---- ready (kind 40, engine->server) ----
 std::vector<uint8_t> encode_ready_impl(const Ready& m) {
     Json o = jmk_obj();
@@ -2569,6 +2626,48 @@ Bplace decode_bplace_impl(const std::vector<uint8_t>& frame) {
     }
     return m;
 }
+// ---- conv_sent (kind 75, engine->server) ----
+std::vector<uint8_t> encode_conv_sent_impl(const ConvSent& m) {
+    Json o = jmk_obj();
+    std::vector<uint8_t> payload;
+        o.obj.push_back(std::pair<std::string, Json>{"id", jmk_i((int64_t) m.id)});
+        o.obj.push_back(std::pair<std::string, Json>{"ok", jmk_b(m.ok)});
+        o.obj.push_back(std::pair<std::string, Json>{"file", jmk_s(m.file)});
+        o.obj.push_back(std::pair<std::string, Json>{"held", jmk_i((int64_t) m.held)});
+    return finish_frame(ConvSent::msg_kind, dump(o), payload);
+}
+ConvSent decode_conv_sent_impl(const std::vector<uint8_t>& frame) {
+    RawHeader h = split_frame(frame);
+    if (h.kind != ConvSent::msg_kind) throw wire_error("decode_conv_sent: kind " + std::to_string(h.kind) + " is not conv_sent's");
+    ConvSent m;
+    Json o = JsonParse(h.json).parse();
+    if (o.t != Json::T::Obj) throw wire_error("decode_conv_sent: the header is not an object");
+    {
+        const Json* p = jget(o, "id");
+        if (p == nullptr) throw wire_error("conv_sent: missing field 'id'");
+        const Json& v = *p;
+        m.id = jnum(v, "id");
+    }
+    {
+        const Json* p = jget(o, "ok");
+        if (p == nullptr) throw wire_error("conv_sent: missing field 'ok'");
+        const Json& v = *p;
+        m.ok = jbool(v, "ok");
+    }
+    {
+        const Json* p = jget(o, "file");
+        if (p == nullptr) throw wire_error("conv_sent: missing field 'file'");
+        const Json& v = *p;
+        m.file = jstr(v, "file");
+    }
+    {
+        const Json* p = jget(o, "held");
+        if (p == nullptr) throw wire_error("conv_sent: missing field 'held'");
+        const Json& v = *p;
+        m.held = jnum(v, "held");
+    }
+    return m;
+}
 
 }   // namespace
 
@@ -2646,6 +2745,10 @@ std::vector<uint8_t> encode_vreclaim(const Vreclaim& m) { return encode_vreclaim
 Vreclaim decode_vreclaim(const std::vector<uint8_t>& frame) { return decode_vreclaim_impl(frame); }
 std::vector<uint8_t> encode_quit(const Quit& m) { return encode_quit_impl(m); }
 Quit decode_quit(const std::vector<uint8_t>& frame) { return decode_quit_impl(frame); }
+std::vector<uint8_t> encode_conv_out(const ConvOut& m) { return encode_conv_out_impl(m); }
+ConvOut decode_conv_out(const std::vector<uint8_t>& frame) { return decode_conv_out_impl(frame); }
+std::vector<uint8_t> encode_conv_in(const ConvIn& m) { return encode_conv_in_impl(m); }
+ConvIn decode_conv_in(const std::vector<uint8_t>& frame) { return decode_conv_in_impl(frame); }
 std::vector<uint8_t> encode_ready(const Ready& m) { return encode_ready_impl(m); }
 Ready decode_ready(const std::vector<uint8_t>& frame) { return decode_ready_impl(frame); }
 std::vector<uint8_t> encode_info(const Info& m) { return encode_info_impl(m); }
@@ -2716,4 +2819,6 @@ std::vector<uint8_t> encode_bwait(const Bwait& m) { return encode_bwait_impl(m);
 Bwait decode_bwait(const std::vector<uint8_t>& frame) { return decode_bwait_impl(frame); }
 std::vector<uint8_t> encode_bplace(const Bplace& m) { return encode_bplace_impl(m); }
 Bplace decode_bplace(const std::vector<uint8_t>& frame) { return decode_bplace_impl(frame); }
+std::vector<uint8_t> encode_conv_sent(const ConvSent& m) { return encode_conv_sent_impl(m); }
+ConvSent decode_conv_sent(const std::vector<uint8_t>& frame) { return decode_conv_sent_impl(frame); }
 }   // namespace saguaro::wire

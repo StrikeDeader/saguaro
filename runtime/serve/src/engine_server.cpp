@@ -202,6 +202,11 @@ void EngineServer::reader(sched::HostLoop& loop) {
                 loop.submit(std::move(s));
             } else if (kind == wire::Bstop::msg_kind) {
                 loop.cancel(wire::decode_bstop(f).slot);
+            } else if (kind == wire::ConvOut::msg_kind) {
+                wire::ConvOut m = wire::decode_conv_out(f);
+                loop.send_out(m.id, std::move(m.tokens));
+            } else if (kind == wire::ConvIn::msg_kind) {
+                loop.take_in(wire::decode_conv_in(f).file);
             } else if (kind == wire::Quit::msg_kind) {
                 why_ = "quit";
                 break;
@@ -281,6 +286,8 @@ void EngineServer::done(int slot, int64_t produced, const char* finish, double m
 }
 
 void EngineServer::failed(int slot, const std::string& msg) { io_.write(wire::encode_bre(wire::Bre{slot, msg})); }
+
+void EngineServer::sent(const conv::Sent& s) { io_.write(wire::encode_conv_sent(wire::ConvSent{s.id, s.ok, s.file, s.held})); }
 
 void EngineServer::lost(const std::string& msg) {
     lost_ = true;

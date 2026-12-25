@@ -24,7 +24,7 @@ namespace saguaro::wire {
 /// The schema's protocol version and content hash (sha256 of wire/schema.toml): both sides check them
 /// at the handshake; a mismatch stops the load with both values (ERR-12).
 inline constexpr int proto = 3;
-inline constexpr const char* schema_hash = "sha256:5b3f15b92d95d1e3f4bd44e2432e7fffdd242ea701b2f57f467c75e34109f638";
+inline constexpr const char* schema_hash = "sha256:156f6d4d7564a195164e9213668b54ccd4dc36834ef4046188e5aee2a4a838c2";
 inline constexpr const char* schema_name = "saguaro-wire";
 
 /// The largest frame the decoders accept (a length over it, or a frame shorter than its length, fails).
@@ -211,6 +211,23 @@ struct Vreclaim {
 struct Quit {
     static constexpr uint8_t msg_kind = 30;
     static constexpr const char* msg_name = "quit";
+};
+
+/// Several copies of one model behind one server (serve/host_copies.py): the idle conversation that <tokens> continue leaves this engine.  Its state is saved (unless its file is current), the engine forgets it without deleting the file, and answers conv_sent - from then on the file is the server's to hand to another copy (conv_in).  No line-protocol form.
+/// Today's line:  
+struct ConvOut {
+    int64_t id;
+    std::vector<int32_t> tokens;
+    static constexpr uint8_t msg_kind = 31;
+    static constexpr const char* msg_name = "conv_out";
+};
+
+/// The saved conversation in <file> is this engine's from now on: the engine renames it into its own session folder (the rename is the change of owner) and finds it for the requests after this frame.  A file of another model or layout, or one that is gone, is left alone and said in the log.  No line-protocol form.
+/// Today's line:  
+struct ConvIn {
+    std::string file;
+    static constexpr uint8_t msg_kind = 32;
+    static constexpr const char* msg_name = "conv_in";
 };
 
 /// The load finished: the context window, and whether STOP is honoured.  Before it: info lines.
@@ -602,6 +619,17 @@ struct Bplace {
     static constexpr const char* msg_name = "bplace";
 };
 
+/// conv_out's answer: ok and the file the conversation is in (<held> tokens), or ok = false - no idle conversation those tokens continue, no session folder, a write that failed, or a request that took it up meanwhile; the engine then still has what it had.
+/// Today's line:  
+struct ConvSent {
+    int64_t id;
+    bool ok;
+    std::string file;
+    int64_t held;
+    static constexpr uint8_t msg_kind = 75;
+    static constexpr const char* msg_name = "conv_sent";
+};
+
 
 // ---- the framing (implemented in wire_gen.cpp) ----
 
@@ -642,6 +670,10 @@ std::vector<uint8_t> finish_frame(uint8_t kind, const std::string& header_json,
     Vreclaim decode_vreclaim(const std::vector<uint8_t>& frame);
     std::vector<uint8_t> encode_quit(const Quit& m);
     Quit decode_quit(const std::vector<uint8_t>& frame);
+    std::vector<uint8_t> encode_conv_out(const ConvOut& m);
+    ConvOut decode_conv_out(const std::vector<uint8_t>& frame);
+    std::vector<uint8_t> encode_conv_in(const ConvIn& m);
+    ConvIn decode_conv_in(const std::vector<uint8_t>& frame);
     std::vector<uint8_t> encode_ready(const Ready& m);
     Ready decode_ready(const std::vector<uint8_t>& frame);
     std::vector<uint8_t> encode_info(const Info& m);
@@ -712,5 +744,7 @@ std::vector<uint8_t> finish_frame(uint8_t kind, const std::string& header_json,
     Bwait decode_bwait(const std::vector<uint8_t>& frame);
     std::vector<uint8_t> encode_bplace(const Bplace& m);
     Bplace decode_bplace(const std::vector<uint8_t>& frame);
+    std::vector<uint8_t> encode_conv_sent(const ConvSent& m);
+    ConvSent decode_conv_sent(const std::vector<uint8_t>& frame);
 
 }   // namespace saguaro::wire

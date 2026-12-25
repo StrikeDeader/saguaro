@@ -295,7 +295,22 @@ KEY_PINS = {
         "vision": K("vision"),
         "vision_off": K("vision"),
     },
+    "serve/host_copies.py": {                 # (several of serve/model_host.py's engines: the same descriptor)
+        "backend": K("backend"),
+        "copies": X(DESC),
+        "copies_move": X(DESC),
+        "devices": X(DESC),
+        "keep": X(DESC),
+        "log": X(DESC),
+        "numa": X(DESC),
+        "p2p": X(DESC),
+        "prompt_cache_root": X(DESC),
+        "save_delay": X(DESC),
+        "session_dir": X(DESC),
+    },
     "serve/model_host.py": {                  # (the model host's driver: the descriptor its command line is built
+        "copy_count": X(DESC),                #  (serve/host_copies.py writes it)
+        "draft_fixed": X(DESC),
         "devices": X(DESC),                   #  from - the generic host's settings move into settings.toml with
         "engine": X(DESC),                    #  the host's P6 entry, a follow-up)
         "exe": X(VISION_EXE),
@@ -362,6 +377,7 @@ KEY_PINS = {
         "arch": X(DESC),
         "args": X(ENGINE_ARGS),
         "backend": K("backend"),
+        "copies": X(DESC),
         "cors_origins": K("cors_origins"),
         "cwd": X(DESC),
         "env": X(ENV_MECH),
@@ -397,6 +413,7 @@ KEY_PINS = {
         "reasoning_budget_tokens": K("thinking_budget"),
         "reasoning_effort": K("reasoning_effort"),
         "sampling": K("sampling"),
+        "session_dir": X(DESC),
         "slot_save_path": K("slot_save_path"),
         "thinking_budget": K("thinking_budget"),
         "threads": K("vision.threads"),

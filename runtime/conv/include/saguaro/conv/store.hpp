@@ -51,6 +51,7 @@
 #include <chrono>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <functional>
 #include <memory>
 #include <string>
@@ -95,6 +96,8 @@ struct StoreConfig {
     // The host RAM the conversations held in memory may take (F8: parked bytes + host tiers); past it the LRU idle
     // one goes to its file or leaves, as past `keep`. 0: no bound.
     uint64_t keep_bytes = 0;
+    int savers = 1;                // engines that may write their exit saves to this disk at the same time: each allows
+                                   // itself the time of all of them
 };
 
 struct Record {
@@ -117,6 +120,7 @@ struct Record {
     std::string file;                // file tier (and the last save's path)
     std::shared_ptr<Save> save;      // its file being written (null: none)
     bool leaving = false;            // ... and then its memory goes: it is past `keep`
+    int64_t out = 0;                 // ... and then it is another engine's: send_out's id (0: no)
     std::shared_ptr<Fetch> fetch;    // file tier: its file being read
     std::shared_ptr<std::pair<Record, std::vector<std::vector<uint8_t>>>> fetched;   // ... into here
     std::string fetch_err;           // file tier: why the last read failed
@@ -129,6 +133,14 @@ struct Match {
     int64_t reuse = 0;        // the positions the state serves
     bool from_ckpt = false;   // the reuse is the reply-start checkpoint's
     const char* mode = "new"; // conv_identity's Mode names: new / continue
+};
+
+// send_out's answer: the file the conversation is in, no longer this store's.
+struct Sent {
+    int64_t id = 0;
+    bool ok = false;
+    std::string file;
+    int64_t held = 0;
 };
 
 struct StoreStats {
@@ -195,6 +207,13 @@ public:
     bool save(Record& r, std::string& err);
     void wait_io();   // every save and fetch under way ended
     void drop(Record& r);
+    // The conversation `prompt` continues leaves for another engine on this machine: its file written unless current,
+    // the record forgotten, the file left in place. The answer is in take_sent() (at once, or after a service()).
+    void send_out(std::span<const int32_t> prompt, int64_t id);
+    std::vector<Sent> take_sent() { return std::exchange(sent_, {}); }
+    // Another engine's file becomes this store's: renamed into its folder - the one step that changes the owner.
+    // Null with `err`: gone, or of another model or layout (left alone).
+    Record* adopt(const std::string& file, std::string& err);
     // After a turn: the LRU idle records past `resident` park, past `keep` are saved (with a dir) or dropped.
     void settle();
     // At exit: the records saved (with a dir), the latest used first, within exit_save_s(). At start: the dir's
@@ -250,11 +269,14 @@ private:
     uint64_t next_id_ = 1, tick_ = 0;
     StoreStats stats_;
     bool short_ = false;
+    std::vector<Sent> sent_;
     std::unique_ptr<SessionIo> io_;   // (with a dir; last: its threads end first)
 };
 
 // The identity a session file carries: the family, the pack's name and content sample (each file's size, first
 // and last MiB - QFN's session fingerprint), every part's name and shape.
 std::string spec_identity(const model::ModelSpec& spec, const std::string& pack);
+// ... as the 16 hex digits the server compares files and engines by (serve/host_copies.py).
+std::string identity_key(const std::string& identity);
 
 }  // namespace saguaro::conv

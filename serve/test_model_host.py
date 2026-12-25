@@ -256,6 +256,7 @@ class HostEngineTest(unittest.TestCase):
             def get(self, *a, **kw):
                 raise queue.Empty
         e._placed = Late()
+        e.PLACE_S = 0.1
         with self.assertRaises(Died):
             run(e, p1 + [1, 2], 4)
         self.assertEqual(e.proc.returncode, 0)

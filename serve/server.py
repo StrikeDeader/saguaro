@@ -216,6 +216,7 @@ from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater, engine_stale_note  # noqa: E402
 import config_names  # noqa: E402  (tools/) the config name family: saguaro-<model>.json, the old maya- one found too
+from serve import host_copies  # noqa: E402  (several engines of one model behind this server)
 from serve import model_host  # noqa: E402  (the generic model host's driver, wire 3)
 import maya_quants  # noqa: E402  (tools/) the quants' names users see (the model first: "GLM-5.3 · Maya-S")
 import settings_schema  # noqa: E402  (tools/) the user-settings schema and the old-form mapping (1.4 P6)
@@ -5864,8 +5865,9 @@ class Service:
                            f"gpu {cfg.get('gpu')}; env {json.dumps(env)}")
             except (OSError, ValueError):
                 pass
-        log = getattr(self.engine, "log_path", None)
-        if log:
+        for log in getattr(self.engine, "log_paths", None) or [getattr(self.engine, "log_path", None)]:
+            if not log:
+                continue
             try:
                 with open(log, "rb") as f:
                     f.seek(0, 2)
@@ -6854,6 +6856,18 @@ class Service:
                       f"Responses {category} {key}", value) for key, value in values.items()]
         out = "".join(f"# HELP {name} {help_}\n# TYPE {name} {kind}\n{name} {value}\n"
                       for name, kind, help_, value in rows)
+        if hasattr(self.engine, "copies_view"):       # (serve/host_copies.py: the figures above are over all copies)
+            view = self.engine.copies_view()
+            for name, kind, help_, key in (
+                    ("saguaro_copy_up", "gauge", "1 while this copy of the model runs", None),
+                    ("saguaro_copy_chats", "gauge", "Requests on this copy", "chats"),
+                    ("saguaro_copy_unread_tokens", "gauge", "Prompt tokens waiting to be read on this copy", "unread_tokens"),
+                    ("saguaro_copy_requests_total", "counter", "Requests this copy was given", "requests"),
+                    ("saguaro_copy_chats_moved_in_total", "counter", "Conversations taken over from another copy", "moved_in"),
+                    ("saguaro_copy_starts_total", "counter", "Starts of this copy", "starts")):
+                out += f"# HELP {name} {help_}\n# TYPE {name} {kind}\n"
+                out += "".join(f'{name}{{copy="{r["copy"]}"}} {int(r["state"] == "ready") if key is None else r[key]}\n'
+                               for r in view)
         # P2 item 5 (OBS-3): the engine's ledger per owner per device - saguaro_mem_bytes (ARCH 13's
         # saguaro_mem_bytes{dev,node,owner}; the plan's name for now, the node label with the host reports).  One
         # HELP/TYPE block for the name, then one sample per owner per device; absent when the engine reports
@@ -8575,9 +8589,12 @@ class Service:
                             raise
                         raise EngineStopped(f"stopped: {self.stop_why}") from e
                     note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
-                    print(f"[saguaro] {e}. {note} The next request starts the engine again."
-                          f"{' Its log: ' + self.engine.log_path if getattr(self.engine, 'log_path', None) else ''}",
-                          flush=True)
+                    if hasattr(self.engine, "copies_view"):   # (serve/host_copies.py: which one, its log, who goes on)
+                        print(f"[saguaro] {e}. {note}", flush=True)
+                    else:
+                        print(f"[saguaro] {e}. {note} The next request starts the engine again."
+                              f"{' Its log: ' + self.engine.log_path if getattr(self.engine, 'log_path', None) else ''}",
+                              flush=True)
                     raise
                 except ValueError as e:                 # the engine's ERR line (it may have ended after it)
                     if NONFINITE in str(e) and n > 0:
@@ -10435,6 +10452,7 @@ def make_handler(svc: Service):
                                                                       ("keep",))),
                                   "capabilities": svc.capabilities(), "supervisor": svc.supervisor,
                                   "engine_stale": svc.engine_stale,
+                                  **({"copies": svc.engine.copies_view()} if hasattr(svc.engine, "copies_view") else {}),
                                   # PLAN-ctx-overalloc-notice: whether this run's context is over-allocated (the
                                   # config is never refused for it, it is flagged) and the two figures the
                                   # Monitor's red notice shows - need against room, the red tail's own values.
@@ -13217,6 +13235,8 @@ def main() -> int:
                  f"Close it, or start this one with a different --port")
     load_state.port = httpd.server_address[1]
     load_state.start_flags = given                      # (the page's "start again" buttons ask the refusal first)
+    if cfg.get("copies") and kind != "host":
+        print('[saguaro] "copies" has no effect here: only the model host (saguaro-model) runs several', flush=True)
     if kind == "host" and cfg.get("tokenizer") == "gguf":   # (the pack's own tokenizer and template, from its GGUF)
         try:
             cfg["tokenizer"] = str(model_host.gguf_tokenizer_dir(cfg["pack"], VAR_DIR))
@@ -13363,12 +13383,16 @@ def main() -> int:
                               {e[0] for s_ in (IM_END, "<|endoftext|>")
                                for e in [tok.encode(s_, parse_special=True)] if len(e) == 1})
             turn = tok.encode("<|im_start|>", parse_special=True)
-            engine = model_host.ModelHostEngine(cfg, stop_ids, log_path=cfg.get("log"), env=child_env(cfg),
-                                               died=EngineDied, overflow=ContextOverflow,
-                                               turn_token=turn[0] if len(turn) == 1 else None,
-                                               root_token=next((e[0] for s_ in ("<|im_start|>", "<|start|>", "[INST]")
-                                                                for e in [tok.encode(s_, parse_special=True)]
-                                                                if len(e) == 1), None))
+            host_kw = dict(died=EngineDied, overflow=ContextOverflow, turn_token=turn[0] if len(turn) == 1 else None,
+                           root_token=next((e[0] for s_ in ("<|im_start|>", "<|start|>", "[INST]")
+                                            for e in [tok.encode(s_, parse_special=True)] if len(e) == 1), None))
+            if cfg.get("copies"):                       # (one engine a card group: serve/host_copies.py)
+                engine = host_copies.HostCopies(cfg, stop_ids, gpus=gpu_list(cfg), env_of=child_env, expired=WaitExpired,
+                                                here=host_copies.cards_here(cfg, gpu_list(cfg)), **host_kw)
+            else:
+                engine = model_host.ModelHostEngine(cfg, stop_ids, log_path=cfg.get("log"), env=child_env(cfg), **host_kw)
+                if cfg.get("session_dir"):              # (chats a start with "copies" saved)
+                    host_copies.adopt_strays(cfg["session_dir"], [(None, engine)])
             print(f"[saguaro] model host: {engine.family} ({engine.info.get('model')}), "
                   f"{engine.multi} rows, context {engine.max_context}, drafts {engine.info.get('draft')}", flush=True)
         elif kind == "batch":

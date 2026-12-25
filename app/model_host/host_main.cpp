@@ -83,6 +83,7 @@ struct Args {
     double decode_share = -1;   // -1: 1 where the model reads beside its steps, else 0
     double keep_free_gb = 16;
     double save_delay = 120;
+    int copies = 1;                 // the processes that serve this model on this machine: each plans its part of the RAM and its exit save
     bool draft_fixed = false;       // every step verifies all drafts
     std::string pick = "card";      // where tokens are picked: card, host, or check (both, the differences logged)
 };
@@ -103,7 +104,7 @@ int usage() {
                  "[--prompt-cache-root N] [--decode-share X] [--save-delay S] [--session-keep-free-gb N] "
                  "[--keep N] [--kv-window N] [--numa 0,0,1,1] [--p2p 0-1,2-3|none] [--layout <row>] "
                  "[--settings-file <config>] [--json] [--draft-fixed] [--pick card|host|check] "
-                 "[--turn-token N] [--root-token N] "
+                 "[--turn-token N] [--root-token N] [--copies N] "
                  "[--describe | --plan | --serve]\n");
     return 2;
 }
@@ -143,6 +144,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (k == "--chunk") a.chunk = std::atoi(next().c_str());
         else if (k == "--draft") a.draft = std::atoi(next().c_str());
         else if (k == "--draft-fixed") a.draft_fixed = true;
+        else if (k == "--copies") a.copies = std::max(1, std::atoi(next().c_str()));
         else if (k == "--pick") {
             a.pick = next();
             if (a.pick != "card" && a.pick != "host" && a.pick != "check") {
@@ -462,7 +464,7 @@ HostPlan host_plan(const Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::P
         h.why = card_demand(spec, a.devices, a.parallel, 1 + a.draft, &d, ctx, a.kv_window);
         if (!h.why.empty()) return h;
         h.per_card = true;
-        const uint64_t ram = total_ram_bytes();
+        const uint64_t ram = total_ram_bytes() / (uint64_t) a.copies;
         h.plan = mem::plan(card_facts(a.devices, memory, ram, a.ttm_limit), d, pc);
         // book as used: the conversations start at the Store's first size (initial_cells) and grow; the cache at
         // load is sized past that, the floor checked at the full context
@@ -611,6 +613,18 @@ wire::Value vstr(const std::string& s) {
     v.t = wire::Value::T::Str;
     v.s = s;
     return v;
+}
+
+// The tokens every conversation together may hold on the cards: the card with the least room past its must.
+int64_t room_tokens(const sm::ModelSpec& spec, const Args& a, const mem::PlanResult& p) {
+    std::vector<uint64_t> cell(a.devices.size(), 0);
+    const std::vector<int> dev = part_devices(spec, a.devices);
+    for (size_t k = 0; k < spec.state.size(); ++k)
+        if (const int i = dev[k] < 0 ? -1 : index_of(a.devices, dev[k]); i >= 0) cell[(size_t) i] += spec.state[k].bytes_per_cell;
+    uint64_t least = UINT64_MAX;
+    for (size_t i = 0; i < cell.size() && i < p.devices.size(); ++i)
+        if (cell[i]) least = std::min(least, (p.devices[i].capacity - std::min(p.devices[i].capacity, p.devices[i].must)) / cell[i]);
+    return least == UINT64_MAX ? 0 : (int64_t) least;
 }
 
 }  // namespace
@@ -817,6 +831,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     sc.window_cells = a.kv_window;
     sc.resident = a.resident;
     sc.keep = a.keep;
+    sc.savers = a.copies;
     sc.dir = a.session_dir;
     sc.dir_keep_free = (uint64_t) (std::max(0.0, a.keep_free_gb) * 1e9);
     sc.readers = std::min(4, std::max(1, a.parallel));
@@ -908,6 +923,16 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     info["max_context"] = vint(ctx);
     info["draft"] = vint(model->drafter() ? std::min(a.draft, model->drafter()->max_drafts()) : 0);
     info["memory"] = vstr(memory->name());
+    // what a server with several copies routes by: which files fit this engine, and its room in tokens
+    info["conv_identity"] = vstr(conv::identity_key(sc.identity));
+    {
+        int64_t cell = 0, fixed = 0;
+        for (const sm::StatePart& p : spec.state) cell += (int64_t) p.bytes_per_cell, fixed += (int64_t) p.fixed_bytes;
+        info["conv_cell_bytes"] = vint(cell);
+        info["conv_fixed_bytes"] = vint(fixed);
+        if (budgeted) info["conv_room_tokens"] = vint(room_tokens(spec, a, mp));
+        if (a.kv_window > 0) info["conv_window_tokens"] = vint(a.kv_window);
+    }
     es.info(info);
     es.ready(ctx);
     const std::string why = es.serve(loop);

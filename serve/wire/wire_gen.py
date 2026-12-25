@@ -21,7 +21,7 @@ import struct as _struct
 
 PROTO = 3
 SCHEMA_NAME = "saguaro-wire"
-SCHEMA_HASH = "sha256:5b3f15b92d95d1e3f4bd44e2432e7fffdd242ea701b2f57f467c75e34109f638"
+SCHEMA_HASH = "sha256:156f6d4d7564a195164e9213668b54ccd4dc36834ef4046188e5aee2a4a838c2"
 
 #: the largest frame the decoder accepts
 MAX_FRAME = 1 << 28
@@ -214,6 +214,23 @@ Message(
     'QUIT  (serve/server.py:3039; generate.cpp:24820)',
     "Save the conversations, free the memory, exit (the server's shutdown path).",
     (
+    ),
+),
+Message(
+    'conv_out', 31, 'server->engine', 'json',
+    '',
+    "Several copies of one model behind one server (serve/host_copies.py): the idle conversation that <tokens> continue leaves this engine.  Its state is saved (unless its file is current), the engine forgets it without deleting the file, and answers conv_sent - from then on the file is the server's to hand to another copy (conv_in).  No line-protocol form.",
+    (
+    Field('id', 'i64', False),
+    Field('tokens', 'tokens', False),
+    ),
+),
+Message(
+    'conv_in', 32, 'server->engine', 'json',
+    '',
+    "The saved conversation in <file> is this engine's from now on: the engine renames it into its own session folder (the rename is the change of owner) and finds it for the requests after this frame.  A file of another model or layout, or one that is gone, is left alone and said in the log.  No line-protocol form.",
+    (
+    Field('file', 'str', False),
     ),
 ),
 Message(
@@ -603,6 +620,17 @@ Message(
     Field('mode', 'str', False),
     Field('tier', 'str', False),
     Field('conv', 'i64', True),
+    ),
+),
+Message(
+    'conv_sent', 75, 'engine->server', 'json',
+    '',
+    "conv_out's answer: ok and the file the conversation is in (<held> tokens), or ok = false - no idle conversation those tokens continue, no session folder, a write that failed, or a request that took it up meanwhile; the engine then still has what it had.",
+    (
+    Field('id', 'i64', False),
+    Field('ok', 'bool', False),
+    Field('file', 'str', False),
+    Field('held', 'i64', False),
     ),
 )
 ]

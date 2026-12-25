@@ -83,9 +83,9 @@ def unload(svc, idle_for: float | None = None) -> str:
         svc.stop_why = "the model was unloaded"
         svc.engine.close()
         svc.engine.ended = True
-        pid = getattr(getattr(svc.engine, "proc", None), "pid", None)
-        if pid is not None:
-            wait_gpu_release(pid)
+        for proc in getattr(svc.engine, "procs", None) or [getattr(svc.engine, "proc", None)]:
+            if getattr(proc, "pid", None) is not None:
+                wait_gpu_release(proc.pid)
         svc.unloaded = True
         print(f"[saguaro] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''} (GPU memory and the "
               "RAM tier given back); the next request loads it again", flush=True)

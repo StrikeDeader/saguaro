@@ -10,7 +10,8 @@ bstop and drains to its bdone before the slot's queue is used again (QE's "STOP 
 
 A config selects it with "engine": "model-host" (or an exe named saguaro-model*); "family", "pack", "devices",
 "numa", "p2p", "layout", "parallel", "max_context", "draft", "chunk", "session_dir", "resident", "keep", "save_delay",
-"kv_window", "prompt_cache_root", "decode_share", "session_keep_free_gb", "mtp_pack" become the host's flags.
+"kv_window", "prompt_cache_root", "decode_share", "session_keep_free_gb", "mtp_pack" become the host's flags. "copies": several engines
+(serve/host_copies.py; "copies_move" there: off, and not to be turned on yet).
 "tokenizer": "bytes" serves a pack without a tokenizer (the test packs): ByteIdTokenizer below.
 "tokenizer": "gguf" builds it from the pack itself (tokenizer.ggml.* + tokenizer.chat_template): gguf_tokenizer_dir
 writes tools/strata_tokenizer.py's tokenizer/ folder once into the server's var folder, keyed by the pack's content
@@ -20,6 +21,7 @@ the host tier, so a 1M context costs VRAM only for what a conversation uses (QFN
 """
 from __future__ import annotations
 
+import itertools
 import os
 import queue
 import subprocess
@@ -28,7 +30,7 @@ import time
 from pathlib import Path
 
 from serve import logit_bias as bias_api
-from serve.engine_client import EngineClient, _read_frame
+from serve.engine_client import EngineClient, EngineGone, _read_frame
 
 __all__ = ["ModelHostEngine", "ByteIdTokenizer", "host_args", "is_model_host", "gguf_tokenizer_dir"]
 
@@ -68,6 +70,8 @@ def host_args(cfg: dict) -> list[str]:
                       ("pick", "--pick")):
         if cfg.get(key) is not None:
             args += [flag, str(cfg[key])]
+    if int(cfg.get("copy_count") or 1) > 1:   # (one of several engines of this model here: serve/host_copies.py)
+        args += ["--copies", str(int(cfg["copy_count"]))]
     if cfg.get("draft_fixed"):         # every step verifies all drafts (absent: the width follows acceptance and cost)
         args.append("--draft-fixed")
     return args
@@ -248,15 +252,18 @@ class ModelHostEngine:
     DRAIN_S = 60.0         # an early leave's drain to its bdone
     keeps_stopped_read = True   # a stopped request's conversation stays at the token it reached: the next goes on there
     closes_thinking = False     # (the host reads no _think_budget: the server closes the thinking, Service.host_close)
+    LOAD_END_S = 180.0     # abort's wait
     QUIT_S = 15.0          # the stop's grace for quit, then for SIGTERM (QFN's close: SAGUARO_SHUTDOWN_S, 15 s)
 
     def __init__(self, cfg: dict, stop_ids=(), log_path=None, env=None, died=RuntimeError, overflow=ValueError,
-                 turn_token=None, root_token=None):
+                 turn_token=None, root_token=None, tls=None, started=None):
         """`died` / `overflow`: the server's EngineDied / ContextOverflow (serve/server.py passes its own; the request
         path catches them by name, as QFN's driver's deaths are re-cast there - _as_death).  `turn_token`: the
         tokenizer's turn-start id (<|im_start|>): the host keeps a read's reply-start checkpoint before the prompt's
         last one (QFN's held_prefix).  `root_token`: the turn-start id a prompt's shared opening is found by, for a
-        family whose template has no <|im_start|>."""
+        family whose template has no <|im_start|>.  `tls`: the per-request state (last, reused, ...) of the engine
+        this one is a copy in (serve/host_copies.py).  `started(self)`: called at each start, once the process is
+        there and before its load."""
         self.args = host_args(cfg)
         if isinstance(turn_token, int) and turn_token >= 0:
             self.args += ["--turn-token", str(turn_token)]
@@ -266,7 +273,9 @@ class ModelHostEngine:
         self.stop_ids = [int(s) for s in stop_ids]
         self.log_path, self.env = log_path, env
         self.Died, self.Overflow = died, overflow
-        self.proc = None
+        self._tls = tls if tls is not None else threading.local()
+        self._sent, self._sent_lock, self._sent_ids = {}, threading.Lock(), itertools.count(1)
+        self.proc, self._started = None, started
         self._start()
 
     def _start(self):
@@ -279,6 +288,8 @@ class ModelHostEngine:
             if log is not subprocess.DEVNULL:
                 log.close()                            # (the child holds its own copy)
         self.client = EngineClient(self.proc, mode="frame")
+        if self._started is not None:
+            self._started(self)
         try:
             self.hello = self.client.handshake({})
         except Exception:
@@ -307,7 +318,6 @@ class ModelHostEngine:
         self.control: queue.Queue = queue.Queue()
         self._placed: queue.Queue = queue.Queue()
         self._intake = threading.Lock()
-        self._tls = threading.local()
         self.client.ended = False                      # (the client starts ended: the stream is open from here)
         self.client.open(lines=self.control, slot_queues=[queue.Queue() for _ in range(MAX_SLOTS)],
                          on_message=self._on_message)
@@ -326,6 +336,15 @@ class ModelHostEngine:
         self.close()
         self._start()
 
+    def abort(self):
+        """Ends a host that is still loading.  It takes the SIGTERM once the load is over (stop_signals.hpp) and leaves
+        the cards itself: SIGKILL in the middle of a load can wedge a card, so that comes only after LOAD_END_S."""
+        try:
+            self.proc.terminate()
+            self.proc.wait(self.LOAD_END_S)
+        except (OSError, subprocess.TimeoutExpired):
+            self.proc.kill()
+
     def _gone(self, what=None):
         return self.Died(f"the model host {what or 'is gone'} ({self.client.last_err or 'its pipe closed'})")
 
@@ -341,6 +360,14 @@ class ModelHostEngine:
             if isinstance(slot, int) and 0 <= slot < MAX_SLOTS:
                 q = self.slots[slot] = queue.Queue()
             self._placed.put((fields, q))
+            return True
+        if name == "conv_sent":
+            with self._sent_lock:
+                q = self._sent.pop(fields.get("id"), None)
+            if q is not None:
+                q.put(fields)
+            elif fields.get("ok"):                     # (nobody waits any more: the conversation stays here)
+                self.take_in(fields["file"])
             return True
         slot = fields.get("slot")
         if isinstance(slot, int) and 0 <= slot < MAX_SLOTS:
@@ -361,6 +388,42 @@ class ModelHostEngine:
                 print(f"[saguaro] model host: {fields.get('msg')}", flush=True)
             elif name == "info" and "exit_save_s" in (fields.get("entries") or {}):
                 self.exit_save = (time.monotonic(), float(fields["entries"]["exit_save_s"]))
+
+    # ---- a conversation to or from another engine of the same model (serve/host_copies.py)
+
+    def send_out(self, ids, timeout: float):
+        """The idle conversation `ids` continues leaves this engine: a generator of None heartbeats whose value is its
+        file's path, or None (it stays here: busy, no session folder, a failed write, or not within `timeout`)."""
+        n, q = next(self._sent_ids), queue.Queue()
+        with self._sent_lock:
+            self._sent[n] = q
+        end = time.monotonic() + timeout
+        try:
+            self.client.send_message("conv_out", {"id": n, "tokens": [int(t) for t in ids]})
+            while time.monotonic() < end and self.alive():
+                try:
+                    f = q.get(timeout=self.QUIET_S)
+                    return f["file"] if f.get("ok") else None
+                except queue.Empty:
+                    yield None
+            return None
+        except EngineGone:
+            return None
+        finally:
+            with self._sent_lock:
+                late = self._sent.pop(n, None) is None and not q.empty()
+            if late:                                   # (answered between the last look and here)
+                f = q.get()
+                if f.get("ok"):
+                    self.take_in(f["file"])
+
+    def take_in(self, path) -> bool:
+        """The saved conversation at `path` is this engine's now, for every request sent after this."""
+        try:
+            self.client.send_message("conv_in", {"file": str(path)})
+            return True
+        except EngineGone:
+            return False
 
     # ---- the engine protocol
 
@@ -415,9 +478,21 @@ class ModelHostEngine:
         if not self.alive():
             raise self._gone()
         with self._intake:
-            self.client.send_message("bgen", fields)
             try:
-                placed, q = self._placed.get(timeout=self.PLACE_S)
+                self.client.send_message("bgen", fields)
+            except EngineGone:                         # (its pipe closed since the look above)
+                raise self._gone() from None
+            client, answers, end = self.client, self._placed, time.monotonic() + self.PLACE_S
+            try:
+                while True:
+                    try:
+                        placed, q = answers.get(timeout=min(1.0, self.PLACE_S))
+                        break
+                    except queue.Empty:
+                        if client.ended:               # (it died before it answered: nothing to wait for)
+                            raise self._gone() from None
+                        if time.monotonic() >= end:
+                            raise
             except queue.Empty:
                 # (F14: a late bplace would answer the NEXT request and every placement after it: the stream is out
                 #  of step for good - the host is stopped, its exit save kept, and the next request starts a fresh one)
@@ -440,7 +515,10 @@ class ModelHostEngine:
         try:
             while True:
                 if cancel.is_set() and not stopped:
-                    self._stop(slot, q)
+                    try:
+                        self._stop(slot, q)
+                    except EngineGone:
+                        raise self._gone() from None
                     stopped = True
                 try:
                     item = q.get(timeout=self.QUIET_S)
