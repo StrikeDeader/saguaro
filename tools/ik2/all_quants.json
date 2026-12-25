@@ -1,0 +1,1058 @@
+{
+ "_": "PLAN-all-quants-catalog-141 (ref/D-068.md): every GGUF unsloth and ISTA-DASLab publish of Inkling-2-Mini, pinned by Hugging Face revision and sha256, with the weight types each file's own header carries and what our engine runs today on each backend. Nothing here is offered in the setup and no default changed. The types are read from the shards' GGUF headers by HTTP range (no model downloaded); \"runs\" is the gate named in each entry's \"gate\" - a type that gate does not name is \"no\" for it, and \"unknown\" is a backend whose gate was not read in this run.",
+ "family": "ik2",
+ "model": "Inkling-2-Mini",
+ "engine": {
+  "target": "saguaro-ik2",
+  "exe": "saguaro-ik2",
+  "planner": false
+ },
+ "backends": [
+  "cuda",
+  "hip",
+  "metal"
+ ],
+ "source": {
+  "where": "the Hugging Face API (repo metadata, tree sizes and siblings[].lfs.sha256) and HTTP range reads of the GGUF headers",
+  "date": "2026-12-24",
+  "note": "no model was downloaded; every sha256 is the API's siblings[].lfs.sha256 for the pinned revision"
+ },
+ "quants": {
+  "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF:IQ2_S": {
+   "repo": "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+   "revision": "8b0c21abbd86a247864dfe7053506a0cd05441bb",
+   "date": "2026-12-22",
+   "license": "apache-2.0",
+   "publisher": "ISTA-DASLab",
+   "gb": 8.98,
+   "files": {
+    "Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf": [
+     8975863424,
+     "3a94bfe6e8f2741a438c0356fdc6a96ced55d453c3215e7b10a7bedcc470bd26"
+    ]
+   },
+   "bpw": 2.75,
+   "score": "94.3% of base (task avg 83.52 of 88.61)",
+   "score_link": "https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF (Results)",
+   "score_note": "AIME25 + GPQA-Diamond + LCB v6; base the released NVFP4/MXFP8 checkpoint.",
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "IQ4_XS",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "BF16",
+     "F32"
+    ],
+    "experts": [
+     "IQ1_M",
+     "IQ1_S",
+     "IQ2_S",
+     "IQ2_XS",
+     "IQ2_XXS",
+     "IQ4_NL",
+     "Q2_0"
+    ],
+    "head": [
+     "F32",
+     "IQ4_XS"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the ik2 engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/ik2/ik2_kernels.cu:8823 block_values / :8834 block_bytes",
+    "include/saguaro/artifact/gguf_reader.hpp:118 block_geometry (the fallback at src/ik2/ik2_main.cu:260)"
+   ]
+  },
+  "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF:IQ3_S": {
+   "repo": "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+   "revision": "8b0c21abbd86a247864dfe7053506a0cd05441bb",
+   "date": "2026-12-22",
+   "license": "apache-2.0",
+   "publisher": "ISTA-DASLab",
+   "gb": 11.43,
+   "files": {
+    "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf": [
+     11425259648,
+     "8a3515374c3cd9b65a1677b17e805bb1e32df8e98756e5f0d2fe1837d62aa4cb"
+    ]
+   },
+   "bpw": 3.5,
+   "score": "99.2% (87.86)",
+   "score_link": "https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF (Results)",
+   "score_note": "AIME25 + GPQA-Diamond + LCB v6; base the released NVFP4/MXFP8 checkpoint.",
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "IQ4_XS",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "BF16",
+     "F32"
+    ],
+    "experts": [
+     "IQ1_S",
+     "IQ2_S",
+     "IQ2_XS",
+     "IQ2_XXS",
+     "IQ3_S",
+     "IQ3_XXS",
+     "IQ4_NL",
+     "Q2_0"
+    ],
+    "head": [
+     "F32",
+     "Q5_K"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the ik2 engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/ik2/ik2_kernels.cu:8823 block_values / :8834 block_bytes",
+    "include/saguaro/artifact/gguf_reader.hpp:118 block_geometry (the fallback at src/ik2/ik2_main.cu:260)"
+   ]
+  },
+  "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF:IQ3_XXS": {
+   "repo": "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+   "revision": "8b0c21abbd86a247864dfe7053506a0cd05441bb",
+   "date": "2026-12-22",
+   "license": "apache-2.0",
+   "publisher": "ISTA-DASLab",
+   "gb": 10.61,
+   "files": {
+    "Inkling-2-Mini-GSQ-RCO-IQ3_XXS.gguf": [
+     10608205952,
+     "f6533d05a0f01d6187160a51dc43e136b39dcc69485c2b819fda7ade0f4611ea"
+    ]
+   },
+   "bpw": 3.25,
+   "score": "97.7% (86.59)",
+   "score_link": "https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF (Results)",
+   "score_note": "AIME25 + GPQA-Diamond + LCB v6; base the released NVFP4/MXFP8 checkpoint.",
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "IQ4_XS",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "BF16",
+     "F32"
+    ],
+    "experts": [
+     "IQ1_S",
+     "IQ2_S",
+     "IQ2_XS",
+     "IQ2_XXS",
+     "IQ3_S",
+     "IQ3_XXS",
+     "IQ4_NL",
+     "Q2_0"
+    ],
+    "head": [
+     "F32",
+     "Q5_K"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the ik2 engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/ik2/ik2_kernels.cu:8823 block_values / :8834 block_bytes",
+    "include/saguaro/artifact/gguf_reader.hpp:118 block_geometry (the fallback at src/ik2/ik2_main.cu:260)"
+   ]
+  },
+  "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF:Q2_K_XL": {
+   "repo": "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+   "revision": "8b0c21abbd86a247864dfe7053506a0cd05441bb",
+   "date": "2026-12-22",
+   "license": "apache-2.0",
+   "publisher": "ISTA-DASLab",
+   "gb": 9.79,
+   "files": {
+    "Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf": [
+     9792516224,
+     "df264db473adf61660f1968726646a73599e295e882d6a120f675363bd8179e0"
+    ]
+   },
+   "bpw": 3.0,
+   "score": "98.0% (86.83)",
+   "score_link": "https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF (Results)",
+   "score_note": "AIME25 + GPQA-Diamond + LCB v6; base the released NVFP4/MXFP8 checkpoint.",
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "IQ4_XS",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "BF16",
+     "F32"
+    ],
+    "experts": [
+     "IQ1_M",
+     "IQ1_S",
+     "IQ2_S",
+     "IQ2_XS",
+     "IQ2_XXS",
+     "IQ3_XXS",
+     "IQ4_NL",
+     "Q2_0"
+    ],
+    "head": [
+     "F32",
+     "Q5_K"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the ik2 engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/ik2/ik2_kernels.cu:8823 block_values / :8834 block_bytes",
+    "include/saguaro/artifact/gguf_reader.hpp:118 block_geometry (the fallback at src/ik2/ik2_main.cu:260)"
+   ]
+  },
+  "unsloth/Inkling-2-Mini-GGUF:UD-IQ1_M": {
+   "repo": "unsloth/Inkling-2-Mini-GGUF",
+   "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+   "date": "2026-11-23",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 8.02,
+   "files": {
+    "Inkling-2-Mini-UD-IQ1_M.gguf": [
+     8024442304,
+     "af7b45e1c0097fb2602d4c69abf72a009cad78e54201da2265853f5ef11a514a"
+    ]
+   },
+   "score": "0.0867, 90.2%",
+   "score_link": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF (the card's KLD table)",
+   "score_note": "Mean KLD against the repo's own UD-Q8_K_XL - the only unsloth repo of ours that prints a per-quant figure in the card.",
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "IQ3_XXS",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "F32",
+     "IQ4_XS"
+    ],
+    "experts": [
+     "F32",
+     "IQ1_S",
+     "IQ2_S",
+     "IQ2_XS",
+     "IQ2_XXS",
+     "NVFP4",
+     "Q2_0"
+    ],
+    "head": [
+     "F32",
+     "IQ4_XS"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the ik2 engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/ik2/ik2_kernels.cu:8823 block_values / :8834 block_bytes",
+    "include/saguaro/artifact/gguf_reader.hpp:118 block_geometry (the fallback at src/ik2/ik2_main.cu:260)"
+   ]
+  },
+  "unsloth/Inkling-2-Mini-GGUF:UD-IQ1_S": {
+   "repo": "unsloth/Inkling-2-Mini-GGUF",
+   "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+   "date": "2026-11-23",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 7.76,
+   "files": {
+    "Inkling-2-Mini-UD-IQ1_S.gguf": [
+     7764293056,
+     "17a7ff34acb0e1fe878309962458e0633172c7f93ffe3b1c4f5f6b317dc317db"
+    ]
+   },
+   "score": "mean KLD 0.0911 vs UD-Q8_K_XL, 89.4% same top token",
+   "score_link": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF (the card's KLD table)",
+   "score_note": "Mean KLD against the repo's own UD-Q8_K_XL - the only unsloth repo of ours that prints a per-quant figure in the card.",
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "IQ3_XXS",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "F32",
+     "IQ4_XS"
+    ],
+    "experts": [
+     "F32",
+     "IQ1_S",
+     "IQ2_S",
+     "IQ2_XS",
+     "IQ2_XXS",
+     "NVFP4",
+     "Q2_0"
+    ],
+    "head": [
+     "F32",
+     "IQ4_XS"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the ik2 engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/ik2/ik2_kernels.cu:8823 block_values / :8834 block_bytes",
+    "include/saguaro/artifact/gguf_reader.hpp:118 block_geometry (the fallback at src/ik2/ik2_main.cu:260)"
+   ]
+  },
+  "unsloth/Inkling-2-Mini-GGUF:UD-IQ2_XXS": {
+   "repo": "unsloth/Inkling-2-Mini-GGUF",
+   "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+   "date": "2026-11-23",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 8.49,
+   "files": {
+    "Inkling-2-Mini-UD-IQ2_XXS.gguf": [
+     8486237632,
+     "2f953a44281cf861b19ccfdb2ce65f7648e1e92bda4af3729893604fd907c544"
+    ]
+   },
+   "score": "0.0726, 90.6%",
+   "score_link": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF (the card's KLD table)",
+   "score_note": "Mean KLD against the repo's own UD-Q8_K_XL - the only unsloth repo of ours that prints a per-quant figure in the card.",
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "IQ3_XXS",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "F32",
+     "IQ4_XS"
+    ],
+    "experts": [
+     "F32",
+     "IQ1_S",
+     "IQ2_S",
+     "IQ2_XS",
+     "IQ2_XXS",
+     "NVFP4",
+     "Q2_0"
+    ],
+    "head": [
+     "F32",
+     "IQ4_XS"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the ik2 engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/ik2/ik2_kernels.cu:8823 block_values / :8834 block_bytes",
+    "include/saguaro/artifact/gguf_reader.hpp:118 block_geometry (the fallback at src/ik2/ik2_main.cu:260)"
+   ]
+  },
+  "unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS": {
+   "repo": "unsloth/Inkling-2-Mini-GGUF",
+   "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+   "date": "2026-11-23",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 11.66,
+   "files": {
+    "Inkling-2-Mini-UD-IQ3_XXS.gguf": [
+     11663310784,
+     "fd9ccedae17c1bb89744612fbb46730b5275f2a342133d0419776bd1ae311657"
+    ]
+   },
+   "score": "0.0269, 94.7%",
+   "score_link": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF (the card's KLD table)",
+   "score_note": "Mean KLD against the repo's own UD-Q8_K_XL - the only unsloth repo of ours that prints a per-quant figure in the card.",
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "F32",
+     "Q4_K"
+    ],
+    "experts": [
+     "F32",
+     "IQ2_S",
+     "IQ2_XS",
+     "IQ2_XXS",
+     "IQ3_XXS",
+     "IQ4_NL",
+     "NVFP4"
+    ],
+    "head": [
+     "F32",
+     "Q5_K"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the ik2 engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/ik2/ik2_kernels.cu:8823 block_values / :8834 block_bytes",
+    "include/saguaro/artifact/gguf_reader.hpp:118 block_geometry (the fallback at src/ik2/ik2_main.cu:260)"
+   ]
+  },
+  "unsloth/Inkling-2-Mini-GGUF:UD-IQ4_XS": {
+   "repo": "unsloth/Inkling-2-Mini-GGUF",
+   "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+   "date": "2026-11-23",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 15.73,
+   "files": {
+    "Inkling-2-Mini-UD-IQ4_XS.gguf": [
+     15733756512,
+     "374970bf6f151fc50da49419751c3e77b82e373a3b9445ded617bd386cd12163"
+    ]
+   },
+   "score": "0.0109, 97.7%",
+   "score_link": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF (the card's KLD table)",
+   "score_note": "Mean KLD against the repo's own UD-Q8_K_XL - the only unsloth repo of ours that prints a per-quant figure in the card.",
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "F32",
+     "Q8_0"
+    ],
+    "experts": [
+     "F32",
+     "IQ4_NL",
+     "IQ4_XS",
+     "NVFP4",
+     "Q4_K",
+     "Q5_0",
+     "Q5_K"
+    ],
+    "head": [
+     "F32",
+     "Q6_K"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the ik2 engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/ik2/ik2_kernels.cu:8823 block_values / :8834 block_bytes",
+    "include/saguaro/artifact/gguf_reader.hpp:118 block_geometry (the fallback at src/ik2/ik2_main.cu:260)"
+   ]
+  },
+  "unsloth/Inkling-2-Mini-GGUF:UD-Q2_K_XL": {
+   "repo": "unsloth/Inkling-2-Mini-GGUF",
+   "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+   "date": "2026-11-23",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 9.14,
+   "files": {
+    "Inkling-2-Mini-UD-Q2_K_XL.gguf": [
+     9138716608,
+     "b42841608ea380ddde5a3f1125081357128a3c71b80d006246de4e31292fc6c1"
+    ]
+   },
+   "score": "0.0595, 91.6%",
+   "score_link": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF (the card's KLD table)",
+   "score_note": "Mean KLD against the repo's own UD-Q8_K_XL - the only unsloth repo of ours that prints a per-quant figure in the card.",
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "IQ3_XXS",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "F32",
+     "IQ4_XS"
+    ],
+    "experts": [
+     "F32",
+     "IQ1_S",
+     "IQ2_S",
+     "IQ2_XS",
+     "IQ2_XXS",
+     "MXFP4",
+     "NVFP4",
+     "Q2_0"
+    ],
+    "head": [
+     "F32",
+     "Q4_K"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the ik2 engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/ik2/ik2_kernels.cu:8823 block_values / :8834 block_bytes",
+    "include/saguaro/artifact/gguf_reader.hpp:118 block_geometry (the fallback at src/ik2/ik2_main.cu:260)"
+   ]
+  },
+  "unsloth/Inkling-2-Mini-GGUF:UD-Q3_K_XL": {
+   "repo": "unsloth/Inkling-2-Mini-GGUF",
+   "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+   "date": "2026-11-23",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 13.63,
+   "files": {
+    "Inkling-2-Mini-UD-Q3_K_XL.gguf": [
+     13631779296,
+     "e2d03e8c92ac21cff0e3309b95f40dfd27d1825184f0d2bc09db249797273639"
+    ]
+   },
+   "score": "0.0174, 96.3%",
+   "score_link": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF (the card's KLD table)",
+   "score_note": "Mean KLD against the repo's own UD-Q8_K_XL - the only unsloth repo of ours that prints a per-quant figure in the card.",
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "F32",
+     "Q5_K"
+    ],
+    "experts": [
+     "F32",
+     "IQ2_S",
+     "IQ2_XS",
+     "IQ3_S",
+     "IQ3_XXS",
+     "IQ4_NL",
+     "NVFP4",
+     "Q3_K"
+    ],
+    "head": [
+     "F32",
+     "Q5_K"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the ik2 engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/ik2/ik2_kernels.cu:8823 block_values / :8834 block_bytes",
+    "include/saguaro/artifact/gguf_reader.hpp:118 block_geometry (the fallback at src/ik2/ik2_main.cu:260)"
+   ]
+  },
+  "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M": {
+   "repo": "unsloth/Inkling-2-Mini-GGUF",
+   "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+   "date": "2026-11-23",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 16.61,
+   "files": {
+    "Inkling-2-Mini-UD-Q4_K_M.gguf": [
+     16610544608,
+     "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae"
+    ]
+   },
+   "score": "0.0108, 97.9%",
+   "score_link": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF (the card's KLD table)",
+   "score_note": "Mean KLD against the repo's own UD-Q8_K_XL - the only unsloth repo of ours that prints a per-quant figure in the card.",
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q8_0"
+    ],
+    "embedding": [
+     "F32",
+     "Q8_0"
+    ],
+    "experts": [
+     "F32",
+     "NVFP4",
+     "Q5_K",
+     "Q8_0"
+    ],
+    "head": [
+     "F32",
+     "Q8_0"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the ik2 engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/ik2/ik2_kernels.cu:8823 block_values / :8834 block_bytes",
+    "include/saguaro/artifact/gguf_reader.hpp:118 block_geometry (the fallback at src/ik2/ik2_main.cu:260)"
+   ]
+  },
+  "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_XL": {
+   "repo": "unsloth/Inkling-2-Mini-GGUF",
+   "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+   "date": "2026-11-23",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 17.63,
+   "files": {
+    "Inkling-2-Mini-UD-Q4_K_XL.gguf": [
+     17629760736,
+     "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3"
+    ]
+   },
+   "score": "0.0107, 98.0%",
+   "score_link": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF (the card's KLD table)",
+   "score_note": "Mean KLD against the repo's own UD-Q8_K_XL - the only unsloth repo of ours that prints a per-quant figure in the card.",
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q8_0"
+    ],
+    "embedding": [
+     "F32",
+     "Q8_0"
+    ],
+    "experts": [
+     "F32",
+     "NVFP4",
+     "Q8_0"
+    ],
+    "head": [
+     "F32",
+     "Q8_0"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the ik2 engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/ik2/ik2_kernels.cu:8823 block_values / :8834 block_bytes",
+    "include/saguaro/artifact/gguf_reader.hpp:118 block_geometry (the fallback at src/ik2/ik2_main.cu:260)"
+   ]
+  },
+  "unsloth/Inkling-2-Mini-GGUF:UD-Q8_K_XL": {
+   "repo": "unsloth/Inkling-2-Mini-GGUF",
+   "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
+   "date": "2026-11-23",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 22.87,
+   "files": {
+    "Inkling-2-Mini-UD-Q8_K_XL.gguf": [
+     22867452896,
+     "2da51788d43a17e1f033bec420fa83ba9cb87ac1f0130dc9135a4d2ed2678b68"
+    ]
+   },
+   "score": "the reference",
+   "score_link": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF (the card's KLD table)",
+   "score_note": "Mean KLD against the repo's own UD-Q8_K_XL - the only unsloth repo of ours that prints a per-quant figure in the card.",
+   "types": {
+    "attention": [
+     "BF16",
+     "F32"
+    ],
+    "embedding": [
+     "BF16",
+     "F32"
+    ],
+    "experts": [
+     "BF16",
+     "F32",
+     "NVFP4"
+    ],
+    "head": [
+     "BF16",
+     "F32"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the ik2 engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/ik2/ik2_kernels.cu:8823 block_values / :8834 block_bytes",
+    "include/saguaro/artifact/gguf_reader.hpp:118 block_geometry (the fallback at src/ik2/ik2_main.cu:260)"
+   ]
+  }
+ },
+ "companions": {
+  "drafter": {
+   "files": {
+    "dspark-Inkling-2-Mini-BF16.gguf": [
+     749372160,
+     "04bc541efc0d0f2088838d827f38df2c22fcfea74aa860eb0d8d4153993f18ae"
+    ],
+    "dspark-Inkling-2-Mini-Q8_0.gguf": [
+     503889952,
+     "3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0"
+    ],
+    "Mainline_Support/dspark-Inkling-2-Mini-Q8_0.gguf_file": [
+     503889952,
+     "3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0"
+    ],
+    "Old_Support/dspark-Inkling-2-Mini-BF16.gguf_file": [
+     647792800,
+     "b8985695c949a4e3270666b44b65959a8c3a599c6e599e0e3e5028f8c217f7b2"
+    ],
+    "Old_Support/dspark-Inkling-2-Mini-Q8_0.gguf_file": [
+     402278560,
+     "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773"
+    ],
+    "dspark-Inkling-2-Mini-Q8_0_Old.gguf": [
+     402278560,
+     "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773"
+    ],
+    "dspark/dspark-Inkling-2-Mini-BF16-mainline.gguf_file": [
+     749371936,
+     "dba3d73cd7cb342460e0c12f3d46f29eb4641ad13b87526b8f262a5fa2cd157b"
+    ],
+    "dspark/dspark-Inkling-2-Mini-BF16.gguf": [
+     647792800,
+     "b8985695c949a4e3270666b44b65959a8c3a599c6e599e0e3e5028f8c217f7b2"
+    ]
+   }
+  },
+  "imatrix": {
+   "files": {
+    "imatrix_unsloth.gguf_file": [
+     45380640,
+     "6f5364dd452a2c0bf4ee17f039ae3c06667c7eb34679053347e1449d67b8c44b"
+    ]
+   }
+  },
+  "mmproj": {
+   "files": {
+    "mmproj-Inkling-2-Mini-BF16.gguf": [
+     641806176,
+     "4f8608d079a581c585b502b456630d935066e2382c53aa4b2aef0a231505b4ba"
+    ],
+    "Old_Support/mmproj-BF16.gguf_file": [
+     641805760,
+     "2c165c78790e78a3f45a2d1e9e931083e52ee69d45ff2a0dc9c281fdf1a666e7"
+    ],
+    "Old_Support/mmproj-F16.gguf_file": [
+     639348160,
+     "3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f"
+    ],
+    "Old_Support/mmproj-F32.gguf_file": [
+     1273048512,
+     "fa6f2478812f33876e279b6fe8e9f00ea5ff4e9db40868c98c0a39277a439e25"
+    ],
+    "mmproj-BF16.gguf": [
+     641805760,
+     "2c165c78790e78a3f45a2d1e9e931083e52ee69d45ff2a0dc9c281fdf1a666e7"
+    ],
+    "mmproj-F16.gguf": [
+     639348160,
+     "3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f"
+    ],
+    "mmproj-F32.gguf": [
+     1273048512,
+     "fa6f2478812f33876e279b6fe8e9f00ea5ff4e9db40868c98c0a39277a439e25"
+    ]
+   }
+  },
+  "sidecar": {
+   "files": {
+    "Mainline_Support/Inkling-2-Mini-UD-IQ1_M.gguf_file": [
+     8024442304,
+     "af7b45e1c0097fb2602d4c69abf72a009cad78e54201da2265853f5ef11a514a"
+    ],
+    "Mainline_Support/Inkling-2-Mini-UD-IQ1_S.gguf_file": [
+     7764293056,
+     "17a7ff34acb0e1fe878309962458e0633172c7f93ffe3b1c4f5f6b317dc317db"
+    ],
+    "Mainline_Support/Inkling-2-Mini-UD-IQ2_XXS.gguf_file": [
+     8486237632,
+     "2f953a44281cf861b19ccfdb2ce65f7648e1e92bda4af3729893604fd907c544"
+    ],
+    "Mainline_Support/Inkling-2-Mini-UD-IQ3_XXS.gguf_file": [
+     11663310784,
+     "fd9ccedae17c1bb89744612fbb46730b5275f2a342133d0419776bd1ae311657"
+    ],
+    "Mainline_Support/Inkling-2-Mini-UD-IQ4_XS.gguf_file": [
+     15733756512,
+     "374970bf6f151fc50da49419751c3e77b82e373a3b9445ded617bd386cd12163"
+    ],
+    "Mainline_Support/Inkling-2-Mini-UD-Q2_K_XL.gguf_file": [
+     9138716608,
+     "b42841608ea380ddde5a3f1125081357128a3c71b80d006246de4e31292fc6c1"
+    ],
+    "Mainline_Support/Inkling-2-Mini-UD-Q3_K_XL.gguf_file": [
+     13631779296,
+     "e2d03e8c92ac21cff0e3309b95f40dfd27d1825184f0d2bc09db249797273639"
+    ],
+    "Mainline_Support/Inkling-2-Mini-UD-Q4_K_M.gguf_file": [
+     16610544608,
+     "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae"
+    ],
+    "Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf_file": [
+     17629760736,
+     "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3"
+    ],
+    "Mainline_Support/Inkling-2-Mini-UD-Q8_K_XL.gguf_file": [
+     22867452896,
+     "2da51788d43a17e1f033bec420fa83ba9cb87ac1f0130dc9135a4d2ed2678b68"
+    ],
+    "Old_Support/Inkling-2-Mini-UD-IQ1_M.gguf_file": [
+     8024441024,
+     "544e0b2412ba2392272b0510b0c8f53a1ab872b73c2ba4f7488de0d5d61467d9"
+    ],
+    "Old_Support/Inkling-2-Mini-UD-IQ1_S.gguf_file": [
+     7764291776,
+     "c09c028b050c108624682baeb28ac6e0cdb936af021ac637c8c3609f923ea4b8"
+    ],
+    "Old_Support/Inkling-2-Mini-UD-IQ2_XXS.gguf_file": [
+     8486236352,
+     "4fe958f73a667d8082f911a4347e52bc34696a7816cf3d5b9f7c8a81d5c5ceaa"
+    ],
+    "Old_Support/Inkling-2-Mini-UD-IQ3_XXS.gguf_file": [
+     11663309504,
+     "bd7ef0865adf119b5183e45e741c629bafa649769b33b5ebf689bb4bcc4690d6"
+    ],
+    "Old_Support/Inkling-2-Mini-UD-IQ4_XS.gguf_file": [
+     15733755232,
+     "a861d21e7c6d7bc69d8cdcdfb9eb195fd37ef1cd2ab31499db61cd7d30d9b3a1"
+    ],
+    "Old_Support/Inkling-2-Mini-UD-Q2_K_XL.gguf_file": [
+     9138715328,
+     "20292e8142b69535ca88a5d04439d0fdeb4dc698d44c002dca706dcf92901441"
+    ],
+    "Old_Support/Inkling-2-Mini-UD-Q3_K_XL.gguf_file": [
+     13631778016,
+     "f72f396d1b479b14d76346df80baa449c8b1f399653bff38fa4764b359a40048"
+    ],
+    "Old_Support/Inkling-2-Mini-UD-Q4_K_M.gguf_file": [
+     16610543328,
+     "f90c5a4df44d335ac9f9eea2a15c31d6c5a377b1b3cd9ff7fc2cf123f3cdf7e1"
+    ],
+    "Old_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf_file": [
+     17629759456,
+     "e62d463c135ffe283df8d94b279a96ca145ac128b52ce854478613045bf4de15"
+    ],
+    "Old_Support/Inkling-2-Mini-UD-Q8_K_XL.gguf_file": [
+     22867451616,
+     "dfb04bf37bee457f98800989dedf93ec442ede8636dbea9433992f1e527e9a41"
+    ]
+   }
+  },
+  "aux": {
+   "_": "the repo's own text files (the RCO allocations, the kept-experts lists, the MTP patch): not in LFS, so the API carries no sha256 for them - the hash here is the git blob's sha1, and the revision pins them as much as a sha256 would",
+   "files": {
+    "tensor-allocation/Inkling-2-Mini-GSQ-RCO-IQ2_S.rco-allocation.txt": [
+     23542,
+     "d0f8907672770f67d77b4d6c78aba5e147b692d5"
+    ],
+    "tensor-allocation/Inkling-2-Mini-GSQ-RCO-IQ3_S.rco-allocation.txt": [
+     23490,
+     "13925e5034cbb2d5a1e7fc00394d2f5e41bf3fc5"
+    ],
+    "tensor-allocation/Inkling-2-Mini-GSQ-RCO-IQ3_XXS.rco-allocation.txt": [
+     23537,
+     "83bca05a5e5333b0e1e4a389eabbc8e499854310"
+    ],
+    "tensor-allocation/Inkling-2-Mini-GSQ-RCO-Q2_K_XL.rco-allocation.txt": [
+     23537,
+     "7a16ee1019b7b03f8e3efca43f4a105c0f75d6a5"
+    ],
+    "unsloth_alternates.json": [
+     1339,
+     "6f3578dfbda7a7d51c92f4860cd73615a3cc401d"
+    ]
+   }
+  }
+ }
+}

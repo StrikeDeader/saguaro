@@ -1,0 +1,1035 @@
+{
+ "_": "PLAN-all-quants-catalog-141 (ref/D-068.md): every GGUF unsloth and ISTA-DASLab publish of GLM-5.3-Flash, pinned by Hugging Face revision and sha256, with the weight types each file's own header carries and what our engine runs today on each backend. Nothing here is offered in the setup and no default changed. The types are read from the shards' GGUF headers by HTTP range (no model downloaded); \"runs\" is the gate named in each entry's \"gate\" - a type that gate does not name is \"no\" for it, and \"unknown\" is a backend whose gate was not read in this run.",
+ "family": "glm",
+ "model": "GLM-5.3-Flash",
+ "engine": {
+  "target": "maya",
+  "exe": "saguaro-glm",
+  "planner": false
+ },
+ "backends": [
+  "cuda",
+  "hip",
+  "metal"
+ ],
+ "source": {
+  "where": "the Hugging Face API (repo metadata, tree sizes and siblings[].lfs.sha256) and HTTP range reads of the GGUF headers",
+  "date": "2026-12-24",
+  "note": "no model was downloaded; every sha256 is the API's siblings[].lfs.sha256 for the pinned revision"
+ },
+ "quants": {
+  "unsloth/GLM-5.3-Flash-GGUF:BF16": {
+   "repo": "unsloth/GLM-5.3-Flash-GGUF",
+   "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+   "date": "2026-10-05",
+   "license": "mit",
+   "publisher": "unsloth",
+   "gb": 641.64,
+   "files": {
+    "BF16/GLM-5.3-Flash-BF16-00001-of-00014.gguf": [
+     9429728,
+     "95a1129a1a92d08b9fdd6d19cb5967bbe8c78f6d4a8bcf806970a18716b0d6ce"
+    ],
+    "BF16/GLM-5.3-Flash-BF16-00002-of-00014.gguf": [
+     48155668736,
+     "9cc585be519911723528aee146812057663d062eac6d7bae6e06cdaec6e989aa"
+    ],
+    "BF16/GLM-5.3-Flash-BF16-00003-of-00014.gguf": [
+     49289812544,
+     "2e2042b9ced18a23ea1debba8d77a16f654459260aa979911750e5ac069cf002"
+    ],
+    "BF16/GLM-5.3-Flash-BF16-00004-of-00014.gguf": [
+     49315393792,
+     "9ee483074b94e2a2a36205f01bb681a0537c7a44baf52e6fba32ec82e3fe1ac8"
+    ],
+    "BF16/GLM-5.3-Flash-BF16-00005-of-00014.gguf": [
+     49998245760,
+     "df779fcbd5c7e58dfdda6769c60a9bf86fd038b290d19df1841e7138c30a5831"
+    ],
+    "BF16/GLM-5.3-Flash-BF16-00006-of-00014.gguf": [
+     49492991520,
+     "06c35b31c602a1f1f113cd009a139570972b7a2143aff5aef27247a8a9242a34"
+    ],
+    "BF16/GLM-5.3-Flash-BF16-00007-of-00014.gguf": [
+     49289812544,
+     "48d497ce1bbb5f72967d2e560528e79d72db60c34b57194bfc711ae9b6ceb4b0"
+    ],
+    "BF16/GLM-5.3-Flash-BF16-00008-of-00014.gguf": [
+     49596568192,
+     "219e96d774f81042dfdc9a1742b43fe0f6ce888d2db1cda1c2f8950f81921815"
+    ],
+    "BF16/GLM-5.3-Flash-BF16-00009-of-00014.gguf": [
+     49315393792,
+     "01deeaa4f6cdbdfa3be4aa414dff46a001956ef2fd027d22e0ae8c31ed500962"
+    ],
+    "BF16/GLM-5.3-Flash-BF16-00010-of-00014.gguf": [
+     49289812544,
+     "8ae81821be0cdec5ae7fe952fdade3617a6e476eda47c013fa6dc66d7b514868"
+    ],
+    "BF16/GLM-5.3-Flash-BF16-00011-of-00014.gguf": [
+     49622149440,
+     "bae93e277539b6a2f8fae2bedfe45e943d51eec3a8533203203f6359ed829ec8"
+    ],
+    "BF16/GLM-5.3-Flash-BF16-00012-of-00014.gguf": [
+     49289812544,
+     "4d3cb10c7daa4be17ed9ecc866bb0ff482f210de6061f67193e9a1acd5410f94"
+    ],
+    "BF16/GLM-5.3-Flash-BF16-00013-of-00014.gguf": [
+     49355397280,
+     "fbf5c3a84f5eda926235e9aca02873d555e1eefee4a8eacdd92c18179211012d"
+    ],
+    "BF16/GLM-5.3-Flash-BF16-00014-of-00014.gguf": [
+     49620575872,
+     "15e05268e702f6539dd7b0fc592242b5c0b3c2122dc40c5821d92ba16c6fb795"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32"
+    ],
+    "dense": [
+     "BF16"
+    ],
+    "embedding": [
+     "BF16"
+    ],
+    "experts": [
+     "BF16"
+    ],
+    "head": [
+     "BF16",
+     "F32"
+    ],
+    "mtp": [
+     "BF16",
+     "F32"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "no",
+    "hip": "no",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cuda: experts down BF16",
+    "cuda: experts gate/up BF16",
+    "hip: experts down BF16",
+    "hip: experts gate/up BF16",
+    "metal: the glm engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/kernels/cuda/glm_fast.cu:5508 moe_supported (experts)",
+    "src/kernels/cuda/glm_fast.cu:5485 mv_type_ok (the dense matrices)"
+   ],
+   "note": "GLM has a second path: SAGUARO_GLM_SLOW=1 runs the correctness-first reference (src/core/glm_model.cu:1825, :3511), which does not call moe_supported - its expert formats go through maya::kernels::cpu::native_fmt (src/kernels/cpu/native_expert.cpp:206), which takes any ggml type ggml-cpu has a vec_dot and an activation from_float for. The types this entry is refused on satisfy that condition, so the fast path's 'no' is not necessarily a refusal outright; whether the reference path loads a GGUF's experts through native_fmt was not verified in this run, and the verdict is left at 'no' rather than guessed at"
+  },
+  "unsloth/GLM-5.3-Flash-GGUF:Q8_0": {
+   "repo": "unsloth/GLM-5.3-Flash-GGUF",
+   "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+   "date": "2026-10-05",
+   "license": "mit",
+   "publisher": "unsloth",
+   "gb": 340.98,
+   "files": {
+    "Q8_0/GLM-5.3-Flash-Q8_0-00001-of-00008.gguf": [
+     9429984,
+     "5dc239a59cbd2d3b9d90b647cf697b80c0f4101bfaa2280b3102156e94a24ccf"
+    ],
+    "Q8_0/GLM-5.3-Flash-Q8_0-00002-of-00008.gguf": [
+     49665857344,
+     "8aabbbc0a92c551894f62a0737b433c9fad60a94baaa61e669f96329bb1d88a6"
+    ],
+    "Q8_0/GLM-5.3-Flash-Q8_0-00003-of-00008.gguf": [
+     49822821280,
+     "7b50941b404fed3413be4e0ca52af43e79113e4b3e2c940d1f4cdf74e95ebb39"
+    ],
+    "Q8_0/GLM-5.3-Flash-Q8_0-00004-of-00008.gguf": [
+     49849652064,
+     "ff27fb4536d524cae687c4fb88dfa1b43a8ee0b4256e55304f95dc1aa38e8b81"
+    ],
+    "Q8_0/GLM-5.3-Flash-Q8_0-00005-of-00008.gguf": [
+     49974608352,
+     "c088636854c5da312e44a7be4195cd765dd9eb6339d7b014d1da4192851a9b5b"
+    ],
+    "Q8_0/GLM-5.3-Flash-Q8_0-00006-of-00008.gguf": [
+     49840638624,
+     "4bece55cb9e98720f3ef2e1e9683983aeced77434dbcd54584c0b7c80a2e95cb"
+    ],
+    "Q8_0/GLM-5.3-Flash-Q8_0-00007-of-00008.gguf": [
+     49831834720,
+     "a9f792204b0b58155e6092f9a4160a0659fcdc98a1c126e563ecc3cd02ad68ad"
+    ],
+    "Q8_0/GLM-5.3-Flash-Q8_0-00008-of-00008.gguf": [
+     41987123840,
+     "a6cb6887c0047653f08c0ab6e564972451d9511322202970f7052e36052aefd6"
+    ]
+   },
+   "types": {
+    "attention": [
+     "F32",
+     "Q8_0"
+    ],
+    "dense": [
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q8_0"
+    ],
+    "experts": [
+     "Q8_0"
+    ],
+    "head": [
+     "F32",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q8_0"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the glm engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/kernels/cuda/glm_fast.cu:5508 moe_supported (experts)",
+    "src/kernels/cuda/glm_fast.cu:5485 mv_type_ok (the dense matrices)"
+   ]
+  },
+  "unsloth/GLM-5.3-Flash-GGUF:UD-IQ1_M": {
+   "repo": "unsloth/GLM-5.3-Flash-GGUF",
+   "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+   "date": "2026-10-05",
+   "license": "mit",
+   "publisher": "unsloth",
+   "gb": 97.58,
+   "files": {
+    "UD-IQ1_M/GLM-5.3-Flash-UD-IQ1_M-00001-of-00003.gguf": [
+     9429984,
+     "a3f31b5ba1ecc620a7c2088c30eb830c488453932f3e9e530777efb5980b0ef7"
+    ],
+    "UD-IQ1_M/GLM-5.3-Flash-UD-IQ1_M-00002-of-00003.gguf": [
+     49996246592,
+     "6bcfc2210cced11cede6cd6ce4ac3368c0b1ab52d6fc3e40f2a3f310f0614001"
+    ],
+    "UD-IQ1_M/GLM-5.3-Flash-UD-IQ1_M-00003-of-00003.gguf": [
+     47573668096,
+     "07e252723e988154340414ebd6857051179f69eb25112ad75122d4230ccfc6f7"
+    ]
+   },
+   "types": {
+    "attention": [
+     "F32",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q4_K"
+    ],
+    "experts": [
+     "IQ1_M",
+     "IQ2_XXS",
+     "IQ3_XXS",
+     "IQ4_XS",
+     "Q2_K",
+     "Q3_K"
+    ],
+    "head": [
+     "F32",
+     "Q4_K"
+    ],
+    "mtp": [
+     "F32",
+     "Q8_0"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the glm engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/kernels/cuda/glm_fast.cu:5508 moe_supported (experts)",
+    "src/kernels/cuda/glm_fast.cu:5485 mv_type_ok (the dense matrices)"
+   ]
+  },
+  "unsloth/GLM-5.3-Flash-GGUF:UD-IQ1_S": {
+   "repo": "unsloth/GLM-5.3-Flash-GGUF",
+   "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+   "date": "2026-10-05",
+   "license": "mit",
+   "publisher": "unsloth",
+   "gb": 93.09,
+   "files": {
+    "UD-IQ1_S/GLM-5.3-Flash-UD-IQ1_S-00001-of-00003.gguf": [
+     9429984,
+     "909a8a2dedb493c5a694facfd1e0e9a3309ac66fbb9d270c024ff5d12e0d565f"
+    ],
+    "UD-IQ1_S/GLM-5.3-Flash-UD-IQ1_S-00002-of-00003.gguf": [
+     49621122496,
+     "b99c4dd929601884ff95d9ddeb581a5ef93fd281c37c162e48b2981bf23c0830"
+    ],
+    "UD-IQ1_S/GLM-5.3-Flash-UD-IQ1_S-00003-of-00003.gguf": [
+     43456692608,
+     "9bb0ff754968d588793d795c715cc2a7d5292280ff9d0df46b7e1edd57da34a1"
+    ]
+   },
+   "types": {
+    "attention": [
+     "F32",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q4_K"
+    ],
+    "experts": [
+     "IQ1_S",
+     "IQ2_XXS",
+     "IQ3_XXS",
+     "IQ4_XS",
+     "Q2_K",
+     "Q3_K"
+    ],
+    "head": [
+     "F32",
+     "Q4_K"
+    ],
+    "mtp": [
+     "F32",
+     "Q8_0"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the glm engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/kernels/cuda/glm_fast.cu:5508 moe_supported (experts)",
+    "src/kernels/cuda/glm_fast.cu:5485 mv_type_ok (the dense matrices)"
+   ]
+  },
+  "unsloth/GLM-5.3-Flash-GGUF:UD-IQ2_XXS": {
+   "repo": "unsloth/GLM-5.3-Flash-GGUF",
+   "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+   "date": "2026-10-05",
+   "license": "mit",
+   "publisher": "unsloth",
+   "gb": 101.84,
+   "files": {
+    "UD-IQ2_XXS/GLM-5.3-Flash-UD-IQ2_XXS-00001-of-00004.gguf": [
+     9429984,
+     "337870cefce5fb34b2aa3ade54a0fbf61676697f7f9a906670c20edde74561f4"
+    ],
+    "UD-IQ2_XXS/GLM-5.3-Flash-UD-IQ2_XXS-00002-of-00004.gguf": [
+     49896298080,
+     "d51a3d9ca05022d53e71753df75ee64ed5fd4e47655650ae023e9717b3ec158d"
+    ],
+    "UD-IQ2_XXS/GLM-5.3-Flash-UD-IQ2_XXS-00003-of-00004.gguf": [
+     49248507840,
+     "89180f13784dc1128586b98adf1ca876279881a20bc4f01747703ce352563372"
+    ],
+    "UD-IQ2_XXS/GLM-5.3-Flash-UD-IQ2_XXS-00004-of-00004.gguf": [
+     2690716000,
+     "9e0ef47daa1fdffce3cf2ac1594ce4634d176ad018be6e692729757f38d5fbf6"
+    ]
+   },
+   "types": {
+    "attention": [
+     "F32",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q4_K"
+    ],
+    "experts": [
+     "IQ2_S",
+     "IQ2_XXS",
+     "IQ3_XXS",
+     "IQ4_XS",
+     "Q2_K",
+     "Q3_K"
+    ],
+    "head": [
+     "F32",
+     "Q4_K"
+    ],
+    "mtp": [
+     "F32",
+     "Q8_0"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the glm engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/kernels/cuda/glm_fast.cu:5508 moe_supported (experts)",
+    "src/kernels/cuda/glm_fast.cu:5485 mv_type_ok (the dense matrices)"
+   ]
+  },
+  "unsloth/GLM-5.3-Flash-GGUF:UD-IQ3_XXS": {
+   "repo": "unsloth/GLM-5.3-Flash-GGUF",
+   "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+   "date": "2026-10-05",
+   "license": "mit",
+   "publisher": "unsloth",
+   "gb": 120.37,
+   "files": {
+    "UD-IQ3_XXS/GLM-5.3-Flash-UD-IQ3_XXS-00001-of-00004.gguf": [
+     9429984,
+     "632f4fabe03ea73d20c299c8ef00c4a16e47dd9ab3f1750a8585b92eb70dfa74"
+    ],
+    "UD-IQ3_XXS/GLM-5.3-Flash-UD-IQ3_XXS-00002-of-00004.gguf": [
+     49261511584,
+     "a4dba331fe92ffbd71317839cc1452c57f0b5b3f971a9e96ee5107f9a615cdac"
+    ],
+    "UD-IQ3_XXS/GLM-5.3-Flash-UD-IQ3_XXS-00003-of-00004.gguf": [
+     49075832480,
+     "5b728b5b263c662201ef4a4a2b12fb509fe230d012418d0ed37c220a8a5aa230"
+    ],
+    "UD-IQ3_XXS/GLM-5.3-Flash-UD-IQ3_XXS-00004-of-00004.gguf": [
+     22020797792,
+     "4b6d16e0d1381e1b4b7eeb6c9799671bf98153a995be12e75e3da93cd97981d2"
+    ]
+   },
+   "types": {
+    "attention": [
+     "F32",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q6_K"
+    ],
+    "experts": [
+     "IQ2_S",
+     "IQ3_S",
+     "IQ4_XS",
+     "Q2_K",
+     "Q3_K"
+    ],
+    "head": [
+     "F32",
+     "Q6_K"
+    ],
+    "mtp": [
+     "F32",
+     "Q8_0"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the glm engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/kernels/cuda/glm_fast.cu:5508 moe_supported (experts)",
+    "src/kernels/cuda/glm_fast.cu:5485 mv_type_ok (the dense matrices)"
+   ]
+  },
+  "unsloth/GLM-5.3-Flash-GGUF:UD-IQ4_XS": {
+   "repo": "unsloth/GLM-5.3-Flash-GGUF",
+   "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+   "date": "2026-10-05",
+   "license": "mit",
+   "publisher": "unsloth",
+   "gb": 156.82,
+   "files": {
+    "UD-IQ4_XS/GLM-5.3-Flash-UD-IQ4_XS-00001-of-00005.gguf": [
+     9429984,
+     "c2f3b6ab98d3df844f322ea376059202d2eaeedcee1f0eff455345b86a137dbd"
+    ],
+    "UD-IQ4_XS/GLM-5.3-Flash-UD-IQ4_XS-00002-of-00005.gguf": [
+     49989334176,
+     "7d64cf0395672c4322012841abec502ea7e20518299bb5e3069003f06f9e6de9"
+    ],
+    "UD-IQ4_XS/GLM-5.3-Flash-UD-IQ4_XS-00003-of-00005.gguf": [
+     49607025280,
+     "7c2c63c9c30f8060428fdf2ac935dbf2ee9ad8f771d62b6ae47a7f7f2c1520e7"
+    ],
+    "UD-IQ4_XS/GLM-5.3-Flash-UD-IQ4_XS-00004-of-00005.gguf": [
+     49486530144,
+     "06c90f191871317c92dd9d25a353b687aed44c50f3ac6c713e9fe410bc2d26dd"
+    ],
+    "UD-IQ4_XS/GLM-5.3-Flash-UD-IQ4_XS-00005-of-00005.gguf": [
+     7729791616,
+     "66ebf9ec85e04d3f44af674ae4f694acbc89cc53db75e42f2f4d3646bf321c0d"
+    ]
+   },
+   "types": {
+    "attention": [
+     "F32",
+     "Q8_0"
+    ],
+    "dense": [
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q8_0"
+    ],
+    "experts": [
+     "IQ3_S",
+     "IQ4_XS",
+     "Q3_K",
+     "Q4_K",
+     "Q6_K"
+    ],
+    "head": [
+     "F32",
+     "Q6_K"
+    ],
+    "mtp": [
+     "F32",
+     "Q8_0"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the glm engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/kernels/cuda/glm_fast.cu:5508 moe_supported (experts)",
+    "src/kernels/cuda/glm_fast.cu:5485 mv_type_ok (the dense matrices)"
+   ]
+  },
+  "unsloth/GLM-5.3-Flash-GGUF:UD-Q2_K_XL": {
+   "repo": "unsloth/GLM-5.3-Flash-GGUF",
+   "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+   "date": "2026-10-05",
+   "license": "mit",
+   "publisher": "unsloth",
+   "gb": 108.72,
+   "files": {
+    "UD-Q2_K_XL/GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00004.gguf": [
+     9429984,
+     "2f32eba33ebc75a715e9c85a010faac4c67542e38e8970bd961d544bfe815f9e"
+    ],
+    "UD-Q2_K_XL/GLM-5.3-Flash-UD-Q2_K_XL-00002-of-00004.gguf": [
+     49294975936,
+     "f4a9e1ab13d5d9620f5590c9a4aba4c169e6707a1554f3be3fe3112f80a66825"
+    ],
+    "UD-Q2_K_XL/GLM-5.3-Flash-UD-Q2_K_XL-00003-of-00004.gguf": [
+     49949266048,
+     "330a8ad76c787b3ab6df062dd30abea7aafe6a0e3d5860e8720dfa4abb2434a5"
+    ],
+    "UD-Q2_K_XL/GLM-5.3-Flash-UD-Q2_K_XL-00004-of-00004.gguf": [
+     9466399584,
+     "5c294f42edc5d69cf00a79ab444e61f0742e9933105fc5c85f97da54dab8946f"
+    ]
+   },
+   "types": {
+    "attention": [
+     "F32",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q5_K"
+    ],
+    "experts": [
+     "IQ2_XS",
+     "IQ3_XXS",
+     "IQ4_XS",
+     "Q2_K",
+     "Q3_K"
+    ],
+    "head": [
+     "F32",
+     "Q4_K"
+    ],
+    "mtp": [
+     "F32",
+     "Q8_0"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the glm engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/kernels/cuda/glm_fast.cu:5508 moe_supported (experts)",
+    "src/kernels/cuda/glm_fast.cu:5485 mv_type_ok (the dense matrices)"
+   ]
+  },
+  "unsloth/GLM-5.3-Flash-GGUF:UD-Q3_K_XL": {
+   "repo": "unsloth/GLM-5.3-Flash-GGUF",
+   "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+   "date": "2026-10-05",
+   "license": "mit",
+   "publisher": "unsloth",
+   "gb": 147.54,
+   "files": {
+    "UD-Q3_K_XL/GLM-5.3-Flash-UD-Q3_K_XL-00001-of-00004.gguf": [
+     9429984,
+     "be89305a221c1449cf9a5a84b5c492520a7fb23a3af1b2178a20ecf0b6ecae76"
+    ],
+    "UD-Q3_K_XL/GLM-5.3-Flash-UD-Q3_K_XL-00002-of-00004.gguf": [
+     49609243584,
+     "310b5bef056c5cc61d98e1845feac97e35d0a5aa412fca354b6cd597d66b486e"
+    ],
+    "UD-Q3_K_XL/GLM-5.3-Flash-UD-Q3_K_XL-00003-of-00004.gguf": [
+     49623486016,
+     "eacaab11505a25f00e78b4dce64795cc38bc25839372ec586745af0261673a0c"
+    ],
+    "UD-Q3_K_XL/GLM-5.3-Flash-UD-Q3_K_XL-00004-of-00004.gguf": [
+     48293762496,
+     "c650640c9f94f5f1662ac84b803405db3265ee9fc24ffe56670bb0eafd632d00"
+    ]
+   },
+   "types": {
+    "attention": [
+     "F32",
+     "Q8_0"
+    ],
+    "dense": [
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q8_0"
+    ],
+    "experts": [
+     "IQ3_XXS",
+     "IQ4_XS",
+     "Q3_K",
+     "Q4_K",
+     "Q6_K"
+    ],
+    "head": [
+     "F32",
+     "Q6_K"
+    ],
+    "mtp": [
+     "F32",
+     "Q8_0"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the glm engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/kernels/cuda/glm_fast.cu:5508 moe_supported (experts)",
+    "src/kernels/cuda/glm_fast.cu:5485 mv_type_ok (the dense matrices)"
+   ]
+  },
+  "unsloth/GLM-5.3-Flash-GGUF:UD-Q4_K_XL": {
+   "repo": "unsloth/GLM-5.3-Flash-GGUF",
+   "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+   "date": "2026-10-05",
+   "license": "mit",
+   "publisher": "unsloth",
+   "gb": 199.71,
+   "files": {
+    "UD-Q4_K_XL/GLM-5.3-Flash-UD-Q4_K_XL-00001-of-00006.gguf": [
+     9429984,
+     "b59c030090f012b38213bc8c4f78ce10767f2693d730d0dbcd3dc16a5f69e2bc"
+    ],
+    "UD-Q4_K_XL/GLM-5.3-Flash-UD-Q4_K_XL-00002-of-00006.gguf": [
+     49198039200,
+     "d3ecb6ff3957a99878f9a0352676a0913748a431a9a4a1b1ffa5ade9b8947a74"
+    ],
+    "UD-Q4_K_XL/GLM-5.3-Flash-UD-Q4_K_XL-00003-of-00006.gguf": [
+     49988626304,
+     "328073c004e7c5395b208247feed26089db247b94dd8fa4ab0f2569d86c1d770"
+    ],
+    "UD-Q4_K_XL/GLM-5.3-Flash-UD-Q4_K_XL-00004-of-00006.gguf": [
+     48700701344,
+     "6803ab7effa6da4a0b02c9c7865952fdd6c5b2e10e53903348da369e90bd13f9"
+    ],
+    "UD-Q4_K_XL/GLM-5.3-Flash-UD-Q4_K_XL-00005-of-00006.gguf": [
+     49026026752,
+     "852f3df9dacde3d196796f9fe738468e80c8701555ff0a8c30bc010fb8974dd8"
+    ],
+    "UD-Q4_K_XL/GLM-5.3-Flash-UD-Q4_K_XL-00006-of-00006.gguf": [
+     2784497888,
+     "c6ba510fafc1e12cc0addbc361a329c0c592ab96980098e7e25e107d8faa983e"
+    ]
+   },
+   "types": {
+    "attention": [
+     "F32",
+     "Q8_0"
+    ],
+    "dense": [
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q8_0"
+    ],
+    "experts": [
+     "Q4_K",
+     "Q5_K",
+     "Q6_K"
+    ],
+    "head": [
+     "F32",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q8_0"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the glm engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/kernels/cuda/glm_fast.cu:5508 moe_supported (experts)",
+    "src/kernels/cuda/glm_fast.cu:5485 mv_type_ok (the dense matrices)"
+   ]
+  },
+  "unsloth/GLM-5.3-Flash-GGUF:UD-Q5_K_XL": {
+   "repo": "unsloth/GLM-5.3-Flash-GGUF",
+   "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+   "date": "2026-10-05",
+   "license": "mit",
+   "publisher": "unsloth",
+   "gb": 240.31,
+   "files": {
+    "UD-Q5_K_XL/GLM-5.3-Flash-UD-Q5_K_XL-00001-of-00006.gguf": [
+     9429984,
+     "cb792ba9c8dbcd7a45aede04ffc16c80b9f3b290423585e06835e0acf7081e17"
+    ],
+    "UD-Q5_K_XL/GLM-5.3-Flash-UD-Q5_K_XL-00002-of-00006.gguf": [
+     48806959328,
+     "fd2a37a8d00ad2ab9b8e8691f8d16f4e9991d1eab2aaca14ec4b97568803aa87"
+    ],
+    "UD-Q5_K_XL/GLM-5.3-Flash-UD-Q5_K_XL-00003-of-00006.gguf": [
+     48557435712,
+     "298edf5776b962f63643654bd85ed3ed91777b9a592dc3950b9002b08e320892"
+    ],
+    "UD-Q5_K_XL/GLM-5.3-Flash-UD-Q5_K_XL-00004-of-00006.gguf": [
+     49317045120,
+     "97b097efd8c135246eb620d22438d17c57ad1fff19a0e5340ca9c9232f5f1de9"
+    ],
+    "UD-Q5_K_XL/GLM-5.3-Flash-UD-Q5_K_XL-00005-of-00006.gguf": [
+     49317045120,
+     "17a5ef81a355d1cc4e771bedc7e2d688dab25892cf05bf26c2ddb5ae8230ffab"
+    ],
+    "UD-Q5_K_XL/GLM-5.3-Flash-UD-Q5_K_XL-00006-of-00006.gguf": [
+     44298171744,
+     "47435d0287b2f5f023715ceff78b036d0ab63698708f0be54e3a8f30b76bc57d"
+    ]
+   },
+   "types": {
+    "attention": [
+     "F32",
+     "Q8_0"
+    ],
+    "dense": [
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q8_0"
+    ],
+    "experts": [
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "head": [
+     "F32",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q8_0"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the glm engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/kernels/cuda/glm_fast.cu:5508 moe_supported (experts)",
+    "src/kernels/cuda/glm_fast.cu:5485 mv_type_ok (the dense matrices)"
+   ]
+  },
+  "unsloth/GLM-5.3-Flash-GGUF:UD-Q6_K_XL": {
+   "repo": "unsloth/GLM-5.3-Flash-GGUF",
+   "revision": "a38483c8cd5df544f53d70fb281afe97369d5ab6",
+   "date": "2026-10-05",
+   "license": "mit",
+   "publisher": "unsloth",
+   "gb": 291.83,
+   "files": {
+    "UD-Q6_K_XL/GLM-5.3-Flash-UD-Q6_K_XL-00001-of-00007.gguf": [
+     9429984,
+     "7d7bd899640a594a32b1c7577c41fc00e56143e3b5731d3b9056bdc988f80f1c"
+    ],
+    "UD-Q6_K_XL/GLM-5.3-Flash-UD-Q6_K_XL-00002-of-00007.gguf": [
+     49354106688,
+     "c65caeffd822aab9810bf1049369f56e7b61c38217fa3c12f3dab2d21c0fd855"
+    ],
+    "UD-Q6_K_XL/GLM-5.3-Flash-UD-Q6_K_XL-00003-of-00007.gguf": [
+     48109732704,
+     "491f13fb641ecf27c30107e34a045b8cd00306b43559f3d0273687c47a154559"
+    ],
+    "UD-Q6_K_XL/GLM-5.3-Flash-UD-Q6_K_XL-00004-of-00007.gguf": [
+     49515348992,
+     "1db71efa40ba5f9ea017d12d744a8addf4025d3fd256f09e253967327a156270"
+    ],
+    "UD-Q6_K_XL/GLM-5.3-Flash-UD-Q6_K_XL-00005-of-00007.gguf": [
+     48930700352,
+     "41acb75b5105d49d89a21c3760d14c458f1e0c2b4e4fff08310c7cb2d5c3fff5"
+    ],
+    "UD-Q6_K_XL/GLM-5.3-Flash-UD-Q6_K_XL-00006-of-00007.gguf": [
+     49077752288,
+     "3f669d880bfce522063c677ddddd19f8b066f0d71701d2e123131f239b7fbf6b"
+    ],
+    "UD-Q6_K_XL/GLM-5.3-Flash-UD-Q6_K_XL-00007-of-00007.gguf": [
+     46836040800,
+     "3623f4af825ea01d7cd65706c496ac2c11cb585dfa1a27189320b5790a535b00"
+    ]
+   },
+   "types": {
+    "attention": [
+     "F32",
+     "Q8_0"
+    ],
+    "dense": [
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q8_0"
+    ],
+    "experts": [
+     "Q6_K",
+     "Q8_0"
+    ],
+    "head": [
+     "F32",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q8_0"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "unknown",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "metal: the glm engine's Metal type gate was not read in this run",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/kernels/cuda/glm_fast.cu:5508 moe_supported (experts)",
+    "src/kernels/cuda/glm_fast.cu:5485 mv_type_ok (the dense matrices)"
+   ]
+  }
+ },
+ "companions": {
+  "imatrix": {
+   "files": {
+    "imatrix_unsloth.gguf_file": [
+     512687616,
+     "27d2ef6b6be0e314b373080f96322a1e4668b09b192664f3edc231c3b7c2d749"
+    ]
+   }
+  },
+  "mmproj": {
+   "files": {
+    "Shard_Rewrite/mmproj-BF16.gguf_file": [
+     1164010176,
+     "82b7adb44411dbb298b1c689567804e5ed0790d80f308ed8b5b6b8ac0527d2ac"
+    ],
+    "Shard_Rewrite/mmproj-F16.gguf_file": [
+     1128047296,
+     "922b809664d6a89cc1e40bfeaa63618000edc6651baf4082ce0718a784adf947"
+    ],
+    "mmproj-BF16.gguf": [
+     1164010176,
+     "82b7adb44411dbb298b1c689567804e5ed0790d80f308ed8b5b6b8ac0527d2ac"
+    ],
+    "mmproj-F16.gguf": [
+     1128047296,
+     "922b809664d6a89cc1e40bfeaa63618000edc6651baf4082ce0718a784adf947"
+    ]
+   }
+  },
+  "sidecar": {
+   "files": {
+    "Shard_Rewrite/GLM-5.3-Flash-BF16-00001-of-00014.gguf_file": [
+     9429728,
+     "95a1129a1a92d08b9fdd6d19cb5967bbe8c78f6d4a8bcf806970a18716b0d6ce"
+    ],
+    "Shard_Rewrite/GLM-5.3-Flash-Q8_0-00001-of-00008.gguf_file": [
+     9429984,
+     "5dc239a59cbd2d3b9d90b647cf697b80c0f4101bfaa2280b3102156e94a24ccf"
+    ],
+    "Shard_Rewrite/GLM-5.3-Flash-UD-IQ1_M-00001-of-00003.gguf_file": [
+     9429984,
+     "a3f31b5ba1ecc620a7c2088c30eb830c488453932f3e9e530777efb5980b0ef7"
+    ],
+    "Shard_Rewrite/GLM-5.3-Flash-UD-IQ1_S-00001-of-00003.gguf_file": [
+     9429984,
+     "909a8a2dedb493c5a694facfd1e0e9a3309ac66fbb9d270c024ff5d12e0d565f"
+    ],
+    "Shard_Rewrite/GLM-5.3-Flash-UD-IQ2_XXS-00001-of-00004.gguf_file": [
+     9429984,
+     "337870cefce5fb34b2aa3ade54a0fbf61676697f7f9a906670c20edde74561f4"
+    ],
+    "Shard_Rewrite/GLM-5.3-Flash-UD-IQ3_XXS-00001-of-00004.gguf_file": [
+     9429984,
+     "632f4fabe03ea73d20c299c8ef00c4a16e47dd9ab3f1750a8585b92eb70dfa74"
+    ],
+    "Shard_Rewrite/GLM-5.3-Flash-UD-IQ4_XS-00001-of-00005.gguf_file": [
+     9429984,
+     "c2f3b6ab98d3df844f322ea376059202d2eaeedcee1f0eff455345b86a137dbd"
+    ],
+    "Shard_Rewrite/GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00004.gguf_file": [
+     9429984,
+     "2f32eba33ebc75a715e9c85a010faac4c67542e38e8970bd961d544bfe815f9e"
+    ],
+    "Shard_Rewrite/GLM-5.3-Flash-UD-Q3_K_XL-00001-of-00004.gguf_file": [
+     9429984,
+     "be89305a221c1449cf9a5a84b5c492520a7fb23a3af1b2178a20ecf0b6ecae76"
+    ],
+    "Shard_Rewrite/GLM-5.3-Flash-UD-Q4_K_XL-00001-of-00006.gguf_file": [
+     9429984,
+     "b59c030090f012b38213bc8c4f78ce10767f2693d730d0dbcd3dc16a5f69e2bc"
+    ],
+    "Shard_Rewrite/GLM-5.3-Flash-UD-Q5_K_XL-00001-of-00006.gguf_file": [
+     9429984,
+     "cb792ba9c8dbcd7a45aede04ffc16c80b9f3b290423585e06835e0acf7081e17"
+    ],
+    "Shard_Rewrite/GLM-5.3-Flash-UD-Q6_K_XL-00001-of-00007.gguf_file": [
+     9429984,
+     "7d7bd899640a594a32b1c7577c41fc00e56143e3b5731d3b9056bdc988f80f1c"
+    ]
+   }
+  }
+ }
+}

@@ -1,0 +1,611 @@
+{
+ "_": "PLAN-all-quants-catalog-141 (ref/D-068.md): every GGUF unsloth and ISTA-DASLab publish of MiniMax-M3.1-Flash, pinned by Hugging Face revision and sha256, with the weight types each file's own header carries and what our engine runs today on each backend. Nothing here is offered in the setup and no default changed. The types are read from the shards' GGUF headers by HTTP range (no model downloaded); \"runs\" is the gate named in each entry's \"gate\" - a type that gate does not name is \"no\" for it, and \"unknown\" is a backend whose gate was not read in this run.",
+ "family": "minimax",
+ "model": "MiniMax-M3.1-Flash",
+ "engine": {
+  "target": "maya-mm3",
+  "exe": "saguaro-mm3",
+  "planner": false
+ },
+ "backends": [
+  "cuda",
+  "hip"
+ ],
+ "source": {
+  "where": "the Hugging Face API (repo metadata, tree sizes and siblings[].lfs.sha256) and HTTP range reads of the GGUF headers",
+  "date": "2026-12-24",
+  "note": "no model was downloaded; every sha256 is the API's siblings[].lfs.sha256 for the pinned revision"
+ },
+ "quants": {
+  "unsloth/MiniMax-M3.1-Flash-GGUF:UD-IQ1_M": {
+   "repo": "unsloth/MiniMax-M3.1-Flash-GGUF",
+   "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a",
+   "date": "2026-10-26",
+   "license": "other",
+   "publisher": "unsloth",
+   "gb": 129.36,
+   "files": {
+    "UD-IQ1_M/MiniMax-M3.1-Flash-UD-IQ1_M-00001-of-00004.gguf": [
+     8243332,
+     "7b6e87290b1f6dc2bfdfa81d7aedde98123b05e85be09b07fa005f291b44ce2c"
+    ],
+    "UD-IQ1_M/MiniMax-M3.1-Flash-UD-IQ1_M-00002-of-00004.gguf": [
+     49558582272,
+     "054e8058c4ff0654e992bdfe4e730f01ec403f101de39b6b4d41ed05a0d90496"
+    ],
+    "UD-IQ1_M/MiniMax-M3.1-Flash-UD-IQ1_M-00003-of-00004.gguf": [
+     49187867040,
+     "731ccc249cd705a2058f24cb865c73dd6f8d38ad0a637d586b86db1e93c766c2"
+    ],
+    "UD-IQ1_M/MiniMax-M3.1-Flash-UD-IQ1_M-00004-of-00004.gguf": [
+     30606383904,
+     "f32abc3736499cb4ba865cb82482f707208212b30027e096fe56a44f7f35dfa8"
+    ]
+   },
+   "types": {
+    "attention": [
+     "F32",
+     "Q5_K",
+     "Q6_K"
+    ],
+    "dense": [
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q4_K"
+    ],
+    "experts": [
+     "IQ1_M",
+     "IQ2_XXS",
+     "IQ3_XXS",
+     "IQ4_XS"
+    ],
+    "head": [
+     "F32",
+     "Q4_K"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/mm3/mm3_gguf.cu:317 expert_type -> ds4 iq::supported",
+    "src/mm3/mm3_gguf.cu:318 dense_type -> ds4 iq::mv_supported"
+   ]
+  },
+  "unsloth/MiniMax-M3.1-Flash-GGUF:UD-IQ2_XXS": {
+   "repo": "unsloth/MiniMax-M3.1-Flash-GGUF",
+   "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a",
+   "date": "2026-10-26",
+   "license": "other",
+   "publisher": "unsloth",
+   "gb": 134.95,
+   "files": {
+    "UD-IQ2_XXS/MiniMax-M3.1-Flash-UD-IQ2_XXS-00001-of-00004.gguf": [
+     8243332,
+     "1a8b46c0e135e72dfc38771f2391fee00e6b5450c968ad7c4798950be9f7e65a"
+    ],
+    "UD-IQ2_XXS/MiniMax-M3.1-Flash-UD-IQ2_XXS-00002-of-00004.gguf": [
+     49926404000,
+     "c6d04777476984e6b616f3a62c21f63e350ff7883dbbb9630fc04e847e4f04d7"
+    ],
+    "UD-IQ2_XXS/MiniMax-M3.1-Flash-UD-IQ2_XXS-00003-of-00004.gguf": [
+     49118488576,
+     "422869dd95af1dca6a91dc2a8d0f11da4e9b12a879cd3922dea241bf8c10b097"
+    ],
+    "UD-IQ2_XXS/MiniMax-M3.1-Flash-UD-IQ2_XXS-00004-of-00004.gguf": [
+     35894753536,
+     "bdb64203901f69cb706867e1b8f299169bb95cda0db7970876e9fe7d76f8275a"
+    ]
+   },
+   "types": {
+    "attention": [
+     "F32",
+     "Q5_K",
+     "Q6_K"
+    ],
+    "dense": [
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q4_K"
+    ],
+    "experts": [
+     "IQ2_S",
+     "IQ2_XXS",
+     "IQ3_XXS",
+     "IQ4_XS"
+    ],
+    "head": [
+     "F32",
+     "Q4_K"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/mm3/mm3_gguf.cu:317 expert_type -> ds4 iq::supported",
+    "src/mm3/mm3_gguf.cu:318 dense_type -> ds4 iq::mv_supported"
+   ]
+  },
+  "unsloth/MiniMax-M3.1-Flash-GGUF:UD-IQ3_S": {
+   "repo": "unsloth/MiniMax-M3.1-Flash-GGUF",
+   "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a",
+   "date": "2026-10-26",
+   "license": "other",
+   "publisher": "unsloth",
+   "gb": 175.45,
+   "files": {
+    "UD-IQ3_S/MiniMax-M3.1-Flash-UD-IQ3_S-00001-of-00005.gguf": [
+     8243332,
+     "42bafae90287a6c2647eb161d9d4d1805ebf02fb66cf4a5af8293168375368f7"
+    ],
+    "UD-IQ3_S/MiniMax-M3.1-Flash-UD-IQ3_S-00002-of-00005.gguf": [
+     49433893696,
+     "0964fde2a28a12ff12a147dbb67446a65d69c9d39ec23cfe816e848ac0625284"
+    ],
+    "UD-IQ3_S/MiniMax-M3.1-Flash-UD-IQ3_S-00003-of-00005.gguf": [
+     49769955008,
+     "19787167d08f1aa94768b8a325fc50e5974a26f369b22c9149fbf344de9d3138"
+    ],
+    "UD-IQ3_S/MiniMax-M3.1-Flash-UD-IQ3_S-00004-of-00005.gguf": [
+     49769955008,
+     "02fb45e443e9ffbc273bdec1bf22abd0c469c710463a335558536e4e3b7c19ff"
+    ],
+    "UD-IQ3_S/MiniMax-M3.1-Flash-UD-IQ3_S-00005-of-00005.gguf": [
+     26468407040,
+     "48ea9501ceb00f1594dd12ce0ac4524c6ff5cee796d63411955f5053817fc998"
+    ]
+   },
+   "types": {
+    "attention": [
+     "F32",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q6_K"
+    ],
+    "experts": [
+     "F32",
+     "IQ3_XXS",
+     "IQ4_XS",
+     "NVFP4"
+    ],
+    "head": [
+     "F32",
+     "Q6_K"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "no",
+    "hip": "no",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cuda: experts down NVFP4",
+    "hip: experts down NVFP4",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/mm3/mm3_gguf.cu:317 expert_type -> ds4 iq::supported",
+    "src/mm3/mm3_gguf.cu:318 dense_type -> ds4 iq::mv_supported"
+   ]
+  },
+  "unsloth/MiniMax-M3.1-Flash-GGUF:UD-IQ3_XXS": {
+   "repo": "unsloth/MiniMax-M3.1-Flash-GGUF",
+   "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a",
+   "date": "2026-10-26",
+   "license": "other",
+   "publisher": "unsloth",
+   "gb": 160.05,
+   "files": {
+    "UD-IQ3_XXS/MiniMax-M3.1-Flash-UD-IQ3_XXS-00001-of-00005.gguf": [
+     8243332,
+     "4e88a947374fe02ed9e8d02105b690205733e051bd5eeda195c79673d75354d3"
+    ],
+    "UD-IQ3_XXS/MiniMax-M3.1-Flash-UD-IQ3_XXS-00002-of-00005.gguf": [
+     49851247168,
+     "ee294a2d4398f9923de426764d698deccfd76b4aa2f4716b1c3765b36fa0c841"
+    ],
+    "UD-IQ3_XXS/MiniMax-M3.1-Flash-UD-IQ3_XXS-00003-of-00005.gguf": [
+     49493191616,
+     "1b29c40274da83eb8ed1dc5ab55a8aee457c4af888432f95d753a3173f855ebe"
+    ],
+    "UD-IQ3_XXS/MiniMax-M3.1-Flash-UD-IQ3_XXS-00004-of-00005.gguf": [
+     49256955744,
+     "c3c6ec137039acd4003b7b93b24886fad2a9457dc8b104b2b6f0bbafaab9e39e"
+    ],
+    "UD-IQ3_XXS/MiniMax-M3.1-Flash-UD-IQ3_XXS-00005-of-00005.gguf": [
+     11439330272,
+     "45828fef751eca33f82307ce72c749a2251503b7466ea16144274ba6fd7f0638"
+    ]
+   },
+   "types": {
+    "attention": [
+     "F32",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q6_K"
+    ],
+    "experts": [
+     "IQ2_XS",
+     "IQ3_XXS",
+     "IQ4_XS"
+    ],
+    "head": [
+     "F32",
+     "Q6_K"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/mm3/mm3_gguf.cu:317 expert_type -> ds4 iq::supported",
+    "src/mm3/mm3_gguf.cu:318 dense_type -> ds4 iq::mv_supported"
+   ]
+  },
+  "unsloth/MiniMax-M3.1-Flash-GGUF:UD-Q2_K_XL": {
+   "repo": "unsloth/MiniMax-M3.1-Flash-GGUF",
+   "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a",
+   "date": "2026-10-26",
+   "license": "other",
+   "publisher": "unsloth",
+   "gb": 143.91,
+   "files": {
+    "UD-Q2_K_XL/MiniMax-M3.1-Flash-UD-Q2_K_XL-00001-of-00004.gguf": [
+     8243332,
+     "3ee895c2d76abdd523b0973618de66f4087e6bb871742f7ed729ef7c60f3fc42"
+    ],
+    "UD-Q2_K_XL/MiniMax-M3.1-Flash-UD-Q2_K_XL-00002-of-00004.gguf": [
+     49084401440,
+     "8c1caa0832c1e02ef96c81d5e5aadd39e83cc1d80fb873a29f14984c2834beed"
+    ],
+    "UD-Q2_K_XL/MiniMax-M3.1-Flash-UD-Q2_K_XL-00003-of-00004.gguf": [
+     49125534656,
+     "cdb0a4284a4d296ad059227bce0fa48e0eefb04ec06f30dcaf0748a8873e5175"
+    ],
+    "UD-Q2_K_XL/MiniMax-M3.1-Flash-UD-Q2_K_XL-00004-of-00004.gguf": [
+     45691889152,
+     "20e37f7f10286946150bfef5ce5d549040dc0e1eecb3fd5f60e77d425b7462e2"
+    ]
+   },
+   "types": {
+    "attention": [
+     "F32",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q5_K"
+    ],
+    "experts": [
+     "IQ2_XS",
+     "IQ3_XXS",
+     "IQ4_XS"
+    ],
+    "head": [
+     "F32",
+     "Q4_K"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/mm3/mm3_gguf.cu:317 expert_type -> ds4 iq::supported",
+    "src/mm3/mm3_gguf.cu:318 dense_type -> ds4 iq::mv_supported"
+   ]
+  },
+  "unsloth/MiniMax-M3.1-Flash-GGUF:UD-Q3_K_XL": {
+   "repo": "unsloth/MiniMax-M3.1-Flash-GGUF",
+   "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a",
+   "date": "2026-10-26",
+   "license": "other",
+   "publisher": "unsloth",
+   "gb": 193.95,
+   "files": {
+    "UD-Q3_K_XL/MiniMax-M3.1-Flash-UD-Q3_K_XL-00001-of-00005.gguf": [
+     8243332,
+     "e57b63c9ee901a1f4ed4a0b552da99361249142f9522806e5f7539193a525d92"
+    ],
+    "UD-Q3_K_XL/MiniMax-M3.1-Flash-UD-Q3_K_XL-00002-of-00005.gguf": [
+     49990172448,
+     "335ff380d2b424e6306535c665ad81ad6dd4fda8e648ed4828c39a3495f8c185"
+    ],
+    "UD-Q3_K_XL/MiniMax-M3.1-Flash-UD-Q3_K_XL-00003-of-00005.gguf": [
+     49998407168,
+     "d0c1d0f037ff6125fd6d23eef2711616b8e3de66a431c06c0b2e94cad058bf34"
+    ],
+    "UD-Q3_K_XL/MiniMax-M3.1-Flash-UD-Q3_K_XL-00004-of-00005.gguf": [
+     49888108768,
+     "5d95351a2d858ff6dfeee4c4bbe10b029060ce69b8719474837a34ef7a0e97e2"
+    ],
+    "UD-Q3_K_XL/MiniMax-M3.1-Flash-UD-Q3_K_XL-00005-of-00005.gguf": [
+     44066415072,
+     "a9efe4231eaca97d87c5882cfe8e8685864be5f91613c066e730588bece3fb5b"
+    ]
+   },
+   "types": {
+    "attention": [
+     "F32",
+     "Q8_0"
+    ],
+    "dense": [
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q8_0"
+    ],
+    "experts": [
+     "F32",
+     "IQ3_XXS",
+     "IQ4_XS",
+     "NVFP4"
+    ],
+    "head": [
+     "F32",
+     "Q6_K"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "no",
+    "hip": "no",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cuda: experts down NVFP4",
+    "hip: experts down NVFP4",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/mm3/mm3_gguf.cu:317 expert_type -> ds4 iq::supported",
+    "src/mm3/mm3_gguf.cu:318 dense_type -> ds4 iq::mv_supported"
+   ]
+  },
+  "unsloth/MiniMax-M3.1-Flash-GGUF:UD-Q4_K_XL": {
+   "repo": "unsloth/MiniMax-M3.1-Flash-GGUF",
+   "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a",
+   "date": "2026-10-26",
+   "license": "other",
+   "publisher": "unsloth",
+   "gb": 249.4,
+   "files": {
+    "UD-Q4_K_XL/MiniMax-M3.1-Flash-UD-Q4_K_XL-00001-of-00007.gguf": [
+     8243070,
+     "33859402ee4d2e195ca0a2556310db7b8da0a14f6104917cd5203288f73f3030"
+    ],
+    "UD-Q4_K_XL/MiniMax-M3.1-Flash-UD-Q4_K_XL-00002-of-00007.gguf": [
+     48922385120,
+     "bbd9f034daeeb857c2435da1153c6f3b9e11e28e0325a3048c428f26f53d0c00"
+    ],
+    "UD-Q4_K_XL/MiniMax-M3.1-Flash-UD-Q4_K_XL-00003-of-00007.gguf": [
+     48922385152,
+     "18cfd1957e6593af07e0c8045d1e37825bb6c1413ff50d99aea5a060ace537f4"
+    ],
+    "UD-Q4_K_XL/MiniMax-M3.1-Flash-UD-Q4_K_XL-00004-of-00007.gguf": [
+     48922385152,
+     "520e886b521cb0f77cfdcdc88e8934be0cd55de01209cad92667bf85cfdf595e"
+    ],
+    "UD-Q4_K_XL/MiniMax-M3.1-Flash-UD-Q4_K_XL-00005-of-00007.gguf": [
+     48922385152,
+     "c761ad19c980a67946a963faebd0175d5751cd64ccdec1bb6274810d3156013f"
+    ],
+    "UD-Q4_K_XL/MiniMax-M3.1-Flash-UD-Q4_K_XL-00006-of-00007.gguf": [
+     49985658336,
+     "367e01f928ed33c9d994b7fe22cb5e623b2bda9b67984b418f4367873c082436"
+    ],
+    "UD-Q4_K_XL/MiniMax-M3.1-Flash-UD-Q4_K_XL-00007-of-00007.gguf": [
+     3718663328,
+     "4d67d5144fb734820da7ba78aa58bfb0408dacfcf8601507b71e3e60310f74ef"
+    ]
+   },
+   "types": {
+    "attention": [
+     "F32",
+     "Q8_0"
+    ],
+    "dense": [
+     "Q8_0"
+    ],
+    "embedding": [
+     "BF16"
+    ],
+    "experts": [
+     "F32",
+     "NVFP4"
+    ],
+    "head": [
+     "BF16",
+     "F32"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "no",
+    "hip": "no",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cuda: experts down NVFP4",
+    "cuda: experts gate/up NVFP4",
+    "hip: experts down NVFP4",
+    "hip: experts gate/up NVFP4",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/mm3/mm3_gguf.cu:317 expert_type -> ds4 iq::supported",
+    "src/mm3/mm3_gguf.cu:318 dense_type -> ds4 iq::mv_supported"
+   ]
+  },
+  "unsloth/MiniMax-M3.1-Flash-GGUF:UD-Q8_K_XL": {
+   "repo": "unsloth/MiniMax-M3.1-Flash-GGUF",
+   "revision": "b17b7f5459c0b8f127ea12ee774409b282521d6a",
+   "date": "2026-10-26",
+   "license": "other",
+   "publisher": "unsloth",
+   "gb": 259.08,
+   "files": {
+    "UD-Q8_K_XL/MiniMax-M3.1-Flash-UD-Q8_K_XL-00001-of-00007.gguf": [
+     8243070,
+     "e7efbe4b3120d28ebc31d41411b52626d55f4d50bb8343a24746a012d99e5866"
+    ],
+    "UD-Q8_K_XL/MiniMax-M3.1-Flash-UD-Q8_K_XL-00002-of-00007.gguf": [
+     48922385120,
+     "bbd9f034daeeb857c2435da1153c6f3b9e11e28e0325a3048c428f26f53d0c00"
+    ],
+    "UD-Q8_K_XL/MiniMax-M3.1-Flash-UD-Q8_K_XL-00003-of-00007.gguf": [
+     48922385152,
+     "18cfd1957e6593af07e0c8045d1e37825bb6c1413ff50d99aea5a060ace537f4"
+    ],
+    "UD-Q8_K_XL/MiniMax-M3.1-Flash-UD-Q8_K_XL-00004-of-00007.gguf": [
+     48922385152,
+     "520e886b521cb0f77cfdcdc88e8934be0cd55de01209cad92667bf85cfdf595e"
+    ],
+    "UD-Q8_K_XL/MiniMax-M3.1-Flash-UD-Q8_K_XL-00005-of-00007.gguf": [
+     48922385152,
+     "c761ad19c980a67946a963faebd0175d5751cd64ccdec1bb6274810d3156013f"
+    ],
+    "UD-Q8_K_XL/MiniMax-M3.1-Flash-UD-Q8_K_XL-00006-of-00007.gguf": [
+     49964746656,
+     "19775bedc495781705f493bfe02eb5c093cdf3f328de0e59402022f713a1f498"
+    ],
+    "UD-Q8_K_XL/MiniMax-M3.1-Flash-UD-Q8_K_XL-00007-of-00007.gguf": [
+     13418586880,
+     "d59cb5f1c3153302dead4b64c459a344890e3b94fd28380e4bc159d4a6c67150"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32"
+    ],
+    "dense": [
+     "BF16"
+    ],
+    "embedding": [
+     "BF16"
+    ],
+    "experts": [
+     "F32",
+     "NVFP4"
+    ],
+    "head": [
+     "BF16",
+     "F32"
+    ],
+    "router": [
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "no",
+    "hip": "no",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cuda: experts down NVFP4",
+    "cuda: experts gate/up NVFP4",
+    "hip: experts down NVFP4",
+    "hip: experts gate/up NVFP4",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "src/mm3/mm3_gguf.cu:317 expert_type -> ds4 iq::supported",
+    "src/mm3/mm3_gguf.cu:318 dense_type -> ds4 iq::mv_supported"
+   ]
+  }
+ },
+ "companions": {
+  "drafter": {
+   "files": {
+    "dspark-MiniMax-M3.1-Flash-Q8_0.gguf": [
+     2089384768,
+     "60bac0eaf82aa959ce8c13d03bf875d915e60182a643010a18ff369328d65164"
+    ]
+   }
+  },
+  "imatrix": {
+   "files": {
+    "imatrix_unsloth.gguf": [
+     463011616,
+     "35f9b2015be270d0deea2a777394d94fcb0bb91f7da32e8745def1c63d0153a8"
+    ]
+   }
+  },
+  "mmproj": {
+   "files": {
+    "mmproj-BF16.gguf": [
+     1735294720,
+     "8aae10398d53fa7a726199877a07f04f3d371274ae4ce7a1a639af3f0d5124ca"
+    ],
+    "mmproj-F32.gguf": [
+     3462299392,
+     "071dfe31af3dbdf869674148bcc55ea8e2a0e6010cdfb9412a9fa3f06a75ed98"
+    ]
+   }
+  }
+ }
+}

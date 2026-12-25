@@ -1,0 +1,2415 @@
+{
+ "_": "PLAN-all-quants-catalog-141 (ref/D-068.md): every GGUF unsloth and ISTA-DASLab publish of Qwen4-35B-A3B, pinned by Hugging Face revision and sha256, with the weight types each file's own header carries and what our engine runs today on each backend. Nothing here is offered in the setup and no default changed. The types are read from the shards' GGUF headers by HTTP range (no model downloaded); \"runs\" is the gate named in each entry's \"gate\" - a type that gate does not name is \"no\" for it, and \"unknown\" is a backend whose gate was not read in this run.",
+ "family": "qwen4",
+ "model": "Qwen4-35B-A3B",
+ "engine": {
+  "target": "saguaro-qfn",
+  "exe": "saguaro-qfn",
+  "planner": true
+ },
+ "backends": [
+  "cuda",
+  "hip",
+  "metal"
+ ],
+ "source": {
+  "where": "the Hugging Face API (repo metadata, tree sizes and siblings[].lfs.sha256) and HTTP range reads of the GGUF headers",
+  "date": "2026-12-24",
+  "note": "no model was downloaded; every sha256 is the API's siblings[].lfs.sha256 for the pinned revision"
+ },
+ "quants": {
+  "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:IQ2_S": {
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "5b8788d17dd22efd7ba0b78c05ac2d02ce35a121",
+   "date": "2026-12-22",
+   "license": "apache-2.0",
+   "publisher": "ISTA-DASLab",
+   "gb": 13.39,
+   "files": {
+    "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf": [
+     13386391840,
+     "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11"
+    ]
+   },
+   "bpw": 2.75,
+   "score": "95.3% of base (task avg 72.31 of 75.91, 5 benchmarks)",
+   "score_link": "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF (the card's Results tables)",
+   "score_note": "IQ builds over AIME25/GPQA-D/LCB v6/Terminal-Bench 2.1/DeepSWE 1.1; the K builds over the first, second, third and fifth only. Reasoning effort xhigh. Base Qwen/Qwen4-35B-A3B BF16.",
+   "note": "the build's shards run to -00002-of-00002 and this repo carries -00001 to -00001: the rest is the shared table, published once (see \"companions\".\"table\") and placed beside the model under its own shard name (ISTA's card says so; llama.cpp reads the set by name)",
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "IQ4_XS",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q4_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "BF16"
+    ],
+    "experts": [
+     "IQ1_M",
+     "IQ1_S",
+     "IQ2_S",
+     "IQ2_XS",
+     "IQ2_XXS",
+     "IQ3_S",
+     "IQ3_XXS",
+     "Q4_K"
+    ],
+    "head": [
+     "BF16",
+     "F32",
+     "Q5_K"
+    ],
+    "mtp": [
+     "F32",
+     "Q4_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:IQ3_S": {
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "5b8788d17dd22efd7ba0b78c05ac2d02ce35a121",
+   "date": "2026-12-22",
+   "license": "apache-2.0",
+   "publisher": "ISTA-DASLab",
+   "gb": 16.61,
+   "files": {
+    "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf": [
+     16613949728,
+     "4177fa7433d4f4d98a079d2520ae85316151ed883b2a2f2fd1ab05d18c2d73c6"
+    ]
+   },
+   "bpw": 3.5,
+   "score": "98.4% (74.67)",
+   "score_link": "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF (the card's Results tables)",
+   "score_note": "IQ builds over AIME25/GPQA-D/LCB v6/Terminal-Bench 2.1/DeepSWE 1.1; the K builds over the first, second, third and fifth only. Reasoning effort xhigh. Base Qwen/Qwen4-35B-A3B BF16.",
+   "note": "the build's shards run to -00002-of-00002 and this repo carries -00001 to -00001: the rest is the shared table, published once (see \"companions\".\"table\") and placed beside the model under its own shard name (ISTA's card says so; llama.cpp reads the set by name)",
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "IQ4_XS",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q4_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "BF16"
+    ],
+    "experts": [
+     "IQ1_M",
+     "IQ2_S",
+     "IQ2_XS",
+     "IQ2_XXS",
+     "IQ3_S",
+     "IQ3_XXS",
+     "Q4_K"
+    ],
+    "head": [
+     "BF16",
+     "F32",
+     "Q6_K"
+    ],
+    "mtp": [
+     "F32",
+     "Q4_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:IQ3_XXS": {
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "5b8788d17dd22efd7ba0b78c05ac2d02ce35a121",
+   "date": "2026-12-22",
+   "license": "apache-2.0",
+   "publisher": "ISTA-DASLab",
+   "gb": 15.54,
+   "files": {
+    "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf": [
+     15537914144,
+     "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033"
+    ]
+   },
+   "bpw": 3.25,
+   "score": "100.2% (76.08)",
+   "score_link": "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF (the card's Results tables)",
+   "score_note": "IQ builds over AIME25/GPQA-D/LCB v6/Terminal-Bench 2.1/DeepSWE 1.1; the K builds over the first, second, third and fifth only. Reasoning effort xhigh. Base Qwen/Qwen4-35B-A3B BF16.",
+   "note": "the build's shards run to -00002-of-00002 and this repo carries -00001 to -00001: the rest is the shared table, published once (see \"companions\".\"table\") and placed beside the model under its own shard name (ISTA's card says so; llama.cpp reads the set by name)",
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "IQ4_XS",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q4_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "BF16"
+    ],
+    "experts": [
+     "IQ1_M",
+     "IQ2_S",
+     "IQ2_XS",
+     "IQ2_XXS",
+     "IQ3_S",
+     "IQ3_XXS",
+     "Q4_K"
+    ],
+    "head": [
+     "BF16",
+     "F32",
+     "Q6_K"
+    ],
+    "mtp": [
+     "F32",
+     "Q4_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:Q2_K_XL": {
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "5b8788d17dd22efd7ba0b78c05ac2d02ce35a121",
+   "date": "2026-12-22",
+   "license": "apache-2.0",
+   "publisher": "ISTA-DASLab",
+   "gb": 14.46,
+   "files": {
+    "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf": [
+     14462927136,
+     "a8b4b6a39d44fb17547b1fecf2882d59cd9b49de3c2c67ac666c2cbccfc28de8"
+    ]
+   },
+   "bpw": 3.0,
+   "score": "96.0% (72.88)",
+   "score_link": "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF (the card's Results tables)",
+   "score_note": "IQ builds over AIME25/GPQA-D/LCB v6/Terminal-Bench 2.1/DeepSWE 1.1; the K builds over the first, second, third and fifth only. Reasoning effort xhigh. Base Qwen/Qwen4-35B-A3B BF16.",
+   "note": "the build's shards run to -00002-of-00002 and this repo carries -00001 to -00001: the rest is the shared table, published once (see \"companions\".\"table\") and placed beside the model under its own shard name (ISTA's card says so; llama.cpp reads the set by name)",
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "IQ4_XS",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q4_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "BF16"
+    ],
+    "experts": [
+     "IQ1_S",
+     "IQ2_S",
+     "IQ2_XS",
+     "IQ2_XXS",
+     "IQ3_S",
+     "IQ3_XXS",
+     "Q4_K"
+    ],
+    "head": [
+     "BF16",
+     "F32",
+     "Q6_K"
+    ],
+    "mtp": [
+     "F32",
+     "Q4_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "no",
+    "hip": "no",
+    "metal": "no",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cuda: experts down IQ1_S",
+    "hip: experts down IQ1_S",
+    "metal: experts down IQ1_S",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:Q3_K": {
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "5b8788d17dd22efd7ba0b78c05ac2d02ce35a121",
+   "date": "2026-12-22",
+   "license": "apache-2.0",
+   "publisher": "ISTA-DASLab",
+   "gb": 16.61,
+   "files": {
+    "Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf": [
+     16614736160,
+     "9dfb9b4696d471f16497e8053fd209550858f3dd64ebee7e2572a6e76cfc54f5"
+    ]
+   },
+   "bpw": 3.5,
+   "score": "99.8% (79.26)",
+   "score_link": "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF (the card's Results tables)",
+   "score_note": "IQ builds over AIME25/GPQA-D/LCB v6/Terminal-Bench 2.1/DeepSWE 1.1; the K builds over the first, second, third and fifth only. Reasoning effort xhigh. Base Qwen/Qwen4-35B-A3B BF16.",
+   "note": "the build's shards run to -00002-of-00002 and this repo carries -00001 to -00001: the rest is the shared table, published once (see \"companions\".\"table\") and placed beside the model under its own shard name (ISTA's card says so; llama.cpp reads the set by name)",
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q4_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q4_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "BF16"
+    ],
+    "experts": [
+     "Q2_0",
+     "Q2_K",
+     "Q3_K",
+     "Q4_K",
+     "Q5_K"
+    ],
+    "head": [
+     "BF16",
+     "F32",
+     "Q6_K"
+    ],
+    "mtp": [
+     "F32",
+     "Q4_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "no",
+    "hip": "no",
+    "metal": "no",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cuda: experts down Q2_K",
+    "cuda: experts down Q3_K",
+    "cuda: experts gate/up Q2_K",
+    "cuda: experts gate/up Q3_K",
+    "hip: experts down Q2_K",
+    "hip: experts down Q3_K",
+    "hip: experts gate/up Q2_K",
+    "hip: experts gate/up Q3_K",
+    "metal: experts down Q2_K",
+    "metal: experts down Q3_K",
+    "metal: experts gate/up Q2_K",
+    "metal: experts gate/up Q3_K",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:Q3_K_XL": {
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "5b8788d17dd22efd7ba0b78c05ac2d02ce35a121",
+   "date": "2026-12-22",
+   "license": "apache-2.0",
+   "publisher": "ISTA-DASLab",
+   "gb": 18.77,
+   "files": {
+    "Qwen4-35B-A3B-GSQ-RCO-Q3_K_XL-00001-of-00002.gguf": [
+     18772705568,
+     "4e2eb154f46317735a9d6ab93e6dc20526b648d2e3840ce6e8e543e8dbd735ad"
+    ]
+   },
+   "bpw": 4.0,
+   "score": "99.6% (79.16)",
+   "score_link": "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF (the card's Results tables)",
+   "score_note": "IQ builds over AIME25/GPQA-D/LCB v6/Terminal-Bench 2.1/DeepSWE 1.1; the K builds over the first, second, third and fifth only. Reasoning effort xhigh. Base Qwen/Qwen4-35B-A3B BF16.",
+   "note": "the build's shards run to -00002-of-00002 and this repo carries -00001 to -00001: the rest is the shared table, published once (see \"companions\".\"table\") and placed beside the model under its own shard name (ISTA's card says so; llama.cpp reads the set by name)",
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q4_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q4_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "BF16"
+    ],
+    "experts": [
+     "IQ4_XS",
+     "Q2_K",
+     "Q3_K",
+     "Q4_K"
+    ],
+    "head": [
+     "BF16",
+     "F32",
+     "Q6_K"
+    ],
+    "mtp": [
+     "F32",
+     "Q4_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "no",
+    "hip": "no",
+    "metal": "no",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cuda: experts down Q3_K",
+    "cuda: experts gate/up Q2_K",
+    "cuda: experts gate/up Q3_K",
+    "hip: experts down Q3_K",
+    "hip: experts gate/up Q2_K",
+    "hip: experts gate/up Q3_K",
+    "metal: experts down Q3_K",
+    "metal: experts gate/up Q2_K",
+    "metal: experts gate/up Q3_K",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:Q3_K_XXS": {
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "5b8788d17dd22efd7ba0b78c05ac2d02ce35a121",
+   "date": "2026-12-22",
+   "license": "apache-2.0",
+   "publisher": "ISTA-DASLab",
+   "gb": 14.46,
+   "files": {
+    "Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf": [
+     14460526880,
+     "34b840dd43e0fe8a261718571c7e0d114a201cdf2369e2bdbe492ee292d1a6fe"
+    ]
+   },
+   "bpw": 3.0,
+   "score": "96.9% (76.97 of 79.44, 4 benchmarks)",
+   "score_link": "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF (the card's Results tables)",
+   "score_note": "IQ builds over AIME25/GPQA-D/LCB v6/Terminal-Bench 2.1/DeepSWE 1.1; the K builds over the first, second, third and fifth only. Reasoning effort xhigh. Base Qwen/Qwen4-35B-A3B BF16.",
+   "note": "the build's shards run to -00002-of-00002 and this repo carries -00001 to -00001: the rest is the shared table, published once (see \"companions\".\"table\") and placed beside the model under its own shard name (ISTA's card says so; llama.cpp reads the set by name)",
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q4_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q4_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "BF16"
+    ],
+    "experts": [
+     "Q2_0",
+     "Q2_K",
+     "Q3_K",
+     "Q4_K"
+    ],
+    "head": [
+     "BF16",
+     "F32",
+     "Q5_K"
+    ],
+    "mtp": [
+     "F32",
+     "Q4_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "no",
+    "hip": "no",
+    "metal": "no",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cuda: experts down Q2_K",
+    "cuda: experts down Q3_K",
+    "cuda: experts gate/up Q2_K",
+    "cuda: experts gate/up Q3_K",
+    "hip: experts down Q2_K",
+    "hip: experts down Q3_K",
+    "hip: experts gate/up Q2_K",
+    "hip: experts gate/up Q3_K",
+    "metal: experts down Q2_K",
+    "metal: experts down Q3_K",
+    "metal: experts gate/up Q2_K",
+    "metal: experts gate/up Q3_K",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:Q4_K_S": {
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "5b8788d17dd22efd7ba0b78c05ac2d02ce35a121",
+   "date": "2026-12-22",
+   "license": "apache-2.0",
+   "publisher": "ISTA-DASLab",
+   "gb": 20.92,
+   "files": {
+    "Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf": [
+     20924383520,
+     "1176f80cdc04a581ce8490405217ee98112fd96fec488d02d8bd6d4f4390f374"
+    ]
+   },
+   "bpw": 4.5,
+   "score": "100.6% (79.91)",
+   "score_link": "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF (the card's Results tables)",
+   "score_note": "IQ builds over AIME25/GPQA-D/LCB v6/Terminal-Bench 2.1/DeepSWE 1.1; the K builds over the first, second, third and fifth only. Reasoning effort xhigh. Base Qwen/Qwen4-35B-A3B BF16.",
+   "note": "the build's shards run to -00002-of-00002 and this repo carries -00001 to -00001: the rest is the shared table, published once (see \"companions\".\"table\") and placed beside the model under its own shard name (ISTA's card says so; llama.cpp reads the set by name)",
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q4_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q4_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "BF16"
+    ],
+    "experts": [
+     "IQ4_XS",
+     "Q2_K",
+     "Q3_K",
+     "Q4_K"
+    ],
+    "head": [
+     "BF16",
+     "F32",
+     "Q6_K"
+    ],
+    "mtp": [
+     "F32",
+     "Q4_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "no",
+    "hip": "no",
+    "metal": "no",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cuda: experts gate/up Q2_K",
+    "cuda: experts gate/up Q3_K",
+    "hip: experts gate/up Q2_K",
+    "hip: experts gate/up Q3_K",
+    "metal: experts gate/up Q2_K",
+    "metal: experts gate/up Q3_K",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:BF16": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 112.81,
+   "files": {
+    "BF16/Qwen4-35B-A3B-BF16-00001-of-00003.gguf": [
+     36113704416,
+     "395c2816afa6350a6ad980d892c562912962d59c3057bde68c186536ead23bf1"
+    ],
+    "BF16/Qwen4-35B-A3B-BF16-00002-of-00003.gguf": [
+     35736365888,
+     "abb6e4ca93dbed61788cddb2d27e2c9d1f8b75997a86637c54a234b05d79bbb4"
+    ],
+    "BF16/Qwen4-35B-A3B-BF16-00003-of-00003.gguf": [
+     40960917696,
+     "44bd68cdb9d018921156a0f8616163ca89876c37f61152f8ecb88f6496d11dc9"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32"
+    ],
+    "dense": [
+     "BF16",
+     "F32"
+    ],
+    "embedding": [
+     "BF16"
+    ],
+    "experts": [
+     "BF16"
+    ],
+    "head": [
+     "BF16",
+     "F32"
+    ],
+    "mtp": [
+     "BF16",
+     "F32"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F32"
+    ]
+   },
+   "runs": {
+    "cuda": "no",
+    "hip": "no",
+    "metal": "no",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cuda: experts down BF16",
+    "cuda: experts gate/up BF16",
+    "hip: experts down BF16",
+    "hip: experts gate/up BF16",
+    "metal: experts down BF16",
+    "metal: experts gate/up BF16",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:Q8_0": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 59.99,
+   "files": {
+    "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf": [
+     38232743776,
+     "6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04"
+    ],
+    "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf": [
+     21760487616,
+     "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q8_0"
+    ],
+    "experts": [
+     "Q8_0"
+    ],
+    "head": [
+     "F32",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q8_0"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "F16",
+     "F32",
+     "Q8_0"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ1_M": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 22.35,
+   "files": {
+    "UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf": [
+     10825818208,
+     "0853d8fb30bf39283ae641ace1a882db3525618c7a3e08c0dd56c9d4655810fe"
+    ],
+    "UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q4_K",
+     "Q5_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q4_K",
+     "Q5_K"
+    ],
+    "embedding": [
+     "IQ4_NL"
+    ],
+    "experts": [
+     "IQ1_M",
+     "IQ2_S",
+     "IQ2_XS",
+     "IQ2_XXS",
+     "Q4_K"
+    ],
+    "head": [
+     "F32",
+     "Q4_K",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q4_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F16",
+     "F32",
+     "IQ4_NL"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ1_S": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 21.27,
+   "files": {
+    "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf": [
+     9752076384,
+     "4356054864a5999aabbf931e13198f0c05bc3e9a65f95ab625caa412a2ce25ee"
+    ],
+    "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q4_K",
+     "Q5_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q4_K",
+     "Q5_K"
+    ],
+    "embedding": [
+     "IQ4_NL"
+    ],
+    "experts": [
+     "IQ1_M",
+     "IQ1_S",
+     "IQ2_XS",
+     "IQ2_XXS",
+     "Q4_K"
+    ],
+    "head": [
+     "F32",
+     "Q4_K",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q4_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F16",
+     "F32",
+     "IQ4_NL"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_M": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 26.61,
+   "files": {
+    "UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf": [
+     15092736096,
+     "8d1e8959bfc6d8311ddb67caf71b3334fccff0d74550abccf89b92babd1327cd"
+    ],
+    "UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q4_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K"
+    ],
+    "embedding": [
+     "IQ4_NL"
+    ],
+    "experts": [
+     "IQ2_S",
+     "IQ3_S",
+     "IQ3_XXS",
+     "Q4_K"
+    ],
+    "head": [
+     "F32",
+     "Q5_K",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q4_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F16",
+     "F32",
+     "IQ4_NL"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_S": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 25.54,
+   "files": {
+    "UD-IQ2_S/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf": [
+     14020075616,
+     "b3564a9210e118b22a3062d741ab28a8e1038f6a94ae9b8e0ae3217cb368f8c4"
+    ],
+    "UD-IQ2_S/Qwen4-35B-A3B-UD-IQ2_S-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q4_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K"
+    ],
+    "embedding": [
+     "IQ4_NL"
+    ],
+    "experts": [
+     "IQ2_S",
+     "IQ3_S",
+     "IQ3_XXS",
+     "Q4_K"
+    ],
+    "head": [
+     "F32",
+     "Q5_K",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q4_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F16",
+     "F32",
+     "IQ4_NL"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_XS": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 24.47,
+   "files": {
+    "UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf": [
+     12954108000,
+     "790e2aa968be66f52fd0a0c0d34d41f7f4c1695e63bdb6e72212027076a2b155"
+    ],
+    "UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q4_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "IQ4_NL"
+    ],
+    "experts": [
+     "IQ2_S",
+     "IQ2_XS",
+     "IQ3_XXS",
+     "Q4_K"
+    ],
+    "head": [
+     "F32",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q4_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F16",
+     "F32",
+     "IQ4_NL"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_XXS": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 23.4,
+   "files": {
+    "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf": [
+     11876524128,
+     "a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b"
+    ],
+    "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q4_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q4_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "IQ4_NL"
+    ],
+    "experts": [
+     "IQ2_S",
+     "IQ2_XS",
+     "IQ2_XXS",
+     "IQ3_XXS",
+     "Q4_K"
+    ],
+    "head": [
+     "F32",
+     "Q5_K",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q4_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F16",
+     "F32",
+     "IQ4_NL"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ3_S": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 29.81,
+   "files": {
+    "UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf": [
+     18288935008,
+     "f90fbe8b2910dab37fb5302320f68282c760370834011f3b914f07641f02380b"
+    ],
+    "UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q4_K",
+     "Q6_K"
+    ],
+    "embedding": [
+     "Q5_K"
+    ],
+    "experts": [
+     "IQ3_S",
+     "IQ3_XXS",
+     "IQ4_XS",
+     "Q4_K"
+    ],
+    "head": [
+     "F32",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q4_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F16",
+     "F32",
+     "IQ4_NL"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ3_XXS": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 28.74,
+   "files": {
+    "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf": [
+     17214963808,
+     "baf836c679dd4613b4a91948a70e9aa7ca7ce4f5195083f9e46b60b6c0cd9f30"
+    ],
+    "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q4_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q4_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "IQ4_NL"
+    ],
+    "experts": [
+     "IQ3_S",
+     "IQ3_XXS",
+     "IQ4_XS",
+     "Q4_K"
+    ],
+    "head": [
+     "F32",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q4_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F16",
+     "F32",
+     "IQ4_NL"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_NL": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 33.1,
+   "files": {
+    "UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf": [
+     21581766752,
+     "4bf992f33edca0846495fd2ca4cf2ebd1bebca039447bebeb0d990d816b6d119"
+    ],
+    "UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q5_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q5_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "IQ4_NL"
+    ],
+    "experts": [
+     "IQ4_XS",
+     "Q4_K",
+     "Q5_K"
+    ],
+    "head": [
+     "F32",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q5_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F16",
+     "F32",
+     "IQ4_NL"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 32.04,
+   "files": {
+    "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf": [
+     20516282464,
+     "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"
+    ],
+    "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q5_K"
+    ],
+    "experts": [
+     "IQ4_XS",
+     "Q4_K",
+     "Q5_K"
+    ],
+    "head": [
+     "F32",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q5_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F16",
+     "F32",
+     "IQ4_NL"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:UD-Q2_K_XL": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 27.68,
+   "files": {
+    "UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf": [
+     16161538144,
+     "f24fad17c2c44302e95b501338790ab60b71da283e91460c4222a420cf01d406"
+    ],
+    "UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q4_K",
+     "Q5_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q4_K",
+     "Q5_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "IQ4_NL"
+    ],
+    "experts": [
+     "IQ3_S",
+     "IQ3_XXS",
+     "IQ4_XS",
+     "Q4_K"
+    ],
+    "head": [
+     "F32",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q4_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F16",
+     "F32",
+     "IQ4_NL"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:UD-Q3_K_XL": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 30.88,
+   "files": {
+    "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf": [
+     19360743520,
+     "8f74f0d5a9dda914c5dc2046249002d529cdbb84155559514921779d68b61810"
+    ],
+    "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q4_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q4_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "IQ4_NL"
+    ],
+    "experts": [
+     "IQ3_S",
+     "IQ4_XS",
+     "Q4_K"
+    ],
+    "head": [
+     "F32",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q4_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F16",
+     "F32",
+     "IQ4_NL"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 35.18,
+   "files": {
+    "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf": [
+     23664328800,
+     "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433"
+    ],
+    "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q5_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q5_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q5_K"
+    ],
+    "experts": [
+     "IQ4_XS",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K"
+    ],
+    "head": [
+     "F32",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q5_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F16",
+     "F32",
+     "IQ4_NL"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_S": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 34.18,
+   "files": {
+    "UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf": [
+     22655508576,
+     "abc32169ddeeec56f2a246a9372d2456ffe03073b5ef0fd901a9f38fe77f3080"
+    ],
+    "UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q5_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q5_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "IQ4_NL"
+    ],
+    "experts": [
+     "IQ4_XS",
+     "Q4_K",
+     "Q5_K"
+    ],
+    "head": [
+     "F32",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q5_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F16",
+     "F32",
+     "IQ4_NL"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 36.24,
+   "files": {
+    "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": [
+     24719106144,
+     "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"
+    ],
+    "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q5_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q5_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "IQ4_NL"
+    ],
+    "experts": [
+     "Q4_K",
+     "Q5_K",
+     "Q6_K"
+    ],
+    "head": [
+     "F32",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q5_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F16",
+     "F32",
+     "IQ4_NL"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_M": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 42.38,
+   "files": {
+    "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf": [
+     27017822816,
+     "c771c1adb2327a9948a272853e727b2e416a2e8f05b1f2dd4dfc73a9cb05db5d"
+    ],
+    "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf": [
+     15360344256,
+     "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q5_K"
+    ],
+    "experts": [
+     "Q5_K",
+     "Q6_K"
+    ],
+    "head": [
+     "F32",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q6_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F16",
+     "F32",
+     "Q5_1"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_S": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 41.26,
+   "files": {
+    "UD-Q5_K_S/Qwen4-35B-A3B-UD-Q5_K_S-00001-of-00002.gguf": [
+     25898205792,
+     "e65c5fe755ffb60147fd533a185d310a0a25d09237537dd8081a0d8595401f46"
+    ],
+    "UD-Q5_K_S/Qwen4-35B-A3B-UD-Q5_K_S-00002-of-00002.gguf": [
+     15360344256,
+     "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q8_0"
+    ],
+    "experts": [
+     "IQ4_XS",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K"
+    ],
+    "head": [
+     "F32",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q6_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F16",
+     "F32",
+     "Q5_1"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_XL": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 43.2,
+   "files": {
+    "UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf": [
+     27838636640,
+     "22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3"
+    ],
+    "UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf": [
+     15360344256,
+     "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q6_K"
+    ],
+    "experts": [
+     "Q5_K",
+     "Q6_K"
+    ],
+    "head": [
+     "F32",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q6_K"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F16",
+     "F32",
+     "Q5_1"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 50.95,
+   "files": {
+    "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf": [
+     29186981984,
+     "7a514ffeccea084e8e3713aac9b63f0df1d14c39b2aa806b845ae2645d4d550a"
+    ],
+    "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf": [
+     21760487616,
+     "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q6_K"
+    ],
+    "experts": [
+     "Q5_K",
+     "Q6_K",
+     "Q8_0"
+    ],
+    "head": [
+     "F32",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q8_0"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F16",
+     "F32",
+     "Q8_0"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K_XL": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 52.21,
+   "files": {
+    "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf": [
+     30450999392,
+     "106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33"
+    ],
+    "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf": [
+     21760487616,
+     "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q8_0"
+    ],
+    "dense": [
+     "F32",
+     "Q8_0"
+    ],
+    "embedding": [
+     "Q8_0"
+    ],
+    "experts": [
+     "Q6_K",
+     "Q8_0"
+    ],
+    "head": [
+     "F32",
+     "Q8_0"
+    ],
+    "mtp": [
+     "F32",
+     "Q8_0"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F16",
+     "F32",
+     "Q8_0"
+    ]
+   },
+   "runs": {
+    "cuda": "yes",
+    "hip": "yes",
+    "metal": "yes",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  },
+  "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL": {
+   "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+   "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+   "date": "2026-12-09",
+   "license": "apache-2.0",
+   "publisher": "unsloth",
+   "gb": 62.29,
+   "files": {
+    "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf": [
+     40530169952,
+     "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8"
+    ],
+    "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf": [
+     21760487616,
+     "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+    ]
+   },
+   "types": {
+    "attention": [
+     "BF16",
+     "F32",
+     "Q8_0"
+    ],
+    "dense": [
+     "BF16",
+     "F32"
+    ],
+    "embedding": [
+     "Q8_0"
+    ],
+    "experts": [
+     "BF16",
+     "Q8_0"
+    ],
+    "head": [
+     "F32",
+     "Q8_0"
+    ],
+    "mtp": [
+     "BF16",
+     "F32"
+    ],
+    "router": [
+     "F32"
+    ],
+    "table": [
+     "BF16",
+     "F16",
+     "F32",
+     "Q8_0"
+    ]
+   },
+   "runs": {
+    "cuda": "no",
+    "hip": "no",
+    "metal": "no",
+    "cpu": "unknown"
+   },
+   "runs_why": [
+    "cuda: experts down BF16",
+    "cuda: experts gate/up BF16",
+    "hip: experts down BF16",
+    "hip: experts gate/up BF16",
+    "metal: experts down BF16",
+    "metal: experts gate/up BF16",
+    "cpu: this engine's CPU expert path was not read in this run"
+   ],
+   "gate": [
+    "engines/qfn/src/kernels/cuda/iq_kernels.cu:801 and :802, its GU_FMTS and D_FMTS lists (SAGUARO_KGEO_QWEN4)",
+    "engines/qfn/include/saguaro_qfn/artifact/gguf_reader.hpp:56 ggml_type_name AND :134 block_geometry"
+   ]
+  }
+ },
+ "companions": {
+  "drafter": {
+   "files": {
+    "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf": [
+     240357440,
+     "6105d5449d575c797247cd624b72fe8c36f5507d371285ce1036a902edb8b4ca"
+    ],
+    "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf": [
+     431124544,
+     "641fb7844ce537112ac48b6a73d24dc5069eddb206e8a4f9e2fe21511640546c"
+    ]
+   }
+  },
+  "imatrix": {
+   "files": {
+    "imatrix_unsloth.gguf_file": [
+     389173984,
+     "47db5944ed3727c94f750061785bdb5949f34e77e8e5ecc715f313d9e5e96694"
+    ]
+   }
+  },
+  "mmproj": {
+   "files": {
+    "mmproj-Qwen4-35B-A3B-BF16.gguf": [
+     902822048,
+     "93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a"
+    ],
+    "mmproj-BF16.gguf": [
+     902822144,
+     "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
+    ],
+    "mmproj-F16.gguf": [
+     899283200,
+     "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"
+    ],
+    "mmproj-F32.gguf": [
+     1786304768,
+     "15a5c0d161a770948e7abfc0388d77f9af93bb7b66b9507bbdc7fed592befd4a"
+    ]
+   }
+  },
+  "mtp": {
+   "files": {
+    "mtp-patch/mtp-patch-20261207.bin": [
+     486792192,
+     "05cb20f2a2d2b78535ddf8fdd2a3463feb179c9904f117d1584dd90516bfad7f"
+    ],
+    "MTP/mtp-Qwen4-35B-A3B-BF16.gguf": [
+     3763559936,
+     "4e5f55ce1e550633125d821aa82f55a7f1223d7d19c57ad887f5ab453806a899"
+    ],
+    "MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf": [
+     1578429920,
+     "7f8c0bb48b83d2cb25bc97d1106c6d751a8be588ef8dd4a109b18b15e86e33aa"
+    ],
+    "MTP/mtp-Qwen4-35B-A3B-Q5_K.gguf": [
+     1685523936,
+     "b35fce58d49dcfea1d8eb4907b2a7791d4fed3de5f309113b95b81613ca590dc"
+    ],
+    "MTP/mtp-Qwen4-35B-A3B-Q6_K.gguf": [
+     1799311328,
+     "7deedceb24d78e98a7afbb3eee2c05d25be573235770dd7b210a65f6726f9df2"
+    ],
+    "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf": [
+     2006805984,
+     "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"
+    ]
+   }
+  },
+  "table": {
+   "files": {
+    "ngram/Qwen4-35B-A3B-ngram-BF16.gguf": [
+     40960917696,
+     "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49"
+    ],
+    "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf": [
+     21760487616,
+     "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+    ],
+    "engram/Qwen4-35B-A3B-engram-BF16.gguf_file": [
+     40960917696,
+     "a58ad32bc6398722fb79ea3a67f3cce6ac43888cec3842aefd0e10d52016a68f"
+    ],
+    "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file": [
+     11520258240,
+     "da740466adc6ca45106b7bb1612a6f47be3c0079364be382c299aa001287ba2b"
+    ],
+    "engram/Qwen4-35B-A3B-engram-Q5_1.gguf_file": [
+     15360344256,
+     "00cb6246372f4365b26eeda2fbda9c73f3a4292477e856be90e61aaf5759d0ae"
+    ],
+    "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file": [
+     21760487616,
+     "0d6fdae2bf06db3dc0275cc307f147b2b4f74d0c1406f22713a6ee45ce4e31ec"
+    ]
+   }
+  },
+  "aux": {
+   "_": "the repo's own text files (the RCO allocations, the kept-experts lists, the MTP patch): not in LFS, so the API carries no sha256 for them - the hash here is the git blob's sha1, and the revision pins them as much as a sha256 would",
+   "files": {
+    "mtp-patch/mtp-patch-20261207.json": [
+     18053,
+     "e8d4f852f51600142e008ad660826b7c955c0b53"
+    ],
+    "tensor-allocation/Qwen4-35B-A3B-GSQ-RCO-IQ2_S.rco-allocation.txt": [
+     30314,
+     "bd6b515c0598cfccf21da1b93ee12862c567204c"
+    ],
+    "tensor-allocation/Qwen4-35B-A3B-GSQ-RCO-IQ3_S.rco-allocation.txt": [
+     30196,
+     "1b3a52b0290d498f15afb235c3c220affb9afa9d"
+    ],
+    "tensor-allocation/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.rco-allocation.txt": [
+     30231,
+     "08d28f2318c8257bbd3fd55cfb5375efebdb48ba"
+    ],
+    "tensor-allocation/Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL.rco-allocation.txt": [
+     30278,
+     "b8b9868bc21016b7ff11fd396f3df6c1080e335b"
+    ],
+    "tensor-allocation/Qwen4-35B-A3B-GSQ-RCO-Q3_K.rco-allocation.txt": [
+     29964,
+     "060eac69f0f740ab09165d870e651c31e8a1e83c"
+    ],
+    "tensor-allocation/Qwen4-35B-A3B-GSQ-RCO-Q3_K_XL.rco-allocation.txt": [
+     30042,
+     "92461656e4e678157fb5e93d43cfb5c8f72f113a"
+    ],
+    "tensor-allocation/Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS.rco-allocation.txt": [
+     29964,
+     "6e0f5bfc2ebf76aaae14adfcac95184a7c483401"
+    ],
+    "tensor-allocation/Qwen4-35B-A3B-GSQ-RCO-Q4_K_S.rco-allocation.txt": [
+     30143,
+     "f7424704de8f10018e3fe1bb04324ef9c4009f12"
+    ]
+   }
+  }
+ }
+}
