@@ -16255,6 +16255,11 @@ vs.d_skip_usage = gs.d_skip_usage;
         saguaro::mem::PressureMonitor::Config fpc;
         fpc.shared_mode = fp_shared;
         fpc.devices = (int) gv_parts;
+#if defined(SAGUARO_GPU_METAL) && defined(__APPLE__)
+        // Metal's "card use" is this process's own allocation and the Ledger books it as unified, not device: the
+        // figure would call all of it foreign.  Other programs show in macOS's pressure level (fps.mac below).
+        fpc.devices = 0;
+#endif
         fpc.device_reserve = gw_lim.below_bytes;
         fpc.step_bytes = gw_lim.step_bytes;
         fpc.host_floor = saguaro::mem::kHostFloorBytes;
