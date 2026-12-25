@@ -18,8 +18,10 @@
 //
 // Q9 (ref/DECISIONS-ken-glimmer.md): the activations alone are the loan, counted in the guarantee (D-031);
 // the plan's figure is kVisionLoanEstimate (glm_place.hpp - the one glm_spec.hpp's vision fact counts).
-// Where the encode runs (the GPU when it fits beside the model, else the K/V park, else the CPU - R1's
-// order) is step 5's place; this step's program is the CPU one (on_gpu() false).
+// (gl-pictures-141 step 5) R1's order is the tower's place() (glm_vision.hpp's choose_place, on the seat's
+// loan): the loop gathers the facts at the moment a picture request is admitted, asks, parks the room the
+// answer needs, tells the tower the backend (set_gpu), and starts the program at it - a program running at
+// the other backend is started fresh at the next encode (QFN's restart; Q9's place is per encode).
 #pragma once
 
 #include "glimmer/vision/glm_vision.hpp"
@@ -64,8 +66,21 @@ public:
     // False + err: the program refused (its words), died, or its answer is not an OK line.
     bool encode(const std::string& blob, const std::string& out, std::string& err) override;
 
-    // Where the last encode ran: the CPU program in this step (step 5's place decides the GPU).
-    bool on_gpu() const override { return on_gpu_; }
+    // Where the last encode ran (the backend its program was started at; the place() of that encode).
+    bool on_gpu() const override;
+
+    // (gl-pictures-141 step 5) R1's order - glm_vision.hpp's choose_place's own - on the seat's loan:
+    // free VRAM now, else the K/V park then the encode (park_bytes = loan - free_vram), else the CPU.
+    // choose_place itself takes the family's Loan formula (loan_for()'s per-card figures, the card-side
+    // reader's); the host's place uses the seat's figure (peak_bytes()), so the place agrees with what the
+    // plan guaranteed - the two agree within the plan's band (kVisionLoanEstimate is that band's figure).
+    saguaro::model::vision::PlacePlan place(const saguaro::model::vision::PlaceFacts& f) const override;
+
+    // (gl-pictures-141 step 5) The backend the loop tells this tower's next encode to run at.  Only
+    // recorded here - the restart is the encoder thread's, at the next encode (ensure_running starts the
+    // program at the told backend when the running one is at the other), so the sched thread never blocks
+    // on a program start.
+    void set_gpu(bool gpu) override;
 
 private:
     bool ensure_running(std::string& err);   // the lazy start + the READY handshake (mu_ held)
@@ -76,6 +91,8 @@ private:
     std::unique_ptr<VisionProc> proc_;
     bool started_ = false;
     bool on_gpu_ = false;
+    bool want_gpu_ = false;     // (step 5) the backend the next encode's program starts at
+    bool running_gpu_ = false;  // (step 5) the backend the running program has
 };
 
 }  // namespace glimmer::vision

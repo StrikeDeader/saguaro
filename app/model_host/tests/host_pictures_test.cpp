@@ -182,6 +182,17 @@ std::vector<int32_t> pic_prompt(const std::vector<int32_t>& head, int span, cons
     return cat(p, tail);
 }
 
+// (gl-pictures-141 step 5) step and yield until the encode thread holds the encode (the cancel case's
+// pattern below: a fixed step count races the thread's start), on a wall-clock budget
+bool wait_encode(sched::HostLoop& loop, toy::SyntheticTower* t, int seconds = 10) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    while (t->encodes() == 0 && std::chrono::steady_clock::now() < deadline) {
+        loop.step();
+        std::this_thread::yield();
+    }
+    return t->encodes() > 0;
+}
+
 void cases(bool device) {
     g_seat = device ? "device seat (gpu::fake)" : "host seat";
     const std::string dir0 = (std::filesystem::temp_directory_path() /
@@ -506,6 +517,157 @@ void cases(bool device) {
             std::filesystem::remove(blob);
         }
         std::filesystem::remove_all(dir0);
+    }
+
+    // ---- (gl-pictures-141 step 5) R1's order's place: the park's room, the CPU fallback, the restore -------
+
+    {   // the loan does not fit beside the model and the park makes the room: the idle conversation's K/V
+        // parks before the encode starts, the asking one's stays (its read waits on the rows), and the room
+        // goes back when the encode lands
+        Rig r(device, "toy-pic", 2, 0);
+        toy::SyntheticTower* t = r.tower();
+        r.submit(0, prompt_of(31, 12), 6);
+        r.run();
+        CHECK(r.ev.s[0].error.empty());
+        conv::Record* idle_rec = r.store->records().front();
+        const uint64_t idle_bytes = r.store->device_bytes(*idle_rec);
+        CHECK(idle_bytes > 0 && idle_rec->tier == conv::Tier::device && !idle_rec->busy);
+
+        t->gate = true;
+        t->place_mode = 1;
+        t->place_gpu = true;
+        t->place_park = idle_bytes;
+        const std::string blob = tmp_name("place-park");
+        write_img1(blob, {solid(8, 61)});
+        const auto prompt = pic_prompt(prompt_of(32, 8), 4, prompt_of(33, 4));
+        r.submit(1, prompt, 5, blob);
+        CHECK(wait_encode(*r.loop, t));
+        CHECK(idle_rec->tier == conv::Tier::host);   // the room parked before the encode started
+        CHECK(r.store->records().size() == 2);
+        conv::Record* own = nullptr;
+        for (conv::Record* p : r.store->records())
+            if (p != idle_rec) own = p;
+        CHECK(own && own->tier == conv::Tier::device);   // the asking one's stays: its read waits on it
+        CHECK(t->last_gpu() && t->gpu_calls() >= 1);
+        t->gate_open = true;
+        r.run();
+        CHECK(r.ev.s[1].error.empty());
+        CHECK(r.ev.s[1].toks == toy::toy_greedy(prompt, 5));
+        CHECK(idle_rec->tier == conv::Tier::device);   // the room went back when the encode landed
+        std::filesystem::remove(blob);
+    }
+
+    {   // the park's order: the idle conversations' K/V park oldest first - here the plan's room sits
+        // strictly between the newer and the older one's bytes (the store grows by powers of two: the
+        // older one's 30 cells grow to 32, the newer one's 14 stay at 16), so only the oldest-first order
+        // leaves the newer one's alone (the older one's alone fills the room)
+        Rig r(device, "toy-pic", 2, 0);
+        toy::SyntheticTower* t = r.tower();
+        r.submit(0, prompt_of(41, 24), 6);   // the older one's: 30 cells, grown to 32
+        r.run();
+        r.submit(1, prompt_of(42, 8), 6);    // the newer one's: 14 cells, at the initial 16
+        r.run();
+        CHECK(r.ev.s[0].error.empty() && r.ev.s[1].error.empty());
+        auto recs = r.store->records();
+        CHECK(recs.size() == 2);
+        conv::Record* older = recs[0]->stamp <= recs[1]->stamp ? recs[0] : recs[1];
+        conv::Record* newer = older == recs[0] ? recs[1] : recs[0];
+        const uint64_t older_bytes = r.store->device_bytes(*older);
+        const uint64_t newer_bytes = r.store->device_bytes(*newer);
+        CHECK(older_bytes > newer_bytes);   // the longer conversation's K/V is the larger one's
+        CHECK(older->tier == conv::Tier::device && newer->tier == conv::Tier::device);
+
+        t->gate = true;
+        t->place_mode = 1;
+        t->place_gpu = true;
+        t->place_park = newer_bytes + 1;   // past the newer one's, short of the older one's
+        const std::string blob = tmp_name("place-order");
+        write_img1(blob, {solid(8, 62)});
+        const auto prompt = pic_prompt(prompt_of(43, 8), 4, prompt_of(44, 4));
+        r.submit(2, prompt, 5, blob);
+        CHECK(wait_encode(*r.loop, t));
+        CHECK(older->tier == conv::Tier::host);    // oldest first: the older one's alone filled the room
+        CHECK(newer->tier == conv::Tier::device);  // and the newer one's stayed (the order parks oldest first)
+        t->gate_open = true;
+        r.run();
+        CHECK(r.ev.s[2].error.empty());
+        CHECK(r.ev.s[2].toks == toy::toy_greedy(prompt, 5));
+        CHECK(older->tier == conv::Tier::device && newer->tier == conv::Tier::device);
+        std::filesystem::remove(blob);
+    }
+
+    {   // the CPU: the tower answers the CPU (the park cannot make the room), nothing parks, the encode
+        // runs and the answer is the same
+        Rig r(device, "toy-pic", 2, 0);
+        toy::SyntheticTower* t = r.tower();
+        r.submit(0, prompt_of(51, 12), 6);
+        r.run();
+        conv::Record* idle_rec = r.store->records().front();
+        t->place_mode = 1;
+        t->place_gpu = false;
+        const std::string blob = tmp_name("place-cpu");
+        write_img1(blob, {solid(8, 63)});
+        const auto prompt = pic_prompt(prompt_of(52, 8), 4, prompt_of(53, 4));
+        r.submit(1, prompt, 5, blob);
+        r.run();
+        CHECK(r.ev.s[1].error.empty());
+        CHECK(r.ev.s[1].toks == toy::toy_greedy(prompt, 5));
+        CHECK(!t->last_gpu() && t->gpu_calls() >= 1);   // the loop told the CPU
+        CHECK(idle_rec->tier == conv::Tier::device);
+        conv::Record* own = nullptr;
+        for (conv::Record* p : r.store->records())
+            if (p != idle_rec) own = p;
+        CHECK(own && own->tier == conv::Tier::device);   // nothing parked
+        std::filesystem::remove(blob);
+    }
+
+    {   // the park falls short of the plan's room: the CPU, and the partial park goes back best-effort
+        Rig r(device, "toy-pic", 2, 0);
+        toy::SyntheticTower* t = r.tower();
+        r.submit(0, prompt_of(61, 12), 6);
+        r.run();
+        conv::Record* idle_rec = r.store->records().front();
+        t->place_mode = 1;
+        t->place_gpu = true;
+        t->place_park = uint64_t(1) << 30;   // past everything parkable
+        const std::string blob = tmp_name("place-short");
+        write_img1(blob, {solid(8, 64)});
+        const auto prompt = pic_prompt(prompt_of(62, 8), 4, prompt_of(63, 4));
+        r.submit(1, prompt, 5, blob);
+        r.run();
+        CHECK(r.ev.s[1].error.empty());
+        CHECK(r.ev.s[1].toks == toy::toy_greedy(prompt, 5));
+        CHECK(!t->last_gpu());   // the shortfall fell back to the CPU
+        CHECK(idle_rec->tier == conv::Tier::device);   // the partial park went back
+        conv::Record* own = nullptr;
+        for (conv::Record* p : r.store->records())
+            if (p != idle_rec) own = p;
+        CHECK(own && own->tier == conv::Tier::device);   // and the asking one's too
+        std::filesystem::remove(blob);
+    }
+
+    {   // the asking conversation's own K/V parks when no idle one's can make the room (the single
+        // conversation's case): its read waits for the rows, the room goes back when the encode lands
+        Rig r(device, "toy-pic", 2, 0);
+        toy::SyntheticTower* t = r.tower();
+        t->gate = true;
+        t->place_mode = 2;   // the GPU with everything parkable parked
+        t->place_gpu = true;
+        const std::string blob = tmp_name("place-own");
+        write_img1(blob, {solid(8, 65)});
+        const auto prompt = pic_prompt(prompt_of(71, 8), 4, prompt_of(72, 4));
+        r.submit(0, prompt, 5, blob);
+        CHECK(wait_encode(*r.loop, t));
+        CHECK(r.store->records().size() == 1);
+        conv::Record* own = r.store->records().front();
+        CHECK(own->tier == conv::Tier::host);   // its own K/V parked: the encode's room
+        CHECK(t->last_gpu());
+        t->gate_open = true;
+        r.run();
+        CHECK(r.ev.s[0].error.empty());
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(prompt, 5));
+        CHECK(own->tier == conv::Tier::device);   // the room went back when the encode landed
+        std::filesystem::remove(blob);
     }
 
     {   // a cancel while its encode is held: the request ends, the host goes on

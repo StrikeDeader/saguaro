@@ -59,6 +59,19 @@ public:
     bool encode(const std::string& blob, const std::string& out, std::string& err) override;
     bool on_gpu() const override { return on_gpu_; }
 
+    // (gl-pictures-141 step 5) the place seam (R1's order): place_mode 0 answers the GPU when the free
+    // VRAM covers the loan and the CPU otherwise - never a park (the fake card's free figure is not the
+    // tests' to set); 1 answers the fixed plan (place_gpu / place_park); 2 the GPU with everything
+    // parkable parked - the parking cases' knobs.
+    saguaro::model::vision::PlacePlan place(const saguaro::model::vision::PlaceFacts& f) const override;
+    // the backend the loop told (the tests read it: the loop's pic_place calls set_gpu before pic_start)
+    void set_gpu(bool gpu) override {
+        last_gpu_ = gpu;
+        ++gpu_calls_;
+    }
+    bool last_gpu() const { return last_gpu_; }
+    int gpu_calls() const { return gpu_calls_.load(); }
+
     int encodes() const { return encodes_.load(); }
     void set_on_gpu(bool v) { on_gpu_ = v; }
     // the knobs (the tests' side)
@@ -66,12 +79,18 @@ public:
     std::atomic<bool> gate{false}, gate_open{false};
     std::string fail_msg;
     int drop_records = 0;
+    int place_mode = 0;          // (step 5) 0: GPU when the free VRAM covers the loan, else CPU (never parks);
+                                 //    1: the fixed plan below; 2: the GPU with everything parkable parked
+    bool place_gpu = false;      // (step 5) modes 1/2's answer
+    uint64_t place_park = 0;     // (step 5) mode 1's park room
 
 private:
     int n_embd_, tokens_;
     uint64_t loan_;
     bool on_gpu_ = false;
     std::atomic<int> encodes_{0};   // (host-pictures-141 step 4) the encode thread counts, the test reads
+    std::atomic<bool> last_gpu_{false};   // (step 5) the backend the loop's pic_place told
+    std::atomic<int> gpu_calls_{0};       // (step 5) how many times it told
 };
 
 // ---- what a Model's prefill saw (the picture step's record, for the tests) --------------------------------------

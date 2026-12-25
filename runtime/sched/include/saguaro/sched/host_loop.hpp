@@ -224,6 +224,11 @@ private:
         bool pic_built = false;
         std::vector<model::PictureRows> pic_rows;
         std::vector<std::vector<float>> pic_bufs;
+        // (gl-pictures-141 step 5) the place this row's encode was told to run at, and the records parked
+        // to make its room (idle first, then the asking conversation's own - restored when the encode
+        // lands, pic_drop covering finish / fail / a cancel)
+        bool pic_gpu = false;
+        std::vector<conv::Record*> pic_parked;
         int lane = -1;              // the step it is in
         uint64_t turn = 0;          // its last step: the group takes the chats that waited longest
         Clock::time_point t_submit, t_admit, t_first, t_read;   // t_read: its read's last call, or its start
@@ -297,6 +302,11 @@ private:
     bool pic_build(Row& r, int64_t total, std::string& err);
     bool pics_ready() const;
     void pic_drop(Row& r);   // the row's encode's answer file gone (finish / fail / a cancel)
+    // (gl-pictures-141 step 5) R1's order for a picture request's encode, from the facts at the moment it
+    // is admitted (host_loop.cpp): the free VRAM now; else the K/V park, then the encode; else the CPU.
+    // The parked records go back when the encode lands (restore_pics, from read_one and pic_drop).
+    void pic_place(Row& r, conv::Record* rec);
+    void restore_pics(Row& r);
 
     model::Model& m_;
     model::ModelSpec spec_;

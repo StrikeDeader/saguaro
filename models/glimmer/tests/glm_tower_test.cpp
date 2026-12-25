@@ -3,6 +3,8 @@
 // (one SVE1 record per picture), the refusals (a missing program or mmproj, a width mismatch, a non-IMG1
 // blob), a program that dies and is started again (QFN's restart), and the seat's facts (the loan is the
 // planner's figure - kVisionLoanEstimate pinned here so the two cannot drift; the cap is the family's).
+// (gl-pictures-141 step 5) R1's order's place - where the next encode runs, from the facts at that moment -
+// and the program's backend's flip (set_gpu; a program at the other backend is started fresh).
 // The program is a fake (tests/fake_vision_reader.cpp): deterministic records, no mtmd, no mmproj, no
 // device - the lifecycle is what this test checks (the plan's "CPU tests"; GL1.5's synthetic-tower pattern).
 #include "glimmer/vision/glm_tower.hpp"
@@ -141,7 +143,7 @@ int main() {
               "the tower's loan is the planner's figure (glm_place.hpp's kVisionLoanEstimate)");
         CHECK(t.tokens_per_picture() == Limits::tokens_per_picture && Limits::tokens_per_picture == 4096,
               "the cap is the family's 4,096");
-        CHECK(!t.on_gpu(), "step 1's program is the CPU one");
+        CHECK(!t.on_gpu(), "the program's backend defaults to the CPU (step 5's place tells it otherwise)");
     }
 
     // ---- the cold encode: the lazy start, the READY handshake, the ENC round trip, the answer --------------
@@ -203,6 +205,57 @@ int main() {
         CHECK(err.find("ended") != std::string::npos, "and says the program ended: %s", err.c_str());
         CHECK(t.encode(make_blob(1, 4, 4, 5), tmp_path("out7"), err), "the next encode starts a fresh program: %s",
               err.c_str());
+    }
+
+    // ---- (gl-pictures-141 step 5) R1's order's place and the backend's flip ---------------------------------
+    // The tower answers where the next encode should run from the facts at that moment (the loop's
+    // pic_place gathers them), and set_gpu tells the program's backend - a program at the other backend is
+    // started fresh at the next encode (Q9's place is per encode; QFN's restart).  The fake ignores --gpu:
+    // the flip's observable here is that the encode runs and on_gpu() reports the backend it was told at.
+    {
+        GlimmerTower t(base_cfg(mmproj));
+        using Facts = saguaro::model::vision::PlaceFacts;
+        using Plan = saguaro::model::vision::PlacePlan;
+        const uint64_t loan = t.peak_bytes();
+        CHECK(loan == saguaro::model::glimmer::kVisionLoanEstimate && loan > 0, "the loan is the plan's figure");
+
+        Facts f;   // the free VRAM covering the loan: the GPU, nothing parked
+        f.loan = loan;
+        f.free_vram = loan;
+        Plan p = t.place(f);
+        CHECK(p.gpu && p.park_bytes == 0, "the free VRAM covering the loan: the GPU, nothing parked");
+
+        f.free_vram = loan / 2;   // the loan not fitting: the K/V park makes the room, then the encode
+        f.parkable = loan;
+        f.host_ram = loan;
+        p = t.place(f);
+        CHECK(p.gpu && p.park_bytes == loan - loan / 2,
+              "the loan not fitting: the park then the encode (the room is the shortfall)");
+
+        f.parkable = loan / 2 - 1;   // the park cannot make the room
+        p = t.place(f);
+        CHECK(!p.gpu && p.park_bytes == 0, "no room to park: the CPU");
+
+        f.parkable = loan;
+        f.host_ram = loan / 2 - 1;   // the host RAM short of the park's room (the CPU encode's own cost)
+        p = t.place(f);
+        CHECK(!p.gpu, "the host RAM short of the park's room: the CPU");
+
+        f.free_vram = 0;   // a CPU host (no device): the park's room is the only road to a card
+        f.parkable = loan;
+        f.host_ram = loan;
+        p = t.place(f);
+        CHECK(p.gpu && p.park_bytes == loan, "no free VRAM at all: the whole loan is the park's room");
+
+        // the backend's flip: told a card, the encode runs and reports it; told the CPU, the program is
+        // started fresh at the other backend and the encode reports that (Q9's per-encode place)
+        std::string err;
+        t.set_gpu(true);
+        CHECK(t.encode(make_blob(1, 4, 4, 9), tmp_path("out-gpu"), err), "the card-told encode runs: %s", err.c_str());
+        CHECK(t.on_gpu(), "the encode ran where it was told (a card)");
+        t.set_gpu(false);
+        CHECK(t.encode(make_blob(1, 4, 4, 10), tmp_path("out-cpu"), err), "the CPU-told encode runs: %s", err.c_str());
+        CHECK(!t.on_gpu(), "and the program restarted at the other backend (Q9's per-encode place)");
     }
 
     for (const std::string& p : g_paths) std::remove(p.c_str());

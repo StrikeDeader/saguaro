@@ -1,5 +1,5 @@
 // models/glimmer/vision/glm_tower.cpp - Glimmer's seat adapter over the external vision program
-// (gl-pictures-141 step 1).  See glm_tower.hpp for the shape and the decisions it records.
+// (gl-pictures-141 steps 1 and 5).  See glm_tower.hpp for the shape and the decisions it records.
 #include "glimmer/vision/glm_tower.hpp"
 
 #include "glimmer/vision/glm_proc.hpp"
@@ -40,13 +40,46 @@ uint64_t GlimmerTower::peak_bytes() const {
 void GlimmerTower::stop_locked() {
     if (proc_) proc_->stop();
     started_ = false;
+    running_gpu_ = false;   // (step 5) a stopped program has no backend; the next encode starts one
+}
+
+saguaro::model::vision::PlacePlan GlimmerTower::place(const saguaro::model::vision::PlaceFacts& f) const {
+    // R1's order - choose_place's own (glm_vision.cpp), on the seat's loan: free VRAM now; else the K/V
+    // park then the encode (the loop parks park_bytes on its own thread before the encode starts); else
+    // the CPU (the CPU program, nothing parked).
+    saguaro::model::vision::PlacePlan plan;
+    if (f.free_vram >= f.loan) {
+        plan.gpu = true;
+        return plan;
+    }
+    const uint64_t need = f.loan - f.free_vram;
+    if (f.parkable >= need && f.host_ram >= need) {
+        plan.gpu = true;
+        plan.park_bytes = need;
+    }
+    return plan;
+}
+
+void GlimmerTower::set_gpu(bool gpu) {
+    // Only recorded here: the restart is the encoder thread's, at the next encode (ensure_running starts
+    // the program at the told backend when the running one is at the other), so the sched thread never
+    // blocks on a program start.
+    std::lock_guard lk(mu_);
+    want_gpu_ = gpu;
+}
+
+bool GlimmerTower::on_gpu() const {
+    return on_gpu_;
 }
 
 bool GlimmerTower::ensure_running(std::string& err) {
-    if (started_ && proc_ && proc_->alive()) return true;
-    if (started_) stop_locked();   // a program that died: a fresh one for this encode (QFN's restart)
+    if (started_ && proc_ && proc_->alive() && running_gpu_ == want_gpu_) return true;
+    // a program that died, or running at the other backend: a fresh one for this encode (QFN's restart;
+    // Q9's place is per encode - a backend switch is a restart, never a reconfiguration)
+    if (started_) stop_locked();
     std::vector<std::string> args = {cfg_.exe, "--mmproj", cfg_.mmproj,
                                      "--max-tokens", std::to_string(Limits::tokens_per_picture)};
+    if (want_gpu_) args.push_back("--gpu");
     if (cfg_.threads > 0) {
         args.push_back("--threads");
         args.push_back(std::to_string(cfg_.threads));
@@ -79,7 +112,8 @@ bool GlimmerTower::ensure_running(std::string& err) {
         return false;
     }
     started_ = true;
-    on_gpu_ = false;   // step 1: the CPU program; step 5's place decides the GPU
+    running_gpu_ = want_gpu_;   // (step 5) the program now runs at the backend the place told
+    on_gpu_ = want_gpu_;
     return true;
 }
 
