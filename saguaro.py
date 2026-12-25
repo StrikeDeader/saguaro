@@ -12312,13 +12312,16 @@ def choose_qfn_quant(a, prev: dict, gpus: list, ram: float) -> str:
     keys = list(Q.QFN_QUANTS)
     want = getattr(a, "qfn_quant", None)
     if not want:
+        # (the AMD note only on an AMD PC (PLAN-t40-support-141 item 3): the cards are the AMD ones when their
+        #  arch is a gfx name - a NVIDIA PC's menu says nothing about AMD)
+        amd = any(str(g.get("arch") or "").startswith("gfx") for g in gpus)
         before = (prev.get("installer") or {}).get("qwen_quant")
         rec = next((k for k in QFN_RECOMMEND if qfn_quant_fit(k, gpus, ram) is None), QFN_DEFAULT_QUANT)
         rows = []
         for k in keys:
             m, why = qfn_entry(k), qfn_quant_fit(k, gpus, ram)
             note = ("cannot run on this PC" if why else "recommended" if k == rec else
-                    "not measured on AMD yet" if not m.get("measured") else None)
+                    "not measured on AMD yet" if not m.get("measured") and amd else None)
             rows.append((Q.shown("qfn", k, m["download_gb"]), note,
                          (why + ". " if why else "") + m["about"] + (f". Measured: {m['measured']}" if m.get("measured")
                                                                      else "")))
@@ -14052,7 +14055,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     else:
         split = Q4F.layer_split(m, cards)
     if len(cards) > 1:
-        t4_clock_note(cards)
+        clock_note(cards)
     cvision, cvram_elastic = None, False
     reserve = getattr(a, "vram_reserve_mib", None)
     if reserve is None:
@@ -15115,7 +15118,7 @@ def choose_hy4_quant(a, prev: dict) -> str:
     rows = []
     for k in order:
         gb = hy4_entry(k)["download_gb"]
-        note = "measured on 4x Tesla T4" if k in HY4F.MEASURED else "not measured on Tesla T4s yet"
+        note = "measured on 4x Tesla T4" if k in HY4F.MEASURED else "not measured on these cards yet"
         rows.append((Q.shown("hy4", k, gb), "recommended" if k == rec else None,
                      f"{hy4_quant_table(k).get('about', 'GGUF')}; about {sizes[k]:.0f} GB of VRAM and RAM together; "
                      + note))
@@ -15330,22 +15333,32 @@ def set_up_hy4(a, prev: dict) -> Path | None:
         ok("pictures: off (--no-vision): the model reads text only")
     elif hy4_pack_has_vision(pack):
         ok("pictures: on - the model's vision tower runs in the engine and takes no VRAM of its own (not measured "
-           "on Tesla T4s yet)")
+           "on these cards yet)")
     else:
         ok("no vision tower in this pack: text only")
     cfg_path = write_config_hy4(a, pc, meta, pack, ctx, models, d, quant, lay)   # 8
     if len(pc["gpus"]) > 2:
-        t4_clock_note(pc["gpus"])
+        clock_note(pc["gpus"])
     return cfg_path
 
 
-def t4_clock_note(cards: list) -> None:
-    """A layer split over Tesla T4s: their clocks idle while a card waits its turn - the setup says to lock them."""
-    if len(cards) < 2 or not all("T4" in str(g.get("name", "")) for g in cards):
+def clock_note(cards: list) -> None:
+    """A layer split over passively cooled cards: their clocks idle while a card waits its turn - the setup says
+    to lock them.  Every NVIDIA layer split of two or more cards gets the advice (PLAN-t40-support-141 item 6,
+    D-069: no card's product name decides anything here - an NVIDIA card's arch is a compute-capability number,
+    an AMD card's a gfx name): the clock is the card's own maximum, read with nvidia-smi's clocks.max.sm, and
+    the power limit the card itself reports or left out."""
+    if len(cards) < 2:
         return
-    say("  Tesla T4s idle their clocks while a card waits its turn: lock them before you start (a layer split "
-        "writes up to twice as fast locked, and the speeds quoted here are with them locked) -")
-    say("    sudo nvidia-smi -lgc 1590,1590        (undo: sudo nvidia-smi -rgc; the 70 W power cap still applies)")
+    if not all(str(g.get("arch") or "").isdigit() for g in cards):
+        return    # (an AMD card's arch is a gfx name: nvidia-smi's clock commands are the NVIDIA cards' own)
+    say("  These cards idle their clocks while a card waits its turn: lock them before you start (a layer "
+        "split writes up to twice as fast locked) -")
+    say("    nvidia-smi --query-gpu=clocks.max.sm,power.limit --format=csv,noheader,nounits"
+        "   (each card's max clock, MHz, and its power limit, W)")
+    say("    sudo nvidia-smi -lgc <max>,<max>         (lock to that card's max; undo: sudo nvidia-smi -rgc)")
+    say("    sudo nvidia-smi -pl <watts>              (the power limit the card reports; leave it out to "
+        "keep the driver's)")
 
 
 def ik2_entry(quant: str | None = None) -> dict:
@@ -15953,10 +15966,17 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     else:
         gpus = [dict(g, arch=75) for g in pc["gpus"]] if intel else pc["gpus"]   # (Arc card: the fit plans by its
         lay = IK2F.layout(gpus, len(gpus), experts_gib=ex)                       #  VRAM, as on a Turing-class card)
-        if lay is None or len(lay["gpus"]) != len(pc["gpus"]):
+        if lay is None:
             fail(IK2F.unsupported("cuda", len(pc["gpus"]), pc["gpus"], mem_gb()[0], ex) or
-                 f"{IK2_SHOWN}: the first card chosen holds every expert alone - the second is not used (one card is "
-                 "faster there)", "pick the cards with --gpu N or --gpus A,B")
+                 f"{IK2_SHOWN}: no card chosen can run it", "pick the cards with --gpu N or --gpus A,B")
+        if len(lay["gpus"]) != len(pc["gpus"]):
+            # (the first card holds every expert alone - two Tesla T40s' 24 GB cards each do (PLAN-t40-support-141
+            #  item 4).  The layout runs on the one card (one card is faster there); this used to stop and ask for
+            #  --gpu N, so a two-card PC that named both cards could not finish where a one-card PC finishes - two
+            #  cards were worse than one.  It runs on the one card and says the second is not used.)
+            ok(f"{IK2_SHOWN}: the first card chosen holds every expert alone - it runs on that one card (one card "
+               "is faster there); the second is not used")
+            pc = {**pc, "gpus": lay["gpus"]}
     step(2, "your choices")                            # 2
     m = ik2_entry(quant)
     ok(f"model: {local.name + f' (your own file, {ex:.1f} GB of experts)' if local else Q.shown('ik2', quant, m['download_gb'])}"
@@ -17997,10 +18017,14 @@ def main() -> int:
             else:
                 why = IK2F.unsupported("cuda", len(pc["gpus"]), pc["gpus"], mem_gb()[0])
                 lay = IK2F.layout(pc["gpus"], len(pc["gpus"]))
-            if why or lay is None or len(lay["gpus"]) != len(pc["gpus"]):
-                fail(why or f"{IK2_SHOWN}: the first card chosen holds every expert alone - the second is not used",
+            if why or lay is None:
+                fail(why or f"{IK2_SHOWN}: no card chosen can run it",
                      "pick the cards with --gpu N or --gpus A,B" + ("" if pc.get("backend") != "hip" else
                                                                     "; a smaller quant of your own: --model-dir"))
+            if len(lay["gpus"]) != len(pc["gpus"]):
+                # (the setup's own line for the collapse (set_up_ik2): --check reports what the setup would write)
+                say(f"{IK2_SHOWN}: the first card chosen holds every expert alone - it runs on that one card (one "
+                    "card is faster there); the second is not used")
             say(f"{IK2_SHOWN} on these cards - {lay['said']}" + (f": {IK2F.speeds(lay)}" if IK2F.speeds(lay) else "") + ".")
         elif fam == "hy4":
             quant = getattr(a, "hy4_quant", None) or HY4_DEFAULT_QUANT

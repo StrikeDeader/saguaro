@@ -263,6 +263,10 @@ setting is in [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md).
 - **AMD on Linux: the expert cache is sized from the card's real free memory,** counting what the desktop and other
   programs hold. Before, it could fill the card past the planned reserve.
 - **A guide for trying Saguaro on a card we have not tested:** [docs/TRY-YOUR-CARD.md](docs/TRY-YOUR-CARD.md).
+- **The setup treats every NVIDIA card by its generation and memory, not by its name.** Four Tesla T40s, or other cards with
+  more memory than a T4, get Hy4-Flash's four-card layout and its 131K context instead of 32K. Two cards that each hold all of
+  Inkling 2 Mini set up on one of them instead of stopping. On a small card Qwen offers the quant with the most context.
+  The advice to lock the clocks now goes to every NVIDIA layer split. Not run on these cards; checked with pretend PCs.
 
 ### Saguaro 1.4.0-beta (prerelease)
 

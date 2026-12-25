@@ -817,9 +817,9 @@ class PascalDetection(unittest.TestCase):
     S.gpus() as the compact "61", and the plan over the cards the setup found then carries the Pascal env.
     The same for any sm_6x (a P100's 6.0): the two join here, not in the planner alone."""
 
-    SMI = ("0, Tesla P40, 24576, 6.1, 580.95.05, 00000000:3B:00.0, [Not Supported]\n"
-           "1, Tesla P40, 24576, 6.1, 580.95.05, 00000000:AF:00.0, [Not Supported]\n")
-    SMI_P100 = "0, Tesla P100-PCIE-16GB, 16384, 6.0, 580.95.05, 00000000:AF:00.0, [Not Supported]\n"
+    SMI = ("0, Tesla P40, 24576, 0, 6.1, 580.95.05, 00000000:3B:00.0, [Not Supported]\n"
+           "1, Tesla P40, 24576, 0, 6.1, 580.95.05, 00000000:AF:00.0, [Not Supported]\n")
+    SMI_P100 = "0, Tesla P100-PCIE-16GB, 16384, 0, 6.0, 580.95.05, 00000000:AF:00.0, [Not Supported]\n"
 
     def found(self, smi):
         with patch.object(maya.S, "out", return_value=smi), \

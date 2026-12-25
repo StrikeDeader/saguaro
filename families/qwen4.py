@@ -619,15 +619,18 @@ def ladder_default(key: str, cards: list, ram_gb: float, backend: str = "cuda") 
     for q in rows:
         if quant_bytes(key, q) >= floor0 - 1 and ram_holds(key, q, cards, ram_gb, backend):
             return q
-    # QUALITY FLOOR (Ken 12-06: the super low quants answer noticeably worse whatever their tok/s): the largest quant up to the
-    # default from UD-IQ3_XXS up whose SSD share is at most SSD_CACHE_RATIO times the page cache the PC can spare
-    # (RAM - the engine's 64K floor - the OS allowance); else UD-IQ3_XXS itself if it runs at all.  The IQ2 rows come
+    # QUALITY FLOOR (Ken 12-06: the super low quants answer noticeably worse whatever their tok/s): of the rows from
+    # UD-IQ3_XXS up to the default whose SSD share is at most SSD_CACHE_RATIO times the page cache the PC can spare
+    # (RAM - the engine's 64K floor - the OS allowance), the one serving the MOST context - smallest row first, because a
+    # quant that must spill to SSD leaves less context the larger it is (PLAN-t40-support-141 item 11b: a 6 GB card's
+    # UD-Q4_K_XL served 32K where UD-IQ3_XXS served 262K, so the larger quant was the worse offer, and an 8 GB card one
+    # step up got the smaller quant at 16x the context); else UD-IQ3_XXS itself if it runs at all.  The IQ2 rows come
     # only where IQ3_XXS cannot run, UD-IQ1_M last (quality_note says so).
     top = quant_bytes(key, d)
     floor = quant_bytes(key, QUALITY_FLOOR_QUANT)
     good = [q for q in rows if floor <= quant_bytes(key, q) <= top]
     spare = max(0.0, ram_gb - engine_floor_gib(d) - OS_ALLOWANCE_GIB)
-    for q in good:
+    for q in reversed(good):
         f = fit(key, q, cards, ram_gb, backend)
         if f["runs"] and f.get("spill_gib", 0.0) <= SSD_CACHE_RATIO * spare:
             return q

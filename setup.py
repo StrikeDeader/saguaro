@@ -535,14 +535,17 @@ def _cpuid_avx2() -> bool:
         return False
 
 
-NVIDIA_COLS = "index,name,memory.total,compute_cap,driver_version,pci.bus_id"
+NVIDIA_COLS = "index,name,memory.total,memory.used,compute_cap,driver_version,pci.bus_id"
 
 
 def gpus():
     """Every NVIDIA GPU, numbered as nvidia-smi numbers them (by PCI bus, the order the engine is told to use).
     A card whose display_active says Enabled / Disabled gets the fact as "display" (True / False), like the AMD
     sysfs facts; "[N/A]", "[Not Supported]", a missing field (an nvidia-smi that does not know it) or a failed
-    query is unknown - no key - and counts as a card that may drive the desktop."""
+    query is unknown - no key - and counts as a card that may drive the desktop.  memory.used rides along as
+    "vram_used_gb" (PLAN-t40-support-141 item 12c): a card that also drives a display has less VRAM free than its
+    total, and this is the figure that says how much - the same fact AMD's sysfs gives (drm_display), so the free
+    figure is available for both vendors; "[N/A]" (a unified device) leaves no key, as display_active does."""
     s = out(["nvidia-smi", f"--query-gpu={NVIDIA_COLS},display_active", "--format=csv,noheader,nounits"])
     if not s.strip():                                      # (an old nvidia-smi without the field fails the whole query)
         s = out(["nvidia-smi", f"--query-gpu={NVIDIA_COLS}", "--format=csv,noheader,nounits"])
@@ -552,8 +555,8 @@ def gpus():
     for line in s.strip().splitlines():
         try:
             fields = [x.strip() for x in line.split(",")]
-            disp = fields.pop() if len(fields) == 7 else ""
-            idx, name, mem, cc, drv, bus = fields
+            disp = fields.pop() if len(fields) == 8 else ""
+            idx, name, mem, used, cc, drv, bus = fields
             key = _pci_key(bus)
             try:
                 vram, reported = float(mem) / 1024.0, True
@@ -567,6 +570,10 @@ def gpus():
                 vram = ram_gb() if unified else 0.0
             g = {"index": int(idx), "name": name, "vram_gb": vram, "arch": cc.replace(".", ""),
                  "driver": drv, "pci": bus, "unified_memory": unified}
+            try:
+                g["vram_used_gb"] = float(used) / 1024.0   # (item 12c: the VRAM in use; "[N/A]" leaves no key)
+            except ValueError:
+                pass
             if disp in ("Enabled", "Disabled"):            # ("[N/A]", "[Not Supported]", missing: unknown, no key)
                 g["display"] = disp == "Enabled"
             found.append(g)
@@ -930,11 +937,11 @@ def amd_gpus(hipinfo=None):
         except (OSError, ValueError):
             vram = 0.0
         try:
-            name = (dev / "product_name").read_text().strip() or f"AMD Radeon ({arch})"
+            name = (dev / "product_name").read_text().strip()
         except (OSError, UnicodeDecodeError):
-            name = f"AMD Radeon ({arch})"
-        if name == f"AMD Radeon ({arch})":
-            name = amd_pci_name(dev) or AMD_NAMES.get(arch, name)
+            name = ""
+        if not name:                       # sysfs gave no product name: the PCI id's, then the arch's, else a generic one
+            name = amd_pci_name(dev) or AMD_NAMES.get(arch) or f"AMD Radeon ({arch})"
         g = {"index": len(found), "name": name, "vram_gb": vram, "arch": arch, "driver": "amdgpu", "vendor": "amd"}
         g.update(drm_display(dev))
         found.append(g)

@@ -192,12 +192,27 @@ class Fit(unittest.TestCase):
             self.assertEqual(cfg["env"][k], v, k)
 
     def test_other_cards_get_the_engines_own_choices(self):
-        for cards in ([t4()], [t4(0), t4(1)], [t4(i) for i in range(3)], [t4(i, 24.0, "86", "RTX 3090") for i in range(4)],
+        for cards in ([t4()], [t4(0), t4(1)], [t4(i) for i in range(3)],
                       [t4(0), t4(1), t4(2), t4(3, 24.0, "86", "RTX 3090")]):
             lay = F.layout(cards, self.PLAN, "maya-s")
             self.assertEqual((lay["args"], lay["env"], lay["context"], lay["measured"]), ([], {}, 32768, False), cards)
             self.assertTrue(lay["fits"])
             self.assertEqual(F.speeds(lay, "maya-s"), "")
+
+    def test_other_generations_four_equal_cards_take_the_four_card_layout(self):
+        # (PLAN-t40-support-141 item 7: a card with more memory never gets a worse layout or context.  The old
+        #  rule's under-22-GB upper bound gave a 4x Tesla V100's 16 GB 131K and a 4x RTX 3090's 24 GB 32K - four
+        #  equal cards of another generation now take the four-card layout at any size, "measured" staying the
+        #  T4s' own (item 2), and an sm_75 group still needs its 14 GB (item 2's floor).)
+        for name, arch, gib in (("Tesla V100", "70", 16.0), ("RTX 3090", "86", 24.0), ("A100-SXM4-40GB", "80", 40.0)):
+            lay = F.layout([t4(i, gib, arch, name) for i in range(4)], self.PLAN, "maya-s")
+            self.assertEqual((lay["args"], lay["env"], lay["context"], lay["measured"]),
+                             (["--tp", "4", "--chunk", "2048", "--reserve-gb", "0.5"],
+                              {"SAGUARO_HY4_HOT": "1", "SAGUARO_HY4_VISION_F16": "1"}, 131072, False), name)
+            self.assertTrue(lay["fits"])
+            self.assertEqual(F.speeds(lay, "maya-s"), "")
+        small = F.layout([t4(i, 11.0, "75", "RTX 2080 Ti") for i in range(4)], self.PLAN, "maya-s")
+        self.assertEqual((small["args"], small["context"], small["measured"]), ([], 32768, False))
 
     def test_what_does_not_fit(self):
         lay = F.layout([t4(0, 8.0, "86", "RTX 3060 Ti")], self.PLAN)
@@ -325,7 +340,7 @@ class Picker(unittest.TestCase):
             self.assertEqual(maya.choose_hy4_quant(args(), {}), "maya-s")
             self.assertEqual(got["rows"][0][:2], ("Hy4-Flash · Maya-S (117 GB)", "recommended"))
             self.assertIn("measured on 4x Tesla T4", got["rows"][0][2])
-            self.assertIn("not measured on Tesla T4s yet", got["rows"][1][2])
+            self.assertIn("not measured on these cards yet", got["rows"][1][2])
             self.assertEqual(len(got["rows"]), 4)
             prev = {"installer": {"family": "hy4", "hy4_quant": "maya-xs"}}
             self.assertEqual(maya.choose_hy4_quant(args(), prev), "maya-xs")     # (the setup before's)
@@ -624,7 +639,7 @@ class Steps(unittest.TestCase):
         self.assertEqual((seen["ctx"], seen["quant"], seen["target"], seen["lay"]["args"][:2]),
                          (131072, "maya-s", "maya-hy4", ["--tp", "4"]))
         text = "\n".join(t for _, t in self.said)
-        self.assertIn("nvidia-smi -lgc 1590,1590", text)
+        self.assertIn("nvidia-smi -lgc <max>,<max>", text)
         self.assertIn("32 tok/s", text)
 
 

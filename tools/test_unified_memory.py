@@ -11,10 +11,10 @@ from unittest.mock import patch
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 import setup as S  # noqa: E402
 
-A4000_X2 = ("0, NVIDIA RTX A4000, 16376, 8.6, 550.120, 00000000:17:00.0\n"
-            "1, NVIDIA RTX A4000, 16376, 8.6, 550.120, 00000000:65:00.0\n")
-GB10 = "0, NVIDIA GB10, [N/A], 12.1, 580.95, 0000000F:01:00.0\n"
-GB10_NUMBERED = "0, NVIDIA GB10, 122570, 12.1, 580.95, 0000000F:01:00.0\n"      # (a driver that did report a number)
+A4000_X2 = ("0, NVIDIA RTX A4000, 16376, 122, 8.6, 550.120, 00000000:17:00.0\n"
+            "1, NVIDIA RTX A4000, 16376, 122, 8.6, 550.120, 00000000:65:00.0\n")
+GB10 = "0, NVIDIA GB10, [N/A], [N/A], 12.1, 580.95, 0000000F:01:00.0\n"
+GB10_NUMBERED = "0, NVIDIA GB10, 122570, 2048, 12.1, 580.95, 0000000F:01:00.0\n"      # (a driver that did report a number)
 SMALL_BAR = {"0000:17:00.0", "0000:65:00.0"}
 GB10_ID = {"000f:01:00.0"}
 
@@ -51,7 +51,7 @@ class UnifiedMemory(unittest.TestCase):
         self.assertFalse(g[0]["unified_memory"])
 
     def test_a_mixed_box(self):
-        smi = A4000_X2.splitlines()[0] + "\n" + "1, NVIDIA GB10, [N/A], 12.1, 580.95, 0000000F:01:00.0\n"
+        smi = A4000_X2.splitlines()[0] + "\n" + "1, NVIDIA GB10, [N/A], [N/A], 12.1, 580.95, 0000000F:01:00.0\n"
         g = self.found(smi, SMALL_BAR | GB10_ID, {"0000:17:00.0": False, "000f:01:00.0": True})
         self.assertEqual([x["unified_memory"] for x in g], [False, True])
 

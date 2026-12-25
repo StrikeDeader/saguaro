@@ -12,6 +12,11 @@ read-only trees beside them), the real install's surface (the configs, the run s
 the build folders), the user's config folder, the card-hold folder, the listening ports, and `git status` over the
 repo - before and after every run.
 
+PLAN-t40-support-141 item 5 adds to the module: the three Tesla T40 PCs in the table, the clock note's T4 / T40 /
+T400 / T4G names, the four Hy4-Flash layouts, and the 4x Tesla T4's Hy4-Flash config pinned byte for byte.  Item 6
+(D-069, ref/D-069.md) replaces the clock note's name gate wholesale: the advice goes to every NVIDIA layer split of
+two or more cards with the cards' own figures, and the test below pins that instead of the old names.
+
     python -m unittest tools.test_setup_preview
 
 CPU only: no GPU, no engine, no download, no service, no card - the preview never runs any of them, and the
@@ -22,7 +27,9 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -40,6 +47,30 @@ import setup_preview as sp  # noqa: E402
 # every model the setup offers, as --model takes it ("": the PC's recommended one, asked)
 MODELS = ["", "glm-maya-s", "DeepSeek-V4.1-Flash-1017", "MiniMax-M3.1-Flash", "hy4-flash-maya-s",
           "inkling-2-mini", "ling-3.2-air", "ernie", "nemochonk", "glimmer", "cyber-frost", "qwen4-35b-a3b"]
+
+# The config the 4x Tesla T4 preview writes for Hy4-Flash, as the preview wrote it at the plan's base (87a0a8959b,
+# before the T40 changes): PLAN-t40-support-141 item 5, "T4 machines' configs unchanged byte for byte".  The two
+# fields a run cannot pin are normalised: the temporary folder's and the fake install's paths ("<tmp>") and the
+# write time ("<time>"); "SAGUARO_HY4_Q4X" is the one key that depends on this machine's CPU (no AVX2: the engine's
+# 4-bit expert copies off) and is dropped from both sides before the comparison.
+T4_HY4_CONFIG = {
+    "exe": "<tmp>/build/saguaro-hy4",
+    "args": ["--pack", "<tmp>/models/Hy4-Flash-Maya-S/pack", "--max-context", "131072", "--tp", "4", "--chunk",
+             "2048", "--reserve-gb", "0.5"],
+    "cwd": "<tmp>",
+    "tokenizer": "<tmp>/models/Hy4-Flash-Maya-S/pack/tokenizer",
+    "model_name": "hy4-flash",
+    "gpu": [0, 1, 2, 3],
+    "sampling": {"temperature": 0.9, "top_p": 1.0},
+    "reasoning_effort": "high",
+    "lib_dirs": [],
+    "port": 8080,
+    "env": {"SAGUARO_HY4_HOT": "1", "SAGUARO_HY4_VISION_F16": "1",
+            "SAGUARO_HY4_SLOT_DIR": "<tmp>/var/models/Hy4-Flash-Maya-S/slots"},
+    "log": "<tmp>/saguaro-hy4-flash-maya-s.log",
+    "installer": {"family": "hy4", "hy4_quant": "maya-s", "quant": "Hy4-Flash-Maya-S", "models_dir": "<tmp>/models",
+                  "model_dir": "<tmp>/models/Hy4-Flash-Maya-S", "measured": True, "written": "<time>"},
+}
 
 SKIP = {".git", "scratch", ".venv", ".python", "node_modules"}   # (the fake install's symlinks: the read-only trees)
 
@@ -208,7 +239,10 @@ class TestPcTable(PreviewRun):
     """The one table: --preview-pc's names are the plan's PCs, and `list` shows them."""
 
     def test_the_table_holds_the_plans_pcs(self):
-        self.assertEqual(sorted(sp.PCS), ["1x16gb", "1x24gb", "2x24gb-p40", "4x-t4", "9070xt-96gb", "mac-48gb"])
+        self.assertEqual(sorted(sp.PCS), ["1x-2080-8gb", "1x-2080ti-11gb", "1x-2080ti-22gb", "1x-gtx1660-6gb",
+                                          "1x-t40", "1x16gb", "1x24gb", "2x-2080ti-11gb", "2x-t40", "2x24gb-p40",
+                                          "4x-2080ti-11gb", "4x-2080ti-22gb", "4x-t4", "4x-t40", "9070xt-96gb",
+                                          "mac-48gb"])
         text = sp.pc_table_text()
         for name in sp.PCS:
             self.assertIn(name, text)
@@ -218,6 +252,33 @@ class TestPcTable(PreviewRun):
         self.assertEqual(sp.PCS["mac-48gb"]["backend"], "metal")
         self.assertEqual(sp.PCS["9070xt-96gb"]["backend"], "hip")
 
+    def test_the_t40_pcs(self):
+        """PLAN-t40-support-141 item 5: the three Tesla T40 PCs - "Tesla T40", compute capability 75, 23.6 GB."""
+        for name, n in (("1x-t40", 1), ("2x-t40", 2), ("4x-t40", 4)):
+            with self.subTest(pc=name):
+                spec = sp.PCS[name]
+                self.assertEqual(spec["backend"], "cuda")
+                self.assertEqual(len(spec["cards"]), n)
+                for c in spec["cards"]:
+                    self.assertEqual((c["name"], c["arch"], c["vram_gb"]), ("Tesla T40", "75", 23.6))
+
+    def test_the_consumer_pcs(self):
+        """PLAN-t40-support-141 item 10: the sm_75 consumer cards, beside the T4 and T40 rows - RTX 2080 Ti 11 GB
+        and 22 GB (1x/2x/4x), RTX 2080 8 GB, GTX 1660 6 GB - every one compute capability 75 (the GTX 1660 is
+        Turing without tensor cores, item 12a)."""
+        ti11 = ("NVIDIA GeForce RTX 2080 Ti", "75", 11.0)
+        ti22 = ("NVIDIA GeForce RTX 2080 Ti", "75", 22.0)
+        for name, n, card in (("1x-2080ti-11gb", 1, ti11), ("2x-2080ti-11gb", 2, ti11), ("4x-2080ti-11gb", 4, ti11),
+                              ("1x-2080ti-22gb", 1, ti22), ("4x-2080ti-22gb", 4, ti22),
+                              ("1x-2080-8gb", 1, ("NVIDIA GeForce RTX 2080", "75", 8.0)),
+                              ("1x-gtx1660-6gb", 1, ("NVIDIA GeForce GTX 1660", "75", 6.0))):
+            with self.subTest(pc=name):
+                spec = sp.PCS[name]
+                self.assertEqual(spec["backend"], "cuda")
+                self.assertEqual(len(spec["cards"]), n)
+                for c in spec["cards"]:
+                    self.assertEqual((c["name"], c["arch"], c["vram_gb"]), card)
+
     def test_list_prints_the_table(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -225,6 +286,219 @@ class TestPcTable(PreviewRun):
         self.assertEqual(rc, 0)
         self.assertIn("1x16gb", out.getvalue())
         self.assertIn("mac-48gb", out.getvalue())
+        self.assertIn("1x-t40", out.getvalue())
+
+
+class TestMemorySweep(unittest.TestCase):
+    """PLAN-t40-support-141 item 10: the rule over a sweep of memory sizes - with more memory the quant, the context
+    and the layout never get worse.  6 to 48 GB in 0.5 GB steps, 1 / 2 / 4 equal sm_75 cards, a fixed RAM; the family
+    fit functions directly, CPU only (no engine, no card, no download).  The consumer cards of item 10 (RTX 2080 Ti
+    11/22 GB, RTX 2080 8 GB, GTX 1660 6 GB) are sm_75, the generation swept here."""
+
+    VRAMS = [round(6.0 + 0.5 * i, 1) for i in range(85)]          # 6.0 .. 48.0
+    RAMS = (32.0, 64.0)
+    HY4_PLAN = {"chunk": 1024, "reserve_gb": 0.75, "need_gib": {"4096": 8.82, "8192": 9.11, "32768": 9.97}}
+    QWEN4_ORDER = ["ud-iq1_m", "ud-iq2_xxs", "ud-iq2_m", "ud-iq3_xxs", "ud-q4_k_xl", "ud-q6_k", "q8_0"]
+
+    @staticmethod
+    def _cards(n, v):
+        return [{"index": i, "name": "GPU", "arch": "75", "vram_gb": v} for i in range(n)]
+
+    def test_hy4_context_and_fit_never_regress(self):
+        import families.hy4 as H
+        for n in (1, 2, 4):
+            prev_ctx = prev_fits = None
+            for v in self.VRAMS:
+                lay = H.layout(self._cards(n, v), self.HY4_PLAN, "maya-s")
+                if prev_ctx is not None:
+                    self.assertGreaterEqual(lay["context"], prev_ctx, f"hy4 {n}x context dropped at {v} GB")
+                    self.assertFalse(prev_fits and not lay["fits"], f"hy4 {n}x stopped fitting at {v} GB")
+                prev_ctx, prev_fits = lay["context"], lay["fits"]
+
+    def test_qfn_fit_and_context_never_regress(self):
+        import families.qfn as Q
+        for n in (1, 2, 4):
+            for ram in self.RAMS:
+                prev = None
+                for v in self.VRAMS:
+                    p = Q.plan(self._cards(n, v), ram, "ud-q4_k_xl", None)
+                    ctx = p["context"] if p["fits"] else None
+                    if prev is not None:
+                        self.assertFalse(prev[0] and not p["fits"], f"qfn {n}x stopped fitting at {v} GB (RAM {ram})")
+                        if prev[1] is not None and ctx is not None:
+                            self.assertGreaterEqual(ctx, prev[1], f"qfn {n}x context dropped at {v} GB (RAM {ram})")
+                    prev = (p["fits"], ctx)
+
+    def test_qwen4_quant_never_downgrades_and_context_holds(self):
+        import families.qwen4 as Q
+        rank = {q: i for i, q in enumerate(self.QWEN4_ORDER)}
+        for n in (1, 2, 4):
+            for ram in self.RAMS:
+                prev_rank = prev_ctx = None
+                for v in self.VRAMS:
+                    cs = [v] * n
+                    q = Q.best_quant("35b-a3b", cs, ram)
+                    r = rank.get(q, -1)
+                    ctx = Q.default_context("35b-a3b", cs, q, ram) if q else None
+                    if prev_rank is not None:
+                        self.assertGreaterEqual(r, prev_rank, f"qwen4 {n}x quant downgraded at {v} GB (RAM {ram})")
+                        # (the context may drop only where the quant was upgraded at the same step - a larger quant
+                        #  leaves less room for K/V; it may never drop while the quant holds)
+                        if prev_ctx is not None and ctx is not None and ctx < prev_ctx:
+                            self.assertGreater(r, prev_rank,
+                                               f"qwen4 {n}x context dropped without a quant upgrade at {v} GB (RAM {ram})")
+                    prev_rank, prev_ctx = r, ctx
+
+
+class TestT40Support(PreviewRun):
+    """PLAN-t40-support-141: item 5's T40 support (the four Hy4-Flash layouts, the T4 machine's config unchanged
+    byte for byte); item 6's name-free clock note; the pins REVIEW-RESULT N4 asks for - item 3's AMD menu note
+    and item 4's two-cards-never-worse-than-one Inkling collapse, moved from the coder's scratch probes into
+    the module."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.fake = fake_install(Path(self.tmp.name).resolve())
+
+    def test_the_amd_note_is_said_only_on_an_amd_menu(self):
+        """PLAN-t40-support-141 item 3 (N4): choose_qfn_quant's "not measured on AMD yet" note is said only
+        where the cards are AMD - their arch a gfx name (the gate reads the arch, not a name; D-069).  The probe
+        this pins: scratch/qfn_note_probe.py."""
+        rows: list = []
+
+        def fake_choose(question, intro, options, default, yes, outro=()):
+            rows.extend(options)
+            return default
+
+        a = argparse.Namespace(qfn_quant=None, yes=True, check=False)
+        nv = [{"index": 0, "name": "Tesla T40", "vram_gb": 23.6, "arch": "75"}]
+        amd = [{"index": 0, "name": "RX 9070 XT", "vram_gb": 15.9, "arch": "gfx1201"}]
+        with patch.object(maya, "choose", fake_choose):
+            with contextlib.redirect_stdout(io.StringIO()):
+                maya.choose_qfn_quant(a, {}, nv, 128.0)
+            nv_notes = [r[1] for r in rows]
+            rows.clear()
+            maya.choose_qfn_quant(a, {}, amd, 96.0)
+            amd_notes = [r[1] for r in rows]
+        self.assertFalse([n for n in nv_notes if n and "not measured on AMD" in n],
+                         "the NVIDIA PC's menu still says AMD")
+        self.assertTrue([n for n in amd_notes if n and "not measured on AMD" in n],
+                        "the AMD PC's menu lost the note")
+
+    def test_the_ik2_two_cards_never_worse_than_one(self):
+        """PLAN-t40-support-141 item 4 (N4), the family rule: on 2x T40 the first card holds every expert alone,
+        so Inkling's layout collapses to one card - asked for explicitly (want=2, as --gpus 0,1 gives it) or on
+        the auto pick - at the same context a 1x T40 gets: two cards are never worse than one.  The probe this
+        pins: scratch/ik2_collapse_probe.py."""
+        import families.ik2 as IK2F
+        t40 = lambda i: {"index": i, "name": "Tesla T40", "arch": "75", "vram_gb": 23.6}  # noqa: E731
+        two = IK2F.layout([t40(0), t40(1)], 2, experts_gib=IK2F.EXPERTS_GIB)
+        auto = IK2F.layout([t40(0), t40(1)])
+        one = IK2F.layout([t40(0)])
+        self.assertEqual((len(two["gpus"]), len(auto["gpus"]), len(one["gpus"])), (1, 1, 1))
+        self.assertEqual(two["context"], one["context"])
+        self.assertEqual(auto["context"], one["context"])
+
+    def test_the_2x_t40_inkling_walk_finishes_on_one_card(self):
+        """PLAN-t40-support-141 item 4 (N4), end to end: the 2x T40 Inkling walk with an explicit --gpus 0,1
+        finishes - the setup says the first card holds every expert alone and the second is not used, and the
+        walk reaches its config (before item 4 this stopped with the refusal 'the first card chosen holds every
+        expert alone - the second is not used': a two-card PC could not finish where a one-card PC finishes)."""
+        a = preview_args(preview_pc="2x-t40", backend="cuda", model="inkling-2-mini", gpus="0,1")
+        maya.model_option(a)
+        out = io.StringIO()
+        with patch.object(maya, "ROOT", self.fake), contextlib.redirect_stdout(out):
+            rc = sp.run_preview(a, self.fake_config(self.fake), "test")
+        text = out.getvalue()
+        self.assertEqual(rc, 0, text[-2000:])
+        self.assertNotIn("Traceback", text)
+        self.assertIn("Preview summary", text)
+        self.assertIn("the second is not used", text)
+
+    def test_the_clock_note_is_name_free(self):
+        """PLAN-t40-support-141 item 6 (D-069): the clock advice goes to every NVIDIA layer split of two or more
+        cards - the same words whatever the cards are called (T4s, T40s, a mixed group, T400s), the clock the
+        card's own maximum (clocks.max.sm) and the power limit read from the card or left out; no product name,
+        no hardcoded figure.  AMD cards and a single card get no note."""
+        def note(arch="75", n=2, names=None):
+            names = names or [f"GPU {i}" for i in range(n)]
+            cards = [{"index": i, "name": names[i], "vram_gb": 16.0, "arch": arch} for i in range(n)]
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                maya.clock_note(cards)
+            return out.getvalue()
+        plain = note()
+        self.assertEqual(note(names=["Tesla T4", "Tesla T4"]), plain)   # (the name decides nothing)
+        self.assertEqual(note(names=["Tesla T40", "Tesla T40"]), plain)
+        self.assertEqual(note(names=["Tesla T4", "Tesla T40"]), plain)  # (a mixed group gets it too)
+        self.assertEqual(note(names=["Tesla T400", "Tesla T400"]), plain)
+        self.assertIn("clocks.max.sm", plain)                 # (the card's own maximum, read from the card)
+        self.assertIn("-lgc <max>,<max>", plain)
+        self.assertIn("power.limit", plain)                   # (the power limit read from the card or left out)
+        self.assertIn("-pl <watts>", plain)
+        self.assertNotIn("1590", plain)                       # (no hardcoded T4 figures)
+        self.assertNotIn("70 W", plain)
+        self.assertEqual(note(arch="gfx1201"), "")            # (AMD: nvidia-smi's clock commands are not its own)
+        self.assertEqual(note(n=1), "")                       # (one card: no layer split)
+
+    def test_the_four_layouts(self):
+        import families.hy4 as H
+        plan = {"chunk": 1024, "reserve_gb": 0.75, "need_gib": {"4096": 8.82, "8192": 9.11, "32768": 9.97}}
+        card = lambda i, gib=15.0, arch="75", name="Tesla T4": {  # noqa: E731
+            "index": i, "name": name, "arch": arch, "vram_gb": float(gib)}
+        t4s = H.layout([card(i) for i in range(4)], plan, "maya-s")
+        self.assertEqual((t4s["context"], t4s["measured"], t4s["args"]),
+                         (131072, True, ["--tp", "4", "--chunk", "2048", "--reserve-gb", "0.5"]))
+        t40s = H.layout([card(i, 23.6, "75", "Tesla T40") for i in range(4)], plan, "maya-s")
+        self.assertEqual((t40s["context"], t40s["measured"], t40s["args"]),
+                         (131072, False, ["--tp", "4", "--chunk", "2048", "--reserve-gb", "0.5"]))
+        amd = H.layout([{"index": i, "name": "RX 9070 XT", "vram_gb": 15.9, "arch": "gfx1201"} for i in range(4)],
+                       plan, "maya-s")
+        self.assertEqual((amd["context"], amd["measured"], amd["args"]), (32768, False, []))
+        # (item 7: another generation's four equal cards take the four-card layout at any size - the old
+        #  under-22-GB upper bound gave this 3090's 24 GB 32K where a V100's 16 GB got 131K; "measured" stays
+        #  the T4s' own (item 2), and an sm_75 group under 14 GB (a 2080 Ti's 11) takes the plain layout)
+        other = H.layout([card(i, 24.0, "86", "RTX 3090") for i in range(4)], plan, "maya-s")
+        self.assertEqual((other["context"], other["measured"], other["args"]),
+                         (131072, False, ["--tp", "4", "--chunk", "2048", "--reserve-gb", "0.5"]))
+        volta = H.layout([card(i, 16.0, "70", "Tesla V100") for i in range(4)], plan, "maya-s")
+        self.assertEqual((volta["context"], volta["measured"], volta["args"]),
+                         (131072, False, ["--tp", "4", "--chunk", "2048", "--reserve-gb", "0.5"]))
+        small = H.layout([card(i, 11.0, "75", "RTX 2080 Ti") for i in range(4)], plan, "maya-s")
+        self.assertEqual((small["context"], small["measured"], small["args"]), (32768, False, []))
+        # (item 11a: the 21.5-vs-22.0 GB cliff is gone - four equal sm_75 cards at 21.5 and at 22.0 GB both take the
+        #  four-card layout at 131072.  The old "< 22" upper bound gave 22.0 GB the plain 32K where 21.5 GB got 128K -
+        #  more memory, worse context (REVIEW-RESULT item 11a; resolved by item 7's removal of the bound).)
+        for gib in (21.5, 22.0):
+            edge = H.layout([card(i, gib, "75", "RTX 2080 Ti") for i in range(4)], plan, "maya-s")
+            self.assertEqual((edge["context"], edge["measured"], edge["args"]),
+                             (131072, False, ["--tp", "4", "--chunk", "2048", "--reserve-gb", "0.5"]), gib)
+
+    def test_the_4x_t4_hy4_config_is_unchanged(self):
+        """The T4 machine's Hy4-Flash config, byte for byte as the plan's base wrote it (T4_HY4_CONFIG above)."""
+        saved: dict = {}
+        real_stop = sp.Preview.stop
+
+        def stop(self):
+            if self.cfg_path is not None and self.cfg_path.exists():
+                saved["cfg"] = self.cfg_path.read_text(encoding="utf-8")
+                saved["root"] = str(self.root)
+            real_stop(self)
+
+        a = preview_args(preview_pc="4x-t4", backend="cuda", model="hy4-flash-maya-s")
+        maya.model_option(a)
+        out = io.StringIO()
+        with patch.object(sp.Preview, "stop", stop), patch.object(maya, "ROOT", self.fake), \
+                contextlib.redirect_stdout(out):
+            rc = sp.run_preview(a, self.fake_config(self.fake), "test")
+        self.assertEqual(rc, 0)
+        self.assertFalse([p for p in (ROOT / "scratch").glob("preview-*")])
+        text = saved["cfg"].replace(saved["root"], "<tmp>").replace(str(self.fake), "<tmp>")
+        text = re.sub(r'"written": "[^"]*"', '"written": "<time>"', text)
+        cfg = json.loads(text)
+        cfg["env"].pop("SAGUARO_HY4_Q4X", None)            # (the one key this machine's CPU decides)
+        self.assertEqual(cfg, T4_HY4_CONFIG)
 
 
 class TestPretendPcs(PreviewRun):
@@ -306,6 +580,34 @@ class TestAllText(PreviewRun):
                               "ERNIE-5.5-Flash", "NemoChonk", "Muse Glimmer"):
                     self.assertIn(shown, text, f"{pc_name}: the model menu lacks {shown}")
                 self.assertIn("<- recommended", text, f"{pc_name}: no recommendation marked")
+
+
+class TestQwen4LadderOrder(unittest.TestCase):
+    """PLAN-t40-support-141 item 11b: the quant ladder's order is sensible.  With more memory a card is never offered
+    a SMALLER quant, and where a quant must spill to SSD the fallback serves the most context, not the largest quant -
+    before the fix a 6 GB card (32 GB RAM) was offered the larger UD-Q4_K_XL at 32K while an 8 GB card one step up got
+    the smaller UD-IQ3_XXS at 16x the context (REVIEW-RESULT item 11b)."""
+
+    ORDER = ["ud-iq1_m", "ud-iq2_xxs", "ud-iq2_m", "ud-iq3_xxs", "ud-q4_k_xl", "ud-q6_k", "q8_0"]
+
+    def test_the_low_card_is_not_offered_a_larger_worse_quant(self):
+        from families import qwen4 as Q
+        # (the bug's exact case: (6 GB, 32 RAM) offered ud-q4_k_xl at 32K where ud-iq3_xxs served 262K)
+        for v in (6.0, 7.0, 7.5, 8.0):
+            self.assertEqual(Q.best_quant("35b-a3b", [v], 32.0), "ud-iq3_xxs", v)
+        # (the larger quant once RAM holds it - the existing pins, unchanged)
+        self.assertEqual(Q.best_quant("35b-a3b", [15.0], 32.0), "ud-q4_k_xl")
+        self.assertEqual(Q.best_quant("35b-a3b", [16.0], 32.0), "ud-q4_k_xl")
+
+    def test_the_quant_never_downgrades_as_memory_grows(self):
+        from families import qwen4 as Q
+        rank = {q: i for i, q in enumerate(self.ORDER)}
+        prev, prev_v = -1, None
+        for i in range(85):
+            v = round(6.0 + 0.5 * i, 1)
+            r = rank.get(Q.best_quant("35b-a3b", [v], 32.0), -1)
+            self.assertGreaterEqual(r, prev, f"the quant downgraded at {v} GB (was {prev}, now {r})")
+            prev, prev_v = r, v
 
 
 if __name__ == "__main__":
