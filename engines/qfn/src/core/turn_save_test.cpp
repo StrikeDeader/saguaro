@@ -478,6 +478,40 @@ int main() {
             sd.flush();
             check(ts->saved_tokens.load() == 1500, "RAM short: the small one lands too, none is dropped");
         }
+        {   // RAM short, then the place is taken: the save the writer has in hand is the conversation's copy already
+            std::mutex m;
+            std::condition_variable cv;
+            bool in = false, go = false;
+            SessionDir::Options ow = o2;
+            ow.dir = (dir / "inhand").string();
+            ow.turn_save_delay = std::chrono::seconds(100);
+            ow.write_block = [&] { std::unique_lock<std::mutex> l(m); in = true; cv.notify_all(); cv.wait(l, [&] { return go; }); };
+            SessionDir sw(ow);
+            sw.open();
+            Live a;
+            a.turn(0, 6000, 9);
+            const auto ids = a.s.live.ids;
+            auto longer = ids;
+            longer.push_back(1);
+            auto ta = std::make_shared<SessionTurnTrack>();
+            SessionTurnJob ja;
+            ja.turn = a.capture(0); ja.track = ta; ja.seq = 1; ja.base_seq = 0; ja.label = "slot9";
+            sw.write_turn(std::move(ja));
+            check(sw.land_large_turns(1) == 1, "in hand: its save starts before its delay");
+            {
+                std::unique_lock<std::mutex> l(m);
+                check(cv.wait_for(l, std::chrono::seconds(10), [&] { return in; }), "in hand: the writer is in it");
+            }
+            check(!sw.already_saved(ta, ids, {}, false), "in hand: it is no file yet");
+            check(!sw.land_turn(ta), "in hand: nothing is queued");
+            check(sw.land_turn(ta, &ids), "in hand: the running save holds these tokens: no second write");
+            check(!sw.land_turn(ta, &longer), "in hand: it does not hold a longer conversation");
+            check(!sw.land_turn(std::make_shared<SessionTurnTrack>(), &ids), "in hand: another place's save");
+            { std::lock_guard<std::mutex> l(m); go = true; }
+            cv.notify_all();
+            sw.flush();
+            check(!sw.land_turn(ta, &ids) && sw.already_saved(ta, ids, {}, false), "in hand: landed, it is the file");
+        }
         {   // the minimum length: a shorter conversation is not saved at its turns
             SessionDir::Options o3 = o2;
             o3.dir = (dir / "mintok").string();

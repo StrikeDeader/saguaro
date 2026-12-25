@@ -2773,8 +2773,9 @@ class StrataEngine:
         room_tries = 0      # PLAN-room-wait-bound: how many times a slot refused this request's memory ...
         room_since = 0.0    # ... and when it first waited for room (after ROOM_ELDER_TRIES / ROOM_ELDER_WAIT_S
                             # whichever is first, new requests wait behind it)
-        room_idle = [0]     # wait-forever-refusal: the refusals IN A ROW with nothing running to give memory back
-                            # (_leave_slot bumps it; a running request ending - memory coming back - resets it.  Past
+        room_idle = [0, 0.0]   # wait-forever-refusal: [0]: the refusals IN A ROW with nothing running to give memory
+                            # back, [1]: since when memory was said to be on its way with nothing running
+                            # (_leave_slot bumps [0]; a running request ending - memory coming back - resets it.  Past
                             # ROOM_IDLE_REFUSALS_MAX the need is past everything this engine can ever free: the
                             # request ends with the numbers instead of waiting for ever - the int-14a hang)
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
@@ -3274,7 +3275,8 @@ class StrataEngine:
         memory is back: the wait is making progress).  Call it without the control lines; the slot is the caller's no
         more.  `q`: the refused placement's queue - a slot placed again since is the new request's, left alone.
         `more`: the engine says memory is on its way back (a save landing, a card busy): a slot is tried again after
-        NO_ROOM_WAIT_S whatever runs, and for ROOM_MORE_WAIT_S such refusals do not count towards the last resort.
+        NO_ROOM_WAIT_S whatever runs, and for ROOM_MORE_WAIT_S with nothing running such refusals do not count
+        towards the last resort (room_idle[1]: since when).
         `lack`: what the engine said it was short of (short_mib / available_mib / reserve_mib)."""
         with self.slot_cv:
             if self._owns_slot(slot, q):
@@ -3294,7 +3296,14 @@ class StrataEngine:
                 f"maximum context length is {ctx:,} tokens; this conversation's prompt ({plen:,} tokens) and the "
                 f"{left:,} tokens still allowed do not fit it even alone, so waiting for a slot cannot answer it; "
                 "requests are never truncated")
-        more = more and (not since or time.monotonic() - since < self.ROOM_MORE_WAIT_S)
+        coming = more
+        if before and room_idle is not None:
+            room_idle[1] = 0.0
+        elif more and room_idle is not None:
+            room_idle[1] = room_idle[1] or time.monotonic()
+            more = time.monotonic() - room_idle[1] < self.ROOM_MORE_WAIT_S
+            if more:
+                room_idle[0] = 0                         # (the refusals in a row start over)
         if not before and room_idle is not None and not more:
             # wait-forever-refusal (D-053, Ken 12-18): a memory refusal is allowed ONLY when nothing could make the
             # request viable - every give-way exhausted and the only other outcome an OOM kill.  The engine's own
@@ -3317,7 +3326,8 @@ class StrataEngine:
                 raise (EngineOutOfRam if why == "ram" else EngineOutOfVram)(
                     f"the engine refused this conversation's memory {room_idle[0]} times in a row with nothing "
                     f"running to give memory back and its give-way exhausted - "
-                    + ("the idle conversations parked, their saves written" if why == "ram" else
+                    + (f"saves still held RAM after {self.ROOM_MORE_WAIT_S:.0f} s of waiting for them" if coming else
+                       "no idle conversation or save holds RAM any more" if why == "ram" else
                        "the expert cache at its working minimum, the idle conversations parked")
                     + (ram if why == "ram" else
                        " (no VRAM / no slot budget: the card's give-way gave all it can)")
@@ -3351,7 +3361,7 @@ class StrataEngine:
                         # wait-forever-refusal: a request ended - its memory is back, the wait makes progress,
                         #  the refusals in a row start over
                         if room_idle is not None:
-                            room_idle[0] = 0
+                            room_idle[:] = [0, 0.0]
                         return False                    # a slot is tried again
                     if short:
                         # paul-kv-giveway-164k-2 (RCA item C): nothing is running, but the engine's own give may

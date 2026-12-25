@@ -10,9 +10,10 @@ everything under 2.5 GiB available, and that ends the arm.  An arm ends within 1
 
   1  a 100K conversation, left idle; the RAM is held
   2  a new 53K request: the idle one has to give way
-  3  a new 96K request beside a running answer, which may not stand still for --max-gap seconds
+  3  a new 96K request beside a running answer, which may not stand still for --max-gap seconds (in 2 the idle
+     conversation and the request take both slots: no answer can run there)
   4  the first conversation comes back with 60K more (160K)
-  5  the 96K one comes back, then the 160K one is read back from disk alone
+  5  the 96K one comes back beside a running answer, the 160K one's save still unwritten; then the 160K one is read back from disk alone
 
 Each answer must name the code its own conversation holds, and a conversation that comes back must reuse its tokens.
 new: no request is refused in 2 and 3.  In 4 and 5 a refusal passes only when it says how much RAM was missing, and the
@@ -99,15 +100,15 @@ class Arm:
             self.bad.append(f"{name}: {cached} tokens reused, at least {cached_min} expected")
         return {"role": "assistant", "content": said}
 
-    def beside(self, messages: list, want: str) -> None:
-        """The 96K request while a short conversation answers in the other slot."""
+    def beside(self, name: str, messages: list, want: str, cached_min: int = 0) -> dict:
+        """A request while a short conversation answers in the other slot."""
         ans = H.Answer(self.a.port, [{"role": "user", "content": "Write a long story about a lighthouse keeper, several "
                                                                  "thousand words."}], 6000)
         ans.start()
         ans.wait_tokens(20, 120)
         t0 = time.monotonic()
         try:
-            self.ask("96K beside a running answer", messages, want)
+            return self.ask(name, messages, want, cached_min)
         finally:
             end = time.monotonic() if ans.is_alive() else max(ans.at[-1], t0)
             gap, n = ans.longest_gap(t0, end), sum(x > t0 for x in ans.at)
@@ -116,12 +117,13 @@ class Arm:
             if ans.error and REFUSED in ans.error:
                 self.refused.append(("the running answer", bool(NUMBERS.search(ans.error))))
             elif gap > self.a.max_gap:
-                self.bad.append(f"the running answer stood still for {gap:.0f} s")
+                self.bad.append(f"{name}: the running answer stood still for {gap:.1f} s")
 
-    def last_resort(self, ram: H.RamHold, name: str, messages: list, want: str, cached_min: int) -> dict:
+    def last_resort(self, ram: H.RamHold, name: str, messages: list, want: str, cached_min: int,
+                    how=None) -> dict:
         """A request that may truly not fit: refused with the numbers, it must work once the RAM is back."""
         try:
-            return self.ask(name, messages, want, cached_min)
+            return (how or self.ask)(name, messages, want, cached_min)
         except Refused:
             if self.base:
                 raise
@@ -137,7 +139,7 @@ class Arm:
             holder = ram.proc
             try:
                 for step in (lambda: self.ask("53K, idle neighbour", [second], code("B")),
-                             lambda: self.beside([third], code("C"))):
+                             lambda: self.beside("96K beside a running answer", [third], code("C"))):
                     try:
                         step()
                     except Refused:
@@ -146,7 +148,7 @@ class Arm:
                 long = [first, said_a, more]
                 said_d = self.last_resort(ram, "160K, the first comes back", long, code("D"), 95000)
                 back = [third, {"role": "assistant", "content": code("C")}, {"role": "user", "content": "Repeat it."}]
-                self.last_resort(ram, "96K comes back", back, code("C"), 90000)
+                self.last_resort(ram, "96K comes back", back, code("C"), 90000, self.beside)
                 self.last_resort(ram, "160K from disk", long + [said_d, {"role": "user", "content":
                                  "And the code of file A? Answer with the number only."}], code("A"), 150000)
             finally:
@@ -242,7 +244,7 @@ def main(argv: list) -> int:
     ap.add_argument("--arms", default="base,new")
     ap.add_argument("--gpu", type=int, default=1)
     ap.add_argument("--leave-mib", type=int, default=3700)
-    ap.add_argument("--max-gap", type=float, default=30.0)
+    ap.add_argument("--max-gap", type=float, default=3.0)
     ap.add_argument("--dry-run", action="store_true", help="check the set-up and say the plan; start nothing")
     a = ap.parse_args(argv[1:])
     arms = [x for x in a.arms.split(",") if x]

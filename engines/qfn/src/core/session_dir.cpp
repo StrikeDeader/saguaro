@@ -670,6 +670,8 @@ void SessionDir::cancel_turn(SessionTurnTrack* track, const char* why, bool only
 void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
     SessionTurnJob j = std::move(turn_jobs_.front());
     turn_jobs_.pop_front();
+    turn_taken_ = j.turn;
+    turn_taken_track_ = j.track;
     const SavedConversation& meta = j.turn->meta;
     const bool delta = j.turn->delta();
     std::string path, why;
@@ -721,6 +723,8 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
         if (best != entries_.size()) take(best);
     }
     if (!why.empty()) {
+        turn_taken_.reset();
+        turn_taken_track_.reset();
         j.track->broken = true;
         say("turn save (" + j.label + ") skipped: " + why + "; the next one is written whole");
         note_locked("turn_skipped", meta.live.ids.size(), 0, 0, j.label.c_str());
@@ -750,6 +754,8 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
     lk.lock();
     turn_busy_ = false;
     turn_writing_.reset();
+    turn_taken_.reset();
+    turn_taken_track_.reset();
     if (ok) {
         note_rate_locked(ls.written_bytes, ms / 1000.0);
         // (the file moved on: every track naming it - this job's own and any other place's - takes its commit;
@@ -985,7 +991,7 @@ size_t SessionDir::land_large_turns(size_t min_bytes) {
     return moved;
 }
 
-bool SessionDir::land_turn(const std::shared_ptr<SessionTurnTrack>& track) {
+bool SessionDir::land_turn(const std::shared_ptr<SessionTurnTrack>& track, const std::vector<int32_t>* ids) {
     if (!track) return false;
     std::lock_guard<std::mutex> lk(mu_);
     // the track's saves go to the front, in their order, due now; the other places' saves keep their delay
@@ -993,7 +999,8 @@ bool SessionDir::land_turn(const std::shared_ptr<SessionTurnTrack>& track) {
     const auto now = std::chrono::steady_clock::now();
     const auto mid = std::stable_partition(turn_jobs_.begin(), turn_jobs_.end(),
                                            [&](const SessionTurnJob& j) { return j.track == track; });
-    if (mid == turn_jobs_.begin()) return false;
+    if (mid == turn_jobs_.begin())
+        return ids != nullptr && turn_taken_ && turn_taken_track_ == track && turn_taken_->meta.live.ids == *ids;
     double early_s = 0.0;
     size_t moved = 0;
     for (auto it = turn_jobs_.begin(); it != mid; ++it) {

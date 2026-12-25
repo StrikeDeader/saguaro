@@ -16,34 +16,54 @@ enum Give : int {
     kLanding = 3,   // conversation saves on their way to the disk give their RAM when they land
 };
 
-struct GiveHooks {
-    std::function<bool()> busy;                // a read, a share or a window in flight
-    std::function<bool()> host_short;          // host RAM is what the last fit was refused
-    std::function<void()> land_saves;          // the waiting turn saves are written now, before their delay (no wait)
-    std::function<bool()> idle_ram;            // RAM no conversation needs was given
-    std::function<int(bool source)> pick;      // the idle conversation to park, -1: none (source: the one the asking
-                                               // prompt starts from may go too)
-    std::function<bool(int slot)> park;        // it is saved and gives its memory; false: a device fault
-    std::function<bool()> evict_saved;         // the oldest conversation kept in RAM only for a return was dropped
-    std::function<bool()> saves_pending;       // saves still hold RAM
+enum Park : int {
+    kParked = 0,
+    kUnsaved = 1,   // its save failed: it keeps its memory
+    kFault = 2,     // a device fault
 };
 
-// One step.  The order: RAM nobody uses, the idle conversations (coldest first; the asking prompt's own source last),
-// the conversations kept in RAM for a return.  A conversation gives its RAM and its part of the card together.
+struct GiveHooks {
+    std::function<bool()> busy;          // a read, a share or a window in flight
+    std::function<bool()> host_short;    // host RAM is what the last fit was refused
+    std::function<void()> land_saves;    // the waiting saves are written now, before their delay (no wait)
+    std::function<bool()> idle_ram;      // RAM no conversation needs was given
+    // the idle conversation to park, -1: none (own: also the one the asking prompt starts from; unsaved: also one
+    // whose save failed)
+    std::function<int(bool own, bool unsaved)> pick;
+    std::function<int(int slot, bool unsaved)> park;    // a Park (unsaved: it goes without a save)
+    std::function<bool(bool own, bool unsaved)> evict;  // the oldest conversation kept in RAM only for a return was
+                                                        // dropped: one on disk, else (unsaved) any.  Never waits
+    std::function<bool()> saves_pending;                // saves still hold RAM
+};
+
+// One step.  The order: RAM nobody uses, the idle conversations (coldest first), the ones kept in RAM for a return, the
+// saves on their way, what the asking prompt itself starts from, and last the conversations no save could be made of.
+// A conversation gives its RAM and its part of the card together.
 inline Give give_one(const GiveHooks& h) {
     if (h.busy()) return kBusy;
     const bool host = h.host_short();
-    if (host) {
-        h.land_saves();
-        if (h.idle_ram()) return kGave;
-    }
-    int j = h.pick(false);
-    if (j < 0) {
-        if (host && h.evict_saved()) return kGave;
-        if (host && h.saves_pending()) return kLanding;
-        j = h.pick(true);
-    }
-    return j >= 0 && h.park(j) ? kGave : kNothing;
+    if (host && h.idle_ram()) return kGave;
+    const auto idle = [&](bool own, bool unsaved) -> int {   // kGave, kNothing, or -1: a device fault
+        for (;;) {
+            const int j = h.pick(own, unsaved);
+            if (j < 0) return kNothing;
+            const int p = h.park(j, unsaved);
+            if (p == kFault) return -1;
+            if (p == kParked) return kGave;
+            if (unsaved) return kNothing;   // (pick passes over a failed one from here on)
+        }
+    };
+    int r = idle(false, false);
+    if (host) h.land_saves();   // (after the park: a save the writer has just begun is one its slot must recognize)
+    if (r == kGave) return kGave;
+    if (r < 0) return kNothing;
+    if (host && h.evict(false, false)) return kGave;
+    if (host && h.saves_pending()) return kLanding;
+    if ((r = idle(true, false)) == kGave) return kGave;
+    if (r < 0) return kNothing;
+    if (host && h.evict(true, false)) return kGave;
+    if (idle(true, true) == kGave) return kGave;
+    return host && h.evict(true, true) ? kGave : kNothing;
 }
 
 enum class Room {

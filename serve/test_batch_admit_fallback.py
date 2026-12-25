@@ -227,6 +227,31 @@ class BatchAdmitFallback(unittest.TestCase):
         self.assertEqual(out, REPLY)
         self.assertIsNone(self.freed_at_answer)       # answered while the other slot was still running
 
+    def leave(self, eng, room_idle, more, since):
+        with contextlib.redirect_stdout(io.StringIO()):
+            for _ in eng._leave_slot(0, "ram", threading.Event(), 5, 1, since, 10, room_idle, more=more):
+                pass
+
+    def test_a_long_wait_behind_a_running_request_leaves_the_whole_grace(self):
+        """The grace for memory on its way counts from the first such refusal with nothing running, not from the
+        request's first wait; the last resort's three are in a row; and mixing the two still ends."""
+        eng = QE.StrataEngine.__new__(QE.StrataEngine)
+        eng.slot_cv, eng.no_room, eng.slot_live = threading.Condition(), 0, [None, None]
+        eng.slot_busy, eng.slot_claims, eng.alive = [False, False], set(), lambda: True
+        eng.room_elders, eng.max_context, eng.NO_ROOM_WAIT_S = set(), 1000, 0.0
+        eng._client = lambda: mock.Mock(heartbeat_due=lambda _b: False)
+        long_ago = time.monotonic() - 2 * eng.ROOM_MORE_WAIT_S
+        idle = [0, 0.0]
+        for _ in range(6):
+            self.leave(eng, idle, True, long_ago)
+        for more in (False, False, True, False, False):
+            self.leave(eng, idle, more, long_ago)
+        self.assertEqual(idle[0], 2)
+        idle[1] -= eng.ROOM_MORE_WAIT_S                   # ... and it is over: more=1 counts now
+        with self.assertRaises(EngineOutOfRam) as e:
+            self.leave(eng, idle, True, long_ago)
+        self.assertIn("saves still held RAM after 300 s", str(e.exception))
+
     def test_the_true_last_resort_still_ends_the_request(self):
         out, _, _, raised, _ = self.run_request("ram short_mib=251 available_mib=3910 reserve_mib=4096", fail_once=False)
         self.assertEqual(out, [])

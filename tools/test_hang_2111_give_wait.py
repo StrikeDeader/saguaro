@@ -41,7 +41,7 @@ class RamReclaimPicksThroughHostGiveWait(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.gen = GEN.read_text(encoding="utf-8")
-        cls.pick = _body(cls.gen, "h.pick = [&](bool source) {", "h.park = [&](int j)")
+        cls.pick = _body(cls.gen, "h.pick = [&](bool own, bool unsaved) {", "h.park = [&](int j, bool unsaved)")
 
     def test_the_pick_is_host_give_picks(self):
         self.assertIn("strata::program::host_give_pick(cc, keep)", self.pick)
