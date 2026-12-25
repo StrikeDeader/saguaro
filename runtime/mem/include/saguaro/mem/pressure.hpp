@@ -719,7 +719,13 @@ private:
                     ",footprint=" + std::to_string(f.footprint) + ",wired_limit=" + std::to_string(f.wired_limit) +
                     ",want=" + std::to_string(st.give) + "}");
             }
-            log("mem.pressure_mac_ask{level=" + std::string(f.level == 2 ? "critical" : "warn") +
+            // one line per change: a warn that stays asks every 2 s, also when the arena has nothing left to give
+            ++mac_asks_;
+            const bool said = mac_said_level_ == f.level && mac_said_pool_ == f.pool_used && mac_said_insist_ == st.insist;
+            mac_said_level_ = f.level;
+            mac_said_pool_ = f.pool_used;
+            mac_said_insist_ = st.insist;
+            if (!said) log("mem.pressure_mac_ask{level=" + std::string(f.level == 2 ? "critical" : "warn") +
                 ",bytes=" + std::to_string(st.give) + ",pool_used=" + std::to_string(f.pool_used) +
                 ",asked_total=" + std::to_string(mac_given_) + (st.insist ? ",insist=1" : "") + "}");
             if (post_) post_(PressureRequest{Where::unified, 0, static_cast<size_t>(st.give), false, HostCause::none, 0,
@@ -729,7 +735,9 @@ private:
         if (st.clear) {
             log("mem.pressure_mac_clear{seconds=" +
                 fmt_secs(std::chrono::duration<double>(now - mac_since_).count()) + ",asked=" +
-                std::to_string(mac_given_) + ",room=" + std::to_string(st.grow) + "}");
+                std::to_string(mac_given_) + ",room=" + std::to_string(st.grow) + ",asks=" + std::to_string(mac_asks_) + "}");
+            mac_asks_ = 0;
+            mac_said_level_ = 0;
             mac_t_ = now;   // the next look cfg_.mac.hold_ms later (window.cpp:3372's pattern)
             mac_given_ = 0;
             mac_pressed_ = false;
@@ -764,6 +772,10 @@ private:
     bool mac_pressed_ = false;
     int mac_was_ = 0;
     uint64_t mac_given_ = 0;
+    uint64_t mac_asks_ = 0;        // the asks since the last CLEAR, and what the last give line said
+    int mac_said_level_ = 0;
+    uint64_t mac_said_pool_ = 0;
+    bool mac_said_insist_ = false;
     double mac_pct_ = -1;
     double mac_floor_ = -1;
     std::chrono::steady_clock::time_point mac_t_{};

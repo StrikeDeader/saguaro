@@ -837,6 +837,48 @@ int main() {
         check(seat.drain->wait_ms() <= 160000.0, "a wait is never longer than its bound");
     }
 
+    // ---- the quick pace: while a step leaves a quarter of the RAM available, the next look comes sooner ----------
+    {
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        UnifiedGiveDrain::Config c;
+        c.step_bytes = 1 * M;
+        seat.arm_ops(c, 64 * M, true);   // (a slot is 1.6 points of the share)
+        seat.running_now = true;
+        seat.tick(90000);          // (an answer runs since 10 s: settled)
+        seat.arena.fill(12);
+        const PressureRequest warn{Where::unified, 0, 6 * M, false}, clear{Where::unified, 0, 0, false, HostCause::none, 40 * M};
+        seat.pct_now = 15;
+        check(seat.drain->run(warn) == 6 * M, "a warn gave 6 slots");
+        seat.pct_now = 30;
+        seat.tick(100000);
+        seat.drain->run(clear);
+        check(seat.arena.retired() == 5, "one step at the CLEAR");
+        seat.tick(101000);
+        check(seat.arena.retired() == 5, "not before the quick pace");
+        seat.pct_now = 28;
+        seat.tick(101600);
+        check(seat.arena.retired() == 4, "28 %, 26.4 after the step: the next step after 1.5 s");
+        seat.pct_now = 26;   // 24.4 after the step: below the bar
+        seat.tick(103200);
+        check(seat.arena.retired() == 3, "this look still came at the quick pace");
+        seat.tick(105000);
+        check(seat.arena.retired() == 3, "from there on the usual pace");
+        seat.tick(108300);
+        check(seat.arena.retired() == 2, "5 s after it: the next step");
+        // a warn of our own ends the quick pace, whatever the share
+        seat.tick(109000);
+        (void) seat.drain->run(PressureRequest{Where::unified, 0, 1 * M, false});
+        check(seat.drain->own_warns() == 1, "the warn is the step's");
+        const auto left = seat.arena.retired();
+        seat.pct_now = 60;
+        seat.drain->run(clear);
+        seat.tick(129100);
+        check(seat.arena.retired() == left - 1, "after the wait one step");
+        seat.tick(131000);
+        check(seat.arena.retired() == left - 1, "and no quick pace after a warn of our own");
+    }
+
     // ---- no step while no answer runs (macOS holds the arena only while the GPU works) ----------------------------
     {
         gf::configure(mac_shape());

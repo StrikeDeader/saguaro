@@ -155,8 +155,13 @@ inline constexpr double kUnifiedKvIdleS = 30.0;
 //   our warn's size  the arena stays one step below the size at which a step of its own brought the warn, until the share
 //                   at that size would be kUnifiedSizeFreePct better than then (a K/V shrank, a program closed), or for
 //                   kUnifiedSizeForgetMs (M2 Max 32 GB, 12-24: 47 of 113 warns came within 10 s of a step, at the same sizes again).
+//   the quick pace   while a step leaves at least kUnifiedQuickPct available, the next look comes after kUnifiedQuickMs
+//                   (M2 Max 32 GB, 12-22 to 12-25, 553 steps: macOS warned within 10 s of 2 of 50 steps taken at 30 to 39 %,
+//                   of 8 of 94 at 25 to 29 %, of 53 of 144 at 15 to 19 %).
 // The waits end: with answers running, an arena short of its size is always tried again.
 inline constexpr uint64_t kUnifiedRegrowStepBytes = 500000000ull;
+inline constexpr uint64_t kUnifiedQuickMs = 1500;
+inline constexpr double kUnifiedQuickPct = 25.0;
 inline constexpr double kUnifiedRegrowSignPct = 8.0;
 inline constexpr uint64_t kUnifiedSettleMs = 5000;
 inline constexpr uint64_t kUnifiedLapseMs = 2000;   // a pause this long between answers: the GPU's hold has lapsed
@@ -204,6 +209,8 @@ public:
     struct Config {
         double skip_pct = kUnifiedGiveSkipPct;      // gate 1's bar (the % of the RAM available)
         uint64_t retry_ms = kUnifiedRegrowRetryMs;  // the armed regrow's retry pace
+        uint64_t quick_ms = kUnifiedQuickMs;        // the pace while a step leaves quick_pct available
+        double quick_pct = kUnifiedQuickPct;
         uint64_t step_bytes = kUnifiedRegrowStepBytes;   // one look's regrow at most
         double sign_pct = kUnifiedRegrowSignPct;         // the share's fall over a step that stops the next one
         uint64_t settle_ms = kUnifiedSettleMs;           // answers must have run this long before a step
@@ -529,6 +536,7 @@ private:
             step_grew_ = grew;
             grew_given_ = given1;
             grew_share_ = pct >= 0.0 && ops_.phys > 0 ? pct - share_of(grew) : -1.0;
+            if (stepped && wait_ms_ <= 0.0 && grew_share_ >= cfg_.quick_pct) retry_at_ms_ = now_ms + static_cast<double>(cfg_.quick_ms);
         }
         allow_ = allow_ == UINT64_MAX ? allow_ : (allow_ > grew ? allow_ - grew : 0);
         if (grew > 0)

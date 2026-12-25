@@ -258,6 +258,7 @@ int main() {
         monitor.beat_at(at(t0, 4000));
         check(posted.size() == 2 && posted[1].want == 1500000000ull,
               "the warn that lasts with the share unmoved gives again (the give did not take)");
+        check(logs.size() == 2, "the same ask again with the pool unchanged is posted, not logged again");
 
         // 3 s after THAT, the share rose above the last give: the give took - nothing posts
         // (the M2 Max's second-give-for-nothing case, window.cpp:3344-3351)
@@ -269,7 +270,7 @@ int main() {
         script.next = sample(2, 12, 14 * G);
         monitor.beat_at(at(t0, 8000));
         check(posted.size() == 3 && posted[2].want == 7 * G, "the critical gives half the pool in use");
-        check(logs.size() == 4 && logs[3].rfind("mem.pressure_mac_ask{level=critical,bytes=7000000000", 0) == 0,
+        check(logs.size() == 3 && logs[2].rfind("mem.pressure_mac_ask{level=critical,bytes=7000000000", 0) == 0,
               "the ask line names the level, the bytes and the pool");
 
         // the drain: the serve loop runs the asks through the table (K/V rank 3 before experts rank 7)
