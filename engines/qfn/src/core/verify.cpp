@@ -5735,6 +5735,12 @@ bool Verifier::commit_deferred(int hbase, const int* keep, std::string& err) {
 }
 
 int Verifier::batch_serve(PoolMultiFn pool, void* user) {
+#if defined(SAGUARO_GPU_METAL)
+    // a Metal window ran to its end in batch_launch_rows and rings no doorbell: nothing to serve (the doorbell thread of
+    // a run of admissions gets here when the slots decode between a read's chunks, SAGUARO_READ_TURNS)
+    (void) pool; (void) user;
+    return 1;
+#endif
     if (!b_running_.load(std::memory_order_acquire)) return 1;
     volatile uint32_t* const seq = h_seq_;
     // #646: an all-resident stage's graph raises no host doorbells (see run): nothing to serve per layer,

@@ -74,6 +74,7 @@ REVIEW: dict[str, str] = {
     "SAGUARO_PCIE_FAST_LINK": 'inert: pcie_frac is pinned 0, so the default/auto block never runs',
     "SAGUARO_PCIE_FRAC_DEFAULT": 'inert: pcie_frac is pinned 0, so the default/auto block never runs',
     "SAGUARO_PIPELINE_ADAPT_ASYNC": 'inert: the tier and --adapt-async are pinned off',
+    "SAGUARO_READ_TURNS": 'inert: --repeatable pins batch 0, so no answer runs beside a read',
     "SAGUARO_REPEATABLE": '=1 is --repeatable (the config\'s "repeatable": true arrives as the flag)',
     "SAGUARO_ROUTE_PRIOR": "forced off: the router's top-10 stands, never re-picked (turbo_repick_on)",
     "SAGUARO_ROUTE_RESIDENT": 'forced off: the same re-pick (turbo_repick_on)',

@@ -2747,6 +2747,10 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(read_stop_test src/program/read_stop_test.cpp)
   target_include_directories(read_stop_test PRIVATE include)
   add_test(NAME read_stop_test COMMAND read_stop_test)
+  # SAGUARO_READ_TURNS: a prompt read and the answers take turns where the slots wait for reads (header-only, CPU)
+  add_executable(read_turns_test src/program/read_turns_test.cpp)
+  target_include_directories(read_turns_test PRIVATE include)
+  add_test(NAME read_turns_test COMMAND read_turns_test)
   # kept-read-plan-141: a read kept in its slot at a stop goes on with the SAME chunk plan - the keep carries the
   # segment's PromptPlan, the slot's own kept state picks it up, run() validates it and reads on in its chunks
   # (header-only, CPU; the plan rule is pipe_auto's real one)

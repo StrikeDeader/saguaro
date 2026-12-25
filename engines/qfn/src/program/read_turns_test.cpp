@@ -1,0 +1,75 @@
+#include "saguaro_qfn/program/read_turns.hpp"
+
+#include <cstdio>
+
+// read_turns.hpp's rules, and a simulated long read beside answers: who runs when, with 3.4 s chunks (M2 Max).
+namespace rt = strata::program::read_turns;
+
+static int checks = 0, bad = 0;
+static void check(bool ok, const char* what) {
+    ++checks;
+    if (!ok) { ++bad; std::printf("FAILED: %s\n", what); }
+}
+
+struct Run { double read_end = 0, first_answer = -1, answer_end = 0, longest_gap = 0; };
+
+// a read of `chunks` chunks; an answer of `need` ms of decoding is there from the start (`running`) or asked at `asked`
+static Run simulate(bool turns, int chunks, double chunk_ms, double need, double asked, bool running) {
+    Run r;
+    double t = 0, last = 0, used = 0;
+    bool active = running, fresh = false, waiting = !running && need > 0;
+    int left = chunks;
+    while (left > 0) {
+        double leg = 0;
+        bool give = false;
+        while (left > 0 && !give) {
+            t += chunk_ms; leg += chunk_ms; --left; used = 0;
+            give = left > 0 && (rt::read_gives_way(turns, active, leg) || (waiting && t >= asked));
+        }
+        if (waiting && t >= asked) { waiting = false; active = fresh = true; }   // (its own short read: taken as 0 ms)
+        if (left == 0 || !turns || !active) continue;
+        const double ms = std::min(need, rt::answer_ms(fresh, leg, used));
+        fresh = false;
+        if (ms > 0) {
+            if (r.first_answer < 0) r.first_answer = t;
+            r.longest_gap = std::max(r.longest_gap, t - last);
+            t += ms; used += ms; need -= ms; last = t;
+        }
+        if (need <= 0) { active = false; r.answer_end = t; }
+    }
+    r.read_end = t;
+    if (need > 0) { r.longest_gap = std::max(r.longest_gap, t - last); if (r.first_answer < 0) r.first_answer = t; r.answer_end = t + need; }
+    return r;
+}
+
+int main() {
+    check(!rt::on(nullptr) && !rt::on("") && !rt::on("0") && rt::on("1"), "the switch is off unless set");
+    check(rt::applies(true, true, false, false), "a text read where the slots wait takes turns");
+    check(!rt::applies(false, true, false, false), "switch off");
+    check(!rt::applies(true, false, false, false), "reads that run beside the slots");
+    check(!rt::applies(true, true, true, false), "a picture's read");
+    check(!rt::applies(true, true, false, true), "a reserved engine");
+    check(!rt::read_gives_way(true, false, 1e9), "a lone read never stops");
+    check(!rt::read_gives_way(true, true, rt::kReadMs - 1) && rt::read_gives_way(true, true, rt::kReadMs), "a read has its turn first");
+    check(!rt::read_gives_way(false, true, 1e9), "turns off: the read never stops for an answer");
+    check(!rt::stuck(1, 5000) && !rt::stuck(rt::kIdleLooks, 1) && rt::stuck(rt::kIdleLooks, rt::kIdleMs), "one slow step is not idleness");
+    check(rt::still_fresh(true, 100) && !rt::still_fresh(true, rt::kAnswerMs) && !rt::still_fresh(false, 100), "a turn the budget cut short is not a new answer's long one");
+    check(rt::answer_ms(true, 3400, 0) == rt::kAnswerMs, "a new answer gets the whole budget");
+    check(rt::answer_ms(false, 3400, 0) == 3400, "a running one as long as the read's leg");
+    check(rt::answer_ms(false, 60000, 0) == rt::kAnswerMs, "never more than the budget");
+    check(rt::answer_ms(true, 3400, 8000) == 2000, "what is left of the budget");
+    check(rt::answer_ms(true, 3400, rt::kAnswerMs) == 0 && rt::answer_ms(true, 3400, 99999) == 0, "the budget ends");
+
+    const Run lone_off = simulate(false, 22, 3400, 0, 0, false), lone_on = simulate(true, 22, 3400, 0, 0, false);
+    check(lone_off.read_end == lone_on.read_end, "a lone read costs nothing");
+    const Run s_off = simulate(false, 22, 3400, 200, 20000, false), s_on = simulate(true, 22, 3400, 200, 20000, false);
+    check(s_off.first_answer == s_off.read_end, "without turns a short question waits for the read");
+    check(s_on.first_answer - 20000 <= 3400, "with turns: a chunk at the most");
+    check(s_on.read_end == s_off.read_end + 200, "the read is later by the answer alone");
+    const Run l_off = simulate(false, 22, 3400, 60000, 0, true), l_on = simulate(true, 22, 3400, 60000, 0, true);
+    check(l_off.longest_gap == l_off.read_end, "without turns a running answer stops for the whole read");
+    check(l_on.longest_gap <= 3400, "with turns: for a chunk at the most");
+    check(l_on.read_end <= 2 * l_off.read_end, "the read takes at most twice as long");
+    std::printf("read_turns_test: %d checks, %d bad\n", checks, bad);
+    return bad == 0 ? 0 : 1;
+}
