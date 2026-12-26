@@ -804,7 +804,9 @@ void cases(bool device) {
         tc.mmproj = mmproj;
         tc.n_embd = 8;   // the fake's READY width is the toy's embedding width
         glimmer::vision::GlimmerTower tower(tc);
-        Rig r(device, "toy-pic", 3, 0, 4, 64, "", 7, 64, "", sched::grow_wait::kRetryMs, sched::grow_wait::kStuckMs, &tower);   // slot 0 the held picture, 1 the text, 2 the second
+        // pic_cache_cap 0: the direct encode path - encode_cached rewrites the blob to a miss file, so
+        // the fake's "<blob>.hold" would never hold; this case needs the tower's encode held itself
+        Rig r(device, "toy-pic", 3, 0, 4, 64, "", 7, 0, "", sched::grow_wait::kRetryMs, sched::grow_wait::kStuckMs, &tower);   // slot 0 the held picture, 1 the text, 2 the second
         const std::string blobA = tmp_name("f1-a");
         write_img1(blobA, {solid(8, 71)});
         const std::string holdA = blobA + ".hold";
