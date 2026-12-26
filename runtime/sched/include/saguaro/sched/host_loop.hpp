@@ -22,6 +22,7 @@
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/model/model.hpp"
+#include "saguaro/sample/logprobs.hpp"
 #include "saguaro/sample/picker.hpp"
 #include "saguaro/sched/img1.hpp"
 #include "saguaro/sample/sampler.hpp"
@@ -85,6 +86,9 @@ struct Submit {
     std::vector<int32_t> prompt;
     int64_t max_new = 0;
     sample::Params params;
+    int lp_top = 0;             // the wire's bgen `logprobs=<n>` (host-logprobs-142): the alternatives a token's
+                                // row reports (0 .. sample::kTopLogprobs, clamped at intake); 0: the request
+                                // asked none and pays none - no blp, no host copy, no host pick forced
     std::vector<int32_t> stop;   // end-of-turn ids: the reply ends after one ("stop")
     int64_t hint = 0;            // the server's conversation id (a display key; never the match)
     int rank = 5;
@@ -110,6 +114,10 @@ public:
     virtual void read_progress(int slot, int64_t pos, int64_t total, double ms, int64_t fresh) = 0;   // brp
     virtual void read_done(int slot, int64_t prompt, int64_t reused, double read_ms, double wait_ms) = 0;   // bra
     virtual void token(int slot, int32_t tok) = 0;                                            // batch_token
+    // The written token's logprob row (the wire's blp, before the token's batch_token): the request asked for
+    // logprobs (Submit.lp_top).  The default is the token itself - an Events that does not care about
+    // logprobs loses them, never fails (host-logprobs-142).
+    virtual void token_lp(int slot, int32_t tok, const sample::LogprobRow& /*lp*/) { token(slot, tok); }
     virtual void done(int slot, int64_t produced, const char* finish, double ms, int64_t accepted,
                       int64_t offered) = 0;                                                   // bdone
     virtual void failed(int slot, const std::string& msg) = 0;                                // bre
@@ -279,10 +287,14 @@ private:
     int effective_rank(const Pending& p, Clock::time_point now) const;
     void find_state(Row& r);
     void keep_checkpoint(Row& r);
-    bool emit(Row& r, int32_t tok);   // true when the reply ended at this token
+    bool emit(Row& r, int32_t tok, const sample::LogprobRow* lp = nullptr);   // true when the reply ended at this token
     /// Every row's tokens: on the card where it can, else that row's logits are copied and picked here.  False: a copy failed.
     bool pick_rows(std::span<sample::PickRow> rows);
     bool pick_on_host(const sample::PickRow& r, int32_t* out);
+    /// A written token's logprob row (host-logprobs-142): the cell's logits on the host, the penalties over
+    /// `hist` (the cell's window row, null without penalties).  False: the copy failed (the device is gone -
+    /// the caller fails the row, as on a pick failure; a request that asked is never answered without them).
+    bool lp_row_for(const Row& r, const float* logits, const int32_t* hist, int32_t tok, sample::LogprobRow& out);
     bool device_lost();   // after a failed model call: does the head's device still answer a copy?
     void end_lost(const std::string& msg);
     double save_due();    // the turn saves that are due begin (the session dir); the seconds to the next one (< 0: none)
@@ -334,6 +346,8 @@ private:
     Clock::time_point last_done_{};
     std::vector<float> window_host_;   // one row at a time, sized by the first that needs it
     std::vector<int32_t> hist_;   // penalty_rows' scratch
+    std::vector<float> lp_host_;   // one cell's logits at a time, for the logprob rows (host-logprobs-142)
+    std::vector<sample::LogprobRow> lp_rows_;   // the step's rows' logprob rows, by emitted cell (same)
 
     // the picture step's encoder thread (started at the first picture request, joined at the loop's end)
     std::thread enc_th_;
