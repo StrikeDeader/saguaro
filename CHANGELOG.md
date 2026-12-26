@@ -41,8 +41,9 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   memory. Before, the running answer stayed at about half its speed for as long as the warning lasted.
 - **NemoChonk Nano answers and reads faster on Tesla T4s, and long chats stay on the cards.** On four T4s with the MXFP4
   file: 40 tokens/s for one chat and 65 to 68 for four together. Prompts are read at about 930 tokens/s up to 22,000
-  tokens and slower beyond; one of 121,000 tokens took about 170 s. The new paths turn themselves on only on cards of
-  the T4's generation, where they were measured; one line at load names them.
+  tokens and slower beyond; one of 121,000 tokens took about 170 s. Tesla T4s are the
+  only cards this was measured on, so the new paths turn themselves on only on cards of that generation. One line at
+  load names them.
 - **NemoChonk and Glimmer: as much of a long chat stays on the cards as there is room for** when the whole context does
   not fit; it was always 32,768 tokens. One line at load says how much, and why.
 
