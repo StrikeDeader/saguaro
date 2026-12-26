@@ -1370,6 +1370,32 @@ class VisionRefresh(unittest.TestCase):
                                 vmeta={"src": "new", "archs": ["gfx906", "gfx1030"]})
         self.assertEqual(captured, [])
 
+    def test_a_stale_reader_without_its_llama_source_is_not_silent(self):
+        # step 3: a stale reader whose llama.cpp source is gone cannot be built - refresh_vision says so (False),
+        # so --update names the config instead of leaving the next start to build it
+        import contextlib
+        fakeS = SimpleNamespace(source_hash=lambda *_: "new")
+        with contextlib.ExitStack() as stack:
+            for p in (patch.object(SG, "ROOT", self.tmp), patch.object(SG, "BUILD", self.build),
+                      patch.object(SG, "STAMP", self.build / "MAYA-BUILD.json"),
+                      patch.object(SG, "VBUILD", self.tmp / "build-vision"),
+                      patch.object(SG, "VSTAMP", self.tmp / "build-vision" / "MAYA-BUILD.json"),
+                      patch.object(SG, "QFN_VBUILD", self.tmp / "build-vision-qfn"),
+                      patch.object(SG, "QFN_VSTAMP", self.tmp / "build-vision-qfn" / "MAYA-BUILD.json"),
+                      patch.object(SG, "S", fakeS), patch.object(SG, "say"), patch.object(SG, "warn")):
+                stack.enter_context(p)
+            compile_vision = stack.enter_context(patch.object(SG, "compile_vision"))
+            self.build.joinpath("MAYA-BUILD.json").write_text(json.dumps(
+                {"backend": "cuda", "nvcc": "/usr/local/cuda/bin/nvcc", "archs": ["75"],
+                 "llama": str(self.tmp / "missing-llama")}), encoding="utf-8")
+            self.assertFalse(SG.refresh_vision({"exe": str(self.build / "saguaro-glm"), "backend": "cuda",
+                                                "vision": {"exe": str(self.vexe)}}))
+            compile_vision.assert_not_called()
+        # a reader that was never built here is still left alone (the setup builds those)
+        self.vexe.unlink()
+        self.assertTrue(SG.refresh_vision({"exe": str(self.build / "saguaro-glm"), "backend": "cuda",
+                                           "vision": {"exe": str(self.vexe)}}))
+
 
 class VisionReaderFolderMigrates(unittest.TestCase):
     """update-ninja-migrate 1: the readers' build folders are not the engine's - --setup's and --update's engine
