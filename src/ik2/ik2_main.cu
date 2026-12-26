@@ -70,6 +70,12 @@
 #define MAYA_RELEASE "?"
 #endif
 
+#ifdef SAGUARO_IK2_HOSTED   // (the model host's build of this file, ik2_host.hpp: stdout is the host's wire)
+#include "ik2_host.hpp"
+#include "saguaro/platform/hosted_note.hpp"
+#define protocol_printf hosted_note
+#endif
+
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -145,8 +151,15 @@ namespace k = ik2::k;
 // A fatal error ends the engine at once: stdout and stderr are flushed, then out WITHOUT std::exit - its flush of every
 // stdio stream takes stdin's lock, which the --serve reader thread holds while it waits for input, and its static
 // destructors may wait on the GPU while our threads still use it (#1136).
+#ifdef SAGUARO_IK2_HOSTED
+struct HostedLoadError { std::string what; };
+thread_local bool g_hosted_load = false;   // (the engine's thread while it loads: a refusal goes back to the host)
+#endif
 [[noreturn]] inline void fatal_exit() {
     std::fflush(stderr);
+#ifdef SAGUARO_IK2_HOSTED
+    if (g_hosted_load) throw HostedLoadError{"the Inkling 2 engine's load failed (its line is above)"};
+#endif
     std::_Exit(1);
 }
 
@@ -168,6 +181,9 @@ namespace k = ik2::k;
 
 [[noreturn]] void die(const std::string& m) {
     std::fprintf(stderr, "saguaro ik2: %s\n", m.c_str());
+#ifdef SAGUARO_IK2_HOSTED
+    if (g_hosted_load) throw HostedLoadError{m};
+#endif
     fatal_exit();
 }
 
@@ -12145,7 +12161,12 @@ bool keep_read_on() {
     return on;
 }
 
+#ifdef SAGUARO_IK2_HOSTED
+void hosted_serve(Model& M);
+int engine_main(int argc, char** argv) {
+#else
 int main(int argc, char** argv) {
+#endif
     // a fatal signal prints the stack to the engine log before the default action (G1, 1.2.5; QFN's 3b94f71dc)
     maya::platform::install_fatal_trace();
 #ifndef SAGUARO_BUILD_STAMP
@@ -12694,6 +12715,9 @@ int main(int argc, char** argv) {
         if (S.sv) exp_b = S.sv->compact_bytes();   // (a pack held resident: each expert packed - init_packed)
         if (g_tpn > 1) exp_b /= g_tpn;            // (a member's share; the dense weights counted whole)
         g_dense_bytes = dense_b, g_exp_bytes = exp_b;
+#ifdef SAGUARO_IK2_HOSTED
+        kv_b = kv_b_start = 0;   // (the host's memory, booked by its plan)
+#endif
         size_t fr0 = 0, tot0 = 0;
         CU(mem_info(&fr0, &tot0));
 #ifdef MAYA_USE_HIP
@@ -12892,6 +12916,9 @@ int main(int argc, char** argv) {
         g_off_want = (off_set == 1 || (off_set != 0 && !fits)) && dense_ok;
 #ifdef MAYA_USE_HIP   // (an AMD APU: the RAM is its memory, nothing to gain - the cache path where they do not fit)
         if (g_apu && off_set != 1) g_off_want = false;
+#endif
+#ifdef SAGUARO_IK2_HOSTED
+        if (!g_fast_want) die("the host path keeps every expert in VRAM, and they do not fit here (experts in RAM: saguaro-ik2)");
 #endif
         if (g_tpn > 1 && !g_fast_want)
             tp_refuse("--tp: a member's share of the experts does not fit in VRAM beside the dense weights and its K / V cache "
@@ -13300,6 +13327,10 @@ int main(int argc, char** argv) {
         const Layer& Ly = M.L[Vi.l];
         use_dev(Ly.dev);
         Vi.kv_cap = Ly.sliding ? std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock)) : g_kv_commit;   // (elastic start: g_kv_commit < ctx = the physical layout; VMM-backed it is the committed prefix of the ceiling's range)
+#ifdef SAGUARO_IK2_HOSTED
+        if (g_kv_q4) die("SAGUARO_IK2_KV=q4 on the host path");
+        continue;   // (the state is the host's: hosted_bind)
+#endif
         const bool kv_host = v < (int) g_kv_host.size() && g_kv_host[v];
         if (g_kv_q4) {
             if (c.D != 128) die("SAGUARO_IK2_KV=q4 requires head_dim == 128");
@@ -14030,6 +14061,9 @@ int main(int argc, char** argv) {
     }
     for (auto& Vi : M.V) {   // the conv histories start at zero
         if (M.L[Vi.l].dev != d) continue;
+#ifdef SAGUARO_IK2_HOSTED
+        continue;   // (the host's: zeroed at a conversation's position 0)
+#endif
         CU(cudaMemset(Vi.h_k, 0, 3 * KD * 4));
         CU(cudaMemset(Vi.h_v, 0, 3 * KD * 4));
         CU(cudaMemset(Vi.h_attn, 0, 3 * C * 4));
@@ -15105,6 +15139,11 @@ int main(int argc, char** argv) {
         return v;
     };
 
+#ifdef SAGUARO_IK2_HOSTED
+    if (!g_fast) die("the resident path is off (the line above says why)");
+    hosted_serve(M);
+    return 0;
+#endif
     if (serve) {
         // --serve: requests on stdin, a line each - "GEN max_new temperature top_p seed stop,stop ids,ids,..." - and
         // the answer on stdout as "@TOK id" lines then "@END reason prompt_tokens cached_tokens prompt_s gen_s".  The
@@ -17785,3 +17824,166 @@ int main(int argc, char** argv) {
     g_offs.lane.reset();
     return 0;
 }
+
+#ifdef SAGUARO_IK2_HOSTED
+// ---- the model host's calls (ik2_host.hpp): one at a time, run on the engine's thread, where its CUDA state and the
+// load's locals live
+namespace {
+struct HostedCall {
+    const std::vector<ik2::host::VisitState>* st = nullptr;
+    const int32_t* tok = nullptr;
+    int n = 0;
+    int64_t pos = 0;
+    float* logits = nullptr;
+    int dev = -1;
+    const std::atomic<bool>* stop = nullptr;
+    int64_t done = 0;
+    std::string err;
+};
+std::mutex g_hmu;
+std::condition_variable g_hcv;
+HostedCall* g_hcall = nullptr;            // under g_hmu, as the two below
+enum class Hosted { kNone, kLoading, kReady, kFailed } g_hstate = Hosted::kNone;
+std::string g_herr;
+int g_hchunk = 0;
+std::vector<ik2::host::VisitState> g_hbound;
+
+// the visits at the caller's state; the token graphs hold its addresses, so a change drops them
+bool hosted_bind(Model& M, const std::vector<ik2::host::VisitState>& st, std::string& err) {
+    const int nv = M.c.n_visit;
+    if (st.size() != (size_t) nv * g_tpn) {
+        err = "the state has " + std::to_string(st.size()) + " visits, not " + std::to_string(nv * g_tpn);
+        return false;
+    }
+    if (st == g_hbound) return true;
+    for (int m = 0; m < g_tpn; ++m) {
+        use_dev(m);
+        CU(cudaStreamSynchronize(g_s));
+    }
+    for (FastGraph* G : {&g_fgraph[0], &g_fgraph[1], &g_fgraph[2], &g_fgraph[3], &g_tpgraph[0], &g_tpgraph[1],
+                         &g_tpgraph[2], &g_tpgraph[3]})
+        if (G->exec) cudaGraphExecDestroy(G->exec), cudaGraphDestroy(G->graph), G->exec = nullptr, G->graph = nullptr;
+    auto set = [](Visit& V, const ik2::host::VisitState& x) {
+        if (g_kv_fp8) V.kc8 = (uint8_t*) x.k, V.vc8 = (uint8_t*) x.v;
+        else V.kc = (uint16_t*) x.k, V.vc = (uint16_t*) x.v;
+        V.h_k = x.h_k, V.h_v = x.h_v, V.h_attn = x.h_attn, V.h_mlp = x.h_mlp, V.kv_cap = x.cap;
+    };
+    for (int m = 0; m < g_tpn; ++m)
+        for (int v = 0; v < nv; ++v) {
+            const auto& x = st[(size_t) m * nv + v];
+            set(M.V[(size_t) m * nv + v], x);   // (under --tp the main model lists every member's visits)
+            if (m) set(g_tpm[m]->V[v], x);
+        }
+    g_hbound = st;
+    use_dev(0);
+    return true;
+}
+
+void hosted_run(Model& M, HostedCall& c) {
+    if (!hosted_bind(M, *c.st, c.err)) return;
+    if (c.pos == 0) {   // (a new conversation)
+        const size_t KD = (size_t) M.c.KV * M.c.D, C = M.c.C;
+        for (int m = 0; m < g_tpn; ++m) {
+            use_dev(m);
+            for (int v = 0; v < M.c.n_visit; ++v) {
+                const auto& x = (*c.st)[(size_t) m * M.c.n_visit + v];
+                for (float* h : {x.h_k, x.h_v}) CU(cudaMemsetAsync(h, 0, 3 * KD * 4, g_s));
+                for (float* h : {x.h_attn, x.h_mlp}) CU(cudaMemsetAsync(h, 0, 3 * C * 4, g_s));
+            }
+        }
+        use_dev(0);
+    }
+    std::vector<float> lo;
+    std::vector<int> am;
+    double t_exp = 0;
+    while (c.done < c.n) {
+        if (c.done && c.stop && c.stop->load(std::memory_order_relaxed)) break;
+        const int n = (int) std::min<int64_t>(g_hchunk, c.n - c.done);
+        const bool last = c.done + n == c.n;
+        forward(M, c.tok + c.done, n, (int) (c.pos + c.done), false, last && c.logits ? OutMode::kLogits : OutMode::kNone,
+                std::string(), lo, &am, t_exp);
+        c.done += n;
+    }
+    for (int m = g_tpn - 1; m >= 0; --m) {
+        use_dev(m);
+        CU(cudaStreamSynchronize(g_s));
+    }
+    if (c.done < c.n || !c.logits) return;
+    if (c.dev < 0) std::memcpy(c.logits, lo.data(), (size_t) M.c.n_vocab * 4);
+    else {
+        use_dev(c.dev);
+        CU(cudaMemcpy(c.logits, lo.data(), (size_t) M.c.n_vocab * 4, cudaMemcpyHostToDevice));
+        use_dev(0);
+    }
+}
+}  // namespace
+
+void hosted_serve(Model& M) {
+    std::unique_lock<std::mutex> lk(g_hmu);
+    g_hosted_load = false;
+    g_hstate = Hosted::kReady;
+    g_hcv.notify_all();
+    for (;;) {   // (until the process ends: the engine's VRAM is the process's)
+        g_hcv.wait(lk, [] { return g_hcall != nullptr; });
+        HostedCall* c = g_hcall;
+        lk.unlock();
+        hosted_run(M, *c);
+        lk.lock();
+        g_hcall = nullptr;
+        g_hcv.notify_all();
+    }
+}
+
+namespace ik2::host {
+bool load(const Config& cfg, std::string& err) {
+    std::unique_lock<std::mutex> lk(g_hmu);
+    if (g_hstate != Hosted::kNone) {
+        err = "one Inkling 2 engine a process: it was loaded before";
+        return false;
+    }
+    g_hstate = Hosted::kLoading;
+    g_hchunk = cfg.chunk;
+    std::thread([cfg] {
+        std::vector<std::string> a = {"saguaro-ik2", "--model", cfg.model, "--serve", "--max-context", std::to_string(cfg.ctx),
+                                      "--chunk", std::to_string(cfg.chunk), "--tp", std::to_string(cfg.tp),
+                                      "--drafting", "off", "--kv-streaming", "off"};
+        std::vector<char*> av;
+        for (std::string& x : a) av.push_back(x.data());
+        std::string why = "the engine ended while it loaded";
+        g_hosted_load = true;
+        try {
+            engine_main((int) av.size(), av.data());
+        } catch (const HostedLoadError& e) {
+            why = e.what;
+        } catch (const std::exception& e) {
+            why = e.what();
+        }
+        std::lock_guard<std::mutex> g(g_hmu);
+        g_herr = why;
+        g_hstate = Hosted::kFailed;
+        g_hcv.notify_all();
+    }).detach();
+    g_hcv.wait(lk, [] { return g_hstate != Hosted::kLoading; });
+    if (g_hstate == Hosted::kReady) return true;
+    err = g_herr;
+    return false;
+}
+
+bool forward(const std::vector<VisitState>& st, const int32_t* tokens, int n, int64_t pos, float* logits, int dev,
+             const std::atomic<bool>* stop, int64_t& done, std::string& err) {
+    HostedCall c;
+    c.st = &st, c.tok = tokens, c.n = n, c.pos = pos, c.logits = logits, c.dev = dev, c.stop = stop;
+    std::unique_lock<std::mutex> lk(g_hmu);
+    if (g_hstate != Hosted::kReady) {
+        err = "the engine is not loaded";
+        return false;
+    }
+    g_hcv.wait(lk, [] { return g_hcall == nullptr; });
+    g_hcall = &c;
+    g_hcv.notify_all();
+    g_hcv.wait(lk, [&] { return g_hcall != &c; });
+    done = c.done, err = c.err;
+    return err.empty();
+}
+}  // namespace ik2::host
+#endif
