@@ -149,6 +149,7 @@ struct Dev {
     // four arrays' ranges (slots of [blk][Hkv] rows each, mapped as a read gets deeper), the block map, a counter
     vmm::Range kgr[4];
     int kg_slots = 0;
+    uint8_t* hgr[4] = {};   // (Options::host_gather: the same four regions, allocated at the load)
     int *kg_map = nullptr, *kg_cnt = nullptr;
     // staging
     uint8_t* stg = nullptr;
@@ -513,7 +514,7 @@ struct Model::Impl {
             l.ic = c.ic;
             l.icr = c.icr;
             l.kvq = c.kvq;
-            if (c.kvh.ring > 0) l.kvh = c.kvh;
+            if (c.kvh.ring > 0 || o.host_kv) l.kvh = c.kvh;
         }
         bound = s;
     }
@@ -843,6 +844,7 @@ struct Model::Impl {
     long kg_chunk = 0;
     // a prompt chunk up to pmax: the gather's slots for every block past the ring mapped on each GPU
     bool kvg_ensure(int pmax, std::string& err) {
+        if (o.host_kv) return true;   // (Options::host_gather's slots stay)
         for (Dev& d : D) d.kg_slots = 0;
         if (el_pos <= 0 || L.empty() || L[0].kvh.ring <= 0 || pmax < L[0].kvh.ring) return true;
         if (kv_gather_mode() == 2 && (kg_chunk++ & 1)) return true;
@@ -2436,6 +2438,13 @@ struct Model::Impl {
             const int ffmax = std::max({g.ff_dense, g.ff_shared, g.ff});
             const int rows = T * g.k_exp;
             d.nblk = nblk;
+            if (o.host_kv && o.host_gather > 0) {
+                const size_t rb[4] = {128, 128, 4, 4}, n = (size_t) o.host_gather * g.blk * g.n_kv;
+                for (int a = 0; a < 4; ++a)
+                    if (!A(d.hgr[a], n * rb[a])) return false;
+                if (!A(d.kg_map, nblk) || !A(d.kg_cnt, 1)) return false;
+                d.kg_slots = o.host_gather;
+            }
             if (!A(d.h, (size_t) T * g.dim) || !A(d.xn, (size_t) T * g.dim) || !A(d.q, (size_t) T * g.n_head * g.hd) ||
                 !A(d.k, (size_t) T * g.n_kv * g.hd) || !A(d.v, (size_t) T * g.n_kv * g.hd) ||
                 !A(d.iq, (size_t) T * g.ix_heads * g.ix_dim) || !A(d.ik, (size_t) T * g.ix_dim) ||
@@ -4393,11 +4402,11 @@ struct Model::Impl {
             }
         }
         k::KvHost hs = l.kvh;
-        if (d.kg_slots > 0 && hs.ring > 0) {   // (the chunk's host blocks into VRAM once)
-            hs.gq.kc = d.kgr[0].ptr();
-            hs.gq.vc = d.kgr[1].ptr();
-            hs.gq.ks = d.kgr[2].ptr();
-            hs.gq.vs = d.kgr[3].ptr();
+        if (d.kg_slots > 0 && (hs.ring > 0 || hs.split > 0)) {   // (the chunk's host blocks into VRAM once)
+            hs.gq.kc = o.host_kv ? d.hgr[0] : d.kgr[0].ptr();
+            hs.gq.vc = o.host_kv ? d.hgr[1] : d.kgr[1].ptr();
+            hs.gq.ks = o.host_kv ? d.hgr[2] : d.kgr[2].ptr();
+            hs.gq.vs = o.host_kv ? d.hgr[3] : d.kgr[3].ptr();
             k::kv_gather(d.kept, T, g.n_kv, g.topk, nblk, g.blk, pmax, hs, d.kg_map, d.kg_slots, d.kg_cnt, d.s);
             static int checks = ::mm3::env("MM3_KV_GATHER_CHECK") ? std::atoi(::mm3::env("MM3_KV_GATHER_CHECK")) : 0;
             if (checks > 0 && hs.gmap) {   // (debugging: the attention without the copy, compared bit for bit)
@@ -5788,19 +5797,30 @@ bool Model::set_host_kv(int s, const HostKv* layers, std::string& err) {
         Layer::SeqKv& c = l.sk[(size_t) s];
         const HostKv& h = layers[li];
         const bool k16 = p->o.kv_k == k::kKvBf16, v16 = p->o.kv_v == k::kKvBf16;
+        if (h.split > 0 && (k16 || v16 || !h.hkc || !h.hks || !h.hvc || !h.hvs)) {
+            err = "set_host_kv: layer " + std::to_string(li) + " has no host rows below position " + std::to_string(h.split);
+            return false;
+        }
         if (h.kc == nullptr || h.vc == nullptr || h.ic == nullptr || (!k16 && h.ks == nullptr) || (!v16 && h.vs == nullptr)) {
             err = "set_host_kv: layer " + std::to_string(li) + " has no memory for its caches";
             return false;
         }
         moved |= c.ic != h.ic || (k16 ? (uint8_t*) c.kc : c.kvq.kc) != h.kc || (v16 ? (uint8_t*) c.vc : c.kvq.vc) != h.vc ||
-                 c.kvq.ks != h.ks || c.kvq.vs != h.vs;
+                 c.kvq.ks != h.ks || c.kvq.vs != h.vs || c.kvh.split != h.split || c.kvh.q.kc != h.hkc ||
+                 c.kvh.q.ks != h.hks || c.kvh.q.vc != h.hvc || c.kvh.q.vs != h.hvs;
         (k16 ? (uint8_t*&) c.kc : c.kvq.kc) = h.kc;
         (v16 ? (uint8_t*&) c.vc : c.kvq.vc) = h.vc;
         c.kvq.ks = h.ks;
         c.kvq.vs = h.vs;
         c.ic = h.ic;
         c.icr = k::IcRef(c.ic);
+        c.kvh.split = h.split;
+        c.kvh.q.kc = h.hkc;
+        c.kvh.q.ks = h.hks;
+        c.kvh.q.vc = h.hvc;
+        c.kvh.q.vs = h.hvs;
         if (s == p->bound) {
+            l.kvh = c.kvh;
             l.kc = c.kc;
             l.vc = c.vc;
             l.ic = c.ic;

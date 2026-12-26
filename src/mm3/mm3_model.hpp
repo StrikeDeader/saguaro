@@ -85,13 +85,18 @@ struct Options {
     bool host_kv = false;
     std::vector<int64_t> host_slots;
     double host_pool_gb = -1;     // the pinned pool of the experts outside VRAM at most (< 0: the RAM's own rule)
+    int host_gather = 0;          // the VRAM slots a GPU (key blocks) a prompt chunk copies its host-tier K / V into (0: none)
 };
 
 /// One layer's caches of one conversation in the host's memory (Options::host_kv), on the layer's GPU: K's and V's
-/// codes and scales (a BF16 cache: codes alone) and the index keys, each a run of rows by position.
+/// codes and scales (a BF16 cache: codes alone) and the index keys, each a run of rows by position - the pointers are
+/// position 0's.  split > 0 (int8): K's and V's positions below it are in host memory instead (h*: pinned, mapped,
+/// position 0's too); every position a call writes is at or past split.
 struct HostKv {
     uint8_t *kc = nullptr, *ks = nullptr, *vc = nullptr, *vs = nullptr;
     uint16_t* ic = nullptr;
+    uint8_t *hkc = nullptr, *hks = nullptr, *hvc = nullptr, *hvs = nullptr;
+    int split = 0;
 };
 
 struct Stats {

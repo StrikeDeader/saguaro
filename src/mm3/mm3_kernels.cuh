@@ -58,6 +58,9 @@ inline void kv_carve(uint8_t* b, size_t rows, int kf, int vf, int rot, uint16_t*
 /// ring holds it, else from the host over PCIe.  ring 0: off (the VRAM caches a row a position).
 struct KvHost {
     int ring = 0;
+    // (ring 0, the model host's window) the positions below split are read from the host rows (kc / vc or q, indexed by
+    // position), the rest from the VRAM caches, whose pointers are then position 0's: split rows before their first
+    int split = 0;
     int* tag = nullptr;
     uint16_t *kc = nullptr, *vc = nullptr;
     KvQ q;
