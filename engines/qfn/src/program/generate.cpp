@@ -20946,11 +20946,18 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (own_usable && own_pics(c.imgs, c.ids.size()) && pre(c.ids)) from_at = std::max(from_at, (int64_t) c.ids.size());
                 j.other_conv = from_at > 0 && sl.cached && !strata::program::slot_ids_continue(next, sl.ids) &&
                                strata::program::slot_leaves_conversation((int64_t) sl.ids.size(), from_at);
-                const bool from_this = from_at > 0 && !j.other_conv;
-                if (sl.cached && !sl.active && !strata::program::slot_ids_continue(next, sl.ids) && !from_this) {
+                // Resuming from a checkpoint prefix is not a continuation: `next` may diverge just past it
+                // (a shared opening), and the K/V cut then drops the held tail beyond the checkpoint.  Persist
+                // whenever `next` does not continue what the slot holds; persist_slot's own wanted /
+                // already-saved checks still skip a save that is not needed.  A failed save aborts the
+                // admission (as the fast lane's does) instead of cutting an unsaved conversation.
+                if (sl.cached && !sl.active && !strata::program::slot_ids_continue(next, sl.ids)) {
                     if (!pipe_drain()) return AdmEnd::fatal;
                     if (saved.serial != 0) conversations.guard(saved.serial);   // (it must not make room for this one)
-                    persist_slot(b, from_this, next, false, "another conversation takes the slot", true);
+                    if (!persist_slot(b, false, next, false, "another conversation takes the slot", true)) {
+                        if (saved.serial != 0) conversations.unguard();
+                        return no_room("the slot's old conversation could not be saved; it stays");
+                    }
                     if (saved.serial != 0) conversations.unguard();
                 }
             }
