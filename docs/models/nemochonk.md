@@ -1,6 +1,6 @@
 # NemoChonk - Mistral 5 Nano and Flash
 
-**NemoChonk** is Mistral 5's mixture-of-experts family. It is new in 1.4.0 and runs on Saguaro's model host, the
+**NemoChonk** is Mistral 5's mixture-of-experts family. It runs on Saguaro's model host, the
 program `saguaro-model`. There are two sizes:
 
 - **Nano** - [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview):
@@ -14,8 +14,9 @@ What to know first:
   download the model's `mmproj-BF16.gguf` yourself and name it in the config as `"mmproj"`. The picture reader for
   these models runs on the CPU and is very slow; not recommended yet.
 - **NVIDIA and AMD.** There is no Mac version.
-- **Early speeds only, on 4x Tesla T4:** about 22 tokens/s with the MXFP4 file, 8 with Q2_K, and about 1 with
-  unsloth's UD-Q2_K_XL (the only UD file measured so far; the others are untested). Not how it will stay.
+- **Speed** with the MXFP4 file at the default sampling, in tokens/s for one, two and four chats together (200 tokens
+  each): 4x Tesla T4 40, 54 and 65. One Tesla P40 with UD-IQ2_XXS and part of the experts in RAM: 0.6 for one chat. All
+  figures: [SPEEDS.md](../SPEEDS.md).
 - **An extra model.** It is no PC's default. Pick NemoChonk in the setup's model list, or run
   `./saguaro.sh --setup --model nemochonk`.
 

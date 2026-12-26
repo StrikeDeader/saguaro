@@ -3,16 +3,16 @@
 What you can expect by cards, RAM and model. Each cell is **writing / reading** in tokens per second: writing an answer, then
 reading a prompt. Context size is not listed because elastic memory keeps it from changing the speed.
 
-| Machine | Qwen3.8-Flash-Next | Qwen4-35B-A3B | GLM-5.3-Flash | DeepSeek-V4.1-Flash | MiniMax-M3.1-Flash | Hy4-Flash | Ling-3.2-air | Inkling 2 Mini |
-| :-- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
-| **4x Tesla T4** 16 GB<br><sub>256 GB RAM</sub> | **45.4** / 953<br><sub>UD-Q4_K_XL</sub><br>**26.4** / 632<br><sub>Q8_0</sub> |  | **17.3** / 364<br><sub>Maya-L IQ3_S</sub> | **21.1** / 382<br><sub>GSQ-RCO IQ2_XS</sub> | **7.7** / 191<br><sub>Maya-S</sub> | **~32** / ~590<br><sub>Maya-S IQ2_S</sub> | **32.0**<br><sub>Maya-S, 131072 ctx, drafting on: 25.2 with it off</sub> | |
-| **2x Tesla T4** 16 GB<br><sub>256 GB RAM</sub> | **25.6** / 721<br><sub>UD-Q4_K_XL</sub> | **86-94** / 1535-1635<br><sub>UD-Q4_K_XL, MTP drafting, every expert in VRAM: decode on fresh v1.3.9 and 1.3.10-rc5 setups ([#18](https://github.com/ksanislo/saguaro/issues/18)); the read is a 12K prompt, not 8K, v1.3.10 ([#27](https://github.com/ksanislo/saguaro/issues/27))</sub> | | | | | | **72.3** / 1456<br><sub>UD-Q4_K_XL, tensor parallel</sub> |
-| **1x Tesla T4** 16 GB<br><sub>256 GB RAM</sub> | **20.6** / 725<br><sub>UD-Q4_K_XL</sub> |  | | | | | | **~40** / ~840<br><sub>UD-Q4_K_XL</sub> |
-| **RX 9070 XT** 16 GB<br><sub>96 GB RAM</sub> | **~40** / 524<br><sub>UD-Q4_K_XL</sub><br>**15.0** / 418<br><sub>Q8_0</sub> | **113.0**<br><sub>UD-Q4_K_XL, beta engine, one conversation, ~900-token answers: 105.0 with the built-in older MTP, 113.0 and 109.6 with Unsloth's Dec 7 MTP</sub><br>**108.6** / 4438<br><sub>UD-Q4_K_XL, drafting (built-in MTP), v1.3.2-rc1</sub> |  | **14.6** / 729<br><sub>GSQ-RCO IQ2_XS</sub> | **5.0** / 113<br><sub>Maya-S</sub> | **19.3** / 377<br><sub>Maya-S IQ2_S</sub> | **37.5** / 1806<br><sub>Maya-S, 32K ctx; the read is a 2K prompt</sub> | **~71** / ~1670<br><sub>UD-Q4_K_XL</sub> |
-| **Tesla P40** 24 GB<br><sub>32 GB RAM - the Qwen4 cell is a 256 GB box's run (note below)</sub> | **17.8** / 411<br><sub>GSQ-RCO IQ3_S</sub> | **84.0** / 917<br><sub>UD-Q4_K_XL, MTP drafting, one card, measured on v1.3.9 with the expert-group kernel on (the v1.3.10 P40 default) ([#16](https://github.com/ksanislo/saguaro/issues/16), StrikeDeader); 8.7K read (35.5K: 935)</sub> | | | | | | |
-| **2x Tesla P40** 24 GB<br><sub>256 GB RAM</sub> | **30.8** / 302<br><sub>Q4_K_M</sub><br>**18.1** / 339<br><sub>Q8_0</sub> | **87.0** / 1409<br><sub>UD-Q4_K_XL, MTP drafting, both cards, measured on v1.3.9 with the expert-group kernel on (the v1.3.10 P40 default) ([#16](https://github.com/ksanislo/saguaro/issues/16), StrikeDeader); 8.7K read (35.5K: 1530)</sub><br>**87.0** / 1395<br><sub>UD-Q6_K, the same setup (35.5K: 1524)</sub><br>**79.2** / 1349<br><sub>Q8_0, the same setup (35.5K: 1512)</sub> | | | | | | |
-| **2x Tesla P40** 24 GB<br><sub>200 GB RAM (an LXC container)</sub> | | | **19.5** / 179<br><sub>Maya-S24, 128K, MTP (88 % accepted), v1.3.4, both cards ([#10](https://github.com/ksanislo/saguaro/issues/10), Bg983HjPD992); 123 at 2K</sub><br>**12.2** / 155<br><sub>Maya-L, 128K, MTP (88 % accepted), v1.3.4, both cards ([#11](https://github.com/ksanislo/saguaro/issues/11), Bg983HjPD992); 97 at 2K</sub> | | | | | |
-| **Apple M2 Max**<br><sub>32 GB unified memory</sub> | **10.5** / 169<br><sub>GSQ-RCO IQ3_S</sub> | **62.0** / 635<br><sub>UD-IQ3_XXS, 256K, v1.3.2</sub><br>**17.2** / 317<br><sub>UD-Q4_K_XL, experts streamed from the SSD (14.4 GB arena), drafting with the Dec 7 MTP (86 % accepted), v1.3.4-rc2</sub> | | | | | | **35.9** / 442<br><sub>UD-Q4_K_XL, 64K, drafting</sub> |
+| Machine | Qwen3.8-Flash-Next | Qwen4-35B-A3B | GLM-5.3-Flash | DeepSeek-V4.1-Flash | MiniMax-M3.1-Flash | Hy4-Flash | Ling-3.2-air | Inkling 2 Mini | Muse Glimmer 1.5 30B | NemoChonk Nano |
+| :-- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| **4x Tesla T4** 16 GB<br><sub>256 GB RAM</sub> | **45.4** / 953<br><sub>UD-Q4_K_XL</sub><br>**26.4** / 632<br><sub>Q8_0</sub> |  | **17.3** / 364<br><sub>Maya-L IQ3_S</sub> | **21.1** / 382<br><sub>GSQ-RCO IQ2_XS</sub> | **7.7** / 191<br><sub>Maya-S</sub> | **~32** / ~590<br><sub>Maya-S IQ2_S</sub> | **32.0**<br><sub>Maya-S, 131072 ctx, drafting on: 25.2 with it off</sub> | | **~42** / ~1150<br><sub>INT4 Q4_K, 1.4.1</sub> | **~40** / ~940<br><sub>MXFP4, 1.4.1</sub> |
+| **2x Tesla T4** 16 GB<br><sub>256 GB RAM</sub> | **25.6** / 721<br><sub>UD-Q4_K_XL</sub> | **86-94** / 1535-1635<br><sub>UD-Q4_K_XL, MTP drafting, every expert in VRAM: decode on fresh v1.3.9 and 1.3.10-rc5 setups ([#18](https://github.com/ksanislo/saguaro/issues/18)); the read is a 12K prompt, not 8K, v1.3.10 ([#27](https://github.com/ksanislo/saguaro/issues/27))</sub> | | | | | | **72.3** / 1456<br><sub>UD-Q4_K_XL, tensor parallel</sub> | | |
+| **1x Tesla T4** 16 GB<br><sub>256 GB RAM</sub> | **20.6** / 725<br><sub>UD-Q4_K_XL</sub> |  | | | | | | **~40** / ~840<br><sub>UD-Q4_K_XL</sub> | | |
+| **RX 9070 XT** 16 GB<br><sub>96 GB RAM</sub> | **~40** / 524<br><sub>UD-Q4_K_XL</sub><br>**15.0** / 418<br><sub>Q8_0</sub> | **113.0**<br><sub>UD-Q4_K_XL, beta engine, one conversation, ~900-token answers: 105.0 with the built-in older MTP, 113.0 and 109.6 with Unsloth's Dec 7 MTP</sub><br>**108.6** / 4438<br><sub>UD-Q4_K_XL, drafting (built-in MTP), v1.3.2-rc1</sub> |  | **14.6** / 729<br><sub>GSQ-RCO IQ2_XS</sub> | **5.0** / 113<br><sub>Maya-S</sub> | **19.3** / 377<br><sub>Maya-S IQ2_S</sub> | **37.5** / 1806<br><sub>Maya-S, 32K ctx; the read is a 2K prompt</sub> | **~71** / ~1670<br><sub>UD-Q4_K_XL</sub> | **~40** / ~1200<br><sub>INT4 Q4_K, 1.4.1</sub> | |
+| **Tesla P40** 24 GB<br><sub>32 GB RAM - the Qwen4 cell is a 256 GB box's run (note below)</sub> | **17.8** / 411<br><sub>GSQ-RCO IQ3_S</sub> | **84.0** / 917<br><sub>UD-Q4_K_XL, MTP drafting, one card, measured on v1.3.9 with the expert-group kernel on (the v1.3.10 P40 default) ([#16](https://github.com/ksanislo/saguaro/issues/16), StrikeDeader); 8.7K read (35.5K: 935)</sub> | | | | | | | **~27** / 305<br><sub>INT4 Q4_K, 1.4.1</sub> | **0.6**<br><sub>UD-IQ2_XXS, part of the experts in RAM, 1.4.1</sub> |
+| **2x Tesla P40** 24 GB<br><sub>256 GB RAM</sub> | **30.8** / 302<br><sub>Q4_K_M</sub><br>**18.1** / 339<br><sub>Q8_0</sub> | **87.0** / 1409<br><sub>UD-Q4_K_XL, MTP drafting, both cards, measured on v1.3.9 with the expert-group kernel on (the v1.3.10 P40 default) ([#16](https://github.com/ksanislo/saguaro/issues/16), StrikeDeader); 8.7K read (35.5K: 1530)</sub><br>**87.0** / 1395<br><sub>UD-Q6_K, the same setup (35.5K: 1524)</sub><br>**79.2** / 1349<br><sub>Q8_0, the same setup (35.5K: 1512)</sub> | | | | | | | | |
+| **2x Tesla P40** 24 GB<br><sub>200 GB RAM (an LXC container)</sub> | | | **19.5** / 179<br><sub>Maya-S24, 128K, MTP (88 % accepted), v1.3.4, both cards ([#10](https://github.com/ksanislo/saguaro/issues/10), Bg983HjPD992); 123 at 2K</sub><br>**12.2** / 155<br><sub>Maya-L, 128K, MTP (88 % accepted), v1.3.4, both cards ([#11](https://github.com/ksanislo/saguaro/issues/11), Bg983HjPD992); 97 at 2K</sub> | | | | | | | |
+| **Apple M2 Max**<br><sub>32 GB unified memory</sub> | **10.5** / 169<br><sub>GSQ-RCO IQ3_S</sub> | **62.0** / 635<br><sub>UD-IQ3_XXS, 256K, v1.3.2</sub><br>**17.2** / 317<br><sub>UD-Q4_K_XL, experts streamed from the SSD (14.4 GB arena), drafting with the Dec 7 MTP (86 % accepted), v1.3.4-rc2</sub> | | | | | | **35.9** / 442<br><sub>UD-Q4_K_XL, 64K, drafting</sub> | **28.4** / 108<br><sub>INT4 Q4_K, prose; code 54.3; the setup does not offer it on the Mac</sub> | |
 
 <sub>Writing: the median of three greedy 256-token answers (`./saguaro.sh --bench`). Reading: an 8K-token prompt.
 Figures with ~ come from the model's own page, measured the same way. An empty cell means we have not measured that
@@ -36,7 +36,9 @@ the GGUF; the built-in older MTP is the draft layer of the previous release's fi
 resident Qwen4 cell and the cells with ~ come from [METAL.md](METAL.md) and the model pages, not from a BENCHMARKS.md
 row. The cells with a GitHub issue link are community runs: the reporter's machine and version, as the row and the
 cell say (the 200 GB 2x P40 row: GPU0 on PCIe 3.0 x8, GPU1 on x16, no P2P between them, an AVX-only Xeon pair,
-200 GB of RAM in an LXC container).</sub>
+200 GB of RAM in an LXC container). Muse Glimmer and NemoChonk Nano: single runs on the versions leading to 1.4.1, not the
+`--bench` median. Writing is a 200-token answer at the default sampling (the Mac: greedy); Glimmer's reading is an 8K
+prompt, NemoChonk's one of up to 22K tokens.</sub>
 
 **Intel Arc B580 12 GB** (upstream Project Maya's own measurement, v1.1.90's Arc preview: Inkling 2 Mini Maya-L,
 32K context, FP8 KV, oneMKL installed): **34.2** writing / **1043** reading tokens/s (1119 at 2K). No Saguaro machine
@@ -51,6 +53,16 @@ On the 4x Tesla T4, Qwen3.8-Flash-Next UD-Q4_K_XL writes **37.3** tokens/s for o
 On the Apple M2 Max with 32 GB, Qwen4-35B-A3B UD-Q4_K_XL with its experts streamed from the SSD writes **25.0** tokens/s
 for one conversation and **27.6** for two, counted together, with prompt reading included (medians, 2K-token
 prompts, 256-token answers, fresh starts, 1.4.0 before release; 1.3.13 in the same test: 24.6 and 28.1).
+
+Muse Glimmer (INT4 Q4_K) and NemoChonk Nano (MXFP4), counted together, 200-token answers at the default sampling, single
+runs on the versions leading to 1.4.1:
+
+| | 1 chat | 2 chats | 4 chats |
+| :-- | --: | --: | --: |
+| Muse Glimmer, 4x Tesla T4 | 42 | 73 | 80 |
+| Muse Glimmer, RX 9070 XT | 40 | 76 | 78 |
+| Muse Glimmer, Tesla P40 | 27 | 40 | 54 |
+| NemoChonk Nano, 4x Tesla T4 | 40 | 54 | 65 |
 
 ## More
 

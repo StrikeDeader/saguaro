@@ -11,11 +11,31 @@ behind one server and one web UI, tuned for older multi-GPU hardware (NVIDIA Tur
 AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 
+### Saguaro 1.4.2 (2026-12-26)
+
+A fix for 1.4.1, nothing else changed:
+
+- **Muse Glimmer and NemoChonk Nano start again.** In 1.4.1 their setup finished, but `./saguaro.sh` then stopped with
+  "the pack is missing (None)". If you were hit by this: update and start Saguaro again. The model does not have to be
+  downloaded or set up again.
+- They also start on a card other than the first (`--gpus 1`); 1.4.1 asked the engine for a card it could not see.
+- `--parallel N` at a start now works for these two models, and a missing model or drafter file is named.
+
+### Saguaro 1.4.1 (2026-12-26)
+
+The code of 1.4.1-rc2. What changed since 1.4.0 is listed in the prerelease sections below. In short:
+
+- **Muse Glimmer and NemoChonk Nano run at a usable speed.** On 4x Tesla T4, one chat: Glimmer 42 tokens/s, NemoChonk
+  (MXFP4) 40. Glimmer is also tested on an RX 9070 XT, a Tesla P40 and an M2 Max. NemoChonk is only fast on Turing
+  cards so far.
+- **Long chats give their memory back** when they go idle, on the Mac and on AMD too.
+- **A long prompt no longer stops the other answers** on an NVIDIA PC with too little RAM for the experts.
+
 ### Saguaro 1.4.1-rc2 (prerelease)
 
 - Mac: with little memory free, a chat nobody is using is saved and gives up its memory while an answer runs, also when
   macOS does not warn, and the model's experts then get back the room they had. Measured on an M2 Max with 32 GB: once
-  long chats were cleared, short answers came back to 87 to 99 % of their speed (1.4.0: about 50 %). While the long chats
+  long chats were cleared, short answers came back to 86 to 99 % of their speed (1.4.0: about 50 %). While the long chats
   stay open, short answers stay slower.
 - Glimmer: when a GPU ran out of memory while a chat grew, the next step could use memory that was already given back.
   The old memory now stays until the new one is there.
