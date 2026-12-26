@@ -406,6 +406,14 @@ Record* Store::create(int64_t hint, std::string& err) {
 // (StoreConfig::window_cells) moves at the host's quiet point (resize_window) and gives under a need
 // (give_window, asked by dev_alloc); the numbers and the order are the host's (host_plan.hpp's WindowGrow /
 // WindowElastic - QFN's, named there). One owner: the sched thread (the Store's rule) - no locks.
+// Recorded steps stay valid or are dropped safely (PLAN step 3): a move only ever touches an idle record - a busy
+// one keeps the window it has (a step under way points into its regions), and a record's save under way stops
+// before its regions move (claim: the record stays dirty, saved after its next turn - dropped safely, redone).
+// The allocating record is never moved by its own need's give: create registers the record after alloc_views, and
+// make_resident / ensure_cells run on a record a row already holds (find_state sets busy before open). The
+// families' recorded steps hold no K/V pointers: Glimmer's stages take their slots at every launch
+// (models/glimmer/glm_model.cpp), NemoChonk's capture is off until its positions move to the device
+// (models/nemochonk/model/nc_model.cpp).
 
 uint64_t Store::window_bytes(int dev) const {
     uint64_t n = 0;
@@ -472,6 +480,8 @@ Store::WindowFacts Store::window_facts(int dev) const {
 // dev_alloc - no give recursion): a refusal leaves the record as it is (the transient is the plan's, as the
 // gap table's row says; Glimmer's tier holds the same order - models/glimmer/glm_kv_tier.hpp:20-24).
 bool Store::move_record_window(Record& r, int64_t window, std::string& err) {
+    if (r.busy) return true;   // a record a row holds keeps the window it has: a step under way points into its
+                               // regions (the guarantee lives here, not in the callers - every move goes through)
     for (size_t i = 0; i < spec_.state.size(); ++i) {
         if (!windowed(i)) continue;
         const model::StatePart& p = spec_.state[i];
@@ -541,7 +551,7 @@ bool Store::resize_window(int64_t window, std::string& err) {
     bool ok = true;
     std::string why;
     for (Record* r : recs_) {
-        if (r->tier != Tier::device || r->busy) continue;   // a row holds it: a step under way points into its regions
+        if (r->tier != Tier::device) continue;   // (a busy record keeps its window: move_record_window's rule)
         if (!move_record_window(*r, window, why)) ok = false;
     }
     cfg_.window_cells = window;

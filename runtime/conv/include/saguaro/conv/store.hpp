@@ -293,7 +293,8 @@ private:
     uint64_t window_bytes_all() const;
     uint64_t window_bytes_at(int dev, int64_t window) const;   // window_bytes if the cap moved to `window` (idle
                                                                // records' regions with it; busy records keep theirs)
-    bool move_record_window(Record& r, int64_t window, std::string& err);   // one record's windowed regions toward a cap
+    bool move_record_window(Record& r, int64_t window, std::string& err);   // one record's windowed regions toward a
+                                             // cap; a busy record keeps its window (a step under way stays valid)
     bool host_reserve(Record& r, size_t i, int64_t cells, std::string& err);
     bool slide(Record& r, int64_t need, std::string& err);
     int each_fixed(Record& r, const std::function<bool(size_t, const model::PartRegion&)>& copy) const;
