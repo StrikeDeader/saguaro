@@ -355,6 +355,29 @@ int main() {
             check(sd.files() == 1 && tr5->saved_tokens.load() == 3700 && !tr5->gapped.load() &&
                   !tr5->broken.load() && file_is(tr5->path, live5.s), "both land, the delta onto the whole one's file");
             check(sd.whole_on_its_way(tr5.get()) == 0, "nothing is on its way any more");
+            // a whole capture the writer is actually writing (not just queued) is on its way too
+            {
+                SessionDir::Options ow = o2;
+                ow.dir = (fs::path(o2.dir) / "writing").string();
+                ow.turn_save_delay = std::chrono::seconds(0);
+                fs::create_directories(ow.dir);
+                SessionDir sw(ow);
+                sw.open();
+                Live lw;
+                lw.turn(0, 3000, 10);
+                auto tw = std::make_shared<SessionTurnTrack>();
+                SessionTurnJob jw;
+                jw.turn = lw.capture(0); jw.track = tw; jw.seq = 6; jw.label = "slot1";
+                stall = true; stalled = 0;
+                sw.write_turn(std::move(jw));
+                for (int i = 0; i < 2000 && !stalled.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                check(stalled.load() == 1, "whole capture: the writer is in it");
+                check(sw.whole_on_its_way(tw.get()) == 6, "whole capture: on its way while the writer writes it");
+                stall = false;
+                sw.flush();
+                check(tw->saved_tokens.load() == 3000 && sw.whole_on_its_way(tw.get()) == 0, "whole capture: landed, no longer on its way");
+                fs::remove_all(ow.dir);
+            }
             // a whole capture that lands after a later delta was dropped does not close the gap
             w = {}; d = {};
             w.turn = live5.capture(0); w.track = tr5; w.seq = 4; w.label = "slot1";
