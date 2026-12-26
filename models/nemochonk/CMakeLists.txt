@@ -515,6 +515,12 @@ if(MAYA_BUILD_TESTS)
                            ENVIRONMENT "NEMOCHONK_LANE_SPLIT=1;NEMOCHONK_LANE_THREADS=2")
       set_tests_properties(nemochonk_model_place_fake_test_split_pooled PROPERTIES
                            ENVIRONMENT "NEMOCHONK_LANE_SPLIT=1;NEMOCHONK_LANE_POOL=1")
+      # nc-read-ram-142 step 4: partial streaming past a small stream cap (the same residency
+      # mixes, a 160-token read; copies counted, logits bit-identical)
+      add_test(NAME nemochonk_model_place_fake_test_stream_partial COMMAND nemochonk_model_place_fake_test)
+      set_tests_properties(nemochonk_model_place_fake_test_stream_partial PROPERTIES
+                           FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk
+                           ENVIRONMENT "NEMOCHONK_STREAM_PARTIAL=1")
       # PLAN-rc2-merge-review item 1: the rollback's replay arm against the snapshot arm's under a TP group
       # (the begin() rewind's merge resolution reads the member's staged inputs with the member's shapes) -
       # the two arms over one tp-stages placement, every call's logits and parts bit for bit

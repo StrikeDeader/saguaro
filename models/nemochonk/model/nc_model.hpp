@@ -269,7 +269,10 @@ private:
     struct MoeJob;   // nc_model.cpp: one MoE block's split run (residency)
     void moe_start(int blk, const float* sh, int T, MoeJob& j);
     void moe_finish(int blk, const float* fin, int T, float* y, MoeJob& j);
-    bool stream_in(int li, int T, MoeJob& j);   // a read's lane experts streamed to the card; false: the lane
+    bool stream_in(int li, int T, MoeJob& j, bool partial_ok = false);   // a read's lane experts streamed
+        // to the card; false: the lane.  partial_ok (NEMOCHONK_STREAM_PARTIAL, off by default, and only
+        // where moe_read_ready is false): stream the cap's first distinct misses and let the lane run
+        // the rest - j.any_lane stays true and j.streamed names the streamed experts
     float* f(int slot, size_t n);
     void* raw(int slot, size_t bytes);
     void to_stage(int s);       // the pass's current stage (its rank 0's card and scratch)

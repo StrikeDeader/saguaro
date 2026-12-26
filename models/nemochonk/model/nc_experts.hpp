@@ -39,6 +39,8 @@ struct ResidencyOpts {
 struct ExpertStats {
     uint64_t vram_hits = 0, lane_ram = 0, lane_file = 0, refills = 0, evictions = 0, gave_vram = 0, gave_ram = 0, took_vram = 0;
     uint64_t uploads = 0;   // experts copied into a slot (put)
+    uint64_t stream_copies = 0, stream_partial = 0;   // a read's streamed experts; layers that streamed
+                                                      // only part of their misses (NEMOCHONK_STREAM_PARTIAL)
 };
 
 class NcExperts {
@@ -96,6 +98,10 @@ public:
     // the expert's host bytes for the lane: the RAM tier's copy, else a file read into `stage` (up then down)
     void host_rows(int li, int e, std::vector<uint8_t>& stage, const uint8_t** up, const uint8_t** down);
     void note_use(int li, const int32_t* ids, size_t n);
+    void note_stream(size_t n, bool partial) {   // stream_in's copy count, from moe_start's thread
+        st_.stream_copies += n;
+        if (partial) ++st_.stream_partial;
+    }
     int refill();   // at a quiet point: the hottest misses into free / coldest slots; the swaps made
 
     // give-way (mem::Evictable through evictables(); also called directly)

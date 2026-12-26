@@ -107,8 +107,12 @@ struct NcModel::MoeJob {
     std::vector<int32_t> ids;
     std::vector<float> latent, slots;
     std::thread lane;
-    std::exception_ptr err;
+    std::thread stream;   // the copy thread (stream_in); j.lane is the lane's work thread
+    // one error slot per work thread: a partial layer runs the lane and the stream concurrently,
+    // so they must not both write one slot; moe_finish joins both, then rethrows
+    std::exception_ptr lane_err, stream_err;
     bool any_lane = false;
+    std::vector<char> streamed;   // partial streaming: the layer's experts this chunk streamed (else empty)
     const uint8_t* const* stream_tab = nullptr;   // the read's streamed tables (up | down) on the card, else null
     bool on_card = false;   // a decode step over a fully resident layer: the picks never leave the card
 };
@@ -1817,6 +1821,21 @@ bool lane_split_on() {
     return value != 0;
 }
 
+// NEMOCHONK_STREAM_PARTIAL (nc-read-ram-142 step 3): a read layer past its stream cap streams the
+// cap's first distinct misses instead of falling to the lane for all of them; the lane runs the
+// rest.  QFN's CPU share (engines/qfn/src/prefill/prefill.cpp:238-267) splits streamed from
+// CPU experts the other way; here the cap's stage booking bounds the streamed part.  Off until a
+// card measures it (ref/RULES.md).
+int g_stream_partial = -1;
+bool stream_partial_on() {
+    if (g_stream_partial < 0) {
+        const char* e = std::getenv("NEMOCHONK_STREAM_PARTIAL");
+        g_stream_partial = e ? std::atoi(e) : 0;
+        if (g_stream_partial) std::fprintf(stderr, "nemochonk: NEMOCHONK_STREAM_PARTIAL on: a read layer past its stream cap streams the cap and lanes the rest\n");
+    }
+    return g_stream_partial != 0;
+}
+
 // NEMOCHONK_LANE_POOL (job 141, PLAN-speed-single-card-141 step 3): the lane's workers persist between the
 // step's MoE layers (moe/moe_lane_pool.hpp; QFN's kernels/cpu/pool.hpp the idea source) instead of a spawn
 // and a join per layer - on a single-card step the per-layer spawn ramp is a measurable share of the lane's
@@ -1861,7 +1880,9 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
     const moe::Layer& L = ops::moe_layer(*B.moe);
     const size_t k = L.p.top_k, lat = L.p.latent;
     j.stream_tab = nullptr;
+    j.streamed.clear();
     j.on_card = false;
+    j.lane_err = j.stream_err = nullptr;
     // QFN's step: routing on the card, no host round trip, when every expert of the layer is in VRAM (any T)
     if (dev::on_device() && ops::moe_routes_on_card() && !tap_ && !dev::switches().count_use && experts_->layer(B.expert_li).cache &&
         experts_->layer_resident(B.expert_li)) {
@@ -1886,7 +1907,11 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
     j.any_lane = false;
     for (int32_t e : j.ids) j.any_lane |= !experts_->in_vram(li, e);
     if (!j.any_lane) return;
-    if (T >= kStreamMinRows && dev::on_device() && experts_->layer(li).cache && stream_in(li, T, j)) return;
+    // partial streaming is the moe_experts path only: moe_read_finish (the grouped read) takes a
+    // full table, so a partial layer keeps the lane-only decision there (stream_in returns false)
+    if (T >= kStreamMinRows && dev::on_device() && experts_->layer(li).cache &&
+        stream_in(li, T, j, stream_partial_on() && !ops::moe_read_ready(*B.moe, (size_t) T)))
+        if (!j.any_lane) return;   // fully streamed; a partial layer falls through to the lane below
     const bool pooled = lane_pool_on();
     // the pool is made here, on the step's thread, at the first lane dispatch (moe_start runs one layer at a
     // time per model - moe_finish joins the lane before the next moe_start); the mutex makes even a
@@ -1905,6 +1930,7 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
             for (size_t i = 0; i < (size_t) T * k; ++i) {
                 const int e = j.ids[i];
                 if (experts_->in_vram(li, e)) continue;
+                if (!j.streamed.empty() && j.streamed[(size_t) e]) continue;   // partial streaming: on the card
                 if (by_e[(size_t) e].empty()) order.push_back(e);
                 by_e[(size_t) e].push_back((int) i);
             }
@@ -2040,14 +2066,14 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
             }
             if (werr) std::rethrow_exception(werr);
         } catch (...) {
-            j.err = std::current_exception();
+            j.lane_err = std::current_exception();
         }
     };
     if (opt_.overlap) j.lane = std::thread(work);
     else work();
 }
 
-bool NcModel::stream_in(int li, int T, MoeJob& j) {
+bool NcModel::stream_in(int li, int T, MoeJob& j, bool partial_ok) {
     const NcExperts::Layer& EL = experts_->layer(li);
     std::vector<int> order;
     {
@@ -2059,14 +2085,18 @@ bool NcModel::stream_in(int li, int T, MoeJob& j) {
             }
     }
     const int64_t cap = stream_cap(EL.dev);
-    if (cap >= 0 && (int64_t) order.size() > cap) return false;   // (the booked stage; past it the CPU lane)
+    // partial: past the cap, stream the first cap distinct misses (first-seen order) and let the
+    // lane run the rest - the stage booking bounds the streamed part, so the cap stays
+    const bool partial = partial_ok && cap >= 1 && (int64_t) order.size() > cap;
+    if (cap >= 0 && (int64_t) order.size() > cap && !partial) return false;   // (the booked stage; past it the CPU lane)
+    const size_t n_stream = partial ? (size_t) cap : order.size();
     const size_t ee = EL.up_e + EL.down_e;
     NcStreamStage& ss = stream_stage(EL.dev);
     const int b = ss.turn;
     try {   // the buffers on the layer's card, grown here (a refused allocation keeps the CPU lane)
         dev::OnDevice on(EL.dev);
         if (!ss.stream) ss.stream = dev::stream_new();
-        if (ss.stage[b].size() < order.size() * ee) ss.stage[b] = dev::Buf(order.size() * ee);
+        if (ss.stage[b].size() < n_stream * ee) ss.stage[b] = dev::Buf(n_stream * ee);
         if (ss.tab[b].size() < 2 * EL.n * sizeof(void*)) ss.tab[b] = dev::Buf(2 * EL.n * sizeof(void*));
         if (ss.pin_bytes < kPinSlots * ee) {
             dev::free_pinned(ss.pin);
@@ -2079,23 +2109,29 @@ bool NcModel::stream_in(int li, int T, MoeJob& j) {
         return false;
     }
     ss.turn ^= 1;
-    j.any_lane = false;   // every pick on the card
+    if (partial) {   // the streamed part's ids; the rest stay null in the table and the lane runs them
+        j.streamed.assign(EL.n, 0);
+        for (size_t q = 0; q < n_stream; ++q) j.streamed[(size_t) order[q]] = 1;
+    } else {
+        j.any_lane = false;   // every pick on the card
+    }
     uint8_t* stage = ss.stage[b].as<uint8_t>();
     uint8_t* tabd = ss.tab[b].as<uint8_t>();
     j.stream_tab = reinterpret_cast<const uint8_t* const*>(tabd);
     (void) T;
     // the copies on a thread beside the mixer: host bytes -> the pinned ring (half by half) -> the stage
-    std::exception_ptr* err = &j.err;
-    j.lane = std::thread([this, li, &EL, &ss, order = std::move(order), stage, tabd, ee, err] {
+    std::exception_ptr* err = &j.stream_err;
+    experts_->note_stream(n_stream, partial);
+    j.stream = std::thread([this, li, &EL, &ss, order = std::move(order), n_stream, stage, tabd, ee, err] {
         try {
             dev::OnDevice on(EL.dev);
             std::vector<const uint8_t*> tab = experts_->host_tab(li);
             std::vector<uint8_t> fstage;
             uint8_t* pin = static_cast<uint8_t*>(ss.pin);
             const int half = kPinSlots / 2;
-            for (size_t q0 = 0, h = 0; q0 < order.size(); q0 += (size_t) half, h ^= 1) {
+            for (size_t q0 = 0, h = 0; q0 < n_stream; q0 += (size_t) half, h ^= 1) {
                 if (q0 >= 2 * (size_t) half) dev::stream_sync(ss.stream);   // this half's last copies landed
-                const size_t nq = std::min<size_t>((size_t) half, order.size() - q0);
+                const size_t nq = std::min<size_t>((size_t) half, n_stream - q0);
                 for (size_t q = 0; q < nq; ++q) {
                     const int e = order[q0 + q];
                     const uint8_t *up = nullptr, *dn = nullptr;
@@ -2121,7 +2157,9 @@ bool NcModel::stream_in(int li, int T, MoeJob& j) {
 void NcModel::moe_finish(int blk, const float* fin, int T, float* y, MoeJob& j) {
     const Weights::Blk& B = w_->blk[(size_t) blk];
     if (j.lane.joinable()) j.lane.join();
-    if (j.err) std::rethrow_exception(j.err);
+    if (j.stream.joinable()) j.stream.join();
+    if (j.lane_err) std::rethrow_exception(j.lane_err);
+    if (j.stream_err) std::rethrow_exception(j.stream_err);
     const int li = B.expert_li;
     auto experts = [&] {
         dev::mark("experts");
@@ -2147,6 +2185,15 @@ void NcModel::moe_finish(int blk, const float* fin, int T, float* y, MoeJob& j) 
     if (j.on_card) {
         experts();
         dev::mark("shared expert + sum");
+        ops::moe_back(*B.moe, fin, (size_t) T, y);
+        return;
+    }
+    if (j.stream_tab && j.any_lane) {   // partial streaming: the lane's picks are in j.slots, the
+        // streamed and resident picks go through the read's tables (null entries are skipped by
+        // moe_experts, so each pick is written by exactly one side, as in the lane-only path)
+        ops::moe_put_slots(*B.moe, (size_t) T, j.slots.data());
+        const size_t n = experts_->layer(B.expert_li).n;
+        ops::moe_experts(*B.moe, (size_t) T, j.stream_tab, j.stream_tab + n);
         ops::moe_back(*B.moe, fin, (size_t) T, y);
         return;
     }
@@ -2284,10 +2331,11 @@ void NcModel::pass(std::vector<Row>& rows, const int32_t* tokens, int T, bool wi
             to_member(m0);
             moe_start(B.index, sh[0], T, job);
         }
-        struct Join {   // a throw in the mixer still joins the lane
+        struct Join {   // a throw in the mixer still joins the lane and the stream
             MoeJob& j;
             ~Join() {
                 if (j.lane.joinable()) j.lane.join();
+                if (j.stream.joinable()) j.stream.join();
             }
         } join{job};
         if (B.mixer == 'g') {
