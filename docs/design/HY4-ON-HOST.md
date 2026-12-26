@@ -35,14 +35,15 @@ On the host the Store owns those bytes and a call points the layers at them (`Mo
 | `latent` | vram, per position | row bytes x indexed layers | one run an indexed layer, a row a position: the normed `kv_cmpr`, then the rotated `k_pe` (`Geo::kv_row`), F16 or 8-bit (`kv_rb`) |
 | `ix_pool` | vram, per position | `ix_dim` x 4 (2 with 8-bit rows) / `ix_kpool` x indexed layers | one run an indexed layer, a row a complete group of `ix_kpool` positions |
 | `rings` | vram, fixed | see below | per layer in order: a sliding-window layer's latent rows, an indexed layer's value and gate rows; row = position % ring |
-| `tokens` | host, per position | 4 | the token ids: the Engram n-gram table is looked up by the tokens before a position (`tokens[p - s]`, s < `ngram`) |
+| `tail` | host, fixed | 32 | the last 8 token ids, position p in slot p % 8: the Engram n-gram table is looked up by the tokens before a position (`tokens[p - s]`, s < `ngram` <= 8) |
 
-- The pools' rows are per GROUP. A region's cells must be a multiple of `ix_kpool`, else run b does not start on a row:
-  the adapter refuses a region that is not. The Store doubles from its first size, so a multiple stays one.
+- The pools' rows are per GROUP: a run of C positions holds C / `ix_kpool` whole rows from its start. The Store grows,
+  parks and saves a run by its used positions, which cover every complete group; an incomplete group has no row yet
+  (it is pooled from `rings` when it completes). So a size that is no multiple of `ix_kpool` is harmless.
+- One header says the layout for both sides: `src/hy4/hy4_state.hpp` (the engine binds by it, the family declares by it).
 - Ring rows = window + max(slack, chunk) (`hy4_model.cu`, `ring = ...`). Today's slack is 16384 positions because a
   rewind reads the ring. The host copies the fixed parts whole at every checkpoint, so its slack is one chunk.
-  `ModelSpec::rewind` = ring rows - (max(window, `ix_kpool`) - 1) - one chunk is what the ring still serves, kept at 0
-  until a card run has shown a rewind (checkpoints work without it).
+  `ModelSpec::rewind` stays 0 until a card run has shown a rewind (the slack would serve up to one chunk).
 - `hring` (the trunk's last states) is read by the drafters only: not a part before unit 6. Its absence is a refusal of
   the drafters, not a silent zero.
 - `mtp_done`, `snaps`, `imgs`, `df`: drafters, restore points, pictures. Off on this path.
