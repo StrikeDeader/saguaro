@@ -16935,6 +16935,11 @@ def menu_budget_bytes(pc: dict | None) -> float | None:
     SSD, slowly, but it runs."""
     if not pc:
         return None
+    if pc.get("backend") == "metal":
+        # (unified memory: the GPU's vram_gb is a share of the RAM, not in addition to it - counting both
+        #  would double-count the GPU's share and call a pack that does not fit "fits this PC")
+        return (float(pc["gpus"][0]["vram_gb"]) if pc.get("gpus") and pc["gpus"][0].get("vram_gb")
+                else mem_gb()[0]) * (1 << 30)
     vram_gib = sum(float(g.get("vram_gb") or 0.0) for g in pc.get("gpus") or [])
     return (vram_gib + mem_gb()[0]) * (1 << 30)
 
@@ -17033,9 +17038,10 @@ def choose_glimmer_pack(a, prev: dict, pc: dict | None = None) -> str:
             screen, more = more, []                            # the rest become the screen (the menu's last entry)
             continue
         if budget is not None and GL.main_gb(pick) * 1e9 > budget:
-            warn(f"{shown[pick]} ({GL.main_gb(pick):.0f} GB) is bigger than this PC's memory "
-                 f"({budget / (1 << 30):.0f} GB of VRAM + RAM): the model reads from the SSD on every token - "
-                 "slower, but it runs")
+            where = (f"({budget / (1 << 30):.0f} GB of Metal's working set)" if pc and pc.get("backend") == "metal"
+                     else f"({budget / (1 << 30):.0f} GB of VRAM + RAM)")
+            warn(f"{shown[pick]} ({GL.main_gb(pick):.0f} GB) is bigger than this PC's memory {where}: "
+                 "the model reads from the SSD on every token - slower, but it runs")
             if not (a.yes or ask("Install it anyway? (y/n)", ["y", "n"], "n", a.yes) == "y"):
                 continue                                        # back to the menu (never refused, PLAN-nc-gl-quant-menu)
         return pick
@@ -17364,10 +17370,10 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
         if requested_par and int(requested_par) != par:
             warn(f"--parallel {requested_par} does not apply on a Mac: one conversation at a time "
                  f"({GLIMMERF.METAL_DEFAULT_PARALLEL})")
-        contexts = GLIMMERF.metal_contexts(ws, par)
-        rec = GLIMMERF.metal_context(ws, par)
+        contexts = GLIMMERF.metal_contexts(ws, par, pack_name)
+        rec = GLIMMERF.metal_context(ws, par, pack_name)
         ctx = choose_context(a, prev_ctx, contexts, rec, cap_to_contexts=True)
-        fit = GLIMMERF.metal_fit(ws, ctx, par)
+        fit = GLIMMERF.metal_fit(ws, ctx, par, pack_name)
         ok(f"On a Mac with 32 GB (M2 Max measured): INT4 Q4_K with its drafter used "
            f"{GLIMMERF.METAL_MEASURED_USED_GIB} of {GLIMMERF.METAL_MEASURED_WORKING_SET_GIB} GB of GPU memory, "
            "writing prose at 28.4 and code at 54.3 tokens/s and reading prompts at 108 tokens/s.")
@@ -17408,8 +17414,9 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
         if metal:
             from families import glimmer as GLIMMERF
             ws = float(pc["gpus"][0]["vram_gb"])
-            new_ctx = choose_context(a, was_ctx, GLIMMERF.metal_contexts(ws, GLIMMERF.METAL_DEFAULT_PARALLEL),
-                                     GLIMMERF.metal_context(ws, GLIMMERF.METAL_DEFAULT_PARALLEL),
+            new_ctx = choose_context(a, was_ctx,
+                                     GLIMMERF.metal_contexts(ws, GLIMMERF.METAL_DEFAULT_PARALLEL, pack_name),
+                                     GLIMMERF.metal_context(ws, GLIMMERF.METAL_DEFAULT_PARALLEL, pack_name),
                                      cap_to_contexts=True)
             return new_ctx, GLIMMERF.METAL_DEFAULT_PARALLEL
         new_ctx = choose_context(a, was_ctx, GLIMMER_CONTEXTS, GLIMMER_DEFAULT_CONTEXT)

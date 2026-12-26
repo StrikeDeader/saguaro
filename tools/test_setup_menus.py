@@ -218,6 +218,17 @@ class TestGlimmerMenu(MenuCase):
         self.assertEqual(by["INT4 Q4_K"][1], "15.7 GB + 1.9 GB DFlash-2 drafter")
         self.assertEqual(by["Q8_0"][1], "29.6 GB + 3.0 GB DFlash-2 drafter")
 
+    def test_a_mac_budget_is_the_working_set_not_working_set_plus_ram(self):
+        # (unified memory: a 16 GB Mac's GPU gets 13.6 GB - that is not in addition to the 40 GiB the
+        #  mem_gb patch pretends this machine has; Q8_0 and even INT4 Q4_K warn, named by the working set)
+        mac = {"backend": "metal", "gpus": [{"index": 0, "vram_gb": 13.6}]}
+        self.assertAlmostEqual(maya.menu_budget_bytes(mac), 13.6 * (1 << 30))
+        self.script("Q8_0")
+        self.assertEqual(maya.choose_glimmer_pack(fake_args(), {}, mac), "q8_0")
+        self.assertTrue(any("bigger than this PC's memory" in w and "Metal's working set" in w
+                            for w in self.warns), self.warns)
+        self.assertTrue(self.asks)
+
 
 class TestAboutLines(unittest.TestCase):
     """The two families' about lines: the menu, text only, Flash unoffered."""

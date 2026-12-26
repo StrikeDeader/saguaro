@@ -482,6 +482,16 @@ class TestMacFit(unittest.TestCase):
         self.assertIn(131072, G.metal_contexts(27.2))
         self.assertNotIn(1048576, G.metal_contexts(27.2))       # (beyond the measured context)
 
+    def test_pack_gates_the_fit(self):
+        # (the fit prices the chosen pack, not only INT4 Q4_K: Q8_0's 29.6 GB main file does not fit a
+        #  32 GB Mac's 27.2 GB working set at any context, INT4 Q4_K does at 256K)
+        from families import glimmer as G
+        self.assertTrue(G.metal_fit(27.2, 262144, pack="int4_q4_k")["runs"])
+        self.assertFalse(G.metal_fit(27.2, 32768, pack="q8_0")["runs"])
+        self.assertIn("q8_0", G.metal_fit(27.2, 32768, pack="q8_0")["why"])
+        self.assertEqual(G.metal_contexts(27.2, pack="q8_0"), [32768])   # (the smallest, warned and asked)
+        self.assertEqual(G.metal_contexts(27.2, pack="int4_q4_k")[-1], 262144)
+
 
 class TestMacSetup(unittest.TestCase):
     """set_up_glimmer on a Mac: the Metal build, one conversation, the contexts that fit, no picture

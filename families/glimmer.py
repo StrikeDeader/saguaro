@@ -69,30 +69,53 @@ METAL_MAX_CONTEXT = 262144                # (the measured context: the setup off
 METAL_DEFAULT_PARALLEL = 1                # (one conversation at a time: each holds its own ring + K/V in unified memory)
 
 
-def metal_need_gib(ctx: int, parallel: int = METAL_DEFAULT_PARALLEL) -> float:
-    """What the Q4_K pack + drafter holds in the GPU's working set with a context filled (GiB)."""
-    return 13.89 + 0.70 + 1.74 + ctx * 4.06 / 1_000_000 + parallel * 82 / 1024
+def _pack_sizes_gb(pack: str) -> tuple:
+    """A pack's (main file, drafter) sizes in GB (1e9), from the catalog (tools/glimmer/setup.py's main_gb /
+    drafter_gb, read here directly so the descriptor stays importable on its own)."""
+    files = catalog()["packs"][pack]["files"]
+    main = sum(e["size"] for e in files if e["role"] == "model" and e.get("size")) / 1e9
+    drafter = sum(e["size"] for e in files if e["role"] == "drafter" and e.get("size")) / 1e9
+    return main, drafter
 
 
-def metal_fit(ws_gib: float, ctx: int, parallel: int = METAL_DEFAULT_PARALLEL) -> dict:
-    """{"runs", "why"}: whether the default pack at `ctx` fits a Mac whose GPU gets ws_gib of its memory."""
-    need = metal_need_gib(ctx, parallel)
+def metal_need_gib(ctx: int, parallel: int = METAL_DEFAULT_PARALLEL, pack: str | None = None) -> float:
+    """What a pack + drafter holds in the GPU's working set with a context filled (GiB).  Without `pack` the
+    measured INT4 Q4_K figures; with one, the weights and drafter terms scale by the pack's catalog sizes
+    against INT4 Q4_K's, the K/V and ring terms unchanged."""
+    if pack is None:
+        return 13.89 + 0.70 + 1.74 + ctx * 4.06 / 1_000_000 + parallel * 82 / 1024
+    main, drafter = _pack_sizes_gb(pack)
+    base_main, base_drafter = _pack_sizes_gb("int4_q4_k")
+    if not base_main or not base_drafter:
+        return 13.89 + 0.70 + 1.74 + ctx * 4.06 / 1_000_000 + parallel * 82 / 1024
+    return (13.89 * main / base_main + 0.70 + 1.74 * drafter / base_drafter
+            + ctx * 4.06 / 1_000_000 + parallel * 82 / 1024)
+
+
+def metal_fit(ws_gib: float, ctx: int, parallel: int = METAL_DEFAULT_PARALLEL,
+              pack: str | None = None) -> dict:
+    """{"runs", "why"}: whether `pack` (the default INT4 Q4_K when not given) at `ctx` fits a Mac whose GPU
+    gets ws_gib of its memory."""
+    need = metal_need_gib(ctx, parallel, pack)
+    name = "INT4 Q4_K" if pack is None else pack
     if need > ws_gib:
-        return {"runs": False, "why": f"INT4 Q4_K at {ctx} tokens needs about {need:.1f} GB of Metal's working set; "
+        return {"runs": False, "why": f"{name} at {ctx} tokens needs about {need:.1f} GB of Metal's working set; "
                                        f"this Mac's GPU gets about {ws_gib:.0f} GB"}
     return {"runs": True, "why": f"{need:.1f} of about {ws_gib:.0f} GB of Metal's working set at {ctx} tokens"}
 
 
-def metal_contexts(ws_gib: float, parallel: int = METAL_DEFAULT_PARALLEL) -> list:
+def metal_contexts(ws_gib: float, parallel: int = METAL_DEFAULT_PARALLEL,
+                   pack: str | None = None) -> list:
     """The contexts offered on a Mac: up to the measured one (256K), those whose filled K/V fits the GPU's
-    working set (the smallest always offered - a smaller Mac is warned and asked, never refused)."""
-    fits = [c for c in CONTEXTS if c <= METAL_MAX_CONTEXT and metal_fit(ws_gib, c, parallel)["runs"]]
+    working set for `pack` (the smallest always offered - a smaller Mac is warned and asked, never refused)."""
+    fits = [c for c in CONTEXTS if c <= METAL_MAX_CONTEXT and metal_fit(ws_gib, c, parallel, pack)["runs"]]
     return fits or [CONTEXTS[0]]
 
 
-def metal_context(ws_gib: float, parallel: int = METAL_DEFAULT_PARALLEL) -> int:
+def metal_context(ws_gib: float, parallel: int = METAL_DEFAULT_PARALLEL,
+                  pack: str | None = None) -> int:
     """The context the setup recommends on a Mac: the largest offered."""
-    return max(metal_contexts(ws_gib, parallel))
+    return max(metal_contexts(ws_gib, parallel, pack))
 
 
 # ------------------------------------------------------------------------------------------------ the catalog
