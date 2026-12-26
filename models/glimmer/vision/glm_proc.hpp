@@ -9,6 +9,7 @@
 // it); stop() closes stdin (the program's read loop ends on EOF, as strata_vision.cpp's does) and reaps.
 #pragma once
 
+#include <atomic>
 #include <string>
 #include <utility>
 #include <vector>
@@ -36,18 +37,19 @@ public:
 
     // One line from the program's stdout, newline stripped.  False + err: it ended (or the read failed) -
     // the caller says so by name and starts a fresh program at the next command (QFN's restart).
-    bool readline(std::string& line, std::string& err);
+    // `abandon` (nullable): set, the wait for the line ends within a moment, false.
+    bool readline(std::string& line, std::string& err, const std::atomic<bool>* abandon = nullptr);
 
     // One line to the program's stdin, newline appended.  False + err: it ended or the write failed.
     bool writeline(const std::string& line, std::string& err);
 
     // Stop it: QUIT, close stdin (the program's loop ends on EOF and it cleans up), wait briefly, and kill
-    // a program that lingers.  Idempotent; the object is reusable (start() again).
-    void stop();
+    // a program that lingers.  `now`: killed at once (its answer is nobody's).  Idempotent; the object is reusable
+    // (start() again).
+    void stop(bool now = false);
 
-    // Whether a program is started and (best effort) still running.  A program that died on its own is
-    // found by the I/O below, not here.
-    bool alive() const;
+    // Whether a program is started and still running (one that ended on its own is reaped here).
+    bool alive();
 
 private:
 #ifdef _WIN32

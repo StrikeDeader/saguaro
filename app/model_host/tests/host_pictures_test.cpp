@@ -29,6 +29,9 @@
 #include <process.h>
 #define TEST_GETPID() _getpid()
 #else
+#include <csignal>
+#include <fcntl.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #define TEST_GETPID() ::getpid()
 #endif
@@ -836,6 +839,74 @@ void cases(bool device) {
         CHECK(t->releases == 1);
         std::filesystem::remove(blob);
     }
+
+    {   // the host stops while a picture is encoded: it does not wait for the encode
+        const std::string blob = tmp_name("stop");
+        write_img1(blob, {solid(8, 61)});
+        auto r = std::make_unique<Rig>(device, "toy-pic", 1, 0);
+        r->tower()->gate = true;   // (never opened: the toy gives up after 30 s)
+        r->submit(0, pic_prompt(prompt_of(32, 8), 4, prompt_of(33, 4)), 5, blob);
+        CHECK(wait_encode(*r->loop, r->tower()));
+        const auto t0 = std::chrono::steady_clock::now();
+        r.reset();
+        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+        std::filesystem::remove(blob);
+    }
+
+#if !defined(_WIN32)
+    {   // the disk is full (a limit on a file's size stands in for it): the request ends, no part of a file stays
+        Rig r(device, "toy-pic", 1, 0);
+        const std::string blob = tmp_name("diskfull");
+        Pic big;
+        big.start = 8;
+        big.width = big.height = 64;
+        big.rgb.assign(64 * 64 * 3, 7);
+        write_img1(blob, {big});
+        rlimit was{}, small{};
+        getrlimit(RLIMIT_FSIZE, &was);
+        small = was;
+        small.rlim_cur = 4096;
+        const auto old = std::signal(SIGXFSZ, SIG_IGN);
+        setrlimit(RLIMIT_FSIZE, &small);
+        r.submit(0, pic_prompt(prompt_of(32, 8), 4, prompt_of(33, 4)), 5, blob);
+        r.run();
+        setrlimit(RLIMIT_FSIZE, &was);
+        std::signal(SIGXFSZ, old);
+        CHECK(r.ev.s[0].error.find("could not be written") != std::string::npos);
+        const std::string prefix = "saguaro-host-vision-pid" + std::to_string(TEST_GETPID()) + "-";
+        int left = 0;
+        for (const auto& e : std::filesystem::directory_iterator(std::filesystem::temp_directory_path()))
+            if (e.path().filename().string().rfind(prefix, 0) == 0) ++left, std::filesystem::remove(e.path());
+        CHECK(left == 0);
+        std::filesystem::remove(blob);
+    }
+
+    {   // the log line names how many chats were parked
+        Rig r(device, "toy-pic", 2, 0);
+        r.submit(0, prompt_of(31, 12), 6);
+        r.run();
+        r.tower()->plans = {{true, r.store->device_bytes(*r.store->records().front())}};
+        const std::string blob = tmp_name("logcount"), log = blob + ".log";
+        write_img1(blob, {solid(8, 61)});
+        std::fflush(stderr);
+        const int err2 = ::dup(2), to = ::open(log.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        ::dup2(to, 2);
+        r.submit(1, pic_prompt(prompt_of(32, 8), 4, prompt_of(33, 4)), 5, blob);
+        r.run();
+        std::fflush(stderr);
+        ::dup2(err2, 2);
+        ::close(err2);
+        ::close(to);
+        std::string text(1 << 16, 0);
+        if (FILE* f = std::fopen(log.c_str(), "rb")) {
+            text.resize(std::fread(text.data(), 1, text.size(), f));
+            std::fclose(f);
+        }
+        CHECK(text.find("MiB of 1 record(s)") != std::string::npos);
+        std::filesystem::remove(log);
+        std::filesystem::remove(blob);
+    }
+#endif
 
     if (device) {   // two cards: the room is measured on the encoder's card - its free memory and the chats' bytes there -
         // not on the head's, and the tower is told that card

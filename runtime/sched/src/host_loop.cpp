@@ -116,6 +116,14 @@ std::string pic_key(const std::string& encoder, const Img1Picture& p) {
     return buf;
 }
 
+// A written file's end: false when a write or the close (its last bytes) failed - a full disk - and then no part stays.
+bool written(FILE* f, bool ok, const std::string& path) {
+    ok = std::fclose(f) == 0 && ok;
+    std::error_code ec;
+    if (!ok) std::filesystem::remove(path, ec);
+    return ok;
+}
+
 // An IMG1 blob from its pictures (the misses' filtered blob: their `start`s kept as written).
 bool write_img1_file(const std::string& path, const std::vector<Img1Picture>& pics, std::string& err) {
     FILE* f = std::fopen(path.c_str(), "wb");
@@ -123,10 +131,6 @@ bool write_img1_file(const std::string& path, const std::vector<Img1Picture>& pi
         err = "the picture file cannot be written: " + path;
         return false;
     }
-    struct Close {
-        FILE* f;
-        ~Close() { std::fclose(f); }
-    } close{f};
     const int32_t magic = 0x31474d49, count = (int32_t) pics.size();   // "IMG1"
     bool ok = std::fwrite(&magic, 4, 1, f) == 1 && std::fwrite(&count, 4, 1, f) == 1;
     for (const Img1Picture& p : pics) {
@@ -135,7 +139,7 @@ bool write_img1_file(const std::string& path, const std::vector<Img1Picture>& pi
         ok = ok && std::fwrite(&start, 8, 1, f) == 1 && std::fwrite(wh, 4, 2, f) == 2 &&
              (p.rgb.empty() || std::fwrite(p.rgb.data(), 1, p.rgb.size(), f) == p.rgb.size());
     }
-    return ok ? true : (err = "the picture file could not be written: " + path, false);
+    return written(f, ok, path) ? true : (err = "the picture file could not be written: " + path, false);
 }
 
 // A SVE1 answer from its records (the merged answer pic_build reads).
@@ -145,19 +149,13 @@ bool write_sve1_file(const std::string& path, const std::vector<Sve1Record>& rec
         err = "the tower's embeddings file cannot be opened: " + path;
         return false;
     }
-    struct Close {
-        FILE* f;
-        ~Close() { std::fclose(f); }
-    } close{f};
+    bool ok = true;
     for (const Sve1Record& r : recs) {
         const int32_t head[5] = {kSve1Magic, r.n_tokens, r.nx, r.ny, r.n_embd};
-        if (std::fwrite(head, 4, 5, f) != 5 ||
-            (!r.rows.empty() && std::fwrite(r.rows.data(), 4, r.rows.size(), f) != r.rows.size())) {
-            err = "the tower's embeddings file's write failed";
-            return false;
-        }
+        ok = ok && std::fwrite(head, 4, 5, f) == 5 &&
+             (r.rows.empty() || std::fwrite(r.rows.data(), 4, r.rows.size(), f) == r.rows.size());
     }
-    return true;
+    return written(f, ok, path) ? true : (err = "the tower's embeddings file's write failed", false);
 }
 }  // namespace
 
@@ -228,6 +226,7 @@ HostLoop::~HostLoop() {
         std::lock_guard lk(enc_mu_);
         enc_quit_ = true;
     }
+    if (pic_running_) pic_running_->abandoned.store(true);   // (an encode under way ends now)
     enc_cv_.notify_all();
     if (enc_th_.joinable()) enc_th_.join();
     pic_cache_.clear();   // (mmproj-reserve-142: the picture cache is host RAM for this loop only - freed on unload)

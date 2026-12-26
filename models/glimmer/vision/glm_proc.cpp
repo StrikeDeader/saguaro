@@ -17,6 +17,7 @@
 #endif
 #include <windows.h>
 #else
+#include <poll.h>
 #include <unistd.h>
 #include <sys/wait.h>
 #include <csignal>
@@ -126,7 +127,7 @@ bool VisionProc::start(const std::vector<std::string>& args, std::string& err, c
     return true;
 }
 
-bool VisionProc::readline(std::string& line, std::string& err) {
+bool VisionProc::readline(std::string& line, std::string& err, const std::atomic<bool>* abandon) {
     line.clear();
     if (!h_out_) {
         err = "the vision program is not running";
@@ -135,6 +136,13 @@ bool VisionProc::readline(std::string& line, std::string& err) {
     char c = 0;
     DWORD got = 0;
     while (true) {
+        for (DWORD ready = 0; abandon && PeekNamedPipe((HANDLE) h_out_, nullptr, 0, nullptr, &ready, nullptr) && !ready;) {
+            if (abandon->load()) {
+                err = "the encode was abandoned";
+                return false;
+            }
+            Sleep(10);
+        }
         if (!ReadFile((HANDLE) h_out_, &c, 1, &got, nullptr) || got == 0) {
             const DWORD e = GetLastError();
             if (line.empty()) {
@@ -173,7 +181,7 @@ bool VisionProc::writeline(const std::string& line, std::string& err) {
     return true;
 }
 
-void VisionProc::stop() {
+void VisionProc::stop(bool now) {
     if (!running_) return;
     running_ = false;
     HANDLE proc = (HANDLE) h_proc_;
@@ -185,7 +193,7 @@ void VisionProc::stop() {
         h_in_ = nullptr;
     }
     if (proc) {
-        if (WaitForSingleObject(proc, 2000) == WAIT_TIMEOUT) {
+        if (WaitForSingleObject(proc, now ? 0 : 2000) == WAIT_TIMEOUT) {
             TerminateProcess(proc, 1);
             WaitForSingleObject(proc, 1000);
         }
@@ -198,7 +206,7 @@ void VisionProc::stop() {
     h_proc_ = nullptr;
 }
 
-bool VisionProc::alive() const {
+bool VisionProc::alive() {
     return running_ && h_proc_ && WaitForSingleObject((HANDLE) h_proc_, 0) == WAIT_TIMEOUT;
 }
 
@@ -269,7 +277,7 @@ bool VisionProc::start(const std::vector<std::string>& args, std::string& err, c
     return true;
 }
 
-bool VisionProc::readline(std::string& line, std::string& err) {
+bool VisionProc::readline(std::string& line, std::string& err, const std::atomic<bool>* abandon) {
     line.clear();
     if (out_fd_ < 0) {
         err = "the vision program is not running";
@@ -277,6 +285,11 @@ bool VisionProc::readline(std::string& line, std::string& err) {
     }
     char c = 0;
     while (true) {
+        for (pollfd p{out_fd_, POLLIN, 0}; abandon && ::poll(&p, 1, 20) <= 0;)
+            if (abandon->load()) {
+                err = "the encode was abandoned";
+                return false;
+            }
         const ssize_t n = ::read(out_fd_, &c, 1);
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -319,7 +332,7 @@ bool VisionProc::writeline(const std::string& line, std::string& err) {
     return true;
 }
 
-void VisionProc::stop() {
+void VisionProc::stop(bool now) {
     if (!running_) return;
     running_ = false;
     // QUIT, then stdin closed: the program's read loop ends on EOF and it cleans up (strata_vision.cpp's exit)
@@ -332,7 +345,7 @@ void VisionProc::stop() {
     }
     if (pid_ > 0) {
         bool gone = false;
-        for (int i = 0; i < 200 && !gone; ++i) {   // up to ~2 s for a clean exit
+        for (int i = 0; i < 200 && !gone && !now; ++i) {   // up to ~2 s for a clean exit
             int st = 0;
             const pid_t w = waitpid(pid_, &st, WNOHANG);
             gone = w == pid_ || w < 0;
@@ -351,8 +364,13 @@ void VisionProc::stop() {
     }
 }
 
-bool VisionProc::alive() const {
-    return running_ && pid_ > 0 && kill(pid_, 0) == 0;
+bool VisionProc::alive() {
+    if (!running_ || pid_ <= 0) return false;
+    int st = 0;   // (kill(pid, 0) finds a program that ended and was not waited for)
+    const pid_t w = waitpid(pid_, &st, WNOHANG);
+    if (w == 0 || (w < 0 && errno == EINTR)) return true;
+    pid_ = -1;
+    return false;
 }
 
 #endif

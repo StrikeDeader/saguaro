@@ -172,6 +172,7 @@ int main(int argc, char** argv) {
         }
         std::printf("OK %d %d 1\n", count, count * kN);
         std::fflush(stdout);
+        if (file_exists(blob + ".bye")) return 0;   // (the test's program that ends while idle)
     }
     return 0;
 }

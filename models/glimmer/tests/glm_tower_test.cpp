@@ -334,6 +334,40 @@ int main() {
     }
 #endif
 
+    // ---- a program that ended while idle is started again: the next encode does not fail for it ----------------
+    {
+        GlimmerTower t(base_cfg(mmproj));
+        const std::string blob = make_blob(1, 4, 4, 15);
+        write_file(blob + ".bye", "1", 1);
+        std::string err;
+        CHECK(t.encode(blob, tmp_path("out-bye"), err), "the encode runs: %s", err.c_str());
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK(t.encode(make_blob(1, 4, 4, 16), tmp_path("out-bye2"), err), "the next one too: %s", err.c_str());
+        std::remove((blob + ".bye").c_str());
+    }
+
+    // ---- an abandoned encode ends at once, not with the program's answer; the next one runs --------------------
+    {
+        GlimmerTower t(base_cfg(mmproj));
+        const std::string blob = make_blob(1, 4, 4, 17), holdf = blob + ".hold";
+        write_file(holdf, "1", 1);
+        std::atomic<bool> abandon{false};
+        std::string err;
+        bool ok = true;
+        std::thread enc([&] { ok = t.encode(blob, tmp_path("out-abandon"), err, &abandon); });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        while (!file_exists(blob + ".held") && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const auto t0 = std::chrono::steady_clock::now();
+        abandon = true;
+        enc.join();
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(!ok && s < 4, "the abandoned encode ended after %.1f s", s);
+        std::remove(holdf.c_str());
+        std::remove((blob + ".held").c_str());
+        CHECK(t.encode(make_blob(1, 4, 4, 18), tmp_path("out-abandon2"), err), "the next encode runs: %s", err.c_str());
+    }
+
     // ---- (gl-pictures-141 review F1) set_gpu never waits for an in-flight encode -------------------------------
     // pic_place calls set_gpu on the loop thread at every picture admission, while the encoder thread's
     // encode holds the tower's lock across its readline (the fake holds this one on its .hold file): the

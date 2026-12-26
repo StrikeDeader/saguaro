@@ -91,8 +91,8 @@ public:
     void release() override;   // the program ends: its weights, buffers and context go with it
 
 private:
-    bool ensure_running(std::string& err);   // the lazy start + the READY handshake (mu_ held)
-    void stop_locked();                      // QUIT + reap (mu_ held)
+    bool ensure_running(std::string& err, const std::atomic<bool>* abandon);   // the lazy start + the READY handshake (mu_ held)
+    void stop_locked(bool now = false);   // QUIT (now: killed) + reap (mu_ held)
 
     Config cfg_;
     // (the review's F1) mu_ guards the program's lifecycle - encode (the encoder thread) vs ~GlimmerTower
