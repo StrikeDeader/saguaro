@@ -75,7 +75,11 @@ beside steps (timed=false) → unchanged. No Glimmer-specific fault.
 ## Would each test fail without the change
 
 - `draft_width_test.cpp`: yes — the 4-arg `propose` / 5-arg `replay` do not compile on base; `first == 2` and `last >= 60` (`:274-296`) assert the
-  gate and the stale re-measure. The NemoChonk rate bounds (`:258-273`) are new behaviour, unverifiable without running.
+  gate and the stale re-measure. The NemoChonk rate bounds (`:258-273`) are new behaviour, unverifiable without running. One bound the branch
+  *loosened*: the hopeless/tool-call block went from two per-run hard caps (`<= 8`, `<= 2` on base) to means over nine runs
+  (`draft_width_test.cpp:244-256`: `late <= 8 && later <= 1.5` over `n = 300..308`), so a single run far outside both caps can now pass (eight at 0,
+  one at 13 satisfies `later`). That is justified only if the gate's tool-call phase against the ~300-step re-measure genuinely varies with `n`;
+  the review should have answered that rather than leave it implicit.
 - `moe_read_device_test.cpp`: yes — `moe_gpu_gv_stage()` does not exist on base. But with `MMVQ_IL=1` it passes without exercising the block kernel
   (F2).
 - `model_place_fake_test.cpp`: the homes check belongs to the skipped ep item.
