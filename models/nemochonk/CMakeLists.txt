@@ -456,6 +456,20 @@ if(MAYA_BUILD_TESTS)
       add_test(NAME nemochonk_model_place_fake_test_pooled COMMAND nemochonk_model_place_fake_test)
       set_tests_properties(nemochonk_model_place_fake_test_pooled PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures
                            LABELS nemochonk ENVIRONMENT "NEMOCHONK_LANE_POOL=1")
+      # nc-ram-experts-142 step 3: the row-split lane (NEMOCHONK_LANE_SPLIT=1) over the same residency
+      # mixes - 1, 2 and the default worker counts, and on the persistent pool - the logits bit-identical
+      foreach(_split_arm "nemochonk_model_place_fake_test_split" "nemochonk_model_place_fake_test_split_1"
+                         "nemochonk_model_place_fake_test_split_2" "nemochonk_model_place_fake_test_split_pooled")
+        add_test(NAME ${_split_arm} COMMAND nemochonk_model_place_fake_test)
+        set_tests_properties(${_split_arm} PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk
+                        ENVIRONMENT "NEMOCHONK_LANE_SPLIT=1")
+      endforeach()
+      set_tests_properties(nemochonk_model_place_fake_test_split_1 PROPERTIES
+                           ENVIRONMENT "NEMOCHONK_LANE_SPLIT=1;NEMOCHONK_LANE_THREADS=1")
+      set_tests_properties(nemochonk_model_place_fake_test_split_2 PROPERTIES
+                           ENVIRONMENT "NEMOCHONK_LANE_SPLIT=1;NEMOCHONK_LANE_THREADS=2")
+      set_tests_properties(nemochonk_model_place_fake_test_split_pooled PROPERTIES
+                           ENVIRONMENT "NEMOCHONK_LANE_SPLIT=1;NEMOCHONK_LANE_POOL=1")
       # PLAN-rc2-merge-review item 1: the rollback's replay arm against the snapshot arm's under a TP group
       # (the begin() rewind's merge resolution reads the member's staged inputs with the member's shapes) -
       # the two arms over one tp-stages placement, every call's logits and parts bit for bit
