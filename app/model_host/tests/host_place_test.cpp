@@ -638,7 +638,11 @@ void budget_log_cases() {
     f.slots = {10};
     f.floor = {4};
     f.slot_bytes = {100};
-    auto rig = [&](const char* name) {
+    for (const auto [name, conv] : {std::pair<const char*, uint64_t>{"expert cache", 42},
+                                    std::pair<const char*, uint64_t>{"host-held weights:", 7}}) {
+        // b and cache live in this frame, not in a factory's: give_way / take_back hold references to
+        // cache and outlive any factory call (a rig lambda that returned them read a dead stack slot -
+        // dangle_repro in the plan's scratch shows the give log then fails wherever that slot is reused)
         app::CardBudget b;
         uint64_t cache = 10 * 100;
         f.name = name;
@@ -653,11 +657,6 @@ void budget_log_cases() {
             cache += n;
             return n;
         };
-        return std::make_pair(std::move(b), cache);
-    };
-    for (const auto [name, conv] : {std::pair<const char*, uint64_t>{"expert cache", 42},
-                                    std::pair<const char*, uint64_t>{"host-held weights:", 7}}) {
-        auto [b, cache] = rig(name);
         uint64_t gave = 0;
         std::string give_text;
 #if !defined(_WIN32)
