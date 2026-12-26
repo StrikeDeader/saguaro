@@ -68,10 +68,13 @@ inline size_t count_pictures(std::FILE* f) {
 }
 
 /// The marks of the prompt's pictures, from the request's embeddings file.  false: the file cannot be read or does not
-/// fit the prompt (the read refuses the request with its own words).
+/// fit the prompt (the read refuses the request with its own words).  `delta`: what the text after the last picture adds
+/// to its cell for its position (a picture takes the longer side of its grid).
 inline bool read_picture_marks(const std::string& path, const std::vector<int32_t>& prompt, int32_t image_pad,
-                               const std::vector<uint64_t>& server_keys, std::vector<core::ConversationImageKey>& out) {
+                               const std::vector<uint64_t>& server_keys, std::vector<core::ConversationImageKey>& out,
+                               int64_t* delta = nullptr) {
     out.clear();
+    if (delta != nullptr) *delta = 0;
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) return false;
     struct Picture { int64_t n, nx, ny; size_t bytes, at; };
@@ -86,6 +89,7 @@ inline bool read_picture_marks(const std::string& path, const std::vector<int32_
         rows.resize(at + n);
         ok = std::fread(rows.data() + at, 1, n, f) == n && std::fseek(f, (long) (bytes - n), SEEK_CUR) == 0;
         pics.push_back({hdr[1], hdr[2], hdr[3], bytes, at});
+        if (delta != nullptr) *delta += std::max(hdr[2], hdr[3]) - (int64_t) hdr[1];
     }
     std::fclose(f);
     size_t k = 0;
