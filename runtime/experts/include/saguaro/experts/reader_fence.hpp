@@ -9,7 +9,7 @@
 // The reader's side costs next to nothing (PLAN-relief-reader-fence-142 step 2): one per-thread slot - a
 // thread's own cache line, assigned once - an epoch load, and two stores to that slot.  No shared lock, no
 // atomic read-modify-write on the hot path; the relief's side (open_epoch / wait_quiet) runs off the serve
-// path and gives nothing back this time when a reader takes too long.
+// path and leaves the pages to the next relief when a reader takes too long.
 //
 // The protocol, and why the two fences below are seq_cst (the classic store-buffer race):
 //   reader:  e = epoch_.load(acquire); slot.epoch = e; slot.depth = 1;
@@ -203,8 +203,8 @@ public:
     uint64_t open_epoch() { return epoch_.fetch_add(1, std::memory_order_seq_cst) + 1; }
 
     // Wait until every reader that entered before `epoch` is done: no marked slot below the epoch, and the
-    // overflow counter drained.  True when quiet; false when the timeout ran out first - the caller gives
-    // nothing back this time and tries later (the trims stay trimmed; the take-back restores them).
+    // overflow counter drained.  True when quiet; false when the timeout ran out first - the caller
+    // keeps the pages and tries later.  Once true for an epoch, true for good: no reader enters below it.
     bool wait_quiet(uint64_t epoch, long timeout_ms) {
         const auto t0 = std::chrono::steady_clock::now();
         const auto limit = std::chrono::milliseconds(timeout_ms);

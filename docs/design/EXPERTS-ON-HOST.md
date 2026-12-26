@@ -63,7 +63,9 @@ because other engines are being moved over the same files.
 ## Threads and order
 
 - `find`/`begin` take no lock a give-way holds while it waits. A give-way hides experts first, waits for the readers
-  that came before, then gives the pages back. When a reader takes longer than `quiet_ms` nothing goes back that time.
+  that came before, then gives the pages back. When a reader takes longer than `quiet_ms` its pages wait: the next give-way
+  frees them first, and a `take_back` before that serves the experts again without a read (QFN's fix a2cbe24f10).
+- A copy that has landed must not hold off a give-way: give `RamEvictable` a `settle` that calls `UploadRing::settle`.
 - `give_way`, `take_back` and `replace` may run beside each other and beside readers. `take_back` and a `replace`
   without `src` read the drive: never on the step's thread.
 - `stop()` ends waits and queued reads; a Batch already handed out stays good. Release every Batch, the ones in an

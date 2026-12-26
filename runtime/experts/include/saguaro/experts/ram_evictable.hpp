@@ -5,13 +5,17 @@
 #include "saguaro/experts/source.hpp"
 #include "saguaro/mem/evictable.hpp"
 
+#include <functional>
+#include <string>
 #include <string_view>
+#include <utility>
 
 namespace saguaro::experts {
 
 class RamEvictable final : public mem::Evictable {
 public:
-    explicit RamEvictable(ExpertSource& src) : src_(src) {}
+    /// `settle`: called before a give, to let go of the sources of copies that have landed (UploadRing::settle).
+    explicit RamEvictable(ExpertSource& src, std::function<void()> settle = {}) : src_(src), settle_(std::move(settle)) {}
     mem::Owner owner() const override { return mem::Owner::experts; }
     mem::GiveRank rank() const override {
         for (const auto& s : config::kGiveWayOrder)
@@ -22,7 +26,9 @@ public:
     size_t releasable(mem::Where where, int) const override { return host(where) ? (size_t) src_.can_give() : 0; }
     double cost_per_byte() const override { return 1.0; }
     size_t release(mem::Where where, int, size_t want, mem::QuietPoint) override {
-        return host(where) ? (size_t) src_.give_way(want) : 0;
+        if (!host(where)) return 0;
+        if (settle_) settle_();
+        return (size_t) src_.give_way(want);
     }
     // Reads the drive: the broker calls it off the step.
     void offer(mem::Where where, int, size_t room) override {
@@ -33,6 +39,7 @@ public:
 private:
     static bool host(mem::Where w) { return w == mem::Where::host_pageable || w == mem::Where::host_pinned; }
     ExpertSource& src_;
+    std::function<void()> settle_;
 };
 
 }  // namespace saguaro::experts

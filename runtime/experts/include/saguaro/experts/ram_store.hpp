@@ -53,8 +53,8 @@ public:
     bool replace(Pair out, Pair in, const uint8_t* src, std::string& err);
 
     /// Gives back at least `want` bytes, coldest first, never the pinned part and never below `floor` bytes held.
-    /// Returns the bytes that went back: 0 when a reader kept the store busy for quiet_ms (those experts are read from
-    /// the file from then on, and the next call gives their bytes back).
+    /// Returns the bytes that went back.  Experts a reader kept busy for quiet_ms are read from the file from then on;
+    /// the next call gives their bytes back first, a take_back() before that serves them again without a read.
     uint64_t give_way(uint64_t want, uint64_t floor = 0);
     uint64_t can_give() const;
     /// Reads what was given back in again, hottest first, up to `room` bytes.
@@ -74,6 +74,7 @@ private:
         // hold nothing (a failed read); moving: a swap or a take-back is writing it
         enum State : uint8_t { live, leaving, gone, empty, moving } state = live;
         uint64_t hidden = 0;          // leaving: the fence epoch its readers are older than
+        bool other = false;           // leaving: a swap gave the place to another expert, the bytes are not that one's
     };
     struct Arena {
         int node = -1;
@@ -89,6 +90,7 @@ private:
     bool read_one(int64_t key, uint8_t* dst, std::string& err) const;
     void hide(int32_t i, Place::State to);   // mu_ held: no reader finds the place's expert from here on
     void show(int32_t i);                    // mu_ held
+    uint64_t free_left();
 
     const ExpertLayout& layout_;
     HostMem& mem_;

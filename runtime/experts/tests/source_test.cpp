@@ -371,6 +371,48 @@ static void give_and_take(const ExpertLayout& x) {
         }
 }
 
+// a give-way that a reader outlasted: its pages are not forgotten (QFN's a2cbe24f10)
+static void left_behind(const ExpertLayout& x) {
+    Rig g;
+    TieredSource s(x, g.hm);
+    std::string err;
+    FileOptions f;
+    f.cache_bytes = 8 * x.max_blob() + 8 * kPage;
+    RamOptions r;
+    r.budget = 1ull << 30;
+    r.quiet_ms = 150;
+    CHECK(s.open(all_ranked(), f, r, err));
+    const uint64_t full = s.ram().bytes();
+    const int64_t l = kLayers - 1;
+    const int32_t last = (int32_t) kExperts - 1, first = 0;
+    Batch a, b, c;
+    // the memory is free again before the next give-way: served from RAM again, without a read or room for one
+    CHECK(s.acquire(l, &last, 1, a, err) && s.give_way(1) == 0 && s.tier(l, last) == Tier::File);
+    CHECK(s.ram().bytes() < full && g.noted(mem::Owner::experts) == full);
+    CHECK(s.take_back(0, err) == 0 && s.ram().bytes() == full && s.tier(l, last) == Tier::Ram);
+    CHECK(right(x, l, last, a.blobs[0].p));
+    // a later reader elsewhere does not keep back what the earlier one has left
+    CHECK(s.give_way(1) == 0);
+    CHECK(s.acquire(0, &first, 1, b, err));
+    a.release();
+    const uint64_t one = s.give_way(1);
+    CHECK(one == span(x, l) && g.noted(mem::Owner::experts) == full - one);
+    CHECK(s.give_way(1) == 0);   // the next expert has the later reader's epoch before it
+    b.release();
+    CHECK(s.take_back(~uint64_t{0} / 2, err) == one && s.ram().bytes() == full);
+    // a swap while the pages wait: the place then belongs to the other expert and must not be served as it is
+    CHECK(s.acquire(l, &last, 1, a, err) && s.give_way(1) == 0);
+    std::thread t([&] { std::this_thread::sleep_for(std::chrono::milliseconds(5)); a.release(); });
+    const bool swapped = s.ram().replace({(int32_t) l, 0}, {(int32_t) l, last}, nullptr, err);
+    t.join();
+    CHECK(swapped && s.tier(l, last) == Tier::Ram && s.tier(l, 0) == Tier::File);
+    CHECK(s.take_back(0, err) == 0 && s.ram().bytes() == full);
+    for (int32_t e : {first, last}) {
+        CHECK(s.acquire(l, &e, 1, c, err) && c.blobs[0].from == Tier::Ram && right(x, l, e, c.blobs[0].p));
+        c.release();
+    }
+}
+
 static void swaps(const ExpertLayout& x) {
     Rig g;
     TieredSource s(x, g.hm);
@@ -508,6 +550,7 @@ int main() {
     no_memory(x);
     stops(x);
     give_and_take(x);
+    left_behind(x);
     swaps(x);
     copy_beside_give(x);
     busy(x);

@@ -211,43 +211,57 @@ bool RamStore::replace(Pair out, Pair in, const uint8_t* src, std::string& err) 
     std::lock_guard<std::mutex> lk(mu_);
     if (!ok) { places_[(size_t) i].state = Place::empty; return false; }   // take_back() reads the old one in again
     for (Place& p : places_)
-        if (p.key == kin) p.key = kout;   // the place `in` was given back from: `out` returns there instead
+        if (p.key == kin) p.key = kout, p.other = p.state == Place::leaving;   // `out` returns to the place `in` had
     places_[(size_t) i].key = kin;
     show(i);
     return true;
 }
 
+// The pages of places whose readers are done, whichever give-way hid them (QFN's discard_held).
+uint64_t RamStore::free_left() {
+    std::lock_guard<std::mutex> lk(mu_);
+    uint64_t gave = 0, quiet = 0, busy = ~uint64_t{0};
+    for (Place& p : places_) {
+        if (p.state != Place::leaving || p.hidden == 0 || p.hidden >= busy) continue;
+        if (p.hidden > quiet) {
+            if (!fence_.wait_quiet(p.hidden, 0)) { busy = p.hidden; continue; }
+            quiet = p.hidden;
+        }
+        if (!mem_.discard(at(p), p.span)) continue;
+        p.state = Place::gone;
+        p.hidden = 0;
+        p.other = false;
+        gave += p.span;
+    }
+    return gave;
+}
+
 uint64_t RamStore::give_way(uint64_t want, uint64_t floor) {
     if (want == 0) return 0;
+    // what an earlier call hid under a reader goes first; only what is short after it is hidden anew
+    const uint64_t left = free_left();
+    if (left >= want) return left;
+    want -= left;
     uint64_t epoch = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
         uint64_t sum = 0;
         for (const Place& p : places_)
-            if (p.state == Place::leaving) sum += p.span;   // an earlier call's, a reader was in the way
+            if (p.state == Place::leaving) sum += p.span;   // a reader is still in the way
         for (size_t i = places_.size(); i-- > 0 && sum < want;) {
             const Place& p = places_[i];
             if (p.state != Place::live || in_pinned(p) || bytes() < floor + p.span) continue;
             hide((int32_t) i, Place::leaving);
             sum += p.span;
         }
-        if (sum == 0) return 0;
+        if (sum == 0) return left;
         epoch = fence_.open_epoch();
         for (Place& p : places_)
             if (p.state == Place::leaving && p.hidden == 0) p.hidden = epoch;
     }
     // without the lock: a swap beside this must not wait for our readers (QFN P124e)
-    if (!fence_.wait_quiet(epoch, o_.quiet_ms)) return 0;
-    std::lock_guard<std::mutex> lk(mu_);
-    uint64_t gave = 0;
-    // another give-way may have hidden more since: only what was hidden before `epoch` is known to be quiet
-    for (Place& p : places_)
-        if (p.state == Place::leaving && p.hidden <= epoch && mem_.discard(at(p), p.span)) {
-            p.state = Place::gone;
-            p.hidden = 0;
-            gave += p.span;
-        }
-    return gave;
+    (void) fence_.wait_quiet(epoch, o_.quiet_ms);
+    return left + free_left();
 }
 
 uint64_t RamStore::can_give() const {
@@ -260,6 +274,17 @@ uint64_t RamStore::can_give() const {
 
 uint64_t RamStore::take_back(uint64_t room, std::string& err) {
     uint64_t took = 0;
+    {   // hidden and never given back: its bytes are still there, no read and no room needed
+        std::lock_guard<std::mutex> lk(mu_);
+        for (size_t i = 0; i < places_.size(); ++i)
+            if (Place& p = places_[i]; p.state == Place::leaving) {
+                if (!p.other) show((int32_t) i);
+                else if (!fence_.wait_quiet(p.hidden, 0)) continue;   // still read: it stays hidden
+                else p.state = Place::empty;
+                p.hidden = 0;
+                p.other = false;
+            }
+    }
     for (size_t i = 0;; ++i) {
         bool gone = false;
         {
