@@ -2,6 +2,7 @@
 #include "host_main.hpp"
 
 #include "glimmer/glm_model.hpp"
+#include "hy4/hy4_family.hpp"
 #include "nemochonk/model/nc_model.hpp"
 #include "qfn/qfn_model.hpp"
 
@@ -23,6 +24,7 @@ int main(int argc, char** argv) {
     // (PLAN-p4-qfn-model-1 part 1: QFN's declaration + seat; its bind() refuses by name until MU-6's
     // routing unit - the LegacyDriver path serves QFN until then)
     saguaro::model::qfn::register_qfn();
+    saguaro::model::hy4fam::register_hy4();   // (its bind() is off until measured: SAGUARO_HY4_HOST=1)
 #if defined(SAGUARO_HOST_DEVICE) && defined(SAGUARO_HOST_HIP)
     saguaro::app::HostSeat seat;
     seat.make_picker = &make_picker;
