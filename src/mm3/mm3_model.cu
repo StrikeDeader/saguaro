@@ -782,7 +782,7 @@ struct Model::Impl {
             if (freed >= bytes) break;
             const Layer& l = L[(size_t) x.li];
             std::vector<int>& v = pick[x.li];
-            if ((int) (l.res_ids.size() - v.size()) <= std::max(1, l.res_cap / 4)) continue;
+            if ((int) (l.res_ids.size() - v.size()) <= std::max(1, o.host_kv ? 0 : l.res_cap / 4)) continue;
             const size_t before = freed_of(x.li, v.size());
             v.push_back(x.e);
             freed += freed_of(x.li, v.size()) - before;
@@ -826,8 +826,8 @@ struct Model::Impl {
         }
         graphs_clear();
         el_taken += n;
-        std::fprintf(stderr, "saguaro mm3: elastic context: CUDA%d gave %ld experts' VRAM (%zu MB) to the index keys\n",
-                     d.id, n, freed >> 20);
+        std::fprintf(stderr, "saguaro mm3: elastic context: CUDA%d gave %ld experts' VRAM (%zu MB) to the %s\n",
+                     d.id, n, freed >> 20, o.host_kv ? "conversations" : "index keys");
         return true;
     }
     // (an idle engine) experts back into the regions while VRAM is free past the floor, the most routed first - for at
@@ -890,8 +890,9 @@ struct Model::Impl {
         while (ctx_give(1.0)) {
         }
     }
-    bool ctx_give(double budget_s) {
-        if (el_pos <= 0) return false;
+    // (only / limit / took: the model host's take_back - one GPU, at most `limit` bytes mapped, no floor of our own)
+    bool ctx_give(double budget_s, int only = -1, size_t limit = SIZE_MAX, size_t* took = nullptr) {
+        if (el_pos <= 0 && !o.host_kv) return false;
         const double t0 = now();
         bool more = false;
         for (Dev& d : D)   // (a deep read's gather slots given back first)
@@ -905,6 +906,7 @@ struct Model::Impl {
                 d.kg_slots = 0;
             }
         for (Dev& d : D) {
+            if (only >= 0 && d.id != only) continue;
             cudaSetDevice(d.id);
             long n = 0;
             for (;;) {
@@ -928,8 +930,10 @@ struct Model::Impl {
                 Layer& l = L[(size_t) bl];
                 const size_t at = l.res_ids.size() * l.blob;
                 const size_t need = l.resv.round(at + l.blob) - l.resv.mapped;
+                if (took != nullptr && *took + need > limit) break;
                 size_t fr = 0, tot = 0;
-                if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr < need + std::max(d.el_floor, 2 * el_min) + l.resv.gran * 8) break;
+                const size_t floor = o.host_kv ? 0 : std::max(d.el_floor, 2 * el_min) + l.resv.gran * 8;
+                if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr < need + floor) break;
                 std::string err;
                 if (!l.resv.grow(at + l.blob, err)) break;
                 if (n == 0) cudaDeviceSynchronize();   // (d.pin and the streams idle)
@@ -951,6 +955,7 @@ struct Model::Impl {
                 }
                 l.res_slot[(size_t) be] = (int) l.res_ids.size();
                 l.res_ids.push_back(be);
+                if (took != nullptr) *took += need;
                 ++n;
                 ++st.resident;
                 st.vram_gb += (double) l.blob / (1u << 30);
@@ -2128,6 +2133,10 @@ struct Model::Impl {
     // streaming) and index keys - with reserve_gb and 1 GB for the experts' first slots kept free.  The host cache of
     // KV streaming against the RAM this process can still get, less ram_headroom().
     bool plan_memory(int& kv_ring, std::string& err) {
+        if (o.host_kv) {   // (the host planned the cards before the load)
+            kv_ring = 0;
+            return true;
+        }
         const double GB = (double) (1u << 30);
         const size_t kvpos = k::kv_bytes(o.kv_k, o.kv_v, (size_t) g.n_kv);   // a layer's K / V of one position
         const size_t idxpos = (size_t) g.ix_dim * 2;                         // ... and its index key
@@ -2273,7 +2282,14 @@ struct Model::Impl {
             info.push_back(what);
             abl_on.assign((size_t) std::max(1, o.seqs), o.ablate_default ? 1 : 0);
         }
-        gguf = pk.str("format") == "gguf";
+        gguf = is_gguf(pk);
+        if (o.host_kv) {
+            if (o.dspark || o.kv_resident > 0 || ic_rows() < o.max_ctx) {
+                err = "the model host's conversations: no DSpark draft, KV streaming or SAGUARO_MM3_IC_STREAM";
+                return false;
+            }
+            info.push_back("conversations in the model host's memory");
+        }
         if (gguf) {   // (the prompt GEMMs' backend; hipBLASLt's measured kernels kept beside the pack)
             const char* ls = ::mm3::env("MM3_LT_STORE");
             gg::set_lt_store(ls != nullptr ? ls : (o.pack + "/lt-picks.txt").c_str());
@@ -2332,7 +2348,7 @@ struct Model::Impl {
         {
             const char* ev = ::mm3::env("MM3_ELASTIC");
             const bool ask = ev != nullptr && std::atoi(ev) > 0;
-            const bool off = ev != nullptr && std::atoi(ev) <= 0;
+            const bool off = o.host_kv || (ev != nullptr && std::atoi(ev) <= 0);
             const int want = ask ? std::atoi(ev) : 32768;
             if (!off) {
                 const size_t gr = vmm::granule(D[0].id), rb = (size_t) g.ix_dim * 2;
@@ -2503,6 +2519,12 @@ struct Model::Impl {
                 const size_t kvrows = (size_t) (kv_ring > 0 ? kv_ring : o.max_ctx) * g.n_kv;
                 l.sk.resize((size_t) std::max(1, o.seqs));   // (--parallel: a cache each; the first one bound)
                 for (Layer::SeqKv& c : l.sk) {
+                    if (o.host_kv) {   // (set_host_kv gives the pointers)
+                        c.kvq.kf = o.kv_k;
+                        c.kvq.vf = o.kv_v;
+                        c.kvq.rot = o.kv_rot ? 3 : 0;
+                        continue;
+                    }
                     uint8_t* kvb = nullptr;
                     if (!A(kvb, k::kv_bytes(o.kv_k, o.kv_v, kvrows))) return false;
                     k::kv_carve(kvb, kvrows, o.kv_k, o.kv_v, o.kv_rot ? 3 : 0, c.kc, c.vc, c.kvq);
@@ -2802,7 +2824,7 @@ struct Model::Impl {
             // (kMinSlots), the rest of their memory to the experts; and (the reserve not asked for) the GPU keeps
             // half a GB free instead of one - what the load has not taken by now is small (the BLAS's workspace, the
             // graphs) - or a picture's room more on the vision tower's GPU.  SAGUARO_MM3_SLOTS_FIT=0: as before
-            if (d.n_slots > kMinSlots && o.resident_cap < 0) {
+            if (d.n_slots > kMinSlots && o.resident_cap < 0 && !o.host_kv) {
                 const char* sv = ::mm3::env("MM3_SLOTS_FIT");
                 size_t all = 0;
                 for (int li : moe_layers) all += (size_t) g.n_exp * L[(size_t) li].blob;
@@ -2825,7 +2847,7 @@ struct Model::Impl {
             }
             // (#1026) ... beside it what this PC's start and requests allocated after the residency before (the default
             // reserve keeps v1.1.73's residency unless the measured figure uses it up)
-            {
+            if (!o.host_kv) {
                 const size_t di = (size_t) (&d - D.data());
                 if (late.gpus.size() != D.size()) late.init("mm3", o.pack, "SAGUARO_MM3_LATE_FILE", "SAGUARO_MM3_LATE_MB", D.size());
                 cudaDeviceProp pr{};
@@ -2840,6 +2862,17 @@ struct Model::Impl {
                 late.set_room(di, fr > reserve ? fr - reserve : 0);   // (the experts' room: all of it can give way)
             }
             size_t budget = fr > reserve ? fr - reserve : 0;
+            const size_t hdi = (size_t) (&d - D.data());
+            const bool counted = o.host_kv && hdi < o.host_slots.size() && o.host_slots[hdi] >= 0;
+            const bool ranged = el_pos > 0 || (counted && vmm::granule(d.id) > 0);   // (regions that can shrink)
+            if (o.host_kv) {   // (the host's count, each slot the largest expert's bytes; else all of them)
+                size_t all = 0, big = 0;
+                for (int li : moe_layers) {
+                    all += (size_t) g.n_exp * L[(size_t) li].blob;
+                    big = std::max(big, L[(size_t) li].blob);
+                }
+                budget = counted ? std::min(all, (size_t) o.host_slots[hdi] * big) : all;
+            }
             if (el_pos > 0) budget -= std::min(budget, moe_layers.size() * vmm::granule(d.id));   // (each range's last granule)
             std::vector<int> nres(moe_layers.size(), 0);
             const int cap = o.resident_cap < 0 ? g.n_exp : std::min(o.resident_cap, g.n_exp);
@@ -2879,7 +2912,7 @@ struct Model::Impl {
                 Layer& l = L[(size_t) moe_layers[i]];
                 l.res_slot.assign((size_t) g.n_exp, -1);
                 l.res_ids.clear();
-                if (nres[i] > 0 && el_pos > 0) {   // (elastic: a range, its tail given away and mapped back)
+                if (nres[i] > 0 && ranged) {   // (elastic: a range, its tail given away and mapped back)
                     if (!l.resv.open(d.id, (size_t) nres[i] * l.blob, err) || !l.resv.grow((size_t) nres[i] * l.blob, err))
                         return false;
                     l.res_base = l.resv.ptr();
@@ -2987,6 +3020,7 @@ struct Model::Impl {
             const double avail = (double) os::ram_avail();   // (the page cache counts: the mapped files can be read again)
             double budget = avail > 0 ? avail - ram_headroom() : (double) total;
             // (SAGUARO_MM3_RAM_GB: the setup's "How much RAM can Saguaro use?" - the pool at most this many GB)
+            if (o.host_pool_gb >= 0) budget = std::min(budget, o.host_pool_gb * (double) (1u << 30));
             if (const char* c = ::mm3::env("MM3_RAM_GB"); c != nullptr && std::atof(c) > 0)
                 budget = std::min(budget, std::atof(c) * 1e9);
             size_t want = 0, nw = 0;
@@ -3099,6 +3133,8 @@ struct Model::Impl {
                 ++nmoe;
                 if (!on || (int) l.res_ids.size() != g.n_exp) continue;
                 Dev& d = D[(size_t) l.dev];
+                // (the model host may ask this GPU's experts back: its layers' plans stay on the host)
+                if (o.host_kv && (size_t) l.dev < o.host_slots.size() && o.host_slots[(size_t) l.dev] >= 0) continue;
                 CK(cudaSetDevice(d.id));
                 std::vector<unsigned long long> tab((size_t) g.n_exp);
                 for (int e = 0; e < g.n_exp; ++e)
@@ -3170,7 +3206,9 @@ struct Model::Impl {
             std::string kv = std::string("KV cache: K ") + k::kv_name(o.kv_k) + ", V " + k::kv_name(o.kv_v) +
                              (o.kv_rot && (o.kv_k || o.kv_v) ? " (rows rotated)" : "") + ", " +
                              std::to_string(st.kv_pos_bytes / 1024) + " KB a position";
-            if (o.seqs > 1)
+            if (o.host_kv)
+                kv += ", in the model host's memory";
+            else if (o.seqs > 1)
                 kv += ", " + std::to_string(o.seqs) + " conversations at once (--parallel): a cache of " +
                       std::to_string(o.max_ctx) + " positions each";
             if (st.kv_ring > 0) {
@@ -5738,6 +5776,61 @@ const std::vector<double>& Model::ppl_nll() const {
 int Model::seqs() const { return tpe || p->L.empty() ? 1 : (int) std::max<size_t>(1, p->L[0].sk.size()); }
 void Model::bind(int s) {
     if (!tpe) p->bind(s);
+}
+bool Model::set_host_kv(int s, const HostKv* layers, std::string& err) {
+    if (tpe != nullptr || !p->o.host_kv || s < 0 || s >= seqs()) {
+        err = "set_host_kv: sequence " + std::to_string(s) + " of an engine that holds its own caches";
+        return false;
+    }
+    bool moved = false;
+    for (size_t li = 0; li < p->L.size(); ++li) {
+        Layer& l = p->L[li];
+        Layer::SeqKv& c = l.sk[(size_t) s];
+        const HostKv& h = layers[li];
+        const bool k16 = p->o.kv_k == k::kKvBf16, v16 = p->o.kv_v == k::kKvBf16;
+        if (h.kc == nullptr || h.vc == nullptr || h.ic == nullptr || (!k16 && h.ks == nullptr) || (!v16 && h.vs == nullptr)) {
+            err = "set_host_kv: layer " + std::to_string(li) + " has no memory for its caches";
+            return false;
+        }
+        moved |= c.ic != h.ic || (k16 ? (uint8_t*) c.kc : c.kvq.kc) != h.kc || (v16 ? (uint8_t*) c.vc : c.kvq.vc) != h.vc ||
+                 c.kvq.ks != h.ks || c.kvq.vs != h.vs;
+        (k16 ? (uint8_t*&) c.kc : c.kvq.kc) = h.kc;
+        (v16 ? (uint8_t*&) c.vc : c.kvq.vc) = h.vc;
+        c.kvq.ks = h.ks;
+        c.kvq.vs = h.vs;
+        c.ic = h.ic;
+        c.icr = k::IcRef(c.ic);
+        if (s == p->bound) {
+            l.kc = c.kc;
+            l.vc = c.vc;
+            l.ic = c.ic;
+            l.icr = c.icr;
+            l.kvq = c.kvq;
+        }
+    }
+    if (moved) p->graphs_clear();   // (a graph holds the addresses it was captured with)
+    return true;
+}
+size_t Model::give_way(int dev, size_t bytes) {
+    if (tpe != nullptr || !p->o.host_kv || bytes == 0) return 0;
+    for (Dev& d : p->D) {
+        if (d.id != dev) continue;
+        const auto mapped = [&] {
+            size_t b = 0;
+            for (int li : d.layers) b += p->L[(size_t) li].resv.mapped;
+            return b;
+        };
+        const size_t was = mapped();
+        std::string err;
+        if (!p->ctx_take(d, bytes, err)) std::fprintf(stderr, "saguaro mm3: %s\n", err.c_str());
+        return was - mapped();
+    }
+    return 0;
+}
+size_t Model::take_back(int dev, size_t bytes) {
+    size_t took = 0;
+    if (tpe == nullptr && p->o.host_kv) p->ctx_give(1.0, dev, bytes, &took);
+    return took;
 }
 bool Model::ablate_loaded() const { return !tpe && !p->abl_on.empty(); }
 void Model::set_ablate(bool on) {

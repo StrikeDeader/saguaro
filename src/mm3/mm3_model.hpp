@@ -78,6 +78,20 @@ struct Options {
     // the direction with off and turns it on per request, GEN ablate=1)
     bool ablate_default = true;
     bool verbose = false;
+    // the model host (models/mm3; off in saguaro-mm3): the conversations' K / V and index keys are the host's memory
+    // (Model::set_host_kv before every call; nothing allocated for them, no streaming, no elastic keys), the layers sit
+    // where layer_split says, and host_slots names the resident experts a GPU in all (an entry per gpus entry; -1 or
+    // absent: every one of its layers' - those stay; a counted GPU's give way through Model::give_way)
+    bool host_kv = false;
+    std::vector<int64_t> host_slots;
+    double host_pool_gb = -1;     // the pinned pool of the experts outside VRAM at most (< 0: the RAM's own rule)
+};
+
+/// One layer's caches of one conversation in the host's memory (Options::host_kv), on the layer's GPU: K's and V's
+/// codes and scales (a BF16 cache: codes alone) and the index keys, each a run of rows by position.
+struct HostKv {
+    uint8_t *kc = nullptr, *ks = nullptr, *vc = nullptr, *vs = nullptr;
+    uint16_t* ic = nullptr;
 };
 
 struct Stats {
@@ -165,6 +179,12 @@ public:
     /// --parallel (Options::seqs): the sequences, and the one forward / forward_cands read and write (0 at the load).
     int seqs() const;
     void bind(int s);
+    /// (Options::host_kv) sequence s's caches are these from the next call on, one entry a layer (n_layers()).
+    bool set_host_kv(int s, const HostKv* layers, std::string& err);
+    /// (Options::host_kv, between calls) at least `bytes` of GPU `dev`'s VRAM from its coldest resident experts, all of
+    /// it or nothing: the bytes freed.  take_back: experts copied in again, at most `bytes` of VRAM: the bytes taken.
+    size_t give_way(int dev, size_t bytes);
+    size_t take_back(int dev, size_t bytes);
     /// --ablate per sequence: ablate_loaded() whether a direction is loaded; set_ablate(on) whether the bound
     /// sequence's forwards project it out from here (forward_rows' rows each by their own sequence's); ablating() as set
     /// (at load: Options::ablate_default).  A sequence's cache was read with one setting: the serve loop starts it
