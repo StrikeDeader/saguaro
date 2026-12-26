@@ -13,6 +13,8 @@
 #include "saguaro_qfn/core/expert_cache.hpp"
 #include "saguaro_qfn/core/layer.hpp"
 #include "saguaro_qfn/core/model_spec.hpp"
+#include "saguaro_qfn/core/mtp.hpp"
+#include "saguaro_qfn/core/mtp_pass.hpp"
 #include "saguaro_qfn/core/native_dense.hpp"
 #include "saguaro_qfn/core/native_head.hpp"
 #include "saguaro_qfn/core/session.hpp"
@@ -22,8 +24,15 @@
 #include "saguaro_qfn/kernels/ngram.hpp"
 #include "saguaro_qfn/kernels/rope_scaling.hpp"
 #include "saguaro_qfn/prefill/prefill.hpp"
+#include "saguaro_qfn/program/window_plan.hpp"
+#if defined(SAGUARO_HAVE_DFLASH2)
+#include "saguaro_qfn/core/dflash2.hpp"
+#include "saguaro_qfn/core/dmtp.hpp"
+#endif
 
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -146,6 +155,71 @@ struct LoadState {
     std::vector<float> ple_emb_host;
     std::string pipe_auto_path;
     std::string pipe_auto_layout;
+    // ---- unit 1c, load_sessions(), in declaration order (destroyed in reverse, as main()'s locals were)
+    uint64_t kv_host_solo = 0;
+    uint64_t kv_host_one_conv = 0;
+    bool batch_mtp = false;
+    std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>> bslot_ss;
+    std::function<int(size_t)> eslot_dev;
+    int batch_wanted0 = 0;
+    bool window_clamped = false;
+    bool grouped = false;
+    int n_groups = 0;
+    int64_t fast_lane_max = 0;
+    int pm_group_rows = 0;
+    bool spec_pipe = false;
+    int spec_rows = 0;
+    int spec_chain = 0;
+    float spec_gate = 0.0f;
+    int spec_copy_rows = 0;
+    int spec_copy = 0;
+    float spec_adapt = 0.0f;
+    int spec_rows_lo = 0;
+    float spec_gate_lo = 0.0f;
+    std::optional<strata::program::window_plan::Limits> plan_limits;
+    double fl_lane_row_ms = 0.0;
+    std::map<int64_t, std::pair<double, int64_t>> fl_fixed_ms;
+    std::optional<strata::core::MtpDrafter> mtp;
+#if defined(SAGUARO_HAVE_DFLASH2)
+    std::optional<strata::core::Dflash2Drafter> df2;
+#endif
+#if defined(SAGUARO_HAVE_DFLASH2)
+    bool use_df2 = false;
+#endif
+#if defined(SAGUARO_HAVE_DFLASH2)
+    std::optional<strata::core::DmtpDrafter> dm;
+#endif
+#if defined(SAGUARO_HAVE_DFLASH2)
+    bool use_dm = false;
+#endif
+    std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;
+    std::optional<strata::core::MtpPassRunner> mtp_pass_runner;
+    bool mtp_pass_ok = false;
+    bool mtp_pass_why_logged = false;
+    bool mtp_pass_refused_logged = false;
+    std::function<bool(std::string&)> mtp_pass_idle;
+    std::function<bool(int64_t)> solo_host_fit;
+    bool dedicated_run = false;
+#if defined(SAGUARO_GPU_METAL)
+    std::string metal_give_why;
+#endif
+    std::function<bool(int64_t)> solo_host_fit_r;
+    std::function<int64_t()> solo_backed_cells;
+    std::function<void(int64_t)> solo_host_trim;
+    const strata::core::WeightRef* wo = nullptr;
+    int64_t n_vocab = 0;
+    std::optional<strata::core::NativeHead> native_head;
+    float* d_logits = nullptr;
+    bool prefill_head_alias_bound = false;
+    const void* prefill_head_alias_at = nullptr;
+    std::function<bool(int64_t, int64_t)> main_vram_fit;
+    std::function<int(int, bool)> ram_reclaim;
+    std::function<int(size_t, int, bool)> vram_reclaim;
+    std::vector<float> logits;
+    bool fl_adaptive = false;
+    int64_t fl_adaptive_max = 0;
+    bool mtp_passes_on = false;
+    strata::core::ModelGeometry* draft_geometry = nullptr;
     // <next state>
 };
 
@@ -161,6 +235,7 @@ public:
 private:
     int load_args(int argc, char** argv);   // 1a: arguments, settings, environment
     int load_weights();   // 1b: the geometry, the pack, the stages' weights, the layer split (the old :3722-:5178)
+    int load_sessions();   // 1c: the sessions, the batch slots, the drafters, the head (the old :5179-:6477)
     // <next fn>
 
     LoadState state_;

@@ -374,6 +374,9 @@ namespace strata::program::load {
 void usage();
 bool under_wddm();
 std::string vram_free_note();
+const char* backend_mem_word();
+std::string backend_device_name(int dev);
+bool engine_lock_ops(saguaro::platform::LockOps& ops);
 void mem_mark(const char* where);
 void rss_probe(const char* where);
 #if !defined(SAGUARO_GPU_METAL)
@@ -394,6 +397,9 @@ saguaro::mem::ModelDemand plan_demand(const strata::core::ModelGeometry& g, cons
 using strata::program::load::usage;
 using strata::program::load::under_wddm;
 using strata::program::load::vram_free_note;
+using strata::program::load::backend_mem_word;
+using strata::program::load::backend_device_name;
+using strata::program::load::engine_lock_ops;
 using strata::program::load::mem_mark;
 using strata::program::load::rss_probe;
 using Clock = std::chrono::steady_clock;
@@ -612,6 +618,7 @@ static cudaError_t arena_malloc_wait(void*& ptr, uint64_t bytes, const char* who
 int QfnEngine::load(int argc, char** argv) {
     if (const int rc = load_args(argc, argv); rc != 0 || !state_.args_done) return rc;
     if (const int rc = load_weights(); rc != 0) return rc;
+    if (const int rc = load_sessions(); rc != 0) return rc;
     // <next step>
     state_.loaded = true;
     return 0;
@@ -2494,6 +2501,12 @@ int QfnEngine::load_args(int argc, char** argv) {
     return 0;
 }
 
+// The steps below bind each local that outlives them to its LoadState member under its old name; many are only read
+// in main().
+#if defined(__GNUC__)
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#endif
+
 // 1b: the geometry, the pack, the stages' weights, the layer split (the old :3722-:5178)
 int QfnEngine::load_weights() {
     // the earlier steps' state this span reads (the names it always used)
@@ -3974,6 +3987,1342 @@ int QfnEngine::load_weights() {
         .numa_layer_nodes = numa_layer_nodes,
     });
     // ---- end of the moved lines
+    return 0;
+}
+
+// 1c: the sessions, the batch slots, the drafters, the head (the old :5179-:6477)
+int QfnEngine::load_sessions() {
+    // the earlier steps' state this span reads (the names it always used)
+    strata::config::Options& o = *state_.options;
+    const int& primary_device = state_.primary_device;
+    std::vector<int64_t>& split_at = state_.split_at;
+    bool& split_same = state_.split_same;
+    bool& multi_gpu = state_.multi_gpu;
+    const bool& remote_caches = state_.remote_caches;
+    int (&remote_dev)[3] = state_.remote_dev;
+    std::string& err = state_.err;
+    const bool& native_pack = state_.native_pack;
+    const bool& early_remote = state_.early_remote;
+    strata::core::ModelGeometry& g = *state_.g;
+    int64_t& K = state_.K;
+    strata::core::ModelSpec& spec = *state_.spec;
+    strata::core::WeightTable& wt = *state_.wt;
+    strata::core::NativeDense& native_dense = *state_.native_dense;
+    strata::core::SessionState& ss = *state_.ss;
+    void*& sbuf = state_.sbuf;
+    void* const& main_cs = state_.main_cs;
+    strata::kernels::PleTable& ple_table = *state_.ple_table;
+    std::vector<std::unique_ptr<GpuStage>>& stages = state_.stages;
+    GpuStage* const& last_st = state_.last_st;
+    const bool& mtp_first = state_.mtp_first;
+    std::vector<std::pair<int32_t, int32_t>>& profile = state_.profile;
+
+    // ---- moved: the old :5179-:6477
+    // ---- CUDA0's session, and the stages' sessions: sized to each device's own layer range (the carve).  A
+    // stage that runs [lb, le) carves only those layers' GDN rows and QSA pools - before the carve every stage
+    // held all 48 layers' state whatever layers it ran, which is the same disease the chunked-QSA-prefill PR
+    // fixed in llama.cpp: allocation sized by the whole model instead of the device's own work.
+    {
+        const strata::core::OnDevice on0(primary_device);   // SAGUARO_PRIMARY_DEVICE (upstream: a literal 0)
+        const int64_t hi0 = multi_gpu ? split_at[0] : -1;
+        // the elastic K/V (--kv-grow, see kvg_ensure): one GPU, the whole K/V in VRAM (no streaming), a profiled cache
+        // that can give slots up, and every expert in RAM for the CPU to compute the ones it gives up
+        {
+            const char* ev = std::getenv("SAGUARO_KV_GROW");
+            bool remote = false;
+            for (const int r : o.expert_cache_remote) remote = remote || r > 0;
+            const bool asked = ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow;
+            const bool on = asked && !multi_gpu && o.kv_resident <= 0 &&
+                            !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 && !remote &&
+                            strata::core::vmm_available() &&
+                            // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
+                            o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
+            if (asked && !on)
+                std::fprintf(stderr, "saguaro generate: --kv-grow is off (one GPU, a profile, the whole K/V in VRAM, "
+                                     "every expert in RAM, no --batch, --vram-elastic or --peer-device)\n");
+            const char* iv = std::getenv("SAGUARO_KV_GROW_INIT");
+            strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
+            strata::core::ExpertCache::set_vmm(on);
+        }
+        strata::core::qsa_set_host_elastic_main(o.serve);   // SAGUARO_KV_HOST_ELASTIC: the solo session and the stages' too
+        // P124e (round 4, manager card test): and the VRAM half of the same rule (SAGUARO_KV_VRAM_ELASTIC, on unless
+        // =0): the states' context-scaled device arrays hold a start step, not --max-context.  Checked per state
+        // (streaming + host elastic + VMM card); off on the CLI and on a card that cannot do it - byte-identical.
+        strata::core::qsa_set_vram_elastic(o.serve && host_vram_main_env());
+        // ... and their VRAM pools and pooled keys grow too, under the elastic slots (they draw on the same budget)
+        const bool vram_main = o.serve && o.batch > 0 && elastic_slots_mode() == 2 && host_vram_main_env();
+        strata::core::qsa_set_vram_elastic_main(vram_main && strata::core::vmm_available(primary_device));
+        // SAGUARO_KV_RESIDENT_ELASTIC (default off; docs/design/kv-vram-elastic.md): the streamed state's resident
+        // K/V window grows into free VRAM and gives it back, behind the giveway band.  On requires --kv-resident
+        // N > 0 (streaming - with N = 0 the whole K/V is in VRAM and --kv-grow is that machine), serve mode (the
+        // solo session and the --batch slot sessions; the CLI single-shot path carves as today, the
+        // qsa_set_vram_elastic scoping rule above), and a card that does VMM.  It falls back to today's window
+        // with one line saying why (the vmm_reason pattern).  Set before the carves below so session_bytes prices
+        // the over-carve; per state, qsa_state_init re-checks VMM on the state's own card.
+        {
+            const char* ev = std::getenv("SAGUARO_KV_RESIDENT_ELASTIC");
+            const bool asked = ev != nullptr && ev[0] != '\0' && ev[0] != '0';
+            const char* why = nullptr;
+            if (asked) {
+                why = o.kv_resident <= 0
+                          ? "--kv-resident keeps every cell in VRAM (the window has nothing to grow; --kv-grow is that machine)"
+                      : !o.serve
+                          ? "not serve mode (the CLI single-shot path carves the window as today)"
+                      : !strata::core::vmm_available()
+                          ? strata::core::vmm_reason()
+                          : nullptr;
+            }
+            const bool on = asked && why == nullptr;
+            strata::core::qsa_set_kv_resident_elastic(on);
+            if (asked)
+                std::fprintf(stderr, "saguaro generate: SAGUARO_KV_RESIDENT_ELASTIC: %s\n",
+                             on ? "ENGAGED - the resident K/V window grows into free VRAM and gives it back"
+                                : why);
+        }
+        // P124e (round 5, manager card): every load-time device allocation of the conversation holders is accounted
+        // by name (the load's table before the expert cache sizes itself prints them with the delta the card charged).
+        const uint64_t solo_carve = strata::core::session_bytes(g, o.max_context, K, 0, hi0);
+        cudaError_t solo_alloc;
+        {
+            const strata::core::DeviceNote dn("the solo session's device state (one carve: ring, state, tables)", solo_carve);
+            // MU-7 (saguaro_qfn/core/host_residency.hpp): the decode window holds its own K/V and state (window.cpp), so
+            // under "weights mapped, own residency" - and for today's Metal build, which already owns its residency -
+            // the carve is untouched address space, not a device buffer (Qwen4-35B-A3B at 256K: 5.45 GiB of the
+            // working set given to nothing); CUDA/HIP take the routed cudaMalloc, byte for byte as before.
+            solo_alloc = strata::core::carve_session_state(spec, solo_carve, &sbuf);
+        }
+        if (solo_alloc != cudaSuccess) {
+            std::fprintf(stderr, "saguaro generate: session state allocation failed\n");
+            return 1;
+        }
+        if (strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
+            std::fprintf(stderr, "saguaro generate: session_init failed\n");
+            return 1;
+        }
+        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
+            // P124e: with an elastic host copy this counts only the backed start (~32768 cells), whatever
+            // --max-context says - the copy grows with the conversation, not with the setting.
+            const uint64_t pin = strata::core::qsa_kv_host_bytes(), res = strata::core::qsa_kv_host_reserved_bytes();
+            char grow_note[160] = "";
+            if (pin < res)
+                std::snprintf(grow_note, sizeof grow_note,
+                              "; it grows with the conversation (%.2f GiB if one filled --max-context)",
+                              (double) res / 1073741824.0);
+            std::fprintf(stderr, "saguaro generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
+                                 "%.2f GiB of pinned RAM%s\n",
+                         (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                         (long long) o.max_context, (double) pin / 1073741824.0, grow_note);
+        }
+        if (g.n_qsa_layers() > 0) {
+            const strata::core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
+            if (q0.idx_fp16) {
+                uint64_t rows = 0;
+                for (int64_t j = 0; j < ss.qsa_alloc; ++j) rows += (uint64_t) ss.qsa_states[ss.qsa_ord0 + j].idx_pooled_rows;
+                const double mib = (double) (rows * (uint64_t) g.idx_key_dim * 2) / 1048576.0;
+                std::fprintf(stderr, "saguaro generate: SAGUARO_IDX_FP16=1: the QSA indexer keys are stored as FP16: %.1f MiB "
+                                     "for %lld layers instead of %.1f MiB (%.1f MiB saved)\n",
+                             mib, (long long) ss.qsa_alloc, 2.0 * mib, mib);
+            }
+            if (q0.cos_tab == nullptr)
+                std::fprintf(stderr, "saguaro generate: SAGUARO_ROPE_TABLE_LAZY=1: the RoPE cos/sin table is not allocated "
+                                     "(%.1f MiB saved): the native rope and QSA indexer kernels compute their angles\n",
+                             (double) ((uint64_t) q0.max_cells * (uint64_t) (g.n_rot / 2) * 4 * 2) / 1048576.0);
+        }
+        // the PLE block above built everything but the history, which session_init has just carved
+        ss.ple.hist = ss.ple_hist;
+        // (#167) generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt
+        // path or the verifier reads it (--serve zeroes it per request when nothing is reused)
+        strata::core::session_zero(ss, g, nullptr, main_cs);
+        if (strata::core::device_sync() != cudaSuccess) {
+            std::fprintf(stderr, "saguaro generate: zeroing the session state failed\n");
+            return 1;
+        }
+        if (!o.ple_gguf.empty()) {
+            if (!ss.ple.ready()) {
+                std::fprintf(stderr, "saguaro generate: the PLE run is not ready after construction\n");
+                return 1;
+            }
+            std::fprintf(stderr, "saguaro generate: PLE on, table %llu rows of %s\n",
+                         (unsigned long long) ple_table.rows(), o.ple_gguf.c_str());
+        }
+    }
+    mem_mark("the session (KV, GDN state, PLE history)");
+    for (size_t i = 0; i < stages.size(); ++i) {
+        GpuStage& st = *stages[i];
+        const strata::core::OnDevice on(st.dev);
+        strata::core::qsa_set_vram_elastic_main(o.serve && o.batch > 0 && elastic_slots_mode() == 2 && host_vram_main_env() &&
+                                                strata::core::vmm_available(st.dev));
+        void* sbuf_s = nullptr;
+        const uint64_t stage_carve = strata::core::session_bytes(g, o.max_context, K, st.lb, st.le);
+        cudaError_t stage_alloc;
+        {   // P124e (round 5, manager card): accounted by name (the tight scope: the init's pools note themselves)
+            const strata::core::DeviceNote dn("a stage session's device state (one carve)", stage_carve);
+            stage_alloc = strata::mem_route::routed_cudaMalloc(&sbuf_s, stage_carve);
+        }
+        if (stage_alloc != cudaSuccess ||
+            strata::core::session_init(g, o.max_context, K, sbuf_s, st.ss, st.lb, st.le) == 0) {
+            std::fprintf(stderr, "saguaro generate: layer split, CUDA%d: the session state failed\n", st.dev);
+            return 1;
+        }
+        const bool last = i + 1 == stages.size();
+        const strata::core::WeightRef* wo_s = st.wt.find("output.weight");
+        if (wo_s == nullptr ||
+            (last && !o.native_head_gguf.empty() && !st.head.load(o.native_head_shards, g.n_embd, wo_s->ne1, err))) {
+            std::fprintf(stderr, "saguaro generate: layer split, CUDA%d head: %s%s\n", st.dev,
+                         wo_s == nullptr ? "output.weight is missing" : err.c_str(),
+                         wo_s == nullptr ? "" : vram_free_note().c_str());
+            return 1;
+        }
+        size_t fb = 0, tb = 0;
+        cudaMemGetInfo(&fb, &tb);
+        std::fprintf(stderr, "saguaro generate: layer split: CUDA%d holds its weights, session [%lld, %lld)%s; "
+                             "%.2f GiB free\n", st.dev, (long long) st.lb, (long long) st.le,
+                     last ? " and the head" : "", (double) fb / 1073741824.0);
+    }
+
+    strata::core::qsa_set_host_elastic_main(false);   // (the slots' own rule decides theirs)
+    strata::core::qsa_set_vram_elastic_main(false);
+    const uint64_t& kv_host_solo = state_.kv_host_solo = strata::core::qsa_kv_host_bytes();   // the solo session's host K/V, every stage
+    // paul-oom-140b6 round 2: one conversation's whole-context host K/V (the solo session's reservation - the slots
+    // are carved alike): the size of a turn's host image of the live conversation, which the host guarantee counts
+    const uint64_t& kv_host_one_conv = state_.kv_host_one_conv = strata::core::qsa_kv_host_reserved_bytes();
+    // --batch: every stage carves o.batch more sessions like its own (same layer range and context), one per
+    // slot of the batch windows.  Before the expert cache is sized, so `--expert-cache auto` leaves them room.
+    // Recommend, never force: a count the engine cannot run is said and adjusted (or batching left off) - the
+    // engine still starts and serves one request at a time.
+    // --batch-mtp / SAGUARO_BATCH_MTP=1 (opt-in): a slot also verifies one MTP proposal per window.  Recommend, never
+    // force: when it cannot run it is said and left off (plain batching still starts); default off = exactly 0.1.39.
+    // With a layer split the slots' drafters live on the LAST stage's GPU (where the solo drafter, the head and the final
+    // residual rows are); the windows are the ones --batch runs, two rows per slot, through every stage.
+    // --batch-groups: given as a number or auto, or (0.1.41) auto by default for a layer split with --batch >= 2.  The
+    // pipelined slot groups run neither --batch-mtp's drafts nor the batch adaptive tier (--adapt-async 1), so when one of
+    // them is asked for and the groups were not given, the default is one group (batch_groups.hpp).  Evaluated again
+    // once the slots that fit are known, and BEFORE the --batch-mtp gate below, which must see the resolved number.
+    const bool piped_mtp_env = [] {
+        const char* v = std::getenv("SAGUARO_PIPED_MTP");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    const int piped_mtp_max = [] {
+        const char* v = std::getenv("SAGUARO_PIPED_MTP_MAX");
+        return v != nullptr && v[0] != '\0' ? std::atoi(v) : 2;
+    }();
+    const char* batch_mtp_env = std::getenv("SAGUARO_BATCH_MTP");
+    bool& batch_mtp = state_.batch_mtp = o.batch_mtp || (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0');
+    // SAGUARO_PIPED_MTP=1: the pipelined slot groups run --batch-mtp's drafts (it implies --batch-mtp on a layer split)
+    if (piped_mtp_env && !stages.empty()) batch_mtp = true;
+    // PLAN-solo-loop-removal step 3: one slot drafts too - a single-place install's slot answers with the drafts
+    // the solo loop's MTP gave it, so the move to --batch 1 does not trade drafting away.  (--serve: the slots are
+    // a serve path; a one-shot run with neither asks for nothing and hears nothing.)
+    if (o.batch >= 1 && o.serve) batch_mtp = true;   // the slots draft wherever the gate below lets them
+    // P4 item 1's third unit (PLAN-p4-unit-3; the map's M10, sched/'s first slice): the batch-group resolution
+    // (batch_groups_for, slots_in_windows - R31's pure half) moved to saguaro_qfn/sched/.  The struct is the explicit
+    // state the moved lambdas' [&] captures became: Options and the stages were this file's types when the struct
+    // landed (Options is strata::config's since the map's M1), so it carries
+    // the fields by reference - the same locals, the same order, the same live reads the capture had.
+    strata::sched::GroupPolicy group_policy{o.batch_groups_set, o.batch_groups_auto, o.batch_groups, o.batch,
+                                             o.adapt_async, (int) stages.size(), piped_mtp_env, batch_mtp};
+    if (batch_mtp) {
+        // (--pipeline-windows is already off with --batch slots)
+        const char* why = o.batch < 1 ? "it needs --batch 1 or more" : o.mtp.empty() ? "it needs --mtp"
+                        : o.spec < 2 ? "it needs --spec T (T >= 2)" : split_same
+                        ? "it needs each stage of a layer split on its own GPU"
+                        : !o.serve ? "it needs --serve" : nullptr;
+        // the groups it would run with (the default gives way to it: one group; a number or auto given pipelines)
+        if (why == nullptr && !stages.empty() && strata::sched::batch_groups_for(group_policy, true).groups > 1 && !piped_mtp_env)
+            why = strata::sched::batch_groups_for(group_policy, true).mtp_dropped
+                ? "a layer split with --batch pipelines the slots in groups by default and the pipelined groups run no slot "
+                  "drafts (4 streams on 2 GPUs: 25-30% faster than the serial MTP windows); --batch-groups 1 or "
+                  "SAGUARO_BATCH_MTP_SERIAL=1 keeps --batch-mtp with serial windows (fewer streams, or when prompts arrive "
+                  "rarely, it can be the faster choice)"
+                : "it does not combine with --batch-groups (pipelined slot groups) yet";
+        // (a layer split with helper-GPU expert caches or --remote-expert-opt has not been run with slot drafters)
+        if (why == nullptr && !stages.empty() && (remote_caches || o.remote_expert_opt))
+            why = "it is not run with helper expert caches on a layer split";
+        if (why != nullptr) {
+            std::fprintf(stderr, "saguaro generate: WARNING: --batch-mtp is off: %s\n", why);
+            batch_mtp = false;
+        }
+    }
+    std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>>& bslot_ss = state_.bslot_ss;
+    // batch-primary-device: which card stage k's slot session lives on - the one helper every slot path asks.
+    // Stage 0's slots back the main session's conversation (the serve answers in slots, PLAN-solo-loop-removal),
+    // and the main session is carved on the primary card - SAGUARO_PRIMARY_DEVICE, the engine's own device (the
+    // OnDevice on0 at the session's carve above) - so stage 0's slots are carved there too, not on the literal 0
+    // every slot path used: with a primary that is not 0 the carve, the per-card budgets, the syncs, the slot
+    // copies and init_slots all move to the primary together.  A layer split requires primary 0 (checked above),
+    // and every run without SAGUARO_PRIMARY_DEVICE keeps 0, so both are byte-identical to before.  The later
+    // stages' slots stay on their stage's card.
+    std::function<int(size_t)>& eslot_dev = state_.eslot_dev = [&](size_t k) { return k == 0 ? primary_device : stages[k - 1]->dev; };
+    if (o.batch != 0) {
+        const int cap = strata::kernels::kVerifyMaxT;
+        // the Mac build runs its slots on the decode window's (metal/src/engine/window.cpp), at most kMetalMaxSlots
+#if defined(SAGUARO_GPU_METAL)
+        const bool on_mac = true;
+#else
+        const bool on_mac = false;
+#endif
+        const char* off = strata::program::batch_gate::off_reason(on_mac, o.serve, o.batch, split_same);
+        if (off != nullptr && on_mac && o.serve && !split_same &&
+            o.batch > strata::program::batch_gate::kMetalMaxSlots) {
+            // REVIEW-RESULT cycle 2 finding 3: the Mac build's decode window runs kMetalMaxSlots slots beside the
+            // main conversation, so a --batch above that clamps to the cap the way slots_in_windows clamps above
+            // kVerifyMaxT - it is not turned off.  Turning it off met the new --serve-needs-batch exit with the
+            // engine refusing to start, where rc5's solo loop kept answering one at a time; the server's contract
+            // is "the engine warns and adjusts (recommend, never force)".  (split_same keeps the refusal: the
+            // review calls exit 2 defensible there, and a negative --batch likewise.)
+            std::fprintf(stderr, "saguaro generate: WARNING: --batch %d: the Mac build runs at most %d conversations "
+                                 "at once, so %d slots\n", o.batch, (int) strata::program::batch_gate::kMetalMaxSlots,
+                         (int) strata::program::batch_gate::kMetalMaxSlots);
+            o.batch = strata::program::batch_gate::kMetalMaxSlots;
+        } else if (off != nullptr) {
+            std::fprintf(stderr, "saguaro generate: WARNING: --batch %d is off: %s\n", o.batch, off);
+            o.batch = 0;
+        } else if (o.batch > cap && !batch_mtp) {
+            const int n = strata::sched::slots_in_windows(group_policy, o.batch);
+            if (n < o.batch) {
+                std::fprintf(stderr, "saguaro generate: WARNING: --batch %d: a batch window holds at most %d rows, so %d "
+                                     "slots\n", o.batch, cap, n);
+                o.batch = n;
+            }
+        }
+    }
+    // PLAN-solo-loop-removal step 4: the solo decode loop is gone - --serve answers in batch slots.  A serve run
+    // without slots (no --batch, or a --batch the gate turned off) has no way to answer a request: say so here
+    // rather than answer nothing.  (The server passes --batch 1 by default; a one-shot generate needs no slots.)
+    if (o.serve && o.batch == 0) {
+        std::fprintf(stderr, "saguaro generate: --serve needs --batch 1 or more: the main context's solo decode loop "
+                             "is gone; every request decodes in a batch slot (the server passes --batch 1 by default)\n");
+        return 2;
+    }
+    // --batch-groups auto: the pipeline needs one group per GPU stage to keep every card busy (4 x R9700, 8 clients:
+    // 90 tok/s in one group, 136 in 2, 166 in 4).  The most groups, at most one per stage, that divide the slots.
+    // The default (0.1.41: a layer split with --batch pipelines one group per stage; --batch-groups 1 opts out) gives
+    // way to --batch-mtp and --adapt-async 1, which need the serial windows: one group, said once.
+    int groups_said = 0;
+    // P4 item 1's fourth unit (PLAN-p4-unit-4; the map's M10, R31's auto-resolution): resolve_groups_auto moved to
+    // saguaro_qfn/sched/.  The struct is the explicit state the lambda's [&] captures became, built here - after the
+    // groups_said declaration (GroupPolicy is built earlier, before the latch exists, so the auto's state is its
+    // own struct); the references bind the same locals the capture had, seeing every later mutation.
+    const strata::sched::GroupsAutoState groups_auto{group_policy, batch_mtp, o.batch_groups, o.batch, groups_said};
+    if (o.batch > 0) strata::sched::resolve_groups_auto(groups_auto);
+    if (o.batch > 0 && o.batch_groups > 1 && (stages.empty() || o.batch % o.batch_groups != 0)) {
+        std::fprintf(stderr, "saguaro generate: WARNING: --batch-groups %d needs a layer split and to divide --batch %d; "
+                             "one group\n", o.batch_groups, o.batch);
+        o.batch_groups = 1;
+    }
+    // SAGUARO_KV_HOST_ELASTIC (P124e manager card test, 11-26): the slots' host K/V is now the slots' OWN rule,
+    // separate from the VRAM one made below - under --serve every batch slot and its drafter pins the small start
+    // at load and grows with its conversation, whatever --max-context says and whatever the VRAM ring does.
+    // Without --serve the slots keep today's pinned-whole copies (the CLI path is byte-identical).
+    strata::core::qsa_set_host_elastic_slots(o.serve && o.batch > 0);
+    uint64_t slot_bytes0 = 0, slot_budget0 = 0;   // CUDA0's: each slot session's carve, and the elastic slots' budget
+    // batch-slots-regrow (PLAN-batch-slots-regrow): what --batch asked for, and whether the load's
+    // shortfall was the memory's (the carves' refusing and the slot budget's running out - OWED, placed
+    // late by the book down where the serve loop's state exists) or the window's (slots_in_windows'
+    // clamp - the window's rows-per-group limit, NOT the memory's, and NOT owed).  Both are read once
+    // there; the book is fed there, not here (the debt outlives this block, the book does not).
+    int& batch_wanted0 = state_.batch_wanted0 = 0;
+    bool& window_clamped = state_.window_clamped = false;
+    if (o.batch > 0) {
+        batch_wanted0 = o.batch;
+        bslot_ss.resize(1 + stages.size());
+        // SAGUARO_BATCH_SLOT_RECLAIM (read once; off by default until the manager card A/B - Strata PR 8765): the
+        // slot sessions that are NOT kept - the ones a later stage could not carve, the ones a batch window holds
+        // fewer of, the ones a --batch that never got two slots - hand their carve back now, so the expert cache,
+        // which opens after this, holds it instead (Strata: a 12 GB card at 256K got the 3 GiB back, 2251 experts
+        // in VRAM instead of 502, 65 -> 122 tok/s).  The SessionState does not own its carve (session_init carves
+        // a caller's base), so dropping a session without its carve strands the VRAM.  Off, every drop keeps
+        // today's behaviour byte for byte.  (Strata's rope-table rebuild after the free has no shape here: a slot
+        // session borrows the stage session's RoPE table - session_init's share_rope, owns_rope stays false.)
+        const bool batch_slot_reclaim = [] {
+            const char* v = std::getenv("SAGUARO_BATCH_SLOT_RECLAIM");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        std::vector<std::vector<void*>> slot_buf(bslot_ss.size());   // each session's VRAM, which the session does not own
+        std::vector<uint64_t> slot_buf_bytes(bslot_ss.size(), 0);   // every slot of a stage carves the same bytes
+        uint64_t reclaim_bytes = 0;
+        size_t reclaim_n = 0;
+        auto slot_drop = [&](size_t k, size_t keep) {   // stage k keeps its first `keep` sessions; the rest's carves go
+            if (!batch_slot_reclaim) return;
+            const strata::core::OnDevice on_k(eslot_dev(k));
+            for (size_t b = keep; b < slot_buf[k].size(); ++b) {
+                reclaim_bytes += slot_buf_bytes[k];
+                ++reclaim_n;
+#if defined(SAGUARO_GPU_METAL)
+                if (slot_buf[k][b] != nullptr) munmap(slot_buf[k][b], slot_buf_bytes[k]);
+#else
+                (void) cudaFree(slot_buf[k][b]);
+#endif
+            }
+            slot_buf[k].resize(keep);
+        };
+        // PLAN-p40-slot-budget-order step 1: SAGUARO_ELASTIC_IDLE's shrink of the slot budget made at load is only
+        // sound when the give path (SAGUARO_ELASTIC_SLOTS_GIVE) will run to fill it back as the slots grow.  Without
+        // give-back the cache holds the rest forever, and the top-up below (the "SAGUARO_ELASTIC_IDLE needs
+        // SAGUARO_ELASTIC_SLOTS_GIVE" WARNING) makes the budget up out of the VRAM the verify windows need - Paul's
+        // P40: budget 124 MiB at load, the top-up ate the last free VRAM, the first request's window graph
+        // instantiate OOM'd at 2 MiB free.  Decide now, from what the load knows, with the give decision's own
+        // conditions (slot_budget_order.hpp): without give-back the budget stays whole and the expert cache is sized
+        // around it.  A no-op where the give runs (the shrink stands exactly as it was).
+        strata::program::slot_budget_order::GiveOrder give_order;
+        std::string give_order_why;
+        bool give_order_ok = false;
+        {
+            // the cache's shape at its open below: --vram-elastic's segments (the same downgrade the cache's open
+            // applies: serve, one GPU, no helper caches, a segment of at least 64 MiB, NVIDIA), and the VMM of every
+            // card a cache opens on (the primary's - xcache opens on the engine's own thread - and the stages')
+            bool segmented = o.vram_elastic && o.serve && !multi_gpu && !remote_caches && o.vram_segment_mib >= 64;
+#if defined(SAGUARO_USE_HIP)
+            segmented = false;   // a segmented expert cache is NVIDIA-only for now (expert_cache.cpp)
+#endif
+            bool vmm_every = strata::core::vmm_available(primary_device);
+            for (const auto& st : stages) vmm_every = vmm_every && strata::core::vmm_available(st->dev);
+            give_order.give_env = elastic_give_env();
+            give_order.adapt_async = o.adapt_async != 0;
+            give_order.prefill_head_alias = o.prefill_head_alias;
+            give_order.cache_segmented = segmented;
+            give_order.vmm_every_card = vmm_every;
+            give_order.no_pool = o.no_pool;
+            give_order.no_capture = o.no_capture;
+            give_order.no_token_graph = o.no_token_graph;
+            give_order.dump_layers = !o.dump_layers.empty();
+            give_order.dump_halves = !o.dump_halves.empty();
+            give_order.profile_empty = profile.empty();
+            give_order.cache_empty = o.expert_cache == 0;
+            // p40-g4-diag: the give path lends the encoder the segments' room (VLEND) and backs the slots' K/V too
+            if (strata::program::slot_budget_order::segments_yield(give_order, elastic_slots_mode() == 2)) {
+                std::fprintf(stderr, "saguaro generate: --vram-elastic yields to SAGUARO_ELASTIC_SLOTS_GIVE: the expert "
+                                     "cache opens in VMM and the give path lends the picture encoder its room "
+                                     "(VLEND); the VRAM command is not answered\n");
+                o.vram_elastic = false;
+                give_order.cache_segmented = false;
+            }
+            if (elastic_idle_env())
+                give_order_ok = strata::program::slot_budget_order::give_runs(give_order, give_order_why);
+        }
+        int fit = o.batch;   // the slots every stage could carve
+        for (size_t k = 0; k < bslot_ss.size(); ++k) {
+            const int dev = eslot_dev(k);   // batch-primary-device: stage 0's slots carve on the primary's card
+            const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
+            const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
+            const strata::core::OnDevice on_k(dev);
+            // SAGUARO_ELASTIC_SLOTS: 1 = only the sequence state, the stage session's RoPE table; 2 = and elastic arrays
+            const strata::core::SessionState& stage_ss = k == 0 ? ss : stages[k - 1]->ss;
+            const strata::core::QsaState* rope =
+                g.n_qsa_layers() > 0 ? &stage_ss.qsa_states[stage_ss.qsa_primary()] : nullptr;
+            const int slot_kind = elastic_slots_mode() == 0 ? 0
+                                : elastic_slots_mode() == 2 && strata::core::vmm_available(dev) ? 2 : 1;
+            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, slot_kind);
+            slot_buf_bytes[k] = bytes;
+            for (int b = 0; b < fit; ++b) {
+                auto u = std::make_unique<strata::core::SessionState>();
+                void* buf = nullptr;
+                cudaError_t slot_alloc;
+                {   // P124e (round 5, manager card): accounted by name, merged across the slots
+                    const strata::core::DeviceNote dn("each --batch slot's session state (one carve, merged over the slots)", bytes);
+                    // MU-7 (saguaro_qfn/core/host_residency.hpp): the decode window holds each slot's K/V and state, so
+                    // under "weights mapped, own residency" - and for today's Metal build - the carve is untouched
+                    // address space; CUDA/HIP take the routed cudaMalloc, byte for byte as before.
+                    slot_alloc = strata::core::carve_session_state(spec, bytes, &buf);
+                }
+                if (slot_alloc != cudaSuccess ||
+                    strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi, slot_kind, rope) == 0) {
+                    (void) cudaGetLastError();
+#if defined(SAGUARO_GPU_METAL)
+                    if (buf != nullptr) munmap(buf, bytes);
+#else
+                    if (buf != nullptr) {
+                        // MU-7: the declaration's carve is untouched address space, given back as such
+                        if (spec.weights_mapped_own_residency) strata::core::release_untouched_carve(buf, bytes);
+                        else (void) cudaFree(buf);
+                    }
+#endif
+                    size_t fb = 0, tb = 0;
+                    cudaMemGetInfo(&fb, &tb);
+                    std::fprintf(stderr, "saguaro generate: WARNING: --batch %d: slot %d's session does not fit on %s "
+                                         "(%.2f GiB each, %.2f GiB free); %d slot%s\n", o.batch, b,
+                                 backend_device_name(dev).c_str(),
+                                 (double) bytes / 1073741824.0, (double) fb / 1073741824.0, b, b == 1 ? "" : "s");
+                    fit = b;
+                    break;
+                }
+                if (slot_kind == 0) strata::core::session_zero(*u, g, nullptr, nullptr);
+                bslot_ss[k].push_back(std::move(u));
+                slot_buf[k].push_back(buf);
+            }
+            uint64_t budget = 0, reserved = 0;
+            const bool elastic = !bslot_ss[k].empty() && bslot_ss[k][0]->slot_cells >= 0;
+            if (elastic) {
+                // the budget the slots grow into, made now: the expert cache is sized around it
+                for (auto& u : bslot_ss[k]) reserved += strata::core::session_slot_reserved(*u);
+                const uint64_t full =
+                    std::min<uint64_t>((uint64_t) 1024 << 20, reserved);
+                uint64_t want = full;
+                if (elastic_idle_env()) {   // SAGUARO_ELASTIC_IDLE: the first cells and a spare; the expert cache holds the rest
+                    // PLAN-p40-slot-budget-order step 1: only when the give path will run (decided above, from the
+                    // load's own knowledge) - without give-back the budget stays whole and the cache is sized around it
+                    if (give_order_ok) {
+                        uint64_t first = 0;
+                        for (auto& u : bslot_ss[k])
+                            first += (uint64_t) strata::core::session_slot_need(*u, 1) * strata::core::vmm_granularity(dev);
+                        want = std::min<uint64_t>(full, first + ((uint64_t) elastic_slots_env("SAGUARO_ELASTIC_IDLE_SPARE_MIB", 64) << 20));
+                        std::fprintf(stderr, "saguaro generate: SAGUARO_ELASTIC_IDLE: CUDA%d's slot budget is %.0f MiB at load "
+                                             "instead of %.0f MiB; the expert cache holds the rest until the slots need it\n",
+                                     dev, (double) want / 1048576.0, (double) full / 1048576.0);
+                    } else {
+                        std::fprintf(stderr, "saguaro generate: SAGUARO_ELASTIC_IDLE is not taken at load on CUDA%d: %s; "
+                                             "the slot budget stays at %.0f MiB and the expert cache is sized around it "
+                                             "(without a give path to fill it back, making the budget up later would eat "
+                                             "the VRAM the verify windows need)\n",
+                                     dev, give_order_why.c_str(), (double) full / 1048576.0);
+                    }
+                }
+                budget = strata::core::qsa_slot_budget_add(dev, want);
+                for (size_t b = 0; b < bslot_ss[k].size(); ++b)
+                    if (!strata::core::session_slot_fit(*bslot_ss[k][b], 1, false)) {
+                        std::fprintf(stderr, "saguaro generate: WARNING: --batch %d: elastic slot %zu has no budget left "
+                                             "on CUDA%d; %zu slot%s\n", o.batch, b, dev, b, b == 1 ? "" : "s");
+                        fit = std::min(fit, (int) b);
+                        bslot_ss[k].resize(b);
+                        slot_drop(k, b);
+                        break;
+                    }
+            }
+            if (slot_kind != 0)
+                for (auto& u : bslot_ss[k]) strata::core::session_zero(*u, g, nullptr, nullptr);
+            strata::core::device_sync();
+            if (k == 0) { slot_bytes0 = bytes; slot_budget0 = budget; }
+            size_t fb = 0, tb = 0;
+            cudaMemGetInfo(&fb, &tb);
+            std::fprintf(stderr, "saguaro generate: --batch: %d slot sessions on %s (%.2f GiB each); %.2f GiB free\n",
+                         (int) bslot_ss[k].size(), backend_device_name(dev).c_str(),
+                         (double) bytes / 1073741824.0, (double) fb / 1073741824.0);
+            if (elastic) {
+                uint64_t backed = 0, bt = 0, bf = 0;
+                for (auto& u : bslot_ss[k]) backed += strata::core::session_slot_backed(*u);
+                strata::core::qsa_slot_budget(dev, bt, bf);
+                const double n = (double) std::max<size_t>(bslot_ss[k].size(), 1);
+                std::fprintf(stderr, "saguaro generate: elastic slots on CUDA%d: per slot %.1f MiB carved + %.1f MiB "
+                                     "reserved, %.1f MiB backed; budget %.0f MiB, %.0f MiB of it free\n", dev,
+                             (double) bytes / 1048576.0, (double) reserved / n / 1048576.0,
+                             (double) backed / n / 1048576.0, (double) bt / 1048576.0, (double) bf / 1048576.0);
+            } else if (slot_kind != 0) {
+                std::fprintf(stderr, "saguaro generate: lean slots on %s (sequence state only, the stage's RoPE "
+                                     "table%s)\n", backend_device_name(dev).c_str(),
+                             elastic_slots_mode() == 2 ? "; no VMM on this device" : "");
+            }
+        }
+        for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
+        for (size_t k = 0; k < bslot_ss.size(); ++k) if ((int) slot_buf[k].size() > fit) slot_drop(k, (size_t) fit);
+        // PLAN-solo-loop-removal step 3: --batch 1 is a mode of its own - one slot answers every request in turn -
+        // so the carve is off only when not ONE session fits (the old `fit < 2` kept the pre-step-3 assumption that
+        // batch needs two slots and turned the server's default --batch 1 off; the --serve check above runs BEFORE
+        // this carve, so the engine then started with zero slots and answered nothing - REVIEW-RESULT cycle 2
+        // finding 1).  The serve re-check below closes the ordering hole for the not-one-fits case as well.
+        if (fit < 1) {
+            std::fprintf(stderr, "saguaro generate: WARNING: --batch is off: not one slot session fits (a smaller "
+                                 "--max-context or KV streaming, --kv-resident, makes them smaller)\n");
+            for (size_t k = 0; k < bslot_ss.size(); ++k) slot_drop(k, 0);
+            bslot_ss.clear();
+            o.batch = 0;
+            // REVIEW-RESULT cycle 3 finding 1: the --serve check above ran before this carve, so a serve run whose
+            // card cannot hold one slot session reached READY with zero slots and answered nothing (a regression
+            // against rc5, which answered that config through its solo loop).  Refuse to start instead, with the
+            // same message the check above gives.
+            if (o.serve) {
+                std::fprintf(stderr, "saguaro generate: --serve needs --batch 1 or more: the main context's solo decode loop "
+                                     "is gone; every request decodes in a batch slot (the server passes --batch 1 by default)\n");
+                return 2;
+            }
+        } else {
+            const int n = strata::sched::slots_in_windows(group_policy, fit);   // (the slots that fit are held to kVerifyMaxT rows per group too)
+            if (n < fit) {
+                std::fprintf(stderr, "saguaro generate: WARNING: --batch: %d slot sessions fit, and a batch window holds "
+                                     "at most %d rows, so %d slots\n", fit, (int) strata::kernels::kVerifyMaxT, n);
+                for (auto& v : bslot_ss) v.resize((size_t) n);
+                for (size_t k = 0; k < bslot_ss.size(); ++k) if ((int) slot_buf[k].size() > n) slot_drop(k, (size_t) n);
+                fit = n;
+                window_clamped = true;   // (batch-slots-regrow: the clamp is the window's limit, not the memory's -
+                                         //  the clamped slots are not owed, and the book is fed nothing below)
+            }
+            o.batch = fit;
+            strata::sched::resolve_groups_auto(groups_auto);   // (the slots that fit may not be the ones asked for)
+            // the caches open after this: in VMM, so each can hand whole chunks to its card's slot budget
+            if (elastic_give_env() && elastic_slots_mode() == 2) strata::core::ExpertCache::set_vmm(true);
+            if (o.batch_groups > 1 && o.batch % o.batch_groups != 0) o.batch_groups = 1;
+            // the sessions' memory is the expert cache's: say what it costs (docs/BATCHING.md has the measured trade)
+            std::fprintf(stderr, "saguaro generate: --batch %d: the slot sessions take %.2f GiB of %s on %s that the "
+                                 "expert cache would otherwise hold\n", o.batch,
+                         (double) (slot_bytes0 * o.batch + slot_budget0) / 1073741824.0,
+                         backend_mem_word(), backend_device_name(0).c_str());
+        }
+        if (reclaim_n > 0)   // (SAGUARO_BATCH_SLOT_RECLAIM: the switch is on and sessions were dropped)
+            std::fprintf(stderr, "saguaro generate: SAGUARO_BATCH_SLOT_RECLAIM: %zu slot session%s not kept, %.2f GiB "
+                                 "of %s free for the expert cache\n", reclaim_n, reclaim_n == 1 ? "" : "s",
+                         (double) reclaim_bytes / 1073741824.0, backend_mem_word());
+    }
+
+    // the slots in groups that follow each other through the cards of a layer split; otherwise all of them are one group
+    const bool& grouped = state_.grouped = o.batch > 0 && o.batch_groups > 1 && !stages.empty();
+    const int& n_groups = state_.n_groups = grouped ? o.batch_groups : 1;
+    // the MTP's window of a conversation alone: its token and --mtp-max-t - 1 drafts
+    const int solo_s_mtp = std::min(o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec,
+                                    strata::kernels::kVerifyMaxT);
+    // drafts of each slot that decodes beside others (SAGUARO_PIPED_MTP_DRAFTS; default: --spec - 1 in groups, 1 in one)
+    const int pm_drafts = !batch_mtp ? 0 : [&] {
+        const char* v = std::getenv("SAGUARO_PIPED_MTP_DRAFTS");
+        const int d = v != nullptr && v[0] != '\0' ? std::atoi(v) : grouped ? o.spec - 1 : 1;
+        return std::max(1, std::min(d, std::max(o.spec - 1, 1)));
+    }();
+    // SAGUARO_FAST_LANE (needs --batch-mtp; on by default with one group): a read of at most SAGUARO_FAST_LANE_MAX (96)
+    // tokens goes through its group's windows, its prompt tokens as rows that are all kept (fast_lane.hpp); a group's
+    // hand-off rows are then a whole window's
+    const int64_t& fast_lane_max = state_.fast_lane_max = [&]() -> int64_t {
+        const char* v = std::getenv("SAGUARO_FAST_LANE");
+        if (v != nullptr ? std::atoi(v) == 0 : grouped) return 0;
+        if (!batch_mtp) {
+            if (v != nullptr) std::fprintf(stderr, "saguaro generate: SAGUARO_FAST_LANE needs --batch-mtp: off\n");
+            return 0;
+        }
+        const char* m = std::getenv("SAGUARO_FAST_LANE_MAX");
+        return m != nullptr ? (int64_t) std::max(0, std::atoi(m)) : (int64_t) 96;
+    }();
+    // the rows of a group's window
+    const int& pm_group_rows = state_.pm_group_rows = !grouped || fast_lane_max > 0 ? (int) strata::kernels::kVerifyMaxT
+                              : std::max(strata::program::batch_groups::piped_mtp_group_rows(
+                                             o.batch / n_groups, pm_drafts, strata::kernels::kVerifyMaxT),
+                                         batch_mtp ? std::min(o.spec, (int) strata::kernels::kVerifyMaxT) : 1);
+    // settings.spec_pipe (1.3.11's window ahead, was SAGUARO_SPEC_PIPE): a conversation alone on a layer
+    // split over two cards.  While its window runs on the second card the first one runs the next, made of
+    // guesses that suppose every row of it right; a wrong guess is taken back.  (settings-1311-env-to-toml:
+    // the reads are the config's "settings" block now - o.settings.switches, published into the kernel
+    // readers' store at load; the schema's ranges are the clamps' bounds and the engine still clamps.)
+    const auto& sw = o.settings.switches;
+    const bool spec_pipe_on = sw.spec_pipe;
+    const bool& spec_pipe = state_.spec_pipe = spec_pipe_on && grouped && batch_mtp && n_groups == 2 && stages.size() == 1;
+    const int& spec_rows = state_.spec_rows = std::clamp((int) sw.spec_pipe_rows, 2, (int) strata::kernels::kVerifyMaxT);
+    const int& spec_chain = state_.spec_chain = std::clamp((int) sw.spec_pipe_chain, 1, (int) strata::kernels::kVerifyMaxT - 1);
+    const float& spec_gate = state_.spec_gate = (float) sw.spec_pipe_gate;
+    const int& spec_copy_rows = state_.spec_copy_rows = std::clamp((int) sw.spec_pipe_copy_rows, 2, (int) strata::kernels::kVerifyMaxT);
+    const int& spec_copy = state_.spec_copy = (int) sw.spec_pipe_copy;   // the shortest match whose text is guessed from (0: never)
+    // spec_pipe_adapt (0: off): below a draft acceptance of x (its running mean), the window ahead takes
+    // spec_pipe_rows_lo rows at spec_pipe_gate_lo - short and often where the drafts are often wrong
+    const float& spec_adapt = state_.spec_adapt = (float) sw.spec_pipe_adapt;
+    const int& spec_rows_lo = state_.spec_rows_lo = std::clamp((int) sw.spec_pipe_rows_lo, 2, (int) strata::kernels::kVerifyMaxT);
+    const float& spec_gate_lo = state_.spec_gate_lo = (float) sw.spec_pipe_gate_lo;
+    // The startup line (the card test's proof it ran, the route window's shape): ACTIVE when the window ahead runs,
+    // else spec_pipe = true says which gate refuses it - one reason each, in the order the gates run above.
+    if (spec_pipe_on) {
+        if (spec_pipe)
+            std::fprintf(stderr, "saguaro generate: spec_pipe: ACTIVE - a conversation alone on the two-card "
+                                 "layer split: the next window starts on the first card from the MTP drafts (or copied "
+                                 "text) while the second card finishes the current one; a wrong guess is rolled back "
+                                 "(the verdict gates every row, so the tokens are the same)\n");
+        else
+            std::fprintf(stderr, "saguaro generate: spec_pipe is on but not taken - %s\n",
+                         !grouped ? "the batch is not grouped over cards (it needs --batch 2 or more in more than "
+                                     "one group: the layer split)"
+                         : !batch_mtp ? "--batch-mtp is off (the window ahead is made of MTP drafts)"
+                         : n_groups != 2 ? "the split has more than two groups (the patch handles two cards today)"
+                         : stages.size() != 1 ? "the split runs over several stage pairs (it needs exactly one)"
+                                              : "an unknown gate");
+    }
+    // what a decode window may carry (window_plan.hpp)
+    strata::program::window_plan::Limits& plan_limits = state_.plan_limits.emplace();
+    plan_limits.rows = pm_group_rows;
+    plan_limits.max_context = o.max_context;
+    if (batch_mtp) {
+        plan_limits.mtp_alone = solo_s_mtp - 1;
+        plan_limits.mtp_shared = pm_drafts;
+        plan_limits.mtp_active_max = piped_mtp_max;
+        plan_limits.copy_drafts = o.suffix_draft > 0 ? std::min(o.spec, (int) strata::kernels::kVerifyMaxT) - 1 : 0;
+        plan_limits.copy_active_max = 1;
+        // SAGUARO_SFX_SKIP=1 (default off; Basalt #2403's port): a round whose prompt lookup holds a long reliable
+        // match (SuffixDrafter::replaces_launch) skips the slot's next MTP drafter launch, and the lookup carries
+        // the window instead (window_plan's sfx_skip).  Verification is exact for any window size, so the greedy
+        // tokens are identical on vs off - it moves speed only (the skip's own shape: Basalt measured 87-93% of
+        // windows skipped on copy-heavy traffic).  Needs --suffix-draft's copy drafts to carry the window.
+        plan_limits.sfx_skip = plan_limits.copy_drafts > 0 &&
+                               [] { const char* v = std::getenv("SAGUARO_SFX_SKIP"); return v != nullptr && std::atoi(v) == 1; }()
+                                   ? 1
+                                   : 0;
+        // rank-share-141 (SCHED-6's step-level share; the switch SAGUARO_RANK_SHARE, default off): between answers
+        // that are being written, a higher rank gets a larger share of the speed - the decode windows' draft depth
+        // follows the rank weight (window_plan's plan's stretch) and the starvation guard bounds the idle-time
+        // pause.  Off, the windows' steps are today's, whatever the ranks.
+        plan_limits.rank_share =
+            [] { const char* v = std::getenv("SAGUARO_RANK_SHARE"); return v != nullptr && std::atoi(v) == 1; }()
+                ? 1
+                : 0;
+    }
+    if (plan_limits.rank_share)
+        std::fprintf(stderr, "saguaro generate: SAGUARO_RANK_SHARE: the decode windows' draft depth follows the rank "
+                             "weight (w(r) = 2^((r-5)/2)) while answers share the card; a slot never sits out past "
+                             "8 steps\n");
+    if (batch_mtp && o.batch > 0)
+        std::fprintf(stderr, "saguaro generate: --batch-mtp: %d group%s of %d slots: up to %d drafts for a conversation alone, %d each "
+                             "beside others (SAGUARO_PIPED_MTP_DRAFTS) while at most %d decode (SAGUARO_PIPED_MTP_MAX), windows of "
+                             "up to %d rows\n", n_groups, n_groups == 1 ? "" : "s", o.batch / n_groups, plan_limits.mtp_alone,
+                     pm_drafts, piped_mtp_max, pm_group_rows);
+    if (fast_lane_max > 0)
+        std::fprintf(stderr, "saguaro generate: SAGUARO_FAST_LANE: a read of at most %lld tokens goes through "
+                             "its group's windows, %d rows a window (SAGUARO_FAST_LANE_MAX)\n", (long long) fast_lane_max,
+                     pm_group_rows);
+    // Context-aware fast-lane limit (read-stall fallback, 11-19): the prompt path pays a cost per read that grows with
+    // the conversation (its K/V staging brings the whole prefix back layer by layer) while the lane reads rows between
+    // the windows.  Where the prompt path's measured fixed cost at this context exceeds what the same read would take
+    // on the lane (rows x the lane's measured ms per row), the lane is the faster way even past SAGUARO_FAST_LANE_MAX:
+    // a per-decision rule, logged, the plain limit never edited.  SAGUARO_FAST_LANE_ADAPTIVE=0: off;
+    // SAGUARO_FAST_LANE_MAX_ROWS: the cap of the extension (default 2048 rows).
+    static const bool fl_adaptive = [] {
+        const char* v = std::getenv("SAGUARO_FAST_LANE_ADAPTIVE");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    static const int64_t fl_adaptive_max = [] {
+        const char* v = std::getenv("SAGUARO_FAST_LANE_MAX_ROWS");
+        return v != nullptr ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 2048;
+    }();
+    double& fl_lane_row_ms = state_.fl_lane_row_ms = 0.0;   // EWMA of a lane read's ms per row (lane ends; serve thread)
+    std::map<int64_t, std::pair<double, int64_t>>& fl_fixed_ms = state_.fl_fixed_ms;   // 64K context -> (EWMA prompt-path fixed ms, samples)
+    // Secure MTP's CUDA0 allocations before the large host arena is registered with both CUDA contexts.
+    // In particular WDDM can refuse the draft weights after mapping tens of GiB of host pages.
+    strata::core::MtpDrafter& mtp = state_.mtp.emplace();
+#if defined(SAGUARO_HAVE_DFLASH2)
+    strata::core::Dflash2Drafter& df2 = state_.df2.emplace();   // --draft dflash2 (CLI spec loop only)
+    bool& use_df2 = state_.use_df2 = false;
+    strata::core::DmtpDrafter& dm = state_.dm.emplace();       // --draft dmtp (Qwen4; CLI spec loop)
+    bool& use_dm = state_.use_dm = false;
+#endif
+    // the draft layer's geometry (the canonical model's MTP head), `static` because MtpDrafter keeps a reference; the batch
+    // slots' draft-KV copies use this one too
+    static strata::core::ModelGeometry draft_geometry = strata::core::kCompiledGeometry;   // (Flash-Next: the default)
+    draft_geometry.idx_key_dim = g.idx_key_dim;   // the trunk's indexer (Qwen4: 256 wide); the rest canonical
+    draft_geometry.idx_q_heads = g.idx_q_heads;
+    std::vector<std::unique_ptr<strata::core::MtpDrafter>>& slot_mtp = state_.slot_mtp;
+    // SAGUARO_MTP_DRAFT_PASSES (default off): a batch round's MTP drafts run in passes over the drafting slots
+    // (MtpPassRunner - mtp_pass.hpp's rules; the runner's own refusals send a window slot by slot) instead of one
+    // weight re-read per slot a round.  The runner is set up beside the slot drafters' graphs; with the switch off
+    // it is never touched and the path is byte-for-byte the per-slot one.
+    static const bool mtp_passes_on = [] {
+        const char* v = std::getenv("SAGUARO_MTP_DRAFT_PASSES");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    strata::core::MtpPassRunner& mtp_pass_runner = state_.mtp_pass_runner.emplace();
+    bool& mtp_pass_ok = state_.mtp_pass_ok = false;               // the runner is set up (the switch on and its setup succeeded); false: every round goes slot by slot
+    bool& mtp_pass_why_logged = state_.mtp_pass_why_logged = false;       // the per-slot fallback's first reason, logged once
+    bool& mtp_pass_refused_logged = state_.mtp_pass_refused_logged = false;   // a refused pass launch (the round ended short), logged once
+    // The pass runner's idle where the slot drafters' idle is checked before a new round or a K/V save/restore:
+    // a round's last K/V writes land on the runner's own stream, which the slot drafters' idle does not cover.
+    // Off (or never set up): true without touching the runner.
+    std::function<bool(std::string&)>& mtp_pass_idle = state_.mtp_pass_idle = [&](std::string& e) {
+        return !mtp_passes_on || mtp_pass_runner.idle(e);
+    };
+    if (!o.mtp.empty()) {
+        if (o.spec < 2) {
+            std::fprintf(stderr, "saguaro generate: --mtp is ignored without --spec T (T >= 2)\n");
+            o.mtp.clear();
+        }
+        if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
+        mtp.set_hnorm_per_stream(o.mtp_hnorm_stream);   // --mtp-hnorm stream (opt-in), before any capture
+        mtp.set_q4(o.mtp_q4 == "all" || o.mtp_q4 == "proj", o.mtp_q4 == "all" || o.mtp_q4 == "head");   // before load
+        if (!o.mtp_draft_vocab.empty()) mtp.set_draft_vocab(o.mtp_draft_vocab);
+        // the draft layer is the canonical model's MTP head (512 experts) even when the target is pruned,
+        // so it always sees the canonical geometry; `static` because MtpDrafter keeps a reference
+        // with a layer split across GPUs the drafter reads the last stage's residual: it lives on that device
+        const strata::core::OnDevice on_mtp(last_st && !mtp_first ? last_st->dev : -1);
+        // --pipeline-windows 2: 8 rows (the chain runs on past the window in flight: its drafts, its bonus token and
+        // the next window's drafts), and the round/step graphs carry the forcing kernel
+        // burst-b1: the MTP's window never passes kVerifyMaxT whatever --spec says (mtp.load refuses more);
+        // the wide window is the lookup's (S below), not the MTP's
+        const int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyMaxT
+                                                  : std::min(o.spec, strata::kernels::kVerifyMaxT);
+        if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
+        if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "saguaro generate: %s%s\n", err.c_str(), vram_free_note().c_str()); return 1; }
+        mtp.set_ple_session(&ss);
+        if (mtp.kv_state().host_elastic >= 0)   // SAGUARO_KV_HOST_ELASTIC: the solo drafter's copy follows its session
+            (last_st && !mtp_first ? last_st->ss : ss).host_follow = &mtp.kv_state();
+#if defined(SAGUARO_HAVE_DFLASH2)
+        if (o.draft == "dflash2") {
+            const char* why = o.mtp.empty() ? "it needs --mtp (the fallback) and --spec 2 or more"
+                              : !native_pack ? "it needs a native pack"
+                              : multi_gpu || o.batch > 0 || o.serve ? "it is for one card and the CLI run (not --serve, --batch or a layer split) in this build"
+                              : o.draft_model.empty() ? "it needs --draft-model PACK (tools/dflash2_pack.py)" : nullptr;
+            if (why == nullptr) {
+                // Strata #9240 (upstream-bugs-1211): the drafter loads where the verifier's taps are - the primary
+                // device - not on device 0.  A SAGUARO_PRIMARY_DEVICE != 0 run put the pack and the drafter's
+                // buffers on CUDA0 while df2.prepare(ver.tap_dev()) hands it the primary's taps: the drafter read
+                // them across devices, an access violation right after the first verify window.  Unset primary = 0,
+                // so the default and the one-card path are unchanged; a layer split with a non-zero primary is
+                // refused above and DFlash2 is refused on a split, so this is the one-card path.
+                if (df2.load(o.draft_model, primary_device, err)) {
+                    use_df2 = true;
+                    // Per card class, from the measured A/Bs (notes-dflash2-p1.md): on Strix Halo a window of 5 is the agent-safe pick (cap 6 ties on
+                    // agent prompts); a 12 GB NVIDIA card is slower with DFlash2 than with the MTP at every cap but code, which only the user can know.
+                    // Recommend, never force: the window is capped for the card unless --draft-cap says otherwise, and a small NVIDIA card gets one plain line.
+                    // (#9240 too: the card class is the one the drafter runs on - the primary.)
+                    cudaDeviceProp dp{};
+                    if (cudaGetDeviceProperties(&dp, primary_device) == cudaSuccess) {
+#if defined(SAGUARO_USE_HIP)
+                        const bool uma = strata::kernels::gfx_arch_is_gfx1151(dp.gcnArchName);
+#else
+                        const bool uma = false;
+#endif
+#if defined(SAGUARO_USE_HIP)
+                        const int cc_major = 0;
+#else
+                        const int cc_major = dp.major;
+#endif
+                        int cap = o.draft_cap > 0 ? o.draft_cap : strata::core::dflash2_auto_cap(uma, cc_major);
+#if defined(SAGUARO_USE_HIP)
+                        {   // 9169: gfx12 (RDNA4, the RX 9070 / 9060) - a full window is disproportionately costly there,
+                            // so cap 4 and prune at 0.10 are the measured bit-exact picks (REPORT-up-strata-1211.md batch 2);
+                            // dflash2_auto_cap gives gfx12 no cap today (cc_major is 0 on HIP).  A layer split is refused for
+                            // DFlash2 and this is the one-card path.  SAGUARO_GFX12_DEFAULTS=0, or an explicit --draft-cap /
+                            // --draft-conf, keeps the given policy.
+                            const char* g12off = std::getenv("SAGUARO_GFX12_DEFAULTS");
+                            if (strata::kernels::gfx_arch_is_gfx12(dp.gcnArchName) && (g12off == nullptr || g12off[0] != '0')) {
+                                if (o.draft_cap == 0 && cap == 0) cap = 4;
+                                if (o.draft_conf == 0.0) {
+                                    o.draft_conf = 0.10;
+                                    std::fprintf(stderr, "saguaro generate: --draft dflash2: gfx12 (RDNA4) prunes the window at a draft "
+                                                         "confidence of 0.10 (SAGUARO_GFX12_DEFAULTS=0 or --draft-conf keeps your own)\n");
+                                }
+                            }
+                        }
+#endif
+                        if (cap > 0 && o.spec > cap) {
+                            std::fprintf(stderr, "saguaro generate: --draft dflash2: windows capped at %d tokens (%s; --draft-cap N changes it)\n", cap,
+                                         o.draft_cap > 0 ? "as asked" : "the width measured best on this card");
+                            o.spec = cap;
+                        }
+#if !defined(SAGUARO_USE_HIP)
+                        if (o.draft_cap == 0 && strata::core::dflash2_small_nvidia(true, dp.totalGlobalMem))
+                            std::fprintf(stderr, "saguaro generate: --draft dflash2: on a 12 GB NVIDIA card the MTP drafter was faster in most measurements "
+                                                 "(code prompts at a window of 6 gained 3%%); continuing as asked\n");
+#endif
+                    }
+                } else {
+                    std::fprintf(stderr, "%s", strata::spec::df2_vram_note(err).c_str());
+                }
+            } else {
+                std::fprintf(stderr, "saguaro generate: --draft dflash2 is off: %s; the MTP drafts instead\n", why);
+            }
+        }
+        if (o.draft == "dmtp") {
+            const char* why = o.mtp.empty() ? "it needs --mtp (it continues the MTP's first draft) and --spec 2 or more"
+                              : !native_pack ? "it needs a native pack"
+                              : o.batch > 0 || o.pipeline_windows > 0 ? "it is for one conversation at a time (not --batch or --pipeline-windows) in this build"
+                              : o.draft_model.empty() ? "it needs --draft-model DIR (the DMTP checkpoint's folder)" : nullptr;
+            if (why == nullptr) {
+                const char* fw = std::getenv("SAGUARO_DMTP_FULL_WINDOW");   // the full-attention layer's window (default the sliding layers')
+                // PLAN-bl36: on a layer split the drafter lives on the last stage's card (it holds the head, as
+                // the MTP does, and the tap gather staging is allocated there); one card keeps the primary
+                // (SAGUARO_PRIMARY_DEVICE - Strata #9240's literal-0 class as in df2.load above: the taps
+                // dm.prepare(ver.tap_dev()) reads are the primary's; unset primary = 0, unchanged)
+                const int dm_dev = multi_gpu && last_st ? last_st->dev : primary_device;
+                if (dm.load(o.draft_model, dm_dev, fw != nullptr ? std::atoi(fw) : 2048, err)) use_dm = true;
+                else std::fprintf(stderr, "saguaro generate: --draft dmtp: %s. The MTP drafts instead.\n", err.c_str());
+            } else {
+                std::fprintf(stderr, "saguaro generate: --draft dmtp is off: %s; the MTP drafts instead\n", why);
+            }
+        }
+#endif
+        if (batch_mtp) {
+            // Slot b's drafter lives where the solo drafter does (the guard above: the last stage's GPU), carved from the
+            // LAST stage's slot-b session (bslot_ss.back(): stage 0's on one GPU): it borrows that session's context
+            // length and RoPE table, which are on that device.  Its PLE history is the first stage's slot session: PLE
+            // runs on the first stage, as for the solo drafter (`mtp.set_ple_session(&ss)` above).
+            for (int b = 0; b < o.batch; ++b) {
+                auto d = std::make_unique<strata::core::MtpDrafter>();
+                // Strata PR 8765's first range guard: the slot's drafter is loaded for at most the window it
+                // verifies in (MtpDrafter::load takes at most kVerifyMaxT rows); a wider --spec would end the
+                // start here, at "batch MTP slot N: mtp: max_t out of range" below.
+                if (!d->load(o.mtp, draft_geometry, *bslot_ss.back()[(size_t) b],
+                             strata::program::batch_groups::slot_drafter_rows(spec_pipe ? (int) strata::kernels::kVerifyMaxT : o.spec, strata::kernels::kVerifyMaxT),
+                             err, o.mtp_window, &mtp)) {
+                    std::fprintf(stderr, "saguaro generate: batch MTP slot %d: %s%s\n", b, err.c_str(),
+                                 vram_free_note().c_str());
+                    return 1;
+                }
+                d->set_max_drafts(std::max({plan_limits.mtp_alone, plan_limits.mtp_shared, spec_pipe ? spec_chain : 0}));
+                d->set_ple_session(bslot_ss[0][(size_t) b].get());
+                // SAGUARO_KV_HOST_ELASTIC: its host copy follows the slot's (backed now for what the slot already is)
+                strata::core::SessionState& owner = *bslot_ss.back()[(size_t) b];
+                if (d->kv_state().host_elastic >= 0) {
+                    owner.host_follow = &d->kv_state();
+                    if (!strata::core::qsa_host_grow(d->kv_state(), std::max<int64_t>(owner.slot_cells, 1))) {
+                        std::fprintf(stderr, "saguaro generate: batch MTP slot %d: no RAM to pin for its K/V copy\n", b);
+                        return 1;
+                    }
+                }
+                slot_mtp.push_back(std::move(d));
+            }
+            if (!slot_mtp.empty()) {
+                size_t fb = 0, tb = 0;
+                cudaMemGetInfo(&fb, &tb);
+                std::fprintf(stderr, "saguaro generate: --batch-mtp: %d slot drafters on CUDA%d (%.0f MiB of private K/V "
+                                     "state and buffers each, sharing the solo drafter's weights); %.2f GiB free there\n",
+                             (int) slot_mtp.size(), mtp.device(), (double) slot_mtp.front()->vram_bytes() / 1048576.0,
+                             (double) fb / 1073741824.0);
+            }
+        }
+    }
+    strata::core::qsa_set_host_elastic_slots(false);   // (later states pin whole again - nothing else builds slots here)
+    strata::core::qsa_set_vram_elastic(false);         // P124e round 4: the device half is scoped exactly the same
+    // SAGUARO_KV_HOST_ELASTIC: the solo session's host copies (every stage, its drafter) pinned for `cells` before anything
+    // writes them: a request's prompt and max_new, a restored conversation.  They only grow (the conversation they hold
+    // is parked from them after a new request has started).  P124e: `cells` 1 pins one growth step (about 32768 cells) -
+    // the start every conversation pays at load, the same at --max-context 262144 and 1048576 - done BEFORE the line
+    // below, which is the manager's load-time number.
+    std::function<bool(int64_t)>& solo_host_fit = state_.solo_host_fit = [&](int64_t cells) -> bool {
+        if (!strata::core::session_host_fit(ss, cells)) return false;
+        for (auto& st : stages)
+            if (!strata::core::session_host_fit(st->ss, cells)) return false;
+        return true;
+    };
+    if (!solo_host_fit(1)) {
+        std::fprintf(stderr, "saguaro generate: no RAM to pin the first cells of the solo session's K/V copy\n");
+        return 1;
+    }
+    // P124e (manager card test, 11-26): the SAME start step for every conversation holder - each batch slot's own
+    // states and, through its `host_follow`, its drafter - before the line below counts it and before the expert
+    // tier sizes itself from the free RAM.  A slot with a pinned-whole host copy (no --serve) says false here:
+    // it pinned everything at session_init already, as today.
+    for (size_t k = 0; k < bslot_ss.size(); ++k) {
+        const strata::core::OnDevice on_k(eslot_dev(k));
+        for (auto& u : bslot_ss[k])
+            if (strata::core::session_host_elastic(*u) && !strata::core::session_host_fit(*u, 1)) {
+                std::fprintf(stderr, "saguaro generate: no RAM to pin the first cells of a batch slot's K/V copy\n");
+                return 1;
+            }
+    }
+    if (const uint64_t all = strata::core::qsa_kv_host_reserved_bytes(); all > 0) {   // (the line after the main session counts its first stage only)
+        const uint64_t now = strata::core::qsa_kv_host_bytes();
+        uint64_t solo_now = kv_host_solo;
+        if (now < all) {   // elastic: the solo line is what it holds BACKED now, not what the whole context would take
+            solo_now = strata::core::session_host_backed(ss);
+            for (auto& st : stages) solo_now += strata::core::session_host_backed(st->ss);
+        }
+        std::fprintf(stderr, "saguaro generate: KV streaming: %.2f GiB of pinned RAM for the K/V of every session at "
+                             "--max-context %lld (the solo session %.2f GiB, the batch slots and the drafters %.2f GiB)",
+                     (double) now / 1073741824.0, (long long) o.max_context, (double) solo_now / 1073741824.0,
+                     (double) (now > solo_now ? now - solo_now : 0) / 1073741824.0);
+        if (now < all)   // SAGUARO_KV_HOST_ELASTIC
+            std::fprintf(stderr, "; the sessions' copies grow with their conversations, %.2f GiB if every one were full",
+                         (double) all / 1073741824.0);
+        std::fprintf(stderr, "\n");
+    }
+    // paul-kv-180k (Ken's binding rule, SPEC CTX-1/CTX-3, the RCA-paul-164k correction plan B): the configured
+    // context is GUARANTEED AT LOAD.  A streamed conversation's K/V lives in its pinned host copy, which grows with
+    // the conversation - the copy's addresses are reserved for the whole --max-context and the RAM is pinned as the
+    // cells arrive - so a box whose RAM cannot pin the configured context's whole-context copies would refuse the
+    // request mid-conversation ("no RAM is left to pin this request's context"), and the rule forbids it.  Prove it
+    // here, before anything serves: the holders' whole-context reserve against the RAM the box can give (MemAvailable
+    // under the cgroup limits, the commit capacity beside it, SAGUARO_KV_HOST_MIB's cap when one is set).  Where it
+    // does not fit, the CONFIG is rejected at load with the numbers - never a conversation.  The expert tier then
+    // takes what the guarantee leaves (the PLE-room rule turned around: K/V first, caches second - the tier's own
+    // clamp below yields to the committed K/V as today).
+    {
+        strata::core::CtxFacts cf;
+        cf.max_context = (uint64_t) std::max<int64_t>(o.max_context, 0);
+        cf.reserved = strata::core::qsa_kv_host_reserved_bytes();
+        cf.backed = strata::core::qsa_kv_host_bytes();
+        strata::core::detail::HostMemory hm;
+        if (strata::core::detail::host_available_memory(hm)) {
+            cf.known = true;
+            cf.available = std::min(hm.available, hm.commit);
+        }
+        if (const char* v = std::getenv("SAGUARO_KV_HOST_MIB"); v != nullptr && std::atoll(v) > 0)
+            cf.pin_cap = (uint64_t) std::atoll(v) << 20;
+        const strata::core::CtxVerdict gd = strata::core::guarantee_ctx_at_load(cf);
+        // 1.3.x (Ken 12-16): a WARNING, not a refusal - the load goes on as in 1.3.9 (the box's RAM gives way to
+        // the conversations as they grow); the refusal + a force bypass come with 1.4's memory accounting
+        if (gd.checked && !gd.fits)
+            std::fprintf(stderr,
+                         "saguaro generate: WARNING: the configured --max-context %lld is not guaranteed at load: %s - "
+                         "the box may not hold every conversation at the full context at once: it holds %lld or less "
+                         "for all of them together; the load goes on (a conversation that grows past what the RAM "
+                         "can pin then may be refused); lower --max-context or the conversations at once "
+                         "--batch/--parallel allows to make it guaranteed\n",
+                         (long long) o.max_context, gd.why.c_str(), (long long) gd.ctx_fits);
+        if (gd.checked && gd.fits)
+            std::fprintf(stderr, "saguaro generate: the configured --max-context %lld is guaranteed at load: %s - "
+                                 "every conversation within it is answered, never refused for memory (RULE: the "
+                                 "context wins over the caches)\n",
+                         (long long) o.max_context, gd.why.c_str());
+    }
+    // p3-memory-modes (steps 2-3; MEM-11, ARCH 5.7): the mode the load runs, and the guarantee's
+    // locked / backed bytes - the dedicated step inside the plan block below sets them.  Held for
+    // the process's lifetime (the guarantee outlives every block - the process Ledger's rule): the
+    // device share's reserve and the lock arena are leaked on purpose, like the Ledger.  The serve
+    // loop's foreign-pressure responses read dedicated_run (step 3: the qe4 give-way and the
+    // host-pressure stage are MEM-9's shared-mode responses - off in dedicated).
+    bool& dedicated_run = state_.dedicated_run = false;
+    std::vector<void*> dedicated_device_reserve;
+    saguaro::platform::LockArena* dedicated_lock_arena = nullptr;
+    // p3-plan-at-load (step 2; MEM-4, OBS-4, ERR-12; Ken 12-16, ref/DECISIONS-ken-p3.md): the P2 planner over
+    // the machine's real facts and the LOADED pack's real sizes (Q16: the arenas' and the native dense
+    // projections' device bytes - the same figures the VRAM lines count; the native head loads after this
+    // point and the manifest's estimate never counted it, so neither does the plan).  Valid: the plan table
+    // and the guaranteed line (OBS-4).  Over-allocated: the load WARNS with the numbers and FLAGS it - the
+    // INFO line's over_allocated is what the server carries to /metrics and /health, and the Monitor page's
+    // red unbacked segment and top notice are 1.3.11's - and goes on: an over-allocated context is NEVER
+    // refused (the manager's rule: people may make their own poor choices, but they are flagged).  p3-force
+    // UPDATE 1 (Ken 12-17, D-041): over-allocation REPORTING only - no force_config, no forcing.  An
+    // over-allocated config or a failed dedicated pin LOADS with the one loud line at the plan table's foot
+    // (OVER-ALLOCATED: ... / PIN FAILED: ... running shared), the INFO facts the server turns into /metrics'
+    // saguaro_overallocated / saguaro_overallocation_shortfall_bytes{where} / saguaro_pin_failed and /health's
+    // overallocated / pin_failed, and a failed pin's load runs shared (D-020: runs_shared's rule).  The
+    // physical refusal happened at the arena's gate above, before the weights; a cap that fell under the
+    // loaded weights cannot stop here (the weights are in), so this point only warns and flags.
+    {
+        saguaro::mem::MachineFacts facts;
+#if defined(SAGUARO_GPU_METAL)
+        (void) probe_metal_facts(facts);   // one pool, counted once (CTX-3a)
+#else
+        std::vector<int> plan_devs;
+        plan_devs.push_back(primary_device);
+        for (const auto& stp : stages)
+            if (std::find(plan_devs.begin(), plan_devs.end(), stp->dev) == plan_devs.end())
+                plan_devs.push_back(stp->dev);
+        facts.devices = probe_card_facts(plan_devs);
+#endif
+        probe_host_facts(facts);
+        uint64_t must = wt.report().arena_bytes + native_dense.allocated_bytes();
+        for (const auto& stp : stages)
+            must += stp->wt.report().arena_bytes + stp->dense.allocated_bytes();
+        const saguaro::mem::PlanResult r = saguaro::mem::plan(
+            facts, plan_demand(g, o, must, strata::kernels::cpu::expert_layout().total), plan_config_of(o));
+        if (strata::core::load_verdict(r) == strata::core::LoadVerdict::kValid && !r.pin_failed) {
+            std::fprintf(stderr, "saguaro generate: %s", saguaro::mem::to_string(r).c_str());
+#if !defined(SAGUARO_GPU_METAL)
+            std::fprintf(stderr, "saguaro generate: the configured --max-context %lld is guaranteed at load: %s\n",
+                         (long long) o.max_context, strata::core::guaranteed_line(r).c_str());
+#else
+            // planner-metal-lines: on Metal this line is NOT the plan's.  The load-time context check below
+            // (metal-ctx-check-1311; metal_ctx_check, ctx_check.h) is the one source of the "guaranteed at
+            // load" sentence on Metal: it judges on the window's unified-memory figures - what macOS can give
+            // now less the guard's floor - which do not exist at this point (the window comes up later) and
+            // which this plan's static pool cannot back (the Mac's own load said both at once: the plan
+            // "guaranteed at load", the check "not guaranteed ... holds N or less").  One source of truth,
+            // called where it runs - the host_grow_room.hpp pattern (paul-oom-140b6): the arithmetic lives in
+            // one pure header and the callers call it; here the check's line below is the load's.
+#endif
+            if (o.serve) strata::platform::protocol_printf("INFO over_allocated=0\n");
+        } else {
+            // p3-force UPDATE 1 (Ken 12-17, D-041; OBS-3, OBS-4): the over-allocated / failed-pin load - the
+            // plan table, whose foot carries the ONE loud line (OVER-ALLOCATED: ... / PIN FAILED: ... running
+            // shared - to_string appends them; M1/REVIEW-RESULT: the one line, never a second print) and the
+            // INFO facts the server turns into /metrics' saguaro_overallocated /
+            // saguaro_overallocation_shortfall_bytes{where} / saguaro_pin_failed and /health's overallocated /
+            // pin_failed.  The load GOES ON: request time is unchanged, nothing within max_context is refused,
+            // and a conversation whose growth outruns the guarantee uses the pause/wait path (it may stall).
+            // A failed dedicated pin runs shared whatever the config said (D-020/D-041: the pin did not lock
+            // the bytes a dedicated promise locks - runs_shared's rule).
+            std::fprintf(stderr, "saguaro generate: %s", saguaro::mem::to_string(r).c_str());
+            // N5 (REVIEW-RESULT): the rule CALLED, not retyped - the note fires when the config said
+            // dedicated AND runs_shared's rule puts this load on shared anyway (the pin failed).
+            if (o.settings.memory_mode == "dedicated" &&
+                saguaro::mem::runs_shared(r.pin_failed, o.settings.memory_mode))
+                std::fprintf(stderr, "saguaro generate: note: the load runs shared - memory_mode dedicated "
+                                     "is downgraded for this load (D-020: the failed pin did not lock the bytes "
+                                     "a dedicated promise locks)\n");
+            if (o.serve) {
+                std::string info = "INFO";
+                if (!r.valid) {
+                    // the base's over_allocated flag stays the engine's fact name (p3-plan-at-load); the
+                    // per-line shortfall facts are UPDATE 1's (the server maps them to
+                    // saguaro_overallocation_shortfall_bytes{where})
+                    info += " over_allocated=1 plan_shortfall_bytes=" +
+                            std::to_string((unsigned long long) r.shortfall);
+                    for (const saguaro::mem::ShortBy& sb : r.short_by) {
+                        std::string where = sb.where;
+                        for (char& ch : where)
+                            if (ch == ' ') ch = '_';   // "node 1" -> overallocation_short_node_1_bytes
+                        info += " overallocation_short_" + where + "_bytes=" +
+                                std::to_string((unsigned long long) sb.bytes);
+                    }
+                }
+                if (r.pin_failed) info += " pin_failed=1";
+                strata::platform::protocol_printf("%s\n", info.c_str());
+            }
+        }
+        // p3-memory-modes (step 2; MEM-11, ARCH 5.7's table; D-008; UPDATE D-041, Ken 12-17):
+        // dedicated mode - at load the engine backs and locks the guarantee.  The guarantee's host
+        // share plus the expert RAM tier are locked and DMA-registered (the lock arena; the
+        // HostArena went all-at-load at the settings read - ARCH 5.6); the guarantee's device share
+        // is physically allocated into the Ledger's pool (the route's cudaMalloc under the kv scope
+        // records it - P2's route records, P3's DeviceArena allocates THROUGH the Ledger).  Then the
+        // CHECK (MEM-11): VmLck AND VmPin >= plan (ROCm: VmPin - a lock counts only when VmPin shows
+        // it, D-039), VRAM backed == plan.  A failed pin does NOT stop the load (UPDATE D-041: there
+        // is no force_config): it continues SHARED with the loud line - the pin's numbers and the
+        // fix (ERR-12's shape) - and the INFO line's pin_failed=1 (/metrics' saguaro_pin_failed is
+        // p3-force's report).  Shared stays the default - Paul, mortar and mangonel are shared
+        // machines and run shared mode (MEM-11).
+        if (o.settings.memory_mode == "dedicated") {
+            const strata::core::DedicatedLoadPlan dlp = strata::core::dedicated_load_plan(r);
+            // 1. the guarantee's host share + the expert RAM tier: locked + DMA-registered at load.
+            //    (Metal: no mlock path - ARCH 17.1; the wired-limit check below is the whole of it.)
+#if !defined(SAGUARO_GPU_METAL)
+            saguaro::platform::LockOps lops;
+            if (engine_lock_ops(lops)) {
+                dedicated_lock_arena = new saguaro::platform::LockArena(lops);   // (held for the process's lifetime, above)
+                strata::mem_route::Scope kv_scope(strata::mem_route::Owner::kv);
+                (void) dedicated_lock_arena->lock(dlp.host_lock_bytes);
+                // The figures decide, not this call's answer: a refusal shows up as VmLck / VmPin
+                // short in the check below (D-020: the numbers, never a silent give).
+            }
+            // The HostArena's all-at-load (ARCH 5.6): the plan's per-node pinned K/V share
+            // pre-registered at load - nothing is registered after (ensure_ahead refuses, N5).
+            // Dedicated mode forced the arena on at the settings read, so it stands here.
+            for (size_t n = 0; n < r.nodes.size(); ++n)
+                strata::core::host_arena().ensure_all((int) n, r.nodes[n].guarantee);
+#endif
+            // 2. the guarantee's device share: physically allocated into the Ledger's pool - the
+            //    route's cudaMalloc under the kv scope records it (the pool's backed bytes).  The
+            //    reserve is held for the process's lifetime (above); a card that refuses shows up as
+            //    the VRAM-backed arm's shortfall below.
+            uint64_t vram_backed = 0;
+            for (size_t i = 0; i < dlp.device_share.size(); ++i) {
+                const uint64_t want = dlp.device_share[i];
+                if (want == 0) continue;
+#if defined(SAGUARO_GPU_METAL)
+                const int dev = 0;   // (the one unified pool, counted once - CTX-3a)
+#else
+                const int dev = i < plan_devs.size() ? plan_devs[i] : primary_device;
+#endif
+                void* p = nullptr;
+                (void) cudaSetDevice(dev);
+                strata::mem_route::Scope kv_scope(strata::mem_route::Owner::kv, dev);
+                if (strata::mem_route::routed_cudaMalloc(&p, want) == cudaSuccess) {
+                    vram_backed += want;
+                    dedicated_device_reserve.push_back(p);
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+#if !defined(SAGUARO_GPU_METAL)
+            // The review's F5 (informational, fixed as cheap): the loop above leaves the CUDA
+            // device on the last card it touched - put it back on the primary so the rest of the
+            // load sees the device state it would see without the dedicated step (harmless on
+            // this base either way: the later load paths set the device per use).
+            (void) cudaSetDevice(primary_device);
+#endif
+            // 3. the CHECK (MEM-11): the process's own figures against the plan, and the VRAM the
+            //    pool holds against it.  Linux CUDA: VmLck AND VmPin; ROCm: VmPin (D-039); macOS:
+            //    the wired limit (setup offered the raise; the check confirms it took effect).
+            bool pin_ok = true;
+            std::string pin_line;
+            uint64_t pin_short = 0;
+            std::string pin_where = "host";
+#if defined(SAGUARO_GPU_METAL)
+            {
+                saguaro::platform::PinFigures fig;
+                fig.known = facts.metal.has_value();
+                if (fig.known) fig.wired_limit_bytes = facts.metal->wired_limit_bytes;
+                const saguaro::platform::PinVerdict pv = saguaro::platform::pin_check(
+                    dlp.host_lock_bytes, fig, false, saguaro::platform::LockOs::macos_wired);
+                pin_ok = pv.ok;
+                if (!pv.ok) {
+                    pin_line = saguaro::platform::pin_failure_line(pv, ~(uint64_t) 0);
+                    pin_short = pv.want > pv.have ? pv.want - pv.have : 0;
+                }
+            }
+#else
+            {
+                const saguaro::platform::PinFigures fig = saguaro::platform::read_pin_figures();
+#if defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906) || defined(__HIPCC__)
+                constexpr bool kRocm = true;   // (MEM-11 / D-039: a lock counts only when VmPin shows it)
+#else
+                constexpr bool kRocm = false;
+#endif
+                const saguaro::platform::PinVerdict pv = saguaro::platform::pin_check(
+                    dlp.host_lock_bytes, fig, kRocm, saguaro::platform::detect_lock_os());
+                pin_ok = pv.ok;
+                if (!pv.ok) {
+                    pin_line = saguaro::platform::pin_failure_line(
+                        pv, saguaro::platform::read_lock_limits().memlock_bytes);
+                    pin_short = pv.want > pv.have ? pv.want - pv.have : 0;
+                }
+            }
+#endif
+            if (pin_ok && !strata::core::vram_backed_matches(vram_backed, dlp)) {
+                pin_ok = false;
+                pin_line = "the device share did not allocate whole: VRAM backed " +
+                           saguaro::mem::planner_detail::gib(vram_backed) + " of " +
+                           saguaro::mem::planner_detail::gib(dlp.device_total);
+                pin_short = dlp.device_total - vram_backed;
+                pin_where = "device";
+            }
+            // 4. the verdict (MEM-11; UPDATE D-041): a failed pin continues SHARED, loudly - there
+            // is no force_config and no stop here (D-041 supersedes D-020's stop for the pin case);
+            // /metrics' saguaro_pin_failed is p3-force's report on the INFO line's pin_failed=1.
+            const strata::core::ModeVerdict mv = strata::core::dedicated_verdict(
+                pin_ok, pin_short, pin_where);
+            if (mv.pin_failed) {
+                // The load continues SHARED: the bytes locked and backed so far stand (nothing is
+                // silently given back); the guarantee is bookkeeping-only from here (CTX-5), and the
+                // foreign-pressure responses stay on (shared mode's, MEM-9).  The loud line carries
+                // the pin's numbers and the fix; the INFO line's pin_failed=1 rides the server's
+                // generic key=value ingestion (p3-force reports /metrics' saguaro_pin_failed).
+                std::fprintf(stderr, "saguaro generate: WARNING: %s\n",
+                             strata::core::pin_failed_line(mv, pin_line).c_str());
+                if (o.serve)
+                    strata::platform::protocol_printf(
+                        "INFO memory_mode=shared pin_failed=1 short_by=%llu short_where=%s\n",
+                        (unsigned long long) mv.short_by, mv.short_where.c_str());
+            } else {
+                dedicated_run = true;
+                const uint64_t locked =
+                    dedicated_lock_arena != nullptr ? dedicated_lock_arena->locked_bytes() : 0;
+#if defined(SAGUARO_GPU_METAL)
+                const std::string note = saguaro::platform::kMetalHeapLoadNote;
+#else
+                const std::string note;
+#endif
+                std::fprintf(stderr, "saguaro generate: %s\n",
+                             strata::core::dedicated_load_line(dlp, locked, vram_backed, note).c_str());
+                if (o.serve)
+                    strata::platform::protocol_printf(
+                        "INFO memory_mode=dedicated locked_bytes=%llu vram_backed_bytes=%llu\n",
+                        (unsigned long long) locked, (unsigned long long) vram_backed);
+            }
+        }
+    }
+    // SAGUARO_KV_VRAM_ELASTIC needs the elastic slots' budget to grow from; when the batch ended up without them (off,
+    // or no slot fitted), the solo session's VRAM pools are backed whole now, as when they were carved
+    if (![&] { for (const auto& v : bslot_ss) if (!v.empty() && v[0]->slot_cells >= 0) return true; return false; }()) {
+        auto back_whole = [&](strata::core::SessionState& u, int dev) {
+            const strata::core::OnDevice on(dev);
+            for (int64_t j = 0; u.qsa_states != nullptr && j < u.qsa_alloc; ++j)
+                if (!strata::core::qsa_slots_grow_fresh(u.qsa_states[u.qsa_ord0 + j], o.max_context)) return false;
+            return true;
+        };
+        bool ok = back_whole(ss, primary_device);
+        for (auto& st : stages) ok = ok && back_whole(st->ss, st->dev);
+        if (!ok) {
+            std::fprintf(stderr, "saguaro generate: the solo session's K/V pools do not fit in VRAM%s\n", vram_free_note().c_str());
+            return 1;
+        }
+    }
+    // SAGUARO_KV_VRAM_ELASTIC: the main context's VRAM pools and pooled keys for `cells` (every stage), the expert cache
+    // giving the budget room when it is short; set where the elastic slots' give is (null: nothing to grow)
+    std::function<bool(int64_t, int64_t)>& main_vram_fit = state_.main_vram_fit;   // (cells, rope cells - the RoPE rows trail the positions in use)
+    // no memory left for a conversation's context: one step of admit_room.hpp's give-way (its Give).  `keep`: the slot
+    // asking (-1: the solo session).  `adm_self`: an admission asks - its own run flags are not "someone else in flight"
+    // then.  Set with the batch slots
+    std::function<int(int, bool)>& ram_reclaim = state_.ram_reclaim;
+    // paul-kv-180k-2 (Ken's binding, SPEC MEM-7's give-way order, D-002's recency split, CTX-1): no VRAM left for a
+    // conversation's context - an IDLE conversation's VRAM gives way before any request is refused.  The slot's ring
+    // (its K/V pages), follow pools and backing park to the host tier (the conversation saved first, resuming from
+    // the host tier / disk later: no loss), and the fit retries.  0: room was made, try again; 1: nothing left to
+    // give; 2: not now (a read or windows in flight).  `k`: the short card;  `keep`: the slot asking (-1: the solo
+    // session).  Only a device fault ends the request (the caller's sticky check).  `may_lose`: when no idle
+    // conversation is left that can be saved, the one used longest ago goes without a save.  Set with the batch slots
+    std::function<int(size_t, int, bool)>& vram_reclaim = state_.vram_reclaim;
+#if defined(SAGUARO_GPU_METAL)
+    // 1.3.11: on the Mac vram_reclaim gives an idle conversation's K/V back to the unified memory (window.cpp:
+    // window_kv_give) when the decode window says memory is short (window_kv_short) - this is why, for its line
+    std::string& metal_give_why = state_.metal_give_why;
+#endif
+    std::function<bool(int64_t)>& solo_host_fit_r = state_.solo_host_fit_r = [&](int64_t cells) -> bool {
+        while (!solo_host_fit(cells))
+            if (!strata::core::qsa_host_pin_failed() || !ram_reclaim || ram_reclaim(-1, false) != 0) return false;
+        return true;
+    };
+    // P124e (round 8, manager card): the cells a prompt read on the solo conversation may index - where its
+    // host copies, device follow state and RoPE rows ALL have memory behind them (every stage's session; the
+    // context's own end caps it).  Reads run inside it; the fits grow it ahead of the chunk that needs more.
+    std::function<int64_t()>& solo_backed_cells = state_.solo_backed_cells = [&]() -> int64_t {
+        int64_t b = strata::core::session_backed_cells(ss);
+        for (auto& st : stages) b = std::min(b, strata::core::session_backed_cells(st->ss));
+        return b;
+    };
+    // (the host copies only: the VRAM ring's residency map may name any of its slots, so the solo session's VRAM pools
+    // keep what they grew to - a slot trims its own only with its state reset)
+    std::function<void(int64_t)>& solo_host_trim = state_.solo_host_trim = [&](int64_t cells) {
+        uint64_t n = strata::core::session_host_trim(ss, cells);
+        for (auto& st : stages) n += strata::core::session_host_trim(st->ss, cells);
+        if (n > 0)
+            std::fprintf(stderr, "saguaro serve: the solo session's K/V copy gives back %.0f MiB of pinned RAM\n",
+                         (double) n / 1048576.0);
+    };
+    // THE HEAD BEFORE THE CACHE, AND BEFORE THE ARENA.  The expert cache takes what is free minus the reserve, so
+    // everything allocated after it comes out of the reserve.  The native head (~0.5 GB with IQ3_S) was loaded after
+    // it and ate most of the 700 MiB: 128K IQ3_S ended with 30 MiB free, the driver paged, and a request stalled for
+    // good at its first verify window.  Loaded first, the cache is sized around it.  #620: and before the expert
+    // arena registers tens of GiB of host pages, like the drafter above - WDDM then refused the head's cudaMalloc on
+    // a 16 GB card with the desktop on the iGPU ("native head upload: out of memory" with GiBs free).
+    const strata::core::WeightRef*& wo = state_.wo = wt.find("output.weight");
+    if (wo == nullptr) { std::fprintf(stderr, "saguaro generate: output.weight is missing\n"); return 1; }
+    const int64_t& n_vocab = state_.n_vocab = wo->ne1;
+    strata::core::NativeHead& native_head = state_.native_head.emplace();
+    if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
+        const auto head_t0 = std::chrono::steady_clock::now();
+        if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err)) {
+            std::fprintf(stderr, "saguaro generate: %s%s\n", err.c_str(), vram_free_note().c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "saguaro generate: experimental native Q5_K head, %llu bytes, in %.1f s\n",
+                     (unsigned long long) native_head.weight_bytes(),
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - head_t0).count());
+    }
+    std::vector<float>& logits = state_.logits = std::vector<float>((size_t) n_vocab);
+    mem_mark("the native head");
+    float*& d_logits = state_.d_logits = nullptr;
+    cudaError_t logits_alloc;
+    {   // P124e (round 5, manager card): accounted by name
+        const strata::core::DeviceNote dn("the logits buffer (n_vocab fp32)", (uint64_t) n_vocab * 4);
+        logits_alloc = strata::mem_route::routed_cudaMalloc(&d_logits, (size_t) n_vocab * 4);
+    }
+    if (logits_alloc != cudaSuccess) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "saguaro generate: the logits buffer failed%s\n", vram_free_note().c_str());
+        return 1;
+    }
+    bool& prefill_head_alias_bound = state_.prefill_head_alias_bound = false;
+    const void*& prefill_head_alias_at = state_.prefill_head_alias_at = nullptr;   // where the head came back the first time
+    if (o.prefill_head_alias) {
+        const char* why = !o.serve ? "it needs --serve"
+                        : multi_gpu || !stages.empty() ? "it supports one GPU only"
+                        : o.batch > 0 ? "it does not support --batch"
+                        : o.pipeline_windows > 0 ? "it does not support --pipeline-windows"
+                        : o.short_read > 0 ? "it needs --short-read 0"
+                        : o.expert_cache != 1 && o.expert_cache >= 0 ? "it needs --expert-cache 1 or auto"
+                        : o.mtp.empty() ? "it needs --mtp"
+                        : !native_head.loaded() ? "it needs the native output head"
+                        : nullptr;
+        if (why != nullptr) {
+            std::fprintf(stderr, "saguaro generate: --prefill-head-alias is unavailable: %s\n", why);
+            return 2;
+        }
+        if (!mtp.bind(wt, &native_head, nullptr, err)) {
+            std::fprintf(stderr, "saguaro generate: --prefill-head-alias: %s\n", err.c_str());
+            return 1;
+        }
+        native_head.unload();
+        prefill_head_alias_bound = true;
+        std::fprintf(stderr, "saguaro generate: --prefill-head-alias: the %llu-byte output head is prompt workspace\n",
+                     (unsigned long long) native_head.weight_bytes());
+    }
+    // Create the additional contexts after MTP has secured CUDA0 memory, but
+    // before the host arena maps its expert pages into their address spaces.
+    for (int r = 1; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0 && !early_remote) {
+        double free_gib = 0;
+        if (!strata::core::RemoteExperts::preflight(remote_dev[r], free_gib, err)) {
+            std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "saguaro generate: CUDA%d context ready, %.2f GiB free before expert arena registration\n",
+                     remote_dev[r], free_gib);
+    }
+
+    // ---- end of the moved lines
+    // the function-local statics the serve loop reads (their one initialisation stays above)
+    state_.fl_adaptive = fl_adaptive;
+    state_.fl_adaptive_max = fl_adaptive_max;
+    state_.mtp_passes_on = mtp_passes_on;
+    state_.draft_geometry = &draft_geometry;
     return 0;
 }
 

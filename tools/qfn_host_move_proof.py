@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 BASE = "5b06db11f4"
 GENERATE = "engines/qfn/src/program/generate.cpp"
 # step -> (first, last) line of BASE's generate.cpp
-STEPS = {"load_args": (1869, 3721), "load_weights": (3722, 5178)}
+STEPS = {"load_args": (1869, 3721), "load_weights": (3722, 5178),
+         "load_sessions": (5179, 6477)}
 # step -> [(new text, old text)], each exactly once
 SEAMS = {
     "load_args": [
@@ -40,13 +41,18 @@ SEAMS = {
         ("        .stage_count = (int) stages.size(),\n    });\n    if (const int split_search_rc",
          "        .stage_count = (int) stages.size(),\n    };\n    if (const int split_search_rc"),
     ],
+    "load_sessions": [
+        ("    std::vector<float>& logits = state_.logits = std::vector<float>((size_t) n_vocab);\n",
+         "    std::vector<float> logits((size_t) n_vocab);\n"),
+    ],
 }
 FIRST = "    // ---- moved: "                               # the line before the first moved line
 LAST = "    // ---- end of the moved lines"               # the line after the last one
 
 
 def undo(line: str) -> str:
-    """A state declaration back to the local it was."""
+    """A state declaration back to the local it was (a lambda's is a std::function there)."""
+    line = re.sub(r"^    std::function<.*?>& (\w+) = state_\.\1 = \[", r"    auto \1 = [", line)
     for new, old in ((r"& (\w+) = state_\.\2\.emplace\(\);", r" \2;"), (r"& (\w+) = state_\.\2\s*=", r" \2 ="),
                      (r"& (\w+) = state_\.\2;", r" \2;")):
         line = re.sub(r"^(    \S.*?)" + new, r"\1" + old, line)
