@@ -47,6 +47,14 @@ bool VisionProc::start(const std::vector<std::string>& args, std::string& err) {
         if (in_write) CloseHandle(in_write);
         return false;
     }
+    // (review N1) only the two ends the child takes as its std handles stay inheritable: CreateProcessA
+    // with bInheritHandles=TRUE hands the child duplicates of every inheritable handle in this process,
+    // and the child's duplicate of the parent's write end (in_write) would keep the stdin pipe's write
+    // end alive after stop() closes its own - the child's getline would never see the EOF the
+    // QUIT-then-close cleanup relies on (and the duplicate of out_read would hold the output pipe's
+    // read end).  The parent keeps out_read and in_write for itself; they need no inheritance.
+    SetHandleInformation(in_write, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
     // the command line: every argument quoted (a path with a space survives; the program's own quoting)
     std::string cmd;
     for (const std::string& a : args) {
