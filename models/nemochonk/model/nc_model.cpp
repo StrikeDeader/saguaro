@@ -19,6 +19,7 @@
 #include "nemochonk/moe/moe.hpp"
 #include "nemochonk/moe/moe_cpu_lane.hpp"
 #include "nemochonk/moe/moe_lane_pool.hpp"
+#include "nemochonk/moe/moe_lane_split.hpp"
 #include "nemochonk/mtp/mtp.hpp"
 
 #include <algorithm>
@@ -1803,14 +1804,17 @@ int lane_threads() {
 // down) instead of whole experts - QFN's run_split (engines/qfn/include/saguaro_qfn/kernels/cpu/pool.hpp:252-256).
 // Rows are independent and each row accumulates in block order, so the numbers are bit-identical to the
 // whole-expert arm; only the work-stealing changes.  Off until a card measures it (ref/RULES.md).
+// call_once (not a plain `if (g < 0)`): concurrent first use by two models' step threads
+// must read the env and log once, not race on the write.
 bool lane_split_on() {
-    static const int v = [] {
+    static std::once_flag once;
+    static int value = 0;
+    std::call_once(once, [] {
         const char* e = std::getenv("NEMOCHONK_LANE_SPLIT");
-        const int n = e ? std::atoi(e) : 0;
-        if (n) std::fprintf(stderr, "nemochonk: NEMOCHONK_LANE_SPLIT on: the CPU lane splits experts' rows over its workers\n");
-        return n;
-    }();
-    return v != 0;
+        value = e ? std::atoi(e) : 0;
+        if (value) std::fprintf(stderr, "nemochonk: NEMOCHONK_LANE_SPLIT on: the CPU lane splits experts' rows over its workers\n");
+    });
+    return value != 0;
 }
 
 // NEMOCHONK_LANE_POOL (job 141, PLAN-speed-single-card-141 step 3): the lane's workers persist between the
@@ -1819,13 +1823,14 @@ bool lane_split_on() {
 // wall time.  Off until a card measures it (ref/RULES.md): 0 spawns them per layer as before, 1 dispatches
 // to the model's pool.  Read once per process (moe_gpu.cu's g_gv_stage's pattern), on the step's thread.
 bool lane_pool_on() {
-    static const int v = [] {
+    static std::once_flag once;
+    static int value = 0;
+    std::call_once(once, [] {
         const char* e = std::getenv("NEMOCHONK_LANE_POOL");
-        const int n = e ? std::atoi(e) : 0;
-        if (n) std::fprintf(stderr, "nemochonk: NEMOCHONK_LANE_POOL on: the CPU lane keeps its workers\n");
-        return n;
-    }();
-    return v != 0;
+        value = e ? std::atoi(e) : 0;
+        if (value) std::fprintf(stderr, "nemochonk: NEMOCHONK_LANE_POOL on: the CPU lane keeps its workers\n");
+    });
+    return value != 0;
 }
 
 // one pick on the lane: the up with its relu^2 clamp, the down into the slot (moe_cpu_lane's rows - bit for bit
@@ -1884,8 +1889,13 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
     if (T >= kStreamMinRows && dev::on_device() && experts_->layer(li).cache && stream_in(li, T, j)) return;
     const bool pooled = lane_pool_on();
     // the pool is made here, on the step's thread, at the first lane dispatch (moe_start runs one layer at a
-    // time per model - moe_finish joins the lane before the next moe_start)
-    if (pooled && !lane_pool_) lane_pool_ = std::make_unique<moe::LanePool>(lane_threads());
+    // time per model - moe_finish joins the lane before the next moe_start); the mutex makes even a
+    // concurrent first dispatch on this model create it once
+    {
+        static std::mutex pool_mu;
+        std::lock_guard<std::mutex> g(pool_mu);
+        if (pooled && !lane_pool_) lane_pool_ = std::make_unique<moe::LanePool>(lane_threads());
+    }
     auto work = [this, li, &L, &j, k, lat, T, pooled] {
         try {
             // the lane's picks grouped by expert: each expert's rows read once, its picks up to kMaxN a call, the
@@ -1919,103 +1929,60 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
                 add_chunks(upc, fexp);
                 add_chunks(dnc, lat);
                 // the up outputs, by pick index: the down phase reads the whole row a chunk writes
-                // (booked here, freed when work() returns - no card buffer, 10 MiB a 64-row step at 4096 wide)
+                // (booked here, freed when work() returns - no card buffer; T * top_k * fexp floats,
+                // 8 MiB a 64-row step at top_k 8, 4096 wide, 10 MiB at top_k 10)
                 std::vector<float> upbuf((size_t) T * k * fexp);
-                const size_t nub = moe::act_blocks(L.t_up, lat) + 1;
-                const size_t ndb = moe::act_blocks(L.t_down, fexp) + 1;
-                std::vector<int8_t> up_ac((size_t) T * k * lat);
-                std::vector<float> up_ad((size_t) T * k * nub);
-                std::vector<int> picks;
-                for (int e : order)
-                    for (int i : by_e[(size_t) e]) {
-                        picks.push_back(i);
-                        moe::act_quant(L.t_up, j.latent.data() + (size_t) (i / k) * lat, lat,
-                                       up_ac.data() + (size_t) i * lat, up_ad.data() + (size_t) i * nub);
-                    }
-                std::vector<int8_t> dn_ac((size_t) T * k * fexp);
-                std::vector<float> dn_ad((size_t) T * k * ndb);
                 const int nw = lane_threads();
-                std::atomic<size_t> next_up{0}, next_dn{0}, next_q{0};
-                std::barrier sync{nw}, sync2{nw};
-                auto split_worker = [&] {
-                    auto record = [&] {
-                        std::lock_guard<std::mutex> g(emu);
-                        if (!werr) werr = std::current_exception();
-                    };
-                    bool arrived1 = false, arrived2 = false;
-                    try {
-                        std::vector<uint8_t> stage;
-                        int cached_e = -1;
-                        const uint8_t *up = nullptr, *dn = nullptr;
-                        try {
-                            for (size_t ci; (ci = next_up.fetch_add(1)) < upc.size();) {
-                                const Chunk& c = upc[ci];
-                                if (c.e != cached_e) { experts_->host_rows(li, c.e, stage, &up, &dn); cached_e = c.e; }
-                                const int8_t* ap[moe::lane::kMaxN];
-                                const float* dp[moe::lane::kMaxN];
-                                float* yp[moe::lane::kMaxN];
-                                const std::vector<int>& its = by_e[(size_t) c.e];
-                                for (int q = 0; q < c.nt; ++q) {
-                                    const int i = its[(size_t) c.g0 + q];
-                                    ap[q] = up_ac.data() + (size_t) i * lat;
-                                    dp[q] = up_ad.data() + (size_t) i * nub;
-                                    yp[q] = upbuf.data() + (size_t) i * fexp + c.r0;
-                                }
-                                moe::lane::up(L.t_up, up, lat, fexp, ap, dp, c.nt, yp, L.p.clamp, c.r0, c.r1);
+                const size_t nb = std::max(moe::act_blocks(L.t_up, lat), moe::act_blocks(L.t_down, fexp)) + 1;
+                std::atomic<size_t> next_up{0}, next_dn{0};
+                // moe_lane_split.hpp: the per-worker buffers are allocated inside the try and
+                // the barrier is arrived at on every path, so a worker that fails before it
+                // records werr instead of hanging the pool / terminating a spawned thread
+                moe::split_dispatch(
+                    nw, pooled ? lane_pool_.get() : nullptr, emu, werr,
+                    (size_t) moe::lane::kMaxN * std::max(lat, fexp), (size_t) moe::lane::kMaxN * nb,
+                    [&](moe::SplitWorkerState& st, std::vector<int8_t>& ac, std::vector<float>& ad) {
+                        for (size_t ci; (ci = next_up.fetch_add(1)) < upc.size();) {
+                            const Chunk& c = upc[ci];
+                            if (c.e != st.cached_e) {
+                                experts_->host_rows(li, c.e, st.stage, &st.up, &st.dn);
+                                st.cached_e = c.e;
                             }
-                        } catch (...) {
-                            record();
-                        }
-                        arrived1 = true;
-                        sync.arrive_and_wait();
-                        try {
-                            for (size_t qi; (qi = next_q.fetch_add(1)) < picks.size();) {
-                                const int i = picks[qi];
-                                moe::act_quant(L.t_down, upbuf.data() + (size_t) i * fexp, fexp,
-                                               dn_ac.data() + (size_t) i * fexp, dn_ad.data() + (size_t) i * ndb);
+                            const int8_t* ap[moe::lane::kMaxN];
+                            const float* dp[moe::lane::kMaxN];
+                            float* yp[moe::lane::kMaxN];
+                            const std::vector<int>& its = by_e[(size_t) c.e];
+                            for (int q = 0; q < c.nt; ++q) {
+                                const int i = its[(size_t) c.g0 + q];
+                                int8_t* cc = ac.data() + (size_t) q * std::max(lat, fexp);
+                                float* dd = ad.data() + (size_t) q * nb;
+                                moe::act_quant(L.t_up, j.latent.data() + (size_t) (i / k) * lat, lat, cc, dd);
+                                ap[q] = cc, dp[q] = dd, yp[q] = upbuf.data() + (size_t) i * fexp + c.r0;
                             }
-                        } catch (...) {
-                            record();
+                            moe::lane::up(L.t_up, st.up, lat, fexp, ap, dp, c.nt, yp, L.p.clamp, c.r0, c.r1);
                         }
-                        arrived2 = true;
-                        sync2.arrive_and_wait();
-                        try {
-                            for (size_t ci; (ci = next_dn.fetch_add(1)) < dnc.size();) {
-                                const Chunk& c = dnc[ci];
-                                if (c.e != cached_e) { experts_->host_rows(li, c.e, stage, &up, &dn); cached_e = c.e; }
-                                const int8_t* ap[moe::lane::kMaxN];
-                                const float* dp[moe::lane::kMaxN];
-                                float* yp[moe::lane::kMaxN];
-                                const std::vector<int>& its = by_e[(size_t) c.e];
-                                for (int q = 0; q < c.nt; ++q) {
-                                    const int i = its[(size_t) c.g0 + q];
-                                    ap[q] = dn_ac.data() + (size_t) i * fexp;
-                                    dp[q] = dn_ad.data() + (size_t) i * ndb;
-                                    yp[q] = j.slots.data() + (size_t) i * lat + c.r0;
-                                }
-                                moe::lane::down(L.t_down, dn, fexp, lat, ap, dp, c.nt, yp, c.r0, c.r1);
+                    },
+                    [&](moe::SplitWorkerState& st, std::vector<int8_t>& ac, std::vector<float>& ad) {
+                        for (size_t ci; (ci = next_dn.fetch_add(1)) < dnc.size();) {
+                            const Chunk& c = dnc[ci];
+                            if (c.e != st.cached_e) {
+                                experts_->host_rows(li, c.e, st.stage, &st.up, &st.dn);
+                                st.cached_e = c.e;
                             }
-                        } catch (...) {
-                            record();
+                            const int8_t* ap[moe::lane::kMaxN];
+                            const float* dp[moe::lane::kMaxN];
+                            float* yp[moe::lane::kMaxN];
+                            const std::vector<int>& its = by_e[(size_t) c.e];
+                            for (int q = 0; q < c.nt; ++q) {
+                                const int i = its[(size_t) c.g0 + q];
+                                int8_t* cc = ac.data() + (size_t) q * std::max(lat, fexp);
+                                float* dd = ad.data() + (size_t) q * nb;
+                                moe::act_quant(L.t_down, upbuf.data() + (size_t) i * fexp, fexp, cc, dd);
+                                ap[q] = cc, dp[q] = dd, yp[q] = j.slots.data() + (size_t) i * lat + c.r0;
+                            }
+                            moe::lane::down(L.t_down, st.dn, fexp, lat, ap, dp, c.nt, yp, c.r0, c.r1);
                         }
-                    } catch (...) {
-                        if (!arrived1) {
-                            try { sync.arrive_and_wait(); } catch (...) {}
-                        }
-                        if (!arrived2) {
-                            try { sync2.arrive_and_wait(); } catch (...) {}
-                        }
-                        record();
-                    }
-                };
-                if (pooled) {
-                    lane_pool_->dispatch(split_worker);
-                } else {
-                    std::vector<std::thread> pool;
-                    for (int w = 1; w < nw; ++w) pool.emplace_back(split_worker);
-                    split_worker();
-                    for (auto& t : pool) t.join();
-                }
+                    });
                 if (werr) std::rethrow_exception(werr);
                 return;
             }
