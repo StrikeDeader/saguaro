@@ -720,15 +720,29 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
                 std::fprintf(stderr, "saguaro-model: %s\n", hp.why.c_str());
                 return 1;
             }
-            out = mem::to_json(hp.plan) + "\n";
+            // A card the config names is not visible to this process (a number past the machine's cards, or hidden
+            // by CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES, which the server's child_env writes from the config's
+            // "gpu"): its room reads 0 and the plan as configured cannot run.  The verdict is invalid - the precheck
+            // reading this JSON refuses the config, as the load refuses it by the same check (invisible_cards below,
+            // es.fatal on the serve path) - and the lines name the card and the setting that hides it instead of
+            // "0.00 GiB room - SHORT".  A card that is not there is not short: it is not there.
+            const std::string invis =
+                    hp.per_card && memory->device_backed() ? invisible_cards(a.devices, *memory) : std::string();
+            mem::PlanResult plan_out = hp.plan;             // hp is const: the verdict the JSON carries is this copy's
+            if (!invis.empty()) plan_out.valid = false;
+            out = mem::to_json(plan_out) + "\n";
             if (hp.per_card && !memory->device_backed()) {
                 std::fprintf(stderr, "saguaro-model: the %s seat knows no card's memory - the per-card lines need the "
                                      "device build\n", memory->name());
             } else if (hp.per_card) {
-                std::fprintf(stderr, "%s", card_lines(hp.plan, a.devices).c_str());
-                if (hp.plan.valid) std::fprintf(stderr, "%s", cache_lines(hp.cache, a.devices).c_str());
-                if (!hp.plan.valid) std::fprintf(stderr, "saguaro-model: %s\n", refusal(hp.plan, a.devices).c_str());
-                else if (!hp.cache.why.empty()) std::fprintf(stderr, "saguaro-model: %s\n", hp.cache.why.c_str());
+                if (!invis.empty()) {
+                    std::fprintf(stderr, "saguaro-model: %s\n", invis.c_str());
+                } else {
+                    std::fprintf(stderr, "%s", card_lines(hp.plan, a.devices).c_str());
+                    if (hp.plan.valid) std::fprintf(stderr, "%s", cache_lines(hp.cache, a.devices).c_str());
+                    if (!hp.plan.valid) std::fprintf(stderr, "saguaro-model: %s\n", refusal(hp.plan, a.devices).c_str());
+                    else if (!hp.cache.why.empty()) std::fprintf(stderr, "saguaro-model: %s\n", hp.cache.why.c_str());
+                }
             }
         }
         std::fwrite(out.data(), 1, out.size(), stdout);
@@ -755,6 +769,14 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     }
     if (!fam) {
         es.fatal(err);
+        return 1;
+    }
+    // a card this process cannot see (a number past the machine's cards, or hidden by CUDA_VISIBLE_DEVICES /
+    // HIP_VISIBLE_DEVICES - the server's child_env writes them from the config's "gpu"): its room would read
+    // 0.00 GiB and the plan say SHORT by the whole need.  The load stops here, before any plan, naming the
+    // number and the setting that hides it (host_plan.hpp invisible_cards).
+    if (const std::string invis = invisible_cards(a.devices, *memory); !invis.empty()) {
+        es.fatal(invis);
         return 1;
     }
     const int64_t ctx = a.max_context > 0 ? a.max_context : spec.info.trained_context;

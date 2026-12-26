@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <utility>
@@ -212,6 +213,37 @@ inline mem::MachineFacts card_facts(const std::vector<int>& devices, mem::PartMe
     f.ram_bytes = ram_bytes;
     ttm_facts(f, ttm_limit);
     return f;
+}
+
+// The words for the cards of `devices` this process cannot see (empty when every card is visible).  On a device
+// seat a card that is not there - a number past the machine's cards, or hidden by CUDA_VISIBLE_DEVICES /
+// HIP_VISIBLE_DEVICES, which the server's child_env writes from the config's "gpu" (serve/server.py) - answers
+// mem_info with nothing at all: cudaSetDevice fails and 0, 0 stands (runtime/mem/src/part_memory_device.cpp).
+// The card's room then reads 0.00 GiB and the plan says SHORT by the whole need - the card is not short, it is
+// not there (src/core/remote_experts.cpp's preflight says "device is not visible" for the same case).  The host
+// stops before the plan and names the number and the setting that hides it.  The host seat knows no card's
+// memory (mem_info says 0 for every card): never checked there.
+inline std::string invisible_cards(const std::vector<int>& devices, mem::PartMemory& memory) {
+    if (!memory.device_backed()) return {};
+    std::string why;
+    for (int d : devices) {
+        size_t fr = 0, tot = 0;
+        memory.mem_info(d, &fr, &tot);
+        if (tot) continue;
+        if (!why.empty()) why += "; ";
+        why += "card " + std::to_string(d) + " is not visible to this process";
+        const char* envs[] = {"CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"};
+        bool named = false;
+        for (const char* env : envs) {
+            if (const char* v = std::getenv(env)) {
+                why += ": " + std::string(env) + "=" + v + " hides it";
+                named = true;
+                break;
+            }
+        }
+        if (!named) why += ": the machine has no such card";
+    }
+    return why;
 }
 
 inline std::string gib(uint64_t b) {

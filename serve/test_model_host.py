@@ -1072,6 +1072,45 @@ class HostFakeCardsTest(unittest.TestCase):
         self.assertRegex(msg, r"card [01] needs")
         self.assertIn("SHORT", self.log.read_text())
 
+    def test_an_invisible_card_is_named_not_short(self):
+        # a card this process cannot see (the config's "devices" names it, the machine has no such card - or
+        # CUDA_VISIBLE_DEVICES, which the server's child_env writes from the config's "gpu", hides it): the host
+        # says it is not visible, names the number and the setting, and stops - never "0.00 GiB room - SHORT".
+        # The visibility settings are held out for the whole test: a box's ambient CUDA_VISIBLE_DEVICES="" (or
+        # HIP's - a container that names no card) would otherwise be the setting named for the "no such card"
+        # case below, which asks that neither is set, so the test pins them rather than inherit them.
+        held = {k: os.environ.pop(k) for k in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES") if k in os.environ}
+        try:
+            with self.assertRaises(RuntimeError) as cm:
+                self.engine(cards=2, devices=[0, 2])
+            msg = str(cm.exception)
+            self.assertIn("the model host refused to load", msg)
+            self.assertIn("card 2 is not visible", msg)
+            self.assertIn("the machine has no such card", msg)
+            self.assertNotIn("SHORT", self.log.read_text())
+            # the setting that hides it, named: CUDA_VISIBLE_DEVICES=0,1 (the server's own writing from "gpu")
+            os.environ["CUDA_VISIBLE_DEVICES"] = "0,1"
+            try:
+                with self.assertRaises(RuntimeError) as cm:
+                    self.engine(cards=2, devices=[0, 2])
+                msg = str(cm.exception)
+                self.assertIn("card 2 is not visible", msg)
+                self.assertIn("CUDA_VISIBLE_DEVICES=0,1", msg)
+            finally:
+                del os.environ["CUDA_VISIBLE_DEVICES"]
+            # --plan says the same on its stderr; the verdict is still the JSON the check reads (rc 0, invalid:
+            # the card's room is 0) - never the SHORT lines
+            args = [FAKE, "--pack", FAKE_PACK, "--devices", "0,2", "--numa", "0,0", "--p2p", "0-1", "--parallel", "2",
+                    "--max-context", "4096", "--plan", "--json"]
+            env = dict(os.environ, MODEL_HOST_TEST_FAKE_CARDS="2", MODEL_HOST_TEST_FAKE_MIB="1024")
+            out = subprocess.run(args, capture_output=True, text=True, env=env, timeout=120)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertFalse(json.loads(out.stdout)["valid"])
+            self.assertIn("card 2 is not visible", out.stderr)
+            self.assertNotIn("SHORT", out.stderr)
+        finally:
+            os.environ.update(held)
+
     def test_plan_from_a_settings_file(self):
         # PLAN-model-host-plan-141: `--plan --settings-file <config> --json` - the check saguaro.py's
         # plan_verdict runs on the config the setup just wrote (a model host's config: the host's flags are
