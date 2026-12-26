@@ -183,6 +183,7 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #endif
 #include "saguaro_qfn/core/native_dense.hpp"
 #include "saguaro_qfn/program/batch_read.hpp"
+#include "saguaro_qfn/program/turn_save_gate.hpp"
 #include "saguaro_qfn/program/read_turns.hpp"  // SAGUARO_READ_TURNS: a read and the answers take turns where the slots wait for reads
 #include "saguaro_qfn/program/read_stop.hpp"   // layer-pause-reuse-zero: a stopped slot read keeps every token it read
 #include "saguaro_qfn/program/kept_plan.hpp"   // kept-read-plan-141: a read kept in its slot goes on with the same chunk plan
@@ -23797,7 +23798,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     continue;
                 // an agent's next request often comes within a second or two and drops this save, whose capture stops
                 // this thread for 0.4 s and more: it is taken once the slot has rested (it is written 120 s later anyway)
-                if (now - h.ended < std::chrono::seconds(3)) continue;
+                if (!strata::program::turn_save::rested_for(now, h.ended, 3.0)) continue;
                 const bool same = h.tokens == (int64_t) sl.ids.size() && h.ids == sl.ids;
                 if (same && !(h.track && h.track->broken.load())) {   // saved as it stands
                     if (h.track && h.track->saved_tokens.load() >= h.tokens) h.again = 0;
@@ -24461,7 +24462,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         std::fflush(stderr);
                     }
                 }
-            } else if (strata::program::vlen_pause::idle_waits(eidle_on, conversations.enabled(), give_on)) {   // SAGUARO_ELASTIC_IDLE: the idle slots are looked at every
+            } else if (strata::program::turn_save::idle_polls(strata::program::vlen_pause::idle_waits(eidle_on, conversations.enabled(), give_on), sdir != nullptr, turn_save_on)) {   // SAGUARO_ELASTIC_IDLE: the idle slots are looked at every
                 bool got = false;    // second while no line comes, and at every line; the parked conversations too
                 for (;;) {
                     if (!eidle_tick()) return 1;
