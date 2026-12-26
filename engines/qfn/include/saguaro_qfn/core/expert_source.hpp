@@ -1319,7 +1319,7 @@ private:
     struct Trim { size_t index; uint64_t off, len; };
     std::vector<Trim> complement_trims_;                  ///< coldest first (a take-back walks it from the back)
     std::atomic<int64_t> complement_trim_n_{0};
-    bool relief_gaveup_said_ = false;                     ///< PLAN-relief-reader-fence-142: the fence's give-up was logged for this streak
+    std::atomic<bool> relief_gaveup_said_{false};         ///< PLAN-relief-reader-fence-142: the fence's give-up was logged for this streak (phase 2 runs without complement_mu_, so concurrent reliefs race on it unless atomic)
     uint64_t complement_pin_pref_ = 0;                    ///< the registered prefix a give-way unregistered
     uint64_t complement_lock_end_ = 0;                    ///< the working-set lock was asked over [lock_off, end)
     /// (re-)register the hottest `want` bytes of the complement, cut at an expert boundary (the #1250 rule: a

@@ -3405,13 +3405,12 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint64_t bytes = layer_blob_bytes_[(size_t) layer];
     if (complement_ready_) {
-        const uint8_t* held =
-            resident_blob(index);
+        // PLAN-relief-reader-fence-142: the mark comes BEFORE the latch (reader_fence.hpp's protocol): a relief
+        // that flips its offset in the latch window must see this mark and wait for the copy, not discard under it
+        const reader_fence::Mark mark = mark_reads();
+        const uint8_t* held = resident_blob(index);
         if (held == nullptr && !override_.empty()) held = override_[index];
         if (held != nullptr) {
-            // PLAN-relief-reader-fence-142: the read is inside the call, so the mark ends with it - a relief
-            // that flips its offsets meanwhile waits for this copy instead of discarding under it
-            const reader_fence::Mark mark = mark_reads();
             std::memcpy(dst, held, (size_t) bytes);
             return true;
         }
@@ -3774,19 +3773,18 @@ uint64_t FileExpertSource::relieve_ram_floor(uint64_t bytes, uint64_t floor_live
         reader_fence::ReaderFence& fence = reader_fence::global();
         const uint64_t epoch = fence.open_epoch();
         if (!fence.wait_quiet(epoch, kFenceWaitMs)) {
-            if (!relief_gaveup_said_) {
-                relief_gaveup_said_ = true;
+            if (!relief_gaveup_said_.exchange(true, std::memory_order_relaxed)) {
                 std::fprintf(stderr, "saguaro: the expert RAM tier's relief waited %ld ms for a reader still in a "
-                                     "trimmed blob and gave nothing back this time (the trimmed experts read from "
-                                     "the files until a take-back restores them; a later relief tries again)\n",
-                             kFenceWaitMs);
+                                      "trimmed blob and gave nothing back this time (the trimmed experts read from "
+                                      "the files until a take-back restores them; a later relief tries again)\n",
+                              kFenceWaitMs);
             }
             return 0;
         }
         for (const std::pair<uint64_t, uint64_t>& r : runs)
             (void) strata::platform::discard_range((void*) ((uintptr_t) complement_host_ + r.first),
-                                                   (size_t) (r.second - r.first));
-        relief_gaveup_said_ = false;
+                                                    (size_t) (r.second - r.first));
+        relief_gaveup_said_.store(false, std::memory_order_relaxed);
     }
     return gave;
 #endif
