@@ -944,6 +944,29 @@ def reply_words(msg) -> str:
     return (words + " " + " ".join(calls)).strip()
 
 
+_TAG_RE = re.compile(r"</?[A-Za-z][\w:.-]*>|<\|[^|<>]*\|>")
+
+
+def reply_carried(msg, written: str) -> bool:
+    """Whether the assistant message a client sends back is the reply the engine wrote (`written`, its tokens as text)
+    in another spelling: the reasoning left out, the whitespace folded, tags of its own around it.  A changed word is
+    another reply.  Tool calls are counted, not compared: a client re-orders their arguments."""
+    content = msg.get("content")
+    if isinstance(content, list):
+        content = " ".join(p.get("text") or "" for p in content if isinstance(p, dict))
+    said, _, calls = written.rsplit("</think>", 1)[-1].partition("<tool_call>")
+    words = lambda text: "".join(_TAG_RE.sub("", _THINK_BLOCK_RE.sub("", str(text or ""))).split())  # noqa: E731
+    return words(said) == words(content) and bool(calls) == bool(msg.get("tool_calls"))
+
+
+class Turn(list):
+    """A request's messages, with its prompt before the pictures' placeholders were expanded: `asked` as the template
+    rendered it, `sent` with an earlier reply's own tokens spliced in (the same list when nothing was).  `length`: the
+    prompt's as it went to the engine."""
+    asked = sent = None
+    length = 0
+
+
 class TurnReuse:
     """PLAN-port-conv-reuse: the engine's own tokens for the turn a client sends back re-rendered.
 
@@ -989,8 +1012,19 @@ class TurnReuse:
         base = len(ids)
         if isinstance(hist, int) and not isinstance(hist, bool) and 0 < hist <= len(ids):
             base = hist                            # (a resumed call: the prompt before the segments that went on)
+        # The next request's prompt is compared with what this one rendered to, not with what was sent: that has the
+        # replies' own tokens in it already, and the client spells those replies its own way in every request.
+        asked, sent = getattr(messages, "asked", None), getattr(messages, "sent", None)
+        if asked and sent:
+            if base != messages.length:            # (a resumed call that does not say where it went on from)
+                return
+            ids = list(sent) + ids[base:]
+        else:
+            asked = ids[:base]
+        tail = max(0, min(int(gen_tail or 0), len(asked) - 1))
+        history = (list(sent) if asked and sent else ids[:base])
         with self.lock:
-            self.ring.append({"ids": ids, "hist": base - max(0, min(int(gen_tail or 0), base - 1)),
+            self.ring.append({"ids": ids, "asked": asked[:len(asked) - tail], "history": history[:len(history) - tail],
                               "gen": gen, "messages": list(messages)})
 
     def forget(self) -> None:
@@ -1004,19 +1038,24 @@ class TurnReuse:
         with self.lock:
             return bool(self.ring)
 
-    def splice(self, messages, prompt, head, at, ends=()) -> tuple[list[int], int] | None:
+    def splice(self, messages, prompt, head, at, ends=(), text=None) -> tuple[list[int], int] | None:
         """-> (the tokens to send for this request instead of `prompt`, how many of them are the reply's - every
         token the engine made for it), or None for `prompt` as it is.  `messages` the
         request's own, `prompt` its prompt as rendered, `head` the tokens of the same prompt up to and including the
         reply it carries back - the template rendered over those messages with no generation prompt (Service.
         prepare renders it to find where the reply's spelling ends) - and `at` the index of that reply in `messages`
         (Service._reply_index's).  `ends`: the token ids that end a turn; the template's closing of the reply (its
-        `<|im_end|>` and newline) goes back in after the engine's tokens, less what they already hold of it.
+        `<|im_end|>` and newline) goes back in after the engine's tokens, less what they already hold of it.  `text` turns
+        the engine's tokens into text: with it, a reply the client edited is not taken for the engine's own (reply_carried).
 
         Every remembered turn is tried, newest first: a side request of its own (a title, a summary) answered
         between two turns of this chat must not hide the chat's record.  A record whose history ends anywhere but
         just before `at` is not this request's last turn - the chat moved on several turns since - and is passed
-        over: splicing at `at` with an older record's tokens would drop what came between."""
+        over: splicing at `at` with an older record's tokens would drop what came between.
+
+        When the last reply is not spliced, the replies before it still keep the engine's tokens, up to the newest turn
+        remembered: the client's spelling of them would send the whole conversation back to be read from the first of
+        them on (the answer is then 0 tokens of the reply's)."""
         with self.lock:
             records = list(reversed(self.ring))
         if not records:
@@ -1025,9 +1064,12 @@ class TurnReuse:
             return None
         if not isinstance(messages, list) or not isinstance(prompt, list) or not isinstance(head, list):
             return None
-        hn, why = len(head), None
+        hn, why, earlier = len(head), None, None
         for rec in records:
-            prev, ids, gen, hist = rec["messages"], rec["ids"], rec["gen"], rec["hist"]
+            prev, ids, gen, asked = rec["messages"], rec["ids"], rec["gen"], rec["asked"]
+            if earlier is None and len(prev) <= at and rec["history"] != asked and prompt[:len(asked)] == asked \
+                    and messages[:len(prev)] == prev:
+                earlier = rec["history"] + prompt[len(asked):]
             if len(prev) != at:
                 why = why or "not the last turn"
                 continue
@@ -1038,21 +1080,19 @@ class TurnReuse:
             if not isinstance(back, dict) or back.get("role") != "assistant":
                 why = why or "no reply carried back"
                 continue
-            # (the guard is the message LIST, not the reply's content - the reply's own spelling is never compared,
-            #  because a client re-renders every answer and only the history and the position can be checked.  The
-            #  assumption, stated so it is a choice and not a surprise (REVIEW-RESULT M3): the assistant message
-            #  carried back IS the reply the engine wrote, re-spelled - a client that EDITS or reverts its last
-            #  answer has the engine's original tokens put back in place of the edit.  Checking the content would
-            #  mean assembling the assistant message this server sent and matching it across templates;
-            #  reply_words() is that comparison's shape, and it stays a tool, not a guard here.)
-            if hn <= hist or hn >= len(prompt) or prompt[:hn] != head:
-                why = why or "the prompt does not split"
-                continue
-            if prompt[:hist] != ids[:hist]:
+            if prompt[:len(asked)] != asked:
                 why = why or "the history moved"
                 continue
+            # (REVIEW-RESULT M3: without this a client that edits its last answer had the engine's original tokens put
+            #  back in place of the edit)
+            if text is not None and not reply_carried(back, text(gen)):
+                why = why or "the reply was edited"
+                continue
+            if hn <= len(asked) or hn >= len(prompt) or prompt[:hn] != head:
+                why = why or "the prompt does not split"
+                continue
             # (an answer cut at max_tokens holds no <|im_end|>, a finished one not the newline after it)
-            close = next((k for k in range(hn - 1, hist - 1, -1) if head[k] in ends), hn)
+            close = next((k for k in range(hn - 1, len(asked) - 1, -1) if head[k] in ends), hn)
             if close < hn and gen[-1] == head[close]:
                 close += 1
             out = list(ids) + list(gen) + list(prompt[close:])
@@ -1062,7 +1102,7 @@ class TurnReuse:
             return out, len(gen)
         with self.lock:
             self.missed[why or "nothing remembered"] += 1
-        return None
+        return (earlier, 0) if earlier is not None else None
 
     def figures(self) -> dict:
         """/metrics: how often the re-injection happened, and why it did not when it could have."""

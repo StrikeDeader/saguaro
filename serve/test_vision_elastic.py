@@ -236,6 +236,22 @@ class ElasticVision(unittest.TestCase):
         self.assertTrue(svc.vision.running)
         self.assertEqual(svc.engine.vram_calls, [1536])
 
+    def test_a_picture_chat_s_respelled_reply_is_recognised(self):
+        # (the prompt as sent has a picture's placeholder once for each of its tokens, the next one as rendered once)
+        from serve.qfn_engine import TurnReuse
+        svc, _ = self.make(lend=True)
+        svc.engine.turn_reuse = turns = TurnReuse()
+        msgs = [{"role": "user", "content": [{"type": "text", "text": "what is this?"}, {"type": "image", "source": "x.png"}]}]
+        kw = {}
+        ids, _, _ = svc.prepare(msgs, None, kw)
+        gen = svc.tok.encode("a  cat")
+        turns.remember(ids, gen, kw["_gen_tail"], kw["_turn"])
+        svc.embeddings.path.unlink()
+        msgs = msgs + [{"role": "assistant", "content": "a cat"}, {"role": "user", "content": "sure?"}]
+        ids2, _, _ = svc.prepare(msgs, None, {})
+        self.assertEqual(turns.figures()["hits"], 1)
+        self.assertEqual(ids2[:len(ids) + len(gen)], ids + gen)
+
     def test_a_cache_that_cannot_shrink_still_gets_its_encoder(self):
         svc, log = self.make(refuse=True)                       # an engine without --vram-elastic
         self.picture(svc)                                       # the refusal costs a log line, not the request
