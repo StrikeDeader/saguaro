@@ -1803,19 +1803,23 @@ int main() {
     # (AMD (HIP) builds the same engine: the EXL3 kernels' HIP paths as the shared exl3.cu's, tensor parallel over
     #  peer copies, the DSpark draft and the vision tower through hipBLAS - include/saguaro/hip_compat)
     set(_mm3_nv_sources src/mm3/mm3_exl3.cu src/mm3/mm3_dspark.cu src/mm3/mm3_vision.cu src/mm3/mm3_tp.cu)
-    add_executable(maya-mm3 src/mm3/mm3_main.cpp src/mm3/mm3_model.cu src/mm3/mm3_kernels.cu src/mm3/mm3_cpu.cpp
+    # (the engine as a library: saguaro-mm3's program and the model host's family - models/mm3 - link the same objects)
+    add_library(mm3_engine STATIC src/mm3/mm3_model.cu src/mm3/mm3_kernels.cu src/mm3/mm3_cpu.cpp
                             src/mm3/mm3_host.cpp ${_mm3_nv_sources} ${_mm3_gguf_sources} ${_mm3_gguf_cpu_sources})
+    add_executable(maya-mm3 src/mm3/mm3_main.cpp)
     set_target_properties(maya-mm3 PROPERTIES OUTPUT_NAME saguaro-mm3)   # the program's name (the target keeps its old one)
+    target_include_directories(mm3_engine PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml)
     target_include_directories(maya-mm3 PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml)
     # (the CPU lane: the shared CPU EXL3 kernels, used as they are; ggml-cpu's dots for a GGUF's experts)
-    target_link_libraries(maya-mm3 PRIVATE maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target}
-                                           ${_maya_gpu_blas_target})
+    target_link_libraries(mm3_engine PUBLIC maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target}
+                                            ${_maya_gpu_blas_target})
+    target_link_libraries(maya-mm3 PRIVATE mm3_engine)
     # (ds4_iq.cu without the rest of maya-ds4: its dependent launch (src/ds4/ds4_pdl.cuh) and its AMD prompt experts'
     #  MMQ (MAYA_DS4_EXPERT_MMQ) left out - MiniMax's kernels launch as before)
-    target_compile_definitions(maya-mm3 PRIVATE MAYA_DS4_IQ_ONLY)
+    target_compile_definitions(mm3_engine PRIVATE MAYA_DS4_IQ_ONLY)
     if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)   # (the prompt path's dense GEMMs on AMD: ds4_lt.cu, measured)
       set_source_files_properties(src/ds4/ds4_lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
-      target_link_libraries(maya-mm3 PRIVATE roc::hipblaslt)
+      target_link_libraries(mm3_engine PUBLIC roc::hipblaslt)
     endif()
     # Tencent's Hy4-flash (a GGUF set, tools/hy4/pack_gguf.py): its own engine (src/hy4) on the ggml block-type kernels
     # and CPU rows of src/hy4/ds4 (upstream Maya v1.1.72's src/ds4/ds4_iq* + our AVX1 rows; the other engines keep
@@ -2019,7 +2023,7 @@ int main() {
       endif()
     endif()
     if(_mm3_filter)
-      foreach(_t maya-mm3 mm3_exl3_test mm3_gguf_test mm3_kv_test mm3_kernels_test)
+      foreach(_t mm3_engine maya-mm3 mm3_exl3_test mm3_gguf_test mm3_kv_test mm3_kernels_test)
         if(TARGET ${_t})
           set_target_properties(${_t} PROPERTIES CUDA_ARCHITECTURES "${_mm3_archs}")
         endif()
@@ -3706,7 +3710,7 @@ endif()
 # the same flags as before (after the gencode flags now, not before them - the same code); the genex keeps it off
 # the HIP pass and off every C++ file.
 if(_maya_pascal_dlcm)
-  foreach(_t maya_core maya_kernels maya_engine maya_prefill maya maya-ds4 maya-mm3 maya-hy4
+  foreach(_t maya_core maya_kernels maya_engine maya_prefill maya maya-ds4 mm3_engine maya-hy4
              ik2_kernels saguaro-ik2 saguaro-ling maya_mmq)
     if(TARGET ${_t})
       target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xptxas -dlcm=ca>)
@@ -3730,6 +3734,9 @@ add_subdirectory(models/glm)
 # seat over today's engine (qfn_model.cpp - refuses by name until MU-6's routing unit extracts the
 # engine's host API) and their ctest. The library is CPU code; it links into saguaro-model below.
 add_subdirectory(models/qfn)
+# MiniMax-M3.1-Flash: the family's declaration, its Model over mm3_engine (above; without it bind() refuses by name)
+# and their CPU tests (docs/design/MM3-ON-HOST.md)
+add_subdirectory(models/mm3)
 
 # The model host (PLAN-migration P4 item 3 / MU-6; ref/ARCH-saguaro.md 1-3): `saguaro-model` serves any family
 # registered on include/saguaro/model/model.hpp over wire 3. saguaro_wire: the generated codec + the handshake
@@ -3767,7 +3774,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   endif()
 endif()
 add_executable(saguaro-model app/model_host/main.cpp)
-target_link_libraries(saguaro-model PRIVATE saguaro_host nemochonk_model glimmer_model qfn_model maya_warnings)
+target_link_libraries(saguaro-model PRIVATE saguaro_host nemochonk_model glimmer_model qfn_model mm3_family maya_warnings)
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   # (PLAN-rt-device-arena item 3: the DeviceArena's backends - the CUDA VMM ops and the HIP dynamic pool -
   # compile in every GPU build, so the HIP syntax check and the CUDA build see them; nothing calls them
