@@ -3943,11 +3943,11 @@ def refresh_engine(cfg: dict) -> str | None:
     refresh_start_vision(cfg)                          # (the picture reader: not in the engine's stamp)
 
 
-def say_building_soon() -> None:
+def say_building_soon(what: str = "engine") -> None:
     """One line at the beginning of a start that really must build: what it is about to do, and what a
     supervisor's start time limit does to it (a build takes minutes; a limit that stops a start after
     five minutes kills it before the model loads, so the update - which builds unattended - comes first)."""
-    say("  Building the engine first (a few minutes) - a supervisor with a short start time limit will stop "
+    say(f"  Building the {what} first (a few minutes) - a supervisor with a short start time limit will stop "
         "this start before the model loads: run --update first, then start.")
 
 
@@ -3958,7 +3958,7 @@ def refresh_start_vision(cfg: dict) -> None:
     from another source."""
     if cfg.get("backend") == "metal" or not isinstance(cfg.get("vision"), dict) or not cfg["vision"].get("exe"):
         return
-    if not refresh_vision(cfg, build_missing=True):
+    if not refresh_vision(cfg, build_missing=True, at_start=True):
         fail("the picture reader did not compile (the reason is above): the engine from before does not match "
              "this version, so it is not started", f"run {ME} --setup --rebuild to compile it again")
 
@@ -4445,7 +4445,7 @@ def vision_stamp_current(vmeta: dict, src: str, meta: dict, pc: dict, qfn: bool 
         and (not qfn or vmeta.get("backend") == pc.get("backend"))
 
 
-def refresh_vision(cfg: dict, moved_aside: bool = False, build_missing: bool = False) -> bool:
+def refresh_vision(cfg: dict, moved_aside: bool = False, build_missing: bool = False, at_start: bool = False) -> bool:
     """--update: the config's picture reader whose source changed (vision-glm in build-vision, vision-qfn in
     build-vision-qfn): compiled again when it is installed and stale.  A config without pictures, or a reader that
     was never built here, is left alone - the setup builds those (a start passes build_missing=True and builds
@@ -4453,7 +4453,8 @@ def refresh_vision(cfg: dict, moved_aside: bool = False, build_missing: bool = F
     gone: do_update then fails the run naming the config, as it does for the engine's build (docs/SETUP.md
     promises a failed build exits non-zero); True otherwise - nothing to do, already current, or compiled.
     moved_aside: the reader's file was moved aside by do_update because a process ran it (Windows' file-in-use
-    rule) - it is missing from its place, but it IS installed, so the check and the rebuild still run."""
+    rule) - it is missing from its place, but it IS installed, so the check and the rebuild still run.
+    at_start: this is a start, not --update - a build that really happens says so with say_building_soon()."""
     vis = cfg.get("vision")
     if not isinstance(vis, dict) or not vis.get("exe"):
         return True
@@ -4479,6 +4480,8 @@ def refresh_vision(cfg: dict, moved_aside: bool = False, build_missing: bool = F
         warn(f"the picture reader's llama.cpp source ({llama}) is gone: it is not recompiled - {ME} --setup --rebuild "
               "fetches it and compiles again")
         return False   # (stale or missing and unbuildable: named, not silently left for the next start)
+    if at_start:
+        say_building_soon("picture reader")
     say("  The picture reader's source changed since it was compiled (an update): compiling what changed ...")
     built = compile_vision_qfn(pc, meta, llama, src) if qfn else compile_vision(pc, meta, llama, src)
     if not built:

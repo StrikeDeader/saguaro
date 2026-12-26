@@ -176,7 +176,36 @@ class StartStampTest(unittest.TestCase):
         with mock.patch.object(SG, "engine_stamp_verdict", return_value=("current", "maya", None)), \
                 mock.patch.object(SG, "refresh_vision", return_value=True) as vision:
             self.assertIsNone(SG.refresh_engine(cfg))
-            vision.assert_called_once_with(cfg, build_missing=True)
+            vision.assert_called_once_with(cfg, build_missing=True, at_start=True)
+
+    def test_vision_only_build_at_a_start_says_so_with_the_supervisor_line(self):
+        # engine current, reader missing: the start builds only the reader - the supervisor line still prints
+        cfg = {**self.cfg, "vision": {"exe": str(self.build / "vision-glm")}}
+        meta = _meta(self.root)
+        with mock.patch.object(SG, "read_json",
+                               side_effect=lambda p: meta if str(p).endswith("MAYA-BUILD.json") else {}), \
+                mock.patch.object(SG.S, "source_hash", return_value="src"), \
+                mock.patch.object(SG, "compile_vision", return_value=True) as compile_vision, \
+                mock.patch.object(SG, "say") as say:
+            self.assertTrue(SG.refresh_vision(cfg, build_missing=True, at_start=True))
+            compile_vision.assert_called_once()
+            self.assertTrue(any("Building the picture reader first" in str(a) and "supervisor" in str(a)
+                                and "--update first" in str(a)
+                                for call in say.call_args_list for a in call.args))
+
+    def test_vision_build_at_an_update_does_not_print_the_supervisor_line(self):
+        cfg = {**self.cfg, "vision": {"exe": str(self.build / "vision-glm")}}
+        self.exe.write_text("engine")  # (a never-built reader is left to setup without build_missing)
+        (self.build / "vision-glm").write_text("reader")
+        meta = _meta(self.root)
+        with mock.patch.object(SG, "read_json",
+                               side_effect=lambda p: meta if str(p).endswith("MAYA-BUILD.json") else {}), \
+                mock.patch.object(SG.S, "source_hash", return_value="src"), \
+                mock.patch.object(SG, "compile_vision", return_value=True) as compile_vision, \
+                mock.patch.object(SG, "say") as say:
+            self.assertTrue(SG.refresh_vision(cfg))
+            compile_vision.assert_called_once()
+            self.assertFalse(any("supervisor" in str(a) for call in say.call_args_list for a in call.args))
 
     def test_ik2_metal_current_rejects_a_binary_older_than_its_stamp(self):
         build = self.root / "build-metal" / "ik2-metal"
