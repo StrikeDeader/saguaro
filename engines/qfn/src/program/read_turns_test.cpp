@@ -74,7 +74,7 @@ int main() {
     check(!rt::applies(true, true, false, false, 2) && rt::applies(true, true, false, false, 1), "a high read gives way to nobody");
     check(!rt::read_gives_way(true, true, 5000, true, true) && rt::read_gives_way(true, true, rt::kStuckReadMs, false, true), "after a stuck turn the read goes on for long");
     check(rt::small_chunk(true, true, 8192, 900, true) == 0, "and in its own chunks");
-    check(rt::default_on(false, false) && !rt::default_on(true, false) && !rt::default_on(false, true), "on with CUDA, off on HIP and Metal");
+    check(rt::default_on(false, false) && !rt::default_on(true, false) && rt::default_on(false, true), "on with CUDA and Metal, off on HIP");
     check(rt::on(nullptr, true) == rt::kDefaultOn && rt::on("", true) == rt::kDefaultOn, "unset or empty: the backend's default");
     for (const bool dflt : {false, true})
         for (const bool file : {false, true}) {

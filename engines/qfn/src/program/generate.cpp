@@ -21274,7 +21274,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (ok) mrope_identity = true;
             return ok;
         };
-        // SAGUARO_READ_TURNS (read_turns.hpp; on by default with CUDA and the file source): where the slots wait for a read (adm_serial), the read
+        // SAGUARO_READ_TURNS (read_turns.hpp; on by default with CUDA and on the Mac, with the file source): where the slots wait for a read (adm_serial), the read
         // and the answers take turns at its chunk ends.  The answers' turn never overlaps a read: its thread has ended
         // and its run gave the prompt's buffers back
         static const bool read_turns_on = strata::program::read_turns::on(std::getenv("SAGUARO_READ_TURNS"), adm_serial_file);
