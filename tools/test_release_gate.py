@@ -683,6 +683,25 @@ class ProdClear(unittest.TestCase):
         self.assertLess(s.index(RG.MANGONEL_UNLOAD), s.index("served_smoke.py"))
         self.assertLess(s.index("trap gate_restore EXIT"), s.index("served_smoke.py"))
 
+    def test_a_preexisting_hold_is_left_alone(self):
+        """PLAN-gate-only-142: the hold is removed only when this run created it - a hold another run
+        already had (its agents still held) survives the step's trap."""
+        for host in ("mangonel", "mortar"):
+            s = steps(host=host)["served-smoke"]
+            self.assertIn(f"[ -e /tmp/{host}.hold ]", s)
+            self.assertLess(s.index(f"[ -e /tmp/{host}.hold ]"), s.index(f"touch /tmp/{host}.hold"))
+            self.assertIn("GATE_HOLD_OWNED=1", s)
+            # the trap removes it only under GATE_HOLD_OWNED=1 (set only on the create branch)
+            self.assertIn('if [ "${GATE_HOLD_OWNED:-}" = 1 ]; then', s)
+            self.assertLess(s.index('if [ "${GATE_HOLD_OWNED:-}" = 1 ]; then'),
+                            s.index(f"rm -f /tmp/{host}.hold"))
+        self.assertEqual(RG._hold_take_script("/tmp/paul.hold"),
+                         "if [ -e /tmp/paul.hold ]; then echo preexisting; "
+                         "else touch /tmp/paul.hold && echo created; fi")
+        self.assertTrue(RG._hold_owned(0, "created\n"))
+        self.assertFalse(RG._hold_owned(0, "preexisting\n"))
+        self.assertFalse(RG._hold_owned(1, "created\n"))
+
     def test_every_host_takes_the_card_hold_before_production_stops_and_gives_it_back(self):
         for host in ("mangonel", "mortar", "paul"):
             s = steps(host=host)["served-smoke"]
@@ -1240,9 +1259,12 @@ class RunHost(unittest.TestCase):
     def setUp(self):
         self.calls = []
         self.replies = {}                       # host -> a list of (rc, out) consumed in order
+        self.paul_hold_preexisting = False
 
         def fake_ssh_run(host, script):
             self.calls.append((host, script))
+            if script.startswith("if [ -e /tmp/paul.hold ]"):
+                return 0, ("preexisting\n" if self.paul_hold_preexisting else "created\n")
             seq = self.replies.get(host)
             if seq:
                 return seq.pop(0)
@@ -1266,13 +1288,21 @@ class RunHost(unittest.TestCase):
         self.assertEqual(rows[-1]["verdict"], "PASS")
         calls = without_cleanup(self.calls)
         holds = [s for h, s in calls if h == "mangonel"]
-        self.assertEqual(holds, ["touch /tmp/paul.hold", "rm -f /tmp/paul.hold"] * 9)   # (9 model steps: smoke, monitor, page, saves, long-answer, long-ctx, ram-growth, load, soak)
+        self.assertEqual(holds, [RG._hold_take_script("/tmp/paul.hold"), "rm -f /tmp/paul.hold"] * 9)   # (9 model steps: smoke, monitor, page, saves, long-answer, long-ctx, ram-growth, load, soak)
         # (the hold pairs around each model step, in order)
         for tool in ("served_smoke.py", "vision_smoke.py", "long_answer_check.py", "long_ctx_check.py",
                      "ram_growth.py run", "parity_load.py", "ckpt_reuse_bench.py"):
             i = next(i for i, (h, s) in enumerate(calls) if h == "paul" and tool in s)
-            self.assertEqual(calls[i - 1], ("mangonel", "touch /tmp/paul.hold"), tool)
+            self.assertEqual(calls[i - 1], ("mangonel", RG._hold_take_script("/tmp/paul.hold")), tool)
             self.assertEqual(calls[i + 1], ("mangonel", "rm -f /tmp/paul.hold"), tool)
+
+    def test_a_preexisting_paul_hold_is_not_removed(self):
+        self.paul_hold_preexisting = True
+        rc, rows, _ = self.run_host("paul")
+        self.assertEqual(rc, 0)
+        self.assertEqual(rows[-1]["verdict"], "PASS")
+        holds = [s for h, s in self.calls if h == "mangonel"]
+        self.assertEqual(holds, [RG._hold_take_script("/tmp/paul.hold")] * 8)   # (8 model steps, no rm: not ours)
 
     def test_the_other_hosts_need_no_hold_over_ssh(self):
         for host in ("mangonel", "mortar", "mac"):
@@ -1292,7 +1322,7 @@ class RunHost(unittest.TestCase):
         self.assertEqual(rows[-1]["verdict"], "AWAY")
         self.assertEqual(rows[-1]["reason"], "AWAY: GPU 1 still shows 20000 MiB")
         self.assertEqual([s for h, s in self.calls if h == "mangonel"],
-                         ["touch /tmp/paul.hold", "rm -f /tmp/paul.hold"])   # (the hold is removed again)
+                         [RG._hold_take_script("/tmp/paul.hold"), "rm -f /tmp/paul.hold"])   # (the hold is removed again)
         self.assertIn("AWAY paul:", out)
 
     def test_the_hold_is_removed_even_when_the_host_is_unreachable(self):
@@ -1301,7 +1331,7 @@ class RunHost(unittest.TestCase):
         rc, rows, _ = self.run_host("paul")
         self.assertEqual(rc, 2)
         self.assertEqual([s for h, s in self.calls if h == "mangonel"],
-                         ["touch /tmp/paul.hold", "rm -f /tmp/paul.hold"])
+                         [RG._hold_take_script("/tmp/paul.hold"), "rm -f /tmp/paul.hold"])
         self.assertEqual(rows[-1]["verdict"], "AWAY")
         self.assertIn("unreachable", rows[-1]["reason"])
 
@@ -2301,6 +2331,104 @@ class SoakFlags(unittest.TestCase):
         rc, out = run_main("mangonel", "v1.3.0-beta.1", "--dry-run", "--soak")
         self.assertEqual(rc, 0)
         self.assertIn("--- soak ---", out)
+
+
+class OnlySkipSteps(unittest.TestCase):
+    """--only / --skip-steps: the soak can be run alone on a commit, a run with --only is recorded partial,
+    and passes of the same commit from several runs add up (PLAN-gate-only-142)."""
+
+    def names(self, host, ref, **kw):
+        return [name for name, _ in RG.steps_for(host, ref, knobs(**kw))]
+
+    def test_only_keeps_the_gate_order_not_the_input_order(self):
+        self.assertEqual(self.names("mangonel", "v1.3.0-rc8", only="ram-growth,update,soak"),
+                         ["update", "ram-growth", "soak"])
+
+    def test_only_soak_on_a_commit(self):
+        self.assertEqual(self.names("mangonel", "some/branch", only="soak"), ["soak"])
+        self.assertEqual(self.names("win", "some/branch", only="soak"), ["soak"])
+
+    def test_only_load_without_the_load_flag(self):
+        self.assertEqual(self.names("mangonel", "some/branch", only="load"), ["load"])
+
+    def test_skip_steps_removes_them_keeping_order(self):
+        self.assertEqual(self.names("mangonel", "v1.3.0-rc8", skip_steps="soak,page"),
+                         [n for n in STEP_NAMES if n != "page"])
+
+    def test_only_then_skip(self):
+        self.assertEqual(self.names("mangonel", "v1.3.0-rc8", only="update,build-log,report",
+                                    skip_steps="report"),
+                         ["update", "build-log"])
+
+    def test_unknown_names_are_refused(self):
+        with self.assertRaises(ValueError):
+            self.names("mangonel", "v1.3.0-rc8", only="soak,bogus")
+        with self.assertRaises(ValueError):
+            self.names("mangonel", "v1.3.0-rc8", skip_steps="bogus")
+
+    def test_no_step_left_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.names("mangonel", "v1.3.0-rc8", only="soak", skip_steps="soak")
+
+    def test_the_cli_dry_run_runs_only_the_named_step(self):
+        rc, out = run_main("mangonel", "some/branch", "--dry-run", "--only", "soak")
+        self.assertEqual(rc, 0)
+        self.assertIn("--- soak ---", out)
+        self.assertNotIn("--- update ---", out)
+        with self.assertRaises(SystemExit):
+            run_main("mangonel", "v1.3.0-rc8", "--dry-run", "--only", "bogus")
+
+    def test_a_partial_run_is_recorded_partial(self):
+        with tempfile.TemporaryDirectory() as t:
+            j = Path(t) / "gate.jsonl"
+            orig = RG.ssh_run
+            RG.ssh_run = lambda host, script: (0, "")
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = RG.run_host("mangonel", "some/branch", knobs(only="soak"), j)
+            finally:
+                RG.ssh_run = orig
+            self.assertEqual(rc, 0)
+            rows = RG.load_rows(j)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["steps"], {"soak": "PASS"})
+            self.assertIs(rows[0]["partial"], True)
+
+    def _partial_row(self, ref, host, steps, ts, partial=True):
+        return {"ts": ts, "ref": ref, "host": host, "verdict": "PASS", "reason": "",
+                "steps": steps, "partial": partial}
+
+    def test_partial_passes_of_the_same_commit_add_up(self):
+        rows = []
+        for h in RG.HOSTS:
+            rows.append(self._partial_row("v1.3.0-rc8", h, {"soak": "PASS"}, "2026-12-05T01:00:00+00:00"))
+            rows.append(self._partial_row("v1.3.0-rc8", h,
+                                          {k: "PASS" for k in (WIN_STEP_NAMES if h == "win" else STEP_NAMES)},
+                                          "2026-12-05T02:00:00+00:00"))
+        latest = RG.latest_by_host(rows)
+        self.assertEqual(latest[("v1.3.0-rc8", "mangonel")]["steps"].get("soak"), "PASS")
+        self.assertIs(latest[("v1.3.0-rc8", "mangonel")]["partial"], False)
+        ok, _ = RG.release_plan("v1.3.0-rc8", latest)
+        self.assertTrue(ok)
+
+    def test_a_partial_run_alone_is_never_release_ready(self):
+        rows = [self._partial_row("v1.3.0-rc8", h, {"soak": "PASS", "ram-growth": "PASS"},
+                                  "2026-12-05T01:00:00+00:00") for h in RG.HOSTS]
+        latest = RG.latest_by_host(rows)
+        self.assertIs(latest[("v1.3.0-rc8", "mangonel")]["partial"], True)
+        ok, lines = RG.release_plan("v1.3.0-rc8", latest)
+        self.assertFalse(ok)
+        self.assertIn("partial", "\n".join(lines))
+        self.assertIn("partial", RG.release_ready_line("v1.3.0-rc8", latest, "PASS"))
+        self.assertIn("partial", RG.table_text("v1.3.0-rc8", rows))
+
+    def test_a_full_run_stays_complete_after_a_partial_soak_rerun(self):
+        rows = [row("v1.3.0-rc8", h, "PASS", ts="2026-12-05T01:00:00+00:00") for h in RG.HOSTS]
+        rows += [self._partial_row("v1.3.0-rc8", h, {"soak": "PASS"}, "2026-12-05T02:00:00+00:00")
+                 for h in RG.HOSTS]
+        latest = RG.latest_by_host(rows)
+        self.assertIs(latest[("v1.3.0-rc8", "mangonel")]["partial"], False)
+        self.assertTrue(RG.release_plan("v1.3.0-rc8", latest)[0])
 
 
 class MainModes(unittest.TestCase):

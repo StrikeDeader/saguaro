@@ -1011,12 +1011,14 @@ def run_host(host: str, a, out_dir: Path, ssh=None) -> tuple:
                 print(f"REFUSED {name} ({host}): {refusals[0]}", flush=True)
                 continue
         hold = RG.PAUL_HOLD if (host == "paul" and c["wrap"] == "full") else None
+        hold_owned = False
         if hold:
-            ssh(hold[0], f"touch {hold[1]}")
+            rc_h, out_h = ssh(hold[0], RG._hold_take_script(hold[1]))
+            hold_owned = RG._hold_owned(rc_h, out_h)
         try:
             rc, out = ssh(host, c["script"])
         finally:
-            if hold:
+            if hold and hold_owned:
                 ssh(hold[0], f"rm -f {hold[1]}")
         measured = parse_measured(out)
         metrics_detail = None
