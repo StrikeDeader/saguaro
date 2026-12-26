@@ -21209,15 +21209,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                                                        o.prompt_cache_root, j.turn_at, root_run);
             // The last tokens of a prompt go through the slot's windows with its last token, not through a prompt pass of
             // their own: what follows the turn checkpoint when one window holds it, or a whole read the lane would take.
-            j.read_end = n - 1;
-            // (a picture chat's too: text after its last picture, at the slot's own positions - the prompt path would stage
-            //  the whole K/V once more for them)
-            const bool tail_text = !j.r.img || (strata::kernels::slot_rope_enabled() &&
-                                                std::find(j.r.ids.begin() + (std::ptrdiff_t) std::max(j.at, j.turn_at), j.r.ids.end(), (int64_t) kImagePad) == j.r.ids.end());
-            if (lane_reads && tail_text) {
-                if (!j.r.img && n - 1 - j.at <= fast_lane_max) j.read_end = j.at;
-                else if (j.turn_at > j.at && n - j.turn_at <= (int64_t) strata::kernels::kVerifyMaxT) j.read_end = j.turn_at;
-            }
+            j.read_end = strata::program::prompt_tail_read_end(j.r.ids, j.at, j.turn_at, j.r.img,
+                                                               strata::kernels::slot_rope_enabled(), lane_reads,
+                                                               fast_lane_max, (int64_t) strata::kernels::kVerifyMaxT,
+                                                               (int64_t) kImagePad);
             j.grid_at.clear();   // SAGUARO_SLOT_GRID / SAGUARO_CKPT_SPREAD: where this read saves grid checkpoints
             if ((ckpt_spread > 0 || slot_grid_buckets >= 2) && o.prompt_cache > 0 && o.prompt_cache_every > 0 &&
                 j.r.ckpt && !j.r.img) {

@@ -144,6 +144,27 @@ inline int64_t admit_turn_cut(const std::vector<Tok>& ids, int64_t resume, int64
     return at;
 }
 
+/// Where the prompt path stops and the slot's windows take the last tokens of a prompt: `n - 1` (the prompt path
+/// reads all but the last token, which the first window carries), or `at` for a text read whose tail from the resume
+/// fits the fast lane, or `turn_at` when the tail past the turn checkpoint fits one verify window.  A picture chat
+/// takes the `turn_at` form only when its tail holds no picture: the window resolves positions per slot (SlotRope),
+/// so text after a picture is safe there, but a picture cell itself must go through the prompt path (its embeddings
+/// and three-part positions).  `slot_rope` off, a picture chat keeps the prompt path.  The picture scan starts at
+/// max(at, turn_at): a picture between the resume and the turn checkpoint is read by the prompt path either way.
+template <class Tok>
+inline int64_t prompt_tail_read_end(const std::vector<Tok>& ids, int64_t at, int64_t turn_at, bool img, bool slot_rope,
+                                    bool lane_reads, int64_t fast_lane_max, int64_t verify_max, Tok image_pad) {
+    const int64_t n = (int64_t) ids.size();
+    if (!lane_reads || n <= 0 || at >= n) return n - 1;
+    const int64_t scan_from = std::clamp(std::max(at, turn_at), int64_t{0}, n);
+    const bool tail_text = !img || (slot_rope &&
+        std::find(ids.begin() + (std::ptrdiff_t) scan_from, ids.end(), image_pad) == ids.end());
+    if (!tail_text) return n - 1;
+    if (!img && n - 1 - at <= fast_lane_max) return at;
+    if (turn_at > at && n - turn_at <= verify_max) return turn_at;
+    return n - 1;
+}
+
 /// A group of `gs` slots must not start a window while a slot reads below one of its active slots: that window's pad
 /// row would write the reading slot's state.
 inline bool group_pads_reading(const bool* active, const bool* reading, int gs) {
