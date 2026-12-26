@@ -328,4 +328,11 @@ inline int accepted(int n_rows, const int32_t* pick, const int32_t* tok, const b
     return k;
 }
 
+/// A draft round with `n` drafts landed has all the windows after it can take: `after` past the first draft below `sure`,
+/// or past `most` when they all clear it.  Asked as each draft lands, so that first one is `after` places back.
+template <class Prob>
+inline bool round_ends(int n, int after, int most, float sure, Prob&& prob) {
+    return after > 0 && n > after && (n - after > most || prob(n - 1 - after) < sure);
+}
+
 }  // namespace strata::program::window_plan
