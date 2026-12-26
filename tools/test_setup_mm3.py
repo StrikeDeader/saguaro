@@ -76,6 +76,7 @@ class Gate(unittest.TestCase):
             shown = [r[0] for r in seen["rows"]]
             self.assertTrue(any("EXL3" in s for s in shown), shown)        # (the EXL3 quant is on the front)
             self.assertTrue(any(s.startswith("GGUF") for s in shown), shown)   # (the Maya GGUF quant, the rec)
+            self.assertFalse(any("experimental" in str(r) for r in seen["rows"]), seen["rows"])
 
     def test_amd_companions(self):
         """A GGUF's pictures and drafting on AMD: the EXL3 repo's files, as on NVIDIA (no AMD-only text-only stop)."""
