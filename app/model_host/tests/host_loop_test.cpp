@@ -7,6 +7,7 @@
 // whole history; an edited reply reuses the reply-start checkpoint; park + restore over the resident limit; a
 // save to the session dir, a new store (a restart) and a continuation from the file; a seeded sampled request
 // repeats; stop / length; a bad prompt fails alone.
+#include "../host_plan.hpp"
 #include "saguaro/conv/root.hpp"
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
@@ -1448,6 +1449,179 @@ void move_cases(bool device) {
     fs::remove_all(base);
 }
 
+// SAGUARO_HOST_GIVEWAY_TABLE (ref/ELASTIC-HOST-PLAN.md 5.1, host-giveway-142 step 3): the card budget asks the
+// compiled give-way table's order (config::kGiveWayOrder) instead of the single give_way at the cache's floor.  A
+// fake family records the rank sequence the walk asks: enough at the first rank, all ranks needed, nothing gives
+// (the request waits as today - the walk adds no new end), and a chat that is being saved (rank 1 never touches
+// it - its memory is lent to the writer, LIFE-11).
+namespace {
+
+// The fake family: per-rank pools it gives from, recording every ask (rank, want) in the walk's order.
+struct GwFamily {
+    std::vector<std::pair<int, uint64_t>> order;   // (rank, want) asked, in order
+    std::map<int, uint64_t> pool, given;           // rank -> bytes it can give / has given
+    uint64_t give(int rank, uint64_t want) {
+        order.push_back({rank, want});
+        uint64_t left = 0;
+        if (auto it = pool.find(rank); it != pool.end()) left = it->second - given[rank];
+        uint64_t n = want < left ? want : left;
+        given[rank] += n;
+        return n;
+    }
+};
+
+// Wire a recording table walk into a CardBudget (host_main's wiring, over the fake family): ranks 1, 5 and 7,
+// each recording its ask.  The lambdas outlive the call, so they capture only `fam` (the owner is copied in).
+void wire_giveway(app::CardBudget& cards, GwFamily& fam) {
+    cards.table = true;
+    cards.sources.push_back({app::give_way_rank("saved_ram_copies"), "saved copies", false,
+        [&fam](int, uint64_t w) -> uint64_t { return fam.give(1, w); }});
+    cards.sources.push_back({app::give_way_rank("expert_ram_tier"), "expert RAM tier", false,
+        [&fam](int, uint64_t w) -> uint64_t { return fam.give(5, w); }});
+    cards.sources.push_back({app::give_way_rank("expert_vram_cache"), cards.name, true,
+        [&fam](int, uint64_t w) -> uint64_t { return fam.give(7, w); }});
+}
+
+}  // namespace
+
+void giveway_table_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), give-way table" : "host seat, give-way table";
+    using GWOrder = std::vector<std::pair<int, uint64_t>>;
+    app::CacheFit f;
+    f.slots = {10};
+    f.floor = {4};
+    f.slot_bytes = {100};   // room = (10 - 4) x 100 = 600; whole slots of 100
+
+    {   // enough at the first rank: rank 1 (saved RAM copies) covers the want, the walk stops there
+        app::CardBudget b;
+        b.init({3}, {1000}, f);
+        GwFamily fam;
+        fam.pool[1] = 1000;   // rank 1 gives plenty; ranks 5/7 have nothing
+        wire_giveway(b, fam);
+        // shortfall: used 1000 + 300 over state 1000 -> want 300
+        const uint64_t got = b.make_room(3, 1000, 300, false, 42);
+        CHECK(got == 300);
+        CHECK((fam.order == GWOrder{{1, 300}}));                       // (only rank 1 asked)
+        CHECK(b.given[0] == 0 && b.state[0] == 1000);                  // (a RAM rank's give is not booked)
+        CHECK(b.floor_hits == 0);
+    }
+    {   // all ranks needed: rank 1 and 5 give part, the cache (rank 7) the rest, in the table's order
+        app::CardBudget b;
+        b.init({3}, {1000}, f);
+        GwFamily fam;
+        fam.pool[1] = 100;
+        fam.pool[5] = 100;
+        fam.pool[7] = 1000;
+        wire_giveway(b, fam);
+        const uint64_t got = b.make_room(3, 1000, 300, false, 42);
+        CHECK(got == 300);
+        CHECK((fam.order == GWOrder{{1, 300}, {5, 200}, {7, 100}}));   // (asked 1, then 5, then 7)
+        CHECK(b.given[0] == 100 && b.state[0] == 1100);                // (only the cache rank's give is booked)
+    }
+    {   // nothing gives: every rank asked in order, all give nothing, make_room returns 0 - the request then waits
+        // or is refused exactly as the single path's 0 does (wait_shortfall_cases, the alone-and-nothing case)
+        app::CardBudget b;
+        b.init({3}, {1000}, f);
+        GwFamily fam;   // (no pools: nothing gives)
+        wire_giveway(b, fam);
+        const uint64_t got = b.make_room(3, 1000, 300, false, 42);
+        CHECK(got == 0);
+        CHECK((fam.order == GWOrder{{1, 300}, {5, 300}, {7, 300}}));   // (every rank asked, in order)
+        CHECK(b.given[0] == 0 && !b.gave[0]);
+    }
+    {   // the cache rank is still floor-capped in the walk (G3): a want past the room gives only down to it
+        app::CardBudget b;
+        b.init({3}, {1000}, f);
+        GwFamily fam;
+        fam.pool[7] = 100000;   // (the cache would give plenty, but the floor caps it)
+        wire_giveway(b, fam);
+        const uint64_t got = b.make_room(3, 1000, 5000, false, 42);   // (want 5000 > room 600)
+        CHECK(got == 600);
+        CHECK(b.floor_hits == 1 && b.given[0] == 600);
+    }
+
+    if (device) {   // (the budget path is the card's: a host seat never calls make_room)
+        // nothing gives through the real Store's path: the answer ends as it does today, the walk ran
+        struct Wiring {
+            app::CardBudget cards;
+            conv::Store* store = nullptr;
+        };
+        auto w = std::make_shared<Wiring>();
+        GwFamily fam;   // (nothing gives)
+        auto set = [&](conv::StoreConfig& sc, sched::HostConfig&) {
+            w->cards.init({0}, {0}, f);   // (state 0: every allocation is short, the walk runs)
+            wire_giveway(w->cards, fam);
+            sc.make_room = [w](int dev, size_t bytes, bool failed, uint64_t conv) {
+                if (w->store) w->cards.make_room(dev, w->store->card_bytes(dev), bytes, failed, conv);
+            };
+            sc.shortfall = [w](int dev, size_t bytes) -> uint64_t {
+                return w->store ? w->cards.shortfall(dev, w->store->card_bytes(dev), bytes) : 0;
+            };
+        };
+        const auto p1 = prompt_of(71, 20);
+        Rig r(device, 2, 3, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, set);
+        w->store = r.store.get();
+        r.submit(0, p1, 300);
+        while (r.ev.s[0].toks.size() < 40) r.loop->step();
+        r.mem->cap = r.mem->card;   // (the card refuses every growth from here)
+        r.run();
+        CHECK(!fam.order.empty());                                   // (the walk ran through the Store)
+        CHECK(r.ev.s[0].finish == "memory" && r.loop->stats().memory_ends >= 1);   // (ends as today, no new end)
+        const auto ref = toy::toy_greedy(p1, 300);
+        CHECK(r.ev.s[0].toks.size() >= 40 &&
+              std::equal(r.ev.s[0].toks.begin(), r.ev.s[0].toks.end(), ref.begin()));
+    }
+
+    {   // a chat that is being saved: rank 1 gives the clean parked copy and never touches the one being saved
+        const std::string dir = temp_dir("giveway", device);
+        std::atomic<bool> stuck{false};
+        std::atomic<int> waiting{0};
+        auto set = [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+            hc.save_delay_s = 0;
+            sc.io_tap = [&](bool) {
+                ++waiting;
+                while (stuck) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                --waiting;
+            };
+        };
+        GwFamily fam;
+        app::CardBudget b;
+        conv::Store* st = nullptr;
+        b.init({0}, {1000}, f);
+        b.table = true;
+        b.sources.push_back({app::give_way_rank("saved_ram_copies"), "saved copies", false,
+            [&](int, uint64_t w) -> uint64_t {
+                const uint64_t n = st ? st->give_saved_copies(w) : 0;
+                fam.order.push_back({1, w});
+                return n;
+            }});
+        const auto pA = prompt_of(61, 20), pB = prompt_of(62, 20);
+        Rig r(device, 2, 0, 4, 64, dir, 7, -1, toy::kContext, nullptr, 2048, set);
+        st = r.store.get();
+        r.submit(0, pA, 8);
+        r.run();
+        r.submit(1, pB, 8);
+        r.run();
+        auto recs = r.store->records();
+        CHECK(recs.size() == 2);
+        conv::Record* A = recs[0];
+        conv::Record* B = recs[1];
+        std::string err;
+        CHECK(r.store->save(*B, err) && r.store->park(*B, err));   // B: a clean parked copy (file current, tier host)
+        CHECK(B->tier == conv::Tier::host && !B->dirty && !B->file.empty());
+        A->dirty = true;   // (the loop's turn save of it is done; its next turn's changes make it save again)
+        stuck = true;
+        CHECK(r.store->begin_save(*A, err) && A->save != nullptr);   // A: being saved, its memory lent to the writer
+        const uint64_t got = b.make_room(0, 1000, 300, false, 42);
+        CHECK(got > 0);
+        CHECK(B->tier == conv::Tier::file);                          // (B left RAM for its file)
+        CHECK(A->save != nullptr && A->tier == conv::Tier::device);  // (A being saved: never touched)
+        CHECK((fam.order == GWOrder{{1, 300}}));                     // (rank 1 asked once)
+        stuck = false;
+        r.store->wait_io();
+    }
+}
+
 int main() {
 #ifndef _WIN32
     reader_ends_with_the_loop();
@@ -1456,7 +1630,7 @@ int main() {
     cases(true);
     beside_cases(false);
     beside_cases(true);
-    for (const bool d : {false, true}) beside_read_cases(d), memory_cases(d), wait_shortfall_cases(d), disk_cases(d), move_cases(d);
+    for (const bool d : {false, true}) beside_read_cases(d), memory_cases(d), wait_shortfall_cases(d), disk_cases(d), move_cases(d), giveway_table_cases(d);
     if (g_fail) {
         std::fprintf(stderr, "host_loop_test: %d failures\n", g_fail);
         return 1;
