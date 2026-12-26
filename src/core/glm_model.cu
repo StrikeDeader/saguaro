@@ -28,6 +28,7 @@
 #include "saguaro/kernels/native_mmvq.hpp"
 #include "saguaro/kernels/iq_kernels.hpp"
 
+#include "saguaro/core/glm_pack_index.hpp"
 #include "saguaro/core/glm_split_devices.hpp"
 #include "saguaro/core/device.hpp"   // apply_stack_limit (SAGUARO_CUDA_STACK_BYTES)
 #include "saguaro/core/kv_relief.hpp"
@@ -66,45 +67,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
-
-// the GGUF shards a pack serves from, in order: native_experts.txt's header names shard 1 (they sit NEXT TO the pack;
-// the siblings follow its -NNNNN-of-MMMMM pattern)
-static bool pack_shard_names(const std::string& pack_dir, std::vector<std::string>& shard_names, std::string& err) {
-    shard_names.clear();
-    std::ifstream ne(pack_dir + "/native_experts.txt");
-    if (!ne) {
-        err = "pack: cannot open " + pack_dir + "/native_experts.txt";
-        return false;
-    }
-    std::string line;
-    while (std::getline(ne, line)) {
-        if (line.rfind("#", 0) == 0 && line.find("absolute offsets in ") != std::string::npos) {
-            const std::string key = "absolute offsets in ";
-            const size_t a = line.find(key) + key.size();
-            const size_t b = line.find(',', a);
-            shard_names.push_back(line.substr(a, b == std::string::npos ? line.size() : b - a));
-        }
-    }
-    if (shard_names.empty()) {
-        err = "pack: native_experts.txt names no source shards";
-        return false;
-    }
-    // the header names only shard 1; the siblings follow the -NNNNN-of-MMMMM pattern
-    const std::string first = shard_names[0];
-    const size_t of = first.find("-of-");
-    if (of != std::string::npos) {
-        const size_t sdash = first.rfind("-", of - 1);   // the dash that starts this shard's number
-        const std::string stem = first.substr(0, sdash);
-        const int total = std::atoi(first.c_str() + of + 4);
-        shard_names.clear();
-        for (int i = 1; i <= total; ++i) {
-            char buf[512];
-            std::snprintf(buf, sizeof(buf), "%s-%05d-of-%05d.gguf", stem.c_str(), i, total);
-            shard_names.push_back(buf);
-        }
-    }
-    return true;
-}
 
 // tools/exl3_pack.py's exl3.txt (an EXL3 pack; absent for a GGUF pack): the safetensors files, the EXL3 matrices
 // (index rows of kind x) and every routed expert's nine pieces.  false + empty err: no such file.  Each matrix's and
@@ -253,18 +215,7 @@ static bool exl3_table(const std::string& pack_dir, Exl3Table& t, std::string& e
 // token_embd on the host (the embedding row is dequantized there from the shard mapping)
 static uint64_t pack_row_vram(const std::string& name, const std::string& kind, const maya::TensorInfo* t, bool fast,
                               std::string* how = nullptr) {
-    if (fast && name == "token_embd.weight") return 0;
-    if (fast && kind == "4" && t->elements() >= 65536) {
-        if (how) *how = " bf16";
-        return ((uint64_t) t->elements() * 2 + 255u) & ~(uint64_t) 255u;
-    }
-    if (kind != "0" || name == "attn_k_b.weight" || name == "attn_v_b.weight") {
-        if (how) *how = " f32";
-        return ((uint64_t) t->elements() * 4 + 255u) & ~(uint64_t) 255u;
-    }
-    if (how) *how = " q" + std::to_string((int) t->type);
-    return (maya::kernels::native_mmvq_weight_bytes(t->type, (int) t->shape[0], (int) t->shape[1]) + 255u) &
-           ~(uint64_t) 255u;
+    return maya::core::glm_pack_row_vram(name, kind, t, fast, maya::kernels::native_mmvq_weight_bytes, how);
 }
 
 // the NextN draft block's dense tensors (blk.<n_layers>.*) as load_mtp keeps them: natively served, BF16, F32
@@ -1727,22 +1678,7 @@ static std::vector<int> glm_auto_bounds(const std::string& pack_dir, int n_layer
         cap.push_back(std::max(1.0e9, (double) fr - 2.0e9));   // less what a part needs besides its layers' weights
     }
     cudaSetDevice(cur);
-    const int n = (int) devs.size();
-    std::vector<double> cum((size_t) n_layers + 1, 0.0);
-    for (int l = 0; l < n_layers; ++l) cum[(size_t) l + 1] = cum[(size_t) l] + cost[(size_t) l];
-    const double cap_sum = std::accumulate(cap.begin(), cap.end(), 0.0);
-    std::vector<int> bounds;
-    double cap_before = 0;
-    for (int i = 0; i + 1 < n; ++i) {
-        cap_before += cap[(size_t) i];
-        const double target = cum[(size_t) n_layers] * cap_before / cap_sum;
-        const int lo = bounds.empty() ? 1 : bounds.back() + 1, hi = n_layers - (n - 1 - i);
-        int best = lo;
-        for (int l = lo; l <= hi; ++l)
-            if (std::fabs(cum[(size_t) l] - target) < std::fabs(cum[(size_t) best] - target)) best = l;
-        bounds.push_back(best);
-    }
-    return bounds;
+    return maya::core::glm_proportional_bounds(cost, cap);
 }
 
 // the host's RAM read speed with every CPU reading at once (bytes/s), each thread's slice first touched by that
