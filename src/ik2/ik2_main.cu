@@ -12926,7 +12926,6 @@ int main(int argc, char** argv) {
 #ifdef MAYA_USE_HIP   // (an AMD APU: the RAM is its memory, nothing to gain - the cache path where they do not fit)
         if (g_apu && off_set != 1) g_off_want = false;
 #endif
-#ifdef SAGUARO_IK2_HOSTED
         if (g_tpn > 1 && !g_fast_want)
             tp_refuse("--tp: a member's share of the experts does not fit in VRAM beside the dense weights and its K / V cache "
                 "at this context (a smaller --max-context)");
