@@ -441,8 +441,7 @@ private:
     // wait): the job is out of turn_jobs_ and turn_busy_ is not set yet, so the drains (flush,
     // flush_until) count it here
     bool turn_waiting_ = false;
-    const SessionTurnTrack* turn_writing_track_ = nullptr;   // the running turn save's, and its seq
-    uint64_t turn_writing_seq_ = 0;
+    uint64_t turn_taken_seq_ = 0;                         // ... and its seq (whole_on_its_way)
     std::shared_ptr<const SessionLogTurn> turn_writing_;   // the running turn save's capture (pending_bytes, wait_turn_save)
     uint64_t rate_bytes_ = 0;                   // write_rate: bytes written and seconds spent by this run's writes
     double rate_s_ = 0.0;

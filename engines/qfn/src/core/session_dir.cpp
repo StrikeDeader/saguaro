@@ -667,7 +667,7 @@ void SessionDir::cancel_turn(SessionTurnTrack* track, const char* why, bool only
 
 uint64_t SessionDir::whole_on_its_way(const SessionTurnTrack* track) const {
     std::lock_guard<std::mutex> lk(mu_);
-    uint64_t seq = turn_writing_ && turn_writing_track_ == track && !turn_writing_->delta() ? turn_writing_seq_ : 0;
+    uint64_t seq = turn_taken_ && turn_taken_track_.get() == track && !turn_taken_->delta() ? turn_taken_seq_ : 0;
     for (const SessionTurnJob& j : turn_jobs_)
         if (j.track.get() == track && !j.turn->delta()) seq = std::max(seq, j.seq);
     return seq;
@@ -678,6 +678,7 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
     turn_jobs_.pop_front();
     turn_taken_ = j.turn;
     turn_taken_track_ = j.track;
+    turn_taken_seq_ = j.seq;
     const SavedConversation& meta = j.turn->meta;
     const bool delta = j.turn->delta();
     std::string path, why;
@@ -741,8 +742,6 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
     if (!extend) path = (fs::path(o_.dir) / random_name(kSessionLogExt)).string();
     turn_busy_ = true;
     turn_writing_ = j.turn;
-    turn_writing_track_ = j.track.get();
-    turn_writing_seq_ = j.seq;
     const bool paced = !flushing_;   // (the stop's flush is not paced: read under the lock, used after the write)
     lk.unlock();
     SessionWriteOptions wo = write_options();
@@ -764,7 +763,6 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
     turn_writing_.reset();
     turn_taken_.reset();
     turn_taken_track_.reset();
-    turn_writing_track_ = nullptr;
     if (ok) {
         note_rate_locked(ls.written_bytes, ms / 1000.0);
         // (the file moved on: every track naming it - this job's own and any other place's - takes its commit;
