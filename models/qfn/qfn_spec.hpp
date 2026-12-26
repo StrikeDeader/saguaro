@@ -25,9 +25,9 @@
 // (session) shape - the window's 4-row ring is a superset whose extra row is redundant with pooled. The
 // resolutions are at each part below and in metal_state.hpp's notes.
 //
+// The weights' bytes come from the pack's tensor tables (size_weights below).
 // WHAT THIS DECLARATION DOES NOT SIZE YET (named, the DS4 family's unit-1 precedent - models/ds4/
-// ds4_spec.hpp): the must/experts weights' bytes (the pack's tensors size them; the engine's
-// WeightTable::load does at bind), the placement (the layer split's search prices it - engines/qfn/
+// ds4_spec.hpp): the placement (the layer split's search prices it - engines/qfn/
 // src/exec/split_search.cpp - so the family reports none and the host serves one card until then),
 // and the step's scratch (the session's per-stage buffers are the engine's, not per-row). The
 // unsized fields carry 0 and describe() says so.
@@ -43,6 +43,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -259,14 +260,13 @@ inline sm::ModelSpec describe(const Geometry& geo) {
     c.turbo = {"drop", "skip"};
 
     // the weights that must stay (the trunk's dense/shared, per layer) and the routed experts (every
-    // trunk layer is MoE: n_expert routed experts a layer). Unsized (0 bytes: the pack's tensors size
-    // them - the engine's WeightTable::load at bind) the groups are still declared - the shape is the
-    // declaration's - with their bytes 0 (the DS4 family's unit-1 precedent).
+    // trunk layer is MoE: n_expert routed experts a layer). 0 bytes here: a geometry has no tensors,
+    // describe_config() sizes them (size_weights).
     if (g.n_layers > 0) {
         sm::WeightGroup w;
         w.name = "dense";
         w.bytes = 0;
-        w.quant = "";   // the pack's own (the MMQ types the engine's loader reads); named at bind
+        w.quant = "";   // mixed: the pack's own
         w.layers = sm::LayerRange{0, (int) g.n_layers};
         s.must.push_back(w);
     }
@@ -289,6 +289,45 @@ inline sm::ModelSpec describe(const Geometry& geo) {
     return s;
 }
 
+/// The weights' bytes, from the tensor tables of every shard.  must: the trunk's dense tensors ("dense"), the head and
+/// the embedding ("head"), the in-file MTP layers ("drafter").  The experts: one group a layer (the
+/// plan sums n x bytes_per_expert over the groups).  The per-layer embedding table is in neither (the engine reads it from RAM or the file); its bytes are returned.
+inline uint64_t size_weights(const strata::GgufModel& m, const Geometry& geo, sm::ModelSpec& s) {
+    const strata::core::ModelGeometry& g = geo.g;
+    const int64_t n = g.n_layers;
+    uint64_t dense = 0, head = 0, drafter = 0, table = 0;
+    std::vector<uint64_t> layer((size_t) n, 0);
+    std::vector<std::string> quant((size_t) n);
+    for (size_t i = 0; i < m.size(); ++i)
+        for (const strata::TensorInfo& t : m.shard(i).tensors()) {
+            const uint64_t b = strata::tensor_payload_bytes(t);
+            if (t.name.rfind("per_layer_token_embd", 0) == 0) { table += b; continue; }
+            if (t.name.rfind("blk.", 0) != 0) { head += b; continue; }
+            const int64_t l = std::atoll(t.name.c_str() + 4);
+            if (l >= n) { drafter += b; continue; }
+            if (t.name.find("_exps.") == std::string::npos) { dense += b; continue; }
+            layer[(size_t) l] += b;
+            std::string& q = quant[(size_t) l];
+            if (q.find(t.type_name()) == std::string::npos) q += (q.empty() ? "" : "+") + std::string(t.type_name());
+        }
+    for (sm::WeightGroup& w : s.must)
+        if (w.name == "dense") w.bytes = dense;
+    if (head > 0) s.must.push_back({"head", head, "", {}});
+    if (drafter > 0) s.must.push_back({"drafter", drafter, "", {(int) n, (int) (n + g.n_mtp_layers)}});
+    if (g.n_expert > 0 && n > 0) {
+        s.experts.clear();
+        for (int64_t l = 0; l < n; ++l) {
+            sm::ExpertGroup e;
+            e.layers = {(int) l, (int) l + 1};
+            e.n = (int) g.n_expert;
+            e.bytes_per_expert = layer[(size_t) l] / (uint64_t) g.n_expert;
+            e.quant = quant[(size_t) l];
+            s.experts.push_back(e);
+        }
+    }
+    return table;
+}
+
 /// describe() over a config: the pack's geometry read, the spec declared; the empty spec on a pack that
 /// will not read (ARCH 3: describe() is total). cfg.drafter false drops the drafter's part and the
 /// drafts cap (Glimmer's pattern: the parts are in the layout either way - DRAFT-3 - the request offers
@@ -302,6 +341,10 @@ inline sm::ModelSpec describe_config(const sm::ModelConfig& cfg) {
         return empty_spec();
     }
     sm::ModelSpec s = describe(geo);
+    try {
+        (void) size_weights(strata::GgufModel::open(cfg.pack), geo, s);
+    } catch (const std::exception&) {   // a shard is missing: declared unsized, the load names it
+    }
     if (!cfg.drafter && s.state.size() > 7) {
         s.caps.drafts.clear();
         s.state.resize(7);   // the eight parts minus mtp_kv (the design's order keeps it last)
