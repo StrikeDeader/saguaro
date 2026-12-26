@@ -3924,6 +3924,7 @@ def refresh_engine(cfg: dict) -> str | None:
     if verdict == "rebuild":
         src = S.source_hash(S.ENGINE_SOURCES)
         _rebuild_engine_from_meta(cfg, meta, target, src)
+        refresh_start_vision(cfg)                      # (the picture reader: not in the engine's stamp)
         return
     # unknown: the shared record answers as before (M1)
     own = version_engine_targets()
@@ -3939,6 +3940,7 @@ def refresh_engine(cfg: dict) -> str | None:
         refresh_start_vision(cfg)
         return
     _rebuild_engine_from_meta(cfg, meta, target, src)
+    refresh_start_vision(cfg)                          # (the picture reader: not in the engine's stamp)
 
 
 def say_building_soon() -> None:

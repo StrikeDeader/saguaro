@@ -148,6 +148,29 @@ class StartStampTest(unittest.TestCase):
             self.assertIsNone(SG.refresh_engine(self.cfg))
             compile_engine.assert_not_called()
 
+    def test_rebuild_start_refreshes_the_picture_reader(self):
+        # an engine rebuild must not leave a stale/missing reader behind: the reader is refreshed after it
+        cfg = {**self.cfg, "vision": {"exe": str(self.build / "vision-glm")}}
+        with mock.patch.object(SG, "engine_stamp_verdict", return_value=("rebuild", "maya", None)), \
+                mock.patch.object(SG, "read_json", return_value=_meta(self.root)), \
+                mock.patch.object(SG, "_rebuild_engine_from_meta") as rebuild, \
+                mock.patch.object(SG, "refresh_start_vision") as vision:
+            self.assertIsNone(SG.refresh_engine(cfg))
+            rebuild.assert_called_once()
+            vision.assert_called_once_with(cfg)
+
+    def test_unknown_fallback_rebuild_refreshes_the_picture_reader(self):
+        cfg = {**self.cfg, "vision": {"exe": str(self.build / "vision-glm")}}
+        with mock.patch.object(SG, "engine_stamp_verdict", return_value=("unknown", "maya", None)), \
+                mock.patch.object(SG, "read_json", return_value=_meta(self.root, src="old")), \
+                mock.patch.object(SG, "version_engine_targets", return_value={self.exe.resolve(): "maya"}), \
+                mock.patch.object(SG.S, "source_hash", return_value="new"), \
+                mock.patch.object(SG, "_rebuild_engine_from_meta") as rebuild, \
+                mock.patch.object(SG, "refresh_start_vision") as vision:
+            self.assertIsNone(SG.refresh_engine(cfg))
+            rebuild.assert_called_once()
+            vision.assert_called_once_with(cfg)
+
     def test_current_start_refreshes_the_picture_reader(self):
         cfg = {**self.cfg, "vision": {"exe": str(self.build / "vision-glm")}}
         with mock.patch.object(SG, "engine_stamp_verdict", return_value=("current", "maya", None)), \
