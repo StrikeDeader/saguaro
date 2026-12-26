@@ -394,10 +394,10 @@ int main() {
         {   // a picture the prompt does not cover is left alone: the read is the no-picture read
             PartArena d;
             d.alloc(m.layout(), 64, m.part_devs());
-            const sm::PictureRows far{100, 4, (int) dim, rows.data()};
+            const sm::PictureRows past{100, 4, (int) dim, rows.data()};
             sm::ReadCtx cd;
-            const std::vector<sm::PictureRows> pics_far{far};
-            cd.pictures = pics_far;
+            const std::vector<sm::PictureRows> pics_past{past};
+            cd.pictures = pics_past;
             const sm::Status st = m.prefill(at(d, 1, 0), std::span<const int32_t>(tok.data(), (size_t) T), cd);
             CHECK(st.ok, "the read past the picture: %s", st.message.c_str());
             CHECK(step(m, {at(d, 1, T)}, {tok[(size_t) T]}, 1, lg3).ok, "the decode");

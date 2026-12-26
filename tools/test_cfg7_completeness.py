@@ -316,11 +316,11 @@ KEY_PINS = {
         "exe": X(VISION_EXE),
         "family": X(IDENTITY),
         "layout": X(DESC),
+        "mmproj": X(DESC),                    #  (the vision tower's file; absent: no pictures)
         "numa": X(DESC),
         "p2p": X(DESC),
         "pack": X(DESC),
         "mtp_pack": X(DESC),
-        "draft_fixed": X(DESC),
     },
     "serve/qfn_engine.py": {
         "arch": X(DESC),

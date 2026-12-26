@@ -17,7 +17,7 @@
   "reload": true,
   "default_arm": "on",
   "default_value": "1",
-  "default_evidence": "models/nemochonk/model/nc_model.cpp:1119"
+  "default_evidence": "models/nemochonk/model/nc_model.cpp:1138"
  },
  {
   "model": "nc",
@@ -27,7 +27,7 @@
   "reload": true,
   "default_arm": "on",
   "default_value": "replay",
-  "default_evidence": "models/nemochonk/model/nc_model.cpp:2127"
+  "default_evidence": "models/nemochonk/model/nc_model.cpp:2162"
  },
  {
   "model": "gl",
