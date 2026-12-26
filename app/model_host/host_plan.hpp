@@ -172,6 +172,12 @@ inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>
     return {};
 }
 
+// The RAM parked conversations and host tiers may hold: the plan's host room less the experts' pinned pool (never 0:
+// that is "no limit" to the Store).
+inline uint64_t keep_room(uint64_t host_capacity, uint64_t expert_ram) {
+    return host_capacity > expert_ram ? host_capacity - expert_ram : 1;
+}
+
 // ROCm's TTM pages_limit in bytes (DMA-pinned host memory is at most it: /sys/module/ttm's parameter, else
 // amdgpu's; 0 = unknown, the term does not bind) - QFN's probe_ttm_pinned_limit, engines/qfn/src/program/generate.cpp.
 inline uint64_t probe_ttm_pinned_limit() {

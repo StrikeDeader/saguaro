@@ -755,6 +755,8 @@ void vision_loan_cases() {
 // the automatic window is the widest the cards hold (host_main.cpp resolve_window), for a family with an expert cache
 // and one without
 void widest_window_cases() {
+    CHECK(app::keep_room(100, 0) == 100 && app::keep_room(100, 60) == 40, "parked chats get the host room less the experts' pool");
+    CHECK(app::keep_room(100, 100) == 1 && app::keep_room(100, 200) == 1, "no room left is not no limit");
     CHECK(app::widest_window(32768, 262144, [](int64_t) { return false; }) == 32768, "widest: nothing wider fits");
     CHECK(app::widest_window(32768, 262144, [](int64_t) { return true; }) == 258048, "widest: stays under the context");
     CHECK(app::widest_window(32768, 32769, [](int64_t) { return true; }) == 32768, "widest: no step under the context");

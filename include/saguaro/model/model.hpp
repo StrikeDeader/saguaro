@@ -528,6 +528,8 @@ public:
     // to that back (its cache regrown to at most the load's size); the bytes taken.
     virtual uint64_t give_way(int /*dev*/, uint64_t /*bytes*/) { return 0; }
     virtual uint64_t take_back(int /*dev*/, uint64_t /*bytes*/) { return 0; }
+    // After bind(): the pinned host RAM the family holds for experts (parked conversations get the plan's room less it).
+    virtual uint64_t expert_ram() const { return 0; }
 };
 
 // ---- the family registry (ARCH 3's register_family; models/<family>/register.cpp) ------------------------
