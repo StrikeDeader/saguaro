@@ -53,7 +53,8 @@ def partly() -> dict:
     cat = GL.catalog()
     files = cat["packs"][cat["default_pack"]]["files"]
     files[0].update({"name": "m.gguf", "size": 15690000000, "sha256": "a" * 64})
-    files[1].update({"name": None, "size": None, "sha256": None})
+    for e in files[1:]:
+        e.update({"name": None, "size": None, "sha256": None})
     return cat
 
 
@@ -84,15 +85,15 @@ class TestCatalogEntries(unittest.TestCase):
     def test_the_default_pack_is_the_q5_default(self):
         self.assertEqual(GL.default_pack_name(), "int4_q4_k")
         pack = GL.default_pack()
-        self.assertEqual([e["role"] for e in pack], ["model", "drafter"])
+        self.assertEqual([e["role"] for e in pack], ["model", "drafter", "mmproj"])
         model = pack[0]
         self.assertEqual(model["name"], "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")   # (the tree's name, GL0.1's fetch note)
         self.assertEqual(model["repo"], "meta-models/Muse-Glimmer-1.5-30B-GGUF")
         self.assertEqual(model["revision"], GL.catalog()["revision"])
         self.assertTrue(model["revision"].startswith("916bf4e6737f"))
-        # (ref/PLAN-glimmer.md §0: the model 15.69 GB, the DFlash-2 drafter Q4_K 1.88 GB; no mmproj - the model
-        #  host serves no pictures in this release, text only)
-        self.assertEqual([e["gb"] for e in pack], [15.69, 1.88])
+        # (ref/PLAN-glimmer.md §0: the model 15.69 GB, the DFlash-2 drafter Q4_K 1.88 GB; gl-pictures-141:
+        #  the default pack also carries its mmproj, 1.66 GB, so it reads pictures and video)
+        self.assertEqual([e["gb"] for e in pack], [15.69, 1.88, 1.66])
         # (the pack is pinned - the manager's pins: name, exact size and sha256 all there, so it downloads)
         for e in pack:
             self.assertTrue(GL.pinned(e), f"{e['role']} is not pinned")
@@ -108,8 +109,9 @@ class TestCatalogEntries(unittest.TestCase):
         self.assertEqual(sorted(GL.first_screen() + GL.more_packs()), sorted(GL.packs()))
         for pname in GL.packs():
             pack = GL.pack(pname)
-            self.assertEqual([e["role"] for e in pack["files"]], ["model", "drafter"],
-                             f"{pname}: every pack is the model + its DFlash-2 drafter, no mmproj")
+            want = ["model", "drafter", "mmproj"] if pname == GL.default_pack_name() else ["model", "drafter"]
+            self.assertEqual([e["role"] for e in pack["files"]], want,
+                             f"{pname}: the default pack carries its mmproj, the others are model + drafter")
             for e in pack["files"]:
                 self.assertTrue(GL.pinned(e), f"{pname}/{e['name']} is not pinned")
                 self.assertRegex(e["sha256"], r"^[0-9a-f]{64}$")
@@ -132,14 +134,18 @@ class TestCatalogEntries(unittest.TestCase):
         #  worktree), the NVFP4 files (Blackwell-only) and every mmproj (text only in this release) - pinned on
         #  record, offered nowhere, importable nowhere)
         held = GL.held()
+        # (gl-pictures-141: the default pack's INT4 mmproj left the hold into the pack; the other
+        #  mmprojs stay held)
         self.assertEqual({k: len(v["files"]) for k, v in held.items()},
-                         {"meta-models": 1, "ggml-org": 2, "unsloth": 12})
+                         {"ggml-org": 2, "unsloth": 12})
         held_names = {path for o in held.values() for path in o["files"]}
         offered_names = {e["name"] for e in GL.offered()}
         importable_names = {e["name"] for e in GL.importable()}
         self.assertFalse(held_names & offered_names, "a held file is offered")
         self.assertFalse(held_names & importable_names, "a held file is importable")
-        self.assertFalse(any("mmproj" in n for n in offered_names), "an mmproj is offered (text only)")
+        self.assertEqual({n for n in offered_names if "mmproj" in n},
+                         {"mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"},
+                         "only the default pack's mmproj is offered")
         # (the files that returned on 12-23 are importable, pins unchanged from the hold's record)
         returned = {"Muse-Glimmer-1.5-30B-BF16.gguf", "dflash-Muse-Glimmer-1.5-30B-BF16.gguf",
                     "dflash/dflash-Muse-Glimmer-1.5-30B-BF16.gguf", "Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf"}
@@ -193,7 +199,8 @@ class TestCatalogEntries(unittest.TestCase):
         #  pinned.  nc-gl-quant-types merged 12-23 (PLAN-int-14w.md) and returned the BF16 files and UD-IQ4_XS
         #  from the hold into others; the still-held files are not importable.)
         imp = GL.importable()
-        self.assertEqual(len(imp), 2 * len(GL.packs())
+        # (+1: the default pack's mmproj, gl-pictures-141)
+        self.assertEqual(len(imp), 2 * len(GL.packs()) + 1
                          + len(GL.others()["ggml-org"]["files"]) + len(GL.others()["unsloth"]["files"]))
         for e in imp:
             self.assertEqual(set(e), {"name", "size", "sha256", "repo", "revision"})
@@ -251,7 +258,8 @@ class TestMenuOffer(unittest.TestCase):
         self.assertEqual(roles.count("model"), len(GL.packs()))
         self.assertEqual(roles.count("drafter"), len(GL.packs()))
         self.assertEqual(roles.count("license"), 2, "LICENSE + USAGE_POLICY.md (Q16)")
-        self.assertEqual(len(off), 2 * len(GL.packs()) + 2)
+        self.assertEqual(roles.count("mmproj"), 1, "only the default pack's mmproj (gl-pictures-141)")
+        self.assertEqual(len(off), 2 * len(GL.packs()) + 3)
 
     def test_an_unknown_pack_or_host_is_refused(self):
         with self.assertRaises(KeyError):
@@ -267,7 +275,7 @@ class TestShaPinning(PinnedCatalogCase):
         self.use(unfilled())
         self.assertEqual(GL.downloadable(GL.default_pack_name()), [])
         self.assertEqual(GL.download_gb(GL.default_pack_name()), 0.0)
-        self.assertEqual(GL.unpinned(GL.pack_files(GL.default_pack_name())), ["model", "drafter"])
+        self.assertEqual(GL.unpinned(GL.pack_files(GL.default_pack_name())), ["model", "drafter", "mmproj"])
 
     def test_entry_refuses_while_the_pack_is_unpinned(self):
         self.use(unfilled())
@@ -293,7 +301,7 @@ class TestShaPinning(PinnedCatalogCase):
         # (synthetic: the default pack's model pinned with a stand-in digest, its drafter not - the gate lets
         #  the model through, holds the drafter, and the licenses come down by name)
         self.use(partly())
-        self.assertEqual(GL.unpinned(GL.pack_files(GL.default_pack_name())), ["drafter"])
+        self.assertEqual(GL.unpinned(GL.pack_files(GL.default_pack_name())), ["drafter", "mmproj"])
         got = [(e["role"], e["name"]) for e in GL.downloadable(GL.default_pack_name())]
         self.assertEqual(got, [("model", "m.gguf")])
         self.assertAlmostEqual(GL.download_gb(GL.default_pack_name()), 15.69, places=2)
@@ -306,12 +314,13 @@ class TestShaPinning(PinnedCatalogCase):
         self.assertEqual(m["repo"], "meta-models/Muse-Glimmer-1.5-30B-GGUF")
         self.assertEqual(m["revision"], GL.catalog()["revision"])
         self.assertEqual(set(m["files"]), {"Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
-                                           "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"})
+                                           "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+                                           "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"})
         self.assertEqual(m["sha256"]["Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"],
                          "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91")
         self.assertEqual(m["sources"]["Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"],
                          ("meta-models/Muse-Glimmer-1.5-30B-GGUF", GL.catalog()["revision"]))
-        self.assertAlmostEqual(m["download_gb"], 17.57, places=2)
+        self.assertAlmostEqual(m["download_gb"], 19.23, places=2)
         self.assertEqual(m["license_files"], ["LICENSE", "USAGE_POLICY.md"])
         self.assertEqual(m["notice"], GL.notice())
         q8 = GL.entry("q8_0")
@@ -440,7 +449,8 @@ class TestAbout(unittest.TestCase):
         self.assertIn("extra model", a)                       # (Q17)
         self.assertIn("Apache-2.0", a)
         self.assertIn("USAGE_POLICY.md", a)
-        self.assertIn("text only", a)                         # (12-22: the model host serves no pictures)
+        self.assertIn("reads pictures and video", a)          # (gl-pictures-141: the default pack's mmproj)
+        self.assertIn("vision tower", a)
         self.assertIn("more published files", a)              # (the menu's last entry)
         # (no speed claim: G3 has not measured the family yet)
         self.assertNotIn("tok/s", a)

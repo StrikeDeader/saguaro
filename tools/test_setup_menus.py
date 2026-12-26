@@ -235,7 +235,7 @@ class TestAboutLines(unittest.TestCase):
     def test_glimmer_about(self):
         g = maya.glimmer_about()
         self.assertIn("more published files", g)
-        self.assertIn("text only", g)
+        self.assertIn("reads pictures and video", g)   # (gl-pictures-141: the default pack's mmproj)
         self.assertIn("INT4 Q4_K", g)
 
 

@@ -724,8 +724,8 @@ int main(int argc, char** argv) {
             }
             {   // a picture the prompt does not cover is left alone: the read is the no-picture read
                 Conv d(43, s, CELLS);
-                const sm::PictureRows far{100, 4, (int) dim, rows.data()};
-                const std::vector<sm::PictureRows> pics_far{far};
+                const sm::PictureRows past{100, 4, (int) dim, rows.data()};
+                const std::vector<sm::PictureRows> pics_far{past};
                 std::vector<float> l3;
                 const sm::Status st = read(*mt, d, 0, tok, &l3, pics_far);
                 CHECK(st.ok, "the read past the picture: %s", st.message.c_str());

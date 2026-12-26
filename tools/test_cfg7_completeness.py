@@ -321,6 +321,7 @@ KEY_PINS = {
         "p2p": X(DESC),
         "pack": X(DESC),
         "mtp_pack": X(DESC),
+        "vision_exe": X(VISION_EXE),         #  (gl-pictures-141: Glimmer's tower drives the external vision program)
     },
     "serve/qfn_engine.py": {
         "arch": X(DESC),
