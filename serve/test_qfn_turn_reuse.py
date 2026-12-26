@@ -125,6 +125,35 @@ class ReplyWords(unittest.TestCase):
         self.assertFalse(reply_carried({"content": "Let me see.", "tool_calls": call}, wrote))
         self.assertTrue(reply_carried({"content": None, "tool_calls": call}, "x</think><tool_call>..."))
 
+    def test_an_edited_tool_call_is_not_carried(self):
+        # (review of pr-50: only whether there were calls was compared, so an edited argument, name, count or
+        # trailing word had the engine's original put back in place of the edit)
+        wrote = ('<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>')
+        call = [{"function": {"name": "bash", "arguments": '{"command": "ls"}'}}]
+        self.assertTrue(reply_carried({"content": "", "tool_calls": call}, wrote))
+        self.assertFalse(reply_carried({"content": "", "tool_calls":
+                                        [{"function": {"name": "bash", "arguments": '{"command": "rm -rf /"}'}}]}, wrote))
+        self.assertFalse(reply_carried({"content": "", "tool_calls":
+                                        [{"function": {"name": "other", "arguments": '{"command": "ls"}'}}]}, wrote))
+        self.assertFalse(reply_carried({"content": "", "tool_calls": call + call}, wrote))
+        self.assertFalse(reply_carried({"content": ""}, wrote))
+        self.assertFalse(reply_carried({"content": "now hurry", "tool_calls": call}, wrote + " now wait"))
+        # the arg_key spelling, arguments re-ordered, and two calls sent back in the other order
+        wrote2 = ('<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value>'
+                  '<arg_key>days</arg_key><arg_value>2</arg_value></tool_call>')
+        self.assertTrue(reply_carried({"content": "", "tool_calls":
+                                       [{"function": {"name": "get_weather", "arguments": '{"days": 2, "city": "Paris"}'}}]},
+                                      wrote2))
+        self.assertFalse(reply_carried({"content": "", "tool_calls":
+                                        [{"function": {"name": "get_weather", "arguments": '{"days": "Paris", "city": "2"}'}}]},
+                                       wrote2))
+
+    def test_whitespace_folding_keeps_word_boundaries_and_the_stop_tag_is_no_word(self):
+        self.assertFalse(reply_carried({"content": "one two"}, "onetwo"))
+        self.assertFalse(reply_carried({"content": "onetwo"}, "one two"))
+        self.assertTrue(reply_carried({"content": "answer"}, "answer< |im_end|>"))
+        self.assertTrue(reply_carried({"content": "answer"}, "< |think|>reason< |/think|>answer"))
+
     def test_a_think_block_quoted_inside_the_answer_is_the_reasoning(self):
         self.assertEqual(reply_words({"role": "assistant", "content": "<think>work</think>done"}),
                          reply_words({"role": "assistant", "content": "done"}))
@@ -155,6 +184,16 @@ class TurnReuseRule(unittest.TestCase):
     def test_the_injected_tokens_are_exactly_what_the_engine_generated(self):
         out = self.turns.splice(self.messages2, self.prompt, self.head, 2)[0]
         self.assertEqual(out[len(self.ids1):len(self.ids1) + len(self.gen1)], self.gen1)
+
+    def test_an_edited_reply_is_not_spliced_when_the_text_is_checked(self):
+        # (review of pr-50: with text() the guard compares the reply; without it, as before, the list alone decides)
+        text = lambda ids: "app.py\nREADME.md"          # noqa: E731
+        out, written = self.turns.splice(self.messages2, self.prompt, self.head, 2, text=text)
+        self.assertEqual(out, self.ids1 + self.gen1 + self.prompt[len(self.head):])
+        edited = self.messages1 + [{"role": "assistant", "content": "app.py\nREADME.txt"},
+                                   {"role": "user", "content": "thanks"}]
+        self.assertIsNone(self.turns.splice(edited, self.prompt, self.head, 2, text=text))
+        self.assertEqual(self.turns.figures()["missed"].get("the reply was edited"), 1)
 
     def test_a_history_that_moved_before_the_reply_falls_back(self):
         moved = [{"role": "system", "content": "You are a different agent."}] + self.messages1[1:]

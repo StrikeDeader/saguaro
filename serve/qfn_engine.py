@@ -944,19 +944,145 @@ def reply_words(msg) -> str:
     return (words + " " + " ".join(calls)).strip()
 
 
-_TAG_RE = re.compile(r"</?[A-Za-z][\w:.-]*>|<\|[^|<>]*\|>")
+_TAG_RE = re.compile(r"<\s*\|?\s*/?\s*[A-Za-z][\w:.-]*\s*\|?\s*>")
+_THINK_TAG = r"<\s*(?:\|\s*)?(?:/\s*)?\s*\|?\s*think(?:ing)?\s*\|?\s*>"
+_THINK_PAIR_RE = re.compile(_THINK_TAG + r".*?" + _THINK_TAG, re.S | re.I)
+
+
+def _after_last_think_close(text: str) -> str:
+    """The text after the last reasoning close (`</think>`, `< |/think|>`, ...): the reasoning is before it."""
+    cut = 0
+    for m in re.finditer(r"<[^<>]*>", text):
+        if re.sub(r"[\s|]", "", m.group(0)[1:-1]).lower().startswith("/think"):
+            cut = m.end()
+    return text[cut:]
+
+
+def _fold_words(text) -> str:
+    """Words with tags and reasoning blocks out, whitespace folded to single spaces (word boundaries kept)."""
+    return " ".join(_TAG_RE.sub(" ", _THINK_PAIR_RE.sub(" ", str(text or ""))).split())
+
+
+def _canon_value(value):
+    """A tool argument as one value: a JSON-looking string (`"2"`, `"true"`) reads as the value it names."""
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return value
+        return parsed if not isinstance(parsed, str) else value
+    return value
+
+
+def _canon_call(name, args) -> tuple:
+    return (str(name), tuple(sorted(
+        (str(k), json.dumps(_canon_value(v), sort_keys=True, default=str, ensure_ascii=False)) for k, v in args.items())))
+
+
+def _split_calls(text: str) -> tuple[str, list[str]]:
+    """(the text outside the tool-call blocks, the blocks' inner texts) - `<tool_calls>` wrappers are not calls."""
+    blocks, first, last_close = [], None, 0
+    for m in re.finditer(r"<[^<>]*>", text):
+        inner = re.sub(r"[\s|]", "", m.group(0)[1:-1]).lower()
+        if inner.startswith("/tool_call") and not inner.startswith("/tool_calls"):
+            last_close = m.end()
+        elif inner == "tool_call" or inner.startswith(("tool_call:", "tool_call=")):
+            if first is None:
+                first = m.start()
+            blocks.append(m.end())
+    if not blocks:
+        return text, []
+    spans = []
+    for start in blocks:
+        end = len(text)
+        for m in re.finditer(r"<[^<>]*>", text[start:]):
+            inner = re.sub(r"[\s|]", "", m.group(0)[1:-1]).lower()
+            if inner.startswith("/tool_call") or inner == "tool_call" or inner.startswith(("tool_call:", "tool_call=")):
+                end = start + m.start()
+                break
+        spans.append(text[start:end])
+    said = text[:first] + text[last_close:] if last_close > first else text[:first]
+    return said, spans
+
+
+def _parse_call_block(block: str):
+    """One call block as (name, arguments): `<function=..><parameter=..>`, `<invoke name=..>`, `<arg_key>` /
+    `<arg_value>`, or JSON.  None for a spelling this does not read (the caller then counts, not compares)."""
+    m = re.search(r"<function\s*=\s*([^\s>]+)\s*>", block, re.I)
+    if m:
+        args = {k: v.strip() for k, v in re.findall(
+            r"<parameter\s*=\s*([^\s>]+)\s*>(.*?)</parameter\s*>", block, re.S | re.I)}
+        return _canon_call(m.group(1), args)
+    m = re.search(r'<invoke\s+name\s*=\s*["\']([^"\']+)["\']\s*>', block, re.I)
+    if m:
+        args = {k: v.strip() for k, v in re.findall(
+            r"<([A-Za-z][\w:.-]*)\s*>(.*?)</\1\s*>", block[m.end():], re.S)}
+        return _canon_call(m.group(1), args)
+    pairs = re.findall(r"<arg_key[^>]*>(.*?)</arg_key[^>]*>\s*<arg_value[^>]*>(.*?)</arg_value[^>]*>", block, re.S | re.I)
+    if pairs:
+        head = block.split("<arg_key", 1)[0]
+        name = _TAG_RE.sub(" ", head).split()
+        if name:
+            return _canon_call(name[0], {k.strip(): v.strip() for k, v in pairs})
+    try:
+        data = json.loads(block.strip())
+    except ValueError:
+        return None
+    if isinstance(data, dict):
+        fn = data.get("function") if isinstance(data.get("function"), dict) else data
+        args = fn.get("arguments", fn.get("input", {}))
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                args = {"_text": args}
+        if fn.get("name") and isinstance(args, dict):
+            return _canon_call(fn["name"], args)
+    return None
+
+
+def _client_call(entry):
+    if not isinstance(entry, dict):
+        return None
+    fn = entry.get("function") if isinstance(entry.get("function"), dict) else entry
+    args = fn.get("arguments", fn.get("input", fn.get("args", {})))
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            args = {"_text": args}
+    if fn.get("name") and isinstance(args, dict):
+        return _canon_call(fn["name"], args)
+    return None
 
 
 def reply_carried(msg, written: str) -> bool:
     """Whether the assistant message a client sends back is the reply the engine wrote (`written`, its tokens as text)
-    in another spelling: the reasoning left out, the whitespace folded, tags of its own around it.  A changed word is
-    another reply.  Tool calls are counted, not compared: a client re-orders their arguments."""
+    in another spelling: the reasoning left out, the whitespace folded, tags of its own around it.  A changed word, a
+    changed tool call (its name or arguments, added or dropped), or text after the last call is another reply - the
+    splice must not put the engine's original back in place of an edit.  Calls are compared as a multiset, so a
+    client re-ordering them or their arguments still counts as the same reply; a call spelling this does not read is
+    counted, not compared, rather than guessed at."""
+    if not isinstance(msg, dict) or not isinstance(written, str):
+        return False
     content = msg.get("content")
     if isinstance(content, list):
         content = " ".join(p.get("text") or "" for p in content if isinstance(p, dict))
-    said, _, calls = written.rsplit("</think>", 1)[-1].partition("<tool_call>")
-    words = lambda text: "".join(_TAG_RE.sub("", _THINK_BLOCK_RE.sub("", str(text or ""))).split())  # noqa: E731
-    return words(said) == words(content) and bool(calls) == bool(msg.get("tool_calls"))
+    said, blocks = _split_calls(_after_last_think_close(written))
+    client_calls = msg.get("tool_calls")
+    if blocks:
+        if not client_calls:
+            return False
+        parsed = [_parse_call_block(b) for b in blocks]
+        if all(p is not None for p in parsed):
+            client_parsed = [_client_call(c) for c in client_calls]
+            if any(c is None for c in client_parsed):
+                return False
+            return _fold_words(said) == _fold_words(content) and collections.Counter(parsed) == collections.Counter(client_parsed)
+        return len(client_calls) == len(blocks) and _fold_words(said) == _fold_words(content)
+    if client_calls:
+        return False
+    return _fold_words(said) == _fold_words(content)
 
 
 class Turn(list):
