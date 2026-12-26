@@ -82,12 +82,15 @@ small for the comfortable layout the setup scales down, says what it turned off 
 - **Several answers at once:** `--parallel 4` writes several at once - off by default on one 16 GB card, where it
   measured slower, and 2 across several GPUs.
 - **Tool calls** work through the OpenAI- and Anthropic-compatible APIs, as for the other models.
+- **Turbo** runs on this engine. The live per-request Turbo (Settings > Turbo, live, or a chat's own bolt) drops or
+  skips experts for speed, and the engine applies the skip, so the page offers the Skip choice. The Turbo button
+  (Settings > Chat defaults) sets the model's fastest settings - on this engine the MTP drafter and no skip rows:
+  QFN's expert skipping lives wholly in the live half.
 
 ## Not supported yet
 
 - Pictures on the Mac; a measured AMD picture run.
 - Windows with a graphics card (it builds there, not yet run).
-- Turbo's expert skipping: `saguaro-qfn` skips no experts, so the page hides the Skip choice.
 
 The engine's settings, switches and tuning: [SETTINGS.md](../SETTINGS.md#qwen38-flash-next-saguaro-qfn). The
 installation: [SETUP.md](../SETUP.md#what-the-first-run-does). The AMD and Mac measurements:

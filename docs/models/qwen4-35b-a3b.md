@@ -85,13 +85,16 @@ several conversations at once, pipelined through the cards. Tesla T4s: lock thei
   switch sampling by thinking mode.
 - **Drafting** with the model's MTP block is on by default (built at load from the block inside every unsloth
   file); `--drafting off` leaves it out. Drafting never changes the tokens: the verify window decides every one.
+- **Turbo** runs on this engine. The live per-request Turbo (Settings > Turbo, live, or a chat's own bolt) drops or
+  skips experts for speed, and the engine applies the skip, so the page offers the Skip choice. The Turbo button
+  (Settings > Chat defaults) sets the model's fastest settings - on this engine the MTP drafter and no skip rows:
+  QFN's expert skipping lives wholly in the live half.
 - **Tool calls** are Qwen's own form, through the OpenAI- and Anthropic-compatible APIs, as for the other models.
 - **Saved conversations:** every turn is written to the model's `var/sessions` in the background; a conversation
   another request displaces parks in RAM, and a restart reads a conversation back from its files.
 
 ## Not supported yet
 
-- Turbo: the engine skips no experts, so the page hides the Skip choice.
 - Other Qwen4 sizes: the engine is compiled for this model's sizes and Qwen3.8-Flash-Next's alone - a Qwen4 of other
   sizes (a dense one such as the old Qwen4-27B) is refused.
 - Windows with a graphics card (it builds there, not yet run).
