@@ -121,10 +121,21 @@ void row_mx_scalar(const uint8_t* p, int nb, const int8_t* const* ac, int32_t* D
     }
 }
 
-// ---- which tiers this CPU runs (DS4's ds4_gguf_cpu.cpp's detect(), without the VNNI / measurement
-// parts: the lane's tiers are integer-only and the pick below is deterministic)
+// ---- which tiers this CPU runs (DS4's ds4_gguf_cpu.cpp's detect(), without the measurement parts:
+// the pick below is deterministic).  Two gates, because the two tier families do not need the same
+// ISA: the MXFP4 tiers (moe_lane_kern.inc, avx / avx2 / avx512f,avx512bw) need only SSSE3 / AVX2 /
+// AVX-512F+BW, while the Q8_K vector rows are QFN's TUs, compiled for -mavx2;-mfma;-mf16c (iq_avx2 /
+// kq_avx2) and -mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx512vpopcntdq
+// (iq_avx512) and use _mm_cvtph_ps (F16C), _mm512_permutexvar_epi16 (VBMI) and _mm512_dpwssd_epi32
+// (VNNI) plus 256-bit popcount (VL + VPOPCNTDQ, the latter re-checked by iq512x_supported()).  So
+// vec_* is the QFN set: engines/qfn's cpu_avx2_ok() (FMA + F16C + AVX2 + YMM state) and
+// cpu_avx512_ok() (F + BW + VL + VNNI + VBMI + ZMM state), plus F16C for iq_avx512.cpp's h2f and
+// SSE4.2 + SSSE3 for the AVX1 include / kq_avx1.cpp.  tier_ok() keeps the MXFP4 gate; the Q8_K
+// dispatch uses vec_* (vector_tier_for below), so a CPU with F+BW but no VBMI/VNNI falls through
+// to AVX2/AVX1 instead of faulting on the first AVX-512 row.
 struct Cpu {
     bool avx1 = false, avx2 = false, avx512 = false;
+    bool vec_avx1 = false, vec_avx2 = false, vec_avx512 = false;
 };
 Cpu detect() {
     Cpu c;
@@ -143,7 +154,7 @@ Cpu detect() {
     if (r[0] < 7) return c;
     cpuid(1, 0);
     const bool fma = (r[2] >> 12) & 1u, osxsave = (r[2] >> 27) & 1u, avx = (r[2] >> 28) & 1u;
-    const bool ssse3 = (r[2] >> 9) & 1u;
+    const bool f16c = (r[2] >> 29) & 1u, ssse3 = (r[2] >> 9) & 1u, sse42 = (r[2] >> 19) & 1u;
     if (!osxsave || !avx) return c;
 #if defined(_MSC_VER)
     const unsigned long long xcr0 = _xgetbv(0);
@@ -154,18 +165,30 @@ Cpu detect() {
 #endif
     if ((xcr0 & 0x6) != 0x6) return c;   // the OS saves the YMM state
     c.avx1 = ssse3;
+    c.vec_avx1 = ssse3 && sse42;
     if (!fma) return c;
     cpuid(7, 0);
-    const unsigned b7 = r[1];
+    const unsigned b7 = r[1], c7 = r[2];
     c.avx2 = (b7 >> 5) & 1u;
+    c.vec_avx2 = c.avx2 && f16c;
     const bool zmm_os = (xcr0 & 0xE6) == 0xE6;
     c.avx512 = c.avx2 && zmm_os && ((b7 >> 16) & 1u) && ((b7 >> 30) & 1u);   // F, BW
+    c.vec_avx512 = c.avx512 && f16c && ((b7 >> 31) & 1u) && ((c7 >> 11) & 1u) && ((c7 >> 1) & 1u);  // VL, VNNI, VBMI
 #endif
     return c;
 }
 const Cpu& cpu() {
     static const Cpu c = detect();
     return c;
+}
+bool vector_tier_ok(int t) {
+    switch (t) {
+        case kScalar: return true;
+        case kAvx1: return cpu().vec_avx1;
+        case kAvx2: return cpu().vec_avx2;
+        case kAvx512: return cpu().vec_avx512;
+        default: return false;
+    }
 }
 
 #if defined(NL_X86)
@@ -252,7 +275,7 @@ bool kq128_vec(uint32_t wt, size_t in) { return kq256_vec(wt) && in > 0 && in <=
 int vector_tier_for(int requested, uint32_t wt, size_t in) {
     if (!vector_on()) return kScalar;
     for (int t = requested; t >= kAvx1; --t) {
-        if (!tier_ok(t)) continue;
+        if (!vector_tier_ok(t)) continue;   // the QFN ISA set, not the MXFP4 tier_ok() gate
         if (t == kAvx512 && iq512_vec(wt)) return t;
         if (t == kAvx2 && (iq256_vec(wt) || kq256_vec(wt))) return t;
         if (t == kAvx1 && (avx1_vec(wt) || kq128_vec(wt, in))) return t;
