@@ -209,8 +209,11 @@ bool VisionProc::start(const std::vector<std::string>& args, std::string& err) {
     // A program that already ended must not end this process with SIGPIPE when stop() writes its QUIT to
     // the closed pipe - the engines' rule for the same shape (src/program/generate.cpp:1120-1125: "a server
     // that is already gone must not end it with SIGPIPE when it writes its last lines"); the write below
-    // then fails as EPIPE and the callers say so by name.  The child keeps the default (execvp resets
-    // handled signals; only ignored ones would survive, and this is the parent's write side).
+    // then fails as EPIPE and the callers say so by name.  The first child keeps the default (execvp
+    // resets handled signals; only ignored ones would survive, and this is the parent's write side); a
+    // restarted child inherits this SIG_IGN (the disposition is process-wide from the first start on, and
+    // execvp preserves ignored signals) - harmless in effect: its writes then fail as EPIPE too, and its
+    // stdin's EOF ends its loop.
     std::signal(SIGPIPE, SIG_IGN);
 #endif
     close(in_pipe[0]);
