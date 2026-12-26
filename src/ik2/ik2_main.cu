@@ -2038,7 +2038,7 @@ struct ExpertCache {
         if (Ly.host_contig && ((!Ly.hotpin.empty() && Ly.hotpin[e]) || (!Ly.pin_edge.empty() && Ly.pin_edge[e]))) {
             // (SAGUARO_IK2_HOT's copy, or one across a pinned piece's edge: split at its end pages, each
             const size_t nb = Ly.xb.empty() ? Ly.slot_bytes : Ly.xb[e];   // (a packed kMIX expert: its own bytes)
-            const uint8_t* s0 = Ly.host[0] + (size_t) e * Ly.slot_bytes;  //  maybe a neighbour's pinned run's)
+            const uint8_t* s0 = Ly.host[0] + (size_t) e * Ly.stride[0];   //  maybe a neighbour's pinned run's)
             const uintptr_t pm = hot_page() - 1;
             const uint8_t *s1 = s0 + nb, *a = (const uint8_t*) (((uintptr_t) s0 + pm) & ~pm),
                           *b = (const uint8_t*) ((uintptr_t) s1 & ~pm);
@@ -2051,7 +2051,7 @@ struct ExpertCache {
         }
         if (Ly.host_contig) {   // (a packed kMIX expert: its own bytes, at its slot's start)
             const size_t b = Ly.xb.empty() ? Ly.slot_bytes : Ly.xb[e];
-            CU(cudaMemcpyAsync(dst, Ly.host[0] + (size_t) e * Ly.slot_bytes, b, cudaMemcpyHostToDevice, st));
+            CU(cudaMemcpyAsync(dst, Ly.host[0] + (size_t) e * Ly.stride[0], b, cudaMemcpyHostToDevice, st));
             bytes_up += b;
             return;
         }
@@ -5627,7 +5627,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             const bool fork = g_off_dynamic && (g_split_mode == 1 || g_split_mode == 2);
             if (g_off_dynamic) {
                 const auto& dc = g_offs.dcache[g_dev[0].EC.layer_pool[l]];
-                k::off_cache_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], Ly.slot_bytes, dc, g_offs.fl, g_offs.cnt,
+                k::off_cache_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], Ly.stride[0], dc, g_offs.fl, g_offs.cnt,
                                   g_offs.heat, g_offs.cls_dyn, g_s);
                 if (fork) {   // the split: the copy stream fetches this visit's misses while the residents compute
                     CU(cudaEventRecord(g_cap_ev[2 * vis], g_s));
@@ -8444,7 +8444,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             // tier's slot for a hit, an admission slot for a miss) and lists the misses for one fetch copy; the
             // group table then points each group at its leader pick's resolved slot)
             const auto& dc = g_offs.dcache[g_dev[0].EC.layer_pool[l]];
-            k::off_cache_plan(g_blk.blob_pp, rtop, S, l * c.E, g_offs.host[l], Ly.slot_bytes, dc, g_offs.fl,
+            k::off_cache_plan(g_blk.blob_pp, rtop, S, l * c.E, g_offs.host[l], Ly.stride[0], dc, g_offs.fl,
                               g_offs.cnt, g_offs.heat, split ? g_blk.cls : nullptr, g_s);
             if (split) {   // (the misses on the copy stream; the residents' experts below meanwhile)
                 auto& ev = *g_blk.ev;
@@ -10697,7 +10697,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                     if (rg_off) {
                         const auto& P = EC.pools[EC.layer_pool[l]];
                         const int sl = EC.loc[(size_t) l * c.E + e];
-                        gb[g] = sl >= 0 ? P.data + (size_t) sl * P.slot_bytes : g_offs.host[l] + (size_t) e * Ly.slot_bytes;
+                        gb[g] = sl >= 0 ? P.data + (size_t) sl * P.slot_bytes : g_offs.host[l] + (size_t) e * Ly.stride[0];
                     } else {
                         gb[g] = Ly.tab_h[e];
                     }
