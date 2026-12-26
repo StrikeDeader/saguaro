@@ -2093,7 +2093,7 @@ struct Model::Impl {
         if (el_tried) return el.get();
         el_tried = true;
         const int asked = el_env();
-        if (asked == 0 || o.seqs < 1) return nullptr;
+        if (asked == 0 || o.seqs < 1 || o.host_state) return nullptr;   // (host_state: the caller's regions grow)
         if (asked < 0 && !el_layers_ok()) {
             // (PLAN-bl21: an EXL3 pack on a host whose CPU lane has no EXL3 kernels cannot take - the whole context
             // stays.  Say why once; a TP or mixed layer's refusal is as silent as it always was, and DS4_ELASTIC_TAKE=0
@@ -4569,6 +4569,11 @@ struct Model::Impl {
         if (lt_store == nullptr) lt_store = std::getenv("SAGUARO_DS4_LT_STORE");
         lt::set_store(lt_store != nullptr ? lt_store : (o.pack + "/lt-picks.txt").c_str(), "SAGUARO_DS4_LT_STORE");
         g.from(pk);
+        if (o.host_state && (g.ernie || o.gpus.size() != 1 || o.dspark)) {
+            err = g.ernie ? "the caller's state: ERNIE-5.5's MLA caches are not covered"
+                          : "the caller's state: one GPU and no DSpark drafter so far";
+            return false;
+        }
         if (g.dim == 0 || g.nl == 0 || (int) g.ratios.size() < g.nl) {
             err = o.pack + "/ds4.txt: incomplete geometry";
             return false;
@@ -5081,6 +5086,7 @@ struct Model::Impl {
                 s.layer = il;
                 s.ratio = l.ratio;
                 s.cap = (o.max_context + l.ratio - 1) / l.ratio + 1;
+                if (o.host_state) s.cap = std::min<int64_t>(s.cap, kHostScratch / std::max(1, l.ratio) + 1);
                 srcs.push_back(s);
                 last_src = (int) srcs.size() - 1;
             }
@@ -10420,7 +10426,10 @@ struct Model::Impl {
     // not kept), and kept free beside the reserve from the next start on (keep_b); a start that finds the reserve
     // short says so, with what the next start keeps free.  SAGUARO_DS4_LATE_MB=<n>: n MiB a GPU instead of the
     // measured figure (0: the reserve alone, v1.1.72's plan).
-    size_t keep_b(const Dev& d) const { return ((size_t) std::max<int64_t>(0, o.reserve_mib) << 20) + d.late; }
+    size_t keep_b(const Dev& d) const {
+        return ((size_t) std::max<int64_t>(0, o.reserve_mib) << 20) + d.late +
+               (o.host_state ? (size_t) std::max<int64_t>(0, o.host_state_bytes) : 0);
+    }
     int reserve_short_mib = 0;   // (> 0: this start came out short of the reserve; the next keeps this many MiB beside it)
     std::string late_file() const {
         const char* f = std::getenv("SAGUARO_DS4_LATE_FILE");
@@ -11313,7 +11322,7 @@ struct Model::Impl {
     // ---- --parallel: several conversations (Options::seqs), each its own rings, partial groups and KV
     bool alloc_seqs(std::string& err) {
         const int n = std::max(1, o.seqs);
-        if (n == 1) return true;
+        if (n == 1 && !o.host_state) return true;
         if (const char* v = saguaro_env("DS4_MULTI_ATTN")) {   // (SAGUARO_DS4_MULTI_ATTN)
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
                 err = std::string("DS4_MULTI_ATTN=") + v + ": 1 or 0";
@@ -11342,7 +11351,7 @@ struct Model::Impl {
                 for (int m = 0; m < L[i].nm; ++m) {
                     Layer& l = member(L[i], m);
                     const size_t k = (size_t) sq_base[i] + (size_t) m;
-                    if (s == 0) {   // (the model's own: conversation 0's)
+                    if (s == 0 || o.host_state) {   // (the model's own: conversation 0's - host_state: until attached)
                         q.win[k] = l.win;
                         q.c_kv[k] = l.c_kv;
                         q.c_score[k] = l.c_score;
@@ -11357,7 +11366,7 @@ struct Model::Impl {
             for (size_t j = 0; j < srcs.size(); ++j)
                 for (size_t di = 0; di < devs.size(); ++di) {
                     Src& sr = srcs[j];
-                    if (s == 0) {
+                    if (s == 0 || o.host_state) {
                         q.ckv[j][di] = sr.ckv[di];
                         q.ik[j][di] = sr.ik[di];
                         continue;
@@ -12511,6 +12520,93 @@ struct Model::Impl {
         sq_bound = s;
         seq_point(s);
         seq_unpark();
+    }
+    // ---- Options::host_state: the conversations' state is the caller's (Model::seq_attach)
+    static constexpr int64_t kHostScratch = 4096;   // the positions of the load's own scratch KV
+    HostLayout host_layout() const {
+        HostLayout h;
+        h.win_bytes = (size_t) g.win * win_rb();
+        for (int il = 0; il < g.nl; ++il)
+            h.comp_bytes.push_back(L[(size_t) il].c_kv != nullptr ? (size_t) L[(size_t) il].ratio * g.hd * 4 : 0);
+        h.ckv_row = ckv_rb(), h.ik_row = ik_rb();
+        for (const Src& s : srcs) h.sources.push_back({s.layer, s.ratio, !s.ik.empty() && s.ik[0] != nullptr});
+        h.tail = std::max(0, pk.eg_ngram - 1);
+        return h;
+    }
+    bool seq_attach(int s, const HostState& h, int64_t at, const int32_t* tail, int n, std::string& err) {
+        const HostLayout lay = host_layout();
+        bool ok = o.host_state && s >= 0 && s < (int) sqs.size() && L.size() == (size_t) g.nl && h.win.size() == L.size() &&
+                  h.c_kv.size() == L.size() && h.c_score.size() == L.size() && h.ckv.size() == srcs.size() &&
+                  h.ik.size() == srcs.size() && at >= 0 && at <= o.max_context &&
+                  n >= (int) std::min<int64_t>(lay.tail, at);
+        for (size_t i = 0; ok && i < L.size(); ++i)
+            ok = h.win[i] != nullptr && (lay.comp_bytes[i] == 0 || (h.c_kv[i] != nullptr && h.c_score[i] != nullptr));
+        for (size_t j = 0; ok && j < srcs.size(); ++j)
+            ok = h.ckv[j] != nullptr && (!lay.sources[j].ik || h.ik[j] != nullptr);
+        if (!ok) {
+            err = "conversation " + std::to_string(s) + "'s regions at position " + std::to_string(at) +
+                  " are not this model's state";
+            return false;
+        }
+        seq_park();
+        SeqState& q = sqs[(size_t) s];
+        for (size_t i = 0; i < L.size(); ++i) {   // (one GPU: a member a layer)
+            const size_t k = (size_t) sq_base[i];
+            q.win[k] = h.win[i];
+            q.c_kv[k] = lay.comp_bytes[i] ? h.c_kv[i] : nullptr;
+            q.c_score[k] = lay.comp_bytes[i] ? h.c_score[i] : nullptr;
+        }
+        for (size_t j = 0; j < srcs.size(); ++j) {
+            q.ckv[j][0] = h.ckv[j];
+            q.ik[j][0] = lay.sources[j].ik ? h.ik[j] : nullptr;
+        }
+        // (the tokens: only the Engram look-back reads them here - the caller samples, and holds the history)
+        q.pos = at;
+        q.toks.resize((size_t) at, 0);
+        q.ctoks.resize((size_t) at, 0);
+        for (int i = 0; i < n && i < at; ++i) q.ctoks[(size_t) (at - 1 - i)] = tail[i];
+        for (Check& c : q.ck) c.pos = -1;
+        q.mk.clear();
+        q.slot_held = false;
+        seq_unpark();
+        if (s == sq_bound) seq_point(s);
+        if (at > 0) return true;
+        const int b = sq_bound;
+        seq_bind(s);
+        reset();
+        seq_bind(b);
+        return true;
+    }
+    int seq_tail(int s, int32_t* out, int cap) const {
+        const std::vector<int32_t>& ct = sqs.empty() || s == sq_bound ? ctoks : sqs[(size_t) s].ctoks;
+        const int n = (int) std::min<int64_t>({(int64_t) cap, (int64_t) ct.size(), seq_pos(s)});
+        for (int i = 0; i < n; ++i) out[i] = ct[(size_t) (seq_pos(s) - 1 - i)];
+        return n;
+    }
+    bool host_settle(bool read, std::string& err) {
+        for (Dev& d : devs) {
+            cudaSetDevice(d.id);
+            if (read) {   // (a prompt's chunks have streams of their own)
+                CK(cudaDeviceSynchronize());
+                continue;
+            }
+            for (cudaStream_t st1 : {d.st, d.st2}) CK(cudaStreamSynchronize(st1));
+        }
+        return true;
+    }
+    bool logits_row(int row, float* dst, bool on_device, std::string& err) {
+        if (row < 0 || row >= std::max(1, n_logits) || dst == nullptr) {
+            err = "logit row " + std::to_string(row) + " of " + std::to_string(n_logits);
+            return false;
+        }
+        Dev& d = devs[(size_t) head_dev];
+        cudaSetDevice(d.id);
+        const size_t V = (size_t) g.vocab;
+        // (d.st: ordered after the head that wrote the rows)
+        CK(cudaMemcpyAsync(dst, d.logits + (size_t) row * V, V * sizeof(float),
+                           on_device ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost, d.st));
+        CK(cudaStreamSynchronize(d.st));
+        return true;
     }
     int64_t seq_pos(int s) const { return sqs.empty() || s == sq_bound ? pos : sqs[(size_t) s].pos; }
     const std::vector<int32_t>& seq_tokens(int s) const {
@@ -26066,6 +26162,7 @@ struct Model::Impl {
         else if (topk_check || index_check) why = "the top-k / indexer checks";
         else if (devs[(size_t) head_dev].abl_r != nullptr) why = "ablation";
         else if (sync_decode) why = "DS4_SYNC";
+        else if (o.host_state) why = "the caller's conversation state (its regions move between calls)";
         if (why != nullptr) {
             std::fprintf(stderr, "saguaro ds4: SAGUARO_DS4_GRAPHS=1 stays off: %s\n", why);
             return false;
@@ -29945,6 +30042,15 @@ bool Model::draft_multi(const int* seqs, const int* ys, int n, std::vector<std::
 bool Model::verify_multi(int i, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed,
                          uint64_t counter, int& accepted, int& next, std::string& err) {
     return p_->verify_multi(i, d, t, tp, tk, mp, seed, counter, accepted, next, err);
+}
+HostLayout Model::host_layout() const { return p_->host_layout(); }
+bool Model::seq_attach(int s, const HostState& h, int64_t at, const int32_t* tail, int n, std::string& err) {
+    return p_->seq_attach(s, h, at, tail, n, err);
+}
+int Model::seq_tail(int s, int32_t* out, int cap) const { return p_->seq_tail(s, out, cap); }
+bool Model::host_settle(bool read, std::string& err) { return p_->host_settle(read, err); }
+bool Model::logits_row(int row, float* dst, bool on_device, std::string& err) {
+    return p_->logits_row(row, dst, on_device, err);
 }
 void Model::reset() { p_->reset(); }
 void Model::checkpoint(int slot) { p_->checkpoint(slot); }

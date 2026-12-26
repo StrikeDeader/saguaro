@@ -78,6 +78,33 @@ struct Options {
     // --parallel: conversations held at once (1-8), each its own state - its position, tokens, checkpoints, window rings,
     // the compressors' partial groups, the compressed KV and the index keys (a full context's each); 1: as before
     int seqs = 1;
+    // The model host's (models/ds4): the conversations' state is the caller's - Model::seq_attach() points a
+    // conversation at the caller's regions before each call - so only one conversation's worth of a short scratch
+    // KV is allocated here (the load's own), no elastic pool, and `host_state_bytes` of each GPU stay free of
+    // experts for those regions.  One GPU.  false: as before.
+    bool host_state = false;
+    int64_t host_state_bytes = 0;
+};
+
+/// What a conversation's state is made of, as the caller of Options::host_state allocates it (one GPU): each trunk
+/// layer's window ring and - a KV source of ratio > 1 - its compressor's partial group (kv, then score: comp_bytes
+/// each), and each KV source's compressed rows and index keys, a row a completed group of `ratio` positions.
+struct HostLayout {
+    size_t win_bytes = 0;
+    std::vector<size_t> comp_bytes;   // [layer], 0: none
+    size_t ckv_row = 0, ik_row = 0;
+    struct Source {
+        int layer = 0, ratio = 1;
+        bool ik = false;              // a layer reads its index keys
+    };
+    std::vector<Source> sources;
+    int tail = 0;                     // the tokens before a position the Engram rows look back at
+};
+/// One conversation's regions (HostLayout's order; device pointers, null where the layout has none)
+struct HostState {
+    std::vector<uint8_t*> win;        // [layer]
+    std::vector<float*> c_kv, c_score;
+    std::vector<uint8_t*> ckv, ik;    // [source]
 };
 
 /// A picture in the prompt: its span's rows (every position of the span carries the image token), BF16 [span][dim]
@@ -365,6 +392,18 @@ public:
     size_t el_take_n(int di, size_t bytes, const char* why);
     size_t el_take_releasable(int di) const;
     void el_claim_geometry(int64_t& pool_cells, int64_t& bytes_per_cell) const;
+    /// (Options::host_state) the layout; conversation s's state from here on: `h`'s regions, standing at position `at`
+    /// (0: a new conversation - its rings are cleared); `tail`: the n Engram tokens before `at`, the latest first, as
+    /// seq_tail() gave them (n: HostLayout::tail, or `at` if less).  Its restore points are forgotten: the caller keeps
+    /// its own.  seq_tail(): those of s now, for the caller to keep with the regions.  Nothing of a call is in flight
+    /// on the regions once the call returned and host_settle() was called (read: after a feed, else a step).
+    HostLayout host_layout() const;
+    bool seq_attach(int s, const HostState& h, int64_t at, const int32_t* tail, int n, std::string& err);
+    int seq_tail(int s, int32_t* out, int cap) const;
+    bool host_settle(bool read, std::string& err);
+    /// Logit row `row` of the last feed (its logit rows) or multi step into dst [vocab]: host memory, or the head's
+    /// GPU's (on_device).  Complete when it returns.
+    bool logits_row(int row, float* dst, bool on_device, std::string& err);
     int64_t seq_pos(int s) const;
     const std::vector<int32_t>& seq_tokens(int s) const;
     /// One token into each of n conversations (distinct, n <= 16, each at its own next position) through the model
