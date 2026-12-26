@@ -4144,7 +4144,10 @@ def rebuild_engine_target(cfg: dict, meta: dict, backend: str, src: str, llama: 
             fail(f"{target}'s Metal engine cannot be rebuilt from a clean build dir: llama.cpp's source "
                  f"({llama}) it is compiled with is gone",
                  f"{ME} --setup --rebuild fetches it and compiles the engine again")
-        compile_engine_metal(llama, src, soft=True, target=target, clean=not qfn_aside and not fresh)
+        if target == MODEL_HOST_TARGET:
+            compile_engine_metal_modelhost(llama, src, soft=True, clean=not qfn_aside and not fresh)
+        else:
+            compile_engine_metal(llama, src, soft=True, target=target, clean=not qfn_aside and not fresh)
     elif backend == "intel":
         one = S.find_oneapi()
         if one is None or not (llama / "ggml" / "CMakeLists.txt").exists():

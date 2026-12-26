@@ -589,6 +589,21 @@ class TestMacSetup(unittest.TestCase):
                 maya.refresh_engine({"exe": str(exe), "backend": "metal"})
             build.assert_called_once()
 
+    def test_rebuild_engine_target_metal_model_host(self):
+        # (--update's stamp-clean path: a stale saguaro-model.stamp rebuilds the model host, not GLM's
+        #  maya-metal - rebuild_engine_target's Metal branch dispatches on the target, as refresh_engine does)
+        llama = Path(tempfile.mkdtemp())
+        (llama / "ggml").mkdir()
+        (llama / "ggml" / "CMakeLists.txt").write_text("")
+        with patch.object(maya, "compile_engine_metal_modelhost", return_value={}) as host, \
+                patch.object(maya, "compile_engine_metal", side_effect=AssertionError("maya-metal")):
+            maya.rebuild_engine_target({}, {}, "metal", "src", llama, maya.MODEL_HOST_TARGET)
+        host.assert_called_once_with(llama, "src", soft=True, clean=True)
+        with patch.object(maya, "compile_engine_metal", return_value={}) as metal, \
+                patch.object(maya, "compile_engine_metal_modelhost", side_effect=AssertionError("model host")):
+            maya.rebuild_engine_target({}, {}, "metal", "src", llama, "maya-metal")
+        metal.assert_called_once_with(llama, "src", soft=True, target="maya-metal", clean=True)
+
 
 def gl_args(**kw):
     """The setup's `a` for the wiring tests: the fields model_option and write_config_glimmer read."""

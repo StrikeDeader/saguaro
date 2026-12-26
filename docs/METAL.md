@@ -285,4 +285,5 @@ A Mac run of Muse Glimmer (the setup's Mac path, PLAN-glimmer-setup-mac-142):
 4. **A picture request's refusal:** a request with a picture or video is refused with the plain line (no Metal
    picture reader yet) - the text answer still works.
 5. **Update:** `./saguaro.sh --update` (a git pull, then a start) recompiles `saguaro-model` when the source
-   moved (`refresh_engine` through the model host's own build step), and leaves it alone when it did not.
+   moved (`refresh_engine` and the stamp-clean rebuild both through the model host's own build step, not
+   GLM's `maya-metal`), and leaves it alone when it did not.
