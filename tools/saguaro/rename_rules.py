@@ -507,6 +507,7 @@ EXC_TEXT = [
     ("include/maya/kernels/glimmer_splitk.hpp", re.compile(r"strata::")),                          # the comment names the engine's real strata::kernels::splitk (the mirror line holds it at include/saguaro/)
     ("serve/logit_bias.py", re.compile(r"strata/core/logit_bias\.hpp")),                           # names the engine's real parse_slot_logit_bias header
     ("serve/server.py", re.compile(r"include/strata|_strata_queue_deadline")),                     # the engine's real priority_reads.hpp; the cancel attribute the QFN driver (serve/qfn_engine.py) reads
+    ("serve/host_copies.py", re.compile(r"_strata_queue_deadline")),                               # the same attribute, read as in the server's line
     ("serve/test_line_pause.py", re.compile(r"_strata_queue_deadline")),                           # the pause test's fixture sets the same contract attribute
     ("serve/test_batch_logit_bias.py", re.compile(r"strata::|strata/")),                           # pins the engine's real slot_bias_stage line and its header
     ("serve/test_batch_slot_penalties.py", re.compile(r"strata::")),                               # pins the engine's real penalty_rows / host_sampler / routed_cudaFree lines
