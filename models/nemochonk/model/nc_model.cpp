@@ -1800,17 +1800,17 @@ int lane_threads() {
 }
 
 // NEMOCHONK_LANE_SPLIT (nc-ram-experts-142 step 3): the lane claims row-chunks of an expert (up, barrier,
-// down) instead of whole experts - QFN's run_split (engines/qfn/include/saguaro_qfn/kernels/cpu/pool.hpp:5527).
+// down) instead of whole experts - QFN's run_split (engines/qfn/include/saguaro_qfn/kernels/cpu/pool.hpp:252-256).
 // Rows are independent and each row accumulates in block order, so the numbers are bit-identical to the
 // whole-expert arm; only the work-stealing changes.  Off until a card measures it (ref/RULES.md).
-int g_lane_split = -1;
 bool lane_split_on() {
-    if (g_lane_split < 0) {
+    static const int v = [] {
         const char* e = std::getenv("NEMOCHONK_LANE_SPLIT");
-        g_lane_split = e ? std::atoi(e) : 0;
-        if (g_lane_split) std::fprintf(stderr, "nemochonk: NEMOCHONK_LANE_SPLIT on: the CPU lane splits experts' rows over its workers\n");
-    }
-    return g_lane_split != 0;
+        const int n = e ? std::atoi(e) : 0;
+        if (n) std::fprintf(stderr, "nemochonk: NEMOCHONK_LANE_SPLIT on: the CPU lane splits experts' rows over its workers\n");
+        return n;
+    }();
+    return v != 0;
 }
 
 // NEMOCHONK_LANE_POOL (job 141, PLAN-speed-single-card-141 step 3): the lane's workers persist between the
@@ -1818,14 +1818,14 @@ bool lane_split_on() {
 // and a join per layer - on a single-card step the per-layer spawn ramp is a measurable share of the lane's
 // wall time.  Off until a card measures it (ref/RULES.md): 0 spawns them per layer as before, 1 dispatches
 // to the model's pool.  Read once per process (moe_gpu.cu's g_gv_stage's pattern), on the step's thread.
-int g_lane_pool = -1;
 bool lane_pool_on() {
-    if (g_lane_pool < 0) {
+    static const int v = [] {
         const char* e = std::getenv("NEMOCHONK_LANE_POOL");
-        g_lane_pool = e ? std::atoi(e) : 0;
-        if (g_lane_pool) std::fprintf(stderr, "nemochonk: NEMOCHONK_LANE_POOL on: the CPU lane keeps its workers\n");
-    }
-    return g_lane_pool != 0;
+        const int n = e ? std::atoi(e) : 0;
+        if (n) std::fprintf(stderr, "nemochonk: NEMOCHONK_LANE_POOL on: the CPU lane keeps its workers\n");
+        return n;
+    }();
+    return v != 0;
 }
 
 // one pick on the lane: the up with its relu^2 clamp, the down into the slot (moe_cpu_lane's rows - bit for bit

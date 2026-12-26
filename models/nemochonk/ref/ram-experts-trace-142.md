@@ -11,7 +11,7 @@ file tier (pread into a per-worker stage, nc_experts.cpp:384-408). P40 figure fr
 
 ## One decode step (T=1), one MoE block
 
-1. Host thread: moe_start (model/nc_model.cpp:1832) - moe_front on the card (nc_ops_gpu.cu:919:
+1. Host thread: moe_start (model/nc_model.cpp:1854) - moe_front on the card (nc_ops_gpu.cu:919:
    router gate, latent-down, top-k) or on the CPU backend (model/nc_ops_cpu.cpp:264, single
    thread). Waits: the front is synchronous on the host side.
 2. nc_model.cpp:1857-1861: note_use + scan ids; any pick not in VRAM -> lane.
@@ -56,7 +56,7 @@ not lane-bound; a short read is lane-bound exactly like a step.
 
 - CPU lane dispatch: engines/qfn/src/core/expert_source.cpp:5418-5529 - one job per distinct
   expert, the activation quantised ONCE and shared by the batch (pool.hpp:48-55), jobs into a
-  persistent pool, run() / run_split() (pool.hpp:5527-5529: "rows of every expert across all
+  persistent pool, run() / run_split() (pool.hpp:252-256: "rows of every expert across all
   threads (bitwise the same as run)"). NemoChonk quantises per pick per worker and claims whole
   experts; row-splitting is the missing piece.
 - Thread pool: engines/qfn/include/saguaro_qfn/kernels/cpu/pool.hpp - persistent workers,
