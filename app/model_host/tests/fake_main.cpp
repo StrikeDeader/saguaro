@@ -8,6 +8,7 @@
 #include "../host_main.hpp"
 #include "gpu_fake.hpp"
 #include "glimmer/glm_model.hpp"
+#include "glm/glm_model.hpp"
 #include "nemochonk/model/nc_model.hpp"
 
 #include <cstdlib>
@@ -23,6 +24,7 @@ int main(int argc, char** argv) {
     maya::gpu::fake::configure(fc);
     nemochonk::model::register_nemochonk();
     saguaro::model::glimmer::register_glimmer();   // its CPU build: --describe / --plan on the fake cards
+    saguaro::model::glm::register_glm();           // without its engine: --describe / --plan
     saguaro::app::HostSeat seat;
     if (const char* ttm = std::getenv("MODEL_HOST_TEST_FAKE_TTM_MIB"))
         seat.rocm = true, seat.ttm_limit_bytes = (uint64_t) std::atoll(ttm) << 20;

@@ -1514,17 +1514,7 @@ int main() {
 
   add_executable(maya src/program/generate.cpp)
   set_target_properties(maya PROPERTIES OUTPUT_NAME saguaro-glm)   # the program's name (the target keeps its old one)
-  # the GLM family's ARCH 3 seat (models/glm/, PLAN-p7-glm-port-1 unit 1): the declaration (glm_spec.hpp), the
-  # Model implementation over this engine (glm_runtime.cpp) and the registration (register.cpp) compile here -
-  # the Model needs the engine's objects. The include seats: models/ (the family's headers), the runtime's
-  # seats (model.hpp reaches the planner's verdict, the exec plan, the sampler's window type), include/ (the
-  # engine's maya/core headers; maya_engine already exports it PUBLIC, listed here as the Hy4 port lists it).
-  target_include_directories(maya PRIVATE ${_maya_gpu_include_directories}
-                           ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/models
-                           ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/include
-                           ${CMAKE_CURRENT_SOURCE_DIR}/runtime/exec/include
-                           ${CMAKE_CURRENT_SOURCE_DIR}/runtime/sample/include)
-  target_sources(maya PRIVATE models/glm/glm_runtime.cpp models/glm/register.cpp)
+  target_include_directories(maya PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(maya PRIVATE maya_engine maya_prefill maya_spec ${_maya_gpu_runtime_target})
 
   # DeepSeek-V4.1-Flash (EXL3, tools/ds4/pack.py; or a GGUF, tools/ds4/pack_gguf.py): its own engine over the kernel
@@ -3767,7 +3757,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   endif()
 endif()
 add_executable(saguaro-model app/model_host/main.cpp)
-target_link_libraries(saguaro-model PRIVATE saguaro_host nemochonk_model glimmer_model qfn_model maya_warnings)
+target_link_libraries(saguaro-model PRIVATE saguaro_host nemochonk_model glimmer_model qfn_model glm_model maya_warnings)
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   # (PLAN-rt-device-arena item 3: the DeviceArena's backends - the CUDA VMM ops and the HIP dynamic pool -
   # compile in every GPU build, so the HIP syntax check and the CUDA build see them; nothing calls them
@@ -3889,7 +3879,8 @@ if(MAYA_BUILD_TESTS)
                    runtime/mem/src/backend_cuda.cpp models/nemochonk/model/nc_dev.cpp models/nemochonk/model/nc_state.cpp
                    models/nemochonk/model/nc_model.cpp models/nemochonk/model/nc_experts.cpp
                    models/nemochonk/model/nc_graph.cpp models/nemochonk/model/nc_vision.cpp
-                   models/nemochonk/model/nc_ops_cpu.cpp models/nemochonk/model/register.cpp)
+                   models/nemochonk/model/nc_ops_cpu.cpp models/nemochonk/model/register.cpp
+                   models/glm/glm_model.cpp models/glm/register.cpp)
     target_compile_definitions(saguaro-model-fake PRIVATE NEMOCHONK_MODEL_GPU=1 NEMOCHONK_MODEL_FAKE=1)
     target_include_directories(saguaro-model-fake PRIVATE src/gpu/fake/compat src/gpu/fake ${CMAKE_CURRENT_SOURCE_DIR}/models
                                ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)

@@ -3,6 +3,7 @@
 
 #include "glimmer/glm_model.hpp"
 #include "nemochonk/model/nc_model.hpp"
+#include "glm/glm_model.hpp"
 #include "qfn/qfn_model.hpp"
 
 #if defined(SAGUARO_HOST_DEVICE) && !defined(SAGUARO_GPU_METAL)   // (Metal: the host picks, from the same memory)
@@ -23,6 +24,7 @@ int main(int argc, char** argv) {
     // (PLAN-p4-qfn-model-1 part 1: QFN's declaration + seat; its bind() refuses by name until MU-6's
     // routing unit - the LegacyDriver path serves QFN until then)
     saguaro::model::qfn::register_qfn();
+    saguaro::model::glm::register_glm();
 #if defined(SAGUARO_HOST_DEVICE) && defined(SAGUARO_HOST_HIP)
     saguaro::app::HostSeat seat;
     seat.make_picker = &make_picker;
