@@ -13,6 +13,8 @@
 
 #include <string>
 
+#include "mm3_kv_fmt.hpp"
+
 namespace mm3::k {
 
 /// y = x * rsqrt(mean(x^2) + eps) * w1 per row of D (w1 = 1 + the stored weight: Gemma's); y16 (if given) the same
@@ -22,17 +24,6 @@ void rms(const float* x, const float* w1, int rows, int D, float eps, float* y, 
 /// The rotary's inverse frequencies theta^(-2i / n_rot), i < n_rot / 2 (host, F32 as transformers computes them).
 void rope_inv_freq(float theta, int n_rot, float* inv /*[n_rot / 2]*/);
 
-/// The K / V caches' row formats - a row is one position's one KV head, 128 values: its codes, then (another array)
-/// its scales.
-///   kKvBf16  256 bytes of BF16 values (the model's dtype: exact)
-///   kKvI8    128 int8 round(v / s), an F32 scale s = max |v| / 127
-///   kKvFp8   128 E4M3 codes, a UE8M0 power-of-two scale a group of 32 (the scale byte: its F32 exponent)
-///   kKvFp4   64 bytes of E2M1 codes (value 2i in the low nibble), an E4M3 scale a group of 16 (NVFP4's)
-constexpr int kKvBf16 = 0, kKvI8 = 1, kKvFp8 = 2, kKvFp4 = 3;
-__host__ __device__ constexpr size_t kv_code_bytes(int f) { return f == kKvBf16 ? 256 : f == kKvFp4 ? 64 : 128; }
-__host__ __device__ constexpr size_t kv_scale_bytes(int f) { return f == kKvBf16 ? 0 : f == kKvFp4 ? 8 : 4; }
-/// A row's bytes in all (codes and scales)
-__host__ __device__ constexpr size_t kv_row_bytes(int f) { return kv_code_bytes(f) + kv_scale_bytes(f); }
 /// A layer's quantized K / V caches (--kv-cache): K's rows in format kf, V's in vf - for a format other than BF16 its
 /// codes [rows][Hkv][kv_code_bytes] and scales [rows][Hkv][kv_scale_bytes] here (the BF16 caches kc / vc unused for
 /// it); rot (bit 0 K, bit 1 V): the rows rotated by the 128-point Hadamard transform before they are rounded (outliers
@@ -45,8 +36,6 @@ struct KvQ {
     uint8_t *ks = nullptr, *vs = nullptr;
 };
 
-/// The bytes of a layer's K and V caches of `rows` rows (positions x KV heads) in formats kf / vf.
-inline size_t kv_bytes(int kf, int vf, size_t rows) { return rows * (kv_row_bytes(kf) + kv_row_bytes(vf)); }
 /// One block of kv_bytes(kf, vf, rows) carved into the caches: K's codes and scales (a BF16 K: kc16), then V's.
 inline void kv_carve(uint8_t* b, size_t rows, int kf, int vf, int rot, uint16_t*& kc16, uint16_t*& vc16, KvQ& q) {
     q.kf = kf;
@@ -63,14 +52,6 @@ inline void kv_carve(uint8_t* b, size_t rows, int kf, int vf, int rot, uint16_t*
         b += rows * kv_row_bytes(f[r]);
     }
 }
-/// A format's name (bf16, int8, fp8, fp4) and back (-1: none of them).
-inline const char* kv_name(int f) { return f == kKvI8 ? "int8" : f == kKvFp8 ? "fp8" : f == kKvFp4 ? "fp4" : "bf16"; }
-inline int kv_parse(const char* s) {
-    const std::string v = s;
-    return v == "bf16" || v == "16" ? kKvBf16 : v == "int8" || v == "i8" ? kKvI8 : v == "fp8" || v == "8" ? kKvFp8
-           : v == "fp4" || v == "4" ? kKvFp4 : -1;
-}
-
 /// KV streaming (--kv-streaming): the VRAM K / V caches a ring of `ring` rows - position p at row p % ring, tag[row] the
 /// position the row holds (-1: none) - and every position in host memory as well (pinned and mapped: rows [max_ctx]
 /// [Hkv] in the VRAM caches' formats, kc / vc BF16 or q's codes and scales).  Attention reads a key from VRAM when the

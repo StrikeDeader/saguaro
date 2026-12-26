@@ -51,6 +51,7 @@
 #include "mm3_lane_plan.hpp"
 #include "mm3_link.cuh"
 #include "mm3_os.hpp"
+#include "mm3_sizes.hpp"
 #include "mm3_state_gate.hpp"
 #include "mm3_tp.hpp"
 #include "mm3_vision.hpp"
@@ -81,15 +82,12 @@ namespace x3 = maya::mm3::exl3;
 
 namespace {
 
-constexpr size_t kAlign = 256;
 constexpr int kHeadRows = 32;   // the output head's rows a GEMM (its F32 logits buffer)
 constexpr int kWin = 16;        // a window's tokens at most (the token path's kernels: mv's columns, win_experts)
-size_t up(size_t n) { return (n + kAlign - 1) / kAlign * kAlign; }
 double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-const std::string P = "language_model.model.";
 
 struct Src {   // an expert's nine pieces in the mapped files: (w1, w3, w2) x (trellis, suh, svh) - a GGUF's: the three
                // matrices' rows alone (pieces 0, 3, 6; the others empty)
@@ -1988,27 +1986,6 @@ struct Model::Impl {
 #endif
     }
 
-    // a layer's dense tensors' bytes in VRAM (the EXL3 matrices as stored, the F32 / BF16 vectors and matrices as F32),
-    // its routed experts left out
-    size_t dense_bytes(int li) const {
-        const std::string pre = P + "layers." + std::to_string(li) + ".";
-        size_t b = 0;
-        for (auto it = pk.t.lower_bound(pre); it != pk.t.end() && it->first.compare(0, pre.size(), pre) == 0; ++it) {
-            if (it->first.find(".experts.") != std::string::npos) continue;
-            const Tensor& x = it->second;
-            // (a GGUF's Q8_0 indexer projections: kept as stored where q8_index takes them, else F32 on the device; its
-            //  other block types as stored)
-            const bool q8f = x.dtype == "Q8_0" && it->first.find(".index_") != std::string::npos && !q8_index(it->first);
-            b += x.dtype == "BF16" || x.dtype == "F16" ? 2 * x.bytes : q8f ? x.bytes / 34 * 128 : x.bytes;
-        }
-        return b;
-    }
-    // whether an indexer projection stays in its Q8_0 blocks on the device (a GGUF's [n][dim] Q8_0 rows)
-    bool q8_index(const std::string& name) const {
-        const Tensor* t = pk.get(name);
-        return gguf && t != nullptr && t->dtype == "Q8_0" && t->shape.size() == 2 && t->shape[1] == g.dim &&
-               g.dim % 32 == 0 && t->bytes == (uint64_t) t->shape[0] * (uint64_t) (g.dim / 32) * 34u;
-    }
     // the decode's indexer projections (a token's or a window's T rows of xn -> iq, ik): both Q8_0 matrices in one
     // launch, else each as it is held
     void index_proj(const Layer& l, Dev& d, int T, cudaStream_t s) {
@@ -2141,20 +2118,10 @@ struct Model::Impl {
         }
         return r;
     }
-    // a layer's expert blob (the plan's estimate before expert_layout reads it): EXL3's three trellises with their
-    // scales, a GGUF's three matrices aligned
-    size_t blob_estimate(int li) const {
-        const std::string E = P + "layers." + std::to_string(li) + ".block_sparse_moe.experts.0.";
-        if (gguf) {
-            size_t b = 0;
-            for (const char* r : {"w1", "w3", "w2"})
-                if (const Tensor* t = pk.get(E + r + ".weight")) b += up(t->bytes);
-            return b;
-        }
-        const Tensor* t = pk.get(E + "w1.trellis");
-        return t ? (size_t) (3.0 * (double) t->bytes * 1.02) : 0;
-    }
-
+    // (mm3_sizes.hpp: the pack's bytes, as models/mm3's declaration counts them)
+    bool q8_index(const std::string& name) const { return ::mm3::q8_index(pk, g, name); }
+    size_t dense_bytes(int li) const { return ::mm3::dense_bytes(pk, g, li); }
+    size_t blob_estimate(int li) const { return ::mm3::blob_estimate(pk, li); }
     // plan_memory: the context (o.max_ctx), KV streaming's ring and the staging slots that fit each GPU and the RAM.
     // Per GPU: its layers' dense weights, the scratch of a chunk, the staging slots, the output head (the last GPU),
     // the DSpark draft and the vision tower (estimates), then per position its layers' K / V rows (the ring's with KV
@@ -2397,7 +2364,6 @@ struct Model::Impl {
                                  (g.moe[(size_t) li] ? (double) g.n_exp * (double) blob_estimate(li) : 0.0) +
                                  ns * (kvr * (double) k::kv_bytes(o.kv_k, o.kv_v, (size_t) g.n_kv) +
                                        (el_pos > 0 ? std::min<double>(ctx, el_pos) : ctx) * g.ix_dim * 2.0);
-            double total = 0, wsum = 0;
             for (size_t i = 0; i < D.size(); ++i) {
                 cap[i] = (double) D[i].free0;
                 if (!old && i + 1 == D.size()) {
@@ -2405,10 +2371,7 @@ struct Model::Impl {
                     cap[i] -= (h ? (double) h->bytes : 0.0) + 32.0 * g.vocab * 4 + (o.dspark ? 3.0 * (1u << 30) : 0.0);
                 }
                 cap[i] = std::max(cap[i], 0.05 * (double) D[i].free0);
-                total += cap[i];
             }
-            for (double x : w) wsum += x;
-            double acc = 0, wacc = 0;
             size_t di = 0;
             L.assign((size_t) g.n_layers, {});
             const auto& sp = o.layer_split;
@@ -2418,11 +2381,10 @@ struct Model::Impl {
                       std::to_string(g.n_layers - 1) + " (one for each GPU after the first)";
                 return false;
             }
+            const std::vector<int> by_need = split_layers(w, cap);
             for (int li = 0; li < g.n_layers; ++li) {
                 if (sp.empty()) {
-                    const double mid = (wacc + 0.5 * w[(size_t) li]) / wsum * total;
-                    wacc += w[(size_t) li];
-                    while (di + 1 < D.size() && acc + cap[di] < mid) acc += cap[di++];
+                    di = (size_t) by_need[(size_t) li];
                 } else {
                     while (di < sp.size() && li >= sp[di]) ++di;
                 }
