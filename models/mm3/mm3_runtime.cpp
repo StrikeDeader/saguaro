@@ -63,7 +63,14 @@ public:
                 if (cfg_.devices[i] == d.dev) n = cfg_.cache_slots[i];
             o.host_slots.push_back(n);
         }
-        if (in.plan != nullptr) o.host_pool_gb = (double) in.plan->expert_ram / (double) (1u << 30);
+        o.host_gather = gather_blocks(cfg_, ctx_, shape->g.blk);
+        if (in.plan != nullptr) {
+            uint64_t cell = 0;
+            for (const StatePart& p : spec_.state) cell += p.bytes_per_cell;
+            o.host_pool_gb = (double) pool_bytes(in.plan->expert_ram, in.plan->host_capacity, in.plan->kv_pinned,
+                                                 cell * (uint64_t) ctx_ * (uint64_t) o.seqs) /
+                             (double) (1u << 30);
+        }
         auto e = std::make_unique<::mm3::Model>();
         if (!e->load(o, err)) return Status::fail("mm3: " + err);
         for (const std::string& l : e->info_lines()) std::fprintf(stderr, "[mm3] %s\n", l.c_str());
@@ -72,6 +79,7 @@ public:
         return {};
     }
 
+    uint64_t expert_ram() const override { return engine_ ? (uint64_t) (engine_->stats().pinned_gb * (double) (1u << 30)) : 0; }
     int read_chunk() const override { return engine_ ? engine_->chunk() : 0; }
     void set_stop_flag(const std::atomic<bool>* flag) override { stop_ = flag; }
 
@@ -128,7 +136,7 @@ private:
     Status seat(int s, const SeqView& row, int64_t n) {
         if (row.pos < 0 || row.pos + n > ctx_) return Status::fail("mm3: the context is full (" + std::to_string(ctx_) + ")");
         std::string err;
-        if (!layer_caches(spec_, row.kv, row.pos + n, caches_, err)) return Status::fail(err);
+        if (!layer_caches(spec_, row.kv, row.pos, row.pos + n, caches_, err)) return Status::fail(err);
         if (!engine_->set_host_kv(s, caches_.data(), err)) return Status::fail("mm3: " + err);
         return {};
     }

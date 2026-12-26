@@ -5,7 +5,9 @@
 // A card ("stage") holds a run of layers and five state parts for them, each `layers` runs of rows by position:
 //   k, v        the K / V codes: n_kv x 128 int8 a position a layer (rows rotated, --kv-cache int8: today's default)
 //   k_scale, v_scale   their scales: n_kv F32
-//   index       the index keys: 128 BF16
+//   index       the index keys: 128 BF16 (always on the card: every token scores them all)
+// With a window (--kv-window) the K / V parts hold their newest positions on the card and the older ones in the host's
+// pinned RAM (Tier::both); a prompt chunk copies the host blocks it kept into the gather slots, a token reads them in place.
 #pragma once
 
 #include "saguaro/config/tuning_table_generated.hpp"
@@ -32,6 +34,8 @@ inline constexpr const char* kFamily = "mm3";
 inline constexpr int kMaxRows = 8;         // the engine's conversations at most (mm3_model.cu's load)
 inline constexpr int kParts = 5;           // the state parts a stage
 inline constexpr int kKvFmt = ::mm3::k::kKvI8;
+inline constexpr int64_t kGatherFrom = 32768;   // a context past this may be windowed: gather slots are booked
+inline constexpr int64_t kGatherMost = 2048;    // ... at most this many blocks (the rest read over PCIe)
 inline constexpr uint64_t kPage = 2ull << 20;   // a device allocation's rounding, a shrinking region's granule
 
 // The pack as the engine reads it (its files mapped, not read).
@@ -72,6 +76,23 @@ inline uint64_t expert_bytes(const Shape& s, int li) {
         for (const char* q : {".weight", ".trellis", ".suh", ".svh"})
             if (const ::mm3::Tensor* t = s.pk.get(e + r + q)) b += ::mm3::up(t->bytes);
     return b;
+}
+
+// The gather slots a card (key blocks): a wide prompt read's buffer, none without wide_read.
+inline int gather_blocks(const ModelConfig& cfg, int64_t ctx, int blk) {
+    return cfg.wide_read && ctx > kGatherFrom ? (int) std::min<int64_t>(kGatherMost, (ctx + blk - 1) / blk) : 0;
+}
+inline uint64_t gather_bytes(const ::mm3::Geo& g, int blocks, int64_t ctx) {
+    if (blocks <= 0) return 0;
+    return (uint64_t) blocks * g.blk * ::mm3::k::kv_bytes(kKvFmt, kKvFmt, (size_t) g.n_kv) +
+           ((uint64_t) (ctx + g.blk - 1) / g.blk + 1) * 4 + 6 * kPage;
+}
+
+// The pinned expert pool: the plan's expert RAM less what the conversations keep in RAM - the windowed K/V's host tier
+// (kv_pinned) and, to park them, the rest of every row's state, at most a quarter of the host's room.
+inline uint64_t pool_bytes(uint64_t expert_ram, uint64_t host_capacity, uint64_t kv_pinned, uint64_t state_bytes) {
+    const uint64_t keep = kv_pinned + std::min(state_bytes > kv_pinned ? state_bytes - kv_pinned : 0, host_capacity / 4);
+    return std::min(expert_ram, host_capacity > keep ? host_capacity - keep : 0);
 }
 
 inline uint64_t kv_layer_bytes(const ::mm3::Geo& g) {   // a layer's state of one position
@@ -163,6 +184,7 @@ inline ModelSpec describe(const Shape& sh, const ModelConfig& cfg) {
     s.info.vocab = g.vocab;
     s.info.layers = g.n_layers;
     s.caps.layer_pause = false;
+    s.caps.kv_host_tier = true;
     s.caps.parallel = {ParallelMode::layer_split, ParallelMode::cpu_lane};
     s.answer_reserve = 32768;
     for (const config::FamilyAnswerReserve& r : config::kAnswerReserve)
@@ -208,6 +230,8 @@ inline ModelSpec describe(const Shape& sh, const ModelConfig& cfg) {
         }
         s.must.push_back({"dense", d.weight_bytes, sh.pk.str("gguf.dense", "EXL3"), {x.begin, x.end}});
         d.work_bytes = chunk_buffers(sh, T, ctx) + (moe ? (uint64_t) slots * blob : 0) + (last ? 32ull * g.vocab * 4 : 0);
+        d.read_bytes = gather_bytes(g, gather_blocks(cfg, ctx, g.blk), ctx);
+        d.work_bytes += d.read_bytes;
         d.scratch_bytes = sh.gguf ? ::mm3::gg::scratch_bytes() : (160ull << 20);   // (EXL3: x3::blas_enable's 160 MB)
         d.slack_bytes = (big + 40 + (uint64_t) moe) * kPage;   // (big matrices, ~40 buffers, each layer's expert region)
         d.host_bytes = 4 * blob + (uint64_t) T * g.dim * 4 + (last ? 32ull * g.vocab * 4 : 0) + (16ull << 20);
@@ -219,9 +243,10 @@ inline ModelSpec describe(const Shape& sh, const ModelConfig& cfg) {
         pl.devices.push_back(d);
 
         const uint64_t n = (uint64_t) (x.end - x.begin);
-        auto part = [&](const char* name, uint64_t row) {
+        auto part = [&](const char* name, uint64_t row, Tier tiers = Tier::both) {
             StatePart p;
             p.name = std::string(name) + "." + std::to_string(i);
+            p.tiers = tiers;
             p.bytes_per_cell = n * row;
             p.layers = {x.begin, x.end};
             p.dev = x.dev;
@@ -232,7 +257,7 @@ inline ModelSpec describe(const Shape& sh, const ModelConfig& cfg) {
         part("k_scale", (uint64_t) g.n_kv * ::mm3::k::kv_scale_bytes(kKvFmt));
         part("v", (uint64_t) g.n_kv * ::mm3::k::kv_code_bytes(kKvFmt));
         part("v_scale", (uint64_t) g.n_kv * ::mm3::k::kv_scale_bytes(kKvFmt));
-        part("index", (uint64_t) g.ix_dim * 2);
+        part("index", (uint64_t) g.ix_dim * 2, Tier::vram);
     }
     pl.notes.push_back("experts past the cards' slots: a pinned pool in RAM and the CPU lane, then the model's files");
     pl.notes.push_back("prompt chunk " + std::to_string(T) + " tokens, " + std::to_string(slots) + " staging slots a card");
@@ -250,29 +275,41 @@ inline ModelSpec describe_config(const ModelConfig& cfg) {
     return e;
 }
 
-// ---- one conversation's parts (ModelSpec::state's order) as the engine's per-layer caches: positions [0, cells) in VRAM.
-inline bool layer_caches(const ModelSpec& s, const KvView& kv, int64_t cells, std::vector<::mm3::HostKv>& out, std::string& err) {
+// ---- one conversation's parts (ModelSpec::state's order) as the engine's per-layer caches, for a call that writes
+// positions [pos, cells): [0, split) in host memory, [split, cells) in VRAM, every pointer position 0's.
+inline bool layer_caches(const ModelSpec& s, const KvView& kv, int64_t pos, int64_t cells, std::vector<::mm3::HostKv>& out,
+                         std::string& err) {
     if (kv.parts.size() != s.state.size()) {
         err = "mm3: " + std::to_string(kv.parts.size()) + " state parts, not the declared " + std::to_string(s.state.size());
         return false;
     }
     out.assign((size_t) s.info.layers, {});
+    const int64_t split = s.state.empty() ? 0 : kv.parts[0].split;
+    if (split > pos) {
+        err = "mm3: position " + std::to_string(pos) + " is below the K/V window (" + std::to_string(split) + ")";
+        return false;
+    }
     for (size_t i = 0; i < s.state.size(); ++i) {
         const StatePart& p = s.state[i];
         const PartView& v = kv.parts[i];
-        if (v.split != 0 || v.vram.base == nullptr || v.vram.cells < cells || v.vram.dev != p.dev) {
+        const int64_t sp = p.tiers == Tier::both ? split : 0;
+        if (v.split != sp || v.vram.base == nullptr || sp + v.vram.cells < cells || v.vram.dev != p.dev ||
+            (sp > 0 && (v.host.base == nullptr || v.host.cells < sp))) {
             err = "mm3: part " + p.name + " does not hold positions 0-" + std::to_string(cells - 1) + " on card " + std::to_string(p.dev);
             return false;
         }
-        const uint64_t run = p.bytes_per_cell / (uint64_t) p.blocks * (uint64_t) v.vram.cells;
+        const uint64_t row = p.bytes_per_cell / (uint64_t) p.blocks;
+        const uint64_t run = row * (uint64_t) v.vram.cells, hrun = row * (uint64_t) v.host.cells;
         for (int b = 0; b < p.blocks; ++b) {
-            uint8_t* at = (uint8_t*) v.vram.base + (uint64_t) b * run;
+            uint8_t* at = (uint8_t*) ((uintptr_t) v.vram.base + (uint64_t) b * run - (uint64_t) sp * row);
+            uint8_t* old = sp > 0 ? (uint8_t*) v.host.base + (uint64_t) b * hrun : nullptr;
             ::mm3::HostKv& h = out[(size_t) (p.layers.begin + b)];
+            h.split = (int) split;
             switch (i % kParts) {
-                case 0: h.kc = at; break;
-                case 1: h.ks = at; break;
-                case 2: h.vc = at; break;
-                case 3: h.vs = at; break;
+                case 0: h.kc = at, h.hkc = old; break;
+                case 1: h.ks = at, h.hks = old; break;
+                case 2: h.vc = at, h.hvc = old; break;
+                case 3: h.vs = at, h.hvs = old; break;
                 default: h.ic = (uint16_t*) at; break;
             }
         }

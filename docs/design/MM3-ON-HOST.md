@@ -1,6 +1,6 @@
 # MiniMax-M3.1-Flash (mm3) on the shared model host
 
-State 2026-12-26: unit 1 is written and built, not run on a card. `saguaro-mm3` stays the default engine. The host's family is
+State 2026-12-26: units 1 and 2 are written, not run on a card (see REPORT-mm3-host-143.md for what is proven). `saguaro-mm3` stays the default engine. The host's family is
 `mm3` (`saguaro-model --family mm3 --pack <the pack folder>`: a pack is `mm3.txt` + `tensors.txt` beside the model's files, so
 the family is named, not read from a GGUF header).
 
@@ -30,23 +30,38 @@ the family is named, not read from a GGUF header).
 - Before each call `set_host_kv` seats the rows' memory in the engine's sequence slots; graphs are dropped when an address moved.
 - Logits: the engine reads them to the host, so the window is host memory (`logits_dev` -1) and the host picks.
 
+## The K/V window (unit 2)
+
+- The runtime's store slides the window (as for Glimmer and NemoChonk): `[0, split)` in pinned RAM, `[split, ...)` on the card. The
+  engine's own streaming keeps a ring plus a copy of everything in RAM; that ring is not used here.
+- `KvHost::split` (ring 0) is the only new thing the kernels know: a key below `split` is read from the host rows. The card's
+  pointers are given as position 0's, so writing and reading a card row is the same code as without a window.
+- The four K/V parts are `Tier::both`. The index keys stay on the card (256 bytes a position a layer, 3.75 GiB for 262K over all
+  cards): each token scores all of them.
+- A prompt chunk first copies the host blocks it kept into gather slots (`kv_gather`, today's code): up to 2,048 blocks of 128
+  positions, booked as `read_bytes`; blocks past the slots are read over PCIe. Without the wide read there are no slots. A token
+  reads its blocks in place, as today.
+- `split` and the pointers are part of what a captured graph holds, so a slide drops the graphs (once per half window).
+- INT8 only; a BF16 cache with a window is refused by name.
+
 Settings read from the environment until the host has keys for them: `SAGUARO_MM3_CHUNK` (1024), `SAGUARO_MM3_STAGING` (48),
 `SAGUARO_MM3_PROFILE` (an expert profile to place by; none: round robin).
 
 ## What the host lacks for this model
 
-1. **RAM for experts and for parked chats is booked twice.** The pool is bounded by the plan's `expert_ram`, and
-   `StoreConfig::keep_bytes` is the whole `host_capacity`. With a 122 GB pool a full park store could overcommit the RAM.
+1. (closed) **RAM for experts and for parked chats was promised twice**: `keep_bytes` was the whole `host_capacity` whatever the
+   family pinned. Now `Model::expert_ram()` says what the family holds after `bind()`, and the store gets the rest (`keep_room`).
+   The mm3 pool leaves room for the K/V host tier and for parking every row's state (at most a quarter of the host's room).
+   NemoChonk also holds experts in RAM and does not answer `expert_ram()` yet.
 2. **A family's own settings** (chunk, staging, profile): `ModelConfig` has no place for them.
-3. **A window for this K/V.** The engine's ring puts position p at p % ring; the host's window is [split, end). Until unit 2,
-   `--kv-window` is refused (`caps.kv_host_tier` false) and the whole context is in VRAM.
+3. **The window's use is not told to the family.** The gather slots (below) are booked for any context past 32K, also when the
+   whole context fits the cards: 279 MB a card at 262K.
 4. **Per-chat slots.** A lone chat's next step may land in another sequence slot after a neighbour leaves; harmless, but it
    drops the graphs.
 
 ## Units left, in order (each buildable alone)
 
-2. **K/V window**: `KvHost` with a linear window (first VRAM position + host base) beside the ring in `sparse_attn`, `qk_norm_rope`,
-   `kv_gather`; then `Tier::both`. ~600 lines. Needed for 262K x 2 with today's number of experts in VRAM.
+2. **K/V window**: written, see below.
 3. **Learned expert profile**: load / save in the family (`quiet()`), items 1 and 2 above in the host. ~300 lines.
 4. **Pictures**: `Vision` behind `vision::Tower`, its room from `lend_slots`; `set_images` from `ReadCtx::pictures`. ~400 lines.
 5. **DSpark**: its ring as a state part, `propose()` over `draft()`, steps of width > 1 through the window path. ~1,000 lines.

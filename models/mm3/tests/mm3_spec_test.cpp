@@ -4,6 +4,10 @@
 #include "mm3/mm3_runtime.hpp"
 #include "mm3/mm3_spec.hpp"
 
+#include "saguaro/conv/store.hpp"
+#include "saguaro/mem/part_memory.hpp"
+
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -94,12 +98,13 @@ static void test_declaration(const std::string& pack) {
     const sm::ModelSpec s = fam::describe_family(config(pack, {0}));
     CHECK(s.info.family == "mm3" && s.info.name == "tiny-mm3" && s.info.layers == kLayers && s.info.vocab == kVocab);
     CHECK(s.info.trained_context == kTrained && s.answer_reserve == 32768);
-    CHECK(!s.caps.kv_host_tier && !s.caps.images && s.caps.drafts.empty() && !s.vision);
+    CHECK(s.caps.kv_host_tier && !s.caps.images && s.caps.drafts.empty() && !s.vision);
     CHECK(s.state.size() == 5);
     uint64_t cell = 0;
     for (const sm::StatePart& p : s.state) {
         CHECK(p.blocks == kLayers && p.bytes_per_cell % p.blocks == 0 && p.fixed_bytes == 0 && p.dev == 0);
         cell += p.bytes_per_cell;
+        CHECK(p.tiers == (p.name == "index.0" ? sm::Tier::vram : sm::Tier::both));
     }
     // (today's cache: K and V int8 with an F32 scale a row of 128, 4 KV heads, and a 128-value BF16 index key)
     CHECK(cell == (uint64_t) kLayers * (2 * 4 * (128 + 4) + 256));
@@ -136,6 +141,12 @@ static void test_placement(const std::string& pack) {
     c.max_context = 65536;
     const sm::ModelSpec l = fam::describe_family(c);
     CHECK(l.placement->devices[0].work_bytes > d[0].work_bytes);
+    // past 32K also the gather slots: all 512 blocks of 1,056 bytes a position, and none without the wide read
+    CHECK(d[0].read_bytes == 0 && l.placement->devices[0].read_bytes == 512ull * 128 * 1056 + 513 * 4 + 6 * fam::kPage);
+    c.wide_read = false;
+    const sm::ModelSpec w = fam::describe_family(c);
+    CHECK(w.placement->devices[0].read_bytes == 0);
+    CHECK(w.placement->devices[0].work_bytes + l.placement->devices[0].read_bytes == l.placement->devices[0].work_bytes);
 }
 
 static void test_refusals(const std::string& pack, const std::string& broken) {
@@ -174,7 +185,7 @@ static void test_caches(const std::string& pack) {
     }
     std::vector<::mm3::HostKv> kv;
     std::string err;
-    CHECK(fam::layer_caches(s, sm::KvView{parts}, kCells, kv, err) && kv.size() == (size_t) kLayers);
+    CHECK(fam::layer_caches(s, sm::KvView{parts}, 0, kCells, kv, err) && kv.size() == (size_t) kLayers);
     // every layer's runs are filled whole with a mark of their own: no byte is missed and none is shared
     int mark = 0;
     const size_t rows = (size_t) kCells * 4;
@@ -194,11 +205,135 @@ static void test_caches(const std::string& pack) {
     for (const auto& m : mem)
         for (uint8_t b : m) full &= b != 0;
     CHECK(full);
-    CHECK(!fam::layer_caches(s, sm::KvView{parts}, kCells + 1, kv, err) && err.find("does not hold") != std::string::npos);
-    parts[3].split = 128;   // (a window: the older rows in host RAM - not served)
-    CHECK(!fam::layer_caches(s, sm::KvView{parts}, kCells, kv, err));
+    CHECK(!fam::layer_caches(s, sm::KvView{parts}, 0, kCells + 1, kv, err) && err.find("does not hold") != std::string::npos);
+    parts[3].split = 128;   // (one part slid, the others not)
+    CHECK(!fam::layer_caches(s, sm::KvView{parts}, 0, kCells, kv, err));
     parts.pop_back();
-    CHECK(!fam::layer_caches(s, sm::KvView{parts}, 1, kv, err) && err.find("state parts") != std::string::npos);
+    CHECK(!fam::layer_caches(s, sm::KvView{parts}, 0, 1, kv, err) && err.find("state parts") != std::string::npos);
+}
+
+// A window: positions [0, 300) in the host regions, [300, 428) on the card.  Every row the engine would read (the host
+// pointer below the split, the card's from it on) is the row the runtime put there.
+static void test_window(const std::string& pack) {
+    const sm::ModelSpec s = fam::describe_family(config(pack, {0, 1}));
+    constexpr int64_t kSplit = 300, kWin = 128, kHostCells = 512, kAll = kSplit + kWin;
+    std::vector<std::vector<uint8_t>> mem;
+    mem.reserve(2 * s.state.size());
+    std::vector<sm::PartView> parts;
+    auto mark = [](size_t part, int block, int64_t pos) { return (uint8_t) (1 + (part * 37 + (size_t) block * 11 + (size_t) pos * 3) % 251); };
+    for (size_t i = 0; i < s.state.size(); ++i) {
+        const sm::StatePart& p = s.state[i];
+        const bool both = p.tiers == sm::Tier::both;
+        const int64_t first = both ? kSplit : 0, cells = both ? kWin : kAll;
+        const size_t row = p.bytes_per_cell / (size_t) p.blocks;
+        sm::PartView v;
+        auto fill = [&](int64_t cap, int64_t from, int64_t n) {
+            mem.emplace_back((size_t) cap * p.bytes_per_cell);
+            for (int b = 0; b < p.blocks; ++b)
+                for (int64_t c = 0; c < n; ++c)
+                    std::fill_n(mem.back().begin() + (ptrdiff_t) (((size_t) b * (size_t) cap + (size_t) c) * row), row, mark(i, b, from + c));
+            return mem.back().data();
+        };
+        v.vram = {fill(cells, first, cells), (uint64_t) cells * p.bytes_per_cell, cells, p.dev};
+        if (both) v.host = {fill(kHostCells, 0, kSplit), (uint64_t) kHostCells * p.bytes_per_cell, kHostCells, -1};
+        v.split = first;
+        parts.push_back(v);
+    }
+    std::vector<::mm3::HostKv> kv;
+    std::string err;
+    CHECK(fam::layer_caches(s, sm::KvView{parts}, kSplit, kAll, kv, err));
+    bool right = kv.size() == (size_t) kLayers;
+    for (size_t i = 0; right && i < s.state.size(); ++i) {
+        const sm::StatePart& p = s.state[i];
+        const size_t row = p.bytes_per_cell / (size_t) p.blocks;
+        for (int b = 0; b < p.blocks; ++b) {
+            const ::mm3::HostKv& h = kv[(size_t) (p.layers.begin + b)];
+            const uint8_t* card[5] = {h.kc, h.ks, h.vc, h.vs, (const uint8_t*) h.ic};
+            const uint8_t* old[5] = {h.hkc, h.hks, h.hvc, h.hvs, nullptr};
+            for (int64_t c = 0; c < kAll; ++c) {
+                const bool host = c < h.split && old[i % 5] != nullptr;
+                const uint8_t* at = (const uint8_t*) ((uintptr_t) (host ? old[i % 5] : card[i % 5]) + (size_t) c * row);
+                right = right && h.split == kSplit && at[0] == mark(i, b, c) && at[row - 1] == mark(i, b, c);
+            }
+        }
+    }
+    CHECK(right);
+    CHECK(!fam::layer_caches(s, sm::KvView{parts}, kSplit - 1, kAll, kv, err) && err.find("below the K/V window") != std::string::npos);
+    CHECK(!fam::layer_caches(s, sm::KvView{parts}, kSplit, kAll + 1, kv, err));
+    parts[0].host.cells = kSplit - 1;
+    CHECK(!fam::layer_caches(s, sm::KvView{parts}, kSplit, kAll, kv, err));
+}
+
+// A chat in the runtime's own store with a window of 256 of 2,048 positions: read in chunks, decoded, rewound, parked and
+// brought back.  Each call writes its positions through the engine's pointers; every earlier one must still be there.
+static void test_store(const std::string& pack) {
+    sm::ModelConfig cfg = config(pack, {0, 1});
+    cfg.max_context = 2048;
+    const sm::ModelSpec s = fam::describe_family(cfg);
+    const auto mem = saguaro::mem::make_host_part_memory();
+    saguaro::conv::StoreConfig sc;
+    sc.initial_cells = 64;
+    sc.max_cells = 2048;
+    sc.window_cells = 256;
+    sc.host_step_cells = 128;
+    for (const sm::StatePart& p : s.state) sc.part_dev.push_back(p.dev);
+    saguaro::conv::Store store(s, *mem, sc);
+    std::string err;
+    saguaro::conv::Record* rec = store.create(0, err);
+    CHECK(rec != nullptr);
+    if (!rec) return;
+    std::vector<::mm3::HostKv> kv;
+    static constexpr size_t kRow[5] = {512, 16, 512, 16, 256};
+    auto cell = [&](int li, int part, int64_t c) {
+        const ::mm3::HostKv& h = kv[(size_t) li];
+        const uint8_t* card[5] = {h.kc, h.ks, h.vc, h.vs, (const uint8_t*) h.ic};
+        const uint8_t* old[5] = {h.hkc, h.hks, h.hvc, h.hvs, nullptr};
+        return (uint8_t*) ((uintptr_t) (part < 4 && c < h.split ? old[part] : card[part]) + (size_t) c * kRow[part]);
+    };
+    auto val = [](int li, int part, int64_t c, int turn) { return (uint8_t) ((li * 41 + part * 17 + (int) c * 7 + turn * 101) & 255); };
+    std::vector<int> turn_of(2048, 0);
+    auto holds = [&](int64_t n) {
+        bool ok = true;
+        for (int li = 0; ok && li < kLayers; ++li)
+            for (int part = 0; ok && part < 5; ++part)
+                for (int64_t c = 0; ok && c < n; ++c) {
+                    const uint8_t* at = cell(li, part, c);
+                    const uint8_t w = val(li, part, c, turn_of[(size_t) c]);
+                    ok = at[0] == w && at[kRow[part] / 2] == w && at[kRow[part] - 1] == w;
+                }
+        return ok;
+    };
+    auto call = [&](int64_t pos, int64_t n, int turn) {
+        if (!store.unslide(*rec, pos, err) || !store.ensure_cells(*rec, pos + n, err)) return false;
+        if (!fam::layer_caches(s, store.kv(*rec), pos, pos + n, kv, err) || !holds(pos)) return false;
+        for (int64_t c = pos; c < pos + n; ++c) {
+            turn_of[(size_t) c] = turn;
+            for (int li = 0; li < kLayers; ++li)
+                for (int part = 0; part < 5; ++part) std::fill_n(cell(li, part, c), kRow[part], val(li, part, c, turn));
+        }
+        rec->fed.assign((size_t) (pos + n), 7);
+        return holds(pos + n);
+    };
+    bool ok = true;
+    int64_t pos = 0;
+    for (; ok && pos < 1000; pos += 100) ok = call(pos, 100, 1);
+    for (; ok && pos < 1300; ++pos) ok = call(pos, 1, 1);
+    if (!ok) std::fprintf(stderr, "at %lld: %s\n", (long long) pos, err.c_str());
+    CHECK(ok && kv[0].split > 1000 && store.stats().grows > 0);
+    ok = call(500, 100, 2) && call(600, 1, 2);   // (an edited message: back below the window)
+    CHECK(ok && kv[0].split < 500 && store.stats().unslides == 1);
+    for (pos = 601; ok && pos < 1601; pos += 100) ok = call(pos, 100, 3);
+    CHECK(ok);
+    CHECK(store.park(*rec, err) && store.make_resident(*rec, err) && call(1601, 50, 4));
+}
+
+// The experts' pool leaves the parked conversations their state, at most a quarter of the host's room.
+static void test_pool() {
+    CHECK(fam::pool_bytes(100, 1000, 0, 50) == 100);    // (the experts are fewer than the room)
+    CHECK(fam::pool_bytes(1000, 1000, 0, 50) == 950);
+    CHECK(fam::pool_bytes(1000, 1000, 0, 900) == 750);
+    CHECK(fam::pool_bytes(600, 1000, 400, 500) == 500);   // (windowed: its host tier, and room to park the rest)
+    CHECK(fam::pool_bytes(100, 1000, 900, 2000) == 0);
 }
 
 static void test_registry(const std::string& pack) {
@@ -222,6 +357,9 @@ int main() {
     test_placement(pack);
     test_refusals(pack, broken);
     test_caches(pack);
+    test_window(pack);
+    test_store(pack);
+    test_pool();
     test_registry(pack);
     std::filesystem::remove_all(dir);
     std::printf("mm3_spec_test: %d checks, %d failed\n", g_checks, g_failures);
