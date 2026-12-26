@@ -199,15 +199,19 @@ inline void ttm_facts(mem::MachineFacts& f, uint64_t limit) {
 }
 
 // The machine's facts for the per-card check: each card's FREE bytes (what this process can still take - another
-// program's allocations included), the host's RAM.
+// program's allocations included), the host's RAM.  `whole` (--plan): the card itself, as QFN's planner reads it -
+// an update asks while the model it is about still runs, and must not count that model's own memory as taken.
+inline constexpr uint64_t kPlanCardKeep = 512ull << 20;   // the driver's and the process's own share of a card
 inline mem::MachineFacts card_facts(const std::vector<int>& devices, mem::PartMemory& memory, uint64_t ram_bytes,
-                                    uint64_t ttm_limit = 0) {
+                                    uint64_t ttm_limit = 0, bool whole = false) {
     mem::MachineFacts f;
     for (int d : devices) {
         size_t fr = 0, tot = 0;
         memory.mem_info(d, &fr, &tot);
         mem::DeviceFact df;
         df.vram_bytes = fr;
+        if (whole && !memory.unified() && tot > kPlanCardKeep)
+            df.vram_bytes = std::max<uint64_t>(fr, tot - kPlanCardKeep);
         f.devices.push_back(df);
     }
     f.ram_bytes = ram_bytes;

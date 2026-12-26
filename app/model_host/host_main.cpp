@@ -486,7 +486,7 @@ HostPlan host_plan(const Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::P
         if (!h.why.empty()) return h;
         h.per_card = true;
         const uint64_t ram = total_ram_bytes() / (uint64_t) a.copies;
-        h.plan = mem::plan(card_facts(a.devices, memory, ram, a.ttm_limit), d, pc);
+        h.plan = mem::plan(card_facts(a.devices, memory, ram, a.ttm_limit, a.mode == "plan"), d, pc);
         // book as used: the conversations start at the Store's first size (initial_cells) and grow; the cache at
         // load is sized past that, the floor checked at the full context
         const int64_t cells0 = a.cells > 0 ? a.cells : std::min<int64_t>(ctx, 4096);

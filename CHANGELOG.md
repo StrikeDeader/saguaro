@@ -46,6 +46,8 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   load names them.
 - **NemoChonk and Glimmer: as much of a long chat stays on the cards as there is room for** when the whole context does
   not fit; it was always 32,768 tokens. One line at load says how much, and why.
+- **Glimmer and NemoChonk: updating while the model runs works.** The update's check counted the memory the running
+  model itself holds as taken, said the config does not fit and stopped. It now looks at the whole card.
 
 ### Saguaro 1.4.1-rc1 (2026-12-25, prerelease)
 

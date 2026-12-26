@@ -687,6 +687,22 @@ void widest_window_cases() {
 }
 }  // namespace
 
+// --plan judges the card, not what is free on it now: an update asks while the model itself still runs
+void plan_while_serving() {
+    shape(2, 8ull << 30);
+    auto dm = mem::make_device_part_memory();
+    void* held = dm->alloc(1, 6ull << 30);   // the running model's memory
+    CHECK(held != nullptr, "plan while serving: 6 of card 1's 8 GiB taken");
+    const mem::MachineFacts load = app::card_facts({0, 1}, *dm, 64ull << 30);
+    const mem::MachineFacts plan = app::card_facts({0, 1}, *dm, 64ull << 30, 0, true);
+    CHECK(load.devices.size() == 2 && load.devices[1].vram_bytes <= 2ull << 30,
+          "a load counts the free room (%llu)", (unsigned long long) load.devices[1].vram_bytes);
+    CHECK(plan.devices.size() == 2 && plan.devices[1].vram_bytes == (8ull << 30) - app::kPlanCardKeep,
+          "--plan counts the card (%llu)", (unsigned long long) plan.devices[1].vram_bytes);
+    CHECK(plan.devices[0].vram_bytes >= load.devices[0].vram_bytes, "--plan never counts less than is free");
+    dm->release(held, 1);
+}
+
 int main() {
     try {
         slide_in_place();
@@ -698,6 +714,7 @@ int main() {
         window_cases();
         vision_loan_cases();
         widest_window_cases();
+        plan_while_serving();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         ++g_fail;
