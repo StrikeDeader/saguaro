@@ -10031,6 +10031,11 @@ int main(int argc, char** argv) {
             int64_t lent_chunk = 0;
             std::vector<std::pair<int32_t, int32_t>> lent;
             std::string gname;             // (SAGUARO_DEBUG_SLOT_GUARD) the loan's name in the crossing line
+            // PLAN-relief-fence-fix-142: the reader-fence holds of this part's QUEUED refill copies - taken
+            // before blob_stable in refill_issue and dropped once this part's sync_queued has landed them in
+            // refill_wait.  A loan is issued and waited per part (the #340 path issues every part's copies first),
+            // so the holds live with the loan, not in a side vector that a later part's wait would drop early.
+            std::vector<strata::core::reader_fence::AsyncHold> refill_holds;
         };
         // bytes -> slots for one cache: exact when it knows its per-slot offsets (a native pack's blobs differ
         // per layer), otherwise max_blob each.
@@ -10060,9 +10065,9 @@ int main(int argc, char** argv) {
         // whose cache already filled its reserve, that is the over-subscription the auto sizing avoids - so the
         // chunk is the largest one EVERY participant can lend (a smaller chunk only reads slower)
         if (pf_borrow && d_res != nullptr) {
-            pf_parts.push_back({&xcache, &ss, &sp, -1, 0, multi_gpu ? split_at[0] : g.n_layers, -1, -1, 0, {}, ""});
+            pf_parts.push_back({&xcache, &ss, &sp, -1, 0, multi_gpu ? split_at[0] : g.n_layers, -1, -1, 0, {}, "", {}});
             for (auto& st : stages)
-                pf_parts.push_back({&st->cache, &st->ss, &st->sp, st->dev, st->lb, st->le, -1, -1, 0, {}, ""});
+                pf_parts.push_back({&st->cache, &st->ss, &st->sp, st->dev, st->lb, st->le, -1, -1, 0, {}, "", {}});
             // The two tests plan_lend makes for CUDA0 alone, one participant at a time: a loan must leave the
             // 128-slot floor.  The percentage cap is an AUTO-chunk rule and only the auto scan applies it - an
             // explicit --prefill is the operator's number, and a loan of it only has to fit.  With one participant
@@ -10318,7 +10323,7 @@ int main(int argc, char** argv) {
         // Metal: the prompt path's buffers are the Metal window's own (a region of its expert arena, metal/src/engine/window.cpp) - there is
         // no loan of expert-cache slots.  Taking one anyway made short prompts end in `Prefill::relayout` ("a chunk of at most 0": the Metal
         // Prefill has no borrowed layout) and long ones refill "lent" slots through a copy into device allocations the Metal window had given back.
-        for (PfPart& p : pf_parts) { p.first = -1; p.first_now = -1; }
+        for (PfPart& p : pf_parts) { p.first = -1; p.first_now = -1; p.refill_holds.clear(); }
         lend_first = -1;
         borrow = nullptr;
         borrow_bytes = 0;
@@ -13162,6 +13167,12 @@ vs.d_skip_usage = gs.d_skip_usage;
         std::vector<std::pair<int32_t, int32_t>> pending;
         int pending_age = 0;   // the windows the pending swaps have waited (adapt_lag)
         std::vector<void*> pin_live;   // the swaps' locked arena pages (pin_blob), unlocked once they have landed
+        // PLAN-relief-fence-fix-142: one reader-fence hold per swap whose source is latched here and copied
+        // later (adapt() runs on its own thread, generate.cpp's "saguaro-adapt", while a K/V grow's give-way runs
+        // on whichever thread grew - layer.cpp:1361/1739/1878).  The hold is taken BEFORE blob_stable and drops
+        // only once adapt_ev has landed the round's copies (apply_pending), so a relief flipping the offsets
+        // between the latch and the copy waits for the DMA instead of discarding under it.
+        std::vector<strata::core::reader_fence::AsyncHold> adapt_holds;
         cudaEvent_t adapt_ev = nullptr;
         cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
         // 0.1.43 SAGUARO_ADAPT_OVERLAP=1 (adapt_overlap above): the single-GPU, plain-RAM-arena decode loop only
@@ -13298,6 +13309,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     else if (cudaEventQuery(st->adapt_ev) != cudaSuccess) return;
                 }
             for (auto& st : stages) st->adapt_live = false;
+            adapt_holds.clear();   // the round's copies have landed: its reader-fence holds may drop
             unpin_blobs(pin_live);
             src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
             for (const auto& [i, slot] : pending) {
@@ -13423,6 +13435,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         auto adapt = [&]() -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
+            adapt_holds.clear();   // (a new round: no previous round's hold may survive it - apply_pending drops them)
             if (!lazy_fly.empty()) return true;  // lent slots still landing: their experts are not candidates
             fold_skip_usage();   // PLAN-turbo-live: what a skipping request asked for counts too (the tier must not freeze)
             if (remote_opt && !remote_opt->adapt(drive.d.usage, host_res, pending, o.adapt_swaps, *srcp)) return false;
@@ -13507,6 +13520,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
                 const int32_t slot = fenced_slots.empty() ? host_res[out] : fenced_slots[si];
+                // PLAN-relief-fence-fix-142: hold BEFORE the latch - the pointer is issued later (adapt_copy_h2d or
+                // the copy_blobs batch below), and a relief on another thread may flip the offsets in between
+                adapt_holds.push_back(srcp->mark_reads_async());
                 const uint8_t* b = srcp->blob_stable(s.layer, s.in);
                 const int stn = multi_gpu ? strata::exec::stage_of(split_search_state, s.layer) : 0;   // the swap stays in the layer's own cache
                 GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
@@ -14898,6 +14914,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::string ferr;
                 std::vector<std::pair<int32_t, int32_t>> keep_out;
                 std::vector<uint8_t> bounce;   // a file read, when the source has no stable pointer for one
+                // PLAN-relief-fence-fix-142: one hold per queued refill, taken BEFORE blob_stable and dropped
+                // once sync_queued below has landed the copies (this command runs on the serve loop's thread; a
+                // K/V grow's give-way runs on whichever thread grew - layer.cpp:1361/1739/1878)
+                std::vector<strata::core::reader_fence::AsyncHold> refill_holds;
                 for (const auto& [i, slot] : vram_evicted) {
                     // a failed entry keeps its place in vram_evicted for the next grow, like a slot whose
                     // segment is not remapped yet - and so do the ones after it, whatever the failure was
@@ -14919,6 +14939,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // the resident low-RAM mode (F1): an evicted expert the RAM copy does not hold is read from
                     // the file here (blob_stable: the mapping or an assembled stage buffer, the bytes the pack
                     // holds); one the copy holds (the lend region's) is read from it - the same file bytes
+                    refill_holds.push_back(srcp->mark_reads_async());   // PLAN-relief-fence-fix-142: before the latch
                     const uint8_t* b = srcp->blob_stable(layer, pick % g.n_expert);
                     if (b == nullptr) {   // the file tier with the mapping closed (Windows, SAGUARO_TEST_UNMAP_GGUF):
                         bounce.resize((size_t) bytes);   // read_direct through a bounce.  Pageable: fill_slot_queued
@@ -14942,6 +14963,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // view must not lag the host's (a verify window reads d_res, and a row the host already moved
                 // while the device still says kNotResident would be decoded from the file, not from its slot)
                 if (!xcache.sync_queued(ferr) && e.empty()) e = "VRAM: " + ferr;
+                refill_holds.clear();   // the queued copies have landed: the holds release now
                 res_upload();
                 if (!e.empty()) return false;
             }
@@ -15771,6 +15793,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             };
             pl.evicted = [&srcp](int64_t l, int64_t e) { srcp->prefetch(l, e); };
             pl.blob_stable = [&srcp](int64_t l, int64_t e) { return srcp->blob_stable(l, e); };
+            // PLAN-relief-fence-fix-142: the take-back refill's hold (taken before blob_stable, dropped once
+            // plumbing_.synced has landed the queued copy) - see evict_experts.hpp's VramPlumbing::mark_reads
+            pl.mark_reads = [srcp] { return srcp->mark_reads_async(); };
             pl.residency_uploaded = [&give_upload, &gv, kk] { return give_upload(gv[kk]); };
             pl.synced = [] { return strata::core::device_sync() == cudaSuccess; };
             pl.blob_bytes = [](int64_t l) { return (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l); };
@@ -19515,6 +19540,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                     host_res[(size_t) i] = slot;
                     continue;
                 }
+                // PLAN-relief-fence-fix-142: the hold is taken BEFORE the latch and kept until this part's
+                // sync_queued has landed the copy (refill_wait).  The blocking knob copies on this thread, but a
+                // relief on ANOTHER thread (a K/V grow's give-way: layer.cpp:1361/1739/1878) can still flip the
+                // offsets and discard under that memcpy, so both shapes are held.
+                p.refill_holds.push_back(srcp->mark_reads_async());
                 const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
                 const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
                 if (b == nullptr || !(refill_blocking() ? p.cache->fill_slot_blocking(slot, b, e, nb)
@@ -19528,6 +19558,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto refill_wait = [&](PfPart& p, std::string& e) -> bool {
             const strata::core::OnDevice on(p.dev);
             if (!p.cache->sync_queued(e)) return false;
+            p.refill_holds.clear();   // this part's queued copies have landed: its holds release now
 #if defined(_WIN32)
             // The copies have landed: the file pages touched by the loan need not stay in the working set.
             for (const auto& [i, slot] : p.lent)
@@ -29434,7 +29465,12 @@ vs.d_skip_usage = gs.d_skip_usage;
         // refill the lent slots from the arena and give them back to the decode tier
         if (!lent.empty()) {
             const Clock::time_point tr = Clock::now();
+            // PLAN-relief-fence-fix-142: one hold per refill, taken BEFORE blob_stable and dropped once
+            // sync_queued below has landed the copies (this is the generate tool's own thread; a K/V grow's
+            // give-way runs on whichever thread grew - layer.cpp:1361/1739/1878)
+            std::vector<strata::core::reader_fence::AsyncHold> refill_holds;
             for (const auto& [i, slot] : lent) {   // D-4: queued, one wait (SAGUARO_REFILL_BLOCKING=1: each)
+                refill_holds.push_back(srcp->mark_reads_async());
                 const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
                 const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
                 if (b == nullptr || !(refill_blocking() ? xcache.fill_slot_blocking(slot, b, err, nb)
@@ -29449,6 +29485,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::fprintf(stderr, "saguaro generate: refilling the lent slots failed: %s\n", err.c_str());
                 return 1;
             }
+            refill_holds.clear();   // the queued copies have landed: the holds release now
 #if defined(_WIN32)
             for (const auto& [i, slot] : lent)
                 srcp->release(i / g.n_expert, i % g.n_expert);
@@ -29901,6 +29938,9 @@ vs.d_skip_usage = gs.d_skip_usage;
         std::vector<std::pair<int32_t, int32_t>> pending;
         int pending_age = 0;   // the windows the pending swaps have waited (adapt_lag)
         std::vector<void*> pin_live;   // the swaps' locked arena pages (pin_blob), unlocked once they have landed
+        // PLAN-relief-fence-fix-142: as the serve loop's tier - one hold per swap latched here and copied later,
+        // taken before blob_stable and dropped once adapt_ev has landed the round's copies
+        std::vector<strata::core::reader_fence::AsyncHold> adapt_holds;
         cudaEvent_t adapt_ev = nullptr;
         cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
         int64_t adapt_rounds = 0;   // counted here: `rounds` is declared below the adapt lambda
@@ -29917,6 +29957,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             if (trace_pending)
                 std::fprintf(stderr, "saguaro: PENDING landed, %zu experts become resident\n", pending.size());
+            adapt_holds.clear();   // the round's copies have landed: its reader-fence holds may drop
             unpin_blobs(pin_live);
             src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
             for (const auto& [i, slot] : pending) {
@@ -29950,6 +29991,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                  (long long) adapt_rounds, pending.size());
                 return true;   // the previous swaps are still in flight
             }
+            adapt_holds.clear();   // (a new round: no previous round's hold may survive it - apply_pending drops them)
             if (trace_adapt) std::fprintf(stderr, "saguaro: ADAPT round=%lld considering\n", (long long) adapt_rounds);
             struct Swap { float gain; int32_t layer, in, out; };
             std::vector<Swap> swaps;
@@ -29997,6 +30039,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             for (const Swap& s : swaps) {
                 const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
                 const int32_t slot = host_res[out];
+                // PLAN-relief-fence-fix-142: hold BEFORE the latch - the copy is issued below (adapt_copy_h2d or
+                // the copy_blobs batch), and this round runs on the "saguaro-adapt" thread beside a relief that
+                // a K/V grow started on whichever thread grew
+                adapt_holds.push_back(srcp->mark_reads_async());
                 const uint8_t* b = srcp->blob_stable(s.layer, s.in);
                 const size_t blob_n = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer);
                 // asynchronous: the copies run while the MTP drafts; the next window waits for them
