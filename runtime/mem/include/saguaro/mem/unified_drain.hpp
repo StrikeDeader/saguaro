@@ -319,6 +319,7 @@ public:
         if (!mine(r)) return 0;   // not the unified pool's ask
         if (r.want == 0) {
             ++clears_;
+            pressed_ = false;
             const uint64_t given = given_;
             suppressed_ = false;   // gate 2 resets with the pressure: the arena may answer again
             log("mem.unified_clear{given=" + std::to_string(given) + ",asks=" + std::to_string(asks_) +
@@ -337,6 +338,7 @@ public:
             return 0;
         }
         ++asks_;
+        pressed_ = true;
         own_warn();
         if (settled(now()) && ops_.pct) {
             warn_pct_ = ops_.pct();
@@ -393,6 +395,15 @@ public:
             run_since_ms_ = -1.0;
         }
         lasting_warn(now_ms);
+        // The arena is short though macOS asked for nothing since the last CLEAR: a long read took the room.  No CLEAR will
+        // come for that, so the regrow starts here (only where the steps' own guards bound it: `running`).
+        if (!armed_ && !pressed_ && armed_ops() && ops_.running && ops_.level && ops_.level() == 0 && ops_.arena_given() > 0) {
+            armed_ = true;
+            allow_ = UINT64_MAX;
+            retry_at_ms_ = -1.0;
+            log("mem.unified_regrow_on{given_left=" + std::to_string(ops_.arena_given()) +
+                ",note=the arena gave its memory to a read, not to macOS: the regrow starts without a CLEAR}");
+        }
         if (!armed_ || !armed_ops()) return 0;
         if (retry_at_ms_ >= 0.0 && now_ms < retry_at_ms_) return 0;
         return attempt(now_ms);
@@ -627,6 +638,7 @@ private:
     bool suppressed_ = false;   // gate 2's state: the last give freed nothing
     bool high_said_ = false;    // gate 1's skip said once per stand (the log's one-line-per-event shape)
     bool armed_ = false;        // the CLEAR armed the regrow; a give disarms it
+    bool pressed_ = false;      // macOS asked and its CLEAR has not come yet
     uint64_t allow_ = 0;        // the CLEAR's room left (UINT64_MAX: the cap alone)
     bool spent_said_ = false;   // the wait line said once per armed regrow
     double retry_at_ms_ = -1.0;

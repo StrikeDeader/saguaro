@@ -257,6 +257,7 @@ struct Seat {
         });
         broker->set_log_sink([this](std::string_view line) { logs.emplace_back(line); });
         broker->add(ev.get());
+        broker->add_slot(Where::unified, 0);   // (as generate.cpp)
         UnifiedGiveDrain::Ops dop;
         dop.give = [this](size_t want) { return broker->external_pressure(Where::unified, 0, want); };
         dop.regrow = [this](size_t limit) {   // generate.cpp's wiring: the Broker's room bounded by the limit
@@ -1117,6 +1118,36 @@ int main() {
               level == 1 ? "no answer beside it: a single user's chat stays" : "critical: the engine's own give-way");
         gf::free_device(p);
         seat.idle_kv.clear();
+    }
+
+    // ---- a read took the arena's memory (past the broker), macOS never asked: the regrow still comes --------------------
+    // (M2 Max 32 GB, 12-26: 4 GB given to two 100K reads, the CLEAR of a stale ask, 31 % free, and no step for 13 minutes)
+    for (const bool clear : {true, false}) {
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        UnifiedGiveDrain::Config c;
+        c.step_bytes = 1 * M;
+        seat.arm_ops(c, 64 * M, true);
+        seat.arena.fill(12);
+        check(seat.arena.give(4 * M) == 4 * M && seat.arena.retired() == 4, "the read's room, not through the broker");
+        if (clear) seat.drain->run(PressureRequest{Where::unified, 0, 0, false, HostCause::none, 40 * M});
+        seat.running_now = true;
+        seat.pct_now = 31;
+        seat.level_now = 1;
+        if (!clear) {
+            for (double t = 0; t <= 20000; t += 1000) seat.tick(t);
+            check(seat.arena.retired() == 4 && !seat.drain->armed(), "while macOS warns nothing starts");
+        }
+        seat.level_now = 0;
+        for (double t = 21000; t <= 61000; t += 1000) seat.tick(t);
+        check(seat.arena.retired() == 0, clear ? "after a CLEAR alone: back to its size" : "without a CLEAR: back to its size");
+        // macOS asks: the regrow waits for the CLEAR as before
+        seat.pct_now = 20;
+        (void) seat.drain->run(PressureRequest{Where::unified, 0, 2 * M, false});
+        seat.pct_now = 31;
+        const size_t gone = seat.arena.retired();
+        for (double t = 62000; t <= 90000; t += 1000) seat.tick(t);
+        check(gone > 0 && seat.arena.retired() == gone && !seat.drain->armed(), "asked, no CLEAR yet: no step");
     }
 
     // ---- the size at which a step of our own made macOS warn is remembered -----------------------------------------
