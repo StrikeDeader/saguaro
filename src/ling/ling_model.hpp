@@ -581,6 +581,7 @@ private:
     mutable std::atomic<unsigned long long> ram_fetch_picks_{0};
     mutable std::atomic<unsigned long long> ssd_fetch_picks_{0};
     unsigned long long graph_captures_ = 0;
+    bool graphs_broken_ = false;   // a first capture failed once: direct launches for this engine's life (mm3 / glm)
     unsigned long long launches_per_tok_ = 0;
     int tok_promo_budget_ = 0;
     int promo_rr_ = 0;

@@ -2,6 +2,7 @@
 // double-buffered batched prefill (KDA + MLA WMMA + grouped MoE), multi-GPU layer split, and optional MTP block.
 #include "ling_model.hpp"
 
+#include "ling_capture.hpp"
 #include "ling_dense.hpp"
 #include "ling_elastic.hpp"
 #include "ling_kernels.cuh"
@@ -51,6 +52,31 @@
     } while (0)
 
 namespace ling {
+
+// The CUDA / HIP end of ling_capture.hpp's Ops: every call reports success as a bool, never
+// throws, so capture_or_fallback can always EndCapture and drop a half graph (CK would throw
+// and leave the stream capturing).  Handles pass through as void* (cudaGraph_t /
+// cudaGraphExec_t, hip_graph_t / hipGraphExec_t under the HIP compat macros).
+struct CaptureOps {
+    explicit CaptureOps(cudaStream_t s) : s(s) {}
+    bool begin_capture() { return cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) == cudaSuccess; }
+    bool end_capture(void*& graph) {
+        cudaGraph_t g = nullptr;
+        const cudaError_t e = cudaStreamEndCapture(s, &g);
+        graph = (void*) g;
+        return e == cudaSuccess;
+    }
+    bool instantiate(void*& exec, void* graph) {
+        cudaGraphExec_t e = nullptr;
+        const cudaError_t r = cudaGraphInstantiate(&e, (cudaGraph_t) graph, nullptr, nullptr, 0);
+        exec = (void*) e;
+        return r == cudaSuccess;
+    }
+    void destroy_graph(void* graph) { if (graph != nullptr) cudaGraphDestroy((cudaGraph_t) graph); }
+    void destroy_exec(void* exec) { if (exec != nullptr) cudaGraphExecDestroy((cudaGraphExec_t) exec); }
+    void clear_error() { (void) cudaGetLastError(); }
+    cudaStream_t s;
+};
 
 namespace iq = maya::ds4::gguf::iq;
 namespace hy = hy4::k;
@@ -3916,7 +3942,7 @@ const float* Model::step(int token, int pos) {
         check_route_and_fault("decode");
         return gpus_[0].logits;
     }
-    const bool graph_ok = o_.use_graph && active_offload_ == OffloadMode::kGpu && !any_host_unpinned_ &&
+    const bool graph_ok = o_.use_graph && !graphs_broken_ && active_offload_ == OffloadMode::kGpu && !any_host_unpinned_ &&
                           o_.seam_dir.empty();
 
     for (int gi = 0; gi < ngpu; ++gi) {
@@ -3933,13 +3959,17 @@ const float* Model::step(int token, int pos) {
                 if (pos == 0) {
                     decode_segment(gi, true);
                 } else {
-                    CK(cudaStreamBeginCapture(gp.s, cudaStreamCaptureModeThreadLocal));
-                    decode_segment(gi, true);
-                    CK(cudaStreamEndCapture(gp.s, &gs.graph));
-                    CK(cudaGraphInstantiate(&gs.graph_exec, gs.graph, nullptr, nullptr, 0));
-                    gs.graph_ready = true;
-                    ++graph_captures_;
-                    CK(cudaGraphLaunch(gs.graph_exec, gp.s));
+                    CaptureOps ops(gp.s);
+                    capture::State st{(void*) gs.graph, (void*) gs.graph_exec, gs.graph_ready};
+                    if (capture::capture_or_fallback(ops, st, graphs_broken_,
+                                                     [&] { decode_segment(gi, true); },
+                                                     [&] { decode_segment(gi, false); })) {
+                        gs.graph = (cudaGraph_t) st.graph;
+                        gs.graph_exec = (cudaGraphExec_t) st.exec;
+                        gs.graph_ready = true;
+                        ++graph_captures_;
+                        CK(cudaGraphLaunch(gs.graph_exec, gp.s));
+                    }
                 }
             } else {
                 CK(cudaGraphLaunch(gs.graph_exec, gp.s));
@@ -6246,7 +6276,8 @@ const float* Model::step_window(const int* tokens, int W, int pos0) {
         check_route_and_fault("step_window");
         return gpus_[0].logits;
     }
-    const bool graph_ok = o_.use_graph && active_offload_ == OffloadMode::kGpu && !any_host_unpinned_ && o_.seam_dir.empty();
+    const bool graph_ok = o_.use_graph && !graphs_broken_ && active_offload_ == OffloadMode::kGpu && !any_host_unpinned_ &&
+                          o_.seam_dir.empty();
     const int wi = W - 1;
 
     for (int gi = 0; gi < ngpu; ++gi) {
@@ -6259,13 +6290,17 @@ const float* Model::step_window(const int* tokens, int W, int pos0) {
         if (graph_ok) {
             Gpu::GraphSet& gs = gp.gsets[(size_t) bound_conv_];   // (--parallel: the bound conversation's set)
             if (!gs.wgraph_ready[wi]) {
-                CK(cudaStreamBeginCapture(gp.s, cudaStreamCaptureModeThreadLocal));
-                decode_segment_win(gi, W, true);
-                CK(cudaStreamEndCapture(gp.s, &gs.wgraph[wi]));
-                CK(cudaGraphInstantiate(&gs.wgraph_exec[wi], gs.wgraph[wi], nullptr, nullptr, 0));
-                gs.wgraph_ready[wi] = true;
-                ++graph_captures_;
-                CK(cudaGraphLaunch(gs.wgraph_exec[wi], gp.s));
+                CaptureOps ops(gp.s);
+                capture::State st{(void*) gs.wgraph[wi], (void*) gs.wgraph_exec[wi], gs.wgraph_ready[wi]};
+                if (capture::capture_or_fallback(ops, st, graphs_broken_,
+                                                 [&] { decode_segment_win(gi, W, true); },
+                                                 [&] { decode_segment_win(gi, W, false); })) {
+                    gs.wgraph[wi] = (cudaGraph_t) st.graph;
+                    gs.wgraph_exec[wi] = (cudaGraphExec_t) st.exec;
+                    gs.wgraph_ready[wi] = true;
+                    ++graph_captures_;
+                    CK(cudaGraphLaunch(gs.wgraph_exec[wi], gp.s));
+                }
             } else {
                 CK(cudaGraphLaunch(gs.wgraph_exec[wi], gp.s));
             }
