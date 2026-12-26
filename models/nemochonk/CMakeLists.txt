@@ -424,6 +424,12 @@ if(MAYA_BUILD_TESTS)
     target_link_libraries(nemochonk_lane_pool_test PRIVATE nemochonk_moe maya_warnings)
     add_test(NAME nemochonk_lane_pool_test COMMAND nemochonk_lane_pool_test)
     set_tests_properties(nemochonk_lane_pool_test PROPERTIES LABELS nemochonk)
+    # nc-lane-fix-142 step 3: the row-split dispatch (moe_lane_split.hpp) with an allocation
+    # failing in one worker, pooled and spawned, under a watchdog
+    add_executable(nemochonk_lane_split_test tests/lane_split_test.cpp)
+    target_link_libraries(nemochonk_lane_split_test PRIVATE nemochonk_moe maya_warnings)
+    add_test(NAME nemochonk_lane_split_test COMMAND nemochonk_lane_split_test)
+    set_tests_properties(nemochonk_lane_split_test PROPERTIES LABELS nemochonk)
 
     # N1.1: the Model end to end on the tiny goldens (prefill / decode / a 1-draft verify step / the MTP head,
     # the f32 reference store at the f32 bar and the int8 store, both name schemes, the parts' save / restore)
