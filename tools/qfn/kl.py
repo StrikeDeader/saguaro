@@ -363,15 +363,21 @@ def cmd_run(a):
                 continue
             head = pr["ids"][:len(pr["ids"]) - pr["scored"]]
             t1 = time.time()
-            send(f"GEN {a.greedy} " + ",".join(map(str, head)) + "\n")
+            # BGEN, not GEN: --batch 1 answers in batch slots (BRA / BT / BDONE), and GEN > 1 is refused
+            send(f"BGEN {a.greedy} " + ",".join(map(str, head)) + "\n")
             toks = []
             while True:
-                l = wait_for(("T ", "DONE", "ERR"), 1800)
-                if l is None or l.startswith("ERR"):
+                l = wait_for(("BPLACE", "BQ ", "BRA ", "BT ", "BDONE", "ERR", "BRE "), 1800)
+                if l is None or l.startswith(("ERR", "BRE ")):
                     fail(f"{pr['name']}: greedy answer: {l!r}")
-                if l.startswith("DONE"):
+                if l.startswith("BRA "):
+                    if l.split()[2:3] != ["1"]:   # BRA <slot> 0 <reason>: the admission was refused
+                        fail(f"{pr['name']}: greedy answer: {l!r}")
+                    continue
+                if l.startswith("BDONE"):
                     break
-                toks.append(int(l.split()[1]))
+                if l.startswith("BT "):   # BT <slot> <token>: [2] is the token, [1] is the slot
+                    toks.append(int(l.split()[2]))
             meta["greedy"].append({"name": pr["name"], "tokens": toks, "s": round(time.time() - t1, 1)})
             print(f"{pr['name']:12s} greedy {len(toks)} tokens, {time.time() - t1:6.1f} s", flush=True)
     send("QUIT\n")
@@ -520,7 +526,7 @@ def cmd_compare(a):
     if ref_meta.get("partial"):   # bf16_ref.py marks meta.json "partial" from the start and clears it only
         print(f"WARNING: the reference {a.ref} is marked partial - its run did not finish; it holds only "
               f"the prompts it lists, and every score and the ranking are over that incomplete set.")
-    _, ref = read_run(a.ref)
+    _, ref_res = read_run(a.ref)
     if bf16:
         print(f"reference: {a.ref}   (the BF16 model's own distributions - tools/qfn/bf16_ref.py; "
               f"KL = KL(bf16 || run) over the reference's top-{TOPK} per scored position; conf = positions where "
@@ -534,7 +540,7 @@ def cmd_compare(a):
     allres, verdicts = {}, []
     for d in a.runs:
         meta, run = read_run(d)
-        r = compare(ref, run)
+        r = compare(ref_res, run)
         name = pathlib.Path(d).name
         allres[name] = r
         print("\n" + hdr)
@@ -610,7 +616,7 @@ def cmd_compare(a):
               + ", ".join(parts))
     if a.floor:
         fname = pathlib.Path(a.floor).name
-        fl = allres.get(fname) or compare(ref, read_run(a.floor)[1])
+        fl = allres.get(fname) or compare(ref_res, read_run(a.floor)[1])
         print(f"\nAgainst the floor arm {fname} (each prompt: KL < max(0.01, 1.5 x floor), top-1 >= min(98%, floor - 1%), "
               f"confident top-1 >= min(99.5%, floor - 0.5%), dPPL <= max(0.5%, 1.5 x |floor dPPL|), first KL < max(0.01, "
               f"1.5 x floor)):")
@@ -623,7 +629,7 @@ def cmd_compare(a):
             bad = {k: w for k, w in bad.items() if w}
             print(f"{name:10s} " + ("PASS" if not bad else "FAIL (" + "; ".join(f"{k}: " + ", ".join(w) for k, w in bad.items()) + ")"))
     if a.record:
-        record_measurement(a, ref, allres)
+        record_measurement(a, a.ref, allres)
     if a.json:
         pathlib.Path(a.json).write_text(json.dumps(allres, indent=1))
     return 0
