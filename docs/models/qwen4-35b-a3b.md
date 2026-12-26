@@ -28,8 +28,8 @@ Back to [the models](../MODELS.md) and the [README](../../README.md).
 ## What it is
 
 40 layers, 10 of them full attention. The 20 B n-gram table sits at layer 2 and is looked up a few rows a token: it
-stays in RAM and never takes VRAM. The 2 B MTP layer drafts tokens ahead. Every quant is a folder of two files - the
-model, and its n-gram table.
+stays in RAM and never takes VRAM. The 2 B MTP layer drafts tokens ahead. Every unsloth quant is a folder of two
+files - the model, and its n-gram table.
 
 ## The licence
 
