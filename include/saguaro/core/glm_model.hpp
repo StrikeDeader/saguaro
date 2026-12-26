@@ -1207,6 +1207,9 @@ private:
     bool rows_dsa(int il, RowSeq* rw, int n, std::string& err);   // (rows_layers' parts: a DSA mixer, a MoE FFN)
     bool rows_moe(int il, RowSeq* rw, int n, std::string& err);
     bool rows_head(const RowSeq* rw, const maya::kernels::SamplerParams* sps, int n, std::string& err);
+    using RowsFn = std::function<bool(Glm5Model&, RowSeq*)>;
+    bool rows_pass(const RowsFn& bind, const RowsFn& layers, const int32_t* tokens, int n, RowSeq* rw, Glm5Model*& tail,
+                   std::string& err);
 public:
     struct RowsState;
     RowsState* rows_ = nullptr;

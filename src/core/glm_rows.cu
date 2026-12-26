@@ -298,6 +298,10 @@ bool Glm5Model::rows_bind(const int* seqs, int n, RowSeq* rw, std::string& err) 
         r.res = r.state;
         r.kin = nullptr;
         r.kin_t = 0;
+        const SeqCtx& own = seq_[(size_t) sq];
+        r.emb_h = own.emb_h;
+        r.hop_h = own.hop_h;
+        r.ev_hop = own.ev_hop;
     }
     return true;
 }
@@ -324,11 +328,11 @@ bool Glm5Model::rows_embed(const RowSeq* rw, const int32_t* tokens, int n, std::
     // ---- the embeddings: each row's token (or image row) into its own residual's 4 streams
     const size_t emb_row = ggml_row_size((ggml_type) pack_emb_type_, E);
     for (int i = 0; i < n; ++i) {
-        SeqCtx& c = seq_[(size_t) rw[i].seq];
+        float* const emb_h = rw[i].emb_h;
         // its own pinned row: the step before has completed, so no copy still reads it
-        tt->to_float(pack_emb_src_ + (size_t) tokens[i] * emb_row, c.emb_h, E);
-        if (rw[i].img != nullptr) std::memcpy(c.emb_h, rw[i].img, (size_t) E * sizeof(float));
-        cudaMemcpyAsync(F->emb, c.emb_h, (size_t) E * sizeof(float), cudaMemcpyHostToDevice, s);
+        tt->to_float(pack_emb_src_ + (size_t) tokens[i] * emb_row, emb_h, E);
+        if (rw[i].img != nullptr) std::memcpy(emb_h, rw[i].img, (size_t) E * sizeof(float));
+        cudaMemcpyAsync(F->emb, emb_h, (size_t) E * sizeof(float), cudaMemcpyHostToDevice, s);
         gf::embed_streams(F->emb, rw[i].res, E, s);
     }
     return true;
@@ -965,9 +969,10 @@ bool Glm5Model::multi_rows(const int* seqs, const int32_t* tokens, const maya::k
     } prof_off{F, F->prof_on};
     F->prof_on = false;
     RowSeq rw[gf::kMaxMvNt];
-    if (!rows_bind(seqs, n, rw, err) || !rows_embed(rw, tokens, n, err) || !rows_layers(rw, n, err) ||
-        !rows_head(rw, sps, n, err))
-        return false;
+    Glm5Model* tail = nullptr;
+    const auto bind = [&](Glm5Model& m, RowSeq* r) { return m.rows_bind(seqs, n, r, err); };
+    const auto layers = [&](Glm5Model& m, RowSeq* r) { return m.rows_layers(r, n, err); };
+    if (!rows_pass(bind, layers, tokens, n, rw, tail, err) || !rows_head(rw, sps, n, err)) return false;
     cudaMemcpyAsync(S->tok_h, S->tok, (size_t) n * sizeof(int), cudaMemcpyDeviceToHost, F->cs);
     cudaEventRecord(S->ev_done, F->cs);
     // the step back (the service threads answer the routes' misses meanwhile)
@@ -1003,6 +1008,39 @@ bool Glm5Model::split_rows_ok() const {
     return true;
 }
 
+// One token of each row through every part, queued: `bind` gives a part's rows, `layers` runs them there.  The residuals
+// are left in rw[i].res on `tail`, the last part.
+bool Glm5Model::rows_pass(const RowsFn& bind, const RowsFn& layers, const int32_t* tokens, int n, RowSeq* rw,
+                          Glm5Model*& tail, std::string& err) {
+    if (!bind(*this, rw) || !rows_embed(rw, tokens, n, err) || !layers(*this, rw)) return false;
+    tail = this;
+    const size_t hop = (size_t) g_.hc * g_.n_embd * sizeof(float);
+    for (Glm5Model* B = split_next_.get(); B != nullptr; B = B->split_next_.get()) {
+        RowSeq nxt[gf::kMaxMvNt];
+        if (!bind(*B, nxt)) return false;
+        for (int i = 0; i < n; ++i)
+            if (nxt[i].p != rw[i].p) {
+                err = "glm rows: sequence " + std::to_string(rw[i].seq) + " is at a different position on CUDA" +
+                      std::to_string(B->dev_);
+                return false;
+            }
+        cudaSetDevice(tail->dev_);
+        for (int i = 0; i < n; ++i) {
+            cudaMemcpyAsync(rw[i].hop_h, rw[i].res, hop, cudaMemcpyDeviceToHost, tail->fast_->cs);
+            cudaEventRecord(rw[i].ev_hop, tail->fast_->cs);
+        }
+        cudaSetDevice(B->dev_);
+        for (int i = 0; i < n; ++i) {
+            cudaStreamWaitEvent(B->fast_->cs, rw[i].ev_hop, 0);
+            cudaMemcpyAsync(nxt[i].res, rw[i].hop_h, hop, cudaMemcpyHostToDevice, B->fast_->cs);
+        }
+        if (!layers(*B, nxt)) return false;
+        for (int i = 0; i < n; ++i) rw[i] = nxt[i];
+        tail = B;
+    }
+    return true;
+}
+
 bool Glm5Model::multi_issue_rows(const int* seqs, const int32_t* tokens,
                                  const maya::kernels::SamplerParams* sps, int n, std::string& err) {
     if (!split_rows_ok() || n < 1 || n > rows_max()) {
@@ -1028,39 +1066,10 @@ bool Glm5Model::multi_issue_rows(const int* seqs, const int32_t* tokens,
     }
 
     RowSeq cur[gf::kMaxMvNt];
-    if (!rows_bind(seqs, n, cur, err) || !rows_embed(cur, tokens, n, err) || !rows_layers(cur, n, err))
-        return false;
-    int64_t p0[gf::kMaxMvNt];
-    for (int i = 0; i < n; ++i) p0[i] = cur[i].p;
-
-    Glm5Model* tail = this;
-    const size_t hop = (size_t) g_.hc * g_.n_embd * sizeof(float);
-    for (Glm5Model* B = split_next_.get(); B != nullptr; B = B->split_next_.get()) {
-        RowSeq nxt[gf::kMaxMvNt];
-        if (!B->rows_bind(seqs, n, nxt, err)) return false;
-        for (int i = 0; i < n; ++i)
-            if (nxt[i].p != p0[i]) {
-                err = "glm rows: sequence " + std::to_string(seqs[i]) + " is at a different position on CUDA" +
-                      std::to_string(B->dev_);
-                return false;
-            }
-        cudaSetDevice(tail->dev_);
-        for (int i = 0; i < n; ++i) {
-            SeqCtx& ca = tail->seq_[(size_t) seqs[i]];
-            cudaMemcpyAsync(ca.hop_h, cur[i].state, hop, cudaMemcpyDeviceToHost, tail->fast_->cs);
-            cudaEventRecord(ca.ev_hop, tail->fast_->cs);
-        }
-        cudaSetDevice(B->dev_);
-        for (int i = 0; i < n; ++i) {
-            SeqCtx& ca = tail->seq_[(size_t) seqs[i]];
-            cudaStreamWaitEvent(B->fast_->cs, ca.ev_hop, 0);
-            cudaMemcpyAsync(nxt[i].state, ca.hop_h, hop, cudaMemcpyHostToDevice, B->fast_->cs);
-        }
-        if (!B->rows_layers(nxt, n, err)) return false;
-        for (int i = 0; i < n; ++i) cur[i] = nxt[i];
-        tail = B;
-    }
-
+    Glm5Model* tail = nullptr;
+    const auto bind = [&](Glm5Model& m, RowSeq* rw) { return m.rows_bind(seqs, n, rw, err); };
+    const auto layers = [&](Glm5Model& m, RowSeq* rw) { return m.rows_layers(rw, n, err); };
+    if (!rows_pass(bind, layers, tokens, n, cur, tail, err)) return false;
     if (!tail->rows_head(cur, sps, n, err)) return false;
     cudaSetDevice(tail->dev_);
     for (int i = 0; i < n; ++i) {
