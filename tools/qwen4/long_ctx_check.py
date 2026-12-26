@@ -370,7 +370,9 @@ def needle_turn(port: int, model: str, hist: list, a) -> tuple:
 # history, the question is asked once more in the live chat and once on a fresh server, and the FAIL line
 # tells a refusal (the model would not say it) from lost context (the context no longer holds it).  A miss
 # stays a FAIL either way - the retries only name which of the two it was.
-REFUSAL_RE = re.compile(r"\b(i (can'?t|cannot|couldn'?t|won'?t|will not|am (unable|not able)|don'?t know)"
+# "don't know" / "do not know" are NOT refusals: the model does not hold the fact, which is lost
+# context - either spelling.  (Counting only the contracted form let the naming flip on punctuation.)
+REFUSAL_RE = re.compile(r"\b(i (can'?t|cannot|couldn'?t|won'?t|will not|am (unable|not able))"
                         r"|refus\w*|unable to|not able to|i'?m sorry|i am sorry)\b", re.IGNORECASE)
 
 
@@ -419,6 +421,18 @@ def classify_needle_miss(first: str, live: str | None, fresh: str | None) -> str
     if answers and any(looks_like_refusal(t) for t in answers):
         return "refusal: neither retry recalled it and an answer refused"
     return "lost context: neither the live retry nor a fresh server recalled it"
+
+
+def fresh_retry_due(diag: dict | None) -> bool:
+    """Whether a diagnosed miss still earns the fresh-server ask: the live retry missed the needle
+    (needle-gone) or it never got an answer (the live server ended - a restart is the next ask).  A live
+    retry that recalled it needs no fresh ask, and a live finish=length / refusal-in-disguise verdict is
+    its own diagnosis - neither is a needle-gone miss, so neither is re-asked on a fresh server."""
+    if not diag:
+        return False
+    if diag.get("live_err") is not None:
+        return True
+    return is_needle_miss(diag.get("live_why"), diag.get("live_answer") or "")
 
 
 def needle_turn_with_live_retry(port: int, model: str, hist: list, a, work=None, label: str = "needle") -> tuple:
@@ -770,8 +784,7 @@ def main() -> int:
             t1 = time.time()
             ok, hist, why, expected, mark, diag = grow_and_check_diag(a.port, model, tag, goal, a, logs,
                                                                       work=work, label=name)
-            if not ok and diag is not None and diag.get("live_why") is not None \
-                    and NEEDLE not in (diag.get("live_answer") or ""):
+            if not ok and fresh_retry_due(diag):
                 # the live retry missed too: one more ask on a fresh server (stop/start - the server is
                 # up again afterwards for the next item), refining refusal vs lost context in the FAIL
                 # line; a miss stays a FAIL either way
