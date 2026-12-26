@@ -2,7 +2,8 @@
 
 PLAN-turn-reuse-stop-142 item 1: prove or disprove, on the fake engine behind the real StrataEngine, that
 answers ending by a stop token, by max_tokens, by a tool call, or by a client that leaves are remembered by
-TurnReuse (serve/qfn_engine.py) - streaming and not.
+TurnReuse (serve/qfn_engine.py) - streaming and not.  Item 2: what the loss costs the next turn - the
+splice and the fake engine's reused count (LossCounting).
 
 What was true before the fix (the reason this file exists): remember() ran only in generate_batched's BDONE
 branch (serve/qfn_engine.py:3100-3115).  The server's _answer breaks out of its token loop on the first stop
@@ -11,6 +12,8 @@ collects the BDONE after an EOS (#1869, _bdone_after_eos) but never called remem
 ended by its own stop token - including every tool-call answer, which ends the same way - was lost, while an
 answer the consumer drained to BDONE (max_tokens) was remembered.  CPU only: no GPU, no real engine.
 """
+import contextlib
+import io
 import sys
 import tempfile
 import threading
@@ -283,6 +286,54 @@ class ServiceLevel(unittest.TestCase):
             chunks.close()
             time.sleep(0.3)                       # the background BDONE wait runs out
             self.assertFalse(engine.turn_reuse.ready())
+        finally:
+            stop_engine(engine, tmp)
+
+
+class LossCounting(unittest.TestCase):
+    """Item 2: what an unremembered stop answer costs the next turn.  The client sends the reply back spelled
+    its own way ("ABC", no end token); without a record prepare() splices nothing and the next prompt shares
+    only the history (len(ids1) - gen_tail tokens) with what the slot holds, so the reply's tokens - and
+    everything after them - are read again.  With the record, the engine's own tokens go back in and the
+    fake engine's reused count is the held stream: prompt + every generated token but the last."""
+
+    def test_the_next_turn_splices_and_reuses_the_stop_answer(self):
+        engine, tmp, svc = ServiceLevel()._service([65, 66, 67, EOS], "stop")
+        try:
+            with engine.slot_cv:
+                engine.slot_busy[0] = True
+            body = ServiceLevel()._body()
+            msgs, schemas, kw = openai_to_messages(body)
+            ids1, thinking, max_new = svc.prepare(msgs, schemas, kw, 32000)
+            gen_tail = kw.get("_gen_tail") or 0
+            out = openai_collect(openai_chunks(svc, {**body, "_turn": kw.get("_turn"),
+                                                     "_gen_tail": gen_tail},
+                                               ids1, thinking, schemas, max_new, threading.Event()))
+            self.assertEqual(out["choices"][0]["finish_reason"], "stop")
+            seq = [65, 66, 67, EOS]
+            self.assertTrue(engine.turn_reuse.ready())      # the stop answer was remembered
+            self.assertEqual(engine.turn_reuse.ring[-1]["gen"], seq)
+            # the next turn, carrying the reply back as "ABC": the splice puts the engine's tokens back in
+            msgs2 = msgs + [{"role": "assistant", "content": "ABC"}, {"role": "user", "content": "thanks"}]
+            said = io.StringIO()
+            with contextlib.redirect_stdout(said):
+                ids2, _, _ = svc.prepare(msgs2, None, {}, 32000)
+            self.assertIn(f"for the {len(seq)} the engine wrote", said.getvalue())
+            self.assertEqual(engine.turn_reuse.figures()["hits"], 1)
+            self.assertEqual(ids2[:len(ids1) + len(seq)], ids1 + seq)
+            # unspliced, the prompt's common prefix with the held stream stops at the history: every
+            # reply token (and everything after it) would be read again
+            rendered = svc.render_ids(msgs2, None, {})
+            common = next((i for i, (a, b) in enumerate(zip(rendered, ids1 + seq)) if a != b), len(rendered))
+            self.assertEqual(common, len(ids1) - gen_tail)
+            self.assertGreaterEqual(len(rendered) - common, len(seq))
+            # running the spliced prompt reuses the held stream (prompt + all but the last token)
+            msgs2b, schemas2, kw2 = openai_to_messages({"messages": msgs2})
+            ids2b, thinking2, max_new2 = svc.prepare(msgs2, schemas2, kw2, 32000)
+            openai_collect(openai_chunks(svc, {"messages": msgs2, "_turn": kw2.get("_turn"),
+                                               "_gen_tail": kw2.get("_gen_tail")},
+                                         ids2b, thinking2, schemas2, max_new2, threading.Event()))
+            self.assertEqual((engine.last or {}).get("reused"), len(ids1) + len(seq) - 1)
         finally:
             stop_engine(engine, tmp)
 
