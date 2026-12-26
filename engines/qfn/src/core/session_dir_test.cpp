@@ -171,6 +171,41 @@ int main() {
         check(sd.pending_bytes() == 0, "nothing pending after a flush");
         check(sd.write_rate() == 0.0, "no rate from a few small writes");
 
+        {   // the root: a new chat of the same agent shares A's first 300 tokens only - found as written and as read back
+            const fs::path dr = dir / "root";
+            fs::create_directories(dr);
+            auto with_root = conv(a2v, 2);
+            auto root = with_root.checkpoints.front();
+            root.ids.assign(a2v.begin(), a2v.begin() + 300);
+            root.imgs.clear();
+            root.root = true;
+            with_root.checkpoints.insert(with_root.checkpoints.begin(), root);
+            for (size_t k = 0; k < with_root.stage_images.size(); ++k) {
+                auto part = with_root.stage_images[k].checkpoints.front();
+                part.ids = root.ids; part.imgs.clear(); part.root = true;
+                with_root.stage_images[k].checkpoints.insert(with_root.stage_images[k].checkpoints.begin(), part);
+            }
+            auto fresh = std::vector<int32_t>(a2v.begin(), a2v.begin() + 300);
+            for (int32_t t : tokens(70000, 200)) fresh.push_back(t);
+            auto close = std::vector<int32_t>(a2v.begin(), a2v.begin() + 299);
+            for (int32_t t : tokens(70000, 200)) close.push_back(t);
+            {
+                SessionDir s2(opts(dr, id));
+                s2.open();
+                s2.write(std::make_shared<SavedConversation>(with_root));
+                s2.flush();
+                check(s2.best_tokens(fresh, {}, false) == 300, "the root is found in a file as written");
+            }
+            SessionDir s3(opts(dr, id));
+            s3.open();
+            check(s3.best_tokens(fresh, {}, false) == 300, "and in one the folder opened");
+            check(s3.best_tokens(close, {}, false) == 0, "a prompt that leaves before it takes nothing");
+            check(s3.best_tokens(fresh, {{100, 5}}, false) == 0, "nor one with a picture there");
+            int64_t rt = 0;
+            const auto r = s3.fetch(fresh, {}, false, 0, rt);
+            check(r && rt == 300, "fetch: the new chat reads on from the root");
+        }
+
         auto prompt = a2v; prompt.push_back(77);
         int64_t t = 0;
         auto got = sd.fetch(prompt, {}, false, 0, t);

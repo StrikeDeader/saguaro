@@ -1355,7 +1355,7 @@ bool write_guarded(const std::string& path, const SavedConversation& image, cons
 }
 } // namespace
 
-std::vector<size_t> session_checkpoint_indexes(const std::vector<ConversationCheckpoint>& chain, int64_t spacing) {
+static std::vector<size_t> spread_or_deepest(const std::vector<ConversationCheckpoint>& chain, int64_t spacing) {
     std::vector<size_t> out;
     if (chain.empty()) return out;
     bool ascending = true;
@@ -1387,6 +1387,22 @@ std::vector<size_t> session_checkpoint_indexes(const std::vector<ConversationChe
         std::sort(out.begin(), out.end());
     }
     return out;
+}
+
+std::vector<size_t> session_checkpoint_indexes(const std::vector<ConversationCheckpoint>& chain, int64_t spacing) {
+    std::vector<size_t> out = spread_or_deepest(chain, spacing);
+    for (size_t i = 0; i < chain.size(); ++i)   // the root too: every new chat of the same agent starts with it
+        if (chain[i].root && std::find(out.begin(), out.end(), i) == out.end()) out.push_back(i);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+void session_peek_start(SessionPeek& p, const ConversationCheckpoint& c) {
+    const size_t n = c.ids.size();
+    if (n == 0 || n >= p.live.ids.size() || !std::equal(c.ids.begin(), c.ids.end(), p.live.ids.begin())) return;
+    size_t below = 0;
+    while (below < p.live.imgs.size() && p.live.imgs[below].start < (int64_t) n) ++below;
+    if (c.imgs.size() == below && std::equal(c.imgs.begin(), c.imgs.end(), p.live.imgs.begin())) p.starts.push_back((int64_t) n);
 }
 
 std::vector<size_t> session_checkpoint_indexes(const std::vector<ConversationCheckpoint>& chain) {
@@ -1643,6 +1659,7 @@ bool session_file_peek(const std::string& path, const SessionFileIdentity& id, S
     for (uint64_t i = 0; i < n; ++i) {
         ConversationCheckpoint c;
         if (!head(c, true)) return fail("payload ends early (checkpoint)");
+        session_peek_start(p, c);
         if (c.ids.size() > p.deepest.ids.size()) {
             p.floor = std::move(p.deepest);
             p.deepest = std::move(c);

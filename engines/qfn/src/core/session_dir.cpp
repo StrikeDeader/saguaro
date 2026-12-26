@@ -84,6 +84,10 @@ SessionPeek peek_of(const SavedConversation& image, uint64_t bytes) {
             p.floor.ids = floor->ids;
             p.floor.imgs = floor->imgs;
         }
+        for (const size_t i : session_checkpoint_indexes(image.checkpoints)) {
+            const ConversationCheckpoint& c = image.checkpoints[i];
+            if (&c != deepest && &c != floor) session_peek_start(p, c);
+        }
     }
     return p;
 }
@@ -911,7 +915,16 @@ int64_t SessionDir::match(const Entry& e, const std::vector<int32_t>& ids, const
     const int64_t t = conversation_prefix(e.peek.live, ids, imgs);
     if (t > 0) return t;
     const int64_t d = conversation_prefix(e.peek.deepest, ids, imgs);
-    return d > 0 ? d : conversation_prefix(e.peek.floor, ids, imgs);
+    if (d > 0) return d;
+    int64_t best = conversation_prefix(e.peek.floor, ids, imgs);
+    for (const int64_t n : e.peek.starts) {   // (lengths only: each is a start of the live conversation)
+        if (n <= best || n >= (int64_t) ids.size() || !std::equal(ids.begin(), ids.begin() + n, e.peek.live.ids.begin())) continue;
+        const auto below = [&](const std::vector<ConversationImageKey>& v) {
+            return std::vector<ConversationImageKey>(v.begin(), std::find_if(v.begin(), v.end(), [&](const auto& k) { return k.start >= n; }));
+        };
+        if (below(imgs) == below(e.peek.live.imgs)) best = n;
+    }
+    return best;
 }
 
 int64_t SessionDir::match_image(const SavedConversation& s, const std::vector<int32_t>& ids,

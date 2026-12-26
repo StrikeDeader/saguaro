@@ -21277,6 +21277,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             const size_t fresh_from = cand.size();
             for (ConvCheckpoint& c : fresh) cand.push_back(std::move(c));
             fresh.clear();
+            // the root: where another chat of the same agent leaves this one (a restored one is marked again here)
+            static const bool root_run_on = [] { const char* e = std::getenv("SAGUARO_CACHE_ROOT_RUN"); return e == nullptr || std::atoi(e) != 0; }();
+            const int64_t root = strata::program::root_scan(ids.data(), ids.size(), o.turn_token, o.prompt_cache_root, (int64_t) ids.size(), root_run_on);
+            for (ConvCheckpoint& c : cand) c.root = (int64_t) c.ids.size() == root;
             // spread_keep anchors its targets at the DEEPEST item, so it wants the lengths ascending - and the slot's
             // chain is not: a read appends its grid points and then the message / turn checkpoints unconditionally, so
             // the last item can be shallower than an older grid point, the walk stops at floor(lens[n-1]/spacing) and
@@ -21296,7 +21300,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             else
                 keep = strata::program::slot_grid_settle_off(lens, fresh_from);
             for (size_t i = 0; i < cand.size(); ++i) {
-                if (std::binary_search(keep.begin(), keep.end(), i)) out.push_back(std::move(cand[i]));
+                if (cand[i].root || std::binary_search(keep.begin(), keep.end(), i)) out.push_back(std::move(cand[i]));
                 else if (ckpt_pool.on()) ckpt_pool.give(std::move(cand[i]));
             }
             std::sort(out.begin(), out.end(), [](const ConvCheckpoint& a, const ConvCheckpoint& b) {
@@ -22586,7 +22590,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             sl.look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
             adm_seat(sl, j);
             for (ConvCheckpoint& c : grid) sl.checks.push_back(std::move(c));
-            if (j.have_root) sl.checks.push_back(std::move(j.root_ck));   // 1.3.11 fix (#26): the root the next new chat reuses
+            if (j.have_root) j.root_ck.root = true, sl.checks.push_back(std::move(j.root_ck));   // 1.3.11 fix (#26): the root the next new chat reuses
             if (j.have_msg) sl.checks.push_back(std::move(j.msg_ck));
             if (j.have_ck) sl.checks.push_back(std::move(j.turn_ck));
             sl.adm_log = true;
@@ -23281,7 +23285,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 sl.look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
                 adm_seat(sl, j);
                 for (ConvCheckpoint& c : grid) sl.checks.push_back(std::move(c));
-                if (have_root) sl.checks.push_back(std::move(root_ck));   // 1.3.11 fix (#26): the root the next new chat reuses
+                if (have_root) root_ck.root = true, sl.checks.push_back(std::move(root_ck));   // 1.3.11 fix (#26): the root the next new chat reuses
                 if (have_msg) sl.checks.push_back(std::move(msg_ck));
                 if (have_ck) sl.checks.push_back(std::move(turn_ck));
                 sl.adm_log = true;

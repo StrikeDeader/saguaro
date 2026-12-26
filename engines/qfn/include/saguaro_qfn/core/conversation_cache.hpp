@@ -37,6 +37,9 @@ struct ConversationCheckpoint {
     // SAGUARO_CACHE_MESSAGE_BOUNDARY: a batch slot's message checkpoint; the main chain keeps it as its one tail
     // checkpoint once handed back (run-time mark, like `pinned`)
     bool msg_tail = false;
+    // The end of the conversation's leading system turns (root_boundary.hpp): where another chat of the same agent starts
+    // to differ.  A batch slot and a session file keep it (run-time mark, like `pinned`: a slot marks it again)
+    bool root = false;
     // --prefill-pipe on a layer split: the plan a prompt segment [from, to) is read in - its chunk (0: none), the loan
     // its buffers were laid out for (which experts the prompt reads in place and which it streams: that sets bits
     // too), the pipe value it was planned with, whether it is one chunk and whether the plan changed the buffers'
@@ -116,10 +119,10 @@ inline std::vector<size_t> spread_keep(const int64_t* lens, size_t n, int64_t sp
 /// of `max_tokens`, the newest two, and room for a handful of pins.  A session file never writes more than this, and
 /// the read limits (conversation_session_read_limits' max_checkpoints) must accept what the writer writes.
 /// The spread rule off: the file's two (the off rule's deepest checkpoint and its floor, session_floor_checkpoint -
-/// a slot's chain holds both, whatever --prompt-cache bounds a RAM chain at).
+/// a slot's chain holds both, whatever --prompt-cache bounds a RAM chain at) and the root.
 inline uint64_t spread_max_checkpoints(uint64_t max_tokens) {
     const int64_t s = checkpoint_spread_tokens();
-    return s > 0 ? max_tokens / (uint64_t) s + 2 + 2 + 8 : 2;
+    return s > 0 ? max_tokens / (uint64_t) s + 2 + 2 + 8 : 3;
 }
 
 // Identity-layout K/V pages and completed indexer rows. For streamed layers the
@@ -185,7 +188,7 @@ inline ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Co
         if (c.stage_parts.size() != stages) continue;
         for (size_t k = 0; k < stages; ++k) {
             ConversationCheckpoint part;
-            part.ids = c.ids; part.imgs = c.imgs; part.used = c.used; part.pinned = c.pinned; part.msg_tail = c.msg_tail;
+            part.ids = c.ids; part.imgs = c.imgs; part.used = c.used; part.pinned = c.pinned; part.msg_tail = c.msg_tail; part.root = c.root;
             part.rope_level = c.stage_parts[k].rope_level;
             out.parts[k].push_back(std::move(part));
         }

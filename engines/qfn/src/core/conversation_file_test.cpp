@@ -418,7 +418,18 @@ int main() {
         check(session_checkpoint_indexes(same_len, 0).size() == 1, "two at the same depth: one written");
         // the read limits' bound accepts what the writer writes: with the rule off a file carries the pair, however
         // few --prompt-cache keeps in RAM (a slot's chain holds both)
-        check(spread_max_checkpoints(1000000) == 2, "the read limit's bound: the file's pair with the rule off");
+        check(spread_max_checkpoints(1000000) == 3, "the read limit's bound: the file's pair with the rule off, and the root");
+        // the root, wherever it sits: every new chat of the same agent starts with it
+        std::vector<ConversationCheckpoint> agent;
+        for (const int n : {200, 400, 600, 800}) agent.push_back(checkpoint(n, 7));
+        check(session_checkpoint_indexes(agent, 0) == std::vector<size_t>({2, 3}), "no root: the pair");
+        agent[0].root = true;
+        check(session_checkpoint_indexes(agent, 0) == std::vector<size_t>({0, 2, 3}), "the root is a third");
+        for (size_t i = 0; i < agent.size(); ++i)
+            check(session_save_selected(agent, i, 0) == (i != 1), "session_save_selected agrees");
+        agent[0].root = false;
+        agent[2].root = true;
+        check(session_checkpoint_indexes(agent, 0) == std::vector<size_t>({2, 3}), "a root that is the floor: once");
     }
     // Q11 (SAGUARO_CKPT_SPREAD on): the file carries the SPREAD set - the newest two, one every `spacing` tokens
     // back to the start, and every pinned prefix - so a restored conversation re-reads at most ~spacing
