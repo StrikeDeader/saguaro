@@ -1106,6 +1106,33 @@ static void check_mmproj() {
     refused("nemochonk-mmproj-synth-shortbias.gguf", o, "w_in.bias has 3 values");
 }
 
+static void check_threads(int n_layer, int merge, bool bf16, const char* what) {
+    Synth s;
+    s.build(n_layer, 16, 4, 32, 2, merge, 8, 64);
+    if (bf16) s.to_bf16_all();
+    Tower tower(s.geo);
+    std::string err;
+    CHECK(tower.load(s.w, err), "threads %s: load: %s", what, err.c_str());
+    std::vector<float> chw(3 * 16 * 16);
+    Rng rng;
+    for (auto& v : chw) v = (float) (std::fabs(rng.next()) * 0.5 - 0.25);
+    Answer one, many, def;
+    CHECK(tower.encode_chw(chw.data(), 16, 16, one, err, nullptr, 1), "threads %s: one thread: %s", what, err.c_str());
+    CHECK(tower.encode_chw(chw.data(), 16, 16, many, err, nullptr, 4), "threads %s: four threads: %s", what, err.c_str());
+    CHECK(tower.encode_chw(chw.data(), 16, 16, def, err, nullptr, 0), "threads %s: default count: %s", what, err.c_str());
+    CHECK(one.embd.size() == many.embd.size() && one.embd.size() == def.embd.size(),
+          "threads %s: the same row count for every thread count", what);
+    CHECK(std::equal(one.embd.begin(), one.embd.end(), many.embd.begin()),
+          "threads %s: 1 thread and 4 threads are bit-identical", what);
+    CHECK(std::equal(one.embd.begin(), one.embd.end(), def.embd.begin()),
+          "threads %s: 1 thread and the default count are bit-identical", what);
+    std::vector<uint8_t> rgb(16 * 16 * 3, 128);
+    Answer r1, r4;
+    CHECK(tower.encode(rgb.data(), 16, 16, r1, err, nullptr, 1) && tower.encode(rgb.data(), 16, 16, r4, err, nullptr, 4),
+          "threads %s: the RGB encode runs on both counts", what);
+    CHECK(std::equal(r1.embd.begin(), r1.embd.end(), r4.embd.begin()), "threads %s: RGB 1 vs 4 identical", what);
+}
+
 static void check_abandon() {
     Synth s;
     s.build(2, 16, 4, 32, 2, 2, 8, 64);
@@ -1215,6 +1242,9 @@ int main() {
     check_img1();
     check_load_refusals();
     check_handoff();
+    check_threads(2, 2, false, "merge 2");
+    check_threads(2, 2, true, "merge 2, bf16");
+    check_threads(1, 1, false, "merge 1");
     check_abandon();
     check_mmproj();
     check_tower_run(2, 2, false, "merge 2");

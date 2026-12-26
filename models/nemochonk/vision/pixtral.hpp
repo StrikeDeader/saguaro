@@ -246,14 +246,16 @@ public:
     /// reads the weights and owns nothing between pictures.
     // `abandon` (nullable): checked at entry and at every block; when set the encode returns false
     // ("pixtral: encode abandoned") instead of finishing the picture.
+    // `threads` (0 = the host's lane count, hardware_concurrency() / 2): rows are split across threads,
+    // each output element keeps its single accumulation order, so the answer is identical for any count.
     bool encode(const uint8_t* rgb, int width, int height, Answer& out, std::string& err,
-                const std::atomic<bool>* abandon = nullptr) const;
+                const std::atomic<bool>* abandon = nullptr, int threads = 0) const;
 
     /// The same, from already-normalised CHW pixels [3][height][width] - the seam the parity tests and the device
     /// path use, so the resize's rounding is not in the compared numbers.  The sides must be positive multiples
     /// of factor() and at most max_side.
     bool encode_chw(const float* chw, int width, int height, Answer& out, std::string& err,
-                    const std::atomic<bool>* abandon = nullptr) const;
+                    const std::atomic<bool>* abandon = nullptr, int threads = 0) const;
 
 private:
     Geo geo_;
