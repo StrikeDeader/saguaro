@@ -8,6 +8,7 @@ reclaimed (VRECLAIM), while conversations keep decoding when the engine lends.
 from __future__ import annotations
 
 import contextlib
+import shutil
 import sys
 import tempfile
 import threading
@@ -224,6 +225,58 @@ class ElasticVision(unittest.TestCase):
         self.assertEqual(svc._vision_idle_down(), "busy")
         self.assertTrue(svc.vision.running)
         self.assertEqual(svc.engine.vram_calls, [1536])
+
+    def test_a_turn_with_only_known_pictures_starts_nothing(self):
+        # (a client sends the conversation's pictures again with every turn: the encoder came up for 2.9 s for none)
+        svc, log = self.make(lend=True)
+        known = {}
+        svc.vision.load, svc.vision.normalize = lambda s: s.encode(), lambda d: d
+        svc.vision.cached, svc.vision.known = known.get, known.__setitem__
+        self.picture(svc)
+        self.assertEqual(log, [("lend", 1536), ("start",), ("encode",)])
+        self.assertEqual(svc._vision_idle_down(force=True), "down")
+        del log[:]
+        last = svc.last_image_at
+        ids = self.picture(svc)[0]
+        self.assertEqual(log, [])
+        self.assertEqual(svc.last_image_at, last)               # (nor does it keep a running encoder up)
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(svc.embeddings.path.read_bytes(), b"rows")
+        self.assertTrue(ids)
+        # one new picture among them: the encoder starts once, for that one
+        known.clear()
+        self.picture(svc)
+        self.assertEqual(log, [("lend", 1536), ("start",), ("encode",)])
+
+    def test_the_reader_answers_a_known_picture_without_its_process(self):
+        from serve.qfn_engine import Vision
+        v = Vision({"exe": "e", "mmproj": "m", "model": "g", "elastic": True})
+        self.addCleanup(lambda: shutil.rmtree(v.dir, ignore_errors=True))
+        self.assertIsNone(v.cached(b"a"))
+        rows = v.dir / "aa.sve"
+        rows.write_bytes(b"rows")
+        v.cache["aa"], v.cache["bb"] = (rows, 7), (rows, 1)
+        v.known(b"a", (rows, 7))
+        self.assertEqual(v.cached(b"a"), (rows, 7))
+        self.assertEqual(list(v.cache), ["bb", "aa"])           # (most recently used last, as encode() keeps it)
+        self.assertIsNone(v.cached(b"b"))
+        rows.unlink()
+        self.assertIsNone(v.cached(b"a"))                       # its file is gone: encoded again
+        self.assertNotIn("aa", v.cache)
+
+    def test_a_known_picture_is_not_scaled_again(self):
+        from serve import vision_scale
+        svc, log = self.make(lend=True)
+        known, calls = {}, []
+        svc.vision.max_pixels = 100
+        svc.vision.load, svc.vision.normalize = lambda s: s.encode(), lambda d: d
+        svc.vision.cached, svc.vision.known = known.get, known.__setitem__
+        scale, vision_scale.scale_to_tower = vision_scale.scale_to_tower, lambda d, m: (calls.append(d) or d, 0, 0)
+        self.addCleanup(setattr, vision_scale, "scale_to_tower", scale)
+        self.picture(svc)
+        self.picture(svc)
+        self.assertEqual(calls, [b"x.png"])
+        self.assertEqual(log, [("lend", 1536), ("start",), ("encode",)])
 
     def test_a_request_holding_the_engine_keeps_it_up(self):
         svc, log = self.make(elastic_idle_s=0.0)                # idle time passed: the FIFO is what says busy
