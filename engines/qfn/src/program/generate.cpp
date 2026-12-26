@@ -16236,6 +16236,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     return std::min<uint64_t>(strata::core::model_step().window_unified_free(), uregrow_limit);
                 });
             ubroker->add(uarena_ev.get());
+            ubroker->add_slot(saguaro::mem::Where::unified, 0);   // (the arena also gives past the broker: a read's room)
         }
 #endif
         // The request queue: the pressure thread posts, the serve loop drains (the settle for the cards,
