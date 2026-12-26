@@ -21,6 +21,7 @@
 // The card reads stay out of this module: the relief path device-syncs before it discards (P125z2), and a fake
 // card's copies are immediate - the fence's job is the CPU lanes, which is what runs here.
 #include "saguaro_qfn/core/expert_source.hpp"
+#include "saguaro_qfn/core/foresight_swap.hpp"
 #include "saguaro_qfn/kernels/cpu/expert.hpp"
 #include "saguaro_qfn/kernels/cpu/expert_layout.hpp"
 
@@ -38,6 +39,7 @@
 
 #if defined(__linux__)
 #include <sys/mman.h>
+#include <sys/resource.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -555,6 +557,44 @@ void test_take_back_after_a_timeout() {
     std::printf("relief_fence_test: the take-back after a timed-out relief kept the pages\n");
 }
 
+// The ring copies only from the registered share, which this fixture has none of: the same source, said to be pinned.
+struct PinnedView : FileExpertSource {
+    FileExpertSource& s;
+    explicit PinnedView(FileExpertSource& src) : s(src) {}
+    bool pinned(int64_t, int64_t) const override { return true; }
+    const uint8_t* blob(int64_t l, int64_t e) override { return s.blob(l, e); }
+};
+
+// 10b) An idle prefetch ring: its copy has landed and nobody asked for the slot, so its hold still stands. The relief
+// drops it instead of waiting for it.
+void test_landed_ring_copy_is_no_reader() {
+    Fixture f;
+    if (!f.open("ring")) return;
+    std::string err;
+    strata::core::ForesightSwap ring;
+    check(ring.init(1, kLayers, kExperts, {0}, {0}, err), "ring: init " + err);
+    f.src.set_foresight_swap(&ring);
+    PinnedView view(f.src);
+    ring.note_miss(&view, 0, 0);
+    check(ring.copies == 1, "ring: a copy was queued");
+    while (!ring.slot[0].issued.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    check(f.src.relieve_ram_floor(kAll, 0) > 0, "ring: the relief gave the RAM back");
+    unsigned long long ptr = 0;
+    check(ring.take(0, 0, ptr) && reads_as((const uint8_t*) (uintptr_t) ptr, f.truth[0]), "ring: the slot still serves");
+    f.src.set_foresight_swap(nullptr);
+    f.src.close();
+    std::printf("relief_fence_test: a landed ring copy did not hold off the relief\n");
+}
+
+// From here on no page can be locked (a user without the ulimit): the OS refuses to discard a locked page, which hides
+// a discard under a live place.
+void no_page_locks() {
+#if defined(__linux__)
+    const rlimit none{0, 0};
+    check(::setrlimit(RLIMIT_MEMLOCK, &none) == 0, "the lock limit is lowered");
+#endif
+}
+
 // 11) A take-back while a relief waits for a reader: a place it made live again is not discarded under.
 void test_take_back_beside_a_waiting_relief() {
     Fixture f;
@@ -638,6 +678,8 @@ int main() {
     test_next_relief_frees_the_held_pages();
     test_timeouts_do_not_pile_up();
     test_take_back_after_a_timeout();
+    test_landed_ring_copy_is_no_reader();
+    no_page_locks();
     test_take_back_beside_a_waiting_relief();
     test_slow_reader_storm();
     std::printf("relief_fence_test: %d checks passed\n", checks);
