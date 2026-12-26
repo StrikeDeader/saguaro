@@ -222,8 +222,9 @@ uint64_t RamStore::free_left() {
     std::lock_guard<std::mutex> lk(mu_);
     uint64_t gave = 0, quiet = 0, busy = ~uint64_t{0};
     for (Place& p : places_) {
-        if (p.state != Place::leaving || p.hidden == 0 || p.hidden >= busy) continue;
-        if (p.hidden > quiet) {
+        const bool empty = p.state == Place::empty && !in_pinned(p);   // (nobody finds an empty place)
+        if (!empty && (p.state != Place::leaving || p.hidden >= busy)) continue;
+        if (!empty && p.hidden > quiet) {
             if (!fence_.wait_quiet(p.hidden, 0)) { busy = p.hidden; continue; }
             quiet = p.hidden;
         }
@@ -268,7 +269,7 @@ uint64_t RamStore::can_give() const {
     std::lock_guard<std::mutex> lk(mu_);
     uint64_t can = 0;
     for (const Place& p : places_)
-        if (p.state == Place::leaving || (p.state == Place::live && !in_pinned(p))) can += p.span;
+        if (p.state == Place::leaving || ((p.state == Place::live || p.state == Place::empty) && !in_pinned(p))) can += p.span;
     return can;
 }
 

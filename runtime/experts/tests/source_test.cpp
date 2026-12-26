@@ -413,6 +413,29 @@ static void left_behind(const ExpertLayout& x) {
     }
 }
 
+// a take-back whose read fails holds pages with nothing in them: the next give-way frees them
+static void failed_take_back(const ExpertLayout& x) {
+    Rig g;
+    RamStore s(x, g.hm);
+    std::string err;
+    std::atomic<bool> stop{false}, broken{false};
+    RamOptions r;
+    r.budget = 1ull << 30;
+    CHECK(s.load(all_ranked(), r, [&](const int32_t*, const int32_t*, uint8_t* const*, size_t, std::string& e) {
+        if (broken) e = "broken";
+        return !broken;
+    }, stop, err));
+    const uint64_t full = s.bytes(), can = s.can_give();
+    const uint64_t one = s.give_way(1);
+    CHECK(one > 0 && can == full && s.can_give() == full - one);
+    broken = true;
+    (void) s.take_back(one, err);
+    CHECK(err == "broken" && s.bytes() == full - one && g.noted(mem::Owner::experts) == full && s.can_give() == full);
+    CHECK(s.give_way(1) == one && s.bytes() == full - one && g.noted(mem::Owner::experts) == full - one);
+    broken = false;
+    CHECK(s.take_back(one, err) == one && s.bytes() == full);
+}
+
 static void swaps(const ExpertLayout& x) {
     Rig g;
     TieredSource s(x, g.hm);
@@ -551,6 +574,7 @@ int main() {
     stops(x);
     give_and_take(x);
     left_behind(x);
+    failed_take_back(x);
     swaps(x);
     copy_beside_give(x);
     busy(x);
