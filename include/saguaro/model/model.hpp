@@ -451,6 +451,10 @@ public:
     // answers the call and keeps its own backend (the default).
     virtual void set_gpu(bool gpu) { (void) gpu; }
 
+    // The memory the encoder keeps between encodes goes back; the next encode loads it again.  The encoder thread
+    // calls it between encodes: at once where chats were parked for the last one, else after a short idle time.
+    virtual void release() {}
+
     // The card the encodes run on, as this process numbers it: the one the plan books the loan on.  Told once,
     // before the first encode.  A tower inside the host's own process keeps its own device (the default).
     virtual void set_device(int dev) { (void) dev; }

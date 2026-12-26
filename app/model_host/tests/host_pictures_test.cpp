@@ -51,6 +51,7 @@ int g_fail = 0;
         }                                                                            \
     } while (0)
 const char* g_seat = "";
+double g_pic_idle_s = 10;
 
 struct Rec : sched::Events {
     struct S {
@@ -126,6 +127,7 @@ struct Rig {
         hc.stuck_ms = stuck_ms;
         hc.head_dev = mem->device_backed() ? 0 : -1;
         hc.vision_dev = vision_dev;
+        hc.pic_idle_s = g_pic_idle_s;
         hc.pic_cache_cap = pic_cache_cap;
         hc.vision_file = vision_file;
         loop = std::make_unique<sched::HostLoop>(*model, spec, *store, *mem, hc, ev);
@@ -763,6 +765,50 @@ void cases(bool device) {
         r.submit(1, pic_prompt(prompt_of(34, 8), 4, prompt_of(35, 4)), 5, blob);
         r.run();
         CHECK(r.ev.s[1].error.find("the picture is refused") != std::string::npos);
+        std::filesystem::remove(blob);
+    }
+
+    {   // the encoder's memory goes back before the chats parked for it do
+        Rig r(device, "toy-pic", 2, 0);
+        toy::SyntheticTower* t = r.tower();
+        r.submit(0, prompt_of(31, 12), 6);
+        r.run();
+        conv::Record* idle_rec = r.store->records().front();
+        t->plans = {{true, r.store->device_bytes(*idle_rec)}};
+        t->release_held = true;
+        const std::string blob = tmp_name("release-parked");
+        write_img1(blob, {solid(8, 61)});
+        const auto prompt = pic_prompt(prompt_of(32, 8), 4, prompt_of(33, 4));
+        r.submit(1, prompt, 5, blob);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (t->releases == 0 && std::chrono::steady_clock::now() < until) {
+            r.loop->step();
+            std::this_thread::yield();
+        }
+        CHECK(t->releases == 1);
+        for (int i = 0; i < 100; ++i) r.loop->step();
+        CHECK(idle_rec->tier == conv::Tier::host);
+        t->release_held = false;
+        r.run();
+        CHECK(idle_rec->tier == conv::Tier::device);
+        CHECK(r.ev.s[1].error.empty() && r.ev.s[1].toks == toy::toy_greedy(prompt, 5));
+        std::filesystem::remove(blob);
+    }
+
+    {   // nothing parked: it goes back once no picture came for pic_idle_s, and once only
+        g_pic_idle_s = 0.05;
+        Rig r(device, "toy-pic", 2, 0);
+        g_pic_idle_s = 10;
+        toy::SyntheticTower* t = r.tower();
+        const std::string blob = tmp_name("release-idle");
+        write_img1(blob, {solid(8, 61)});
+        r.submit(0, pic_prompt(prompt_of(32, 8), 4, prompt_of(33, 4)), 5, blob);
+        r.run();
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (t->releases == 0 && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        CHECK(t->releases == 1);
         std::filesystem::remove(blob);
     }
 

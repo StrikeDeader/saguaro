@@ -83,6 +83,7 @@ struct HostConfig {
     std::function<void()> on_quiet;   // the host's own quiet point before the family's (book as used: take_back)
     std::string vision_file;          // the picture encoder's file (the mmproj): part of every picture's cache key
                                       // (mmproj-reserve-142 step 2; empty: the key is the picture alone)
+    double pic_idle_s = 10;           // the picture encoder's memory goes back after this long without an encode
     int pic_cache_cap = 64;           // the picture-encoding cache's entries (QFN's Vision cap, serve/qfn_engine.py):
                                       // host RAM, oldest out; 0: every request encodes again
 };

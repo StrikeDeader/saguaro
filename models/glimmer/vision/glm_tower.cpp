@@ -25,10 +25,17 @@ GlimmerTower::GlimmerTower(const Config& cfg) : cfg_(cfg) {
         throw std::runtime_error("glimmer: the vision tower's mmproj is not configured");
     if (!fs::is_regular_file(cfg_.mmproj, ec))
         throw std::runtime_error("glimmer: the mmproj " + cfg_.mmproj + " is not a file");
+    weights_ = fs::file_size(cfg_.mmproj, ec);
+    if (ec) weights_ = 0;
     proc_ = std::make_unique<VisionProc>();
 }
 
 GlimmerTower::~GlimmerTower() {
+    std::lock_guard lk(mu_);
+    stop_locked();
+}
+
+void GlimmerTower::release() {
     std::lock_guard lk(mu_);
     stop_locked();
 }
@@ -48,11 +55,12 @@ saguaro::model::vision::PlacePlan GlimmerTower::place(const saguaro::model::visi
     // park then the encode (the loop parks park_bytes on its own thread before the encode starts); else
     // the CPU (the CPU program, nothing parked).
     saguaro::model::vision::PlacePlan plan;
-    if (f.free_vram >= f.loan) {
+    const uint64_t all = running_gpu_ ? 0 : f.loan + weights_;
+    if (f.free_vram >= all) {
         plan.gpu = true;
         return plan;
     }
-    const uint64_t need = f.loan - f.free_vram;
+    const uint64_t need = all - f.free_vram;
     if (f.parkable >= need && f.host_ram >= need) {
         plan.gpu = true;
         plan.park_bytes = need;
@@ -115,7 +123,7 @@ bool GlimmerTower::ensure_running(std::string& err) {
         return false;
     }
     started_ = true;
-    running_gpu_ = want_gpu_;   // (step 5) the program now runs at the backend the place told
+    running_gpu_ = want_gpu_.load();   // (step 5) the program now runs at the backend the place told
     on_gpu_ = want_gpu_;
     return true;
 }

@@ -1131,11 +1131,19 @@ bool HostLoop::pic_turn() {
 }
 
 void HostLoop::encode_loop() {
+    bool loaded = false;   // an encode ran since the encoder's memory went back
     for (;;) {
         std::shared_ptr<PicJob> job;
         {
             std::unique_lock lk(enc_mu_);
-            enc_cv_.wait(lk, [this] { return enc_quit_ || !enc_queue_.empty(); });
+            const auto due = [this] { return enc_quit_ || !enc_queue_.empty(); };
+            if (!loaded) enc_cv_.wait(lk, due);
+            else if (!enc_cv_.wait_for(lk, std::chrono::duration<double>(cfg_.pic_idle_s), due)) {
+                lk.unlock();
+                tower_->release();
+                loaded = false;
+                continue;
+            }
             if (enc_quit_) return;
             job = enc_queue_.front();
             enc_queue_.pop_front();
@@ -1153,6 +1161,11 @@ void HostLoop::encode_loop() {
         const bool ok = cfg_.pic_cache_cap > 0
                             ? encode_cached(job, err)
                             : tower_ && run_tower(*job, job->blob, job->out, err);
+        loaded = tower_ != nullptr;
+        if (loaded && !job->parked.empty()) {   // the parked chats come back next: the encoder's memory goes first
+            tower_->release();
+            loaded = false;
+        }
         if (job->abandoned.load()) {   // the row ended mid-encode: its file goes, its answer is nobody's
             std::error_code ec;
             std::filesystem::remove(std::filesystem::path(job->out), ec);

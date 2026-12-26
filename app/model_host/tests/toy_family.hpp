@@ -23,6 +23,8 @@
 
 #include "saguaro/model/model.hpp"
 
+#include <chrono>
+#include <thread>
 #include <mutex>
 #include <deque>
 #include <atomic>
@@ -71,6 +73,10 @@ public:
     saguaro::model::vision::PlacePlan place(const saguaro::model::vision::PlaceFacts& f) const override;
     // the backend the loop told (the tests read it: the loop's pic_place calls set_gpu before pic_start)
     void set_device(int dev) override { device = dev; }
+    void release() override {
+        ++releases;
+        while (release_held) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     void set_gpu(bool gpu) override {
         last_gpu_ = gpu;
         ++gpu_calls_;
@@ -92,6 +98,8 @@ public:
     int device = -1;             // the card the loop named
     mutable std::deque<saguaro::model::vision::PlacePlan> plans;   // ... or one after the other, first
     mutable int places = 0;
+    std::atomic<int> releases{0};
+    std::atomic<bool> release_held{false};  // the test holds a release until it lets go
     std::atomic<bool> fail_on_gpu{false};   // an encode told the card fails
     std::vector<bool> ran_on_gpu() const {  // where each encode was told to run as it began
         std::lock_guard lk(mu_);
