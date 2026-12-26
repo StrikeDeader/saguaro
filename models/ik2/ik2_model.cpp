@@ -22,6 +22,17 @@ Status Ik2Model::bind(const BindInput&) {
     ::ik2::host::Config c;
     c.model = cfg_.pack, c.ctx = (int) ctx_, c.chunk = kChunk, c.tp = tp_;
     std::string err;
+    const ModelSpec s = describe(geo_, cfg_);
+    c.keep = (size_t) host_keep(s, 0, ctx_);
+    if (tp_ == 1) {
+        if (!cfg_.cache_slots.empty() && cfg_.cache_slots[0] >= 0 && s.placement && !s.placement->devices.empty())
+            c.cache_gb = (double) cfg_.cache_slots[0] * (double) s.placement->devices[0].cache_slot_bytes / 1073741824.0;
+        c.experts = [this](std::vector<::ik2::host::HostLayer>& out, std::string& why) {
+            if (!experts_.open(cfg_.pack, geo_, why)) return false;
+            out = experts_.layers();
+            return true;
+        };
+    }
     if (!::ik2::host::load(c, err)) return Status::fail("ik2: " + err);
     bound_ = true;
     return {};

@@ -5,7 +5,10 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <set>
 
 using namespace saguaro::model;
@@ -66,6 +69,40 @@ static void check_views(const fam::Geometry& g, const ModelSpec& s, int tp, int6
     expect(fam::visit_states(g, tp, ctx, KvView{pv}, 1, err).empty() && has(err, "card"), "a part on another card is refused");
 }
 
+// the experts in RAM: each one's bytes are the file's, in the slot's order; too little RAM is said, not taken
+static void check_experts(const std::string& path, const fam::Geometry& g) {
+    std::string err;
+    fam::HostExperts h;
+    const bool opened = h.open(path, g, err);
+    expect(opened, err.c_str());
+    if ((int) h.layers().size() != g.c.n_layer) return expect(false, "a layer each");
+    std::ifstream in(path, std::ios::binary);
+    const std::vector<char> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto src = saguaro::artifact::GgufSource::create(path, err);
+    bool same = true, pages = true;
+    uint64_t bytes = 0;
+    for (int l = 0; l < g.c.n_layer; ++l) {
+        const auto& x = h.layers()[(size_t) l];
+        pages = pages && (uintptr_t) x.base % 4096 == 0 && x.stride % 4096 == 0 && x.stride >= x.bytes;
+        size_t at = 0;
+        for (const char* role : {"gate_up", "down"})
+            for (const auto& t : src->tensors()) {
+                if (t.name != "blk." + std::to_string(l) + ".ffn_" + role + "_exps.weight") continue;
+                const size_t one = (size_t) fam::tensor_bytes(t) / g.c.E;
+                for (int e = 0; e < g.c.E; ++e)
+                    same = same && !std::memcmp(x.base + (size_t) e * x.stride + at, file.data() + t.offset + (size_t) e * one, one);
+                at += one;
+            }
+        expect(at == x.bytes, "an expert's bytes are its tensors' parts");
+        bytes += x.bytes * (size_t) g.c.E;
+    }
+    expect(same, "every expert's bytes are the file's");
+    expect(pages, "the layers start on whole pages");
+    expect(bytes == g.expert_bytes, "all the experts");
+    fam::HostExperts small;
+    expect(!small.open(path, g, err, [] { return uint64_t(1000); }) && has(err, "GiB of RAM"), "too little RAM is refused by name");
+}
+
 int main() {
     ::unsetenv("SAGUARO_IK2_KV");
     std::string err;
@@ -73,7 +110,8 @@ int main() {
     ik2_synth::write_model(path, err);
     expect(err.empty(), "the synthetic model is written");
     fam::Geometry g;
-    expect(fam::read_geometry(path, g, err), err.c_str());
+    const bool read = fam::read_geometry(path, g, err);
+    expect(read, err.c_str());
     expect(g.c.n_layer == 4 && g.c.n_visit == 6 && g.c.n_pass == 2, "4 layers, 6 visits");
     expect(g.visit_layer == std::vector<int>({0, 1, 2, 3, 2, 3}), "the core's layers twice");
     expect(g.n_full == 3 && g.n_slide == 3, "3 full and 3 sliding visits");
@@ -92,7 +130,15 @@ int main() {
     expect(s.state[0].bytes_per_cell == 2 * 3 * 32 * 2 && s.state[0].blocks == 6, "kv_global: FP16 K and V of 3 visits");
     expect(s.state[1].fixed_bytes == 2ull * 3 * (16 + 2048) * 32 * 2, "kv_ring: window + chunk rows of 3 visits");
     expect(s.state[2].fixed_bytes == 6ull * 3 * (2 * 32 + 2 * 64) * 4, "conv_hist: every visit's four histories");
-    expect(s.placement->devices[0].weight_bytes == g.dense_bytes + g.expert_bytes, "the card holds the whole model");
+    const DevicePlace& d0 = s.placement->devices[0];
+    expect(d0.weight_bytes == g.dense_bytes && d0.cache_slots == 4 * 3, "one card: the dense weights, the experts as a cache");
+    expect((uint64_t) d0.cache_slots * d0.cache_slot_bytes >= g.expert_bytes && d0.host_bytes == 0, "the slots hold them all");
+    cfg.topology.devices.resize(1);
+    cfg.topology.devices[0].id = 0, cfg.topology.devices[0].vram_bytes = 1 << 20;
+    expect(f->describe(cfg).placement->devices[0].host_bytes >= g.expert_bytes, "a small card: the experts' RAM is in the plan");
+    cfg.topology.devices[0].vram_bytes = 1ull << 40;
+    expect(f->describe(cfg).placement->devices[0].host_bytes == 0, "a large one takes no RAM");
+    cfg.topology = {};
     expect(s.placement->logits_dev == 0 && s.caps.drafts.empty() && !s.caps.images && !s.caps.kv_host_tier, "nothing unfinished is declared");
     check_views(g, s, 1, 4096, 100);
 
@@ -119,6 +165,7 @@ int main() {
     expect(f->describe(cfg).placement->layout == "none", "an unknown layout is refused");
     cfg.layout.clear(), cfg.devices = {1};
     expect(has(f->describe(cfg).placement->notes.at(0), "VISIBLE"), "a card past the first: by the visible-devices setting");
+    check_experts(path, g);
     cfg.devices = {0}, cfg.parallel = 2;
     expect(has(f->factory(cfg)->bind({}).message, "--parallel 1"), "two chats are refused by name");
     cfg.parallel = 1;

@@ -5,6 +5,7 @@
 #include "saguaro/model/model.hpp"
 #include "src/ik2/ik2_host.hpp"
 
+#include "ik2_experts.hpp"
 #include "ik2_spec.hpp"
 
 #include <memory>
@@ -39,6 +40,7 @@ private:
     int tp_ = 1;
     int64_t ctx_ = 0;
     bool bound_ = false;
+    HostExperts experts_;   // filled only when the card does not hold them all; outlives the engine's thread's use of it
     const std::atomic<bool>* stop_ = nullptr;
 };
 

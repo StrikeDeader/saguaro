@@ -26,6 +26,7 @@ namespace saguaro::model::ik2 {
 inline constexpr const char* kFamily = "ik2";
 inline constexpr int kChunk = 2048;          // the engine's --chunk default
 inline constexpr int kPartsPerMember = 3;    // kv_global, kv_ring, conv_hist
+inline constexpr uint64_t kRamHeadroom = 2ull << 30;   // the RAM left to the system beside the experts
 inline constexpr uint64_t kReserve = 3ull << 29;   // the room the engine keeps beside weights at load (ik2_main.cu)
 
 struct Geometry {
@@ -33,6 +34,7 @@ struct Geometry {
     std::string architecture, name;
     int64_t trained_context = 0;
     uint64_t dense_bytes = 0, expert_bytes = 0;
+    uint64_t expert_max = 0;                 // the largest expert (gate, up and down)
     std::string dense_quant, expert_quant;
     std::vector<int> visit_layer;            // [n_visit]: the layer a visit runs
     int n_full = 0, n_slide = 0;             // the visits by kind
@@ -55,6 +57,7 @@ inline bool read_geometry(const std::string& pack, Geometry& g, std::string& err
     auto src = artifact::GgufSource::create(pack, err);
     if (!src) return false;
     uint64_t dense_max = 0, exp_max = 0;
+    std::vector<uint64_t> layer((size_t) g.c.n_layer, 0);
     for (const artifact::TensorRef& t : src->tensors()) {
         const uint64_t b = tensor_bytes(t);
         if (!b) {
@@ -64,6 +67,8 @@ inline bool read_geometry(const std::string& pack, Geometry& g, std::string& err
         if (t.name == "token_embd.weight") continue;   // (host memory)
         const bool ex = t.name.find("_exps.weight") != std::string::npos;
         (ex ? g.expert_bytes : g.dense_bytes) += b;
+        if (ex)
+            if (const int l = std::atoi(t.name.c_str() + 4); l >= 0 && l < g.c.n_layer) layer[(size_t) l] += b;   // blk.<l>.
         if (b > (ex ? exp_max : dense_max)) (ex ? exp_max : dense_max) = b, (ex ? g.expert_quant : g.dense_quant) = t.type_name;
         if (t.name == "output.weight" && !t.shape.empty()) {
             uint64_t n = 1;
@@ -75,6 +80,7 @@ inline bool read_geometry(const std::string& pack, Geometry& g, std::string& err
         err = pack + " has no routed experts or no output head of its vocabulary";
         return false;
     }
+    g.expert_max = *std::max_element(layer.begin(), layer.end()) / (uint64_t) g.c.E;
     const auto* a = f.get("general.architecture");
     g.architecture = a->str;
     const auto* nm = f.get("general.name");
@@ -137,6 +143,19 @@ inline uint64_t work_bytes(const Geometry& g, int64_t ctx, int tp) {
     return b;
 }
 
+// The VRAM card `dev` keeps for the host's own allocations: one conversation's state at the full context, the room its
+// growth copies through, two rows of logits and the host's margin (host_plan.hpp card_demand's terms).
+inline uint64_t host_keep(const ModelSpec& s, int dev, int64_t ctx) {
+    uint64_t b = 2 * (uint64_t) s.info.vocab * 4 + (256ull << 20), grow = 0;
+    for (const StatePart& p : s.state) {
+        if (p.dev != dev) continue;
+        const uint64_t full = p.fixed_bytes + p.bytes_per_cell * (uint64_t) ctx;
+        b += full + (2ull << 20);
+        if (p.bytes_per_cell) grow = std::max(grow, (full + 1) / 2);
+    }
+    return b + grow;
+}
+
 inline ModelSpec empty_spec() {
     ModelSpec s;
     s.info.family = kFamily;
@@ -189,9 +208,19 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
         d.dev = m;
         d.role = tp > 1 ? "tp " + std::to_string(m) + "/" + std::to_string(tp) : "whole model";
         d.layers = LayerRange{0, c.n_layer};
-        d.weight_bytes = g.dense_bytes + g.expert_bytes / (uint64_t) tp;   // (the engine's own count: the dense whole)
+        d.weight_bytes = g.dense_bytes + (tp > 1 ? g.expert_bytes / (uint64_t) tp : 0);   // (the dense counted whole)
+        if (tp == 1) {   // one card: the experts as a cache, all of them where they fit
+            d.cache_slot_bytes = (g.expert_max + 255) / 256 * 256;
+            d.cache_slots = (int64_t) c.n_layer * c.E;
+            d.cache_min_slots = c.E;
+        }
         d.scratch_bytes = 256ull << 20;                                    // cuBLAS, the kernels' code, a token's graph
         d.work_bytes = std::max(work_bytes(g, ctx, tp), kReserve - d.scratch_bytes);
+        // (a card that cannot hold them all reads the others from RAM, and the RAM then holds every one)
+        for (const auto& f : cfg.topology.devices)
+            if (tp == 1 && f.id == 0 && f.vram_bytes && f.vram_bytes < g.dense_bytes + g.expert_bytes + d.work_bytes +
+                                                                        d.scratch_bytes + host_keep(s, 0, ctx))
+                d.host_bytes = g.expert_bytes + (uint64_t) (c.n_layer * c.E) * 4096;   // (each in whole pages)
         p.devices.push_back(d);
     }
     if (why.empty()) p.logits_dev = 0;
