@@ -20950,17 +20950,23 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // Resuming from a checkpoint prefix is not a continuation: `next` may diverge just past it
                 // (a shared opening), and the K/V cut then drops the held tail beyond the checkpoint.  Persist
                 // whenever `next` does not continue (tokens and pictures) what the slot holds; persist_slot's own wanted /
-                // already-saved checks still skip a save that is not needed.  A failed save aborts the
-                // admission (as the fast lane's does) instead of cutting an unsaved conversation.
+                // already-saved checks still skip a save that is not needed.  An engine too busy to save makes the
+                // request wait; a save that failed does not (slot_take_after_save).
                 if (sl.cached && !sl.active && !continues) {
                     if (!pipe_drain()) return AdmEnd::fatal;
                     if (saved.serial != 0) conversations.guard(saved.serial);   // (it must not make room for this one)
-                    if (!persist_slot(b, false, next, false, "another conversation takes the slot", true, false, false,
-                                      false, nullptr, nullptr, &j.imgs)) {
-                        if (saved.serial != 0) conversations.unguard();
-                        return no_room("the slot's old conversation could not be saved; it stays");
-                    }
+                    bool busy = false;
+                    const bool ok = persist_slot(b, false, next, false, "another conversation takes the slot", true, false,
+                                                 false, false, nullptr, &busy, &j.imgs);
                     if (saved.serial != 0) conversations.unguard();
+                    const strata::program::SlotTake take = strata::program::slot_take_after_save(ok, busy);
+                    if (take == strata::program::SlotTake::wait) {
+                        room_ram = room_later = true;
+                        return no_room("the engine is busy with the slot's old conversation, which is not saved yet");
+                    }
+                    if (take == strata::program::SlotTake::go_unsaved)
+                        std::fprintf(stderr, "saguaro batch: slot %d: its old conversation (%zu tokens) goes unsaved, the new one "
+                                             "runs; the old one is read again if it comes back\n", b, sl.ids.size());
                 }
             }
             // SAGUARO_ELASTIC_SLOTS: the slot backed for the whole prompt before the read writes it; when the budget is short,
