@@ -1,12 +1,11 @@
-// models/qfn/qfn_engine.hpp - the QFN engine's library load entry (qfn-host-u1a-143, unit 1a; the seat
-// models/qfn/qfn_model.hpp's bind() waits for): generate.cpp's main() argv -> settings -> env resolution
-// (the old :1868-:3721) moved verbatim into QfnEngine::load() (models/qfn/qfn_engine.cpp), and main()
-// keeps the seat - it calls load() and rebinds the locals the rest of it reads to the LoadState.
+// models/qfn/qfn_engine.hpp - the load half of the QFN engine's main(), as a library entry (docs/design/QFN-ON-HOST.md,
+// unit 1).  QfnEngine::load() runs the steps in main()'s old order; each step is main()'s own text, moved
+// (tools/qfn_host_move_proof.py compares every line).  main() calls load() and binds the locals it still reads to the
+// LoadState under their old names.
 //
-// THE STATE (the plan's rule: the later sub-units' needs go into ONE struct with named members, not
-// globals): QfnEngine owns the LoadState - one struct, named members, no globals; 1b-1e add their needs
-// (geometry, weights, sessions, expert tiers) here as named members.  1a fills the argv/settings/env
-// half; bind()/decode() keep refusing (qfn_model.cpp is untouched until 1e).
+// QfnEngine owns the LoadState.  A member is one of main()'s locals: made at the point its declaration stood (the
+// std::optional ones by emplace() there, so a default that reads the environment reads it when it did) and destroyed
+// in the reverse of the declaration order, after everything main() itself still holds.
 #pragma once
 
 #include "saguaro_qfn/config/options.hpp"
@@ -58,8 +57,7 @@
 namespace saguaro::model::qfn {
 
 // The solo reply's pinned-ahead cells (SAGUARO_KV_HOST_ELASTIC): the moved span declared it as a main()
-// constexpr; the serve loop reads it far past the span, so the constant rides here and main()'s seat
-// re-exports it.
+// constexpr; the serve loop reads it far past the span, so the constant is here.
 inline constexpr int64_t kSoloPinAhead = 32768;
 
 /// Layer split across GPUs: a later stage on its own device, with its own copy of the dense weights, a session, an
@@ -120,9 +118,7 @@ struct HostReliefScope {
     ~HostReliefScope() { strata::core::set_host_relief(nullptr); }
 };
 
-// The load's state: every main()-local the argv/settings/env resolution produces that the rest of main()
-// (and 1b-1e's spans) still reads.  Named members, not globals - QfnEngine owns it (the owner, per the
-// plan; one line, as the plan asks).
+// The load's state (see the top of the file).
 struct LoadState {
     bool args_done = false;                // load_args() ran to its end
     bool graphs_done = false;              // load_graphs() ran to its end

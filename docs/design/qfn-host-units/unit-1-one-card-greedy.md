@@ -26,11 +26,14 @@ alone, today's path still the default:
 
 | Sub-unit | Span | Moved |
 |---|---|---|
-| 1a | `:1868-~3700` (~1,832) | argv/settings/env resolution into the `load()` entry skeleton |
-| 1b | `~3700-~5179` (~1,479) | geometry → `WeightTable::load` (PLE :4442, dense :4784-5179, head before cache :6408) |
-| 1c | `:5179-6478` (~1,299) | session carve + stage sessions |
-| 1d | `:6478-~7900` (~1,422) | CPU pool (:6478), R4 slot storage (:7210) |
-| 1e | `~7900-9134` (~1,234) | expert fill (:7912), hit path (:8426), graph capture (:8549) → `CudaStep::window_init` / `Verifier` bind (`step_cuda.hpp`'s `Bind`) |
+| 1a (moved) | `:1869-3721` (1,853) | `load_args()`: arguments, settings, environment |
+| 1b (moved) | `:3722-5178` (1,457) | `load_weights()`: geometry, `WeightTable::load`, PLE, the stages' dense weights, the split search |
+| 1c (moved) | `:5179-6477` (1,299) | `load_sessions()`: the session carve, the batch slots, the drafters, the native head |
+| 1d (moved) | `:6478-7911` (1,434) | `load_tiers()`: the expert sources, the CPU pool, the expert cache's sizing |
+| 1e-1 (moved) | `:7912-9132` (1,221) | `load_graphs()`: the expert fill, the hit path, the graph capture, the token path |
+| 1e-2 (open) | no span | behaviour, behind the switch: the spec's weights sized from the table, `CudaStep::window_init`, `bind()`, `decode()` |
+
+1e is split because moving and changing code do not share a commit: 1e-1 is extraction, 1e-2 is the behaviour below.
 
 `main()` keeps argv/settings parsing and calls `QfnEngine::load()`; fill points
 stay where they are (the M1/M2 read-once-static lesson: moving a fill point

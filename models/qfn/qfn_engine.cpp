@@ -1,19 +1,7 @@
-// models/qfn/qfn_engine.cpp - the QFN engine's library load entry (qfn-host-u1a-143, unit 1a): generate.cpp's
-// main() argv -> settings -> env resolution (the old :1868-:3721) moved here verbatim, block for block, in
-// the same order - the order of side effects and every read of a setting stay where they were (the M1/M2
-// read-once-static lesson: a setting read at another time is a changed behaviour).  main() keeps the seat:
-// it calls QfnEngine::load() and rebinds the locals the rest of it reads to the LoadState (the seat is at
-// the head of generate.cpp's main()).
-//
-// WHAT MOVED WITH IT (verbatim, same guards): the three pre-main helpers only the moved span calls
-// (hip_stamp_copies, prime_hw_queues, the two fatal-signal handlers) and a SplitDrive stub carrying the one
-// constant the span reads (kMax).  The helpers the span calls that generate.cpp still calls after the span
-// (usage, the facts probes, the plan helpers) stay defined in generate.cpp, in the named namespace
-// strata::program::load - the declarations ride below (the P4 re-export pattern, in reverse: the declaration
-// here, the definition there, the re-exports stand where the blocks stood).
-//
-// CPU-side note: this file is the engine's load entry - it is compiled into the strata (saguaro-qfn) target
-// beside generate.cpp, CUDA / HIP / Metal alike (engines/qfn/cmake/qfn_host_sources.cmake's one list).
+// models/qfn/qfn_engine.cpp - QfnEngine::load(): generate.cpp's main() from its first line to the serve loop, moved word
+// for word in five steps (load_args .. load_graphs; qfn_engine.hpp says how a local becomes state).  Compiled into
+// saguaro-qfn beside generate.cpp on every backend (engines/qfn/cmake/qfn_host_sources.cmake).  The helpers both files
+// call stay in generate.cpp, in strata::program::load, and are declared below.
 
 #include "qfn_engine.hpp"
 
