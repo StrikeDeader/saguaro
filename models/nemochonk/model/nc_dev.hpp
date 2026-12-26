@@ -28,6 +28,46 @@ struct Switches {
 Switches& switches();
 bool mem_log();   // NEMOCHONK_MEM=1: what the plan books and what bind takes, item by item
 void settle(const std::vector<int>& devs);   // once, before the first plan or load
+
+// A card's capabilities for the speed switches (nc_dev.cpp fills one from the runtime; pure, so the
+// CPU test pins the gate without a card - docs/nc-speed-paths-inventory.md).  The key is the card's
+// capability, never a product name: CUDA major*10+minor (75, 61), HIP gcn key (1201 for gfx1201).
+struct CardCaps {
+    bool cuda = false;
+    bool hip = false;
+    bool fake = false;         // gpu::fake: host pointers behind the device API
+    int arch = 0;
+    bool moe_read_lib = false; // the CUDA-only nemochonk_moe_read library is in this build
+};
+enum class SpeedPath { kStep, kPicks, kMoeRead, kGdpScan, kReadTc, kMmvq };
+// Whether this card's build has the path's code and the card can run it.  STEP and READ_TC need
+// CUDA sm_75+ tensor cores (attn_tc.cuh's mma / ldmatrix, __CUDA_ARCH__ >= 750); PICKS and
+// MOE_READ need the CUDA MMQ library; GDP_SCAN and MMVQ run on CUDA and HIP (MMVQ's IL kernels are
+// CUDA-only, but the route falls back to the multi-column kernels on HIP).
+inline bool speed_path_runnable(SpeedPath p, const CardCaps& c) noexcept {
+    switch (p) {
+        case SpeedPath::kStep: case SpeedPath::kReadTc: return c.cuda && c.arch >= 75;
+        case SpeedPath::kPicks: case SpeedPath::kMoeRead: return c.cuda && c.moe_read_lib;
+        case SpeedPath::kGdpScan: case SpeedPath::kMmvq: return c.cuda || c.hip;
+    }
+    return false;
+}
+inline bool speed_path_runnable_on_all(SpeedPath p, const std::vector<CardCaps>& cards) {
+    if (cards.empty()) return false;
+    for (const CardCaps& c : cards)
+        if (!speed_path_runnable(p, c)) return false;
+    return true;
+}
+inline bool step_runnable_on_all(int mode, const std::vector<CardCaps>& cards) {
+    return mode <= 0 || speed_path_runnable_on_all(SpeedPath::kStep, cards);
+}
+// The unset (-1) default's measured set: every named card is CUDA sm_75.  Unmeasured ships off.
+inline bool measured_cards(const std::vector<CardCaps>& cards) {
+    if (cards.empty()) return false;
+    for (const CardCaps& c : cards)
+        if (!c.cuda || c.arch != 75) return false;
+    return true;
+}
 // a profile's group names: the launches after mark(n) are n's (tests/speed_ab_main.cpp sets the hook)
 extern void (*mark_hook)(const char*);
 inline void mark(const char* n) {

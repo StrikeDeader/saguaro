@@ -469,28 +469,66 @@ bool mem_log() {
     }();
     return on;
 }
-static int generation(int d) {
+static CardCaps card_caps(int d) {
 #if NEMOCHONK_MODEL_GPU && !NEMOCHONK_MODEL_FAKE
     cudaDeviceProp p{};
-    if (cudaGetDeviceProperties(&p, d) == cudaSuccess) return p.major * 10 + p.minor;
-    cudaGetLastError();
+    if (cudaGetDeviceProperties(&p, d) != cudaSuccess) {
+        cudaGetLastError();
+        return CardCaps{};   // a card that will not answer: nothing but the plain way is safe
+    }
+    CardCaps c;
+#if defined(__HIPCC__)
+    c.hip = true;
+    if (std::strncmp(p.gcnArchName, "gfx1201", 7) == 0) c.arch = 1201;
+#else
+    c.cuda = true;
+    c.arch = p.major * 10 + p.minor;
 #endif
+#if defined(NEMOCHONK_MOE_READ) && NEMOCHONK_MOE_READ
+    c.moe_read_lib = true;
+#endif
+    return c;
+#elif NEMOCHONK_MODEL_GPU && NEMOCHONK_MODEL_FAKE
+    CardCaps c;
+    c.fake = true;
+    return c;
+#else
     (void) d;
-    return 0;
+    return CardCaps{};
+#endif
 }
 void settle(const std::vector<int>& devs) {
     Switches& s = switches();
-    bool open = false;
-    for (int v : {s.moe_read, s.gdp_scan, s.read_tc, s.picks, s.mmvq, s.step}) open |= v < 0;
-    if (!open || devs.empty()) {
+    if (devs.empty()) {   // no card named yet (describe() before bind): decide nothing, bind will
         moe::pick_wide() = s.picks != 0;
         return;
     }
-    bool measured = true;
-    for (int d : devs) measured &= generation(d) == 75;
-    for (int* v : {&s.moe_read, &s.gdp_scan, &s.read_tc, &s.picks, &s.mmvq})
-        if (*v < 0) *v = measured;
-    if (s.step < 0) s.step = measured ? 2 : 0;
+    std::vector<CardCaps> cards;
+    for (int d : devs) cards.push_back(card_caps(d));
+    const bool measured = measured_cards(cards);   // the unset default: on only where measured
+    // A path a build / card cannot run is impossible to switch on, by name or by hand: an explicit
+    // request is forced off with one log line, never left to fall back silently or to trap.
+    auto gate = [&](const char* env, int* v, SpeedPath p, const char* need) {
+        if (*v < 0) {
+            *v = measured ? 1 : 0;
+        } else if (*v > 0 && !speed_path_runnable_on_all(p, cards)) {
+            std::fprintf(stderr, "[nemochonk] %s requested but this build/card cannot run it (%s) - off\n", env, need);
+            *v = 0;
+        }
+    };
+    gate("NEMOCHONK_MOE_READ", &s.moe_read, SpeedPath::kMoeRead, "CUDA build with the MMQ library");
+    gate("NEMOCHONK_GDP_SCAN", &s.gdp_scan, SpeedPath::kGdpScan, "a CUDA or HIP build");
+    gate("NEMOCHONK_READ_TC", &s.read_tc, SpeedPath::kReadTc, "CUDA sm_75+ tensor cores");
+    gate("NEMOCHONK_PICKS", &s.picks, SpeedPath::kPicks, "CUDA build with the MMQ library");
+    gate("NEMOCHONK_MMVQ", &s.mmvq, SpeedPath::kMmvq, "a CUDA or HIP build");
+    if (s.step < 0) {
+        s.step = measured ? 2 : 0;
+    } else if (s.step > 0 && !step_runnable_on_all(s.step, cards)) {
+        std::fprintf(stderr, "[nemochonk] NEMOCHONK_STEP=%s requested but this build/card cannot run it "
+                            "(CUDA sm_75+ tensor cores) - off\n",
+                     s.step == 1 ? "eager" : "recorded");
+        s.step = 0;
+    }
     moe::pick_wide() = s.picks != 0;
 }
 
