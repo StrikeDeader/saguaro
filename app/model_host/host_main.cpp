@@ -963,6 +963,10 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     if (memory->device_backed() && !memory->unified()) sc.card_floor = 128u << 20;
     // the conversations held in host RAM (parked + host tiers) within the plan's host room (F8)
     if (hp.per_card && memory->device_backed() && mp.host_capacity > 0) sc.keep_bytes = mp.host_capacity;
+    // (less the experts a family copies into that RAM itself, when all of them fit there)
+    if (spec.placement && mp.expert_ssd == 0 && mp.host_capacity > mp.expert_ram && sc.keep_bytes > 0)
+        for (const sm::DevicePlace& d : spec.placement->devices)
+            if (d.cache_rest_in_ram) { sc.keep_bytes = mp.host_capacity - mp.expert_ram; break; }
     // book as used (QFN's give-way against its resident budget): each card's state budget is what the plan left past
     // its must and the cache at load; a growth past it makes the family's cache give way (the budget grows by what
     // it gave), and at a quiet point a budget the conversations no longer fill is taken back (HostConfig::on_quiet).
