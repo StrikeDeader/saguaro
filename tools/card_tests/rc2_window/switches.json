@@ -7,7 +7,7 @@
   "reload": true,
   "default_arm": "off",
   "default_value": "0",
-  "default_evidence": "models/nemochonk/kernels/mm_il_table.hpp:156"
+  "default_evidence": "models/nemochonk/kernels/mm_il_table.hpp:il_on"
  },
  {
   "model": "nc",
@@ -17,7 +17,7 @@
   "reload": true,
   "default_arm": "off",
   "default_value": "0",
-  "default_evidence": "models/nemochonk/model/nc_model.cpp:1230"
+  "default_evidence": "models/nemochonk/model/nc_model.cpp:gdp_fused_env_on"
  },
  {
   "model": "nc",
@@ -27,7 +27,7 @@
   "reload": true,
   "default_arm": "off",
   "default_value": "snapshot",
-  "default_evidence": "models/nemochonk/model/nc_model.cpp:2456"
+  "default_evidence": "models/nemochonk/model/nc_model.cpp:NcModel::replay_on"
  },
  {
   "model": "gl",
@@ -37,7 +37,7 @@
   "reload": true,
   "default_arm": "on",
   "default_value": "1",
-  "default_evidence": "src/kernels/cuda/glimmer_linear.cu:414"
+  "default_evidence": "src/kernels/cuda/glimmer_linear.cu:glm_mmvq_on"
  },
  {
   "model": "gl",
@@ -47,6 +47,6 @@
   "reload": true,
   "default_arm": "off",
   "default_value": "0",
-  "default_evidence": "models/glimmer/glm_model.cpp:256"
+  "default_evidence": "models/glimmer/glm_model.cpp:fused_tp_switch"
  }
 ]
