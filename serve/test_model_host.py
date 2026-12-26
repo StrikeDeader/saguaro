@@ -545,7 +545,8 @@ class HostServerTest(unittest.TestCase):
     def setUpClass(cls):
         cls.dir = Path(tempfile.mkdtemp())
         cfg = {"engine": "model-host", "exe": TOY, "pack": "toy", "family": "toy", "parallel": 2, "draft": 2,
-               "tokenizer": "bytes", "model_name": "toy-64", "log": str(cls.dir / "engine.log")}
+               "tokenizer": "bytes", "model_name": "toy-64", "max_context": 8192,
+               "log": str(cls.dir / "engine.log")}
         (cls.dir / "cfg.json").write_text(json.dumps(cfg))
         cls.port = free_port()
         env = dict(os.environ, SAGUARO_SERVER_LOG="0")
@@ -629,6 +630,44 @@ class HostServerTest(unittest.TestCase):
         text, _ = ask()
         out, usage = ask(stop=[text[4:7]])
         self.assertLess(len(out), len(text))
+        self.assertGreater((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0, 0, usage)
+
+    def test_a_streamed_two_turn_chat_with_tools_reports_its_reused_tokens(self):
+        # the drain-path book (serve/model_host.py, 37f9e9e0bd): the server leaves at the stop token before the
+        # bdone, so an answer that ends by itself is still booked from the bdone the drain reads - without that book
+        # every streamed two-turn chat with tools reported 0 cached tokens for the turn that ended at a stop.
+        def ask(messages, **kw):
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+            c.request("POST", "/v1/chat/completions", json.dumps(
+                {"model": "toy-64", "messages": messages, "max_tokens": 24, "temperature": 0, "stream": True,
+                 "tools": [{"type": "function", "function": {"name": "t", "description": "",
+                                                            "parameters": {"type": "object", "properties": {}}}}],
+                 "chat_template_kwargs": {"enable_thinking": False}, **kw}),
+                {"Content-Type": "application/json"})
+            r = c.getresponse()
+            self.assertEqual(r.status, 200)
+            text, finish, usage = "", None, None
+            for line in r:
+                line = line.decode().strip()
+                if not line.startswith("data:") or line == "data: [DONE]":
+                    continue
+                d = json.loads(line[5:])
+                for ch in d.get("choices") or ():
+                    dl = ch.get("delta") or {}
+                    text += (dl.get("reasoning_content") or "") + (dl.get("content") or "")
+                    if ch.get("finish_reason"):
+                        finish = ch["finish_reason"]
+                if d.get("usage"):
+                    usage = d["usage"]
+            return text, finish, usage
+        first, _, _ = ask([{"role": "user", "content": "the cached figure"}])
+        second = [{"role": "user", "content": "the cached figure"},
+                  {"role": "assistant", "content": first},
+                  {"role": "user", "content": "and again"}]
+        probe, _, _ = ask(second)                       # the same turn, left to run to its max_tokens
+        out, finish, usage = ask(second, stop=[probe[4:7]])   # the turn ended at a stop, as the drain path sees it
+        self.assertLess(len(out), len(probe))
+        self.assertEqual(finish, "stop")
         self.assertGreater((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0, 0, usage)
 
     def test_chat(self):
