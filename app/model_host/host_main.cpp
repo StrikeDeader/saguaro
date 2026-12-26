@@ -1017,6 +1017,8 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     hc.fixed_draft = a.draft_fixed || !(model->drafter() && model->drafter()->width_by_cost());
     const int best = model->read_chunk();   // known once the weights are bound
     if (const char* v = std::getenv("SAGUARO_STEP_LANES")) hc.lanes = std::atoi(v);   // 1: one step at a time (tests)
+    // the chats a step takes at least before a second one starts beside it (1: one chat a step while lanes are free)
+    if (const char* v = std::getenv("SAGUARO_STEP_GROUP_MIN")) hc.group_min = std::max(1, std::atoi(v));
     if (const char* v = std::getenv("SAGUARO_HOST_WAIT_ON_SHORTFALL"); v && v[0] == '1') {
         hc.wait_on_shortfall = true;
         std::fprintf(stderr, "[host] SAGUARO_HOST_WAIT_ON_SHORTFALL is on: a chat short of memory holds its row and "
