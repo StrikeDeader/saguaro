@@ -3,6 +3,7 @@
 
 #include "ds4/ds4_pack.hpp"
 #include "ds4_model.hpp"
+#include "ds4_startup.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -82,14 +83,19 @@ Status Ds4Model::bind(const BindInput& in) {
     Impl& p = *p_;
     if (!p.why.empty()) return Status::fail(p.why);
     if (p.cfg.tp > 1) return Status::fail("ds4: tensor parallelism is not on the model host yet");
+    // saguaro-ds4's own start-up, at this call: the host's CUDA start is before it, so a CUDA_MODULE_LOADING set here
+    // comes too late (only DS4_MODULE_WARM and DS4_READ_HELP want one, both off)
+    maya::ds4::startup_env();
     maya::ds4::Options o;
     o.pack = p.cfg.pack;
     o.max_context = p.cfg.max_context > 0 ? p.cfg.max_context : p.pack.g.trained_context;
     o.gpus = p.cfg.devices.empty() ? std::vector<int>{0} : p.cfg.devices;
     o.seqs = std::max(1, p.cfg.parallel);
     o.dspark = false, o.lookup = false, o.vision = false;
-    o.profile = p.cfg.pack + "/expert-profile.bin";
+    maya::ds4::startup_profile(o, nullptr);
     o.profile_readonly = true;
+    maya::ds4::startup_arch_defaults();
+    maya::ds4::startup_reserve(o);
     // what the host allocates on the card after this load stays free of experts: every row's fixed parts, the per-cell
     // parts at the context (the plan's figure where there is one) with the largest one's copy while it grows, and
     // the logits window (the rows and a read's own cell)
@@ -115,6 +121,18 @@ Status Ds4Model::bind(const BindInput& in) {
                h.sources[j].ik == p.lay.sources[j].ik;
     if (!same) return Status::fail("ds4: the engine's conversation state is not laid out as the host was told");
     p.engine.set_yield([this] { return p_->stop != nullptr && p_->stop->load(std::memory_order_relaxed); });
+    // the plan's figures against the load's own (the ring's size is the measured link's: its most is what is planned)
+    if (p.spec.placement && !p.spec.placement->devices.empty()) {
+        const DevicePlace& d = p.spec.placement->devices[0];
+        const maya::ds4::Model::HostUse u = p.engine.host_use();
+        const uint64_t used = u.buffers + u.caches;
+        const double mib = 1048576.0;
+        std::fprintf(stderr, "[ds4] planned / loaded: weights %.1f / %.1f MiB, buffers %.1f / %.1f MiB (the ring %.1f of "
+                             "them)%s; experts %.1f GiB on the card, %.1f GiB copied into RAM\n",
+                     (double) d.weight_bytes / mib, (double) u.weights / mib, (double) d.work_bytes / mib, (double) used / mib,
+                     (double) u.ring / mib, used > d.work_bytes + (16u << 20) ? " - MORE than planned (src/ds4/ds4_work_mem.hpp)" : "",
+                     (double) u.experts / mib / 1024, (double) u.ram_experts / mib / 1024);
+    }
     p.bound = true;
     std::fprintf(stderr, "[ds4] on the model host: one card, %d rows, %lld tokens of context, %.1f MiB kept for the "
                          "conversations and the logits; no drafter, no pictures yet\n",
