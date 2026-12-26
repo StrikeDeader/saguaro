@@ -118,7 +118,8 @@ class Picker(unittest.TestCase):
             self.assertIsNone(maya.family_unavailable("hy4", "hip"))   # (G11: the HIP build is there; the 9070 XT card run joined it)
             self.assertIsNone(maya.family_unavailable("ik2", "hip"))
             self.assertIsNone(maya.family_unavailable("hy4", "cuda"))
-            self.assertIn("GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4 and Inkling 2 Mini only", maya.family_unavailable("deepseek", "metal"))
+            self.assertIn("GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4, Inkling 2 Mini and Muse Glimmer 1.5 30B only",
+                          maya.family_unavailable("deepseek", "metal"))
         with patch.object(maya, "WIN", True):   # (1.3.5: saguaro-hy4 is offered on Windows, not yet run there with a card
             self.assertIsNone(maya.family_unavailable("hy4", "cuda"))          #  on a Windows PC; saguaro-ik2 since 1.3.6)
             self.assertIsNone(maya.family_unavailable("hy4", "hip"))

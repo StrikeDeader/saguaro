@@ -2226,7 +2226,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         return check_hip_pc(a, text_only=False, family=family, gguf=gguf)   # (every model the setup takes on AMD reads pictures there)
     if a.backend == "metal":
         if not metal_engine(family):
-            fail(f"Saguaro's Metal engines run GLM-5.3-Flash, {QFN_SHOWN}, {QWEN4} and {IK2_SHOWN} only (no Metal engine for "
+            fail(f"{family_unavailable(family, 'metal')} (no Metal engine for "
                  f"{ds4 and DS4 or mm3 and MM3 or family})",
                  "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
         return check_metal_pc(a, family)
