@@ -18577,6 +18577,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                     }
                     for (int z = 0; z < (int) pround.slot.size(); ++z) {
                         const int b = pround.slot[(size_t) z];
+                        // (every draft_launch is preceded by its draft_need: a previous round's `after` must not
+                        //  stop this one - this fallback's min_p is spec_min_p / 0, never the short mode's low gate)
+                        slot_mtp[(size_t) b]->draft_need((float) o.spec_min_p, plan_limits.mtp_alone, 0);
                         // alone, a draft is made only while the one before it clears --spec-min-p; beside others all at once
                         if (!slot_mtp[(size_t) b]->draft_launch(pround.t[(size_t) z], pround.tok[(size_t) z],
                                                                 pround.p[(size_t) z], pround.a[(size_t) z], cap,
