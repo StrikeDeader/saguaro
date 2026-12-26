@@ -51,6 +51,10 @@ class Docs(unittest.TestCase):
             self.assertRegex(speeds, rf"(about |~){n}\b")
         for n in (HY4F.MEASURED["maya-s"][0], IK2F.MEASURED[1][0], IK2F.MEASURED[2][0]):
             self.assertRegex(PAGES["CHANGELOG.md"], rf"(about |~){n}\b")
+        # Not a straight repoint: the old check also asserted these figures in docs/MODELS.md
+        # and the Inkling two-card figure on its page. The MODELS.md check is dropped because
+        # MODELS.md no longer carries speeds (its sections are now links to the model pages);
+        # the Inkling two-card figure is not on its page, so SPEEDS.md carries it (checked above).
         hy4_page = (ROOT / "docs" / "models" / "hy4-flash.md").read_text(encoding="utf-8")
         self.assertRegex(hy4_page, rf"about {HY4F.MEASURED['maya-s'][0]}\b")
         ik2_page = (ROOT / "docs" / "models" / "inkling-2-mini.md").read_text(encoding="utf-8")
