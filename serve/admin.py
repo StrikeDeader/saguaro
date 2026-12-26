@@ -30,6 +30,7 @@ from pathlib import Path
 from serve import models
 from serve.update import RESTART_EXIT
 
+import config_values as CV  # noqa: E402  (tools/) where a config keeps its context
 import config_names  # noqa: E402  (tools/) the config name family: the delete note's paths (serve.models' import puts tools/ on the path)
 
 
@@ -54,7 +55,7 @@ def set_context(svc, n: int) -> dict:
 
 def _restart_with(svc, n: int):
     if hasattr(svc.engine, "set_context"):
-        svc.engine.stop()
+        (getattr(svc.engine, "stop", None) or svc.engine.close)()   # (the model host's driver has close() alone)
         svc.engine.set_context(n)
         svc.restart_engine()                         # (review H2.2: the card hold first)
     else:                                            # the mock engine: nothing to start
@@ -91,27 +92,17 @@ def _reload(svc, old: int, n: int):
 
 
 def _save_context(svc, n: int):
-    """--max-context in the run config (its other keys as they are), so the next start keeps the new size -
-    and with it --rope-scale on a QFN config past its YaRN origin: the live move synced the driver's
-    command but not this file, and the next start spawns from the file (models.qfn_yarn_follow)."""
+    """The context in the run config (its other keys as they are), so the next start keeps the new size: the place and
+    what goes with it are tools/config_values.py's."""
     if not svc.config_path:
         return
     try:
         p = Path(svc.config_path)
         cfg = json.loads(p.read_text(encoding="utf-8-sig"))
         inst = cfg.setdefault("installer", {})       # (the first change from the page: what the setup wrote first,
-        if "as_set_up" not in inst:                  #  the Models page's Reset - as models.save keeps it)
+        if models.as_set_up(cfg) is None:            #  the Models page's Reset - as models.save keeps it)
             inst["as_set_up"] = models.settings_of(cfg)
-        args = list(cfg.get("args") or [])
-        if "--max-context" in args[:-1]:
-            args[args.index("--max-context") + 1] = str(int(n))
-        elif "--ctx" in args[:-1] and models.family(cfg) == "ling":   # (saguaro-ling's own name for it)
-            args[args.index("--ctx") + 1] = str(int(n))
-        else:
-            args += ["--max-context", str(int(n))]
-        args = models.qfn_yarn_follow(args)          # (a 1M slider move saves --rope-scale 4 with it: saved
-                                                     #  args the saved factor can actually reach)
-        cfg["args"] = args
+        CV.set_context(cfg, n)
         tmp = p.with_name(p.name + ".tmp")
         tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
         os.replace(tmp, p)
