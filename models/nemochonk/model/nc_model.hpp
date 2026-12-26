@@ -197,6 +197,10 @@ public:
     // N1.3's residency (null without NcOptions::residency); refill() at a quiet point (the runtime's step end)
     NcExperts* experts() { return experts_.get(); }
     int refill_experts() { return experts_ ? experts_->refill() : 0; }
+    bool can_capture(int T, int width) const;
+    // the whole-cache drops give_way / take_back / a refill made (the cache is empty while capture is gated off;
+    // the count pins that a move still drops it, switch on or off)
+    uint64_t graph_invalidations() const { return graph_cache_.invalidations(); }
     void quiet() override;
     // several passes a call: the pairs of cards work on neighbouring passes at once
     int read_chunk() const override { return opt_.max_chunk * 4; }
@@ -308,7 +312,6 @@ private:
     // R1); false today - the DSA layer's n0 / position is still a host launch parameter, so a captured graph would
     // bake the first step's n0 and replay it stale (nc_graph.hpp's header and REPORT-nc-speed-graphs.md name the
     // work that unblocks it).  The cache, the key and the invalidation are real and tested (tests/graph_fake_test.cpp).
-    bool can_capture(int T, int width) const;
 
     sm::ModelConfig cfg_;
     NcOptions opt_;

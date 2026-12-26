@@ -583,6 +583,167 @@ int main() {
             CHECK(same(script(m, tok, "EP taken back"), ref), "after take_back: the single-card logits");
         }
 
+        // ---- H1 with SAGUARO_NC_EP_PER_LAYER=1: the same give/take-back through NcModel, switch ON.  The
+        // tiny fixture's one 32-slot chunk holds every card-1 expert, so the chunk touches all 3 layers
+        // here (per-layer vs whole-pair discrimination is the synthetic NcExperts block below); what this
+        // pins is the switch-ON path itself - give_vram's touched-layers loop and ep_on_per_layer's set
+        // check run through NcModel, and the logits are bit for bit the single-card reference after both
+        // moves.  Recorded step: capture is gated off on gpu::fake (can_capture false), so no step is ever
+        // recorded to replay stale; the scripts above run eagerly through the moved placement, and
+        // give_way / take_back still drop the whole graph cache (the invalidations count) - safely, never
+        // a stale replay
+        {
+#if defined(_WIN32)
+            _putenv_s("SAGUARO_NC_EP_PER_LAYER", "1");
+#else
+            setenv("SAGUARO_NC_EP_PER_LAYER", "1", 1);
+#endif
+            NcPlacement p;
+            CHECK(place(costs, row_plan(NcLayout::layer_split, {0, 1}), mangonel(), NcPlaceOpts{}, &p).empty() &&
+                      p.n() == 2 && p.stages[0].handoff == ex::CommKind::Peer,
+                  "EP per-layer: 2 cards over P2P");
+            NcOptions o;
+            o.residency = true;
+            NcModel m(cfg, o, &p);
+            CHECK(m.bind({}).ok, "EP per-layer: bind");
+            NcExperts& X = *m.experts();
+            CHECK(X.ep_per_layer(), "EP per-layer: the switch was read at build");
+            auto n_ep = [&] {
+                int n = 0;
+                for (size_t li = 0; li < X.n_layers(); ++li) n += X.ep((int) li);
+                return n;
+            };
+            auto all_in = [&] {
+                bool all = true;
+                for (size_t li = 0; li < X.n_layers(); ++li) all &= X.layer_resident((int) li);
+                return all;
+            };
+            auto homes = [&] {
+                std::vector<int> v;
+                for (size_t li = 0; li < X.n_layers(); ++li)
+                    for (size_t e = 0; e < X.layer((int) li).n; ++e) v.push_back(X.dev_of((int) li, (int) e));
+                return v;
+            };
+            CHECK(!m.can_capture(1, 1), "EP per-layer: capture gated off, no recorded step to go stale");
+            CHECK(n_ep() > 0 && all_in(), "EP per-layer: EP on at bind, every expert resident (%d EP layers)", n_ep());
+            CHECK(same(script(m, tok, "EP per-layer"), ref), "EP per-layer: the single-card logits");
+            const std::vector<int> home = homes();
+            const uint64_t up0 = X.stats().uploads;
+            const uint64_t inv0 = m.graph_invalidations();
+            const uint64_t gave = m.give_way(1, X.slot_bytes(1));
+            CHECK(gave > 0, "EP per-layer: card 1 gave a chunk");
+            CHECK(X.stats().uploads == up0, "EP per-layer: the give-way copies no expert (%llu uploads inside it)",
+                  (unsigned long long) (X.stats().uploads - up0));
+            CHECK(n_ep() == 0, "EP per-layer: the one chunk touches every layer, EP off (%d EP layers left)", n_ep());
+            for (size_t li = 0; li < X.n_layers(); ++li)
+                for (size_t e = 0; e < X.layer((int) li).n; ++e)
+                    CHECK(X.dev_of((int) li, (int) e) == X.layer((int) li).dev, "EP per-layer: layer %zu expert %zu back to its owner", li, e);
+            CHECK(m.graph_invalidations() > inv0, "EP per-layer: give_way dropped the whole graph cache");
+            CHECK(same(script(m, tok, "EP per-layer given way"), ref), "EP per-layer, after the give-way: the single-card logits");
+            CHECK(m.refill_experts() > 0 && X.stats().uploads > up0, "EP per-layer: quiet()'s refill fills the owners' slots");
+            CHECK(same(script(m, tok, "EP per-layer given way, refilled"), ref), "EP per-layer, after the refill: the single-card logits");
+            const uint64_t inv1 = m.graph_invalidations();
+            const uint64_t took = m.take_back(1, gave + (64ull << 20));
+            for (int i = 0; i < 64 && m.refill_experts() > 0; ++i) {}
+            CHECK(m.graph_invalidations() > inv1, "EP per-layer: take_back dropped the whole graph cache");
+            CHECK(took > 0 && n_ep() > 0 && all_in(), "EP per-layer: take_back: EP on again, every expert resident (%d EP layers)", n_ep());
+            CHECK(homes() == home, "EP per-layer: take_back: the load's split, not one by the use counted meanwhile");
+            CHECK(same(script(m, tok, "EP per-layer taken back"), ref), "EP per-layer, after take_back: the single-card logits");
+#if defined(_WIN32)
+            _putenv_s("SAGUARO_NC_EP_PER_LAYER", "");
+#else
+            unsetenv("SAGUARO_NC_EP_PER_LAYER");
+#endif
+        }
+
+        // ---- per-layer EP (ELASTIC-HOST-PLAN §4, step 5), at NcExperts over gpu::fake: the tiny
+        // fixture has only 3 MoE layers, so one 32-slot chunk touches all of them there; 32 synthetic
+        // layers (4 experts each, half on the far card) give a chunk that touches some layers only.
+        // SAGUARO_NC_EP_PER_LAYER=1: the given chunk turns EP off only for the layers it evicted - the
+        // rest keep their partner and their homes; the chunk comes back and every layer is paired
+        // again, on the load's by-number split.  Logits bit for bit through NcModel with the switch ON
+        // is pinned by the H1 block above it (give/take-back, switch on); this block pins which
+        // layers go off and come back.  No recorded step is exercised here: capture is gated off on
+        // gpu::fake, so NcModel::give_way / take_back drop the whole graph cache - safely, never a
+        // stale replay (that block pins the drop's count); keeping an untouched layer's graph is
+        // step 6's scoped invalidation (graph_fake_test pins the drop)
+        {
+#if defined(_WIN32)
+            _putenv_s("SAGUARO_NC_EP_PER_LAYER", "1");
+#else
+            setenv("SAGUARO_NC_EP_PER_LAYER", "1", 1);
+#endif
+            constexpr int kLayers = 32, kN = 4, kE = 64;   // 64 B up + 64 B down per expert
+            std::vector<std::vector<uint8_t>> ups((size_t) kLayers, std::vector<uint8_t>((size_t) kN * kE)),
+                                               dns((size_t) kLayers, std::vector<uint8_t>((size_t) kN * kE));
+            for (int li = 0; li < kLayers; ++li)
+                for (int e = 0; e < kN; ++e) {
+                    ups[(size_t) li][(size_t) e * kE + 1] = (uint8_t) (li + 1);
+                    dns[(size_t) li][(size_t) e * kE + 1] = (uint8_t) (li + 1);
+                }
+            NcExperts X;
+            for (int li = 0; li < kLayers; ++li) {
+                NcExperts::Layer L;
+                L.block = li, L.dev = li % 2, L.n = (size_t) kN, L.up_e = (size_t) kE, L.down_e = (size_t) kE;
+                L.map_up = ups[(size_t) li].data(), L.map_down = dns[(size_t) li].data();
+                L.far_dev = 1 - L.dev;
+                X.add_layer(L);
+            }
+            ResidencyOpts ro;
+            ro.vram_experts = -1, ro.ram_experts = 0;
+            X.build(ro, "");
+            auto n_ep = [&] {
+                int n = 0;
+                for (size_t li = 0; li < X.n_layers(); ++li) n += X.ep((int) li);
+                return n;
+            };
+            auto all_in = [&] {
+                bool all = true;
+                for (size_t li = 0; li < X.n_layers(); ++li) all &= X.layer_resident((int) li);
+                return all;
+            };
+            auto homes = [&] {
+                std::vector<int> v;
+                for (size_t li = 0; li < X.n_layers(); ++li)
+                    for (size_t e = 0; e < X.layer((int) li).n; ++e) v.push_back(X.dev_of((int) li, (int) e));
+                return v;
+            };
+            CHECK(X.n_layers() == (size_t) kLayers && n_ep() == kLayers && all_in() && X.all_resident(),
+                  "EP per layer: %d EP layers, every expert resident at build", kLayers);
+            CHECK(X.live_slots(1) >= 2 * kExpertChunk, "EP per layer: card 1 has two chunks to give from (%lld slots)",
+                  (long long) X.live_slots(1));
+            const std::vector<int> home = homes();
+            const size_t gave = X.give_vram(1, X.slot_bytes(1));   // exactly one 32-slot chunk
+            CHECK(gave == X.slot_bytes(1) * (size_t) kExpertChunk, "EP per layer: one chunk given (%zu bytes)", gave);
+            CHECK(n_ep() > 0 && n_ep() < kLayers,
+                  "EP per layer: one chunk turns off only the layers it touched (%d of %d EP layers left)", n_ep(), kLayers);
+            size_t hi = 0;
+            for (size_t li = 0; li < X.n_layers(); ++li) {
+                if (X.ep((int) li))   // kept EP: every expert keeps its card, far experts included
+                    for (size_t e = 0; e < X.layer((int) li).n; ++e)
+                        CHECK(X.dev_of((int) li, (int) e) == home[hi + e],
+                              "EP per layer: untouched layer %zu expert %zu keeps its partner", li, e);
+                else   // off: every expert back to its owner (the far ones evicted, the rest resident there)
+                    for (size_t e = 0; e < X.layer((int) li).n; ++e)
+                        CHECK(X.dev_of((int) li, (int) e) == X.layer((int) li).dev,
+                              "EP per layer: layer %zu expert %zu back to its owner", li, e);
+                hi += X.layer((int) li).n;
+            }
+            // the given chunk back: ep_on_per_layer brings the off layers back as soon as their
+            // by-number split fits the slots allocated now (no layer comes back short of resident)
+            const size_t took = X.take_vram(1, gave);
+            CHECK(took == gave, "EP per layer: the chunk came back (%zu bytes)", took);
+            CHECK(X.refill() >= 0, "EP per layer: refill runs after the take-back");
+            CHECK(n_ep() == kLayers && all_in(),
+                  "EP per layer: every layer re-paired, every expert resident (%d of %d)", n_ep(), kLayers);
+            CHECK(homes() == home, "EP per layer: the load's split, by number (speed2), not by use");
+#if defined(_WIN32)
+            _putenv_s("SAGUARO_NC_EP_PER_LAYER", "");
+#else
+            unsetenv("SAGUARO_NC_EP_PER_LAYER");
+#endif
+        }
+
         // ---- DS4_EP's share (PLAN-nc-speed-ep part 3): NEMOCHONK_EP_SHARE caps the partner's pool - at
         // 0.25 the far card holds a quarter of each EP layer's experts, by number (nc_ep.hpp's
         // ep_select_pool), and the combine is still the single card's

@@ -2964,8 +2964,10 @@ uint64_t NcModel::give_way(int dev, uint64_t bytes) {
     const int64_t w_next = sw ? std::min<int64_t>(kStreamCap, std::max<int64_t>(sw->second, short_now + kExpertChunk)) : 0;
     const uint64_t widen = sw && w_next > sw->second ? (uint64_t) (w_next - sw->second) * 2 * sb + 2 * (2ull << 20) : 0;
     const size_t got = experts_->give_vram(dev, (size_t) ((bytes + widen + booked - 1) / booked * sb));
-    // give_vram turns the pair's EP off when the card goes short (NcExperts::ep_off) and moves experts: the captured
-    // graphs are stale and re-capture on the next step (PLAN-nc-speed-graphs step 3)
+    // give_vram turns EP off (NcExperts::ep_off, or per layer under SAGUARO_NC_EP_PER_LAYER) and moves
+    // experts: the captured graphs are stale and re-capture on the next step (PLAN-nc-speed-graphs step 3).
+    // The drop is whole-cache even when only one layer moved - safe, never a stale replay; keeping an
+    // untouched layer's graph is step 6's scoped invalidation, not this step's.
     if (got) graph_cache_.invalidate();
     const uint64_t gave = got / sb * booked;
     if (!sw || !got) return gave;
@@ -2991,8 +2993,9 @@ uint64_t NcModel::take_back(int dev, uint64_t bytes) {
         if (x.first == dev) base = x.second;
     const uint64_t widened = sw && sw->second > base ? (uint64_t) (sw->second - base) * 2 * sb : 0;
     const size_t got = experts_->take_vram(dev, (size_t) ((bytes + widened) / booked * sb));
-    // take_vram turns the pair's EP back on once both pools hold every expert again (NcExperts::ep_on) and moves
-    // experts: the captured graphs are stale and re-capture on the next step (PLAN-nc-speed-graphs step 3)
+    // take_vram turns EP back on (NcExperts::ep_on; per layer under SAGUARO_NC_EP_PER_LAYER, a layer as
+    // soon as its own split fits) and moves experts: the captured graphs are stale and re-capture on the
+    // next step (PLAN-nc-speed-graphs step 3; the drop is whole-cache, as in give_way above)
     if (got) graph_cache_.invalidate();
     uint64_t took = got / sb * booked;
     if (sw && got) {
