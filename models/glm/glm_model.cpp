@@ -26,6 +26,10 @@ Status GlmModel::bind(const BindInput&) {
 }
 Status GlmModel::prefill(const SeqView&, std::span<const int32_t>, ReadCtx&) { return Status::fail("glm: not bound"); }
 Status GlmModel::decode(const Step&, StepOut&) { return Status::fail("glm: not bound"); }
+int GlmModel::lanes() const { return 1; }
+Status GlmModel::begin(int, const Step&, StepOut&) { return Status::fail("glm: not bound"); }
+bool GlmModel::landed(int) { return true; }
+Status GlmModel::finish(int) { return {}; }
 uint64_t GlmModel::give_way(int, uint64_t) { return 0; }
 uint64_t GlmModel::take_back(int, uint64_t) { return 0; }
 int GlmModel::read_chunk() const { return 0; }
@@ -39,13 +43,13 @@ struct GlmModel::Impl {
     ModelSpec spec;
     std::unique_ptr<maya::core::Glm5Model> engine;   // null: not bound
 
-    // The row's regions on every card, bound in the engine.
-    Status enter(const SeqView& row) {
+    // The row's regions on every card.
+    Status regions(const SeqView& row, std::vector<maya::core::Glm5Model::HostState>& parts) const {
         const std::span<const PartView> v = row.kv.parts;
         if (v.size() != spec.state.size())
             return Status::fail("glm: the call carries " + std::to_string(v.size()) + " state parts, the model has " +
                                 std::to_string(spec.state.size()));
-        std::vector<maya::core::Glm5Model::HostState> parts;
+        parts.clear();
         for (const Card& c : cards) {
             maya::core::Glm5Model::HostState s;
             const PartRegion& f = v[(size_t) c.part_rings].vram;
@@ -62,12 +66,17 @@ struct GlmModel::Impl {
             }
             parts.push_back(s);
         }
+        return {};
+    }
+    Status enter(const SeqView& row) {
+        std::vector<maya::core::Glm5Model::HostState> parts;
+        if (Status st = regions(row, parts); !st.ok) return st;
         std::string err;
         return engine->host_bind(parts, row.pos, err) ? Status{} : Status::fail(err);
     }
-    Status leave(Status st, bool read) {
+    Status leave(Status st) {
         std::string err;
-        const bool ok = engine->host_unbind(st.ok, read, err);
+        const bool ok = engine->host_unbind(st.ok, err);
         return st.ok && !ok ? Status::fail(err) : st;
     }
     // One forward; its last position's logits to `dst` (null: nowhere).
@@ -123,7 +132,16 @@ Status GlmModel::bind(const BindInput&) {
         if (i > 0) bounds.push_back(c.l0);
     }
     auto engine = std::make_unique<maya::core::Glm5Model>();
-    engine->host_mode(pool);
+    // the RAM tier the plan counted; SAGUARO_GLM_RAM_GB is the engine's own to read
+    std::vector<uint64_t> ram;
+    if (std::getenv("SAGUARO_GLM_RAM_GB") == nullptr) {
+        const uint64_t free_ram = maya::platform::host_ram_available_bytes().value_or(0);
+        if (free_ram > 0) {
+            share_ram_tier(m.pack, m.cards, ram_tier_bytes(m.pack, m.cards, context_of(m.pack.geometry, m.cfg.max_context), free_ram));
+            for (const Card& c : m.cards) ram.push_back(c.ram);
+        }
+    }
+    engine->host_mode(pool, ram, m.cfg.parallel);
     const int64_t ctx = context_of(m.pack.geometry, m.cfg.max_context);
     if (ctx % m.pack.geometry.idx_kpool != 0)
         return Status::fail("glm: a context of " + std::to_string(ctx) + " tokens is not a multiple of the indexer's group (" +
@@ -143,8 +161,8 @@ Status GlmModel::bind(const BindInput&) {
     }
     if (!same) return Status::fail("glm: the engine's state layout is not the one the family declares");
     m.engine = std::move(engine);
-    std::fprintf(stderr, "glm host: %zu card(s), %lld tokens a conversation at most, drafts off, reads of %d tokens\n",
-                 m.cards.size(), (long long) ctx, m.engine->prefill_chunk());
+    std::fprintf(stderr, "glm host: %zu card(s), %lld tokens a conversation at most, drafts off, reads of %d tokens, %d step(s) under way at once\n",
+                 m.cards.size(), (long long) ctx, m.engine->prefill_chunk(), m.engine->host_lanes());
     return {};
 }
 
@@ -171,10 +189,12 @@ Status GlmModel::prefill(const SeqView& row, std::span<const int32_t> chunk, Rea
         if (!tokens.empty()) st = m.read(tokens, last);
         if (st.ok) st = m.run({last}, dst, ctx.logits->where);
     }
-    return m.leave(std::move(st), true);
+    return m.leave(std::move(st));
 }
 
-Status GlmModel::decode(const Step& step, StepOut& out) {
+int GlmModel::lanes() const { return p_->engine ? p_->engine->host_lanes() : 1; }
+
+Status GlmModel::begin(int lane, const Step& step, StepOut& out) {
     Impl& m = *p_;
     if (m.engine == nullptr) return Status::fail("glm: not bound");
     const size_t n = step.rows.size();
@@ -184,12 +204,27 @@ Status GlmModel::decode(const Step& step, StepOut& out) {
     if (out.logits.rows == nullptr || out.logits.vocab != (int) V || out.logits.width != 1 || out.logits.n_rows < (int) n)
         return Status::fail("glm: the step's logits window does not hold " + std::to_string(n) + " rows of " +
                             std::to_string(V));
+    std::vector<maya::core::Glm5Model::HostRow> rows(n);
     for (size_t i = 0; i < n; ++i) {
-        if (Status st = m.enter(step.rows[i]); !st.ok) return st;
-        Status st = m.leave(m.run({step.tokens[i]}, const_cast<float*>(out.logits.rows) + i * V, out.logits.where), false);
-        if (!st.ok) return st;
+        if (Status st = m.regions(step.rows[i], rows[i].parts); !st.ok) return st;
+        rows[i].pos = step.rows[i].pos;
+        rows[i].token = step.tokens[i];
+        rows[i].logits = const_cast<float*>(out.logits.rows) + i * V;
     }
-    return {};
+    std::string err;
+    return m.engine->host_begin(lane, rows, out.logits.where == sample::Where::kDevice, err) ? Status{} : Status::fail(err);
+}
+
+bool GlmModel::landed(int lane) { return p_->engine == nullptr || p_->engine->host_landed(lane); }
+
+Status GlmModel::finish(int lane) {
+    std::string err;
+    return p_->engine == nullptr || p_->engine->host_finish(lane, err) ? Status{} : Status::fail(err);
+}
+
+Status GlmModel::decode(const Step& step, StepOut& out) {
+    Status st = begin(0, step, out);
+    return st.ok ? finish(0) : st;
 }
 
 uint64_t GlmModel::give_way(int dev, uint64_t bytes) { return p_->engine ? p_->engine->host_give(dev, bytes) : 0; }

@@ -154,6 +154,31 @@ int main() {
         CHECK(s.placement->devices[0].cache_slot_bytes == 1088 && s.placement->devices[2].cache_slots == 3 * 16);
         CHECK(s.placement->logits_dev == 1);
     }
+    {   // the experts' copy in RAM, counted on the cards' host lines and shared as their experts are
+        const uint64_t all = 16 * (2 * 1088ull + 3 * 2176ull);
+        std::vector<gs::Card> cards;
+        CHECK(gs::place(cfg, p, cards).empty() && cards.size() == 3);
+        setenv("SAGUARO_GLM_RAM_GB", "100", 1);
+        const ModelSpec s = gs::describe_config(cfg);
+        uint64_t sum = 0;
+        for (const DevicePlace& d : s.placement->devices) sum += d.host_bytes;
+        CHECK(sum == all);   // (never more than there is)
+        CHECK(s.placement->devices[0].host_bytes == 16 * 1088ull && s.placement->devices[2].host_bytes == 3 * 16 * 2176ull);
+        unsetenv("SAGUARO_GLM_RAM_GB");
+        uint64_t chat = 0;
+        for (const gs::Card& c : cards) chat += c.fixed + 32768ull * (uint64_t) c.dsa * (64 + 16);
+        const uint64_t head = 6ull << 30;
+        CHECK(gs::ram_tier_bytes(p, cards, 32768, head + chat + 5000) == 5000);
+        CHECK(gs::ram_tier_bytes(p, cards, 32768, head) == 0 && gs::ram_tier_bytes(p, cards, 32768, 1ull << 40) == all);
+        // several chats: the batched step's activations, and with the grouped experts each further row's miss slots
+        const uint64_t one = cards[2].work;
+        ModelConfig c2 = cfg;
+        c2.parallel = 4;
+        CHECK(gs::place(c2, p, cards).empty() && cards[2].work == one + gs::kStepRowsWork);
+        setenv("SAGUARO_GLM_GROUP_EXPERTS", "1", 1);
+        CHECK(gs::place(c2, p, cards).empty() && cards[2].work == one + gs::kStepRowsWork + 3 * 8 * 2176);
+        unsetenv("SAGUARO_GLM_GROUP_EXPERTS");
+    }
     cfg.layout = "1,2";   // the middle card has a KDA layer alone: no per-cell parts
     CHECK(gs::describe_config(cfg).state.size() == 2 * 3 + 1);
     {

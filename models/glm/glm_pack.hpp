@@ -8,6 +8,7 @@
 
 #include "saguaro/core/glm_pack_index.hpp"
 #include "saguaro/core/glm_split_devices.hpp"
+#include "saguaro/platform/host_ram.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -144,12 +145,15 @@ inline constexpr uint64_t kCardOther = 512ull << 20, kCardLate = 448ull << 20;
 inline constexpr int kScratchSlots = 8;     // the misses' scratch, whole experts (glm_fast_path.cu: 8 x sstride)
 inline constexpr int kFloorSlots = 3 + 2;   // the slots a layer keeps past a route's experts (gf::kSpares + 2)
 inline constexpr int kIndexRing = 8192 + 64;   // the indexer rings' positions (load_pack's ik_ring_)
+inline constexpr int kStepRows = 8;            // the rows one batched step takes (Glm5Model::rows_max)
+inline constexpr uint64_t kStepRowsWork = 32ull << 20;   // ... their activations on a card (rows_alloc: ~1 MB a row, and slack)
 inline constexpr uint64_t kStateMark = 64;     // Glm5Model::kHostMarkBytes
 
 struct Card {
     int dev = 0, l0 = 0, l1 = 0;
     int moe = 0, dsa = 0;               // its layers with experts, its DSA layers (a run each in the per-cell parts)
     uint64_t weights = 0, work = 0, slot = 0, fixed = 0;
+    uint64_t ram = 0;                   // its share of the experts' copy in RAM
     int part_kv = -1, part_index = -1, part_rings = -1;   // its parts in ModelSpec::state
 };
 
@@ -223,10 +227,45 @@ inline std::string place(const ModelConfig& cfg, const Pack& p, std::vector<Card
         // the two activation arenas (rows of the widths below, the indexer's scores), and the misses' scratch
         c.work = kScratchSlots * c.slot + kCardOther + (uint64_t) (ctx / g.idx_kpool) * 8 + (uint64_t) g.vocab * 8 +
                  (16ull << 20);
+        if (cfg.parallel > 1) {
+            c.work += kStepRowsWork;
+            const char* ge = std::getenv("SAGUARO_GLM_GROUP_EXPERTS");   // (each further row's own 8 miss slots)
+            if (ge != nullptr && std::atoi(ge) != 0)
+                c.work += (uint64_t) (std::min(cfg.parallel, kStepRows) - 1) * kScratchSlots * c.slot;
+        }
         c.fixed = fixed_bytes(g, c.l0, c.l1, ctx);
         cards.push_back(c);
     }
     return {};
+}
+
+// The experts' copy in RAM (the engine's RAM tier, pinned), bytes: SAGUARO_GLM_RAM_GB; else what is free now less the
+// engine's headroom and one whole chat, which may be parked there. Never more than all experts. The free RAM leaves ZFS's
+// cache out: on such a machine name the size.
+inline uint64_t ram_tier_bytes(const Pack& p, const std::vector<Card>& cards, int64_t ctx, uint64_t free_ram) {
+    const Geometry& g = p.geometry;
+    uint64_t all = 0, chat = 0;
+    for (uint64_t s : p.stride) all += s * (uint64_t) g.n_experts;
+    for (const Card& c : cards) chat += c.fixed + (uint64_t) ctx * (uint64_t) c.dsa * (kv_row_bytes(g) + pool_row_bytes(g));
+    if (const char* v = std::getenv("SAGUARO_GLM_RAM_GB"))
+        return std::min(all, (uint64_t) (std::max(0.0, std::atof(v)) * 1073741824.0));
+    double head = 6.0;
+    if (const char* v = std::getenv("SAGUARO_GLM_RAM_HEADROOM_GB")) head = std::max(0.0, std::atof(v));
+    const uint64_t keep = (uint64_t) (head * 1073741824.0) + chat;
+    return std::min(all, free_ram > keep ? free_ram - keep : 0);
+}
+
+// The tier shared out over the cards, as their experts' bytes are (the last card takes the rounding).
+inline void share_ram_tier(const Pack& p, std::vector<Card>& cards, uint64_t tier) {
+    double all = 0;
+    for (uint64_t s : p.stride) all += (double) s;
+    uint64_t left = tier;
+    for (size_t i = 0; i < cards.size(); ++i) {
+        double own = 0;
+        for (int il = cards[i].l0; il < cards[i].l1; ++il) own += (double) p.stride[(size_t) il];
+        cards[i].ram = i + 1 == cards.size() || all <= 0 ? left : std::min(left, (uint64_t) ((double) tier * own / all));
+        left -= cards[i].ram;
+    }
 }
 
 // The spec the host serves from: describe()'s with each card's state parts, the per-card report, and only the
@@ -266,14 +305,17 @@ inline ModelSpec describe_placed(const Pack& p, std::vector<Card>& cards) {
         d.weight_bytes = c.weights;
         d.work_bytes = c.work;
         d.scratch_bytes = kCardLate;
+        d.host_bytes = c.ram;
         d.cache_slot_bytes = c.slot;
         d.cache_slots = (int64_t) c.moe * g.n_experts;
         d.cache_min_slots = (int64_t) c.moe * (g.experts_per_token + kFloorSlots);
         pl.devices.push_back(d);
     }
     pl.logits_dev = cards.back().dev;
-    pl.notes.push_back("the experts past the cards' slots come from the engine's own RAM tier (SAGUARO_GLM_RAM_GB) and the "
-                       "pack's file; the plan's RAM line does not count that tier");
+    uint64_t ram = 0;
+    for (const Card& c : cards) ram += c.ram;
+    pl.notes.push_back("the experts past the cards' slots: up to " + std::to_string(ram >> 30) + " GiB of them in RAM" +
+                       (std::getenv("SAGUARO_GLM_RAM_GB") ? " (SAGUARO_GLM_RAM_GB)" : "") + ", the others from the pack's file");
     s.placement = pl;
     return s;
 }
@@ -285,6 +327,8 @@ inline ModelSpec describe_config(const ModelConfig& cfg) {
     std::string why;
     if (read_pack(cfg.pack, p, why)) {
         if (why = place(cfg, p, cards); why.empty()) {
+            const int64_t ctx = context_of(p.geometry, cfg.max_context);
+            share_ram_tier(p, cards, ram_tier_bytes(p, cards, ctx, maya::platform::host_ram_available_bytes().value_or(0)));
             ModelSpec s = describe_placed(p, cards);
             if (cfg.topology.devices.size() == cards.size())
                 for (size_t i = 0; i < cards.size(); ++i) s.placement->devices[i].numa = cfg.topology.devices[i].numa_node;
