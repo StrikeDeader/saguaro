@@ -965,6 +965,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     hc.root_min = a.root_min;
     hc.decode_share = a.decode_share >= 0 ? a.decode_share : model->reads_beside() ? 1 : 0;
     hc.save_delay_s = a.save_delay;
+    hc.vision_file = a.mmproj;   // (the picture cache's key part: another mmproj never reuses these rows)
     hc.max_draft = a.draft;
     hc.fixed_draft = a.draft_fixed || !(model->drafter() && model->drafter()->width_by_cost());
     const int best = model->read_chunk();   // known once the weights are bound

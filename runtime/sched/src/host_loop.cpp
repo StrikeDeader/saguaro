@@ -52,6 +52,111 @@ std::string done_line(int slot, const char* why, int64_t produced, int64_t accep
 int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+
+// ---- the picture cache's file helpers (mmproj-reserve-142 step 2) ----------------------------------------------
+// One IMG1 picture: its header and its pixels (the host reads them to hash the picture; the tower reads
+// the blob itself).
+struct Img1Picture {
+    Img1Header head;
+    std::vector<uint8_t> rgb;
+};
+
+// A blob's pictures, headers and pixels.  False with `err`: not IMG1 (img1_headers' words) or the pixels short.
+bool read_img1_pictures(const std::string& path, std::vector<Img1Picture>& out, std::string& err) {
+    std::vector<Img1Header> heads;
+    if (!img1_headers(path, heads, err)) return false;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        err = "the picture file cannot be opened: " + path;
+        return false;
+    }
+    struct Close {
+        FILE* f;
+        ~Close() { std::fclose(f); }
+    } close{f};
+    long off = 8;   // magic + count
+    out.clear();
+    for (const Img1Header& h : heads) {
+        off += 16;
+        Img1Picture p;
+        p.head = h;
+        p.rgb.resize((size_t) h.width * (size_t) h.height * 3);
+        if (!p.rgb.empty() && (std::fseek(f, off, SEEK_SET) != 0 || std::fread(p.rgb.data(), 1, p.rgb.size(), f) != p.rgb.size())) {
+            err = "not an IMG1 picture file (pixels)";
+            return false;
+        }
+        off += (long) p.rgb.size();
+        out.push_back(std::move(p));
+    }
+    return true;
+}
+
+// The FNV-1a fold (runtime/conv/src/store.cpp's fnv, runtime/artifact's fnv1a64): the picture's content
+// hash.  Two folds (one forward, one over the bytes reversed, different seeds) make a 128-bit key - the
+// C++ tree has no sha256, QFN's Vision (serve/qfn_engine.py:4168) uses sha256(data)[:32] the same way:
+// a picture is identified by its pixels, and the encoder file (cfg_.vision_file) is folded in first, so
+// another mmproj never reuses this one's rows.
+std::string pic_key(const std::string& encoder, const Img1Picture& p) {
+    uint64_t a = 1469598103934665603ull, b = 0xcbf29ce484222325ull ^ 0x9e3779b97f4a7c15ull;
+    auto fold = [](uint64_t h, const void* data, size_t n) {
+        for (size_t i = 0; i < n; ++i) h = (h ^ (uint8_t) ((const uint8_t*) data)[i]) * 1099511628211ull;
+        return h;
+    };
+    a = fold(a, encoder.data(), encoder.size());
+    b = fold(b, encoder.data(), encoder.size());
+    const int32_t wh[2] = {p.head.width, p.head.height};
+    a = fold(a, wh, sizeof wh);
+    b = fold(b, wh, sizeof wh);
+    a = fold(a, p.rgb.data(), p.rgb.size());
+    for (size_t i = p.rgb.size(); i-- > 0;) b = (b ^ p.rgb[i]) * 1099511628211ull;
+    char buf[33];
+    std::snprintf(buf, sizeof buf, "%016llx%016llx", (unsigned long long) a, (unsigned long long) b);
+    return buf;
+}
+
+// An IMG1 blob from its pictures (the misses' filtered blob: their `start`s kept as written).
+bool write_img1_file(const std::string& path, const std::vector<Img1Picture>& pics, std::string& err) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) {
+        err = "the picture file cannot be written: " + path;
+        return false;
+    }
+    struct Close {
+        FILE* f;
+        ~Close() { std::fclose(f); }
+    } close{f};
+    const int32_t magic = 0x31474d49, count = (int32_t) pics.size();   // "IMG1"
+    bool ok = std::fwrite(&magic, 4, 1, f) == 1 && std::fwrite(&count, 4, 1, f) == 1;
+    for (const Img1Picture& p : pics) {
+        const int64_t start = p.head.start;
+        const int32_t wh[2] = {p.head.width, p.head.height};
+        ok = ok && std::fwrite(&start, 8, 1, f) == 1 && std::fwrite(wh, 4, 2, f) == 2 &&
+             (p.rgb.empty() || std::fwrite(p.rgb.data(), 1, p.rgb.size(), f) == p.rgb.size());
+    }
+    return ok ? true : (err = "the picture file could not be written: " + path, false);
+}
+
+// A SVE1 answer from its records (the merged answer pic_build reads).
+bool write_sve1_file(const std::string& path, const std::vector<Sve1Record>& recs, std::string& err) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) {
+        err = "the tower's embeddings file cannot be opened: " + path;
+        return false;
+    }
+    struct Close {
+        FILE* f;
+        ~Close() { std::fclose(f); }
+    } close{f};
+    for (const Sve1Record& r : recs) {
+        const int32_t head[5] = {kSve1Magic, r.n_tokens, r.nx, r.ny, r.n_embd};
+        if (std::fwrite(head, 4, 5, f) != 5 ||
+            (!r.rows.empty() && std::fwrite(r.rows.data(), 4, r.rows.size(), f) != r.rows.size())) {
+            err = "the tower's embeddings file's write failed";
+            return false;
+        }
+    }
+    return true;
+}
 }  // namespace
 
 HostLoop::HostLoop(model::Model& m, const model::ModelSpec& spec, conv::Store& store, mem::PartMemory& memory,
@@ -121,6 +226,7 @@ HostLoop::~HostLoop() {
     }
     enc_cv_.notify_all();
     if (enc_th_.joinable()) enc_th_.join();
+    pic_cache_.clear();   // (mmproj-reserve-142: the picture cache is host RAM for this loop only - freed on unload)
     if (window_) mem_.release(window_, cfg_.head_dev);
 }
 
@@ -807,7 +913,8 @@ bool HostLoop::pick_rows(std::span<sample::PickRow> rows) {
 // The read (read_one) waits for the encode by skipping the row, never by blocking the loop - a text
 // answer keeps running beside it - then the rows are built once (pic_build: the tower's SVE1 answer
 // against the blob's `start` positions) and handed to every prefill chunk through ReadCtx::pictures.
-// The answer file is the host's temp folder's, and goes with the row (pic_drop).
+// The answer file is the host's temp folder's, and goes with the row (pic_drop); the rows themselves
+// are kept in host RAM (encode_cached, mmproj-reserve-142 step 2), so a later turn reuses them.
 
 // The start of the first picture with a row at or past `pos` (-1: the state at `pos` holds them all).  A picture's rows
 // stand on a run of one image token, which ends at the next picture at the latest.
@@ -822,6 +929,91 @@ int64_t HostLoop::first_picture(const Row& r, int64_t pos) const {
         if (end > pos) return start;
     }
     return -1;
+}
+
+// The picture cache (mmproj-reserve-142 step 2, QFN's Vision ported: serve/qfn_engine.py's encode keeps
+// each image's embeddings by its sha256, most-recently-used last, cap 64, oldest out - here per picture,
+// in host RAM, keyed by the picture's pixels and the encoder file, and freed with the loop).  A blob
+// whose pictures are all kept needs no encode at all; a blob with one new picture encodes that one only
+// (the misses travel to the tower together, in a filtered blob), and the answer is merged back in prompt
+// order.  The row still reads job->out, so pic_build and the abandon path are untouched.
+bool HostLoop::encode_cached(const std::shared_ptr<PicJob>& job, std::string& err) {
+    std::vector<Img1Picture> pics;
+    if (!read_img1_pictures(job->blob, pics, err)) return false;
+    std::vector<std::string> keys(pics.size());
+    for (size_t i = 0; i < pics.size(); ++i) keys[i] = pic_key(cfg_.vision_file, pics[i]);
+    auto find = [&](const std::string& key) -> std::deque<std::pair<std::string, Sve1Record>>::iterator {
+        for (auto it = pic_cache_.begin(); it != pic_cache_.end(); ++it)
+            if (it->first == key) return it;
+        return pic_cache_.end();
+    };
+    // the misses, once each (a picture twice in one blob encodes once)
+    std::vector<Img1Picture> misses;
+    std::vector<size_t> miss_of;   // per miss: the first picture carrying it
+    for (size_t i = 0; i < pics.size(); ++i) {
+        if (find(keys[i]) != pic_cache_.end()) continue;
+        if (std::any_of(miss_of.begin(), miss_of.end(), [&](size_t j) { return keys[j] == keys[i]; })) continue;
+        miss_of.push_back(i);
+        misses.push_back(pics[i]);
+    }
+    std::vector<Sve1Record> fresh;
+    const std::string part = job->out + ".part";
+    if (!misses.empty()) {
+        if (!tower_) {
+            err = "the model host serves no pictures for family '" + spec_.info.family + "'";
+            return false;
+        }
+        const std::string miss_blob = part + ".img1";
+        if (!write_img1_file(miss_blob, misses, err)) return false;
+        const bool ok = tower_->encode(miss_blob, part, err);
+        std::error_code ec;
+        std::filesystem::remove(miss_blob, ec);
+        if (!ok) {
+            std::filesystem::remove(part, ec);
+            return false;
+        }
+        if (job->abandoned.load()) {   // the row ended mid-encode: nobody reads the answer (as before)
+            std::filesystem::remove(part, ec);
+            return true;
+        }
+        if (!sve1_read(part, fresh, err) || fresh.size() != misses.size()) {
+            std::filesystem::remove(part, ec);
+            err = err.empty() ? "the tower answered " + std::to_string(fresh.size()) + " records for " +
+                                   std::to_string(misses.size()) + " pictures"
+                              : err;
+            return false;
+        }
+        std::filesystem::remove(part, ec);
+    }
+    // the merged answer, in prompt order: kept pictures from the cache, misses from the encode
+    std::vector<Sve1Record> merged(pics.size());
+    for (size_t i = 0; i < pics.size(); ++i) {
+        auto it = find(keys[i]);
+        if (it != pic_cache_.end()) {
+            Sve1Record kept = std::move(it->second);
+            pic_cache_.erase(it);
+            merged[i] = kept;   // and the cache keeps its own copy, newest last
+            pic_cache_.push_back({keys[i], std::move(kept)});
+        } else {
+            for (size_t m = 0; m < miss_of.size(); ++m)
+                if (miss_of[m] == i || keys[miss_of[m]] == keys[i]) {
+                    merged[i] = fresh[m];
+                    break;
+                }
+        }
+    }
+    if (!write_sve1_file(job->out, merged, err)) return false;
+    // keep the misses (the answer is nobody's if the row ended meanwhile, as before)
+    if (job->abandoned.load()) {
+        std::error_code ec;
+        std::filesystem::remove(job->out, ec);
+        return true;
+    }
+    for (size_t m = 0; m < misses.size(); ++m) {
+        pic_cache_.push_back({keys[miss_of[m]], std::move(fresh[m])});
+        while ((int) pic_cache_.size() > cfg_.pic_cache_cap) pic_cache_.pop_front();   // oldest out
+    }
+    return true;
 }
 
 void HostLoop::pic_start(Row& r) {
@@ -861,7 +1053,8 @@ void HostLoop::encode_loop() {
             continue;
         }
         std::string err;
-        const bool ok = tower_ && tower_->encode(job->blob, job->out, err);
+        const bool ok = cfg_.pic_cache_cap > 0 ? encode_cached(job, err)
+                                               : tower_ && tower_->encode(job->blob, job->out, err);
         if (job->abandoned.load()) {   // the row ended mid-encode: its file goes, its answer is nobody's
             std::error_code ec;
             std::filesystem::remove(std::filesystem::path(job->out), ec);

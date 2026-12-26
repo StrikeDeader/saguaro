@@ -397,7 +397,9 @@ public:
 
     // One encode: the IMG1 blob's pictures (serve/img1.py - one magic for every tower) -> one SVE1
     // embeddings file, one record per picture in prompt order.  The host splices the rows into the prompt
-    // at each picture's `start` (host-pictures-141 step 1).  Nothing caches the rows: every request encodes again.
+    // at each picture's `start` (host-pictures-141 step 1) and keeps each picture's rows in host RAM
+    // (mmproj-reserve-142 step 2: keyed by the picture's content and this encoder's file, oldest out),
+    // so a picture already encoded is not sent here again.
     // False + err: the blob is not IMG1, the tower refused a picture, or the encode failed.
     virtual bool encode(const std::string& blob, const std::string& out, std::string& err) = 0;
 
