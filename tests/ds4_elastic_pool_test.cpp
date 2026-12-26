@@ -375,6 +375,37 @@ int main() {
         check(pool.audit().empty(), "the books agree once it is out");
     }
 
+    {
+        gf::configure(c);
+        el::Pool pool;
+        check(pool.init({0}, 1, real.get()), "init");
+        check(pool.fill(0, 8 * M), "fill");
+        uint8_t* kv = pool.add(0, 0, 4096, 1, 2048);
+        check(kv != nullptr, "add");
+        check(pool.seqs[0].b.size() == 1 && pool.seqs[0].b[0].va == (uintptr_t) kv, "the record holds the reserved VA");
+        size_t added = 0;
+        check(pool.grow(0, 2048, added), "grow");
+        check(pool.seqs[0].b[0].va == (uintptr_t) kv, "grow keeps the VA");
+        check(pool.release(0) == 8 * M, "release");
+        check(pool.seqs[0].b[0].va == (uintptr_t) kv, "release keeps the VA");
+        added = 0;
+        check(pool.grow(0, 2048, added), "grow again");
+        check(pool.seqs[0].b[0].va == (uintptr_t) kv, "regrow keeps the VA");
+    }
+    {
+        gf::configure(c);
+        el::Pool pool;
+        check(pool.init({0}, 1, real.get()), "init");
+        check(pool.fill(0, 2 * M), "fill");
+        uint8_t* tail = pool.tail_alloc(0, 4 * M);
+        check(tail != nullptr, "tail_alloc");
+        check(pool.tails.size() == 1 && pool.tails[0].va == (uintptr_t) tail, "the record holds the tail VA");
+        check(pool.tail_give(0, 1), "tail_give");
+        check(pool.tails[0].va == (uintptr_t) tail, "tail_give keeps the VA");
+        check(pool.tail_take_back(0, 1), "tail_take_back");
+        check(pool.tails[0].va == (uintptr_t) tail, "tail_take_back keeps the VA");
+    }
+
     std::printf("ds4_elastic_pool_test: %d checks OK\n", checks);
     return 0;
 }
