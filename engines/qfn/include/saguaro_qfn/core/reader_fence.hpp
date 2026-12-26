@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace strata::core::reader_fence {
@@ -97,6 +98,58 @@ public:
         bool held_ = false;
     };
 
+    // A stored-pointer / async-copy hold: unlike a Mark, it survives the acquiring thread and may be
+    // released by another thread once the device copy it guards has landed (the foresight filler, the
+    // adaptive tier's job thread).  Epoch-tagged like a Mark - acquired BEFORE the latch, released after
+    // the last touch - so wait_quiet holds the discard for holds that started before the flip.  Relief-only
+    // call sites, so the per-epoch count under a mutex costs nothing on the hot path.
+    class AsyncHold {
+    public:
+        AsyncHold() = default;
+        ~AsyncHold() { release(); }
+        AsyncHold(const AsyncHold&) = delete;
+        AsyncHold& operator=(const AsyncHold&) = delete;
+        AsyncHold(AsyncHold&& o) noexcept : f_(o.f_), epoch_(o.epoch_), held_(o.held_) {
+            o.f_ = nullptr; o.held_ = false;
+        }
+        AsyncHold& operator=(AsyncHold&& o) noexcept {
+            if (this != &o) {
+                release();
+                f_ = o.f_; epoch_ = o.epoch_; held_ = o.held_;
+                o.f_ = nullptr; o.held_ = false;
+            }
+            return *this;
+        }
+        bool held() const { return held_; }
+        uint64_t epoch() const { return epoch_; }
+        void detach() { held_ = false; }   // the holder takes over the epoch (a Slot / pending entry)
+
+    private:
+        friend class ReaderFence;
+        AsyncHold(ReaderFence* f, uint64_t epoch) : f_(f), epoch_(epoch), held_(true) {}
+        void release() {
+            if (!held_ || f_ == nullptr) return;
+            held_ = false;
+            f_->release_async(epoch_);
+        }
+        ReaderFence* f_ = nullptr;
+        uint64_t epoch_ = 0;
+        bool held_ = false;
+    };
+
+    // Drop a hold taken over by a detach()ed AsyncHold, once its device copy has landed.
+    void release_async_hold(uint64_t epoch) { release_async(epoch); }
+
+    AsyncHold hold_async() {
+        const uint64_t e = epoch_.load(std::memory_order_acquire);
+        {
+            std::lock_guard<std::mutex> lk(async_mu_);
+            ++async_by_epoch_[e];
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);   // publish before the caller's next load
+        return AsyncHold(this, e);
+    }
+
     // The reader's side: mark the start of a window that ends when the returned Mark dies.  Cheap by design
     // (see the protocol above): a thread_local slot, one epoch load, two stores to the thread's own line.
     Mark enter() {
@@ -132,6 +185,12 @@ public:
         for (;;) {
             std::atomic_thread_fence(std::memory_order_seq_cst);   // (2)
             bool busy = overflow_.load(std::memory_order_acquire) != 0;
+            {   // async holds started before `epoch` (stored pointers, async H2D): the discard waits for
+                // their device copies to land, not just for the issuing call to return
+                std::lock_guard<std::mutex> lk(async_mu_);
+                for (const auto& kv : async_by_epoch_)
+                    if (kv.first < epoch && kv.second > 0) { busy = true; break; }
+            }
             for (int i = 0; !busy && i < kSlots; ++i) {
                 const Slot& s = slots_[(size_t) i];
                 // depth first (acquire), then the epoch the publisher stored before it: a marked slot below
@@ -184,6 +243,14 @@ private:
 
     void clear_nesting() { tls().in_fence = false; }
 
+    void release_async(uint64_t epoch) {
+        std::lock_guard<std::mutex> lk(async_mu_);
+        auto it = async_by_epoch_.find(epoch);
+        if (it != async_by_epoch_.end() && --(it->second) == 0) async_by_epoch_.erase(it);
+    }
+
+    std::mutex async_mu_;
+    std::unordered_map<uint64_t, uint32_t> async_by_epoch_;
     Slot slots_[kSlots];
     std::atomic<uint32_t> overflow_{0};
     std::atomic<uint64_t> epoch_{0};
@@ -200,6 +267,8 @@ public:
 // reader_fence::Mark - the name the call sites use (the mark is ReaderFence's nested class: it touches the
 // slot table's depth and the nesting state, and only a mark may).
 using Mark = ReaderFence::Mark;
+// reader_fence::AsyncHold - the stored-pointer / async-copy counterpart (thread-independent release).
+using AsyncHold = ReaderFence::AsyncHold;
 
 // The process-wide fence every FileExpertSource's relief and every reader mark ride.
 inline ReaderFence& global() {

@@ -7299,9 +7299,19 @@ ForesightSwap::~ForesightSwap() {
         if (card_mem[c]) cudaFree(card_mem[c]);
         if (card_stream[c]) cudaStreamDestroy((cudaStream_t) card_stream[c]);
     }
-    if (slot)
+    if (slot) {
+        for (int64_t i = 0; i < n_layers * slots; ++i)   // streams synced above: every copy has landed
+            release_src_hold(slot[(size_t) i]);
         for (int64_t i = 0; i < n_layers * slots; ++i)
             if (slot[(size_t) i].ev) cudaEventDestroy((cudaEvent_t) slot[(size_t) i].ev);
+    }
+}
+
+void ForesightSwap::release_src_hold(Slot& sl) {
+    if (!sl.src_hold) return;
+    sl.src_hold = false;
+    reader_fence::global().release_async_hold(sl.src_epoch);
+    sl.src_epoch = 0;
 }
 
 void ForesightSwap::fill_loop() {
@@ -7325,6 +7335,8 @@ void ForesightSwap::fill_loop() {
             cudaEventRecord((cudaEvent_t) sl.ev, s) != cudaSuccess) {
             cudaGetLastError();
             if (!failed.exchange(true)) std::fprintf(stderr, "saguaro serve: foresight swap: a copy failed - swap space off\n");
+            cudaStreamSynchronize(s);   // a queued copy may still be reading sl.src: drain before releasing
+            release_src_hold(sl);
             continue;   // never marked issued: the slot is never used
         }
         sl.issued.store(true, std::memory_order_release);
@@ -7355,12 +7367,14 @@ bool ForesightSwap::take(int64_t layer, int32_t expert, unsigned long long& ptr,
             else {
                 cudaGetLastError();
                 ++verify_bad;
+                release_src_hold(sl);   // the read-back is done; sl.src is no longer touched
                 sl.ready = false;                           // never serve it
                 where[(size_t) (layer * n_expert + expert)] = -1;
                 sl.expert = -1;
                 return false;
             }
         }
+        release_src_hold(sl);   // the copy has landed (and any verify read-back is done)
     }
     sl.last_ref = completed.load(std::memory_order_acquire);
     sl.served = true;   // X2b: this fill earned its bytes; a later reuse no longer calls it wasted
@@ -7424,6 +7438,10 @@ bool ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
     if (card_round[(size_t) c] != now) { card_round[(size_t) c] = now; card_used[(size_t) c] = 0; }
     if (card_used[(size_t) c] >= budget) { ++over_budget; return false; }
     if (src == nullptr || !src->pinned(layer, expert)) return false;   // async copies need the pinned arena
+    // The latch below stores `b` in the slot for the filler thread to copy later: mark BEFORE latching,
+    // and keep the hold (epoch-tagged, releasable by another thread) until that copy lands - a relief
+    // that flips the offset meanwhile waits on it instead of discarding under the pending DMA
+    reader_fence::AsyncHold src_hold = src->mark_reads_async();
     const uint8_t* b = src->blob(layer, expert);
     if (b == nullptr) return false;
     // an empty slot, else the one used longest ago that no window can still read: the resolution (a copy still
@@ -7441,12 +7459,17 @@ bool ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
             if (q != cudaSuccess) { if (q != cudaErrorNotReady) cudaGetLastError(); continue; }
             sl.loading = false;
             sl.ready = true;
+            release_src_hold(sl);   // the copy has landed
         }
         views[s].reusable = sl.last_ref + (uint64_t) depth <= now;
     }
     const int best = ring_pick_slot(views, slots);   // a never-used slot waits like a used one only when dropped (kDropped: an owned one)
     if (best < 0) { ++busy; return false; }
     Slot& sl = slot[(size_t) (layer * slots + best)];
+    if (sl.src_hold) release_src_hold(sl);   // a previous fill's copy landed without a release site seeing it
+    sl.src_epoch = src_hold.epoch();   // the hold outlives this call; the slot owns its release
+    sl.src_hold = true;
+    src_hold.detach();
     if (sl.expert >= 0) {
         where[(size_t) (layer * n_expert + sl.expert)] = -1;
         // X2b (the wasted copies): this fill's bytes were copied in and never read before the slot went to

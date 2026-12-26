@@ -13630,7 +13630,8 @@ vs.d_skip_usage = gs.d_skip_usage;
         // read the expert cache - so a slot whose expert was marked non-resident here may be overwritten right away;
         // and the job thread never touches host_res or drive.d.usage (it works on the snapshots a_usage / a_res).
         // Anything that gives a slot to something else (kvg_ensure's quiesce, a prompt's lend) calls adapt_quiesce first.
-        struct ASwap { int32_t layer, in, out, slot; int home; int64_t j; bool exchange; const uint8_t* from; };
+        struct ASwap { int32_t layer, in, out, slot; int home; int64_t j; bool exchange; const uint8_t* from;
+                       uint64_t hold_epoch = 0; bool hold = false; };   // reader-fence async hold for a resident_blob `from`
         struct AHome { strata::core::ExpertCache* cache; cudaStream_t stream; cudaEvent_t ev; int dev; bool used; };
         enum class AState { Idle, Pick, CopyBack, SwapIn, RamFence, Commit };
         AState astate = AState::Idle;
@@ -13707,6 +13708,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
             }
             std::sort(all.begin(), all.end(), [](const C& a, const C& b) { return a.gain > b.gain; });
+            for (ASwap& w : aswaps)   // a new round: no previous round's hold may survive it
+                if (w.hold) {
+                    strata::core::reader_fence::global().release_async_hold(w.hold_epoch);
+                    w.hold = false;
+                }
             aswaps.clear();
             for (const C& c : all) {
                 if ((int64_t) aswaps.size() >= a_cap) break;
@@ -13738,7 +13744,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             if (any) a_mark(h);
         };
-        auto a_from = [&](const ASwap& w) -> const uint8_t* {   // step 2: where `in` is copied from (host work)
+        auto a_from = [&](ASwap& w) -> const uint8_t* {   // step 2: where `in` is copied from (host work)
             if (a_arena) {   // the arena's blob, pinned or not (a pageable one blocks the job thread, not the host)
                 const uint8_t* b = arena_src.blob_at(w.layer, w.in);   // (blob() counts reads_: not from this thread)
                 if (b == nullptr) {
@@ -13748,8 +13754,16 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 return b;
             }
-            if (src.pinned(w.layer, w.in))
-                if (const uint8_t* b = src.resident_blob(w.layer, w.in)) return b;
+            if (src.pinned(w.layer, w.in)) {
+                // The pointer outlives this call (a_in_one / a_in issues the async copy later): mark BEFORE
+                // latching and keep the hold, owned by the ASwap, until the home's event lands (a_ready) - a
+                // relief flipping the offset meanwhile waits instead of discarding under the pending DMA
+                auto hold = src.mark_reads_async();
+                if (const uint8_t* b = src.resident_blob(w.layer, w.in)) {
+                    w.hold_epoch = hold.epoch(); w.hold = true; hold.detach();
+                    return b;
+                }
+            }
             // pageable, or not in the RAM copy: through a bounce buffer (an async copy)
             uint8_t* bb = src.exchange_buffer(a_cap + w.j);
             if (bb == nullptr || !src.copy_blob(w.layer, w.in, bb)) {
@@ -13779,7 +13793,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto a_copy_in = [&]() {   // step 2 on the job thread (the serial loop): each source read, then copied in
             std::vector<uint8_t> used(ahomes.size(), 0);
             for (size_t i = a_lo; i < a_hi; ++i) {   // (the batch; all the round's swaps unless the arena caps it)
-                const ASwap& w = aswaps[i];
+                ASwap& w = aswaps[i];
                 if (const uint8_t* b = a_from(w)) {
                     a_in_one(w, b);
                     used[(size_t) w.home] = 1;
@@ -13809,13 +13823,20 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto a_ready = [&](bool wait) -> bool {   // the job and its copies are done
             if (wait) ajob->wait();
             else if (!ajob->idle()) return false;
-            for (AHome& h : ahomes)
-                if (h.used) {
-                    const strata::core::OnDevice on(h.dev);
-                    if (wait) { if (cudaEventSynchronize(h.ev) != cudaSuccess) a_err = true; }
-                    else if (const cudaError_t q = cudaEventQuery(h.ev); q == cudaErrorNotReady) return false;
-                    else if (q != cudaSuccess) a_err = true;
-                }
+            for (size_t hi = 0; hi < ahomes.size(); ++hi) {
+                AHome& h = ahomes[hi];
+                if (!h.used) continue;
+                const strata::core::OnDevice on(h.dev);
+                if (wait) { if (cudaEventSynchronize(h.ev) != cudaSuccess) a_err = true; }
+                else if (const cudaError_t q = cudaEventQuery(h.ev); q == cudaErrorNotReady) return false;
+                else if (q != cudaSuccess) a_err = true;
+                // the home's copies have landed: its swaps' resident_blob holds may drop
+                for (ASwap& w : aswaps)
+                    if (w.hold && w.home == (int) hi) {
+                        strata::core::reader_fence::global().release_async_hold(w.hold_epoch);
+                        w.hold = false;
+                    }
+            }
             return true;
         };
         // --pipeline-windows 2: stage `st` has no window in flight (see above) - the copies due on its card are queued
@@ -13967,6 +13988,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (a_err.load()) return false;
                     if (!a_arena) src.commit_flip();
                     a_ms += std::chrono::duration<double, std::milli>(Clock::now() - a_t0).count();
+                    for (ASwap& w : aswaps)   // safety net: a_ready above already landed every home's copies
+                        if (w.hold) {
+                            strata::core::reader_fence::global().release_async_hold(w.hold_epoch);
+                            w.hold = false;
+                        }
                     aswaps.clear();
                     astate = AState::Idle;
                     continue;   // a round due now starts at this same boundary

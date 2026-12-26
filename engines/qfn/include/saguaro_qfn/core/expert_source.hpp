@@ -299,6 +299,11 @@ public:
     /// The default marks nothing (a source with no give-way to fence); the mark is an RAII object - hold it from
     /// the latch to the last touch of the bytes.
     virtual reader_fence::Mark mark_reads() { return reader_fence::Mark(); }
+    /// PLAN-relief-reader-fence-142: the stored-pointer / async-copy counterpart of mark_reads().  Acquire
+    /// BEFORE latching a blob pointer that outlives the call (a stored sl.src, an async H2D source) and
+    /// release it on the thread that knows the device copy has landed - unlike a Mark it may move threads.
+    /// The default marks nothing (a source with no give-way to fence).
+    virtual reader_fence::AsyncHold mark_reads_async() { return reader_fence::AsyncHold(); }
     /// paul-oom-140b6: the bytes relieve_ram could hand back now - what a K/V grow's give-way really frees (the
     /// GPU-registered share never counts: the grow path cannot unregister it).  The host guarantee at load reads it.
     virtual uint64_t relievable_ram_bytes() const { return 0; }
@@ -960,6 +965,7 @@ public:
     /// complement pointer to the last touch of its bytes; the relief waits for marks that started before its
     /// offset flip, and gives nothing back this time when a mark outlasts the wait.
     reader_fence::Mark mark_reads() override { return reader_fence::global().enter(); }
+    reader_fence::AsyncHold mark_reads_async() override { return reader_fence::global().hold_async(); }
     /// P125y 3): take back what the give-way handed over - the HOTTEST trimmed experts first, re-read from the
     /// files into their places (`bytes` of them), the offsets re-published, the working-set lock and the GPU
     /// registration retaken best-effort.  A place the adaptive tier gave another expert since is left alone, and
