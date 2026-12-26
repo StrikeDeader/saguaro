@@ -497,6 +497,19 @@ class RuleTest(unittest.TestCase):
             c.answering = not unread
             e.copies[k].chats.add(c)
 
+    def test_a_read_with_pictures_does_not_teach_the_read_speed(self):
+        class Slow(NoEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                tls.last = {"prompt_tokens": len(ids), "prompt_ms": 100000.0, "reused": 0}
+                yield 5
+        tls = None
+        for pictures, speed in ("pic.img1", 1000.0), (None, 510.0):
+            e = hc.HostCopies({"copies": [[0]], "parallel": 4, "session_dir": self.dir}, make=Slow)
+            tls = e._tls
+            e.copies[0].read_tok_s = 1000.0
+            list(e.generate([7] * 2000, 4, {}, threading.Event(), embeddings=pictures))
+            self.assertAlmostEqual(e.copies[0].read_tok_s, speed)
+
     def test_a_new_chat_goes_to_the_least_busy(self):
         e = self.copies()
         self.assertEqual(self.pick(e), (0, 0, None))

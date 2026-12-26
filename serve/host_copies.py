@@ -738,7 +738,7 @@ class HostCopies:
             with self._lock:
                 c.chats.discard(chat)
                 if ok and end is not None and c.up():
-                    self._note(c, prompt, out, chat)
+                    self._note(c, prompt, out, chat, pictures=bool(embeddings))
                 elif h is not None and not h.root and not lost and (at or c).up():   # (refused, or left before it ran)
                     (at or c).held.append(h)
                 self._place()
@@ -750,12 +750,13 @@ class HostCopies:
         was = getattr(of, name)
         setattr(of, name, now if was is None else was + share * (now - was))
 
-    def _note(self, c: _Copy, prompt: bytes, out, chat: _Chat):
+    def _note(self, c: _Copy, prompt: bytes, out, chat: _Chat, pictures=False):
         """What the copy holds after a request (the lock held): the conversation as the host keeps it, its checkpoint
         (HostLoop::open: before the last turn's start, else one token before the prompt's end) and the shared opening."""
         last = self.last if isinstance(self.last, dict) else {}
         fresh, ms = len(prompt) // 4 - int(last.get("reused") or 0), float(last.get("prompt_ms") or 0.0)
-        if last.get("prompt_tokens") == len(prompt) // 4 and fresh >= 512 and ms > 0:
+        # (a read with pictures waits for their encode: its time says nothing about the read speed)
+        if not pictures and last.get("prompt_tokens") == len(prompt) // 4 and fresh >= 512 and ms > 0:
             self._ewma(c, "read_tok_s", fresh / ms * 1000.0, 0.5)
         fed, at = prompt, len(prompt) - 4
         if chat.unread:                               # (stopped in its read)
