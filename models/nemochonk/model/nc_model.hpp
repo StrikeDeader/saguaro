@@ -197,12 +197,17 @@ public:
     // N1.3's residency (null without NcOptions::residency); refill() at a quiet point (the runtime's step end)
     NcExperts* experts() { return experts_.get(); }
     int refill_experts() { return experts_ ? experts_->refill() : 0; }
+    bool can_capture(int T, int width) const;
+    // the whole-cache drops give_way / take_back / a refill made (the cache is empty while capture is gated off;
+    // the count pins that a move still drops it, switch on or off)
+    uint64_t graph_invalidations() const { return graph_cache_.invalidations(); }
     void quiet() override;
     // several passes a call: the pairs of cards work on neighbouring passes at once
     int read_chunk() const override { return opt_.max_chunk * 4; }
     void set_stop_flag(const std::atomic<bool>* flag) override { stop_flag_ = flag; }
     uint64_t give_way(int dev, uint64_t bytes) override;
     uint64_t take_back(int dev, uint64_t bytes) override;
+    uint64_t give_ram(uint64_t bytes) override;   // the table's rank 5: the expert RAM tier, coldest first
     int64_t stream_cap(int dev) const;   // a layer's streamed misses a step at most on `dev` (-1: any)
     // the seams of a pass, named as the goldens name them (attn_norm-<b>, mixer_out-<b>, ffn_out-<b>, l_out-<b>,
     // result_norm): the debugging entry G2's bisection uses; pointers are the backend's, n floats
@@ -264,7 +269,10 @@ private:
     struct MoeJob;   // nc_model.cpp: one MoE block's split run (residency)
     void moe_start(int blk, const float* sh, int T, MoeJob& j);
     void moe_finish(int blk, const float* fin, int T, float* y, MoeJob& j);
-    bool stream_in(int li, int T, MoeJob& j);   // a read's lane experts streamed to the card; false: the lane
+    bool stream_in(int li, int T, MoeJob& j, bool partial_ok = false);   // a read's lane experts streamed
+        // to the card; false: the lane.  partial_ok (NEMOCHONK_STREAM_PARTIAL, off by default, and only
+        // where moe_read_ready is false): stream the cap's first distinct misses and let the lane run
+        // the rest - j.any_lane stays true and j.streamed names the streamed experts
     float* f(int slot, size_t n);
     void* raw(int slot, size_t bytes);
     void to_stage(int s);       // the pass's current stage (its rank 0's card and scratch)
@@ -308,7 +316,6 @@ private:
     // R1); false today - the DSA layer's n0 / position is still a host launch parameter, so a captured graph would
     // bake the first step's n0 and replay it stale (nc_graph.hpp's header and REPORT-nc-speed-graphs.md name the
     // work that unblocks it).  The cache, the key and the invalidation are real and tested (tests/graph_fake_test.cpp).
-    bool can_capture(int T, int width) const;
 
     sm::ModelConfig cfg_;
     NcOptions opt_;

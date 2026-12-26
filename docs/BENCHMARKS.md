@@ -52,6 +52,8 @@ the engine log's lines, whose wording changes between releases.
 | **Tesla P40 24 GB** (Pascal, PCIe 3.0), 32 GB RAM | Qwen3.8-Flash-Next GSQ-RCO IQ3_S, 256K context, MTP | 17.8 tokens/s (14.1-20.4) | 228 / 411 tokens/s |
 | **Apple M2 Max, 32 GB unified memory** (Metal), Saguaro 1.2.4 | Qwen3.8-Flash-Next GSQ-RCO IQ3_S, 256K context, no drafting | 10.5 tokens/s (9.5-10.9) | 162 / 169 tokens/s |
 
+Muse Glimmer 1.5 30B and NemoChonk Nano have no `--bench` rows yet: their measured speeds are on [SPEEDS.md](SPEEDS.md).
+
 Several chats at once on the 4x Tesla T4 machine: total tokens/s while 1, 2 and 4 chats each write about 400 tokens on a similar
 question (our own measurement, prompt reading and queueing included, so one chat reads lower than `--bench`):
 

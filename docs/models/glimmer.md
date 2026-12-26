@@ -1,14 +1,20 @@
 # Muse Glimmer 1.5 30B
 
 **[Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)** (Meta) is a dense model: 27.8 B
-text parameters, no experts, with a context of up to 1M tokens. It is new in 1.4.0 and runs on Saguaro's model host,
+text parameters, no experts, with a context of up to 1M tokens. It runs on Saguaro's model host,
 the program `saguaro-model`.
 
-- **Text only for now.** The model itself can read pictures and video. Saguaro refuses them for this model.
+- **Reads pictures and video.** The setup's default pack includes the model's picture file - its 1.66 GB vision
+  tower, streamed per encode and never resident - and builds the picture reader, so the model host serves pictures
+  and video. Each picture takes at most 4,096 tokens; a video is read as frames, 2 a second and at most 600 of them
+  (five minutes), each frame 256 tokens. On a card with no room beside the model, other chats' memory is parked for
+  the encode and given back, or the picture is read on the CPU. The other published packs stay text only - no picture
+  file - and the host refuses an mmproj that has no reader with it.
 - **NVIDIA and AMD.** The engine runs on Apple Silicon too, but the setup does not offer it there yet. On an M2 Max it
   wrote prose at 28.4 and code at 54.3 tokens/s, and read prompts at 108 tokens/s.
-- **Speed so far,** on 4x Tesla T4 with the default file and sampling: about 37 tokens/s for one chat,
-  62 for two and 80 for four together (200 tokens each, prompt reads included). Tuning goes on.
+- **Speed** with the default file and sampling, in tokens/s for one, two and four chats together (200 tokens each,
+  after the prompt reads): 4x Tesla T4 42, 73 and 80; RX 9070 XT 40, 76 and 78; Tesla P40 27, 40 and 54. All
+  figures: [SPEEDS.md](../SPEEDS.md).
 - **An extra model.** It is no PC's default. Pick Muse Glimmer in the setup's model list, or run
   `./saguaro.sh --setup --model glimmer`.
 
@@ -104,7 +110,6 @@ only their questions. No card test has run yet.
 
 ## Not supported yet
 
-- Pictures and video.
 - The setup on a Mac (see above).
 - Turbo.
 - `logit_bias`: a request that sets it is refused with a message.

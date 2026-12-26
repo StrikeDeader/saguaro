@@ -39,6 +39,8 @@ struct ResidencyOpts {
 struct ExpertStats {
     uint64_t vram_hits = 0, lane_ram = 0, lane_file = 0, refills = 0, evictions = 0, gave_vram = 0, gave_ram = 0, took_vram = 0;
     uint64_t uploads = 0;   // experts copied into a slot (put)
+    uint64_t stream_copies = 0, stream_partial = 0;   // a read's streamed experts; layers that streamed
+                                                      // only part of their misses (NEMOCHONK_STREAM_PARTIAL)
 };
 
 class NcExperts {
@@ -56,7 +58,9 @@ public:
         // this card instead of `dev`; only when every expert fits in VRAM (build() drops it otherwise)
         int far_dev = -1;
         // the pair partner EP was planned with (add_layer's far_dev): a give-way on either card of the pair turns EP
-        // off (far_dev -1, every expert its owner's); take_vram turns it back on once both pools hold all again
+        // off (far_dev -1, every expert its owner's); take_vram turns it back on once both pools hold all again.
+        // SAGUARO_NC_EP_PER_LAYER: only the layers whose experts the give-way actually evicted go off, and
+        // take_vram brings a layer back as soon as its own split fits the allocated slots
         int ep_dev = -1;
         double far_part = 0;   // the partner's part of the layer's experts (0: NEMOCHONK_EP_SHARE / half)
     };
@@ -94,6 +98,10 @@ public:
     // the expert's host bytes for the lane: the RAM tier's copy, else a file read into `stage` (up then down)
     void host_rows(int li, int e, std::vector<uint8_t>& stage, const uint8_t** up, const uint8_t** down);
     void note_use(int li, const int32_t* ids, size_t n);
+    void note_stream(size_t n, bool partial) {   // stream_in's copy count, from moe_start's thread
+        st_.stream_copies += n;
+        if (partial) ++st_.stream_partial;
+    }
     int refill();   // at a quiet point: the hottest misses into free / coldest slots; the swaps made
 
     // give-way (mem::Evictable through evictables(); also called directly)
@@ -116,6 +124,7 @@ public:
     // DS4_EP's share (NEMOCHONK_EP_SHARE, nc_ep.hpp): the partner's pool for the owner's experts takes this
     // share of the expert room; read lazily at the first layer that runs EP (read_ep_share), the pool pick's cap
     double ep_share() const { return ep_share_; }
+    bool ep_per_layer() const { return ep_per_layer_; }   // SAGUARO_NC_EP_PER_LAYER read at build()
     int64_t resident(int dev) const;   // experts in the card's cache
     int64_t in_ram() const;
     size_t n_layers() const { return L_.size(); }
@@ -133,6 +142,10 @@ private:
     // layers fits the two pools' allocated slots again - the experts that change card move, the rest stay
     void ep_off(int dev);
     bool ep_on(int dev);
+    // per-layer EP (SAGUARO_NC_EP_PER_LAYER): one layer off (its far experts leave, far_dev -1), and the
+    // layers the pair lost back on as a set, only when their by-number split fits the two pools' slots
+    void ep_off_layer(int li);
+    bool ep_on_per_layer(int dev);
     void read_ep_share();   // NEMOCHONK_EP_SHARE, parsed once at the first EP use (a no-EP build never reads it)
     void fill_free(Pool& P);   // the pool's free slots: the hottest misses of the layers it serves, no eviction
     double heat(int li, int e) const { return use_[(size_t) li][(size_t) e]; }
@@ -151,6 +164,7 @@ private:
     std::vector<int> dirty_;
     std::unique_ptr<Gw> gw_;
     ResidencyOpts o_;
+    bool ep_per_layer_ = false;   // SAGUARO_NC_EP_PER_LAYER=1 (read at build, logged there): off/on per layer
     bool ep_share_set_ = false;
     double ep_part_of(const Layer& L) const { return !ep_share_set_ && L.far_part > 0 ? L.far_part : ep_share_; }
     double ep_share_ = 0.5;   // DS4_EP's share (NEMOCHONK_EP_SHARE, read at the first EP use; the pool pick's cap)

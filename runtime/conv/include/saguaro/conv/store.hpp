@@ -44,6 +44,7 @@
 // everything here that changes or frees that memory stops the write first (claim).
 #pragma once
 
+#include "saguaro/config/tuning_table_generated.hpp"
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/conv/session_io.hpp"
 #include "saguaro/model/model.hpp"
@@ -65,7 +66,8 @@ const char* tier_name(Tier t);
 struct StoreConfig {
     int64_t initial_cells = 4096;  // a new conversation's per-cell capacity (grown by doubling, ARCH 5.6's elastic)
     int64_t max_cells = 0;         // the context: no part grows past it (0: initial_cells)
-    int resident = 4;              // conversations kept on the device tier; an idle one past it parks (LRU)
+    int resident = 4;              // conversations kept on the device tier; an idle one past it parks (LRU, or
+                                   // the recent split when recent_split is on)
     int keep = 64;                 // conversations kept at all (conv_identity.hpp's kMaxRecords); past it the
                                    // LRU idle one is saved (with a session dir) or dropped
     std::string dir;               // the session dir (empty: no files)
@@ -87,8 +89,8 @@ struct StoreConfig {
     // room (the family's expert cache gives way).  `conv` is the allocating record's id (0: none). Empty: none.
     std::function<void(int dev, size_t bytes, bool failed, uint64_t conv)> make_room;
     // The host's state budget per card (F5): how far `bytes` more on `dev` would run past what the plan left the
-    // conversations there (0: within it). Past it the idle device conversations park first (least recent first),
-    // then make_room. Empty: no budget (only a refused allocation parks).
+    // conversations there (0: within it). Past it the idle device conversations park first (idle_device_pick's
+    // order), then make_room. Empty: no budget (only a refused allocation parks).
     std::function<uint64_t(int dev, size_t bytes)> shortfall;
     size_t card_floor = 0;         // bytes a card keeps free past the conversations: the kernels' own allocations
     int booked_rows = 0;           // the conversations whose fixed parts the plan booked with the load; more of them
@@ -98,6 +100,23 @@ struct StoreConfig {
     uint64_t keep_bytes = 0;
     int savers = 1;                // engines that may write their exit saves to this disk at the same time: each allows
                                    // itself the time of all of them
+    // SAGUARO_HOST_RECENT_S (host_main reads it; off by default): the idle pass parks a conversation whose
+    // turn ended more than `recent_s` ago (rank 3, idle_vram_old) before one whose turn ended within it
+    // (rank 6, idle_vram_recent - an agent between tool calls), least recently used (`stamp`) inside each
+    // group. Off: the plain LRU by `stamp`, as before. The bar is strict - a turn ended exactly `recent_s`
+    // ago is still recent - and a record with no turn-end stamp is recent: no turn has ended for it yet.
+    bool recent_split = false;
+    double recent_s = config::kRecentS;   // the compiled value (tuning_table_generated.hpp); the host may set it
+    std::function<std::chrono::steady_clock::time_point()> clock;   // tests: the "now" the recent split reads
+                                                                     // (empty: steady_clock::now())
+    // SAGUARO_HOST_WINDOW_GROWS (app/model_host/host_main.cpp reads it; OFF until measured; ref/ELASTIC-HOST-PLAN.md
+    // step 7): the window is elastic. The cap never shrinks below `window_floor` (the host sets it to what keeps a
+    // read's span within the window's half: 2 x (read chunk + draft + 2); 0: the floor is 1 cell). `window_give`:
+    // the host's give - dev_alloc asks it when the budget is short (the shortfall, before the idle parking) and
+    // when the card refused (the refused bytes, before the family's cache gives way again): the window is the
+    // FIRST to give memory back. Empty: the window does not give (the cache gives way and the idle park as today).
+    int64_t window_floor = 0;
+    std::function<uint64_t(int dev, size_t bytes, uint64_t conv)> window_give;
 };
 
 struct Record {
@@ -132,7 +151,8 @@ struct Record {
     std::shared_ptr<std::pair<Record, std::vector<std::vector<uint8_t>>>> fetched;   // ... into here
     std::string fetch_err;           // file tier: why the last read failed
     bool dirty = false;              // the state changed since `file` was written (a save writes it anew)
-    std::chrono::steady_clock::time_point idle_at{};   // its last turn's end (the turn save's clock)
+    std::chrono::steady_clock::time_point idle_at{};   // its last turn's end (the turn save's clock; the epoch
+                                                        // until a turn first ends: no turn-end stamp yet)
 };
 
 struct Match {
@@ -156,6 +176,8 @@ struct StoreStats {
     uint64_t short_parks = 0;   // idle conversations parked because a card refused an allocation (dev_alloc)
     uint64_t park_bytes = 0, restore_bytes = 0;
     double park_ms = 0, restore_ms = 0;
+    uint64_t window_grows = 0, window_gives = 0;   // SAGUARO_HOST_WINDOW_GROWS: the quiet point's grows / a need's
+    uint64_t window_grow_bytes = 0, window_give_bytes = 0;   // gives, and the bytes each moved
 };
 
 class Store {
@@ -217,6 +239,12 @@ public:
     bool save(Record& r, std::string& err);
     void wait_io();   // every save and fetch under way ended
     void drop(Record& r);
+    // The give-way table's rank 1 (saved_ram_copies, MEM-7 / LIFE-11): the RAM copies of conversations whose disk
+    // copy is clean - parked, file current - leave for the file tier, coldest (least recently used) first; the
+    // conversation reads back from its file.  The bytes freed.  A record being saved (its memory is lent to the
+    // writer), a busy, a root, a leaving or a dirty record never gives: a copy leaves only once its file is
+    // complete.  0: no session dir, or nothing clean to give.
+    size_t give_saved_copies(size_t want);
     // The conversation `prompt` continues leaves for another engine on this machine: its file written unless current,
     // the record forgotten, the file left in place. The answer is in take_sent() (at once, or after a service()).
     void send_out(std::span<const int32_t> prompt, int64_t id);
@@ -238,6 +266,37 @@ public:
     uint64_t device_bytes(const Record& r) const;   // its regions' bytes (device tier)
     uint64_t card_bytes(int dev) const;   // every device-tier record's per-cell regions on card `dev`, and the
                                           // fixed parts past the plan's one set a row (StoreConfig::booked_rows)
+    // The window's shape on `dev` for the host's quiet-point step (SAGUARO_HOST_WINDOW_GROWS; host_plan.hpp's
+    // WindowElastic reads it).
+    struct WindowFacts {
+        int64_t cap = 0;          // the cap now (StoreConfig::window_cells)
+        int records = 0;          // the idle device-tier records with a windowed part on the card
+        uint64_t cell_bytes = 0;  // one record's windowed bytes a cell of the cap adds
+        uint64_t bytes = 0;       // the windowed VRAM bytes on the card now (every device-tier record's)
+        uint64_t room = 0;        // the bytes the window can still take: the idle records' regions grown to the
+                                  // context's cap (min of the record's cells and max_cells - 1)
+    };
+    WindowFacts window_facts(int dev) const;
+    // The windowed parts' VRAM bytes on `dev`: every device-tier record's windowed region there.
+    uint64_t window_bytes(int dev) const;
+    // The window moves to `window` cells (the host's quiet point; clamped to [window_floor, max_cells - 1]): the
+    // cap (StoreConfig::window_cells) and every idle device-tier record's windowed regions move with it - a grow
+    // pulls cells back from the host tier into a larger VRAM region, a shrink gives the oldest cells to the host
+    // tier and the VRAM back. The record's held positions (split + vram.cells) are conserved. A busy record (a row
+    // holds it: a step under way may point into its regions) keeps the window it has; a record's save under way is
+    // stopped first (claim - the record stays dirty and is saved after its next turn). Soft per record: one that
+    // cannot move (no memory for the new region or the host reserve) stays as it is. false + err only when a
+    // record's move failed halfway (the record keeps the window it has; `why` the caller may say).
+    bool resize_window(int64_t window, std::string& err);
+    // The window gives `want` bytes back on `dev` (dev_alloc, under a need: before the idle parking and before
+    // the family's cache gives way again - the window is performance-only, the cache's slots are experts a decode is
+    // waiting for): the cap moves to the widest cap that frees at least `want` on `dev` AND whose new regions fit
+    // the card's free (the shrink's transient: a new region is taken while the old is still held) - never past
+    // window_floor - and the idle records' windowed regions move with it. The bytes freed (<= want; soft - a busy
+    // record holds what it has, and a move the card refuses leaves the record as it is). 0: the window cannot give
+    // (at its floor, nothing on `dev` can, or the seat says nothing about the card). `conv` is the allocating
+    // record's id for the give's log line (0: none).
+    uint64_t give_window(int dev, uint64_t want, uint64_t conv = 0);
     const model::ModelSpec& spec() const { return spec_; }
     const StoreConfig& config() const { return cfg_; }
     void touch(Record& r) { r.stamp = ++tick_; }
@@ -247,9 +306,18 @@ private:
     void* dev_alloc(int dev, size_t bytes, const Record* self, bool fixed = false);
     void* card_take(int dev, size_t bytes);
     uint64_t fixed_past(int dev, uint64_t more) const;
-    Record* lru_idle_device(const Record* self) const;
+    // The next idle device record to park (never `self`, never busy): with recent_split on, old (turn ended
+    // more than recent_s ago) before recent, least recently used inside a group, and never saving or fetching;
+    // off, the least recently used (smallest stamp), as before - the save/fetch exclusion is part of the split.
+    Record* idle_device_pick(const Record* self) const;
     bool park_for_room(const Record* self);
     bool windowed(size_t i) const;
+    bool windowed_at(size_t i, int64_t window) const;
+    uint64_t window_bytes_all() const;
+    uint64_t window_bytes_at(int dev, int64_t window) const;   // window_bytes if the cap moved to `window` (idle
+                                                               // records' regions with it; busy records keep theirs)
+    bool move_record_window(Record& r, int64_t window, std::string& err);   // one record's windowed regions toward a
+                                             // cap; a busy record keeps its window (a step under way stays valid)
     bool host_reserve(Record& r, size_t i, int64_t cells, std::string& err);
     bool slide(Record& r, int64_t need, std::string& err);
     int each_fixed(Record& r, const std::function<bool(size_t, const model::PartRegion&)>& copy) const;

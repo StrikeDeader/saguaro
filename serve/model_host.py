@@ -47,6 +47,15 @@ def is_model_host(cfg: dict) -> bool:
     return cfg.get("engine") == "model-host" or exe.startswith("saguaro-model")
 
 
+def seen_devices(cfg: dict):
+    """"devices" as the engine numbers them: it sees only the config's "gpu" cards, from 0.  1.4.1's setup wrote the
+    machine's own numbers there too ("gpu": [1], "devices": [1])."""
+    devs, gpu = cfg.get("devices"), cfg.get("gpu")
+    if isinstance(devs, list) and devs == gpu and max(devs, default=0) >= len(devs):
+        return list(range(len(devs)))
+    return devs
+
+
 def host_args(cfg: dict) -> list[str]:
     """The host's command line from a config."""
     args = [str(cfg["exe"]), "--serve", "--pack", str(cfg["pack"])]
@@ -58,7 +67,7 @@ def host_args(cfg: dict) -> list[str]:
         args += ["--mmproj", str(cfg["mmproj"])]
     if cfg.get("vision_exe"):          # the vision program's path (gl-pictures-141: Glimmer's tower drives it;
         args += ["--vision-exe", str(cfg["vision_exe"])]   # absent: a family whose tower is in the host)
-    devs = cfg.get("devices")
+    devs = seen_devices(cfg)
     if devs is not None:
         args += ["--devices", ",".join(str(d) for d in (devs if isinstance(devs, list) else [devs]))]
     numa = cfg.get("numa")             # the cards' NUMA nodes, one per device (absent: the host's probe)

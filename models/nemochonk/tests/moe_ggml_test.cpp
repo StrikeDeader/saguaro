@@ -2,11 +2,13 @@
 // linked with the pinned ggml-base / ggml-cpu): the Q2_K, IQ3_S and the unsloth UD-IQ2_XXS / UD-IQ3_XXS expert
 // types' (IQ2_XXS / IQ2_XS / IQ2_S / IQ1_S / IQ3_XXS) decodes vs ggml's to_float, the Q8_K activation codes vs
 // quantize_row_q8_K_ref, and the row dots of Q2_K / IQ3_S / IQ2_XXS / IQ2_XS / IQ2_S / IQ1_S / IQ3_XXS (Q8_K)
-// and MXFP4 / Q8_0 (Q8_0) vs ggml-cpu's generic vec_dot rows (bit-exact, x86) and its runtime vec_dot (the
-// SIMD path llama.cpp runs; rel 1e-5), on weights quantised by ggml itself.  The experts' up -> down on the
-// Q2_K file's mixed types, Q2_K up with MXFP4 down and the reverse, and on the unsloth files' mixed IQ types,
-// against the same rows composed from ggml's.  nc-gl-quant-types adds Q3_K and IQ4_XS (UD-IQ3_XXS's experts,
-// the UD-IQ2_XXS file's dense tensors).  No GPU.
+// and MXFP4 / Q8_0 (Q8_0) vs ggml-cpu's generic vec_dot rows (that library's -march=native build: bit-exact
+// where it does not fuse mul into add, within the stated fused-site bound where it does - see the bound
+// comment at rows_vs_ggml's comparison) and its runtime vec_dot (the SIMD path llama.cpp runs; rel 1e-5), on
+// weights quantised by ggml itself.  The experts' up -> down on the Q2_K file's mixed types, Q2_K up with
+// MXFP4 down and the reverse, and on the unsloth files' mixed IQ types, against the same rows composed from
+// ggml's.  nc-gl-quant-types adds Q3_K and IQ4_XS (UD-IQ3_XXS's experts, the UD-IQ2_XXS file's dense
+// tensors).  No GPU.
 #include "nemochonk/moe/moe.hpp"
 
 #include "ggml-cpu.h"
@@ -167,12 +169,6 @@ static void rows_vs_ggml(uint32_t wt, const char* name, size_t in, size_t rows) 
               trial);
         for (size_t r = 0; r < rows; ++r) {
             const float y = qrow_dot(wt, raw.data() + r * rb, in, ac.data(), ad.data());
-#if NC_GGML_GENERIC
-            const float g = generic_dot(wt, raw.data() + r * rb, act.data(), in);
-            exact += std::memcmp(&y, &g, 4) == 0;
-            CHECK(std::memcmp(&y, &g, 4) == 0, "%s row %zu trial %d: %.9g != ggml generic %.9g", name, r, trial,
-                  (double)y, (double)g);
-#endif
             const float s = runtime_dot(wt, raw.data() + r * rb, act.data(), in);
             double den = 0;
             {
@@ -181,6 +177,22 @@ static void rows_vs_ggml(uint32_t wt, const char* name, size_t in, size_t rows) 
                 round_act(wt, x.data(), xd.data(), in);
                 for (size_t k = 0; k < in; ++k) den += std::fabs((double)wd[k] * xd[k]);
             }
+#if NC_GGML_GENERIC
+            const float g = generic_dot(wt, raw.data() + r * rb, act.data(), in);
+            exact += std::memcmp(&y, &g, 4) == 0;
+            // ggml-cpu's generic rows are that library's -march=native build: on an FMA machine GCC fuses
+            // their mul-into-add sites (sums[l] += d*aux32[l], sumf -= dmin*sumi, acc += d*bsum, ...) into
+            // one rounding, while this library's rows (built without -march) round twice - the same exact
+            // integer products either way.  A fused site moves the row by at most u*(|term| + 2*|partial|),
+            // u = 2^-24, so a row by (1 + 2*N_sites)*u*den (+ O(u^2)): N_sites is 9*(in/256) for the
+            // K-quants, 8*(in/256) for IQ4_XS, 2*(in/256) for Q2_K, in/32 for the Q8_0 / MXFP4 shape - at
+            // in=4096 that worst case is ~3.4e-5*den and the measured worst over this test's data is
+            // 3.6e-8*den (scratch/fma_bound).  1e-4*den is >2x the worst case and ~1e3 below a
+            // transcription bug's O(den); where ggml-cpu does not fuse, the rows stay bit-exact.
+            const double grel = den > 0 ? std::fabs((double)y - g) / den : std::fabs((double)y - g);
+            CHECK(grel <= 1e-4, "%s row %zu trial %d: %.9g vs ggml generic %.9g, rel %.3g (bound 1e-4)", name, r,
+                  trial, (double)y, (double)g, grel);
+#endif
             const double rel = den > 0 ? std::fabs((double)y - s) / den : std::fabs((double)y - s);
             worst = std::fmax(worst, rel);
         }
@@ -218,8 +230,24 @@ static void expert_vs_ggml(uint32_t tu, uint32_t td, const char* name) {
         gs[l] = runtime_dot(td, dn.data() + l * row_bytes(td, fexp), aa.data(), fexp);
 #endif
 #if NC_GGML_GENERIC
-    CHECK(a == ga, "%s expert up == ggml's rows + relu^2 (bit-exact)", name);
-    CHECK(slot == gs, "%s expert slot == ggml's rows (bit-exact)", name);
+    // The generic rows are ggml-cpu's -march=native build: on an FMA machine they fuse their mul-into-add
+    // sites (one rounding), this library's rows do not (two) - the same exact integer products, a
+    // double-rounding difference of at most (1 + 2*N_sites)*2^-24*den per row (rows_vs_ggml's bound
+    // comment), composed here through relu^2 and the second quantisation.  The same 1e-4*mx bound the
+    // non-x86 branch puts on the runtime-SIMD difference - a strictly larger perturbation on the same
+    // data - covers it with ~1e3 measured margin; where ggml-cpu does not fuse, the vectors stay
+    // bit-exact (0 <= bound).
+    double worst_a = 0, mx_a = 0, worst = 0, mx = 0;
+    for (size_t o = 0; o < fexp; ++o) {
+        worst_a = std::fmax(worst_a, std::fabs((double)a[o] - ga[o]));
+        mx_a = std::fmax(mx_a, std::fabs((double)ga[o]));
+    }
+    CHECK(worst_a <= 1e-4 * mx_a, "%s expert up vs ggml's rows + relu^2: %.3g of %.3g", name, worst_a, mx_a);
+    for (size_t l = 0; l < lat; ++l) {
+        worst = std::fmax(worst, std::fabs((double)slot[l] - gs[l]));
+        mx = std::fmax(mx, std::fabs((double)gs[l]));
+    }
+    CHECK(worst <= 1e-4 * mx, "%s expert slot vs ggml's rows: %.3g of %.3g", name, worst, mx);
 #else
     double worst = 0, mx = 0;
     for (size_t l = 0; l < lat; ++l) {

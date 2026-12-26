@@ -17,7 +17,7 @@ measured figures of every machine, this one among them, are on one screen: [SPEE
 | Ling-3.2-air | `saguaro-ling` (`maya-ling`) | builds and runs on an RX 9070 XT (gfx1201; since 1.2.8): Maya-S at 32K read a 2K prompt at ~1800 tok/s and wrote 37.5 tok/s; its K/V grows on ROCm's virtual memory - [below](#ling-32-air) |
 | ERNIE-5.5-Flash | `saguaro-ds4`, DeepSeek's engine | builds, and the setup offers it; the README lists it as run on an RX 9070 XT. No speed measured on AMD yet |
 | NemoChonk Nano | `saguaro-model` | builds, and the setup offers it (`--model nemochonk`), text only; not measured on AMD yet |
-| Muse Glimmer 1.5 30B | `saguaro-model` | builds, and the setup offers it (`--model glimmer`), text only; not measured on AMD yet |
+| Muse Glimmer 1.5 30B | `saguaro-model` | builds, and the setup offers it (`--model glimmer`), text only; measured on the RX 9070 XT: [SPEEDS.md](SPEEDS.md) |
 
 `./saguaro.sh --check` on an AMD PC lists the same. Report how a model runs on your card in an
 [issue](https://github.com/ksanislo/saguaro/issues).

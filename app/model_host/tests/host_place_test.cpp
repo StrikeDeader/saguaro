@@ -435,6 +435,273 @@ void window_cases() {
     fake::configure(one);
     CHECK(mem::make_device_part_memory()->unified(), "an integrated GPU's memory is unified");
 }
+// SAGUARO_HOST_WINDOW_GROWS (the PLAN's four items, on the fake's cards): QFN's numbers (host_plan.hpp's
+// WindowGrow - trigger 512 MiB, band 512 MiB, step 256 MiB, cell step 8192); the window grows into free card
+// memory at a quiet point, gives under a need - the first to give, before the cache gives way again - does not
+// swing (a give since the last quiet point takes nothing back), and the switch off changes nothing.
+void window_grows_cases() {
+    const app::WindowGrow g;
+    CHECK(g.trigger_bytes == (512ull << 20) && g.band_bytes == (512ull << 20) && g.step_bytes == (256ull << 20) &&
+              g.step_cells == 8192,
+          "grows: QFN's numbers - trigger 512 MiB, band 512 MiB, step 256 MiB, cell step 8192");
+    CHECK(g.band_top() == (1ull << 30), "grows: the band top is the trigger + the band (1 GiB)");
+    // the band IS the hysteresis: a give-way that left the card AT the band top is never grown back by the sample
+    // that sees it there (vram_giveway.hpp:60-67) - no swinging around one line
+    CHECK(g.grow_ask(g.band_top(), 1ull << 30) == 0 && g.grow_ask(g.band_top() - 1, 1ull << 30) == 0,
+          "grows: at or under the band top the window takes nothing");
+    CHECK(g.grow_ask(g.band_top() + 1, 1ull << 30) == 1, "grows: one byte above the band top it takes one");
+    CHECK(g.grow_ask(4ull << 30, 1ull << 30) == g.step_bytes, "grows: at most one step a round");
+    CHECK(g.grow_ask(4ull << 30, 4096) == 4096 && g.grow_ask(4ull << 30, 0) == 0 && g.grow_ask(0, 1ull << 30) == 0,
+          "grows: at most the room the records can use");
+    CHECK(g.shrink_ask(g.trigger_bytes, 1ull << 30) == 0 && g.shrink_ask(g.trigger_bytes + 1, 1ull << 30) == 0,
+          "gives: at or above the trigger the card is not being taken");
+    CHECK(g.shrink_ask(0, 1ull << 30) == g.step_bytes && g.shrink_ask(0, 4096) == 4096 && g.shrink_ask(0, 0) == 0,
+          "gives: at most one step and at most what is shrinkable");
+    {
+        app::WindowElastic el;
+        el.init({2, 0});
+        CHECK(el.index(0) == 1 && el.index(2) == 0 && el.index(3) == -1, "grows: the per-card give flag's seat");
+    }
+
+    // grows at a quiet point: the window takes the free card memory, every position's bytes kept
+    {
+        shape(1, 4ull << 30);
+        auto mem = mem::make_device_part_memory();
+        sm::ModelSpec s;
+        s.info.family = "window-grows-test";
+        s.state = {sm::StatePart{"kv", sm::Tier::both, 8, 0, {}, {}, 0, 2}};
+        conv::StoreConfig sc;
+        sc.initial_cells = 16;
+        sc.max_cells = 1 << 20;
+        sc.window_cells = 64;
+        sc.host_step_cells = 64;
+        sc.part_dev = {0};
+        sc.window_floor = 8;
+        conv::Store store(s, *mem, sc);
+        std::string err;
+        conv::Record* r = store.create(1, err);
+        CHECK(r != nullptr && store.ensure_cells(*r, 1004, err), "grows: the conversation reads (%s)", err.c_str());
+        if (r) {
+            write_cells(s, *r, 0, 1004);
+            CHECK(r->views[0].split > 0 && r->views[0].vram.cells == 64, "grows: slid at the load's window");
+            app::WindowElastic el;
+            el.on = true;
+            el.init({0});
+            el.quiet(store, *mem);
+            CHECK(store.config().window_cells == 1036, "grows: the quiet point took the free card memory (%lld)",
+                  (long long) store.config().window_cells);
+            CHECK(r->views[0].vram.cells == 1036 && r->views[0].split == 0,
+                  "grows: the window's cells came back onto the card (split %lld)", (long long) r->views[0].split);
+            CHECK(bad_cells(s, *r, 1004) == 0, "grows: every position's bytes kept through the grow");
+            CHECK(store.stats().window_grows == 1 && store.stats().window_grow_bytes == 7776, "grows: counted once, %llu bytes",
+                  (unsigned long long) store.stats().window_grow_bytes);
+        }
+    }
+
+    // gives under a need: the card refuses, the window gives first (before the cache gives way again), the need is
+    // served and no conversation parks
+    {
+        shape(1, 2ull << 20);
+        auto mem = mem::make_device_part_memory();
+        sm::ModelSpec s;
+        s.info.family = "window-gives-test";
+        s.state = {sm::StatePart{"kv", sm::Tier::both, 8, 0, {}, {}, 0, 2},
+                   sm::StatePart{"keys", sm::Tier::vram, 4, 0, {}, {}, 0, 1}};
+        conv::StoreConfig sc;
+        sc.initial_cells = 16;
+        sc.max_cells = 1 << 20;
+        sc.window_cells = 16384;
+        sc.host_step_cells = 64;
+        sc.part_dev = {0, 0};
+        sc.window_floor = 1024;
+        conv::Store* st = nullptr;
+        std::vector<std::string> order;
+        sc.window_give = [&st, &order](int dev, size_t bytes, uint64_t conv) -> uint64_t {
+            order.push_back("give");
+            return st->give_window(dev, bytes, conv);
+        };
+        sc.make_room = [&order](int, size_t, bool failed, uint64_t) {
+            order.push_back(failed ? "cache-give-forced" : "cache-give");
+        };
+        conv::Store store(s, *mem, sc);
+        st = &store;
+        std::string err;
+        conv::Record* a = store.create(1, err);
+        if (a && store.ensure_cells(*a, 20000, err)) {
+            write_cells(s, *a, 0, 20000);
+            CHECK(a->views[0].vram.cells == 16384 && a->views[1].vram.cells == 32768, "gives: the first read at the window");
+            const void* hog = mem->alloc(0, 1810240);   // somebody else's bytes: 24 KiB left free
+            CHECK(hog != nullptr, "gives: the card is squeezed");
+            conv::Record* b = store.create(2, err);
+            CHECK(b != nullptr, "gives: the second conversation is admitted (%s)", err.c_str());
+            if (b && store.ensure_cells(*b, 4000, err)) {
+                write_cells(s, *b, 0, 4000);
+                CHECK(store.stats().window_gives == 1 && store.stats().window_give_bytes == 106624,
+                      "gives: the window gave (%llu gives, %llu bytes)",
+                      (unsigned long long) store.stats().window_gives, (unsigned long long) store.stats().window_give_bytes);
+                CHECK(store.config().window_cells == 3056, "gives: the window shrank to free the need (%lld)",
+                      (long long) store.config().window_cells);
+                bool gave = false, forced = false;
+                for (const std::string& o : order) {
+                    if (o == "give") gave = true;
+                    if (o == "cache-give-forced") forced = true;
+                }
+                CHECK(gave && !forced, "gives: the window gave first - the cache never gave way again");
+                const bool a_home = a->tier == conv::Tier::device;
+                CHECK(a_home, "gives: nothing parked - the window's give was enough");
+                if (a_home) {
+                    CHECK(bad_cells(s, *a, 20000) == 0, "gives: the first conversation's bytes kept");
+                    CHECK(a->views[0].split == 25136 && a->views[0].vram.cells == 3056,
+                          "gives: the positions conserved (split %lld)", (long long) a->views[0].split);
+                }
+                CHECK(bad_cells(s, *b, 4000) == 0 && b->views[0].vram.cells == 4096, "gives: the second reads whole");
+            } else {
+                CHECK(false, "gives: the need was served (%s)", err.c_str());
+            }
+        } else {
+            CHECK(false, "gives: the first conversation reads (%s)", err.c_str());
+        }
+    }
+
+    // gives under a need the window cannot alone serve: the window gives first (down to its floor), then the cache
+    // gives way again and the idle park serves the rest - the old order, the window ahead of it
+    {
+        shape(1, 2ull << 20);
+        auto mem = mem::make_device_part_memory();
+        sm::ModelSpec s;
+        s.info.family = "window-gives-test";
+        s.state = {sm::StatePart{"kv", sm::Tier::both, 8, 0, {}, {}, 0, 2},
+                   sm::StatePart{"keys", sm::Tier::vram, 4, 0, {}, {}, 0, 1}};
+        conv::StoreConfig sc;
+        sc.initial_cells = 16;
+        sc.max_cells = 1 << 20;
+        sc.window_cells = 16384;
+        sc.host_step_cells = 64;
+        sc.part_dev = {0, 0};
+        sc.window_floor = 1024;
+        conv::Store* st = nullptr;
+        std::vector<std::string> order;
+        sc.window_give = [&st, &order](int dev, size_t bytes, uint64_t conv) -> uint64_t {
+            order.push_back("give");
+            return st->give_window(dev, bytes, conv);
+        };
+        sc.make_room = [&order](int, size_t, bool failed, uint64_t) {
+            order.push_back(failed ? "cache-give-forced" : "cache-give");
+        };
+        conv::Store store(s, *mem, sc);
+        st = &store;
+        std::string err;
+        conv::Record* a = store.create(1, err);
+        if (a && store.ensure_cells(*a, 20000, err)) {
+            write_cells(s, *a, 0, 20000);
+            const void* hog = mem->alloc(0, 1810240);
+            conv::Record* b = store.create(2, err);
+            if (b && store.ensure_cells(*b, 20000, err)) {
+                write_cells(s, *b, 0, 20000);
+                int first_give = -1, first_forced = -1;
+                for (size_t i = 0; i < order.size(); ++i) {
+                    if (first_give < 0 && order[i] == "give") first_give = (int) i;
+                    if (first_forced < 0 && order[i] == "cache-give-forced") first_forced = (int) i;
+                }
+                CHECK(first_give >= 0 && first_forced > first_give,
+                      "gives: the window gave before the cache gave way again (%d, %d)", first_give, first_forced);
+                CHECK(store.stats().window_gives == 1 && store.config().window_cells == 1024,
+                      "gives: the window gave what it could, down to its floor (%llu, %lld)",
+                      (unsigned long long) store.stats().window_gives, (long long) store.config().window_cells);
+                CHECK(a->tier == conv::Tier::host && store.stats().short_parks == 1,
+                      "gives: the idle park served the rest, as today");
+                CHECK(bad_cells(s, *b, 20000) == 0, "gives: the served conversation reads whole");
+            } else {
+                CHECK(false, "gives: the need was served (%s)", err.c_str());
+            }
+        } else {
+            CHECK(false, "gives: the first conversation reads (%s)", err.c_str());
+        }
+    }
+
+    // does not swing: a need's give arms the rule - the next quiet point takes nothing back; the one after (no give
+    // between) takes (QFN's round rule: a round that gives does not also grow)
+    {
+        shape(1, 4ull << 30);
+        auto mem = mem::make_device_part_memory();
+        sm::ModelSpec s;
+        s.info.family = "window-swing-test";
+        s.state = {sm::StatePart{"kv", sm::Tier::both, 8, 0, {}, {}, 0, 2}};
+        conv::StoreConfig sc;
+        sc.initial_cells = 16;
+        sc.max_cells = 1 << 20;
+        sc.window_cells = 16384;
+        sc.host_step_cells = 64;
+        sc.part_dev = {0};
+        sc.window_floor = 1024;
+        app::WindowElastic el;
+        el.on = true;
+        el.init({0});
+        conv::Store* st = nullptr;
+        sc.window_give = [&st, &el](int dev, size_t bytes, uint64_t conv) -> uint64_t {
+            return el.give(*st, dev, bytes, conv);
+        };
+        conv::Store store(s, *mem, sc);
+        st = &store;
+        std::string err;
+        conv::Record* r = store.create(1, err);
+        CHECK(r != nullptr && store.ensure_cells(*r, 20000, err), "no-swing: the conversation reads (%s)", err.c_str());
+        if (r) {
+            write_cells(s, *r, 0, 20000);
+            const uint64_t got = el.give(store, 0, 65536, r->id);
+            CHECK(got == 65536 && store.config().window_cells == 8192,
+                  "no-swing: the need's give freed 64 KiB (%llu, cap %lld)", (unsigned long long) got,
+                  (long long) store.config().window_cells);
+            el.quiet(store, *mem);   // the give since the last quiet point takes nothing back
+            CHECK(store.config().window_cells == 8192 && store.stats().window_grows == 0,
+                  "no-swing: the quiet point after a give takes nothing back (%lld)",
+                  (long long) store.config().window_cells);
+            CHECK(bad_cells(s, *r, 20000) == 0, "no-swing: every byte kept through the give");
+            el.quiet(store, *mem);   // no give between: the window takes the free card memory
+            CHECK(store.config().window_cells == 16384 && store.stats().window_grows == 1,
+                  "no-swing: the next quiet point takes (%lld)", (long long) store.config().window_cells);
+            CHECK(r->views[0].vram.cells == 16384 && r->views[0].split == 11808 && bad_cells(s, *r, 20000) == 0,
+                  "no-swing: the window grew back, every byte kept (split %lld)", (long long) r->views[0].split);
+        }
+    }
+
+    // the switch off changes nothing: the window stays exactly the load's resolve_window decision
+    {
+        shape(1, 4ull << 30);
+        auto mem = mem::make_device_part_memory();
+        sm::ModelSpec s;
+        s.info.family = "window-off-test";
+        s.state = {sm::StatePart{"kv", sm::Tier::both, 8, 0, {}, {}, 0, 2}};
+        conv::StoreConfig sc;
+        sc.initial_cells = 16;
+        sc.max_cells = 1 << 20;
+        sc.window_cells = 16384;
+        sc.host_step_cells = 64;
+        sc.part_dev = {0};
+        sc.window_floor = 1024;
+        app::WindowElastic el;
+        el.on = false;   // SAGUARO_HOST_WINDOW_GROWS off: nothing runs
+        el.init({0});
+        conv::Store* st = nullptr;
+        sc.window_give = [&st, &el](int dev, size_t bytes, uint64_t conv) -> uint64_t {
+            return el.give(*st, dev, bytes, conv);
+        };
+        conv::Store store(s, *mem, sc);
+        st = &store;
+        std::string err;
+        conv::Record* r = store.create(1, err);
+        CHECK(r != nullptr && store.ensure_cells(*r, 20000, err), "off: the conversation reads (%s)", err.c_str());
+        if (r) {
+            write_cells(s, *r, 0, 20000);
+            el.quiet(store, *mem);
+            CHECK(store.config().window_cells == 16384 && store.stats().window_grows == 0,
+                  "off: the quiet point changed nothing (%lld)", (long long) store.config().window_cells);
+            CHECK(el.give(store, 0, 1ull << 30, r->id) == 0 && store.config().window_cells == 16384,
+                  "off: the give returns nothing");
+            CHECK(store.stats().window_gives == 0 && bad_cells(s, *r, 20000) == 0, "off: nothing moved, nothing counted");
+        }
+    }
+}
 // F6: a slide moves the window's kept half down in place - the card never holds a second window (the plan's
 // transient is half the largest part). A counting seat over the host one: the device bytes' peak through slides.
 struct CountingMemory final : mem::PartMemory {
@@ -638,7 +905,11 @@ void budget_log_cases() {
     f.slots = {10};
     f.floor = {4};
     f.slot_bytes = {100};
-    auto rig = [&](const char* name) {
+    for (const auto [name, conv] : {std::pair<const char*, uint64_t>{"expert cache", 42},
+                                    std::pair<const char*, uint64_t>{"host-held weights:", 7}}) {
+        // b and cache live in this frame, not in a factory's: give_way / take_back hold references to
+        // cache and outlive any factory call (a rig lambda that returned them read a dead stack slot -
+        // dangle_repro in the plan's scratch shows the give log then fails wherever that slot is reused)
         app::CardBudget b;
         uint64_t cache = 10 * 100;
         f.name = name;
@@ -653,11 +924,6 @@ void budget_log_cases() {
             cache += n;
             return n;
         };
-        return std::make_pair(std::move(b), cache);
-    };
-    for (const auto [name, conv] : {std::pair<const char*, uint64_t>{"expert cache", 42},
-                                    std::pair<const char*, uint64_t>{"host-held weights:", 7}}) {
-        auto [b, cache] = rig(name);
         uint64_t gave = 0;
         std::string give_text;
 #if !defined(_WIN32)
@@ -814,6 +1080,7 @@ int main() {
         glimmer_cases();
         toy_cases();
         window_cases();
+        window_grows_cases();
         vision_loan_cases();
         widest_window_cases();
         plan_while_serving();
