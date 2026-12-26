@@ -16,7 +16,7 @@ BASE = "5b06db11f4"
 GENERATE = "engines/qfn/src/program/generate.cpp"
 # step -> (first, last) line of BASE's generate.cpp
 STEPS = {"load_args": (1869, 3721), "load_weights": (3722, 5178),
-         "load_sessions": (5179, 6477)}
+         "load_sessions": (5179, 6477), "load_tiers": (6478, 7911)}
 # step -> [(new text, old text)], each exactly once
 SEAMS = {
     "load_args": [
@@ -44,6 +44,14 @@ SEAMS = {
     "load_sessions": [
         ("    std::vector<float>& logits = state_.logits = std::vector<float>((size_t) n_vocab);\n",
          "    std::vector<float> logits((size_t) n_vocab);\n"),
+    ],
+    "load_tiers": [
+        ("    strata::kernels::cpu::ExpertPool& pool = state_.pool.emplace(o.pool_workers,",
+         "    strata::kernels::cpu::ExpertPool pool(o.pool_workers,"),
+        ("    state_.host_relief_scope.emplace();   // seam (unit 1d): clears the hook when the engine goes, as "
+         "main()'s guard did\n",
+         "    struct HostReliefScope {\n        ~HostReliefScope() { strata::core::set_host_relief(nullptr); }\n"
+         "    } host_relief_scope;\n"),                # (the struct is qfn_engine.hpp's)
     ],
 }
 FIRST = "    // ---- moved: "                               # the line before the first moved line

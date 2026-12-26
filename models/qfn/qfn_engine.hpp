@@ -11,6 +11,7 @@
 
 #include "saguaro_qfn/config/options.hpp"
 #include "saguaro_qfn/core/expert_cache.hpp"
+#include "saguaro_qfn/core/expert_source.hpp"
 #include "saguaro_qfn/core/layer.hpp"
 #include "saguaro_qfn/core/model_spec.hpp"
 #include "saguaro_qfn/core/mtp.hpp"
@@ -79,6 +80,11 @@ struct GpuStage {
     cudaEvent_t adapt_ev = nullptr;
     bool adapt_live = false;                             ///< swaps of this request are in flight on it
     int32_t* mrope = nullptr;                            ///< --vision: the image-position table on its device
+};
+
+// The host-relief hook reads the PLE table and the expert source: cleared before they go.
+struct HostReliefScope {
+    ~HostReliefScope() { strata::core::set_host_relief(nullptr); }
 };
 
 // The load's state: every main()-local the argv/settings/env resolution produces that the rest of main()
@@ -220,6 +226,15 @@ struct LoadState {
     int64_t fl_adaptive_max = 0;
     bool mtp_passes_on = false;
     strata::core::ModelGeometry* draft_geometry = nullptr;
+    // ---- unit 1d, load_tiers(), in declaration order (destroyed in reverse, as main()'s locals were)
+    std::optional<strata::core::FileExpertSource> src;
+    std::optional<strata::core::ArenaExpertSource> arena_src;
+    strata::core::ExpertSource* srcp = nullptr;
+    std::optional<strata::core::ExpertCache> xcache;
+    bool auto_cache = false;
+    bool reserve_adapted = false;
+    std::optional<strata::kernels::cpu::ExpertPool> pool;
+    std::optional<HostReliefScope> host_relief_scope;
     // <next state>
 };
 
@@ -236,6 +251,7 @@ private:
     int load_args(int argc, char** argv);   // 1a: arguments, settings, environment
     int load_weights();   // 1b: the geometry, the pack, the stages' weights, the layer split (the old :3722-:5178)
     int load_sessions();   // 1c: the sessions, the batch slots, the drafters, the head (the old :5179-:6477)
+    int load_tiers();   // 1d: the expert sources, the CPU pool, the expert cache (the old :6478-:7911)
     // <next fn>
 
     LoadState state_;

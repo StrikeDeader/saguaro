@@ -619,6 +619,7 @@ int QfnEngine::load(int argc, char** argv) {
     if (const int rc = load_args(argc, argv); rc != 0 || !state_.args_done) return rc;
     if (const int rc = load_weights(); rc != 0) return rc;
     if (const int rc = load_sessions(); rc != 0) return rc;
+    if (const int rc = load_tiers(); rc != 0) return rc;
     // <next step>
     state_.loaded = true;
     return 0;
@@ -5323,6 +5324,1480 @@ int QfnEngine::load_sessions() {
     state_.fl_adaptive_max = fl_adaptive_max;
     state_.mtp_passes_on = mtp_passes_on;
     state_.draft_geometry = &draft_geometry;
+    return 0;
+}
+
+// 1d: the expert sources, the CPU pool, the expert cache (the old :6478-:7911)
+int QfnEngine::load_tiers() {
+    // the earlier steps' state this span reads (the names it always used)
+    strata::config::Options& o = *state_.options;
+    const int& primary_device = state_.primary_device;
+    bool& multi_gpu = state_.multi_gpu;
+    const bool& remote_caches = state_.remote_caches;
+    std::string& err = state_.err;
+    const bool& native_pack = state_.native_pack;
+    const int64_t& slot_guard = state_.slot_guard;
+    strata::core::ModelGeometry& g = *state_.g;
+    int64_t& K = state_.K;
+    std::set<std::string>& skip = state_.skip;
+    strata::core::ModelSpec& spec = *state_.spec;
+    strata::core::NativeDense& native_dense = *state_.native_dense;
+    strata::core::SessionState& ss = *state_.ss;
+    strata::kernels::PleTable& ple_table = *state_.ple_table;
+    std::vector<std::unique_ptr<GpuStage>>& stages = state_.stages;
+    GpuStage* const& last_st = state_.last_st;
+    const bool& mtp_first = state_.mtp_first;
+    std::vector<std::pair<int32_t, int32_t>>& profile = state_.profile;
+    const bool& pf_borrow = state_.pf_borrow;
+    const int64_t& kPipeWindowMib = state_.kPipeWindowMib;
+    strata::exec::SplitSearchState& split_search_state = *state_.split_search_state;
+    std::vector<int>& numa_layer_nodes = state_.numa_layer_nodes;
+    std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>>& bslot_ss = state_.bslot_ss;
+    strata::core::MtpDrafter& mtp = *state_.mtp;
+#if defined(SAGUARO_HAVE_DFLASH2)
+    bool& use_df2 = state_.use_df2;
+#endif
+#if defined(SAGUARO_HAVE_DFLASH2)
+    bool& use_dm = state_.use_dm;
+#endif
+    std::vector<std::unique_ptr<strata::core::MtpDrafter>>& slot_mtp = state_.slot_mtp;
+    const int64_t& n_vocab = state_.n_vocab;
+    strata::core::NativeHead& native_head = *state_.native_head;
+
+    // ---- moved: the old :6478-:7911
+    // ---- the CPU expert pool
+    //
+    // R2.1: the experts are loaded into a RESIDENT ARENA by default.  The mmap path is kept behind
+    // `--mmap-experts` because it is the A/B arm, not because it is competitive.
+    //
+    // The reasoning is the review's C1 and it is now measured on both sides.  `FileExpertSource` maps the 34 GB
+    // file, and mapped file pages are the first thing the OS reclaims; the engine's rate then depends on whether
+    // the standby list happens to hold `experts.bin`, which is why two consecutive runs of the SAME BINARY with
+    // the SAME FLAGS measured 71.97 and 34.78 ms/token in the pool (7.54 vs 12.18 tok/s).  The arena is
+    // anonymous memory the engine owns, and the pool runs at 19.41 ms/token - 1.79x better than the warm mmap
+    // and 3.7x better than the cold one.
+    //
+    // IT IS NOT PINNED, and that is reported rather than hidden: `cudaHostRegister` on 31.64 GiB fails with
+    // "out of memory" (you cannot pin 34 of 63 GB) and the arena falls back to 4 KB anonymous pages.  That is
+    // fine for the CPU pool - which is all that exists today - and NOT fine for Phase 3, whose cache fills and
+    // CPU/PCIe miss split need the GPU to DMA out of this arena.  Read `note()` when that lands.
+    //
+    // The earlier "the arena does not fit" conclusion was WRONG and is worth recording: the failure was a stale
+    // CUDA error left set by the failed `cudaHostRegister` and read later by `gr_read`'s launch check.  See the
+    // note in `pinned.cu`.
+    strata::core::FileExpertSource& src = state_.src.emplace();
+    {   // the card, and whether this build has code for it (a binary built for other GPUs fails at its first kernel
+        // otherwise, after the whole expert arena has loaded) - before the arena starts loading
+        int dev = 0;
+        cudaDeviceProp p{};
+        const bool named = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess;
+        if (!named) cudaGetLastError();
+        const char* name = named && p.name[0] ? p.name : "(an unnamed GPU)";
+#if defined(SAGUARO_USE_HIP)
+        std::fprintf(stderr, "saguaro generate: GPU %d: %s (%s)\n", dev, name, named ? p.gcnArchName : "?");
+        // the first prompt's one-time hipBLAS library loads (about 2.5 s), done on a thread while the expert arena loads
+        if (named) g_warm_thr = std::thread([dev] { strata::prefill::warm_gemm_libraries(dev); });
+        // (RDNA4's matrix-core prompt attention is the default since 148-amd: the engine says so once, at its first prompt;
+        // SAGUARO_HIP_WMMA=0 turns it off.)
+#if defined(_WIN32)
+        // #468 #461: which HIP runtime was loaded - the bundled one beside the exe, or an AMD driver's System32 copy
+        if (HMODULE h = GetModuleHandleA("amdhip64_7.dll")) {
+            char path[MAX_PATH] = {};
+            if (GetModuleFileNameA(h, path, MAX_PATH) > 0) {
+                std::fprintf(stderr, "saguaro generate: HIP runtime %s\n", path);
+                // #1261: the bundled runtime sits beside the exe, but Windows bound the import to another copy (the AMD
+                // driver's, in System32, was seen with a different build): kernels of this engine can then fail
+                // (hipErrorInvalidDeviceFunction in the prompt GEMMs).  Said, not changed - the import is bound before main.
+                char exe[MAX_PATH] = {};
+                if (GetModuleFileNameA(nullptr, exe, MAX_PATH) > 0) {
+                    std::string beside(exe);
+                    const size_t cut = beside.find_last_of("\\/");
+                    beside = (cut == std::string::npos ? std::string() : beside.substr(0, cut + 1)) + "amdhip64_7.dll";
+                    if (GetFileAttributesA(beside.c_str()) != INVALID_FILE_ATTRIBUTES &&
+                        _stricmp(beside.c_str(), path) != 0) {
+                        std::fprintf(stderr, "saguaro generate: WARNING: the HIP runtime in use is not the bundled one beside "
+                                             "the engine (%s): if prompts fail with hipErrorInvalidDeviceFunction, tell the "
+                                             "maintainers with this log (#1261)\n",
+                                     beside.c_str());
+                        // #461: why the bundled one lost.  Its imports (rocm_kpack.dll and the C++ runtime) must be beside the
+                        // exe too; LoadLibraryEx on it with the search limited to its own folder says what is missing (126 =
+                        // a dependency).  A diagnostic only: the copy it loads is released at once and nothing is forced.
+                        SetLastError(0);
+                        HMODULE probe = LoadLibraryExA(beside.c_str(), nullptr,
+                                                       LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+                        const DWORD le = probe != nullptr ? 0 : GetLastError();
+                        if (probe != nullptr) FreeLibrary(probe);
+                        std::fprintf(stderr, "saguaro generate: the bundled runtime beside the engine %s (GetLastError %lu)%s\n",
+                                     probe != nullptr ? "loads on its own" : "does NOT load", (unsigned long) le,
+                                     le == 126 ? ": a DLL it imports is missing from the engine's folder (rocm_kpack.dll, "
+                                                 "msvcp140.dll, vcruntime140.dll, vcruntime140_1.dll); run START-HERE.bat "
+                                                 "again (0.1.40.3 and later copy them)" : "");
+                    }
+                }
+            }
+        }
+#endif
+#else
+        std::fprintf(stderr, "saguaro generate: GPU %d: %s, compute capability %d.%d%s\n", dev, name,
+                     strata::cc_major_of(p.major), strata::cc_minor_of(p.minor),
+                     strata::emulated_cc() ? " (SAGUARO_EMULATE_CC: a test mode, the card is emulated)" : "");
+#if !defined(SAGUARO_HIP_GFX906) && !defined(SAGUARO_GPU_METAL)   // a CUDA toolkit mismatch; the gfx906 HIP build has no CUDART_VERSION
+        {   // #542: a build whose libcudart is older than its headers (a CUDA 13 kit with a dangling libcudart.so that
+            // CMake resolved to the system's CUDA 12 one) reads cudaDeviceProp shifted - silently, and slowly
+            int rt = 0;
+            if (cudaRuntimeGetVersion(&rt) == cudaSuccess && rt / 1000 != CUDART_VERSION / 1000)
+                std::fprintf(stderr, "saguaro generate: WARNING: this engine was compiled with CUDA %d.%d headers but "
+                                     "loaded a CUDA %d.%d runtime (libcudart): GPU properties can read wrong and some "
+                                     "kernels go unused. Rebuild it against one toolkit (cmake -DCUDAToolkit_ROOT=<the "
+                                     "toolkit>, with its libcudart.so present) (#542)\n",
+                             CUDART_VERSION / 1000, CUDART_VERSION % 1000 / 10, rt / 1000, rt % 1000 / 10);
+        }
+#endif
+#endif
+        const std::string e = strata::core::device_code_error();
+        if (!e.empty()) {
+            std::fprintf(stderr, "saguaro generate: this engine has no code for %s (sm_%d%d): %s - rebuild it for this "
+                                 "card (setup does: START-HERE.bat --setup)\n", name, p.major, p.minor, e.c_str());
+            return 1;
+        }
+    }
+    strata::core::ArenaExpertSource& arena_src = state_.arena_src.emplace();
+    strata::core::ExpertSource*& srcp = state_.srcp = nullptr;
+    // P124x (a): the resident tier keeps a real margin beside it (resident_policy.hpp).  `--resident-budget-gib`
+    // names what the tier may pin; the shared K/V pool (the live streamed K/V and the parked conversations, one
+    // budget), the turn-save captures it bounds and the host's own working set - OS, harness, and the page cache
+    // the file tier reads through - have to fit in what is left.  On a 96 GB host the asked 68 GiB reached 89 GiB
+    // of RSS, 2-5 GiB of swap and 100k+ major faults before the aborts (mortar, 2026-11-24); a budget that keeps
+    // the margin is untouched, one that does not is cut to it, said.  SAGUARO_RESIDENT_BUDGET_CAP=0 keeps the
+    // asked budget as it is (rule (a)'s knob, review N2 - (b) has SAGUARO_VRAM_RESERVE_FLOOR=0 and (c)
+    // SAGUARO_PARK_SWAP_MIB=0; rule (d) has no operator knob, its switch is the recovered note itself): an
+    // operator who measured the box wins.  Parsed strictly (re-review L2): only exactly "0" turns the cap
+    // off - atoi read "off", "no" and every typo as 0 and silenced the rule that exists to save the box.
+    static const bool resident_cap_off = [] { const char* v = std::getenv("SAGUARO_RESIDENT_BUDGET_CAP");
+                                              return v != nullptr && std::string(v) == "0"; }();
+    if (o.resident_budget > 0 && !resident_cap_off) {
+        const uint64_t host_total = strata::platform::total_physical_memory();
+        // P124e (round 12, manager card A): the margin counts the K/V the host copies COMMIT - what is
+        // BACKED now plus the one growth step the elastic copies run ahead - never --max-context x slots.
+        // The elastic starts (every conversation holder pinned its 32768-cell step above, before the
+        // "pinned RAM for the K/V of every session" line) are the same at 262144 and 1048576, so the expert
+        // tier is sized the same at both: the merged rule counted the ceiling and cut the 68 GiB asked to
+        // 30.78 at 1048576 beside a 1.30 GiB start (mortar, 2026-11-27: -37 GiB of experts, +20% read time).
+        // Growth past the start takes its room when it arrives (the park / ram_reclaim give-back paths); a
+        // pinned-whole layout has already committed the whole context, and is counted whole by the same rule.
+        const uint64_t kv_pool = strata::core::resident::committed_kv_bytes(
+            strata::core::qsa_kv_host_bytes(), strata::core::qsa_kv_host_step_bytes());
+        const uint64_t cap = strata::core::resident::budget_cap(host_total, kv_pool);
+        if (host_total > 0 && o.resident_budget > cap) {
+            if (cap == 0)
+                // the tightest hosts: there is no budget that fits.  Said loudly and the asked figure kept -
+                // clamping to zero would silently flip the box out of the resident mode its setup named (N2)
+                std::fprintf(stderr, "saguaro generate: resident budget: this %.2f GiB host has no room for any tier beside "
+                                     "its K/V pool and captures (%.2f GiB) and the host's own margin (%.2f GiB): "
+                                     "--resident-budget-gib %.2f is kept as asked, but a host this full swaps every expert "
+                                     "read - shrink --max-context/--batch, or give the box more RAM (P124x)\n",
+                             (double) host_total / 1073741824.0,
+                             (double) strata::core::resident::runtime_bytes(kv_pool) / 1073741824.0,
+                             (double) strata::core::resident::host_margin_bytes(host_total) / 1073741824.0,
+                             (double) o.resident_budget / 1073741824.0);
+            else {
+                std::fprintf(stderr, "saguaro generate: resident budget: %.2f GiB of this host's %.2f GiB are kept for the tier, "
+                                     "not the %.2f GiB asked (--resident-budget-gib): the K/V pool and its captures take %.2f "
+                                     "GiB beside it and the host keeps %.2f GiB for itself, its other programs and the file "
+                                     "tier's page cache - a host with no margin swaps every expert read (P124x; "
+                                     "SAGUARO_RESIDENT_BUDGET_CAP=0 keeps the asked budget)\n",
+                             (double) cap / 1073741824.0, (double) host_total / 1073741824.0,
+                             (double) o.resident_budget / 1073741824.0,
+                             (double) strata::core::resident::runtime_bytes(kv_pool) / 1073741824.0,
+                             (double) strata::core::resident::host_margin_bytes(host_total) / 1073741824.0);
+                o.resident_budget = cap;
+            }
+        }
+    }
+    // PLAN-qfn-ram-tier-overcommit: the STOCK config's shape - no --resident-experts, no --resident-budget-gib,
+    // no --mmap-experts - puts every expert in one RAM arena, and the arena's whole load IS the expert tier
+    // (expert_tier_want's stock arm; the PLE decision below counts it).  The 1.3.6-rc1 gate's Paul box (31 GB
+    // RAM, a P40, Qwen4-35B-A3B UD-Q4_K_XL): the 19.92 GiB arena over 20.71 GiB available - the #633 check sees
+    // the arena alone fits and loads it, the K/V and the engine's own share push anon RSS to 22.4 GB and the
+    // kernel OOM-killed the engine.  The rule the PLE room uses (ple_auto.hpp) is the engine's RAM rule: the
+    // tier must fit MemAvailable less the committed K/V and the headroom.  So when the arena's whole load does
+    // not fit that room, the engine does not over-commit: the tier shrinks to the room and the experts past it
+    // read from the files - the #633 message's own advice, carried out, one line saying so.  With no room at
+    // all the tier shrinks to nothing and the run takes the file tier outright (the documented low-RAM mode).
+    // A reading that fails, or an arena that fits, keeps the shape as it is.
+    // (Not on Metal: the Mac's arena is the streamed one the Mac setup sizes - SAGUARO_METAL_ARENA_GB, the
+    // 1.3.5-rc4 Mac gate's fix counting the decode window beside the PLE table - and this fallback's resident
+    // file tier is not that shape.)
+#if !defined(SAGUARO_GPU_METAL)
+    if (!o.mmap_experts && !o.resident_cpu_experts && o.resident_budget == 0 && o.shared_expert_arena.empty()) {
+        // the headroom the resident mode the fallback runs as keeps (--resident-budget-gib's parse, above)
+        uint64_t headroom = 4ull << 30;
+        if (const char* v = std::getenv("SAGUARO_RESIDENT_HEADROOM_GIB"); v != nullptr && std::atof(v) >= 0.0)
+            headroom = (uint64_t) (std::atof(v) * 1073741824.0);
+        strata::core::detail::HostMemory hm;
+        if (strata::core::detail::host_available_memory(hm)) {
+            const uint64_t kv = strata::core::resident::committed_kv_bytes(
+                strata::core::qsa_kv_host_bytes(), strata::core::qsa_kv_host_step_bytes());
+            const uint64_t want = strata::core::detail::expert_tier_want(
+                false, 0, false, strata::kernels::cpu::expert_layout().total,
+                strata::kernels::cpu::expert_layout().max_blob, hm.available, hm.commit, kv, headroom);
+            const uint64_t room = strata::core::detail::tier_room(hm.available, hm.commit, kv, headroom);
+            if (want > 0 && want > room) {
+                if (room > 0) {
+                    o.mmap_experts = o.resident_cpu_experts = o.resident_pin = true;
+                    if (const char* v = std::getenv("SAGUARO_RESIDENT_PIN"); v != nullptr && std::string(v) == "0")
+                        o.resident_pin = false;
+                    o.resident_headroom = headroom;
+                    o.resident_budget = room;
+                    std::fprintf(stderr, "saguaro generate: the expert arena's whole load (%.2f GiB) does not fit the "
+                                         "RAM this install may use: %.2f GiB available, %.2f GiB of committed K/V and "
+                                         "the %.2f GiB headroom leave %.2f GiB of room (the rule the PLE room uses) - "
+                                         "the run takes the resident file tier, the hottest %.2f GiB of the experts the "
+                                         "GPU cache does not hold kept in RAM (--resident-budget-gib %.2f) and the "
+                                         "rest read from the files\n",
+                                 (double) want / 1073741824.0,
+                                 (double) std::min(hm.available, hm.commit) / 1073741824.0,
+                                 (double) kv / 1073741824.0, (double) headroom / 1073741824.0,
+                                 (double) room / 1073741824.0, (double) room / 1073741824.0,
+                                 (double) room / 1073741824.0);
+                } else {
+                    o.mmap_experts = true;
+                    std::fprintf(stderr, "saguaro generate: the expert arena's whole load (%.2f GiB) does not fit the "
+                                         "RAM this install may use and no room is left beside the %.2f GiB of "
+                                         "committed K/V and the %.2f GiB headroom (the rule the PLE room uses) - the "
+                                         "run takes the file tier, every expert read from the model files through the "
+                                         "OS file cache (--mmap-experts), which is slower when the RAM cannot keep "
+                                         "them\n",
+                                 (double) want / 1073741824.0, (double) kv / 1073741824.0,
+                                 (double) headroom / 1073741824.0);
+                }
+            }
+        }
+    }
+#endif
+    // PLAN-ple-disk-stalls item 1: --ple-io auto resolves HERE - after the K/V is pinned (its committed bytes
+    // are the reserve) and after the expert tier's budget is capped above (the tier's effective bytes), before
+    // the tier pins itself: the table's bytes are known (the provisional Direct open at the PLE block parsed
+    // them), and the decision is the pure rule (saguaro_qfn/core/ple_auto.hpp).  ram: the table is closed and
+    // reopened mapped and locked (the --ple-io ram path); direct: the row cache is the choice's, unless
+    // --ple-row-cache was given (then the options' stand, and the provisional open already carries it).  The
+    // one line says the choice and why.  An explicit --ple-io never comes here, and neither does a box the
+    // rule cannot read (unknown keeps direct, said).  The same rows come back either way: the mode moves where
+    // the bytes are read from, never what they are.
+    if (o.ple_io == "auto" && ple_table.is_open()) {
+        strata::core::pleauto::Facts pf;
+        pf.row_bytes = ple_table.row_bytes();
+        pf.table_bytes = ple_table.rows() * (uint64_t) pf.row_bytes;
+        strata::core::detail::HostMemory hm;
+        // (the same reading the pressure monitor's takes: MemAvailable under the cgroup limits, and on
+        // Windows the commit capacity beside it)
+        const bool hm_ok = strata::core::detail::host_available_memory(hm);
+        if (hm_ok) pf.available = std::min(hm.available, hm.commit);
+        // PLAN-ple-auto-oom / PLAN-ple-auto-oom2: the decision counts the host RAM the engine's expert RAM WILL
+        // take for this config, not 0 - the tier is sized AFTER this decision, and it takes the RAM the PLE table
+        // already holds (the table's pages, unlocked when its lock failed, are reclaimable: MemAvailable still
+        // counts them).  ONE function (expert_source.hpp's expert_tier_want) gives the figure for every config
+        // shape, the tier's own sizing sharing it, so the log line's "less the X GiB expert tier" is the real
+        // number: the named budget (--resident-budget-gib, capped above); the what-fits clamp when the resident
+        // mode is on and no budget was given (the rc1 gate's Paul box: counted 0 there, the 10.73 GiB table chose
+        // ram on 19.96 GiB available, the tier pinned over it and the kernel OOM-killed the engine); or - the
+        // STOCK config's shape, no resident flag and no --mmap-experts (rc2's Paul box, same kill: anon-rss
+        // 21.99 GB) - the expert ARENA's whole load, every expert in one RAM arena (the layout's bytes plus one
+        // blob of slack, the figure ArenaExpertSource::open's #633 check uses); --mmap-experts with no budget
+        // claims nothing up front (the file cache is the tier).  The rule (memory: context-wins-over-caches):
+        // K/V first, then the caches; the PLE table in RAM is a cache - it never pushes the process over the
+        // machine's RAM.  The auto tier's own bytes are not known here (the GPU cache fills below), so the figure
+        // counted is the most it can take; an unreadable RAM keeps the want at 0, as before.
+        // PLAN-qfn-ram-tier-overcommit: the K/V is counted first now - the what-fits arm of expert_tier_want
+        // yields the tier's room to it (the PLE room rule, turned around), so the figure counted is the size
+        // the auto tier really takes.
+        pf.kv = strata::core::resident::committed_kv_bytes(strata::core::qsa_kv_host_bytes(),
+                                                           strata::core::qsa_kv_host_step_bytes());
+        pf.tier = strata::core::detail::expert_tier_want(
+            o.resident_cpu_experts, o.resident_budget, o.mmap_experts,
+            strata::kernels::cpu::expert_layout().total, strata::kernels::cpu::expert_layout().max_blob,
+            hm.available, hm.commit, pf.kv, o.resident_headroom);
+#if defined(SAGUARO_GPU_METAL)
+        // Metal: the decode window's arena / mapped pack lands after this choice (1.3.5-rc4 Mac gate: ram chosen on 16.9 GiB,
+        // then the 14.4 GB arena -> killed); counted with the tier, so the line's "expert tier" shows it.
+        pf.tier += strata::core::model_step().ple_auto_window_bytes();
+#endif
+        const auto ch = strata::core::pleauto::decide(pf);
+        std::fprintf(stderr, "saguaro generate: --ple-io auto: %s\n", ch.why.c_str());
+        const uint64_t want_cache = o.ple_row_cache_explicit ? (uint64_t) std::max<int64_t>(o.ple_row_cache, 0)
+                                                             : ch.row_cache;
+        const bool reopen_ram = ch.ram && ple_table.mode() != strata::kernels::PleIo::Mmap;
+        const bool reopen_cache = !ch.ram &&
+            (ple_table.mode() != strata::kernels::PleIo::Direct ||
+             want_cache != (uint64_t) std::max<int64_t>(o.ple_row_cache, 0));
+        // the provisional open's own options, rebuilt for a mode and a cache: the choice's now (the downgrade
+        // below rebuilds them with the mode flipped - one builder, so the keepalive rule is said once)
+        const auto rebuild = [&](bool ram, uint64_t cache_rows) {
+            strata::kernels::PleIoOptions pio;
+            pio.mode = ram ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
+            pio.lock = ram;
+            pio.max_inflight = (uint32_t) o.ple_inflight;
+            pio.cache_rows = cache_rows;
+            pio.io_thread = !o.ple_sync_submit;
+            const char* ka = std::getenv("SAGUARO_SSD_KEEPALIVE");
+            const char* kw = std::getenv("SAGUARO_SSD_KEEPALIVE_WINDOW");
+            pio.keepalive_ms = ka != nullptr && *ka ? std::clamp(std::atof(ka), 0.0, 10000.0) : 100.0;
+            pio.keepalive_window_s = kw != nullptr && *kw ? std::clamp(std::atof(kw), 1.0, 86400.0) : 60.0;
+            if (pio.mode != strata::kernels::PleIo::Direct || !pio.io_thread) pio.keepalive_ms = 0;
+            return pio;
+        };
+        if (reopen_ram || reopen_cache) {
+            const auto pio = rebuild(ch.ram, want_cache);
+            const auto tr0 = Clock::now();
+            ple_table.close();
+            if (!ple_table.open(o.ple_gguf, err, pio)) {
+                std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+                return 1;
+            }
+            if (ch.ram)
+                std::fprintf(stderr, "saguaro generate: PLE table %s (--ple-io ram) in %.1f s\n",
+                             ple_table.locked() ? "locked in RAM" : "loaded (not locked)",
+                             std::chrono::duration<double>(Clock::now() - tr0).count());
+        }
+        // PLAN-ple-auto-oom / PLAN-ple-auto-oom2: the mlock failure also downgrades.  A table that could not be
+        // locked and leaves the process without room for what comes NEXT is pushing it over the machine's RAM -
+        // the pages are faulted in and the lock failed (mlock's ENOMEM on a full machine; the 1.3.5-rc1 gate's
+        // Paul box: the table loaded unlocked, 9 s later the kernel OOM-killed the engine).  The rc2 gate's box
+        // showed the old gate's hole: the table's pages are the shard's file-backed ones (reclaimable, so
+        // MemAvailable still counts them - the 10.73 GiB table left ~19 GiB "available", over the plan's 4 GiB
+        // margin) and `left` alone over the margin did not fire the downgrade; the expert RAM the decision
+        // counted - the stock config's arena: every expert in one anonymous, driver-registered load - then took
+        // what was left and the kernel killed the engine (anon-rss 21.99 GB) with the table's cache still held.
+        // The table's bytes are already faulted in, so what `left` must still hold is the tier the decision
+        // counted beside the table, the committed K/V and the margin; under that sum the table gives way.  A PLE
+        // table in RAM is a cache (memory: context-wins-over-caches), so downgrade it to direct: reopen it with
+        // the rule's own row cache for the RAM left, and say the line.  An explicit --ple-io never comes here -
+        // the user's choice stands.
+        if (ch.ram && !ple_table.locked()) {
+            strata::core::detail::HostMemory hm2;
+            if (strata::core::detail::host_available_memory(hm2)) {
+                const uint64_t left = std::min(hm2.available, hm2.commit);
+                const uint64_t need = strata::core::hostram::detail::sat_add(
+                    strata::core::hostram::detail::sat_add(pf.tier, pf.kv), strata::core::hostram::kReserveBytes);
+                if (left < need) {
+                    pf.available = left;
+                    const auto ch2 = strata::core::pleauto::decide(pf);   // the tier's share no longer fits: direct
+                    const uint64_t down_cache =
+                        o.ple_row_cache_explicit ? (uint64_t) std::max<int64_t>(o.ple_row_cache, 0) : ch2.row_cache;
+                    const auto pio2 = rebuild(false, down_cache);
+                    ple_table.close();
+                    if (!ple_table.open(o.ple_gguf, err, pio2)) {
+                        std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+                        return 1;
+                    }
+                    std::fprintf(stderr, "saguaro generate: --ple-io auto: PLE table downgraded to direct: the table "
+                                         "could not be locked and %.2f GiB are left, under the %.2f GiB the expert tier "
+                                         "and the plan's margin need (%s)\n",
+                                 (double) left / 1073741824.0,
+                                 (double) need / 1073741824.0, ch2.why.c_str());
+                }
+            }
+        }
+    }
+    if (o.mmap_experts) {
+        // FileExpertSource maps the pack's experts.bin: a canonical pack has it; a native (IQ) pack has it when
+        // built with `tools/iq_pack.py --experts-bin` (the per-layer blob sizes of its layout, PR #121).  The low-RAM
+        // mode: the experts come from the file through the OS cache instead of a pinned copy in RAM, for a PC whose
+        // GPU holds most of them but whose RAM cannot hold them all.
+        // CS-T: a native pack without experts.bin maps the model's GGUF shards instead (native_experts.txt's spans,
+        // checked against the files first) - no 30-77 GB copy of the experts on the disk
+        src.set_gguf(o.native_preset);
+        if (const char* v = std::getenv("SAGUARO_FETCH_THREADS"); v != nullptr && std::atoi(v) > 0)
+            src.set_fetch_threads(std::atoi(v));
+        if (!src.open(o.pack, g.n_layers, g.n_expert, err)) {
+            std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+            return 1;
+        }
+        // CS-T (basalt PR 1781): the SSD page budget and the give-back flag - the mapped file's pages are capped
+        // (least recently used experts give theirs back and are read from the file on their next use) and/or handed
+        // back to the file itself when the engine stops using an expert.  Both default to off.
+        const int64_t ssd_cache_mib = std::max<int64_t>(0, o.ssd_expert_cache_mib);
+        const int64_t ssd_headroom_mib = std::max<int64_t>(0, o.ssd_expert_cache_headroom_mib);
+        src.set_ssd_expert_cache((uint64_t) ssd_cache_mib << 20, (uint64_t) ssd_headroom_mib << 20);
+        if (ssd_cache_mib > 0 || ssd_headroom_mib > 0)
+            std::fprintf(stderr, "saguaro generate: SSD expert cache: budget %lld MiB, headroom %lld MiB\n",
+                         (long long) ssd_cache_mib, (long long) ssd_headroom_mib);
+        src.set_drop_expert_pages(o.drop_expert_pages);
+        if (o.drop_expert_pages)
+            std::fprintf(stderr, "saguaro generate: expert file pages are given back on release (--drop-expert-pages)\n");
+        std::fprintf(stderr, "saguaro generate: experts via mmap (--mmap-experts; %s)\n",
+                     src.gguf_mode() ? "the GGUF shards in place, no experts.bin" : "the A/B arm of R2.1");
+        // #286: with a RAM budget the hottest experts live in it, and the rest are read from the drive unbuffered
+        // when the file cache could not keep them beside the budget anyway (a 32 GB PC) - the mapped reads' page
+        // faults are small requests on the critical path, and their pages take the RAM the budget was sized for
+        // #773: without a RAM budget there is no RAM copy and the file cache IS the expert tier (measured on a
+        // 32 GB, 2 x 16 GB rig: forcing unbuffered reads there re-read 163-629 GB from the drive and halved the
+        // speed), so SAGUARO_UNBUFFERED_LOAD=1 is not honoured in that mode
+        if (o.resident_budget > 0) {
+            std::string why;
+            const bool ub = src.set_unbuffered(o.resident_budget, why);
+            std::fprintf(stderr, "saguaro generate: the file tier reads %s (%s)\n",
+                         ub ? "unbuffered" : "through the file cache", why.c_str());
+        } else if (const char* env = std::getenv("SAGUARO_UNBUFFERED_LOAD"); env != nullptr && env[0] != '\0' &&
+                   env[0] != '0') {
+            std::fprintf(stderr, "saguaro generate: the file tier reads through the file cache (SAGUARO_UNBUFFERED_LOAD=%s "
+                                 "ignored: without --resident-budget-gib the file cache holds the experts)\n", env);
+        }
+#if defined(_WIN32)
+        // the GPU cache's fill and the RAM copy read unbuffered even so: through the mapping their pages sat in the
+        // working set beside the copy (end_startup_unbuffered below, once the copy is built).  Windows, experts.bin
+        if (o.resident_cpu_experts && !src.unbuffered()) {
+            std::string why;
+            if (src.begin_startup_unbuffered(why))
+                std::fprintf(stderr, "saguaro generate: the GPU cache's fill and the RAM copy read unbuffered (%s)\n",
+                             why.c_str());
+            else if (why.find("SAGUARO_STARTUP_UNBUFFERED") == std::string::npos)
+                std::fprintf(stderr, "saguaro generate: the GPU cache's fill and the RAM copy read through the mapping "
+                                     "(%s)\n", why.c_str());
+        }
+#endif
+        // Linux I/O path: whole-blob preads instead of page faults, and the predicted experts of the next layers read
+        // ahead on I/O threads while the current layer computes (see FileExpertSource::set_io_prefetch).  0.2.0: on by
+        // default on Linux, with the decode gate (SAGUARO_IO_PF_GATE) and zero-copy page-cached experts
+        // (SAGUARO_COLD_OVERLAP=4); SAGUARO_IO_PREFETCH=0 / SAGUARO_IO_PF_GATE=0 / SAGUARO_COLD_OVERLAP=0 turn them off.
+        // io prefetch + the gate: the GGUF read in place and (0.2.1) an experts.bin pack; zero-copy only for the GGUF in place
+        const char* io_pf_env = std::getenv("SAGUARO_IO_PREFETCH");
+        const bool io_pf_default = (io_pf_env == nullptr || io_pf_env[0] == '\0') && src.linux_io_defaults();
+#if defined(__linux__)
+        if ((io_pf_env == nullptr || io_pf_env[0] == '\0') && !io_pf_default && !src.linux_file_defaults() && !src.unbuffered())
+            std::fprintf(stderr, "saguaro generate: file tier (experts.bin): io prefetch stays off by default here: the page cache has room "
+                                 "for %.0f%% of the experts (it helps from 55%%: 32 GB-class RAM, decode +20..34%% measured); "
+                                 "SAGUARO_IO_PREFETCH=1 turns it on anyway\n", src.cache_room_ratio() * 100.0);
+#endif
+        if (io_pf_default || (io_pf_env != nullptr && std::atoi(io_pf_env) != 0)) {
+            const char* th = std::getenv("SAGUARO_IO_PF_THREADS");
+            src.set_io_prefetch(true, th != nullptr ? std::atoi(th) : 0);
+            if (src.io_prefetch() && io_pf_default) {
+                const char* cv = std::getenv("SAGUARO_COLD_OVERLAP");
+                std::fprintf(stderr, "saguaro generate: file tier (Linux defaults, %s): page-cached experts "
+                                     "computed from the mapping (SAGUARO_COLD_OVERLAP=%s), io prefetch with whole-blob preads on %s I/O threads, "
+                                     "the decode's read-ahead %s; off: SAGUARO_COLD_OVERLAP=0, SAGUARO_IO_PREFETCH=0, "
+                                     "SAGUARO_IO_PF_GATE=0\n",
+                             src.linux_file_defaults() ? "the GGUF read in place" : "experts.bin: its pages are read from the mapping as they are",
+                             cv != nullptr && cv[0] != '\0' ? cv : (src.linux_file_defaults() ? "4" : "0"), th != nullptr ? th : "8",
+                             src.gate_on() ? "only while the page cache has room for it and it pays (SAGUARO_IO_PF_GATE=1)"
+                                           : "always (SAGUARO_IO_PF_GATE=0)");
+            } else if (src.io_prefetch())
+                std::fprintf(stderr, "saguaro generate: file tier io prefetch ON (SAGUARO_IO_PREFETCH=1): whole-blob preads, "
+                                     "the layer's uncached experts and the predicted ones read by %s I/O threads (SAGUARO_IO_PF_THREADS, default 8)%s\n",
+                             th != nullptr ? th : "8", src.gate_on() ? "; the decode's read-ahead gated (SAGUARO_IO_PF_GATE=0: always)" : "");
+            if (src.io_prefetch() && src.io_sched())
+                std::fprintf(stderr, "saguaro generate: io prefetch scheduling ON (SAGUARO_IO_PF_SCHED=1): a deadline per read, "
+                                     "confidence admission (SAGUARO_IO_PF_MINCONF), a per-window byte budget (SAGUARO_IO_PF_BUDGET_MB / _FRAC)\n");
+            if (!src.io_prefetch() && !io_pf_default)
+                std::fprintf(stderr, "saguaro generate: SAGUARO_IO_PREFETCH=1 is not available here (Linux mapped file tier "
+                                     "only, not with unbuffered reads); the file tier reads as before\n");
+            if (src.io_prefetch()) {   // recommend, never force: the engine runs as asked
+                const char* st = std::getenv("SAGUARO_IO_PF_STAGE");
+                if (st != nullptr && std::atoi(st) != 0)
+                    std::fprintf(stderr, "saguaro generate: note: SAGUARO_IO_PF_STAGE=1 (staging) measured faster only on a 32 GB-class "
+                                         "box (+25%% on an RTX 3060, 32 GB); it was slower at 16 GB and on an iGPU (docs/DETAILS.md, file tier I/O)\n");
+#if defined(SAGUARO_USE_HIP)
+                int igpu_dev = 0;
+                cudaDeviceProp igpu_p{};
+                if (cudaGetDevice(&igpu_dev) == cudaSuccess && cudaGetDeviceProperties(&igpu_p, igpu_dev) == cudaSuccess &&
+                    igpu_p.integrated != 0 && o.adapt_every > 0 && o.adapt_swaps > 0)
+                    std::fprintf(stderr, "saguaro generate: WARNING: SAGUARO_IO_PREFETCH=1 with the adaptive tier on an AMD iGPU (%s): "
+                                         "GPU resets were seen with this combination under memory pressure (Radeon 780M); "
+                                         "--adapt-every 100000 avoided them. Continuing as asked.\n", igpu_p.gcnArchName);
+                else
+                    (void) cudaGetLastError();
+#endif
+            }
+        } else if (const char* sv = std::getenv("SAGUARO_IO_STATS"); sv != nullptr && std::atoi(sv) != 0) {
+            src.set_io_stats(true);
+        }
+        srcp = &src;
+    } else {
+        arena_src.set_gguf(o.native_preset);   // plan v0.3 P6: a native pack may take its experts from shard 1
+        // Under WDDM (Windows, WSL2), a multi-GPU run (a layer split, or remote experts) starts with at most 8 GiB of
+        // mapped host pages: pinning all of it into two contexts leaves WDDM refusing every later allocation -
+        // measured on the 5080 + 3090 rig: cudaMemGetInfo and the next cudaMalloc fail.  Unregistered layers remain
+        // in the resident arena; their streamed experts go through the pinned staging ring.  A Linux driver has no
+        // such limit, so there the whole arena is pinned (#253).  SAGUARO_ARENA_PIN_GIB overrides both ways.
+        const int pin_env = strata::core::arena_pin_cap_gib();   // -1 unset, -2 "auto" (#243, Windows sliced pin)
+        const bool pin_wddm_cap = pin_env < 0 && (o.expert_cache_remote[0] > 0 || multi_gpu) && under_wddm();
+        const uint64_t pin_limit = pin_env >= 0 ? (uint64_t) pin_env << 30 : pin_wddm_cap ? (8ull << 30) : 0;
+        if (pin_env >= 0)
+            std::fprintf(stderr, "saguaro generate: SAGUARO_ARENA_PIN_GIB=%d: %s\n", pin_env,
+                         pin_env == 0 ? "the whole expert arena is pinned" : "the expert arena's pinning is capped");
+        else if (pin_wddm_cap)
+            std::fprintf(stderr, "saguaro generate: multi-GPU under WDDM: at most 8 GiB of the expert arena is pinned "
+                                 "(SAGUARO_ARENA_PIN_GIB changes it)\n");
+        // ---- SAGUARO_PIN_BY_NEED=1 (default off: the prefix pinning above, byte-identical).  WDDM does not let the
+        // pin grow past ~RAM/2, and the prefix spends it on layers 0-31 whatever the GPU holds: layers 32-47 stay 100 %
+        // CPU while ~10 GiB of pinned blobs sit in GPU-resident experts no DMA ever reads.  Pinning is registered
+        // BEFORE the arena's pages are touched (pinned.cu), so the set must be chosen here, before arena_src.open: the
+        // profile is already read, and the GPU cache's size - opened much later - is ESTIMATED from the same free-VRAM
+        // reading its auto sizing uses (the weights, session and drafter are loaded by now, host registration takes no
+        // VRAM): the first R ranked pairs are taken as GPU-resident, and the rest (then the unranked pairs, in layer
+        // order) are what the arena pins, hottest first, until the driver refuses.  R is under-estimated a little
+        // (x0.98): a resident pair pinned by mistake costs a few MiB, a hot non-resident one skipped costs DMA.
+        // SAGUARO_PIN_BY_NEED_SKIP=<n> forces R.  Single GPU, profile given, no helper caches only.
+        std::vector<std::pair<int32_t, int32_t>> pin_cand;   // the non-resident estimate, by decreasing rank, then the resident one
+        size_t pin_nonres = 0;                               // (how many of them are the non-resident estimate)
+        if (const char* pn = std::getenv("SAGUARO_PIN_BY_NEED"); pn != nullptr && pn[0] != '\0' && pn[0] != '0') {
+            const char* off_why = profile.empty() ? "it needs --expert-profile (the ranking)"
+                                : multi_gpu || o.peer_device >= 1 ? "not with a layer split or a peer GPU"
+                                : std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
+                                              [](int n) { return n > 0; }) ? "not with helper caches on other GPUs"
+                                : nullptr;
+            if (off_why != nullptr) {
+                std::fprintf(stderr, "saguaro generate: pin by need: off (%s); the prefix pinning stays\n", off_why);
+            } else {
+                const auto& pl = strata::kernels::cpu::expert_layout();
+                size_t skip = profile.size();
+                if (const char* sk = std::getenv("SAGUARO_PIN_BY_NEED_SKIP"); sk != nullptr && sk[0] != '\0') {
+                    skip = std::min<size_t>(profile.size(), (size_t) std::max<long long>(std::atoll(sk), 0));
+                } else {
+                    // the bytes the GPU cache will hold: --expert-cache N slots of the largest blob, or what auto sizing
+                    // finds free (the same reserve terms as "expert cache auto" below, without its small-card rescue,
+                    // which only ever grants MORE slots)
+                    uint64_t cap_bytes;
+                    if (o.expert_cache > 0) {
+                        cap_bytes = (uint64_t) o.expert_cache * pl.max_blob;
+                    } else {
+                        const int64_t pf_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
+                        int64_t mtp_b = (!o.mtp.empty() && native_head.loaded())
+                                            ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
+#if defined(SAGUARO_HAVE_DFLASH2)
+                        if (use_df2 && native_head.loaded()) mtp_b += (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) + (48 << 20);   // DFlash2's own draft head and logits
+                        if (use_dm) mtp_b += (int64_t) strata::core::DmtpDrafter::kTail * n_vocab * 4 + (8 << 20);   // DMTP's draft logits
+#endif
+                        if (stages.empty())
+                            for (const auto& d : slot_mtp) mtp_b += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
+                        const int64_t pipe_b = o.pipeline_windows <= 0 ? 0
+                            : (kPipeWindowMib << 20) + (o.pipeline_windows >= 2 ? 2 * (int64_t) strata::exec::gdn_snapshot_bytes(split_search_state, ss) : 0);
+                        const int64_t room = (int64_t) strata::core::device_free_bytes() -
+                                             ((((int64_t) o.vram_reserve_mib + pf_mib) << 20) + mtp_b + pipe_b);
+                        cap_bytes = room > 0 ? (uint64_t) room : 0;
+                    }
+                    cap_bytes = cap_bytes / 100 * 98;
+                    uint64_t used = 0;
+                    skip = 0;
+                    for (const auto& pr : profile) {
+                        const uint64_t b = pl.native ? (pl.blob_bytes(pr.first) + 255) / 256 * 256 : (uint64_t) pl.max_blob;
+                        if (used + b > cap_bytes) break;
+                        used += b;
+                        ++skip;
+                    }
+                }
+                std::vector<uint8_t> seen((size_t) (g.n_layers * g.n_expert), 0);
+                for (const auto& pr : profile)
+                    if (pr.first >= 0 && pr.first < g.n_layers && pr.second >= 0 && pr.second < g.n_expert)
+                        seen[(size_t) (pr.first * g.n_expert + pr.second)] = 1;
+                pin_cand.assign(profile.begin() + (long) skip, profile.end());
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    for (int64_t e = 0; e < g.n_expert; ++e)
+                        if (!seen[(size_t) (l * g.n_expert + e)]) pin_cand.emplace_back((int32_t) l, (int32_t) e);
+                pin_nonres = pin_cand.size();   // (the report counts these)
+                // what the cap leaves over goes to the pairs taken as GPU-resident (last in line): the adaptive tier
+                // swaps them out as the conversation moves, and the prompt read streams whatever is not resident then
+                pin_cand.insert(pin_cand.end(), profile.begin(), profile.begin() + (long) skip);
+                std::fprintf(stderr, "saguaro generate: pin by need: %zu of the %zu ranked pairs taken as GPU-resident "
+                                     "(SAGUARO_PIN_BY_NEED_SKIP=<n> sets it), %zu candidates to pin\n",
+                             skip, profile.size(), pin_nonres);
+                arena_src.set_pin_priority(pin_cand, pin_nonres);
+            }
+        }
+        // The arena pins until the OS refuses; on Windows that leaves no page-locked memory for the small buffers the
+        // engine allocates after it (the verify window's staging: "mapped staging allocation failed", exit 1).  Keep a
+        // reserve while the arena pins and hand it back after (pin_budget.hpp).
+        strata::core::pin_reserve_take();
+        if (!numa_layer_nodes.empty()) arena_src.set_numa_layer_nodes(numa_layer_nodes);
+        // SAGUARO_PARALLEL_LOAD: a layer split across NUMA nodes fills each layer's experts from its card's node
+        if (strata::core::parallel_load_mode() == 1 && !stages.empty() && strata::platform::numa_node_count() > 1) {
+            auto node_of = [](int dev) {
+                char bus[32] = {0};
+                return cudaDeviceGetPCIBusId(bus, sizeof bus, dev) == cudaSuccess ? strata::platform::numa_node_of_pci(bus) : -1;
+            };
+            std::vector<int> nodes((size_t) g.n_layers, node_of(0));
+            for (const auto& st : stages)
+                for (int64_t l = st->lb; l < st->le && l < g.n_layers; ++l) nodes[(size_t) l] = node_of(st->dev);
+            if (std::find(nodes.begin(), nodes.end(), -1) == nodes.end()) arena_src.set_load_layer_nodes(std::move(nodes));
+        }
+        const bool arena_ok = arena_src.open(o.pack, g.n_layers, g.n_expert, /*threads=*/6, err, pin_limit,
+                                             o.shared_expert_arena);
+        strata::core::pin_note_arena(arena_src.pinned_arena_bytes());
+        strata::core::pin_sim_report("after the expert arena");
+        strata::core::pin_reserve_release_soft();
+        if (!arena_ok) {
+            std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+            return 1;
+        }
+        if (!pin_cand.empty()) {
+            const auto& pl = strata::kernels::cpu::expert_layout();
+            uint64_t cand_b = 0, pin_b = 0;
+            for (size_t ci = 0; ci < pin_nonres; ++ci) {
+                const auto& pr = pin_cand[ci];
+                const uint64_t b = pl.blob_bytes(pr.first);
+                cand_b += b;
+                if (arena_src.pinned(pr.first, pr.second)) pin_b += b;
+            }
+            int64_t pcie_layers = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l) pcie_layers += arena_src.pcie_layer(l) ? 1 : 0;
+            std::fprintf(stderr, "saguaro generate: pin by need: %zu ranges, %.2f GiB pinned, %.1f %% of the non-resident "
+                                 "experts (%lld of %lld layers have a PCIe share)\n",
+                         arena_src.pin_ranges(), (double) pin_b / 1073741824.0,
+                         cand_b > 0 ? 100.0 * (double) pin_b / (double) cand_b : 0.0, (long long) pcie_layers,
+                         (long long) g.n_layers);
+        }
+        if (!arena_src.ram_warning().empty())   // #633: said before the load's numbers, which it explains
+            std::fprintf(stderr, "saguaro generate: WARNING: %s\n", arena_src.ram_warning().c_str());
+        std::fprintf(stderr, "saguaro generate: expert arena: %s\n", arena_src.note().c_str());
+        std::fprintf(stderr, "saguaro generate: loaded %.2f GiB at %.2f GiB/s\n",
+                     (double) strata::kernels::cpu::expert_layout().total / (1024.0 * 1024 * 1024),
+                     arena_src.load_gib_per_second());
+        // A rate under ~0.2 GiB/s is not the hardware.  Task Scheduler / service contexts throttle this
+        // read+fill about 24x (measured 0.05 vs 1.42 GiB/s for the same binary, args and cache state; the
+        // scheduler's defaults - Below normal priority and a least-privilege token - were the only
+        // difference between the runs).  Say so instead of letting the user blame the disk; see
+        // docs/DETAILS.md, "Running it at startup (Task Scheduler)".
+#ifdef _WIN32   // a Windows launch context; elsewhere a load this slow is the disk
+        if (arena_src.load_gib_per_second() > 0.0 && arena_src.load_gib_per_second() < 0.2) {
+            std::fprintf(stderr,
+                         "saguaro generate: hint: ~24x below what this hardware streams from a normal "
+                         "launch. If Saguaro is started by Task Scheduler or a service, register the task "
+                         "with Priority 4 (Normal) and 'Run with highest privileges' - the scheduler's "
+                         "defaults (Below normal + a least-privilege token) throttle the load. See "
+                         "docs/DETAILS.md ('Running it at startup').\n");
+        }
+#endif
+        srcp = &arena_src;
+        if (o.drop_expert_pages)
+            std::fprintf(stderr, "saguaro generate: WARNING: --drop-expert-pages needs --mmap-experts or "
+                                 "--resident-experts: the arena path reads each expert once\n");
+    }
+#if defined(__linux__)
+    // 0.1.43.1: on by default (SAGUARO_ADAPT_CALLBACK_WARMUP=0 turns it off).  Linux threads inherit the creator's CPU mask, and
+    // the host pins itself to one CPU later; a callback thread the driver creates lazily after that would run on the
+    // host's CPU and fight the host's spin-wait (985 us instead of 4 us per callback, #1964 #1975).  Windows CPU Sets are
+    // per thread and not inherited.
+    if (const char* e = std::getenv("SAGUARO_ADAPT_CALLBACK_WARMUP"); !(e && e[0] == '0')) {
+        // The driver creates its host-callback thread lazily. Create it before ExpertPool pins this thread.
+        if (cudaLaunchHostFunc(nullptr, [](void*) {}, nullptr) != cudaSuccess ||
+            cudaStreamSynchronize(nullptr) != cudaSuccess) {
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "saguaro generate: could not warm up the GPU host-callback thread (continuing)\n");
+        } else {
+            std::fprintf(stderr, "saguaro generate: GPU host-callback thread started before host-core pinning\n");
+        }
+    }
+#endif
+    if (o.pool_measure)
+        o.pool_affinity = measure_pool_affinity(srcp, o.pool_workers, !o.no_host_worker, o.pool_tasks);
+    strata::kernels::cpu::ExpertPool& pool = state_.pool.emplace(o.pool_workers, /*pin=*/true, /*host_works=*/!o.no_host_worker,
+                                        o.pool_affinity, o.pool_tasks);
+    std::fprintf(stderr, "saguaro generate: CPU pool tasks/phase: %d%s, participating threads: %d\n",
+                 o.pool_tasks ? o.pool_tasks : 3 * (pool.workers() + (pool.host_works() ? 1 : 0)),
+                 o.pool_tasks ? " (capped by rows)" : " (automatic)",
+                 pool.workers() + (pool.host_works() ? 1 : 0));
+    if (pool.plan_limit()[0] != '\0' && !pool.explicit_cores())   // the default count: what it was bounded by (a configured count is never changed; --pool-cores has its own line below)
+        std::fprintf(stderr, "saguaro generate: CPU pool: %d workers by default (%d physical cores, %d logical processors; bounded by %s)\n",
+                     pool.workers(), pool.plan_cores(), pool.plan_logical(), pool.plan_limit());
+    if (srcp == &arena_src && strata::kernels::cpu::active_numa_split().on && !strata::kernels::cpu::active_numa_split().test)
+        std::fprintf(stderr, "saguaro generate: NUMA split on, but this model's experts come from the arena path: memory is "
+                             "not placed per node (known limitation)\n");
+    // kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): a K/V host copy that cannot pin for lack of
+    // RAM asks HERE first, and it takes from the EVICTABLE consumers in order of cheapest to refetch - never by
+    // refusing while a cache could still give way.  The PLE row cache is a pure cache (its rows re-read from the
+    // table on demand, no state to keep), so it hands its bytes back first; the resident expert tier then covers the
+    // rest from its coldest end (as DS4's take-from-experts does in VRAM), down to its floor.  A conversation is only
+    // parked when neither is enough.  The card must be quiet before the tier trims: a trimmed expert must not be
+    // mid-DMA out of the complement (the PLE shrink is host-side and needs no quiet).
+    strata::core::set_host_relief([srcp, pt = &ple_table](uint64_t bytes) -> uint64_t {
+        if (bytes == 0) return 0;
+        static std::mutex one;   // (two growths at once: the caches give to one at a time; never held over a wait for a card)
+        uint64_t got = 0;
+        {   // paul-oom-140b6: first the park pool's idle blocks - freed parks' 16 MiB segments kept mapped for the next
+            // park (up to SAGUARO_PARK_POOL_MIB, 8 GiB): RAM nobody holds, which only the pressure tick trimmed before
+            // round 2: counted as the RAM `available` really gained across the trim (measured_give) - a claim
+            // the host never saw must not stand in for the tier's give
+            const auto before = strata::core::available_host_bytes();
+            const strata::core::IdleHostGiven idle = strata::core::give_idle_host_ram((size_t) bytes);
+            const size_t pooled = idle.total();
+            if (pooled > 0) {
+                const uint64_t real = strata::core::host_grow::measured_give(
+                        before, strata::core::available_host_bytes(), pooled);
+                got += real;
+                std::fprintf(stderr, "saguaro: KV streaming: the park pool gives %.2f GiB of idle blocks back to a growing "
+                                     "conversation's K/V, the held turn captures %.2f, the untaken pre-reads %.2f (%.2f GiB of "
+                                     "RAM came back)\n", (double) idle.pool / 1073741824.0,
+                             (double) idle.captures / 1073741824.0, (double) idle.pre_reads / 1073741824.0,
+                             (double) real / 1073741824.0);
+            }
+            if (got >= bytes) return got;
+        }
+        {   // cheapest to refetch first: the PLE row cache (a cache, not the table - the rows it drops are re-read)
+            const std::lock_guard<std::mutex> lk(one);
+            constexpr uint64_t kPLEFloorRows = 65536;   // the cache keeps serving, small (RAM pressure stage 3's floor)
+            const uint64_t cap = pt->row_cache_rows();
+            const uint64_t rb = pt->row_bytes();
+            if (cap > kPLEFloorRows && rb > 0) {
+                const uint64_t want_rows = (bytes - got + rb - 1) / rb;   // the rows that would free the rest
+                const uint64_t next = std::max<uint64_t>(kPLEFloorRows, cap > want_rows ? cap - want_rows : 0);
+                if (next < cap && pt->shrink_row_cache(next)) {
+                    const uint64_t now = pt->row_cache_rows();
+                    got += (cap - now) * rb;
+                    std::fprintf(stderr, "saguaro: KV streaming: the PLE row cache gives %.2f MiB back to a growing "
+                                         "conversation's K/V (%llu -> %llu rows; its rows re-read from the table)\n",
+                                 (double) ((cap - now) * rb) / 1048576.0, (unsigned long long) cap,
+                                 (unsigned long long) now);
+                }
+            }
+        }
+        if (got >= bytes) return got;
+        const uint64_t rest = bytes - got;
+        if (srcp != nullptr) {
+            int ndev = 0;
+            if (cudaGetDeviceCount(&ndev) == cudaSuccess)
+                for (int d = 0; d < ndev; ++d) {
+                    const strata::core::OnDevice on(d);
+                    if (strata::core::device_sync() == cudaErrorNotReady) return got;   // (refused: the card may read it)
+                    (void) cudaGetLastError();
+                }
+            const std::lock_guard<std::mutex> lk(one);
+            got += srcp->relieve_ram(rest);
+        }
+        return got;
+    });
+    state_.host_relief_scope.emplace();   // seam (unit 1d): clears the hook when the engine goes, as main()'s guard did
+    if (pool.is_hybrid() && pool.affinity() != strata::kernels::cpu::PoolAffinity::All) {
+        const char* aff_str = pool.affinity() == strata::kernels::cpu::PoolAffinity::PCores ? "p-cores" :
+                              pool.affinity() == strata::kernels::cpu::PoolAffinity::All ? "all" : "auto";
+        std::fprintf(stderr, "saguaro generate: hybrid CPU detected (%d P-cores / %d threads, %d E-cores), pool workers: %d, affinity: %s\n",
+                     pool.p_cores(), pool.p_threads(), pool.e_cores(), pool.workers(), aff_str);
+    }
+    {   // where the threads run (--host-core)
+        const strata::kernels::cpu::CpuTopology ht = strata::kernels::cpu::detect_cpu_topology(true, o.pool_affinity);
+        // the pool's own order, not a fresh detection's: SAGUARO_NUMA_SPLIT interleaves the sockets
+        const std::vector<int>& wc = pool.worker_cores();
+        std::string on;
+        for (int i = 0; i < pool.workers() && i < (int) wc.size(); ++i)
+            on += (i > 0 ? "," : "") + std::to_string(wc[(size_t) i]);
+        std::fprintf(stderr, "saguaro generate: %d pool workers on logical processors %s, the host thread on %d%s "
+                             "(--host-core %s)\n", pool.workers(), on.c_str(), ht.host_core,
+                     pool.host_works() ? " (draining too)" : "",
+                     strata::kernels::cpu::host_core_setting() == strata::kernels::cpu::HostCore::Last      ? "last"
+                     : strata::kernels::cpu::host_core_setting() == strata::kernels::cpu::HostCore::Sibling ? "sibling"
+                                                                                                             : "first");
+        // the same facts in plain words, and whether each worker has a physical core of its own
+        std::fprintf(stderr, "saguaro generate: %s\n", pool.placement_line().c_str());
+        // --aux-cpus: the plan, now the workers' CPUs are known; the threads that exist already (the CUDA driver's) move
+        // now when it is on, the ones created later pin themselves (saguaro_qfn/platform/aux_cpus.hpp)
+        const size_t nw = std::min<size_t>((size_t) pool.workers(), wc.size());
+        std::fprintf(stderr, "%s\n",
+                     strata::aux_cpus::set_topology(ht.host_core, std::vector<int>(wc.begin(), wc.begin() + (long) nw)).c_str());
+    }
+    if (o.no_ple_prefetch) strata::kernels::ple_prefetch_enable(false);
+    // ---- R4's slot storage.  Allocated AFTER the weights and the session, so `cudaMemGetInfo` inside `open`
+    // sees the memory this process actually has left rather than the card's idle figure - and refuses with both
+    // numbers if the slots do not fit, instead of handing back a cache smaller than it was asked for.
+    // (decided BEFORE the cache is sized: a fall-back backs the context state whole - 1.2 GiB at 1M context on a
+    // single P40 - and the auto size counted that VRAM as free, so the cache overshot and backed off by a quarter)
+    // P124e (round 4, manager card test): the VRAM follow rule (qsa_set_vram_elastic) made the sessions' context-scaled
+    // device state - page tables, pooled indexer keys, the block-score scratch, the RoPE tables - VMM ranges backed
+    // for one start step each.  A conversation that grows past it takes new chunks, and on a card the expert cache
+    // has filled, the room can only come from the cache: the serve loop's give path (SAGUARO_ELASTIC_SLOTS_GIVE),
+    // which needs the cache in VMM.  Where that cannot run, back the context state whole NOW (the free-VRAM figure
+    // the cache then sizes from is today's, and so is every number the card test compares).
+    // P124e (round 5, manager card): round 4 also required the RAM-arena expert tier (srcp == &arena_src), and the
+    // card's own rig cannot have it: --resident-budget-gib implies --mmap-experts (the argument parse sets it), so
+    // on MORTAR - the acceptance rig - the rule ALWAYS fell back to backing --max-context whole: that is the
+    // ~3.4 GiB the card measured between 262144 and 1048576 (and the reason 262144 cost more than round 3's carve).
+    // The arena was never actually needed: the give evicts the cache's COLDEST resident experts, and an evicted
+    // expert answers from wherever the source keeps it - the mapped file tier is exactly the mode where the file
+    // answers (blob_stable/prefetch are the same interface), as they do for every cache miss already.  Any expert
+    // source can feed the relief; only the OTHER guards (below) genuinely stop the give.
+    bool vram_follow_on = strata::core::qsa_vram_follow_active();
+    const bool vram_follow_give =
+        vram_follow_on && srcp != nullptr && o.adapt_async == 0 && !o.prefill_head_alias && o.peer_device < 0 &&
+        !o.vram_elastic && !remote_caches;
+    if (vram_follow_on && !vram_follow_give) {
+        const char* why = srcp == nullptr ? "there is no expert source to read evicted experts from"
+                        : o.adapt_async ? "--adapt-async is on"
+                        : o.prefill_head_alias ? "--prefill-head-alias is on"
+                        : o.peer_device >= 0 ? "--peer-device is on"
+                        : o.vram_elastic ? "--vram-elastic owns the cache's segments"
+                                         : "a helper cache is on another GPU";
+        std::fprintf(stderr, "saguaro generate: VRAM follows use: FELL BACK on CUDA%d (%s): the expert cache gives no "
+                             "room, backing the context's device state whole for --max-context %lld now, as before P124e\n",
+                     primary_device, why, (long long) o.max_context);
+        auto back_whole = [&](strata::core::SessionState& u, int dev) {
+            const strata::core::OnDevice on(dev);
+            if (!strata::core::qsa_scores_back_whole(u.scores_elastic, o.max_context)) return false;
+            for (int64_t j = 0; u.qsa_states != nullptr && j < u.qsa_alloc; ++j)
+                if (!strata::core::qsa_follow_back_whole(u.qsa_states[u.qsa_ord0 + j])) return false;
+            return u.host_follow == nullptr || strata::core::qsa_follow_back_whole(*u.host_follow);
+        };
+        bool ok = back_whole(ss, primary_device);
+        for (auto& st : stages) ok = ok && back_whole(st->ss, st->dev);
+        for (size_t k = 0; k < bslot_ss.size(); ++k) {
+            const int dev = k == 0 ? primary_device : stages[k - 1]->dev;
+            for (auto& u : bslot_ss[k]) ok = ok && back_whole(*u, dev);
+        }
+        if (!ok) {
+            std::fprintf(stderr, "saguaro generate: the context's device state does not fit in VRAM%s\n",
+                         vram_free_note().c_str());
+            return 1;
+        }
+        vram_follow_on = false;   // (the load's numbers and the fits are today's from here: nothing trails)
+        strata::core::qsa_vram_follow_off();
+    } else if (vram_follow_on) {
+        strata::core::ExpertCache::set_vmm(true);   // the caches (this card and the stages') give chunks through it
+        std::fprintf(stderr, "saguaro generate: VRAM follows use: ENGAGED on CUDA%d (%s): the sessions' context device "
+                             "state (page tables, the indexer's keys, the selection scratch, the RoPE tables) holds "
+                             "%llu MiB at load and grows with each conversation past --max-context's start\n",
+                     primary_device, strata::core::vmm_reason(primary_device),
+                     (unsigned long long)
+                         ((strata::core::qsa_follow_backed_bytes() + strata::core::qsa_scores_backed_bytes(ss.scores_elastic)) >> 20));
+    } else {
+        // P124e (round 5, manager card): the ONE line saying whether the elastic VRAM path is engaged or fell back
+        // is said even when the rule never reached the decision above - with the condition that stopped it.
+        const char* why = strata::core::qsa_vram_follow_wanted()
+                              ? "no streamed session state exists to follow (nothing was made elastic at build time)"
+                              : strata::core::qsa_vram_follow_why();
+        std::fprintf(stderr, "saguaro generate: VRAM follows use: OFF on CUDA%d (%s): the sessions' context device "
+                             "state is carved whole for --max-context %lld, as before P124e\n",
+                     primary_device, why, (long long) o.max_context);
+    }
+    // p3-binding-probe (PLAN-p3-binding-probe item 6 part 1 step 3; ref/ARCH-saguaro.md 5.5, ref/SPEC-saguaro.md
+    // PERF-7, ref/DECISIONS.md D-025, ref/P3-BREAKDOWN.md Q11): the K/V binding probe runs once per device at load and
+    // says its one line - which binding (remap / pointer_table / copy) this device's conversation K/V rows will use,
+    // and why.  The probe (saguaro::mem::binding_probe) gathers the device's facts, reads the compiled per-backend/OS
+    // verdict (P2.5's REPORT-vmm-remap.md - unmeasured until it lands, so nothing remaps yet), runs the 10-iteration
+    // self-test only where remap is possible, and chooses.  Nothing consumes the choice yet (p3-conv-owned-kv binds the
+    // rows to it); this is the probe the plan asks for, one line per device.
+    {
+        int n_bind_dev = 1;
+        if (cudaGetDeviceCount(&n_bind_dev) != cudaSuccess || n_bind_dev < 1) n_bind_dev = 1;
+        (void) cudaGetLastError();
+        for (int d = 0; d < n_bind_dev; ++d) {
+            const saguaro::mem::BindingProbe bp = saguaro::mem::binding_probe(d);
+            std::fprintf(stderr, "saguaro generate: binding CUDA%d: %s (%s)\n", d,
+                         saguaro::mem::binding_name(bp.binding), bp.why);
+        }
+    }
+    mem_mark("the weights, the session and the drafter");
+    // (the load-time VRAM report - the map's R90 obs half, P4 split's M3 - moved verbatim to
+    //  saguaro_qfn/obs/vram_report.hpp: the block's comment + body are the moved text, dedented four columns to
+    //  the free function's body, and the call stands where the block stood - after this mem_mark, before
+    //  the expert cache sizes itself from the same free figure.)
+    strata::obs::vram_report();
+    strata::core::ExpertCache& xcache = state_.xcache.emplace();
+    // THE HEAD BEFORE THE CACHE: the native head and the logits are allocated above, before the expert arena (#620)
+    // MU-7 (ref/DESIGN-metal-unify.md P4 item 4): the backend's own residency owns the experts - the decode window
+    // reads them from its own arena - so the shared host does no expert-cache sizing for it.  Setting the count to 0
+    // here is exactly the --expert-cache 0 shape (auto_cache false, the cache never opened below), the well-tested
+    // "no cache" path.  CUDA/HIP never set the declaration, so their cache sizes exactly as before; the Metal build
+    // sets it when its step declares own residency (REPORT-mu-7-host-no-carve.md), and today's Metal build - which
+    // does not set it yet - keeps the 1500-slot cap inside the auto sizing, as before.
+    if (spec.weights_mapped_own_residency)
+        o.expert_cache = 0;
+    const bool& auto_cache = state_.auto_cache = o.expert_cache < 0;
+    bool& reserve_adapted = state_.reserve_adapted = false;   // #496: the auto sizing lowered the reserve so a small card's cache fits
+    int64_t auto_after_b = 0;       // what the auto sizing kept free for after the cache beside the reserve (prompt path, draft head)
+    // --pipeline-windows: what it allocates on CUDA0 after the cache (see kPipeWindowMib)
+    const int64_t pipe_first = o.pipeline_windows <= 0 ? 0
+        : (kPipeWindowMib << 20) + (o.pipeline_windows >= 2 ? 2 * (int64_t) strata::exec::gdn_snapshot_bytes(split_search_state, ss) : 0);
+    if (pipe_first > 0)
+        std::fprintf(stderr, "saguaro generate: --pipeline-windows %d: %lld MiB of CUDA0 kept out of the expert cache "
+                             "(the second verifier%s)\n", o.pipeline_windows, (long long) (pipe_first >> 20),
+                     o.pipeline_windows >= 2 ? ", the GDN snapshots" : "");
+    // The MiB the prompt path's OWN buffers (no loan) take, which the cache sizing leaves out.  0.1.39's rule is
+    // 160 + chunk * 680 / 1024 (~16 GiB at 24576 against ~2.4 GiB really allocated); SAGUARO_OWNED_PRICE=exact prices the
+    // real allocation instead (Prefill::bytes_needed_owned: 2 MiB pages, the ring in one piece, as PR #796 measured)
+    // and gives that cache the difference.  A recommendation to try, so it is not the default.
+    auto owned_prefill_mib = [&]() -> int64_t {
+        if (!(o.prefill_chunk > 0 && !pf_borrow)) return 0;
+        static const bool exact = [] { const char* v = std::getenv("SAGUARO_OWNED_PRICE"); return v != nullptr && std::string(v) == "exact"; }();
+        if (!exact) return 160 + (o.prefill_chunk * 680) / 1024;
+        const int64_t mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, srcp != nullptr) + (1 << 20) - 1) >> 20;
+        std::fprintf(stderr, "saguaro generate: SAGUARO_OWNED_PRICE=exact: the prompt path's own buffers for a %lld-token chunk: %lld MiB (the 0.1.39 rule: %lld MiB)\n",
+                     (long long) o.prefill_chunk, (long long) mib, (long long) (160 + (o.prefill_chunk * 680) / 1024));
+        return mib + 64;   // a margin for the allocator
+    };
+    // S3 (a): `prefill_mib` and `mtp_bind` hoisted out of the auto branch, same expressions and order, so the
+    // residency report (SAGUARO_QFN_RESIDENCY, below) can price an explicit --expert-cache too.
+    const int64_t prefill_mib = owned_prefill_mib();
+    // the draft layer's head and logits are allocated when it binds, after this: 0.1.27's CJK subset made them
+    // ~110-180 MiB larger, and out of the reserve they left 16 GB cards below the stall line (#199)
+    int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded())
+                           ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab)
+                           : (mtp_first && last_st->head.loaded()) ? (int64_t) mtp.bind_bytes(last_st->head.row_bytes(), n_vocab) : 0;
+    // (with a layer split the slot drafters bind on the last stage, whose cache is sized from what is free there)
+    if (stages.empty())
+        for (const auto& d : slot_mtp)
+            mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
+#if defined(SAGUARO_HAVE_DFLASH2)
+    if (use_df2 && native_head.loaded()) mtp_bind += (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) + (48 << 20);   // DFlash2's own draft head and logits, bound after this
+    if (use_dm) mtp_bind += (int64_t) strata::core::DmtpDrafter::kTail * n_vocab * 4 + (8 << 20);   // DMTP's draft logits
+#endif
+    if (o.expert_cache < 0) {
+        size_t free_b = 0, total_b = 0;
+        free_b = strata::core::device_free_bytes(); (void) total_b;
+        if (free_b == 0 && o.prefill_head_alias) {
+            (void) cudaGetLastError();
+            free_b = strata::core::device_free_bytes();
+        }
+#if defined(SAGUARO_USE_HIP) && !defined(_WIN32)
+        {   // An integrated GPU's "free VRAM" is system RAM (the BIOS carve-out plus the GTT pool, nearly all of the RAM when the kernel was told
+            // ttm.pages_limit), and the cache copies experts into that same RAM on top of the arena: sized from the pool alone it can ask for
+            // more than the OS has left, and the OOM killer takes the engine or the desktop.  So the AUTO size counts that RAM once: the
+            // cache gets at most what the OS reports available less a reserve for the desktop (include/saguaro_qfn/core/uma_cache.hpp).
+            // A recommendation: --expert-cache N is kept as asked, SAGUARO_UMA_RESERVE_GIB=0 gives the old sizing.
+            cudaDeviceProp up{};
+            int ud = 0;
+            strata::core::detail::HostMemory uh{};
+            if (cudaGetDevice(&ud) == cudaSuccess && cudaGetDeviceProperties(&up, ud) == cudaSuccess && up.integrated &&
+                strata::core::detail::host_available_memory(uh)) {
+                const uint64_t reserve = strata::core::uma_desktop_reserve_bytes(strata::platform::total_physical_memory());
+                const uint64_t room = strata::core::uma_cache_room_bytes((uint64_t) uh.available, reserve);
+                if (reserve > 0 && room < (uint64_t) free_b) {
+                    std::fprintf(stderr, "saguaro generate: expert cache auto: this GPU shares system RAM: %.2f GiB free on the GPU, but the OS has "
+                                         "%.2f GiB available; %.2f GiB stay for the desktop, so the cache is sized from %.2f GiB "
+                                         "(SAGUARO_UMA_RESERVE_GIB changes the reserve, --expert-cache N sets the cache)\n",
+                                 (double) free_b / 1073741824.0, (double) uh.available / 1073741824.0,
+                                 (double) reserve / 1073741824.0, (double) room / 1073741824.0);
+                    free_b = (size_t) room;
+                }
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+#endif
+        // Plan v0.3 P5: the batched prompt path's chunk buffers are allocated later, so they are reserved here -
+        // under WDDM an over-subscribed allocation does not fail, it pages to system memory and crawls.
+        // (with borrowing - the default with a profile - the prompt path lends cache slots instead; `pf_borrow` is
+        // the predicate a local `borrow` was here, hoisted above so both cache-size branches read the same one)
+        // #1376: under WDDM the free figure read here runs high, and what is allocated after the cache (the verify
+        // windows, the prompt path) comes out of the reserve.  0.1.40 ended a 20 GB RX 7900 XT with 2,170 MiB free
+        // (its write-back check cut the cache); 0.1.40.2 passed that check with the default 700 MiB and ended with
+        // 323 MiB, where Windows paged and decode fell from 52 to 21-25 tok/s.  --vram-reserve-mib 2600 fixed it.  So on
+        // Windows HIP an auto cache on a card of 16 GB (15 GiB and up, #1709) keeps a floor of kWddmAutoReserveMib.  CUDA on Windows is
+        // left as it was: the same 0.1.40 / 0.1.40.2 pair on an RTX 5070 ended with the same slots and free VRAM, and a
+        // floor there would only cost 16 GB+ NVIDIA cards ~1.8 GiB of cache.  A reserve given on the command line is
+        // kept as it is; a smaller card keeps its own sizing (#496 lowers the reserve further when the cache would not
+        // fit); and this is said, never silent.  The cache size changes no output bit.
+        constexpr int kWddmAutoReserveMib = 2560;
+        if (!o.vram_reserve_given && o.vram_reserve_mib < kWddmAutoReserveMib) {
+#if defined(_WIN32) && defined(SAGUARO_USE_HIP)
+            size_t fb_now = 0, tb_now = 0;
+            // #1709: a 16 GB card (RX 9070 XT, 7800 XT) reports 15.9 GiB, just under 16: the floor is for 15 GiB and up
+            if (cudaMemGetInfo(&fb_now, &tb_now) == cudaSuccess && tb_now >= (15ull << 30)) {
+                std::fprintf(stderr, "saguaro generate: expert cache auto: Windows keeps %d MiB free after the cache on a card "
+                                     "this size (the default %d MiB left 323 MiB on a 20 GB card and Windows paged, #1376); "
+                                     "--vram-reserve-mib N sets it\n", kWddmAutoReserveMib, o.vram_reserve_mib);
+                o.vram_reserve_mib = kWddmAutoReserveMib;
+            }
+#endif
+        }
+        // P124x (b): the same paging shape on Linux/ROCm, and the same lesson as #1376: the reserve the cache is
+        // sized against is spent by what the engine allocates after the cache (the window captures, the per-slot
+        // MTP heads, the driver's slack), and the engine's own #2065 line - kVramSafeMib, the "LOW:" the stall
+        // report prints - was a label with nothing sizing against it.  The mortar box kept the given 700 MiB,
+        // reached 416-432 MiB free at request start ten of its eleven aborts, and the driver paged GPU memory into
+        // a host RAM the expert tier had already filled.  On auto sizing, a ROCm DISCRETE card of 15 GiB and up
+        // (the #1709 figure) keeps at least the floor plus the measured slack (vram_policy.hpp); an integrated
+        // APU is left alone - its "total VRAM" is a window into system RAM (GTT), the #1709 threshold was measured
+        // on discrete cards, and the UMA block above sizes for that different shape (review N3).  A bigger reserve
+        // is kept as it is, a given one included - a reserve this side of the floor is what ended the engine, so
+        // this floor, unlike #496's, does not step back for `--vram-reserve-mib` below it.  Its own knob
+        // (re-review M1): SAGUARO_VRAM_RESERVE_FLOOR=0 skips the floor and keeps the reserve as it was given
+        // (or the default), for an operator who stays on auto sizing but measured a smaller reserve to fit.
+        // What it promises is what the CACHE is sized against here: on a card too full for even the smallest
+        // working cache at the floored reserve, #496's lowering below may still take the reserve toward
+        // kSmallReserveMib - said in its own line, never silently (re-review L1).  The cache size changes no
+        // output bit.  Linux/HIP only (re-review L3): the first cut ran the card probe on CUDA builds too,
+        // where the floor never raises - it asked the card for two figures and cleared a pending
+        // cudaGetLastError() for nothing.  Windows keeps kWddmAutoReserveMib above (the #1376 path), CUDA's
+        // free figure measures honest with the same reserve (#1376's A/B arm), and vram_policy_test still
+        // drives the header's CUDA/Windows arms directly.
+#if defined(SAGUARO_USE_HIP) && !defined(_WIN32)
+        {
+            const char* floor_env = std::getenv("SAGUARO_VRAM_RESERVE_FLOOR");
+            const bool floor_on = floor_env == nullptr || std::string(floor_env) != "0";
+            const int asked = o.vram_reserve_mib;
+            int floored = asked;
+            if (floor_on) {
+                size_t fb_now = 0, tb_now = 0;
+                const uint64_t total_vram = cudaMemGetInfo(&fb_now, &tb_now) == cudaSuccess ? tb_now : 0;
+                cudaDeviceProp rsv_p{};
+                int rsv_dev = 0;
+                const bool rsv_integrated = cudaGetDevice(&rsv_dev) == cudaSuccess &&
+                                            cudaGetDeviceProperties(&rsv_p, rsv_dev) == cudaSuccess && rsv_p.integrated != 0;
+                (void) cudaGetLastError();
+                floored = strata::core::vram::hip_auto_reserve_mib(true, false, rsv_integrated, total_vram, asked);
+            }
+            if (floored > asked) {
+                std::fprintf(stderr, "saguaro generate: expert cache auto: the reserve stays at least %d MiB on this ROCm "
+                                     "card, not the %d MiB %s: the window captures and the drafter's heads take about half "
+                                     "of it after the cache, and below the 512 MiB paging line the driver pages GPU memory "
+                                     "to a full host RAM and windows never finish (#2065, P124x); --expert-cache N sizes "
+                                     "the cache by hand, SAGUARO_VRAM_RESERVE_FLOOR=0 keeps the reserve as asked, and a "
+                                     "card too full for any working cache at it may still see the #496 line lower it\n",
+                             floored, asked, o.vram_reserve_given ? "it was asked for" : "it is the default");
+                o.vram_reserve_mib = floored;
+            }
+        }
+#endif
+        // (prefill_mib and mtp_bind: hoisted above, just before this branch - S3 (a))
+        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
+        const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
+        int64_t slots = ((int64_t) free_b - reserve) / blob;
+        // #9449: the cap is unconditional now - one slot per (layer, expert) pair, a loaded profile's
+        // pairs when there is one (cap_auto_cache_slots in expert_cache.hpp); it used to apply only with a profile.
+        slots = strata::core::cap_auto_cache_slots(slots, profile.size(), g.n_layers, g.n_expert);
+        // PR #19's second copies (hc_p40 / qkv_packed, packed by NativeDense::load above): free_b
+        // above already lost them, so `slots` below the cap means they shrank this cache under every expert - the
+        // experts that fall out are read from elsewhere and the text can change with their rounding.  The default
+        // is kept only when the cache still reaches its cap with them; otherwise they are given back and the
+        // cache is sized as if they had never been packed ("on" on either setting forces them; an explicit
+        // --expert-cache N is the operator's own sizing and keeps them as loaded).
+        if (native_dense.second_copy_default() && native_dense.second_copy_bytes() > 0) {
+            const int64_t cap = strata::core::cap_auto_cache_slots(std::numeric_limits<int64_t>::max(),
+                                                                   profile.size(), g.n_layers, g.n_expert);
+            if (slots < cap) {
+                const uint64_t freed = native_dense.second_copy_bytes();
+                native_dense.release_second_copies();
+                size_t free_b2 = 0, total_b2 = 0;
+                if (cudaMemGetInfo(&free_b2, &total_b2) == cudaSuccess) free_b = free_b2;
+                slots = ((int64_t) free_b - reserve) / blob;
+                slots = strata::core::cap_auto_cache_slots(slots, profile.size(), g.n_layers, g.n_expert);
+                std::fprintf(stderr, "saguaro generate: hc_p40 / qkv_packed off by default: their %llu MiB "
+                                     "of packed second copies would leave the expert cache below every expert (%lld of %lld "
+                                     "slots); the experts that fall out of the cache are read elsewhere and the text can "
+                                     "change - hc_p40 = \"on\" / qkv_packed = \"on\" forces them on\n",
+                             (unsigned long long) (freed >> 20), (long long) slots, (long long) cap);
+            }
+        }
+#if defined(SAGUARO_GPU_METAL)
+        // Metal: the decode window reads its experts from its own arena (metal/src/engine/window.cpp), and the device copies the shared host
+        // code makes - this cache included - are given back before the arena is sized.  An auto cache of everything that is "free" (14.56 GiB on
+        // a 32 GB Mac) only held the memory the arena and the prompt buffers need, left 85 MiB free at the first request, and was touched
+        // again after it was given back.  1500 slots is the cache the identity gates run with; --expert-cache N sets another.
+        constexpr int64_t kMetalAutoCacheSlots = 1500;
+        if (slots > kMetalAutoCacheSlots) {
+            std::fprintf(stderr, "saguaro generate: expert cache auto: %d slots, not %lld: on a Mac the engine reads its experts from its own arena and "
+                                 "this cache would only hold memory the arena and the prompt buffers need (--expert-cache N sets it)\n",
+                         (int) kMetalAutoCacheSlots, (long long) slots);
+            slots = kMetalAutoCacheSlots;
+        }
+#endif
+        o.expert_cache = (int) std::max<int64_t>(slots, 0);
+        auto_after_b = (prefill_mib << 20) + mtp_bind;
+        std::fprintf(stderr, "saguaro generate: expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
+                             "draft head) -> %d slots\n",
+                     (double) free_b / 1073741824.0, o.vram_reserve_mib, (long long) (mtp_bind >> 20), o.expert_cache);
+#if defined(SAGUARO_USE_HIP) && !defined(_WIN32)
+        // An APU's "VRAM" is system RAM: the device-free figure above counts the whole GPU-addressable pool and does not
+        // subtract ordinary CPU allocations (the host expert arena), so a cache sized from it alone can ask the OOM killer
+        // for nearly all RAM (PR #895). A warning, not a cap: the cache stays as asked, and --expert-cache N chooses.
+        {
+            cudaDeviceProp apu_prop{};
+            int apu_dev = 0;
+            strata::core::detail::HostMemory hm{};
+            if (cudaGetDevice(&apu_dev) == cudaSuccess && cudaGetDeviceProperties(&apu_prop, apu_dev) == cudaSuccess &&
+                apu_prop.integrated && strata::core::detail::host_available_memory(hm)) {
+                const int64_t host_headroom = (int64_t) strata::core::uma_desktop_reserve_bytes(strata::platform::total_physical_memory());   // the OS, the desktop and request-time CPU work
+                const int64_t cache_b = (int64_t) o.expert_cache * blob;
+                if (cache_b > (int64_t) hm.available - host_headroom)
+                    std::fprintf(stderr, "saguaro generate: WARNING: this GPU shares system RAM, and the cache above (%.2f GiB) is "
+                                         "more than the host memory available now (%.2f GiB) less 4 GiB for the OS: the system may "
+                                         "run out of memory; --expert-cache N sets the cache by hand\n",
+                                 (double) cache_b / 1073741824.0, (double) hm.available / 1073741824.0);
+            }
+        }
+#endif
+        // #496: the verify window cannot start without a cache (#174), and a cache too small to lend the prompt path
+        // a 256-token chunk's buffers (plus the 128 slots a loan leaves; one slot without --prefill) makes it
+        // allocate its own on top - more than the reserve.  When the default reserve leaves less than that (a 6 GB
+        // card), the reserve shrinks to what leaves exactly that cache, down to kSmallReserveMib: what is allocated
+        // after the cache - the prompt path's own part, the verify buffers, the draft head - comes out of the reserve,
+        // and below ~550 MiB a card ends with less than the 256 MiB the serve check calls LOW (IQ3_XXS, 32K, a 300 MiB
+        // reserve: 5 MiB left), so the cache gets no more than it needs, and the serve check says so plainly when it
+        // ends LOW (`reserve_adapted`).  A reserve given on the command line is kept - except when it leaves the
+        // tier no slot at all (reserve-small-card, 12-09's RTX 3070): serve's verify needs the profile-filled VRAM
+        // expert tier (verify.cpp's Verifier::init), so the start would exit 1 with the cache empty; then the
+        // reserve shrinks to what leaves the working cache (vram_policy.hpp's reserve_fit, the engine's own floor),
+        // said in one line naming --vram-reserve-mib and the number that fits - the cache's size changes no output
+        // bit, so the tokens do not move.  No slot at all even at the floor: the start stops, saying what is short
+        // and what makes room.  A card the default reserve leaves that much is sized as before.
+        constexpr int kSmallReserveMib = 300;
+        const int64_t min_slots = (o.prefill_chunk > 0 && pf_borrow)
+            ? ((int64_t) strata::prefill::Prefill::bytes_needed(g, ss, 256) + blob - 1) / blob + 128 : 1;
+        const bool starved = o.expert_cache == 0;   // (the reserve left the tier no slot: serve's verify would end it)
+        if (o.expert_cache < min_slots && (starved || !o.vram_reserve_given) && o.vram_reserve_mib > kSmallReserveMib) {
+            const auto fit = strata::core::vram::reserve_fit((int64_t) free_b, prefill_mib, mtp_bind + pipe_first,
+                                                             min_slots, blob, o.vram_reserve_mib, kSmallReserveMib);
+            if (fit.reserve_mib >= 0) {
+                int64_t s2 = fit.slots;
+                if (!profile.empty()) s2 = std::min<int64_t>(s2, (int64_t) profile.size());
+                if (o.vram_reserve_given) {
+                    std::fprintf(stderr, "saguaro generate: expert cache auto: --vram-reserve-mib %d leaves no slot "
+                                         "for the expert cache on this card (a working cache needs %lld): "
+                                         "--vram-reserve-mib %lld instead -> %lld slots\n",
+                                 o.vram_reserve_mib, (long long) min_slots, (long long) fit.reserve_mib,
+                                 (long long) s2);
+                } else {
+                    std::fprintf(stderr, "saguaro generate: expert cache auto: the %d MiB reserve leaves too few slots on "
+                                         "this card (a working cache needs %lld): a %d MiB reserve instead -> %lld slots\n",
+                                 o.vram_reserve_mib, (long long) min_slots, (int) fit.reserve_mib, (long long) s2);
+                }
+                o.vram_reserve_mib = (int) fit.reserve_mib;
+                o.expert_cache = (int) s2;
+                reserve_adapted = true;
+            }
+        }
+        if (o.expert_cache == 0) {
+            // what is short, and what makes room: the numbers a small card picks from
+            const int64_t at_reserve = o.vram_reserve_given ? o.vram_reserve_mib
+                                                            : std::min(o.vram_reserve_mib, kSmallReserveMib);
+            const int64_t need_b = (((int64_t) at_reserve + prefill_mib) << 20) + mtp_bind + pipe_first + min_slots * blob;
+            const int64_t short_mib = std::max<int64_t>(1, (need_b - (int64_t) free_b + (1 << 20) - 1) >> 20);
+            const int64_t session_mib =
+                (int64_t) (strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers) >> 20);
+            const std::string reserve_tip =
+                o.vram_reserve_given && o.vram_reserve_mib > kSmallReserveMib
+                    ? ", a smaller --vram-reserve-mib (" + std::to_string(o.vram_reserve_mib) + " now; " +
+                          std::to_string(kSmallReserveMib) + " is enough on a small card)"
+                    : std::string();
+            std::fprintf(stderr, "saguaro generate: no VRAM is left for the expert cache: it needs at least %lld slots "
+                                 "(%lld MiB), about %lld MiB more than this card has free. To make room: a smaller "
+                                 "--max-context (the session, mostly its KV cache, takes %lld MiB at %lld tokens), "
+                                 "--kv q4_0, the English draft subset (setup --draft-vocab en; the draft head takes "
+                                 "%lld MiB now)%s, images on the CPU, or close other programs that use the GPU\n",
+                         (long long) min_slots, (long long) ((min_slots * blob) >> 20), (long long) short_mib,
+                         (long long) session_mib, (long long) o.max_context, (long long) (mtp_bind >> 20),
+                         reserve_tip.c_str());
+        }
+    } else if (multi_gpu && o.expert_cache > 0) {
+        // an explicit cache size leaves room for the prompt path's buffers and the reserve, or the first prompt
+        // fails with "device buffers ... do not fit" (with borrowing - the default with a profile - the path lends
+        // slots instead and `prefill_mib` is 0, so only the reserve is checked)
+        size_t free_b = 0, total_b = 0;
+        free_b = strata::core::device_free_bytes(); (void) total_b;
+        const int64_t prefill_mib = owned_prefill_mib();
+        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + pipe_first;
+        const int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) strata::kernels::cpu::expert_layout().max_blob, 0);
+        if (o.expert_cache > fit) {
+            // a WARNING that names the knob: the user asked for this size, and gets fewer slots
+            std::fprintf(stderr, "saguaro generate: WARNING: layer split: --expert-cache %d leaves no room for the "
+                                 "prompt path's buffers (%lld MiB) and the %d MiB reserve on CUDA0: %lld slots instead "
+                                 "(a smaller --vram-reserve-mib leaves more of them)\n", o.expert_cache,
+                         (long long) prefill_mib, o.vram_reserve_mib, (long long) fit);
+            o.expert_cache = (int) fit;
+        }
+    }
+    // plan v0.3 P6: a native pack's blobs differ per layer, so the same VRAM holds more experts than slots of
+    // the largest blob would. The shared cache below sizes slots in profile order.
+    // #369: that list does not match --expert-cache-per-layer. A range is layer * quota + n, so a size cut for
+    // one layer can land in another layer's slot. Every expert in a layer is one size, so the per-layer list is
+    // `quota` copies of that layer's own blob, in layer order. `--expert-cache N` stays the budget of N largest
+    // blobs, and the quota is however many copies of every layer fit in it.
+    std::vector<int64_t> sized_slots;
+    uint64_t per_layer_bytes = 0;
+    if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
+        const size_t free_b = strata::core::device_free_bytes();   // the same reading the shared-cache sizing uses
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        const int asked = o.expert_cache;
+        const uint64_t budget = (uint64_t) asked * lay.max_blob;
+        // PLAN-p40-slot-budget-order step 2: the same reserve the auto sizing keeps above (vram_reserve + the prompt
+        // path's own buffers + the drafter's heads + the pipeline's first window), not the reserve alone - growing
+        // past the auto size with less would take the room those need after the cache
+        const size_t keep_free = (size_t) ((((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first);
+        size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
+        const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
+        uint64_t sum = 0;
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            sum += (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(l), slot_guard);
+        int64_t q = sum > 0 ? (int64_t) (cap / sum) : 0;
+        if (q > g.n_expert) q = g.n_expert;
+        if (q > 0) {
+            per_layer_bytes = sum;
+            sized_slots.reserve((size_t) q * (size_t) g.n_layers);
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                const int64_t b = (int64_t) lay.blob_bytes(l);
+                for (int64_t s = 0; s < q; ++s) sized_slots.push_back(b);
+            }
+            o.expert_cache = (int) sized_slots.size();
+            std::fprintf(stderr, "saguaro generate: per-layer slots use each layer's blob: %d uniform slots "
+                                 "(%.2f GiB) -> %d slots, %lld per layer (%.2f GiB)\n",
+                         asked, (double) budget / 1073741824.0, o.expert_cache, (long long) q,
+                         (double) ((uint64_t) q * per_layer_bytes) / 1073741824.0);
+        }
+    } else if (native_pack && o.expert_cache > 0 && !profile.empty()) {
+        size_t free_b = 0, total_b = 0;
+        free_b = strata::core::device_free_bytes(); (void) total_b;
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        // what the uniform sizing granted, in the 256-byte slots the loop below counts: the blob formats of 1280 / 2560
+        // rows are whole multiples of 256 already; an NVFP4 blob's 16-byte scale tail is not, and the unrounded budget
+        // held one slot fewer than asked (--expert-cache 1: none)
+        const uint64_t budget = (uint64_t) o.expert_cache * ((lay.max_blob + 255) / 256 * 256);
+        uint64_t used = 0;
+        // PLAN-p40-slot-budget-order step 2: the same reserve the auto sizing keeps above (vram_reserve + the prompt
+        // path's own buffers + the drafter's heads + the pipeline's first window), not the reserve alone - this is
+        // the branch that grew Paul's cache past the auto size (8681 -> 9581 slots), and the room it kept was short
+        // by prefill_mib and mtp_bind: what is allocated after the cache - the verify windows' graphs, the drafter's
+        // heads - came out of it
+        const size_t keep_free = (size_t) ((((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first);
+        size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
+        const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
+        for (const auto& pr : profile) {
+            const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(pr.first), slot_guard);
+            if (used + b > cap) break;
+            used += b;
+            sized_slots.push_back((int64_t) lay.blob_bytes(pr.first));
+        }
+        // #831: the sized-slots loop walks the profile's pairs, so the profile's length is the ceiling; an explicit
+        // --expert-cache above it used to be cut with no word.  A warning only (what is allocated does not change).
+        if (!auto_cache && o.expert_cache > 0 && sized_slots.size() == profile.size() && (size_t) o.expert_cache > profile.size())
+            std::fprintf(stderr, "saguaro generate: WARNING: --expert-cache %d is more than the %zu pairs of the profile %s: "
+                                 "%zu slots (the profile is the ceiling on a native pack; a profile that ranks every "
+                                 "(layer, expert) pair lifts it - tools/make_profile.py)\n", o.expert_cache,
+                         profile.size(), o.expert_profile.c_str(), profile.size());
+        o.expert_cache = (int) sized_slots.size();
+    }
+    // S3 (a), opt-in (SAGUARO_QFN_RESIDENCY=1, default off): where the card's VRAM went at this sizing, priced
+    // IN EXPERT SLOTS - the survey's question (ref/SURVEY-single-card-20261203.md): is the 16 GB spent on
+    // anything that could go (scratch, staging, the K/V at short contexts), and what does the slot granularity
+    // cost.  The arithmetic lives in residency_report.hpp and is CPU-tested (tests/core/residency_report_test);
+    // this only feeds it.  Report lines, never a decision: the sizing above stands exactly as it was.
+    if (const char* rz = std::getenv("SAGUARO_QFN_RESIDENCY"); rz != nullptr && std::atoi(rz) != 0) {
+        strata::core::ResidencyReport rr;
+        rr.free_mib = (long long) (strata::core::device_free_bytes() >> 20);
+        rr.reserve_mib = o.vram_reserve_mib;
+        rr.prefill_mib = (long long) prefill_mib;
+        rr.mtp_mib = (long long) (mtp_bind >> 20);
+        rr.pipe_mib = (long long) (pipe_first >> 20);
+        rr.session_mib = (long long) (strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers) >> 20);
+        const auto& rl = strata::kernels::cpu::expert_layout();
+        rr.blob_bytes = (long long) rl.max_blob;
+        if (rl.native) {   // a native pack's blobs differ per layer: name the smallest against the uniform slot
+            uint64_t mn = rl.max_blob;
+            for (int64_t l = 0; l < g.n_layers; ++l) mn = std::min<uint64_t>(mn, rl.blob_bytes(l));
+            if (mn < rl.max_blob) rr.blob_min_bytes = (long long) mn;
+        }
+        if (!sized_slots.empty()) {
+            long long rbytes = 0;
+            for (const int64_t s : sized_slots) rbytes += strata::core::ExpertCache::slot_stride(s, slot_guard);
+            rr.cache_bytes = rbytes;
+        }
+        rr.n_layers = g.n_layers;
+        rr.slots = o.expert_cache;
+        for (const auto& s : rr.lines()) std::fprintf(stderr, "saguaro generate: %s\n", s.c_str());
+    }
+    // S3 (c), opt-in (SAGUARO_QFN_COLD_QUANT = the smaller quant's blob as a fraction of the pack's, e.g.
+    // 0.68 for IQ3_S over Q4_K_XL; default off): the mixed-precision residency PLAN - the coldest residents
+    // (the profile's tail) held at a smaller quant, the freed bytes buying more residents, bounded by KL
+    // (SAGUARO_QFN_COLD_KL = one downgrade's KL, default 0.0007 - QUANT-PLAN's 0.07 step scaled by a
+    // bottom-of-table routing share; SAGUARO_QFN_COLD_KL_BUDGET = the total, default 0.01).  The GPU kernels
+    // for the second quant are card work (the sized-slot arena could already hold mixed sizes), so until
+    // they exist the engine REPORTS the plan and does not apply it.  cold_quant_plan.hpp is CPU-tested
+    // (tests/core/cold_quant_plan_test); this only feeds it.
+    if (const char* cq = std::getenv("SAGUARO_QFN_COLD_QUANT"); cq != nullptr) {
+        const double cq_frac = std::atof(cq);
+        if (!(cq_frac > 0.0) || cq_frac >= 1.0) {
+            std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_COLD_QUANT wants a fraction in (0,1): the "
+                                 "smaller quant's blob over the pack's (0.68 ~ IQ3_S over Q4_K_XL)\n");
+        } else if (profile.empty()) {
+            std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_COLD_QUANT needs --expert-profile: the plan "
+                                 "downgrades the COLDEST residents, and only the profile ranks them\n");
+        } else {
+            const double cq_kl = [] { const char* v = std::getenv("SAGUARO_QFN_COLD_KL");
+                                     return v != nullptr ? std::atof(v) : 0.0007; }();
+            const double cq_klb = [] { const char* v = std::getenv("SAGUARO_QFN_COLD_KL_BUDGET");
+                                      return v != nullptr ? std::atof(v) : 0.01; }();
+            long long cq_budget = 0;
+            if (!sized_slots.empty())
+                for (const int64_t s : sized_slots) cq_budget += strata::core::ExpertCache::slot_stride(s, slot_guard);
+            else
+                cq_budget = (long long) o.expert_cache * (long long) strata::kernels::cpu::expert_layout().max_blob;
+            std::vector<long long> cq_blobf((size_t) g.n_layers);
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                cq_blobf[(size_t) l] = (long long) strata::kernels::cpu::expert_layout().blob_bytes(l);
+            const auto cqp = strata::core::plan_cold_quant(cq_budget, profile, cq_blobf, cq_frac, cq_kl, cq_klb);
+            std::fprintf(stderr, "saguaro generate: cold quant plan: %s\n", cqp.summary().c_str());
+            std::fprintf(stderr, "saguaro generate: cold quant: the GPU kernels for the second quant are not "
+                                 "built - the plan is reported, not applied (docs/S3-9070-CPU-LANE.md (c))\n");
+        }
+    }
+    // #533: --vram-elastic: the cache in physical segments (the VRAM command resizes it between requests).  One GPU,
+    // no helper caches, serve mode: anything else keeps the one cudaMalloc, said once.
+    if (o.vram_elastic) {
+        const char* why = !o.serve ? "it works between requests of --serve"
+                        : multi_gpu ? "a layer split has a cache per GPU"
+                        : std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
+                                      [](int n) { return n > 0; }) ? "the helper caches on other GPUs"
+                        : o.vram_segment_mib < 64 ? "--vram-segment-mib is below 64" : nullptr;
+#if defined(SAGUARO_USE_HIP)
+        if (why == nullptr) why = "it is NVIDIA-only for now";
+#endif
+        if (why != nullptr) {
+            std::fprintf(stderr, "saguaro generate: --vram-elastic is off: %s\n", why);
+            o.vram_elastic = false;
+        } else {
+            xcache.set_segment_bytes(o.vram_segment_mib << 20);
+        }
+    }
+    // SAGUARO_MMQ_DIRECT: the guard after each sized slot (kept across the retry loop's close/open)
+    xcache.set_slot_guard(slot_guard);
+    if (slot_guard > 0 && o.expert_cache > 0) {
+        if (!sized_slots.empty())
+            std::fprintf(stderr, "saguaro generate: +%lld B guard per sized slot (SAGUARO_MMQ_DIRECT)\n", (long long) slot_guard);
+        else   // xcache.open below: every slot is the largest blob's size, and no guard is added
+            std::fprintf(stderr, "saguaro generate: uniform expert slots, no guard (SAGUARO_MMQ_DIRECT): an expert is read "
+                                 "in its slot where the slot's slack covers the over-read\n");
+    }
+    if (o.expert_cache > 0) {
+        // keep the first `keep_bytes` of the cache (the profile's hottest experts first); false when nothing is left
+        auto shrink_to = [&](int64_t keep_bytes) -> bool {
+            if (keep_bytes <= 0) { o.expert_cache = 0; sized_slots.clear(); return false; }
+            if (per_layer_bytes > 0) {
+                // Cutting the list short would put one layer's blob in the next layer's range.
+                const auto& lay = strata::kernels::cpu::expert_layout();
+                int64_t q = keep_bytes / (int64_t) per_layer_bytes;
+                if (q > g.n_expert) q = g.n_expert;
+                sized_slots.clear();
+                if (q <= 0) { o.expert_cache = 0; return false; }
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    const int64_t b = (int64_t) lay.blob_bytes(l);
+                    for (int64_t s = 0; s < q; ++s) sized_slots.push_back(b);
+                }
+                o.expert_cache = (int) sized_slots.size();
+                return true;
+            }
+            if (!sized_slots.empty()) {
+                int64_t used = 0;
+                size_t keep = 0;
+                while (keep < sized_slots.size() &&
+                       used + strata::core::ExpertCache::slot_stride(sized_slots[keep], slot_guard) <= keep_bytes)
+                    used += strata::core::ExpertCache::slot_stride(sized_slots[keep++], slot_guard);
+                sized_slots.resize(keep);
+                o.expert_cache = (int) keep;
+            } else {
+                o.expert_cache = (int) (keep_bytes / (int64_t) strata::kernels::cpu::expert_layout().max_blob);
+            }
+            if (o.expert_cache <= 0) { o.expert_cache = 0; sized_slots.clear(); return false; }
+            return true;
+        };
+        auto cache_bytes = [&]() -> int64_t {
+            if (sized_slots.empty()) return (int64_t) o.expert_cache * (int64_t) strata::kernels::cpu::expert_layout().max_blob;
+            int64_t b = 0;
+            for (const int64_t s : sized_slots) b += strata::core::ExpertCache::slot_stride(s, slot_guard);
+            return b;
+        };
+        // With `--expert-cache auto` the reserve must still be free once the slots are WRITTEN: under WDDM an
+        // allocation is not resident until it is touched, and the free figure read before it can be ~1 GB too
+        // high.  A cache sized from it filled the card to 0 MiB, the driver then paged, and a request that needed a
+        // page back while the verify graph spun on a host flag never finished.  So the slots are zeroed and the
+        // free figure read again; while it is short of the reserve the cache is reopened smaller.
+        // SAGUARO_TEST_CACHE_FAIL=N: the first N opens fail as an out-of-commit cudaMalloc does (tests the retry)
+        int fake_fails = std::getenv("SAGUARO_TEST_CACHE_FAIL") ? std::atoi(std::getenv("SAGUARO_TEST_CACHE_FAIL")) : 0;
+        int failed = 0;
+        int zero_reads = 0;
+        for (int attempt = 0;; ++attempt) {
+            bool ok = false;
+            if (fake_fails > 0) {
+                --fake_fails;
+                err = "ExpertCache: cudaMalloc failed: out of memory (SAGUARO_TEST_CACHE_FAIL)";
+            } else {
+                ok = sized_slots.empty()
+                    ? xcache.open(o.expert_cache, g.n_layers, g.n_expert, (int64_t) strata::kernels::cpu::expert_layout().max_blob, err)
+                    : xcache.open_sized(sized_slots, g.n_layers, g.n_expert, err);
+            }
+            if (!ok) {
+                // Issue #60: on Windows a device allocation is also charged to the system commit (RAM + page file),
+                // so with a small page file the cache's one big cudaMalloc fails while the VRAM is free.  An auto
+                // cache then tries three quarters of the size, a few times, instead of stopping the engine.
+                char commit[96] = "";
+#if defined(_WIN32)
+                MEMORYSTATUSEX ms{};
+                ms.dwLength = sizeof ms;
+                if (GlobalMemoryStatusEx(&ms))
+                    std::snprintf(commit, sizeof commit, " (Windows has %.1f GiB of commit left: RAM + page file)",
+                                  (double) ms.ullAvailPageFile / 1073741824.0);
+#endif
+                // VRAM short of the size (less is free than at the sizing): give back the shortfall and the reserve, not a
+                // quarter; a failure with the VRAM free (the Windows commit above) still steps down by a quarter
+                int64_t keep_bytes = cache_bytes() / 4 * 3;
+                const int64_t free_now = (int64_t) strata::core::device_free_bytes();
+                const int64_t fit_now = free_now - ((int64_t) o.vram_reserve_mib << 20) - pipe_first - auto_after_b;
+                if (free_now > 0 && free_now < cache_bytes() && fit_now > 0) keep_bytes = fit_now;
+                if (auto_cache && failed < 8 && shrink_to(keep_bytes)) {
+                    ++failed;
+                    std::fprintf(stderr, "saguaro generate: %s%s; trying a smaller expert cache: %d slots\n", err.c_str(),
+                                 commit, o.expert_cache);
+                    continue;
+                }
+                std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+#if defined(_WIN32)
+                std::fprintf(stderr, "saguaro generate: on Windows the graphics card's memory also needs room in the page "
+                                     "file: set it to \"System managed\" (System > About > Advanced system settings > "
+                                     "Performance > Advanced > Virtual memory), or lower --expert-cache\n");
+#endif
+                return 1;
+            }
+            if (!auto_cache || attempt - failed >= 6) break;
+            cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());
+            strata::core::device_sync();
+            size_t free_b = 0, total_b = 0;
+            free_b = strata::core::device_free_bytes(); (void) total_b;
+            const int64_t want = ((int64_t) o.vram_reserve_mib << 20) + pipe_first;
+            if ((int64_t) free_b >= want - (64ll << 20)) break;
+            // short by (want - free); a figure of 0 only says "at least": the first two such reads give back 1 GiB
+            // each (under WDDM the free figure read before the allocation runs ~0.7 GiB high), later ones a quarter
+            int64_t give = want - (int64_t) free_b + (64ll << 20);
+            if (free_b < ((size_t) 16 << 20))
+                give = std::max<int64_t>(give, ++zero_reads <= 2 ? 1ll << 30 : xcache.bytes() / 4);
+            const int64_t keep_bytes = xcache.bytes() - give;
+            std::fprintf(stderr, "saguaro generate: only %lld MiB free once the slots are written (reserve %d MiB); "
+                                 "shrinking the expert cache\n", (long long) (free_b >> 20), o.vram_reserve_mib);
+            xcache.close();
+            if (!shrink_to(keep_bytes)) break;
+        }
+        if (failed > 0 && o.expert_cache > 0)
+            std::fprintf(stderr, "saguaro generate: expert cache: %d slots (%.2f GiB) after %d smaller tries%s\n",
+                         o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed,
+#if defined(_WIN32)
+                         " - a bigger page file lets it use more of the free VRAM"
+#else
+                         ""
+#endif
+                         );
+    }
+    if (o.expert_cache > 0) {
+        std::fprintf(stderr, "saguaro generate: expert cache %lld slots, %.2f GiB of VRAM; policy is\n",
+                     (long long) xcache.slots(), xcache.gib());
+        mem_mark("opening the expert cache");
+        xcache.set_per_layer_admission(o.expert_cache_per_layer);
+        // Round 328 warned here that the GPU hit path was wrong (tokens diverged from a cache-off run from
+        // token 0). That fault was fixed long since (native_expert_parity, expert_parity, the grouped kernels'
+        // tests), and the warning outlived it (issue #23). What remains is rounding: a GPU expert and the CPU's
+        // compute the same quantized expert with different float order, so a near-tie can flip. Measured teacher-
+        // forced on 2,557 tokens (bench/results/2026-09-27-cache-parity): 95-98% same top-1, and perplexity equal
+        // (on - off = -0.005 +- 0.005 nats). Neither output is more correct than the other.
+        std::fprintf(stderr,
+                     "saguaro generate: the GPU computes the experts in the cache; it rounds differently from the CPU,\n"
+                     "                 so a reply can differ slightly from a run without the cache (same quality:\n"
+                     "                 bench/results/2026-09-27-cache-parity).\n");
+        if (o.expert_cache_per_layer) {
+            int64_t lo = 0, hi = 0;
+            xcache.layer_slot_range(0, lo, hi);
+            std::fprintf(stderr, "                 R4.2g PER-LAYER: each layer owns %lld slots (%lld..%lld).\n",
+                         (long long) (hi - lo), (long long) lo, (long long) (hi - 1));
+        } else if (profile.empty()) {
+            std::fprintf(stderr, "                 compulsory-miss (fills with whatever the run routes first).\n");
+        } else {
+            std::fprintf(stderr, "                 PROFILE, ranked by routing frequency, no eviction.\n");
+        }
+    }
+    // ---- end of the moved lines
     return 0;
 }
 
