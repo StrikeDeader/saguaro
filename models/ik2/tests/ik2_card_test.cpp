@@ -63,7 +63,7 @@ int main(int argc, char** argv) {
     const int64_t P = (int64_t) ids.size();
     if (P + gen > cfg.max_context) return std::fprintf(stderr, "ik2_card_test: prompt + --gen pass --max-context\n"), 2;
 
-    ik2::register_ik2();
+    saguaro::model::ik2::register_ik2();
     const Family* f = find_family("ik2");
     const ModelSpec spec = f->describe(cfg);
     auto model = f->factory(cfg);
@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
     for (const StatePart& p : spec.state) parts.push_back(region(p, cells));
 
     std::vector<float> lo((size_t) spec.info.vocab);
-    sample::LogitsWindow w;
+    saguaro::sample::LogitsWindow w;
     w.rows = lo.data(), w.vocab = spec.info.vocab, w.n_rows = 1;
     auto best = [&] { return (int32_t) (std::max_element(lo.begin(), lo.end()) - lo.begin()); };
     SeqView row;
