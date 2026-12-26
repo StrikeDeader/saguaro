@@ -368,6 +368,17 @@ int main() {
             res_run(few, nullptr, true, "8 VRAM experts + RAM tier", &m);
             CHECK(m->experts()->stats().lane_ram > 0 && m->experts()->stats().lane_file == 0, "the RAM tier ran the misses");
             CHECK(m->experts()->resident(0) == 8 && m->experts()->in_ram() == 3 * 16 - 8, "8 resident, 40 in RAM");
+            ResidencyOpts none;
+            none.vram_experts = 0;
+            NcModel* mn = nullptr;
+            res_run(none, nullptr, true, "all in RAM (no VRAM experts)", &mn);
+            size_t total = 0;
+            for (size_t li = 0; li < mn->experts()->n_layers(); ++li) total += mn->experts()->layer((int) li).n;
+            CHECK(mn->experts()->stats().lane_ram > 0 && mn->experts()->stats().lane_file == 0,
+                  "all in RAM: the RAM tier ran every miss");
+            CHECK(mn->experts()->resident(0) == 0 && mn->experts()->in_ram() == (int64_t) total,
+                  "all in RAM: 0 resident, %zu in RAM", total);
+            delete mn;
             // refill: the hottest misses in, the coldest out; the next run the same bits
             const int sw = m->refill_experts();
             CHECK(sw > 0 && m->experts()->resident(0) == 8, "refill swapped %d", sw);
