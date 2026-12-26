@@ -245,9 +245,15 @@ bool make_cache_complement_plan(
 const uint8_t* cache_complement_blob_or_fallback(
     size_t index, const std::vector<uint64_t>& offsets, const uint8_t* complement_host,
     const uint8_t* mapped_fallback) {
-    if (complement_host != nullptr && index < offsets.size() && offsets[index] != kNoCacheComplement)
-        return complement_host + (size_t) offsets[index];
-    return mapped_fallback;
+    if (complement_host == nullptr || index >= offsets.size()) return mapped_fallback;
+    // a live slot reads as an offset, a trimmed one as kNoCacheComplement; the atomic view is the race against
+    // relief's phase-1 flips and the exchange commits (the same one count_cache_complement takes).  A plain load
+    // here races the atomic store - a reader could latch a trimmed slot's arena pointer and read bytes the
+    // give-way is discarding or a take-back is copying back (ThreadSanitizer; PLAN-relief-reader-fence-142).
+    const uint64_t at =
+        std::atomic_ref<uint64_t>(const_cast<uint64_t&>(offsets[index])).load(std::memory_order_acquire);
+    if (at == kNoCacheComplement) return mapped_fallback;
+    return complement_host + (size_t) at;
 }
 
 void count_cache_complement(const std::vector<uint64_t>& offsets, int64_t n_expert,
