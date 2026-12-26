@@ -9,19 +9,19 @@ for each of the nine catalogs (DeepSeek's two versions) on the four PCs the orig
 used. The front-list notes and the branches' file names, sizes and scores come from the catalogs
 (`tools/quant_tree.py`'s `TABLES` and the per-model catalog data); the fit word, the state and the `*`
 mark are computed per PC. The appendix is generated with no explicit recommendation (`rec=None`): at
-setup time `*` follows `tree_rec` (`saguaro.py:6480`) - the family flow's own rule - so a front list
+setup time `*` follows `tree_rec` (`saguaro.py:6488`) - the family flow's own rule - so a front list
 whose table rec is "flow" (GLM) carries no `*` here, and the other families' `*` is the table's pick,
 not the flow's. Regenerate with `QT.menu_text(model_id, pc, "cuda")`.
 
 Scope: the tree surface only - the text menu and the TUI, which render the same `choose()` calls
-(`saguaro.py:6575` `choose_quant_tree`, `saguaro.py:6809` `tree_choose`). The families' pre-existing
+(`saguaro.py:6592` `choose_quant_tree`, `saguaro.py:6826` `tree_choose`). The families' pre-existing
 flat menus (shown when a family has no tree, a GGUF of the user's own, or a model the catalog does not
 cover) are unchanged by this port and are not listed. The Models web page reads the same tree
-(`tools/quant_tree.py:530`); its row construction is the same `File.row` / `front_rows` / `branch_rows`.
+(`tools/quant_tree.py:547`); its row construction is the same `File.row` / `front_rows` / `branch_rows`.
 
 ## Part 1 - the templates
 
-### The front list (`saguaro.py:6575` `choose_quant_tree`, rows `tools/quant_tree.py:783` `front_rows`)
+### The front list (`saguaro.py:6592` `choose_quant_tree`, rows `tools/quant_tree.py:807` `front_rows`)
 
 - Question: `Which {tree.name} file?` (e.g. "Which GLM-5.3-Flash file?")
 - Intro: "The setup's picks and every file of every quant maker.  * is the recommendation for this PC;
@@ -31,33 +31,36 @@ cover) are unchanged by this port and are not listed. The Models web page reads 
   note), with the file's state and why appended as ` - {state} ({why})` when the state is not already
   in it.
 - Maker branch row: `{maker} ({n} file[s])` with the about "all of its files, smallest to largest".
-- All-front refusal under `--yes` (`saguaro.py:6611`): "{tree.name}'s front list is listed but not
-  offered on this PC" / "open a maker's branch, or set up on a PC that runs one of them".
+- All-front refusal under `--yes` (`saguaro.py:6628`): "{tree.name}'s front list is listed but not
+  offered on this PC" / "open a maker's branch, or set up on a PC that runs one of them".  (The code at
+  :6628 prefixes "every file of" - "every file of {tree.name}'s front list is listed but not offered on
+  this PC"; the quote stays word for word, Ken's to approve - the discrepancy is disclosed, not changed
+  (REPORT-all-quants-fix-142.md, step 3).)
 
-### A maker's branch (`saguaro.py:6618`, rows `tools/quant_tree.py:803` `branch_rows`)
+### A maker's branch (`saguaro.py:6635`, rows `tools/quant_tree.py:827` `branch_rows`)
 
 - Question: `{maker}'s files` (e.g. "unsloth's files").
 - Intro: "Smallest to largest.  A file the engine cannot run here is listed, not hidden, and not offered."
 - File row: shown name, plus ` *` when recommended, plus `  [not supported yet]` when the state is
-  "not supported yet"; the size is `{gb:.1f} GB`; the about is `File.row` (`tools/quant_tree.py:506`):
+  "not supported yet"; the size is `{gb:.1f} GB`; the about is `File.row` (`tools/quant_tree.py:524`):
   score, fit word and state joined with ` - `, then the why appended for "not supported yet" /
   "slow path only", else the file's note.
-- Fit words (`tools/quant_tree.py:451` `fit_word`): "all on the cards" / "part in RAM" / "does not fit"
+- Fit words (`tools/quant_tree.py:469` `fit_word`): "all on the cards" / "part in RAM" / "does not fit"
   (empty when the PC is unknown).
-- States (`tools/quant_tree.py:466` `state_of`): "" (runs) / "slow path only" / "not supported yet" /
+- States (`tools/quant_tree.py:484` `state_of`): "" (runs) / "slow path only" / "not supported yet" /
   "unknown"; the why line for the slow path, when the catalog gives none, is "the fast path refuses it;
   the engine's reference path (SAGUARO_GLM_SLOW=1) may take it - not verified on hardware"; for
   "unknown": "this backend's gate was not read in the catalog's run".
 - Last row: `back` with the about "the front list again".
 
-### Offer warnings (`saguaro.py:6552` `tree_offerable`)
+### Offer warnings (`saguaro.py:6569` `tree_offerable`)
 
 - Not offered: "{shown} is listed but not offered: {state}" plus ` ({why})` when there is a why.
 - Too large (never a refusal): "{shown} ({gb:.0f} GB) is bigger than this PC's memory ({budget:.0f} GB
   of VRAM + RAM): it reads from the SSD on every token - slower, but it runs", then the question
   "Install it anyway? (y/n)".
 
-### The gate refusal (`saguaro.py:6809` `tree_choose`, decision point A)
+### The gate refusal (`saguaro.py:6826` `tree_choose`, decision point A)
 
 A pick the family's own gate refuses is said and re-asked once, then the setup ends:
 
@@ -69,25 +72,25 @@ A pick the family's own gate refuses is said and re-asked once, then the setup e
 
 | Family | Place | Refusal text |
 |---|---|---|
-| GLM (`choose_model`) | `saguaro.py:3001` | "an EXL3 quant runs on NVIDIA GPUs only" (Metal) |
-| DeepSeek (`choose_ds4_quant`) | `saguaro.py:10770` | "the EXL3 quants need NVIDIA from compute capability 6.1 on (or AMD); this PC's NVIDIA cards are older - a GGUF quant runs on them" |
-| MiniMax (`choose_mm3_quant`) | `saguaro.py:12265` | "{shown} is not published yet" (gguf-xs / gguf-s before publication) |
-| QFN (`choose_qfn_quant`) | `saguaro.py:12823` | the flow's own fit line from `qfn_quant_fit` (`saguaro.py:12759`): "{shown} cannot run on this GPU: its {v:.0f} GB cannot hold the {need:.1f} GB a card of this layout must: its share of the dense weights and a minimum resident K/V, {ACTIVATIONS_GIB} GB of activations and {RESERVE_GIB:.1f} GB kept free" / "{shown} cannot run with {ram:.0f} GB of RAM: at least about {rmin:.0f} GB - the dense weights, the engine's buffers and the system; the experts stream from the GPU's VRAM, the RAM tier and the SSD" |
-| Qwen4 (`qwen4_choice`) | `saguaro.py:14298` | `Q4F.fit`'s own "why" via `qwen4_fit_why` (`saguaro.py:14238`) |
-| Inkling 2 (`choose_ik2_quant`) | `saguaro.py:16069` | "{shown} is not published yet" (flow leaves not published) |
-| Glimmer (`choose_glimmer_pack`) | `saguaro.py:17559` | "{leaf} is not pinned yet - {GL.CATALOG.name}'s gate holds it" (flow leaves not yet pinned) |
-| NemoChonk (`choose_nemochonk_pack`) | `saguaro.py:17498` | "{leaf} is not a pinned pack of NemoChonk {name}" (flow leaves not offered) |
+| GLM (`choose_model`) | `saguaro.py:3002` | "an EXL3 quant runs on NVIDIA GPUs only" (Metal) |
+| DeepSeek (`choose_ds4_quant`) | `saguaro.py:10789` | "the EXL3 quants need NVIDIA from compute capability 6.1 on (or AMD); this PC's NVIDIA cards are older - a GGUF quant runs on them" |
+| MiniMax (`choose_mm3_quant`) | `saguaro.py:12286` | "{shown} is not published yet" (gguf-xs / gguf-s before publication) |
+| QFN (`choose_qfn_quant`) | `saguaro.py:12853` | the flow's own fit line from `qfn_quant_fit` (`saguaro.py:12777`): "{shown} cannot run on this GPU: its {v:.0f} GB cannot hold the {need:.1f} GB a card of this layout must: its share of the dense weights and a minimum resident K/V, {ACTIVATIONS_GIB} GB of activations and {RESERVE_GIB:.1f} GB kept free" / "{shown} cannot run with {ram:.0f} GB of RAM: at least about {rmin:.0f} GB - the dense weights, the engine's buffers and the system; the experts stream from the GPU's VRAM, the RAM tier and the SSD" |
+| Qwen4 (`qwen4_choice`) | `saguaro.py:14328` | `Q4F.fit`'s own "why" via `qwen4_fit_why` (`saguaro.py:14265`) |
+| Inkling 2 (`choose_ik2_quant`) | `saguaro.py:16100` | "{shown} is not published yet" (flow leaves not published) |
+| Glimmer (`choose_glimmer_pack`) | `saguaro.py:17586` | "{leaf} is not pinned yet - {GL.CATALOG.name}'s gate holds it" (flow leaves not yet pinned) |
+| NemoChonk (`choose_nemochonk_pack`) | `saguaro.py:17525` | "{leaf} is not a pinned pack of NemoChonk {name}" (flow leaves not offered) |
 
 DeepSeek's flow-table leaves (unsloth's MXFP8-table quants packed with Saguaro's Q6_K tables) are
-offered through (`offered=`, `saguaro.py:10770`); the row still says what the catalog says.
+offered through (`offered=`, `saguaro.py:10788`); the row still says what the catalog says.
 
 ### Pack menus carrying the tree as "all files" (manager decision 3)
 
-Glimmer (`saguaro.py:17544`) and NemoChonk (`saguaro.py:17483`) keep their pack menu as the authority;
+Glimmer (`saguaro.py:17571`) and NemoChonk (`saguaro.py:17510`) keep their pack menu as the authority;
 one extra row, `all files`, about "every file of every quant maker - the setup's recommendation for
 this PC first", opens the tree above. Backing out of the tree returns to the pack menu.
 
-### A catalog file the setup does not yet pack (`saguaro.py:6749` `tree_leaf_take`, `saguaro.py:6796` `tree_route`)
+### A catalog file the setup does not yet pack (`saguaro.py:6766` `tree_leaf_take`, `saguaro.py:6813` `tree_route`)
 
 - Download lines: "{n} file(s), about {total:.0f} GB, into {d} ({free:.0f} GB free there)"; "Source:
   https://huggingface.co/{repo} at {revision[:12]}; the files' own license applies.  Resumable: running
@@ -102,7 +105,7 @@ this PC first", opens the tree above. Backing out of the tree returns to the pac
   {total:.0f} GB with the companions the pick carries, into the models folder - nothing is fetched,
   written or checked here"; "the family's pack / config wiring for a published file like this is an open
   item (REPORT-all-quants-setup-141.md)".
-- `--quant` errors (`saguaro.py:6704` `quant_option`): "--quant {leaf}: --model must name a model with
+- `--quant` errors (`saguaro.py:6721` `quant_option`): "--quant {leaf}: --model must name a model with
   a file tree - glm, deepseek, minimax, qfn, qwen4, ik2, glimmer, nemochonk (Hy4, Ling and ERNIE have
   no tree; --model-dir / --gguf-dir name a file of your own)" / "--quant {leaf}: not a file of
   {model_id}'s tree - one of {first 14 leaves} ..., or a name of your own with --model-dir / --gguf-dir".
