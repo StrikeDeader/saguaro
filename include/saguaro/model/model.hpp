@@ -134,6 +134,7 @@ struct DevicePlace {
     uint64_t cache_slot_bytes = 0;
     int64_t cache_slots = 0;
     int64_t cache_min_slots = 0;
+    bool cache_rest_in_ram = false;   // the family copies the experts past the slots into host RAM at its load
     // the VRAM a card whose cache is SHORT of its experts also holds (the stage a read's misses stream into); a card
     // that holds every one of its experts holds none of it (the planner books it only on a short card)
     uint64_t cache_stream_bytes = 0;
