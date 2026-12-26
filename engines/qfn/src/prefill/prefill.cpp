@@ -4119,7 +4119,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         std::vector<StreamEntry> seq;
         std::vector<size_t> seq_start;
         size_t issued = 0, consumed = 0;
+        // PLAN-relief-reader-fence-142: the chunk's read window (created inside the stream_all block below,
+        // before the first latch; it ends after chunk_stager_done's finish(), so a relief beside this thread
+        // waits for the chunk's stager reads instead of discarding under them).
+        core::reader_fence::Mark chunk_read_mark;
         if (stream_all) {
+            chunk_read_mark = m.src->mark_reads();
             seq_start.assign(loop_plan.size() + 1, 0);
             std::vector<Stager::Job> js;
             if (ps_on) {
@@ -5009,6 +5014,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     std::vector<const uint8_t*> cpu_blob;   // the CPU experts' blobs, taken on this thread (the source is not thread-safe)
                     double cpu_ms = 0;                    // the thread's time (the measured share)
                     std::future<bool> cpu_fut;
+                    // PLAN-relief-reader-fence-142: the fence window for the blobs latched below - the CPU thread's
+                    // own mark (its first action) covers its reads; this thread's mark covers latch..launch and is
+                    // released once the CPU thread's mark is seen, or at the future's end if it was not.
+                    std::atomic<bool> cpu_marked{false};
+                    core::reader_fence::Mark cpu_read_mark;
                     int64_t rows_cpu = 0, n_cpu = 0, n_stream = 0;
                     bool cpu_arm = true;                  // auto: this layer may share (false: the arm without)
                     int cpu_set = -1;                     // auto: the wall events' set, -1 when not measured
@@ -5237,6 +5247,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // The CPU thread touches no ExpertSource (its blob() counts reads without a lock, and its
                             // calls race with this thread's own blob_stable()/pinned() ones): the pointers are taken
                             // here, and an expert without a stable blob stays on the GPU.
+                            // PLAN-relief-reader-fence-142: the latch window opens here - a relief beside this thread
+                            // waits for the mark below instead of discarding under a blob it is about to latch.
+                            if (take > 0) cpu_read_mark = m.src->mark_reads();
                             for (size_t i = 0; i < cand.size() && n_cpu < (int64_t) take; ++i) {
                                 const int32_t e = cand[i].second;
                                 const uint8_t* b = m.src->blob_stable(l, e);
@@ -5383,7 +5396,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (m.cpu_ev[0] == nullptr) { cudaEventCreate(&m.cpu_ev[0]); cudaEventCreate(&m.cpu_ev[1]); }
                                 cudaEventRecord(m.cpu_ev[0], m.cs);
                             }
-                            cpu_fut = std::async(std::launch::async, [&m, &on_cpu, &cpu_blob, &cf, &cpu_ms, src_h, l, T, r0c, this]() -> bool {
+                            cpu_fut = std::async(std::launch::async, [&m, &on_cpu, &cpu_blob, &cf, &cpu_ms, src_h, l, T, r0c, this, &cpu_marked]() -> bool {
+                                // PLAN-relief-reader-fence-142: this thread's own fence mark - the reads of the
+                                // latched blobs below run under it, so a relief beside this thread waits for it
+                                // instead of discarding under them (the flag lets the launching thread close its
+                                // latch..launch window once this mark is up).
+                                const core::reader_fence::Mark cpu_inner_mark = m.src->mark_reads();
+                                cpu_marked.store(true, std::memory_order_release);
                                 const auto t0 = std::chrono::steady_clock::now();
                                 constexpr size_t AB = strata::kernels::cpu::kNativeActBytes;
                                 // a Q2_0 layer (gate/up on the pool's Q2_0 kernels): ActQ activations, as decode's
@@ -5419,6 +5438,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                                 return true;
                             });
+                            // PLAN-relief-reader-fence-142: close this thread's latch..launch window once the CPU
+                            // thread's own mark is up (its reads run under it).  A CPU thread descheduled past the
+                            // spin keeps this window - a relief beside it then waits or gives up, the honest answer
+                            // for a reader still in flight (PLAN-relief-reader-fence-142 step 2).
+                            {
+                                const auto spin_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+                                while (!cpu_marked.load(std::memory_order_acquire) &&
+                                       std::chrono::steady_clock::now() < spin_end)
+                                    std::this_thread::yield();
+                                if (cpu_marked.load(std::memory_order_acquire)) cpu_read_mark = core::reader_fence::Mark();
+                            }
                         }
                         // pf_wmma: this layer's groups on the FP16 tensor-core tiles (single GPU, native pack, Q2_0 / IQ4_NL down)
                         const bool wmma_l = use_mmq && pf_wmma() && !fused_l && on_peer.empty() && lay.native &&
@@ -5793,7 +5823,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         std::vector<int> stage_of(order.size(), -1);
                         // the unpinned ones are copied to pinned buffers by the stager's threads, in this order
                         std::vector<int> job_of(order.size(), -1);
+                        // PLAN-relief-reader-fence-142: the layer's read window (created inside the block below,
+                        // before the first latch; it ends after stager_done's finish(), so a relief beside this
+                        // thread waits for the layer's stager reads instead of discarding under them).
+                        core::reader_fence::Mark layer_read_mark;
                         if (!stream_all) {
+                            layer_read_mark = m.src->mark_reads();
                             std::vector<Stager::Job> js;
                             for (size_t j = 0; j < order.size(); ++j) {
                                 const int32_t e = order[j];
@@ -6137,7 +6172,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfCombine, cs);
                     if (cpu_fut.valid()) {   // set_cpu_pool: the CPU's rows into Dm's tail, row_sd 1 (s_down is in them)
                         if (cpu_share_env() < 0.0) cudaEventRecord(m.cpu_ev[1], m.cs);   // after the GPU's expert work
-                        if (!cpu_fut.get()) { err = "prefill: a CPU expert has no blob"; return false; }
+                        const bool cpu_ok = cpu_fut.get();
+                        // PLAN-relief-reader-fence-142: the CPU thread's reads ended with its future; whatever
+                        // window this thread still holds for them (the launch spin's fallback) ends here too.
+                        cpu_read_mark = core::reader_fence::Mark();
+                        if (!cpu_ok) { err = "prefill: a CPU expert has no blob"; return false; }
                         if (cpu_share_env() < 0.0 && n_stream > n_cpu) {
                             m.cpu_pend = true;
                             m.pend_cpu_ms = cpu_ms;

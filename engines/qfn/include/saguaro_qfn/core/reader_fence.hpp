@@ -1,0 +1,210 @@
+// engines/qfn/include/saguaro_qfn/core/reader_fence.hpp - the fence a RAM give-way waits on before it discards
+// (PLAN-relief-reader-fence-142; ref/SECOND-LOOKS-142B.md section 1 fault 1).  The expert RAM tier's relief
+// (FileExpertSource::relieve_ram_floor) flips its offsets (phase 1) and then hands the trimmed pages back
+// (phase 2).  A CPU-lane reader that latched a blob pointer before the flip may still be reading those bytes:
+// past the old 250 ms grace sleep it read zero pages (silent wrong weights) or, with the range locked on AMD,
+// ended the process.  The sleep was a guess at "no reader is that slow"; this fence makes it a fact: a reader
+// marks its start and end, and the relief waits until every reader that started before the flip is done.
+//
+// The reader's side costs next to nothing (PLAN-relief-reader-fence-142 step 2): one per-thread slot - a
+// thread's own cache line, assigned once - an epoch load, and two stores to that slot.  No shared lock, no
+// atomic read-modify-write on the hot path; the relief's side (open_epoch / wait_quiet) runs off the serve
+// path and gives nothing back this time when a reader takes too long.
+//
+// The protocol, and why the two fences below are seq_cst (the classic store-buffer race):
+//   reader:  e = epoch_.load(acquire); slot.epoch = e; slot.depth = 1;
+//            atomic_thread_fence(seq_cst);            <- (1) publish before the caller's next load
+//            ... the caller reads the offset (blob()) and latches the pointer if it is live ...
+//            slot.depth = 0;
+//   relief:  phase 1 flips the offsets; epoch = open_epoch() (a seq_cst RMW, after the flips);
+//            atomic_thread_fence(seq_cst);            <- (2) scan after the bump
+//            scan: any slot with depth != 0 and epoch < `epoch` is a pre-flip reader - wait for it.
+// If the relief's scan misses the reader's publish, the reader's post-fence offset load must see the flip
+// (the reader routed to the files); if the reader's offset load saw a live offset, the scan saw the publish
+// and the relief waited.  Without the two seq_cst fences an x86 store buffer could do both at once - the
+// reader latches a live pointer the relief never waited for.
+//
+// Nesting: a thread inside a mark that enters again gets an empty (no-op) mark - the outer mark's window
+// covers the nested one (same thread, so the outer's exit is after the nested read).  A mark must not be
+// moved to another thread and destroyed there: the issuing thread's nesting state lives in its thread_local.
+//
+// The instance is process-wide (reader_fence::global()): the relief of any FileExpertSource waits on it, and
+// a reader of one source is waited on by another's relief - conservative, and the engine runs one source per
+// part with its own relief anyway.  Slots are per thread and recycled by the thread_local's destructor;
+// more concurrent readers than kSlots fall back to one overflow counter the relief waits on whole.
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace strata::core::reader_fence {
+
+class ReaderFence;
+// The process-wide fence every FileExpertSource's relief and every reader mark ride (defined below).
+ReaderFence& global();
+
+class ReaderFence {
+public:
+    // More concurrent marked readers than this fall back to the overflow counter (a mark is still taken, the
+    // relief waits for the counter to drain).  The engine's threads (serve, pool, stager, prefill, pump,
+    // take-back) are far below it; the bound exists so the slot table never wraps onto a live slot.
+    static constexpr int kSlots = 256;
+
+    // The reader's RAII mark: held from the latch (or the window's start) to the last touch of the bytes.
+    class Mark {
+    public:
+        Mark() = default;
+        ~Mark() { release(); }
+        Mark(const Mark&) = delete;
+        Mark& operator=(const Mark&) = delete;
+        Mark(Mark&& o) noexcept
+            : f_(o.f_), slot_(o.slot_), held_(o.held_) {
+            o.f_ = nullptr;
+            o.slot_ = -1;
+            o.held_ = false;
+        }
+        Mark& operator=(Mark&& o) noexcept {
+            if (this != &o) {
+                release();
+                f_ = o.f_;
+                slot_ = o.slot_;
+                held_ = o.held_;
+                o.f_ = nullptr;
+                o.slot_ = -1;
+                o.held_ = false;
+            }
+            return *this;
+        }
+        bool held() const { return held_; }
+
+    private:
+        friend class ReaderFence;
+        Mark(ReaderFence* f, int slot, bool held) : f_(f), slot_(slot), held_(held) {}
+        void release() {
+            if (!held_) return;
+            held_ = false;
+            if (f_ == nullptr) return;
+            if (slot_ >= 0) f_->slots_[(size_t) slot_].depth.store(0, std::memory_order_release);
+            else f_->overflow_.fetch_sub(1, std::memory_order_release);
+            f_->clear_nesting();
+        }
+        ReaderFence* f_ = nullptr;
+        int slot_ = -1;   // -1: the overflow counter
+        bool held_ = false;
+    };
+
+    // The reader's side: mark the start of a window that ends when the returned Mark dies.  Cheap by design
+    // (see the protocol above): a thread_local slot, one epoch load, two stores to the thread's own line.
+    Mark enter() {
+        ThreadState& ts = tls();
+        if (ts.in_fence) return Mark();   // nested: the outer mark's window covers this one
+        if (ts.slot < 0) ts.slot = acquire_slot();
+        const uint64_t e = epoch_.load(std::memory_order_acquire);
+        if (ts.slot >= 0 && ts.slot < kSlots) {
+            Slot& s = slots_[(size_t) ts.slot];
+            s.epoch.store(e, std::memory_order_relaxed);
+            s.depth.store(1, std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_seq_cst);   // (1)
+            ts.in_fence = true;
+            return Mark(this, ts.slot, true);
+        }
+        overflow_.fetch_add(1, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_seq_cst);   // (1)
+        ts.in_fence = true;
+        return Mark(this, -1, true);
+    }
+
+    // The give-way's side, after phase 1's offset flips: open a new epoch and answer it.  Readers that enter
+    // from here see an epoch >= the answer and read the trimmed slots from the files; readers that entered
+    // before are the ones wait_quiet holds the discard for.
+    uint64_t open_epoch() { return epoch_.fetch_add(1, std::memory_order_seq_cst) + 1; }
+
+    // Wait until every reader that entered before `epoch` is done: no marked slot below the epoch, and the
+    // overflow counter drained.  True when quiet; false when the timeout ran out first - the caller gives
+    // nothing back this time and tries later (the trims stay trimmed; the take-back restores them).
+    bool wait_quiet(uint64_t epoch, long timeout_ms) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto limit = std::chrono::milliseconds(timeout_ms);
+        for (;;) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);   // (2)
+            bool busy = overflow_.load(std::memory_order_acquire) != 0;
+            for (int i = 0; !busy && i < kSlots; ++i) {
+                const Slot& s = slots_[(size_t) i];
+                // depth first (acquire), then the epoch the publisher stored before it: a marked slot below
+                // the epoch is a reader that entered before the flip
+                if (s.depth.load(std::memory_order_acquire) != 0 &&
+                    s.epoch.load(std::memory_order_relaxed) < epoch)
+                    busy = true;
+            }
+            if (!busy) return true;
+            if (std::chrono::steady_clock::now() - t0 >= limit) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+private:
+    struct alignas(64) Slot {
+        std::atomic<uint64_t> epoch{0};
+        std::atomic<uint32_t> depth{0};
+    };
+
+    struct ThreadState {
+        ReaderFence* fence = nullptr;
+        int slot = -1;
+        bool in_fence = false;
+        ~ThreadState() {
+            if (fence != nullptr && slot >= 0 && slot < kSlots) fence->retire_slot(slot);
+        }
+    };
+
+    // One thread_local per program, bound to the global fence on first use (the engine's sources all wait on
+    // the same fence, so the binding never switches).
+    static ThreadState& tls() {
+        static thread_local ThreadState ts;
+        if (ts.fence == nullptr) ts.fence = &global();
+        return ts;
+    }
+
+    int acquire_slot() {
+        std::lock_guard<std::mutex> lk(slot_mu_);
+        if (free_slots_.empty()) return kSlots;   // (overflow)
+        const int i = free_slots_.back();
+        free_slots_.pop_back();
+        return i;
+    }
+
+    void retire_slot(int i) {
+        std::lock_guard<std::mutex> lk(slot_mu_);
+        free_slots_.push_back(i);
+    }
+
+    void clear_nesting() { tls().in_fence = false; }
+
+    Slot slots_[kSlots];
+    std::atomic<uint32_t> overflow_{0};
+    std::atomic<uint64_t> epoch_{0};
+    std::mutex slot_mu_;
+    std::vector<int> free_slots_;
+
+public:
+    ReaderFence() {
+        free_slots_.reserve(kSlots);
+        for (int i = 0; i < kSlots; ++i) free_slots_.push_back(i);
+    }
+};
+
+// reader_fence::Mark - the name the call sites use (the mark is ReaderFence's nested class: it touches the
+// slot table's depth and the nesting state, and only a mark may).
+using Mark = ReaderFence::Mark;
+
+// The process-wide fence every FileExpertSource's relief and every reader mark ride.
+inline ReaderFence& global() {
+    static ReaderFence f;
+    return f;
+}
+
+}  // namespace strata::core::reader_fence
