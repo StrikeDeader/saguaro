@@ -10,7 +10,7 @@ mixture of experts: 748 B parameters, with a context of up to 1M tokens. It runs
 - **Pictures and text:** it reads pictures. With the EXL3 quants the vision tower runs in the engine; with
   the GGUFs the setup fetches the vision tower (about 1 GB), which waits in RAM and borrows about 320 MB of
   the first GPU only while a picture is read. `--no-vision` leaves it out.
-- **Speed:** 21.1 writing / 382 reading tokens/s on 4x Tesla T4 (GSQ-RCO IQ2_XS), 14.6 / 729 on an RX 9070
+- **Speed:** writing / reading in tokens/s: 21.1 / 382 on 4x Tesla T4 (GSQ-RCO IQ2_XS), 14.6 / 729 on an RX 9070
   XT (GSQ-RCO IQ2_XS). All figures: [SPEEDS.md](../SPEEDS.md).
 - **The default file** is unsloth's UD-IQ2_XXS on a PC whose VRAM and RAM hold its 166 GB, and UD-IQ1_S on a
   smaller one. Pick it with `./setup.sh --model DeepSeek-V4.1-Flash-1017`.
@@ -20,9 +20,7 @@ Back to [the models](../MODELS.md) and the [README](../../README.md).
 ## What it is
 
 43 layers, each picking 6 experts for a token. The model also looks up an n-gram table (the Engram tables)
-for every token. The most-used experts go to the GPUs; the others are read in place from the model's files,
-from RAM where they fit and from the SSD otherwise. The tables stay on the SSD. More VRAM and RAM is
-faster, and the files should stay on an NVMe SSD.
+for every token.
 
 The server uses DeepSeek's own prompt encoder, pinned, so parallel tool results keep their call order and
 their IDs. The details, and the limits of the standalone Jinja export, are in
@@ -64,6 +62,12 @@ The setup also fetches the DSpark drafter (8 GB) for the GGUFs and measures whet
 faster; it keeps it only where it does. Maya-S picks the same next token as the original 92.6% of the
 time.
 
+## Where the experts live
+
+The most-used experts go to the GPUs; the others are read in place from the model's files, from RAM where
+they fit and from the SSD otherwise. The tables stay on the SSD. More VRAM and RAM is faster, and the
+files should stay on an NVMe SSD.
+
 ## Context
 
 The menu runs from 32768 to 1048576 tokens. The setup asks for 256K where your VRAM and RAM hold the
@@ -94,3 +98,4 @@ settings are in [SETTINGS.md](../SETTINGS.md).
 - The EXL3 quants on AMD: the kernels pass their tests and the whole model has had a smoke test only.
 - The abliterated GGUFs on AMD: not tried yet.
 - The Mac: there is no Metal engine for this model.
+

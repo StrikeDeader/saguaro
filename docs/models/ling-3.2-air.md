@@ -5,15 +5,15 @@ about 128 B parameters: 42 layers - 35 with a constant-size recurrent state, 7 w
 route over 512 experts a layer, 8 a token. It reads pictures, takes up to several conversations at once on one GPU,
 and runs on Saguaro's own `saguaro-ling` engine.
 
-- **Reads pictures.** The setup downloads the model's vision file (0.9 GB) beside the model; the engine borrows VRAM
+- **Pictures and text:** it reads pictures. The setup downloads the model's vision file (0.9 GB) beside the model; the engine borrows VRAM
   only while a picture is read. `--no-vision` leaves pictures off.
-- **NVIDIA and AMD.** NVIDIA from Pascal (compute capability 6.1) and newer, Linux and Windows: the Tesla P40 /
+- **Machines:** NVIDIA from Pascal (compute capability 6.1) and newer, Linux and Windows: the Tesla P40 /
   GTX 10 take the engine's FP32 / DP4A kernels, the Tesla T4 and newer the tensor-core ones. AMD on one RDNA 3 / 3.5
   / 4 GPU (Radeon RX 7000 / 9000, a Ryzen AI Max APU) under Linux, measured on an RX 9070 XT. No Mac.
-- **Speed** with Maya-S, writing / reading in tokens/s: 4x Tesla T4 32.0 at a 131,072-token context (25.2 with
+- **Speed:** with Maya-S, writing / reading in tokens/s: 4x Tesla T4 32.0 at a 131,072-token context (25.2 with
   drafting off); RX 9070 XT 37.5 / 1806 at its 32K context - that read is a 2K prompt. All figures:
   [SPEEDS.md](../SPEEDS.md).
-- **One GPU or several** - the layers split across them. Pick Ling-3.2-air in the setup's model list, or run
+- **The default file:** there is no fixed default - the setup takes the largest size that fits (see The files). Pick Ling-3.2-air in the setup's model list, or run
   `./saguaro.sh --setup --model ling-3.2-air-maya-s` (`--setup --backend hip --model ling-3.2-air-maya-s` on an
   AMD GPU).
 
@@ -71,7 +71,7 @@ usually one. The setup refuses a number the card does not back.
 
 ## Thinking and sampling
 
-- **Thinking** has one switch, on by default. It offers Off and High; Off is really off.
+- **Thinking:** one switch, on by default. It offers Off and High; Off is really off.
 - **Sampling defaults** (inclusionAI's `generation_config.json`): temperature 1.0, top_p 0.95, top_k 20 - no min-p,
   no penalties.
 - **Drafting** with the model's own MTP block is `--drafting auto` by default: where the file has the block, the
@@ -88,3 +88,4 @@ usually one. The setup refuses a number the card does not back.
 
 What works today, the settings and the limits: [LING.md](../LING.md). The installation:
 [SETUP.md](../SETUP.md#what-the-first-run-does).
+

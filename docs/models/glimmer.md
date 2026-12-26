@@ -4,21 +4,20 @@
 text parameters, no experts, with a context of up to 1M tokens. It is new in 1.4.0 and runs on Saguaro's model host,
 the program `saguaro-model`.
 
-- **Text only for now.** The model itself can read pictures and video. Saguaro refuses them for this model.
-- **NVIDIA and AMD.** The engine runs on Apple Silicon too, but the setup does not offer it there yet. On an M2 Max it
+- **Pictures and text:** text only for now. The model itself can read pictures and video. Saguaro refuses them for this model.
+- **Machines:** NVIDIA and AMD. The engine runs on Apple Silicon too, but the setup does not offer it there yet. On an M2 Max it
   wrote prose at 28.4 and code at 54.3 tokens/s, and read prompts at 108 tokens/s.
-- **Speed so far,** on 4x Tesla T4 with the default file and sampling: about 37 tokens/s for one chat,
+- **Speed:** on 4x Tesla T4 with the default file and sampling: about 37 tokens/s for one chat,
   62 for two and 80 for four together (200 tokens each, prompt reads included). Tuning goes on.
-- **An extra model.** It is no PC's default. Pick Muse Glimmer in the setup's model list, or run
+- **The default file** is INT4 Q4_K. It is no PC's default. Pick Muse Glimmer in the setup's model list, or run
   `./saguaro.sh --setup --model glimmer`.
 
 Back to [the models](../MODELS.md) and the [README](../../README.md).
 
 ## What it is
 
-52 layers: 39 look at the newest 2,048 tokens only, and 13 look at the whole conversation. Dense means that every
-weight is read for every token. There are no experts to move to RAM, so the model is fastest when all of it is on the
-cards.
+52 layers: 39 look at the newest 2,048 tokens only, and 13 look at the whole conversation. Dense means
+that every weight is read for every token.
 
 ## The licence
 
@@ -45,6 +44,12 @@ file that is too big gives a warning and asks you to confirm.
 
 The drafter (DFlash-2) comes with every file. NVFP4 files do not load.
 
+## Where the experts live
+
+There are no experts. Every weight is read for every token, so there is nothing to move to RAM: the
+model is fastest when all of it is on the cards, and on one card too small for the whole model part of
+the work runs on the CPU, which is slower.
+
 ## Context
 
 The menu runs from 32768 to 1048576 tokens (1M). The K/V (the memory of the conversation) is INT4, the format
@@ -59,8 +64,7 @@ The other 39 layers use a fixed 82 MB for each conversation.
 ## Several cards
 
 The model can run on one card, or share its layers over several. On pairs of cards each layer can also be split
-between the two cards of a pair. On one card too small for the whole model, part of the work runs on the CPU, which
-is slower.
+between the two cards of a pair.
 
 `"copies"` in the model's config starts one engine for each group of cards, all behind one server. With
 `"copies": [[0, 1], [2, 3]]` each pair of cards holds the whole model, and each chat stays with the copy that holds it.
@@ -68,7 +72,7 @@ It is off without the key.
 
 ## Thinking and sampling
 
-- **Reasoning effort:** low, medium, high or xhigh. The default is **xhigh**. The model has no "off": asking for no
+- **Thinking:** low, medium, high or xhigh. The default is **xhigh**. The model has no "off": asking for no
   thinking gives low.
 - **Long thinking counts against the token limit.** With a small `max_tokens` the thinking can use all of it, and the
   answer comes back empty with the finish reason `length`. In our tests a simple look-up took 1,000 to 3,000 tokens of
@@ -82,3 +86,4 @@ It is off without the key.
 - The setup on a Mac (see above).
 - Turbo.
 - `logit_bias`: a request that sets it is refused with a message.
+

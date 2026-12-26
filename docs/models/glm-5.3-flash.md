@@ -8,7 +8,7 @@ engine, `saguaro-glm`.
   Silicon over Metal, in the GGUF quants, to 131072 tokens. The EXL3 quants run on NVIDIA and AMD only.
 - **Pictures and text:** it reads pictures, with its own vision encoder. The setup asks for it unless you say
   `--no-vision`.
-- **Speed:** 17.3 writing / 364 reading tokens/s on 4x Tesla T4 (Maya-L), 19.5 / 179 on 2x Tesla P40 (Maya-S24).
+- **Speed:** writing / reading in tokens/s: 17.3 / 364 on 4x Tesla T4 (Maya-L), 19.5 / 179 on 2x Tesla P40 (Maya-S24).
   All figures: [SPEEDS.md](../SPEEDS.md).
 - **The default file** is GLM-5.3 · Maya-S. The setup recommends a size for your PC, Maya-S24 on cards of 24 GB
   or less. Pick it with `./setup.sh --model glm-maya-s`.
@@ -21,9 +21,7 @@ Back to [the models](../MODELS.md) and the [README](../../README.md).
 288 experts, plus one shared expert. The first three layers are dense. The model keeps an MTP block that drafts
 tokens ahead, and the setup can instead use a small DFlash2 drafter where that is faster on your PC.
 
-The experts take most of the model. The most-used ones sit in the cards' memory, the rest in RAM, and what RAM
-cannot hold is read from the SSD. The size you pick decides how much fits, and more memory is faster. The
-study behind the engine, with every number, is [GLM5-FLASH.md](../GLM5-FLASH.md); the settings live in
+The study behind the engine, with every number, is [GLM5-FLASH.md](../GLM5-FLASH.md); the settings live in
 [SETTINGS.md](../SETTINGS.md).
 
 ## The licence
@@ -50,6 +48,11 @@ their safetensors. Their 4.10 bpw sibling and unsloth's UD quants are not offere
 `--model EXL3-sc_4.10bpw` or `--gguf-dir`, and Saguaro is not measured with them. Against the FP8 model, Maya-S
 keeps 97.9% of its zero-shot accuracy and picks the same next token 83% of the time; Maya-L keeps 99.2% and
 90%. The measurements are in [MAYA-S](../../bench/results/MAYA-S.md) and its siblings.
+
+## Where the experts live
+
+The experts take most of the model. The most-used ones sit in the cards' memory, the rest in RAM, and what
+RAM cannot hold is read from the SSD. The size you pick decides how much fits, and more memory is faster.
 
 ## Context
 
@@ -85,3 +88,4 @@ that holds every expert in GPU memory. The more of the model VRAM holds, the mor
 
 - The EXL3 quants on a Mac.
 - Accuracy figures for Maya-M-Derisked: not measured yet.
+

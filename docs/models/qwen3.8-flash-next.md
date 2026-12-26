@@ -4,17 +4,17 @@
 text parameters, 10 of 512 experts run a token, with a context of up to 1M tokens. It reads pictures. It runs on
 Saguaro's `saguaro-qfn` engine, the one from Strata.
 
-- **Reads pictures.** The setup downloads the model's vision tower (0.9 GB) and builds its reader for your cards;
+- **Pictures and text:** it reads pictures. The setup downloads the model's vision tower (0.9 GB) and builds its reader for your cards;
   `--no-vision` leaves pictures off. Not on the Mac yet, and no AMD picture run is measured yet.
-- **NVIDIA, AMD and the Mac.** Linux. NVIDIA from Pascal on (a Tesla P40 measured; a Tesla P100 builds, unmeasured -
+- **Machines:** Linux. NVIDIA from Pascal on (a Tesla P40 measured; a Tesla P100 builds, unmeasured -
   [P100-TESTING.md](../P100-TESTING.md)): one card of 16 GB or more, or up to four equal ones. AMD on one RDNA 3 / 4
   card of 16 GB or more (measured on an RX 9070 XT). Apple Silicon runs the two quants whose experts stream from the
   SSD ([METAL.md](../METAL.md)). Windows builds, not yet run with a graphics card
   ([WINDOWS.md](../WINDOWS.md)).
-- **Speed** with the default file and sampling, writing / reading in tokens/s: 4x Tesla T4 45.4 / 953, and 37.3, 61.1
+- **Speed:** with the default file and sampling, writing / reading in tokens/s: 4x Tesla T4 45.4 / 953, and 37.3, 61.1
   and 95.0 for one, two and four chats together; RX 9070 XT ~40 / 524; Tesla P40 17.8 / 411 with GSQ-RCO IQ3_S;
   Apple M2 Max 10.5 / 169 with IQ3_S. All figures: [SPEEDS.md](../SPEEDS.md).
-- **The setup's pick for lower-end PCs** - every card 24 GB or less, one or two NVIDIA cards or one AMD RDNA 3 / 4
+- **The default file** is UD-Q4_K_XL. The setup's pick for lower-end PCs is every card 24 GB or less, one or two NVIDIA cards or one AMD RDNA 3 / 4
   GPU - in the largest quant that runs there. Pick Qwen3.8-Flash-Next in the setup's model list, or run
   `./saguaro.sh --setup --model qwen3.8-flash-next`.
 
@@ -77,7 +77,7 @@ small for the comfortable layout the setup scales down, says what it turned off 
 
 ## Thinking and sampling
 
-- **Thinking is on**, and its default effort is **xhigh**; the levels are low, medium and xhigh (every client's word
+- **Thinking:** on, and its default effort is **xhigh**; the levels are low, medium and xhigh (every client's word
   maps onto them), and asking for no thinking turns it off.
 - **Sampling defaults** (the model's own): temperature 1.0, top_p 0.95, top_k 20.
 - **Several answers at once:** `--parallel 4` writes several at once - off by default on one 16 GB card, where it
@@ -96,3 +96,4 @@ small for the comfortable layout the setup scales down, says what it turned off 
 The engine's settings, switches and tuning: [SETTINGS.md](../SETTINGS.md#qwen38-flash-next-saguaro-qfn). The
 installation: [SETUP.md](../SETUP.md#what-the-first-run-does). The AMD and Mac measurements:
 [AMD_SAGUARO.md](../AMD_SAGUARO.md) and [METAL.md](../METAL.md).
+

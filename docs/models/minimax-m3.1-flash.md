@@ -8,7 +8,7 @@ of its own, `saguaro-mm3`.
   engine, and no Pascal support: the engine's kernels are tensor-core only.
 - **Pictures and text:** pictures are on from the start; the model's vision tower runs in the engine.
   `--no-vision` leaves it out.
-- **Speed:** 7.7 writing / 191 reading tokens/s on 4x Tesla T4 (Maya-S), 5.0 / 113 on an RX 9070 XT
+- **Speed:** writing / reading in tokens/s: 7.7 / 191 on 4x Tesla T4 (Maya-S), 5.0 / 113 on an RX 9070 XT
   (Maya-S). All figures: [SPEEDS.md](../SPEEDS.md).
 - **The default file** depends on your PC: the setup recommends the EXL3 quant where VRAM and RAM hold
   its about 250 GB, and the largest Maya size that fits otherwise. Pick it with
@@ -18,10 +18,10 @@ Back to [the models](../MODELS.md) and the [README](../../README.md).
 
 ## What it is
 
-A mixture of experts in which about 23 B parameters run for each token. The experts that do not fit in
-VRAM are computed on the CPU from RAM. With the GGUF quants the setup also fetches the vision tower and
-the DSpark drafter from the EXL3 repo (about 4 GB), for pictures and drafting, on NVIDIA and AMD alike.
-The settings live in [SETTINGS.md](../SETTINGS.md#minimax-m31-flash).
+A mixture of experts in which about 23 B parameters run for each token. With the GGUF quants the setup
+also fetches the vision tower and the DSpark drafter from the EXL3 repo (about 4 GB), for pictures and
+drafting, on NVIDIA and AMD alike. The settings live in
+[SETTINGS.md](../SETTINGS.md#minimax-m31-flash).
 
 ## The licence
 
@@ -44,6 +44,11 @@ The Maya quants put the experts in about 1.6 bits (Maya-XS) and about 2.1 bits (
 vision tower, and pictures and drafting work with it without extra downloads. The DSpark drafter is kept
 only where it measures faster on your PC. About 250 GB of VRAM and RAM hold the EXL3 quant in full; with
 less, the setup warns.
+
+## Where the experts live
+
+The experts that do not fit in VRAM are computed on the CPU from RAM. About 250 GB of VRAM and RAM hold
+the EXL3 quant in full; with less, the setup warns.
 
 ## Context
 
@@ -73,3 +78,4 @@ at once (`--parallel 4`, up to 8) keep it in the config.
 - The EXL3 quant on AMD: the kernels pass their tests, but the whole model has not run on one yet. The
   Maya GGUF quants do run on AMD.
 - Pascal cards: there are no Pascal kernels for this engine.
+

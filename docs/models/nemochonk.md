@@ -8,19 +8,23 @@ program `saguaro-model`. There are two sizes:
 - **Flash** - [NemoChonk-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview):
   422 B parameters, 24 B used for each token. The setup does not offer it yet: nobody has run it on Saguaro's engine.
 
-What to know first:
-
-- **Text only as the setup installs it.** To read pictures, download the model's `mmproj-BF16.gguf` and name it in the
-  config as `"mmproj"`. The picture reader for these models runs on the CPU and is very slow; not
-  recommended yet.
-- **NVIDIA and AMD.** There is no Mac version.
-- **Not tuned yet.** On 4x Tesla T4 it writes about 22 tokens/s\* with the MXFP4 file, 8\* with Q2_K and about 1\*
-  with unsloth's UD files. **\* Early speeds, not how it will stay:** the performance work comes in the next point
-  release, 1.4.1.
-- **An extra model.** It is no PC's default. Pick NemoChonk in the setup's model list, or run
-  `./saguaro.sh --setup --model nemochonk`.
+- **Pictures and text:** text only as the setup installs it. To read pictures, download the model's
+  `mmproj-BF16.gguf` and name it in the config as `"mmproj"`. The picture reader for these models runs on
+  the CPU and is very slow; not recommended yet.
+- **Machines:** NVIDIA and AMD. There is no Mac version.
+- **Speed:** not tuned yet. On 4x Tesla T4 (Nano) it writes about 22 tokens/s\* with the MXFP4 file,
+  8\* with Q2_K and about 1\* with unsloth's UD files. **\* Early speeds, not how it will stay:** the
+  performance work comes in the next point release, 1.4.1.
+- **The default file:** there is no fixed default - the setup offers the five Nano files. It is no PC's
+  default. Pick NemoChonk in the setup's model list, or run `./saguaro.sh --setup --model nemochonk`.
 
 Back to [the models](../MODELS.md) and the [README](../../README.md).
+
+## What it is
+
+A mixture-of-experts family with two sizes: **Nano** (95.2 B parameters, 6.7 B used for each token) and
+**Flash** (422 B, 24 B a token). Only Nano is offered in this release; Flash has not run on Saguaro's
+engine yet. The most-used experts are kept in VRAM, others in RAM, and the rest is read from the SSD.
 
 ## The licence
 
@@ -49,8 +53,7 @@ so it is not in the menu; you can import it.
 ## Where the experts live
 
 The most-used experts are kept in VRAM, others in RAM, and the rest is read from the SSD. Experts that are not on a
-card are computed by the CPU. With several cards the layers are shared out over them. Two cards that can copy directly
-to each other work as a pair and share their experts.
+card are computed by the CPU.
 
 ## Context
 
@@ -63,9 +66,14 @@ For Nano:
 | K/V | 4,752 B | 4.98 GB | the newest part in VRAM, the rest in RAM |
 | Search keys | 1,188 B | 1.25 GB | VRAM |
 
+## Several cards
+
+With several cards the layers are shared out over them. Two cards that can copy directly to each other work as a
+pair and share their experts.
+
 ## Thinking and sampling
 
-- **Reasoning effort:** low, high or max. The default is high.
+- **Thinking:** low, high or max. The default is high.
 - **A past answer's thinking can be left out:** `chat_template_kwargs: {"preserve_thinking": false}` drops every
   past turn's reasoning but the last user message's on and after, `"none"` every past turn's (very long agent
   runs). The default keeps it all, and with it the prompt's prefix, so the engine's cache holds. The other models:
@@ -80,3 +88,4 @@ For Nano:
 - The Mac.
 - Turbo.
 - `logit_bias`: a request that sets it is refused with a message.
+
