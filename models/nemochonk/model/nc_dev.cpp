@@ -451,7 +451,7 @@ Switches& switches() {
             const char* e = std::getenv(n);
             return e && *e ? e[0] != '0' : -1;
         };
-        v.picks = on("NEMOCHONK_PICKS");
+        v.picks = on("NEMOCHONK_PICKS"), v.mmvq = on("NEMOCHONK_MMVQ");
         v.moe_read = on("NEMOCHONK_MOE_READ"), v.gdp_scan = on("NEMOCHONK_GDP_SCAN"), v.read_tc = on("NEMOCHONK_READ_TC");
         const char* cu = std::getenv("NEMOCHONK_COUNT_USE");
         v.count_use = cu && cu[0] == '1';
@@ -481,14 +481,14 @@ static int generation(int d) {
 void settle(const std::vector<int>& devs) {
     Switches& s = switches();
     bool open = false;
-    for (int v : {s.moe_read, s.gdp_scan, s.read_tc, s.picks, s.step}) open |= v < 0;
+    for (int v : {s.moe_read, s.gdp_scan, s.read_tc, s.picks, s.mmvq, s.step}) open |= v < 0;
     if (!open || devs.empty()) {
         moe::pick_wide() = s.picks != 0;
         return;
     }
     bool measured = true;
     for (int d : devs) measured &= generation(d) == 75;
-    for (int* v : {&s.moe_read, &s.gdp_scan, &s.read_tc, &s.picks})
+    for (int* v : {&s.moe_read, &s.gdp_scan, &s.read_tc, &s.picks, &s.mmvq})
         if (*v < 0) *v = measured;
     if (s.step < 0) s.step = measured ? 2 : 0;
     moe::pick_wide() = s.picks != 0;

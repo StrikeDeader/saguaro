@@ -149,15 +149,9 @@ bool mm_type(uint32_t t, k::MmWeight& w) {
 // shape is engines/qfn/src/core/layer.cpp:211-213); the row-group walk is gl-fast-routes' gemv_q's
 // (src/kernels/cuda/glimmer_linear.cu).
 //
-// NEMOCHONK_MMVQ, on by default; =0 keeps the K-quants on the tiled path (UD-IQ2_XXS, 4 T4: 1.1 s a step of
+// NEMOCHONK_MMVQ (dev::settle: on where it was measured); =0 keeps the K-quants on the tiled path (UD-IQ2_XXS, 4 T4: 1.1 s a step of
 // 4 rows).  Q8_0 / F32 / BF16 rows never take this route.
-bool mmvq_on() {
-    static const bool on = [] {
-        const char* v = std::getenv("NEMOCHONK_MMVQ");
-        return v == nullptr || v[0] != '0';
-    }();
-    return on;
-}
+bool mmvq_on() { return dev::switches().mmvq > 0; }
 
 // This device's compute capability for the tables (major * 10 + minor), per device ordinal; 0 off
 // CUDA - the HIP build has no IL kernel (native_mmvq.hpp's note, QFN's own rule), so a HIP card's

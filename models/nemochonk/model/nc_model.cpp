@@ -703,11 +703,10 @@ sm::Status NcModel::bind(const BindInput& in) {
             dev::settle(devs);
             ops::moe_picks_install();
             const dev::Switches& s = dev::switches();
-            const char* q = std::getenv("NEMOCHONK_MMVQ");
             if (dev::on_device())
                 std::fprintf(stderr, "[nemochonk] speed paths (NEMOCHONK_*): STEP %s, PICKS %d, MOE_READ %d, GDP_SCAN %d, READ_TC %d, "
                              "MMVQ %d, EP %d, FUSE_QUANT %d, FUSE_NORM %d\n", s.step <= 0 ? "0" : s.step == 1 ? "eager" : "recorded",
-                             s.picks, s.moe_read, s.gdp_scan, s.read_tc, !(q && q[0] == '0'), (int) ep_on(),
+                             s.picks, s.moe_read, s.gdp_scan, s.read_tc, s.mmvq, (int) ep_on(),
                              (int) k::fuse_quant_on(), (int) k::fuse_norm_on());
         }
         const size_t max_T = (size_t) std::max(opt_.max_chunk, opt_.max_rows * opt_.max_width);

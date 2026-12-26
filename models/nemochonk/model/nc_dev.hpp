@@ -22,6 +22,7 @@ struct Switches {
     int read_tc = -1;       // NEMOCHONK_READ_TC: a read's sparse attention on tensor cores
     int picks = -1;         // NEMOCHONK_PICKS: a step's experts pick by pick, all types and up to 640 of them
     int step = -1;          // NEMOCHONK_STEP: the prepared step; 0 off, 1 (eager) not recorded, 2 recorded
+    int mmvq = -1;          // NEMOCHONK_MMVQ: K-quant dense rows on the native kernels (the UD files)
     bool count_use = false; // NEMOCHONK_COUNT_USE=1: every pick counted for the use profile (host round trips, slow)
 };
 Switches& switches();

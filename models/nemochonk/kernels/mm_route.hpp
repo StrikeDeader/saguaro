@@ -21,7 +21,7 @@
 // dense matmul takes the native family; the backend (nc_ops_gpu.cu) is the wiring - the switch, the
 // card's compute capability, the q8_1 image's scratch - and the launches the route's answer names.
 //
-// The switch.  NEMOCHONK_MMVQ (nc_ops_gpu.cu's mmvq_on, read once per process): on unless =0.
+// The switch.  NEMOCHONK_MMVQ (nc_dev.hpp Switches): on where it was measured, off elsewhere; the variable decides when set.
 //
 // The types.  The family's acceptance set is the K-quants native_mmvq reads that this family's load
 // path carries - ggml 12 / 13 / 14 (Q4_K / Q5_K / Q6_K), the set nc-dense-k-types accepted on its

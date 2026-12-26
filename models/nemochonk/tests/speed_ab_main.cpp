@@ -140,7 +140,7 @@ int main(int argc, char** argv) {
     }
     const int V = (int) m.geo().V;
     dev::Switches& sw = dev::switches();
-    const dev::Switches all = sw, none{0, 0, 0, 1, 0};
+    const dev::Switches all = sw, none{0, 0, 0, 1, 0, all.mmvq};
     std::vector<std::unique_ptr<PartArena>> ar;
     auto view = [&](int c, int64_t pos) {
         while ((int) ar.size() <= c) {
