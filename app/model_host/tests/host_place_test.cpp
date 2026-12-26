@@ -651,6 +651,40 @@ void vision_loan_cases() {
     CHECK(d2.vision_loan_bytes == 0, "a family without a tower books no loan");
 }
 
+// the automatic window is the widest the cards hold (host_main.cpp resolve_window), for a family with an expert cache
+// and one without
+void widest_window_cases() {
+    CHECK(app::widest_window(32768, 262144, [](int64_t) { return false; }) == 32768, "widest: nothing wider fits");
+    CHECK(app::widest_window(32768, 262144, [](int64_t) { return true; }) == 258048, "widest: stays under the context");
+    CHECK(app::widest_window(32768, 32769, [](int64_t) { return true; }) == 32768, "widest: no step under the context");
+    CHECK(app::widest_window(32768, 262144, [](int64_t c) { return c <= 100000; }) == 98304, "widest: whole steps");
+    const std::vector<int> devs{0, 1, 2, 3};
+    const int64_t ctx = 1 << 24;
+    shape(4, 1ull << 30);
+    auto m = mem::make_device_part_memory();
+    const std::pair<const char*, sm::ModelSpec> fams[] = {
+        {"nemochonk", nemochonk::model::describe(config(nemochonk::ref::fixture("tiny-mx.blk.gguf"), devs, *m))},
+        {"glimmer", sm::glimmer::describe_config(config(glimmer::ref::fixture("tiny-glimmer.gguf"), devs, *m, "layer-split"))}};
+    for (const auto& [name, s] : fams) {
+        const auto plan = [&, &s = s](int64_t window) {
+            mem::ModelDemand d;
+            (void) app::card_demand(s, devs, 2, 4, &d, ctx, window);
+            mem::PlanConfig pc;
+            pc.max_context = (uint64_t) ctx;
+            pc.parallel = 2;
+            return mem::plan(app::card_facts(devs, *m, 1ull << 45), d, pc);
+        };
+        CHECK(s.caps.kv_host_tier, "%s has a host tier", name);
+        shape(4, 1ull << 40);
+        uint64_t need = 0;   // cards that just hold a window of 100000 cells
+        for (const mem::DeviceLine& l : plan(100000).devices) need = std::max<uint64_t>(need, l.need + (1ull << 40) - l.have);
+        shape(4, need);
+        CHECK(!plan(0).valid && plan(32768).valid, "%s: the whole context does not fit, the least window does", name);
+        const int64_t w = app::widest_window(32768, ctx, [&](int64_t c) { return plan(c).valid; });
+        CHECK(w >= 98304 && plan(w).valid && !plan(w + 4096).valid, "%s: the widest window that fits (%lld)", name,
+              (long long) w);
+    }
+}
 }  // namespace
 
 int main() {
@@ -663,6 +697,7 @@ int main() {
         toy_cases();
         window_cases();
         vision_loan_cases();
+        widest_window_cases();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         ++g_fail;

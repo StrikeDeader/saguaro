@@ -78,6 +78,7 @@ struct Args {
     uint64_t ttm_limit = 0;   // (not a flag: the seat's TTM limit, F11; 0 = none)
     int parallel = 2, chunk = 0, draft = 0, resident = 4, keep = 64;
     int64_t max_context = 0, cells = 0, kv_window = -1;   // -1: auto (resolve_window)
+    std::string window_why = "--kv-window";
     int turn_token = -1, root_token = -1;
     int64_t root_min = 2048;
     double decode_share = -1;   // -1: 1 where the model reads beside its steps, else 0
@@ -457,6 +458,11 @@ struct HostPlan {
         for (int64_t v : cache.full) n += v;
         return n;
     }
+    uint64_t stream_bytes() const {
+        uint64_t n = 0;
+        for (uint64_t v : cache.stream) n += v;
+        return n;
+    }
     bool all_cached() const {
         for (size_t i = 0; i < cache.full.size(); ++i)
             if (cache.full[i] < cache.all[i]) return false;
@@ -509,18 +515,42 @@ void resolve_window(Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::PartMe
     if (memory.unified()) {   // one pool: a host tier frees nothing and is slower to read
         if (a.kv_window > 0) std::fprintf(stderr, "[host] --kv-window is not used on unified memory: the whole context's K/V stays in the one pool\n");
         a.kv_window = 0;
+        a.window_why = "unified memory";
         return;
     }
     if (a.kv_window >= 0) return;
     a.kv_window = 0;
+    a.window_why = spec.caps.kv_host_tier ? "no window needed" : "this family has no host tier";
     if (!spec.caps.kv_host_tier || !spec.placement || kAutoWindow >= ctx || !memory.device_backed()) return;
     const HostPlan full = host_plan(a, spec, ctx, memory);
     if (!full.why.empty() || !full.per_card) return;
-    if (full.ok() && full.all_cached()) return;
+    if (full.ok() && full.all_cached()) {
+        a.window_why = full.cache.any ? "it fits beside every expert" : "it fits";
+        return;
+    }
     a.kv_window = kAutoWindow;
     const HostPlan win = host_plan(a, spec, ctx, memory);
     const bool better = win.why.empty() && win.ok() && (!full.ok() || win.slots() > full.slots());
-    if (!better) a.kv_window = 0;   // (the window does not help: the whole context in VRAM, or refuse as before)
+    if (!better) {   // (the window does not help: the whole context in VRAM, or refuse as before)
+        a.kv_window = 0;
+        a.window_why = full.ok() ? "a window would leave no more experts on the cards" : "a window would not make it fit";
+        return;
+    }
+    // the widest window that costs no expert more: K/V stays in VRAM as far as the cards have room for it
+    a.kv_window = widest_window(kAutoWindow, ctx, [&](int64_t cells) {
+        Args w = a;
+        w.kv_window = cells;
+        const HostPlan p = host_plan(w, spec, ctx, memory);
+        return p.why.empty() && p.ok() && p.slots() >= win.slots() && p.stream_bytes() <= win.stream_bytes();
+    });
+    if (full.ok()) {
+        int64_t out = 0;
+        for (size_t i = 0; i < full.cache.full.size(); ++i) out += full.cache.all[i] - full.cache.full[i];
+        a.window_why = "all of it on the cards would push " + std::to_string(out) + " experts off them; the widest that pushes " +
+                       (win.all_cached() ? "none" : "no more than the least window");
+    } else {
+        a.window_why = "all of it does not fit the cards; the widest that does";
+    }
 }
 
 // The plan with as many of the family's host units (Placement::host_unit_bytes, read over the link) as cover the cards'
@@ -612,6 +642,7 @@ HostPlan fit_plan(Args& a, const sm::Family& fam, sm::ModelConfig& cfg, sm::Mode
     std::fprintf(stderr, "[host] the wide prompt read's buffers (%s over the cards) do not fit: prompts read in short passes\n",
                  gib(read).c_str());
     a.kv_window = b.kv_window;
+    a.window_why = b.window_why;
     cfg = narrow;
     spec = std::move(s);
     return without;
@@ -806,8 +837,11 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
             return 1;
         }
         chunk_max = span;
-        std::fprintf(stderr, "[host] K/V window %lld cells on the card, the rest in the host tier (context %lld)\n",
-                     (long long) a.kv_window, (long long) ctx);
+        std::fprintf(stderr, "[host] K/V window: %lld of %lld cells a chat on the cards, older ones in host RAM (%s)\n",
+                     (long long) a.kv_window, (long long) ctx, a.window_why.c_str());
+    } else {
+        std::fprintf(stderr, "[host] K/V window: none, all %lld cells a chat on the cards (%s)\n", (long long) ctx,
+                     a.window_why.c_str());
     }
     // the placement (the family's, over --devices and the facts) and the per-card plan, checked before any load:
     // a card that does not hold its share refuses the load by name (QFN: the split is priced before load)

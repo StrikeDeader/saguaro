@@ -2,6 +2,7 @@
 #include "nemochonk/model/nc_experts.hpp"
 
 #include "nemochonk/model/nc_ep.hpp"
+#include "nemochonk/model/nc_place.hpp"   // (kExpertChunk)
 
 #include <algorithm>
 #include <cstdio>
@@ -12,8 +13,15 @@
 #include <stdexcept>
 
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #include <fcntl.h>   // O_RDONLY (the CRT's own; MSVC's fcntl.h carries it)
-#include <io.h>      // _open / _read / _lseeki64 / _close
+#include <io.h>      // _open / _get_osfhandle / _close
 #else
 #include <fcntl.h>
 #include <unistd.h>
@@ -27,21 +35,21 @@ namespace {
 constexpr int kChunk = kExpertChunk;
 
 #if defined(_WIN32)
-// Windows: the CRT's own descriptor calls - the same fd-shaped interface (io.h's _open / _read / _lseeki64 /
-// _close); a seek then a read loop, under the pool's mutex (host_rows holds mu_ across the read: no other
-// path moves this fd's position).  _lseeki64's offset is 64-bit: the GGUF runs past 2 GiB.
+// Windows: the CRT's descriptor, read at an offset of its own (OVERLAPPED), so several threads can read at once.
 bool pread_all(int fd, uint8_t* dst, size_t n, uint64_t off) {   // QFN's pread_full
-    if (_lseeki64(fd, (long long) off, SEEK_SET) < 0) return false;
+    const HANDLE h = (HANDLE) _get_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
     while (n) {
-        const unsigned want = (unsigned) std::min<size_t>(n, (size_t) 1 << 30);
-        const int r = _read(fd, (char*) dst, want);
-        if (r <= 0) return false;
-        dst += r, n -= (size_t) r, off += (uint64_t) r;
+        OVERLAPPED o{};
+        o.Offset = (DWORD) off, o.OffsetHigh = (DWORD) (off >> 32);
+        DWORD r = 0;
+        if (!ReadFile(h, dst, (DWORD) std::min<size_t>(n, (size_t) 1 << 30), &r, &o) || !r) return false;
+        dst += r, n -= r, off += r;
     }
     return true;
 }
 // a handle is not inherited by a child unless told so: no O_CLOEXEC's job here
-int open_expert_file(const std::string& path) { return _open(path.c_str(), O_RDONLY); }
+int open_expert_file(const std::string& path) { return _open(path.c_str(), O_RDONLY | O_BINARY); }
 void close_expert_file(int fd) { _close(fd); }
 #else
 bool pread_all(int fd, uint8_t* dst, size_t n, uint64_t off) {   // QFN's pread_full
@@ -229,6 +237,7 @@ void NcExperts::read_ep_share() {
         if (!ep_share_ok(sv))
             throw std::runtime_error(std::string("NEMOCHONK_EP_SHARE=") + sv + ": 0.05 .. 0.95");
         ep_share_ = nemochonk::model::ep_share(sv);
+        ep_share_set_ = true;
     }
 }
 
@@ -271,7 +280,7 @@ void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
                 continue;
             }
             read_ep_share();
-            ep_assign_layer(L_[li], use_[li], ep_share_, far_[li]);
+            ep_assign_layer(L_[li], use_[li], ep_part_of(L_[li]), far_[li]);
         }
     };
     assign_far();
@@ -294,15 +303,20 @@ void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
         for (int d : {L.dev, L.far_dev})
             if (d >= 0 && std::find(devs.begin(), devs.end(), d) == devs.end()) devs.push_back(d);
     {   // EP only with every expert in VRAM (a miss's lane would not reach the far card's experts)
-        bool fits = true;
+        std::vector<int> shorts;   // the pairs that hold all keep EP, a short card's pair alone loses it
         for (int d : devs) {   // (the card's cap: the host's per-card cache size, else the one for all)
             int64_t want = o.vram_experts;
             for (const auto& [card, n] : o.vram_per_card)
                 if (card == d) want = n;
-            fits &= want < 0 || want >= dev_total(d, nullptr);
+            if (want >= 0 && want < dev_total(d, nullptr)) shorts.push_back(d);
         }
-        if (!fits) {
-            for (Layer& L : L_) L.far_dev = -1;
+        if (!shorts.empty()) {
+            auto is_short = [&](int d) { return std::find(shorts.begin(), shorts.end(), d) != shorts.end(); };
+            std::vector<int> drop;   // (both cards of a short card's pair)
+            for (const Layer& L : L_)
+                if (L.far_dev >= 0 && (is_short(L.dev) || is_short(L.far_dev))) drop.push_back(L.dev), drop.push_back(L.far_dev);
+            for (Layer& L : L_)
+                if (std::find(drop.begin(), drop.end(), L.dev) != drop.end()) L.far_dev = -1;
             assign_far();
         }
     }
@@ -377,15 +391,17 @@ void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
 
 void NcExperts::host_rows(int li, int e, std::vector<uint8_t>& stage, const uint8_t** up, const uint8_t** down) {
     const Layer& L = L_[(size_t) li];
-    std::lock_guard<std::mutex> g(mu_);
-    const auto& r = ram_[(size_t) li][(size_t) e];
-    if (!r.empty()) {
-        *up = r.data();
-        *down = r.data() + L.up_e;
-        ++st_.lane_ram;
-        return;
+    {   // the lock for the lookup alone: the lane's threads read the file side by side
+        std::lock_guard<std::mutex> g(mu_);
+        const auto& r = ram_[(size_t) li][(size_t) e];
+        if (!r.empty()) {
+            *up = r.data();
+            *down = r.data() + L.up_e;
+            ++st_.lane_ram;
+            return;
+        }
+        ++st_.lane_file;
     }
-    ++st_.lane_file;
     stage.resize(L.up_e + L.down_e);
     if (fd_ >= 0 && pread_all(fd_, stage.data(), L.up_e, L.off_up + (uint64_t) e * L.up_e) &&
         pread_all(fd_, stage.data() + L.up_e, L.down_e, L.off_down + (uint64_t) e * L.down_e)) {
@@ -402,9 +418,12 @@ void NcExperts::host_rows(int li, int e, std::vector<uint8_t>& stage, const uint
 void NcExperts::note_use(int li, const int32_t* ids, size_t n) {
     std::lock_guard<std::mutex> g(mu_);
     auto& u = use_[(size_t) li];
+    if (in_step && step_use_.empty())
+        for (const auto& v : use_) step_use_.emplace_back(v.size(), 0.0);
     for (size_t i = 0; i < n; ++i) {
         if (ids[i] < 0 || (size_t) ids[i] >= u.size()) continue;
         u[(size_t) ids[i]] += 1.0;
+        if (in_step) step_use_[(size_t) li][(size_t) ids[i]] += 1.0;
         if (slot_of_[(size_t) li][(size_t) ids[i]] >= 0) ++st_.vram_hits;
     }
 }
@@ -623,7 +642,7 @@ bool NcExperts::ep_on(int dev) {
     // the assignment build() made: the share-capped pool pick (ep_assign_layer, DS4_EP's scheme)
     read_ep_share();
     std::vector<std::vector<char>> nf(L_.size());
-    for (size_t li : cand) ep_assign_layer(L_[li], use_[li], ep_share_, nf[li]);
+    for (size_t li : cand) ep_assign_layer(L_[li], use_[li], ep_part_of(L_[li]), nf[li]);
     auto target = [&](size_t li, size_t e) {
         return !nf[li].empty() ? (nf[li][e] ? L_[li].ep_dev : L_[li].dev) : dev_of((int) li, (int) e);
     };
@@ -698,13 +717,16 @@ int64_t NcExperts::in_ram() const {
     return n;
 }
 
-bool NcExperts::save_profile(const std::string& path) const {
+bool NcExperts::save_profile(const std::string& path, int part) const {
     std::ofstream f(path);
     if (!f) return false;
     f << "nemochonk-expert-profile 1\n";
     for (size_t li = 0; li < L_.size(); ++li)
-        for (size_t e = 0; e < L_[li].n; ++e)
-            if (use_[li][e] > 0) f << L_[li].block << ' ' << e << ' ' << use_[li][e] << '\n';
+        for (size_t e = 0; e < L_[li].n; ++e) {
+            const double all = use_[li][e], s = step_use_.empty() ? 0.0 : step_use_[li][e];
+            const double n = part == 0 ? all : part == 1 ? s : all - s;
+            if (n > 0) f << L_[li].block << ' ' << e << ' ' << n << '\n';
+        }
     return (bool) f;
 }
 

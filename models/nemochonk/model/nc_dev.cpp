@@ -1,7 +1,9 @@
 // models/nemochonk/model/nc_dev.cpp - the Model's memory seat (nc_dev.hpp): host memory in the CPU build,
 // the CUDA runtime's calls under a GPU backend (the real runtime, HIP's compat header, or gpu::fake's shim).
 #include "nemochonk/model/nc_dev.hpp"
+#include "nemochonk/moe/moe_pick.hpp"
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -28,7 +30,7 @@ void* alloc(size_t bytes) {
 }
 void release(void* p) { cudaFree(p); }
 void zero(void* p, size_t bytes) {
-    if (bytes) ck(cudaMemset(p, 0, bytes), "cudaMemset");
+    if (bytes) ck(cudaMemsetAsync(p, 0, bytes, nullptr), "cudaMemsetAsync");
 }
 void h2d(void* dst, const void* src, size_t bytes) {
     if (bytes) ck(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice), "h2d");
@@ -114,7 +116,106 @@ Buf upload(const void* host, size_t bytes) {
     h2d(b.get(), host, bytes);
     return b;
 }
+#if !NEMOCHONK_MODEL_FAKE && defined(CUDA_API_PER_THREAD_DEFAULT_STREAM)
+void* stream() { return (void*) cudaStreamPerThread; }
+struct Prepared {
+    std::vector<int> devs;
+    std::vector<cudaEvent_t> in, out, rec;   // the cards' streams into and out of the first card's; the recording's own
+    cudaGraphExec_t exec = nullptr;
+    int launches = 0;   // kernels recorded
+};
+int launches(const Prepared* p) { return p ? p->launches : 0; }
+void forget(Prepared* p) {
+    if (!p) return;
+    if (p->exec) cudaGraphExecDestroy(p->exec);
+    for (auto* v : {&p->in, &p->out, &p->rec})
+        for (cudaEvent_t e : *v) cudaEventDestroy(e);
+    delete p;
+}
+namespace {
+void after(int to, int from, cudaEvent_t e) {   // card `to`'s stream goes on after what card `from`'s holds
+    set_device(from);
+    ck(cudaEventRecord(e, cudaStreamPerThread), "cudaEventRecord");
+    set_device(to);
+    ck(cudaStreamWaitEvent(cudaStreamPerThread, e, 0), "cudaStreamWaitEvent");
+}
+}  // namespace
+Prepared* record(const std::vector<int>& devs, const std::function<void()>& body) {
+    const int prev = current_device();
+    auto* p = new Prepared;
+    p->devs = devs;
+    auto ev = [&](std::vector<cudaEvent_t>& v, int d) {
+        OnDevice on(d);
+        cudaEvent_t e = nullptr;
+        ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "cudaEventCreate");
+        v.push_back(e);
+        return e;
+    };
+    for (size_t i = 1; i < devs.size(); ++i) ev(p->in, devs[i]);
+    ev(p->out, devs[0]);
+    ev(p->rec, devs[0]);
+    for (size_t i = 1; i < devs.size(); ++i) ev(p->rec, devs[i]);
+    set_device(devs[0]);
+    if (cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+        cudaGetLastError();
+        forget(p);
+        set_device(prev);
+        return nullptr;
+    }
+    std::string why;
+    try {
+        for (size_t i = 1; i < devs.size(); ++i) after(devs[i], devs[0], p->rec[0]);
+        body();
+        for (size_t i = 1; i < devs.size(); ++i) after(devs[0], devs[i], p->rec[i]);
+    } catch (const std::exception& e) {
+        why = e.what();
+    }
+    set_device(devs[0]);
+    cudaGraph_t g = nullptr;
+    const cudaError_t end = cudaStreamEndCapture(cudaStreamPerThread, &g);
+    size_t nodes = 0;
+    if (end == cudaSuccess && g) cudaGraphGetNodes(g, nullptr, &nodes);
+    if (why.empty() && end != cudaSuccess) why = cudaGetErrorString(end);
+    if (why.empty() && !nodes) why = "nothing recorded";
+    if (why.empty() && cudaGraphInstantiate(&p->exec, g, 0) != cudaSuccess) why = "cudaGraphInstantiate";
+    if (why.empty()) {
+        std::vector<cudaGraphNode_t> all(nodes);
+        cudaGraphGetNodes(g, all.data(), &nodes);
+        for (cudaGraphNode_t n : all) {
+            cudaGraphNodeType t{};
+            if (cudaGraphNodeGetType(n, &t) == cudaSuccess) p->launches += t == cudaGraphNodeTypeKernel;
+        }
+    }
+    if (g) cudaGraphDestroy(g);
+    cudaGetLastError();
+    set_device(prev);
+    if (!why.empty()) {
+        std::fprintf(stderr, "[nemochonk] a step's launches are not recorded (card %d): %s\n", devs[0], why.c_str());
+        forget(p);
+        return nullptr;
+    }
+    return p;
+}
+void replay(Prepared* p) {
+    const std::vector<int>& d = p->devs;
+    for (size_t i = 1; i < d.size(); ++i) after(d[0], d[i], p->in[i - 1]);
+    set_device(d[0]);
+    ck(cudaGraphLaunch(p->exec, cudaStreamPerThread), "cudaGraphLaunch");
+    ck(cudaEventRecord(p->out[0], cudaStreamPerThread), "cudaEventRecord");
+    for (size_t i = 1; i < d.size(); ++i) {
+        set_device(d[i]);
+        ck(cudaStreamWaitEvent(cudaStreamPerThread, p->out[0], 0), "cudaStreamWaitEvent");
+    }
+}
+#else
+void* stream() { return nullptr; }
+Prepared* record(const std::vector<int>&, const std::function<void()>&) { return nullptr; }
+void replay(Prepared*) {}
+void forget(Prepared*) {}
+int launches(const Prepared*) { return 0; }
+#endif
 #if !NEMOCHONK_MODEL_FAKE
+bool event_done(void* ev) { return !ev || cudaEventQuery((cudaEvent_t) ev) != cudaErrorNotReady; }
 void* event_new(int dev) {
     OnDevice on(dev);
     cudaEvent_t e = nullptr;
@@ -125,6 +226,7 @@ void event_free(void* e) {
     if (e) cudaEventDestroy((cudaEvent_t) e);
 }
 void event_record(void* e) { ck(cudaEventRecord((cudaEvent_t) e, nullptr), "cudaEventRecord"); }
+void event_host_wait(void* e) { ck(cudaEventSynchronize((cudaEvent_t) e), "cudaEventSynchronize"); }
 void stream_wait_event(void* e) { ck(cudaStreamWaitEvent(nullptr, (cudaEvent_t) e, 0), "cudaStreamWaitEvent"); }
 namespace {
 // a card's copy stream (non-blocking): a peer copy on the legacy null stream is a barrier on both cards' null
@@ -156,9 +258,27 @@ void peer_async(void* dst, int dst_dev, const void* src, int src_dev, size_t byt
     R.next = (R.next + 1) % 16;
     ck(cudaEventRecord(R.a[i], nullptr), "cudaEventRecord");
     ck(cudaStreamWaitEvent(R.s, R.a[i], 0), "cudaStreamWaitEvent");
-    ck(cudaMemcpyPeerAsync(dst, dst_dev, src, src_dev, bytes, R.s), "cudaMemcpyPeerAsync");
+    (void) dst_dev, (void) src_dev;   // (the pointers name the cards; the peer call itself cannot be recorded)
+    ck(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, R.s), "cudaMemcpyAsync between cards");
     ck(cudaEventRecord(R.b[i], R.s), "cudaEventRecord");
     ck(cudaStreamWaitEvent(nullptr, R.b[i], 0), "cudaStreamWaitEvent");
+}
+void peer_after(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes) {
+    static cudaEvent_t ev[16][2] = {};   // a card's: its rows are ready; they are read
+    if (src_dev < 0 || src_dev >= 16 || dst_dev < 0 || dst_dev >= 16) throw std::runtime_error("nemochonk dev: card index past 16");
+    OnDevice back(current_device());
+    set_device(src_dev);
+    cudaEvent_t& a = ev[src_dev][0];
+    if (!a) ck(cudaEventCreateWithFlags(&a, cudaEventDisableTiming), "cudaEventCreate");
+    ck(cudaEventRecord(a, nullptr), "cudaEventRecord");
+    set_device(dst_dev);
+    cudaEvent_t& b = ev[dst_dev][1];
+    if (!b) ck(cudaEventCreateWithFlags(&b, cudaEventDisableTiming), "cudaEventCreate");
+    ck(cudaStreamWaitEvent(nullptr, a, 0), "cudaStreamWaitEvent");
+    peer_async(dst, dst_dev, src, src_dev, bytes);
+    ck(cudaEventRecord(b, nullptr), "cudaEventRecord");
+    set_device(src_dev);   // the sender's next writes come after the copy
+    ck(cudaStreamWaitEvent(nullptr, b, 0), "cudaStreamWaitEvent");
 }
 void peer_access(int dev, int peer) {
     int ok = 0;
@@ -171,13 +291,16 @@ void peer_access(int dev, int peer) {
     if (e != cudaSuccess) cudaGetLastError();   // already enabled is fine
 }
 #else
+bool event_done(void*) { return true; }
 void* event_new(int) { return nullptr; }
 void event_free(void*) {}
 void event_record(void*) {}
+void event_host_wait(void*) {}
 void stream_wait_event(void*) {}
 void peer_async(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes) {
     d2d_peer(dst, dst_dev, src, src_dev, bytes);
 }
+void peer_after(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes) { d2d_peer(dst, dst_dev, src, src_dev, bytes); }
 void peer_access(int, int) {}
 #endif
 #if !NEMOCHONK_MODEL_FAKE
@@ -299,18 +422,77 @@ void h2d_async(void* dst, const void* src, size_t bytes, void*) {
 void stream_sync(void*) {}
 void mem_info(int, size_t* free_b, size_t* total_b) { *free_b = *total_b = 0; }
 Buf upload(const void* host, size_t bytes) { return Buf::borrow(host, bytes); }
+void* stream() { return nullptr; }
+Prepared* record(const std::vector<int>&, const std::function<void()>&) { return nullptr; }
+void replay(Prepared*) {}
+void forget(Prepared*) {}
+int launches(const Prepared*) { return 0; }
+bool event_done(void*) { return true; }
 void* event_new(int) { return nullptr; }
 void event_free(void*) {}
 void event_record(void*) {}
+void event_host_wait(void*) {}
 void stream_wait_event(void*) {}
 void peer_async(void* dst, int, const void* src, int, size_t bytes) {
     if (bytes) std::memmove(dst, src, bytes);
 }
+void peer_after(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes) { d2d_peer(dst, dst_dev, src, src_dev, bytes); }
 void peer_access(int, int) {}
 Link* link_new(int, int, bool, size_t) { return nullptr; }
 void link_free(Link*) {}
 void link_move(Link*, void*, const void*, size_t) {}
 #endif
+
+void (*mark_hook)(const char*) = nullptr;
+Switches& switches() {
+    static Switches s = [] {
+        Switches v;
+        auto on = [](const char* n) {
+            const char* e = std::getenv(n);
+            return e && *e ? e[0] != '0' : -1;
+        };
+        v.picks = on("NEMOCHONK_PICKS");
+        v.moe_read = on("NEMOCHONK_MOE_READ"), v.gdp_scan = on("NEMOCHONK_GDP_SCAN"), v.read_tc = on("NEMOCHONK_READ_TC");
+        const char* cu = std::getenv("NEMOCHONK_COUNT_USE");
+        v.count_use = cu && cu[0] == '1';
+        const char* e = std::getenv("NEMOCHONK_STEP");
+        v.step = !e || !*e ? -1 : e[0] == '0' ? 0 : e[0] == 'e' || e[0] == '1' ? 1 : 2;
+        return v;
+    }();
+    return s;
+}
+
+bool mem_log() {
+    static const bool on = [] {
+        const char* e = std::getenv("NEMOCHONK_MEM");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+static int generation(int d) {
+#if NEMOCHONK_MODEL_GPU && !NEMOCHONK_MODEL_FAKE
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, d) == cudaSuccess) return p.major * 10 + p.minor;
+    cudaGetLastError();
+#endif
+    (void) d;
+    return 0;
+}
+void settle(const std::vector<int>& devs) {
+    Switches& s = switches();
+    bool open = false;
+    for (int v : {s.moe_read, s.gdp_scan, s.read_tc, s.picks, s.step}) open |= v < 0;
+    if (!open || devs.empty()) {
+        moe::pick_wide() = s.picks != 0;
+        return;
+    }
+    bool measured = true;
+    for (int d : devs) measured &= generation(d) == 75;
+    for (int* v : {&s.moe_read, &s.gdp_scan, &s.read_tc, &s.picks})
+        if (*v < 0) *v = measured;
+    if (s.step < 0) s.step = measured ? 2 : 0;
+    moe::pick_wide() = s.picks != 0;
+}
 
 void Buf::grow(size_t bytes) {
     if (bytes <= n_ && own_) return;

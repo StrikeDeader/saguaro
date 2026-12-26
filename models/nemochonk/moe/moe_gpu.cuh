@@ -22,7 +22,11 @@ void moe_gpu_run(const Buffers& B, const Layer& L, size_t T, cudaStream_t s);
 // the same run in three parts (N1.3's residency and the shortcut overlap): front = gate mm, router, latent mm and
 // the work list (the shortcut read only); experts = the grouped experts whose tables' entries are set (null
 // tables = all, from B.up / B.down); back = acc + rmsnorm, the shared expert, latent up + add
+// front's gate and router alone
+void moe_gpu_route(const Buffers& B, const Layer& L, size_t T, cudaStream_t s);
 void moe_gpu_front(const Buffers& B, const Layer& L, size_t T, cudaStream_t s);
+// whether a step of T rows takes its picks straight from ids (no grouped work list is made)
+bool moe_gpu_direct(const Buffers& B, const Layer& L, size_t T);
 void moe_gpu_experts(const Buffers& B, const Layer& L, size_t T, cudaStream_t s, const uint8_t* const* up_tab,
                      const uint8_t* const* down_tab);
 void moe_gpu_back(const Buffers& B, const Layer& L, size_t T, cudaStream_t s);

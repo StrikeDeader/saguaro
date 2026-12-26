@@ -22,7 +22,7 @@ target_link_libraries(nemochonk_describe PRIVATE nemochonk_ref)
 # mm_body.inc, kernels/mm_launch.cu the launch syntax's one home), as the family's off-card device test
 # (tests/device) needs of the kernels it drives.
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
-  set(NEMOCHONK_KERNELS_GPU_SRC kernels/gdp.cu kernels/gdp_chunk.cu kernels/mm.cu kernels/mm_launch.cu
+  set(NEMOCHONK_KERNELS_GPU_SRC kernels/gdp.cu kernels/gdp_scan.cu kernels/read_attn.cu kernels/step_tab.cu kernels/gdp_chunk.cu kernels/mm.cu kernels/mm_launch.cu
                                 kernels/hc.cu kernels/dsa.cu kernels/dsa_launch.cu kernels/mqa.cu
                                 kernels/mqa_launch.cu)
   set(NEMOCHONK_KERNELS_SRC ${NEMOCHONK_KERNELS_GPU_SRC} kernels/dsa.cpp kernels/mqa.cpp)
@@ -115,11 +115,35 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     target_link_libraries(nemochonk_model PRIVATE maya_mmq)
     target_compile_definitions(nemochonk_model PRIVATE NEMOCHONK_MMQ=1)
   endif()
+  if(TARGET maya_mmq AND MAYA_ENABLE_CUDA AND _maya_mmq_glu)   # (the patched copy's tile loaders)
+    # the reads' grouped experts over the MMQ tiles (its include paths and flags are the MMQ library's)
+    add_library(nemochonk_moe_read STATIC moe/moe_read.cu moe/moe_pick.cu)
+    target_include_directories(nemochonk_moe_read PRIVATE ${PROJECT_SOURCE_DIR}/models
+                                                          $<TARGET_PROPERTY:maya_mmq,INCLUDE_DIRECTORIES>)
+    target_compile_options(nemochonk_moe_read PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
+    target_link_libraries(nemochonk_moe_read PUBLIC maya_mmq)
+    target_link_libraries(nemochonk_model PRIVATE nemochonk_moe_read)
+    target_compile_definitions(nemochonk_model PRIVATE NEMOCHONK_MOE_READ=1)
+  endif()
 endif()
 
 # the Model alone on one conversation - the owed card checks' entry (G1 / G2's logits / the 32K smoke)
+if(MAYA_ENABLE_CUDA)   # null streams are the calling thread's: a step's launches can be recorded (nc_dev.hpp record())
+  foreach(_t nemochonk_kernels nemochonk_moe nemochonk_mtp nemochonk_model)
+    target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--default-stream=per-thread>)
+    target_compile_definitions(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:CUDA_API_PER_THREAD_DEFAULT_STREAM>)
+  endforeach()
+endif()
 add_executable(nemochonk_model_run model/run_main.cpp)
 target_link_libraries(nemochonk_model_run PRIVATE nemochonk_model)
+add_executable(nemochonk_speed_ab EXCLUDE_FROM_ALL tests/speed_ab_main.cpp)
+target_link_libraries(nemochonk_speed_ab PRIVATE nemochonk_model ${CMAKE_DL_LIBS})
+target_include_directories(nemochonk_speed_ab PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+
+if(TARGET nemochonk_moe_read)   # the experts' card paths against the CPU rows, by weight type
+  add_executable(nemochonk_moe_read_device_test EXCLUDE_FROM_ALL tests/moe_read_device_test.cpp)
+  target_link_libraries(nemochonk_moe_read_device_test PRIVATE nemochonk_model)
+endif()
 
 # N1.6: the family's vision tower - the Pixtral encoder and its preprocessing, read from the published mmproj GGUF.
 # vision/vit_shared.hpp is the file the two parallel vision jobs (this one and gl1-5-vision) share: the ViT ops that
@@ -393,6 +417,12 @@ if(MAYA_BUILD_TESTS)
     add_test(NAME nemochonk_flash_geometry_test COMMAND nemochonk_flash_geometry_test)
     set_tests_properties(nemochonk_flash_geometry_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures
                      LABELS nemochonk)
+
+    add_executable(nemochonk_lanes_test tests/lanes_test.cpp)
+    target_include_directories(nemochonk_lanes_test PRIVATE ${PROJECT_SOURCE_DIR}/models)
+    target_link_libraries(nemochonk_lanes_test PRIVATE maya_warnings)
+    add_test(NAME nemochonk_lanes_test COMMAND nemochonk_lanes_test)
+    set_tests_properties(nemochonk_lanes_test PROPERTIES LABELS nemochonk)
 
     # N1.2: the placement, pure - the pack's prices, exec::choose's rows mapped to the family's stages, the cut
     add_executable(nemochonk_place_test tests/place_test.cpp)

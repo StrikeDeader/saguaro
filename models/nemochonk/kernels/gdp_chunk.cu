@@ -27,6 +27,7 @@
 // registers across the chunk-serial scan, the tiles staged in shared - tuning the block shapes and
 // the occupancy is N0.11's gfx1201 pass.
 #include "nemochonk/kernels/gdp_chunk.hpp"
+#include "nemochonk/kernels/scratch_moves.hpp"
 
 #include "gdp_body.inc"
 #include "gdp_chunk_body.inc"
@@ -1286,6 +1287,7 @@ struct Ws {
         const bool need_ap = tier == GdpChunkTier::Fma;
         const bool need_sm75 = tier == GdpChunkTier::Sm75;
         if (slots <= cap && (!need_ap || ap) && (!need_sm75 || (tm && gms))) return true;
+        ++nemochonk::kernels::scratch_moves();
         free_all();
         cap = 0;
         bool ok = cudaMalloc(reinterpret_cast<void**>(&gcum), slots * kGdpChunkCH * sizeof(float)) ==

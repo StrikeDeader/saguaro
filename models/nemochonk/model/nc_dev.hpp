@@ -8,10 +8,30 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
+#include <vector>
 #include <cstdint>
 
 namespace nemochonk::model::dev {
 
+// this family's speed switches, read from the environment once (0 off, 1 on); the A/B tool sets them between runs.
+// -1: not named there - settle() turns it on where it was measured (sm_75) and off on other cards
+struct Switches {
+    int moe_read = -1;      // NEMOCHONK_MOE_READ: a read's experts as grouped products
+    int gdp_scan = -1;      // NEMOCHONK_GDP_SCAN: the recurrence a warp a column
+    int read_tc = -1;       // NEMOCHONK_READ_TC: a read's sparse attention on tensor cores
+    int picks = -1;         // NEMOCHONK_PICKS: a step's experts pick by pick, all types and up to 640 of them
+    int step = -1;          // NEMOCHONK_STEP: the prepared step; 0 off, 1 (eager) not recorded, 2 recorded
+    bool count_use = false; // NEMOCHONK_COUNT_USE=1: every pick counted for the use profile (host round trips, slow)
+};
+Switches& switches();
+bool mem_log();   // NEMOCHONK_MEM=1: what the plan books and what bind takes, item by item
+void settle(const std::vector<int>& devs);   // once, before the first plan or load
+// a profile's group names: the launches after mark(n) are n's (tests/speed_ab_main.cpp sets the hook)
+extern void (*mark_hook)(const char*);
+inline void mark(const char* n) {
+    if (mark_hook) mark_hook(n);
+}
 bool on_device();   // true under CUDA / HIP / gpu::fake: pointers below are device pointers
 
 void* alloc(size_t bytes);   // zero-filled; throws std::runtime_error on failure
@@ -60,11 +80,23 @@ void link_move(Link* l, void* dst, const void* src, size_t bytes);
 
 // Events and peer copies on the current card's null stream (the pair split's ordering, nc_split.hpp); the CPU
 // build and gpu::fake: null events, synchronous copies
+// the calling thread's default stream on the current card, by name: for the libraries built on the legacy null stream
+void* stream();
+// a run of launches over some cards' default streams recorded once and replayed in one call.  record() runs the body
+// inside the recording (nothing executes); null: not recordable here, the caller runs the body instead
+struct Prepared;
+Prepared* record(const std::vector<int>& devs, const std::function<void()>& body);
+void replay(Prepared* p);   // in order with the cards' streams before and after
+void forget(Prepared* p);
+int launches(const Prepared* p);   // the kernels it holds
 void* event_new(int dev);
+bool event_done(void* ev);   // without waiting
 void event_free(void* e);
 void event_record(void* e);        // on the current card's null stream
+void event_host_wait(void* e);     // the host waits for the last record of e
 void stream_wait_event(void* e);   // the current card's null stream waits for e
 void peer_async(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes);
+void peer_after(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes);   // ... after src's card's stream; run on dst's
 void peer_access(int dev, int peer);   // dev may read / write peer's memory (a no-op where it cannot)
 
 // Switch the current card for a scope (a no-op when dev < 0).

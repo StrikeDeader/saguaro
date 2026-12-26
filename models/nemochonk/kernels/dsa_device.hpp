@@ -30,6 +30,13 @@ __global__ void topk_kernel(const float* score, long long stride, int n0, int T,
 void layer_norm_device(const float* x, const float* w, const float* b, int n, float eps, int rows, float* y,
                        cudaStream_t s);
 
+// The k norm and the key store in one launch (PLAN-nc-fuse-141 item 2): a block a row, layer_norm_rows_kernel's
+// own body and block_sum into shared, then quant_key over the shared row - the store's bytes are the two
+// launches'.  The launcher takes the standalone norm's threads a row (128 below n of 1024, 256 at or past it),
+// so any width runs; the caller gates on its own path (the f32 store keeps the standalone norm).
+void layer_norm_key_store_device(const float* x, const float* w, const float* b, int n, float eps, int rows,
+                                 std::int8_t* code, float* scale, cudaStream_t s);
+
 // The (T, n) score matrix, row t's position s scored when s < n0 + t + 1 and -inf past it.  The f32 path is the
 // reference; the int8 path takes the keys as the store holds them (dim codes and one scale a row) and quantizes
 // each row's queries on the way in.

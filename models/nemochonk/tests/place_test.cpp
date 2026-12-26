@@ -8,6 +8,7 @@
 #include "nemochonk/ref/fixture.hpp"
 
 #include <cmath>
+#include <cmath>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -379,11 +380,57 @@ static void head_split() {
     for (int s = 0; s < 4; ++s) sum += head_on(c, s, 4);
     CHECK(sum <= c.head && c.head - sum < 4096, "split: the stages hold the head (%llu of %llu)",
           (unsigned long long) sum, (unsigned long long) c.head);
-    CHECK(head_on(c, 0, 4) == c.head_w / 4 && head_on(c, 3, 4) == c.head_w / 4 + 6000000ull, "split: a quarter each");
-    CHECK(stage_need(p, c, 3).dense == last_one - c.head_w * 3 / 4, "split: the last card's need drops by 3/4 of the head");
-    CHECK(head_tiles(c, 0, 4, 32) == 32ull * 4 * (3072 + 32768) &&
-              head_tiles(c, 3, 4, 32) == 32ull * 4 * (3072 + 4 * 32768), "split: the tiles, the last card's backs");
+    CHECK(head_on(c, 0, 4) == 0 && head_on(c, 2, 4) == c.head_w / 2 && head_on(c, 3, 4) == c.head_w / 2 + 6000000ull,
+          "split: a half on each card of the last pair");
+    CHECK(stage_need(p, c, 3).dense == last_one - c.head_w / 2, "split: the last card's need drops by half the head");
+    CHECK(head_tiles(c, 0, 4, 32) == 0 && head_tiles(c, 2, 4, 32) == 32ull * 4 * (3072 + 65536) &&
+              head_tiles(c, 3, 4, 32) == 32ull * 4 * (3072 + 2 * 65536), "split: the tiles, the last card's backs");
     CHECK(head_on(c, 0, 1) == c.head, "split over one stage: the whole head");
+}
+
+// expert parallel over the pairs: the cut and the cards' slots share a pair's experts by what else its cards hold
+static void ep_pairs() {
+    NcCosts c = nano();
+    c.pair_split = c.ep = true;
+    const ex::TopologyFacts t = mangonel();
+    loader::Geometry g;
+    g.dim = 3072;
+    g.n_stream = 3;
+    g.n_experts = 512;
+    saguaro::model::ModelConfig cfg;
+    cfg.topology = t;
+    for (const ex::DeviceFact& d : t.devices) cfg.devices.push_back(d.id);
+    cfg.layout = "layer-split";
+    std::vector<uint64_t> bal((size_t) c.n_trunk + 1, 50ull << 20);
+    NcPlacement p, q;
+    CHECK(place_config(cfg, c, g, &p, bal).empty() && p.n() == 4, "place under EP");
+    if (p.n() != 4) return;
+    NcCosts off = c;
+    off.ep = false;
+    CHECK(place_config(cfg, off, g, &q, bal).empty(), "place without EP");
+    int64_t slots = 0, all = 0;
+    for (const NcBlockCost& b : c.blocks)
+        if (!b.mtp) all += b.n_experts;
+    auto need = [&](const NcPlacement& pl, const NcCosts& k, int s) {
+        const NcStageNeed n = stage_need(pl, k, s);
+        const NcStageCache kc = stage_cache(pl, k, s);
+        double o = (double) (n.dense + n.experts - kc.experts) + (double) kc.slots * (double) kc.slot_bytes;
+        for (int b = pl.stages[(size_t) s].b0; b < pl.stages[(size_t) s].b1; ++b) o += (double) bal[(size_t) b];
+        return o;
+    };
+    double w_ep = 0, w_off = 0;
+    for (int s = 0; s < 4; ++s) {
+        slots += stage_cache(p, c, s).slots;
+        w_ep = std::max(w_ep, need(p, c, s)), w_off = std::max(w_off, need(q, off, s));
+        CHECK(p.stages[(size_t) s].ep_frac >= 0.35 && p.stages[(size_t) s].ep_frac <= 0.65, "card %d's part %.3f", s,
+              p.stages[(size_t) s].ep_frac);
+    }
+    const int b0 = p.stages[0].b1 - p.stages[0].b0, b1 = p.stages[1].b1 - p.stages[1].b0;
+    CHECK(std::abs(b0 - b1) <= 3, "the first pair's blocks even: %d / %d", b0, b1);
+    CHECK(slots == all, "every expert has one slot: %lld of %lld", (long long) slots, (long long) all);
+    CHECK(w_ep <= w_off + 16e6, "the fullest card no fuller than without EP: %.0f / %.0f MB", w_ep / 1e6, w_off / 1e6);
+    CHECK(std::abs(need(p, c, 2) - need(p, c, 3)) < 128e6 || p.stages[3].ep_frac == 0.35, "the head's pair even: %.0f / %.0f MB", need(p, c, 2) / 1e6,
+          need(p, c, 3) / 1e6);
 }
 
 // price()'s split groups as bind cuts them: the tiny pack's block 0 projections retyped Q8_0 split, the other
@@ -399,6 +446,16 @@ static void split_prices() {
         }
     const NcCosts c = price(L);
     const NcBlockCost& b0 = c.blocks[0];
+    // the native route's scratch is booked only for a file with a dense matrix it takes: not for these types, nor for experts
+    CHECK(!c.native_rows, "no dense K-quant, no native scratch");
+    for (const char* n : {"blk.0.attn_output.weight", "token_embd.weight"}) {
+        const maya::TensorInfo* was = L.tensors.at(n);
+        maya::TensorInfo kq(*was);
+        kq.type = 13;   // Q5_K
+        L.tensors.at(n) = &kq;
+        CHECK(price(L).native_rows == (std::string(n) == "blk.0.attn_output.weight"), "%s as Q5_K", n);
+        L.tensors.at(n) = was;
+    }
     std::vector<std::vector<const char*>> groups;
     if (b0.mixer == 'g')
         groups = {{"attn_q.weight", "attn_k.weight", "attn_v.weight", "ssm_beta.weight", "ssm_alpha.weight", "attn_gate.weight"},
@@ -686,6 +743,7 @@ int main() {
         head_split();
         pair_split();
         split_prices();
+        ep_pairs();
         tp_rows();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: exception %s\n", e.what());

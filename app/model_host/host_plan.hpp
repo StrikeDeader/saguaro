@@ -272,6 +272,20 @@ inline std::string card_lines(const mem::PlanResult& r, const std::vector<int>& 
     return o;
 }
 
+// The largest window under ctx that still `fits`, in steps of 4096 cells from `least` (known to fit); a wider one
+// never needs less.
+template <class Fits>
+int64_t widest_window(int64_t least, int64_t ctx, Fits&& fits) {
+    constexpr int64_t kStep = 4096;
+    int64_t lo = 0, hi = std::max<int64_t>(0, (ctx - 1 - least) / kStep);
+    while (lo < hi) {
+        const int64_t mid = (lo + hi + 1) / 2;
+        if (fits(least + mid * kStep)) lo = mid;
+        else hi = mid - 1;
+    }
+    return least + lo * kStep;
+}
+
 // The expert cache per card (DevicePlace::cache_*): the slots the plan's room past each card's need holds (QFN's
 // --expert-cache auto: the cache is what the card has left), against the family's floor. One entry per `devices`
 // entry (0 where the card reports no cache); `why` names the cards below their floor (the plan otherwise valid).

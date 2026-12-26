@@ -1,7 +1,8 @@
 // models/nemochonk/mtp/mtp.cu - the MTP head's device kernels, ONE source for CUDA (nvcc) and HIP (hipcc):
 // plain FP32, wave32-safe (32-thread blocks, __shfl_down_sync through the hip_compat layer on AMD), no WMMA
-// and no arch-specific feature.  The two kernels are the layer's own (mtp.hpp's device side): the attention
-// over the picked rows and the rms norms.  Both run mtp.hpp's inline core - mtp_attn_head for the attention,
+// and no arch-specific feature.  The kernels are the layer's own (mtp.hpp's device side): the attention over
+// the picked rows, the rms norms and the entries' fused norms + concat (PLAN-nc-fuse-141 item 2, the norm's
+// own row body per half).  Both run mtp.hpp's inline core - mtp_attn_head for the attention,
 // the warp reduction for the norms - so a row's op order is the CPU backend's (mtp.cpp) up to the norm's
 // reduction order, which is per backend the way gdp.cu's is and the family's bars absorb.
 //
@@ -46,21 +47,34 @@ __global__ void mtp_attn_kernel(const float* q, const float* K, const float* V, 
                   kqv + gid * head_dim);
 }
 
-/// One warp per row: the double sum of squares by a shuffle tree, then the f32 scale and the weight (the
-/// ggml_rms_norm order, the reduction per backend the way gdp.cu's l2 norm is).
-__global__ void mtp_rms_norm_kernel(const float* x, float* y, const float* w, int64_t n, float eps) {
-    const int64_t row = blockIdx.x;
-    const float* xp = x + row * n;
-    float* yp = y + row * n;
+/// A row a block: the double sum of squares by shuffle trees, a warp each, then over the warps; then the f32 scale and
+/// the weight (the ggml_rms_norm order).
+constexpr int kNormThreads = 256;
+__device__ __forceinline__ void rms_norm_row(const float* xp, float* yp, const float* w, int64_t n, float eps, double* part) {
     double acc = 0.0;
     for (int64_t i = threadIdx.x; i < n; i += blockDim.x) acc += (double) xp[i] * (double) xp[i];
     for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
-    __shared__ double ssum;
-    if (threadIdx.x == 0) ssum = acc;
+    if (threadIdx.x < 32) part[threadIdx.x] = 0;
     __syncthreads();
-    const float mean = (float) (ssum / (double) n);
-    const float inv = 1.0f / sqrtf(mean + eps);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = acc;
+    __syncthreads();
+    double sum = 0;
+    for (int i = 0; i < (int) (blockDim.x >> 5); ++i) sum += part[i];
+    const float inv = 1.0f / sqrtf((float) (sum / (double) n) + eps);
     for (int64_t i = threadIdx.x; i < n; i += blockDim.x) yp[i] = xp[i] * inv * w[i];
+}
+__global__ void mtp_rms_norm_kernel(const float* x, float* y, const float* w, int64_t n, float eps) {
+    __shared__ double part[32];
+    const int64_t row = blockIdx.x;
+    rms_norm_row(x + row * n, y + row * n, w, n, eps, part);
+}
+/// The MTP entries' two norms straight into their concat: block y 0 the embedding row's half, 1 the trunk row's.
+__global__ void mtp_entry_norms_kernel(const float* emb, const float* hin, const float* ew, const float* hw,
+                                       float eps, float* cat, int64_t n) {
+    __shared__ double part[32];
+    const int64_t row = blockIdx.x;
+    const bool e = blockIdx.y == 0;
+    rms_norm_row((e ? emb : hin) + row * n, cat + row * 2 * n + (e ? 0 : n), e ? ew : hw, n, eps, part);
 }
 
 }  // namespace
@@ -80,9 +94,17 @@ void mtp_attn_launch(const float* q, const float* K, const float* V, const int32
 void mtp_rms_norm_launch(const float* x, float* y, const float* w, int64_t rows, int64_t n, float eps,
                          void* stream) {
     if (rows <= 0 || n <= 0) return;
-    mtp_rms_norm_kernel<<<(unsigned) rows, 32, 0, (cudaStream_t) stream>>>(x, y, w, n, eps);
+    mtp_rms_norm_kernel<<<(unsigned) rows, kNormThreads, 0, (cudaStream_t) stream>>>(x, y, w, n, eps);
     check("mtp_rms_norm_launch");
     sync("mtp_rms_norm_launch", stream);
+}
+
+void mtp_entry_norms_launch(const float* emb, const float* hin, const float* ew, const float* hw, float eps,
+                            float* cat, int64_t rows, int64_t n, void* stream) {
+    if (rows <= 0 || n <= 0) return;
+    mtp_entry_norms_kernel<<<dim3((unsigned) rows, 2), kNormThreads, 0, (cudaStream_t) stream>>>(emb, hin, ew, hw, eps, cat, n);
+    check("mtp_entry_norms_launch");
+    sync("mtp_entry_norms_launch", stream);
 }
 
 }  // namespace nemochonk::mtp

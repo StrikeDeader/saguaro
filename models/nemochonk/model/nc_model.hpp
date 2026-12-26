@@ -60,10 +60,15 @@ namespace sm = saguaro::model;
 
 // The family's own options (not ModelConfig's: these are the Model's construction facts the tests and the card
 // harness pick; the factory takes the defaults).
+inline int read_pass_env() {   // NEMOCHONK_READ_PASS: 512 to 2048
+    const char* e = std::getenv("NEMOCHONK_READ_PASS");
+    const int n = e ? std::atoi(e) : 0;
+    return n >= 512 && n <= 2048 ? n / 512 * 512 : 512;
+}
 struct NcOptions {
     bool kv_f32_ref = false;   // the f32 reference K/V + keys (the tiny goldens' f32 bar; never a serving format, Q5)
     bool keys_f32_ref = false; // the f32 reference indexer keys only (int8 K/V: separates the K/V's error from pick flips)
-    int max_chunk = 512;       // prompt tokens a forward pass
+    int max_chunk = read_pass_env();   // prompt tokens a forward pass
     int max_rows = 8;          // decode rows a step (the scratch's plan)
     int max_width = 1 + 3;     // 1 + the MTP depth
     int mqa_splits = 4;        // the decode attention's split-K
@@ -143,6 +148,11 @@ public:
     sm::Status bind(const BindInput& in) override;
     sm::Status prefill(const sm::SeqView& row, std::span<const int32_t> chunk, sm::ReadCtx& ctx) override;
     sm::Status decode(const sm::Step& step, sm::StepOut& out) override;
+    // nc_step.inc: a step a socket's pair of cards at a time, so two groups of chats are under way on four cards
+    int lanes() const override;
+    sm::Status begin(int lane, const sm::Step& step, sm::StepOut& out) override;
+    bool landed(int lane) override;
+    sm::Status finish(int lane) override;
     sm::spec::ModelDrafter* drafter() override;
     // the family's vision tower (host-pictures-141 step 2): the Pixtral tower behind the runtime's seat,
     // loaded at bind from cfg.mmproj when the file is there; nullptr when the family has no mmproj
@@ -158,6 +168,10 @@ public:
     // when given, gets depth x vocab (host)
     sm::Status draft(const sm::SeqView& row, int32_t anchor, int depth, std::vector<int32_t>& tokens,
                      std::vector<float>* q = nullptr, std::vector<float>* logits = nullptr);
+    // the same for several conversations at once, a pass a depth over all of them: tokens and their probabilities,
+    // stride apart a request; n[i] drafts for request i (0: nothing to draft from)
+    sm::Status draft_rows(std::span<const sm::spec::DraftReq> reqs, int max_depth, int stride, std::span<int32_t> tokens,
+                          std::span<float> q, std::span<int> n);
     const Geo& geo() const { return geo_; }
     const StateLayout& layout() const { return layout_; }
     const NcOptions& options() const { return opt_; }
@@ -183,6 +197,8 @@ public:
     NcExperts* experts() { return experts_.get(); }
     int refill_experts() { return experts_ ? experts_->refill() : 0; }
     void quiet() override;
+    // several passes a call: the pairs of cards work on neighbouring passes at once
+    int read_chunk() const override { return opt_.max_chunk * 4; }
     uint64_t give_way(int dev, uint64_t bytes) override;
     uint64_t take_back(int dev, uint64_t bytes) override;
     int64_t stream_cap(int dev) const;   // a layer's streamed misses a step at most on `dev` (-1: any)
@@ -196,6 +212,7 @@ public:
         ConvView v;
         int64_t pos = 0;
         int off = 0, n = 0;
+        int back = -1;   // a prepared step: the last window's slot it starts from (-1: the state as it is)
     };
 
     static constexpr int kHeadTile = 32;
@@ -203,6 +220,10 @@ public:
     // path and its rows gather whole (moe::rows_cut_ok - the K-quants' 256-block; PLAN-nc-tp-col-cut)
     // (NEMOCHONK_HEAD_ONE=1: on the last card); price()'s callers set NcCosts::head_split from it
     static bool head_split_on(uint32_t head_type, int64_t head_in);
+    // NEMOCHONK_DRAFT_VOCAB=<file of int32 ids> (off unset): drafts are picked from those tokens' head rows, copied to
+    // the drafter's card.  Their ids; empty: off, or the file fails validate_draft_vocab (said once)
+    static const std::vector<int32_t>& draft_vocab(int64_t vocab);
+    static uint64_t draft_vocab_bytes(uint32_t head_type, int64_t head_in, int64_t vocab);
     // the card build's pair split of each P2P pair's projections (NEMOCHONK_PAIR_SPLIT=0: off) and expert
     // parallel over the pair (NEMOCHONK_EP=0: off; the layer split's pair partner's stage, or - under a
     // TP group - the group's own rank 1, the within-a-group split); NcCosts::pair_split / ep
@@ -226,13 +247,17 @@ private:
                      float* mtp_logits);
     void mtp_block(const float* emb, const float* hin, const std::vector<Row>& rows, int M, float* mh);
     void embed(const int32_t* tokens, int64_t n, float* out);
+    struct EmbSlot;
+    EmbSlot& pin_slot(size_t bytes);         // a pinned buffer whose last upload to the current card is done
+    void pin_send(EmbSlot& s, void* dst, size_t bytes);
+    int read_pass() const;   // the tokens of a read's next pass
     // the head over n rows of h into the caller's logits: in place when they live on this stage's card or the
     // host, else through the stage's S_LOG tiles and a copy to the window's card (a layer split's window)
     void head_into(const float* h, float* out, int n);
     void head_mm(const float* h, float* lg, int n);
     void host_tier_attn(const AttnSlot& st, const float* q, const int* picks, int n0, int n, const mqa::Config& mc,
                         float* o);
-    std::vector<int> ht_picks_, ht_map_, ht_pairs_;   // the host tier's tile staging (the step's own thread)
+    std::vector<int> ht_picks_, ht_map_, ht_pairs_, ht_slot_, ht_seen_;   // the host tier's tile staging (the step's own thread)
     std::vector<char> ht_stage_;
     struct MoeJob;   // nc_model.cpp: one MoE block's split run (residency)
     void moe_start(int blk, const float* sh, int T, MoeJob& j);
@@ -262,6 +287,21 @@ private:
     void reserve_kernel_scratch();   // this host thread's kernel scratch on every stage card (cheap when held)
     uint64_t kscratch_gen_ = 0;
     int stage_first(int s) const { return stage_first_[(size_t) s]; }
+    // ---- the prepared step (nc_step.inc): a step whose addresses and positions come from tables in device memory,
+    // its launches recorded once a shape, one recording a pair of cards
+    struct StepRt;
+    std::unique_ptr<StepRt> step_;
+    bool step_off_said_ = false, step_long_said_ = false;
+    dev::Buf draft_out_;   // the drafter's picks and their probabilities, on its card
+    bool step_begin(const sm::Step& step, std::vector<Row>& rows);   // false: this step takes the general walk
+    void step_head(int lane, std::vector<Row>& rows, const int32_t* tokens, int R, int w, float* logits);
+    void step_launch(int lane, int group);
+    void step_tails();
+    void step_group(int g, int R, int w, float* logits);
+    void step_gdp(int blk, const float* cur, float* y, int R, int w);
+    void step_attn(int blk, const float* cur, float* y, int R, int w);
+    void step_mtp(const float* h, int R, int w);
+    uint64_t step_places() const;   // what a recording holds besides its shape: the scratch's and the experts' places
     // whether a decode step of this shape is captured as one CUDA / HIP graph and replayed (PLAN-nc-speed-graphs
     // R1); false today - the DSA layer's n0 / position is still a host launch parameter, so a captured graph would
     // bake the first step's n0 and replay it stale (nc_graph.hpp's header and REPORT-nc-speed-graphs.md name the
@@ -291,6 +331,21 @@ private:
     std::vector<std::vector<uint64_t>> tp_flags_;   // [TP stage] the group's delivery flags (host-visible)
     std::vector<std::vector<void*>> tp_peers_;      // [TP stage] every member's receive slots
     int cur_ = 0;
+    // the embedding rows on their way to a card: pinned, so an upload waits for nothing
+    struct EmbSlot {
+        void* pin = nullptr;
+        size_t bytes = 0;
+        void* ev = nullptr;
+        bool used = false;
+    };
+    static constexpr int kEmbSlots = 4;
+    EmbSlot emb_slot_[16][kEmbSlots];
+    int emb_next_[16] = {};
+    // a read's passes under way (the next one starts on the first cards while the last cards finish the one before)
+    static constexpr int kReadPasses = 2;
+    void* pass_ev_[kReadPasses] = {};
+    bool stepped_ = false;   // a step ran since the last read
+    int64_t passes_ = 0;
     dev::Buf argmax_d_;   // the drafter's pick on its card
     std::vector<dev::Buf> gdp_o_;   // N2's replay readout seats, one per card (replay_o)
     std::unique_ptr<NcExperts> experts_;

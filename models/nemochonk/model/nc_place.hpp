@@ -25,6 +25,7 @@
 #pragma once
 
 #include "nemochonk/loader/gguf_loader.hpp"
+#include "nemochonk/kernels/mm_route.hpp"
 #include "nemochonk/kernels/mqa.hpp"
 #include "nemochonk/moe/moe_act.hpp"
 #include "nemochonk/moe/moe_types.hpp"
@@ -33,6 +34,7 @@
 #include "saguaro/model/model.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -111,6 +113,7 @@ struct NcCosts {
     // the card build's pair split and expert parallel over each P2P pair's two stages (pair_partner): the
     // caller's, from NcModel::pair_split_on / ep_on
     bool pair_split = false, ep = false;
+    bool native_rows = false;   // a dense matrix of the native route's types (kernels/mm_route.hpp)
     int n_trunk = 0;
     uint64_t trunk_bytes() const {
         uint64_t s = 0;
@@ -164,13 +167,23 @@ inline bool tp_split_tensor(char mixer, const std::string& name, const maya::Ten
 
 // The head's bytes on stage s of n: all of it on the last, or - split - each stage's vocab rows of output.weight
 // (nc_model.cpp's cut: rows * s / n ..) and the rest of the head on the last; `slack` its uploads' rounding.
+// The split goes over the last stages that share a socket's link: the last two of four, never all four at once.
+inline int head_first(int n) { return n >= 4 ? n - 2 : 0; }
+inline int64_t head_row(int64_t rows, int s, int n) {   // the first vocab row of stage s's part
+    const int f = head_first(n);
+    return s <= f ? 0 : rows * (s - f) / (n - f);
+}
 inline uint64_t head_on(const NcCosts& c, int s, int n, uint64_t* slack = nullptr) {
     const bool split = c.head_split && n > 1 && c.head_rows > 0;
     if (!split) {
         if (slack) *slack = s == n - 1 ? c.head_slack : 0;
         return s == n - 1 ? c.head : 0;
     }
-    const int64_t r0 = c.head_rows * s / n, r1 = c.head_rows * (s + 1) / n;
+    const int64_t r0 = head_row(c.head_rows, s, n), r1 = head_row(c.head_rows, s + 1, n);
+    if (r1 <= r0) {
+        if (slack) *slack = 0;
+        return 0;
+    }
     const uint64_t part = c.head_w / (uint64_t) c.head_rows * (uint64_t) (r1 - r0);
     const uint64_t rest = s == n - 1 ? c.head - c.head_w : 0;
     if (slack) *slack = upload_slack(part) + (s == n - 1 ? c.head_slack - upload_slack(c.head_w) : 0);
@@ -182,7 +195,8 @@ inline uint64_t head_on(const NcCosts& c, int s, int n, uint64_t* slack = nullpt
 inline uint64_t head_tiles(const NcCosts& c, int s, int n, int tile) {
     if (!c.head_split || n <= 1 || c.head_rows <= 0) return 0;
     const uint64_t t = (uint64_t) tile * 4;
-    auto out = [&](int i) { return (uint64_t) (c.head_rows * (i + 1) / n - c.head_rows * i / n); };
+    auto out = [&](int i) { return (uint64_t) (head_row(c.head_rows, i + 1, n) - head_row(c.head_rows, i, n)); };
+    if (!out(s)) return 0;
     uint64_t b = t * (uint64_t) c.head_in + t * out(s);
     if (s == n - 1)
         for (int i = 0; i + 1 < n; ++i) b += t * out(i);
@@ -212,6 +226,7 @@ inline NcCosts price(const loader::Loaded& L, const loader::MtpLoaded* M = nullp
     auto add = [&](const std::string& name, const maya::TensorInfo* ti) {
         if (!ti) return;
         const uint64_t bytes = tensor_bytes(*ti);
+        c.native_rows |= kernels::mm_route::accepted(ti->type) && name != "token_embd.weight" && name.find("_exps.weight") == std::string::npos;
         if (name.rfind("blk.", 0) == 0) {
             const size_t dot = name.find('.', 4);
             NcBlockCost* bc = dot == std::string::npos ? nullptr : find(std::stoi(name.substr(4, dot - 4)));
@@ -314,6 +329,8 @@ struct NcStage {
     std::vector<int> members;
     int tp = 1;
     ex::CommKind within = ex::CommKind::None;
+    // expert parallel over a stage pair: this card's part of the pair's routed experts (the two sum to 1)
+    double ep_frac = 0.5;
     int n_members() const { return members.empty() ? 1 : (int) members.size(); }
     int member_dev(int r) const { return members.empty() ? dev : members[(size_t) r]; }
 };
@@ -400,6 +417,12 @@ inline std::vector<int> cut_by_bytes(const NcCosts& c, const std::vector<uint64_
     return cuts;
 }
 
+// Expert parallel over a pair: the first card's part of the pair's expert bytes E that leaves both cards the same
+// room (over_* = a card's other bytes less its room), within limits that keep both cards computing.
+inline double ep_part(double over_a, double over_b, double E) {
+    return E > 0 ? std::min(0.65, std::max(0.35, 0.5 + (over_b - over_a) / (2 * E))) : 0.5;
+}
+
 // The cut by each card's WHOLE need (the host's route: `balance` carries each block's state at the serving
 // shape): every block's weights + experts + state, the head and the MTP block (+ its state) on the last card,
 // `extra[i]` (card i's buffers and margins beside them) - the cut that makes the worst card's need past its room
@@ -422,18 +445,21 @@ inline std::vector<int> cut_by_need(const NcCosts& c, const std::vector<uint64_t
     const bool split = c.pair_split && paired && paired->size() == (size_t) n;
     std::vector<double> pre((size_t) nb + 1, 0.0), far_acc((size_t) nb + 1, 0.0), far_sl((size_t) nb + 1, 0.0);
     std::vector<int64_t> own_sl((size_t) nb + 1, 0);
+    std::vector<double> ex_acc((size_t) nb + 1, 0.0);   // the routed experts (expert parallel shares them over a pair)
     for (const NcBlockCost& b : c.blocks)
         if (!b.mtp && b.block >= 0 && b.block < nb) {
             pre[(size_t) b.block + 1] = (double) (b.dense + b.experts) + bal(b.block);
             far_acc[(size_t) b.block + 1] = split ? (double) b.split_far : 0.0;
             own_sl[(size_t) b.block + 1] = split ? b.split_own_slack : 0;
             far_sl[(size_t) b.block + 1] = split ? (double) b.split_far_slack : 0.0;
+            ex_acc[(size_t) b.block + 1] = split && c.ep ? (double) b.experts : 0.0;
         }
     for (int i = 0; i < nb; ++i) {
         pre[(size_t) i + 1] += pre[(size_t) i];
         far_acc[(size_t) i + 1] += far_acc[(size_t) i];
         own_sl[(size_t) i + 1] += own_sl[(size_t) i];
         far_sl[(size_t) i + 1] += far_sl[(size_t) i];
+        ex_acc[(size_t) i + 1] += ex_acc[(size_t) i];
     }
     double tail = 0;   // (the MTP block on the last card; the head by head_on)
     for (const NcBlockCost& b : c.blocks)
@@ -450,6 +476,7 @@ inline std::vector<int> cut_by_need(const NcCosts& c, const std::vector<uint64_t
     auto F = [&](int f, int e) { return far_acc[(size_t) e] - far_acc[(size_t) f]; };
     auto OS = [&](int f, int e) { return (double) (own_sl[(size_t) e] - own_sl[(size_t) f]); };
     auto FS = [&](int f, int e) { return far_sl[(size_t) e] - far_sl[(size_t) f]; };
+    auto X = [&](int f, int e) { return ex_acc[(size_t) e] - ex_acc[(size_t) f]; };
     auto tail_on = [&](int card) { return card == n - 1 ? tail : 0.0; };
     auto extra_on = [&](int card) { return card < (int) extra.size() ? (double) extra[(size_t) card] : 0.0; };
     // the units the DP fills: a split pair's two cards priced together (each books the other's far rows), else
@@ -484,11 +511,33 @@ inline std::vector<int> cut_by_need(const NcCosts& c, const std::vector<uint64_t
                     Best& b = best[(size_t) u + 1][(size_t) e];
                     if (worst < b.worst - 1.0 || (worst < b.worst + 1.0 && sq < b.sq)) b = Best{worst, sq, f, -1};
                 } else {
+                    // Expert parallel evens the pair's bytes at any inner cut: of those that fit as well, the one
+                    // whose other bytes (dense weights, state) are even
+                    int even = -1;
+                    double low = inf, gap = inf;
+                    auto needs = [&](int m, double* n0, double* n1) {
+                        *n0 = W(f, m) - F(f, m) + F(m, e) + OS(f, m) + FS(m, e) + head[(size_t) a] + extra_on(a) +
+                              tail_on(a) - room_of(a);
+                        *n1 = W(m, e) - F(m, e) + F(f, m) + OS(m, e) + FS(f, m) + head[(size_t) a + 1] +
+                              extra_on(a + 1) + tail_on(a + 1) - room_of(a + 1);
+                        const double E = X(f, e);
+                        if (!(E > 0)) return 0.0;
+                        const double o0 = *n0 - X(f, m), o1 = *n1 - X(m, e), pa = ep_part(o0, o1, E);
+                        *n0 = o0 + pa * E;
+                        *n1 = o1 + (1 - pa) * E;
+                        return std::abs(o0 - o1);
+                    };
+                    if (X(f, e) > 0) {
+                        double n0, n1;
+                        for (int m = f + 1; m < e; ++m) needs(m, &n0, &n1), low = std::min(low, std::max(n0, n1));
+                        for (int m = f + 1; m < e; ++m)
+                            if (const double g = needs(m, &n0, &n1); std::max(n0, n1) <= low + (double) (64 << 20) && g < gap)
+                                gap = g, even = m;
+                    }
                     for (int m = f + 1; m < e; ++m) {   // the pair's inner cut: card a over [f, m), a+1 over [m, e)
-                        const double n0 = W(f, m) - F(f, m) + F(m, e) + OS(f, m) + FS(m, e) + head[(size_t) a] +
-                                          extra_on(a) + tail_on(a) - room_of(a);
-                        const double n1 = W(m, e) - F(m, e) + F(f, m) + OS(m, e) + FS(f, m) + head[(size_t) a + 1] +
-                                          extra_on(a + 1) + tail_on(a + 1) - room_of(a + 1);
+                        if (even >= 0 && m != even) continue;
+                        double n0, n1;
+                        needs(m, &n0, &n1);
                         const double worst = std::max(std::max(p.worst, n0), n1);
                         const double sq = p.sq + (n0 > 0 ? n0 * n0 : 0.0) + (n1 > 0 ? n1 * n1 : 0.0);
                         Best& b = best[(size_t) u + 1][(size_t) e];
@@ -846,6 +895,8 @@ inline ex::TopologyFacts config_topology(const saguaro::model::ModelConfig& cfg)
     return t;
 }
 
+inline void ep_parts(const NcCosts& c, const ex::TopologyFacts& topo, const std::vector<uint64_t>& balance, NcPlacement* p);
+
 inline std::string place_config(const saguaro::model::ModelConfig& cfg, const NcCosts& c, const loader::Geometry& g,
                                 NcPlacement* out, const std::vector<uint64_t>& balance = {}) {
     const ex::TopologyFacts topo = config_topology(cfg);
@@ -861,7 +912,9 @@ inline std::string place_config(const saguaro::model::ModelConfig& cfg, const Nc
     else return "no NemoChonk layout '" + lay + "' (single, layer-split, tp, tp-stages, exec)";
     NcPlaceOpts o;
     o.balance = balance;
-    return place(c, plan, topo, o, out);
+    std::string why = place(c, plan, topo, o, out);
+    if (why.empty()) ep_parts(c, topo, balance, out);
+    return why;
 }
 
 // ---- the per-card memory -------------------------------------------------------------------------------
@@ -940,6 +993,33 @@ inline NcStageNeed stage_need(const NcPlacement& p, const NcCosts& c, int s, int
     return n;
 }
 
+// The pairs' expert parts (NcStage::ep_frac) by what else each card holds, as cut_by_need priced them.
+inline void ep_parts(const NcCosts& c, const ex::TopologyFacts& topo, const std::vector<uint64_t>& balance, NcPlacement* p) {
+    if (!c.ep || balance.empty()) return;
+    auto over = [&](int s) {
+        const NcStage& st = p->stages[(size_t) s];
+        double o = (double) stage_need(*p, c, s).dense;
+        for (const NcBlockCost& b : c.blocks) {
+            const int at = b.mtp ? p->n_trunk : b.block;
+            if (p->stage_of_block(at) != s) continue;
+            if (b.mtp) o += (double) b.experts;   // (whole on its card)
+            if ((size_t) at < balance.size()) o += (double) balance[(size_t) at];
+        }
+        for (const ex::DeviceFact& d : topo.devices)
+            if (d.id == st.dev) o -= (double) d.vram_bytes;
+        return o;
+    };
+    for (int s = 0; s + 1 < p->n(); s += 2) {
+        if (pair_partner(*p, s) != s + 1) continue;
+        double E = 0;
+        for (const NcBlockCost& b : c.blocks)
+            if (!b.mtp && (p->stage_of_block(b.block) | 1) == s + 1) E += (double) b.experts;
+        const double pa = ep_part(over(s), over(s + 1), E);
+        p->stages[(size_t) s].ep_frac = pa;
+        p->stages[(size_t) s + 1].ep_frac = 1 - pa;
+    }
+}
+
 // The pair split's staging (nc_split.hpp: four roles a card, grown at bind): as the partner of the pair's other
 // stage its input and far rows, as the owner of its own splits their far rows back and its own rows.
 inline uint64_t stage_split_pool_bytes(const NcPlacement& p, const NcCosts& c, int s, size_t max_T) {
@@ -987,6 +1067,12 @@ inline uint64_t stage_ep_bytes(const NcPlacement& p, const NcCosts& c, const loa
     return n;
 }
 
+// How many of a layer's n experts stage s's pair partner computes under expert parallel (0: no pair, no EP).
+inline int ep_far_count(const NcPlacement& p, const NcCosts& c, int s, int n) {
+    const int fs = c.ep ? pair_partner(p, s) : -1;
+    return fs < 0 ? 0 : (int) std::lround(p.stages[(size_t) fs].ep_frac * n);
+}
+
 // ---- the routed experts as a cache (QFN's --expert-cache auto: the expert VRAM is what the card has left, the rest
 // served from RAM): a card's trunk MoE blocks' experts are cache_slots slots of the largest expert (nc_experts.cpp's
 // Pool: 256 B aligned); the MTP block's stay fixed weights (nc_model.cpp keeps them on its card). The floor (one
@@ -996,6 +1082,16 @@ inline uint64_t stage_ep_bytes(const NcPlacement& p, const NcCosts& c, const loa
 constexpr int kStreamCap = 64;
 constexpr int kStreamPinSlots = 8;
 constexpr int kCacheFloorDiv = 8;
+
+inline constexpr int kExpertChunk = 32;   // VRAM slots an allocation (give-way returns whole chunks)
+// recorded steps kept, and a card's share of one: 3 to 5 MiB each measured on 4 T4 (they grow with the launches)
+inline constexpr size_t kStepRecs = 24;
+inline constexpr uint64_t kStepRecBytes = 5ull << 20;
+
+// a slot as the plan books it: its bytes + its share of what its chunk's allocation rounds up
+inline uint64_t slot_booked(uint64_t slot_bytes) {
+    return slot_bytes + (upload_slack(slot_bytes * (uint64_t) kExpertChunk) + kExpertChunk - 1) / kExpertChunk;
+}
 
 struct NcStageCache {
     uint64_t slot_bytes = 0;     // one slot
@@ -1016,6 +1112,17 @@ inline NcStageCache stage_cache(const NcPlacement& p, const NcCosts& c, int s) {
         k.experts += b.experts;
         k.max_n = std::max(k.max_n, b.n_experts);
     }
+    const int fs = c.ep ? pair_partner(p, s) : -1;
+    if (fs >= 0)   // (expert parallel: part of its own layers' experts on the partner, part of the partner's here)
+        for (const NcBlockCost& b : c.blocks) {
+            if (b.mtp || b.n_experts <= 0) continue;
+            const int sb = p.stage_of_block(b.block);
+            if (sb == s) k.slots -= ep_far_count(p, c, s, b.n_experts);
+            if (sb != fs) continue;
+            k.slot_bytes = std::max(k.slot_bytes, b.expert_bytes);
+            k.slots += ep_far_count(p, c, fs, b.n_experts);
+            k.max_n = std::max(k.max_n, b.n_experts);
+        }
     if (!k.slots) return k;
     k.slot_bytes = (k.slot_bytes + 255) & ~(uint64_t) 255;
     // (a step streams at most kStreamCap distinct misses of one layer, and never more than its experts)
@@ -1033,13 +1140,14 @@ inline NcStageCache stage_cache(const NcPlacement& p, const NcCosts& c, int s) {
 // max(max_chunk, max_rows x max_width)): the card's one set of MoE activation buffers (moe_act.hpp, one
 // allocation each, every buffer the largest of the card's MoE layers': nc_ops_gpu.cu ActArena) and, on a card holding an attention block,
 // the int8 MQA's gather workspace (nc_ops_gpu.cu mqa_i8: kernels/mqa.hpp ws_layout at its largest shape - a 64-row
-// tile, every one of the indexer's top-k picks - plus the rows' pick counts), reserved at bind (ops::mqa_reserve).
+// tile, every one of the indexer's top-k picks - plus the rows' pick counts), reserved at bind (ops::mqa_reserve):
+// only its rounding here.
 // kernel_scratch: the kernel library's own grow-only scratch on the card at max_T (mm.cu's q8 / round scratch,
 // moe_gpu.cu's quant scratch, gdp_chunk.cu's workspace), with its rounding - reported apart as
 // DevicePlace::scratch_bytes (G1); 0 until the kernels report their sizes (saguaro/q1-nc-speed fills it).
 struct NcStageBuffers {
-    uint64_t moe_act = 0, mqa_ws = 0, slack = 0, kernel_scratch = 0;
-    uint64_t total() const { return moe_act + mqa_ws; }
+    uint64_t moe_act = 0, slack = 0, kernel_scratch = 0;
+    uint64_t total() const { return moe_act; }
 };
 
 inline uint64_t mqa_ws_bytes(const loader::Geometry& g, int splits) {
@@ -1061,9 +1169,8 @@ inline NcStageBuffers stage_buffers(const NcPlacement& p, const NcCosts& c, cons
     }
     for (int i = 0; i < moe::ActSizes::kBuffers; ++i)
         if (act[i]) b.moe_act += act[i], b.slack += upload_slack(act[i]);
-    if (attn && g.idx_topk > 0) {
+    if (attn && g.idx_topk > 0) {   // (the workspace itself is in the kernels' scratch, stage_kernel_scratch: one buffer)
         const uint64_t ws = mqa_ws_bytes(g, mqa_splits), np = (uint64_t) max_T * sizeof(int);
-        b.mqa_ws = ws + np;
         b.slack += upload_slack(ws) + upload_slack(np);
     }
     return b;

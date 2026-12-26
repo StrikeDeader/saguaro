@@ -26,14 +26,18 @@ struct ActSizes {
     }
 };
 
+// the rows whose picks' activations are held at once: a longer read's experts run in batches (moe_read.hpp)
+inline constexpr size_t kPickRows = 512;
+
 inline ActSizes act_sizes(size_t dim, size_t experts, size_t top_k, size_t latent, size_t ffn, size_t T) {
     ActSizes s;
     s.x = s.routed_in = s.shared = s.y = T * dim * 4;
     s.logits = s.probs = s.sel = T * experts * 4;
     s.ids = s.weights = s.items_t = s.items_j = T * top_k * 4;
     s.latent = s.acc = s.routed = T * latent * 4;
-    s.a = T * top_k * ffn * 4;
-    s.slots = T * top_k * latent * 4;
+    const size_t Tl = T < kPickRows ? T : kPickRows;
+    s.a = Tl * top_k * ffn * 4;
+    s.slots = Tl * top_k * latent * 4;
     s.shared_inter = T * ffn * 4;
     s.counts = experts * 4;
     s.offsets = (experts + 1) * 4;

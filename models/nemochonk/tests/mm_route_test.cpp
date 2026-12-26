@@ -6,7 +6,7 @@
 //
 // What is pinned, and why it is the whole decision:
 //   * the family's acceptance set - ggml 12 / 13 / 14 (Q4_K / Q5_K / Q6_K) accepted, the set
-//     nc-dense-k-types carried; IQ4_XS (23) and Q3_K (11) the named seam (refused, as nc-dense-k-types
+//     nc-dense-k-types carried; IQ4_XS (23) for UD-IQ2_XXS; Q3_K (11) the named seam (refused, as nc-dense-k-types
 //     left them); the element types (F32 0, BF16 30) and Q8_0 (8) NOT here - the family's own kernels
 //     are their paths (Q8_0's is the measured 22 tok/s MXFP4 file's path and must not move);
 //   * the switch - NEMOCHONK_MMVQ unset or =0 (on=false) forces today's path for every shape, the
@@ -81,7 +81,7 @@ static void test_accepted() {
     CHECK(mm_route::accepted(14), "Q6_K must be accepted");
     // the seam nc-dense-k-types left: covered by native_mmvq, not carried by this family's load path
     CHECK(!mm_route::accepted(11), "Q3_K must stay the named seam");
-    CHECK(!mm_route::accepted(23), "IQ4_XS must stay the named seam");
+    CHECK(mm_route::accepted(23), "IQ4_XS: UD-IQ2_XXS's two dense rows");
     // Q8_0: the family's own Q8_0 dense path (mm.cu's GEMV under mm_il_table.hpp, the MMQ prompt
     // route) is the measured MXFP4 file's path - the route must not touch it
     CHECK(!mm_route::accepted(8), "Q8_0 must keep the family's own path");
@@ -172,7 +172,7 @@ static void test_alignment() {
 // ---- 5. the refused types at every row and card: today's path, even where glm_mmvq would route
 static void test_refused_types() {
     // covered by native_mmvq but not carried by this family's load path
-    for (uint32_t t : {2u, 6u, 8u, 11u, 20u, 23u, 42u})
+    for (uint32_t t : {2u, 6u, 8u, 11u, 20u, 42u})
         for (int64_t rows = 1; rows <= 32; ++rows)
             for (int cc : kCcAll)
                 CHECK(mm_route::route(true, cc, t, rows, 1024, 4096) == kOldKernel,
@@ -235,8 +235,8 @@ static void test_consistency() {
     CHECK(mm_route::route(true, 75, 8, 4, 3072, 3072) == kOldKernel,
           "the family's gate refuses Q8_0 over the helper");
     CHECK(route(true, 75, 23, 2, 3072, 3072) != kOldKernel, "glm_mmvq routes IQ4_XS (the helper's own answer)");
-    CHECK(mm_route::route(true, 75, 23, 2, 3072, 3072) == kOldKernel,
-          "the family's gate refuses IQ4_XS (the named seam)");
+    CHECK(mm_route::route(true, 75, 23, 2, 3072, 3072) != kOldKernel,
+          "the family's gate takes IQ4_XS");
 }
 
 // ---- 8. the sweep: every type of the moe set x rows 0..32 x every card x the aligned and the

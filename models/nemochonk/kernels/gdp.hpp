@@ -187,6 +187,14 @@ bool gdp_step_fused(float* state, const float* q, const float* k, const float* v
                     float* ckpt = nullptr, int64_t slot0 = 0, float* win = nullptr,
                     int64_t win_slot = 0, void* stream = nullptr);
 
+/// gdp_step over w positions (rows conversations, position-major as gdp_step_fused) in one launch, a warp a state
+/// column with the state in registers: the reads' scan and the decode step's (kernels/gdp_scan.cu).  The same
+/// recurrence, its sums in another order (f32 rounding).  win as gdp_step_fused's.  False (nothing written) on the
+/// CPU build and for d other than 32 / 64 / 128.
+bool gdp_scan(float* state, const float* q, const float* k, const float* v, const float* decay, const float* beta,
+              float* o, const GdpShapes& s, int64_t rows, int64_t w, float* win = nullptr, int64_t win_slot = 0,
+              void* stream = nullptr);
+
 /// gdp_out_norm whose gate input is the RAW projection output: the silu is applied per element inside
 /// the norm's own loops (gdp_silu_inplace(gate) + gdp_out_norm replaced), bit for bit - the silu'd
 /// value the plain path stores and reads back is the same float the fused path computes inline.

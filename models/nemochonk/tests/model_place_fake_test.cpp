@@ -15,10 +15,13 @@
 #include "gpu_fake.hpp"
 #include "saguaro/mem/evictable.hpp"
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace nemochonk::model;
@@ -414,6 +417,35 @@ int main() {
             file.ram_experts = 0;
             res_run(file, nullptr, false, "8 VRAM + file tier, no overlap", &m);
             CHECK(m->experts()->stats().lane_file > 0 && m->experts()->in_ram() == 0, "the file tier ran the misses");
+            {   // the file tier from many threads at once: every expert the bytes one thread reads
+                NcExperts& x = *m->experts();
+                const int nl = (int) x.n_layers();
+                std::vector<std::vector<std::vector<uint8_t>>> one((size_t) nl);
+                const uint8_t *u = nullptr, *d = nullptr;
+                for (int l = 0; l < nl; ++l) {
+                    one[(size_t) l].resize(x.layer(l).n);
+                    for (size_t e = 0; e < x.layer(l).n; ++e) x.host_rows(l, (int) e, one[(size_t) l][e], &u, &d);
+                }
+                const auto files = x.stats().lane_file;
+                std::atomic<int> bad{0};
+                std::vector<std::thread> th;
+                for (int t = 0; t < 8; ++t)
+                    th.emplace_back([&, t] {
+                        std::vector<uint8_t> st;
+                        const uint8_t *up = nullptr, *dn = nullptr;
+                        for (int k = 0; k < 40; ++k)
+                            for (int l = 0; l < nl; ++l) {
+                                const auto& L = x.layer(l);
+                                const size_t e = (size_t) (k * 7 + t * 3) % L.n;
+                                x.host_rows(l, (int) e, st, &up, &dn);
+                                const std::vector<uint8_t>& w = one[(size_t) l][e];
+                                bad += std::memcmp(up, w.data(), L.up_e) != 0 ||
+                                       std::memcmp(dn, w.data() + L.up_e, L.down_e) != 0;
+                            }
+                    });
+                for (std::thread& t : th) t.join();
+                CHECK(bad == 0 && x.stats().lane_file == files + 8 * 40 * nl, "the file tier from 8 threads: %d wrong", (int) bad);
+            }
             delete m;
             // the layer split + the residency: each card its blocks' cache
             NcPlacement p4;

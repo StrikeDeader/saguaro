@@ -12,6 +12,8 @@
 
 #include "nemochonk/kernels/mm_device.hpp"
 #include "nemochonk/kernels/mm_il_table.hpp"
+#include "nemochonk/kernels/nc_fuse.hpp"
+#include "nemochonk/kernels/scratch_moves.hpp"
 
 #include "mm_body.inc"
 
@@ -87,6 +89,7 @@ Q8Scratch* q8_scratch(size_t n) {
     }
     Q8Scratch& s = b[dev];
     if (s.n < n) {
+        ++scratch_moves();
         if (s.c) cudaFree(s.c);
         if (s.d) cudaFree(s.d);
         s.c = nullptr, s.d = nullptr, s.n = 0;
@@ -119,6 +122,7 @@ float* round_scratch(size_t n) {
     }
     Buf& s = b[dev];
     if (s.n < n) {
+        ++scratch_moves();
         if (s.p) cudaFree(s.p);
         s.p = nullptr;
         s.n = 0;
@@ -287,12 +291,32 @@ __global__ void __launch_bounds__(kTileO) mm_tiled_kernel(const char* W, int wty
 // the decode GEMV (QFN's MMVQ shape): a warp an output row, 4 lanes a 32-block, dp4a on the activations' Q8_0
 // codes, f32 sums (the G2 KL gate, not bit-exactness, is this path's bar).  The rows a warp is the card's
 // table's (kernels/mm_il_table.hpp, PLAN-nc-speed-mmvq): 1 / 4 / 8 by the row count unless the card's cell
-// names another - every cell bitwise this kernel's output (the geometry changes how many rows share a warp)
+// names another - every cell bitwise this kernel's output (the geometry changes how many rows share a warp).
+// FUSE: the rows are rounded into shared memory first (mm_q8_codes_kernel's rule), no launch of their own
 constexpr int kGvRows = 8, kGvWarps = 4;
-template <int R>
+template <int R, bool FUSE>
 __global__ void __launch_bounds__(32 * kGvWarps) mm_q8_gemv_kernel(const uint8_t* W, const int8_t* codes,
                                                                    const float* dh, float* y, int rows, int out_dim,
-                                                                   int in_dim, int64_t rb) {
+                                                                   int in_dim, int64_t rb, const float* x) {
+    extern __shared__ unsigned char smem[];
+    int8_t* sc = (int8_t*) smem;                          // the rows' codes, (rows, in_dim)
+    float* sd = (float*) (smem + (size_t) rows * in_dim);  // the rows' scales, (rows, in_dim / 32)
+    if constexpr (FUSE) {
+        const size_t nblocks = (size_t) rows * (size_t) (in_dim / 32);
+        const size_t nw = (size_t) (blockDim.x >> 5);
+        for (size_t b = threadIdx.x >> 5; b < nblocks; b += nw) {
+            const float v = x[b * 32 + (threadIdx.x & 31)];
+            float amax = fabsf(v);
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+            const float d = nc_f16_to_f32(nc_f32_to_f16(amax / 127.0f));
+            const float id = amax != 0.0f ? 127.0f / amax : 0.0f;
+            sc[b * 32 + (threadIdx.x & 31)] = (int8_t) (d != 0.0f ? (int) std::nearbyint(v * id) : 0);
+            if ((threadIdx.x & 31) == 0) sd[b] = d;
+        }
+        __syncthreads();
+    }
+    const int8_t* cc = FUSE ? sc : codes;
+    const float* dd = FUSE ? sd : dh;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int o = (int) blockIdx.x * kGvWarps + warp;
     if (o >= out_dim) return;
@@ -310,9 +334,9 @@ __global__ void __launch_bounds__(32 * kGvWarps) mm_q8_gemv_kernel(const uint8_t
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             if (r >= rows) break;
-            const int2 c = *reinterpret_cast<const int2*>(codes + (int64_t) r * in_dim + (int64_t) b * 32 + 8 * sub);
+            const int2 c = *reinterpret_cast<const int2*>(cc + (int64_t) r * in_dim + (int64_t) b * 32 + 8 * sub);
             const int dot = mm_dp4a(w1, c.y, mm_dp4a(w0, c.x, 0));
-            acc[r] += (float) dot * (ws * dh[(int64_t) r * nb + b]);
+            acc[r] += (float) dot * (ws * dd[(int64_t) r * nb + b]);
         }
     }
 #pragma unroll
@@ -440,6 +464,30 @@ void mm(const void* W, MmWeight w, const float* x, float* y, size_t rows, size_t
     // the activations rounded once (mm_act_at's values: the rounding is per element / per 32-block), then the
     // tiled dot; without the scratch the per-thread form (the same bits, ~20x slower)
     if (w == MmWeight::Q8_0) {
+        // fused: the GEMV rounds x itself (kernels/nc_fuse.hpp)
+        if (rows <= (size_t) kGvRows && (rb & 1) == 0 && ((uintptr_t) W & 1) == 0 && fuse_quant_on()) {
+            const size_t nb = in_dim / 32, shm = (size_t) rows * in_dim + (size_t) rows * nb * sizeof(float);
+            if (shm <= kFuseShmMax) {
+                const unsigned g = (unsigned) ((out_dim + kGvWarps - 1) / kGvWarps);
+                const uint8_t* Wb = (const uint8_t*) W;
+                const int r = il_table::gemv_rows(il_cc(), il_table::kTypeQ8_0, (int) rows, (int) out_dim);
+                const int rr = r != 0 ? r : (rows == 1 ? 1 : rows <= 4 ? 4 : kGvRows);
+                cudaStream_t cs = (cudaStream_t) stream;
+                if (rr == 1)
+                    mm_q8_gemv_kernel<1, true><<<g, 32 * kGvWarps, shm, cs>>>(Wb, nullptr, nullptr, y, 1,
+                                                                             (int) out_dim, (int) in_dim, rb, x);
+                else if (rr == 4)
+                    mm_q8_gemv_kernel<4, true><<<g, 32 * kGvWarps, shm, cs>>>(Wb, nullptr, nullptr, y, (int) rows,
+                                                                             (int) out_dim, (int) in_dim, rb, x);
+                else
+                    mm_q8_gemv_kernel<kGvRows, true><<<g, 32 * kGvWarps, shm, cs>>>(Wb, nullptr, nullptr, y,
+                                                                                    (int) rows, (int) out_dim,
+                                                                                    (int) in_dim, rb, x);
+                check("mm");
+                sync("mm", stream);
+                return;
+            }
+        }
         if (Q8Scratch* q = q8_scratch(rows * in_dim)) {
             const size_t nblocks = rows * in_dim / 32;
             cudaStream_t cs = (cudaStream_t) stream;
@@ -454,13 +502,16 @@ void mm(const void* W, MmWeight w, const float* x, float* y, size_t rows, size_t
                 const int r = il_table::gemv_rows(il_cc(), il_table::kTypeQ8_0, (int) rows, (int) out_dim);
                 const int rr = r != 0 ? r : (rows == 1 ? 1 : rows <= 4 ? 4 : kGvRows);
                 if (rr == 1)
-                    mm_q8_gemv_kernel<1><<<g, 32 * kGvWarps, 0, cs>>>(Wb, q->c, q->d, y, 1, (int) out_dim, (int) in_dim, rb);
+                    mm_q8_gemv_kernel<1, false><<<g, 32 * kGvWarps, 0, cs>>>(Wb, q->c, q->d, y, 1, (int) out_dim,
+                                                                            (int) in_dim, rb, nullptr);
                 else if (rr == 4)
-                    mm_q8_gemv_kernel<4><<<g, 32 * kGvWarps, 0, cs>>>(Wb, q->c, q->d, y, (int) rows, (int) out_dim,
-                                                                    (int) in_dim, rb);
+                    mm_q8_gemv_kernel<4, false><<<g, 32 * kGvWarps, 0, cs>>>(Wb, q->c, q->d, y, (int) rows,
+                                                                            (int) out_dim, (int) in_dim, rb,
+                                                                            nullptr);
                 else
-                    mm_q8_gemv_kernel<kGvRows><<<g, 32 * kGvWarps, 0, cs>>>(Wb, q->c, q->d, y, (int) rows,
-                                                                          (int) out_dim, (int) in_dim, rb);
+                    mm_q8_gemv_kernel<kGvRows, false><<<g, 32 * kGvWarps, 0, cs>>>(Wb, q->c, q->d, y, (int) rows,
+                                                                                 (int) out_dim, (int) in_dim, rb,
+                                                                                 nullptr);
                 check("mm");
                 sync("mm", stream);
                 return;

@@ -47,6 +47,7 @@ struct KernelScratchShape {
     int64_t gdp_rh = 0;                // the chunked scan's rows x heads (0: no GDP layer on the card)
     int gdp_tier = 0;
     int mqa_heads = 0, mqa_dim = 0, mqa_topk = 0;   // the sparse attention (0: none on the card)
+    bool native = false;   // the file has dense matrices of the native route's types (kernels/mm_route.hpp): its scratch too
     void merge(const KernelScratchShape& o);
 };
 size_t nc_kernel_scratch_bytes(int dev, const KernelScratchShape& s);
@@ -65,6 +66,12 @@ void argmax_rows(const float* x, int64_t V, int64_t rows, int32_t* out);
 // ---- the element ops
 void rms_norm_rows(const float* x, const float* w, float* y, int64_t rows, int64_t n, float eps);
 void layer_norm_rows(const float* x, const float* w, const float* b, float* y, int64_t rows, int64_t n, float eps);
+// The MTP entries' two norms and their concat in one launch (PLAN-nc-fuse-141 item 2): cat (rows, 2n) = the
+// embedding row's rms norm then the trunk row's - the norms are rms_norm_rows's bits, the layout the
+// caller's copy2d's bytes.  The caller gates (nc_fuse.hpp's fuse_norm_on); the unfused path stays the two
+// norms and the two copies at the call site.
+void mtp_entry_norms(const float* emb, const float* hin, const float* ew, const float* hw, float eps, float* cat,
+                     int64_t rows, int64_t n);
 void add(float* y, const float* a, const float* b, int64_t n);   // y = a + b (y may alias a or b)
 void scale(float* x, float s, int64_t n);
 
@@ -94,6 +101,12 @@ void gather_rows(void* dst, const void* src, size_t row_bytes, const int* pairs,
 void kv_store(std::int8_t* code, long long code_stride, float* scale, long long scale_stride, const float* k,
               const float* v, int64_t rows, int dim);
 void key_store(std::int8_t* code, float* scale, const float* ik, int64_t rows, int dim);
+// The indexer's k norm and the key store in one launch (PLAN-nc-fuse-141 item 2): code / scale from the raw
+// kn rows `x` (the norm's input), the norm dsa_launch.cu's layer_norm_rows_kernel's own body and block_sum
+// and the store dsa.hpp's quant_key over the shared row - the store's bytes are the two launches'.  The
+// caller gates; the unfused path stays layer_norm_rows + key_store.
+void key_store_ln(std::int8_t* code, float* scale, const float* x, const float* w, const float* b, float eps,
+                  int64_t rows, int dim);
 
 // ---- the DSA indexer (kernels/dsa.hpp): row t of the (T, n) matrix sees n0 + t + 1 positions
 void index_scores_i8(const float* iq, const float* iw, const std::int8_t* kcode, const float* kscale, int n0, int T,
@@ -105,8 +118,10 @@ void index_picks(const float* score, long long stride, int n0, int T, int topk, 
 
 // ---- the attention over the picks: the int8 store through N0.6's MQA (decode split-K + merge), or the
 // f32 reference store through N0.10's per-head core (the correctness path, kv_ref)
+// call_T: the rows of the call these T are a part of (0: T) - it picks the kernel, so a part's bits are the whole's
 void mqa_i8(const float* q, const std::int8_t* code, long long code_stride, const float* scale,
-            long long scale_stride, const int* picks, int n0, int T, const mqa::Config& c, int splits, float* out);
+            long long scale_stride, const int* picks, int n0, int T, const mqa::Config& c, int splits, float* out,
+            int call_T = 0);
 void attn_f32(const float* q, const float* K, const float* V, const int* picks, int T, int heads, int head_dim,
               int topk, float* out);
 // mqa_i8's workspace on the current card at its largest shape (a 64-row tile, all topk picks; nc_place.hpp
@@ -149,6 +164,24 @@ const moe::Layer& moe_layer(const MoeLayer& L);
 void moe_experts_ep(MoeLayer& L, size_t T, const uint8_t* const* up_tab, const uint8_t* const* down_tab, int own_dev,
                     int far_dev, const uint8_t* const* far_up, const uint8_t* const* far_down,
                     const uint8_t* const* far_up_own);
+// a read's MoE through grouped integer products (moe/moe_read.hpp; the card builds with the MMQ library): ready() when
+// the layer's card and types have them and the read is wide enough, front() the route and the latent (as moe_front,
+// the picks stay on the card), finish() the experts of both cards' tables, the shared expert and the sum into y.
+// reserve() once at bind, on the owner and the partner (far_dev -1: none)
+bool moe_read_ready(const MoeLayer& L, size_t T);
+// each row's first maximum and its softmax probability, on the card: idx[r], p[r]
+void argmax_prob_rows(const float* x, int64_t V, int64_t rows, int32_t* idx, float* p);
+// a prepared step's pending h rows (nc_step.inc): tab (on the card) holds two addresses a row, its window's rows and the
+// row it starts from.  in: hin (R x w rows) = the start row, then h's; out: the window and the pending row move on
+void step_pend_in(const void* tab, const float* h, float* hin, int R, int w, int64_t E);
+void step_pend_out(const void* tab, const float* h, const float* hin, int R, int w, int64_t E);
+size_t moe_read_bytes(size_t dim, size_t experts, size_t top_k, size_t latent, size_t ffn, size_t max_T);   // a card's
+void moe_read_reserve(MoeLayer& L, int far_dev);
+void moe_picks_install();   // the per-pick kernels (moe/moe_pick.cu), once before the first step
+void moe_read_front(MoeLayer& L, const float* routed, size_t T);
+void moe_read_finish(MoeLayer& L, const float* x, size_t T, float* y, const uint8_t* const* up_tab,
+                     const uint8_t* const* down_tab, int far_dev, const uint8_t* const* far_up,
+                     const uint8_t* const* far_down);
 // the merge alone (the device test's entry): slots[i] = far_slots[i] where !up_tab[ids[i]] && far_up_own[ids[i]]
 void ep_merge(float* slots, const float* far_slots, const int32_t* ids, const uint8_t* const* up_tab,
               const uint8_t* const* far_up_own, int64_t items, int lat);

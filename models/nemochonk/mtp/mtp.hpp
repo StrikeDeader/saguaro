@@ -194,14 +194,20 @@ void draft_head_logits(const Shapes& s, const Weights& w, const float* mh, const
 
 // ---- the device side (mtp.cu): the layer's own kernels, over the same inline core as mtp.cpp
 // The runtime's device pipeline (N1.1) runs the projections, the indexer and the MoE through their own
-// libraries' device kernels (dsa.cu, moe_gpu.cu) and the runtime's GEMV (N0.9), and these two between them:
-// the attention over the picked rows and the rms norms.  Pointers are the backend's (device memory under
-// nvcc / hipcc); stream is the backend's (null = its default).  mtp_attn_launch runs mtp_attn_head over
-// T * heads (row, head) pairs - one thread a pair, the correctness-first shape N0.11 tunes; the norms are one
-// warp a row.  mtp.cpp never calls them, so a tree with no toolkit builds the family unchanged.
+// libraries' device kernels (dsa.cu, moe_gpu.cu) and the runtime's GEMV (N0.9), and these between them: the
+// attention over the picked rows, the rms norms and the entries' fused norms + concat (PLAN-nc-fuse-141
+// item 2).  Pointers are the backend's (device memory under nvcc / hipcc); stream is the backend's (null =
+// its default).  mtp_attn_launch runs mtp_attn_head over T * heads (row, head) pairs - one thread a pair,
+// the correctness-first shape N0.11 tunes; the norms are one warp a row.  mtp.cpp never calls them, so a
+// tree with no toolkit builds the family unchanged.
 void mtp_attn_launch(const float* q, const float* K, const float* V, const int32_t* picks, int64_t T,
                      int64_t heads, int64_t head_dim, int64_t topk, float* kqv, void* stream = nullptr);
 void mtp_rms_norm_launch(const float* x, float* y, const float* w, int64_t rows, int64_t n, float eps,
                          void* stream = nullptr);
+// The entries' two norms and their concat in one launch: a block an entry, each warp running mtp_rms_norm's
+// row order (mtp.cu's rms_norm_row_warp) - cat (rows, 2n) = the embedding row's norm then the trunk row's,
+// the norms the separate launches' bits and the layout the caller's copy2d's bytes.
+void mtp_entry_norms_launch(const float* emb, const float* hin, const float* ew, const float* hw, float eps,
+                            float* cat, int64_t rows, int64_t n, void* stream = nullptr);
 
 }  // namespace nemochonk::mtp

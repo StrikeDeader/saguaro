@@ -7,7 +7,7 @@
 // one thread a value / a row: the Model's wiring, not tuned kernels (N1.2 owns the fusion).
 // The dense matmuls additionally carry the native MMVQ route (PLAN-nc-ud-fast-routes.md): the accepted
 // K-quants' rows (kernels/mm_route.hpp's decision over glm_mmvq.hpp's route()) onto native_mmvq's family -
-// NEMOCHONK_MMVQ, off until measured, off = today's path byte for byte (the route's own note at mmvq_on).
+// NEMOCHONK_MMVQ (the note at mmvq_on).
 #include "nemochonk/model/nc_ops.hpp"
 
 #include "nemochonk/kernels/dsa_device.hpp"
@@ -16,11 +16,16 @@
 #include "nemochonk/kernels/mm.hpp"
 #include "nemochonk/kernels/mm_route.hpp"
 #include "nemochonk/kernels/mqa_device.hpp"
+#include "nemochonk/kernels/read_attn.hpp"
+#include "nemochonk/kernels/scratch_moves.hpp"
 #include "nemochonk/model/nc_dev.hpp"
 #include "nemochonk/moe/moe_buffers.hpp"
 #include "nemochonk/moe/moe_act.hpp"
 #include "nemochonk/moe/moe_gpu.cuh"
+#include "nemochonk/moe/moe_pick.hpp"
+#include "nemochonk/moe/moe_read.hpp"
 #include "nemochonk/mtp/mtp.hpp"
+#include "saguaro/kernels/mmvq_tc.hpp"
 #include "saguaro/kernels/native_mmvq.hpp"
 #if NEMOCHONK_MMQ
 #include "saguaro/prefill/moe_mmq.hpp"
@@ -92,7 +97,7 @@ __global__ void conv_seq_kernel(const float* seq, const float* kW, float* out, i
 struct Scratch {
     dev::Buf b;
     void* need(size_t bytes) {
-        if (b.size() < bytes) b = dev::Buf(bytes);
+        if (b.size() < bytes) b = dev::Buf(bytes), ++k::scratch_moves();
         return b.get();
     }
 };
@@ -112,7 +117,7 @@ ActArena& act_arena(int d) {
 void act_grow(int d, const moe::ActSizes& A) {
     ActArena& a = act_arena(d);
     for (int i = 0; i < moe::ActSizes::kBuffers; ++i)
-        if (a.b[i].size() < A.at(i)) a.b[i] = dev::Buf(A.at(i));
+        if (a.b[i].size() < A.at(i)) a.b[i] = dev::Buf(A.at(i)), ++nemochonk::kernels::scratch_moves();
 }
 Scratch& scratch(int slot) {
     static Scratch s[kMaxCards][3];
@@ -144,19 +149,12 @@ bool mm_type(uint32_t t, k::MmWeight& w) {
 // shape is engines/qfn/src/core/layer.cpp:211-213); the row-group walk is gl-fast-routes' gemv_q's
 // (src/kernels/cuda/glimmer_linear.cu).
 //
-// NEMOCHONK_MMVQ: the one switch (the plan's "behind the existing NemoChonk switch if one fits, else
-// one new switch, default OFF until measured" - none of the family's fits: NEMOCHONK_MMVQ_IL is the
-// family kernels' rows-a-warp table, NEMOCHONK_MMQ the Q8_0 prompt-chunk route).  Unset or =0 keeps
-// today's path byte for byte - the K-quants refused at bind as today, the Q8_0 / F32 / BF16 rows on
-// the family's own kernels exactly as today; any other value routes.  gl-fast-routes' glm_mmvq_on's
-// shape (src/kernels/cuda/glimmer_linear.cu).  One reader for the whole route - mat_supported's
-// acceptance and matmul / matmul_multi's walk ask it rather than reading the environment again.
+// NEMOCHONK_MMVQ, on by default; =0 keeps the K-quants on the tiled path (UD-IQ2_XXS, 4 T4: 1.1 s a step of
+// 4 rows).  Q8_0 / F32 / BF16 rows never take this route.
 bool mmvq_on() {
     static const bool on = [] {
         const char* v = std::getenv("NEMOCHONK_MMVQ");
-        const bool set = v != nullptr && v[0] != '0';
-        if (set) std::fprintf(stderr, "nemochonk: NEMOCHONK_MMVQ on: the K-quant dense rows run on the MMVQ kernels\n");
-        return set;
+        return v == nullptr || v[0] != '0';
     }();
     return on;
 }
@@ -190,7 +188,13 @@ int route_cc() {
 // (native_mmvq's contract: an explicit non-null stream, native_mmvq.hpp:11 - this file's launches ride
 // the null stream, and cudaStreamLegacy orders them the same way).  gl-fast-routes' routed_stream
 // (src/kernels/cuda/glimmer_linear.cu).
-void* routed_stream(void* stream) { return stream != nullptr ? stream : (void*) cudaStreamLegacy; }
+void* routed_stream(void* stream) { 
+#if defined(CUDA_API_PER_THREAD_DEFAULT_STREAM)
+    return stream != nullptr ? stream : (void*) cudaStreamPerThread;
+#else
+    return stream != nullptr ? stream : (void*) cudaStreamLegacy;
+#endif
+}
 
 // The route's scratch, per card: the round's q8_1 image, the IL copy and the staging for matmul_multi's
 // strided segments.  Had only when the switch is on (off = today's path byte for byte); grow-only,
@@ -198,9 +202,13 @@ void* routed_stream(void* stream) { return stream != nullptr ? stream : (void*) 
 // nothing - the mmq_dev_ pattern beside it); the on-demand growth in the walk is the fallback for a
 // shape the booking did not cover.
 struct RouteScratch {
-    dev::Buf q8_1, il, stage;
+    dev::Buf q8_1, il, stage, tc;
 };
 RouteScratch route_scratch_[kMaxCards];
+void scr_grow(dev::Buf& b, size_t bytes) {
+    if (b.size() < bytes) ++k::scratch_moves();   // (the recorded steps that hold it are stale)
+    b.grow(bytes);
+}
 RouteScratch& route_scr(int d) {
     if (d < 0 || d >= kMaxCards)
         throw std::runtime_error("nemochonk model: card index past the route scratch table");
@@ -214,7 +222,7 @@ RouteScratch& route_scr(int d) {
 const uint8_t* route_quantise(const float* x, int64_t rows, int64_t n_in, void* stream) {
     RouteScratch& R = route_scr(dev::current_device());
     const size_t xr = nm::native_q8_1_bytes((int) n_in, 1);
-    R.q8_1.grow((size_t) rows * xr);
+    scr_grow(R.q8_1, (size_t) rows * xr);
     uint8_t* const xq = R.q8_1.as<uint8_t>();
     void* const s = routed_stream(stream);
     for (int64_t c0 = 0; c0 < rows; c0 += 8) {
@@ -234,25 +242,35 @@ const uint8_t* route_quantise(const float* x, int64_t rows, int64_t n_in, void* 
 // (native_mmvq's own column contract: output column j is y + j * n_out, native_mmvq.hpp:17-18).  ldy
 // past n_out (matmul_multi's strided segments) stages the call's rows and copies them in -
 // matmul_multi's own fallback's shape.
-void route_walk(const Mat& m, const uint8_t* xq, float* y, int64_t ldy, int64_t rows, void* stream) {
+// Q4_K / Q5_K rows take mmvq_tc where glm_mmvq.hpp's tc_takes() says it is the fastest, up to 64 rows a launch;
+// tc_ready: its copy of these very activations was made by the call's previous weight.
+void route_walk(const Mat& m, const uint8_t* xq, float* y, int64_t ldy, int64_t rows, void* stream, bool* tc_ready = nullptr) {
     void* const s = routed_stream(stream);
     const int64_t xr = (int64_t) nm::native_q8_1_bytes((int) m.in, 1);
     const int cc = route_cc();
     RouteScratch& R = route_scr(dev::current_device());
     float* yw = y;
     if (ldy != m.out) {
-        R.stage.grow((size_t) rows * (size_t) m.out * sizeof(float));
+        scr_grow(R.stage, (size_t) rows * (size_t) m.out * sizeof(float));
         yw = R.stage.as<float>();
     }
     try {
-        for (int64_t r0 = 0; r0 < rows; r0 += gmm::route_group(rows)) {
-            const int64_t rc = rows - r0 < gmm::route_group(rows) ? rows - r0 : gmm::route_group(rows);
-            const gmm::Route route = mmr::route(true, cc, m.type, rc, m.in, m.out);
+        for (int64_t r0 = 0, rc = 0; r0 < rows; r0 += rc) {
+            const bool tc = nm::mmvq_tc_supported((int) m.type, m.w, (int) m.in, (int) std::min<int64_t>(rows - r0, nm::kMmvqTcMaxRows));
+            rc = tc ? gmm::route_group(cc, (int) m.type, rows - r0, m.in, m.out)
+                    : std::min(rows - r0, gmm::route_group(rows));
+            const gmm::Route route = mmr::route(true, cc, m.type, rc, m.in, m.out, tc);
             const uint8_t* const xg = xq + (size_t) r0 * (size_t) xr;
             float* const yg = yw + (size_t) r0 * (size_t) m.out;
-            if (route == gmm::kMmvqIl) {
+            if (route == gmm::kMmvqTc) {
+                scr_grow(R.tc, nm::mmvq_tc_act_bytes((int) m.in, (int) rc));
+                const bool whole = rc == rows;
+                if (!(whole && tc_ready && *tc_ready)) nm::mmvq_tc_prepare(xg, R.tc.get(), (int) m.in, (int) rc, s);
+                if (whole && tc_ready) *tc_ready = true;
+                nm::mmvq_tc((int) m.type, m.w, R.tc.get(), yg, (int) m.in, (int) m.out, (int) rc, s);
+            } else if (route == gmm::kMmvqIl) {
                 const size_t ilb = nm::native_q8_1_il_bytes((int) m.in, (int) rc);
-                R.il.grow(ilb);
+                scr_grow(R.il, ilb);
                 uint8_t* const xil = R.il.as<uint8_t>();
                 nm::native_q8_1_interleave(xg, xil, (int) m.in, (int) rc, (cudaStream_t) s);
                 nm::native_mmvq_il((int) m.type, m.w, xg, xil, yg, (int) m.in, (int) m.out, (int) rc,
@@ -275,7 +293,7 @@ bool mat_supported(uint32_t type) {
     // the native route's types (PLAN-nc-ud-fast-routes.md): the accepted K-quants load when the route
     // is on - the route is their card kernel (matmul's routed walk reads their GGUF blocks unmodified);
     // off, they are refused at bind as today ("no dense matmul on this backend")
-    return mmvq_on() && mmr::accepted(type);
+    return mmr::only_route(type) || (mmvq_on() && mmr::accepted(type));
 }
 
 #if NEMOCHONK_MMQ
@@ -313,13 +331,14 @@ MmqDev* mmq_prepare(const float* x, int64_t rows, int64_t cols, int type) {
     const int64_t pad = maya::prefill::mmq::IDS_PAD;
     if (M.rows < rows || M.cols < cols) {
         M.rows = std::max(M.rows, rows), M.cols = std::max(M.cols, cols);
+        ++k::scratch_moves();
         M.xq = dev::Buf(maya::prefill::mmq::q8_bytes(M.rows, M.cols));
         M.ids = dev::Buf((size_t) (M.rows + pad) * 4);
         M.b = dev::Buf(16);
     }
     if (!M.ctx) M.ctx = new maya::prefill::mmq::Context();
     mmq_setup_kernel<<<blocks_for(rows + pad, 256), 256>>>(M.b.as<int32_t>(), M.ids.as<int32_t>(), rows, rows + pad);
-    maya::prefill::mmq::quantize(x, nullptr, M.xq.get(), type, cols, cols, rows, nullptr);
+    maya::prefill::mmq::quantize(x, nullptr, M.xq.get(), type, cols, cols, rows, dev::stream());
     return &M;
 }
 void mmq_run(MmqDev& M, const Mat& m, float* y, int64_t ldy, int64_t rows) {
@@ -337,7 +356,7 @@ void mmq_run(MmqDev& M, const Mat& m, float* y, int64_t ldy, int64_t rows) {
     p.max_rows = rows;
     p.dst = y;
     p.ld_dst = ldy;
-    M.ctx->run(p, nullptr);
+    M.ctx->run(p, dev::stream());
 }
 void mmq_release() {
     for (MmqDev& M : mmq_dev_) {
@@ -368,7 +387,7 @@ void matmul(const Mat& m, const float* x, float* y, int64_t rows) {
     // the call (the gates - the switch, the type, n_in's block alignment - do not depend on the row
     // count, glm_mmvq.hpp's note); a shape the route declines (n_in past the type's block) has no
     // kernel here either, and names the shape rather than throwing the generic line.
-    if (mmvq_on() && mmr::accepted(m.type)) {
+    if (mmr::only_route(m.type) || (mmvq_on() && mmr::accepted(m.type))) {
         if (mmr::route(true, route_cc(), m.type, gmm::route_group(rows), m.in, m.out) != gmm::kOldKernel) {
             const uint8_t* const xq = route_quantise(x, rows, m.in, nullptr);
             route_walk(m, xq, y, m.out, rows, nullptr);
@@ -391,10 +410,11 @@ namespace {
 dev::Buf multi_stage[16];
 }
 
-namespace { struct EpFar; void ep_release(); }
+namespace { struct EpFar; void ep_release(); void read_release(); }
 void release_scratch() {
     for (dev::Buf& b : multi_stage) b = dev::Buf();
     ep_release();
+    read_release();
     for (int d = 0; d < kMaxCards; ++d) act_arena(d) = ActArena{};
     mmq_release();
     for (int d = 0; d < kMaxCards; ++d) route_scratch_[d] = RouteScratch{};
@@ -408,16 +428,23 @@ void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows) {
     // the route's answer each projection's own), each weight's own row-group walk over the one image.
     // The group's weights must all be accepted and share the input width; anything else keeps today's
     // path (the per-weight matmul below, each of which routes on its own when it can).
-    if (mmvq_on() && n > 0) {
+    // (a read's rows go through MMQ below, a weight at a time)
+#if NEMOCHONK_MMQ
+    const bool read = mmq_on() && rows >= kMmqMinRows && outs[0].m->in % 256 == 0;
+#else
+    const bool read = false;
+#endif
+    if (mmvq_on() && n > 0 && !read) {
         bool all = true;
         for (int i = 0; i < n && all; ++i)
             all = mmr::accepted(outs[i].m->type) && outs[i].m->in == outs[0].m->in;
         if (all && mmr::route(true, route_cc(), outs[0].m->type, gmm::route_group(rows), outs[0].m->in,
                               outs[0].m->out) != gmm::kOldKernel) {
             const uint8_t* const xq = route_quantise(x, rows, outs[0].m->in, nullptr);
+            bool tc_ready = false;
             for (int i = 0; i < n; ++i)
                 route_walk(*outs[i].m, xq, outs[i].y,
-                           outs[i].ldy ? outs[i].ldy : outs[i].m->out, rows, nullptr);
+                           outs[i].ldy ? outs[i].ldy : outs[i].m->out, rows, nullptr, &tc_ready);
             return;
         }
     }
@@ -446,7 +473,7 @@ void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows) {
         }
         dev::Buf* tb = multi_stage;   // a grow-only staging a card (the calls on one card are ordered)
         dev::Buf& t = tb[std::max(0, std::min(15, dev::current_device()))];
-        if (t.size() < (size_t) rows * (size_t) m.out * 4) t = dev::Buf((size_t) rows * (size_t) m.out * 4);
+        if (t.size() < (size_t) rows * (size_t) m.out * 4) t = dev::Buf((size_t) rows * (size_t) m.out * 4), ++k::scratch_moves();
         matmul(m, x, t.as<float>(), rows);
         dev::copy2d(outs[i].y, (size_t) outs[i].ldy * 4, t.get(), (size_t) m.out * 4, (size_t) m.out * 4, (size_t) rows);
     }
@@ -486,6 +513,28 @@ void argmax_rows(const float* x, int64_t V, int64_t rows, int32_t* out) {
     ck("argmax_rows");
 }
 
+__global__ void __launch_bounds__(1024) prob_rows_kernel(const float* x, int64_t V, const int32_t* idx, float* p) {
+    __shared__ float part[32];
+    const float* v = x + (int64_t) blockIdx.x * V;
+    const float top = v[idx[blockIdx.x]];
+    float z = 0.0f;
+    for (int64_t i = threadIdx.x; i < V; i += blockDim.x) z += __expf(v[i] - top);
+    for (int o = 16; o > 0; o >>= 1) z += __shfl_xor_sync(0xffffffffu, z, o);
+    const int w = threadIdx.x / 32, l = threadIdx.x % 32;
+    if (l == 0) part[w] = z;
+    __syncthreads();
+    if (w) return;
+    z = l < (int) (blockDim.x / 32) ? part[l] : 0.0f;
+    for (int o = 16; o > 0; o >>= 1) z += __shfl_xor_sync(0xffffffffu, z, o);
+    if (l == 0) p[blockIdx.x] = 1.0f / z;
+}
+void argmax_prob_rows(const float* x, int64_t V, int64_t rows, int32_t* idx, float* p) {
+    if (rows <= 0) return;
+    argmax_rows(x, V, rows, idx);
+    prob_rows_kernel<<<(unsigned) rows, 1024>>>(x, V, idx, p);
+    ck("argmax_prob_rows");
+}
+
 struct ScatterArgs {
     float* y[8];
     int64_t ldy[8], rows[8], off[9];   // off: each segment's first float of the stage
@@ -523,6 +572,11 @@ void rms_norm_rows(const float* x, const float* w, float* y, int64_t rows, int64
 
 void layer_norm_rows(const float* x, const float* w, const float* b, float* y, int64_t rows, int64_t n, float eps) {
     if (rows > 0) dsa::layer_norm_device(x, w, b, (int) n, eps, (int) rows, y, nullptr);
+}
+
+void mtp_entry_norms(const float* emb, const float* hin, const float* ew, const float* hw, float eps, float* cat,
+                     int64_t rows, int64_t n) {
+    if (rows > 0) mtp::mtp_entry_norms_launch(emb, hin, ew, hw, eps, cat, rows, n, nullptr);
 }
 
 __global__ void gather_rows_kernel(uint32_t* dst, const uint32_t* src, size_t words, const int* pairs) {
@@ -590,8 +644,37 @@ void key_store(std::int8_t* code, float* scale, const float* ik, int64_t rows, i
     ck("key_store");
 }
 
+__global__ void step_pend_in_kernel(float* const* tab, const float* h, float* hin, int w, int64_t E) {
+    const int t = blockIdx.x, j = t % w;
+    const float* s = j ? h + (int64_t) (t - 1) * E : tab[2 * (t / w) + 1];
+    for (int64_t i = threadIdx.x; i < E; i += blockDim.x) hin[(int64_t) t * E + i] = s[i];
+}
+__global__ void step_pend_out_kernel(float* const* tab, const float* h, const float* hin, int w, int64_t E) {
+    const int r = blockIdx.x, j = blockIdx.y;   // j 0: the pending row; past it the window's rows
+    float* to = tab[2 * r] + (int64_t) j * E;
+    const float* s = j == 0 ? h + (int64_t) (r * w + w - 1) * E : j == 1 ? hin + (int64_t) (r * w) * E : h + (int64_t) (r * w + j - 2) * E;
+    for (int64_t i = threadIdx.x; i < E; i += blockDim.x) to[i] = s[i];
+}
+void step_pend_in(const void* tab, const float* h, float* hin, int R, int w, int64_t E) {
+    step_pend_in_kernel<<<(unsigned) (R * w), 256>>>(static_cast<float* const*>(tab), h, hin, w, E);
+    ck("step_pend_in");
+}
+void step_pend_out(const void* tab, const float* h, const float* hin, int R, int w, int64_t E) {
+    step_pend_out_kernel<<<dim3((unsigned) R, w > 1 ? (unsigned) w + 2 : 1u), 256>>>(static_cast<float* const*>(tab), h, hin, w, E);
+    ck("step_pend_out");
+}
+// kernels/read_attn.cu's scores and attention (NEMOCHONK_READ_TC=0: the general kernels)
+static bool read_tc_on() { return dev::switches().read_tc; }
+void key_store_ln(std::int8_t* code, float* scale, const float* x, const float* w, const float* b, float eps,
+                  int64_t rows, int dim) {
+    if (rows <= 0) return;
+    dsa::layer_norm_key_store_device(x, w, b, dim, eps, (int) rows, code, scale, nullptr);
+    ck("key_store_ln");
+}
+
 void index_scores_i8(const float* iq, const float* iw, const std::int8_t* kcode, const float* kscale, int n0, int T,
                      int n, int heads, int dim, float* out) {
+    if (read_tc_on() && k::read_index_scores(iq, iw, kcode, kscale, n0, T, n, heads, dim, out, nullptr)) return;
     dsa::index_scores_i8_device(iq, iw, kcode, kscale, n0, T, n, heads, dim, out, nullptr);
     ck("index_scores_i8");
 }
@@ -699,10 +782,13 @@ bool mqa_flash_on() {
 }  // namespace
 
 void mqa_i8(const float* q, const std::int8_t* code, long long cs, const float* scale, long long ss,
-            const int* picks, int n0, int T, const mqa::Config& c, int splits, float* out) {
+            const int* picks, int n0, int T, const mqa::Config& c, int splits, float* out, int call_T) {
     if (T <= 0) return;
+    call_T = std::max(call_T, T);
+    if (call_T >= 16 && read_tc_on() && k::read_attention(q, code, cs, scale, ss, picks, c.topk, n0, T, c.heads, c.dim, c.scale, out, nullptr))
+        return;
     if (splits < 1) splits = 1;
-    if (mqa_flash_on() && c.dim == kMqDim && c.heads % kHg == 0 && cs % 8 == 0 && T <= 64) {
+    if (mqa_flash_on() && c.dim == kMqDim && c.heads % kHg == 0 && cs % 8 == 0 && call_T <= 64) {
         const int np_max = std::min(n0 + T, c.topk);
         const int sp = std::max(1, std::min(32, (np_max + 127) / 128));   // ~128 picks a block
         int* dnp = static_cast<int*>(scratch(0).need((size_t) T * sizeof(int)));
@@ -760,6 +846,7 @@ struct MoeLayer {
     moe::Buffers B;   // the layer's weights; its activation pointers stay null (the card's ActArena holds them)
     size_t max_T = 0;
     int dev = 0;
+    bool grouped = false;   // moe_read_reserve() took it: its types on its cards
 };
 
 // the layer's buffers with the card's activations in (the order of moe_act.hpp ActSizes::at)
@@ -838,7 +925,7 @@ bool moe_experts_on_card_ok(uint32_t t_up, uint32_t t_down) { return moe::moe_gp
 void moe_front(MoeLayer& L, const float* routed, size_t T, int32_t* ids_h, float* latent_h) {
     if (T > L.max_T) throw std::runtime_error("nemochonk model: an MoE step past its planned rows");
     moe::Buffers B = bufs(L);
-    dev::d2d(B.routed_in, routed, T * L.L.p.dim * sizeof(float));
+    B.routed_in = const_cast<float*>(routed);   // (read in place)
     moe::moe_gpu_front(B, L.L, T, nullptr);
     if (ids_h) dev::d2h(ids_h, B.ids, T * L.L.p.top_k * 4);   // null: the picks stay on the card (a decode step)
     if (latent_h) dev::d2h(latent_h, B.latent, T * L.L.p.latent * 4);
@@ -886,6 +973,7 @@ EpFar& ep_far(int own, int far_dev, const moe::Plan& P) {
     EpFar& F = f[own][far_dev];
     auto grow = [](float*& p, size_t& have, size_t want) {
         if (have >= want) return;
+        ++k::scratch_moves();
         if (p) cudaFree(p);
         if (cudaMalloc(reinterpret_cast<void**>(&p), want) != cudaSuccess)
             throw std::runtime_error("nemochonk model: EP buffers");
@@ -893,6 +981,7 @@ EpFar& ep_far(int own, int far_dev, const moe::Plan& P) {
     };
     auto growi = [](int32_t*& p, size_t have, size_t want) {
         if (p && have >= want) return;
+        ++k::scratch_moves();
         if (p) cudaFree(p);
         if (cudaMalloc(reinterpret_cast<void**>(&p), want) != cudaSuccess)
             throw std::runtime_error("nemochonk model: EP buffers");
@@ -916,7 +1005,7 @@ EpFar& ep_far(int own, int far_dev, const moe::Plan& P) {
         if (!F.ev_b) F.ev_b = dev::event_new(far_dev);
     }
     dev::OnDevice on(own);
-    if (F.stage.size() < P.slots) F.stage = dev::Buf(P.slots);
+    if (F.stage.size() < P.slots) F.stage = dev::Buf(P.slots), ++k::scratch_moves();
     if (!F.ev_a) F.ev_a = dev::event_new(own);
     return F;
 }
@@ -945,7 +1034,7 @@ void moe_experts_ep(MoeLayer& L, size_t T, const uint8_t* const* up_tab, const u
         dev::stream_wait_event(F.ev_a);
         dev::peer_async(F.B.ids, far_dev, B.ids, own_dev, items * 4);
         dev::peer_async(F.B.latent, far_dev, B.latent, own_dev, T * lat * 4);
-        if (items > 64) {   // the tiled form's work list (moe_gpu_front's; the decode GEMVs read ids)
+        if (!moe::moe_gpu_direct(B, L.L, T)) {   // the tiled form's work list (moe_gpu_front's)
             dev::peer_async(F.B.items_t, far_dev, B.items_t, own_dev, items * 4);
             dev::peer_async(F.B.items_j, far_dev, B.items_j, own_dev, items * 4);
             dev::peer_async(F.B.counts, far_dev, B.counts, own_dev, L.P.counts);
@@ -961,16 +1050,141 @@ void moe_experts_ep(MoeLayer& L, size_t T, const uint8_t* const* up_tab, const u
 }
 
 void moe_back(MoeLayer& L, const float* x, size_t T, float* y) {
-    const size_t bytes = T * L.L.p.dim * sizeof(float);
     moe::Buffers B = bufs(L);
-    dev::d2d(B.x, x, bytes);
+    B.x = const_cast<float*>(x), B.y = y;   // (in place: y is written last)
     moe::moe_gpu_back(B, L.L, T, nullptr);
-    dev::d2d(y, B.y, bytes);
 }
+
+// ---- a prompt read's MoE through the grouped products (moe/moe_read.hpp): each card of the pair sums its own picks,
+// the owner adds the partner's (T, latent) sum - no pick's rows cross the link
+#if NEMOCHONK_MOE_READ
+namespace {
+constexpr size_t kReadMinRows = 64;
+struct ReadCard {
+    dev::Buf scratch, in, sum, far;   // the products' scratch; the partner's picks here; this card's sum; the partner's
+    void* ev_in = nullptr;
+    void* ev_out = nullptr;
+};
+ReadCard read_card_[kMaxCards];
+void read_release() {
+    for (ReadCard& R : read_card_) {
+        dev::event_free(R.ev_in);
+        dev::event_free(R.ev_out);
+        R = ReadCard{};
+    }
+}
+size_t read_in_bytes(const moe::LayerParams& p, size_t T) { return T * (p.latent + 2 * p.top_k) * 4; }
+moe::rd::Part read_part(const moe::Layer& L, size_t T, int dev) {
+    ActArena& A = act_arena(dev);
+    moe::rd::Part p;
+    p.t_up = L.t_up, p.t_down = L.t_down;
+    p.T = (int64_t) T, p.k = L.p.top_k, p.ne = L.p.experts, p.lat = L.p.latent, p.ffn = L.p.ffn;
+    p.clamp = L.p.clamp;
+    p.a = A.b[10].as<float>(), p.y = A.b[11].as<float>();
+    p.batch = (int64_t) (A.b[10].size() / (L.p.ffn * 4));
+    p.scratch = read_card_[dev].scratch.get();
+    p.sum = read_card_[dev].sum.as<float>();
+    return p;
+}
+}  // namespace
+bool moe_read_ready(const MoeLayer& L, size_t T) {
+    return dev::switches().moe_read && T >= kReadMinRows && L.grouped;
+}
+size_t moe_read_bytes(size_t dim, size_t experts, size_t top_k, size_t latent, size_t ffn, size_t max_T) {
+    const int64_t batch = (int64_t) (moe::act_sizes(dim, experts, top_k, latent, ffn, max_T).a / (ffn * 4));
+    const size_t each = 2 << 20;   // (the allocator's rounding, four buffers)
+    return moe::rd::scratch_bytes((int64_t) max_T, (int64_t) top_k, (int64_t) experts, (int64_t) latent, (int64_t) ffn, batch) +
+           max_T * (3 * latent + 2 * top_k) * 4 + 4 * each;
+}
+void moe_picks_install() { moe::rd::install_picks(); }
+void moe_read_reserve(MoeLayer& L, int far_dev) {
+    const moe::LayerParams& p = L.L.p;
+    for (int d : {L.dev, far_dev}) {
+        if (d < 0) continue;
+        dev::OnDevice on(d);
+        if (!moe::rd::supported(L.L.t_up, L.L.t_down, p.latent, p.ffn)) return;
+    }
+    for (int d : {L.dev, far_dev}) {
+        if (d < 0) continue;
+        dev::OnDevice on(d);
+        act_grow(d, moe::act_sizes(p.dim, p.experts, p.top_k, p.latent, p.ffn, L.max_T));
+        ReadCard& R = read_card_[d];
+        auto grow = [](dev::Buf& b, size_t n) {
+            if (b.size() < n) b = dev::Buf(n);
+        };
+        const int64_t batch = (int64_t) (act_arena(d).b[10].size() / (p.ffn * 4));
+        grow(R.scratch, moe::rd::scratch_bytes((int64_t) L.max_T, p.top_k, p.experts, p.latent, p.ffn, batch));
+        grow(R.sum, L.max_T * p.latent * 4);
+        if (far_dev >= 0) grow(d == L.dev ? R.far : R.in, d == L.dev ? L.max_T * p.latent * 4 : read_in_bytes(p, L.max_T));
+        if (!R.ev_in) R.ev_in = dev::event_new(d);
+        if (!R.ev_out) R.ev_out = dev::event_new(d);
+    }
+    L.grouped = true;
+}
+void moe_read_front(MoeLayer& L, const float* routed, size_t T) {
+    if (T > L.max_T) throw std::runtime_error("nemochonk model: an MoE read past its planned rows");
+    moe::Buffers B = bufs(L);
+    B.routed_in = const_cast<float*>(routed);
+    moe::moe_gpu_route(B, L.L, T, nullptr);
+    matmul({B.lat_down, L.L.t_lat_down, (int64_t) L.L.p.dim, (int64_t) L.L.p.latent}, routed, B.latent, (int64_t) T);
+}
+void moe_read_finish(MoeLayer& L, const float* x, size_t T, float* y, const uint8_t* const* up_tab,
+                     const uint8_t* const* down_tab, int far_dev, const uint8_t* const* far_up,
+                     const uint8_t* const* far_down) {
+    const moe::LayerParams& p = L.L.p;
+    const moe::Buffers B = bufs(L);
+    const size_t lat = p.latent, k = p.top_k;
+    ReadCard& O = read_card_[L.dev];
+    moe::rd::Part own = read_part(L.L, T, L.dev);
+    own.latent = B.latent, own.ids = B.ids, own.weights = B.weights;
+    own.up_tab = up_tab, own.down_tab = down_tab;
+    const float* far_sum = nullptr;
+    if (far_dev >= 0) {
+        ReadCard& F = read_card_[far_dev];
+        dev::event_record(O.ev_out);
+        dev::OnDevice on(far_dev);
+        dev::stream_wait_event(O.ev_out);
+        char* in = F.in.as<char>();
+        moe::rd::Part f = read_part(L.L, T, far_dev);
+        f.latent = reinterpret_cast<float*>(in);
+        f.ids = reinterpret_cast<int32_t*>(in + T * lat * 4);
+        f.weights = reinterpret_cast<float*>(in + T * (lat + k) * 4);
+        f.up_tab = far_up, f.down_tab = far_down;
+        dev::peer_async(in, far_dev, B.latent, L.dev, T * lat * 4);
+        dev::peer_async(in + T * lat * 4, far_dev, B.ids, L.dev, T * k * 4);
+        dev::peer_async(in + T * (lat + k) * 4, far_dev, B.weights, L.dev, T * k * 4);
+        moe::rd::run(f, dev::stream());
+        dev::peer_async(O.far.get(), L.dev, f.sum, far_dev, T * lat * 4);
+        dev::event_record(F.ev_in);
+        far_sum = O.far.as<const float>();
+    }
+    moe::rd::run(own, dev::stream());
+    const Mat su{B.sh_up, L.L.t_sh_up, (int64_t) p.dim, (int64_t) p.ffn}, sd{B.sh_down, L.L.t_sh_down, (int64_t) p.ffn, (int64_t) p.dim};
+    matmul(su, x, B.shared_inter, (int64_t) T);
+    k::ffn_relu2_clamp(B.shared_inter, T * p.ffn, p.clamp, nullptr);
+    matmul(sd, B.shared_inter, B.shared, (int64_t) T);
+    if (far_sum) dev::stream_wait_event(read_card_[far_dev].ev_in);
+    moe::rd::merge_norm(own.sum, far_sum, B.routed_norm, B.routed, (int64_t) T, (int64_t) lat, p.eps, dev::stream());
+    matmul({B.lat_up, L.L.t_lat_up, (int64_t) lat, (int64_t) p.dim}, B.routed, y, (int64_t) T);
+    add(y, y, B.shared, (int64_t) (T * p.dim));
+}
+#else
+namespace {
+void read_release() {}
+}  // namespace
+bool moe_read_ready(const MoeLayer&, size_t) { return false; }
+size_t moe_read_bytes(size_t, size_t, size_t, size_t, size_t, size_t) { return 0; }
+void moe_read_reserve(MoeLayer&, int) {}
+void moe_picks_install() {}
+void moe_read_front(MoeLayer&, const float*, size_t) {}
+void moe_read_finish(MoeLayer&, const float*, size_t, float*, const uint8_t* const*, const uint8_t* const*, int,
+                     const uint8_t* const*, const uint8_t* const*) {}
+#endif
 
 void KernelScratchShape::merge(const KernelScratchShape& o) {
     rows = std::max(rows, o.rows), mm_in = std::max(mm_in, o.mm_in), mm_out = std::max(mm_out, o.mm_out);
     moe_in = std::max(moe_in, o.moe_in), moe_items = std::max(moe_items, o.moe_items);
+    native |= o.native;
     if (o.gdp_rh > gdp_rh) gdp_rh = o.gdp_rh, gdp_tier = o.gdp_tier;
     mqa_heads = std::max(mqa_heads, o.mqa_heads), mqa_dim = std::max(mqa_dim, o.mqa_dim);
     mqa_topk = std::max(mqa_topk, o.mqa_topk);
@@ -996,14 +1210,13 @@ size_t nc_kernel_scratch_bytes(int dev, const KernelScratchShape& s) {
     b += (size_t) s.rows * sizeof(int) + mqa_ws_bytes(s);
     b += (size_t) s.rows * (size_t) s.mm_out * sizeof(float);   // matmul_multi's staging
     // the native route's scratch (PLAN-nc-ud-fast-routes.md): the q8_1 image at the shape's widest,
-    // the IL copy and the route's staging for matmul_multi's strided segments - booked only when the
-    // switch is on (off = today's path byte for byte; gl-fast-routes 3f2bb09302's shape) and the
-    // shape could route at all (the route's own 256 block alignment, glm_mmvq.hpp's route(); the
-    // walk's on-demand growth is the fallback for what the booking does not cover)
-    if (mmvq_on() && s.rows > 0 && s.mm_in > 0 && s.mm_in % 256 == 0) {
-        b += (size_t) s.rows * nm::native_q8_1_bytes((int) s.mm_in, 1);
+    // the IL copy and the route's staging for matmul_multi's strided segments - booked only for a file that
+    // has such matrices (else it takes room from the experts) and a shape that could route (256-value blocks)
+    if (s.native && s.rows > 0 && s.mm_in > 0 && s.mm_in % 256 == 0) {
+        b += (size_t) (mmvq_on() ? s.rows : std::min<int64_t>(s.rows, 64)) * nm::native_q8_1_bytes((int) s.mm_in, 1);
         b += nm::native_q8_1_il_bytes((int) s.mm_in, 4);
-        b += (size_t) s.rows * (size_t) s.mm_out * sizeof(float);
+        if (mmvq_on()) b += (size_t) s.rows * (size_t) s.mm_out * sizeof(float);
+        b += nm::mmvq_tc_act_bytes((int) s.mm_in, nm::kMmvqTcMaxRows);
     }
 #if NEMOCHONK_MMQ
     if (s.rows >= kMmqMinRows && s.mm_in % 256 == 0)
@@ -1039,11 +1252,13 @@ bool kernel_scratch_reserve(int dev, const KernelScratchShape& s) {
     // shape's widest, and the route's staging - reserved only when the switch is on (off = today's
     // path byte for byte) so a step allocates nothing (the walk's on-demand growth is the fallback
     // for a shape the booking did not cover)
-    if (mmvq_on() && s.rows > 0 && s.mm_in > 0 && s.mm_in % 256 == 0) {
+    // (IQ4_XS rows take the route with the switch off: a step's rows, before any step is recorded over the buffers)
+    if (s.native && s.rows > 0 && s.mm_in > 0 && s.mm_in % 256 == 0) {
         RouteScratch& R = route_scratch_[dev];
-        R.q8_1.grow((size_t) s.rows * nm::native_q8_1_bytes((int) s.mm_in, 1));
-        R.il.grow(nm::native_q8_1_il_bytes((int) s.mm_in, 4));
-        R.stage.grow((size_t) s.rows * (size_t) s.mm_out * sizeof(float));
+        scr_grow(R.q8_1, (size_t) (mmvq_on() ? s.rows : std::min<int64_t>(s.rows, 64)) * nm::native_q8_1_bytes((int) s.mm_in, 1));
+        scr_grow(R.il, nm::native_q8_1_il_bytes((int) s.mm_in, 4));
+        scr_grow(R.tc, nm::mmvq_tc_act_bytes((int) s.mm_in, nm::kMmvqTcMaxRows));
+        if (mmvq_on()) scr_grow(R.stage, (size_t) s.rows * (size_t) s.mm_out * sizeof(float));
     }
     return ok;
 }

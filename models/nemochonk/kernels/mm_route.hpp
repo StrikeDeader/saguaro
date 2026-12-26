@@ -21,14 +21,7 @@
 // dense matmul takes the native family; the backend (nc_ops_gpu.cu) is the wiring - the switch, the
 // card's compute capability, the q8_1 image's scratch - and the launches the route's answer names.
 //
-// The switch.  NEMOCHONK_MMVQ (nc_ops_gpu.cu's mmvq_on, read once per process): unset or =0 keeps
-// today's path byte for byte - the K-quants refused at bind as today, the Q8_0 / F32 / BF16 rows on
-// the family's own kernels exactly as today.  Any other value routes.  One new switch: none of the
-// family's existing ones fits (NEMOCHONK_MMVQ_IL is the family kernels' rows-a-warp table,
-// kernels/mm_il_table.hpp; NEMOCHONK_MMQ is the Q8_0 prompt-chunk int8 tensor-core route,
-// nc_ops_gpu.cu's mmq_prepare) - the plan's "behind the existing NemoChonk switch if one fits, else
-// one new switch, default OFF until measured".  The shape is gl-fast-routes' glm_mmvq_on's
-// (src/kernels/cuda/glimmer_linear.cu): off when unset or =0.
+// The switch.  NEMOCHONK_MMVQ (nc_ops_gpu.cu's mmvq_on, read once per process): on unless =0.
 //
 // The types.  The family's acceptance set is the K-quants native_mmvq reads that this family's load
 // path carries - ggml 12 / 13 / 14 (Q4_K / Q5_K / Q6_K), the set nc-dense-k-types accepted on its
@@ -69,19 +62,21 @@ namespace nemochonk::kernels::mm_route {
 // The family's acceptance set for the card dense path: the K-quants native_mmvq reads whose GGUF
 // blocks the family's load path uploads unmodified (moe_types.hpp's row_bytes covers all three).
 // Pure, so the CPU test pins the set without a card.
-inline bool accepted(uint32_t type) noexcept { return type == 12 || type == 13 || type == 14; }
+inline bool accepted(uint32_t type) noexcept { return type == 12 || type == 13 || type == 14 || type == 23; }
+// IQ4_XS has no other card kernel here: routed whatever the switch says
+inline bool only_route(uint32_t type) noexcept { return type == 23; }
 
 // The route's answer for one dense matmul call - or for one ROW GROUP of a wider call (the backend
 // walks a call of more than kRouteMaxRows rows in groups of glm_mmvq::route_group()'s size and asks
-// per group).  `on` is the NEMOCHONK_MMVQ switch's value (the backend reads it; unset or =0 forces
+// per group).  `on` is the NEMOCHONK_MMVQ switch's value (the backend reads it; =0 forces
 // today's path), `cc` the card's compute capability (0 on HIP - the IL kernels are CUDA-only),
 // `rows` the call's (or the group's) row count, `n_in` / `n_out` the shape.  The family's gate (the
 // acceptance set) over glm_mmvq::route's decision (the switch, the type coverage, n_in's block
 // alignment, the rows-a-warp tables) - the decision itself is glm_mmvq.hpp's, not written twice.
 inline maya::kernels::glm_mmvq::Route route(bool on, int cc, uint32_t type, int64_t rows, int64_t n_in,
-                                            int64_t n_out) noexcept {
+                                            int64_t n_out, bool tc = false) noexcept {
     if (!on || !accepted(type)) return maya::kernels::glm_mmvq::kOldKernel;
-    return maya::kernels::glm_mmvq::route(true, cc, static_cast<int>(type), rows, n_in, n_out);
+    return maya::kernels::glm_mmvq::route(true, cc, static_cast<int>(type), rows, n_in, n_out, tc);
 }
 
 }  // namespace nemochonk::kernels::mm_route

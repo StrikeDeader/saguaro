@@ -43,6 +43,7 @@ inline size_t stage_kernel_scratch(const NcPlacement& p, const NcCosts& c, const
                                    size_t max_T) {
     ops::KernelScratchShape k;
     k.rows = (int64_t) max_T;
+    k.native = c.native_rows;
     const int64_t shexp = g.expert_hidden * std::max<int64_t>(1, g.n_shared);
     for (int64_t w : {g.dim, g.n_heads * g.head_dim, g.gdp_v_heads * g.gdp_v_dim, g.hidden_dim, shexp, g.latent})
         k.mm_in = std::max(k.mm_in, w);
@@ -75,6 +76,19 @@ inline size_t stage_kernel_scratch(const NcPlacement& p, const NcCosts& c, const
     }
     if (attn) k.mqa_heads = (int) g.n_heads, k.mqa_dim = (int) g.head_dim, k.mqa_topk = (int) g.idx_topk;
     return std::max(gdp_ws, ops::nc_kernel_scratch_bytes(p.stages[(size_t) s].dev, k));
+}
+
+// the read's grouped expert products (ops::moe_read_reserve): on a card with MoE blocks and on its pair partner
+inline size_t stage_read_bytes(const NcPlacement& p, const NcCosts& c, const loader::Geometry& g, int s, size_t max_T) {
+    if (!dev::switches().moe_read) return 0;
+    const int fs = c.ep ? pair_partner(p, s) : -1;
+    for (const NcBlockCost& b : c.blocks) {
+        const int sb = p.stage_of_block(b.mtp ? p.n_trunk : b.block);
+        if (b.n_experts > 0 && (sb == s || (fs >= 0 && sb == fs)))
+            return ops::moe_read_bytes((size_t) g.dim, (size_t) g.n_experts, (size_t) g.topk, (size_t) g.latent,
+                                       (size_t) g.expert_hidden, max_T);
+    }
+    return 0;
 }
 
 namespace sm = saguaro::model;
@@ -143,7 +157,7 @@ inline sm::Placement placement_report(const NcPlacement& pl, const NcCosts& c, c
         // the stream stage the residency's reads use, booked with it
         const NcStageCache kc = stage_cache(pl, c, s);
         d.weight_bytes = need.dense + need.experts - kc.experts;
-        d.cache_slot_bytes = kc.slot_bytes + (2ull << 20) / kExpertChunk;   // (a chunk's 2 MiB rounding, a slot's share)
+        d.cache_slot_bytes = kc.slots ? slot_booked(kc.slot_bytes) : 0;
         d.cache_slots = kc.slots;
         d.cache_min_slots = (kc.slots + kCacheFloorDiv - 1) / kCacheFloorDiv;
         const size_t max_T = (size_t) std::max(o.max_chunk, o.max_rows * o.max_width);
@@ -151,10 +165,23 @@ inline sm::Placement placement_report(const NcPlacement& pl, const NcCosts& c, c
             plan_scratch(g, stage_shape(g, st.b0, st.b1, last, (int) max_T, o.max_rows, ctx, o.score_budget)).total;
         const NcStageBuffers bufs = stage_buffers(pl, c, g, s, max_T, o.mqa_splits);
         d.work_bytes = carve + bufs.total();
-        d.slack_bytes = need.slack + upload_slack(carve) + bufs.slack;   // (the carve: one allocation)
+        d.slack_bytes = need.slack + upload_slack(carve) + bufs.slack + (kc.slots ? 2ull << 20 : 0);   // (the carve: one allocation; the cache's last chunk)
         d.scratch_bytes = bufs.kernel_scratch + stage_kernel_scratch(pl, c, g, s, max_T) +
                           head_tiles(c, s, pl.n(), NcModel::kHeadTile) + stage_split_pool_bytes(pl, c, s, max_T) +
-                          stage_ep_bytes(pl, c, g, s, max_T);
+                          stage_ep_bytes(pl, c, g, s, max_T) + stage_read_bytes(pl, c, g, s, max_T) +
+                          (dev::switches().step == 2 ? kStepRecs * kStepRecBytes : 0);
+        if (dev::mem_log())
+            std::fprintf(stderr, "[nemochonk] books card %d, MiB: dense %llu, fixed experts %llu, slack %llu, walk scratch %llu, buffers %llu + "
+                         "%llu, kernel scratch %llu + %llu, head tiles %llu, split pool %llu, expert parallel %llu, grouped reads %llu, "
+                         "a slot %llu B of %llu, %lld slots\n", st.dev, (unsigned long long) need.dense >> 20,
+                         (unsigned long long) (need.experts - kc.experts) >> 20, (unsigned long long) d.slack_bytes >> 20,
+                         (unsigned long long) carve >> 20, (unsigned long long) bufs.total() >> 20, (unsigned long long) bufs.slack >> 20,
+                         (unsigned long long) bufs.kernel_scratch >> 20, (unsigned long long) stage_kernel_scratch(pl, c, g, s, max_T) >> 20,
+                         (unsigned long long) head_tiles(c, s, pl.n(), NcModel::kHeadTile) >> 20,
+                         (unsigned long long) stage_split_pool_bytes(pl, c, s, max_T) >> 20,
+                         (unsigned long long) stage_ep_bytes(pl, c, g, s, max_T) >> 20,
+                         (unsigned long long) stage_read_bytes(pl, c, g, s, max_T) >> 20, (unsigned long long) kc.slot_bytes,
+                         (unsigned long long) d.cache_slot_bytes, (long long) kc.slots);
         d.cache_stream_bytes = kc.stream + kc.stream_slack;   // (only a card short of its experts streams)
         d.cache_stream_fixed_bytes = kc.stream_fixed;
         d.cache_stream_expert_bytes = kc.stream_expert;
@@ -279,6 +306,7 @@ inline sm::ModelSpec describe_loaded(const loader::Loaded& L, bool mtp_on = true
 // the second file's tensors; the declaration counts them like the one file's).
 inline sm::ModelSpec describe(const sm::ModelConfig& cfg) {
     try {
+        dev::settle(cfg.devices);
         loader::Loaded L = loader::load(cfg.pack, "", "", "");
         std::optional<loader::MtpLoaded> M;
         if (!L.geo.has_mtp && !cfg.mtp_pack.empty()) {
@@ -290,6 +318,7 @@ inline sm::ModelSpec describe(const sm::ModelConfig& cfg) {
         // cannot place on reports a placement with no card and the reason
         NcCosts costs = price(L, M ? &*M : nullptr);
         costs.head_split = NcModel::head_split_on(costs.head_type, costs.head_in);   // (bind's split)
+        if (cfg.drafter && L.geo.has_mtp) costs.head += NcModel::draft_vocab_bytes(costs.head_type, costs.head_in, costs.head_rows);
         costs.pair_split = NcModel::pair_split_on();
         costs.ep = NcModel::ep_on();
         NcPlacement pl;

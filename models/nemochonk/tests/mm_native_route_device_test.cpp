@@ -386,7 +386,7 @@ void supported_pins() {
         {m::kTypeQ4_K, true, "accepted: the route is their card kernel"},
         {m::kTypeQ5_K, true, "accepted: the UD files' dense rows"},
         {m::kTypeQ6_K, true, "accepted: the UD files' dense rows"},
-        {m::kTypeIQ4_XS, false, "the named seam (nc-dense-k-types left it): refused even with the route on"},
+        {m::kTypeIQ4_XS, true, "accepted: UD-IQ2_XXS's two dense rows"},
         {m::kTypeQ3_K, false, "no offered file carries a Q3_K dense row; the seam stays"},
         {m::kTypeQ8_0, true, "the mm family's own path (the measured 22 tok/s MXFP4 file's)"},
         {m::kTypeF32, true, "the mm family"},

@@ -10,11 +10,16 @@
 #include "nemochonk/kernels/gdp_chunk.hpp"
 #include "nemochonk/kernels/hc.hpp"
 #include "nemochonk/kernels/mm.hpp"
+#include "nemochonk/kernels/nc_fuse.hpp"
+#include "nemochonk/kernels/scratch_moves.hpp"
+#include "nemochonk/kernels/step_tab.hpp"
+#include "nemochonk/model/nc_lanes.hpp"
 #include "nemochonk/model/nc_spec.hpp"
 #include "nemochonk/model/nc_split.hpp"
 #include "nemochonk/moe/moe.hpp"
 #include "nemochonk/moe/moe_cpu_lane.hpp"
 #include "nemochonk/moe/moe_lane_pool.hpp"
+#include "nemochonk/mtp/mtp.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -25,9 +30,12 @@
 #include <filesystem>
 #include <set>
 #include <thread>
+#include <utility>
 #include <atomic>
 #include <mutex>
 #include <exception>
+#include <fstream>
+#include <iterator>
 #include <stdexcept>
 
 namespace nemochonk::model {
@@ -72,6 +80,7 @@ struct NcModel::Weights {
     std::vector<Blk> blk;
     int mtp_blk = -1;
     ops::Mat head;
+    ops::Mat draft_head{};   // the draft vocabulary's head rows on the drafter's card (w null: none)
     // the head's vocab rows split over the stages' cards (a layer split: each card reads a quarter of the 0.86 GB
     // a token instead of the last card all of it); empty: the head on head_dev alone
     struct HeadPart {
@@ -132,22 +141,9 @@ public:
     explicit NcDrafter(NcModel& m) : m_(m) {}
     sm::DraftKind kind() const override { return sm::DraftKind::mtp; }
     int max_drafts() const override { return std::max(1, m_.layout().max_window - 1); }
+    bool width_by_cost() const override { return true; }
     sm::Status propose(std::span<const sm::spec::DraftReq> reqs, sm::spec::DraftOut& out) override {
-        for (size_t i = 0; i < reqs.size(); ++i) {
-            const int depth = std::min({reqs[i].max_drafts, max_drafts(), out.stride});
-            std::vector<int32_t> toks;
-            std::vector<float> q;
-            if (depth > 0) {
-                const sm::Status s = m_.draft(reqs[i].row, reqs[i].anchor, depth, toks, &q);
-                if (!s.ok) return s;
-            }
-            for (size_t j = 0; j < toks.size(); ++j) {
-                out.tokens[i * (size_t) out.stride + j] = toks[j];
-                if (!out.q.empty()) out.q[i * (size_t) out.stride + j] = q[j];
-            }
-            out.n[i] = (int) toks.size();
-        }
-        return {};
+        return m_.draft_rows(reqs, max_drafts(), out.stride, out.tokens, out.q, out.n);
     }
 
 private:
@@ -172,6 +168,23 @@ NcModel::NcModel(sm::ModelConfig cfg, NcOptions opt, const NcPlacement* placemen
     }
 }
 NcModel::~NcModel() {   // the ops' scratch, the MoE arenas and the pair split's staging, with the last model
+    for (auto& ring : emb_slot_)
+        for (EmbSlot& s : ring) {
+            try {
+                if (s.used) dev::event_host_wait(s.ev);
+            } catch (...) {   // (a failed card: the engine ends for it already)
+            }
+            dev::event_free(s.ev);
+            dev::free_pinned(s.pin);
+        }
+    for (void* e : pass_ev_) dev::event_free(e);
+    if (const char* p = std::getenv("NEMOCHONK_SAVE_PROFILE"); p && *p && experts_) {
+        experts_->save_profile(p);
+        if (dev::switches().count_use) {
+            experts_->save_profile(std::string(p) + ".steps", 1);
+            experts_->save_profile(std::string(p) + ".reads", 2);
+        }
+    }
     if (--live_models() > 0) return;
     for (const auto& st : stages_) {
         dev::OnDevice on(st.dev);
@@ -244,6 +257,7 @@ sm::Status NcModel::bind(const BindInput& in) {
         const loader::Geometry& g = loaded_->geo;
         costs_ = price(*loaded_, mtp_loaded_.get());
         costs_.head_split = head_split_on(costs_.head_type, costs_.head_in);
+        if (cfg_.drafter && g.has_mtp) costs_.head += draft_vocab_bytes(costs_.head_type, costs_.head_in, costs_.head_rows);
         costs_.pair_split = pair_split_on();
         costs_.ep = ep_on();
         if (!have_place_) {
@@ -348,6 +362,22 @@ sm::Status NcModel::bind(const BindInput& in) {
         tp_flags_.assign(place_.stages.size(), {});
         tp_peers_.assign(place_.stages.size(), {});
         const int64_t ctx = opt_.max_context > 0 ? opt_.max_context : cfg_.max_context > 0 ? cfg_.max_context : g.context;
+        std::vector<size_t> mem0;
+        auto took = [&](const char* what) {   // (the first call only looks)
+            if (!dev::mem_log()) return;
+            std::string line;
+            size_t i = 0;
+            for (const NcStage& st : place_.stages)
+                for (int r = 0; r < st.n_members(); ++r, ++i) {
+                    size_t fr = 0, tot = 0;
+                    dev::mem_info(st.member_dev(r), &fr, &tot);
+                    if (mem0.size() <= i) mem0.push_back(fr);
+                    line += " " + std::to_string(((int64_t) mem0[i] - (int64_t) fr) >> 20);
+                    mem0[i] = fr;
+                }
+            if (what) std::fprintf(stderr, "[nemochonk] took %-22s%s MiB\n", what, line.c_str());
+        };
+        took(nullptr);
         for (size_t si = 0; si < place_.stages.size(); ++si) {
             const NcStage& ps = place_.stages[si];
             const ScratchShape sh = stage_shape(g, ps.b0, ps.b1, si + 1 == place_.stages.size(),
@@ -370,6 +400,7 @@ sm::Status NcModel::bind(const BindInput& in) {
                     hv.push_back(std::make_unique<NcHandoff>(ps.handoff, ps.dev, nx.member_dev(r)));
             }
         }
+        took("walk scratch");
         int up_rt = stage_first_.empty() ? 0 : stage_first_.back();   // the member runtime the uploads count to
 
         w_ = std::make_unique<Weights>();
@@ -613,11 +644,11 @@ sm::Status NcModel::bind(const BindInput& in) {
             // stage's rank 0 - the group's vocab split is glm_tp_vocab_rows' shape, a later step)
             if (ns > 1 && head_split_on(ht.type, hin) && tp_w_ == 1) {
                 const size_t rb = moe::row_bytes(ht.type, (size_t) hin);
-                for (int si = 0; si < ns; ++si) {
+                for (int si = head_first(ns); si < ns; ++si) {
                     Weights::HeadPart hp;
                     hp.dev = place_.stages[(size_t) si].dev;
-                    hp.row0 = hout * si / ns;
-                    const int64_t r1 = hout * (si + 1) / ns;
+                    hp.row0 = head_row(hout, si, ns);
+                    const int64_t r1 = head_row(hout, si + 1, ns);
                     dev::OnDevice ond(hp.dev);
                     hp.m.type = ht.type;
                     hp.m.in = hin;
@@ -646,6 +677,15 @@ sm::Status NcModel::bind(const BindInput& in) {
             } else {
                 W.head = mat("output.weight");
             }
+            if (const std::vector<int32_t>& dv = draft_vocab(hout); mtp_on_ && !dv.empty()) {
+                const size_t rb = moe::row_bytes(ht.type, (size_t) hin);
+                std::vector<uint8_t> rows(dv.size() * rb);
+                for (size_t i = 0; i < dv.size(); ++i)
+                    std::memcpy(&rows[i * rb], static_cast<const uint8_t*>(file.tensor_data(ht)) + (size_t) dv[i] * rb, rb);
+                W.bufs.push_back(dev::upload(rows.data(), rows.size()));
+                W.draft_head = {W.bufs.back().as<const uint8_t>(), ht.type, hin, (int64_t) dv.size()};
+                stages_[(size_t) stage_first_.back()].weights += W.bufs.back().size();
+            }
             W.head_read = vec("hc_head_read.weight");
             W.out_norm = vec("output_norm.weight");
         }
@@ -656,6 +696,20 @@ sm::Status NcModel::bind(const BindInput& in) {
             stages_[rt].ones = put(W.host.emplace_back((size_t) geo_.S, 1.0f));
         }
 
+        {   // the speed switches: named by the environment, else by what the cards are
+            std::vector<int> devs;
+            for (const NcStage& st : place_.stages)
+                for (int r = 0; r < st.n_members(); ++r) devs.push_back(st.member_dev(r));
+            dev::settle(devs);
+            ops::moe_picks_install();
+            const dev::Switches& s = dev::switches();
+            const char* q = std::getenv("NEMOCHONK_MMVQ");
+            if (dev::on_device())
+                std::fprintf(stderr, "[nemochonk] speed paths (NEMOCHONK_*): STEP %s, PICKS %d, MOE_READ %d, GDP_SCAN %d, READ_TC %d, "
+                             "MMVQ %d, EP %d, FUSE_QUANT %d, FUSE_NORM %d\n", s.step <= 0 ? "0" : s.step == 1 ? "eager" : "recorded",
+                             s.picks, s.moe_read, s.gdp_scan, s.read_tc, !(q && q[0] == '0'), (int) ep_on(),
+                             (int) k::fuse_quant_on(), (int) k::fuse_norm_on());
+        }
         const size_t max_T = (size_t) std::max(opt_.max_chunk, opt_.max_rows * opt_.max_width);
         int n_gdp = 0, n_attn = 0;
         W.blk.resize(g.blocks.size());
@@ -935,7 +989,11 @@ sm::Status NcModel::bind(const BindInput& in) {
                             if (tpw == 2) far_card = ps.member_dev(1);
                         } else {
                             const int fsm = pair_partner(place_, sb);
-                            if (fsm >= 0) far_card = place_.stages[(size_t) fsm].dev;
+                            if (fsm >= 0) {
+                                far_card = place_.stages[(size_t) fsm].dev;
+                                // (the count the placement booked; the half keeps the byte cap from losing one)
+                                el.far_part = (ep_far_count(place_, costs_, sb, (int) el.n) + 0.5) / (double) el.n;
+                            }
                         }
                     }
                     if (far_card >= 0) el.far_dev = far_card;
@@ -945,8 +1003,10 @@ sm::Status NcModel::bind(const BindInput& in) {
         }
         if (n_gdp != layout_.n_gdp || n_attn + (mtp_on_ ? 1 : 0) != layout_.n_attn)
             return sm::Status::fail("nemochonk: the block walk and the state layout disagree");
+        took("dense weights");
         if (experts_) {
             experts_->build(opt_.res, cfg_.pack);
+            took("experts");
             for (size_t si = 0; si < stages_.size(); ++si) stages_[si].weights += experts_->vram_bytes(stages_[si].dev);
             // EP's work buffers for every pair EP was planned on (on or not after build: a take_back may turn it on),
             // reserved now as describe() books them (stage_ep_bytes)
@@ -956,7 +1016,14 @@ sm::Status NcModel::bind(const BindInput& in) {
                     dev::OnDevice on(el.dev);
                     ops::moe_ep_reserve(*B.moe, el.dev, el.ep_dev);
                 }
+            took("expert parallel");
+            for (const Weights::Blk& B : w_->blk)   // the reads' grouped experts, on every layer's card and its partner
+                if (dev::switches().moe_read && B.moe && B.expert_li >= 0 && experts_->layer(B.expert_li).cache) {
+                    dev::OnDevice on(experts_->layer(B.expert_li).dev);
+                    ops::moe_read_reserve(*B.moe, experts_->layer(B.expert_li).ep_dev);
+                }
         }
+        took("grouped reads");
         // the int8 MQA's workspace, reserved now on every card holding an attention block (nc_place.hpp
         // stage_buffers books it): a first long read allocates nothing past the plan.  Under a TP group every
         // member runs the mixer's attention, so every member's card reserves it (the MTP head's attention
@@ -1010,13 +1077,16 @@ sm::Status NcModel::bind(const BindInput& in) {
                                              std::to_string(rt.dev) + " is invalid");
             }
         }
+        took("attention workspace");
         if (mtp_on_) drafter_ = std::make_unique<NcDrafter>(*this);
         for (size_t si = 0; si < stages_.size(); ++si) {   // the kernels' scratch, fixed from here on
             StageRt& st = stages_[si];
             st.ks.rows = (int64_t) max_T;
+            st.ks.native = costs_.native_rows;
             st.kscratch = ops::nc_kernel_scratch_bytes(st.dev, st.ks);
         }
         reserve_kernel_scratch();
+        took("kernel scratch");
         bound_ = true;
         return {};
     } catch (const std::exception& e) {
@@ -1026,15 +1096,38 @@ sm::Status NcModel::bind(const BindInput& in) {
 }
 
 // ------------------------------------------------------------------------------------------------- helpers
+NcModel::EmbSlot& NcModel::pin_slot(size_t bytes) {
+    const int d = dev::current_device();
+    if (d < 0 || d >= 16) throw std::runtime_error("nemochonk: card index past the pinned slots");
+    EmbSlot& sl = emb_slot_[d][(emb_next_[d]++ & 0x7fffffff) % kEmbSlots];
+    if (sl.used) dev::event_host_wait(sl.ev);
+    sl.used = false;
+    if (sl.bytes < bytes) {
+        dev::free_pinned(sl.pin);
+        sl.pin = nullptr, sl.bytes = 0;
+        sl.pin = dev::host_pinned(bytes);
+        sl.bytes = bytes;
+    }
+    if (!sl.ev) sl.ev = dev::event_new(d);
+    return sl;
+}
+void NcModel::pin_send(EmbSlot& s, void* dst, size_t bytes) {
+    dev::h2d_async(dst, s.pin, bytes, nullptr);
+    dev::event_record(s.ev);
+    s.used = true;
+}
+
 void NcModel::embed(const int32_t* tokens, int64_t n, float* out) {
     const int64_t E = geo_.E;
-    std::vector<float> h((size_t) (n * E));
+    const size_t bytes = (size_t) (n * E) * sizeof(float);
+    EmbSlot& sl = pin_slot(bytes);
+    float* const h = static_cast<float*>(sl.pin);
     for (int64_t t = 0; t < n; ++t) {
         const int32_t id = tokens[t];
         if (id < 0 || id >= geo_.V) throw std::runtime_error("nemochonk: token id " + std::to_string(id) + " outside the vocabulary");
-        moe::decode_row(w_->emb_type, w_->emb + (size_t) id * w_->emb_row, (size_t) E, h.data() + t * E);
+        moe::decode_row(w_->emb_type, w_->emb + (size_t) id * w_->emb_row, (size_t) E, h + t * E);
     }
-    dev::h2d(out, h.data(), h.size() * sizeof(float));
+    pin_send(sl, out, bytes);
 }
 
 // Bind one row and bring its recurrent parts to `pos` (nc_model.hpp's contract).
@@ -1148,6 +1241,9 @@ bool gdp_fused_env_off() {
     return off;
 }
 }  // namespace
+
+// kernels/gdp_scan.cu's recurrence for the reads and the steps (NEMOCHONK_GDP_SCAN=0: the chunked scan / the step loop)
+static bool gdp_scan_on() { return dev::on_device() && dev::switches().gdp_scan != 0; }
 
 // R2's fused decode chain's effective answer (gdp_layer's `fused`, and speed-int-141's graph key): the option's
 // arm or the env's, vetoed by the env's off - one place, so the key and the step cannot drift
@@ -1299,16 +1395,18 @@ void NcModel::gdp_layer(int blk, int rank, const float* cur, float* y, std::vect
     // the chunked scan when it runs; it declines (shape, tier, no workspace) without writing o or the state.
     // (a TP member runs the token steps for now - the chunk scan's workspace is booked at the whole head
     // count; the per-head recurrence makes the members' shares exact either way)
-    const bool chunked = tpw == 1 && !window && R == 1 && T > 1 && opt_.gdp_chunk && chunk_shape &&
+    const bool scan = gdp_scan_on() && (!window || replay || R == 1);   // (kernels/gdp_scan.cu: a warp a state column)
+    const bool chunked = !scan && tpw == 1 && !window && R == 1 && T > 1 && opt_.gdp_chunk && chunk_shape &&
                          k::gdp_chunk_prefill(bstate, q, kk, vv, gg, beta, o, s, 1, T,
                                               opt_.gdp_tier >= 0 ? (k::GdpChunkTier) opt_.gdp_tier
                                                                  : k::gdp_chunk_path(),
                                               nullptr);
     if (!chunked) {
-        bool step_done = false;
+        bool step_done = scan && k::gdp_scan(bstate, q, kk, vv, gg, beta, o, s, R, w,
+                                             window && !replay ? rows[0].v.gdp[(size_t) gi].win : nullptr, (int64_t) slot);
         // the replay arm's window keeps the plain step loop below (the fused step's window state slots are
         // the staged scan inputs' home - the fused step would overwrite them)
-        if (fused && !replay && (!window || R == 1))
+        if (!step_done && fused && !replay && (!window || R == 1))
             step_done = k::gdp_step_fused(bstate, q, kk, vv, gg, beta, o, s, R, w, nullptr, 0,
                                           (window && R == 1) ? rows[(size_t) 0].v.gdp[(size_t) gi].win
                                                              : nullptr,
@@ -1361,6 +1459,7 @@ void NcModel::gdp_layer(int blk, int rank, const float* cur, float* y, std::vect
 
 // --------------------------------------------------------------------------------------------- the DSA layer
 // rows[i] covers tokens [off, off + n) of cur at store cells [pos, pos + n) of attention slot a.
+// y null: the tokens' keys and K/V go into the stores, nothing else.
 void NcModel::attn_layer(int blk, int rank, const float* cur, float* y, const std::vector<Row>& rows, int T,
                          bool mtp_cells) {
     const Weights::Blk& B = w_->blk[(size_t) blk];
@@ -1382,7 +1481,11 @@ void NcModel::attn_layer(int blk, int rank, const float* cur, float* y, const st
     float* o = f(A_O, (size_t) T * nh * hd);
     int* picks = static_cast<int*>(raw(A_PICKS, (size_t) T * topk * sizeof(int)));
     float* margin = f(A_MARGIN, (size_t) T);
-    {
+    const bool store_only = !y;
+    if (store_only && !B.sp_in) {
+        const ops::MatOut outs[3] = {{&M.kk, kk, 0}, {&M.v, vv, 0}, {&M.ik, ik0, 0}};
+        ops::matmul_multi(outs, 3, cur, T);
+    } else {
         if (B.sp_in) {
             float* const ys[5] = {q, kk, vv, ik0, iw};
             const int64_t ld[5] = {0, 0, 0, 0, 0};
@@ -1392,10 +1495,14 @@ void NcModel::attn_layer(int blk, int rank, const float* cur, float* y, const st
             ops::matmul_multi(outs, 5, cur, T);
         }
     }
-    ops::layer_norm_rows(ik0, M.kn_w, M.kn_b, ik, T, idim, geo_.dsa_eps);
-    ops::layer_norm_rows(cur, M.qn_w, M.qn_b, xq, T, E, geo_.dsa_eps);
-    ops::matmul(M.iq, xq, iq, T);
-    ops::scale(iw, (float) (1.0 / std::sqrt((double) idim * (double) ih)), (int64_t) T * ih);
+    // the k norm inside the key store below (the f32 store reads the norm's own output)
+    const bool kn_fused = k::fuse_norm_on() && !L.f32_keys;
+    if (!kn_fused) ops::layer_norm_rows(ik0, M.kn_w, M.kn_b, ik, T, idim, geo_.dsa_eps);
+    if (!store_only) {
+        ops::layer_norm_rows(cur, M.qn_w, M.qn_b, xq, T, E, geo_.dsa_eps);
+        ops::matmul(M.iq, xq, iq, T);
+        ops::scale(iw, (float) (1.0 / std::sqrt((double) idim * (double) ih)), (int64_t) T * ih);
+    }
 
     mqa::Config mc;
     mc.heads = nh;
@@ -1423,9 +1530,13 @@ void NcModel::attn_layer(int blk, int rank, const float* cur, float* y, const st
         if (L.f32_keys)
             dev::d2d(static_cast<float*>(st.keys) + (size_t) n0 * idim, ik + (size_t) off * idim,
                      (size_t) n * idim * 4);
+        else if (kn_fused)
+            ops::key_store_ln(static_cast<std::int8_t*>(st.keys) + (size_t) n0 * idim, st.scales + n0,
+                              ik0 + (size_t) off * idim, M.kn_w, M.kn_b, geo_.dsa_eps, n, idim);
         else
             ops::key_store(static_cast<std::int8_t*>(st.keys) + (size_t) n0 * idim, st.scales + n0,
                            ik + (size_t) off * idim, n, idim);
+        if (store_only) continue;
         const int64_t total = (int64_t) n0 + n;
         const int tile = (int) std::max<int64_t>(1, std::min<int64_t>(n, opt_.score_budget / std::max<int64_t>(1, total)));
         for (int t0 = 0; t0 < n; t0 += tile) {
@@ -1462,6 +1573,7 @@ void NcModel::attn_layer(int blk, int rank, const float* cur, float* y, const st
             host_tier_attn(st, q + (size_t) off * nh * hd, picks + (size_t) off * topk, n0, n, mc,
                            o + (size_t) off * nh * hd);
     }
+    if (store_only) return;
     if (B.sp_o) {
         float* const ys[1] = {y};
         const int64_t ld[1] = {0};
@@ -1471,59 +1583,76 @@ void NcModel::attn_layer(int blk, int rank, const float* cur, float* y, const st
     }
 }
 
-// N1.4: the picks' rows of a tiered kv part gathered into one compact buffer a tile of tokens - the host tier's
-// rows staged from host memory, the VRAM window's gathered on the card - the picks renumbered into it, and the
-// same attention over it: the same rows in the same pick order, so the same bits as the all-VRAM part.
+// N1.4: the picks' rows of a tiered kv part gathered into one compact buffer a tile of tokens, each row once however
+// many of the tile's tokens picked it - the host tier's rows staged from host memory at the front, the VRAM window's
+// gathered on the card at the back - the picks renumbered into it, and the same attention over it: the same rows in
+// the same pick order, so the same bits as the all-VRAM part.  A tile ends where the buffer is full.
 void NcModel::host_tier_attn(const AttnSlot& st, const float* q, const int* picks, int n0, int n, const mqa::Config& mc,
                              float* o) {
     const size_t kv_row = layout_.kv_row();
     const int topk = mc.topk, hd = geo_.hd, nh = mc.heads;   // (the member's query heads under a TP group)
-    const int ht = (int) (stages_[(size_t) cur_].plan.cap[A_HMAP] / (sizeof(int) * (size_t) topk));
-    char* rows = static_cast<char*>(raw(A_HROWS, (size_t) ht * topk * kv_row));
-    int* map_d = static_cast<int*>(raw(A_HMAP, (size_t) ht * topk * sizeof(int)));
-    int* pairs_d = static_cast<int*>(raw(A_HSTAGE, (size_t) ht * topk * 2 * sizeof(int)));
-    std::vector<int>& pk = ht_picks_;
-    std::vector<int>& map = ht_map_;
-    std::vector<int>& pairs = ht_pairs_;
+    const ScratchPlan& sp = stages_[(size_t) cur_].plan;
+    const int cap = (int) (sp.cap[A_HROWS] / kv_row), tmax = (int) (sp.cap[A_HMAP] / (sizeof(int) * (size_t) topk));
+    char* rows = static_cast<char*>(raw(A_HROWS, (size_t) cap * kv_row));
+    int* map_d = static_cast<int*>(raw(A_HMAP, (size_t) tmax * topk * sizeof(int)));
+    int* pairs_d = static_cast<int*>(raw(A_HSTAGE, (size_t) cap * 2 * sizeof(int)));
+    std::vector<int>&pk = ht_picks_, &map = ht_map_, &pairs = ht_pairs_, &slot = ht_slot_, &seen = ht_seen_;
     std::vector<char>& stage = ht_stage_;
     const char* host = static_cast<const char*>(st.kv_host);
-    for (int t0 = 0; t0 < n; t0 += ht) {
-        const int tt = std::min(ht, n - t0);
-        pk.resize((size_t) tt * topk);
-        dev::d2h(pk.data(), picks + (size_t) t0 * topk, pk.size() * sizeof(int));
-        map.assign((size_t) tt * topk, 0);
+    pk.resize((size_t) n * topk);
+    dev::d2h(pk.data(), picks, pk.size() * sizeof(int));
+    if (slot.size() < (size_t) (n0 + n)) slot.resize((size_t) (n0 + n), -1);   // position -> its compact row, -1 none
+    stage.resize((size_t) cap * kv_row);
+    for (int t0 = 0; t0 < n;) {
+        map.assign((size_t) std::min(tmax, n - t0) * topk, 0);
         pairs.clear();
-        stage.resize((size_t) tt * topk * kv_row);
-        bool any_host = false;
-        for (int t = 0; t < tt; ++t) {
-            const int np = std::min(n0 + t0 + t + 1, topk);
-            for (int i = 0; i < np; ++i) {
-                const int j = t * topk + i, p = pk[(size_t) j];
-                map[(size_t) j] = j;
-                if (p < st.split) {
-                    std::memcpy(stage.data() + (size_t) j * kv_row, host + (size_t) p * kv_row, kv_row);
-                    any_host = true;
-                } else {
-                    pairs.push_back(j);
-                    pairs.push_back((int) (p - st.split));
+        seen.clear();
+        int tt = 0, nhost = 0, nwin = 0;
+        for (; tt < tmax && t0 + tt < n; ++tt) {
+            const int np = std::min(n0 + t0 + tt + 1, topk);
+            const size_t before = seen.size();
+            const int* const p = pk.data() + (size_t) (t0 + tt) * topk;
+            int i = 0;
+            for (; i < np; ++i) {
+                int& s = slot[(size_t) p[i]];
+                if (s < 0) {
+                    if (nhost + nwin == cap) break;
+                    s = p[i] < st.split ? nhost++ : cap - 1 - nwin++;
+                    seen.push_back(p[i]);
                 }
+                map[(size_t) tt * topk + i] = s;
             }
+            if (i == np) continue;
+            for (size_t u = before; u < seen.size(); ++u) {   // the next tile's token: its new rows out again
+                (seen[u] < st.split ? nhost : nwin)--;
+                slot[(size_t) seen[u]] = -1;
+            }
+            seen.resize(before);
+            break;
         }
-        if (any_host) dev::h2d(rows, stage.data(), stage.size());
-        if (!pairs.empty()) {
+        for (int p : seen) {
+            int& s = slot[(size_t) p];
+            if (p < st.split) std::memcpy(stage.data() + (size_t) s * kv_row, host + (size_t) p * kv_row, kv_row);
+            else pairs.push_back(s), pairs.push_back((int) (p - st.split));
+            s = -1;
+        }
+        if (nhost) dev::h2d(rows, stage.data(), (size_t) nhost * kv_row);
+        if (nwin) {
             dev::h2d(pairs_d, pairs.data(), pairs.size() * sizeof(int));
-            ops::gather_rows(rows, st.kv, kv_row, pairs_d, (int) (pairs.size() / 2));
+            ops::gather_rows(rows, st.kv, kv_row, pairs_d, nwin);
         }
-        dev::h2d(map_d, map.data(), map.size() * sizeof(int));
+        dev::h2d(map_d, map.data(), (size_t) tt * topk * sizeof(int));
         ops::mqa_i8(q + (size_t) t0 * nh * hd, reinterpret_cast<const std::int8_t*>(rows), (long long) kv_row,
                     reinterpret_cast<const float*>(rows + 2 * (size_t) hd), (long long) (kv_row / 4), map_d, n0 + t0,
-                    tt, mc, opt_.mqa_splits, o + (size_t) t0 * nh * hd);
+                    tt, mc, opt_.mqa_splits, o + (size_t) t0 * nh * hd, n);
+        t0 += tt;
     }
 }
 
 // -------------------------------------------------------------------------------------------- the MTP head
 // M entries: emb (M, E) the entries' token rows, hin (M, E) their trunk h rows; rows[i] covers entries
-// [off, off + n) at the head's store cells [pos, pos + n).  mh (M, E) = the shared head norm's rows.
+// [off, off + n) at the head's store cells [pos, pos + n).  mh (M, E) = the shared head norm's rows; null: the entries
+// only enter the head's stores.
 void NcModel::mtp_block(const float* emb, const float* hin, const std::vector<Row>& rows, int M, float* mh) {
     const Weights::Blk& B = w_->blk[(size_t) w_->mtp_blk];
     const Weights::MW& M0 = B.mem[(size_t) 0];   // the MTP block runs whole on the last stage's rank 0
@@ -1540,13 +1669,18 @@ void NcModel::mtp_block(const float* emb, const float* hin, const std::vector<Ro
     float* rout = f(MT_ROUT, (size_t) M * E);
     float* mo = f(MT_MOE, (size_t) M * E);
     float* yv = f(MT_Y, (size_t) M * E);
-    ops::rms_norm_rows(emb, B.enorm, e, M, E, eps);
-    ops::rms_norm_rows(hin, B.hnorm, hh, M, E, eps);
-    dev::copy2d(cat, 2 * E * 4, e, E * 4, E * 4, M);
-    dev::copy2d(cat + E, 2 * E * 4, hh, E * 4, E * 4, M);
+    if (k::fuse_norm_on())
+        ops::mtp_entry_norms(emb, hin, B.enorm, B.hnorm, eps, cat, M, E);
+    else {
+        ops::rms_norm_rows(emb, B.enorm, e, M, E, eps);
+        ops::rms_norm_rows(hin, B.hnorm, hh, M, E, eps);
+        dev::copy2d(cat, 2 * E * 4, e, E * 4, E * 4, M);
+        dev::copy2d(cat + E, 2 * E * 4, hh, E * 4, E * 4, M);
+    }
     ops::matmul(B.eh, cat, x, M);
     ops::rms_norm_rows(x, M0.attn_norm, cur, M, E, eps);
-    attn_layer(B.index, 0, cur, att, rows, M, true);
+    attn_layer(B.index, 0, cur, mh ? att : nullptr, rows, M, true);
+    if (!mh) return;
     ops::add(res, x, att, M * E);
     ops::rms_norm_rows(res, M0.ffn_norm, cur2, M, E, eps);
     const float* routed = cur2;
@@ -1599,8 +1733,11 @@ void NcModel::mtp_entries(std::vector<Row>& rows, const int32_t* tokens, const f
         float* emb = f(MT_EMB, (size_t) M * E);
         float* hin = f(MT_HIN, (size_t) M * E);
         embed(etok.data(), M, emb);
-        for (int i = 0; i < M; ++i) dev::d2d(hin + (size_t) i * E, src[(size_t) i].p, (size_t) E * 4);
-        float* mh = f(MT_MH, (size_t) M * E);
+        for (int i = 0, n = 1; i < M; i += n, n = 1) {   // runs of neighbouring rows in one copy
+            while (i + n < M && src[(size_t) (i + n)].p == src[(size_t) i].p + (size_t) n * E) ++n;
+            dev::d2d(hin + (size_t) i * E, src[(size_t) i].p, (size_t) n * E * 4);
+        }
+        float* mh = mtp_logits ? f(MT_MH, (size_t) M * E) : nullptr;
         mtp_block(emb, hin, mrows, M, mh);
         if (mtp_logits) {   // tiles of the planned logits rows (a 262K-wide row is 1 MB)
             const int lt = (int) stages_[(size_t) cur_].plan.cap[MT_LOG] / (int) (geo_.V * 4);
@@ -1617,8 +1754,7 @@ void NcModel::mtp_entries(std::vector<Row>& rows, const int32_t* tokens, const f
         Meta& m = *r.v.meta;
         if (window) {
             dev::d2d(r.v.mtp_h + E, r.v.mtp_h, (size_t) E * 4);
-            for (int j = 1; j <= r.n; ++j)
-                dev::d2d(r.v.mtp_h + (size_t) (1 + j) * E, h + (size_t) (r.off + j - 1) * E, (size_t) E * 4);
+            dev::d2d(r.v.mtp_h + (size_t) 2 * E, h + (size_t) r.off * E, (size_t) r.n * E * 4);
             m.has_pend_win0 = m.has_pend;
         }
         dev::d2d(r.v.mtp_h, h + (size_t) (r.off + r.n - 1) * E, (size_t) E * 4);
@@ -1701,9 +1837,10 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
     j.stream_tab = nullptr;
     j.on_card = false;
     // QFN's step: routing on the card, no host round trip, when every expert of the layer is in VRAM (any T)
-    if (dev::on_device() && ops::moe_routes_on_card() && !tap_ && experts_->layer(B.expert_li).cache &&
+    if (dev::on_device() && ops::moe_routes_on_card() && !tap_ && !dev::switches().count_use && experts_->layer(B.expert_li).cache &&
         experts_->layer_resident(B.expert_li)) {
-        ops::moe_front(*B.moe, sh, (size_t) T, nullptr, nullptr);
+        if (ops::moe_read_ready(*B.moe, (size_t) T)) ops::moe_read_front(*B.moe, sh, (size_t) T);
+        else ops::moe_front(*B.moe, sh, (size_t) T, nullptr, nullptr);
         j.on_card = true;
         j.any_lane = false;
         return;
@@ -1883,6 +2020,7 @@ void NcModel::moe_finish(int blk, const float* fin, int T, float* y, MoeJob& j) 
     if (j.err) std::rethrow_exception(j.err);
     const int li = B.expert_li;
     auto experts = [&] {
+        dev::mark("experts");
         if (experts_->ep(li))
             ops::moe_experts_ep(*B.moe, (size_t) T, experts_->up_tab(li), experts_->down_tab(li),
                                 experts_->layer(li).dev, experts_->layer(li).far_dev, experts_->far_up_tab(li),
@@ -1890,8 +2028,21 @@ void NcModel::moe_finish(int blk, const float* fin, int T, float* y, MoeJob& j) 
         else
             ops::moe_experts(*B.moe, (size_t) T, experts_->up_tab(li), experts_->down_tab(li));
     };
+    if ((j.on_card || j.stream_tab) && ops::moe_read_ready(*B.moe, (size_t) T)) {
+        const NcExperts::Layer& EL = experts_->layer(li);
+        if (j.stream_tab)
+            ops::moe_read_finish(*B.moe, fin, (size_t) T, y, j.stream_tab, j.stream_tab + EL.n, -1, nullptr, nullptr);
+        else if (experts_->ep(li))
+            ops::moe_read_finish(*B.moe, fin, (size_t) T, y, experts_->up_tab(li), experts_->down_tab(li), EL.far_dev,
+                                 experts_->far_up_tab(li), experts_->far_down_tab(li));
+        else
+            ops::moe_read_finish(*B.moe, fin, (size_t) T, y, experts_->up_tab(li), experts_->down_tab(li), -1, nullptr,
+                                 nullptr);
+        return;
+    }
     if (j.on_card) {
         experts();
+        dev::mark("shared expert + sum");
         ops::moe_back(*B.moe, fin, (size_t) T, y);
         return;
     }
@@ -2183,6 +2334,27 @@ float* NcModel::replay_o(int dev) {
     return gdp_o_[seat].as<float>();
 }
 
+const std::vector<int32_t>& NcModel::draft_vocab(int64_t vocab) {
+    static const std::vector<int32_t> ids = [&] {
+        std::vector<int32_t> v;
+        const char* p = std::getenv("NEMOCHONK_DRAFT_VOCAB");
+        if (!p || !*p) return v;
+        std::ifstream in(p, std::ios::binary);
+        const std::string raw((std::istreambuf_iterator<char>(in)), {});
+        std::string err;
+        v.resize(raw.size() / 4);
+        std::memcpy(v.data(), raw.data(), v.size() * 4);
+        if (raw.empty() || raw.size() % 4) err = "not a file of int32 ids";
+        else mtp::validate_draft_vocab(v.data(), (int64_t) v.size(), vocab, err);
+        if (!err.empty()) v.clear(), std::fprintf(stderr, "[nemochonk] draft vocabulary %s: %s; drafts use the whole head\n", p, err.c_str());
+        else std::fprintf(stderr, "[nemochonk] drafts are picked from %zu tokens (%s)\n", v.size(), p);
+        return v;
+    }();
+    return ids;
+}
+uint64_t NcModel::draft_vocab_bytes(uint32_t head_type, int64_t head_in, int64_t vocab) {
+    return (uint64_t) draft_vocab(vocab).size() * moe::row_bytes(head_type, (size_t) head_in);
+}
 bool NcModel::head_split_on(uint32_t head_type, int64_t head_in) {
     // the split head's rows are gathered whole by row_bytes (the head_parts upload): the same question as
     // the row cut's (moe::rows_cut_ok, PLAN-nc-tp-col-cut) - the type has rows and the row's width a whole
@@ -2263,10 +2435,21 @@ void NcModel::head_into(const float* h, float* out, int n) {
 }
 
 // ----------------------------------------------------------------------------------------------- the calls
+int NcModel::read_pass() const {
+    const int step = std::max(1, opt_.max_chunk);
+    if (step <= (int) moe::kPickRows) return step;
+    if (dev::switches().count_use) return (int) moe::kPickRows;
+    for (const Weights::Blk& B : w_->blk)   // the per-pick path's buffers hold kPickRows
+        if (B.moe && !(B.expert_li >= 0 && experts_->layer(B.expert_li).cache && experts_->layer_resident(B.expert_li) &&
+                       ops::moe_read_ready(*B.moe, (size_t) step)))
+            return (int) moe::kPickRows;
+    return step;
+}
 sm::Status NcModel::prefill(const sm::SeqView& row, std::span<const int32_t> chunk, sm::ReadCtx& ctx) {
     if (!bound_) return sm::Status::fail("nemochonk: prefill before bind");
     if (chunk.empty()) return {};
     try {
+        step_tails();
         stage_scratch(&ctx.scratch);
         // host-pictures-141 step 2: the read's picture rows (absolute positions) for the pass's splice;
         // cleared when the read ends, so a decode or a draft never sees them
@@ -2275,7 +2458,7 @@ sm::Status NcModel::prefill(const sm::SeqView& row, std::span<const int32_t> chu
             std::span<const sm::PictureRows>* pics;
             ~ClearPics() { *pics = {}; }
         } clear_pics{&pics_};
-        const int step = std::max(1, opt_.max_chunk);
+        const int step = read_pass();
         for (size_t done = 0; done < chunk.size(); done += (size_t) step) {
             const int n = (int) std::min(chunk.size() - done, (size_t) step);
             std::vector<Row> rows(1);
@@ -2284,10 +2467,17 @@ sm::Status NcModel::prefill(const sm::SeqView& row, std::span<const int32_t> chu
             sm::Status st = begin(rows[0], sv, n);
             if (!st.ok) return st;
             rows[0].off = 0;
+            void*& pe = pass_ev_[passes_ % kReadPasses];
+            if (pe) dev::event_host_wait(pe);
             pass(rows, chunk.data() + done, n, false, nullptr, false, nullptr);
+            if (!pe) pe = dev::event_new(dev::current_device());
+            dev::event_record(pe);   // (pass() ends on the head's card)
+            ++passes_;
             if (done + (size_t) n == chunk.size() && ctx.logits && ctx.logits->rows)
                 head_into(f(S_H, 0) + (size_t) (n - 1) * geo_.E, const_cast<float*>(ctx.logits->rows), 1);
         }
+        // beside chats that decode the host sizes the next chunk by this call's time: the passes end within it
+        if (std::exchange(stepped_, false)) dev::event_host_wait(pass_ev_[(passes_ - 1) % kReadPasses]);
         return {};
     } catch (const std::exception& e) {
         return sm::Status::fail(std::string("nemochonk prefill: ") + e.what());
@@ -2302,7 +2492,7 @@ sm::Status NcModel::prefill_logits(const sm::SeqView& row, std::span<const int32
     if (mtp_logits) mtp_logits->clear();
     try {
         stage_scratch(nullptr);
-        const int step = std::max(1, opt_.max_chunk);
+        const int step = read_pass();
         const int64_t V = geo_.V;
         for (size_t done = 0; done < chunk.size(); done += (size_t) step) {
             const int n = (int) std::min(chunk.size() - done, (size_t) step);
@@ -2369,12 +2559,22 @@ bool NcModel::can_capture(int T, int width) const {
     return false;
 }
 
+#include "nemochonk/model/nc_step.inc"
+
 sm::Status NcModel::decode(const sm::Step& step, sm::StepOut& out) {
     if (!bound_) return sm::Status::fail("nemochonk: decode before bind");
     const int R = step.shape.rows, w = step.shape.width;
     if (R <= 0 || w <= 0) return sm::Status::fail("nemochonk: an empty step shape");
     if ((int) step.rows.size() != R || step.tokens.size() != (size_t) R * w)
         return sm::Status::fail("nemochonk: the step's rows / tokens do not match its shape");
+    stepped_ = true;
+    struct InStep {   // the picks from here on are a step's
+        bool* p;
+        ~InStep() {
+            if (p) *p = false;
+        }
+    } in{experts_ ? &experts_->in_step : nullptr};
+    if (in.p) *in.p = true;
     const bool window = layout_.windows && w > 1;
     if (window && w > layout_.max_window)
         return sm::Status::fail("nemochonk: a step " + std::to_string(w) + " tokens wide; the verify window holds " +
@@ -2385,6 +2585,16 @@ sm::Status NcModel::decode(const sm::Step& step, sm::StepOut& out) {
     try {
         stage_scratch(&step.scratch);
         std::set<uint64_t> seen;
+        for (const sm::SeqView& r : step.rows)
+            if (!seen.insert(r.conv).second) return sm::Status::fail("nemochonk: one conversation twice in a step");
+        seen.clear();
+        std::vector<Row> srows((size_t) R);
+        step_tails();
+        if (lw.width == w && step_begin(step, srows)) {
+            step_head(0, srows, step.tokens.data(), R, w, const_cast<float*>(lw.rows));
+            step_tails();
+            return finish(0);
+        }
         std::vector<Row> rows((size_t) R);
         for (int r = 0; r < R; ++r) {
             if (!seen.insert(step.rows[(size_t) r].conv).second)
@@ -2491,6 +2701,93 @@ sm::Status NcModel::draft(const sm::SeqView& row, int32_t anchor, int depth, std
     }
 }
 
+sm::Status NcModel::draft_rows(std::span<const sm::spec::DraftReq> reqs, int max_depth, int stride,
+                               std::span<int32_t> tokens, std::span<float> q, std::span<int> n) {
+    if (!bound_ || !mtp_on_) return sm::Status::fail("nemochonk: no MTP head bound");
+    if (n.size() < reqs.size() || tokens.size() < reqs.size() * (size_t) stride ||
+        (!q.empty() && q.size() < reqs.size() * (size_t) stride))
+        return sm::Status::fail("nemochonk: the draft output's buffers are smaller than the requests");
+    try {
+        stage_scratch(nullptr);
+        to_stage((int) place_.stages.size() - 1);
+        const int64_t E = geo_.E, V = geo_.V;
+        const ops::Mat& dh = w_->draft_head;
+        struct Chain {
+            Row row;
+            const float* h = nullptr;
+            int32_t tok = 0;
+            int depth = 0;
+            size_t req = 0;
+        };
+        std::vector<Chain> live;
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            n[i] = 0;
+            const sm::SeqView& sv = reqs[i].row;
+            Chain c;
+            const sm::Status st = bind_view(layout_, sv.kv, c.row.v, &part_devs_);
+            if (!st.ok) return st;
+            const Meta& m = *c.row.v.meta;   // (the pending row: see draft())
+            if (sv.pos < 1) continue;
+            if (sv.pos == m.len && m.has_pend) c.h = c.row.v.mtp_h;
+            else if (m.win_n > 0 && sv.pos >= m.win_base && sv.pos < m.win_base + m.win_n && m.win_base + m.win_n == m.len &&
+                     (sv.pos > m.win_base || m.has_pend_win0))
+                c.h = c.row.v.mtp_h + (size_t) (1 + sv.pos - m.win_base) * E;
+            if (!c.h) continue;
+            const AttnSlot& ms = c.row.v.attn[(size_t) w_->blk[(size_t) w_->mtp_blk].slot];
+            c.depth = (int) std::min<int64_t>({(int64_t) reqs[i].max_drafts, (int64_t) max_depth, (int64_t) stride,
+                                               ms.cells - (sv.pos - 1)});
+            c.tok = reqs[i].anchor, c.req = i, c.row.pos = sv.pos - 1, c.row.n = 1;
+            if (c.depth > 0) live.push_back(std::move(c));
+        }
+        const int lt = std::max(1, (int) (stages_[(size_t) cur_].plan.cap[MT_LOG] / (size_t) (V * 4)));
+        for (int d = 0; !live.empty(); ++d) {
+            const int M = (int) live.size();
+            float *hin = f(MT_HIN, (size_t) (M * E)), *emb = f(MT_EMB, (size_t) (M * E)), *mh = f(MT_MH, (size_t) (M * E));
+            std::vector<int32_t> tk((size_t) M);
+            std::vector<Row> rows((size_t) M);
+            for (int i = 0; i < M; ++i) {   // (a chain's place only moves down: its own row of mh is read before the pass)
+                Chain& c = live[(size_t) i];
+                dev::d2d(hin + (size_t) i * E, c.h, (size_t) E * 4);
+                tk[(size_t) i] = c.tok;
+                rows[(size_t) i] = c.row;
+                rows[(size_t) i].off = i;
+                rows[(size_t) i].pos += d;
+            }
+            embed(tk.data(), M, emb);
+            mtp_block(emb, hin, rows, M, mh);
+            const size_t cap = (size_t) std::max(M, opt_.max_rows);
+            if (draft_out_.size() < cap * 8) draft_out_ = dev::Buf(cap * 8);
+            int32_t* idx = draft_out_.as<int32_t>();
+            float* pr = draft_out_.as<float>() + cap;
+            for (int i0 = 0; i0 < M; i0 += lt) {
+                const int nn = std::min(lt, M - i0);
+                float* lg = f(MT_LOG, (size_t) nn * V);
+                if (dh.w) ops::matmul(dh, mh + (size_t) i0 * E, lg, nn);
+                else head_mm(mh + (size_t) i0 * E, lg, nn);
+                ops::argmax_prob_rows(lg, dh.w ? dh.out : V, nn, idx + i0, pr + i0);
+            }
+            std::vector<int32_t> back(2 * cap);
+            dev::d2h(back.data(), draft_out_.get(), cap * 8);
+            std::vector<Chain> next;
+            for (int i = 0; i < M; ++i) {
+                Chain& c = live[(size_t) i];
+                const size_t at = c.req * (size_t) stride + (size_t) d;
+                float p = 0;
+                std::memcpy(&p, &back[cap + (size_t) i], 4);
+                tokens[at] = c.tok = dh.w ? draft_vocab(V)[(size_t) back[(size_t) i]] : back[(size_t) i];
+                if (!q.empty()) q[at] = p;
+                n[c.req] = d + 1;
+                c.h = mh + (size_t) i * E;
+                if (d + 1 < c.depth) next.push_back(std::move(c));
+            }
+            live = std::move(next);
+        }
+        return {};
+    } catch (const std::exception& e) {
+        return sm::Status::fail(std::string("nemochonk draft: ") + e.what());
+    }
+}
+
 // ------------------------------------------------------------------------------------------- the registry
 sm::ModelSpec describe_config(const sm::ModelConfig& cfg) { return describe(cfg); }
 // The host's sized expert cache (ModelConfig::cache_slots, one entry per cfg.devices entry; -1 every slot): a
@@ -2505,7 +2802,9 @@ NcOptions options_of(const sm::ModelConfig& cfg) {
             // (the pool's last chunk holds only the cap's slots: any count)
             o.res.vram_per_card.emplace_back(cfg.devices[i], cfg.cache_slots[i]);
         }
-    if (partial) {
+    // (on a card always, with every expert there too: expert parallel, the grouped reads and the prepared steps
+    // take the experts through its tables)
+    if (partial || dev::on_device() || (cfg.devices.size() > 1 && NcModel::ep_on()) || dev::switches().count_use) {
         o.residency = true;
         o.res.stream_cap = kStreamCap;
         for (size_t i = 0; i < cfg.stream_width.size() && i < cfg.devices.size(); ++i)
@@ -2525,6 +2824,7 @@ std::unique_ptr<sm::Model> make_model(const sm::ModelConfig& cfg) {
 }
 
 void NcModel::quiet() {
+    step_tails();
     // the residency's quiet point: the hottest misses into the coldest slots.  A refill that swapped changes which
     // experts are resident, so a layer may move between the on-card and the lane path - the captured graphs (when
     // capture is on) are stale and re-capture on the next step (PLAN-nc-speed-graphs step 3).
@@ -2546,9 +2846,10 @@ int64_t NcModel::stream_cap(int dev) const {
 }
 
 uint64_t NcModel::give_way(int dev, uint64_t bytes) {
+    step_tails();
     const size_t sb = experts_ ? experts_->slot_bytes(dev) : 0;
     if (!sb) return 0;
-    const uint64_t booked = sb + (2ull << 20) / kExpertChunk;
+    const uint64_t booked = slot_booked(sb);
     std::pair<int, int64_t>* sw = nullptr;
     for (auto& x : stream_w_)
         if (x.first == dev) sw = &x;
@@ -2572,9 +2873,10 @@ uint64_t NcModel::give_way(int dev, uint64_t bytes) {
 // the given chunks back (take_vram; quiet()'s refill fills them, a bounded number a call), and the stage narrows
 // again to what the card is still short (its buffers released, regrown on the next read that streams)
 uint64_t NcModel::take_back(int dev, uint64_t bytes) {
+    step_tails();
     const size_t sb = experts_ ? experts_->slot_bytes(dev) : 0;
     if (!sb) return 0;
-    const uint64_t booked = sb + (2ull << 20) / kExpertChunk;
+    const uint64_t booked = slot_booked(sb);
     std::pair<int, int64_t>* sw = nullptr;
     int64_t base = -1;
     for (auto& x : stream_w_)

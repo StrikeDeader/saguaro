@@ -113,6 +113,16 @@ void layer_norm_rows(const float* x, const float* w, const float* b, float* y, i
     for (int64_t r = 0; r < rows; ++r) dsa::layer_norm(x + r * n, w, b, (int) n, eps, y + r * n);
 }
 
+void mtp_entry_norms(const float* emb, const float* hin, const float* ew, const float* hw, float eps, float* cat,
+                     int64_t rows, int64_t n) {
+    // the fused launch's host arm: each entry's two norms written straight into the concat's halves - the
+    // norms are rms_norm_rows's bits (the same mtp::mtp_rms_norm per row), the layout the two copy2d's bytes
+    for (int64_t r = 0; r < rows; ++r) {
+        mtp::mtp_rms_norm(emb + r * n, cat + r * 2 * n, ew, n, eps);
+        mtp::mtp_rms_norm(hin + r * n, cat + r * 2 * n + n, hw, n, eps);
+    }
+}
+
 void add(float* y, const float* a, const float* b, int64_t n) {
     for (int64_t i = 0; i < n; ++i) y[i] = a[i] + b[i];
 }
@@ -141,6 +151,17 @@ void key_store(std::int8_t* code, float* scale, const float* ik, int64_t rows, i
     for (int64_t r = 0; r < rows; ++r) dsa::quant_key(ik + r * dim, dim, code + r * dim, scale + r);
 }
 
+void key_store_ln(std::int8_t* code, float* scale, const float* x, const float* w, const float* b, float eps,
+                  int64_t rows, int dim) {
+    // the fused launch's host arm: each row normed then stored - the two calls' bytes (the norm's input is
+    // the raw row; on the unfused path the store reads the standalone norm's output, row for row the same)
+    std::vector<float> normed((size_t) rows * (size_t) dim);
+    for (int64_t r = 0; r < rows; ++r) {
+        dsa::layer_norm(x + r * dim, w, b, dim, eps, normed.data() + r * dim);
+        dsa::quant_key(normed.data() + r * dim, dim, code + r * dim, scale + r);
+    }
+}
+
 void index_scores_i8(const float* iq, const float* iw, const std::int8_t* kcode, const float* kscale, int n0, int T,
                      int n, int heads, int dim, float* out) {
     dsa::index_scores_i8(iq, kcode, kscale, iw, n0, T, n, heads, dim, out);
@@ -158,7 +179,7 @@ void index_picks(const float* score, long long stride, int n0, int T, int topk, 
 }
 
 void mqa_i8(const float* q, const std::int8_t* code, long long cs, const float* scale, long long ss,
-            const int* picks, int n0, int T, const mqa::Config& c, int splits, float* out) {
+            const int* picks, int n0, int T, const mqa::Config& c, int splits, float* out, int) {
     std::vector<int> np((size_t) T);
     for (int t = 0; t < T; ++t) np[(size_t) t] = std::min(n0 + t + 1, c.topk);
     if (T == 1) mqa::mqa_decode(q, code, cs, scale, ss, picks, c.topk, np.data(), T, c, splits, out);
@@ -330,9 +351,29 @@ void moe_back(MoeLayer& M, const float* x, size_t T, float* y) {
     for (size_t i = 0; i < T * dim; ++i) y[i] = sh[i] + ly[i];
 }
 
+void step_pend_in(const void*, const float*, float*, int, int, int64_t) {}
+void step_pend_out(const void*, const float*, const float*, int, int, int64_t) {}
+void argmax_prob_rows(const float* x, int64_t V, int64_t rows, int32_t* idx, float* p) {
+    for (int64_t r = 0; r < rows; ++r) {
+        const float* v = x + r * V;
+        const int64_t b = std::max_element(v, v + V) - v;
+        double z = 0;
+        for (int64_t i = 0; i < V; ++i) z += std::exp((double) v[i] - (double) v[b]);
+        idx[r] = (int32_t) b, p[r] = (float) (1.0 / z);
+    }
+}
+bool moe_read_ready(const MoeLayer&, size_t) { return false; }
+size_t moe_read_bytes(size_t, size_t, size_t, size_t, size_t, size_t) { return 0; }
+void moe_read_reserve(MoeLayer&, int) {}
+void moe_picks_install() {}
+void moe_read_front(MoeLayer&, const float*, size_t) {}
+void moe_read_finish(MoeLayer&, const float*, size_t, float*, const uint8_t* const*, const uint8_t* const*, int,
+                     const uint8_t* const*, const uint8_t* const*) {}
+
 void KernelScratchShape::merge(const KernelScratchShape& o) {
     rows = std::max(rows, o.rows), mm_in = std::max(mm_in, o.mm_in), mm_out = std::max(mm_out, o.mm_out);
     moe_in = std::max(moe_in, o.moe_in), moe_items = std::max(moe_items, o.moe_items);
+    native |= o.native;
     if (o.gdp_rh > gdp_rh) gdp_rh = o.gdp_rh, gdp_tier = o.gdp_tier;
     mqa_heads = std::max(mqa_heads, o.mqa_heads), mqa_dim = std::max(mqa_dim, o.mqa_dim);
     mqa_topk = std::max(mqa_topk, o.mqa_topk);

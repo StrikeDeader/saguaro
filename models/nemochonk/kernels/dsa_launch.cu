@@ -36,12 +36,34 @@ __global__ void layer_norm_rows_kernel(const float* x, const float* w, const flo
     const float inv = 1.0f / sqrtf(block_sum(v, part) / (float) n + eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = (xr[i] - mean) * inv * w[i] + b[i];
 }
+// the k norm and the key store in one launch: the norm above into shared memory, then quant_key over it
+__global__ void layer_norm_key_store_kernel(const float* x, const float* w, const float* b, int n, float eps,
+                                            std::int8_t* code, float* scale) {
+    extern __shared__ float xn[];
+    __shared__ float part[33];
+    const float* xr = x + (size_t) blockIdx.x * n;
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s += xr[i];
+    const float mean = block_sum(s, part) / (float) n;
+    float v = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) v += (xr[i] - mean) * (xr[i] - mean);
+    const float inv = 1.0f / sqrtf(block_sum(v, part) / (float) n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) xn[i] = (xr[i] - mean) * inv * w[i] + b[i];
+    __syncthreads();
+    if (threadIdx.x == 0) quant_key(xn, n, code + (size_t) blockIdx.x * n, scale + blockIdx.x);
+}
 }  // namespace
 
 void layer_norm_device(const float* x, const float* w, const float* b, int n, float eps, int rows, float* y,
                        cudaStream_t s) {
     if (rows <= 0 || n <= 0) return;
     layer_norm_rows_kernel<<<rows, n >= 1024 ? 256 : 128, 0, s>>>(x, w, b, n, eps, y);
+}
+
+void layer_norm_key_store_device(const float* x, const float* w, const float* b, int n, float eps, int rows,
+                                 std::int8_t* code, float* scale, cudaStream_t s) {
+    if (rows <= 0 || n <= 0) return;
+    layer_norm_key_store_kernel<<<rows, n >= 1024 ? 256 : 128, (size_t) n * 4, s>>>(x, w, b, n, eps, code, scale);
 }
 
 void index_scores_f32_device(const float* iq, const float* ik, const float* iw, int n0, int T, int n, int heads,

@@ -1077,7 +1077,7 @@ class HostFakeCardsTest(unittest.TestCase):
         e = self.engine(cards=2, kv_window=24, cells=8)
         self.assertEqual(run(e, self.P1, 32), ref1, "2 cards, window 24: greedy")
         log = self.log.read_text()
-        self.assertIn("K/V window 24 cells", log)
+        self.assertIn("K/V window: 24 of", log)
         self.assertIn("a read chunk stays within the K/V window's half", log)
         e.close()
         d = self.engine(cards=2, kv_window=24, cells=8, draft=3)

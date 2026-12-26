@@ -2,6 +2,7 @@
 // gdp.cu (gdp_body.inc) run as plain host loops.  This is the backend the N0 parity tests run and the
 // one a build without CUDA / HIP gets; the API's contracts live in gdp.hpp.
 #include "nemochonk/kernels/gdp.hpp"
+#include "nemochonk/kernels/step_tab.hpp"
 
 #include "gdp_body.inc"
 
@@ -232,6 +233,11 @@ bool gdp_step_fused(float* state, const float* q, const float* k, const float* v
     return true;
 }
 
+bool gdp_scan(float*, const float*, const float*, const float*, const float*, const float*, float*, const GdpShapes&,
+              int64_t, int64_t, float*, int64_t, void*) {
+    return false;
+}
+
 void gdp_out_norm_silu(const float* core, const float* gate_raw, const float* norm_w, float* y,
                        int64_t rows, const GdpShapes& s, float eps, void* stream) {
     (void) stream;
@@ -255,3 +261,16 @@ void gdp_out_norm_silu(const float* core, const float* gate_raw, const float* no
 }
 
 }  // namespace nemochonk::kernels
+// step_tab.cu's: a card's alone (supported() says no here)
+namespace nemochonk::kernels::step {
+bool supported(const GdpShapes&, int, int, int, int) { return false; }
+void gdp_prep(const GdpRow*, const float*, const float*, float*, float*, float*, float*, const float*, const float*,
+              const float*, float*, const GdpShapes&, int, int, float, bool, std::int64_t, void*) {}
+void gdp_scan(const GdpRow*, const float*, const float*, const float*, const float*, const float*, float*,
+              const GdpShapes&, int, int, std::int64_t, void*) {}
+void attn_store(const AttnRow*, const float*, const float*, const float*, float, const float*, const float*, int, int,
+                void*) {}
+void attn_picks(const AttnRow*, const float*, const float*, float, int, int, int, float*, std::int64_t, int*, float*,
+                void*) {}
+void attn(const AttnRow*, const float*, const int*, int, int, int, int, float, float*, float*, void*) {}
+}  // namespace nemochonk::kernels::step

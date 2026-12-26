@@ -24,7 +24,6 @@
 
 namespace nemochonk::model {
 
-inline constexpr int kExpertChunk = 32;   // VRAM slots an allocation (give-way returns whole chunks)
 
 struct ResidencyOpts {
     int64_t vram_experts = -1;   // VRAM cache slots per card over its blocks; -1 = every expert of its blocks
@@ -59,6 +58,7 @@ public:
         // the pair partner EP was planned with (add_layer's far_dev): a give-way on either card of the pair turns EP
         // off (far_dev -1, every expert its owner's); take_vram turns it back on once both pools hold all again
         int ep_dev = -1;
+        double far_part = 0;   // the partner's part of the layer's experts (0: NEMOCHONK_EP_SHARE / half)
     };
 
     NcExperts();
@@ -108,7 +108,9 @@ public:
     size_t give_ram(size_t want);
     std::vector<saguaro::mem::Evictable*> evictables();
 
-    bool save_profile(const std::string& path) const;
+    // part 0: every pick; 1: the steps' alone (counted while in_step is set); 2: the reads'
+    bool save_profile(const std::string& path, int part = 0) const;
+    bool in_step = false;
     bool load_profile(const std::string& path);
     const ExpertStats& stats() const { return st_; }
     // DS4_EP's share (NEMOCHONK_EP_SHARE, nc_ep.hpp): the partner's pool for the owner's experts takes this
@@ -139,6 +141,7 @@ private:
     std::vector<std::vector<int>> slot_of_;                   // (layer, expert) -> the card pool's slot, -1 none
     std::vector<std::vector<std::vector<uint8_t>>> ram_;      // (layer, expert) -> the RAM copy (empty none)
     std::vector<std::vector<double>> use_;                    // the warm profile's counts
+    std::vector<std::vector<double>> step_use_;               // the picks of steps among them (empty until one)
     std::vector<std::unique_ptr<Pool>> pools_;
     std::vector<std::vector<const uint8_t*>> tab_h_;          // host mirrors of the tables (up | down)
     std::vector<dev::Buf> tab_d_;                             // the tables on the cards
@@ -148,6 +151,8 @@ private:
     std::vector<int> dirty_;
     std::unique_ptr<Gw> gw_;
     ResidencyOpts o_;
+    bool ep_share_set_ = false;
+    double ep_part_of(const Layer& L) const { return !ep_share_set_ && L.far_part > 0 ? L.far_part : ep_share_; }
     double ep_share_ = 0.5;   // DS4_EP's share (NEMOCHONK_EP_SHARE, read at the first EP use; the pool pick's cap)
     bool ep_share_read_ = false;
     std::string path_;

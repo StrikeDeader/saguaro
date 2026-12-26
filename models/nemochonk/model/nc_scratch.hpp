@@ -94,7 +94,7 @@ inline std::vector<size_t> slot_bytes(const loader::Geometry& g, const ScratchSh
         F(A_MARGIN, T);
         const int64_t ht = std::min(T, s.host_tile);
         b[(size_t) A_HROWS] = (size_t) (ht * topk * kv_row);   // the picked rows a host-tier tile gathers
-        F(A_HMAP, ht * topk);
+        F(A_HMAP, std::min<int64_t>(T, 16 * s.host_tile) * topk);   // (a tile's tokens share rows: more of them than ht)
         F(A_HSTAGE, 2 * ht * topk);   // the VRAM rows' gather pairs (compact row, window row)
     }
     if (s.last) {
