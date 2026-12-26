@@ -30,7 +30,16 @@ def engine_cmd(cfg, config_path, extra):
     qfn_settings_args, as the server's start uses), then the run's extra --arg entries.  A bad "settings"
     block raises settings_schema.SettingsError before anything spawns (GitHub #33: without the flag a key
     in the block is OFF in this sweep too)."""
-    return [cfg["exe"], "--serve", *cfg["args"], *settings_schema.qfn_settings_args(cfg, config_path), *extra]
+    args = []
+    i = 0
+    while i < len(cfg["args"]):   # --batch is pinned to 1: --serve without it is refused, and a config's
+        if cfg["args"][i] == "--batch":   # own --batch would otherwise sit next to ours
+            i += 2
+            continue
+        args.append(cfg["args"][i])
+        i += 1
+    return [cfg["exe"], "--serve", *args, "--batch", "1",
+            *settings_schema.qfn_settings_args(cfg, config_path), *extra]
 
 
 def vram_used_mib(cfg):
@@ -152,34 +161,57 @@ def main():
     print(f"READY after {res['load_s']} s; VRAM {res['vram_loaded_mib']:.0f} MiB (before {vram0:.0f}), RSS "
           f"{res['rss_loaded_mib']:.0f} MiB, locked {res['locked_mib']:.0f} MiB", flush=True)
 
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from serve.qfn_engine import parse_bra_line, parse_bdone_line   # the driver's own line parsers, shared
+
     def ask(ids, n):
+        # BGEN, not GEN: with --batch 1 the engine answers in batch slots - BPLACE / BQ, BRA carrying the
+        # prompt read, BT per token, BDONE carrying the decode - and GEN > 1 is refused (the solo loop is gone).
         rb0 = proc_field(p.pid, "io", "read_bytes:")
         ts = time.time()
-        p.stdin.write(f"GEN {n} " + ",".join(map(str, ids)) + "\n")
+        p.stdin.write(f"BGEN {n} " + ",".join(map(str, ids)) + "\n")
         p.stdin.flush()
-        first, toks, done = None, 0, None
+        first, toks, bra, bdone, done, te = None, 0, None, None, None, None
         while True:
             t, l = line()
             if l is None:
                 raise SystemExit(f"the engine stopped; see {log.name}")
-            if l.startswith("T "):
+            if l.startswith("BT "):
                 toks += 1
                 first = first or t
-            elif l.startswith(("DONE", "ERR")):
-                done = l.strip()
-                te = t
+            elif l.startswith("BRA "):
+                parsed = parse_bra_line(l)
+                if parsed is not None and parsed["start"]:
+                    bra = parsed
+                elif parsed is not None:   # BRA <slot> 0 <reason>: refused - no decode is coming
+                    done, te = l.strip(), t
+                    break
+            elif l.startswith("BDONE "):
+                bdone = parse_bdone_line(l)
+                done, te = l.strip(), t
                 break
+            elif l.startswith(("ERR", "BRE ")):
+                done, te = l.strip(), t
+                break
+            # BPLACE / BQ / BRP / RHB / INFO / STAT and the rest are placement and progress, not the answer
         rb1 = proc_field(p.pid, "io", "read_bytes:")
-        f = done.split()
-        r = {"prompt": len(ids), "generated": toks, "ttft_s": round((first or te) - ts, 2), "wall_s": round(te - ts, 2),
-             "done": done, "disk_read_mb": round((rb1 - rb0) / 1e6, 1)}
-        if f[0] == "DONE" and len(f) >= 14:
-            pm, dm = float(f[3]), float(f[4])
-            r.update(prompt_ms=pm, decode_ms=dm, finish=f[5], drafts=(int(f[6]), int(f[7])), reused=int(f[8]),
-                     hits=int(f[9]), lookups=int(f[10]), ram_blobs=int(f[11]), file_blobs=int(f[12]),
-                     file_mb=float(f[13]))
-            r["prompt_tok_s"] = round((len(ids) - int(f[8])) / (pm / 1e3), 1) if pm > 0 else None
-            r["decode_tok_s"] = round((toks - 1) / (dm / 1e3), 2) if dm > 0 and toks > 1 else None
+        generated = bdone["generated"] if bdone and bdone["generated"] is not None else toks
+        r = {"prompt": len(ids), "generated": generated, "ttft_s": round((first or te) - ts, 2),
+             "wall_s": round(te - ts, 2), "done": done, "disk_read_mb": round((rb1 - rb0) / 1e6, 1)}
+        if bra is not None:   # the prompt read: fresh tokens over read_ms (wait_ms is queueing, not reading)
+            r.update(prompt_ms=bra["read_ms"], read_ms=bra["read_ms"], wait_ms=bra["wait_ms"],
+                     prompt_tokens=bra["prompt"], reused=bra["reused"])
+            if bra["read_ms"] > 0:
+                r["prompt_tok_s"] = round((len(ids) - bra["reused"]) / (bra["read_ms"] / 1e3), 1)
+        if bdone is not None:   # BDONE's ms is the decode from seating, after the read; no tier/file fields
+            r.update(decode_ms=bdone["decode_ms"], finish=bdone["finish"])
+            if "hits" in bdone:
+                r.update(hits=bdone["hits"], lookups=bdone["lookups"])
+            if "drafts_accepted" in bdone:
+                r["drafts"] = (bdone["drafts_accepted"], bdone["drafts_offered"])
+            if bdone["decode_ms"] > 0 and generated:
+                r["decode_tok_s"] = round(generated / (bdone["decode_ms"] / 1e3), 2)
         return r
 
     ask([IM_START] + text[:64], 16)   # warm-up (the first launches, the routers' first reads)
@@ -194,8 +226,8 @@ def main():
             res["runs"].append(r)
             dpt = r["file_mb"] / max(1, r["generated"]) if "file_mb" in r else float("nan")
             print(f"depth {d:6d}: prompt {r.get('prompt_tok_s')} tok/s (TTFT {r['ttft_s']} s), decode "
-                  f"{r.get('decode_tok_s')} tok/s, lookups {r.get('lookups')}: GPU hits {r.get('hits')}, RAM "
-                  f"{r.get('ram_blobs')}, files {r.get('file_blobs')} ({r.get('file_mb')} MB, {dpt:.1f} MB/token), "
+                  f"{r.get('decode_tok_s')} tok/s, lookups {r.get('lookups')}: GPU hits {r.get('hits')}, "
+                  f"files {r.get('file_mb')} MB ({dpt:.1f} MB/token), "
                   f"drive reads {r['disk_read_mb']} MB, drafts {r.get('drafts')}", flush=True)
             out.write_text(json.dumps(res, indent=1))
     res["vram_end_mib"] = vram_used_mib(cfg)
