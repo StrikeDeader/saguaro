@@ -27,7 +27,7 @@
   "reload": true,
   "default_arm": "off",
   "default_value": "snapshot",
-  "default_evidence": "models/nemochonk/model/nc_model.cpp:2312"
+  "default_evidence": "models/nemochonk/model/nc_model.cpp:2456"
  },
  {
   "model": "gl",
@@ -47,6 +47,6 @@
   "reload": true,
   "default_arm": "off",
   "default_value": "0",
-  "default_evidence": "models/glimmer/glm_model.cpp:411"
+  "default_evidence": "models/glimmer/glm_model.cpp:256"
  }
 ]
