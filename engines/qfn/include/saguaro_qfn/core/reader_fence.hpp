@@ -61,6 +61,10 @@ private:
 public:
 
     // The reader's RAII mark: held from the latch (or the window's start) to the last touch of the bytes.
+    // Slot Marks are thread-independent (release touches only the fence's slot table).  An OVERFLOW
+    // Mark is not: its release decrements the issuing thread's ThreadState::overflow_depth, so an
+    // overflow Mark MUST be released before its issuing thread exits - moving one across threads is
+    // fine, letting it outlive its thread is not (the ThreadState is thread_local storage).
     class Mark {
     public:
         Mark() = default;
@@ -105,7 +109,9 @@ public:
             else f_->overflow_.fetch_sub(1, std::memory_order_release);
             // Nesting state lives with the thread's slot depth / overflow count, reached through ts_ - never
             // through the destroying thread's thread_local, so a Mark moved across threads clears the
-            // issuing thread's state, not the destroyer's (the old clear_nesting() bug)
+            // issuing thread's state, not the destroyer's (the old clear_nesting() bug).  ts_ is the
+            // issuing thread's thread_local: an overflow Mark must be released before that thread
+            // exits (see Mark's comment); a slot Mark never dereferences it.
             if (overflow_ && ts_ != nullptr && ts_->overflow_depth > 0) --(ts_->overflow_depth);
             ts_ = nullptr;
         }
