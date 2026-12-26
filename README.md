@@ -51,7 +51,7 @@ Then open **http://127.0.0.1:8080**. Windows: `START-SAGUARO.bat` ([Windows guid
 | ERNIE-5.5-Flash | | ✓ | | |
 | Qwen4-35B-A3B | ✓ | ✓ | ✓ | ✓ |
 | NemoChonk Nano (new) | ✓* | | | |
-| Muse Glimmer 1.5 30B (new) | ✓ | | | ✓ |
+| Muse Glimmer 1.5 30B (new) | ✓ | | | |
 
 <sub>* Works, but slowly for now: its performance work is not finished.<br>Our test machines, run before every release; an empty cell means not verified yet, not that it won't run - how fast each one runs each model: **[Speeds](docs/SPEEDS.md)**. The engines also build for other NVIDIA and AMD cards and Windows -
 see [what you need](docs/SETUP.md#what-you-need) and the [models](docs/MODELS.md). Have one of these machines and a new release: [here is what to test and send](docs/TESTING.md).</sub>
