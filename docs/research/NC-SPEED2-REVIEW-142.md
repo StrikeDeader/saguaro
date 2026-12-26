@@ -24,13 +24,11 @@ both switches on; `speed_ab --stage` (`models/nemochonk/tests/speed_ab_main.cpp:
 "no gain" and the kernel is rejected on a wrong measurement, or accepted untested. Fix: the bench and test pin `NEMOCHONK_MMVQ_IL=0` (or `il_tune`) or
 log the path taken.
 
-**F3 — the block kernel drops the matrix-tail over-read guard (latent OOB).** `moe_gpu.cu:1267-1268` vs the guard at `:1212-1214` ("the matrix's last
-bytes: no over-read"). The rows kernel falls back to byte loads on its last row; the block kernel always reads five words (20 B) from `off & ~3`. For
-`nb = in/32` with `nb % 4 != 0` (e.g. in=800 → nb=25, last block off=408, f=0) the last block reads 3 bytes past the row; on the last row of the last
-expert that is past the weight allocation when it ends exactly at the matrix. NemoChonk's two shapes are safe (in=768: nb=24, in=4096: nb=128 — both
-f=3, the read ends exactly at the row end) and the device test exercises only those (`models/nemochonk/tests/moe_read_device_test.cpp:21`: lat=768, ffn=4096), so the
-exposure is untested. Failure case: a future MXFP4 geometry with in % 128 != 0 whose weights sit at the end of a tight allocation → illegal address on
-the last pick's last row, stage 2 on. Fix: port the `:1212` guard, or decline stage 2 when `nb % 4 != 0` (one line in `launch_stage`).
+**Not a fault — the block kernel's tail (F3 withdrawn).** `moe_gpu.cu:1267-1268` reads five words (20 B) from `off & ~3` with no tail guard, unlike the
+rows kernel's at `:1212-1214`. It is safe only because `launch_stage` returns false unless `a.w_row % 4 == 0` (`:1318-1320`): with
+`w_row = 17 * nb` (`models/nemochonk/moe/moe_types.hpp:92`, `kBytesPerBlockMXFP4 = 17` at `:46`) and `17 % 4 == 1`, that check is `nb % 4 == 0`, so
+the last block's read ends exactly at `w_row` for every block, and `in=800` (nb=25, `w_row=425`) is declined before the kernel is reached. A future
+relaxation of that check, or a padded row stride, would expose it — a comment at `:1267` would serve.
 
 **F4 — no log line for stage 2; the non-bit-identical output names no check.** `moe_gpu.cu:1686-1692` reads the env silently; the comment at
 `:1244-1246` says the row's sum rounds in another order (same integer products, different float accumulation) but names no KL check. The only numeric
@@ -81,7 +79,7 @@ beside steps (timed=false) → unchanged. No Glimmer-specific fault.
 
 ## What is missing before each can be on by default
 
-- **Kernel (GV_STAGE=2):** the tail guard or shape decline (F3); the table precedence handled — bench/test pin it off or log the path (F2); the load
+- **Kernel (GV_STAGE=2):** the table precedence handled — bench/test pin it off or log the path (F2); the load
   log line (F4); an end-to-end logit/KL check of stage 2 vs 1 over the 1.4.0 soak corpus (the reordering is ~1e-6 relative, but the rule wants a named
   check); the card runs below.
 - **Draft-width rule:** a switch + log line, or a manager ruling that a policy refinement is exempt (F1); a real-server measurement that one-chat
