@@ -39,6 +39,8 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 - Glimmer and NemoChonk: when a GPU named in the config is not visible, the message names it and the setting that hides
   it. Before, it said the GPU was short of memory.
 - MiniMax-M3.1: a prompt read that ended could leave recorded GPU work pointing at memory it had given back.
+- Mac: when macOS keeps warning about memory while an answer runs, a chat nobody is using is saved and gives up its
+  memory. Before, the running answer stayed at about half its speed for as long as the warning lasted.
 
 ### Saguaro 1.4.1-rc1 (2026-12-25, prerelease)
 
