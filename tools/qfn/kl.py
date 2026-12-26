@@ -376,8 +376,8 @@ def cmd_run(a):
                     continue
                 if l.startswith("BDONE"):
                     break
-                if l.startswith("BT "):
-                    toks.append(int(l.split()[1]))
+                if l.startswith("BT "):   # BT <slot> <token>: [2] is the token, [1] is the slot
+                    toks.append(int(l.split()[2]))
             meta["greedy"].append({"name": pr["name"], "tokens": toks, "s": round(time.time() - t1, 1)})
             print(f"{pr['name']:12s} greedy {len(toks)} tokens, {time.time() - t1:6.1f} s", flush=True)
     send("QUIT\n")

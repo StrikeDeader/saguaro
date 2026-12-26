@@ -47,12 +47,11 @@ for line in sys.stdin:
     print("BQ 0 1", flush=True)
     if nofig:
         print(f"BRA 0 1 prompt={len(ids)} reused=0 read_ms=0.0 wait_ms=0.0", flush=True)
-        print(f"BDONE 0 {n} stop 0.0", flush=True)
     else:
         print(f"BRA 0 1 prompt={len(ids)} reused=2 read_ms=100.0 wait_ms=5.0", flush=True)
-        print(f"BDONE 0 {n} stop 50.0 40 50 2 4", flush=True)
     for i in range(n):
         print(f"BT 0 {100 + i}", flush=True)
+    print(f"BDONE 0 {n} stop 0.0" if nofig else f"BDONE 0 {n} stop 50.0 40 50 2 4", flush=True)
 '''
 
 
@@ -108,6 +107,30 @@ class SpeedFakeEngine(unittest.TestCase):
             with self.assertRaises(SystemExit) as caught:
                 self.run_sweep(tmp, nofig=True)
             self.assertIn("no run with a tok/s figure", str(caught.exception))
+
+
+class KlGreedyRun(unittest.TestCase):
+    def test_greedy_records_the_token_not_the_slot(self):
+        # BT <slot> <token>: recording split()[1] booked the slot (0) as every token.
+        with workdir() as tmp:
+            fake = Path(tmp) / "fake-engine"
+            fake.write_text(FAKE_ENGINE, encoding="utf-8")
+            fake.chmod(0o755)
+            cfg_path = Path(tmp) / "cfg.json"
+            cfg_path.write_text(json.dumps({"exe": str(fake), "args": []}), encoding="utf-8")
+            set_path = Path(tmp) / "set.json"
+            set_path.write_text(json.dumps({"short_read": 8,
+                                            "prompts": [{"name": "p1", "ids": [11, 22, 33, 44, 55], "scored": 2}]}),
+                                encoding="utf-8")
+            out = Path(tmp) / "run"
+            a = type("A", (), {"config": str(cfg_path), "set": str(set_path), "out": str(out),
+                               "env": None, "pid_file": None, "dry_run": False, "only": None,
+                               "greedy": 3, "greedy_only": True, "arg": []})()
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(kl.cmd_run(a), 0)
+            meta = json.loads((out / "meta.json").read_text())
+            self.assertEqual(meta["greedy"][0]["name"], "p1")
+            self.assertEqual(meta["greedy"][0]["tokens"], [100, 101, 102])
 
 
 class KlCompareRecord(unittest.TestCase):
