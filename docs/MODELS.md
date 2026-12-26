@@ -1,7 +1,7 @@
 # The models
 
-Saguaro runs the nine models in the table below. Two more are new in 1.4.0, text only and not fully tuned yet; the setup offers
-them on NVIDIA and AMD, not on the Mac: [Muse Glimmer 1.5 30B](models/glimmer.md) and [NemoChonk Nano](models/nemochonk.md).
+Saguaro runs the models in the table below. [Muse Glimmer 1.5 30B](models/glimmer.md) and [NemoChonk Nano](models/nemochonk.md) are
+text only, and the setup offers them on NVIDIA and AMD, not on the Mac.
 
 Qwen3.8-Flash-Next (unsloth's UD-Q4_K_XL and Q8_0, IST-DASLab's
 GSQ-RCO IQ3_S and Coder IQ1_M, and Blackfrost-AI's CYBER-FROST fine-tune as a quant of its own) runs on its own engine,
@@ -512,9 +512,9 @@ offered.
 Mistral 5's mixture-of-experts family - **Nano** (95.2 B parameters, 6.7 B active a token) is what the setup offers;
 **Flash** (422 B, 24 B active) is not offered in this release, no measured run of it on Saguaro's engine yet.  It
 runs on Saguaro's model host, `saguaro-model`, on NVIDIA from Pascal (compute capability 6.1, a Tesla P40) and newer
-and on AMD (ROCm); there is no Mac version.  Text only as the setup installs it - pictures need a picture file
-added by hand, and the reader runs on the CPU - and an extra model: no PC's default moves to it.
-Early speeds, on 4x Tesla T4: about 22 tokens/s with MXFP4, 8 with Q2_K.  Its context menu: 32768 to 1048576 tokens - up to the trained 1 M, the
+and on AMD (ROCm); there is no Mac version.  Text only in this release - the model host serves no pictures - and an
+extra model: no PC's default moves to it.
+Its speeds are on [SPEEDS.md](SPEEDS.md).  Its context menu: 32768 to 1048576 tokens - up to the trained 1 M, the
 K/V int8 at every context.  What it is, the files and the figures: [its page](models/nemochonk.md).
 
 ## Muse Glimmer 1.5 30B
@@ -525,7 +525,7 @@ it up.  It runs on NVIDIA from Pascal (compute capability 6.1 - the Tesla P40 on
 and newer and on AMD (ROCm); its engine runs on Apple Silicon too, but the setup does not offer it there yet.
 Text only in this release - the model host serves no
 pictures, and the model's 1.8 B vision tower is not served - and an extra model: no PC's default moves to it.
-Its context menu: 32768 to 1048576 tokens - up to the trained 1 M.
+Its speeds are on [SPEEDS.md](SPEEDS.md).  Its context menu: 32768 to 1048576 tokens - up to the trained 1 M.
 What it is and the figures: [its page](models/glimmer.md).
 
 ## Community quants of GLM-5.3-Flash

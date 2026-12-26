@@ -1,6 +1,6 @@
 # NemoChonk - Mistral 5 Nano and Flash
 
-**NemoChonk** is Mistral 5's mixture-of-experts family. It is new in 1.4.0 and runs on Saguaro's model host, the
+**NemoChonk** is Mistral 5's mixture-of-experts family. It runs on Saguaro's model host, the
 program `saguaro-model`. There are two sizes:
 
 - **Nano** - [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview):
@@ -10,12 +10,13 @@ program `saguaro-model`. There are two sizes:
 
 What to know first:
 
-- **Text only as the setup installs it.** The setup does not offer or download the picture file. To read pictures,
-  download the model's `mmproj-BF16.gguf` yourself and name it in the config as `"mmproj"`. The picture reader for
-  these models runs on the CPU and is very slow; not recommended yet.
+- **Text only as the setup installs it.** To read pictures, download the model's `mmproj-BF16.gguf` and name it in the
+  config as `"mmproj"`. The picture reader for these models runs on the CPU and is very slow; not
+  recommended yet.
 - **NVIDIA and AMD.** There is no Mac version.
-- **Early speeds only, on 4x Tesla T4:** about 22 tokens/s with the MXFP4 file, 8 with Q2_K, and about 1 with
-  unsloth's UD-Q2_K_XL (the only UD file measured so far; the others are untested). Not how it will stay.
+- **Speed** with the MXFP4 file at the default sampling, in tokens/s for one, two and four chats together (200 tokens
+  each): 4x Tesla T4 40, 54 and 65. One Tesla P40 with UD-IQ2_XXS and part of the experts in RAM: 0.6 for one chat. All
+  figures: [SPEEDS.md](../SPEEDS.md).
 - **An extra model.** It is no PC's default. Pick NemoChonk in the setup's model list, or run
   `./saguaro.sh --setup --model nemochonk`.
 
@@ -36,15 +37,14 @@ file that is too big gives a warning and asks you to confirm.
 
 | File | From | Size | |
 | --- | --- | ---: | --- |
-| Q2_K | [ggml-org](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF) | 44.2 GB | first screen; part of the experts in Q2_K |
-| MXFP4 | ggml-org | 53.4 GB | first screen |
+| MXFP4 | [ggml-org](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF) | 53.4 GB | first screen |
+| Q2_K | ggml-org | 44.2 GB | first screen; part of the experts in Q2_K |
 | UD-Q2_K_XL | [unsloth](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) | 38.3 GB | under "more published files", the smallest |
 | UD-Q3_K_XL | unsloth | 49.9 GB | under "more published files" |
 | UD-Q8_K_XL | unsloth | 58.0 GB | under "more published files", the largest |
 
-The sizes above are the model file(s) only. Each pack also downloads the shared drafter (MTP, 3.53 GB, from
-ggml-org), so add 3.53 GB to every size. unsloth's UD-Q4_K_XL holds the same experts as MXFP4, so it is not in the
-menu; you can import it.
+The drafter (MTP, 3.53 GB, from ggml-org) comes with every file. unsloth's UD-Q4_K_XL holds the same experts as MXFP4,
+so it is not in the menu; you can import it.
 
 ## Where the experts live
 
@@ -62,13 +62,6 @@ For Nano:
 | K/V | 4,752 B | 4.98 GB | the newest part in VRAM, the rest in RAM |
 | Search keys | 1,188 B | 1.25 GB | VRAM |
 
-## Parallel chats and saved conversations
-
-The setup answers **two chats at once** on each copy. Raise `"parallel"` in the model's config for more.
-
-As the setup installs it, saved conversations are kept in RAM only: up to 64 of them, and they are lost when the
-server stops. To keep them on disk, add `"session_dir": "path/to/the/folder"` to the model's config.
-
 ## Thinking and sampling
 
 - **Reasoning effort:** low, high or max. The default is high.
@@ -78,8 +71,7 @@ server stops. To keep them on disk, add `"session_dir": "path/to/the/folder"` to
   [USING.md](../USING.md).
 - **Sampling defaults** (the model card's): temperature 1.0, top_p 1.0, min_p 0.005.
 - **Tool calls** work through the OpenAI- and Anthropic-compatible APIs, as for the other models.
-- **Drafting is on as the setup installs it** (the MTP head, `"draft": 3`). Set `"draft": 0` in the config to turn
-  it off.
+- **Drafting** is off unless the config asks for it (`"draft"`).
 
 ## Not supported yet
 

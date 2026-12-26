@@ -11741,6 +11741,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             int64_t dirty = INT64_MAX;      // the first position written since (INT64_MAX: nothing reported = unknown)
             std::vector<int32_t> ids;
             Clock::time_point retry{};
+            Clock::time_point ended{};      // when the slot's last answer ended (turn_tick)
             int again = 0;                  // captures of the same turn whose save failed
             // PLAN-p124a2: the WHOLE capture of the last turn save here, for the park that follows the turn to adopt
             // (park::adopt_turn_capture) instead of copying the same K/V a second time - or at least to reuse its
@@ -17654,6 +17655,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 bdone_say(b, fin, ms);
             }
             sl.active = sl.lane = sl.lane_ctl = sl.lane_tail = false;
+            turn_slot[(size_t) b].ended = Clock::now();
             sl.bwait_mem = false;   // (p3-grow-path: the slot's turn ends, so any memory wait with it - QE clears the slot's BWAIT on its BDONE too)
             grow_waits[(size_t) b] = {};   // (1.3.11: a memory wait ends with the slot - its pacing too)
             ram_short = false;
@@ -23787,6 +23789,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (sl.active || sl.reading || sl.partial || !sl.cached || sl.tainted ||
                     adm_queued[b] || adm_paused[b] || adm_reading == (int) b || adm_stop_of[b] != nullptr || sl.ids.empty())
                     continue;
+                // an agent's next request often comes within a second or two and drops this save, whose capture stops
+                // this thread for 0.4 s and more: it is taken once the slot has rested (it is written 120 s later anyway)
+                if (now - h.ended < std::chrono::seconds(3)) continue;
                 const bool same = h.tokens == (int64_t) sl.ids.size() && h.ids == sl.ids;
                 if (same && !(h.track && h.track->broken.load())) {   // saved as it stands
                     if (h.track && h.track->saved_tokens.load() >= h.tokens) h.again = 0;
