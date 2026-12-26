@@ -2480,8 +2480,15 @@ def context_label(n: int) -> str:
 
 
 def choose_context(a, prev_ctx, contexts=CONTEXTS, recommended=DEFAULT_CONTEXT, extra=None,
-                   intro=None) -> int:
+                   intro=None, cap_to_contexts=False) -> int:
     if a.context:
+        if cap_to_contexts and a.context not in contexts:
+            # (a --context beyond the offered list - on a Mac, beyond the measured cap: take the largest
+            #  offered one not above it, never the typed one; the fit check still warns and asks)
+            capped = max([c for c in contexts if c <= a.context], default=contexts[0])
+            warn(f"--context {a.context} is not offered here: using {capped} tokens (the largest offered "
+                 f"not above it)")
+            return capped
         return a.context
     default = prev_ctx if prev_ctx in contexts else recommended
     intro = intro or ["Context length = how much text the model sees at once (the chat, files, tool output). "
@@ -17350,10 +17357,16 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
     if metal:
         from families import glimmer as GLIMMERF
         ws = float(pc["gpus"][0]["vram_gb"])
-        par = int(getattr(a, "parallel", None) or prev.get("parallel") or GLIMMERF.METAL_DEFAULT_PARALLEL)
+        # (one conversation at a time on a Mac - the measured setup; a --parallel or a previous non-Mac
+        #  config's parallel does not carry over)
+        requested_par = getattr(a, "parallel", None) or prev.get("parallel")
+        par = GLIMMERF.METAL_DEFAULT_PARALLEL
+        if requested_par and int(requested_par) != par:
+            warn(f"--parallel {requested_par} does not apply on a Mac: one conversation at a time "
+                 f"({GLIMMERF.METAL_DEFAULT_PARALLEL})")
         contexts = GLIMMERF.metal_contexts(ws, par)
         rec = GLIMMERF.metal_context(ws, par)
-        ctx = choose_context(a, prev_ctx, contexts, rec)
+        ctx = choose_context(a, prev_ctx, contexts, rec, cap_to_contexts=True)
         fit = GLIMMERF.metal_fit(ws, ctx, par)
         ok(f"On a Mac with 32 GB (M2 Max measured): INT4 Q4_K with its drafter used "
            f"{GLIMMERF.METAL_MEASURED_USED_GIB} of {GLIMMERF.METAL_MEASURED_WORKING_SET_GIB} GB of GPU memory, "
@@ -17395,10 +17408,11 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
         if metal:
             from families import glimmer as GLIMMERF
             ws = float(pc["gpus"][0]["vram_gb"])
-            new_ctx = choose_context(a, was_ctx, GLIMMERF.metal_contexts(ws, was_par),
-                                     GLIMMERF.metal_context(ws, was_par))
-        else:
-            new_ctx = choose_context(a, was_ctx, GLIMMER_CONTEXTS, GLIMMER_DEFAULT_CONTEXT)
+            new_ctx = choose_context(a, was_ctx, GLIMMERF.metal_contexts(ws, GLIMMERF.METAL_DEFAULT_PARALLEL),
+                                     GLIMMERF.metal_context(ws, GLIMMERF.METAL_DEFAULT_PARALLEL),
+                                     cap_to_contexts=True)
+            return new_ctx, GLIMMERF.METAL_DEFAULT_PARALLEL
+        new_ctx = choose_context(a, was_ctx, GLIMMER_CONTEXTS, GLIMMER_DEFAULT_CONTEXT)
         return new_ctx, was_par
 
     def gl_rewrite(par, ctx):

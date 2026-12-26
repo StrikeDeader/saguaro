@@ -524,9 +524,11 @@ class TestMacSetup(unittest.TestCase):
                  patch.object(maya, "setup_plan_check", side_effect=lambda a, p, *a2, **k: p), \
                  patch.object(maya, "ask", side_effect=lambda q, opts, default, yes:
                               "y" if opts == ["y", "n"] else default) as ask:
-                args = SimpleNamespace(model=maya.GLIMMER, model_dir=None, models_dir=None,
-                                       backend="metal", yes=True, port=None, host=None, api_key=None,
-                                       env=[], parallel=None, context=None, rebuild=False, **kw)
+                base = dict(model=maya.GLIMMER, model_dir=None, models_dir=None, backend="metal", yes=True,
+                            port=None, host=None, api_key=None, env=[], parallel=None, context=None,
+                            rebuild=False)
+                base.update(kw)
+                args = SimpleNamespace(**base)
                 path = maya.set_up_glimmer(args, prev or {})
         return written, {"check": check, "build": build, "reader": reader, "write": write, "ask": ask}
 
@@ -542,6 +544,16 @@ class TestMacSetup(unittest.TestCase):
             # (32/64 GB fit: no question; 16 GB: warned and asked - --yes answers it, never a refusal)
             yn = sum(1 for c in calls["ask"].call_args_list if c.args[1] == ["y", "n"])
             self.assertEqual(yn, 0 if ram >= 32 else 1, ram)
+
+    def test_mac_context_cap_and_parallel_one(self):
+        # (--context beyond the measured cap and a --parallel / previous config's parallel are not taken
+        #  verbatim on a Mac: the largest offered context, one conversation)
+        written, _ = self.run_mac(32.0, context=1048576)
+        self.assertEqual((written[0]["max_context"], written[0]["parallel"]), (262144, 1))
+        written, _ = self.run_mac(16.0, context=131072, prev={"parallel": 4})
+        self.assertEqual((written[0]["max_context"], written[0]["parallel"]), (32768, 1))
+        written, _ = self.run_mac(32.0, parallel=4)
+        self.assertEqual(written[0]["parallel"], 1)
 
     def test_mac_update_keeps_the_config(self):
         written, _ = self.run_mac(32.0)
