@@ -16,7 +16,8 @@ BASE = "5b06db11f4"
 GENERATE = "engines/qfn/src/program/generate.cpp"
 # step -> (first, last) line of BASE's generate.cpp
 STEPS = {"load_args": (1869, 3721), "load_weights": (3722, 5178),
-         "load_sessions": (5179, 6477), "load_tiers": (6478, 7911)}
+         "load_sessions": (5179, 6477), "load_tiers": (6478, 7911),
+         "load_graphs": (7912, 9132)}
 # step -> [(new text, old text)], each exactly once
 SEAMS = {
     "load_args": [
@@ -53,6 +54,20 @@ SEAMS = {
          "    struct HostReliefScope {\n        ~HostReliefScope() { strata::core::set_host_relief(nullptr); }\n"
          "    } host_relief_scope;\n"),                # (the struct is qfn_engine.hpp's)
     ],
+    "load_graphs": [
+        ("    state_.scratch_free.p = &loop_scratch;   // seam (unit 1e): the guard lives in the state\n",
+         "    struct ScratchFree {\n"
+         "        strata::core::SessionLoopScratch* p;\n"
+         "        ~ScratchFree() { if (p != nullptr) p->free(); }\n"
+         "    } scratch_free{&loop_scratch};\n"),
+        ("    state_.tgraph_free.p = &tgraph;   // seam (unit 1e): the guard lives in the state\n",
+         "    struct TokenGraphFree {\n"
+         "        strata::core::TokenGraph* p;\n"
+         "        ~TokenGraphFree() { strata::core::token_graph_free(*p); }\n"
+         "    } tgraph_free{&tgraph};\n"),
+        ("    int32_t (&hdr)[2] = state_.hdr;\n",
+         "    int32_t hdr[2] = {0, 0};\n"),
+    ],   # (the two guards are qfn_engine.hpp's, with a null check in TokenGraphFree)
 }
 FIRST = "    // ---- moved: "                               # the line before the first moved line
 LAST = "    // ---- end of the moved lines"               # the line after the last one

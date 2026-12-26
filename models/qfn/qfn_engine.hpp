@@ -18,12 +18,17 @@
 #include "saguaro_qfn/core/mtp_pass.hpp"
 #include "saguaro_qfn/core/native_dense.hpp"
 #include "saguaro_qfn/core/native_head.hpp"
+#include "saguaro_qfn/core/peer_experts.hpp"
+#include "saguaro_qfn/core/remote_expert_opt.hpp"
+#include "saguaro_qfn/core/remote_experts.hpp"
 #include "saguaro_qfn/core/session.hpp"
 #include "saguaro_qfn/core/verify.hpp"
 #include "saguaro_qfn/core/weights.hpp"
 #include "saguaro_qfn/exec/split_search.hpp"
+#include "saguaro_qfn/exec/stage_serve.hpp"
 #include "saguaro_qfn/kernels/ngram.hpp"
 #include "saguaro_qfn/kernels/rope_scaling.hpp"
+#include "saguaro_qfn/obs/token_phases.hpp"
 #include "saguaro_qfn/prefill/prefill.hpp"
 #include "saguaro_qfn/program/window_plan.hpp"
 #if defined(SAGUARO_HAVE_DFLASH2)
@@ -31,7 +36,10 @@
 #include "saguaro_qfn/core/dmtp.hpp"
 #endif
 
+#include <array>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <map>
 #include <memory>
@@ -82,6 +90,31 @@ struct GpuStage {
     int32_t* mrope = nullptr;                            ///< --vision: the image-position table on its device
 };
 
+/// The pool's adapter plus the wall-clock it spent, so the report can say how much of the token was the CPU.
+struct Drive {
+    strata::core::ExpertDispatch d;
+    double cpu_ms = 0;
+    int64_t calls = 0;
+    /// THE ROUTING TRACE, which is P0.S8 and a stated prerequisite of Phase 3.  `drive_pool` is called once
+    /// per layer from the main loop - the workers live inside `expert_pool_dispatch` - so a single FILE* here
+    /// needs no locking.  `d.layers` is the CURRENT layer on entry (the adapter increments it as it walks the
+    /// blob), which is why the layer index comes from there rather than from a counter of our own.
+    std::FILE* routing = nullptr;
+    strata::exec::StageServe<Drive>* stage = nullptr;   ///< SAGUARO_STAGE_SERVE: the stage this Drive serves (drive_pool_stage)
+};
+
+// The two scope guards of the token path's buffers (null: nothing to free yet).
+struct ScratchFree {
+    strata::core::SessionLoopScratch* p = nullptr;
+    ~ScratchFree() { if (p != nullptr) p->free(); }
+};
+struct TokenGraphFree {
+    strata::core::TokenGraph* p = nullptr;
+    ~TokenGraphFree() { if (p != nullptr) strata::core::token_graph_free(*p); }
+};
+
+using Clock = std::chrono::steady_clock;
+
 // The host-relief hook reads the PLE table and the expert source: cleared before they go.
 struct HostReliefScope {
     ~HostReliefScope() { strata::core::set_host_relief(nullptr); }
@@ -92,6 +125,7 @@ struct HostReliefScope {
 // plan; one line, as the plan asks).
 struct LoadState {
     bool args_done = false;                // load_args() ran to its end
+    bool graphs_done = false;              // load_graphs() ran to its end
     bool loaded = false;                   // load() ran to its end; false with rc 0 = a CLI mode that already answered: exit
     std::optional<strata::config::Options> options;   // the parse loop's Options (main()'s `o`)
     int primary_device = 0;                // SAGUARO_PRIMARY_DEVICE (resolved in the moved span)
@@ -235,6 +269,52 @@ struct LoadState {
     bool reserve_adapted = false;
     std::optional<strata::kernels::cpu::ExpertPool> pool;
     std::optional<HostReliefScope> host_relief_scope;
+    // ---- unit 1e, load_graphs(), in declaration order (destroyed in reverse, as main()'s locals were)
+    std::optional<std::array<strata::core::RemoteExperts, 3>> remote_experts;
+    std::unique_ptr<strata::core::RemoteExpertOpt> remote_opt;
+    std::optional<strata::core::PeerExperts> peer;
+    std::optional<Drive> drive;
+    bool disjoint_adapt = false;
+    std::function<bool(int64_t, int32_t)> helper_holds;
+    std::optional<strata::core::RouterLookahead> lookahead;
+    std::FILE* routing = nullptr;
+    strata::core::PoolFn pool_fn = nullptr;
+    strata::core::HitFn hit_fn = nullptr;
+    void* pool_user = nullptr;
+    std::optional<strata::core::SessionGraphs> gr;
+    std::function<bool()> graphs_stale;
+    std::function<bool(void*)> run_head;
+    float* d_emb = nullptr;
+    int* d_next = nullptr;
+    void* token_stream = nullptr;
+    std::function<bool(int64_t, int64_t)> put_input;
+    std::optional<strata::kernels::SamplerParams> sp;
+    std::FILE* dump = nullptr;
+    bool hdr_written = false;
+    int64_t dump_positions = 0;
+    std::FILE* layer_dump = nullptr;
+    float* layer_stage = nullptr;
+    size_t layer_floats = 0;
+    std::vector<int64_t> produced;
+    double total_ms = 0.0;
+    double prefill_ms = 0.0;
+    Clock::time_point t_start;
+    double ttft_ms = 0.0;
+    int64_t n_prompt = 0;
+    int64_t tok = 0;
+    std::optional<strata::core::SessionLoopScratch> loop_scratch;
+    ScratchFree scratch_free;
+    std::optional<strata::core::TokenGraph> tgraph;
+    TokenGraphFree tgraph_free;
+    std::vector<int32_t> host_res;
+    std::function<cudaError_t(int32_t*)> res_put;
+    int32_t* d_res = nullptr;
+    std::optional<strata::core::TokenHits> thits;
+    bool graph_hits = false;
+    bool want_token_graph = false;
+    std::function<void()> token_graphs_stale;
+    std::optional<strata::obs::TokenPhases> token_phases;
+    int32_t hdr[2] = {0, 0};
     // <next state>
 };
 
@@ -252,6 +332,7 @@ private:
     int load_weights();   // 1b: the geometry, the pack, the stages' weights, the layer split (the old :3722-:5178)
     int load_sessions();   // 1c: the sessions, the batch slots, the drafters, the head (the old :5179-:6477)
     int load_tiers();   // 1d: the expert sources, the CPU pool, the expert cache (the old :6478-:7911)
+    int load_graphs();   // 1e, the moved half: the fill, the hit path, the graphs, the token path (the old :7912-:9132)
     // <next fn>
 
     LoadState state_;
