@@ -1,6 +1,7 @@
 #include "saguaro/kernels/cpu/expert.hpp"
 #include "saguaro/kernels/cpu/expert_layout.hpp"
 #include "saguaro/kernels/cpu/exl3_cpu.hpp"
+#include "saguaro/kernels/cpu/iq_avx1.hpp"
 #include "saguaro/kernels/cpu/iq_avx2.hpp"
 #include "saguaro/kernels/cpu/iq_avx512.hpp"
 #include "saguaro/kernels/cpu/iq_avx512_one.hpp"
@@ -126,6 +127,12 @@ void kq_rows_packed(int, const uint8_t*, size_t, int, const void*, int, float* c
 }
 void kq_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     unsupported("the AVX-512 k-quant kernel");
+}
+
+bool cpu_avx1_only() noexcept { return false; }
+bool iq128_supported(int) noexcept { return false; }
+void iq128_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    unsupported("the AVX i-quant kernel");
 }
 
 bool exl3_cpu_vector() { return false; }
