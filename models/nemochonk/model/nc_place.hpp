@@ -36,9 +36,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace nemochonk::model {
@@ -1094,6 +1096,31 @@ inline uint64_t slot_booked(uint64_t slot_bytes) {
     const uint64_t chunk = slot_bytes * (uint64_t) kExpertChunk;
     return slot_bytes + ((page - chunk % page) % page + kExpertChunk - 1) / kExpertChunk;
 }
+
+// SAGUARO_NC_EXPERT_TIER=1: the experts no card holds in runtime/experts' RAM store and read cache instead of this
+// family's own copies. Off until a card run has measured it.
+inline bool expert_tier_on() {
+    const char* e = std::getenv("SAGUARO_NC_EXPERT_TIER");
+    return e && std::atoi(e) != 0;
+}
+
+// the lane's worker threads: half the host's (the other half is the mixer's and the rest of the box's);
+// NEMOCHONK_LANE_THREADS (test / A-B knob, read once) names the count directly
+inline int lane_threads() {
+    static const int n = [] {
+        if (const char* e = std::getenv("NEMOCHONK_LANE_THREADS")) {
+            const int v = std::atoi(e);
+            if (v >= 1) return v;
+        }
+        return std::max(1, (int) std::thread::hardware_concurrency() / 2);
+    }();
+    return n;
+}
+
+// The read cache's experts: each lane worker and a read's copy thread hold one at a time, of two layers at most (the
+// overlapped lane of one step and the next's).
+inline int expert_file_slots() { return 2 * (lane_threads() + 1); }
+constexpr uint64_t kExpertAlign = 64;   // an expert's down rows in the RAM store
 
 struct NcStageCache {
     uint64_t slot_bytes = 0;     // one slot

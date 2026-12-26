@@ -52,13 +52,14 @@ where it comes from. E = `engines/qfn/src/core/expert_source.cpp`, lines as of t
 Every host byte goes through `HostMem`; `OsHostMem` notes it in the `mem::Ledger`: the RAM store under `experts`, the
 drive's cache under `pinned_staging`, pinned and pageable apart, pages given back taken off at once.
 
-Before the load, `tier_need()` says what will be taken. `host_must` belongs in `DevicePlace::host_bytes`, `card_ring` in
-`DevicePlace::work_bytes`: both are then in the plan's must. The RAM store is not a must. `expert_ram_budget()` gives it
-what the conversations, the headroom and `host_must` leave, and it gives way through `RamEvictable`.
+Before the load, `tier_need()` says what will be taken, and the family writes it into its `Placement`:
 
-What the host lacks: `Placement` has no field for the RAM store, so `--plan` cannot print it, and nothing sizes it from
-the plan's own host line. One field (`expert_ram_bytes`, at most) and one line in `card_demand` would do; left out here
-because other engines are being moved over the same files.
+- `expert_file_bytes` (the drive's read cache) and `DevicePlace::work_bytes` (the upload ring) are in the plan's must.
+- `expert_ram_bytes` (the RAM store) is an "at most". The plan grants what is left after the conversations' K/V and room
+  to park them all, and the host hands the grant to the family as `ModelConfig::expert_ram_bytes` (-1: nothing asked).
+- `--plan`, its JSON and the load's lines show both; a family that sets neither gets the plan it had.
+
+A family without the host's grant uses `expert_ram_budget()`. The store gives way through `RamEvictable`.
 
 ## Threads and order
 
@@ -78,4 +79,5 @@ because other engines are being moved over the same files.
 1. A family that has its experts in RAM only: `TieredSource` with a budget for all of them, `plan_layer`, `RowSplit`.
 2. Then the drive: a smaller budget; nothing else changes for the family.
 3. Then the upload ring, behind a switch, measured against the CPU lane alone.
-4. NemoChonk's own RAM side (`models/nemochonk/model/nc_experts.cpp`) moves when a card run shows no loss. QFN moves last.
+4. NemoChonk is the first user (`SAGUARO_NC_EXPERT_TIER=1`, off): its RAM copies and file reads are this store, its
+   kernels, lane and streaming are as they were. Its own copies go when a card run shows no loss. QFN moves last.

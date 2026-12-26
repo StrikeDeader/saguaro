@@ -30,6 +30,7 @@
 namespace nemochonk::model {
 
 namespace mem = saguaro::mem;
+namespace experts = saguaro::experts;
 
 namespace {
 constexpr int kChunk = kExpertChunk;
@@ -180,6 +181,15 @@ void NcExperts::put(int li, int e, int s) {
     const auto& r = ram_[(size_t) li][(size_t) e];
     const uint8_t* up = r.empty() ? L.map_up + (size_t) e * L.up_e : r.data();
     const uint8_t* dn = r.empty() ? L.map_down + (size_t) e * L.down_e : r.data() + L.up_e;
+    experts::Batch from;
+    if (tier_) {
+        const int32_t id = e;
+        std::string err;
+        if (tier_->acquire(li, &id, 1, from, err)) {
+            up = from.blobs[0].p;
+            dn = up + tier_->layout().part_at(li, 1);
+        }   // (else the mapping: the same bytes)
+    }
     dev::OnDevice on(P.dev);
     dev::h2d(P.at(s), up, L.up_e);
     dev::h2d(P.at(s) + L.up_e, dn, L.down_e);
@@ -245,6 +255,7 @@ void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
     if (ep_per_layer_)
         std::fprintf(stderr, "[nemochonk] SAGUARO_NC_EP_PER_LAYER=1: expert parallel turns off per layer\n");
     const size_t nl = L_.size();
+    tier_.reset();
     slot_of_.assign(nl, {});
     ram_.assign(nl, {});
     use_.assign(nl, {});
@@ -377,7 +388,13 @@ void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
             if (slot_of_[li][e] < 0) rest.push_back({use_[li][e], (int) e, (int) li});
     order(rest);
     const size_t keep = o.ram_experts < 0 ? rest.size() : std::min<size_t>((size_t) o.ram_experts, rest.size());
-    for (size_t i = 0; i < keep; ++i) {
+    const bool tier = expert_tier_on() && nl > 0 && !path.empty();   // (no file to read: experts made in memory, a test's)
+    if (tier) {
+        std::vector<experts::RamStore::Pair> ranked;
+        for (size_t i = 0; i < keep; ++i) ranked.emplace_back(rest[i].li, rest[i].e);
+        open_tier(ranked);
+    }
+    for (size_t i = 0; i < keep && !tier; ++i) {
         const Layer& L = L_[(size_t) rest[i].li];
         auto& r = ram_[(size_t) rest[i].li][(size_t) rest[i].e];
         r.resize(L.up_e + L.down_e);
@@ -389,8 +406,56 @@ void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
     for (size_t li = 0; li < nl; ++li) publish((int) li);
 }
 
-void NcExperts::host_rows(int li, int e, std::vector<uint8_t>& stage, const uint8_t** up, const uint8_t** down) {
+// The shared tiers over the pack: an expert is its up rows and its down rows.
+void NcExperts::open_tier(const std::vector<experts::RamStore::Pair>& ranked) {
+    experts::ExpertLayout x;
+    x.files = {path_};
+    x.n_expert = (int64_t) L_[0].n;
+    x.align = kExpertAlign;
+    experts::RamOptions r;
+    for (const Layer& L : L_) {
+        if (L.n != L_[0].n) throw std::runtime_error("nemochonk experts: SAGUARO_NC_EXPERT_TIER needs as many experts in every block");
+        x.layers.push_back({{0, L.off_up, L.up_e, L.up_e}, {0, L.off_down, L.down_e, L.down_e}});
+        r.layer_node.push_back(L.node);
+    }
+    r.budget = o_.ram_bytes < 0 ? x.total_bytes() + (uint64_t) (x.n_layers() * x.n_expert) * experts::kPage : (uint64_t) o_.ram_bytes;
+    experts::FileOptions f;
+    f.cache_bytes = (uint64_t) expert_file_slots() * experts::file_slot_bytes(x);
+    tier_mem_ = std::make_unique<experts::OsHostMem>(nullptr, nullptr, nullptr);
+    auto t = std::make_unique<experts::TieredSource>(std::move(x), *tier_mem_);
+    std::string err;
+    if (!t->open(ranked, f, r, err)) throw std::runtime_error("nemochonk experts: " + err);
+    std::fprintf(stderr, "[nemochonk] SAGUARO_NC_EXPERT_TIER=1: %lld experts (%llu MiB) in the RAM store, read cache %llu MiB%s%s\n",
+                 (long long) t->ram().count(), (unsigned long long) t->ram().bytes() >> 20,
+                 (unsigned long long) t->files().bytes() >> 20, t->ram().note().empty() ? "" : "; ", t->ram().note().c_str());
+    tier_ = std::move(t);
+}
+
+void NcExperts::host_rows(int li, int e, std::vector<uint8_t>& stage, const uint8_t** up, const uint8_t** down,
+                          experts::Batch* hold) {
     const Layer& L = L_[(size_t) li];
+    if (tier_) {
+        experts::Batch own;
+        experts::Batch& b = hold ? *hold : own;
+        b.release();   // (the last expert's place, before another is asked for)
+        const int32_t id = e;
+        std::string err;
+        if (tier_->acquire(li, &id, 1, b, err)) {
+            const uint8_t* p = b.blobs[0].p;
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                ++(b.blobs[0].from == experts::Tier::Ram ? st_.lane_ram : st_.lane_file);
+            }
+            if (!hold) {
+                stage.assign(p, p + b.blobs[0].bytes);
+                p = stage.data();
+            }
+            *up = p;
+            *down = p + tier_->layout().part_at(li, 1);
+            return;
+        }
+        std::fprintf(stderr, "[nemochonk] block %d expert %d: %s - read from the mapping\n", L.block, e, err.c_str());
+    }
     {   // the lock for the lookup alone: the lane's threads read the file side by side
         std::lock_guard<std::mutex> g(mu_);
         const auto& r = ram_[(size_t) li][(size_t) e];
@@ -478,6 +543,7 @@ size_t NcExperts::vram_bytes(int dev) const {
 }
 
 size_t NcExperts::ram_bytes() const {
+    if (tier_) return (size_t) tier_->ram().bytes();
     size_t n = 0;
     for (const auto& l : ram_)
         for (const auto& r : l) n += r.size();
@@ -770,6 +836,12 @@ bool NcExperts::ep_on(int dev) {
 }
 
 size_t NcExperts::give_ram(size_t want) {
+    if (tier_) {   // (without the lock: a reader the store waits for may need it)
+        const size_t got = (size_t) tier_->give_way(want);
+        std::lock_guard<std::mutex> g(mu_);
+        st_.gave_ram += got;
+        return got;
+    }
     std::lock_guard<std::mutex> g(mu_);
     struct C {
         double h;
@@ -799,6 +871,7 @@ int64_t NcExperts::resident(int dev) const {
 }
 
 int64_t NcExperts::in_ram() const {
+    if (tier_) return tier_->ram().count();
     int64_t n = 0;
     for (const auto& l : ram_)
         for (const auto& r : l) n += !r.empty();

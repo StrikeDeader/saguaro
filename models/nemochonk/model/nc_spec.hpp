@@ -26,6 +26,7 @@
 #include "nemochonk/model/nc_scratch.hpp"
 #include "nemochonk/model/nc_state.hpp"
 #include "saguaro/config/tuning_table_generated.hpp"
+#include "saguaro/experts/host_mem.hpp"
 #include "saguaro/model/model.hpp"
 
 #include <algorithm>
@@ -192,6 +193,17 @@ inline sm::Placement placement_report(const NcPlacement& pl, const NcCosts& c, c
         if (!last && st.handoff == ex::CommKind::HostBounce) d.host_bytes = 2ull * (8ull << 20);
         d.host_bytes += kc.pin;   // (the pinned ring: host RAM, booked whether or not the card streams - 27 MB)
         r.devices.push_back(d);
+    }
+    if (expert_tier_on()) {   // every trunk expert at most; the plan grants what no card holds and the room allows
+        constexpr uint64_t page = saguaro::experts::kPage;
+        uint64_t largest = 0;
+        for (const NcBlockCost& b : c.blocks) {
+            if (b.mtp || b.n_experts <= 0) continue;
+            const uint64_t one = (b.expert_bytes + kExpertAlign + page - 1) / page * page;
+            r.expert_ram_bytes += one * (uint64_t) b.n_experts;
+            largest = std::max(largest, one);
+        }
+        r.expert_file_bytes = largest * (uint64_t) expert_file_slots();
     }
     r.logits_dev = pl.head_dev();
     r.notes = pl.notes;

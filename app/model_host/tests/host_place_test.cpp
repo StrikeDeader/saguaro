@@ -110,6 +110,23 @@ void nemochonk_cases() {
             CHECK(p.dev == (p.tiers == sm::Tier::host ? -1 : 0), "nemochonk one card: %s on card %d", p.name.c_str(), p.dev);
     }
 
+    // SAGUARO_NC_EXPERT_TIER: the shared RAM store and read cache are in the report only when it is on
+    if (one.placement) {
+        CHECK(!one.placement->expert_ram_bytes && !one.placement->expert_file_bytes, "nemochonk: no shared store by default");
+#if defined(_WIN32)
+        auto tier = [](const char* v) { _putenv_s("SAGUARO_NC_EXPERT_TIER", v); };
+#else
+        auto tier = [](const char* v) { ::setenv("SAGUARO_NC_EXPERT_TIER", v, 1); };
+#endif
+        tier("1");
+        const sm::ModelSpec on = nemochonk::model::describe(config(pack, {0}, *m));
+        tier("");
+        const sm::DevicePlace& c0 = one.placement->devices[0];
+        CHECK(on.placement && on.placement->expert_ram_bytes >= (uint64_t) c0.cache_slots * 4096 &&
+                  on.placement->expert_file_bytes >= 4 * 4096 && on.placement->devices[0].work_bytes == c0.work_bytes,
+              "nemochonk: the shared store and read cache reported");
+    }
+
     // four cards, exec::choose: four stages, the head (and MTP) on the last, each block's parts on its stage's card
     const std::vector<int> devs{0, 1, 2, 3};
     const sm::ModelSpec four = nemochonk::model::describe(config(pack, devs, *m));
