@@ -95,6 +95,8 @@ inline constexpr const char* kSettingsKeys[] = {
     // from the released engines (config/settings.toml's converted section; the readers take them from
     // kernel_settings.hpp's store, and the old env names stay accepted through legacy_env_settings)
     "dirty_cap_mb", "qsa_beside", "gdn_p40", "prefill_mmq_skip", "sm61_dense_mmq", "sm61_dense_mmq_skip",
+    // the prompt attention's integer query on sm_61 (qsa_pattn.cu): a settings key from the start, no env name
+    "sm61_pattn_scores",
 };
 
 inline bool settings_key_known(const std::string& key) {
@@ -416,6 +418,12 @@ inline bool load_settings_file(const std::string& path, Settings& out, std::stri
             }
             if (key == "prefill_mmq_skip") s.switches.prefill_mmq_skip = value.s;
             else s.switches.sm61_dense_mmq_skip = value.s;
+        } else if (key == "sm61_pattn_scores") {
+            if (value.t != strata_fmt::JVal::STR || (value.s != "exact" && value.s != "dp2a" && value.s != "dp4a")) {
+                error = "settings.sm61_pattn_scores: expected \"exact\", \"dp2a\" or \"dp4a\"";
+                return false;
+            }
+            s.switches.sm61_pattn_scores = value.s;
         }
     }
     legacy_env_settings(s, block);   // env-reads-1313-settings: the block's absent keys keep their 1.3 env names working

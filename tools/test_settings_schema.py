@@ -53,7 +53,7 @@ SEED_KEYS = {"memory_mode", "oom_priority", "ram_cap_mib", "vram_cap_mib",
              "router_p40_dry", "scores_p40", "topk_p40",
              # env-reads-1313-settings: the 1.3.12/1.3.13 reads, converted - same ride with the seeds
              "dirty_cap_mb", "qsa_beside", "gdn_p40", "prefill_mmq_skip", "sm61_dense_mmq",
-             "sm61_dense_mmq_skip"}
+             "sm61_dense_mmq_skip", "sm61_pattn_scores"}
 # The complete file (1.4 P6 item 1): every user-facing knob the server and the setup take today - the
 # CLI flags of serve/server.py and saguaro.py, the config JSON keys - has its key (the plan's list; the
 # exclusions - actions, test/internal flags, the build toolchain, the install inputs, the env mechanism,
@@ -71,7 +71,7 @@ COMPLETE_KEYS = {"aliases", "allow", "api_key", "attn_p40", "backend", "cors_ori
                  "priority", "priority_idle_s", "qkv_packed", "qsa_beside", "ram_budget_gib", "ram_cap_mib",
                  "rank_ceiling",
                  "reasoning_effort", "router_p40", "router_p40_dry", "scores_p40",
-                 "sampling", "session_saves", "slot_save_path", "sm61_dense_mmq", "sm61_dense_mmq_skip",
+                 "sampling", "session_saves", "slot_save_path", "sm61_dense_mmq", "sm61_dense_mmq_skip", "sm61_pattn_scores",
                  "spec_pipe", "spec_pipe_adapt", "spec_pipe_chain",
                  "spec_pipe_copy", "spec_pipe_copy_rows", "spec_pipe_gate", "spec_pipe_gate_lo", "spec_pipe_rows",
                  "spec_pipe_rows_lo", "thinking_budget", "tokenizer", "topk_p40", "turbo",
@@ -132,6 +132,7 @@ EXPECTED_DEFAULTS = {
     "slot_save_path": "",
     "sm61_dense_mmq": False,
     "sm61_dense_mmq_skip": "",
+    "sm61_pattn_scores": "exact",
     "spec_pipe": False,
     "spec_pipe_adapt": 0.0,
     "spec_pipe_chain": 7,

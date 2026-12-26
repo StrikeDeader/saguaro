@@ -11,9 +11,14 @@
 //     w = __expf(m - M), L = fmaf(l, w, L), acc = fmaf(acc_c, w, acc); out = L > 0 ? acc / L : 0.
 // qsa_pattn_parity compares the outputs with qsa_decode_attn_batch's byte for byte on synthetic selections.
 // Only the default variant of the contributor's PR (#3943) is kept: ps_score_x_kernel + ps_value_d4_kernel.
+//
+// sm61_pattn_scores "dp2a" / "dp4a" (config/settings.toml; sm_61, Qwen4's shape) replaces the score kernel by ps_score_int_kernel, whose query is
+// integer.  NOT bit for bit; qsa_pattn_parity --bits holds it to a CPU reference.
 #define SAGUARO_KGEO_TU 1   // compiled once per shape: see core/kernel_geo.hpp
 #include "saguaro_qfn/core/kernel_geo.hpp"
+#include "saguaro_qfn/core/kernel_settings.hpp"
 #include "saguaro_qfn/kernels/qsa_pattn.hpp"
+#include "saguaro_qfn/kernels/dp4a.hpp"
 #include "saguaro_qfn/kernels/kv_q8.hpp"
 #include "saguaro_qfn/core/geometry.hpp"
 
@@ -420,32 +425,173 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
     }
 }
 
-bool sm6x_device() {
+#if SAGUARO_KGEO_QWEN4
+// ---------------------------------------------------------------------------------------------------------------------
+// ps_score_int_kernel: ps_score_x_kernel's scores with an integer query, so the int8 K codes need no conversion to float
+// (a quarter-rate instruction on sm_61, where dp4a / dp2a run at the full rate) and more blocks fit on an SM.
+//   exact   score = sum over 256 dims of q[d] * ((float) code[d] * k_scale[d / 64]) / 16
+//   here    score = sum over the 4 groups of (float) (sum over 64 dims of Q[d] * code[d]) * k_scale[g] * step[g]
+//           Q[d] = rint(q[d] / step'),  step' = max |q| over the 64 values / QMAX,  step = step' / 16
+// The inner sum is integer and exact: 64 * 127 * 127 = 1.0e6 at 8 bits, 64 * 32767 * 127 = 2.7e8 at 16 (int32 holds
+// 2.1e9).  The only new error is Q's rounding, at most half a step a value; max-abs scaling cannot saturate.
+static_assert(G == WARPS && KG::kNKV == 2, "ps_score_int_kernel is written for a warp per head and two KV heads");
+
+/// The integer query of one (query, KV head), in the order the score kernel reads it: lane L of a warp works on dims
+/// 16 (L & 15) .. + 15 of four heads, and its slot i holds head 4 (L >> 4) + (i ^ (L & 3)), so no exchange needs a select.
+template <int BITS> struct alignas(16) QInt {
+    static constexpr int W = BITS / 2, QMAX = BITS == 8 ? 127 : 32767;   // W: 32-bit words per 16 values
+    int w[32][4][W];
+    float step[32];   // lane L ends up with head 4 (L >> 4) + (L & 3) and group (L >> 2) & 3: that pair's step / 16
+};
+
+// a block per (KV head, query), a warp per head, 8 dims a lane
+template <int BITS>
+__global__ void __launch_bounds__(THREADS) quantize_kernel(const float* __restrict__ q, QInt<BITS>* __restrict__ out) {
+    using Q = QInt<BITS>;
+    const int block = blockIdx.y * KG::kNKV + blockIdx.x, h = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const float* x = q + ((size_t) block * G + h) * HD + lane * 8;
+    float v[8], top = 0.0f;
+#pragma unroll
+    for (int d = 0; d < 8; ++d) { v[d] = __ldg(x + d); top = fmaxf(top, fabsf(v[d])); }
+#pragma unroll
+    for (int o = 1; o < 8; o <<= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));   // the group's 8 lanes
+    const float up = top > 0.0f ? Q::QMAX / top : 0.0f;
+    constexpr int N = Q::W / 2, PER = 8 / N;   // this lane's words, and the values in a word
+    const int seg = lane >> 1, reader = (h >> 2) * 16 + seg, slot = (h ^ seg) & 3;
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+        uint32_t word = 0;
+#pragma unroll
+        for (int e = 0; e < PER; ++e) word |= ((uint32_t) __float2int_rn(v[j * PER + e] * up) & ((1u << BITS) - 1)) << (BITS * e);
+        out[block].w[reader][slot][(lane & 1) * N + j] = (int) word;
+    }
+    if ((lane & 7) == 0) out[block].step[(h >> 2) * 16 + (lane >> 3) * 4 + (h & 3)] = top / Q::QMAX / 16.0f;
+}
+
+template <int BITS> __device__ __forceinline__ int dot16(const int (&q)[QInt<BITS>::W], const int4& k) {
+    const int kw[4] = {k.x, k.y, k.z, k.w};
+    int r = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        if constexpr (BITS == 8) r = STRATA_DP4A(q[j], kw[j], r);
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 610   // (sm_60 has no dp2a: a build that includes it only has to compile)
+        else r = __dp2a_hi(q[2 * j + 1], kw[j], __dp2a_lo(q[2 * j], kw[j], r));
+#endif
+    }
+    return r;
+}
+
+// one cell: the integer sum over this lane's 64-value group for its head, then the one conversion to float
+template <int BITS>
+__device__ __forceinline__ float group_score(const int (&q)[4][QInt<BITS>::W], const int4& k, float scale) {
+    int r[4];
+#pragma unroll
+    for (int s = 0; s < 4; ++s) r[s] = dot16<BITS>(q[s], k);
+#pragma unroll
+    for (int n = 2; n > 0; n >>= 1)
+#pragma unroll
+        for (int s = 0; s < n; ++s) r[s] += __shfl_xor_sync(0xffffffffu, r[s + n], n);   // slot s + n there is head s here
+    return (float) r[0] * scale;
+}
+
+// Blocks, chunk softmax and output layout are ps_score_x_kernel's.  K is read straight from the pool, not staged.
+template <int BITS>
+__global__ void __launch_bounds__(THREADS, 3) ps_score_int_kernel(const QInt<BITS>* __restrict__ qi, QsaAttnPools p,
+                                                                  const int32_t* __restrict__ ids,
+                                                                  const int32_t* __restrict__ step, int page_size,
+                                                                  float* __restrict__ blocks, int n_chunks, int cap) {
+    constexpr int KV = KG::kNKV;
+    const int chunk = blockIdx.x, kvh = blockIdx.y, z = blockIdx.z, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    float* const blk = blocks + (((size_t) z * KV + kvh) * n_chunks + chunk) * PS_BLK;
+    __shared__ float sks[CHUNK][NSC], sp[G][CHUNK];
+    __shared__ int srow[CHUNK];
+    const int n_here = min(CHUNK, __ldg(step + (size_t) z * kStepCount + kStepWidth) - chunk * CHUNK);
+    if (n_here <= 0) {
+        if (t < G) { blk[G * CHUNK + 2 * CHUNK + t] = -FLT_MAX; blk[G * CHUNK + 2 * CHUNK + G + t] = 0.0f; }
+        return;
+    }
+    if (t < CHUNK) {
+        const long long r = cell_row(p, ids + (size_t) z * cap, chunk * CHUNK, t, n_here, KV, kvh, page_size);
+        srow[t] = (int) r;   // -1: masked or absent
+        reinterpret_cast<long long*>(blk + G * CHUNK)[t] = r;
+    }
+    int q[4][QInt<BITS>::W];
+    const QInt<BITS>& mine = qi[z * KV + kvh];
+#pragma unroll
+    for (int j = 0; j < QInt<BITS>::W; ++j) reinterpret_cast<int4*>(q)[j] = __ldg(reinterpret_cast<const int4*>(mine.w[lane]) + j);
+    const float qstep = __ldg(&mine.step[lane]);
+    __syncthreads();
+    {   // as stage_rows: a masked cell reads row 0 (its score is dropped below), a scale that is not finite reads as 0
+        const float sc = __half2float(__ushort_as_half(__ldg(p.k_scale + (size_t) max(srow[t >> 2], 0) * NSC + (t & 3))));
+        sks[t >> 2][t & 3] = isfinite(sc) ? sc : 0.0f;
+    }
+    __syncthreads();
+    const int g = (lane >> 2) & 3;
+    const auto cell = [&](int c) {
+        const int4 k = __ldg(reinterpret_cast<const int4*>(p.k_q + (size_t) max(srow[c], 0) * HD) + (lane & 15));
+        return group_score<BITS>(q, k, sks[c][g] * qstep);
+    };
+    for (int ca = warp; ca < n_here; ca += 2 * WARPS) {   // two cells: lanes with bit 2 set take them the other way round
+        const int cb = ca + WARPS, c1 = (lane & 4) ? cb : ca, c2 = (lane & 4) ? ca : cb;
+        const float x1 = cell(c1), x2 = cell(c2);
+        float v = x1 + __shfl_xor_sync(0xffffffffu, x2, 4);
+        v += __shfl_xor_sync(0xffffffffu, v, 8);
+        if (!(lane & 8)) sp[(lane >> 4) * 4 + (lane & 3)][c1] = v;
+    }
+    __syncthreads();
+    const bool va = lane < n_here && srow[lane] >= 0, vb = lane + 32 < n_here && srow[lane + 32] >= 0;
+    const float a = va ? sp[warp][lane] : -FLT_MAX, b = vb ? sp[warp][lane + 32] : -FLT_MAX;   // a warp per head
+    const float m = warp_max_x(fmaxf(a, b)), ea = va ? __expf(a - m) : 0.0f, eb = vb ? __expf(b - m) : 0.0f;
+    blk[warp * CHUNK + lane] = ea;
+    blk[warp * CHUNK + lane + 32] = eb;
+    const float l = warp_sum_x(ea + eb);
+    if (lane == 0) { blk[G * CHUNK + 2 * CHUNK + warp] = m; blk[G * CHUNK + 2 * CHUNK + G + warp] = l; }
+}
+
+template <int BITS>
+void launch_score_int(const float* q, const QsaAttnPools& p, const int32_t* ids, const int32_t* steps, int page_size,
+                      float* blocks, int n_chunks, int cap, int nb, cudaStream_t st) {
+    auto* const qi = reinterpret_cast<QInt<BITS>*>(blocks + (size_t) nb * KG::kNKV * n_chunks * PS_BLK);   // behind the blocks
+    const dim3 gq(KG::kNKV, (unsigned) nb), g1((unsigned) n_chunks, KG::kNKV, (unsigned) nb);
+    quantize_kernel<BITS><<<gq, THREADS, 0, st>>>(q, qi);
+    ps_score_int_kernel<BITS><<<g1, THREADS, 0, st>>>(qi, p, ids, steps, page_size, blocks, n_chunks, cap);
+}
+/// floats of scratch the integer queries of one query take
+constexpr uint64_t qint_floats(int bits) { return KG::kNKV * (bits == 8 ? sizeof(QInt<8>) : sizeof(QInt<16>)) / sizeof(float); }
+static_assert(PS_BLK * sizeof(float) % alignof(QInt<8>) == 0, "the integer queries follow the blocks");
+#endif
+
+// the setting sm61_pattn_scores, read once: "dp2a" 16 and "dp4a" 8 bits for ps_score_int_kernel's query, "exact" 0 (the exact kernel)
+int query_bits() {
+    static const int bits = [] {
+        const std::string& v = ::strata::core::kernel_switches().sm61_pattn_scores;
+        return v == "dp4a" ? 8 : v == "dp2a" ? 16 : 0;
+    }();
+    return bits;
+}
+
+int device_cc() {   // 10 x major + minor, 0: not known
     static int cc[64] = {};
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
     if (cc[dev] == 0) {
-        int major = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
             cudaGetLastError();
-            return false;
+            return 0;
         }
-        cc[dev] = major;
+        cc[dev] = 10 * major + minor;
     }
-    return cc[dev] == 6;
+    return cc[dev];
 }
 
 }  // namespace
 
-bool qsa_pattn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
-                     const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q,
-                     void* stream) {
-    return sm6x_device() && qsa_pattn_batch_any_arch(q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream);
-}
-
-bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
-                              int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn,
-                              int64_t n_q, void* stream) {
+// every query of the chunk, in batches the scratch holds; bits 0: the exact score kernel, 8 / 16: ps_score_int_kernel
+static bool run_batches(int bits, const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                        int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q,
+                        void* stream) {
     if (n_q <= 0) return true;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
         !pools.page_table || pools.k_q == nullptr || pools.v_q == nullptr || pools.k_q4 != nullptr ||
@@ -456,7 +602,12 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
     const float scale = 1.0f / sqrtf((float) HD);
     if (n_chunks > NCM) return false;   // a longer selection keeps the usual path
     // the scratch holds the blocks of one batch of queries (probabilities, rows, m and l of every chunk), evenly split
-    const uint64_t per_q = (uint64_t) s.n_head_kv * (uint64_t) n_chunks * PS_BLK;
+    uint64_t per_q = (uint64_t) s.n_head_kv * (uint64_t) n_chunks * PS_BLK;
+#if SAGUARO_KGEO_QWEN4
+    if (bits != 0) per_q += qint_floats(bits);
+#else
+    if (bits != 0) return false;   // Qwen4's shape only
+#endif
     const int64_t max_batch = (int64_t) (scratch_floats / per_q);
     if (max_batch < 1) return false;
     const int64_t n_batches = (n_q + max_batch - 1) / max_batch;
@@ -468,6 +619,11 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
         const float* qb = q + (size_t) t0 * s.n_head * HD;
         const int32_t* ib = ids + (size_t) t0 * cap;
         const int32_t* sb = steps + (size_t) t0 * kStepCount;
+#if SAGUARO_KGEO_QWEN4
+        if (bits == 8) launch_score_int<8>(qb, pools, ib, sb, (int) s.page_size, scratch, n_chunks, (int) cap, (int) nb, st);
+        else if (bits == 16) launch_score_int<16>(qb, pools, ib, sb, (int) s.page_size, scratch, n_chunks, (int) cap, (int) nb, st);
+        else
+#endif
         ps_score_x_kernel<1><<<g1, THREADS, 0, st>>>(qb, pools, ib, sb, (int) s.n_head_kv, (int) s.page_size, scale,
                                                      scratch, n_chunks, (int) cap);
         ps_value_d4_kernel<<<g2, 64, 0, st>>>(pools, sb, scratch, (int) s.n_head_kv, n_chunks,
@@ -486,11 +642,43 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
     return true;
 }
 
+bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                              int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn,
+                              int64_t n_q, void* stream) {
+    return run_batches(0, q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream);
+}
+
+bool qsa_pattn_batch_int(int bits, const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                         int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q,
+                         void* stream) {
+    if (device_cc() < 61 || (bits != 8 && bits != 16)) return false;   // (sm_60 has no dp2a)
+    return run_batches(bits, q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream);
+}
+
+bool qsa_pattn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                     const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q,
+                     void* stream) {
+    const int cc = device_cc();
+    if (cc / 10 != 6) return false;
+    const int bits = cc == 61 && SAGUARO_KGEO_QWEN4 ? query_bits() : 0;
+    if (bits != 0) {
+        if (run_batches(bits, q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream)) {
+            static const int once = std::fprintf(stderr, "saguaro pattn: sm61_pattn_scores=%s: the prompt's attention "
+                                                         "scores read an integer query (faster, not bit for bit)\n", bits == 8 ? "dp4a" : "dp2a");
+            (void) once;
+            return true;
+        }
+    }
+    return run_batches(0, q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream);
+}
+
 #else  // not a pre-sm_75 CUDA build
 bool qsa_pattn_batch(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t, const QsaShapes&,
                      float*, uint64_t, float*, int64_t, void*) { return false; }
 bool qsa_pattn_batch_any_arch(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t, const QsaShapes&,
                               float*, uint64_t, float*, int64_t, void*) { return false; }
+bool qsa_pattn_batch_int(int, const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t, const QsaShapes&,
+                         float*, uint64_t, float*, int64_t, void*) { return false; }
 #endif
 
 }  // namespace SAGUARO_KGEO_NS
@@ -498,6 +686,7 @@ bool qsa_pattn_batch_any_arch(const float*, const QsaAttnPools&, const int32_t*,
 #define STRATA_QSA_PATTN_API(KGX) \
     KGX(int, pattn_mode, (), ()) \
     KGX(bool, qsa_pattn_batch, (const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q, void* stream), (q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream)) \
-    KGX(bool, qsa_pattn_batch_any_arch, (const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q, void* stream), (q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream))
+    KGX(bool, qsa_pattn_batch_any_arch, (const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q, void* stream), (q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream)) \
+    KGX(bool, qsa_pattn_batch_int, (int bits, const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q, void* stream), (bits, q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream))
 SAGUARO_KGEO_ENTRY_POINTS(STRATA_QSA_PATTN_API)
 }  // namespace strata::kernels
