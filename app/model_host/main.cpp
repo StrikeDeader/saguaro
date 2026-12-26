@@ -1,6 +1,7 @@
 // app/model_host/main.cpp - `saguaro-model`'s entry: the families this build carries, the part memory it binds.
 #include "host_main.hpp"
 
+#include "ds4/ds4_model_host.hpp"
 #include "glimmer/glm_model.hpp"
 #include "nemochonk/model/nc_model.hpp"
 #include "qfn/qfn_model.hpp"
@@ -23,6 +24,7 @@ int main(int argc, char** argv) {
     // (PLAN-p4-qfn-model-1 part 1: QFN's declaration + seat; its bind() refuses by name until MU-6's
     // routing unit - the LegacyDriver path serves QFN until then)
     saguaro::model::qfn::register_qfn();
+    saguaro::model::ds4::register_ds4();   // (plans on every build; loads with SAGUARO_HOST_DS4)
 #if defined(SAGUARO_HOST_DEVICE) && defined(SAGUARO_HOST_HIP)
     saguaro::app::HostSeat seat;
     seat.make_picker = &make_picker;
