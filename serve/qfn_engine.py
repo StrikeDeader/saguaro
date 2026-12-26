@@ -3502,6 +3502,10 @@ class StrataEngine:
                     yield None
             elif line.startswith("BRA "):                    # BRA <slot> 1 prompt=N reused=R read_ms=M wait_ms=W
                 bra = parse_bra_line(line)
+                if bra is None and (len(f) < 3 or f[2] not in ("0", "1")):
+                    # as before the parse_bra_line extraction: any flag other than "1" (including a short
+                    # line) is a refusal, not a reason to keep waiting for a BRA that will not come
+                    return {"start": False, "why": f[3] if len(f) > 3 else ""}
                 if bra is None:
                     yield None
                     continue

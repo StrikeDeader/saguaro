@@ -6,6 +6,7 @@ engine below speaks that protocol behind the real StrataEngine: the STAT lines r
 (self.stat / stat_history) and never a request's token stream, and the BDONE tail lands in the request's figures
 (the rows' hit_rate and drafts).  The tail is optional: an older engine's five-field line parses as before.
 """
+import queue
 import sys
 import tempfile
 import threading
@@ -204,6 +205,51 @@ class FakeBatchEngineOld(unittest.TestCase):
         self.assertEqual(last["finish"], "stop")
         self.assertEqual(last["generated"], 4)                      # BDONE's count replaces the admission's 0
         self.assertEqual(last["prompt_tokens"], 5)                  # the admission's (BRA's) figures, untouched
+
+
+class _AlwaysDue:
+    def heartbeat_due(self, beat, interval=None):
+        return True
+
+
+class AdmissionMalformedBra(unittest.TestCase):
+    """parse_bra_line returns None for a short BRA or a flag other than 0/1; _admission_wait must answer a
+    refusal there, as the inlined code did (any flag != "1"), not wait for a BRA that will not come."""
+
+    def admit(self, lines):
+        eng = object.__new__(StrataEngine)
+        eng.slot_q = [queue.Queue()]
+        for l in lines:
+            eng.slot_q[0].put(l)
+        eng._send = lambda s: None
+        eng._client = _AlwaysDue
+        gen = eng._admission_wait(0, threading.Event(), {})
+        try:
+            return next(gen)
+        except StopIteration as e:
+            return e.value
+
+    def test_short_bra_is_a_refusal(self):
+        self.assertEqual(self.admit(["BRA 0"]), {"start": False, "why": ""})
+
+    def test_unknown_flag_is_a_refusal(self):
+        self.assertEqual(self.admit(["BRA 0 2 bogus"]), {"start": False, "why": "bogus"})
+
+    def test_a_zero_flag_still_refuses_with_its_reason(self):
+        self.assertEqual(self.admit(["BRA 0 0 mem"]), {"start": False, "why": "mem"})
+
+    def test_unparsable_slot_heartbeats_then_admits(self):
+        eng = object.__new__(StrataEngine)
+        eng.slot_q = [queue.Queue()]
+        eng.slot_q[0].put("BRA x 1 prompt=4 reused=0 read_ms=1.0 wait_ms=0.0")
+        eng.slot_q[0].put("BRA 0 1 prompt=4 reused=0 read_ms=1.0 wait_ms=0.0")
+        eng._send = lambda s: None
+        eng._client = _AlwaysDue
+        gen = eng._admission_wait(0, threading.Event(), {})
+        self.assertIsNone(next(gen))
+        with self.assertRaises(StopIteration) as caught:
+            next(gen)
+        self.assertTrue(caught.exception.value["start"])
 
 
 if __name__ == "__main__":
