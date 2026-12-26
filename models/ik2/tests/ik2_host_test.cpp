@@ -166,9 +166,8 @@ int main() {
     cfg.layout.clear(), cfg.devices = {1};
     expect(has(f->describe(cfg).placement->notes.at(0), "VISIBLE"), "a card past the first: by the visible-devices setting");
     check_experts(path, g);
-    cfg.devices = {0}, cfg.parallel = 2;
-    expect(has(f->factory(cfg)->bind({}).message, "--parallel 1"), "two chats are refused by name");
-    cfg.parallel = 1;
+    cfg.devices = {0};
+    expect(fam::host_keep(s, 0, 4096, 2) > fam::host_keep(s, 0, 4096, 1) + s.state[0].bytes_per_cell * 4096, "a second chat's state is kept free too");
 
     auto m = f->factory(cfg);
     ReadCtx rc;

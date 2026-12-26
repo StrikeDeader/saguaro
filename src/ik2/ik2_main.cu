@@ -9022,10 +9022,14 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
         if (cand) {
             const size_t cs = 2 + 2 * (size_t) kCandCap;
             k::softcap(W.logits, (size_t) T * c.n_rows, c.logit_cap, g_s);
+#ifdef SAGUARO_IK2_HOSTED
+            (void) cs;   // (the host samples from the rows' logits)
+#else
             for (int t = 0; t < T; ++t)
                 k::cand_topk(W.logits + (size_t) t * c.n_rows, c.n_vocab, -c.logit_cap, c.logit_cap, kCandK, kCandCap,
                              W.cand_part, g_parb.cand_d + t * cs, g_s);
             CU(cudaMemcpyAsync(g_parb.cand_h, g_parb.cand_d, (size_t) T * cs * 4, cudaMemcpyDeviceToHost, g_s));
+#endif
         }
     }
 }
@@ -17859,11 +17863,8 @@ int main(int argc, char** argv) {
 // load's locals live
 namespace {
 struct HostedCall {
-    const std::vector<ik2::host::VisitState>* st = nullptr;
-    const int32_t* tok = nullptr;
-    int n = 0;
-    int64_t pos = 0;
-    float* logits = nullptr;
+    std::span<const ik2::host::Row> rows;   // one row: its tokens are read; several: one token each, one step
+    float* logits = nullptr;                // [rows][n_vocab], each row's last token's
     int dev = -1;
     const std::atomic<bool>* stop = nullptr;
     int64_t done = 0;
@@ -17875,81 +17876,179 @@ HostedCall* g_hcall = nullptr;            // under g_hmu, as the two below
 enum class Hosted { kNone, kLoading, kReady, kFailed } g_hstate = Hosted::kNone;
 std::string g_herr;
 int g_hchunk = 0;
-std::vector<ik2::host::VisitState> g_hbound;
 
-// the visits at the caller's state; the token graphs hold its addresses, so a change drops them
-bool hosted_bind(Model& M, const std::vector<ik2::host::VisitState>& st, std::string& err) {
-    const int nv = M.c.n_visit;
-    if (st.size() != (size_t) nv * g_tpn) {
-        err = "the state has " + std::to_string(st.size()) + " visits, not " + std::to_string(nv * g_tpn);
-        return false;
+// The conversations the token graphs were recorded for: the graphs hold a conversation's addresses, so each slot keeps
+// its own (g_fgraph / g_tpgraph are the bound slot's) and a state at other addresses takes the slot longest unused.
+struct HostedSlot {
+    std::vector<ik2::host::VisitState> st;
+    FastGraph f[4], tp[4];
+    uint64_t used = 0;
+};
+std::vector<HostedSlot> g_hslots;
+int g_hcur = -1;
+uint64_t g_htick = 0;
+
+void hosted_drop(FastGraph& G) {
+    if (G.exec) cudaGraphExecDestroy(G.exec), cudaGraphDestroy(G.graph), G.exec = nullptr, G.graph = nullptr;
+}
+
+// the slot of a state (`since`: slots used from this tick on are the step's own); its graphs dropped where it is new
+int hosted_slot(Model& M, const std::vector<ik2::host::VisitState>& st, uint64_t since) {
+    int s = -1;
+    for (int i = 0; i < (int) g_hslots.size() && s < 0; ++i)
+        if (g_hslots[i].st == st) s = i;
+    if (s < 0) {
+        for (int i = 0; i < (int) g_hslots.size(); ++i)
+            if (g_hslots[i].used < since && (s < 0 || g_hslots[i].used < g_hslots[s].used)) s = i;
+        for (int m = 0; m < g_tpn; ++m) {
+            use_dev(m);
+            CU(cudaStreamSynchronize(g_s));
+        }
+        use_dev(0);
+        HostedSlot& S = g_hslots[s];
+        for (int i = 0; i < 4; ++i) {
+            hosted_drop(s == g_hcur ? g_fgraph[i] : S.f[i]);
+            hosted_drop(s == g_hcur ? g_tpgraph[i] : S.tp[i]);
+        }
+        for (auto& G : g_pgraph)
+            if (G.first & (2 << s)) hosted_drop(G.second);
+        S.st = st;
+        for (int v = 0; v < M.c.n_visit; ++v) {
+            const auto& x = st[(size_t) v];
+            g_slots[s][v] = g_kv_fp8 ? SlotVisit{(uint8_t*) x.k, (uint8_t*) x.v, nullptr, nullptr, x.h_k, x.h_v, x.h_attn, x.h_mlp}
+                                     : SlotVisit{nullptr, nullptr, (uint16_t*) x.k, (uint16_t*) x.v, x.h_k, x.h_v, x.h_attn, x.h_mlp};
+        }
+        if (s == g_hcur) g_hcur = -1 - s - 1;   // (bound at its old addresses: bind it again)
     }
-    if (st == g_hbound) return true;
-    for (int m = 0; m < g_tpn; ++m) {
-        use_dev(m);
-        CU(cudaStreamSynchronize(g_s));
+    g_hslots[s].used = ++g_htick;
+    return s;
+}
+
+// the visits at a slot's state, its graphs in place
+void hosted_bind(Model& M, int s) {
+    if (s == g_hcur) return;
+    const int was = g_hcur >= 0 ? g_hcur : g_hcur <= -2 ? -2 - g_hcur : -1;
+    if (was != s) {
+        for (int i = 0; i < 4; ++i) {
+            if (was >= 0) std::swap(g_hslots[was].f[i], g_fgraph[i]), std::swap(g_hslots[was].tp[i], g_tpgraph[i]);
+            std::swap(g_hslots[s].f[i], g_fgraph[i]), std::swap(g_hslots[s].tp[i], g_tpgraph[i]);
+        }
     }
-    for (FastGraph* G : {&g_fgraph[0], &g_fgraph[1], &g_fgraph[2], &g_fgraph[3], &g_tpgraph[0], &g_tpgraph[1],
-                         &g_tpgraph[2], &g_tpgraph[3]})
-        if (G->exec) cudaGraphExecDestroy(G->exec), cudaGraphDestroy(G->graph), G->exec = nullptr, G->graph = nullptr;
     auto set = [](Visit& V, const ik2::host::VisitState& x) {
         if (g_kv_fp8) V.kc8 = (uint8_t*) x.k, V.vc8 = (uint8_t*) x.v;
         else V.kc = (uint16_t*) x.k, V.vc = (uint16_t*) x.v;
         V.h_k = x.h_k, V.h_v = x.h_v, V.h_attn = x.h_attn, V.h_mlp = x.h_mlp, V.kv_cap = x.cap;
     };
+    const int nv = M.c.n_visit;
     for (int m = 0; m < g_tpn; ++m)
         for (int v = 0; v < nv; ++v) {
-            const auto& x = st[(size_t) m * nv + v];
+            const auto& x = g_hslots[s].st[(size_t) m * nv + v];
             set(M.V[(size_t) m * nv + v], x);   // (under --tp the main model lists every member's visits)
             if (m) set(g_tpm[m]->V[v], x);
         }
-    g_hbound = st;
-    use_dev(0);
-    return true;
+    g_hcur = s;
 }
 
-void hosted_run(Model& M, HostedCall& c) {
-    if (!hosted_bind(M, *c.st, c.err)) return;
-    if (c.pos == 0) {   // (a new conversation)
-        const size_t KD = (size_t) M.c.KV * M.c.D, C = M.c.C;
-        for (int m = 0; m < g_tpn; ++m) {
-            use_dev(m);
-            for (int v = 0; v < M.c.n_visit; ++v) {
-                const auto& x = (*c.st)[(size_t) m * M.c.n_visit + v];
-                for (float* h : {x.h_k, x.h_v}) CU(cudaMemsetAsync(h, 0, 3 * KD * 4, g_s));
-                for (float* h : {x.h_attn, x.h_mlp}) CU(cudaMemsetAsync(h, 0, 3 * C * 4, g_s));
-            }
+void hosted_clear_convs(Model& M, const std::vector<ik2::host::VisitState>& st) {   // (a new conversation)
+    const size_t KD = (size_t) M.c.KV * M.c.D, C = M.c.C;
+    for (int m = 0; m < g_tpn; ++m) {
+        use_dev(m);
+        for (int v = 0; v < M.c.n_visit; ++v) {
+            const auto& x = st[(size_t) m * M.c.n_visit + v];
+            for (float* h : {x.h_k, x.h_v}) CU(cudaMemsetAsync(h, 0, 3 * KD * 4, g_s));
+            for (float* h : {x.h_attn, x.h_mlp}) CU(cudaMemsetAsync(h, 0, 3 * C * 4, g_s));
         }
-        use_dev(0);
     }
+    use_dev(0);
+}
+
+// row r's tokens through forward(), its last token's logits where wanted; false: stopped between two passes
+bool hosted_row(Model& M, HostedCall& c, size_t r) {
+    const auto& R = c.rows[r];
+    hosted_bind(M, hosted_slot(M, *R.st, ~uint64_t{0}));
+    if (R.pos == 0) hosted_clear_convs(M, *R.st);
     std::vector<float> lo;
     std::vector<int> am;
     double t_exp = 0;
-    while (c.done < c.n) {
-        if (c.done && c.stop && c.stop->load(std::memory_order_relaxed)) break;
-        const int n = (int) std::min<int64_t>(g_hchunk, c.n - c.done);
-        const bool last = c.done + n == c.n;
-        forward(M, c.tok + c.done, n, (int) (c.pos + c.done), false, last && c.logits ? OutMode::kLogits : OutMode::kNone,
+    for (int at = 0; at < R.n;) {
+        if (at && c.stop && c.stop->load(std::memory_order_relaxed)) break;
+        const int n = std::min(g_hchunk, R.n - at);
+        const bool last = at + n == R.n;
+        forward(M, R.tokens + at, n, (int) R.pos + at, false, last && c.logits ? OutMode::kLogits : OutMode::kNone,
                 std::string(), lo, &am, t_exp);
-        c.done += n;
+        at += n, c.done += n;
+        if (!last) continue;
+        for (int m = g_tpn - 1; m >= 0; --m) {
+            use_dev(m);
+            CU(cudaStreamSynchronize(g_s));
+        }
+        if (!c.logits) return true;
+        float* to = c.logits + r * (size_t) M.c.n_vocab;
+        if (c.dev < 0) std::memcpy(to, lo.data(), (size_t) M.c.n_vocab * 4);
+        else {
+            use_dev(c.dev);
+            CU(cudaMemcpy(to, lo.data(), (size_t) M.c.n_vocab * 4, cudaMemcpyHostToDevice));
+            use_dev(0);
+        }
+        return true;
     }
-    for (int m = g_tpn - 1; m >= 0; --m) {
-        use_dev(m);
-        CU(cudaStreamSynchronize(g_s));
+    use_dev(0);
+    CU(cudaStreamSynchronize(g_s));
+    return false;
+}
+
+// several rows of one token each in one pass (par_step): one GPU that holds every expert
+void hosted_par(Model& M, HostedCall& c) {
+    const int T = (int) c.rows.size();
+    const uint64_t since = g_htick + 1;
+    std::vector<std::pair<int, int>> by;   // (par_step takes its rows by slot)
+    for (int t = 0; t < T; ++t) by.push_back({hosted_slot(M, *c.rows[t].st, since), t});
+    std::sort(by.begin(), by.end());
+    int tok[kParMax], pos[kParMax], sl[kParMax], am[kParMax];
+    int cap = 0;
+    for (int i = 0; i < T; ++i) {
+        const auto& R = c.rows[by[i].second];
+        tok[i] = R.tokens[0], pos[i] = (int) R.pos, sl[i] = by[i].first;
+        for (int v = 0; v < M.c.n_visit; ++v)
+            if (!M.L[M.V[v].l].sliding) cap = std::max(cap, (*R.st)[(size_t) v].cap);
     }
-    if (c.done < c.n || !c.logits) return;
-    if (c.dev < 0) std::memcpy(c.logits, lo.data(), (size_t) M.c.n_vocab * 4);
-    else {
-        use_dev(c.dev);
-        CU(cudaMemcpy(c.logits, lo.data(), (size_t) M.c.n_vocab * 4, cudaMemcpyHostToDevice));
-        use_dev(0);
+    std::vector<int> caps;
+    for (Visit& V : M.V) {   // (a full visit's rows are at pos % cap: any cap past every row's position)
+        caps.push_back(V.kv_cap);
+        if (!M.L[V.l].sliding) V.kv_cap = cap;
+        else V.kv_cap = (*c.rows[0].st)[caps.size() - 1].cap;
     }
+    par_step(M, T, tok, pos, sl, c.logits != nullptr, am);
+    for (size_t v = 0; v < M.V.size(); ++v) M.V[v].kv_cap = caps[v];
+    c.done += T;
+    if (!c.logits) return;
+    for (int i = 0; i < T; ++i)
+        CU(cudaMemcpyAsync(c.logits + (size_t) by[i].second * M.c.n_vocab, dev_work(0).logits + (size_t) i * M.c.n_rows,
+                           (size_t) M.c.n_vocab * 4, c.dev < 0 ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice, g_s));
+    CU(cudaStreamSynchronize(g_s));
+}
+
+void hosted_run(Model& M, HostedCall& c) {
+    for (const auto& R : c.rows)
+        if (R.st->size() != (size_t) M.c.n_visit * g_tpn) {
+            c.err = "the state has " + std::to_string(R.st->size()) + " visits, not " + std::to_string(M.c.n_visit * g_tpn);
+            return;
+        }
+    bool one = g_fast && g_tpn == 1 && c.rows.size() > 1 && c.rows.size() <= g_hslots.size();
+    for (const auto& R : c.rows) one = one && R.n == 1 && R.pos > 0;
+    static_assert(kParMax == ik2::host::kMaxRows);
+    if (one) return hosted_par(M, c);
+    for (size_t r = 0; r < c.rows.size(); ++r)   // (experts in RAM, a pair: the rows one after another)
+        if (!hosted_row(M, c, r)) return;
 }
 }  // namespace
 
 void hosted_serve(Model& M) {
     std::unique_lock<std::mutex> lk(g_hmu);
     g_hosted_load = false;
+    g_hslots.resize(kParMax);
+    g_slots.assign(kParMax, std::vector<SlotVisit>(M.V.size()));
+    if (g_fast && g_tpn == 1) par_init(M);
     g_hstate = Hosted::kReady;
     g_hcv.notify_all();
     for (;;) {   // (until the process ends: the engine's VRAM is the process's)
@@ -18001,10 +18100,9 @@ bool load(const Config& cfg, std::string& err) {
     return false;
 }
 
-bool forward(const std::vector<VisitState>& st, const int32_t* tokens, int n, int64_t pos, float* logits, int dev,
-             const std::atomic<bool>* stop, int64_t& done, std::string& err) {
+bool forward(std::span<const Row> rows, float* logits, int dev, const std::atomic<bool>* stop, int64_t& done, std::string& err) {
     HostedCall c;
-    c.st = &st, c.tok = tokens, c.n = n, c.pos = pos, c.logits = logits, c.dev = dev, c.stop = stop;
+    c.rows = rows, c.logits = logits, c.dev = dev, c.stop = stop;
     std::unique_lock<std::mutex> lk(g_hmu);
     if (g_hstate != Hosted::kReady) {
         err = "the engine is not loaded";

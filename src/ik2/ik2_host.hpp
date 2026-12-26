@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -44,10 +45,19 @@ struct VisitState {
 // dynamic offload path) and fetches the others from host memory.
 bool load(const Config& c, std::string& err);
 
-// tokens at pos .. pos + n - 1 of the conversation whose state is st ([member x visits + visit]). pos 0 starts it: the
-// convs' histories are zeroed. logits: the last token's [n_vocab] floats, to device memory (dev >= 0), host memory
-// (-1), or not wanted (null). stop: looked at between passes. done: the tokens written.
-bool forward(const std::vector<VisitState>& st, const int32_t* tokens, int n, int64_t pos, float* logits, int dev,
-             const std::atomic<bool>* stop, int64_t& done, std::string& err);
+// n tokens at pos .. pos + n - 1 of the conversation whose state is *st ([member x visits + visit]). pos 0 starts it: the
+// convs' histories are zeroed.
+struct Row {
+    const std::vector<VisitState>* st = nullptr;
+    const int32_t* tokens = nullptr;
+    int n = 0;
+    int64_t pos = 0;
+};
+inline constexpr int kMaxRows = 8;   // the rows one pass takes (the engine's kParMax)
+
+// The rows' tokens through the model. Rows of one token each go through one pass where one GPU holds every expert, else
+// one after another. logits: each row's last token's, [rows][n_vocab] floats, in device memory (dev >= 0), host memory
+// (-1), or not wanted (null). stop: looked at between passes. done: the tokens written, all rows together.
+bool forward(std::span<const Row> rows, float* logits, int dev, const std::atomic<bool>* stop, int64_t& done, std::string& err);
 
 }  // namespace ik2::host

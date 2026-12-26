@@ -32,7 +32,7 @@ public:
     void set_stop_flag(const std::atomic<bool>* flag) override { stop_ = flag; }
 
 private:
-    Status run(const SeqView& row, std::span<const int32_t> tokens, sample::LogitsWindow* w, const std::atomic<bool>* stop);
+    Status run(std::span<const SeqView> rows, std::span<const int32_t> tokens, sample::LogitsWindow* w, const std::atomic<bool>* stop);
 
     ModelConfig cfg_;
     Geometry geo_;

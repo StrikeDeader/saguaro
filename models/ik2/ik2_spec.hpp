@@ -143,14 +143,15 @@ inline uint64_t work_bytes(const Geometry& g, int64_t ctx, int tp) {
     return b;
 }
 
-// The VRAM card `dev` keeps for the host's own allocations: one conversation's state at the full context, the room its
-// growth copies through, two rows of logits and the host's margin (host_plan.hpp card_demand's terms).
-inline uint64_t host_keep(const ModelSpec& s, int dev, int64_t ctx) {
-    uint64_t b = 2 * (uint64_t) s.info.vocab * 4 + (256ull << 20), grow = 0;
+// The VRAM card `dev` keeps for the host's own allocations: `rows` conversations' state at the full context, the room its
+// growth copies through, the logits and the host's margin (host_plan.hpp card_demand's terms).
+inline uint64_t host_keep(const ModelSpec& s, int dev, int64_t ctx, int rows) {
+    const uint64_t R = (uint64_t) std::max(1, rows);
+    uint64_t b = (R + 1) * (uint64_t) s.info.vocab * 4 + (256ull << 20), grow = 0;
     for (const StatePart& p : s.state) {
         if (p.dev != dev) continue;
         const uint64_t full = p.fixed_bytes + p.bytes_per_cell * (uint64_t) ctx;
-        b += full + (2ull << 20);
+        b += R * (full + (2ull << 20));
         if (p.bytes_per_cell) grow = std::max(grow, (full + 1) / 2);
     }
     return b + grow;
@@ -219,7 +220,7 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
         // (a card that cannot hold them all reads the others from RAM, and the RAM then holds every one)
         for (const auto& f : cfg.topology.devices)
             if (tp == 1 && f.id == 0 && f.vram_bytes && f.vram_bytes < g.dense_bytes + g.expert_bytes + d.work_bytes +
-                                                                        d.scratch_bytes + host_keep(s, 0, ctx))
+                                                                        d.scratch_bytes + host_keep(s, 0, ctx, cfg.parallel))
                 d.host_bytes = g.expert_bytes + (uint64_t) (c.n_layer * c.E) * 4096;   // (each in whole pages)
         p.devices.push_back(d);
     }
