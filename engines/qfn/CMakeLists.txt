@@ -2517,7 +2517,7 @@ if(SAGUARO_BUILD_TESTS)
 endif()
 if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   # SAGUARO_NUMA_PLACE's helpers (CPU only): the layer -> node map, the spans, a bound mapping read back
-  add_executable(platform_numa_test src/platform/numa_test.cpp src/platform/numa.cpp)
+  add_executable(platform_numa_test src/platform/numa_test.cpp src/platform/numa.cpp src/platform/numa_cpus.cpp)
   target_include_directories(platform_numa_test PRIVATE include)
   add_test(NAME platform_numa_test COMMAND platform_numa_test)
   # SAGUARO_PARALLEL_LOAD: a node's CPUs from sysfs, a thread pinned to them (CPU only)
