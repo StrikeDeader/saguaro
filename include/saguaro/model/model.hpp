@@ -385,6 +385,24 @@ public:
 // float32 rows, one record per picture in prompt order), false + err on anything the tower refuses.
 namespace vision {
 
+// (gl-pictures-141 step 5) Where an encode runs at - R1's order (on_gpu()'s comment's): the free VRAM now;
+// else the K/V park, then the encode; else the CPU.  The loop gathers the facts at the moment a picture
+// request is admitted (runtime/sched's pic_place) and asks the tower; the tower answers where its encode
+// should run and how much room the park must make; the loop parks the room on its own thread before the
+// encode starts and restores it when the encode lands, and tells the tower the backend with set_gpu().
+// Reported, not planned (Q9): nothing is reserved at load, and the facts are the ones at that moment.
+struct PlaceFacts {
+    uint64_t free_vram = 0;    // the free VRAM on the host's device now (0: a CPU host, or none free)
+    uint64_t parkable = 0;     // the bytes the park path can move now (the idle device-tier records' + the
+                               // asking conversation's own - its read waits for the rows anyway)
+    uint64_t host_ram = 0;     // the host's available RAM (0: unknown - the park's room is not promised)
+    uint64_t loan = 0;         // the tower's peak_bytes(): the figure the planner counts
+};
+struct PlacePlan {
+    bool gpu = false;          // run the encode on a card (false: the CPU)
+    uint64_t park_bytes = 0;   // the bytes to park to make the room (0: the free VRAM already fits, or CPU)
+};
+
 class Tower {
 public:
     virtual ~Tower() = default;
@@ -415,6 +433,22 @@ public:
     // never reserved at load - so the answer is only meaningful after an encode() and is reported, not
     // planned.  (R1's order: free VRAM now; else the K/V park, then the encode; else the CPU.)
     virtual bool on_gpu() const = 0;
+
+    // (gl-pictures-141 step 5) The place this tower's NEXT encode should run at, from the facts at that
+    // moment (the loop's pic_place gathers them).  The default answers the CPU and parks nothing: a tower
+    // whose encoder is in the host - or that has no park policy - runs where it runs, and the loop changes
+    // nothing for it.  A family whose tower runs in an external program answers R1's order here
+    // (models/glimmer/vision's GlimmerTower).
+    virtual PlacePlan place(const PlaceFacts& f) const {
+        (void) f;
+        return {};
+    }
+
+    // (gl-pictures-141 step 5) The backend the loop tells this tower's next encode to run at (place()'s
+    // answer).  A tower that runs in an external program starts it there - a program at the other backend
+    // is started fresh at the next encode (Q9's place is per encode); a tower whose encoder is in the host
+    // answers the call and keeps its own backend (the default).
+    virtual void set_gpu(bool gpu) { (void) gpu; }
 };
 
 }  // namespace vision
@@ -507,6 +541,9 @@ struct ModelConfig {
                                   // read when the pack carries no MTP tensors; empty: the pack alone (nc-n1-7-setup's key)
     std::string mmproj;           // the vision tower's mmproj file (host-pictures-141 step 2: NemoChonk reads it by
                                   // name; empty: the family locates its own, or has none - the vision fact is off)
+    std::string vision_exe;       // the vision program's path (gl-pictures-141 step 1: Glimmer's tower drives an
+                                  // external program - vision-glimmer, QFN's reader's shape; empty: a family whose
+                                  // tower is in the host, or has none)
     int64_t max_context = 0;      // 0: the family's trained context
     std::vector<int> devices;     // the card indices (empty: every visible)
     // the facts the host learned about `devices` (exec's shapes: a DeviceFact per card - VRAM, NUMA node - and the

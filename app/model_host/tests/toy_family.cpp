@@ -40,6 +40,17 @@ std::vector<int32_t> toy_greedy(const std::vector<int32_t>& prompt, int n, int32
 SyntheticTower::SyntheticTower(int n_embd, int tokens_per_picture, uint64_t loan)
     : n_embd_(n_embd), tokens_(tokens_per_picture), loan_(loan) {}
 
+// (gl-pictures-141 step 5) the place seam's answers: mode 1 the tests' fixed plan, mode 2 the GPU with
+// everything parkable parked, mode 0 the GPU when the free VRAM covers the loan and the CPU otherwise -
+// never a park (the fake card's free figure is not the tests' to set; the parking cases are modes 1 and 2)
+saguaro::model::vision::PlacePlan SyntheticTower::place(const saguaro::model::vision::PlaceFacts& f) const {
+    if (place_mode == 1) return saguaro::model::vision::PlacePlan{place_gpu, place_park};
+    if (place_mode == 2) return saguaro::model::vision::PlacePlan{place_gpu, f.parkable};
+    saguaro::model::vision::PlacePlan plan;
+    plan.gpu = f.free_vram >= f.loan;
+    return plan;
+}
+
 namespace {
 // The blob's picture i's pixels (the tower reads them; the host reads the headers alone).
 bool read_pixels(const std::string& path, int index, std::vector<uint8_t>& rgb, std::string& err) {
@@ -315,10 +326,12 @@ public:
     }
 
     sm::spec::ModelDrafter* drafter() override { return &drafter_; }
-    sm::vision::Tower* tower() override { return tower_.get(); }   // (host-pictures-141: null without "pic")
+    // (host-pictures-141: null without "pic"; gl-pictures-141 review F1: the test's tower when it swapped one in)
+    sm::vision::Tower* tower() override { return tower_override_ ? tower_override_ : tower_.get(); }
 
     int prefills = 0, steps = 0, max_rows = 0;
     std::vector<PicSeen> pic_log;   // every prefill that carried pictures (host-pictures-141)
+    sm::vision::Tower* tower_override_ = nullptr;   // (review F1) the test's tower (not owned): set_tower()
 
 private:
     ToyDrafter drafter_;
@@ -332,6 +345,10 @@ private:
 
 std::vector<PicSeen>& pic_log_of(sm::Model& m) {
     return dynamic_cast<ToyModel&>(m).pic_log;
+}
+
+void set_tower(sm::Model& m, sm::vision::Tower* t) {
+    dynamic_cast<ToyModel&>(m).tower_override_ = t;
 }
 
 namespace {

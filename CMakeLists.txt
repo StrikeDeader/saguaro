@@ -3803,7 +3803,11 @@ if(MAYA_BUILD_TESTS)
   add_executable(host_pictures_test app/model_host/tests/host_pictures_test.cpp runtime/mem/src/part_memory_device.cpp
                                 runtime/mem/src/backend_cuda.cpp)
   target_include_directories(host_pictures_test PRIVATE src/gpu/fake/compat src/gpu/fake)
-  target_link_libraries(host_pictures_test PRIVATE saguaro_host saguaro_toy_family maya_gpu_fake maya_warnings)
+  # (gl-pictures-141 review F1) the picture step's regression case runs the real seat adapter
+  # (GlimmerTower over the fake program - the toy's own set_gpu is a lock-free store)
+  target_compile_definitions(host_pictures_test PRIVATE FAKE_VISION_READER="$<TARGET_FILE:fake_vision_reader>")
+  target_link_libraries(host_pictures_test PRIVATE saguaro_host saguaro_toy_family glimmer_vision maya_gpu_fake
+                                               maya_warnings)
   add_test(NAME host_pictures_test COMMAND host_pictures_test)
   set_tests_properties(host_pictures_test PROPERTIES TIMEOUT 300 LABELS host)
   # a CPU-only build with --devices: the refusal, and the toy pack that still runs (host seat only)

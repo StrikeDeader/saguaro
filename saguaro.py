@@ -434,6 +434,18 @@ QFN_VBUILD = ROOT / "build-vision-qfn"             # QFN's picture reader's buil
                                                    #  which is built from tools/vision at the GLM path's pin
 QFN_VSTAMP = QFN_VBUILD / "MAYA-BUILD.json"
 QFN_VISION_SRC = ("engines/qfn/tools/vision",)     # (what its source hash covers)
+# Glimmer's picture reader (gl-pictures-141 step 1): tools/glimmer/vision over the llama.cpp tree at the pin the
+# root CMakeLists names (the tree carries PROJECTOR_TYPE_MUSE_GLIMMER) - its own build folder, beside
+# vision-glm's and vision-qfn's, its own stamp.
+GLIMMER_VBUILD = ROOT / "build-vision-glimmer"
+GLIMMER_VSTAMP = GLIMMER_VBUILD / "MAYA-BUILD.json"
+GLIMMER_VISION_SRC = ("tools/glimmer/vision",)     # (what its source hash covers)
+
+
+def glimmer_vision_exe() -> Path:
+    """Glimmer's picture reader: <build-vision-glimmer>/bin/vision-glimmer - the program the host's tower drives
+    (the host's --vision-exe, gl-pictures-141 step 1)."""
+    return GLIMMER_VBUILD / "bin" / ("vision-glimmer.exe" if WIN else "vision-glimmer")
 # the config's vision entry as the live T4 machine runs it: one picture becomes at most max_tokens image tokens;
 # elastic: the reader stays down until a picture arrives, runs on elastic_mib of VRAM the engine lends it from its
 # expert cache, stops after elastic_idle_s without one and keeps its weights hot in the file cache elastic_keep_s
@@ -12652,6 +12664,76 @@ def qfn_vision_reader(a, pc: dict, meta: dict, llama: Path) -> Path | None:
     return vexe
 
 
+def compile_vision_glimmer(pc, meta, llama: Path, src: str) -> bool:
+    """vision-glimmer: llama.cpp's mtmd at the pin the root CMakeLists names, with Muse Glimmer's tower
+    (tools/glimmer/vision, gl-pictures-141 step 1) - its own build folder, its own stamp: the tree is at another
+    llama.cpp commit than vision-glm's (compile_vision) and QFN's (compile_vision_qfn).  No Metal path: the Mac's
+    Glimmer is marked off the model question (set_up_glimmer), as the Metal kernels are planned inside
+    metal-unify."""
+    cmake = pick_cmake()
+    if cmake is None:
+        return False
+    hip = pc.get("backend") == "hip"
+    conf = [cmake] + ninja_defs(GLIMMER_VBUILD)   # (BLD-1: Ninja everywhere)
+    archs = meta.get("archs") or pc.get("archs") or []
+    conf += ["-S", str(ROOT / "tools" / "glimmer" / "vision"), "-B", str(GLIMMER_VBUILD),
+             "-DCMAKE_BUILD_TYPE=Release", f"-DLLAMA_DIR={llama}", "-DSAGUARO_PORTABLE=OFF"]
+    env = vcvars = bindir = None
+    if hip:
+        conf += ["-DSAGUARO_VISION_HIP=ON", "-DSAGUARO_VISION_HIP_ARCHS=" + ";".join(str(x) for x in archs)]
+        if WIN:                                        # (ROCm's clang for the host code too, in VS's environment,
+                                                       #  as the engine and the other readers)
+            root, clang, bindir, env = hip_toolchain(pc)
+            conf += [f"-DCMAKE_C_COMPILER={(clang.parent / 'clang.exe').as_posix()}",
+                     f"-DCMAKE_CXX_COMPILER={clang.as_posix()}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}"]
+            vcvars = S.find_vcvars(cuda=False)
+        else:
+            conf.append("-DCMAKE_EXE_LINKER_FLAGS=-no-pie")   # (ggml-hip's objects: the engine's build says the same)
+        if S.ARM and S.arm_cpu_arch():
+            conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
+    else:
+        conf += ["-DSAGUARO_VISION_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(str(x) for x in archs),
+                 f"-DCMAKE_CUDA_COMPILER={meta.get('nvcc') or pc['nvcc']}",
+                 *toolkit_root_defs(meta.get("nvcc") or pc["nvcc"]),
+                 *host_compiler_defs(meta.get("host_compiler"))]
+        if WIN and (clang_cl := find_clang_cl()) is not None:
+            # (the engine's compiler on Windows: the reader's C++ goes to clang-cl too - as the other readers'
+            #  do; without clang-cl the line is as before and cl takes it)
+            conf += [f"-DCMAKE_C_COMPILER={clang_cl}", f"-DCMAKE_CXX_COMPILER={clang_cl}"]
+        if S.ARM and S.arm_cpu_arch():
+            conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
+    jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
+    say("  Compiling Glimmer's picture reader (llama.cpp's image library with " +
+        ("HIP" if hip else "CUDA") + " kernels: a few minutes, once) ...")
+    if cmake_steps(conf, [cmake, "--build", str(GLIMMER_VBUILD), "--target", "glimmer-vision", "-j", str(jobs)],
+                   env, "build-vision-glimmer.bat", vcvars=vcvars,
+                   nvcc=None if hip else meta.get("nvcc") or pc["nvcc"]):
+        return False
+    vexe = glimmer_vision_exe()
+    if bindir is not None and vexe.exists():
+        copy_hip_dlls(bindir, vexe.parent)
+    GLIMMER_VSTAMP.write_text(json.dumps({"src": src, "archs": archs, "llama": str(llama),
+                                          "backend": pc.get("backend"),
+                                          "date": time.strftime("%Y-%m-%d %H:%M")}, indent=1), encoding="utf-8")
+    return vexe.exists()
+
+
+def glimmer_vision_reader(a, pc: dict, meta: dict, llama: Path) -> Path | None:
+    """vision-glimmer, compiled when missing or out of date; None (said why) when it does not compile.
+    Glimmer's tower runs in it (gl-pictures-141 step 1), and the host starts it at the first encode (Q9:
+    nothing resident at load) - a PC without it reads text only until {ME} --setup --rebuild compiles it."""
+    vexe = glimmer_vision_exe()
+    src = S.source_hash(GLIMMER_VISION_SRC)
+    vmeta = read_json(GLIMMER_VSTAMP)
+    if vexe.exists() and not a.rebuild and vision_stamp_current(vmeta, src, meta, pc, qfn=True):
+        return vexe
+    if not compile_vision_glimmer(pc, meta, llama, src):
+        warn("Glimmer's picture reader did not compile (the reason is above): the model reads text only - "
+             f"{ME} --setup --rebuild tries again")
+        return None
+    return vexe
+
+
 def qfn_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, files: list) -> dict | None:
     """Step 7: the config's "vision" entry - the picture reader with the model's mmproj and its first GGUF shard
     (opened for the vocabulary only) - or None (text only, said why).  The entry is the live machine's elastic one:
@@ -16958,11 +17040,12 @@ def nemochonk_model_step(a, d: Path, geometry: str, pack_name: str) -> dict | No
 
 
 def glimmer_model_step(a, d: Path, pack_name: str) -> dict | None:
-    """The pack's files in d - {"model", "drafter"} as paths - or None when nothing was downloaded.  No mmproj: the
-    model host serves no pictures in this release, text only (PLAN-nc-gl-quant-menu.md).  The files are offered
-    through the catalog's gate (pinned, resumable), each checked against its published sha256 (once, then
-    remembered); the notice's two lines show at the download (Q16: the Usage Policy applies, not for users under
-    18) and the repo's LICENSE (Apache-2.0) and USAGE_POLICY.md install next to the model (glimmer_license_step)."""
+    """The pack's files in d - {"model", "drafter", "mmproj"} as paths (the mmproj: the default pack's -
+    gl-pictures-141 step 4; the other packs carry none) - or None when nothing was downloaded.  The files are
+    offered through the catalog's gate (pinned, resumable), each checked against its published sha256 (once,
+    then remembered); the notice's two lines show at the download (Q16: the Usage Policy applies, not for users
+    under 18) and the repo's LICENSE (Apache-2.0) and USAGE_POLICY.md install next to the model
+    (glimmer_license_step)."""
     from tools.glimmer import setup as GL
     step(5, f"the model ({GLIMMER})")
     m = glimmer_entry(pack_name)
@@ -16984,7 +17067,8 @@ def glimmer_model_step(a, d: Path, pack_name: str) -> dict | None:
     entries = GL.pack_files(pack_name)
     model = next(e["name"] for e in entries if e["role"] == "model")
     drafter = next((e["name"] for e in entries if e["role"] == "drafter"), None)
-    return {"model": by[model], "drafter": by.get(drafter)}
+    mmproj = next((e["name"] for e in entries if e["role"] == "mmproj"), None)
+    return {"model": by[model], "drafter": by.get(drafter), "mmproj": by.get(mmproj)}
 
 
 def glimmer_license_step(a, d: Path) -> list:
@@ -17069,11 +17153,12 @@ def write_config_nemochonk(a, pc: dict, meta: dict, d: Path, geometry: str, pack
 
 
 def write_config_glimmer(a, pc: dict, meta: dict, d: Path, pack_name: str, files: dict, ctx: int, par: int,
-                         models: Path, prev: dict | None = None) -> Path:
+                         models: Path, prev: dict | None = None, vision_exe: str | None = None) -> Path:
     """saguaro-muse-glimmer-1.5-30b.json and its start script: the config the model host serves Muse Glimmer from
     (tools/glimmer/setup.py host_config() - the pack's model file as the trunk, its DFlash-2 drafter as the second
     file, the tokenizer and chat template read from the GGUF, the cards, the context, the conversations at once;
-    no mmproj - the model host serves no pictures in this release, text only) with the setup's envelope around it
+    the mmproj and the picture reader when the pack carries them - gl-pictures-141 step 4: the host's --mmproj +
+    --vision-exe, the model reads pictures and video; absent: text only) with the setup's envelope around it
     (the installer record, the port, the log, the kept keys).  A setup again keeps the config before's env, where
     the server listens and its key."""
     from tools.glimmer import setup as GL
@@ -17085,7 +17170,9 @@ def write_config_glimmer(a, pc: dict, meta: dict, d: Path, pack_name: str, files
     devices = [int(g["index"]) for g in pc["gpus"]]
     cfg = GL.host_config(d, MODEL_HOST_EXE, devices=devices, parallel=par, max_context=ctx,
                          files={"model": files["model"].name,
-                                **({"drafter": files["drafter"].name} if files.get("drafter") else {})})
+                                **({"drafter": files["drafter"].name} if files.get("drafter") else {}),
+                                **({"mmproj": files["mmproj"].name} if files.get("mmproj") else {})},
+                         vision_exe=vision_exe)
     cfg.update({"cwd": str(ROOT), "gpu": devices, "port": port,
                 "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or []})
     if pc.get("backend") == "hip":
@@ -17175,7 +17262,8 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
     kernels - or AMD; the Mac's Metal kernels are planned inside metal-unify, so the model question marks the Mac
     off for now), the pack from the 12-22 menu (the catalog's, gated; the same menu on every PC - the first screen's
     Meta INT4 Q4_K (the default), unsloth's UD-Q5_K_M and ggml-org's Q8_0, the rest under \"more published files\"),
-    the context (up to the trained 1,048,576), the engine (build/saguaro-model, the model host), the pack's files
+    the context (up to the trained 1,048,576), the engine (build/saguaro-model, the model host) and the picture
+    reader (build-vision-glimmer, the program the tower runs in - gl-pictures-141 step 4), the pack's files
     (pinned, resumable, sha256-checked; the notice's two lines at the download, LICENSE + USAGE_POLICY.md next to
     the model - Q16), the config the host serves (tools/glimmer/setup.py host_config()) and the host's --plan over
     it.  An extra model (Q17): nothing here is a PC's, agent's or Hermes default."""
@@ -17191,9 +17279,11 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
     d = glimmer_dir(a, models_root, prev, pack_name)
     step(2, "your choices")                              # 2
     m = glimmer_entry(pack_name)
+    has_mm = any(e["role"] == "mmproj" for e in GL.pack_files(pack_name))
     ok(f"model: {GLIMMER} ({m['download_gb']:.0f} GB) - {GL.pack(pack_name).get('shown') or pack_name}, the "
-       f"published GGUF as offered with its DFlash-2 drafter ({m['license']}: LICENSE + USAGE_POLICY.md next to "
-       "the model)")
+       f"published GGUF as offered with its DFlash-2 drafter"
+       + (" and its mmproj - pictures and video" if has_mm else "")
+       + f" ({m['license']}: LICENSE + USAGE_POLICY.md next to the model)")
     ctx = choose_context(a, prev_ctx, GLIMMER_CONTEXTS, GLIMMER_DEFAULT_CONTEXT)
     ok(f"context: {ctx} tokens" + (" (recommended)" if ctx == GLIMMER_DEFAULT_CONTEXT else ""))
     par = int(getattr(a, "parallel", None) or prev.get("parallel") or 2)
@@ -17206,11 +17296,16 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
         fail(f"the engine was not built ({MODEL_HOST_EXE})",
              f"the reason is in the build's messages above ({MODEL_HOST_TARGET} needs a Pascal 6.1 "
              "(Tesla P40 / GTX 10) or newer card, or an AMD RDNA 3 / 4 GPU on Linux)")
+    # (gl-pictures-141 step 4: the picture reader - the tower runs in it (Q9: it starts at the first encode,
+    #  nothing is resident at load); None: the model reads text only, said why)
+    reader = glimmer_vision_reader(a, pc, meta, llama)
 
     got = glimmer_model_step(a, d, pack_name)            # 5
     if got is None:
         return None
-    cfg_path = write_config_glimmer(a, pc, meta, d, pack_name, got, ctx, par, models_root, prev)
+    vision_exe = str(reader) if reader else None
+    cfg_path = write_config_glimmer(a, pc, meta, d, pack_name, got, ctx, par, models_root, prev,
+                                    vision_exe=vision_exe)
     # CTX-3's setup half (P3 item 1): the host's --plan over the config just written.  The host answers the
     # check's verdict format (PLAN-model-host-plan-141: --plan --settings-file <config> --json, the p3-plan-at-load
     # format); an engine that cannot answer - a build from before it - is one plain line and the setup goes on.
@@ -17219,7 +17314,8 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
         return new_ctx, was_par
 
     def gl_rewrite(par, ctx):
-        return write_config_glimmer(a, pc, meta, d, pack_name, got, ctx, par, models_root, prev)
+        return write_config_glimmer(a, pc, meta, d, pack_name, got, ctx, par, models_root, prev,
+                                    vision_exe=vision_exe)
 
     return setup_plan_check(a, cfg_path, MODEL_HOST_EXE, GLIMMER_SHOWN, gl_reask, gl_rewrite)
 

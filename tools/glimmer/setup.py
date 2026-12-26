@@ -6,12 +6,14 @@ the catalog (tools/glimmer/models.json) names the published files, the menu's pa
 and the download notice; this module reads them and gates them.  The 12-22 menu (PLAN-nc-gl-quant-menu.md): six
 published packs on every PC - the first screen's Meta INT4 Q4_K (the default, Meta's trained recipe), unsloth's
 UD-Q5_K_M and ggml-org's Q8_0, and beside them Q4_K_M, UD-Q5_K_XL and UD-Q6_K_XL under "more published files"
-(first_screen() / more_packs() below) - each pack the model file + the DFlash-2 drafter, no mmproj: the model
-host serves no pictures in this release, text only.  Files the engine's supported() still cannot read (the
-remaining IQ2..IQ3 / Q2_K_XL / Q3_K_XL files - the 12-22 record of the group's types includes IQ2_XS / IQ1_S /
-MXFP4, which supported() still lacks; the per-file headers are not on record in the worktree), the NVFP4 files
-(Blackwell-only) and every mmproj sit in the catalog's "held_types": held() below reads them, and neither
-packs() nor importable() offers them - the pins wait on record.  nc-gl-quant-types merged (12-23,
+(first_screen() / more_packs() below) - each pack the model file + the DFlash-2 drafter - and the default pack
+also the model's own mmproj, so it serves pictures and video (gl-pictures-141 step 4: the reader the tower runs
+in is compiled by saguaro.py's compile_vision_glimmer, and host_config() names the mmproj and the reader in the
+host's config; the other packs stay the model + the drafter, text only).  Files the engine's supported() still
+cannot read (the remaining IQ2..IQ3 / Q2_K_XL / Q3_K_XL files - the 12-22 record of the group's types includes
+IQ2_XS / IQ1_S / MXFP4, which supported() still lacks; the per-file headers are not on record in the worktree),
+the NVFP4 files (Blackwell-only) and the other repos' mmprojs sit in the catalog's "held_types": held() below
+reads them, and neither packs() nor importable() offers them - the pins wait on record.  nc-gl-quant-types merged (12-23,
 PLAN-int-14w.md): supported() now carries IQ2_XXS / IQ3_XXS / IQ3_S / IQ2_S / IQ4_XS / BF16, and the BF16 files
 and UD-IQ4_XS left the hold into "others" - importable as published, the menu unchanged.  The engine is the model host (saguaro-model:
 GL1.1's Model on the 1.4 runtime, the family registered in it as NemoChonk is) - host_config() below is the
@@ -54,13 +56,14 @@ SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 WEIGHTS_GIB = 13.89          # the Q4_K weights on a card, the embedding in host RAM (14.92 GB)
 EMBED_GIB = 0.70             # the embedding, kept in host RAM and dequantised per token (0.756 GB)
 DRAFTER_GIB = 1.74           # the DFlash-2 drafter, Q4_K (1.87 GB)
-MMPROI_GIB = 1.55            # the tower's streamed weights (1.66 GB; Q9) - not downloaded in this release: the
-                             # model host serves no pictures, text only (PLAN-nc-gl-quant-menu.md 12-22)
+MMPROI_GIB = 1.55            # the tower's streamed weights (1.66 GB; Q9) - the default pack's mmproj's own size
+                             # (gl-pictures-141 step 4); streamed per encode, never resident
 KV_GIB_PER_M = 4.06          # a conversation's global K/V at 1M tokens, INT4 g32 as trained (Q3)
 LOCAL_RING_MB = 82           # the 39 local layers' fixed ring a conversation holds (FP16, window 2048 + 16)
 CONTEXT_MAX = 1048576        # the trained context (1,048,576)
 DRAFT = 15                   # the host's --draft with the drafter: its block less one (dflash.block_size 16)
-PACK_ROLES = ("model", "drafter")          # a pack's parts, in order (no mmproj: text only in this release)
+PACK_ROLES = ("model", "drafter", "mmproj")   # a pack's parts, in order (the mmproj: the default pack's -
+                                              # gl-pictures-141 step 4; the other packs stay model + drafter)
 
 
 def catalog() -> dict:
@@ -109,8 +112,8 @@ def default_pack_name() -> str:
 
 
 def default_pack() -> list:
-    """The default pack's entries (the Q5 default on every PC): Meta's INT4 Q4_K + its DFlash-2 drafter (Q4_K) -
-    no mmproj: the model host serves no pictures in this release, text only."""
+    """The default pack's entries (the Q5 default on every PC): Meta's INT4 Q4_K + its DFlash-2 drafter (Q4_K) +
+    the model's own mmproj - the pack the model host serves pictures and video from (gl-pictures-141 step 4)."""
     return [_entry(e["role"], e, e["repo"], e["revision"], e.get("folder", ""))
             for e in pack_files(default_pack_name())]
 
@@ -134,8 +137,9 @@ def held() -> dict:
     {\"repo\", \"revision\", \"files\": {path: [size, sha256]}}}.  The remaining IQ2..IQ3 / Q2_K_XL / Q3_K_XL
     files (the 12-22 record of the group's types includes IQ2_XS 17 / IQ1_S 19 / MXFP4 39, which glimmer_linear.hpp's
     supported() still lacks; nc-gl-quant-types merged 12-23 and carried IQ2_XXS / IQ3_XXS / IQ3_S / IQ2_S / IQ4_XS /
-    BF16 - the BF16 files and UD-IQ4_XS left the hold into others()), the NVFP4 files (Blackwell-only) and every
-    mmproj (text only in this release): neither offered nor importable; the pins stay on record for their
+    BF16 - the BF16 files and UD-IQ4_XS left the hold into others()), the NVFP4 files (Blackwell-only) and the
+    other repos' mmprojs (the packs that would draw them stay text only; the default pack's own mmproj left the
+    hold in gl-pictures-141 step 4): neither offered nor importable; the pins stay on record for their
     return."""
     return {k: v for k, v in catalog().get("held_types", {}).items() if not k.startswith("_")}
 
@@ -277,14 +281,17 @@ def fit(host: str) -> dict:
 
 
 def host_config(model_dir, exe, devices=None, *, parallel: int = 2, max_context: int = CONTEXT_MAX,
-                files: dict | None = None) -> dict:
+                files: dict | None = None, vision_exe: str | None = None) -> dict:
     """The config the model host serves Glimmer from (serve/model_host.py's keys, as a NemoChonk config's): the
     trunk as the pack, the DFlash-2 drafter as its second file (the host's --mtp: the family's drafter is a
     separate GGUF), the tokenizer and chat template read from the pack's own GGUF, the cards (absent: every
     visible one, the family's placement over them), the context and the conversations at once.  The K/V window
     is the host's own (absent: every cell in VRAM while that plan holds, else the window the cards fit).  `files`:
-    {role: file name} (default: the default pack's - model + drafter; no mmproj: the model host serves no
-    pictures in this release).  With a drafter the draft width is DRAFT."""
+    {role: file name} (default: the default pack's - model + drafter + mmproj).  With a drafter the draft width
+    is DRAFT.  `vision_exe`: the picture reader's path (saguaro.py's compile_vision_glimmer) - with an mmproj in
+    `files` it is the host's --mmproj + --vision-exe, the config the model host serves pictures and video from
+    (gl-pictures-141 step 4); either absent: text only (the host's bind refuses an mmproj without its reader,
+    so the two go in together or neither)."""
     names = files or {e["role"]: e["name"] for e in default_pack()}
     d = Path(model_dir)
     cfg = {"engine": "model-host", "exe": str(exe), "family": FAMILY, "model_name": NAME,
@@ -293,6 +300,12 @@ def host_config(model_dir, exe, devices=None, *, parallel: int = 2, max_context:
     if names.get("drafter"):            # (the host's --draft defaults to 0: without the width the drafter is idle)
         cfg["mtp_pack"] = str(d / names["drafter"])
         cfg["draft"] = DRAFT
+    if names.get("mmproj") and vision_exe:
+        # (gl-pictures-141 step 4: the host's --mmproj + --vision-exe - the tower the vision fact is declared
+        #  from, and the reader it runs in; Q9: the reader starts at the first encode, nothing is resident at
+        #  load.  An mmproj without the reader is not named: the host's bind would refuse it.)
+        cfg["mmproj"] = str(d / names["mmproj"])
+        cfg["vision_exe"] = str(vision_exe)
     if devices is not None:
         cfg["devices"] = [int(x) for x in (devices if isinstance(devices, (list, tuple)) else [devices])]
     return cfg
@@ -301,13 +314,15 @@ def host_config(model_dir, exe, devices=None, *, parallel: int = 2, max_context:
 def about() -> str:
     """The setup's model row for Muse Glimmer 1.5 30B (the family's line when GL1's engine ships and the family
     is registered; Q17: an extra model, never a host's, agent's or Hermes default).  The 12-22 menu's line: the
-    six packs, text only in this release.  No speed claim: the G3 rows have not measured the family."""
+    six packs, the default pack reading pictures and video from its own mmproj (gl-pictures-141 step 4).  No
+    speed claim: the G3 rows have not measured the family."""
     return (f"Meta's {NAME} - a dense 27.8B text model with a 1.8B vision tower, up to a 1M context - on "
             "Saguaro's model host, saguaro-model: the published GGUFs as offered - the first screen's INT4 Q4_K "
             "(Meta's trained recipe, the default), unsloth's UD-Q5_K_M and ggml-org's Q8_0, and beside them "
             "Q4_K_M, UD-Q5_K_XL and UD-Q6_K_XL under \"more published files\" - each pack the model + its "
-            "DFlash-2 drafter, pinned by revision and sha256, never re-quantized; text only in this release - "
-            "the model host serves no pictures. NVIDIA from Pascal 6.1 on (the Tesla P40 on its FP32 / DP4A "
+            "DFlash-2 drafter, pinned by revision and sha256, never re-quantized; the default pack also carries "
+            "the model's own mmproj, so it reads pictures and video (the reader the tower runs in is compiled "
+            "by the setup). NVIDIA from Pascal 6.1 on (the Tesla P40 on its FP32 / DP4A "
             "kernels) and AMD, the Mac inside metal-unify; tool calls, its ATEM thinking (the default xhigh). "
             "An extra model: never a default (Q17). " + catalog()["license"] + " (LICENSE + USAGE_POLICY.md "
             "next to the model).")

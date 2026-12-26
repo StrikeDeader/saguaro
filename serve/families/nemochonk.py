@@ -123,10 +123,15 @@ class NemochonkPreprocessor(Preprocessor):
         return Picture(a.tobytes(), im.width, im.height, self.placeholder_span(im.height, im.width))
 
 
-def expand_ids(svc, ids: list[int], pics: list[Picture]) -> tuple[list[int], list[int]]:
+def expand_ids(svc, ids: list[int], pics: list[Picture],
+               vframes: list[list[Picture]] = ()) -> tuple[list[int], list[int]]:
     """The template's [IMG] markers -> each picture's image tokens.  -> (ids, starts): the prompt with every
     marker's single token replaced by the picture's span, and each picture's `start` - the position of the
     first image token of its span (IMG1's record; the host splices the tower's rows there).
+
+    (`vframes` keeps the two families' calls uniform - the shared step calls it one way: NemoChonk's model
+    host reads pictures, not videos, and serve/server.py's branch refuses a video before it gets here, so it
+    is always empty.)
 
     The marker is the vocabulary's image token: the template writes [IMG] and the pack's tokenizer names it
     special (encode(parse_special=True) answers one token).  A tokenizer that does not name it cannot place
