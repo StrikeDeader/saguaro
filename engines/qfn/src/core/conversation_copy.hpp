@@ -267,9 +267,10 @@ inline ConversationCheckpoint copy_checkpoint_beating(const ConversationCheckpoi
     o.dead = copy_beating(c.dead);
     o.block_pos = copy_beating(c.block_pos);
     o.rope_level = c.rope_level;   // the level of the K/V it continues: a parked image must not read as plain
-    o.used = c.used;
-    o.pinned = c.pinned;
-    o.msg_tail = c.msg_tail;   // (a batch slot's message checkpoint stays the chain's tail kind after a park)
+    // the run-time marks in one place (conversation_checkpoint_copy_marks): `root` rode this copy's omission in
+    // PR #48 - a park capture that dropped the root mark wrote files the folder's index could never offer a
+    // root from, so the new chat of the same agent read its system prompt again however the slot was marked
+    conversation_checkpoint_copy_marks(c, o);
     o.stage_parts.reserve(c.stage_parts.size());
     for (const auto& part : c.stage_parts) o.stage_parts.push_back(copy_checkpoint_beating(part));
     return o;

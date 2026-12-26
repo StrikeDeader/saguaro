@@ -430,6 +430,26 @@ int main() {
         agent[0].root = false;
         agent[2].root = true;
         check(session_checkpoint_indexes(agent, 0) == std::vector<size_t>({2, 3}), "a root that is the floor: once");
+        // the copy's marks (PR #48's fault, review 142): the park capture copies a chain through
+        // conversation_checkpoint_copy_marks (conversation_copy.hpp's copy_checkpoint_beating); a copy that
+        // drops `root` writes files the index can never offer a root from, so the marks ride every copy
+        ConversationCheckpoint marked = agent[0];
+        marked.pinned = true; marked.msg_tail = true; marked.root = true; marked.used = 42;
+        ConversationCheckpoint copy;
+        conversation_checkpoint_copy_marks(marked, copy);
+        check(copy.used == 42 && copy.pinned && copy.msg_tail && copy.root, "a copy carries every run-time mark");
+        check(!ConversationCheckpoint{}.root && !ConversationCheckpoint{}.pinned && !ConversationCheckpoint{}.msg_tail,
+              "a fresh checkpoint starts unmarked");
+        std::vector<ConversationCheckpoint> copied;
+        for (const ConversationCheckpoint& c : agent) {   // as copy_checkpoint_beating copies one: the bytes, then the marks
+            ConversationCheckpoint o;
+            o.ids = c.ids; o.imgs = c.imgs;
+            conversation_checkpoint_copy_marks(c, o);
+            copied.push_back(std::move(o));
+        }
+        copied[0].root = true;
+        check(session_checkpoint_indexes(copied, 0) == std::vector<size_t>({0, 2, 3}),
+              "the chain a copy produced still carries the root to the file's rule");
     }
     // Q11 (SAGUARO_CKPT_SPREAD on): the file carries the SPREAD set - the newest two, one every `spacing` tokens
     // back to the start, and every pinned prefix - so a restored conversation re-reads at most ~spacing

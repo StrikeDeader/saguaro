@@ -63,6 +63,18 @@ struct ConversationCheckpoint {
     }
 };
 
+/// A checkpoint copy's run-time marks: the LRU stamp and the three marks that are not in the session file
+/// (`pinned`, `msg_tail`, `root`).  One place for every copy site (the layer split's part copy and the park
+/// capture's copy_checkpoint_beating): a copy that drops one of the marks loses what it was marked for - a
+/// park capture that dropped `root` (PR #48's fault, found in review 142) wrote files the folder's index
+/// could never offer a root from, however the slot's chain was marked.
+inline void conversation_checkpoint_copy_marks(const ConversationCheckpoint& c, ConversationCheckpoint& o) {
+    o.used = c.used;
+    o.pinned = c.pinned;
+    o.msg_tail = c.msg_tail;
+    o.root = c.root;
+}
+
 /// SAGUARO_CKPT_SPREAD (tokens, default 0 = off - Ken 12-02: no grid by default, it costs RAM/disk and evicts other
 /// conversations; sized later from the divergence log line; e.g. 32768): a long conversation keeps its checkpoints SPREAD instead
 /// of only its newest few: the newest two message starts AND one checkpoint roughly every N tokens back to the
@@ -188,7 +200,8 @@ inline ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Co
         if (c.stage_parts.size() != stages) continue;
         for (size_t k = 0; k < stages; ++k) {
             ConversationCheckpoint part;
-            part.ids = c.ids; part.imgs = c.imgs; part.used = c.used; part.pinned = c.pinned; part.msg_tail = c.msg_tail; part.root = c.root;
+            part.ids = c.ids; part.imgs = c.imgs;
+            conversation_checkpoint_copy_marks(c, part);
             part.rope_level = c.stage_parts[k].rope_level;
             out.parts[k].push_back(std::move(part));
         }
