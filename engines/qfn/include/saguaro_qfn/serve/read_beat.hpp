@@ -198,13 +198,11 @@ bool fl_take(const ReadBeatState<Slot, Part, Turn>& st, const std::string& l, bo
         return true;
     };
     int64_t resume = 0;
-    bool from_this = false;
     const bool same_conv = st.prompt_cache > 0 && !st.nan_flush && !sl.tainted && !sl.img && sl.cvec == r.cvec;   // (PLAN-slot-cvec-honour: the request's own state)
     if (same_conv) {
         if (sl.cached && pre(sl.ids)) resume = (int64_t) sl.ids.size();
         for (const strata::conv::ConvCheckpoint& c : sl.checks) {
             if (!c.imgs.empty() || !pre(c.ids)) continue;
-            from_this = true;
             if ((int64_t) c.ids.size() > resume) return false;   // (a turn checkpoint to restore: the queued way)
         }
     }
@@ -233,8 +231,11 @@ bool fl_take(const ReadBeatState<Slot, Part, Turn>& st, const std::string& l, bo
         if (st.slot_fit(b, n + 1 + strata::kernels::kVerifyMaxT, false, busy, 0) != 0) return false;
     }
     std::vector<int32_t> ids(r.ids.begin(), r.ids.end());
-    if (sl.cached && !strata::program::slot_ids_continue(ids, sl.ids) && !from_this &&
-        !st.persist_slot(b, from_this, ids, false, "a fast-lane read takes it", true, true, false, false, nullptr))
+    // A checkpoint prefix is not a continuation: `ids` may diverge just past it (a shared opening), and
+    // the read then overwrites the held tail.  Persist whenever `ids` does not continue what the slot holds;
+    // a failed light save falls back to the queued way, which persists again.
+    if (sl.cached && !strata::program::slot_ids_continue(ids, sl.ids) &&
+        !st.persist_slot(b, false, ids, false, "a fast-lane read takes it", true, true, false, false, nullptr))
         return false;
     st.adm_queued[(size_t) b] = 0;
     // its state from the held prefix (or zero), queued on its stages' window streams: before its first window there
