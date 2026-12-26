@@ -1,0 +1,291 @@
+"""serve/test_qfn_turn_reuse_stop.py - turn-reuse-stop-142: an answer that ends by itself is remembered.
+
+PLAN-turn-reuse-stop-142 item 1: prove or disprove, on the fake engine behind the real StrataEngine, that
+answers ending by a stop token, by max_tokens, by a tool call, or by a client that leaves are remembered by
+TurnReuse (serve/qfn_engine.py) - streaming and not.
+
+What was true before the fix (the reason this file exists): remember() ran only in generate_batched's BDONE
+branch (serve/qfn_engine.py:3100-3115).  The server's _answer breaks out of its token loop on the first stop
+id and closes the generator (serve/server.py:8457-8458, 8681); closing runs generate_batched's finally, which
+collects the BDONE after an EOS (#1869, _bdone_after_eos) but never called remember().  So every answer that
+ended by its own stop token - including every tool-call answer, which ends the same way - was lost, while an
+answer the consumer drained to BDONE (max_tokens) was remembered.  CPU only: no GPU, no real engine.
+"""
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import serve.qfn_engine as qe  # noqa: E402
+from serve.frontend import ChatTemplate, openai_to_messages  # noqa: E402
+from serve.server import ByteTokenizer, Service, openai_chunks, openai_collect  # noqa: E402
+
+# A batch slot that answers with --seq, then BDONE --fin.  Its BRA reports reused= as the common prefix of
+# this prompt with what the previous request held (prompt + all but its last token) - the slot cache's own
+# rule - so a spliced next turn shows a large reused figure and an unspliced one only the history's.
+FAKE = r'''import queue, sys, threading, time
+args = sys.argv[1:]
+slots = int(args[args.index("--batch") + 1]) if "--batch" in args else 0
+SEQ = [int(x) for x in args[args.index("--seq") + 1].split(",")] if "--seq" in args else [65, 66, 67]
+FIN = args[args.index("--fin") + 1] if "--fin" in args else "stop"
+lines, quit_ = queue.Queue(), threading.Event()
+def reader():
+    for l in sys.stdin:
+        l = l.strip()
+        if l == "QUIT":
+            quit_.set()
+        elif l:
+            lines.put(l)
+    lines.put(None)
+threading.Thread(target=reader, daemon=True).start()
+print(f"INFO engine=0.1.50 batch_slots={slots}", flush=True)
+print("READY 262144 stop", flush=True)
+active, held = {}, []
+def window():
+    for b in sorted(active):
+        left, produced, prompt = active[b]
+        if not left:
+            continue
+        t = left.pop(0)
+        produced += 1
+        print(f"BT {b} {t}", flush=True)
+        if not left:
+            print(f"BDONE {b} {produced} {FIN} 1.0", flush=True)
+            del active[b]
+            held[:] = prompt + SEQ[:-1] if len(SEQ) > 1 else list(prompt)
+        else:
+            active[b] = [left, produced, prompt]
+        time.sleep(0.002)
+while not quit_.is_set():
+    try:
+        line = lines.get(timeout=0.02)
+    except queue.Empty:
+        line = ""
+    if line and line.startswith("BGEN "):
+        f = line.split()
+        ids = [int(x) for x in f[-1].split(",")]
+        free = [b for b in range(slots) if b not in active]
+        slot = free[0] if free else 0
+        reused = 0
+        for a, b in zip(ids, held):
+            if a != b:
+                break
+            reused += 1
+        print(f"BPLACE {slot} new none", flush=True)
+        print(f"BQ {slot} 1", flush=True)
+        print(f"BRA {slot} 1 prompt={len(ids)} reused={reused} read_ms=5.0 wait_ms=0.0", flush=True)
+        active[slot] = [list(SEQ), 0, list(ids)]
+        continue
+    if not line:
+        window()
+print("bye", flush=True)
+'''
+
+SYS = "You are a coding agent. Answer with the tools you have."
+EOS = 248046                       # < |im_end|>: the engine's --eos-ids (serve/qfn_engine.py:723)
+THINK_END = 263                    # </think> in RealTok's SPECIALS (256 + 7)
+TOOLS = [{"type": "function", "function": {"name": "bash", "description": "run a command",
+              "parameters": {"type": "object", "properties": {"command": {"type": "string"}},
+                             "required": ["command"]}}}]
+TOOL_CALL = ([THINK_END] + list(b"<tool_call>\n<function=bash>\n<parameter=command>\nls\n"
+                                b"</parameter>\n</function>\n</tool_call>") + [EOS])
+
+
+class RealTok(ByteTokenizer):
+    """ByteTokenizer with the pack's real special ids: < |im_end|> is 248046, not 257, so Service.stop_ids
+    and the engine's EOS_IDS name the same tokens (the tests' plain ByteTokenizer does not)."""
+
+    SPECIALS = ByteTokenizer.SPECIALS + ["<think>", "</think>"]
+    special_tokens = {s: 256 + k for k, s in enumerate(SPECIALS)}
+    special_ids = {"eos": EOS}
+
+    def encode(self, text, parse_special=False, plain=()):
+        out = super().encode(text, parse_special=parse_special, plain=plain)
+        return [EOS if t == 257 else 248044 if t == 258 else t for t in out]
+
+    def decode(self, ids, errors="replace"):
+        ids = [257 if t == EOS else 258 if t == 248044 else t for t in ids]
+        return super().decode(ids, errors=errors)
+
+    def token_bytes(self, i):
+        if i == EOS:
+            return b"< |im_end|>"
+        if i == 248044:
+            return b"< |endoftext|>"
+        return self.SPECIALS[i - 256].encode() if i >= 256 else bytes([i])
+
+
+def start_engine(seq, fin):
+    tmp = tempfile.TemporaryDirectory()
+    script = Path(tmp.name) / "fake_strata.py"
+    script.write_text(FAKE, encoding="utf-8")
+    real = qe.subprocess.Popen
+    extra = ["--batch", "2", "--seq", ",".join(str(t) for t in seq), "--fin", fin]
+    with mock.patch.object(qe.subprocess, "Popen",
+                           lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
+        engine = qe.StrataEngine("strata", extra)
+    return engine, tmp
+
+
+def stop_engine(engine, tmp):
+    try:
+        engine.unload()
+    except Exception:
+        pass
+    tmp.cleanup()
+
+
+class EngineDirect(unittest.TestCase):
+    """generate_batched itself: the consumer that breaks on the stop token and closes (what _answer does)
+    against the consumer that drains to BDONE."""
+
+    def _ask(self, seq, fin, consume):
+        engine, tmp = start_engine(seq, fin)
+        try:
+            with engine.slot_cv:
+                engine.slot_busy[0] = True
+            cancel = threading.Event()
+            smp = {"_turn": [{"role": "user", "content": "hello"}], "_gen_tail": 2}
+            gen = engine.generate([1, 2, 3, 4], 32000, smp, cancel)
+            got = consume(gen, cancel)
+            return got, engine
+        finally:
+            stop_engine(engine, tmp)
+
+    def test_a_stop_token_break_and_close_is_remembered(self):
+        def consume(gen, cancel):
+            got = []
+            for t in gen:
+                got.append(t)
+                if t == EOS:
+                    break          # Service._answer's stop break; the BDONE is still unread
+            gen.close()            # ... and its finally: BDONE collected, remember() must follow
+            return got
+        got, engine = self._ask([65, 66, 67, EOS], "stop", consume)
+        self.assertEqual(got, [65, 66, 67, EOS])
+        self.assertTrue(engine.turn_reuse.ready())
+        self.assertEqual(engine.turn_reuse.ring[-1]["gen"], [65, 66, 67, EOS])
+
+    def test_a_length_answer_drained_to_bdone_is_remembered(self):
+        got, engine = self._ask([65, 66, 67, 68], "length", lambda gen, cancel: list(gen))
+        self.assertEqual(got, [65, 66, 67, 68])
+        self.assertTrue(engine.turn_reuse.ready())
+        self.assertEqual(engine.turn_reuse.ring[-1]["gen"], [65, 66, 67, 68])
+
+    def test_a_client_that_leaves_mid_answer_is_not_remembered(self):
+        def consume(gen, cancel):
+            got = []
+            for t in gen:
+                got.append(t)
+                if len(got) == 2:
+                    cancel.set()   # the client-watch thread's word
+                    break
+            gen.close()
+            return got
+        got, engine = self._ask([65, 66, 67, 68, 69], "stop", consume)
+        time.sleep(0.3)            # let the background BDONE wait run out
+        self.assertEqual(got, [65, 66])
+        self.assertFalse(engine.turn_reuse.ready())   # a partial answer is not put back (rule unchanged)
+
+
+class ServiceLevel(unittest.TestCase):
+    """Through Service.prepare / openai_chunks: streaming (chunks pulled by hand) and not (openai_collect)."""
+
+    def _service(self, seq, fin):
+        engine, tmp = start_engine(seq, fin)
+        svc = Service(engine, RealTok(), ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.engine_kind = "qfn"
+        svc.fifo.set_capacity(2)
+        return engine, tmp, svc
+
+    def _ask(self, svc, body, collect=True, stream_chunks=None):
+        msgs, schemas, kw = openai_to_messages(body)
+        ids, thinking, max_new = svc.prepare(msgs, schemas, kw, 32000)
+        req = {**body, "_turn": kw.get("_turn"), "_gen_tail": kw.get("_gen_tail")}
+        chunks = openai_chunks(svc, req, ids, thinking, schemas, max_new, threading.Event())
+        if collect:
+            return openai_collect(chunks), ids
+        return list(chunks)[:stream_chunks], ids
+
+    def _body(self, **extra):
+        return {"messages": [{"role": "system", "content": SYS}, {"role": "user", "content": "list the files"}],
+                **extra}
+
+    def test_a_stop_token_streaming_is_remembered(self):
+        engine, tmp, svc = self._service([65, 66, 67, EOS], "stop")
+        try:
+            with engine.slot_cv:
+                engine.slot_busy[0] = True
+            chunks, _ = self._ask(svc, self._body(), collect=False)
+            self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
+            self.assertTrue(engine.turn_reuse.ready())
+            self.assertEqual(engine.turn_reuse.ring[-1]["gen"], [65, 66, 67, EOS])
+        finally:
+            stop_engine(engine, tmp)
+
+    def test_a_stop_token_collected_is_remembered(self):
+        engine, tmp, svc = self._service([65, 66, 67, EOS], "stop")
+        try:
+            with engine.slot_cv:
+                engine.slot_busy[0] = True
+            out, _ = self._ask(svc, self._body(), collect=True)
+            self.assertEqual(out["choices"][0]["finish_reason"], "stop")
+            self.assertTrue(engine.turn_reuse.ready())
+            self.assertEqual(engine.turn_reuse.ring[-1]["gen"], [65, 66, 67, EOS])
+        finally:
+            stop_engine(engine, tmp)
+
+    def test_a_max_tokens_answer_is_remembered(self):
+        engine, tmp, svc = self._service([65, 66, 67, 68], "length")
+        try:
+            with engine.slot_cv:
+                engine.slot_busy[0] = True
+            out, _ = self._ask(svc, self._body(), collect=True)
+            self.assertEqual(out["choices"][0]["finish_reason"], "length")
+            self.assertTrue(engine.turn_reuse.ready())
+            self.assertEqual(engine.turn_reuse.ring[-1]["gen"], [65, 66, 67, 68])
+        finally:
+            stop_engine(engine, tmp)
+
+    def test_a_tool_call_ending_is_remembered(self):
+        engine, tmp, svc = self._service(TOOL_CALL, "stop")
+        try:
+            with engine.slot_cv:
+                engine.slot_busy[0] = True
+            out, _ = self._ask(svc, self._body(tools=TOOLS, max_tokens=32000), collect=True)
+            self.assertEqual(out["choices"][0]["finish_reason"], "tool_calls")
+            self.assertEqual(out["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "bash")
+            self.assertTrue(engine.turn_reuse.ready())
+            self.assertEqual(engine.turn_reuse.ring[-1]["gen"], TOOL_CALL)
+        finally:
+            stop_engine(engine, tmp)
+
+    def test_a_client_that_leaves_mid_answer_is_not_remembered(self):
+        engine, tmp, svc = self._service([65, 66, 67, 68, 69], "stop")
+        try:
+            with engine.slot_cv:
+                engine.slot_busy[0] = True
+            msgs, schemas, kw = openai_to_messages(self._body())
+            ids, thinking, max_new = svc.prepare(msgs, schemas, kw, 32000)
+            cancel = threading.Event()
+            chunks = openai_chunks(svc, {**self._body(), "_turn": kw.get("_turn"),
+                                         "_gen_tail": kw.get("_gen_tail")},
+                                   ids, thinking, schemas, max_new, cancel)
+            first = next(chunks)                  # the role chunk: the answer has started
+            self.assertIsNotNone(first)
+            cancel.set()                          # the client went away
+            chunks.close()
+            time.sleep(0.3)                       # the background BDONE wait runs out
+            self.assertFalse(engine.turn_reuse.ready())
+        finally:
+            stop_engine(engine, tmp)
+
+
+if __name__ == "__main__":
+    unittest.main()
