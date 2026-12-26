@@ -10,6 +10,8 @@
 // phases that count, and an allocation that fails in one worker, pooled and spawned.
 #pragma once
 
+#include "saguaro/experts/source.hpp"
+
 #include <atomic>
 #include <barrier>
 #include <exception>
@@ -28,6 +30,7 @@ struct SplitWorkerState {
     std::vector<uint8_t> stage;
     int cached_e = -1;
     const uint8_t *up = nullptr, *dn = nullptr;
+    saguaro::experts::Batch hold;   // the expert stays in runtime/experts' tiers while its rows are read
 };
 
 // Run up(), then the barrier, then down() once per worker (nw workers).  With pool non-null

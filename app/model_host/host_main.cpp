@@ -420,7 +420,10 @@ std::string spec_json(const sm::ModelSpec& s) {
               << ", \"cache_stream_expert_bytes\": " << p.devices[i].cache_stream_expert_bytes
               << ", \"cache_stream_width\": " << p.devices[i].cache_stream_width << ", \"cache_stream_turns\": "
               << p.devices[i].cache_stream_turns << "}";
-        o << "], \"notes\": [";
+        o << "]";
+        if (p.expert_ram_bytes || p.expert_file_bytes)
+            o << ", \"expert_ram_bytes\": " << p.expert_ram_bytes << ", \"expert_file_bytes\": " << p.expert_file_bytes;
+        o << ", \"notes\": [";
         for (size_t i = 0; i < p.notes.size(); ++i) o << (i ? ", " : "") << jstr(p.notes[i]);
         o << "]}";
     }
@@ -910,6 +913,9 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
                          "pinned host %s\n", d.dev, d.numa, d.role.c_str(), gib(d.weight_bytes).c_str(),
                          gib(d.work_bytes).c_str(), gib(d.scratch_bytes).c_str(), gib(d.slack_bytes).c_str(),
                          gib(d.host_bytes).c_str());
+        if (mp.expert_ram_asked || mp.expert_file)
+            std::fprintf(stderr, "[host]   experts not on a card: RAM store %s of %s asked for, read cache of the drive %s\n",
+                         gib(mp.expert_ram).c_str(), gib(mp.expert_ram_asked).c_str(), gib(mp.expert_file).c_str());
         for (const std::string& n : pl.notes) std::fprintf(stderr, "[host]   note: %s\n", n.c_str());
     }
     if (hp.per_card && memory->device_backed()) {
@@ -942,6 +948,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         for (size_t i = 0; i < a.devices.size(); ++i)
             if (hp.cache.width[i] > 0) cfg.stream_width[i] = hp.cache.width[i];
     }
+    if (mp.expert_ram_asked) cfg.expert_ram_bytes = (int64_t) mp.expert_ram;
     std::unique_ptr<sm::Model> model = fam->factory(cfg);
     if (!model) {
         es.fatal("the family's factory built no model");
@@ -977,7 +984,8 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     sc.part_dev = part_devices(spec, a.devices);
     if (memory->device_backed() && !memory->unified()) sc.card_floor = 128u << 20;
     // the conversations held in host RAM (parked + host tiers) within the plan's host room (F8)
-    if (hp.per_card && memory->device_backed() && mp.host_capacity > 0) sc.keep_bytes = mp.host_capacity;
+    if (hp.per_card && memory->device_backed() && mp.host_capacity > 0)
+        sc.keep_bytes = std::max<uint64_t>(1, mp.host_capacity - (mp.expert_ram_asked ? mp.expert_ram : 0));
     if (const char* v = std::getenv("SAGUARO_HOST_RECENT_S"); v && v[0] == '1') {
         sc.recent_split = true;
         std::fprintf(stderr, "[host] SAGUARO_HOST_RECENT_S is on: a chat idle longer than %.0f s parks before "

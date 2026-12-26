@@ -110,6 +110,23 @@ void nemochonk_cases() {
             CHECK(p.dev == (p.tiers == sm::Tier::host ? -1 : 0), "nemochonk one card: %s on card %d", p.name.c_str(), p.dev);
     }
 
+    // SAGUARO_NC_EXPERT_TIER: the shared RAM store and read cache are in the report only when it is on
+    if (one.placement) {
+        CHECK(!one.placement->expert_ram_bytes && !one.placement->expert_file_bytes, "nemochonk: no shared store by default");
+#if defined(_WIN32)
+        auto tier = [](const char* v) { _putenv_s("SAGUARO_NC_EXPERT_TIER", v); };
+#else
+        auto tier = [](const char* v) { ::setenv("SAGUARO_NC_EXPERT_TIER", v, 1); };
+#endif
+        tier("1");
+        const sm::ModelSpec on = nemochonk::model::describe(config(pack, {0}, *m));
+        tier("");
+        const sm::DevicePlace& c0 = one.placement->devices[0];
+        CHECK(on.placement && on.placement->expert_ram_bytes >= (uint64_t) c0.cache_slots * 4096 &&
+                  on.placement->expert_file_bytes >= 4 * 4096 && on.placement->devices[0].work_bytes == c0.work_bytes,
+              "nemochonk: the shared store and read cache reported");
+    }
+
     // four cards, exec::choose: four stages, the head (and MTP) on the last, each block's parts on its stage's card
     const std::vector<int> devs{0, 1, 2, 3};
     const sm::ModelSpec four = nemochonk::model::describe(config(pack, devs, *m));
@@ -286,6 +303,53 @@ void glimmer_cases() {
         CHECK(why.empty() && r.valid, "glimmer %s: the per-card plan fits (%s)", lay.c_str(), why.c_str());
         std::fprintf(stderr, "[glimmer %s] %s: %s", lay.c_str(), pl.layout.c_str(), app::card_lines(r, devs).c_str());
     }
+}
+
+// the experts' RAM store and the drive's read cache (Placement::expert_ram_bytes / expert_file_bytes): booked, granted
+// after the conversations, shown; a family that names neither plans as before
+void expert_store_cases() {
+    const uint64_t G = 1ull << 30;
+    sm::ModelSpec s;
+    s.placement.emplace();
+    sm::DevicePlace dp;
+    dp.weight_bytes = 2 * G;
+    dp.cache_slot_bytes = G;
+    dp.cache_slots = 40;
+    s.placement->devices.push_back(dp);
+    sm::StatePart kv;
+    kv.name = "kv";
+    kv.tiers = sm::Tier::vram;
+    kv.bytes_per_cell = 1 << 20;
+    s.state.push_back(kv);
+    mem::MachineFacts f;
+    f.devices.push_back(mem::DeviceFact{});
+    f.devices[0].vram_bytes = 16 * G;
+    f.ram_bytes = 64 * G;
+    mem::PlanConfig pc;
+    pc.max_context = 1024;   // one conversation: 1 GiB
+    pc.parallel = 1;
+    auto plan = [&] {
+        mem::ModelDemand d;
+        CHECK(app::card_demand(s, {0}, 1, 1, &d, 1024).empty(), "store: a demand");
+        return mem::plan(f, d, pc);
+    };
+    const mem::PlanResult none = plan();
+    CHECK(none.expert_ram_asked == 0 && none.expert_file == 0, "store: none named");
+    CHECK(mem::to_string(none).find("RAM store") == std::string::npos && mem::to_json(none).find("file_cache") == std::string::npos,
+          "store: none named, none shown");
+    s.placement->expert_ram_bytes = 10 * G;
+    s.placement->expert_file_bytes = 2 * G;
+    const mem::PlanResult r = plan();
+    CHECK(r.expert_ram == 10 * G && r.expert_vram == none.expert_vram, "store: granted whole (%llu)", (unsigned long long) r.expert_ram);
+    CHECK(r.expert_ssd == r.expert_bytes - r.expert_vram - r.expert_ram, "store: the rest on the drive");
+    CHECK(r.host_capacity == none.host_capacity - 2 * G, "store: the read cache is taken from the host");
+    CHECK(mem::to_string(r).find("experts' RAM store") != std::string::npos &&
+              mem::to_json(r).find("\"ram_asked_bytes\":10737418240,\"file_cache_bytes\":2147483648") != std::string::npos,
+          "store: shown");
+    f.ram_bytes = 16 * G;   // 4 of reserve, 2 of read cache, 1 to park the conversation: 9 are left
+    const mem::PlanResult t = plan();
+    CHECK(t.valid && t.expert_ram >= 9 * G - (2 << 20) && t.expert_ram <= 9 * G, "store: what the conversations leave (%llu)",
+          (unsigned long long) t.expert_ram);
 }
 
 void toy_cases() {
@@ -1079,6 +1143,7 @@ int main() {
         nemochonk_cases();
         glimmer_cases();
         toy_cases();
+        expert_store_cases();
         window_cases();
         window_grows_cases();
         vision_loan_cases();

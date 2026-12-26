@@ -116,6 +116,8 @@ struct ModelDemand {
                                         // MAXC_ = (ctx+64)/4*4+64: 128 cells at 512K and at 1M); 0: the context itself
     uint64_t overhead_device_bytes = 0; // named overheads per card (constants: activations + reserve today)
     uint64_t overhead_host_bytes = 0;   // named overheads on the host (the server and its buffers)
+    uint64_t expert_ram_bytes = 0;      // a RAM store of the experts, at most (0: none is named, the rest counts as RAM)
+    uint64_t expert_file_bytes = 0;     // the drive's read cache of the experts: host RAM, taken like an overhead
     uint64_t vision_loan_bytes = 0;     // D-031: the tower's peak loan, counted inside the guarantee (0 until MEM-13)
     // A family's own placement (include/saguaro/model/model.hpp's Placement), one entry per card in
     // MachineFacts::devices' order. Empty: the even split above (a placement P2 does not model). Set, each card's
@@ -213,6 +215,8 @@ struct PlanResult {
     uint64_t expert_vram = 0;
     uint64_t expert_ram = 0;
     uint64_t expert_ssd = 0;
+    uint64_t expert_ram_asked = 0;           // the demand's named RAM store (0: none) - expert_ram is what it gets
+    uint64_t expert_file = 0;                // the drive's read cache
     // invalid detail:
     uint64_t shortfall = 0;                  // the largest single deficit, bytes
     std::string largest_term;                // which line holds it ("device 2", "node 1", "pinned total", ...)
@@ -348,7 +352,7 @@ inline PlanResult core(const MachineFacts& facts, const ModelDemand& demand, con
                                                                                : facts.ram_bytes;
     const uint64_t reserve = std::max(kReserveFloorBytes, host_room / 10);
     const uint64_t ram_cap = config.ram_cap_mib * kMiB;
-    r.host_capacity = sub_sat(sub_sat(sub_sat(host_room, reserve), ram_cap), demand.overhead_host_bytes);
+    r.host_capacity = sub_sat(sub_sat(sub_sat(host_room, reserve), ram_cap), demand.overhead_host_bytes + demand.expert_file_bytes);
 
     // ---- the per-node capacities (CTX-3a): each node's share of the room, its share of the reserve and the cap
     std::vector<uint64_t> node_bytes = facts.node_bytes;
@@ -435,7 +439,7 @@ inline PlanResult core(const MachineFacts& facts, const ModelDemand& demand, con
         const long node = df.node >= 0 && static_cast<size_t>(df.node) < r.nodes.size() ? df.node : 0;
         r.nodes[static_cast<size_t>(node)].guarantee += pinned_split[d];
     }
-    r.overheads = demand.overhead_device_bytes * static_cast<uint64_t>(n_devices) + demand.overhead_host_bytes;
+    r.overheads = demand.overhead_device_bytes * static_cast<uint64_t>(n_devices) + demand.overhead_host_bytes + demand.expert_file_bytes;
 
     // ---- the node lines: the pinned share against the node's capacity
     for (NodeLine& nl : r.nodes) {
@@ -463,6 +467,14 @@ inline PlanResult core(const MachineFacts& facts, const ModelDemand& demand, con
     }
     const uint64_t pinned_left = sub_sat(r.host_pinned_capacity, r.kv_pinned);
     r.expert_ram = std::min(sub_sat(demand.expert_bytes, r.expert_vram), pinned_left);
+    if (demand.expert_ram_bytes) {   // a named store, pageable: what the conversations' K/V leaves, room to park them all included
+        uint64_t kv = r.kv_pinned;
+        for (const DeviceLine& dl : r.devices) kv += dl.guarantee;
+        r.expert_ram = std::min({sub_sat(demand.expert_bytes, r.expert_vram), demand.expert_ram_bytes,
+                                 sub_sat(r.host_capacity, kv)});
+        r.expert_ram_asked = demand.expert_ram_bytes;
+    }
+    r.expert_file = demand.expert_file_bytes;
     r.expert_ssd = sub_sat(sub_sat(demand.expert_bytes, r.expert_vram), r.expert_ram);
 
     // ---- the invalid detail: the largest deficit (CTX-3); the suggestions are plan()'s, one level up
@@ -765,6 +777,9 @@ inline std::string to_string(const PlanResult& r) {
     s << "  weights must-stay    " << gib(r.weights_must) << "\n";
     s << "  experts              " << gib(r.expert_bytes) << "  ->  " << (r.unified ? "unified memory " : "VRAM ")
       << gib(r.expert_vram) << " / pinned RAM " << gib(r.expert_ram) << " / SSD " << gib(r.expert_ssd) << "\n";
+    if (r.expert_ram_asked || r.expert_file)
+        s << "  experts' RAM store   " << gib(r.expert_ram) << " of " << gib(r.expert_ram_asked)
+          << " asked for (gives way); read cache of the drive " << gib(r.expert_file) << "\n";
     s << "  overheads            " << gib(r.overheads) << "  (named constants until item 2 measures them)\n";
     if (r.vision_loan) s << "  vision loan          " << gib(r.vision_loan) << "  (D-031)\n";
     if (r.unified) {
@@ -812,7 +827,10 @@ inline std::string to_json(const PlanResult& r) {
       << ",\"expert_bytes\":" << r.expert_bytes << ",\"overheads_bytes\":" << r.overheads
       << ",\"vision_loan_bytes\":" << r.vision_loan << "}"
       << ",\"experts\":{\"vram_bytes\":" << r.expert_vram << ",\"ram_bytes\":" << r.expert_ram
-      << ",\"ssd_bytes\":" << r.expert_ssd << "}"
+      << ",\"ssd_bytes\":" << r.expert_ssd;
+    if (r.expert_ram_asked || r.expert_file)
+        s << ",\"ram_asked_bytes\":" << r.expert_ram_asked << ",\"file_cache_bytes\":" << r.expert_file;
+    s << "}"
       << ",\"unified\":" << (r.unified ? "true" : "false") << ",\"unified_capacity_bytes\":" << r.unified_capacity
       << ",\"host_capacity_bytes\":" << r.host_capacity
       << ",\"host_pinned_capacity_bytes\":" << r.host_pinned_capacity
