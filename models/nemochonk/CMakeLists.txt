@@ -254,6 +254,15 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME nemochonk_mm_route_test COMMAND nemochonk_mm_route_test)
   set_tests_properties(nemochonk_mm_route_test PROPERTIES LABELS nemochonk)
 
+  # PLAN-nc-paths-prep-142 step 5: the dev::settle capability gate off card - the pure
+  # speed_path_runnable / measured_cards table over sm_75 / sm_61 / gfx1201 / fake / CPU, and
+  # settle() itself on the CPU build (explicit requests forced off, the unset default).  nc_dev.cpp
+  # is compiled in directly, CPU backend; no card, no GPU.
+  add_executable(nemochonk_nc_dev_settle_test tests/nc_dev_settle_test.cpp model/nc_dev.cpp)
+  target_include_directories(nemochonk_nc_dev_settle_test PRIVATE ${PROJECT_SOURCE_DIR}/models)
+  add_test(NAME nemochonk_nc_dev_settle_test COMMAND nemochonk_nc_dev_settle_test)
+  set_tests_properties(nemochonk_nc_dev_settle_test PROPERTIES LABELS nemochonk)
+
   # PLAN-nc-speed-ep: the family's TP group Comm off card - nc_tp_comm.hpp (the port of gl-speed-tp's
   # GlmTpComm, saguaro/q1-gl-speed-tp) over a fake device layer whose copies move the bytes: the plan's
   # "the Comm's fake ranks".  The member-order sum bitwise, the two phases, the seq / slot parity, the
