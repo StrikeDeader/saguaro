@@ -549,8 +549,8 @@ void HostLoop::hold(Row& r, const std::string& what) {
     for (size_t i = 0; i < rows_.size(); ++i) {
         const Row& o = rows_[i];
         if (!o.used || o.cancel) continue;
-        if (!o.hold.waiting) runs = true;
-        else held.push_back({(int) i, o.t_admit.time_since_epoch().count()});
+        if (o.hold.waiting) held.push_back({(int) i, o.t_admit.time_since_epoch().count()});
+        else if (!pic_waiting(o)) runs = true;   // waiting for its encode: not running for the give-way
     }
     if (runs) return stuck_.reset();
     pause_newest();

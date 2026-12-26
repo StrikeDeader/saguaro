@@ -290,6 +290,10 @@ private:
     void note_pictures(Row& r, int64_t end);
     bool pic_build(Row& r, int64_t total, std::string& err);
     bool pics_ready() const;
+    /// A row whose encode has not landed yet: it is not running (no card work of its own, no memory
+    /// to give) - the give-way's `runs` count (hold()) does not count it, so a waiting encode cannot
+    /// hold up the stuck clock or the pause of a held row.
+    bool pic_waiting(const Row& r) const { return r.pic && !r.pic_built && !r.pic->done.load(); }
     void pic_drop(Row& r);   // the row's encode's answer file gone (finish / fail / a cancel)
 
     model::Model& m_;

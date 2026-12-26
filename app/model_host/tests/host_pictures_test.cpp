@@ -64,17 +64,30 @@ struct Rec : sched::Events {
     void lost(const std::string& m) override { lost_msg = m; }
 };
 
+// The seat's memory with a shortage switch: short_ refuses every allocation (host_loop_test's Gate).
+struct Gate final : mem::PartMemory {
+    std::unique_ptr<mem::PartMemory> m;
+    bool short_ = false;
+    explicit Gate(std::unique_ptr<mem::PartMemory> x) : m(std::move(x)) {}
+    void* alloc(int dev, size_t bytes) override { return short_ ? nullptr : m->alloc(dev, bytes); }
+    void release(void* p, int dev) override { m->release(p, dev); }
+    bool copy(void* d, int dd, const void* s, int sd, size_t n) override { return m->copy(d, dd, s, sd, n); }
+    bool device_backed() const override { return m->device_backed(); }
+    void mem_info(int dev, size_t* f, size_t* t) override { m->mem_info(dev, f, t); }
+    const char* name() const override { return m->name(); }
+};
+
 struct Rig {
-    std::unique_ptr<mem::PartMemory> mem;
+    std::unique_ptr<Gate> mem;
     sm::ModelSpec spec;
     std::unique_ptr<sm::Model> model;
     std::unique_ptr<conv::Store> store;
     Rec ev;
     std::unique_ptr<sched::HostLoop> loop;
     Rig(bool device, const std::string& pack, int rows = 2, int draft = 0, int resident = 4, int keep = 64,
-        std::string dir = "", int chunk = 7) {
-        mem = device ? std::unique_ptr<mem::PartMemory>(mem::make_device_part_memory())
-                     : std::unique_ptr<mem::PartMemory>(mem::make_host_part_memory());
+        std::string dir = "", int chunk = 7, int64_t retry_ms = sched::grow_wait::kRetryMs,
+        int64_t stuck_ms = sched::grow_wait::kStuckMs) {
+        mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
         sm::ModelConfig cfg;
         cfg.pack = pack;
         spec = toy::describe(cfg);
@@ -94,6 +107,8 @@ struct Rig {
         hc.rows = rows;
         hc.max_draft = draft;
         hc.chunk = chunk;
+        hc.retry_ms = retry_ms;
+        hc.stuck_ms = stuck_ms;
         hc.head_dev = mem->device_backed() ? 0 : -1;
         loop = std::make_unique<sched::HostLoop>(*model, spec, *store, *mem, hc, ev);
     }
@@ -582,6 +597,37 @@ void cases(bool device) {
         CHECK(left == 0);
         std::filesystem::remove(blob);
         std::filesystem::remove(blob2);
+    }
+
+    {   // a row waiting for its encode is not running: a text row short of memory ends on the stuck clock
+        // while a picture encode is gate-held (host-encode-stop-142 step 2)
+        Rig r(device, "toy-slow-pic", 2, 0, 4, 64, "", 7, 20, 100);
+        toy::SyntheticTower* t = r.tower();
+        t->gate = true;
+        const std::string blob = tmp_name("waiting");
+        write_img1(blob, {solid(10, 202)});
+        r.submit(0, pic_prompt(prompt_of(19, 10), 4, prompt_of(20, 3)), 6, blob);
+        while (t->encodes() == 0) {
+            r.loop->step();
+            std::this_thread::yield();
+        }
+        const auto p1 = prompt_of(31, 300);
+        r.submit(1, p1, 300);
+        while (r.ev.s[1].toks.size() < 40) r.loop->step();
+        r.mem->short_ = true;   // nothing can grow: the text row holds, and only its own stuck clock may end it
+        const auto end_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (r.loop->stats().memory_ends == 0 && std::chrono::steady_clock::now() < end_deadline) {
+            r.loop->step();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(r.loop->stats().memory_ends == 1);
+        CHECK(r.ev.s[1].finish == "memory");
+        CHECK(r.ev.s[0].finish.empty());   // the picture row is untouched: it never ran
+        t->gate = false;
+        r.mem->short_ = false;
+        r.loop->cancel(0);
+        r.run();
+        std::filesystem::remove(blob);
     }
 
     {   // the refusals: no tower, not IMG1, the tower's answer short, the rows past the prompt, no placement
