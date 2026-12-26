@@ -545,6 +545,35 @@ void drafter_need() {
     check(slot_need(262140, 8, 8, 8, 262144) == 262144, "the last cells: the need stops at the context");
 }
 
+// host-small-141 point 3: the verifier's host-grow ASK stops at the conversation's own limit, exactly as the
+// pump's need does.  drafter_need pins the need side ("the last cells: the need stops at the context"); this
+// pins the ask side.  One slot at the last cells of max_context: the uncapped launch_end_cell runs past the
+// limit (a row's widest window reaches max_t past it), but the slot is backed only to the capped need, so the
+// arena's bound refuses the ask (verify.cpp's qsa_host_grow, "host copy is not backed") and the pump holds the
+// slot to its 120 s memory end instead of the verdict's `length` (CTX-2).  host_grow_end_cell - what
+// verify.cpp's host_grow_rows / host_grow_solo now ask with - caps the ask at the limit, inside what the slot
+// is backed for; inside the context the cap never binds, so it never lowers a legitimate ask.
+void host_grow_ask_at_the_end() {
+    const int64_t max_context = 262144;
+    const int max_t = 8;
+    const int64_t last = max_context - 1;
+    // the bug's ask: at the last cell the uncapped launch_end_cell runs past the context ...
+    check(launch_end_cell(last, max_t) > max_context, "the uncapped ask at the last cells runs past the context");
+    // ... so the capped ask stops at the limit, exactly as the pump's need does (drafter_need's last cell)
+    check(host_grow_end_cell(last, max_t, max_context) == max_context, "the capped ask stops at the context's limit");
+    check(slot_need(last, 8, max_t, 0, max_context) == max_context, "the pump's need stops at the context too");
+    // the cap binds only at the limit: a row inside the context (paul-0421.log's 131064) asks unchanged
+    check(host_grow_end_cell(131064, max_t, max_context) == launch_end_cell(131064, max_t),
+          "inside the context the ask is unchanged: the cap is not a lowering of a legitimate ask");
+    // for every row near the end the capped ask is inside the backed range, and is the raw ask or held at the limit
+    for (int64_t pos = max_context - 4 * max_t; pos <= max_context; ++pos) {
+        const int64_t raw = launch_end_cell(pos, max_t);
+        const int64_t capped = host_grow_end_cell(pos, max_t, max_context);
+        check(capped <= max_context, "the capped ask never runs past the conversation's limit");
+        check(capped == raw || capped == max_context, "the ask is the raw ask (inside the context) or held at the limit");
+    }
+}
+
 // slot_yarn goes by what the window writes, not by the wider span its copies must back.
 void rope_cells() {
     Limits l;
@@ -590,6 +619,7 @@ int main() {
     cells();
     launch_end();
     drafter_need();
+    host_grow_ask_at_the_end();
     rope_cells();
     keeps();
     std::printf("window_plan_test: %s\n", fails == 0 ? "all passed" : "FAILED");
