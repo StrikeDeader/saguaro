@@ -153,6 +153,8 @@ struct LanedModel final : sm::Model {
     std::deque<int> order;
     sm::StepShape largest{0, 0};
     int most = 0, finished = 0, fail_at = -1, wrong = 0;
+    std::atomic<bool> gate_begin{false}, gate_begin_open{false}, begin_entered{false};
+    int begin_calls = 0;
     // a read under way: worked only at its read_finish(), so what it was given has to stand; it lands after `asks` questions
     bool beside = false, reading = false;
     int asks = 0, asked = 0, reads = 0, fail_read = -1, steps_beside = 0;
@@ -190,6 +192,10 @@ struct LanedModel final : sm::Model {
     int lanes() const override { return n; }
     sm::Status reserve(const sm::StepShape& s) override { return largest = s, sm::Status{}; }
     sm::Status begin(int lane, const sm::Step& s, sm::StepOut& o) override {
+        if (++begin_calls == 1 && gate_begin.load()) {
+            begin_entered.store(true);
+            for (int i = 0; i < 5000 && !gate_begin_open.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         wrong += lane < 0 || lane >= n || under.count(lane) || s.shape.rows > largest.rows || s.shape.width > largest.width;
         Under u{s.rows.data(), s.tokens.data(), s.shape, &o, {}};
         for (const sm::SeqView& r : s.rows) wrong += busy(r.conv) || (reading && read_row->conv == r.conv), u.convs.push_back(r.conv);
@@ -1448,10 +1454,221 @@ void move_cases(bool device) {
     fs::remove_all(base);
 }
 
+// A model whose first prefill / decode stands still until released: quit() lands while the loop is
+// inside the call, as a SIGTERM does while a read is on the card.
+struct SlowModel final : sm::Model {
+    std::unique_ptr<sm::Model> m;
+    std::atomic<bool> entered{false}, release{false};
+    int prefills = 0, decodes = 0;
+    explicit SlowModel(std::unique_ptr<sm::Model> inner) : m(std::move(inner)) {}
+    sm::Status bind(const BindInput& in) override { return m->bind(in); }
+    sm::Status prefill(const sm::SeqView& r, std::span<const int32_t> c, sm::ReadCtx& x) override {
+        if (prefills == 0) {
+            entered.store(true);
+            for (int i = 0; i < 5000 && !release.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ++prefills;
+        return m->prefill(r, c, x);
+    }
+    sm::Status decode(const sm::Step& s, sm::StepOut& o) override {
+        if (decodes == 0) {
+            entered.store(true);
+            for (int i = 0; i < 5000 && !release.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ++decodes;
+        return m->decode(s, o);
+    }
+    sm::spec::ModelDrafter* drafter() override { return m->drafter(); }
+    sm::vision::Tower* tower() override { return m->tower(); }
+};
+
+void quit_cases(bool device) {
+    g_seat = device ? "device seat, quit during a call" : "host seat, quit during a call";
+    auto make_loop = [&](SlowModel& sm, Gate& mem, conv::Store& store, Rec& ev, sched::HostConfig& hc) {
+        const sm::ModelSpec spec = toy::describe(sm::ModelConfig{});
+        sm.bind({});
+        hc.head_dev = mem.device_backed() ? 0 : -1;
+        return std::make_unique<sched::HostLoop>(sm, spec, store, mem, hc, ev);
+    };
+    {   // quit during a prompt read: the read ends at its next chunk end, what was read is kept
+        auto mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
+        const sm::ModelSpec spec = toy::describe(sm::ModelConfig{});
+        auto sm = std::make_unique<SlowModel>(toy::make(sm::ModelConfig{}));
+        conv::StoreConfig sc;
+        sc.initial_cells = 16;
+        sc.max_cells = toy::kContext;
+        sc.resident = 4, sc.keep = 64;
+        for (const sm::StatePart& p : spec.state) sc.part_dev.push_back(p.tiers == sm::Tier::host ? -1 : 0);
+        conv::Store store(spec, *mem, sc);
+        Rec ev;
+        sched::HostConfig hc;
+        hc.rows = 2, hc.max_draft = 0, hc.chunk = 7, hc.stuck_ms = 60, hc.retry_ms = 5;
+        auto loop = make_loop(*sm, *mem, store, ev, hc);
+        const auto p = prompt_of(1, 40);
+        sched::Submit sub;
+        sub.slot = 0, sub.prompt = p, sub.max_new = 10, sub.params.greedy = true;
+        std::thread t([&] { loop->run(); });
+        loop->submit(std::move(sub));
+        for (int i = 0; i < 5000 && !sm->entered.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(sm->entered.load());
+        loop->quit();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        sm->release.store(true);
+        t.join();
+        CHECK(ev.s[0].finish == "cancel");
+        CHECK(sm->prefills <= 2);
+        CHECK(!ev.s[0].read.empty() && ev.s[0].read.back() <= 14 && ev.s[0].read.back() > 0);
+        CHECK(ev.s[0].toks.empty());
+    }
+    {   // quit while several chats write: every one ends as cancelled, none goes on
+        auto mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
+        const sm::ModelSpec spec = toy::describe(sm::ModelConfig{});
+        auto sm = std::make_unique<SlowModel>(toy::make(sm::ModelConfig{}));
+        conv::StoreConfig sc;
+        sc.initial_cells = 16;
+        sc.max_cells = toy::kContext;
+        sc.resident = 4, sc.keep = 64;
+        for (const sm::StatePart& p : spec.state) sc.part_dev.push_back(p.tiers == sm::Tier::host ? -1 : 0);
+        conv::Store store(spec, *mem, sc);
+        Rec ev;
+        sched::HostConfig hc;
+        hc.rows = 3, hc.max_draft = 0, hc.chunk = 64, hc.stuck_ms = 60, hc.retry_ms = 5;
+        auto loop = make_loop(*sm, *mem, store, ev, hc);
+        std::thread t([&] { loop->run(); });
+        for (int s = 0; s < 3; ++s) {
+            sched::Submit sub;
+            sub.slot = s, sub.prompt = prompt_of(10 + s, 20), sub.max_new = 200, sub.params.greedy = true;
+            loop->submit(std::move(sub));
+        }
+        for (int i = 0; i < 5000 && !sm->entered.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(sm->entered.load());
+        loop->quit();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        sm->release.store(true);
+        t.join();
+        for (int s = 0; s < 3; ++s) {
+            CHECK(ev.s[s].finish == "cancel");
+            const auto ref = toy::toy_greedy(prompt_of(10 + s, 20), 200);
+            CHECK(ev.s[s].toks.size() < 200 && std::equal(ev.s[s].toks.begin(), ev.s[s].toks.end(), ref.begin()));
+        }
+    }
+}
+
+// A beside read that lands only after `asks` questions: quit() lands while it is under way, beside a
+// step still under way on its lane (LanedModel slow: decode_turn finishes only the front group a turn).
+void quit_beside_read_case(bool device) {
+    g_seat = device ? "device seat, quit during a beside read" : "host seat, quit during a beside read";
+    Rig r(device, 3, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048,
+          [](conv::StoreConfig&, sched::HostConfig& hc) { hc.decode_share = 1; }, 2);
+    LanedModel& lm = *dynamic_cast<LanedModel*>(r.model.get());
+    lm.beside = true, lm.slow = true, lm.asks = 1000000, lm.gate_begin = true;
+    std::thread t([&] { r.loop->run(); });
+    r.submit(0, prompt_of(1, 10), 200);
+    r.submit(1, prompt_of(20, 10), 200);
+    for (int i = 0; i < 5000 && !lm.begin_entered.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(lm.begin_entered.load());   // the first step is starting; its lane stays under way (slow)
+    r.submit(2, prompt_of(50, 40), 10);
+    lm.gate_begin_open.store(true);
+    for (int i = 0; i < 5000 && lm.reads == 0 && !lm.reading; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(lm.reading);   // the read began beside the step under way
+    r.loop->quit();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    lm.asks = 0;   // let it land: the chunk end, as a client going away would see it
+    t.join();
+    CHECK(r.ev.s[2].finish == "cancel");
+    CHECK(lm.reads == 1);   // one chunk read, then the stop: read_ended says no progress on a cancel
+    CHECK(r.ev.s[0].finish == "cancel" && r.ev.s[0].toks.size() < 200);
+    CHECK(r.ev.s[1].finish == "cancel" && r.ev.s[1].toks.size() < 200);
+}
+
+// A model whose prefill works in pieces and checks the host's stop flag between them (NemoChonk's passes):
+// quit() during the first piece ends the read after that piece, with what was written kept.
+struct PieceModel final : sm::Model {
+    std::unique_ptr<sm::Model> m;
+    std::atomic<bool> entered{false}, release{false};
+    const std::atomic<bool>* stop_flag = nullptr;
+    int pieces = 0;
+    explicit PieceModel(std::unique_ptr<sm::Model> inner) : m(std::move(inner)) {}
+    sm::Status bind(const BindInput& in) override { return m->bind(in); }
+    void set_stop_flag(const std::atomic<bool>* flag) override { stop_flag = flag; }
+    sm::Status prefill(const sm::SeqView& r, std::span<const int32_t> c, sm::ReadCtx& x) override {
+        constexpr int64_t piece = 7;
+        for (int64_t at = 0; at < (int64_t) c.size(); at += piece) {
+            if (pieces == 0) {
+                entered.store(true);
+                for (int i = 0; i < 5000 && !release.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            const int64_t n = std::min<int64_t>(piece, (int64_t) c.size() - at);
+            sm::SeqView sv = r;
+            sv.pos = r.pos + at;
+            if (const sm::Status st = m->prefill(sv, c.subspan((size_t) at, (size_t) n), x); !st.ok) return st;
+            ++pieces;
+            if (stop_flag && stop_flag->load() && at + n < (int64_t) c.size())
+                return sm::Status{true, "", true, at + n};
+        }
+        return {};
+    }
+    sm::Status decode(const sm::Step& s, sm::StepOut& o) override { return m->decode(s, o); }
+    sm::spec::ModelDrafter* drafter() override { return m->drafter(); }
+    sm::vision::Tower* tower() override { return m->tower(); }
+};
+
+void quit_between_pieces_case(bool device) {
+    g_seat = device ? "device seat, quit between read pieces" : "host seat, quit between read pieces";
+    auto mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
+    const sm::ModelSpec spec = toy::describe(sm::ModelConfig{});
+    auto sm = std::make_unique<PieceModel>(toy::make(sm::ModelConfig{}));
+    sm->bind({});
+    conv::StoreConfig sc;
+    sc.initial_cells = 16;
+    sc.max_cells = toy::kContext;
+    sc.resident = 4, sc.keep = 64;
+    for (const sm::StatePart& p : spec.state) sc.part_dev.push_back(p.tiers == sm::Tier::host ? -1 : 0);
+    conv::Store store(spec, *mem, sc);
+    Rec ev;
+    sched::HostConfig hc;
+    hc.rows = 1, hc.max_draft = 0, hc.chunk = 28, hc.stuck_ms = 60, hc.retry_ms = 5;
+    hc.head_dev = mem->device_backed() ? 0 : -1;
+    auto loop = std::make_unique<sched::HostLoop>(*sm, spec, store, *mem, hc, ev);
+    const auto p = prompt_of(1, 40);
+    sched::Submit sub;
+    sub.slot = 0, sub.prompt = p, sub.max_new = 10, sub.params.greedy = true;
+    std::thread t([&] { loop->run(); });
+    loop->submit(std::move(sub));
+    for (int i = 0; i < 5000 && !sm->entered.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(sm->entered.load());
+    loop->quit();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    sm->release.store(true);
+    t.join();
+    CHECK(ev.s[0].finish == "cancel");
+    CHECK(sm->pieces == 1);
+    CHECK(ev.s[0].toks.empty());
+    // what the piece wrote stands: the same prompt on a fresh loop reuses it
+    auto sm2 = std::make_unique<PieceModel>(toy::make(sm::ModelConfig{}));
+    sm2->bind({});
+    Rec ev2;
+    auto loop2 = std::make_unique<sched::HostLoop>(*sm2, spec, store, *mem, hc, ev2);
+    sched::Submit sub2;
+    sub2.slot = 0, sub2.prompt = p, sub2.max_new = 5, sub2.params.greedy = true;
+    loop2->submit(std::move(sub2));
+    sm2->release.store(true);   // (no stop this time: the read runs to its end)
+    for (int i = 0; i < 100000 && !loop2->idle(); ++i)
+        if (!loop2->step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    CHECK(ev2.s[0].finish == "length");
+    CHECK(ev2.s[0].reused == 7);   // the one piece the stop kept
+}
+
 int main() {
 #ifndef _WIN32
     reader_ends_with_the_loop();
 #endif
+    quit_cases(false);
+    quit_cases(true);
+    quit_between_pieces_case(false);
+    quit_between_pieces_case(true);
+    quit_beside_read_case(false);
+    quit_beside_read_case(true);
     cases(false);
     cases(true);
     beside_cases(false);

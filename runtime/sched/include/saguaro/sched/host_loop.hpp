@@ -343,6 +343,7 @@ private:
     bool enc_quit_ = false;
     uint64_t enc_n_ = 0;          // the answer files' counter (the unique names)
 
+    std::atomic<bool> stop_{false};   // the model's stop flag: quit() sets it, prefill pieces see it
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::vector<Submit> in_submit_;
