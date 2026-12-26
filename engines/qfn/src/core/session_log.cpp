@@ -1095,6 +1095,11 @@ bool session_log_peek(const std::string& path, const SessionFileIdentity& id, Se
     out = {};
     out.live.ids = std::move(sk.images[0].live.c.ids);
     out.live.imgs = std::move(sk.images[0].live.c.imgs);
+    for (size_t j = 0, a = 6; j < sk.images[0].cks.size(); ++j, a += 6) {
+        if (j == deepest || j == floor) continue;
+        if (!read_ids(a)) return fail();
+        session_peek_start(out, sk.images[0].cks[j].c);
+    }
     if (deepest != SIZE_MAX) {
         out.deepest.ids = std::move(sk.images[0].cks[deepest].c.ids);
         out.deepest.imgs = std::move(sk.images[0].cks[deepest].c.imgs);

@@ -238,6 +238,7 @@ const ConversationCheckpoint* session_floor_checkpoint(const std::vector<Convers
 inline bool session_save_selected(const std::vector<ConversationCheckpoint>& chain, size_t i, int64_t spacing) {
     const size_t n = chain.size();
     if (i >= n) return false;
+    if (chain[i].root) return true;
     bool ascending = true;
     for (size_t j = 1; j < n; ++j) ascending = ascending && chain[j - 1].ids.size() < chain[j].ids.size();
     if (spacing <= 0 || !ascending) {
@@ -345,10 +346,13 @@ bool session_file_map(const std::string& path, const SessionFileIdentity& id, Sa
 struct SessionPeek {
     ConversationCheckpoint live, deepest;   // ids and imgs only
     ConversationCheckpoint floor;           // the next deepest the file holds (ids and imgs only; empty: none)
+    std::vector<int64_t> starts;            // its checkpoints' lengths, those that are a start of `live` (at least the others)
     bool cvec = false;
     uint64_t bytes = 0;
     uint32_t version = 0;
 };
+// `c`, a checkpoint of the file `p` describes, goes into p.starts when it is a start of its live conversation.
+void session_peek_start(SessionPeek& p, const ConversationCheckpoint& c);
 bool session_file_peek(const std::string& path, const SessionFileIdentity& id, SessionPeek& out, std::string& error);
 // `path` holds a save (.session or .sessionlog: the identity sits at the same place) of `id.retired`.  Header only, so
 // a retired file damaged further in still counts as one.
