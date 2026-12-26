@@ -381,6 +381,19 @@ def render(messages, tools=None, add_generation_prompt: bool = False, reasoning_
 
 
 # ---------------------------------------------------------------- the streaming answer parser
+def _resolve_name(name: str, offered: dict) -> str:
+    """A called name that is not offered as written: use the offered tool whose leaf (the part after the last
+    dot) is that name's leaf, when exactly one offered tool has that leaf.  A name with no dot, a leaf no
+    offered tool has, or a leaf two offered tools share (a bare "read" beside "files.read") goes through
+    unchanged - never guess between two tools.  ("read.read" for a tool "read" of no namespace, and
+    "home.home.light" for "home.light": the model's habit, copied from the template's examples.)"""
+    if name in offered or "." not in name:
+        return name
+    leaf = name.rpartition(".")[2]
+    matches = [k for k in offered if k.rpartition(".")[2] == leaf]
+    return matches[0] if len(matches) == 1 else name
+
+
 class AtemRewriter:
     """Muse Glimmer's ATEM output rewritten, as it streams, into what OutputParser reads (the DeepSeek / MiniMax /
     Inkling path: GLM's tool-call form with JSON values).  The model writes turns: `<|start|>assistant
@@ -534,8 +547,7 @@ class AtemRewriter:
                     continue
                 name = _unescape_attr(m.group(1))
                 if self.tstage == "invoke_attr":
-                    if name not in self.schemas and name.rpartition(".")[2] in self.schemas:
-                        name = name.rpartition(".")[2]   # ("read.read" for a tool "read" of no namespace: its habit)
+                    name = _resolve_name(name, self.schemas)
                     self.tname = name
                     out.append(CALL_START + name)
                     self.call_open = True
