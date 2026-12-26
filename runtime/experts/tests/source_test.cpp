@@ -131,6 +131,7 @@ static void every_tier(const ExpertLayout& x, bool direct) {
         r.budget = x.total_bytes() / 2;
         r.pin_bytes = r.budget / 2;
         CHECK(s.open(all_ranked(), f, r, err));
+        std::printf("every_tier: reads %s\n", s.files().direct() ? "past the page cache" : "through the page cache");
         CHECK(s.ram().bytes() <= r.budget && s.ram().bytes() > r.budget * 9 / 10);
         CHECK(s.ram().pinned_bytes() > 0 && s.ram().pinned_bytes() <= r.pin_bytes);
         // every byte is in the ledger, under its owner, and it is what the plan was told
