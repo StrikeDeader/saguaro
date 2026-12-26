@@ -107,7 +107,9 @@ struct NcModel::MoeJob {
     std::vector<float> latent, slots;
     std::thread lane;
     std::thread stream;   // the copy thread (stream_in); j.lane is the lane's work thread
-    std::exception_ptr err;
+    // one error slot per work thread: a partial layer runs the lane and the stream concurrently,
+    // so they must not both write one slot; moe_finish joins both, then rethrows
+    std::exception_ptr lane_err, stream_err;
     bool any_lane = false;
     std::vector<char> streamed;   // partial streaming: the layer's experts this chunk streamed (else empty)
     const uint8_t* const* stream_tab = nullptr;   // the read's streamed tables (up | down) on the card, else null
@@ -1875,6 +1877,7 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
     j.stream_tab = nullptr;
     j.streamed.clear();
     j.on_card = false;
+    j.lane_err = j.stream_err = nullptr;
     // QFN's step: routing on the card, no host round trip, when every expert of the layer is in VRAM (any T)
     if (dev::on_device() && ops::moe_routes_on_card() && !tap_ && !dev::switches().count_use && experts_->layer(B.expert_li).cache &&
         experts_->layer_resident(B.expert_li)) {
@@ -2063,7 +2066,7 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
             }
             if (werr) std::rethrow_exception(werr);
         } catch (...) {
-            j.err = std::current_exception();
+            j.lane_err = std::current_exception();
         }
     };
     if (opt_.overlap) j.lane = std::thread(work);
@@ -2117,7 +2120,7 @@ bool NcModel::stream_in(int li, int T, MoeJob& j, bool partial_ok) {
     j.stream_tab = reinterpret_cast<const uint8_t* const*>(tabd);
     (void) T;
     // the copies on a thread beside the mixer: host bytes -> the pinned ring (half by half) -> the stage
-    std::exception_ptr* err = &j.err;
+    std::exception_ptr* err = &j.stream_err;
     experts_->note_stream(n_stream, partial);
     j.stream = std::thread([this, li, &EL, &ss, order = std::move(order), n_stream, stage, tabd, ee, err] {
         try {
@@ -2155,7 +2158,8 @@ void NcModel::moe_finish(int blk, const float* fin, int T, float* y, MoeJob& j) 
     const Weights::Blk& B = w_->blk[(size_t) blk];
     if (j.lane.joinable()) j.lane.join();
     if (j.stream.joinable()) j.stream.join();
-    if (j.err) std::rethrow_exception(j.err);
+    if (j.lane_err) std::rethrow_exception(j.lane_err);
+    if (j.stream_err) std::rethrow_exception(j.stream_err);
     const int li = B.expert_li;
     auto experts = [&] {
         dev::mark("experts");
