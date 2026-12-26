@@ -72,9 +72,10 @@ keeps its own context in VRAM, so a few fewer experts fit there.
 - **Drafting:** the model's MTP block by default, or a DFlash2 drafter (`--draft dflash2`, NVIDIA RTX 30 /
   A100 and newer, and one AMD Ryzen AI Max APU). A speed calibration keeps it only where it is faster on
   your PC. The drafter's licence is non-commercial (CC BY-NC-ND 4.0).
+- **Turbo** is available, as a lossy speed mode that trades quality for speed; it is off unless a chat
+  opts in.
 
 ## Not supported yet
 
 - The EXL3 quants on a Mac.
 - Accuracy figures for Maya-M-Derisked: not measured yet.
-- Turbo is available, as a lossy speed mode that trades quality for speed; it is off unless a chat opts in.
