@@ -4,7 +4,12 @@
 text parameters, no experts, with a context of up to 1M tokens. It runs on Saguaro's model host,
 the program `saguaro-model`.
 
-- **Text only for now.** The model itself can read pictures and video. Saguaro refuses them for this model.
+- **Reads pictures and video.** The setup's default pack includes the model's picture file - its 1.66 GB vision
+  tower, streamed per encode and never resident - and builds the picture reader, so the model host serves pictures
+  and video. Each picture takes at most 4,096 tokens; a video is read as frames, 2 a second and at most 600 of them
+  (five minutes), each frame 256 tokens. On a card with no room beside the model, other chats' memory is parked for
+  the encode and given back, or the picture is read on the CPU. The other published packs stay text only - no picture
+  file - and the host refuses an mmproj that has no reader with it.
 - **NVIDIA and AMD.** The engine runs on Apple Silicon too, but the setup does not offer it there yet. On an M2 Max it
   wrote prose at 28.4 and code at 54.3 tokens/s, and read prompts at 108 tokens/s.
 - **Speed** with the default file and sampling, in tokens/s for one, two and four chats together (200 tokens each,
@@ -105,7 +110,6 @@ only their questions. No card test has run yet.
 
 ## Not supported yet
 
-- Pictures and video.
 - The setup on a Mac (see above).
 - Turbo.
 - `logit_bias`: a request that sets it is refused with a message.
