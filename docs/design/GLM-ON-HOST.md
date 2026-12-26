@@ -51,7 +51,7 @@ the live engine's load lines on 4 T4, to be checked on a card: 512 MiB a card fo
    figure does not count it, so parked chats and the RAM tier can compete. Needs a "tier in host RAM" field in Placement.
 2. K/V in host RAM: a part may be `Tier::both`, but the engine's streaming (SAGUARO_GLM_KV_RESIDENT) keeps its own ring and
    page maps. Until unit 5 a chat's K/V stays on the cards.
-3. The fixed part is about 290 MB a chat (194 MB indexer rings, 99 MB KDA states). Each reply-start checkpoint copies it.
+3. The fixed part is about 250 MB a chat (93 MB indexer rings, 153 MB KDA states). Each reply-start checkpoint copies it.
    The engine's own snapshots keep only the open group's ring rows and the KDA states.
 4. Layout search: the host passes cards and memory; glm_search_bounds' cost model still needs a loaded engine.
 5. `family_of` opens the pack as a GGUF: the pack folder needs `--family glm`; a shard's path finds the pack beside it.
