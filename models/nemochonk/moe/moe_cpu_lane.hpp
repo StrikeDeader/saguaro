@@ -17,8 +17,10 @@
 // The integer sums are exact on every tier; the float accumulation order is the vector kernel's (ggml's
 // AVX / AVX2 / AVX-512 order, not the generic row's), so a vector row is bit for bit where its kernel
 // keeps ggml's order and within the test's bound elsewhere - the scalar row stays the fallback, the
-// comparison, and the only row for Q3_K and for a tier without a kernel for the type.  NEMOCHONK_LANE_VECTOR=0
-// forces the scalar row (read once, one log line).  The up's relu^2 tanh clamp is the core's relu2_one,
+// comparison, and the only row for Q3_K and for a tier without a kernel for the type.
+// NEMOCHONK_LANE_VECTOR is off by default (unset / 0: the scalar row); =1 enables the vector rows
+// (read once, one log line when on, until the KL check on a card has passed - see moe_cpu_lane.cpp).
+// The up's relu^2 tanh clamp is the core's relu2_one,
 // applied after the raw dot on every tier.  A baseline build
 // (no FMA target, as this project's x86 baseline) gives the core's bits exactly; an FMA-compiled
 // consumer of moe.hpp may contract its accumulate one ulp a block (the bars absorb that).  The tier is
@@ -42,7 +44,7 @@ const char* tier_name(int t);
 int tier();   // the default: the highest tier this CPU runs (deterministic order avx512 > avx2 > avx1)
 // the Q8_K vector tier rows_tier() will actually run for (requested, wt, contraction): the highest
 // tier <= requested whose QFN ISA set this CPU has and which has a kernel for the type, else kScalar
-// (Q3_K, NEMOCHONK_LANE_VECTOR=0, a type/tier without a kernel, kq128's in > 8192 fall-through).
+// (Q3_K, NEMOCHONK_LANE_VECTOR unset / 0, a type/tier without a kernel, kq128's in > 8192 fall-through).
 // The MXFP4 tiers use tier_ok() instead; tests gate the q8k_close relaxation on this, not on
 // tier() != kScalar, so a scalar fall-through stays bit-for-bit.
 int vector_tier_for(int requested, uint32_t wt, size_t in);
