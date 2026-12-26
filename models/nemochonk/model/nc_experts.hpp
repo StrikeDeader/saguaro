@@ -136,8 +136,8 @@ private:
     // layers fits the two pools' allocated slots again - the experts that change card move, the rest stay
     void ep_off(int dev);
     bool ep_on(int dev);
-    // per-layer EP (SAGUARO_NC_EP_PER_LAYER): one layer off (its far experts leave, far_dev -1), and one
-    // layer at a time back on, each only when its by-number split fits the two pools' allocated slots
+    // per-layer EP (SAGUARO_NC_EP_PER_LAYER): one layer off (its far experts leave, far_dev -1), and the
+    // layers the pair lost back on as a set, only when their by-number split fits the two pools' slots
     void ep_off_layer(int li);
     bool ep_on_per_layer(int dev);
     void read_ep_share();   // NEMOCHONK_EP_SHARE, parsed once at the first EP use (a no-EP build never reads it)

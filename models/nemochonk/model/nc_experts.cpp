@@ -651,6 +651,18 @@ bool NcExperts::ep_on_per_layer(int dev) {
         if (L.ep_dev >= 0 && L.far_dev < 0 && L.cache && (L.dev == dev || L.ep_dev == dev)) cand.push_back(li);
     }
     if (cand.empty()) return false;
+    {   // the partner's own layers too (the legacy ep_on's expansion): a pair's layers come back as one set,
+        // whatever card the take-back came from
+        std::vector<int> pair;
+        for (size_t li : cand)
+            for (int d : {L_[(size_t) li].dev, L_[(size_t) li].ep_dev})
+                if (std::find(pair.begin(), pair.end(), d) == pair.end()) pair.push_back(d);
+        auto in = [&](int d) { return std::find(pair.begin(), pair.end(), d) != pair.end(); };
+        for (size_t li = 0; li < L_.size(); ++li)
+            if (L_[(size_t) li].ep_dev >= 0 && L_[(size_t) li].far_dev < 0 && L_[(size_t) li].cache && in(L_[(size_t) li].dev) &&
+                std::find(cand.begin(), cand.end(), li) == cand.end())
+                cand.push_back(li);
+    }
     read_ep_share();
     std::vector<std::vector<char>> nf(L_.size());
     for (size_t li : cand) ep_assign_layer(L_[(size_t) li], ep_part_of(L_[(size_t) li]), nf[li]);
@@ -668,8 +680,10 @@ bool NcExperts::ep_on_per_layer(int dev) {
                 for (size_t e = 0; e < L_[(size_t) li].n; ++e) need += target(li, e) == d;
         for (const auto& P : pools_)
             if (P->dev == d && P->slot_bytes)
-                for (const auto& c : P->chunks)
-                    if (c.get()) have += (int64_t) (c.size() / P->slot_bytes);
+                for (size_t c = 0; c < P->chunks.size(); ++c) {
+                    if (!P->chunks[c].get() || (int64_t) c * kChunk >= P->cap) continue;
+                    have += std::min<int64_t>(kChunk, P->cap - (int64_t) c * kChunk);   // past-cap tail slots are not slots
+                }
         if (need > have) return false;
     }
     for (size_t li : cand)   // the experts that change card leave their old pool first (evict reads dev_of)
