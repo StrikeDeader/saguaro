@@ -47,6 +47,9 @@ the second figure is the VRAM + RAM that hold the model itself, the tables aside
 | UD-IQ3_XXS | `gguf-iq3_xxs` | 395 GB | about 234 GB |
 | UD-Q8_K_XL | `gguf-q8` | 508 GB | about 306 GB |
 
+UD-IQ2_XXS on four Tesla T4: 13.9 tok/s for one chat, 23.4 for four together (Maya-S 14.4 / 22.9).
+GPQA-Diamond without thinking: 155 of 198 (Maya-S 145).
+
 UD-Q8_K_XL is the exception: its own n-gram tables (203 GB, MXFP8) are read from the SSD beside the model
 and are not shareable with the other quants' Q6_K tables.
 
@@ -66,7 +69,9 @@ time.
 
 The most-used experts go to the GPUs; the others are read in place from the model's files, from RAM where
 they fit and from the SSD otherwise. The tables stay on the SSD. More VRAM and RAM is faster, and the
-files should stay on an NVMe SSD.
+files should stay on an NVMe SSD. On Windows, a Strix Halo / Gorgon Halo counts the GPU's share of memory
+against its page file, so the setup asks for a page file big enough to keep every expert on the GPU:
+[AMD_SAGUARO.md](../AMD_SAGUARO.md).
 
 ## Context
 
