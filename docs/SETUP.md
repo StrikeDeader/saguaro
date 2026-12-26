@@ -97,7 +97,7 @@ It first asks which model to set up:
   never VRAM; both are pinned and sha256-checked. NVIDIA (Pascal on) and AMD, Linux, and Apple Silicon (one conversation
   at a time: [METAL.md](METAL.md#qwen4)); up to a 1M context (int8 K/V grown as
   it fills, the older part in RAM); pictures; drafting with its MTP block, several conversations at once (not on AMD
-  yet); saved conversations. [MODELS.md](MODELS.md#qwen4-saguaro-qfn).
+  yet); saved conversations. [Qwen4-35B-A3B](models/qwen4-35b-a3b.md).
   A pack (NVIDIA, AMD and the Mac alike) is one a quant, `<model folder>/pack-<quant>`
   (`Qwen4-35B-A3B/pack-ud-q4_k_xl` beside `pack-ud-iq3_xxs`), so quants set up side by side each keep their own;
   the shared `pack/` of an earlier setup is renamed to the quant whose files it indexes when that quant is set up
@@ -199,7 +199,7 @@ It first asks which model to set up:
   `--calibrate` leaves it; only a fixed number there is still swept by an 8K read's speed), `--speed-calibration` measures the drafter
   alone and keeps the faster, and `--bench` benchmarks the model - all on `saguaro-qfn`. Its settings:
   [SETTINGS.md](SETTINGS.md#qwen38-flash-next-saguaro-qfn); what it is and its measured speeds:
-  [MODELS.md](MODELS.md#qwen38-flash-next-saguaro-qfn); the AMD install and its measurements:
+  [Qwen3.8-Flash-Next](models/qwen3.8-flash-next.md); the AMD install and its measurements:
   [AMD_SAGUARO.md](AMD_SAGUARO.md#qwen38-flash-next-on-the-saguaro-qfn-engine); every measured figure on one screen:
   [SPEEDS.md](SPEEDS.md).
 

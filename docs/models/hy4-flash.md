@@ -47,7 +47,9 @@ second size links to it and downloads nothing twice) and the vision tower (0.8 G
 Maya-S is the size measured on the project's hardware; the others install the same way and have not been
 run there yet. On four equal 16 GB NVIDIA cards the setup writes the layout measured on 4x Tesla T4; any
 other set of cards gets the engine's own choices at a 32K context. On one or two cards it starts, with
-most of its experts on the CPU, and that is not measured.
+most of its experts on the CPU, and that is not measured. On AMD the setup offers every size and runs them
+(an RX 9070 XT has loaded Maya-S and answered), but keeps Hy4-Flash a choice rather than the recommendation
+it is on four equal NVIDIA cards until `HY4_AMD_RECOMMENDED` flips.
 
 ## Context
 

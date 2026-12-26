@@ -47,7 +47,8 @@ The drafter (DFlash-2) comes with every file. NVFP4 files do not load.
 
 ## Context
 
-Up to 1,048,576 tokens (1M). The K/V (the memory of the conversation) is INT4, the format the model was trained with:
+The menu runs from 32768 to 1048576 tokens (1M). The K/V (the memory of the conversation) is INT4, the format
+the model was trained with:
 
 | | Per token | 128K | 256K | 1M |
 | --- | ---: | ---: | ---: | ---: |

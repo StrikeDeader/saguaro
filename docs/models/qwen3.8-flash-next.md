@@ -51,7 +51,8 @@ qwen3.8-flash-next-q8_0`, `-iq3_s`, `-coder-iq1_m`), and the default is UD-Q4_K_
 
 The picture tower (0.9 GB) comes with every file set, CYBER-FROST included. The drafter is the Lamina MTP draft layer
 (0.8 GB), downloaded and drafted with where it measures faster on your PC; CYBER-FROST's drafter is built from the
-block inside its own file. On a Mac only IQ3_S and UD-Q4_K_XL are offered, repacked into the file the GPU maps.
+block inside its own file. On a Mac only IQ3_S and UD-Q4_K_XL are offered, repacked into the file the GPU maps;
+the other quants are not set up on a Mac.
 
 ## Where the experts live
 

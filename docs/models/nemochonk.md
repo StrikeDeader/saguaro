@@ -54,7 +54,8 @@ to each other work as a pair and share their experts.
 
 ## Context
 
-Up to 1,048,576 tokens (1M), the length the model was trained for. The K/V (the memory of the conversation) is INT8.
+The menu runs from 32768 to 1048576 tokens (1M), the length the model was trained for. The K/V (the memory of
+the conversation) is INT8.
 For Nano:
 
 | | Per token | 1M | Where it lives |

@@ -39,8 +39,8 @@ to api@minimax.io. The licence also lists prohibited uses. Read it before you us
 | MiniMax M3.1 · Maya-S | `minimax-maya-s` | 122 GB | about 130 GB |
 | Mia-AiLab's EXL3 3.5 bpw | `MiniMax-M3.1-Flash` | 197 GB | about 250 GB |
 
-The Maya quants put the experts in about 1.6 bits (Maya-XS) and about 2.1 bits (Maya-S); Maya-S picks the
-same next token as the original 87.6% of the time. The EXL3 quant comes with MiniMax's DSpark drafter and
+The Maya quants put the experts in about 1.6 bits (Maya-XS) and about 2.1 bits (Maya-S); Maya-XS fits a
+128 GB PC's memory whole and Maya-S picks the same next token as the original 87.6% of the time. The EXL3 quant comes with MiniMax's DSpark drafter and
 vision tower, and pictures and drafting work with it without extra downloads. The DSpark drafter is kept
 only where it measures faster on your PC. About 250 GB of VRAM and RAM hold the EXL3 quant in full; with
 less, the setup warns.

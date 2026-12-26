@@ -54,8 +54,8 @@ and are not shareable with the other quants' Q6_K tables.
 
 Under "more published files": Project Maya's Maya-S (340 GB with the Engram tables, 186 GB hold it) and
 Maya-XS (277 GB, 121 GB hold it, with its own 2-bit drafter); unsloth's UD-IQ3_S (424 GB, about 262 GB
-hold it, sharing the Q6_K tables with the Maya quants); LibertAIDAI's EXL3 at 2.9 bpw (414 GB, about
-230 GB hold it) and 3.5 bpw (461 GB, about 280 GB hold it), each with DeepSeek's Engram tables (203 GB);
+hold it, sharing the Q6_K tables with the Maya quants); LibertAIDAI's EXL3 2.9 bpw (414 GB, about
+230 GB hold it) and EXL3 3.5 bpw (461 GB, about 280 GB hold it), each with DeepSeek's Engram tables (203 GB);
 and orcarouter's abliterated Mix-128G (275 GB, about 114 GB hold it) and Mix-256G (397 GB, about 236 GB
 hold it), a gated repo that needs your Hugging Face token. UD-Q4_K_XL and UD-Q3_K_XL are by hand only.
 Maya-M is listed but its files are not published yet.
@@ -73,9 +73,11 @@ prompt that long reads slowly.
 ## Several cards
 
 The layers split over the GPUs; pairs of equal GPUs also split each layer where the files' formats allow
-it. Several requests at once (`--parallel 4`, up to 8) go through the model together. The engine keeps
-one conversation's state, and a conversation another request takes from is set aside and read back from
-only the tokens after the last saved one.
+it. Several requests at once (`--parallel 4`, up to 8) go through the model together, against the same
+questions one after another: x1.57 for two and x1.26 for four on a V100 with most of Maya-XS's experts in
+RAM, with the DSpark drafter. The engine keeps one conversation's state, and a conversation another request
+takes from is set aside and read back from only the tokens after the last saved one. The engine's other
+settings are in [SETTINGS.md](../SETTINGS.md).
 
 ## Thinking and sampling
 

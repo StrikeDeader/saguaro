@@ -104,7 +104,7 @@ fills: nothing is set aside at load. Past 32K the setup writes `--kv-resident 32
 the card, every position is also kept in pinned RAM, and the older blocks the sparse attention selects are read into a
 slot pool on the card - the same bytes, the same answer (CHANGELOG 1.2.10). The context menu runs 32768 to 1048576 (the
 native 1M); the setup picks the largest of 1M / 512K / 256K the card and RAM serve - **1M on one T4 with 64 GB of RAM**
-(CHANGELOG 1.2.10; [MODELS.md](MODELS.md#qwen4-saguaro-qfn)).
+(CHANGELOG 1.2.10; [Qwen4-35B-A3B](models/qwen4-35b-a3b.md)).
 
 ### CPU / RAM
 

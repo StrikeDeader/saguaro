@@ -12,8 +12,9 @@ Saguaro's DeepSeek engine, `saguaro-ds4`, in Project Maya's GGUF quants.
 - **One request at a time.** Conversations are kept: a displaced one parks, and its next turn reads only the tokens
   it has not read.
 - **Speed** on a community machine's Tesla P40 (Maya-M, 131072 context): 11.5 tokens/s writing, prompts 76 / 63 at
-  2K / 8K; the layer split over two P40s writes 12.9 with the reads unchanged. All figures:
-  [BENCHMARKS.md](../BENCHMARKS.md).
+  2K / 8K; the layer split over two P40s writes 12.9 with the reads unchanged. On an RTX 5070 12 GB with
+  128 GB of RAM at 128K (Maya-S): decode ~18-20 tokens/s (~20.4-21.5 with an RX 6700 beside it) and prompts
+  ~280-350 tokens/s. All figures: [BENCHMARKS.md](../BENCHMARKS.md).
 - **The files are not downloadable from the setup yet.** Put the Maya GGUF shards of the size you want in a folder
   and run `./saguaro.sh --setup --model ERNIE-5.5-Flash --model-dir <that folder>`; the setup packs them and writes
   the run config. Once the files are pinned in its tables it downloads them, as for the other models.

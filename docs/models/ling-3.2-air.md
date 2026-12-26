@@ -43,7 +43,9 @@ size whose file and cache fit this PC's VRAM and RAM without reading experts fro
 | Ling-3.2-air · Maya-M (`ling-3.2-air-maya-m`) | IQ2_S | 46.0 GB | about 56 GB of memory at 262K |
 | Ling-3.2-air · Maya-L (`ling-3.2-air-maya-l`) | IQ3_S | 59.2 GB, two shards | about 68 GB of memory at 262K |
 
-A GGUF of your own goes in with `./saguaro.sh --setup --model ling-3.2-air --model-dir <the folder with the .gguf>`.
+A GGUF of your own goes in with `./saguaro.sh --setup --model ling-3.2-air --model-dir <the folder with the .gguf>`;
+the config it writes is `saguaro-ling-3.2-air-<size>.json` (one `saguaro-ling-3.2-air.json` for your own file).
+The GGUF is read in place (`--gguf`, the file or its first shard) - no pack.
 
 ## Where the experts live
 
@@ -54,7 +56,7 @@ display runs last.
 
 ## Context
 
-The model was trained for 262,144 tokens; the menu runs from 8,192 to 1,048,576. Past the trained reach the
+The model was trained for 262,144 tokens; the menu runs from 8,192 to 1,048,576 tokens. Past the trained reach the
 conversation rides the elastic YaRN and the elastic K/V, and the setup says plainly that the answer there is
 extrapolation. The cache is small for this model - 8,064 bytes a token in FP16, 4,704 in 8-bit rows (`--kv q8`) - and
 it is elastic: a 1M ceiling costs a fresh chat only 4,096 positions' rows at the load, deeper rows arriving as the
