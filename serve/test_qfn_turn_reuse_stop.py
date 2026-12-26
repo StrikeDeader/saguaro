@@ -321,11 +321,12 @@ class LossCounting(unittest.TestCase):
             self.assertIn(f"for the {len(seq)} the engine wrote", said.getvalue())
             self.assertEqual(engine.turn_reuse.figures()["hits"], 1)
             self.assertEqual(ids2[:len(ids1) + len(seq)], ids1 + seq)
-            # unspliced, the prompt's common prefix with the held stream stops at the history: every
-            # reply token (and everything after it) would be read again
+            # unspliced, the prompt's common prefix with the held stream stops at the end of ids1: the
+            # rendered reply (</think> + its own spelling) shares nothing of the engine's reply tokens,
+            # so every reply token (and everything after it) would be read again
             rendered = svc.render_ids(msgs2, None, {})
             common = next((i for i, (a, b) in enumerate(zip(rendered, ids1 + seq)) if a != b), len(rendered))
-            self.assertEqual(common, len(ids1) - gen_tail)
+            self.assertEqual(common, len(ids1))
             self.assertGreaterEqual(len(rendered) - common, len(seq))
             # running the spliced prompt reuses the held stream (prompt + all but the last token)
             msgs2b, schemas2, kw2 = openai_to_messages({"messages": msgs2})

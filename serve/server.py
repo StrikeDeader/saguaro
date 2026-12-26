@@ -7081,7 +7081,7 @@ class Service:
         # between the history and the new turn go back in as the engine's own; anything else - no turn remembered,
         # the history moved before the reply, no assistant there, a prompt that does not split where the messages
         # do - keeps the prompt as rendered.  The messages ride on to the engine (sampling's "_turn"), which
-        # remembers this turn's tokens when its BDONE says the reply is finished.
+        # remembers this turn's tokens when the reply is finished (its BDONE, or the EOS token's close).
         turn_reuse = getattr(self.engine, "turn_reuse", None)
         if turn_reuse is not None:
             given["_turn"] = messages        # (on this engine's requests only: an engine without a turn log's
