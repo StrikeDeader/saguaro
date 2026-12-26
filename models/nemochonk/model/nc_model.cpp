@@ -1920,7 +1920,8 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
                 add_chunks(upc, fexp);
                 add_chunks(dnc, lat);
                 // the up outputs, by pick index: the down phase reads the whole row a chunk writes
-                // (booked here, freed when work() returns - no card buffer, 1 MiB a 64-row step at 4096 wide)
+                // (booked here, freed when work() returns - no card buffer; T * top_k * fexp floats,
+                // 8 MiB a 64-row step at top_k 8, 4096 wide, 10 MiB at top_k 10)
                 std::vector<float> upbuf((size_t) T * k * fexp);
                 const int nw = lane_threads();
                 const size_t nb = std::max(moe::act_blocks(L.t_up, lat), moe::act_blocks(L.t_down, fexp)) + 1;
