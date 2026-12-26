@@ -17,6 +17,7 @@
 // the manager's card checks (REPORT names them), and the card path's encode (vision/pixtral.cu), which is the
 // family's follow-up (Q9: the CPU backend reads the mmproj from RAM; nothing is resident on a card between
 // encodes).
+#include "gpu_fake.hpp"
 #include "nemochonk/model/nc_model.hpp"
 #include "nemochonk/model/nc_vision.hpp"
 #include "nemochonk/ref/fixture.hpp"
@@ -264,6 +265,7 @@ static sm::SeqView at(const PartArena& a, uint64_t id, int64_t pos) {
 
 int main() {
     try {
+        maya::gpu::fake::configure({});   // the machine: one card, its host memory
         // ---- 1. the seat adapter's facts and its encode, over a synthetic mmproj
         const std::string mm = "nemochonk-mmproj-seat-synth.gguf";
         build_mmproj(mm, 8);
