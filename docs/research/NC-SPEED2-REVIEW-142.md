@@ -16,8 +16,8 @@ every row-count/depth shape and 1 step in 300; if that costs tok/s on some card 
 tying the change to the regression.
 
 **F2 — the residency table silently beats the stage switch; nothing logs which kernel ran.** `models/nemochonk/moe/moe_gpu.cu:1401-1408` vs `:1321`.
-With `NEMOCHONK_MMVQ_IL=1` (the rc2 table, off by default — `kernels/mm_il_table.hpp:152-160`, "ships the table path off until the card window
-measures it"), the T4 / P40 / RX 9070 MXFP4 cells `{2,0,4,0,0}` (`mm_il_table.hpp:59,67,73`; sm_80+ has no table, so there stage 2 still runs) route
+With `NEMOCHONK_MMVQ_IL=1` (the rc2 table, off by default — `models/nemochonk/kernels/mm_il_table.hpp:152-160`, "ships the table path off until the card window
+measures it"), the T4 / P40 / RX 9070 MXFP4 cells `{2,0,4,0,0}` (`models/nemochonk/kernels/mm_il_table.hpp:59,67,73`; sm_80+ has no table, so there stage 2 still runs) route
 the experts' GEMV to `launch_mx_rows` and return before `launch_stage`: `NEMOCHONK_GV_STAGE=2` never runs. Failure case: the card window runs with
 both switches on; `speed_ab --stage` (`models/nemochonk/tests/speed_ab_main.cpp:268`) and `moe_read_device_test`
 (`models/nemochonk/tests/moe_read_device_test.cpp:153`) do not pin the table off, so both silently measure/validate the rows kernel — the A/B shows
@@ -28,7 +28,7 @@ log the path taken.
 bytes: no over-read"). The rows kernel falls back to byte loads on its last row; the block kernel always reads five words (20 B) from `off & ~3`. For
 `nb = in/32` with `nb % 4 != 0` (e.g. in=800 → nb=25, last block off=408, f=0) the last block reads 3 bytes past the row; on the last row of the last
 expert that is past the weight allocation when it ends exactly at the matrix. NemoChonk's two shapes are safe (in=768: nb=24, in=4096: nb=128 — both
-f=3, the read ends exactly at the row end) and the device test exercises only those (`moe_read_device_test.cpp:18`: lat=768, ffn=4096), so the
+f=3, the read ends exactly at the row end) and the device test exercises only those (`models/nemochonk/tests/moe_read_device_test.cpp:21`: lat=768, ffn=4096), so the
 exposure is untested. Failure case: a future MXFP4 geometry with in % 128 != 0 whose weights sit at the end of a tight allocation → illegal address on
 the last pick's last row, stage 2 on. Fix: port the `:1212` guard, or decline stage 2 when `nb % 4 != 0` (one line in `launch_stage`).
 
