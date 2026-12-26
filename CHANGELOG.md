@@ -28,12 +28,16 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   give up their memory before a request is refused. A refusal now says how much was missing.
 - Qwen: after an answer cut at the output limit, the model saw your next message as part of its own answer. It now sees
   a closed answer and a new message.
+- Qwen: an answer that reaches the very end of the context ends at once. It could wait two minutes and then end as out of
+  memory.
 - **Glimmer: faster drafting with several chats.** Each chat drafts as many tokens as it has use for, and up to 7 chats
   share one step.
 - Glimmer and NemoChonk: several copies of one model behind one server, one per GPU or group of GPUs (`"copies"` in the
   model's config). Off by default.
 - NemoChonk reads pictures when the config names the model's `mmproj` file (`"mmproj"`). The pictures are read on the
   CPU, which is slow, so the setup does not turn it on.
+- Glimmer and NemoChonk: when a GPU named in the config is not visible, the message names it and the setting that hides
+  it. Before, it said the GPU was short of memory.
 - MiniMax-M3.1: a prompt read that ended could leave recorded GPU work pointing at memory it had given back.
 
 ### Saguaro 1.4.1-rc1 (2026-12-25, prerelease)
