@@ -20034,6 +20034,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             // prepare (adm_load_images), the table uploaded at every read of it, the rows the prompt path embeds
             // from; the slot's own reply positions come from pos3 (as the copy path's SlotRope does)
             std::vector<float> emb_rows;
+            struct Pic { int64_t start, n, at; };   // a picture's first cell, its rows and their place in the file
+            std::vector<Pic> late_rows;             // with the server's keys: the rows adm_load_rows still reads
             std::vector<const float*> row_ptr;
             std::vector<int32_t> pos3;
             std::vector<ImgKey> imgs;
@@ -20741,10 +20743,15 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto adm_load_images = [&](AdmJob& j) -> std::string {
             const int64_t n = (int64_t) j.r.ids.size();
             const int64_t cells = (int64_t) mrope_host.size() / 3;
-            struct Img { int64_t n, nx, ny; size_t off; };
+            struct Img { int64_t n, nx, ny; size_t off; int64_t at; };
             std::vector<Img> imgs;
             std::FILE* f = std::fopen(j.r.emb.c_str(), "rb");
             if (!f) return "cannot open " + j.r.emb;
+            // with the server's keys the rows are read once the read's start is known (adm_load_rows): a client sends
+            // every picture of the conversation again with each turn, 8 MB each, and the slot holds nearly all of them
+            const bool late = !j.r.img_keys.empty() && strata::program::count_pictures(f) == j.r.img_keys.size();
+            j.emb_rows.clear();
+            j.late_rows.clear();
             while (true) {
                 int32_t hdr[5];
                 const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
@@ -20756,12 +20763,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                            std::to_string((long long) g.n_embd) + ")";
                 }
                 const size_t off = j.emb_rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
-                j.emb_rows.resize(off + cnt);
-                if (std::fread(j.emb_rows.data() + off, sizeof(float), cnt, f) != cnt) {
+                const int64_t at = late ? strata::program::file_at(f) : 0;
+                if (!late) j.emb_rows.resize(off + cnt);
+                if (late ? !strata::program::file_seek(f, at + (int64_t) (cnt * sizeof(float)))
+                         : std::fread(j.emb_rows.data() + off, sizeof(float), cnt, f) != cnt) {
                     std::fclose(f);
                     return "short embeddings file";
                 }
-                imgs.push_back({hdr[1], hdr[2], hdr[3], off});
+                imgs.push_back({hdr[1], hdr[2], hdr[3], off, at});
             }
             std::fclose(f);
             j.row_ptr.assign((size_t) n, nullptr);
@@ -20782,14 +20791,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                 {   // what a checkpoint compares: a picture is its grid and its embeddings (or the server's key)
                     const int64_t grid[3] = {im.n, im.nx, im.ny};
                     uint64_t h = fnv1a(grid, sizeof grid);
-                    if (j.r.img_keys.size() == imgs.size())
+                    if (late)
                         h = fnv1a(&j.r.img_keys[k - 1], sizeof(uint64_t), h);
                     else
                         h = fnv1a(j.emb_rows.data() + im.off, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
                     j.imgs.push_back({(int64_t) i, h});
-                    j.pic_marks.push_back({(int64_t) i, strata::program::picture_mark(im.n, im.nx, im.ny, j.emb_rows.data() + im.off,
+                    j.pic_marks.push_back({(int64_t) i, strata::program::picture_mark(im.n, im.nx, im.ny, late ? nullptr : j.emb_rows.data() + im.off,
                                                                                       (size_t) im.n * (size_t) g.n_embd * sizeof(float),
-                                                                                      j.r.img_keys.size() == imgs.size() ? &j.r.img_keys[k - 1] : nullptr)});
+                                                                                      late ? &j.r.img_keys[k - 1] : nullptr)});
                 }
                 for (int64_t t = 0; t < im.n; ++t)
                     if ((int64_t) i + t >= n || j.r.ids[(size_t) i + (size_t) t] != kImagePad)
@@ -20798,8 +20807,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 for (int64_t t = 0; t < im.n; ++t) {
                     const int64_t y = t / im.nx, x = t % im.nx;
                     put((int64_t) i + t, p, p + y, p + x);
-                    j.row_ptr[i + (size_t) t] = j.emb_rows.data() + im.off + (size_t) t * (size_t) g.n_embd;
+                    if (!late) j.row_ptr[i + (size_t) t] = j.emb_rows.data() + im.off + (size_t) t * (size_t) g.n_embd;
                 }
+                if (late) j.late_rows.push_back({(int64_t) i, im.n, im.at});
                 i += (size_t) im.n;
                 p += std::max(im.nx, im.ny);
             }
@@ -20807,6 +20817,29 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (n > 0 && j.r.ids[(size_t) n - 1] == kImagePad) return "the prompt cannot end in an image";
             for (int64_t c = n; c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
             return {};
+        };
+        // the rows of the pictures this read goes over (its start is final): those before it are in the slot's state
+        auto adm_load_rows = [&](AdmJob& j) -> std::string {
+            const size_t w = (size_t) g.n_embd;
+            size_t rows = 0;
+            for (const AdmJob::Pic& p : j.late_rows) {   // (a job prepared again may start elsewhere)
+                std::fill_n(j.row_ptr.begin() + (std::ptrdiff_t) p.start, (size_t) p.n, nullptr);
+                if (p.start + p.n > j.resume) rows += (size_t) p.n;
+            }
+            if (rows == 0) return {};
+            std::FILE* f = std::fopen(j.r.emb.c_str(), "rb");
+            if (!f) return "cannot open " + j.r.emb;
+            j.emb_rows.resize(rows * w);
+            float* to = j.emb_rows.data();
+            bool ok = true;
+            for (const AdmJob::Pic& p : j.late_rows) {
+                if (p.start + p.n <= j.resume) continue;
+                ok = ok && strata::program::file_seek(f, p.at) && std::fread(to, sizeof(float), (size_t) p.n * w, f) == (size_t) p.n * w;
+                for (int64_t t = 0; t < p.n; ++t) j.row_ptr[(size_t) (p.start + t)] = to + (size_t) t * w;
+                to += (size_t) p.n * w;
+            }
+            std::fclose(f);
+            return ok ? std::string{} : std::string("short embeddings file");
         };
         // a job's first step (main thread): refused (BRE, done), or the slot set up to be read into
         auto adm_prepare = [&](AdmJob& j) -> AdmEnd {
@@ -21090,6 +21123,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                 strata::program::conv_cache::history_rewrite_note(
                     ("batch slot " + std::to_string(b)).c_str(), j.r.ids, sl.ids, j.resume);
             j.at = j.resume;
+            if (const std::string ve = adm_load_rows(j); !ve.empty()) {
+                sl.cached = false;   // (the state may be another's by now: a copy or a restore ran)
+                return refuse(ve.c_str());
+            }
             // kept-read-plan-141 (step 1): a read this slot kept at a stop (G10, keep_stopped_read) goes on with
             // the SAME chunk plan the uninterrupted read of this prompt would have used - the segment's PromptPlan
             // the keep left in the slot (sl.partial_plan), the mechanism the request path's resume_plan and its

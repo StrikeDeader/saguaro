@@ -248,6 +248,21 @@ int main() {
         }
         std::remove(path.c_str());
         check(!read_picture_marks(path, prompt, 9, {}, b), "no file, no keys");
+        write(2.0f);
+        {
+            std::FILE* f = std::fopen(path.c_str(), "rb");
+            check(f != nullptr && strata::program::count_pictures(f) == 2, "the pictures are counted from the headers");
+            std::vector<char> all(4096);
+            const size_t n = std::fread(all.data(), 1, all.size(), f);
+            std::fclose(f);
+            f = std::fopen(path.c_str(), "wb");
+            std::fwrite(all.data(), 1, n - 8, f);
+            std::fclose(f);
+            f = std::fopen(path.c_str(), "rb");
+            check(strata::program::count_pictures(f) == 0, "a file cut short has none");
+            std::fclose(f);
+        }
+        std::remove(path.c_str());
     }
 
     std::printf("admit_pics_test: %d checks\n", checks);

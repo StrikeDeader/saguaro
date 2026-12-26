@@ -35,6 +35,38 @@ inline uint64_t picture_mark(int64_t n, int64_t nx, int64_t ny, const void* rows
                                  : picture_hash(rows, std::min(bytes, kPictureMarkBytes), grid);
 }
 
+/// The 64-bit place in a file (an embeddings file of many pictures passes 2 GiB).  A seek past the end fails.
+inline int64_t file_at(std::FILE* f) {
+#ifdef _WIN32
+    return (int64_t) _ftelli64(f);
+#else
+    return (int64_t) ftello(f);
+#endif
+}
+inline bool file_goto(std::FILE* f, int64_t at, int from) {
+#ifdef _WIN32
+    return _fseeki64(f, at, from) == 0;
+#else
+    return fseeko(f, (off_t) at, from) == 0;
+#endif
+}
+inline bool file_seek(std::FILE* f, int64_t at) {
+    if (!file_goto(f, 0, SEEK_END) || file_at(f) < at) return false;
+    return file_goto(f, at, SEEK_SET);
+}
+
+/// How many pictures an embeddings file holds, from its headers alone; the file is at its start again.  0: malformed.
+inline size_t count_pictures(std::FILE* f) {
+    size_t k = 0;
+    int32_t hdr[5];
+    bool ok = file_goto(f, 0, SEEK_SET);
+    for (size_t got; ok && (got = std::fread(hdr, sizeof(int32_t), 5, f)) != 0; ++k)
+        ok = got == 5 && hdr[0] == 0x31455653 && hdr[1] > 0 && hdr[4] > 0 &&
+             file_seek(f, file_at(f) + (int64_t) hdr[1] * hdr[4] * (int64_t) sizeof(float));
+    file_goto(f, 0, SEEK_SET);
+    return ok ? k : 0;
+}
+
 /// The marks of the prompt's pictures, from the request's embeddings file.  false: the file cannot be read or does not
 /// fit the prompt (the read refuses the request with its own words).
 inline bool read_picture_marks(const std::string& path, const std::vector<int32_t>& prompt, int32_t image_pad,

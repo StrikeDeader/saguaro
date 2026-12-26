@@ -4630,6 +4630,7 @@ class Service:
         self.stopping = False            # the server is ending: a request still queued is refused, not started
         self.stop_why = None             # why the server itself ended the engine (EngineStopped): set before it does
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
+        self.picture_keys = {}                         # that file's name -> its pictures' keys, until its request runs
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         self.response_limits = limits_from_env()
         self.responses = ResponseStore.from_limits(self.response_limits)
@@ -7259,6 +7260,13 @@ class Service:
                     combined.unlink(missing_ok=True)
                     raise ValueError("the prompt and its videos do not match")
                 ids = out
+            if not videos and all(isinstance(e[0], Path) for e in encoded):
+                # (the encoder's cache names a file by its picture's hash; a request that never runs leaves its entry)
+                keys = [e[0].stem[:16] for e in encoded]
+                if all(re.fullmatch(r"[0-9a-f]{16}", k) for k in keys):
+                    self.picture_keys[str(combined)] = keys
+                    while len(self.picture_keys) > 256:
+                        self.picture_keys.pop(next(iter(self.picture_keys)), None)
             self.embeddings.path = combined
         ctx = self.engine.max_context
         if ctx <= 0:
@@ -8092,6 +8100,10 @@ class Service:
                     lp_wait.clear()
             return evs
         emb = getattr(self.embeddings, "path", None)
+        keys = self.picture_keys.pop(str(emb), None) if emb else None
+        if keys:                                       # (#2228: with them the engine reads no row it already holds)
+            sampling = {} if sampling is None else sampling
+            sampling["strata_img_keys"] = keys
         # Identity token: only a DONE line replaces engine.last, so a request that died, errored or was
         # disconnected must not have the PREVIOUS request's decode figures recorded as its own.
         engine_last0 = getattr(self.engine, "last", None)
