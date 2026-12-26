@@ -21,7 +21,7 @@ run prints the template it expects so the manager fills the exe in:
 
 Past 128K the reference is verified nowhere (llama.cpp's retrieval table stops at 128K, #35028), so the check
 there is needle retrieval at 250K and 1M (Basalt's method; Ken Q9): --needles delegates each size to
-tools/qwen4/long_ctx_check.py (its planted-vault-code recall IS the needle; the pair item rides along at the
+tools/qwen4/long_ctx_check.py (its planted reference-number recall IS the needle; the pair item rides along at the
 same size - the run says so).  A missing input refuses (exit 254, AWAY): a KL without its golden is a number
 without a meaning, and a needle that was never run is a needle that failed.
 
@@ -100,7 +100,7 @@ def run_kl(golden_dir: Path, prompts: list, bar_ratio: float) -> tuple:
 
 def run_needles(config: str, port: int, out: Path, sizes: list, timeout: float) -> list:
     """The past-128K needle mode: each size delegated to tools/qwen4/long_ctx_check.py (grow-200k grows a
-    conversation to the size with the planted vault code and checks it in the last turn; restore continues it
+    conversation to the size with the planted reference number and checks it in the last turn; restore continues it
     from the saved folder; the pair item rides at the same size).  -> the NEEDLE rows."""
     rows = []
     for s in sizes:
@@ -115,7 +115,7 @@ def run_needles(config: str, port: int, out: Path, sizes: list, timeout: float) 
         (out / f"needle-{s}" / "run.log").write_text(text, encoding="utf-8")
         tail = [ln for ln in text.strip().splitlines() if ln.strip()]
         why = tail[-1][:200] if tail else f"exit {p.returncode}"
-        rows.append((s, p.returncode == 0, why if p.returncode else "vault code recalled"))
+        rows.append((s, p.returncode == 0, why if p.returncode else "reference number recalled"))
         print(f"NEEDLE {s} {'PASS' if p.returncode == 0 else 'MISS'} - {rows[-1][2]}", flush=True)
     return rows
 
