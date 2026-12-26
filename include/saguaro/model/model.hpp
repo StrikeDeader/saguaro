@@ -80,6 +80,7 @@ struct Caps {
     std::vector<ParallelMode> parallel;
     std::vector<DraftKind> drafts;
     std::vector<std::string> turbo;
+    std::vector<std::string> kv_formats;   // the K/V formats ModelConfig::kv may name, the default first (empty: one, no choice)
 };
 
 // One piece of a conversation's state (ARCH 3's StatePart; DRAFT-3: the drafter's parts included). A part
@@ -157,6 +158,9 @@ struct Placement {
     uint64_t host_unit_bytes = 0;
     uint64_t host_unit_slot = 0;   // what one takes on the card while it stands there (ModelConfig::host_units_loaded)
     int64_t host_units = 0, host_units_max = 0;
+    // The RAM the family keeps experts in at most (every expert that may stand outside VRAM): the host books what its RAM
+    // holds of it beside the conversations (ModelConfig::expert_ram_bytes), the rest is read from the drive. 0: not reported
+    uint64_t expert_ram_bytes = 0;
 };
 
 // The model's identity (ARCH 3's ModelInfo).
@@ -556,6 +560,8 @@ struct ModelConfig {
     // (-1: every slot the card reports); empty: the family's default (every expert on its card)
     std::vector<int64_t> cache_slots;
     std::vector<int64_t> stream_width;   // per cfg.devices entry: the stream stage's width the host booked (-1: the family's)
+    std::string kv;               // the K/V format, one of Caps::kv_formats (empty: the family's default)
+    int64_t expert_ram_bytes = -1;   // the most RAM the experts outside VRAM may take, as the host booked it (-1: the family's own rule)
     int64_t host_units = 0;       // the weight units kept in pinned host memory (Placement::host_units)
     int64_t host_units_loaded = 0;   // ... of them on the card from the load until the conversations need the room (give_way)
     bool drafter = true;          // the family's drafter on (DS4: the DSpark blocks)

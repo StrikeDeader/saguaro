@@ -804,8 +804,34 @@ void plan_while_serving() {
     dm->release(held, 1);
 }
 
+// The experts' RAM: booked only where a card gives experts up, the conversations' share stays, and the two never overlap
+void expert_ram_cases() {
+    const uint64_t G = 1ull << 30;
+    sm::Placement pl;
+    pl.expert_ram_bytes = 30 * G;
+    mem::PlanResult r;
+    r.host_capacity = 64 * G;
+    app::CacheFit f;
+    f.any = true, f.all = {100, 100}, f.full = {100, 100};
+    CHECK(app::expert_ram(pl, r, f) == 0, "expert ram: every expert on its card, none booked");
+    f.full = {100, 60};
+    CHECK(app::expert_ram(pl, r, f) == 30 * G && app::chat_ram(r, 30 * (int64_t) G) == 34 * G, "expert ram: all of them, the chats the rest");
+    r.host_capacity = 20 * G;
+    CHECK(app::expert_ram(pl, r, f) == 12 * G, "expert ram: 8 GiB stay for the chats");
+    r.kv_pinned = 15 * G;
+    CHECK(app::expert_ram(pl, r, f) == 5 * G, "expert ram: the guaranteed chats' host tier stays");
+    r.host_capacity = 6 * G;
+    CHECK(app::expert_ram(pl, r, f) == 0 && app::chat_ram(r, 0) == 6 * G && app::chat_ram(r, -1) == 6 * G, "expert ram: a small machine reads the drive");
+    sm::ModelSpec s;
+    s.info.family = "x", s.info.vocab = 1;
+    CHECK(app::kv_refusal(s, "").empty() && !app::kv_refusal(s, "q8").empty(), "kv: a family without a choice refuses a name");
+    s.caps.kv_formats = {"f16", "q8"};
+    CHECK(app::kv_refusal(s, "q8").empty() && !app::kv_refusal(s, "q4").empty(), "kv: the declared ones only");
+}
+
 int main() {
     try {
+        expert_ram_cases();
         slide_in_place();
         budget_floor();
         budget_log_cases();

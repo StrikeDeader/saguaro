@@ -88,6 +88,7 @@ uint64_t total_ram_bytes() {
 }
 
 struct Args {
+    std::string kv;   // the K/V format (model.hpp's Caps::kv_formats; empty: the family's default)
     std::string family, pack, session_dir, mode = "serve", layout, mtp, mmproj, vision_exe;
     std::string settings_file;   // --settings-file <config>: the config's keys are the defaults (PLAN-model-host-plan-141)
     std::vector<int> devices{0}, numa;
@@ -126,7 +127,7 @@ int usage() {
                  "[--devices 0] [--parallel N] "
                  "[--max-context N] [--chunk N] [--draft D] [--cells N] [--session-dir D] [--resident N] "
                  "[--prompt-cache-root N] [--decode-share X] [--save-delay S] [--session-keep-free-gb N] "
-                 "[--keep N] [--kv-window N] [--numa 0,0,1,1] [--p2p 0-1,2-3|none] [--layout <row>] "
+                 "[--keep N] [--kv-window N] [--numa 0,0,1,1] [--p2p 0-1,2-3|none] [--layout <row>] [--kv <format>] "
                   "[--settings-file <config>] [--json] [--draft-fixed] [--root-doc] [--pick card|host|check] "
                  "[--turn-token N] [--root-token N] [--copies N] "
                  "[--describe | --plan | --serve]\n");
@@ -151,6 +152,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (k == "--devices") { a.devices = ints(next()); a.devices_given = true; }
         else if (k == "--numa") a.numa = ints(next());
         else if (k == "--layout") a.layout = next();
+        else if (k == "--kv") a.kv = next();
         else if (k == "--p2p") {
             a.p2p_given = true;
             std::stringstream ss(next());
@@ -277,6 +279,7 @@ std::string settings_seed(Args& a, const std::string& path) {
     if (err.empty()) err = str("mtp_pack", a.mtp);
     if (err.empty()) err = str("mmproj", a.mmproj);
     if (err.empty()) err = str("layout", a.layout);
+    if (err.empty()) err = str("kv", a.kv);
     if (err.empty()) err = str("session_dir", a.session_dir);
     if (!err.empty()) return err;
     err = seed("parallel", [&](int64_t v) { a.parallel = (int) std::max<int64_t>(v, 0); });
@@ -479,6 +482,7 @@ struct HostPlan {
     bool per_card = false;
     std::string why;
     CacheFit cache;   // the expert cache per card (a family that reports one)
+    int64_t expert_ram = -1;   // the RAM booked for the experts outside VRAM (-1: the family reports none)
     bool ok() const { return plan.valid && cache.why.empty(); }
     // (the window rule compares the caches at the full context: what is left once the conversations have grown)
     int64_t slots() const {
@@ -519,6 +523,13 @@ HostPlan host_plan(const Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::P
         // load is sized past that, the floor checked at the full context
         const int64_t cells0 = a.cells > 0 ? a.cells : std::min<int64_t>(ctx, 4096);
         h.cache = cache_fit(spec, a.devices, h.plan, load_state_bytes(spec, a.devices, a.parallel, cells0));
+        if (spec.placement->expert_ram_bytes) {
+            const uint64_t ram_b = expert_ram(*spec.placement, h.plan, h.cache);
+            h.expert_ram = (int64_t) ram_b;
+            const uint64_t out = h.plan.expert_ram + h.plan.expert_ssd;   // (the planner's own split knows no such booking)
+            h.plan.expert_ram = std::min(out, ram_b);
+            h.plan.expert_ssd = out - h.plan.expert_ram;
+        }
         return h;
     }
     if (a.devices.size() != 1) {
@@ -770,6 +781,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     cfg.vision = false;
     cfg.topology = topology_of(a.devices, a.numa, a.p2p, a.p2p_given, *memory);
     cfg.layout = a.layout;
+    cfg.kv = a.kv;
 
     if (a.mode != "serve") {
         if (!fam) {
@@ -777,6 +789,10 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
             return 1;
         }
         sm::ModelSpec spec = described(*fam, cfg);
+        if (const std::string why = kv_refusal(spec, a.kv); !why.empty()) {
+            std::fprintf(stderr, "saguaro-model: %s\n", why.c_str());
+            return 1;
+        }
         std::string out;
         if (a.mode == "describe") {
             out = spec_json(spec) + "\n";
@@ -839,6 +855,10 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     }
     if (!fam) {
         es.fatal(err);
+        return 1;
+    }
+    if (const std::string why = kv_refusal(spec, a.kv); !why.empty()) {
+        es.fatal(why);
         return 1;
     }
     // a card this process cannot see (a number past the machine's cards, or hidden by CUDA_VISIBLE_DEVICES /
@@ -934,6 +954,11 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         for (size_t i = 0; i < a.devices.size(); ++i)
             if (hp.cache.width[i] > 0) cfg.stream_width[i] = hp.cache.width[i];
     }
+    if (memory->device_backed() && hp.expert_ram >= 0) {
+        cfg.expert_ram_bytes = hp.expert_ram;
+        std::fprintf(stderr, "[host] RAM: experts at most %s, conversations %s\n", gib((uint64_t) hp.expert_ram).c_str(),
+                     gib(chat_ram(mp, hp.expert_ram)).c_str());
+    }
     std::unique_ptr<sm::Model> model = fam->factory(cfg);
     if (!model) {
         es.fatal("the family's factory built no model");
@@ -962,7 +987,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     sc.part_dev = part_devices(spec, a.devices);
     if (memory->device_backed() && !memory->unified()) sc.card_floor = 128u << 20;
     // the conversations held in host RAM (parked + host tiers) within the plan's host room (F8)
-    if (hp.per_card && memory->device_backed() && mp.host_capacity > 0) sc.keep_bytes = mp.host_capacity;
+    if (hp.per_card && memory->device_backed() && mp.host_capacity > 0) sc.keep_bytes = chat_ram(mp, hp.expert_ram);
     // book as used (QFN's give-way against its resident budget): each card's state budget is what the plan left past
     // its must and the cache at load; a growth past it makes the family's cache give way (the budget grows by what
     // it gave), and at a quiet point a budget the conversations no longer fill is taken back (HostConfig::on_quiet).

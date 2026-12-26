@@ -383,6 +383,34 @@ inline CacheFit cache_fit(const model::ModelSpec& s, const std::vector<int>& dev
     return f;
 }
 
+// The RAM booked for the experts outside VRAM (Placement::expert_ram_bytes): nothing where every card holds all of its
+// experts at the full context, else what the family asks, at most the host's room less what stays for the conversations.
+// kChatRam is the RAM saguaro-ling leaves free beside its experts (src/ling/ling_model.cu, ram_spare).
+inline constexpr uint64_t kChatRam = 8ull << 30;
+inline uint64_t expert_ram(const model::Placement& pl, const mem::PlanResult& r, const CacheFit& f) {
+    bool out = !f.any;
+    for (size_t i = 0; i < f.full.size(); ++i) out |= f.full[i] < f.all[i];
+    if (!out) return 0;
+    const uint64_t keep = std::max(kChatRam, r.kv_pinned);
+    return std::min(pl.expert_ram_bytes, r.host_capacity > keep ? r.host_capacity - keep : 0);
+}
+// What the conversations may hold in RAM (StoreConfig::keep_bytes) beside that; never 0, which would mean no limit.
+inline uint64_t chat_ram(const mem::PlanResult& r, int64_t experts) {
+    const uint64_t e = experts > 0 ? (uint64_t) experts : 0;
+    return std::max<uint64_t>(1, r.host_capacity > e ? r.host_capacity - e : 0);
+}
+
+// Why this family does not keep its K/V in the format asked for (empty: it does, or none was named).
+inline std::string kv_refusal(const model::ModelSpec& s, const std::string& kv) {
+    if (kv.empty() || s.info.vocab <= 0) return {};   // (a pack that did not read: bind names that)
+    std::string known;
+    for (const std::string& f : s.caps.kv_formats) {
+        if (f == kv) return {};
+        known += (known.empty() ? "" : ", ") + f;
+    }
+    return "family '" + s.info.family + "' has no K/V format '" + kv + "' (" + (known.empty() ? "it offers no choice" : known) + ")";
+}
+
 inline std::string cache_lines(const CacheFit& f, const std::vector<int>& devices) {
     std::string o;
     for (size_t i = 0; i < devices.size() && i < f.slots.size(); ++i)
