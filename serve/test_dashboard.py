@@ -549,7 +549,13 @@ class QfnContext(unittest.TestCase):
         self.assertEqual(eng.spawn[1], ["--max-context", "131072"])
 
 
-QFN_CPP = (ROOT / "engines" / "qfn" / "src" / "program" / "generate.cpp").read_text(encoding="utf-8")
+# main() after its load half
+
+
+QFN_CPP = ((ROOT / "models/qfn/qfn_engine.cpp").read_text(encoding="utf-8")
+
+
+           + (ROOT / "engines" / "qfn" / "src" / "program" / "generate.cpp").read_text(encoding="utf-8"))
 BATCH_STATS_SRC = (ROOT / "engines" / "qfn" / "include" / "saguaro_qfn" / "obs" / "batch_stats.hpp").read_text(encoding="utf-8")
 QFN_KBT, QFN_CTX = 12672, 1048576         # a QFN Q8 position's bytes (12 QSA layers x 1056 B), its 1M context
 
