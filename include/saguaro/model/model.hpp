@@ -386,10 +386,11 @@ public:
 namespace vision {
 
 // (gl-pictures-141 step 5) Where an encode runs at - R1's order (on_gpu()'s comment's): the free VRAM now;
-// else the K/V park, then the encode; else the CPU.  The loop gathers the facts at the moment a picture
-// request is admitted (runtime/sched's pic_place) and asks the tower; the tower answers where its encode
+// else the K/V park, then the encode; else the CPU.  The loop gathers the facts at the moment the
+// encode starts (runtime/sched's pic_place) and asks the tower; the tower answers where its encode
 // should run and how much room the park must make; the loop parks the room on its own thread before the
-// encode starts and restores it when the encode lands, and tells the tower the backend with set_gpu().
+// encode starts and restores it when the encode lands; the encoder thread tells the tower the backend with
+// set_gpu(), and once more (the CPU) for a card encode that failed.
 // Reported, not planned (Q9): nothing is reserved at load, and the facts are the ones at that moment.
 struct PlaceFacts {
     uint64_t free_vram = 0;    // the free VRAM on the encoder's card now (0: a CPU host, or none free)

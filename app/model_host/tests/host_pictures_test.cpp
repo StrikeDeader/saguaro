@@ -719,6 +719,53 @@ void cases(bool device) {
         std::filesystem::remove(blob);
     }
 
+    {   // pictures asked for while one is encoded: each one's place is chosen when its own encode starts, and it runs there
+        Rig r(device, "toy-pic", 4, 0);
+        toy::SyntheticTower* t = r.tower();
+        t->gate = true;
+        t->plans = {{true, 0}, {false, 0}, {true, 0}};
+        std::vector<std::vector<int32_t>> prompts;
+        std::vector<std::string> blobs;
+        for (int i = 0; i < 3; ++i) {
+            blobs.push_back(tmp_name(("place-each" + std::to_string(i)).c_str()));
+            write_img1(blobs.back(), {solid(8, 61 + i)});
+            prompts.push_back(pic_prompt(prompt_of(32 + i, 8), 4, prompt_of(50 + i, 4)));
+        }
+        r.submit(0, prompts[0], 5, blobs[0]);
+        CHECK(wait_encode(*r.loop, t));
+        for (int i = 1; i < 3; ++i) r.submit(i, prompts[(size_t) i], 5, blobs[(size_t) i]);
+        for (int i = 0; i < 200; ++i) r.loop->step();
+        CHECK(t->places == 1);
+        t->gate_open = true;
+        r.run();
+        CHECK(t->places == 3);
+        CHECK(t->ran_on_gpu() == std::vector<bool>({true, false, true}));
+        for (int i = 0; i < 3; ++i) {
+            CHECK(r.ev.s[i].error.empty() && r.ev.s[i].toks == toy::toy_greedy(prompts[(size_t) i], 5));
+            std::filesystem::remove(blobs[(size_t) i]);
+        }
+    }
+
+    {   // an encode that fails on the card runs on the CPU; one that fails there too ends its request
+        Rig r(device, "toy-pic", 1, 0);
+        toy::SyntheticTower* t = r.tower();
+        t->fail_on_gpu = true;
+        t->plans = {{true, 0}, {true, 0}};
+        const std::string blob = tmp_name("place-retry");
+        write_img1(blob, {solid(8, 61)});
+        const auto prompt = pic_prompt(prompt_of(32, 8), 4, prompt_of(33, 4));
+        r.submit(0, prompt, 5, blob);
+        r.run();
+        CHECK(r.ev.s[0].error.empty() && r.ev.s[0].toks == toy::toy_greedy(prompt, 5));
+        CHECK(t->ran_on_gpu() == std::vector<bool>({true, false}));
+        t->fail_msg = "the picture is refused";
+        write_img1(blob, {solid(8, 62)});
+        r.submit(1, pic_prompt(prompt_of(34, 8), 4, prompt_of(35, 4)), 5, blob);
+        r.run();
+        CHECK(r.ev.s[1].error.find("the picture is refused") != std::string::npos);
+        std::filesystem::remove(blob);
+    }
+
     if (device) {   // two cards: the room is measured on the encoder's card - its free memory and the chats' bytes there -
         // not on the head's, and the tower is told that card
         maya::gpu::fake::Config two;

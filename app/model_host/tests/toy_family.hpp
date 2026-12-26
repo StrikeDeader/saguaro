@@ -23,6 +23,8 @@
 
 #include "saguaro/model/model.hpp"
 
+#include <mutex>
+#include <deque>
 #include <atomic>
 #include <cstdint>
 #include <vector>
@@ -88,6 +90,13 @@ public:
     bool place_gpu = false;      // (step 5) modes 1/2's answer
     mutable saguaro::model::vision::PlaceFacts facts;   // what the last place() was told
     int device = -1;             // the card the loop named
+    mutable std::deque<saguaro::model::vision::PlacePlan> plans;   // ... or one after the other, first
+    mutable int places = 0;
+    std::atomic<bool> fail_on_gpu{false};   // an encode told the card fails
+    std::vector<bool> ran_on_gpu() const {  // where each encode was told to run as it began
+        std::lock_guard lk(mu_);
+        return ran_;
+    }
     uint64_t place_park = 0;     // (step 5) mode 1's park room
 
 private:
@@ -96,6 +105,8 @@ private:
     bool on_gpu_ = false;
     std::atomic<int> encodes_{0};   // (host-pictures-141 step 4) the encode thread counts, the test reads
     std::atomic<bool> last_gpu_{false};   // (step 5) the backend the loop's pic_place told
+    mutable std::mutex mu_;
+    std::vector<bool> ran_;
     std::atomic<int> gpu_calls_{0};       // (step 5) how many times it told
 };
 
