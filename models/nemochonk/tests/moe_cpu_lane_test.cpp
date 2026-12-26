@@ -294,6 +294,37 @@ static void tier_identity(uint32_t wt, const char* name, size_t in, size_t out) 
         CHECK(std::memcmp(ydef.data(), ys.data(), (out + 2) * 4) == 0, "%s: the default tier's down == scalar's", name);
 }
 
+// ---- unaligned weights / outputs and an odd window, every Q8_K type: the weight rows sit one byte
+// into a padded buffer, the outputs one float into theirs, rows [1, 127) of 128; the scalar row is the
+// reference on every tier this CPU runs
+static void unaligned(uint32_t wt, const char* name) {
+    const size_t in = 512, out = 128;
+    std::vector<uint8_t> padw(1);
+    std::vector<uint8_t> w = weights(wt, out, in);
+    padw.insert(padw.end(), w.begin(), w.end());
+    const uint8_t* wu = padw.data() + 1;
+    std::vector<float> x(in);
+    for (auto& v : x) v = 2.0f * rndf();
+    std::vector<int8_t> ac(in);
+    std::vector<float> ad(act_blocks(wt, in));
+    act_quant(wt, x.data(), in, ac.data(), ad.data());
+    const int8_t* ap[1] = {ac.data()};
+    const float* dp[1] = {ad.data()};
+    for (int t = 0; t < kTiers; ++t) {
+        if (!tier_ok(t)) continue;
+        std::vector<float> yv(out - 1 + 1), y0(out - 1 + 1);   // one leading float: the outputs are misaligned
+        float* yvp[1] = {yv.data() + 1};
+        float* y0p[1] = {y0.data() + 1};
+        down_tier(t, wt, wu, in, out, ap, dp, 1, yvp, 1, (int) out - 1);
+        down_tier(kScalar, wt, wu, in, out, ap, dp, 1, y0p, 1, (int) out - 1);
+        const bool vec = t != kScalar && act_q8_K(wt);
+        int bad = 0;
+        for (size_t r = 0; r < out - 2; ++r)
+            bad += vec ? !q8k_close(yv[1 + r], y0[1 + r]) : std::memcmp(&yv[1 + r], &y0[1 + r], 4) != 0;
+        CHECK(bad == 0, "%s: unaligned tier %s vs scalar (%d bad)", name, tier_name(t), bad);
+    }
+}
+
 // ---- the guards
 static void guards() {
     const int8_t* ap[1] = {nullptr};
@@ -455,8 +486,12 @@ int main() {
         for (const auto& q : kq) {
             vs_core(q.t, q.n, 256, 256);
             vs_core(q.t, q.n, 512, 256);
+            vs_core(q.t, q.n, 768, 256);   // odd multiple of 256 (not a power of two)
             tier_identity(q.t, q.n, 256, 30);
         }
+        // every Q8_K type, unaligned weights and outputs, an odd window [1, 127): the vector rows
+        // against the scalar row on every tier this CPU runs (q8k_close where a vector row runs)
+        for (const auto& q : kq) unaligned(q.t, q.n);
         guards();
         fixture_experts();
     } catch (const std::exception& e) {
