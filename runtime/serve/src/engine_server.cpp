@@ -242,6 +242,13 @@ void EngineServer::reader(sched::HostLoop& loop) {
                 s.rank = b.rank.value_or(5);
                 s.pictures = std::move(pictures);
                 s.img_keys = std::move(img_keys);
+                // (the bgen k=v `root_doc`: a named shared-document cut, read as a number; anything else
+                //  is no cut - the host's root_scan stands, as for a request that names none)
+                if (b.sampling) {
+                    auto it = b.sampling->find("root_doc");
+                    if (it != b.sampling->end() && it->second.t == wire::Value::T::Int && it->second.i >= 0)
+                        s.root_doc = it->second.i;
+                }
                 loop.submit(std::move(s));
             } else if (kind == wire::Bstop::msg_kind) {
                 loop.cancel(wire::decode_bstop(f).slot);

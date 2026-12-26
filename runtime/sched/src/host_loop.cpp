@@ -490,8 +490,12 @@ bool HostLoop::open(Row& r) {
     r.reused = (int64_t) rec->fed.size();
     r.phase = Phase::reading;
     r.t_read = Clock::now();
-    if (r.reused == 0)
-        r.root_at = conv::root_scan(r.req.prompt, cfg_.root_token >= 0 ? cfg_.root_token : cfg_.turn_token, cfg_.root_min);
+    if (r.reused == 0) {
+        const int32_t tok = cfg_.root_token >= 0 ? cfg_.root_token : cfg_.turn_token;
+        r.root_at = cfg_.root_doc && r.req.root_doc >= 0 ? conv::root_cut(r.req.prompt, tok, cfg_.root_min, r.req.root_doc) : -1;
+        if (r.root_at < 0)   // (no named cut, or it fails root_cut: today's scan stands)
+            r.root_at = conv::root_scan(r.req.prompt, tok, cfg_.root_min);
+    }
     if (!r.pic_heads.empty() && r.root_at > r.pic_heads.front().start) r.root_at = -1;   // (a shared opening holds no picture)
     // the reply-start checkpoint: before the prompt's last turn start (QFN's held_prefix,
     // conv_identity.hpp:189-202 - the next turn re-renders the history up to there, but not the reply's
@@ -641,7 +645,8 @@ bool HostLoop::open_with_root(Row& r) {
                          (long long) r.reused, ms_between(t0, Clock::now()));
             return false;
         }
-        if (store_.short_of_memory()) return hold(r, err), true;
+        // (a copy that cannot fit is not waited on: the read goes on as if there were no root - its own
+        //  growth waits on memory in read_one() if that is short too)
         std::fprintf(stderr, "[host] slot %d: the shared opening could not be used (%s) - read anew\n", r.req.slot, err.c_str());
     }
     if (r.root_at < 0) return false;

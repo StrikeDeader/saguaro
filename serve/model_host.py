@@ -10,7 +10,9 @@ bstop and drains to its bdone before the slot's queue is used again (QE's "STOP 
 
 A config selects it with "engine": "model-host" (or an exe named saguaro-model*); "family", "pack", "devices",
 "numa", "p2p", "layout", "parallel", "max_context", "draft", "chunk", "session_dir", "resident", "keep", "save_delay",
-"kv_window", "prompt_cache_root", "decode_share", "session_keep_free_gb", "mtp_pack" become the host's flags. "copies": several engines
+"kv_window", "prompt_cache_root", "decode_share", "session_keep_free_gb", "mtp_pack" become the host's flags.
+"root_doc" (off by default): a request's named shared-document cut - sampling's `_root_doc`, sent as the
+bgen k=v `root_doc` - is kept as a shared opening (docs/research/SHARED-OPENINGS.md). "copies": several engines
 (serve/host_copies.py; "copies_move" there: off, and not to be turned on yet).
 "tokenizer": "bytes" serves a pack without a tokenizer (the test packs): ByteIdTokenizer below.
 "tokenizer": "gguf" builds it from the pack itself (tokenizer.ggml.* + tokenizer.chat_template): gguf_tokenizer_dir
@@ -76,11 +78,13 @@ def host_args(cfg: dict) -> list[str]:
         args += ["--copies", str(int(cfg["copy_count"]))]
     if cfg.get("draft_fixed"):         # every step verifies all drafts (absent: the width follows acceptance and cost)
         args.append("--draft-fixed")
+    if cfg.get("root_doc"):            # a request's named shared-document cut is a root (absent: off)
+        args.append("--root-doc")
     return args
 
 
 NEW_FLAGS = {"--root-token": 1, "--prompt-cache-root": 1, "--decode-share": 1, "--session-keep-free-gb": 1, "--pick": 1,
-             "--draft-fixed": 0}       # (flags since 1.4.1 -> how many values)
+             "--draft-fixed": 0, "--root-doc": 0}       # (flags since 1.4.1 -> how many values)
 
 
 def known_args(args: list[str], env=None) -> list[str]:
@@ -494,6 +498,9 @@ class ModelHostEngine:
         ik = (sampling or {}).get("strata_img_keys")
         if isinstance(ik, list) and ik and all(isinstance(k, str) and k for k in ik):
             fields["sampling"]["img_keys"] = ",".join(ik)
+        rd = (sampling or {}).get("_root_doc")   # (shared-openings-gl-142: the named document cut, if the
+        if isinstance(rd, int) and not isinstance(rd, bool) and rd >= 0:   #  server's resolver named one)
+            fields["sampling"]["root_doc"] = rd
         if sampling and bias_api.engine_key(sampling.get("logit_bias")):
             # (the host's sampler takes no bias yet: a ban the client asked for is refused, never dropped - ERR-2)
             raise ValueError("logit_bias is not supported by the model host yet")

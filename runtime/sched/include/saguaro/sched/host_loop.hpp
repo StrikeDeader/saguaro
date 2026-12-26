@@ -69,6 +69,9 @@ struct HostConfig {
                              // prompt's last one (QFN's held_prefix); -1: one token before the prompt's end
     int32_t root_token = -1; // the turn-start id the shared opening is found by (conv/root.hpp); -1: turn_token
     int64_t root_min = 2048; // a shorter opening is read again (QFN's --prompt-cache-root); 0: no roots
+    bool root_doc = false;   // a request's named cut inside its first user message (Submit::root_doc) is a
+                             // root_at too (docs/research/SHARED-OPENINGS.md section 3); off until measured
+                             // on a card: a named cut is then ignored and root_scan stands
     int64_t retry_ms = grow_wait::kRetryMs, stuck_ms = grow_wait::kStuckMs;   // (tests shorten them)
     // SAGUARO_HOST_WAIT_ON_SHORTFALL (host_main reads it; off by default): a memory shortfall holds the row and
     // retries on the hold timer instead of ending one answer after stuck_ms.  Only a `length` end at max_cells,
@@ -88,6 +91,10 @@ struct Submit {
     std::vector<int32_t> stop;   // end-of-turn ids: the reply ends after one ("stop")
     int64_t hint = 0;            // the server's conversation id (a display key; never the match)
     int rank = 5;
+    int64_t root_doc = -1;       // the wire's bgen k=v `root_doc`: a named shared-document cut in this
+                                 // prompt - the first root_doc tokens are a document other chats begin
+                                 // with, kept as a root at that position when HostConfig::root_doc is on
+                                 // (conv::root_cut checks it); -1: none named
     uint64_t seq = 0;            // the loop's arrival order (set by submit(): a cancel ends only what came before it)
     std::string pictures;        // the wire's bgeni `file`: the request's IMG1 blob's path (empty: a text
                                  // request).  The host's picture step (host_loop.cpp) encodes it with the
