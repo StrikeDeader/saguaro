@@ -176,7 +176,7 @@ bool fl_take(const ReadBeatState<Slot, Part, Turn>& st, const std::string& l, bo
     // are only safe when this thread is the only one that captures on the windows' streams)
     if (st.fast_lane_max <= 0 || (st.grouped && !st.stage_serving) || st.stage_split_only) return false;
     strata::serve::AdmReq r;
-    if (!adm_parse(st.adm_state, l, r) || r.slot < 0 || r.slot >= (int) st.bs.size() || r.img || !r.bias_err.empty() || r.ids.empty()) return false;
+    if (!adm_parse(st.adm_state, l, r) || r.slot < 0 || r.slot >= (int) st.bs.size() || !r.bias_err.empty() || r.ids.empty()) return false;
     // PLAN-slot-cvec-honour: a vector-off request (or any request while one runs) never takes the lane -
     // its read must go through the admission's own toggle, alone on the engine.
     if (strata::kernels::cvec().loaded() && (st.adm_state.cvec_off_b >= 0 || !r.cvec)) return false;
@@ -197,21 +197,45 @@ bool fl_take(const ReadBeatState<Slot, Part, Turn>& st, const std::string& l, bo
             if (p[(size_t) i] != (int32_t) r.ids[(size_t) i]) return false;
         return true;
     };
+    // A picture chat: when its slot holds everything up to the new tokens and those are text.  The slot's positions are
+    // then the ones this read needs (its cells, then text at cell + delta), and no picture row is read.  With the
+    // server's keys only: a mark is then the picture's whole key.
+    std::vector<strata::core::ConversationImageKey> pics;
+    if (r.img) {
+        const int64_t held = (int64_t) sl.ids.size();
+        if (r.img_keys.empty() || !sl.img || !sl.cached || !strata::kernels::slot_rope_enabled() || !pre(sl.ids) ||
+            !strata::program::fast_lane::eligible_len(n, held, st.fast_lane_max) ||
+            std::find(r.ids.begin() + held, r.ids.end(), (int64_t) strata::serve::kImagePad) != r.ids.end())
+            return false;
+        const auto rope = strata::kernels::slot_rope_get(b);
+        std::vector<strata::core::ConversationImageKey> marks;
+        int64_t delta = 0;
+        if (rope == nullptr || (int64_t) rope->thw.size() > held * 3 ||
+            !strata::program::read_picture_marks(r.emb, std::vector<int32_t>(r.ids.begin(), r.ids.end()),
+                                                 strata::serve::kImagePad, r.img_keys, marks, &delta) ||
+            marks.size() != r.img_keys.size() || marks != sl.pic_marks || rope->delta != delta)
+            return false;
+        pics = sl.imgs;
+    }
+    const auto own_pics = [&](const strata::conv::ConvCheckpoint& c) {
+        return strata::program::admit_pics::state_matches(c.imgs, pics, (int64_t) c.ids.size());
+    };
     int64_t resume = 0;
     bool from_this = false;
-    const bool same_conv = st.prompt_cache > 0 && !st.nan_flush && !sl.tainted && !sl.img && sl.cvec == r.cvec;   // (PLAN-slot-cvec-honour: the request's own state)
+    const bool same_conv = st.prompt_cache > 0 && !st.nan_flush && !sl.tainted && sl.img == r.img && sl.cvec == r.cvec;   // (PLAN-slot-cvec-honour: the request's own state)
     if (same_conv) {
         if (sl.cached && pre(sl.ids)) resume = (int64_t) sl.ids.size();
         for (const strata::conv::ConvCheckpoint& c : sl.checks) {
-            if (!c.imgs.empty() || !pre(c.ids)) continue;
+            if (!own_pics(c) || !pre(c.ids)) continue;
             from_this = true;
             if ((int64_t) c.ids.size() > resume) return false;   // (a turn checkpoint to restore: the queued way)
         }
     }
+    if (r.img && resume == 0) return false;
     // P125v: another idle slot holds more of this prompt than the slot itself does: the queued way, which
     // copies it over into this slot before its read (the lane reads straight through the windows from what
     // this slot holds and would read those tokens again).
-    if (st.adm_deepest_slot(r.ids, {}, st.yarn_rows && n <= st.yarn_thr, b, r.cvec).tokens > resume) return false;
+    if (st.adm_deepest_slot(r.ids, pics, st.yarn_rows && n <= st.yarn_thr, b, r.cvec).tokens > resume) return false;
     if (!strata::program::fast_lane::eligible_len(n, resume, st.fast_lane_max)) {
         // context-aware fast-lane limit (read-stall fallback): past SAGUARO_FAST_LANE_MAX, this read still
         // goes by lane while its rows on the lane's measured row cost stay under the prompt path's measured
@@ -267,11 +291,15 @@ bool fl_take(const ReadBeatState<Slot, Part, Turn>& st, const std::string& l, bo
     // thinking continuation's lane read used to leave the slot none, so its file could not resume the next turn)
     std::vector<strata::conv::ConvCheckpoint> lane_kept;
     for (strata::conv::ConvCheckpoint& c : sl.checks)
-        if (same_conv && c.imgs.empty() && pre(c.ids)) lane_kept.push_back(std::move(c));
+        if (same_conv && own_pics(c) && pre(c.ids)) lane_kept.push_back(std::move(c));
         else if (st.ckpt_pool.on()) st.ckpt_pool.give(std::move(c));
+    std::vector<strata::core::ConversationImageKey> marks = r.img ? std::move(sl.pic_marks) : std::vector<strata::core::ConversationImageKey>{};
     sl = Slot{};
     sl.checks = std::move(lane_kept);
-    strata::kernels::slot_rope_set(b, nullptr);   // text: the identity
+    sl.img = r.img;
+    sl.imgs = std::move(pics);
+    sl.pic_marks = std::move(marks);
+    if (!r.img) strata::kernels::slot_rope_set(b, nullptr);   // text: the identity
     // PLAN gate-read-stall (a): an answer admitted while the engine was idle restarts the detector's gap (CORRECTION 12-08 13:10).
     st.stall_watch.answer_admitted(std::chrono::steady_clock::now(), !(st.stall_watch.decoding && st.stall_watch.decoding()));
     sl.active = true;
