@@ -172,7 +172,7 @@ def main():
         ts = time.time()
         p.stdin.write(f"BGEN {n} " + ",".join(map(str, ids)) + "\n")
         p.stdin.flush()
-        first, toks, bra, bdone, done, te = None, 0, None, None, None, None
+        first, toks, bra, bdone, done, te, malformed_bdone = None, 0, None, None, None, None, None
         while True:
             t, l = line()
             if l is None:
@@ -189,6 +189,8 @@ def main():
                     break
             elif l.startswith("BDONE "):
                 bdone = parse_bdone_line(l)
+                if bdone is None:   # a malformed BDONE still ends the ask, but say so in the run record
+                    malformed_bdone = l.strip()
                 done, te = l.strip(), t
                 break
             elif l.startswith(("ERR", "BRE ")):
@@ -199,11 +201,13 @@ def main():
         generated = bdone["generated"] if bdone and bdone["generated"] is not None else toks
         r = {"prompt": len(ids), "generated": generated, "ttft_s": round((first or te) - ts, 2),
              "wall_s": round(te - ts, 2), "done": done, "disk_read_mb": round((rb1 - rb0) / 1e6, 1)}
+        if malformed_bdone is not None:
+            r["bdone_malformed"] = malformed_bdone
         if bra is not None:   # the prompt read: fresh tokens over read_ms (wait_ms is queueing, not reading)
             r.update(prompt_ms=bra["read_ms"], read_ms=bra["read_ms"], wait_ms=bra["wait_ms"],
                      prompt_tokens=bra["prompt"], reused=bra["reused"])
             if bra["read_ms"] > 0:
-                r["prompt_tok_s"] = round((len(ids) - bra["reused"]) / (bra["read_ms"] / 1e3), 1)
+                r["prompt_tok_s"] = round((bra["prompt"] - bra["reused"]) / (bra["read_ms"] / 1e3), 1)
         if bdone is not None:   # BDONE's ms is the decode from seating, after the read; no tier/file fields
             r.update(decode_ms=bdone["decode_ms"], finish=bdone["finish"])
             if "hits" in bdone:

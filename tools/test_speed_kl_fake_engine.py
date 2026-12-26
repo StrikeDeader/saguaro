@@ -30,6 +30,7 @@ import os, sys
 print("INFO engine=fake", flush=True)
 print("READY 4096 stop", flush=True)
 nofig = bool(os.environ.get("FAKE_NO_FIGURES"))
+badbdone = bool(os.environ.get("FAKE_BAD_BDONE"))
 for line in sys.stdin:
     f = line.split()
     if not f:
@@ -48,10 +49,13 @@ for line in sys.stdin:
     if nofig:
         print(f"BRA 0 1 prompt={len(ids)} reused=0 read_ms=0.0 wait_ms=0.0", flush=True)
     else:
-        print(f"BRA 0 1 prompt={len(ids)} reused=2 read_ms=100.0 wait_ms=5.0", flush=True)
+        print(f"BRA 0 1 prompt={len(ids) + 2} reused=2 read_ms=100.0 wait_ms=5.0", flush=True)  # prompt != len(ids)
     for i in range(n):
         print(f"BT 0 {100 + i}", flush=True)
-    print(f"BDONE 0 {n} stop 0.0" if nofig else f"BDONE 0 {n} stop 50.0 40 50 2 4", flush=True)
+    if badbdone:
+        print(f"BDONE 0 {n} stop not-a-number", flush=True)
+    else:
+        print(f"BDONE 0 {n} stop 0.0" if nofig else f"BDONE 0 {n} stop 50.0 40 50 2 4", flush=True)
 '''
 
 
@@ -61,11 +65,16 @@ def workdir():
 
 
 class SpeedFakeEngine(unittest.TestCase):
-    def run_sweep(self, tmp, extra=None, nofig=False):
+    def run_sweep(self, tmp, extra=None, nofig=False, badbdone=False):
         fake = Path(tmp) / "fake-engine"
         fake.write_text(FAKE_ENGINE, encoding="utf-8")
         fake.chmod(0o755)
-        cfg = {"exe": str(fake), "args": [], "env": {"FAKE_NO_FIGURES": "1"} if nofig else {}}
+        env = {}
+        if nofig:
+            env["FAKE_NO_FIGURES"] = "1"
+        if badbdone:
+            env["FAKE_BAD_BDONE"] = "1"
+        cfg = {"exe": str(fake), "args": [], "env": env}
         cfg_path = Path(tmp) / "cfg.json"
         cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
         set_path = Path(tmp) / "set.json"
@@ -93,14 +102,25 @@ class SpeedFakeEngine(unittest.TestCase):
             res = json.loads(out.read_text())
             self.assertEqual(len(res["runs"]), 1)
             run = res["runs"][0]
-            self.assertEqual(run["prompt_tok_s"], 20.0)   # (4 - 2 reused) over BRA's read_ms 100
+            self.assertEqual(run["prompt"], 4)             # len(ids), as sent
+            self.assertEqual(run["prompt_tokens"], 6)      # BRA's own prompt=
+            self.assertEqual(run["prompt_tok_s"], 40.0)   # (6 - 2 reused) over BRA's read_ms 100
             self.assertEqual(run["decode_tok_s"], 60.0)   # BDONE's 3 tokens over 50 ms
             self.assertEqual((run["hits"], run["lookups"]), (40, 50))
             self.assertEqual(run["drafts"], [2, 4])
             rows = SM.load(record)["measurements"]
             self.assertEqual(len(rows), 1)
-            self.assertEqual(rows[0]["speed"], "prompt read 20.0 tok/s; decode 60.00 tok/s")
+            self.assertEqual(rows[0]["speed"], "prompt read 40.0 tok/s; decode 60.00 tok/s")
             self.assertEqual(rows[0]["setting"], "mtp")
+
+    def test_a_malformed_bdone_is_surfaced_in_the_run_record(self):
+        with workdir() as tmp:
+            rc, out, record = self.run_sweep(tmp, badbdone=True)
+            self.assertEqual(rc, 0)
+            run = json.loads(out.read_text())["runs"][0]
+            self.assertEqual(run["bdone_malformed"], "BDONE 0 3 stop not-a-number")
+            self.assertNotIn("decode_tok_s", run)
+            self.assertEqual(run["prompt_tok_s"], 40.0)   # BRA's figures still land
 
     def test_a_sweep_without_figures_says_why(self):
         with workdir() as tmp:
