@@ -39,7 +39,7 @@ from array import array
 from pathlib import Path
 
 from serve import mem_ledger
-from serve.model_host import ModelHostEngine
+from serve.model_host import ModelHostEngine, seen_devices
 
 __all__ = ["HostCopies", "copy_configs", "adopt_strays", "read_header"]
 
@@ -86,7 +86,7 @@ def copy_configs(cfg: dict, gpus: list, here=None) -> list[dict]:
             not all(isinstance(d, int) and not isinstance(d, bool) and d >= 0 for g in groups for d in g):
         raise ValueError('"copies" is a list of card groups, e.g. [[0, 1], [2, 3]]')
     named = [d for g in groups for d in g]
-    devices = cfg.get("devices")
+    devices = seen_devices(cfg)
     devices = [int(d) for d in (devices if isinstance(devices, list) else [devices])] if devices is not None \
         else sorted(named)
     if len(set(named)) != len(named):
@@ -446,6 +446,13 @@ class HostCopies:
 
     def alive(self) -> bool:
         return any(c.up() for c in self.copies)
+
+    def set_context(self, n: int):
+        """The next start's context, on every copy (the caller has closed them: serve/admin.py)."""
+        for c in self.copies:
+            c.cfg["max_context"] = int(n)              # (a copy that has not run yet is built from it)
+            if c.engine is not None:
+                c.engine.set_context(n)
 
     def restart(self):
         """The Service's restart (after an idle unload, or once every copy has died): the copies that are down."""
