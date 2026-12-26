@@ -300,8 +300,8 @@ class Update(Base):
         for which in BOTH:
             for cards in ((1,), (2, 3), (0, 1)):
                 with self.subTest(model=which, cards=cards):
-                    for path in (self.stale(which, cards), self.written(which, cards)):
-                        verdict, why = maya.plan_verdict(self.exe, path)
+                    for write in (self.stale, self.written):
+                        verdict, why = maya.plan_verdict(self.exe, write(which, cards))
                         self.assertEqual((verdict, why), ({"valid": True, "cards": list(cards)}, ""))
 
     def test_the_real_plan(self):
