@@ -71,7 +71,7 @@ prompt that long reads slowly.
 The layers split over the GPUs; pairs of equal GPUs also split each layer where the files' formats allow
 it. Several requests at once (`--parallel 4`, up to 8) go through the model together. The engine keeps
 one conversation's state, and a conversation another request takes from is set aside and read back from
-only its new tokens.
+only the tokens after the last saved one.
 
 ## Thinking and sampling
 
