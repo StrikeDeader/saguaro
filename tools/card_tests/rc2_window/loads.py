@@ -13,7 +13,7 @@ length matters.  Three rules live here:
   * THE DEFAULT ARM IS MEASURED ONCE PER MODEL - the run's default (the config's own settings, no
     override) is the arm of every switch whose real default IS that setting.  That is READ OFF THE CODE the
     switch table cites (default_side / verify_evidence), never assumed: a citation that does not resolve to
-    the switch's own getenv line in the tree makes the switch unshared, so both sides load.  Every
+    the switch's own getenv-reading function in the tree makes the switch unshared, so both sides load.  Every
     Glimmer arm whose overrides change nothing is the default arm too (is_default_arm).
   * A SECOND DEFAULT LOAD AT THE END OF EACH MODEL'S BLOCK - the drift pair.  Two default loads of the same
     settings bracket the box's drift; a verdict whose claimed gain is inside that drift is "not decided",
@@ -201,12 +201,17 @@ def is_default_arm(cfg: dict, overrides: dict | None) -> bool:
 
 
 def verify_evidence(cite: str, name: str) -> tuple:
-    """(ok, why) for a switch table's default_evidence "path:line": the cited line of the tree must exist
-    and name the switch.  The table's claim about the code is checked, not trusted - an unreadable or
-    unrelated citation makes the switch unshared (both sides load), never silently shared."""
-    path, _, line = str(cite or "").partition(":")
-    if not path or not line.strip().isdigit():
-        return False, f"the evidence {cite!r} is not a path:line"
+    """(ok, why) for a switch table's default_evidence.  The form is "path:marker": the marker names the
+    function that reads the switch (its getenv), e.g. "models/glimmer/glm_model.cpp:fused_tp_switch", and
+    the env var must appear within 12 lines of any mention of the marker - a function's name outlives the
+    line the file's edits move its getenv to, a line number does not.  A "path:line" cite still resolves
+    (the cited line and its +-4 neighbours must name the switch) for the tables' sake.  The table's claim
+    about the code is checked, not trusted - an unreadable or unrelated citation makes the switch unshared
+    (both sides load), never silently shared."""
+    path, _, rest = str(cite or "").partition(":")
+    rest = rest.strip()
+    if not path or not rest:
+        return False, f"the evidence {cite!r} is not a path:marker or path:line"
     p = ROOT / path
     if not p.is_file():
         return False, f"the evidence {path} is not in the tree"
@@ -214,14 +219,20 @@ def verify_evidence(cite: str, name: str) -> tuple:
         lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError as e:
         return False, f"the evidence {path} cannot be read: {e}"
-    try:
-        at = int(line)
-    except ValueError:
-        return False, f"the evidence {cite!r} has no line number"
-    window = lines[max(at - 4, 0):at + 3]
-    if any(name in ln for ln in window):
-        return True, f"{path}:{at} names {name}"
-    return False, f"{path}:{at} does not name {name} (nearby lines do not either)"
+    if rest.isdigit():
+        at = int(rest)
+        window = lines[max(at - 4, 0):at + 3]
+        if any(name in ln for ln in window):
+            return True, f"{path}:{at} names {name}"
+        return False, f"{path}:{at} does not name {name} (nearby lines do not either)"
+    hits = [i for i, ln in enumerate(lines) if rest in ln]
+    if not hits:
+        return False, f"{path} has no {rest!r} - the evidence {cite!r} does not name {name}"
+    for i in hits:
+        if any(name in ln for ln in lines[i:min(i + 12, len(lines))]):
+            return True, f"{path}:{i + 1} ({rest}) names {name}"
+    return False, (f"{path}'s {rest!r} does not name {name} within 12 lines of any of its "
+                   f"{len(hits)} mention(s)")
 
 
 def default_side(sw: dict, cfg: dict) -> tuple:
