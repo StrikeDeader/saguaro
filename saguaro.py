@@ -5056,7 +5056,8 @@ def offer_invalid_plan(cfg_path: Path, verdict: dict) -> str:
         backup_config_before_fix(cfg_path)
         CV.set_context(cfg, context)
         cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
-        ok(f"  {cfg_path.name}: a context of {context} written (the config from before is kept beside it)")
+        key = "max_context" if Q.is_model_host(cfg) else "--max-context"
+        ok(f"  {cfg_path.name}: {key} {context} written (the config from before is kept beside it)")
         return "write"
     if answer == "2":
         setup_plan_keep_said(cfg_path)
@@ -8302,6 +8303,7 @@ def server_command(cfg_path: Path, a) -> tuple:
         cmd.append("--open")
     here = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     ctx = CV.context_of(cfg)
+    ctx = ctx if on_host or ctx is None else str(ctx)
     gpus = str(a.gpus or a.gpu if a.gpus or a.gpu is not None else cfg.get("gpu", 0)).strip("[]").split(",")
     info = {"model": cfg.get("model_name", MODEL_NAME), "quant": (cfg.get("installer") or {}).get("quant"),
             "label": Q.config_label(cfg),                # ("MiniMax M3.1 · Maya-XS": what the screen's card shows)
