@@ -336,6 +336,12 @@ These settings change what the engine chooses (put them in the config with `--en
 | `SAGUARO_SCHEMA_REFS` | off | the server: a request schema's local `$ref`/`$defs` and `oneOf`/`allOf` branches are accepted and resolved instead of refused as unknown keywords - each local pointer resolved the way Strata #9599 does (#6315's tool-call argument repair): the URI fragment percent-decoded before the JSON Pointer is split (RFC 6901), array indices followed as well as dictionary keys. `1` = on; off, the keywords frontend.may_be_string already reads are still accepted and the rest refused, as before the port. `serve/test_responses_schema.py` pins both sides |
 | `SAGUARO_HOST_WAIT_ON_SHORTFALL` | off | the model host: `1`: a chat short of memory past its card's cache floor holds its row and retries on the host's hold timer (500 ms in production) instead of ending with a `memory` finish - until the cache or another chat's give-back makes room. Only `length` at `max_cells`, a cancel, or a failure no room can ever fix (a need past `max_cells`, a copy or prefill failure) ends it. Off (the default): the stuck-clock `memory` end stays. One `[host] SAGUARO_HOST_WAIT_ON_SHORTFALL is on: ...` line at start |
 
+The model host's config keys (top level of the model's config, not the `"settings"` block): `"vision_exe"` - the
+picture reader's path, for a family whose tower runs in an external program (Muse Glimmer). The setup writes it
+together with `"mmproj"` when the pack carries a picture file and the reader is built; absent (the default): no
+external reader is named, so the family serves text only. The host's picture-encoding cache keeps 64 pictures in
+host RAM (oldest out, keyed by the pixels and the encoder file), with no config key of its own.
+
 **Request priority** (`priority`). A request can say how long it may hold the queue: the body field `"priority"` -
 `"high"`, `"normal"` (the default, today's behaviour) or `"low"` - or the `X-Saguaro-Priority` header, where
 the body wins when a request sends both. Those three are the only accepted names: anything else - `"background"`
