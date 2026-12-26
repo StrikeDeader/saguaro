@@ -639,10 +639,12 @@ void NcExperts::ep_off(int dev) {
 }
 
 bool NcExperts::ep_on_per_layer(int dev) {
-    // One layer at a time, in layer order: a layer comes back as soon as its own by-number split fits the
-    // two pools' allocated slots (need counted over every cache layer under the split for this layer and
-    // the current assignment for the rest, so a layer still off keeps its experts on its owner for the
-    // count).  A layer that does not fit waits for the next take_vram; the layers already back stay back.
+    // The layers `dev`'s pair lost, re-derived by number (speed2's split) and checked against the final
+    // assignment - not one layer at a time: bringing a single layer back while its neighbours stay off
+    // would overload its owner (every off layer holds all its experts there), so the set fits or waits,
+    // as a set.  The difference from the legacy ep_on is only the capacity test: need against the slots
+    // allocated now, not "every chunk back" - a layer comes back as soon as its split fits what is
+    // allocated, and layers of other pairs are never touched.
     std::vector<size_t> cand;
     for (size_t li = 0; li < L_.size(); ++li) {
         const Layer& L = L_[(size_t) li];
@@ -650,47 +652,48 @@ bool NcExperts::ep_on_per_layer(int dev) {
     }
     if (cand.empty()) return false;
     read_ep_share();
-    bool any = false;
-    for (size_t li : cand) {
-        const Layer& L = L_[(size_t) li];
-        std::vector<char> nf;
-        ep_assign_layer(L, ep_part_of(L), nf);   // the assignment build() made, by number (speed2)
-        auto target = [&](size_t e) { return nf[(size_t) e] ? L.ep_dev : L.dev; };
-        bool fits = true;
-        for (int d : {L.dev, L.ep_dev}) {
-            int64_t need = 0, have = 0;
-            for (size_t lj = 0; lj < L_.size(); ++lj)
-                if (L_[(size_t) lj].cache)
-                    for (size_t e = 0; e < L_[(size_t) lj].n; ++e)
-                        need += (lj == li ? target(e) : dev_of((int) lj, (int) e)) == d;
-            for (const auto& P : pools_)
-                if (P->dev == d && P->slot_bytes)
-                    for (const auto& c : P->chunks)
-                        if (c.get()) have += (int64_t) (c.size() / P->slot_bytes);
-            if (need > have) { fits = false; break; }
-        }
-        if (!fits) continue;
-        for (size_t e = 0; e < L.n; ++e)   // the experts that change card leave their old pool first
-            if (slot_of_[(size_t) li][(size_t) e] >= 0 && target((int) e) != dev_of((int) li, (int) e))
+    std::vector<std::vector<char>> nf(L_.size());
+    for (size_t li : cand) ep_assign_layer(L_[(size_t) li], ep_part_of(L_[(size_t) li]), nf[li]);
+    auto target = [&](size_t li, size_t e) {
+        return !nf[li].empty() ? (nf[li][e] ? L_[(size_t) li].ep_dev : L_[(size_t) li].dev) : dev_of((int) li, (int) e);
+    };
+    std::vector<int> pair;
+    for (size_t li : cand)
+        for (int d : {L_[(size_t) li].dev, L_[(size_t) li].ep_dev})
+            if (std::find(pair.begin(), pair.end(), d) == pair.end()) pair.push_back(d);
+    for (int d : pair) {
+        int64_t need = 0, have = 0;
+        for (size_t li = 0; li < L_.size(); ++li)
+            if (L_[(size_t) li].cache)
+                for (size_t e = 0; e < L_[(size_t) li].n; ++e) need += target(li, e) == d;
+        for (const auto& P : pools_)
+            if (P->dev == d && P->slot_bytes)
+                for (const auto& c : P->chunks)
+                    if (c.get()) have += (int64_t) (c.size() / P->slot_bytes);
+        if (need > have) return false;
+    }
+    for (size_t li : cand)   // the experts that change card leave their old pool first (evict reads dev_of)
+        for (size_t e = 0; e < L_[(size_t) li].n; ++e)
+            if (slot_of_[(size_t) li][(size_t) e] >= 0 && target(li, e) != dev_of((int) li, (int) e))
                 evict((int) li, (int) e);
-        if (far_.size() < L_.size()) far_.resize(L_.size());
-        far_[(size_t) li] = nf;
-        L_[(size_t) li].far_dev = L.ep_dev;
+    if (far_.size() < L_.size()) far_.resize(L_.size());
+    for (size_t li : cand) {
+        far_[(size_t) li] = nf[li];
+        L_[(size_t) li].far_dev = L_[(size_t) li].ep_dev;
         dirty_[(size_t) li] = 1;
-        for (int d : {L.dev, L.ep_dev}) fill_free(pool(d));
+    }
+    for (int d : pair) fill_free(pool(d));
+    for (size_t li : cand)
         if (!layer_resident((int) li)) {   // the fit check should bar this; never keep a half-resident EP layer
             ep_off_layer((int) li);
-            for (int d : {L.dev, L.ep_dev}) fill_free(pool(d));
-            continue;
+            for (int d : pair) fill_free(pool(d));
         }
-        any = true;
-    }
     bool all = true;
     for (size_t li = 0; li < L_.size(); ++li)
         if (L_[(size_t) li].cache)
             for (int sl : slot_of_[(size_t) li]) all &= sl >= 0;
     all_resident_ = all;
-    return any;
+    return true;
 }
 
 bool NcExperts::ep_on(int dev) {
