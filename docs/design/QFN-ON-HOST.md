@@ -161,14 +161,15 @@ switch, measured — not smuggled into Unit 5.
 ## 4. First goal
 
 **Qwen4-35B-A3B on ONE card, everything in VRAM, greedy answers identical to
-today's engine.** That is Unit 1 alone: `QfnEngine::load()` + `bind()` + greedy
-`decode()` through `CudaStep`, `prefill()` over the existing single-token path
-only if needed for the fixed set (Unit 2 owns the pipe — Unit 1's card test uses
-short prompts through the existing serve path shape, and the brief says so
-plainly rather than claiming a pipe it does not have). Greedy-identical means:
-same tokens, same order, on the fixed set (short, 32K, 120K) against
-`serve/qfn_engine.py` driving `saguaro-qfn --serve` today, on one card, all
-weights resident. No draft, no batch, no split, no RAM/SSD tier, no pictures.
+today's engine.** That is Units 1a-1e alone (after 1e): `QfnEngine::load()` +
+`bind()` + greedy `decode()` through `CudaStep`. Unit 1 has no prefill pipe
+(Unit 2 owns it) and `prefill()` stays refused, so Unit 1's G1 is **short
+prompts only**, through the existing serve path shape — plainly, not claiming
+a pipe it does not have. 32K and 120K prompts are Unit 2's G1, after its pipe
+lands. Greedy-identical means: same tokens, same order, on the short-prompt
+fixed set against `serve/qfn_engine.py` driving `saguaro-qfn --serve` today,
+on one card, all weights resident. No draft, no batch, no split, no RAM/SSD
+tier, no pictures.
 
 Then, in order: experts in RAM (Unit 3, with prefill pipe Unit 2 before it —
 the pipe is on the critical path for every later gate), then several cards

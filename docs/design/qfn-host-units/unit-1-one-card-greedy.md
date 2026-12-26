@@ -75,8 +75,9 @@ greedy decode + save/restore need — and that binding is gated by G4 below
 ## Card test owed (manager — after 1e only; 1a-1d owe none)
 
 - **G1** greedy-identical vs `LegacyDriver` (`serve/qfn_engine.py` driving
-  `saguaro-qfn --serve`) on the fixed set: short, 32K, 120K. One card, all
-  weights in VRAM.
+  `saguaro-qfn --serve`) on **short prompts only**. One card, all weights
+  in VRAM. This unit has no prefill pipe (`prefill()` stays refused until
+  Unit 2), so 32K/120K are not Unit 1 gates — they are Unit 2's G1.
 - **G4** save → restart → restore: the reply continues from the restored
   state. Hard gate — G1 alone does not flip the switch.
 - **G3** decode tok/s for one chat within today's band on 1x P40 (sm_61) and
