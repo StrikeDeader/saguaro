@@ -398,6 +398,12 @@ public:
     /// its own.  seq_tail(): those of s now, for the caller to keep with the regions.  Nothing of a call is in flight
     /// on the regions once the call returned and host_settle() was called (read: after a feed, else a step).
     HostLayout host_layout() const;
+    /// What the load allocated for itself on the first GPU and in RAM, bytes: the plan's figures are held against it.
+    struct HostUse {
+        size_t weights = 0, buffers = 0, ring = 0, caches = 0, experts = 0;   // (buffers: a window's and the prompt path's)
+        size_t ram_experts = 0;                                               // the experts copied into RAM
+    };
+    HostUse host_use() const;
     bool seq_attach(int s, const HostState& h, int64_t at, const int32_t* tail, int n, std::string& err);
     int seq_tail(int s, int32_t* out, int cap) const;
     bool host_settle(bool read, std::string& err);

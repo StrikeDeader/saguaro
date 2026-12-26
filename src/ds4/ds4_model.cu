@@ -12533,6 +12533,14 @@ struct Model::Impl {
         h.tail = std::max(0, pk.eg_ngram - 1);
         return h;
     }
+    Model::HostUse host_use() const {
+        Model::HostUse u;
+        const Dev& d = devs[0];
+        u.weights = d.weights, u.buffers = d.scratch + d.prompt, u.caches = d.caches, u.experts = d.experts;
+        if (!chunks.empty() && chunks[0] != nullptr) u.ring = (size_t) chunks[0]->ring_n * chunks[0]->ring_stride;
+        for (size_t b : ram_chunk_bytes) u.ram_experts += b;
+        return u;
+    }
     bool seq_attach(int s, const HostState& h, int64_t at, const int32_t* tail, int n, std::string& err) {
         const HostLayout lay = host_layout();
         bool ok = o.host_state && s >= 0 && s < (int) sqs.size() && L.size() == (size_t) g.nl && h.win.size() == L.size() &&
@@ -30044,6 +30052,7 @@ bool Model::verify_multi(int i, const std::vector<int>& d, float t, float tp, in
     return p_->verify_multi(i, d, t, tp, tk, mp, seed, counter, accepted, next, err);
 }
 HostLayout Model::host_layout() const { return p_->host_layout(); }
+Model::HostUse Model::host_use() const { return p_->host_use(); }
 bool Model::seq_attach(int s, const HostState& h, int64_t at, const int32_t* tail, int n, std::string& err) {
     return p_->seq_attach(s, h, at, tail, n, err);
 }

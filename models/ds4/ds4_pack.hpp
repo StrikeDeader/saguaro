@@ -5,6 +5,7 @@
 #pragma once
 
 #include "ds4/ds4_spec.hpp"
+#include "../../src/ds4/ds4_work_mem.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -21,7 +22,7 @@ namespace saguaro::model::ds4 {
 struct Pack {
     Geometry g;
     std::string arch, format;
-    int window = 0, engram_ngram = 0;
+    int window = 0, engram_ngram = 0, engram_heads = 0, engram_hd = 0;
     int mtp_blocks = 0;               // the DSpark blocks the tensors hold
     uint64_t dense_bytes = 0;         // the trunk's tensors but the routed experts
     uint64_t expert_bytes = 0;        // every routed expert of the trunk
@@ -29,6 +30,7 @@ struct Pack {
     uint64_t mtp_bytes = 0;           // the drafter's blocks, experts included (not loaded on the host yet)
     uint64_t host_bytes = 0;          // the token embedding and the Engram tables: never on the card
     int64_t experts = 0;              // the routed experts counted
+    maya::ds4::WorkGeo work;          // what the engine's own buffers are sized by (ctx: describe_host's)
 };
 
 // "layers.<il>.ffn.experts.<e>.<role>" -> il, e
@@ -63,13 +65,26 @@ inline bool read_pack(const std::string& dir, Pack& p, std::string& err) {
             err = dir + "/engram.bin: unreadable (not DSE1)";
             return false;
         }
-        p.engram_ngram = hdr[2];
+        p.engram_ngram = hdr[2], p.engram_heads = std::max(0, hdr[3]), p.engram_hd = std::max(0, hdr[4]);
     } else if (p.arch != "ernie55") {
         err = dir + "/engram.bin: not found";
         return false;
     }
     const double factor = std::atof(get_str(kv, "rope_scaling.factor", "1").c_str());
     if (factor > 1) p.g.trained_context = (int64_t) ((double) p.g.trained_context * factor);
+
+    {
+        maya::ds4::WorkGeo& w = p.work;
+        auto n = [&](const char* k) { return (size_t) std::max<int64_t>(0, (int64_t) get_num(kv, k)); };
+        w.vocab = n("vocab_size"), w.dim = n("hidden_size"), w.hc = n("hc_mult"), w.heads = n("num_attention_heads");
+        w.hd = n("head_dim"), w.q_lora = n("q_lora_rank"), w.o_lora = n("o_lora_rank"), w.o_groups = n("o_groups");
+        w.ff = n("moe_intermediate_size"), w.win = n("sliding_window"), w.ix_heads = n("index_n_heads");
+        w.ix_hd = n("index_head_dim"), w.ix_topk = n("index_topk"), w.cand_topk = n("candidate_topk_blocks");
+        w.cand_blk = n("candidate_block_size"), w.cand_src = !get_str(kv, "candidate_source_layer_id").empty() &&
+                                                             std::atoi(get_str(kv, "candidate_source_layer_id").c_str()) >= 0;
+        w.eg_layers = p.engram_ngram > 0 ? split_ints(get_str(kv, "engram_layer_ids")).size() : 0;
+        w.eg_cols = (size_t) (std::max(1, p.engram_ngram) - 1) * (size_t) p.engram_heads, w.eg_hd = (size_t) p.engram_hd;
+    }
 
     std::ifstream f(dir + "/tensors.txt");
     if (!f) {
@@ -215,9 +230,35 @@ inline std::vector<StatePart> host_state(const Pack& p, const StateLayout& s, in
     return v;
 }
 
-// The engine's own buffers on the card beside the weights: an estimate until a card run measures them (the engine
-// sizes its experts from the VRAM that is really free, so a miss here moves the plan's words, not its safety).
-inline constexpr uint64_t kWorkEstimate = 1536ull << 20;
+// The engine's own buffers beside the weights, by its own sizes (src/ds4/ds4_work_mem.hpp). The prompt path's rows are
+// lent by the expert slots where the pack is a GGUF; an EXL3 pack's stay allocated, for the largest default chunk.
+struct Work {
+    uint64_t window = 0, chunk = 0, ring = 0, multi = 0, own_kv = 0;   // (own_kv: the load's own small conversation)
+    uint64_t lane = 0;      // the pulls' slots, only on a card that does not hold every expert
+    uint64_t pinned = 0;    // host: the embedding as BF16 rows, two prompt chunks' rows
+    uint64_t card() const { return window + chunk + ring + multi + own_kv; }
+};
+inline constexpr size_t kPlanChunk = 8192;           // (kVlRows: the default chunk of experts read in place)
+inline constexpr int64_t kOwnKvPositions = 4096;     // (ds4_model.cu's kHostScratch)
+
+inline Work work_of(const Pack& p, const StateLayout& s, int64_t ctx, uint64_t vram) {
+    maya::ds4::WorkGeo g = p.work;
+    g.ctx = (size_t) std::max<int64_t>(1, ctx);
+    const bool lends = p.format == "gguf";
+    Work w;
+    w.window = maya::ds4::window_work_bytes(g);
+    w.chunk = maya::ds4::chunk_work_bytes(g, (size_t) vram, lends ? 0 : kPlanChunk);
+    w.ring = maya::ds4::ring_work_bytes((size_t) p.expert_max);
+    w.multi = maya::ds4::multi_work_bytes(g, (size_t) s.ckv_row, (size_t) s.ik_row);
+    w.own_kv = s.rings_bytes;
+    for (const auto& c : s.sources) {
+        const uint64_t rows = (uint64_t) std::min<int64_t>((ctx + c.ratio - 1) / c.ratio, kOwnKvPositions / c.ratio) + 1;
+        w.own_kv += (rows * s.ckv_row + 255) / 256 * 256 + (c.ik ? (rows * s.ik_row + 255) / 256 * 256 : 0);
+    }
+    w.lane = lends ? 16 * ((p.expert_max + 255) / 256 * 256) : 0;
+    w.pinned = (uint64_t) g.vocab * g.dim * 2 + maya::ds4::chunk_pinned_bytes(g, lends ? 4 * kPlanChunk : kPlanChunk);
+    return w;
+}
 
 // What the host is told. A pack that does not read, or a shape not served yet, declares no placement but its reason
 // (Placement::notes): the plan says it, bind() refuses with it.
@@ -252,7 +293,14 @@ inline ModelSpec describe_host(const ModelConfig& cfg) {
     d.role = "every layer";
     d.layers = LayerRange{0, p.g.layers};
     d.weight_bytes = p.dense_bytes;
-    d.work_bytes = kWorkEstimate;
+    uint64_t vram = 0;
+    for (const auto& f : cfg.topology.devices)
+        if (f.id == dev) vram = f.vram_bytes;
+    const Work w = work_of(p, lay, cfg.max_context > 0 ? cfg.max_context : p.g.trained_context, vram);
+    d.work_bytes = w.card();
+    d.host_bytes = w.pinned;
+    d.cache_stream_bytes = w.lane;
+    d.cache_rest_in_ram = true;
     d.cache_slot_bytes = p.expert_max;
     d.cache_slots = p.experts;
     pl.devices.push_back(d);

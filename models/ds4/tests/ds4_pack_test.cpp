@@ -141,6 +141,27 @@ int main(int argc, char** argv) {
     CHECK(s.placement->devices[0].cache_slots == 24 && s.placement->devices[0].cache_slot_bytes == p.expert_max);
     CHECK(s.placement->devices[0].weight_bytes == p.dense_bytes);
 
+    // ---- the engine's own buffers: V4.1-Flash's numbers, each sum's known terms and what they grow with
+    {
+        maya::ds4::WorkGeo g;
+        g.vocab = 129280, g.dim = 5120, g.hc = 4, g.heads = 64, g.hd = 512, g.q_lora = 1280, g.o_lora = 1024, g.o_groups = 8;
+        g.ff = 2304, g.win = 128, g.ix_heads = 32, g.ix_hd = 128, g.ix_topk = 512, g.cand_topk = 2048, g.cand_blk = 8;
+        g.cand_src = true, g.eg_layers = 2, g.eg_cols = 24, g.eg_hd = 256, g.ctx = 1048576;
+        const size_t w1m = maya::ds4::window_work_bytes(g), c1m = maya::ds4::chunk_work_bytes(g, 24ull << 30, 0);
+        const size_t c8k = maya::ds4::chunk_work_bytes(g, 24ull << 30, 8192);
+        CHECK(w1m > 16ull * 1048640 * 4 && w1m < 256ull << 20);          // (the indexer's scores, a row a context long)
+        CHECK(c1m > 32ull * 1048640 * 4 && c1m < 1024ull << 20);
+        CHECK(c8k - c1m > 8192ull * 4 * 5120 * 4);                       // (the streams' rows)
+        CHECK(maya::ds4::chunk_work_bytes(g, 0, 0) < c1m);               // (a small card: the small slabs)
+        g.ctx = 131072;
+        CHECK(maya::ds4::window_work_bytes(g) < w1m);
+        CHECK(maya::ds4::ring_work_bytes(11u << 20) == 36ull * (11u << 20) && maya::ds4::ring_work_bytes(0) == 0);
+        CHECK(maya::ds4::ring_work_bytes(300u << 20) == 4ull * (300u << 20));
+        const ds4::Work w = ds4::work_of(p, l, 1048576, 0);
+        CHECK(s.placement->devices[0].work_bytes == w.card() && s.placement->devices[0].host_bytes == w.pinned);
+        CHECK(s.placement->devices[0].cache_rest_in_ram);
+    }
+
     // ---- what is not served says so
     const std::string bad = root + "/bad";
     refuses(bad, {}, "one card", {0, 1});
