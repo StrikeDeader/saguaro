@@ -3887,6 +3887,8 @@ endif()
 # saguaro-qfn (the strata target's OUTPUT_NAME - no renaming), libsaguaro_kq.so + libsaguaro_kq_tab.so (one set, loaded
 # from the binary's folder).
 option(SAGUARO_QFN "Build the QFN engine (engines/qfn) as saguaro-qfn" OFF)
+# QFN inside saguaro-model (models/qfn/qfn_host.hpp).  Off: every saguaro-model build would compile the QFN engine.
+option(SAGUARO_QFN_HOST "Link the QFN engine into saguaro-model (needs SAGUARO_QFN; served with SAGUARO_QFN_HOST=1 set)" OFF)
 set(SAGUARO_QFN_GGML_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp" CACHE PATH "the llama.cpp checkout engines/qfn takes ggml from")
 set(SAGUARO_QFN_ISA_FLOOR "" CACHE STRING "CPU floor for an all-pre-Turing engines/qfn build: empty (this host), avx or none (issue #1: the setup names it on an AVX1-only PC)")
 if(SAGUARO_QFN)
@@ -4036,6 +4038,11 @@ elseif(SAGUARO_QFN AND MAYA_ENABLE_HIP)
   #  integrated chip stayed visible to every start - 1.3.11 hip-hide-igpu.  engines/qfn builds its own as
   #  strata-device-qfn -> qfn/strata-device, since the top project's strata-device is another tool in build/)
   add_custom_target(saguaro-qfn DEPENDS strata strata-device-qfn)
+endif()
+
+if(TARGET saguaro_qfn_host)
+  target_link_libraries(saguaro-model PRIVATE saguaro_qfn_host)
+  target_compile_definitions(saguaro-model PRIVATE SAGUARO_QFN_HOST_ENGINE=1)
 endif()
 
 # the glm-dsa (GLM-5.3) sources and tests, kept in their own file
