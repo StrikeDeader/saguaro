@@ -1169,16 +1169,18 @@ class HostFakeCardsTest(unittest.TestCase):
                 self.assertIn("CUDA_VISIBLE_DEVICES=0,1", msg)
             finally:
                 del os.environ["CUDA_VISIBLE_DEVICES"]
-            # --plan says the same on its stderr; the verdict is still the JSON the check reads (rc 0, invalid:
-            # the card's room is 0) - never the SHORT lines
-            args = [FAKE, "--pack", FAKE_PACK, "--devices", "0,2", "--numa", "0,0", "--p2p", "0-1", "--parallel", "2",
-                    "--max-context", "4096", "--plan", "--json"]
+            # --plan says the same on its stderr and exits 1: no answer about a card that is not there, so no
+            # verdict on stdout - and never the SHORT lines
             env = dict(os.environ, MODEL_HOST_TEST_FAKE_CARDS="2", MODEL_HOST_TEST_FAKE_MIB="1024")
-            out = subprocess.run(args, capture_output=True, text=True, env=env, timeout=120)
-            self.assertEqual(out.returncode, 0, out.stderr)
-            self.assertFalse(json.loads(out.stdout)["valid"])
-            self.assertIn("card 2 is not visible", out.stderr)
-            self.assertNotIn("SHORT", out.stderr)
+            for pack in (FAKE_PACK, os.environ.get("MODEL_HOST_TEST_GLM_PACK")):
+                if not pack:
+                    continue
+                args = [FAKE, "--pack", pack, "--devices", "0,2", "--numa", "0,0", "--p2p", "0-1", "--parallel", "2",
+                        "--max-context", "4096", "--plan", "--json"]
+                out = subprocess.run(args, capture_output=True, text=True, env=env, timeout=120)
+                self.assertEqual((out.returncode, out.stdout), (1, ""), out.stderr)
+                self.assertEqual(out.stderr, "saguaro-model: card 2 is not visible to this process: the machine has no "
+                                             "such card\n")
         finally:
             os.environ.update(held)
 
