@@ -3015,4 +3015,12 @@ uint64_t NcModel::take_back(int dev, uint64_t bytes) {
     return took;
 }
 
+// the give-way table's rank 5 (expert_ram_tier): the RAM tier's copies leave, coldest first (NcExperts::give_ram;
+// the experts fall to the file tier, a read re-stages them).  The RAM tier is global - no card.  step_tails() first:
+// a step's lane reads the RAM tier's copies outside NcExperts' lock (host_rows), so none may be under way.
+uint64_t NcModel::give_ram(uint64_t bytes) {
+    step_tails();
+    return experts_ ? experts_->give_ram((size_t) bytes) : 0;
+}
+
 }  // namespace nemochonk::model

@@ -207,6 +207,7 @@ public:
     void set_stop_flag(const std::atomic<bool>* flag) override { stop_flag_ = flag; }
     uint64_t give_way(int dev, uint64_t bytes) override;
     uint64_t take_back(int dev, uint64_t bytes) override;
+    uint64_t give_ram(uint64_t bytes) override;   // the table's rank 5: the expert RAM tier, coldest first
     int64_t stream_cap(int dev) const;   // a layer's streamed misses a step at most on `dev` (-1: any)
     // the seams of a pass, named as the goldens name them (attn_norm-<b>, mixer_out-<b>, ffn_out-<b>, l_out-<b>,
     // result_norm): the debugging entry G2's bisection uses; pointers are the backend's, n floats

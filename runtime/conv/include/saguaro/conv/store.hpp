@@ -217,6 +217,12 @@ public:
     bool save(Record& r, std::string& err);
     void wait_io();   // every save and fetch under way ended
     void drop(Record& r);
+    // The give-way table's rank 1 (saved_ram_copies, MEM-7 / LIFE-11): the RAM copies of conversations whose disk
+    // copy is clean - parked, file current - leave for the file tier, coldest (least recently used) first; the
+    // conversation reads back from its file.  The bytes freed.  A record being saved (its memory is lent to the
+    // writer), a busy, a root, a leaving or a dirty record never gives: a copy leaves only once its file is
+    // complete.  0: no session dir, or nothing clean to give.
+    size_t give_saved_copies(size_t want);
     // The conversation `prompt` continues leaves for another engine on this machine: its file written unless current,
     // the record forgotten, the file left in place. The answer is in take_sent() (at once, or after a service()).
     void send_out(std::span<const int32_t> prompt, int64_t id);
