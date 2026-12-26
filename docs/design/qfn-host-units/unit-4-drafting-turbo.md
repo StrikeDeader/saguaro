@@ -8,8 +8,8 @@ manager's. Parallel-safe with Units 2 and 3.
 ## Goal
 
 Drafting as the host does it: `Model::drafter()` (DRAFT-3) for the MTP head
-and the suffix/ngram drafter, host-verified through `StepOut.q_window`
-(`include/saguaro/model/model.hpp:351-360`). Turbo's `drop`/`skip` pass
+and the suffix/ngram drafter, host-verified through `DraftOut::q_window`
+(`include/saguaro/model/model.hpp:355-360`). Turbo's `drop`/`skip` pass
 through as per-request options. dflash2 is **not** ported — it is refused for
 Qwen4 (`generate.cpp:2765-2770`).
 
