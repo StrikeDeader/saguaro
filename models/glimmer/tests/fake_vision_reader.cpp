@@ -11,13 +11,17 @@
 // The answer is one SVE1 record per picture (4 tokens on a 2 x 2 grid, width 8); record i's row t's column
 // j is (float)(i * 1000 + t * 10 + j), so the test checks the rows exactly.
 // Test hooks: a blob whose content starts with "DIE" ends the program before it answers (a program that
-// dies mid-encode); a blob that is not IMG1 is refused with words (the program's ERR line).
+// dies mid-encode); a blob that is not IMG1 is refused with words (the program's ERR line); an ENC whose
+// blob carries a "<blob>.hold" file holds the encode until the file goes (the review's F1 regression -
+// the tower's lock is across the hold, which is the shape that froze the loop thread).
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -71,6 +75,15 @@ bool write_sve1(const std::string& path, int count) {
     return true;
 }
 
+bool file_exists(const std::string& path) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f) {
+        std::fclose(f);
+        return true;
+    }
+    return false;
+}
+
 // "ENC <blob> <out>": the quoted form first (the tower's), else the last-space rule (a hand call)
 bool parse_enc(const std::string& line, std::string& blob, std::string& out) {
     if (line.rfind("ENC ", 0) != 0) return false;
@@ -118,6 +131,22 @@ int main(int argc, char** argv) {
             std::printf("ERR expected: ENC \"<blob>\" \"<out>\"\n");
             std::fflush(stdout);
             continue;
+        }
+        // (gl-pictures-141 review F1's regression) the hold: a "<blob>.hold" file's presence holds this
+        // encode - the fake says it holds ("<blob>.held"), waits for the file to go (up to 10 s), then
+        // answers the ENC as usual.  The tower's encode holds its lock across this wait (glm_tower.cpp's
+        // encode takes mu_ and reads the answer with it held), which is the shape F1 froze the loop thread
+        // in: the test watches what set_gpu does meanwhile - it must return without the encode ending.
+        const std::string hold_file = blob + ".hold";
+        if (file_exists(hold_file)) {
+            std::FILE* mf = std::fopen((blob + ".held").c_str(), "wb");
+            if (mf) {
+                std::fputs("1", mf);
+                std::fclose(mf);
+            }
+            for (int i = 0; i < 1000 && file_exists(hold_file); ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            std::remove((blob + ".held").c_str());
         }
         if (blob_is_die(blob)) {
             std::fflush(stdout);

@@ -61,11 +61,14 @@ saguaro::model::vision::PlacePlan GlimmerTower::place(const saguaro::model::visi
 }
 
 void GlimmerTower::set_gpu(bool gpu) {
-    // Only recorded here: the restart is the encoder thread's, at the next encode (ensure_running starts
-    // the program at the told backend when the running one is at the other), so the sched thread never
-    // blocks on a program start.
-    std::lock_guard lk(mu_);
-    want_gpu_ = gpu;
+    // Only recorded here - and lock-free (the review's F1): pic_place calls this on the loop thread at
+    // every picture admission, while the encoder thread's encode holds mu_ across its readline; a lock
+    // here would freeze the whole host - every conversation's reads, decodes and cancels - for the rest
+    // of an in-flight encode (15-20 s on the CPU per R1's own estimate).  The per-encode semantics hold:
+    // encode N read the flag at its start (ensure_running, under mu_), and encode N+1 reads what this
+    // encode's place set when it starts.  The restart stays the encoder thread's, so the loop never
+    // blocks on a program start either.
+    want_gpu_.store(gpu);
 }
 
 bool GlimmerTower::on_gpu() const {

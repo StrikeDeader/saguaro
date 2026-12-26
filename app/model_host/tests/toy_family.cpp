@@ -302,10 +302,12 @@ public:
     }
 
     sm::spec::ModelDrafter* drafter() override { return &drafter_; }
-    sm::vision::Tower* tower() override { return tower_.get(); }   // (host-pictures-141: null without "pic")
+    // (host-pictures-141: null without "pic"; gl-pictures-141 review F1: the test's tower when it swapped one in)
+    sm::vision::Tower* tower() override { return tower_override_ ? tower_override_ : tower_.get(); }
 
     int prefills = 0, steps = 0, max_rows = 0;
     std::vector<PicSeen> pic_log;   // every prefill that carried pictures (host-pictures-141)
+    sm::vision::Tower* tower_override_ = nullptr;   // (review F1) the test's tower (not owned): set_tower()
 
 private:
     ToyDrafter drafter_;
@@ -319,6 +321,10 @@ private:
 
 std::vector<PicSeen>& pic_log_of(sm::Model& m) {
     return dynamic_cast<ToyModel&>(m).pic_log;
+}
+
+void set_tower(sm::Model& m, sm::vision::Tower* t) {
+    dynamic_cast<ToyModel&>(m).tower_override_ = t;
 }
 
 namespace {

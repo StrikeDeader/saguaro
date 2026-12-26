@@ -106,6 +106,12 @@ struct PicSeen {
 SyntheticTower* synth_tower(saguaro::model::Model& m);
 // The model's prefill picture log (host-pictures-141: every prefill that carried pictures).
 std::vector<PicSeen>& pic_log_of(saguaro::model::Model& m);
+// (gl-pictures-141 review F1) the tower the model hands out: the tests swap the family's synthetic tower
+// for one of their own (the test owns it - the model does not), so the loop's picture step runs under a
+// real family seat adapter (GlimmerTower over the fake program - the toy's own set_gpu is a lock-free
+// store, so only a real tower holds the shape the review's F1 froze the loop thread in).  The loop holds
+// the tower at construction: swap before building the HostLoop.  nullptr: the family's own (the default).
+void set_tower(saguaro::model::Model& m, saguaro::model::vision::Tower* t);
 
 // Failure injection (the tests'): decode call number `fail_at` (1-based; 0: never) fails; with `lose` it also
 // sets `lost` - a sticky device error the test's memory then reports on every copy.

@@ -11,6 +11,7 @@
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/sched/host_loop.hpp"
 #include "toy_family.hpp"
+#include "glimmer/vision/glm_tower.hpp"   // (gl-pictures-141 review F1) the real seat adapter under the loop
 
 #include <chrono>
 #include <cstdio>
@@ -33,6 +34,10 @@
 
 namespace sm = saguaro::model;
 using namespace saguaro;
+
+#ifndef FAKE_VISION_READER
+#error "FAKE_VISION_READER must name the fake program's path (the CMake target's file)"
+#endif
 
 namespace {
 
@@ -71,8 +76,10 @@ struct Rig {
     std::unique_ptr<conv::Store> store;
     Rec ev;
     std::unique_ptr<sched::HostLoop> loop;
+    // (gl-pictures-141 review F1) `custom`: the tower the model hands out in place of the family's
+    // synthetic one (the caller owns it; the loop holds it at construction - the swap happens here)
     Rig(bool device, const std::string& pack, int rows = 2, int draft = 0, int resident = 4, int keep = 64,
-        std::string dir = "", int chunk = 7) {
+        std::string dir = "", int chunk = 7, sm::vision::Tower* custom = nullptr) {
         mem = device ? std::unique_ptr<mem::PartMemory>(mem::make_device_part_memory())
                      : std::unique_ptr<mem::PartMemory>(mem::make_host_part_memory());
         sm::ModelConfig cfg;
@@ -80,6 +87,7 @@ struct Rig {
         spec = toy::describe(cfg);
         model = toy::make(cfg);
         model->bind({});
+        if (custom) toy::set_tower(*model, custom);
         conv::StoreConfig sc;
         sc.initial_cells = 16;
         sc.max_cells = toy::kContext;
@@ -166,6 +174,25 @@ Pic solid(int64_t start, int v) {
     p.height = 2;
     p.rgb.assign(2 * 2 * 3, (uint8_t) v);
     return p;
+}
+
+// (gl-pictures-141 review F1) the tower-under-the-loop case's own small files (the fake mmproj, the
+// encode's hold gate)
+void write_file(const std::string& path, const char* what) {
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (f) {
+        std::fwrite(what, 1, std::strlen(what), f);
+        std::fclose(f);
+    }
+}
+
+bool file_exists(const std::string& path) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f) {
+        std::fclose(f);
+        return true;
+    }
+    return false;
 }
 
 std::string tmp_name(const char* tag) {
@@ -668,6 +695,72 @@ void cases(bool device) {
         CHECK(r.ev.s[0].toks == toy::toy_greedy(prompt, 5));
         CHECK(own->tier == conv::Tier::device);   // the room went back when the encode landed
         std::filesystem::remove(blob);
+    }
+
+    {   // (gl-pictures-141 review F1) two picture requests with the first's encode gate-held: the second's
+        // admission must not delay the loop - a text row keeps decoding while the encode is held.  The tower
+        // here is the family's seat adapter (GlimmerTower) over the fake program, not the toy's synthetic
+        // one: the toy's set_gpu is a lock-free store (toy_family.hpp), so only the real tower holds the
+        // shape F1 froze the loop thread in - the loop's set_gpu waiting on the encoder's lock for the rest
+        // of an in-flight encode.  The fix: want_gpu_ is atomic and the store lock-free, so the admission
+        // runs through and the loop keeps stepping (the review's scenario, both seats).
+        const std::string mmproj = tmp_name("f1-mm");
+        write_file(mmproj, "not a real mmproj - the fake never reads it");
+        glimmer::vision::GlimmerTower::Config tc;
+        tc.exe = FAKE_VISION_READER;
+        tc.mmproj = mmproj;
+        tc.n_embd = 8;   // the fake's READY width is the toy's embedding width
+        glimmer::vision::GlimmerTower tower(tc);
+        Rig r(device, "toy-pic", 3, 0, 4, 64, "", 7, &tower);   // slot 0 the held picture, 1 the text, 2 the second
+        const std::string blobA = tmp_name("f1-a");
+        write_img1(blobA, {solid(8, 71)});
+        const std::string holdA = blobA + ".hold";
+        write_file(holdA, "1");
+        const auto promptA = pic_prompt(prompt_of(81, 8), 4, prompt_of(82, 4));
+        r.submit(0, promptA, 5, blobA);
+        const auto text = prompt_of(83, 20);
+        r.submit(1, text, 3);
+        // step until the fake holds A's encode (its marker): the tower's lock is across the encode now
+        bool held = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!file_exists(blobA + ".held") && std::chrono::steady_clock::now() < deadline) {
+            r.loop->step();
+            std::this_thread::yield();
+        }
+        held = file_exists(blobA + ".held");
+        CHECK(held);
+        // the second picture request: admitted while A's encode runs - its pic_place's set_gpu must return
+        // without waiting (F1: with the lock the loop froze here for the rest of A's encode)
+        const std::string blobB = tmp_name("f1-b");
+        write_img1(blobB, {solid(8, 72)});
+        const auto promptB = pic_prompt(prompt_of(84, 8), 4, prompt_of(85, 4));
+        r.submit(2, promptB, 5, blobB);
+        const auto t0 = std::chrono::steady_clock::now();
+        bool text_ran = false;
+        for (int i = 0; i < 20000; ++i) {
+            r.loop->step();
+            if (r.ev.s[1].toks.size() >= 3) {
+                text_ran = true;
+                break;
+            }
+        }
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(text_ran);
+        CHECK(secs < 3.0);   // the loop kept stepping while the encode was held (F1)
+        CHECK(file_exists(holdA));   // and the encode was still held at that moment
+        // release and finish: both pictures answer, the text answered above
+        std::remove(holdA.c_str());
+        r.run();
+        CHECK(r.ev.s[0].error.empty());
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(promptA, 5));
+        CHECK(r.ev.s[1].toks == toy::toy_greedy(text, 3));
+        CHECK(r.ev.s[2].error.empty());
+        CHECK(r.ev.s[2].toks == toy::toy_greedy(promptB, 5));
+        std::remove(blobA.c_str());
+        std::remove(blobB.c_str());
+        std::remove(holdA.c_str());
+        std::remove((blobA + ".held").c_str());
+        std::remove(mmproj.c_str());
     }
 
     {   // a cancel while its encode is held: the request ends, the host goes on

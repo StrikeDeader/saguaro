@@ -28,6 +28,7 @@
 
 #include "saguaro/model/model.hpp"
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -76,10 +77,13 @@ public:
     // plan guaranteed - the two agree within the plan's band (kVisionLoanEstimate is that band's figure).
     saguaro::model::vision::PlacePlan place(const saguaro::model::vision::PlaceFacts& f) const override;
 
-    // (gl-pictures-141 step 5) The backend the loop tells this tower's next encode to run at.  Only
-    // recorded here - the restart is the encoder thread's, at the next encode (ensure_running starts the
-    // program at the told backend when the running one is at the other), so the sched thread never blocks
-    // on a program start.
+    // (gl-pictures-141 step 5) The backend the loop tells this tower's next encode to run at.  Recorded
+    // here lock-free (the review's F1: pic_place calls this on the loop thread at every picture admission,
+    // while the encoder thread's encode holds mu_ across its readline - a lock here would freeze the whole
+    // host for the rest of an in-flight encode), so the sched thread never blocks here, and the restart is
+    // the encoder thread's, at the next encode (ensure_running starts the program at the told backend when
+    // the running one is at the other), so it never blocks on a program start either.  The per-encode
+    // semantics hold: encode N read the flag at its start; encode N+1 reads what this encode's place set.
     void set_gpu(bool gpu) override;
 
 private:
@@ -87,12 +91,15 @@ private:
     void stop_locked();                      // QUIT + reap (mu_ held)
 
     Config cfg_;
-    mutable std::mutex mu_;   // encode (the encoder thread) vs ~GlimmerTower (the host's thread)
+    // (the review's F1) mu_ guards the program's lifecycle - encode (the encoder thread) vs ~GlimmerTower
+    // (the host's thread) - and nothing else: want_gpu_ is atomic, so set_gpu (the loop thread, at every
+    // picture admission) stores it lock-free instead of waiting here for an in-flight encode to end.
+    mutable std::mutex mu_;
     std::unique_ptr<VisionProc> proc_;
     bool started_ = false;
     bool on_gpu_ = false;
-    bool want_gpu_ = false;     // (step 5) the backend the next encode's program starts at
-    bool running_gpu_ = false;  // (step 5) the backend the running program has
+    std::atomic<bool> want_gpu_{false};   // (step 5) the backend the next encode's program starts at
+    bool running_gpu_ = false;            // (step 5) the backend the running program has
 };
 
 }  // namespace glimmer::vision

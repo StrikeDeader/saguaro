@@ -12,12 +12,15 @@
 #include "glimmer/glm_place.hpp"   // kVisionLoanEstimate: the loan the planner counts (the tower's peak is pinned against it)
 #include "glimmer/vision/glm_vision.hpp"   // sve1_read, Limits
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace glimmer::vision;
@@ -56,6 +59,15 @@ void write_file(const std::string& path, const void* data, size_t bytes) {
     if (f == nullptr) return;
     if (bytes && std::fwrite(data, 1, bytes, f) != bytes) CHECK(false, "short write to %s", path.c_str());
     std::fclose(f);
+}
+
+bool file_exists(const std::string& path) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f) {
+        std::fclose(f);
+        return true;
+    }
+    return false;
 }
 
 // an IMG1 blob of `n` pictures of the same size (serve/img1.py's layout, written by hand here -
@@ -256,6 +268,46 @@ int main() {
         t.set_gpu(false);
         CHECK(t.encode(make_blob(1, 4, 4, 10), tmp_path("out-cpu"), err), "the CPU-told encode runs: %s", err.c_str());
         CHECK(!t.on_gpu(), "and the program restarted at the other backend (Q9's per-encode place)");
+    }
+
+    // ---- (gl-pictures-141 review F1) set_gpu never waits for an in-flight encode -------------------------------
+    // pic_place calls set_gpu on the loop thread at every picture admission, while the encoder thread's
+    // encode holds the tower's lock across its readline (the fake holds this one on its .hold file): the
+    // store must return without it - a second picture admitted while an encode is in flight must not
+    // freeze the host for the rest of that encode (the review's F1; want_gpu_ is atomic, the store is
+    // lock-free).  The per-encode semantics hold: the in-flight encode read the flag at its start, and
+    // the next encode starts at what the admission set meanwhile.
+    {
+        GlimmerTower t(base_cfg(mmproj));
+        const std::string blob = make_blob(1, 4, 4, 11);
+        const std::string holdf = blob + ".hold";
+        write_file(holdf, "1", 1);
+        const std::string out = tmp_path("out-hold");
+        std::string err;
+        std::atomic<bool> enc_done{false};
+        bool enc_ok = false;
+        std::thread enc_thread([&] { enc_ok = t.encode(blob, out, err); enc_done.store(true); });
+        // the fake holds the encode (its marker): the tower's lock is across the encode's readline now
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!file_exists(blob + ".held") && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(file_exists(blob + ".held"), "the fake held the encode (the tower's lock across it)");
+        const auto t0 = std::chrono::steady_clock::now();
+        t.set_gpu(true);   // the loop thread's call at a second picture's admission
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(ms < 500.0, "set_gpu returned in %.1f ms - it must not wait for the in-flight encode", ms);
+        CHECK(!enc_done.load(), "the encode is still in flight (the hold still up)");
+        std::remove(holdf.c_str());   // release
+        enc_thread.join();
+        CHECK(enc_ok, "the held encode answered once released: %s", err.c_str());
+        CHECK(!t.on_gpu(),
+              "the in-flight encode ran where it was told at its start (the mid-encode store does not move it)");
+        // the next encode starts at what the admission set meanwhile (Q9's per-encode place)
+        CHECK(t.encode(make_blob(1, 4, 4, 12), tmp_path("out-hold2"), err), "the next encode runs: %s", err.c_str());
+        CHECK(t.on_gpu(), "and it started fresh at the backend the admission told (a program at the other "
+                          "backend is started fresh)");
+        std::remove(holdf.c_str());
+        std::remove((blob + ".held").c_str());
     }
 
     for (const std::string& p : g_paths) std::remove(p.c_str());
