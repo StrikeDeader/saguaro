@@ -44,6 +44,7 @@
 // everything here that changes or frees that memory stops the write first (claim).
 #pragma once
 
+#include "saguaro/config/tuning_table_generated.hpp"
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/conv/session_io.hpp"
 #include "saguaro/model/model.hpp"
@@ -65,7 +66,8 @@ const char* tier_name(Tier t);
 struct StoreConfig {
     int64_t initial_cells = 4096;  // a new conversation's per-cell capacity (grown by doubling, ARCH 5.6's elastic)
     int64_t max_cells = 0;         // the context: no part grows past it (0: initial_cells)
-    int resident = 4;              // conversations kept on the device tier; an idle one past it parks (LRU)
+    int resident = 4;              // conversations kept on the device tier; an idle one past it parks (LRU, or
+                                   // the recent split when recent_split is on)
     int keep = 64;                 // conversations kept at all (conv_identity.hpp's kMaxRecords); past it the
                                    // LRU idle one is saved (with a session dir) or dropped
     std::string dir;               // the session dir (empty: no files)
@@ -87,8 +89,8 @@ struct StoreConfig {
     // room (the family's expert cache gives way).  `conv` is the allocating record's id (0: none). Empty: none.
     std::function<void(int dev, size_t bytes, bool failed, uint64_t conv)> make_room;
     // The host's state budget per card (F5): how far `bytes` more on `dev` would run past what the plan left the
-    // conversations there (0: within it). Past it the idle device conversations park first (least recent first),
-    // then make_room. Empty: no budget (only a refused allocation parks).
+    // conversations there (0: within it). Past it the idle device conversations park first (idle_device_pick's
+    // order), then make_room. Empty: no budget (only a refused allocation parks).
     std::function<uint64_t(int dev, size_t bytes)> shortfall;
     size_t card_floor = 0;         // bytes a card keeps free past the conversations: the kernels' own allocations
     int booked_rows = 0;           // the conversations whose fixed parts the plan booked with the load; more of them
@@ -98,6 +100,15 @@ struct StoreConfig {
     uint64_t keep_bytes = 0;
     int savers = 1;                // engines that may write their exit saves to this disk at the same time: each allows
                                    // itself the time of all of them
+    // SAGUARO_HOST_RECENT_S (host_main reads it; off by default): the idle pass parks a conversation whose
+    // turn ended more than `recent_s` ago (rank 3, idle_vram_old) before one whose turn ended within it
+    // (rank 6, idle_vram_recent - an agent between tool calls), least recently used (`stamp`) inside each
+    // group. Off: the plain LRU by `stamp`, as before. The bar is strict - a turn ended exactly `recent_s`
+    // ago is still recent - and a record with no turn-end stamp is recent: no turn has ended for it yet.
+    bool recent_split = false;
+    double recent_s = config::kRecentS;   // the compiled value (tuning_table_generated.hpp); the host may set it
+    std::function<std::chrono::steady_clock::time_point()> clock;   // tests: the "now" the recent split reads
+                                                                     // (empty: steady_clock::now())
 };
 
 struct Record {
@@ -132,7 +143,8 @@ struct Record {
     std::shared_ptr<std::pair<Record, std::vector<std::vector<uint8_t>>>> fetched;   // ... into here
     std::string fetch_err;           // file tier: why the last read failed
     bool dirty = false;              // the state changed since `file` was written (a save writes it anew)
-    std::chrono::steady_clock::time_point idle_at{};   // its last turn's end (the turn save's clock)
+    std::chrono::steady_clock::time_point idle_at{};   // its last turn's end (the turn save's clock; the epoch
+                                                        // until a turn first ends: no turn-end stamp yet)
 };
 
 struct Match {
@@ -253,7 +265,10 @@ private:
     void* dev_alloc(int dev, size_t bytes, const Record* self, bool fixed = false);
     void* card_take(int dev, size_t bytes);
     uint64_t fixed_past(int dev, uint64_t more) const;
-    Record* lru_idle_device(const Record* self) const;
+    // The next idle device record to park (never `self`, never busy): with recent_split on, old (turn ended
+    // more than recent_s ago) before recent, least recently used inside a group, and never saving or fetching;
+    // off, the least recently used (smallest stamp), as before - the save/fetch exclusion is part of the split.
+    Record* idle_device_pick(const Record* self) const;
     bool park_for_room(const Record* self);
     bool windowed(size_t i) const;
     bool host_reserve(Record& r, size_t i, int64_t cells, std::string& err);

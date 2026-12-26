@@ -216,19 +216,33 @@ Match Store::match(std::span<const int32_t> prompt, int64_t hint, std::span<cons
     return best;
 }
 
-// A card allocation within the host's budget (F5, book as used): past it the idle device conversations park, least
-// recently used first (never `self`, the one allocating) - --resident may keep more of them on the cards than the
-// plan's rows - and what is still short the host's make_room gives (the family's expert cache). A card that refuses
-// anyway gets make_room once more, then the same parking, retried after each.
-Record* Store::lru_idle_device(const Record* self) const {
+// A card allocation within the host's budget (F5, book as used): past it the idle device conversations park, in
+// idle_device_pick's order (never `self`, the one allocating) - --resident may keep more of them on the cards than
+// the plan's rows - and what is still short the host's make_room gives (the family's expert cache). A card that
+// refuses anyway gets make_room once more, then the same parking, retried after each.
+Record* Store::idle_device_pick(const Record* self) const {
+    const auto now = cfg_.clock ? cfg_.clock() : std::chrono::steady_clock::now();
+    auto old = [&](const Record* x) {
+        return cfg_.recent_split && x->idle_at != std::chrono::steady_clock::time_point{} &&
+               std::chrono::duration<double>(now - x->idle_at).count() > cfg_.recent_s;
+    };
+    auto better = [&](const Record* x, const Record* v) {
+        if (!cfg_.recent_split) return x->stamp < v->stamp;
+        if (old(x) != old(v)) return old(x);   // old (rank 3) before recent (rank 6)
+        return x->stamp < v->stamp;   // inside a group: the least recently used, as before
+    };
     Record* v = nullptr;
-    for (Record* x : recs_)
-        if (x != self && !x->busy && x->tier == Tier::device && (!v || x->stamp < v->stamp)) v = x;
+    for (Record* x : recs_) {
+        // Off: only `busy` excludes, exactly as lru_idle_device did before the split. The save/fetch
+        // exclusion is part of the split, so the switch off changes nothing.
+        if (x == self || x->busy || x->tier != Tier::device || (cfg_.recent_split && (x->save || x->fetch))) continue;
+        if (!v || better(x, v)) v = x;
+    }
     return v;
 }
 
 bool Store::park_for_room(const Record* self) {
-    Record* v = lru_idle_device(self);
+    Record* v = idle_device_pick(self);
     if (!v) return false;
     std::string err;
     if (!park(*v, err)) drop(*v);
@@ -1187,20 +1201,18 @@ void Store::drop(Record& r) {
 
 void Store::settle() {
     // each limit says so once a pass, and only when something goes for it
-    auto lru_idle = [&](Tier t) -> Record* {
-        Record* v = nullptr;
-        for (Record* r : recs_)
-            if (!r->busy && r->tier == t && (!v || r->stamp < v->stamp)) v = r;
-        return v;
-    };
     bool said = false;
     for (;;) {
         int dev = 0;
         for (Record* r : recs_) dev += r->tier == Tier::device;
         if (dev <= cfg_.resident) break;
-        Record* v = lru_idle(Tier::device);
+        Record* v = idle_device_pick(nullptr);
         if (!v) break;
-        if (!said)
+        if (!said && cfg_.recent_split)
+            // with the split on the pick is old-before-recent, not necessarily the stamp LRU
+            std::fprintf(stderr, "[host] conv: %d conversations on the card, %d at most: a chat goes to RAM\n",
+                         dev, cfg_.resident);
+        else if (!said)
             std::fprintf(stderr, "[host] conv: %d conversations on the card, %d at most: the least recently used goes to RAM\n",
                          dev, cfg_.resident);
         said = true;
