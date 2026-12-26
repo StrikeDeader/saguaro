@@ -23352,7 +23352,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 metal_give_why = why;
                 if (vram_reclaim(0, keep, false) != 0) return 0;   // (memory is not short: an unsaved one stays)
                 (void) saguaro::mem::mac_task_memory(m1);
-                return m0.footprint > m1.footprint ? m0.footprint - m1.footprint : 0;
+                return m0.footprint > m1.footprint ? m0.footprint - m1.footprint : 1;   // (it gave; something else grew)
             };
             udrain = std::make_unique<saguaro::mem::UnifiedGiveDrain>(std::move(dop));
         }

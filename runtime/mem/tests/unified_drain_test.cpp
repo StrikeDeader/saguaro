@@ -988,6 +988,48 @@ int main() {
         run(401000, 460000);
         check(seat.arena.retired() == 0, "the warn is over: the arena is back at its size");
     }
+    // ---- a warn that giving does not end (another program's): the waits double, and conversations that come back are not
+    // put away again and again --------------------------------------------------------------------------------------------
+    {
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        seat.arm_ops({}, 64 * M, true);
+        seat.arena.fill(12);
+        (void) seat.drain->run(PressureRequest{Where::unified, 0, 6 * M, false});
+        seat.running_now = true;
+        seat.pct_now = 21;
+        std::vector<double> gave;
+        auto run = [&](double from, double to) {
+            for (double t = from; t <= to; t += 1000) {
+                if (seat.idle_kv.empty()) {   // it is back at once
+                    void* p = nullptr;
+                    check(gf::malloc_device(&p, 2 * M) == gf::kSuccess, "a conversation came back");
+                    seat.idle_kv.push_back(p);
+                }
+                const auto n = seat.drain->kv_yields();
+                seat.tick(t);
+                if (seat.drain->kv_yields() != n) gave.push_back(t);
+            }
+        };
+        seat.level_now = 1;
+        run(0, 700000);
+        check(gave == std::vector<double>({60000, 80000, 120000, 200000, 360000, 520000, 680000}),
+              "20, 40, 80, then every 160 s");
+        gave.clear();
+        seat.level_now = 0;
+        run(701000, 710000);
+        seat.level_now = 1;
+        run(711000, 880000);
+        check(gave == std::vector<double>({871000}), "it ended for a moment and is back: the long wait stays");
+        gave.clear();
+        seat.level_now = 0;
+        run(881000, 1190000);
+        seat.level_now = 1;
+        run(1191000, 1280000);
+        check(gave == std::vector<double>({1251000, 1271000}), "five minutes without a warn: the waits start over");
+        for (void* p : seat.idle_kv) gf::free_device(p);
+        seat.idle_kv.clear();
+    }
     for (const int level : {1, 2}) {   // nobody answers beside it, or macOS is critical: not this rule's
         gf::configure(mac_shape());
         Seat seat(3 * M);
