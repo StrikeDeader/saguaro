@@ -5,7 +5,9 @@ the image is built only when missing, docker run carries no --gpus (the cards se
 target and the CPU tests' -k 0 log each print their first error line, a target the configure does not have is a
 NOTE and not a failure, --keep keeps the build folders, and the generated container script is valid bash.
 gate-disk-full-142: both room checks (docker's data folder for the image, the checkout's filesystem for the
-build folders) skip with the figures before anything is built when a disk is short.
+build folders) skip with the figures before anything is built when a disk is short; a no-space failure says
+"disk full at <path>"; and the image this run builds is removed at its end - also after a failure or an
+interrupt - unless it was there before.
 
     python -m unittest tools.test_old_compiler_check -v
 """
@@ -15,9 +17,11 @@ import contextlib
 import io
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -51,6 +55,9 @@ case "$1" in
     exit 0 ;;
   build)
     if [ -f "{SCRATCH / 'fake-build-disk-full'}" ]; then echo "docker: Error response from daemon: no space left on device"; exit 1; fi
+    exit 0 ;;
+  rmi)
+    if [ -f "{SCRATCH / 'fake-rmi-fail'}" ]; then echo "Error: No such image: saguaro-old-compiler-gate" >&2; exit 1; fi
     exit 0 ;;
   run)
     LOGS="{OC.OUT / 'logs'}"
@@ -111,16 +118,47 @@ ROOM_OK = (True, "/var/lib/docker", 100 * 1024 ** 3, OC.IMAGE_MIN_FREE_GB * 1024
 CHECKOUT_OK = (True, str(OC.ROOT), 100 * 1024 ** 3, OC.BUILD_MIN_FREE_GB * 1024 ** 3)
 
 
+class _InterruptPopen:
+    """A fake Popen for docker run (gate-disk-full-142 item 3's test): the run streams one line, then
+    Ctrl-C's shape lands in wait()."""
+    def __init__(self, cmd, **kw):
+        self.stdout = io.StringIO("PHASE configure-cuda\n")
+
+    def wait(self):
+        raise KeyboardInterrupt
+
+    def terminate(self):
+        pass
+
+
+class _TermPopen:
+    """A fake Popen for docker run: a service manager's SIGTERM lands in wait() - the tool's own handler
+    turns it into KeyboardInterrupt, so main's finally removes the image this run built."""
+    def __init__(self, cmd, **kw):
+        self.stdout = io.StringIO("PHASE configure-cuda\n")
+
+    def wait(self):
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(0.05)
+        return 0
+
+    def terminate(self):
+        pass
+
+
 def run_main(bin_dir: Path | None, argv: list, env_extra: dict | None = None, room=ROOM_OK,
-             buildroom=CHECKOUT_OK) -> tuple:
+             buildroom=CHECKOUT_OK, popen=None) -> tuple:
     """main()'s (exit code, printed text) with `bin_dir` on PATH's front (None: PATH without any docker).
     The docker data-folder room check is faked with `room` (ROOM_OK by default) and the checkout's own
     filesystem room with `buildroom` (CHECKOUT_OK by default) so the tests never depend on this box's real
-    free space; pass a short room to pin the skip."""
+    free space; pass a short room to pin the skip.  `popen` replaces docker run's Popen (the interrupt
+    tests); every other docker call still goes through the fake on PATH."""
+    import types
     old_path = os.environ.get("PATH", "")
     env_backup = dict(os.environ)
     orig_room = OC.docker_data_room
     orig_checkout_room = OC.checkout_room
+    orig_subprocess = OC.subprocess
     # bin_dir None: a PATH with no docker on it at all (the real box HAS docker - the test must not find it)
     os.environ["PATH"] = f"{bin_dir}{os.pathsep}{old_path}" if bin_dir is not None else str(SCRATCH / "empty-bin")
     (SCRATCH / "empty-bin").mkdir(parents=True, exist_ok=True)
@@ -130,6 +168,9 @@ def run_main(bin_dir: Path | None, argv: list, env_extra: dict | None = None, ro
         OC.docker_data_room = lambda *a, **k: room
     if buildroom is not None:
         OC.checkout_room = lambda *a, **k: buildroom
+    if popen is not None:
+        OC.subprocess = types.SimpleNamespace(run=subprocess.run, Popen=popen,
+                                              PIPE=subprocess.PIPE, STDOUT=subprocess.STDOUT)
     buf = io.StringIO()
     try:
         with contextlib.redirect_stdout(buf):
@@ -137,6 +178,7 @@ def run_main(bin_dir: Path | None, argv: list, env_extra: dict | None = None, ro
     finally:
         OC.docker_data_room = orig_room
         OC.checkout_room = orig_checkout_room
+        OC.subprocess = orig_subprocess
         os.environ.clear()
         os.environ.update(env_backup)
     return rc, buf.getvalue()
@@ -152,7 +194,8 @@ class OldCompilerCheck(unittest.TestCase):
 
     def tearDown(self):
         for f in ("fake-image-missing", "fake-engine-fail", "fake-cpu-fail", "fake-engine-absent",
-                  "fake-build-disk-full", "fake-docker-calls", "fake-run-disk-full", "fake-engine-enospc"):
+                  "fake-build-disk-full", "fake-docker-calls", "fake-run-disk-full", "fake-engine-enospc",
+                  "fake-rmi-fail"):
             p = SCRATCH / f
             if p.is_file():
                 p.unlink()
@@ -345,6 +388,63 @@ class OldCompilerCheck(unittest.TestCase):
         self.assertIn("disk full at", out)
         self.assertNotIn("FAIL -", out)
         self.assertNotIn("does not build on an old PC", out)
+
+    def test_the_image_this_run_built_is_removed_at_its_end(self):
+        # (gate-disk-full-142 item 3: the ~11.4 GB image must not linger on a serving machine's disk)
+        (SCRATCH / "fake-image-missing").write_text("")
+        bin_dir = fake_docker(OC.engine_targets())
+        rc, out = run_main(bin_dir, [])
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"rmi {OC.IMAGE}", (SCRATCH / "fake-docker-calls").read_text())
+        self.assertIn("is removed", out)
+
+    def test_an_image_that_was_there_before_is_never_removed(self):
+        bin_dir = fake_docker(OC.engine_targets())
+        rc, _ = run_main(bin_dir, [])
+        self.assertEqual(rc, 0)
+        self.assertNotIn("rmi", (SCRATCH / "fake-docker-calls").read_text())
+
+    def test_the_built_image_goes_too_after_a_failed_run(self):
+        (SCRATCH / "fake-image-missing").write_text("")
+        (SCRATCH / "fake-engine-fail").write_text("maya-mm3")
+        bin_dir = fake_docker(OC.engine_targets())
+        rc, _ = run_main(bin_dir, [])
+        self.assertEqual(rc, 1)
+        self.assertIn(f"rmi {OC.IMAGE}", (SCRATCH / "fake-docker-calls").read_text())
+
+    def test_a_failed_image_build_leaves_no_image_of_this_run_to_remove(self):
+        (SCRATCH / "fake-image-missing").write_text("")
+        (SCRATCH / "fake-build-disk-full").write_text("")
+        bin_dir = fake_docker(OC.engine_targets())
+        rc, _ = run_main(bin_dir, [])
+        self.assertEqual(rc, OC.EXIT_DISK_FULL)
+        self.assertNotIn("rmi", (SCRATCH / "fake-docker-calls").read_text())
+
+    def test_an_interrupted_run_removes_the_built_image(self):
+        (SCRATCH / "fake-image-missing").write_text("")
+        bin_dir = fake_docker(OC.engine_targets())
+        rc, out = run_main(bin_dir, [], popen=_InterruptPopen)
+        self.assertEqual(rc, 130)
+        self.assertIn("interrupted", out)
+        self.assertIn(f"rmi {OC.IMAGE}", (SCRATCH / "fake-docker-calls").read_text())
+
+    def test_a_sigterm_removes_the_built_image(self):
+        # (a service manager's stop must not leave the image behind either - the tool's SIGTERM handler
+        #  turns it into the interrupt's shape)
+        (SCRATCH / "fake-image-missing").write_text("")
+        bin_dir = fake_docker(OC.engine_targets())
+        rc, out = run_main(bin_dir, [], popen=_TermPopen)
+        self.assertEqual(rc, 130, out)
+        self.assertIn(f"rmi {OC.IMAGE}", (SCRATCH / "fake-docker-calls").read_text())
+
+    def test_a_removal_that_fails_is_a_note_not_a_silent_leftover(self):
+        (SCRATCH / "fake-image-missing").write_text("")
+        (SCRATCH / "fake-rmi-fail").write_text("")
+        bin_dir = fake_docker(OC.engine_targets())
+        rc, out = run_main(bin_dir, [])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("could not be removed", out)
+        self.assertIn(f"docker rmi {OC.IMAGE}", out)
 
 
 if __name__ == "__main__":

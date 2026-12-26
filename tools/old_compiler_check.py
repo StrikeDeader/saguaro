@@ -38,6 +38,10 @@ data folder) - 20 GB each, and with less the step is SKIPPED (exit 4, a clear li
 a PASS) instead of filling the disk of a machine that serves; --skip leaves the step out entirely (same
 exit).  A part that fails with no space left - the image build, or the container's own compile - is exit 5
 ("disk full at <path>", gate-disk-full-142 item 2), never a build failure on an old PC.
+
+The image this run builds is removed at its end - also after a failure or an interrupt (Ctrl-C or a service
+manager's SIGTERM) - unless it was there before (gate-disk-full-142 item 3: the ~11.4 GB must not linger on
+a serving machine's disk); --keep keeps the build folders, not the image.  An interrupt exits 130.
 """
 from __future__ import annotations
 
@@ -45,6 +49,7 @@ import argparse
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -183,13 +188,15 @@ def checkout_room(usage=None) -> tuple:
     return free >= need, path, free, need
 
 
-def ensure_image(keep_logs, room_check=None) -> int:
-    """The image built when missing (0 built / already there, 1 the build itself failed - the tail of its log
-    is printed, EXIT_SKIPPED when docker's data folder is short of the 20 GB a build needs, EXIT_DISK_FULL
-    when the build itself fails with no space left).  keep_logs is the image's build log path; room_check
-    defaults to docker_data_room (tests inject a fake room)."""
+def ensure_image(keep_logs, room_check=None) -> tuple:
+    """(rc, built): rc 0 the image is there (built now or already was), 1 the build itself failed - the tail
+    of its log is printed, EXIT_SKIPPED when docker's data folder is short of the 20 GB a build needs,
+    EXIT_DISK_FULL when the build itself fails with no space left.  built is True only when THIS run built
+    the image (it was missing before): the caller removes it at its end, also after an error or an interrupt
+    (gate-disk-full-142 item 3) - an image that was there before is never removed.  keep_logs is the image's
+    build log path; room_check defaults to docker_data_room (tests inject a fake room)."""
     if subprocess.run(["docker", "image", "inspect", IMAGE], capture_output=True).returncode == 0:
-        return 0
+        return 0, False
     room_check = room_check or docker_data_room
     ok, root, free, need = room_check()
     if not ok:
@@ -197,7 +204,7 @@ def ensure_image(keep_logs, room_check=None) -> int:
         print(f"old-compiler-check: SKIPPED - docker's data folder {root or '(undeterminable)'} has {free_s} "
               f"free, {IMAGE_MIN_FREE_GB} GB is needed to build the ~11.4 GB image {IMAGE}; free space there "
               f"or leave the step out with --skip - nothing was built", flush=True)
-        return EXIT_SKIPPED
+        return EXIT_SKIPPED, False
     print(f"old-compiler-check: building the image {IMAGE} (Ubuntu 22.04, GCC 11, CUDA 12.0 - once)", flush=True)
     ctx = OUT / "image"
     ctx.mkdir(parents=True, exist_ok=True)
@@ -213,12 +220,33 @@ def ensure_image(keep_logs, room_check=None) -> int:
                   f"failed with no space left (the tail of the log):")
             for ln in text.splitlines()[-12:]:
                 print(f"  {ln}")
-            return EXIT_DISK_FULL
+            return EXIT_DISK_FULL, False
         print("old-compiler-check: the image build failed (the tail of the log):")
         for ln in text.splitlines()[-12:]:
             print(f"  {ln}")
-        return 1
-    return 0
+        return 1, False
+    return 0, True
+
+
+def remove_built_image() -> None:
+    """The image THIS run built, out of docker's store (gate-disk-full-142 item 3): the ~11.4 GB must not
+    linger on a serving machine's disk.  An image that was there before is never removed - the caller tracks
+    which.  A removal that fails is a NOTE with docker's reason: a leftover to clean by hand, never silent."""
+    p = subprocess.run(["docker", "rmi", IMAGE], capture_output=True, text=True)
+    if p.returncode == 0:
+        print(f"old-compiler-check: the image {IMAGE} this run built is removed - it was not there before "
+              f"and must not linger on this box's disk", flush=True)
+    else:
+        why = ((p.stderr or "") + (p.stdout or "")).strip().splitlines()
+        print(f"NOTE: the image {IMAGE} this run built could not be removed "
+              f"({why[-1] if why else 'docker refused'}): remove it by hand (docker rmi {IMAGE}) to free "
+              f"docker's data folder", flush=True)
+
+
+def _terminate(signum, frame):
+    """SIGTERM becomes KeyboardInterrupt, so main's finally removes the image this run built - a service
+    manager's stop must not leave the ~11.4 GB behind either (gate-disk-full-142 item 3)."""
+    raise KeyboardInterrupt(f"signal {signum}")
 
 
 def run_script(jobs: int, arch: str, keep: bool) -> Path:
@@ -313,7 +341,9 @@ def main(argv=None) -> int:
                                                  "sm_61, the arch 1.4.0-rc1's CUDA 12.0 build broke on)")
     ap.add_argument("--keep", action="store_true",
                     help="keep the build folders under scratch/old-compiler-gate/build after the run "
-                         "(they are removed otherwise; the FetchContent clone under fetchcontent/ stays either way)")
+                         "(they are removed otherwise; the FetchContent clone under fetchcontent/ stays either "
+                         "way).  The image this run built is removed at its end either way - it was not there "
+                         "before (gate-disk-full-142 item 3)")
     ap.add_argument("--skip", action="store_true",
                     help="leave the step out: print SKIPPED and exit 4 without docker, building or running "
                          "anything (the release gate's --skip-old-compiler)")
@@ -340,9 +370,30 @@ def main(argv=None) -> int:
               f"{BUILD_MIN_FREE_GB} GB is needed for the container's build folders under {OUT}; free "
               f"space there or leave the step out with --skip - nothing was built", flush=True)
         return EXIT_SKIPPED
-    image_rc = ensure_image(OUT / "logs" / "image-build.log")
-    if image_rc != 0:
-        return image_rc   # (1 build failed, EXIT_SKIPPED low room, EXIT_DISK_FULL no space left)
+    # gate-disk-full-142 item 3: the image this run builds goes at its end - also after a failure or an
+    # interrupt - unless it was there before.  SIGTERM becomes KeyboardInterrupt (the service manager's stop)
+    # so the finally runs on that too, not only on Ctrl-C; an interrupt exits 130.
+    prev_term = signal.signal(signal.SIGTERM, _terminate)
+    built = False
+    try:
+        image_rc, built = ensure_image(OUT / "logs" / "image-build.log")
+        if image_rc != 0:
+            return image_rc   # (1 build failed, EXIT_SKIPPED low room, EXIT_DISK_FULL no space left)
+        return _run_check(a)
+    except KeyboardInterrupt:
+        print(f"old-compiler-check: interrupted - the logs stay under {OUT / 'logs'}", flush=True)
+        return 130
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        if built:
+            remove_built_image()
+
+
+def _run_check(a) -> int:
+    """The container's compile and the verdict (main's body once the image is there): run.sh is generated,
+    docker run streams its markers, and every failed target is reported with its first error line - a
+    no-space failure as "disk full at <path>" (gate-disk-full-142 item 2), never as a build failure on an
+    old PC."""
     run_script(a.jobs, a.arch, a.keep)
     # the tree at /src inside the container: no card ever (no --gpus - the compile needs none, and the cards
     # serve other work).  The run's markers stream to the caller and are kept for the verdict below.
@@ -354,12 +405,19 @@ def main(argv=None) -> int:
                               "-e", "HOME=/tmp", IMAGE, "bash", "/src/scratch/old-compiler-gate/run.sh"],
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                              errors="replace", cwd=str(ROOT))
-        with p.stdout:
-            for line in p.stdout:
-                print(line, end="")
-                fh.write(line)
-                markers.append(line.rstrip("\n"))
-        rc = p.wait()
+        try:
+            with p.stdout:
+                for line in p.stdout:
+                    print(line, end="")
+                    fh.write(line)
+                    markers.append(line.rstrip("\n"))
+            rc = p.wait()
+        except BaseException:
+            # an interrupt (Ctrl-C, a service manager's SIGTERM): the docker client is stopped here; the
+            # container ends its compile on its own (--rm takes it when it does) and main's finally removes
+            # the image this run built (gate-disk-full-142 item 3).
+            p.terminate()
+            raise
     fails, enospc = report_failures(logs, markers)
     if disk_full_in("\n".join(markers)):
         enospc = enospc or "(the run's own output)"
