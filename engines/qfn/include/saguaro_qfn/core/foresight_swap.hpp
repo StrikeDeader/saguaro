@@ -116,6 +116,9 @@ struct ForesightSwap {
     /// first) and no copy of it is issued until `unhold`, when its bytes sit at their new place.  Any thread.
     void hold(int64_t layer, int32_t expert);
     void unhold(int64_t layer, int32_t expert);
+    /// Drops the reader-fence holds of the copies that have landed, so that an idle ring does not hold off the RAM
+    /// tier's relief.  Any thread.
+    void release_landed();
     /// The engine log's per-request line (start-up totals; the serve loop pairs it with a per-request snapshot
     /// when it wants this request's own per-token figures - X2b).
     std::string report() const;

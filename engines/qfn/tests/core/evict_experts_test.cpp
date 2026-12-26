@@ -155,6 +155,34 @@ int main() {
         c.close();
     }
 
+    // ---- 2b. a give whose wait fails after the cut: the next one frees the chunks, after the card's table ----
+    {
+        strata::core::ExpertCache c;
+        std::string err;
+        open_vmm(c, err);
+        strata::core::VmmRange* r = c.vmm_range();
+        std::vector<int32_t> res = residency();
+        std::vector<float> h = heat();
+        std::vector<std::pair<int32_t, int32_t>> prof;
+        res[3] = 15;   // the slot given up holds an expert
+        int syncs = 0, uploads = 0;
+        bool mapped_at_upload = false;
+        strata::program::VramPlumbing plumb;
+        plumb.synced = [&] { return ++syncs != 2; };   // (the wait after the cut fails once)
+        plumb.residency_uploaded = [&] { ++uploads; mapped_at_upload = r->mapped(15); return true; };
+        plumb.blob_bytes = [](int64_t) { return kBlob; };
+        plumb.log = [](std::string) {};
+        int64_t lo = 16, top = 16;
+        strata::program::ExpertVramEvictable ev(c, 0, 0, kExpert, 0, kLayers, &res, &h, &prof, plumb, &lo, &top, "gv CUDA0");
+        const auto quiet = saguaro::mem::QuietPoint::decode_step_end;
+        check(ev.release(saguaro::mem::Where::device, 0, (size_t) kBlob, quiet) == 0, "the failed wait gives nothing");
+        check(lo == 15 && r->mapped(15), "the slot is cut and its chunk still mapped");
+        check(ev.release(saguaro::mem::Where::device, 0, (size_t) kBlob, quiet) == (size_t) kBlob, "the next give frees it");
+        check(lo == 15 && !r->mapped(15), "without cutting another slot");
+        check(uploads == 1 && mapped_at_upload, "the card's table was uploaded before the chunk left");
+        c.close();
+    }
+
     // ---- 3. release / offer round trip keeps the bytes, and the take-back refills (D-008) -----------
     {
         strata::core::ExpertCache c;

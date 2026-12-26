@@ -961,14 +961,15 @@ public:
     /// idle and the cards synced: when the bytes above the registered prefix cannot answer the ask, the
     /// registration is undone so the coldest REGISTERED experts can go too (pinned()/device_alias()/pcie_layer()
     /// answer false first, so no new window reads the dying alias), and the hottest share of what stays is
-    /// re-registered if the driver takes it back.  The K/V grow path never passes it: a verify window may still be
+    /// re-registered if the driver takes it back.  Returns the bytes discarded.  Trimmed pages a reader still held at
+    /// the end of the wait are freed by the next relief, before it trims more (they count toward its ask).  The K/V grow path never passes it: a verify window may still be
     /// reading the registered pages over PCIe there.  The trimmed places are remembered for restore_resident.
     uint64_t relieve_ram_floor(uint64_t bytes, uint64_t floor_live_bytes, int64_t* experts_given = nullptr,
                                bool allow_unpin = false);
     /// PLAN-relief-reader-fence-142: the reader side of the give-way's fence - the process-wide fence every
     /// FileExpertSource's relief waits on (relieve_ram_floor phase 2).  Hold the mark from the latch of a
     /// complement pointer to the last touch of its bytes; the relief waits for marks that started before its
-    /// offset flip, and gives nothing back this time when a mark outlasts the wait.
+    /// offset flip, and leaves the pages to the next relief when a mark outlasts the wait.
     reader_fence::Mark mark_reads() override { return reader_fence::global().enter(); }
     reader_fence::AsyncHold mark_reads_async() override { return reader_fence::global().hold_async(); }
     /// P125y 3): take back what the give-way handed over - the HOTTEST trimmed experts first, re-read from the
@@ -1330,6 +1331,21 @@ private:
     struct Trim { size_t index; uint64_t off, len; };
     std::vector<Trim> complement_trims_;                  ///< coldest first (a take-back walks it from the back)
     std::atomic<int64_t> complement_trim_n_{0};
+    /// A trimmed place whose pages are still held: the relief's wait for its readers ran out, or a take-back's read
+    /// into it was of no use.  Under complement_mu_.  Nobody writes into a listed place.
+    struct HeldRun {
+        uint64_t off, len;
+        uint64_t epoch;   ///< the readers before this fence epoch may still be in it
+        bool whole;       ///< the expert's bytes are all there
+        uint64_t lo() const { return (off + 4095) / 4096 * 4096; }   // (a boundary page stays with the neighbour)
+        uint64_t hi() const { return (off + len) / 4096 * 4096; }
+    };
+    std::vector<HeldRun> complement_held_;
+    std::mutex restore_mu_;                               ///< one restore_resident at a time
+    bool held_free_locked(const HeldRun& h) const;
+    uint64_t held_bytes_locked() const;
+    void hold_run_locked(uint64_t off, uint64_t len, uint64_t epoch, bool whole);
+    uint64_t discard_held();
     std::atomic<bool> relief_gaveup_said_{false};         ///< PLAN-relief-reader-fence-142: the fence's give-up was logged for this streak (phase 2 runs without complement_mu_, so concurrent reliefs race on it unless atomic)
     uint64_t complement_pin_pref_ = 0;                    ///< the registered prefix a give-way unregistered
     uint64_t complement_lock_end_ = 0;                    ///< the working-set lock was asked over [lock_off, end)
