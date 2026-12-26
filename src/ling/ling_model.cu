@@ -151,6 +151,7 @@ void* Model::dev_alloc(Gpu& g, size_t bytes) {
     void* p = nullptr;
     CK(cudaMalloc(&p, std::max<size_t>(bytes, 16)));
     g.dev_allocs.push_back(p);
+    g.dev_total += bytes;
     return p;
 }
 
@@ -545,19 +546,21 @@ bool Model::pool_back_gpu(Gpu& gp) {
     return true;
 }
 
+void Model::graph_set_drop(Gpu::GraphSet& gs) {
+    if (gs.graph_exec != nullptr) { cudaGraphExecDestroy(gs.graph_exec); gs.graph_exec = nullptr; }
+    if (gs.graph != nullptr) { cudaGraphDestroy(gs.graph); gs.graph = nullptr; }
+    gs.graph_ready = false;
+    for (int wi = 0; wi < kMaxWin; ++wi) {
+        if (gs.wgraph_exec[wi] != nullptr) { cudaGraphExecDestroy(gs.wgraph_exec[wi]); gs.wgraph_exec[wi] = nullptr; }
+        if (gs.wgraph[wi] != nullptr) { cudaGraphDestroy(gs.wgraph[wi]); gs.wgraph[wi] = nullptr; }
+        gs.wgraph_ready[wi] = false;
+    }
+}
+
 void Model::graphs_off(Gpu& gp) {
     set_dev(gp.dev);
     // (--parallel, L9: every conversation's set goes - n_res and the pool's slot tables are baked into all of them)
-    for (Gpu::GraphSet& gs : gp.gsets) {
-        if (gs.graph_exec != nullptr) { cudaGraphExecDestroy(gs.graph_exec); gs.graph_exec = nullptr; }
-        if (gs.graph != nullptr) { cudaGraphDestroy(gs.graph); gs.graph = nullptr; }
-        gs.graph_ready = false;
-        for (int wi = 0; wi < kMaxWin; ++wi) {
-            if (gs.wgraph_exec[wi] != nullptr) { cudaGraphExecDestroy(gs.wgraph_exec[wi]); gs.wgraph_exec[wi] = nullptr; }
-            if (gs.wgraph[wi] != nullptr) { cudaGraphDestroy(gs.wgraph[wi]); gs.wgraph[wi] = nullptr; }
-            gs.wgraph_ready[wi] = false;
-        }
-    }
+    for (Gpu::GraphSet& gs : gp.gsets) graph_set_drop(gs);
 }
 
 void Model::rope_apply_level(Gpu& gp, cudaStream_t s) {
@@ -598,7 +601,7 @@ void Model::rope_raise() {
 // Every entry point that writes cache rows runs through here first: back the room for the positions this call
 // writes (the expert pool gives way if the driver says no), then the rope crossover for the same span.
 void Model::kv_conv_advance(int64_t tok_end) {
-    if (elastic_kv_) {
+    if (elastic_kv_ && !o_.host_state) {
         std::vector<int64_t> was(gpus_.size());   // (what each card backed before this call: the roll-back line)
         for (size_t gi = 0; gi < gpus_.size(); ++gi) {
             Gpu& gp = gpus_[gi];
@@ -784,11 +787,15 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
         l.ssm_a_neg = (const float*) pa;
 
         const size_t cs = (size_t) 3 * (size_t) (c.d_conv - 1) * (size_t) dic * sizeof(float);
-        l.conv_state = (float*) dev_alloc(g, cs);
-        CK(cudaMemsetAsync(l.conv_state, 0, cs, g.s));
+        if (!o_.host_state) {
+            l.conv_state = (float*) dev_alloc(g, cs);
+            CK(cudaMemsetAsync(l.conv_state, 0, cs, g.s));
+        }
         const size_t st = (size_t) hc * (size_t) c.kda_head * (size_t) c.kda_head * sizeof(float);
-        l.state = (float*) dev_alloc(g, st);
-        CK(cudaMemsetAsync(l.state, 0, st, g.s));
+        if (!o_.host_state) {
+            l.state = (float*) dev_alloc(g, st);
+            CK(cudaMemsetAsync(l.state, 0, st, g.s));
+        }
         // Always allocate window KDA scratch so prompt lookup works without --mtp and trunk VRAM plan is MTP-invariant
         l.conv_bak = (float*) dev_alloc(g, cs);
         l.state_tmp = (float*) dev_alloc(g, st);
@@ -826,7 +833,7 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
             const Gpu::ElasticRegion& r_kpe = g.kv_reg[(size_t) l.el_kv + 1];
             l.lat = (void*) (uintptr_t) (g.kv_base + r_lat.off);
             l.k_pe = (uint16_t*) (uintptr_t) (g.kv_base + r_kpe.off);
-        } else {
+        } else if (!o_.host_state) {
             l.lat = dev_alloc(g, (size_t) o_.ctx * lat_row_bytes);
             l.k_pe = (uint16_t*) dev_alloc(g, (size_t) o_.ctx * (size_t) R * sizeof(uint16_t));
         }
@@ -1249,7 +1256,10 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         std::fprintf(stderr, "ling parallel: %d conversations at once on the elastic context cache "
                              "(a span and a drafter cache each)\n", o_.parallel);
     } else {
-        for (auto& gp : gpus_) gp.gsets.assign(1, Gpu::GraphSet{});   // (solo: today's single set, index 0)
+        const size_t sets = o_.host_state ? (size_t) std::max(1, o_.host_rows) : 1;
+        host_sets_.assign(o_.host_state ? sets : 0, HostState{});
+        host_used_.assign(host_sets_.size(), 0);
+        for (auto& gp : gpus_) gp.gsets.assign(sets, Gpu::GraphSet{});   // (solo: today's single set, index 0)
         convs_.assign(1, ConvState{});
     }
 
@@ -1321,7 +1331,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     // rerun at the grown reservation's end, because the MTP block laid its pair out a second time).
     const bool mtp_here = o_.load_mtp && c.n_nextn >= 1 && !mtp_want.empty();
     const int mtp_gi = (o_.tp && ngpu > 1) ? 0 : ngpu - 1;
-    if (elastic_kv_) {
+    if (elastic_kv_ && !o_.host_state) {
         // Assign the elastic regions before the (threaded) layer load reads l.el_kv, and back a start span so the
         // first prefill's cudaMemGetInfo-based plans see the VRAM it really costs.
         const size_t lat_row_b = o_.kv_q8 ? (size_t) KL + (size_t) (KL / 32) * 2 : (size_t) KL * sizeof(uint16_t);
@@ -1441,7 +1451,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     int P = std::max(1, std::min(o_.prefill_chunk, o_.ctx));
     if (o_.repeatable) {
         P = std::min(P, 512);
-    } else {
+    } else if (!o_.host_state) {
         size_t min_free_b = (size_t) -1;
         for (const auto& gp : gpus_) {
             set_dev(gp.dev);
@@ -1649,6 +1659,9 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         const double headroom = 1.25 * (double) (1ULL << 30);
         double budget = o_.expert_vram_gib >= 0.0 ? o_.expert_vram_gib * (double) (1ULL << 30)
                                                   : std::max(0.0, (double) eff_free_b - headroom);
+        const bool host_pool = o_.host_state && (size_t) gi < o_.host_pool_bytes.size();
+        const bool host_sized = host_pool && o_.host_pool_bytes[(size_t) gi] >= 0.0;
+        if (host_pool) budget = host_sized ? o_.host_pool_bytes[(size_t) gi] : 1e18;
         size_t gpu_moe_bytes = 0;
         for (int il = std::max(gp.l0, c.n_dense_lead); il < gp.l1; ++il) {
             const int rem = std::max(0, c.n_expert - tp_placed_so_far[(size_t) il]);
@@ -1660,6 +1673,8 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             const int rem = std::max(0, c.n_expert - tp_placed_so_far[(size_t) il]);
             int nr = std::min(rem, (int) std::floor(frac * rem));
             while (nr > 0 && (double) nr * (double) l.blob > budget) --nr;
+            // (a pool the host may ask to give way: one expert short of all, so every layer has its copy in RAM)
+            if (host_sized) nr = std::min(nr, std::max(0, c.n_expert - 1));
             l.n_res = nr;
             tp_placed_so_far[(size_t) il] += nr;
             budget -= (double) nr * (double) l.blob;
@@ -1705,7 +1720,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
             }
             size_t kb = 0;
             for (const auto& rg : gp.kv_reg) kb += rg.mapped;
-            std::fprintf(stderr,
+            if (!o_.host_state) std::fprintf(stderr,
                          "ling elastic: CUDA%d state/KV reserved as address space (%.2f GiB at %d ctx%s), %.2f GiB "
                          "backed now and grown with the conversations; the expert pool gives way as they do\n",
                          gp.dev, (double) gp.kv_va / (double) (1ULL << 30), o_.ctx,
@@ -2590,6 +2605,45 @@ void Model::conv_bind(int s) {
 }
 
 // ---- SAGUARO_LING_GIVE_BACK (shared-mode-134 S3): give_back.hpp's rule over the unpinned RAM-tier layers
+// The model host's conversations: the layers read and write the host's regions from here on.  A recorded step holds the
+// pointers it was captured with, so each set belongs to one state; a state not seen before takes the set longest unused.
+void Model::host_bind(const HostState& h) {
+    const size_t n = layers_.size();
+    if (!o_.host_state || h.lat.size() != n || h.k_pe.size() != n || h.state.size() != n || h.conv.size() != n)
+        throw std::runtime_error("ling: host_bind: not the host's state");
+    size_t set = 0;
+    for (size_t i = 0; i < host_sets_.size(); ++i) {
+        if (host_sets_[i] == h) {
+            set = i;
+            break;
+        }
+        if (host_used_[i] < host_used_[set]) set = i;
+    }
+    if (!(host_sets_[set] == h)) {
+        for (Gpu& gp : gpus_) {
+            set_dev(gp.dev);
+            CK(cudaStreamSynchronize(gp.s));
+            graph_set_drop(gp.gsets[set]);
+        }
+        host_sets_[set] = h;
+    }
+    host_used_[set] = ++host_clock_;
+    for (size_t il = 0; il < n; ++il) {
+        Layer& l = layers_[il];
+        l.lat = h.lat[il];
+        l.k_pe = h.k_pe[il];
+        l.state = h.state[il];
+        l.conv_state = h.conv[il];
+    }
+    bound_conv_ = (int) set;
+}
+
+size_t Model::host_give_way(int dev, size_t bytes) {
+    for (Gpu& gp : gpus_)
+        if (gp.dev == dev) return pool_give_gpu(gp, bytes);
+    return 0;
+}
+
 bool Model::gb_can(const Layer& l) const {
     return l.host_blobs != nullptr && l.host_nohuge && !l.host_pinned && !l.host_registered && !l.mixed_gu() &&
            l.n_res < c_.n_expert;
@@ -4697,7 +4751,7 @@ void Model::kv_reuse_begin(int pos0, int n) {
         const char* e = std::getenv("LING_KV_REUSE");
         return e != nullptr && e[0] == '0';
     }();
-    if (off) return;
+    if (off || o_.host_state) return;   // (the host's plan books no room for kept tiles)
     const Config& c = c_;
     const int E = c.n_embd;
     const size_t reserve_b = o_.reserve_gb > 0.0 ? (size_t) (o_.reserve_gb * (double) (1ULL << 30)) : 0u;

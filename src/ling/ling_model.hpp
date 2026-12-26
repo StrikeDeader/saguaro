@@ -87,6 +87,11 @@ struct Options {
     int64_t restore_dir_max_mb = -1;
     std::string seam_dir;
     std::string mmproj_path;
+    // The model host's seat (models/ling): the conversations' state is the host's memory, bound per call by host_bind();
+    // the engine allocates and reserves none.  prefill_chunk is then taken as given (the host's plan priced it).
+    bool host_state = false;
+    int host_rows = 1;                       // recorded steps kept, one set a bound state
+    std::vector<double> host_pool_bytes;     // the expert pool per GPU, in bytes (< 0: every expert of its layers)
 };
 
 struct TierStats {
@@ -200,6 +205,21 @@ public:
     // restore / reset fallback has re-backed and re-written the rows.
     bool kv_conv_evicted(int conv) const;
     void kv_conv_clear_evicted(int conv);
+
+    // ---- the model host's seat (Options::host_state) ----
+    // One conversation's state as the host holds it, per trunk layer: an MLA layer's rows or a KDA layer's states.
+    struct HostState {
+        std::vector<void*> lat;
+        std::vector<uint16_t*> k_pe;
+        std::vector<float*> state, conv;
+        bool operator==(const HostState&) const = default;
+    };
+    void host_bind(const HostState& h);             // the next calls read and write this state
+    size_t host_give_way(int dev, size_t bytes);    // the expert pool gives room back; the bytes freed
+    uint64_t host_dev_bytes(int gi) const {         // what the engine allocated on a card, its expert pool with it
+        const Gpu& g = gpus_[(size_t) gi];
+        return g.dev_total + (elastic_kv_ ? g.vram_pool_bytes : 0);
+    }
 
     const float* step(int token, int pos);
 
@@ -372,6 +392,7 @@ private:
         std::vector<ElasticRegion> pool_reg;      // 1 region per trunk moe layer on this GPU (its VRAM slots)
         k::RopeLevel* d_rope = nullptr;           // device rope level the KV/q rope kernels read (elastic YaRN)
         std::vector<void*> dev_allocs;
+        uint64_t dev_total = 0;   // dev_alloc's bytes
         std::vector<void*> host_allocs;
         float* tp_dev_part = nullptr;
         float* tp_dev_sum = nullptr;
@@ -608,6 +629,9 @@ private:
     // parked ones in convs_[s]); solo is conversation 0, convs_ one entry, and nothing ever swaps.
     std::vector<ConvState> convs_;
     int bound_conv_ = 0;
+    std::vector<HostState> host_sets_;   // host_state: whose pointers each recorded step set holds, and when last bound
+    std::vector<uint64_t> host_used_;
+    uint64_t host_clock_ = 0;
     void conv_init();   // load: the extra conversations' KDA buffers / drafter rings (the reservation itself
                         //  was laid out for them by kv_reserve_gpu)
 
@@ -625,6 +649,7 @@ private:
     void kv_conv_advance(int64_t tok_end);       // every entry that writes cache rows: back, raise rope, track hi
     size_t pool_give_gpu(Gpu& gp, size_t need_b);   // unback expert-slot granules (host/SSD copies exist); graphs off
     bool pool_back_gpu(Gpu& gp);                 // back what pool_reserve_gpu laid out; shrinks n_res if VRAM is short
+    static void graph_set_drop(Gpu::GraphSet& gs);
     void graphs_off(Gpu& gp);                    // n_res is baked into captured launches - recapture next step
     void rope_apply_level(Gpu& gp, cudaStream_t s);  // write the current RopeLevel to gp.d_rope on s
     void rope_raise();                           // crossing: re-rotate the live rows, then level 1 everywhere
