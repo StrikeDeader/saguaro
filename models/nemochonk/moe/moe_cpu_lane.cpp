@@ -318,7 +318,7 @@ bool vector_rows(int t, uint32_t wt, const uint8_t* wrow, size_t in, size_t out,
     } else if (t == kAvx2) {
         if (iq256_vec(wt)) {
             if (iq256x_vec(wt)) qfn::iq256x_rows((int) wt, wrow, rb, (int) in, ap, nt, outp, r0, r1);
-            else qfn::iq256_rows_v(0, (int) wt, wrow, rb, (int) in, ap, nt, outp, r0, r1);   // plain form: same bits
+            else qfn::iq256_rows_v(0, (int) wt, wrow, rb, (int) in, ap, nt, outp, r0, r1);   // plain form (variant 0, no gather/VNNI)
         } else
             qfn::kq256_rows((int) wt, wrow, rb, (int) in, ap, nt, outp, r0, r1);
     } else {

@@ -62,10 +62,12 @@ target_include_directories(nemochonk_moe PUBLIC ${PROJECT_SOURCE_DIR}/models ${P
 target_link_libraries(nemochonk_moe PUBLIC maya_warnings)
 # the QFN vector rows (x86, GCC / Clang: their per-function / per-file ISA spellings).  MSVC / other
 # hosts compile none of them and the lane takes the scalar rows (moe_cpu_lane.cpp's NL_VECTOR guard).
-# iq_avx2.cpp's VNNI forms are off (SAGUARO_AVXVNNI=0: the plain forms, same bits - its iq256x_rows
-# keep ggml's float order); iq256_variant()'s gather probes are provided by moe_cpu_lane.cpp
+# iq_avx2.cpp's VNNI forms are off (SAGUARO_AVXVNNI=0: the plain, non-VNNI forms - the same bits
+# as the plain iq256_rows, not the ggml-order iq256x_rows; the vector rows are within the test's
+# q8k_close bound, not bit-for-bit); iq256_variant()'s gather probes are provided by moe_cpu_lane.cpp
 # (expert_layout.cpp itself is not compiled here - its other entry points pull hadamard / q2_0 /
-# act_quant TUs).  The AVX-512 TU takes -ffp-contract=off as the root maya_kernels_cpu build does.
+# act_quant TUs).  The AVX-512 TU takes -ffp-contract=off as a conservative lane choice (engines/qfn's
+# strata_kernels_cpu build does not set it): no mul+add in that TU contracts into an FMA.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|i.86" AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
   set(NEMOCHONK_QFN_CPU ${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/iq_avx2.cpp
                         ${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/iq_avx512.cpp
