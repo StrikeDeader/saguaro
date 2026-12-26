@@ -278,6 +278,11 @@ int main() {
     refuses(R"({"settings": {"sm61_dense_mmq": "off"}})", "settings.sm61_dense_mmq");
     refuses(R"({"settings": {"prefill_mmq_skip": 5}})", "settings.prefill_mmq_skip");
     refuses(R"({"settings": {"sm61_dense_mmq_skip": true}})", "settings.sm61_dense_mmq_skip");
+    // sm61_pattn_scores (PR #53): the three choices and nothing else - a wrong choice or a wrong type stops
+    // the load naming the key (CFG-1); the kernel's reader maps an unknown value to "exact" silently
+    refuses(R"({"settings": {"sm61_pattn_scores": "dp8a"}})", "settings.sm61_pattn_scores");
+    refuses(R"({"settings": {"sm61_pattn_scores": 1}})", "settings.sm61_pattn_scores");
+    refuses(R"({"settings": {"sm61_pattn_scores": true}})", "settings.sm61_pattn_scores");
 
     // p3-force UPDATE 1 (Ken 12-17, D-041): force_config is WITHDRAWN - an old config naming it is
     // accepted: the reader warns about the key once on stderr and otherwise ignores it, whatever its value
