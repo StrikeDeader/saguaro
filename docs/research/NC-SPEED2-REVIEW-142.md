@@ -18,11 +18,14 @@ tying the change to the regression.
 **F2 — the residency table silently beats the stage switch; nothing logs which kernel ran.** `models/nemochonk/moe/moe_gpu.cu:1401-1408` vs `:1321`.
 With `NEMOCHONK_MMVQ_IL=1` (the rc2 table, off by default — `models/nemochonk/kernels/mm_il_table.hpp:152-160`, "ships the table path off until the card window
 measures it"), the T4 / P40 / RX 9070 MXFP4 cells `{2,0,4,0,0}` (`models/nemochonk/kernels/mm_il_table.hpp:59,67,73`; sm_80+ has no table, so there stage 2 still runs) route
-the experts' GEMV to `launch_mx_rows` and return before `launch_stage`: `NEMOCHONK_GV_STAGE=2` never runs. Failure case: the card window runs with
-both switches on; `speed_ab --stage` (`models/nemochonk/tests/speed_ab_main.cpp:268`) and `moe_read_device_test`
-(`models/nemochonk/tests/moe_read_device_test.cpp:153`) do not pin the table off, so both silently measure/validate the rows kernel — the A/B shows
-"no gain" and the kernel is rejected on a wrong measurement, or accepted untested. Fix: the bench and test pin `NEMOCHONK_MMVQ_IL=0` (or `il_tune`) or
-log the path taken.
+the experts' GEMV to `launch_mx_rows` and return before `launch_stage`: `NEMOCHONK_GV_STAGE=2` never runs. The same arm declines a second way:
+`:1321` also requires `!a.fuse`, and `a.fuse` is 1 on the fused decode path (`:1776,1784,1808`) when
+`kernels::fuse_quant_on()` (`models/nemochonk/kernels/nc_fuse.hpp:15-18,24` — off unless `NEMOCHONK_FUSE_QUANT` is set) and both shapes fit
+`kFuseShmMax` (`nc_fuse.hpp:28`), so `NEMOCHONK_FUSE_QUANT=1 NEMOCHONK_GV_STAGE=2` also runs the rows kernel, silently, from a second switch in the
+same function. Failure case: the card window runs with both switches on; `speed_ab --stage` (`models/nemochonk/tests/speed_ab_main.cpp:268`) and
+`moe_read_device_test` (`models/nemochonk/tests/moe_read_device_test.cpp:153`) pin neither off, so both silently measure/validate the rows kernel —
+the A/B shows "no gain" and the kernel is rejected on a wrong measurement, or accepted untested. Fix: the bench and test pin `NEMOCHONK_MMVQ_IL=0`
+and `NEMOCHONK_FUSE_QUANT=0` (or `il_tune`) or log the path taken — one fix covers both bypasses.
 
 **Not a fault — the block kernel's tail (F3 withdrawn).** `moe_gpu.cu:1267-1268` reads five words (20 B) from `off & ~3` with no tail guard, unlike the
 rows kernel's at `:1212-1214`. It is safe only because `launch_stage` returns false unless `a.w_row % 4 == 0` (`:1318-1320`): with
@@ -87,9 +90,9 @@ beside steps (timed=false) → unchanged. No Glimmer-specific fault.
 
 ## What a card run must show (for the manager; none run here)
 
-1. 4×T4 and 2×T4, `NEMOCHONK_MMVQ_IL` unset (else the table takes the experts and stage 2 never runs): `speed_ab --stage` eager steps, widths 1 and
-  3 — expect the busiest card's expert 2.95 → ~2.4 ms at 1 row, 7.7 → ~6.3 at 3 rows (EXPERT-KERNEL.md), 2-4% of a one-chat step; no loss on four
-  chats or prompt reads.
+1. 4×T4 and 2×T4, `NEMOCHONK_MMVQ_IL` and `NEMOCHONK_FUSE_QUANT` unset (else the table or the fused path takes the experts and stage 2 never
+  runs): `speed_ab --stage` eager steps, widths 1 and 3 — expect the busiest card's expert 2.95 → ~2.4 ms at 1 row, 7.7 → ~6.3 at 3 rows
+  (EXPERT-KERNEL.md), 2-4% of a one-chat step; no loss on four chats or prompt reads.
 2. P40 (sm_61) and RX 9070 XT (HIP, gfx1201): the same single-card A/B; HIP syntax check of `moe_gpu.cu` (gfx1201) and an sm_61 compile — not done
   here (no build; the prescribed toolchains lie outside this worktree).
 3. `moe_read_device_test` green on all three classes with the table pinned off (stage 2 and 1, MXFP4/MXFP4, within 2% L2); `draft_width_test` (CPU)
