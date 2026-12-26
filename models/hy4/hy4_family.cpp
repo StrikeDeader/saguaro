@@ -1,4 +1,5 @@
-// models/hy4/hy4_family.cpp - see hy4_family.hpp.  Without a GPU build the family declares and plans; bind() refuses.
+// models/hy4/hy4_family.cpp - see hy4_family.hpp.  Built without the engine (HY4_FAMILY_ENGINE) the family declares and
+// plans; bind() refuses.
 #include "hy4/hy4_family.hpp"
 
 #include "hy4/hy4_spec.hpp"
@@ -66,7 +67,8 @@ Status Hy4Family::bind(const BindInput&) {
     if (x.cfg.draft > 0) return Status::fail("hy4: no drafter on this path yet (unit 6): --draft 0");
     if (!x.cfg.mmproj.empty()) return Status::fail("hy4: no pictures on this path yet (unit 7): leave --mmproj out");
 #if !defined(HY4_FAMILY_ENGINE)
-    return Status::fail("hy4: this build has no GPU engine (it needs CUDA or HIP)");
+    return Status::fail("hy4: this build has no GPU engine for Hy4-Flash (a CUDA or HIP build with "
+                        "-DSAGUARO_HOST_HY4=ON)");
 #else
     ::hy4::Options o;
     o.pack = x.cfg.pack;
