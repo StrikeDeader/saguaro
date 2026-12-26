@@ -1,183 +1,201 @@
-// models/glm/glm_runtime.cpp - the GLM-5.3-Flash family's Model over today's engine (PLAN-p7-glm-port-1
-// unit 1). The engine's forward()/multi_rows() run unchanged - today's GLM decode/prefill kernels, byte
-// for byte; the engine's own memory is the engine's (the Ledger route, src/core/glm_mem_route.hpp, is in
-// place for it; GLM's central arenas are wired through it in a later unit - the engine has no single
-// central allocator the way Hy4's Gpu::alloc did - and the direct sites stay raw until then).
-#include "glm_runtime.hpp"
+// models/glm/glm_model.cpp - see glm_model.hpp. SAGUARO_GLM_ENGINE: the build has the engine (CUDA / HIP); without it
+// the family declares and plans, and bind() refuses.
+#include "glm/glm_model.hpp"
 
-#include "glm/glm_spec.hpp"
+#include "glm/glm_pack.hpp"
+
+#if defined(SAGUARO_GLM_ENGINE)
 #include "saguaro/core/glm_model.hpp"
+#endif
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <utility>
+#include <string>
 #include <vector>
 
 namespace saguaro::model::glm {
 
-namespace {
+#if !defined(SAGUARO_GLM_ENGINE)
 
-// The engine's context when the config names none. The GGUF carries no context key (the engine's context
-// is the request's / --max-context's), so this is the family's named default - the serve menu's
-// DEFAULT_CONTEXT (families/glm.py:30).
-constexpr int64_t kDefaultContext = 32768;
+struct GlmModel::Impl {};
+GlmModel::GlmModel(const ModelConfig&) {}
+GlmModel::~GlmModel() = default;
+Status GlmModel::bind(const BindInput&) {
+    return Status::fail("glm: this build has no GLM engine (it needs CUDA or HIP); the family only plans here");
+}
+Status GlmModel::prefill(const SeqView&, std::span<const int32_t>, ReadCtx&) { return Status::fail("glm: not bound"); }
+Status GlmModel::decode(const Step&, StepOut&) { return Status::fail("glm: not bound"); }
+uint64_t GlmModel::give_way(int, uint64_t) { return 0; }
+uint64_t GlmModel::take_back(int, uint64_t) { return 0; }
+int GlmModel::read_chunk() const { return 0; }
 
-// The engine's own env-setting (generate.cpp:660's set_env, the same _putenv_s / setenv pair).
-void set_env(const char* k, const char* v) {
-#if defined(_WIN32)
-    _putenv_s(k, v);
 #else
-    setenv(k, v, 1);
-#endif
-}
-
-// The engine's host logits buffer (the last position's n_vocab floats, forward()'s logits_out) into the
-// runtime's window's row 0, cell 0 (ARCH 3.1: the window's rows pointer is the runtime's buffer, written
-// by the model). False + why when the window is set but cannot take it (a device window waits for the
-// sampler's device backend, P8; a vocab mismatch is the caller's error).
-bool copy_logits(const std::vector<float>& logits, const saguaro::sample::LogitsWindow* w, int vocab,
-                 std::string& why) {
-    if (w == nullptr || w->rows == nullptr) return true;   // (nothing to answer into)
-    if (w->n_rows < 1 || w->width < 1) { why = "the logits window holds no row"; return false; }
-    if (w->vocab != vocab) {
-        why = "the logits window's vocab is " + std::to_string(w->vocab) + ", the model's " +
-              std::to_string(vocab);
-        return false;
-    }
-    if (w->where == saguaro::sample::Where::kDevice) { why = "the logits window is on the device"; return false; }
-    std::memcpy(const_cast<float*>(w->rows), logits.data(), (size_t) vocab * sizeof(float));
-    return true;
-}
-
-}  // namespace
 
 struct GlmModel::Impl {
-    explicit Impl(const saguaro::model::ModelConfig& cfg) : cfg(cfg) {
-        std::string err;
-        geometry = geometry_from_gguf(cfg.pack, err);
-        geometry_err = std::move(err);
-        spec = describe(geometry);
-        engine = std::make_unique<maya::core::Glm5Model>();
-    }
+    ModelConfig cfg;
+    Pack pack;
+    std::vector<Card> cards;
+    ModelSpec spec;
+    std::unique_ptr<maya::core::Glm5Model> engine;   // null: not bound
 
-    saguaro::model::ModelConfig cfg;
-    Geometry geometry;
-    std::string geometry_err;   // the pack's GGUF could not be read (bind() fails on it, as the engine does)
-    saguaro::model::ModelSpec spec;
-    std::unique_ptr<maya::core::Glm5Model> engine;
-    const saguaro::mem::PlanResult* plan = nullptr;   // kept for the later units (nothing reads them yet)
-    const saguaro::exec::Plan* exec = nullptr;
+    // The row's regions on every card, bound in the engine.
+    Status enter(const SeqView& row) {
+        const std::span<const PartView> v = row.kv.parts;
+        if (v.size() != spec.state.size())
+            return Status::fail("glm: the call carries " + std::to_string(v.size()) + " state parts, the model has " +
+                                std::to_string(spec.state.size()));
+        std::vector<maya::core::Glm5Model::HostState> parts;
+        for (const Card& c : cards) {
+            maya::core::Glm5Model::HostState s;
+            const PartRegion& f = v[(size_t) c.part_rings].vram;
+            s.fixed = f.base;
+            s.fixed_bytes = f.bytes;
+            if (c.part_kv >= 0) {
+                const PartRegion &k = v[(size_t) c.part_kv].vram, &x = v[(size_t) c.part_index].vram;
+                if (k.cells != x.cells)
+                    return Status::fail("glm: card " + std::to_string(c.dev) + "'s two caches hold " +
+                                        std::to_string(k.cells) + " and " + std::to_string(x.cells) + " positions");
+                s.lat = k.base;
+                s.pool = x.base;
+                s.cells = k.cells;
+            }
+            parts.push_back(s);
+        }
+        std::string err;
+        return engine->host_bind(parts, row.pos, err) ? Status{} : Status::fail(err);
+    }
+    Status leave(Status st, bool read) {
+        std::string err;
+        const bool ok = engine->host_unbind(st.ok, read, err);
+        return st.ok && !ok ? Status::fail(err) : st;
+    }
+    // One forward; its last position's logits to `dst` (null: nowhere).
+    Status run(const std::vector<int32_t>& tokens, float* dst, sample::Where where) {
+        std::vector<float> logits;
+        std::string err;
+        if (!engine->forward(tokens, logits, err)) return Status::fail("glm: " + err);
+        if (dst == nullptr) return {};
+        if (where == sample::Where::kDevice) return engine->host_logits(dst, true, err) ? Status{} : Status::fail(err);
+        if (logits.size() < (size_t) pack.geometry.vocab) return Status::fail("glm: the step gave no logits");
+        std::memcpy(dst, logits.data(), (size_t) pack.geometry.vocab * sizeof(float));
+        return {};
+    }
+    // A chunk through the prompt path; what that path does not take (a few tokens) through the step.
+    Status read(const std::vector<int32_t>& tokens, int32_t next) {
+        std::string err;
+        if (engine->prefill(tokens, err, next)) return {};
+        if (!err.empty()) return Status::fail("glm: " + err);
+        return run(tokens, nullptr, sample::Where::kHost);
+    }
 };
 
-GlmModel::GlmModel(const saguaro::model::ModelConfig& cfg) : p_(std::make_unique<Impl>(cfg)) {}
-
+GlmModel::GlmModel(const ModelConfig& cfg) : p_(std::make_unique<Impl>()) { p_->cfg = cfg; }
 GlmModel::~GlmModel() = default;
 
-saguaro::model::Status GlmModel::bind(const saguaro::model::Model::BindInput& in) {
-    if (!p_->geometry_err.empty()) return saguaro::model::Status::fail(p_->geometry_err);
-    // The engine loads the way it loads today: the env for the devices and the sequence states, max_ctx +
-    // the layer split as arguments (generate.cpp:1152's load_pack_env). The config maps onto the env the
-    // engine reads - cfg.parallel -> SAGUARO_GLM_SEQS (generate.cpp:5977's --parallel), cfg.devices ->
-    // SAGUARO_GLM_DEVS (glm_model.cu:2321's device set) - and cfg.layout onto the layer split.
-    if (p_->cfg.parallel > 1) set_env("SAGUARO_GLM_SEQS", std::to_string(p_->cfg.parallel).c_str());
-    if (!p_->cfg.devices.empty()) {
-        std::string devs;
-        for (size_t i = 0; i < p_->cfg.devices.size(); ++i) {
-            if (i != 0) devs += ',';
-            devs += std::to_string(p_->cfg.devices[i]);
-        }
-        set_env("SAGUARO_GLM_DEVS", devs.c_str());
-    }
-    const int64_t max_ctx = p_->cfg.max_context > 0 ? p_->cfg.max_context : kDefaultContext;
-    const std::string layer_split =
-        (!p_->cfg.layout.empty() && p_->cfg.layout != "exec") ? p_->cfg.layout : std::string();
+Status GlmModel::bind(const BindInput&) {
+    Impl& m = *p_;
     std::string err;
-    if (!p_->engine->load_pack_env(p_->cfg.pack, max_ctx, err, layer_split))
-        return saguaro::model::Status::fail(err);
-    p_->plan = in.plan;
-    p_->exec = in.exec;
+    if (!read_pack(m.cfg.pack, m.pack, err)) return Status::fail(err);
+    if (err = place(m.cfg, m.pack, m.cards); !err.empty()) return Status::fail("glm: " + err);
+    // switches of the engine that would take a path the host does not drive yet
+    for (const char* k : {"SAGUARO_GLM_SEQS", "SAGUARO_GLM_KV_RESIDENT", "SAGUARO_GLM_SLOW", "SAGUARO_GLM_DFLASH",
+                          "SAGUARO_GLM_EXPERT_HELPER"}) {
+        const char* v = std::getenv(k);
+        if (v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0 &&
+            !(std::strcmp(k, "SAGUARO_GLM_SEQS") == 0 && std::atoi(v) <= 1))
+            return Status::fail(std::string("glm: ") + k + "=" + v + " is not served on the model host yet; unset it");
+    }
+#if defined(_WIN32)
+    _putenv_s("SAGUARO_GLM_NO_MTP", "1");
+#else
+    setenv("SAGUARO_GLM_NO_MTP", "1", 1);   // (the draft block comes with the drafter's unit)
+#endif
+    m.spec = describe_placed(m.pack, m.cards);
+    std::vector<uint64_t> pool;
+    std::vector<int> bounds, devs;
+    for (size_t i = 0; i < m.cards.size(); ++i) {
+        const Card& c = m.cards[i];
+        const int64_t all = m.spec.placement->devices[i].cache_slots;
+        const int64_t n = i < m.cfg.cache_slots.size() && m.cfg.cache_slots[i] >= 0 ? m.cfg.cache_slots[i] : all;
+        pool.push_back((uint64_t) std::min(n, all) * c.slot);
+        devs.push_back(c.dev);
+        if (i > 0) bounds.push_back(c.l0);
+    }
+    auto engine = std::make_unique<maya::core::Glm5Model>();
+    engine->host_mode(pool);
+    const int64_t ctx = context_of(m.pack.geometry, m.cfg.max_context);
+    if (ctx % m.pack.geometry.idx_kpool != 0)
+        return Status::fail("glm: a context of " + std::to_string(ctx) + " tokens is not a multiple of the indexer's group (" +
+                            std::to_string(m.pack.geometry.idx_kpool) + ")");
+    const bool ok = devs.size() == 1 ? engine->load_pack(m.pack.dir, ctx, err, devs[0])
+                                     : engine->load_pack_split(m.pack.dir, ctx, bounds, devs, err);
+    if (!ok) return Status::fail("glm: " + err);
+    // the declaration against the engine's own layout: a difference would write past a region
+    const auto parts = engine->host_parts();
+    bool same = parts.size() == m.cards.size();
+    for (size_t i = 0; same && i < parts.size(); ++i) {
+        const Card& c = m.cards[i];
+        same = parts[i].dev == c.dev && parts[i].l0 == c.l0 && parts[i].l1 == c.l1 && parts[i].runs == c.dsa &&
+               parts[i].fixed_bytes == c.fixed &&
+               (c.dsa == 0 || (parts[i].lat_row == kv_row_bytes(m.pack.geometry) &&
+                               parts[i].pool_row == pool_row_bytes(m.pack.geometry)));
+    }
+    if (!same) return Status::fail("glm: the engine's state layout is not the one the family declares");
+    m.engine = std::move(engine);
+    std::fprintf(stderr, "glm host: %zu card(s), %lld tokens a conversation at most, drafts off, reads of %d tokens\n",
+                 m.cards.size(), (long long) ctx, m.engine->prefill_chunk());
     return {};
 }
 
-saguaro::model::Status GlmModel::prefill(const saguaro::model::SeqView& row, std::span<const int32_t> chunk,
-                                         saguaro::model::ReadCtx& ctx) {
-    if (p_->engine == nullptr) return saguaro::model::Status::fail("glm: not bound");
-    if (chunk.empty()) return saguaro::model::Status::fail("glm: an empty prefill chunk");
-    // (the engine keeps its sequence arenas; SeqView.conv names the engine's sequence slot - the runtime's
-    // admission owns the mapping from unit 2's claims. row.pos is the engine's bound position's start, which
-    // forward() checks against max_ctx; the engine's pos_ is the conversation's own, so a prefill resumes
-    // where the conversation left off.)
-    const int conv = (int) row.conv;
-    if (conv < 0 || conv >= p_->engine->seq_count())
-        return saguaro::model::Status::fail("glm: conversation " + std::to_string(row.conv) +
-                                            " is not one of the engine's " +
-                                            std::to_string(p_->engine->seq_count()));
-    p_->engine->seq_bind_all(conv);
+Status GlmModel::prefill(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) {
+    Impl& m = *p_;
+    if (m.engine == nullptr) return Status::fail("glm: not bound");
+    if (chunk.empty()) return Status::fail("glm: an empty chunk");
+    if (!ctx.pictures.empty()) return Status::fail("glm: pictures are not served on the model host yet");
+    float* dst = nullptr;
+    if (ctx.logits != nullptr && ctx.logits->rows != nullptr) {
+        if (ctx.logits->vocab != m.pack.geometry.vocab || ctx.logits->n_rows < 1)
+            return Status::fail("glm: the read's logits window does not hold a row of " +
+                                std::to_string(m.pack.geometry.vocab));
+        dst = const_cast<float*>(ctx.logits->rows);
+    }
+    if (Status st = m.enter(row); !st.ok) return st;
     std::vector<int32_t> tokens(chunk.begin(), chunk.end());
-    std::vector<float> logits;
-    std::string err;
-    if (!p_->engine->forward(tokens, logits, err)) return saguaro::model::Status::fail(err);
-    // forward() writes the chunk's last position's logits into its own host buffer; route them into the
-    // runtime's window when it is set and host-accessible (ARCH 3.1). A device window waits for the
-    // sampler's device backend (P8).
-    if (ctx.logits != nullptr) {
-        std::string why;
-        if (!copy_logits(logits, ctx.logits, (int) p_->geometry.vocab, why))
-            return saguaro::model::Status::fail("glm: prefill: " + why);
+    Status st;
+    if (dst == nullptr) {
+        st = m.read(tokens, -1);
+    } else {   // the last token through the step: the prompt path leaves no logits
+        const int32_t last = tokens.back();
+        tokens.pop_back();
+        if (!tokens.empty()) st = m.read(tokens, last);
+        if (st.ok) st = m.run({last}, dst, ctx.logits->where);
     }
-    return {};
+    return m.leave(std::move(st), true);
 }
 
-saguaro::model::Status GlmModel::decode(const saguaro::model::Step& step, saguaro::model::StepOut& out) {
-    if (p_->engine == nullptr) return saguaro::model::Status::fail("glm: not bound");
-    if (step.shape.width != 1)
-        return saguaro::model::Status::fail(
-            "glm: a verify window (width > 1) arrives with the drafter's registration (the row's later units)");
+Status GlmModel::decode(const Step& step, StepOut& out) {
+    Impl& m = *p_;
+    if (m.engine == nullptr) return Status::fail("glm: not bound");
     const size_t n = step.rows.size();
-    if (n == 0) return saguaro::model::Status::fail("glm: a step takes at least one row");
-    if (step.tokens.size() < n)
-        return saguaro::model::Status::fail("glm: the step's tokens are fewer than its rows");
-    std::vector<int> seqs(n);
-    std::vector<int32_t> tokens(n);
+    if (step.shape.width != 1) return Status::fail("glm: verify windows are not served on the model host yet");
+    if (n == 0 || step.tokens.size() < n) return Status::fail("glm: a step without a token for each row");
+    const size_t V = (size_t) m.pack.geometry.vocab;
+    if (out.logits.rows == nullptr || out.logits.vocab != (int) V || out.logits.width != 1 || out.logits.n_rows < (int) n)
+        return Status::fail("glm: the step's logits window does not hold " + std::to_string(n) + " rows of " +
+                            std::to_string(V));
     for (size_t i = 0; i < n; ++i) {
-        const int conv = (int) step.rows[i].conv;
-        if (conv < 0 || conv >= p_->engine->seq_count())
-            return saguaro::model::Status::fail("glm: conversation " + std::to_string(step.rows[i].conv) +
-                                                " is not one of the engine's " +
-                                                std::to_string(p_->engine->seq_count()));
-        seqs[i] = conv;
-        tokens[i] = step.tokens[i];   // (width 1: row i's cell 0 is tokens[i * 1 + 0])
+        if (Status st = m.enter(step.rows[i]); !st.ok) return st;
+        Status st = m.leave(m.run({step.tokens[i]}, const_cast<float*>(out.logits.rows) + i * V, out.logits.where), false);
+        if (!st.ok) return st;
     }
-    std::string err;
-    if (p_->engine->rows_ok()) {
-        // The batched rows path: one step through every row's conversation (the engine's multi-GPU-single-
-        // part fast path). It samples inside (tokens_out); unit 1 leaves the step's answer default (below).
-        maya::kernels::SamplerParams sp;
-        sp.greedy = true;
-        std::vector<int> tokens_out(n, 0);
-        if (!p_->engine->multi_rows(seqs.data(), tokens.data(), &sp, (int) n, tokens_out.data(), err))
-            return saguaro::model::Status::fail(err);
-    } else {
-        // The serial path: bind each row's conversation and forward its one token (forward() is the
-        // engine's general entry - it walks the split and the bound sequence's state, single- and
-        // multi-sequence alike). The batched per-sequence path (multi_issue / multi_take) is a later
-        // unit's refinement; this is correct for every mode, one conversation at a time through the step.
-        std::vector<float> logits;
-        for (size_t i = 0; i < n; ++i) {
-            p_->engine->seq_bind_all(seqs[i]);
-            const std::vector<int32_t> one{tokens[i]};
-            if (!p_->engine->forward(one, logits, err)) return saguaro::model::Status::fail(err);
-        }
-    }
-    // Unit 1 leaves the step's answer default: the engine samples inside its batched path today, and the
-    // runtime's one sampler drives the window from P8 (ARCH 3.1) - the engine keeps its logits where
-    // today's path keeps them (the DS4 port's unit-1 seat). Reconciling the engine's internal sampling
-    // with the runtime-owned window is a later unit's.
-    out = saguaro::model::StepOut{};
     return {};
 }
 
-const Geometry& GlmModel::geometry() const { return p_->geometry; }
+uint64_t GlmModel::give_way(int dev, uint64_t bytes) { return p_->engine ? p_->engine->host_give(dev, bytes) : 0; }
+uint64_t GlmModel::take_back(int dev, uint64_t bytes) { return p_->engine ? p_->engine->host_take(dev, bytes) : 0; }
+int GlmModel::read_chunk() const { return p_->engine ? p_->engine->prefill_chunk() : 0; }
 
-const saguaro::model::ModelSpec& GlmModel::spec() const { return p_->spec; }
+#endif
 
 }  // namespace saguaro::model::glm
