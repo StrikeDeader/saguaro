@@ -315,6 +315,25 @@ int main() {
               "saving never parks: %d %d %d", (int) rs[0]->tier, (int) rs[1]->tier, (int) rs[2]->tier);
     }
 
+    // the switch off changes nothing, save included: the saving stamp LRU parks, as the pre-split picker
+    // (busy only) picked it - the save exclusion is part of the split, not of the off path
+    {
+        const fs::path d = root / "recent_off_saving";
+        fs::create_directories(d);
+        conv::Store st(s, mem, recent_cfg(d, 2, 10, false));
+        auto rs = make_records(st, 3);
+        stamp_age(rs[0], 200);
+        stamp_age(rs[1], 10);
+        stamp_age(rs[2], 300);
+        rs[0]->dirty = true;
+        std::string err;
+        CHECK(st.begin_save(*rs[0], err) && rs[0]->save, "begin_save (off): %s", err.c_str());
+        st.settle();
+        st.wait_io();
+        CHECK(rs[0]->tier == conv::Tier::host && rs[1]->tier == conv::Tier::device && rs[2]->tier == conv::Tier::device,
+              "split off: saving LRU parks as before: %d %d %d", (int) rs[0]->tier, (int) rs[1]->tier, (int) rs[2]->tier);
+    }
+
     // no turn-end stamp yet: recent, so an old chat parks first
     {
         const fs::path d = root / "recent_unstamped";

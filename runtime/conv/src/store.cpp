@@ -233,7 +233,9 @@ Record* Store::idle_device_pick(const Record* self) const {
     };
     Record* v = nullptr;
     for (Record* x : recs_) {
-        if (x == self || x->busy || x->save || x->fetch || x->tier != Tier::device) continue;
+        // Off: only `busy` excludes, exactly as lru_idle_device did before the split. The save/fetch
+        // exclusion is part of the split, so the switch off changes nothing.
+        if (x == self || x->busy || x->tier != Tier::device || (cfg_.recent_split && (x->save || x->fetch))) continue;
         if (!v || better(x, v)) v = x;
     }
     return v;

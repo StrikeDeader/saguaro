@@ -259,9 +259,9 @@ private:
     void* dev_alloc(int dev, size_t bytes, const Record* self, bool fixed = false);
     void* card_take(int dev, size_t bytes);
     uint64_t fixed_past(int dev, uint64_t more) const;
-    // The next idle device record to park (never `self`, never busy, saving or fetching): with recent_split
-    // on, old (turn ended more than recent_s ago) before recent, least recently used inside a group; off,
-    // the least recently used (smallest stamp).
+    // The next idle device record to park (never `self`, never busy): with recent_split on, old (turn ended
+    // more than recent_s ago) before recent, least recently used inside a group, and never saving or fetching;
+    // off, the least recently used (smallest stamp), as before - the save/fetch exclusion is part of the split.
     Record* idle_device_pick(const Record* self) const;
     bool park_for_room(const Record* self);
     bool windowed(size_t i) const;
