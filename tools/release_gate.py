@@ -10,6 +10,10 @@ release-ready check (--release, and the table's release-ready line) requires an 
 included - passed on every host: a beta is refused.
 
     python tools/release_gate.py <host> <ref> [--dry-run]        # the gate's steps on one host, over ssh
+    python tools/release_gate.py <host> <ref> --only soak        # only the named steps (gate order kept, the
+                                                                 # run recorded partial - passes of the same
+                                                                 # commit from several runs add up)
+    python tools/release_gate.py <host> <ref> --skip-steps page  # the gate without the named steps
     python tools/release_gate.py <host> <ref> --away "reason"    # record the host AWAY, run nothing
     python tools/release_gate.py --table [ref]                   # the recorded PASS / FAIL / AWAY table
     python tools/release_gate.py --release <rc-tag>              # the release commands - ONLY for an rc whose
@@ -546,6 +550,72 @@ def derive_longctx_config(cfg_path, log_path, out_path):
 
 
 # ------------------------------------------------------------------------------------------------ the steps
+_BASE_LINUX_STEPS = ("update", "build-log", "report", "prod-configs", "served-smoke", "monitor", "page",
+                     "restart-saves", "long-answer", "long-ctx", "ram-growth", "soak")
+_BASE_WIN_STEPS = ("update", "check", "setup", "build-log", "probe", "update-running", "served-smoke",
+                   "monitor", "page", "restart-saves", "long-answer", "long-ctx", "ram-growth", "soak")
+
+
+def _parse_step_names(value, flag: str) -> list | None:
+    """A --only / --skip-steps comma list, in input order with duplicates dropped; None when the flag was
+    not given, ValueError when it names nothing."""
+    if value is None:
+        return None
+    names = []
+    for part in str(value).split(","):
+        name = part.strip()
+        if name and name not in names:
+            names.append(name)
+    if not names:
+        raise ValueError(f"{flag} names no steps")
+    return names
+
+
+def _step_selection(a) -> tuple:
+    """(only, skip) from a's --only / --skip-steps (None / [] when not given)."""
+    return (_parse_step_names(getattr(a, "only", None), "--only"),
+            _parse_step_names(getattr(a, "skip_steps", None), "--skip-steps") or [])
+
+
+def _apply_step_selection(steps: list, only, skip: list, universe: tuple) -> list:
+    """`steps` narrowed by --only (gate order kept, not input order) and then --skip-steps.  A name outside
+    the host's possible steps (base + load + soak) is refused, as is a selection leaving no step."""
+    if only is not None:
+        unknown = [n for n in only if n not in universe]
+        if unknown:
+            raise ValueError(f"--only names steps this host does not have: {', '.join(unknown)}")
+    unknown = [n for n in skip if n not in universe]
+    if unknown:
+        raise ValueError(f"--skip-steps names steps this host does not have: {', '.join(unknown)}")
+    out = [s for s in steps if only is None or s[0] in only]
+    if skip:
+        out = [s for s in out if s[0] not in skip]
+    if not out:
+        raise ValueError("--only / --skip-steps leave no step to run")
+    return out
+
+
+def _is_partial_run(a) -> bool:
+    """A run narrowed by --only or --skip-steps ran fewer steps than a full gate: recorded partial, so it
+    never makes a version release-ready by itself (latest_by_host merges several partial runs)."""
+    try:
+        only, skip = _step_selection(a)
+    except ValueError:
+        return True
+    return bool(only) or bool(skip)
+
+
+def _full_step_set(host: str, ref: str, group: list) -> set:
+    """The steps a complete gate on `host` for `ref` carries, for the partial merge: the base steps (soak
+    only for an rc), plus load when any run in the group wanted it."""
+    base = set(_BASE_WIN_STEPS if host == "win" else _BASE_LINUX_STEPS)
+    if tag_kind(ref) != "rc":
+        base.discard("soak")
+    if any("load" in (r.get("steps") or {}) for r in group):
+        base.add("load")
+    return base
+
+
 def steps_for(host: str, ref: str, a) -> list:
     """(name, shell script) per step, in the order the gate runs them - the pure command generation the tests pin.
     Every script stays inside the beta install (a.beta) and on the gate's own ports: production and its ports are
@@ -556,6 +626,7 @@ def steps_for(host: str, ref: str, a) -> list:
     ssh); the others are bash."""
     if host == "win":
         return steps_for_win(ref, a)
+    only, skip = _step_selection(a)
     beta = shlex.quote(a.beta)
     steps = [("update", _step_update(ref, beta)),
              ("build-log", _step_build_log(beta)),
@@ -568,10 +639,13 @@ def steps_for(host: str, ref: str, a) -> list:
              ("long-answer", _step_long_answer(beta, a)),
              ("long-ctx", _step_long_ctx(beta, a)),
              ("ram-growth", _step_ram_growth(beta, a))]
-    if a.load:
+    # --only names a conditional step to run alone (--only soak on a commit, --only load): naming it
+    # brings it in even when its default rule would leave it out; --no-soak still vetoes a named soak.
+    if a.load or (only and "load" in only):
         steps.append(("load", _step_load(beta, a)))
-    if soak_wanted(ref, a):
+    if soak_wanted(ref, a) or (only and "soak" in only and not getattr(a, "no_soak", False)):
         steps.append(("soak", _step_soak(beta, a)))
+    steps = _apply_step_selection(steps, only, skip, _BASE_LINUX_STEPS + ("load",))
     # (plan gate-tool-fixes item 1: the first model step also carries the leftover scan - the previous
     #  gate's /tmp/qwen4-*/ /tmp/longctx-* dirs it no longer needs are listed and their sessions/ removed)
     first = next((i for i, (n, _) in enumerate(steps) if n in MODEL_STEPS), None)
@@ -2090,6 +2164,7 @@ def _win_server_down() -> str:
 
 def steps_for_win(ref: str, a) -> list:
     """The win host's steps, in the order the gate runs them (the docstring's list)."""
+    only, skip = _step_selection(a)
     beta = a.beta.rstrip("\\").rstrip("/") or "\\"
     steps = [("update", _step_update_win(ref, beta)),
              ("check", _step_check_win(beta)),
@@ -2104,11 +2179,11 @@ def steps_for_win(ref: str, a) -> list:
              ("long-answer", _step_long_answer_win(beta, a)),
              ("long-ctx", _step_long_ctx_win(beta, a)),
              ("ram-growth", _step_ram_growth_win())]
-    if a.load:
+    if a.load or (only and "load" in only):
         steps.append(("load", _step_load_win(beta, a)))
-    if soak_wanted(ref, a):
+    if soak_wanted(ref, a) or (only and "soak" in only and not getattr(a, "no_soak", False)):
         steps.append(("soak", _step_soak_win(beta, a)))
-    return steps
+    return _apply_step_selection(steps, only, skip, _BASE_WIN_STEPS + ("load",))
 
 
 def _step_update_win(ref: str, beta: str) -> str:
@@ -2521,14 +2596,35 @@ def load_rows(path: Path) -> list:
 
 
 def latest_by_host(rows: list, ref: str | None = None) -> dict:
-    """(ref, host) -> the newest recorded row (a host run twice: the last run is the table's row)."""
-    out = {}
+    """(ref, host) -> the newest recorded row for the table, with the step passes of the same commit's
+    earlier runs added in (a host run twice: the last run is the row, but a --only soak run does not
+    erase the full run before it, nor a --only update run the --only soak run before it).  Newer runs
+    overwrite the steps they re-ran; the merged row is partial only when no non-partial PASS run exists
+    and the accumulated steps still do not cover a full gate (_full_step_set) - so a run with --only
+    never makes a version release-ready by itself, and several partial passes add up to one."""
+    groups = {}
     for r in rows:
         if ref is not None and r.get("ref") != ref:
             continue
-        key = (r.get("ref"), r.get("host"))
-        if key not in out or str(r.get("ts", "")) >= str(out[key].get("ts", "")):
-            out[key] = r
+        groups.setdefault((r.get("ref"), r.get("host")), []).append(r)
+    out = {}
+    for key, group in groups.items():
+        ordered = sorted(group, key=lambda r: str(r.get("ts", "")))
+        steps = {}
+        for r in ordered:
+            steps.update(r.get("steps") or {})
+        merged = dict(ordered[-1])
+        merged["steps"] = steps
+        if ordered[-1].get("verdict") == "PASS":
+            full_pass = any(r.get("verdict") == "PASS" and not r.get("partial") for r in ordered)
+            if full_pass and not any(v == "FAIL" for v in steps.values()):
+                merged["partial"] = False
+            else:
+                merged["partial"] = (not _full_step_set(key[1], key[0], ordered).issubset(steps)
+                                     or any(v == "FAIL" for v in steps.values()))
+        else:
+            merged["partial"] = bool(ordered[-1].get("partial"))
+        out[key] = merged
     return out
 
 
@@ -2559,6 +2655,8 @@ def table_text(ref: str | None, rows: list) -> str:
             elif row.get("verdict") == "PASS":
                 verdicts[host] = "PASS"
                 why = " ".join(k if v != "NOT-RUN" else f"{k}(NOT-RUN)" for k, v in (row.get("steps") or {}).items())
+                if row.get("partial"):
+                    why += " [partial]"
             elif row.get("verdict") == "AWAY":
                 verdicts[host] = "AWAY"
                 why = row.get("reason") or "(no reason recorded)"
@@ -2608,6 +2706,12 @@ def release_ready_line(ref: str, latest: dict, verdict: str) -> str:
     if kind == "beta":
         return ("  release-ready: no - a beta is an early test build, not a release candidate; cut an rc from it "
                 "and run the full gate on the rc")
+    partial = [h for h in HOSTS if (row := latest.get((ref, h))) is not None and row.get("verdict") == "PASS"
+               and (row.get("partial") or any(v == "FAIL" for v in (row.get("steps") or {}).values()))]
+    if verdict == "PASS" and partial:
+        return ("  release-ready: no - partial runs only on: " + ", ".join(partial)
+                + " - a run with --only / --skip-steps is partial and never makes a version release-ready by "
+                  "itself; the passes of the same commit add up, so run the steps it still lacks")
     gaps, ram = soak_gaps(ref, latest), ram_gaps(ref, latest)
     if verdict == "PASS" and not gaps and ram:
         return "  release-ready: no - the ram-growth step did not run on: " + ", ".join(ram)
@@ -2655,6 +2759,14 @@ def release_plan(ref: str, latest: dict) -> tuple:
     if bad:
         return False, [f"refused: the rc {ref} has no passing gate table:", *bad,
                        "run the gate on every host (or record an AWAY with its reason: --away), then ask again."]
+    partial = [h for h in HOSTS if (row := latest.get((ref, h))) is not None and row.get("verdict") == "PASS"
+               and (row.get("partial") or any(v == "FAIL" for v in (row.get("steps") or {}).values()))]
+    if partial:
+        return False, [f"refused: the rc {ref} has no passing gate table - partial runs only on: "
+                        + ", ".join(partial),
+                        "a run with --only / --skip-steps is recorded partial and never makes a version "
+                        "release-ready by itself; the passes of the same commit add up, so run the steps it "
+                        "still lacks (e.g. --only with the missing steps, or a full gate on the hosts)."]
     gaps = soak_gaps(ref, latest)
     if gaps:
         return False, [f"refused: the rc {ref} has no passing gate table - the soak step did not pass on: "
@@ -2743,6 +2855,7 @@ def run_host(host: str, ref: str, a, path: Path) -> int:
     unless --keep-work kept them, the host is unreachable (no ssh to clean it), or a step FAILED - a failed run
     keeps its scratch so the failed step's logs survive for debugging.  Returns the exit code."""
     steps = steps_for(host, ref, a)
+    partial = _is_partial_run(a)
     results, failed, tail = {}, None, ""
     away, unreachable = 0, False
     for name, script in steps:
@@ -2760,14 +2873,14 @@ def run_host(host: str, ref: str, a, path: Path) -> int:
         if rc == AWAY_RC:
             why = out.strip().splitlines()[-1] if out.strip() else "the step refused to run here"
             record(path, {"ts": now(), "ref": ref, "host": host, "verdict": "AWAY", "kind": tag_kind(ref),
-                          "reason": why, "steps": results})
+                          "reason": why, "steps": results, "partial": partial})
             print(f"AWAY {host}: {why}")
             away = 2
             break
         if rc == 255:
             why = out.strip().splitlines()[-1] if out.strip() else "ssh could not reach the host"
             record(path, {"ts": now(), "ref": ref, "host": host, "verdict": "AWAY", "kind": tag_kind(ref),
-                          "reason": f"unreachable: {why}", "steps": results})
+                          "reason": f"unreachable: {why}", "steps": results, "partial": partial})
             print(f"AWAY {host}: unreachable ({why})")
             away, unreachable = 2, True
             break
@@ -2805,12 +2918,12 @@ def run_host(host: str, ref: str, a, path: Path) -> int:
         lines = tail.strip().splitlines()
         record(path, {"ts": now(), "ref": ref, "host": host, "verdict": "FAIL", "kind": tag_kind(ref),
                       "reason": failed + (f": {lines[-1]}" if lines else ""),
-                      "steps": results})
+                      "steps": results, "partial": partial})
         return 1
     if away:
         return away
     record(path, {"ts": now(), "ref": ref, "host": host, "verdict": "PASS", "kind": tag_kind(ref),
-                  "reason": "", "steps": results})
+                  "reason": "", "steps": results, "partial": partial})
     print(f"PASS {host}: the gate's steps all passed")
     return 0
 
@@ -2856,6 +2969,14 @@ def main(argv=None) -> int:
     ap.add_argument("--no-soak", action="store_true",
                     help="skip the soak step (a beta's run, or an rc's quick re-check: the run is then "
                          "release-unready - --release requires the soak step's PASS in every host's row)")
+    ap.add_argument("--only", default=None, metavar="A,B",
+                    help="run only these steps (comma list, checked against the host's steps, gate order kept; "
+                         "naming soak or load brings that step in even for a non-rc ref; the run is recorded "
+                         "partial and never makes a version release-ready by itself - passes of the same commit "
+                         "from several runs add up)")
+    ap.add_argument("--skip-steps", default=None, metavar="A,B",
+                    help="skip these steps (comma list, checked against the host's steps); the run is recorded "
+                         "partial")
     ap.add_argument("--soak-min", type=int, default=SOAK_MIN_DEFAULT,
                     help=f"the soak's minutes ({SOAK_MIN_LOW}-{SOAK_MIN_HIGH}, default {SOAK_MIN_DEFAULT})")
     ap.add_argument("--saves-items", default="disk", help="the restart-saves step's items (saves_check.py)")
@@ -2940,9 +3061,14 @@ def main(argv=None) -> int:
                       "reason": a.away, "steps": {}})
         print(f"AWAY {a.host}: {a.away} (recorded)")
         return 0
-    steps = steps_for(a.host, a.ref, a)
+    try:
+        steps = steps_for(a.host, a.ref, a)
+    except ValueError as e:
+        ap.error(str(e))
     if a.dry_run:
         print(f"the gate on {a.host} ({HOSTS[a.host]['desc']}): {a.ref}")
+        if _is_partial_run(a):
+            print("partial run (--only / --skip-steps): recorded partial, never release-ready by itself")
         print(f"beta install: {a.beta} - the gate never writes into the production install, nor uses its ports")
         if a.host != "mac":
             print("around the model steps (served-smoke, monitor, page, restart-saves, long-answer, long-ctx, "

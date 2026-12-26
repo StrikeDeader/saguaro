@@ -2303,6 +2303,104 @@ class SoakFlags(unittest.TestCase):
         self.assertIn("--- soak ---", out)
 
 
+class OnlySkipSteps(unittest.TestCase):
+    """--only / --skip-steps: the soak can be run alone on a commit, a run with --only is recorded partial,
+    and passes of the same commit from several runs add up (PLAN-gate-only-142)."""
+
+    def names(self, host, ref, **kw):
+        return [name for name, _ in RG.steps_for(host, ref, knobs(**kw))]
+
+    def test_only_keeps_the_gate_order_not_the_input_order(self):
+        self.assertEqual(self.names("mangonel", "v1.3.0-rc8", only="ram-growth,update,soak"),
+                         ["update", "ram-growth", "soak"])
+
+    def test_only_soak_on_a_commit(self):
+        self.assertEqual(self.names("mangonel", "some/branch", only="soak"), ["soak"])
+        self.assertEqual(self.names("win", "some/branch", only="soak"), ["soak"])
+
+    def test_only_load_without_the_load_flag(self):
+        self.assertEqual(self.names("mangonel", "some/branch", only="load"), ["load"])
+
+    def test_skip_steps_removes_them_keeping_order(self):
+        self.assertEqual(self.names("mangonel", "v1.3.0-rc8", skip_steps="soak,page"),
+                         [n for n in STEP_NAMES if n != "page"])
+
+    def test_only_then_skip(self):
+        self.assertEqual(self.names("mangonel", "v1.3.0-rc8", only="update,build-log,report",
+                                    skip_steps="report"),
+                         ["update", "build-log"])
+
+    def test_unknown_names_are_refused(self):
+        with self.assertRaises(ValueError):
+            self.names("mangonel", "v1.3.0-rc8", only="soak,bogus")
+        with self.assertRaises(ValueError):
+            self.names("mangonel", "v1.3.0-rc8", skip_steps="bogus")
+
+    def test_no_step_left_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.names("mangonel", "v1.3.0-rc8", only="soak", skip_steps="soak")
+
+    def test_the_cli_dry_run_runs_only_the_named_step(self):
+        rc, out = run_main("mangonel", "some/branch", "--dry-run", "--only", "soak")
+        self.assertEqual(rc, 0)
+        self.assertIn("--- soak ---", out)
+        self.assertNotIn("--- update ---", out)
+        with self.assertRaises(SystemExit):
+            run_main("mangonel", "v1.3.0-rc8", "--dry-run", "--only", "bogus")
+
+    def test_a_partial_run_is_recorded_partial(self):
+        with tempfile.TemporaryDirectory() as t:
+            j = Path(t) / "gate.jsonl"
+            orig = RG.ssh_run
+            RG.ssh_run = lambda host, script: (0, "")
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = RG.run_host("mangonel", "some/branch", knobs(only="soak"), j)
+            finally:
+                RG.ssh_run = orig
+            self.assertEqual(rc, 0)
+            rows = RG.load_rows(j)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["steps"], {"soak": "PASS"})
+            self.assertIs(rows[0]["partial"], True)
+
+    def _partial_row(self, ref, host, steps, ts, partial=True):
+        return {"ts": ts, "ref": ref, "host": host, "verdict": "PASS", "reason": "",
+                "steps": steps, "partial": partial}
+
+    def test_partial_passes_of_the_same_commit_add_up(self):
+        rows = []
+        for h in RG.HOSTS:
+            rows.append(self._partial_row("v1.3.0-rc8", h, {"soak": "PASS"}, "2026-12-05T01:00:00+00:00"))
+            rows.append(self._partial_row("v1.3.0-rc8", h,
+                                          {k: "PASS" for k in (WIN_STEP_NAMES if h == "win" else STEP_NAMES)},
+                                          "2026-12-05T02:00:00+00:00"))
+        latest = RG.latest_by_host(rows)
+        self.assertEqual(latest[("v1.3.0-rc8", "mangonel")]["steps"].get("soak"), "PASS")
+        self.assertIs(latest[("v1.3.0-rc8", "mangonel")]["partial"], False)
+        ok, _ = RG.release_plan("v1.3.0-rc8", latest)
+        self.assertTrue(ok)
+
+    def test_a_partial_run_alone_is_never_release_ready(self):
+        rows = [self._partial_row("v1.3.0-rc8", h, {"soak": "PASS", "ram-growth": "PASS"},
+                                  "2026-12-05T01:00:00+00:00") for h in RG.HOSTS]
+        latest = RG.latest_by_host(rows)
+        self.assertIs(latest[("v1.3.0-rc8", "mangonel")]["partial"], True)
+        ok, lines = RG.release_plan("v1.3.0-rc8", latest)
+        self.assertFalse(ok)
+        self.assertIn("partial", "\n".join(lines))
+        self.assertIn("partial", RG.release_ready_line("v1.3.0-rc8", latest, "PASS"))
+        self.assertIn("partial", RG.table_text("v1.3.0-rc8", rows))
+
+    def test_a_full_run_stays_complete_after_a_partial_soak_rerun(self):
+        rows = [row("v1.3.0-rc8", h, "PASS", ts="2026-12-05T01:00:00+00:00") for h in RG.HOSTS]
+        rows += [self._partial_row("v1.3.0-rc8", h, {"soak": "PASS"}, "2026-12-05T02:00:00+00:00")
+                 for h in RG.HOSTS]
+        latest = RG.latest_by_host(rows)
+        self.assertIs(latest[("v1.3.0-rc8", "mangonel")]["partial"], False)
+        self.assertTrue(RG.release_plan("v1.3.0-rc8", latest)[0])
+
+
 class MainModes(unittest.TestCase):
     """The CLI's pure modes (no ssh, no GPU): the refusals, --dry-run, --away, --table and --release."""
 
