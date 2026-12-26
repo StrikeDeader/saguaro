@@ -322,6 +322,7 @@ inline sm::ModelSpec describe(const sm::ModelConfig& cfg) {
                 sm::VisionSpec v;
                 v.peak_bytes = peak;
                 v.tokens_per_picture = tokens;
+                v.served = true;   // (NcTower encodes on the CPU: on_card stays false, no loan)
                 s.vision = v;
             }
         }

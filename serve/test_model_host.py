@@ -418,7 +418,8 @@ class HostPicturesTest(unittest.TestCase):
     whole prompt - which is what makes the driver's half checkable on CPU."""
 
     def engine(self, **kw):
-        cfg = {"engine": "model-host", "exe": TOY, "pack": "toy-pic", "family": "toy", "parallel": 2, "draft": 0}
+        cfg = {"engine": "model-host", "exe": TOY, "pack": "toy-pic", "mmproj": "toy-mmproj", "family": "toy",
+               "parallel": 2, "draft": 0}
         cfg.update(kw)
         self.log = Path(tempfile.mkdtemp()) / "host.log"
         e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(self.log))
@@ -516,17 +517,23 @@ class HostPicturesTest(unittest.TestCase):
         self.assertEqual(out2, toy_greedy(cont, 6))
         self.assertEqual(e.last["reused"], 0)
 
+    def test_a_tower_the_config_does_not_name_is_not_announced(self):
+        self.assertFalse(self.engine(mmproj="").images)
+
     def test_the_towers_loan_is_booked_in_the_plan(self):
         # (host-pictures-141 step 3: the loan is booked in the plan - D-031.  The toy family's "pic" spec
         # declares its tower (1 MiB at its maximum input, app/model_host/tests/toy_family.cpp), and the
         # host's --plan carries it in the pools; a pack without the tower books none)
-        def plan(pack):
-            out = subprocess.run([TOY, "--pack", pack, "--family", "toy", "--plan"],
+        def plan(pack, *more):
+            out = subprocess.run([TOY, "--pack", pack, "--family", "toy", "--plan", *more],
                                  capture_output=True, text=True, timeout=60)
             self.assertEqual(out.returncode, 0, out.stderr)
             return json.loads(out.stdout)
 
-        self.assertEqual(plan("toy-pic")["pools"]["vision_loan_bytes"], 1 << 20)
+        mm = ("--mmproj", "toy-mmproj")
+        self.assertEqual(plan("toy-pic-card", *mm)["pools"]["vision_loan_bytes"], 1 << 20)
+        self.assertEqual(plan("toy-pic", *mm)["pools"]["vision_loan_bytes"], 0)      # the tower runs on the CPU
+        self.assertEqual(plan("toy-pic-card")["pools"]["vision_loan_bytes"], 0)      # the config names no mmproj
         self.assertEqual(plan("toy")["pools"]["vision_loan_bytes"], 0)
 
 

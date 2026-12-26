@@ -185,6 +185,8 @@ struct ExpertGroup {
 struct VisionSpec {
     uint64_t peak_bytes = 0;
     int tokens_per_picture = 1;
+    bool served = false;    // Model::tower() encodes them; false: the pack only carries a tower
+    bool on_card = false;   // the tower computes on a card: only then its peak is a loan of VRAM
 };
 
 // ---- the step's shapes (ARCH 3's SeqView / Step / StepOut; section 3.1's window) ------------------------

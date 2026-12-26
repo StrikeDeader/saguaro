@@ -345,6 +345,8 @@ sm::ModelSpec describe(const sm::ModelConfig& cfg) {
         sm::VisionSpec v;
         v.peak_bytes = 1u << 20;
         v.tokens_per_picture = 4;
+        v.served = true;
+        v.on_card = cfg.pack.find("card") != std::string::npos;
         s.vision = v;
     }
     s.must.push_back(sm::WeightGroup{"none", 0, "f32", {0, 1}});

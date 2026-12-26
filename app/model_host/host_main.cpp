@@ -399,6 +399,13 @@ std::string spec_json(const sm::ModelSpec& s) {
     return o.str();
 }
 
+// The family's spec with the pictures this host serves (host_plan.hpp's picture_facts).
+sm::ModelSpec described(const sm::Family& fam, const sm::ModelConfig& cfg) {
+    sm::ModelSpec s = fam.describe(cfg);
+    picture_facts(s, !cfg.mmproj.empty());
+    return s;
+}
+
 // The spec as the planner's demand: the must weights, the experts, the per-cell parts as K/V bytes per token,
 // the fixed parts and the step's scratch as the per-device overhead.
 mem::ModelDemand demand_of(const sm::ModelSpec& s, int rows, int width) {
@@ -529,7 +536,7 @@ bool hold_units(const Args& a, const sm::Family& fam, sm::ModelConfig& cfg, sm::
         const uint64_t unit = spec.placement->host_unit_bytes;
         const int64_t had = spec.placement->host_units;
         cfg.host_units = std::min(spec.placement->host_units_max, had + (int64_t) ((miss + unit - 1) / unit));
-        spec = fam.describe(cfg);
+        spec = described(fam, cfg);
         if (!spec.placement || spec.placement->host_units <= had) return false;
         *hp = host_plan(a, spec, ctx, memory);
         if (!hp->why.empty()) return false;
@@ -542,7 +549,7 @@ bool hold_units(const Args& a, const sm::Family& fam, sm::ModelConfig& cfg, sm::
             if (fewer >= spec.placement->host_units || fewer < 1) return true;
             sm::ModelConfig c = cfg;
             c.host_units = fewer;
-            sm::ModelSpec s = fam.describe(c);
+            sm::ModelSpec s = described(fam, c);
             const HostPlan less = host_plan(a, s, ctx, memory);
             if (!less.why.empty() || !less.ok()) return true;
             cfg = c, spec = std::move(s), *hp = less;
@@ -596,7 +603,7 @@ HostPlan fit_plan(Args& a, const sm::Family& fam, sm::ModelConfig& cfg, sm::Mode
     if (!hp.why.empty() || !hp.per_card || hp.ok() || read == 0 || !memory.device_backed()) return hp;
     sm::ModelConfig narrow = cfg;
     narrow.wide_read = false;
-    sm::ModelSpec s = fam.describe(narrow);
+    sm::ModelSpec s = described(fam, narrow);
     Args b = a;
     b.kv_window = window;
     resolve_window(b, s, ctx, memory);
@@ -706,7 +713,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
             std::fprintf(stderr, "saguaro-model: %s\n", err.c_str());
             return 1;
         }
-        sm::ModelSpec spec = fam->describe(cfg);
+        sm::ModelSpec spec = described(*fam, cfg);
         std::string out;
         if (a.mode == "describe") {
             out = spec_json(spec) + "\n";
@@ -753,11 +760,11 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     serve::FrameIO io(0, maya::platform::protocol_fd());
     serve::EngineServer es(io);
     // (host-pictures-141 step 1: the family is described before the handshake so the announcement
-    //  carries the pictures' fact - caps images=1 when the family's spec declares a vision tower;
+    //  carries the pictures' fact - caps images=1 when the config names the tower's mmproj and the family serves it;
     //  serve/model_host.py reads it, and the server sends picture requests only to a host that
     //  said it serves them.  describe() is total - it lands an empty spec on a pack that will not
     //  declare, and bind() names the error below, as before)
-    sm::ModelSpec spec = fam ? fam->describe(cfg) : sm::ModelSpec{};
+    sm::ModelSpec spec = fam ? described(*fam, cfg) : sm::ModelSpec{};
     wire::Kv caps;
     caps["batch"] = vint(1);
     caps["host"] = vstr("saguaro-model");

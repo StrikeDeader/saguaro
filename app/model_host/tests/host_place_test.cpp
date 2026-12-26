@@ -629,6 +629,22 @@ void vision_loan_cases() {
     CHECK(w.empty(), "the minimal spec places: %s", w.c_str());
     CHECK(d.vision_loan_bytes == 4096, "the loan is booked in the card demand (%llu)",
           (unsigned long long) d.vision_loan_bytes);
+    {   // what the host makes of the declaration: the file in the pack's folder alone books and serves nothing
+        sm::ModelSpec s = vis;
+        app::picture_facts(s, true);
+        CHECK(!s.vision, "a tower the family does not serve (Glimmer's mmproj) is none");
+        s = vis;
+        s.vision->served = s.vision->on_card = true;
+        app::picture_facts(s, false);
+        CHECK(!s.vision, "no mmproj in the config: no pictures, no loan");
+        s = vis;
+        s.vision->served = s.vision->on_card = true;
+        app::picture_facts(s, true);
+        CHECK(s.vision && s.vision->peak_bytes == 4096, "a tower on a card: its peak is a loan");
+        s.vision->on_card = false;
+        app::picture_facts(s, true);
+        CHECK(s.vision && s.vision->peak_bytes == 0, "a tower on the CPU: pictures without a loan");
+    }
     vis.vision.reset();
     mem::ModelDemand d2;
     app::card_demand(vis, {0}, 2, 4, &d2, 64);

@@ -215,6 +215,14 @@ inline mem::MachineFacts card_facts(const std::vector<int>& devices, mem::PartMe
     return f;
 }
 
+// What the host serves of a family's tower: pictures only where the config names the mmproj and the family's Model
+// encodes them (a file beside the pack is not enough), and a loan of VRAM only for a tower that computes on a card.
+inline void picture_facts(model::ModelSpec& s, bool mmproj) {
+    if (!s.vision) return;
+    if (!mmproj || !s.vision->served) s.vision.reset();
+    else if (!s.vision->on_card) s.vision->peak_bytes = 0;
+}
+
 // The words for the cards of `devices` this process cannot see (empty when every card is visible).  On a device
 // seat a card that is not there - a number past the machine's cards, or hidden by CUDA_VISIBLE_DEVICES /
 // HIP_VISIBLE_DEVICES, which the server's child_env writes from the config's "gpu" (serve/server.py) - answers
