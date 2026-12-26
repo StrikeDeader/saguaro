@@ -68,6 +68,10 @@ the live engine's load lines on 4 T4, to be checked on a card: 512 MiB a card fo
    The engine's own snapshots keep only the open group's ring rows and the KDA states.
 4. Layout search: the host passes cards and memory; glm_search_bounds' cost model still needs a loaded engine.
 5. `family_of` opens the pack as a GGUF: the pack folder needs `--family glm`; a shard's path finds the pack beside it.
+6. Link order: libmaya_kernels_cpu holds CPU versions of 20 Glimmer kernels under the GPU kernels' names (glimmer_linear,
+   glimmer_attn, glimmer_prefill). saguaro-model links both libraries since glm joined and takes the GPU ones, because
+   maya_kernels stands first. A changed order would silently run Glimmer on the CPU: compare `nm -S` after a link change,
+   or give the CPU ones names of their own.
 
 ## Units
 
@@ -82,6 +86,6 @@ the live engine's load lines on 4 T4, to be checked on a card: 512 MiB a card fo
 5. K/V streaming on the host's windowed parts. About 700 lines.
 6. Pictures: the tower's room lent from the expert pool, rows injected at image positions. About 500 lines.
 7. Read beside decode: read_begin() over the prompt path's View, which already keeps a read apart. About 500 lines.
-8. Smaller: the expert profile and usage file as host settings, the RAM tier in the plan, a small checkpoint, EXL3 packs,
+8. Smaller: the expert profile and usage file as host settings, a small checkpoint, EXL3 packs,
    the split search from the pack alone.
 9. Card gates against saguaro-glm, then the default, then generate.cpp's loops go.
