@@ -338,6 +338,12 @@ These settings change what the engine chooses (put them in the config with `--en
 | `SAGUARO_HOST_GIVEWAY_TABLE` | off | the model host: `1`: a chat short of memory has its card budget give way in the compiled give-way table's order (`config::kGiveWayOrder`, read there and never retyped) instead of the family's single `give_way` at the cache's floor - the Store's saved RAM copies (rank 1), then the family's expert RAM tier (rank 5), then the card's own expert cache (rank 7, still at its floor in whole slots); the ranks with no host source (page cache, PLE rows, the idle-VRAM split) are passed over and ranks 8/9 pause rather than give, so the walk ends and the request waits or is refused as it does today - the walk adds no new end. The RAM ranks free host RAM, not card bytes: logged with their rank, not booked into the card budget. Each rank that gives logs one `[host] card N: mem.give owner=... rank=...` line. Off (the default): the single `give_way` path, byte for byte. One `[host] SAGUARO_HOST_GIVEWAY_TABLE is on: ...` line at start. Step 1 of the elastic host's give-way; off until measured on a card |
 | `SAGUARO_HOST_RECENT_S` | off | the model host: `1`: when the store parks a chat for room (past `--resident`, or a card allocation past its budget), a chat whose turn ended more than the compiled `recent_s` (120 s) ago parks before one whose turn ended within it - an agent waiting between tool calls keeps its card copy longest - least recently used first inside each group, and a chat being saved, read or answered never parks. Off (the default): the plain least-recently-used order. One `[host] SAGUARO_HOST_RECENT_S is on: ...` line at start |
 
+The model host's config keys (top level of the model's config, not the `"settings"` block): `"vision_exe"` - the
+picture reader's path, for a family whose tower runs in an external program (Muse Glimmer). The setup writes it
+together with `"mmproj"` when the pack carries a picture file and the reader is built; absent (the default): no
+external reader is named, so the family serves text only. The host's picture-encoding cache keeps 64 pictures in
+host RAM (oldest out, keyed by the pixels and the encoder file), with no config key of its own.
+
 **Request priority** (`priority`). A request can say how long it may hold the queue: the body field `"priority"` -
 `"high"`, `"normal"` (the default, today's behaviour) or `"low"` - or the `X-Saguaro-Priority` header, where
 the body wins when a request sends both. Those three are the only accepted names: anything else - `"background"`
