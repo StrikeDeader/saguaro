@@ -61,6 +61,10 @@ The model can run on one card, or share its layers over several. On pairs of car
 between the two cards of a pair. On one card too small for the whole model, part of the work runs on the CPU, which
 is slower.
 
+`"copies"` in the model's config starts one engine for each group of cards, all behind one server. With
+`"copies": [[0, 1], [2, 3]]` each pair of cards holds the whole model, and each chat stays with the copy that holds it.
+It is off without the key.
+
 ## Thinking and sampling
 
 - **Reasoning effort:** low, medium, high or xhigh. The default is **xhigh**. The model has no "off": asking for no
