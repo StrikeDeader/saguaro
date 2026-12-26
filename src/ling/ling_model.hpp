@@ -21,19 +21,13 @@
 #include "hy4_kernels.cuh"
 #include "hy4_lane.hpp"
 #include "hy4_tp.hpp"
+#include "ling_gguf.hpp"
 #include "ling_kernels.cuh"
 #include "ling_restore.hpp"
 #include "ling_sys.hpp"
 #include "ling_vision.hpp"
 
-namespace maya {
-class GgufFile;
-struct TensorInfo;
-}
-
 namespace ling {
-
-class GgufSet;   // ling_model.cu: a GGUF whole or in llama.cpp's shards
 
 // Recoverable request-scoped routing/input error (fails the request, engine stays alive).
 struct RouteError : public std::runtime_error {
@@ -50,32 +44,6 @@ enum class OffloadMode {
     kGpu  = 1,   // GPU adaptive VRAM cache + GPU fetch_copy (CUDA graph)
     kMix  = 2,   // GPU adaptive VRAM cache + up to mix_k_gpu misses on GPU + CPU lane for rest
     kCpu  = 3,   // GPU VRAM hits + CPU lane for all misses (no pinning required)
-};
-
-struct Config {
-    int n_layers = 0;        // trunk blocks (block_count - nextn)
-    int n_layer_all = 0;     // including MTP block
-    int n_nextn = 0;
-    int n_embd = 0, n_head = 0, vocab = 0;
-    int ctx_train = 262144;  // bailingmoe3.context_length from GGUF
-    int eos_id = -1;
-    std::vector<int> stop_ids;  // EOS / EOT ids read from GGUF metadata & vocab
-    bool is_stop_id(int tok) const {
-        for (int s : stop_ids) if (s == tok) return true;
-        return false;
-    }
-    float eps = 1e-6f;
-    bool kda[64] = {};       // head_count_kv[il] == 0
-    int d_conv = 0, kda_head = 0;
-    float kda_lb = 0.0f;
-    int kv_lora = 0, n_rot = 0, qk_head = 0, v_head = 0, qk_nope = 0;
-    float rope_base = 0.0f;
-    int n_expert = 0, n_used = 0, n_group = 0, n_group_used = 0;
-    int n_ff = 0, n_ff_exp = 0, n_ff_shexp = 0, n_dense_lead = 0;
-    float w_scale = 0.0f;
-    bool w_norm = false;
-    float clamp_exp[64] = {}, clamp_shexp[64] = {};
-    int d_inner() const { return n_head * kda_head; }
 };
 
 struct Options {
