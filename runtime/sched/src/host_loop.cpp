@@ -794,7 +794,7 @@ bool HostLoop::read_one(Row& r) {
     // parked while the encode runs - the read waits for the rows anyway - and goes back when the encode
     // lands (restore_pics below); a cancel's pic_drop leaves it parked - the store's own semantics
     if (r.pic && !r.pic->done.load() && !r.pic_parked.empty() &&
-        std::find(r.pic_parked.begin(), r.pic_parked.end(), r.rec) != r.pic_parked.end())
+        std::find(r.pic_parked.begin(), r.pic_parked.end(), r.rec->id) != r.pic_parked.end())
         return false;
     if (!resume(r)) return false;
     if (r.rec->fed.empty() && cfg_.root_min > 0 && open_with_root(r)) return false;
@@ -1304,7 +1304,7 @@ void HostLoop::pic_place(Row& r, conv::Record* rec) {
 
     tower_->set_gpu(true);
     r.pic_gpu = true;
-    r.pic_parked = std::move(parked_recs);
+    for (const conv::Record* p : parked_recs) r.pic_parked.push_back(p->id);
     std::fprintf(stderr,
                  "[host] slot %d: the picture's encode runs on a card (R1's order: the loan %llu MiB, free "
                  "%llu MiB, the park made %llu MiB of %zu record(s))\n",
@@ -1313,21 +1313,21 @@ void HostLoop::pic_place(Row& r, conv::Record* rec) {
 }
 
 // (gl-pictures-141 step 5) the parked room goes back when the encode lands (read_one, once the encode's
-// done flag is up - ok or refused): the records in the reverse of the park's order, each one that is still
-// parked.  A record a later admission already restored stays as it is (make_resident is idempotent, but
-// the skip keeps the order honest); one that cannot come back stays parked - the store's own semantics
-// ("the request reads anew, and the conversation is still there for the next one").
+// done flag is up - ok or refused), in the reverse of the park's order.  By id: while the encode ran a parked
+// chat may have been dropped, gone to its file, left for another engine or been taken by another row - those
+// stay as they are.  One that cannot come back stays parked, and is there for its next request.
 void HostLoop::restore_pics(Row& r) {
-    if (r.pic_parked.empty()) return;
+    const std::vector<uint64_t> ids = std::exchange(r.pic_parked, {});
     std::string rerr;
-    for (auto it = r.pic_parked.rbegin(); it != r.pic_parked.rend(); ++it) {
-        conv::Record* p = *it;
-        if (!p || p->tier == conv::Tier::device) continue;
+    for (auto it = ids.rbegin(); it != ids.rend(); ++it) {
+        conv::Record* p = nullptr;   // (looked up each time: bringing one back may drop another)
+        for (conv::Record* x : store_.records())
+            if (x->id == *it) p = x;
+        if (!p || p->tier != conv::Tier::host || p->leaving || p->out || (p->busy && p != r.rec)) continue;
         if (!store_.make_resident(*p, rerr))
             std::fprintf(stderr, "[host] slot %d: the picture's room did not come back (%s) - the "
-                                 "conversation reads anew next turn\n", r.req.slot, rerr.c_str());
+                                 "conversation stays in host memory\n", r.req.slot, rerr.c_str());
     }
-    r.pic_parked.clear();
 }
 
 bool HostLoop::emit(Row& r, int32_t tok, const sample::LogprobRow* lp) {

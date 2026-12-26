@@ -677,6 +677,41 @@ void cases(bool device) {
         std::filesystem::remove(blob);
     }
 
+    {   // the parked chat leaves the store while the encode runs (keep 2, no session dir, a third chat): it is gone,
+        // and the room's way back must not touch it (address sanitizer: a use after free)
+        Rig r(device, "toy-pic", 3, 0, 4, 2);
+        toy::SyntheticTower* t = r.tower();
+        r.submit(0, prompt_of(31, 12), 6);
+        r.run();
+        const uint64_t idle_id = r.store->records().front()->id;
+        auto kept = [&] {
+            for (conv::Record* p : r.store->records())
+                if (p->id == idle_id) return true;
+            return false;
+        };
+        t->gate = true;
+        t->place_mode = 1;
+        t->place_gpu = true;
+        t->place_park = r.store->device_bytes(*r.store->records().front());
+        const std::string blob = tmp_name("place-dropped");
+        write_img1(blob, {solid(8, 61)});
+        const auto prompt = pic_prompt(prompt_of(32, 8), 4, prompt_of(33, 4));
+        r.submit(1, prompt, 5, blob);
+        CHECK(wait_encode(*r.loop, t));
+        CHECK(kept());
+        const auto text = prompt_of(77, 12);
+        r.submit(2, text, 4);
+        for (int i = 0; i < 200; ++i) r.loop->step();
+        CHECK(r.ev.s[2].toks == toy::toy_greedy(text, 4));
+        CHECK(!kept());
+        t->gate_open = true;
+        const uint64_t restores = r.store->stats().restores;
+        r.run();
+        CHECK(r.store->stats().restores == restores);   // nothing to bring back
+        CHECK(r.ev.s[1].error.empty() && r.ev.s[1].toks == toy::toy_greedy(prompt, 5));
+        std::filesystem::remove(blob);
+    }
+
     {   // the park's order: the idle conversations' K/V park oldest first - here the plan's room sits
         // strictly between the newer and the older one's bytes (the store grows by powers of two: the
         // older one's 30 cells grow to 32, the newer one's 14 stay at 16), so only the oldest-first order

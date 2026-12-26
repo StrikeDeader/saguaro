@@ -249,7 +249,7 @@ private:
         // to make its room (idle first, then the asking conversation's own - restored when the encode
         // lands, pic_drop covering finish / fail / a cancel)
         bool pic_gpu = false;
-        std::vector<conv::Record*> pic_parked;
+        std::vector<uint64_t> pic_parked;   // (Record::id: a parked chat may be dropped meanwhile)
         int lane = -1;              // the step it is in
         uint64_t turn = 0;          // its last step: the group takes the chats that waited longest
         Clock::time_point t_submit, t_admit, t_first, t_read;   // t_read: its read's last call, or its start
