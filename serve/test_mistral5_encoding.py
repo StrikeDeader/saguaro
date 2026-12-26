@@ -415,6 +415,31 @@ class Parser(unittest.TestCase):
                                  {"city": "Pa"})
                 self.assertEqual([e.call.name for e in events if e.kind == "tool_call"], ["get_weather"])
 
+    def test_a_doubled_name(self):
+        # (the same rule as Glimmer's: a name that is not offered resolves only when the part after the last
+        #  dot is exactly one offered tool's leaf; an unknown or shared leaf goes through unchanged)
+        for said, want in (("get_weather.get_weather", "get_weather"), ("functions.get_weather", "get_weather"),
+                           ("get_weather", "get_weather"), ("a.b", "a.b"), ("city", "city")):
+            for step in (1, 7, 1000):
+                with self.subTest(said=said, step=step):
+                    self.assertEqual(self.feed(call_line(said), step)[2], [(want, {"city": "Paris"})])
+        # two calls in one answer, the second doubled; non-streamed: one feed, no streamed tool events
+        text = call_line() + call_line("get_weather.get_weather")
+        for step in (1, 7, 1000):
+            with self.subTest(step=step):
+                self.assertEqual(self.feed(text, step)[2],
+                                 [("get_weather", {"city": "Paris"}), ("get_weather", {"city": "Paris"})])
+        # a bare tool beside a namespaced one with the same leaf: a dotted name is never guessed between them
+        two = [t["function"] for t in TOOLS] + [{"name": "ns.get_weather", "parameters": {}}]
+        p = OutputParser(thinking=True, tools=two, stream_tools=True, mistral5=True)
+        events = p.feed(call_line("x.get_weather")) + p.finish()
+        self.assertEqual([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+                         [("x.get_weather", {"city": "Paris"})])
+        p = OutputParser(thinking=True, tools=[t["function"] for t in TOOLS], stream_tools=False, mistral5=True)
+        events = p.feed(call_line("functions.get_weather")) + p.finish()
+        self.assertEqual([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+                         [("get_weather", {"city": "Paris"})])
+
     def test_reasoning_never_reaches_the_answer(self):
         # (the plan's rule: [THINK] ... [/THINK] is the reasoning whatever the cut; a think block between
         # answer parts is still the reasoning, and the answer is the text outside the blocks alone)
