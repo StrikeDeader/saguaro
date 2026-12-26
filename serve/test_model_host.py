@@ -1257,7 +1257,7 @@ class HostGlimmerCardsTest(unittest.TestCase):
         self.assertEqual(grown, one, "grown from 16 cells in 8-token chunks")
         win, log = self.answer(devices=[0], cells=16, kv_window=32)
         self.assertEqual(win, one, "window 32")
-        self.assertIn("K/V window 32 cells", log)
+        self.assertIn("K/V window: 32 of ", log)
         tp, _ = self.answer(devices=[0, 1, 2, 3], numa=[0, 0, 1, 1], p2p=[[0, 1], [2, 3]], cells=16, kv_window=32)
         self.assertEqual(tp, one, "TP2 x 2, window 32")
 
