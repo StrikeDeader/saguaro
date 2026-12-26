@@ -24,6 +24,7 @@ namespace strata::metal_engine {   // 1.3.11: an idle conversation's K/V gives w
 bool window_kv_short(const strata::core::SessionState* ss, int64_t want, std::string& why);
 bool window_kv_holds(const strata::core::SessionState* ss);
 uint64_t window_kv_give(const strata::core::SessionState* ss);
+uint64_t window_kv_taken();
 void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 }
 #endif
@@ -17323,13 +17324,6 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto slot_admit_fit = [&](int b, int64_t upto, std::string& e, int keep = -1) -> bool {
             strata::obs::BatchStallPhase _stp(stall_watch, "admission's slot fit");   // PLAN-no-hard-stalls: phase marker
             room_ram = room_later = false;
-#if defined(SAGUARO_GPU_METAL)
-            // 1.3.11: the slot's K/V trimmed to the conversation it takes (window.cpp kv_take - kv_room's trim, which
-            // only the solo window had: the 1.3.10 long-ctx step's batch slot took a 259-token conversation and kept
-            // the earlier one's 262144 cells)
-            for (size_t k = 0; k < bslot_ss.size(); ++k)
-                strata::core::model_step().window_kv_take(bslot_ss[k][(size_t) b].get(), upto + 1);
-#endif
             if (!efit_on) return true;   // (P124e: elastic VRAM ring OR elastic host copies - the slots' memory follows
                                          // their conversations in both kinds; pinned-whole slots keep the old fast return)
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -21090,6 +21084,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                 strata::program::conv_cache::history_rewrite_note(
                     ("batch slot " + std::to_string(b)).c_str(), j.r.ids, sl.ids, j.resume);
             j.at = j.resume;
+            // the slot's K/V trimmed to the conversation it takes, at its first step (Metal: window.cpp kv_take; CUDA and
+            // HIP slots are trimmed at the quiet settle, elastic_idle, and this does nothing there)
+            for (size_t k = 0; k < bslot_ss.size(); ++k)
+                strata::core::model_step().window_kv_take(bslot_ss[k][(size_t) b].get(), n + 1);
             // kept-read-plan-141 (step 1): a read this slot kept at a stop (G10, keep_stopped_read) goes on with
             // the SAME chunk plan the uninterrupted read of this prompt would have used - the segment's PromptPlan
             // the keep left in the slot (sl.partial_plan), the mechanism the request path's resume_plan and its
@@ -23310,6 +23308,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // Only then does macOS hold the arena's pages and its available share mean anything (unified_drain.hpp).
         bool urunning = false;
         double ustep_s = 0.0;
+        uint64_t ukv_taken = 0;
         auto urunning_look = [&] {
             double dec = 0.0, pre = 0.0;
             strata::metal_engine::window_step_facts(&dec, &pre, nullptr);
@@ -23391,6 +23390,10 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto foreign_unified_tick = [&]() {
             if (udrain == nullptr) return;
             urunning_look();
+            if (const uint64_t t = strata::metal_engine::window_kv_taken(); t != ukv_taken) {   // (a slot's K/V shrank to its new chat)
+                ukv_taken = t;
+                udrain->kv_gave();
+            }
             std::vector<saguaro::mem::PressureRequest> reqs;
             {
                 std::lock_guard<std::mutex> lk(fp_mu);

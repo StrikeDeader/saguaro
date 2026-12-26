@@ -50,6 +50,7 @@
 #include "saguaro_qfn/core/mtp.hpp"             // strata::core::MtpDrafter (the state's slot_mtp)
 #include "saguaro_qfn/core/on_device.hpp"       // strata::core::OnDevice (the slot's zero + the drafter's idle)
 #include "saguaro_qfn/core/session.hpp"         // strata::core::SessionState / session_zero (the slot's state from the held prefix)
+#include "saguaro_qfn/core/step.hpp"            // strata::core::model_step (the slot's K/V trimmed to its new conversation)
 #include "saguaro_qfn/core/verify.hpp"          // strata::core::Verifier (the state's ver + stage_verifier)
 #include "saguaro_qfn/kernels/cvec.hpp"         // strata::kernels::cvec (the lane's vector-off gate - PLAN-slot-cvec-honour)
 #include "saguaro_qfn/kernels/mrope.hpp"        // strata::kernels::slot_rope_set (text: the identity)
@@ -245,6 +246,7 @@ bool fl_take(const ReadBeatState<Slot, Part, Turn>& st, const std::string& l, bo
             const strata::core::OnDevice on(vk.device());
             strata::core::session_zero(x, st.g, nullptr, (void*) vk.stream());
         }
+        strata::core::model_step().window_kv_take(&x, n + 1);   // (Metal: its K/V trimmed to this conversation at its first window)
         if (k == 0) {
             x.ple_prev[0] = resume >= 2 ? ids[(size_t) resume - 2] : -1;
             x.ple_prev[1] = resume >= 1 ? ids[(size_t) resume - 1] : -1;

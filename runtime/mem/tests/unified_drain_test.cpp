@@ -1032,7 +1032,9 @@ int main() {
     }
     // ---- the size that brought a warn is forgotten once an idle K/V gave: it was the size beside that K/V ----------------
     // (M2 Max 32 GB, 12-25: a step at 30 % free, the warn 0.6 s later; the K/V gave, 29 % free, and no step for 5 minutes)
-    for (const bool kv : {false, true}) {
+    // (or once a slot's K/V shrank to a shorter conversation that took it: kv_gave)
+    for (const int how : {0, 1, 2}) {
+        const bool kv = how == 1;
         gf::configure(mac_shape());
         Seat seat(3 * M);
         UnifiedGiveDrain::Config c;
@@ -1061,10 +1063,11 @@ int main() {
         check(seat.drain->kv_yields() == (kv ? 1u : 0u), "a minute of warn: the idle K/V, if there is one");
         seat.level_now = 0;
         seat.pct_now = 29;
+        if (how == 2) seat.drain->kv_gave();
         seat.drain->run(clear);
         run(68000, 130000);
-        check(kv ? seat.arena.retired() == 0 : seat.arena.retired() == 6,
-              kv ? "it gave: the arena goes on past that size" : "nothing gave: the arena stays below that size");
+        check(how > 0 ? seat.arena.retired() == 0 : seat.arena.retired() == 6,
+              how > 0 ? "it gave: the arena goes on past that size" : "nothing gave: the arena stays below that size");
     }
 
     // ---- no warn, but the free share holds the regrow back: the idle K/V gives as under a warn, and the arena goes on ----

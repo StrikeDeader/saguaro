@@ -202,6 +202,13 @@ int main() {
     check(kv_take_cap(262144, 140000, F, S, M) == 262144, "262144 cells, 140000 needed: within two steps, kept", 0);
     check(kv_take_cap(131072, 100, F, S, M) == 131072, "131072 cells, 100 needed: within two steps of the first, kept", 0);
     check(kv_take_cap(F, 10, F, S, M) == F, "the first capacity: kept", 0);
+    // ... while the expert arena is short: the conversation's own size, nothing in reserve
+    check(kv_take_cap(131072, 446, F, S, M, true) == F, "arena short, 131072 cells, a 446-token conversation: the first capacity", 0);
+    check(kv_take_cap(196608, 99700, F, S, M, true) == 131072, "arena short, 196608 cells, 99700 needed: 131072", 0);
+    check(kv_take_cap(131072, 99700, F, S, M, true) == 131072, "arena short, 131072 cells, 99700 needed: kept", 0);
+    check(kv_take_cap(65536, F - 100, F, S, M, true) == 65536, "arena short, too near the first capacity to answer in it: a step", 0);
+    check(kv_take_cap(M, M - 10, F, S, M, true) == M, "arena short, the whole context: kept", 0);
+    check(kv_take_cap(F, 200000, F, S, M, true) == F, "arena short: a take never grows", 0);
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }
