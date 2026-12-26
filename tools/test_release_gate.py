@@ -249,6 +249,9 @@ class StockStartStep(unittest.TestCase):
         self.assertIn("/health", s)
         self.assertIn("/v1/chat/completions", s)
         self.assertIn('kill -- -"$started"', s)
+        self.assertEqual(s.count('setsid nohup ./saguaro.sh --config "$CFG" --port 8091'), 1)
+        self.assertEqual(s.count("/v1/chat/completions"), 1)
+        self.assertLess(s.index("PORT=8091"), s.index('setsid nohup ./saguaro.sh'))
         self.assertNotIn("second-card", s)                              # mortar has one card
 
     def test_a_second_card_start_on_a_multi_card_host(self):
@@ -258,6 +261,19 @@ class StockStartStep(unittest.TestCase):
         self.assertTrue(RG.host_has_second_card("mangonel"))
         self.assertFalse(RG.host_has_second_card("paul"))
         self.assertFalse(RG.host_has_second_card("mac"))
+        # both starts run: the picked config first, as picked, then the card-1 copy -
+        # two full start/chat/stop cycles, not the second replacing the first
+        self.assertEqual(s.count('setsid nohup ./saguaro.sh --config "$CFG" --port 8091'), 2)
+        self.assertEqual(s.count("/v1/chat/completions"), 2)
+        self.assertEqual(s.count('kill -- -"$started"'), 4)   # a timeout kill and a stop kill per cycle
+        first = s.index('echo "the stock start: ./saguaro.sh --config $CFG --port 8091')
+        second_card = s.index("stock-start-second-card.json")
+        second = s.index('echo "the stock start on the second card (gpu [1]):')
+        self.assertLess(first, second_card)
+        self.assertLess(second_card, second)
+        # $PORT is set before the first start, so _port_free() in a timeout branch can expand it
+        self.assertLess(s.index("PORT=8091"), s.index('setsid nohup ./saguaro.sh'))
+        self.assertLess(s.index("PORT=8091"), s.index('lsof -ti ":$PORT"'))
 
     def test_the_win_stock_start_skips_without_a_card(self):
         s = dict(RG.steps_for("win", "v1.3.0-rc8", knobs()))["stock-start"]

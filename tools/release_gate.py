@@ -1354,17 +1354,12 @@ def host_has_second_card(host: str) -> bool:
 def _step_stock_start(beta: str, a, host: str) -> str:
     """The start as a user does it: a FRESH ./saguaro.sh --config "$CFG" --port <gate port> (never a server that
     was already up, never serve/server.py directly - 1.4.1 shipped with a start that failed through saguaro.sh
-    while server.py worked), waited for on /health, one chat, stopped.  On a host with a second card the
-    config is copied with "gpu": [1] and started on card 1 as well.  The start is in its own process group
-    (setsid, or the install python's os.setsid on macOS) so the stop takes the server too."""
+    while server.py worked), waited for on /health, one chat, stopped.  On a host with a second card the picked
+    config is started first, as picked, and then a copy with "gpu": [1] is started on card 1 as well - two full
+    start/chat/stop cycles, the first never replaced by the second.  The start is in its own process group
+    (setsid, or the install python's os.setsid on macOS) so the stop takes the server too.  $PORT is set before
+    the first start, so _port_free() in a timeout branch can expand it."""
     waits = max(1, a.start_timeout // 2)
-    second = ""
-    if host_has_second_card(host):
-        second = f"""mkdir -p var/gate-work
-"$BETA/.venv/bin/python" -c 'import json,sys; c=json.load(open(sys.argv[1])); c["gpu"]=[1]; json.dump(c, open("var/gate-work/stock-start-second-card.json","w"), indent=1)' "$CFG" || exit 1
-echo "stock-start on the second card (gpu [1]):"
-CFG=$BETA/var/gate-work/stock-start-second-card.json
-"""
     start = f"""if command -v setsid >/dev/null 2>&1; then
     setsid nohup ./saguaro.sh --config "$CFG" --port {a.port} > saguaro-gate-stock.log 2>&1 &
   else
@@ -1389,8 +1384,7 @@ CFG=$BETA/var/gate-work/stock-start-second-card.json
     exit 1
   fi
 """
-    chat = f"""PORT={a.port}
-"$BETA/.venv/bin/python" - "$PORT" <<'PY' || rc=1
+    chat = f"""\"$BETA/.venv/bin/python\" - \"$PORT\" <<'PY' || rc=1
 import json, sys, urllib.request
 req = urllib.request.Request(
     f"http://127.0.0.1:{{sys.argv[1]}}/v1/chat/completions",
@@ -1404,11 +1398,21 @@ PY
     stop = f"""kill -- -"$started" 2>/dev/null
 sleep 5
 kill -9 -- -"$started" 2>/dev/null
-{_port_free()}exit $rc
+{_port_free()}"""
+    def cycle(echo: str) -> str:
+        return echo + "\n" + start + chat + stop
+
+    script = (f"BETA={beta}\ncd \"$BETA\" || exit 1\n{_config_pick(a)}"
+              f"PORT={a.port}\nrc=0\n"
+              + cycle(f"echo \"the stock start: ./saguaro.sh --config $CFG --port {a.port} (fresh, not an already-up server)\""))
+    if host_has_second_card(host):
+        script += (f"""mkdir -p var/gate-work
+"$BETA/.venv/bin/python" -c 'import json,sys; c=json.load(open(sys.argv[1])); c["gpu"]=[1]; json.dump(c, open("var/gate-work/stock-start-second-card.json","w"), indent=1)' "$CFG" || exit 1
+CFG=$BETA/var/gate-work/stock-start-second-card.json
 """
-    return (f"BETA={beta}\ncd \"$BETA\" || exit 1\n{_config_pick(a)}" + second
-            + f"echo \"the stock start: ./saguaro.sh --config $CFG --port {a.port} (fresh, not an already-up server)\"\n"
-            + start + "rc=0\n" + chat + stop)
+                   + cycle('echo "the stock start on the second card (gpu [1]): ./saguaro.sh --config $CFG --port '
+                           f'{a.port} (fresh, not an already-up server)"'))
+    return script + "exit $rc\n"
 
 
 def _step_stock_start_win(beta: str, a) -> str:
