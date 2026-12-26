@@ -17,6 +17,7 @@
 
 #include "saguaro/model/model.hpp"
 
+#include <atomic>
 #include <memory>
 #include <string>
 
@@ -39,8 +40,10 @@ public:
 
     // One encode: the IMG1 blob's pictures in prompt order -> one SVE1 file, one record per picture
     // (the host's sve1_read reads it back).  False + err: the blob is not IMG1 or the tower refused a
-    // picture; the partial file is removed.
-    bool encode(const std::string& blob, const std::string& out, std::string& err) override;
+    // picture; the partial file is removed.  `abandon` is checked before the file is opened and before
+    // every picture (the tower checks it per block): an abandoned encode writes no usable file.
+    bool encode(const std::string& blob, const std::string& out, std::string& err,
+                const std::atomic<bool>* abandon = nullptr) override;
 
     // The CPU backend runs the encodes here (the card path is the follow-up).
     bool on_gpu() const override { return false; }

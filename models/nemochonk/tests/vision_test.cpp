@@ -26,7 +26,10 @@
 #include "nemochonk/vision/vit_shared.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <thread>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -1103,6 +1106,45 @@ static void check_mmproj() {
     refused("nemochonk-mmproj-synth-shortbias.gguf", o, "w_in.bias has 3 values");
 }
 
+static void check_abandon() {
+    Synth s;
+    s.build(2, 16, 4, 32, 2, 2, 8, 64);
+    Tower tower(s.geo);
+    std::string err;
+    CHECK(tower.load(s.w, err), "abandon: load: %s", err.c_str());
+    std::atomic<bool> abandoned{true};
+    std::vector<float> chw(3 * 8 * 8, 0.25f);
+    Answer a;
+    CHECK(!tower.encode_chw(chw.data(), 8, 8, a, err, &abandoned),
+          "abandon: a set flag refuses the encode_chw");
+    CHECK(err.find("abandoned") != std::string::npos, "abandon: the refusal names the abandon (%s)", err.c_str());
+    std::vector<uint8_t> rgb(8 * 8 * 3, 128);
+    CHECK(!tower.encode(rgb.data(), 8, 8, a, err, &abandoned), "abandon: a set flag refuses the encode");
+    abandoned.store(false);
+    CHECK(tower.encode_chw(chw.data(), 8, 8, a, err, &abandoned), "abandon: cleared, the encode runs: %s",
+          err.c_str());
+    // set mid-encode on a large synthetic tower (30 layers: far slower than the 10 ms flip), so the
+    // flag lands inside the block loop and the encode ends at a block boundary
+    Synth big;
+    big.build(30, 256, 8, 1024, 2, 2, 64, 64);
+    Tower bt(big.geo);
+    CHECK(bt.load(big.w, err), "abandon: the large tower loads: %s", err.c_str());
+    std::vector<float> big_chw(3 * 32 * 32, 0.25f);
+    std::atomic<bool> mid{false};
+    std::thread flip([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        mid.store(true);
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    Answer b;
+    const bool ok = bt.encode_chw(big_chw.data(), 32, 32, b, err, &mid);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    flip.join();
+    CHECK(!ok && err.find("abandoned") != std::string::npos,
+          "abandon: a mid-encode flag ends the encode (%s)", err.c_str());
+    CHECK(ms < 5000.0, "abandon: the mid-encode stop is prompt (%.1f ms)", ms);
+}
+
 static void check_tower_run(int n_layer, int merge, bool bf16, const char* what) {
     Synth s;
     s.build(n_layer, 16, 4, 32, 2, merge, 8, 64);
@@ -1173,6 +1215,7 @@ int main() {
     check_img1();
     check_load_refusals();
     check_handoff();
+    check_abandon();
     check_mmproj();
     check_tower_run(2, 2, false, "merge 2");
     check_tower_run(2, 2, true, "merge 2, bf16");

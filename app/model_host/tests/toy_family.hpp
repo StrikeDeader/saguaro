@@ -56,7 +56,8 @@ public:
 
     uint64_t peak_bytes() const override { return loan_; }
     int tokens_per_picture() const override { return tokens_; }
-    bool encode(const std::string& blob, const std::string& out, std::string& err) override;
+    bool encode(const std::string& blob, const std::string& out, std::string& err,
+                const std::atomic<bool>* abandon = nullptr) override;
     bool on_gpu() const override { return on_gpu_; }
 
     int encodes() const { return encodes_.load(); }

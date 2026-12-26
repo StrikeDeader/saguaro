@@ -34,6 +34,7 @@
 
 #include "nemochonk/vision/vit_shared.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -243,12 +244,16 @@ public:
     /// Encode one picture: RGB888 in (any sides), rows out.  The resize and the normalisation are the tower's;
     /// the sides it read are in Answer's width / height.  false + err on anything it refuses.  Const: encoding
     /// reads the weights and owns nothing between pictures.
-    bool encode(const uint8_t* rgb, int width, int height, Answer& out, std::string& err) const;
+    // `abandon` (nullable): checked at entry and at every block; when set the encode returns false
+    // ("pixtral: encode abandoned") instead of finishing the picture.
+    bool encode(const uint8_t* rgb, int width, int height, Answer& out, std::string& err,
+                const std::atomic<bool>* abandon = nullptr) const;
 
     /// The same, from already-normalised CHW pixels [3][height][width] - the seam the parity tests and the device
     /// path use, so the resize's rounding is not in the compared numbers.  The sides must be positive multiples
     /// of factor() and at most max_side.
-    bool encode_chw(const float* chw, int width, int height, Answer& out, std::string& err) const;
+    bool encode_chw(const float* chw, int width, int height, Answer& out, std::string& err,
+                    const std::atomic<bool>* abandon = nullptr) const;
 
 private:
     Geo geo_;

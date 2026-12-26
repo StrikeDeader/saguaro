@@ -90,16 +90,36 @@ void write_sve1(FILE* f, int n_tokens, int n_embd, const std::vector<uint8_t>& r
 }
 }  // namespace
 
-bool SyntheticTower::encode(const std::string& blob, const std::string& out, std::string& err) {
+bool SyntheticTower::encode(const std::string& blob, const std::string& out, std::string& err,
+                            const std::atomic<bool>* abandon) {
     ++encodes_;
+    if (abandon && abandon->load()) {
+        err = "toy: the encode was abandoned";
+        return false;
+    }
     if (!fail_msg.empty()) {
         err = fail_msg;
         return false;
     }
-    if (hold_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(hold_ms));
+    for (int slept = 0; hold_ms > 0 && slept < hold_ms; slept += 10) {
+        if (abandon && abandon->load()) {
+            err = "toy: the encode was abandoned";
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
     if (gate.load() && !gate_open.load()) {   // the test holds the encode until it releases it
-        for (int i = 0; i < 3000 && gate.load() && !gate_open.load(); ++i)
+        for (int i = 0; i < 3000 && gate.load() && !gate_open.load(); ++i) {
+            if (abandon && abandon->load()) {
+                err = "toy: the encode was abandoned";
+                return false;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (abandon && abandon->load()) {
+            err = "toy: the encode was abandoned";
+            return false;
+        }
         if (gate.load() && !gate_open.load()) {
             err = "toy: the encode's gate never opened";
             return false;
@@ -118,6 +138,10 @@ bool SyntheticTower::encode(const std::string& blob, const std::string& out, std
     } close{f};
     const int write_n = (int) heads.size() - drop_records;
     for (int i = 0; i < write_n; ++i) {
+        if (abandon && abandon->load()) {
+            err = "toy: the encode was abandoned";
+            return false;
+        }
         std::vector<uint8_t> rgb;
         if (!read_pixels(blob, i, rgb, err)) return false;
         write_sve1(f, tokens_, n_embd_, rgb, i);

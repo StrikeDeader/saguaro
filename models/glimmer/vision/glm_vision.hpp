@@ -29,6 +29,7 @@
 
 #include "glimmer/vision/tower.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -265,7 +266,8 @@ public:
 
     uint64_t peak_bytes() const override { return loan_.bytes(); }
     int tokens_per_picture() const override { return Limits::tokens_per_picture; }
-    bool encode(const std::string& blob, const std::string& out, std::string& err) override;
+    bool encode(const std::string& blob, const std::string& out, std::string& err,
+                const std::atomic<bool>* abandon = nullptr) override;
     bool on_gpu() const override { return on_gpu_; }
 
     const Loan& loan() const { return loan_; }

@@ -538,6 +538,52 @@ void cases(bool device) {
         std::filesystem::remove(blob);
     }
 
+    {   // a cancel abandons the encode itself: the gate is never opened, yet the next picture encodes
+        // and no .sve answer file is left behind (host-encode-stop-142 step 1)
+        Rig r(device, "toy-slow-pic", 2, 0);
+        toy::SyntheticTower* t = r.tower();
+        t->gate = true;
+        const std::string blob = tmp_name("abandon");
+        write_img1(blob, {solid(10, 200)});
+        const auto prompt = pic_prompt(prompt_of(19, 10), 4, prompt_of(20, 3));
+        r.submit(0, prompt, 6, blob);
+        const auto hold_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (t->encodes() == 0 && std::chrono::steady_clock::now() < hold_deadline) {
+            r.loop->step();
+            std::this_thread::yield();
+        }
+        CHECK(t->encodes() == 1);
+        r.loop->cancel(0);
+        // the encode abandons on its own: run the loop (no gate release) until the request ends
+        const auto end_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (r.ev.s[0].finish.empty() && std::chrono::steady_clock::now() < end_deadline) {
+            r.loop->step();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(r.ev.s[0].finish == "cancel");
+        CHECK(r.loop->idle());
+        // the abandoned job must not hold the encoder thread: a second picture answers promptly
+        t->gate = false;
+        const std::string blob2 = tmp_name("abandon2");
+        write_img1(blob2, {solid(10, 201)});
+        r.submit(1, prompt, 5, blob2);
+        const auto done_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (r.ev.s[1].finish.empty() && std::chrono::steady_clock::now() < done_deadline) {
+            r.loop->step();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(r.ev.s[1].error.empty() && r.ev.s[1].toks == toy::toy_greedy(prompt, 5));
+        CHECK(t->encodes() == 2);
+        // no answer file for either job remains in the temp folder
+        const std::string prefix = "saguaro-host-vision-pid" + std::to_string(TEST_GETPID()) + "-";
+        int left = 0;
+        for (const auto& e : std::filesystem::directory_iterator(std::filesystem::temp_directory_path()))
+            if (e.path().filename().string().rfind(prefix, 0) == 0) ++left;
+        CHECK(left == 0);
+        std::filesystem::remove(blob);
+        std::filesystem::remove(blob2);
+    }
+
     {   // the refusals: no tower, not IMG1, the tower's answer short, the rows past the prompt, no placement
         {   // a family without a tower refuses the picture request by name
             Rig r(device, "toy", 1, 0);

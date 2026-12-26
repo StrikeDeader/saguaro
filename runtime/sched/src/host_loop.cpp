@@ -861,7 +861,7 @@ void HostLoop::encode_loop() {
             continue;
         }
         std::string err;
-        const bool ok = tower_ && tower_->encode(job->blob, job->out, err);
+        const bool ok = tower_ && tower_->encode(job->blob, job->out, err, &job->abandoned);
         if (job->abandoned.load()) {   // the row ended mid-encode: its file goes, its answer is nobody's
             std::error_code ec;
             std::filesystem::remove(std::filesystem::path(job->out), ec);

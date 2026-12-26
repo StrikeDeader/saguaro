@@ -159,7 +159,12 @@ int64_t Tower::rows_of(int width, int height) const {
     return (static_cast<int64_t>(th) / geo_.factor()) * (static_cast<int64_t>(tw) / geo_.factor());
 }
 
-bool Tower::encode(const uint8_t* rgb, int width, int height, Answer& out, std::string& err) const {
+bool Tower::encode(const uint8_t* rgb, int width, int height, Answer& out, std::string& err,
+                   const std::atomic<bool>* abandon) const {
+    if (abandon && abandon->load()) {
+        err = "pixtral: encode abandoned";
+        return false;
+    }
     if (!rgb || width <= 0 || height <= 0) {
         err = "pixtral: no picture";
         return false;
@@ -183,10 +188,15 @@ bool Tower::encode(const uint8_t* rgb, int width, int height, Answer& out, std::
     }
     std::vector<float> chw(static_cast<size_t>(3) * static_cast<size_t>(h) * static_cast<size_t>(w), 0.0f);
     normalize_chw(rgb_f32.data(), w, h, geo_.mean, geo_.stdv, chw.data());
-    return encode_chw(chw.data(), w, h, out, err);
+    return encode_chw(chw.data(), w, h, out, err, abandon);
 }
 
-bool Tower::encode_chw(const float* chw, int width, int height, Answer& out, std::string& err) const {
+bool Tower::encode_chw(const float* chw, int width, int height, Answer& out, std::string& err,
+                       const std::atomic<bool>* abandon) const {
+    if (abandon && abandon->load()) {
+        err = "pixtral: encode abandoned";
+        return false;
+    }
     if (!loaded()) {
         err = "pixtral: the tower has no weights";
         return false;
@@ -240,6 +250,10 @@ bool Tower::encode_chw(const float* chw, int width, int height, Answer& out, std
     std::vector<float> scores(static_cast<size_t>(N), 0.0f);
 
     for (int il = 0; il < geo_.n_layer; ++il) {
+        if (abandon && abandon->load()) {   // per block: a stop ends the encode within one block
+            err = "pixtral: encode abandoned";
+            return false;
+        }
         const Layer& l = w_.layers[static_cast<size_t>(il)];
         for (int64_t r = 0; r < N; ++r) {
             rms_norm_row(x.data() + static_cast<size_t>(r) * static_cast<size_t>(D), l.attn_norm.data(),
