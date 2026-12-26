@@ -24,6 +24,7 @@ namespace strata::metal_engine {   // 1.3.11: an idle conversation's K/V gives w
 bool window_kv_short(const strata::core::SessionState* ss, int64_t want, std::string& why);
 bool window_kv_holds(const strata::core::SessionState* ss);
 uint64_t window_kv_give(const strata::core::SessionState* ss);
+uint64_t window_kv_taken();
 void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 }
 #endif
@@ -16236,6 +16237,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     return std::min<uint64_t>(strata::core::model_step().window_unified_free(), uregrow_limit);
                 });
             ubroker->add(uarena_ev.get());
+            ubroker->add_slot(saguaro::mem::Where::unified, 0);   // (the arena also gives past the broker: a read's room)
         }
 #endif
         // The request queue: the pressure thread posts, the serve loop drains (the settle for the cards,
@@ -17323,13 +17325,6 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto slot_admit_fit = [&](int b, int64_t upto, std::string& e, int keep = -1) -> bool {
             strata::obs::BatchStallPhase _stp(stall_watch, "admission's slot fit");   // PLAN-no-hard-stalls: phase marker
             room_ram = room_later = false;
-#if defined(SAGUARO_GPU_METAL)
-            // 1.3.11: the slot's K/V trimmed to the conversation it takes (window.cpp kv_take - kv_room's trim, which
-            // only the solo window had: the 1.3.10 long-ctx step's batch slot took a 259-token conversation and kept
-            // the earlier one's 262144 cells)
-            for (size_t k = 0; k < bslot_ss.size(); ++k)
-                strata::core::model_step().window_kv_take(bslot_ss[k][(size_t) b].get(), upto + 1);
-#endif
             if (!efit_on) return true;   // (P124e: elastic VRAM ring OR elastic host copies - the slots' memory follows
                                          // their conversations in both kinds; pinned-whole slots keep the old fast return)
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -20952,13 +20947,26 @@ vs.d_skip_usage = gs.d_skip_usage;
                 const bool continues = strata::program::slot_ids_continue(next, sl.ids) && own_pics(sl.imgs, sl.ids.size());
                 j.other_conv = from_at > 0 && sl.cached && !continues &&
                                strata::program::slot_leaves_conversation((int64_t) sl.ids.size(), from_at);
-                const bool from_this = from_at > 0 && !j.other_conv;
-                if (sl.cached && !sl.active && !from_this && !continues) {
+                // Resuming from a checkpoint prefix is not a continuation: `next` may diverge just past it
+                // (a shared opening), and the K/V cut then drops the held tail beyond the checkpoint.  Persist
+                // whenever `next` does not continue (tokens and pictures) what the slot holds; persist_slot's own wanted /
+                // already-saved checks still skip a save that is not needed.  An engine too busy to save makes the
+                // request wait; a save that failed does not (slot_take_after_save).
+                if (sl.cached && !sl.active && !continues) {
                     if (!pipe_drain()) return AdmEnd::fatal;
                     if (saved.serial != 0) conversations.guard(saved.serial);   // (it must not make room for this one)
-                    persist_slot(b, from_this, next, false, "another conversation takes the slot", true, false, false,
-                                 false, nullptr, nullptr, &j.imgs);
+                    bool busy = false;
+                    const bool ok = persist_slot(b, false, next, false, "another conversation takes the slot", true, false,
+                                                 false, false, nullptr, &busy, &j.imgs);
                     if (saved.serial != 0) conversations.unguard();
+                    const strata::program::SlotTake take = strata::program::slot_take_after_save(ok, busy);
+                    if (take == strata::program::SlotTake::wait) {
+                        room_ram = room_later = true;
+                        return no_room("the engine is busy with the slot's old conversation, which is not saved yet");
+                    }
+                    if (take == strata::program::SlotTake::go_unsaved)
+                        std::fprintf(stderr, "saguaro batch: slot %d: its old conversation (%zu tokens) goes unsaved, the new one "
+                                             "runs; the old one is read again if it comes back\n", b, sl.ids.size());
                 }
             }
             // SAGUARO_ELASTIC_SLOTS: the slot backed for the whole prompt before the read writes it; when the budget is short,
@@ -21097,6 +21105,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                 strata::program::conv_cache::history_rewrite_note(
                     ("batch slot " + std::to_string(b)).c_str(), j.r.ids, sl.ids, j.resume);
             j.at = j.resume;
+            // the slot's K/V trimmed to the conversation it takes, at its first step (Metal: window.cpp kv_take; CUDA and
+            // HIP slots are trimmed at the quiet settle, elastic_idle, and this does nothing there)
+            for (size_t k = 0; k < bslot_ss.size(); ++k)
+                strata::core::model_step().window_kv_take(bslot_ss[k][(size_t) b].get(), n + 1);
             // kept-read-plan-141 (step 1): a read this slot kept at a stop (G10, keep_stopped_read) goes on with
             // the SAME chunk plan the uninterrupted read of this prompt would have used - the segment's PromptPlan
             // the keep left in the slot (sl.partial_plan), the mechanism the request path's resume_plan and its
@@ -23317,6 +23329,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // Only then does macOS hold the arena's pages and its available share mean anything (unified_drain.hpp).
         bool urunning = false;
         double ustep_s = 0.0;
+        uint64_t ukv_taken = 0;
         auto urunning_look = [&] {
             double dec = 0.0, pre = 0.0;
             strata::metal_engine::window_step_facts(&dec, &pre, nullptr);
@@ -23398,6 +23411,10 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto foreign_unified_tick = [&]() {
             if (udrain == nullptr) return;
             urunning_look();
+            if (const uint64_t t = strata::metal_engine::window_kv_taken(); t != ukv_taken) {   // (a slot's K/V shrank to its new chat)
+                ukv_taken = t;
+                udrain->kv_gave();
+            }
             std::vector<saguaro::mem::PressureRequest> reqs;
             {
                 std::lock_guard<std::mutex> lk(fp_mu);
