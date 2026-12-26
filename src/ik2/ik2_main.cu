@@ -153,6 +153,8 @@ namespace k = ik2::k;
 // destructors may wait on the GPU while our threads still use it (#1136).
 #ifdef SAGUARO_IK2_HOSTED
 struct HostedLoadError { std::string what; };
+std::function<bool(std::vector<ik2::host::HostLayer>&, std::string&)> g_hosted_experts;
+size_t g_hosted_keep = 0;
 thread_local bool g_hosted_load = false;   // (the engine's thread while it loads: a refusal goes back to the host)
 #endif
 [[noreturn]] inline void fatal_exit() {
@@ -6623,6 +6625,9 @@ void hfetch_setup(const Model& M) {
 
 // (at load, after the tier: the buffers that can lend - every full visit's K and V in VRAM, no KV streaming)
 void lend_init(Model& M) {
+#ifdef SAGUARO_IK2_HOSTED
+    return;   // (the K / V is the host's)
+#endif
     const Config& c = M.c;
     if (getenv("SAGUARO_IK2_LEND") && !std::atoi(getenv("SAGUARO_IK2_LEND"))) return;
     if (getenv("SAGUARO_IK2_LEND_ROOM")) kLendRoom = std::max(kLendGuard + 8, std::atoi(getenv("SAGUARO_IK2_LEND_ROOM")));
@@ -12716,7 +12721,7 @@ int main(int argc, char** argv) {
         if (g_tpn > 1) exp_b /= g_tpn;            // (a member's share; the dense weights counted whole)
         g_dense_bytes = dense_b, g_exp_bytes = exp_b;
 #ifdef SAGUARO_IK2_HOSTED
-        kv_b = kv_b_start = 0;   // (the host's memory, booked by its plan)
+        kv_b = kv_b_start = g_hosted_keep;   // (the host allocates it later)
 #endif
         size_t fr0 = 0, tot0 = 0;
         CU(mem_info(&fr0, &tot0));
@@ -12918,8 +12923,6 @@ int main(int argc, char** argv) {
         if (g_apu && off_set != 1) g_off_want = false;
 #endif
 #ifdef SAGUARO_IK2_HOSTED
-        if (!g_fast_want) die("the host path keeps every expert in VRAM, and they do not fit here (experts in RAM: saguaro-ik2)");
-#endif
         if (g_tpn > 1 && !g_fast_want)
             tp_refuse("--tp: a member's share of the experts does not fit in VRAM beside the dense weights and its K / V cache "
                 "at this context (a smaller --max-context)");
@@ -12979,6 +12982,10 @@ int main(int argc, char** argv) {
                     fits && !g_off_want ? "every expert stays in VRAM"
                     : g_off_want ? "the experts in host memory, a tier of them in VRAM, the rest fetched by the GPU"
                                  : "the experts in host memory, a cache of them in VRAM");
+#ifdef SAGUARO_IK2_HOSTED
+        if (!g_fast_want && (g_tpn > 1 || !g_off_want || !g_off_dynamic || !g_hosted_experts || S.sv))
+            die("the experts do not fit in VRAM, and the host path keeps them in RAM only on one GPU with the dynamic cache");
+#endif
         // Drafting's defaults by layout (Ken 11-23, logs/saguaro/REPORT-ik2-draft-gain.md; each one set only where the
         // environment does not name it, so SAGUARO_IK2_<X>=0 / =1 still decides):
         // - wherever the drafter loads: DRAFT_SNAP (an agent's next turn reads only its new message, answers exact)
@@ -13670,6 +13677,25 @@ int main(int argc, char** argv) {
         }
         maya::platform::protocol_printf("experts: %.1f GiB, pinned once the VRAM tier is planned (only the ones it does not hold)\n",
                     host_total / 1073741824.0);
+#ifdef SAGUARO_IK2_HOSTED
+    } else if (g_off_want) {   // (the host's RAM store: each layer registered whole, read by the GPU where it is)
+        std::vector<ik2::host::HostLayer> hl;
+        std::string why;
+        if (!g_hosted_experts(hl, why)) die(why);
+        if ((int) hl.size() != c.n_layer) die("the host gave experts for " + std::to_string(hl.size()) + " layers");
+        const double tp0 = now();
+        for (int l = 0; l < c.n_layer; ++l) {
+            Layer& Ly = M.L[l];
+            Ly.host_contig = true;
+            Ly.slot_bytes = Ly.eb[0] + Ly.eb[1] + Ly.eb[2];
+            if (hl[l].bytes != Ly.slot_bytes || hl[l].stride < Ly.slot_bytes) die("layer " + std::to_string(l) + ": the host's experts have another size");
+            Ly.stride[0] = Ly.stride[1] = Ly.stride[2] = hl[l].stride;
+            Ly.host[0] = hl[l].base, Ly.host[1] = Ly.host[0] + Ly.eb[0], Ly.host[2] = Ly.host[1] + Ly.eb[1];
+            if (cudaHostRegister((void*) hl[l].base, hl[l].stride * c.E, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess)
+                die("the system would not lock layer " + std::to_string(l) + "'s experts in RAM for the GPU");
+        }
+        maya::platform::protocol_printf("experts in the host's RAM store: %.1f GiB, registered in %.1f s\n", host_total / 1073741824.0, now() - tp0);
+#endif
     } else {
         // Pinned host memory: anonymous mappings read into and then registered with CUDA, a layer as soon as its
         // reads are done (323 GiB in ~60 s from VAST); SAGUARO_IK2_ALLOC=hostalloc: cudaHostAlloc instead, which pins at
@@ -14297,6 +14323,9 @@ int main(int argc, char** argv) {
     const size_t room = g_fast_want ? (size_t) 256 << 20
                       : g_off_want ? (size_t) (getenv("SAGUARO_IK2_ROOM_MB") ? std::atof(getenv("SAGUARO_IK2_ROOM_MB")) : 1024.0) << 20
                                    : (size_t) 2 << 30;
+#ifdef SAGUARO_IK2_HOSTED
+    fr -= std::min(fr, g_hosted_keep);
+#endif
     const size_t budget = std::min((size_t) (cache_gb * 1073741824.0),
                                    fr > room + g_lookup_room ? fr - room - g_lookup_room : (size_t) 0);
     EC.tp = g_tp ? d : -1;
@@ -15140,7 +15169,7 @@ int main(int argc, char** argv) {
     };
 
 #ifdef SAGUARO_IK2_HOSTED
-    if (!g_fast) die("the resident path is off (the line above says why)");
+    if (!g_fast && !(g_off && g_off_dynamic)) die("neither the resident nor the offload path is on (the lines above say why)");
     hosted_serve(M);
     return 0;
 #endif
@@ -17943,10 +17972,13 @@ bool load(const Config& cfg, std::string& err) {
     }
     g_hstate = Hosted::kLoading;
     g_hchunk = cfg.chunk;
+    g_hosted_keep = cfg.keep;
+    g_hosted_experts = cfg.experts;
     std::thread([cfg] {
         std::vector<std::string> a = {"saguaro-ik2", "--model", cfg.model, "--serve", "--max-context", std::to_string(cfg.ctx),
                                       "--chunk", std::to_string(cfg.chunk), "--tp", std::to_string(cfg.tp),
                                       "--drafting", "off", "--kv-streaming", "off"};
+        if (cfg.cache_gb > 0) a.insert(a.end(), {"--cache-gb", std::to_string(cfg.cache_gb)});
         std::vector<char*> av;
         for (std::string& x : a) av.push_back(x.data());
         std::string why = "the engine ended while it loaded";

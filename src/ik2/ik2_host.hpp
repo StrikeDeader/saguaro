@@ -7,16 +7,28 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
 namespace ik2::host {
+
+// A layer's experts in host memory: expert e at base + e * stride (whole pages), its gate, up and down bytes in a row.
+struct HostLayer {
+    const uint8_t* base = nullptr;
+    size_t stride = 0, bytes = 0;
+};
 
 struct Config {
     std::string model;     // the GGUF (its first shard)
     int ctx = 0;           // the context (sizes the attention's work buffers)
     int chunk = 2048;      // the most tokens a forward pass reads; the sliding layers' rings hold window + chunk rows
     int tp = 1;            // the members: visible GPUs 0 .. tp - 1
+    size_t keep = 0;       // VRAM a GPU leaves free for the caller's own (the conversations' state, the logits)
+    double cache_gb = 0;   // the experts' VRAM at most, GiB (0: what is free)
+    // Every layer's experts in host memory, asked for only when they do not all fit in VRAM (null: refused then). The
+    // memory stays the caller's and outlives the engine; the engine registers it with the driver.
+    std::function<bool(std::vector<HostLayer>&, std::string&)> experts;
 };
 
 // One layer visit's state on its member's GPU. k, v: [cap][KV x D] rows (FP16 or FP8, SAGUARO_IK2_KV); the convs'
@@ -28,7 +40,8 @@ struct VisitState {
     bool operator==(const VisitState&) const = default;
 };
 
-// Loads the model; false + err. Every expert must fit in VRAM (else err says so).
+// Loads the model; false + err. One GPU whose VRAM does not hold every expert keeps a cache of them there (the engine's
+// dynamic offload path) and fetches the others from host memory.
 bool load(const Config& c, std::string& err);
 
 // tokens at pos .. pos + n - 1 of the conversation whose state is st ([member x visits + visit]). pos 0 starts it: the
