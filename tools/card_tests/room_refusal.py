@@ -209,7 +209,7 @@ def engines_up() -> list:
     return out
 
 
-def plan(a, arms: list) -> list:
+def plan(a, arms: list, slots: int = 2) -> list:
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8"))
     args = [str(x) for x in cfg.get("args") or []]
     value = {k: args[args.index(k) + 1] for k in ("--max-context", "--parallel") if k in args[:-1]}
@@ -225,11 +225,11 @@ def plan(a, arms: list) -> list:
         bad.append(f"a Saguaro server or engine is running (pid {', '.join(up)}): stop it first")
     if cfg.get("gpu") != [a.gpu]:
         bad.append(f"the config's cards are {cfg.get('gpu')}, not [{a.gpu}]")
-    if int(cfg.get("parallel") or value.get("--parallel") or 1) != 2:
-        bad.append("the config does not run 2 slots")
+    if int(cfg.get("parallel") or value.get("--parallel") or 1) != slots:
+        bad.append(f"the config does not run {slots} slots")
     if int(value.get("--max-context") or cfg.get("ctx") or 0) < 170000:
         bad.append("--max-context is under 170000")
-    if a.leave_mib < 3200:
+    if a.leave_mib is not None and a.leave_mib < 3200:
         bad.append("--leave-mib is under 3200: too near the 2.5 GiB floor")
     for arm, exe in (("new", os.environ.get("SAGUARO_TEST_EXE")), ("base", a.base_exe)):
         if arm in arms and not (exe and Path(exe).exists()):
@@ -239,7 +239,8 @@ def plan(a, arms: list) -> list:
         print(f"port {a.port}, folder {Path(a.out).resolve()}\nargs {' '.join(map(str, tc['args']))}")
     except ValueError as e:
         bad.append(str(e))
-    print(f"arms {', '.join(arms)}; RAM held to {a.leave_mib} MiB available (now {H.available_mib()} MiB)", flush=True)
+    held = f"RAM held to {a.leave_mib} MiB available" if a.leave_mib is not None else "no RAM held"
+    print(f"arms {', '.join(arms)}; {held} (now {H.available_mib()} MiB)", flush=True)
     return bad
 
 

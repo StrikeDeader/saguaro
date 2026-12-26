@@ -20,6 +20,7 @@ inline constexpr double kReadMs = 2000.0;     ///< a read runs at least this lon
 inline constexpr double kPauseMs = 2000.0;    ///< what one chunk of such a read may take while a slot decodes
 inline constexpr int64_t kChunkFloor = 1024;  ///< a smaller chunk pays the pass over the streamed experts too often
 inline constexpr double kAnswerMs = 10000.0;  ///< the most the answers get between two chunks of the read
+inline constexpr double kStuckReadMs = 30000.0;  ///< a read goes on so long after a turn in which no slot could decode
 inline constexpr double kIdleMs = 50.0;       ///< with kIdleLooks: no window or draft under way for so long ...
 inline constexpr int kIdleLooks = 8;          ///< ... and at so many looks in a row (one slow step is not idleness)
 
@@ -40,31 +41,33 @@ inline bool on(const char* e, bool file_only, bool dflt = kDefaultOn) {
 }
 
 /// Whether a read takes turns: the switch, a setup whose slots wait for reads, and a plain text read (a picture's read
-/// owns the position table until it ends, a vector-off request the engine).
-inline bool applies(bool switch_on, bool serial, bool img, bool reserved) {
-    return switch_on && serial && !img && !reserved;
+/// owns the position table until it ends, a vector-off request the engine) of no high priority (prio 2 gives way to nobody).
+inline bool applies(bool switch_on, bool serial, bool img, bool reserved, int prio) {
+    return switch_on && serial && !img && !reserved && prio != 2;
 }
 
 /// Whether the read stops at its next chunk for the answers (`run_ms`: since this leg of it started).  `small`: its
-/// chunks are sized to kPauseMs, and one a little faster must not make the leg two of them.
-inline bool read_gives_way(bool applies, bool decoding, double run_ms, bool small = false) {
-    return applies && decoding && run_ms >= (small ? kReadMs / 2 : kReadMs);
+/// chunks are sized to kPauseMs, and one a little faster must not make the leg two of them.  `was_stuck`: no slot could
+/// decode in the turn before (one waits for memory this read holds, say): it reads on, and only looks again now and then.
+inline bool read_gives_way(bool applies, bool decoding, double run_ms, bool small = false, bool was_stuck = false) {
+    return applies && decoding && run_ms >= (was_stuck ? kStuckReadMs : small ? kReadMs / 2 : kReadMs);
 }
 
 /// The read's chunk while a slot decodes: about kPauseMs at the rate its last leg had (`tokens_per_s`, 0: none yet), the
 /// fixed cost of a chunk included, so the size settles where a chunk takes that long.  0: the read's own chunk.
-inline int64_t small_chunk(bool applies, bool decoding, int64_t chunk, double tokens_per_s) {
-    if (!applies || !decoding) return 0;
+/// After a turn in which no slot could decode as well.
+inline int64_t small_chunk(bool applies, bool decoding, int64_t chunk, double tokens_per_s, bool was_stuck = false) {
+    if (!applies || !decoding || was_stuck) return 0;
     const int64_t c = beside_chunk(chunk, tokens_per_s, kPauseMs, kChunkFloor) / 256 * 256;
     return c > 0 && c < chunk ? c : 0;
 }
 
 /// How long the slots decode before the paused read goes on.  An answer that has just been admitted (`fresh`) gets the
-/// whole budget, so a short one ends in it; the others as long as the read's last leg took.  `used_ms`: what the answers
-/// had since the read last ran - questions that keep coming cannot hold it for ever.
-inline double answer_ms(bool fresh, double read_leg_ms, double used_ms) {
+/// whole budget, so a short one ends in it; the others as long as the read's last leg took.  `waited_ms`:
+/// since THIS read last ran, whatever ran meanwhile (turns, shorter reads): prompts that keep coming cannot hold it for ever.
+inline double answer_ms(bool fresh, double read_leg_ms, double waited_ms) {
     const double turn = fresh ? kAnswerMs : std::min(read_leg_ms, kAnswerMs);
-    return std::max(0.0, std::min(turn, kAnswerMs - used_ms));
+    return std::max(0.0, std::min(turn, kAnswerMs - waited_ms));
 }
 
 /// Whether a new answer still has its long turn to come after one of `ms`: the budget had cut that one short.

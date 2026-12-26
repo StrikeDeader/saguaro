@@ -20101,6 +20101,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             int turns = 0;
             double leg_max_ms = 0.0;               // its longest leg that ended for a turn, and the last small chunk
             int64_t turn_chunk = 0;
+            Clock::time_point t_ran{};             // when it last gave way: what it has waited since bounds the answers' turns
+            bool turn_stuck = false;               // no slot could decode in its last turn: its next leg is a long one
             // SAGUARO_SLOT_ADMIT_MULTI: its pieces in the prompt path's queue, the set-up thread before them, the turn
             // checkpoint's stage parts (each saved by its stage when that stage reaches turn_at)
             std::atomic<int> inflight{0};
@@ -21258,18 +21260,20 @@ vs.d_skip_usage = gs.d_skip_usage;
         // and its run gave the prompt's buffers back
         static const bool read_turns_on = strata::program::read_turns::on(std::getenv("SAGUARO_READ_TURNS"), adm_serial_file);
         auto turns_apply = [&](const AdmJob& j) {
-            return strata::program::read_turns::applies(read_turns_on, adm_serial != nullptr, j.r.img, cvec_off_b >= 0);
+            return strata::program::read_turns::applies(read_turns_on, adm_serial != nullptr, j.r.img, cvec_off_b >= 0, j.r.prio);
         };
         double leg_tokens_s = 0.0;   // the last leg's read rate: sizes the chunk of a read beside decoding slots
         // the slots decode for `ms`, the read `j` waiting: less when none decodes any more, when none can (a slot held for
         // room beside a read), when a shorter admission comes (taken out of line into adm_short), a high one is queued (its read cuts `j`) or `j` is cancelled.
         // Nothing is in flight after it.  false: the engine cannot go on
-        auto answers_turn = [&](const AdmJob& j, double ms) -> bool {
+        auto answers_turn = [&](AdmJob& j, double ms) -> bool {
             const auto t0 = Clock::now();
             auto ran = t0;
             int idle = 0;
             auto since = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
-            while (batch_on() && since(t0) < ms && !strata::program::read_turns::stuck(idle, since(ran))) {
+            j.turn_stuck = false;
+            while (batch_on() && since(t0) < ms) {
+                if (strata::program::read_turns::stuck(idle, since(ran))) { j.turn_stuck = true; break; }
                 {
                     std::lock_guard<std::mutex> lk(in_mu);
                     strata::serve::adm_lines(admission_parse_state);
@@ -21566,7 +21570,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 },
                 yarn_trim};
 #if !defined(SAGUARO_GPU_METAL)   // (there a chunk's cost is mostly its pass over the experts, whatever its rows)
-            rrs.turn_chunk = strata::program::read_turns::small_chunk(turns, batch_on(), sp.chunk(), leg_tokens_s);
+            rrs.turn_chunk = strata::program::read_turns::small_chunk(turns, batch_on(), sp.chunk(), leg_tokens_s, j.turn_stuck);
             if (rrs.turn_chunk > 0) j.turn_chunk = rrs.turn_chunk;
 #endif
             // PLAN-slot-cvec-honour: the reserved request's own read runs without the control vector - the flag
@@ -21606,7 +21610,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (!give_way.load() &&
                     strata::program::read_turns::read_gives_way(
                         turns, batch_on(), std::chrono::duration<double, std::milli>(Clock::now() - t_read).count(),
-                        rrs.turn_chunk > 0)) {
+                        rrs.turn_chunk > 0, j.turn_stuck)) {
                     for_turn = true;
                     give_way.store(true);
                 }
@@ -21720,6 +21724,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 strata::program::read_stop::End::stopped)
                 return keep_where_stopped("its read was stopped");
             j.leg_ms = read_ms;
+            j.turn_stuck = false;
             if (turns && read_ms > 0.0 && j.at - at0 >= strata::program::read_turns::kChunkFloor)
                 leg_tokens_s = 1000.0 * (double) (j.at - at0) / read_ms;
             if (paused && for_turn) j.leg_max_ms = std::max(j.leg_max_ms, read_ms);
@@ -22932,7 +22937,6 @@ vs.d_skip_usage = gs.d_skip_usage;
             bool fatal = false;
             std::vector<std::unique_ptr<AdmJob>> paused;   // reads a shorter one paused, the latest last
             bool fresh_answer = false;                     // a slot began to decode since the answers' last turn
-            double turn_used_ms = 0.0;                     // what the answers had since a paused read last ran
             // the job of a line taken out of in_lines: nullptr when it ends at once (a bad line, cancelled, refused)
             auto take = [&](const std::string& l) -> std::unique_ptr<AdmJob> {
                 auto j = std::make_unique<AdmJob>();
@@ -22975,10 +22979,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (fatal) return false;
                 if (cur) {
                     adm_paused[(size_t) cur->r.slot] = 0;
-                    const bool resumed = cur->turns > 0 || cur->pauses > 0;
                     const AdmEnd e = adm_read(*cur);
                     if (e == AdmEnd::fatal) return false;
-                    if (e == AdmEnd::paused || resumed) turn_used_ms = 0.0;
                     if (e == AdmEnd::done) {
                         fresh_answer = fresh_answer || bs[(size_t) cur->r.slot].active;
                         if (cur->turns > 0)
@@ -22989,6 +22991,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     }
                     if (e == AdmEnd::paused) {
                         adm_paused[(size_t) cur->r.slot] = 1;
+                        cur->t_ran = Clock::now();
                         paused.push_back(std::move(cur));
                     }
                     cur.reset();
@@ -23003,12 +23006,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 if (!paused.empty() && batch_on() && turns_apply(*paused.back())) {   // the answers' turn first
                     AdmJob& pj = *paused.back();
-                    const double ms = strata::program::read_turns::answer_ms(fresh_answer, pj.leg_ms, turn_used_ms);
+                    const double ms = strata::program::read_turns::answer_ms(
+                        fresh_answer, pj.leg_ms, std::chrono::duration<double, std::milli>(Clock::now() - pj.t_ran).count());
                     if (ms > 0.0) {
                         const auto tt = Clock::now();
                         if (!answers_turn(pj, ms)) return false;
                         const double took = std::chrono::duration<double, std::milli>(Clock::now() - tt).count();
-                        turn_used_ms += took;
                         fresh_answer = strata::program::read_turns::still_fresh(fresh_answer, ms) && batch_on();
                         ++pj.turns;
                         pj.turns_ms += took;

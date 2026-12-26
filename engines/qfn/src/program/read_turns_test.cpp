@@ -42,7 +42,38 @@ static Run simulate(bool turns, int chunks, double chunk_ms, double need, double
     return r;
 }
 
+// a long read beside a running answer, and shorter prompts one after the other: each comes 1 s after the one before is read,
+// has 9 chunks of its own and takes turns too.  `per_job`: the budget counts from the long read's own last chunk; else from
+// the last chunk of any read (the rule before).  Returns the longest the long read stood still within `limit` ms.
+static double longest_wait(bool per_job, double limit) {
+    const double chunk = 2000;
+    double t = 0, next = 0, worst = 0;
+    int left = 75;
+    while (left > 0 && t < limit) {
+        t += chunk; --left;
+        const double ran = t;
+        double any = t;          // when any read last ran
+        bool fresh = false;
+        while (t < limit) {
+            const double ms = rt::answer_ms(fresh, chunk, t - (per_job ? ran : any));
+            if (next > t + ms || ms <= 0) { t += ms; break; }
+            t = std::max(t, next);   // the turn ends for the shorter prompt
+            for (int i = 0; i < 9; ++i) t += chunk + (i < 8 ? rt::answer_ms(false, chunk, 0) : 0);
+            any = t;
+            fresh = true;
+            next = t + 1000;
+        }
+        worst = std::max(worst, t - ran);
+    }
+    return worst;
+}
+
 int main() {
+    check(longest_wait(false, 600000) > 500000, "counted from any read's chunk, shorter prompts starve a long read");
+    check(longest_wait(true, 600000) <= rt::kAnswerMs + 9 * 2 * 2000, "counted from its own, it waits for its budget and one of them");
+    check(!rt::applies(true, true, false, false, 2) && rt::applies(true, true, false, false, 1), "a high read gives way to nobody");
+    check(!rt::read_gives_way(true, true, 5000, true, true) && rt::read_gives_way(true, true, rt::kStuckReadMs, false, true), "after a stuck turn the read goes on for long");
+    check(rt::small_chunk(true, true, 8192, 900, true) == 0, "and in its own chunks");
     check(rt::default_on(false, false) && !rt::default_on(true, false) && !rt::default_on(false, true), "on with CUDA, off on HIP and Metal");
     check(rt::on(nullptr, true) == rt::kDefaultOn && rt::on("", true) == rt::kDefaultOn, "unset or empty: the backend's default");
     for (const bool dflt : {false, true})
@@ -63,11 +94,11 @@ int main() {
         one.*why = both.*why = true;
         check(!serial_by_file_only(one, {}) && !serial_by_file_only(both, {}), "another reason, alone or beside the file source");
     }
-    check(rt::applies(true, true, false, false), "a text read where the slots wait takes turns");
-    check(!rt::applies(false, true, false, false), "switch off");
-    check(!rt::applies(true, false, false, false), "reads that run beside the slots");
-    check(!rt::applies(true, true, true, false), "a picture's read");
-    check(!rt::applies(true, true, false, true), "a reserved engine");
+    check(rt::applies(true, true, false, false, -1), "a text read where the slots wait takes turns");
+    check(!rt::applies(false, true, false, false, -1), "switch off");
+    check(!rt::applies(true, false, false, false, -1), "reads that run beside the slots");
+    check(!rt::applies(true, true, true, false, -1), "a picture's read");
+    check(!rt::applies(true, true, false, true, -1), "a reserved engine");
     check(!rt::read_gives_way(true, false, 1e9), "a lone read never stops");
     check(!rt::read_gives_way(true, true, rt::kReadMs - 1) && rt::read_gives_way(true, true, rt::kReadMs), "a read has its turn first");
     check(!rt::read_gives_way(false, true, 1e9), "turns off: the read never stops for an answer");
