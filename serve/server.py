@@ -7092,12 +7092,13 @@ class Service:
             if any(kind == "video" for kind, _ in media):
                 raise ValueError(f"{self.model} on the model host reads pictures, not videos")
             pics = nemochonk.prepare_pictures(self, images)
-            # (host-pictures-141 step 4) each picture's key: the first 64 bits of the hash of its prepared
-            # pixels - the bytes the tower reads, so two sources that decode to the same picture carry the
+            # (host-pictures-141 step 4) each picture's key: the first 64 bits of the hash of its sides and
+            # prepared pixels - the bytes the tower reads, so two sources that decode to the same picture carry the
             # same key, and a key fits the host's uint64 (its wire takes at most 16 hex chars per key).
             # The drivers send them as the request's strata_img_keys, and the host's store matches a record
             # only while its own keys are a prefix of these: a changed picture is another chat (QFN #2228 / #36)
-            given["_img_keys"] = [hashlib.sha256(p.rgb).hexdigest()[:16] for p in pics]
+            given["_img_keys"] = [hashlib.sha256(b"%dx%d " % (p.width, p.height) + p.rgb).hexdigest()[:16]
+                                  for p in pics]
             ids, starts = nemochonk.expand_ids(self, ids, pics)
             d = getattr(self, "host_pics_dir", None)
             if d is None:
@@ -10105,6 +10106,8 @@ def make_handler(svc: Service):
             oreq = {**oreq, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume")}
             if kw.get("_gen_tail"):
                 oreq = {**oreq, "_gen_tail": kw["_gen_tail"]}
+            if kw.get("_img_keys"):                         # (the pictures' keys, as in run_with_mcp)
+                oreq = {**oreq, "strata_img_keys": kw["_img_keys"]}
             if kw.get("_turn") is not None:                 # (PLAN-port-conv-reuse: the turn's messages, for the engine)
                 oreq = {**oreq, "_turn": kw["_turn"]}
             oreq = {**oreq, "_conv_label": kw.get("_conv_label")}   # (the Monitor's conversation row: its first words)
@@ -11317,6 +11320,8 @@ def make_handler(svc: Service):
                 sampling["_think_resume"] = kw.get("_think_resume")
                 if kw.get("_gen_tail"):
                     sampling["_gen_tail"] = kw["_gen_tail"]
+                if kw.get("_img_keys"):                     # (the pictures' keys, as in run_with_mcp)
+                    sampling["strata_img_keys"] = kw["_img_keys"]
                 if kw.get("_turn") is not None:             # (PLAN-port-conv-reuse: the turn's messages)
                     sampling["_turn"] = kw["_turn"]
                 sampling["_conv_label"] = kw.get("_conv_label")   # (the Monitor's conversation row: its first words)
@@ -11367,6 +11372,8 @@ def make_handler(svc: Service):
             req = {**req, "_think_resume": kw.get("_think_resume")}
             if kw.get("_gen_tail"):                            # the reply's opening (gt=)
                 req = {**req, "_gen_tail": kw["_gen_tail"]}
+            if kw.get("_img_keys"):                            # (the pictures' keys, as in run_with_mcp)
+                req = {**req, "strata_img_keys": kw["_img_keys"]}
             if kw.get("_turn") is not None:                     # (PLAN-port-conv-reuse: the turn's messages)
                 req = {**req, "_turn": kw["_turn"]}
             req = {**req, "_conv_label": kw.get("_conv_label")}   # the Monitor's conversation row: its first words
@@ -11481,6 +11488,8 @@ def make_handler(svc: Service):
             req = {**req, "_think_resume": kw.get("_think_resume")}
             if kw.get("_gen_tail"):                            # the reply's opening (gt=)
                 req = {**req, "_gen_tail": kw["_gen_tail"]}
+            if kw.get("_img_keys"):                            # (the pictures' keys, as in run_with_mcp)
+                req = {**req, "strata_img_keys": kw["_img_keys"]}
             if kw.get("_turn") is not None:                     # (PLAN-port-conv-reuse: the turn's messages)
                 req = {**req, "_turn": kw["_turn"]}
             req = {**req, "_conv_label": kw.get("_conv_label")}   # the Monitor's conversation row: its first words

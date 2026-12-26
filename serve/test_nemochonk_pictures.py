@@ -12,7 +12,9 @@ nemochonk_vision_seat_test), and the blob against serve/img1.py's readers.
 from __future__ import annotations
 
 import base64
+import http.client
 import io
+import json
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,7 +22,7 @@ from types import SimpleNamespace
 from serve import img1
 from serve.families import nemochonk
 from serve.frontend import ChatTemplate, openai_to_messages
-from serve.server import ByteTokenizer, MockEngine, Service
+from serve.server import ByteTokenizer, MockEngine, Service, serve
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC = ROOT / "tools" / "mistral5" / "chat_template.jinja"
@@ -229,6 +231,70 @@ class PictureKeysTest(unittest.TestCase):
                                             "image_url": {"url": data_url_color(56, 56, (99, 8, 7))}},
                                            {"type": "text", "text": "?"}])
         self.assertNotEqual(k1, k2)
+
+    def test_the_sides_are_part_of_the_key(self):
+        # one colour, 56 x 112 and 112 x 56: the same bytes, another picture
+        k1, k2 = (self.keys_of(self.service(), [{"type": "image_url", "image_url": {"url": data_url(*wh)}},
+                                                {"type": "text", "text": "?"}]) for wh in ((56, 112), (112, 56)))
+        self.assertNotEqual(k1, k2)
+
+
+class KeysReachTheEngineTest(unittest.TestCase):
+    """Every API hands the pictures' keys to the engine: without them a changed picture goes on from the old one's state."""
+
+    @classmethod
+    def setUpClass(cls):
+        class Sampled(MockEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                self.last_sampling = dict(sampling or {})
+                yield from super().generate(ids, max_new, sampling, cancel, embeddings)
+
+        tok = PictureTok()
+        cls.engine = Sampled(tok, "ok", max_context=32768)
+        cls.engine.images = True
+        svc = Service(cls.engine, tok, ChatTemplate(PUBLIC))
+        svc.model_management = True                          # (/api/chat)
+        cls.httpd = serve(svc, port=0)
+        cls.addClassCleanup(cls.httpd.server_close)
+        cls.addClassCleanup(cls.httpd.shutdown)
+
+    def keys(self, path, body):
+        self.engine.last_sampling = {}
+        c = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=60)
+        self.addCleanup(c.close)
+        c.request("POST", path, json.dumps({"model": "x", "stream": False, **body}), {"Content-Type": "application/json"})
+        r = c.getresponse()
+        text = r.read()
+        self.assertEqual(r.status, 200, text)
+        return self.engine.last_sampling.get("strata_img_keys")
+
+    def check(self, path, body_of):
+        a, b = (self.keys(path, body_of(data_url_color(56, 56, rgb))) for rgb in ((1, 2, 3), (4, 5, 6)))
+        self.assertEqual(len(a or ()), 1)
+        self.assertRegex(a[0], r"^[0-9a-f]{16}$")
+        self.assertNotEqual(a, b)
+
+    def test_chat_completions(self):
+        self.check("/v1/chat/completions", lambda url: {"max_tokens": 8, "messages": [
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}},
+                                         {"type": "text", "text": "?"}]}]})
+        self.assertIsNone(self.keys("/v1/chat/completions", {"max_tokens": 8, "messages": [
+            {"role": "user", "content": "no picture"}]}))
+
+    def test_responses(self):
+        self.check("/v1/responses", lambda url: {"max_output_tokens": 8, "input": [
+            {"role": "user", "content": [{"type": "input_image", "image_url": url},
+                                         {"type": "input_text", "text": "?"}]}]})
+
+    def test_messages(self):
+        self.check("/v1/messages", lambda url: {"max_tokens": 8, "messages": [
+            {"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                                                      "data": url.split(",", 1)[1]}},
+                                         {"type": "text", "text": "?"}]}]})
+
+    def test_ollama_chat(self):
+        self.check("/api/chat", lambda url: {"messages": [
+            {"role": "user", "content": "?", "images": [url.split(",", 1)[1]]}]})
 
 
 if __name__ == "__main__":
