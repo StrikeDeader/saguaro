@@ -4023,7 +4023,7 @@ def engine_stamp_target(cfg: dict) -> str | None:
     return BS.target_for_program(Path(str(exe)).name)
 
 
-def engine_stamp_verdict(cfg: dict) -> tuple:
+def engine_stamp_verdict(cfg: dict, aside: Path | None = None) -> tuple:
     """(--update, PLAN-build-stamp-1310 item 2) Is the engine a config runs the one the checked-out tree compiles
     now?  Returns (verdict, target, expected):
       ("current", target, expected) - the built engine's stamp IS the tree's: nothing to rebuild, and a matching
@@ -4053,8 +4053,10 @@ def engine_stamp_verdict(cfg: dict) -> tuple:
     verdict, expected = BS.verdict(ROOT, target, rec)
     if verdict == "current":
         # (a matching stamp over a binary that is gone, or over one far older than its stamp, is not a
-        #  current engine: a deleted binary, or an old binary restored beside a new stamp - rebuild it)
-        if engine_outputs_missing(Path(str(exe))) or stamp_binary_stale(Path(str(exe)), stamp_path):
+        #  current engine: a deleted binary, or an old binary restored beside a new stamp - rebuild it.
+        #  `aside`: --update moved a running engine aside before asking, and the aside IS the binary then)
+        if engine_outputs_missing(Path(str(exe)), aside) or \
+                stamp_binary_stale(aside if aside is not None else Path(str(exe)), stamp_path):
             verdict = "rebuild"
     return (verdict, target, expected)
 
@@ -5580,7 +5582,7 @@ def do_update(a) -> int:
             #  seconds and nothing is compiled; a differing or missing one rebuilds that engine from a clean build
             #  dir; an engine this version does not stamp, or an engine file built elsewhere, falls back to the
             #  source-hash refresh exactly as before)
-            verdict, target, expected = engine_stamp_verdict(cfg)
+            verdict, target, expected = engine_stamp_verdict(cfg, aside)
             gone = engine_outputs_missing(exe, aside) if verdict == "current" else []
             if gone:
                 # (the stamp matches but the build's outputs are gone - a binary or the libraries beside it: the
