@@ -209,7 +209,7 @@ static void vs_core(uint32_t wt, const char* name, size_t in, size_t out) {
         std::vector<std::vector<float>> yu(nt, std::vector<float>(r1 - r0)), yd(nt, std::vector<float>(r1 - r0));
         float* yup[8];
         float* ydp[8];
-        for (int i = 0; i < kMaxN; ++i) {
+        for (int i = 0; i < nt; ++i) {
             yup[i] = yu[i].data();
             ydp[i] = yd[i].data();
         }

@@ -1,16 +1,25 @@
 // models/nemochonk/moe/moe_cpu_lane.hpp - NemoChonk (Mistral 5 Nano) MoE, job N0.8: the CPU lane - the
 // RAM-resident experts' rows on the x86 tiers (AVX1 / AVX2 / AVX-512, plus the scalar reference), one
-// body per tier (moe/moe_lane_kern.inc, DS4's ds4_mx_kern.inc pattern), bit-identical across tiers (DS4's
-// rule): the only tier-specific part is the MXFP4 experts' exact int32 32-block dots - exact integers
-// (|D| <= 48768), so every width gives the same numbers - and the f32 epilogue and the block-order
-// accumulation are one shared baseline function (moe_cpu_lane.cpp's finish), outside any tier, so the
-// tier never changes an answer.  The numbers are the CPU core's (moe.hpp): the activations are
+// body per tier (moe/moe_lane_kern.inc, DS4's ds4_mx_kern.inc pattern): the MXFP4 experts' exact int32
+// 32-block dots are bit-identical across tiers (DS4's rule) - exact integers (|D| <= 48768), every width
+// the same numbers, and the f32 epilogue and block-order accumulation are one shared baseline function
+// (moe_cpu_lane.cpp's finish), outside any tier.  The Q8_K-activation types take QFN's vector rows (see
+// below), whose integer sums are exact but whose float order is the kernel's.  The numbers are the CPU
+// core's (moe.hpp): the activations are
 // act_quant's (the golden's q8_0_act / quantize_row_q8_K rules - the lane quantises nothing itself),
 // each row's dot the core's qrow_dot op for op (MXFP4: the per-32 exact int dot times
 // (act_scale * weight_scale) in f32, summed in f32 in block order; the Q8_K-activation types (Q2_K, IQ3_S,
-// and since N1.3 the UD packs' Q4_K / Q5_K / Q6_K and IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ1_S): ggml's generic rows
-// through wblock256, on every tier - vector IQ rows are a follow-up, DS4's ds4_iq512_kern.inc /
-// iq_avx1_kern.inc the idea source), the up's relu^2 tanh clamp the core's relu2_one.  A baseline build
+// and since N1.3 the UD packs' Q4_K / Q5_K / Q6_K and IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ1_S): the scalar
+// row is ggml's generic rows through wblock256 / kquant_row_dot, and vector rows (nc-lane-vector-142) take
+// QFN's kernels on the tiers that have them - the shared AVX1 include (include/saguaro/kernels/cpu/
+// iq_avx1_kern.inc) and engines/qfn's iq_avx2.cpp / iq_avx512.cpp / kq_avx2.cpp / kq_avx1.cpp, compiled into
+// this library (moe_cpu_lane.cpp packs the lane's ac / ad into their block_q8_K activations once per call).
+// The integer sums are exact on every tier; the float accumulation order is the vector kernel's (ggml's
+// AVX / AVX2 / AVX-512 order, not the generic row's), so a vector row is bit for bit where its kernel
+// keeps ggml's order and within the test's bound elsewhere - the scalar row stays the fallback, the
+// comparison, and the only row for Q3_K and for a tier without a kernel for the type.  NEMOCHONK_LANE_VECTOR=0
+// forces the scalar row (read once, one log line).  The up's relu^2 tanh clamp is the core's relu2_one,
+// applied after the raw dot on every tier.  A baseline build
 // (no FMA target, as this project's x86 baseline) gives the core's bits exactly; an FMA-compiled
 // consumer of moe.hpp may contract its accumulate one ulp a block (the bars absorb that).  The tier is
 // picked at first use by CPUID, deterministically (no measurement, no SAGUARO_* knob - CFG-2); the

@@ -51,11 +51,36 @@ endif()
 # N0.7: the family's MoE library - the CPU core is the header nemochonk/moe/moe.hpp; moe_buffers.cpp is the
 # device buffer plan (empty without a backend), moe_gpu.cu the kernels.  One target, as the plan binds.
 # N0.8: moe_cpu_lane.cpp the CPU lane - the RAM experts' rows on the x86 tiers (moe_lane_kern.inc one
-# body per tier), bit-identical across tiers and to the core.
+# body per tier), bit-identical across tiers and to the core for MXFP4; the Q8_K-activation types take
+# QFN's vector rows (nc-lane-vector-142, see moe_cpu_lane.hpp) - the shared AVX1 include
+# (include/saguaro/kernels/cpu/iq_avx1_kern.inc) and engines/qfn's iq / kq kernel TUs below, the same
+# files engines/qfn/CMakeLists.txt compiles for strata_kernels_cpu, per-file ISA flags as there.
 # third_party/ggml: the block layouts and codebook grids (llama.cpp MIT) the core and the kernels read.
 add_library(nemochonk_moe STATIC moe/moe_buffers.cpp moe/moe_cpu_lane.cpp)
-target_include_directories(nemochonk_moe PUBLIC ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/third_party/ggml)
+target_include_directories(nemochonk_moe PUBLIC ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/third_party/ggml
+                                                ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/engines/qfn/include)
 target_link_libraries(nemochonk_moe PUBLIC maya_warnings)
+# the QFN vector rows (x86, GCC / Clang: their per-function / per-file ISA spellings).  MSVC / other
+# hosts compile none of them and the lane takes the scalar rows (moe_cpu_lane.cpp's NL_VECTOR guard).
+# iq_avx2.cpp's VNNI forms are off (SAGUARO_AVXVNNI=0: the plain forms, same bits - its iq256x_rows
+# keep ggml's float order); iq256_variant()'s gather probes are provided by moe_cpu_lane.cpp
+# (expert_layout.cpp itself is not compiled here - its other entry points pull hadamard / q2_0 /
+# act_quant TUs).  The AVX-512 TU takes -ffp-contract=off as the root maya_kernels_cpu build does.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|i.86" AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+  set(NEMOCHONK_QFN_CPU ${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/iq_avx2.cpp
+                        ${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/iq_avx512.cpp
+                        ${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/kq_avx2.cpp
+                        ${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/kq_avx1.cpp)
+  target_sources(nemochonk_moe PRIVATE ${NEMOCHONK_QFN_CPU})
+  set_source_files_properties(${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/iq_avx2.cpp PROPERTIES
+                              COMPILE_OPTIONS "-mavx2;-mfma;-mf16c" COMPILE_DEFINITIONS SAGUARO_AVXVNNI=0)
+  set_source_files_properties(${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/iq_avx512.cpp PROPERTIES
+                              COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx512vpopcntdq;-mbmi2;-mf16c;-mfma;-ffp-contract=off")
+  set_source_files_properties(${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/kq_avx2.cpp PROPERTIES
+                              COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  set_source_files_properties(${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/kq_avx1.cpp PROPERTIES
+                              COMPILE_OPTIONS "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
+endif()
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   target_compile_definitions(nemochonk_moe PUBLIC NEMOCHONK_MOE_GPU=1)
   target_sources(nemochonk_moe PRIVATE moe/moe_gpu.cu)
