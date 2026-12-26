@@ -1458,7 +1458,7 @@ void move_cases(bool device) {
 // inside the call, as a SIGTERM does while a read is on the card.
 struct SlowModel final : sm::Model {
     std::unique_ptr<sm::Model> m;
-    std::atomic<bool> entered{false}, release{false};
+    std::atomic<bool> entered{false}, release{false}, decoding{false}, release_decode{false};
     int prefills = 0, decodes = 0;
     explicit SlowModel(std::unique_ptr<sm::Model> inner) : m(std::move(inner)) {}
     sm::Status bind(const BindInput& in) override { return m->bind(in); }
@@ -1472,8 +1472,8 @@ struct SlowModel final : sm::Model {
     }
     sm::Status decode(const sm::Step& s, sm::StepOut& o) override {
         if (decodes == 0) {
-            entered.store(true);
-            for (int i = 0; i < 5000 && !release.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            decoding.store(true);
+            for (int i = 0; i < 5000 && !release_decode.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         ++decodes;
         return m->decode(s, o);
@@ -1534,18 +1534,20 @@ void quit_cases(bool device) {
         sched::HostConfig hc;
         hc.rows = 3, hc.max_draft = 0, hc.chunk = 64, hc.stuck_ms = 60, hc.retry_ms = 5;
         auto loop = make_loop(*sm, *mem, store, ev, hc);
+        sm->release.store(true);   // the reads run; only the first step stands still
         std::thread t([&] { loop->run(); });
         for (int s = 0; s < 3; ++s) {
             sched::Submit sub;
             sub.slot = s, sub.prompt = prompt_of(10 + s, 20), sub.max_new = 200, sub.params.greedy = true;
             loop->submit(std::move(sub));
         }
-        for (int i = 0; i < 5000 && !sm->entered.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        CHECK(sm->entered.load());
+        for (int i = 0; i < 5000 && !sm->decoding.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(sm->decoding.load());
         loop->quit();
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        sm->release.store(true);
+        sm->release_decode.store(true);
         t.join();
+        CHECK(sm->decodes == 1);   // the step under way, then the stop: no chat writes another step
         for (int s = 0; s < 3; ++s) {
             CHECK(ev.s[s].finish == "cancel");
             const auto ref = toy::toy_greedy(prompt_of(10 + s, 20), 200);
