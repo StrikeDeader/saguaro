@@ -986,6 +986,29 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         sc.make_room = [budget](int dev, size_t bytes, bool failed, uint64_t conv) {
             if (budget->store) budget->cards.make_room(dev, budget->store->card_bytes(dev), bytes, failed, conv);
         };
+        // SAGUARO_HOST_GIVEWAY_TABLE (ref/ELASTIC-HOST-PLAN.md 5.1): the card budget gives way in the compiled
+        // give-way table's order (config::kGiveWayOrder, read there and never retyped - D-002) instead of the
+        // family's single give_way at the cache's floor: rank 1 (the Store's saved RAM copies) and rank 5 (the
+        // family's expert RAM tier) before rank 7 (the cache).  Ranks 3/6 (the idle-VRAM split at kRecentS) are
+        // the Store's idle pass's job (step 2), 2/4 (page cache, PLE rows) have no host source; 8/9 pause.  The
+        // RAM ranks free host RAM, not card bytes - logged with their rank, not booked into the card budget.
+        // OFF until measured (ref/RULES.md): one line at load says it is on.
+        if (const char* v = std::getenv("SAGUARO_HOST_GIVEWAY_TABLE"); v && v[0] == '1') {
+            budget->cards.table = true;
+            budget->cards.sources.push_back({give_way_rank("saved_ram_copies"), "saved copies", false,
+                [budget](int, uint64_t want) -> uint64_t {
+                    return budget->store ? budget->store->give_saved_copies(want) : 0;
+                }});
+            budget->cards.sources.push_back({give_way_rank("expert_ram_tier"), "expert RAM tier", false,
+                [mdl](int, uint64_t want) -> uint64_t { return mdl->give_ram(want); }});
+            budget->cards.sources.push_back({give_way_rank("expert_vram_cache"), budget->cards.name, true,
+                [budget](int dev, uint64_t want) -> uint64_t {
+                    return budget->cards.give_way ? budget->cards.give_way(dev, want) : 0;
+                }});
+            std::fprintf(stderr, "[host] SAGUARO_HOST_GIVEWAY_TABLE is on: the card budget gives way in the compiled "
+                                 "table's order (saved copies, expert RAM tier, then the %s), not the cache's floor "
+                                 "alone\n", budget->cards.name.c_str());
+        }
     }
     conv::Store store(spec, *memory, sc);
     budget->store = &store;

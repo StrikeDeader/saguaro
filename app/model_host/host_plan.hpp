@@ -9,7 +9,9 @@
 // state at the full context on that card, the logits window on the head's card.  Pure: no allocation, no device.
 #pragma once
 
+#include "saguaro/config/tuning_table_generated.hpp"
 #include "saguaro/exec/facts.hpp"
+#include "saguaro/mem/evictable.hpp"
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/mem/planner.hpp"
 #include "saguaro/mem/pressure.hpp"
@@ -21,6 +23,7 @@
 #include <cstdlib>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -419,6 +422,15 @@ inline std::vector<uint64_t> cache_bytes(const CacheFit& f) {
     return b;
 }
 
+// The compiled give-way table's rank for a step id, or -1 (a wiring error: the id is not in the table).  The
+// ids are the table's own wording (config::kGiveWayOrder's `id`), read from there and never retyped (D-002);
+// QFN's give_way_rank, engines/qfn/src/program/evict_conversations.hpp:58-62, the host's copy of it.
+inline int give_way_rank(std::string_view id) {
+    for (const config::GiveWayStep& s : config::kGiveWayOrder)
+        if (id == s.id) return s.rank;
+    return -1;
+}
+
 // Book as used, per card (QFN's give-way against its resident budget): `state` is what the plan left the
 // conversations past the card's must and its cache at load; a growth past it makes the family's cache give way
 // (the budget grows by what it gave), a quiet point takes back what the conversations no longer fill. The cache
@@ -432,6 +444,20 @@ struct CardBudget {
     std::vector<char> gave;   // a give-way since the last quiet point
     std::vector<char> floor_said;
     std::function<uint64_t(int dev, uint64_t bytes)> give_way, take_back;   // the family's (Model::give_way/take_back)
+    // SAGUARO_HOST_GIVEWAY_TABLE (ref/ELASTIC-HOST-PLAN.md 5.1): the compiled give-way table's sources.  Each
+    // answers one of config::kGiveWayOrder's ranks (`rank`, read by give_way_rank from the table's ids); the walk
+    // asks them in the table's order, not the single give_way at one floor.  `cache`: this source is the card's own
+    // cache - its give is at most down to the floor in whole slots (G3) and is booked into state/given; the other
+    // ranks give host RAM (saved copies, the expert RAM tier), which frees no card byte: logged with their rank,
+    // not booked.  Empty (the switch off): make_room is the single give_way path below, byte for byte.
+    struct Source {
+        int rank = 0;
+        std::string owner;
+        bool cache = false;
+        std::function<uint64_t(int dev, uint64_t want)> release;
+    };
+    std::vector<Source> sources;
+    bool table = false;
     uint64_t floor_hits = 0;
     std::string name = "expert cache";
 
@@ -464,6 +490,7 @@ struct CardBudget {
     // it, `bytes` itself), at most down to its floor; the bytes it gave.  `conv` is the conversation the
     // allocation is for (0: none - the give still logs, with for_conv=0).
     uint64_t make_room(int dev, uint64_t used, uint64_t bytes, bool failed, uint64_t conv = 0) {
+        if (table && !sources.empty()) return make_room_table(dev, used, bytes, failed, conv);
         const int i = index(dev);
         if (i < 0 || !give_way) return 0;
         const size_t k = (size_t) i;
@@ -512,6 +539,64 @@ struct CardBudget {
 
 private:
     std::vector<uint64_t> slot;
+
+    // The table walk (SAGUARO_HOST_GIVEWAY_TABLE): the compiled give-way order (config::kGiveWayOrder) through its
+    // ranks 1..7, each rank's source asked for what is still wanted - the Broker's walk
+    // (runtime/mem/broker.hpp:368-393, give_through_table) over the host's sources, with the card's own floor (G3)
+    // on the cache rank.  Ranks with no source here (page cache, PLE rows, and the idle-VRAM split of ranks 3/6,
+    // which is the Store's idle pass's job) are passed over; ranks 8/9 pause rather than give (SCHED-9), so the
+    // walk ends and the request waits as it does today - a running answer never ends because of the walk.  The
+    // cache rank's give is booked into state/given as the single give_way's is; the RAM ranks' (saved copies, the
+    // expert RAM tier) free host RAM, not card bytes: logged with their rank, not booked.  The bytes given, every
+    // rank.  One mem.give line per rank that gave, with its owner and rank (the gap table's per-give logging).
+    uint64_t make_room_table(int dev, uint64_t used, uint64_t bytes, bool failed, uint64_t conv) {
+        const int i = index(dev);
+        if (i < 0) return 0;
+        const size_t k = (size_t) i;
+        uint64_t want = failed ? bytes : shortfall(dev, used, bytes);
+        if (!want) return 0;
+        uint64_t got = 0;
+        for (const config::GiveWayStep& step : config::kGiveWayOrder) {
+            if (!want) break;
+            if (step.rank < mem::kBrokerFirstRank) continue;   // (rank 0: idle time only)
+            if (step.rank > mem::kBrokerLastRank) break;       // (ranks 8/9 pause rather than give)
+            for (const Source& s : sources) {
+                if (s.rank != step.rank || !s.release) continue;
+                uint64_t ask = want;
+                if (s.cache) {
+                    const uint64_t left = room[k] > given[k] ? room[k] - given[k] : 0;
+                    const uint64_t cap = slot[k] ? left / slot[k] * slot[k] : left;   // (whole slots: the family rounds up)
+                    if (ask > cap) {
+                        ++floor_hits;
+                        if (!floor_said[k])
+                            std::fprintf(stderr, "[host] card %d: the %s is at its floor - a conversation's %.2f MiB is "
+                                         "refused past it (it parks, or the request fails)\n", dev, name.c_str(), (double) bytes / (1 << 20));
+                        floor_said[k] = 1;
+                        ask = cap;
+                    }
+                    if (!ask) continue;   // (the cache is at its floor: nothing more from it)
+                }
+                const uint64_t n = s.release(dev, ask);
+                if (!n) continue;
+                want -= n < want ? n : want;
+                got += n;
+                if (s.cache) {
+                    state[k] += n;
+                    given[k] += n;
+                }
+                std::fprintf(stderr, "[host] card %d: mem.give owner=%s bytes=%llu (%.2f MiB) for_conv=%llu rank=%d "
+                             "for a conversation's %.2f MiB\n",
+                             dev, s.owner.c_str(), (unsigned long long) n, (double) n / (1 << 20),
+                             (unsigned long long) conv, step.rank, (double) bytes / (1 << 20));
+            }
+        }
+        if (got) gave[k] = 1;
+        if (failed && !got)   // (the card refused it and nothing gave: said once, as the single path's line is)
+            std::fprintf(stderr, "[host] card %d: mem.give owner=%s bytes=0 (0.00 MiB) for_conv=%llu for a "
+                                 "conversation's %.2f MiB (the card refused it)\n",
+                         dev, name.c_str(), (unsigned long long) conv, (double) bytes / (1 << 20));
+        return got;
+    }
 };
 
 inline std::string card_use_lines(const mem::PlanResult& r, const std::vector<int>& devices, mem::PartMemory& memory,

@@ -1276,6 +1276,32 @@ void Store::to_file(Record& r) {
     r.tier = Tier::file;
 }
 
+// The give-way table's rank 1 (saved_ram_copies): the parked records whose disk copy is clean leave for the file
+// tier, coldest first - their RAM goes, the conversation reads back from its file.  LIFE-11's write rule: a copy
+// leaves only once its file is complete, so a dirty record, one being saved (its memory lent to the writer), a
+// leaving, a busy or a root one never gives.
+size_t Store::give_saved_copies(size_t want) {
+    if (!want || cfg_.dir.empty()) return 0;
+    std::vector<Record*> cands;
+    for (Record* r : recs_) {
+        if (r->busy || r->root || r->leaving || r->save || r->fetch) continue;
+        if (r->tier != Tier::host || r->dirty || r->file.empty()) continue;
+        std::error_code ec;
+        if (!fs::exists(r->file, ec)) continue;
+        if (!host_held(*r)) continue;
+        cands.push_back(r);
+    }
+    if (cands.empty()) return 0;
+    std::sort(cands.begin(), cands.end(), [](Record* a, Record* b) { return a->stamp < b->stamp; });
+    size_t got = 0;
+    for (Record* r : cands) {
+        if (got >= want) break;
+        got += host_held(*r);
+        to_file(*r);
+    }
+    return got;
+}
+
 void Store::leave(Record& r) {
     std::string err;
     if (!begin_save(r, err)) {

@@ -486,6 +486,10 @@ public:
     // to that back (its cache regrown to at most the load's size); the bytes taken.
     virtual uint64_t give_way(int /*dev*/, uint64_t /*bytes*/) { return 0; }
     virtual uint64_t take_back(int /*dev*/, uint64_t /*bytes*/) { return 0; }
+    // The give-way table's rank 5 (expert_ram_tier, config::kGiveWayOrder): the family's expert RAM tier gives
+    // `bytes` back, coldest first (NemoChonk: NcExperts::give_ram - its experts fall to the file tier, a read
+    // re-stages them).  The bytes freed.  The RAM tier is global (no card).  (0: the family has no RAM tier.)
+    virtual uint64_t give_ram(uint64_t /*bytes*/) { return 0; }
 };
 
 // ---- the family registry (ARCH 3's register_family; models/<family>/register.cpp) ------------------------
