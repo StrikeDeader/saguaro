@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "hy4_state.hpp"
 #include "hy4_vision.hpp"
 
 namespace hy4 {
@@ -80,6 +81,9 @@ struct Options {
                                   // and the caches as a start with this drafter has them - no warm-up, no measuring,
                                   // no 4-bit copies, no GPU fetch, nothing written (memory files, profile, room report)
     bool verbose = false;
+    bool external_state = false;  // the caller owns the conversations' memory (the model host): no cache is allocated or
+                                  // planned here, every forward runs over what Model::bind_state named (one GPU, no
+                                  // drafter, no KV streaming, no restore points; no warm-up: there is nothing to run on)
 };
 
 /// --drafting auto / on: the drafting a PC measured once is remembered by draft_file() in the line draft_key() names -
@@ -153,6 +157,12 @@ public:
     /// staging); unpin it before it is freed.  false: left as it was
     static bool pin(void* p, size_t bytes);
     static void unpin(void* p);
+    /// (Options::external_state) What a conversation's memory looks like under this start, and the conversation the next
+    /// forwards run on: its rows before `pos` are in v, the next forward starts at pos.  settle(): every write queued on
+    /// the GPU is done - the caller may move the memory
+    StateShape state_shape() const;
+    bool bind_state(const StateView& v, int64_t pos, std::string& err);
+    bool settle(std::string& err);
     /// Whether a forward may start at pos (the sliding-window rings still hold the window before it)
     bool resumable(int64_t pos) const;
     /// (Options::snap_every) The latest restore point at or before upto whose sequence is ids' start, put back
