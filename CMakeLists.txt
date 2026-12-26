@@ -2162,6 +2162,18 @@ int main() {
         target_link_libraries(saguaro-ik2 PRIVATE roc::hipblaslt)
       endif()
     endif()
+    # (the same engine as a library for the model host, src/ik2/ik2_host.hpp: models/ik2 links it)
+    get_target_property(_ik2_eng_src saguaro-ik2 SOURCES)
+    get_target_property(_ik2_eng_inc saguaro-ik2 INCLUDE_DIRECTORIES)
+    get_target_property(_ik2_eng_def saguaro-ik2 COMPILE_DEFINITIONS)
+    get_target_property(_ik2_eng_lib saguaro-ik2 LINK_LIBRARIES)
+    add_library(ik2_engine STATIC ${_ik2_eng_src})
+    target_include_directories(ik2_engine PRIVATE ${_ik2_eng_inc})
+    target_compile_definitions(ik2_engine PRIVATE ${_ik2_eng_def} SAGUARO_IK2_HOSTED=1)
+    target_link_libraries(ik2_engine PRIVATE ${_ik2_eng_lib})
+    if(TARGET maya_build_id)
+      add_dependencies(ik2_engine maya_build_id)
+    endif()
     # (the kernels against a double reference, no model: the card check tools/ik2/t4_check.sh runs it)
     add_executable(ik2_kernels_test tests/ik2_kernels_test.cu)
     target_link_libraries(ik2_kernels_test PRIVATE ik2_kernels)
@@ -2173,7 +2185,7 @@ int main() {
     # (a Strata pack's weights through the kernels against Strata's own decode: tests/strata_fmt_gpu_test.cu)
     add_executable(strata_fmt_gpu_test tests/strata_fmt_gpu_test.cu)
     target_link_libraries(strata_fmt_gpu_test PRIVATE ik2_kernels strata_fmt)
-    set(_ik2_targets ik2_kernels saguaro-ik2 ik2_kernels_test strata_fmt_gpu_test)
+    set(_ik2_targets ik2_kernels saguaro-ik2 ik2_engine ik2_kernels_test strata_fmt_gpu_test)
     # (the probe's exact dot comparison is a special build: RQ_PROBE=1 compiles experts_rdna_iq_probe into
     #  ik2_kernels and the test's probe block in, and the test runs it under IK2_RQ_PROBE=1.  OFF by default -
     #  the standard ik2_rdna_iq_test is the generic bit-compare and carries no probe, so this changes nothing
@@ -3707,7 +3719,7 @@ endif()
 # the HIP pass and off every C++ file.
 if(_maya_pascal_dlcm)
   foreach(_t maya_core maya_kernels maya_engine maya_prefill maya maya-ds4 maya-mm3 maya-hy4
-             ik2_kernels saguaro-ik2 saguaro-ling maya_mmq)
+             ik2_kernels saguaro-ik2 ik2_engine saguaro-ling maya_mmq)
     if(TARGET ${_t})
       target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xptxas -dlcm=ca>)
     endif()
@@ -3730,6 +3742,8 @@ add_subdirectory(models/glm)
 # seat over today's engine (qfn_model.cpp - refuses by name until MU-6's routing unit extracts the
 # engine's host API) and their ctest. The library is CPU code; it links into saguaro-model below.
 add_subdirectory(models/qfn)
+# Inkling 2 over src/ik2's engine
+add_subdirectory(models/ik2)
 
 # The model host (PLAN-migration P4 item 3 / MU-6; ref/ARCH-saguaro.md 1-3): `saguaro-model` serves any family
 # registered on include/saguaro/model/model.hpp over wire 3. saguaro_wire: the generated codec + the handshake
@@ -3767,7 +3781,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   endif()
 endif()
 add_executable(saguaro-model app/model_host/main.cpp)
-target_link_libraries(saguaro-model PRIVATE saguaro_host nemochonk_model glimmer_model qfn_model maya_warnings)
+target_link_libraries(saguaro-model PRIVATE saguaro_host nemochonk_model glimmer_model qfn_model ik2_model maya_warnings)
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   # (PLAN-rt-device-arena item 3: the DeviceArena's backends - the CUDA VMM ops and the HIP dynamic pool -
   # compile in every GPU build, so the HIP syntax check and the CUDA build see them; nothing calls them
