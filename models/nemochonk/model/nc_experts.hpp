@@ -118,6 +118,7 @@ public:
     // DS4_EP's share (NEMOCHONK_EP_SHARE, nc_ep.hpp): the partner's pool for the owner's experts takes this
     // share of the expert room; read lazily at the first layer that runs EP (read_ep_share), the pool pick's cap
     double ep_share() const { return ep_share_; }
+    bool ep_per_layer() const { return ep_per_layer_; }   // SAGUARO_NC_EP_PER_LAYER read at build()
     int64_t resident(int dev) const;   // experts in the card's cache
     int64_t in_ram() const;
     size_t n_layers() const { return L_.size(); }
