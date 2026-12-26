@@ -394,9 +394,9 @@ class HipSetupTests(unittest.TestCase):
         (self.root / "llama/ggml/CMakeLists.txt").touch()
         stamp = {"backend": "hip", "src": "new-sha", "archs": ["gfx1151"], "rocm": str(self.rocm),
                  "llama": str(self.root / "llama"), "targets": ["maya"]}
-        cfg = {"exe": str(build / "maya-ds4"), "backend": "hip", "gpu": [0]}
-        with patch.object(maya, "EXE", build / "maya"), patch.object(maya, "DS4_EXE", build / "maya-ds4"), \
-                patch.object(maya, "MM3_EXE", build / "maya-mm3"), \
+        cfg = {"exe": str(build / "saguaro-ds4"), "backend": "hip", "gpu": [0]}
+        with patch.object(maya, "EXE", build / "saguaro-glm"), patch.object(maya, "DS4_EXE", build / "saguaro-ds4"), \
+                patch.object(maya, "MM3_EXE", build / "maya-mm3"), patch.object(maya, "BUILD", build), \
                 patch.object(maya, "STAMP", build / "MAYA-BUILD.json"), \
                 patch.object(maya.S, "source_hash", return_value="new-sha"), \
                 patch.object(maya, "hip_clang", return_value=self.rocm / "llvm/bin/clang++"), \
@@ -406,8 +406,11 @@ class HipSetupTests(unittest.TestCase):
             compile_hip.assert_called_once()
             self.assertEqual(compile_hip.call_args.kwargs["target"], "maya-ds4")
             compile_hip.reset_mock()
-            stamp["targets"] = ["maya", "maya-ds4"]
-            maya.STAMP.write_text(json.dumps(stamp))
+            # the per-target stamp is what the next start trusts: write it (and the binary) as a build would
+            (build / "saguaro-ds4").write_text("engine")
+            (build / "maya-ds4.stamp").write_text(json.dumps(
+                {"format": maya.BS.STAMP_FORMAT, "target": "maya-ds4", "options": {},
+                 "stamp": maya.BS.compute_stamp(self.root, "maya-ds4", {})}))
             maya.refresh_engine(cfg)                    # compiled from this source already: nothing to do
             compile_hip.assert_not_called()
 

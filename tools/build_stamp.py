@@ -187,6 +187,8 @@ def verdict(root, target: str | None, built_rec: dict | None) -> tuple:
     if not built_rec or not built_rec.get("stamp"):
         return ("rebuild", None)                    # (no record: the engine cannot be shown to be this tree's)
     expected = compute_stamp(root, target, built_rec.get("options") or {})
+    if built_rec.get("target") and built_rec["target"] != target:
+        return ("rebuild", expected)                # (a record of another target copied here: not this engine's)
     return ("current", expected) if expected == built_rec.get("stamp") else ("rebuild", expected)
 
 

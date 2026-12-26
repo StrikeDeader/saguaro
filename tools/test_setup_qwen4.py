@@ -1365,6 +1365,7 @@ class Metal(unittest.TestCase):
             with mock.patch.object(maya, "qfn_vision_reader", return_value=Path("/v")) as reader, \
                     mock.patch.object(maya, "read_json", return_value=meta), \
                     mock.patch.object(maya.S, "source_hash", return_value="now"), \
+                    mock.patch.object(maya, "engine_stamp_verdict", return_value=("current", maya.QFN_TARGET, None)), \
                     mock.patch.object(maya, "compile_engine_metal") as engine, contextlib.redirect_stdout(io.StringIO()):
                 maya.refresh_engine(cfg)
             self.assertEqual(reader.call_count, calls)
