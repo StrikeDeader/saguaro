@@ -1,8 +1,13 @@
 // src/platform/numa_test.cpp - SAGUARO_NUMA_PLACE's pure helpers, and (Linux, 2+ nodes) a bound mapping read back.
 #include "saguaro_qfn/platform/numa.hpp"
+#include "saguaro_qfn/platform/numa_cpus.hpp"
 
 #include <cstdio>
 #include <cstring>
+
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 namespace {
 int fails = 0;
@@ -53,11 +58,36 @@ int main() {
     const int nn = numa_node_count();
     std::printf("numa_test: %d node(s)\n", nn);
 #if defined(__linux__)
+    // Pin the touching thread to the node's own CPUs before first touch: an unpinned thread
+    // is scheduled on the other node under load, and NUMA balancing then moves the hot pages
+    // it already touched, so got[node] came back short (61 of 64 MiB) although mbind was right.
+    // The check stays exact; only where the kernel put the thread is no longer left to load.
+    cpu_set_t orig;
+    const bool have_orig = sched_getaffinity(0, sizeof orig, &orig) == 0;
+    const auto allowed = numa_allowed_cpus_by_node();
     for (int node = 0; node < nn && node < 2; ++node) {
+        bool pinned = false;
+        if ((size_t) node < allowed.size() && !allowed[(size_t) node].empty()) {
+            CHECK(pin_this_thread(allowed[(size_t) node]));
+            pinned = true;
+            cpu_set_t now;
+            CHECK(sched_getaffinity(0, sizeof now, &now) == 0);
+            bool all_on_node = CPU_COUNT(&now) >= 1;
+            for (int cpu = 0; cpu < CPU_SETSIZE && all_on_node; ++cpu)
+                if (CPU_ISSET(cpu, &now)) {
+                    bool on = false;
+                    for (int c : allowed[(size_t) node]) on = on || c == cpu;
+                    all_on_node = on;
+                }
+            CHECK(all_on_node);
+        }
         const uint64_t bytes = 64ull << 20;
         void* p = numa_map(bytes, node, false);
         CHECK(p != nullptr);
-        if (p == nullptr) continue;
+        if (p == nullptr) {
+            if (pinned && have_orig) CHECK(sched_setaffinity(0, sizeof orig, &orig) == 0);
+            continue;
+        }
         CHECK(numa_mapped(p));
         auto before = numa_resident_by_node(p, bytes, 4096);
         CHECK(before.back() == bytes);   // untouched: nothing resident
@@ -68,6 +98,7 @@ int main() {
         CHECK(got[(size_t) node] == bytes);
         CHECK(numa_unmap(p));
         CHECK(!numa_unmap(p));
+        if (pinned && have_orig) CHECK(sched_setaffinity(0, sizeof orig, &orig) == 0);
     }
 #endif
     std::printf("numa_test: %s\n", fails == 0 ? "ok" : "FAILED");
