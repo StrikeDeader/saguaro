@@ -28,6 +28,13 @@ struct FileOptions {
     long wait_ms = 10000;       ///< a request finds every slot in use: how long it waits for one
 };
 
+/// A cache slot, and the slots `cache_bytes` gives: what the plan books is what open() takes.
+inline uint64_t file_slot_bytes(const ExpertLayout& x) { return (x.max_blob() + kPage - 1) / kPage * kPage; }
+inline uint64_t file_slots(const ExpertLayout& x, uint64_t cache_bytes) {
+    const uint64_t one = file_slot_bytes(x), all = (uint64_t) (x.n_layers() * x.n_expert);
+    return one == 0 ? 0 : cache_bytes / one < all ? cache_bytes / one : all;
+}
+
 class FileTier {
 public:
     FileTier(const ExpertLayout& layout, HostMem& mem) : layout_(layout), mem_(mem) {}

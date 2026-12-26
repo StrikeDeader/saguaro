@@ -14,7 +14,7 @@
 
 using namespace saguaro::experts;
 
-static int g_bad = 0, g_checks = 0;
+static std::atomic<int> g_bad{0}, g_checks{0};
 #define CHECK(x) do { ++g_checks; if (!(x)) { ++g_bad; std::printf("FAIL line %d: %s\n", __LINE__, #x); } } while (0)
 
 static Geometry geo(int64_t l, int64_t e) { return Geometry{l, e, std::vector<uint64_t>((size_t) l, 1000)}; }
@@ -218,6 +218,6 @@ int main() {
     queue();
     lane_plan();
     rows();
-    std::printf("experts_ring_lane_test: %d checks, %d failed\n", g_checks, g_bad);
+    std::printf("experts_ring_lane_test: %d checks, %d failed\n", g_checks.load(), g_bad.load());
     return g_bad == 0 ? 0 : 1;
 }

@@ -116,8 +116,8 @@ bool FileTier::open(const FileOptions& o, std::string& err) {
             }
             direct_.push_back(h);
         }
-    slot_bytes_ = (layout_.max_blob() + kPage - 1) / kPage * kPage;
-    const uint64_t n = std::min<uint64_t>(o.cache_bytes / slot_bytes_, (uint64_t) (layout_.n_layers() * layout_.n_expert));
+    slot_bytes_ = file_slot_bytes(layout_);
+    const uint64_t n = file_slots(layout_, o.cache_bytes);
     if (n == 0) { err = "the drive's expert cache is smaller than one expert (" + std::to_string(slot_bytes_) + " bytes)"; close(); return false; }
     base_ = mem_.map(n * slot_bytes_, o.node, mem::Owner::pinned_staging);
     if (base_ == nullptr) { err = "no RAM for the drive's expert cache (" + std::to_string(n * slot_bytes_) + " bytes)"; close(); return false; }

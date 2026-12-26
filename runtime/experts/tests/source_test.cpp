@@ -2,6 +2,7 @@
 // small files: the bytes from every tier, what the ledger says, and what happens when a file is short, the memory is not
 // there, a pin is refused, a reader is slow or the model stops in the middle.  No GPU.
 #include "saguaro/experts/ram_evictable.hpp"
+#include "saguaro/experts/tier_need.hpp"
 #include "saguaro/experts/tiered_source.hpp"
 #include "saguaro/experts/upload_ring.hpp"
 
@@ -18,7 +19,7 @@
 using namespace saguaro::experts;
 namespace mem = saguaro::mem;
 
-static int g_bad = 0, g_checks = 0;
+static std::atomic<int> g_bad{0}, g_checks{0};
 #define CHECK(x) do { ++g_checks; if (!(x)) { ++g_bad; std::printf("FAIL line %d: %s\n", __LINE__, #x); } } while (0)
 
 static constexpr int64_t kLayers = 4, kExperts = 24;
@@ -132,7 +133,9 @@ static void every_tier(const ExpertLayout& x, bool direct) {
         CHECK(s.open(all_ranked(), f, r, err));
         CHECK(s.ram().bytes() <= r.budget && s.ram().bytes() > r.budget * 9 / 10);
         CHECK(s.ram().pinned_bytes() > 0 && s.ram().pinned_bytes() <= r.pin_bytes);
-        // every byte is in the ledger, under its owner
+        // every byte is in the ledger, under its owner, and it is what the plan was told
+        const TierNeed need = tier_need(x, f, r, {}, 0);
+        CHECK(need.host_must == s.files().bytes() && need.host_experts >= s.ram().bytes() && need.host_experts <= r.budget);
         CHECK(g.noted(mem::Owner::experts) == s.ram().bytes());
         CHECK(g.noted_pinned(mem::Owner::experts) == s.ram().pinned_bytes());
         CHECK(g.noted(mem::Owner::pinned_staging) == s.files().bytes());
@@ -221,6 +224,25 @@ static void short_file(const std::string& dir) {
     f.cache_bytes = x.max_blob() * 4;
     CHECK(!s.open({}, f, {}, err) && err.find("past the end") != std::string::npos);
     CHECK(g.noted(mem::Owner::experts) == 0 && g.noted(mem::Owner::pinned_staging) == 0);
+}
+
+static void needs(const ExpertLayout& x) {
+    FileOptions f;
+    f.cache_bytes = 5 * file_slot_bytes(x) + 1;
+    RamOptions r;
+    r.budget = ~uint64_t{0};
+    UploadOptions u;
+    u.slots = 3, u.slot_bytes = 100;
+    const TierNeed n = tier_need(x, f, r, u, 16);
+    CHECK(n.host_must == (5 + 16) * file_slot_bytes(x) && n.card_ring == 300);
+    uint64_t all = 0;
+    for (int64_t l = 0; l < kLayers; ++l) all += (uint64_t) kExperts * span(x, l);
+    CHECK(n.host_experts == all);
+    // the experts take what the conversations and the tier's own staging leave, never more
+    const uint64_t gib = 1ull << 30;
+    CHECK(expert_ram_budget(100 * gib, 64 * gib, 20 * gib, 4 * gib, n) == 40 * gib - n.host_must - (256ull << 20));
+    CHECK(expert_ram_budget(10 * gib, 64 * gib, 20 * gib, 4 * gib, n) == 10 * gib);
+    CHECK(expert_ram_budget(10 * gib, 20 * gib, 20 * gib, 4 * gib, n) == 0);
 }
 
 static void no_memory(const ExpertLayout& x) {
@@ -477,6 +499,7 @@ int main() {
     const std::string dir = EXPERTS_TEST_DIR;
     const ExpertLayout x = make(dir);
     layout_checks(x);
+    needs(x);
     every_tier(x, true);
     every_tier(x, false);
     cache_rules(x);
@@ -488,6 +511,6 @@ int main() {
     copy_beside_give(x);
     busy(x);
     std::filesystem::remove_all(dir);
-    std::printf("experts_source_test: %d checks, %d failed\n", g_checks, g_bad);
+    std::printf("experts_source_test: %d checks, %d failed\n", g_checks.load(), g_bad.load());
     return g_bad == 0 ? 0 : 1;
 }
