@@ -37,8 +37,8 @@ before you use it.
 ## The files
 
 The setup's first screen lists unsloth's UD sizes, smallest first. Sizes below are the download, with
-Saguaro's Q6_K n-gram tables (161 GB) replacing each GGUF's own table shard; the second figure is the
-VRAM + RAM that hold the model itself, the tables aside.
+Saguaro's Q6_K n-gram tables (161 GB) replacing each GGUF's own table shard - UD-Q8_K_XL aside, below;
+the second figure is the VRAM + RAM that hold the model itself, the tables aside.
 
 | File | `--ds4-quant` | Download | VRAM + RAM hold it |
 | --- | --- | ---: | ---: |
@@ -47,14 +47,18 @@ VRAM + RAM that hold the model itself, the tables aside.
 | **UD-IQ2_XXS** | `gguf-iq2_xxs` | 327 GB | about 166 GB |
 | UD-Q2_K_XL | `gguf-q2_k_xl` | 361 GB | about 200 GB |
 | UD-IQ3_XXS | `gguf-iq3_xxs` | 395 GB | about 234 GB |
-| UD-Q8_K_XL | `gguf-q8` | 467 GB | about 306 GB |
+| UD-Q8_K_XL | `gguf-q8` | 508 GB | about 306 GB |
+
+UD-Q8_K_XL is the exception: its own n-gram tables (203 GB, MXFP8) are read from the SSD beside the model
+and are not shareable with the other quants' Q6_K tables.
 
 Under "more published files": Project Maya's Maya-S (340 GB with the Engram tables, 186 GB hold it) and
-Maya-XS (277 GB, 121 GB hold it, with its own 2-bit drafter); LibertAIDAI's EXL3 at 2.9 bpw (414 GB, about
+Maya-XS (277 GB, 121 GB hold it, with its own 2-bit drafter); unsloth's UD-IQ3_S (424 GB, about 262 GB
+hold it, sharing the Q6_K tables with the Maya quants); LibertAIDAI's EXL3 at 2.9 bpw (414 GB, about
 230 GB hold it) and 3.5 bpw (461 GB, about 280 GB hold it), each with DeepSeek's Engram tables (203 GB);
 and orcarouter's abliterated Mix-128G (275 GB, about 114 GB hold it) and Mix-256G (397 GB, about 236 GB
-hold it), a gated repo that needs your Hugging Face token. UD-IQ3_S, UD-Q4_K_XL and UD-Q3_K_XL are by hand
-only. Maya-M is listed but its files are not published yet.
+hold it), a gated repo that needs your Hugging Face token. UD-Q4_K_XL and UD-Q3_K_XL are by hand only.
+Maya-M is listed but its files are not published yet.
 
 The setup also fetches the DSpark drafter (8 GB) for the GGUFs and measures whether drafting makes your PC
 faster; it keeps it only where it does. Maya-S picks the same next token as the original 92.6% of the
