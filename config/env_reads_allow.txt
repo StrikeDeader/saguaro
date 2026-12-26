@@ -919,6 +919,8 @@ models/qfn/qfn_engine.cpp	SAGUARO_VRAM_RESERVE_FLOOR
 models/qfn/qfn_engine.cpp	SAGUARO_WMMA_GEMM
 models/qfn/qfn_engine.cpp	SAGUARO_YARN_ELASTIC
 models/qfn/qfn_engine.cpp	SAGUARO_YARN_ELASTIC_THR
+models/qfn/qfn_host.cpp	SAGUARO_QFN_HOST
+models/qfn/qfn_model.cpp	SAGUARO_QFN_HOST_CONFIG
 saguaro.py	SAGUARO_ALLOW
 saguaro.py	SAGUARO_API_KEY
 saguaro.py	SAGUARO_DS4_DRAFTER
