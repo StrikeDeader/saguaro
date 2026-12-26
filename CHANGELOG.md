@@ -13,6 +13,13 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 ### Saguaro 1.4.1-rc2 (prerelease)
 
+- **Qwen on NVIDIA: a long prompt no longer stops the other answers where the experts are read from the model file.** On
+  a PC with too little RAM for the experts, every running answer stood still until the whole prompt was read. The read
+  and the answers now take turns. On a Tesla P40, with a 95,854-token prompt beside a running answer, the answer's
+  longest pause fell from 106.5 s to 2.7 s and it wrote 5,980 tokens instead of 148 meanwhile. The read itself takes
+  longer while an answer runs: 223 s instead of 109 s. A read with nothing beside it is as fast as before.
+  `SAGUARO_READ_TURNS=0` turns it off. It is off on AMD, on the Mac and in
+  the other setups whose answers wait for a read, where it is not measured yet; `1` turns it on.
 - Qwen, chats with pictures: the next turn of a chat with a picture goes back to the slot that holds it instead of
   reading everything again (#42, thanks to StrikeDeader).
 - Qwen: a chat's memory in RAM that grew while another chat's step was being recorded on the GPU could end the engine
