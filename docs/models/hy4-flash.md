@@ -28,7 +28,7 @@ The install on four cards, the clock lock for Tesla T4s, and the measurements ar
 
 ## The licence
 
-**The Tencent Hy License** ([LICENSE.hy4-flash](../LICENSE.hy4-flash)), derived from Apache 2.0 with
+**The Tencent Hy License** ([LICENSE.hy4-flash](../../LICENSE.hy4-flash)), derived from Apache 2.0 with
 added commercial terms for large Model-as-a-Service businesses in Section 10. Read it before you use the
 model, and take the Section 10 terms into account before offering it as a service.
 
