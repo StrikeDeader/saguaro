@@ -69,8 +69,9 @@ class TreeRecIsTheFlowPick(unittest.TestCase):
                     pc = {"vram_gb": sum(g["vram_gb"] for g in cards), "ram_gb": ram}
                     tree = maya.tree_rec(_A(), "glm", pc)
                     # the flow's own pick, computed exactly as choose_model computes it (a fresh install: no inst
-                    # quant, so a chosen-by-hand download is out; cuda, so no Metal EXL3 filter)
-                    opts = [q for q in maya.MODELS if q not in maya.MODELS_BY_HAND]
+                    # quant, so a chosen-by-hand download is out; cuda, so no Metal EXL3 filter; the unlisted UD
+                    # quants are out - A4, PLAN-glm-unsloth-prep, as choose_model's own filter has them)
+                    opts = [q for q in maya.MODELS if q not in maya.MODELS_BY_HAND and q not in maya.UNLISTED]
                     room = maya.vram_and_ram(cards) - maya.GLM_RAM_SPARE_GB if cards else None
                     flow = maya.glm_rec_leaf(opts, cards, room)
                     self.assertEqual(tree, flow, f"{name}: the tree's mark is not the flow's pick")
@@ -90,7 +91,7 @@ class TreeRecIsTheFlowPick(unittest.TestCase):
         orig = _patch_hardware([], 0.0)
         try:
             tree = maya.tree_rec(_A(), "glm", {"vram_gb": 0.0, "ram_gb": 0.0})
-            opts = [q for q in maya.MODELS if q not in maya.MODELS_BY_HAND]
+            opts = [q for q in maya.MODELS if q not in maya.MODELS_BY_HAND and q not in maya.UNLISTED]
             self.assertEqual(tree, maya.glm_rec_leaf(opts, [], None))
             self.assertEqual(tree, opts[0])
         finally:

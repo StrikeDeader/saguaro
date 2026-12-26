@@ -6509,7 +6509,9 @@ def tree_rec(a, model_id: str, pc: dict, cards: list | None = None) -> str | Non
     handed (a chooser's own picked cards, for the rules that price a layout); None: the PC's, read here."""
     if model_id == "glm":
         metal = getattr(a, "backend", None) == "metal"
-        opts = [q for q in MODELS if q not in MODELS_BY_HAND and not (metal and is_exl3(q))]
+        opts = [q for q in MODELS if q not in MODELS_BY_HAND and q not in UNLISTED and not (metal and is_exl3(q))]
+        # (the unlisted UD quants are never recommended - A4, PLAN-glm-unsloth-prep: choose_model's own filter,
+        #  read here too, so the tree's mark cannot name one)
         try:
             cs = cards if cards is not None else setup_cards(getattr(a, "backend", None))
             room = vram_and_ram(cs) - GLM_RAM_SPARE_GB if cs else None

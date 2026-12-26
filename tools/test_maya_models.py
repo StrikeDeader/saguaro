@@ -50,8 +50,8 @@ class ModelChoice(unittest.TestCase):
         #  and every quant maker's branch - the Maya quants are offered there, unchanged)
         self.assertIn("Maya-S v2 (IQ2_XXS) *", text)
         self.assertIn("recommended for this PC", text)
-        for q in ("Maya (6 files)", "turboderp (3 files)", "unsloth (12 files)"):
-            self.assertIn(q, text)
+        for q in ("Maya (6 files)", "turboderp (3 files)", "unsloth (8 files)"):   # (8, not 12: the four UNLISTED
+            self.assertIn(q, text)                                       #  UD quants are off the tree, A4)
         self.assertNotIn("UD-IQ", text)   # (unsloth's UD ladder stays off the setup's screen until part B passes:
         #  families/glm.py's UNLISTED, PLAN-glm-unsloth-prep A4 - the review's nit 4's direct pin)
 

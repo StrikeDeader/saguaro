@@ -104,10 +104,9 @@ TABLES = {
         "picks": [
             ("Maya-S-v2-IQ2_XXS", "the setup's measured default: 96.5 GB holds most of the model in memory, the "
                                   "MTP drafting block comes with it"),
-            ("unsloth:UD-IQ2_XXS", "runs on any NVIDIA or AMD GPU; 102 GB, a step closer to the original than "
-                                   "IQ2_XXS-class quants of ours"),
             ("unsloth:UD-Q2_K_XL", "109 GB: the K-build's measured quality, the same reach as the default"),
-            ("unsloth:UD-IQ4_XS", "157 GB: near the original's quality band, for a PC with 160 GB+ of VRAM + RAM"),
+            # (the UD-IQ ladder stays off the picks like the rest of the tree: families/glm.py's UNLISTED,
+            #  PLAN-glm-unsloth-prep A4 - never offered, never recommended until part B passes)
         ],
         "rec": "flow",
         "own": [
@@ -371,6 +370,25 @@ def table(model_id: str) -> dict | None:
     return TABLES.get(model_id)
 
 
+def unlisted(model_id: str) -> frozenset:
+    """The quant names the family's descriptor holds off the setup's screen (empty where it holds none).  GLM's is
+    families/glm.py's UNLISTED (PLAN-glm-unsloth-prep A4: the four UD quants stay off the setup's screen until part
+    B's runs pass - never offered, never recommended; downloadable by --model / --quant name, verified by sha256 like
+    every entry).  The flat menu honours the hold (saguaro.py's choose_model filters the same tuple out of its
+    candidates); the tree honours it the same way: no pick, no branch file, no recommendation names them.  Read from
+    the family descriptor - the one source - never copied here."""
+    if model_id != "glm":
+        return frozenset()
+    try:
+        from families.glm import UNLISTED
+    except ModuleNotFoundError:                      # (the tree module imported with tools/ only on the path)
+        import sys
+        if str(ROOT) not in sys.path:
+            sys.path.append(str(ROOT))
+        from families.glm import UNLISTED
+    return frozenset(UNLISTED)
+
+
 def model_id_of(family: str, quant: str | None = None) -> str | None:
     """The tree's model id for a setup family (and, for DeepSeek, its version): None when the family has no
     catalog (Hy4, Ling, ERNIE)."""
@@ -554,7 +572,10 @@ class Tree:
         self.branches: list = []
         by_maker: dict = {}
         alias = t.get("alias") or {}
+        held = unlisted(model_id)
         for key, entry in (catalog.get("quants") or {}).items():
+            if _quant_of_key(key) in held:           # (A4: the family's held quants stay off the tree's screen -
+                continue                             #  never offered, never recommended, as in the flat menu)
             maker = entry.get("publisher") or "other"
             if key in alias:                    # (the same file the setup already downloads by its own key -
                 f = File("alias", alias[key], _quant_of_key(key), entry.get("gb"),   #  verified: the bytes match
@@ -587,8 +608,11 @@ class Tree:
                 return File("alias", flow_key, _quant_of_key(cat_key), entry.get("gb"),
                             entry.get("publisher") or "other", entry.get("score"),
                             *state_of(entry, self.backend))
+        held = unlisted(self.model_id)
         for key, entry in (self.catalog.get("quants") or {}).items():
             if key == leaf or _matches(key, leaf):
+                if _quant_of_key(key) in held:       # (A4's hold: a held quant is no file here, pick or rec)
+                    return None
                 if key in alias:
                     return self._file_of(alias[key], None)
                 return File("catalog", key, _quant_of_key(key), entry.get("gb"),
