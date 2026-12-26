@@ -452,8 +452,142 @@ class TestAbout(unittest.TestCase):
         self.assertIn("reads pictures and video", a)          # (gl-pictures-141: the default pack's mmproj)
         self.assertIn("vision tower", a)
         self.assertIn("more published files", a)              # (the menu's last entry)
-        # (no speed claim: G3 has not measured the family yet)
-        self.assertNotIn("tok/s", a)
+        # (the Mac figures, measured on an M2 Max 32 GB - PLAN-glimmer-setup-mac-142 step 2)
+        self.assertIn("17.4 of 17.8 GB", a)
+        self.assertIn("28.4", a)
+        self.assertIn("54.3", a)
+        self.assertIn("108 tokens/s", a)
+        self.assertIn("Apple Silicon", a)
+
+
+class TestMacFit(unittest.TestCase):
+    """families.glimmer's Metal fit: the measured 17.4 of 17.8 GB at 256K on a 32 GB Mac, and the contexts
+    each Mac's GPU working set (0.85 of its unified memory) backs - a 16 GB Mac fits none, and is warned
+    and asked rather than refused (PLAN-glimmer-setup-mac-142 steps 1-2)."""
+
+    def test_the_measured_need(self):
+        from families import glimmer as G
+        self.assertAlmostEqual(G.metal_need_gib(262144), 17.5, places=1)
+        self.assertEqual(G.METAL_MEASURED_USED_GIB, 17.4)
+        self.assertEqual(G.METAL_MEASURED_WORKING_SET_GIB, 17.8)
+        self.assertTrue(G.metal_fit(27.2, 262144)["runs"])      # (32 GB: 0.85 * 32)
+        self.assertFalse(G.metal_fit(13.6, 32768)["runs"])      # (16 GB: 0.85 * 16, even the smallest context)
+
+    def test_contexts_by_mac_size(self):
+        from families import glimmer as G
+        self.assertEqual(G.metal_contexts(13.6), [32768])       # (16 GB: the smallest, warned and asked)
+        self.assertEqual(G.metal_context(13.6), 32768)
+        self.assertEqual(G.metal_context(27.2), 262144)         # (32 GB: the measured context)
+        self.assertEqual(G.metal_context(54.4), 262144)         # (64 GB: still the measured one)
+        self.assertIn(131072, G.metal_contexts(27.2))
+        self.assertNotIn(1048576, G.metal_contexts(27.2))       # (beyond the measured context)
+
+
+class TestMacSetup(unittest.TestCase):
+    """set_up_glimmer on a Mac: the Metal build, one conversation, the contexts that fit, no picture
+    reader, and a config with backend metal - on 16, 32 and 64 GB, and an update of the config written."""
+
+    def setUp(self):
+        for name in ("ok", "say", "step", "warn"):
+            p = patch.object(maya, name, lambda *a, **kw: None)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def run_mac(self, ram: float, prev: dict | None = None, **kw):
+        ws = 0.85 * ram
+        exe = Path(tempfile.mkdtemp()) / "build-metal" / "saguaro-model"
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_text("")
+        written = []
+        def write_cfg(a, pc, meta, d, pack, files, ctx, par, models, prev=None, vision_exe=None):
+            cfg = {"engine": "model-host", "family": "glimmer", "backend": pc.get("backend"),
+                   "pack": pack, "max_context": ctx, "parallel": par, "vision_exe": vision_exe,
+                   "installer": {"family": "glimmer", "quant": pack}}
+            written.append(cfg)
+            return Path(tempfile.mkdtemp()) / "saguaro-muse-glimmer-1.5-30b.json"
+        files = {"model": Path("/m/model.gguf"), "drafter": Path("/m/drafter.gguf"),
+                 "mmproj": Path("/m/mmproj.gguf")}
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            with patch.object(maya, "check_pc", return_value={"backend": "metal",
+                       "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": ws}]}) as check, \
+                 patch.object(maya, "choose_glimmer_pack", return_value="int4_q4_k"), \
+                 patch.object(maya, "models_folder", return_value=t / "models"), \
+                 patch.object(maya, "glimmer_dir", return_value=t / "models" / maya.GLIMMER), \
+                 patch.object(maya, "tools_step", return_value=t), \
+                 patch.object(maya, "build_step", return_value={"backend": "metal"}) as build, \
+                 patch.object(maya, "MODEL_HOST_EXE", exe), \
+                 patch.object(maya, "glimmer_vision_reader", side_effect=AssertionError("no reader on a Mac")) \
+                 as reader, \
+                 patch.object(maya, "glimmer_model_step", return_value=files), \
+                 patch.object(maya, "write_config_glimmer", side_effect=write_cfg) as write, \
+                 patch.object(maya, "setup_plan_check", side_effect=lambda a, p, *a2, **k: p), \
+                 patch.object(maya, "ask", side_effect=lambda q, opts, default, yes:
+                              "y" if opts == ["y", "n"] else default) as ask:
+                args = SimpleNamespace(model=maya.GLIMMER, model_dir=None, models_dir=None,
+                                       backend="metal", yes=True, port=None, host=None, api_key=None,
+                                       env=[], parallel=None, context=None, rebuild=False, **kw)
+                path = maya.set_up_glimmer(args, prev or {})
+        return written, {"check": check, "build": build, "reader": reader, "write": write, "ask": ask}
+
+    def test_mac_16_32_64_gb(self):
+        for ram, ctx in ((16.0, 32768), (32.0, 262144), (64.0, 262144)):
+            written, calls = self.run_mac(ram)
+            self.assertEqual(len(written), 1, ram)
+            cfg = written[0]
+            self.assertEqual((cfg["backend"], cfg["max_context"], cfg["parallel"]), ("metal", ctx, 1), ram)
+            self.assertIsNone(cfg["vision_exe"])                 # (no picture reader on a Mac)
+            self.assertEqual(calls["build"].call_args.args[3], maya.MODEL_HOST_TARGET)
+            calls["reader"].assert_not_called()
+            # (32/64 GB fit: no question; 16 GB: warned and asked - --yes answers it, never a refusal)
+            yn = sum(1 for c in calls["ask"].call_args_list if c.args[1] == ["y", "n"])
+            self.assertEqual(yn, 0 if ram >= 32 else 1, ram)
+
+    def test_mac_update_keeps_the_config(self):
+        written, _ = self.run_mac(32.0)
+        written2, _ = self.run_mac(32.0, prev=written[0])
+        self.assertEqual(len(written2), 1)
+        self.assertEqual((written2[0]["backend"], written2[0]["max_context"]), ("metal", 262144))
+
+    def test_metal_modelhost_build_line(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            stamp = t / "MAYA-BUILD.json"
+            confs, builds = [], []
+            with patch.object(maya, "pick_cmake", return_value="cmake"), \
+                 patch.object(maya, "metal_cpp_step", return_value=t / "metal-cpp"), \
+                 patch.object(maya, "cmake_steps", side_effect=lambda conf, build, *a, **k:
+                              confs.append(conf) or builds.append(build) or 0), \
+                 patch.object(maya, "clean_build_start", return_value=False), \
+                 patch.object(maya, "clean_build_done", lambda *a, **k: None), \
+                 patch.object(maya, "read_json", return_value={}), \
+                 patch.object(maya.BS, "compute_stamp", return_value="stamp"), \
+                 patch.object(maya, "BUILD", t), patch.object(maya, "STAMP", stamp), \
+                 patch.object(maya, "MODEL_HOST_EXE", t / "saguaro-model"), \
+                 patch.object(maya, "maya_version", return_value="test"):
+                meta = maya.compile_engine_metal_modelhost(Path("/llama"), "src")
+            self.assertIn("-DMAYA_KERNELS_METAL=ON", confs[0])
+            self.assertIn(f"-DMETAL_CPP_DIR={t / 'metal-cpp'}", confs[0])
+            self.assertNotIn("-DMAYA_ENABLE_METAL=ON", confs[0])
+            self.assertEqual(builds[0][builds[0].index("--target") + 1], "saguaro-model")
+            self.assertEqual(meta["targets"], ["saguaro-model"])
+
+    def test_refresh_engine_rebuilds_the_metal_model_host(self):
+        with tempfile.TemporaryDirectory() as t:
+            exe = Path(t) / "saguaro-model"
+            (Path(t) / "llama" / "ggml").mkdir(parents=True)
+            (Path(t) / "llama" / "ggml" / "CMakeLists.txt").write_text("")
+            with patch.object(maya, "MODEL_HOST_EXE", exe), \
+                 patch.object(maya, "version_engine_targets", return_value={exe.resolve(): maya.MODEL_HOST_TARGET}), \
+                 patch.object(maya, "refresh_metal_inputs", lambda cfg: None), \
+                 patch.object(maya, "read_json", return_value={"backend": "metal", "src": "old",
+                                                               "llama": str(Path(t) / "llama"),
+                                                               "targets": []}), \
+                 patch.object(maya.S, "source_hash", return_value="new"), \
+                 patch.object(maya, "compile_engine_metal_modelhost", return_value={}) as build, \
+                 patch.object(maya, "compile_engine_metal", side_effect=AssertionError("maya-metal")):
+                maya.refresh_engine({"exe": str(exe), "backend": "metal"})
+            build.assert_called_once()
 
 
 def gl_args(**kw):

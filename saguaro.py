@@ -570,8 +570,8 @@ NO_ENGINE = {
     # (Qwen3.8-Flash-Next: engines/qfn/metal, Strata's Metal engine over QFN's host code - docs/METAL.md)
     # (Qwen4-35B-A3B: the same saguaro-qfn, which reads its sizes from the GGUF: set_up_qwen4_mac)
     # (Inkling 2 Mini: saguaro-ik2-metal, src/ik2/metal, once families.ik2.METAL_READY: set_up_ik2_metal)
-    "metal": {f: "Saguaro's Mac (Metal) engines run GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4 and Inkling 2 Mini only"
-              for f in FAMILIES if not metal_engine(f)},
+    "metal": {f: "Saguaro's Mac (Metal) engines run GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4, Inkling 2 Mini and "
+              "Muse Glimmer 1.5 30B only" for f in FAMILIES if not metal_engine(f)},
 }
 NOT_HERE = ("Setup stopped: this model is not supported on this PC's GPU yet - nothing was built or downloaded. "
             "Another model can be set up here (the list marks the ones that run).")
@@ -3828,6 +3828,44 @@ def compile_engine_metal(llama: Path, src: str, soft=False, target: str = "maya"
     return meta
 
 
+def compile_engine_metal_modelhost(llama: Path, src: str, soft=False, clean: bool = False) -> dict | None:
+    """The model host (saguaro-model) for Muse Glimmer on a Mac: the root CMake with MAYA_KERNELS_METAL=ON
+    (cmake/metal_kernels.cmake + models/glimmer's Metal kernel sources, maya_metal_runtime) configured into
+    build-metal, target saguaro-model - not MAYA_ENABLE_METAL, which builds only GLM's program and returns."""
+    cmake = pick_cmake()
+    if cmake is None:
+        fail("CMake 3.24 or newer is needed", f"pip installs one into .venv: run {ME} --setup")
+    mcpp = metal_cpp_step()
+    conf = [cmake] + ninja_defs(BUILD)   # (BLD-1: Ninja everywhere)
+    conf += ["-S", str(ROOT), "-B", str(BUILD), "-DMAYA_KERNELS_METAL=ON",
+             f"-DMETAL_CPP_DIR={mcpp}", "-DCMAKE_BUILD_TYPE=Release"]
+    stamp_opts = engine_stamp_options("metal", [])
+    stamp = BS.compute_stamp(ROOT, MODEL_HOST_TARGET, stamp_opts)
+    conf += [f"-DSAGUARO_BUILD_STAMP={stamp}"]
+    from_clean = clean_build_start(MODEL_HOST_TARGET, clean)
+    say(f"  Compiling the model host ({MODEL_HOST_TARGET}) for Apple Silicon (Metal) ... "
+        "(a few minutes first time)")
+    if cmake_steps(conf, [cmake, "--build", str(BUILD), "--target", MODEL_HOST_TARGET,
+                           "-j", str(os.cpu_count() or 4)],
+                   dict(os.environ), "", **({"clean": target_clean_step(BUILD, MODEL_HOST_TARGET)}
+                                            if clean else {})):
+        if soft:
+            fail(f"Muse Glimmer's Metal engine changed with this update, and compiling it failed: the engine from "
+                 "before does not match this version, so it is not started",
+                 "the compiler's reason is above (no compiler: xcode-select --install) - fix it, then start "
+                 "Saguaro again (it compiles again)")
+        fail("the Metal engine build failed", "see the compiler output above (no compiler: xcode-select --install)")
+    old = read_json(STAMP)
+    same = old.get("backend") == "metal" and old.get("src") == src
+    meta = {"backend": "metal", "src": src, "llama": str(llama), "version": maya_version(),
+            "date": time.strftime("%Y-%m-%d %H:%M"),
+            "targets": sorted({MODEL_HOST_TARGET} | (set(old.get("targets") or []) if same else set()))}
+    STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    clean_build_done(MODEL_HOST_TARGET, stamp_opts, stamp, from_clean)
+    ok(f"engine compiled: {MODEL_HOST_EXE}")
+    return meta
+
+
 def setup_build_meta(a, pc: dict, meta: dict, host_compiler=None) -> dict:
     """The build record a setup's generator migration rebuilds from (migrate_build_folder -> rebuild_engine_target):
     the last build's (its targets), with THIS setup's cards and tools over it.  From the old record alone a setup
@@ -3861,6 +3899,8 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
             return meta
         return compile_with_migration(bcfg, meta, backend, src, llama, target,
                                       lambda: (compile_engine_metal(llama, src, clean=clean) if target == "maya"
+                                               else compile_engine_metal_modelhost(llama, src, clean=clean)
+                                               if target == MODEL_HOST_TARGET
                                                else compile_engine_metal(llama, src, target=target, clean=clean)))
     if backend == "intel":   # (the v1.1.90 Intel preview: oneAPI's DPC++ in build-sycl)
         if (exe.exists() and not a.rebuild and meta.get("backend") == "intel" and meta.get("src") == src
@@ -3973,6 +4013,8 @@ def refresh_engine(cfg: dict) -> str | None:
                  f"{ME} --setup --rebuild fetches it and compiles the engine again")
         if target == QFN_TARGET:
             compile_engine_metal(llama, src, soft=True, target=target)
+        elif target == MODEL_HOST_TARGET:
+            compile_engine_metal_modelhost(llama, src, soft=True)
         else:
             compile_engine_metal(llama, src, soft=True)
         return
@@ -12667,9 +12709,10 @@ def qfn_vision_reader(a, pc: dict, meta: dict, llama: Path) -> Path | None:
 def compile_vision_glimmer(pc, meta, llama: Path, src: str) -> bool:
     """vision-glimmer: llama.cpp's mtmd at the pin the root CMakeLists names, with Muse Glimmer's tower
     (tools/glimmer/vision, gl-pictures-141 step 1) - its own build folder, its own stamp: the tree is at another
-    llama.cpp commit than vision-glm's (compile_vision) and QFN's (compile_vision_qfn).  No Metal path: the Mac's
-    Glimmer is marked off the model question (set_up_glimmer), as the Metal kernels are planned inside
-    metal-unify."""
+    llama.cpp commit than vision-glm's (compile_vision) and QFN's (compile_vision_qfn).  No Metal path: a Mac's
+    Glimmer reads text only (set_up_glimmer skips this step there)."""
+    if pc.get("backend") == "metal":
+        return False
     cmake = pick_cmake()
     if cmake is None:
         return False
@@ -17175,8 +17218,8 @@ def write_config_glimmer(a, pc: dict, meta: dict, d: Path, pack_name: str, files
                          vision_exe=vision_exe)
     cfg.update({"cwd": str(ROOT), "gpu": devices, "port": port,
                 "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or []})
-    if pc.get("backend") == "hip":
-        cfg["backend"] = "hip"
+    if pc.get("backend") in ("hip", "metal"):
+        cfg["backend"] = pc["backend"]
     sampling, effort = Q.model_defaults(cfg)
     cfg.update({"sampling": sampling, "reasoning_effort": effort})
     kept = []
@@ -17259,14 +17302,16 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
 
 def set_up_glimmer(a, prev: dict) -> Path | None:
     """Muse Glimmer 1.5 30B's steps 1-8: the PC (NVIDIA from Pascal 6.1 on - the Tesla P40 on its FP32 / DP4A
-    kernels - or AMD; the Mac's Metal kernels are planned inside metal-unify, so the model question marks the Mac
-    off for now), the pack from the 12-22 menu (the catalog's, gated; the same menu on every PC - the first screen's
-    Meta INT4 Q4_K (the default), unsloth's UD-Q5_K_M and ggml-org's Q8_0, the rest under \"more published files\"),
-    the context (up to the trained 1,048,576), the engine (build/saguaro-model, the model host) and the picture
-    reader (build-vision-glimmer, the program the tower runs in - gl-pictures-141 step 4), the pack's files
-    (pinned, resumable, sha256-checked; the notice's two lines at the download, LICENSE + USAGE_POLICY.md next to
-    the model - Q16), the config the host serves (tools/glimmer/setup.py host_config()) and the host's --plan over
-    it.  An extra model (Q17): nothing here is a PC's, agent's or Hermes default."""
+    kernels - AMD, or a Mac on Metal: the model host's MAYA_KERNELS_METAL build in build-metal), the pack from the
+    12-22 menu (the catalog's, gated; the same menu on every PC - the first screen's Meta INT4 Q4_K (the default),
+    unsloth's UD-Q5_K_M and ggml-org's Q8_0, the rest under \"more published files\"), the context (up to the
+    trained 1,048,576; on a Mac the contexts whose filled K/V fits the GPU's working set), the engine
+    (build/saguaro-model, the model host; on a Mac the Metal build) and the picture reader (build-vision-glimmer,
+    the program the tower runs in - gl-pictures-141 step 4; no Metal reader, so a Mac reads text only), the pack's
+    files (pinned, resumable, sha256-checked; the notice's two lines at the download, LICENSE + USAGE_POLICY.md
+    next to the model - Q16), the config the host serves (tools/glimmer/setup.py host_config()) and the host's
+    --plan over it.  An extra model (Q17): nothing here is a PC's, agent's or Hermes default; Qwen4 stays the
+    Mac's default."""
     from tools.glimmer import setup as GL
     if setup_family(prev or {}) != "glimmer":
         prev = {}
@@ -17274,6 +17319,7 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
     prev_ctx = int(prev["max_context"]) if prev.get("max_context") else None
 
     pc = check_pc(a, "glimmer")                          # 1
+    metal = pc.get("backend") == "metal"
     pack_name = choose_glimmer_pack(a, prev, pc)
     models_root = models_folder(a, inst)
     d = glimmer_dir(a, models_root, prev, pack_name)
@@ -17282,11 +17328,28 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
     has_mm = any(e["role"] == "mmproj" for e in GL.pack_files(pack_name))
     ok(f"model: {GLIMMER} ({m['download_gb']:.0f} GB) - {GL.pack(pack_name).get('shown') or pack_name}, the "
        f"published GGUF as offered with its DFlash-2 drafter"
-       + (" and its mmproj - pictures and video" if has_mm else "")
+       + (" and its mmproj - pictures and video" if has_mm and not metal
+          else " and its mmproj (pictures and video - not on the Mac yet)" if has_mm else "")
        + f" ({m['license']}: LICENSE + USAGE_POLICY.md next to the model)")
-    ctx = choose_context(a, prev_ctx, GLIMMER_CONTEXTS, GLIMMER_DEFAULT_CONTEXT)
-    ok(f"context: {ctx} tokens" + (" (recommended)" if ctx == GLIMMER_DEFAULT_CONTEXT else ""))
-    par = int(getattr(a, "parallel", None) or prev.get("parallel") or 2)
+    if metal:
+        from families import glimmer as GLIMMERF
+        ws = float(pc["gpus"][0]["vram_gb"])
+        par = int(getattr(a, "parallel", None) or prev.get("parallel") or GLIMMERF.METAL_DEFAULT_PARALLEL)
+        contexts = GLIMMERF.metal_contexts(ws, par)
+        rec = GLIMMERF.metal_context(ws, par)
+        ctx = choose_context(a, prev_ctx, contexts, rec)
+        fit = GLIMMERF.metal_fit(ws, ctx, par)
+        ok(f"On a Mac with 32 GB (M2 Max measured): INT4 Q4_K with its drafter used "
+           f"{GLIMMERF.METAL_MEASURED_USED_GIB} of {GLIMMERF.METAL_MEASURED_WORKING_SET_GIB} GB of GPU memory, "
+           "writing prose at 28.4 and code at 54.3 tokens/s and reading prompts at 108 tokens/s.")
+        if not fit["runs"]:                            # (less GPU memory than the measured need: warn and ask,
+            warn(fit["why"] + " - it may be slower, or fail to load, but it is not refused")   # never a refusal)
+            if ask("Install it anyway? (y/n)", ["y", "n"], "n", a.yes) != "y":
+                return None
+    else:
+        ctx = choose_context(a, prev_ctx, GLIMMER_CONTEXTS, GLIMMER_DEFAULT_CONTEXT)
+        par = int(getattr(a, "parallel", None) or prev.get("parallel") or 2)
+    ok(f"context: {ctx} tokens" + (" (recommended)" if ctx == (rec if metal else GLIMMER_DEFAULT_CONTEXT) else ""))
     ok(f"answers at once: {par}")
     ok(f"model folder: {d}")
 
@@ -17295,10 +17358,13 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
     if not MODEL_HOST_EXE.exists():
         fail(f"the engine was not built ({MODEL_HOST_EXE})",
              f"the reason is in the build's messages above ({MODEL_HOST_TARGET} needs a Pascal 6.1 "
-             "(Tesla P40 / GTX 10) or newer card, or an AMD RDNA 3 / 4 GPU on Linux)")
+             "(Tesla P40 / GTX 10) or newer card, or an AMD RDNA 3 / 4 GPU on Linux, or a Mac)")
     # (gl-pictures-141 step 4: the picture reader - the tower runs in it (Q9: it starts at the first encode,
-    #  nothing is resident at load); None: the model reads text only, said why)
-    reader = glimmer_vision_reader(a, pc, meta, llama)
+    #  nothing is resident at load); None: the model reads text only, said why.  No Metal reader: a Mac reads
+    #  text only, and the config names neither the mmproj nor a reader.)
+    reader = None if metal else glimmer_vision_reader(a, pc, meta, llama)
+    if metal:
+        ok("pictures: not on the Mac yet")
 
     got = glimmer_model_step(a, d, pack_name)            # 5
     if got is None:
@@ -17310,7 +17376,13 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
     # check's verdict format (PLAN-model-host-plan-141: --plan --settings-file <config> --json, the p3-plan-at-load
     # format); an engine that cannot answer - a build from before it - is one plain line and the setup goes on.
     def gl_reask(was_ctx, was_par):
-        new_ctx = choose_context(a, was_ctx, GLIMMER_CONTEXTS, GLIMMER_DEFAULT_CONTEXT)
+        if metal:
+            from families import glimmer as GLIMMERF
+            ws = float(pc["gpus"][0]["vram_gb"])
+            new_ctx = choose_context(a, was_ctx, GLIMMERF.metal_contexts(ws, was_par),
+                                     GLIMMERF.metal_context(ws, was_par))
+        else:
+            new_ctx = choose_context(a, was_ctx, GLIMMER_CONTEXTS, GLIMMER_DEFAULT_CONTEXT)
         return new_ctx, was_par
 
     def gl_rewrite(par, ctx):

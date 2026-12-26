@@ -49,10 +49,50 @@ PARALLEL = {"supported": True, "max": None,
             "why": None}                  # (no fixed count of its own: the cards' memory backs as many as it can -
                                           #  the catalog's hosts say 4 / 18 / 34 at 1M / 256K / 128K on four T4s)
 
-BACKENDS = ("cuda", "hip")                # (the Mac's Metal kernels are planned inside metal-unify - not in this
-                                          #  tree: the model question marks the Mac off until they are)
+BACKENDS = ("cuda", "hip", "metal")       # (the Mac's Metal kernels: models/glimmer's MAYA_KERNELS_METAL build,
+                                           #  the model host in build-metal - saguaro.py set_up_glimmer)
 MIN_CC = 61                               # (NVIDIA from Pascal 6.1 on - the Tesla P40 on the engine's FP32 / DP4A
-                                          #  kernels, docs/models/glimmer.md)
+                                           #  kernels, docs/models/glimmer.md)
+
+
+# ------------------------------------------------------------------------------------------------ on a Mac (Metal)
+# Measured on an M2 Max with 32 GB (INT4 Q4_K + the DFlash-2 drafter, the default 256K context): 17.4 GB of
+# the GPU's 17.8 GB of working set used, prose 28.4 and code 54.3 tokens/s, prompts read at 108 tokens/s.
+# The need below is the resident weights + embedding + drafter (the plan's section-3 figures, unified memory)
+# + the global K/V a filled context holds + a ring per conversation - at the measured 256K it is 17.5 GB, the
+# measured 17.4.  The contexts offered are those the measurement covers, up to 256K, and those whose filled
+# K/V fits the GPU's working set.  A Mac whose GPU gets less than the need is warned and asked, never refused
+# (the setup's warning-and-confirm, as for a pack bigger than the PC's memory).
+METAL_MEASURED_USED_GIB = 17.4            # (the peak measured on the M2 Max 32 GB, at 256K)
+METAL_MEASURED_WORKING_SET_GIB = 17.8     # (the working set the measurement was taken at)
+METAL_MAX_CONTEXT = 262144                # (the measured context: the setup offers no larger one on a Mac)
+METAL_DEFAULT_PARALLEL = 1                # (one conversation at a time: each holds its own ring + K/V in unified memory)
+
+
+def metal_need_gib(ctx: int, parallel: int = METAL_DEFAULT_PARALLEL) -> float:
+    """What the Q4_K pack + drafter holds in the GPU's working set with a context filled (GiB)."""
+    return 13.89 + 0.70 + 1.74 + ctx * 4.06 / 1_000_000 + parallel * 82 / 1024
+
+
+def metal_fit(ws_gib: float, ctx: int, parallel: int = METAL_DEFAULT_PARALLEL) -> dict:
+    """{"runs", "why"}: whether the default pack at `ctx` fits a Mac whose GPU gets ws_gib of its memory."""
+    need = metal_need_gib(ctx, parallel)
+    if need > ws_gib:
+        return {"runs": False, "why": f"INT4 Q4_K at {ctx} tokens needs about {need:.1f} GB of Metal's working set; "
+                                       f"this Mac's GPU gets about {ws_gib:.0f} GB"}
+    return {"runs": True, "why": f"{need:.1f} of about {ws_gib:.0f} GB of Metal's working set at {ctx} tokens"}
+
+
+def metal_contexts(ws_gib: float, parallel: int = METAL_DEFAULT_PARALLEL) -> list:
+    """The contexts offered on a Mac: up to the measured one (256K), those whose filled K/V fits the GPU's
+    working set (the smallest always offered - a smaller Mac is warned and asked, never refused)."""
+    fits = [c for c in CONTEXTS if c <= METAL_MAX_CONTEXT and metal_fit(ws_gib, c, parallel)["runs"]]
+    return fits or [CONTEXTS[0]]
+
+
+def metal_context(ws_gib: float, parallel: int = METAL_DEFAULT_PARALLEL) -> int:
+    """The context the setup recommends on a Mac: the largest offered."""
+    return max(metal_contexts(ws_gib, parallel))
 
 
 # ------------------------------------------------------------------------------------------------ the catalog
