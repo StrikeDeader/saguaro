@@ -120,3 +120,113 @@ meet its band does not flip its switch.
 ref/REPORT-qfn-mu6b-2.md §Step 2) must be re-checked against the CUDA session's
 layout when Unit 1 binds `SessionState` to `PartView`s; the Metal `indexer_tail`
 ring-consistency call (same report) belongs to Unit 7.
+
+## 3. The order of work
+
+Rules for every unit (from the plan and RULES.md):
+
+- **One agent job each, at most ~2,000 moved lines.** A unit that grows past
+  2,000 moved lines splits before it starts; the split is named in the unit's brief.
+- **Moving code and changing code never in the same unit.** Extraction units are
+  verbatim (the P4 pattern: byte-identical blocks, re-export seats, `--check`
+  tools). Behaviour units change one thing, behind its own switch, OFF until
+  measured, with one log line at load saying it is on.
+- **Builds and passes its tests alone.** CPU proof in the unit; card proof owed
+  by the manager and listed in the unit's brief. No GPU run in the unit's own
+  hands — build GPU code, run CPU-only tests.
+- **Today's path stays the default until the last unit.** `serve/qfn_engine.py`
+  + `saguaro-qfn --serve` serve Qwen until Unit 8 flips the default behind a
+  switch, after every gate has passed.
+- **Parallelism:** units sharing a file never run at once. Units marked
+  parallel-safe touch disjoint files and disjoint seats.
+
+The units:
+
+| # | Unit | Moved / changed | Files (principal) | CPU proof | Card test owed | Parallel-safe with |
+|---|---|---|---|---|---|---|
+| 1 | **One card, greedy, no draft** — `QfnEngine::load()` + `bind`/`decode` | Extract load from `main()` (geometry → `WeightTable::load` → session carve → `CudaStep::window_init`); bind sizes weights in the spec | `models/qfn/qfn_engine.{hpp,cpp}` (new), `models/qfn/qfn_model.cpp`, `engines/qfn/src/program/generate.cpp` (load seat → call), `step_cuda.cpp` (close remaining seat methods used: `window_run`, `window_copy_logits`) | `qfn_spec_test` + `qfn_store_test` stay green; new CPU test: bind refuses by name on bad pack, sizes weights from a fixture GGUF header; `ctest -R qfn` | **G1** greedy-identical vs `LegacyDriver` on the fixed set (short, 32K, 120K); **G4** save→restart→restore; **G3** one-chat decode tok/s within band | — (first) |
+| 2 | **Prefill pipe** | `prefill()` + `read_begin`/`read_finish` over `Prefill`; shared openings via checkpoint start | `models/qfn/qfn_engine.cpp`, `engines/qfn/src/prefill/prefill.cpp` (wiring only), `qfn_model.cpp` | Prefill chunk-boundary CPU test on the fake/step seam; `host_loop_test` read-beside seat | G1 with long prompts; read-beside: prompt reads beside decode, no decode tok/s loss vs today | 3 (disjoint: prefill vs expert tiers) |
+| 3 | **Experts in RAM + SSD, give-way** | RAM resident tier + SSD cache caps/headroom behind `runtime/experts`; `give_way`/`take_back` wired | `models/qfn/qfn_engine.cpp`, `engines/qfn/src/core/expert_source.cpp` (wiring only), `runtime/experts/` | Expert-source CPU tests (existing `expert_cache`/`expert_source` tests stay green); `give_way` unit test on the fake seat | Resident mode on 16 GB 9070 XT and 24 GB P40: greedy-identical, decode band; foreign-pressure give-way frees VRAM | 2, 4 (disjoint) |
+| 4 | **Drafting + Turbo** | MTP registered as `Model::drafter()`; suffix/ngram drafter; `Turbo` through the step; dmtp gated | `models/qfn/qfn_engine.cpp`, `engines/qfn/src/core/mtp.cpp` (wiring only), `engines/qfn/src/spec/` | Drafter CPU tests (`suffix_drafter_test`, `controller_test` stay green); `Turbo` parse test | G1 with MTP on (greedy-identical); G3: accepted-draft rate and decode band with `--batch-mtp` off, then on; Turbo lossy drop/skip KL check vs no-turbo | 2, 3 |
+| 5 | **Several cards: layer split + batch** | Placement from extracted `split_search`; stages as host steps; batch slots as host-loop steps | `models/qfn/qfn_engine.cpp`, `app/model_host/host_plan.hpp`, `runtime/sched/` | Placement CPU test (two-stage, P2P pairs 0-1 / 2-3); batch admission CPU test | G1/G3 on 2x T4 and 4x T4 (P2P only inside pairs); batch beside read band | — (touches host plan) |
+| 6 | **Pictures + 1M context** | Vision embedding rows into `prefill`; YaRN-elastic per-row state; 1M plan booking | `models/qfn/qfn_engine.cpp`, `app/model_host/host_plan.hpp` | `host_pictures_test` seat for embedding rows; YaRN-elastic unit test | G1 picture request; 120K / 262K / 1M greedy-identical; wired-memory check on Mac (with Unit 7) | 3, 4 |
+| 7 | **Metal** | `MetalStep` over runtime `SeqView`/`KvView`; then seam `#if` deletions in own commits | `models/qfn/step_metal.cpp` (new), `engines/qfn/metal/src/engine/window.cpp`, `engines/qfn/src/core/step_metal.cpp` | `check_non_linux` (stub proxy) + `qfn_store_test` | **Mac round** (G1/G4/G3 + residency/wired-memory, as written in ref/REPORT-qfn-mu6b-2.md) | — (Mac host only) |
+| 8 | **Switch the default** | `saguaro-model` serves Qwen by default; `LegacyDriver` becomes fallback behind a switch | `serve/` driver dispatch, `app/model_host/host_main.cpp` | `test_server` + family dispatch tests | Full soak: G1/G4/G3/GM/GS on all four RULES targets; default flip only after all pass | — (last) |
+
+Tensor parallel is deliberately **not** a unit (§2): QFN has no TP to port.
+If Unit 5's 2x/4x T4 card test shows layer-split + CPU lane losing to a TP
+baseline the manager supplies, a TP unit is added then — as new code, behind a
+switch, measured — not smuggled into Unit 5.
+
+## 4. First goal
+
+**Qwen4-35B-A3B on ONE card, everything in VRAM, greedy answers identical to
+today's engine.** That is Unit 1 alone: `QfnEngine::load()` + `bind()` + greedy
+`decode()` through `CudaStep`, `prefill()` over the existing single-token path
+only if needed for the fixed set (Unit 2 owns the pipe — Unit 1's card test uses
+short prompts through the existing serve path shape, and the brief says so
+plainly rather than claiming a pipe it does not have). Greedy-identical means:
+same tokens, same order, on the fixed set (short, 32K, 120K) against
+`serve/qfn_engine.py` driving `saguaro-qfn --serve` today, on one card, all
+weights resident. No draft, no batch, no split, no RAM/SSD tier, no pictures.
+
+Then, in order: experts in RAM (Unit 3, with prefill pipe Unit 2 before it —
+the pipe is on the critical path for every later gate), then several cards
+(Unit 5), then the rest (Units 4, 6, 7 — drafting, pictures/1M, Metal, in any
+order the card hosts allow, since they are disjoint), then the switch of the
+default (Unit 8, last, gated on every card test above).
+
+The switch of the default is the only unit that changes what a user gets by
+default. Until it lands, every unit is reachable only by explicitly selecting
+the host path, and the LegacyDriver path is untouched by construction: units
+1-7 add seats; Unit 8 flips dispatch.
+
+## 5. Risks, worst first
+
+1. **`SessionState` ↔ `PartView` mapping is wrong, silently.** The eight parts
+   are declared (`qfn_spec.hpp`) but the CUDA session's carve (per-layer
+   `[rec|conv]`, position-major per-cell runs) has never been bound to the
+   Store's run-major layout on CUDA/HIP. A wrong mapping still runs and still
+   produces tokens — wrong ones after a restore or a park. *Early sign:*
+   Unit 1's G4 (save→restart→restore) diverges on the second prompt; the CPU
+   proof is `qfn_store_test` extended with a CUDA-shaped carve fixture before
+   any card run. Mitigation: Unit 1's brief forbids flipping its switch on
+   G1 alone; G4 is a hard gate.
+2. **Load extraction changes first-call timing of read-once env helpers** (the
+   M1/M2 lesson, ref/REPORT-p4-qfn-host-api.md §2: function-local statics read
+   env lazily). Moving `main()`'s fill points changes *when* a knob is read,
+   which can change behaviour without changing any line. *Early sign:* a
+   `--plan` or load line differs from today's on the same flags. Mitigation:
+   extraction unit keeps fill points where they are; only the call is moved.
+3. **The expert cache's hit path is all-or-nothing** (`hits_ready()`,
+   generate.cpp:8426). Re-plumbing the expert source through `runtime/experts`
+   can drop the hit path to the miss path and halve decode speed without any
+   error. *Early sign:* Unit 3's G3 decode tok/s falls while G1 still passes.
+   Mitigation: Unit 3's card test reports hit rate alongside tok/s; the switch
+   stays OFF below the band.
+4. **`CudaStep` seat methods return false quietly.** Several methods still
+   return the seat report (`step_cuda.hpp` header note). A caller that ignores
+   the `Status` ships a silent no-op. *Early sign:* prefill/decode "succeeds"
+   with empty logits. Mitigation: Unit 1's brief requires every `Status`
+   checked at the call site (the Glimmer pattern, `glm_model.cpp:2842-2850`).
+5. **Metal `indexer_tail` ring consistency** (ref/REPORT-qfn-mu6b-2.md §Step 1):
+   the window's checkpoint counts a 4-row ring, the declared part is a 3-row
+   tail. A restore that leaves the ring inconsistent corrupts later blocks
+   silently. *Early sign:* Mac G4 diverges only after 4+ positions into a
+   block. Mitigation: Unit 7's brief names the binding rule before the move.
+6. **Two-stage placement prices one decode window, not a batch** (split search
+   :5072). A split that is optimal for one chat can lose with a batch or a
+   long read beside decode. *Early sign:* Unit 5's G3 passes for one chat,
+   fails for two chats. Mitigation: Unit 5's card test includes two-chat and
+   prompt-read measures (RULES.md's main measure), not just the single-chat
+   number.
+7. **1M plan booking over-commits the elastic pool.** Booking 1M cells at the
+   plan without the `--kv-grow` elastic discipline evicts the expert cache
+   (`kv_elastic_vram.hpp`). *Early sign:* Unit 6's 1M run is greedy-identical
+   but slow. Mitigation: booking goes through the existing elastic pool, not
+   a flat carve.
+8. **dmtp / batch-mtp edge cases.** dmtp is single-conversation only
+   (generate.cpp:3233); batch-mtp needs VRAM per slot. *Early sign:* a
+   two-chat MTP run falls back silently to no-draft. Mitigation: Unit 4 gates
+   both behind their switches and logs the fallback; the card test asserts the
+   log line, not just the speed.
