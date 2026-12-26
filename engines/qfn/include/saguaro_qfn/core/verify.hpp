@@ -137,6 +137,11 @@ public:
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
+    /// The same row where it lies on the head's card (null before a window; the model host copies it into its own).
+    const float* device_logits(int t) const {
+        if (next_ != nullptr) return next_->device_logits(t);
+        return head_logits_ == nullptr || t < 0 ? nullptr : head_logits_ + (size_t) t * (size_t) n_vocab_;
+    }
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// #879 GUARD: the first row of the last finished window (run, batch_poll, pl_finish) whose head
     /// logits held a NaN or an infinity, else -1; nonfinite_pos() is that row's position.  Every window graph
