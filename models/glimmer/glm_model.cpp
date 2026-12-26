@@ -231,6 +231,35 @@ struct ReadSlot {
     }
 };
 
+// GLM_READ_RING_COPY=1: a local layer's chunk records move from the side buffer into the ring by
+// copying the quantised records (glm_ring_copy_segments), not by quantising the f32 K/V a second time
+// (read_attention).  The bytes are the append's either way - the quantiser is deterministic - so the
+// answers do not change; unset or any other value keeps the second append.
+bool ring_copy_switch() {
+    static const bool on = [] {
+        const char* v = std::getenv("GLM_READ_RING_COPY");
+        const bool set = v != nullptr && v[0] == '1';
+        if (set)
+            std::fprintf(stderr, "glimmer: GLM_READ_RING_COPY on: the wide read copies a local layer's quantised "
+                                 "side records into the ring instead of quantising them twice\n");
+        return set;
+    }();
+    return on;
+}
+
+// GLM_READ_TIMING=1: one timing line per read chunk (glm_read_chunk_timing_line), from read_end.
+// There was no timing switch for the read before this; unset or any other value prints nothing.
+bool read_timing_switch() {
+    static const bool on = [] {
+        const char* v = std::getenv("GLM_READ_TIMING");
+        const bool set = gk::glm_read_timing_on(v);
+        if (set)
+            std::fprintf(stderr, "glimmer: GLM_READ_TIMING on: one timing line per read chunk\n");
+        return set;
+    }();
+    return on;
+}
+
 // GLM_READ_WIDE=0 reads prompts on the walk, the wide read's reference; a number >= 16 sets its rows a pass (tests).
 std::atomic<int64_t> g_fallen_steps{0};   // GlimmerModel::fallen_steps
 
@@ -702,6 +731,7 @@ struct GlimmerModel::Impl {
     } read_host;
     int64_t read_rows = 0;
     int read_lanes = kReadLanes, read_slots = kReadSlots;
+    bool ring_copy_ = false;   // GLM_READ_RING_COPY: side records copied into the ring, not re-quantised
 
     // the step's host staging
     std::vector<float> x_host;
@@ -1468,6 +1498,7 @@ struct GlimmerModel::Impl {
 
     void build_read_buffers() {
         using R = ReadLane;
+        ring_copy_ = ring_copy_switch();
         const int64_t m = read_rows_switch();
         for (auto& mp : members) {
             gm::set_device(mp->g.dev);
@@ -2395,11 +2426,11 @@ struct GlimmerModel::Impl {
         const int64_t stride = gk::glm_span_stride(mk::GlmAttnShapes{m, heads, kvn, hd}, local ? fmt.ring : fmt.global);
         const size_t k = (size_t) (il - mb.g.layer_begin);
         gk::GlmReadKv kv;
+        void *const sk = r.b[R::SIDEK].p, *const sv = r.b[R::SIDEV].p;
         if (follows) gm::event_wait(mb.g.dev, s, mb.rl[1 - lane].kv[k]);
         if (local) {
             gk::glm_rope_step(r.f(R::QN), pos, m, heads, hd, rope_base, s);
             gk::glm_rope_step(r.f(R::KN), pos, m, kvn, hd, rope_base, s);
-            void *const sk = r.b[R::SIDEK].p, *const sv = r.b[R::SIDEV].p;
             gk::glm_read_append(r.f(R::KN), r.f(R::VV), gk::glm_read_side_dst(sk, sv, pos0, stride, fmt.ring), pos0, m,
                                 kvn, hd, s);
             kv = gk::glm_read_ring_kv(r.ring, sk, sv, pos0, m, stride);
@@ -2409,8 +2440,27 @@ struct GlimmerModel::Impl {
             kv = gk::glm_read_global_kv(r.global, pos0 + m, stride);
         }
         gk::glm_read_attn(kv, r.f(R::QN), r.f(R::AOUT), pos0, m, heads, kvn, hd, local ? window : 0, s);
-        if (local)   // the ring last: the attention above read the positions these records overwrite
-            gk::glm_read_append(r.f(R::KN), r.f(R::VV), gk::glm_read_ring_dst(r.ring, stride), pos0, m, kvn, hd, s);
+        if (local) {   // the ring last: the attention above read the positions these records overwrite
+            if (ring_copy_) {
+                // the side records are already in the ring's format: copy them, run by run, instead of
+                // quantising the f32 K/V a second time (same bytes either way)
+                gk::GlmRingCopySeg segs[2];
+                const int64_t nseg = gk::glm_ring_copy_segments(pos0, m, r.ring.capacity, segs);
+                if (nseg > 0) {
+                    int64_t src = 0;
+                    for (int64_t i = 0; i < nseg; ++i) {
+                        const size_t bytes = (size_t) (segs[i].count * stride);
+                        gm::d2d_async((char*) r.ring.k + (size_t) (segs[i].dst_slot * stride), (char*) sk + (size_t) (src * stride), bytes, s);
+                        gm::d2d_async((char*) r.ring.v + (size_t) (segs[i].dst_slot * stride), (char*) sv + (size_t) (src * stride), bytes, s);
+                        src += segs[i].count;
+                    }
+                } else {
+                    gk::glm_read_append(r.f(R::KN), r.f(R::VV), gk::glm_read_ring_dst(r.ring, stride), pos0, m, kvn, hd, s);
+                }
+            } else {
+                gk::glm_read_append(r.f(R::KN), r.f(R::VV), gk::glm_read_ring_dst(r.ring, stride), pos0, m, kvn, hd, s);
+            }
+        }
         gm::event_record(mb.g.dev, r.kv[k], s);
         mk::glimmer_out_gate(r.f(R::AOUT), r.f(R::GATE), nullptr, r.f(R::GATED), m * qd, s);
         mk::quantize_q8_1(r.f(R::GATED), xq, qd, m, s);
@@ -2682,6 +2732,8 @@ struct GlimmerModel::Impl {
         read_pump(true);
         for (std::thread& t : reading->workers) t.join();
         const std::unique_ptr<Reading> R = std::move(reading);
+        if (read_timing_switch())
+            std::fprintf(stderr, "%s\n", gk::glm_read_chunk_timing_line(R->row.pos, R->n, R->passes, ms_since(R->t0)).c_str());
         if (R->share >= 0) {
             beside.ms += ms_since(R->t0), ++beside.reads;
             beside.held.resize(placement.stages.size());
