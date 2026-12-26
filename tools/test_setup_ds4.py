@@ -922,12 +922,15 @@ class Gguf(unittest.TestCase):
         with patch.object(maya.S, "gpus", return_value=[{"arch": 86}]), patch.object(maya, "choose", pick), \
                 patch.object(maya.S, "UI", None), patch.object(maya, "mem_gb", return_value=(186.0, 150.0)):
             self.assertNotEqual(maya.choose_ds4_quant(args(), {}), "gguf-q4")
-            self.assertTrue(any(r.startswith("UD-Q8_K_XL") for r in rows), rows)   # (the tree's front: the Q8 recommendation)
-            self.assertFalse(any("UD-Q4_K_XL" in r for r in rows), rows)           # (gguf-q4: a branch file, not a front pick)
+            # (the tree's front: the Q8 pick and the flow's UD default - the tree's rec is the flow's own rule, the
+            #  UD size this PC's VRAM + RAM hold, so the row is a tuple and the pick sits beside it)
+            self.assertTrue(any(isinstance(r, tuple) and r[0].startswith("UD-Q8_K_XL") for r in rows), rows)
+            self.assertTrue(any(isinstance(r, tuple) and r[0].startswith("UD-IQ2_XXS") for r in rows), rows)
+            self.assertFalse(any("UD-Q4_K_XL" in str(r) for r in rows), rows)     # (gguf-q4: a branch file, not a front pick)
             self.assertEqual(maya.DS4_DEFAULT_QUANT, "gguf-q8")                  # (the default stays a listed one)
             rows.clear()
             self.assertEqual(maya.choose_ds4_quant(args(), {"installer": {"ds4_quant": "gguf-q4"}}), "gguf-q4")
-            self.assertTrue(any(r.startswith("UD-Q4_K_XL") for r in rows), rows)   # (the setup before's file: the default inside unsloth's branch)
+            self.assertTrue(any(isinstance(r, tuple) and r[0].startswith("UD-Q4_K_XL") for r in rows), rows)   # (the setup before's file: the default inside unsloth's branch)
             rows.clear()
             self.assertEqual(maya.choose_ds4_quant(args(ds4_quant="gguf-q4"), {}), "gguf-q4")   # (by hand: no menu)
             self.assertEqual(rows, [])
@@ -984,7 +987,7 @@ class Gguf(unittest.TestCase):
             maya.choose_ds4_quant(args(), {})
             # (the tree's front: the recommendation and the curated picks; the UD quants live under unsloth's branch -
             #  the old menu's inline listing is the tree's branches now, PLAN item 1)
-            self.assertTrue(rows[0].startswith("Maya-S"), rows)
+            self.assertTrue(rows[0].startswith("UD-IQ2_XXS"), rows)   # (the recommendation: this PC's UD default, first and marked)
             self.assertTrue(any(r.startswith("UD-Q8_K_XL") for r in rows), rows)
             self.assertTrue(any(r.startswith("unsloth") for r in rows), rows)
             rows.clear()
@@ -1048,26 +1051,25 @@ class Gguf(unittest.TestCase):
                 self.assertEqual(maya.ds4_default_quant(), "gguf-iq1_s")
 
     def test_first_screen_and_more_entry(self):
-        """PLAN-ds4-1017-unsloth step 2: the first screen is unsloth's six UD sizes and one last "more published files"
-        entry; behind it the Maya sizes, the EXL3 quants, the abliterated ones and UD-IQ3_S - each picked and downloaded
-        as before, none of them the default.  Neutral wording: a name and a size, no steering, no warning."""
+        """The tree's front list (D-068 / PLAN-all-quants-setup-141 item 1, the old first screen's place): the
+        curated picks - the recommendation for this PC first and marked (the flow's own rule: the UD size this
+        PC's VRAM + RAM hold, so -y never downloads a Maya quant) - and under them one row per quant maker with
+        its number of files.  Neutral wording: a name, no steering, no warning."""
         screens = []
 
         def pick(title, intro, opts, default, yes, *x):
             screens.append([(o[0], o[1]) for o in opts])
-            return len(opts) - 1 if len(screens) == 1 else default   # (first screen: "more published files"; then the default)
+            return default
         with patch.object(maya.S, "gpus", return_value=[{"arch": 86}]), patch.object(maya, "choose", pick), \
                 patch.object(maya.S, "UI", None), patch.object(maya, "mem_gb", return_value=(186.0, 150.0)):
             maya.choose_ds4_quant(args(), {})
-        self.assertEqual([n for n, _ in screens[0]],
-                         ["DeepSeek V4.1 · UD-IQ1_S", "DeepSeek V4.1 · UD-IQ1_M", "DeepSeek V4.1 · UD-IQ2_XXS",
-                          "DeepSeek V4.1 · UD-Q2_K_XL", "DeepSeek V4.1 · UD-IQ3_XXS", "DeepSeek V4.1 · UD-Q8_K_XL",
-                          "more published files"])
-        self.assertIsNone(screens[0][-1][1])                          # (the "more" entry carries no size of its own)
-        self.assertEqual([n for n, _ in screens[1]],
-                         ["DeepSeek V4.1 · Maya-S", "DeepSeek V4.1 · Maya-XS", "DeepSeek V4.1 · EXL3 2.9 bpw",
-                          "DeepSeek V4.1 · EXL3 3.5 bpw", "DeepSeek V4.1 · orcarouter Abliterated Mix-128G",
-                          "DeepSeek V4.1 · orcarouter Abliterated Mix-256G", "DeepSeek V4.1 · UD-IQ3_S"])
+        front = [n for n, _ in screens[0]]
+        self.assertTrue(front[0].startswith("UD-IQ2_XXS"), front)     # (the recommendation: this PC's UD default, first and marked)
+        self.assertTrue(any(n.startswith("UD-Q8_K_XL") for n in front), front)
+        self.assertTrue(any(n.startswith("unsloth") for n in front), front)   # (one row per quant maker)
+        self.assertTrue(any(n.startswith("orcarouter") for n in front), front)
+        self.assertTrue(any(n.startswith("LibertAIDAI") for n in front), front)
+        self.assertFalse(any(n.startswith("DeepSeek V4.1 ·") for n in front), front)   # (the old flat menu is the tree's front now)
 
     def test_unattended_never_picks_a_maya_quant(self):
         """PLAN-ds4-1017-unsloth step 2: an unattended setup (-y) takes the menu's default and never asks - and the
@@ -1509,18 +1511,17 @@ class Abliterated(unittest.TestCase):
             return default
         with patch.object(maya, "say", lambda *a: None), patch.object(maya.S, "UI", None), \
                 patch.object(maya.S, "gpus", return_value=[{"arch": 86, "vram_gb": 24}]), \
-                patch.object(maya, "choose", lambda title, intro, opts, default, yes, *x: default):
+                patch.object(maya, "choose", pick), patch.object(maya, "warn", lambda *a: None):
             for ram, want in ((128, "abliterated-128g"), (256, "abliterated-256g")):   # (VRAM + RAM: the one that fits)
                 with patch.object(maya, "mem_gb", return_value=(ram, ram)):
                     self.assertEqual(maya.choose_ds4_quant(args(ds4_quant="abliterated"), {}), want)
             with patch.object(maya, "mem_gb", return_value=(128, 128)):
-                self.assertEqual(maya.choose_ds4_quant(args(ds4_quant=None), {}), "maya-s")   # (the recommendation)
+                self.assertEqual(maya.choose_ds4_quant(args(ds4_quant=None), {}), "gguf-iq1_s")   # (the recommendation: this PC's UD default)
             # (the tree lists the abliterated quants under orcarouter's branch; a setup again with one set up
             #  takes it as the default inside that branch - PLAN item 1)
             self.assertEqual(maya.choose_ds4_quant(args(ds4_quant=None), {"installer": {"ds4_quant": "abliterated-256g"}}),
                              "abliterated-256g")
-            self.assertTrue(any(r.startswith("orcarouter") for r in rows), rows)
-            self.assertTrue(any(r.startswith("Abliterated 256G") for r in rows), rows)
+            self.assertTrue(any(isinstance(r, str) and r.startswith("orcarouter") for r in rows), rows)
         self.assertEqual(maya.ds4_dir(args(), Path("/models"), {}, "abliterated-256g"),
                          Path("/models") / "DeepSeek-V4.1-Flash-1017-abliterated-GGUF" / "Mix-256G")
         root = Path(tempfile.mkdtemp())
@@ -1826,7 +1827,9 @@ class MayaQuants(unittest.TestCase):
                 patch.object(maya, "mem_gb", return_value=(186.0, 150.0)), \
                 patch.object(maya, "choose", lambda title, intro, opts, default, yes, *x: default):
             self.assertFalse(maya.ds4_maya_published("maya-s"))
-            self.assertEqual(maya.choose_ds4_quant(args(ds4_quant=None), {}), "gguf-iq2_xxs")   # (the default: a UD size, no Maya one)
+            # (no Maya quant published: the tree's rec is the flow's own default, gguf-q8, offered through
+            #  past the catalog's MXFP8 hold-back - one computation, not a Maya one)
+            self.assertEqual(maya.choose_ds4_quant(args(ds4_quant=None), {}), "gguf-q8")
             with self.assertRaises(SystemExit):
                 maya.ds4_gguf_model("maya-s")
 
@@ -1837,7 +1840,9 @@ class MayaQuants(unittest.TestCase):
                 patch.object(maya, "choose", lambda title, intro, opts, default, yes, *x: default):
             self.assertTrue(maya.ds4_maya_published("maya-s"))
             self.assertFalse(maya.ds4_maya_published("maya-m"))
-            self.assertEqual(maya.choose_ds4_quant(args(ds4_quant=None), {}), "gguf-iq2_xxs")   # (the default: a UD size; Maya-S sits behind "more")
+            # (the tree's rec reads the flow's own rule: the UD size this PC's VRAM + RAM hold - Maya-S is a
+            #  curated pick beside it, taken by name or through its branch, never as the -y default)
+            self.assertEqual(maya.choose_ds4_quant(args(ds4_quant=None), {}), "gguf-iq2_xxs")
             self.assertEqual(maya.choose_ds4_quant(args(ds4_quant=None), {"installer": {"ds4_quant": "gguf-q8"}}),
                              "gguf-q8")
             m = maya.ds4_gguf_model("maya-s")
@@ -1851,25 +1856,24 @@ class MayaQuants(unittest.TestCase):
                          Path("/models") / "DeepSeek-V4.1-Flash-1017-GGUF" / "Maya-S")
 
     def test_maya_s_by_name_and_through_the_submenu(self):
-        """PLAN-ds4-1017-unsloth step 2: --ds4-quant maya-s takes it as before (no menu); and through the menu's
-        "more published files" it is still picked and downloaded - Maya-S resolves to its pinned shards, though the
-        first screen never offers it."""
+        """--ds4-quant maya-s takes it as before (no menu); and through the tree it is still picked and
+        downloaded - Maya-S resolves to its pinned shards, though it is a Maya-branch file, not a front pick."""
         self.assertEqual(maya.choose_ds4_quant(args(ds4_quant="maya-s"), {}), "maya-s")   # (by name: no menu)
         screens = []
 
         def pick(title, intro, opts, default, yes, *x):
             screens.append([(o[0], o[1]) for o in opts])
             for i, o in enumerate(opts):
-                if o[0] == "DeepSeek V4.1 · Maya-S":
+                if o[0].startswith("Maya ("):                    # (the front list: open Maya's branch)
                     return i
             for i, o in enumerate(opts):
-                if o[0] == "more published files":
+                if o[0].startswith("Maya-S"):                    # (inside the branch: take Maya-S)
                     return i
             return default
         with patch.object(maya.S, "gpus", return_value=[{"arch": 86}]), patch.object(maya, "choose", pick), \
                 patch.object(maya.S, "UI", None), patch.object(maya, "mem_gb", return_value=(186.0, 150.0)):
-            self.assertEqual(maya.choose_ds4_quant(args(), {}), "maya-s")   # (through the submenu: drill in, pick Maya-S)
-        self.assertNotIn("DeepSeek V4.1 · Maya-S", [n for n, _ in screens[0]])   # (never on the first screen)
+            self.assertEqual(maya.choose_ds4_quant(args(), {}), "maya-s")   # (through Maya's branch: drill in, pick Maya-S)
+        self.assertFalse(any(n.startswith("Maya-S") for n, _ in screens[0]), screens[0])   # (not on the front list)
         m = maya.ds4_gguf_model("maya-s")                                   # (it downloads: its shards resolve)
         self.assertEqual((m["format"], m["folder"]), ("ds4-gguf", "Maya-S"))
         self.assertTrue(m["files"])
@@ -2401,7 +2405,8 @@ class Model1214(unittest.TestCase):
         """NITS-141 ds4-1214-pack n1: the quant menu's prompt named the hardcoded 1017 ("Which files of
         DeepSeek-V4.1-Flash-1017?") even on a bare --setup re-run of a 1214 install (no --model), where
         ds4_model_for reads 1214 from the config before (its docstring: a bare re-run "must not silently revert
-        to 1017's").  The prompt names the checkpoint the setup runs."""
+        to 1017's").  The prompt names the checkpoint the setup runs - the tree's front question does the same
+        ("Which DeepSeek-V4.1-Flash-1214 file?"), the catalog's own name for it."""
         titles = []
 
         def pick(title, intro, opts, default, yes, *x):
@@ -2410,10 +2415,15 @@ class Model1214(unittest.TestCase):
 
         def prompt_for(prev):
             with patch.object(maya.S, "gpus", return_value=[{"arch": 86}]), \
-                    patch.object(maya, "choose", pick), patch.object(maya.S, "UI", None):
+                    patch.object(maya, "choose", pick), patch.object(maya.S, "UI", None), \
+                    patch.object(maya, "mem_gb", return_value=(186.0, 150.0)), \
+                    patch.object(maya, "menu_budget_bytes", lambda p: 1e13), \
+                    patch.object(maya, "warn", lambda *a: None):
                 maya.choose_ds4_quant(args(model=None, yes=False, check=False), prev)
             return titles[-1]
 
+        # (the tree's front is the menu now: the tree's name comes from the catalog the flow's model id reads,
+        #  and a 1214 install's re-run reads 1214 through ds4_model_for -> the tree's own id)
         self.assertIn("1214", prompt_for({"installer": {"quant": maya.DS4_1214}}))
         self.assertNotIn("1017", prompt_for({"installer": {"quant": maya.DS4_1214}}))
         self.assertIn("1017", prompt_for({}))                       # (a 1017 install: unchanged)

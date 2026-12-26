@@ -554,9 +554,10 @@ class TreeLeafTakeCheck(unittest.TestCase):
 
 
 class ChooseDs4Tree(unittest.TestCase):
-    """F1 on DeepSeek's surface: choose_ds4_quant presents the tree - the flow's own default (the Maya quant once
-    published, else the Q8) marked, the setup before's file the default inside its branch, the EXL3 gate a refusal
-    around it with the flow's reason, a catalog file the setup does not pack taken and the setup ended."""
+    """F1 on DeepSeek's surface: choose_ds4_quant presents the tree - the flow's own default (ds4_default_quant,
+    the UD size this PC's VRAM + RAM hold, else the Q8 where no Maya quant is published) marked, the setup before's
+    file the default inside its branch, the EXL3 gate a refusal around it with the flow's reason, a catalog file the
+    setup does not pack taken and the setup ended."""
 
     def _run(self, prev=None, cards=None, ram=64.0, **kw):
         orig = _patch_hardware(cards if cards is not None else
@@ -572,9 +573,11 @@ class ChooseDs4Tree(unittest.TestCase):
             _restore_hardware(orig)
 
     def test_a_fresh_install_takes_the_flows_own_default(self):
-        # (tree_rec reads choose_ds4_quant's own default rule: Maya-S is published - the menu's first row,
-        #  marked "recommended" - so the tree's mark and the flow's answer are one computation)
-        self.assertEqual(self._run(), "maya-s")
+        # (tree_rec reads choose_ds4_quant's own default rule: ds4_default_quant - the UD size this PC's
+        #  VRAM + RAM hold (24 + 64 = 88 GB: neither default fits, so the smaller, UD-IQ1_S), marked
+        #  "recommended" - so the tree's mark and the flow's answer are one computation, and -y never
+        #  downloads a Maya quant unless it is asked by name)
+        self.assertEqual(self._run(), "gguf-iq1_s")
 
     def test_the_setup_befores_file_is_kept(self):
         self.assertEqual(self._run({"installer": {"ds4_quant": "gguf-iq1_s"}}), "gguf-iq1_s")

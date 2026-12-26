@@ -254,6 +254,7 @@ DS4_QUANTS = families.describe("deepseek").QUANTS["shown"]
 DS4_1214 = "DeepSeek-V4.1-Flash-1214"
 DS4_1214_SECTION = "DeepSeek-V4.1-Flash-1214"        # the key in tools/ds4/download_gguf.json holding its files
 DS4_1214_QUANT = "gguf-iq2_xxs"                      # its one quant (UD-IQ2_XXS)
+DS4_DEFAULT_QUANT = "gguf-q8"                         # 1017's default where no Maya quant is published (the tree's rec)
 DS4_1214_MODEL_NAME = "deepseek-v4.1-flash-1214"     # the config's model_name (the API's id)
 DS4_MAYA = ("maya-s", "maya-m", "maya-xs")
 # unsloth's UD-Q4_K_XL is no longer in the setup's list (the owner, v1.1.34): --ds4-quant gguf-q4 and an install of it
@@ -6446,7 +6447,14 @@ def tree_model_id(a, family: str) -> str | None:
         return "glm"
     if family == "deepseek":
         model = str(getattr(a, "model", None) or "").strip().lower()
-        return "ds4-1214" if (model in Q.DS4_1214_IDS or model == DS4_1214.lower()) else "ds4-1017"
+        if model:
+            return "ds4-1214" if (model in Q.DS4_1214_IDS or model == DS4_1214.lower()) else "ds4-1017"
+        # (a bare re-run of a 1214 install (no --model): the config before says the checkpoint - ds4_model_for's
+        #  own rule, so the tree's catalog and the flow's prompt cannot drift)
+        prev = getattr(a, "_prev", None)
+        if isinstance(prev, dict) and (prev.get("installer") or {}).get("quant") == DS4_1214:
+            return "ds4-1214"
+        return "ds4-1017"
     return {"minimax": "mm3", "qfn": "qfn", "qwen4": "qwen4", "ik2": "ik2",
             "nemochonk": "nemochonk", "glimmer": "glimmer"}.get(family)
 
@@ -6484,7 +6492,8 @@ def tree_rec(a, model_id: str, pc: dict, cards: list | None = None) -> str | Non
     change in this job - PLAN item 3).  GLM's is the flow's own card-based rule, read through the same glm_rec_leaf
     choose_model uses: Maya-S24 on cards of 24 GB or less, else the largest GGUF that fits VRAM + RAM less
     GLM_RAM_SPARE_GB, else the smallest; with no cards, the first candidate.  DeepSeek's is choose_ds4_quant's own
-    default (the Maya quant once published, else the Q8 - the menu's first row, marked "recommended").  MiniMax's is
+    default (ds4_default_quant: the UD size this PC's VRAM + RAM hold - the menu's first row, marked
+    "recommended"; the Q8 where no Maya quant is published).  MiniMax's is
     choose_mm3_quant's own rule, read through the same mm3_rec_leaf it uses: the EXL3 quant when ~250 GB of VRAM + RAM
     hold it whole, else the largest published Maya GGUF that fits, else the smallest.  Inkling 2's is
     choose_ik2_quant's own rule, read through the same ik2_recommend it uses over the cards it was handed and the
@@ -6510,7 +6519,13 @@ def tree_rec(a, model_id: str, pc: dict, cards: list | None = None) -> str | Non
     if model_id == "ds4-1017":
         try:
             published = [k for k in DS4_MAYA if ds4_maya_published(k)]
-            return published[0] if published else DS4_DEFAULT_QUANT
+            # (the tree's default is the same rule the flow's own menu reads - ds4_default_quant, the UD size this
+            #  PC's VRAM + RAM hold; the Maya quant is the rec only where no UD size fits)
+            if not published:
+                return DS4_DEFAULT_QUANT
+            if getattr(a, "ds4_quant", None) in DS4_MAYA:
+                return getattr(a, "ds4_quant")
+            return ds4_default_quant(getattr(a, "backend", None) == "hip")
         except (Exception, SystemExit):  # noqa: BLE001 - a damaged manifest: the table's rec stands
             return QT.recommend(model_id, pc)
     if model_id == "ds4-1214":
@@ -10760,6 +10775,7 @@ def choose_ds4_quant(a, prev: dict) -> str:
     # cannot drift), and under them every file of every quant maker.  The EXL3 gate stands as a refusal around it
     # (the flow's own reason); a catalog file the setup does not yet pack is downloaded with its companions and
     # the setup ends with the open-item note (tree_route).  No tree (no catalog): the menu below stands.
+    a._prev = prev                                            # (the config before: tree_model_id's 1214 re-run read)
     model_id = tree_model_id(a, "deepseek")
     # the flow's own-table leaves (REVIEW-RESULT F1's C): the catalog holds unsloth's MXFP8-table quants back
     # ("table MXFP8"), while the flow packs them with Saguaro's Q6_K tables instead - its tested path, and the
@@ -12820,13 +12836,22 @@ def choose_qfn_quant(a, prev: dict, gpus: list, ram: float) -> str:
         # ends with the open-item note (tree_route).  No tree (no catalog): the menu below stands.
         model_id = tree_model_id(a, "qfn")
         backend = getattr(a, "backend", None) or "cuda"
+        # (the tree's own --yes take is the table's rec; the flow's pick over these exact cards - the same rule
+        #  tree_rec reads - is offered through and is what this function's default says)
+        flow_rec = qfn_recommended_quant(gpus, ram, backend)
+        try:
+            front_keys = {k for _, k, _ in QT.front_rows(QT.build("qfn", {"gpus": gpus, "ram_gb": ram}, backend,
+                                                                  rec=flow_rec), {"gpus": gpus, "ram_gb": ram})}
+        except Exception:  # noqa: BLE001 - no catalog: the table's rec stands
+            front_keys = set()
+        offered = (flow_rec,) if (flow_rec is None or flow_rec in front_keys) else ()
         leaf = tree_choose(a, model_id, before,
                            pc={"gpus": gpus, "ram_gb": ram, "backend": backend},
-                           backend=backend, cards=gpus,
+                           backend=backend, cards=gpus, offered=offered,
                            gate=lambda l: qfn_quant_fit(l, gpus, ram) if tree_leaf_is_flow(model_id, l) else None)
         if leaf is not None:
             return tree_route(a, model_id, leaf)
-        rec = next((k for k in QFN_RECOMMEND if qfn_quant_fit(k, gpus, ram) is None), QFN_DEFAULT_QUANT)
+        rec = flow_rec or QFN_DEFAULT_QUANT
         rows = []
         for k in keys:
             m, why = qfn_entry(k), qfn_quant_fit(k, gpus, ram)
