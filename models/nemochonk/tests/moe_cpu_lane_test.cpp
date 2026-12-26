@@ -165,9 +165,11 @@ static void known_answer() {
 // within this bound of the scalar row / the core, not bit for bit - measured on this PC (AVX1 tier)
 // against the scalar row over in 256..2048, nt 1..8, full and sub windows: max |diff| 0.0097 at in 2048
 // (rel <= 1.1e-3 there), <= 0.0015 at in 512; Q3_K (no vector kernel) and the scalar tier stay bit for
-// bit.  The bound is 2e-3 relative to max(1, |want|) - about 10x the measured worst - tight enough to
-// catch a wrong scale / sign / block, loose enough for the float-order difference.  MXFP4 stays bit
-// for bit on every tier (its exact int32 dots).
+// bit.  The bound is 2e-3 relative to max(1, |want|), which is only ~1.8x the measured worst relative
+// diff at in 2048 and ~1.3x the absolute floor at in 512 - tight on AVX1, and unmeasured for the
+// AVX2 / AVX-512 kernels, so re-measure there before trusting it (a failure there is as likely the
+// bound as the kernel).  Tight enough to catch a wrong scale / sign / block.  MXFP4 stays bit for bit
+// on every tier (its exact int32 dots).
 static bool q8k_close(float got, float want) {
     return std::fabs(got - want) <= 2e-3f * std::max(1.0f, std::fabs(want));
 }
