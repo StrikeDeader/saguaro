@@ -9441,6 +9441,7 @@ int main(int argc, char** argv) {
                 }))
                 std::fprintf(stderr, "saguaro: the expert cache could not take its VRAM back from the K/V\n");
         }
+        std::vector<strata::core::reader_fence::AsyncHold> refill_holds;   // one per async refill
         const int64_t lo0 = kvg.lo;
         while (kvg.lo < kvg.top) {   // a slot whose chunks are all mapped again holds an expert again
             const int64_t a = (int64_t) (xcache.slot_offset(kvg.lo) / G);
@@ -9460,6 +9461,10 @@ int main(int argc, char** argv) {
                 const int32_t l = profile[pi].first, e = profile[pi].second;
                 const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
                 if (host_res[i] >= 0 || lay.blob_bytes(l) > room) continue;
+                // PLAN-relief-reader-fence-142: mark BEFORE the latch - the latch..issue window is the
+                // fault's shape, and the handler's device sync only covers work queued at its instant.
+                // The holds drop only after the device sync below, once every copy has landed
+                refill_holds.push_back(srcp->mark_reads_async());
                 const uint8_t* b = srcp->blob_stable(l, e);
                 if (b == nullptr) continue;
                 cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice,
@@ -9471,8 +9476,10 @@ int main(int argc, char** argv) {
         }
         if (strata::core::device_sync() != cudaSuccess) {
             std::fprintf(stderr, "saguaro: refilling the expert cache failed: %s\n", cudaGetErrorString(cudaGetLastError()));
-            return false;
+            (void) strata::core::device_sync();   // best-effort drain before the holds below drop
+            return false;   // refill_holds drop here, after the drain attempt
         }
+        refill_holds.clear();   // every refill copy has landed: the holds release now
         for (const auto& [i, s] : filled) host_res[i] = s;
         kvg.refilled += (int64_t) filled.size();
         // res_put waits for its copy: the next reader can be a verify window (a non-blocking stream) right away
