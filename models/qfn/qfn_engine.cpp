@@ -276,6 +276,7 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include "saguaro_qfn/serve/read_beat.hpp"   // (P4 item 1's sixteenth unit: the fast-lane read + the decode-turn gate - the map's R72 - moved to saguaro_qfn/serve/; the header reaches ../conv/checkpoint.hpp, so this include sits with it - the Windows order above is unchanged)
 #include "saguaro_qfn/config/options.hpp"   // (P4 split's M1, PLAN-p4-qfn-host-api step 1: the map's config/ leaf - R85's Options struct + R09's apply_repeatable + R13's parse_i64_list - moved to include/saguaro_qfn/config/; the fill points stay and the re-exports stand where the blocks stood.  CPU-safe, so it sits after the read_beat seat and the Windows order above is unchanged)
 #include "saguaro_qfn/config/env.hpp"       // (R05's read-once env helpers, the same move; the env reads ride src/config/env.cpp - the map's C5)
+#include "../../engines/qfn/src/program/load_helpers.hpp"   // the helpers the load shares with generate.cpp
 #include "saguaro_qfn/platform/pcie_probe.hpp"      // (P4 split's M2, PLAN-p4-qfn-host-api step 2: the map's R25 - the PCIe/pool probes + PcieAuto + the warm-thread globals - moved to saguaro_qfn/platform/pcie_probe.{hpp,cpp}; the re-exports stand where the region stood.  Not CPU-only - the Metal build compiles the .cpp under metal_compat - so it sits after the M1 seats and the Windows order above is unchanged)
 #include "saguaro_qfn/platform/numa_placement.hpp"  // (R86's placement half, the same move; the block's two state stay in main() and the numa_placement call stands where the block stood)
 #include "saguaro_qfn/obs/token_phases.hpp"   // (P4 split's M3, PLAN-p4-qfn-obs step 1: the map's R34 obs half - the per-token term accumulators - moved to saguaro_qfn/obs/token_phases.hpp; the instance stands where the declaration stood and every site reads it through `token_phases.`)
@@ -355,35 +356,6 @@ using strata::platform::measure_pool_affinity;
 using strata::platform::g_warm_thr;
 using strata::platform::PcieAuto;
 
-// The load-seat helpers: defined in generate.cpp under the same namespace (qfn-host-u1a-143 unit 1a moved
-// the span that calls them; the helpers the rest of generate.cpp still calls after the span stay there).
-// The declarations mirror the definitions' guards exactly.
-namespace strata::program::load {
-void usage();
-bool under_wddm();
-std::string vram_free_note();
-const char* backend_mem_word();
-std::string backend_device_name(int dev);
-bool engine_lock_ops(saguaro::platform::LockOps& ops);
-void mem_mark(const char* where);
-void rss_probe(const char* where);
-void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd, int64_t k,
-                float* out);
-#if !defined(SAGUARO_GPU_METAL)
-std::vector<saguaro::mem::DeviceFact> probe_card_facts(const std::vector<int>& devices);
-#endif
-#if defined(__linux__)
-uint64_t probe_ttm_pinned_limit();
-#endif
-void probe_host_facts(saguaro::mem::MachineFacts& facts);
-#if defined(SAGUARO_GPU_METAL)
-bool probe_metal_facts(saguaro::mem::MachineFacts& facts);
-#endif
-bool probe_recorded_facts(strata::core::RecordedFacts& rf, std::string& err);
-saguaro::mem::PlanConfig plan_config_of(const strata::config::Options& o);
-saguaro::mem::ModelDemand plan_demand(const strata::core::ModelGeometry& g, const strata::config::Options& o,
-                                      uint64_t weights_must, uint64_t expert_bytes);
-}  // namespace strata::program::load
 using strata::program::load::usage;
 using strata::program::load::under_wddm;
 using strata::program::load::vram_free_note;

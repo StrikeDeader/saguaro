@@ -711,8 +711,6 @@ engines/qfn/src/program/generate.cpp	SAGUARO_LOGPOS
 engines/qfn/src/program/generate.cpp	SAGUARO_LOGPOS_EXTRA
 engines/qfn/src/program/generate.cpp	SAGUARO_LOOKUP_CHAIN_FIXED
 engines/qfn/src/program/generate.cpp	SAGUARO_METAL_CHUNK_GAP
-engines/qfn/src/program/generate.cpp	SAGUARO_METAL_KEEP_FREE_GB
-engines/qfn/src/program/generate.cpp	SAGUARO_METAL_LEAVE_SHARE
 engines/qfn/src/program/generate.cpp	SAGUARO_METAL_UNIFIED_DRAIN
 engines/qfn/src/program/generate.cpp	SAGUARO_P2P_HANDOFF
 engines/qfn/src/program/generate.cpp	SAGUARO_PARK_FREE_MIB
@@ -756,7 +754,6 @@ engines/qfn/src/program/generate.cpp	SAGUARO_REWIND_PARK
 engines/qfn/src/program/generate.cpp	SAGUARO_ROUTE_RESIDENT
 engines/qfn/src/program/generate.cpp	SAGUARO_ROUTE_RESIDENT_MTP
 engines/qfn/src/program/generate.cpp	SAGUARO_ROUTE_RESIDENT_RANKS
-engines/qfn/src/program/generate.cpp	SAGUARO_RSS_TRACE
 engines/qfn/src/program/generate.cpp	SAGUARO_SESSION_APPEND
 engines/qfn/src/program/generate.cpp	SAGUARO_SHORT_READS
 engines/qfn/src/program/generate.cpp	SAGUARO_SLOT_ADMIT
@@ -797,6 +794,10 @@ engines/qfn/src/program/generate.cpp	SAGUARO_VRAM_GIVEWAY_PARK_S
 engines/qfn/src/program/generate.cpp	SAGUARO_WATCHDOG_IO_S
 engines/qfn/src/program/generate.cpp	SAGUARO_WATCHDOG_S
 engines/qfn/src/program/generate.cpp	SAGUARO_XCACHE_VERIFY
+engines/qfn/src/program/load_helpers.cpp	SAGUARO_METAL_KEEP_FREE_GB
+engines/qfn/src/program/load_helpers.cpp	SAGUARO_METAL_LEAVE_SHARE
+engines/qfn/src/program/load_helpers.cpp	SAGUARO_RSS_TRACE
+engines/qfn/src/program/load_helpers.cpp	SAGUARO_TRACE
 engines/qfn/src/program/overrides.cpp	SAGUARO_OVERRIDE
 engines/qfn/src/sched/group_policy.cpp	SAGUARO_BATCH_GROUPS_NV_SERIAL
 engines/qfn/src/sched/group_policy.cpp	SAGUARO_BATCH_MTP_SERIAL

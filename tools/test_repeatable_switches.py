@@ -21,6 +21,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "engines" / "qfn" / "src"
+MODEL = ROOT / "models" / "qfn"   # the load half of main() (qfn_engine.cpp)
 EXTS = {'.cpp', '.cu', '.cuh', '.hpp', '.h', '.cc'}
 READ = re.compile(r'\b(?:[A-Za-z_][A-Za-z_0-9]*[Ee]nv[A-Za-z_0-9]*)\(\s*"(SAGUARO_[A-Z0-9_]+)"')
 
@@ -779,7 +780,7 @@ NEUTRAL: frozenset[str] = frozenset({
 def switch_reads() -> dict[str, str]:
     """Every SAGUARO_* switch engines/qfn/src reads, to the first file that reads it."""
     first: dict[str, str] = {}
-    for path in sorted(SRC.rglob("*")):
+    for path in sorted([*SRC.rglob("*"), *MODEL.glob("*")]):
         if path.suffix not in EXTS or not path.is_file():
             continue
         text = path.read_text(encoding="utf-8", errors="replace")

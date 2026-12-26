@@ -256,6 +256,10 @@ def resolve(lines: list[str], anchor: str, kind: str) -> list[dict]:
 # Regions a P4/P5 unit already moved out of generate.cpp (int-14f): the anchor is looked up in its new home.
 MOVED: dict[str, str] = {
     # main()'s load half (docs/design/qfn-host-units/unit-1-one-card-greedy.md)
+    "R02": "engines/qfn/src/program/load_helpers.cpp",   # under_wddm
+    "R03": "engines/qfn/src/program/load_helpers.cpp",   # vram_free_note
+    "R10": "engines/qfn/src/program/load_helpers.cpp",   # usage
+    "R15": "engines/qfn/src/program/load_helpers.cpp",   # drive_pool
     "R14": "models/qfn/qfn_engine.hpp",   # Drive
     "R17": "models/qfn/qfn_engine.hpp",   # GpuStage
     "R90": "models/qfn/qfn_engine.hpp",   # HostReliefScope

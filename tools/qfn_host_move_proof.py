@@ -79,6 +79,9 @@ SEAMS = {
 }
 # lambdas both halves call: word for word in the load and again in main()
 IN_BOTH = {"eslot_dev": (5413, 5413), "solo_host_fit": (6035, 6040), "run_head": (8621, 8626), "res_put": (9020, 9023)}
+# generate.cpp's helpers the load needs, moved to load_helpers.cpp: the old line ranges, in the file's order
+HELPERS_CPP = "engines/qfn/src/program/load_helpers.cpp"
+HELPERS = [(320, 356), (493, 506), (975, 1002), (1186, 1203), (1600, 1863), (597, 956)]
 FIRST = "    // ---- moved: "                               # the line before the first moved line
 LAST = "    // ---- end of the moved lines"               # the line after the last one
 
@@ -132,6 +135,12 @@ def main() -> int:
         if gen_text.count("\n".join(old[x - 1:y]) + "\n") != 1:
             bad += 1
             print(f"main(): {name}, old :{x}-:{y}, does not stand there word for word")
+    text = (ROOT / HELPERS_CPP).read_text()
+    body = text.split("namespace strata::program::load {\n", 1)[1].rsplit("}  // namespace strata::program::load", 1)[0]
+    was = [l.rstrip() for x, y in HELPERS for l in old[x - 1:y] if l.strip()]
+    same = [l.rstrip() for l in body.splitlines() if l.strip()] == was
+    bad += not same
+    print(f"load_helpers.cpp: {len(HELPERS)} old ranges, {len(was)} lines: {'equal' if same else 'DIFFERS'}")
     end = max(b for _, b in STEPS.values())
     rest = old[end:]
     same = gen[-len(rest):] == rest

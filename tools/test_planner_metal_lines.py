@@ -34,7 +34,8 @@ class PlannerMetalLinesPins(unittest.TestCase):
     def setUpClass(cls):
         # main() and its load half
         cls.src = "".join((ROOT / p).read_text(encoding="utf-8") for p in
-                          ("models/qfn/qfn_engine.cpp", "engines/qfn/src/program/generate.cpp"))
+                          ("models/qfn/qfn_engine.cpp", "engines/qfn/src/program/load_helpers.cpp",
+                           "engines/qfn/src/program/generate.cpp"))
         cls.planner = (ROOT / "runtime/mem/include/saguaro/mem/planner.hpp").read_text(encoding="utf-8")
         cls.cpp_test = (ROOT / "tests/mem_planner_test.cpp").read_text(encoding="utf-8")
 
