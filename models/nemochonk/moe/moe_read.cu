@@ -21,7 +21,6 @@ void ck(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("nemochonk moe read: ") + what + ": " + cudaGetErrorString(e));
 }
-unsigned blocks_of(int64_t n, int64_t t) { return (unsigned) ((n + t - 1) / t); }
 
 // the card's own picks grouped by expert: bounds (ne + 1), item (T k: pick i = t k + j a position, the rest 0),
 // row (T k: item / k), inv (T k: the pick's position, -1 not here)
