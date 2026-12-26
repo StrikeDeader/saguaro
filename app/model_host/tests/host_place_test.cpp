@@ -728,6 +728,23 @@ void vision_loan_cases() {
         s.vision->on_card = false;
         app::picture_facts(s, true);
         CHECK(s.vision && s.vision->peak_bytes == 0, "a tower on the CPU: pictures without a loan");
+        // the plan itself, through picture_facts: on a card the peak is booked, on the CPU nothing is reserved
+        // (mmproj-reserve-142 step 1: fewer experts must not be priced out for a CPU encoder)
+        auto loan_of = [&](const sm::ModelSpec& filtered) {
+            mem::ModelDemand dd;
+            CHECK(app::card_demand(filtered, {0}, 2, 4, &dd, 64).empty(), "the filtered spec places");
+            return dd.vision_loan_bytes;
+        };
+        s = vis;   // (a fresh declaration: picture_facts zeroes the peak, so a re-check needs it restored)
+        s.vision->served = s.vision->on_card = true;
+        app::picture_facts(s, true);
+        CHECK(loan_of(s) == 4096, "the plan with an encoder on the card books its peak (%llu)",
+              (unsigned long long) loan_of(s));
+        s = vis;
+        s.vision->served = true;   // on_card stays false: the CPU encoder
+        app::picture_facts(s, true);
+        CHECK(loan_of(s) == 0, "the plan with an encoder on the CPU reserves nothing (%llu)",
+              (unsigned long long) loan_of(s));
     }
     vis.vision.reset();
     mem::ModelDemand d2;

@@ -76,6 +76,10 @@ struct HostConfig {
     // the callers fail those, they never hold) ends it: there is no stuck-clock end behind the switch.
     bool wait_on_shortfall = false;
     std::function<void()> on_quiet;   // the host's own quiet point before the family's (book as used: take_back)
+    std::string vision_file;          // the picture encoder's file (the mmproj): part of every picture's cache key
+                                      // (mmproj-reserve-142 step 2; empty: the key is the picture alone)
+    int pic_cache_cap = 64;           // the picture-encoding cache's entries (QFN's Vision cap, serve/qfn_engine.py):
+                                      // host RAM, oldest out; 0: every request encodes again
 };
 
 // One request (the wire's bgen). `slot` is the request's handle on the wire (batch_token's flags), chosen by
@@ -291,6 +295,11 @@ private:
     // picture request's encode; a read whose encode has not landed is skipped, never blocked on, and
     // `pics_ready` ends the loop's wait.
     void encode_loop();
+    // One encode through the picture cache (mmproj-reserve-142 step 2): the blob's pictures already kept are
+    // reused, only the rest go to the tower (in one filtered blob), and the merged answer is written to
+    // job->out for pic_build.  False + err: the blob or the tower's answer would not read.  The cache is
+    // this thread's alone (encode_loop is the only caller); the HostLoop destructor frees it (unload).
+    bool encode_cached(const std::shared_ptr<PicJob>& job, std::string& err);
     void pic_start(Row& r);
     int64_t first_picture(const Row& r, int64_t pos) const;
     void note_pictures(Row& r, int64_t end);
@@ -335,6 +344,9 @@ private:
     std::vector<float> window_host_;   // one row at a time, sized by the first that needs it
     std::vector<int32_t> hist_;   // penalty_rows' scratch
 
+    // the picture cache (mmproj-reserve-142 step 2): one entry per picture, oldest first, in host RAM
+    // (the encode thread's alone; freed when the loop is destroyed).  A hit is the newest use: it moves to the back.
+    std::deque<std::pair<std::string, Sve1Record>> pic_cache_;
     // the picture step's encoder thread (started at the first picture request, joined at the loop's end)
     std::thread enc_th_;
     std::mutex enc_mu_;
