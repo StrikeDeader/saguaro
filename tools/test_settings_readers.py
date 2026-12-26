@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import settings_schema as SS  # noqa: E402
 
 ENGINE = ROOT / "engines" / "qfn"
+MODEL = ROOT / "models" / "qfn"                # the load half of the engine's main() (qfn_engine.cpp)
 READER_HPP = ENGINE / "include" / "saguaro_qfn" / "core" / "settings_file.hpp"
 CXX = {".cpp", ".hpp", ".h", ".cu", ".cuh", ".mm", ".metal"}
 
@@ -79,8 +80,8 @@ def engine_reads(reader: str, sources: list) -> set:
 
 def engine_sources() -> list:
     out = []
-    for d in ("src", "include", "metal"):
-        for p in sorted((ENGINE / d).rglob("*")):
+    for d in (ENGINE / "src", ENGINE / "include", ENGINE / "metal", MODEL):
+        for p in sorted(d.rglob("*")):
             if p.suffix in CXX and p != READER_HPP and not p.stem.endswith("_test") and p.is_file():
                 out.append(p.read_text(encoding="utf-8", errors="replace"))
     return out
