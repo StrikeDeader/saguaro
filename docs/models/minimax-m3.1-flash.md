@@ -36,7 +36,7 @@ to api@minimax.io. The licence also lists prohibited uses. Read it before you us
 | File | Setup id | Download | VRAM + RAM hold it |
 | --- | --- | ---: | ---: |
 | MiniMax M3.1 · Maya-XS | `minimax-maya-xs` | 93 GB | about 100 GB |
-| MiniMax M3.1 · Maya-S | `minimax-maya-s` | 122.5 GB | about 130 GB |
+| MiniMax M3.1 · Maya-S | `minimax-maya-s` | 122 GB | about 130 GB |
 | Mia-AiLab's EXL3 3.5 bpw | `MiniMax-M3.1-Flash` | 197 GB | about 250 GB |
 
 The Maya quants put the experts in about 1.6 bits (Maya-XS) and about 2.1 bits (Maya-S); Maya-S picks the
