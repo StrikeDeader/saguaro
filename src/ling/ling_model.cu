@@ -497,6 +497,101 @@ size_t Model::pool_give_gpu(Gpu& gp, size_t need_b) {
     return got;
 }
 
+// The way back (the model host, at a quiet point): the layers that gave the most slots map granules again, up to `room` bytes
+// and to each layer's size at the load, and fill them with their hottest experts that stand outside VRAM.  A read from the
+// drive holds the caller up, so it takes at most 1 GiB a call.
+size_t Model::pool_take_gpu(Gpu& gp, size_t room) {
+    if (gp.pool_reg.empty() || room < gp.gran) return 0;
+    set_dev(gp.dev);
+    size_t got = 0, from_drive = 0;
+    bool first = true;
+    std::vector<char> done((size_t) c_.n_layers, 0);
+    std::vector<uint8_t> tmp;
+    while (room - got >= gp.gran) {
+        int best = -1;
+        for (int il = std::max(gp.l0, c_.n_dense_lead); il < gp.l1; ++il) {
+            const Layer& l = layers_[(size_t) il];
+            if (done[(size_t) il] || l.el_pool < 0 || l.n_res >= l.n_res_load || (l.host_blobs == nullptr && !l.ssd_backed)) continue;
+            if (l.host_blobs == nullptr && from_drive >= (1ull << 30)) continue;
+            if (best < 0 || l.n_res_load - l.n_res > layers_[(size_t) best].n_res_load - layers_[(size_t) best].n_res) best = il;
+        }
+        if (best < 0) break;
+        Layer& l = layers_[(size_t) best];
+        done[(size_t) best] = 1;
+        if (first) {   // (no recorded step or queued copy reads the tables that change)
+            first = false;
+            CK(cudaStreamSynchronize(gp.s));
+            CK(cudaStreamSynchronize(gp.s_copy));
+            graphs_off(gp);
+        }
+        if (l.promo_pending_e >= 0) {   // (as pool_give_gpu: the promotion under way lands first)
+            CK(cudaEventSynchronize(l.ev_promo));
+            l.h_slot[(size_t) l.promo_pending_e] = l.promo_pending_sl;
+            l.h_owner[(size_t) l.promo_pending_sl] = l.promo_pending_e;
+            l.promo_pending_e = l.promo_pending_v = l.promo_pending_sl = -1;
+            ++cpu_admitted_;
+        }
+        Gpu::ElasticRegion& rg = gp.pool_reg[(size_t) l.el_pool];
+        const size_t before = rg.mapped;
+        const size_t lim = l.host_blobs != nullptr ? room - got : std::min(room - got, (size_t) (1ull << 30) - from_drive);
+        std::string why;
+        bool refused = false;
+        while (rg.mapped < rg.cap && rg.mapped - before + gp.gran <= lim) {
+            uint64_t h = 0;
+            if (!vmm::make(gp.dev, gp.gran, &h, &why)) {
+                refused = true;
+                break;
+            }
+            if (!vmm::back(gp.dev, gp.pool_base, rg.off + rg.mapped, gp.gran, h, rg.off == 0, &why)) {
+                vmm::release(h);
+                refused = true;
+                break;
+            }
+            rg.h[rg.mapped / gp.gran] = h;
+            rg.mapped += gp.gran;
+        }
+        const size_t grew = rg.mapped - before;
+        got += grew;
+        const int had = l.n_res, now = std::max(had, (int) std::min<size_t>((size_t) l.n_res_load, rg.mapped / l.blob));
+        if (now > had) {
+            std::vector<int> out;
+            for (int e = 0; e < c_.n_expert; ++e)
+                if (l.h_slot[(size_t) e] < 0) out.push_back(e);
+            if ((int) l.h_score.size() == c_.n_expert)
+                std::stable_sort(out.begin(), out.end(), [&](int a, int b) { return l.h_score[(size_t) a] > l.h_score[(size_t) b]; });
+            l.h_owner.resize((size_t) had);
+            l.h_owner.resize((size_t) now, -1);
+            for (int sl = had, k = 0; sl < now && k < (int) out.size(); ++k) {
+                const int e = out[(size_t) k];
+                uint8_t* const dst = l.fl.vram + (size_t) sl * l.blob;
+                if (l.host_blobs != nullptr) {
+                    CK(cudaMemcpyAsync(dst, l.host_blobs + (size_t) e * l.blob, l.blob, cudaMemcpyHostToDevice, gp.s));
+                } else {
+                    tmp.resize(l.blob);
+                    if (!read_expert_blob(l, e, tmp.data())) continue;   // (it stays outside; the next one takes the slot)
+                    CK(cudaMemcpyAsync(dst, tmp.data(), l.blob, cudaMemcpyHostToDevice, gp.s));
+                    CK(cudaStreamSynchronize(gp.s));
+                }
+                l.h_slot[(size_t) e] = sl;
+                l.h_owner[(size_t) sl] = e;
+                ++sl;
+            }
+            l.n_res = l.fl.n_res = now;
+            l.cpu_cache_ready = false;
+            CK(cudaMemcpyAsync(l.fl.slot, l.h_slot.data(), (size_t) c_.n_expert * sizeof(int), cudaMemcpyHostToDevice, gp.s));
+            CK(cudaMemcpyAsync(l.fl.owner, l.h_owner.data(), (size_t) now * sizeof(int), cudaMemcpyHostToDevice, gp.s));
+        }
+        if (l.host_blobs == nullptr) from_drive += grew;
+        if (grew > 0)
+            std::fprintf(stderr, "ling elastic: CUDA%d layer %d takes %d expert slots (%.0f MB) back: %d of %d\n", gp.dev, best,
+                         now - had, (double) grew / 1048576.0, now, l.n_res_load);
+        if (refused) break;   // (the card has no more: the next quiet point)
+    }
+    CK(cudaStreamSynchronize(gp.s));
+    gp.vram_pool_bytes += got;
+    return got;
+}
+
 // Back the pool regions pool layout handed out; where the driver has nothing left, that layer's top slots never
 // load (its n_res shrinks to what got backed - the slot tables are built after this, from the shrunk n_res).
 bool Model::pool_back_gpu(Gpu& gp) {
@@ -2097,7 +2192,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         const uint32_t* pc = has_profile ? profile.layer_counts(tk.moe_idx) : nullptr;
         sys::plan_expert_slots(c.n_expert, l.n_res, pc, l.h_slot, l.h_owner, l.h_score, ranked);
 
-        l.fl.n_res = l.n_res;
+        l.fl.n_res = l.n_res_load = l.n_res;
         l.fl.n_exp = c.n_expert;
         l.fl.blob = l.blob;
         l.fl.slot = (int*) dev_alloc(gp, (size_t) c.n_expert * sizeof(int));
@@ -2607,7 +2702,7 @@ void Model::conv_bind(int s) {
 // ---- SAGUARO_LING_GIVE_BACK (shared-mode-134 S3): give_back.hpp's rule over the unpinned RAM-tier layers
 // The model host's conversations: the layers read and write the host's regions from here on.  A recorded step holds the
 // pointers it was captured with, so each set belongs to one state; a state not seen before takes the set longest unused.
-void Model::host_bind(const HostState& h) {
+void Model::host_bind(const HostState& h, int64_t pos, int64_t end, int level) {
     const size_t n = layers_.size();
     if (!o_.host_state || h.lat.size() != n || h.k_pe.size() != n || h.state.size() != n || h.conv.size() != n)
         throw std::runtime_error("ling: host_bind: not the host's state");
@@ -2636,6 +2731,29 @@ void Model::host_bind(const HostState& h) {
         l.conv_state = h.conv[il];
     }
     bound_conv_ = (int) set;
+    conv_hi_ = (int) pos;
+    conv_mrope_ = false;
+    rope_delta_ = 0;
+    if (host_turns_rows(pos, end, level) && level == 1) {
+        const double scale = elastic::yarn_undo_scale(1.0 / yarn_factor_);
+        for (Gpu& gp : gpus_) {
+            set_dev(gp.dev);
+            for (int il = gp.l0; il < gp.l1; ++il)
+                if (Layer& l = layers_[(size_t) il]; !l.kda) k::kv_rerotate_yarn(l.k_pe, conv_hi_, c_.n_rot, c_.rope_base, scale, 1.0, gp.s);
+        }
+        level = 0;
+    }
+    if (rope_level_ == level) return;
+    rope_level_ = level;
+    for (Gpu& gp : gpus_) {
+        set_dev(gp.dev);
+        CK(cudaStreamSynchronize(gp.s));
+        rope_apply_level(gp, gp.s);
+    }
+}
+
+bool Model::host_turns_rows(int64_t pos, int64_t end, int level) const {
+    return yarn_elastic_ && pos > 0 && (end > c_.ctx_train) != (level == 1);
 }
 
 void Model::host_sync() {
@@ -2648,6 +2766,12 @@ void Model::host_sync() {
 size_t Model::host_give_way(int dev, size_t bytes) {
     for (Gpu& gp : gpus_)
         if (gp.dev == dev) return pool_give_gpu(gp, bytes);
+    return 0;
+}
+
+size_t Model::host_take_back(int dev, size_t bytes) {
+    for (Gpu& gp : gpus_)
+        if (gp.dev == dev) return pool_take_gpu(gp, bytes);
     return 0;
 }
 

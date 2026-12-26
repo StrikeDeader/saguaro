@@ -117,15 +117,17 @@ static void declaration(const std::string& pack) {
     cfg.pack = pack, cfg.devices = {0};
     sm::ModelSpec s = lg::describe_config(cfg);
     CHECK(s.info.family == "ling" && s.info.vocab == V && s.info.layers == L && s.info.trained_context == 4096);
-    CHECK(s.state.size() == 4 && s.experts.size() == 5 && !s.caps.images && s.caps.drafts.empty() && !s.caps.kv_host_tier);
-    CHECK(s.state[0].bytes_per_cell == 2 * KL * 2 && s.state[0].blocks == 2 && s.state[1].bytes_per_cell == 2 * R * 2);
-    CHECK(s.state[2].fixed_bytes == 4 * (lg::align256(H * DH * DH * 4) + lg::align256(3 * DI * (DC - 1) * 4)));
-    CHECK(s.state[3].tiers == sm::Tier::host && s.state[3].fixed_bytes == sizeof(lg::StateMeta));
+    CHECK(s.state.size() == 5 && s.experts.size() == 5 && !s.caps.images && s.caps.drafts.empty() && !s.caps.kv_host_tier);
+    CHECK(s.state[0].bytes_per_cell == KL * 2 && s.state[0].name == "mla_lat.2" && s.state[1].name == "mla_lat.5");
+    CHECK(s.state[2].bytes_per_cell == 2 * R * 2 && s.state[2].blocks == 2);
+    CHECK(s.state[3].fixed_bytes == 4 * (lg::align256(H * DH * DH * 4) + lg::align256(3 * DI * (DC - 1) * 4)));
+    CHECK(s.state[4].tiers == sm::Tier::host && s.state[4].fixed_bytes == sizeof(lg::StateMeta));
     CHECK(s.placement && s.placement->layout == "single" && s.placement->devices.size() == 1 && s.placement->logits_dev == 0);
     const sm::DevicePlace& d = s.placement->devices[0];
     uint64_t dense = f.emb + f.head;
     for (const lg::LayerFacts& l : f.layers) dense += l.dense;
     CHECK(d.weight_bytes == dense && d.work_bytes > 0 && d.cache_slots == 5 * NE && d.cache_slot_bytes == expert);
+    CHECK(s.placement->expert_ram_bytes == 5 * NE * expert);
     CHECK(d.cache_min_slots == 5 * 4);   // two picks and two more a layer
 
     cfg.devices = {2, 5};
@@ -134,6 +136,14 @@ static void declaration(const std::string& pack) {
     CHECK(s.placement->devices[0].layers.begin == 0 && s.placement->devices[0].layers.end == 3 && s.placement->devices[1].layers.end == L);
     CHECK(s.placement->devices[0].weight_bytes + s.placement->devices[1].weight_bytes == dense);
     CHECK(s.state.size() == 7 && s.state[0].dev == 2 && s.state[3].dev == 5 && s.state[3].blocks == 1);
+
+    // INT8 rows; a context past the trained one adds the rope levels, on the host
+    sm::ModelConfig k = cfg;
+    k.devices = {0}, k.kv = "q8", k.max_context = 16384;
+    s = lg::describe_config(k);
+    CHECK(s.state.size() == 6 && s.state[0].bytes_per_cell == KL + KL / 32 * 2 && s.state[2].bytes_per_cell == 2 * R * 2);
+    CHECK(s.state[4].name == "rope.16384" && s.state[4].tiers == sm::Tier::host && s.state[4].bytes_per_cell == 1);
+    CHECK(s.caps.kv_formats.size() == 2 && s.caps.kv_formats[0] == "f16");
 
     // a card whose blocks are all KDA has no K/V parts
     cfg.devices = {0, 1, 2, 3, 4};
@@ -148,8 +158,10 @@ static void declaration(const std::string& pack) {
     };
     cfg.devices = {0};
     sm::ModelConfig c = cfg;
-    c.max_context = 8192;
-    CHECK(refused(c, "past the trained"));
+    c.max_context = (1 << 20) + 1;
+    CHECK(refused(c, "past the longest"));
+    c = cfg, c.kv = "q4";
+    CHECK(refused(c, "K/V format"));
     c = cfg, c.tp = 2;
     CHECK(refused(c, "tensor parallel"));
     c = cfg, c.layout = "exec";
@@ -171,18 +183,19 @@ static void declaration(const std::string& pack) {
 }
 
 // The rows the engine would write, through the store: growth moves every run, a file brings them back.
-static void store_round(const std::string& pack, const fs::path& dir) {
+static void store_round(const std::string& pack, const fs::path& dir, bool q8, int64_t ctx) {
     sm::ModelConfig cfg;
-    cfg.pack = pack, cfg.devices = {0, 1};
+    cfg.pack = pack, cfg.devices = {0, 1}, cfg.max_context = ctx, cfg.kv = q8 ? "q8" : "";
+    const int row = q8 ? KL + KL / 32 * 2 : KL * 2;
     const lg::Facts f = lg::read_facts(pack);
     const sm::ModelSpec spec = lg::describe(f, cfg);
     lg::Shape sh;
     lg::PartIndex ix;
     CHECK(lg::make_shape(f, cfg, &sh).empty());
-    lg::state_parts(f.c, sh.split, sh.devices, &ix);
+    lg::state_parts(f.c, sh.split, sh.devices, sh.q8, sh.ctx, &ix);
     const auto mem = saguaro::mem::make_host_part_memory();
     saguaro::conv::StoreConfig sc;
-    sc.initial_cells = 16, sc.max_cells = 4096, sc.dir = dir.string();
+    sc.initial_cells = 16, sc.max_cells = ctx, sc.dir = dir.string();
     sc.identity = saguaro::conv::spec_identity(spec, pack);
     const auto touch = [&](saguaro::conv::Record& r, int64_t from, int64_t to, bool write) {
         std::vector<lg::LayerState> ls;
@@ -199,7 +212,7 @@ static void store_round(const std::string& pack, const fs::path& dir) {
                 continue;
             }
             for (int64_t p = from; p < to; ++p) {
-                for (int k = 0; k < KL * 2; ++k) at(l.lat + p * KL * 2 + k, mark(il, p, k));
+                for (int k = 0; k < row; ++k) at(l.lat + p * row + k, mark(il, p, k));
                 for (int k = 0; k < R * 2; ++k) at(l.k_pe + p * R * 2 + k, mark(il, p, k + 7));
             }
         }
@@ -222,6 +235,14 @@ static void store_round(const std::string& pack, const fs::path& dir) {
         CHECK(touch(*r, 0, 16, false));
         CHECK(touch(*r, 16, 100, true));
         r->fed.assign(100, 7);
+        // the rows turned after a checkpoint: the rollback takes meta back, the rows keep their level
+        const sm::KvView kv{r->views};
+        const std::vector<int32_t> prompt(100, 7);
+        CHECK(st.checkpoint(*r, prompt, err));
+        lg::set_row_level(ix, kv, 0, 100, lg::kYarn);
+        ((lg::StateMeta*) r->views[(size_t) ix.meta].host.base)->len = -1;
+        CHECK(st.restore_checkpoint(*r, err));
+        CHECK(lg::row_level(ix, kv, 100) == (ctx > 4096 ? lg::kYarn : lg::kPlain) && lg::row_level(ix, kv, 0) == lg::kPlain);
         CHECK(st.park(*r, err) && st.make_resident(*r, err));
         CHECK(touch(*r, 0, 100, false));
         CHECK(st.save(*r, err));
@@ -230,7 +251,10 @@ static void store_round(const std::string& pack, const fs::path& dir) {
     CHECK(st.load_dir() == 1);
     const auto recs = st.records();
     CHECK(recs.size() == 1 && st.make_resident(*recs[0], err) && recs[0]->fed.size() == 100);
-    if (recs.size() == 1) CHECK(touch(*recs[0], 0, 100, false));
+    if (recs.size() == 1) {
+        CHECK(touch(*recs[0], 0, 100, false));
+        CHECK(lg::row_level(ix, sm::KvView{recs[0]->views}, 100) == (ctx > 4096 ? lg::kYarn : lg::kPlain));
+    }
 }
 
 int main() {
@@ -239,7 +263,9 @@ int main() {
     const std::string pack = (dir / "tiny-ling.gguf").string();
     model().write(pack);
     declaration(pack);
-    store_round(pack, dir / "saves");
+    store_round(pack, dir / "saves", false, 4096);
+    fs::create_directories(dir / "saves-1");
+    store_round(pack, dir / "saves-1", true, 16384);
     const auto throws = [&](const Gguf& g, const char* why) {
         g.write(dir / "bad.gguf");
         try {

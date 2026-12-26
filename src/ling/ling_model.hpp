@@ -214,9 +214,19 @@ public:
         std::vector<float*> state, conv;
         bool operator==(const HostState&) const = default;
     };
-    void host_bind(const HostState& h);             // the next calls read and write this state
+    // The next call reads and writes this state: positions [pos, end), the stored rows [0, pos) at rope `level` (0 plain,
+    // 1 YaRN).  Rows at the YaRN level go back to the plain one when the call ends within the trained context.
+    void host_bind(const HostState& h, int64_t pos, int64_t end, int level);
+    // Whether the call bound by host_bind turns stored rows to the other level (a call that fails half way leaves them mixed).
+    bool host_turns_rows(int64_t pos, int64_t end, int level) const;
     void host_sync();                               // the state's writes are done on every card (the host may move it)
     size_t host_give_way(int dev, size_t bytes);    // the expert pool gives room back; the bytes freed
+    size_t host_take_back(int dev, size_t bytes);   // the pool grows again, at most to its size at the load; the bytes taken
+    uint64_t host_ram_bytes() const {               // the experts' copies in RAM
+        uint64_t n = 0;
+        for (const Layer& l : layers_) n += l.host_bytes;
+        return n;
+    }
     uint64_t host_dev_bytes(int gi) const {         // what the engine allocated on a card, its expert pool with it
         const Gpu& g = gpus_[(size_t) gi];
         return g.dev_total + (elastic_kv_ ? g.vram_pool_bytes : 0);
@@ -315,6 +325,7 @@ private:
         bool host_registered = false;
         bool host_nohuge = false;
         int n_res = 0;
+        int n_res_load = 0;     // n_res when the load ended: what a pool that gave way may grow back to
         size_t vram_pool_off = 0;
         hy4::k::FetchLayer fl;
         hy4::CpuExperts cex;
@@ -651,6 +662,7 @@ private:
     size_t pool_give_gpu(Gpu& gp, size_t need_b);   // unback expert-slot granules (host/SSD copies exist); graphs off
     bool pool_back_gpu(Gpu& gp);                 // back what pool_reserve_gpu laid out; shrinks n_res if VRAM is short
     static void graph_set_drop(Gpu::GraphSet& gs);
+    size_t pool_take_gpu(Gpu& gp, size_t room);   // pool_give_gpu's way back
     void graphs_off(Gpu& gp);                    // n_res is baked into captured launches - recapture next step
     void rope_apply_level(Gpu& gp, cudaStream_t s);  // write the current RopeLevel to gp.d_rope on s
     void rope_raise();                           // crossing: re-rotate the live rows, then level 1 everywhere

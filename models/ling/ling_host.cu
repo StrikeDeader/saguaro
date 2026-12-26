@@ -20,11 +20,13 @@ public:
         try {
             Facts f = read_facts(cfg_.pack);
             if (const std::string why = make_shape(f, cfg_, &shape_); !why.empty()) return Status::fail(why);
-            state_parts(f.c, shape_.split, shape_.devices, &index_);
+            state_parts(f.c, shape_.split, shape_.devices, shape_.q8, shape_.ctx, &index_);
             ::ling::Options o;
             o.host_state = true;
             o.host_rows = std::max(1, cfg_.parallel);
             o.ctx = (int) shape_.ctx;
+            o.kv_q8 = shape_.q8;
+            if (cfg_.expert_ram_bytes >= 0) o.ram_cap_gib = (double) cfg_.expert_ram_bytes / (double) (1ull << 30);
             o.prefill_chunk = shape_.chunk;
             o.gpus = shape_.devices;
             o.auto_sort_gpus = false;   // (the plan's cards, in its order)
@@ -43,7 +45,9 @@ public:
                              (double) engine_->host_dev_bytes((int) i) / (double) (1ull << 30),
                              (double) (d.weight_bytes + d.work_bytes + (uint64_t) slots * d.cache_slot_bytes) / (double) (1ull << 30));
             }
-            std::fprintf(stderr, "[ling] %s\n", engine_->info().c_str());
+            std::fprintf(stderr, "[ling] the experts' copies in RAM take %.2f GiB", (double) engine_->host_ram_bytes() / (double) (1ull << 30));
+            if (cfg_.expert_ram_bytes >= 0) std::fprintf(stderr, ", the plan booked %.2f GiB", (double) cfg_.expert_ram_bytes / (double) (1ull << 30));
+            std::fprintf(stderr, "\n[ling] %s\n", engine_->info().c_str());
             vocab_ = engine_->cfg().vocab;
             return {};
         } catch (const std::exception& e) {
@@ -86,6 +90,15 @@ public:
         }
     }
 
+    uint64_t take_back(int dev, uint64_t bytes) override {
+        try {
+            return engine_ ? engine_->host_take_back(dev, (size_t) bytes) : 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[ling] card %d: the expert pool could not grow back: %s\n", dev, e.what());
+            return 0;
+        }
+    }
+
 private:
     // One call on one conversation: its state bound, its position checked, `fn`, then the position moved on.  A call
     // that failed half way leaves the recurrent state unusable: only a call at 0 is taken after it.
@@ -103,6 +116,11 @@ private:
         if (row.pos != 0 && row.pos != meta.len)
             return Status::fail("ling: conversation " + std::to_string(row.conv) + " stands at " + std::to_string(meta.len) +
                                 " positions; a call at " + std::to_string(row.pos) + " is neither its next position nor 0");
+        const int64_t end = row.pos + n;
+        const RowLevel level = row_level(index_, row.kv, row.pos);
+        if (level == kMixed)
+            return Status::fail("ling: conversation " + std::to_string(row.conv) +
+                                " failed while its rows moved to another rope level: only a call at 0 is taken");
         try {
             ::ling::Model::HostState h;
             for (const LayerState& l : ls) {
@@ -111,12 +129,15 @@ private:
                 h.state.push_back((float*) l.state);
                 h.conv.push_back((float*) l.conv);
             }
-            engine_->host_bind(h);
-            if (row.pos == 0) engine_->reset();
             meta.len = -1;
+            const bool turns = engine_->host_turns_rows(row.pos, end, level);
+            if (turns) set_row_level(index_, row.kv, 0, row.pos, kMixed);
+            engine_->host_bind(h, row.pos, end, level);
+            if (row.pos == 0) engine_->reset();
             fn();
             engine_->host_sync();
-            meta.len = row.pos + n;
+            set_row_level(index_, row.kv, turns ? 0 : row.pos, end, engine_->rope_level() ? kYarn : kPlain);
+            meta.len = end;
             return {};
         } catch (const std::exception& e) {
             return Status::fail(std::string("ling: ") + e.what());

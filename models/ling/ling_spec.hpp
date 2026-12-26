@@ -2,10 +2,14 @@
 // state a conversation holds, what every card carries.  Host code, no device; the geometry and the file set are the
 // engine's own reader (src/ling/ling_gguf.hpp).
 //
-// A conversation's state, per card s of the layer split (the engine's own rows, FP16 K/V as today):
-//   mla_lat.s   per cell   one run per MLA layer of the card: kv_lora FP16
+// A conversation's state on the layer split's cards s (the engine's own rows; K/V "f16", its default, or "q8"):
+//   mla_lat.b   per cell   MLA layer b: kv_lora FP16; q8: kv_lora INT8 and an FP16 scale per 32.  A part a layer: a growing
+//                          chat then moves one layer's rows at a time, and the plan books one layer's old rows beside them
 //   mla_kpe.s   per cell   one run per MLA layer of the card: n_rot FP16
 //   kda.s       fixed      per KDA layer of the card: state [H, dh, dh] F32, then conv history [3, DI, d_conv - 1] F32
+//   rope.<ctx>  per cell   host, only for a context past the trained one: the rope level of the position's k_pe rows
+//                          (RowLevel).  Per cell and not in meta, as a rollback takes meta back but not the rows; named
+//                          for the context, as the YaRN factor is context / trained context
 //   meta        fixed      host: the positions the recurrent state stands at (StateMeta)
 #pragma once
 
@@ -15,6 +19,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -26,6 +31,8 @@ inline constexpr const char* kFamily = "ling";
 inline constexpr const char* kArchitecture = "bailingmoe3";
 inline constexpr int kWindow = 4;          // ling::Model::kMaxWin: its buffers hold a window of four
 inline constexpr int kPrefillBatch = 32;   // ling::Model::kPfBatch: experts a prompt stage buffer holds
+
+enum RowLevel : uint8_t { kPlain = 0, kYarn = 1, kMixed = 2 };   // kMixed: a call failed while it turned the rows
 
 struct StateMeta {
     int64_t len = 0;   // positions in the KDA states (0: none; a call at 0 clears them)
@@ -153,19 +160,25 @@ inline uint64_t kda_state_bytes(const ::ling::Config& c) { return (uint64_t) c.n
 inline uint64_t kda_conv_bytes(const ::ling::Config& c) { return 3ull * c.d_inner() * (c.d_conv - 1) * 4; }
 inline uint64_t kda_layer_bytes(const ::ling::Config& c) { return align256(kda_state_bytes(c)) + align256(kda_conv_bytes(c)); }
 
-// Where each card's parts stand in ModelSpec::state (-1: the card has no layer of that kind); `meta` is the last part.
+inline uint64_t lat_row_bytes(const ::ling::Config& c, bool q8) {
+    return q8 ? (uint64_t) c.kv_lora + (uint64_t) (c.kv_lora / 32) * 2 : (uint64_t) c.kv_lora * 2;
+}
+
+// Where the parts stand in ModelSpec::state (-1: none); `meta` is the last part.
 struct PartIndex {
     struct Card {
-        int lat = -1, kpe = -1, kda = -1;
+        int kpe = -1, kda = -1;
     };
     std::vector<Card> cards;
-    int meta = -1;
+    std::vector<int> lat;   // per layer
+    int rope = -1, meta = -1;
 };
 
 inline std::vector<StatePart> state_parts(const ::ling::Config& c, const std::vector<LayerRange>& split,
-                                          const std::vector<int>& devices, PartIndex* index = nullptr) {
+                                          const std::vector<int>& devices, bool q8, int64_t ctx, PartIndex* index = nullptr) {
     std::vector<StatePart> out;
     PartIndex ix;
+    ix.lat.assign((size_t) c.n_layers, -1);
     for (size_t s = 0; s < split.size(); ++s) {
         const StageShape sh = stage_shape(c, split[s]);
         const auto part = [&](const char* name) {
@@ -178,11 +191,17 @@ inline std::vector<StatePart> state_parts(const ::ling::Config& c, const std::ve
         };
         PartIndex::Card at;
         if (sh.mla > 0) {
-            StatePart lat = part("mla_lat"), kpe = part("mla_kpe");
-            lat.bytes_per_cell = (uint64_t) sh.mla * c.kv_lora * 2;
+            for (int il = split[s].begin; il < split[s].end; ++il) {
+                if (c.kda[il]) continue;
+                StatePart lat = part("mla_lat");
+                lat.name = "mla_lat." + std::to_string(il);
+                lat.layers = {il, il + 1};
+                lat.bytes_per_cell = lat_row_bytes(c, q8);
+                ix.lat[(size_t) il] = (int) out.size(), out.push_back(lat);
+            }
+            StatePart kpe = part("mla_kpe");
             kpe.bytes_per_cell = (uint64_t) sh.mla * c.n_rot * 2;
-            lat.blocks = kpe.blocks = sh.mla;
-            at.lat = (int) out.size(), out.push_back(lat);
+            kpe.blocks = sh.mla;
             at.kpe = (int) out.size(), out.push_back(kpe);
         }
         if (sh.kda > 0) {
@@ -191,6 +210,13 @@ inline std::vector<StatePart> state_parts(const ::ling::Config& c, const std::ve
             at.kda = (int) out.size(), out.push_back(kda);
         }
         ix.cards.push_back(at);
+    }
+    if (ctx > c.ctx_train) {
+        StatePart r;
+        r.name = "rope." + std::to_string(ctx);
+        r.tiers = Tier::host;
+        r.bytes_per_cell = 1;
+        ix.rope = (int) out.size(), out.push_back(r);
     }
     ix.meta = (int) out.size();
     if (index) *index = ix;
@@ -218,17 +244,30 @@ inline std::string layer_states(const ::ling::Config& c, const std::vector<Layer
                 if (!r.base || r.bytes < (uint64_t) k * kda_layer_bytes(c)) return "ling: the KDA states' region is short";
                 continue;
             }
-            const PartView &a = kv.parts[(size_t) at.lat], &b = kv.parts[(size_t) at.kpe];
+            const PartView &a = kv.parts[(size_t) ix.lat[(size_t) il]], &b = kv.parts[(size_t) at.kpe];
             if (a.split || b.split) return "ling: K/V in the host tier is not served";
             if (!a.vram.base || !b.vram.base || a.vram.cells < end || b.vram.cells < end)
                 return "ling: the K/V region holds " + std::to_string(std::min(a.vram.cells, b.vram.cells)) + " cells, the call needs " +
                        std::to_string(end);
-            l.lat = (uint8_t*) a.vram.base + (uint64_t) m * (uint64_t) a.vram.cells * c.kv_lora * 2;
+            l.lat = (uint8_t*) a.vram.base;
             l.k_pe = (uint8_t*) b.vram.base + (uint64_t) m * (uint64_t) b.vram.cells * c.n_rot * 2;
             ++m;
         }
     }
+    if (ix.rope >= 0) {
+        const PartRegion& r = kv.parts[(size_t) ix.rope].host;
+        if (!r.base || r.cells < end) return "ling: the rope levels' region is short";
+    }
     return {};
+}
+
+// The rope level of a conversation's stored rows [0, pos).
+inline RowLevel row_level(const PartIndex& ix, const KvView& kv, int64_t pos) {
+    if (ix.rope < 0 || pos <= 0) return kPlain;
+    return (RowLevel) *(const uint8_t*) kv.parts[(size_t) ix.rope].host.base;   // (all of them stand at one level)
+}
+inline void set_row_level(const PartIndex& ix, const KvView& kv, int64_t from, int64_t to, RowLevel v) {
+    if (ix.rope >= 0 && to > from) std::memset((uint8_t*) kv.parts[(size_t) ix.rope].host.base + from, v, (size_t) (to - from));
 }
 
 // ---- the engine's buffers on a card (ling::Model's constructor), priced from the geometry --------------------------
@@ -296,15 +335,18 @@ struct Shape {
     std::vector<LayerRange> split;
     int64_t ctx = 0;
     int chunk = 0;
+    bool q8 = false;   // the K/V rows' format
 };
+inline constexpr int64_t kMaxContext = 1 << 20;   // the longest saguaro-ling is offered with (families/ling.py CONTEXTS)
 
 inline std::string make_shape(const Facts& f, const ModelConfig& cfg, Shape* out) {
     Shape s;
     s.devices = cfg.devices.empty() ? std::vector<int>{0} : cfg.devices;
     s.ctx = cfg.max_context > 0 ? cfg.max_context : f.c.ctx_train;
-    if (s.ctx > f.c.ctx_train)
-        return "ling: a context of " + std::to_string(s.ctx) + " is past the trained " + std::to_string(f.c.ctx_train) +
-               ": the YaRN step is not on the model host yet (saguaro-ling serves it)";
+    if (s.ctx > std::max<int64_t>(kMaxContext, f.c.ctx_train))
+        return "ling: a context of " + std::to_string(s.ctx) + " is past the longest served, " + std::to_string(kMaxContext);
+    if (!cfg.kv.empty() && cfg.kv != "f16" && cfg.kv != "q8") return "ling: K/V format '" + cfg.kv + "' (f16 or q8)";
+    s.q8 = cfg.kv == "q8";
     if (!cfg.layout.empty() && cfg.layout != "single" && cfg.layout != "layer-split")
         return "ling: layout '" + cfg.layout + "' is not on the model host (single, layer-split)";
     if (cfg.tp > 1) return "ling: tensor parallel is not on the model host yet (saguaro-ling --tp serves it)";
@@ -358,7 +400,10 @@ inline Placement placement_of(const Facts& f, const Shape& s, const ModelConfig&
         p.devices.push_back(d);
     }
     p.logits_dev = s.devices.back();
-    p.notes.push_back("ling: prompt chunks of " + std::to_string(s.chunk) + ", FP16 K/V, no drafter");
+    p.notes.push_back("ling: prompt chunks of " + std::to_string(s.chunk) + ", " + (s.q8 ? "INT8" : "FP16") + " K/V" +
+                      (s.ctx > f.c.ctx_train ? ", YaRN once a chat passes " + std::to_string(f.c.ctx_train) : "") + ", no drafter");
+    // the copies of the experts outside VRAM, whole layers; what the plan does not grant is read from the drive
+    for (const LayerFacts& l : f.layers) p.expert_ram_bytes += l.blob * (uint64_t) f.c.n_expert;
     return p;
 }
 
@@ -377,6 +422,7 @@ inline ModelSpec describe(const Facts& f, const ModelConfig& cfg) {
     s.info.layers = f.c.n_layers;
     s.caps.keep_read = true;
     s.caps.layer_pause = false;
+    s.caps.kv_formats = {"f16", "q8"};
     s.caps.parallel = {ParallelMode::layer_split, ParallelMode::cpu_lane};
     s.det = DeterminismClass::E1;
     for (const config::FamilyAnswerReserve& row : config::kAnswerReserve)
@@ -394,13 +440,13 @@ inline ModelSpec describe(const Facts& f, const ModelConfig& cfg) {
     Shape sh;
     const std::string why = make_shape(f, cfg, &sh);
     if (!why.empty()) {
-        s.state = state_parts(f.c, split_layers(f.c, 1), {});
+        s.state = state_parts(f.c, split_layers(f.c, 1), {}, false, f.c.ctx_train);
         s.placement = Placement{};
         s.placement->layout = "none";
         s.placement->notes.push_back(why);
         return s;
     }
-    s.state = state_parts(f.c, sh.split, sh.devices);
+    s.state = state_parts(f.c, sh.split, sh.devices, sh.q8, sh.ctx);
     s.placement = placement_of(f, sh, cfg);
     return s;
 }

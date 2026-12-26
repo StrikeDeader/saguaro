@@ -11,6 +11,8 @@
 // engine's own factor = ctx / ctx_train is ling_model.cu's arithmetic, not something this test checks.  The
 // factor follows QFN's elastic configs (tools/qfn_fit.py): YaRN factor = ctx / 262144, freq_scale = 1/factor,
 // ext_factor 0 -> mscale 1.
+#include "../src/ling/ling_elastic.hpp"
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -75,6 +77,14 @@ int main() {
             ++fails;
             std::printf("FAIL level step != level rotation at p=%d i=%d f=%g: (%g,%g) vs (%g,%g)\n", pos, i, f,
                         (double) ra, (double) rb, (double) da, (double) db);
+        }
+
+        // 3. and the way back (the model host's rollback below the trained context) on the plain row again
+        rerotate_ref(ra, rb, pos, i, ling::elastic::yarn_undo_scale(1.0 / f), 1.0);
+        ++checks;
+        if (std::fabs((double) ra - (double) pa) > 3e-3 * mag || std::fabs((double) rb - (double) pb) > 3e-3 * mag) {
+            ++fails;
+            std::printf("FAIL the undone level step != the plain row at p=%d i=%d f=%g\n", pos, i, f);
         }
     }
     std::printf("%s: %d checks, %d failures\n", fails == 0 ? "ALL ling_yarn_test PASSED" : "ling_yarn_test FAILED",

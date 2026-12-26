@@ -32,6 +32,10 @@ inline uint64_t hip_alloc_step(uint64_t min_gran) {
     return min_gran >= kStep ? min_gran : align_up((size_t) kStep, (size_t) min_gran);
 }
 
+// The way back from the YaRN level: k::kv_rerotate_yarn turns a row by theta * (scale - 1), so called with this scale it
+// undoes a turn by `scale` (the model host rolls a chat back below the trained context; its rows go plain again).
+inline double yarn_undo_scale(double scale) { return 2.0 - scale; }
+
 // One granule-aligned run inside a kv_reserve_gpu reservation.
 struct Region {
     uint64_t off = 0;  // bytes from the reservation's base, on a granule bound
