@@ -9,8 +9,8 @@ Saguaro's DeepSeek engine, `saguaro-ds4`, in Project Maya's GGUF quants.
   config naming several cards splits the layers over them (no tensor parallel). The engine compiles for AMD too, but
   the ERNIE path itself has not run on an AMD GPU yet; an AMD card beside the NVIDIA one can read the most-routed
   experts as an opt-in (measured on an RX 6700).
-- **One request at a time.** Conversations are kept: a displaced one parks, and its next turn reads only its new
-  tokens.
+- **One request at a time.** Conversations are kept: a displaced one parks, and its next turn reads only the tokens
+  it has not read.
 - **Speed** on a community machine's Tesla P40 (Maya-M, 131072 context): 11.5 tokens/s writing, prompts 76 / 63 at
   2K / 8K; the layer split over two P40s writes 12.9 with the reads unchanged. All figures:
   [BENCHMARKS.md](../BENCHMARKS.md).
