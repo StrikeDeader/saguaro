@@ -18523,6 +18523,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                                       // runner's passes when round_drafts carries the window, slot by slot when not)
                     continue;
                 }
+                // (spec_pipe_adapt's short mode: the window ends at the first draft below --spec-min-p and the one ahead
+                //  takes spec_pipe_rows_lo from there, so the round needs none past those)
+                const bool sp_lo = live == 1 && spec_pipe && spec_adapt > 0.0f && bs[(size_t) b].spec_acc < spec_adapt;
+                d.draft_need((float) o.spec_min_p, plan_limits.mtp_alone, sp_lo ? spec_rows_lo - 1 : 0);
                 // alone, a draft is made only while the one before it clears --spec-min-p; beside others all at once
                 if (!d.draft_launch(L.n[t], outb + L.first[t], L.pos[L.first[t]], keep[b] - 1,
                                     live == 1 ? (spec_pipe ? spec_chain : plan_limits.mtp_alone) : plan_limits.mtp_shared,

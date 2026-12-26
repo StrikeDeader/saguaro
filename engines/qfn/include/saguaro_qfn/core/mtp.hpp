@@ -127,6 +127,9 @@ public:
     /// How many of the last round's drafts clear `min_p`: a gated chain ends ON the draft that missed it, which the
     /// solo loop does not verify.  An ungated round: all of them.
     int sure_drafts() const { return sure_; }
+    /// For the next rounds: a round ends `after` drafts past the first one below `sure`, or past `most` when they all
+    /// clear it (window_plan::round_ends).  after 0: it ends at `min_p` alone.
+    void draft_need(float sure, int most, int after) { need_sure_ = sure; need_most_ = most; need_after_ = after; }
     /// SAGUARO_SPEC_PIPE: the drafts landed so far of a round still running (each cleared the gate), and its end now
     /// (idle() still waits for its last writes).
     bool draft_live() const { return live_; }
@@ -354,6 +357,8 @@ private:
     int live_n_ = 0;              ///< drafts taken so far
     uint32_t live_polls_ = 0;
     int live_launched_ = 0;       ///< ... launched
+    float need_sure_ = 0.0f;      ///< draft_need()'s
+    int need_most_ = 0, need_after_ = 0;
     int live_max_ = 0;            ///< ... at most
     float live_min_p_ = 0.0f, live_p_ = 1.0f;   ///< the gate, the last draft's probability
     std::chrono::steady_clock::time_point live_t0_{};
