@@ -23,7 +23,7 @@ using namespace saguaro::sample;
 
 namespace {
 
-bool near(double a, double b, double tol) { return std::fabs(a - b) <= tol * (1.0 + std::fabs(b)); }
+bool lp_near(double a, double b, double tol) { return std::fabs(a - b) <= tol * (1.0 + std::fabs(b)); }
 
 Params pen(float rep, float freq, float pres, int last_n = 0) {
     Params p;
@@ -105,10 +105,10 @@ int main() {
         LogprobRow r;
         logprob_row(row.data(), V, Params{}, nullptr, 0, 123, 20, r);
         assert(r.id == 123 && r.n == 20);
-        assert(near(r.lp, ls[123], 1e-5));
+        assert(lp_near(r.lp, ls[123], 1e-5));
         double tot = 0.0;
         for (int j = 0; j < r.n; ++j) {
-            assert(near(r.top_lp[j], ls[(size_t) r.top[j]], 1e-5));
+            assert(lp_near(r.top_lp[j], ls[(size_t) r.top[j]], 1e-5));
             if (j > 0) assert(lp_before(row[(size_t) r.top[j - 1]], r.top[j - 1], row[(size_t) r.top[j]], r.top[j]));
             tot += std::exp((double) r.top_lp[j]);
         }
@@ -122,7 +122,7 @@ int main() {
         // the whole distribution: exp over every token sums to 1
         double all = 0.0;
         for (double a : ls) all += std::exp(a);
-        assert(near(all, 1.0, 1e-9));
+        assert(lp_near(all, 1.0, 1e-9));
         // the greedy token is the row's first, and the sampler's own greedy pick agrees with it
         int am = 0;
         for (int v = 1; v < V; ++v)
@@ -139,15 +139,15 @@ int main() {
         logprob_row(flat.data(), 4, Params{}, nullptr, 0, 2, 4, r);
         assert(r.n == 4 && r.top[0] == 0 && r.top[3] == 3);   // (ties: the lower id first)
         for (int j = 0; j < 4; ++j) {
-            assert(near(r.lp, std::log(0.25), 1e-6));
-            assert(near(r.top_lp[j], std::log(0.25), 1e-6));
+            assert(lp_near(r.lp, std::log(0.25), 1e-6));
+            assert(lp_near(r.top_lp[j], std::log(0.25), 1e-6));
         }
         const std::vector<float> hot = {3.0f, 0.0f, 0.0f, -INFINITY};
         logprob_row(hot.data(), 4, Params{}, nullptr, 0, 0, 4, r);
         const double lse = std::log(std::exp(3.0) + 2.0);   // (exp(3 - 3) + 2 * exp(0 - 3), in log space)
         assert(r.n == 3 && r.top[0] == 0);
-        assert(near(r.lp, 3.0 - lse, 1e-6));
-        assert(near(r.top_lp[1], -lse, 1e-6));
+        assert(lp_near(r.lp, 3.0 - lse, 1e-6));
+        assert(lp_near(r.top_lp[1], -lse, 1e-6));
         logprob_row(hot.data(), 4, Params{}, nullptr, 0, 3, 4, r);
         assert(std::isinf(r.lp) && r.lp < 0.0f && r.n == 3);   // (the -inf token: never listed, logprob -inf)
     }
@@ -160,9 +160,9 @@ int main() {
         LogprobRow r;
         logprob_row(row.data(), 5, p, hist.data(), (int) hist.size(), 1, 5, r);
         const std::vector<double> ls = log_softmax(row, {1, 1, 3}, p);
-        assert(near(r.lp, ls[1], 1e-6));
+        assert(lp_near(r.lp, ls[1], 1e-6));
         assert(r.n == 5 && r.top[0] == 2);   // (3.0 / 1.3 - 0.4 - 0.1 = 1.81 falls below 2.9)
-        for (int j = 0; j < r.n; ++j) assert(near(r.top_lp[j], ls[(size_t) r.top[j]], 1e-6));
+        for (int j = 0; j < r.n; ++j) assert(lp_near(r.top_lp[j], ls[(size_t) r.top[j]], 1e-6));
         // the sampler's own greedy pick over the same window agrees with the row's first
         assert(greedy_row(row.data(), 5, p, hist.data(), (int) hist.size(), nullptr) == r.top[0]);
         logprob_row(row.data(), 5, p, nullptr, 0, 1, 5, r);
@@ -195,8 +195,8 @@ int main() {
         logprob_row(row.data(), 3, p, nullptr, 0, 0, 3, r);
         assert(r.top[0] == 2 && r.n == 3);
         const std::vector<double> ls = log_softmax(row, {}, p);
-        for (int j = 0; j < r.n; ++j) assert(near(r.top_lp[j], ls[(size_t) r.top[j]], 1e-6));
-        assert(near(r.lp, ls[0], 1e-6));
+        for (int j = 0; j < r.n; ++j) assert(lp_near(r.top_lp[j], ls[(size_t) r.top[j]], 1e-6));
+        assert(lp_near(r.lp, ls[0], 1e-6));
     }
     {   // the k's clamp: 0 gives the token's own logprob alone, 1 the top alone, 20 the most, more than 20 still 20,
         // a negative 0; k over the finite values gives only those
@@ -205,9 +205,9 @@ int main() {
         row[5] = 1.0f, row[2] = 1.0f;
         LogprobRow r;
         logprob_row(row.data(), 8, Params{}, nullptr, 0, 5, 0, r);
-        assert(r.n == 0 && near(r.lp, std::log(0.5), 1e-6));
+        assert(r.n == 0 && lp_near(r.lp, std::log(0.5), 1e-6));
         logprob_row(row.data(), 8, Params{}, nullptr, 0, 5, 1, r);
-        assert(r.n == 1 && r.top[0] == 2 && near(r.top_lp[0], std::log(0.5), 1e-6));
+        assert(r.n == 1 && r.top[0] == 2 && lp_near(r.top_lp[0], std::log(0.5), 1e-6));
         logprob_row(row.data(), 8, Params{}, nullptr, 0, 5, 20, r);
         assert(r.n == 2 && r.top[0] == 2 && r.top[1] == 5);
         logprob_row(row.data(), 8, Params{}, nullptr, 0, 5, 25, r);
@@ -243,7 +243,7 @@ int main() {
         assert(s == "42 -0.25 42:-0.25 7:-1.609438");
         const Parsed p = parse_fields(s);
         assert(p.ok && p.id == 42 && p.lp == -0.25 && p.top.size() == 2 && p.top[1].first == 7);
-        assert(near(p.top[1].second, -1.6094379, 1e-6));
+        assert(lp_near(p.top[1].second, -1.6094379, 1e-6));
         r.n = 0, r.lp = -INFINITY;
         assert(lp_fields(r) == "42 -inf");
         const Parsed q = parse_fields(lp_fields(r));
@@ -252,7 +252,7 @@ int main() {
         const Parsed n = parse_fields(lp_fields(r));
         assert(n.ok && std::isnan(n.lp));
         r.lp = -1.0e-7f;
-        assert(near(parse_fields(lp_fields(r)).lp, -1.0e-7, 1e-6));
+        assert(lp_near(parse_fields(lp_fields(r)).lp, -1.0e-7, 1e-6));
         static_assert(kTopLogprobs == 20, "OpenAI's top_logprobs at most");
     }
     std::printf("sample_logprobs_test: ok\n");
