@@ -286,6 +286,7 @@ private:
     // `pics_ready` ends the loop's wait.
     void encode_loop();
     void pic_start(Row& r);
+    int64_t first_picture(const Row& r, int64_t pos) const;
     void note_pictures(Row& r, int64_t end);
     bool pic_build(Row& r, int64_t total, std::string& err);
     bool pics_ready() const;

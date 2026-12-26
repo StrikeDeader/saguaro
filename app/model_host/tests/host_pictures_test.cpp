@@ -360,6 +360,55 @@ void cases(bool device) {
         std::filesystem::remove_all(dir0);
     }
 
+    {   // a text question after a picture turn: the state holds the picture, so nothing is encoded again and a tower
+        // that would fail now ends nothing; a new picture in the chat is encoded
+        std::filesystem::remove_all(dir0);
+        const std::string blob = tmp_name("after");
+        std::vector<int32_t> t3;
+        {
+            Rig r(device, "toy-pic", 1, 0, 4, 4, dir0);
+            write_img1(blob, {solid(10, 91)});
+            const auto prompt = pic_prompt(prompt_of(31, 10), 4, prompt_of(32, 3));
+            r.submit(0, prompt, 6, blob, {0xaa});
+            r.run();
+            CHECK(r.ev.s[0].error.empty() && r.tower()->encodes() == 1);
+            r.tower()->fail_msg = "not again";
+            const auto t2 = cat(cat(prompt, r.ev.s[0].toks), prompt_of(33, 3));
+            r.submit(1, t2, 6, blob, {0xaa});
+            r.run();
+            CHECK(r.ev.s[1].error.empty() && r.ev.s[1].reused > 14);
+            CHECK(r.ev.s[1].toks == toy::toy_greedy(t2, 6));
+            CHECK(r.tower()->encodes() == 1);
+            t3 = cat(cat(t2, r.ev.s[1].toks), prompt_of(34, 3));
+            r.store->save_all();
+        }
+        {   // the same from the saved file; then a second picture
+            Rig r(device, "toy-pic", 1, 0, 4, 4, dir0);
+            r.submit(0, t3, 6, blob, {0xaa});
+            r.run();
+            CHECK(r.ev.s[0].error.empty() && r.ev.s[0].reused > 14 && r.tower()->encodes() == 0);
+            auto t4 = cat(t3, r.ev.s[0].toks);
+            const int64_t at = (int64_t) t4.size() + 3;
+            t4 = pic_prompt(cat(t4, prompt_of(35, 3)), 4, prompt_of(36, 3));
+            write_img1(blob, {solid(10, 91), solid(at, 92)});
+            r.submit(1, t4, 6, blob, {0xaa, 0xbb});
+            r.run();
+            CHECK(r.ev.s[1].error.empty() && r.ev.s[1].reused > 14 && r.tower()->encodes() == 1);
+            CHECK(r.ev.s[1].toks == toy::toy_greedy(t4, 6));
+            CHECK(!toy::pic_log_of(*r.model).empty() && toy::pic_log_of(*r.model).back().count == 2);
+        }
+        {   // the file's keys are another picture's: the match falls away, and the read gets its rows
+            Rig r(device, "toy-pic", 1, 0, 4, 4, dir0);
+            write_img1(blob, {solid(10, 93)});
+            r.submit(0, t3, 6, blob, {0xcc});
+            r.run();
+            CHECK(r.ev.s[0].error.empty() && r.ev.s[0].reused == 0 && r.tower()->encodes() == 1);
+            CHECK(!toy::pic_log_of(*r.model).empty());
+        }
+        std::filesystem::remove(blob);
+        std::filesystem::remove_all(dir0);
+    }
+
     {   // (host-pictures-141 step 4) a changed picture is another chat: the same history with different
         // picture keys does not reuse (its state was read from the old picture's rows), and the first
         // chat stays for its own pictures

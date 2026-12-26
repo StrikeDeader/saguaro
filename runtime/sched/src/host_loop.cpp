@@ -405,11 +405,10 @@ void HostLoop::admit() {
         }
         find_state(r);
         // (host-pictures-141 step 1: the picture's encode starts here - on its own thread, beside every
-        //  other row's reads and steps; the read runs once the tower's rows have landed)
-        if (!r.req.pictures.empty()) {
-            r.pic_heads = std::move(pic_heads);
-            pic_start(r);
-        }
+        //  other row's reads and steps; the read runs once the tower's rows have landed.  Pictures inside the
+        //  reused part need none; read_one() starts it later when the state turns out to serve less)
+        r.pic_heads = std::move(pic_heads);
+        if (first_picture(r, r.match.reuse) >= 0) pic_start(r);
         r.used = true;
         ++stats_.admitted;
         ev_.queued(slot, true);
@@ -660,10 +659,11 @@ bool HostLoop::read_one(Row& r) {
     const int64_t total = (int64_t) r.req.prompt.size();
     const int64_t pos = (int64_t) r.rec->fed.size();
     std::string err;
-    // the text before the first picture is read while the tower works; past that the row waits (the others go on)
+    // the text before the first unread picture is read while the tower works; past that the row waits (the others go on)
     int64_t upto = total;
-    if (r.pic) {
-        if (!r.pic->done.load()) upto = std::max(pos, std::min(total, r.pic_heads.front().start));
+    if (const int64_t start = first_picture(r, pos); start >= 0) {
+        if (!r.pic) pic_start(r);   // (the state serves less than its match said)
+        if (!r.pic->done.load()) upto = std::max(pos, std::min(total, start));
         else if (r.pic->failed.load()) return fail(r, "the picture could not be encoded: " + r.pic->err, false), true;
         else if (!r.pic_built && !pic_build(r, total, err)) return fail(r, err, false), true;
         if (upto == pos) return false;
@@ -808,6 +808,21 @@ bool HostLoop::pick_rows(std::span<sample::PickRow> rows) {
 // answer keeps running beside it - then the rows are built once (pic_build: the tower's SVE1 answer
 // against the blob's `start` positions) and handed to every prefill chunk through ReadCtx::pictures.
 // The answer file is the host's temp folder's, and goes with the row (pic_drop).
+
+// The start of the first picture with a row at or past `pos` (-1: the state at `pos` holds them all).  A picture's rows
+// stand on a run of one image token, which ends at the next picture at the latest.
+int64_t HostLoop::first_picture(const Row& r, int64_t pos) const {
+    const auto& pr = r.req.prompt;
+    for (size_t i = 0; i < r.pic_heads.size(); ++i) {
+        const int64_t start = r.pic_heads[i].start, total = (int64_t) pr.size();
+        if (start < 0 || start >= total) return std::max<int64_t>(start, 0);   // (pic_build names the fault)
+        const int64_t stop = i + 1 < r.pic_heads.size() ? std::min(total, r.pic_heads[i + 1].start) : total;
+        int64_t end = start + 1;
+        while (end < stop && pr[(size_t) end] == pr[(size_t) start]) ++end;
+        if (end > pos) return start;
+    }
+    return -1;
+}
 
 void HostLoop::pic_start(Row& r) {
     auto job = std::make_shared<PicJob>();
