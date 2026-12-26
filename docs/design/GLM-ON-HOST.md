@@ -23,9 +23,20 @@ Status words: done = in the tree and built; card = needs a card test; open = not
 ## How a call works
 
 `Glm5Model::host_mode()` before the load: no state arena, no sequences, the expert pool capped at the slots the host planned.
-Each prefill / decode binds the conversation (`host_bind`, src/core/glm_host.cu), runs today's prefill() / forward(), waits
-for the cards and lets go (`host_unbind`). Nothing of a chat stays in the engine between calls. The mode is off unless the
-family turns it on: `saguaro-glm` never does.
+A read binds the conversation (`host_bind`, src/core/glm_host.cu), runs today's prefill() / forward(), waits for the cards and
+lets go (`host_unbind`). Nothing of a chat stays in the engine between calls. The mode is off unless the family turns it on:
+`saguaro-glm` never does.
+
+A step (`host_begin`, `host_finish`) is one path for one chat and for many: `rows_pass` (src/core/glm_rows.cu), which today's
+multi_rows and multi_issue_rows use too. One row runs the token path's layers, so a lone chat has today's kernels and graphs;
+two to eight rows run the batched layers, each dense weight read once for all of them; more go in groups of eight. The cards'
+expert tables are settled before every step that finds the cards idle, else every 32 rounds.
+
+A lane a card: while a later card still works on one step, the first card can take the next. A read, give_way and take_back
+wait for the steps under way first. A failed step marks its chats' states, which then serve only a new start.
+
+The host starts a second step only from 8 chats on (group_min = 4). Two chats on 4 cards may do better as two steps
+(the live engine's way) than as one: SAGUARO_STEP_GROUP_MIN=1 is there to measure it.
 
 State parts, one set a card (suffix `.0`, `.1`, .. on several cards):
 
@@ -47,8 +58,10 @@ the live engine's load lines on 4 T4, to be checked on a card: 512 MiB a card fo
 
 ## What the host lacks for this model
 
-1. RAM tier: the engine sizes its own copy of the experts in RAM (SAGUARO_GLM_RAM_GB and its headroom rule). The plan's RAM
-   figure does not count it, so parked chats and the RAM tier can compete. Needs a "tier in host RAM" field in Placement.
+1. RAM tier: counted since unit 3, as each card's pinned host bytes; parked chats get what is left. Its size is
+   SAGUARO_GLM_RAM_GB, else the free RAM less the headroom and one whole chat, and the engine then takes that size. The free
+   RAM leaves ZFS's cache out, so name the size on such a machine. The planner's own "experts in RAM" line comes on top of
+   it and reads too low; it decides nothing.
 2. K/V in host RAM: a part may be `Tier::both`, but the engine's streaming (SAGUARO_GLM_KV_RESIDENT) keeps its own ring and
    page maps. Until unit 5 a chat's K/V stays on the cards.
 3. The fixed part is about 250 MB a chat (93 MB indexer rings, 153 MB KDA states). Each reply-start checkpoint copies it.
@@ -60,10 +73,12 @@ the live engine's load lines on 4 T4, to be checked on a card: 512 MiB a card fo
 
 1. Declaration, pack reader, plan. Done, CPU-tested.
 2. One chat on 1..16 cards: load, prefill, greedy decode. Written; card.
-   Several chats work by binding one after the other: correct, but no faster together.
-3. Rows together: `multi_rows` / the pipeline over bound chats (glm_rows.cu, glm_multi.cu read SeqCtx; build one per bound
-   row). About 600 lines. Needed before the default can move: 2 chats are the normal load.
-4. MTP: the NextN block's state as a fourth part, Model::drafter() over glm_mtp.cu, verify windows. About 900 lines.
+3. Rows together and steps under way at once, the RAM tier in the plan. Written; card.
+4. MTP drafts. About 900 lines, not started. The state after a verify window is the hard part: the KDA states cannot go back,
+   and the host tells the family what it kept only by the next call's position. Plan: the window records its rows' KDA inputs
+   (mtpw's `kin`) and the states before it in the chat's fixed part, and the next call, at p0 + kept, replays up to there
+   (mtpw_commit_part) before it steps. Then the NextN block's rows as a fourth part, Model::drafter() over
+   mtpw_draft_queue / _take, and mtpw_part taking its rows from HostConv instead of the sequences.
 5. K/V streaming on the host's windowed parts. About 700 lines.
 6. Pictures: the tower's room lent from the expert pool, rows injected at image positions. About 500 lines.
 7. Read beside decode: read_begin() over the prompt path's View, which already keeps a read apart. About 500 lines.
