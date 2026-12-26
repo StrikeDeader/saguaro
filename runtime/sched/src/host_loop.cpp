@@ -630,7 +630,8 @@ bool HostLoop::resume(Row& r) {
 bool HostLoop::open_with_root(Row& r) {
     const std::span<const int32_t> pr(r.req.prompt);
     std::string err;
-    if (conv::Record* root = store_.find_root(pr)) {
+    conv::Record* root = r.root_tried ? nullptr : store_.find_root(pr);
+    if (root) {
         if (const conv::IoState st = store_.fetch(*root); st == conv::IoState::running) return true;
         else if (st == conv::IoState::failed) {
             std::fprintf(stderr, "[host] a shared opening's file does not read (%s) - dropped\n", root->fetch_err.c_str());
@@ -645,8 +646,11 @@ bool HostLoop::open_with_root(Row& r) {
                          (long long) r.reused, ms_between(t0, Clock::now()));
             return false;
         }
-        // (a copy that cannot fit is not waited on: the read goes on as if there were no root - its own
-        //  growth waits on memory in read_one() if that is short too)
+        // (a copy that cannot be used - too little memory for it, or a failed copy - is not waited on:
+        //  the read goes on as if there were no root, and is not tried again; its own growth waits on
+        //  memory in read_one() if that is short too)
+        r.root_tried = true;
+        r.root_at = -1;
         std::fprintf(stderr, "[host] slot %d: the shared opening could not be used (%s) - read anew\n", r.req.slot, err.c_str());
     }
     if (r.root_at < 0) return false;

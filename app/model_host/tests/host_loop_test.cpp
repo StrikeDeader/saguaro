@@ -98,7 +98,12 @@ struct Gate final : mem::PartMemory {
     explicit Gate(std::unique_ptr<mem::PartMemory> x) : m(std::move(x)) {}
     size_t cap = SIZE_MAX, card = 0;
     std::map<void*, size_t> sizes;
+    int alloc_budget = -1;   // >= 0: this many allocations pass, then every one refuses (until reset)
     void* alloc(int dev, size_t bytes) override {
+        if (alloc_budget >= 0) {
+            if (alloc_budget == 0) return nullptr;
+            --alloc_budget;
+        }
         if (short_ || (dev >= 0 && (bytes > cap || card > cap - bytes))) return nullptr;
         void* p = m->alloc(dev, bytes);
         if (p && dev >= 0) card += sizes[p] = bytes, most = std::max(most, card);
@@ -253,7 +258,8 @@ struct Rig {
         store->load_dir();
         loop = std::make_unique<sched::HostLoop>(*model, spec, *store, *mem, hc, ev);
     }
-    void submit(int slot, std::vector<int32_t> prompt, int max_new, int32_t stop = -1, double temp = 0, uint64_t seed = 0) {
+    void submit(int slot, std::vector<int32_t> prompt, int max_new, int32_t stop = -1, double temp = 0, uint64_t seed = 0,
+                int64_t root_doc = -1) {
         sched::Submit s;
         s.slot = slot;
         s.prompt = std::move(prompt);
@@ -261,6 +267,7 @@ struct Rig {
         s.params.greedy = temp <= 0;
         s.params.temperature = (float) temp;
         s.params.seed = seed;
+        s.root_doc = root_doc;
         if (stop >= 0) s.stop = {stop};
         loop->submit(std::move(s));
     }
@@ -1448,6 +1455,177 @@ void move_cases(bool device) {
     fs::remove_all(base);
 }
 
+// shared-openings-gl-142: a named cut inside the first user message is a shared opening, behind
+// HostConfig::root_doc (off by default).  The cut is named by the request (Submit::root_doc), checked by
+// conv::root_cut, and then the ordinary root path takes it: the first chat reads the document and saves
+// the state at the cut, later chats mount it, and the answers are the toy model's either way.
+void root_doc_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), a named document cut" : "host seat, a named document cut";
+    const int32_t T = 250;
+    auto low = [](std::vector<int32_t> p) {
+        for (int32_t& t : p) t %= 240;
+        return p;
+    };
+    const auto sys = cat({T, 1}, low(prompt_of(20, 40)));        // 42 tokens: the leading run
+    const auto doc = low(prompt_of(50, 40));                    // 40 tokens: the shared document
+    const auto tail = std::vector<int32_t>{T, 3};
+    auto chat = [&](int user) {   // the document is the first user turn's opening, before its question
+        return cat(cat(cat(sys, cat({T, 2}, doc)), low(prompt_of(user, 15))), tail);
+    };
+    const int64_t k = (int64_t) sys.size() + 2 + (int64_t) doc.size();   // 84: the document's end
+    auto rig_on = [&](int rows, int64_t root_min = 32, std::string dir = "", int resident = 4, int keep = 64) {
+        return std::make_unique<Rig>(device, rows, 3, resident, keep, dir, 7, T, toy::kContext, nullptr, root_min,
+                                      [](conv::StoreConfig&, sched::HostConfig& hc) { hc.root_doc = true; });
+    };
+    const auto a = chat(21), b = chat(22), c = chat(23);
+    {   // conv::root_cut's checks, on the prompt shape above (last turn boundary at 99)
+        CHECK(conv::root_cut(a, T, 32, k) == k);
+        CHECK(conv::root_cut(a, T, 32, k + 1) == k + 1);
+        CHECK(conv::root_cut(a, T, 100, k) == -1);   // below root_min
+        CHECK(conv::root_cut(a, T, 32, (int64_t) sys.size()) == -1);   // at the leading run's end, not past it
+        CHECK(conv::root_cut(a, T, 32, 99) == -1);   // at the last turn boundary
+        CHECK(conv::root_cut(a, T, 32, 100) == -1);  // past the last turn boundary
+        CHECK(conv::root_cut(std::vector<int32_t>{1, 2, 3}, T, 1, 2) == -1);   // no turn token
+        CHECK(conv::root_cut(a, -1, 32, k) == -1);
+    }
+    {   // same opening, different endings: chat 1 reads it, chat 2 and a third take the cut
+        auto r = rig_on(2);
+        r->submit(0, a, 12, -1, 0, 0, k);
+        r->run();
+        CHECK(r->ev.s[0].reused == 0 && r->ev.s[0].toks == toy::toy_greedy(a, 12));
+        CHECK(r->store->stats().roots == 1 && r->store->stats().root_uses == 0);
+        const uint64_t read_before = r->loop->stats().prefill_tokens;
+        r->submit(1, b, 12, -1, 0, 0, k);
+        r->run();
+        CHECK(r->ev.s[1].reused == k && r->ev.s[1].toks == toy::toy_greedy(b, 12));
+        CHECK(r->loop->stats().prefill_tokens - read_before == b.size() - (size_t) k);
+        r->submit(2, c, 12, -1, 0, 0, k);
+        r->run();
+        CHECK(r->ev.s[2].reused == k && r->ev.s[2].toks == toy::toy_greedy(c, 12));
+        CHECK(r->store->stats().roots == 1 && r->store->stats().root_uses == 2);
+        // an opening that differs in the document's last token shares nothing
+        auto diff = doc;
+        diff.back() = (diff.back() + 1) % 240;
+        const auto d = cat(cat(cat(sys, cat({T, 2}, diff)), low(prompt_of(21, 15))), tail);
+        r->submit(3, d, 12, -1, 0, 0, k);
+        r->run();
+        CHECK(r->ev.s[3].reused == 0 && r->ev.s[3].toks == toy::toy_greedy(d, 12));
+        CHECK(r->store->stats().roots == 2 && r->store->stats().root_uses == 2);
+        // another document entirely: its own root, not the first one's
+        const auto other = cat(cat(cat(sys, cat({T, 2}, low(prompt_of(51, 40)))), low(prompt_of(21, 15))), tail);
+        r->submit(4, other, 12, -1, 0, 0, k);
+        r->run();
+        CHECK(r->ev.s[4].reused == 0 && r->ev.s[4].toks == toy::toy_greedy(other, 12));
+        CHECK(r->store->stats().roots == 3);
+    }
+    {   // the switch off: the named cut is ignored, today's system opening (42) stands
+        Rig r(device, 2, 3, 4, 64, "", 7, T, toy::kContext, nullptr, 32);
+        r.submit(0, a, 12, -1, 0, 0, k);
+        r.run();
+        CHECK(r.store->stats().roots == 1);
+        r.submit(1, b, 12, -1, 0, 0, k);
+        r.run();
+        CHECK(r.ev.s[1].reused == (int64_t) sys.size() && r.ev.s[1].toks == toy::toy_greedy(b, 12));
+    }
+    {   // a cut below root_min, or at the last turn boundary: ignored, the scan stands (42, or none)
+        auto r = rig_on(2, 100);
+        r->submit(0, a, 12, -1, 0, 0, k);
+        r->run();
+        CHECK(r->ev.s[0].reused == 0 && r->store->stats().roots == 0 && r->ev.s[0].toks == toy::toy_greedy(a, 12));
+        auto q = rig_on(2);
+        q->submit(0, a, 12, -1, 0, 0, 99);
+        q->run();
+        q->submit(1, b, 12, -1, 0, 0, 99);
+        q->run();
+        CHECK(q->ev.s[1].reused == (int64_t) sys.size() && q->ev.s[1].toks == toy::toy_greedy(b, 12));
+    }
+    {   // donor gone first (and parked past the resident count): the sharer and a third still take the cut
+        auto r = rig_on(2, 32, "", /*resident=*/1);
+        r->submit(0, a, 12, -1, 0, 0, k);
+        r->run();
+        r->submit(1, b, 12, -1, 0, 0, k);
+        r->run();
+        CHECK(r->ev.s[1].reused == k && r->ev.s[1].toks == toy::toy_greedy(b, 12));
+        CHECK(r->store->stats().parks >= 1);   // giving memory back: resident 1 parks the idle one
+        const auto next = cat(cat(b, r->ev.s[1].toks), {T, 2, 5, T, 3});   // the sharer goes on from its own state
+        r->submit(2, next, 12);
+        r->run();
+        CHECK(r->ev.s[2].reused > k && r->ev.s[2].toks == toy::toy_greedy(next, 12));
+        for (conv::Record* x : r->store->records())   // donor and sharer both gone
+            if (!x->root) r->store->drop(*x);
+        r->submit(3, c, 12, -1, 0, 0, k);
+        r->run();
+        CHECK(r->ev.s[3].reused == k && r->ev.s[3].toks == toy::toy_greedy(c, 12));
+    }
+    {   // sharer gone first: the donor's state is untouched and goes on; then the root outlives both
+        auto r = rig_on(2);
+        r->submit(0, a, 12, -1, 0, 0, k);
+        r->run();
+        r->submit(1, b, 12, -1, 0, 0, k);
+        r->run();
+        CHECK(r->ev.s[1].reused == k);
+        for (conv::Record* x : r->store->records())   // the sharer's record only
+            if (!x->root && x->fed.size() >= b.size() && std::equal(x->fed.begin(), x->fed.begin() + (std::ptrdiff_t) b.size(), b.begin()))
+                r->store->drop(*x);
+        const auto next = cat(cat(a, r->ev.s[0].toks), {T, 2, 5, T, 3});
+        r->submit(2, next, 12);
+        r->run();
+        CHECK(r->ev.s[2].reused > k && r->ev.s[2].toks == toy::toy_greedy(next, 12));
+        for (conv::Record* x : r->store->records())
+            if (!x->root) r->store->drop(*x);
+        r->submit(3, c, 12, -1, 0, 0, k);
+        r->run();
+        CHECK(r->ev.s[3].reused == k && r->ev.s[3].toks == toy::toy_greedy(c, 12));
+    }
+    {   // the first chat saved meanwhile: a restart takes the cut from its file
+        const std::string dir = (std::filesystem::temp_directory_path() /
+                                  ("host_loop_test-rootdoc-" + std::to_string(TEST_GETPID()) + (device ? "-d" : "-h"))).string();
+        std::filesystem::remove_all(dir);
+        {
+            auto r = rig_on(1, 32, dir);
+            r->submit(0, a, 6, -1, 0, 0, k);
+            r->run();
+            r->store->save_all();
+        }
+        auto r = rig_on(1, 32, dir);
+        r->submit(0, b, 12, -1, 0, 0, k);
+        r->run();
+        CHECK(r->ev.s[0].reused == k && r->ev.s[0].toks == toy::toy_greedy(b, 12));
+        r->store->save_all();   // both saved now
+        std::filesystem::remove_all(dir);
+    }
+    {   // too little memory for the copy: the chat reads as today, and the cut is not re-tried
+        auto r = rig_on(2);
+        r->submit(0, a, 12, -1, 0, 0, k);
+        r->run();
+        CHECK(r->store->stats().roots == 1);
+        // room for the new record's four first allocations (16 cells + its fixed parts), then none:
+        // the mount's growth to 128 cells refuses, parking the donor frees room but the retry refuses too,
+        // and the first read chunk (11 cells) fits
+        r->mem->alloc_budget = 4;
+        r->submit(1, b, 12, -1, 0, 0, k);
+        for (int i = 0; i < 100 && r->ev.s[1].read.empty(); ++i) r->loop->step();
+        CHECK(!r->ev.s[1].read.empty() && r->ev.s[1].toks.empty());   // read as today, past the failed copy
+        r->mem->alloc_budget = -1;
+        r->run();
+        CHECK(r->ev.s[1].reused == 0 && r->ev.s[1].toks == toy::toy_greedy(b, 12));
+        CHECK(r->store->stats().root_uses == 0 && r->store->stats().roots == 1);
+        r->mem->bad_copies = 1;   // the copy itself fails: read anew again
+        r->submit(2, c, 12, -1, 0, 0, k);
+        r->run();
+        CHECK(r->ev.s[2].reused == 0 && r->ev.s[2].toks == toy::toy_greedy(c, 12) && r->ev.s[2].error.empty());
+    }
+    {   // two chats at once with the same named cut: the document is read once
+        auto r = rig_on(2);
+        r->submit(0, a, 12, -1, 0, 0, k);
+        r->submit(1, b, 12, -1, 0, 0, k);
+        r->run();
+        CHECK(r->ev.s[0].reused == 0 && r->ev.s[1].reused == k);
+        CHECK(r->ev.s[0].toks == toy::toy_greedy(a, 12) && r->ev.s[1].toks == toy::toy_greedy(b, 12));
+        CHECK(r->loop->stats().prefill_tokens == a.size() + b.size() - (size_t) k);
+    }
+}
+
 int main() {
 #ifndef _WIN32
     reader_ends_with_the_loop();
@@ -1456,7 +1634,7 @@ int main() {
     cases(true);
     beside_cases(false);
     beside_cases(true);
-    for (const bool d : {false, true}) beside_read_cases(d), memory_cases(d), wait_shortfall_cases(d), disk_cases(d), move_cases(d);
+    for (const bool d : {false, true}) beside_read_cases(d), memory_cases(d), wait_shortfall_cases(d), disk_cases(d), move_cases(d), root_doc_cases(d);
     if (g_fail) {
         std::fprintf(stderr, "host_loop_test: %d failures\n", g_fail);
         return 1;

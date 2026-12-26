@@ -73,6 +73,8 @@ class HostArgsTest(unittest.TestCase):
         args = model_host.host_args({**base, "draft_fixed": True, "pick": "check"})
         self.assertIn("--draft-fixed", args)
         self.assertEqual(args[args.index("--pick") + 1], "check")
+        self.assertNotIn("--root-doc", model_host.host_args({**base, "root_doc": False}))
+        self.assertIn("--root-doc", model_host.host_args({**base, "root_doc": True}))
 
 
 @unittest.skipIf(sys.platform == "win32", "a shell script as the host")

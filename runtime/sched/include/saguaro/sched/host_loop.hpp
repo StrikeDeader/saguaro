@@ -205,6 +205,7 @@ private:
         grow_wait::Hold hold;       // memory is short: the row sits out, the others go on
         int64_t wide_next = 0;      // room for drafts was refused: asked again then
         int64_t reused = 0;
+        bool root_tried = false;    // a shared opening's copy was tried and failed: read as if there were none
         int64_t root_at = -1;       // the prompt's shared opening ends here (-1: none, or the state is past it)
         int64_t ckpt_at = -1;       // the read's checkpoint position (-1: none this read)
         int32_t pending = 0;        // the last sampled token, not yet in the state
