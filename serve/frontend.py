@@ -2088,7 +2088,7 @@ class OutputParser:
         # both send JSON values, so the parser takes them without the tools' schemas
         self.dsml = DsmlRewriter() if dsml else MinimaxRewriter(tools) if minimax else \
             InklingRewriter(thinking, note=inkling_note) if inkling else ErnieRewriter(tools) if ernie else \
-            glimmer_encoding.AtemRewriter(tools) if glimmer else mistral5_encoding.Mistral5Rewriter() if mistral5 \
+            glimmer_encoding.AtemRewriter(tools) if glimmer else mistral5_encoding.Mistral5Rewriter(tools) if mistral5 \
                 else None
         # (Inkling 2: its typed segments, InklingRewriter - with its note segment when the template has one;
         #  ERNIE-5.5: its think tags and invoke blocks, ErnieRewriter;
