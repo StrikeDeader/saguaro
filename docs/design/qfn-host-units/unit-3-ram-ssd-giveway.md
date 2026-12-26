@@ -22,7 +22,7 @@ card. Nothing lost or slower on the RULES targets.
   `--ple-io auto` decision stays engine-side until Unit 4.
 - Give-way: VRAM elastic (:14780), foreign pressure (:16107,
   `core/vram_giveway.hpp`, `core/ram_giveback_policy.hpp`) → `Model::give_way`
-  / `take_back` (`include/saguaro/model/model.hpp:529,560`), wired through
+  / `take_back` (`include/saguaro/model/model.hpp:529-530`), wired through
   `app/model_host/host_plan.hpp:434,468`'s existing seat. The engine releases
   expert-cache slots and slot budget; the host calls, the engine never
   self-evicts on foreign pressure.
