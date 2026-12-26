@@ -854,6 +854,26 @@ def all_text(a, prev: dict, pv: Preview) -> None:
             if about:
                 print(f"     {about}")
 
+    # the tree (D-068): every tree family's full menu text for this PC - the front list with the recommendation
+    # marked, then one branch per maker (PLAN item 1; item 3's hold point reads this)
+    pc = {"vram_gb": sum(g.get("vram_gb", 0) for g in cards), "ram_gb": ram}
+    print()
+    print("=" * 72)
+    print("The tree (D-068): every file of every maker, the way the setup offers it - the front list with the")
+    print("recommendation marked (*), then one branch per maker.  --quant names any leaf directly.")
+    print("=" * 72)
+    for family in ("glm", "deepseek", "minimax", "qfn", "qwen4", "ik2", "glimmer", "nemochonk"):
+        ids = ("ds4-1017", "ds4-1214") if family == "deepseek" else (maya.tree_model_id(a, family),)
+        for model_id in ids:
+            if not model_id:
+                continue
+            try:
+                print()
+                print(maya.QT.menu_text(model_id, pc, getattr(a, "backend", None) or "cuda",
+                                        rec=maya.tree_rec(a, model_id, pc)))
+            except Exception as e:  # noqa: BLE001 - a tree this PC cannot read: said, not fatal
+                print(f"  ({model_id}: no tree text on this PC - {e})", file=sys.stderr)
+
 
 def _cards_for(backend: str) -> list:
     maya = _maya()

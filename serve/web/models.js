@@ -844,9 +844,13 @@ function watchPull() {
   }, 2000);
 }
 
-async function startPull(c) {
+async function startPull(c, leaf) {
+  // a flat row pulls by its id; a tree leaf pulls by its spec (the setup's --model name + --quant <leaf>, the
+  // setup's own routing) - the pull's id is "<lowercased model>:<leaf>" (the server lowercases the family name
+  // before building it), what the progress below matches on
+  const body = leaf && c.quant ? {model: c.model, quant: leaf, detach: true} : {model: c.id, detach: true};
   try {
-    const out = await api("api/pull", {method: "POST", body: {model: c.id, detach: true}});
+    const out = await api("api/pull", {method: "POST", body});
     MS.cat.pull = out.pull;
   } catch (e) {
     toast("error", "The download did not start", e.message, 8000);
@@ -872,9 +876,17 @@ export function needsLine(m) {
 }
 function Download() {
   const C = MS.cat, p = C && C.pull, busy = pulling(p);
+  const bar = (name, mine) => {
+    if (!mine) return null;
+    const pct = p.percent != null ? p.percent : null;
+    return html`<div class="mdl-dl__bar" role=${busy ? "progressbar" : "alert"} aria-valuemin="0" aria-valuemax="100" aria-valuenow=${pct == null ? undefined : pct}
+        aria-label=${`Downloading ${name}`}><i style=${`width:${pct == null ? 4 : pct}%`}></i></div>
+      <span class="mdl-dl__txt">${p.state === "error" ? `It stopped: ${p.error}`
+        : p.total ? `${bytes(p.completed)} of ${bytes(p.total)}${pct != null ? ` (${pct}%)` : ""}${p.bytes_per_s ? ` · ${fmt(p.bytes_per_s / 1e6, 0)} MB/s` : ""}`
+        : p.message || "The setup is starting…"}</span>`;
+  };
   const row = (c) => {
     const mine = p && p.model === c.id && (busy || p.state === "error");
-    const pct = mine && p.percent != null ? p.percent : null;
     return html`<div class="mdl-dl" key=${c.id}>
       <span class="mdl-dl__name"><b>${c.name}${c.recommended && !c.installed ? html` <span class="pill pill--accent">Recommended for this PC</span>` : null}</b>
         <span>${c.size_gb ? `about ${fmt(c.size_gb, 0)} GB` : "size shown when it starts"}</span>
@@ -882,17 +894,39 @@ function Download() {
       ${c.installed ? html`<span class="pill pill--accent">Installed</span>`
         : mine && busy ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${cancelPull}>Cancel</button>`
         : html`<button type="button" class="btn btn--secondary btn--sm" disabled=${busy} onClick=${() => startPull(c)}><${Icon} name="download" sm/>Download</button>`}
-      ${mine ? html`<div class="mdl-dl__bar" role=${busy ? "progressbar" : "alert"} aria-valuemin="0" aria-valuemax="100" aria-valuenow=${pct == null ? undefined : pct}
-          aria-label=${`Downloading ${c.name}`}><i style=${`width:${pct == null ? 4 : pct}%`}></i></div>
-        <span class="mdl-dl__txt">${p.state === "error" ? `It stopped: ${p.error}`
-          : p.total ? `${bytes(p.completed)} of ${bytes(p.total)}${pct != null ? ` (${pct}%)` : ""}${p.bytes_per_s ? ` · ${fmt(p.bytes_per_s / 1e6, 0)} MB/s` : ""}`
-          : p.message || "The setup is starting…"}</span>` : null}
+      ${bar(c.name, mine)}
     </div>`;
   };
+  // the file trees (GET /api/catalog's "trees"): every file the catalog publishes for each model - the setup's
+  // picks first (the * is the recommendation for this PC), then every file of every quant maker.  A leaf the
+  // engine cannot run here ("not supported yet") is listed, not offered; a leaf the setup does not pack as a
+  // pack downloads with its companions and the setup says plainly its pack / config wiring is an open item.
+  const leafKey = (f) => `${String(f.pull.model).toLowerCase()}:${f.leaf}`;
+  const leafRow = (f, t) => {
+    const mine = p && f.pull && p.model === leafKey(f) && (busy || p.state === "error");
+    const state = f.state ? ` - ${f.state}${f.why ? ` (${f.why})` : ""}` : (f.note ? ` - ${f.note}` : "");
+    return html`<div class="mdl-dl" key=${f.leaf}>
+      <span class="mdl-dl__name"><b>${f.shown}${f.leaf === t.rec ? " *" : ""}</b>
+        <span>${f.gb ? `about ${fmt(f.gb, 0)} GB` : "size shown when it starts"}${state}</span></span>
+      ${mine && busy ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${cancelPull}>Cancel</button>`
+        : f.pull ? html`<button type="button" class="btn btn--secondary btn--sm" disabled=${busy} onClick=${() => startPull(f.pull, f.leaf)}><${Icon} name="download" sm/>Download</button>`
+        : html`<span class="pill">not offered here</span>`}
+      ${bar(f.shown, mine)}
+    </div>`;
+  };
+  const tree = (t) => html`<div class="mdl-tree" key=${t.id}>
+    <b>${t.name} - every file</b>
+    <span>The catalog's files for ${t.name}: the setup's picks first${t.rec ? " (* the recommendation for this PC)" : ""}, then every file of every quant maker, under its own maker.</span>
+    ${t.front.map((f) => leafRow(f, t))}
+    ${t.branches.map((b) => html`<details class="mdl-tree__branch" key=${b.maker}><summary>${b.maker} (${b.files.length} file${b.files.length === 1 ? "" : "s"})</summary>
+      ${b.files.map((f) => leafRow(f, t))}</details>`)}
+  </div>`;
   return html`<section class="card mdl-add" aria-label="Download a model">
     <b>Download a model</b>
     <span>The setup's own download: it resumes where it stopped, checks every file's sha256, then builds the pack and writes the model's config, which appears in the list.</span>
-    ${MS.catErr ? html`<div class="mdl-warn mdl-warn--err" role="alert">${MS.catErr}</div>` : !C ? html`<span role="status">Reading the catalog…</span>` : C.models.map(row)}
+    ${MS.catErr ? html`<div class="mdl-warn mdl-warn--err" role="alert">${MS.catErr}</div>`
+      : !C ? html`<span role="status">Reading the catalog…</span>`
+      : html`${C.models.map(row)}${(C.trees || []).map(tree)}`}
   </section>`;
 }
 

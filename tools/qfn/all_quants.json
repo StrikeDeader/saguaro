@@ -20,15 +20,20 @@
  "quants": {
   "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF:IQ1_M": {
    "repo": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF",
-   "revision": "9f47b00b7e93105076cd26ec6bb67c5c2db96d04",
-   "date": "2026-12-22",
+   "revision": "5348543e0147355ac9cbcb031184a3546350988e",
+   "date": "2026-12-25",
+   "newer": {
+    "revision": "9f47b00b7e93105076cd26ec6bb67c5c2db96d04",
+    "tested": false,
+    "why": "the hub's newer publish (same shard names and sizes, different bytes in shard 1); only 5348543e has been tested here, so the pin stays on the tested one until the manager verifies the newer file on a card and moves both pins together (REVIEW-RESULT 12-25, manager decision 1)"
+   },
    "license": "apache-2.0",
    "publisher": "ISTA-DASLab",
    "gb": 58.41,
    "files": {
     "IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf": [
      29608446496,
-     "bfa3644db4adfff072fc946c20994f2909d2cf89879d83f80a4c811d4016c211"
+     "e11083ba855e7666b48ea3f2db6a9c3a20c18751a012cc24f948de91b7087fad"
     ],
     "IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00002-of-00002.gguf": [
      28800138432,

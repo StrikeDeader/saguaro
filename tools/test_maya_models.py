@@ -46,8 +46,11 @@ class ModelChoice(unittest.TestCase):
     def test_new_setup_offers_the_maya_quants(self):
         kind, quant, text = self.choose({})
         self.assertEqual((kind, quant), ("download", "Maya-S-v2-IQ2_XXS"))
-        for q in ("GLM-5.3 · Maya-S:", "GLM-5.3 · Maya-S24:", "GLM-5.3 · Maya-M:", "GLM-5.3 · Maya-M-Derisked:",
-                  "GLM-5.3 · Maya-L:"):   # (the model first, the tier: maya_quants)
+        # (the tree (D-068) is the model question: the curated picks with the recommendation for this PC marked,
+        #  and every quant maker's branch - the Maya quants are offered there, unchanged)
+        self.assertIn("Maya-S v2 (IQ2_XXS) *", text)
+        self.assertIn("recommended for this PC", text)
+        for q in ("Maya (6 files)", "turboderp (3 files)", "unsloth (12 files)"):
             self.assertIn(q, text)
         self.assertNotIn("UD-IQ", text)   # (unsloth's UD ladder stays off the setup's screen until part B passes:
         #  families/glm.py's UNLISTED, PLAN-glm-unsloth-prep A4 - the review's nit 4's direct pin)
@@ -82,12 +85,10 @@ class ModelChoice(unittest.TestCase):
         self.assertEqual(maya.MODELS_BY_HAND, ("EXL3-sc_4.10bpw",))
         self.assertIn("EXL3-sc_4.10bpw", maya.MODELS)
         kind, quant, text = self.choose({})
-        self.assertNotIn("sc_4.10", text)
-        self.assertIn("GLM-5.3 · EXL3-4.05bpw: download", text)                # (the other EXL3 quants are still listed)
-        self.assertIn("GLM-5.3 · EXL3-3.05bpw: download", text)
+        self.assertNotIn("sc_4.10", text)                                      # (not among the curated picks)
+        self.assertIn("turboderp (3 files)", text)                             # (the maker's branch: the EXL3 quants, offered)
         kind, quant, text = self.choose({"quant": "EXL3-sc_4.10bpw"})
-        self.assertEqual((kind, quant), ("download", "EXL3-sc_4.10bpw"))
-        self.assertIn("GLM-5.3 · EXL3-sc_4.10bpw: download 167.8 GB from Hugging Face", text)
+        self.assertEqual((kind, quant), ("download", "EXL3-sc_4.10bpw"))       # (the setup before's file, kept - as the flow's menu kept it)
         self.assertNotIn("EXL3-sc_4.10bpw: download 167.8 GB from Hugging Face   (experimental)", text)   # (v1.1.53)
         args = SimpleNamespace(gguf_dir=None, model="EXL3-sc_4.10bpw", yes=True)   # (by hand: no question at all)
         self.assertEqual(maya.choose_model(args, Path("/m"), {}), ("download", "EXL3-sc_4.10bpw"))
@@ -456,6 +457,7 @@ class Exl3Download(unittest.TestCase):
         args = SimpleNamespace(gguf_dir=None, model=None, yes=True, backend=backend)
         lines = []
         with tempfile.TemporaryDirectory() as d, patch.object(maya.S, "gpus", return_value=[{"vram_gb": 16.0}]), \
+                patch.object(maya, "mem_gb", return_value=(251.0, 240.0)), \
                 patch.object(maya, "say", side_effect=lambda *a: lines.append(" ".join(map(str, a)))):
             quant = maya.choose_model(args, Path(d), {})[1]
         return quant, "\n".join(lines)
@@ -464,8 +466,10 @@ class Exl3Download(unittest.TestCase):
         for win in (False, True):   # Linux and Windows alike
             with patch.object(maya, "WIN", win):
                 quant, text = self.offered("cuda")
-            self.assertIn(f"{self.Q}: download {self.GB} GB from Hugging Face", text)
-            self.assertNotIn(f"{self.Q}: download {self.GB} GB from Hugging Face   (experimental)", text)   # (v1.1.53)
+            # (the tree (D-068): the maker's branch is on the front list - its EXL3 files are offered there,
+            #  smallest to largest inside - and the recommendation for this PC is never an EXL3 quant)
+            self.assertIn("turboderp (", text)
+            self.assertNotIn("(experimental)", text)                         # (v1.1.53)
             self.assertNotEqual(quant, self.Q)
 
     def test_every_file_of_the_branch_with_size_and_hash(self):

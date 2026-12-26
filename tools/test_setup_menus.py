@@ -153,11 +153,28 @@ class TestNemochonkMenu(MenuCase):
         self.script("more published files", "UD-Q8_K_XL")
         got = maya.choose_nemochonk_pack(fake_args(), {}, "nano", SMALL)
         self.assertEqual(got, "ud_q8_k_xl")
-        self.assertEqual(self.screens[0], ["Q2_K", "MXFP4", "more published files"])
-        self.assertEqual(self.screens[1], ["UD-Q2_K_XL", "UD-Q3_K_XL", "UD-Q8_K_XL"])
+        self.assertEqual(self.screens[0], ["Q2_K", "MXFP4", "more published files", "all files"])
+        self.assertEqual(self.screens[1], ["UD-Q2_K_XL", "UD-Q3_K_XL", "UD-Q8_K_XL", "all files"])
         self.assertTrue(any("bigger than this PC's memory" in w for w in self.warns), self.warns)
         self.assertTrue(self.asks)
         self.assertEqual(self.asks[0][1], "n")                          # (the confirm's default is "n": back to the menu)
+
+    def test_all_files_opens_the_tree_for_the_covered_geometry(self):
+        # (REVIEW-RESULT F1 / manager decision 3: the tree goes under the packs as "all files" - the curated
+        #  picks, this PC's recommendation first and marked; a pack the tree offers comes back as the menu's
+        #  own answer, through its size warning + confirm)
+        self.script("all files")
+        got = maya.choose_nemochonk_pack(fake_args(), {}, "nano", BIG)
+        self.assertEqual(got, "q2_k")                            # (the tree's rec - the first screen's default)
+        self.assertTrue(self.screens[1][0].endswith(" *"), self.screens[1])   # (the recommendation, marked)
+
+    def test_flash_keeps_the_flat_menu(self):
+        # (the tree's catalog is Nano's - its files' names carry the geometry; Flash must never show Nano's
+        #  files under it, offered or not)
+        self.script("q2_k")
+        got = maya.choose_nemochonk_pack(fake_args(), {}, "flash", BIG)
+        self.assertEqual(got, "q2_k")
+        self.assertNotIn("all files", self.screens[0])
 
     def test_a_pack_that_fits_takes_no_confirm(self):
         self.script("MXFP4")
@@ -177,7 +194,7 @@ class TestNemochonkMenu(MenuCase):
         self.script()
         got = maya.choose_nemochonk_pack(fake_args(), {"installer": {"quant": "q2_k"}}, "nano", BIG)
         self.assertEqual(got, "q2_k")
-        self.assertEqual(self.screens, [["Q2_K", "MXFP4", "more published files"]])   # (q2_k is the default row)
+        self.assertEqual(self.screens, [["Q2_K", "MXFP4", "more published files", "all files"]])   # (q2_k is the default row)
 
     def test_the_rows_carry_the_sizes_and_the_fit_line(self):
         self.script()
@@ -199,7 +216,31 @@ class TestGlimmerMenu(MenuCase):
         self.script()
         got = maya.choose_glimmer_pack(fake_args(), {}, BIG)
         self.assertEqual(got, "int4_q4_k")                               # (the default: Meta's INT4 Q4_K)
-        self.assertEqual(self.screens[0], ["INT4 Q4_K", "UD-Q5_K_M", "Q8_0", "more published files"])
+        self.assertEqual(self.screens[0], ["INT4 Q4_K", "UD-Q5_K_M", "Q8_0", "more published files", "all files"])
+
+    def test_all_files_opens_the_tree(self):
+        # (REVIEW-RESULT F1 / manager decision 3: the tree goes under the packs as "all files" - every file of
+        #  every quant maker, this PC's recommendation first and marked; a pack the tree offers comes back as
+        #  the menu's own answer, through its size warning + confirm)
+        self.script("all files")
+        got = maya.choose_glimmer_pack(fake_args(), {}, BIG)
+        self.assertEqual(got, "int4_q4_k")                       # (the tree's rec - the setup's default)
+        self.assertTrue(self.screens[1][0].endswith(" *"), self.screens[1])   # (the recommendation, marked)
+
+    def test_a_catalog_file_from_the_tree_ends_the_setup_with_the_open_item(self):
+        # (item 4's path: a file the setup does not pack as a pack - UD-IQ4_XS, released from held by F2 - is
+        #  taken with its companions and the setup ends with the open-item note; tree_route, under --preview
+        #  the download is said, never done)
+        self.script("all files", "UD-IQ4_XS")
+        ended = []
+        orig = maya.tree_leaf_take
+        maya.tree_leaf_take = lambda a, model_id, leaf, why: ended.append((model_id, leaf))
+        try:
+            with self.assertRaises(SystemExit):
+                maya.choose_glimmer_pack(fake_args(), {}, BIG)
+        finally:
+            maya.tree_leaf_take = orig
+        self.assertEqual(ended, [("glimmer", "unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-IQ4_XS")])
 
     def test_the_setup_before_s_pack_is_kept_as_the_default(self):
         self.script()

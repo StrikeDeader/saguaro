@@ -1295,20 +1295,35 @@ class TheRecommendation(unittest.TestCase):
         self.assertEqual(maya.family_fit([self.xt(), self.xt(1)], 96.0, "hip"), "glm")
 
     def test_the_quant_menu_recommends_and_defaults_to_the_largest_that_runs(self):
+        # (the tree's surface - PLAN item 1: the curated picks, this PC's recommendation first and marked.  The
+        # mark is qfn_recommended_quant, choose_qfn_quant's own rule, read through tree_rec: the thin PC's rec is
+        # the Coder IQ1_M - the aliased leaf the flow downloads by its own key - and a PC that runs none of them
+        # is refused with the fit's reason, as before.)
         got = {}
 
         def ask(title, intro, rows, default, yes, *x):
             got.update(rows=rows, default=default)
             return default
         g8 = [self.nv(name="GeForce GTX 1660", gb=8.0)]
-        with patch.object(maya, "choose", ask):
-            self.assertEqual(maya.choose_qfn_quant(args(qfn_quant=None), {}, g8, 14.5), Q.GSQ_CODER_IQ1_M)
-            self.assertEqual([r[0] for r in got["rows"] if r[1] == "recommended"],
-                             [Q.shown("qfn", Q.GSQ_CODER_IQ1_M, maya.qfn_entry(Q.GSQ_CODER_IQ1_M)["download_gb"])])
-            self.assertEqual(maya.choose_qfn_quant(args(qfn_quant=None), {}, [self.nv()], 251.0), "ud-q4_k_xl")
-            self.assertIn("recommended", [r[1] for r in got["rows"] if "UD-Q4_K_XL" in r[0]])
-            out = refusal(lambda: maya.choose_qfn_quant(args(qfn_quant=None), {}, g8, 13.0))   # (nothing fits:
-            self.assertIn("cannot run", out)                                        #  the default is refused as before)
+        oc, ob = maya.choose, maya.menu_budget_bytes
+        maya.menu_budget_bytes = lambda p: 1e13               # (isolate the size question: the pick is offered)
+        try:
+            with patch.object(maya, "choose", ask):
+                # (backend="cuda": the tree's rec reads qfn_recommended_quant, the flow's rule over these cards
+                #  AND this PC's backend - an NVIDIA card under a hip backend prices to nothing, as it should)
+                self.assertEqual(maya.choose_qfn_quant(args(qfn_quant=None, backend="cuda"), {}, g8, 14.5),
+                                 Q.GSQ_CODER_IQ1_M)
+                self.assertEqual(got["rows"][got["default"]][1], "recommended for this PC")
+                self.assertIn("IQ1_M", got["rows"][got["default"]][0])   # (the Coder IQ1_M, marked, taken first)
+                self.assertEqual(maya.choose_qfn_quant(args(qfn_quant=None, backend="cuda"), {}, [self.nv()], 251.0),
+                                 "ud-q4_k_xl")
+                self.assertEqual(got["rows"][got["default"]][1], "recommended for this PC")
+                self.assertIn("UD-Q4_K_XL", got["rows"][got["default"]][0])
+                out = refusal(lambda: maya.choose_qfn_quant(args(qfn_quant=None, backend="cuda"), {}, g8, 13.0))
+                self.assertIn("cannot run", out)                                        # (nothing fits: the pick
+                #  is refused with the fit's own reason, as before)
+        finally:
+            maya.choose, maya.menu_budget_bytes = oc, ob
 
     def test_the_model_question_renames_the_quant_on_the_reason_line(self):
         got = {}

@@ -299,6 +299,54 @@ class Pull(Api):
         self.assertEqual(cmd[cmd.index("--models-dir") + 1], "/m")
         self.assertEqual(cmd[cmd.index("--backend") + 1], "hip")
 
+    def test_catalog_carries_the_trees(self):
+        s, b = self.req("GET", "/api/catalog")
+        self.assertEqual(s, 200)
+        trees = {t["id"]: t for t in b["trees"]}
+        self.assertEqual(len(trees), 9)
+        for t in trees.values():
+            self.assertTrue(t["name"] and t["front"] and t["branches"], t["id"])
+            for f in t["front"] + [f for br in t["branches"] for f in br["files"]]:
+                self.assertIn(f["kind"], ("own", "alias", "catalog"))
+                if f["selectable"]:
+                    self.assertEqual(f["pull"]["quant"], f["leaf"], t["id"])
+                else:
+                    self.assertIsNone(f["pull"], f"{t['id']}: {f['leaf']}")   # a file the engine cannot run is listed, not offered
+        # a state the page shows verbatim: glimmer's ISTA GSQ builds carry IQ1_M, which the kernel lacks
+        ista = [f for br in trees["glimmer"]["branches"] if br["maker"] == "ISTA-DASLab" for f in br["files"]]
+        self.assertTrue(any(not f["selectable"] and "IQ1_M" in (f["why"] or "") for f in ista), ista)
+
+    def test_a_tree_leaf_pulls_by_model_and_quant(self):
+        self.hook()
+        s, body = self.req("POST", "/api/pull", {"model": "qwen4", "quant": "ud-q4_k_xl", "stream": False})
+        self.assertEqual(s, 200, body)
+        self.assertEqual(self.svc.pull_slot().current.id, "qwen4:ud-q4_k_xl")
+
+    def test_a_mixed_case_family_pulls_by_a_lowercase_model_part(self):
+        # F3: the server lowercases the family name into the pull id ("<model>:<leaf>", model_pull._tree_leaf),
+        # while the page's spec carries the original-case model (TREE_PULL_MODELS: Muse-Glimmer-1.5-30B); the
+        # page's match key lowercases its model part the same way (models.js leafKey) - pin both sides' id here.
+        self.hook()
+        _s, b = self.req("GET", "/api/catalog")
+        glimmer = next(t for t in b["trees"] if t["id"] == "glimmer")
+        leaf = next(f for f in glimmer["front"] + [f for br in glimmer["branches"] for f in br["files"]]
+                    if f["selectable"])
+        self.assertNotEqual(leaf["pull"]["model"], leaf["pull"]["model"].lower())  # (a mixed-case family)
+        s, body = self.req("POST", "/api/pull", {"model": leaf["pull"]["model"], "quant": leaf["leaf"],
+                                                 "stream": False})
+        self.assertEqual(s, 200, body)
+        pull = self.svc.pull_slot().current
+        self.assertEqual(pull.id, f"{leaf['pull']['model'].lower()}:{leaf['leaf']}")
+        self.assertEqual(pull.snapshot()["model"], pull.id)
+
+    def test_a_leaf_the_engine_cannot_run_is_refused(self):
+        self.hook()
+        s, body = self.req("POST", "/api/pull",
+                           {"model": "muse-glimmer-1.5-30b", "stream": False,
+                            "quant": "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF:IQ2_S"})
+        self.assertEqual(s, 400, body)
+        self.assertIn("IQ1_M", body["error"]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

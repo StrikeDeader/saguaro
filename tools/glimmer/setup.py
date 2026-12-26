@@ -9,13 +9,15 @@ UD-Q5_K_M and ggml-org's Q8_0, and beside them Q4_K_M, UD-Q5_K_XL and UD-Q6_K_XL
 (first_screen() / more_packs() below) - each pack the model file + the DFlash-2 drafter - and the default pack
 also the model's own mmproj, so it serves pictures and video (gl-pictures-141 step 4: the reader the tower runs
 in is compiled by saguaro.py's compile_vision_glimmer, and host_config() names the mmproj and the reader in the
-host's config; the other packs stay the model + the drafter, text only).  Files the engine's supported() still
-cannot read (the remaining IQ2..IQ3 / Q2_K_XL / Q3_K_XL files - the 12-22 record of the group's types includes
-IQ2_XS / IQ1_S / MXFP4, which supported() still lacks; the per-file headers are not on record in the worktree),
-the NVFP4 files (Blackwell-only) and the other repos' mmprojs sit in the catalog's "held_types": held() below
-reads them, and neither packs() nor importable() offers them - the pins wait on record.  nc-gl-quant-types merged (12-23,
-PLAN-int-14w.md): supported() now carries IQ2_XXS / IQ3_XXS / IQ3_S / IQ2_S / IQ4_XS / BF16, and the BF16 files
-and UD-IQ4_XS left the hold into "others" - importable as published, the menu unchanged.  The engine is the model host (saguaro-model:
+host's config; the other packs stay the model + the drafter, text only).  Files the engine cannot read - the
+NVFP4 files (Blackwell-only, their type not in supported()) and the other repos' mmprojs - sit in the catalog's
+"held_types": held() below reads them, and neither packs() nor importable() offers them - the pins wait on record.  The verdict is
+the runtime's, not a list (REVIEW-RESULT F2): tools/glimmer/supported.py reads it from the tree's own headers
+(gguf_reader.hpp's type table + glimmer_linear.hpp's supported() - the loader's gate - cross-checked against
+the compiled supported() with a CPU-only probe), and holds both published lists (held_types and
+all_quants.json's runs) to it; the IQ2 / Q2_K_XL / Q3_K_XL files nc-gl-quant-types made readable came
+out of held_types: the catalog carries them with runs yes and the tree
+offers them as files.  The engine is the model host (saguaro-model:
 GL1.1's Model on the 1.4 runtime, the family registered in it as NemoChonk is) - host_config() below is the
 config it serves; the fit is the host's `--plan` (the family's placement, ENGINE below), the figures here are
 the plan's pre-engine ones (ref/PLAN-glimmer.md §§3/6).  The family is registered (families/glimmer.py, the
@@ -134,22 +136,22 @@ def more_packs() -> list:
 
 def held() -> dict:
     """The catalog's \"held_types\" - files the engine cannot read in this release, per repo: {repo-id:
-    {\"repo\", \"revision\", \"files\": {path: [size, sha256]}}}.  The remaining IQ2..IQ3 / Q2_K_XL / Q3_K_XL
-    files (the 12-22 record of the group's types includes IQ2_XS 17 / IQ1_S 19 / MXFP4 39, which glimmer_linear.hpp's
-    supported() still lacks; nc-gl-quant-types merged 12-23 and carried IQ2_XXS / IQ3_XXS / IQ3_S / IQ2_S / IQ4_XS /
-    BF16 - the BF16 files and UD-IQ4_XS left the hold into others()), the NVFP4 files (Blackwell-only) and the
-    other repos' mmprojs (the packs that would draw them stay text only; the default pack's own mmproj left the
-    hold in gl-pictures-141 step 4): neither offered nor importable; the pins stay on record for their
-    return."""
+    {"repo", "revision", "files": {path: [size, sha256]}}}.  The NVFP4 files (their type is not in
+    glimmer_linear.hpp's supported(); Blackwell FP4 tensor cores only) and the other repos' mmprojs
+    (text only - a scope hold; the default pack's own mmproj left the hold in gl-pictures-141 step 4):
+    neither offered nor importable; the pins stay on record.  What sits here is the runtime's verdict, not a
+    stale list (REVIEW-RESULT F2): tools/glimmer/supported.py derives it from the tree's own headers and its
+    test holds this list to it - the IQ2 / Q2_K_XL / Q3_K_XL files nc-gl-quant-types made readable came out."""
     return {k: v for k, v in catalog().get("held_types", {}).items() if not k.startswith("_")}
 
 
 def others() -> dict:
     """The catalog's \"others\" - the published files importable as published (Q5), per repo:
-    {repo-id: {\"repo\", \"revision\", \"license\", \"files\": {path: [size, sha256]}}}.  Only files the engine's
-    supported() reads are importable (PLAN-nc-gl-quant-menu.md: docs/models/glimmer.md must not call importable
-    files that supported() refuses) - the held files sit in held_types().  Saguaro makes none of them and
-    re-quantizes none; --import-model matches a local copy by size and sha256 (importable below)."""
+    {repo-id: {\"repo\", \"revision\", \"license\", \"files\": {path: [size, sha256]}}}.  Only files the engine
+    reads are importable (PLAN-nc-gl-quant-menu.md: docs/models/glimmer.md must not call importable files the
+    engine refuses) - the verdict is the runtime's (tools/glimmer/supported.py, REVIEW-RESULT F2), and the held
+    files sit in held_types().  Saguaro makes none of them and re-quantizes none; --import-model matches a local
+    copy by size and sha256 (importable below)."""
     return {k: v for k, v in catalog()["others"].items() if not k.startswith("_")}
 
 
@@ -170,10 +172,9 @@ def drafter_gb(pack_name: str) -> float:
 def importable() -> list:
     """Every published GGUF file --import-model can match a local copy against (Q5: importable as published,
     never re-quantized): every pack's files and every ggml-org / unsloth \"others\" file - only files the
-    engine's supported() reads (the held files are not importable; nc-gl-quant-types merged 12-23 and returned
-    the BF16 files and UD-IQ4_XS from the hold into others()), each
-    {\"name\", \"size\", \"sha256\", \"repo\", \"revision\"}.  The gate holds any file not pinned() - an unpinned
-    one is never matched or offered."""
+    engine reads (the verdict is the runtime's, tools/glimmer/supported.py, REVIEW-RESULT F2; the held files -
+    NVFP4 and mmproj - are not importable), each {\"name\", \"size\", \"sha256\", \"repo\", \"revision\"}.  The
+    gate holds any file not pinned() - an unpinned one is never matched or offered."""
     keys = ("name", "size", "sha256", "repo", "revision")
     out = [{k: e[k] for k in keys} for p in packs().values() for e in p["files"] if pinned(e)]
     for o in others().values():
