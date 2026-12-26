@@ -209,6 +209,28 @@ class ElasticVision(unittest.TestCase):
         self.assertGreater(svc.last_image_at, 0.0)
         self.assertEqual(svc.fifo._used, 0)                     # the turn was given back with the encode
 
+    def test_the_engine_gets_the_pictures_keys(self):
+        svc, _ = self.make(lend=True)
+        name = "0123456789abcdef0123456789abcdef.sve"
+        svc.vision.rows = svc.vision.rows.rename(svc.vision.dir / name)
+        seen = []
+        def generate(ids, max_new, sampling, cancel, embeddings=None):
+            seen.append((sampling.get("strata_img_keys"), embeddings))
+            yield from ()
+        svc.engine.generate = generate
+        ids = self.picture(svc)[0]
+        path = svc.embeddings.path
+        list(svc.run(ids, False, None, 4, {"strata_img_keys": ["dead"]}, threading.Event()))
+        self.assertEqual(seen, [(["0123456789abcdef"], path)])  # (ours, not what a client put there)
+        self.assertEqual(svc.picture_keys, {})
+        svc.embeddings.path = None
+        list(svc.run([1, 2], False, None, 4, {"strata_img_keys": ["dead"]}, threading.Event()))
+        self.assertIsNone(seen[1][1])
+        # an encoder that names its files another way: the engine hashes the rows itself
+        svc.vision.rows = svc.vision.rows.rename(svc.vision.dir / "img.sve")
+        self.picture(svc)
+        self.assertEqual(svc.picture_keys, {})
+
     def test_idle_stops_the_encoder_and_gives_the_vram_back(self):
         svc, log = self.make()
         self.picture(svc)
