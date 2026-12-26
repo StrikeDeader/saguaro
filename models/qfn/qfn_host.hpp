@@ -1,0 +1,41 @@
+// models/qfn/qfn_host.hpp - what QfnModel needs from the engine, as an interface: the GPU build registers the engine
+// (qfn_host_engine.cpp), the CPU tests a fake, any other build nothing (bind() then refuses by name).
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace saguaro::model::qfn {
+
+class HostEngine {
+public:
+    virtual ~HostEngine() = default;
+    // The whole load (QfnEngine::load over `args`, args[0] the program) and the verify window's init.
+    virtual bool load(const std::vector<std::string>& args, std::string& err) = 0;
+    virtual int64_t vocab() const = 0;
+    virtual int max_window() const = 0;                 // the most tokens one window() takes
+    virtual bool reset(std::string& err) = 0;           // the session back to an empty conversation
+    // Tokens [0, n) at pos0.. through one verify window, all of them kept.
+    virtual bool window(const int32_t* tokens, int n, int64_t pos0, std::string& err) = 0;
+    // Row t's logits of the last window, vocab() floats into `dst`, complete on return.
+    virtual bool logits(int t, float* dst, bool on_device, std::string& err) = 0;
+};
+
+using HostEngineFactory = std::unique_ptr<HostEngine> (*)();
+void set_host_engine(HostEngineFactory make);           // the program's entry, once, before the first bind()
+HostEngineFactory host_engine();
+
+// SAGUARO_QFN_HOST=1: bind() loads the engine.  Off by default.
+bool host_switch_on();
+
+inline constexpr int kHostWindow = 4;                   // the widest window the host seat asks for
+
+// The engine's arguments for one greedy chat on one card, from the model config the engine is served with today
+// (SAGUARO_QFN_HOST_CONFIG: its "args" hold the pack folder and the expert profile, which a GGUF path does not give).
+// `state_bytes`: what the host's own state parts take on the card, kept out of the expert cache.
+bool host_args(const std::string& config_text, const std::string& pack, int64_t max_context, uint64_t state_bytes,
+               std::vector<std::string>& out, std::string& err);
+
+}  // namespace saguaro::model::qfn

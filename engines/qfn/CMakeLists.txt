@@ -1541,6 +1541,16 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # is directory-scoped at the top of this file (line 41)
   target_include_directories(strata PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/conv/include")
   target_link_libraries(strata PRIVATE strata_obs strata_config strata_conv strata_platform strata_engine strata_prefill strata_spec strata_turbo strata_sched strata_model strata_mem strata_exec strata_serve ${_strata_gpu_runtime_target})
+  # the engine for the model host (SAGUARO_QFN_HOST): the program's sources without main(), as a library
+  if(SAGUARO_QFN_HOST)
+    set(_qfn_host_sources ${SAGUARO_QFN_SRC_PROGRAM})
+    list(REMOVE_ITEM _qfn_host_sources src/program/generate.cpp)
+    add_library(saguaro_qfn_host STATIC EXCLUDE_FROM_ALL ../../models/qfn/qfn_host_engine.cpp ${_qfn_host_sources})
+    get_target_property(_qfn_program_dirs strata INCLUDE_DIRECTORIES)
+    target_include_directories(saguaro_qfn_host PRIVATE ${_qfn_program_dirs})
+    get_target_property(_qfn_program_libs strata LINK_LIBRARIES)
+    target_link_libraries(saguaro_qfn_host PUBLIC ${_qfn_program_libs})
+  endif()
   if(WIN32 AND SAGUARO_ENABLE_HIP)
     # 0.2.1.2: the ROCm math libraries live in <package>\rocm\bin, which is on PATH only when the launcher starts the engine; load them on first
     # use (main() adds that folder to the DLL search first) so `strata.exe --version` works from the package folder.  amdhip64_7.dll and the

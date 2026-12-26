@@ -31,7 +31,7 @@ alone, today's path still the default:
 | 1c (moved) | `:5179-6477` (1,299) | `load_sessions()`: the session carve, the batch slots, the drafters, the native head |
 | 1d (moved) | `:6478-7911` (1,434) | `load_tiers()`: the expert sources, the CPU pool, the expert cache's sizing |
 | 1e-1 (moved) | `:7912-9132` (1,221) | `load_graphs()`: the expert fill, the hit path, the graph capture, the token path |
-| 1e-2 (open) | no span | behaviour, behind the switch: the spec's weights sized from the table, `CudaStep::window_init`, `bind()`, `decode()` |
+| 1e-2 (written, not run on a card) | no span | behaviour, behind the switch: the spec's weights sized from the GGUF header, the load's helpers in `load_helpers.cpp`, `bind()`, `prefill()` in short windows, `decode()` |
 
 1e is split because moving and changing code do not share a commit: 1e-1 is extraction, 1e-2 is the behaviour below.
 
@@ -55,6 +55,31 @@ lines; split further before starting, and name the new split here.
   `saguaro-qfn --serve` + `LegacyDriver` as the default. One log line at load
   says it is on.
 
+### As built (1e-2)
+
+- Build: `-DSAGUARO_QFN=ON -DSAGUARO_QFN_HOST=ON` links the engine into `saguaro-model` (off by default: every
+  `saguaro-model` build would compile the QFN engine). Run: `SAGUARO_QFN_HOST=1` and
+  `SAGUARO_QFN_HOST_CONFIG=<the model's config>`: its args name the pack folder and the expert profile, which the
+  host's `--pack <gguf>` does not. The config's `env` must be set for the process, as the server does for `saguaro-qfn`.
+- `models/qfn/qfn_host.hpp` is the interface between `QfnModel` (CPU code, tested with a fake engine) and the engine
+  (`qfn_host_engine.cpp`: `QfnEngine::load()`, `CudaStep`, a `Verifier` of 4 rows).
+- `prefill()` does not refuse, unlike the text above: the host reads every prompt through it. It reads through the
+  decode windows, 4 tokens each. That is right for short prompts only; the prompt pipe is still Unit 2.
+- One conversation, held in the engine's own `SessionState`. It goes on from its own end or a new one starts at 0; any
+  other position is refused by name. So a second turn that needs a checkpoint, a parked or a restored conversation is
+  refused.
+
+What is missing before the switch can be more than a test:
+
+1. The engine's K/V and recurrent state are not the host's state parts. The host allocates its parts beside them
+   (kept free through `--vram-reserve-mib`) and would save parts nobody wrote. G4 cannot pass: `SessionState` has to
+   be bound to `PartView`s first.
+2. `BindInput`'s plan is not used: the engine sizes its own memory. The host's plan and
+   the engine's load can disagree.
+3. A failed load inside `QfnEngine::load()` still prints its reason itself; `Status` carries the code and, where the load
+   kept it, the text. A bad argument ends the process (`exit(2)`, as in `saguaro-qfn`).
+4. The adaptive expert tier and `--turbo` stand still: the first fill from the expert profile stays.
+
 ## Explicitly not this unit
 
 No prefill pipe (Unit 2 — the card test uses short prompts through the shape
@@ -76,6 +101,8 @@ greedy decode + save/restore need — and that binding is gated by G4 below
   targets only, rc 0.
 
 ## Card test owed (manager — after 1e only; 1a-1d owe none)
+
+`bench/qfn_host_u1_check.py` runs the test owed for the move and, with `--host`, G1 on the short prompt.
 
 - **G1** greedy-identical vs `LegacyDriver` (`serve/qfn_engine.py` driving
   `saguaro-qfn --serve`) on **short prompts only**. One card, all weights

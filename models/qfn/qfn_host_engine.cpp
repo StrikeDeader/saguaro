@@ -1,0 +1,123 @@
+// models/qfn/qfn_host_engine.cpp - HostEngine over the engine's own load and its verify window (CudaStep): one chat,
+// one card, no draft.  What the serve loop does around a window and this does not: the adaptive expert tier, the
+// elastic K/V, the prompt pipe, drafting, the batch slots.
+#include "qfn_host_engine.hpp"
+
+#include "qfn_engine.hpp"
+
+#include "saguaro_qfn/core/capture_lock.hpp"
+#include "saguaro_qfn/core/session.hpp"
+#include "saguaro_qfn/core/step_cuda.hpp"
+#include "saguaro_qfn/core/verify.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+
+namespace saguaro::model::qfn {
+
+namespace {
+
+// generate.cpp's drive_pool_multi, without its timing and routing trace
+void host_pool(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out, int64_t layer) {
+    Drive* t = (Drive*) user;
+    t->d.layers = layer;
+    strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out);
+}
+
+class Engine final : public HostEngine {
+public:
+    bool load(const std::vector<std::string>& args, std::string& err) override {
+        args_ = args;   // the load may keep pointers into argv
+        for (std::string& a : args_) argv_.push_back(a.data());
+        argv_.push_back(nullptr);
+        const int rc = engine_.load((int) args_.size(), argv_.data());
+        LoadState& st = engine_.state();
+        if (rc != 0 || !st.loaded) {
+            err = "the engine's load stopped (code " + std::to_string(rc) + ")" + (st.err.empty() ? "" : ": " + st.err) +
+                  "; its own line is above";
+            return false;
+        }
+        if (st.multi_gpu || !st.stages.empty()) return fail(err, "a layer split is not served on the model host yet");
+        if (st.thits->d_res == nullptr) return fail(err, "the load gave no device residency table (--expert-profile, --expert-cache)");
+        // the window as main()'s --spec loop sets it up
+        strata::core::VerifyHits vh;
+        vh.d_res = st.thits->d_res;
+        vh.h_res = st.host_res.empty() ? nullptr : st.host_res.data();
+        vh.cache_base = st.thits->cache_base;
+        vh.blob = st.thits->blob;
+        vh.slot_off = st.xcache->slot_offsets();
+        vh.n_slots = st.xcache->slots();
+        strata::core::CudaStep::Bind b;
+        b.ver = &ver_;
+        b.wt = &*st.wt;
+        b.g = &*st.g;
+        b.hits = &vh;
+        b.head = st.native_head->loaded() ? &*st.native_head : nullptr;
+        b.pool = &host_pool;
+        b.pool_user = &*st.drive;
+        step_.bind(b);
+        const bool ok = step_.window_init(nullptr, *st.g, *st.ss, kHostWindow, st.options->max_context, &vocab_, err);
+        b.hits = nullptr;   // (read by the init alone)
+        step_.bind(b);
+        if (!ok) return false;
+        strata::kernels::SamplerParams greedy;
+        greedy.greedy = true;
+        ver_.set_sampling(greedy);
+        const strata::config::Options& o = *st.options;
+        ver_.set_split(o.spec_split);
+        ver_.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
+        st.drive->d.plan = ver_.plan_sink();
+        st.drive->d.pcie_num = std::clamp((int) (o.pcie_frac * 256.0 + 0.5), 0, 256);
+        return reset(err);
+    }
+
+    int64_t vocab() const override { return vocab_; }
+    int max_window() const override { return kHostWindow; }
+
+    bool reset(std::string& err) override {
+        LoadState& st = engine_.state();
+        strata::core::session_zero(*st.ss, *st.g, nullptr, nullptr);
+        return strata::core::device_sync() == cudaSuccess || fail(err, "the session could not be cleared");
+    }
+
+    bool window(const int32_t* tokens, int n, int64_t pos0, std::string& err) override {
+        strata::core::ExpertDispatch& d = engine_.state().drive->d;
+        d.layers = 0;
+        d.experts = 0;
+        d.failed = false;
+        int32_t picks[kHostWindow] = {};
+        // (head false: the logits are in the window either way, the host samples)
+        if (!step_.window_run(nullptr, n, tokens, pos0, false, picks, err)) return false;
+        if (d.failed) return fail(err, d.fail != nullptr ? d.fail : "the expert pool failed");
+        if (ver_.nonfinite_row() >= 0) return fail(err, "non-finite logits (#879)");
+        return step_.window_commit(nullptr, n, err);
+    }
+
+    bool logits(int t, float* dst, bool on_device, std::string& err) override {
+        if (!on_device) return step_.window_copy_logits(nullptr, t, dst) || fail(err, "the logits could not be copied");
+        const float* src = ver_.device_logits(t);
+        return (src != nullptr && cudaMemcpy(dst, src, (size_t) vocab_ * sizeof(float), cudaMemcpyDeviceToDevice) == cudaSuccess &&
+                cudaStreamSynchronize(nullptr) == cudaSuccess) ||   // (a card-to-card copy returns before it lands)
+               fail(err, "the logits could not be copied on the card");
+    }
+
+private:
+    static bool fail(std::string& err, const std::string& why) {
+        err = why;
+        return false;
+    }
+
+    std::vector<std::string> args_;
+    std::vector<char*> argv_;
+    QfnEngine engine_;               // before the window: torn down after it, as in main()
+    strata::core::Verifier ver_;
+    strata::core::CudaStep step_;
+    int64_t vocab_ = 0;
+};
+
+}  // namespace
+
+std::unique_ptr<HostEngine> make_host_engine() { return std::make_unique<Engine>(); }
+
+}  // namespace saguaro::model::qfn
