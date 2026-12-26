@@ -940,6 +940,73 @@ int main() {
         seat.idle_kv.clear();
     }
 
+    // ---- a warn that lasts asks the idle conversations' K/V, one at a time -------------------------------------------
+    {
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        seat.arm_ops({}, 64 * M, true);
+        seat.arena.fill(12);
+        for (int i = 0; i < 2; ++i) {
+            void* p = nullptr;
+            check(gf::malloc_device(&p, 2 * M) == gf::kSuccess, "an idle conversation's K/V");
+            seat.idle_kv.push_back(p);
+        }
+        auto run = [&](double from, double to) { for (double t = from; t <= to; t += 1000) seat.tick(t); };
+        seat.running_now = true;
+        seat.level_now = 1;
+        seat.pct_now = 21;
+        run(0, 200000);
+        check(seat.drain->kv_yields() == 0, "the arena has its size: a warn is not the K/V's matter");
+        seat.level_now = 0;
+        run(201000, 201000);
+        (void) seat.drain->run(PressureRequest{Where::unified, 0, 6 * M, false});
+        check(seat.arena.retired() == 6, "the arena gave");
+        seat.level_now = 1;
+        run(202000, 261000);
+        check(seat.drain->kv_yields() == 0, "59 s of warn: not yet");
+        seat.level_now = 0;
+        run(262000, 262000);
+        seat.level_now = 1;
+        run(263000, 322000);
+        check(seat.drain->kv_yields() == 0, "it ended in between: the minute starts over");
+        seat.drain->set_mid_read(true);
+        run(323000, 330000);
+        check(seat.drain->kv_yields() == 0, "between two chunks of a read: left alone");
+        seat.drain->set_mid_read(false);
+        run(331000, 331000);
+        check(seat.drain->kv_yields() == 1 && seat.idle_kv.size() == 1, "a minute of warn: one gives");
+        run(332000, 350000);
+        check(seat.drain->kv_yields() == 1, "then a look whether that was enough");
+        run(351000, 351000);
+        check(seat.drain->kv_yields() == 2 && seat.idle_kv.empty(), "the warn still stands: the next one");
+        check(seat.arena.retired() == 6, "no regrow under the warn");
+        run(352000, 400000);
+        check(seat.drain->kv_yields() == 2, "nothing left to ask");
+        seat.level_now = 0;
+        seat.pct_now = 34;
+        seat.drain->run(PressureRequest{Where::unified, 0, 0, false, HostCause::none, 2 * M});
+        run(401000, 460000);
+        check(seat.arena.retired() == 0, "the warn is over: the arena is back at its size");
+    }
+    for (const int level : {1, 2}) {   // nobody answers beside it, or macOS is critical: not this rule's
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        seat.arm_ops({}, 64 * M, true);
+        seat.arena.fill(12);
+        void* p = nullptr;
+        check(gf::malloc_device(&p, 2 * M) == gf::kSuccess, "an idle conversation's K/V");
+        seat.idle_kv.push_back(p);
+        (void) seat.drain->run(PressureRequest{Where::unified, 0, 6 * M, false});
+        seat.running_now = level == 2;
+        seat.level_now = level;
+        seat.pct_now = 21;
+        for (double t = 0; t <= 300000; t += 1000) seat.tick(t);
+        check(seat.drain->kv_yields() == 0 && seat.idle_kv.size() == 1,
+              level == 1 ? "no answer beside it: a single user's chat stays" : "critical: the engine's own give-way");
+        gf::free_device(p);
+        seat.idle_kv.clear();
+    }
+
     // ---- the size at which a step of our own made macOS warn is remembered -----------------------------------------
     for (const bool freed : {false, true}) {
         gf::configure(mac_shape());

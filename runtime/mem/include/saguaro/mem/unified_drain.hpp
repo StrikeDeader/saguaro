@@ -172,6 +172,13 @@ inline constexpr double kUnifiedSizeFreePct = 8.0;
 inline constexpr uint64_t kUnifiedSizeForgetMs = 1800000;
 inline constexpr uint64_t kUnifiedRegrowWaitMs = 20000;
 inline constexpr uint64_t kUnifiedRegrowWaitMaxMs = 160000;
+// A warn that lasts: no regrow step is taken while macOS warns, and the arena at its least cannot end the warn itself.
+// M2 Max 32 GB, 12-25, after chats of 100K, 100K and 180K tokens: five minutes of short answers under one warn at 21 % free,
+// 22 tok/s where 43 were before, while an idle slot held 3.5 GB of K/V.  So once a warn has stood this long and other
+// answers run, an idle conversation's K/V gives back as it does for a regrow (saved first); the next one only if the
+// warn still stands kUnifiedWarnKvLookMs later.
+inline constexpr uint64_t kUnifiedWarnKvMs = 60000;
+inline constexpr uint64_t kUnifiedWarnKvLookMs = 20000;
 
 // The between-chunk gap's own switch (SAGUARO_METAL_CHUNK_GAP; int-141a F1, the manager's 12-23 decision,
 // option 2): ON only when the variable is set and nonzero - the gap's cost is unmeasured (91.0 s vs 79.3 s,
@@ -217,6 +224,8 @@ public:
         uint64_t lapse_ms = kUnifiedLapseMs;             // a longer pause starts that over
         double warn_margin_pct = kUnifiedWarnMarginPct;  // how far above the last warn's share a step must stay
         uint64_t warn_forget_ms = kUnifiedWarnForgetMs;  // how long that share is remembered
+        uint64_t warn_kv_ms = kUnifiedWarnKvMs;          // a warn this old asks an idle conversation's K/V ...
+        uint64_t warn_kv_look_ms = kUnifiedWarnKvLookMs; // ... and the next one this much later
         uint64_t own_warn_ms = kUnifiedOwnWarnMs;        // a give asked this soon after a step answers the step
         double size_free_pct = kUnifiedSizeFreePct;      // this much more share frees the size our own warn set
         uint64_t size_forget_ms = kUnifiedSizeForgetMs;  // how long that size is remembered
@@ -376,6 +385,7 @@ public:
         } else if (now_ms - ran_at_ms_ > static_cast<double>(cfg_.lapse_ms)) {
             run_since_ms_ = -1.0;
         }
+        lasting_warn(now_ms);
         if (!armed_ || !armed_ops()) return 0;
         if (retry_at_ms_ >= 0.0 && now_ms < retry_at_ms_) return 0;
         return attempt(now_ms);
@@ -414,6 +424,29 @@ private:
     }
 
     double now() const { return ops_.now_ms ? ops_.now_ms() : tick_ms_; }
+
+    // A warn that lasts, the arena short of its size: the idle K/V of a conversation used longest ago gives back, one at a
+    // time.  Only beside a running answer: the one chat of a single user is not put away between its own turns.
+    void lasting_warn(double now_ms) {
+        if (!ops_.level || ops_.level() != 1) {   // (at critical the engine's own give-way takes them, without the wait)
+            warn_since_ms_ = -1.0;
+            return;
+        }
+        if (warn_since_ms_ < 0.0) {
+            warn_since_ms_ = now_ms;
+            warn_kv_at_ms_ = now_ms + static_cast<double>(cfg_.warn_kv_ms);
+        }
+        if (now_ms < warn_kv_at_ms_ || mid_read_ || !settled(now_ms) || !ops_.kv_yield) return;
+        if (!ops_.arena_given || ops_.arena_given() == 0 || !ops_.idle_kv || !ops_.idle_kv()) return;
+        warn_kv_at_ms_ = now_ms + static_cast<double>(cfg_.warn_kv_look_ms);
+        const uint64_t freed = ops_.kv_yield();
+        if (freed == 0) return;   // (its save has not landed, or the engine is busy: the next look)
+        ++kv_yields_;
+        log("mem.unified_warn_kv{warn_s=" + fmt((now_ms - warn_since_ms_) / 1000.0) + ",freed=" + std::to_string(freed) +
+            ",arena_given=" + std::to_string(ops_.arena_given()) +
+            ",note=macOS's warning lasts: an idle conversation's K/V gave back (saved first; it resumes from the cache or "
+            "the session folder)}");
+    }
 
     // macOS asks for memory: soon after a regrow step it is the step it answers - the next one waits, twice as long each
     // time.  Long after one, the pressure is somebody else's and the waits start over.
@@ -608,6 +641,8 @@ private:
     uint64_t stale_clears_ = 0;   // CLEARs whose gives followed in the same batch: no log line (the gives are the news), counted here
     uint64_t regrown_ = 0;
     uint64_t kv_yields_ = 0;
+    double warn_since_ms_ = -1.0;   // since when macOS warns (< 0: it does not)
+    double warn_kv_at_ms_ = 0.0;    // the next look for an idle conversation's K/V under that warn
     bool mid_read_ = false;   // between two chunks of a prompt read (set_mid_read)
 };
 

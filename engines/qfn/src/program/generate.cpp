@@ -23345,8 +23345,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 saguaro::mem::MacProcessMemory m0, m1;
                 (void) saguaro::mem::mac_task_memory(m0);
                 char why[192];
-                std::snprintf(why, sizeof why, "the expert arena regrows: it gave back %.2f GB and the footprint cap leaves "
-                                               "%.2f GB", (double) strata::metal_engine::window_arena_given() / 1e9,
+                std::snprintf(why, sizeof why, "%s: it gave back %.2f GB and the footprint cap leaves %.2f GB",
+                              saguaro::mem::mac_pressure_state().level >= 2 ? "macOS's warning lasts and the expert arena is small"
+                                                                            : "the expert arena regrows", (double) strata::metal_engine::window_arena_given() / 1e9,
                               (double) strata::metal_engine::window_arena_regrow_room() / 1e9);
                 metal_give_why = why;
                 if (vram_reclaim(0, keep, false) != 0) return 0;   // (memory is not short: an unsaved one stays)
