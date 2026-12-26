@@ -33,8 +33,11 @@ inline constexpr bool kDefaultOn = default_on(false, true);
 inline constexpr bool kDefaultOn = default_on(false, false);
 #endif
 
-/// SAGUARO_READ_TURNS: 1 on, 0 off, unset or empty the backend's default.
-inline bool on(const char* e, bool dflt = kDefaultOn) { return e == nullptr || *e == '\0' ? dflt : std::atoi(e) != 0; }
+/// SAGUARO_READ_TURNS: 1 on, 0 off, unset or empty the backend's default, and that only where the file source alone makes
+/// the slots wait (`file_only`, serial_by_file_only).
+inline bool on(const char* e, bool file_only, bool dflt = kDefaultOn) {
+    return e == nullptr || *e == '\0' ? dflt && file_only : std::atoi(e) != 0;
+}
 
 /// Whether a read takes turns: the switch, a setup whose slots wait for reads, and a plain text read (a picture's read
 /// owns the position table until it ends, a vector-off request the engine).

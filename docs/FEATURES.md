@@ -74,8 +74,8 @@ this section is the feature list — every feature, switch and behaviour, how it
   `_CHUNK`-token pieces (2048), the one with the least left first (starve guard `_STARVE_S`, 20), and at a piece
   boundary give way to a waiting text request, held in their slots with the loan kept — SETTINGS.md; the beside-read
   breakdown line `9ee21f8ca`.
-- **Read turns** — `SAGUARO_READ_TURNS` (default on with CUDA): where the slots wait for a prompt read (experts read from
-  the GGUF file), the read stops at a chunk end while an answer runs, the answers decode for a turn, and the read goes
+- **Read turns** — `SAGUARO_READ_TURNS` (default on with CUDA and experts read from the
+  GGUF file): where the slots wait for a prompt read, the read stops at a chunk end while an answer runs, the answers decode for a turn, and the read goes
   on; its chunks are sized to about 2 s meanwhile — SETTINGS.md.
 - **Batched SSD reads** — `SAGUARO_BATCH_READS`: one batch carries the experts several queued prompt reads all want
   (≤ `_MAX` segments per read, default 4, kept 2..16); `_FAST` (512) treats a short read as urgent;

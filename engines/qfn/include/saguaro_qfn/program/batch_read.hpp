@@ -119,6 +119,13 @@ inline const char* slot_read_serial(const SlotReadSetup& s) {
     return nullptr;
 }
 
+/// Whether the staged file source is the only reason the slots wait: the one setup SAGUARO_READ_TURNS was measured on.
+inline bool serial_by_file_only(ConcurrentReadSetup c, const SlotReadSetup& s) {
+    if (!c.staged_source || !s.ple_scratch) return false;
+    c.staged_source = false;
+    return concurrent_read_off(c) == nullptr;
+}
+
 /// Where an admission's read stops for the slot's turn checkpoint (as the main path's turn_at): the prompt's last
 /// `turn` token after `resume`, moved back over a short trailing turn of `tail_role` (#458); -1: none.
 template<class Tok>

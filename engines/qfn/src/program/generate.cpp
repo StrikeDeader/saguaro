@@ -14266,6 +14266,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // own for those reads (the windows use the session's).  `adm_serial`: a setup whose reads cannot run beside
         // the decode windows (slot_read_serial) - the slots wait for each read, as they waited for the main context's
         const char* adm_serial = nullptr;
+        bool adm_serial_file = false;   // the staged file source is its only reason (SAGUARO_READ_TURNS' default)
         float* adm_ple_scratch = nullptr;
         float* adm_ple_emb = nullptr;
         if (o.batch > 0) {
@@ -14297,6 +14298,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 rs.ple_scratch = false;   // (a read with the slots waiting uses the session's)
             }
             adm_serial = strata::program::slot_read_serial(rs);
+            adm_serial_file = strata::program::serial_by_file_only(cs, rs);
             {   // a prompt's PLE gather in pieces of 512 tokens: a window's waits behind one piece only
                 const char* gp = std::getenv("SAGUARO_PLE_GATHER_PIECE");
                 strata::kernels::PleTable::set_gather_piece(gp != nullptr ? (size_t) std::max(0, std::atoi(gp)) : 512);
@@ -14304,7 +14306,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             std::fprintf(stderr, "saguaro batch: prompts are read into their slots%s%s\n",
                          adm_serial != nullptr ? ", the slots waiting for each read: " : "",
                          adm_serial != nullptr ? adm_serial : "");
-            if (adm_serial != nullptr && strata::program::read_turns::on(std::getenv("SAGUARO_READ_TURNS")))
+            if (adm_serial != nullptr && strata::program::read_turns::on(std::getenv("SAGUARO_READ_TURNS"), adm_serial_file))
                 std::fprintf(stderr, "saguaro batch: a long read and the answers take turns (SAGUARO_READ_TURNS=0: off)\n");
         }
         // what the server's Monitor tab shows (servers before 0.1.8 skip unknown lines until READY)
@@ -21251,10 +21253,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (ok) mrope_identity = true;
             return ok;
         };
-        // SAGUARO_READ_TURNS (read_turns.hpp; on by default with CUDA): where the slots wait for a read (adm_serial), the read
+        // SAGUARO_READ_TURNS (read_turns.hpp; on by default with CUDA and the file source): where the slots wait for a read (adm_serial), the read
         // and the answers take turns at its chunk ends.  The answers' turn never overlaps a read: its thread has ended
         // and its run gave the prompt's buffers back
-        static const bool read_turns_on = strata::program::read_turns::on(std::getenv("SAGUARO_READ_TURNS"));
+        static const bool read_turns_on = strata::program::read_turns::on(std::getenv("SAGUARO_READ_TURNS"), adm_serial_file);
         auto turns_apply = [&](const AdmJob& j) {
             return strata::program::read_turns::applies(read_turns_on, adm_serial != nullptr, j.r.img, cvec_off_b >= 0);
         };

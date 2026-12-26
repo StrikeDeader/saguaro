@@ -44,9 +44,25 @@ static Run simulate(bool turns, int chunks, double chunk_ms, double need, double
 
 int main() {
     check(rt::default_on(false, false) && !rt::default_on(true, false) && !rt::default_on(false, true), "on with CUDA, off on HIP and Metal");
-    check(rt::on(nullptr) == rt::kDefaultOn && rt::on("") == rt::kDefaultOn, "unset or empty: the backend's default");
+    check(rt::on(nullptr, true) == rt::kDefaultOn && rt::on("", true) == rt::kDefaultOn, "unset or empty: the backend's default");
     for (const bool dflt : {false, true})
-        check(rt::on(nullptr, dflt) == dflt && rt::on("", dflt) == dflt && !rt::on("0", dflt) && rt::on("1", dflt), "0 and 1 win over any default");
+        for (const bool file : {false, true}) {
+            check(rt::on(nullptr, file, dflt) == (dflt && file) && rt::on("", file, dflt) == (dflt && file), "the default needs the file source alone");
+            check(!rt::on("0", file, dflt) && rt::on("1", file, dflt), "0 and 1 win over any default");
+        }
+    using strata::program::ConcurrentReadSetup;
+    using strata::program::serial_by_file_only;
+    ConcurrentReadSetup file;
+    file.staged_source = true;
+    check(serial_by_file_only(file, {}), "the staged file source alone");
+    check(!serial_by_file_only({}, {}), "nothing makes the slots wait");
+    check(!serial_by_file_only(file, {nullptr, false}), "and no PLE scratch");
+    for (bool ConcurrentReadSetup::* why : {&ConcurrentReadSetup::prefill_help, &ConcurrentReadSetup::split_mtp_batch, &ConcurrentReadSetup::fs_slots,
+                                            &ConcurrentReadSetup::pcie_dma, &ConcurrentReadSetup::helper_caches, &ConcurrentReadSetup::other_source}) {
+        ConcurrentReadSetup one, both = file;
+        one.*why = both.*why = true;
+        check(!serial_by_file_only(one, {}) && !serial_by_file_only(both, {}), "another reason, alone or beside the file source");
+    }
     check(rt::applies(true, true, false, false), "a text read where the slots wait takes turns");
     check(!rt::applies(false, true, false, false), "switch off");
     check(!rt::applies(true, false, false, false), "reads that run beside the slots");
