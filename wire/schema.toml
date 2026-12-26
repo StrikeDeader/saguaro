@@ -1273,3 +1273,27 @@ type = "str"
 [[message.field]]
 name = "held"
 type = "i64"
+
+# ------------------------------------------------------- logprobs (host-logprobs-142) ----------------
+# The model host's logprobs (PLAN-host-logprobs-142): a bgen whose sampling table carries logprobs=<n> (the
+# server's OpenAI `logprobs` / `top_logprobs`, checked by Service.check_request against the engine's INFO
+# logprobs=<n>) gets one blp before each of its tokens' batch_token - the written token's logprob and the
+# row's n most likely, the LP line's fields as the QFN engines write them (serve/server.py's parse_lp reads
+# them; the distribution is the model's softmax over its logits after the request's penalties, at temperature
+# 1 and before top_k / top_p / min_p - OpenAI's convention, src/ds4/ds4_logprobs.hpp's).  A request that does
+# not ask gets no blp and pays nothing for them; a token whose row cannot be read ends the request with an
+# error, never a missing entry.  No line-protocol form: the host's wire is the frames.
+
+[[message]]
+name = "blp"
+kind = 76
+direction = "engine->server"
+note = "One written token's logprob row: the LP line's fields after the tag - `<id> <logprob> <id>:<logprob> ...`, -inf and nan as printf spells them (serve/server.py's parse_lp) - written before the token's batch_token, for a bgen that asked (its sampling table's logprobs=<n>, 0..20 alternatives; the host clamps).  The logprob is of the token as written, over the softmax of the row's logits after the request's penalties at temperature 1, before top_k / top_p / min_p; the alternatives are the row's most likely, most likely first (ties: the lower id)."
+
+[[message.field]]
+name = "slot"
+type = "i32"
+
+[[message.field]]
+name = "lp"
+type = "str"
