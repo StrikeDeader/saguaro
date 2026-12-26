@@ -3046,6 +3046,13 @@ def cached_generator(bdir: Path) -> str | None:
     return m.group(1).strip() if m else None
 
 
+def cached_cache_value(bdir: Path, name: str) -> str | None:
+    """A CMakeCache.txt entry's value in the build folder, or None (no cache, or no such entry)."""
+    m = re.search(rf"^{re.escape(name)}:[A-Z]+=(.*)$", (bdir / "CMakeCache.txt").read_text(errors="replace"), re.M) \
+        if (bdir / "CMakeCache.txt").exists() else None
+    return m.group(1).strip() if m else None
+
+
 def migrate_reader_folder(bdir: Path) -> Path | None:
     """A reader's build folder (build-vision, build-vision-qfn) configured with another generator (BLD-1): CMake
     refuses a second generator in one folder, and this path compiles the reader from scratch either way - so the
@@ -3797,8 +3804,8 @@ def compile_engine_metal(llama: Path, src: str, soft=False, target: str = "maya"
     if cmake is None:
         fail("CMake 3.24 or newer is needed", f"pip installs one into .venv: run {ME} --setup")
     conf = [cmake] + ninja_defs(BUILD)   # (BLD-1: Ninja everywhere)
-    conf += ["-S", str(ROOT), "-B", str(BUILD), "-DMAYA_ENABLE_METAL=ON", "-DMAYA_METAL_TESTS=OFF",
-             f"-DMAYA_GGML_DIR={llama}", "-DCMAKE_BUILD_TYPE=Release"]
+    conf += ["-S", str(ROOT), "-B", str(BUILD), "-DMAYA_ENABLE_METAL=ON", "-DMAYA_KERNELS_METAL=OFF",
+             "-DMAYA_METAL_TESTS=OFF", f"-DMAYA_GGML_DIR={llama}", "-DCMAKE_BUILD_TYPE=Release"]
     if target == QFN_TARGET:
         return compile_engine_metal_qfn(llama, src, soft)
     # The engine build stamp (PLAN-build-stamp-1310 item 1): this tree + these options hashed for the maya-metal
@@ -3837,7 +3844,7 @@ def compile_engine_metal_modelhost(llama: Path, src: str, soft=False, clean: boo
         fail("CMake 3.24 or newer is needed", f"pip installs one into .venv: run {ME} --setup")
     mcpp = metal_cpp_step()
     conf = [cmake] + ninja_defs(BUILD)   # (BLD-1: Ninja everywhere)
-    conf += ["-S", str(ROOT), "-B", str(BUILD), "-DMAYA_KERNELS_METAL=ON",
+    conf += ["-S", str(ROOT), "-B", str(BUILD), "-DMAYA_KERNELS_METAL=ON", "-DMAYA_ENABLE_METAL=OFF",
              f"-DMETAL_CPP_DIR={mcpp}", "-DCMAKE_BUILD_TYPE=Release"]
     stamp_opts = engine_stamp_options("metal", [])
     stamp = BS.compute_stamp(ROOT, MODEL_HOST_TARGET, stamp_opts)
@@ -3893,8 +3900,14 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
     clean = bool(getattr(a, "rebuild", False))   # (--rebuild: from a clean build dir - target_clean_step, BLD-3)
     if backend == "metal":
         mt = "maya-metal" if target == "maya" else target
+        # (the model host shares build-metal with GLM's maya-metal: a cache left MAYA_ENABLE_METAL=ON by a GLM
+        #  build defines no saguaro-model target, so a src/target match alone does not prove the cache is the
+        #  model host's - only skip when the cache is configured for MAYA_KERNELS_METAL)
+        cache_ok = target != MODEL_HOST_TARGET or (
+            cached_cache_value(BUILD, "MAYA_KERNELS_METAL") == "ON"
+            and cached_cache_value(BUILD, "MAYA_ENABLE_METAL") != "ON")
         if (exe.exists() and not a.rebuild and meta.get("backend") == "metal" and meta.get("src") == src
-                and mt in (meta.get("targets") or ["maya-metal"])):
+                and mt in (meta.get("targets") or ["maya-metal"]) and cache_ok):
             ok(f"Metal engine already compiled: {exe}")
             return meta
         return compile_with_migration(bcfg, meta, backend, src, llama, target,

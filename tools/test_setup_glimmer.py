@@ -567,8 +567,9 @@ class TestMacSetup(unittest.TestCase):
                  patch.object(maya, "maya_version", return_value="test"):
                 meta = maya.compile_engine_metal_modelhost(Path("/llama"), "src")
             self.assertIn("-DMAYA_KERNELS_METAL=ON", confs[0])
+            self.assertIn("-DMAYA_ENABLE_METAL=OFF", confs[0])   # (a GLM build's cache must not leak in: CMakeLists
+            self.assertNotIn("-DMAYA_ENABLE_METAL=ON", confs[0])   #  returns early on it, before the kernels section)
             self.assertIn(f"-DMETAL_CPP_DIR={t / 'metal-cpp'}", confs[0])
-            self.assertNotIn("-DMAYA_ENABLE_METAL=ON", confs[0])
             self.assertEqual(builds[0][builds[0].index("--target") + 1], "saguaro-model")
             self.assertEqual(meta["targets"], ["saguaro-model"])
 
@@ -603,6 +604,34 @@ class TestMacSetup(unittest.TestCase):
                 patch.object(maya, "compile_engine_metal_modelhost", side_effect=AssertionError("model host")):
             maya.rebuild_engine_target({}, {}, "metal", "src", llama, "maya-metal")
         metal.assert_called_once_with(llama, "src", soft=True, target="maya-metal", clean=True)
+
+    def test_build_step_metal_model_host_reconfigures_after_a_glm_build(self):
+        # (build-metal's cache left MAYA_ENABLE_METAL=ON by GLM: the src/target shortcut must not return the
+        #  stale model host - it reconfigures with MAYA_KERNELS_METAL; with the kernels cache it skips)
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            exe = t / "saguaro-model"
+            exe.write_text("")
+            stamp = t / "MAYA-BUILD.json"
+            stamp.write_text(json.dumps({"backend": "metal", "src": "abc",
+                                         "targets": ["saguaro-model", "maya-metal"]}))
+            args = SimpleNamespace(rebuild=False)
+            with patch.object(maya, "BUILD", t), patch.object(maya, "STAMP", stamp), \
+                    patch.object(maya, "MODEL_HOST_EXE", exe), \
+                    patch.object(maya.S, "source_hash", return_value="abc"), \
+                    patch.object(maya, "compile_engine_metal_modelhost", return_value={}) as host, \
+                    patch.object(maya, "compile_with_migration",
+                                 side_effect=lambda cfg, meta, backend, src, llama, target, fn: fn()):
+                (t / "CMakeCache.txt").write_text("MAYA_ENABLE_METAL:BOOL=ON\nMAYA_KERNELS_METAL:BOOL=OFF\n")
+                self.assertEqual(maya.build_step(args, {"backend": "metal"}, Path("/llama"),
+                                                 maya.MODEL_HOST_TARGET), {})
+                host.assert_called_once_with(Path("/llama"), "abc", clean=False)
+                host.reset_mock()
+                (t / "CMakeCache.txt").write_text("MAYA_ENABLE_METAL:BOOL=OFF\nMAYA_KERNELS_METAL:BOOL=ON\n")
+                self.assertEqual(maya.build_step(args, {"backend": "metal"}, Path("/llama"),
+                                                 maya.MODEL_HOST_TARGET),
+                                 {"backend": "metal", "src": "abc", "targets": ["saguaro-model", "maya-metal"]})
+                host.assert_not_called()
 
 
 def gl_args(**kw):
