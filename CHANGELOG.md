@@ -11,7 +11,7 @@ behind one server and one web UI, tuned for older multi-GPU hardware (NVIDIA Tur
 AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 
-### Saguaro 1.4.1-rc2 (prerelease)
+### Saguaro 1.4.1-beta.1 (prerelease)
 
 - **Qwen on NVIDIA: a long prompt no longer stops the other answers where the experts are read from the model file.** On
   a PC with too little RAM for the experts, every running answer stood still until the whole prompt was read. The read
@@ -38,7 +38,7 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   it. Before, it said the GPU was short of memory.
 - MiniMax-M3.1: a prompt read that ended could leave recorded GPU work pointing at memory it had given back.
 - Mac: when macOS keeps warning about memory while an answer runs, a chat nobody is using is saved and gives up its
-  memory. Before, the running answer stayed at about half its speed for as long as the warning lasted.
+  memory. After a very long chat the speed can still stay at about half, as in 1.4.0; the fix for that comes later.
 - **NemoChonk Nano answers and reads faster on Tesla T4s, and long chats stay on the cards.** On four T4s with the MXFP4
   file: 40 tokens/s for one chat and 65 to 68 for four together. Prompts are read at about 930 tokens/s up to 22,000
   tokens and slower beyond; one of 121,000 tokens took about 170 s. Tesla T4s are the
