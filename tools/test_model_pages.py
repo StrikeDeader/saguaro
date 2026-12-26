@@ -43,17 +43,30 @@ def relative(target):
 class ModelPages(unittest.TestCase):
     def test_every_model_of_the_readme_table_has_a_page(self):
         table = README.split("## Tested on", 1)[1]
-        table = "\n".join(ln for ln in table.splitlines()[:40] if ln.startswith("|"))
-        linked = set(re.findall(r'href="(docs/models/[^"]+\.md)"', table))
+        rows = [ln for ln in table.splitlines()[:40] if ln.startswith("|")]
+        # Every data row (a row naming a model, with a tick) must itself carry a
+        # docs/models/ link: a set comparison of linked hrefs alone would pass
+        # if such a row named a model in plain text and linked nothing.
+        data_rows = [ln for ln in rows if "✓" in ln]
+        self.assertTrue(data_rows, "README's 'Tested on' table has no data rows")
+        for row in data_rows:
+            self.assertRegex(row, r'href="docs/models/[^"]+\.md"',
+                             f"'Tested on' row links no model page: {row}")
+        linked = set(re.findall(r'href="(docs/models/[^"]+\.md)"', "\n".join(rows)))
         self.assertTrue(linked, "README's 'Tested on' table links no model pages")
         for link in sorted(linked):
             self.assertTrue((ROOT / link).is_file(), f"README 'Tested on' links {link}, which does not exist")
         on_disk = {f"docs/models/{p.name}" for p in PAGES_DIR.glob("*.md")}
         self.assertEqual(linked, on_disk,
                          "README's 'Tested on' and docs/models/ differ: add the page or the table row")
-        # (the top list carries the same models)
+        # (the top list carries the same models: every entry in its model line
+        # is a docs/models/ link, so a model named in plain text fails too)
         top = README.split("## Tested on", 1)[0]
-        self.assertEqual(set(re.findall(r'href="(docs/models/[^"]+\.md)"', top)), on_disk,
+        top_line = next(ln for ln in top.splitlines() if 'href="docs/models/' in ln)
+        for entry in (e for e in re.split(r"·|<br>", top_line) if e.strip()):
+            self.assertRegex(entry, r'href="docs/models/[^"]+\.md"',
+                             f"top-list entry links no model page: {entry.strip()}")
+        self.assertEqual(set(re.findall(r'href="(docs/models/[^"]+\.md)"', top_line)), on_disk,
                          "README's top list does not link every model page")
 
     def test_every_page_is_linked_from_models_md(self):
