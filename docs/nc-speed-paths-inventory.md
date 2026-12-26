@@ -56,6 +56,18 @@ their defaults:
   already by capability — FMA on sm_61 / HIP without WMMA, Wmma sm_70+, Sm75 sm_75+, HipWmma on
   gfx11/gfx12 (`gdp_chunk.hpp:172-197`). Not a `dev::settle` switch.
 
+## Defaults (step 4: unchanged)
+
+No default moved. `settle()`'s unset (`-1`) arms are exactly the pre-change ones: every
+unset switch takes `measured` (all named cards CUDA sm_75), `step` takes `2` (recorded)
+when measured else `0` (`nc_dev.cpp:513`, `:525`; `measured_cards()` is the old
+`generation(d) == 75` test). The gate only touches **explicit** requests that a build/card
+cannot run, forcing them off with a log line; an explicit request on a runnable card is
+kept. The key is capability (CUDA cc / HIP gcn key), never a product name — no `T4`/`P40`/
+`9070` string appears in the gate. Non-`settle` switches were not touched: `GDP_FUSED`,
+`GDP_ROLLBACK`, `MMVQ_IL` and `FUSE_*` stay off when unset. Unmeasured switches therefore
+ship off on sm_61 and gfx1201 until `tools/card_tests/nc_paths.py` measures them.
+
 ## What step 2 must do
 
 `settle()` today only sets **unset** switches by the sm_75 test. An explicit `=1` for a path the
