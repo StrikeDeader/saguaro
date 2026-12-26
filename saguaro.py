@@ -96,6 +96,7 @@ import setup as S  # noqa: E402  Strata's installer: PC checks, pip, llama.cpp, 
 from setup import ask, fail, ok, run, say, step, warn  # noqa: E402
 from saguaro_version import RELEASE_TAG, installed_version, saguaro_version  # noqa: E402  the version text: the banner's and the
 #  dashboard's About, one function (saguaro_version); the VERSION line --bench's header and /health print (installed_version)
+import config_values as CV  # noqa: E402  where a run config keeps its context, answers at once, cards and model files
 import config_names as CN  # noqa: E402  the run configs' name family (saguaro-<model>.json; maya-<model>.json found too)
 import settings_schema  # noqa: E402  the user-settings schema and the old-form mapping (1.4 P6): the one line for old flags
 import turbo_registry  # noqa: E402  the Turbo registry (PLAN-p6-turbo): the lossy modes, the model's availability
@@ -4899,7 +4900,11 @@ def plan_verdict(exe: Path, cfg_path: Path, timeout: int = 120) -> tuple[dict | 
     precedent), and an engine that does not answer in time is killed, not left running."""
     cmd = [str(exe), "--plan", "--settings-file", str(cfg_path), "--json"]
     try:
-        env = plan_engine_env(read_json(cfg_path))
+        cfg = read_json(cfg_path)
+        env = plan_engine_env(cfg)
+        devs = CV.seen_devices(cfg) if Q.is_model_host(cfg) else None
+        if isinstance(devs, list) and devs:            # (as the start numbers them: 1.4.1's setup wrote the machine's)
+            cmd += ["--devices", ",".join(map(str, devs))]
     except (ImportError, OSError, TypeError, ValueError, SystemExit) as e:   # (no verdict: never a refusal)
         return None, f"the config's cards could not be read ({e})"
     try:
@@ -5049,9 +5054,9 @@ def offer_invalid_plan(cfg_path: Path, verdict: dict) -> str:
             return "cancel"
         cfg = read_json(cfg_path)
         backup_config_before_fix(cfg_path)
-        set_arg(cfg.setdefault("args", []), "--max-context", context)
+        CV.set_context(cfg, context)
         cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
-        ok(f"  {cfg_path.name}: --max-context {context} written (the config from before is kept beside it)")
+        ok(f"  {cfg_path.name}: a context of {context} written (the config from before is kept beside it)")
         return "write"
     if answer == "2":
         setup_plan_keep_said(cfg_path)
@@ -5132,25 +5137,10 @@ def plan_nearest_pair(verdict: dict, ctx, par):
 
 
 def config_context_parallel(cfg_path: Path) -> tuple:
-    """(the context, the answers at once) a written config asks for: --max-context from its args, "max_context"
-    from the config's own top level (a model-host config's - saguaro-model takes its flags as config keys, not
-    args), "parallel" (1 when the config carries none - the server's own default)."""
+    """(the context, the answers at once) a written config asks for (tools/config_values.py says where each engine's
+    config has them; 1 when the config names no answers at once - the server's own default)."""
     cfg = read_json(cfg_path)
-    args = cfg.get("args") or []
-    ctx = None
-    if "--max-context" in args[:-1]:
-        try:
-            ctx = int(args[args.index("--max-context") + 1])
-        except ValueError:
-            ctx = None
-    if ctx is None:
-        try:
-            ctx = int(cfg["max_context"])
-        except (KeyError, TypeError, ValueError):
-            ctx = None
-    par = cfg.get("parallel")
-    par = par if isinstance(par, int) and not isinstance(par, bool) and par > 0 else 1
-    return ctx, par
+    return CV.context_of(cfg), CV.parallel_of(cfg)
 
 
 def setup_plan_keep_said(cfg_path: Path) -> None:
@@ -7602,6 +7592,9 @@ def calibrate_config(cfg_path: Path) -> bool:
     """Tune the CPU lane on this PC (tools/calibrate_glm.py): the result goes into the config's env and into
     CAL_STORE for this PC, model and context (a setup again applies it)."""
     cfg = read_json(cfg_path)
+    if Q.is_model_host(cfg):
+        ok(f"{Q.SHOWN.get(config_family(cfg), cfg_path.name)}: nothing to tune here - its engine measures while it runs")
+        return False
     if config_family(cfg) == "deepseek":
         return calibrate_ds4_config(cfg_path)
     if config_family(cfg) == "minimax":   # (maya-mm3 sizes its CPU lane by this PC's cores and its pools by its memory:
@@ -7733,10 +7726,7 @@ def drafter_file(cfg: dict) -> Path | None:
     return f if f is not None and f.is_file() else None
 
 
-def parallel_of(cfg: dict) -> int:
-    args = cfg.get("args") or []
-    v = args[args.index("--parallel") + 1] if "--parallel" in args[:-1] else "1"
-    return int(v) if str(v).isdigit() else 1
+parallel_of = CV.parallel_of
 
 
 def unattended_start(a) -> str | None:
@@ -7791,6 +7781,10 @@ def speed_calibration(cfg_path: Path, why: str = "") -> bool:
     that chooses DFlash2, or --speed-calibration, measures again.  False: not measured (the reason is shown; nothing
     changed, and a failure is recorded so that a start does not try again by itself)."""
     cfg = read_json(cfg_path)
+    if Q.is_model_host(cfg):
+        ok(f"{Q.SHOWN.get(config_family(cfg), cfg_path.name)}: no speed calibration - its engine sets how far it drafts "
+           "while it runs (the Models page's Drafting switches it off)")
+        return False
     if cfg.get("backend") == "metal":
         warn("no speed calibration on Metal: MTP and DFlash2 are both exact, which is faster here is your choice "
              f"({ME} --setup --draft mtp|dflash2)")
@@ -8212,10 +8206,7 @@ def server_command(cfg_path: Path, a) -> tuple:
         fail(f"--parallel {a.parallel} on Qwen4 on a Mac: the Mac engine runs at most {QWEN4_METAL_PARALLEL_MAX} "
              "conversations at once", f"pass --parallel {QWEN4_METAL_PARALLEL_MAX} or fewer")
     if getattr(a, "parallel", None) and (cfg.get("backend") != "metal" or qwen4_mac):   # --parallel given at a start:
-        if is_qfn_config(cfg) or Q.is_model_host(cfg):                    #  kept in the config (other Mac models: one)
-            cfg["parallel"] = a.parallel   # (saguaro-qfn takes no --parallel: its server's "parallel" is the engine's --batch)
-        else:
-            set_arg(cfg.setdefault("args", []), "--parallel", a.parallel)
+        CV.set_parallel(cfg, a.parallel)                                  #  kept in the config (other Mac models: one)
         cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     elif getattr(a, "parallel", None):                 # (the Mac's other models: one conversation at a time)
         warn("--parallel on a Mac: only Qwen4 answers several at once there; this model answers one at a time "
@@ -8231,7 +8222,7 @@ def server_command(cfg_path: Path, a) -> tuple:
     pack = Path(args[args.index(flag) + 1]) if flag in args[:-1] else None       # (Metal: the first GGUF file)
     on_host = Q.is_model_host(cfg)                     # (the model host's config: its files are top-level keys, no args)
     if on_host:
-        pack = Path(cfg["pack"]) if cfg.get("pack") else None
+        pack = CV.host_pack(cfg)
     needed = [(Path(cfg.get("exe", "")), "the engine"),
               (pack, "the model's GGUF file" if metal or ik2 or ling or on_host else "the pack")]
     if on_host and cfg.get("mtp_pack"):
@@ -8310,7 +8301,7 @@ def server_command(cfg_path: Path, a) -> tuple:
     if not no_browser and (WIN or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         cmd.append("--open")
     here = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
-    ctx = args[args.index("--max-context") + 1] if "--max-context" in args[:-1] else cfg.get("max_context")
+    ctx = CV.context_of(cfg)
     gpus = str(a.gpus or a.gpu if a.gpus or a.gpu is not None else cfg.get("gpu", 0)).strip("[]").split(",")
     info = {"model": cfg.get("model_name", MODEL_NAME), "quant": (cfg.get("installer") or {}).get("quant"),
             "label": Q.config_label(cfg),                # ("MiniMax M3.1 · Maya-XS": what the screen's card shows)
@@ -8764,7 +8755,7 @@ def gguf_model_names(cfg: dict) -> tuple:
     the args name answer instead: --native's first, then any *.gguf in the pack folder or beside it; general.name
     with the quant suffix split off the way display_names splits a model id.  (None, None) when none reads."""
     args = cfg.get("args") or []
-    cands = []
+    cands = [CV.host_pack(cfg)] if CV.host_pack(cfg) else []
     for k in ("--native", "--gguf", "--model"):
         v = flag_value(args, k)
         if v:
@@ -8891,8 +8882,9 @@ def report(version: str, backend: str | None = None, cfg_path: Path | None = Non
     for c in have:
         cfg = read_json(c)
         args = cfg.get("args") or []
-        pack = next((Path(args[args.index(k) + 1]) for k in ("--glm-pack", "--pack") if k in args[:-1]), None)
-        ctx = args[args.index("--max-context") + 1] if "--max-context" in args[:-1] else "?"
+        pack = CV.host_pack(cfg) or \
+            next((Path(args[args.index(k) + 1]) for k in ("--glm-pack", "--pack") if k in args[:-1]), None)
+        ctx = CV.context_of(cfg, "?")
         d = pack.parent if pack else None
         if config_family(cfg) == "deepseek":   # (maya-ds4 runs its vision tower itself: on unless --vision off, #416)
             images = "off" if "--vision" in args[:-1] and args[args.index("--vision") + 1] == "off" else "on"
@@ -9192,6 +9184,9 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     else:
         out_dir = ROOT
     cfg = read_json(cfg_path)
+    if Q.is_model_host(cfg):                       # (the bench drives the older engines' protocols alone)
+        fail(f"--bench does not measure {Q.SHOWN.get(config_family(cfg), 'this model')} yet",
+             "start it and ask it something: the Monitor page and the engine's log say its speeds")
     select_build_backend(cfg.get("backend", "cuda"))
     if cfg.get("backend") == "hip":
         cfg["exe"] = str(bench_exe(cfg))
@@ -17944,7 +17939,7 @@ def main() -> int:
         why = settings_refusal(pick, a)              # (also before --calibrate / --speed-calibration load the model)
         if why:
             return settings_refused(pick, why)
-        check_parallel(a, config_family(read_json(pick)))
+        check_parallel(a, config_family(read_json(pick)), read_json(pick))
         if a.mmap_experts:   # (#422: given on a start too - written into a DeepSeek config, which keeps it)
             cfg = read_json(pick)
             if config_family(cfg) != "deepseek":
@@ -17955,8 +17950,8 @@ def main() -> int:
                 ok(f"{pick.name}: --mmap-experts {a.mmap_experts}")
         if a.vram_reserve_mib is not None:   # (#1026: given on a start too - written into the config, which keeps it)
             cfg = read_json(pick)
-            put = set_vram_reserve(cfg.setdefault("args", []), config_family(cfg), a.vram_reserve_mib,
-                                   cfg.get("backend"))
+            put = None if Q.is_model_host(cfg) else \
+                set_vram_reserve(cfg.setdefault("args", []), config_family(cfg), a.vram_reserve_mib, cfg.get("backend"))
             if put is None:
                 warn("--vram-reserve-mib: this model's engine has no VRAM reserve setting - the start keeps the config "
                      "as it is")
