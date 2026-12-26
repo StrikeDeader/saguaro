@@ -533,7 +533,10 @@ What it is and the figures: [its page](models/glimmer.md).
 Every file of the nine all-quants catalogs (part 1, [D-068](../ref/D-068.md)) - unsloth's and ISTA-DASLab's builds
 beside the setup's own quants. The setup offers them as a tree: the curated picks with the recommendation for your
 PC marked, then one branch per maker (`./saguaro.sh --setup --preview --all-text` prints the menu text for your PC);
-`--quant` names any file directly and `--yes` takes the recommendation. A file the engine cannot run on a backend is
+`--quant` names any file directly and `--yes` takes the recommendation. One qualification: GLM's four UNLISTED
+unsloth quants (UD-IQ1_S, UD-IQ2_XXS, UD-IQ3_XXS, UD-IQ4_XS) are held out of the setup's offering - never offered,
+never recommended - until part B passes, so the table below lists all twelve of GLM's unsloth files while the tree
+offers eight; `--model`/`--quant` by name still downloads a held one. A file the engine cannot run on a backend is
 listed here as it is in the setup - not hidden, and not selectable there until the engine grows the path. The table
 below is generated from the catalogs (`python3 tools/gen_models_tree_table.py --write`).
 
