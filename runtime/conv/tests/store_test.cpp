@@ -120,6 +120,21 @@ void settled(conv::Store& st) {
 
 bool has(const std::string& s, const char* w) { return s.find(w) != std::string::npos; }
 
+// The recent split's stamped turn-ends: a fixed "now" (StoreConfig::clock), ages in seconds from it, and the
+// compiled recent_s (120 s) named, so the exact bar is testable without a real clock moving.
+using Clock = std::chrono::steady_clock;
+const Clock::time_point kNow = Clock::time_point{} + std::chrono::seconds(10000);
+
+conv::StoreConfig recent_cfg(const fs::path& dir, int resident, int keep, bool on) {
+    conv::StoreConfig c = cfg(dir, resident, keep);
+    c.recent_split = on;
+    c.recent_s = saguaro::config::kRecentS;
+    c.clock = [] { return kNow; };
+    return c;
+}
+
+void stamp_age(conv::Record* r, int64_t age_s) { r->idle_at = kNow - std::chrono::seconds(age_s); }
+
 }  // namespace
 
 int main() {
@@ -186,6 +201,153 @@ int main() {
         conv::Store st(s, mem, cfg(d, 1, 1));
         for (conv::Record* r : make_records(st, 3)) r->busy = true;
         CHECK(!has(capture_stderr(d, [&] { st.settle(); }), "at most"), "a busy conversation does not go");
+    }
+
+    // the recent split off by default, and at the compiled recent_s
+    {
+        conv::StoreConfig c;
+        CHECK(!c.recent_split && c.recent_s == saguaro::config::kRecentS,
+              "recent split off, recent_s = kRecentS: %d, %.1f", (int) c.recent_split, c.recent_s);
+    }
+
+    // split on: an old chat parks before a recent one that is least recently used, and inside the old
+    // group the stamp order decides (age 300 stays while age 200, used before it, goes)
+    {
+        const fs::path d = root / "recent_order";
+        fs::create_directories(d);
+        conv::Store st(s, mem, recent_cfg(d, 2, 10, true));
+        auto rs = make_records(st, 3);
+        stamp_age(rs[0], 10);    // recent, stamp LRU
+        stamp_age(rs[1], 200);   // old
+        stamp_age(rs[2], 300);   // old, longest idle, newest stamp
+        st.settle();
+        CHECK(rs[0]->tier == conv::Tier::device && rs[1]->tier == conv::Tier::host && rs[2]->tier == conv::Tier::device,
+              "old before recent, stamp inside the group: %d %d %d", (int) rs[0]->tier, (int) rs[1]->tier,
+              (int) rs[2]->tier);
+    }
+
+    // all old: the stamp order alone (age 400, longest idle, stays while age 200, used before it, goes)
+    {
+        const fs::path d = root / "recent_all_old";
+        fs::create_directories(d);
+        conv::Store st(s, mem, recent_cfg(d, 2, 10, true));
+        auto rs = make_records(st, 3);
+        stamp_age(rs[0], 200);
+        stamp_age(rs[1], 300);
+        stamp_age(rs[2], 400);
+        st.settle();
+        CHECK(rs[0]->tier == conv::Tier::host && rs[1]->tier == conv::Tier::device && rs[2]->tier == conv::Tier::device,
+              "all old: stamp order: %d %d %d", (int) rs[0]->tier, (int) rs[1]->tier, (int) rs[2]->tier);
+    }
+
+    // all recent: the stamp order alone (age 60, longest idle, goes while age 5 stays)
+    {
+        const fs::path d = root / "recent_all_recent";
+        fs::create_directories(d);
+        conv::Store st(s, mem, recent_cfg(d, 2, 10, true));
+        auto rs = make_records(st, 3);
+        stamp_age(rs[0], 60);
+        stamp_age(rs[1], 10);
+        stamp_age(rs[2], 5);
+        st.settle();
+        CHECK(rs[0]->tier == conv::Tier::host && rs[1]->tier == conv::Tier::device && rs[2]->tier == conv::Tier::device,
+              "all recent: stamp order: %d %d %d", (int) rs[0]->tier, (int) rs[1]->tier, (int) rs[2]->tier);
+    }
+
+    // the exact bar: a turn ended exactly recent_s ago is still recent, so the 121 s chat parks, not the
+    // 120 s one that is least recently used
+    {
+        const fs::path d = root / "recent_exact";
+        fs::create_directories(d);
+        conv::Store st(s, mem, recent_cfg(d, 1, 10, true));
+        auto rs = make_records(st, 2);
+        stamp_age(rs[0], 120);   // exactly recent_s: recent
+        stamp_age(rs[1], 121);   // more than recent_s: old
+        st.settle();
+        CHECK(rs[0]->tier == conv::Tier::device && rs[1]->tier == conv::Tier::host,
+              "exactly recent_s is recent: %d %d", (int) rs[0]->tier, (int) rs[1]->tier);
+    }
+
+    // the switch off changes nothing: the same stamps as recent_order park the stamp LRU, recent or not
+    {
+        const fs::path d = root / "recent_off";
+        fs::create_directories(d);
+        conv::Store st(s, mem, recent_cfg(d, 2, 10, false));
+        auto rs = make_records(st, 3);
+        stamp_age(rs[0], 10);
+        stamp_age(rs[1], 200);
+        stamp_age(rs[2], 300);
+        st.settle();
+        CHECK(rs[0]->tier == conv::Tier::host && rs[1]->tier == conv::Tier::device && rs[2]->tier == conv::Tier::device,
+              "split off: plain LRU: %d %d %d", (int) rs[0]->tier, (int) rs[1]->tier, (int) rs[2]->tier);
+    }
+
+    // a chat being answered (busy) never parks, old and stamp LRU though it is
+    {
+        const fs::path d = root / "recent_busy";
+        fs::create_directories(d);
+        conv::Store st(s, mem, recent_cfg(d, 2, 10, true));
+        auto rs = make_records(st, 3);
+        stamp_age(rs[0], 200);
+        rs[0]->busy = true;
+        stamp_age(rs[1], 10);
+        stamp_age(rs[2], 300);
+        st.settle();
+        CHECK(rs[0]->tier == conv::Tier::device && rs[1]->tier == conv::Tier::device && rs[2]->tier == conv::Tier::host,
+              "busy never parks: %d %d %d", (int) rs[0]->tier, (int) rs[1]->tier, (int) rs[2]->tier);
+    }
+
+    // a chat being saved never parks either: the next old chat goes instead
+    {
+        const fs::path d = root / "recent_saving";
+        fs::create_directories(d);
+        conv::Store st(s, mem, recent_cfg(d, 2, 10, true));
+        auto rs = make_records(st, 3);
+        stamp_age(rs[0], 200);
+        stamp_age(rs[1], 10);
+        stamp_age(rs[2], 300);
+        rs[0]->dirty = true;
+        std::string err;
+        CHECK(st.begin_save(*rs[0], err) && rs[0]->save, "begin_save: %s", err.c_str());
+        st.settle();
+        st.wait_io();
+        CHECK(rs[0]->tier == conv::Tier::device && rs[1]->tier == conv::Tier::device && rs[2]->tier == conv::Tier::host,
+              "saving never parks: %d %d %d", (int) rs[0]->tier, (int) rs[1]->tier, (int) rs[2]->tier);
+    }
+
+    // no turn-end stamp yet: recent, so an old chat parks first
+    {
+        const fs::path d = root / "recent_unstamped";
+        fs::create_directories(d);
+        conv::Store st(s, mem, recent_cfg(d, 1, 10, true));
+        auto rs = make_records(st, 2);
+        // rs[0] keeps the epoch idle_at create() leaves it; rs[1] is old
+        stamp_age(rs[1], 200);
+        st.settle();
+        CHECK(rs[0]->tier == conv::Tier::device && rs[1]->tier == conv::Tier::host,
+              "unstamped is recent: %d %d", (int) rs[0]->tier, (int) rs[1]->tier);
+    }
+
+    // the shortfall path parks in the same order: one shortfall parks the old chat, not the stamp LRU
+    {
+        const fs::path d = root / "recent_shortfall";
+        fs::create_directories(d);
+        bool armed = false;
+        int calls = 0;
+        conv::StoreConfig c = recent_cfg(d, 10, 10, true);
+        c.shortfall = [&](int /*dev*/, size_t /*bytes*/) -> uint64_t {
+            return armed && calls++ == 0 ? 1 : 0;
+        };
+        conv::Store st(s, mem, c);
+        auto rs = make_records(st, 2);
+        stamp_age(rs[0], 10);    // recent, stamp LRU
+        stamp_age(rs[1], 200);   // old
+        armed = true;
+        std::string err;
+        conv::Record* n = st.create(99, err);
+        CHECK(n != nullptr, "create past a shortfall: %s", err.c_str());
+        CHECK(rs[0]->tier == conv::Tier::device && rs[1]->tier == conv::Tier::host && n && n->tier == conv::Tier::device,
+              "shortfall parks old first: %d %d", (int) rs[0]->tier, (int) rs[1]->tier);
     }
 
     fs::remove_all(root);
