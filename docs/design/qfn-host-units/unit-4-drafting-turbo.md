@@ -1,7 +1,7 @@
 # Unit 4 — MTP and n-gram drafting, Turbo
 
 Parent: `docs/design/QFN-ON-HOST.md` §3 Unit 4, §2 (MTP/n-gram, Turbo).
-Depends on Unit 1 (drafting needs the bound engine; Unit 2's pipe is not on
+Depends on Unit 1e (drafting needs the bound engine; Unit 2's pipe is not on
 this unit's critical path). CPU only in this unit's hands; card gates are the
 manager's. Parallel-safe with Units 2 and 3.
 

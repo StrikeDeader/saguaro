@@ -1,7 +1,7 @@
 # Unit 3 — Experts in RAM and on SSD, give-way
 
 Parent: `docs/design/QFN-ON-HOST.md` §3 Unit 3, §2 (RAM/SSD, give-way).
-Depends on Unit 1. CPU only in this unit's hands; card gates are the manager's.
+Depends on Unit 1e. CPU only in this unit's hands; card gates are the manager's.
 Parallel-safe with Units 2 and 4 (disjoint files/seats).
 
 ## Goal

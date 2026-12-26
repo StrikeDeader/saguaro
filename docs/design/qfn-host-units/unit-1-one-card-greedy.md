@@ -16,23 +16,32 @@ today's engine. `QfnModel::bind()` stops refusing; `decode()` serves greedy
 decode through `CudaStep`. `serve/qfn_engine.py`'s `LegacyDriver` path is
 untouched and still the default.
 
-## What moves (extraction — verbatim where possible)
+## Split (required: the load half is ~7,266 lines, not one unit)
 
 `main()`'s load half (`engines/qfn/src/program/generate.cpp:1868-~9134`, the P8
 serve banner at :9134 is the boundary — the serve loop does not move) becomes
-`QfnEngine::load()` in new `models/qfn/qfn_engine.{hpp,cpp}`:
+`QfnEngine::load()` in new `models/qfn/qfn_engine.{hpp,cpp}`, in five sequential
+sub-units, each ≤ ~2,000 lines by span, each building and passing its CPU proof
+alone, today's path still the default:
 
-1. geometry → `WeightTable::load` (weights, PLE :4442, head before cache :6408)
-2. session carve + stage sessions (:5179) → `CudaStep::window_init`
-3. graph capture (:8549) and the `Verifier` bind (`step_cuda.hpp`'s `Bind`)
+| Sub-unit | Span | Moved |
+|---|---|---|
+| 1a | `:1868-~3700` (~1,832) | argv/settings/env resolution into the `load()` entry skeleton |
+| 1b | `~3700-~5179` (~1,479) | geometry → `WeightTable::load` (PLE :4442, dense :4784-5179, head before cache :6408) |
+| 1c | `:5179-6478` (~1,299) | session carve + stage sessions |
+| 1d | `:6478-~7900` (~1,422) | CPU pool (:6478), R4 slot storage (:7210) |
+| 1e | `~7900-9134` (~1,234) | expert fill (:7912), hit path (:8426), graph capture (:8549) → `CudaStep::window_init` / `Verifier` bind (`step_cuda.hpp`'s `Bind`) |
 
 `main()` keeps argv/settings parsing and calls `QfnEngine::load()`; fill points
 stay where they are (the M1/M2 read-once-static lesson: moving a fill point
-changes when a knob is read). `QfnModel::bind()` then sizes the spec's weights
-(`models/qfn/qfn_spec.hpp:262-281` are 0 bytes today) from the loaded table and
-records the plan/exec facts it already keeps (`qfn_model.cpp:32-33`).
+changes when a knob is read). 1a-1d are extraction only: `bind()`/`decode()`
+keep refusing. Only 1e sizes the spec's weights
+(`models/qfn/qfn_spec.hpp:262-281` are 0 bytes today) from the loaded table,
+records the plan/exec facts `qfn_model.cpp:32-33` already keeps, and fills in
+`bind()`/`decode()` (next section). No sub-unit may grow past ~2,000 moved
+lines; split further before starting, and name the new split here.
 
-## What changes (behaviour — behind a switch, OFF until measured)
+## What changes (behaviour — 1e only, behind a switch, OFF until measured)
 
 - `QfnModel::bind()`/`decode()` fill in behind their refusals' names
   (`qfn_model.cpp:40-71`); `prefill()` stays refused until Unit 2.
@@ -54,15 +63,16 @@ greedy decode + save/restore need — and that binding is gated by G4 below
 
 ## CPU proof (this unit's hands)
 
-- `ctest -R 'qfn_(spec|store)_test'` green (existing).
-- New CPU test: `bind()` refuses by name on a pack whose geometry will not
-  read; sizes weights from a fixture GGUF header; `decode()` before `bind()`
-  refuses "not bound".
+- Each sub-unit: `ctest -R 'qfn_(spec|store)_test'` green (existing) and
+  `check_non_linux` rc 0; 1a-1d add no behaviour test (extraction only).
+- 1e: new CPU test — `bind()` refuses by name on a pack whose geometry will
+  not read; sizes weights from a fixture GGUF header; `decode()` before
+  `bind()` refuses "not bound".
 - `check_non_linux` rc 0 (stub proxy only — the Linux-checkable evidence).
 - HIP syntax check on changed `.cu`/`.cpp` files only; CUDA build of touched
   targets only, rc 0.
 
-## Card test owed (manager)
+## Card test owed (manager — after 1e only; 1a-1d owe none)
 
 - **G1** greedy-identical vs `LegacyDriver` (`serve/qfn_engine.py` driving
   `saguaro-qfn --serve`) on the fixed set: short, 32K, 120K. One card, all

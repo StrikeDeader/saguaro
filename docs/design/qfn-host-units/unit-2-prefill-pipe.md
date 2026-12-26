@@ -1,7 +1,7 @@
 # Unit 2 — Prefill pipe
 
 Parent: `docs/design/QFN-ON-HOST.md` §3 Unit 2, §2 (prefill pipe, shared
-openings). Depends on Unit 1. CPU only in this unit's hands; card gates are
+openings). Depends on Unit 1e. CPU only in this unit's hands; card gates are
 the manager's. Parallel-safe with Units 3 and 4 (disjoint files/seats).
 
 ## Goal
