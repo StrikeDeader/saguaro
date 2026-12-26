@@ -103,6 +103,9 @@ void PeerExperts::close() {
         On on(device_);
         if (stream_) cudaStreamSynchronize(stream_);
         if (refill_) cudaStreamSynchronize(refill_);
+        for (auto& p : pending_)   // streams drained above: pending copies have landed
+            if (p.hold) reader_fence::global().release_async_hold(p.epoch);
+        pending_.clear();
         cache_.close();
         if (d_x_) cudaFree(d_x_);
         if (d_out_) cudaFree(d_out_);
@@ -222,26 +225,32 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     // mapped reads: advise the next kAhead pairs so their reads overlap
     constexpr size_t kAhead = 256;
     const bool advise = src.advise_pairs(pick.data(), (int64_t) std::min(kAhead, pick.size()));
+    std::vector<reader_fence::AsyncHold> holds;   // one per async fill, released once the refill stream drains
     for (size_t i = 0; i < pick.size(); ++i) {
         const auto& pr = pick[i];
         if (advise && i + kAhead < pick.size()) (void) src.advise_pairs(&pick[i + kAhead], 1);
         const int32_t slot = cache_.admit(pr.first, pr.second);
+        holds.push_back(src.mark_reads_async());   // before the latch: the fill is async on refill_
         const uint8_t* b = src.blob(pr.first, pr.second);
         if (slot < 0 || b == nullptr || !cache_.fill_slot(slot, b, refill_, err, (int64_t) lay.blob_bytes(pr.first))) {
             err = "peer experts: fill failed: " + err;
-            close();
+            close();   // syncs refill_ first, so the holds' copies have landed before they drop at return
             return false;
         }
         src.note_async_read(b, refill_);   // #1237
         res_[(size_t) (pr.first * n_expert + pr.second)] = slot;
     }
     if (!ck(cudaStreamSynchronize(refill_), "fill", err)) { close(); return false; }
+    holds.clear();
     const auto& f0 = pick.front();
-    if (!cache_.verify_slot(res_[(size_t) (f0.first * n_expert + f0.second)], src.blob(f0.first, f0.second), err,
-                            (int64_t) lay.blob_bytes(f0.first))) {
-        err = "peer experts: " + err;
-        close();
-        return false;
+    {
+        const reader_fence::AsyncHold hold = src.mark_reads_async();
+        if (!cache_.verify_slot(res_[(size_t) (f0.first * n_expert + f0.second)], src.blob(f0.first, f0.second), err,
+                                (int64_t) lay.blob_bytes(f0.first))) {
+            err = "peer experts: " + err;
+            close();
+            return false;
+        }
     }
     resident_ = (int64_t) pick.size();
     return true;
@@ -371,13 +380,15 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
     for (const Swap& s : swaps) {
         const size_t in = (size_t) (s.layer * n_expert_ + s.in), out = (size_t) (s.layer * n_expert_ + s.out);
         const int32_t slot = res_[out];
+        reader_fence::AsyncHold hold = src_->mark_reads_async();   // before the latch: the copy is async
         const uint8_t* b = src_->blob(s.layer, s.in);
         if (slot < 0 || b == nullptr) continue;
         if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(s.layer), cudaMemcpyHostToDevice,
                                 refill_), "refill", err))
             return false;
         res_[out] = kNotResident;              // evicted now: the CPU computes it meanwhile
-        pending_.emplace_back((int32_t) in, slot);
+        pending_.push_back({(int32_t) in, slot, hold.epoch(), true});   // released by apply_pending once the event lands
+        hold.detach();
         ++swaps_;
     }
     return ck(cudaEventRecord(refill_ev_, refill_), "refill event", err);
@@ -390,7 +401,10 @@ void PeerExperts::apply_pending(bool wait) {
         if (wait) cudaEventSynchronize(refill_ev_);
         else if (cudaEventQuery(refill_ev_) != cudaSuccess) return;
     }
-    for (const auto& [i, slot] : pending_) res_[(size_t) i] = slot;
+    for (auto& p : pending_) {
+        res_[(size_t) p.in] = p.slot;
+        if (p.hold) reader_fence::global().release_async_hold(p.epoch);
+    }
     pending_.clear();
 }
 

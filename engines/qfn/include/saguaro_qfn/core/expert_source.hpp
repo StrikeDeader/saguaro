@@ -29,6 +29,7 @@
 #include "saguaro_qfn/core/exchange_storage.hpp"
 #include "saguaro_qfn/core/hit_hook.hpp"
 #include "saguaro_qfn/core/ram_giveback_policy.hpp"   // PLAN-repin-off-batch: the take-back's step knob and round driver
+#include "saguaro_qfn/core/reader_fence.hpp"   // PLAN-relief-reader-fence-142: the give-way waits on this instead of a grace sleep
 #include "saguaro_qfn/kernels/cpu/pool.hpp"
 
 #include <algorithm>
@@ -287,10 +288,22 @@ public:
     virtual uint64_t release(int64_t layer, int64_t expert) { (void) layer; (void) expert; return 0; }
     /// P124e: the resident RAM tier gives way to a growing conversation's K/V - at least `bytes` of its coldest
     /// resident experts handed back (their reads fall back to the files; no result depends on them).  Returns the
-    /// bytes given back, 0 when the tier cannot shrink (nothing resident, pinned whole, or no handler).  May wait
-    /// a grace window for CPU readers that latched a trimmed blob before its offset was trimmed; the caller must
-    /// have the devices quiet, and the engine holds it as a slow path (a K/V pin that RAM refused).
+    /// bytes given back, 0 when the tier cannot shrink (nothing resident, pinned whole, or no handler).  Waits on
+    /// the reader fence for the CPU readers that latched a blob before the trim flipped its offset (a reader that
+    /// takes longer than the fence's wait gets nothing back this time - the trims stay, the take-back restores);
+    /// the caller must have the devices quiet, and the engine holds it as a slow path (a K/V pin that RAM refused).
     virtual uint64_t relieve_ram(uint64_t bytes) { (void) bytes; return 0; }
+    /// PLAN-relief-reader-fence-142: the reader's side of the give-way's fence.  A CPU-lane reader that holds a
+    /// blob pointer past the call (a queued job, a staged copy, a thread's compute window) marks its window with
+    /// this; the source's relief waits for every mark that started before its offset flip before it discards.
+    /// The default marks nothing (a source with no give-way to fence); the mark is an RAII object - hold it from
+    /// the latch to the last touch of the bytes.
+    virtual reader_fence::Mark mark_reads() { return reader_fence::Mark(); }
+    /// PLAN-relief-reader-fence-142: the stored-pointer / async-copy counterpart of mark_reads().  Acquire
+    /// BEFORE latching a blob pointer that outlives the call (a stored sl.src, an async H2D source) and
+    /// release it on the thread that knows the device copy has landed - unlike a Mark it may move threads.
+    /// The default marks nothing (a source with no give-way to fence).
+    virtual reader_fence::AsyncHold mark_reads_async() { return reader_fence::AsyncHold(); }
     /// paul-oom-140b6: the bytes relieve_ram could hand back now - what a K/V grow's give-way really frees (the
     /// GPU-registered share never counts: the grow path cannot unregister it).  The host guarantee at load reads it.
     virtual uint64_t relievable_ram_bytes() const { return 0; }
@@ -567,6 +580,11 @@ struct ExpertDispatch {
     // pool - queries it: SUCCESS means the GPU finished while the CPU was working, NOT-READY means it had not.
     // Same shape as the doorbell's `rings_mid_graph`, and for the same reason.
     void* hit_done = nullptr;      ///< cudaEvent_t, created at session setup
+    /// PLAN-relief-reader-fence-142: a fill_slot copy queued from a latched blob, whose reader_fence
+    /// AsyncHold (epoch) is released only once its own event lands.  Polls happen at expert_hit_run
+    /// entry, so a relief waits for the DMA instead of discarding under it.
+    struct HitFillHold { uint64_t epoch = 0; void* ev = nullptr; };   ///< cudaEvent_t, one per fill
+    std::vector<HitFillHold> hit_fill_holds;
     int64_t hit_ready = 0;         ///< layers where the hit work was DONE by the time the pool returned
     int64_t hit_late = 0;          ///< layers where it was not
     /// The candidate fix, as an A/B arm: enter the driver once right after the hit launch.  If submission is
@@ -947,6 +965,12 @@ public:
     /// reading the registered pages over PCIe there.  The trimmed places are remembered for restore_resident.
     uint64_t relieve_ram_floor(uint64_t bytes, uint64_t floor_live_bytes, int64_t* experts_given = nullptr,
                                bool allow_unpin = false);
+    /// PLAN-relief-reader-fence-142: the reader side of the give-way's fence - the process-wide fence every
+    /// FileExpertSource's relief waits on (relieve_ram_floor phase 2).  Hold the mark from the latch of a
+    /// complement pointer to the last touch of its bytes; the relief waits for marks that started before its
+    /// offset flip, and gives nothing back this time when a mark outlasts the wait.
+    reader_fence::Mark mark_reads() override { return reader_fence::global().enter(); }
+    reader_fence::AsyncHold mark_reads_async() override { return reader_fence::global().hold_async(); }
     /// P125y 3): take back what the give-way handed over - the HOTTEST trimmed experts first, re-read from the
     /// files into their places (`bytes` of them), the offsets re-published, the working-set lock and the GPU
     /// registration retaken best-effort.  A place the adaptive tier gave another expert since is left alone, and
@@ -1306,6 +1330,7 @@ private:
     struct Trim { size_t index; uint64_t off, len; };
     std::vector<Trim> complement_trims_;                  ///< coldest first (a take-back walks it from the back)
     std::atomic<int64_t> complement_trim_n_{0};
+    std::atomic<bool> relief_gaveup_said_{false};         ///< PLAN-relief-reader-fence-142: the fence's give-up was logged for this streak (phase 2 runs without complement_mu_, so concurrent reliefs race on it unless atomic)
     uint64_t complement_pin_pref_ = 0;                    ///< the registered prefix a give-way unregistered
     uint64_t complement_lock_end_ = 0;                    ///< the working-set lock was asked over [lock_off, end)
     /// (re-)register the hottest `want` bytes of the complement, cut at an expert boundary (the #1250 rule: a

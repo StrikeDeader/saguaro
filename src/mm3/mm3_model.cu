@@ -979,7 +979,7 @@ struct Model::Impl {
 #if defined(__linux__) && defined(MAYA_USE_HIP)
         if (::mprotect(p, bytes, PROT_READ | PROT_WRITE) != 0) {   // (kvh_unregister locked it: ROCm keeps the registration)
             cudaGetLastError();
-            err = "KV streaming: " + std::to_string(bytes >> 20) + " MB of pinned host memory not unlocked (RAM?)";
+            err = "KV streaming: " + std::to_string(bytes >> 20) + " MB of pinned host memory not unlocked (range lock?)";
             return false;
         }
 #endif
@@ -994,7 +994,9 @@ struct Model::Impl {
         if (bytes == 0) return true;
         if (cudaHostUnregister(p) != cudaSuccess) { cudaGetLastError(); return false; }   // (still pinned: keep the pages)
 #if defined(__linux__) && defined(MAYA_USE_HIP)
-        if (::mprotect(p, bytes, PROT_NONE) != 0) return true;   // (lock first: ROCm faults the discarded pages back in)
+        // (fault 3, ref/SECOND-LOOKS-142B.md section 1: the lock failing means the MADV_DONTNEED below never runs,
+        // so the RAM is still resident - answer false so a caller's freed figure does not count what it kept)
+        if (::mprotect(p, bytes, PROT_NONE) != 0) return false;   // (lock first: ROCm faults the discarded pages back in)
 #endif
 #if defined(__linux__)
         (void) ::madvise(p, bytes, MADV_DONTNEED);
@@ -1125,8 +1127,9 @@ struct Model::Impl {
                 for (int i = 0; i < 4; ++i)
                     if (sl.a[i] != nullptr) {
                         const size_t bytes = (to - from) * sl.bpp[i];
-                        kvh_unregister(sl.a[i] + from * sl.bpp[i], bytes);
-                        freed += bytes;
+                        // (fault 3: count only the bytes the unregister really gave back - a run whose lock failed
+                        // kept its RAM resident, and the freed figure the relief reports must not claim it)
+                        if (kvh_unregister(sl.a[i] + from * sl.bpp[i], bytes)) freed += bytes;
                     }
             }
         }

@@ -2919,6 +2919,42 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(evict_experts_test PRIVATE maya_gpu_fake maya_warnings Threads::Threads)
   add_test(NAME evict_experts_test COMMAND evict_experts_test)
   set_tests_properties(evict_experts_test PROPERTIES TIMEOUT 120)
+  # PLAN-relief-reader-fence-142 step 4: the RAM tier's reader fence on gpu::fake - the give-way waits for the
+  # CPU readers inside a trimmed blob instead of sleeping a guessed 250 ms.  The three properties the plan
+  # names: a reader holding a blob keeps its bytes across the relief, reads beside trim/restore reliefs never
+  # see a zeroed or wrong page, and a never-ending reader makes the relief give up (a later one succeeds once
+  # the take-back restores the tier).  The fake-shim shape of the expert-cache tests above plus the seats
+  # expert_source.cpp pulls in (the pool, the NUMA placement, the pinned arena); pinned.cu compiles as C++
+  # against the compat shim - the property is set in this directory's scope only, so strata_core's CUDA
+  # compile of the same file (the SAGUARO_QFN=ON build) is untouched.  No GPU, no CUDA toolkit.
+  set_source_files_properties(engines/qfn/src/core/pinned.cu PROPERTIES LANGUAGE CXX)
+  add_executable(relief_fence_test
+    engines/qfn/tests/core/relief_fence_test.cpp
+    engines/qfn/src/core/expert_source.cpp engines/qfn/src/core/expert_cache.cpp engines/qfn/src/core/vmm.cpp
+    engines/qfn/src/core/pinned.cu
+    engines/qfn/src/core/qfn_prefetch.cpp engines/qfn/src/core/conversation_memory.cpp
+    engines/qfn/src/platform/memory.cpp engines/qfn/src/platform/numa_cpus.cpp engines/qfn/src/platform/numa.cpp
+    engines/qfn/src/platform/numa_placement.cpp engines/qfn/src/core/numa_place.cpp
+    engines/qfn/src/kernels/cpu/expert_layout.cpp engines/qfn/src/kernels/cpu/hadamard.cpp
+    engines/qfn/src/kernels/cpu/pool.cpp)
+  target_include_directories(relief_fence_test PRIVATE
+    src/gpu/fake/compat src/gpu/fake engines/qfn/include include
+    runtime/mem/include runtime/mem runtime/platform/include runtime/sample/include runtime/conv/include src)
+  target_link_libraries(relief_fence_test PRIVATE maya_gpu_fake maya_warnings Threads::Threads)
+  # The test never reaches the pool's GEMM compute (relief / trim / restore / blob reads only), so the
+  # unreachable expert kernels are trimmed at link time rather than dragging the whole kernel layer into a
+  # fence test: per-function / per-data sections plus dead-section stripping.  GNU ld / lld (the Linux
+  # cpu-ctest job) and Apple's ld64 spell it differently; MSVC never builds this block (Windows CI sets
+  # MAYA_BUILD_TESTS=OFF).
+  if(APPLE)
+    target_compile_options(relief_fence_test PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(relief_fence_test PRIVATE -Wl,-dead_strip)
+  elseif(NOT MSVC)
+    target_compile_options(relief_fence_test PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(relief_fence_test PRIVATE -Wl,--gc-sections)
+  endif()
+  add_test(NAME relief_fence_test COMMAND relief_fence_test)
+  set_tests_properties(relief_fence_test PROPERTIES TIMEOUT 120)
   # MU-7 (ref/DESIGN-metal-unify.md P4 item 4; ref/PLAN-migration.md P4 item 4): the shared host's "weights
   # mapped, own residency" branches on gpu::fake - the session-state carve and the weight upload's pinned staging.
   # Declaration set: no device carve (untouched address space, the fake records nothing) and no pinned staging (the
