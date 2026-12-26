@@ -460,6 +460,54 @@ int main() {
             delete m;
         }
 
+        // ---- nc-read-ram-142 step 4: partial streaming past a small stream cap - a 160-token read
+        // (one pass, T >= kStreamMinRows) with 8 VRAM experts and a cap of 4: every MoE layer has
+        // more distinct misses than the cap, so the switch-off arm streams nothing and the lane
+        // runs all of them, while the switch-on arm streams the cap and lanes the rest - the same
+        // logits bit for bit either way
+        {
+            std::vector<int32_t> longtok;
+            for (int r = 0; r < 4; ++r) longtok.insert(longtok.end(), tok.begin(), tok.end());
+            auto read_long = [&](NcModel& m, std::vector<float>& lg) {
+                PartArena a;
+                a.alloc(m.layout(), 256, m.part_devs());
+                return m.prefill_logits(at(a, 1, 0), std::span<const int32_t>(longtok), lg);
+            };
+            std::vector<float> blg;
+            {
+                NcModel base(cfg);
+                CHECK(base.bind({}).ok, "partial-stream base: bind");
+                const sm::Status rst = read_long(base, blg);
+                CHECK(rst.ok && !blg.empty(), "partial-stream base: the long read: %s", rst.message.c_str());
+            }
+            ResidencyOpts ro;
+            ro.vram_experts = 8;
+            ro.stream_cap = 4;
+            NcOptions o;
+            o.residency = true;
+            o.res = ro;
+            NcModel m(cfg, o);
+            CHECK(m.bind({}).ok, "partial-stream: bind");
+            std::vector<float> lg;
+            const sm::Status rst = read_long(m, lg);
+            CHECK(rst.ok, "partial-stream: the long read: %s", rst.message.c_str());
+            CHECK(lg == blg, "partial-stream: the all-VRAM long-read logits bit for bit");
+            const bool on = [] {
+                const char* e = std::getenv("NEMOCHONK_STREAM_PARTIAL");
+                return e && std::atoi(e) != 0;
+            }();
+            if (on) {
+                CHECK(m.experts()->stats().stream_copies > 0 && m.experts()->stats().stream_partial > 0,
+                      "partial-stream on: copies %llu, partial layers %llu",
+                      (unsigned long long) m.experts()->stats().stream_copies,
+                      (unsigned long long) m.experts()->stats().stream_partial);
+                CHECK(m.experts()->stats().lane_ram > 0, "partial-stream on: the lane ran the rest");
+            } else {
+                CHECK(m.experts()->stats().stream_copies == 0 && m.experts()->stats().stream_partial == 0,
+                      "partial-stream off: no streamed copies past the cap");
+            }
+        }
+
         // ---- N1.4: the DSA K/V host tier - decode reads the picks' rows from the host region, bit for bit the
         // all-VRAM part's; windows 8 / 12 / 24 cells; growth to a 1M-cell reserve that costs only the rows written;
         // park / restore into another window
