@@ -1378,7 +1378,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
   add_library(maya_engine STATIC src/core/expert_source.cpp src/core/remote_experts.cpp
     src/core/expert_cache.cpp
-    src/core/glm_model.cu src/core/glm_fast_path.cu src/core/glm_prefill.cu src/core/glm_multi.cu src/core/glm_rows.cu
+    src/core/glm_model.cu src/core/glm_fast_path.cu src/core/glm_prefill.cu src/core/glm_multi.cu src/core/glm_host.cu src/core/glm_rows.cu
     src/core/glm_window.cu src/core/glm_dflash.cu src/core/glm_mtp.cu src/core/glm_mtp_rows.cu)
   target_include_directories(maya_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # maya_spec since int-136: glm_dflash.cu's lookup block (port-maya-1166, PR #1166) calls SuffixDrafter's

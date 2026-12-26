@@ -133,6 +133,34 @@ public:
     bool load_pack_split(const std::string& pack_dir, int64_t max_ctx, const std::vector<int>& bounds,
                          const std::vector<int>& devs, std::string& err);
     static constexpr int kMaxParts = 16;
+    // ---- under the shared model host (src/core/glm_host.cu; models/glm): the engine holds no conversation, each call
+    // binds one whose memory the host allocated.  host_mode() before load_pack / load_pack_split: no state arena, no
+    // sequences; pool_bytes[i]: part i's expert pool at most (the host's plan)
+    void host_mode(std::vector<uint64_t> pool_bytes) {
+        host_state_ = true;
+        host_pool_ = std::move(pool_bytes);
+    }
+    static constexpr uint64_t kHostMarkBytes = 64;
+    /// One part's state in one conversation: the fixed part, and per DSA layer a run of latent rows and of pooled keys
+    /// (`runs` runs of cells x lat_row / pool_row bytes, in layer order)
+    struct HostPart {
+        int dev = 0, l0 = 0, l1 = 0, runs = 0;
+        uint64_t fixed_bytes = 0, lat_row = 0, pool_row = 0;
+    };
+    std::vector<HostPart> host_parts() const;
+    struct HostState {
+        void *fixed = nullptr, *lat = nullptr, *pool = nullptr;
+        uint64_t fixed_bytes = 0;
+        int64_t cells = 0;
+    };
+    /// A conversation at `pos` bound on every part (pos 0: a new one, its fixed part zeroed) and let go again: the
+    /// devices done with it, its new position noted in it.  ok = false: the call failed, the state serves nothing but 0
+    bool host_bind(const std::vector<HostState>& parts, int64_t pos, std::string& err);
+    bool host_unbind(bool ok, bool read, std::string& err);
+    bool host_logits(float* dst, bool on_device, std::string& err);   // the last forward()'s row
+    /// The expert pool on card `dev`: slots given up for the host's conversations / taken back; the bytes
+    uint64_t host_give(int dev, uint64_t bytes);
+    uint64_t host_take(int dev, uint64_t bytes);
     /// The fast decode path (src/core/glm_fast_path.cu) is the default for packs; SAGUARO_GLM_SLOW=1
     /// keeps the correctness-first per-op path (the reference the fast path is checked against).
     bool fast() const { return fast_ != nullptr; }
@@ -1007,6 +1035,17 @@ public:
     std::mutex el_mu_;
     bool elastic() const { return !el_.empty(); }
     int seq_index() const { return seq_.empty() ? 0 : cur_seq_; }
+    bool host_state_ = false, host_failed_ = false;        // the shared host's mode (glm_host.cu); its last call failed
+    std::vector<uint64_t> host_pool_;
+    int64_t host_cells_ = 0;                               // the bound conversation's cells (0: none bound)
+    std::map<const void*, std::array<const void*, 3>> host_seen_;   // fixed part -> the caches its graphs were captured with
+    HostPart host_part() const;
+    bool host_bind_part(const HostState& s, int64_t pos, std::string& err);
+    bool host_ready(int64_t end, std::string& err) const {
+        if (!host_state_ || (state_ != nullptr && end <= host_cells_)) return true;
+        err = state_ == nullptr ? "glm host: no conversation is bound" : "glm host: the call passes the conversation's cells";
+        return false;
+    }
     // reserve (+ back the fixed part: state, rings, snapshots, when back_fixed); c's layout and snapshot pointers.
     // G21: ring_rows > 0 (--kv-streaming) lays the latent regions out as the resident ring instead of whole-context
     bool el_create(int64_t ctx, SeqCtx& c, std::string& err, bool back_fixed = true, int64_t ring_rows = 0);

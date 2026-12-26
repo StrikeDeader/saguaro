@@ -803,7 +803,7 @@ void Glm5Model::reset() {
     // waits on it - the next conversation's prompt read the previous one's state, and the memset landed in the middle
     // of it (#133: a conversation taken back from a slot answered the other one's question, then looped).
     if (fast_ != nullptr) {
-        cudaMemsetAsync(state_, 0, state_bytes_, fast_->cs);
+        if (state_ != nullptr) cudaMemsetAsync(state_, 0, state_bytes_, fast_->cs);
         if (pool_x_ != nullptr)
             cudaMemsetAsync(pool_x_, 0, (size_t) pool_xbytes_, fast_->cs);   // (the bound sequence's pool rows too)
         kv_stream_reset_maps();   // (the zeroed slots hold no block now - on the same stream)
@@ -1239,6 +1239,7 @@ bool Glm5Model::forward(const std::vector<int32_t>& tokens, std::vector<float>& 
         err = "glm5_model: the sequence exceeds max_ctx";
         return false;
     }
+    if (!host_ready(pos_ + (int64_t) tokens.size(), err)) return false;
     if (fast_ != nullptr) return forward_fast(tokens, logits_out, err);
     // more than one token at a time + a split = the teacher-forced pipeline (SAGUARO_GLM_PIPE=0
     // forces the serial per-token path, for A/B and as a fallback)
@@ -1546,6 +1547,8 @@ bool Glm5Model::load_pack_split(const std::string& pack_dir, int64_t max_ctx, co
             p->defer_lane_ = true;
             p->dflash_path_ = dflash_path_;   // the drafter: the part with the head loads it, every part sizes for it
             p->profile_path_ = profile_path_;   // every part reads the same profile
+            p->host_state_ = host_state_;
+            p->host_pool_ = host_pool_;
             p->head_half_ = i == helper;
             th.emplace_back([&, i, l0, l1, p] {
                 ok[(size_t) i] = p->load_pack(pack_dir, max_ctx, errs[(size_t) i], devs[(size_t) i], l0, l1);
@@ -1592,6 +1595,8 @@ bool Glm5Model::load_pack_split(const std::string& pack_dir, int64_t max_ctx, co
         m->split_devs_ = devs;
         m->dflash_path_ = dflash_path_;
         m->profile_path_ = profile_path_;   // every part reads the same profile
+        m->host_state_ = host_state_;
+        m->host_pool_ = host_pool_;
         m->head_half_ = i == helper;
         if (!m->load_pack(pack_dir, max_ctx, err, devs[(size_t) i], l0, l1)) {
             if (prev != nullptr) prev->split_next_.reset();
@@ -3893,8 +3898,16 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     // regions out as the resident ring (its ring_rows), the context's latent rows live in the host copy's granules,
     // and the ring is backed slot by slot as the resolve claims it - kv_ctl_ring keeps every map's clock under
     // what is mapped.  A refusal names why and the static state loads, streaming and all, as it did before.
-    const bool el_stream = el_want && kv_cells > 0 && el_create(max_ctx, ec, el_err, true, kv_cells);
-    if (el_stream || (el_want && kv_cells == 0 && el_create(max_ctx, ec, el_err))) {
+    const bool el_stream = !host_state_ && el_want && kv_cells > 0 && el_create(max_ctx, ec, el_err, true, kv_cells);
+    if (host_state_) {
+        if (!fast_mode_ || kv_cells > 0) {
+            err = "glm host: SAGUARO_GLM_SLOW and SAGUARO_GLM_KV_RESIDENT are not served on the model host";
+            return false;
+        }
+        state_bytes_ = 0;
+        std::fprintf(stderr, "glm host: CUDA%d the conversations' state is the host's (%lld tokens each at most)\n", dev_,
+                     (long long) max_ctx);
+    } else if (el_stream || (el_want && kv_cells == 0 && el_create(max_ctx, ec, el_err))) {
         kda_S_ = ec.kda_S;
         kda_conv_ = ec.kda_conv;
         dsa_lat_ = ec.dsa_lat;
@@ -3958,7 +3971,7 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
         }
         if (kv_cells > 0 && !kv_stream_setup(kv_cells, err)) return false;
     }
-    if (fast_mode_ && !seq_alloc_arenas(err)) return false;   // SAGUARO_GLM_SEQS: before the expert pool takes the rest
+    if (fast_mode_ && !host_state_ && !seq_alloc_arenas(err)) return false;   // SAGUARO_GLM_SEQS: before the expert pool takes the rest
 
     const int64_t ff_max = std::max<long long>({g_.n_ff_dense, (int64_t) g_.n_ff_exp * g_.n_shared});
     int64_t s = 0;
