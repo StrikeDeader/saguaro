@@ -4897,31 +4897,90 @@ def plan_engine_env(cfg: dict) -> dict:
         return child_env(cfg)
 
 
+def _plan_crashed(rc: int | None) -> bool:
+    """True when an exit status says the process was ended by the system, not by the engine leaving by itself:
+    a negative status on POSIX (killed by a signal), a Windows NTSTATUS error code, or a shell's 128+signal
+    encoding (a wrapper script, not a direct exec).  A crash is never a verdict: a process killed by a signal
+    did not finish answering, so nothing on its stdout - even a JSON object that names "valid" - is read as
+    one."""
+    if rc is None:
+        return False
+    if rc < 0:
+        return True
+    if 0xC0000000 <= (rc & 0xFFFFFFFF) < 0xD0000000:
+        return True
+    return rc in (132, 134, 136, 137, 138, 139)   # 128 + SIGILL / SIGABRT / SIGFPE / SIGKILL / SIGBUS / SIGSEGV
+
+
+def _plan_exit_words(rc: int) -> str:
+    """What an exit status says, in plain words - "killed by signal 11 (SIGSEGV)", "exit code 0xC0000005",
+    or "exit code N".  The exit code alone, never the engine's own text."""
+    if rc < 0:
+        try:
+            import signal
+            sig = signal.Signals(-rc)
+            return f"killed by signal {-rc} ({sig.name})"
+        except (ValueError, AttributeError):
+            return f"killed by signal {-rc}"
+    code = rc & 0xFFFFFFFF
+    if 0xC0000000 <= code < 0xD0000000:
+        return f"exit code 0x{code:08X}"
+    return f"exit code {rc}"
+
+
 def plan_verdict(exe: Path, cfg_path: Path, timeout: int = 120) -> tuple[dict | None, str]:
     """The CTX-8 check's engine half (ARCH 5.2b): the NEW engine's planner answers for this config - `exe --plan
     --settings-file <config> --json`, the format p3-plan-at-load's --plan adds: one JSON verdict on stdout,
     {"valid": true}, or {"valid": false} with the numbers - "need" and "have", "shortfall", "largest" (the
     largest term) and "suggestions" (the fixes it offers; {"max_context": N} is the update's choice 1).  Returns
-    (the verdict, why): None when the engine cannot answer, why saying why - an engine from before the planner
-    exits "unknown argument" (rc 2, the strata-device main's rule: an unknown argument ends the run before any
-    device work) and the update goes on as it did before the check.  The why is the setup's and the update's own
-    plain words plus the exit code - NEVER the engine's own text: an engine that cannot answer prints its usage
-    text, and the user gets one plain line for it, never that text (PLAN-model-host-plan-141 item 2).  Nothing
-    here loads weights: the planner is pure arithmetic over the config and the machine's facts (the strata-plan
-    precedent), and an engine that does not answer in time is killed, not left running."""
+    (the verdict, why): None when the engine cannot answer, why saying which kind of cannot - the four kinds
+    the engines in this tree answer with, each named by its own prefix so the callers treat them as what they
+    are (a crash is never read as "fits"):
+
+      * "crash: ..." - the engine was killed by a signal (or ended with an NTSTATUS / 128+signal status):
+        no verdict is taken from its stdout, however JSON-shaped it looks.
+      * "missing engine: ..." - there is no engine at `exe` to ask.
+      * "refusal: ..." - a planner engine (families.planner: QFN/Qwen4, the model host) exited 1 with no
+        verdict - the host's --plan returns 1 with no JSON when the device set has no placement for the
+        family, as against its verdict form (exit 0, valid or not).
+      * anything else - no planner to ask (an engine from before the planner exits "unknown argument",
+        rc 2, before any device work; Inkling's engine exits 1 the same way) and the update goes on as it
+        did before the check.
+
+    A verdict is read only from an exit 0 or 1 (QFN's 0 valid / 1 invalid, the host's 0 for both verdicts).
+    The why is the setup's and the update's own plain words plus the exit code - NEVER the engine's own
+    text: an engine that cannot answer prints its usage text, and the user gets one plain line for it, never
+    that text (PLAN-model-host-plan-141 item 2).  Nothing here loads weights: the planner is pure arithmetic
+    over the config and the machine's facts (the strata-plan precedent), and an engine that does not answer
+    in time is killed, not left running."""
+    if not exe.is_file():
+        return None, f"missing engine: {exe} is not there"
     cmd = [str(exe), "--plan", "--settings-file", str(cfg_path), "--json"]
     try:
-        env = plan_engine_env(read_json(cfg_path))
+        cfg = read_json(cfg_path)
+        is_planner = families.planner(setup_family(cfg))
+    except (ImportError, OSError, TypeError, ValueError, SystemExit, KeyError):
+        cfg, is_planner = {}, False
+    try:
+        env = plan_engine_env(cfg) if cfg else plan_engine_env(read_json(cfg_path))
     except (ImportError, OSError, TypeError, ValueError, SystemExit) as e:   # (no verdict: never a refusal)
         return None, f"the config's cards could not be read ({e})"
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         return None, f"the engine did not answer in {timeout} s"
+    except FileNotFoundError as e:                          # (the file vanished between the check and the run)
+        return None, f"missing engine: {exe} could not be found ({e.strerror or e})"
     except OSError as e:
         return None, f"the engine could not be run ({e.strerror or e})"
+    if _plan_crashed(r.returncode):
+        return None, f"crash: the engine crashed ({_plan_exit_words(r.returncode)}) - no plan verdict"
+    if r.returncode not in (0, 1):
+        return None, f"no plan verdict in its answer (exit {r.returncode})"
     verdict = _plan_json(r.stdout or "")
     if verdict is None:
+        if r.returncode == 1 and is_planner:
+            return None, "refusal: the engine refused the plan check (exit 1) with no verdict"
         return None, f"no plan verdict in its answer (exit {r.returncode})"
     return verdict, ""
 
@@ -5209,6 +5268,13 @@ def setup_plan_check(a, cfg_path: Path, exe: Path, shown: str, reask, rewrite) -
     while True:
         verdict, why = plan_verdict(exe, cfg_path)
         if verdict is None:
+            if why.startswith(("crash:", "refusal:", "missing engine:")):
+                # A planner engine that crashed, refused or is missing is not "no planner to ask": the
+                # config just written will not run with this engine, so the setup stops and says so,
+                # rather than going on as if it fit.
+                fail(f"{cfg_path.name}: {why}",
+                     "rebuild the engine (--setup --rebuild) and set the model up again; "
+                     "a crash or refusal here is the engine's, not the config's")
             say(f"{cfg_path.name}: the engine cannot answer the plan check ({why}) - the setup goes on as before")
             return cfg_path
         if verdict.get("valid"):
@@ -5303,7 +5369,9 @@ def do_update(a) -> int:
     (3) cancel and stay; invalid unattended (--yes, supervised, no tty)
     - stop without asking, with the checkout, the engines and the stamps from before back in place, the block noted
     for /health and the exit code non-zero (never silently shrink, never silently force, never leave the old
-    release unable to start)."""
+    release unable to start).  A plan check with no planner (exit 2 / unknown argument) goes on as before;
+    one the new engine crashes on, refuses with no verdict, or is missing for restores the engine from before
+    and leaves this config un-updated (a crash is never read as "fits")."""
     running = _git(ROOT, "rev-parse", "HEAD").stdout.strip()
     # the ref before this run's checkout moved it - CTX-8's cancel puts it back (D-033: "cancel and stay"): the
     # re-exec'd run reads it from the environment (its own HEAD is already the new ref); None when HEAD has not
@@ -5608,6 +5676,22 @@ def do_update(a) -> int:
         #  release keeps running and /health names the choice needed.  An engine that cannot answer is not a
         #  refusal: the update goes on as it did before the check.)
         verdict, why = plan_verdict(exe, p)
+        if verdict is None and why.startswith(("crash:", "refusal:", "missing engine:")):
+            # The new engine crashed on --plan, refused it with no verdict, or is not there: that is not
+            # "no planner to ask" (an exit 2 / unknown argument) - the build that just landed does not
+            # answer for this config, so the engine and reader from before go back (as on a failed build)
+            # and this config is not updated.  A crash is never read as "fits".
+            warn(f"  {p.name}: the plan check failed ({why}) - the engine from before goes back and "
+                 f"this config is not updated")
+            aside = restore_engine_prev(p.name, exe, aside, backup, lib_stage, stamp_before)
+            put_files_back(engine_records)
+            vaside = restore_reader_prev(p.name, vexe, vaside, vbackup)
+            put_files_back(reader_records)
+            shutil.rmtree(stage, ignore_errors=True)
+            clear_aside(aside, p.name)
+            clear_aside(vaside, p.name)
+            failed.append(p)
+            continue
         if verdict is None:
             say(f"  {p.name}: the engine cannot answer the plan check ({why}) - the update goes on as before")
         elif not verdict.get("valid") and plan_only_overallocated(verdict):

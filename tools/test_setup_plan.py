@@ -82,6 +82,18 @@ exit 2
 # from an engine from before --plan.
 NO_PLAN_WIN = "@echo off\r\necho \"saguaro-qfn: unknown argument '--plan'\" 1>&2\r\nexit /b 2\r\n"
 
+# (plan-check-143: the other three answers an engine gives.  CRASH_PLAN prints a valid-looking verdict and
+#  then kills itself by a signal: a crash is never read as "fits", however JSON-shaped its stdout looks.
+#  REFUSAL_PLAN is the host's --plan refusal: exit 1, no JSON (a planner engine that cannot place the
+#  config).  Both are POSIX scripts, so their tests skip on Windows.)
+CRASH_PLAN = '''#!/bin/sh
+echo '{"valid": true}'
+kill -SEGV $$
+'''
+REFUSAL_PLAN = '''#!/bin/sh
+exit 1
+'''
+
 
 def fake_engine(folder: Path, name: str = "saguaro-qfn", source: str = FAKE_PLAN) -> Path:
     """An executable fake engine at `folder`/name: the --plan the setup runs.  On Windows the engine is
@@ -198,6 +210,47 @@ class PlanJsonScan(unittest.TestCase):
             maya._plan_json(text)
         self.assertTrue(seen, "the scan runs")
         self.assertEqual(set(seen), {len(text)})   # (the whole answer, not a slice per brace)
+
+
+class PlanVerdictKinds(unittest.TestCase):
+    """plan_verdict's four kinds (plan-check-143): a verdict is read only from exit 0/1, a crash is never
+    read as "fits", a planner engine's exit 1 with no verdict is a refusal, a non-planner's exit 1 (Inkling)
+    is the ordinary no-planner, and an engine that is not there is named as such."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t, True)
+
+    @unittest.skipIf(os.name == "nt", "the crash fake is a POSIX shell script")
+    def test_a_crash_is_never_a_verdict_even_with_valid_json_on_stdout(self):
+        exe = fake_engine(self.t / "build" / "qfn", source=CRASH_PLAN)
+        verdict, why = maya.plan_verdict(exe, written(self.t, ctx=65536))
+        self.assertIsNone(verdict)
+        self.assertTrue(why.startswith("crash:"), why)
+        self.assertIn("SIGSEGV", why)
+
+    @unittest.skipIf(os.name == "nt", "the refusal fake is a POSIX shell script")
+    def test_a_planner_exit_1_with_no_verdict_is_a_refusal(self):
+        exe = fake_engine(self.t / "build" / "qfn", source=REFUSAL_PLAN)
+        verdict, why = maya.plan_verdict(exe, written(self.t, ctx=65536))
+        self.assertIsNone(verdict)
+        self.assertTrue(why.startswith("refusal:"), why)
+
+    @unittest.skipIf(os.name == "nt", "the exit-1 fake is a POSIX shell script")
+    def test_a_non_planner_exit_1_is_the_ordinary_no_planner(self):
+        # (Inkling's engine exits 1 on an unknown argument, like the others' 2: no planner, goes on.)
+        exe = fake_engine(self.t / "build" / "ik2", name="saguaro-ik2", source=REFUSAL_PLAN)
+        cfg = self.t / "saguaro-ik2.json"
+        cfg.write_text(json.dumps({"exe": str(exe), "args": [], "model_name": "Inkling-2-Mini"}))
+        verdict, why = maya.plan_verdict(exe, cfg)
+        self.assertIsNone(verdict)
+        self.assertEqual(why, "no plan verdict in its answer (exit 1)")
+
+    def test_an_engine_that_is_not_there_is_named_as_missing(self):
+        verdict, why = maya.plan_verdict(self.t / "build" / "qfn" / "saguaro-qfn",
+                                         written(self.t, ctx=65536))
+        self.assertIsNone(verdict)
+        self.assertTrue(why.startswith("missing engine:"), why)
 
 
 class Check(unittest.TestCase):
@@ -320,6 +373,25 @@ class Check(unittest.TestCase):
         self.assertIn("goes on as before", out)
         self.assertNotIn("usage", out)
         self.assertNotIn("unknown argument", out)
+
+    @unittest.skipIf(os.name == "nt", "the crash fake is a POSIX shell script")
+    def test_a_crashing_engine_fails_the_setup(self):
+        # (plan-check-143: a crash on --plan is not "no planner to ask" - the setup stops, it does not go
+        #  on as if the config fit.)
+        exe, cfg = self.engine(source=CRASH_PLAN), written(self.t, ctx=1048576)
+        before = cfg.read_text()
+        with self.assertRaises(SystemExit):
+            self.run_check(exe, cfg, a=args(yes=True))
+        self.assertEqual(cfg.read_text(), before)
+
+    @unittest.skipIf(os.name == "nt", "the refusal fake is a POSIX shell script")
+    def test_a_refusing_engine_fails_the_setup(self):
+        # (plan-check-143: a planner engine's exit 1 with no verdict is a refusal, not a skip.)
+        exe, cfg = self.engine(source=REFUSAL_PLAN), written(self.t, ctx=1048576)
+        before = cfg.read_text()
+        with self.assertRaises(SystemExit):
+            self.run_check(exe, cfg, a=args(yes=True))
+        self.assertEqual(cfg.read_text(), before)
 
     def test_a_config_naming_force_config_gets_the_ordinary_offer(self):
         """p3-force UPDATE 1 (Ken 12-17, D-041): force_config is withdrawn - a config still naming it is
