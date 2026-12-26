@@ -6,7 +6,9 @@
 // one step; a third request waits for a row; a cancel ends one row and not the other; a continuation reuses the
 // whole history; an edited reply reuses the reply-start checkpoint; park + restore over the resident limit; a
 // save to the session dir, a new store (a restart) and a continuation from the file; a seeded sampled request
-// repeats; stop / length; a bad prompt fails alone.
+// repeats; stop / length; a bad prompt fails alone; logprobs (host-logprobs-142): every written token's row -
+// the known logits' own log-softmax, penalties over the cell's window, drafted tokens, the k's clamp, a stop
+// token, and none at all when the request does not ask.
 #include "saguaro/conv/root.hpp"
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
@@ -14,8 +16,10 @@
 #include "saguaro/serve/engine_server.hpp"
 #include "toy_family.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +31,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -56,6 +61,7 @@ const char* g_seat = "";
 struct Rec : sched::Events {
     struct S {
         std::vector<int32_t> toks;
+        std::vector<saguaro::sample::LogprobRow> lps;   // host-logprobs-142: each written token's row, in write order
         std::string finish, mode, error;
         std::vector<int64_t> read;   // where each read call ended
         int64_t reused = -1, accepted = 0, offered = 0;
@@ -78,6 +84,10 @@ struct Rec : sched::Events {
     void token(int slot, int32_t tok) override {
         s[slot].toks.push_back(tok);
         reads.push_back(-1);
+    }
+    void token_lp(int slot, int32_t tok, const saguaro::sample::LogprobRow& lp) override {
+        s[slot].lps.push_back(lp);
+        token(slot, tok);   // (as the default does: the token still lands in toks and reads)
     }
     void done(int slot, int64_t, const char* finish, double, int64_t a, int64_t o) override {
         s[slot].finish = finish;
@@ -253,7 +263,8 @@ struct Rig {
         store->load_dir();
         loop = std::make_unique<sched::HostLoop>(*model, spec, *store, *mem, hc, ev);
     }
-    void submit(int slot, std::vector<int32_t> prompt, int max_new, int32_t stop = -1, double temp = 0, uint64_t seed = 0) {
+    void submit(int slot, std::vector<int32_t> prompt, int max_new, int32_t stop = -1, double temp = 0, uint64_t seed = 0,
+                int lp_top = -1, int last_n = 0, float rep = 1.0f, float freq = 0.0f, float pres = 0.0f) {
         sched::Submit s;
         s.slot = slot;
         s.prompt = std::move(prompt);
@@ -261,6 +272,11 @@ struct Rig {
         s.params.greedy = temp <= 0;
         s.params.temperature = (float) temp;
         s.params.seed = seed;
+        s.lp_top = lp_top;   // host-logprobs-142: the request's logprobs=<n> (-1: it asked none)
+        s.params.penalty_last_n = last_n;
+        s.params.penalty_repeat = rep;
+        s.params.penalty_freq = freq;
+        s.params.penalty_present = pres;
         if (stop >= 0) s.stop = {stop};
         loop->submit(std::move(s));
     }
@@ -1448,6 +1464,173 @@ void move_cases(bool device) {
     fs::remove_all(base);
 }
 
+// ---- logprobs (host-logprobs-142): every written token's row -------------------------------------------------
+
+// The row the loop owes for a written token: the toy's own logits at the toy's state after every token before
+// it, the request's penalties over the last `last_n` of those, then the plain log-softmax in double - the
+// test's own arithmetic, as runtime/sample/tests/sample_logprobs_test.cpp's (a positive logit divided by the
+// repeat penalty, a non-positive one multiplied, frequency per count, presence once).  Drafting changes no
+// token and no row: a written token's row is always the row of the state after every token before it, over the
+// window of the last `last_n` of those - so the oracle needs no step simulation, drafted tokens included.
+struct LpOracle {
+    std::vector<int32_t> hist;   // the prompt and every token written so far
+    uint64_t h = 0;              // the toy's state after `hist`
+    int last_n = 0, k = 20;
+    float rep = 1.0f, freq = 0.0f, pres = 0.0f;
+    void seed(const std::vector<int32_t>& prompt, int last_n_, float rep_, float freq_, float pres_) {
+        hist = prompt;
+        last_n = last_n_, rep = rep_, freq = freq_, pres = pres_;
+        for (int32_t t : prompt) h = toy::mix(h, t);
+    }
+    // the token the request's greedy pick writes next and the row it owes for it (nothing mutated)
+    std::pair<int32_t, saguaro::sample::LogprobRow> next() const {
+        std::vector<float> row((size_t) toy::kVocab);
+        toy::write_logits(row.data(), h);
+        std::vector<float> sc((size_t) toy::kVocab);
+        const int n = std::min(last_n, (int) hist.size());
+        float mx = -INFINITY;
+        for (int v = 0; v < toy::kVocab; ++v) {
+            int c = 0;
+            for (int j = (int) hist.size() - n; j < (int) hist.size(); ++j) c += hist[j] == v;
+            float x = row[v];
+            if (c > 0) {
+                x = x <= 0.0f ? x * rep : x / rep;
+                x -= (float) c * freq + pres;
+            }
+            sc[v] = x;
+            if (x > mx) mx = x;
+        }
+        double s = 0.0;
+        for (float x : sc)
+            if (x > -INFINITY) s += std::exp((double) x - (double) mx);
+        const double lse = (double) mx + std::log(s);
+        int32_t pick = 0;
+        for (int v = 1; v < toy::kVocab; ++v)
+            if (sc[v] > sc[pick]) pick = v;   // (strict >: the lower id on a tie, as the greedy kernel's)
+        saguaro::sample::LogprobRow r;
+        r.id = pick;
+        r.lp = (float) ((double) sc[pick] - lse);
+        std::vector<int> ord((size_t) toy::kVocab);
+        for (int v = 0; v < toy::kVocab; ++v) ord[v] = v;
+        const int kk = std::min(k, toy::kVocab);
+        std::partial_sort(ord.begin(), ord.begin() + kk, ord.end(),
+                          [&](int a, int b) { return sc[a] > sc[b] || (sc[a] == sc[b] && a < b); });
+        r.n = kk;
+        for (int j = 0; j < kk; ++j) {
+            r.top[j] = ord[j];
+            r.top_lp[j] = (float) ((double) sc[ord[j]] - lse);
+        }
+        return {pick, r};
+    }
+    void advance(int32_t tok) { hist.push_back(tok), h = toy::mix(h, tok); }
+};
+
+bool lp_near(double a, double b) { return std::fabs(a - b) <= 1e-5 * (1.0 + std::fabs(b)); }
+
+// One run's rows against the oracle, token by token: every written token its row (none missing, none extra),
+// its id, its own logprob and its alternatives' ids and logprobs - and, when asked, the loop's own pick
+void lp_check(const Rec::S& s_, const std::vector<int32_t>& toks, LpOracle& o, bool check_picks) {
+    CHECK(s_.lps.size() == toks.size());
+    const size_t n = std::min(toks.size(), s_.lps.size());
+    for (size_t j = 0; j < n; ++j) {
+        const auto [pick, want] = o.next();
+        if (check_picks) CHECK(toks[j] == pick);
+        const auto& got = s_.lps[j];
+        CHECK(got.id == toks[j]);
+        CHECK(got.n == want.n);
+        CHECK(lp_near(got.lp, want.lp));
+        for (int i = 0; i < got.n && i < want.n; ++i) {
+            CHECK(got.top[i] == want.top[i]);
+            CHECK(lp_near(got.top_lp[i], want.top_lp[i]));
+        }
+        o.advance(toks[j]);
+    }
+}
+
+void lp_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), logprobs" : "host seat, logprobs";
+    {   // greedy, no penalties: the tokens are the reference's and every written token's row is the row of the
+        // state after every token before it - for k of 0 (the token's logprob alone), 1, 3, 20 and 25 (clamped)
+        for (const int k : {0, 1, 3, 20, 25}) {
+            Rig r(device, 2, 0, 4, 64, "", 7);
+            const std::vector<int32_t> p = prompt_of(11, 23);
+            r.submit(0, p, 30, -1, 0, 0, k);
+            r.run();
+            CHECK(r.ev.s[0].finish == "length" && r.ev.s[0].error.empty());
+            CHECK(r.ev.s[0].toks == toy::toy_greedy(p, 30));
+            LpOracle o;
+            o.seed(p, 0, 1.0f, 0.0f, 0.0f);
+            o.k = std::min(k, saguaro::sample::kTopLogprobs);
+            lp_check(r.ev.s[0], r.ev.s[0].toks, o, true);
+        }
+    }
+    {   // drafted: the tokens drafted and accepted get their rows too (drafting changes no token and no row)
+        Rig r(device, 2, 3, 4, 64, "", 7);
+        const std::vector<int32_t> p = prompt_of(12, 25);
+        r.submit(0, p, 60, -1, 0, 0, 3);
+        r.run();
+        CHECK(r.ev.s[0].finish == "length" && r.ev.s[0].error.empty());
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(p, 60));
+        CHECK(r.ev.s[0].accepted > 0 && r.ev.s[0].accepted < r.ev.s[0].offered);
+        LpOracle o;
+        o.seed(p, 0, 1.0f, 0.0f, 0.0f);
+        o.k = 3;
+        lp_check(r.ev.s[0], r.ev.s[0].toks, o, true);
+    }
+    std::vector<int32_t> pen_toks;
+    {   // the request's penalties over the cell's window: the row follows the window the pick over that cell
+        // used - here the last 4 of the tokens before each, repeat 1.3, frequency 0.2, presence 0.1
+        Rig r(device, 2, 0, 4, 64, "", 7);
+        const std::vector<int32_t> p = prompt_of(14, 19);
+        r.submit(0, p, 40, -1, 0, 0, 3, 4, 1.3f, 0.2f, 0.1f);
+        r.run();
+        CHECK(r.ev.s[0].finish == "length" && r.ev.s[0].error.empty());
+        pen_toks = r.ev.s[0].toks;
+        LpOracle o;
+        o.seed(p, 4, 1.3f, 0.2f, 0.1f);
+        o.k = 3;
+        lp_check(r.ev.s[0], pen_toks, o, true);
+    }
+    {   // the same request drafted: drafting changes no token and no row - the rows are the plain run's, each
+        // cell's over the window of the tokens before it (the row-t index within the step)
+        Rig r(device, 2, 3, 4, 64, "", 7);
+        const std::vector<int32_t> p = prompt_of(14, 19);
+        r.submit(0, p, 40, -1, 0, 0, 3, 4, 1.3f, 0.2f, 0.1f);
+        r.run();
+        CHECK(r.ev.s[0].finish == "length" && r.ev.s[0].error.empty());
+        CHECK(r.ev.s[0].toks == pen_toks);
+        LpOracle o;
+        o.seed(p, 4, 1.3f, 0.2f, 0.1f);
+        o.k = 3;
+        lp_check(r.ev.s[0], r.ev.s[0].toks, o, true);
+    }
+    {   // a stop token: it is written, so it gets its row too, and the answer ends "stop"
+        Rig r(device, 2, 0, 4, 64, "", 7);
+        const std::vector<int32_t> p = prompt_of(13, 17);
+        const auto ref = toy::toy_greedy(p, 30);
+        const int32_t st = ref[7];
+        size_t e = 0;
+        while (e < ref.size() && ref[e] != st) ++e;
+        CHECK(e < ref.size());
+        const std::vector<int32_t> want(ref.begin(), ref.begin() + (long) e + 1);
+        r.submit(0, p, 30, st, 0, 0, 5);
+        r.run();
+        CHECK(r.ev.s[0].finish == "stop" && r.ev.s[0].error.empty());
+        CHECK(r.ev.s[0].toks == want);
+        LpOracle o;
+        o.seed(p, 0, 1.0f, 0.0f, 0.0f);
+        o.k = 5;
+        lp_check(r.ev.s[0], want, o, true);
+    }
+    {   // not asked: no rows at all and the answer as before - no cost when the request does not ask
+        Rig r(device, 2, 2, 4, 64, "", 7);
+        const std::vector<int32_t> p = prompt_of(15, 21);
+        r.submit(0, p, 25);
+        r.run();
+        CHECK(r.ev.s[0].finish == "length" && r.ev.s[0].toks == toy::toy_greedy(p, 25) && r.ev.s[0].lps.empty());
+    }
+}
+
 int main() {
 #ifndef _WIN32
     reader_ends_with_the_loop();
@@ -1456,7 +1639,7 @@ int main() {
     cases(true);
     beside_cases(false);
     beside_cases(true);
-    for (const bool d : {false, true}) beside_read_cases(d), memory_cases(d), wait_shortfall_cases(d), disk_cases(d), move_cases(d);
+    for (const bool d : {false, true}) beside_read_cases(d), memory_cases(d), wait_shortfall_cases(d), disk_cases(d), move_cases(d), lp_cases(d);
     if (g_fail) {
         std::fprintf(stderr, "host_loop_test: %d failures\n", g_fail);
         return 1;
