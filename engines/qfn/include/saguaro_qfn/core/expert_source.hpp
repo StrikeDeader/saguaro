@@ -580,6 +580,11 @@ struct ExpertDispatch {
     // pool - queries it: SUCCESS means the GPU finished while the CPU was working, NOT-READY means it had not.
     // Same shape as the doorbell's `rings_mid_graph`, and for the same reason.
     void* hit_done = nullptr;      ///< cudaEvent_t, created at session setup
+    /// PLAN-relief-reader-fence-142: a fill_slot copy queued from a latched blob, whose reader_fence
+    /// AsyncHold (epoch) is released only once its own event lands.  Polls happen at expert_hit_run
+    /// entry, so a relief waits for the DMA instead of discarding under it.
+    struct HitFillHold { uint64_t epoch = 0; void* ev = nullptr; };   ///< cudaEvent_t, one per fill
+    std::vector<HitFillHold> hit_fill_holds;
     int64_t hit_ready = 0;         ///< layers where the hit work was DONE by the time the pool returned
     int64_t hit_late = 0;          ///< layers where it was not
     /// The candidate fix, as an A/B arm: enter the driver once right after the hit launch.  If submission is

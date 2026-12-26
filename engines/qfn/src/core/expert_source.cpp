@@ -6093,10 +6093,36 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.experts += n_tok * k;
 }
 
+namespace {
+// Release the AsyncHolds of hit fills whose event has landed.  A hold is dropped only once the
+// copy it guards has finished (or, on a stream error, once the stream has drained), so a relief
+// that flips an offset while a fill is queued waits instead of discarding under the DMA.
+void release_landed_hit_fills(ExpertDispatch& d, cudaStream_t cs) {
+    if (d.hit_fill_holds.empty()) return;
+    size_t keep = 0;
+    for (const auto& h : d.hit_fill_holds) {
+        const cudaError_t q = cudaEventQuery((cudaEvent_t) h.ev);
+        if (q == cudaSuccess) {
+            reader_fence::global().release_async_hold(h.epoch);
+            (void) cudaEventDestroy((cudaEvent_t) h.ev);
+        } else if (q != cudaErrorNotReady) {
+            (void) cudaStreamSynchronize(cs);   // a queued copy may still be reading the blob
+            (void) cudaGetLastError();
+            reader_fence::global().release_async_hold(h.epoch);
+            (void) cudaEventDestroy((cudaEvent_t) h.ev);
+        } else {
+            d.hit_fill_holds[keep++] = h;
+        }
+    }
+    d.hit_fill_holds.resize(keep);
+}
+}  // namespace
+
 void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids, int64_t k) {
     ExpertDispatch& d = *(ExpertDispatch*) user;
     if (d.failed) return;
     cudaStream_t cs = (cudaStream_t) stream;
+    release_landed_hit_fills(d, cs);
 
     if (phase == HitPhase::Launch) {
         d.decided = false;
@@ -6123,6 +6149,10 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                 }
                 // `blob` is asked ONLY for an expert about to be filled, so the source's read counter stays a
                 // count of distinct experts moved rather than of looks.
+                // PLAN-relief-reader-fence-142: mark BEFORE the latch (the latch..issue window is the
+                // fault's shape) and keep the hold until the fill's event lands - a relief that flips
+                // the offset meanwhile waits on it instead of discarding under the pending DMA
+                auto fill_hold = d.src->mark_reads_async();
                 const uint8_t* b = d.src->blob(d.layers, e);
                 std::string ferr;
                 if (b == nullptr || !d.cache->fill_slot(cand, b, cs, ferr, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(d.layers))) {
@@ -6130,7 +6160,19 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                     d.fail = "the expert cache could not fill a slot";
                     d.fail_layer = d.layers;
                     d.fail_expert = e;
-                    return;
+                    return;   // fill_hold drops here: no copy was queued
+                }
+                if (fill_hold.held()) {
+                    cudaEvent_t fill_ev = nullptr;
+                    if (cudaEventCreate(&fill_ev) == cudaSuccess &&
+                        cudaEventRecord(fill_ev, cs) == cudaSuccess) {
+                        d.hit_fill_holds.push_back({fill_hold.epoch(), (void*) fill_ev});
+                        fill_hold.detach();   // the pending list owns the release now
+                    } else {
+                        (void) cudaGetLastError();
+                        (void) cudaStreamSynchronize(cs);   // copy landed: release the hold now
+                        if (fill_ev != nullptr) (void) cudaEventDestroy(fill_ev);
+                    }
                 }
                 d.src->note_async_read(b, cs);   // #1237: a page-locked stage buffer is not recycled under the queued copy
                 ++d.cache_admitted;
