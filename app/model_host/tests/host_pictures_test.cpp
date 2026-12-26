@@ -64,17 +64,30 @@ struct Rec : sched::Events {
     void lost(const std::string& m) override { lost_msg = m; }
 };
 
+// The seat's memory with a shortage switch: short_ refuses every allocation (host_loop_test's Gate).
+struct Gate final : mem::PartMemory {
+    std::unique_ptr<mem::PartMemory> m;
+    bool short_ = false;
+    explicit Gate(std::unique_ptr<mem::PartMemory> x) : m(std::move(x)) {}
+    void* alloc(int dev, size_t bytes) override { return short_ ? nullptr : m->alloc(dev, bytes); }
+    void release(void* p, int dev) override { m->release(p, dev); }
+    bool copy(void* d, int dd, const void* s, int sd, size_t n) override { return m->copy(d, dd, s, sd, n); }
+    bool device_backed() const override { return m->device_backed(); }
+    void mem_info(int dev, size_t* f, size_t* t) override { m->mem_info(dev, f, t); }
+    const char* name() const override { return m->name(); }
+};
+
 struct Rig {
-    std::unique_ptr<mem::PartMemory> mem;
+    std::unique_ptr<Gate> mem;
     sm::ModelSpec spec;
     std::unique_ptr<sm::Model> model;
     std::unique_ptr<conv::Store> store;
     Rec ev;
     std::unique_ptr<sched::HostLoop> loop;
     Rig(bool device, const std::string& pack, int rows = 2, int draft = 0, int resident = 4, int keep = 64,
-        std::string dir = "", int chunk = 7, int pic_cache_cap = 64, std::string vision_file = "") {
-        mem = device ? std::unique_ptr<mem::PartMemory>(mem::make_device_part_memory())
-                     : std::unique_ptr<mem::PartMemory>(mem::make_host_part_memory());
+        std::string dir = "", int chunk = 7, int pic_cache_cap = 64, std::string vision_file = "",
+        int64_t retry_ms = sched::grow_wait::kRetryMs, int64_t stuck_ms = sched::grow_wait::kStuckMs) {
+        mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
         sm::ModelConfig cfg;
         cfg.pack = pack;
         spec = toy::describe(cfg);
@@ -94,6 +107,8 @@ struct Rig {
         hc.rows = rows;
         hc.max_draft = draft;
         hc.chunk = chunk;
+        hc.retry_ms = retry_ms;
+        hc.stuck_ms = stuck_ms;
         hc.head_dev = mem->device_backed() ? 0 : -1;
         hc.pic_cache_cap = pic_cache_cap;
         hc.vision_file = vision_file;
@@ -612,6 +627,83 @@ void cases(bool device) {
         r.submit(1, text, 5);
         r.run();
         CHECK(r.ev.s[1].error.empty() && r.ev.s[1].toks == toy::toy_greedy(text, 5));
+        std::filesystem::remove(blob);
+    }
+
+    {   // a cancel abandons the encode itself: the gate is never opened, yet the next picture encodes
+        // and no .sve answer file is left behind (host-encode-stop-142 step 1)
+        Rig r(device, "toy-slow-pic", 2, 0);
+        toy::SyntheticTower* t = r.tower();
+        t->gate = true;
+        const std::string blob = tmp_name("abandon");
+        write_img1(blob, {solid(10, 200)});
+        const auto prompt = pic_prompt(prompt_of(19, 10), 4, prompt_of(20, 3));
+        r.submit(0, prompt, 6, blob);
+        const auto hold_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (t->encodes() == 0 && std::chrono::steady_clock::now() < hold_deadline) {
+            r.loop->step();
+            std::this_thread::yield();
+        }
+        CHECK(t->encodes() == 1);
+        r.loop->cancel(0);
+        // the encode abandons on its own: run the loop (no gate release) until the request ends
+        const auto end_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (r.ev.s[0].finish.empty() && std::chrono::steady_clock::now() < end_deadline) {
+            r.loop->step();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(r.ev.s[0].finish == "cancel");
+        CHECK(r.loop->idle());
+        // the abandoned job must not hold the encoder thread: a second picture answers promptly
+        t->gate = false;
+        const std::string blob2 = tmp_name("abandon2");
+        write_img1(blob2, {solid(10, 201)});
+        r.submit(1, prompt, 5, blob2);
+        const auto done_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (r.ev.s[1].finish.empty() && std::chrono::steady_clock::now() < done_deadline) {
+            r.loop->step();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(r.ev.s[1].error.empty() && r.ev.s[1].toks == toy::toy_greedy(prompt, 5));
+        CHECK(t->encodes() == 2);
+        // no answer file for either job remains in the temp folder
+        const std::string prefix = "saguaro-host-vision-pid" + std::to_string(TEST_GETPID()) + "-";
+        int left = 0;
+        for (const auto& e : std::filesystem::directory_iterator(std::filesystem::temp_directory_path()))
+            if (e.path().filename().string().rfind(prefix, 0) == 0) ++left;
+        CHECK(left == 0);
+        std::filesystem::remove(blob);
+        std::filesystem::remove(blob2);
+    }
+
+    {   // a row waiting for its encode is not running: a text row short of memory ends on the stuck clock
+        // while a picture encode is gate-held (host-encode-stop-142 step 2)
+        Rig r(device, "toy-slow-pic", 2, 0, 4, 64, "", 7, 64, "", 20, 100);
+        toy::SyntheticTower* t = r.tower();
+        t->gate = true;
+        const std::string blob = tmp_name("waiting");
+        write_img1(blob, {solid(10, 202)});
+        r.submit(0, pic_prompt(prompt_of(19, 10), 4, prompt_of(20, 3)), 6, blob);
+        while (t->encodes() == 0) {
+            r.loop->step();
+            std::this_thread::yield();
+        }
+        const auto p1 = prompt_of(31, 300);
+        r.submit(1, p1, 300);
+        while (r.ev.s[1].toks.size() < 40) r.loop->step();
+        r.mem->short_ = true;   // nothing can grow: the text row holds, and only its own stuck clock may end it
+        const auto end_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (r.loop->stats().memory_ends == 0 && std::chrono::steady_clock::now() < end_deadline) {
+            r.loop->step();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(r.loop->stats().memory_ends == 1);
+        CHECK(r.ev.s[1].finish == "memory");
+        CHECK(r.ev.s[0].finish.empty());   // the picture row is untouched: it never ran
+        t->gate = false;
+        r.mem->short_ = false;
+        r.loop->cancel(0);
+        r.run();
         std::filesystem::remove(blob);
     }
 

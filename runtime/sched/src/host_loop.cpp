@@ -655,8 +655,8 @@ void HostLoop::hold(Row& r, const std::string& what) {
     for (size_t i = 0; i < rows_.size(); ++i) {
         const Row& o = rows_[i];
         if (!o.used || o.cancel) continue;
-        if (!o.hold.waiting) runs = true;
-        else held.push_back({(int) i, o.t_admit.time_since_epoch().count()});
+        if (o.hold.waiting) held.push_back({(int) i, o.t_admit.time_since_epoch().count()});
+        else if (!pic_waiting(o)) runs = true;   // waiting for its encode: not running for the give-way
     }
     if (runs) return stuck_.reset();
     pause_newest();
@@ -967,7 +967,7 @@ bool HostLoop::encode_cached(const std::shared_ptr<PicJob>& job, std::string& er
         }
         const std::string miss_blob = part + ".img1";
         if (!write_img1_file(miss_blob, misses, err)) return false;
-        const bool ok = tower_->encode(miss_blob, part, err);
+        const bool ok = tower_->encode(miss_blob, part, err, &job->abandoned);
         std::error_code ec;
         std::filesystem::remove(miss_blob, ec);
         if (!ok) {
@@ -1055,8 +1055,9 @@ void HostLoop::encode_loop() {
             continue;
         }
         std::string err;
-        const bool ok = cfg_.pic_cache_cap > 0 ? encode_cached(job, err)
-                                               : tower_ && tower_->encode(job->blob, job->out, err);
+        const bool ok = cfg_.pic_cache_cap > 0
+                            ? encode_cached(job, err)
+                            : tower_ && tower_->encode(job->blob, job->out, err, &job->abandoned);
         if (job->abandoned.load()) {   // the row ended mid-encode: its file goes, its answer is nobody's
             std::error_code ec;
             std::filesystem::remove(std::filesystem::path(job->out), ec);

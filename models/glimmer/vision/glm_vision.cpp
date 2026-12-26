@@ -340,7 +340,12 @@ SyntheticTower::SyntheticTower(uint64_t tower_bytes, Accum accum)
     }
 }
 
-bool SyntheticTower::encode(const std::string& blob, const std::string& out, std::string& err) {
+bool SyntheticTower::encode(const std::string& blob, const std::string& out, std::string& err,
+                            const std::atomic<bool>* abandon) {
+    if (abandon && abandon->load()) {
+        err = "the encode was abandoned";
+        return false;
+    }
     std::vector<Img1Picture> pics;
     if (!img1_read(blob, pics, true, err)) return false;
 
@@ -355,6 +360,10 @@ bool SyntheticTower::encode(const std::string& blob, const std::string& out, std
     layers_streamed_ = 0;
     stream_high_water_ = 0;
     for (int layer = 0; layer < Limits::n_layer; ++layer) {
+        if (abandon && abandon->load()) {
+            err = "the encode was abandoned";
+            return false;
+        }
         if (!src.read_layer(layer, buf.data(), buf.size())) {
             err = "the tower's weights could not be streamed (layer " + std::to_string(layer) + ")";
             return false;
@@ -369,6 +378,10 @@ bool SyntheticTower::encode(const std::string& blob, const std::string& out, std
     std::vector<Sve1Record> records;
     records.reserve(pics.size());
     for (const Img1Picture& p : pics) {
+        if (abandon && abandon->load()) {
+            err = "the encode was abandoned";
+            return false;
+        }
         const Grid g = grid_for(p.width, p.height);
         if (g.tokens() < 1) {
             err = "the picture's grid is empty: " + std::to_string(p.width) + " x " + std::to_string(p.height);

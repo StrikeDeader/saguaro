@@ -15,6 +15,7 @@
 #include "saguaro/mem/planner.hpp"
 #include "saguaro/sample/types.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -401,7 +402,10 @@ public:
     // (mmproj-reserve-142 step 2: keyed by the picture's content and this encoder's file, oldest out),
     // so a picture already encoded is not sent here again.
     // False + err: the blob is not IMG1, the tower refused a picture, or the encode failed.
-    virtual bool encode(const std::string& blob, const std::string& out, std::string& err) = 0;
+    // `abandon` (the caller's, nullable): when set, the encode stops at its next check (per block / per picture,
+    // so within a block) and returns false without writing a usable answer; the caller removes `out`.
+    virtual bool encode(const std::string& blob, const std::string& out, std::string& err,
+                        const std::atomic<bool>* abandon = nullptr) = 0;
 
     // Where the LAST encode ran.  Q9: the choice is made per encode, from the free VRAM at that moment -
     // never reserved at load - so the answer is only meaningful after an encode() and is reported, not

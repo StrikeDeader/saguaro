@@ -19,7 +19,12 @@ uint64_t NcTower::peak_bytes() const { return nemochonk::vision::room_for(mm_->g
 
 int NcTower::tokens_per_picture() const { return (int) tower_->rows_of(mm_->geo.max_side, mm_->geo.max_side); }
 
-bool NcTower::encode(const std::string& blob, const std::string& out, std::string& err) {
+bool NcTower::encode(const std::string& blob, const std::string& out, std::string& err,
+                     const std::atomic<bool>* abandon) {
+    if (abandon && abandon->load()) {
+        err = "nemochonk: the encode was abandoned";
+        return false;
+    }
     std::vector<nemochonk::vision::Img1Picture> pics;
     try {
         pics = nemochonk::vision::img1_read_file(blob);
@@ -38,8 +43,13 @@ bool NcTower::encode(const std::string& blob, const std::string& out, std::strin
     }
     bool ok = true;
     for (const nemochonk::vision::Img1Picture& p : pics) {
+        if (abandon && abandon->load()) {
+            err = "nemochonk: the encode was abandoned";
+            ok = false;
+            break;
+        }
         nemochonk::vision::Answer a;
-        if (!tower_->encode(p.rgb.data(), p.head.width, p.head.height, a, err)) {
+        if (!tower_->encode(p.rgb.data(), p.head.width, p.head.height, a, err, abandon)) {
             ok = false;
             break;
         }
