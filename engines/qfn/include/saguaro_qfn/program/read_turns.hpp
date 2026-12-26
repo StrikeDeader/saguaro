@@ -70,8 +70,9 @@ inline double answer_ms(bool fresh, double read_leg_ms, double waited_ms) {
     return std::max(0.0, std::min(turn, kAnswerMs - waited_ms));
 }
 
-/// Whether a new answer still has its long turn to come after one of `ms`: the budget had cut that one short.
-inline bool still_fresh(bool fresh, double ms) { return fresh && ms < kAnswerMs; }
+/// Whether a new answer still has its long turn to come after one of `ms`: the budget had cut that one short.  Not to the
+/// microsecond: a turn that starts at once is a little under the budget too, by the time since the read gave way.
+inline bool still_fresh(bool fresh, double ms) { return fresh && ms < 0.9 * kAnswerMs; }
 
 /// The slots cannot decode now (each held for room, say): their turn ends early.
 inline bool stuck(int idle_looks, double idle_ms) { return idle_looks >= kIdleLooks && idle_ms >= kIdleMs; }

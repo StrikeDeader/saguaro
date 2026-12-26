@@ -104,6 +104,12 @@ int main() {
     check(!rt::read_gives_way(false, true, 1e9), "turns off: the read never stops for an answer");
     check(!rt::stuck(1, 5000) && !rt::stuck(rt::kIdleLooks, 1) && rt::stuck(rt::kIdleLooks, rt::kIdleMs), "one slow step is not idleness");
     check(rt::still_fresh(true, 100) && !rt::still_fresh(true, rt::kAnswerMs) && !rt::still_fresh(false, 100), "a turn the budget cut short is not a new answer's long one");
+    {   // a new answer, the read's turns starting 0.01 ms after it gave way: one long turn, then turns of the leg's length
+        bool fresh = true;
+        const double first = rt::answer_ms(fresh, 2000, 0.01);
+        fresh = rt::still_fresh(fresh, first);
+        check(first > 9999 && !fresh && rt::answer_ms(fresh, 2000, 0.01) == 2000, "a new answer has its long turn once");
+    }
     check(rt::answer_ms(true, 3400, 0) == rt::kAnswerMs, "a new answer gets the whole budget");
     check(rt::answer_ms(false, 3400, 0) == 3400, "a running one as long as the read's leg");
     check(rt::answer_ms(false, 60000, 0) == rt::kAnswerMs, "never more than the budget");
