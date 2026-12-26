@@ -40,7 +40,7 @@ from pathlib import Path
 
 # the root CMakeLists.txt's per-target list (the foreach the Pascal flag is applied to) - the check's Maya set
 MAYA_TARGETS = ("maya_core", "maya_kernels", "maya_engine", "maya_prefill", "maya", "maya-ds4", "maya-mm3",
-                "maya-hy4", "ik2_kernels", "saguaro-ik2", "saguaro-ling", "maya_mmq")
+                "maya-hy4", "ik2_kernels", "saguaro-ik2", "ling_engine", "saguaro-ling", "maya_mmq")
 # the engines/qfn side: the saguaro-qfn custom target's closure is what the plan names; the three engine
 # targets it depends on are checked beside it, so a flag on one of them shows even if the closure's shape moves
 QFN_TARGETS = ("saguaro-qfn", "strata", "saguaro_kq", "saguaro_kq_tab")
