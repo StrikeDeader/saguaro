@@ -2,6 +2,7 @@
 // is captured from its sources, written in the background, and later turns write only what changed.  CPU only.
 #include "saguaro_qfn/core/progress.hpp"
 #include "saguaro_qfn/core/session_dir.hpp"
+#include "saguaro_qfn/program/turn_bases.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -365,6 +366,40 @@ int main() {
             sd.flush();
             check(tr5->saved_tokens.load() == 3700 && tr5->gapped.load(), "a later dropped capture keeps the gap open");
             fs::remove_all(o5.dir);
+        }
+        // a turn that rewrites part of what the file holds (the client sent the reply back in other words) is dropped, and
+        // the next one only adds.  `keep`: what its capture leaves out - the file's length leaves the old reply's K/V in
+        // it, TurnBases' answer does not
+        for (const bool counted : {false, true}) {
+            SessionDir::Options o6 = o2;
+            o6.dir = (fs::path(o2.dir) / (counted ? "counted" : "length")).string();
+            fs::create_directories(o6.dir);
+            SessionDir sd(o6);
+            sd.open();
+            Live live6;
+            auto tr6 = std::make_shared<SessionTurnTrack>();
+            strata::program::TurnBases bases;
+            const auto save = [&](uint64_t n, size_t unchanged, bool rebased) {
+                SessionTurnJob j;
+                j.turn = live6.capture(unchanged); j.track = tr6; j.seq = n; j.base_seq = n - 1; j.rebased = rebased; j.label = "slot2";
+                sd.write_turn(std::move(j));
+                bases.captured(n, (int64_t) live6.s.live.ids.size());
+            };
+            live6.turn(0, 3000, 11);
+            save(1, 0, false);
+            sd.flush();
+            bases.wrote(2000);
+            live6.turn(2000, 3400, 12);
+            save(2, 2000, false);
+            sd.cancel_turn(tr6.get(), "went on", true);
+            bases.wrote(3400);
+            live6.turn(3400, 3800, 13);
+            const int64_t keep = counted ? bases.same_as(tr6->written_seq.load()) : tr6->saved_tokens.load();
+            save(3, (size_t) keep, true);
+            sd.flush();
+            check(tr6->saved_tokens.load() == 3800 && file_is(tr6->path, live6.s) == counted,
+                  "a dropped turn's rewrite is in the next save when it is counted, and only then");
+            fs::remove_all(o6.dir);
         }
         {
             Live live2;
