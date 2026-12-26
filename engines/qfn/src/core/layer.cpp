@@ -1442,6 +1442,9 @@ saguaro::mem::HostArena& host_arena() {
         };
         ops.free = [](void* p, size_t) { (void) strata::platform::numa_unmap(p); };
         ops.reg = [](void* p, size_t bytes, int) {
+#if defined(SAGUARO_RANGE_LOCK)
+            if (!strata::platform::commit_range(p, bytes)) return false;   // (an adopted range may be locked)
+#endif
             return strata::mem_route::routed_cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess;
         };
         ops.unreg = [](void* p) { return strata::mem_route::routed_cudaHostUnregister(p) == cudaSuccess; };   // (review N4: the ROUTED unregister - the route's Record stays balanced against ops.reg)

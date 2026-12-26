@@ -1154,6 +1154,16 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/granule_arena_test.cpp")
     target_link_libraries(granule_arena_test PRIVATE Threads::Threads)
   endif()
   add_test(NAME granule_arena_test COMMAND granule_arena_test)
+  # The same test with the HIP-on-Linux lock on (SAGUARO_RANGE_LOCK): release() must leave the granule
+  # PROT_NONE and ensure() must open it again (PLAN-locked-ram-audit-142).
+  add_executable(granule_arena_lock_test EXCLUDE_FROM_ALL tests/granule_arena_test.cpp)
+  target_include_directories(granule_arena_lock_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(granule_arena_lock_test PRIVATE maya_warnings)
+  target_compile_definitions(granule_arena_lock_test PRIVATE SAGUARO_USE_HIP=1)
+  if(Threads_FOUND)
+    target_link_libraries(granule_arena_lock_test PRIVATE Threads::Threads)
+  endif()
+  add_test(NAME granule_arena_lock_test COMMAND granule_arena_lock_test)
 endif()
 
 # ---- maya_plan ----------------------------------------------------------

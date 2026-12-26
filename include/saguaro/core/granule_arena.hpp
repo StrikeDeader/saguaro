@@ -31,6 +31,14 @@
 #include <unistd.h>
 #endif
 
+// AMD on Linux: ROCm keeps a granule's registration in the driver after hipHostUnregister returned success, and
+// the driver faults the discarded pages in again (tools/card_tests/host_lock_probe.cpp).  So a granule given
+// back is also locked, and back_ opens it again before the next pin - the same SAGUARO_RANGE_LOCK rule as
+// engines/qfn/include/saguaro_qfn/platform/address_range.hpp.
+#if (defined(MAYA_USE_HIP) || defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)) && defined(__linux__) && !defined(SAGUARO_RANGE_LOCK)
+#define SAGUARO_RANGE_LOCK 1
+#endif
+
 namespace maya::core {
 
 namespace granule_detail {
@@ -192,6 +200,9 @@ private:
     // Pages the driver is about to pin must exist and be zeroed (a cudaHostAlloc'd arena starts zeroed; a reader of a
     // position this engine has not written must still read what it has not written as zero, as it did before).
     void back_(void* p, uint64_t bytes) {
+#if defined(SAGUARO_RANGE_LOCK)
+        if (::mprotect(p, (size_t) bytes, PROT_READ | PROT_WRITE) != 0) return;   // (unback_ locked it)
+#endif
 #if defined(MADV_POPULATE_WRITE)
         if (::madvise(p, (size_t) bytes, MADV_POPULATE_WRITE) == 0) return;   // the kernel zeroes it faster than we can
 #endif
@@ -205,6 +216,9 @@ private:
     void unback_(void* p, uint64_t bytes) {
 #if defined(_WIN32)
         ::VirtualFree(p, (SIZE_T) bytes, MEM_DECOMMIT);
+#elif defined(SAGUARO_RANGE_LOCK)
+        if (::mprotect(p, (size_t) bytes, PROT_NONE) != 0) return;   // (the driver must not fault the pages back in)
+        ::madvise(p, (size_t) bytes, MADV_DONTNEED);
 #elif defined(MADV_DONTNEED)
         ::madvise(p, (size_t) bytes, MADV_DONTNEED);
 #else
