@@ -215,6 +215,7 @@ public:
         bool operator==(const HostState&) const = default;
     };
     void host_bind(const HostState& h);             // the next calls read and write this state
+    void host_sync();                               // the state's writes are done on every card (the host may move it)
     size_t host_give_way(int dev, size_t bytes);    // the expert pool gives room back; the bytes freed
     uint64_t host_dev_bytes(int gi) const {         // what the engine allocated on a card, its expert pool with it
         const Gpu& g = gpus_[(size_t) gi];

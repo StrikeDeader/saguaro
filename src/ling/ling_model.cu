@@ -2638,6 +2638,13 @@ void Model::host_bind(const HostState& h) {
     bound_conv_ = (int) set;
 }
 
+void Model::host_sync() {
+    for (Gpu& gp : gpus_) {
+        set_dev(gp.dev);
+        CK(cudaStreamSynchronize(gp.s));
+    }
+}
+
 size_t Model::host_give_way(int dev, size_t bytes) {
     for (Gpu& gp : gpus_)
         if (gp.dev == dev) return pool_give_gpu(gp, bytes);
