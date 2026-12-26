@@ -1090,7 +1090,9 @@ inline constexpr uint64_t kStepRecBytes = 5ull << 20;
 
 // a slot as the plan books it: its bytes + its share of what its chunk's allocation rounds up
 inline uint64_t slot_booked(uint64_t slot_bytes) {
-    return slot_bytes + (upload_slack(slot_bytes * (uint64_t) kExpertChunk) + kExpertChunk - 1) / kExpertChunk;
+    constexpr uint64_t page = 2ull << 20;   // (an allocation takes whole pages; a small one is booked as one)
+    const uint64_t chunk = slot_bytes * (uint64_t) kExpertChunk;
+    return slot_bytes + ((page - chunk % page) % page + kExpertChunk - 1) / kExpertChunk;
 }
 
 struct NcStageCache {

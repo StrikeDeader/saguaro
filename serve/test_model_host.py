@@ -839,7 +839,7 @@ class HostFakeCardsTest(unittest.TestCase):
             self.assertEqual(out.get(1), ref1, f"{cards} cards: row 1 of two")
             self.assertEqual(out.get(2), ref2, f"{cards} cards: row 2 of two")
             e.close()
-        d = self.engine(cards=2, draft=3)
+        d = self.engine(cards=2, draft=3, draft_fixed=True)   # (else hopeless drafts are not verified)
         self.assertEqual(run(d, self.P1, 32), fake_reference(self.P1, 32, draft=3), "2 cards: drafting vs --draft 3")
         self.assertGreater(d.last["drafts_offered"] or 0, 0)   # the tiny pack's MTP head accepts none (the reference: 0 / 96)
 
