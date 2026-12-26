@@ -748,7 +748,9 @@ inline float wblock256(uint32_t wt, const uint8_t* row, size_t b, const int8_t* 
 // scale-weighted int products in eight int32 lanes, d * lane added into eight float lanes that run the whole
 // row, the mins' term (Q4_K / Q5_K: dmin * the Q8_K bsums weighted by the 6-bit mins) subtracted from the
 // row's sum a block at a time, and the lanes added in at the end.  The lanes are why these rows are a whole-
-// row function and not wblock256's per-block shape: the f32 order is ggml's, bit for bit (moe_ggml_test).
+// row function and not wblock256's per-block shape: the f32 order is ggml's, bit for bit where
+// ggml-cpu's -march=native build does not fuse a mul into an add (moe_ggml_test's bound covers where
+// it does).
 inline float kquant_row_dot(uint32_t wt, const uint8_t* row, size_t in, const int8_t* ac, const float* ad) {
     float sums[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     float sumf = 0;

@@ -3,9 +3,11 @@
 // tensors (PLAN-nc-dense-kquant-gpu).  The Q8_K activation codes and the Q8_K round trip vs the MoE
 // library's (which moe_ggml_test pins against ggml's quantize_row_q8_K_ref), and mm()'s outputs vs
 // ggml-cpu's generic vec_dot_q{4,5,6}_K_q8_K rows composed over the rows and the MoE library's
-// dense_mm over the same weights (bit-exact, x86), the ffn_dense composition, and the contracts
-// (the row bytes, the activation rounding the types imply, the no-ops).  The device kernels' half of
-// the same arithmetic is tests/device/mm_device_test.cpp.  No GPU.
+// dense_mm over the same weights (the generic rows are ggml-cpu's -march=native build: bit-exact where
+// that build does not fuse mul into add, within the stated fused-site bound where it does - see the
+// bound comment at the comparison; bit-exact vs dense_mm everywhere), the ffn_dense composition, and the
+// contracts (the row bytes, the activation rounding the types imply, the no-ops).  The device kernels'
+// half of the same arithmetic is tests/device/mm_device_test.cpp.  No GPU.
 #include "nemochonk/kernels/mm.hpp"
 
 #include "nemochonk/moe/moe.hpp"
@@ -111,14 +113,42 @@ static void kquant_vs_ggml(uint32_t wt, const char* name) {
             std::vector<float> got(rows * out, 0.0f), want(rows * out, 0.0f);
             mm(raw.data(), w, x.data(), got.data(), rows, out, in, nullptr);
 #if NC_GGML_GENERIC
-            bool exact = true;
             for (size_t r = 0; r < rows; ++r) {
                 const auto act = ggml_act(wt, x.data() + r * in, in);
                 for (size_t o = 0; o < out; ++o)
                     want[r * out + o] = generic_dot(wt, raw.data() + o * rb, act.data(), in);
             }
-            exact = std::memcmp(got.data(), want.data(), rows * out * 4) == 0;
-            CHECK(exact, "%s in %zu trial %d: mm() is not bit-exact vs the generic rows", name, in, trial);
+            // ggml-cpu's generic rows are that library's -march=native build: on an FMA machine GCC fuses
+            // their `sums[l] += d * aux32[l]` and `sumf -= dmin * sumi` sites into one rounding, while this
+            // library's rows (built without -march) round twice - the same exact integer products either
+            // way.  A fused site moves the row by at most u*(|term| + 2*|partial|), u = 2^-24, so a row by
+            // (1 + 2*N_sites)*u*den, N_sites = 9*(in/256) for these types, den = sum |w_dec * a_round|
+            // (at in=3072 that worst case is ~1.3e-5*den; the measured worst over this test's data is
+            // 3.6e-8*den - scratch/fma_bound).  1e-4*den is >5x the bound and ~1e4 below a transcription
+            // bug's O(den); where ggml-cpu does not fuse, the rows stay bit-exact and 0 <= bound.
+            std::vector<float> wd(out * in), xd(rows * in);
+            for (size_t o = 0; o < out; ++o)
+                nemochonk::moe::decode_row(wt, raw.data() + o * rb, in, wd.data() + o * in);
+            for (size_t r = 0; r < rows; ++r)
+                nemochonk::moe::round_act(wt, x.data() + r * in, xd.data() + r * in, in);
+            double worst = 0;
+            size_t worst_r = 0, worst_o = 0;
+            for (size_t r = 0; r < rows; ++r) {
+                for (size_t o = 0; o < out; ++o) {
+                    double den = 0;
+                    for (size_t k = 0; k < in; ++k)
+                        den += std::fabs((double)wd[o * in + k] * xd[r * in + k]);
+                    const double rel = den > 0 ? std::fabs((double)got[r * out + o] - want[r * out + o]) / den
+                                               : std::fabs((double)got[r * out + o] - want[r * out + o]);
+                    if (rel > worst) {
+                        worst = rel;
+                        worst_r = r;
+                        worst_o = o;
+                    }
+                }
+            }
+            CHECK(worst <= 1e-4, "%s in %zu trial %d: mm() vs the generic rows: row %zu out %zu rel %.3g "
+                                 "(bound 1e-4)", name, in, trial, worst_r, worst_o, worst);
 #endif
             std::vector<float> dmm(rows * out, 0.0f);
             nemochonk::moe::dense_mm(wt, raw.data(), in, out, x.data(), dmm.data(), rows);
