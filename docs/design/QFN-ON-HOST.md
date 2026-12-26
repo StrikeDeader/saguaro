@@ -171,11 +171,13 @@ fixed set against `serve/qfn_engine.py` driving `saguaro-qfn --serve` today,
 on one card, all weights resident. No draft, no batch, no split, no RAM/SSD
 tier, no pictures.
 
-Then, in order: experts in RAM (Unit 3, with prefill pipe Unit 2 before it —
-the pipe is on the critical path for every later gate), then several cards
-(Unit 5), then the rest (Units 4, 6, 7 — drafting, pictures/1M, Metal, in any
-order the card hosts allow, since they are disjoint), then the switch of the
-default (Unit 8, last, gated on every card test above).
+Then: Units 2 (prefill pipe) and 3 (experts in RAM) next — parallel-safe,
+disjoint files/seats, each depending only on Unit 1e (the §3 table and the
+briefs are the order of record; Unit 3 does not wait on Unit 2), then
+several cards (Units 5a-5e), then the rest (Units 4, 6, 7 — drafting,
+pictures/1M, Metal, in any order the card hosts allow, since they are
+disjoint), then the switch of the default (Unit 8, last, gated on every card
+test above).
 
 The switch of the default is the only unit that changes what a user gets by
 default. Until it lands, every unit is reachable only by explicitly selecting
