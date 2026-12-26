@@ -1079,6 +1079,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     if (hc.chunk < chunk)
         std::fprintf(stderr, "[host] read chunk %d -> %d: a read chunk stays within the K/V window's half\n", chunk, hc.chunk);
     hc.head_dev = !memory->device_backed() ? -1 : spec.placement ? spec.placement->logits_dev : a.devices[0];
+    hc.vision_dev = memory->device_backed() ? a.devices[0] : -1;   // (the planner books the loan on the set's first card)
     if (book_as_used || budget->elastic.on)
         hc.on_quiet = [budget, mem = memory.get()] {
             for (int d : budget->cards.devs) budget->cards.quiet(d, budget->store->card_bytes(d));   // the cache takes back first

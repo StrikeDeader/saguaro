@@ -153,6 +153,13 @@ uint64_t Store::device_bytes(const Record& r) const {
     return n;
 }
 
+uint64_t Store::device_bytes(const Record& r, int dev) const {
+    uint64_t n = 0;
+    for (size_t i = 0; i < r.views.size(); ++i)
+        if (const model::PartRegion& g = primary(spec_.state[i], r.views[i]); dev >= 0 && g.dev == dev) n += g.bytes;
+    return n;
+}
+
 uint64_t Store::card_bytes(int dev) const {
     uint64_t n = 0;
     for (const Record* r : recs_) {

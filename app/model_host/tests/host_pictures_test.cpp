@@ -10,6 +10,7 @@
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/sched/host_loop.hpp"
+#include "gpu_fake.hpp"
 #include "toy_family.hpp"
 #include "glimmer/vision/glm_tower.hpp"   // (gl-pictures-141 review F1) the real seat adapter under the loop
 
@@ -78,7 +79,11 @@ struct Gate final : mem::PartMemory {
     void release(void* p, int dev) override { m->release(p, dev); }
     bool copy(void* d, int dd, const void* s, int sd, size_t n) override { return m->copy(d, dd, s, sd, n); }
     bool device_backed() const override { return m->device_backed(); }
-    void mem_info(int dev, size_t* f, size_t* t) override { m->mem_info(dev, f, t); }
+    std::map<int, size_t> free_on;   // a card's free bytes as the test sets them
+    void mem_info(int dev, size_t* f, size_t* t) override {
+        m->mem_info(dev, f, t);
+        if (const auto i = free_on.find(dev); i != free_on.end()) *f = i->second;
+    }
     const char* name() const override { return m->name(); }
 };
 
@@ -94,7 +99,7 @@ struct Rig {
     Rig(bool device, const std::string& pack, int rows = 2, int draft = 0, int resident = 4, int keep = 64,
         std::string dir = "", int chunk = 7, int pic_cache_cap = 64, std::string vision_file = "",
         int64_t retry_ms = sched::grow_wait::kRetryMs, int64_t stuck_ms = sched::grow_wait::kStuckMs,
-        sm::vision::Tower* custom = nullptr) {
+        sm::vision::Tower* custom = nullptr, std::vector<int> part_dev = {}, int vision_dev = 0) {
         mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
         sm::ModelConfig cfg;
         cfg.pack = pack;
@@ -110,6 +115,7 @@ struct Rig {
         sc.dir = dir;
         sc.identity = conv::spec_identity(spec, "toy");
         for (const sm::StatePart& p : spec.state) sc.part_dev.push_back(p.tiers == sm::Tier::host ? -1 : 0);
+        for (size_t i = 0; i < part_dev.size(); ++i) sc.part_dev[i] = part_dev[i];
         store = std::make_unique<conv::Store>(spec, *mem, sc);
         store->load_dir();
         sched::HostConfig hc;
@@ -119,6 +125,7 @@ struct Rig {
         hc.retry_ms = retry_ms;
         hc.stuck_ms = stuck_ms;
         hc.head_dev = mem->device_backed() ? 0 : -1;
+        hc.vision_dev = vision_dev;
         hc.pic_cache_cap = pic_cache_cap;
         hc.vision_file = vision_file;
         loop = std::make_unique<sched::HostLoop>(*model, spec, *store, *mem, hc, ev);
@@ -710,6 +717,39 @@ void cases(bool device) {
         CHECK(r.store->stats().restores == restores);   // nothing to bring back
         CHECK(r.ev.s[1].error.empty() && r.ev.s[1].toks == toy::toy_greedy(prompt, 5));
         std::filesystem::remove(blob);
+    }
+
+    if (device) {   // two cards: the room is measured on the encoder's card - its free memory and the chats' bytes there -
+        // not on the head's, and the tower is told that card
+        maya::gpu::fake::Config two;
+        two.device_count = 2;
+        maya::gpu::fake::configure(two);
+        {
+            Rig r(device, "toy-pic", 2, 0, 4, 64, "", 7, 64, "", sched::grow_wait::kRetryMs, sched::grow_wait::kStuckMs,
+                  nullptr, {0, 1, 1, -1}, 1);   // the cells on card 0 (the head's), the fixed parts on card 1
+            r.mem->free_on = {{0, 111}, {1, 222}};
+            toy::SyntheticTower* t = r.tower();
+            CHECK(t->device == 1);
+            r.submit(0, prompt_of(31, 12), 6);
+            r.run();
+            conv::Record* idle_rec = r.store->records().front();
+            const uint64_t there = r.store->device_bytes(*idle_rec, 1);
+            CHECK(there > 0 && there < r.store->device_bytes(*idle_rec));
+            CHECK(there + r.store->device_bytes(*idle_rec, 0) == r.store->device_bytes(*idle_rec));
+            t->place_mode = 2;   // the card, with everything parkable parked
+            t->place_gpu = true;
+            const std::string blob = tmp_name("place-card");
+            write_img1(blob, {solid(8, 61)});
+            const auto prompt = pic_prompt(prompt_of(32, 8), 4, prompt_of(33, 4));
+            r.submit(1, prompt, 5, blob);
+            r.run();
+            CHECK(t->facts.free_vram == 222);
+            CHECK(t->facts.parkable == 2 * there);   // the idle chat's and the asking one's, on card 1 alone
+            CHECK(t->last_gpu());                    // and the park made that much
+            CHECK(r.ev.s[1].error.empty() && r.ev.s[1].toks == toy::toy_greedy(prompt, 5));
+            std::filesystem::remove(blob);
+        }
+        maya::gpu::fake::configure({});
     }
 
     {   // the park's order: the idle conversations' K/V park oldest first - here the plan's room sits

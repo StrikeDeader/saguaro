@@ -175,6 +175,7 @@ HostLoop::HostLoop(model::Model& m, const model::ModelSpec& spec, conv::Store& s
     // request to a family without one is refused at admission (admit()); the loan the planner counts is
     // the spec's (ModelSpec::vision), booked by the host's plan (host_main.cpp's demand_of).
     tower_ = m_.tower();
+    if (tower_ && cfg_.vision_dev >= 0) tower_->set_device(cfg_.vision_dev);
     max_width_ = 1 + cfg_.max_draft;
     widths_ = DraftWidth(cfg_.rows, max_width_);
     rows_.resize((size_t) cfg_.rows);
@@ -1231,22 +1232,23 @@ void HostLoop::pic_place(Row& r, conv::Record* rec) {
 
     model::vision::PlaceFacts facts;
     facts.loan = tower_->peak_bytes();
-    if (cfg_.head_dev >= 0 && mem_.device_backed()) {
+    const int dev = cfg_.vision_dev;
+    if (dev >= 0 && mem_.device_backed()) {
         size_t free_b = 0, total_b = 0;
-        mem_.mem_info(cfg_.head_dev, &free_b, &total_b);
+        mem_.mem_info(dev, &free_b, &total_b);
         facts.free_vram = free_b;
     }
     if (const auto ram = maya::platform::host_ram_available_bytes()) facts.host_ram = *ram;
 
-    // the parkable room: the idle device-tier records' bytes (oldest first - the LRU's own order) plus the
+    // the parkable room: the idle device-tier records' bytes on the encoder's card (oldest first - the LRU's own order) plus the
     // asking one's own.  The asking one's bytes are counted here and parked last, only if the idle ones
     // fall short (less disruption to the read that is waiting on them).
     std::vector<conv::Record*> idle;
-    uint64_t parkable = store_.device_bytes(*rec);
+    uint64_t parkable = store_.device_bytes(*rec, dev);
     for (conv::Record* p : store_.records()) {
         if (p == rec || p->tier != conv::Tier::device || p->busy) continue;
         idle.push_back(p);
-        parkable += store_.device_bytes(*p);
+        parkable += store_.device_bytes(*p, dev);
     }
     std::sort(idle.begin(), idle.end(),
               [](const conv::Record* a, const conv::Record* b) { return a->stamp < b->stamp; });
@@ -1268,7 +1270,7 @@ void HostLoop::pic_place(Row& r, conv::Record* rec) {
     std::string perr;
     for (conv::Record* p : idle) {
         if (parked >= plan.park_bytes) break;
-        const uint64_t bytes = store_.device_bytes(*p);
+        const uint64_t bytes = store_.device_bytes(*p, dev);
         if (!bytes) continue;
         if (!store_.park(*p, perr)) {
             std::fprintf(stderr, "[host] slot %d: the room's park could not move a record (%s) - the encode "
@@ -1279,7 +1281,7 @@ void HostLoop::pic_place(Row& r, conv::Record* rec) {
         parked_recs.push_back(p);
     }
     if (parked < plan.park_bytes && rec->tier == conv::Tier::device) {
-        const uint64_t bytes = store_.device_bytes(*rec);
+        const uint64_t bytes = store_.device_bytes(*rec, dev);
         if (bytes && store_.park(*rec, perr)) {
             parked += bytes;
             parked_recs.push_back(rec);

@@ -392,8 +392,8 @@ namespace vision {
 // encode starts and restores it when the encode lands, and tells the tower the backend with set_gpu().
 // Reported, not planned (Q9): nothing is reserved at load, and the facts are the ones at that moment.
 struct PlaceFacts {
-    uint64_t free_vram = 0;    // the free VRAM on the host's device now (0: a CPU host, or none free)
-    uint64_t parkable = 0;     // the bytes the park path can move now (the idle device-tier records' + the
+    uint64_t free_vram = 0;    // the free VRAM on the encoder's card now (0: a CPU host, or none free)
+    uint64_t parkable = 0;     // the bytes the park path can free on that card now (the idle device-tier records' + the
                                // asking conversation's own - its read waits for the rows anyway)
     uint64_t host_ram = 0;     // the host's available RAM (0: unknown - the park's room is not promised)
     uint64_t loan = 0;         // the tower's peak_bytes(): the figure the planner counts
@@ -449,6 +449,10 @@ public:
     // is started fresh at the next encode (Q9's place is per encode); a tower whose encoder is in the host
     // answers the call and keeps its own backend (the default).
     virtual void set_gpu(bool gpu) { (void) gpu; }
+
+    // The card the encodes run on, as this process numbers it: the one the plan books the loan on.  Told once,
+    // before the first encode.  A tower inside the host's own process keeps its own device (the default).
+    virtual void set_device(int dev) { (void) dev; }
 };
 
 }  // namespace vision

@@ -264,6 +264,7 @@ public:
     std::vector<Record*> records();
     const StoreStats& stats() const { return stats_; }
     uint64_t device_bytes(const Record& r) const;   // its regions' bytes (device tier)
+    uint64_t device_bytes(const Record& r, int dev) const;   // ... on card `dev`
     uint64_t card_bytes(int dev) const;   // every device-tier record's per-cell regions on card `dev`, and the
                                           // fixed parts past the plan's one set a row (StoreConfig::booked_rows)
     // The window's shape on `dev` for the host's quiet-point step (SAGUARO_HOST_WINDOW_GROWS; host_plan.hpp's

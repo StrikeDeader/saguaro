@@ -87,7 +87,7 @@ bool GlimmerTower::ensure_running(std::string& err) {
         args.push_back("--threads");
         args.push_back(std::to_string(cfg_.threads));
     }
-    if (!proc_->start(args, err)) {
+    if (!proc_->start(args, err, want_gpu_ ? one_card_env(dev_) : ProcEnv{})) {
         err = "glimmer: the vision program could not start: " + err;
         started_ = false;
         return false;

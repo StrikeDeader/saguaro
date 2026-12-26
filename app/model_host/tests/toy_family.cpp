@@ -52,6 +52,7 @@ SyntheticTower::SyntheticTower(int n_embd, int tokens_per_picture, uint64_t loan
 // everything parkable parked, mode 0 the GPU when the free VRAM covers the loan and the CPU otherwise -
 // never a park (the fake card's free figure is not the tests' to set; the parking cases are modes 1 and 2)
 saguaro::model::vision::PlacePlan SyntheticTower::place(const saguaro::model::vision::PlaceFacts& f) const {
+    facts = f;
     if (place_mode == 1) return saguaro::model::vision::PlacePlan{place_gpu, place_park};
     if (place_mode == 2) return saguaro::model::vision::PlacePlan{place_gpu, f.parkable};
     saguaro::model::vision::PlacePlan plan;

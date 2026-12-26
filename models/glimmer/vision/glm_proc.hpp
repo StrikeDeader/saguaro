@@ -10,9 +10,17 @@
 #pragma once
 
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace glimmer::vision {
+
+using ProcEnv = std::vector<std::pair<std::string, std::string>>;   // settings a child gets beside this process's own
+
+/// The settings that leave a child the one card this process numbers `dev`: that entry of this process's own
+/// CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES list (HIP reads the first where the second is not set), else `dev`.
+/// Empty for dev < 0.
+ProcEnv one_card_env(int dev);
 
 class VisionProc {
 public:
@@ -23,7 +31,8 @@ public:
 
     // Start the program (args[0] is the program's path; the rest are its arguments).  False + err: it could
     // not start (the path is not a program, the fork failed).  The program's stderr is this process's.
-    bool start(const std::vector<std::string>& args, std::string& err);
+    // `env`: set in the program only.
+    bool start(const std::vector<std::string>& args, std::string& err, const ProcEnv& env = {});
 
     // One line from the program's stdout, newline stripped.  False + err: it ended (or the read failed) -
     // the caller says so by name and starts a fresh program at the next command (QFN's restart).

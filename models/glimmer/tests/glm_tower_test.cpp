@@ -270,6 +270,46 @@ int main() {
         CHECK(!t.on_gpu(), "and the program restarted at the other backend (Q9's per-encode place)");
     }
 
+#if !defined(_WIN32)
+    // ---- the program sees one card: the one the host names, by this process's own list ------------------------
+    {
+        const std::string log = tmp_path("env");
+        setenv("FAKE_VISION_ENV", log.c_str(), 1);
+        auto sees = [&](const char* cuda, const char* hip, int dev, bool gpu) {
+            cuda ? setenv("CUDA_VISIBLE_DEVICES", cuda, 1) : unsetenv("CUDA_VISIBLE_DEVICES");
+            hip ? setenv("HIP_VISIBLE_DEVICES", hip, 1) : unsetenv("HIP_VISIBLE_DEVICES");
+            GlimmerTower t(base_cfg(mmproj));
+            t.set_device(dev);
+            t.set_gpu(gpu);
+            std::string err;
+            CHECK(t.encode(make_blob(1, 4, 4, 13), tmp_path("out-env"), err), "the encode runs: %s", err.c_str());
+            char got[64] = {0};
+            if (std::FILE* f = std::fopen(log.c_str(), "rb")) {
+                if (std::fread(got, 1, sizeof got - 1, f) == 0) got[0] = 0;
+                std::fclose(f);
+            }
+            return std::string(got);
+        };
+        const struct {
+            const char *cuda, *hip;
+            int dev;
+            bool gpu;
+            const char* want;
+        } cases[] = {{nullptr, nullptr, 1, true, "1|1"},     {"2,3", nullptr, 1, true, "3|3"},
+                     {nullptr, "0,2", 1, true, "1|2"},       {"2,3", "0,1", 0, true, "2|0"},
+                     {"GPU-a,GPU-b", nullptr, 0, true, "GPU-a|GPU-a"}, {"2,3", nullptr, -1, true, "2,3|"},
+                     {"2,3", nullptr, 1, false, "2,3|"}};    // (on the CPU the program hides every card itself)
+        for (const auto& c : cases) {
+            const std::string got = sees(c.cuda, c.hip, c.dev, c.gpu);
+            CHECK(got == c.want, "card %d of CUDA %s / HIP %s: the program sees %s, not %s", c.dev,
+                  c.cuda ? c.cuda : "-", c.hip ? c.hip : "-", got.c_str(), c.want);
+        }
+        unsetenv("CUDA_VISIBLE_DEVICES");
+        unsetenv("HIP_VISIBLE_DEVICES");
+        unsetenv("FAKE_VISION_ENV");
+    }
+#endif
+
     // ---- (gl-pictures-141 review F1) set_gpu never waits for an in-flight encode -------------------------------
     // pic_place calls set_gpu on the loop thread at every picture admission, while the encoder thread's
     // encode holds the tower's lock across its readline (the fake holds this one on its .hold file): the

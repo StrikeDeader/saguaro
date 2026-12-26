@@ -63,6 +63,7 @@ struct HostConfig {
     double beside_ms = 1000;
     double read_starve_s = 20;   // beside decoding rows the read with the least left goes first, one that got no call for this long before it (QFN's)
     int head_dev = 0;        // the device the logits window lives on (the head's; -1: host)
+    int vision_dev = -1;     // the card a picture is encoded on: the one the plan books the loan on (-1: none)
     double age_step_s = 60;  // ARCH 7's admission aging: +1 rank a step, at most +3, at most 9
     double save_delay_s = 120;  // a conversation idle this long is saved to the session dir (QFN's turn-save
                                 // delay), while the loop has nothing else to do; < 0: only at exit

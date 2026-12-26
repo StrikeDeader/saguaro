@@ -86,6 +86,7 @@ public:
     // the running one is at the other), so it never blocks on a program start either.  The per-encode
     // semantics hold: encode N read the flag at its start; encode N+1 reads what this encode's place set.
     void set_gpu(bool gpu) override;
+    void set_device(int dev) override { dev_ = dev; }
 
 private:
     bool ensure_running(std::string& err);   // the lazy start + the READY handshake (mu_ held)
@@ -100,6 +101,7 @@ private:
     bool started_ = false;
     bool on_gpu_ = false;
     std::atomic<bool> want_gpu_{false};   // (step 5) the backend the next encode's program starts at
+    int dev_ = -1;                        // the card a program on the GPU sees alone (-1: every card this process sees)
     bool running_gpu_ = false;            // (step 5) the backend the running program has
 };
 

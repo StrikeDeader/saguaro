@@ -68,6 +68,7 @@ public:
     // parkable parked - the parking cases' knobs.
     saguaro::model::vision::PlacePlan place(const saguaro::model::vision::PlaceFacts& f) const override;
     // the backend the loop told (the tests read it: the loop's pic_place calls set_gpu before pic_start)
+    void set_device(int dev) override { device = dev; }
     void set_gpu(bool gpu) override {
         last_gpu_ = gpu;
         ++gpu_calls_;
@@ -85,6 +86,8 @@ public:
     int place_mode = 0;          // (step 5) 0: GPU when the free VRAM covers the loan, else CPU (never parks);
                                  //    1: the fixed plan below; 2: the GPU with everything parkable parked
     bool place_gpu = false;      // (step 5) modes 1/2's answer
+    mutable saguaro::model::vision::PlaceFacts facts;   // what the last place() was told
+    int device = -1;             // the card the loop named
     uint64_t place_park = 0;     // (step 5) mode 1's park room
 
 private:

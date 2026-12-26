@@ -25,13 +25,48 @@
 #include <cstring>
 #endif
 
+#ifndef _WIN32
+extern char** environ;
+#endif
+
 namespace glimmer::vision {
+
+ProcEnv one_card_env(int dev) {
+    if (dev < 0) return {};
+    auto entry = [&](const char* list) {
+        if (!list || !*list) return std::to_string(dev);
+        std::string rest = list;
+        for (int i = 0; i < dev; ++i) {
+            const size_t comma = rest.find(',');
+            if (comma == std::string::npos) return std::string(list);   // (not this process's numbering: as it is)
+            rest = rest.substr(comma + 1);
+        }
+        return rest.substr(0, rest.find(','));
+    };
+    const char *cuda = std::getenv("CUDA_VISIBLE_DEVICES"), *hip = std::getenv("HIP_VISIBLE_DEVICES");
+    return {{"CUDA_VISIBLE_DEVICES", entry(cuda)}, {"HIP_VISIBLE_DEVICES", entry(hip && *hip ? hip : cuda)}};
+}
+
+namespace {
+// This process's settings with `env`'s in their place, "NAME=value" each.
+std::vector<std::string> merged_env(const char* const* own, const ProcEnv& env) {
+    std::vector<std::string> out;
+    for (; own && *own; ++own) {
+        const std::string e = *own;
+        bool replaced = false;
+        for (const auto& [name, value] : env) replaced |= e.rfind(name + "=", 0) == 0;
+        if (!replaced) out.push_back(e);
+    }
+    for (const auto& [name, value] : env) out.push_back(name + "=" + value);
+    return out;
+}
+}  // namespace
 
 #ifdef _WIN32
 
 VisionProc::~VisionProc() { stop(); }
 
-bool VisionProc::start(const std::vector<std::string>& args, std::string& err) {
+bool VisionProc::start(const std::vector<std::string>& args, std::string& err, const ProcEnv& env) {
     stop();
     if (args.empty() || args[0].empty()) {
         err = "no program";
@@ -67,8 +102,13 @@ bool VisionProc::start(const std::vector<std::string>& args, std::string& err) {
     si.hStdInput = in_read;
     si.hStdOutput = out_write;
     si.hStdError = GetStdHandle(STD_ERROR_HANDLE);   // the program's warnings are this process's (POSIX's rule too)
+    std::string block;   // (every setting ends in a NUL, the block in one more)
+    if (!env.empty()) {
+        for (const std::string& e : merged_env(_environ, env)) block += e + '\0';
+        block += '\0';
+    }
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+    if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, block.empty() ? nullptr : block.data(), nullptr, &si, &pi)) {
         err = "the program could not start (error " + std::to_string((long) GetLastError()) + ")";
         CloseHandle(out_read);
         CloseHandle(out_write);
@@ -166,7 +206,7 @@ bool VisionProc::alive() const {
 
 VisionProc::~VisionProc() { stop(); }
 
-bool VisionProc::start(const std::vector<std::string>& args, std::string& err) {
+bool VisionProc::start(const std::vector<std::string>& args, std::string& err, const ProcEnv& env) {
     stop();
     if (args.empty() || args[0].empty()) {
         err = "no program";
@@ -181,6 +221,13 @@ bool VisionProc::start(const std::vector<std::string>& args, std::string& err) {
         if (out_pipe[1] >= 0) close(out_pipe[1]);
         return false;
     }
+    // (made before the fork: this process has other threads, one of which may hold the allocator's lock)
+    std::vector<char*> argv, envp;
+    for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+    const std::vector<std::string> settings = merged_env(environ, env);
+    for (const std::string& e : settings) envp.push_back(const_cast<char*>(e.c_str()));
+    envp.push_back(nullptr);
     const pid_t pid = fork();
     if (pid < 0) {
         err = std::string("the program could not start (") + strerror(errno) + ")";
@@ -198,11 +245,8 @@ bool VisionProc::start(const std::vector<std::string>& args, std::string& err) {
         close(in_pipe[1]);
         close(out_pipe[0]);
         close(out_pipe[1]);
-        std::vector<char*> argv;
-        argv.reserve(args.size() + 1);
-        for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
-        argv.push_back(nullptr);
-        execvp(args[0].c_str(), argv.data());
+        environ = envp.data();
+        execvp(argv[0], argv.data());
         _exit(127);
     }
 #if defined(SIGPIPE)
