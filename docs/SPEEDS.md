@@ -52,6 +52,10 @@ On the Apple M2 Max with 32 GB, Qwen4-35B-A3B UD-Q4_K_XL with its experts stream
 for one conversation and **27.6** for two, counted together, with prompt reading included (medians, 2K-token
 prompts, 256-token answers, fresh starts, 1.4.0 before release; 1.3.13 in the same test: 24.6 and 28.1).
 
+Muse Glimmer 1.5 30B on the Apple M2 Max with 32 GB (INT4 Q4_K + its DFlash-2 drafter, 256K, one conversation):
+prose **28.4** and code **54.3** tokens/s, prompts read at **108** tokens/s; 17.4 of 17.8 GB of GPU memory used.
+[Its page](models/glimmer.md).
+
 ## More
 
 - Every measured row, with its range, prompt sizes and settings: [BENCHMARKS.md](BENCHMARKS.md).

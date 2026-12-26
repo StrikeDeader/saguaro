@@ -2,7 +2,8 @@
 
 Back to the [README](../README.md).
 
-On a Mac the setup asks which model: GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4-35B-A3B or Inkling 2 Mini. On a Mac of
+On a Mac the setup asks which model: GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 Mini or Muse Glimmer
+1.5 30B. On a Mac of
 64 GB or less it offers Qwen4-35B-A3B and marks how each runs beside other apps (Qwen4 and Inkling well; Flash-Next and
 GLM slow there, best on a Mac left to them), then asks how much of the RAM Saguaro may use (below).
 
@@ -12,8 +13,15 @@ pictures (`vision-glm`, the image encoder, runs on the GPU too), and it drafts
 with the model's MTP block or the DFlash2 drafter (`--draft dflash2`) when that is faster on the Mac. One conversation at a time;
 its context menu stops at 131072, the length this engine is measured to (the CUDA / HIP one goes to 1M). The setup
 offers no model beyond the ones below: DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Hy4-Flash, Ling-3.2-air,
-ERNIE-5.5-Flash, NemoChonk and Muse Glimmer are set up on NVIDIA / AMD only for now, and picking one stops the setup with that
-reason. (Muse Glimmer's engine does run on Apple Silicon: [its page](models/glimmer.md).)
+ERNIE-5.5-Flash and NemoChonk are set up on NVIDIA / AMD only for now, and picking one stops the setup with that
+reason.
+
+Muse Glimmer 1.5 30B runs on the Mac on the model host (`saguaro-model`, the root CMake with
+`MAYA_KERNELS_METAL=ON` in `build-metal`), from the catalog's published packs - the default INT4 Q4_K with its
+DFlash-2 drafter, `./saguaro.sh --setup --model glimmer`. One conversation at a time; the context menu stops at
+262144, the length measured on an M2 Max with 32 GB, where the model + drafter used 17.4 of 17.8 GB of GPU memory,
+wrote prose at 28.4 and code at 54.3 tokens/s and read prompts at 108 tokens/s. A Mac with less memory is warned
+and asked, never refused; pictures are not offered on a Mac yet. Its figures are on [its page](models/glimmer.md).
 
 Qwen3.8-Flash-Next runs on the Mac too, on `saguaro-qfn`'s Metal engine (`engines/qfn/metal`): the setup offers its
 two streaming quants (`gsq-iq3_s`, `ud-q4_k_xl` - the other three of them are NVIDIA / AMD only), with no picture tower
