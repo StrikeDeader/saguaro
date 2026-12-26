@@ -683,6 +683,25 @@ class ProdClear(unittest.TestCase):
         self.assertLess(s.index(RG.MANGONEL_UNLOAD), s.index("served_smoke.py"))
         self.assertLess(s.index("trap gate_restore EXIT"), s.index("served_smoke.py"))
 
+    def test_a_preexisting_hold_is_left_alone(self):
+        """PLAN-gate-only-142: the hold is removed only when this run created it - a hold another run
+        already had (its agents still held) survives the step's trap."""
+        for host in ("mangonel", "mortar"):
+            s = steps(host=host)["served-smoke"]
+            self.assertIn(f"[ -e /tmp/{host}.hold ]", s)
+            self.assertLess(s.index(f"[ -e /tmp/{host}.hold ]"), s.index(f"touch /tmp/{host}.hold"))
+            self.assertIn("GATE_HOLD_OWNED=1", s)
+            # the trap removes it only under GATE_HOLD_OWNED=1 (set only on the create branch)
+            self.assertIn('if [ "${GATE_HOLD_OWNED:-}" = 1 ]; then', s)
+            self.assertLess(s.index('if [ "${GATE_HOLD_OWNED:-}" = 1 ]; then'),
+                            s.index(f"rm -f /tmp/{host}.hold"))
+        self.assertEqual(RG._hold_take_script("/tmp/paul.hold"),
+                         "if [ -e /tmp/paul.hold ]; then echo preexisting; "
+                         "else touch /tmp/paul.hold && echo created; fi")
+        self.assertTrue(RG._hold_owned(0, "created\n"))
+        self.assertFalse(RG._hold_owned(0, "preexisting\n"))
+        self.assertFalse(RG._hold_owned(1, "created\n"))
+
     def test_every_host_takes_the_card_hold_before_production_stops_and_gives_it_back(self):
         for host in ("mangonel", "mortar", "paul"):
             s = steps(host=host)["served-smoke"]
@@ -1240,9 +1259,12 @@ class RunHost(unittest.TestCase):
     def setUp(self):
         self.calls = []
         self.replies = {}                       # host -> a list of (rc, out) consumed in order
+        self.paul_hold_preexisting = False
 
         def fake_ssh_run(host, script):
             self.calls.append((host, script))
+            if script.startswith("if [ -e /tmp/paul.hold ]"):
+                return 0, ("preexisting\n" if self.paul_hold_preexisting else "created\n")
             seq = self.replies.get(host)
             if seq:
                 return seq.pop(0)
@@ -1266,13 +1288,21 @@ class RunHost(unittest.TestCase):
         self.assertEqual(rows[-1]["verdict"], "PASS")
         calls = without_cleanup(self.calls)
         holds = [s for h, s in calls if h == "mangonel"]
-        self.assertEqual(holds, ["touch /tmp/paul.hold", "rm -f /tmp/paul.hold"] * 9)   # (9 model steps: smoke, monitor, page, saves, long-answer, long-ctx, ram-growth, load, soak)
+        self.assertEqual(holds, [RG._hold_take_script("/tmp/paul.hold"), "rm -f /tmp/paul.hold"] * 9)   # (9 model steps: smoke, monitor, page, saves, long-answer, long-ctx, ram-growth, load, soak)
         # (the hold pairs around each model step, in order)
         for tool in ("served_smoke.py", "vision_smoke.py", "long_answer_check.py", "long_ctx_check.py",
                      "ram_growth.py run", "parity_load.py", "ckpt_reuse_bench.py"):
             i = next(i for i, (h, s) in enumerate(calls) if h == "paul" and tool in s)
-            self.assertEqual(calls[i - 1], ("mangonel", "touch /tmp/paul.hold"), tool)
+            self.assertEqual(calls[i - 1], ("mangonel", RG._hold_take_script("/tmp/paul.hold")), tool)
             self.assertEqual(calls[i + 1], ("mangonel", "rm -f /tmp/paul.hold"), tool)
+
+    def test_a_preexisting_paul_hold_is_not_removed(self):
+        self.paul_hold_preexisting = True
+        rc, rows, _ = self.run_host("paul")
+        self.assertEqual(rc, 0)
+        self.assertEqual(rows[-1]["verdict"], "PASS")
+        holds = [s for h, s in self.calls if h == "mangonel"]
+        self.assertEqual(holds, [RG._hold_take_script("/tmp/paul.hold")] * 8)   # (8 model steps, no rm: not ours)
 
     def test_the_other_hosts_need_no_hold_over_ssh(self):
         for host in ("mangonel", "mortar", "mac"):
@@ -1292,7 +1322,7 @@ class RunHost(unittest.TestCase):
         self.assertEqual(rows[-1]["verdict"], "AWAY")
         self.assertEqual(rows[-1]["reason"], "AWAY: GPU 1 still shows 20000 MiB")
         self.assertEqual([s for h, s in self.calls if h == "mangonel"],
-                         ["touch /tmp/paul.hold", "rm -f /tmp/paul.hold"])   # (the hold is removed again)
+                         [RG._hold_take_script("/tmp/paul.hold"), "rm -f /tmp/paul.hold"])   # (the hold is removed again)
         self.assertIn("AWAY paul:", out)
 
     def test_the_hold_is_removed_even_when_the_host_is_unreachable(self):
@@ -1301,7 +1331,7 @@ class RunHost(unittest.TestCase):
         rc, rows, _ = self.run_host("paul")
         self.assertEqual(rc, 2)
         self.assertEqual([s for h, s in self.calls if h == "mangonel"],
-                         ["touch /tmp/paul.hold", "rm -f /tmp/paul.hold"])
+                         [RG._hold_take_script("/tmp/paul.hold"), "rm -f /tmp/paul.hold"])
         self.assertEqual(rows[-1]["verdict"], "AWAY")
         self.assertIn("unreachable", rows[-1]["reason"])
 

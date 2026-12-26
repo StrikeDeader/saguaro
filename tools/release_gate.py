@@ -317,6 +317,19 @@ MORTAR_METRICS = "http://127.0.0.1:8080/metrics"                            # (t
 # around each of those steps (run_host).  mangonel's own hold (/tmp/mangonel.hold) is inside its step's script.
 PAUL_HOLD = ("mangonel", "/tmp/paul.hold")
 
+
+def _hold_take_script(path: str) -> str:
+    """Take a .hold over ssh (Paul's hold, run_host's): touch it only when this run creates it, saying
+    "created" / "preexisting" so the caller removes it only when it created it - a hold another run
+    already had (its agents still held) must survive this run's end."""
+    return (f"if [ -e {path} ]; then echo preexisting; "
+            f"else touch {path} && echo created; fi")
+
+
+def _hold_owned(rc: int, out: str) -> bool:
+    """Whether a _hold_take_script call created the hold (its "created" line, exit 0)."""
+    return rc == 0 and "created" in (out or "").splitlines()
+
 # ------------------------------------------------- the step temp dirs and the session folder (plan gate-tool-fixes-1311 item 1)
 #
 # The 12-17 aborted rc1 gates left 63 GB (mangonel tmpfs) and 25 GB (mortar tmpfs) of session saves in
@@ -785,13 +798,19 @@ def _restore_block(host: str) -> str:
     Paul: nothing to do, llama-swap reloads the pinned Qwen4 on demand), the hold out, the claim out."""
     if host == "mangonel":
         return ("gate_restore() {\n"
-                "  rm -f /tmp/mangonel.hold\n"
+                # (PLAN-gate-only-142: only a hold this run created is removed - a pre-existing one
+                #  belongs to another run's agents, still held)
+                '  if [ "${GATE_HOLD_OWNED:-}" = 1 ]; then\n'
+                "    rm -f /tmp/mangonel.hold\n"
+                "  fi\n"
                 + _card_hold_release()
                 + _claim_release() + "}\n"
                 "trap gate_restore EXIT\n")
     if host == "mortar":
         return ("gate_restore() {\n"
-                "  rm -f /tmp/mortar.hold\n"
+                '  if [ "${GATE_HOLD_OWNED:-}" = 1 ]; then\n'
+                "    rm -f /tmp/mortar.hold\n"
+                "  fi\n"
                 + _card_hold_release() +
                 '  if [ "$GATE_WAS_ACTIVE" = 1 ]; then\n'
                 '    sudo -n systemctl start saguaro 2>/dev/null || echo "NOTE: the saguaro service was not started again"\n'
@@ -820,7 +839,15 @@ def _hold_block(host: str, a) -> str:
     return (f"# hold the host's agents while the cards are the gate's, and stop them (plan\n"
             f"# gate-tool-fixes item 2: 12-17 mangonel - the hold file stopped no one; the agents'\n"
             f"# retried requests reloaded the model through llama-swap 2 min after the unload)\n"
-            f"touch /tmp/{host}.hold\n"
+            f"# PLAN-gate-only-142: a hold already there belongs to another run - touch it, but only a\n"
+            f"# hold this run created is removed by the trap (GATE_HOLD_OWNED)\n"
+            f"if [ -e /tmp/{host}.hold ]; then\n"
+            f"  echo \"NOTE: /tmp/{host}.hold already existed - leaving it in place when this step ends\"\n"
+            f"  GATE_HOLD_OWNED=\n"
+            f"else\n"
+            f"  touch /tmp/{host}.hold\n"
+            f"  GATE_HOLD_OWNED=1\n"
+            f"fi\n"
             f"GATE_BETA={beta}\n"
             f"GATE_PY={beta}/.venv/bin/python\n"
             "gate_agent_pids() {\n"
@@ -2861,14 +2888,16 @@ def run_host(host: str, ref: str, a, path: Path) -> int:
     for name, script in steps:
         print(f"--- {name} ({host}: {ref}) ---", flush=True)
         hold = PAUL_HOLD if (host == "paul" and name in MODEL_STEPS) else None
+        hold_owned = False
         if hold:
-            rc_h, out_h = ssh_run(hold[0], f"touch {hold[1]}")
-            if rc_h != 0:
+            rc_h, out_h = ssh_run(hold[0], _hold_take_script(hold[1]))
+            hold_owned = _hold_owned(rc_h, out_h)
+            if not hold_owned and "preexisting" not in (out_h or "").splitlines():
                 print(f"NOTE: could not hold the agents ({hold[1]} on {hold[0]}): {out_h.strip()}")
         try:
             rc, out = ssh_run(host, script)
         finally:
-            if hold:
+            if hold and hold_owned:
                 ssh_run(hold[0], f"rm -f {hold[1]}")
         if rc == AWAY_RC:
             why = out.strip().splitlines()[-1] if out.strip() else "the step refused to run here"

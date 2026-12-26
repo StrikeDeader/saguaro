@@ -1093,6 +1093,8 @@ class RunHost(unittest.TestCase):
                 return 1, ""          # the fake box's driver reports no lock state (PLAN gs-clock-under-load)
             if script.startswith("nvidia-smi --query-gpu=memory.used"):
                 return 0, "0\n"
+            if script.startswith("if [ -e /tmp/paul.hold ]"):
+                return 0, "created\n"
             if "paul.hold" in script:
                 return 0, ""
             if fail_at and fail_at in script:
@@ -1255,6 +1257,22 @@ class RunHost(unittest.TestCase):
         P.run_host("paul", knobs(**FULL, metrics_url="http://127.0.0.1:9999/metrics"), self.out, ssh=ssh)
         holds = [s for h, s in calls if h == "mangonel" and "paul.hold" in s]
         self.assertEqual(len(holds), 12)
+
+    def test_a_preexisting_paul_hold_is_not_removed(self):
+        """PLAN-gate-only-142: Paul's hold is removed only when this run created it."""
+        ssh, calls = self.ssh_factory()
+
+        def preexisting(host, script):
+            if script.startswith("if [ -e /tmp/paul.hold ]"):
+                calls.append((host, script))
+                return 0, "preexisting\n"
+            return ssh(host, script)
+
+        rc, doc = P.run_host("paul", knobs(**FULL), self.out, ssh=preexisting)
+        self.assertEqual(rc, 0)
+        holds = [s for h, s in calls if h == "mangonel" and "paul.hold" in s]
+        self.assertEqual(len(holds), 7)   # (7 model checks, take only - no rm: not ours)
+        self.assertFalse(any("rm -f /tmp/paul.hold" in s for s in holds))
 
     def test_the_g3_metrics_verdict_is_applied_to_the_body_not_the_exit_code(self):
         ssh, _ = self.ssh_factory(stall=7)
