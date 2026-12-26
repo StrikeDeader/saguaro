@@ -46,6 +46,7 @@ VERIFY_CPP = ROOT / "engines" / "qfn" / "src" / "core" / "verify.cpp"
 VERIFY_HPP = ROOT / "engines" / "qfn" / "include" / "saguaro_qfn" / "core" / "verify.hpp"
 MTP_HPP = ROOT / "engines" / "qfn" / "include" / "saguaro_qfn" / "core" / "mtp.hpp"
 GEN_CPP = ROOT / "engines" / "qfn" / "src" / "program" / "generate.cpp"
+LOAD_CPP = ROOT / "models" / "qfn" / "qfn_engine.cpp"   # main()'s load half
 
 MAX_T = 8   # strata::kernels::kVerifyMaxT (verify_kernels.hpp:22); st_ms[2][9] and the model's rows follow it
 
@@ -379,7 +380,7 @@ class ShippedSourceShape(unittest.TestCase):
         cls.vcpp = VERIFY_CPP.read_text(encoding="utf-8")
         cls.vhpp = VERIFY_HPP.read_text(encoding="utf-8")
         cls.mhpp = MTP_HPP.read_text(encoding="utf-8")
-        cls.gcpp = GEN_CPP.read_text(encoding="utf-8")
+        cls.gcpp = LOAD_CPP.read_text(encoding="utf-8") + GEN_CPP.read_text(encoding="utf-8")
 
     def test_save_and_restore_addresses_match(self):
         """spec_commit saves the region at c + 2 + max_t_ .. c + cb_; spec_rollback puts it back at
@@ -439,7 +440,7 @@ class CardCheckShape(unittest.TestCase):
     as a silent no-match on the card (test_p40_sweep_summary.py's EngineFormatTest's shape)."""
 
     def test_the_engine_writes_the_lines_the_tool_reads(self):
-        gen = GEN_CPP.read_text(encoding="utf-8")
+        gen = LOAD_CPP.read_text(encoding="utf-8") + GEN_CPP.read_text(encoding="utf-8")
         self.assertIn('saguaro generate: spec_pipe: ACTIVE - ', gen)
         self.assertIn('saguaro generate: spec_pipe is on but not taken - %s\\n', gen)
         self.assertIn('"saguaro batch: spec_pipe: %lld windows started ahead (%lld from copied text), "\n'
