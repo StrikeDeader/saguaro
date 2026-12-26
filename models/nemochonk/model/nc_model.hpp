@@ -43,6 +43,7 @@
 #include "nemochonk/model/nc_vision.hpp"
 #include "saguaro/model/model.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -199,6 +200,7 @@ public:
     void quiet() override;
     // several passes a call: the pairs of cards work on neighbouring passes at once
     int read_chunk() const override { return opt_.max_chunk * 4; }
+    void set_stop_flag(const std::atomic<bool>* flag) override { stop_flag_ = flag; }
     uint64_t give_way(int dev, uint64_t bytes) override;
     uint64_t take_back(int dev, uint64_t bytes) override;
     int64_t stream_cap(int dev) const;   // a layer's streamed misses a step at most on `dev` (-1: any)
@@ -361,6 +363,7 @@ private:
     std::span<const sm::PictureRows> pics_;
     bool bound_ = false;
     bool mtp_on_ = false;
+    const std::atomic<bool>* stop_flag_ = nullptr;   // the host's stop flag (quit): checked between read passes
     Tap tap_;
 };
 

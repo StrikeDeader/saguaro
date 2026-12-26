@@ -2474,6 +2474,8 @@ sm::Status NcModel::prefill(const sm::SeqView& row, std::span<const int32_t> chu
             ++passes_;
             if (done + (size_t) n == chunk.size() && ctx.logits && ctx.logits->rows)
                 head_into(f(S_H, 0) + (size_t) (n - 1) * geo_.E, const_cast<float*>(ctx.logits->rows), 1);
+            if (stop_flag_ && stop_flag_->load() && done + (size_t) n < chunk.size())
+                return sm::Status{true, "", true, (int64_t) (done + (size_t) n)};   // (quit between passes: the passes done stand)
         }
         // beside chats that decode the host sizes the next chunk by this call's time: the passes end within it
         if (std::exchange(stepped_, false)) dev::event_host_wait(pass_ev_[(passes_ - 1) % kReadPasses]);

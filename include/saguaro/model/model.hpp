@@ -33,6 +33,10 @@ namespace saguaro::model {
 struct Status {
     bool ok = true;
     std::string message;   // the failure's words (empty when ok)
+    // stopped: the call ended early on the host's stop flag (set_stop_flag), after `done` of the call's chunk
+    // tokens were written; ok stays true (what was written is good), and the host keeps only those tokens.
+    bool stopped = false;
+    int64_t done = 0;
 
     static Status fail(std::string message) { return Status{false, std::move(message)}; }
 };
@@ -478,6 +482,10 @@ public:
     virtual void quiet() {}
     // The prompt tokens a prefill() call takes best, once bound (0: the host's default).
     virtual int read_chunk() const { return 0; }
+    // The host's stop flag (quit: a service stop): set once, before the first call. A family whose prefill
+    // works in pieces checks it between pieces and ends early with Status::stopped and `done` tokens written;
+    // one-piece families ignore it and end at the call's end, as before.
+    virtual void set_stop_flag(const std::atomic<bool>* /*flag*/) {}
 
     // Book as used (QFN's give-way, engines/qfn/src/program/generate.cpp's resident budget): the conversations start
     // small and grow; a card short of room for a growth asks the family to give `bytes` of VRAM on `dev` back from

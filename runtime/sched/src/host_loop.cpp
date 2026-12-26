@@ -162,6 +162,7 @@ bool write_sve1_file(const std::string& path, const std::vector<Sve1Record>& rec
 HostLoop::HostLoop(model::Model& m, const model::ModelSpec& spec, conv::Store& store, mem::PartMemory& memory,
                    HostConfig cfg, Events& ev)
     : m_(m), spec_(spec), store_(store), mem_(memory), cfg_(cfg), ev_(ev) {
+    m_.set_stop_flag(&stop_);
     vocab_ = (int) spec_.info.vocab;
     cfg_.rows = std::max(1, cfg_.rows);
     cfg_.chunk = std::max(1, cfg_.chunk);
@@ -266,6 +267,7 @@ void HostLoop::take_in(std::string file) {
 }
 
 void HostLoop::quit() {
+    stop_.store(true);   // (a read piece under way sees it at its end; drain() cancels every row at the next step)
     {
         std::lock_guard lk(mu_);
         quit_ = true;
@@ -825,7 +827,8 @@ bool HostLoop::read_one(Row& r) {
 
 bool HostLoop::read_ended(model::Status st) {
     Row& r = *reading_.row;
-    const int64_t pos = reading_.pos, n = reading_.n, total = (int64_t) r.req.prompt.size();
+    const int64_t pos = reading_.pos, total = (int64_t) r.req.prompt.size();
+    const int64_t n = st.stopped ? std::clamp<int64_t>(st.done, 0, reading_.n) : reading_.n;
     const bool last = pos + n == total;
     reading_.row = nullptr;
     r.t_read = Clock::now();
@@ -839,6 +842,7 @@ bool HostLoop::read_ended(model::Status st) {
     }
     r.rec->fed.insert(r.rec->fed.end(), r.req.prompt.begin() + pos, r.req.prompt.begin() + pos + n);
     note_pictures(r, pos + n);
+    if (st.stopped) r.cancel = true;   // (the stop flag ended the read between pieces: what was read stands, as a cancel)
     if (r.cancel) return true;   // (stopped meanwhile: step() ends it)
     const auto now = Clock::now();
     ev_.read_progress(r.req.slot, pos + n, total, ms_between(r.t_admit, now), pos + n - r.reused);
