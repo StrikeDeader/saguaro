@@ -288,6 +288,53 @@ void glimmer_cases() {
     }
 }
 
+// the experts' RAM store and the drive's read cache (Placement::expert_ram_bytes / expert_file_bytes): booked, granted
+// after the conversations, shown; a family that names neither plans as before
+void expert_store_cases() {
+    const uint64_t G = 1ull << 30;
+    sm::ModelSpec s;
+    s.placement.emplace();
+    sm::DevicePlace dp;
+    dp.weight_bytes = 2 * G;
+    dp.cache_slot_bytes = G;
+    dp.cache_slots = 40;
+    s.placement->devices.push_back(dp);
+    sm::StatePart kv;
+    kv.name = "kv";
+    kv.tiers = sm::Tier::vram;
+    kv.bytes_per_cell = 1 << 20;
+    s.state.push_back(kv);
+    mem::MachineFacts f;
+    f.devices.push_back(mem::DeviceFact{});
+    f.devices[0].vram_bytes = 16 * G;
+    f.ram_bytes = 64 * G;
+    mem::PlanConfig pc;
+    pc.max_context = 1024;   // one conversation: 1 GiB
+    pc.parallel = 1;
+    auto plan = [&] {
+        mem::ModelDemand d;
+        CHECK(app::card_demand(s, {0}, 1, 1, &d, 1024).empty(), "store: a demand");
+        return mem::plan(f, d, pc);
+    };
+    const mem::PlanResult none = plan();
+    CHECK(none.expert_ram_asked == 0 && none.expert_file == 0, "store: none named");
+    CHECK(mem::to_string(none).find("RAM store") == std::string::npos && mem::to_json(none).find("file_cache") == std::string::npos,
+          "store: none named, none shown");
+    s.placement->expert_ram_bytes = 10 * G;
+    s.placement->expert_file_bytes = 2 * G;
+    const mem::PlanResult r = plan();
+    CHECK(r.expert_ram == 10 * G && r.expert_vram == none.expert_vram, "store: granted whole (%llu)", (unsigned long long) r.expert_ram);
+    CHECK(r.expert_ssd == r.expert_bytes - r.expert_vram - r.expert_ram, "store: the rest on the drive");
+    CHECK(r.host_capacity == none.host_capacity - 2 * G, "store: the read cache is taken from the host");
+    CHECK(mem::to_string(r).find("experts' RAM store") != std::string::npos &&
+              mem::to_json(r).find("\"ram_asked_bytes\":10737418240,\"file_cache_bytes\":2147483648") != std::string::npos,
+          "store: shown");
+    f.ram_bytes = 16 * G;   // 4 of reserve, 2 of read cache, 1 to park the conversation: 9 are left
+    const mem::PlanResult t = plan();
+    CHECK(t.valid && t.expert_ram >= 9 * G - (2 << 20) && t.expert_ram <= 9 * G, "store: what the conversations leave (%llu)",
+          (unsigned long long) t.expert_ram);
+}
+
 void toy_cases() {
     // a family that places nothing: its parts on the set's first card, no per-card demand (the host keeps it to one)
     sm::ModelConfig cfg;
@@ -1079,6 +1126,7 @@ int main() {
         nemochonk_cases();
         glimmer_cases();
         toy_cases();
+        expert_store_cases();
         window_cases();
         window_grows_cases();
         vision_loan_cases();

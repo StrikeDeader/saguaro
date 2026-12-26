@@ -157,6 +157,10 @@ struct Placement {
     uint64_t host_unit_bytes = 0;
     uint64_t host_unit_slot = 0;   // what one takes on the card while it stands there (ModelConfig::host_units_loaded)
     int64_t host_units = 0, host_units_max = 0;
+    // The routed experts no card holds, for a family that keeps them in runtime/experts' tiers (tier_need.hpp gives both
+    // figures). expert_ram_bytes: its RAM store at most; the plan grants what the conversations leave
+    // (ModelConfig::expert_ram_bytes). expert_file_bytes: the drive's read cache, in RAM for good. Both 0: no such tiers.
+    uint64_t expert_ram_bytes = 0, expert_file_bytes = 0;
 };
 
 // The model's identity (ARCH 3's ModelInfo).
@@ -560,6 +564,7 @@ struct ModelConfig {
     // (-1: every slot the card reports); empty: the family's default (every expert on its card)
     std::vector<int64_t> cache_slots;
     std::vector<int64_t> stream_width;   // per cfg.devices entry: the stream stage's width the host booked (-1: the family's)
+    int64_t expert_ram_bytes = -1;   // what the plan granted of Placement::expert_ram_bytes (-1: none asked for, no plan)
     int64_t host_units = 0;       // the weight units kept in pinned host memory (Placement::host_units)
     int64_t host_units_loaded = 0;   // ... of them on the card from the load until the conversations need the room (give_way)
     bool drafter = true;          // the family's drafter on (DS4: the DSpark blocks)

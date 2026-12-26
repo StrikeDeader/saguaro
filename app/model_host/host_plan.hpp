@@ -124,6 +124,8 @@ inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>
             d.expert_bytes += (uint64_t) dp.cache_slots * dp.cache_slot_bytes;
         }
     }
+    d.expert_ram_bytes = pl.expert_ram_bytes;
+    d.expert_file_bytes = pl.expert_file_bytes;
     const bool windowing = window > 0 && (ctx <= 0 || window < ctx);
     const uint64_t R = (uint64_t) std::max(1, rows);
     const uint64_t cells = (uint64_t) std::max<int64_t>(1, ctx);
