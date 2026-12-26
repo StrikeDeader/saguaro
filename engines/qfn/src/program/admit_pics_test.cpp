@@ -228,6 +228,19 @@ int main() {
         check(read_picture_marks(path, prompt, 9, {7, 8}, a) && a[0].hash != a[1].hash, "the server's keys are taken when they come");
         write(2.0f);
         check(read_picture_marks(path, prompt, 9, {7, 8}, b) && a == b, "and then the rows do not count");
+        {   // delta: what the text after a picture adds to its cell (its longer side less its rows): 2-4, twice
+            int64_t delta = 999;
+            check(read_picture_marks(path, prompt, 9, {7, 8}, b, &delta) && delta == -4, "two 2x2 pictures add -4 to a cell");
+            std::FILE* f = std::fopen(path.c_str(), "wb");
+            check(f != nullptr, "the embeddings file is written");
+            const int32_t hdr[5] = {0x31455653, 4, 3, 2, 3};
+            const std::vector<float> rows(12, 1.0f);
+            std::fwrite(hdr, sizeof(int32_t), 5, f);
+            std::fwrite(rows.data(), sizeof(float), rows.size(), f);
+            std::fclose(f);
+            check(read_picture_marks(path, {1, 9, 9, 9, 9, 2}, 9, {}, b, &delta) && delta == -1,
+                  "one 3x2 picture adds its longer side less its rows");
+        }
         {   // a large picture: its first rows are its mark, the next picture's header is found after all of them
             std::FILE* f = std::fopen(path.c_str(), "wb");
             check(f != nullptr, "the embeddings file is written");

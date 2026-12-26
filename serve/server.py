@@ -7304,8 +7304,12 @@ class Service:
                 keys = [e[0].stem[:16] for e in encoded]
                 if all(re.fullmatch(r"[0-9a-f]{16}", k) for k in keys):
                     self.picture_keys[str(combined)] = keys
-                    while len(self.picture_keys) > 256:
-                        self.picture_keys.pop(next(iter(self.picture_keys)), None)
+                else:
+                    self.picture_keys[str(combined)] = []      # (no server keys for this file: run() drops a client's)
+            else:                                             # (videos: the keys would not line up with the file's records)
+                self.picture_keys[str(combined)] = []
+            while len(self.picture_keys) > 256:
+                self.picture_keys.pop(next(iter(self.picture_keys)), None)
             self.embeddings.path = combined
         ctx = self.engine.max_context
         if ctx <= 0:
@@ -8139,10 +8143,17 @@ class Service:
                     lp_wait.clear()
             return evs
         emb = getattr(self.embeddings, "path", None)
-        keys = self.picture_keys.pop(str(emb), None) if emb else None
-        if keys:                                       # (#2228: with them the engine reads no row it already holds)
-            sampling = {} if sampling is None else sampling
-            sampling["strata_img_keys"] = keys
+        _no_picture_keys = object()                    # (no entry for this file: the host's own keys ride in sampling)
+        if emb:                                        # (the server's keys for this file, or []: no keys for it)
+            keys = self.picture_keys.pop(str(emb), _no_picture_keys)
+            if keys is not _no_picture_keys:
+                if keys:                               # (#2228: with them the engine reads no row it already holds)
+                    sampling = {} if sampling is None else sampling
+                    sampling["strata_img_keys"] = keys
+                elif isinstance(sampling, dict):       # (a client's own keys never reach the engine)
+                    sampling.pop("strata_img_keys", None)
+        elif isinstance(sampling, dict):               # (no pictures at all: a client's keys mean nothing)
+            sampling.pop("strata_img_keys", None)
         # Identity token: only a DONE line replaces engine.last, so a request that died, errored or was
         # disconnected must not have the PREVIOUS request's decode figures recorded as its own.
         engine_last0 = getattr(self.engine, "last", None)

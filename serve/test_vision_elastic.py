@@ -227,10 +227,13 @@ class ElasticVision(unittest.TestCase):
         svc.embeddings.path = None
         list(svc.run([1, 2], False, None, 4, {"strata_img_keys": ["dead"]}, threading.Event()))
         self.assertIsNone(seen[1][1])
+        self.assertIsNone(seen[1][0])                  # (a text request: a client's own keys never reach the engine)
         # an encoder that names its files another way: the engine hashes the rows itself
         svc.vision.rows = svc.vision.rows.rename(svc.vision.dir / "img.sve")
         self.picture(svc)
-        self.assertEqual(svc.picture_keys, {})
+        self.assertEqual(svc.picture_keys, {str(svc.embeddings.path): []})  # (no server keys for this file)
+        list(svc.run(ids, False, None, 4, {"strata_img_keys": ["dead"]}, threading.Event()))
+        self.assertIsNone(seen[2][0])
 
     def test_idle_stops_the_encoder_and_gives_the_vram_back(self):
         svc, log = self.make()
