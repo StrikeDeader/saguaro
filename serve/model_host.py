@@ -31,6 +31,7 @@ from pathlib import Path
 
 from serve import logit_bias as bias_api
 from serve.engine_client import EngineClient, EngineGone, _read_frame
+from serve.logprobs import LpToken, logprobs_asked, parse_lp
 
 __all__ = ["ModelHostEngine", "ByteIdTokenizer", "host_args", "is_model_host", "gguf_tokenizer_dir"]
 
@@ -203,6 +204,11 @@ class ByteIdTokenizer:
 def _sampling_kv(sampling: dict, stop_ids) -> dict:
     """The request's sampling as the bgen's kv (QE's sampling_keys names); no temperature = greedy."""
     kv = {}
+    n_top = logprobs_asked(sampling)
+    if n_top is not None:
+        # (host-logprobs-142: the request asks - the host writes each token's logprob row (blp) before its
+        #  batch_token; 0..20 as logprobs_of validated, the host clamps to what it reports)
+        kv["logprobs"] = n_top
     t = sampling.get("temperature")
     if isinstance(t, (int, float)) and float(t) > 0.0:
         kv["temperature"] = float(t)
@@ -530,6 +536,10 @@ class ModelHostEngine:
         done, err, stopped, produced = False, None, False, 0
         t0 = time.time()
         stats = {"prompt": len(ids), "prompt_tokens": len(ids), "mode": placed.get("mode")}
+        # host-logprobs-142: what the request asks for (None: it does not ask - no logprobs key goes, no blp is
+        # expected) and the blp just read, the next batch_token's logprob row
+        n_top = logprobs_asked(sampling)
+        lp_wait = None
 
         def book(f):
             self.last = dict(stats, generated=int(f.get("produced") or produced), finish=f.get("finish"),
@@ -555,11 +565,26 @@ class ModelHostEngine:
                 if item is None:
                     raise self._gone()
                 name, f = item
-                if name == "batch_token":
+                if name == "blp":
+                    lp_wait = f.get("lp")   # (the next token's logprob row: the blp precedes its batch_token)
+                elif name == "batch_token":
                     for t in f.get("tokens") or ():
                         produced += 1
-                        if not stopped:
+                        if stopped:
+                            continue
+                        if n_top is None:
                             yield int(t)
+                            continue
+                        # (host-logprobs-142: an answer that asked comes with every token's entry - the line
+                        #  before this token and of this token; anything else is a stream out of step, and the
+                        #  request is refused with a clear sentence, never answered with a missing entry)
+                        tk = LpToken(int(t))
+                        got = parse_lp(lp_wait.split()) if isinstance(lp_wait, str) else None
+                        if got is None or got[0] != int(t):
+                            raise ValueError("the model host did not write the logprobs of a token it wrote")
+                        tk.lp = (got[1], got[2])
+                        lp_wait = None
+                        yield tk
                 elif name == "brp":                    # the read's progress: the page, the Monitor, the log line
                     new, ms = int(f.get("new_read") or 0), float(f.get("read_ms") or 0.0)
                     rate = new / (ms / 1000.0) if new and ms > 0 else None

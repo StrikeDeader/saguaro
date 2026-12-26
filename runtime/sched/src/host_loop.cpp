@@ -887,6 +887,7 @@ bool HostLoop::read_ended(model::Status st) {
     sample::PickRow pick;
     pick.logits = read_cell_;
     pick.n = 1;
+    pick.logprobs = r.req.lp_top >= 0;   // (host-logprobs-142: a row whose logprobs are reported is picked here)
     if (h > 0) pick.hist = hist_.data(), pick.hist_len = h;
     pick.p = r.req.params;
     pick.p.counter = 0;
@@ -898,7 +899,14 @@ bool HostLoop::read_ended(model::Status st) {
     }
     r.phase = Phase::decoding;
     r.t_first = Clock::now();
-    if (!emit(r, tok)) r.pending = tok;
+    sample::LogprobRow lp_row;   // (the request asked: the row before the token, as every written token's)
+    if (r.req.lp_top >= 0 &&
+        !lp_row_for(r, read_cell_, h > 0 ? hist_.data() : nullptr, tok, lp_row)) {
+        fail(r, "the first token's logprobs could not be read", true);
+        if (device_lost()) end_lost("the first token's logprobs could not be read");
+        return true;
+    }
+    if (!emit(r, tok, r.req.lp_top >= 0 ? &lp_row : nullptr)) r.pending = tok;
     return true;
 }
 
@@ -915,6 +923,19 @@ bool HostLoop::pick_on_host(const sample::PickRow& r, int32_t* out) {
     }
     sampler_.verify(lw, nullptr, 0, std::span<const int32_t>(r.drafts, (size_t) (r.n - 1)), r.p, r.hist, r.hist_len, out,
                     nullptr, r.mask);
+    return true;
+}
+
+bool HostLoop::lp_row_for(const Row& r, const float* logits, const int32_t* hist, int32_t tok,
+                          sample::LogprobRow& out) {
+    const float* row = logits;
+    if (mem_.device_backed()) {   // (the cell's logits to the host, as pick_on_host brings a row's)
+        if (lp_host_.size() < (size_t) vocab_) lp_host_.resize((size_t) vocab_);
+        if (!mem_.copy(lp_host_.data(), -1, logits, cfg_.head_dev, (size_t) vocab_ * sizeof(float))) return false;
+        row = lp_host_.data();
+    }
+    const int h = hist ? std::max(0, r.req.params.penalty_last_n) : 0;
+    sample::logprob_row(row, vocab_, r.req.params, hist, h, tok, r.req.lp_top, out);
     return true;
 }
 
@@ -1300,10 +1321,11 @@ void HostLoop::restore_pics(Row& r) {
     r.pic_parked.clear();
 }
 
-bool HostLoop::emit(Row& r, int32_t tok) {
+bool HostLoop::emit(Row& r, int32_t tok, const sample::LogprobRow* lp) {
     ++r.produced;
     ++stats_.tokens;
-    ev_.token(r.req.slot, tok);
+    if (lp) ev_.token_lp(r.req.slot, tok, *lp);   // (the blp before the batch_token: EngineServer's token_lp)
+    else ev_.token(r.req.slot, tok);
     if (r.ckpt_at >= 0) keep_checkpoint(r);   // the read's first token is out, no step has written past the prompt yet
     const bool stop = std::find(r.req.stop.begin(), r.req.stop.end(), tok) != r.req.stop.end();
     if (stop || r.produced >= r.req.max_new || (int64_t) r.rec->fed.size() + 1 >= store_.config().max_cells) {
@@ -1546,6 +1568,7 @@ void HostLoop::finish_group(int lane) {
         k.logits = g.window + p * (size_t) W * (size_t) vocab_;
         k.n = g.nd[p] + 1;
         k.drafts = cells + 1;
+        k.logprobs = r.req.lp_top >= 0;   // (host-logprobs-142: a row whose logprobs are reported is picked here)
         k.p = r.req.params;
         k.p.counter = (uint64_t) r.produced;   // the draw keyed by the reply's position: drafting changes no pick
         k.out = picked.data() + (size_t) i * (size_t) W;
@@ -1596,11 +1619,32 @@ void HostLoop::finish_group(int lane) {
                 ++stats_.drafts_acc_per_pos[(size_t) i];
             }
         }
-        // cells 0..t are in the state once out[t] is emitted; the reply may end at any of them
+        // cells 0..t are in the state once out[t] is emitted; the reply may end at any of them.  A request
+        // that asked for logprobs (host-logprobs-142) gets every written token's row before its token: the
+        // rows are computed first, so a copy that fails ends the request before any of its tokens go out -
+        // never a token without its row
         bool ended = false;
+        const bool want_lp = r.req.lp_top >= 0;
+        if (want_lp) {
+            if (lp_rows_.size() < (size_t) (a + 1)) lp_rows_.resize((size_t) (a + 1));
+            const int h = r.req.params.penalty_last_n;
+            for (int t = 0; t <= a; ++t) {
+                const int32_t* hist = h > 0 ? picks[(size_t) i].hist + (size_t) t * (size_t) h : nullptr;
+                if (!lp_row_for(r, picks[(size_t) i].logits + (size_t) t * (size_t) vocab_, hist, out[t],
+                                lp_rows_[(size_t) t])) {
+                    fail(r, "the step's logprobs could not be read", true);
+                    if (device_lost()) {
+                        end_lost("the step's logprobs could not be read");
+                        return;   // (end_lost ended every row and the queue; the step's figures are moot)
+                    }
+                    ended = true;
+                    break;
+                }
+            }
+        }
         for (int t = 0; t <= a && !ended; ++t) {
             r.rec->fed.push_back(cells[t]);
-            ended = emit(r, out[t]);
+            ended = emit(r, out[t], want_lp ? &lp_rows_[(size_t) t] : nullptr);
         }
         if (!ended) r.pending = out[a];
     }

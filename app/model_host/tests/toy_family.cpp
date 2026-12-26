@@ -22,6 +22,14 @@ uint64_t mix(uint64_t h, int32_t tok) {
 
 int32_t next_token(uint64_t h) { return (int32_t) ((h >> 17) % (uint64_t) kVocab); }
 
+// The row the model writes at the state `h` (host-logprobs-142: the tests' own known logits - a floor of
+// hash-derived steps of 0.125 and a +10 peak on next_token(h), so greedy decoding is toy_greedy() exactly).
+void write_logits(float* row, uint64_t h) {
+    const int32_t t = next_token(h);
+    for (int v = 0; v < kVocab; ++v) row[v] = (float) ((h >> (v % 48)) & 7) * 0.125f;
+    row[t] = 10.0f;
+}
+
 std::vector<int32_t> toy_greedy(const std::vector<int32_t>& prompt, int n, int32_t stop) {
     uint64_t h = 0;
     for (int32_t t : prompt) h = mix(h, t);
@@ -182,12 +190,6 @@ struct Meta {
     uint64_t magic;
 };
 constexpr uint64_t kMagic = 0x746f792d6d657461ull;
-
-void write_logits(float* row, uint64_t h) {
-    const int32_t t = next_token(h);
-    for (int v = 0; v < kVocab; ++v) row[v] = (float) ((h >> (v % 48)) & 7) * 0.125f;
-    row[t] = 10.0f;
-}
 
 class ToyModel;
 

@@ -1047,6 +1047,8 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     info["multi"] = vint(a.parallel);
     info["max_context"] = vint(ctx);
     info["draft"] = vint(model->drafter() ? std::min(a.draft, model->drafter()->max_drafts()) : 0);
+    info["logprobs"] = vint(sample::kTopLogprobs);   // (host-logprobs-142: the server's check_request passes a
+                                                      // request's logprobs through to an engine that reports them)
     info["memory"] = vstr(memory->name());
     // what a server with several copies routes by: which files fit this engine, and its room in tokens
     info["conv_identity"] = vstr(conv::identity_key(sc.identity));

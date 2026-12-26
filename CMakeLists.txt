@@ -716,6 +716,12 @@ if(MAYA_BUILD_TESTS)
   add_executable(sample_chain_test runtime/sample/tests/sample_chain_test.cpp)
   target_link_libraries(sample_chain_test PRIVATE maya_sample)
   add_test(NAME sample_chain_test COMMAND sample_chain_test)
+  # host-logprobs-142: the model host's log-probabilities - the port's host reference (src/ds4's) against a plain
+  # log-softmax in double, the penalties and the bias as the sampler applies them, the top list's order and the k's
+  # clamp, and the blp's fields read back as the server reads them (no GPU, no model)
+  add_executable(sample_logprobs_test runtime/sample/tests/sample_logprobs_test.cpp)
+  target_link_libraries(sample_logprobs_test PRIVATE maya_sample)
+  add_test(NAME sample_logprobs_test COMMAND sample_logprobs_test)
   # p8-one-sampler: the speculative-acceptance step - saguaro::sample against the engine's own twin
   # (engines/qfn/include/saguaro_qfn/core/spec_prob.hpp) bit for bit over a 20000-case battery, the point-mass /
   # prefix / method rules, and the distribution-invariance chi-square at temperatures {0, 0.6, 1.0, 1.5}

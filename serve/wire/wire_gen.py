@@ -21,7 +21,7 @@ import struct as _struct
 
 PROTO = 3
 SCHEMA_NAME = "saguaro-wire"
-SCHEMA_HASH = "sha256:156f6d4d7564a195164e9213668b54ccd4dc36834ef4046188e5aee2a4a838c2"
+SCHEMA_HASH = "sha256:5bf24851cf3d58d82cea7b370beebfd33b1b0becb9a9e75dadbc5a6a2d292a2b"
 
 #: the largest frame the decoder accepts
 MAX_FRAME = 1 << 28
@@ -631,6 +631,15 @@ Message(
     Field('ok', 'bool', False),
     Field('file', 'str', False),
     Field('held', 'i64', False),
+    ),
+),
+Message(
+    'blp', 76, 'engine->server', 'json',
+    '',
+    "One written token's logprob row: the LP line's fields after the tag - `<id> <logprob> <id>:<logprob> ...`, -inf and nan as printf spells them (serve/server.py's parse_lp) - written before the token's batch_token, for a bgen that asked (its sampling table's logprobs=<n>, 0..20 alternatives; the host clamps).  The logprob is of the token as written, over the softmax of the row's logits after the request's penalties at temperature 1, before top_k / top_p / min_p; the alternatives are the row's most likely, most likely first (ties: the lower id).",
+    (
+    Field('slot', 'i32', False),
+    Field('lp', 'str', False),
     ),
 )
 ]

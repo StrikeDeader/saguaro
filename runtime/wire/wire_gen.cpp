@@ -2668,6 +2668,34 @@ ConvSent decode_conv_sent_impl(const std::vector<uint8_t>& frame) {
     }
     return m;
 }
+// ---- blp (kind 76, engine->server) ----
+std::vector<uint8_t> encode_blp_impl(const Blp& m) {
+    Json o = jmk_obj();
+    std::vector<uint8_t> payload;
+        o.obj.push_back(std::pair<std::string, Json>{"slot", jmk_i((int64_t) m.slot)});
+        o.obj.push_back(std::pair<std::string, Json>{"lp", jmk_s(m.lp)});
+    return finish_frame(Blp::msg_kind, dump(o), payload);
+}
+Blp decode_blp_impl(const std::vector<uint8_t>& frame) {
+    RawHeader h = split_frame(frame);
+    if (h.kind != Blp::msg_kind) throw wire_error("decode_blp: kind " + std::to_string(h.kind) + " is not blp's");
+    Blp m;
+    Json o = JsonParse(h.json).parse();
+    if (o.t != Json::T::Obj) throw wire_error("decode_blp: the header is not an object");
+    {
+        const Json* p = jget(o, "slot");
+        if (p == nullptr) throw wire_error("blp: missing field 'slot'");
+        const Json& v = *p;
+        m.slot = jnum(v, "slot");
+    }
+    {
+        const Json* p = jget(o, "lp");
+        if (p == nullptr) throw wire_error("blp: missing field 'lp'");
+        const Json& v = *p;
+        m.lp = jstr(v, "lp");
+    }
+    return m;
+}
 
 }   // namespace
 
@@ -2821,4 +2849,6 @@ std::vector<uint8_t> encode_bplace(const Bplace& m) { return encode_bplace_impl(
 Bplace decode_bplace(const std::vector<uint8_t>& frame) { return decode_bplace_impl(frame); }
 std::vector<uint8_t> encode_conv_sent(const ConvSent& m) { return encode_conv_sent_impl(m); }
 ConvSent decode_conv_sent(const std::vector<uint8_t>& frame) { return decode_conv_sent_impl(frame); }
+std::vector<uint8_t> encode_blp(const Blp& m) { return encode_blp_impl(m); }
+Blp decode_blp(const std::vector<uint8_t>& frame) { return decode_blp_impl(frame); }
 }   // namespace saguaro::wire
