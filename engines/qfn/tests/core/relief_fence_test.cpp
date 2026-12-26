@@ -14,6 +14,10 @@
 //      ThreadSanitizer: the fence's marks and the give-way's wait are the synchronization under test).
 //   3) a reader that never ends - the relief gives up: nothing comes back this time (the pages stay populated,
 //      the read still finds its bytes), and a later relief after the reader ends gives the RAM back.
+// PLAN-relief-fence-fix-142 adds the SECOND kind of place - a latch whose copy runs later on a stream and is
+// landed by an event or a stream sync (the adaptive tier's stored cp_src, fill_slot_queued + sync_queued, the
+// take-back's cudaMemcpyAsync, RemoteExpertOpt::adapt's fills): cases 5-7 below pin the AsyncHold that covers
+// it, and case 6 is the negative control that shows the fault is real without one.
 // The card reads stay out of this module: the relief path device-syncs before it discards (P125z2), and a fake
 // card's copies are immediate - the fence's job is the CPU lanes, which is what runs here.
 #include "saguaro_qfn/core/expert_source.hpp"
@@ -47,6 +51,7 @@ void check(bool ok, const std::string& what) {
 
 using strata::core::ExpertCache;
 using strata::core::FileExpertSource;
+using strata::core::reader_fence::AsyncHold;
 using strata::core::reader_fence::Mark;
 
 constexpr int64_t kLayers = 1;
@@ -313,6 +318,130 @@ void test_copy_blob_storm() {
                 copies.load());
 }
 
+// PLAN-relief-fence-fix-142, step 2: the SECOND kind of place the fence has to cover - a latch whose copy runs
+// LATER, on a stream, and is landed by an event or a stream sync (the adaptive tier's stored cp_src issued by
+// copy_blobs, fill_slot_queued waited by sync_queued, the take-back's cudaMemcpyAsync waited by plumbing's
+// sync, RemoteExpertOpt::adapt's fills waited by its stream sync).  Such a reader cannot take a Mark: the mark
+// would have to outlive the issuing call, and the bytes are touched by the device, not by the thread.  It takes
+// an AsyncHold instead - epoch-tagged, released by whoever lands the copy.  The fake's streams are immediate, so
+// the device read is stood in for by a memcpy of the same bytes on the same window; what is under test is the
+// hold's lifetime, which is the part the call sites own.
+//
+// 5) The hold covers the window: the relief runs between the latch and the copy, waits for the hold, and the
+//    copy still finds its bytes.  The give-way gives the RAM back once the hold drops.
+void test_async_hold_latch_to_copy() {
+    Fixture f;
+    if (!f.open("async-hold")) return;
+    std::atomic<bool> latched{false};
+    std::atomic<int> state{0};   // 0: the copy held its bytes, 1: it read zeroed pages, 2: no blob
+    std::vector<uint8_t> dst(kBlob);
+    const uint8_t* latched_ptr = nullptr;
+    std::thread filler([&] {
+        // the site's shape: hold BEFORE the latch, the copy issued later, the hold dropped once it has landed
+        const AsyncHold hold = f.src.mark_reads_async();
+        const uint8_t* b = f.src.blob(0, 0);
+        latched_ptr = b;
+        if (b == nullptr) { state.store(2); latched.store(true); return; }
+        latched.store(true);
+        // the round's other work: the relief starts inside this window (the adaptive tier's latch..copy gap)
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        std::memcpy(dst.data(), b, kBlob);   // stands in for the stream's H2D read of the same bytes
+        if (reads_as(b, f.truth[0])) state.store(0);
+        else if (reads_zeroed(b)) state.store(1);
+        else state.store(2);
+        // the hold drops here, as the site's does once its sync has landed the copy
+    });
+    while (!latched.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    std::atomic<uint64_t> got{0};
+    std::thread relief([&] {
+        int64_t cut = 0;
+        got.store(f.src.relieve_ram_floor(~0ull >> 1, 0, &cut, /*allow_unpin=*/false));
+    });
+    filler.join();
+    relief.join();
+    check(state.load() == 0,
+          "async-hold: the copy issued after the latch still found its bytes (the relief waited for the hold)");
+    check(got.load() > 0, "async-hold: the relief gave the RAM back once the hold dropped");
+    check(reads_zeroed(latched_ptr), "async-hold: the pages were given back after the hold dropped");
+    f.src.close();
+    std::printf("relief_fence_test: the async hold covered a latch..copy window a relief ran through\n");
+}
+
+// 6) The same window WITHOUT the hold - the negative control for the seven sites this branch fences.  A latch
+// with no hold is invisible to wait_quiet, so the relief gives the RAM back at once and the copy issued after
+// the flip reads the pages it discarded: fault 1 through the async lane.  This test asserts the fault is real,
+// which is what makes the hold load-bearing rather than a formality.
+void test_unheld_latch_reads_zeroed() {
+    Fixture f;
+    if (!f.open("unheld-latch")) return;
+    std::atomic<bool> latched{false};
+    std::atomic<int> state{0};   // 0: the copy found its bytes, 1: zeroed, 2: no blob
+    std::vector<uint8_t> dst(kBlob);
+    std::thread filler([&] {
+        const uint8_t* b = f.src.blob(0, 0);   // no hold: the latch alone
+        if (b == nullptr) { state.store(2); latched.store(true); return; }
+        latched.store(true);
+        // the relief runs and finishes inside this window (it waits for no one: the latch is not marked)
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        std::memcpy(dst.data(), b, kBlob);
+        if (reads_as(b, f.truth[0])) state.store(0);
+        else if (reads_zeroed(b)) state.store(1);
+        else state.store(2);
+    });
+    while (!latched.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    int64_t cut = 0;
+    const uint64_t got = f.src.relieve_ram_floor(~0ull >> 1, 0, &cut, /*allow_unpin=*/false);
+    filler.join();
+    check(got > 0, "unheld-latch: the give-way gave the RAM back at once (an unheld latch waits for nothing)");
+    check(state.load() == 1,
+          "unheld-latch: the copy issued after the flip read the pages the give-way discarded - the fault the "
+          "AsyncHold closes (test 5 is the same window held)");
+    f.src.close();
+    std::printf("relief_fence_test: the unheld latch of the same window read zeroed pages (the fault is real)\n");
+}
+
+// 7) A hold parked past the relief's cap: the relief waits out its 250 ms and gives nothing back (the trims
+// stay trimmed), and once the hold drops a later relief gives the RAM back.  The AsyncHold counterpart of case
+// 3, and the shape the re-review's F3 note is about: a hold nothing releases until later stalls every relief
+// that runs meanwhile - a stall, not a wrong result.
+void test_async_hold_parked_past_the_cap() {
+    Fixture f;
+    if (!f.open("async-hold-parked")) return;
+    std::atomic<bool> latched{false}, quit{false};
+    std::thread holder([&] {
+        const AsyncHold hold = f.src.mark_reads_async();
+        (void) hold;
+        latched.store(true);
+        while (!quit.load(std::memory_order_acquire))
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        // the hold drops as this thread's local dies, as a parked fill's does when its event is finally polled
+    });
+    while (!latched.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    int64_t cut = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint64_t got = f.src.relieve_ram_floor(~0ull >> 1, 0, &cut, /*allow_unpin=*/false);
+    const long waited_ms =
+        (long) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    check(got == 0, "async-hold-parked: the relief gave nothing back while a hold was still up");
+    check(waited_ms >= 200, "async-hold-parked: the relief waited its cap before giving up");
+    check(cut > 0, "async-hold-parked: the trims ran (phase 1); the give-up is phase 2's");
+    check(reads_as(f.src.blob(0, 0), f.truth[0]),
+          "async-hold-parked: the trimmed expert reads its bytes from the files");
+    quit.store(true, std::memory_order_release);
+    holder.join();
+    int64_t taken = 0;
+    const uint64_t back = f.src.restore_resident(~0ull >> 1, &taken, nullptr);
+    check(back > 0 && taken > 0, "async-hold-parked: the take-back restores what the give-up left trimmed");
+    int64_t cut2 = 0;
+    const uint64_t gave2 = f.src.relieve_ram_floor(~0ull >> 1, 0, &cut2, /*allow_unpin=*/false);
+    check(gave2 > 0, "async-hold-parked: the later relief gives the RAM back once the hold dropped");
+    f.src.close();
+    std::printf("relief_fence_test: a parked hold made the relief give up (%ld ms wait); a later one gave back\n",
+                waited_ms);
+}
+
 }  // namespace
 
 int main() {
@@ -326,6 +455,9 @@ int main() {
     test_many_readers_reliefs();
     test_never_ending_reader();
     test_copy_blob_storm();
+    test_async_hold_latch_to_copy();
+    test_unheld_latch_reads_zeroed();
+    test_async_hold_parked_past_the_cap();
     std::printf("relief_fence_test: %d checks passed\n", checks);
     return 0;
 }
