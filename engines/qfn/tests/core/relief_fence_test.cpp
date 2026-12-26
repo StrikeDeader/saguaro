@@ -276,6 +276,43 @@ void test_never_ending_reader() {
                 "and a later relief gave the RAM back\n", waited_ms);
 }
 
+// 4) The production path: copy_blob() itself (the mark-before-latch fix, e4071e2a7b), not a manual
+// mark_reads() around blob().  A reader copies blobs through copy_blob while a relief trims and a
+// take-back restores beside it; every destination must hold the expert's bytes - a discard under a
+// copy_blob memcpy reads zeroed pages, the same fault through the path that actually ships it.
+void test_copy_blob_storm() {
+    Fixture f;
+    if (!f.open("copy-blob-storm")) return;
+    std::atomic<bool> stop{false};
+    std::atomic<int> bad{0}, copies{0};
+    std::vector<std::uint8_t> dst(kBlob);
+    std::thread reader([&] {
+        for (int round = 0; round < 200; ++round) {
+            const int64_t e = round % kExperts;
+            if (!f.src.copy_blob(0, e, dst.data())) { ++bad; continue; }
+            ++copies;
+            if (std::memcmp(dst.data(), f.truth[(size_t) e].data(), kBlob) != 0) ++bad;
+        }
+    });
+    std::thread relief([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        while (!stop.load(std::memory_order_acquire)) {
+            (void) f.src.relieve_ram_floor(~0ull >> 1, 0, nullptr, /*allow_unpin=*/false);
+            int64_t taken = 0;
+            (void) f.src.restore_resident(~0ull >> 1, &taken, nullptr);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+    reader.join();
+    stop.store(true, std::memory_order_release);
+    relief.join();
+    check(bad.load() == 0, "copy-blob-storm: every copy_blob destination held its expert's bytes");
+    check(copies.load() > 0, "copy-blob-storm: the reader really copied");
+    f.src.close();
+    std::printf("relief_fence_test: %d copy_blob copies beside the trim/restore reliefs, none of them wrong\n",
+                copies.load());
+}
+
 }  // namespace
 
 int main() {
@@ -288,6 +325,7 @@ int main() {
     test_held_reader();
     test_many_readers_reliefs();
     test_never_ending_reader();
+    test_copy_blob_storm();
     std::printf("relief_fence_test: %d checks passed\n", checks);
     return 0;
 }
