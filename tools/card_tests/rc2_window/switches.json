@@ -5,8 +5,8 @@
   "off": {"env": {"NEMOCHONK_MMVQ_IL": "0"}},
   "on": {"env": {"NEMOCHONK_MMVQ_IL": "1"}},
   "reload": true,
-  "default_arm": "on",
-  "default_value": "1",
+  "default_arm": "off",
+  "default_value": "0",
   "default_evidence": "models/nemochonk/kernels/mm_il_table.hpp:156"
  },
  {
@@ -15,9 +15,9 @@
   "off": {"env": {"NEMOCHONK_GDP_FUSED": "0"}},
   "on": {"env": {"NEMOCHONK_GDP_FUSED": "1"}},
   "reload": true,
-  "default_arm": "on",
-  "default_value": "1",
-  "default_evidence": "models/nemochonk/model/nc_model.cpp:1138"
+  "default_arm": "off",
+  "default_value": "0",
+  "default_evidence": "models/nemochonk/model/nc_model.cpp:1230"
  },
  {
   "model": "nc",
@@ -25,9 +25,9 @@
   "off": {"env": {"NEMOCHONK_GDP_ROLLBACK": "snapshot"}},
   "on": {"env": {"NEMOCHONK_GDP_ROLLBACK": "replay"}},
   "reload": true,
-  "default_arm": "on",
-  "default_value": "replay",
-  "default_evidence": "models/nemochonk/model/nc_model.cpp:2162"
+  "default_arm": "off",
+  "default_value": "snapshot",
+  "default_evidence": "models/nemochonk/model/nc_model.cpp:2312"
  },
  {
   "model": "gl",

@@ -2,7 +2,11 @@
 // other: the reads' and the steps' logits (KL, top-1) against the general paths, and their times.
 //   nemochonk_speed_ab --pack F [--mtp F] --tokens F [--devices 0,1,2,3 --numa 0,0,1,1 --p2p 0-1,2-3] [--keep 400] [--steps 48]
 #include "nemochonk/kernels/nc_fuse.hpp"
+#if __has_include(<nvtx3/nvToolsExt.h>)
 #include <nvtx3/nvToolsExt.h>
+#else
+static void nvtxMarkA(const char*) {}   // (the AMD build: no marks)
+#endif
 #include "nemochonk/model/nc_model.hpp"
 #include "nemochonk/model/nc_ops.hpp"
 
