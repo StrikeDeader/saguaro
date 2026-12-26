@@ -7063,19 +7063,21 @@ class Service:
         # the history moved before the reply, no assistant there, a prompt that does not split where the messages
         # do - keeps the prompt as rendered.  The messages ride on to the engine (sampling's "_turn"), which
         # remembers this turn's tokens when its BDONE says the reply is finished.
-        turn_reuse = getattr(self.engine, "turn_reuse", None)
+        turn_reuse, turn = getattr(self.engine, "turn_reuse", None), None
         if turn_reuse is not None:
-            given["_turn"] = messages        # (on this engine's requests only: an engine without a turn log's
+            from serve.qfn_engine import Turn
+            turn = given["_turn"] = Turn(messages)   # (on this engine's requests only: an engine without a turn log's
                                              #  request carries no such key, so the feature-OFF path is unchanged)
+            turn.asked = turn.sent = ids
             if turn_reuse.ready():
                 at = self._reply_index(messages)
                 head = self._turn_head(messages, at, tools, kwargs) if at is not None else None
                 if head is not None:
-                    spliced = turn_reuse.splice(messages, ids, head, at, self.stop_ids)
-                    if spliced is not None and len(spliced[0]) != len(ids):
+                    spliced = turn_reuse.splice(messages, ids, head, at, self.stop_ids, self.tok.decode)
+                    if spliced is not None and spliced[0] != ids:
                         print(f"[saguaro] the reply the client sent back is the engine's own: {len(head)} tokens of its "
                               f"spelling set aside for the {spliced[1]} the engine wrote", flush=True)
-                        ids = spliced[0]
+                        ids = turn.sent = spliced[0]
         self.embeddings.path = None
         media = media_of(messages)
         images = (deepseek_images(messages) if getattr(self.template, "deepseek", False)
@@ -7260,6 +7262,8 @@ class Service:
                     raise ValueError("the prompt and its videos do not match")
                 ids = out
             self.embeddings.path = combined
+        if turn is not None:
+            turn.length = len(ids)
         ctx = self.engine.max_context
         if ctx <= 0:
             if getattr(self.engine, "starting", False):   # (a reload / /models/load / a restart under way: the start
