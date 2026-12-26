@@ -86,9 +86,10 @@ struct Submit {
     std::vector<int32_t> prompt;
     int64_t max_new = 0;
     sample::Params params;
-    int lp_top = 0;             // the wire's bgen `logprobs=<n>` (host-logprobs-142): the alternatives a token's
-                                // row reports (0 .. sample::kTopLogprobs, clamped at intake); 0: the request
-                                // asked none and pays none - no blp, no host copy, no host pick forced
+    int lp_top = -1;            // the wire's bgen `logprobs=<n>` (host-logprobs-142): -1 the request asked none
+                                // (no blp, no host copy, no host pick forced); 0..sample::kTopLogprobs it asked
+                                // - how many alternatives a token's row reports (0: the token's logprob alone),
+                                // clamped at intake
     std::vector<int32_t> stop;   // end-of-turn ids: the reply ends after one ("stop")
     int64_t hint = 0;            // the server's conversation id (a display key; never the match)
     int rank = 5;

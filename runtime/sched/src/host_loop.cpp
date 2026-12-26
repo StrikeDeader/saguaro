@@ -748,7 +748,7 @@ bool HostLoop::read_ended(model::Status st) {
     sample::PickRow pick;
     pick.logits = read_cell_;
     pick.n = 1;
-    pick.logprobs = r.req.lp_top > 0;   // (host-logprobs-142: a row whose logprobs are reported is picked here)
+    pick.logprobs = r.req.lp_top >= 0;   // (host-logprobs-142: a row whose logprobs are reported is picked here)
     if (h > 0) pick.hist = hist_.data(), pick.hist_len = h;
     pick.p = r.req.params;
     pick.p.counter = 0;
@@ -761,13 +761,13 @@ bool HostLoop::read_ended(model::Status st) {
     r.phase = Phase::decoding;
     r.t_first = Clock::now();
     sample::LogprobRow lp_row;   // (the request asked: the row before the token, as every written token's)
-    if (r.req.lp_top > 0 &&
+    if (r.req.lp_top >= 0 &&
         !lp_row_for(r, read_cell_, h > 0 ? hist_.data() : nullptr, tok, lp_row)) {
         fail(r, "the first token's logprobs could not be read", true);
         if (device_lost()) end_lost("the first token's logprobs could not be read");
         return true;
     }
-    if (!emit(r, tok, r.req.lp_top > 0 ? &lp_row : nullptr)) r.pending = tok;
+    if (!emit(r, tok, r.req.lp_top >= 0 ? &lp_row : nullptr)) r.pending = tok;
     return true;
 }
 
@@ -1224,7 +1224,7 @@ void HostLoop::finish_group(int lane) {
         k.logits = g.window + p * (size_t) W * (size_t) vocab_;
         k.n = g.nd[p] + 1;
         k.drafts = cells + 1;
-        k.logprobs = r.req.lp_top > 0;   // (host-logprobs-142: a row whose logprobs are reported is picked here)
+        k.logprobs = r.req.lp_top >= 0;   // (host-logprobs-142: a row whose logprobs are reported is picked here)
         k.p = r.req.params;
         k.p.counter = (uint64_t) r.produced;   // the draw keyed by the reply's position: drafting changes no pick
         k.out = picked.data() + (size_t) i * (size_t) W;
@@ -1280,7 +1280,7 @@ void HostLoop::finish_group(int lane) {
         // rows are computed first, so a copy that fails ends the request before any of its tokens go out -
         // never a token without its row
         bool ended = false;
-        const bool want_lp = r.req.lp_top > 0;
+        const bool want_lp = r.req.lp_top >= 0;
         if (want_lp) {
             if (lp_rows_.size() < (size_t) (a + 1)) lp_rows_.resize((size_t) (a + 1));
             const int h = r.req.params.penalty_last_n;
