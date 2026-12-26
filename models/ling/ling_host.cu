@@ -1,6 +1,6 @@
-// models/ling/ling_model.cu - Ling behind the model host's interface: ling::Model (src/ling) with the conversations'
+// models/ling/ling_host.cu - Ling behind the model host's interface: ling::Model (src/ling) with the conversations'
 // state in the host's regions.  A step runs its rows one after another, as saguaro-ling --parallel does.
-#include "ling/ling_model.hpp"
+#include "ling/ling_host.hpp"
 
 #include "ling/ling_spec.hpp"
 #include "ling_model.hpp"
@@ -115,6 +115,7 @@ private:
             if (row.pos == 0) engine_->reset();
             meta.len = -1;
             fn();
+            engine_->host_sync();
             meta.len = row.pos + n;
             return {};
         } catch (const std::exception& e) {

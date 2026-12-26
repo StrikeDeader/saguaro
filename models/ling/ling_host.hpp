@@ -1,4 +1,4 @@
-// models/ling/ling_model.hpp - the Ling family's registration and Model (ling_model.cu over ling::Model).
+// models/ling/ling_host.hpp - the Ling family's registration and Model (ling_host.cu over ling::Model).
 #pragma once
 
 #include "saguaro/model/model.hpp"

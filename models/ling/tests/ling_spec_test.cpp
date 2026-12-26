@@ -1,15 +1,16 @@
 // models/ling/tests/ling_spec_test.cpp - the Ling family's declaration over a made-up GGUF (6 blocks, 8 experts, a few
 // KB), and its state parts through the conversation store.  No GPU, no engine.
-#include "ling/ling_model.hpp"
+#include "ling/ling_host.hpp"
 #include "ling/ling_spec.hpp"
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <unistd.h>
+#include <random>
 
 namespace fs = std::filesystem;
 namespace sm = saguaro::model;
@@ -233,7 +234,7 @@ static void store_round(const std::string& pack, const fs::path& dir) {
 }
 
 int main() {
-    const fs::path dir = fs::temp_directory_path() / ("ling_spec_test_" + std::to_string((long) ::getpid()));
+    const fs::path dir = fs::temp_directory_path() / ("ling_spec_test_" + std::to_string(std::random_device{}()));
     fs::create_directories(dir / "saves");
     const std::string pack = (dir / "tiny-ling.gguf").string();
     model().write(pack);

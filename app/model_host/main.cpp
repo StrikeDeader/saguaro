@@ -2,7 +2,7 @@
 #include "host_main.hpp"
 
 #include "glimmer/glm_model.hpp"
-#include "ling/ling_model.hpp"
+#include "ling/ling_host.hpp"
 #include "nemochonk/model/nc_model.hpp"
 #include "qfn/qfn_model.hpp"
 
