@@ -72,7 +72,7 @@ struct Rig {
     Rec ev;
     std::unique_ptr<sched::HostLoop> loop;
     Rig(bool device, const std::string& pack, int rows = 2, int draft = 0, int resident = 4, int keep = 64,
-        std::string dir = "", int chunk = 7) {
+        std::string dir = "", int chunk = 7, int pic_cache_cap = 64, std::string vision_file = "") {
         mem = device ? std::unique_ptr<mem::PartMemory>(mem::make_device_part_memory())
                      : std::unique_ptr<mem::PartMemory>(mem::make_host_part_memory());
         sm::ModelConfig cfg;
@@ -95,6 +95,8 @@ struct Rig {
         hc.max_draft = draft;
         hc.chunk = chunk;
         hc.head_dev = mem->device_backed() ? 0 : -1;
+        hc.pic_cache_cap = pic_cache_cap;
+        hc.vision_file = vision_file;
         loop = std::make_unique<sched::HostLoop>(*model, spec, *store, *mem, hc, ev);
     }
     void submit(int slot, std::vector<int32_t> prompt, int max_new, const std::string& pictures = "",
@@ -506,6 +508,81 @@ void cases(bool device) {
             std::filesystem::remove(blob);
         }
         std::filesystem::remove_all(dir0);
+    }
+
+    {   // (mmproj-reserve-142 step 2) the picture cache: a fresh read of a picture already encoded
+        // needs no encode, another picture encodes, and the limit holds (oldest out) - the fresh reads
+        // use a tail the saved chat does not start with, so nothing is reused and the encode is the only
+        // way the rows could come
+        Rig r(device, "toy-pic", 1, 0);
+        const std::string blob = tmp_name("cache");
+        const auto head = prompt_of(41, 10);
+        auto fresh = [&](int slot, int pixel, int tail_seed) {
+            write_img1(blob, {solid(10, pixel)});
+            const auto prompt = pic_prompt(head, 4, prompt_of(tail_seed, 5));
+            r.submit(slot, prompt, 6, blob);
+            r.run();
+            CHECK(r.ev.s[slot].error.empty() && r.ev.s[slot].toks == toy::toy_greedy(prompt, 6));
+            return prompt;
+        };
+        fresh(0, 77, 42);
+        CHECK(r.tower()->encodes() == 1);
+        const double first_sum = toy::pic_log_of(*r.model).front().row_sum;
+        fresh(1, 77, 43);   // the same picture, a fresh read: the cache answers, nothing encodes
+        CHECK(r.tower()->encodes() == 1);
+        CHECK(toy::pic_log_of(*r.model).back().row_sum == first_sum);
+        fresh(2, 99, 44);   // another picture: encoded
+        CHECK(r.tower()->encodes() == 2);
+        fresh(3, 77, 45);   // the first picture again: still kept
+        CHECK(r.tower()->encodes() == 2);
+        std::filesystem::remove(blob);
+    }
+
+    {   // (mmproj-reserve-142 step 2) the limit holds: cap 2 keeps the newest two, the oldest goes
+        Rig r(device, "toy-pic", 1, 0, 4, 64, "", 7, 2);
+        const std::string blob = tmp_name("cachecap");
+        const auto head = prompt_of(51, 10);
+        auto fresh = [&](int slot, int pixel, int tail_seed) {
+            write_img1(blob, {solid(10, pixel)});
+            const auto prompt = pic_prompt(head, 4, prompt_of(tail_seed, 5));
+            r.submit(slot, prompt, 3, blob);
+            r.run();
+            CHECK(r.ev.s[slot].error.empty());
+        };
+        fresh(0, 1, 52);
+        fresh(1, 2, 53);
+        fresh(2, 3, 54);   // three pictures through a cap of 2: the first is out
+        CHECK(r.tower()->encodes() == 3);
+        fresh(3, 1, 55);   // the evicted first picture encodes again
+        CHECK(r.tower()->encodes() == 4);
+        fresh(4, 3, 56);   // the newest is still kept
+        CHECK(r.tower()->encodes() == 4);
+        fresh(5, 2, 57);   // and the one the re-encode pushed out encodes again
+        CHECK(r.tower()->encodes() == 5);
+        std::filesystem::remove(blob);
+    }
+
+    {   // (mmproj-reserve-142 step 2) the cache is freed on unload: a new loop (another encoder file
+        // too) encodes the same picture again, where the old loop's second read did not
+        const std::string blob = tmp_name("cacheunload");
+        write_img1(blob, {solid(10, 77)});
+        const auto prompt = pic_prompt(prompt_of(61, 10), 4, prompt_of(62, 5));
+        {
+            Rig r(device, "toy-pic", 1, 0, 4, 64, "", 7, 64, "mmproj-a.gguf");
+            r.submit(0, prompt, 4, blob);
+            r.run();
+            CHECK(r.tower()->encodes() == 1);
+            r.submit(1, pic_prompt(prompt_of(61, 10), 4, prompt_of(63, 5)), 4, blob);
+            r.run();
+            CHECK(r.tower()->encodes() == 1);
+        }
+        {
+            Rig r(device, "toy-pic", 1, 0, 4, 64, "", 7, 64, "mmproj-b.gguf");
+            r.submit(0, prompt, 4, blob);
+            r.run();
+            CHECK(r.ev.s[0].error.empty() && r.tower()->encodes() == 1);
+        }
+        std::filesystem::remove(blob);
     }
 
     {   // a cancel while its encode is held: the request ends, the host goes on
