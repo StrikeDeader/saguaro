@@ -13,7 +13,7 @@ cards**.
   ([METAL.md](../METAL.md#inkling)). Windows builds, not yet run with a graphics card.
 - **Speed** with the default file, writing / reading in tokens/s: 1x Tesla T4 ~40 / ~840; 2x Tesla T4 72.3 / 1456;
   RX 9070 XT ~71 / ~1670; Apple M2 Max 35.9 / 442 with drafting. All figures: [SPEEDS.md](../SPEEDS.md).
-- **The setup's pick** on one or two NVIDIA cards under 24 GB, or one 16-23 GB AMD card, where no
+- **The setup's pick** on one or two NVIDIA cards under 24 GB, or one 12-23 GB AMD card, where no
   Qwen3.8-Flash-Next quant runs. Pick Inkling 2 Mini in the setup's model list, or run
   `./saguaro.sh --setup --model inkling-2-mini`.
 
