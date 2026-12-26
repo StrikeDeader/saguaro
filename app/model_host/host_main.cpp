@@ -453,7 +453,7 @@ mem::ModelDemand demand_of(const sm::ModelSpec& s, int rows, int width) {
     // must (the first card's line) and the K/V guarantee yields to it.  Q9: the weights stay in the tower's
     // own RAM and go to the card per encode; only the activations are a loan, and between encodes none
     // exists (the room is the expert cache's)
-    if (s.vision) d.vision_loan_bytes = s.vision->peak_bytes;
+    if (s.vision) d.vision_loan_bytes = s.vision->peak_bytes, d.overhead_host_bytes += sched::kPicCacheBytes;
     return d;
 }
 

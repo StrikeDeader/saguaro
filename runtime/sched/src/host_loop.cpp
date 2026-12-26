@@ -1067,8 +1067,14 @@ bool HostLoop::encode_cached(const std::shared_ptr<PicJob>& job, std::string& er
         return true;
     }
     for (size_t m = 0; m < misses.size(); ++m) {
+        const auto bytes = [](const Sve1Record& r) { return (uint64_t) r.rows.size() * sizeof(float); };
+        if (bytes(fresh[m]) > cfg_.pic_cache_bytes) continue;
+        pic_cache_held_ += bytes(fresh[m]);
         pic_cache_.push_back({keys[miss_of[m]], std::move(fresh[m])});
-        while ((int) pic_cache_.size() > cfg_.pic_cache_cap) pic_cache_.pop_front();   // oldest out
+        while ((int) pic_cache_.size() > cfg_.pic_cache_cap || pic_cache_held_ > cfg_.pic_cache_bytes) {   // oldest out
+            pic_cache_held_ -= bytes(pic_cache_.front().second);
+            pic_cache_.pop_front();
+        }
     }
     return true;
 }

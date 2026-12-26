@@ -17,6 +17,7 @@
 #include "saguaro/mem/planner.hpp"
 #include "saguaro/mem/pressure.hpp"
 #include "saguaro/model/model.hpp"
+#include "saguaro/sched/img1.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -171,7 +172,7 @@ inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>
     // host-pictures-141 step 3: the tower's loan is booked in the plan (D-031) - the planner counts it into
     // the first card's must and the K/V guarantee yields to it (Q9: the weights stay in the tower's RAM and
     // go to the card per encode; only the activations are a loan)
-    if (s.vision) d.vision_loan_bytes = s.vision->peak_bytes;
+    if (s.vision) d.vision_loan_bytes = s.vision->peak_bytes, d.overhead_host_bytes += sched::kPicCacheBytes;
     *out = std::move(d);
     return {};
 }

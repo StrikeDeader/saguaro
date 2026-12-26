@@ -52,6 +52,7 @@ int g_fail = 0;
     } while (0)
 const char* g_seat = "";
 double g_pic_idle_s = 10;
+uint64_t g_pic_cache_bytes = sched::kPicCacheBytes;
 
 struct Rec : sched::Events {
     struct S {
@@ -128,6 +129,7 @@ struct Rig {
         hc.head_dev = mem->device_backed() ? 0 : -1;
         hc.vision_dev = vision_dev;
         hc.pic_idle_s = g_pic_idle_s;
+        hc.pic_cache_bytes = g_pic_cache_bytes;
         hc.pic_cache_cap = pic_cache_cap;
         hc.vision_file = vision_file;
         loop = std::make_unique<sched::HostLoop>(*model, spec, *store, *mem, hc, ev);
@@ -622,6 +624,29 @@ void cases(bool device) {
         CHECK(r.tower()->encodes() == 4);
         fresh(5, 2, 57);   // and the one the re-encode pushed out encodes again
         CHECK(r.tower()->encodes() == 5);
+        std::filesystem::remove(blob);
+    }
+
+    for (const uint64_t bytes : {uint64_t(300), uint64_t(100)}) {   // the limit in bytes: a toy picture's rows are 4 x 8 floats,
+        // 128 bytes - 300 keeps the newest two, 100 none
+        g_pic_cache_bytes = bytes;
+        Rig r(device, "toy-pic", 1, 0);
+        g_pic_cache_bytes = sched::kPicCacheBytes;
+        const std::string blob = tmp_name("cachebytes");
+        int slot = 0;
+        auto encodes = [&](int pixel) {   // what a fresh read of this picture costs
+            const int before = r.tower()->encodes();
+            write_img1(blob, {solid(10, pixel)});
+            r.submit(slot, pic_prompt(prompt_of(51, 10), 4, prompt_of(60 + slot, 5)), 3, blob);
+            r.run();
+            CHECK(r.ev.s[slot].error.empty());
+            ++slot;
+            return r.tower()->encodes() - before;
+        };
+        const int kept = bytes == 300 ? 0 : 1;
+        CHECK(encodes(1) == 1 && encodes(2) == 1 && encodes(1) == kept);
+        CHECK(encodes(3) == 1);      // the third pushes 2 out, the one used longest ago
+        CHECK(encodes(1) == kept && encodes(3) == kept && encodes(2) == 1);
         std::filesystem::remove(blob);
     }
 

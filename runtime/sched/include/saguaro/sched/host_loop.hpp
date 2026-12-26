@@ -86,6 +86,7 @@ struct HostConfig {
     double pic_idle_s = 10;           // the picture encoder's memory goes back after this long without an encode
     int pic_cache_cap = 64;           // the picture-encoding cache's entries (QFN's Vision cap, serve/qfn_engine.py):
                                       // host RAM, oldest out; 0: every request encodes again
+    uint64_t pic_cache_bytes = kPicCacheBytes;   // ... and its bytes: the oldest leave past either
 };
 
 // One request (the wire's bgen). `slot` is the request's handle on the wire (batch_token's flags), chosen by
@@ -386,6 +387,7 @@ private:
     // the picture cache (mmproj-reserve-142 step 2): one entry per picture, oldest first, in host RAM
     // (the encode thread's alone; freed when the loop is destroyed).  A hit is the newest use: it moves to the back.
     std::deque<std::pair<std::string, Sve1Record>> pic_cache_;
+    uint64_t pic_cache_held_ = 0;   // its rows' bytes
     std::deque<std::shared_ptr<PicJob>> pic_queue_;   // the encodes asked for, in order (this thread's)
     std::shared_ptr<PicJob> pic_running_;             // ... and the one the encoder thread has
     // the picture step's encoder thread (started at the first picture request, joined at the loop's end)
