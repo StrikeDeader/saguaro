@@ -372,6 +372,10 @@ using strata::platform::PcieAuto;
 // The declarations mirror the definitions' guards exactly.
 namespace strata::program::load {
 void usage();
+bool under_wddm();
+std::string vram_free_note();
+void mem_mark(const char* where);
+void rss_probe(const char* where);
 #if !defined(SAGUARO_GPU_METAL)
 std::vector<saguaro::mem::DeviceFact> probe_card_facts(const std::vector<int>& devices);
 #endif
@@ -388,6 +392,11 @@ saguaro::mem::ModelDemand plan_demand(const strata::core::ModelGeometry& g, cons
                                       uint64_t weights_must, uint64_t expert_bytes);
 }  // namespace strata::program::load
 using strata::program::load::usage;
+using strata::program::load::under_wddm;
+using strata::program::load::vram_free_note;
+using strata::program::load::mem_mark;
+using strata::program::load::rss_probe;
+using Clock = std::chrono::steady_clock;
 using strata::program::load::plan_config_of;
 using strata::program::load::plan_demand;
 using strata::program::load::probe_host_facts;
@@ -529,16 +538,87 @@ static void prime_hw_queues() {
     std::fprintf(stderr, "saguaro generate: opened %zu GPU queues in a fixed order (SAGUARO_HIP_QUEUE_PRIME=0 turns it off)\n", ss.size());
 }
 #endif
+
+// #1425 #1549 #1629: --ple-io direct (what --ple-io auto keeps when the table does not fit the RAM; the default
+// before 1.3.5) does unbuffered random reads of the n-gram table; on some drives
+// (DRAM-less NVMe, Windows unbuffered I/O) they run at 34 MB/s or 4-8 tok/s and a prompt reads layer 1 for minutes.
+// Rows per second of a short cold probe: a few batches of random rows through the same batched reader a prompt chunk
+// uses, stopped after ~0.6 s. Returns <= 0 when nothing could be measured.
+static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
+    const uint64_t n = t.rows();
+    if (n < 4096) return -1.0;
+    constexpr size_t kTok = 4;   // 64 rows a batch
+    std::vector<uint32_t> rows(kTok * 16);
+    std::vector<float> out(kTok * strata::geo::kN);
+    uint64_t x = 0x9E3779B97F4A7C15ull ^ n;
+    const auto t0 = std::chrono::steady_clock::now();
+    uint64_t done = 0;
+    double el = 0;
+    for (int b = 0; b < 64; ++b) {
+        for (auto& r : rows) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; r = (uint32_t) (x % n); }
+        std::string e;
+        if (!t.gather_batch(rows.data(), kTok, out.data(), e)) return -1.0;
+        done += rows.size();
+        el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (el > 0.6) break;
+    }
+    return el > 0 ? (double) done / el : -1.0;
+}
+
+// Issue #1 item 5: starting right after another CUDA process exited can find the driver not done freeing the
+// card yet: cudaMalloc answers out of memory with the room coming a moment later (the reporter's "layer
+// split, CUDA1 weights: the weight arena does not fit (721 MiB needed, 551 MiB of 22905 MiB free on that
+// card)" - the previous process had exited, its VRAM had not landed).  Wait that out with a bounded retry:
+// every 500 ms, up to ~20 s, and only while the free memory keeps rising - room that has stopped arriving
+// is held by a live program, and the caller then says so with its own line and the freshest figures.  Every
+// step is logged (the reporter's switch script waits outside the engine today).  Called only after a first
+// cudaMalloc failed with out-of-memory; returns cudaSuccess once the allocation made it, else the final
+// error (still cudaErrorMemoryAllocation when the wait ran out).
+static cudaError_t arena_malloc_wait(void*& ptr, uint64_t bytes, const char* who) {
+    size_t last_free = 0;
+    bool told = false;
+    const auto t0 = std::chrono::steady_clock::now();
+    while (true) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) cudaGetLastError();
+        const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (waited > 20.0 || (told && free_b <= last_free)) break;   // 20 s spent, or the room stopped coming
+        if (!told) {
+            std::fprintf(stderr, "saguaro generate: %s: out of memory at the start (%llu MiB needed, %llu "
+                                 "MiB free so far): waiting up to 20 s for the driver to finish freeing a "
+                                 "just-exited process's memory ...\n", who,
+                         (unsigned long long) (bytes >> 20), (unsigned long long) (free_b >> 20));
+            told = true;                                       // (said once; from here the break above can fire
+                                                               //  and the rising line below is the one that talks)
+        } else if (free_b > last_free)
+            std::fprintf(stderr, "saguaro generate: %s: free VRAM rising: %llu -> %llu MiB, still waiting "
+                                 "(%.0f s so far)\n", who, (unsigned long long) (last_free >> 20),
+                         (unsigned long long) (free_b >> 20), waited);
+        last_free = free_b;
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        (void) cudaGetLastError();                                  // the failed malloc's status, then retry
+        const cudaError_t again = strata::mem_route::routed_cudaMalloc(&ptr, (size_t) bytes);
+        if (again == cudaSuccess) {
+            std::fprintf(stderr, "saguaro generate: %s: the memory arrived after %.1f s - allocated\n", who,
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            return cudaSuccess;
+        }
+        if (again != cudaErrorMemoryAllocation) return again;       // not OOM anymore: the caller names it
+    }
+    return cudaErrorMemoryAllocation;
+}
 }  // namespace
 
 int QfnEngine::load(int argc, char** argv) {
     if (const int rc = load_args(argc, argv); rc != 0 || !state_.args_done) return rc;
+    if (const int rc = load_weights(); rc != 0) return rc;
     // <next step>
     state_.loaded = true;
     return 0;
 }
 
 int QfnEngine::load_args(int argc, char** argv) {
+    // ---- moved: the old :1869-:3721
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
@@ -2386,6 +2466,7 @@ int QfnEngine::load_args(int argc, char** argv) {
                      strata::kernels::cpu::kq128_mode() == 2   ? "kq128 fast (AVX1, within float rounding of ggml)"
                      : strata::kernels::cpu::kq128_mode() == 1 ? "kq128 (AVX1, weights decoded once per window, bit-exact)"
                                                                : "ggml-cpu vec_dot per token");
+    // ---- end of the moved lines
 
     // ---- the 1a hand-off (new code, not moved): every local the rest of main() reads moves into the state;
     // main()'s seat rebinds each by reference or by value right after the load() call, so the order of side
@@ -2410,6 +2491,1489 @@ int QfnEngine::load_args(int argc, char** argv) {
     state_.slot_guard = slot_guard;
     state_.early_remote = early_remote;
     state_.args_done = true;   // a CLI mode (--help, --plan, --version ...) returned 0 above without setting it: main() exits
+    return 0;
+}
+
+// 1b: the geometry, the pack, the stages' weights, the layer split (the old :3722-:5178)
+int QfnEngine::load_weights() {
+    // the earlier steps' state this span reads (the names it always used)
+    strata::config::Options& o = *state_.options;
+    const int& primary_device = state_.primary_device;
+    const bool& pcie_given = state_.pcie_given;
+    std::vector<int64_t>& split_at = state_.split_at;
+    std::vector<int>& split_devs = state_.split_devs;
+    bool& split_auto = state_.split_auto;
+    bool& split_same = state_.split_same;
+    bool& multi_gpu = state_.multi_gpu;
+    bool& split_own_auto = state_.split_own_auto;
+    int (&remote_dev)[3] = state_.remote_dev;
+    strata::kernels::RopeScaling& rope_cfg = state_.rope_cfg;
+    bool& yarn_rows = state_.yarn_rows;
+    int64_t& yarn_thr = state_.yarn_thr;
+    std::string& err = state_.err;
+    const bool& native_pack = state_.native_pack;
+    const int64_t& slot_guard = state_.slot_guard;
+
+    // ---- moved: the old :3722-:5178
+    // the compiled shape; a native model's file replaces it below with its own metadata (read_geometry), which a
+    // pruned variant (GSQ-RCO Coder, fewer than 512 experts) differs from
+    strata::core::ModelGeometry& g = state_.g.emplace();
+    int64_t& K = state_.K = g.n_expert_used;
+    // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
+    // and `session_init` below builds the rope table from it and captures the kernels reading its constants
+    // (rope_scaling.hpp); the only hard constraint is "set before that", and dying on a bad rope key beats
+    // scanning gigabytes of shards first.  Precedence: an EXPLICIT flag over the model file's rope keys over
+    // the struct defaults.  The empty --rope-scaling and the 0 --rope-scale mean the flag is absent, so the
+    // model file decides; an explicit value - `none` and `1` included, the opt-outs - wins over the model file.
+    {
+        // The model file's rope keys (llama.cpp's names under the arch prefix), when it carries any - the
+        // artifact today ships none, so this is a no-op defaults channel for future fine-tunes.
+        std::string gguf_rope_type;
+        double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0;
+        if (!o.native_preset.empty()) {
+            // The geometry is the model file's (core::geometry_from_gguf: every "<arch>.*" shape key), checked
+            // against the shapes this engine's kernels are built for.  The expert count and top-k are run-time
+            // sizes: a pruned variant (GSQ-RCO Coder) ships fewer experts than the canonical 512x10.
+            try {
+                strata::GgufFile model_gguf(o.native_shards.front());   // the metadata shard
+                std::string gerr;
+                if (!strata::core::geometry_from_gguf(model_gguf, g, K, gerr)) {
+                    std::fprintf(stderr, "saguaro generate: %s\n", gerr.c_str());
+                    return 1;
+                }
+                const std::string mismatch = strata::core::compiled_geometry_mismatch(g);
+                if (!mismatch.empty()) {
+                    std::fprintf(stderr, "saguaro generate: %s: %s\n", o.native_preset.c_str(), mismatch.c_str());
+                    return 1;
+                }
+                const std::string p = std::string(strata::model_family_arch(g.family)) + ".";
+                if (const strata::MetaValue* v = model_gguf.get(p + "rope.freq_base")) gguf_rope_base = v->num();
+                if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.type")) gguf_rope_type = v->s;
+                if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.factor")) gguf_rope_factor = v->num();
+                if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.original_context_length"))
+                    gguf_rope_orig_ctx = v->num();
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "saguaro generate: reading the model's geometry from %s: %s\n",
+                             o.native_preset.c_str(), e.what());
+                return 1;
+            }
+        }
+        using RST = strata::kernels::RopeScalingType;
+        if (!o.rope_scaling.empty()) {
+            // the early validation pinned the spelling; `none` here is the CLI opting OUT of the model file's keys
+            if (o.rope_scaling == "linear") rope_cfg.type = RST::Linear;
+            else if (o.rope_scaling == "yarn") rope_cfg.type = RST::YaRN;
+            else rope_cfg.type = RST::None;
+        } else if (!gguf_rope_type.empty()) {
+            if (gguf_rope_type == "linear") rope_cfg.type = RST::Linear;
+            else if (gguf_rope_type == "yarn") rope_cfg.type = RST::YaRN;
+            else if (gguf_rope_type != "none") {
+                std::fprintf(stderr, "saguaro generate: %s carries rope.scaling.type '%s' - none, linear or yarn only\n",
+                             o.native_preset.c_str(), gguf_rope_type.c_str());
+                return 2;
+            }
+        }
+        if (o.rope_scale > 0) rope_cfg.factor = o.rope_scale;            // an explicit factor, 1 included
+        else if (gguf_rope_factor > 1.0) rope_cfg.factor = gguf_rope_factor;
+        if (o.rope_freq_base > 0) rope_cfg.freq_base = o.rope_freq_base;
+        else if (gguf_rope_base > 1.0) rope_cfg.freq_base = gguf_rope_base;
+        if (o.yarn_orig_ctx > 0) rope_cfg.orig_ctx = o.yarn_orig_ctx;
+        else if (gguf_rope_orig_ctx >= 1) rope_cfg.orig_ctx = gguf_rope_orig_ctx;
+        rope_cfg.freq_scale_in = o.rope_freq_scale;
+        rope_cfg.ext_factor = o.yarn_ext_factor >= 0 ? o.yarn_ext_factor
+                                                     : (rope_cfg.type == RST::YaRN ? 1.0 : 0.0);
+        rope_cfg.attn_factor = o.yarn_attn_factor;
+        rope_cfg.beta_fast = o.yarn_beta_fast;
+        rope_cfg.beta_slow = o.yarn_beta_slow;
+        if (rope_cfg.type == RST::None) {
+            // none is the trained rotation, exactly: the scaling knobs are inert (the table builder and
+            // `kernel_args` ignore them), and resetting them keeps the logged/queried config honest.  Only the
+            // frequency base survives - it is the rotation itself, not a scaling knob.
+            const bool knobs = o.rope_scale > 1.0 || o.rope_freq_scale > 0 || o.yarn_ext_factor > 0 ||
+                               o.yarn_attn_factor != 1.0;
+            const double base = rope_cfg.freq_base;
+            rope_cfg = strata::kernels::RopeScaling{};
+            rope_cfg.freq_base = base;
+            if (knobs)
+                std::fprintf(stderr, "saguaro generate: note: no rope scaling is active (none), so --rope-scale, "
+                                     "--rope-freq-scale and the --yarn-* knobs have no effect\n");
+        }
+        // THE RESOLVED CONFIG IS VALIDATED AS A WHOLE, with the one rule every rotation site also applies
+        // (rope_scaling.hpp): the CLI ranges above cannot see a model-file value, nor a combination such as a
+        // --rope-freq-scale that turns the resolved factor non-finite.
+        if (const char* why = strata::kernels::rope_scaling_invalid(rope_cfg)) {
+            std::fprintf(stderr, "saguaro generate: invalid rope scaling configuration: %s (type %s, factor %g, "
+                                 "freq_scale %g, base %g, original context %g)\n",
+                         why, rope_cfg.type == RST::YaRN ? "yarn" : rope_cfg.type == RST::Linear ? "linear" : "none",
+                         rope_cfg.factor, rope_cfg.freq_scale(), rope_cfg.freq_base, rope_cfg.orig_ctx);
+            return 2;
+        }
+        strata::kernels::rope_scaling_set(rope_cfg);
+        // on by default since PA9 for a YaRN config (the setup wrote =1 on every config, so a hand-made one kept
+        // the always-YaRN run); =0 opts out, =1 still asks on any config.  A none/linear rope run is not told
+        // about a switch it cannot use unless it asks for it.
+        if (const char* ye = std::getenv("SAGUARO_YARN_ELASTIC"); ye != nullptr ? ye[0] != '0' : rope_cfg.type == RST::YaRN) {
+            if (rope_cfg.type != RST::YaRN || !o.native_rope || !o.native_qsa_indexer ||
+                (o.kv != "int8" && o.kv != "k8v4" && o.kv != "f16") ||
+                (std::getenv("SAGUARO_KV_INT8_ROT") != nullptr && std::getenv("SAGUARO_KV_INT8_ROT")[0] == '1')) {
+                std::fprintf(stderr, "saguaro generate: SAGUARO_YARN_ELASTIC needs --rope-scaling yarn, the native rope and "
+                                     "indexer kernels and INT8/K8V4/FP16 K without a rotation: the configured scaling "
+                                     "stays in force\n");
+            } else {
+                // the kernels compute plain RoPE as always; a YaRN conversation's rotary positions (offset by
+                // kRopeYarnOff) read the YaRN table each session owner gets (qsa_set_rope_yarn, before any session)
+                strata::kernels::RopeScaling plain;
+                plain.type = RST::None;
+                plain.freq_base = rope_cfg.freq_base;
+                strata::kernels::rope_scaling_set(plain);
+                strata::core::qsa_set_rope_yarn(&rope_cfg);
+                strata::kernels::rope_table_force(true);
+                yarn_rows = true;
+                yarn_thr = (int64_t) rope_cfg.orig_ctx;
+                if (const char* t = std::getenv("SAGUARO_YARN_ELASTIC_THR"); t != nullptr && std::atoll(t) > 0)
+                    yarn_thr = std::atoll(t);   // (tests: the move on a short conversation)
+                std::fprintf(stderr, "saguaro generate: SAGUARO_YARN_ELASTIC: a conversation runs plain RoPE until a request "
+                                     "of it reaches past %lld tokens, then YaRN factor %.6g\n", (long long) yarn_thr,
+                             rope_cfg.factor);
+            }
+        }
+        if (rope_cfg.type != RST::None) {
+            const char* tn = rope_cfg.type == RST::YaRN ? "yarn" : "linear";
+            std::fprintf(stderr,
+                         "saguaro generate: rope scaling %s, factor %.6g (freq_scale %.6g, base %.6g, mscale %.6f), "
+                         "--max-context %lld against a trained context of %.0f\n",
+                         tn, rope_cfg.factor, rope_cfg.freq_scale(), rope_cfg.freq_base, rope_cfg.mscale(),
+                         (long long) o.max_context, rope_cfg.orig_ctx);
+            if ((double) o.max_context <= rope_cfg.orig_ctx)
+                std::fprintf(stderr,
+                             "saguaro generate: note: the context is within the trained %.0f - no position needs the "
+                             "extension, and the resolved scaling still applies to every angle\n",
+                             rope_cfg.orig_ctx);
+            // only when there IS a magnitude correction: YaRN's log term (ext_factor != 0) or an explicit
+            // --yarn-attn-factor; plain linear (mscale 1) has none, and saying otherwise was TODO 22
+            if (rope_cfg.mscale() != 1.0)
+                std::fprintf(stderr,
+                             "saguaro generate: note: the %s magnitude correction scales cos and sin by %.6f "
+                             "at every position\n",
+                             rope_cfg.type == RST::YaRN ? "YaRN" : "--yarn-attn-factor", rope_cfg.mscale());
+        }
+    }
+    strata::core::NativeEmbed& native_embed = state_.native_embed.emplace();
+    if (native_pack) {
+        if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
+            (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
+            std::fprintf(stderr, "saguaro generate: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) "
+                                 "and --prefill CHUNK\n", o.pack.c_str());
+            return 2;
+        }
+        const auto embed_t0 = std::chrono::steady_clock::now();
+        if (!native_embed.load(o.embd_gguf.empty() ? o.native_shards : std::vector<std::string>{o.embd_gguf}, g.n_embd,
+                               g.n_vocab, err)) {
+            std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+            return 1;
+        }
+        strata::core::set_native_embed(&native_embed);
+        std::fprintf(stderr, "saguaro generate: native pack: %s experts (largest blob %.2f MB), token embedding "
+                             "%s in mapped host memory (%.0f MiB, %.1f s)\n",
+                     o.pack.c_str(), (double) strata::kernels::cpu::expert_layout().max_blob / 1e6,
+                     strata::ggml_type_name((uint32_t) native_embed.type()), (double) native_embed.bytes() / 1048576.0,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - embed_t0).count());
+    }
+    // Plan v0.3 P1: tensors served in native form are not also loaded in canonical form (~2.7 GB of VRAM back
+    // to the expert cache with --native).  `--keep-canonical` loads both, as before.
+    std::set<std::string>& skip = state_.skip;
+    if (!o.keep_canonical) {
+        if (!o.native_dense_gguf.empty() &&
+            !strata::core::NativeDense::served_names(o.native_dense_gguf, o.native_ple_key, skip, err)) {
+            std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+            return 1;
+        }
+        if (!o.native_head_gguf.empty()) skip.insert("output.weight");
+        // the PLE module validates its canonical key at construction (8 MB); a native pack has none to load
+        if (!native_pack) skip.erase("blk.1.ple_key.weight");
+        // #326: a --compat-bf16 pack (OrcaRouter IQ3_XXS) keeps its BF16 key in the arena
+        if (native_pack && !strata::core::NativeDense::keep_unquantized_ple_key(o.pack, skip, err)) {
+            std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+            return 1;
+        }
+        if (native_pack) skip.insert("token_embd.weight");
+        // SAGUARO_HC_Q8=1 (single GPU): the layers' hyper-connection down / up projections live only as Q8_0 (NativeDense
+        // quantizes them from the pack file), so their bf16 copy is not loaded
+        if (!o.native_dense_gguf.empty() && !multi_gpu && strata::core::NativeDense::hc_q8_requested())
+            (void) (::strata::geo::kQwen4 ? strata::core::NativeDense::add_hc_skip(o.pack, o.native_dense_gguf, skip)
+                                          : strata::core::NativeDense::add_hc_skip(o.pack, skip));
+    }
+    // Layer split: every GPU holds only the dense weights of ITS layers (the PLE tensors stay everywhere).
+    // Without this each card keeps a full copy (~3.4 GB for the Coder) that its stage never reads - VRAM the
+    // expert cache wants.  Opt-in, SAGUARO_STAGE_TRIM=1, on HIP and CUDA alike: measured on 2x MI50 (PR #639),
+    // and the default waits for its author's re-run of the release branch on his cards.
+    const std::set<std::string>& skip_base = state_.skip_base = skip;
+    // --trim-stage-weights (PR #559) is the same switch as SAGUARO_STAGE_TRIM=1 (PR #639)
+    const bool trim_asked = o.trim_stage_weights || [] {
+        const char* v = std::getenv("SAGUARO_STAGE_TRIM");
+        return v != nullptr && v[0] != 0 && std::string(v) != "0";
+    }();
+    // CUDA0'S ARENA IS BUILT BEFORE THE SPLIT IS KNOWN.  The prompt path's PLE tables are read out of it, here,
+    // and `auto` does not choose its split points until 590 lines below - so CUDA0 can still only trim an
+    // explicit --layer-split.  It is also the cheapest card to leave alone: it runs layers 0..split_at[0] on
+    // the device with the most room, and on the 4-way IQ3_S rig the trim buys it 4598 -> 4608 slots.  The VRAM
+    // is on the later cards (CUDA2 1241 -> 2485, CUDA3 533 -> 1772), and THEIR weights load after the search,
+    // so they trim under `auto` too - see the block past it.
+    const bool stage_trim = trim_asked && multi_gpu && !split_auto && !split_at.empty();
+    if (o.trim_stage_weights && !multi_gpu)
+        std::fprintf(stderr, "saguaro generate: --trim-stage-weights needs a layer split across GPUs (ignored)\n");
+    // Only `--layer-split auto` WITH the trim asked loads the later stages' weights after the split search (they can
+    // only be trimmed once the split is known).  Every other run keeps the 0.1.39 order: weights first, then the
+    // search - so without the trim nothing about a split moves.
+    const bool& late_weights = state_.late_weights = trim_asked && multi_gpu && split_auto;
+    // keep_routers: CUDA0 with --mmap-experts keeps every layer's router (ffn_gate_inp, ~2.5 MiB a layer) - the file
+    // tier's routing-aware prefetch (RouterLookahead, below) copies all of them from CUDA0's arena, and would
+    // otherwise turn itself off
+    auto add_foreign = [&](int64_t lb, int64_t le, std::set<std::string>& out, bool keep_routers) {
+        std::FILE* f = std::fopen((o.pack + "/index.txt").c_str(), "rb");
+        if (!f) return;
+        char line[1024], name[256];
+        while (std::fgets(line, sizeof line, f)) {
+            if (line[0] == '#' || std::sscanf(line, "%255s", name) != 1) continue;
+            const std::string n = name;
+            if (n.rfind("blk.", 0) != 0 || n.find("ple") != std::string::npos) continue;
+            if (keep_routers && n.ends_with(".ffn_gate_inp.weight")) continue;
+            const int64_t l = std::atoll(name + 4);
+            if (l < lb || l >= le) out.insert(n);
+        }
+        std::fclose(f);
+    };
+    if (stage_trim) {
+        add_foreign(0, split_at[0], skip, o.mmap_experts);
+        strata::core::NativeDense::set_layer_range(0, (int) split_at[0]);
+        std::fprintf(stderr, "saguaro generate: layer split: CUDA0 loads the dense weights of layers 0-%lld only\n",
+                     (long long) split_at[0] - 1);
+    }
+    // SAGUARO_HC_REQ8=1 (opt-in, changes the output): the hyper-connection projections are not loaded as BF16;
+    // load_hc_q8 below requantizes them to int8 + an fp32 scale per 32 values (~0.56x the bytes), and the freed VRAM
+    // goes to the expert cache like any other.  (Upstream's SAGUARO_HC_Q8 is a different thing: the GGUF's Q8_0 bytes.)
+    const bool hc_req8_env = std::getenv("SAGUARO_HC_REQ8") != nullptr && std::atoi(std::getenv("SAGUARO_HC_REQ8")) != 0;
+    if (hc_req8_env && multi_gpu)
+        std::fprintf(stderr, "saguaro generate: WARNING: SAGUARO_HC_REQ8 does not support a layer split yet - the BF16 "
+                             "projections are used\n");
+    const bool hc_q8 = hc_req8_env && !multi_gpu;
+    if (hc_q8) strata::core::WeightTable::hc_q8_names(g.n_layers, skip);
+    // ---- port-strata-mtp-vram (Strata a97fe55c7's engine/src/q4lite/q4_mtp_reserve.hpp, ported as
+    // include/saguaro_qfn/core/mtp_reserve.hpp): the VRAM reserve a start with the MTP drafter needs is computed from the
+    // chunk, the context and the slots - the drafter's scratch + KV, its weights and experts, the verify-window
+    // graphs and the workspace, 300 MiB per slot beyond the first, a margin - and when the card cannot hold that
+    // beside the trunk the ladder walks down: fewer slots, then a smaller chunk (never an explicit --prefill), then
+    // no drafter; one log line per step, never a failed start.  SAGUARO_MTP_VRAM_RESERVE=1: on (--repeatable forces
+    // it off); default OFF, because the plan changes what a start keeps - the reserve shrinks the expert cache, the
+    // chunk and the slots change the prompt path, the drafter itself may go - so the run is not bit-identical to
+    // the default start.  Applied here, before the weight arena is the first allocation, as upstream applies it
+    // before anything is allocated; three order differences from upstream, disclosed: our slots are --batch (the
+    // gate below may still turn them off or lower them further), our pack is a directory whose size is the sum of
+    // its files (upstream: one model file), and our tiers (Balanced/Ultra) do not exist here, so the tier rule
+    // (slots_small_chunk) stays off.
+    if (!o.mtp.empty() && o.spec >= 2 && mtp_reserve_plan_env()) {
+        const uint64_t free_b = strata::core::device_free_bytes();
+        std::error_code fec;
+        uint64_t file_b = 0;
+        {   // the pack's size the way upstream reads the model file's: a file's own, a directory's the sum of its files
+            const std::filesystem::path p(o.pack);
+            std::error_code e;
+            if (std::filesystem::is_regular_file(p, e)) {
+                file_b = std::filesystem::file_size(p, fec);
+            } else if (std::filesystem::is_directory(p, e)) {
+                for (std::filesystem::recursive_directory_iterator it(p, std::filesystem::directory_options::skip_permission_denied, fec), end;
+                     !fec && it != end; it.increment(fec))
+                    if (it->is_regular_file(fec)) file_b += it->file_size(fec);
+            }
+            if (fec) file_b = 0;
+        }
+        const int chunk0 = o.prefill_chunk > 0 ? (int) std::min<int64_t>(o.prefill_chunk, 1073741824) : 256;
+        const int slots0 = std::max(1, o.batch);
+        const strata::core::MtpPlan plan_m = strata::core::mtp_plan(
+            free_b >> 20, file_b >> 20, chunk0, o.prefill_chunk_given && o.prefill_chunk > 0, o.max_context, slots0,
+            (uint64_t) std::max(0, o.vram_reserve_mib), false);
+        for (const std::string& n : plan_m.notes) std::fprintf(stderr, "saguaro generate: note: %s\n", n.c_str());
+        if (o.prefill_chunk > 0 && (uint64_t) plan_m.chunk < (uint64_t) o.prefill_chunk) o.prefill_chunk = plan_m.chunk;
+        if (o.batch > plan_m.slots) o.batch = plan_m.slots;
+        if (plan_m.drop_mtp) o.mtp.clear();
+        else o.vram_reserve_mib = (int) std::min<uint64_t>(plan_m.reserve_mib, 2147483647u);
+    }
+    uint64_t& pool_bytes = state_.pool_bytes = 0;
+    if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+        std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+        return 1;
+    }
+    // MU-7 (ref/DESIGN-metal-unify.md P4 item 4; ref/PLAN-migration.md P4 item 4): the model's declaration to the
+    // shared host.  "weights mapped, own residency" (saguaro_qfn/core/model_spec.hpp) tells the host below to do no slot
+    // carve, no pinned host staging and no expert-cache sizing for this backend - the backend's own residency owns
+    // those bytes.  CUDA and HIP never set it, so every branch below takes its former path for them; the Metal side
+    // sets it where its step declares own residency (REPORT-mu-7-host-no-carve.md lists where, and what the Mac
+    // build must still check).  Declared here, before the load, so every site below reads the one declaration.
+    strata::core::ModelSpec& spec = state_.spec.emplace();
+    // p3-plan-at-load (step 2; ERR-12, PLAT-5; Ken 12-16, ref/DECISIONS-ken-p3.md): the physical gate - the
+    // plan over the machine's real facts and the manifest's demand, BEFORE the weights load.  The only refusal
+    // at load: the model that physically cannot run - the weights that must stay (the arena's compacted bytes,
+    // the first allocation the load makes, PLUS the natively served matrices' device bytes NativeDense::load
+    // uploads to the card after this gate - on a native pack the skip set empties the arena of them, so the
+    // arena's bytes alone would under-price the must-stay set) past a card's capacity after the named
+    // overheads and the user's caps (MEM-10) - with the one ERR-12 config_invalid line carrying the numbers
+    // (need/have per device, node and kind, the largest term, the suggestions).  An over-allocated context is
+    // NEVER refused here or anywhere: its verdict is the load line's OVER-ALLOCATED warning + the
+    // overallocated flag at the guarantee point below (setup offers a fitting value and accepts the user's).
+    // There is no force setting to open this gate (force_config is withdrawn - Ken 12-17, UPDATE 1, D-041:
+    // over-allocation is reported, never forced); the model that physically cannot run is refused all the
+    // same (PLAT-5 - the report walks past the CONTEXT check, never past physics), and the over-allocated
+    // verdict is the guarantee point's OVER-ALLOCATED line below.
+    {
+        saguaro::mem::MachineFacts facts;
+#if defined(SAGUARO_GPU_METAL)
+        (void) probe_metal_facts(facts);   // one pool, counted once (CTX-3a); a failed read plans against nothing
+#else
+        std::vector<int> plan_devs;
+        plan_devs.push_back(primary_device);
+        for (int d : split_devs)
+            if (std::find(plan_devs.begin(), plan_devs.end(), d) == plan_devs.end()) plan_devs.push_back(d);
+        facts.devices = probe_card_facts(plan_devs);
+#endif
+        probe_host_facts(facts);
+        // The natively served matrices' device bytes the load uploads after this gate (NativeDense::load
+        // below, with the load's own shards and PLE key): the same walk and filters, read from the GGUF
+        // headers only - no table, no device, no weights loaded.  They are must-stay VRAM beside the arena's
+        // (the skip set took them out of it), so the demand carries them (the report's own guarantee point
+        // counts them: wt.report().arena_bytes + native_dense.allocated_bytes() below).  B12 (nits-g3):
+        // served_weight_bytes now carries the hyper-connection Q8_0 copies the load uploads after this gate
+        // too (the hc_q8_env() block's GGUF rows - not in the served suffix set); its bf16 requantization
+        // block stays the load's (it needs the canonical table).
+        uint64_t native_must = 0;
+        if (!o.native_dense_gguf.empty()) {
+            if (!strata::core::NativeDense::served_weight_bytes(o.native_dense_gguf, o.native_ple_key, native_must, err)) {
+                std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+                return 1;
+            }
+        }
+        const saguaro::mem::PlanResult r = saguaro::mem::plan(
+            facts, plan_demand(g, o, pool_bytes + native_must, strata::kernels::cpu::expert_layout().total), plan_config_of(o));
+        if (strata::core::load_verdict(r) == strata::core::LoadVerdict::kPhysicallyInfeasible) {
+            const std::string line = strata::core::config_invalid_line(r);
+            std::fprintf(stderr, "saguaro generate: ERROR: %s\n", line.c_str());
+            strata::platform::protocol_printf("ERR %s\n", line.c_str());
+            return 1;
+        }
+    }
+    void*& arena = state_.arena = nullptr;
+    cudaError_t& ce = state_.ce = cudaSuccess;   // MU-7: own residency allocates no device weight arena - nothing here can fail
+    // MU-7 (ref/DESIGN-metal-unify.md P4 item 4): "weights mapped, own residency" - the backend maps the weights
+    // itself, so the shared host allocates no device weight arena (and the load below uploads no device weight
+    // copies through it).  CUDA/HIP never set the declaration, so the arena is allocated exactly as before.
+    if (!spec.weights_mapped_own_residency) {   // p2-route-allocs (MEM-1): the weight arena is the weights owner's, from the first byte to the retry
+        strata::mem_route::Scope weights_scope{strata::mem_route::Owner::weights};
+        ce = strata::mem_route::routed_cudaMalloc(&arena, pool_bytes);
+        if (ce == cudaErrorMemoryAllocation)          // #1 item 5: the card may still be handing its memory back
+            ce = arena_malloc_wait(arena, pool_bytes, "the weight arena");
+    }
+    if (ce != cudaSuccess) {
+        // #486: the arena is the first large allocation and its size does not depend on the context, so what is
+        // missing is held by something else: say how much was free
+        cudaGetLastError();
+#if (defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)) && !defined(_WIN32)
+        // HIP sees no device at all and /dev/kfd exists but this user cannot open it: the missing render / video group,
+        // not another program holding the memory (0 MiB of 0 MiB would blame the wrong thing)
+        {
+            int n_hip = 0;
+            if ((cudaGetDeviceCount(&n_hip) != cudaSuccess || n_hip < 1) && ::access("/dev/kfd", F_OK) == 0 &&
+                ::access("/dev/kfd", R_OK | W_OK) != 0) {
+                cudaGetLastError();
+                std::fprintf(stderr, "saguaro generate: no GPU is visible (%s) and this user cannot open /dev/kfd "
+                                     "(permission denied): it is not another program holding the GPU. Add your user to "
+                                     "the render and video groups - sudo usermod -aG render,video $USER - then log out "
+                                     "and in again\n", cudaGetErrorString(ce));
+                return 1;
+            }
+        }
+#endif
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        std::fprintf(stderr, "saguaro generate: cudaMalloc(%llu) for the weight arena failed (%s): %llu MiB of %llu "
+                             "MiB VRAM free on this GPU. The arena is allocated first, before the KV and expert "
+                             "caches: another program (or an engine that is still exiting) holds the rest - "
+                             "nvidia-smi / rocm-smi lists them\n",
+                     (unsigned long long) pool_bytes, cudaGetErrorString(ce), (unsigned long long) (free_b >> 20),
+                     (unsigned long long) (total_b >> 20));
+        return 1;
+    }
+    mem_mark("the CUDA context and the weight arena");
+    auto load_t0 = std::chrono::steady_clock::now();
+    auto load_s = [&] {
+        const auto t = std::chrono::steady_clock::now();
+        const double s = std::chrono::duration<double>(t - load_t0).count();
+        load_t0 = t;
+        return s;
+    };
+    strata::core::WeightTable& wt = state_.wt.emplace();
+    if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip, spec)) {
+        std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+        return 1;
+    }
+    if (hc_q8) {
+        uint64_t qb = 0;
+        if (!wt.load_hc_q8(o.pack, qb, err)) { std::fprintf(stderr, "saguaro generate: %s\n", err.c_str()); return 1; }
+        std::fprintf(stderr, "saguaro generate: SAGUARO_HC_REQ8: hyper-connection projections as int8 + fp32/32 scales, "
+                             "%llu MiB\n", (unsigned long long) (qb >> 20));
+    }
+    std::fprintf(stderr, "saguaro generate: %llu MiB of weights loaded from %s in %.1f s (%zu canonical tensors "
+                         "skipped: served natively)\n",
+                 (unsigned long long) (pool_bytes >> 20), o.pack.c_str(), load_s(), skip.size());
+    mem_mark("the pack weights");
+
+    strata::core::NativeDense& native_dense = state_.native_dense.emplace();
+    if (!o.native_dense_gguf.empty()) {
+        if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key)) {
+            std::fprintf(stderr, "saguaro generate: native dense projections: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "saguaro generate: %zu native projection matrices, %.2f MiB of weights, in %.1f s\n",
+                     native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
+    }
+
+    strata::kernels::gr_set_fp32_activations(o.gr_fp32_activations);
+    strata::kernels::gr_set_native_mmvf(o.gr_native_mmvf);
+    // Plan v0.3 P3: the fused hyper-connection read rides the native (FP32-activation) contract; the per-stage
+    // and dump measurements need the unfused layout of R, so they keep the old kernels.
+    strata::core::layer_set_fast_attn(!o.no_fast_attn);
+    strata::core::layer_set_publish_kernel(!o.no_publish_kernel);
+    strata::core::layer_set_fused_gdn(!o.no_fused_gdn);
+    strata::core::layer_set_fast_select(!o.no_fast_select);
+    strata::core::layer_set_fused_gr(o.gr_native_mmvf && !o.no_fused_gr && !o.gpu_stages && o.dump_layers.empty() &&
+                                     o.dump_halves.empty() && !o.stage_timing);
+    strata::core::layer_set_native_bf16(o.native_bf16);
+    strata::core::layer_set_native_flash_attn_short(o.native_flash_attn_short);
+    strata::kernels::ple_set_native_bf16(o.native_bf16_extra);
+    strata::kernels::shared_expert_set_native_bf16(o.native_bf16_extra);
+    strata::kernels::native_moe_combine_set_enabled(o.native_moe_combine);
+    strata::kernels::native_gdn_set_enabled(o.native_gdn);
+    strata::kernels::native_router_set_enabled(o.native_router);
+    strata::kernels::native_qsa_set_enabled(o.native_qsa);
+#if !defined(SAGUARO_GPU_METAL)
+    {   // The window router's startup line (the card test's proof it ran - Strata #3476's STRATA_ROUTE_WIN as
+        // SAGUARO_ROUTE_WIN, route_window.hpp): ACTIVE when the verify window's routing takes moe_route_window's
+        // batched path.  The predicate is route_window.hpp's route_window_status_of - the function
+        // route_window_test pins - fed with THIS RUN's inputs: the model's runtime geometry (g, K), the decode
+        // batch (SAGUARO_DEC_BATCH, verify.cpp's precondition on both batched window branches), and n = 2, the
+        // smallest window the batched path takes (a one-row window falls back to the per-token calls inside
+        // moe_route_window).  On without the batched path says why in one line, so a run that never proved the
+        // router ran cannot pass for one that did.
+        const bool win_on = strata::core::route_window_on();
+        const bool dec_batch = [] { const char* v = std::getenv("SAGUARO_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+        const char* per_tok = std::getenv("SAGUARO_ROUTE_PER_TOKEN");
+        // The verify router's own predicate (verify.cpp: native_router_enabled() && native_router_geo_fits),
+        // on the model's runtime geometry (g, K) - a pruned variant, the GSQ-RCO Coder's fewer experts say,
+        // differs from the compiled shape, and the verify router's gate reads the model's.
+        const bool fits = strata::kernels::native_router_enabled() &&
+                          strata::kernels::native_router_geo_fits(g.n_expert, K);
+        const strata::core::route_window_status status = strata::core::route_window_status_of(
+            win_on, dec_batch, o.native_bf16, fits, per_tok != nullptr, 2);
+        if (status == strata::core::route_window_status::kActive) {
+            cudaDeviceProp rp{};
+            int dev = 0;   // the engine's current device (SAGUARO_PRIMARY_DEVICE's cudaSetDevice ran above), not a hardcoded 0
+            const bool have_dev = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&rp, dev) == cudaSuccess;
+            std::string card = have_dev ? std::string(rp.name) : std::string("(the device query failed)");
+#if defined(SAGUARO_USE_HIP)
+            if (have_dev && rp.gcnArchName[0] != '\0') card += " (" + std::string(rp.gcnArchName) + ")";
+#else
+            if (have_dev) card += " (sm_" + std::to_string(rp.major) + std::to_string(rp.minor) + ")";
+#endif
+            const std::string& model = !o.native_preset.empty() ? o.native_preset : o.pack;
+            const size_t slash = model.find_last_of("/\\");
+            std::fprintf(stderr,
+                         "saguaro generate: route window: ACTIVE - SAGUARO_ROUTE_WIN, %s (%lld experts, top-%lld), %s: "
+                         "the verify window's rows route in one BF16 projection + one top-k per layer "
+                         "(moe_route_window), bitwise the per-token calls (route_window_parity)\n",
+                         slash == std::string::npos ? model.c_str() : model.c_str() + slash + 1,
+                         (long long) g.n_expert, (long long) K, card.c_str());
+        } else if (status != strata::core::route_window_status::kSwitchOff) {
+            std::fprintf(stderr, "saguaro generate: route window: SAGUARO_ROUTE_WIN is on but not taken - %s\n",
+                         status == strata::core::route_window_status::kDecBatchOff
+                             ? "SAGUARO_DEC_BATCH=0 (the verify window's batched branches are off; the rows route per token)"
+                         : status == strata::core::route_window_status::kNativeRouterFits
+                             ? "the native router takes the model's shape (its multi-row routing runs instead)"
+                         : status == strata::core::route_window_status::kNoNativeBf16
+                             ? "the native BF16 projections are off (--native / --native-bf16 set them; the window's rows route per token)"
+                         : status == strata::core::route_window_status::kPerToken
+                             ? "SAGUARO_ROUTE_PER_TOKEN is set (the per-token calls)"
+                             : "the verify window is one row (the per-token call)");
+        }
+    }
+#endif
+#if !defined(SAGUARO_GPU_METAL)
+    {   // The RDNA paths' startup lines (the SAGUARO_ROUTE_WIN pattern above; PLAN-rdna-followup step 1): each
+        // path switched on says it is ACTIVE and what it takes, or says on-but-not-taken with the reason - a run
+        // that never proved a path ran cannot pass for one that did.  A switch left off stays silent, the window
+        // router's line does the same.  The three paths the arch-rdna-kernels card load measures: SAGUARO_KQL
+        // (the staged decode family, iq_kernels.cu), SAGUARO_GRID_PAD (the gfx12 launch padding, grid_pad.hpp)
+        // and SAGUARO_WMMA_GEMM (the dense WMMA GEMM before hipBLASLt, wmma_gemm.cu).
+        int dev0 = 0;
+        cudaDeviceProp rp0{};
+        const bool have_dev0 = cudaGetDevice(&dev0) == cudaSuccess && cudaGetDeviceProperties(&rp0, dev0) == cudaSuccess;
+        if (!have_dev0) (void) cudaGetLastError();
+        const auto card0 = [&]() {
+            if (!have_dev0) return std::string("(the device query failed)");
+            std::string c = rp0.name;
+#if defined(SAGUARO_USE_HIP)
+            if (rp0.gcnArchName[0] != '\0') c += " (" + std::string(rp0.gcnArchName) + ")";
+#else
+            c += " (sm_" + std::to_string(rp0.major) + std::to_string(rp0.minor) + ")";
+#endif
+            return c;
+        };
+        // SAGUARO_KQL: per quantization type, which kernel decode picks - the staged kql_gu_kernel /
+        // kql_down_kernel over the pack's native layers, or the per-entry kernels with the gate that refused.
+        const int kql = strata::kernels::native_expert_kql_bits();
+        if (kql != 0) {
+            const auto& klay = strata::kernels::cpu::expert_layout();
+            struct Agg { bool taken = false; int why = 0; };   // per ggml type: staged / the first reason not
+            std::map<int, Agg> gu_agg, dn_agg;
+            int k_geo_n = 0, k_geo_ff = 0;
+            for (int64_t l = 0; l < (int64_t) klay.fmt.size(); ++l) {
+                const auto& f = klay.fmt[(size_t) l];
+                const strata::kernels::KqlPick pk = strata::kernels::native_expert_kql_pick(
+                    f.gu_type, f.d_type, f.n_embd, f.n_ff, f.had_d ? f.had_block : 0);
+                if (k_geo_n == 0) { k_geo_n = pk.k_geo_n; k_geo_ff = pk.k_geo_ff; }
+                auto& ga = gu_agg[f.gu_type];
+                if (pk.gu) ga.taken = true; else if (ga.why == 0) ga.why = pk.why_gu;
+                auto& da = dn_agg[f.d_type];
+                if (pk.down) da.taken = true; else if (da.why == 0) da.why = pk.why_down;
+            }
+            const auto why_text = [&](int why, int type, bool gu) -> std::string {
+                switch (why) {
+                case 1: return std::string("SAGUARO_OLD_IQ_MMVQ=1 (the older kernels run)");
+                case 2: return std::string("the layer's shape is not the compiled geometry (") + std::to_string(k_geo_n) + " x " +
+                               std::to_string(k_geo_ff) + ")";
+                case 3: return "the blob carries an NVFP4 tail";
+                case 4: return "the experts are Hadamard-folded";
+                case 5: return std::string("the ") + (gu ? "gate/up type " : "down type ") +
+                               strata::ggml_type_name((uint32_t) type) +
+                               (gu ? " is not one of the family's (Q4_K / Q5_K / Q8_0)"
+                                   : " is not one of the family's (Q5_1 / Q8_0, Q5_K on Qwen4)");
+                default: return std::string("the staged kernel does not take it");
+                }
+            };
+            std::string gu_staged, dn_staged, rest;
+            for (const auto& kv : gu_agg)
+                if (kv.second.taken) {
+                    if (!gu_staged.empty()) gu_staged += ", ";
+                    gu_staged += strata::ggml_type_name((uint32_t) kv.first);
+                }
+            for (const auto& kv : dn_agg)
+                if (kv.second.taken) {
+                    if (!dn_staged.empty()) dn_staged += ", ";
+                    dn_staged += strata::ggml_type_name((uint32_t) kv.first);
+                }
+            for (const auto& kv : gu_agg)
+                if (!kv.second.taken && kv.second.why != 0) {
+                    if (!rest.empty()) rest += "; ";
+                    rest += std::string("gate/up ") + strata::ggml_type_name((uint32_t) kv.first) + ": " + why_text(kv.second.why, kv.first, true);
+                }
+            for (const auto& kv : dn_agg)
+                if (!kv.second.taken && kv.second.why != 0) {
+                    if (!rest.empty()) rest += "; ";
+                    rest += std::string("down ") + strata::ggml_type_name((uint32_t) kv.first) + ": " + why_text(kv.second.why, kv.first, false);
+                }
+            std::string gu_clause = gu_staged.empty() ? std::string() : ", gate/up " + gu_staged + " on kql_gu_kernel";
+            std::string dn_clause = dn_staged.empty() ? std::string() : ", down " + dn_staged + " on kql_down_kernel";
+            if (!gu_clause.empty() || !dn_clause.empty()) {
+                std::fprintf(stderr, "saguaro generate: staged decode: ACTIVE - SAGUARO_KQL=%d, %s%s%s (the rows "
+                             "staged into shared memory; bitwise the per-entry kernels, iq_multi_parity's KQL arms)%s\n",
+                             kql, card0().c_str(), gu_clause.c_str(), dn_clause.c_str(),
+                             rest.empty() ? "" : ("; the rest on the per-entry kernels - " + rest).c_str());
+            } else {
+                std::fprintf(stderr, "saguaro generate: staged decode: SAGUARO_KQL=%d is on but not taken - %s\n", kql,
+                             klay.fmt.empty()
+                                 ? "the pack is the canonical Q2_0 form (no native expert layers); the staged family is the native packs' decode (native_expert_grouped)"
+                                 : rest.empty() ? "no layer's gate/up or down is one of the family's"
+                                                : rest.c_str());
+            }
+        }
+        // SAGUARO_GRID_PAD: the native MMVQ / bf16 mmvf launches' grid padding (grid_pad.hpp), gfx12 only.
+        if (strata::kernels::grid_pad_on()) {
+#if defined(SAGUARO_USE_HIP)
+            if (have_dev0 && strata::kernels::gfx_arch_is_gfx12(rp0.gcnArchName)) {
+                const unsigned slots = strata::kernels::grid_pad_slots(rp0.multiProcessorCount,
+                                                                       rp0.maxThreadsPerMultiProcessor, rp0.warpSize);
+                const std::string slot_note =
+                    slots ? "; " + std::to_string(slots) + " wave slots" : std::string();
+                std::fprintf(stderr, "saguaro generate: grid padding: ACTIVE - SAGUARO_GRID_PAD, %s: the native MMVQ / "
+                             "bf16 mmvf launches pad their grids past wave-slot multiples (grid_pad_apply%s); the "
+                             "padded workgroups retire at the entry guards - the bits cannot move\n",
+                             card0().c_str(), slot_note.c_str());
+            } else {
+                std::fprintf(stderr, "saguaro generate: grid padding: SAGUARO_GRID_PAD is on but not taken - %s\n",
+                             have_dev0 ? ("the device is " + card0() + ", the padding is gfx12 (RDNA4) only").c_str()
+                                       : "the device query failed");
+            }
+#else
+            std::fprintf(stderr, "saguaro generate: grid padding: SAGUARO_GRID_PAD is on but not taken - the CUDA "
+                         "build keeps its launch geometry (the padding is a HIP / gfx12 path)\n");
+#endif
+        }
+#if defined(SAGUARO_USE_HIP)
+        // SAGUARO_WMMA_GEMM: the dense WMMA GEMM before hipBLASLt (wmma_gemm.cu), gfx11 / gfx12.  gemm.cu's own
+        // reading of the switch (set and non-empty and not '0'); the status is wmma_gemm.cu's device gate.
+        {
+            const char* wv = std::getenv("SAGUARO_WMMA_GEMM");
+            if (wv && wv[0] != 0 && wv[0] != '0') {
+                const int st = strata_wmma_gemm_status();
+                if (st == 1) {
+                    std::fprintf(stderr, "saguaro generate: dense WMMA GEMM: ACTIVE - SAGUARO_WMMA_GEMM, %s: the "
+                                 "prompt path's FP16 / BF16 dense GEMMs take wmma_gemm's kernels before hipBLASLt "
+                                 "for T >= 16, K a multiple of 16, beta 0 or 1 (the sums round differently than "
+                                 "hipBLASLt's - the KL gate, tools/qfn/kl.py, before any default move)\n",
+                                 card0().c_str());
+                } else {
+                    std::fprintf(stderr, "saguaro generate: dense WMMA GEMM: SAGUARO_WMMA_GEMM is on but not taken - %s\n",
+                                 st == 0
+                                     ? "this build carries no WMMA GEMM kernels (CMAKE_HIP_ARCHITECTURES has no gfx11 / gfx12 target)"
+                                     : ("the device is " + card0() + ", the kernels run on the gfx11 / gfx12 cards only").c_str());
+                }
+            }
+        }
+#endif
+    }
+#endif
+    // The vision path: every rope kernel reads a cell's (t, h, w) from this table (saguaro_qfn/kernels/mrope.hpp).  It is
+    // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
+    int32_t*& d_mrope = state_.d_mrope = nullptr;
+    std::vector<int32_t>& mrope_host = state_.mrope_host;
+    if (o.vision) {
+        const int64_t cells = o.max_context + 64;
+        mrope_host.resize((size_t) cells * 3);
+        for (int64_t c = 0; c < cells; ++c)
+            mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
+        {   // p2-route-allocs (MEM-1): the image position table is model weights
+            strata::mem_route::Scope weights_scope{strata::mem_route::Owner::weights};
+            if (strata::mem_route::routed_cudaMalloc(&d_mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
+                cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
+                    cudaSuccess) {
+                std::fprintf(stderr, "saguaro generate: cannot allocate the image position table\n");
+                return 1;
+            }
+        }
+        strata::kernels::mrope_table_set(d_mrope);
+    }
+    // --batch: each slot decodes at its own conversation's positions (batch windows and slot drafters never read the
+    // table above), so a picture conversation runs beside text ones; SAGUARO_PICTURE_SERIAL=1: one table, kept apart
+    const bool& picture_serial = state_.picture_serial = [] {
+        const char* e = std::getenv("SAGUARO_PICTURE_SERIAL");
+        return e != nullptr && e[0] == '1';
+    }();
+    strata::kernels::slot_rope_enable(o.vision && o.batch > 0 && !picture_serial);
+    strata::kernels::ple_set_native_postops(o.native_ple_postops);
+    // before session_init: every graph captured from here on has the vector's kernels where it applies
+    std::string& cvec_summary = state_.cvec_summary = "0";
+    uint64_t& cvec_digest = state_.cvec_digest = 0;   // a session file is bound to the loaded vector (0: none)
+    if (!o.cvec_files.empty()) {
+        std::string ce;
+        // P4 item 1's eleventh unit (PLAN-p4-unit-11; the map's M11's leaf, R24): the control-vector loader moved
+        // to saguaro_qfn/model/ - the CvecState struct carries the five Options fields it reads, by reference (the
+        // unit-3 GroupPolicy precedent; Options was generate.cpp's file-local type when this landed - strata::config's
+        // since the map's M1).  Same call, same position.
+        const strata::model::CvecState cvec_state{o.cvec_files, o.cvec_first, o.cvec_last, o.cvec_mode, o.cvec_single};
+        if (!strata::model::load_control_vectors(cvec_state, g, cvec_summary, cvec_digest, ce)) {
+            std::fprintf(stderr, "saguaro generate: control vector: %s\n", ce.c_str());
+            return 2;
+        }
+    }
+    if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
+        std::fprintf(stderr, "saguaro generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
+                     (long long) o.max_context, o.tokens.size(), (long long) o.max_new);
+        return 2;
+    }
+
+    strata::core::SessionState& ss = state_.ss.emplace();
+    void*& sbuf = state_.sbuf = nullptr;   // allocated after the layer-split search, sized to CUDA0's own layer range (the carve)
+    // **THE ENGINE RAN ON THE LEGACY DEFAULT STREAM, WHICH ON WDDM IS THE SLOW PATH.**  All four session
+    // calls - `session_capture`, `session_replay`, `session_token` and `session_loop` - were handed `nullptr`,
+    // i.e. stream 0.  `bench/micro/kernel_costs.cu` measures what that costs: EVERY kernel it launches through
+    // a wrapper comes back at 28-31 us REGARDLESS OF SIZE, `scale_inplace` on 2,048 floats and `silu_inplace`
+    // on 10,240 floats being indistinguishable, which is a fixed per-launch cost and not execution.
+    // `bench/micro/graph_node_cost.cu` measures the same kernels on a real stream at 3.63 us ungrapped and
+    // 0.805 us inside a graph.  **That is an ~8x penalty on every launch in the engine.**
+    cudaStream_t& main_stream = state_.main_stream = nullptr;
+    if (cudaStreamCreateWithFlags(&main_stream, cudaStreamNonBlocking) != cudaSuccess) {
+        std::fprintf(stderr, "saguaro generate: cannot create the main stream\n");
+        return 1;
+    }
+    void* const& main_cs = state_.main_cs = (void*) main_stream;
+
+    // ---- **THE HALF-LEVEL DUMP HAS TO BE ARMED BEFORE `session_capture`, AND THE LADDER MUST NOT BE.**  The
+    // half copies are issued from inside `block_layer_pre`/`block_layer_post`, so they are only ever enqueued
+    // while a graph is being CAPTURED - arming `ss.block.dump` afterwards would produce a file of zeros that
+    // reads exactly like a wrong answer.  The ladder is the opposite: `session_loop` enqueues it per token on
+    // the replay stream, so it must be armed after capture to stay out of the graph.
+    const uint64_t& half_stride = state_.half_stride = (uint64_t) 2 * g.n_embd + (uint64_t) 2 * g.hc +
+                                 (uint64_t) g.n_head * g.head_dim +
+                                 (uint64_t) 5 * g.n_head_kv * g.head_dim + 8;
+    std::FILE*& half_dump = state_.half_dump = nullptr;
+    float*& half_stage = state_.half_stage = nullptr;
+    if (!o.dump_halves.empty()) {
+        half_dump = std::fopen(o.dump_halves.c_str(), "wb");
+        if (half_dump == nullptr) {
+            std::fprintf(stderr, "saguaro generate: cannot write %s\n", o.dump_halves.c_str());
+            return 1;
+        }
+        const size_t n = (size_t) g.n_layers * (size_t) half_stride;
+        if (strata::mem_route::routed_cudaHostAlloc((void**) &half_stage, n * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+            std::fprintf(stderr, "saguaro generate: cannot pin the half-dump staging buffer\n");
+            return 1;
+        }
+        ss.block.dump = half_stage;
+    }
+
+    strata::core::Doorbell& db = state_.db.emplace();
+    if (strata::core::doorbell_init(g, K, db) == 0) {
+        std::fprintf(stderr, "saguaro generate: doorbell_init failed\n");
+        return 1;
+    }
+    ss.db = &db;
+
+    // ================================ THE PLE ================================
+    //
+    // **ITS ABSENCE IS WHY GATE C1 FAILED** (LEDGER L123): layer 1 carries six `blk.1.ple_*` tensors, the whole
+    // module was built and parity-tested, and nothing called it.  Everything below is construction - the table
+    // is a mapping of the ORIGINAL second GGUF shard, the six weights are already loaded in the arena, and the
+    // three buffers are the only allocation.
+    strata::kernels::PleTable& ple_table = state_.ple_table.emplace();
+    std::vector<float>& ple_emb_host = state_.ple_emb_host = std::vector<float>((size_t) strata::kernels::NG_N_EMBD);
+    float*& ple_emb_dev = state_.ple_emb_dev = nullptr;
+    float*& ple_scratch = state_.ple_scratch = nullptr;
+    if (!o.ple_gguf.empty()) {
+        strata::kernels::PleIoOptions pio;
+        pio.mode = o.ple_io == "mmap" || o.ple_io == "ram" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
+        pio.lock = o.ple_io == "ram";
+        const auto tpl = Clock::now();
+        pio.max_inflight = (uint32_t) o.ple_inflight;
+        pio.cache_rows = (uint64_t) o.ple_row_cache;
+        pio.io_thread = !o.ple_sync_submit;
+        // Keep the SSD awake while rows are being asked for (PleReader::set_keepalive): some SSDs stall the first
+        // reads 50-150 ms after ~250 ms without a command.  SAGUARO_SSD_KEEPALIVE = ms without a read before one
+        // page is read anyway (default 100, 0 = off), SAGUARO_SSD_KEEPALIVE_WINDOW = seconds after the last row
+        // request that this goes on (default 60; then the SSD may sleep until the next request).
+        {
+            const char* ka = std::getenv("SAGUARO_SSD_KEEPALIVE");
+            const char* kw = std::getenv("SAGUARO_SSD_KEEPALIVE_WINDOW");
+            pio.keepalive_ms = ka != nullptr && *ka ? std::clamp(std::atof(ka), 0.0, 10000.0) : 100.0;
+            pio.keepalive_window_s = kw != nullptr && *kw ? std::clamp(std::atof(kw), 1.0, 86400.0) : 60.0;
+            if (pio.mode != strata::kernels::PleIo::Direct || !pio.io_thread) pio.keepalive_ms = 0;
+        }
+        if (!ple_table.open(o.ple_gguf, err, pio)) {
+            std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+            return 1;
+        }
+        // Recommend, never force: when the default direct reads measure slow, switch to the mapped reads (40-100x
+        // faster on the reporters' drives); an explicit --ple-io direct is kept and only warned about.
+        if (pio.mode == strata::kernels::PleIo::Direct && std::getenv("SAGUARO_PLE_PROBE") == nullptr) {
+            constexpr double kSlowRowsPerS = 15000.0;   // ~60 MB/s of 4 KiB pages; a healthy NVMe is >100k
+            const double rps = ple_direct_rows_per_s(ple_table);
+            if (rps >= kSlowRowsPerS)
+                std::fprintf(stderr, "saguaro generate: PLE direct read probe: %.0f rows/s (fine)\n", rps);
+            if (rps > 0 && rps < kSlowRowsPerS) {
+                // #1984 #1971 #2040: on no platform is the switch made on its own.  Windows: the mapped reads stalled prompts (the first chunk waits for 16 serial page faults
+                // a token from a cold table with no progress mark).  Linux SATA SSD: the 15K rows/s bar is NVMe-calibrated, a SATA SSD
+                // tops out at 10-14K with direct's 16 reads in flight and mapped reads were 7x slower.  The switch is only made when asked for
+                // (SAGUARO_PLE_AUTO_MMAP=1, the 0.1.42 behaviour); otherwise the slow probe warns and direct is kept.
+                // (PLAN-ple-disk-stalls: --ple-io auto resolves itself at start - ple_auto.hpp's rule on the
+                // machine's facts - so the old knob never switches its provisional open)
+                bool auto_mmap = !o.ple_io_explicit && o.ple_io != "auto";
+                if (const char* am = std::getenv("SAGUARO_PLE_AUTO_MMAP"); am == nullptr || std::atoi(am) == 0) auto_mmap = false;
+                if (auto_mmap) {
+                    std::fprintf(stderr, "saguaro generate: --ple-io direct measures slow here (%.0f rows/s, about %.0f MB/s of "
+                                         "random 4 KiB reads): using --ple-io mmap instead (the OS file cache holds the pages; "
+                                         "--ple-io direct forces the old mode, --ple-io ram keeps the table in RAM)\n",
+                                 rps, rps * 4096.0 / 1e6);
+                    ple_table.close();
+                    pio.mode = strata::kernels::PleIo::Mmap;
+                    pio.keepalive_ms = 0;
+                    if (!ple_table.open(o.ple_gguf, err, pio)) {
+                        std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+                        return 1;
+                    }
+                } else if (o.ple_io != "auto") {
+                    // (review N3: under --ple-io auto this WARNING's "kept direct" / "not chosen for you" is
+                    //  provisional - the resolution at the expert tier's budget cap may well pick ram - so it
+                    //  stays silent and the resolution's one line says the choice and why)
+                    std::fprintf(stderr, "saguaro generate: WARNING: --ple-io direct measures slow here (%.0f rows/s, about %.0f "
+                                         "MB/s of random 4 KiB reads): a prompt can spend minutes reading layer 1 and trip the "
+                                         "stall watchdog (#1425, #1629). --ple-io mmap was 40-100x faster on some DRAM-less NVMe drives but 7x slower on a SATA SSD (#2040), so it is not chosen for you; "
+                                         "--ple-io ram needs the RAM for the table%s\n", rps, rps * 4096.0 / 1e6,
+                                 o.ple_io_explicit ? "" : " (kept direct: pass --ple-io mmap or --ple-io ram to change it; in a config file's \"args\" they are two entries: \"--ple-io\", \"mmap\")");
+                }
+            }
+            // #4 (2 x P40, Qwen4): a healthy drive still exposes the first chunk's gather.  The rows are read
+            // beside layer 0 (a later chunk's are read ahead while the GPU runs this one, prefill.cpp), so the
+            // first chunk waits for every row of the chunk on the timing's "ple": chunk x PLE_N_HEADS random
+            // 4 KiB reads, ~159 ms of a 2K chunk at the ~200k rows/s a good NVMe does with direct's queue depth.
+            // The rows/s bar above is about the drive, not about that wait, so a fast drive passes it in silence.
+            // Say the wait here, with the ways out.  Recommend, never force (#1984 #1971 #2040).
+            if (rps >= kSlowRowsPerS) {
+                const int64_t cref = o.prefill_chunk > 0 ? o.prefill_chunk : 2048;
+                const int64_t crows = cref * strata::kernels::PLE_N_HEADS;
+                const double chunk_ms = (double) crows / rps * 1e3;
+                if (chunk_ms >= 50.0) {
+                    const uint64_t tbytes = ple_table.rows() * (uint64_t) ple_table.row_bytes();
+                    const strata::platform::MemSample msmp = strata::platform::mem_sample();
+                    const std::string ram = msmp.avail_mib ? std::to_string(msmp.avail_mib) + " MiB available"
+                                                           : std::string("RAM unknown");
+                    std::fprintf(stderr, "saguaro generate: PLE direct reads are healthy (%.0f rows/s), but the first "
+                                         "chunk's rows are read beside layer 0: a %lld-token chunk gathers %lld random "
+                                         "rows, about %.0f ms of it waits on the SSD (the timing's \"ple\"; a later "
+                                         "chunk's gather hides only when the chunk's GPU work outlasts the read). "
+                                         "--ple-io ram keeps the table in RAM (the table is %.1f GiB, %s), --ple-io "
+                                         "mmap lets the OS cache hold the pages; SAGUARO_READ_GAP_LOG=1 logs the "
+                                         "gather's own wall and layer 1's wait%s\n",
+                                 rps, (long long) cref, (long long) crows, chunk_ms,
+                                 (double) tbytes / (double) (1ull << 30), ram.c_str(),
+                                 o.ple_io_explicit ? "" : " (in a config file's \"args\": \"--ple-io\", \"ram\")");
+                }
+            }
+        }
+#if !defined(_WIN32)
+        // (review N3: same as the slow-probe WARNING above - under --ple-io auto the provisional direct may not
+        //  be the mode that runs, so the resolution's one line speaks)
+        if (pio.mode == strata::kernels::PleIo::Direct && o.ple_io != "auto") {
+            // #605: --ple-io direct's random reads (up to --ple-inflight at once) are for SSDs; a rotational disk
+            // can take longer than the stall watchdog's 60 s for one prompt chunk's rows.  Recommended, not forced.
+            std::string dev;
+            if (!under_wddm() && strata::platform::on_rotational_disk(o.ple_gguf, dev) == 1)   // (WSL's virtual disk says rotational)
+                std::fprintf(stderr, "saguaro generate: WARNING: the n-gram table (%s) is on a rotational disk (%s): "
+                                     "--ple-io direct reads it at random and can stall a prompt for minutes (#605). "
+                                     "--ple-io ram (it then needs RAM for the table) or the model on an SSD is "
+                                     "recommended\n", o.ple_gguf.c_str(), dev.c_str());
+        }
+#endif
+        if (pio.lock)
+            std::fprintf(stderr, "saguaro generate: PLE table %s (--ple-io ram) in %.1f s\n",
+                         ple_table.locked() ? "locked in RAM" : "loaded (not locked)",
+                         std::chrono::duration<double>(Clock::now() - tpl).count());
+        if (pio.keepalive_ms > 0) {
+            // (review N4: under --ple-io auto this line is provisional - the resolution may reopen the table as
+            //  ram, where keep-alive is zeroed because no SSD read sits on the path at all; the resolution's
+            //  ram line says what runs.  An explicit mode's provisional open is its final one, and the line
+            //  stands)
+            if (o.ple_io != "auto")
+                std::fprintf(stderr, "saguaro generate: the SSD is kept awake while rows are read: one page of the table after "
+                                     "%.0f ms without a read, until %.0f s after the last request "
+                                     "(SAGUARO_SSD_KEEPALIVE=0 turns it off)\n", pio.keepalive_ms, pio.keepalive_window_s);
+        } else if (pio.mode == strata::kernels::PleIo::Direct)
+            std::fprintf(stderr, "saguaro generate: SSD keep-alive off: the SSD may fall asleep between reads\n");
+        const strata::core::WeightRef* wk = wt.find("blk.1.ple_key.weight");
+        const strata::core::WeightRef* wv = wt.find("blk.1.ple_value.weight");
+        const strata::core::WeightRef* wnk = wt.find("blk.1.ple_norm_key.weight");
+        const strata::core::WeightRef* wnq = wt.find("blk.1.ple_norm_query.weight");
+        const strata::core::WeightRef* wnc = wt.find("blk.1.ple_norm_conv.weight");
+        const strata::core::WeightRef* wc = wt.find("blk.1.ple_conv1d.weight");
+        if (!wk || !wv || !wnk || !wnq || !wnc || !wc) {
+            std::fprintf(stderr, "saguaro generate: the pack has no blk.1.ple_* tensors, so the PLE cannot be "
+                                 "wired - and running without it is a DIFFERENT MODEL (LEDGER L123)\n");
+            return 1;
+        }
+        // `ple_key` is S2 and the loader has already widened its scales to f32, so the two planes are located
+        // by the sizes the `WeightRef` records rather than re-derived - the same rule `plane_ptrs` follows.
+        if (!wk->quantized()) {
+            // plan v0.3 P6: the IQ model files' BF16 key (the pack's extra.bin, raw BF16)
+            ss.ple.w.key_bf16 = (const uint16_t*) wk->data;
+        } else if (wk->data != nullptr) {
+            ss.ple.w.key_codes = (const uint8_t*) wk->data;
+            ss.ple.w.key_scales = (const float*) ((const uint8_t*) wk->data + wk->codes_bytes);
+        }
+        if (o.native_ple_key && wk->quantized()) {
+            if (!wk->native_data || (wk->native_type != 42 && wk->native_type != 18 && wk->native_type != 23 &&
+                                     wk->native_type != 8) || !wk->native_q8_1) {
+                std::fprintf(stderr, "saguaro generate: native PLE key is absent or incompatible\n");
+                return 1;
+            }
+            ss.ple.w.key_native_data = wk->native_data;
+            ss.ple.w.key_native_type = wk->native_type;
+            ss.ple.w.key_native_q8_1 = wk->native_q8_1;
+        }
+        ss.ple.w.value_bf16 = (const uint16_t*) wv->data;
+        if (::strata::geo::kQwen4 && wv->hc_q8 != nullptr && o.native_ple_key && wk->quantized() && wk->native_data != nullptr) {
+            ss.ple.w.value_native_data = wv->hc_q8;   // the GGUF's Q8_0 value rows (NativeDense), exact
+            ss.ple.w.value_native_type = 8;
+        }
+        ss.ple.w.norm_key = (const float*) wnk->data;
+        ss.ple.w.norm_query = (const float*) wnq->data;
+        ss.ple.w.norm_conv = (const float*) wnc->data;
+        // The conv1d kernel reads F16, so this cast is a claim about the pack's storage.  A checkpoint that keeps
+        // the tensor F32 (Q8_0, UD-Q4_K_XL) would hand the kernel the low halves of the f32 words - not an error,
+        // a plausible wrong layer-1 routing.  tools/iq_pack.py narrows it (index kind 3); a pack that did not is
+        // refused here (#255, gopinath87607).  F16 is index kind 5 or 3 (F16InF32) in a native pack and kind 0
+        // (verbatim 2-byte F16) in the canonical Q2_0 pack; BF16 (kind 4) has the same size and is not F16.
+        const bool f16 = wc->kind == strata::core::WeightKind::F16InF32 ||
+                         (wc->kind == strata::core::WeightKind::Verbatim && wc->code_bits == 0);
+        if (!f16 || wc->bytes != (uint64_t) wc->elements * 2) {
+            std::fprintf(stderr, "saguaro generate: blk.1.ple_conv1d.weight is not stored as F16 (pack index kind %d, "
+                                 "%llu B for %lld values); the PLE conv1d kernel reads F16 - repack with "
+                                 "tools/iq_pack.py\n",
+                         (int) wc->kind, (unsigned long long) wc->bytes, (long long) wc->elements);
+            return 1;
+        }
+        ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
+        ss.ple.consts = strata::kernels::ple_artifact_consts();
+        // a Qwen4 file carries its own hash constants (the same structure, checked by compiled_geometry_mismatch): use them
+        try {
+            const strata::GgufFile pm(o.native_shards.front());
+            auto take = [&](const char* key, uint64_t* dst, int n) {
+                const strata::MetaValue* v = pm.get(std::string("qwen4exp.") + key);
+                if (!v || v->type != strata::MetaType::ARRAY || (int) v->items.size() < n) return false;
+                for (int i = 0; i < n; ++i) dst[i] = v->items[(size_t) i].u;
+                return true;
+            };
+            strata::kernels::PleConsts fc = ss.ple.consts;
+            if (take("ple.layer_multipliers", fc.mult, strata::kernels::NGRAM_SIZE) &&
+                take("ple.head_vocab_sizes", fc.vocab, strata::kernels::PLE_N_HEADS) &&
+                take("ple.head_offsets", fc.offset, strata::kernels::PLE_N_HEADS)) {
+                if (std::memcmp(&fc, &ss.ple.consts, sizeof fc) != 0)
+                    std::fprintf(stderr, "saguaro generate: the model's PLE hash constants differ from Flash-Next's: using the "
+                                         "file's\n");
+                ss.ple.consts = fc;
+            }
+        } catch (const std::exception&) {}
+        if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
+        ss.ple.table = &ple_table;
+        ss.ple.token = &ss.ple_token;
+        ss.ple.prev = ss.ple_prev;
+        // `ss.ple.hist` and the ready() check wait for `session_init`, which carves the history - the session is
+        // now allocated after the layer-split search (see the carve), and the wiring lands there
+        ss.ple.emb_host = ple_emb_host.data();
+        if (strata::mem_route::routed_cudaMalloc((void**) &ple_emb_dev, (size_t) strata::kernels::NG_N_EMBD * 4) != cudaSuccess ||
+            strata::mem_route::routed_cudaMalloc((void**) &ple_scratch, strata::core::ple_run_scratch_bytes()) != cudaSuccess) {
+            std::fprintf(stderr, "saguaro generate: the PLE buffers failed\n");
+            return 1;
+        }
+        ss.ple.emb_dev = ple_emb_dev;
+        ss.ple.scratch = ple_scratch;
+    } else {
+        std::fprintf(stderr,
+                     "saguaro generate: PLE OFF by explicit --no-ple diagnostic request.\n"
+                     "  The tokens below are NOT this model's; this is only useful for A/B measurement.\n");
+    }
+
+    float*& d_parts = state_.d_parts = nullptr;
+    if (strata::mem_route::routed_cudaMalloc(&d_parts, (size_t) K * g.n_embd * 4) != cudaSuccess ||
+        cudaMemset(d_parts, 0, (size_t) K * g.n_embd * 4) != cudaSuccess) {
+        std::fprintf(stderr, "saguaro generate: the parts buffer failed\n");
+        return 1;
+    }
+
+    // ---- --split-skip-if-fits: before any later stage loads, does CUDA0 alone hold every profiled pair?  What it
+    // still has to allocate on one GPU is the whole session (the KV of every layer), the drafter and the head
+    // (kDrafterMib below), the verify windows and the reserve; the prompt path borrows from the cache.  If the
+    // profile's pairs fit in what is left, a split would only add the hand-offs: run on CUDA0 alone.
+    if (multi_gpu && split_auto && o.split_skip_if_fits) {
+        std::vector<std::pair<int32_t, int32_t>> prof;
+        int64_t pslots = 0;
+        std::string perr;
+        const bool remote = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
+        if (remote || o.expert_profile.empty() ||
+            !strata::core::read_expert_profile(o.expert_profile, g.n_layers, g.n_expert, prof, pslots, perr)) {
+            std::fprintf(stderr, "saguaro generate: --split-skip-if-fits: %s; the split stays\n",
+                         remote ? "remote expert caches are in use" : perr.empty() ? "no expert profile" : perr.c_str());
+        } else {
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            int64_t pairs_bytes = 0;
+            for (const auto& pr : prof)
+                pairs_bytes += native_pack ? strata::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(pr.first), slot_guard)
+                                           : (int64_t) lay.max_blob;
+            size_t fb = 0, tb = 0;
+            cudaMemGetInfo(&fb, &tb);
+            const int64_t session = (int64_t) strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers);
+            const int64_t held_back = session + (((int64_t) o.vram_reserve_mib + 1000 + 96) << 20);   // + drafter/head, windows
+            const int64_t room = (int64_t) fb - held_back;
+            cudaDeviceProp dp{};
+            cudaGetDeviceProperties(&dp, 0);
+            if (pairs_bytes <= room) {
+                std::fprintf(stderr, "saguaro generate: layer split skipped (--split-skip-if-fits): CUDA0 (%s) holds all "
+                                     "%zu profiled pairs (%.2f GiB) with the session (%.2f GiB, %lld-token context), "
+                                     "the drafter and the reserve: %.2f GiB free, %.2f GiB to spare - one GPU\n",
+                             dp.name, prof.size(), (double) pairs_bytes / 1073741824.0, (double) session / 1073741824.0,
+                             (long long) o.max_context, (double) fb / 1073741824.0,
+                             (double) (room - pairs_bytes) / 1073741824.0);
+                multi_gpu = false;
+                split_auto = false;
+                split_devs.clear();
+                split_at.clear();
+                o.layer_split.clear();
+            } else {
+                std::fprintf(stderr, "saguaro generate: --split-skip-if-fits: CUDA0 (%s) would hold only %.2f of the "
+                                     "profile's %.2f GiB (%.2f GiB free, %.2f GiB for the session, drafter and "
+                                     "reserve): the split stays\n", dp.name,
+                             (double) std::max<int64_t>(room, 0) / 1073741824.0, (double) pairs_bytes / 1073741824.0,
+                             (double) fb / 1073741824.0, (double) held_back / 1073741824.0);
+            }
+        }
+    }
+    strata::core::Verifier::set_commit_async(!multi_gpu);   // see Verifier::set_commit_async
+    // --pipeline-windows (opt-in): one conversation's windows with the two stages of a layer split overlapped.  Decided
+    // here, before any stage sizes its expert cache (the second verifier per stage and the snapshots are allocated
+    // after the caches, so their room is kept out of them).  What it does not support turns it off, said once.
+    // 0.1.43: not asked for (-1) = on (2) for gfx12 layer splits of three or more stages, where it was measured (4x R9700);
+    // with two stages it loses (the drafter's chain shares the last card with its window).  SAGUARO_PIPELINE_AUTO=0 keeps
+    // it off, --pipeline-windows N asks for it as before.  Anything it does not support leaves it off, said nothing.
+    // 0.1.44: the drafter can sit on the first stage's card (see mtp_first below) when its draft head is the subset file: the main head
+    // stays on the last card and only the subset's rows are copied over once
+    const bool mtp_first_ok = [&] {
+        if (o.mtp.empty() || o.spec < 2) return false;
+        if (const char* fh = std::getenv("SAGUARO_MTP_FULL_HEAD"); fh != nullptr && fh[0] == '1') return false;
+        std::error_code ec;
+        return o.mtp_draft_vocab.empty() ? std::filesystem::exists(std::filesystem::path(o.mtp) / "draft_vocab.bin", ec)
+                                         : std::filesystem::exists(o.mtp_draft_vocab, ec);
+    }();
+    const bool pw_auto = o.pipeline_windows < 0;
+    if (pw_auto) {
+        static const char* ae = std::getenv("SAGUARO_PIPELINE_AUTO");
+        static const char* am = std::getenv("SAGUARO_PIPELINE_AUTO_MIN_STAGES");
+        // two stages pay off only with the drafter on the first card (0.1.44, mtp_first): its chain no longer shares the last card with the window
+        const size_t min_st = am != nullptr ? (size_t) std::max(2, std::atoi(am))
+                                            : (mtp_first_ok && mtp_first_default_on() ? 2 : 3);
+        bool on = o.serve && multi_gpu && !split_same && split_devs.size() + 1 >= min_st && !(ae != nullptr && std::atoi(ae) == 0);
+#if defined(SAGUARO_USE_HIP)
+        on = on && decode_defaults_arch_ok();
+#else
+        on = false;
+#endif
+        const bool helpers_a = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
+        on = on && !o.mtp.empty() && o.spec >= 2 && o.batch == 0 && o.peer_device < 0 && !helpers_a && !o.adapt_async;
+        o.pipeline_windows = on ? 2 : 0;
+        if (on)
+            std::fprintf(stderr, "saguaro generate: --pipeline-windows 2 is on by default for a layer split of %zu stages "
+                                 "(--pipeline-windows 0 or SAGUARO_PIPELINE_AUTO=0 turns it off)\n", split_devs.size() + 1);
+    }
+    if (o.pipeline_windows > 0) {
+        const bool helpers = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
+        const char* off = !o.serve ? "it needs --serve"
+                        : split_same ? "it needs each stage of the layer split on its own GPU"
+                        : !multi_gpu ? "it needs a layer split on two GPUs"
+                        : split_devs.empty() ? "it needs a layer split into two or more stages"
+                        : split_devs.size() > 1 && o.pipeline_windows == 1 ? "--pipeline-windows 1 needs exactly two stages"
+                        : split_devs.size() > 1 && o.adapt_async ? "not with --adapt-async on three or more stages"
+                        : o.mtp.empty() || o.spec < 2 ? "it needs the MTP drafter (--mtp, --spec)"
+                        : o.batch != 0 ? "not with --batch slots"
+                        : o.peer_device >= 1 ? "not with --peer-device"
+                        : helpers ? "not with the helper caches (--expert-cache-device1..3, --remote-expert-opt)"
+                        : nullptr;
+        if (off != nullptr) {
+            std::fprintf(stderr, "saguaro generate: --pipeline-windows %d is off: %s\n", o.pipeline_windows, off);
+            o.pipeline_windows = 0;
+        } else if (!pw_auto && o.pipeline_windows >= 2 && split_devs.size() == 1) {
+            // #2637: the default (above) takes two stages only with the draft layer on the first card (mtp_first); asked for by
+            // hand it was taken without a word.  Recommend, never force: it stays on as asked, and the line says what it costs.
+            const char* e0 = std::getenv("SAGUARO_MTP_STAGE0");
+            const bool first_card = mtp_first_ok && (e0 != nullptr ? std::atoi(e0) != 0 : mtp_first_default_on());
+            if (!first_card)
+                std::fprintf(stderr, "saguaro generate: note: --pipeline-windows %d on a layer split of two stages without the draft layer "
+                                     "on the first card (%s): the draft chain then shares the last card with its window and the "
+                                     "pipeline lost to the serial loop on 2x R9700 before 0.1.44 (docs/MULTI_GPU.md); kept as asked, "
+                                     "--pipeline-windows 0 turns it off\n", o.pipeline_windows,
+                             !mtp_first_ok ? "it needs --mtp with --spec 2 or more and the draft head's subset file (draft_vocab.bin)"
+                                           : "SAGUARO_MTP_STAGE0=1 asks for it");
+        }
+    }
+    // ---- layer split across GPUs: each later stage's own copy of the dense weights, its session and (the last) the
+    // head, made on its device before the host arena is mapped (as the drafter below, for the same WDDM reason)
+    std::vector<std::unique_ptr<GpuStage>>& stages = state_.stages;
+    // One stage's dense weights on its device (the caller has made it current): `trim` = only layers [lb, le).
+    auto load_stage_weights = [&](GpuStage& st, int64_t lb, int64_t le, bool trim) -> bool {
+        std::set<std::string> skip_s = skip_base;
+        uint64_t pool_s = pool_bytes;
+        if (trim) {
+            add_foreign(lb, le, skip_s, false);
+            strata::core::NativeDense::set_layer_range((int) lb, (int) le);
+            if (!strata::core::WeightTable::pool_bytes(o.pack, pool_s, err, &skip_s)) {
+                std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+                return false;
+            }
+            std::fprintf(stderr, "saguaro generate: layer split: CUDA%d loads the dense weights of layers %lld-%lld only\n",
+                         st.dev, (long long) lb, (long long) le - 1);
+        } else {
+            skip_s = skip;
+        }
+        void* arena_s = nullptr;
+        cudaError_t ce_s;
+        {   // p2-route-allocs (MEM-1): the split-stage weight arena is the weights owner's
+            strata::mem_route::Scope weights_scope{strata::mem_route::Owner::weights};
+            ce_s = strata::mem_route::routed_cudaMalloc(&arena_s, pool_s);
+            if (ce_s == cudaErrorMemoryAllocation)   // #1 item 5: the card may still be handing back the memory of
+                ce_s = arena_malloc_wait(arena_s, pool_s,   // a just-exited process (the reporter's very line: this
+                                          ("CUDA" + std::to_string(st.dev) + " weights").c_str());   // split stage)
+        }
+        if (ce_s != cudaSuccess ||
+            !st.wt.load(o.pack, arena_s, pool_s, err, skip_s.empty() ? nullptr : &skip_s)) {
+            cudaGetLastError();
+            size_t free_b = 0, total_b = 0;   // #486: what that card had free
+            cudaMemGetInfo(&free_b, &total_b);
+            std::fprintf(stderr, "saguaro generate: layer split, CUDA%d weights: %s (%llu MiB needed, %llu MiB of %llu "
+                                 "MiB free on that card)\n", st.dev,
+                         err.empty() ? "the weight arena does not fit" : err.c_str(),
+                         (unsigned long long) (pool_s >> 20), (unsigned long long) (free_b >> 20),
+                         (unsigned long long) (total_b >> 20));
+            return false;
+        }
+        if (!o.native_dense_gguf.empty() && !st.dense.load(o.native_dense_gguf, st.wt, err, o.native_ple_key)) {
+            std::fprintf(stderr, "saguaro generate: layer split, CUDA%d native dense projections: %s\n", st.dev,
+                         err.c_str());
+            return false;
+        }
+        return true;
+    };
+    for (size_t i = 0; multi_gpu && i < split_devs.size(); ++i) {
+        stages.push_back(std::make_unique<GpuStage>());
+        GpuStage& st = *stages.back();
+        st.dev = split_devs[i];
+        double free_gib = 0;
+        if (!strata::core::RemoteExperts::preflight(st.dev, free_gib, err)) {
+            std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+            return 1;
+        }
+        const strata::core::OnDevice on(st.dev);
+        // Later stages' weights load here (0.1.39), except `--layer-split auto` with the trim asked: those load after
+        // the split search (see late_weights), so `auto` can trim them too.
+        if (!late_weights) {
+            const int64_t lb = stage_trim ? split_at[i] : 0;
+            const int64_t le = stage_trim ? (i + 1 < split_at.size() ? split_at[i + 1] : g.n_layers) : 0;
+            if (!load_stage_weights(st, lb, le, stage_trim)) return 1;
+        }
+        // THE SESSION AND THE HEAD WAIT FOR THE SPLIT SEARCH.  `session_bytes` prices a stage's session by its
+        // LAYER RANGE (the carve - every stage used to hold all 48 layers' state whatever it ran), so the
+        // sessions are allocated after the search below has set `st.lb`/`st.le`; the last stage's head follows.
+        if (cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&st.adapt_stream, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&st.adapt_ev, cudaEventDisableTiming) != cudaSuccess) {
+            std::fprintf(stderr, "saguaro generate: layer split, CUDA%d: its streams failed\n", st.dev);
+            return 1;
+        }
+        // a control vector (the speed projection): its tables on this device too - the stage's layers apply it here
+        if (!strata::kernels::cvec_replicate(err)) {
+            std::fprintf(stderr, "saguaro generate: layer split, CUDA%d: %s\n", st.dev, err.c_str());
+            return 1;
+        }
+        // --vision: this device's image-position table (the identity until a picture request), read by every rope
+        // kernel its stage runs - set before any of its graphs is captured
+        if (o.vision) {
+            if (strata::mem_route::routed_cudaMalloc(&st.mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
+                cudaMemcpy(st.mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
+                    cudaSuccess) {
+                std::fprintf(stderr, "saguaro generate: layer split, CUDA%d: the image position table failed\n", st.dev);
+                return 1;
+            }
+            strata::kernels::mrope_table_set(st.mrope);
+        }
+        // its own PCIe share of the missed experts (the same rule as CUDA0's above: its link is probed).  A given
+        // --pcie-frac is every stage's share and skips these probes (pcie_given); there is no per-stage setting yet.
+        st.pcie_frac = o.pcie_frac;
+        if (!pcie_given && native_pack) {
+            std::string bursts;
+            const double bw = probe_pcie_h2d_gbps(&bursts);
+            if (bw > 0.0) st.pcie_frac = pcie_frac_for_gbps(bw, 0.55);
+            st.link_gbps = bw;
+            std::fprintf(stderr, "saguaro generate: layer split: CUDA%d PCIe probe %.1f GB/s (best of %s) -> pcie_frac "
+                                 "%.2f\n", st.dev, bw, bursts.c_str(), st.pcie_frac);
+        }
+        if (!late_weights) {
+            size_t fb = 0, tb = 0;
+            cudaMemGetInfo(&fb, &tb);
+            std::fprintf(stderr, "saguaro generate: layer split: CUDA%d holds its weights; %.2f GiB free (its session "
+                                 "follows the split search)\n", st.dev, (double) fb / 1073741824.0);
+        }
+    }
+    GpuStage* const& last_st = state_.last_st = stages.empty() ? nullptr : stages.back().get();
+    // 0.1.44: the drafter on the FIRST stage's card, for a two-stage pipelined decode.  Its chain then runs while that card is idle
+    // (stage 0 has finished the window the chain follows), not beside the last stage's window on the last card, where the two
+    // streams share the card and each takes ~2x as long (stage-1 window 11 -> 25 ms, chain 7 -> 21 ms, 2x R9700).  The chain's
+    // source rows are copied over once per chain (stage_source_R), the draft head's rows once at load.
+    const bool& mtp_first = state_.mtp_first = [&] {
+        if (!mtp_first_ok || o.pipeline_windows < 2 || stages.empty() || o.batch != 0) return false;
+        const char* e = std::getenv("SAGUARO_MTP_STAGE0");
+        if (e != nullptr) return std::atoi(e) != 0;   // 0 keeps the drafter on the last card, 1 asks for the first
+        return mtp_first_default_on();
+    }();
+
+    std::vector<std::pair<int32_t, int32_t>>& profile = state_.profile;
+    if (!o.expert_profile.empty()) {
+        int64_t pslots = 0;
+        if (!strata::core::read_expert_profile(o.expert_profile, g.n_layers, g.n_expert, profile, pslots, err)) {
+            std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+            return 1;
+        }
+        // An explicit number truncates the ranked list ("what would 2,000 slots give" without rebuilding the
+        // file).  `--expert-cache 0` used to take the count the profile was built for; the profile now ranks
+        // every pair (issue #46: a card that holds more than the old 8,000 used to stop there), so it means auto.
+        if (o.expert_cache == 0) o.expert_cache = -1;
+        // Multi-GPU: SAGUARO_PEER_HOT=<f> gives the peer card a share f of the HOT pairs, so both cards
+        // compute routed experts every layer (the primary alone did ~25 of ~30 per layer-window).  Of the first
+        // SAGUARO_PEER_HOT_AT (default 8700, ~ the primary's slots) ranks, every pair with floor((r+1)f) > floor(rf)
+        // moves to just after that point: the primary fills past them, the peer (which takes what the primary does
+        // not hold, in order) gets them first.
+        if (o.peer_device >= 1) {   // default 0.45 (measured: 0.3-0.6 all better than 0; 0 = off, e.g. for the gate)
+            const char* ph = std::getenv("SAGUARO_PEER_HOT");
+            const double f = ph ? std::atof(ph) : 0.45;
+            const char* pa = std::getenv("SAGUARO_PEER_HOT_AT");
+            const size_t at = std::min(profile.size(), (size_t) (pa ? std::atoll(pa) : 8700));
+            if (f > 0.0 && f < 1.0 && at > 0) {
+                std::vector<std::pair<int32_t, int32_t>> keep, moved;
+                for (size_t r = 0; r < at; ++r) {
+                    const bool to_peer = (int64_t) ((double) (r + 1) * f) > (int64_t) ((double) r * f);
+                    (to_peer ? moved : keep).push_back(profile[r]);
+                }
+                const size_t n_moved = moved.size();
+                // the primary's share continues with the ranks after `at` until it is full; then the moved ones
+                std::vector<std::pair<int32_t, int32_t>> out;
+                out.reserve(profile.size());
+                out.insert(out.end(), keep.begin(), keep.end());
+                const size_t fill = std::min(profile.size(), at + n_moved);   // what the primary still takes
+                out.insert(out.end(), profile.begin() + (long) at, profile.begin() + (long) fill);
+                out.insert(out.end(), moved.begin(), moved.end());
+                out.insert(out.end(), profile.begin() + (long) fill, profile.end());
+                profile.swap(out);
+                std::fprintf(stderr, "saguaro generate: SAGUARO_PEER_HOT %.2f: %zu of the first %zu ranked pairs moved "
+                                     "behind rank %zu (the peer's)\n", f, n_moved, at, fill);
+            }
+        }
+        std::fprintf(stderr, "saguaro generate: profile %s: %zu ranked pairs, built for %lld slots\n",
+                     o.expert_profile.c_str(), profile.size(), (long long) pslots);
+    }
+    // #477: the whole ranking as loaded, the prior of --expert-profile-save's order (a layer split keeps only
+    // CUDA0's pairs in `profile` below).  Empty without --expert-profile-save.
+    std::vector<std::pair<int32_t, int32_t>>& profile_loaded = state_.profile_loaded;
+    if (!o.expert_profile_save.empty()) profile_loaded = profile;
+    // ---- layer split across GPUs: "auto" places the split points by a cost model of one decode window, measured on
+    // the 5080 + 3090 rig (bench/results/2026-09-29-layer-split):
+    //   - every layer costs its GPU a time inversely proportional to SMs x clock (0.33 ms on an RTX 5080, 0.50 on a
+    //     3090: the per-layer round trip and kernels, not the bytes - both cards have ~950 GB/s);
+    //   - an expert no cache holds costs ~190 ms per unit of routed mass: the CPU pool in decode and the PCIe stream
+    //     in prompts (fitted: the sweep's best K, 26-28, is where one more layer on the faster card stops paying
+    //     for the ~0.1% of the mass it pushes out of its cache);
+    //     SCALED PER STAGE BY ITS PROBED LINK against the 20 GB/s x16 reference (pcie_frac_for_gbps' rule): the
+    //     prompt path fetches a missed expert over ITS stage's link, so a stage on a narrow link pays
+    //     proportionally more per missed unit.  Without this the search is blind to asymmetric cards:
+    //     2026-10-04, 2x 4090 D with CUDA1 on a physical x1 link (1.6 GB/s), auto chose K=22 and read prompts
+    //     at ~350 tok/s; with the scale (x12 on CUDA1) it chooses the fit-in-cache boundary K=38: ~1400 tok/s.
+    //     With every scale 1.0 the objective is the formula the 190 ms was fitted with (unchanged).
+    //   - which experts a cache holds: its layers' profiled pairs, hottest first, until its free VRAM (less the
+    //     reserve, the prompt path's buffers and, on a later GPU, 1 GiB for its windows and the drafter) is used;
+    //     the routed mass a cache holds follows the COVERAGE CURVE below, not the (r+1)^-1.2 this used to use.
+    // Up to 4 GPUs every placement is tried; beyond, the layers are shared in proportion to speed.
+    // A FOUR-WAY PLACEMENT USED TO BE THE PROPORTIONAL GUESS AND NOTHING ELSE.  That formula reads only
+    // `layer_ms`, so on four GPUs the free VRAM a placement leaves for expert caches - the whole point of
+    // the search - never entered it.  It does now; see the ns == 4 branch below.
+    // SAGUARO_SPLIT_MISS_MS tunes the miss cost (a slower CPU: higher).
+    // THE PROMPT PATH'S BUFFERS ARE BORROWED FROM THE CACHE, NOT WITHHELD BESIDE IT.  With borrowing the cache
+    // is sized first and at full size, and the prompt path is laid out in the tail of it (`Prefill::relayout`),
+    // so it withholds no VRAM of its own and this reserve is zero.  Only without borrowing - no profile to fill
+    // a cache from, or --no-prefill-borrow - do the buffers take a reserve, and then this estimate stands in
+    // for buffers that cannot be priced exactly yet because the sessions do not exist.  `plan_lend` uses the
+    // exact `Prefill::bytes_needed` as soon as it can.
+    const bool& pf_borrow = state_.pf_borrow = !o.no_prefill_borrow && !o.expert_profile.empty();
+    // (#340: the estimate predates the streamed ring: from 1024-token chunks the prompt path also holds a ring of
+    // whole expert blobs, which a split without borrowing sizes at 96 (Prefill::set_ring_override below) and books
+    // here - without it a `--no-prefill-borrow` split filled the cards and the draft head no longer fit)
+    const int64_t split_ring_mib =
+        (multi_gpu && !pf_borrow && o.prefill_chunk >= strata::prefill::Prefill::stream_all_min_tokens())
+            ? (int64_t) ((96ull * (uint64_t) strata::kernels::cpu::expert_layout().max_blob + (1ull << 20) - 1) >> 20)
+            : 0;
+    if (split_ring_mib > 0) strata::prefill::Prefill::set_ring_override(96);
+    if (o.prefill_pipe >= 0.0) strata::prefill::Prefill::set_pipe(o.prefill_pipe);
+    // --prefill-pipe auto's saved value (prefill-pipe.txt beside the expert profile): one row per layout (the pack, the
+    // split, its cards) and state (what else moves b/a).  The state string is built where the row loads - once the
+    // caches are filled and the VRAM share is known - not here: --resident-budget's host cap and the arena's
+    // over-commit fallback move o.resident_budget, and the batch sizing moves o.batch, after this point, so the key
+    // built here would record the REQUESTED figures, not the effective ones the run executes with (REVIEW-RESULT N1)
+    std::string& pipe_auto_path = state_.pipe_auto_path;
+    std::string& pipe_auto_layout = state_.pipe_auto_layout;
+    bool& pipe_auto_stateful = state_.pipe_auto_stateful = false;
+    if (o.prefill_pipe_auto && multi_gpu) {
+        const std::string& prof = !o.expert_profile_save.empty() ? o.expert_profile_save : o.expert_profile;
+        const size_t slash = prof.find_last_of("/\\");
+        pipe_auto_path = prof.empty() ? std::string() :
+                         (slash == std::string::npos ? std::string() : prof.substr(0, slash + 1)) + "prefill-pipe.txt";
+        std::string devs;
+        for (const int d : split_devs) devs += "," + std::to_string(d);
+        pipe_auto_layout = o.pack + " split " + o.layer_split + " on 0" + devs;
+        pipe_auto_stateful = true;
+        strata::prefill::Prefill::set_pipe_auto(o.prefill_pipe_seed);
+    }
+    // SAGUARO_GEMM_AUTOTUNE: the table's home is the config's var dir - the one --session-dir's sessions are
+    // under - not the expert profile's folder: a test config reusing a production expert profile used to write
+    // gemm-autotune.txt into the production var dir (bl38fix step 2).  gemm.cu still loads it at the prefill's
+    // init, fingerprint-gated, and a first start measures this card's GEMM winners into it; with no --session-dir
+    // the expert profile's folder stands, as before.
+    if (const char* autotune = std::getenv("SAGUARO_GEMM_AUTOTUNE"); autotune != nullptr && autotune[0] == '1') {
+#ifdef SAGUARO_GPU_METAL   // (the GEMM autotune is the CUDA / HIP prefill's: off on a Mac)
+        std::fprintf(stderr, "NOTE saguaro: SAGUARO_GEMM_AUTOTUNE is CUDA / HIP only - off on Metal\n");
+#else
+        const std::string& prof = !o.expert_profile_save.empty() ? o.expert_profile_save : o.expert_profile;
+        strata::prefill::gemm_autotune_set_table_path(
+            strata::prefill::gemm_autotune::table_home(o.session_dir, prof, "gemm-autotune.txt"));
+#endif
+    }
+    const int64_t& split_pf_mib = state_.split_pf_mib =
+        (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 + split_ring_mib : 0;
+    // the Looped adapter: refused on anything but one compute stage (a layer split's per-stage hand-offs and the
+    // batch slots are not wired for it), then loaded before any session, verifier or prompt path is sized
+    if (!o.loop_adapter.empty()) {
+        if (multi_gpu || !split_devs.empty()) {
+            std::fprintf(stderr, "saguaro generate: --loop-adapter currently requires a single compute stage "
+                                 "(--layer-split is not supported yet)\n");
+            return 2;
+        }
+        if (o.batch > 0) {
+            std::fprintf(stderr, "saguaro generate: --loop-adapter needs the main context's decode loop, which is gone "
+                                 "(PLAN-solo-loop-removal step 4): --serve answers in batch slots, so the adapter runs "
+                                 "with a one-shot generate, not --serve\n");
+            return 2;
+        }
+        const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
+        std::string loop_sum, loop_err;
+        if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc,
+                                                loop_sum, loop_err, o.loop_cd_thinking, o.loop_cd_think_start,
+                                                o.loop_cd_think_end)) {
+            std::fprintf(stderr, "saguaro generate: %s\n", loop_err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "saguaro generate: loop adapter loaded (%s) from %s\n", loop_sum.c_str(),
+                     o.loop_adapter.c_str());
+    }
+    // ---- WHAT A STAGE RESERVES, AND ON WHICH STAGE.  The flat 1 GiB this used to withhold from EVERY stage
+    // after the first was booked "for its windows and the drafter", but the windows measure 75 MiB ("window up
+    // to 6 tokens, 74.1 MiB of device buffers", on every boot) and the drafter is loaded on ONE stage - the
+    // last one, which is also the only one that holds the head.  On the two identical 8 GB cards that GiB was
+    // the entire difference between CUDA0's cache and CUDA1's: 814 slots against 188, 2026-09-30.  Both of
+    // those allocations are already made before a stage's cache is sized, so what has to be held back here is
+    // the windows and - only on the stage that carries them - the drafter and the head.
+    const int64_t& kWindowMib = state_.kWindowMib = 96;       // the verify windows; 75 MiB measured, rounded up
+    const int64_t& kDrafterMib = state_.kDrafterMib = 1000;    // the MTP drafter (839 MiB) + the head, on the last stage only
+    // --pipeline-windows: a second verifier on every stage (its arena alone is 70-75 MiB and its graphs come on top:
+    // 64 MiB left two RTX 5070 Ti under Linux short of it) and, with the decode pipelined, two copies of the first
+    // stage's GDN state (sized from its session where the first card's cache is sized; this is the split search's
+    // estimate).  Allocated after the caches, so kept out of them.
+    const int64_t& kPipeWindowMib = state_.kPipeWindowMib = o.pipeline_windows > 0 ? 160 : 0;
+    const int64_t& kPipeSnapMib = state_.kPipeSnapMib = o.pipeline_windows >= 2 ? 96 : 0;   // ~3 MiB per GDN layer, twice, ~15 layers
+    // upstream-bugs-1211 (Basalt's StagePostCache, split_budget.hpp - dd152e485/d1ce85075): a later card's
+    // POST-CACHE workspace as its own priced line, beside the window buffers above.  What a later card allocates
+    // after its cache is sized and the window line does not cover: the first-use window captures' own growth
+    // (#2192 measured a batch window's capture taking ~100 MiB from a card that started it at 153 MiB free and
+    // falling to 52 - the first window then never finished), the batch windows' graphs and the sampler scratch.
+    // SAGUARO_SPLIT_POSTCACHE_MIB changes it; 0 keeps the old shape (the windows' line alone).
+    const int64_t& kPostCacheMib = state_.kPostCacheMib = [] {
+        const char* v = std::getenv("SAGUARO_SPLIT_POSTCACHE_MIB");
+        return v != nullptr ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 96;
+    }();
+    // ---- P4 item 1's thirteenth unit (PLAN-p4-unit-13; the map's M12, R30): the layer split's search - the 628
+    // lines from gdn_snapshot_bytes to stage_of - moved to saguaro_qfn/exec/split_search.hpp, with the explicit
+    // SplitSearchState struct the region's [&] captures became (the GpuStage barrier's seam: the search reads only
+    // each stage's dev - REPORT-p4-unit-13.md).  The struct rides as the accessors' first argument; the search's
+    // two failure returns come back as run_split_search's, and main() carries them out as its own.
+    strata::exec::SplitSearchState& split_search_state = state_.split_search_state.emplace(strata::exec::SplitSearchState{
+        .g = g,
+        .K = K,
+        .multi_gpu = multi_gpu,
+        .split_auto = split_auto,
+        .split_own_auto = split_own_auto,
+        .late_weights = late_weights,
+        .mtp_first = mtp_first,
+        .skip_base = skip_base,
+        .split_at = split_at,
+        .native_pack = native_pack,
+        .slot_guard = slot_guard,
+        .wt = wt,
+        .err = err,
+        .profile = profile,
+        .split_pf_mib = split_pf_mib,
+        .kWindowMib = kWindowMib,
+        .kDrafterMib = kDrafterMib,
+        .kPipeWindowMib = kPipeWindowMib,
+        .kPipeSnapMib = kPipeSnapMib,
+        .kPostCacheMib = kPostCacheMib,
+        .pack = o.pack,
+        .max_context = o.max_context,
+        .native_dense_gguf = o.native_dense_gguf,
+        .native_ple_key = o.native_ple_key,
+        .vram_reserve_mib = o.vram_reserve_mib,
+        .vram_reserve_later_mib = o.vram_reserve_later_mib,
+        .kv_resident = o.kv_resident,
+        .prefill_auto = o.prefill_auto,
+        .prefill_chunk = o.prefill_chunk,
+        .stage_dev = [&](size_t i) -> int { return stages[i]->dev; },
+        .add_foreign = add_foreign,
+        .probe_pcie_h2d_gbps = probe_pcie_h2d_gbps,
+        .stage_count = (int) stages.size(),
+    });
+    if (const int split_search_rc = strata::exec::run_split_search(split_search_state); split_search_rc != 0)
+        return split_search_rc;
+    // the whole ranking, hottest first, before each stage takes its own layers' share: the resident RAM copy ranks
+    // the experts no GPU holds over ALL the layers (with CUDA0's share alone, a copy that did not fit kept only layers
+    // 0..K-1's experts and read every later layer's from the files)
+    std::vector<std::pair<int32_t, int32_t>>& profile_all = state_.profile_all;
+    if (multi_gpu) {
+        profile_all = profile;
+        std::vector<std::pair<int32_t, int32_t>> mine;
+        for (const auto& pr : profile) {
+            const int st = strata::exec::stage_of(split_search_state, pr.first);
+            (st == 0 ? mine : stages[(size_t) st - 1]->profile).push_back(pr);
+        }
+        profile.swap(mine);
+        for (size_t i = 0; i < stages.size(); ++i) {
+            stages[i]->lb = split_at[i];
+            stages[i]->le = i + 1 < stages.size() ? split_at[i + 1] : g.n_layers;
+        }
+    }
+
+    // ---- `--layer-split auto` with the trim asked: THE STAGES' WEIGHTS, NOW THAT THE SPLIT IS KNOWN.  Each later card
+    // loads the dense weights of the layers it runs and nothing else (before this they loaded in the loop above, a
+    // full copy per card: on the 4-way IQ3_S rig CUDA1 3650 expert slots, CUDA2 1241, CUDA3 533 and a 768-token prompt
+    // chunk; carved 4608 / 2485 / 1772 and 6144).  The search priced these arenas from the pack index (`stage_pool`).
+    if (late_weights)
+        for (size_t i = 0; i < stages.size(); ++i) {
+            GpuStage& st = *stages[i];
+            const strata::core::OnDevice on(st.dev);
+            size_t before = 0, total_b = 0;   // what this stage's load really costs, against what the search priced
+            cudaMemGetInfo(&before, &total_b);
+            if (!load_stage_weights(st, st.lb, st.le, true)) return 1;
+            size_t fb = 0, tb = 0;
+            cudaMemGetInfo(&fb, &tb);
+            {
+                // under-pricing is what put layers on a card that could not hold them (#1238); a little over-pricing is
+                // by design (a granule per matrix runs ~0.8% high).  Past 5% the pricing has drifted from the loading.
+                const uint64_t took = before > fb ? (uint64_t) (before - fb) : 0;
+                const uint64_t priced = strata::exec::carve_bytes(split_search_state, st.lb, st.le);
+                if (priced < took || priced - took > took / 20)
+                    std::fprintf(stderr, "saguaro generate: layer split, CUDA%d: WARNING the split search priced this "
+                                         "stage's weights at %llu MiB, it took %llu MiB\n", st.dev,
+                                 (unsigned long long) (priced >> 20), (unsigned long long) (took >> 20));
+            }
+            std::fprintf(stderr, "saguaro generate: layer split: CUDA%d holds its weights; %.2f GiB free (its session "
+                                 "follows)\n", st.dev, (double) fb / 1073741824.0);
+        }
+
+    // SAGUARO_NUMA_PLACE / SAGUARO_NUMA_CARD / SAGUARO_PARK_NUMA (the map's M2, R86's placement half): the block
+    // moved verbatim to saguaro_qfn/platform/numa_placement.cpp; the two state it fills stays (the arena wiring reads
+    // numa_layer_nodes, the start-up line reads numa_why).  The block's `stages` is main()'s vector of
+    // unique_ptr<GpuStage> - a main()-local type the state cannot name - so it reaches them the way
+    // SplitSearchState does (saguaro_qfn/exec/split_search.hpp): stage_dev(i) = stages[i]->dev over stage_count.
+    std::string& numa_why = state_.numa_why;
+    std::vector<int>& numa_layer_nodes = state_.numa_layer_nodes;
+    strata::platform::numa_placement({
+        .multi_gpu = multi_gpu,
+        .split_same = split_same,
+        .primary_device = primary_device,
+        .n_layers = g.n_layers,
+        .split_at = split_at,
+        .stage_dev = [&](size_t i) -> int { return stages[i]->dev; },
+        .stage_count = (int) stages.size(),
+        .o = o,
+        .remote_dev = remote_dev,
+        .numa_why = numa_why,
+        .numa_layer_nodes = numa_layer_nodes,
+    });
+    // ---- end of the moved lines
     return 0;
 }
 

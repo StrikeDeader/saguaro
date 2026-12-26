@@ -10,11 +10,25 @@
 #pragma once
 
 #include "saguaro_qfn/config/options.hpp"
+#include "saguaro_qfn/core/expert_cache.hpp"
+#include "saguaro_qfn/core/layer.hpp"
+#include "saguaro_qfn/core/model_spec.hpp"
+#include "saguaro_qfn/core/native_dense.hpp"
+#include "saguaro_qfn/core/native_head.hpp"
+#include "saguaro_qfn/core/session.hpp"
+#include "saguaro_qfn/core/verify.hpp"
+#include "saguaro_qfn/core/weights.hpp"
+#include "saguaro_qfn/exec/split_search.hpp"
+#include "saguaro_qfn/kernels/ngram.hpp"
 #include "saguaro_qfn/kernels/rope_scaling.hpp"
+#include "saguaro_qfn/prefill/prefill.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 // the build stamp's fallback (load()'s first line and the serve hello both print it): the moved span's guard, here
@@ -29,6 +43,34 @@ namespace saguaro::model::qfn {
 // constexpr; the serve loop reads it far past the span, so the constant rides here and main()'s seat
 // re-exports it.
 inline constexpr int64_t kSoloPinAhead = 32768;
+
+/// Layer split across GPUs: a later stage on its own device, with its own copy of the dense weights, a session, an
+/// expert cache for its layers, a verify window and a prompt path; the last one also holds the head (the drafter
+/// lives on its device too).
+struct GpuStage {
+    int dev = 0;
+    int64_t lb = 0, le = 0;
+    double pcie_frac = 0.0;
+    double link_gbps = 0.0;   ///< this card's probed host->device bandwidth (PcieAuto's per-stage share)
+    strata::core::WeightTable wt;
+    strata::core::NativeDense dense;
+    strata::core::NativeHead head;
+    strata::core::SessionState ss;
+    cudaStream_t stream = nullptr;
+    strata::core::ExpertCache cache;
+    std::vector<std::pair<int32_t, int32_t>> profile;   ///< its layers' share of the profile, hottest first
+    int32_t* d_res = nullptr;                            ///< the residency table on its device
+    int32_t* d_ram = nullptr;                            ///< the RAM tier's mirror on its device (PLAN-turbo-live skip=ssd; null: no RAM-tier fact)
+    float* d_skip_usage = nullptr;                       ///< this card's skipped-pick usage, folded into the tier's counts (PLAN-turbo-live)
+    unsigned long long* d_turbo_stats = nullptr;         ///< [16][3]: per counter bucket, the picks routed / dropped / skipped (PLAN-turbo-live's per-request line)
+    strata::core::Verifier ver;
+    strata::core::Verifier ver_b;                        ///< --pipeline-windows: the odd windows' verifier
+    strata::prefill::Prefill sp;
+    cudaStream_t adapt_stream = nullptr;
+    cudaEvent_t adapt_ev = nullptr;
+    bool adapt_live = false;                             ///< swaps of this request are in flight on it
+    int32_t* mrope = nullptr;                            ///< --vision: the image-position table on its device
+};
 
 // The load's state: every main()-local the argv/settings/env resolution produces that the rest of main()
 // (and 1b-1e's spans) still reads.  Named members, not globals - QfnEngine owns it (the owner, per the
@@ -54,6 +96,56 @@ struct LoadState {
     bool native_pack = false;              // the pack's experts are native (IQ): --native required
     int64_t slot_guard = 0;                // SAGUARO_MMQ_DIRECT: the room each sized expert slot keeps
     bool early_remote = false;             // SAGUARO_EARLY_REMOTE_CONTEXTS=1
+    // ---- unit 1b, load_weights(), in declaration order (destroyed in reverse, as main()'s locals were)
+    std::optional<strata::core::ModelGeometry> g;
+    int64_t K = 0;
+    std::optional<strata::core::NativeEmbed> native_embed;
+    std::set<std::string> skip;
+    std::set<std::string> skip_base;
+    bool late_weights = false;
+    uint64_t pool_bytes = 0;
+    std::optional<strata::core::ModelSpec> spec;
+    void* arena = nullptr;
+    cudaError_t ce = cudaSuccess;
+    std::optional<strata::core::WeightTable> wt;
+    std::optional<strata::core::NativeDense> native_dense;
+    int32_t* d_mrope = nullptr;
+    std::vector<int32_t> mrope_host;
+    bool picture_serial = false;
+    std::string cvec_summary;
+    uint64_t cvec_digest = 0;
+    std::optional<strata::core::SessionState> ss;
+    void* sbuf = nullptr;
+    cudaStream_t main_stream = nullptr;
+    void* main_cs = nullptr;
+    uint64_t half_stride = 0;
+    std::FILE* half_dump = nullptr;
+    float* half_stage = nullptr;
+    std::optional<strata::core::Doorbell> db;
+    std::optional<strata::kernels::PleTable> ple_table;
+    float* ple_emb_dev = nullptr;
+    float* ple_scratch = nullptr;
+    float* d_parts = nullptr;
+    std::vector<std::unique_ptr<GpuStage>> stages;
+    GpuStage* last_st = nullptr;
+    bool mtp_first = false;
+    std::vector<std::pair<int32_t, int32_t>> profile;
+    std::vector<std::pair<int32_t, int32_t>> profile_loaded;
+    bool pf_borrow = false;
+    bool pipe_auto_stateful = false;
+    int64_t split_pf_mib = 0;
+    int64_t kWindowMib = 0;
+    int64_t kDrafterMib = 0;
+    int64_t kPipeWindowMib = 0;
+    int64_t kPipeSnapMib = 0;
+    int64_t kPostCacheMib = 0;
+    std::optional<strata::exec::SplitSearchState> split_search_state;
+    std::vector<std::pair<int32_t, int32_t>> profile_all;
+    std::string numa_why;
+    std::vector<int> numa_layer_nodes;
+    std::vector<float> ple_emb_host;
+    std::string pipe_auto_path;
+    std::string pipe_auto_layout;
     // <next state>
 };
 
@@ -68,6 +160,7 @@ public:
 
 private:
     int load_args(int argc, char** argv);   // 1a: arguments, settings, environment
+    int load_weights();   // 1b: the geometry, the pack, the stages' weights, the layer split (the old :3722-:5178)
     // <next fn>
 
     LoadState state_;
