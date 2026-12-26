@@ -732,6 +732,23 @@ class TestSetupWiring(unittest.TestCase):
         self.assertEqual(cfg["reasoning_effort"], "xhigh")
         self.assertEqual(cfg["installer"]["cards"], 1)
 
+    def test_write_config_on_metal_omits_the_mmproj_without_a_reader(self):
+        # (the real writer on a Mac, not the TestMacSetup mock: the default pack's mmproj is in the files,
+        #  but vision_exe is None - host_config names neither the mmproj nor a reader, text only)
+        d = self.root / "models" / maya.GLIMMER
+        files = {"model": d / "m.gguf", "drafter": d / "d.gguf", "mmproj": d / "mmproj.gguf"}
+        pc = {"backend": "metal", "gpus": [{"index": 0, "vram_gb": 27.2}]}
+        with patch.object(maya, "ROOT", self.root), \
+                patch.object(maya, "write_run_script", lambda p, port: p.with_name("run-" + p.stem + ".sh")):
+            path = maya.write_config_glimmer(gl_args(), pc, {"lib_dirs": []}, d, GL.default_pack_name(), files,
+                                             262144, 1, self.root / "models", {})
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["backend"], "metal")
+        self.assertEqual(cfg["parallel"], 1)
+        self.assertNotIn("mmproj", cfg)
+        self.assertNotIn("vision_exe", cfg)
+        self.assertTrue(cfg["mtp_pack"].endswith("d.gguf"))
+
     def test_setup_family_reads_a_written_config(self):
         cfg = {"engine": "model-host", "exe": "/x/saguaro-model", "family": "glimmer",
                "installer": {"family": "glimmer"}}
