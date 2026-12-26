@@ -109,6 +109,14 @@ struct StoreConfig {
     double recent_s = config::kRecentS;   // the compiled value (tuning_table_generated.hpp); the host may set it
     std::function<std::chrono::steady_clock::time_point()> clock;   // tests: the "now" the recent split reads
                                                                      // (empty: steady_clock::now())
+    // SAGUARO_HOST_WINDOW_GROWS (app/model_host/host_main.cpp reads it; OFF until measured; ref/ELASTIC-HOST-PLAN.md
+    // step 7): the window is elastic. The cap never shrinks below `window_floor` (the host sets it to what keeps a
+    // read's span within the window's half: 2 x (read chunk + draft + 2); 0: the floor is 1 cell). `window_give`:
+    // the host's give - dev_alloc asks it when the budget is short (the shortfall, before the idle parking) and
+    // when the card refused (the refused bytes, before the family's cache gives way again): the window is the
+    // FIRST to give memory back. Empty: the window does not give (the cache gives way and the idle park as today).
+    int64_t window_floor = 0;
+    std::function<uint64_t(int dev, size_t bytes, uint64_t conv)> window_give;
 };
 
 struct Record {
@@ -168,6 +176,8 @@ struct StoreStats {
     uint64_t short_parks = 0;   // idle conversations parked because a card refused an allocation (dev_alloc)
     uint64_t park_bytes = 0, restore_bytes = 0;
     double park_ms = 0, restore_ms = 0;
+    uint64_t window_grows = 0, window_gives = 0;   // SAGUARO_HOST_WINDOW_GROWS: the quiet point's grows / a need's
+    uint64_t window_grow_bytes = 0, window_give_bytes = 0;   // gives, and the bytes each moved
 };
 
 class Store {
@@ -256,6 +266,37 @@ public:
     uint64_t device_bytes(const Record& r) const;   // its regions' bytes (device tier)
     uint64_t card_bytes(int dev) const;   // every device-tier record's per-cell regions on card `dev`, and the
                                           // fixed parts past the plan's one set a row (StoreConfig::booked_rows)
+    // The window's shape on `dev` for the host's quiet-point step (SAGUARO_HOST_WINDOW_GROWS; host_plan.hpp's
+    // WindowElastic reads it).
+    struct WindowFacts {
+        int64_t cap = 0;          // the cap now (StoreConfig::window_cells)
+        int records = 0;          // the idle device-tier records with a windowed part on the card
+        uint64_t cell_bytes = 0;  // one record's windowed bytes a cell of the cap adds
+        uint64_t bytes = 0;       // the windowed VRAM bytes on the card now (every device-tier record's)
+        uint64_t room = 0;        // the bytes the window can still take: the idle records' regions grown to the
+                                  // context's cap (min of the record's cells and max_cells - 1)
+    };
+    WindowFacts window_facts(int dev) const;
+    // The windowed parts' VRAM bytes on `dev`: every device-tier record's windowed region there.
+    uint64_t window_bytes(int dev) const;
+    // The window moves to `window` cells (the host's quiet point; clamped to [window_floor, max_cells - 1]): the
+    // cap (StoreConfig::window_cells) and every idle device-tier record's windowed regions move with it - a grow
+    // pulls cells back from the host tier into a larger VRAM region, a shrink gives the oldest cells to the host
+    // tier and the VRAM back. The record's held positions (split + vram.cells) are conserved. A busy record (a row
+    // holds it: a step under way may point into its regions) keeps the window it has; a record's save under way is
+    // stopped first (claim - the record stays dirty and is saved after its next turn). Soft per record: one that
+    // cannot move (no memory for the new region or the host reserve) stays as it is. false + err only when a
+    // record's move failed halfway (the record keeps the window it has; `why` the caller may say).
+    bool resize_window(int64_t window, std::string& err);
+    // The window gives `want` bytes back on `dev` (dev_alloc, under a need: before the idle parking and before
+    // the family's cache gives way again - the window is performance-only, the cache's slots are experts a decode is
+    // waiting for): the cap moves to the widest cap that frees at least `want` on `dev` AND whose new regions fit
+    // the card's free (the shrink's transient: a new region is taken while the old is still held) - never past
+    // window_floor - and the idle records' windowed regions move with it. The bytes freed (<= want; soft - a busy
+    // record holds what it has, and a move the card refuses leaves the record as it is). 0: the window cannot give
+    // (at its floor, nothing on `dev` can, or the seat says nothing about the card). `conv` is the allocating
+    // record's id for the give's log line (0: none).
+    uint64_t give_window(int dev, uint64_t want, uint64_t conv = 0);
     const model::ModelSpec& spec() const { return spec_; }
     const StoreConfig& config() const { return cfg_; }
     void touch(Record& r) { r.stamp = ++tick_; }
@@ -271,6 +312,12 @@ private:
     Record* idle_device_pick(const Record* self) const;
     bool park_for_room(const Record* self);
     bool windowed(size_t i) const;
+    bool windowed_at(size_t i, int64_t window) const;
+    uint64_t window_bytes_all() const;
+    uint64_t window_bytes_at(int dev, int64_t window) const;   // window_bytes if the cap moved to `window` (idle
+                                                               // records' regions with it; busy records keep theirs)
+    bool move_record_window(Record& r, int64_t window, std::string& err);   // one record's windowed regions toward a
+                                             // cap; a busy record keeps its window (a step under way stays valid)
     bool host_reserve(Record& r, size_t i, int64_t cells, std::string& err);
     bool slide(Record& r, int64_t need, std::string& err);
     int each_fixed(Record& r, const std::function<bool(size_t, const model::PartRegion&)>& copy) const;

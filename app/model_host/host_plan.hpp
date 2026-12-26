@@ -10,6 +10,7 @@
 #pragma once
 
 #include "saguaro/config/tuning_table_generated.hpp"
+#include "saguaro/conv/store.hpp"
 #include "saguaro/exec/facts.hpp"
 #include "saguaro/mem/evictable.hpp"
 #include "saguaro/mem/part_memory.hpp"
@@ -596,6 +597,121 @@ private:
                                  "conversation's %.2f MiB (the card refused it)\n",
                          dev, name.c_str(), (unsigned long long) conv, (double) bytes / (1 << 20));
         return got;
+    }
+};
+
+// ---- SAGUARO_HOST_WINDOW_GROWS (ref/ELASTIC-HOST-PLAN.md step 7; OFF until measured): the K/V window is
+// elastic - at a quiet point it takes free card memory (Store::resize_window), and under a card's need it gives
+// back first (Store::give_window, asked by the Store's dev_alloc before the idle parking and before the family's
+// cache gives way again) and takes last (its quiet step runs after CardBudget::quiet has taken the cache's bytes
+// back). QFN is the reference and its numbers are used, named (the plan's "use its numbers, name them"):
+//   trigger 512 MiB - engines/qfn/include/saguaro_qfn/core/vram_giveway.hpp:37 (below_bytes,
+//                     SAGUARO_VRAM_GIVEWAY_MIB): free bytes under it are the card being taken; the window gives
+//                     back BEFORE the cache gives (engines/qfn/src/program/generate.cpp's kv_window_step shrink
+//                     trigger: "the window gives back BEFORE the cache gives to the driver ... the window is the
+//                     FIRST to give (design 3.6's priority rule)").
+//   band    512 MiB - vram_giveway.hpp:41 (band_bytes): the band IS the hysteresis - a grow runs only above
+//                     trigger + band (band_top, vram_giveway.hpp:48), so a give-way that left the card AT the
+//                     band top is never grown back by the sample that sees it there (vram_giveway.hpp:60-67):
+//                     no swinging around one line.
+//   step    256 MiB - vram_giveway.hpp:44 (step_bytes): the most one round moves, either way.
+//   cell step 8192  - engines/qfn/src/core/layer.cpp:720 (g_kv_win_step, SAGUARO_KV_RESIDENT_ELASTIC_STEP): the
+//                     window's target moves in whole steps; the settle asks at most one step a round
+//                     (kvw_settle_target, engines/qfn/include/saguaro_qfn/core/kv_resident_elastic.hpp:88-92).
+// A running answer never waits for it: the grow runs only at the loop's quiet point (no row in flight -
+// runtime/sched/src/host_loop.cpp's run()), the give is one soft pass inside the allocating answer's own path.
+struct WindowGrow {
+    uint64_t trigger_bytes = 512ull << 20;
+    uint64_t band_bytes = 512ull << 20;
+    uint64_t step_bytes = 256ull << 20;
+    int64_t step_cells = 8192;
+
+    uint64_t band_top() const { return trigger_bytes + band_bytes; }
+    // The bytes the window may take at a quiet point with `free` bytes free on the card: 0 at or under the band
+    // top (the hysteresis), else the excess over it, at most `step_bytes` and at most `room` - the bytes the
+    // window can still take (Store::WindowFacts::room).
+    uint64_t grow_ask(uint64_t free_bytes, uint64_t room) const {
+        if (free_bytes <= band_top() || !room) return 0;
+        return std::min(std::min(free_bytes - band_top(), step_bytes), room);
+    }
+    // The bytes the window gives back with `free` bytes free on the card: 0 at or above the trigger (the card is
+    // not being taken), else the ask tops the card up to the band top, at most `step_bytes` and `shrinkable`.
+    uint64_t shrink_ask(uint64_t free_bytes, uint64_t shrinkable) const {
+        if (free_bytes >= trigger_bytes || !shrinkable) return 0;
+        return std::min(std::min(band_top() - free_bytes, step_bytes), shrinkable);
+    }
+};
+
+// The host's wiring of the window's elasticity (host_main.cpp: the switch's load line, StoreConfig's window_give
+// and the quiet hook). `on` is SAGUARO_HOST_WINDOW_GROWS - off until measured, and then nothing runs: the window
+// stays exactly the load's resolve_window decision. `gave` per card records a give since the last quiet point: a
+// quiet point right after a give takes nothing back - the host's own rule for the cache (CardBudget::quiet's G5)
+// and QFN's "a round that gives does not also grow" (generate.cpp's kv_window_step: the shrink half runs and
+// returns before the grow half). The quiet point's order is the plan's: the cache takes back first (CardBudget::
+// quiet ran before this), the window takes last - and only what is still free above the band top.
+struct WindowElastic {
+    WindowGrow grow;
+    bool on = false;
+    std::vector<int> devs;
+    std::vector<char> gave;
+
+    void init(const std::vector<int>& d) {
+        devs = d;
+        gave.assign(d.size(), 0);
+    }
+    int index(int dev) const {
+        for (size_t i = 0; i < devs.size(); ++i)
+            if (devs[i] == dev) return (int) i;
+        return -1;
+    }
+    // The allocation path (the Store's dev_alloc asks it): the window gives `bytes` back on `dev` first. A give
+    // arms the no-swing rule: the next quiet point takes nothing back.
+    uint64_t give(conv::Store& store, int dev, uint64_t bytes, uint64_t conv = 0) {
+        if (!on) return 0;
+        const uint64_t got = store.give_window(dev, bytes, conv);
+        if (got) {
+            const int i = index(dev);
+            if (i >= 0) gave[(size_t) i] = 1;
+        }
+        return got;
+    }
+    // The quiet point, per card - after CardBudget::quiet (the cache takes its bytes back first: the window is
+    // the last to take). Two halves in QFN's kv_window_step order: the SHRINK first (under the trigger - the card
+    // is being taken - the window gives back; a give proceeds even after a give since the last quiet point,
+    // because it is a give and not a take-back, and a round that gives does not also grow), then the GROW (above
+    // the band top the window grows into the free bytes, at most one step of whole cells - WindowGrow's numbers -
+    // bounded by what the card's records can use). No swinging: a give since the last quiet point takes NOTHING
+    // BACK - the grow half is skipped (the host's G5 rule for the cache, CardBudget::quiet, and QFN's round
+    // rule); the next quiet point with no give between takes. One log line per move (mem.grow / mem.give).
+    void quiet(conv::Store& store, mem::PartMemory& memory) {
+        if (!on) return;
+        for (size_t k = 0; k < devs.size(); ++k) {
+            const int dev = devs[k];
+            const bool gave_since = gave[k];
+            gave[k] = 0;
+            size_t fr = 0, tot = 0;
+            memory.mem_info(dev, &fr, &tot);
+            const conv::Store::WindowFacts f = store.window_facts(dev);
+            const uint64_t shrink = grow.shrink_ask(fr, f.bytes);
+            if (shrink) {
+                const uint64_t got = give(store, dev, shrink);
+                if (got) continue;   // (a round that gives does not also grow)
+            }
+            if (gave_since) continue;   // (memory given back since the last quiet point is not taken again now)
+            const uint64_t ask = grow.grow_ask(fr, f.room);
+            if (!ask) continue;
+            int64_t cells = std::max<int64_t>(1, grow.step_cells);
+            cells = std::min(cells, std::max<int64_t>(0, store.config().max_cells - 1 - f.cap));
+            if (f.records && f.cell_bytes)
+                cells = std::min<int64_t>(cells, std::max<int64_t>(0, (int64_t) (ask / (f.cell_bytes * (uint64_t) f.records))));
+            if (cells <= 0) continue;
+            std::string err;
+            const int64_t from = f.cap;
+            if (store.resize_window(f.cap + cells, err))
+                std::fprintf(stderr, "[host] card %d: mem.grow owner=kv-window cells %lld -> %lld for_conv=none - "
+                                     "the window took free card memory at a quiet point\n",
+                             dev, (long long) from, (long long) store.config().window_cells);
+        }
     }
 };
 

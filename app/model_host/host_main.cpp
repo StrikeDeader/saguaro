@@ -867,6 +867,11 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     // the K/V window (QFN's --kv-resident): the per-cell Tier::both parts keep --kv-window cells on the card, the
     // older ones in the host tier; a call's span (the read chunk + the draft width) stays within window / 2
     const HostPlan hp = fit_plan(a, *fam, cfg, spec, ctx, *memory);
+    // SAGUARO_HOST_WINDOW_GROWS (ref/ELASTIC-HOST-PLAN.md step 7; OFF until measured): the window's load-time
+    // decision becomes a quiet-settle grow - the window takes free card memory at a quiet point, the first to
+    // give and the last to take (host_plan.hpp's WindowGrow / WindowElastic: QFN's numbers, named).
+    bool window_grows = false;
+    if (const char* v = std::getenv("SAGUARO_HOST_WINDOW_GROWS")) window_grows = v[0] == '1';
     int64_t chunk_max = INT32_MAX;
     if (a.kv_window > 0 && a.kv_window < ctx) {
         if (!spec.caps.kv_host_tier) {
@@ -886,6 +891,9 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         std::fprintf(stderr, "[host] K/V window: none, all %lld cells a chat on the cards (%s)\n", (long long) ctx,
                      a.window_why.c_str());
     }
+    if (window_grows && a.kv_window > 0 && a.kv_window < ctx)
+        std::fprintf(stderr, "[host] SAGUARO_HOST_WINDOW_GROWS is on: the K/V window grows into free card memory at "
+                             "a quiet point, the first to give and the last to take\n");
     // the placement (the family's, over --devices and the facts) and the per-card plan, checked before any load:
     // a card that does not hold its share refuses the load by name (QFN: the split is priced before load)
     if (!hp.why.empty()) {
@@ -948,10 +956,17 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     }
     if (check_use) std::fprintf(stderr, "%s", card_use_lines(mp, a.devices, *memory, use0, true, cache_bytes(hp.cache), nullptr,
                                                               spec.placement ? &*spec.placement : nullptr).c_str());
+    const int best = model->read_chunk();   // known once the weights are bound
+    const int chunk = a.chunk > 0 ? a.chunk : best > 0 ? best : 512;
     conv::StoreConfig sc;
     sc.initial_cells = a.cells > 0 ? a.cells : std::min<int64_t>(ctx, 4096);
     sc.max_cells = ctx;
     sc.window_cells = a.kv_window;
+    // SAGUARO_HOST_WINDOW_GROWS: the window's floor keeps a read's span within the window's half (the load's
+    // rule above: chunk_max = window / 2 - (1 + draft) - 1): 2 x (read chunk + draft + 2) cells. Past it the
+    // window does not shrink - a read that spans the host tier is slow, and the chunk stays valid.
+    if (window_grows && a.kv_window > 0 && a.kv_window < ctx)
+        sc.window_floor = 2 * (std::min<int64_t>(chunk, chunk_max) + a.draft + 2);
     sc.resident = a.resident;
     sc.keep = a.keep;
     sc.savers = a.copies;
@@ -975,6 +990,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     struct Budget {
         conv::Store* store = nullptr;
         CardBudget cards;
+        WindowElastic elastic;   // SAGUARO_HOST_WINDOW_GROWS (host_plan.hpp): the window's quiet step and give
     };
     auto budget = std::make_shared<Budget>();
     // (F5: the budget stands on every per-card plan - conversations past it park first, the idle ones --resident
@@ -1025,6 +1041,16 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
                                  "alone\n", budget->cards.name.c_str());
         }
     }
+    // SAGUARO_HOST_WINDOW_GROWS: the window's give (the Store's dev_alloc asks it under a need - before the idle
+    // parking and before the cache gives way again) and its quiet step (below: after the cache's take-back - the
+    // window is the last to take)
+    if (window_grows && a.kv_window > 0 && a.kv_window < ctx) {
+        budget->elastic.on = true;
+        budget->elastic.init(a.devices);
+        sc.window_give = [budget](int dev, size_t bytes, uint64_t conv) -> uint64_t {
+            return budget->store ? budget->elastic.give(*budget->store, dev, bytes, conv) : 0;
+        };
+    }
     conv::Store store(spec, *memory, sc);
     budget->store = &store;
     const int found = store.load_dir();
@@ -1043,21 +1069,22 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     hc.vision_file = a.mmproj;   // (the picture cache's key part: another mmproj never reuses these rows)
     hc.max_draft = a.draft;
     hc.fixed_draft = a.draft_fixed || !(model->drafter() && model->drafter()->width_by_cost());
-    const int best = model->read_chunk();   // known once the weights are bound
     if (const char* v = std::getenv("SAGUARO_STEP_LANES")) hc.lanes = std::atoi(v);   // 1: one step at a time (tests)
     if (const char* v = std::getenv("SAGUARO_HOST_WAIT_ON_SHORTFALL"); v && v[0] == '1') {
         hc.wait_on_shortfall = true;
         std::fprintf(stderr, "[host] SAGUARO_HOST_WAIT_ON_SHORTFALL is on: a chat short of memory holds its row and "
                              "retries instead of ending for memory\n");
     }
-    const int chunk = a.chunk > 0 ? a.chunk : best > 0 ? best : 512;
     hc.chunk = (int) std::min<int64_t>(chunk, chunk_max);
     if (hc.chunk < chunk)
         std::fprintf(stderr, "[host] read chunk %d -> %d: a read chunk stays within the K/V window's half\n", chunk, hc.chunk);
     hc.head_dev = !memory->device_backed() ? -1 : spec.placement ? spec.placement->logits_dev : a.devices[0];
-    if (book_as_used)
-        hc.on_quiet = [budget] {
-            for (int d : budget->cards.devs) budget->cards.quiet(d, budget->store->card_bytes(d));
+    if (book_as_used || budget->elastic.on)
+        hc.on_quiet = [budget, mem = memory.get()] {
+            for (int d : budget->cards.devs) budget->cards.quiet(d, budget->store->card_bytes(d));   // the cache takes back first
+            // SAGUARO_HOST_WINDOW_GROWS: the window takes last - into what is still free above the band top
+            // (host_plan.hpp's WindowElastic; it runs before the family's Model::quiet, host_loop.cpp's run())
+            budget->elastic.quiet(*budget->store, *mem);
         };
     std::unique_ptr<sample::WindowPicker> picker;
     if (seat.make_picker && hc.head_dev >= 0 && a.pick != "host") picker = seat.make_picker(*memory, hc.head_dev);
