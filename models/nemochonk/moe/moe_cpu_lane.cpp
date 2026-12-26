@@ -308,7 +308,7 @@ bool vector_rows(int t, uint32_t wt, const uint8_t* wrow, size_t in, size_t out,
         if (avx1_vec(wt)) avx1::rows((int) wt, wrow, rb, (int) in, ap, nt, y, r0, r1);
         else qfn::kq128_rows((int) wt, wrow, rb, (int) in, ap, nt, outp, r0, r1, false);
     }
-    if (r0 != 0)
+    if (r0 != 0 && !(t == kAvx1 && avx1_vec(wt)))   // the AVX1 include wrote y itself
         for (int i = 0; i < nt; ++i)
             for (int r = r0; r < r1; ++r) y[i][r - r0] = fp[i][r];
     if (relu)

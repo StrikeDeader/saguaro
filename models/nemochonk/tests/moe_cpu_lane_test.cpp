@@ -160,7 +160,20 @@ static void known_answer() {
     CHECK(y == t16 * t16 && y <= 256.0f, "known answer up flipped: %a vs %a", (double) y, (double)(t16 * t16));
 }
 
-// ---- the lane against the core, bit for bit: one geometry, 1..8 activations, row windows, up and the
+// The Q8_K vector rows (nc-lane-vector-142) keep the integer sums exact but accumulate in the vector
+// kernel's float order (ggml's AVX / AVX-512 order), not the generic scalar row's, so a vector row is
+// within this bound of the scalar row / the core, not bit for bit - measured on this PC (AVX1 tier)
+// against the scalar row over in 256..2048, nt 1..8, full and sub windows: max |diff| 0.0097 at in 2048
+// (rel <= 1.1e-3 there), <= 0.0015 at in 512; Q3_K (no vector kernel) and the scalar tier stay bit for
+// bit.  The bound is 2e-3 relative to max(1, |want|) - about 10x the measured worst - tight enough to
+// catch a wrong scale / sign / block, loose enough for the float-order difference.  MXFP4 stays bit
+// for bit on every tier (its exact int32 dots).
+static bool q8k_close(float got, float want) {
+    return std::fabs(got - want) <= 2e-3f * std::max(1.0f, std::fabs(want));
+}
+
+// ---- the lane against the core, bit for bit (MXFP4, and the Q8_K types on the scalar tier / Q3_K), and
+// within q8k_close on the vector tiers: one geometry, 1..8 activations, row windows, up and the
 // down over the up's own outputs (the chain's real input: the down is square, `out` rows of `out`
 // values, so its contraction is the up's output).  The core quantises each input itself; the lane
 // consumes act_quant's codes and scales - the same function, so the same numbers.
@@ -215,11 +228,14 @@ static void vs_core(uint32_t wt, const char* name, size_t in, size_t out) {
         }
         up_tier(tier(), wt, wu.data(), in, out, ap, dp, nt, yup, clamp, r0, r1);
         down_tier(tier(), wt, wd.data(), out, out, apd, dpd, nt, ydp, r0, r1);
+                const bool vec = act_q8_K(wt) && tier() != kScalar;   // vector rows: q8k_close, not bits
                 int bad = 0, badd = 0;
                 for (int i = 0; i < nt; ++i)
                     for (int r = r0; r < r1; ++r) {
-                        bad += std::memcmp(&yup[i][r - r0], &au[i][r], 4) != 0;
-                        badd += std::memcmp(&ydp[i][r - r0], &sd[i][r], 4) != 0;
+                        bad += vec ? !q8k_close(yup[i][r - r0], au[i][r])
+                                   : std::memcmp(&yup[i][r - r0], &au[i][r], 4) != 0;
+                        badd += vec ? !q8k_close(ydp[i][r - r0], sd[i][r])
+                                    : std::memcmp(&ydp[i][r - r0], &sd[i][r], 4) != 0;
                     }
                 CHECK(bad == 0, "%s in %zu out %zu trial %d nt %d win [%d,%d): %d up values != the core's rows",
                       name, in, out, trial, nt, r0, r1, bad);
@@ -230,8 +246,8 @@ static void vs_core(uint32_t wt, const char* name, size_t in, size_t out) {
     }
 }
 
-// ---- every tier the CPU runs gives the scalar tier's bits (DS4's rule), and the default up()/down()
-// equal the scalar ones
+// ---- every tier the CPU runs gives the scalar tier's bits (DS4's rule) for MXFP4, and the Q8_K types
+// within q8k_close (see above), and the default up()/down() equal the scalar ones
 static void tier_identity(uint32_t wt, const char* name, size_t in, size_t out) {
     const std::vector<uint8_t> w = weights(wt, out + 2, in);
     std::vector<float> x(in);
@@ -253,14 +269,29 @@ static void tier_identity(uint32_t wt, const char* name, size_t in, size_t out) 
         float* yup[1] = {yu.data()};
         down_tier(t, wt, w.data(), in, out + 2, ap, dp, 1, ytp, 0, (int) out + 2);
         up_tier(t, wt, w.data(), in, out + 2, ap, dp, 1, yup, 16.0f, 0, (int) out + 2);
-        CHECK(std::memcmp(yt.data(), ys.data(), (out + 2) * 4) == 0, "%s: tier %s down == scalar", name,
-              tier_name(t));
-        CHECK(std::memcmp(yu.data(), yd.data(), (out + 2) * 4) == 0, "%s: tier %s up == scalar", name, tier_name(t));
+        if (t != kScalar && act_q8_K(wt)) {   // vector rows: within q8k_close of the scalar row
+            int bd = 0, bu = 0;
+            for (size_t r = 0; r < out + 2; ++r) {
+                bd += !q8k_close(yt[r], ys[r]);
+                bu += !q8k_close(yu[r], yd[r]);
+            }
+            CHECK(bd == 0, "%s: tier %s down within q8k_close of scalar (%d bad)", name, tier_name(t), bd);
+            CHECK(bu == 0, "%s: tier %s up within q8k_close of scalar (%d bad)", name, tier_name(t), bu);
+        } else {
+            CHECK(std::memcmp(yt.data(), ys.data(), (out + 2) * 4) == 0, "%s: tier %s down == scalar", name,
+                  tier_name(t));
+            CHECK(std::memcmp(yu.data(), yd.data(), (out + 2) * 4) == 0, "%s: tier %s up == scalar", name, tier_name(t));
+        }
     }
     std::vector<float> ydef(out + 2);
     float* ydefp[1] = {ydef.data()};
     down(wt, w.data(), in, out + 2, ap, dp, 1, ydefp, 0, (int) out + 2);
-    CHECK(std::memcmp(ydef.data(), ys.data(), (out + 2) * 4) == 0, "%s: the default tier's down == scalar's", name);
+    if (tier() != kScalar && act_q8_K(wt)) {
+        int bd = 0;
+        for (size_t r = 0; r < out + 2; ++r) bd += !q8k_close(ydef[r], ys[r]);
+        CHECK(bd == 0, "%s: the default tier's down within q8k_close of scalar's (%d bad)", name, bd);
+    } else
+        CHECK(std::memcmp(ydef.data(), ys.data(), (out + 2) * 4) == 0, "%s: the default tier's down == scalar's", name);
 }
 
 // ---- the guards
