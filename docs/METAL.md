@@ -270,3 +270,19 @@ cmake -S . -B build-metal -DMAYA_ENABLE_METAL=ON
 cmake --build build-metal -j
 ctest --test-dir build-metal          # the parity tests above (the 45-layer fixture needs Python with numpy)
 ```
+
+## Muse Glimmer on a Mac: the checklist
+
+A Mac run of Muse Glimmer (the setup's Mac path, PLAN-glimmer-setup-mac-142):
+
+1. **Setup:** `./saguaro.sh --setup --backend metal --model glimmer` on an Apple Silicon Mac (32 GB measured;
+   16 GB is warned and asked, never refused). The menu offers the catalog's six packs; the default INT4 Q4_K +
+   DFlash-2 drafter; the context menu stops at 262144 (the measured one).
+2. **Start:** the server starts `build-metal/saguaro-model` (the `MAYA_KERNELS_METAL` build) with the written
+   config; `./saguaro.sh` brings it up.
+3. **One answer:** one conversation answers a prompt (the measured M2 Max figures: prose 28.4, code 54.3,
+   reading 108 tokens/s; 17.4 of 17.8 GB of GPU memory used).
+4. **A picture request's refusal:** a request with a picture or video is refused with the plain line (no Metal
+   picture reader yet) - the text answer still works.
+5. **Update:** `./saguaro.sh --update` (a git pull, then a start) recompiles `saguaro-model` when the source
+   moved (`refresh_engine` through the model host's own build step), and leaves it alone when it did not.
