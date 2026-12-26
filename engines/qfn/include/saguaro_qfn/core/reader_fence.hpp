@@ -25,8 +25,9 @@
 // reader latches a live pointer the relief never waited for.
 //
 // Nesting: a thread inside a mark that enters again gets an empty (no-op) mark - the outer mark's window
-// covers the nested one (same thread, so the outer's exit is after the nested read).  A mark must not be
-// moved to another thread and destroyed there: the issuing thread's nesting state lives in its thread_local.
+// covers the nested one (same thread, so the outer's exit is after the nested read).  Nesting is read off
+// the slot's depth (overflow: the issuing thread's overflow count, reached through the Mark), so a Mark
+// moved across threads still clears the issuing thread's state on release.
 //
 // The instance is process-wide (reader_fence::global()): the relief of any FileExpertSource waits on it, and
 // a reader of one source is waited on by another's relief - conservative, and the engine runs one source per
@@ -55,6 +56,10 @@ public:
     // take-back) are far below it; the bound exists so the slot table never wraps onto a live slot.
     static constexpr int kSlots = 256;
 
+private:
+    struct ThreadState;   // defined below; a Mark holds a pointer to its issuing thread's state
+public:
+
     // The reader's RAII mark: held from the latch (or the window's start) to the last touch of the bytes.
     class Mark {
     public:
@@ -63,10 +68,12 @@ public:
         Mark(const Mark&) = delete;
         Mark& operator=(const Mark&) = delete;
         Mark(Mark&& o) noexcept
-            : f_(o.f_), slot_(o.slot_), held_(o.held_) {
+            : f_(o.f_), slot_(o.slot_), held_(o.held_), ts_(o.ts_), overflow_(o.overflow_) {
             o.f_ = nullptr;
             o.slot_ = -1;
             o.held_ = false;
+            o.ts_ = nullptr;
+            o.overflow_ = false;
         }
         Mark& operator=(Mark&& o) noexcept {
             if (this != &o) {
@@ -74,9 +81,13 @@ public:
                 f_ = o.f_;
                 slot_ = o.slot_;
                 held_ = o.held_;
+                ts_ = o.ts_;
+                overflow_ = o.overflow_;
                 o.f_ = nullptr;
                 o.slot_ = -1;
                 o.held_ = false;
+                o.ts_ = nullptr;
+                o.overflow_ = false;
             }
             return *this;
         }
@@ -84,18 +95,25 @@ public:
 
     private:
         friend class ReaderFence;
-        Mark(ReaderFence* f, int slot, bool held) : f_(f), slot_(slot), held_(held) {}
+        Mark(ReaderFence* f, int slot, bool held, ThreadState* ts, bool overflow)
+            : f_(f), slot_(slot), held_(held), ts_(ts), overflow_(overflow) {}
         void release() {
             if (!held_) return;
             held_ = false;
             if (f_ == nullptr) return;
             if (slot_ >= 0) f_->slots_[(size_t) slot_].depth.store(0, std::memory_order_release);
             else f_->overflow_.fetch_sub(1, std::memory_order_release);
-            f_->clear_nesting();
+            // Nesting state lives with the thread's slot depth / overflow count, reached through ts_ - never
+            // through the destroying thread's thread_local, so a Mark moved across threads clears the
+            // issuing thread's state, not the destroyer's (the old clear_nesting() bug)
+            if (overflow_ && ts_ != nullptr && ts_->overflow_depth > 0) --(ts_->overflow_depth);
+            ts_ = nullptr;
         }
         ReaderFence* f_ = nullptr;
         int slot_ = -1;   // -1: the overflow counter
         bool held_ = false;
+        ThreadState* ts_ = nullptr;
+        bool overflow_ = false;
     };
 
     // A stored-pointer / async-copy hold: unlike a Mark, it survives the acquiring thread and may be
@@ -154,21 +172,23 @@ public:
     // (see the protocol above): a thread_local slot, one epoch load, two stores to the thread's own line.
     Mark enter() {
         ThreadState& ts = tls();
-        if (ts.in_fence) return Mark();   // nested: the outer mark's window covers this one
         if (ts.slot < 0) ts.slot = acquire_slot();
-        const uint64_t e = epoch_.load(std::memory_order_acquire);
+        // Nested: the slot's depth (or the thread's overflow count) is still up - the outer mark's window
+        // covers this one, on whatever thread the outer Mark was issued from
         if (ts.slot >= 0 && ts.slot < kSlots) {
+            if (slots_[(size_t) ts.slot].depth.load(std::memory_order_acquire) != 0) return Mark();
+            const uint64_t e = epoch_.load(std::memory_order_acquire);
             Slot& s = slots_[(size_t) ts.slot];
             s.epoch.store(e, std::memory_order_relaxed);
             s.depth.store(1, std::memory_order_release);
             std::atomic_thread_fence(std::memory_order_seq_cst);   // (1)
-            ts.in_fence = true;
-            return Mark(this, ts.slot, true);
+            return Mark(this, ts.slot, true, &ts, false);
         }
+        if (ts.overflow_depth > 0) return Mark();
         overflow_.fetch_add(1, std::memory_order_release);
         std::atomic_thread_fence(std::memory_order_seq_cst);   // (1)
-        ts.in_fence = true;
-        return Mark(this, -1, true);
+        ++ts.overflow_depth;
+        return Mark(this, -1, true, &ts, true);
     }
 
     // The give-way's side, after phase 1's offset flips: open a new epoch and answer it.  Readers that enter
@@ -184,6 +204,8 @@ public:
         const auto limit = std::chrono::milliseconds(timeout_ms);
         for (;;) {
             std::atomic_thread_fence(std::memory_order_seq_cst);   // (2)
+            // Any non-zero overflow counter counts as busy regardless of epoch: post-flip overflow
+            // readers needlessly stall the wait (conservative, correct - the counter carries no epoch)
             bool busy = overflow_.load(std::memory_order_acquire) != 0;
             {   // async holds started before `epoch` (stored pointers, async H2D): the discard waits for
                 // their device copies to land, not just for the issuing call to return
@@ -214,7 +236,7 @@ private:
     struct ThreadState {
         ReaderFence* fence = nullptr;
         int slot = -1;
-        bool in_fence = false;
+        int overflow_depth = 0;   // overflow marks currently held by this thread (slot marks nest on depth)
         ~ThreadState() {
             if (fence != nullptr && slot >= 0 && slot < kSlots) fence->retire_slot(slot);
         }
@@ -240,8 +262,6 @@ private:
         std::lock_guard<std::mutex> lk(slot_mu_);
         free_slots_.push_back(i);
     }
-
-    void clear_nesting() { tls().in_fence = false; }
 
     void release_async(uint64_t epoch) {
         std::lock_guard<std::mutex> lk(async_mu_);
