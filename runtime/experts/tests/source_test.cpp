@@ -1,7 +1,9 @@
 // runtime/experts/tests/source_test.cpp - the RAM store and the drive behind one ExpertSource, on made-up experts in two
 // small files: the bytes from every tier, what the ledger says, and what happens when a file is short, the memory is not
 // there, a pin is refused, a reader is slow or the model stops in the middle.  No GPU.
+#include "saguaro/experts/ram_evictable.hpp"
 #include "saguaro/experts/tiered_source.hpp"
+#include "saguaro/experts/upload_ring.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -388,6 +390,41 @@ static void swaps(const ExpertLayout& x) {
     }
 }
 
+// a copy to a card keeps its source until it has landed: the broker's give-way waits for it
+static void copy_beside_give(const ExpertLayout& x) {
+    Rig g;
+    TieredSource s(x, g.hm);
+    std::string err;
+    FileOptions f;
+    f.cache_bytes = 4 * x.max_blob() + 4 * kPage;
+    RamOptions r;
+    r.budget = 1ull << 30;
+    r.quiet_ms = 30;
+    CHECK(s.open(all_ranked(), f, r, err));
+    RamEvictable ram(s);
+    CHECK(ram.rank() == 5 && ram.owner() == mem::Owner::experts);
+    CHECK(ram.releasable(mem::Where::host_pageable, -1) == s.ram().bytes() && ram.releasable(mem::Where::device, 0) == 0);
+    bool there = false;
+    const CopyDone done = [&](CopyToken) { return there; };
+    UploadOptions o;
+    o.slots = 2, o.slot_bytes = x.max_blob();
+    UploadRing ring(x.geometry(), o);
+    const int32_t e = (int32_t) kExperts - 1;
+    const int v = ring.request(1, e, true, done);
+    Batch b;
+    CHECK(v >= 0 && s.acquire(1, &e, 1, b, err));
+    const uint8_t* p = b.blobs[0].p;
+    ring.issued(v, std::move(b), 1);
+    CHECK(ram.release(mem::Where::host_pageable, -1, 1, mem::QuietPoint::decode_step_end) == 0);
+    CHECK(right(x, 1, e, p));   // the card still reads it
+    there = true;
+    ring.settle(done);
+    CHECK(ram.release(mem::Where::host_pageable, -1, 1, mem::QuietPoint::decode_step_end) > 0);
+    CHECK(ring.take(1, e, done) == v);   // and the card's own copy is served
+    ram.offer(mem::Where::host_pageable, -1, 1u << 30);
+    CHECK(s.ram().count() == kLayers * kExperts);
+}
+
 // readers beside give-ways, take-backs and swaps: no reader ever sees another expert's bytes or an empty page
 static void busy(const ExpertLayout& x) {
     Rig g;
@@ -448,6 +485,7 @@ int main() {
     stops(x);
     give_and_take(x);
     swaps(x);
+    copy_beside_give(x);
     busy(x);
     std::filesystem::remove_all(dir);
     std::printf("experts_source_test: %d checks, %d failed\n", g_checks, g_bad);

@@ -427,7 +427,8 @@ target_link_libraries(saguaro_experts_residency PUBLIC maya_warnings)
 # ExpertSource, the upload ring's bookkeeping and the CPU lane's split.  Host code, no device call.  Only host_mem.cpp
 # sees the QFN engine's headers (its NUMA mappings and address ranges), as saguaro_artifact's gguf_source.cpp does.
 add_library(saguaro_experts_tier STATIC runtime/experts/src/source.cpp runtime/experts/src/ram_store.cpp
-  runtime/experts/src/file_tier.cpp runtime/experts/src/host_mem.cpp engines/qfn/src/platform/numa.cpp)
+  runtime/experts/src/file_tier.cpp runtime/experts/src/host_mem.cpp runtime/experts/src/upload_ring.cpp
+  runtime/experts/src/cpu_lane.cpp engines/qfn/src/platform/numa.cpp)
 target_include_directories(saguaro_experts_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/include
   ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_include_directories(saguaro_experts_tier PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/engines/qfn/include)
@@ -1086,6 +1087,11 @@ if(MAYA_BUILD_TESTS)
     EXPERTS_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}/experts_source_test_files")
   add_test(NAME experts_source_test COMMAND experts_source_test)
   set_tests_properties(experts_source_test PROPERTIES TIMEOUT 120)
+  # the upload ring, the stream ring, the CPU lane's plan and its row split, against copies the test lands itself
+  add_executable(experts_ring_lane_test runtime/experts/tests/ring_lane_test.cpp)
+  target_link_libraries(experts_ring_lane_test PRIVATE saguaro_experts_tier)
+  add_test(NAME experts_ring_lane_test COMMAND experts_ring_lane_test)
+  set_tests_properties(experts_ring_lane_test PROPERTIES TIMEOUT 60)
 endif()
 # maya-ds4's Engram reader: a batch read ahead (a prompt's next part's rows) waits behind the others, every read the
 # file's bytes (src/ds4/ds4_engram_io.hpp; a file in the temp folder, host code only)
