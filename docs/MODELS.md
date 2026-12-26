@@ -512,9 +512,9 @@ offered.
 Mistral 5's mixture-of-experts family - **Nano** (95.2 B parameters, 6.7 B active a token) is what the setup offers;
 **Flash** (422 B, 24 B active) is not offered in this release, no measured run of it on Saguaro's engine yet.  It
 runs on Saguaro's model host, `saguaro-model`, on NVIDIA from Pascal (compute capability 6.1, a Tesla P40) and newer
-and on AMD (ROCm); there is no Mac version.  Text only in this release - the model host serves no pictures - and an
-extra model: no PC's default moves to it.
-Speed figures for the release are not published yet.  Its context menu: 32768 to 1048576 tokens - up to the trained 1 M, the
+and on AMD (ROCm); there is no Mac version.  Text only as the setup installs it - pictures need a picture file
+added by hand, and the reader runs on the CPU - and an extra model: no PC's default moves to it.
+Early speeds, on 4x Tesla T4: about 22 tokens/s with MXFP4, 8 with Q2_K.  Its context menu: 32768 to 1048576 tokens - up to the trained 1 M, the
 K/V int8 at every context.  What it is, the files and the figures: [its page](models/nemochonk.md).
 
 ## Muse Glimmer 1.5 30B

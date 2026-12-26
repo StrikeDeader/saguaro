@@ -62,8 +62,15 @@ between the two cards of a pair. On one card too small for the whole model, part
 is slower.
 
 `"copies"` in the model's config starts one engine for each group of cards, all behind one server. With
-`"copies": [[0, 1], [2, 3]]` each pair of cards holds the whole model, and each chat stays with the copy that holds it.
-It is off without the key.
+`"copies": [[0, 1], [2, 3]]` each pair of cards holds the whole model. A chat goes to the copy that can answer it
+fastest, and stays there unless another copy would be clearly faster. It is off without the key.
+
+The setup answers **two chats at once** on each copy. Raise `"parallel"` in the model's config for more.
+
+## Saved conversations
+
+As the setup installs it, saved conversations are kept in RAM only: up to 64 of them, and they are lost when the
+server stops. To keep them on disk, add `"session_dir": "path/to/the/folder"` to the model's config.
 
 ## Thinking and sampling
 
@@ -71,7 +78,10 @@ It is off without the key.
   thinking gives low.
 - **Long thinking counts against the token limit.** With a small `max_tokens` the thinking can use all of it, and the
   answer comes back empty with the finish reason `length`. In our tests a simple look-up took 1,000 to 3,000 tokens of
-  thinking, and a puzzle-like one more than 6,000. Leave room for that in `max_tokens`.
+  thinking, and a puzzle-like one more than 6,000. The model has no thinking limit by default, so ask for at least
+  **16,384 tokens in `max_tokens`** - room for the thinking and the answer. If a client cannot ask for that, set the
+  model's `thinking_budget` in its config to 8,192 instead, which stops the thinking there and leaves the rest for
+  the answer.
 - **Sampling defaults** (the model's own): temperature 1.0, top_p 0.95, top_k 64.
 - **Tool calls** work through the OpenAI- and Anthropic-compatible APIs, as for the other models.
 
@@ -81,3 +91,4 @@ It is off without the key.
 - The setup on a Mac (see above).
 - Turbo.
 - `logit_bias`: a request that sets it is refused with a message.
+- `logprobs`: a request that asks for them gets the answer without them, and no error.
