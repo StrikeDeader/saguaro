@@ -953,6 +953,11 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     if (memory->device_backed() && !memory->unified()) sc.card_floor = 128u << 20;
     // the conversations held in host RAM (parked + host tiers) within the plan's host room (F8)
     if (hp.per_card && memory->device_backed() && mp.host_capacity > 0) sc.keep_bytes = mp.host_capacity;
+    if (const char* v = std::getenv("SAGUARO_HOST_RECENT_S"); v && v[0] == '1') {
+        sc.recent_split = true;
+        std::fprintf(stderr, "[host] SAGUARO_HOST_RECENT_S is on: a chat idle longer than %.0f s parks before "
+                             "one used within it (least recently used first in each group)\n", sc.recent_s);
+    }
     // book as used (QFN's give-way against its resident budget): each card's state budget is what the plan left past
     // its must and the cache at load; a growth past it makes the family's cache give way (the budget grows by what
     // it gave), and at a quiet point a budget the conversations no longer fill is taken back (HostConfig::on_quiet).
