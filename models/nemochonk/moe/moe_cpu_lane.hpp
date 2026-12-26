@@ -40,6 +40,12 @@ constexpr int kMaxN = 8;   // activations a call takes (DS4's rows_n cap)
 bool tier_ok(int t);
 const char* tier_name(int t);
 int tier();   // the default: the highest tier this CPU runs (deterministic order avx512 > avx2 > avx1)
+// the Q8_K vector tier rows_tier() will actually run for (requested, wt, contraction): the highest
+// tier <= requested whose QFN ISA set this CPU has and which has a kernel for the type, else kScalar
+// (Q3_K, NEMOCHONK_LANE_VECTOR=0, a type/tier without a kernel, kq128's in > 8192 fall-through).
+// The MXFP4 tiers use tier_ok() instead; tests gate the q8k_close relaxation on this, not on
+// tier() != kScalar, so a scalar fall-through stays bit-for-bit.
+int vector_tier_for(int requested, uint32_t wt, size_t in);
 
 // y[i][r - r0] for rows [r0, r1) (0 <= r0 <= r1 <= out) and activations i < nt (1 <= nt <= kMaxN).  wt
 // one of the lane's expert types (MXFP4 / Q2_K / IQ3_S; the core's own types - F32 / F16 / BF16 / Q8_0 -

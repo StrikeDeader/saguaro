@@ -272,16 +272,8 @@ bool avx1_vec(uint32_t wt) {
     return wt == 10 || wt == 13 || wt == 16 || wt == 17 || wt == 18 || wt == 19 || wt == 21 || wt == 22 || wt == 23;
 }
 bool kq128_vec(uint32_t wt, size_t in) { return kq256_vec(wt) && in > 0 && in <= 256 * 32; }
-int vector_tier_for(int requested, uint32_t wt, size_t in) {
-    if (!vector_on()) return kScalar;
-    for (int t = requested; t >= kAvx1; --t) {
-        if (!vector_tier_ok(t)) continue;   // the QFN ISA set, not the MXFP4 tier_ok() gate
-        if (t == kAvx512 && iq512_vec(wt)) return t;
-        if (t == kAvx2 && (iq256_vec(wt) || kq256_vec(wt))) return t;
-        if (t == kAvx1 && (avx1_vec(wt) || kq128_vec(wt, in))) return t;
-    }
-    return kScalar;
-}
+// vector_tier_for() itself is defined at lane scope below (the public declaration in the header):
+// it reads the helpers above through the anonymous namespace.
 // the vector rows for one call: the activations packed once into block_q8_K blocks, the QFN rows, then the
 // relu^2 clamp in the scalar path's order.  QFN's iq / kq rows write out[t][r] for the absolute row r
 // (a full `out`-row buffer); the AVX1 include writes out[t][r - r0] (window-relative, y itself)
@@ -339,8 +331,6 @@ bool vector_rows(int t, uint32_t wt, const uint8_t* wrow, size_t in, size_t out,
             for (int r = r0; r < r1; ++r) relu2_one(y[i][r - r0], &y[i][r - r0], clamp);
     return true;
 }
-#else
-int vector_tier_for(int, uint32_t, size_t) { return kScalar; }
 #endif
 
 void guard(int t, uint32_t wt, size_t in, size_t out, int nt, int r0, int r1) {
@@ -395,6 +385,21 @@ void rows_tier(int t, uint32_t wt, const uint8_t* wrow, size_t in, size_t out, c
 }
 
 }  // namespace
+
+#if defined(NL_VECTOR)
+int vector_tier_for(int requested, uint32_t wt, size_t in) {
+    if (!vector_on()) return kScalar;
+    for (int t = requested; t >= kAvx1; --t) {
+        if (!vector_tier_ok(t)) continue;   // the QFN ISA set, not the MXFP4 tier_ok() gate
+        if (t == kAvx512 && iq512_vec(wt)) return t;
+        if (t == kAvx2 && (iq256_vec(wt) || kq256_vec(wt))) return t;
+        if (t == kAvx1 && (avx1_vec(wt) || kq128_vec(wt, in))) return t;
+    }
+    return kScalar;
+}
+#else
+int vector_tier_for(int, uint32_t, size_t) { return kScalar; }
+#endif
 
 bool tier_ok(int t) {
     switch (t) {

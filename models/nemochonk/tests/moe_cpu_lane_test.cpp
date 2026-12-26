@@ -174,9 +174,10 @@ static bool q8k_close(float got, float want) {
     return std::fabs(got - want) <= 2e-3f * std::max(1.0f, std::fabs(want));
 }
 
-// ---- the lane against the core, bit for bit (MXFP4, and the Q8_K types on the scalar tier / Q3_K), and
-// within q8k_close on the vector tiers: one geometry, 1..8 activations, row windows, up and the
-// down over the up's own outputs (the chain's real input: the down is square, `out` rows of `out`
+// ---- the lane against the core, bit for bit (MXFP4, and the Q8_K types where no vector row runs -
+// the scalar tier, Q3_K, any fall-through), and within q8k_close where a vector row runs: one
+// geometry, 1..8 activations, row windows, up and the down over the up's own outputs (the chain's
+// real input: the down is square, `out` rows of `out`
 // values, so its contraction is the up's output).  The core quantises each input itself; the lane
 // consumes act_quant's codes and scales - the same function, so the same numbers.
 static void vs_core(uint32_t wt, const char* name, size_t in, size_t out) {
@@ -230,14 +231,18 @@ static void vs_core(uint32_t wt, const char* name, size_t in, size_t out) {
         }
         up_tier(tier(), wt, wu.data(), in, out, ap, dp, nt, yup, clamp, r0, r1);
         down_tier(tier(), wt, wd.data(), out, out, apd, dpd, nt, ydp, r0, r1);
-                const bool vec = act_q8_K(wt) && tier() != kScalar;   // vector rows: q8k_close, not bits
+                // q8k_close only where a vector row actually runs: the tier selected for the
+                // type at this contraction (up: in, down: out) - Q3_K and any fall-through to
+                // the scalar row stay bit-for-bit, even on a non-scalar default tier
+                const bool vec_up = vector_tier_for(tier(), wt, in) != kScalar;
+                const bool vec_down = vector_tier_for(tier(), wt, out) != kScalar;
                 int bad = 0, badd = 0;
                 for (int i = 0; i < nt; ++i)
                     for (int r = r0; r < r1; ++r) {
-                        bad += vec ? !q8k_close(yup[i][r - r0], au[i][r])
-                                   : std::memcmp(&yup[i][r - r0], &au[i][r], 4) != 0;
-                        badd += vec ? !q8k_close(ydp[i][r - r0], sd[i][r])
-                                    : std::memcmp(&ydp[i][r - r0], &sd[i][r], 4) != 0;
+                        bad += vec_up ? !q8k_close(yup[i][r - r0], au[i][r])
+                                      : std::memcmp(&yup[i][r - r0], &au[i][r], 4) != 0;
+                        badd += vec_down ? !q8k_close(ydp[i][r - r0], sd[i][r])
+                                         : std::memcmp(&ydp[i][r - r0], &sd[i][r], 4) != 0;
                     }
                 CHECK(bad == 0, "%s in %zu out %zu trial %d nt %d win [%d,%d): %d up values != the core's rows",
                       name, in, out, trial, nt, r0, r1, bad);
@@ -271,7 +276,7 @@ static void tier_identity(uint32_t wt, const char* name, size_t in, size_t out) 
         float* yup[1] = {yu.data()};
         down_tier(t, wt, w.data(), in, out + 2, ap, dp, 1, ytp, 0, (int) out + 2);
         up_tier(t, wt, w.data(), in, out + 2, ap, dp, 1, yup, 16.0f, 0, (int) out + 2);
-        if (t != kScalar && act_q8_K(wt)) {   // vector rows: within q8k_close of the scalar row
+        if (vector_tier_for(t, wt, in) != kScalar) {   // a vector row runs for this tier/type: q8k_close
             int bd = 0, bu = 0;
             for (size_t r = 0; r < out + 2; ++r) {
                 bd += !q8k_close(yt[r], ys[r]);
@@ -288,7 +293,7 @@ static void tier_identity(uint32_t wt, const char* name, size_t in, size_t out) 
     std::vector<float> ydef(out + 2);
     float* ydefp[1] = {ydef.data()};
     down(wt, w.data(), in, out + 2, ap, dp, 1, ydefp, 0, (int) out + 2);
-    if (tier() != kScalar && act_q8_K(wt)) {
+    if (vector_tier_for(tier(), wt, in) != kScalar) {
         int bd = 0;
         for (size_t r = 0; r < out + 2; ++r) bd += !q8k_close(ydef[r], ys[r]);
         CHECK(bd == 0, "%s: the default tier's down within q8k_close of scalar's (%d bad)", name, bd);
@@ -319,7 +324,7 @@ static void unaligned(uint32_t wt, const char* name) {
         float* y0p[1] = {y0.data() + 1};
         down_tier(t, wt, wu, in, out, ap, dp, 1, yvp, 1, (int) out - 1);
         down_tier(kScalar, wt, wu, in, out, ap, dp, 1, y0p, 1, (int) out - 1);
-        const bool vec = t != kScalar && act_q8_K(wt);
+        const bool vec = vector_tier_for(t, wt, in) != kScalar;   // scalar fall-throughs stay bit-for-bit
         int bad = 0;
         for (size_t r = 0; r < out - 2; ++r)
             bad += vec ? !q8k_close(yv[1 + r], y0[1 + r]) : std::memcmp(&yv[1 + r], &y0[1 + r], 4) != 0;
