@@ -516,7 +516,7 @@ private:
 };
 
 // DS4_MODULE_WARM=1 (lazy module loading): every kernel this binary registered loaded on the current device now, the
-// names holding a DS4_MODULE_WARM_SKIP substring left lazy; {loaded, failed}.  Defined in ds4_main.cpp
+// names holding a DS4_MODULE_WARM_SKIP substring left lazy; {loaded, failed}.  Defined in ds4_module_warm.cpp
 bool module_warm_on();
 std::pair<int, int> module_warm_current();
 

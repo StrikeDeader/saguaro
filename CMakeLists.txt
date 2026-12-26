@@ -1542,7 +1542,7 @@ int main() {
     add_executable(maya-ds4 src/ds4/ds4_main.cpp src/ds4/ds4_model.cu src/ds4/ds4_kernels.cu src/ds4/ds4_vision.cu
                               src/ds4/ds4_gguf.cu src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp
                               src/ds4/ds4_lt.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_packinfo.cpp
-                              src/ds4/ds4_arch_defaults.cpp
+                              src/ds4/ds4_arch_defaults.cpp src/ds4/ds4_module_warm.cpp
                               # (fix pass 3, the review's item 5: the elastic pool's VMM calls are the runtime's -
                               # the pool holds a saguaro::mem::Backend* and calls the family (MANAGER RULING 12-21
                               # Q3); CudaBackend's implementation (the one source of the CUDA driver-entry and the
