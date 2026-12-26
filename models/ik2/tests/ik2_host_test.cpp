@@ -1,0 +1,138 @@
+// models/ik2/tests/ik2_host_test.cpp - the family over the synthetic model (tests/ik2_synth_model.hpp): the geometry, the
+// declared parts against the engine's sizes, the visits' addresses inside the parts, the placement, the refusals. No GPU.
+#include "../../../tests/ik2_synth_model.hpp"
+#include "ik2/ik2_model.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <set>
+
+using namespace saguaro::model;
+namespace fam = saguaro::model::ik2;
+
+static int g_fail = 0, g_checks = 0;
+static void expect(bool ok, const char* what) {
+    ++g_checks;
+    if (!ok) ++g_fail, std::printf("FAIL: %s\n", what);
+}
+static bool has(const std::string& s, const char* what) { return s.find(what) != std::string::npos; }
+
+// every visit's rows and histories inside its part, none overlapping, all of the part used
+static void check_views(const fam::Geometry& g, const ModelSpec& s, int tp, int64_t ctx, int64_t cells) {
+    std::vector<std::vector<uint8_t>> mem;
+    std::vector<PartView> pv;
+    for (const StatePart& p : s.state) {
+        mem.emplace_back((size_t) (p.fixed_bytes + p.bytes_per_cell * (uint64_t) cells));
+        PartView v;
+        v.vram = {mem.back().data(), mem.back().size(), p.bytes_per_cell ? cells : 0, p.dev};
+        pv.push_back(v);
+    }
+    std::string err;
+    KvView kv{pv};
+    const auto st = fam::visit_states(g, tp, ctx, kv, cells, err);
+    expect(st.size() == (size_t) g.c.n_visit * tp, "a visit state per member and visit");
+    if (st.size() != (size_t) g.c.n_visit * tp) return;
+    const size_t KD = (size_t) (g.c.KV / tp) * g.c.D, row = KD * (size_t) fam::kv_value_bytes();
+    for (int m = 0; m < tp; ++m) {
+        std::set<std::pair<uint8_t*, size_t>> spans;
+        size_t total = 0, part_bytes = 0;
+        int full = 0;
+        for (int i = 0; i < fam::kPartsPerMember; ++i) part_bytes += mem[(size_t) (m * fam::kPartsPerMember + i)].size();
+        const StatePart& kp = s.state[(size_t) (m * fam::kPartsPerMember)];
+        uint8_t* base = mem[(size_t) (m * fam::kPartsPerMember)].data();
+        for (int v = 0; v < g.c.n_visit; ++v) {
+            const auto& x = st[(size_t) (m * g.c.n_visit + v)];
+            if (!g.sliding(v)) {   // the runtime's rule: run b at b x cells x bytes_per_cell / blocks
+                const size_t run = (size_t) cells * (kp.bytes_per_cell / (uint64_t) kp.blocks);
+                expect(x.k == base + (size_t) (2 * full) * run && x.v == base + (size_t) (2 * full + 1) * run, "a full visit's runs");
+                expect(x.cap == cells, "a full visit's positions");
+                ++full;
+            } else expect(x.cap == fam::ring_rows(g, ctx), "a sliding visit's ring");
+            const std::pair<void*, size_t> a[] = {{x.k, x.cap * row}, {x.v, x.cap * row}, {x.h_k, 12 * KD}, {x.h_v, 12 * KD},
+                                                  {x.h_attn, 12 * (size_t) g.c.C}, {x.h_mlp, 12 * (size_t) g.c.C}};
+            for (const auto& [p, n] : a) spans.insert({(uint8_t*) p, n}), total += n;
+        }
+        expect(spans.size() == (size_t) g.c.n_visit * 6 && total == part_bytes, "the visits use every byte of the parts");
+        bool apart = true;
+        const uint8_t* end = nullptr;
+        for (const auto& [p, n] : spans) apart = apart && (!end || p >= end), end = p + n;
+        expect(apart, "no two pieces overlap");
+    }
+    expect(fam::visit_states(g, tp, ctx, kv, cells + 1, err).empty() && has(err, "positions"), "a call past the region is refused");
+    pv[0].split = 1;
+    expect(fam::visit_states(g, tp, ctx, KvView{pv}, 1, err).empty() && has(err, "host memory"), "host rows are refused");
+    pv[0].split = 0, pv.back().vram.dev = 7;
+    expect(fam::visit_states(g, tp, ctx, KvView{pv}, 1, err).empty() && has(err, "card"), "a part on another card is refused");
+}
+
+int main() {
+    ::unsetenv("SAGUARO_IK2_KV");
+    std::string err;
+    const std::string path = (std::filesystem::temp_directory_path() / ("ik2_host_test_" + std::to_string((long) ::getpid()) + ".gguf")).string();
+    ik2_synth::write_model(path, err);
+    expect(err.empty(), "the synthetic model is written");
+    fam::Geometry g;
+    expect(fam::read_geometry(path, g, err), err.c_str());
+    expect(g.c.n_layer == 4 && g.c.n_visit == 6 && g.c.n_pass == 2, "4 layers, 6 visits");
+    expect(g.visit_layer == std::vector<int>({0, 1, 2, 3, 2, 3}), "the core's layers twice");
+    expect(g.n_full == 3 && g.n_slide == 3, "3 full and 3 sliding visits");
+    // the experts: layers 0-2 NVFP4 (36 bytes a 64), layer 3 Q8_0 (34 a 32); 3 x (2 F C + C F) values a layer
+    const uint64_t vals = 3 * 3 * 64 * 64;
+    expect(g.expert_bytes == 3 * (vals / 64 * 36) + vals / 32 * 34, "the experts' bytes");
+
+    ModelConfig cfg;
+    cfg.pack = path, cfg.max_context = 4096, cfg.devices = {0};
+    fam::register_ik2();
+    const Family* f = find_family("ik2");
+    expect(f != nullptr, "registered");
+    ModelSpec s = f->describe(cfg);
+    expect(s.info.family == "ik2" && s.info.vocab == 64 && s.info.layers == 4, "the identity");
+    expect(s.state.size() == 3 && s.placement && s.placement->devices.size() == 1, "one card: three parts");
+    expect(s.state[0].bytes_per_cell == 2 * 3 * 32 * 2 && s.state[0].blocks == 6, "kv_global: FP16 K and V of 3 visits");
+    expect(s.state[1].fixed_bytes == 2ull * 3 * (16 + 2048) * 32 * 2, "kv_ring: window + chunk rows of 3 visits");
+    expect(s.state[2].fixed_bytes == 6ull * 3 * (2 * 32 + 2 * 64) * 4, "conv_hist: every visit's four histories");
+    expect(s.placement->devices[0].weight_bytes == g.dense_bytes + g.expert_bytes, "the card holds the whole model");
+    expect(s.placement->logits_dev == 0 && s.caps.drafts.empty() && !s.caps.images && !s.caps.kv_host_tier, "nothing unfinished is declared");
+    check_views(g, s, 1, 4096, 100);
+
+    ::setenv("SAGUARO_IK2_KV", "fp8", 1);
+    ModelSpec s8 = f->describe(cfg);
+    expect(s8.state[0].bytes_per_cell * 2 == s.state[0].bytes_per_cell, "FP8 K/V is half");
+    check_views(g, s8, 1, 4096, 64);
+    ::setenv("SAGUARO_IK2_KV", "q4", 1);
+    expect(f->describe(cfg).placement->devices.empty(), "q4 K/V is not placed");
+    ::unsetenv("SAGUARO_IK2_KV");
+
+    // the pair: the synthetic heads (4 x 16) do not split in whole 128-value rows, as the engine refuses; wider heads do
+    cfg.devices = {0, 1};
+    ModelSpec s2 = f->describe(cfg);
+    expect(s2.placement->devices.empty() && has(s2.placement->notes.at(0), "do not divide"), "a pair the heads do not split over");
+    fam::Geometry g2 = g;
+    g2.c.H = 16;
+    s2 = fam::describe(g2, cfg);
+    expect(s2.placement->layout == "tp2" && s2.placement->devices.size() == 2 && s2.state.size() == 6, "the pair: three parts a card");
+    expect(s2.state[3].dev == 1 && s2.state[3].bytes_per_cell * 2 == s.state[0].bytes_per_cell, "half the K/V heads a card");
+    expect(s2.placement->devices[1].weight_bytes == g.dense_bytes + g.expert_bytes / 2, "half the experts a card");
+    check_views(g2, s2, 2, 4096, 100);
+    cfg.layout = "layer-split";
+    expect(f->describe(cfg).placement->layout == "none", "an unknown layout is refused");
+    cfg.layout.clear(), cfg.devices = {1};
+    expect(has(f->describe(cfg).placement->notes.at(0), "VISIBLE"), "a card past the first: by the visible-devices setting");
+    cfg.devices = {0}, cfg.parallel = 2;
+    expect(has(f->factory(cfg)->bind({}).message, "--parallel 1"), "two chats are refused by name");
+    cfg.parallel = 1;
+
+    auto m = f->factory(cfg);
+    ReadCtx rc;
+    const int32_t t = 1;
+    expect(has(m->prefill(SeqView{}, {&t, 1}, rc).message, "not bound"), "a read before bind is refused");
+#ifndef IK2_MODEL_ENGINE
+    expect(has(m->bind({}).message, "no Inkling 2 kernels"), "a CPU build refuses to bind");
+#endif
+    cfg.pack = path + ".none";
+    expect(f->describe(cfg).state.empty() && !f->factory(cfg)->bind({}).ok, "a missing file: the empty spec, bind names it");
+    std::filesystem::remove(path);
+    std::printf("ik2_host_test: %d checks, %d failed\n", g_checks, g_fail);
+    return g_fail ? 1 : 0;
+}

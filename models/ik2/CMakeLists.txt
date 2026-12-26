@@ -1,0 +1,19 @@
+# models/ik2/CMakeLists.txt - Inkling 2 on the model host (docs/design/IK2-ON-HOST.md): the declaration and the Model
+# over today's engine. ik2_engine (the root CMakeLists, CUDA and HIP builds) is src/ik2's engine built as a library;
+# without it the family declares and plans, and bind() refuses.
+add_library(ik2_model STATIC ik2_model.cpp ik2_state.cpp)
+target_include_directories(ik2_model PUBLIC ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
+                                            ${PROJECT_SOURCE_DIR}/runtime/mem/include ${PROJECT_SOURCE_DIR}/runtime/exec/include
+                                            ${PROJECT_SOURCE_DIR}/runtime/sample/include)
+target_link_libraries(ik2_model PUBLIC saguaro_artifact PRIVATE maya_warnings)
+if(TARGET ik2_engine)
+  target_compile_definitions(ik2_model PUBLIC IK2_MODEL_ENGINE=1)
+  target_link_libraries(ik2_model PUBLIC ik2_engine)
+endif()
+
+if(MAYA_BUILD_TESTS AND NOT WIN32)
+  # the geometry, the parts, the visits' addresses, the placement and the refusals over a synthetic GGUF: no GPU
+  add_executable(ik2_host_test tests/ik2_host_test.cpp)
+  target_link_libraries(ik2_host_test PRIVATE ik2_model maya_warnings)
+  add_test(NAME ik2_host_test COMMAND ik2_host_test)
+endif()
