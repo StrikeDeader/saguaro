@@ -645,6 +645,61 @@ int main() {
                   "env: SAGUARO_TURN_SAVE_MIN_TOKENS=3200 refuses the shorter turn");
         }
     }
+    {   // #49 reproduction (pre-merge, on the code as it stands): a turn that rewrites part of what the file
+        // holds is dropped, the next turn only adds.  The keep mask is computed exactly as turn_capture does
+        // (generate.cpp: `lim` from the last capture's tokens, `dirty` since it, and the landed save when
+        // gapped; then ids equality against the last CAPTURE, not against the file).  After the dropped
+        // capture, dirty and the ids describe that capture, so a rewrite below the landed save is not
+        // captured again and the file keeps the old reply's K/V under the new tokens.
+        unsetenv("SAGUARO_TURN_SAVE_MIN_TOKENS"); unsetenv("SAGUARO_TURN_SAVE_DELAY_S"); unsetenv("SAGUARO_WRITE_BUDGET_GIB");
+        SessionDir::Options o49 = so;
+        o49.dir = (dir / "pr49-repro").string();
+        o49.turn_save_delay = std::chrono::seconds(60);
+        fs::create_directories(o49.dir);
+        SessionDir sd(o49);
+        sd.open();
+        Live live49;
+        auto tr49 = std::make_shared<SessionTurnTrack>();
+        std::vector<int32_t> cap_ids;   // TurnHold::ids: the last capture's tokens
+        int64_t cap_tokens = -1, dirty = INT64_MAX;   // TurnHold::tokens, ::dirty
+        auto begin49 = [&](int64_t at) { dirty = std::min(dirty, at); };
+        auto keep49 = [&](const std::vector<int32_t>& next) {
+            int64_t lim = std::min<int64_t>({cap_tokens, dirty, (int64_t) cap_ids.size(), (int64_t) next.size()});
+            const int64_t landed = tr49->saved_tokens.load();
+            if (tr49->gapped.load() && landed < cap_tokens) {
+                if (landed < 0) return (int64_t) 0;
+                lim = std::min(lim, landed);
+            }
+            int64_t same = 0;
+            while (same < lim && cap_ids[(size_t) same] == next[(size_t) same]) ++same;
+            return same;
+        };
+        auto queue49 = [&](size_t unchanged, uint64_t n, bool rebase) {
+            SessionTurnJob j;
+            j.turn = live49.capture(unchanged); j.track = tr49; j.seq = n; j.base_seq = n - 1;
+            j.rebased = rebase; j.label = "main";
+            sd.write_turn(std::move(j));
+            cap_ids = live49.s.live.ids; cap_tokens = (int64_t) cap_ids.size(); dirty = INT64_MAX;
+        };
+        live49.turn(0, 3000, 11);
+        queue49(0, 1, false);
+        sd.flush();
+        check(sd.files() == 1 && tr49->saved_tokens.load() == 3000, "pr49 repro: first turn landed");
+        begin49(2000);   // the client sent the reply back in other words
+        live49.turn(2000, 3400, 12);
+        queue49((size_t) keep49(live49.s.live.ids), 2, false);
+        sd.cancel_turn(tr49.get(), "went on", true);   // the write-behind delta is dropped
+        check(tr49->gapped.load() && tr49->saved_tokens.load() == 3000, "pr49 repro: dropped turn gaps the track at 3000");
+        begin49(3400);   // the next turn only adds
+        live49.turn(3400, 3800, 13);
+        const int64_t keep = keep49(live49.s.live.ids);
+        check(keep == 3000, "pr49 repro: the current rule keeps 3000 (the dropped capture's ids match, the file does not)");
+        queue49((size_t) keep, 3, true);
+        sd.flush();
+        check(tr49->saved_tokens.load() == 3800 && file_is(tr49->path, live49.s),
+              "pr49 repro: the file holds the rewritten turn's K/V, not the dropped reply's");
+        fs::remove_all(o49.dir);
+    }
     {   // PLAN-slot-picture-saves: a batch slot's picture conversation is saved with its pictures' keys (the exit
         // save writes it as it writes any other), and after a restart it comes back only through the hash-checked
         // restore: the same picture's follow-up reuses it, another picture with the same placeholder tokens does
