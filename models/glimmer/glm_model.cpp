@@ -475,7 +475,10 @@ struct GlimmerModel::Impl {
         ReadLane rl[kReadLanes];
         ReadSlot rs;
         ~Member() {
-            gm::set_device(g.dev);   // the buffers below free on their own card
+            try {
+                gm::set_device(g.dev);   // the buffers below free on their own card
+            } catch (...) {              // (a card this process cannot see: described only, nothing is on it)
+            }
             comm.reset();
             gm::stream_destroy(stream);
             stream = nullptr;
