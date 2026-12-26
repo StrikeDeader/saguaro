@@ -555,10 +555,10 @@ bool Store::resize_window(int64_t window, std::string& err) {
         if (!move_record_window(*r, window, why)) ok = false;
     }
     cfg_.window_cells = window;
-    const uint64_t moved = before > window_bytes_all() ? before - window_bytes_all() : 0;
     if (window > from) {   // (the quiet point's grow; a give's resize shrinks - give_window says so)
+        const uint64_t after = window_bytes_all();
         ++stats_.window_grows;
-        stats_.window_grow_bytes += moved;
+        stats_.window_grow_bytes += after > before ? after - before : 0;   // the bytes the window took onto the cards
     }
     if (!ok) err = why;
     return ok;
@@ -582,6 +582,36 @@ uint64_t Store::give_window(int dev, uint64_t want, uint64_t conv) {
             while (l < h) {
                 const int64_t mid = (l + h + 1) / 2;
                 if (window_bytes_at(dev, mid) <= under) l = mid;
+                else h = mid - 1;
+            }
+            target = l;
+        }
+    }
+    // The shrink's transient: the new region is taken while the old one is still held (the seat's plain
+    // allocations - QFN's VMM unmap has none), so the widest cap that frees the ask may not fit the card's free
+    // - and a narrower cap frees MORE and its new region is smaller. The target is the widest cap under both
+    // bounds: the ask's (the search above) and the free's (every idle record's new regions counted together -
+    // the conservative peak; a move the card still refuses leaves its record as it is, soft). The seat that
+    // says nothing about the card (the host seat's 0, 0) gets no give: there is no card to give back to.
+    size_t fr = 0, tot = 0;
+    mem_.mem_info(dev, &fr, &tot);
+    if (!tot) return 0;
+    if (target > lo) {
+        const auto transient_at = [&](int64_t w) {
+            uint64_t n = 0;
+            for (const Record* r : recs_) {
+                if (r->tier != Tier::device || r->busy) continue;
+                for (size_t i = 0; i < spec_.state.size(); ++i)
+                    if (windowed_at(i, w) && cfg_.part_dev[i] == dev)
+                        n += (uint64_t) std::min<int64_t>(r->cells, w) * spec_.state[i].bytes_per_cell;
+            }
+            return n;
+        };
+        if (transient_at(target) > fr) {
+            int64_t l = lo, h = target;
+            while (l < h) {
+                const int64_t mid = (l + h + 1) / 2;
+                if (transient_at(mid) <= fr) l = mid;
                 else h = mid - 1;
             }
             target = l;

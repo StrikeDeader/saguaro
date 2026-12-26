@@ -271,10 +271,12 @@ public:
     // record's move failed halfway (the record keeps the window it has; `why` the caller may say).
     bool resize_window(int64_t window, std::string& err);
     // The window gives `want` bytes back on `dev` (dev_alloc, under a need: before the idle parking and before
-    // the family's cache gives way - the window is performance-only, the cache's slots are experts a decode is
-    // waiting for): the cap moves to the widest cap that frees at least `want` on `dev` (never past window_floor)
-    // and the idle records' windowed regions move with it. The bytes freed (<= want; soft - a busy record holds
-    // what it has). 0: the window cannot give (at its floor, or nothing on `dev` can). `conv` is the allocating
+    // the family's cache gives way again - the window is performance-only, the cache's slots are experts a decode is
+    // waiting for): the cap moves to the widest cap that frees at least `want` on `dev` AND whose new regions fit
+    // the card's free (the shrink's transient: a new region is taken while the old is still held) - never past
+    // window_floor - and the idle records' windowed regions move with it. The bytes freed (<= want; soft - a busy
+    // record holds what it has, and a move the card refuses leaves the record as it is). 0: the window cannot give
+    // (at its floor, nothing on `dev` can, or the seat says nothing about the card). `conv` is the allocating
     // record's id for the give's log line (0: none).
     uint64_t give_window(int dev, uint64_t want, uint64_t conv = 0);
     const model::ModelSpec& spec() const { return spec_; }
