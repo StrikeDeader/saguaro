@@ -36,7 +36,8 @@ DockerRootDir) for the ~11.4 GB image, and the checkout's filesystem for the con
 (build/, logs/, fetchcontent/ - the tree is mounted at /src, so the build writes there, not into docker's
 data folder) - 20 GB each, and with less the step is SKIPPED (exit 4, a clear line with the figures, never
 a PASS) instead of filling the disk of a machine that serves; --skip leaves the step out entirely (same
-exit).  An image build that fails with no space left is exit 5 (disk full), not a build failure on an old PC.
+exit).  A part that fails with no space left - the image build, or the container's own compile - is exit 5
+("disk full at <path>", gate-disk-full-142 item 2), never a build failure on an old PC.
 """
 from __future__ import annotations
 
@@ -359,7 +360,16 @@ def main(argv=None) -> int:
                 fh.write(line)
                 markers.append(line.rstrip("\n"))
         rc = p.wait()
-    fails = report_failures(logs, markers)
+    fails, enospc = report_failures(logs, markers)
+    if disk_full_in("\n".join(markers)):
+        enospc = enospc or "(the run's own output)"
+    if enospc:
+        # gate-disk-full-142 item 2: a no-space failure says "disk full at <path>" - never a build failure
+        # on an old PC (nor "the cards are held": this step never touches a card).
+        print(f"old-compiler-check: disk full at {OUT} - the container's build ran out of space "
+              f"({enospc}: no space left on device); this is not a compile failure on an old PC - free "
+              f"space on the checkout's filesystem and re-run")
+        return EXIT_DISK_FULL
     if rc != 0 and fails == 0:
         # the container died before the script's first verdict marker (an image that will not start, a killed
         # run): the run's own output is above and in logs/docker-run.log
@@ -375,35 +385,44 @@ def main(argv=None) -> int:
     return 1
 
 
-def report_failures(logs: Path, markers: list) -> int:
+def report_failures(logs: Path, markers: list) -> tuple:
     """Every FAILED target with its first error line (the plan's ask), from the run's own markers and the logs
-    the container wrote; the count printed.  A marker the run did not leave (a docker run that died before the
-    script's first echo) is the run's failure, named as such."""
+    the container wrote; the count printed, and the first FAILED target whose error line is a no-space one
+    returned beside it (gate-disk-full-142 item 2: such a failure is "disk full at <path>", never a build
+    failure on an old PC).  A marker the run did not leave (a docker run that died before the script's first
+    echo) is the run's failure, named as such.  Returns (count, log path or None)."""
     n = 0
+    enospc = None
     for m in markers:
         if m.startswith("ENGINE ") and m.endswith("rc=1"):
             t = m.split()[1]
             lg = logs / f"engine-{t}.log"
-            line = first_error_line(lg.read_text(encoding="utf-8", errors="replace")) if lg.is_file() \
-                else "(no log)"
+            text = lg.read_text(encoding="utf-8", errors="replace") if lg.is_file() else ""
+            line = first_error_line(text) if text else "(no log)"
             print(f"FAILED {t}: {line}")
+            if enospc is None and disk_full_in(line):
+                enospc = str(lg)
             n += 1
         elif m.startswith("ENGINE-NOT-IN-BUILD "):
             print(f"NOTE {m.split()[1]}: not a target of this configure (maya-metal is Apple's alone) - skipped")
         elif m in ("CONFIGURE cuda rc=1", "CONFIGURE cpu rc=1"):
             name = m.split()[1]
             lg = logs / f"configure-{name}.log"
-            line = first_error_line(lg.read_text(encoding="utf-8", errors="replace")) if lg.is_file() \
-                else "(no log)"
+            text = lg.read_text(encoding="utf-8", errors="replace") if lg.is_file() else ""
+            line = first_error_line(text) if text else "(no log)"
             print(f"FAILED configure {name}: {line}")
+            if enospc is None and disk_full_in(line):
+                enospc = str(lg)
             n += 1
         elif m == "CPU-TESTS rc=1":
             lg = logs / "cpu-tests.log"
             if lg.is_file():
                 for t, line in failed_cpu_targets(lg.read_text(encoding="utf-8", errors="replace")):
                     print(f"FAILED cpu-tests {t}: {line}")
+                    if enospc is None and disk_full_in(line):
+                        enospc = str(lg)
                     n += 1
-    return n
+    return n, enospc
 
 
 if __name__ == "__main__":

@@ -2610,6 +2610,14 @@ class OldCompilerPrecheck(unittest.TestCase):
         self.assertIn("disk full", out)
         self.assertNotIn("does not build on an old PC", out)
 
+    def test_disk_full_names_both_disks_the_check_uses(self):
+        # (gate-disk-full-142 item 2: exit 5 now covers the container's own compile too - the line names
+        #  both disks the step needs, docker's data folder and the checkout's filesystem)
+        verdict, out, _ = self._run(5)
+        self.assertEqual(verdict, 2)
+        self.assertIn("docker's data folder", out)
+        self.assertIn("checkout's filesystem", out)
+
 
 if __name__ == "__main__":
     unittest.main()

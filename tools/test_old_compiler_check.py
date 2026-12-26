@@ -33,8 +33,10 @@ def fake_docker(targets: list) -> Path:
     """A fake `docker` on PATH: answers `version`, gates `image inspect` on scratch/fake-image-missing, records
     every call in scratch/fake-docker-calls, and for `run` writes the container's marker lines and logs the way
     the real script would - scratch/fake-engine-fail naming an engine target whose build fails (its log carrying
-    an error line), scratch/fake-cpu-fail making the CPU tests' -k 0 log carry FAILED blocks, and
-    scratch/fake-engine-absent naming a stamp target the configure does not have (ENGINE-NOT-IN-BUILD)."""
+    an error line), scratch/fake-cpu-fail making the CPU tests' -k 0 log carry FAILED blocks,
+    scratch/fake-engine-absent naming a stamp target the configure does not have (ENGINE-NOT-IN-BUILD),
+    scratch/fake-run-disk-full making the run itself die with the daemon's no-space wording (no marker at all),
+    and scratch/fake-engine-enospc naming an engine target whose log's error line is a no-space one."""
     bin_dir = SCRATCH / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     script = bin_dir / "docker"
@@ -53,6 +55,10 @@ case "$1" in
   run)
     LOGS="{OC.OUT / 'logs'}"
     mkdir -p "$LOGS" "{OC.OUT / 'build' / 'cuda'}"
+    if [ -f "{SCRATCH / 'fake-run-disk-full'}" ]; then
+      echo "docker: Error response from daemon: no space left on device"
+      exit 1
+    fi
     rc=0
     echo "PHASE configure-cuda"
     echo "CONFIGURE cuda rc=0"
@@ -62,7 +68,11 @@ case "$1" in
         continue
       fi
       echo "PHASE engine $t"
-      if [ -f "{SCRATCH / 'fake-engine-fail'}" ] && [ "$t" = "$(cat "{SCRATCH / 'fake-engine-fail'}")" ]; then
+      if [ -f "{SCRATCH / 'fake-engine-enospc'}" ] && [ "$t" = "$(cat "{SCRATCH / 'fake-engine-enospc'}")" ]; then
+        printf 'c++: fatal error: no space left on device\\n' > "$LOGS/engine-$t.log"
+        echo "ENGINE $t rc=1"
+        rc=1
+      elif [ -f "{SCRATCH / 'fake-engine-fail'}" ] && [ "$t" = "$(cat "{SCRATCH / 'fake-engine-fail'}")" ]; then
         printf 'src/x.cu:12:5: error: "_Float16" does not name a type\\n' > "$LOGS/engine-$t.log"
         echo "ENGINE $t rc=1"
         rc=1
@@ -142,7 +152,7 @@ class OldCompilerCheck(unittest.TestCase):
 
     def tearDown(self):
         for f in ("fake-image-missing", "fake-engine-fail", "fake-cpu-fail", "fake-engine-absent",
-                  "fake-build-disk-full", "fake-docker-calls"):
+                  "fake-build-disk-full", "fake-docker-calls", "fake-run-disk-full", "fake-engine-enospc"):
             p = SCRATCH / f
             if p.is_file():
                 p.unlink()
@@ -309,6 +319,32 @@ class OldCompilerCheck(unittest.TestCase):
         self.assertEqual(rc, OC.EXIT_DISK_FULL)
         self.assertIn("disk full", out)
         self.assertIn("/var/lib/docker", out)
+
+    def test_a_container_run_that_dies_with_no_space_is_exit_5_not_a_build_failure(self):
+        # (gate-disk-full-142 item 2: the daemon's no-space wording with no verdict marker - the run's own
+        #  failure - says "disk full at <path>", never a build failure on an old PC)
+        (SCRATCH / "fake-image-missing").write_text("")
+        (SCRATCH / "fake-run-disk-full").write_text("")
+        bin_dir = fake_docker(OC.engine_targets())
+        rc, out = run_main(bin_dir, [])
+        self.assertEqual(rc, OC.EXIT_DISK_FULL)
+        self.assertIn("disk full at", out)
+        self.assertIn(str(OC.OUT), out)
+        self.assertNotIn("FAIL -", out)
+        self.assertNotIn("FAILED the run itself", out)
+
+    def test_a_compile_failing_with_no_space_is_exit_5_not_a_build_failure(self):
+        # (gate-disk-full-142 item 2: an engine target whose first error line is a no-space one - the log's
+        #  wording, not a compile error on an old PC)
+        (SCRATCH / "fake-image-missing").write_text("")
+        (SCRATCH / "fake-engine-enospc").write_text("maya-mm3")
+        bin_dir = fake_docker(OC.engine_targets())
+        rc, out = run_main(bin_dir, [])
+        self.assertEqual(rc, OC.EXIT_DISK_FULL)
+        self.assertIn("FAILED maya-mm3: c++: fatal error: no space left on device", out)
+        self.assertIn("disk full at", out)
+        self.assertNotIn("FAIL -", out)
+        self.assertNotIn("does not build on an old PC", out)
 
 
 if __name__ == "__main__":
