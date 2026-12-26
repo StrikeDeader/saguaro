@@ -736,13 +736,19 @@ int main() {
         auto tr49 = std::make_shared<SessionTurnTrack>();
         std::vector<int32_t> cap_ids;   // TurnHold::ids: the last capture's tokens
         int64_t cap_tokens = -1, dirty = INT64_MAX;   // TurnHold::tokens, ::dirty
-        auto begin49 = [&](int64_t at) { dirty = std::min(dirty, at); };
+        strata::program::TurnBases bases49;   // TurnHold::bases (PR-49): what still stands of each capture
+        auto begin49 = [&](int64_t at) { dirty = std::min(dirty, at); bases49.wrote(at); };
         auto keep49 = [&](const std::vector<int32_t>& next) {
             int64_t lim = std::min<int64_t>({cap_tokens, dirty, (int64_t) cap_ids.size(), (int64_t) next.size()});
-            const int64_t landed = tr49->saved_tokens.load();
-            if (tr49->gapped.load() && landed < cap_tokens) {
-                if (landed < 0) return (int64_t) 0;
-                lim = std::min(lim, landed);
+            bool rebase49 = false;
+            if (tr49->gapped.load()) {   // turn_capture's merged rule
+                const int64_t landed = tr49->saved_tokens.load();
+                const uint64_t base = landed >= 0 ? tr49->written_seq.load() : sd.whole_on_its_way(tr49.get());
+                const int64_t stands = base > 0 ? bases49.same_as(base) : -1;
+                if (stands < 0) return (int64_t) 0;   // whole again
+                lim = std::min(lim, landed >= 0 ? std::min(landed, stands) : stands);
+                rebase49 = true;
+                bases49.settle(base);
             }
             int64_t same = 0;
             while (same < lim && cap_ids[(size_t) same] == next[(size_t) same]) ++same;
@@ -754,6 +760,8 @@ int main() {
             j.rebased = rebase; j.label = "main";
             sd.write_turn(std::move(j));
             cap_ids = live49.s.live.ids; cap_tokens = (int64_t) cap_ids.size(); dirty = INT64_MAX;
+            bases49.settle(tr49->written_seq.load());
+            bases49.captured(n, cap_tokens);
         };
         live49.turn(0, 3000, 11);
         queue49(0, 1, false);
@@ -767,7 +775,7 @@ int main() {
         begin49(3400);   // the next turn only adds
         live49.turn(3400, 3800, 13);
         const int64_t keep = keep49(live49.s.live.ids);
-        check(keep == 3000, "pr49 repro: the current rule keeps 3000 (the dropped capture's ids match, the file does not)");
+        check(keep == 2000, "pr49 repro: the merged rule keeps 2000 (what the landed capture still stands at)");
         queue49((size_t) keep, 3, true);
         sd.flush();
         check(tr49->saved_tokens.load() == 3800 && file_is(tr49->path, live49.s),
