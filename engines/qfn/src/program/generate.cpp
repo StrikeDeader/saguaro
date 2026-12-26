@@ -14309,6 +14309,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                          adm_serial != nullptr ? adm_serial : "");
             if (adm_serial != nullptr && strata::program::read_turns::on(std::getenv("SAGUARO_READ_TURNS"), adm_serial_file))
                 std::fprintf(stderr, "saguaro batch: a long read and the answers take turns (SAGUARO_READ_TURNS=0: off)\n");
+            else if (adm_serial != nullptr)
+                std::fprintf(stderr, "saguaro batch: a long read and the answers do not take turns (SAGUARO_READ_TURNS=1: on)\n");
         }
         // what the server's Monitor tab shows (servers before 0.1.8 skip unknown lines until READY)
         {
