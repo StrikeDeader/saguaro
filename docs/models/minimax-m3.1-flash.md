@@ -25,7 +25,7 @@ The settings live in [SETTINGS.md](../SETTINGS.md#minimax-m31-flash).
 
 ## The licence
 
-**The MiniMax Community License** ([LICENSE.minimax-m31](../LICENSE.minimax-m31)). Free for
+**The MiniMax Community License** ([LICENSE.minimax-m31](../../LICENSE.minimax-m31)). Free for
 non-commercial use, keeping the copyright and licence notice. For commercial use you must prominently
 display "Built with MiniMax M3.1-Flash"; if the product or service generates more than 20 million US
 dollars a year, you need MiniMax's separate prior written authorization, and otherwise a one-time notice
