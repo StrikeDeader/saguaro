@@ -52,6 +52,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
+import config_values as CV  # noqa: E402
 import card_hold as CH  # noqa: E402  (PLAN card-hold: the run holds the cards while its test servers run)
 
 # the family's saved-conversation folder, by engine (src/hy4/hy4_main.cpp, src/mm3/mm3_main.cpp,
@@ -144,7 +145,7 @@ def _live_state_values(cfg: dict) -> list:
     """Every state path the LIVE config carries: its log, the expert profile (key and argument), the
     conversations (--session-dir, the slot-folder env) and the learned-state files (STATE_ENV)."""
     vals = []
-    for key in ("log", "expert_profile_save"):
+    for key in ("log", "expert_profile_save", "session_dir"):
         v = cfg.get(key)
         if isinstance(v, str) and v.strip():
             vals.append(v)
@@ -191,7 +192,7 @@ def install_state_refusal(tc: dict, live: dict, out_dir: Path) -> str:
                 return f"{where} still points into a folder the live config names its state in: {value}"
         return ""
 
-    for key in ("log", "expert_profile_save"):
+    for key in ("log", "expert_profile_save", "session_dir"):
         if key in tc:
             why = check(f'the config\'s "{key}"', tc[key])
             if why:
@@ -288,7 +289,11 @@ def test_config(cfg: dict, out_dir: Path, port: int, exe: str | None = None,
         # for the engine's words, as --session-dir's is)
         if a == "--expert-profile-save" and i + 1 < len(args) and not str(args[i + 1]).startswith("-"):
             args[i + 1] = _under_out(args[i + 1], out_dir)
-    c["args"] = args
+    if CV.is_model_host(c):                  # (the model host: no args, its conversations' folder is a key)
+        if c.get("session_dir"):
+            c["session_dir"] = str(Path(out_dir) / "sessions")
+    else:
+        c["args"] = args
     save = c.get("expert_profile_save")
     if isinstance(save, str) and save.strip():
         c["expert_profile_save"] = _under_out(save, out_dir)
@@ -351,6 +356,10 @@ def kv_streaming_guard(args: list) -> str:
 def raise_context(cfg: dict, ctx: int) -> None:
     """Raise --ctx / --max-context (and the config's own ctx key) to `ctx` - never below what they already
     say: shrinking the context under the prompt truncates it and the check answers about something else."""
+    if CV.is_model_host(cfg):
+        if CV.context_of(cfg):               # (none: the model's whole context already)
+            CV.set_context(cfg, max(CV.context_of(cfg), int(ctx)))
+        return
     args = list(cfg.get("args") or [])
     for key in ("--ctx", "--max-context"):
         if key in args:
