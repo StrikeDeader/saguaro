@@ -32,6 +32,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HEADER = "include/saguaro/platform/fatal_trace.hpp"
 QFN_MAIN = "engines/qfn/src/program/generate.cpp"
+QFN_LOAD = "models/qfn/qfn_engine.cpp"   # main()'s load half (qfn-host unit 1a)
 
 # Every engine binary and the main that builds it (CMakeLists.txt: maya/saguaro-glm :884, maya-ds4 :901,
 # maya-mm3 :1052, maya-hy4 :1072, saguaro-ik2/maya-ik2 :1336/:189, saguaro-ling :1489, saguaro-qfn in
@@ -149,7 +150,7 @@ class LineEngines(unittest.TestCase):
                               f"{rel} must install the trace at the top of main, before the model loads")
 
     def test_qfn_keeps_its_own_copy_of_the_handler(self):
-        src = text(QFN_MAIN)
+        src = text(QFN_LOAD)
         self.assertIn("static void saguaro_fatal_trace(int sig)", src)
         # (qe2: the frames go to the fd stderr really is - 2, or the one SAGUARO_LOG_ASYNC kept behind its queue)
         self.assertRegex(src, r"backtrace_symbols_fd\(f, n, (2|fd)\)")
@@ -158,8 +159,8 @@ class LineEngines(unittest.TestCase):
         self.assertEqual(len(install), 1, "QFN's main installs the handler for its signal list")
         for sig in FATAL_SIGNALS:
             self.assertIn(sig, install[0], f"QFN's install must cover {sig}")
-        # the install stands in main (after it), under the Linux guard
-        self.assertLess(src.index("int main("), src.index("std::signal(sig, saguaro_fatal_trace)"))
+        # the install stands in load() (main()'s first call), under the Linux guard
+        self.assertLess(src.index("int QfnEngine::load_args("), src.index("std::signal(sig, saguaro_fatal_trace)"))
 
 
 class CrashPageRouting(unittest.TestCase):

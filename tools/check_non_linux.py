@@ -655,7 +655,9 @@ def backend_definition_gaps(repo: Path, cc: str | None, ggml_arg: str | None, wo
     if not generate.exists():
         return [], 0, 0, [], [], f"{generate.relative_to(repo)} is not in the tree - the Metal build's strata " \
                          "executable source moved"
-    src_files = tree_files(src_root, SOURCE_EXTS)
+    # main()'s load half (qfn-host unit 1): compiled into the same executable, outside engines/qfn
+    load_half = [p for p in [repo / "models" / "qfn" / "qfn_engine.cpp"] if p.exists()]
+    src_files = tree_files(src_root, SOURCE_EXTS) + load_half
     metal_files = tree_files(metal_root, SOURCE_EXTS)
     header_files = tree_files(qfn / "include" / "saguaro_qfn", HEADER_EXTS)
     all_files = sorted(set(src_files) | set(metal_files) | set(header_files))
@@ -690,7 +692,7 @@ def backend_definition_gaps(repo: Path, cc: str | None, ggml_arg: str | None, wo
     host_set = set(host)
     inline_defs = {name for p in header_files for name, rec in scans.get(p, {}).items() if rec["defs"]}
     metal_defs = set(inline_defs)
-    for p in set(metal_files) | host_set | {generate}:
+    for p in set(metal_files) | host_set | {generate} | set(load_half):
         metal_defs |= {name for name, rec in scans.get(p, {}).items() if rec["defs"]}
     cuda_defs = set(inline_defs)
     for p in src_files:
@@ -709,7 +711,7 @@ def backend_definition_gaps(repo: Path, cc: str | None, ggml_arg: str | None, wo
             out_dir = work / "defs"
             out_dir.mkdir(parents=True, exist_ok=True)
             base = {"cc": cc, "stubs": stubs, "repo": repo}
-            metal_sources = list(host) + ([generate] if generate not in host_set else [])
+            metal_sources = list(host) + ([generate] if generate not in host_set else []) + load_half
             jobs = [(p, str(out_dir), base, ggml) for p in metal_sources]
             mangled = {}
             with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, (os.cpu_count() or 2) // 2)) as ex:
