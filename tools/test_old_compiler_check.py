@@ -4,6 +4,8 @@ comes from tools/build_stamp.py's ENGINE_STAMP_INPUTS (not typed again), the no-
 the image is built only when missing, docker run carries no --gpus (the cards serve other work), a failed engine
 target and the CPU tests' -k 0 log each print their first error line, a target the configure does not have is a
 NOTE and not a failure, --keep keeps the build folders, and the generated container script is valid bash.
+gate-disk-full-142: both room checks (docker's data folder for the image, the checkout's filesystem for the
+build folders) skip with the figures before anything is built when a disk is short.
 
     python -m unittest tools.test_old_compiler_check -v
 """
@@ -96,15 +98,19 @@ esac
 
 
 ROOM_OK = (True, "/var/lib/docker", 100 * 1024 ** 3, OC.IMAGE_MIN_FREE_GB * 1024 ** 3)
+CHECKOUT_OK = (True, str(OC.ROOT), 100 * 1024 ** 3, OC.BUILD_MIN_FREE_GB * 1024 ** 3)
 
 
-def run_main(bin_dir: Path | None, argv: list, env_extra: dict | None = None, room=ROOM_OK) -> tuple:
+def run_main(bin_dir: Path | None, argv: list, env_extra: dict | None = None, room=ROOM_OK,
+             buildroom=CHECKOUT_OK) -> tuple:
     """main()'s (exit code, printed text) with `bin_dir` on PATH's front (None: PATH without any docker).
-    The docker data-folder room check is faked with `room` (ROOM_OK by default) so the tests never depend
-    on this box's real free space; pass a short room to pin the skip."""
+    The docker data-folder room check is faked with `room` (ROOM_OK by default) and the checkout's own
+    filesystem room with `buildroom` (CHECKOUT_OK by default) so the tests never depend on this box's real
+    free space; pass a short room to pin the skip."""
     old_path = os.environ.get("PATH", "")
     env_backup = dict(os.environ)
     orig_room = OC.docker_data_room
+    orig_checkout_room = OC.checkout_room
     # bin_dir None: a PATH with no docker on it at all (the real box HAS docker - the test must not find it)
     os.environ["PATH"] = f"{bin_dir}{os.pathsep}{old_path}" if bin_dir is not None else str(SCRATCH / "empty-bin")
     (SCRATCH / "empty-bin").mkdir(parents=True, exist_ok=True)
@@ -112,12 +118,15 @@ def run_main(bin_dir: Path | None, argv: list, env_extra: dict | None = None, ro
         os.environ.update(env_extra)
     if room is not None:
         OC.docker_data_room = lambda *a, **k: room
+    if buildroom is not None:
+        OC.checkout_room = lambda *a, **k: buildroom
     buf = io.StringIO()
     try:
         with contextlib.redirect_stdout(buf):
             rc = OC.main(argv)
     finally:
         OC.docker_data_room = orig_room
+        OC.checkout_room = orig_checkout_room
         os.environ.clear()
         os.environ.update(env_backup)
     return rc, buf.getvalue()
@@ -257,6 +266,35 @@ class OldCompilerCheck(unittest.TestCase):
         ok, root, free, need = OC.docker_data_room(
             run=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=""))
         self.assertEqual((ok, root, free), (False, None, None))   # (no folder to check: no blind build)
+
+    def test_checkout_room_reads_the_checkout_and_the_20_gb_need(self):
+        import types
+        ok, path, free, need = OC.checkout_room(
+            usage=lambda p: types.SimpleNamespace(free=21 * 1024 ** 3))
+        self.assertEqual((ok, path, need), (True, str(OC.ROOT), 20 * 1024 ** 3))   # (the checkout's own disk)
+        ok, _p, _f, _n = OC.checkout_room(usage=lambda p: types.SimpleNamespace(free=19 * 1024 ** 3))
+        self.assertFalse(ok)
+
+        def boom(_p):
+            raise OSError("no statfs")
+        ok, path, free, _n = OC.checkout_room(usage=boom)
+        self.assertEqual((ok, path, free), (False, str(OC.ROOT), None))   # (undeterminable: no blind build)
+
+    def test_short_checkout_room_skips_before_any_build(self):
+        # (gate-disk-full-142 item 1: the container's build folders are written on the checkout's
+        #  filesystem, not into docker's data folder - a short figure there skips too, with the numbers)
+        (SCRATCH / "fake-image-missing").write_text("")
+        bin_dir = fake_docker(OC.engine_targets())
+        short = (False, "/data/llm/box", 1024 ** 3, OC.BUILD_MIN_FREE_GB * 1024 ** 3)
+        rc, out = run_main(bin_dir, [], buildroom=short)
+        self.assertEqual(rc, OC.EXIT_SKIPPED)
+        self.assertIn("SKIPPED", out)
+        self.assertIn("/data/llm/box", out)
+        self.assertIn(f"{OC.BUILD_MIN_FREE_GB} GB", out)
+        self.assertNotIn("PASS", out)
+        calls = (SCRATCH / "fake-docker-calls").read_text()
+        self.assertNotIn("build -t", calls)
+        self.assertNotIn("run ", calls)
 
     def test_disk_full_in_names_no_space_wordings(self):
         self.assertTrue(OC.disk_full_in("Error: no space left on device"))

@@ -30,11 +30,13 @@ and the cards serve other work (the manager's rule).
     python3 tools/old_compiler_check.py [-j N] [--arch 61] [--keep] [--skip]
 
 The pure parts (the target list, the failure parsing) are pinned by tools/test_old_compiler_check.py against a
-fake docker - no docker is needed to test this tool.  Before building a missing image, the free space of
-docker's data folder (docker info's DockerRootDir) is checked: 20 GB is needed for the ~11.4 GB image, and
-with less the step is SKIPPED (exit 4, a clear line, never a PASS) instead of filling the disk; --skip leaves
-the step out entirely (same exit).  An image build that fails with no space left is exit 5 (disk full), not
-a build failure on an old PC.
+fake docker - no docker is needed to test this tool.  Before a part that needs room, the free space of the
+disk it really uses is checked (gate-disk-full-142 item 1): docker's data folder (docker info's
+DockerRootDir) for the ~11.4 GB image, and the checkout's filesystem for the container's build folders
+(build/, logs/, fetchcontent/ - the tree is mounted at /src, so the build writes there, not into docker's
+data folder) - 20 GB each, and with less the step is SKIPPED (exit 4, a clear line with the figures, never
+a PASS) instead of filling the disk of a machine that serves; --skip leaves the step out entirely (same
+exit).  An image build that fails with no space left is exit 5 (disk full), not a build failure on an old PC.
 """
 from __future__ import annotations
 
@@ -52,6 +54,9 @@ import build_stamp as BS  # noqa: E402  (the engine target list: ENGINE_STAMP_IN
 
 IMAGE = "saguaro-old-compiler-gate:cuda12.0.1-ubuntu22.04"
 IMAGE_MIN_FREE_GB = 20      # the image is ~11.4 GB; 20 GB free in docker's data folder before a build
+BUILD_MIN_FREE_GB = 20      # the container's build folders (build/, logs/, fetchcontent/) live on the
+                            # checkout's filesystem; a floor - a build that still runs out mid-way is
+                            # exit 5 (disk full at <path>), never a build failure on an old PC
 EXIT_SKIPPED = 4            # low room (or --skip): shown as skipped, never a PASS
 EXIT_DISK_FULL = 5          # the image build itself failed with no space left
 OUT = ROOT / "scratch" / "old-compiler-gate"          # the tool's own scratch: image/, build/, logs/, fetchcontent/
@@ -158,6 +163,23 @@ def docker_data_room(run=None, usage=None) -> tuple:
     except OSError:
         return False, root, None, need
     return free >= need, root, free, need
+
+
+def checkout_room(usage=None) -> tuple:
+    """(ok, path, free_bytes, need_bytes): the checkout's filesystem holds BUILD_MIN_FREE_GB for the
+    container's build folders - the tree is mounted at /src, so build/, logs/ and the FetchContent clone
+    are written here, not into docker's data folder (gate-disk-full-142 item 1: the disk the step really
+    uses).  An undeterminable figure is not ok - building blind is what filled a disk.  The figure is a
+    floor: a build that still runs out mid-way ends as exit 5 (disk full at <path>), never as a compile
+    failure on an old PC."""
+    usage = usage or shutil.disk_usage
+    need = BUILD_MIN_FREE_GB * 1024 ** 3
+    path = str(ROOT)
+    try:
+        free = usage(ROOT).free
+    except OSError:
+        return False, path, None, need
+    return free >= need, path, free, need
 
 
 def ensure_image(keep_logs, room_check=None) -> int:
@@ -308,6 +330,15 @@ def main(argv=None) -> int:
               f"compiles inside it with docker, and nothing was run")
         return 3
     OUT.mkdir(parents=True, exist_ok=True)
+    # gate-disk-full-142 item 1: the container's build folders are written on the checkout's filesystem
+    # (the tree is mounted at /src) - checked before anything is built or run, with the figures.
+    ok, path, free, need = checkout_room()
+    if not ok:
+        free_s = f"{free // 1024 ** 3} GiB" if isinstance(free, int) else "an unknown amount"
+        print(f"old-compiler-check: SKIPPED - the checkout's filesystem {path} has {free_s} free, "
+              f"{BUILD_MIN_FREE_GB} GB is needed for the container's build folders under {OUT}; free "
+              f"space there or leave the step out with --skip - nothing was built", flush=True)
+        return EXIT_SKIPPED
     image_rc = ensure_image(OUT / "logs" / "image-build.log")
     if image_rc != 0:
         return image_rc   # (1 build failed, EXIT_SKIPPED low room, EXIT_DISK_FULL no space left)
