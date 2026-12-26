@@ -472,8 +472,10 @@ int main() {
         vs_core(kTypeMXFP4, "MXFP4", 768, 32);
         vs_core(kTypeQ2_K, "Q2_K", 256, 256);
         vs_core(kTypeQ2_K, "Q2_K", 512, 256);
+        vs_core(kTypeQ2_K, "Q2_K", 768, 256);   // odd multiple of 256 (not a power of two)
         vs_core(kTypeIQ3_S, "IQ3_S", 256, 256);
         vs_core(kTypeIQ3_S, "IQ3_S", 512, 256);
+        vs_core(kTypeIQ3_S, "IQ3_S", 768, 256);   // odd multiple of 256 (not a power of two)
         tier_identity(kTypeMXFP4, "MXFP4", 256, 30);
         tier_identity(kTypeQ2_K, "Q2_K", 256, 30);
         tier_identity(kTypeIQ3_S, "IQ3_S", 256, 30);
@@ -492,6 +494,8 @@ int main() {
         // every Q8_K type, unaligned weights and outputs, an odd window [1, 127): the vector rows
         // against the scalar row on every tier this CPU runs (q8k_close where a vector row runs)
         for (const auto& q : kq) unaligned(q.t, q.n);
+        unaligned(kTypeQ2_K, "Q2_K");
+        unaligned(kTypeIQ3_S, "IQ3_S");
         guards();
         fixture_experts();
     } catch (const std::exception& e) {
