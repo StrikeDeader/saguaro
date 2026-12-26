@@ -143,7 +143,8 @@ def _definition_pattern(anchor: str, kind: str) -> re.Pattern[str]:
     a = re.escape(anchor)
     if kind == "lam":
         # `auto NAME =` or `const auto NAME =` (the capture list follows on the same line)
-        return re.compile(r"\bauto\s+" + a + r"\s*=")
+        # (or QfnEngine's `std::function<...>& NAME = state_.NAME = `: a lambda that outlives its load step)
+        return re.compile(r"\bauto\s+" + a + r"\s*=|^\s*std::function<.*>& " + a + r" = state_\." + a + r" =")
     if kind == "struct":
         return re.compile(r"\b(?:struct|class|enum|union)\s+" + a + r"\b")
     if kind == "func":
@@ -254,6 +255,18 @@ def resolve(lines: list[str], anchor: str, kind: str) -> list[dict]:
 
 # Regions a P4/P5 unit already moved out of generate.cpp (int-14f): the anchor is looked up in its new home.
 MOVED: dict[str, str] = {
+    # main()'s load half (docs/design/qfn-host-units/unit-1-one-card-greedy.md)
+    "R14": "models/qfn/qfn_engine.hpp",   # Drive
+    "R17": "models/qfn/qfn_engine.hpp",   # GpuStage
+    "R90": "models/qfn/qfn_engine.hpp",   # HostReliefScope
+    "R29": "models/qfn/qfn_engine.cpp",   # load_stage_weights
+    "R32": "models/qfn/qfn_engine.cpp",   # solo_host_fit
+    "R33": "models/qfn/qfn_engine.cpp",   # shrink_to
+    "R34": "models/qfn/qfn_engine.cpp",   # run_head
+    "R86": "models/qfn/qfn_engine.cpp",   # the stages' weights
+    "R87": "models/qfn/qfn_engine.cpp",   # CUDA0's session
+    "R89": "models/qfn/qfn_engine.cpp",   # node_of
+    "R91": "models/qfn/qfn_engine.cpp",   # SAGUARO_LOOKAHEAD_K
     "R04": "engines/qfn/src/spec/draft_glue.cpp",        # df2_vram_note (P4 spec/ move)
     "R11": "engines/qfn/src/spec/draft_glue.cpp",        # chain_tail
     "R12": "engines/qfn/include/saguaro_qfn/turbo/registry.hpp",   # Turbo (strata::turbo)

@@ -162,7 +162,7 @@ class TestRealFileSmoke(unittest.TestCase):
 
     def test_key_anchors_resolve(self):
         for anchor, kind in [("int main(int argc", "lit"), ("pump", "lam"),
-                             ("slot_admit_fit", "lam"), ("GpuStage", "struct"), ("BSlot", "struct")]:
+                             ("slot_admit_fit", "lam"), ("SplitDrive", "struct"), ("BSlot", "struct")]:
             with self.subTest(anchor=anchor):
                 res = self._found(anchor, kind)
                 self.assertTrue(res, f"anchor {anchor!r} ({kind}) not found in generate.cpp")
