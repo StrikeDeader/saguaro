@@ -46,11 +46,11 @@ inline bool applies(bool switch_on, bool serial, bool img, bool reserved, int pr
     return switch_on && serial && !img && !reserved && prio != 2;
 }
 
-/// Whether the read stops at its next chunk for the answers (`run_ms`: since this leg of it started).  `small`: its
+/// Whether the read stops at its next chunk for the answers (`run_ms`: since this leg of it started).  `sized`: its
 /// chunks are sized to kPauseMs, and one a little faster must not make the leg two of them.  `was_stuck`: no slot could
 /// decode in the turn before (one waits for memory this read holds, say): it reads on, and only looks again now and then.
-inline bool read_gives_way(bool applies, bool decoding, double run_ms, bool small = false, bool was_stuck = false) {
-    return applies && decoding && run_ms >= (was_stuck ? kStuckReadMs : small ? kReadMs / 2 : kReadMs);
+inline bool read_gives_way(bool applies, bool decoding, double run_ms, bool sized = false, bool was_stuck = false) {
+    return applies && decoding && run_ms >= (was_stuck ? kStuckReadMs : sized ? kReadMs / 2 : kReadMs);
 }
 
 /// The read's chunk while a slot decodes: about kPauseMs at the rate its last leg had (`tokens_per_s`, 0: none yet), the
