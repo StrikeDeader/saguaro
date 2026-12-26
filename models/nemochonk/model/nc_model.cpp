@@ -1804,14 +1804,17 @@ int lane_threads() {
 // down) instead of whole experts - QFN's run_split (engines/qfn/include/saguaro_qfn/kernels/cpu/pool.hpp:5527).
 // Rows are independent and each row accumulates in block order, so the numbers are bit-identical to the
 // whole-expert arm; only the work-stealing changes.  Off until a card measures it (ref/RULES.md).
-int g_lane_split = -1;
+// call_once (not a plain `if (g < 0)`): concurrent first use by two models' step threads
+// must read the env and log once, not race on the write.
 bool lane_split_on() {
-    if (g_lane_split < 0) {
+    static std::once_flag once;
+    static int value = 0;
+    std::call_once(once, [] {
         const char* e = std::getenv("NEMOCHONK_LANE_SPLIT");
-        g_lane_split = e ? std::atoi(e) : 0;
-        if (g_lane_split) std::fprintf(stderr, "nemochonk: NEMOCHONK_LANE_SPLIT on: the CPU lane splits experts' rows over its workers\n");
-    }
-    return g_lane_split != 0;
+        value = e ? std::atoi(e) : 0;
+        if (value) std::fprintf(stderr, "nemochonk: NEMOCHONK_LANE_SPLIT on: the CPU lane splits experts' rows over its workers\n");
+    });
+    return value != 0;
 }
 
 // NEMOCHONK_LANE_POOL (job 141, PLAN-speed-single-card-141 step 3): the lane's workers persist between the
@@ -1819,14 +1822,15 @@ bool lane_split_on() {
 // and a join per layer - on a single-card step the per-layer spawn ramp is a measurable share of the lane's
 // wall time.  Off until a card measures it (ref/RULES.md): 0 spawns them per layer as before, 1 dispatches
 // to the model's pool.  Read once per process (moe_gpu.cu's g_gv_stage's pattern), on the step's thread.
-int g_lane_pool = -1;
 bool lane_pool_on() {
-    if (g_lane_pool < 0) {
+    static std::once_flag once;
+    static int value = 0;
+    std::call_once(once, [] {
         const char* e = std::getenv("NEMOCHONK_LANE_POOL");
-        g_lane_pool = e ? std::atoi(e) : 0;
-        if (g_lane_pool) std::fprintf(stderr, "nemochonk: NEMOCHONK_LANE_POOL on: the CPU lane keeps its workers\n");
-    }
-    return g_lane_pool != 0;
+        value = e ? std::atoi(e) : 0;
+        if (value) std::fprintf(stderr, "nemochonk: NEMOCHONK_LANE_POOL on: the CPU lane keeps its workers\n");
+    });
+    return value != 0;
 }
 
 // one pick on the lane: the up with its relu^2 clamp, the down into the slot (moe_cpu_lane's rows - bit for bit
@@ -1885,8 +1889,13 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
     if (T >= kStreamMinRows && dev::on_device() && experts_->layer(li).cache && stream_in(li, T, j)) return;
     const bool pooled = lane_pool_on();
     // the pool is made here, on the step's thread, at the first lane dispatch (moe_start runs one layer at a
-    // time per model - moe_finish joins the lane before the next moe_start)
-    if (pooled && !lane_pool_) lane_pool_ = std::make_unique<moe::LanePool>(lane_threads());
+    // time per model - moe_finish joins the lane before the next moe_start); the mutex makes even a
+    // concurrent first dispatch on this model create it once
+    {
+        static std::mutex pool_mu;
+        std::lock_guard<std::mutex> g(pool_mu);
+        if (pooled && !lane_pool_) lane_pool_ = std::make_unique<moe::LanePool>(lane_threads());
+    }
     auto work = [this, li, &L, &j, k, lat, T, pooled] {
         try {
             // the lane's picks grouped by expert: each expert's rows read once, its picks up to kMaxN a call, the
