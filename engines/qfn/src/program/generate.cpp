@@ -1727,18 +1727,18 @@ int main(int argc, char** argv) {
     saguaro::model::qfn::LoadState& st = engine.state();
     using saguaro::model::qfn::kSoloPinAhead;
     strata::config::Options& o = *st.options;
-    const int& primary_device = st.primary_device;
-    const bool& pcie_given = st.pcie_given;
+    const int primary_device = st.primary_device;
+    const bool pcie_given = st.pcie_given;
     std::vector<int64_t>& split_at = st.split_at;
     std::vector<int>& split_devs = st.split_devs;
-    bool& split_same = st.split_same;
-    bool& multi_gpu = st.multi_gpu;
-    const bool& remote_caches = st.remote_caches;
+    bool split_same = st.split_same;
+    bool multi_gpu = st.multi_gpu;
+    const bool remote_caches = st.remote_caches;
     int (&remote_dev)[3] = st.remote_dev;
-    bool& yarn_rows = st.yarn_rows;
-    int64_t& yarn_thr = st.yarn_thr;
+    bool yarn_rows = st.yarn_rows;
+    int64_t yarn_thr = st.yarn_thr;
     std::string& err = st.err;
-    const bool& native_pack = st.native_pack;
+    const bool native_pack = st.native_pack;
     // (stays in main(): its [&] captures are main()'s, the env is read at each call as before)
     // SAGUARO_PCIE_BALANCE=1 (opt-in): each verify layer's PCIe count from measured costs (Verifier::set_pcie_balance)
     // instead of the probe's fixed share above - the CPU's speed sets the right share as much as the link's.  IQ2_XS,
@@ -1750,151 +1750,255 @@ int main(int argc, char** argv) {
     };
     // qfn-host unit 1b: the old :3722-:5178 moved to QfnEngine::load_weights() (models/qfn/qfn_engine.cpp)
     strata::core::ModelGeometry& g = *st.g;
-    int64_t& K = st.K;
+    int64_t K = st.K;
     strata::core::ModelSpec& spec = *st.spec;
-    void*& arena = st.arena;
+    void* arena = st.arena;
     strata::core::WeightTable& wt = *st.wt;
     strata::core::NativeDense& native_dense = *st.native_dense;
-    int32_t*& d_mrope = st.d_mrope;
+    int32_t* d_mrope = st.d_mrope;
     std::vector<int32_t>& mrope_host = st.mrope_host;
-    const bool& picture_serial = st.picture_serial;
+    const bool picture_serial = st.picture_serial;
     std::string& cvec_summary = st.cvec_summary;
-    uint64_t& cvec_digest = st.cvec_digest;
+    uint64_t cvec_digest = st.cvec_digest;
     strata::core::SessionState& ss = *st.ss;
-    void*& sbuf = st.sbuf;
-    cudaStream_t& main_stream = st.main_stream;
-    void* const& main_cs = st.main_cs;
-    const uint64_t& half_stride = st.half_stride;
-    std::FILE*& half_dump = st.half_dump;
-    float*& half_stage = st.half_stage;
+    void* sbuf = st.sbuf;
+    cudaStream_t main_stream = st.main_stream;
+    void* const main_cs = st.main_cs;
+    const uint64_t half_stride = st.half_stride;
+    std::FILE* half_dump = st.half_dump;
+    float* half_stage = st.half_stage;
     strata::core::Doorbell& db = *st.db;
     strata::kernels::PleTable& ple_table = *st.ple_table;
-    float*& d_parts = st.d_parts;
+    float* d_parts = st.d_parts;
     std::vector<std::unique_ptr<GpuStage>>& stages = st.stages;
-    GpuStage* const& last_st = st.last_st;
-    const bool& mtp_first = st.mtp_first;
+    GpuStage* const last_st = st.last_st;
+    const bool mtp_first = st.mtp_first;
     std::vector<std::pair<int32_t, int32_t>>& profile = st.profile;
     std::vector<std::pair<int32_t, int32_t>>& profile_loaded = st.profile_loaded;
-    const bool& pf_borrow = st.pf_borrow;
-    bool& pipe_auto_stateful = st.pipe_auto_stateful;
+    const bool pf_borrow = st.pf_borrow;
+    bool pipe_auto_stateful = st.pipe_auto_stateful;
     strata::exec::SplitSearchState& split_search_state = *st.split_search_state;
     std::vector<std::pair<int32_t, int32_t>>& profile_all = st.profile_all;
     std::string& numa_why = st.numa_why;
     std::string& pipe_auto_path = st.pipe_auto_path;
     std::string& pipe_auto_layout = st.pipe_auto_layout;
     // qfn-host unit 1c: the old :5179-:6477 moved to QfnEngine::load_sessions() (models/qfn/qfn_engine.cpp)
-    const uint64_t& kv_host_solo = st.kv_host_solo;
-    const uint64_t& kv_host_one_conv = st.kv_host_one_conv;
-    bool& batch_mtp = st.batch_mtp;
+    const uint64_t kv_host_solo = st.kv_host_solo;
+    const uint64_t kv_host_one_conv = st.kv_host_one_conv;
+    bool batch_mtp = st.batch_mtp;
     std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>>& bslot_ss = st.bslot_ss;
-    std::function<int(size_t)>& eslot_dev = st.eslot_dev;
-    int& batch_wanted0 = st.batch_wanted0;
-    bool& window_clamped = st.window_clamped;
-    const bool& grouped = st.grouped;
-    const int& n_groups = st.n_groups;
-    const int64_t& fast_lane_max = st.fast_lane_max;
-    const int& pm_group_rows = st.pm_group_rows;
-    const bool& spec_pipe = st.spec_pipe;
-    const int& spec_rows = st.spec_rows;
-    const int& spec_chain = st.spec_chain;
-    const float& spec_gate = st.spec_gate;
-    const int& spec_copy_rows = st.spec_copy_rows;
-    const int& spec_copy = st.spec_copy;
-    const float& spec_adapt = st.spec_adapt;
-    const int& spec_rows_lo = st.spec_rows_lo;
-    const float& spec_gate_lo = st.spec_gate_lo;
+    int batch_wanted0 = st.batch_wanted0;
+    bool window_clamped = st.window_clamped;
+    const bool grouped = st.grouped;
+    const int n_groups = st.n_groups;
+    const int64_t fast_lane_max = st.fast_lane_max;
+    const int pm_group_rows = st.pm_group_rows;
+    const bool spec_pipe = st.spec_pipe;
+    const int spec_rows = st.spec_rows;
+    const int spec_chain = st.spec_chain;
+    const float spec_gate = st.spec_gate;
+    const int spec_copy_rows = st.spec_copy_rows;
+    const int spec_copy = st.spec_copy;
+    const float spec_adapt = st.spec_adapt;
+    const int spec_rows_lo = st.spec_rows_lo;
+    const float spec_gate_lo = st.spec_gate_lo;
     strata::program::window_plan::Limits& plan_limits = *st.plan_limits;
-    double& fl_lane_row_ms = st.fl_lane_row_ms;
+    double fl_lane_row_ms = st.fl_lane_row_ms;
     std::map<int64_t, std::pair<double, int64_t>>& fl_fixed_ms = st.fl_fixed_ms;
     strata::core::MtpDrafter& mtp = *st.mtp;
 #if defined(SAGUARO_HAVE_DFLASH2)
     strata::core::Dflash2Drafter& df2 = *st.df2;
 #endif
 #if defined(SAGUARO_HAVE_DFLASH2)
-    bool& use_df2 = st.use_df2;
+    bool use_df2 = st.use_df2;
 #endif
 #if defined(SAGUARO_HAVE_DFLASH2)
     strata::core::DmtpDrafter& dm = *st.dm;
 #endif
 #if defined(SAGUARO_HAVE_DFLASH2)
-    bool& use_dm = st.use_dm;
+    bool use_dm = st.use_dm;
 #endif
     std::vector<std::unique_ptr<strata::core::MtpDrafter>>& slot_mtp = st.slot_mtp;
     strata::core::MtpPassRunner& mtp_pass_runner = *st.mtp_pass_runner;
-    bool& mtp_pass_ok = st.mtp_pass_ok;
-    bool& mtp_pass_why_logged = st.mtp_pass_why_logged;
-    bool& mtp_pass_refused_logged = st.mtp_pass_refused_logged;
-    std::function<bool(std::string&)>& mtp_pass_idle = st.mtp_pass_idle;
-    bool& dedicated_run = st.dedicated_run;
+    bool mtp_pass_ok = st.mtp_pass_ok;
+    bool mtp_pass_why_logged = st.mtp_pass_why_logged;
+    bool mtp_pass_refused_logged = st.mtp_pass_refused_logged;
+    bool dedicated_run = st.dedicated_run;
 #if defined(SAGUARO_GPU_METAL)
     std::string& metal_give_why = st.metal_give_why;
 #endif
-    std::function<bool(int64_t)>& solo_host_fit_r = st.solo_host_fit_r;
-    std::function<int64_t()>& solo_backed_cells = st.solo_backed_cells;
-    std::function<void(int64_t)>& solo_host_trim = st.solo_host_trim;
-    const int64_t& n_vocab = st.n_vocab;
+    const int64_t n_vocab = st.n_vocab;
     strata::core::NativeHead& native_head = *st.native_head;
-    float*& d_logits = st.d_logits;
-    bool& prefill_head_alias_bound = st.prefill_head_alias_bound;
-    const void*& prefill_head_alias_at = st.prefill_head_alias_at;
+    float* d_logits = st.d_logits;
+    bool prefill_head_alias_bound = st.prefill_head_alias_bound;
+    const void* prefill_head_alias_at = st.prefill_head_alias_at;
     std::function<bool(int64_t, int64_t)>& main_vram_fit = st.main_vram_fit;
     std::function<int(int, bool)>& ram_reclaim = st.ram_reclaim;
     std::function<int(size_t, int, bool)>& vram_reclaim = st.vram_reclaim;
     std::vector<float>& logits = st.logits;
-    const bool& fl_adaptive = st.fl_adaptive;
-    const int64_t& fl_adaptive_max = st.fl_adaptive_max;
-    const bool& mtp_passes_on = st.mtp_passes_on;
+    const bool fl_adaptive = st.fl_adaptive;
+    const int64_t fl_adaptive_max = st.fl_adaptive_max;
+    const bool mtp_passes_on = st.mtp_passes_on;
     strata::core::ModelGeometry& draft_geometry = *st.draft_geometry;
     // qfn-host unit 1d: the old :6478-:7911 moved to QfnEngine::load_tiers() (models/qfn/qfn_engine.cpp)
     strata::core::FileExpertSource& src = *st.src;
     strata::core::ArenaExpertSource& arena_src = *st.arena_src;
-    strata::core::ExpertSource*& srcp = st.srcp;
+    strata::core::ExpertSource* srcp = st.srcp;
     strata::core::ExpertCache& xcache = *st.xcache;
-    const bool& auto_cache = st.auto_cache;
-    bool& reserve_adapted = st.reserve_adapted;
+    const bool auto_cache = st.auto_cache;
+    bool reserve_adapted = st.reserve_adapted;
     strata::kernels::cpu::ExpertPool& pool = *st.pool;
-    // qfn-host unit 1e: the old :7912-:9132 moved to QfnEngine::load_graphs() (models/qfn/qfn_engine.cpp)
     std::array<strata::core::RemoteExperts, 3>& remote_experts = *st.remote_experts;
     std::unique_ptr<strata::core::RemoteExpertOpt>& remote_opt = st.remote_opt;
     strata::core::PeerExperts& peer = *st.peer;
     Drive& drive = *st.drive;
-    std::function<bool(int64_t, int32_t)>& helper_holds = st.helper_holds;
     strata::core::RouterLookahead& lookahead = *st.lookahead;
-    std::FILE*& routing = st.routing;
-    strata::core::PoolFn& pool_fn = st.pool_fn;
-    strata::core::HitFn& hit_fn = st.hit_fn;
-    void*& pool_user = st.pool_user;
+    std::FILE* routing = st.routing;
+    strata::core::PoolFn pool_fn = st.pool_fn;
+    strata::core::HitFn hit_fn = st.hit_fn;
+    void* pool_user = st.pool_user;
     strata::core::SessionGraphs& gr = *st.gr;
-    std::function<bool()>& graphs_stale = st.graphs_stale;
-    std::function<bool(void*)>& run_head = st.run_head;
-    float*& d_emb = st.d_emb;
-    int*& d_next = st.d_next;
-    void*& token_stream = st.token_stream;
-    std::function<bool(int64_t, int64_t)>& put_input = st.put_input;
+    float* d_emb = st.d_emb;
+    int* d_next = st.d_next;
+    void* token_stream = st.token_stream;
     strata::kernels::SamplerParams& sp = *st.sp;
-    std::FILE*& dump = st.dump;
-    bool& hdr_written = st.hdr_written;
-    const int64_t& dump_positions = st.dump_positions;
-    std::FILE*& layer_dump = st.layer_dump;
-    float*& layer_stage = st.layer_stage;
-    const size_t& layer_floats = st.layer_floats;
+    std::FILE* dump = st.dump;
+    bool hdr_written = st.hdr_written;
+    const int64_t dump_positions = st.dump_positions;
+    std::FILE* layer_dump = st.layer_dump;
+    float* layer_stage = st.layer_stage;
+    const size_t layer_floats = st.layer_floats;
     std::vector<int64_t>& produced = st.produced;
-    double& total_ms = st.total_ms;
-    double& prefill_ms = st.prefill_ms;
-    const Clock::time_point& t_start = st.t_start;
-    double& ttft_ms = st.ttft_ms;
-    const int64_t& n_prompt = st.n_prompt;
-    int64_t& tok = st.tok;
+    double total_ms = st.total_ms;
+    double prefill_ms = st.prefill_ms;
+    const Clock::time_point t_start = st.t_start;
+    double ttft_ms = st.ttft_ms;
+    const int64_t n_prompt = st.n_prompt;
+    int64_t tok = st.tok;
     strata::core::SessionLoopScratch& loop_scratch = *st.loop_scratch;
     strata::core::TokenGraph& tgraph = *st.tgraph;
     std::vector<int32_t>& host_res = st.host_res;
-    std::function<cudaError_t(int32_t*)>& res_put = st.res_put;
-    int32_t*& d_res = st.d_res;
+    int32_t* d_res = st.d_res;
     strata::core::TokenHits& thits = *st.thits;
-    const bool& graph_hits = st.graph_hits;
-    std::function<void()>& token_graphs_stale = st.token_graphs_stale;
+    const bool graph_hits = st.graph_hits;
     strata::obs::TokenPhases& token_phases = *st.token_phases;
     int32_t (&hdr)[2] = st.hdr;
+    const bool disjoint_adapt = st.disjoint_adapt;
+    const bool want_token_graph = st.want_token_graph;
+    // The lambdas the serve loop calls, each word for word where the compiler sees it (tools/qfn_host_move_proof.py)
+    auto eslot_dev = [&](size_t k) { return k == 0 ? primary_device : stages[k - 1]->dev; };
+    // The pass runner's idle where the slot drafters' idle is checked before a new round or a K/V save/restore:
+    // a round's last K/V writes land on the runner's own stream, which the slot drafters' idle does not cover.
+    // Off (or never set up): true without touching the runner.
+    auto mtp_pass_idle = [&](std::string& e) {
+        return !mtp_passes_on || mtp_pass_runner.idle(e);
+    };
+    auto solo_host_fit = [&](int64_t cells) -> bool {
+        if (!strata::core::session_host_fit(ss, cells)) return false;
+        for (auto& st : stages)
+            if (!strata::core::session_host_fit(st->ss, cells)) return false;
+        return true;
+    };
+    auto solo_host_fit_r = [&](int64_t cells) -> bool {
+        while (!solo_host_fit(cells))
+            if (!strata::core::qsa_host_pin_failed() || !ram_reclaim || ram_reclaim(-1, false) != 0) return false;
+        return true;
+    };
+    // P124e (round 8, manager card): the cells a prompt read on the solo conversation may index - where its
+    // host copies, device follow state and RoPE rows ALL have memory behind them (every stage's session; the
+    // context's own end caps it).  Reads run inside it; the fits grow it ahead of the chunk that needs more.
+    auto solo_backed_cells = [&]() -> int64_t {
+        int64_t b = strata::core::session_backed_cells(ss);
+        for (auto& st : stages) b = std::min(b, strata::core::session_backed_cells(st->ss));
+        return b;
+    };
+    // (the host copies only: the VRAM ring's residency map may name any of its slots, so the solo session's VRAM pools
+    // keep what they grew to - a slot trims its own only with its state reset)
+    auto solo_host_trim = [&](int64_t cells) {
+        uint64_t n = strata::core::session_host_trim(ss, cells);
+        for (auto& st : stages) n += strata::core::session_host_trim(st->ss, cells);
+        if (n > 0)
+            std::fprintf(stderr, "saguaro serve: the solo session's K/V copy gives back %.0f MiB of pinned RAM\n",
+                         (double) n / 1048576.0);
+    };
+    auto helper_holds = [&](int64_t l, int32_t e) -> bool {
+        if (!disjoint_adapt) return false;
+        for (int r = 0; r < drive.d.remote_count; ++r)
+            if (drive.d.remote[r]->holds(l, e)) return true;
+        return false;
+    };
+    // P125z2: re-capture if the elastic host copies moved while the graphs were not running (the captured
+    // graphs bake the host bases; a give-back's epoch bump says they are stale - refuse to replay them).
+    // Review #11 F6: a FAILED re-capture no longer ends the engine. A capture failure is transient company
+    // (a hiccup that the gated capture now keeps a give-back's device sync out of, a VRAM/pin moment), so
+    // try once more after a short pause; if that fails too, keep serving: the token graph does not use gr,
+    // and the NEXT token retries the capture (the uncaptured gr is re-captured here on sight, so a hiccup
+    // costs a detour, not a restart - the shape token_graphs_stale already gives the token graph). Only
+    // when neither graph can serve the token at all does the caller's `return 1` remain reachable.
+    auto graphs_stale = [&ss, &gr, &wt, &g, &d_parts, &o, multi_gpu, &split_at]() {
+        if (gr.captured && gr.host_epoch != 0 &&
+            !strata::core::host_graph_stale(gr.host_epoch, strata::core::session_host_epoch(ss)))
+            return false;   // current
+        if (gr.captured) strata::core::session_graphs_free(gr);
+        std::string e2;
+        if (strata::core::session_capture(wt, g, ss, d_parts, gr, e2, /*split=*/o.gpu_stages, 0,
+                                          multi_gpu ? split_at[0] : -1))
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));   // the one retry (a transient hiccup)
+        if (strata::core::session_capture(wt, g, ss, d_parts, gr, e2, /*split=*/o.gpu_stages, 0,
+                                          multi_gpu ? split_at[0] : -1))
+            return false;
+        std::fprintf(stderr, "saguaro generate: the layer graphs re-capture failed (%s); retrying next token\n",
+                     e2.c_str());
+        return true;
+    };
+    auto run_head = [&](void* stream) -> bool {
+        if (!native_head.loaded())
+            return strata::core::lm_head(wt, g, ss.block, d_logits, stream, err);
+        return strata::core::lm_head_mix(wt, g, ss.block, stream, err) &&
+               native_head.run(ss.block.mixed, d_logits, stream, err);
+    };
+    auto put_input = [&](int64_t tok, int64_t pos) -> bool {
+        if (!strata::core::embed_row(wt, g, tok, d_emb, token_stream, err)) {
+            std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+            return false;
+        }
+        if (pos == 0) {
+            strata::core::session_zero(ss, g, d_emb, token_stream);
+        } else {
+            for (int64_t c = 0; c < g.hc; ++c)
+                if (cudaMemcpyAsync(ss.R + (size_t) c * g.n_embd, d_emb, (size_t) g.n_embd * 4,
+                                    cudaMemcpyDeviceToDevice, (cudaStream_t) token_stream) != cudaSuccess) {
+                    std::fprintf(stderr, "saguaro generate: the residual broadcast failed\n");
+                    return false;
+                }
+        }
+        return o.stream_token || strata::core::device_sync() == cudaSuccess;
+    };
+    auto res_put = [&host_res](int32_t* dst) -> cudaError_t {
+        const cudaError_t e = cudaMemcpy(dst, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        return e != cudaSuccess ? e : cudaStreamSynchronize(nullptr);
+    };
+    // P125z2 FIX-FIRST 4: the token graph is captured ONCE (unlike `gr`, whose re-capture the `graphs_stale`
+    // lambda above does). Prefix-mode grows bump whenever the alias moves and trims always bump, so an ordinary
+    // grow/trim during a served conversation would otherwise make session_run_token refuse at the next token and
+    // the decode loop would `return 1` - killing and restarting the engine. Re-capture the token graph at the
+    // current bases here (the same way `gr` is re-captured), so a give-back costs a re-capture and not a restart;
+    // if the re-capture itself fails the graph is left uncaptured and this token runs the layer-graph loop.
+    auto token_graphs_stale = [&]() {
+        if (!want_token_graph) return;
+        // Re-capture when the run wants a token graph but does not currently hold a current one: never captured
+        // (or freed by a staleness fallback), or captured but the pools' epoch moved since. Re-capturing keeps
+        // serve on the token graph across grow/trim rounds instead of restarting the engine or losing it.
+        const bool stale = tgraph.captured &&
+                           strata::core::host_graph_stale(tgraph.host_epoch, strata::core::session_host_epoch(ss));
+        if (tgraph.captured && !stale) return;
+        if (tgraph.captured) strata::core::token_graph_free(tgraph);
+        std::string e2;
+        if (!strata::core::session_capture_token(wt, g, ss, d_parts, loop_scratch.y_miss, loop_scratch.parts_bytes,
+                                                 tgraph, e2, thits.on() ? &thits : nullptr))
+            std::fprintf(stderr, "saguaro generate: token graph re-capture: %s\n", e2.c_str());
+    };
 
     // ================================ plan v0.3 P8: THE PERSISTENT ENGINE (--serve) ================================
     //

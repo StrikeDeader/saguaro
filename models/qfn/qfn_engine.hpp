@@ -196,7 +196,6 @@ struct LoadState {
     uint64_t kv_host_one_conv = 0;
     bool batch_mtp = false;
     std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>> bslot_ss;
-    std::function<int(size_t)> eslot_dev;
     int batch_wanted0 = 0;
     bool window_clamped = false;
     bool grouped = false;
@@ -233,15 +232,10 @@ struct LoadState {
     bool mtp_pass_ok = false;
     bool mtp_pass_why_logged = false;
     bool mtp_pass_refused_logged = false;
-    std::function<bool(std::string&)> mtp_pass_idle;
-    std::function<bool(int64_t)> solo_host_fit;
     bool dedicated_run = false;
 #if defined(SAGUARO_GPU_METAL)
     std::string metal_give_why;
 #endif
-    std::function<bool(int64_t)> solo_host_fit_r;
-    std::function<int64_t()> solo_backed_cells;
-    std::function<void(int64_t)> solo_host_trim;
     const strata::core::WeightRef* wo = nullptr;
     int64_t n_vocab = 0;
     std::optional<strata::core::NativeHead> native_head;
@@ -271,19 +265,15 @@ struct LoadState {
     std::optional<strata::core::PeerExperts> peer;
     std::optional<Drive> drive;
     bool disjoint_adapt = false;
-    std::function<bool(int64_t, int32_t)> helper_holds;
     std::optional<strata::core::RouterLookahead> lookahead;
     std::FILE* routing = nullptr;
     strata::core::PoolFn pool_fn = nullptr;
     strata::core::HitFn hit_fn = nullptr;
     void* pool_user = nullptr;
     std::optional<strata::core::SessionGraphs> gr;
-    std::function<bool()> graphs_stale;
-    std::function<bool(void*)> run_head;
     float* d_emb = nullptr;
     int* d_next = nullptr;
     void* token_stream = nullptr;
-    std::function<bool(int64_t, int64_t)> put_input;
     std::optional<strata::kernels::SamplerParams> sp;
     std::FILE* dump = nullptr;
     bool hdr_written = false;
@@ -303,12 +293,10 @@ struct LoadState {
     std::optional<strata::core::TokenGraph> tgraph;
     TokenGraphFree tgraph_free;
     std::vector<int32_t> host_res;
-    std::function<cudaError_t(int32_t*)> res_put;
     int32_t* d_res = nullptr;
     std::optional<strata::core::TokenHits> thits;
     bool graph_hits = false;
     bool want_token_graph = false;
-    std::function<void()> token_graphs_stale;
     std::optional<strata::obs::TokenPhases> token_phases;
     int32_t hdr[2] = {0, 0};
     // <next state>

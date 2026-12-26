@@ -4244,7 +4244,7 @@ int QfnEngine::load_sessions() {
     // copies and init_slots all move to the primary together.  A layer split requires primary 0 (checked above),
     // and every run without SAGUARO_PRIMARY_DEVICE keeps 0, so both are byte-identical to before.  The later
     // stages' slots stay on their stage's card.
-    std::function<int(size_t)>& eslot_dev = state_.eslot_dev = [&](size_t k) { return k == 0 ? primary_device : stages[k - 1]->dev; };
+    auto eslot_dev = [&](size_t k) { return k == 0 ? primary_device : stages[k - 1]->dev; };
     if (o.batch != 0) {
         const int cap = strata::kernels::kVerifyMaxT;
         // the Mac build runs its slots on the decode window's (metal/src/engine/window.cpp), at most kMetalMaxSlots
@@ -4703,12 +4703,7 @@ int QfnEngine::load_sessions() {
     bool& mtp_pass_ok = state_.mtp_pass_ok = false;               // the runner is set up (the switch on and its setup succeeded); false: every round goes slot by slot
     bool& mtp_pass_why_logged = state_.mtp_pass_why_logged = false;       // the per-slot fallback's first reason, logged once
     bool& mtp_pass_refused_logged = state_.mtp_pass_refused_logged = false;   // a refused pass launch (the round ended short), logged once
-    // The pass runner's idle where the slot drafters' idle is checked before a new round or a K/V save/restore:
-    // a round's last K/V writes land on the runner's own stream, which the slot drafters' idle does not cover.
-    // Off (or never set up): true without touching the runner.
-    std::function<bool(std::string&)>& mtp_pass_idle = state_.mtp_pass_idle = [&](std::string& e) {
-        return !mtp_passes_on || mtp_pass_runner.idle(e);
-    };
+    // seam: mtp_pass_idle stays in main() (only the serve loop calls it)
     if (!o.mtp.empty()) {
         if (o.spec < 2) {
             std::fprintf(stderr, "saguaro generate: --mtp is ignored without --spec T (T >= 2)\n");
@@ -4866,7 +4861,7 @@ int QfnEngine::load_sessions() {
     // is parked from them after a new request has started).  P124e: `cells` 1 pins one growth step (about 32768 cells) -
     // the start every conversation pays at load, the same at --max-context 262144 and 1048576 - done BEFORE the line
     // below, which is the manager's load-time number.
-    std::function<bool(int64_t)>& solo_host_fit = state_.solo_host_fit = [&](int64_t cells) -> bool {
+    auto solo_host_fit = [&](int64_t cells) -> bool {
         if (!strata::core::session_host_fit(ss, cells)) return false;
         for (auto& st : stages)
             if (!strata::core::session_host_fit(st->ss, cells)) return false;
@@ -5217,28 +5212,9 @@ int QfnEngine::load_sessions() {
     // window_kv_give) when the decode window says memory is short (window_kv_short) - this is why, for its line
     std::string& metal_give_why = state_.metal_give_why;
 #endif
-    std::function<bool(int64_t)>& solo_host_fit_r = state_.solo_host_fit_r = [&](int64_t cells) -> bool {
-        while (!solo_host_fit(cells))
-            if (!strata::core::qsa_host_pin_failed() || !ram_reclaim || ram_reclaim(-1, false) != 0) return false;
-        return true;
-    };
-    // P124e (round 8, manager card): the cells a prompt read on the solo conversation may index - where its
-    // host copies, device follow state and RoPE rows ALL have memory behind them (every stage's session; the
-    // context's own end caps it).  Reads run inside it; the fits grow it ahead of the chunk that needs more.
-    std::function<int64_t()>& solo_backed_cells = state_.solo_backed_cells = [&]() -> int64_t {
-        int64_t b = strata::core::session_backed_cells(ss);
-        for (auto& st : stages) b = std::min(b, strata::core::session_backed_cells(st->ss));
-        return b;
-    };
-    // (the host copies only: the VRAM ring's residency map may name any of its slots, so the solo session's VRAM pools
-    // keep what they grew to - a slot trims its own only with its state reset)
-    std::function<void(int64_t)>& solo_host_trim = state_.solo_host_trim = [&](int64_t cells) {
-        uint64_t n = strata::core::session_host_trim(ss, cells);
-        for (auto& st : stages) n += strata::core::session_host_trim(st->ss, cells);
-        if (n > 0)
-            std::fprintf(stderr, "saguaro serve: the solo session's K/V copy gives back %.0f MiB of pinned RAM\n",
-                         (double) n / 1048576.0);
-    };
+    // seam: solo_host_fit_r stays in main() (only the serve loop calls it)
+    // seam: solo_backed_cells stays in main() (only the serve loop calls it)
+    // seam: solo_host_trim stays in main() (only the serve loop calls it)
     // THE HEAD BEFORE THE CACHE, AND BEFORE THE ARENA.  The expert cache takes what is free minus the reserve, so
     // everything allocated after it comes out of the reserve.  The native head (~0.5 GB with IQ3_S) was loaded after
     // it and ate most of the 700 MiB: 128K IQ3_S ended with 30 MiB free, the driver paged, and a request stalled for
@@ -7292,12 +7268,7 @@ int QfnEngine::load_graphs() {
     // promotion candidates (it would sit in both caches).  Asked live, from the helper's own cache (RemoteExperts::holds,
     // #854), so an expert the helper's tier swaps in or out later is followed - never a copy taken at load.
     const bool& disjoint_adapt = state_.disjoint_adapt = [] { const char* v = std::getenv("SAGUARO_DISJOINT_ADAPT"); return v != nullptr && std::atoi(v) != 0; }();
-    std::function<bool(int64_t, int32_t)>& helper_holds = state_.helper_holds = [&](int64_t l, int32_t e) -> bool {
-        if (!disjoint_adapt) return false;
-        for (int r = 0; r < drive.d.remote_count; ++r)
-            if (drive.d.remote[r]->holds(l, e)) return true;
-        return false;
-    };
+    // seam: helper_holds stays in main() (only the serve loop calls it)
     for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
         drive.d.remote[drive.d.remote_count++] = &remote_experts[(size_t) r];
     drive.d.peer = peer.valid() ? &peer : nullptr;
@@ -7481,31 +7452,7 @@ int QfnEngine::load_graphs() {
             return 1;
         }
     }
-    // P125z2: re-capture if the elastic host copies moved while the graphs were not running (the captured
-    // graphs bake the host bases; a give-back's epoch bump says they are stale - refuse to replay them).
-    // Review #11 F6: a FAILED re-capture no longer ends the engine. A capture failure is transient company
-    // (a hiccup that the gated capture now keeps a give-back's device sync out of, a VRAM/pin moment), so
-    // try once more after a short pause; if that fails too, keep serving: the token graph does not use gr,
-    // and the NEXT token retries the capture (the uncaptured gr is re-captured here on sight, so a hiccup
-    // costs a detour, not a restart - the shape token_graphs_stale already gives the token graph). Only
-    // when neither graph can serve the token at all does the caller's `return 1` remain reachable.
-    std::function<bool()>& graphs_stale = state_.graphs_stale = [&ss, &gr, &wt, &g, &d_parts, &o, multi_gpu, &split_at]() {
-        if (gr.captured && gr.host_epoch != 0 &&
-            !strata::core::host_graph_stale(gr.host_epoch, strata::core::session_host_epoch(ss)))
-            return false;   // current
-        if (gr.captured) strata::core::session_graphs_free(gr);
-        std::string e2;
-        if (strata::core::session_capture(wt, g, ss, d_parts, gr, e2, /*split=*/o.gpu_stages, 0,
-                                          multi_gpu ? split_at[0] : -1))
-            return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));   // the one retry (a transient hiccup)
-        if (strata::core::session_capture(wt, g, ss, d_parts, gr, e2, /*split=*/o.gpu_stages, 0,
-                                          multi_gpu ? split_at[0] : -1))
-            return false;
-        std::fprintf(stderr, "saguaro generate: the layer graphs re-capture failed (%s); retrying next token\n",
-                     e2.c_str());
-        return true;
-    };
+    // seam: graphs_stale stays in main() (only the serve loop calls it)
 
     // **`--no-capture` AND THE EXPERTS ARE MUTUALLY EXCLUSIVE, AND SILENTLY SO.**
     //
@@ -7541,7 +7488,7 @@ int QfnEngine::load_graphs() {
 
     mem_mark("the expert cache and the graphs");
     std::fprintf(stderr, "saguaro generate: session is up (engine %s)\n", STRATA_VERSION);
-    std::function<bool(void*)>& run_head = state_.run_head = [&](void* stream) -> bool {
+    auto run_head = [&](void* stream) -> bool {
         if (!native_head.loaded())
             return strata::core::lm_head(wt, g, ss.block, d_logits, stream, err);
         return strata::core::lm_head_mix(wt, g, ss.block, stream, err) &&
@@ -7567,23 +7514,7 @@ int QfnEngine::load_graphs() {
     // broadcast to all `hc` streams.  After that `session_zero` would also wipe the recurrence, so the
     // broadcast is done directly.  Getting this wrong is invisible for exactly one token.
     void*& token_stream = state_.token_stream = o.stream_token ? main_cs : nullptr;
-    std::function<bool(int64_t, int64_t)>& put_input = state_.put_input = [&](int64_t tok, int64_t pos) -> bool {
-        if (!strata::core::embed_row(wt, g, tok, d_emb, token_stream, err)) {
-            std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
-            return false;
-        }
-        if (pos == 0) {
-            strata::core::session_zero(ss, g, d_emb, token_stream);
-        } else {
-            for (int64_t c = 0; c < g.hc; ++c)
-                if (cudaMemcpyAsync(ss.R + (size_t) c * g.n_embd, d_emb, (size_t) g.n_embd * 4,
-                                    cudaMemcpyDeviceToDevice, (cudaStream_t) token_stream) != cudaSuccess) {
-                    std::fprintf(stderr, "saguaro generate: the residual broadcast failed\n");
-                    return false;
-                }
-        }
-        return o.stream_token || strata::core::device_sync() == cudaSuccess;
-    };
+    // seam: put_input stays in main() (only the serve loop calls it)
 
     strata::kernels::SamplerParams& sp = state_.sp.emplace();
     sp.greedy = o.greedy;
@@ -7934,7 +7865,7 @@ int QfnEngine::load_graphs() {
     // The residency table is read by kernels on non-blocking streams, which do not wait for the legacy stream a plain
     // cudaMemcpy runs on, and a pageable copy can return before its DMA has landed: each upload waits for its own copy
     // (the current device's legacy stream, stream 0 - nothing else; HIP has no cudaStreamLegacy name, #550).
-    std::function<cudaError_t(int32_t*)>& res_put = state_.res_put = [&host_res](int32_t* dst) -> cudaError_t {
+    auto res_put = [&host_res](int32_t* dst) -> cudaError_t {
         const cudaError_t e = cudaMemcpy(dst, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
         return e != cudaSuccess ? e : cudaStreamSynchronize(nullptr);
     };
@@ -8020,26 +7951,7 @@ int QfnEngine::load_graphs() {
         }
         std::fprintf(stderr, "saguaro generate: token graph captured (48 layers, one launch per token)\n");
     }
-    // P125z2 FIX-FIRST 4: the token graph is captured ONCE (unlike `gr`, whose re-capture the `graphs_stale`
-    // lambda above does). Prefix-mode grows bump whenever the alias moves and trims always bump, so an ordinary
-    // grow/trim during a served conversation would otherwise make session_run_token refuse at the next token and
-    // the decode loop would `return 1` - killing and restarting the engine. Re-capture the token graph at the
-    // current bases here (the same way `gr` is re-captured), so a give-back costs a re-capture and not a restart;
-    // if the re-capture itself fails the graph is left uncaptured and this token runs the layer-graph loop.
-    std::function<void()>& token_graphs_stale = state_.token_graphs_stale = [&]() {
-        if (!want_token_graph) return;
-        // Re-capture when the run wants a token graph but does not currently hold a current one: never captured
-        // (or freed by a staleness fallback), or captured but the pools' epoch moved since. Re-capturing keeps
-        // serve on the token graph across grow/trim rounds instead of restarting the engine or losing it.
-        const bool stale = tgraph.captured &&
-                           strata::core::host_graph_stale(tgraph.host_epoch, strata::core::session_host_epoch(ss));
-        if (tgraph.captured && !stale) return;
-        if (tgraph.captured) strata::core::token_graph_free(tgraph);
-        std::string e2;
-        if (!strata::core::session_capture_token(wt, g, ss, d_parts, loop_scratch.y_miss, loop_scratch.parts_bytes,
-                                                 tgraph, e2, thits.on() ? &thits : nullptr))
-            std::fprintf(stderr, "saguaro generate: token graph re-capture: %s\n", e2.c_str());
-    };
+    // seam: token_graphs_stale stays in main() (only the serve loop calls it)
 
     // (the per-token term accumulators - the map's R34 obs half, P4 split's M3 - moved verbatim to
     //  saguaro_qfn/obs/token_phases.hpp: the comment block + the two declaration lines are the moved text, and the

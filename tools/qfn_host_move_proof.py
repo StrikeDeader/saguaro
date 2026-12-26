@@ -43,6 +43,10 @@ SEAMS = {
          "        .stage_count = (int) stages.size(),\n    };\n    if (const int split_search_rc"),
     ],
     "load_sessions": [
+        ("    // seam: mtp_pass_idle stays in main() (only the serve loop calls it)\n", "@5872-5877"),
+        ("    // seam: solo_host_fit_r stays in main() (only the serve loop calls it)\n", "@6386-6390"),
+        ("    // seam: solo_backed_cells stays in main() (only the serve loop calls it)\n", "@6391-6398"),
+        ("    // seam: solo_host_trim stays in main() (only the serve loop calls it)\n", "@6399-6407"),
         ("    std::vector<float>& logits = state_.logits = std::vector<float>((size_t) n_vocab);\n",
          "    std::vector<float> logits((size_t) n_vocab);\n"),
     ],
@@ -55,6 +59,10 @@ SEAMS = {
          "    } host_relief_scope;\n"),                # (the struct is qfn_engine.hpp's)
     ],
     "load_graphs": [
+        ("    // seam: helper_holds stays in main() (only the serve loop calls it)\n", "@8372-8377"),
+        ("    // seam: graphs_stale stays in main() (only the serve loop calls it)\n", "@8561-8585"),
+        ("    // seam: put_input stays in main() (only the serve loop calls it)\n", "@8647-8663"),
+        ("    // seam: token_graphs_stale stays in main() (only the serve loop calls it)\n", "@9106-9125"),
         ("    state_.scratch_free.p = &loop_scratch;   // seam (unit 1e): the guard lives in the state\n",
          "    struct ScratchFree {\n"
          "        strata::core::SessionLoopScratch* p;\n"
@@ -69,13 +77,14 @@ SEAMS = {
          "    int32_t hdr[2] = {0, 0};\n"),
     ],   # (the two guards are qfn_engine.hpp's, with a null check in TokenGraphFree)
 }
+# lambdas both halves call: word for word in the load and again in main()
+IN_BOTH = {"eslot_dev": (5413, 5413), "solo_host_fit": (6035, 6040), "run_head": (8621, 8626), "res_put": (9020, 9023)}
 FIRST = "    // ---- moved: "                               # the line before the first moved line
 LAST = "    // ---- end of the moved lines"               # the line after the last one
 
 
 def undo(line: str) -> str:
-    """A state declaration back to the local it was (a lambda's is a std::function there)."""
-    line = re.sub(r"^    std::function<.*?>& (\w+) = state_\.\1 = \[", r"    auto \1 = [", line)
+    """A state declaration back to the local it was."""
     for new, old in ((r"& (\w+) = state_\.\2\.emplace\(\);", r" \2;"), (r"& (\w+) = state_\.\2\s*=", r" \2 ="),
                      (r"& (\w+) = state_\.\2;", r" \2;")):
         line = re.sub(r"^(    \S.*?)" + new, r"\1" + old, line)
@@ -119,6 +128,10 @@ def main() -> int:
         bad += bool(diff)
         print(f"{step}: old :{a}-:{b}, {b - a + 1} lines, {decls} of them state declarations, "
               f"{len(SEAMS.get(step, []))} seams: {'DIFFERS' if diff else 'equal'}")
+    for name, (x, y) in IN_BOTH.items():
+        if gen_text.count("\n".join(old[x - 1:y]) + "\n") != 1:
+            bad += 1
+            print(f"main(): {name}, old :{x}-:{y}, does not stand there word for word")
     end = max(b for _, b in STEPS.values())
     rest = old[end:]
     same = gen[-len(rest):] == rest
