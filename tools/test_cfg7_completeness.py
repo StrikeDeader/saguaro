@@ -311,6 +311,7 @@ KEY_PINS = {
     "serve/model_host.py": {                  # (the model host's driver: the descriptor its command line is built
         "copy_count": X(DESC),                #  (serve/host_copies.py writes it)
         "draft_fixed": X(DESC),
+        "root_doc": X(DESC),
         "devices": X(DESC),                   #  from - the generic host's settings move into settings.toml with
         "engine": X(DESC),                    #  the host's P6 entry, a follow-up)
         "exe": X(VISION_EXE),

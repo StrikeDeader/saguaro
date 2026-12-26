@@ -106,6 +106,7 @@ struct Args {
     double save_delay = 120;
     int copies = 1;                 // the processes that serve this model on this machine: each plans its part of the RAM and its exit save
     bool draft_fixed = false;       // every step verifies all drafts
+    bool root_doc = false;          // a request's named shared-document cut is a root (off until measured)
     std::string pick = "card";      // where tokens are picked: card, host, or check (both, the differences logged)
 };
 
@@ -126,7 +127,7 @@ int usage() {
                  "[--max-context N] [--chunk N] [--draft D] [--cells N] [--session-dir D] [--resident N] "
                  "[--prompt-cache-root N] [--decode-share X] [--save-delay S] [--session-keep-free-gb N] "
                  "[--keep N] [--kv-window N] [--numa 0,0,1,1] [--p2p 0-1,2-3|none] [--layout <row>] "
-                 "[--settings-file <config>] [--json] [--draft-fixed] [--pick card|host|check] "
+                  "[--settings-file <config>] [--json] [--draft-fixed] [--root-doc] [--pick card|host|check] "
                  "[--turn-token N] [--root-token N] [--copies N] "
                  "[--describe | --plan | --serve]\n");
     return 2;
@@ -169,6 +170,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (k == "--chunk") a.chunk = std::atoi(next().c_str());
         else if (k == "--draft") a.draft = std::atoi(next().c_str());
         else if (k == "--draft-fixed") a.draft_fixed = true;
+        else if (k == "--root-doc") a.root_doc = true;
         else if (k == "--copies") a.copies = std::max(1, std::atoi(next().c_str()));
         else if (k == "--pick") {
             a.pick = next();
@@ -294,6 +296,8 @@ std::string settings_seed(Args& a, const std::string& path) {
         err = "the config's \"pick\" is card, host or check, not " + a.pick;
     if (const strata_fmt::JVal* v = j.get("draft_fixed"))   // (host_args: any true value)
         a.draft_fixed = v->t == strata_fmt::JVal::BOOL ? v->bv() : (v->t == strata_fmt::JVal::NUM && v->f() != 0);
+    if (const strata_fmt::JVal* v = j.get("root_doc"))   // (host_args: any true value; off by default)
+        a.root_doc = v->t == strata_fmt::JVal::BOOL ? v->bv() : (v->t == strata_fmt::JVal::NUM && v->f() != 0);
     if (!err.empty()) return err;
     // devices / numa: one number or a list of them (host_args writes a list).  The config's list
     // REPLACES the defaults (Args' devices starts at {0}; appending to it would name card 0 twice).
@@ -1002,6 +1006,10 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     hc.turn_token = a.turn_token;
     hc.root_token = a.root_token;
     hc.root_min = a.root_min;
+    hc.root_doc = a.root_doc;
+    if (a.root_doc)
+        std::fprintf(stderr, "[host] --root-doc is on: a request's named shared-document cut (bgen k=v "
+                             "root_doc) is kept as a shared opening; off by default until measured on a card\n");
     hc.decode_share = a.decode_share >= 0 ? a.decode_share : model->reads_beside() ? 1 : 0;
     hc.save_delay_s = a.save_delay;
     hc.vision_file = a.mmproj;   // (the picture cache's key part: another mmproj never reuses these rows)

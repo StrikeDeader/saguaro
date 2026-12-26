@@ -72,6 +72,23 @@ The setup answers **two chats at once** on each copy. Raise `"parallel"` in the 
 As the setup installs it, saved conversations are kept in RAM only: up to 64 of them, and they are lost when the
 server stops. To keep them on disk, add `"session_dir": "path/to/the/folder"` to the model's config.
 
+## Shared openings (chats that begin with the same long document)
+
+By default the model host shares only the part before the first user turn: chats that open with the same
+long document read the document again. With `"root_doc": true` in the model's config (the host flag
+`--root-doc`, or `"root_doc": true` in a `--settings-file`), a request that names the document's end - the
+server sends it as the bgen k=v `root_doc=<token count>` - is kept as a shared opening at that position:
+the first chat reads the document once, and later chats whose prompts start with the same tokens take
+that state and read on from the document's end. The cut is kept only past the system opening, before the
+last turn boundary, at or past `prompt_cache_root`, and with no picture below it; any other named cut is
+ignored and the usual opening is used. The answers are the same with and without it (the same rows are
+read; a shared opening rounds only as today's shared system prompt does).
+
+It is **off until measured on a card**. The card test is: four chats, each beginning with the same
+20,000-token document and a different short question, run with `--root-doc` off and on - time to first
+answer for the second, third and fourth chats, and the tokens read; on, the three later chats must read
+only their questions. No card test has run yet.
+
 ## Thinking and sampling
 
 - **Reasoning effort:** low, medium, high or xhigh. The default is **xhigh**. The model has no "off": asking for no
