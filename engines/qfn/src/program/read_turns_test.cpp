@@ -43,7 +43,10 @@ static Run simulate(bool turns, int chunks, double chunk_ms, double need, double
 }
 
 int main() {
-    check(!rt::on(nullptr) && !rt::on("") && !rt::on("0") && rt::on("1"), "the switch is off unless set");
+    check(rt::default_on(false, false) && !rt::default_on(true, false) && !rt::default_on(false, true), "on with CUDA, off on HIP and Metal");
+    check(rt::on(nullptr) == rt::kDefaultOn && rt::on("") == rt::kDefaultOn, "unset or empty: the backend's default");
+    for (const bool dflt : {false, true})
+        check(rt::on(nullptr, dflt) == dflt && rt::on("", dflt) == dflt && !rt::on("0", dflt) && rt::on("1", dflt), "0 and 1 win over any default");
     check(rt::applies(true, true, false, false), "a text read where the slots wait takes turns");
     check(!rt::applies(false, true, false, false), "switch off");
     check(!rt::applies(true, false, false, false), "reads that run beside the slots");

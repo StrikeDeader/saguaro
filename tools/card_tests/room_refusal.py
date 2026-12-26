@@ -34,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cardrun                     # noqa: E402
 import host_grow_edge as H         # noqa: E402
 
-WORK_S = 520                       # then the server's stop: up to 60 s more
+WORK_S = 900                       # then the server's stop: up to 60 s more
 REFUSED = "refused this conversation's memory"
 WAITS = re.compile(r"the slots waiting for each read: (.*)")   # the engine's start line: no answer runs beside a read
 NUMBERS = re.compile(r"at least ([\d,]+) MiB more is needed, ([\d,]+) MiB are available and ([\d,]+) MiB")
@@ -254,7 +254,7 @@ def main(argv: list) -> int:
     ap.add_argument("--gpu", type=int, default=1)
     ap.add_argument("--leave-mib", type=int, default=3700)
     ap.add_argument("--max-gap", type=float, default=3.0)
-    ap.add_argument("--work-s", type=int, default=WORK_S, help="the longest an arm may take (SAGUARO_READ_TURNS=1: 900)")
+    ap.add_argument("--work-s", type=int, default=WORK_S, help="the longest an arm may take")
     ap.add_argument("--dry-run", action="store_true", help="check the set-up and say the plan; start nothing")
     a = ap.parse_args(argv[1:])
     WORK_S = a.work_s

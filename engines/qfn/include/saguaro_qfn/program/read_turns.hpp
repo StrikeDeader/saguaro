@@ -23,8 +23,18 @@ inline constexpr double kAnswerMs = 10000.0;  ///< the most the answers get betw
 inline constexpr double kIdleMs = 50.0;       ///< with kIdleLooks: no window or draft under way for so long ...
 inline constexpr int kIdleLooks = 8;          ///< ... and at so many looks in a row (one slow step is not idleness)
 
-/// SAGUARO_READ_TURNS: on only when set and nonzero (off until measured).
-inline bool on(const char* e) { return e != nullptr && std::atoi(e) != 0; }
+/// The default: on with CUDA (P40, experts from the file: an answer's longest pause 106.5 -> 2.7 s), off where unmeasured.
+constexpr bool default_on(bool hip, bool metal) { return !hip && !metal; }
+#if defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)
+inline constexpr bool kDefaultOn = default_on(true, false);
+#elif defined(SAGUARO_GPU_METAL)
+inline constexpr bool kDefaultOn = default_on(false, true);
+#else
+inline constexpr bool kDefaultOn = default_on(false, false);
+#endif
+
+/// SAGUARO_READ_TURNS: 1 on, 0 off, unset or empty the backend's default.
+inline bool on(const char* e, bool dflt = kDefaultOn) { return e == nullptr || *e == '\0' ? dflt : std::atoi(e) != 0; }
 
 /// Whether a read takes turns: the switch, a setup whose slots wait for reads, and a plain text read (a picture's read
 /// owns the position table until it ends, a vector-off request the engine).

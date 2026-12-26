@@ -14304,6 +14304,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             std::fprintf(stderr, "saguaro batch: prompts are read into their slots%s%s\n",
                          adm_serial != nullptr ? ", the slots waiting for each read: " : "",
                          adm_serial != nullptr ? adm_serial : "");
+            if (adm_serial != nullptr && strata::program::read_turns::on(std::getenv("SAGUARO_READ_TURNS")))
+                std::fprintf(stderr, "saguaro batch: a long read and the answers take turns (SAGUARO_READ_TURNS=0: off)\n");
         }
         // what the server's Monitor tab shows (servers before 0.1.8 skip unknown lines until READY)
         {
@@ -21249,7 +21251,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (ok) mrope_identity = true;
             return ok;
         };
-        // SAGUARO_READ_TURNS (read_turns.hpp; off until measured): where the slots wait for a read (adm_serial), the read
+        // SAGUARO_READ_TURNS (read_turns.hpp; on by default with CUDA): where the slots wait for a read (adm_serial), the read
         // and the answers take turns at its chunk ends.  The answers' turn never overlaps a read: its thread has ended
         // and its run gave the prompt's buffers back
         static const bool read_turns_on = strata::program::read_turns::on(std::getenv("SAGUARO_READ_TURNS"));
