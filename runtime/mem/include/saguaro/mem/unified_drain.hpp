@@ -314,6 +314,10 @@ public:
     // conversation is saved and given back for the regrow: that waits for the read's end.
     void set_mid_read(bool on) { mid_read_ = on; }
 
+    // A slot's K/V shrank to the shorter conversation that took it: the size that brought a warn was with those cells in
+    // memory, the arena may try it again (as after lasting_warn's give).  The regrow stays tick()'s, step by step.
+    void kv_gave() { size_set_ = false; }
+
     // One posted ask. Returns the bytes the arena gave (0: a CLEAR, or a gate skipped it).
     size_t run(const PressureRequest& r) {
         if (!mine(r)) return 0;   // not the unified pool's ask

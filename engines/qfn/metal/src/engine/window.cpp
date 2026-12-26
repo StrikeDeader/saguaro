@@ -243,6 +243,8 @@ public:
     // 1.3.11: an idle conversation's K/V gives way (mac_facts.hpp: kv_idle_give, kv_take_cap; the host's vram_reclaim
     // picks the conversation, saves it, and calls kv_give on its slot)
     bool kv_short(int64_t want, std::string& why);   // this slot's K/V grown to `want` cells: should an idle one give way?
+    uint64_t kv_taken() const { return kv_taken_.load(std::memory_order_relaxed); }
+    std::atomic<uint64_t> kv_taken_{0};   // the slots' K/V shrunk to the conversation that took them (kv_fit)
     bool kv_holds() const { return s_->cap > std::min<int64_t>(max_cells_, kKvFirst); }   // more than the first capacity
     uint64_t kv_give();            // this slot's K/V back to its first capacity, no cell kept (the bytes freed)
     void kv_take(int64_t cells);   // this slot takes another conversation of `cells` cells: its K/V trimmed to it
@@ -389,6 +391,7 @@ private:
         int64_t fold_row0 = 0;   // where pend_fold's rows start in qkvL_ / alL_ / beL_ / zL_ (a batch group's row0)
         int64_t mtp_row0 = 0;    // where this slot's rows start in R_ (its last batch window's group; 0 alone)
         int64_t cap = 0, used = 0, shrink_to = -1;
+        bool taken = false;   // shrink_to is kv_take's (another conversation takes the slot), not kv_room's
     };
     std::vector<std::unique_ptr<Slot>> slots_;
     Slot* s_ = nullptr;
@@ -3836,11 +3839,17 @@ void Window::kv_fit(int64_t from, int64_t cells, bool trim, int step) {
     if (step >= 0 && cells > s_->cap) g_grow_stalls.fetch_add(1, std::memory_order_relaxed);   // (grows itself: a stall)
     bool shrank = false;
     if (trim && s_->shrink_to >= 0) {   // kv_room's trim, now that the host has parked the conversation it replaced
-        const int64_t to = std::min<int64_t>(max_cells_, (std::max(s_->shrink_to, cells) + kKvStep - 1) / kKvStep * kKvStep);
+        const int64_t to = kv_trim_cap(s_->shrink_to, cells, std::min<int64_t>(max_cells_, kKvFirst), kKvStep, max_cells_);
+        const bool taken = s_->taken;
         s_->shrink_to = -1;
+        s_->taken = false;
         if (to < s_->cap) {
-            kv_resize(std::max<int64_t>(to, std::min<int64_t>(max_cells_, kKvFirst)));
-            shrank = true;
+            if (taken) s_->used = std::min(s_->used, from);   // (this step writes from `from` on: only the cells below it are the conversation's)
+            kv_resize(to);
+            // a batch slot's: the unified drain regrows the arena, in its steps - arena_regrow would refill a set
+            // SAGUARO_METAL_ARENA_GB whole, also while macOS warns
+            if (taken) kv_taken_.fetch_add(1, std::memory_order_relaxed);
+            else shrank = true;
         }
     }
     if (cells > s_->cap) kv_resize(std::min<int64_t>(max_cells_, (cells + kKvStep - 1) / kKvStep * kKvStep));
@@ -3878,16 +3887,18 @@ uint64_t Window::kv_give() {
     const double f0 = proc_mem().footprint;
     s_->used = 0;   // (nothing kept: the host saved the conversation and zeroes the session next)
     s_->shrink_to = -1;
+    s_->taken = false;
     kv_resize(std::min<int64_t>(max_cells_, kKvFirst));
     return (uint64_t) std::max(0.0, f0 - proc_mem().footprint);
 }
 
 void Window::kv_take(int64_t cells) {
-    const int64_t to = saguaro::mem::kv_take_cap(s_->cap, cells, std::min<int64_t>(max_cells_, kKvFirst), kKvStep, max_cells_);
-    if (to >= s_->cap) return;
-    s_->shrink_to = -1;
-    kv_resize(to);   // (keeps the cells below `to` it holds: a conversation returning to its slot keeps its start)
-    arena_regrow("a batch slot's K/V shrank", true);
+    // noted only: a window may be in flight here, and the resize swaps tables all the slots share.  The slot's next step
+    // does it (kv_fit), where a growth would
+    const int64_t to = saguaro::mem::kv_take_cap(s_->cap, cells, std::min<int64_t>(max_cells_, kKvFirst), kKvStep, max_cells_,
+                                                 stream_ && st_->given_bytes() > 0);
+    s_->taken = to < s_->cap;
+    s_->shrink_to = s_->taken ? to : -1;
 }
 
 // what the arena gave a longer K/V, back: after a trim by the fill's own rule (a set SAGUARO_METAL_ARENA_GB, as the
@@ -3977,6 +3988,7 @@ bool Window::kv_room(int64_t want, int64_t* room, std::string& why) {
     const double per = (double) kv_cell_bytes(), gb = 1e9;
     // far fewer cells than the K/V holds: the rest goes back at the request's first window (QFN's kvg_trim)
     s_->shrink_to = s_->cap > want + 2 * kKvStep && s_->cap > kKvFirst ? want : -1;
+    s_->taken = false;
     if (want <= s_->cap) {
         *room = want;
         arena_regrow("a request that fits the K/V", false);
@@ -4213,6 +4225,10 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells) {
     if (g_the_window == nullptr || !g_the_window->ready()) return;
     Window::Use u(*g_the_window, ss);
     if (u.ok()) g_the_window->kv_take(cells);
+}
+// how often a slot's K/V shrank to the conversation that took it, so far (the unified drain's kv_gave)
+uint64_t window_kv_taken() {
+    return g_the_window == nullptr || !g_the_window->ready() ? 0 : g_the_window->kv_taken();
 }
 // MU-2 (PLAN-mu-2-mac-drain): the seams generate.cpp's unified drain acts through (the monitor decides -
 // MU-3's Mac sampler, the drain gates - UnifiedGiveDrain's two gates -, the arena only acts). Not up: the

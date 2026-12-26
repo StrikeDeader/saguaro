@@ -73,6 +73,13 @@ inline KvStepGrow kv_step_grow(int64_t need, int64_t cap, int64_t job_cap, bool 
 // stall, whichever thread does the growing.
 inline bool kv_step_stalls(KvStepGrow g) { return g == KvStepGrow::wait_landing || g == KvStepGrow::grow_now; }
 
+// A noted trim (Slot::shrink_to) at the step that writes up to `cells`: the capacity it leaves - the noted one or what
+// the step needs, whole steps above the first capacity.
+inline int64_t kv_trim_cap(int64_t noted, int64_t cells, int64_t first, int64_t step, int64_t max_cells) {
+    const int64_t to = std::max(noted, cells);
+    return std::min(max_cells, to <= first ? first : (to + step - 1) / step * step);
+}
+
 // The running copy cost (ms a GB): the newest copy weighs half.
 inline double kv_copy_cost_update(double ms_per_gb, double copy_ms, double gb) {
     if (!(gb > 0.01) || !(copy_ms >= 0.0)) return ms_per_gb;
