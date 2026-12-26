@@ -1208,7 +1208,11 @@ void Store::settle() {
         if (dev <= cfg_.resident) break;
         Record* v = idle_device_pick(nullptr);
         if (!v) break;
-        if (!said)
+        if (!said && cfg_.recent_split)
+            // with the split on the pick is old-before-recent, not necessarily the stamp LRU
+            std::fprintf(stderr, "[host] conv: %d conversations on the card, %d at most: a chat goes to RAM\n",
+                         dev, cfg_.resident);
+        else if (!said)
             std::fprintf(stderr, "[host] conv: %d conversations on the card, %d at most: the least recently used goes to RAM\n",
                          dev, cfg_.resident);
         said = true;
