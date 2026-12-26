@@ -49,7 +49,7 @@ The setup also offers turboderp's EXL3 quants at 3.05 bpw (125.3 GB) and 4.05 bp
 their safetensors. Their 4.10 bpw sibling and unsloth's UD quants are not offered; name them by hand with
 `--model EXL3-sc_4.10bpw` or `--gguf-dir`, and Saguaro is not measured with them. Against the FP8 model, Maya-S
 keeps 97.9% of its zero-shot accuracy and picks the same next token 83% of the time; Maya-L keeps 99.2% and
-90%. The measurements are in [MAYA-S](../bench/results/MAYA-S.md) and its siblings.
+90%. The measurements are in [MAYA-S](../../bench/results/MAYA-S.md) and its siblings.
 
 ## Context
 
