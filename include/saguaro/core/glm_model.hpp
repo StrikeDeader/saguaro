@@ -135,10 +135,13 @@ public:
     static constexpr int kMaxParts = 16;
     // ---- under the shared model host (src/core/glm_host.cu; models/glm): the engine holds no conversation, each call
     // binds one whose memory the host allocated.  host_mode() before load_pack / load_pack_split: no state arena, no
-    // sequences; pool_bytes[i]: part i's expert pool at most (the host's plan)
-    void host_mode(std::vector<uint64_t> pool_bytes) {
+    // sequences; pool_bytes[i]: part i's expert pool at most (the host's plan); ram_bytes[i]: its RAM tier (empty: the
+    // engine's own measure); rows: the conversations a step may carry
+    void host_mode(std::vector<uint64_t> pool_bytes, std::vector<uint64_t> ram_bytes, int rows) {
         host_state_ = true;
         host_pool_ = std::move(pool_bytes);
+        host_ram_ = std::move(ram_bytes);
+        host_rows_ = std::clamp(rows, 1, rows_max());
     }
     static constexpr uint64_t kHostMarkBytes = 64;
     /// One part's state in one conversation: the fixed part, and per DSA layer a run of latent rows and of pooled keys
@@ -153,11 +156,25 @@ public:
         uint64_t fixed_bytes = 0;
         int64_t cells = 0;
     };
-    /// A conversation at `pos` bound on every part (pos 0: a new one, its fixed part zeroed) and let go again: the
-    /// devices done with it, its new position noted in it.  ok = false: the call failed, the state serves nothing but 0
+    /// A read: a conversation at `pos` bound on every part (pos 0: a new one, its fixed part zeroed), then prefill() /
+    /// forward(), then let go: the devices done with it, its new position noted in it.  ok = false: the call failed, the
+    /// state serves nothing but position 0
     bool host_bind(const std::vector<HostState>& parts, int64_t pos, std::string& err);
-    bool host_unbind(bool ok, bool read, std::string& err);
+    bool host_unbind(bool ok, std::string& err);
     bool host_logits(float* dst, bool on_device, std::string& err);   // the last forward()'s row
+    /// A step, one token of each of n conversations: host_begin queues it through every part, host_finish waits for it.
+    /// host_lanes() of them may be under way, no conversation in two; they land in the order they began.
+    struct HostRow {
+        std::vector<HostState> parts;
+        int64_t pos = 0;
+        int32_t token = 0;
+        float* logits = nullptr;   // its n_vocab floats go here
+    };
+    int host_lanes() const { return n_parts_; }
+    bool host_begin(int lane, const std::vector<HostRow>& rows, bool on_device, std::string& err);
+    bool host_landed(int lane) const;
+    bool host_finish(int lane, std::string& err);
+    bool host_quiet(std::string& err);   // every step under way done on the devices (host_finish still reports each)
     /// The expert pool on card `dev`: slots given up for the host's conversations / taken back; the bytes
     uint64_t host_give(int dev, uint64_t bytes);
     uint64_t host_take(int dev, uint64_t bytes);
@@ -1036,11 +1053,25 @@ public:
     bool elastic() const { return !el_.empty(); }
     int seq_index() const { return seq_.empty() ? 0 : cur_seq_; }
     bool host_state_ = false, host_failed_ = false;        // the shared host's mode (glm_host.cu); its last call failed
-    std::vector<uint64_t> host_pool_;
+    std::vector<uint64_t> host_pool_, host_ram_;
+    int host_rows_ = 1;
+    struct HostConv;
+    struct HostLane;
+    std::vector<HostLane*> host_lane_;                     // the head's
+    void host_free();
+    void host_drop();
+    bool host_reserve(HostLane& L, int n, std::string& err);
+    void host_lane_free(HostLane& L);
+    void host_settle(HostLane& L);
+    int host_steps_ = 0;                                   // begun since the parts' last boundary
     int64_t host_cells_ = 0;                               // the bound conversation's cells (0: none bound)
     std::map<const void*, std::array<const void*, 3>> host_seen_;   // fixed part -> the caches its graphs were captured with
     HostPart host_part() const;
+    bool host_open(const HostState& s, int64_t pos, HostConv& c, std::string& err);   // the regions checked, the offsets
+    void host_use(const HostConv& c);                      // the members every single-conversation path reads
     bool host_bind_part(const HostState& s, int64_t pos, std::string& err);
+    void host_route_clear();                               // a failed route was another request's
+    bool host_issue(HostLane& L, const std::vector<HostRow>& rows, int at, int n, bool on_device, std::string& err);
     bool host_ready(int64_t end, std::string& err) const {
         if (!host_state_ || (state_ != nullptr && end <= host_cells_)) return true;
         err = state_ == nullptr ? "glm host: no conversation is bound" : "glm host: the call passes the conversation's cells";
@@ -1207,6 +1238,7 @@ private:
     bool rows_dsa(int il, RowSeq* rw, int n, std::string& err);   // (rows_layers' parts: a DSA mixer, a MoE FFN)
     bool rows_moe(int il, RowSeq* rw, int n, std::string& err);
     bool rows_head(const RowSeq* rw, const maya::kernels::SamplerParams* sps, int n, std::string& err);
+    bool token_head(std::string& err);                     // the tail: state_'s residual to the logits in sc_logits
     using RowsFn = std::function<bool(Glm5Model&, RowSeq*)>;
     bool rows_pass(const RowsFn& bind, const RowsFn& layers, const int32_t* tokens, int n, RowSeq* rw, Glm5Model*& tail,
                    std::string& err);

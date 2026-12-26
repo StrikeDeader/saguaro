@@ -937,7 +937,7 @@ bool Glm5Model::rows_head(const RowSeq* rw, const maya::kernels::SamplerParams* 
     gf::MvJob o = {ow.q, S->head_xq, S->head_x, S->logits, nullptr, 1.0f, ow.type, E, g.n_vocab};
     if (ow.type == 0) o.w = ow.f32;
     if (!mv(&o, 1, "output head")) return false;
-    for (int i = 0; i < n; ++i) {
+    for (int i = 0; i < n && sps != nullptr; ++i) {   // (null: the model host samples)
         const float* lg = rows(S->logits, g.n_vocab, i);
         if (maya::core::rows_pick_argmax(sps[i]))
             gf::argmax(lg, g.n_vocab, S->tok + i, s);

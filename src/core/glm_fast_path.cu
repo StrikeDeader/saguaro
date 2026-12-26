@@ -1822,7 +1822,7 @@ bool Glm5Model::fast_setup(std::string& err) {
             // (SAGUARO_GLM_MULTI_MTP: a group's verify windows take more rows than it has conversations - the rows past
             // the conversations' own name earlier rows' slots, and group only while every expert is in VRAM)
             const int mm = multi_mtp_setting() > 0 ? multi_mtp_cap() : 0;
-            const int R = std::min(mm > 0 ? 8 : rows_max(), n_parts_ > 1 ? split_rows_setting() : seq_count());
+            const int R = std::min(mm > 0 ? 8 : rows_max(), host_state_ ? host_rows_ : n_parts_ > 1 ? split_rows_setting() : seq_count());
             const int RT = std::max(R, mm);
             if (R >= 2) {
                 const size_t extra = (size_t) (R - 1) * 8 * sstride;

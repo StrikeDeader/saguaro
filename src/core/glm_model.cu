@@ -577,6 +577,7 @@ bool Glm5Geometry::from_gguf(const maya::GgufFile& g, Glm5Geometry& out, std::st
 
 Glm5Model::~Glm5Model() {
     ckpt_join();
+    host_free();
     if (split_next_) split_next_.reset();   // the tail half first (its service thread, its device)
     cudaSetDevice(dev_);   // every free below belongs to this half's device
     if (!seq_.empty()) {   // SAGUARO_GLM_SEQS: sequence 0 goes back to the members (freed below), the others here
@@ -1549,6 +1550,8 @@ bool Glm5Model::load_pack_split(const std::string& pack_dir, int64_t max_ctx, co
             p->profile_path_ = profile_path_;   // every part reads the same profile
             p->host_state_ = host_state_;
             p->host_pool_ = host_pool_;
+            p->host_rows_ = host_rows_;
+            p->host_ram_ = host_ram_;
             p->head_half_ = i == helper;
             th.emplace_back([&, i, l0, l1, p] {
                 ok[(size_t) i] = p->load_pack(pack_dir, max_ctx, errs[(size_t) i], devs[(size_t) i], l0, l1);
@@ -1597,6 +1600,8 @@ bool Glm5Model::load_pack_split(const std::string& pack_dir, int64_t max_ctx, co
         m->profile_path_ = profile_path_;   // every part reads the same profile
         m->host_state_ = host_state_;
         m->host_pool_ = host_pool_;
+        m->host_rows_ = host_rows_;
+        m->host_ram_ = host_ram_;
         m->head_half_ = i == helper;
         if (!m->load_pack(pack_dir, max_ctx, err, devs[(size_t) i], l0, l1)) {
             if (prev != nullptr) prev->split_next_.reset();
@@ -3971,7 +3976,10 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
         }
         if (kv_cells > 0 && !kv_stream_setup(kv_cells, err)) return false;
     }
-    if (fast_mode_ && !host_state_ && !seq_alloc_arenas(err)) return false;   // SAGUARO_GLM_SEQS: before the expert pool takes the rest
+    // before the expert pool takes the rest: SAGUARO_GLM_SEQS' sequences, or the host's batched steps' activations
+    if (fast_mode_ && !host_state_ && !seq_alloc_arenas(err)) return false;
+    if (host_state_ && (size_t) part_ < host_ram_.size()) ram_budget_ = (int64_t) host_ram_[(size_t) part_];
+    if (host_state_ && host_rows_ > 1 && !rows_alloc(err)) return false;
 
     const int64_t ff_max = std::max<long long>({g_.n_ff_dense, (int64_t) g_.n_ff_exp * g_.n_shared});
     int64_t s = 0;
