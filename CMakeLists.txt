@@ -2416,6 +2416,11 @@ int main() {
     add_executable(ling_mv_heads_test tests/ling_mv_heads_test.cpp)
     target_include_directories(ling_mv_heads_test PRIVATE src/ling)
     add_test(NAME ling_mv_heads_test COMMAND ling_mv_heads_test)
+    # a failed first capture must end the capture, drop the half graph and run the segment
+    # again without recording (src/ling/ling_capture.hpp, driven by a fake of the capture calls)
+    add_executable(ling_capture_test tests/ling_capture_test.cpp)
+    target_include_directories(ling_capture_test PRIVATE src/ling)
+    add_test(NAME ling_capture_test COMMAND ling_capture_test)
     # elastic YaRN (L1): the mirror test of the kernels' formulas - the level rotation is the plain rotation bit
     # for bit at scale 1 (the "exact below the trained context" claim) and the level step composes into the
     # direct level rotation.  It does not model the half-precision k_pe store (the kernel round-trips a row
