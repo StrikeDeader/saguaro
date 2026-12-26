@@ -591,19 +591,19 @@ struct WindowElastic {
         return got;
     }
     // The quiet point, per card - after CardBudget::quiet (the cache takes its bytes back first: the window is
-    // the last to take). Under the trigger (the card is being taken) the window gives back first, a round that
-    // gives does not also grow; above the band top it grows into the free bytes, at most one step of whole cells
-    // (WindowGrow's numbers), bounded by what the card's records can use. A give since the last quiet point takes
-    // nothing back (no swinging). One log line per move (mem.grow / mem.give, the Store's and CardBudget's
-    // shapes).
+    // the last to take). Two halves in QFN's kv_window_step order: the SHRINK first (under the trigger - the card
+    // is being taken - the window gives back; a give proceeds even after a give since the last quiet point,
+    // because it is a give and not a take-back, and a round that gives does not also grow), then the GROW (above
+    // the band top the window grows into the free bytes, at most one step of whole cells - WindowGrow's numbers -
+    // bounded by what the card's records can use). No swinging: a give since the last quiet point takes NOTHING
+    // BACK - the grow half is skipped (the host's G5 rule for the cache, CardBudget::quiet, and QFN's round
+    // rule); the next quiet point with no give between takes. One log line per move (mem.grow / mem.give).
     void quiet(conv::Store& store, mem::PartMemory& memory) {
         if (!on) return;
         for (size_t k = 0; k < devs.size(); ++k) {
             const int dev = devs[k];
-            if (gave[k]) {   // (a give since the last quiet point: the next one takes - QFN's round rule)
-                gave[k] = 0;
-                continue;
-            }
+            const bool gave_since = gave[k];
+            gave[k] = 0;
             size_t fr = 0, tot = 0;
             memory.mem_info(dev, &fr, &tot);
             const conv::Store::WindowFacts f = store.window_facts(dev);
@@ -612,6 +612,7 @@ struct WindowElastic {
                 const uint64_t got = give(store, dev, shrink);
                 if (got) continue;   // (a round that gives does not also grow)
             }
+            if (gave_since) continue;   // (memory given back since the last quiet point is not taken again now)
             const uint64_t ask = grow.grow_ask(fr, f.room);
             if (!ask) continue;
             int64_t cells = std::max<int64_t>(1, grow.step_cells);
