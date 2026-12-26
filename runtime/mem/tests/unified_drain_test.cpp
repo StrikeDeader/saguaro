@@ -1150,6 +1150,26 @@ int main() {
         check(gone > 0 && seat.arena.retired() == gone && !seat.drain->armed(), "asked, no CLEAR yet: no step");
     }
 
+    // ---- the no-CLEAR start waits for the share as well as the level (the level lags the count: gate 1) -----------
+    {
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        UnifiedGiveDrain::Config c;
+        c.step_bytes = 1 * M;
+        seat.arm_ops(c, 64 * M, true);
+        seat.arena.fill(12);
+        check(seat.arena.give(4 * M) == 4 * M && seat.arena.retired() == 4, "the read's room, not through the broker");
+        seat.running_now = true;
+        seat.level_now = 0;   // normal, but the share is still the warn's: 20%
+        seat.pct_now = 20;
+        for (double t = 0; t <= 20000; t += 1000) seat.tick(t);
+        check(seat.arena.retired() == 4 && !seat.drain->armed(),
+              "level normal at 20% available: no start, the share is below gate 1's bar");
+        seat.pct_now = 31;
+        for (double t = 21000; t <= 61000; t += 1000) seat.tick(t);
+        check(seat.arena.retired() == 0, "the share at the bar: the regrow starts without a CLEAR");
+    }
+
     // ---- the size at which a step of our own made macOS warn is remembered -----------------------------------------
     for (const bool freed : {false, true}) {
         gf::configure(mac_shape());

@@ -396,8 +396,13 @@ public:
         }
         lasting_warn(now_ms);
         // The arena is short though macOS asked for nothing since the last CLEAR: a long read took the room.  No CLEAR will
-        // come for that, so the regrow starts here (only where the steps' own guards bound it: `running`).
-        if (!armed_ && !pressed_ && armed_ops() && ops_.running && ops_.level && ops_.level() == 0 && ops_.arena_given() > 0) {
+        // come for that, so the regrow starts here (only where the steps' own guards bound it: `running`).  The level
+        // alone is not enough: it lags its own count by seconds (gate 1), so a known share below the gate-1 bar holds
+        // the start as it holds a give; an unknown share (-1) keeps the level-only rule, as gate 1 does.
+        const double share = ops_.pct ? ops_.pct() : -1.0;
+        const bool share_ok = share < 0.0 || share >= cfg_.skip_pct;
+        if (!armed_ && !pressed_ && armed_ops() && ops_.running && ops_.level && ops_.level() == 0 && share_ok &&
+            ops_.arena_given() > 0) {
             armed_ = true;
             allow_ = UINT64_MAX;
             retry_at_ms_ = -1.0;
