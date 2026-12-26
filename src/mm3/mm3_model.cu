@@ -976,6 +976,13 @@ struct Model::Impl {
     // SUCCESSFUL unregister frees
     static bool kvh_register(uint8_t* p, size_t bytes, std::string& err) {
         if (bytes == 0) return true;
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+        if (::mprotect(p, bytes, PROT_READ | PROT_WRITE) != 0) {   // (kvh_unregister locked it: ROCm keeps the registration)
+            cudaGetLastError();
+            err = "KV streaming: " + std::to_string(bytes >> 20) + " MB of pinned host memory not unlocked (RAM?)";
+            return false;
+        }
+#endif
         if (cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
             cudaGetLastError();
             err = "KV streaming: " + std::to_string(bytes >> 20) + " MB of pinned host memory not registered (RAM?)";
@@ -986,6 +993,9 @@ struct Model::Impl {
     static bool kvh_unregister(uint8_t* p, size_t bytes) {
         if (bytes == 0) return true;
         if (cudaHostUnregister(p) != cudaSuccess) { cudaGetLastError(); return false; }   // (still pinned: keep the pages)
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+        if (::mprotect(p, bytes, PROT_NONE) != 0) return true;   // (lock first: ROCm faults the discarded pages back in)
+#endif
 #if defined(__linux__)
         (void) ::madvise(p, bytes, MADV_DONTNEED);
 #endif

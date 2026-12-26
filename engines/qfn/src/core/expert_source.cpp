@@ -24,6 +24,7 @@ void host_ring_record_arena(int op, int dev, uint64_t base, uint64_t size, const
 #include "saguaro_qfn/core/pinned.hpp"
 #include "saguaro_qfn/platform/memory.hpp"
 #include "saguaro_qfn/platform/numa_cpus.hpp"
+#include "saguaro_qfn/platform/address_range.hpp"   // discard_range / commit_range: the give-way's pages stay given back on HIP
 #include "saguaro_qfn/core/conversation_memory.hpp"   // PLAN-repin-off-batch: the take-back worker's free-RAM figure
 #include "saguaro_qfn/core/ram_giveback_policy.hpp"   // PLAN-repin-off-batch: giveback::take_back_round
 #include "saguaro_qfn/kernels/elementwise.hpp"
@@ -3760,8 +3761,8 @@ uint64_t FileExpertSource::relieve_ram_floor(uint64_t bytes, uint64_t floor_live
         }();
         if (grace_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(grace_ms));
         for (const std::pair<uint64_t, uint64_t>& r : runs)
-            (void) madvise((void*) ((uintptr_t) complement_host_ + r.first), (size_t) (r.second - r.first),
-                           MADV_DONTNEED);
+            (void) strata::platform::discard_range((void*) ((uintptr_t) complement_host_ + r.first),
+                                                   (size_t) (r.second - r.first));
     }
     return gave;
 #endif
@@ -3784,6 +3785,7 @@ bool FileExpertSource::re_register_prefix(uint64_t want) {
     // two writers' mutual exclusion (complement_mu_ already holds both), NOT a fence on the expert kernels - the
     // idle-gate invariant covers those.  The launch-side gating of the complement (report candidate #5) stays open.
     strata::core::host_gate_lock(complement_gate_);
+    (void) strata::platform::commit_range(complement_arena_, (size_t) w);   // (a give-way may have locked it)
     const cudaError_t hreg =
         strata::mem_route::routed_cudaHostRegister(complement_arena_, (size_t) w, cudaHostRegisterMapped | cudaHostRegisterPortable);
     strata::core::host_gate_unlock(complement_gate_, /*bump=*/true);
@@ -3864,6 +3866,12 @@ uint64_t FileExpertSource::restore_resident(uint64_t bytes, int64_t* experts_tak
         const int64_t layer = (int64_t) (t.index / (size_t) n_expert_);
         const int64_t expert = (int64_t) (t.index % (size_t) n_expert_);
         if (ram_queued(layer, expert)) continue;   // (a staged promotion is about to look at this expert)
+#if defined(SAGUARO_RANGE_LOCK)
+        {   // (a give-way locked this place; open it before the copy writes into it)
+            const uint64_t lo = (t.off + page - 1) / page * page, hi = (t.off + t.len) / page * page;
+            if (hi > lo) (void) strata::platform::commit_range((uint8_t*) complement_host_ + (size_t) lo, (size_t) (hi - lo));
+        }
+#endif
         if (!copy_from_files(layer, expert, (uint8_t*) complement_host_ + (size_t) t.off)) continue;
         std::lock_guard<std::mutex> cmu_lk(complement_mu_);
         if (complement_offsets_[t.index] != kNoComplement) {
