@@ -2,6 +2,7 @@
 // small files: the bytes from every tier, what the ledger says, and what happens when a file is short, the memory is not
 // there, a pin is refused, a reader is slow or the model stops in the middle.  No GPU.
 #include "saguaro/experts/ram_evictable.hpp"
+#include "saguaro/experts/ram_refill.hpp"
 #include "saguaro/experts/tier_need.hpp"
 #include "saguaro/experts/tiered_source.hpp"
 #include "saguaro/experts/upload_ring.hpp"
@@ -554,6 +555,65 @@ static void take_back_in_a_swap(const ExpertLayout& x) {
     }
 }
 
+// What a give-way took comes back on the refill's own thread: after the calm, within the room, not past the load's size,
+// and a new give-way stops it.
+static void refills(const ExpertLayout& x) {
+    Rig g;
+    TieredSource s(x, g.hm);
+    std::string err;
+    FileOptions f;
+    f.cache_bytes = 4 * x.max_blob() + 4 * kPage;
+    RamOptions r;
+    r.budget = 1ull << 30;
+    CHECK(s.open(all_ranked(), f, r, err));
+    const uint64_t full = s.ram().bytes(), one = span(x, 0);
+    std::atomic<uint64_t> said{0};
+    RefillPace pace;
+    pace.calm = std::chrono::milliseconds(40);
+    pace.step = 1;
+    auto until = [](const std::function<bool()>& ok) {
+        for (int i = 0; i < 2000 && !ok(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return ok();
+    };
+    RamRefill q(s, full, pace, [&](uint64_t n, const std::string&) { said += n; });
+    CHECK(!q.quiet(full, full));   // nothing was given back
+    q.giving();
+    const uint64_t gave = s.give_way(8 * one);
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(gave > 0 && q.quiet(s.ram().bytes(), 3 * one) && !q.quiet(s.ram().bytes(), 3 * one));   // one at a time
+    CHECK(until([&] { return !q.busy(); }));
+    CHECK(std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(35));
+    const uint64_t back = s.ram().bytes() - (full - gave);
+    CHECK(back > 0 && back <= 3 * one && until([&] { return said == back; }));
+    CHECK(q.quiet(s.ram().bytes(), ~uint64_t{0}) && until([&] { return !q.busy(); }) && s.ram().bytes() == full);
+    CHECK(g.noted(mem::Owner::experts) == full && !q.quiet(s.ram().bytes(), full));
+    // given again while it waits for the calm: it does not start until the next quiet point asks
+    q.giving();
+    (void) s.give_way(2 * one);
+    CHECK(q.quiet(s.ram().bytes(), full));
+    q.giving();
+    const uint64_t low = s.ram().bytes();
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    CHECK(!q.busy() && s.ram().bytes() == low);
+    // the RAM is not there after all: it ends, and the store is as it was
+    g.free = 0;
+    CHECK(q.quiet(s.ram().bytes(), full) && until([&] { return !q.busy(); }) && s.ram().bytes() == low);
+    g.free = 1ull << 30;
+    CHECK(q.quiet(s.ram().bytes(), full) && until([&] { return s.ram().bytes() == full; }));
+    // many gives and asks from two threads
+    std::atomic<bool> end{false};
+    std::thread asker([&] { while (!end) { (void) q.quiet(s.ram().bytes(), full); std::this_thread::yield(); } });
+    for (int i = 0; i < 20; ++i) {
+        q.giving();
+        (void) s.give_way(4 * one);
+        std::this_thread::sleep_for(std::chrono::milliseconds(i % 4 == 0 ? 45 : 3));
+    }
+    CHECK(until([&] { return s.ram().bytes() == full; }));
+    end = true;
+    asker.join();
+    CHECK(g.noted(mem::Owner::experts) == full);
+}
+
 static void swaps(const ExpertLayout& x) {
     Rig g;
     TieredSource s(x, g.hm);
@@ -700,6 +760,7 @@ int main() {
     left_behind(x);
     failed_take_back(x);
     own_fence();
+    refills(x);
     take_back_in_a_swap(x);
     swaps(x);
     copy_beside_give(x);
