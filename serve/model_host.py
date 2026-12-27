@@ -96,7 +96,7 @@ def host_args(cfg: dict) -> list[str]:
 
 
 NEW_FLAGS = {"--root-token": 1, "--prompt-cache-root": 1, "--decode-share": 1, "--session-keep-free-gb": 1, "--pick": 1,
-             "--draft-fixed": 0, "--root-doc": 0}       # (flags since 1.4.1 -> how many values)
+             "--draft-fixed": 0, "--root-doc": 0, "--vision-exe": 1}   # (flags since 1.4.1 -> how many values)
 
 
 def known_args(args: list[str], env=None) -> list[str]:

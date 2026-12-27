@@ -100,6 +100,28 @@ class OlderHostTest(unittest.TestCase):
         gone = "/nowhere/saguaro-model"
         self.assertEqual(model_host.known_args([gone] + extra), [gone] + extra)
 
+    def test_the_143_flags_come_off_an_older_host(self):
+        # gl-pictures-141's --vision-exe and shared-openings-gl-142's --root-doc are newer than 1.4.2's host:
+        # a host that does not name them is started without them, --vision-exe's path off with it (a host ends
+        # at an argument it does not know - hunt-serve-143)
+        old = self.host("usage: saguaro-model --pack <gguf> [--mmproj <gguf>] [--draft-fixed] [--serve]")
+        args = model_host.host_args({"exe": old, "pack": "p.gguf", "vision_exe": "/nowhere/vision-glimmer",
+                                     "root_doc": True})
+        self.assertIn("--vision-exe", args)
+        self.assertIn("--root-doc", args)
+        with contextlib.redirect_stdout(io.StringIO()):
+            kept = model_host.known_args(args)
+        self.assertNotIn("--vision-exe", kept)
+        self.assertNotIn("/nowhere/vision-glimmer", kept)
+        self.assertNotIn("--root-doc", kept)
+        self.assertIn("--serve", kept)
+        # and a host that knows them keeps both
+        new = self.host("usage: saguaro-model --pack <gguf> [--vision-exe <path>] [--root-doc] [--serve]")
+        args2 = model_host.host_args({"exe": new, "pack": "p.gguf", "vision_exe": "/nowhere/vision-glimmer",
+                                      "root_doc": True})
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(model_host.known_args(args2), args2)
+
     def test_the_real_host_names_every_new_flag(self):
         text = (Path(__file__).resolve().parents[1] / "app" / "model_host" / "host_main.cpp").read_text(encoding="utf-8")
         usage = text[text.index("usage: saguaro-model"):text.index("return 2;")]
