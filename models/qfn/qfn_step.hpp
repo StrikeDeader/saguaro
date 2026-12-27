@@ -133,6 +133,7 @@ private:
     bool commit_ran(int hbase);
     void graphs_of(const RowState& row, uint64_t conv);
     void wreck(const std::string& why);
+    void refuse(Window& w, const std::string& why);
     void timing_line();                                // saguaro-qfn's: a window's time, where its experts were
 
     Setup s_;

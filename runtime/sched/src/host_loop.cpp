@@ -1676,7 +1676,12 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
     g.out.logits.where = mem_.device_backed() && cfg_.head_dev >= 0 ? sample::Where::kDevice : sample::Where::kHost;
     g.width = W;
     g.t_model = Clock::now();
+    g.out.refused = -1;
     const model::Status st = m_.begin(lane, s, g.out);
+    if (const int x = g.out.refused; !st.ok && x >= 0 && x < R && !device_lost()) {   // nothing ran: that chat ends, the others step next turn
+        fail(*live[(size_t) x], "decode: " + st.message, false);
+        return;
+    }
     if (!st.ok) {
         // D-054: the step's requests end with the reason; the engine and every other request go on. Their
         // conversations' state is unknown past this step, so they leave the Store.

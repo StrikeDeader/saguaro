@@ -170,6 +170,7 @@ struct LanedModel final : sm::Model {
     std::deque<int> order;
     sm::StepShape largest{0, 0};
     int most = 0, finished = 0, fail_at = -1, wrong = 0;
+    int refuse_at = -1, refused_rows = 0;   // from this begin() on the first step of several rows finds no memory for its last one
     std::atomic<bool> gate_begin{false}, gate_begin_open{false}, begin_entered{false};
     int begin_calls = 0;
     // a read under way: worked only at its read_finish(), so what it was given has to stand; it lands after `asks` questions
@@ -212,6 +213,10 @@ struct LanedModel final : sm::Model {
         if (++begin_calls == 1 && gate_begin.load()) {
             begin_entered.store(true);
             for (int i = 0; i < 5000 && !gate_begin_open.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (refuse_at >= 0 && begin_calls >= refuse_at && refused_rows == 0 && s.shape.rows > 1) {
+            ++refused_rows, o.refused = s.shape.rows - 1;
+            return sm::Status::fail("no VRAM is left on card 0 for the conversation's window (out of memory)");
         }
         wrong += lane < 0 || lane >= n || under.count(lane) || s.shape.rows > largest.rows || s.shape.width > largest.width;
         Under u{s.rows.data(), s.tokens.data(), s.shape, &o, {}};
@@ -781,6 +786,18 @@ void cases(bool device) {
                 else CHECK(f->ev.s[i].toks == toy::toy_greedy(prompt_of(50 + i, 12), 30));
             }
             CHECK(ended >= 1 && ended < 4 && of(*f).wrong == 0);
+            auto g = rig(6);   // no memory for one row's growth: that chat alone ends, with the reason
+            of(*g).slow = slow;
+            of(*g).refuse_at = 6;
+            for (int i = 0; i < 6; ++i) g->submit(i, prompt_of(50 + i, 12), 30);
+            g->run();
+            ended = 0;
+            for (int i = 0; i < 6; ++i) {
+                const Rec::S& c = g->ev.s[i];
+                ended += !c.error.empty();
+                CHECK(c.error.empty() ? c.toks == toy::toy_greedy(prompt_of(50 + i, 12), 30) : c.error.find("no VRAM is left") != std::string::npos);
+            }
+            CHECK(ended == 1 && of(*g).refused_rows == 1 && of(*g).wrong == 0 && of(*g).under.empty());
         }
     for (const int chats : {1, 2, 3, 4, 5}) {   // two groups only with two chats each; below that one holds them all
         Rig r(device, 5, 3, 8, 64, "", 7, -1, toy::kContext, nullptr, 2048, {}, 2, 2);

@@ -1,5 +1,6 @@
 // models/qfn/qfn_step.cpp - see qfn_step.hpp.  pump(), the commits and the doorbell thread are generate.cpp's (pump,
 // pm_verdict, adm_run's Bells).
+#include "saguaro_qfn/core/host_grow_room.hpp"
 #include "saguaro_qfn/core/mem_route.hpp"
 #include "qfn_step.hpp"
 
@@ -136,6 +137,8 @@ bool StepPipe::begin(int lane, const Step& step, StepOut& out, std::string& err)
         const SeqView& v = step.rows[(size_t) r];
         if (!settle(v.conv, err) || !s_.hold(v, v.pos + W, x.state, err)) {
             for (int q = 0; q < r; ++q) s_.state->busy(l.rows[(size_t) q].state, false);
+            l.rows.clear();
+            out.refused = r;
             return false;
         }
         s_.state->busy(x.state, true);
@@ -289,6 +292,11 @@ bool StepPipe::launch(Window& w) {
         }
     }
     if (!v.batch_launch_rows(w.rows, w.S, w.hbase, w.tok, w.pos, w.drafts, err)) {
+        const bool begun = err.find("batch launch: ") != std::string::npos;   // (a part of it may run)
+        if (w.lane >= 0 && !begun && (err.find("out of memory") != std::string::npos || strata::core::host_grow::refused_grow(err))) {
+            refuse(w, err);
+            return true;
+        }
         wreck(err);
         return false;
     }
@@ -399,6 +407,16 @@ bool StepPipe::land(Window& w, std::string& err) {
         err = "the step's logits could not be copied";
     }
     return ok;
+}
+
+// No memory for this window on its stage (nothing of it launched there): its step ends with the reason
+// (finish() gives the stages before it their commits), the others go on.
+void StepPipe::refuse(Window& w, const std::string& why) {
+    std::fprintf(stderr, "[host] qfn: %s; the step that needed it ends, the others go on\n", why.c_str());
+    Lane& l = lanes_[(size_t) w.lane];
+    if (l.err.empty()) l.err = why;
+    --l.left;
+    std::erase_if(windows_, [&](const auto& x) { return x.get() == &w; });
 }
 
 // A window failed: every step under way ends with the reason, and nothing of them stays pending on a stage.

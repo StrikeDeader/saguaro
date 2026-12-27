@@ -377,6 +377,7 @@ struct Step {
 struct StepOut {
     sample::LogitsWindow logits;
     std::vector<int> bad;   // the rows whose logits were not finite: their chats end, the others go on
+    int refused = -1;       // begin() failed before anything ran, for this row alone: it ends, the others' step is made anew
 };
 
 // ---- the model-provided drafter (ARCH 8's spec::Drafter for the MTP / DSpark / DFlash heads that live with
