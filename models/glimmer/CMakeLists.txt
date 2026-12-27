@@ -584,4 +584,21 @@ if(MAYA_BUILD_TESTS)
     add_test(NAME glimmer_cpu_slice_synth_test COMMAND glimmer_cpu_slice_synth_test)
     set_tests_properties(glimmer_cpu_slice_synth_test PROPERTIES LABELS glimmer)
   endif()
+  if(MAYA_KERNELS_METAL)
+    # These hand ordinary host memory to the kernels and read it back without a wait, or want the CPU twin's bits or its
+    # per-token INT8 rows: the CPU build's tests.  On Metal the glm_*_metal tests, glimmer_model_test and
+    # glm_lanes_device_test cover the same kernels.
+    foreach(_t glimmer_linear_test glimmer_head_test glimmer_dflash2_test glimmer_act_int8_test glm_tp_layer_test
+               glimmer_linear_fixture_test glimmer_head_fixture_test glimmer_dflash2_fixture_test
+               glimmer_act_int8_fixture_test)
+      if(TEST ${_t})
+        set_tests_properties(${_t} PROPERTIES DISABLED TRUE)
+      endif()
+    endforeach()
+    foreach(_t glm_rope_bits_test glimmer_model_test)
+      if(TARGET ${_t})
+        target_compile_definitions(${_t} PRIVATE GLIMMER_TEST_METAL=1)
+      endif()
+    endforeach()
+  endif()
 endif()
