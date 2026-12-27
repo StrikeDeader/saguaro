@@ -72,6 +72,7 @@
 
 #ifdef SAGUARO_IK2_HOSTED   // (the model host's build of this file, ik2_host.hpp: stdout is the host's wire)
 #include "ik2_host.hpp"
+#include "ik2_hosted_call.hpp"
 #include "saguaro/platform/hosted_note.hpp"
 #define protocol_printf hosted_note
 #endif
@@ -13934,10 +13935,12 @@ int main(int argc, char** argv) {
     };
     if (d == 0) {
         W.T_sup = 0;
+#ifndef SAGUARO_IK2_HOSTED   // (the host's reads go through forward(): no layer-major pass, so none of its scratch)
         if ((n_gpu == 1 || dual()) && c.n_pass == 1 && !g_fast_want && fr_sup >= (20ULL << 30)) {
             W.T_sup = 4096;
             while (W.T_sup < 16384 && W.T_sup < ctx && sup_bytes((size_t) W.T_sup * 2) * 9 <= fr_sup) W.T_sup *= 2;
         }
+#endif
         // SAGUARO_IK2_SUP=N: tokens a layer-major prefill pass (each pass streams every expert not in the cache once)
         if (W.T_sup > 0 && getenv("SAGUARO_IK2_SUP")) W.T_sup = std::max(W.Tm, std::atoi(getenv("SAGUARO_IK2_SUP")));
         if (W.T_sup > 0)
@@ -17869,11 +17872,7 @@ struct HostedCall {
     int64_t done = 0;
     std::string err;
 };
-std::mutex g_hmu;
-std::condition_variable g_hcv;
-HostedCall* g_hcall = nullptr;            // under g_hmu, as the two below
-enum class Hosted { kNone, kLoading, kReady, kFailed } g_hstate = Hosted::kNone;
-std::string g_herr;
+ik2::host::CallGate<HostedCall> g_hgate;
 int g_hchunk = 0;
 
 // The conversations the token graphs were recorded for: the graphs hold a conversation's addresses, so each slot keeps
@@ -17964,19 +17963,18 @@ void hosted_clear_convs(Model& M, const std::vector<ik2::host::VisitState>& st) 
 // row r's tokens through forward(), its last token's logits where wanted; false: stopped between two passes
 bool hosted_row(Model& M, HostedCall& c, size_t r) {
     const auto& R = c.rows[r];
+    if (c.stop && c.stop->load(std::memory_order_relaxed)) return false;
     hosted_bind(M, hosted_slot(M, *R.st, ~uint64_t{0}));
     if (R.pos == 0) hosted_clear_convs(M, *R.st);
     std::vector<float> lo;
     std::vector<int> am;
     double t_exp = 0;
-    for (int at = 0; at < R.n;) {
-        if (at && c.stop && c.stop->load(std::memory_order_relaxed)) break;
-        const int n = std::min(g_hchunk, R.n - at);
-        const bool last = at + n == R.n;
+    const int read = ik2::host::in_passes(R.n, g_hchunk, c.stop, [&](int at, int n, bool last) {
         forward(M, R.tokens + at, n, (int) R.pos + at, false, last && c.logits ? OutMode::kLogits : OutMode::kNone,
                 std::string(), lo, &am, t_exp);
-        at += n, c.done += n;
-        if (!last) continue;
+        c.done += n;
+    });
+    if (read == R.n) {
         for (int m = g_tpn - 1; m >= 0; --m) {
             use_dev(m);
             CU(cudaStreamSynchronize(g_s));
@@ -18043,32 +18041,26 @@ void hosted_run(Model& M, HostedCall& c) {
 }  // namespace
 
 void hosted_serve(Model& M) {
-    std::unique_lock<std::mutex> lk(g_hmu);
-    g_hosted_load = false;
     g_hslots.resize(kParMax);
     g_slots.assign(kParMax, std::vector<SlotVisit>(M.V.size()));
     if (g_fast && g_tpn == 1) par_init(M);
-    g_hstate = Hosted::kReady;
-    g_hcv.notify_all();
-    for (;;) {   // (until the process ends: the engine's VRAM is the process's)
-        g_hcv.wait(lk, [] { return g_hcall != nullptr; });
-        HostedCall* c = g_hcall;
-        lk.unlock();
-        hosted_run(M, *c);
-        lk.lock();
-        g_hcall = nullptr;
-        g_hcv.notify_all();
-    }
+    g_hosted_load = false;
+    g_hgate.serve([&](HostedCall& c) { hosted_run(M, c); });
+    std::fprintf(stderr, "saguaro ik2: a call ended in an exception - the engine takes no more calls, start it again\n");
+    for (;;) std::this_thread::sleep_for(std::chrono::hours(1));   // (its VRAM is the process's; the host answers on)
 }
 
 namespace ik2::host {
 bool load(const Config& cfg, std::string& err) {
-    std::unique_lock<std::mutex> lk(g_hmu);
-    if (g_hstate != Hosted::kNone) {
-        err = "one Inkling 2 engine a process: it was loaded before";
+    if (const char* kv = getenv("SAGUARO_IK2_KV"); kv && (!std::strcmp(kv, "q4") || !std::strcmp(kv, "int4"))) {
+        err = "SAGUARO_IK2_KV must be f16 or fp8 on the host";
         return false;
     }
-    g_hstate = Hosted::kLoading;
+    if (strata_fmt::Pack::sniff(cfg.model)) {
+        err = "a Strata pack is not on the host path yet, a GGUF is";
+        return false;
+    }
+    if (!g_hgate.begin(err)) return false;
     g_hchunk = cfg.chunk;
     g_hosted_keep = cfg.keep;
     g_hosted_experts = cfg.experts;
@@ -18088,31 +18080,17 @@ bool load(const Config& cfg, std::string& err) {
         } catch (const std::exception& e) {
             why = e.what();
         }
-        std::lock_guard<std::mutex> g(g_hmu);
-        g_herr = why;
-        g_hstate = Hosted::kFailed;
-        g_hcv.notify_all();
+        g_hgate.failed(why);
     }).detach();
-    g_hcv.wait(lk, [] { return g_hstate != Hosted::kLoading; });
-    if (g_hstate == Hosted::kReady) return true;
-    err = g_herr;
-    return false;
+    return g_hgate.loaded(err);
 }
 
 bool forward(std::span<const Row> rows, float* logits, int dev, const std::atomic<bool>* stop, int64_t& done, std::string& err) {
     HostedCall c;
     c.rows = rows, c.logits = logits, c.dev = dev, c.stop = stop;
-    std::unique_lock<std::mutex> lk(g_hmu);
-    if (g_hstate != Hosted::kReady) {
-        err = "the engine is not loaded";
-        return false;
-    }
-    g_hcv.wait(lk, [] { return g_hcall == nullptr; });
-    g_hcall = &c;
-    g_hcv.notify_all();
-    g_hcv.wait(lk, [&] { return g_hcall != &c; });
-    done = c.done, err = c.err;
-    return err.empty();
+    const bool ok = g_hgate.call(c, err);
+    done = c.done;
+    return ok;
 }
 }  // namespace ik2::host
 #endif
