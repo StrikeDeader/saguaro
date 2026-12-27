@@ -1,5 +1,5 @@
 // models/qfn/tests/qfn_lookup_test.cpp - the drafts copied from the conversation's text (qfn_lookup.hpp). No GPU.
-#include "qfn/qfn_lookup.hpp"
+#include "../qfn_lookup.hpp"
 
 #include <cstdio>
 
