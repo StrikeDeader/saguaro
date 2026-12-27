@@ -4242,6 +4242,14 @@ if(TARGET saguaro_qfn_host)
   target_link_libraries(saguaro-model PRIVATE saguaro_qfn_host)
   target_compile_definitions(saguaro-model PRIVATE SAGUARO_QFN_HOST_ENGINE=1)
 endif()
+# Every library on saguaro-model's link line, host functions and kernel stubs too: a borrowed source that two engines
+# build must have names of its own in one of them (name=name_<engine>, as saguaro_host_own_names does), or the linker
+# keeps one of the two versions without a word.
+if(TARGET saguaro-model AND MAYA_KERNEL_DUP_PYTHON3 AND CMAKE_GENERATOR MATCHES "Ninja")
+  add_test(NAME program_symbol_duplicates
+           COMMAND ${MAYA_KERNEL_DUP_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/tools/kernel_symbol_dup.py
+                   --program ${CMAKE_BINARY_DIR} saguaro-model)
+endif()
 
 # the glm-dsa (GLM-5.3) sources and tests, kept in their own file
 include(cmake/glm_dsa.cmake OPTIONAL)

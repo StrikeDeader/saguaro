@@ -59,9 +59,8 @@ static F16TableInit g_f16_table_init;
 // not compiled into this library (its other entry points pull hadamard / q2_0 / act_quant TUs), so the
 // probes live here: iq256_gather_setting is QFN's SAGUARO_IQ256_GATHER read, and cpu_gather_fast_here
 // answers no - the plain scalar grid decode, correct on every core (QFN's probe says yes only on
-// Alder Lake+ P-cores, where the gathered decode is faster).  Both are weak: expert_layout.cpp
-// defines the same two as strong symbols for strata_kernels_cpu, and a link taking both libraries
-// must resolve to QFN's, not fail on a duplicate
+// Alder Lake+ P-cores, where the gathered decode is faster).  The build renames this copy's namespace
+// (CMakeLists.txt: strata=strata_nemochonk), so QFN's own rows beside it in saguaro-model stay apart
 namespace strata::kernels::cpu {
 __attribute__((weak)) int iq256_gather_setting() {
     static const int s = [] {

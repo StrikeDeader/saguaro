@@ -75,13 +75,18 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|i.86" AND CMAKE_CXX_COMPIL
                         ${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/kq_avx1.cpp)
   target_sources(nemochonk_moe PRIVATE ${NEMOCHONK_QFN_CPU})
   set_source_files_properties(${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/iq_avx2.cpp PROPERTIES
-                              COMPILE_OPTIONS "-mavx2;-mfma;-mf16c" COMPILE_DEFINITIONS SAGUARO_AVXVNNI=0)
+                              COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   set_source_files_properties(${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/iq_avx512.cpp PROPERTIES
                               COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx512vpopcntdq;-mbmi2;-mf16c;-mfma;-ffp-contract=off")
   set_source_files_properties(${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/kq_avx2.cpp PROPERTIES
                               COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   set_source_files_properties(${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/kq_avx1.cpp PROPERTIES
                               COMPILE_OPTIONS "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
+  # saguaro-model also links QFN's own build of these files (VNNI on): the same names would be merged into one
+  set_property(SOURCE moe/moe_cpu_lane.cpp ${NEMOCHONK_QFN_CPU} APPEND PROPERTY COMPILE_DEFINITIONS
+               strata=strata_nemochonk ggml_table_f32_f16=ggml_table_f32_f16_nemochonk)
+  set_property(SOURCE ${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/iq_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+               SAGUARO_AVXVNNI=0)
 endif()
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   target_compile_definitions(nemochonk_moe PUBLIC NEMOCHONK_MOE_GPU=1)
