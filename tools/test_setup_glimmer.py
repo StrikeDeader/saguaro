@@ -596,6 +596,25 @@ class TestMacSetup(unittest.TestCase):
         _, calls = self.run_mac(16.0)
         self.assertTrue(calls["model_step"].call_args.args[3])
 
+    def test_the_context_menu_says_no_expert_cache(self):
+        # (PLAN-glimmer-mac-fixes-143 step 3: Glimmer is dense and has no expert cache - its context question
+        #  gets its own words, never the default line's "takes VRAM from the expert cache", which is the MoE
+        #  families' line)
+        seen = []
+        real = maya.choose_context
+
+        def spy(a, prev_ctx, contexts, recommended=None, extra=None, intro=None, cap_to_contexts=False):
+            seen.append(intro)
+            return real(a, prev_ctx, contexts, recommended, extra, intro, cap_to_contexts)
+
+        with patch.object(maya, "choose_context", side_effect=spy):
+            self.run_mac(32.0)
+            self.run_mac(16.0)
+        self.assertTrue(seen)
+        for intro in seen:
+            self.assertEqual(intro, maya.GLIMMER_CONTEXT_INTRO)
+            self.assertNotIn("expert cache", " ".join(intro))
+
     def test_mac_update_keeps_the_config(self):
         written, _ = self.run_mac(32.0)
         written2, _ = self.run_mac(32.0, prev=written[0])
