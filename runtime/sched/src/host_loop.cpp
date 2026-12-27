@@ -246,9 +246,9 @@ void HostLoop::submit(Submit s) {
     {
         std::lock_guard lk(mu_);
         s.seq = ++seq_;
+        if (!read_slots_.empty() && (lone_len_ == 0 || goes_before(s.prompt.size(), lone_len_))) yield_.store(true);
         in_submit_.push_back(std::move(s));
         news_.store(true, std::memory_order_release);
-        if (!read_slots_.empty()) yield_.store(true);
     }
     cv_.notify_one();
 }
@@ -418,6 +418,19 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
             return std::tuple(!starved, starved ? (int64_t) 0 : (int64_t) (r->req.prompt.size() - r->rec->fed.size()), r->t_read);
         };
         std::sort(read_order_.begin(), read_order_.end(), [&](const Row* a, const Row* b) { return key(a) < key(b); });
+    }
+    if (read_order_.size() > 1 && !decoding() && m_.reads_yield()) {   // one alone first (lone_seq_): it answers while the others are read
+        const auto left = [](const Row* r) { return r->req.prompt.size() - r->rec->fed.size(); };
+        auto lone = std::find_if(read_order_.begin(), read_order_.end(), [&](const Row* r) { return r->req.seq == lone_seq_; });
+        if (lone == read_order_.end() || std::any_of(read_order_.begin(), read_order_.end(), [&](const Row* r) {
+                return r != *lone && goes_before(left(r), (*lone)->req.prompt.size());
+            }))
+            lone = read_order_.begin();
+        const auto t = Clock::now();
+        if ((int64_t) left(*lone) > cfg_.read_alone_over && !(*lone)->hold.sits_out(now_ms()) && read_one(**lone)) {
+            model_ms += ms_between(t, Clock::now()), decode_due_ms_ = 0, worked = true;
+            return;
+        }   // (it waits, for another row's opening, its picture or memory: the others go on)
     }
     if (reads_beside() && m_.reads_together() > 1 && read_order_.size() > 1 && read_group(worked)) {
         for (const int l : under_way_) groups_[(size_t) l].beside_read = true;
@@ -934,7 +947,11 @@ void HostLoop::reads_begin() {
         read_slots_.push_back(c.row->req.slot);
         gone |= std::any_of(in_cancel_.begin(), in_cancel_.end(), [&](const auto& x) { return x.first == c.row->req.slot && x.second > c.row->req.seq; });
     }
-    yield_.store(!in_submit_.empty() || (gone && reading_.size() > 1));
+    const bool lone = reading_.size() == 1 && !decoding() && m_.reads_yield();
+    lone_seq_ = lone ? reading_.front().row->req.seq : 0;
+    lone_len_ = lone ? reading_.front().row->req.prompt.size() : 0;
+    yield_.store(std::any_of(in_submit_.begin(), in_submit_.end(), [&](const Submit& s) { return lone_len_ == 0 || goes_before(s.prompt.size(), lone_len_); }) ||
+                 (gone && reading_.size() > 1));
     stop_.store(quit_ || (gone && reading_.size() == 1));
 }
 

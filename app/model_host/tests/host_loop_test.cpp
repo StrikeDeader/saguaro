@@ -183,6 +183,8 @@ struct LanedModel final : sm::Model {
     std::span<const int32_t> read_chunk_;
     sm::ReadCtx* read_ctx = nullptr;
     bool reads_beside() const override { return beside; }
+    bool yields = false;
+    bool reads_yield() const override { return yields; }
     // no memory for a chat's read or step while `no_room` says so; several reads in one call, the refused ones left out
     std::function<bool(const sm::SeqView&)> no_room;
     inline static int next_together = 1;   // (the loop asks once, at its start)
@@ -1931,6 +1933,30 @@ void watchdog_case(bool device) {
     }
 }
 
+// Long prompts that arrive together: the first is read alone and answers first, a prompt under half its length goes before it.
+void lone_read_case(bool device) {
+    g_seat = device ? "device seat, one long read first" : "host seat, one long read first";
+    for (const bool shorter : {false, true}) {
+        LanedModel::next_together = 4;
+        Rig r(device, 4, 0, 8, 64, "", 200, -1, toy::kContext, nullptr, 2048,
+              [](conv::StoreConfig&, sched::HostConfig& hc) { hc.decode_share = 1, hc.read_alone_over = 100; }, 2);
+        LanedModel::next_together = 1;
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        m.beside = m.yields = true;
+        r.submit(0, prompt_of(1, 800), 5);
+        r.loop->step();
+        r.submit(1, prompt_of(2, 800), 5);
+        r.submit(2, prompt_of(3, shorter ? 300 : 800), 5);
+        while (r.ev.s[0].toks.empty() && r.ev.s[1].toks.empty() && r.ev.s[2].toks.empty()) r.loop->step();
+        CHECK(!r.ev.s[shorter ? 2 : 0].toks.empty() && r.ev.s[1].read.empty());
+        CHECK(m.shared_reads == 0);
+        r.run();
+        CHECK(m.shared_reads > 0 && m.wrong == 0);
+        for (int i = 0; i < 3; ++i)
+            CHECK(r.ev.s[i].toks == toy::toy_greedy(prompt_of(1 + i, i == 2 && shorter ? 300 : 800), 5));
+    }
+}
+
 // A model whose prefill works in pieces and checks the host's stop flag between them (NemoChonk's passes):
 // quit() during the first piece ends the read after that piece, with what was written kept.
 struct PieceModel final : sm::Model {
@@ -2618,6 +2644,8 @@ int main() {
     quit_beside_read_case(false);
     quit_beside_read_case(true);
     watchdog_rule_case();
+    lone_read_case(false);
+    lone_read_case(true);
     watchdog_case(false);
     watchdog_case(true);
     gather_case(false);

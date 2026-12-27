@@ -65,6 +65,7 @@ struct HostConfig {
     double decode_share = 0;
     double beside_ms = 1000;
     double read_starve_s = 20;   // beside decoding rows the read with the least left goes first, one that got no call for this long before it (QFN's)
+    int64_t read_alone_over = 2048;   // while nothing decodes, a read with more than this left goes alone (Model::reads_yield)
     int head_dev = 0;        // the device the logits window lives on (the head's; -1: host)
     int vision_dev = -1;     // the card a picture is encoded on: the one the plan books the loan on (-1: none)
     double age_step_s = 60;  // ARCH 7's admission aging: +1 rank a step, at most +3, at most 9
@@ -442,6 +443,11 @@ private:
     std::atomic<bool> yield_{false};  // a request came while a read was under way (ReadCtx::yield)
     std::atomic<bool> news_{false};   // in_submit_ holds a request
     std::vector<int> read_slots_;     // the slots whose read is under way
+    // A read that began while nothing else read or decoded goes on alone: only a prompt under half its length stops it
+    // (#656, serve/qfn_engine.py's _shorter_waiting), others wait for its end.  Its request (0: none), its prompt's length.
+    uint64_t lone_seq_ = 0;
+    size_t lone_len_ = 0;
+    static bool goes_before(size_t left, size_t lone) { return left * 2 <= lone; }
     std::condition_variable cv_;
     std::vector<Submit> in_submit_;
     struct Move {
