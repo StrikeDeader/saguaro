@@ -36,7 +36,9 @@ def defined_symbols(lib):
     syms = set()
     for line in out.stdout.splitlines():
         parts = line.split()
-        if len(parts) >= 3 and parts[-2] in STRONG:
+        # Two fields when nm prints no address (e.g. a shared object), three
+        # with one; the type is always the field before the symbol.
+        if len(parts) >= 2 and parts[-2] in STRONG:
             syms.add(parts[-1])
     return syms
 
