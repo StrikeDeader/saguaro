@@ -22,6 +22,10 @@ void register_ik2();
 std::vector<::ik2::host::VisitState> visit_states(const Geometry& g, int tp, int64_t ctx, const KvView& kv, int64_t need,
                                                   std::string& err);
 
+// Whether the RAM holds the experts where the plan's slots leave some off the card (true where they do not).
+bool ram_for_experts(const ModelConfig& cfg, const Geometry& g, const ModelSpec& s, std::string& err,
+                     const std::function<uint64_t()>& available = nullptr);
+
 class Ik2Model final : public Model {
 public:
     explicit Ik2Model(const ModelConfig& cfg);

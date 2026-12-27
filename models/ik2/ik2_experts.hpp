@@ -9,6 +9,7 @@
 
 #include "ik2_spec.hpp"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -21,13 +22,16 @@ bool expert_layout(const std::string& pack, const Geometry& g, experts::ExpertLa
 
 class HostExperts {
 public:
+    // Whether they fit in the RAM there is, before anything is read or allocated; false + err with both figures.
+    static bool fits(const experts::ExpertLayout& x, std::string& err, const std::function<uint64_t()>& available);
     // All of them read into RAM, or false + err (not enough free RAM: said with both figures).
-    // `available`: the RAM that may still be taken, bytes (null: the machine's own reading).
+    // A failure leaves nothing held. `available`: the RAM that may still be taken, bytes (null: the machine's own reading).
     bool open(const std::string& pack, const Geometry& g, std::string& err, std::function<uint64_t()> available = nullptr);
     const std::vector<::ik2::host::HostLayer>& layers() const { return layers_; }
     const experts::ExpertLayout& layout() const { return src_->layout(); }
 
 private:
+    bool take(experts::ExpertLayout x, std::string& err, std::function<uint64_t()> available);
     std::unique_ptr<experts::OsHostMem> mem_;   // before src_: the store gives its memory back through it
     std::unique_ptr<experts::TieredSource> src_;
     std::vector<::ik2::host::HostLayer> layers_;

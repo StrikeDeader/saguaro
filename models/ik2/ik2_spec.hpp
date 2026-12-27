@@ -17,7 +17,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -35,6 +37,7 @@ struct Geometry {
     int64_t trained_context = 0;
     uint64_t dense_bytes = 0, expert_bytes = 0;
     uint64_t expert_max = 0;                 // the largest expert (gate, up and down)
+    std::vector<uint64_t> layer_expert;      // [n_layer]: one expert of the layer
     std::string dense_quant, expert_quant;
     std::vector<int> visit_layer;            // [n_visit]: the layer a visit runs
     int n_full = 0, n_slide = 0;             // the visits by kind
@@ -51,6 +54,11 @@ inline uint64_t tensor_bytes(const artifact::TensorRef& t) {
 }
 
 inline bool read_geometry(const std::string& pack, Geometry& g, std::string& err) {
+    char magic[6] = {};
+    if (std::ifstream(pack, std::ios::binary).read(magic, 6) && !std::memcmp(magic, "STRATA", 6)) {
+        err = pack + " is a Strata pack: the host path reads Inkling 2 from a GGUF so far";
+        return false;
+    }
     ::ik2::metal::ModelFile f;               // (its metadata; the tensors over every shard below)
     if (!f.open(pack, err)) return false;
     if (!::ik2::metal::parse_config(f, g.c, err)) return false;
@@ -80,7 +88,9 @@ inline bool read_geometry(const std::string& pack, Geometry& g, std::string& err
         err = pack + " has no routed experts or no output head of its vocabulary";
         return false;
     }
-    g.expert_max = *std::max_element(layer.begin(), layer.end()) / (uint64_t) g.c.E;
+    g.layer_expert.clear();
+    for (uint64_t b : layer) g.layer_expert.push_back(b / (uint64_t) g.c.E);
+    g.expert_max = *std::max_element(g.layer_expert.begin(), g.layer_expert.end());
     const auto* a = f.get("general.architecture");
     g.architecture = a->str;
     const auto* nm = f.get("general.name");
@@ -126,21 +136,59 @@ inline std::string layout_of(const ModelConfig& cfg, const Geometry& g, int& tp)
     return "";
 }
 
-// The work buffers of one member (ik2_main.cu's "the work buffers", the larger ones; an estimate).
-inline uint64_t work_bytes(const Geometry& g, int64_t ctx, int tp) {
+// The VRAM one member allocates at load beside the weights: ik2_main.cu's "the work buffers" in its order, at the hosted
+// chunk and with no layer-major pass (T_sup 0). Where a path takes less (the offload path's compact buffers), the larger.
+inline uint64_t work_bytes(const Geometry& g, int64_t ctx, int tp, bool pascal = false) {
     const auto& c = g.c;
-    const uint64_t T = kChunk, C = c.C, H = c.H / tp, KV = c.KV / tp, HD = H * c.D, KD = KV * c.D, F = c.F / tp, S = T * c.K;
+    const uint64_t T = kChunk, C = c.C, H = c.H / tp, KV = c.KV / tp, HD = H * c.D, KD = KV * c.D, F = c.F / tp, S = T * c.K, E = c.E;
+    const uint64_t R = H * (uint64_t) c.d_rel, dense16 = (2 * HD + 2 * KD + R) * C;
     const uint64_t lg = std::max<uint64_t>(8 * H * (uint64_t) ctx + 8 * H * 128 * 130, 64ull << 20);
-    uint64_t f = 7 * T * C + 3 * T * HD + 4 * T * KD + T * H * c.d_rel + lg;            // streams, projections, logits
-    f += (uint64_t) (c.n_layer / c.block + 1) * T * C;                                  // the blocks' residuals
+    uint64_t f = 7 * T * C + 3 * T * HD + 4 * T * KD + T * R + T * H + 8 * T * KV;      // the streams, the projections
+    f += lg + (uint64_t) (c.n_layer / c.block + 1) * T * C;                             // the logits, the blocks' residuals
     f += 512 * H * (uint64_t) std::max(c.extent, c.extent_swa);                         // the relative bias
-    f += std::max({2 * S * F, T * (2 * HD + 2 * KD + H * c.d_rel + H), (lg + 1) / 2});
-    f += S * C + 8 * S + T * c.E + 16ull * c.n_rows;
-    if (c.n_pass > 1) f += T * C * (uint64_t) (10 + (c.core1 - c.core0) / c.block);     // the loop's messages
-    uint64_t b = 4 * f + 2 * (T * (2 * C + std::max(C, HD)) + S * F + 2 * T * C + (2 * HD + 2 * KD + H * c.d_rel) * C);
-    if (kv_value_bytes() == 1) b += 4 * (uint64_t) std::min<int64_t>(ctx, 32768) * KD;   // FP8 rows unpacked for cuBLAS
+    f += std::max({2 * S * F, T * (2 * HD + 2 * KD + R + H + 8 * KV), (lg + 1) / 2});   // gu32
+    f += S * C + 4 * S + T * E + 16ull * c.n_rows;                                      // y32, the picks' scales, the router, the head
+    if (c.n_pass > 1) {                                                                 // the loop's banks, messages and gates
+        const uint64_t core = (uint64_t) (c.core1 - c.core0), rank = (uint64_t) c.rank;
+        f += T * C * (10 + core / (uint64_t) c.block) + 4 * core * C + 3 * T * (3 * rank + 2);
+    }
+    uint64_t h = T * (std::max(C, HD) + 5 * C) + 2 * F * C + S * F + dense16;           // FP16: inputs, limbs, h16, a layer's decode
+    if (tp > 1) h += T * C + S * F;
+    const uint64_t G = E + S / 8, rg = std::min<uint64_t>(96 * (uint64_t) c.K, T);      // the experts' groups
+    uint64_t b = 4 * f + 2 * h + 4 * (5 * S + 2 * T) + 8 * S + 76 * G + 76 * (E + rg / 8) + 16 * rg;
+    b += 4 * 8192 + 4 * (2 + 2 * 4096) + 4 * (((uint64_t) c.n_vocab + 8191) / 8192 * 1024);   // the packs, a token's candidates
+    if (kv_value_bytes() == 1) b += 4 * (uint64_t) std::min<int64_t>(ctx, 32768) * KD;  // FP8 rows unpacked for cuBLAS
     if (tp > 1) b += 2 * (uint64_t) (tp - 1) * T * C * 4;                               // the sums' receive slots
+    if (pascal) b += 4 * (std::min<uint64_t>(dense16, 20000000) + T * C);               // its prompt products' F32 upcasts
     return b;
+}
+
+// The pinned host memory of a member's work buffers.
+inline uint64_t pinned_bytes(const Geometry& g) {
+    const auto& c = g.c;
+    const uint64_t T = kChunk, S = T * c.K, rg = std::min<uint64_t>(96 * (uint64_t) c.K, T);
+    return 56 * S + 8 * T + (T + 8) * c.C * 4 + 4ull * c.n_rows + 4 * 8192 + 4 * (2 + 2 * 4096) + 76 * ((uint64_t) c.E + rg / 8) + 16 * rg;
+}
+
+// What a card short of its experts holds beside its cache: the fetch stage (an expert a pick, for every slot size: the
+// looped core's and a larger one of the other layers, else each size there is), the cache's tables, and the room the
+// engine leaves free on this path (SAGUARO_IK2_ROOM_MB).
+inline uint64_t offload_bytes(const Geometry& g) {
+    const auto& c = g.c;
+    const auto env = [](const char* n, double d) { const char* e = std::getenv(n); return e ? std::atof(e) : d; };
+    std::vector<uint64_t> sizes = g.layer_expert;
+    if (c.n_pass > 1 && c.core1 > c.core0) {
+        const uint64_t core = *std::max_element(sizes.begin() + c.core0, sizes.begin() + std::min(c.core1, c.n_layer));
+        const uint64_t most = *std::max_element(sizes.begin(), sizes.end());
+        sizes = {core};
+        if (most > core) sizes.push_back(most);
+    }
+    std::sort(sizes.begin(), sizes.end());
+    sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
+    const uint64_t n = (uint64_t) std::max<int64_t>(c.K, (int64_t) env("SAGUARO_IK2_STAGE", c.K));
+    uint64_t b = (uint64_t) std::max(0.0, env("SAGUARO_IK2_ROOM_MB", 1024.0)) << 20;
+    for (uint64_t s : sizes) b += n * (s + 8) + (2ull << 20);
+    return b + 32 * (uint64_t) (c.n_layer * c.E);
 }
 
 // The VRAM card `dev` keeps for the host's own allocations: `rows` conversations' state at the full context, the room its
@@ -185,6 +233,8 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
     const std::string why = layout_of(cfg, g, tp);
     const int64_t ctx = context_of(cfg, g);
     const uint64_t KD = (uint64_t) (c.KV / tp) * c.D, el = (uint64_t) std::max(1, kv_value_bytes());
+    bool pascal = cfg.topology.devices.empty();   // (the host does not name a card's capability yet: then it counts as one)
+    for (const auto& f : cfg.topology.devices) pascal = pascal || f.cc_major < 7;
     Placement p;
     p.layout = !why.empty() ? "none" : tp > 1 ? "tp2" : "single";
     if (!why.empty()) p.notes.push_back("ik2: " + why);
@@ -214,9 +264,10 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
             d.cache_slot_bytes = (g.expert_max + 255) / 256 * 256;
             d.cache_slots = (int64_t) c.n_layer * c.E;
             d.cache_min_slots = c.E;
+            d.cache_stream_bytes = offload_bytes(g);
         }
         d.scratch_bytes = 256ull << 20;                                    // cuBLAS, the kernels' code, a token's graph
-        d.work_bytes = std::max(work_bytes(g, ctx, tp), kReserve - d.scratch_bytes);
+        d.work_bytes = std::max(work_bytes(g, ctx, tp, pascal), kReserve - d.scratch_bytes);
         // (a card that cannot hold them all reads the others from RAM, and the RAM then holds every one)
         for (const auto& f : cfg.topology.devices)
             if (tp == 1 && f.id == 0 && f.vram_bytes && f.vram_bytes < g.dense_bytes + g.expert_bytes + d.work_bytes +
@@ -226,6 +277,7 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
     }
     if (why.empty()) p.logits_dev = 0;
     s.placement = p;
+    for (DevicePlace& d : s.placement->devices) d.host_bytes += pinned_bytes(g);
     return s;
 }
 
