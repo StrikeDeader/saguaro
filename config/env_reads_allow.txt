@@ -937,6 +937,8 @@ models/qfn/qfn_tier.cpp	SAGUARO_ADAPT_SIGNAL
 models/qfn/qfn_tier.cpp	SAGUARO_ARENA_MMAP
 models/qfn/qfn_tier.cpp	SAGUARO_HIP_ADAPT_KERNEL_COPY
 models/qfn/qfn_turbo.cpp	SAGUARO_RAM_ADAPT
+runtime/mem/include/saguaro/mem/gpu_queues.hpp	SAGUARO_HIP_QUEUE_PRIME
+runtime/mem/src/device_arena_backend.cpp	SAGUARO_HIP_VMM
 saguaro.py	SAGUARO_ALLOW
 saguaro.py	SAGUARO_API_KEY
 saguaro.py	SAGUARO_DS4_DRAFTER
