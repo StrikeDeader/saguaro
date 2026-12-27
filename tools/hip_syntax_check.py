@@ -59,9 +59,8 @@ QFN_REL = "engines/qfn"
 # neither confirmed nor refused - the target stays in scope, so an undecided guard can only over-scan.
 HIP_CONFIG = {"SAGUARO_ENABLE_HIP": True, "SAGUARO_ENABLE_CUDA": False, "SAGUARO_PREFILL_MMQ": True,
               "SAGUARO_NATIVE_EXPERTS": True, "SAGUARO_HIP_GFX906": False,
-              # the check's configure does not build the model-host library (saguaro_qfn_host, whose
-              # runtime link is indirect through ${_qfn_program_libs}): decide its guard false here, as
-              # configure_args sets it, so the scan does not over-scan a target this configure never builds
+              # saguaro_qfn_host links the runtime through ${_qfn_program_libs}, which the scan cannot follow: its guard is
+              # false for the scan only - configure_args builds it, so its files get the real compile check
               "SAGUARO_QFN_HOST": False}
 # The GPU runtime's spellings on a link line: the variable the tree uses, the interface target it names on the
 # wave32 HIP branch, and hip::host - strata_mmq's HIP branch links it directly (the ggml MMQ library's shape:
@@ -474,7 +473,7 @@ def configure_args(cfg: Path, rocm: Path, ggml: Path, arch: str, info: dict) -> 
     return [shutil.which("cmake") or "cmake", "-S", str(REPO), "-B", str(cfg), "-G", "Ninja",
             "-DCMAKE_BUILD_TYPE=Release", "-DMAYA_ENABLE_HIP=ON", "-DMAYA_ENABLE_CUDA=OFF",
             "-DMAYA_PREFILL_MMQ=ON", "-DMAYA_NATIVE_EXPERTS=ON", "-DMAYA_BUILD_TESTS=OFF",
-            "-DSAGUARO_QFN=ON", "-DSAGUARO_QFN_HOST=OFF", f"-DCMAKE_HIP_ARCHITECTURES={arch}",
+            "-DSAGUARO_QFN=ON", "-DSAGUARO_QFN_HOST=ON", f"-DCMAKE_HIP_ARCHITECTURES={arch}",
             f"-DCMAKE_HIP_COMPILER={info['clang']}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={info['detect_root']}",
             "-DCMAKE_PREFIX_PATH=" + ";".join(info["prefix"]),
             f"-DCMAKE_HIP_FLAGS={HIP_FLAGS}", f"-DCMAKE_CXX_FLAGS={CXX_FLAGS}",
