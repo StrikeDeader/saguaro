@@ -1864,9 +1864,9 @@ void Store::saved(Record& r, bool again) {
             std::fprintf(stderr, "[host] conv: a chat of %zu tokens saved: %.1f of %.1f MB written%s, its file %.1f MB\n", r.fed.size(),
                          (double) s->wrote / 1e6, (double) s->log->done.named / 1e6, s->log->append ? "" : " (a new file)",
                          (double) r.file_end / 1e6);
-            if (s->log->bad)
-                std::fprintf(stderr, "[host] save VERIFY: %llu pieces a save would have left out differ from the file's\n",
-                             (unsigned long long) s->log->bad);
+            if (cfg_.append_verify)
+                std::fprintf(stderr, "[host] save VERIFY: %llu pieces a save would have left out compared, %llu differ from the file's\n",
+                             (unsigned long long) s->log->checked, (unsigned long long) s->log->bad);
         }
         if (cfg_.write_budget) {
             const bool was = over_write_budget();

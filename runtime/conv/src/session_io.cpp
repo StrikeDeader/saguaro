@@ -382,7 +382,7 @@ bool SessionIo::grown(Save& s, const std::string& tmp, double& busy_s) {
                 }
                 s.written += len;
                 x.chunks[i].hash = log_hash(p, len);
-                if (to <= a.claim && !(same && o->chunks[i].hash == x.chunks[i].hash)) ++g.bad;
+                if (to <= a.claim) ++g.checked, g.bad += !(same && o->chunks[i].hash == x.chunks[i].hash);
             }
             const auto [k, fresh_one] = known.try_emplace(x.chunks[i].hash, end, len);
             if (!fresh_one && k->second.second == len) {

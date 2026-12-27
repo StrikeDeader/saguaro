@@ -545,7 +545,8 @@ void growing_files(const fs::path& root) {
     feed(s, v, *r, 600, 1);
     CHECK(v.save(*r, err), "%s", err.c_str());
     feed(s, v, *r, 20, 2);
-    CHECK(v.save(*r, err) && v.stats().save_bad == 0, "%llu", (unsigned long long) v.stats().save_bad);
+    const std::string checked = capture_stderr(root, [&] { CHECK(v.save(*r, err) && v.stats().save_bad == 0, "%llu", (unsigned long long) v.stats().save_bad); });
+    CHECK(has(checked, "compared, 0 differ") && !has(checked, "VERIFY: 0 pieces"), "%s", checked.c_str());
     static_cast<uint8_t*>(r->views[1].host.base)[5] ^= 1;
     r->dirty = true;
     CHECK(v.save(*r, err) && v.stats().save_bad == 1, "%llu", (unsigned long long) v.stats().save_bad);

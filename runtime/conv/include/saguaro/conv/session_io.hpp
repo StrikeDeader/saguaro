@@ -46,7 +46,7 @@ struct LogPlan {
     // the writer's answer
     bool stale = false;              // the file is not at `base`: the whole conversation is needed
     LogCommit done;                  // (without its record)
-    uint64_t bad = 0;                // chunks under `claim` that differ
+    uint64_t bad = 0, checked = 0;   // chunks under `claim`: those that differ, all of them
 };
 
 struct Save {
