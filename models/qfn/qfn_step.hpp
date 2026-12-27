@@ -59,7 +59,7 @@ public:
     bool settle(uint64_t conv, std::string& err);
 
     // Serves what runs and starts what can start; anything that keeps the loop's thread for long calls it now and then.
-    bool turn() { return pump(false); }
+    bool turn() { verdict_ = -1; return pump(false); }
     bool drain();                                      // until no window runs, the lanes keep their results; false: one failed
     // Prompts' tokens through the windows, all kept (RowRun), beside the lanes' steps: a window a stage under way at most.
     // The caller holds the rows and `runs` until rows_landed().
@@ -147,6 +147,10 @@ private:
     std::vector<Window*> on_;                          // a stage's window
     bool pumping_ = false;
     std::vector<Lane> lanes_;
+    // The lane whose step just landed: its commits and drafts go to the last card before the next window there
+    // (generate.cpp's order; behind it they waited that whole window).  Until begin()/turn(), or 3 ms.
+    int verdict_ = -1;
+    std::chrono::steady_clock::time_point verdict_at_{};
     std::vector<Seat> seats_;
     int lane_windows_ = 1;
     float* res_ = nullptr;
