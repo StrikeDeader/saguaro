@@ -281,6 +281,11 @@ if(MAYA_BUILD_TESTS)
     target_link_libraries(glm_read_bench PRIVATE glimmer_kernels maya_kernels ${_maya_gpu_runtime_target})
     add_test(NAME glm_read_bench COMMAND glm_read_bench)
     set_tests_properties(glm_read_bench PROPERTIES LABELS glimmer-device SKIP_RETURN_CODE 77 TIMEOUT 300)
+    add_executable(glm_read_split_bench tests/glm_read_split_bench.cpp)
+    target_include_directories(glm_read_split_bench PRIVATE ${_maya_gpu_include_directories})
+    target_link_libraries(glm_read_split_bench PRIVATE glimmer_kernels maya_kernels ${_maya_gpu_runtime_target})
+    add_test(NAME glm_read_split_bench COMMAND glm_read_split_bench)
+    set_tests_properties(glm_read_split_bench PROPERTIES LABELS glimmer-device SKIP_RETURN_CODE 77 TIMEOUT 300)
 
     # The decode step's attention over a long chat: microseconds a call, against the kernels before it and the exact sum
     add_executable(glm_decode_bench tests/glm_decode_bench.cpp)
