@@ -1043,7 +1043,9 @@ int main() {
     {
         const fs::path d = root / "durability";
         fs::create_directories(d);
-        conv::Store st(s, mem, cfg(d, 10, 10));
+        conv::StoreConfig wc = cfg(d, 10, 10);
+        wc.append = false;   // (a file written whole: a growing one has a hash a chunk, growing_files)
+        conv::Store st(s, mem, wc);
         std::string err;
         conv::Record* r = st.create(7, err);
         CHECK(r != nullptr, "durability create: %s", err.c_str());
@@ -1119,7 +1121,9 @@ int main() {
         int at = 0;
         fs::path first, second;
         {
-            conv::Store st(s, mem, cfg(d, 10, 10));
+            conv::StoreConfig wc = cfg(d, 10, 10);
+            wc.append = false;
+            conv::Store st(s, mem, wc);
             st.io()->flush_tap_ = [&] {
                 std::unique_lock lk(mu);
                 ++at;
@@ -1155,6 +1159,54 @@ int main() {
             cv.notify_all();
         }   // (the end does the flushes that are left)
         CHECK(!fs::exists(first) && fs::exists(second), "flush: then the replaced file goes");
+    }
+
+    // a growing file: the save has synced its data before its pointer, so it is whole while the flush still hangs; one
+    // checksum a byte - the chunks' hashes, no trailer; a whole file it takes over from goes only after the flush
+    if (conv::log_supported()) {
+        const fs::path d = root / "flush_grown";
+        fs::create_directories(d);
+        std::mutex mu;
+        std::condition_variable cv;
+        bool open = false;
+        fs::path whole, grown;
+        std::string err;
+        {
+            conv::StoreConfig wc = cfg(d, 10, 10);
+            wc.append = false;
+            conv::Store st(s, mem, wc);
+            conv::Record* r = st.create(7, err);
+            r->fed = {1, 2, 3};
+            CHECK(st.save(*r, err), "flush, grown: the whole file (%s)", err.c_str());
+            whole = r->file;
+        }
+        {
+            conv::Store st(s, mem, cfg(d, 10, 10));
+            st.io()->flush_tap_ = [&] {
+                std::unique_lock lk(mu);
+                cv.wait(lk, [&] { return open; });
+            };
+            CHECK(st.load_dir() == 1, "flush, grown: the whole file is read");
+            conv::Record* r = st.records()[0];
+            CHECK(st.make_resident(*r, err), "flush, grown: back (%s)", err.c_str());
+            r->fed.push_back(4), r->dirty = true;
+            CHECK(st.save(*r, err), "flush, grown: the new file (%s)", err.c_str());
+            grown = r->file;
+            CHECK(grown != whole && fs::exists(whole), "flush, grown: the whole file stays until the flush");
+            r->fed.push_back(5), r->dirty = true;
+            CHECK(st.save(*r, err) && grown == fs::path(r->file), "flush, grown: the append does not wait (%s)", err.c_str());
+            const std::string b = read_file(grown);
+            CHECK(b.compare(0, 8, conv::kLogMagic, 8) == 0 && b.find(std::string(conv::kTrailerMark, 8)) == std::string::npos, "flush, grown: no trailer");
+            conv::LogFile f;
+            conv::LogCommit c;
+            CHECK(f.open(grown.string(), false) && conv::log_open(f, c, err) && c.seq == 2 && c.end == f.size(), "flush, grown: the last save reads (%s)", err.c_str());
+            {
+                std::lock_guard lk(mu);
+                open = true;
+            }
+            cv.notify_all();
+        }
+        CHECK(!fs::exists(whole) && fs::exists(grown), "flush, grown: then the whole file goes");
     }
 
     // the folder's size limit: saguaro-qfn's files count to it and leave first, the oldest of them first; by age at a start
