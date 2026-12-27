@@ -1059,6 +1059,8 @@ bool session_log_read(const std::string& path, const SessionFileIdentity& id, Sa
     SavedConversation out;
     if (!assemble(sk, out)) return fail(SessionError::invalid, "a stage names a checkpoint the first image lacks");
     image = std::move(out);
+    image.file = path;
+    image.file_commit = o.slot.hash;
     bytes = (size_t) o.size;
     return true;
 }

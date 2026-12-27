@@ -765,6 +765,7 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
     turn_taken_track_.reset();
     if (ok) {
         note_rate_locked(ls.written_bytes, ms / 1000.0);
+        j.track->followed = false;
         // (the file moved on: every track naming it - this job's own and any other place's - takes its commit;
         // the job's own track gets its seq bookkeeping below)
         note_tracks_moved_locked(path, ls.commit, (int64_t) meta.live.ids.size());
@@ -801,6 +802,10 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
 void SessionDir::note_tracks_moved_locked(const std::string& path, uint64_t commit, int64_t tokens) {
     for (const auto& w : tracks_)
         if (const auto t = w.lock(); t && t->path == path) {
+            if (t->followed.load()) {   // what it read back is not the file's end any more
+                t->broken = true;
+                continue;
+            }
             t->commit.store(commit);
             t->saved_tokens.store(tokens);
         }
@@ -962,6 +967,22 @@ int64_t SessionDir::best_tokens(const std::vector<int32_t>& ids, const std::vect
     for (const auto& e : entries_) t = std::max(t, match(e, ids, imgs, cvec));
     for (const Job& j : jobs_) t = std::max(t, match_image(*j.image, ids, imgs, cvec));
     if (writing_img_) t = std::max(t, match_image(*writing_img_, ids, imgs, cvec));
+    return t;
+}
+
+std::shared_ptr<SessionTurnTrack> SessionDir::follow(const std::string& path, uint64_t commit, int64_t tokens) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (path.empty() || commit == 0 ||
+        std::none_of(entries_.begin(), entries_.end(), [&](const Entry& e) { return e.log && e.path == path; }))
+        return nullptr;
+    auto t = std::make_shared<SessionTurnTrack>();
+    t->path = path;
+    t->commit = commit;
+    t->written_seq = 1;
+    t->saved_tokens = tokens;
+    t->followed = true;
+    tracks_.erase(std::remove_if(tracks_.begin(), tracks_.end(), [](const auto& w) { return w.expired(); }), tracks_.end());
+    tracks_.push_back(t);
     return t;
 }
 

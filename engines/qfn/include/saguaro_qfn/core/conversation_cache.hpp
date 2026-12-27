@@ -246,6 +246,10 @@ struct SavedConversation {
     // stamp (Match::parked_at).  0: unknown.  Wall-clock (system) seconds; the disk age is measured against
     // system_clock::now().  A run-time figure only, like `pinned`: never in the session file.
     double saved_at = 0;
+    // the appending session file this image was read from and the commit it was read at (SessionDir::follow): a place
+    // that takes all of it goes on saving onto that file.  Run-time only, never in the session file.
+    std::string file;
+    uint64_t file_commit = 0;
     // looped adapter execution mode key (0 = stock, 1 = T=1 bypass, >=2 = looped config hash); a parked
     // conversation is only ever offered to a request running the same mode (best/drop_superseded/retain)
     uint64_t loop_key = 0;

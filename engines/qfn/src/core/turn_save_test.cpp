@@ -817,6 +817,54 @@ int main() {
             check(!heard("the file is not at the commit this turn continues"), "handoff: no turn save failed");
         }
     }
+    {   // a conversation read back from its file goes on saving onto it: a delta, not a whole capture
+        Live l;
+        l.turn(0, 3000, 81);
+        SessionDir::Options o2 = so;
+        o2.dir = (dir / "follow").string();
+        {
+            SessionDir sd(o2);
+            sd.open();
+            SessionTurnJob j1;
+            j1.turn = l.capture(0); j1.track = std::make_shared<SessionTurnTrack>(); j1.seq = 1; j1.base_seq = 0; j1.label = "slot0";
+            sd.write_turn(std::move(j1));
+            sd.flush();
+        }
+        SessionDir sd(o2);   // (another run: nothing but the file is left)
+        sd.open();
+        std::vector<int32_t> next = l.s.live.ids;
+        next.push_back(7);
+        int64_t got = 0;
+        auto im = sd.fetch(next, {}, l.s.cvec, 0, got);
+        check(im && got == 3000 && !im->file.empty() && im->file_commit != 0, "follow: the read names its file and commit");
+        if (im) {
+            check(!sd.follow(im->file + "x", im->file_commit, got) && !sd.follow(im->file, 0, got), "follow: no such file, no track");
+            auto a = sd.follow(im->file, im->file_commit, got);
+            auto b = sd.follow(im->file, im->file_commit, got);   // (two places took the same conversation)
+            Live other = l;
+            l.turn(3000, 3400, 82);
+            other.turn(3000, 3600, 83);
+            auto save = [&](Live& x, const std::shared_ptr<SessionTurnTrack>& tr, int64_t unchanged, uint64_t seq, const char* label) {
+                SessionTurnJob j;
+                j.turn = x.capture(unchanged); j.track = tr; j.seq = seq; j.base_seq = seq - 1; j.label = label;
+                const bool delta = j.turn->delta();
+                sd.write_turn(std::move(j));
+                sd.flush();
+                return delta;
+            };
+            check(save(l, a, 3000, 2, "slot1"), "follow: the first save after the read is a delta");
+            check(sd.files() == 1 && !a->broken.load() && !a->followed.load() && a->path == im->file &&
+                  a->saved_tokens.load() == 3400 && file_is(a->path, l.s), "follow: it lands on the file, whole when read back");
+            check(b->broken.load(), "follow: the file moved on, the other place's track is broken");
+            save(other, b, 3000, 2, "slot2");
+            check(sd.files() == 1 && file_is(a->path, l.s), "follow: its delta is refused, the file untouched");
+            auto b2 = std::make_shared<SessionTurnTrack>();
+            save(other, b2, 0, 1, "slot2");
+            check(sd.files() == 2 && file_is(b2->path, other.s) && file_is(a->path, l.s), "follow: its whole save gets a file of its own");
+            l.turn(3400, 3500, 84);
+            check(save(l, a, 3400, 3, "slot1") && !a->broken.load() && file_is(a->path, l.s), "follow: the next turn is a delta too");
+        }
+    }
     {   // a resume that arrives while its turn save is still on its way to the file (the P40, 12-22: a prompt read
         // paused at 26,624 tokens was asked for 64 ms before its save landed, found nothing and read from 0)
         using TurnWait = SessionDir::TurnWait;

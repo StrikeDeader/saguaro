@@ -11768,6 +11768,15 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (dir && track) dir->cancel_turn(track.get(), "parked");
                 forget();
             }
+            // the place took the whole conversation its session file holds: the file stands for the first capture
+            void follow(std::shared_ptr<strata::core::SessionTurnTrack> t, std::vector<int32_t> held) {
+                forget();
+                track = std::move(t);
+                ids = std::move(held);
+                tokens = (int64_t) ids.size();
+                seq = 1;
+                bases.captured(seq, tokens);
+            }
             void reset_for(const std::vector<int32_t>& next) {   // a whole capture of `next` follows at once
                 const bool same = !ids.empty() && ids.size() <= next.size() && std::equal(ids.begin(), ids.end(), next.begin());
                 if (same && dir && track) { dir->cancel_turn(track.get(), "superseded"); forget(); }
@@ -20051,6 +20060,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             // over (what its own session file holds is the conversation it kept before)
             std::string src_note;
             bool src_copy = false;
+            std::string src_file;                 // the session file whose whole conversation it took (TurnHold::follow)
+            uint64_t src_commit = 0;
             bool other_conv = false;              // it only opens like the slot's conversation (slot_leaves_conversation)
             int yarn_to = 0;                      // SAGUARO_YARN_ELASTIC: its level from the first read on
             bool yarn_mv = false;                 //   reached from plain at `resume` (moved at the set-up)
@@ -20719,6 +20730,18 @@ vs.d_skip_usage = gs.d_skip_usage;
                             (unsigned long long) return_after_give.count());
             return 1;
         };
+        // a request that rewrote slot b starts its turn saves over (PLAN-p124a2) - on the file its conversation was read
+        // from, when it took all of it and goes on at its end
+        auto turn_restart = [&](int b, const AdmJob& j) {
+            TurnHold& h = turn_slot[(size_t) b];
+            h.reset();
+            h.adopt_clear();
+            if (!sdir || !turn_save_on || j.src_file.empty() || j.yarn_mv || j.resume <= 0 || j.resume > (int64_t) j.r.ids.size()) return;
+            if (auto t = sdir->follow(j.src_file, j.src_commit, j.resume)) {
+                h.follow(std::move(t), std::vector<int32_t>(j.r.ids.begin(), j.r.ids.begin() + (std::ptrdiff_t) j.resume));
+                h.begin(j.resume);
+            }
+        };
         // a slot whose prompt the prompt path read up to `j.read_end`: its windows read the rest (one token or a lane's)
         auto adm_seat = [&](BSlot& sl, const AdmJob& j) {
             const std::vector<int64_t>& ids = j.r.ids;
@@ -21044,6 +21067,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                     j.resume = got > 0 ? saved.tokens : 0;
                     j.ck = ck;
                     j.src_copy = true;
+                    if (got > 0 && saved.image && saved.tokens == (int64_t) saved.image->live.ids.size()) {
+                        j.src_file = saved.image->file;
+                        j.src_commit = saved.image->file_commit;
+                    }
                     sl.cached = false;
                     if (got > 0) j.src_note = saved.disk ? "its session file" : "RAM";
                     else sl.checks.clear();
@@ -21073,6 +21100,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         j.resume = src.tokens;
                         j.ck = nullptr;   // (its running state came with the copy, as its RoPE level)
                         j.src_copy = true;
+                        j.src_file.clear();
                         j.src_note = ck == nullptr ? "idle slot " + std::to_string(src.slot)
                                                    : "idle slot " + std::to_string(src.slot) + "'s checkpoint";
                         std::fprintf(stderr, "saguaro batch: slot %d takes %lld tokens of this conversation from idle "
@@ -21744,7 +21772,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             std::vector<ConvCheckpoint> grid = slot_grid_settle(sl.checks, j.resume, ids, j.imgs, j.grid_ck);   // SAGUARO_SLOT_GRID
             // P125v: a start copied in from another slot rewrote it, like the copy-in of the old way's admission
-            if (j.yarn_mv || j.resume <= 0 || j.src_copy || j.other_conv) { turn_slot[(size_t) b].reset(); turn_slot[(size_t) b].adopt_clear(); }   // PLAN-p124a2: a restart rewrites the slot
+            if (j.yarn_mv || j.resume <= 0 || j.src_copy || j.other_conv) turn_restart(b, j);
             else turn_slot[(size_t) b].begin(j.resume);
             if (ckpt_pool.on())
                 for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
@@ -22461,7 +22489,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 j.gpart_ok.clear();
                 std::vector<ConvCheckpoint> grid = slot_grid_settle(sl.checks, j.resume, ids, j.imgs, grid_new);
                 // P125v: a start copied in from another slot rewrote it, like the copy-in of the old way's admission
-                if (j.yarn_mv || j.resume <= 0 || j.src_copy || j.other_conv) { turn_slot[(size_t) b].reset(); turn_slot[(size_t) b].adopt_clear(); }   // PLAN-p124a2: a restart rewrites the slot
+                if (j.yarn_mv || j.resume <= 0 || j.src_copy || j.other_conv) turn_restart(b, j);
                 else turn_slot[(size_t) b].begin(j.resume);
                 if (ckpt_pool.on())
                     for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
