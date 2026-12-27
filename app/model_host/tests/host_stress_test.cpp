@@ -41,6 +41,8 @@ namespace {
 
 uint64_t g_seed = 0;
 int g_fail = 0;
+uint64_t g_refuse_seeds = 0;    // seeds whose model-level refusal actually fired (a path-coverage signal)
+uint64_t g_refusals = 0;        // model-level reads/steps refused across the run
 #define CHECK(c)                                                                             \
     do {                                                                                     \
         if (!(c)) {                                                                          \
@@ -147,27 +149,67 @@ struct Gate final : mem::PartMemory {
     const char* name() const override { return m->name(); }
 };
 
+// The model-level "no room for this conversation" refusal: a read or a step comes back Status::wait with the
+// refused row named - the shape the real engine takes when a card's VRAM is gone (host_loop_test's LanedModel,
+// trimmed to the refusal).  It drives the loop's refusal paths (host_loop.cpp's read_ended and begin_group:
+// give_card -> hold.clear, else hold.refused + hold), where the double-clear hang lived.  Everything else is
+// delegated to the toy model; with `no_room` unset it behaves exactly as the toy model does.
+struct RefusingModel final : sm::Model {
+    std::unique_ptr<sm::Model> m;
+    std::function<bool(uint64_t)> no_room;   // a conversation's id -> refuse its read and its step
+    int refused_reads = 0, refused_steps = 0;
+    explicit RefusingModel(std::unique_ptr<sm::Model> inner) : m(std::move(inner)) {}
+    sm::Status bind(const BindInput& in) override { return m->bind(in); }
+    sm::Status prefill(const sm::SeqView& row, std::span<const int32_t> chunk, sm::ReadCtx& ctx) override {
+        if (no_room && no_room(row.conv)) {
+            ++refused_reads;
+            return sm::Status::wait("no VRAM for the rows (out of memory)");
+        }
+        return m->prefill(row, chunk, ctx);
+    }
+    sm::Status decode(const sm::Step& s, sm::StepOut& out) override { return m->decode(s, out); }
+    sm::Status begin(int lane, const sm::Step& s, sm::StepOut& out) override {
+        if (no_room) {
+            for (int i = 0; i < (int) s.rows.size(); ++i)
+                if (no_room(s.rows[(size_t) i].conv)) {
+                    ++refused_steps;
+                    out.refused = i;
+                    return sm::Status::wait("no VRAM for the rows (out of memory)");
+                }
+        }
+        return m->begin(lane, s, out);
+    }
+    sm::spec::ModelDrafter* drafter() override { return m->drafter(); }
+    sm::vision::Tower* tower() override { return m->tower(); }
+};
+
 // ---- the rig -----------------------------------------------------------------------------------------------
 
 struct Rig {
     std::unique_ptr<Gate> mem;
     sm::ModelSpec spec;
-    std::unique_ptr<sm::Model> model;
+    std::unique_ptr<RefusingModel> refuse;   // owns the wrapper (and the toy model inside it) when model refusal is on
+    std::unique_ptr<sm::Model> toy;          // owns the toy model when it is not
     std::unique_ptr<conv::Store> store;
     Rec ev;
     std::unique_ptr<sched::HostLoop> loop;
     toy::SyntheticTower* tower = nullptr;
 
+    sm::Model& model() { return refuse ? static_cast<sm::Model&>(*refuse) : *toy; }
+    RefusingModel* refuse_model() { return refuse.get(); }
+
     Rig(bool device, const std::string& pack, int rows, int draft, int resident, int keep, std::string dir,
-        int chunk, int64_t stuck_ms, int64_t retry_ms, bool wait_on_shortfall,
+        int chunk, int64_t stuck_ms, int64_t retry_ms, bool wait_on_shortfall, bool model_refuse,
         std::function<void(sched::HostConfig&)> set = {}) {
         mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
         sm::ModelConfig cfg;
         cfg.pack = pack;
         spec = toy::describe(cfg);
-        model = toy::make(cfg);
-        model->bind({});
-        tower = toy::synth_tower(*model);
+        auto inner = toy::make(cfg);
+        inner->bind({});
+        if (model_refuse) refuse = std::make_unique<RefusingModel>(std::move(inner));
+        else toy = std::move(inner);
+        tower = toy::synth_tower(model());
         conv::StoreConfig sc;
         sc.initial_cells = 16;
         sc.max_cells = toy::kContext;
@@ -191,7 +233,7 @@ struct Rig {
         hc.pic_idle_s = 0.05;
         hc.save_delay_s = 0.02;
         if (set) set(hc);
-        loop = std::make_unique<sched::HostLoop>(*model, spec, *store, *mem, hc, ev);
+        loop = std::make_unique<sched::HostLoop>(model(), spec, *store, *mem, hc, ev);
     }
 
     void submit(int slot, const std::vector<int32_t>& prompt, int64_t max_new, int32_t stop,
@@ -307,6 +349,7 @@ void run_seed(uint64_t seed) {
     const bool wait_on_shortfall = pick(0.5);
     const bool has_pic = pick(0.25);
     const bool use_dir = pick(0.33);
+    const bool model_refuse = pick(0.3);   // the model itself refuses reads/steps for card memory (Status::wait)
 
     const std::string pack = has_pic ? "toy-pic" : "toy";
     const std::string dir = use_dir
@@ -315,7 +358,7 @@ void run_seed(uint64_t seed) {
                                 : "";
     if (use_dir) std::filesystem::remove_all(dir);
 
-    Rig r(device, pack, rows, draft, resident, keep, dir, chunk, stuck_ms, retry_ms, wait_on_shortfall);
+    Rig r(device, pack, rows, draft, resident, keep, dir, chunk, stuck_ms, retry_ms, wait_on_shortfall, model_refuse);
 
     // the chats' prompts
     std::vector<Chat> chats;
@@ -360,6 +403,11 @@ void run_seed(uint64_t seed) {
         cap_on = ri(0, phase_a);
         cap_off = pick(0.5) ? cap_on + ri(100, 800) : -1;
     }
+    int mr_on = -1, mr_off = -1;   // the model-level refusal's window (-1: never; mr_off -1 inside a run: for ever)
+    if (model_refuse) {
+        mr_on = ri(0, phase_a / 2);
+        mr_off = pick(0.4) ? mr_on + ri(30, 600) : -1;
+    }
     const int cancel_step = pick(0.8) ? ri(0, phase_a) : -1;
     const int cancel_slot = cancel_step >= 0 ? ri(0, n_chats - 1) : -1;
     const int read_fail_step = pick(0.5) ? ri(0, phase_a) : -1;
@@ -384,6 +432,8 @@ void run_seed(uint64_t seed) {
         if (short_off >= 0 && s == short_off) r.mem->short_ = false;
         if (device && s == cap_on) r.mem->cap = r.mem->card;
         if (device && cap_off >= 0 && s == cap_off) r.mem->cap = SIZE_MAX;
+        if (s == mr_on && r.refuse_model()) r.refuse_model()->no_room = [](uint64_t) { return true; };
+        if (mr_off >= 0 && s == mr_off && r.refuse_model()) r.refuse_model()->no_room = nullptr;
         if (s == cancel_step && r.ev.open_idx(cancel_slot) >= 0) r.loop->cancel(cancel_slot);
         if (s == read_fail_step) toy::faults().read = true;
         if (s == bad_copy_step) r.mem->bad_copies = 1;
@@ -400,6 +450,7 @@ void run_seed(uint64_t seed) {
     r.mem->short_ = false;
     r.mem->cap = SIZE_MAX;
     r.mem->bad_copies = 0;
+    if (r.refuse_model()) r.refuse_model()->no_room = nullptr;
     toy::faults() = toy::Faults{};
     if (r.tower) {
         r.tower->fail_msg.clear();
@@ -457,6 +508,12 @@ void run_seed(uint64_t seed) {
         at_rest = at_rest && !rec->busy && !rec->save && !rec->fetch;
     CHECK(at_rest);
 
+    if (r.refuse_model()) {   // a path-coverage signal: the model-level refusal did fire for this seed
+        const uint64_t n = (uint64_t) r.refuse_model()->refused_reads + (uint64_t) r.refuse_model()->refused_steps;
+        g_refusals += n;
+        if (n > 0) ++g_refuse_seeds;
+    }
+
     // the seed's files
     for (const Chat& c : chats)
         if (!c.blob.empty()) std::filesystem::remove(c.blob);
@@ -476,6 +533,11 @@ int run_range(uint64_t lo, uint64_t hi) {
     return g_fail - before;
 }
 
+void print_coverage() {   // (a REPORT signal: the model-level refusal path - where the double-clear hang lived - ran)
+    std::fprintf(stderr, "host_stress_test: model-level refusals fired in %llu seeds (%llu refused reads/steps)\n",
+                 (unsigned long long) g_refuse_seeds, (unsigned long long) g_refusals);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -493,6 +555,7 @@ int main(int argc, char** argv) {
         }
     }
     const int fails = run_range(lo, hi);
+    print_coverage();
     if (fails) {
         std::fprintf(stderr, "host_stress_test: %d failures (seeds %llu..%llu)\n", fails,
                      (unsigned long long) lo, (unsigned long long) (hi - 1));
