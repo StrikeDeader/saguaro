@@ -221,16 +221,21 @@ bool StepPipe::rows_landed() {
 
 // The next windows of the runs: what is left in one when it fits, else a run after the other.
 void StepPipe::feed_runs() {
+    const auto open = [](const RowRun& r) { return r.err.empty() && r.held.empty(); };
     while (!runs_.empty() && runs_on_ < lanes() && !(runs_stop_ != nullptr && runs_stop_->load(std::memory_order_acquire))) {
         int64_t left = 0;
-        for (const RowRun& r : runs_) left += r.err.empty() && r.held.empty() ? r.n - r.fed : 0;
+        for (const RowRun& r : runs_) left += open(r) ? r.n - r.fed : 0;
         if (left <= 0) return;
         auto w = std::make_unique<Window>();
         w->lane = -1;
-        w->hbase = (lanes() * lane_windows_ + runs_seq_++ % lanes()) * kRows;
+        const int turn = runs_seq_++ % lanes();
+        w->hbase = (lanes() * lane_windows_ + turn) * kRows;
+        // each hand-off buffer has runs of its own while they last: a window's graph is captured for seat and buffer
+        bool own = false;
+        for (size_t i = (size_t) turn; i < runs_.size(); i += (size_t) lanes()) own = own || (open(runs_[i]) && runs_[i].fed < runs_[i].n);
         for (size_t i = 0; i < runs_.size(); ++i) {
             RowRun& r = runs_[i];
-            if (!r.err.empty() || !r.held.empty()) continue;
+            if (!open(r) || (own && left > kRows && (int) i % lanes() != turn)) continue;
             for (; r.fed < r.n && w->S < kRows; ++r.fed, ++w->S) {
                 w->rows[w->S] = r.row.seat;
                 w->tok[w->S] = r.tokens[r.fed];
