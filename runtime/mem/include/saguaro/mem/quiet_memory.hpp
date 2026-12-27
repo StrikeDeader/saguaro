@@ -50,6 +50,7 @@ public:
         return m_.range_fit(p, want) || (reclaim(r.dev) && m_.range_fit(p, want));
     }
     size_t range_more(void* p, size_t want) override { return m_.range_more(p, want); }
+    size_t range_held(void* p) override { return m_.range_held(p); }
     void range_close(void* p) override {
         ranges_.erase(p);
         m_.range_close(p);
@@ -66,6 +67,17 @@ public:
         if (!any || (busy() && !(land && land()))) return false;
         give(dev, false);
         return true;
+    }
+    // What `dev`'s kept regions hold.
+    size_t freed(int dev) const {
+        size_t n = 0;
+        for (const Kept& k : kept_) n += k.dev == dev ? k.bytes : 0;
+        for (const auto& [p, r] : ranges_)
+            if (r.gone && r.dev == dev) {
+                const size_t held = m_.range_held(p);
+                n += held ? held : r.had * (size_t) r.runs;
+            }
+        return n;
     }
     // At a quiet moment: all of them.
     void let_go() { give(0, true); }

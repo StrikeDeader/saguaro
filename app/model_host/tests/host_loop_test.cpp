@@ -2129,6 +2129,7 @@ void quiet_memory_case(bool device) {
         busy = true;
         q.release(a, 0);
         CHECK(g->frees == 0 && q.holds(0, 4096) && !q.holds(0, 2048));
+        CHECK(q.freed(0) == 4096 && q.freed(-1) == 0);
         CHECK(q.alloc(0, 4096) == a && q.copy(got.data(), -1, a, 0, 4096) && got == std::vector<char>(4096, 0));
         q.release(a, 0);
         g->cap = g->card;

@@ -106,6 +106,10 @@ public:
             for (const auto& [a, b] : missing(it->second, want)) n += (b - a) * it->second.gran;
         return n;
     }
+    size_t range_held(void* p) override {
+        const auto it = ranges_.find(p);
+        return it == ranges_.end() ? 0 : (size_t) std::count(it->second.held.begin(), it->second.held.end(), (char) 1) * it->second.gran;
+    }
     bool range_fit(void* p, size_t want) override {
         const auto it = ranges_.find(p);
         if (it == ranges_.end()) return false;

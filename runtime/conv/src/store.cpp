@@ -427,8 +427,10 @@ bool Store::pinned(size_t i) const {
 bool Store::host_room(size_t bytes) {
     if (!cfg_.keep_bytes || !cfg_.host_free) return true;
     uint64_t room = cfg_.host_free();
+    // (what a chat gave up may still be kept beside a step: it goes back first, and again after the copies)
+    if (bytes > room && mem_.freed(-1) > 0 && mem_.reclaim(-1)) room = cfg_.host_free();
     if (bytes > room && cfg_.host_give && cfg_.host_give(bytes - room) > 0) room = cfg_.host_free();
-    if (bytes > room && give_saved_copies((size_t) (bytes - room)) > 0) room = cfg_.host_free();
+    if (bytes > room && give_saved_copies((size_t) (bytes - room)) > 0) (void) mem_.reclaim(-1), room = cfg_.host_free();
     return bytes <= room;
 }
 
@@ -1015,8 +1017,12 @@ std::vector<Piece> Store::pieces_of(const Record& r) const {
 uint64_t Store::host_held(const Record& r) const {
     uint64_t n = 0;
     for (const auto& b : r.parked) n += b.size();
-    for (const auto& k : r.kept) n += k.base ? k.bytes : 0;
-    for (const auto& v : r.views) n += v.host.base ? v.host.bytes : 0;
+    const auto held = [&](const model::PartRegion& g) -> uint64_t {   // (a range's memory is whole pieces a run)
+        const size_t h = g.base && g.run_cells > 0 ? mem_.range_held(g.base) : 0;
+        return h ? h : g.base ? g.bytes : 0;
+    };
+    for (const auto& k : r.kept) n += held(k);
+    for (const auto& v : r.views) n += held(v.host);
     for (const auto& c : r.ckpt_fixed) n += c.size();
     for (const Point& q : r.points)
         for (const auto& c : q.fixed) n += c.size();
@@ -2024,6 +2030,7 @@ void Store::settle() {
     uint64_t limit = keep_limit();
     const auto start = [&] { return cfg_.dir.empty() ? limit : limit - limit / 8; };
     // (short of RAM, not of the bound: the experts' copies go before a conversation does, QFN's give-way order)
+    if (limit < cfg_.keep_bytes && host_bytes() > start() && mem_.freed(-1) > 0 && mem_.reclaim(-1)) limit = keep_limit();
     if (const uint64_t held = host_bytes(); limit < cfg_.keep_bytes && held > start() && cfg_.host_give)
         if (cfg_.host_give((held - start()) / 7 * 8 + (64u << 20)) > 0) limit = keep_limit();
     const uint64_t soft = start();

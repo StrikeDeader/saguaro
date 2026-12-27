@@ -49,6 +49,7 @@ public:
     virtual void* range_open(int /*dev*/, int64_t /*runs*/, size_t /*stride*/) { return nullptr; }
     virtual bool range_fit(void* /*p*/, size_t /*want*/) { return false; }
     virtual size_t range_more(void* /*p*/, size_t /*want*/) { return 0; }   // the memory range_fit(want) would add
+    virtual size_t range_held(void* /*p*/) { return 0; }   // the memory it has now, whole pieces (0: not known)
     virtual void range_close(void* /*p*/) {}
     // True when a device region is device memory (the logits window then needs a copy to the host).
     virtual bool device_backed() const = 0;

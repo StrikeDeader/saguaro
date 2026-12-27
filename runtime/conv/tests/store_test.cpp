@@ -215,6 +215,35 @@ int main() {
         CHECK(files() > 0 && st.records().size() == 2, "nothing else gives: the chats go to their files, none is lost");
     }
 
+    // short of RAM beside a step: what a chat let go is still kept, and goes back before anything else is asked
+    {
+        const fs::path d = root / "let_go";
+        fs::create_directories(d);
+        conv::StoreConfig c = cfg(d, 10, 10);
+        uint64_t asked = 0;
+        conv::Store* at = nullptr;
+        c.keep_bytes = 1ull << 30;
+        c.host_free = [&]() -> uint64_t { return at->memory().freed(-1) ? 0 : 1ull << 40; };
+        c.host_give = [&](uint64_t n) { return asked += n, 0; };
+        conv::Store st(s, mem, c);
+        at = &st;
+        bool busy = false;
+        st.memory().under_way = [&] { return busy; };
+        st.memory().land = [&] { return busy = false, true; };
+        for (conv::Record* r : make_records(st, 2)) {
+            std::string err;
+            CHECK(st.park(*r, err), "park: %s", err.c_str());
+        }
+        void* p = st.memory().alloc_pinned(4096);
+        busy = true;
+        st.memory().release_pinned(p);
+        CHECK(st.memory().freed(-1) == 4096 && st.keep_limit() == st.host_bytes(), "kept beside the step: not free yet");
+        settled(st);
+        const auto rs = st.records();
+        CHECK(st.memory().freed(-1) == 0 && asked == 0 && std::none_of(rs.begin(), rs.end(), [](const conv::Record* r) { return r->tier == conv::Tier::file; }),
+              "it goes back first: no expert and no chat gives (%llu asked)", (unsigned long long) asked);
+    }
+
     // files: six saved, keep 1 - held settles to one device record, five files stand past four times keep
     {
         const fs::path d = root / "files";
