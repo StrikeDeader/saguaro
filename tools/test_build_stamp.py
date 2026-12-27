@@ -720,7 +720,7 @@ class StampCoversTheTree(unittest.TestCase):
                 found.add((target, fam))
                 self.assertIn(f"models/{fam}", BS.ENGINE_STAMP_INPUTS[target], target)
                 self.assertIn(f"models/{fam}", SU.ENGINE_SOURCES, target)
-        self.assertLessEqual({("maya", "glm"), ("maya-ds4", "ds4"), ("saguaro-model", "qfn"),
+        self.assertLessEqual({("maya-ds4", "ds4"), ("saguaro-model", "qfn"),
                               ("saguaro-model", "nemochonk"), ("saguaro-model", "glimmer")}, found)   # (the reading works)
 
     def test_the_ported_families_are_the_same_everywhere(self):

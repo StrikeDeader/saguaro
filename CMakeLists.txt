@@ -149,7 +149,7 @@ option(MAYA_BUILD_TESTS "Build the test suite" ${_maya_tests_default})
 # The engines moved onto the model host (app/model_host/families.hpp has a row for each; docs/design/<NAME>-ON-HOST.md):
 # -DSAGUARO_HOST_<NAME>=ON registers the family in saguaro-model and links its engine (a GPU build; a CPU build declares
 # and plans it). OFF: saguaro-model does not know the family, its own program serves it.
-set(SAGUARO_HOST_FAMILIES ik2 ling ds4 mm3)
+set(SAGUARO_HOST_FAMILIES ik2 ling ds4 mm3 glm)
 foreach(_f IN LISTS SAGUARO_HOST_FAMILIES)
   string(TOUPPER ${_f} _F)
   option(SAGUARO_HOST_${_F} "saguaro-model carries the ${_f} family and its engine (not measured on a card yet)" OFF)
@@ -1427,7 +1427,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
   add_library(maya_engine STATIC src/core/expert_source.cpp src/core/remote_experts.cpp
     src/core/expert_cache.cpp
-    src/core/glm_model.cu src/core/glm_fast_path.cu src/core/glm_prefill.cu src/core/glm_multi.cu src/core/glm_rows.cu
+    src/core/glm_model.cu src/core/glm_fast_path.cu src/core/glm_prefill.cu src/core/glm_multi.cu src/core/glm_host.cu src/core/glm_rows.cu
     src/core/glm_window.cu src/core/glm_dflash.cu src/core/glm_mtp.cu src/core/glm_mtp_rows.cu)
   target_include_directories(maya_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # maya_spec since int-136: glm_dflash.cu's lookup block (port-maya-1166, PR #1166) calls SuffixDrafter's
@@ -1563,17 +1563,7 @@ int main() {
 
   add_executable(maya src/program/generate.cpp)
   set_target_properties(maya PROPERTIES OUTPUT_NAME saguaro-glm)   # the program's name (the target keeps its old one)
-  # the GLM family's ARCH 3 seat (models/glm/, PLAN-p7-glm-port-1 unit 1): the declaration (glm_spec.hpp), the
-  # Model implementation over this engine (glm_runtime.cpp) and the registration (register.cpp) compile here -
-  # the Model needs the engine's objects. The include seats: models/ (the family's headers), the runtime's
-  # seats (model.hpp reaches the planner's verdict, the exec plan, the sampler's window type), include/ (the
-  # engine's maya/core headers; maya_engine already exports it PUBLIC, listed here as the Hy4 port lists it).
-  target_include_directories(maya PRIVATE ${_maya_gpu_include_directories}
-                           ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/models
-                           ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/include
-                           ${CMAKE_CURRENT_SOURCE_DIR}/runtime/exec/include
-                           ${CMAKE_CURRENT_SOURCE_DIR}/runtime/sample/include)
-  target_sources(maya PRIVATE models/glm/glm_runtime.cpp models/glm/register.cpp)
+  target_include_directories(maya PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(maya PRIVATE maya_engine maya_prefill maya_spec ${_maya_gpu_runtime_target})
 
   # DeepSeek-V4.1-Flash (EXL3, tools/ds4/pack.py; or a GGUF, tools/ds4/pack_gguf.py): its own engine over the kernel
@@ -3797,8 +3787,8 @@ add_subdirectory(models/glimmer)
 add_subdirectory(models/ds4)
 
 # GLM-5.3-Flash (glm5-next's engine; PLAN-p7-glm-port-1 unit 1): the family's ARCH 3 declaration's two CPU
-# tests (the declaration's arithmetic, the Ledger route). The Model implementation + registration compile
-# into maya (the root CMakeLists' target_sources); the engine itself is src/core/glm_*.cu.
+# tests (the declaration's arithmetic, the Ledger route). The Model is over maya_engine
+# (src/core/glm_*.cu) where that is built.
 add_subdirectory(models/glm)
 # QFN (engines/qfn's two shapes - Qwen3.8-Flash-Next / Qwen4-35B-A3B; PLAN-p4-qfn-model-1 part 1 / MU-6):
 # the family's ARCH 3 declaration (qfn_spec.hpp - the eight state parts in the runtime's form), the Model

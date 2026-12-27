@@ -1383,6 +1383,18 @@ bool Glm5Model::seq_pipe_ready(std::string& err) {
     return true;
 }
 
+bool Glm5Model::token_head(std::string& err) {
+    FastState* F = fast_;
+    const Glm5Geometry& g = g_;
+    gf::head_prep(state_, w_.at("output_norm.weight"), g.norm_eps, g.n_embd, F->head_x, F->head_xq, F->cs);
+    const WSlot& ow = ws_map_.at("output.weight");
+    gf::MvJob o = {ow.q, F->head_xq, F->head_x, sc_ + sc_logits, nullptr, 1.0f, ow.type, g.n_embd, g.n_vocab};
+    if (ow.type == 0) o.w = ow.f32;
+    if (gf::mv(&o, 1, F->cs)) return true;
+    err = "glm multi: output head";
+    return false;
+}
+
 bool Glm5Model::multi_issue(int s, int32_t token, const maya::kernels::SamplerParams& sp, std::string& err) {
     if (s < 0 || s >= seq_count() || seq_.empty()) {
         err = "glm multi: no sequence " + std::to_string(s);
@@ -1428,16 +1440,7 @@ bool Glm5Model::multi_issue(int s, int32_t token, const maya::kernels::SamplerPa
     FastState* FT = tail->fast_;
     SeqCtx& ct = tail->seq_[(size_t) s];
     cudaSetDevice(tail->dev_);
-    gf::head_prep(tail->state_, tail->w_.at("output_norm.weight"), g.norm_eps, g.n_embd, FT->head_x, FT->head_xq,
-                  FT->cs);
-    const WSlot& ow = tail->ws_map_.at("output.weight");
-    gf::MvJob o = {ow.q, FT->head_xq, FT->head_x, tail->sc_ + tail->sc_logits, nullptr, 1.0f, ow.type, g.n_embd,
-                   g.n_vocab};
-    if (ow.type == 0) o.w = ow.f32;
-    if (!gf::mv(&o, 1, FT->cs)) {
-        err = "glm multi: output head";
-        return false;
-    }
+    if (!tail->token_head(err)) return false;
     // the logits are the tail's shared scratch: the draw goes on the same stream right behind them, before the next
     // sequence's head can write them again
     if ((sp.greedy || sp.temperature <= 0.0f) && sp.penalty_last_n <= 0)   // (penalties: the sampler's greedy pick)

@@ -55,9 +55,7 @@ struct Geometry {
     std::string family = "glm";
     std::string architecture = "glm5-next";
     std::string name;                    // the pack's name (the folder's)
-    int64_t trained_context = 0;         // the GGUF carries no context key; the engine's context is the
-                                         // request's / --max-context's (generate.cpp:94's 4096 is the CLI's
-                                         // default, not the model's) - 0 until a later unit names it
+    int64_t trained_context = 0;         // context_length (0: the file names none)
     int64_t vocab = 0;                   // vocab_size
     int layers = 0;                      // the trunk (trunk_block_count, else block_count - nextn)
     int nextn = 0;                       // nextn_predict_layers (the MTP block inside block_count)
@@ -321,6 +319,7 @@ inline bool fill_geometry(const std::map<std::string, maya::MetaValue>& meta,
     bool found = false;
     double v = 0;
     auto need = [&](const std::string& key, int& dst, const char* what) -> bool {
+        found = false;
         v = gguf_num(meta, p + key, 0, found);
         if (!found) { err = std::string("glm: the pack's GGUF lacks ") + p + key + " (" + what + ")"; return false; }
         dst = (int) v;
@@ -340,11 +339,15 @@ inline bool fill_geometry(const std::map<std::string, maya::MetaValue>& meta,
     if (!need("expert_feed_forward_length", g.n_ff_exp, "the expert width")) return false;
     if (!need("leading_dense_block_count", g.dense_layers, "the dense lead")) return false;
 
+    bool has_ctx = false;   // (a file that names none leaves 0)
+    g.trained_context = (int64_t) gguf_num(meta, p + "context_length", 0, has_ctx);
+    found = false;
     g.vocab = (int) gguf_num(meta, p + "vocab_size", 0, found);
     if (!found) { err = "glm: the pack's GGUF lacks " + p + "vocab_size"; return false; }
 
     // the trunk vs the NextN/MTP block: some converters emit an explicit trunk_block_count, others count
     // the MTP layer inside block_count (glm_model.cu:538-544)
+    found = false;
     const int block_count = (int) gguf_num(meta, p + "block_count", 0, found);
     if (!found) { err = "glm: the pack's GGUF lacks " + p + "block_count"; return false; }
     g.nextn = (int) gguf_num(meta, p + "nextn_predict_layers", 0, found);

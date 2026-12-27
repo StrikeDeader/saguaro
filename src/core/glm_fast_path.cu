@@ -1822,7 +1822,7 @@ bool Glm5Model::fast_setup(std::string& err) {
             // (SAGUARO_GLM_MULTI_MTP: a group's verify windows take more rows than it has conversations - the rows past
             // the conversations' own name earlier rows' slots, and group only while every expert is in VRAM)
             const int mm = multi_mtp_setting() > 0 ? multi_mtp_cap() : 0;
-            const int R = std::min(mm > 0 ? 8 : rows_max(), n_parts_ > 1 ? split_rows_setting() : seq_count());
+            const int R = std::min(mm > 0 ? 8 : rows_max(), host_state_ ? host_rows_ : n_parts_ > 1 ? split_rows_setting() : seq_count());
             const int RT = std::max(R, mm);
             if (R >= 2) {
                 const size_t extra = (size_t) (R - 1) * 8 * sstride;
@@ -2255,7 +2255,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                           (double) main_bytes / 1073741824.0);
             const StartHeartbeat hb_pool(dev_, hb_what);
             const char* elp_env = getenv("SAGUARO_GLM_ELASTIC_POOL");
-            if (!el_.empty() && (elp_env == nullptr || std::atoi(elp_env) != 0)) {
+            if ((!el_.empty() || host_state_) && (elp_env == nullptr || std::atoi(elp_env) != 0)) {
                 std::vector<std::array<size_t, 3>> lys;
                 for (int il = l0_; il < lt_; ++il)
                     if (F->L[(size_t) il].moe) lys.push_back({(size_t) il, (size_t) (nsl[(size_t) il] - k_extra), slot_stride(il)});
@@ -9235,6 +9235,13 @@ size_t Glm5Model::mmq_scratch_reserve() {
 
 // this part's budget: the one above, less what pool_check found short of the reserve once it was written
 Glm5Model::PoolBudget Glm5Model::part_budget(size_t free_b, size_t total_b, size_t floor_b, size_t slot_b) const {
+    if (host_state_ && (size_t) part_ < host_pool_.size()) {   // the model host's plan holds the reserve
+        PoolBudget h;
+        h.reserve_given = true;
+        h.avail = (size_t) std::min<uint64_t>(host_pool_[(size_t) part_], free_b);
+        h.avail = h.avail > pool_short_ ? h.avail - pool_short_ : 0;
+        return h;
+    }
     PoolBudget b = pool_budget(free_b, total_b, part_, floor_b, slot_b, fast_ != nullptr && fast_->unified_memory);
     b.avail = b.avail > pool_short_ ? b.avail - pool_short_ : 0;
     // (#1026) ... and what this PC's start and requests allocated after the pool before (late_read) - never below the

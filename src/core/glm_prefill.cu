@@ -4616,6 +4616,8 @@ bool Glm5Model::prefill_begin(int64_t n, int32_t next_token, bool background, st
     err.clear();
     prefill_next_ = next_token;
     if (fast_ == nullptr || n <= 0) return false;
+    for (const Glm5Model* m = this; m != nullptr; m = m->split_next_.get())
+        if (!m->host_ready(m->pos_ + n, err)) return false;
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get())   // (a tail lent to the vision encoder: the
         if (m->pf_ == nullptr || m->fast_ == nullptr || m->vis_lent_) return false;   // token path, until it is back)
     // a handful of tokens costs less through the token path (the batched path streams every expert they touch).  One
