@@ -3,6 +3,7 @@
 // Not a public header: glm_model.cu also uses it to reset request-local routing errors.
 #pragma once
 
+#include "saguaro/core/glm_host_rules.hpp"
 #include "saguaro/core/glm_pack_index.hpp"
 #include "saguaro/core/glm_model.hpp"
 #include "saguaro/core/granule_arena.hpp"

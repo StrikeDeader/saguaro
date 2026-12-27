@@ -7,11 +7,13 @@
 #include "glm/glm_spec.hpp"
 
 #include "saguaro/core/glm_pack_index.hpp"
+#include "saguaro/core/glm_host_rules.hpp"
 #include "saguaro/core/glm_split_devices.hpp"
 #include "saguaro/platform/host_ram.hpp"
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -142,7 +144,7 @@ inline bool read_pack(const std::string& path, Pack& p, std::string& err) {
 // What a card holds beside its layers, measured on the live engine's load lines (4 T4, 1M context, 2026-12): the
 // context, the prompt path and the route state 0.34-0.51 GB ("other"), and what kernels allocate on first use, which the
 // engine keeps 700 MiB free for (of it the host's own kCardMarginBytes is 256).
-inline constexpr uint64_t kCardOther = 512ull << 20, kCardLate = 448ull << 20;
+inline constexpr uint64_t kCardOther = 512ull << 20, kCardLate = maya::core::kHostLateBytes;
 inline constexpr int kScratchSlots = 8;     // the misses' scratch, whole experts (glm_fast_path.cu: 8 x sstride)
 inline constexpr int kFloorSlots = 3 + 2;   // the slots a layer keeps past a route's experts (gf::kSpares + 2)
 inline constexpr int kIndexRing = 8192 + 64;   // the indexer rings' positions (load_pack's ik_ring_)
@@ -155,6 +157,7 @@ struct Card {
     int moe = 0, dsa = 0;               // its layers with experts, its DSA layers (a run each in the per-cell parts)
     uint64_t weights = 0, work = 0, slot = 0, fixed = 0;
     uint64_t ram = 0;                   // its share of the experts' copy in RAM
+    uint64_t pinned = 0;                // the prompt path's own pinned RAM
     int part_kv = -1, part_index = -1, part_rings = -1;   // its parts in ModelSpec::state
 };
 
@@ -168,6 +171,65 @@ inline uint64_t fixed_bytes(const Geometry& g, int l0, int l1, int64_t ctx) {
                       ? (int64_t) g.d_inner() * g.kda_head_dim + (int64_t) 3 * g.d_inner() * (g.d_conv - 1)
                       : (int64_t) 2 * g.idx_key * ring;
     return (uint64_t) floats * 4 + kStateMark;
+}
+
+// The route state of a batched step's grouped experts on a card (Glm5Model::win_alloc, 16 tokens, 32 pipelined slots).
+inline uint64_t group_window_bytes(const Geometry& g, int l0, int l1) {
+    maya::core::GlmWindowShape w;
+    w.T = 16;
+    w.TS = 32;
+    w.n_embd = (size_t) g.n_embd;
+    w.d_inner = (size_t) g.d_inner();
+    w.hc = (size_t) g.hc;
+    w.n_ff = (size_t) g.n_ff_exp * (size_t) std::max(1, g.n_shared);
+    w.n_ff_exp = (size_t) g.n_ff_exp;
+    w.n_ff_dense = (size_t) g.n_ff_dense;
+    w.q_lora = (size_t) g.q_lora;
+    w.kv_lora = (size_t) g.kv_lora;
+    w.idx_key = (size_t) g.idx_key;
+    w.idx_heads = (size_t) g.idx_heads;
+    w.n_head = (size_t) g.n_head;
+    w.qk_nope = (size_t) g.qk_nope;
+    w.v_head = (size_t) g.v_head;
+    w.kda_head_dim = (size_t) g.kda_head_dim;
+    w.n_expert = (size_t) g.n_experts;
+    w.n_sel_max = (size_t) (g.idx_top_k + (g.idx_select_tail ? g.idx_kpool - 1 : 0));
+    w.vocab = (size_t) g.vocab;
+    for (int il = l0; il < l1; ++il) w.n_kda += g.head_kv[(size_t) il] == 0;
+    w.head = l1 == g.layers;
+    return maya::core::glm_window_bytes(w);
+}
+
+// The longest prompt chunk the engine may set up (prefill_setup): the configured one, else 32768 on one card, 8192 over several.
+inline int64_t prompt_chunk(size_t cards) {
+    const char* v = std::getenv("SAGUARO_GLM_PREFILL_CHUNK");
+    if (v == nullptr || v[0] == '\0') v = std::getenv("SAGUARO_GLM_PREFILL");
+    if (v != nullptr && v[0] != '\0' && std::strcmp(v, "auto") != 0) return std::max(0LL, std::atoll(v));
+    return cards == 1 ? 32768 : 8192;
+}
+
+// Each card's pinned RAM for reading prompts.
+inline void book_prompt_ram(const Geometry& g, std::vector<Card>& cards, uint64_t free_ram) {
+    const char* land = std::getenv("SAGUARO_GLM_PREFILL_LAND");
+    const int64_t T = prompt_chunk(cards.size());
+    for (size_t i = 0; i < cards.size(); ++i)
+        cards[i].pinned = T <= 0 ? 0 : maya::core::glm_prompt_pinned(T, g.n_embd, g.hc, i + 1 < cards.size(), cards[i].slot, free_ram,
+                                                       land != nullptr ? std::max(12, std::atoi(land)) : 0);
+}
+
+// An engine switch that takes a path the host does not drive, as the engine reads it ("": none is set).  Three count
+// as set whatever their value: the engine looks at their presence, "0" included.
+inline std::string refused_switch() {
+    const auto said = [](const char* k, const char* v) {
+        return std::string(k) + "=" + v + " is not served on the model host yet; unset it";
+    };
+    if (const char* v = std::getenv("SAGUARO_GLM_SLOW")) return said("SAGUARO_GLM_SLOW", v);
+    for (const char* k : {"SAGUARO_GLM_DFLASH", "SAGUARO_GLM_EXPERT_HELPER"})
+        if (const char* v = std::getenv(k); v != nullptr && v[0] != '\0') return said(k, v);
+    if (const char* v = std::getenv("SAGUARO_GLM_KV_RESIDENT"); v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0)
+        return said("SAGUARO_GLM_KV_RESIDENT", v);
+    if (const char* v = std::getenv("SAGUARO_GLM_SEQS"); v != nullptr && std::atoi(v) > 1) return said("SAGUARO_GLM_SEQS", v);
+    return {};
 }
 
 inline int64_t context_of(const Geometry& g, int64_t max_context) {
@@ -232,7 +294,8 @@ inline std::string place(const ModelConfig& cfg, const Pack& p, std::vector<Card
             c.work += kStepRowsWork;
             const char* ge = std::getenv("SAGUARO_GLM_GROUP_EXPERTS");   // (each further row's own 8 miss slots)
             if (ge != nullptr && std::atoi(ge) != 0)
-                c.work += (uint64_t) (std::min(cfg.parallel, kStepRows) - 1) * kScratchSlots * c.slot;
+                c.work += (uint64_t) (std::min(cfg.parallel, kStepRows) - 1) * kScratchSlots * c.slot +
+                          group_window_bytes(g, c.l0, c.l1);
         }
         c.fixed = fixed_bytes(g, c.l0, c.l1, ctx);
         cards.push_back(c);
@@ -241,13 +304,13 @@ inline std::string place(const ModelConfig& cfg, const Pack& p, std::vector<Card
 }
 
 // The experts' copy in RAM (the engine's RAM tier, pinned), bytes: SAGUARO_GLM_RAM_GB; else what is free now less the
-// engine's headroom and one whole chat, which may be parked there. Never more than all experts. The free RAM leaves ZFS's
+// engine's headroom, the prompt path's own and one whole chat, which may be parked there. Never more than all experts. The free RAM leaves ZFS's
 // cache out: on such a machine name the size.
 inline uint64_t ram_tier_bytes(const Pack& p, const std::vector<Card>& cards, int64_t ctx, uint64_t free_ram) {
     const Geometry& g = p.geometry;
     uint64_t all = 0, chat = 0;
     for (uint64_t s : p.stride) all += s * (uint64_t) g.n_experts;
-    for (const Card& c : cards) chat += c.fixed + (uint64_t) ctx * (uint64_t) c.dsa * (kv_row_bytes(g) + pool_row_bytes(g));
+    for (const Card& c : cards) chat += c.pinned + c.fixed + (uint64_t) ctx * (uint64_t) c.dsa * (kv_row_bytes(g) + pool_row_bytes(g));
     if (const char* v = std::getenv("SAGUARO_GLM_RAM_GB"))
         return std::min(all, (uint64_t) (std::max(0.0, std::atof(v)) * 1073741824.0));
     double head = 6.0;
@@ -272,6 +335,31 @@ inline void share_ram_tier(const Pack& p, std::vector<Card>& cards, uint64_t tie
         cards[i].ram = i + 1 == cards.size() || all <= 0 ? left : std::min(left, (uint64_t) ((double) tier * out[i] / all));
         left -= cards[i].ram;
     }
+}
+
+// A card's expert pool, bytes: at the load, and once every conversation is at its longest (what a pool that cannot
+// shrink may have from the start).  A host that sized no cache: every expert only on a card known to hold them all
+// beside the conversations, else the floor.
+struct PoolBytes {
+    uint64_t load = 0, full = 0;
+};
+inline PoolBytes pool_bytes(const ModelConfig& cfg, const Geometry& g, const Card& c, size_t i, const mem::PlanResult* plan) {
+    const int64_t all = (int64_t) c.moe * g.n_experts;
+    int64_t n = std::min<int64_t>(all, (int64_t) c.moe * (g.experts_per_token + kFloorSlots));
+    if (i < cfg.cache_slots.size()) {
+        n = cfg.cache_slots[i] < 0 ? all : std::min(cfg.cache_slots[i], all);
+    } else {
+        uint64_t vram = 0;
+        for (const exec::DeviceFact& f : cfg.topology.devices)
+            if (f.id == c.dev) vram = (uint64_t) f.vram_bytes;
+        const uint64_t chat = c.fixed + (uint64_t) context_of(g, cfg.max_context) * (uint64_t) c.dsa * (kv_row_bytes(g) + pool_row_bytes(g));
+        if (c.weights + c.work + kCardLate + (256ull << 20) + (uint64_t) std::max(1, cfg.parallel) * chat + (uint64_t) all * c.slot <= vram)
+            n = all;
+    }
+    PoolBytes b{(uint64_t) n * c.slot, (uint64_t) n * c.slot};
+    if (plan != nullptr && plan->valid && i < plan->devices.size() && c.slot > 0)
+        b.full = std::min(b.load, plan->devices[i].expert_vram / c.slot * c.slot);
+    return b;
 }
 
 // The spec the host serves from: describe()'s with each card's state parts, the per-card report, and only the
@@ -311,6 +399,7 @@ inline ModelSpec describe_placed(const Pack& p, std::vector<Card>& cards) {
         d.weight_bytes = c.weights;
         d.work_bytes = c.work;
         d.scratch_bytes = kCardLate;
+        d.host_bytes = c.pinned;   // (the RAM tier: Placement::expert_ram_bytes)
         d.cache_slot_bytes = c.slot;
         d.cache_slots = (int64_t) c.moe * g.n_experts;
         d.cache_min_slots = (int64_t) c.moe * (g.experts_per_token + kFloorSlots);
@@ -343,7 +432,9 @@ inline ModelSpec describe_config(const ModelConfig& cfg) {
     if (read_pack(cfg.pack, p, why)) {
         if (why = place(cfg, p, cards); why.empty()) {
             const int64_t ctx = context_of(p.geometry, cfg.max_context);
-            share_ram_tier(p, cards, ram_tier_bytes(p, cards, ctx, maya::platform::host_ram_available_bytes().value_or(0)));
+            const uint64_t free_ram = maya::platform::host_ram_available_bytes().value_or(0);
+            book_prompt_ram(p.geometry, cards, free_ram);
+            share_ram_tier(p, cards, ram_tier_bytes(p, cards, ctx, free_ram));
             ModelSpec s = describe_placed(p, cards);
             if (cfg.topology.devices.size() == cards.size())
                 for (size_t i = 0; i < cards.size(); ++i) s.placement->devices[i].numa = cfg.topology.devices[i].numa_node;

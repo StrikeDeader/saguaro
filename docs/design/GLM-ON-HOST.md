@@ -73,6 +73,9 @@ the live engine's load lines on 4 T4, to be checked on a card: 512 MiB a card fo
    maya_kernels stands first. A changed order would silently run Glimmer on the CPU: compare `nm -S` after a link change,
    or give the CPU ones names of their own.
 
+7. The host cannot be told that a card's expert cache does not shrink. The family works around it: such a pool starts at its
+   smallest and give_way hands out what it left free, so those cards serve short chats with fewer experts than they could.
+
 ## Units
 
 1. Declaration, pack reader, plan. Done, CPU-tested.

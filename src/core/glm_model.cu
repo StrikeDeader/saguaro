@@ -1550,6 +1550,7 @@ bool Glm5Model::load_pack_split(const std::string& pack_dir, int64_t max_ctx, co
             p->profile_path_ = profile_path_;   // every part reads the same profile
             p->host_state_ = host_state_;
             p->host_pool_ = host_pool_;
+            p->host_full_ = host_full_;
             p->host_rows_ = host_rows_;
             p->host_ram_ = host_ram_;
             p->head_half_ = i == helper;
@@ -1600,6 +1601,7 @@ bool Glm5Model::load_pack_split(const std::string& pack_dir, int64_t max_ctx, co
         m->profile_path_ = profile_path_;   // every part reads the same profile
         m->host_state_ = host_state_;
         m->host_pool_ = host_pool_;
+        m->host_full_ = host_full_;
         m->host_rows_ = host_rows_;
         m->host_ram_ = host_ram_;
         m->head_half_ = i == helper;
@@ -3979,6 +3981,15 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     // before the expert pool takes the rest: SAGUARO_GLM_SEQS' sequences, or the host's batched steps' activations
     if (fast_mode_ && !host_state_ && !seq_alloc_arenas(err)) return false;
     if (host_state_ && (size_t) part_ < host_ram_.size()) ram_budget_ = (int64_t) host_ram_[(size_t) part_];
+    // a pool that cannot shrink starts at what it may keep: the rest stays free for the conversations (host_give)
+    if (const size_t i = (size_t) part_; host_state_ && i < host_full_.size() && i < host_pool_.size() &&
+                                         host_full_[i] < host_pool_[i] && !el_pool_possible()) {
+        host_spare_ = host_pool_[i] - host_full_[i];
+        host_pool_[i] = host_full_[i];
+        std::fprintf(stderr, "glm host: CUDA%d the expert pool cannot shrink on this card (no virtual memory, or "
+                             "SAGUARO_GLM_ELASTIC_POOL=0): %.2f GB of it stay free for the conversations from the start\n",
+                     dev_, (double) host_spare_ / 1073741824.0);
+    }
     if (host_state_ && host_rows_ > 1 && !rows_alloc(err)) return false;
 
     const int64_t ff_max = std::max<long long>({g_.n_ff_dense, (int64_t) g_.n_ff_exp * g_.n_shared});
