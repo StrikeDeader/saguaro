@@ -7,6 +7,7 @@
 #include "saguaro/platform/host_ram.hpp"   // (gl-pictures-141 step 5) the host's available RAM: the park's room
 
 #include <algorithm>
+#include <limits>
 #include <thread>
 #include <tuple>
 #include <cstdio>
@@ -670,6 +671,12 @@ bool HostLoop::open(Row& r) {
             r.msg_at = conv::message_point(pr, r.reused, k, cfg_.turn_token);
             r.point_at = r.reused + every;
         }
+    }
+    if (!r.req.bias.empty() && r.req.bias_row.empty()) {
+        r.req.bias_row.assign((size_t) vocab_, 0.0f);
+        for (const auto& [id, b] : r.req.bias)
+            if (id >= 0 && id < vocab_) r.req.bias_row[(size_t) id] = b <= -100.0f ? -std::numeric_limits<float>::infinity() : b;
+        r.req.params.logit_bias = r.req.bias_row.data();   // (the row keeps its request until it ends)
     }
     if (r.req.params.seed == 0 && !sample::greedy_request(r.req.params))
         r.req.params.seed = 0x9E3779B97F4A7C15ull ^ (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();

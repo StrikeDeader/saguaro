@@ -102,6 +102,8 @@ struct Submit {
                                 // - how many alternatives a token's row reports (0: the token's logprob alone),
                                 // clamped at intake
     int turbo_drop = 0, turbo_skip = 0;   // the wire's bgen `turbo_drop=<n>` and `turbo_skip=ssd|ram` (1 | 2): model.hpp's SeqView
+    std::vector<std::pair<int32_t, float>> bias;   // the wire's bgen `logit_bias`: token ids and what their logits get (-100: never)
+    std::vector<float> bias_row;                   // ... as Params::logit_bias takes it, written by the loop
     std::vector<int32_t> stop;   // end-of-turn ids: the reply ends after one ("stop")
     int64_t hint = 0;            // the server's conversation id (a display key; never the match)
     int rank = 5;

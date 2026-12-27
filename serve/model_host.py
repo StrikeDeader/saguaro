@@ -520,9 +520,11 @@ class ModelHostEngine:
         rd = (sampling or {}).get("_root_doc")   # (shared-openings-gl-142: the named document cut, if the
         if isinstance(rd, int) and not isinstance(rd, bool) and rd >= 0:   #  server's resolver named one)
             fields["sampling"]["root_doc"] = rd
-        if sampling and bias_api.engine_key(sampling.get("logit_bias")):
-            # (the host's sampler takes no bias yet: a ban the client asked for is refused, never dropped - ERR-2)
-            raise ValueError("logit_bias is not supported by the model host yet")
+        bias = bias_api.engine_key(sampling.get("logit_bias")) if sampling else ""
+        if bias:
+            if self.info.get("logit_bias") != 1:   # (an older host: refused, never dropped - ERR-2)
+                raise ValueError("logit_bias is not supported by this model host: update it (./saguaro.sh --update)")
+            fields["sampling"]["logit_bias"] = bias.partition("=")[2]
         if not self.alive():
             raise self._gone()
         with self._intake:
