@@ -1538,7 +1538,7 @@ void HostLoop::pic_place(Row& r) {
             parked_recs.push_back(rec);
         }
     }
-    if (const int dev = tower_->device() >= 0 ? tower_->device() : cfg_.head_dev; parked > 0 && dev >= 0)
+    if (parked > 0 && dev >= 0)
         (void) store_.memory().reclaim(dev);   // (the encoder is another owner: it needs the room itself)
     if (parked < plan.park_bytes) {
         // the plan's room was not there at this moment: the CPU, and the partial park goes back best-effort
