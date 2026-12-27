@@ -92,7 +92,10 @@ struct StateBinding::Impl {
                 const SessionState& ss = *s.ses[k];
                 const PartRegion& r = region(s, row, k * kPerStage + q);
                 if (r.base == nullptr && !(q == kGdn && ss.gdn_alloc == 0) && !(q != kGdn && q != kPle && ss.qsa_alloc == 0)) {
-                    err = std::string("the state part ") + kNames[q] + " of stage " + std::to_string(k) + " has no memory";
+                    err = std::string("the state part ") + kNames[q] + " of stage " + std::to_string(k) + " has no memory (card " +
+                          std::to_string(row.kv.parts[k * kPerStage + q].vram.cells) + " cells, host " +
+                          std::to_string(row.kv.parts[k * kPerStage + q].host.cells) + ", the seat's K/V mode " +
+                          std::to_string(ss.qsa_alloc > 0 ? ss.qsa_states[ss.qsa_ord0].kv_mode : -1) + ")";
                     return false;
                 }
                 if (q <= kPooled) cells = std::min(cells, r.cells);
