@@ -207,8 +207,18 @@ void feed(const model::ModelSpec& s, conv::Store& st, conv::Record& r, int n, in
     r.dirty = true;
 }
 
+// A replaced file goes only when the new one is on the disk itself, and nobody waits for that: here it is waited for.
+void replaced_gone(const fs::path& dir) {
+    for (int i = 0; i < 1000; ++i) {
+        std::error_code ec;
+        if (std::distance(fs::directory_iterator(dir, ec), fs::directory_iterator()) <= 1) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+
 // The one chat of a folder, read by a new store: its length, or -1 when it is not what its tokens make.
 int64_t back(const model::ModelSpec& s, mem::PartMemory& m, const conv::StoreConfig& c, std::vector<size_t>* points = nullptr) {
+    replaced_gone(c.dir);
     conv::Store st(s, m, c);
     if (st.load_dir() != 1) return -2;
     conv::Record* r = st.records()[0];
@@ -232,6 +242,7 @@ void growing_files(const fs::path& root) {
     const fs::path d = root / "grow", cut = root / "cut";
     const conv::StoreConfig c = kv_cfg(d);
     auto one_file = [&](const fs::path& dir) {
+        replaced_gone(dir);
         fs::path f;
         int n = 0;
         for (const auto& e : fs::directory_iterator(dir)) f = e.path(), ++n;

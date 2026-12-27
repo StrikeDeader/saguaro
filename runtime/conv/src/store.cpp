@@ -1139,9 +1139,9 @@ bool Store::plan_log(const Record& r, Save& s, std::string& err) const {
     auto ids = [&](const std::vector<int32_t>& v) { u64(v.size()), raw(v.data(), v.size() * 4); };
     u64(cfg_.identity.size()), raw(cfg_.identity.data(), cfg_.identity.size());
     u64((uint64_t) r.hint);
-    const Point* near = file_ckpt(r);
-    const auto& ckpt = near ? near->fixed : r.ckpt_fixed;
-    ids(r.fed), ids(near ? std::vector<int32_t>(r.ckpt_tokens.begin(), r.ckpt_tokens.begin() + (std::ptrdiff_t) near->pos) : r.ckpt_tokens);
+    const Point* stands = file_ckpt(r);
+    const auto& ckpt = stands ? stands->fixed : r.ckpt_fixed;
+    ids(r.fed), ids(stands ? std::vector<int32_t>(r.ckpt_tokens.begin(), r.ckpt_tokens.begin() + (std::ptrdiff_t) stands->pos) : r.ckpt_tokens);
     u64((uint64_t) (int64_t) r.mark);
     u64(r.points.size());
     for (const Point& q : r.points) u64((uint64_t) q.pos);
