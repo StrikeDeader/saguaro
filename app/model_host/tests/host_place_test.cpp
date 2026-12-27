@@ -365,6 +365,10 @@ void host_ram_cases() {
     CHECK(r.experts() == 150, "a family's own store beside it, at its last figure");
     r.family_holds(-1, true);
     CHECK(r.experts() == 130, "and gone when it says nothing");
+#if defined(__linux__)
+    const std::string l = r.line(1ull << 30, 2ull << 30);
+    CHECK(l.find("GiB anonymous: the conversations 1.00") != std::string::npos && l.find("cache 2.00") != std::string::npos, "the ledger's line: %s", l.c_str());
+#endif
     fs::remove_all(dir);
 }
 

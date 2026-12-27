@@ -2086,6 +2086,7 @@ double HostLoop::save_due() {
 void HostLoop::finish(Row& r, const char* why) {
     if (!r.used) return;
     pic_drop(r);   // (host-pictures-141: the row's encode's answer file goes with the row)
+    const int64_t tokens = r.rec ? (int64_t) r.rec->fed.size() : 0;
     const double ms = r.t_first.time_since_epoch().count() ? ms_between(r.t_first, Clock::now()) : 0.0;
     if (r.phase == Phase::opening && r.match.rec) r.match.rec->busy = false;   // (untouched: nothing to save)
     if (r.rec) {
@@ -2122,6 +2123,7 @@ void HostLoop::finish(Row& r, const char* why) {
                  r.solo_steps > 0 ? r.draft_us / 1000.0 / (double) r.solo_steps : 0.0);
     ev_.done(r.req.slot, r.produced, why, ms, r.accepted, r.offered);
     store_.settle();
+    if (cfg_.on_done) cfg_.on_done(r.req.slot, tokens);
 }
 
 void HostLoop::fail(Row& r, const std::string& msg, bool drop_conv) {

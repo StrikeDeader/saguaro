@@ -9,6 +9,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <string>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace saguaro::app {
 
@@ -48,6 +54,21 @@ public:
         (void) ledger_.note_alloc(w, mem::kNoDevice, 0, (size_t) now, t);
         family_ = now;
     }
+    /// QFN's ledger line (batch_stats.hpp): what the process holds in RAM of its own against the holders the host can
+    /// name; "other" is what none of them explains.  Empty: not Linux.
+    std::string line(uint64_t chats, uint64_t drive_cache) const {
+        const uint64_t anon = status_kib("RssAnon:") << 10, swap = status_kib("VmSwap:") << 10, all = anon + swap;
+        if (anon == 0) return {};
+        const uint64_t heap = heap_free(), named = chats + experts() + drive_cache + heap;
+        const uint64_t room = free_now();
+        const auto g = [](uint64_t b) { return (double) b / 1073741824.0; };
+        char t[400];
+        std::snprintf(t, sizeof t, "%.2f GiB anonymous: the conversations %.2f, the expert RAM tier %.2f, the drive's expert "
+                      "cache %.2f, the freed heap %.2f, other %.2f GiB; %.2f GiB free past the reserve; VmSwap %.2f GiB (in the total)",
+                      g(all), g(chats), g(experts()), g(drive_cache), g(heap), g(all > named ? all - named : 0),
+                      room == ~uint64_t{0} ? -1.0 : g(room), g(swap));
+        return t;
+    }
     uint64_t experts() const { return mem::host_bytes(ledger_, mem::Owner::experts); }
 
     mem::HostBook book;
@@ -63,6 +84,20 @@ private:
         mem::BackendError mem_get_info(int, size_t*, size_t*) override { return mem::BackendError::unsupported; }
         const char* name() const override { return "notes"; }
     };
+    static uint64_t heap_free() {   // (what glibc has free and keeps)
+#if defined(__GLIBC__)
+#if __GLIBC_PREREQ(2, 33)
+        return (uint64_t) mallinfo2().fordblks;
+#endif
+#endif
+        return 0;
+    }
+    static uint64_t status_kib(const char* key) {
+        std::ifstream f("/proc/self/status");
+        for (std::string w; f >> w;)
+            if (uint64_t n = 0; w == key && f >> n) return n;
+        return 0;
+    }
     NoCards none_;
     mem::Ledger ledger_{none_};
     maya::platform::RamProbePaths paths_;

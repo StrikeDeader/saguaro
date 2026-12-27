@@ -94,6 +94,7 @@ struct HostConfig {
     std::function<uint64_t(int dev, uint64_t bytes)> card_lend;
     std::function<void(int dev)> card_back;
     std::function<void()> on_quiet;   // the host's own quiet point before the family's (book as used: take_back)
+    std::function<void(int slot, int64_t tokens)> on_done;   // an answer ended, its room is settled (the RAM ledger's line)
     std::string vision_file;          // the picture encoder's file (the mmproj): part of every picture's cache key
                                       // (mmproj-reserve-142 step 2; empty: the key is the picture alone)
     double pic_idle_s = 10;           // the picture encoder's memory goes back after this long without an encode
