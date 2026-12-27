@@ -11,6 +11,8 @@
 #include <cuda_runtime.h>
 
 #include <functional>
+#include <string>
+#include <thread>
 
 namespace saguaro::model::qfn {
 
@@ -160,6 +162,32 @@ private:
     std::vector<int32_t> res_back;
     int64_t res_windows = 0, res_bad = 0, res_bad_windows = 0;
     int32_t* res_pairs = nullptr;
+};
+
+// The tier around the decode windows, in the serve loop's order: the last round's copies land (or with
+// SAGUARO_ADAPT_OVERLAP are waited for a layer at a time inside the window), the window runs, the next round is chosen
+// beside its commit.  One window at a time.
+class TierLoop {
+public:
+    TierLoop(saguaro::model::qfn::LoadState& ls, strata::core::Verifier& v) : tier(ls, v), st_(ls) {}
+    ~TierLoop() { (void) join(); }
+    bool init();
+    bool before_window(std::string& err);    // before a window: the tables are as it will read them
+    void window_ran();                       // it has run
+    void round();                            // a decode window: a due round starts on its own thread
+    bool join();                             // ... and has ended; false: a copy failed
+    // Nothing of the tier moves on the cards any more: before a slot is given to something else.
+    bool quiesce();
+    void save_profile(const char* why);
+
+    AdaptTier tier;
+
+private:
+    saguaro::model::qfn::LoadState& st_;
+    std::thread thr_;
+    bool ok_ = true;
+    int64_t rounds_ = 0;
+    double pcie_frac_ = 0.0;
 };
 
 }  // namespace saguaro::model::qfn

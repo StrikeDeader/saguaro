@@ -1,5 +1,6 @@
 // models/qfn/qfn_tier.cpp - see qfn_tier.hpp.
 #include "qfn_tier.hpp"
+#include "saguaro_qfn/core/capture_lock.hpp"
 
 #include "saguaro_qfn/core/device.hpp"
 #include "saguaro_qfn/core/device_error.hpp"
@@ -627,6 +628,69 @@ void AdaptTier::save_profile(const char* why) {
     else
         std::fprintf(stderr, "saguaro serve: the expert profile was not saved: %s\n", e.c_str());
     profile_saved_at = Clock::now();
+}
+
+bool TierLoop::init() {
+    if (!tier.init()) return false;
+    tier.init_evict_sync(true);
+    pcie_frac_ = st_.options->pcie_frac;
+    return true;
+}
+
+bool TierLoop::join() {
+    if (thr_.joinable()) thr_.join();
+    return ok_;
+}
+
+bool TierLoop::quiesce() {
+    if (!join()) return false;
+    strata::core::device_sync();
+    tier.apply_pending(true);
+    return true;
+}
+
+bool TierLoop::before_window(std::string& err) {
+    if (!join()) {
+        err = "an adaptive refill failed";
+        return false;
+    }
+    strata::core::FileExpertSource& src = *st_.src;
+    if (strata::obs::adapt_nowait()) tier.apply_pending(false);
+    else if (tier.aov && !tier.pending.empty() && !tier.aflipped) {
+        // 0.1.43 SAGUARO_ADAPT_OVERLAP: the tables take the swaps now, exactly where the wait would have ended;
+        // the copies still landing are waited for per layer inside the window (AdaptGate)
+        if (src.complement_ready() && !src.soft_commit_exchanges()) {
+            tier.apply_pending(true);   // not possible here: the plain wait
+        } else {
+            for (const auto& [i, slot] : tier.pending) st_.host_res[(size_t) i] = slot;
+            tier.res_upload();
+            tier.aflipped = true;
+            ++tier.aov_flips;
+            tier.agate.active.store(true, std::memory_order_release);
+        }
+    }
+    else if (tier.pending.empty() || ++tier.pending_age >= strata::obs::adapt_lag()) tier.apply_pending(true);
+    return true;
+}
+
+void TierLoop::window_ran() {
+    if (tier.aflipped) tier.apply_pending(true);   // 0.1.43: every layer's copies were waited for in the window; the bookkeeping now
+}
+
+void TierLoop::round() {
+    const strata::config::Options& o = *st_.options;
+    if (!st_.drive->d.usage.empty() && ((rounds_ + 1) % o.adapt_iv(rounds_)) == 0)
+        thr_ = std::thread([this] {
+            strata::platform::name_this_thread("saguaro-adapt");
+            strata::aux_cpus::pin_current_thread();
+            ok_ = tier.adapt();
+        });
+    ++rounds_;
+    tier.pcie_auto_step(pcie_frac_);
+}
+
+void TierLoop::save_profile(const char* why) {
+    if (join()) tier.save_profile(why);
 }
 
 }  // namespace saguaro::model::qfn
