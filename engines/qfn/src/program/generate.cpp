@@ -9878,8 +9878,9 @@ vs.d_skip_usage = gs.d_skip_usage;
         // run() windows on the host thread as before; =split: always the stage's own pool (the first form, an A/B).
         const char* stage_serve_env = std::getenv("SAGUARO_STAGE_SERVE");
         const bool stage_split_only = stage_serve_env != nullptr && std::strcmp(stage_serve_env, "split") == 0;
-        strata::exec::StagePools<Drive> stage_pools;
-        std::vector<std::unique_ptr<strata::exec::StageServe<Drive>>> stsv;
+        saguaro::model::qfn::StageServing stage_srv;   // (its set-up moved to models/qfn/qfn_split.cpp)
+        strata::exec::StagePools<Drive>& stage_pools = stage_srv.pools;
+        std::vector<std::unique_ptr<strata::exec::StageServe<Drive>>>& stsv = stage_srv.sv;
         bool stage_serving = false;
         auto stage_pool_note = [&] {   // =1: where the layers' CPU experts ran since the last note
             if (stage_pools.shared == nullptr) return;
@@ -9908,80 +9909,15 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::fprintf(stderr, "saguaro serve: SAGUARO_STAGE_SERVE is off beside %s\n", off);
 #if defined(__linux__)
             if (off == nullptr) {
-                std::vector<int> nodes, layers;
-                for (int k = 0; k < n_stages; ++k) {
-                    char bus[64] = {};
-                    nodes.push_back(cudaDeviceGetPCIBusId(bus, (int) sizeof bus, stage_ver(k).device()) == cudaSuccess
-                                        ? strata::program::pci_numa_node(bus) : -1);
-                    layers.push_back((int) (split_drive.end[k] - (k ? split_drive.end[k - 1] : 0)));
-                }
-                const int host = strata::kernels::cpu::planned_host_core(o.pool_affinity);
-                const std::vector<int> allowed = strata::aux_cpus::allowed_cpus();
-                const auto node_cores = strata::program::numa_physical_cores(allowed);
-                std::map<int, int> sibling;   // =1: a physical core's other hardware thread, for the service threads
-                if (!stage_split_only && node_cores.count(-1) != 0)
-                    for (int c : node_cores.at(-1))
-                        for (int x : strata::program::core_cpus(c))
-                            if (x != c && std::find(allowed.begin(), allowed.end(), x) != allowed.end()) { sibling[c] = x; break; }
-                const auto plan = strata::program::plan_stage_cores(
-                    nodes, layers, node_cores, host >= 0 ? strata::program::core_cpus(host) : std::vector<int>{},
-                    o.pool_workers, sibling.empty() ? nullptr : &sibling);
-                if (!stage_split_only) stage_pools.shared = &pool;
-                stage_pools.stages.reserve((size_t) n_stages);
-                bool ok = true;
-                for (int k = 0; k < n_stages && ok; ++k) {
-                    auto sv = std::make_unique<strata::exec::StageServe<Drive>>();
-                    sv->group = &stage_pools;
-                    stage_pools.stages.push_back(sv.get());
-                    sv->cores = plan[(size_t) k];
-                    sv->host_works = !o.no_host_worker;
-                    sv->tasks = o.pool_tasks;
-                    sv->serve_fn = &drive_pool_stage;   // (P4 item 1's seventeenth unit: the loop's doorbell server - generate.cpp's drive_pool_stage, the map's R15 - bound here as the moved struct's seam)
-                    for (int par = 0; par < (pipe ? 2 : 1); ++par) {   // --pipeline-windows: the odd windows' verifier too
-                        strata::core::Verifier& vk = stage_ver_p(k, par);
-                        auto d = std::make_unique<Drive>();
-                        d->stage = sv.get();
-                        d->d.n_expert = g.n_expert;
-                        d->d.usage_into = &drive.d.usage;
-                        d->d.plan = vk.plan_sink();
-                        d->d.cache_base = split_drive.cache_base[k];
-                        d->d.cache_slot_off = split_drive.cache_slot_off[k];
-                        d->d.pcie_num = split_drive.pcie_num[k];
-                        drive_sync(*d, drive);
-                        sv->vers.push_back(&vk);
-                        sv->drives.push_back(std::move(d));
-                    }
-                    sv->start();
-                    if (!sv->pool_err.empty()) {
-                        std::fprintf(stderr, "saguaro serve: SAGUARO_STAGE_SERVE: stage %d's pool: %s; off\n", k + 1,
-                                     sv->pool_err.c_str());
-                        ok = false;
-                    }
-                    stsv.push_back(std::move(sv));
-                }
-                if (!ok) {
-                    stsv.clear();
-                    stage_pools.stages.clear();
-                }
-                for (int k = 0; k < (int) stsv.size(); ++k) {
-                    strata::exec::StageServe<Drive>& sv = *stsv[(size_t) k];
-                    split_drive.own[k] = sv.drives[0].get();
-                    split_drive_b.own[k] = sv.drives.back().get();
-                    for (size_t i = 0; i < sv.vers.size(); ++i) {   // run() and the pipelined windows: served by sv
-                        Drive* dr = sv.drives[i].get();
-                        strata::exec::StageServe<Drive>* svp = &sv;
-                        sv.vers[i]->set_external_server([svp] { svp->wake(); }, [dr, &drive] {
-                            drive_fold(*dr, drive);
-                            drive_sync(*dr, drive);
-                        }, /*runs=*/stage_split_only);
-                    }
-                    prompt_pool.push_back(sv.pool.get());
-                    std::fprintf(stderr, "saguaro serve: SAGUARO_STAGE_SERVE: stage %d (CUDA%d, layers %lld-%lld) %s, %d "
-                                         "pool workers%s\n", k + 1, stage_ver(k).device(),
-                                 (long long) (k ? split_drive.end[k - 1] : 0), (long long) (split_drive.end[k] - 1),
-                                 strata::program::stage_cores_text(sv.cores).c_str(), sv.pool->workers(),
-                                 sv.host_works ? " + the service thread" : "");
-                }
+                saguaro::model::qfn::StageServeInput si;
+                si.n = n_stages;
+                si.pars = pipe ? 2 : 1;
+                si.split_only = stage_split_only;
+                si.ver = [&](int k, int par) -> strata::core::Verifier& { return stage_ver_p(k, par); };
+                si.split[0] = &split_drive;
+                si.split[1] = &split_drive_b;
+                saguaro::model::qfn::start_stage_serving(stage_srv, si, o, g.n_expert, pool);
+                for (auto& sv : stsv) prompt_pool.push_back(sv->pool.get());
                 if (!stsv.empty() && share_pool) {   // the prompt paths: their stage's pool from now on
                     sp.set_cpu_pool(strata::sched::prompt_pool_of(prompt_pool_state, 0));
                     for (size_t i = 0; i < stages.size(); ++i) stages[i]->sp.set_cpu_pool(strata::sched::prompt_pool_of(prompt_pool_state, i + 1));
