@@ -1121,6 +1121,15 @@ enum : uint64_t { kLive = 0, kCkpt = 1, kPoint = 2 };
 constexpr uint64_t array_of(uint64_t kind, size_t part) { return kind << 32 | (uint64_t) part; }
 }  // namespace
 
+const Point* Store::file_ckpt(const Record& r) const {
+    const int64_t at = (int64_t) r.ckpt_tokens.size();
+    const Point* p = nullptr;
+    if (!r.ckpt_fixed.empty())
+        for (const Point& q : r.points)
+            if (q.pos <= at && at - q.pos <= 1024) p = &q;
+    return p;
+}
+
 bool Store::plan_log(const Record& r, Save& s, std::string& err) const {
     s.log = std::make_unique<LogPlan>();
     LogPlan& g = *s.log;
@@ -1130,13 +1139,15 @@ bool Store::plan_log(const Record& r, Save& s, std::string& err) const {
     auto ids = [&](const std::vector<int32_t>& v) { u64(v.size()), raw(v.data(), v.size() * 4); };
     u64(cfg_.identity.size()), raw(cfg_.identity.data(), cfg_.identity.size());
     u64((uint64_t) r.hint);
-    ids(r.fed), ids(r.ckpt_tokens);
+    const Point* near = file_ckpt(r);
+    const auto& ckpt = near ? near->fixed : r.ckpt_fixed;
+    ids(r.fed), ids(near ? std::vector<int32_t>(r.ckpt_tokens.begin(), r.ckpt_tokens.begin() + (std::ptrdiff_t) near->pos) : r.ckpt_tokens);
     u64((uint64_t) (int64_t) r.mark);
     u64(r.points.size());
     for (const Point& q : r.points) u64((uint64_t) q.pos);
     u64(r.img_keys.size());
     for (const uint64_t k : r.img_keys) u64(k);
-    u64(r.ckpt_fixed.size());
+    u64(ckpt.size());
 
     const int64_t same = r.commit && r.same_mark == r.mark ? std::min(r.same, (int64_t) r.fed.size()) : 0;
     auto add = [&](uint64_t a, uint64_t b, uint64_t size, uint64_t skip, std::vector<Piece> at) {
@@ -1168,7 +1179,7 @@ bool Store::plan_log(const Record& r, Save& s, std::string& err) const {
         for (size_t i = 0; i < v.size(); ++i)
             if (!v[i].empty()) add(array_of(kind, i), pos, v[i].size(), there ? v[i].size() : 0, {Piece{{}, v[i].data(), -1, v[i].size()}});
     };
-    fixed(kCkpt, 0, r.ckpt_fixed, false);
+    fixed(kCkpt, 0, ckpt, false);
     for (const Point& q : r.points)
         fixed(kPoint, (uint64_t) q.pos, q.fixed, q.pos <= same && std::binary_search(r.same_points.begin(), r.same_points.end(), q.pos));
 
@@ -2463,6 +2474,7 @@ void Store::to_file(Record& r) {
     free_views(r);
     release_kept(r);
     r.parked.clear();
+    if (const Point* q = r.commit ? file_ckpt(r) : nullptr) r.ckpt_tokens.resize((size_t) q->pos);
     r.ckpt_fixed.clear();   // (the file holds them; the tokens and places stay to match on)
     for (Point& q : r.points) q.fixed = {};
     r.tier = Tier::file;

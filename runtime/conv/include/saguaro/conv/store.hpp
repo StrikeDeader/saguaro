@@ -422,6 +422,8 @@ private:
     };
     std::vector<Run> runs_of(const Record& r, size_t i) const;
     int64_t file_runs(size_t i) const;
+    // the point that stands for the checkpoint in a growing file, close before it (QFN's files hold the deepest one alone); or null
+    const Point* file_ckpt(const Record& r) const;
     bool plan_log(const Record& r, Save& s, std::string& err) const;
     bool read_commit(const LogFile& f, const LogCommit& c, const std::string& path, Record& r, bool index_only,
                      std::vector<std::vector<uint8_t>>* bytes, std::string& err) const;

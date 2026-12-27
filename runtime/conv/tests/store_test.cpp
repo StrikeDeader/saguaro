@@ -3,6 +3,7 @@
 // Each names the limit it hit, with its value and the present figure; what goes and when is unchanged.
 // CPU only: a malloc-backed PartMemory and a fixed part, no GPU, no engine.
 #include "saguaro/conv/file_hash.hpp"
+#include "saguaro/conv/slot_grid.hpp"
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
 
@@ -481,6 +482,50 @@ void growing_files(const fs::path& root) {
             CHECK(back(s, mem, oc) == n + 5, "after the change of format");
         }
     }
+    {   // a turn that goes on from the last end writes one state, not three: the point there is in the file already, and stands for the checkpoint
+        const conv::StoreConfig oc = kv_cfg(root / "one");
+        uint64_t two[2];
+        for (const bool point : {false, true}) {
+            fs::remove_all(root / "one");
+            conv::Store x(s, mem, oc);
+            conv::Record* q = x.create(1, err);
+            feed(s, x, *q, 600, 1);
+            CHECK(x.save(*q, err), "%s", err.c_str());
+            const uint64_t before = x.stats().save_bytes;
+            if (point) CHECK(x.keep_point(*q, err), "%s", err.c_str());
+            feed(s, x, *q, 6, 2);
+            CHECK(x.checkpoint(*q, q->fed, err), "%s", err.c_str());
+            feed(s, x, *q, 6, 3);
+            CHECK(x.save(*q, err), "%s", err.c_str());
+            two[point] = x.stats().save_bytes - before;
+            CHECK(q->ckpt_tokens.size() == 606, "in memory the checkpoint is the nearer one");
+        }
+        CHECK(two[0] - two[1] > 290000, "%llu with the checkpoint, %llu without", (unsigned long long) two[0], (unsigned long long) two[1]);
+        CHECK(back(s, mem, oc) == 612, "all of it is there");
+        conv::Store x(s, mem, oc);
+        x.load_dir();
+        conv::Record* q = x.records()[0];
+        CHECK(q->ckpt_tokens.size() == 600, "%zu", q->ckpt_tokens.size());
+        while (q->tier == conv::Tier::file) x.fetch(*q), x.wait_io();
+        CHECK(x.make_resident(*q, err) && x.restore_checkpoint(*q, err, 600) && x.unslide(*q, 600, err) && q->fed.size() == 600 &&
+                  state_of(s, *q, 0, false), "back to the point: %s", err.c_str());
+        std::vector<int32_t> ids(9000, 5);
+        ids[8900] = ids[8950] = 1;   // the message, the reply's opening
+        CHECK(conv::message_point(ids, 8898, 8950, 1) == 8898 && conv::message_point(ids, 8800, 8950, 1) == 8900 &&
+                  conv::message_point(ids, 0, 8950, 1) == 8900, "where the point stands");
+    }
+    {   // all of it in plain RAM copies (no K/V window: a park, Store::take_over): only what is new is written from there too
+        conv::StoreConfig wc = kv_cfg(root / "ram");
+        wc.window_cells = 0, wc.append_verify = true;
+        conv::Store x(s, mem, wc);
+        conv::Record* q = x.create(1, err);
+        feed(s, x, *q, 600, 1);
+        CHECK(x.save(*q, err), "%s", err.c_str());
+        feed(s, x, *q, 30, 2);
+        was = x.stats().save_bytes;
+        CHECK(x.park(*q, err) && x.save(*q, err) && x.stats().save_bad == 0 && x.stats().save_bytes - was < first / 3, "%s", err.c_str());
+        CHECK(back(s, mem, wc) == 630, "from plain RAM copies");
+    }
     // append_verify: what would be left out is as in the file - or is counted
     conv::StoreConfig vc = kv_cfg(root / "verify");
     vc.append_verify = true;
@@ -561,7 +606,7 @@ int main() {
         CHECK(r->tier == conv::Tier::file && r->ckpt_fixed.empty() && r->points.size() == 1 && r->points[0].fixed.empty(),
               "the file tier keeps no state in RAM: %zu parts", r->ckpt_fixed.size());
         const conv::Match m = st.match(std::vector<int32_t>{1, 2, 3, 9}, 1);
-        CHECK(m.rec == r && m.from_ckpt && m.reuse == 3, "it matches at its checkpoint: %lld", (long long) m.reuse);
+        CHECK(m.rec == r && m.from_ckpt && m.reuse == (conv::log_supported() ? 2 : 3), "it matches at its checkpoint, or the point that stands for it: %lld", (long long) m.reuse);
         CHECK(st.make_resident(*r, err) && r->ckpt_fixed.size() == 1 && r->ckpt_fixed[0].size() == 64 && r->points.size() == 1 &&
                   r->points[0].fixed.size() == 1,
               "its checkpoints come back with it: %s", err.c_str());

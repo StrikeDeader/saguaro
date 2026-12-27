@@ -43,12 +43,14 @@ inline std::vector<size_t> slot_grid_keep(const std::vector<int64_t>& held, int6
 
 // QFN's message boundary (message_boundary.hpp): the turn start before the prompt's last one, when that turn is short
 // (the client may drop or rewrite it) and the history before it is worth keeping. -1: none.
+// Where a chat goes on from its last end the point stands there, not the few tokens of the reply's close further on: it is the
+// state the chat's file holds already (QFN's SAGUARO_CKPT_LIVE_REUSE).
 inline int64_t message_point(const std::vector<int32_t>& ids, int64_t resume, int64_t turn_at, int32_t turn_token,
                              int64_t min_prefix = 8192, int64_t max_tail = 1024) {
     if (resume < 0 || turn_token < 0 || turn_at <= resume || turn_at >= (int64_t) ids.size() || ids[(size_t) turn_at] != turn_token)
         return -1;
     for (int64_t i = turn_at - 1; i > resume && turn_at - i <= max_tail; --i)
-        if (ids[(size_t) i] == turn_token) return i >= min_prefix ? i : -1;
+        if (ids[(size_t) i] == turn_token) return i < min_prefix ? -1 : resume > 0 && i - resume <= 8 ? resume : i;
     return -1;
 }
 
