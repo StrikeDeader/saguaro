@@ -186,6 +186,7 @@ public:
     bool begin(int lane, const Step& step, StepOut& out, std::string& err) override {
         const strata::core::OnDevice on_main(main_);
         host_thread_ = std::this_thread::get_id();
+        strata::core::set_window_server();   // another thread's whole-device wait takes the gap between two windows
         return pipe_.begin(lane, step, out, err);
     }
     bool landed(int lane) override { const strata::core::OnDevice on_main(main_); return pipe_.landed(lane); }
