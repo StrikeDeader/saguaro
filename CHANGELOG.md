@@ -26,7 +26,8 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
     token after 18 seconds instead of 47. On a Tesla P40 a new chat beside a 60,000-token read starts after 9.5 seconds
     instead of 54.
   - Known: 16 chats answering at once on two Tesla T4s are mostly 5 to 9 % slower than on `saguaro-qfn`, and the last of 16
-    short prompts sent together starts 2 to 3 seconds later. One or a few chats are level.
+    short prompts sent together starts 2 to 3 seconds later. A long prompt read while new chats keep arriving takes longer
+    there (60,000 tokens: 94 seconds instead of 74). One or a few chats are level, and a long chat answers faster.
   - Known: a cancelled long prompt can take up to about 3 seconds longer to stop than before.
   - The setup and `--update` compile both programs for these models. A full compile takes about 60 % longer (on two
     10-core Xeons of 2013, 8 jobs, one card type: about 34 minutes instead of 21).

@@ -37,7 +37,7 @@ switch.
 | Experts left on the drive are read through the page cache where free RAM holds them | `qfn_shared_experts.cpp`, SAGUARO_HOST_EXPERT_PAGES |
 | Short prompts: up to 97 tokens in one call (as saguaro-qfn's lane), each answered when its own is through | `Model::short_read`, `Model::read_part_over` |
 
-Not on the host: `ignore_eos`, videos, Metal. A long read keeps a restore point every 65,536 tokens only. A kernel launch
+Not on the host: Metal. (Videos: neither program reads them for Qwen.) A long read keeps a restore point every 65,536 tokens only. A kernel launch
 that CUDA refuses for memory in the middle of a read still ends the engine; the room above is there to prevent it.
 
 ## 1. What generate.cpp does today, and who does it afterwards
