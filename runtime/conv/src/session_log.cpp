@@ -7,6 +7,7 @@
 #ifndef _WIN32
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -52,6 +53,7 @@ bool LogFile::open(const std::string&, bool, bool) { return false; }
 bool LogFile::read(void*, size_t, uint64_t) const { return false; }
 bool LogFile::write(const void*, size_t, uint64_t) { return false; }
 bool LogFile::cut(uint64_t) { return false; }
+bool LogFile::lock() { return false; }
 bool LogFile::sync() { return false; }
 uint64_t LogFile::size() const { return 0; }
 #else
@@ -82,9 +84,11 @@ bool LogFile::write(const void* p, size_t n, uint64_t at) {
     return true;
 }
 bool LogFile::cut(uint64_t size) { return ::ftruncate(fd_, (off_t) size) == 0; }
+bool LogFile::lock() { return ::flock(fd_, LOCK_EX | LOCK_NB) == 0 || errno != EWOULDBLOCK; }   // (a disk without locks: as before)
 bool LogFile::sync() {
 #ifdef __APPLE__
-    return ::fsync(fd_) == 0;
+    // (fsync alone leaves the order to the drive: a commit pointer could land before the data it names)
+    return ::fcntl(fd_, F_BARRIERFSYNC) == 0 || ::fsync(fd_) == 0;
 #else
     return ::fdatasync(fd_) == 0;
 #endif

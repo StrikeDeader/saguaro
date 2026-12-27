@@ -326,6 +326,49 @@ void growing_files(const fs::path& root) {
     const std::string said = capture_stderr(root, [&] { CHECK(st.save(*r, err), "%s", err.c_str()); st.wait_io(); });
     CHECK(has(said, "written whole") && back(s, mem, c) == 705, "%s", said.c_str());
 
+    // the same, but its chat is taken up before the store hears of it: nothing may read the state from then on
+    write_file(r->file, one);
+    feed(s, st, *r, 5, 78);
+    CHECK(st.begin_save(*r, err), "%s", err.c_str());
+    while (r->save->state == conv::IoState::queued || r->save->state == conv::IoState::running) st.io()->feed(SIZE_MAX), st.io()->wait_change(0.01);
+    CHECK(r->save->state == conv::IoState::failed, "not at its base");
+    st.claim(*r);
+    CHECK(!r->save && r->dirty, "a claimed chat has no save under way");
+    CHECK(st.save(*r, err) && back(s, mem, c) == 710, "the next save writes it");
+
+    {   // a save that breaks off leaves nothing behind the last commit; one file has one writer
+        conv::StoreConfig bc = kv_cfg(root / "broken");
+        int writes = -1;   // (that many go well)
+        bc.io_tap = [&](bool write) {
+            if (write && writes >= 0 && writes-- == 0) throw std::runtime_error("the disk is full");
+        };
+        conv::Store x(s, mem, bc);
+        conv::Record* q = x.create(1, err);
+        feed(s, x, *q, 600, 1);
+        CHECK(x.save(*q, err), "%s", err.c_str());
+        const auto size = fs::file_size(q->file);
+        feed(s, x, *q, 100, 2);
+        writes = 2;
+        CHECK(!x.save(*q, err) && fs::file_size(q->file) == size && back(s, mem, kv_cfg(root / "broken")) == 600, "broken off: %llu of %llu",
+              (unsigned long long) fs::file_size(q->file), (unsigned long long) size);
+        writes = -1;
+        {
+            conv::LogFile other;
+            CHECK(other.open(q->file, true) && other.lock(), "another writer");
+            CHECK(!x.save(*q, err) && has(err, "another engine") && fs::file_size(q->file) == size, "%s", err.c_str());
+        }
+        CHECK(x.save(*q, err) && back(s, mem, kv_cfg(root / "broken")) == 700, "%s", err.c_str());
+
+        // another engine's save comes between this one's look at the folder and its read
+        conv::Store y(s, mem, kv_cfg(root / "broken"));
+        CHECK(y.load_dir() == 1, "one chat");
+        feed(s, x, *q, 40, 3);
+        CHECK(x.save(*q, err), "%s", err.c_str());
+        conv::Record* z = y.records()[0];
+        (void) y.fetch(*z), y.wait_io();
+        CHECK(z->tier == conv::Tier::file && y.fetch(*z) == conv::IoState::failed, "not this chat's cells");
+    }
+
     // a file of the version before is read, and written new; off: whole files
     const fs::path o = root / "old_format";
     conv::StoreConfig oc = kv_cfg(o);

@@ -1822,7 +1822,7 @@ bool Store::over_write_budget() {
     return day_written_ >= cfg_.write_budget;
 }
 
-void Store::saved(Record& r) {
+void Store::saved(Record& r, bool again) {
     const std::shared_ptr<Save> s = std::move(r.save);
     const bool leaving = r.leaving;
     r.save = nullptr;
@@ -1863,6 +1863,7 @@ void Store::saved(Record& r) {
     } else if (s->state == IoState::failed && s->log && s->log->stale) {   // (its file is not what it was: all of it, anew)
         std::fprintf(stderr, "[host] save: %s - written whole\n", s->err.c_str());
         r.commit = 0;
+        if (!again) return;   // (its owner changes it from here on: the next save writes it)
         std::string err;
         if (begin_save(r, err)) {
             r.leaving = leaving;
@@ -1884,7 +1885,7 @@ void Store::claim(Record& r) {
     if (r.out) sent_.push_back(Sent{std::exchange(r.out, 0), false, {}, 0});   // (it stays)
     r.leaving = false;
     io_->stop(*r.save);
-    saved(r);
+    saved(r, false);
 }
 
 bool Store::service(size_t budget) {
@@ -1896,7 +1897,9 @@ bool Store::service(size_t budget) {
             saved(*r), moved = true;
         } else if (r->fetch && (r->fetch->state == IoState::done || r->fetch->state == IoState::failed)) {
             const auto got = std::move(r->fetched);
-            if (r->fetch->state == IoState::done) {
+            if (r->fetch->state == IoState::done && got->first.fed != r->fed) {   // (its cells are not this chat's)
+                r->fetch_err = "conv: " + r->file + " holds another save by now";
+            } else if (r->fetch->state == IoState::done) {
                 r->parked = std::move(got->second);
                 r->ckpt_tokens = std::move(got->first.ckpt_tokens);   // the file's checkpoint comes back with it
                 r->ckpt_fixed = std::move(got->first.ckpt_fixed);
@@ -1904,7 +1907,7 @@ bool Store::service(size_t budget) {
                 r->img_keys = std::move(got->first.img_keys);   // (load_dir reads the header only)
                 r->tier = Tier::host;
                 r->dirty = false;   // (the file stays until a save replaces it)
-                r->commit = got->first.fed == r->fed ? got->first.commit : 0;   // (it goes on from the file only with all of it)
+                r->commit = got->first.commit;
                 r->file_end = got->first.file_end;
                 r->same = got->first.same;
                 r->same_mark = got->first.same_mark;

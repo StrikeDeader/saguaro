@@ -52,7 +52,8 @@ public:
     bool read(void* p, size_t n, uint64_t at) const;
     bool write(const void* p, size_t n, uint64_t at);
     bool cut(uint64_t size);
-    bool sync();
+    bool lock();   // for one writer, until the file closes; false: another engine has it
+    bool sync();   // nothing written later reaches the disk before what is written now
     uint64_t size() const;
 
 private:

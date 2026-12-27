@@ -298,7 +298,12 @@ bool SessionIo::grown(Save& s, const std::string& tmp, double& busy_s) {
     if (g.base) {
         std::string why;
         size_t at = 0;
-        g.stale = !old.open(s.old, g.append) || !log_open(old, from, why) || from.hash != g.base;
+        const bool there = old.open(s.old, g.append);
+        if (there && g.append && !old.lock()) {
+            s.err = "conv: " + s.old + " is being written by another engine";
+            return false;
+        }
+        g.stale = !there || !log_open(old, from, why) || from.hash != g.base;
         if (!g.stale) {   // (the table is the record's last part: its place is the head's length, written before the head)
             std::memcpy(&at, from.record.data(), 8);
             g.stale = !log_get_table(from, at, had);
@@ -309,6 +314,11 @@ bool SessionIo::grown(Save& s, const std::string& tmp, double& busy_s) {
         }
     }
     LogFile& f = g.append ? old : fresh;
+    struct Tail {   // an append that ends early leaves nothing behind its last commit (the disk may be full)
+        LogFile* f;
+        uint64_t size;
+        ~Tail() { if (f) (void) f->cut(size); }
+    } tail{g.append ? &old : nullptr, from.end};
     if (g.append ? !f.cut(from.end) : !f.open(tmp, true, true) || !log_begin(f)) return false;
     std::map<std::pair<uint64_t, uint64_t>, const LogArray*> by_key;
     for (const LogArray& a : had) by_key[{a.a, a.b}] = &a;
@@ -400,7 +410,8 @@ bool SessionIo::grown(Save& s, const std::string& tmp, double& busy_s) {
     put(c.record.data(), c.record.size());
     if (!ok || s.stop) return false;
     const auto t0 = Clock::now();
-    ok = f.sync() && log_commit(f, c) && (g.append || f.sync());
+    ok = f.sync();
+    if (ok) tail.f = nullptr, ok = log_commit(f, c) && (g.append || f.sync());
     busy_s += std::chrono::duration<double>(Clock::now() - t0).count();
     c.record.clear();
     g.done = std::move(c);

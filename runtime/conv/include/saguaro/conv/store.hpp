@@ -425,7 +425,7 @@ private:
     bool dir_room(uint64_t need, uint64_t replaces, std::string& err);   // `replaces`: the file this save takes the place of   // QFN's make_room_locked
     void leave(Record& r);      // its memory goes: to its file, or for good
     void to_file(Record& r);
-    void saved(Record& r);      // r.save has ended: its result taken over
+    void saved(Record& r, bool again = true);      // r.save has ended: its result taken over - again: a file that is not at its base is written whole at once
     uint64_t host_held(const Record& r) const;   // its bytes in host RAM (parked, kept, its views' host tiers)
     void release_kept(Record& r);
     bool fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes, std::string& err);
