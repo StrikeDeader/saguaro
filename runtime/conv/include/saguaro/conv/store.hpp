@@ -270,7 +270,8 @@ public:
     // begin_save, and its end waited for
     bool save(Record& r, std::string& err);
     void wait_io();   // every save and fetch under way ended
-    void drop(Record& r);
+    // Out of the store, its file too.  keep_file: an ended save's stays (from before what went wrong); one under way goes.
+    void drop(Record& r, bool keep_file = false);
     // The give-way table's rank 1 (saved_ram_copies, MEM-7 / LIFE-11): the RAM copies of conversations whose disk
     // copy is clean - parked, file current - leave for the file tier, coldest (least recently used) first; the
     // conversation reads back from its file.  The bytes freed.  A record being saved (its memory is lent to the

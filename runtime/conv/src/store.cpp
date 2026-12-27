@@ -1938,12 +1938,13 @@ void Store::forget(Record& r) {
     delete &r;
 }
 
-void Store::drop(Record& r) {
+void Store::drop(Record& r, bool keep_file) {
     if (r.save) {
+        keep_file = false;
         io_->stop(*r.save);
         if (r.save->state == IoState::done) r.file = r.save->path;
     }
-    if (!r.file.empty()) {
+    if (!keep_file && !r.file.empty()) {
         std::error_code ec;
         fs::remove(r.file, ec);
     }

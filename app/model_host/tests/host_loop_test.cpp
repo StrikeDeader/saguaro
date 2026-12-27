@@ -1274,6 +1274,35 @@ void cases(bool device) {
         CHECK(r.store->stats().loads == 1);
         std::filesystem::remove_all(dir);
     }
+    {   // a device lost in a later turn: the chat's last save stays, and it comes back from it after the restart; a failed
+        // read on a device that answers takes the save along, as ever
+        for (const bool sticky : {false, true})
+            for (const bool read : {false, true}) {
+                const std::string dir = (std::filesystem::temp_directory_path() /
+                                         ("host_loop_test-lost-" + std::to_string(TEST_GETPID()) + (device ? "-d" : "-h"))).string();
+                std::filesystem::remove_all(dir);
+                std::vector<int32_t> next;
+                {
+                    Rig r(device, 1, 0, 4, 4, dir);
+                    r.submit(0, p1, 8);
+                    r.run();
+                    next = cat(cat(p1, r.ev.s[0].toks), prompt_of(9, 4));
+                    r.store->save_all();
+                    toy::faults() = toy::Faults{read ? 0 : 2, sticky, false, read};
+                    r.submit(1, next, 10);
+                    r.run();
+                    CHECK(r.ev.s[1].finish == "error" && r.ev.lost_msg.empty() == !sticky);
+                }
+                toy::faults() = toy::Faults{};
+                Rig r(device, 1, 0, 4, 4, dir);
+                CHECK(r.store->records().size() == (sticky ? 1u : 0u));
+                r.submit(0, next, 10);
+                r.run();
+                CHECK(r.ev.s[0].reused == (sticky ? (int64_t) next.size() - 4 - 1 : 0));
+                CHECK(r.ev.s[0].toks == toy::toy_greedy(next, 10));
+                std::filesystem::remove_all(dir);
+            }
+    }
     {   // F3: the reply-start checkpoint survives a restart (an edited reply after it reuses the checkpoint)
         const std::string dir = (std::filesystem::temp_directory_path() /
                                  ("host_loop_test-ck-" + std::to_string(TEST_GETPID()) + (device ? "-d" : "-h"))).string();

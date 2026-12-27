@@ -2135,7 +2135,7 @@ void HostLoop::fail(Row& r, const std::string& msg, bool drop_conv) {
         rec->busy = false;
         rec->dirty = true;
         rec->idle_at = store_.now();
-        if (drop_conv) store_.drop(*rec);
+        if (drop_conv) store_.drop(*rec, device_lost());   // (a lost device ends the session: the chat comes back from its last save)
     }
     r.used = false;
     if (r.produced > 0 || r.offered > 0)
