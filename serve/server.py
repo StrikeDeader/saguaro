@@ -217,6 +217,7 @@ from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater, engine_stale_note  # noqa: E402
 import config_names  # noqa: E402  (tools/) the config name family: saguaro-<model>.json, the old maya- one found too
 from serve import host_copies  # noqa: E402  (several engines of one model behind this server)
+from serve import qfn_host  # noqa: E402  (a saguaro-qfn config over the model host)
 from serve import model_host  # noqa: E402  (the generic model host's driver, wire 3)
 import maya_quants  # noqa: E402  (tools/) the quants' names users see (the model first: "GLM-5.3 · Maya-S")
 import settings_schema  # noqa: E402  (tools/) the user-settings schema and the old-form mapping (1.4 P6)
@@ -13194,6 +13195,15 @@ def main() -> int:
     stop_signals(stop)                                  # before any engine starts (#1181); ends it if one comes then
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a.config else {}   # (a BOM: Notepad)
     kind = "mock" if a.engine == "mock" else engine_kind(cfg)
+    if kind == "batch" and qfn_host.wanted(cfg):        # (SAGUARO_QFN_HOST=1: this config over the shared model host)
+        from serve import qfn_engine as QE
+        try:
+            cfg = qfn_host.to_host(cfg, QE.engine_args(cfg), VAR_DIR / "qfn-host")
+        except ValueError as e:
+            ap.error(str(e))
+        kind = engine_kind(cfg)
+        print(f"[saguaro] {qfn_host.SWITCH}=1: the model host serves this config; its own way: "
+              + "; ".join(cfg.pop("host_notes")), flush=True)
     if kind is None:
         ap.error("needs --config (its exe picks the driver: the batch driver for a Qwen3.8-Flash-Next config, the "
                  "line driver for the others), or --engine mock for the scripted engine")

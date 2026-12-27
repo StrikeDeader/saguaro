@@ -191,6 +191,7 @@ inline std::vector<sm::StatePart> state_parts(const Geometry& geo, const std::ve
         p.fixed_bytes = 0;
         p.layers = sm::LayerRange{(int) lb, (int) le};
         p.blocks = blocks;
+        p.unit = (int) g.idx_block;   // (a K/V page is one indexer block: [page][kv_head][cell][value], qsa.hpp)
         p.dev = dev;
         out.push_back(p);
     };

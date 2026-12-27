@@ -337,6 +337,7 @@ private:
     void release_kept(Record& r);
     bool fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes, std::string& err);
     size_t part_bytes(size_t i, int64_t used) const;
+    int64_t cap() const { return cap_cells_; }   // what a region is grown to at most: the context, and a unit past it
     bool read_file(const std::string& path, Record& r, bool header_only, std::vector<std::vector<uint8_t>>* bytes,
                    std::string& err) const;
     void forget(Record& r);
@@ -348,6 +349,7 @@ private:
     uint64_t next_id_ = 1, tick_ = 0;
     StoreStats stats_;
     bool short_ = false;
+    int64_t cap_cells_ = 0, unit_ = 1;   // (unit_: the parts' largest StatePart::unit)
     std::vector<Sent> sent_;
     std::unique_ptr<SessionIo> io_;   // (with a dir; last: its threads end first)
 };
