@@ -63,6 +63,12 @@ public:
     bool rows_begin(std::span<RowRun> runs, const std::atomic<bool>* stop, std::string& err);
     bool rows_landed();                                // false: still at work; else each run says how far it came
     bool idle() const { return windows_.empty(); }
+    bool pumping() const { return pumping_; }          // the caller is inside a launch or a landing (no drain there)
+    bool none_runs() const {                           // no stage has a window on its card
+        for (const Window* w : on_)
+            if (w != nullptr) return false;
+        return true;
+    }
     // A read on another thread: the doorbells get a thread of their own meanwhile (nothing with StageServing).
     void read_beside(bool on);
     /// Before every read: threads that inherited the host thread's core (the prompt path's copy threads; some start only
@@ -128,6 +134,7 @@ private:
     void* pool_user_ = nullptr;
     std::deque<std::unique_ptr<Window>> windows_;      // in the order they began
     std::vector<Window*> on_;                          // a stage's window
+    bool pumping_ = false;
     std::vector<Lane> lanes_;
     std::vector<Seat> seats_;
     int lane_windows_ = 1;

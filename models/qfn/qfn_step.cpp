@@ -276,6 +276,12 @@ bool StepPipe::launch(Window& w) {
 
 // One turn: serve every running stage, hand finished windows on, start what can start.
 bool StepPipe::pump(bool wait) {
+    struct In {
+        bool& b;
+        const bool was;
+        explicit In(bool& x) : b(x), was(x) { x = true; }
+        ~In() { b = was; }
+    } in(pumping_);
     const int n = lanes();
     const bool stay = wait && n == 1 && s_.serving == nullptr && !bell_on_.load(std::memory_order_acquire);
     for (int k = 0; k < n; ++k) {
