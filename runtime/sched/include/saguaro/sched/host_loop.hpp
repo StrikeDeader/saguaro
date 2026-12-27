@@ -362,6 +362,8 @@ private:
     int64_t first_picture(const Row& r, int64_t pos) const;
     void note_pictures(Row& r, int64_t end);
     bool pic_build(Row& r, int64_t total, std::string& err);
+    bool tower_room();    // once a second: the encoder's room is kept free while it is on a card (QFN's VRAM floor with
+                          // VLEND), and goes back after its idle time; true: it went back
     bool pics_ready() const;
     /// A row whose encode has not landed yet: it is not running (no card work of its own, no memory
     /// to give) - the give-way's `runs` count (hold()) does not count it, so a waiting encode cannot
@@ -382,6 +384,8 @@ private:
     model::spec::ModelDrafter* drafter_ = nullptr;
     model::vision::Tower* tower_ = nullptr;   // the family's picture encoder (nullptr: no pictures)
     int tower_lent_ = -1;                     // the card whose cache gave way for it
+    bool tower_busy_ = false;   // it is on a card, or on its way there
+    Clock::time_point tower_seen_{};
     sample::Sampler sampler_;
     DraftWidth widths_{1, 1};
     int vocab_ = 0, max_width_ = 1;

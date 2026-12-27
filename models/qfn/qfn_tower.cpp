@@ -13,6 +13,10 @@
 
 namespace saguaro::model::qfn {
 
+// The engine loads its own kernels at once (qfn_engine.cpp sets it after this): the reader's would take its start's time
+// and its room on the card.  A value from outside stays.
+static const bool kLazyModules = std::getenv("CUDA_MODULE_LOADING") == nullptr;
+
 namespace fs = std::filesystem;
 
 namespace {
@@ -120,7 +124,8 @@ bool QfnTower::start(const std::string& exe, bool gpu, std::string& err) {
     num("--max-tokens", cfg_.max_tokens);
     num("--min-tokens", cfg_.min_tokens);
     if (cfg_.no_pad) args.push_back("--no-pad-resize");
-    if (!proc_->start(args, err, gpu ? glimmer::vision::one_card_env(dev_) : glimmer::vision::ProcEnv{})) {
+    if (!proc_->start(args, err, gpu ? glimmer::vision::one_card_env(dev_) : glimmer::vision::ProcEnv{},
+                      kLazyModules ? "CUDA_MODULE_LOADING" : "")) {
         err = "the picture reader could not start: " + err;
         return false;
     }
@@ -197,13 +202,16 @@ bool QfnTower::encode_once(const std::string& blob, const std::string& out, bool
             return err = "not an IMG1 picture file (pixels)", false;
         if (!write_bmp(pic, rgb, h.width, h.height)) return err = "cannot write " + pic, false;
         std::string line;
-        if (!proc_->writeline("ENC " + pic + " " + rows, err) || !proc_->readline(line, err)) {
+        auto answer = [&] { return line.rfind("OK ", 0) == 0 || line.rfind("ERR ", 0) == 0; };
+        bool said = proc_->writeline("ENC " + pic + " " + rows, err);
+        while (said && (said = proc_->readline(line, err)) && !answer()) {}   // (a debugger's lines, as above)
+        if (!said) {
             err = "the picture reader ended: " + err;
             stop_locked();
             return false;
         }
         if (line.rfind("OK ", 0) != 0) {
-            err = line.rfind("ERR ", 0) == 0 ? line.substr(4) : "the picture reader answered: " + line;
+            err = line.substr(4);
             return false;
         }
         if (!append(rows, to.f)) return err = "the picture reader's rows could not be read", false;

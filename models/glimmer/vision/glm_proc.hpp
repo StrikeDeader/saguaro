@@ -32,8 +32,8 @@ public:
 
     // Start the program (args[0] is the program's path; the rest are its arguments).  False + err: it could
     // not start (the path is not a program, the fork failed).  The program's stderr is this process's.
-    // `env`: set in the program only.
-    bool start(const std::vector<std::string>& args, std::string& err, const ProcEnv& env = {});
+    // `env`: set in the program only.  `without`: a variable of this process the program does not get.
+    bool start(const std::vector<std::string>& args, std::string& err, const ProcEnv& env = {}, const std::string& without = {});
 
     // One line from the program's stdout, newline stripped.  False + err: it ended (or the read failed) -
     // the caller says so by name and starts a fresh program at the next command (QFN's restart).

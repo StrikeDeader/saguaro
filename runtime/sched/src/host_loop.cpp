@@ -316,12 +316,6 @@ void HostLoop::run() {
         }
         if (!worked && in_submit_.empty() && in_cancel_.empty() && in_moves_.empty() && !quit_) {
             lk.unlock();
-            const auto tower_stands = [&] { return tower_lent_ >= 0 || (tower_ && tower_->resident()); };
-            if (tower_stands() && tower_->release_idle()) {   // the encoder is gone: its room goes back at the quiet point
-                if (tower_lent_ >= 0 && cfg_.card_back) cfg_.card_back(tower_lent_);
-                tower_lent_ = -1;
-                quiet_due = true;
-            }
             if (quiet_due && !any_row()) {   // the loop went idle: the family's quiet point (Model::quiet - a cache settles)
                 quiet_due = false;
                 if (cfg_.on_quiet) cfg_.on_quiet();
@@ -330,7 +324,7 @@ void HostLoop::run() {
             double due = save_due();
             for (const double h : {hold_due(), idle_due()})
                 if (h >= 0) due = due < 0 ? h : std::min(due, h);
-            if (tower_stands()) due = due < 0 ? 5 : std::min(due, 5.0);
+            if (tower_busy_ || tower_lent_ >= 0 || (tower_ && tower_->resident())) due = due < 0 ? 1 : std::min(due, 1.0);
             lk.lock();
             auto ready = [&] { return !in_submit_.empty() || !in_cancel_.empty() || !in_moves_.empty() || quit_ || io_ || pics_ready(); };
             if (due >= 0) cv_.wait_for(lk, std::chrono::duration<double>(due), ready);
@@ -350,6 +344,7 @@ bool HostLoop::step() {
     for (const conv::Sent& s : store_.take_sent()) ev_.sent(s);
     if (any_row()) save_due();
     else if (rest_idle()) worked = true;
+    if (tower_room()) worked = true;
     admit();
     for (Row& r : rows_)
         if (r.used && r.phase == Phase::opening && !r.cancel && !r.hold.sits_out(now_ms())) worked |= open(r);
@@ -1351,6 +1346,26 @@ bool HostLoop::pic_build(Row& r, int64_t total, std::string& err) {
     return true;
 }
 
+bool HostLoop::tower_room() {
+    const auto now = Clock::now();
+    if (!tower_ || now - tower_seen_ < std::chrono::seconds(1)) return false;
+    tower_seen_ = now;
+    const bool encodes = pic_running_ && pic_running_->gpu && !pic_running_->done.load();
+    tower_busy_ = encodes || tower_->resident();
+    if (!encodes && (tower_busy_ || tower_lent_ >= 0) && tower_->release_idle()) {   // the encoder is gone: its room goes back at the quiet point
+        if (tower_lent_ >= 0 && cfg_.card_back) cfg_.card_back(tower_lent_);
+        tower_lent_ = -1;
+        tower_busy_ = false;
+        return true;
+    }
+    const int dev = tower_->device();   // (one that computes in this process takes its loan at once: nothing to hold)
+    if (!tower_busy_ || dev < 0 || !cfg_.card_lend || !mem_.device_backed()) return false;
+    size_t free_b = 0, total_b = 0;
+    mem_.mem_info(dev, &free_b, &total_b);
+    if (total_b > 0 && free_b < tower_->peak_bytes() && cfg_.card_lend(dev, tower_->peak_bytes() - free_b) > 0) tower_lent_ = dev;
+    return false;
+}
+
 bool HostLoop::pics_ready() const {
     if (pic_running_ && pic_running_->done.load()) return true;
     for (const Row& r : rows_)
@@ -1408,7 +1423,7 @@ void HostLoop::pic_place(Row& r) {
     if (dev >= 0 && mem_.device_backed()) {
         size_t free_b = 0, total_b = 0;
         mem_.mem_info(dev, &free_b, &total_b);
-        if (free_b < facts.loan && facts.loan > 0 && cfg_.card_lend && tower_lent_ < 0) {
+        if (free_b < facts.loan && facts.loan > 0 && cfg_.card_lend) {
             const uint64_t got = cfg_.card_lend(dev, facts.loan - free_b);
             if (got > 0) {
                 tower_lent_ = dev;

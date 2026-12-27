@@ -61,6 +61,7 @@ public:
     explicit SyntheticTower(int n_embd = 8, int tokens_per_picture = 4, uint64_t loan = 1u << 20);
 
     uint64_t peak_bytes() const override { return loan_; }
+    void loan(uint64_t bytes) { loan_ = bytes; }
     int tokens_per_picture() const override { return tokens_; }
     bool encode(const std::string& blob, const std::string& out, std::string& err,
                 const std::atomic<bool>* abandon = nullptr) override;
@@ -81,6 +82,12 @@ public:
         last_gpu_ = gpu;
         ++gpu_calls_;
     }
+    // a program of its own on the card (QFN's reader): there from its first encode on the card until its idle time is up
+    int device() const override { return own_card ? 0 : -1; }
+    bool resident() const override { return on_card.load(); }
+    bool release_idle() override { return !own_card || (idle_up && (on_card = false, true)); }
+    bool own_card = false;
+    std::atomic<bool> on_card{false}, idle_up{false};
     bool last_gpu() const { return last_gpu_; }
     int gpu_calls() const { return gpu_calls_.load(); }
 

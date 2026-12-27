@@ -53,12 +53,12 @@ ProcEnv one_card_env(int dev) {
 }
 
 namespace {
-// This process's settings with `env`'s in their place, "NAME=value" each.
-std::vector<std::string> merged_env(const char* const* own, const ProcEnv& env) {
+// This process's settings but `without`, with `env`'s in their place, "NAME=value" each.
+std::vector<std::string> merged_env(const char* const* own, const ProcEnv& env, const std::string& without) {
     std::vector<std::string> out;
     for (; own && *own; ++own) {
         const std::string e = *own;
-        bool replaced = false;
+        bool replaced = !without.empty() && e.rfind(without + "=", 0) == 0;
         for (const auto& [name, value] : env) replaced |= e.rfind(name + "=", 0) == 0;
         if (!replaced) out.push_back(e);
     }
@@ -71,7 +71,7 @@ std::vector<std::string> merged_env(const char* const* own, const ProcEnv& env) 
 
 VisionProc::~VisionProc() { stop(); }
 
-bool VisionProc::start(const std::vector<std::string>& args, std::string& err, const ProcEnv& env) {
+bool VisionProc::start(const std::vector<std::string>& args, std::string& err, const ProcEnv& env, const std::string& without) {
     stop();
     if (args.empty() || args[0].empty()) {
         err = "no program";
@@ -108,8 +108,8 @@ bool VisionProc::start(const std::vector<std::string>& args, std::string& err, c
     si.hStdOutput = out_write;
     si.hStdError = GetStdHandle(STD_ERROR_HANDLE);   // the program's warnings are this process's (POSIX's rule too)
     std::string block;   // (every setting ends in a NUL, the block in one more)
-    if (!env.empty()) {
-        for (const std::string& e : merged_env(_environ, env)) block += e + '\0';
+    if (!env.empty() || !without.empty()) {
+        for (const std::string& e : merged_env(_environ, env, without)) block += e + '\0';
         block += '\0';
     }
     PROCESS_INFORMATION pi{};
@@ -218,7 +218,7 @@ bool VisionProc::alive() {
 
 VisionProc::~VisionProc() { stop(); }
 
-bool VisionProc::start(const std::vector<std::string>& args, std::string& err, const ProcEnv& env) {
+bool VisionProc::start(const std::vector<std::string>& args, std::string& err, const ProcEnv& env, const std::string& without) {
     stop();
     if (args.empty() || args[0].empty()) {
         err = "no program";
@@ -238,7 +238,7 @@ bool VisionProc::start(const std::vector<std::string>& args, std::string& err, c
     std::vector<char*> argv, envp;
     for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
     argv.push_back(nullptr);
-    const std::vector<std::string> settings = merged_env(environ, env);
+    const std::vector<std::string> settings = merged_env(environ, env, without);
     for (const std::string& e : settings) envp.push_back(const_cast<char*>(e.c_str()));
     envp.push_back(nullptr);
     posix_spawn_file_actions_t io;

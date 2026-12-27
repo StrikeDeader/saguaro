@@ -104,7 +104,8 @@ struct Rig {
     Rig(bool device, const std::string& pack, int rows = 2, int draft = 0, int resident = 4, int keep = 64,
         std::string dir = "", int chunk = 7, int pic_cache_cap = 64, std::string vision_file = "",
         int64_t retry_ms = sched::grow_wait::kRetryMs, int64_t stuck_ms = sched::grow_wait::kStuckMs,
-        sm::vision::Tower* custom = nullptr, std::vector<int> part_dev = {}, int vision_dev = 0) {
+        sm::vision::Tower* custom = nullptr, std::vector<int> part_dev = {}, int vision_dev = 0,
+        std::function<void(sched::HostConfig&)> set = {}) {
         mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
         sm::ModelConfig cfg;
         cfg.pack = pack;
@@ -135,6 +136,7 @@ struct Rig {
         hc.pic_cache_bytes = g_pic_cache_bytes;
         hc.pic_cache_cap = pic_cache_cap;
         hc.vision_file = vision_file;
+        if (set) set(hc);
         loop = std::make_unique<sched::HostLoop>(*model, spec, *store, *mem, hc, ev);
     }
     void submit(int slot, std::vector<int32_t> prompt, int max_new, const std::string& pictures = "",
@@ -918,7 +920,7 @@ void cases(bool device) {
                   nullptr, {0, 1, 1, -1}, 1);   // the cells on card 0 (the head's), the fixed parts on card 1
             r.mem->free_on = {{0, 111}, {1, 222}};
             toy::SyntheticTower* t = r.tower();
-            CHECK(t->device == 1);
+            CHECK(t->told_dev == 1);
             r.submit(0, prompt_of(31, 12), 6);
             r.run();
             conv::Record* idle_rec = r.store->records().front();
@@ -939,6 +941,44 @@ void cases(bool device) {
             std::filesystem::remove(blob);
         }
         maya::gpu::fake::configure({});
+    }
+
+    if (device) {   // an encoder with a program of its own: its room is topped up while it is on the card, and goes back once
+        uint64_t lent = 0;
+        int lends = 0, back = 0;
+        Rig r(device, "toy-pic", 2, 0, 4, 64, "", 7, 64, "", sched::grow_wait::kRetryMs, sched::grow_wait::kStuckMs, nullptr, {}, 0,
+              [&](sched::HostConfig& hc) {
+                  hc.card_lend = [&](int, uint64_t bytes) { return ++lends, lent += bytes, bytes; };
+                  hc.card_back = [&](int dev) { back += dev == 0; };
+              });
+        toy::SyntheticTower* t = r.tower();
+        t->own_card = t->gate = t->place_gpu = true;
+        t->place_mode = 1;
+        t->loan(UINT64_MAX / 4);   // (never free on any card)
+        const std::string blob = tmp_name("room");
+        write_img1(blob, {solid(8, 62)});
+        const auto prompt = pic_prompt(prompt_of(34, 8), 4, prompt_of(35, 4));
+        r.submit(0, prompt, 5, blob);
+        CHECK(wait_encode(*r.loop, t));
+        const int first = lends;
+        CHECK(first >= 1 && back == 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+        r.loop->step();
+        CHECK(lends == first + 1);   // the encode runs: again after a second, not on every step
+        r.loop->step();
+        CHECK(lends == first + 1 && back == 0);
+        t->on_card = t->gate_open = true;
+        r.run();
+        CHECK(r.ev.s[0].error.empty() && r.ev.s[0].toks == toy::toy_greedy(prompt, 5));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+        r.loop->step();
+        CHECK(lends == first + 2 && back == 0);   // it stays for the next picture
+        t->idle_up = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+        CHECK(r.loop->step() && back == 1 && !t->resident());
+        std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+        CHECK(!r.loop->step() && back == 1 && lends == first + 2);
+        std::filesystem::remove(blob);
     }
 
     {   // the park's order: the idle conversations' K/V park oldest first - here the plan's room sits
