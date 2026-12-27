@@ -112,12 +112,13 @@ Status QfnModel::bind(const saguaro::model::Model::BindInput& in) {
         }
     }
     if (!host_args(text.str(), m.cfg.pack, ctx, state, cuts, args, err, std::max(1, m.cfg.parallel), m.cfg.kv_window, m.cfg.drafter,
-                   !m.cfg.mmproj.empty(), search))
+                   !m.cfg.mmproj.empty(), search, host_reserve_mib(0, e->least_reserve_mib(), (int64_t) (step_bytes >> 20))))
         return Status::fail("qfn: " + err);
     ExpertPlan plan;
     plan.book = in.ram;
     plan.ram_bytes = m.cfg.expert_ram_bytes;
     plan.cache_slots = m.cfg.cache_slots;
+    plan.kept_bytes = state;
     e->expert_plan(plan);
     if (!e->load(args, chats, err)) return Status::fail("qfn: " + err);
     if (e->vocab() != m.spec.info.vocab)
@@ -210,6 +211,7 @@ void QfnModel::set_stop_flag(const std::atomic<bool>* flag) {
 }
 
 saguaro::model::spec::ModelDrafter* QfnModel::drafter() { return p_->engine ? p_->engine->drafter() : nullptr; }
+uint64_t QfnModel::short_of(int dev, uint64_t bytes) { return p_->engine ? p_->engine->short_of(dev, bytes) : 0; }
 uint64_t QfnModel::give_way(int dev, uint64_t bytes) { return p_->engine ? p_->engine->give_way(dev, bytes) : 0; }
 uint64_t QfnModel::take_back(int dev, uint64_t bytes) { return p_->engine ? p_->engine->take_back(dev, bytes) : 0; }
 uint64_t QfnModel::give_ram(uint64_t bytes) { return p_->engine ? p_->engine->give_ram(bytes) : 0; }

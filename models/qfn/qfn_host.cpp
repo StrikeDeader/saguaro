@@ -53,7 +53,7 @@ template <size_t N> bool in(const std::string& k, const char* const (&list)[N]) 
 
 bool host_args(const std::string& config_text, const std::string& pack, int64_t max_context, uint64_t state_bytes,
                const std::vector<int64_t>& cuts, std::vector<std::string>& out, std::string& err, int chats, int64_t kv_window,
-               bool drafter, bool pictures, bool search) {
+               bool drafter, bool pictures, bool search, int64_t least_reserve) {
     std::map<std::string, std::string> take = {{"--prefill", "auto"}, {"--expert-cache", "auto"}};
     std::vector<std::string> flags;
     try {
@@ -81,9 +81,9 @@ bool host_args(const std::string& config_text, const std::string& pack, int64_t 
     }
     take["--native"] = pack;
     const int reserve = take["--vram-reserve-mib"].empty() ? 700 : std::atoi(take["--vram-reserve-mib"].c_str());
-    take["--vram-reserve-mib"] = std::to_string((uint64_t) (reserve > 0 ? reserve : 0) + ((state_bytes + 0xfffff) >> 20));
+    take["--vram-reserve-mib"] = std::to_string((uint64_t) std::max<int64_t>({0, reserve, least_reserve}) + ((state_bytes + 0xfffff) >> 20));
     if (const std::string& later = take["--vram-reserve-later-mib"]; !later.empty())
-        take["--vram-reserve-later-mib"] = std::to_string((uint64_t) std::max(0, std::atoi(later.c_str())) + ((state_bytes + 0xfffff) >> 20));
+        take["--vram-reserve-later-mib"] = std::to_string((uint64_t) std::max<int64_t>({0, std::atoi(later.c_str()), least_reserve}) + ((state_bytes + 0xfffff) >> 20));
     // the drafts a chat alone gets, and one (as main() caps it)
     const int spec = take.count("--spec") ? std::atoi(take["--spec"].c_str()) : 0;
     take.erase("--spec");

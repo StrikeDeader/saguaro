@@ -637,6 +637,9 @@ public:
     // what it can (NemoChonk: its expert cache, coldest chunks first - those experts fall to the CPU lane); the bytes
     // freed. (A model of several lanes may be asked with steps under way.) take_back: at a quiet point the card has `bytes` free past its reserve again - the family may take up
     // to that back (its cache regrown to at most the load's size); the bytes taken.
+    // short_of: what the family's cache should give before a chat takes `bytes` more on `dev`, so that the card keeps free
+    // what the family leaves for the rest (its own windows, a desktop); 0: the plan's budget alone decides.
+    virtual uint64_t short_of(int /*dev*/, uint64_t /*bytes*/) { return 0; }
     virtual uint64_t give_way(int /*dev*/, uint64_t /*bytes*/) { return 0; }
     virtual uint64_t take_back(int /*dev*/, uint64_t /*bytes*/) { return 0; }
     // The give-way table's rank 5 (expert_ram_tier, config::kGiveWayOrder): the family's expert RAM tier gives

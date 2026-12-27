@@ -23,6 +23,7 @@
 #include "saguaro_qfn/obs/batch_stall.hpp"
 #include "saguaro_qfn/core/session.hpp"
 #include "saguaro_qfn/core/verify.hpp"
+#include "saguaro_qfn/core/vram_policy.hpp"
 #include "saguaro_qfn/kernels/mrope.hpp"
 #include "saguaro_qfn/exec/stage_serve.hpp"   // spin_pause
 #include "saguaro_qfn/program/batch_read.hpp"
@@ -157,6 +158,12 @@ public:
             pipe_.told_more = [this] { return tier_->told(); };
         }
         if (!draft_init(err) || !read_init(err)) return false;
+        if (experts_ && st.host_vmm) {
+            std::string keep;
+            for (size_t k = 0; k <= st.stages.size(); ++k) keep += (k ? ", " : "") + std::to_string(keep_of(k) >> 20);
+            room_note("with everything loaded");
+            std::fprintf(stderr, "[host] QFN: the chats leave %s MiB free on the cards (less as window graphs are captured); past that the experts give way\n", keep.c_str());
+        }
         pipe_.step_begins = [this](std::string& e) {
             read_->step_begins();
             if (!read_->step_due(e)) return false;
@@ -258,7 +265,8 @@ public:
         if (!seats_.bind(row, out, err)) return false;
         LoadState& st = engine_.state();
         int dev = 0;
-        if (!seats_.fit_window(out, std::max(end, row.pos), dev) &&
+        const auto room = [this](int d, uint64_t more) { if (const uint64_t n = short_of(d, more); n > 0) (void) give_way(d, n); };
+        if (!seats_.fit_window(out, std::max(end, row.pos), dev, room) &&
             ((free_graphs(dev), !seats_.fit_window(out, std::max(end, row.pos), dev))) &&
             ((give_way(dev, 256ull << 20), !seats_.fit_window(out, std::max(end, row.pos), dev))))
             return fail(err, "no VRAM is left on card " + std::to_string(dev) + " for the conversation's window (out of memory)");
@@ -339,6 +347,28 @@ public:
     spec::ModelDrafter* drafter() override { return drafts_.get(); }
 
     void expert_plan(const ExpertPlan& p) override { expert_plan_ = p; }
+    int least_reserve_mib() const override {
+#if defined(SAGUARO_USE_HIP) && !defined(_WIN32)
+        if (const char* v = std::getenv("SAGUARO_VRAM_RESERVE_FLOOR"); v != nullptr && std::string(v) == "0") return 0;
+        size_t f = 0, n = 0;
+        cudaDeviceProp p{};
+        if (cudaMemGetInfo(&f, &n) == cudaSuccess && cudaGetDeviceProperties(&p, main_) == cudaSuccess)
+            return strata::core::vram::hip_auto_reserve_mib(true, false, p.integrated != 0, n, 0);
+        (void) cudaGetLastError();
+#endif
+        return 0;
+    }
+    // A chat's memory comes from the expert cache once the card is down to what it keeps free (saguaro-qfn: the slots'
+    // budget is small, the cache gives the rest).  Beside a read, which a give stops, the floor alone counts.
+    uint64_t short_of(int dev, uint64_t bytes) override {
+        if (!experts_ || !engine_.state().host_vmm) return 0;
+        for (size_t k = 0; k <= engine_.state().stages.size(); ++k)
+            if (stage_dev(k) == dev) {
+                const int64_t f = free_on(dev), least = read_ && read_->reading() ? floor_of(k) : keep_of(k);
+                return f < 0 || least == 0 ? 0 : experts_give((uint64_t) f, bytes, (uint64_t) least);
+            }
+        return 0;
+    }
     uint64_t give_way(int dev, uint64_t bytes) override { const strata::core::OnDevice on_main(main_); return experts_ && still() ? experts_->give_way(dev, bytes) : 0; }
     bool gives_chunks() const override {
         const char* v = std::getenv("SAGUARO_QFN_GIVE_WAY");
@@ -462,6 +492,13 @@ private:
         const int64_t one = v.batch_graph_bytes() > 0 ? (int64_t) v.batch_graph_bytes() : pair << 20;
         return std::min((least << 20) + (lim > held ? (int64_t) (lim - held) * one : 0), std::max(least, most) << 20);
     }
+    // ... and with the config's reserve on top: what the chats and the cache's take-back leave free.
+    int64_t keep_of(size_t k) {
+        const strata::config::Options& o = *engine_.state().options;
+        const int64_t mib = k > 0 && o.vram_reserve_later_mib > 0 ? o.vram_reserve_later_mib : o.vram_reserve_mib;
+        const int64_t least = floor_of(k);
+        return least == 0 ? 0 : least + std::max<int64_t>(0, (mib << 20) - (int64_t) expert_plan_.kept_bytes);
+    }
     int64_t free_on(int dev) {
         const strata::core::OnDevice on(dev);
         size_t f = 0, n = 0;
@@ -470,10 +507,10 @@ private:
         return -1;
     }
     int stage_dev(size_t k) { return k == 0 ? engine_.state().primary_device : engine_.state().stages[k - 1]->dev; }
-    uint64_t above_floor(int dev) {   // (what the cache takes back never goes below it: 64 MiB apart)
+    uint64_t above_floor(int dev) {   // (what the cache takes back never goes below keep_of(): 64 MiB apart)
         for (size_t k = 0; k <= engine_.state().stages.size(); ++k)
             if (stage_dev(k) == dev) {
-                const int64_t f = free_on(dev), least = floor_of(k);
+                const int64_t f = free_on(dev), least = keep_of(k);
                 return f < 0 || least == 0 ? ~0ull : (uint64_t) std::max<int64_t>(0, f - least - (64ll << 20));
             }
         return ~0ull;

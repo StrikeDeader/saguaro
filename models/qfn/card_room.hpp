@@ -4,6 +4,7 @@
 
 #include "saguaro_qfn/core/host_grow_room.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 
@@ -13,6 +14,12 @@ namespace saguaro::model::qfn {
 inline bool no_memory(const std::string& err) {
     return err.find("out of memory") != std::string::npos || strata::core::host_grow::refused_grow(err);
 }
+
+// What the experts give before a chat takes `more` bytes, so that `keep` stays free.
+inline uint64_t experts_give(uint64_t free, uint64_t more, uint64_t keep) { return more + keep > free ? more + keep - free : 0; }
+
+// The reserve (MiB) of the config; `least`: what the load would raise it to (ROCm), of which `step` is the windows' own.
+inline int64_t host_reserve_mib(int64_t asked, int64_t least, int64_t step) { return std::max({(int64_t) 0, asked, least - step}); }
 
 inline constexpr uint64_t kCardLeast = 24ull << 20;   // under it a launch may be refused, which ends the engine
 

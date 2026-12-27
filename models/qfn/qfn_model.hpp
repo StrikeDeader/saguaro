@@ -64,6 +64,7 @@ public:
     void set_stop_flag(const std::atomic<bool>* flag) override;
     saguaro::model::vision::Tower* tower() override;
     // The expert caches' room for the conversations, and the experts' copies in RAM (qfn_expert_host.hpp).
+    uint64_t short_of(int dev, uint64_t bytes) override;
     uint64_t give_way(int dev, uint64_t bytes) override;
     uint64_t take_back(int dev, uint64_t bytes) override;
     uint64_t give_ram(uint64_t bytes) override;

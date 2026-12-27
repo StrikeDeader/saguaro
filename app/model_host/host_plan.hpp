@@ -531,14 +531,15 @@ struct CardBudget {
     }
     // `bytes` more on `dev` beside `used`: the cache gives way what the budget is short (failed: the card refused
     // it, `bytes` itself), at most down to its floor; the bytes it gave.  `conv` is the conversation the
-    // allocation is for (0: none - the give still logs, with for_conv=0).
-    uint64_t make_room(int dev, uint64_t used, uint64_t bytes, bool failed, uint64_t conv = 0) {
+    // allocation is for (0: none - the give still logs, with for_conv=0).  `least`: what the family wants given for it
+    // (Model::short_of).
+    uint64_t make_room(int dev, uint64_t used, uint64_t bytes, bool failed, uint64_t conv = 0, uint64_t least = 0) {
         if (table && !sources.empty()) return make_room_table(dev, used, bytes, failed, conv);
         const int i = index(dev);
         if (i < 0 || !give_way) return 0;
         const size_t k = (size_t) i;
         uint64_t want = failed ? bytes : shortfall(dev, used, bytes);
-        if (!want) return 0;
+        if (!want && !least) return 0;
         const uint64_t left = room[k] > given[k] ? room[k] - given[k] : 0;
         const uint64_t cap = slot[k] ? left / slot[k] * slot[k] : left;   // (whole slots: the family rounds up)
         if (want > cap) {
@@ -548,8 +549,9 @@ struct CardBudget {
                              "refused past it (it parks, or the request fails)\n", dev, name.c_str(), (double) bytes / (1 << 20));
             floor_said[k] = 1;
             want = cap;
-            if (!want) return 0;
         }
+        want = std::max(want, std::min(least, cap));
+        if (!want) return 0;
         const uint64_t got = give_way(dev, want);
         state[k] += got;
         given[k] += got;

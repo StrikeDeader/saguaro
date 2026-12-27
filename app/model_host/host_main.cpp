@@ -1117,8 +1117,8 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         sm::Model* mdl = model.get();
         budget->cards.give_way = [mdl](int dev, uint64_t b) { return mdl->give_way(dev, b); };
         budget->cards.take_back = [mdl](int dev, uint64_t b) { return mdl->take_back(dev, b); };
-        sc.make_room = [budget](int dev, size_t bytes, bool failed, uint64_t conv) {
-            if (budget->store) budget->cards.make_room(dev, budget->store->card_bytes(dev), bytes, failed, conv);
+        sc.make_room = [budget, mdl](int dev, size_t bytes, bool failed, uint64_t conv) {
+            if (budget->store) budget->cards.make_room(dev, budget->store->card_bytes(dev), bytes, failed, conv, mdl->short_of(dev, bytes));
         };
         // SAGUARO_HOST_GIVEWAY_TABLE (ref/ELASTIC-HOST-PLAN.md 5.1): the card budget gives way in the compiled
         // give-way table's order (config::kGiveWayOrder, read there and never retyped - D-002) instead of the

@@ -1068,6 +1068,15 @@ void budget_floor() {
     CHECK(b.make_room(3, 1250, 100, true) == 0 && cache == 400 && b.floor_hits == 2, "floor: at the floor nothing more");
     CHECK(b.quiet(3, 0) == 0 && b.quiet(3, 0) > 0 && cache > 400 && b.make_room(3, 0, 100, true) == 100, "floor: the take-back opens it again");
 
+    // Model::short_of: the family's word gives within the budget too, down to the floor and never as a refusal
+    app::CardBudget s;
+    s.init({3}, {1000}, f);
+    cache = 1000;
+    s.give_way = b.give_way;
+    CHECK(s.make_room(3, 0, 50, false, 0, 150) == 200 && cache == 800, "short_of: a growth inside the budget still gives what the card is short of");
+    CHECK(s.make_room(3, 0, 50, false, 0, 0) == 0 && cache == 800, "short_of: nothing with room on the card");
+    CHECK(s.make_room(3, 0, 50, false, 0, 5000) == 400 && cache == 400 && s.floor_hits == 0, "short_of: at most down to the floor");
+
     // G5: a quiet point right after a growth keeps that growth's worth (no give-way / take-back round per step)
     app::CardBudget h;
     h.init({3}, {1000}, f);

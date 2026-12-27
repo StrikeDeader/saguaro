@@ -16,6 +16,7 @@ namespace saguaro::model::qfn {
 struct ExpertPlan {
     const mem::HostBook* book = nullptr;     // the host's RAM
     int64_t ram_bytes = -1;                  // the RAM the plan leaves the experts (-1: no word)
+    uint64_t kept_bytes = 0;                 // of each card's reserve, what the host added to the config's (host_args)
     std::vector<int64_t> cache_slots;        // a card's experts as planned (-1: all of its layers'); empty: no word
 };
 
@@ -72,6 +73,8 @@ public:
     // The experts' memory (qfn_expert_host.hpp): the plan before load(), then Model's calls of the same names.
     virtual void expert_plan(const ExpertPlan& p) { (void) p; }
     virtual bool gives_chunks() const { return false; }   // the expert caches give VRAM back in chunks (asked before load)
+    virtual int least_reserve_mib() const { return 0; }   // what the load raises a smaller reserve to (asked before load)
+    virtual uint64_t short_of(int dev, uint64_t bytes) { (void) dev, (void) bytes; return 0; }
     virtual uint64_t give_way(int dev, uint64_t bytes) { (void) dev, (void) bytes; return 0; }
     virtual uint64_t take_back(int dev, uint64_t bytes) { (void) dev, (void) bytes; return 0; }
     virtual uint64_t give_ram(uint64_t bytes) { (void) bytes; return 0; }
@@ -101,9 +104,10 @@ inline constexpr int kWindowRows = 8;                   // the most tokens a bat
 // `chats`: conversations at once; `kv_window`: cells of a conversation's K/V on the card, the rest streamed (0: all).
 // `drafter`: its files and settings go along; `pictures`: the 2-D positions' tables are set up (--vision).
 // `cuts`: the layer split's, card i + 1 from layer cuts[i] on (empty: one card); `search`: the load finds them itself.
+// `least_reserve`: the config's reserve is at least this many MiB.
 bool host_args(const std::string& config_text, const std::string& pack, int64_t max_context, uint64_t state_bytes,
                const std::vector<int64_t>& cuts, std::vector<std::string>& out, std::string& err, int chats = 1, int64_t kv_window = 0,
-               bool drafter = true, bool pictures = false, bool search = false);
+               bool drafter = true, bool pictures = false, bool search = false, int64_t least_reserve = 0);
 
 // The same config's "vision" entry, as serve/qfn_host.py writes it: the picture reader's settings (whole numbers).
 struct HostVision {

@@ -222,6 +222,24 @@ int main() {
         check(ask(full, err), "card room: the next read asks again");
     }
 
+    // three seats' windows of 322 MiB on a 9070 XT's figures: once the card is down to what it keeps, the experts give
+    {
+        using saguaro::model::qfn::experts_give;
+        using saguaro::model::qfn::host_reserve_mib;
+        uint64_t free = 1443, experts = 9400;
+        const uint64_t keep = 990;
+        for (int step = 0; step < 24; ++step) {
+            const uint64_t give = experts_give(free, 40, keep);
+            free += give, experts -= give;
+            free -= 40;
+            check(free >= keep, "chats grow: what the card keeps stays free");
+        }
+        check(free == keep && 9400 - experts == 960 - (1443 - keep), "chats grow: the experts give what was not free, no more");
+        check(experts_give(1000, 40, 960) == 0 && experts_give(100, 40, 500) == 440, "a card short already is made up for");
+        check(host_reserve_mib(512, 1024, 288) == 736 && host_reserve_mib(2000, 1024, 288) == 2000 && host_reserve_mib(512, 0, 288) == 512,
+              "ROCm's least reserve stands beside the chats' room, not in it");
+    }
+
     if (failures != 0) {
         std::fprintf(stderr, "qfn_spec_test: %d failure(s)\n", failures);
         return 1;

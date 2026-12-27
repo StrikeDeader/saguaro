@@ -3764,6 +3764,14 @@ bool qsa_window_back(const QsaState& st, int64_t cells) {
     const int32_t live = (int32_t) pool_slots_mapped(p);
     return strata::core::legacy_copy(st.map.ctl + strata::kernels::kKvCtlLiveSlots, &live, 4, cudaMemcpyHostToDevice) == cudaSuccess;
 }
+uint64_t qsa_window_short(const QsaState& st, int64_t cells) {
+    if (st.kv_mode != 1 || st.kv_elastic < 0) return 0;
+    const ElasticPool& p = *g_pools[(size_t) st.kv_elastic];
+    const int64_t have = pool_slots_mapped(p), want = pool_slots(p, cells);
+    int64_t chunks = 0;
+    for (size_t a = 0; want > have && a < p.off.size(); ++a) chunks += pool_chunks(p, a, want) - pool_chunks(p, a, have);
+    return (uint64_t) chunks * strata::core::vmm_granularity();
+}
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells,
                          bool elastic_slot, bool follow) {
