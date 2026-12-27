@@ -53,6 +53,8 @@ public:
     // The store is about to move, park or save a conversation's parts: nothing of the drafter writes them any more.
     bool idle(std::string& err);
 
+    std::function<void()> meanwhile;   // while a proposal waits for the card: the other steps' windows go on
+
     // The row's drafter K/V for a move of its cells (YaRN); null: `row` came without it.
     const strata::core::QsaState* kv(int seat, const SeqView& row, std::string& err);
 

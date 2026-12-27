@@ -265,7 +265,8 @@ Status SeatDrafts::propose(std::span<const spec::DraftReq> reqs, spec::DraftOut&
     // a drafter's tokens come over several polls: each its own buffer
     constexpr size_t kGot = (size_t) strata::kernels::kVerifyMaxT + 1;
     std::vector<int32_t> all(live.size() * kGot);
-    for (auto left = std::count_if(live.begin(), live.end(), [](auto* s) { return s != nullptr; }); left > 0;)
+    for (auto left = std::count_if(live.begin(), live.end(), [](auto* s) { return s != nullptr; }); left > 0;) {
+        if (meanwhile) meanwhile();
         for (size_t i = 0; i < live.size(); ++i) {
             if (live[i] == nullptr) continue;
             int n = 0;
@@ -282,6 +283,7 @@ Status SeatDrafts::propose(std::span<const spec::DraftReq> reqs, spec::DraftOut&
             live[i] = nullptr;
             --left;
         }
+    }
     return {};
 }
 

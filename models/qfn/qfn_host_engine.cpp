@@ -365,6 +365,10 @@ private:
                                return hold(row, row.pos, 0, at, e) ? at.seat : -1;
                            }, err))
             return false;
+        drafts_->meanwhile = [this] {
+            const strata::core::OnDevice on_main(main_);
+            (void) pipe_.turn();
+        };
         pipe_.kept = [this](const SeqView& row, int seat, std::span<const int32_t> tokens) {
             if (!draft_err_.empty()) return;
             if (!drafts_->window_ran(seat, row, pipe_.residuals(seat), tokens, pipe_.copies(), draft_err_)) {
