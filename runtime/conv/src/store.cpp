@@ -2114,6 +2114,8 @@ void Store::to_file(Record& r) {
     free_views(r);
     release_kept(r);
     r.parked.clear();
+    r.ckpt_fixed.clear();   // (the file holds them; the tokens and places stay to match on)
+    for (Point& q : r.points) q.fixed = {};
     r.tier = Tier::file;
 }
 

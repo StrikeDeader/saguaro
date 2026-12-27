@@ -187,6 +187,30 @@ int main() {
         CHECK(has(said, "GB of conversations in RAM") && !has(said, "conversations in memory"), "keep_bytes line: %s", said.c_str());
     }
 
+    // a chat that left for its file holds no checkpoint in RAM either; it still matches there and comes back whole
+    {
+        const fs::path d = root / "file_checkpoint";
+        fs::create_directories(d);
+        conv::StoreConfig c = cfg(d, 10, 10);
+        c.keep_bytes = 1;
+        conv::Store st(s, mem, c);
+        conv::Record* r = make_records(st, 1).front();
+        std::string err;
+        r->fed = {1, 2, 3};
+        CHECK(st.checkpoint(*r, r->fed, err), "checkpoint: %s", err.c_str());
+        r->points.push_back({2, r->ckpt_fixed});
+        r->fed = {1, 2, 3, 4};
+        CHECK(st.park(*r, err), "park: %s", err.c_str());
+        (void) capture_stderr(d, [&] { settled(st); });
+        CHECK(r->tier == conv::Tier::file && r->ckpt_fixed.empty() && r->points.size() == 1 && r->points[0].fixed.empty(),
+              "the file tier keeps no state in RAM: %zu parts", r->ckpt_fixed.size());
+        const conv::Match m = st.match(std::vector<int32_t>{1, 2, 3, 9}, 1);
+        CHECK(m.rec == r && m.from_ckpt && m.reuse == 3, "it matches at its checkpoint: %lld", (long long) m.reuse);
+        CHECK(st.make_resident(*r, err) && r->ckpt_fixed.size() == 1 && r->ckpt_fixed[0].size() == 64 && r->points.size() == 1 &&
+                  r->points[0].fixed.size() == 1,
+              "its checkpoints come back with it: %s", err.c_str());
+    }
+
     // the RAM really free bounds the conversations below keep_bytes: what else gives goes first, then the chats
     {
         const fs::path d = root / "host_free";
