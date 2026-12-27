@@ -13,13 +13,14 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 ### Saguaro 1.4.3-rc2 (prerelease)
 
-- **Fixed since 1.4.3-rc1** (none of these faults is in 1.4.2 or earlier):
+- **Fixed on the model host since 1.4.3-rc1.** The first fault came with rc1; the others are in 1.4.2 too, for Muse Glimmer
+  and NemoChonk:
   - Three or more chats that were answering at once waited for ever, without an error, when the card had no memory left for
     any of them and nothing could be moved off it.
   - After you went back to an earlier message in a chat, a restart could bring back the chat as it was before that.
   - In rare cases two chats with the same beginning were saved under one file name, and one of them was gone after a restart.
-  - A request that sets a temperature but no `top_p`, with a config that names none either, was cut at 0.95; now it is not
-    cut, as before 1.4.3. A `min_p` above 1 and a `penalty_last_n` above 4,096 are limited to those values again.
+  - A request that sets a temperature but no `top_p`, with a config whose `sampling` names none either, was cut at 0.95; now it
+    is not cut. A `min_p` above 1 and a `penalty_last_n` above 4,096 are limited to those values.
 - **Qwen4-35B-A3B and Qwen3.8-Flash-Next now run on Saguaro's model host** (`saguaro-model`), the program that serves
   Muse Glimmer and NemoChonk, on Linux with AMD cards or NVIDIA cards from Pascal on. Your config starts without a
   change; one with an option the model host does not have starts on `saguaro-qfn` as before, and the start names the
