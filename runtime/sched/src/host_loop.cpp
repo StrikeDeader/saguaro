@@ -655,8 +655,9 @@ bool HostLoop::open(Row& r) {
         mt = conv::Match{};
     }
     // a file's picture keys are known only now: another picture is another chat, and this one stays for its own
-    if (rec && !std::equal(rec->img_keys.begin(), rec->img_keys.end(), r.req.img_keys.begin(),
-                           r.req.img_keys.begin() + (std::ptrdiff_t) std::min(rec->img_keys.size(), r.req.img_keys.size()))) {
+    // (and tokens, when only an older save of it read)
+    if (rec && (std::exchange(rec->older, false) || !std::equal(rec->img_keys.begin(), rec->img_keys.end(), r.req.img_keys.begin(),
+                           r.req.img_keys.begin() + (std::ptrdiff_t) std::min(rec->img_keys.size(), r.req.img_keys.size())))) {
         rec->busy = false;
         find_state(r);
         return true;

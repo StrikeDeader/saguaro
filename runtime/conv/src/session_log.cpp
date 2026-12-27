@@ -107,7 +107,7 @@ bool log_begin(LogFile& f) {
     return f.write(h, sizeof h, 0);
 }
 
-bool log_open(const LogFile& f, LogCommit& c, std::string& err) {
+bool log_open(const LogFile& f, LogCommit& c, std::string& err, uint64_t before) {
     uint8_t h[kLogData];
     const uint64_t size = f.size();
     if (size < kLogData || !f.read(h, sizeof h, 0) || std::memcmp(h, kLogMagic, 8) != 0 || get(h + 56) != log_hash(h, 56) ||
@@ -121,7 +121,8 @@ bool log_open(const LogFile& f, LogCommit& c, std::string& err) {
         const uint8_t* b = h + 64 + 64 * k;
         if (get(b) != kSlotMagic || get(b + 56) != log_hash(b, 56)) continue;
         LogCommit x{get(b + 8), get(b + 16), get(b + 24), get(b + 32), get(b + 40), get(b + 48), {}};
-        if (x.off < kLogData || !x.len || x.len > kMaxRecord || x.off > size || x.len > size - x.off || x.end != x.off + x.len) continue;
+        if (x.off < kLogData || !x.len || x.len > kMaxRecord || x.off > size || x.len > size - x.off || x.end != x.off + x.len || (before && x.seq >= before))
+            continue;
         s[n++] = std::move(x);
     }
     if (n == 2 && s[0].seq < s[1].seq) std::swap(s[0], s[1]);

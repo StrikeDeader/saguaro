@@ -62,7 +62,8 @@ private:
 
 bool log_begin(LogFile& f);   // a new file's header, both slots empty
 // The newest commit that reads; false with `err`.
-bool log_open(const LogFile& f, LogCommit& c, std::string& err);
+// `before`: only a commit older than that seq (0: any).
+bool log_open(const LogFile& f, LogCommit& c, std::string& err, uint64_t before = 0);
 bool log_commit(LogFile& f, const LogCommit& c);   // the slot of c.seq (the data and the record are synced)
 
 void log_put_table(std::vector<uint8_t>& out, const std::vector<LogArray>& arrays);

@@ -1586,6 +1586,32 @@ void cases(bool device) {
         }
         std::filesystem::remove_all(dir);
     }
+    if (conv::log_supported()) {   // the newest save of a chat's file is damaged: its next turn goes on from the save before it
+        const std::string dir = temp_dir("older", device);
+        const auto grow = [&](const std::vector<int32_t>& p) {
+            Rig r(device, 1, 0, 4, 64, dir);
+            r.submit(0, p, 8);
+            r.run();
+            CHECK(r.ev.s[0].toks == toy::toy_greedy(p, 8));
+            r.store->save_all();
+            return r.ev.s[0].reused;
+        };
+        const auto t2 = cat(cat(p1, toy::toy_greedy(p1, 8)), prompt_of(16, 9));
+        const auto t3 = cat(cat(t2, toy::toy_greedy(t2, 8)), prompt_of(17, 9));
+        grow(p1);
+        CHECK(grow(t2) == (int64_t) t2.size() - 10);
+        for (const auto& e : std::filesystem::directory_iterator(dir)) {
+            conv::LogFile f;
+            conv::LogCommit c;
+            std::string err;
+            uint8_t b = 0;
+            CHECK(f.open(e.path().string(), true) && conv::log_open(f, c, err) && c.seq == 2 && f.read(&b, 1, c.off - 1));
+            b ^= 1;
+            CHECK(f.write(&b, 1, c.off - 1));
+        }
+        CHECK(grow(t3) == (int64_t) t2.size() - 10);
+        std::filesystem::remove_all(dir);
+    }
     {   // F10: a corrupt session file (a huge blob length; a blob shorter than its part) is refused, never
         // allocated or restored: the request reads anew
         for (int how = 0; how < 2; ++how) {

@@ -1590,6 +1590,10 @@ bool Store::make_resident(Record& r, std::string& err) {
             drop(r);   // a file that does not read is gone for good (D-013)
             return false;
         }
+        if (r.older) {   // (whoever asked matched other tokens)
+            err = "conv: only an older save of it reads";
+            return false;
+        }
     }
     claim(r);
     const auto t0 = std::chrono::steady_clock::now();
@@ -1797,7 +1801,13 @@ bool Store::begin_save(Record& r, std::string& err) {
         need = s->bytes;
     }
     const uint64_t before = r.file.empty() || (log && s->log->append) ? 0 : (uint64_t) fs::file_size(r.file, ec);
-    if (!dir_room(need, ec ? 0 : before, err)) return false;
+    if (!dir_room(need, ec ? 0 : before, err)) {
+        // no room to write it whole again: what is new may still fit onto the file
+        if (!log || s->log->append || !r.commit) return false;
+        err.clear();
+        if (!dir_room(s->bytes + s->log->head.size(), 0, err)) return false;
+        s->log->append = true;
+    }
     r.save = s;
     io_->save(std::move(s));
     return true;
@@ -1868,15 +1878,15 @@ void Store::saved(Record& r, bool again) {
         if (begin_save(r, err)) {
             r.leaving = leaving;
         } else {
-            std::fprintf(stderr, "[host] save: %s%s\n", err.c_str(), leaving ? " - the conversation is dropped" : "");
+            std::fprintf(stderr, "[host] save: %s%s\n", err.c_str(), leaving ? " - the conversation leaves the RAM unsaved" : "");
             if (r.out) sent_.push_back(Sent{std::exchange(r.out, 0), false, {}, 0});
-            if (leaving) drop(r);
+            if (leaving) lose(r);
         }
     } else if (s->state == IoState::failed) {
         if (r.out) sent_.push_back(Sent{std::exchange(r.out, 0), false, {}, 0});
-        std::fprintf(stderr, "[host] save: %s%s\n", s->err.c_str(), leaving ? " - the conversation is dropped" : "");
+        std::fprintf(stderr, "[host] save: %s%s\n", s->err.c_str(), leaving ? " - the conversation leaves the RAM unsaved" : "");
         r.unsaved_at = now();   // (tried again after another delay)
-        if (leaving) drop(r);
+        if (leaving) lose(r);
     }
 }
 
@@ -1897,6 +1907,13 @@ bool Store::service(size_t budget) {
             saved(*r), moved = true;
         } else if (r->fetch && (r->fetch->state == IoState::done || r->fetch->state == IoState::failed)) {
             const auto got = std::move(r->fetched);
+            if (r->fetch->state == IoState::done && got->first.older) {
+                std::fprintf(stderr, "[host] conv: %s: its last save is damaged - the one before, %zu tokens instead of %zu\n",
+                             r->file.c_str(), got->first.fed.size(), r->fed.size());
+                r->fed = got->first.fed;
+                r->mark = got->first.mark;
+                r->older = true;
+            }
             if (r->fetch->state == IoState::done && got->first.fed != r->fed) {   // (its cells are not this chat's)
                 r->fetch_err = "conv: " + r->file + " holds another save by now";
             } else if (r->fetch->state == IoState::done) {
@@ -2117,12 +2134,22 @@ bool Store::read_file(const std::string& path, Record& r, bool index_only, std::
 bool Store::read_log(const std::string& path, Record& r, bool index_only, std::vector<std::vector<uint8_t>>* bytes,
                      std::string& err) const {
     LogFile f;
-    LogCommit c;
+    LogCommit c, last;
     std::string why = "does not open";
     if (!f.open(path, false) || !log_open(f, c, why)) {
         err = "conv: " + path + " " + why;
         return false;
     }
+    if (read_commit(f, c, path, r, index_only, bytes, err)) return true;
+    if (!log_open(f, last, why, c.seq)) return false;   // (damaged: the save before it may read)
+    r = Record{};
+    if (bytes) bytes->clear();
+    r.older = true;
+    return read_commit(f, last, path, r, index_only, bytes, why);
+}
+
+bool Store::read_commit(const LogFile& f, const LogCommit& c, const std::string& path, Record& r, bool index_only,
+                        std::vector<std::vector<uint8_t>>* bytes, std::string& err) const {
     const std::vector<uint8_t>& m = c.record;
     size_t at = 0;
     bool ok = true;
@@ -2318,9 +2345,11 @@ void Store::forget(Record& r) {
 
 void Store::drop(Record& r, bool keep_file) {
     if (r.save) {
-        keep_file = false;
         io_->stop(*r.save);
-        if (r.save->state == IoState::done) r.file = r.save->path;
+        if (r.save->state == IoState::done) {
+            r.file = r.save->path;
+            if (!r.save->log || !r.save->log->append) keep_file = false;
+        }
     }
     if (!keep_file && !r.file.empty()) {
         std::error_code ec;
@@ -2349,8 +2378,8 @@ void Store::settle() {
         said = true;
         std::string err;
         if (!park(*v, err)) {
-            std::fprintf(stderr, "[host] park: %s - the conversation is dropped\n", err.c_str());
-            drop(*v);
+            std::fprintf(stderr, "[host] park: %s - the conversation leaves the card unsaved\n", err.c_str());
+            lose(*v);
         }
     }
     // the conversations in memory (device + host) past `keep`: the LRU idle one goes to its file, or leaves. The
@@ -2465,11 +2494,27 @@ size_t Store::give_saved_copies(size_t want) {
     return got;
 }
 
+void Store::lose(Record& r) {
+    Record last;
+    std::string err;
+    if (r.file.empty() || !read_file(r.file, last, true, nullptr, err)) return drop(r);
+    claim(r);
+    to_file(r);
+    r.fed = std::move(last.fed);
+    r.ckpt_tokens = std::move(last.ckpt_tokens);
+    r.points = std::move(last.points);
+    r.mark = last.mark;
+    r.img_keys = std::move(last.img_keys);
+    r.fetch_err.clear();
+    r.dirty = false;
+    std::fprintf(stderr, "[host] conv: the chat stays as last saved, %zu tokens\n", r.fed.size());
+}
+
 void Store::leave(Record& r) {
     std::string err;
     if (!begin_save(r, err)) {
-        if (!cfg_.dir.empty()) std::fprintf(stderr, "[host] save: %s - the conversation is dropped\n", err.c_str());
-        drop(r);
+        if (!cfg_.dir.empty()) std::fprintf(stderr, "[host] save: %s - the conversation leaves the RAM unsaved\n", err.c_str());
+        lose(r);
     } else if (r.save) {
         r.leaving = true;
     } else {

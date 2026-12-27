@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -18,7 +19,9 @@
 #include <functional>
 #include <iostream>
 #include <mutex>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifndef _WIN32
@@ -367,6 +370,87 @@ void growing_files(const fs::path& root) {
         conv::Record* z = y.records()[0];
         (void) y.fetch(*z), y.wait_io();
         CHECK(z->tier == conv::Tier::file && y.fetch(*z) == conv::IoState::failed, "not this chat's cells");
+    }
+
+    // a chat that must leave the RAM and cannot be saved stays as last saved - growing or whole files
+    for (const bool on : {true, false}) {
+        const fs::path l = root / (on ? "leave" : "leave_whole");
+        conv::StoreConfig lc = kv_cfg(l);
+        lc.append = on;
+        bool full = false;
+        std::atomic<bool> hold{false};
+        lc.io_tap = [&](bool write) {
+            if (write && full) throw std::runtime_error("the disk is full");
+            while (hold) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        };
+        lc.keep = 1;
+        conv::Store x(s, mem, lc);
+        conv::Record* q = x.create(1, err);
+        feed(s, x, *q, 300, 1);
+        CHECK(x.save(*q, err), "%s", err.c_str());
+        feed(s, x, *q, 40, 2);
+        conv::Record* young = x.create(2, err);
+        feed(s, x, *young, 20, 3);
+        x.touch(*q), x.touch(*young);
+        full = true;
+        settled(x);
+        CHECK(x.records().size() == 2 && q->tier == conv::Tier::file && q->fed.size() == 300 && fs::exists(q->file), "it stays as saved");
+        full = false;
+        while (q->tier == conv::Tier::file && x.fetch(*q) != conv::IoState::failed) x.wait_io();
+        CHECK(x.make_resident(*q, err) && state_of(s, *q, 0, false), "%s", err.c_str());
+        // the card is lost while a save is under way: the last one stays
+        feed(s, x, *q, 40, 4);
+        const fs::path f = q->file;
+        hold = true;
+        CHECK(x.begin_save(*q, err), "%s", err.c_str());
+        std::thread later([&] { std::this_thread::sleep_for(std::chrono::milliseconds(50)); hold = false; });
+        x.drop(*q, true);
+        later.join();
+        x.drop(*young);
+        CHECK(fs::exists(f) && back(s, mem, kv_cfg(l)) >= 300, "the file after a lost card");
+    }
+    {   // due to be written whole, and no room for that: what is new goes onto the file
+        conv::StoreConfig rc = kv_cfg(root / "room");
+        uint64_t room = UINT64_MAX;
+        rc.disk_free = [&] { return room; };
+        rc.dir_keep_free = 0;
+        conv::Store x(s, mem, rc);
+        conv::Record* q = x.create(1, err);
+        feed(s, x, *q, 600, 1);
+        CHECK(x.save(*q, err), "%s", err.c_str());
+        room = 3 << 20;   // (a turn is about 1.5 MB here, the chat 5.8)
+        uint64_t most = 0;
+        for (int i = 0; i < 12; ++i) {
+            feed(s, x, *q, 3, 20 + i);
+            const uint64_t b = x.stats().save_bytes;
+            CHECK(x.save(*q, err), "%s", err.c_str());
+            most = std::max(most, x.stats().save_bytes - b);
+        }
+        CHECK(most < room && fs::file_size(q->file) > 2 * 636 * 9216 && back(s, mem, kv_cfg(root / "room")) == 636, "%llu", (unsigned long long) most);
+        room = UINT64_MAX;
+        feed(s, x, *q, 3, 40);
+        CHECK(x.save(*q, err) && fs::file_size(q->file) < 2 * 640 * 9216, "whole again once there is room");
+    }
+    {   // the newest save damaged: the one before it comes back, and the chat goes on from that
+        const fs::path g = root / "older";
+        fs::create_directories(g);
+        std::string b = two;
+        b[one.size() + 1000] ^= 1;
+        write_file(g / "conv-1.sgcv", b);
+        const conv::StoreConfig gc = kv_cfg(g);
+        CHECK(back(s, mem, gc) == 900, "the save before");
+        conv::Store x(s, mem, gc);
+        x.load_dir();
+        conv::Record* q = x.records()[0];
+        CHECK(q->fed.size() == 933, "the index knows the newest");
+        while (q->tier == conv::Tier::file && x.fetch(*q) != conv::IoState::failed) x.wait_io();
+        CHECK(q->older && x.make_resident(*q, err) && q->fed.size() == 900, "%s", err.c_str());
+        q->older = false;
+        feed(s, x, *q, 10, 8);
+        CHECK(x.save(*q, err) && back(s, mem, gc) == 910, "%s", err.c_str());
+        b[5000] ^= 1;
+        write_file(g / "conv-1.sgcv", b);
+        CHECK(back(s, mem, gc) == -3 || back(s, mem, gc) == -2, "both damaged");
     }
 
     // a file of the version before is read, and written new; off: whole files

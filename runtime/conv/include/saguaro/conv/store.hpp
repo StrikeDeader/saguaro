@@ -188,6 +188,7 @@ struct Record {
     int64_t same = 0;
     int32_t same_mark = 0;           // (another SeqView::mark: the cells were computed anew)
     std::vector<int64_t> same_points;
+    bool older = false;              // its file's last save was damaged: the one before it came back, `fed` is that one's
     bool dirty = false;              // the state changed since `file` was written (a save writes it anew)
     std::chrono::steady_clock::time_point kept_at{};   // its rest was last tried and did not go (idle_at stays: the turn save waits by it)
     std::chrono::steady_clock::time_point unsaved_at{};   // its save last failed (tried again a delay later; idle_at stays)
@@ -300,7 +301,8 @@ public:
     // begin_save, and its end waited for
     bool save(Record& r, std::string& err);
     void wait_io();   // every save and fetch under way ended
-    // Out of the store, its file too.  keep_file: an ended save's stays (from before what went wrong); one under way goes.
+    // Out of the store, its file too.  keep_file: the last save's stays (from before what went wrong), but not a whole
+    // file that ended while it did.
     void drop(Record& r, bool keep_file = false);
     // The give-way table's rank 1 (saved_ram_copies, MEM-7 / LIFE-11): the RAM copies of conversations whose disk
     // copy is clean - parked, file current - leave for the file tier, coldest (least recently used) first; the
@@ -421,10 +423,13 @@ private:
     std::vector<Run> runs_of(const Record& r, size_t i) const;
     int64_t file_runs(size_t i) const;
     bool plan_log(const Record& r, Save& s, std::string& err) const;
+    bool read_commit(const LogFile& f, const LogCommit& c, const std::string& path, Record& r, bool index_only,
+                     std::vector<std::vector<uint8_t>>* bytes, std::string& err) const;
     bool read_log(const std::string& path, Record& r, bool index_only, std::vector<std::vector<uint8_t>>* bytes, std::string& err) const;
     bool dir_room(uint64_t need, uint64_t replaces, std::string& err);   // `replaces`: the file this save takes the place of   // QFN's make_room_locked
     void leave(Record& r);      // its memory goes: to its file, or for good
     void to_file(Record& r);
+    void lose(Record& r);       // its memory goes and could not be saved: it stays as its file has it, without one it is dropped
     void saved(Record& r, bool again = true);      // r.save has ended: its result taken over - again: a file that is not at its base is written whole at once
     uint64_t host_held(const Record& r) const;   // its bytes in host RAM (parked, kept, its views' host tiers)
     void release_kept(Record& r);
