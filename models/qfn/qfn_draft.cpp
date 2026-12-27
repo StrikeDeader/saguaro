@@ -181,6 +181,12 @@ bool SeatDrafts::idle(std::string& err) {
     return true;
 }
 
+const strata::core::QsaState* SeatDrafts::kv(int seat, const SeqView& row, std::string& err) {
+    Impl::Seat& s = p_->seats[(size_t) seat];
+    const OnDevice on(p_->owner.device());
+    return p_->point(s, row, row.pos, err) && s.d->idle(err) ? &s.d->kv_state() : nullptr;
+}
+
 bool SeatDrafts::prompt_rows(int seat, const SeqView& row, const float* rows, std::span<const int32_t> tokens, int64_t pos,
                              int32_t next, int64_t total, strata::prefill::Prefill* sp, std::string& err) {
     Impl& m = *p_;

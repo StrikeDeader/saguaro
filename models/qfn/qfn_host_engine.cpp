@@ -6,6 +6,7 @@
 #include "qfn_engine.hpp"
 #include "qfn_tier.hpp"
 #include "qfn_split.hpp"
+#include "qfn_draft.hpp"
 #include "qfn_step.hpp"
 #include "qfn_read.hpp"
 #include "qfn_resident.hpp"
@@ -114,7 +115,7 @@ public:
             pipe_.ran = [this] { tier_->window_ran(); };
             if (serving_.sv.empty()) pipe_.quiet = [this] { tier_->round(); };
         }
-        if (!read_init(err)) return false;
+        if (!draft_init(err) || !read_init(err)) return false;
         pipe_.step_begins = [this](std::string& e) {
             read_->step_begins();
             return read_->step_due(e);
@@ -181,9 +182,10 @@ public:
         } else if (seats_.level(out) == 0 && want && !seats_.pictures(out)) {
             const strata::conv::YarnState ys{*st.g, st.yarn_thr};
             const std::vector<strata::core::SessionState*> sx(out.stages.begin(), out.stages.end());
-            const strata::core::QsaState* draft = draft_kv ? draft_kv(row, out) : nullptr;
             const std::string who = "conversation " + std::to_string(row.conv);
             (void) pipe_.drain();   // (the move waits for the cards; a window may need this thread)
+            const strata::core::QsaState* draft = drafts_ ? drafts_->kv(out.seat, row, err) : nullptr;
+            if (drafts_ && draft == nullptr) return false;
             if (!strata::conv::yarn_move(ys, sx, draft, row.pos, nullptr, who.c_str(), err)) return false;
             kv = 1;
             seats_.set_level(out, 1);
@@ -210,8 +212,7 @@ public:
     void stand(const RowState& row, int64_t pos, std::span<const int32_t> tail) override { seats_.stand(row, pos, tail); }
     void busy(const RowState& row, bool on) override { seats_.busy(row, on); }
 
-    // The drafter's K/V of a row (set by the drafter; it moves to YaRN with the conversation).
-    std::function<const strata::core::QsaState*(const SeqView&, const RowState&)> draft_kv;
+    spec::ModelDrafter* drafter() override { return drafts_.get(); }
 
     int64_t vocab() const override { return vocab_; }
     int max_window() const override { return kWindowRows; }
@@ -222,6 +223,27 @@ public:
 
 private:
     strata::core::Verifier& stage_ver(size_t i) { return i == 0 ? ver_ : engine_.state().stages[i - 1]->ver; }
+
+    // The MTP drafter of every seat (qfn_draft.hpp), fed by the steps and the reads.
+    bool draft_init(std::string& err) {
+        LoadState& st = engine_.state();
+        if (!st.mtp || st.options->mtp.empty()) return true;
+        drafts_ = std::make_unique<SeatDrafts>();
+        if (!drafts_->init(st, seats_, stage_ver(st.stages.size()).final_R_all(),
+                           [this](const SeqView& row, std::string& e) {
+                               RowState at;
+                               return hold(row, row.pos, 0, at, e) ? at.seat : -1;
+                           }, err))
+            return false;
+        pipe_.kept = [this](const SeqView& row, int seat, std::span<const int32_t> tokens) {
+            if (!draft_err_.empty()) return;
+            if (!drafts_->window_ran(seat, row, pipe_.residuals(seat), tokens, pipe_.copies(), draft_err_)) {
+                if (draft_err_.empty()) draft_err_ = "the drafter's window";
+                std::fprintf(stderr, "[host] QFN: %s: no drafts from here on\n", draft_err_.c_str());
+            }
+        };
+        return true;
+    }
 
     // The prompt path (qfn_read.hpp), after the seats: its loans, its buffers, its hooks into the step and the tier.
     bool read_init(std::string& err) {
@@ -239,6 +261,13 @@ private:
             return row_window(row, tokens, n, pos, dst, on_device, e);
         };
         r.max_window = max_window();
+        if (drafts_) {
+            r.window_rows = [this](int seat) { return pipe_.residuals(seat); };
+            r.on_rows = [this](const RowState& at, const SeqView& row, const float* rows, std::span<const int32_t> tokens, int64_t pos,
+                               int32_t next, int64_t total, strata::prefill::Prefill* sp, std::string& e) {
+                return !draft_err_.empty() || drafts_->prompt_rows(at.seat, row, rows, tokens, pos, next, total, sp, e);
+            };
+        }
         r.land_steps = [this](std::string& e) { return land_steps(e); };
         r.quiet_experts = [this](std::string& e) { return !tier_ || tier_->quiesce() || fail(e, "an adaptive refill failed"); };
         r.res_upload = [this] {
@@ -352,8 +381,10 @@ private:
     StageServing serving_;             // its threads end before what they serve goes
     StepPipe pipe_;
     int chats_ = 1;
+    std::unique_ptr<SeatDrafts> drafts_;   // before the seats it reads go
     std::unique_ptr<ReadPath> read_;   // after what its hooks use
     const std::atomic<bool>* stop_ = nullptr;
+    std::string draft_err_;            // set: the drafter failed, its rows are kept no more
     int64_t vocab_ = 0;
 };
 
