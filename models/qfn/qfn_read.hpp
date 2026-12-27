@@ -92,11 +92,12 @@ private:
     void run_rows();
     static Status ran(const RowRun& r, int64_t from);
     // SAGUARO_FAST_LANE(_MAX): so few tokens left to read go through the windows
-    bool short_left(int64_t n) const { return n - 1 <= std::max<int64_t>(st_.fast_lane_max, st_.options->short_read); }
+    bool short_left(int64_t n) const { return n - 1 <= std::max<int64_t>(lane_max_, st_.options->short_read); }
     strata::prefill::Prefill& stage_prefill(size_t k) { return k == 0 ? prompt.sp : st_.stages[k - 1]->sp; }
 
     LoadState& st_;
     const char* serial_ = nullptr;
+    int64_t lane_max_ = 0;                             // SAGUARO_FAST_LANE_MAX while the lane is on
     float* ple_scratch_ = nullptr;
     float* ple_emb_ = nullptr;
 

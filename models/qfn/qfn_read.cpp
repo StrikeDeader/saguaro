@@ -78,6 +78,9 @@ bool ReadPath::init(std::string& err) {
         std::fprintf(stderr, "[host] QFN: the prompt path's pinned upload slots could not be reserved (they grow at first use)\n");
     auto num = [](const char* k, int64_t d) { const char* v = std::getenv(k); return v != nullptr ? std::max(0ll, std::atoll(v)) : d; };
     loan_chunk_ = num("SAGUARO_SLOT_ADMIT_CHUNK", 0);
+    const char* fl = std::getenv("SAGUARO_FAST_LANE");   // (generate.cpp's: on by default with one card)
+    lane_max_ = (fl != nullptr ? std::atoi(fl) != 0 : st_.stages.empty()) ? num("SAGUARO_FAST_LANE_MAX", 96) : 0;
+    if (lane_max_ > 0) std::fprintf(stderr, "[host] QFN: SAGUARO_FAST_LANE: a read of at most %lld tokens goes through the decode windows\n", (long long) lane_max_);
     decode_turns_ = strata::sched::br_dec_windows() > 0;   // (as saguaro-qfn: with SAGUARO_BATCH_READS and its _MULTI alone)
     yield_chunk_ = num("SAGUARO_READ_YIELD", 0) != 0 ? num("SAGUARO_READ_YIELD_CHUNK", 2048) : 0;
     std::fprintf(stderr, "[host] QFN: prompts are read in chunks of up to %lld tokens%s%s\n", (long long) prompt.sp.chunk(),
@@ -414,7 +417,8 @@ Status ReadPath::begin(std::span<Model::ReadPart> parts) {
     auto is_short = [&](const Model::ReadPart& p) { return short_left(std::max(p.ctx->total - p.row.pos, (int64_t) p.chunk.size())); };
     int64_t few = 0;   // (many short ones: one chunk of the prompt path is quicker than their windows)
     for (const Model::ReadPart& p : parts) few += is_short(p) ? std::max(p.ctx->total - p.row.pos, (int64_t) p.chunk.size()) : 0;
-    lane_ = few > 0 && (parts.size() == 1 || short_left(few));
+    static const bool by_sum = std::getenv("SAGUARO_QFN_LANE_SUM") != nullptr;
+    lane_ = few > 0 && (!by_sum || parts.size() == 1 || short_left(few));
     runs_.clear();
     shared_.clear();
     share_ = parts[0].ctx->decode_share;
