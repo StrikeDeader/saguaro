@@ -2438,8 +2438,8 @@ folder) and never reads the other's: after a change of program a chat is read on
 the files `saguaro-qfn` left count to `--session-dir-gib`, leave first when room is needed, and leave after
 `--session-dir-days` (7) without use. The engine's options below apply to both; the start names those the model host
 handles in its own way, and in a line of its own the `SAGUARO_*` settings that have no effect there.
-Of the saved-chat settings the model host takes `SAGUARO_TURN_SAVE`, `_DELAY_S`, `_MIN_TOKENS`, `_QUIET` and
-`SAGUARO_EXIT_SAVE`.
+Of the saved-chat settings the model host takes `SAGUARO_TURN_SAVE`, `_DELAY_S`, `_MIN_TOKENS`, `_QUIET`,
+`SAGUARO_WRITE_BUDGET_GIB`, `SAGUARO_SESSION_APPEND` and `SAGUARO_EXIT_SAVE`.
 
 **Long contexts.** The setup offers the contexts up to the model's trained 262144, and past it in whole 64K steps to
 1048576 - 512K and 1M - which run on the elastic YaRN: the config carries `--rope-scaling yarn` with

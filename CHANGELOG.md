@@ -14,82 +14,81 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 ### Saguaro 1.4.3 (unreleased)
 
 - **Qwen4-35B-A3B and Qwen3.8-Flash-Next now run on Saguaro's model host** (`saguaro-model`), the program that serves
-  Muse Glimmer and NemoChonk, on Linux with NVIDIA or AMD cards. Your config starts without a change; chats saved by
-  1.4.2 are read once more from their text. `"SAGUARO_QFN_HOST": "0"` in the config's `"env"` goes back to
-  `saguaro-qfn`. On a Mac and on Windows nothing changes. The setup and `--update` compile both programs for these
-  models. A full compile takes about 60 % longer (on two 10-core Xeons of 2013, 8 jobs, one card type: about 34 minutes
-  instead of 21).
-- Qwen's saved-chat files of 1.4.2 are not read on the model host. They count to the session folder's size limit and
-  leave after 7 days without use.
-- Pictures on the shared model host: starting the picture reader no longer copies the memory pinned for the experts (26 s
-  with 20 GiB of it), and the reader's memory is free before the chats that made room for it come back.
-- Qwen: RAM the engine takes from its experts for a growing chat is now always given back. Before, when a long prompt
-  read still used those experts, their RAM stayed taken and unused, and the chat could be refused its memory.
-- Glimmer on a Mac: a chat longer than about 25,000 tokens no longer stops the model while its prompt is read. macOS
-  ended the GPU work because the pieces of a long read became too long for the screen to wait; they are now kept short.
-- Glimmer and NemoChonk: a saved chat's file now carries a checksum. A file that a power loss or a bad disk damaged is
-  noticed when the chat comes back, and the chat is read again from its text instead of going on from wrong data.
-- When a graphics card or the Mac's GPU fails during a chat, its last save on disk is kept; before, the chat had to be
-  read again in full.
-- A chat near the end of its context could damage memory when it came back from its save. It no longer writes past its
-  own memory.
-- NemoChonk no longer hangs when it cannot start one of its worker threads; the other threads do its work.
-- Models on the shared model host: a chat that leaves RAM for its file now gives all of its RAM back. Before, once more
-  than 64 chats were held, the restore points of each chat that left stayed in RAM and were not counted, so the engine
-  grew over time.
-- Model host: a saved chat's file now grows by what is new since its last save, as `saguaro-qfn`'s do; before, each save wrote
-  the whole chat again. `SAGUARO_SESSION_APPEND=0` in a Qwen config's `"env"` (other models: `"session_append": 0`) goes back
-  to whole files.
-- Going back from 1.4.3 to 1.4.2: chats that 1.4.3 saved are read anew there, and 1.4.2 deletes the files of Glimmer and NemoChonk chats.
-- Inkling: a chat's save is no longer refused when another save finishes while room is made for it.
-- Ling: a prompt that lent a layer's expert slots now keeps a slot out of use when the expert's drive read fails, and
-  the request ends with the error; the next request reads the expert again. Before, the slot stayed entered as the
-  expert over the prompt's own rows and later answers could be wrong, said nowhere.
-- Ling: when a recorded decode step fails to capture, the step now runs once directly and recorded steps stay off for
-  the run. Before, the stranded capture could make the next step fail too.
-- AMD (HIP): RAM given back to the system now stays given back. Before, a released range could be taken again on
-  reuse; it is now locked until the engine takes it back.
-- Cancelling a picture request now ends its encoding within one block instead of running it to the end, and a chat
-  waiting for its picture no longer holds up other chats.
-- Stopping the model host now ends a prompt read at its next piece, keeping what was read, and an answer at its next
-  step. Before, a read ran to its end first.
-- Qwen: a follow-up turn after an answer that ended on its own stop token, including a tool call, now reuses the
-  reply instead of reading it again. Before, only answers cut at the output limit were remembered.
-- **Glimmer now reads pictures and video.** The setup's default pack includes the picture file and builds the picture
-  reader; each picture takes at most 4,096 tokens, and a video is read as frames (2 a second, at most 600). On a card
-  with no room beside the model, other chats' memory is parked for the encode and given back, or the picture is read
-  on the CPU.
-- `--update` and a plain start now also compile Muse Glimmer's picture reader again when it is missing or its source
-  changed, and a build folder made by another build tool no longer stops the setup or the update.
-- Pictures: the same picture sent again is now read from the model host's host-RAM cache (64 pictures, keyed by the
-  pixels and the encoder file) instead of being encoded again. A new picture or a new encoder file still encodes.
-- NemoChonk: a speed switch this card or build cannot run is now turned off at load with a log line naming it.
-  Before, it could stay named on while falling back. Defaults are unchanged.
+  Muse Glimmer and NemoChonk, on Linux with AMD cards or NVIDIA cards from Pascal on. Your config starts without a
+  change; one with an option the model host does not have starts on `saguaro-qfn` as before, and the start names the
+  option. `"SAGUARO_QFN_HOST": "0"` in the config's `"env"` goes back to `saguaro-qfn`. A Mac and Windows stay on
+  `saguaro-qfn`.
+  - Chats saved by 1.4.2 are read once more from their text. Their old files count to the session folder's size limit
+    and leave after 7 days without use.
+  - The setup and `--update` compile both programs for these models. A full compile takes about 60 % longer (on two
+    10-core Xeons of 2013, 8 jobs, one card type: about 34 minutes instead of 21).
+- **Glimmer now reads pictures and video**, not on a Mac yet. The setup's default pack includes the picture file and builds the
+  picture reader; each picture takes at most 4,096 tokens, and a video is read as frames (2 a second, at most 600). On a
+  card with no room beside the model, other chats' memory is parked for the encode and given back, or the picture is
+  read on the CPU. A picture sent again is not encoded again (the last 64 are kept in RAM).
+- **Muse Glimmer can be set up on the Mac**, text only for now. A chat longer than about 25,000 tokens no longer stops
+  the model there while its prompt is read: macOS ended the GPU work because the pieces of a long read kept the screen
+  waiting; they are now kept short.
 - **The setup shows every published file of a model.** Its picks for your PC come first; below them is one group per
   maker with all of its files, their size and whether they fit. `--quant` names any file directly, for example
   `--quant ISTA-DASLab:IQ2_XXS`. What the setup recommends is unchanged.
-- **Muse Glimmer can be set up on the Mac**, text only for now.
-- Muse Glimmer and NemoChonk: the Models page lists them as working and can switch to them, and the context slider and
-  the engine settings reach the engine. In 1.4.2 the page called both broken and saved settings nobody read.
+
+Models on the model host (Glimmer, NemoChonk, and now Qwen on Linux):
+
+- **A saved chat's file now grows by what is new** since its last save; before, each save wrote the whole chat again.
+  `"session_append": 0` in the model's config (Qwen: `"SAGUARO_SESSION_APPEND": "0"` in its `"env"`) goes back to whole
+  files. On Windows the files are still written whole.
+- Saved chats carry checksums. A file that a power loss or a bad disk damaged is noticed when the chat comes back. The
+  chat then goes on from the save before, if the file still has it, or is read again from its text, instead of going on
+  from wrong data.
+- If you go back to 1.4.2: it cannot read the chats 1.4.3 saved and reads them again from their text. It deletes the
+  files of Glimmer and NemoChonk chats that it cannot read.
+- When a graphics card fails during a chat, its last save on disk is kept; before, the chat had to be read again in full.
+- A chat near the end of its context could damage memory when it came back from its save. It no longer writes past its
+  own memory.
+- A chat that leaves RAM for its file now gives all of its RAM back. Before, once more than 64 chats were held, the
+  restore points of each chat that left stayed in RAM and were not counted, so the engine grew over time.
+- Stopping the engine now ends a prompt read at its next piece, keeping what was read, and an answer at its next step.
+  Before, a read ran to its end first.
+- Glimmer and NemoChonk: the Models page lists them as working and can switch to them, and the context slider and the
+  engine settings reach the engine. In 1.4.2 the page called both broken and saved settings nobody read.
+- NemoChonk no longer hangs when it cannot start one of its worker threads; the other threads do its work.
+- NemoChonk: a speed switch this card or build cannot run is now turned off at load with a log line naming it. Before,
+  it could stay named on without running. Defaults are unchanged.
+
+Qwen on `saguaro-qfn` (a Mac, Windows, and Linux with `SAGUARO_QFN_HOST=0`):
+
+- A chat with pictures answers its next question without reading or encoding the old pictures again (#45, #46, #47, #55,
+  thanks to StrikeDeader).
+- A reply your client sends back in another spelling is recognised every turn, and one you edited stays edited (#50,
+  thanks to StrikeDeader).
+- A new chat of the same agent starts from the system prompt of a saved chat instead of reading it again (#48, thanks to
+  StrikeDeader). Each saved chat takes about 118 MB more on disk.
+- Less work between two turns of an agent: a chat still in memory is not read from its file again, its save waits until
+  the chat has rested for 3 seconds, and turns close together no longer copy the whole chat (#49, #51, #54, thanks to
+  StrikeDeader).
+- A lone chat drafts only the tokens its next step can use (#56, thanks to StrikeDeader).
+- A follow-up turn after an answer that ended by itself, also with a tool call, now reuses the reply instead of reading
+  it again. Before, only answers cut at the output limit were remembered.
+- RAM the engine takes from its experts for a growing chat is now always given back. Before, when a long prompt read
+  still used those experts, their RAM stayed taken and unused, and the chat could be refused its memory.
+- Mac: a long prompt and the answers beside it now take turns, so the answers go on. The long prompt takes up to twice as
+  long meanwhile.
+
+Other models and the setup:
+
+- Tesla P40, Qwen4: the new setting `sm61_pattn_scores` reads prompts with whole-number math. It can change answers
+  slightly and is off by default (#53, thanks to Bg983HjPD992).
+- Inkling: a chat's save is no longer refused when another save finishes while room is made for it.
+- Ling: when an expert cannot be read from the drive during a prompt, the request ends with the error and the next one
+  reads the expert again. Before, later answers could be wrong without a message.
+- Ling: when recording a step on the GPU fails, the step runs once without the recording, and recording stays off until
+  the next start. Before, the next step could fail too.
+- AMD: RAM given back to the system now stays given back. Before, it could be taken again.
 - The first start after an update no longer compiles an engine that is already up to date. When a start does have to
   compile, it says so first.
 - The setup and the update stop when a new engine crashes while it checks your config. Before, a crash counted as "fits".
-- Pictures on Muse Glimmer: fixed a crash when a chat ended while its memory was parked for a picture; the picture
-  reader now uses the same card the plan booked, reads one picture at a time and frees the card's memory afterwards.
-- Qwen: a chat with pictures answers its next question without reading or encoding the old pictures again (#45, #46,
-  #47, #55, thanks to StrikeDeader).
-- Qwen: a reply your client sends back in another spelling is recognised every turn, and one you edited stays edited
-  (#50, thanks to StrikeDeader).
-- Qwen: a new chat of the same agent starts from the system prompt of a saved chat instead of reading it again (#48,
-  thanks to StrikeDeader). Each saved chat takes about 118 MB more on disk.
-- Qwen: less work between two turns of an agent: a chat still in memory is not read from its file again, its save waits
-  until the chat has rested for 3 seconds, and turns close together no longer copy the whole chat (#49, #51, #54, thanks
-  to StrikeDeader).
-- Qwen: a lone chat drafts only the tokens its next step can use (#56, thanks to StrikeDeader).
-- Tesla P40, Qwen4: the new setting `sm61_pattn_scores` reads prompts with whole-number math. It can change answers
-  slightly and is off by default (#53, thanks to Bg983HjPD992).
-- Mac, Qwen: a long prompt and the answers beside it now take turns, so the answers go on. The long prompt takes up to
-  twice as long meanwhile.
+- A build folder made by another build tool no longer stops the setup or the update.
 - Every model has a page of its own, linked from the README and [docs/MODELS.md](docs/MODELS.md).
 
 ### Saguaro 1.4.2 (2026-12-26)
