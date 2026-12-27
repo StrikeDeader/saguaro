@@ -90,6 +90,8 @@ private:
     bool read_one(int64_t key, uint8_t* dst, std::string& err) const;
     void hide(int32_t i, Place::State to);   // mu_ held: no reader finds the place's expert from here on
     void show(int32_t i);                    // mu_ held
+    bool coming(int64_t key) const;          // mu_ held: a replace() is bringing the expert in
+    void came(int64_t key);                  // mu_ held
     uint64_t free_left();
 
     const ExpertLayout& layout_;
@@ -98,6 +100,7 @@ private:
     ReadFn read_;
     std::vector<Arena> arenas_;
     std::vector<Place> places_;
+    std::vector<int64_t> coming_;               // the experts swaps under way bring in
     std::vector<std::atomic<int32_t>> where_;   // expert -> place, -1: not here
     std::atomic<uint64_t> held_{0};
     std::atomic<int64_t> count_{0};
