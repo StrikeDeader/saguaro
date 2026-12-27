@@ -4,14 +4,19 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+// kernel-names-143: the CPU backend's entry points live in maya::kernels::cpu;
+// the CPU_IMPL define makes the headers declare exactly that (with forwarders)
+// under the maya -> maya_cpu rename below.
+#define MAYA_KERNELS_CPU_IMPL 1
 #define maya maya_cpu
 #define glimmer glimmer_cpu
 #include "../kernels/glm_attn_cpu.cpp"
 #include "../../../src/kernels/cpu/glimmer_attn.cpp"
+#undef MAYA_KERNELS_CPU_IMPL
 #undef maya
 #undef glimmer
 
-void maya_cpu::kernels::glimmer_attn_prefill(const GlmKvView*, const float*, float*, const GlmPrefillShapes&, GlmKvFmt, int64_t,
+void maya_cpu::kernels::cpu::glimmer_attn_prefill(const GlmKvView*, const float*, float*, const GlmPrefillShapes&, GlmKvFmt, int64_t,
                                              int64_t, void*) { throw std::runtime_error("not in this test"); }
 
 // (the struct layouts are the same source's, so the test passes its own by address)

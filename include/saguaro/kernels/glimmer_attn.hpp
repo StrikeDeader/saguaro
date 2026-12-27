@@ -123,6 +123,17 @@ struct GlmAttnShapes {
     int64_t gqa() const { return n_heads / n_kv; }
 };
 
+// Backend choice (kernel-names-143): the three entry points below are declared
+// in `maya::kernels::cpu` and forwarded from here only when the translation
+// unit links the CPU library alone (MAYA_KERNELS_CPU_IMPL from
+// maya_kernels_cpu, with no MAYA_KERNELS_GPU_IMPL from maya_kernels or
+// maya_kernels_metal).  The GPU backends declare them directly in
+// maya::kernels, so the CPU and GPU implementations never share a symbol
+// name and link order cannot pick one silently.
+#if defined(MAYA_KERNELS_CPU_IMPL) && !defined(MAYA_KERNELS_GPU_IMPL)
+namespace cpu {
+#endif
+
 /// The QK RMS-norm over `vecs` head_dim vectors (the rows dimension: vecs = rows * n_heads for Q,
 /// rows * n_kv for K), in ggml-cpu's rms_norm order: a double sum of f32 squares, an f32 mean
 /// (sum / n), an f32 scale = 1 / sqrt(mean + eps), and (x * scale) * w per element.  `w` is the layer's
@@ -153,6 +164,24 @@ void glimmer_out_gate(const float* attn, const float* gate, float* sig_out, floa
 void glimmer_attn_decode_splitk(const GlmKvView* views, const float* q, float* out,
                                 const GlmAttnShapes& shapes, GlmKvFmt fmt, int64_t splits, float* partials,
                                 void* stream);
+
+#if defined(MAYA_KERNELS_CPU_IMPL) && !defined(MAYA_KERNELS_GPU_IMPL)
+}  // namespace cpu
+
+inline void glimmer_qk_rms_norm(const float* x, const float* w, float* out, int64_t vecs, int64_t head_dim,
+                                float eps, void* stream) {
+    cpu::glimmer_qk_rms_norm(x, w, out, vecs, head_dim, eps, stream);
+}
+inline void glimmer_out_gate(const float* attn, const float* gate, float* sig_out, float* out, int64_t n,
+                             void* stream) {
+    cpu::glimmer_out_gate(attn, gate, sig_out, out, n, stream);
+}
+inline void glimmer_attn_decode_splitk(const GlmKvView* views, const float* q, float* out,
+                                       const GlmAttnShapes& shapes, GlmKvFmt fmt, int64_t splits,
+                                       float* partials, void* stream) {
+    cpu::glimmer_attn_decode_splitk(views, q, out, shapes, fmt, splits, partials, stream);
+}
+#endif
 
 /// The partials buffer's float count for a launch (the host-side sizing helper).
 inline int64_t glimmer_attn_partials_elems(int64_t rows, int64_t n_kv, int64_t splits, int64_t gqa,

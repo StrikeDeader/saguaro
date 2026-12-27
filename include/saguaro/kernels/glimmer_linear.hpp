@@ -87,6 +87,14 @@ enum WeightType : int {
     kQ2_0 = 42,
 };
 
+// Backend choice (kernel-names-143): the entry points below are declared in
+// `maya::kernels::cpu` and forwarded from here only when the translation unit
+// links the CPU library alone (MAYA_KERNELS_CPU_IMPL from maya_kernels_cpu,
+// with no MAYA_KERNELS_GPU_IMPL from maya_kernels or maya_kernels_metal).
+// The GPU backends declare them directly in maya::kernels, so the CPU and GPU
+// implementations never share a symbol name and link order cannot pick one
+// silently.  The inline helpers (supported, min_n_in, weight_bytes, ...) stay
+// in maya::kernels on every backend.
 /// The route's one switch, SAGUARO_GLM_MMVQ, read once per process (glm_mmvq.hpp's rule: "0" keeps the
 /// per-row kernel for every shape; unset or any other value routes).
 /// One reader for the whole lane: the CUDA / HIP backend defines it here's counterpart in
@@ -95,11 +103,17 @@ enum WeightType : int {
 /// projections, the head's dot - ask it instead of reading the environment again, so the route is one
 /// decision in one place.  The CPU backend has no counterpart and never calls it or glm_mmvq_routes
 /// below (nothing on the CPU side routes), so a CPU translation unit that did would not link.
-bool glm_mmvq_on();
+bool glm_mmvq_on();   // declared on every backend; defined only by the GPU ones (the CPU backend never calls it)
 
 /// Allocates what the multi-row route needs on the current card for launches on `stream` (2.5 MB where it runs mmvq_tc, else nothing), so that no
 /// captured gemv_q allocates.  A call that finds nothing reserved still works.  No-op on the CPU backend.
+#if defined(MAYA_KERNELS_CPU_IMPL) && !defined(MAYA_KERNELS_GPU_IMPL)
+namespace cpu {
+#endif
 void gemv_q_reserve(void* stream);
+#if defined(MAYA_KERNELS_CPU_IMPL) && !defined(MAYA_KERNELS_GPU_IMPL)
+}  // namespace cpu
+#endif
 
 /// True when a GEMV of this shape would take the route at all: the switch on, the type one
 /// native_mmvq reads, n_in a multiple of the type's block, and n_in / n_out inside native MMVQ's int
@@ -173,8 +187,11 @@ inline std::size_t q8_1_bytes(int64_t n_in, std::int64_t rows) {
 
 /// x (rows, n_in) -> xq, one q8_1 block per 32 values per column.  n_in must be a positive multiple of
 /// 32.  The block's scale is min(amax / 127, 65504) and its sum the warp sum of the ORIGINAL floats,
-//  both clamped to +/-65504 - llama.cpp's quantize_q8_1, bit for bit (the CPU backend reproduces the
+///  both clamped to +/-65504 - llama.cpp's quantize_q8_1, bit for bit (the CPU backend reproduces the
 /// butterfly's add order, so a block's two halves are the same bits on both backends).
+#if defined(MAYA_KERNELS_CPU_IMPL) && !defined(MAYA_KERNELS_GPU_IMPL)
+namespace cpu {
+#endif
 void quantize_q8_1(const float* x, void* xq, int64_t n_in, std::int64_t rows, void* stream);
 
 // ---- the projections.  Weights are (n_out, n_in) row-major; x is (rows, n_in); y is (rows, n_out).
@@ -196,9 +213,15 @@ void qkv_gate(int type, const void* wq, const void* w_gate, const void* wk, cons
               const float* x, void* xq, float* y_q, float* y_gate, float* y_k, float* y_v,
               std::int64_t n_in, std::int64_t n_q, std::int64_t n_gate, std::int64_t n_k,
               std::int64_t n_v, std::int64_t rows, void* stream);
+#if defined(MAYA_KERNELS_CPU_IMPL) && !defined(MAYA_KERNELS_GPU_IMPL)
+}  // namespace cpu
+#endif
 
 // ---- SwiGLU: act = silu(gate) * up over (rows, n).  actq (optional, q8_1_bytes(n, rows)) gets the
 // q8_1 form of act, which is what ffn_down reads.
+#if defined(MAYA_KERNELS_CPU_IMPL) && !defined(MAYA_KERNELS_GPU_IMPL)
+namespace cpu {
+#endif
 void swiglu(const float* gate, const float* up, float* act, void* actq, std::int64_t n,
             std::int64_t rows, void* stream);
 
@@ -237,6 +260,9 @@ void silu_mul(const float* gate, const float* up, float* act, std::int64_t n, vo
 ///   out    (n_tokens, n_embd)
 void embd_norm(int type, const void* w, const std::int32_t* tokens, float eps, std::int64_t n_embd,
               std::int64_t n_tokens, float* out, void* stream);
+#if defined(MAYA_KERNELS_CPU_IMPL) && !defined(MAYA_KERNELS_GPU_IMPL)
+}  // namespace cpu
+#endif
 
 // ---- per-token INT8 activations (GL0.10, Q4 step 2: the trained W4A8 numerics).  One scale per row
 // (the token): f32, amax / 127 over the row's fabsf in index order; the codes are the row's values
@@ -263,6 +289,9 @@ GLIMMER_HD inline std::size_t act_i8_bytes(std::int64_t n_in, std::int64_t rows)
 /// x (rows, n_in) -> xq, one per-token INT8 quantisation per row.  n_in must be a positive multiple
 /// of 32.  The CPU backend is the reference; the GPU's per-row kernel reproduces its bits (the amax
 /// is exact under any add order, the codes' rule is per element).
+#if defined(MAYA_KERNELS_CPU_IMPL) && !defined(MAYA_KERNELS_GPU_IMPL)
+namespace cpu {
+#endif
 void quantize_act_i8(const float* x, void* xq, int64_t n_in, std::int64_t rows, void* stream);
 
 /// The GEMV / MMVQ variant: the quantised activation against the weights, rows 1..16 (decode,
@@ -300,6 +329,76 @@ void swiglu_i8(const float* gate, const float* up, float* act, void* actq, std::
 void sandwich_i8(const float* y, const float* xin, const float* post_w, const float* pre_w, float eps_post,
                  float eps, float* res_out, float* pre, void* preq, std::int64_t n, std::int64_t rows,
                  void* stream);
+#if defined(MAYA_KERNELS_CPU_IMPL) && !defined(MAYA_KERNELS_GPU_IMPL)
+}  // namespace cpu
+
+inline void gemv_q_reserve(void* stream) { cpu::gemv_q_reserve(stream); }
+inline void quantize_q8_1(const float* x, void* xq, int64_t n_in, std::int64_t rows, void* stream) {
+    cpu::quantize_q8_1(x, xq, n_in, rows, stream);
+}
+inline void gemv(int type, const void* w, const float* x, float* y, std::int64_t n_in, std::int64_t n_out,
+                std::int64_t rows, void* stream) {
+    cpu::gemv(type, w, x, y, n_in, n_out, rows, stream);
+}
+inline void gemv_q(int type, const void* w, const void* xq, float* y, std::int64_t n_in, std::int64_t n_out,
+                  std::int64_t rows, void* stream) {
+    cpu::gemv_q(type, w, xq, y, n_in, n_out, rows, stream);
+}
+inline void qkv_gate(int type, const void* wq, const void* w_gate, const void* wk, const void* wv,
+                    const float* x, void* xq, float* y_q, float* y_gate, float* y_k, float* y_v,
+                    std::int64_t n_in, std::int64_t n_q, std::int64_t n_gate, std::int64_t n_k,
+                    std::int64_t n_v, std::int64_t rows, void* stream) {
+    cpu::qkv_gate(type, wq, w_gate, wk, wv, x, xq, y_q, y_gate, y_k, y_v, n_in, n_q, n_gate, n_k, n_v, rows,
+                  stream);
+}
+inline void swiglu(const float* gate, const float* up, float* act, void* actq, std::int64_t n,
+                  std::int64_t rows, void* stream) {
+    cpu::swiglu(gate, up, act, actq, n, rows, stream);
+}
+inline void sandwich(const float* y, const float* xin, const float* post_w, const float* pre_w, float eps_post,
+                    float eps, float* res_out, float* pre, void* preq, std::int64_t n, std::int64_t rows,
+                    void* stream) {
+    cpu::sandwich(y, xin, post_w, pre_w, eps_post, eps, res_out, pre, preq, n, rows, stream);
+}
+inline void rms_norm(const float* x, const float* w, float eps, std::int64_t n, std::int64_t rows, float* y,
+                    void* stream) {
+    cpu::rms_norm(x, w, eps, n, rows, y, stream);
+}
+inline void silu_mul(const float* gate, const float* up, float* act, std::int64_t n, void* stream) {
+    cpu::silu_mul(gate, up, act, n, stream);
+}
+inline void embd_norm(int type, const void* w, const std::int32_t* tokens, float eps, std::int64_t n_embd,
+                     std::int64_t n_tokens, float* out, void* stream) {
+    cpu::embd_norm(type, w, tokens, eps, n_embd, n_tokens, out, stream);
+}
+inline void quantize_act_i8(const float* x, void* xq, int64_t n_in, std::int64_t rows, void* stream) {
+    cpu::quantize_act_i8(x, xq, n_in, rows, stream);
+}
+inline void gemv_q_i8(int type, const void* w, const void* xq, float* y, std::int64_t n_in, std::int64_t n_out,
+                     std::int64_t rows, void* stream) {
+    cpu::gemv_q_i8(type, w, xq, y, n_in, n_out, rows, stream);
+}
+inline void mmq_i8(int type, const void* w, const void* xq, float* y, std::int64_t n_in, std::int64_t n_out,
+                  std::int64_t rows, void* stream) {
+    cpu::mmq_i8(type, w, xq, y, n_in, n_out, rows, stream);
+}
+inline void qkv_gate_i8(int type, const void* wq, const void* w_gate, const void* wk, const void* wv,
+                       const float* x, void* xq, float* y_q, float* y_gate, float* y_k, float* y_v,
+                       std::int64_t n_in, std::int64_t n_q, std::int64_t n_gate, std::int64_t n_k,
+                       std::int64_t n_v, std::int64_t rows, void* stream) {
+    cpu::qkv_gate_i8(type, wq, w_gate, wk, wv, x, xq, y_q, y_gate, y_k, y_v, n_in, n_q, n_gate, n_k, n_v, rows,
+                     stream);
+}
+inline void swiglu_i8(const float* gate, const float* up, float* act, void* actq, std::int64_t n,
+                     std::int64_t rows, void* stream) {
+    cpu::swiglu_i8(gate, up, act, actq, n, rows, stream);
+}
+inline void sandwich_i8(const float* y, const float* xin, const float* post_w, const float* pre_w, float eps_post,
+                       float eps, float* res_out, float* pre, void* preq, std::int64_t n, std::int64_t rows,
+                       void* stream) {
+    cpu::sandwich_i8(y, xin, post_w, pre_w, eps_post, eps, res_out, pre, preq, n, rows, stream);
+}
+#endif
 
 // ---- the per-arch-class activation-path setting (Q4 step 2).  The default is q8_1 on every class
 // until G2 decides per arch (the G2 bar is the manager's; PLAN-glimmer Q4 / GR7: per-token INT8
