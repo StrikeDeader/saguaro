@@ -28,6 +28,14 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#include <process.h>
+#define TEST_GETPID() _getpid()
+#else
+#include <unistd.h>
+#define TEST_GETPID() ::getpid()
+#endif
+
 #ifndef STRESS_TEST_DIR
 #define STRESS_TEST_DIR "store_stress_test_files"
 #endif
@@ -111,7 +119,8 @@ Toy toy_spec(int variant) {
     model::StatePart kv;
     kv.name = "kv";
     kv.tiers = model::Tier::both;
-    kv.bytes_per_cell = (variant % 2) ? 256 : 64;
+    // (16 KiB: a file that grows goes on from whole chunks of 256 KiB, kLogChunk; the small ones never fill one)
+    kv.bytes_per_cell = variant % 4 == 1 ? 16384 : (variant % 2) ? 256 : 64;
     kv.blocks = (variant / 2) % 2 ? 2 : 1;
     kv.unit = (variant / 4) % 2 ? 16 : 1;
     s.state.push_back(kv);
@@ -144,6 +153,7 @@ uint8_t mix(uint64_t a, uint64_t b, uint64_t c) {
 // per-cell position's a function of the token there and the position.  `put` writes it, else it is compared - a
 // state that equals a fresh read of the same tokens passes, anything else fails.
 bool state_of(const Toy& t, conv::Record& r, int64_t from, bool put) {
+    if (!put && r.fed.empty()) return true;   // (a new chat has no state yet)
     bool same = true;
     const auto& s = t.spec;
     auto cell = [&](void* at, size_t n, uint64_t a, uint64_t b) {
@@ -185,6 +195,14 @@ bool state_of(const Toy& t, conv::Record& r, int64_t from, bool put) {
     return same;
 }
 
+// The host marks a chat busy before it is opened, read or stepped: what makes room for another then leaves it alone.
+struct Busy {
+    conv::Record* r;
+    explicit Busy(conv::Record* x) : r(x) { if (r) r->busy = true; }
+    ~Busy() { if (r) r->busy = false; }
+    Busy(const Busy&) = delete;
+};
+
 struct Run {
     uint64_t seed;
     std::mt19937_64 rng;
@@ -192,7 +210,7 @@ struct Run {
     Toy toy;
     fs::path dir;
 
-    std::atomic<bool> disk_fail{false}, disk_slow{false};
+    std::atomic<bool> disk_fail{false}, disk_slow{false}, hold_disk{false};   // (hold_disk: a write waits until it is over)
     std::atomic<uint64_t> tap_n{0};
     uint64_t ram_free = 1ull << 40;
     bool shortfall_arm = false;
@@ -208,7 +226,7 @@ struct Run {
     std::vector<Chat> chats;
     int64_t next_hint = 1;
 
-    Run(uint64_t seed_, const fs::path& root) : seed(seed_), rng(seed_ * 0x9E3779B97F4A7C15ull + 0x5DEECE66Dull + 13) {
+    Run(uint64_t seed_, const fs::path& root) : seed(seed_), rng(seed_ * 0x9E3779B97F4A7C15ull + 0x5DEECE66Dull + 13), toy(toy_spec((int) (seed_ % 8))) {
         dir = root / ("seed-" + std::to_string(seed));
         std::error_code ec;
         fs::remove_all(dir, ec);
@@ -224,6 +242,9 @@ struct Run {
         cfg.window_cells = w == 0 ? 0 : std::min<int64_t>(2 * toy.unit + (int64_t) (x % 5) * 16, cfg.max_cells - 1);
         cfg.window_floor = cfg.window_cells ? std::max<int64_t>(1, toy.unit) : 0;
     }
+
+    // a bound that a few chats of this toy pass
+    uint64_t ram_bound() const { return toy.spec.state[1].bytes_per_cell > 1024 ? 8ull << 20 : 1ull << 20; }
 
     void make_cfg() {
         conv::StoreConfig c;
@@ -241,13 +262,14 @@ struct Run {
         c.disk_free = [] { return 1ull << 40; };
         c.dir_keep_free = 0;
         c.readers = 2;
-        c.keep_bytes = (seed / 17) % 2 ? (1ull << 20) : 0;
+        c.keep_bytes = (seed / 17) % 2 ? ram_bound() : 0;
         if (c.keep_bytes) {
             c.host_free = [this] { return ram_free; };
             c.host_give = [](uint64_t) { return 0; };
         }
         c.io_tap = [this](bool write) {
             const uint64_t n = tap_n.fetch_add(1);
+            while (write && hold_disk.load()) std::this_thread::sleep_for(std::chrono::microseconds(200));
             if (write && disk_fail.load()) throw std::runtime_error("the disk is full");
             if (disk_slow.load() && n % 4 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         };
@@ -267,7 +289,7 @@ struct Run {
         cfg.point_every = (rng() % 2) ? 0 : 4 + (rng() % 3) * 4;
         cfg.append = rng() % 2 == 0;
         cfg.append_spare = (rng() % 2) ? (1ull << 20) : 0;
-        cfg.keep_bytes = (rng() % 2) ? (1ull << 20) : 0;
+        cfg.keep_bytes = (rng() % 2) ? ram_bound() : 0;
         cfg.host_free = cfg.keep_bytes ? std::function<uint64_t()>{[this] { return ram_free; }} : nullptr;
         cfg.host_give = cfg.keep_bytes ? std::function<uint64_t(uint64_t)>{[](uint64_t) { return 0; }} : nullptr;
         cfg.recent_split = rng() % 2 == 0;
@@ -309,6 +331,32 @@ struct Run {
 
     // ---- the operations
 
+    void op_twins() {   // two chats with one beginning: the same tokens opened twice
+        std::string err;
+        const int64_t h1 = next_hint++, h2 = next_hint++;
+        conv::Record* a = st->create(h1, err);
+        if (!a) return;
+        a->busy = true;
+        conv::Record* b = st->create(h2, err);
+        if (!b) return a->busy = false, st->drop(*a);
+        b->busy = true;
+        const int n = 4 + (int) (rng() % 12);
+        std::vector<int32_t> opening((size_t) n);
+        for (int32_t& t : opening) t = (int32_t) (1 + rng() % 30000);
+        for (conv::Record* x : {a, b}) {
+            if (!st->ensure_cells(*x, n, err)) {
+                a->busy = b->busy = false;
+                st->drop(*a), st->drop(*b);
+                return;
+            }
+            x->fed = opening;
+            CHECK(state_of(toy, *x, 0, true), "the opening's bytes");
+        }
+        a->busy = b->busy = false;
+        chats.push_back({h1, opening, true});
+        chats.push_back({h2, opening, true});
+    }
+
     void op_open() {
         sync_chats();
         while (chats.size() >= 12) {
@@ -322,52 +370,29 @@ struct Run {
             if (r) chats.push_back({r->hint, {}, true});
             return;
         }
-        if (kind < 6) {   // two chats with one beginning: the same tokens opened twice
-            const int64_t h1 = next_hint++, h2 = next_hint++;
-            conv::Record *a = st->create(h1, err), *b = st->create(h2, err);
-            if (!a || !b) {
-                if (a) st->drop(*a);
-                if (b) st->drop(*b);
-                return;
-            }
-            const int n = 4 + (int) (rng() % 12);
-            std::vector<int32_t> opening((size_t) n);
-            for (int32_t& t : opening) t = (int32_t) (1 + rng() % 30000);
-            for (conv::Record* x : {a, b}) {
-                if (!st->ensure_cells(*x, n, err)) {
-                    st->drop(*a), st->drop(*b);
-                    return;
-                }
-                x->fed = opening;
-                CHECK(state_of(toy, *x, 0, true), "the opening's bytes");
-            }
-            chats.push_back({h1, opening, true});
-            chats.push_back({h2, opening, true});
-            return;
-        }
+        if (kind < 6) return op_twins();
         if (kind < 8) {   // a shared opening: a chat's state kept as a root, a new chat mounts it and reads on
             conv::Record* a = mature();
             if (!a) return;
             if (!st->save_root(*a, err)) return;
             std::vector<int32_t> prompt = a->fed;
+            CHECK(st->find_root([&] { auto p = prompt; p.push_back(1); return p; }()) != nullptr, "the prompt that starts with the shared opening finds it");
             prompt.push_back((int32_t) (1 + rng() % 30000));
+            const int64_t h2 = next_hint++;
+            conv::Record* b = st->create(h2, err);   // (first, as the host does: its room may take a root)
+            if (!b) return;
+            const Busy at_work(b);
+            chats.push_back({h2, {}, true});
             conv::Record* root = st->find_root(prompt);
-            CHECK(root != nullptr, "the prompt that starts with the shared opening finds it");
             if (!root) return;
             while (root->tier == conv::Tier::file) {
                 if (st->fetch(*root) == conv::IoState::failed) return;
                 st->wait_io();
             }
-            const int64_t h2 = next_hint++;
-            conv::Record* b = st->create(h2, err);
-            if (!b) return;
-            if (!st->mount_root(*b, *root, err)) {
-                chats.push_back({h2, {}, true});   // (a root that cannot be mounted: the chat reads anew)
-                return;
-            }
+            if (!st->mount_root(*b, *root, err)) return;   // (a root that cannot be mounted: the chat reads anew)
             CHECK(b->fed == root->fed, "the mounted chat starts at the shared opening");
             CHECK(state_of(toy, *b, 0, false), "the mounted state is a fresh read of the opening's tokens");
-            chats.push_back({h2, b->fed, true});
+            chats.back().fed = b->fed;
             return;
         }
         {   // a fork: another chat's history stays its own
@@ -410,7 +435,7 @@ struct Run {
         conv::Record* r = find(c.hint);
         if (!r) return;
         if (!bring(r)) return;
-        r->busy = false;
+        const Busy at_work(r);
         const int64_t cap = cfg.max_cells - 4;
         if ((int64_t) c.fed.size() >= cap) return;
         int n1 = std::min<int>(1 + (int) (rng() % 12), (int) (cap - (int64_t) c.fed.size()));
@@ -444,12 +469,14 @@ struct Run {
             if (at.empty()) return;
             const int64_t pos = at[rng() % at.size()];
             std::string err;
+            const Busy at_work(r);
             if (!st->restore_checkpoint(*r, err, pos)) return;
             CHECK(st->unslide(*r, pos, err), "the window comes back over the edit: %s", err.c_str());
             CHECK((int64_t) r->fed.size() == pos, "the edit rolls the chat back: %zu of %lld", r->fed.size(), (long long) pos);
             CHECK(state_of(toy, *r, 0, false), "the edited chat's state is a fresh read of its tokens");
             c.fed.assign(r->fed.begin(), r->fed.end());
-            grow_to(*r, c, pos + 1 + (int64_t) (rng() % 12));   // the edited way on
+            // the edited way on (a chat that fills the context is kept in its file and not served after a new start)
+            grow_to(*r, c, std::min(pos + 1 + (int64_t) (rng() % 12), cfg.max_cells - 1));
             return;
         }
     }
@@ -491,7 +518,7 @@ struct Run {
         if (pick == 0)
             ram_free = (rng() % 2) ? (1ull << 40) : (1ull << 14);   // the RAM free rises and falls
         else if (pick == 1)
-            seat.dev_cap = (rng() % 2) ? INT64_MAX : (int64_t) ((1ull << 20) + rng() % (1ull << 20));   // the card room
+            seat.dev_cap = (rng() % 2) ? INT64_MAX : (int64_t) (ram_bound() + rng() % ram_bound());   // the card room
         else if (pick == 2)
             (void) st->give_card();   // the longest idle chat leaves the cards for a read or a step
         else if (pick == 3 && cfg.window_cells) {
@@ -808,6 +835,40 @@ struct Run {
                              (unsigned long long) fs::file_size(e.path(), ec));
             return;
         }
+        // two chats that hold the same tokens, saved in one go as at an exit (the second queued before the first one's file
+        // stands): each has a file of its own after the new start.  A chat before them moves their ids and stamps along.
+        g_op_name = "twins, restart";
+        disk_fail.store(false);
+        disk_slow.store(false);
+        seat.dev_cap = INT64_MAX;
+        ram_free = 1ull << 40;
+        while (!chats.empty()) {
+            if (conv::Record* r = find(chats.front().hint)) st->drop(*r);
+            chats.erase(chats.begin());
+        }
+        for (int k = 0; k < 6 && fails == base; ++k) {
+            std::string err;
+            if (k % 2)
+                if (conv::Record* r = st->create(next_hint++, err)) chats.push_back({r->hint, {}, true});
+            if (k % 3 == 1 && !chats.empty())
+                if (conv::Record* r = find(chats.back().hint)) st->touch(*r);
+            op_twins();
+            for (conv::Record* r : st->records())
+                if (!r->root && r->tier != conv::Tier::file) r->dirty = true;
+            hold_disk.store(true);
+            std::thread go([this] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                hold_disk.store(false);
+            });
+            st->save_all(false);
+            go.join();
+            st->wait_io();
+            sync_chats();
+            if (k % 3 == 2) op_restart();
+            check_state();
+            check_accounting();
+        }
+        if (fails != base) return;
         // no record nobody can free: every one goes - to its file or for good - and the seat is whole again
         g_op_name = "finish";
         disk_fail.store(false);
@@ -841,7 +902,7 @@ int main(int argc, char** argv) {
             start = std::strtoull(argv[++i], nullptr, 10);
         }
     }
-    const fs::path root = STRESS_TEST_DIR;
+    const fs::path root = std::string(STRESS_TEST_DIR) + "-" + std::to_string(TEST_GETPID());   // (two runs at once)
     std::error_code ec;
     fs::remove_all(root, ec);
     fs::create_directories(root, ec);
@@ -849,7 +910,7 @@ int main(int argc, char** argv) {
     if (off_suite) {
         for (uint64_t k = 0; k < n_seeds; ++k) seeds.push_back(start + k);
     } else {
-        seeds = {8, 9, 10, 11, 12, 13, 14, 15};   // the fixed set: one per toy variant, under 20 s
+        seeds = {8, 9, 10, 11, 12, 13, 14, 15, 17, 41};   // the fixed set: one per toy variant, and two that grow a file after an edit
     }
     const auto t0 = Clock::now();
     int run = 0, failed_seeds = 0;
