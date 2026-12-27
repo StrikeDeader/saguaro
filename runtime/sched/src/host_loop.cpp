@@ -478,7 +478,8 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
 }
 
 int64_t HostLoop::read_chunk() const {
-    constexpr int64_t kFloor = 512, kPass = 256;   // (a wide read's pass: a part of one costs as much)
+    const int64_t kFloor = cfg_.beside_least;
+    constexpr int64_t kPass = 256;   // (a wide read's pass: a part of one costs as much)
     if (!decoding()) return cfg_.chunk;
     if (reads_beside()) {
         const auto n = std::count_if(rows_.begin(), rows_.end(), [](const Row& r) { return r.used && r.phase == Phase::reading && !r.cancel; });

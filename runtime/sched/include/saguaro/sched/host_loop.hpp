@@ -59,11 +59,12 @@ struct HostConfig {
     bool keep_lanes = false; // a chat decodes in one lane, the lanes level within one chat (QFN's slot groups and
                              // SAGUARO_REGROUP); group_min is then 1
     int chunk = 512;         // prompt tokens a prefill call
-    // Beside decoding rows, one row's call at a time.  0: a call of about beside_ms (at least 512 tokens), then one step.
+    // Beside decoding rows, one row's call at a time.  0: a call of about beside_ms (at least beside_least tokens), then one step.
     // Above 0 (QFN: SAGUARO_BATCH_DECODE_SHARE, 0.5; 1 for its reads on a layer split): decoding gets up to this share of the
     // read's time - within the call where the model reads beside steps (Model::reads_beside), else after such a call.
     double decode_share = 0;
     double beside_ms = 1000;   // (Model::read_turn_ms)
+    int64_t beside_least = 512;   // ... and never fewer tokens than this
     int64_t read_turn = 2048;   // a part of a read that takes turns with others (QFN's SAGUARO_READ_YIELD_CHUNK)
     double read_starve_s = 20;   // beside decoding rows the read with the least left goes first, one that got no call for this long before it (QFN's)
     int64_t read_alone_over = 2048;   // while nothing decodes, a read with more than this left goes alone (Model::reads_yield)

@@ -98,7 +98,7 @@ bool ReadPath::init(std::string& err) {
 // generate.cpp's piece: SAGUARO_READ_YIELD_CHUNK at most, beside answers beside_chunk's (512 tokens, about a second).
 int64_t ReadPath::turn_chunk() const {
     const int64_t whole = loan_chunk_ > 0 ? std::min(prompt.sp.chunk(), loan_chunk_) : prompt.sp.chunk();
-    if (yield_chunk_ <= 0) return whole;
+    if (yield_chunk_ <= 0 || (turn_ms_ > 0 && share_ >= 0)) return whole;   // (a turn is one chunk: each is a pass over the streamed experts)
     const int64_t c = std::min(whole, yield_chunk_);
     return share_ >= 0 ? strata::program::beside_chunk(c, 0.0) : c;
 }
