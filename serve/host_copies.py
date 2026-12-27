@@ -61,6 +61,8 @@ KEEP = 64                   # the host's own default (--keep)
 MAX_HELD = 320              # the host's own bound: 64 in memory and four times that in files
 MAX_HELD_BYTES = 64 << 20   # of their tokens, a copy: 16M tokens
 MAGIC = b"SGCV0001"
+MAGICS = (MAGIC, b"SGCV0002")   # (the second: with earlier restore points)
+LOG_MAGIC = b"SGCVLOG1"         # a growing file (runtime/conv/include/saguaro/conv/session_log.hpp)
 ROOT_HINT = -1              # a shared opening's file, not a conversation's
 
 
@@ -137,6 +139,46 @@ def _fnv(b: bytes) -> str:
 _KEYS: dict = {}            # identity bytes -> key (the files of one model all carry the same)
 
 
+def _log_hash(b: bytes) -> int:
+    """session_log.cpp's log_hash."""
+    m, p1, p2, p3, p4, p5 = 2**64 - 1, 0x9E3779B185EBCA87, 0xC2B2AE3D27D4EB4F, 0x165667B19E3779F9, 0x85EBCA77C2B2AE63, 0x27D4EB2F165667C5
+
+    def rotl(x, r):
+        return (x << r | x >> (64 - r)) & m
+
+    def one(acc, v):
+        return rotl((acc + v * p2) & m, 31) * p1 & m
+    lanes, at = [(p1 + p2) & m, p2, 0, -p1 & m], 0
+    while len(b) - at >= 32:
+        lanes = [one(x, v) for x, v in zip(lanes, struct.unpack_from("<4Q", b, at))]
+        at += 32
+    h = sum(rotl(x, r) for x, r in zip(lanes, (1, 7, 12, 18))) & m
+    for x in lanes:
+        h = ((h ^ one(0, x)) * p1 + p4) & m
+    h = (h + len(b)) & m
+    while len(b) - at >= 8:
+        h = (rotl(h ^ one(0, struct.unpack_from("<Q", b, at)[0]), 27) * p1 + p4) & m
+        at += 8
+    for x in b[at:]:
+        h = rotl(h ^ x * p5 & m, 11) * p1 & m
+    h = (h ^ h >> 33) * p2 & m
+    h = (h ^ h >> 29) * p3 & m
+    return h ^ h >> 32
+
+
+def _log_commit(f, size: int):
+    """Where a growing file's newest commit record starts, or None (log_open; the record's own hash is the host's to check)."""
+    f.seek(64)
+    slots = f.read(128)
+    best = None
+    for b in (slots[:64], slots[64:]):
+        if len(b) == 64 and struct.unpack_from("<Q", b, 56)[0] == _log_hash(b[:56]):
+            seq, off, n = struct.unpack_from("<3Q", b, 8)
+            if off + n <= size and (best is None or seq > best[0]):
+                best = (seq, off)
+    return best and best[1]
+
+
 def read_header(path):
     """A saved conversation's (identity key, hint, tokens, checkpoint tokens) - the tokens as int32 bytes; None for
     anything else (runtime/conv/src/store.cpp's pieces_of has the format)."""
@@ -150,7 +192,13 @@ def read_header(path):
 
             def u64():
                 return struct.unpack("<Q", take(8))[0]
-            if take(8) != MAGIC:
+            magic, size = take(8), Path(path).stat().st_size
+            if magic == LOG_MAGIC:
+                at = _log_commit(f, size)
+                if at is None:
+                    return None
+                f.seek(at + 8)         # (past the table's place)
+            elif magic not in MAGICS:
                 return None
             n = u64()
             if n > 1 << 20:
@@ -159,7 +207,6 @@ def read_header(path):
             if ident not in _KEYS:
                 _KEYS[ident] = _fnv(ident)
             hint = struct.unpack("<q", take(8))[0]
-            size = Path(path).stat().st_size
             seqs = []
             for _ in range(2):
                 n = u64()

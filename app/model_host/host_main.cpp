@@ -109,6 +109,7 @@ struct Args {
     std::string old_dir;
     int64_t save_min = 0;
     double write_budget = 0;
+    bool append = true;
     bool save_quiet = false, exit_save = true;
     double save_delay = 120;
     double idle_give = 0;
@@ -134,7 +135,7 @@ int usage() {
                  "[--devices 0] [--parallel N] "
                  "[--max-context N] [--chunk N] [--draft D] [--cells N] [--session-dir D] [--resident N] "
                  "[--prompt-cache-root N] [--decode-share X] [--save-delay S] [--idle-give S] [--session-keep-free-gb N] "
-                 "[--session-gib N] [--session-old DIR] [--session-old-days N] [--save-min-tokens N] [--write-budget-gib N] [--save-quiet] [--no-exit-save] "
+                 "[--session-gib N] [--session-old DIR] [--session-old-days N] [--save-min-tokens N] [--write-budget-gib N] [--session-append 0|1] [--save-quiet] [--no-exit-save] "
                  "[--keep N] [--kv-window N] [--numa 0,0,1,1] [--p2p 0-1,2-3|none] [--layout <row>] [--kv <format>] "
                   "[--settings-file <config>] [--json] [--draft-fixed] [--root-doc] [--pick card|host|check] "
                  "[--turn-token N] [--root-token N] [--copies N] "
@@ -201,6 +202,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (k == "--session-old-days") a.old_days = std::atof(next().c_str());
         else if (k == "--save-min-tokens") a.save_min = std::atoll(next().c_str());
         else if (k == "--write-budget-gib") a.write_budget = std::atof(next().c_str());
+        else if (k == "--session-append") a.append = std::atoi(next().c_str()) != 0;
         else if (k == "--save-quiet") a.save_quiet = true;
         else if (k == "--no-exit-save") a.exit_save = false;
         else if (k == "--cells") a.cells = std::atoll(next().c_str());
@@ -312,6 +314,7 @@ std::string settings_seed(Args& a, const std::string& path) {
     if (err.empty()) err = seedf("session_old_days", [&](double v) { a.old_days = v; });
     if (err.empty()) err = seed("save_min_tokens", [&](int64_t v) { a.save_min = v; });
     if (err.empty()) err = seedf("write_budget_gib", [&](double v) { a.write_budget = v; });
+    if (err.empty()) err = seed("session_append", [&](int64_t v) { a.append = v != 0; });
     if (err.empty()) err = seed("save_quiet", [&](int64_t v) { a.save_quiet = v != 0; });
     if (err.empty()) err = seed("exit_save", [&](int64_t v) { a.exit_save = v != 0; });
     if (err.empty()) err = seed("kv_window", [&](int64_t v) { a.kv_window = v; });
@@ -1069,6 +1072,8 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     sc.keep = a.keep;
     sc.savers = a.copies;
     sc.write_budget = (uint64_t) (std::max(0.0, a.write_budget) * (double) (1ull << 30));
+    sc.append = a.append;
+    if (const char* v = std::getenv("SAGUARO_TURN_SAVE_VERIFY")) sc.append_verify = std::atoi(v) != 0;
     sc.dir = a.session_dir;
     sc.dir_keep_free = (uint64_t) (std::max(0.0, a.keep_free_gb) * 1e9);
     sc.dir_cap = (uint64_t) (std::max(0.0, a.dir_gib) * (double) (1ull << 30));
