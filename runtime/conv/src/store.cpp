@@ -1545,6 +1545,7 @@ bool Store::restore_checkpoint(Record& r, std::string& err, int64_t pos) {
     }
     r.fed = r.ckpt_tokens;
     r.same = std::min(r.same, (int64_t) r.fed.size());
+    r.dirty = true;   // the chat rolled back to an earlier turn: its file still holds what came after (a save writes it anew)
     return true;
 }
 
