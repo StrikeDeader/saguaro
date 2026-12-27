@@ -106,12 +106,19 @@ class FakeInstall:
     def write_plan_engine(self, path: Path) -> None:
         """The engine as a fake --plan script: it logs its arguments, prints the verdict file's JSON and exits
         with its rc - 0 valid, 1 invalid (mem-plan's rule; the strata-device main exits 2 on an unknown argument,
-        which is why a no-planner engine is a spoken skip and never a refusal)."""
+        which is why a no-planner engine is a spoken skip and never a refusal).  `self.crash` makes it print
+        a valid-looking verdict and then kill itself by a signal (a crash is never read as "fits")."""
         self.verdict_path.write_text(json.dumps(self.verdict), encoding="utf-8")
-        path.write_text("#!/bin/sh\n"
-                        f'printf \'%s\\n\' "$@" > "{self.arglog}"\n'
-                        f'cat "{self.verdict_path}"\n'
-                        f"exit {self.rc}\n", encoding="utf-8")
+        if getattr(self, "crash", False):
+            path.write_text("#!/bin/sh\n"
+                            f'printf \'%s\\n\' "$@" > "{self.arglog}"\n'
+                            "echo '{\"valid\": true}'\n"
+                            "kill -SEGV $$\n", encoding="utf-8")
+        else:
+            path.write_text("#!/bin/sh\n"
+                            f'printf \'%s\\n\' "$@" > "{self.arglog}"\n'
+                            f'cat "{self.verdict_path}"\n'
+                            f"exit {self.rc}\n", encoding="utf-8")
         path.chmod(0o755)
 
     def argv(self) -> list:
@@ -244,6 +251,40 @@ class UpdatePlanCheck(unittest.TestCase):
         self.assertEqual((rc, asks), (0, []))
         self.assertEqual(built, ["maya"])
         self.assertTrue(any("cannot answer the plan check" in s for s in says), says)
+        self.assertIsNone(inst.note())
+
+    @unittest.skipIf(SG.WIN, "the crash fake is a POSIX shell script; Windows fakes plan_verdict")
+    def test_a_crashing_plan_engine_restores_the_old_engine_and_fails_the_update(self):
+        """(plan-check-143: the new engine prints a valid-looking verdict and then dies by a signal - a crash
+        is never read as "fits": the engine and stamp from before go back, the run exits non-zero, and there
+        is no block note (that note is for a config that does not fit, not for an engine that crashed).)"""
+        inst = FakeInstall(self.tmp / "prod")
+        inst.crash = True
+        built = []
+        rc, says, oks, warns, asks = inst.run_update(built)
+        self.assertEqual((rc, asks), (1, []))
+        self.assertEqual(built, ["maya"])
+        self.assertEqual(inst.exe["glm"].read_text(), "engine-glm-before")
+        self.assertEqual(inst.stamp_meta()["src"], "old")
+        self.assertTrue(any("plan check failed" in w and "crash:" in w for w in warns), warns)
+        self.assertIsNone(inst.note())
+        self.assertFalse((inst.build / SG.UPDATE_PREV_DIR).exists())
+
+    def test_a_refusing_plan_engine_restores_the_old_engine_and_fails_the_update(self):
+        """(plan-check-143: a planner engine that exits 1 with no verdict refused the check - plan_verdict
+        names that "refusal:" (PlanVerdictKinds pins the real engine's answer), and the update restores the
+        engine from before and fails, as on a crash, rather than going on as if it fit.  plan_verdict is
+        patched here because this install's config is a non-planner family, whose exit 1 is the ordinary
+        no-planner - the refusal prefix is what the caller acts on.)"""
+        inst = FakeInstall(self.tmp / "prod")
+        built = []
+        with patch.object(SG, "plan_verdict",
+                          return_value=(None, "refusal: the engine refused the plan check (exit 1) with no verdict")):
+            rc, says, oks, warns, asks = inst.run_update(built)
+        self.assertEqual((rc, asks), (1, []))
+        self.assertEqual(inst.exe["glm"].read_text(), "engine-glm-before")
+        self.assertEqual(inst.stamp_meta()["src"], "old")
+        self.assertTrue(any("plan check failed" in w and "refusal:" in w for w in warns), warns)
         self.assertIsNone(inst.note())
 
     def test_an_invalid_config_at_a_terminal_offers_the_three_choices_and_cancel_restores(self):
