@@ -34,7 +34,7 @@ class QfnHost(unittest.TestCase):
         out, load = self.convert(config())
         line = model_host.host_args(out)
         for flag, value in (("--family", "qfn"), ("--devices", "0,1,2,3"), ("--layout", "11,22,33"), ("--parallel", "16"),
-                            ("--max-context", "1048576"), ("--kv-window", "32768"), ("--draft", "2"), ("--decode-share", "0.3"),
+                            ("--max-context", "1048576"), ("--kv-window", "32768"), ("--draft", "4"), ("--decode-share", "0.3"),
                             ("--session-dir", "/v/sessions/host"), ("--mmproj", "/m/mmproj.gguf"), ("--vision-exe", "/i/vision-qfn")):
             self.assertEqual(line[line.index(flag) + 1], value, flag)
         self.assertNotIn("--session-dir", load["args"])
@@ -44,6 +44,12 @@ class QfnHost(unittest.TestCase):
         self.assertEqual(out["env"]["SAGUARO_SLOT_ADMIT"], "1")            # (the kernels read some of them too)
         self.assertEqual(out["env"][qfn_host.EXPERTS], "1")
         self.assertTrue(model_host.is_model_host(out))
+
+    def test_the_drafts_copied_from_the_text(self):
+        for more, draft in (([], 4), (["--suffix-draft", "0"], 2), (["--suffix-draft", "5"], 4), (["--mtp-max-t", "3"], 2)):
+            out, load = self.convert(config(), ARGS + more)
+            self.assertEqual(out["draft"], draft, more)
+            self.assertEqual("--suffix-draft" in load["args"], "--suffix-draft" in more)
 
     def test_what_it_cannot_do_is_named(self):
         with self.assertRaisesRegex(ValueError, "--peer-device"):

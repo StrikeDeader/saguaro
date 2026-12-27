@@ -173,7 +173,12 @@ public:
     }
 
     int lanes() const override { return pipe_.lanes(); }
-    bool reserve(const StepShape& largest, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.reserve(largest, err); }
+    bool reserve(const StepShape& largest, std::string& err) override {
+        const strata::core::OnDevice on_main(main_);
+        StepShape most = largest;   // (wider windows are a lone chat's: they fit where two chats' do)
+        if (drafts_) most.width = std::min(most.width, 1 + drafts_->max_drafts_beside());
+        return pipe_.reserve(most, err);
+    }
     bool begin(int lane, const Step& step, StepOut& out, std::string& err) override { const strata::core::OnDevice on_main(main_); host_thread_ = std::this_thread::get_id(); return pipe_.begin(lane, step, out, err); }
     bool landed(int lane) override { const strata::core::OnDevice on_main(main_); return pipe_.landed(lane); }
     bool finish(int lane, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.finish(lane, err); }
@@ -467,6 +472,12 @@ private:
                                return hold(row, row.pos, 0, at, e) ? at.seat : -1;
                            }, err))
             return false;
+        drafts_->reading = [this] { return read_ && read_->reading(); };
+        drafts_->captures = [this] {
+            uint64_t n = 0;
+            for (size_t k = 0; k <= engine_.state().stages.size(); ++k) n += stage_ver(k).batch_captures();
+            return n;
+        };
         drafts_->meanwhile = [this] {
             const strata::core::OnDevice on_main(main_);
             (void) pipe_.turn();

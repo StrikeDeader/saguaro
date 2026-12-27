@@ -1590,14 +1590,16 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
     if (drafter_) {
         std::vector<model::spec::DraftReq> reqs;
         std::vector<int> idx;
+        const int widest = R > 1 ? std::min(cfg_.max_draft, drafter_->max_drafts_beside()) : cfg_.max_draft;
         const auto left_of = [&](const Row& r) {
-            return (int) std::min<int64_t>({(int64_t) cfg_.max_draft, r.req.max_new - r.produced - 1, room - 1});
+            return (int) std::min<int64_t>({(int64_t) widest, r.req.max_new - r.produced - 1, room - 1});
         };
         std::vector<DraftRates*> could;
         for (Row* r : live)
             if (left_of(*r) > 0) could.push_back(&r->rates);
-        const bool drafting = cfg_.fixed_draft || widths_.propose(could, R, depth);
-        const int most = cfg_.fixed_draft ? cfg_.max_draft : widths_.ask(could);
+        const bool given = cfg_.fixed_draft || (g.alone && drafter_->sizes_alone());
+        const bool drafting = given || widths_.propose(could, R, depth);
+        const int most = given ? cfg_.max_draft : widths_.ask(could);
         for (int i = 0; drafting && i < R; ++i) {
             Row& r = *live[(size_t) i];
             const int left = std::min(left_of(r), most);
@@ -1606,6 +1608,8 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
             q.row = store_.view(*r.rec);
             q.anchor = r.pending;
             q.max_drafts = left;
+            q.text = r.rec->fed;
+            q.request = r.req.seq;
             reqs.push_back(q);
             idx.push_back(i);
             want[(size_t) i] = left;
@@ -1633,7 +1637,7 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
                     }
                     if (nd[(size_t) i] > 0) g.first[(size_t) i] = t[k * (size_t) stride];
                 }
-                if (!cfg_.fixed_draft) {
+                if (!given) {
                     std::vector<DraftWidth::RowDrafts> rd;
                     for (const int i : idx)
                         rd.push_back({std::span<const float>(dq).subspan((size_t) i * (size_t) stride, (size_t) nd[(size_t) i]),

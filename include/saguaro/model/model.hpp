@@ -391,6 +391,8 @@ struct DraftReq {
     SeqView row;
     int32_t anchor = 0;
     int max_drafts = 0;
+    std::span<const int32_t> text;   // the conversation's tokens before the anchor, for drafts copied from them
+    uint64_t request = 0;            // the answer the row belongs to: within one the text only grows
 };
 
 // The proposals: `tokens` and `q` are [reqs x stride]; `n[i]` the drafts written for request i. `q` holds
@@ -413,6 +415,10 @@ public:
     virtual DraftKind kind() const = 0;
     // The most drafts one propose() offers a row (DFlash: block - 1); the spec controller picks the width.
     virtual int max_drafts() const = 0;
+    // ... and a row of a step of several rows.
+    virtual int max_drafts_beside() const { return max_drafts(); }
+    // It weighs the width of a chat that decodes alone itself: the loop's own choice stays out.
+    virtual bool sizes_alone() const { return false; }
     // The step's drafts may follow acceptance and cost (sched::DraftWidth): the family's steps were measured at every
     // width.  Else each step verifies all of them.
     virtual bool width_by_cost() const { return false; }

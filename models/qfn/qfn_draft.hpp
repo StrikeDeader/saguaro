@@ -53,6 +53,8 @@ public:
     // The store is about to move, park or save a conversation's parts: nothing of the drafter writes them any more.
     bool idle(std::string& err);
 
+    std::function<uint64_t()> captures;   // window graphs captured so far
+    std::function<bool()> reading;        // a prompt is being read
     std::function<void()> meanwhile;   // while a proposal waits for the card: the other steps' windows go on
 
     // The row's drafter K/V for a move of its cells (YaRN); null: `row` came without it.
@@ -62,6 +64,8 @@ public:
 
     DraftKind kind() const override { return DraftKind::mtp; }
     int max_drafts() const override;
+    int max_drafts_beside() const override;
+    bool sizes_alone() const override;
     Status propose(std::span<const spec::DraftReq> reqs, spec::DraftOut& out) override;
 
 private:
