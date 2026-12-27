@@ -81,6 +81,7 @@ public:
     // Two or more cards take turns on a chunk's blocks: enough of them that the later cards are not idle.
     int read_chunk() const override { return shape_.devices.size() > 1 ? shape_.chunk * 2 * (int) shape_.devices.size() : shape_.chunk; }
 
+    int64_t expert_ram_held() const override { return engine_ ? (int64_t) engine_->host_ram_bytes() : -1; }
     uint64_t give_way(int dev, uint64_t bytes) override {
         try {
             return engine_ ? engine_->host_give_way(dev, (size_t) bytes) : 0;

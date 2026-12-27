@@ -4,6 +4,8 @@
 #include "mm3/mm3_runtime.hpp"
 #include "mm3/mm3_spec.hpp"
 
+#include "mm3_take.hpp"
+
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
 
@@ -31,7 +33,7 @@ constexpr int kLayers = 6, kDense = 1, kExperts = 8, kDim = 256, kFf = 256, kVoc
 constexpr int64_t kTrained = 65536;
 
 // the pack: mm3.txt, tensors.txt, one file of zeros that holds every tensor
-static std::string write_pack(const std::filesystem::path& dir, bool short_file = false) {
+static std::string write_pack(const std::filesystem::path& dir, bool short_file = false, int topk = 16) {
     std::filesystem::create_directories(dir);
     std::ofstream m(dir / "mm3.txt"), t(dir / "tensors.txt");
     std::string moe, sparse;
@@ -46,7 +48,7 @@ static std::string write_pack(const std::filesystem::path& dir, bool short_file 
       << "max_position_embeddings " << kTrained << "\nmoe_layer_freq " << moe
       << "\nsparse_attention_config.sparse_attention_freq " << sparse
       << "\nsparse_attention_config.sparse_num_index_heads 4\nsparse_attention_config.sparse_index_dim 128\n"
-      << "sparse_attention_config.sparse_topk_blocks 16\nsparse_attention_config.sparse_block_size 128\n"
+      << "sparse_attention_config.sparse_topk_blocks " << topk << "\nsparse_attention_config.sparse_block_size 128\n"
       << "sparse_attention_config.sparse_local_block 1\nbos_token_id 1\neos_token_id 2\nformat gguf\nquant_name tiny-mm3\n"
       << "model_dir " << dir.string() << "\n";
     uint64_t off = 0;
@@ -161,6 +163,15 @@ static void test_refusals(const std::string& pack, const std::string& broken) {
     CHECK(why(c).empty());
     c.parallel = 9;
     CHECK(why(c).find("at most 8 conversations") != std::string::npos);
+    c = config(pack, {0});
+    c.draft = 3;
+    CHECK(why(c).find("drafts are not on the model host yet (--draft 3)") != std::string::npos);
+    c.draft = 0;
+    c.lookup = true;
+    CHECK(why(c).find("prompt lookup") != std::string::npos);
+    c.lookup = false;
+    c.draft = -1;   // (the drafter's own most: this family has none)
+    CHECK(why(c).empty());
     c = config(pack, {0});
     c.tp = 2;
     CHECK(why(c).find("tensor parallel") != std::string::npos);
@@ -330,6 +341,69 @@ static void test_store(const std::string& pack) {
     CHECK(store.park(*rec, err) && store.make_resident(*rec, err) && call(1601, 50, 4));
 }
 
+// The experts a card gives up: layer 0's are 3 MB, layer 1's 5 MB, regions in 2 MB granules, 4 held each, one stays.
+static void test_take() {
+    constexpr size_t MB = 1u << 20;
+    auto up2 = [](int, size_t b) { return (b + 2 * MB - 1) / (2 * MB) * (2 * MB); };
+    const std::map<int, ::mm3::TakeLayer> held = {{0, {3 * MB, 12 * MB, 4, 1}}, {1, {5 * MB, 20 * MB, 4, 1}}};
+    std::vector<::mm3::ColdExpert> c;
+    for (int e = 0; e < 4; ++e) c.push_back({(uint32_t) (10 + e), 0, e}), c.push_back({(uint32_t) (20 + e), 1, e});
+    // more than may leave (3 x 5 MB + 3 x 3 MB, less the granules): all that may, not nothing
+    const ::mm3::Take all = ::mm3::pick_cold(c, held, 40 * MB, true, up2);
+    CHECK(all.go && all.freed == 8 * MB + 14 * MB && all.pick.at(0).size() == 3 && all.pick.at(1).size() == 3);
+    CHECK(!::mm3::pick_cold(c, held, 40 * MB, false, up2).go);   // (saguaro-mm3: all of it or none)
+    // enough: the coldest alone
+    const ::mm3::Take some = ::mm3::pick_cold(c, held, 6 * MB, true, up2);
+    CHECK(some.freed == 6 * MB && some.pick.at(0) == (std::vector<int>{0, 1}) && some.pick.count(1) == 0);
+    // an expert whose leaving frees no granule stays
+    const std::map<int, ::mm3::TakeLayer> thin = {{0, {MB / 2, 2 * MB, 4, 1}}};
+    const ::mm3::Take none = ::mm3::pick_cold({{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 0, 3}}, thin, MB, true, up2);
+    CHECK(!none.go && none.freed == 0 && none.pick.at(0).empty());
+    // (saguaro-mm3 trims nothing)
+    CHECK(::mm3::pick_cold({{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 0, 3}}, thin, MB, false, up2).pick.at(0).size() == 3);
+}
+
+// A bad layer behind good ones is found before any layer is written (Model::set_host_kv asks this first).
+static void test_host_kv_fault() {
+    uint8_t b[4];
+    uint16_t ic[1];
+    std::vector<::mm3::HostKv> v(3, ::mm3::HostKv{b, b, b, b, ic});
+    CHECK(::mm3::host_kv_fault(v.data(), v.size(), false, false).empty());
+    v[2].ks = nullptr;
+    CHECK(::mm3::host_kv_fault(v.data(), v.size(), false, false) == "layer 2 has no memory for its caches");
+    CHECK(::mm3::host_kv_fault(v.data(), v.size(), true, false).empty());   // (BF16 K has no scales)
+    v[2].ks = b;
+    v[1].split = 7;
+    CHECK(::mm3::host_kv_fault(v.data(), v.size(), false, false).find("layer 1 has no host rows below position 7") == 0);
+    v[1].hkc = v[1].hks = v[1].hvc = v[1].hvs = b;
+    CHECK(::mm3::host_kv_fault(v.data(), v.size(), false, false).empty());
+    CHECK(!::mm3::host_kv_fault(v.data(), v.size(), false, true).empty());   // (no BF16 window)
+}
+
+// Without a window no gather slots are booked; the attention's parts are booked at the knob's splits.
+static void test_booking(const std::string& pack) {
+    {   // the gather slots: none once the host has settled on no window
+        sm::ModelConfig c = config(pack, {0});
+        c.max_context = 65536;
+        auto read = [&](int64_t window) {
+            c.kv_window = window;
+            return fam::describe_family(c).placement->devices[0].read_bytes;
+        };
+        CHECK(read(-1) > 0 && read(32768) == read(-1) && read(0) == 0);
+    }
+    auto work = [&] { return fam::describe_family(config(pack, {0})).placement->devices[0].work_bytes; };
+    const uint64_t base = work();
+    setenv("SAGUARO_MM3_ATTN_SPLIT", "8", 1);
+    CHECK(base - work() == 8ull * 16 * 4 * 16 * 130 * 4);
+    setenv("SAGUARO_MM3_ATTN_SPLIT", "64", 1);
+    CHECK(work() == base);   // (at most the 16 blocks this pack keeps)
+    const std::string wide = write_pack(std::filesystem::path(pack).parent_path() / "wide", false, 64);
+    auto wide_work = [&] { return fam::describe_family(config(wide, {0})).placement->devices[0].work_bytes; };
+    const uint64_t w64 = wide_work();
+    unsetenv("SAGUARO_MM3_ATTN_SPLIT");
+    CHECK(w64 - wide_work() == 48ull * 16 * 4 * 16 * 130 * 4);
+}
+
 static void test_registry(const std::string& pack) {
     fam::register_mm3();
     const sm::Family* f = sm::find_family("mm3");
@@ -353,6 +427,9 @@ int main() {
     test_caches(pack);
     test_window(pack);
     test_store(pack);
+    test_take();
+    test_host_kv_fault();
+    test_booking(pack);
     test_registry(pack);
     std::filesystem::remove_all(dir);
     std::printf("mm3_spec_test: %d checks, %d failed\n", g_checks, g_failures);

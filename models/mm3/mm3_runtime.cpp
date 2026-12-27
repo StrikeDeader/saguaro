@@ -73,6 +73,8 @@ public:
         return {};
     }
 
+    // (the pool is pinned at the load and stays)
+    int64_t expert_ram_held() const override { return engine_ ? (int64_t) (engine_->stats().pinned_gb * (double) (1u << 30)) : -1; }
     int read_chunk() const override { return engine_ ? engine_->chunk() : 0; }
     void set_stop_flag(const std::atomic<bool>* flag) override { stop_ = flag; }
 

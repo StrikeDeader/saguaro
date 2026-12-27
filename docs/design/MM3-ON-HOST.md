@@ -50,12 +50,13 @@ Settings read from the environment until the host has keys for them: `SAGUARO_MM
 ## What the host lacks for this model
 
 1. (closed) **RAM for experts and for parked chats was promised twice**: `keep_bytes` was the whole `host_capacity` whatever the
-   family pinned. Now `Model::expert_ram()` says what the family holds after `bind()`, and the store gets the rest (`keep_room`).
-   The mm3 pool leaves room for the K/V host tier and for parking every row's state (at most a quarter of the host's room).
-   NemoChonk also holds experts in RAM and does not answer `expert_ram()` yet.
+   family pinned. Now `Placement::expert_ram_bytes` asks, the plan grants, `Model::expert_ram_held()` says what the family holds after `bind()`, and the store gets the rest (`chats_room`).
+   The grant leaves room for the K/V host tier and for parking the chats the plan guarantees.
+   NemoChonk reports its copies the same way.
 2. **A family's own settings** (chunk, staging, profile): `ModelConfig` has no place for them.
-3. **The window's use is not told to the family.** The gather slots (below) are booked for any context past 32K, also when the
-   whole context fits the cards: 279 MB a card at 262K.
+3. (closed) **`describe()` was not told whether the plan runs a window.** `ModelConfig::kv_window` says it: -1 while it is open (the
+   gather slots below are booked for any context past 32K, 276 MiB a card at 262K), then the family is described again with the
+   window settled, and without one the slots are neither booked nor allocated.
 4. **Per-chat slots.** A lone chat's next step may land in another sequence slot after a neighbour leaves; harmless, but it
    drops the graphs.
 

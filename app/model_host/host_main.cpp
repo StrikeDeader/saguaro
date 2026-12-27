@@ -647,9 +647,9 @@ void load_units(const Args& a, sm::ModelConfig& cfg, const sm::ModelSpec& spec, 
     f.stream = {0};
 }
 
-// The plan with the K/V window resolved.  Cards that are short keep some dense weights in host memory; if that is not
+// The plan with the K/V window resolved, a window still open in cfg.  Cards that are short keep some dense weights in host memory; if that is not
 // enough or not offered, the wide read's buffers go (cfg and spec follow): slower prompts, not a refusal.
-HostPlan fit_plan(Args& a, const sm::Family& fam, sm::ModelConfig& cfg, sm::ModelSpec& spec, int64_t ctx,
+HostPlan fit_plan_open(Args& a, const sm::Family& fam, sm::ModelConfig& cfg, sm::ModelSpec& spec, int64_t ctx,
                   mem::PartMemory& memory) {
     const int64_t window = a.kv_window;
     resolve_window(a, spec, ctx, memory);
@@ -684,6 +684,23 @@ HostPlan fit_plan(Args& a, const sm::Family& fam, sm::ModelConfig& cfg, sm::Mode
     cfg = narrow;
     spec = std::move(s);
     return without;
+}
+
+// ... and settled: the family is described again with the window known (ModelConfig::kv_window), since one that books
+// buffers for reading through a window needs none without it.  Nothing changes for a family that books the same.
+HostPlan fit_plan(Args& a, const sm::Family& fam, sm::ModelConfig& cfg, sm::ModelSpec& spec, int64_t ctx,
+                  mem::PartMemory& memory) {
+    HostPlan hp = fit_plan_open(a, fam, cfg, spec, ctx, memory);
+    cfg.kv_window = a.kv_window > 0 && a.kv_window < ctx ? a.kv_window : 0;
+    if (!hp.why.empty() || !hp.per_card || !spec.caps.kv_host_tier || cfg.host_units) return hp;
+    sm::ModelSpec s = described(fam, cfg);
+    if (!s.placement || s.placement->devices.size() != spec.placement->devices.size()) return hp;
+    bool same = true;
+    for (size_t i = 0; i < s.placement->devices.size(); ++i)
+        same &= s.placement->devices[i].read_bytes == spec.placement->devices[i].read_bytes;
+    if (same) return hp;
+    spec = std::move(s);
+    return host_plan(a, spec, ctx, memory);
 }
 
 wire::Value vint(int64_t i) {
@@ -1001,7 +1018,13 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     sc.part_dev = part_devices(spec, a.devices);
     if (memory->device_backed() && !memory->unified()) sc.card_floor = 128u << 20;
     // the conversations held in host RAM (parked + host tiers) within the plan's host room (F8)
-    if (hp.per_card && memory->device_backed() && mp.host_capacity > 0) sc.keep_bytes = chats_room(mp);
+    if (hp.per_card && memory->device_backed() && mp.host_capacity > 0) {
+        const int64_t held = model->expert_ram_held();
+        if (held >= 0 && mp.expert_ram_asked && (uint64_t) held > mp.expert_ram)
+            std::fprintf(stderr, "[host] the experts' copies hold %s of RAM, %s was planned\n", gib((uint64_t) held).c_str(),
+                         gib(mp.expert_ram).c_str());
+        sc.keep_bytes = chats_room(mp, held);
+    }
     if (const char* v = std::getenv("SAGUARO_HOST_RECENT_S"); v && v[0] == '1') {
         sc.recent_split = true;
         std::fprintf(stderr, "[host] SAGUARO_HOST_RECENT_S is on: a chat idle longer than %.0f s parks before "

@@ -2,11 +2,14 @@
 // placement (mm3_model.cu) and the model host's declaration (models/mm3) count by the same functions.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
+#include "mm3_env.hpp"
 #include "mm3_geo.hpp"
 #include "mm3_pack.hpp"
 
@@ -16,6 +19,12 @@ constexpr size_t kAlign = 256;
 inline size_t up(size_t n) { return (n + kAlign - 1) / kAlign * kAlign; }
 
 inline const std::string P = "language_model.model.";
+
+/// The runs a query's kept blocks are attended in (SAGUARO_MM3_ATTN_SPLIT, 16 by default; at most the kept blocks).
+inline int attn_splits_of(const Geo& g) {
+    const char* v = env("MM3_ATTN_SPLIT");
+    return std::min(v ? std::max(1, std::atoi(v)) : 16, g.topk);
+}
 
 /// The pack's format: a GGUF's (tools/mm3/pack_gguf.py), else EXL3.
 inline bool is_gguf(const Pack& pk) { return pk.str("format") == "gguf"; }

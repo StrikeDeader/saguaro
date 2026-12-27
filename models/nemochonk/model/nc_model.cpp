@@ -3054,6 +3054,8 @@ uint64_t NcModel::take_back(int dev, uint64_t bytes) {
     return took;
 }
 
+int64_t NcModel::expert_ram_held() const { return experts_ && !expert_tier_on() ? (int64_t) experts_->ram_bytes() : -1; }
+
 // the give-way table's rank 5 (expert_ram_tier): the RAM tier's copies leave, coldest first (NcExperts::give_ram;
 // the experts fall to the file tier, a read re-stages them).  The RAM tier is global - no card.  step_tails() first:
 // a step's lane reads the RAM tier's copies outside NcExperts' lock (host_rows), so none may be under way.

@@ -108,6 +108,9 @@ int main() {
         CHECK(app::chats_room(part.plan) + part.plan.expert_ram == part.plan.host_capacity, "%s: the chats get the rest", r.family);
         CHECK(part.plan.host_capacity + r.file == plan({r.family, r.cards, r.slots, r.slot_bytes, r.dense, r.asked, 0, r.whole, r.pinned},
                                                        vram, 1024 * G).plan.host_capacity, "%s: the read cache is taken once", r.family);
+        // what a family says it holds after the load replaces the grant
+        CHECK(app::chats_room(part.plan, (int64_t) want / 2) == part.plan.host_capacity - want / 2 &&
+                  app::chats_room(part.plan, 0) == part.plan.host_capacity, "%s: the figure held", r.family);
         // a small machine: what the chats' own state leaves, never more, and the two never overlap
         const Out tiny = plan(r, vram, 32 * G);
         uint64_t kv = tiny.plan.kv_pinned;

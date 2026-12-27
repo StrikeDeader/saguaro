@@ -540,6 +540,9 @@ public:
     // `bytes` back, coldest first (NemoChonk: NcExperts::give_ram - its experts fall to the file tier, a read
     // re-stages them).  The bytes freed.  The RAM tier is global (no card).  (0: the family has no RAM tier.)
     virtual uint64_t give_ram(uint64_t /*bytes*/) { return 0; }
+    // The RAM the experts' copies hold once bind() has returned, for a family whose copies stay as they are from then on
+    // (-1: they may still grow, or are not counted: all of ModelConfig::expert_ram_bytes is theirs).
+    virtual int64_t expert_ram_held() const { return -1; }
 };
 
 // ---- the family registry (ARCH 3's register_family; models/<family>/register.cpp) ------------------------
@@ -569,6 +572,7 @@ struct ModelConfig {
     std::vector<int64_t> cache_slots;
     std::vector<int64_t> stream_width;   // per cfg.devices entry: the stream stage's width the host booked (-1: the family's)
     std::string kv;               // the K/V format, one of Caps::kv_formats (empty: the family's default)
+    int64_t kv_window = -1;       // the K/V window's cells a chat (0: none; -1: not settled yet, one may be used)
     int64_t expert_ram_bytes = -1;   // what the plan granted of Placement::expert_ram_bytes (-1: none asked for, no plan)
     int64_t host_units = 0;       // the weight units kept in pinned host memory (Placement::host_units)
     int64_t host_units_loaded = 0;   // ... of them on the card from the load until the conversations need the room (give_way)

@@ -30,6 +30,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -1639,6 +1640,48 @@ struct PieceModel final : sm::Model {
     sm::vision::Tower* tower() override { return m->tower(); }
 };
 
+// Where the loop says a call's logits window lies: the memory it was allocated in, not the seat's (a family whose head
+// writes to host memory, Placement::logits_dev -1, runs on a device build too).
+struct WhereModel final : sm::Model {
+    std::unique_ptr<sm::Model> m = toy::make(sm::ModelConfig{});
+    std::set<saguaro::sample::Where> read, step;
+    sm::Status bind(const BindInput& in) override { return m->bind(in); }
+    sm::Status prefill(const sm::SeqView& r, std::span<const int32_t> c, sm::ReadCtx& x) override {
+        if (x.logits) read.insert(x.logits->where);
+        return m->prefill(r, c, x);
+    }
+    sm::Status decode(const sm::Step& s, sm::StepOut& o) override { return step.insert(o.logits.where), m->decode(s, o); }
+    sm::spec::ModelDrafter* drafter() override { return m->drafter(); }
+};
+
+void window_where_case(bool device, bool host_window) {
+    g_seat = device ? "device seat, the logits window's memory" : "host seat, the logits window's memory";
+    auto mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
+    const sm::ModelSpec spec = toy::describe(sm::ModelConfig{});
+    WhereModel model;
+    model.bind({});
+    conv::StoreConfig sc;
+    sc.initial_cells = 16;
+    sc.max_cells = toy::kContext;
+    sc.resident = 4, sc.keep = 64;
+    for (const sm::StatePart& p : spec.state) sc.part_dev.push_back(p.tiers == sm::Tier::host ? -1 : 0);
+    conv::Store store(spec, *mem, sc);
+    Rec ev;
+    sched::HostConfig hc;
+    hc.rows = 1, hc.max_draft = 0, hc.chunk = 16, hc.stuck_ms = 60, hc.retry_ms = 5;
+    const bool on_card = mem->device_backed() && !host_window;
+    hc.head_dev = on_card ? 0 : -1;
+    sched::HostLoop loop(model, spec, store, *mem, hc, ev);
+    sched::Submit sub;
+    sub.slot = 0, sub.prompt = prompt_of(1, 40), sub.max_new = 5, sub.params.greedy = true;
+    loop.submit(std::move(sub));
+    for (int i = 0; i < 100000 && !loop.idle(); ++i)
+        if (!loop.step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    using saguaro::sample::Where;
+    const std::set<Where> want{on_card ? Where::kDevice : Where::kHost};
+    CHECK(ev.s[0].finish == "length" && model.read == want && model.step == want);
+}
+
 void quit_between_pieces_case(bool device) {
     g_seat = device ? "device seat, quit between read pieces" : "host seat, quit between read pieces";
     auto mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
@@ -2206,6 +2249,7 @@ int main() {
     quit_between_pieces_case(true);
     quit_beside_read_case(false);
     quit_beside_read_case(true);
+    for (const bool d : {false, true}) window_where_case(d, false), window_where_case(d, true);
     cases(false);
     cases(true);
     beside_cases(false);

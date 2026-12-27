@@ -80,7 +80,7 @@ inline uint64_t expert_bytes(const Shape& s, int li) {
 
 // The gather slots a card (key blocks): a wide prompt read's buffer, none without wide_read.
 inline int gather_blocks(const ModelConfig& cfg, int64_t ctx, int blk) {
-    return cfg.wide_read && ctx > kGatherFrom ? (int) std::min<int64_t>(kGatherMost, (ctx + blk - 1) / blk) : 0;
+    return cfg.wide_read && cfg.kv_window != 0 && ctx > kGatherFrom ? (int) std::min<int64_t>(kGatherMost, (ctx + blk - 1) / blk) : 0;
 }
 inline uint64_t gather_bytes(const ::mm3::Geo& g, int blocks, int64_t ctx) {
     if (blocks <= 0) return 0;
@@ -101,7 +101,11 @@ inline uint64_t chunk_buffers(const Shape& s, int T, int64_t ctx) {
     uint64_t f = t * (5 * dim + 2 * heads + 2 * kvh + (uint64_t) (g.ix_heads + 1) * g.ix_dim + 2 * ffmax + g.n_exp + k + k * dim);
     f += t * g.ix_heads * (nblk + g.topk) + t * (1 + 3 * k);                      // (block scores, the kept blocks, ids)
     uint64_t b = f * 4 + t * (dim + heads) * 2 + std::max(t * k * g.ff, t * ffmax) * 2;
-    b += 16ull * 8 * (g.ff + dim) * 4 + 16ull * g.n_kv * 16 * 16 * 130 * 4;       // (a window's experts, its attention's parts)
+    b += 16ull * 8 * (g.ff + dim) * 4;                                            // (a window's experts)
+    if (const int sp = ::mm3::attn_splits_of(g); sp > 1) b += 16ull * g.n_kv * sp * 16 * 130 * 4;   // (its attention's parts)
+    // the small fixed ones: bounds, inv_dev, cpu_d, plan_d, turbo_d, win_plan_d, prof_d, a host-free layer's exp_tab
+    b += (uint64_t) (g.n_exp + 1 + g.n_rot / 2 + g.dim + 4) * 4 + 16 * 8 + 16 + (16 * 8 * (8 * 2 + 4 * 3) + 64);
+    b += (uint64_t) g.n_layers * g.n_exp * (4 + 8);
     if (s.gguf) b += 4ull * g.ix_heads * g.ix_dim * dim;                          // (an indexer projection in F32)
     return b;
 }
@@ -153,6 +157,8 @@ inline std::vector<Stage> stages_of(const Shape& s, const ModelConfig& cfg, int6
 inline std::string refusal_of(const ModelConfig& cfg) {
     if (cfg.parallel > kMaxRows)
         return "mm3: at most " + std::to_string(kMaxRows) + " conversations at once (--parallel " + std::to_string(cfg.parallel) + ")";
+    if (cfg.lookup || cfg.draft > 0)
+        return "mm3: drafts are not on the model host yet (" + (cfg.lookup ? std::string("prompt lookup") : "--draft " + std::to_string(cfg.draft)) + ")";
     if (cfg.tp > 1) return "mm3: tensor parallel is not on the model host yet";
     if (!cfg.layout.empty() && cfg.layout != "layer-split") return "mm3: no layout '" + cfg.layout + "' (layer-split)";
     if (::mm3::env("MM3_IC_STREAM") != nullptr) return "mm3: SAGUARO_MM3_IC_STREAM is not on the model host";

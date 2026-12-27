@@ -400,9 +400,9 @@ inline uint64_t cards_experts(const CacheFit& f) {
 }
 
 // The host RAM the conversations may take (parked chats and host tiers, F8): the host's room less what the experts were
-// granted. At least 1: 0 means no limit.
-inline uint64_t chats_room(const mem::PlanResult& r) {
-    const uint64_t experts = r.expert_ram_asked ? r.expert_ram : 0;
+// granted, or what they hold after the load where the family says it (Model::expert_ram_held). At least 1: 0 means no limit.
+inline uint64_t chats_room(const mem::PlanResult& r, int64_t held = -1) {
+    const uint64_t experts = held >= 0 ? (uint64_t) held : r.expert_ram_asked ? r.expert_ram : 0;
     return r.host_capacity > experts ? r.host_capacity - experts : 1;
 }
 

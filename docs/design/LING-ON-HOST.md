@@ -56,9 +56,9 @@ back but not the rows, hence the level beside the rows. A call that fails while 
 a call at 0 is taken then. The factor is context / 262,144, so the part's name carries the context: saves of another
 context setting are not loaded.
 
-**RAM.** `Placement::expert_ram_bytes` says what the experts take in RAM at most. The host books it, less 8 GiB or the
-guaranteed chats' host tier, whichever is more (`host_plan.hpp`, `expert_ram`), hands the figure to the family
-(`ModelConfig::expert_ram_bytes`) and lets the chats hold only the rest (`chat_ram`). Nothing is booked where every card
+**RAM.** `Placement::expert_ram_bytes` says what the experts take in RAM at most. The plan grants what the
+guaranteed chats' state leaves (`planner.hpp`, `grant_expert_ram`), hands the figure to the family
+(`ModelConfig::expert_ram_bytes`) and lets the chats hold only the rest (`chats_room`). Nothing is booked where every card
 keeps all of its experts at the full context. Ling fills it by whole blocks and reads the others from the drive.
 
 A card that must give way later starts one expert short in each block: the engine keeps RAM copies only for blocks that
@@ -73,7 +73,7 @@ pictures, a step wider than one token a row.
 | Here | There |
 |---|---|
 | `ModelConfig::expert_ram_bytes` | `RamOptions::budget` |
-| `expert_ram()` in `host_plan.hpp` | `expert_ram_budget()` with `headroom` 8 GiB |
+| `grant_expert_ram()` in `planner.hpp` | `expert_ram_budget()` |
 | `Layer`: file, offset and stride of gate / up / down, a blob aligned to 256 | `ExpertLayout`: three parts, `align` 256 |
 | `Layer::host_blobs`, by block | `RamStore`, by expert, hottest first |
 | `read_expert_blob` | `ExpertSource::acquire` |
