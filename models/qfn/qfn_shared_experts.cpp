@@ -123,7 +123,7 @@ bool SharedExperts::open(experts::ExpertLayout layout, const std::vector<Pair>& 
     const uint64_t rest = all - ro.budget, take = ro.budget + fo.cache_bytes,
                    left = strata::core::detail::host_available_memory(now) && now.available > take ? now.available - take : 0;
     const char* pages = std::getenv("SAGUARO_HOST_EXPERT_PAGES");
-    fo.keep_pages = pages != nullptr && std::atoi(pages) != 0 && !all_fit && rest <= left;
+    fo.keep_pages = (pages == nullptr || *pages == 0 || std::atoi(pages) != 0) && !all_fit && rest <= left;
     if (fo.keep_pages) fo.threads = 8;
     ro.pin_bytes = all_fit ? ro.budget : std::min(o.pin_bytes, ro.budget);
     if (!src_->open(ranked, fo, ro, err)) return false;
@@ -138,7 +138,7 @@ bool SharedExperts::open(experts::ExpertLayout layout, const std::vector<Pair>& 
                   src_->ram().pinned_bytes() / 1073741824.0);
     note_ = line;
     note_ += whole_ ? "none on the drive"
-                    : "the rest on the drive behind a cache of " + std::to_string(src_->files().bytes() >> 20) + " MiB" + (fo.keep_pages ? " and the page cache (SAGUARO_HOST_EXPERT_PAGES)" : "");
+                    : "the rest on the drive behind a cache of " + std::to_string(src_->files().bytes() >> 20) + " MiB" + (fo.keep_pages ? " and the page cache (SAGUARO_HOST_EXPERT_PAGES=0: off)" : "");
     if (!src_->ram().note().empty()) note_ += "; " + src_->ram().note();
     return true;
 }
