@@ -1511,6 +1511,9 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
         views[(size_t) i].conv = r.rec->id;
         views[(size_t) i].pos = (int64_t) r.rec->fed.size();
         views[(size_t) i].kv = store_.kv(*r.rec);
+        views[(size_t) i].turbo_drop = r.req.turbo_drop;
+        views[(size_t) i].turbo_skip = r.req.turbo_skip;
+        views[(size_t) i].turbo = r.req.turbo_drop != 0 || r.req.turbo_skip != 0;
         int32_t* row = tokens.data() + (size_t) i * (size_t) W;
         row[0] = r.pending;
         for (int c = 1; c < W; ++c)
