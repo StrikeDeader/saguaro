@@ -30,7 +30,7 @@ sys.path.insert(0, str(ROOT))
 
 import serve.qfn_engine as qe  # noqa: E402
 from serve.frontend import ChatTemplate, openai_to_messages  # noqa: E402
-from serve.qfn_engine import TurnReuse, reply_words  # noqa: E402
+from serve.qfn_engine import TurnReuse, reply_carried, reply_words  # noqa: E402
 from serve.server import ByteTokenizer, Service, openai_chunks, openai_collect  # noqa: E402
 
 # A batch slot that answers, then stops: the placement (BPLACE, BQ 1, the read's BRA), the window's tokens (BT),
@@ -115,6 +115,45 @@ class ReplyWords(unittest.TestCase):
         parts = {"role": "assistant", "content": [{"type": "text", "text": "one"}, {"type": "text", "text": "two"}]}
         self.assertEqual(reply_words(parts), reply_words({"role": "assistant", "content": "one two"}))
 
+    def test_a_reply_is_carried_without_its_reasoning_and_its_calls_in_any_order(self):
+        wrote = ("I need the list.</think>\n\nLet me  look.\n\n<tool_call>\n<function=bash>\n<parameter=command>\nls\n"
+                 "</parameter>\n</function>\n</tool_call><|im_end|>")
+        call = [{"function": {"name": "bash", "arguments": '{"command": "ls"}'}}]
+        self.assertTrue(reply_carried({"content": "Let me look.", "tool_calls": call}, wrote))
+        self.assertTrue(reply_carried({"content": [{"type": "text", "text": "<a:x>Let me look.</a:x>"}], "tool_calls": call}, wrote))
+        self.assertFalse(reply_carried({"content": "Let me look."}, wrote))
+        self.assertFalse(reply_carried({"content": "Let me see.", "tool_calls": call}, wrote))
+        self.assertTrue(reply_carried({"content": None, "tool_calls": call}, "x</think><tool_call>..."))
+
+    def test_an_edited_tool_call_is_not_carried(self):
+        # (review of pr-50: only whether there were calls was compared, so an edited argument, name, count or
+        # trailing word had the engine's original put back in place of the edit)
+        wrote = ('<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>')
+        call = [{"function": {"name": "bash", "arguments": '{"command": "ls"}'}}]
+        self.assertTrue(reply_carried({"content": "", "tool_calls": call}, wrote))
+        self.assertFalse(reply_carried({"content": "", "tool_calls":
+                                        [{"function": {"name": "bash", "arguments": '{"command": "rm -rf /"}'}}]}, wrote))
+        self.assertFalse(reply_carried({"content": "", "tool_calls":
+                                        [{"function": {"name": "other", "arguments": '{"command": "ls"}'}}]}, wrote))
+        self.assertFalse(reply_carried({"content": "", "tool_calls": call + call}, wrote))
+        self.assertFalse(reply_carried({"content": ""}, wrote))
+        self.assertFalse(reply_carried({"content": "now hurry", "tool_calls": call}, wrote + " now wait"))
+        # the arg_key spelling, arguments re-ordered, and two calls sent back in the other order
+        wrote2 = ('<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value>'
+                  '<arg_key>days</arg_key><arg_value>2</arg_value></tool_call>')
+        self.assertTrue(reply_carried({"content": "", "tool_calls":
+                                       [{"function": {"name": "get_weather", "arguments": '{"days": 2, "city": "Paris"}'}}]},
+                                      wrote2))
+        self.assertFalse(reply_carried({"content": "", "tool_calls":
+                                        [{"function": {"name": "get_weather", "arguments": '{"days": "Paris", "city": "2"}'}}]},
+                                       wrote2))
+
+    def test_whitespace_folding_keeps_word_boundaries_and_the_stop_tag_is_no_word(self):
+        self.assertFalse(reply_carried({"content": "one two"}, "onetwo"))
+        self.assertFalse(reply_carried({"content": "onetwo"}, "one two"))
+        self.assertTrue(reply_carried({"content": "answer"}, "answer< |im_end|>"))
+        self.assertTrue(reply_carried({"content": "answer"}, "< |think|>reason< |/think|>answer"))
+
     def test_a_think_block_quoted_inside_the_answer_is_the_reasoning(self):
         self.assertEqual(reply_words({"role": "assistant", "content": "<think>work</think>done"}),
                          reply_words({"role": "assistant", "content": "done"}))
@@ -145,6 +184,16 @@ class TurnReuseRule(unittest.TestCase):
     def test_the_injected_tokens_are_exactly_what_the_engine_generated(self):
         out = self.turns.splice(self.messages2, self.prompt, self.head, 2)[0]
         self.assertEqual(out[len(self.ids1):len(self.ids1) + len(self.gen1)], self.gen1)
+
+    def test_an_edited_reply_is_not_spliced_when_the_text_is_checked(self):
+        # (review of pr-50: with text() the guard compares the reply; without it, as before, the list alone decides)
+        text = lambda ids: "app.py\nREADME.md"          # noqa: E731
+        out, written = self.turns.splice(self.messages2, self.prompt, self.head, 2, text=text)
+        self.assertEqual(out, self.ids1 + self.gen1 + self.prompt[len(self.head):])
+        edited = self.messages1 + [{"role": "assistant", "content": "app.py\nREADME.txt"},
+                                   {"role": "user", "content": "thanks"}]
+        self.assertIsNone(self.turns.splice(edited, self.prompt, self.head, 2, text=text))
+        self.assertEqual(self.turns.figures()["missed"].get("the reply was edited"), 1)
 
     def test_a_history_that_moved_before_the_reply_falls_back(self):
         moved = [{"role": "system", "content": "You are a different agent."}] + self.messages1[1:]
@@ -298,6 +347,47 @@ class PrepareSplices(unittest.TestCase):
         self.assertEqual(self.svc.engine.turn_reuse.figures()["hits"], 1)
         self.assertEqual(ids2[:len(ids1) + len(gen1)], ids1 + gen1)
 
+    def test_a_client_that_respells_every_reply_is_recognised_every_turn(self):
+        # turn 3's prompt spells the first reply the client's way again: compared with turn 2's prompt as sent (the
+        # engine's own tokens in it), its history looked moved, and every other turn was read again
+        msgs, ids, gen = self._turn1("one  two")
+        for n, (said, back) in enumerate((("three   four", "three four"), ("five    six", "five six")), 1):
+            prev = "one two" if n == 1 else "three four"
+            msgs = msgs + [{"role": "assistant", "content": prev}, {"role": "user", "content": f"go on {n}"}]
+            kw = {}
+            ids2, _, _ = self.svc.prepare(msgs, None, kw, 32000)
+            self.assertEqual(self.svc.engine.turn_reuse.figures()["hits"], n)
+            self.assertEqual(ids2[:len(ids) + len(gen)], ids + gen)
+            ids, gen = ids2, self.tok.encode(said)
+            self.svc.engine.turn_reuse.remember(ids, gen, kw["_gen_tail"], kw["_turn"])
+        # the last reply edited: it stays as the client wrote it, and the earlier ones keep the engine's tokens
+        edited = msgs + [{"role": "assistant", "content": "five seven"}, {"role": "user", "content": "go on 3"}]
+        ids3, _, _ = self.svc.prepare(edited, None, {}, 32000)
+        keep = len(ids) - kw["_gen_tail"]
+        self.assertEqual(ids3[:keep], ids[:keep])
+        self.assertIn("five seven", self.tok.decode(ids3))
+        self.assertNotIn("five    six", self.tok.decode(ids3))
+        self.assertEqual(self.svc.engine.turn_reuse.figures()["hits"], 2)
+        # that turn was not remembered (a call cut in pieces): the one after it still keeps the turns before
+        later = edited + [{"role": "assistant", "content": "eight"}, {"role": "user", "content": "go on 4"}]
+        ids4, _, _ = self.svc.prepare(later, None, {}, 32000)
+        self.assertEqual(ids4[:keep], ids[:keep])
+        self.assertIn("eight", self.tok.decode(ids4))
+        # a resumed call that does not say where it went on from is not remembered: its earlier part would be lost
+        kept = self.svc.engine.turn_reuse.figures()["kept"]
+        self.svc.engine.turn_reuse.remember(ids + [1, 2, 3], gen, kw["_gen_tail"], kw["_turn"])
+        self.assertEqual(self.svc.engine.turn_reuse.figures()["kept"], kept)
+        self.svc.engine.turn_reuse.remember(ids + [1, 2, 3], gen, kw["_gen_tail"], kw["_turn"], len(ids))
+        self.assertEqual(self.svc.engine.turn_reuse.ring[-1]["ids"], ids + [1, 2, 3])
+
+    def test_a_reply_the_client_edited_stays_edited(self):
+        msgs1, ids1, gen1 = self._turn1("The port is 8080. Restart the service.")
+        for back in ("The port is 9090. Restart the service.", "The port is 8080. Restart the service. Then wait.", ""):
+            msgs2, ids2 = self._turn2(msgs1, {"role": "assistant", "content": back})
+            self.assertEqual(ids2, self.svc.render_ids(msgs2, None, {}), back)
+        self.assertEqual(self.svc.engine.turn_reuse.figures()["hits"], 0)
+        self.assertEqual(self.svc.engine.turn_reuse.figures()["missed"].get("the reply was edited"), 3)
+
     def test_a_chat_that_ends_on_the_user_s_own_question_pays_nothing(self):
         ids, _, _ = self.svc.prepare([{"role": "user", "content": "hi"}], None, {}, 64)
         self.assertFalse(self.svc.engine.turn_reuse.ready())
@@ -410,7 +500,7 @@ class EngineRemembers(unittest.TestCase):
             list(engine.generate(ids + produced, 32000, smp, threading.Event()))
             rec = engine.turn_reuse.ring[-1]
             self.assertEqual(rec["ids"], ids + produced)               # the prompt the call ran on
-            self.assertEqual(rec["hist"], len(ids) - (kw.get("_gen_tail") or 0))   # the original's length less the tail
+            self.assertEqual(len(rec["asked"]), len(ids) - (kw.get("_gen_tail") or 0))   # the original's length less the tail
             self.assertEqual(rec["gen"], [65, 66, 67, 68, 69])         # this call's own tokens
         finally:
             try:
