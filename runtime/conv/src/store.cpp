@@ -1396,9 +1396,11 @@ bool Store::make_resident(Record& r, std::string& err) {
     uint64_t n = 0;
     for (const auto& x : r.parked) n += x.size();
     r.parked.clear();
+    const double ms = ms_since(t0);
     ++stats_.restores;
     stats_.restore_bytes += n;
-    stats_.restore_ms += ms_since(t0);
+    stats_.restore_ms += ms;
+    if (ms >= 100) std::fprintf(stderr, "[host] conv: a chat of %zu tokens back onto the cards (%.0f MB, %.0f ms)\n", r.fed.size(), (double) n / 1e6, ms);
     return true;
 }
 
@@ -1550,6 +1552,8 @@ bool Store::service(size_t budget) {
                 r->tier = Tier::host;
                 r->dirty = false;   // (the file stays until a save replaces it)
                 ++stats_.loads;
+                std::fprintf(stderr, "[host] conv: a chat of %zu tokens read back from its file (%.0f MB, %.0f ms)\n", r->fed.size(),
+                             (double) r->fetch->bytes / 1e6, r->fetch->ms);
             } else {
                 r->fetch_err = r->fetch->err.empty() ? "conv: the file did not read" : r->fetch->err;
             }

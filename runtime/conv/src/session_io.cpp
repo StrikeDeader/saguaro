@@ -252,7 +252,9 @@ void SessionIo::reader() {
         bool ok = false;
         try {
             if (tap_) tap_(false);
+            const auto t0 = Clock::now();
             ok = f->read(f->err);
+            f->ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         } catch (const std::exception& e) {
             f->err = std::string("conv: ") + e.what();
         }
