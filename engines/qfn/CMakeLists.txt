@@ -85,6 +85,18 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/sample/include)
 if(WIN32)
   add_compile_definitions(NOMINMAX)
 endif()
+# saguaro-model also links the other engines' MMQ (another llama.cpp's, its mmq_args one pointer longer): the same names
+# there would be merged into one, so QFN's take names of their own
+function(_saguaro_qfn_mmq_names)
+  foreach(_t IN LISTS ARGN)
+    foreach(_n mul_mat_q_case mmq_args ggml_cuda_info ggml_cuda_error ggml_cuda_get_device ggml_backend_cuda_context
+               ggml_cuda_pool quantize_mmq_fp4_cuda quantize_mmq_q8_1_cuda quantize_row_q8_1_cuda
+               quantize_scatter_mmq_fp4_cuda quantize_scatter_mmq_q8_1_cuda)
+      target_compile_definitions(${_t} PRIVATE ${_n}=qfn_${_n})
+    endforeach()
+  endforeach()
+endfunction()
+
 # EXPERIMENTAL: the Intel Arc engine, the SYCL port in sycl/ (PR #423; icpx + oneMKL, docs/INTEL_ARC.md). It is its
 # own project that takes the unported sources from src/; with this on, nothing below is configured.
 option(SAGUARO_ENABLE_SYCL "EXPERIMENTAL: build the Intel Arc (SYCL) engine from sycl/ - docs/INTEL_ARC.md" OFF)
@@ -3236,14 +3248,7 @@ if(SAGUARO_NATIVE_EXPERTS)
     endif()
     target_link_libraries(strata_mmq_w4a4 PUBLIC ggml-base ${_strata_gpu_runtime_target})
     target_link_libraries(strata_mmq PRIVATE strata_mmq_w4a4)
-    # saguaro-model also links the other engines' MMQ (another llama.cpp's, its mmq_args one pointer longer): the same
-    # names there would be merged into one, so these take names of their own
-    foreach(_n mul_mat_q_case mmq_args ggml_cuda_info ggml_cuda_error ggml_cuda_get_device ggml_backend_cuda_context
-               ggml_cuda_pool quantize_mmq_fp4_cuda quantize_mmq_q8_1_cuda quantize_row_q8_1_cuda
-               quantize_scatter_mmq_fp4_cuda quantize_scatter_mmq_q8_1_cuda)
-      target_compile_definitions(strata_mmq PRIVATE ${_n}=qfn_${_n})
-      target_compile_definitions(strata_mmq_w4a4 PRIVATE ${_n}=qfn_${_n})
-    endforeach()
+    _saguaro_qfn_mmq_names(strata_mmq strata_mmq_w4a4)
     # SAGUARO_MMQ_TAB: the pointer-table copy of MMQ's scheduler mirrors mmq.cuh from mul_mat_q_process_tile through
     # mul_mat_q_case (struct mmq_args included).  A fingerprint of that text instead of a compile probe: nothing is
     # compiled at configure time, and a llama.cpp tree with another scheduler turns the feature off instead of
@@ -3570,6 +3575,7 @@ if(SAGUARO_NATIVE_EXPERTS)
     set_source_files_properties(src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu src/prefill/moe_f16_kq.cu
                                 PROPERTIES INCLUDE_DIRECTORIES "${SAGUARO_HIP_COMPAT_INCLUDE_DIR}")
     add_library(strata_mmq STATIC ${_strata_mmq_sources})
+    _saguaro_qfn_mmq_names(strata_mmq)
     target_include_directories(strata_mmq
       PRIVATE "${_strata_gg}/include" "${_strata_gg}/src" "${_strata_mmq}"
       PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
