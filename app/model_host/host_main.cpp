@@ -1218,7 +1218,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     hc.on_done = [&ram, &store, &m = *model, ex_pinned](int slot, int64_t tokens) {
         ram.family_holds(m.expert_ram_held(), ex_pinned);
         if (const std::string l = ram.line(store.host_bytes(), m.expert_cache_held(), store.memory().freed(-1)); !l.empty())
-            std::fprintf(stderr, "[host] RAM ledger: %s; slot %d at %lld tokens\n", l.c_str(), slot, (long long) tokens);
+            std::fprintf(stderr, "[host] host RAM ledger: %s; slot %d at %lld tokens\n", l.c_str(), slot, (long long) tokens);
     };
     if (book_as_used || budget->elastic.on)
         hc.on_quiet = [budget, mem = memory.get(), chats = hc.on_quiet] {
