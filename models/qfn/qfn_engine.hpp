@@ -322,6 +322,8 @@ public:
 
 private:
     int load_args(int argc, char** argv);   // 1a: arguments, settings, environment
+    int load_args_impl(int argc, char** argv);   // 1a as moved; load_args() wraps it: a host build catches the
+                                                 // missing-value throw and gives 2 to its caller
     int load_weights();   // 1b: the geometry, the pack, the stages' weights, the layer split (the old :3722-:5178)
     int load_sessions();   // 1c: the sessions, the batch slots, the drafters, the head (the old :5179-:6477)
     int load_tiers();   // 1d: the expert sources, the CPU pool, the expert cache (the old :6478-:7911)

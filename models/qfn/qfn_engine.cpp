@@ -423,6 +423,9 @@ struct SplitDrive {
 using detail::SplitDrive;
 
 namespace {
+// A flag with no value in a host build (SAGUARO_QFN_HOST_ENGINE): thrown by load_args_impl's next() and caught
+// by load_args(), which gives 2 to its caller - the standalone next() ends the process with 2 at the same line.
+struct MissingValue {};
 // AMD on Linux: copies carry a timestamp, kernels do not.  ROCm's runtime (7.1, rocvirtual.cpp ActiveSignal) reuses a
 // stream's signals only past ones it marked done, and a plain copy that finished before anyone waited on it is never
 // marked: from then on every command with a signal adds one for good (about 12 MB of RAM an answer).  A stamped copy
@@ -588,7 +591,7 @@ int QfnEngine::load(int argc, char** argv) {
     return 0;
 }
 
-int QfnEngine::load_args(int argc, char** argv) {
+int QfnEngine::load_args_impl(int argc, char** argv) {
     // ---- moved: the old :1869-:3721
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
@@ -718,7 +721,14 @@ int QfnEngine::load_args(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> const char* {
-            if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", what); std::exit(2); }
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "%s needs a value\n", what);
+#if defined(SAGUARO_QFN_HOST_ENGINE)
+                throw MissingValue{};
+#else
+                std::exit(2);
+#endif
+            }
             return argv[++i];
         };
         bool parsed = true;
@@ -1036,7 +1046,11 @@ int QfnEngine::load_args(int argc, char** argv) {
             o.draft = next("--draft");
             if (o.draft != "dflash2" && o.draft != "mtp" && o.draft != "dmtp") {
                 std::fprintf(stderr, "saguaro generate: --draft takes mtp, dflash2 or dmtp\n");
+#if defined(SAGUARO_QFN_HOST_ENGINE)
+                return 2;
+#else
                 std::exit(2);
+#endif
             }
         }
         else if (a == "--draft-model") o.draft_model = next("--draft-model");
@@ -2463,6 +2477,18 @@ int QfnEngine::load_args(int argc, char** argv) {
     state_.early_remote = early_remote;
     state_.args_done = true;   // a CLI mode (--help, --plan, --version ...) returned 0 above without setting it: main() exits
     return 0;
+}
+
+int QfnEngine::load_args(int argc, char** argv) {
+#if defined(SAGUARO_QFN_HOST_ENGINE)
+    try {
+        return load_args_impl(argc, argv);
+    } catch (const MissingValue&) {
+        return 2;   // (built into the host: the parse gives 2 to the caller - the standalone exits 2 at the same line)
+    }
+#else
+    return load_args_impl(argc, argv);
+#endif
 }
 
 // The steps below bind each local that outlives them to its LoadState member under its old name; many are only read

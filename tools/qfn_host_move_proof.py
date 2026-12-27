@@ -28,6 +28,35 @@ SEAMS = {
          "ahead of it\n"),
         ("    // seam S2 (unit 1a): the pcie_balance lambda stays in main(), whose locals it captures\n",
          "@3680-3687"),                                   # the old lines; they must stand in main() word for word
+        # (F2, qfn-u1-fixes-143: built into the host, a flag with no value throws MissingValue and load_args()
+        #  gives 2 to its caller instead of ending the process; the standalone next() still exits 2 here)
+        ("        auto next = [&](const char* what) -> const char* {\n"
+         "            if (i + 1 >= argc) {\n"
+         "                std::fprintf(stderr, \"%s needs a value\\n\", what);\n"
+         "#if defined(SAGUARO_QFN_HOST_ENGINE)\n"
+         "                throw MissingValue{};\n"
+         "#else\n"
+         "                std::exit(2);\n"
+         "#endif\n"
+         "            }\n"
+         "            return argv[++i];\n"
+         "        };\n",
+         "        auto next = [&](const char* what) -> const char* {\n"
+         "            if (i + 1 >= argc) { std::fprintf(stderr, \"%s needs a value\\n\", what); std::exit(2); }\n"
+         "            return argv[++i];\n"
+         "        };\n"),
+        ("            if (o.draft != \"dflash2\" && o.draft != \"mtp\" && o.draft != \"dmtp\") {\n"
+         "                std::fprintf(stderr, \"saguaro generate: --draft takes mtp, dflash2 or dmtp\\n\");\n"
+         "#if defined(SAGUARO_QFN_HOST_ENGINE)\n"
+         "                return 2;\n"
+         "#else\n"
+         "                std::exit(2);\n"
+         "#endif\n"
+         "            }\n",
+         "            if (o.draft != \"dflash2\" && o.draft != \"mtp\" && o.draft != \"dmtp\") {\n"
+         "                std::fprintf(stderr, \"saguaro generate: --draft takes mtp, dflash2 or dmtp\\n\");\n"
+         "                std::exit(2);\n"
+         "            }\n"),
     ],
     "load_weights": [
         ("    std::vector<float>& ple_emb_host = state_.ple_emb_host = "
@@ -106,7 +135,8 @@ def main() -> int:
     gen = gen_text.splitlines()
     bad = 0
     for step, (a, b) in STEPS.items():
-        s = next(i for i, l in enumerate(eng) if l.startswith(f"int QfnEngine::{step}("))
+        s = next(i for i, l in enumerate(eng) if l.startswith(f"int QfnEngine::{step}(")
+                 or l.startswith(f"int QfnEngine::{step}_impl("))   # (load_args: the moved span is in load_args_impl)
         first = next(i for i in range(s, len(eng)) if eng[i].startswith(FIRST))
         last = next(i for i in range(first, len(eng)) if eng[i].startswith(LAST))
         text = "\n".join(eng[first + 1:last]) + "\n"
