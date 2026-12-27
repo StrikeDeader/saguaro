@@ -1,7 +1,8 @@
 // models/qfn/qfn_read.cpp - see qfn_read.hpp.
 #include "qfn_read.hpp"
 
-#include "saguaro_qfn/core/on_device.hpp"
+#include "saguaro_qfn/core/capture_lock.hpp"   // device_sync
+#include "saguaro_qfn//core/on_device.hpp"
 #include "saguaro_qfn/core/progress.hpp"
 #include "saguaro_qfn/platform/aux_cpus.hpp"
 #include "saguaro_qfn/program/batch_read.hpp"

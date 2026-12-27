@@ -51,7 +51,7 @@ bool split_handoffs(const std::vector<int>& dev, size_t bytes, bool p2p, bool ov
 
 /// Stage `st` (>= 1): its verifier's init (after set_stage) and its lines of `d`.
 bool split_stage_init(int st, GpuStage& gs, const strata::core::ModelGeometry& g, const std::vector<int32_t>& host_res,
-                      const uint8_t* blob, strata::core::RemoteExpertOpt* remote, bool batch, size_t graph_limit, int max_t,
+                      int64_t blob, strata::core::RemoteExpertOpt* remote, bool batch, size_t graph_limit, int max_t,
                       SplitDrive& d, std::string& err);
 
 /// SAGUARO_STAGE_SERVE: a thread a stage serves its windows' doorbells, on the cores of its card's node.

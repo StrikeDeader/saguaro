@@ -1,5 +1,6 @@
 // models/qfn/qfn_split.cpp - see qfn_split.hpp.  The bodies are generate.cpp's, moved.
-#include "saguaro_qfn/core/mem_route.hpp"
+#include "saguaro_qfn/core/on_device.hpp"
+#include "saguaro_qfn//core/mem_route.hpp"
 #include "qfn_split.hpp"
 
 #include "saguaro_qfn/core/device.hpp"
@@ -225,7 +226,7 @@ bool split_handoffs(const std::vector<int>& dev, size_t bytes, bool p2p, bool ov
 }
 
 bool split_stage_init(int st, GpuStage& gs, const strata::core::ModelGeometry& g, const std::vector<int32_t>& host_res,
-                      const uint8_t* blob, strata::core::RemoteExpertOpt* remote, bool batch, size_t graph_limit, int max_t,
+                      int64_t blob, strata::core::RemoteExpertOpt* remote, bool batch, size_t graph_limit, int max_t,
                       SplitDrive& d, std::string& err) {
     const strata::core::OnDevice on(gs.dev);
     strata::core::VerifyHits vs;
