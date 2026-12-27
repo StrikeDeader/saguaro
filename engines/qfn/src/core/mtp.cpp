@@ -1596,7 +1596,8 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
         if (graph) cudaGraphDestroy(graph);
         return false;
     }
-    if (ce != cudaSuccess || cudaGraphInstantiate(&exec, graph, 0) != cudaSuccess) {
+    const auto made = [&] { return strata::core::raw_wait::graph_instantiate(&exec, graph, 0); };
+    if (ce != cudaSuccess || strata::core::raw_wait::in_the_gap("cudaGraphInstantiate", made) != cudaSuccess) {
         if (graph) cudaGraphDestroy(graph);
         err = std::string("mtp: ") + what + " capture: " + cudaGetErrorString(ce);
         return false;

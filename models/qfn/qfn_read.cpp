@@ -2,6 +2,7 @@
 #include "qfn_read.hpp"
 #include "card_room.hpp"
 
+#include "saguaro/platform/fatal_trace.hpp"
 #include "saguaro_qfn/core/capture_lock.hpp"
 #include "saguaro_qfn/core/on_device.hpp"
 #include "saguaro_qfn/core/progress.hpp"
@@ -26,6 +27,12 @@ using strata::core::OnDevice;
 using strata::core::SessionState;
 
 ReadPath::ReadPath(LoadState& st) : prompt(st), st_(st) {}
+
+void ReadPath::print_stack() {
+#if defined(__linux__)
+    if (thr_.joinable()) maya::platform::print_stack_of(thr_.native_handle(), "saguaro: the read's thread's stack:\n");
+#endif
+}
 
 ReadPath::~ReadPath() {
     if (thr_.joinable()) thr_.join();
@@ -386,6 +393,7 @@ Status ReadPath::begin(const SeqView& row, std::span<const int32_t> chunk, ReadC
     thr_err_.clear();
     thr_ = std::thread([this] {
         own_cpus();
+        const strata::core::ReadMark reading;
         try {
             const OnDevice on(st_.primary_device);
             ok_ = run(thr_err_);
@@ -465,6 +473,7 @@ Status ReadPath::begin(std::span<Model::ReadPart> parts) {
     if (!by_reach.empty())
         thr_ = std::thread([this] {
             own_cpus();
+            const strata::core::ReadMark reading;
             const OnDevice on(st_.primary_device);
             try {
                 run_shared();

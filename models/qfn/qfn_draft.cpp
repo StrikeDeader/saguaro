@@ -24,6 +24,8 @@
 #include <vector>
 #include <utility>
 
+#include "saguaro_qfn/core/guarded_waits.hpp"   // last: from here on a whole-device wait is checked
+
 namespace saguaro::model::qfn {
 
 using strata::core::MtpDrafter;

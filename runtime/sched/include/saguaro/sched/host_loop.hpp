@@ -439,6 +439,7 @@ private:
     std::atomic<bool> busy_{false};
     std::atomic<int64_t> allow_until_ms_{0};
     std::atomic<const char*> at_{"the loop"};
+    std::thread::native_handle_type thread_{};   // the loop's own (run())
     [[noreturn]] void stalled();
     std::atomic<bool> stop_{false};   // the model's stop flag: quit() sets it, or the cancel of the chat being read; prefill pieces see it
     mutable std::mutex mu_;

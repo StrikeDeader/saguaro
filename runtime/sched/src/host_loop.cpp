@@ -5,6 +5,7 @@
 #include "saguaro/conv/slot_grid.hpp"
 #include "saguaro/sched/displace.hpp"
 
+#include "saguaro/platform/fatal_trace.hpp"
 #include "saguaro/platform/host_ram.hpp"   // (gl-pictures-141 step 5) the host's available RAM: the park's room
 
 #include <algorithm>
@@ -304,6 +305,9 @@ void HostLoop::stalled() {
     std::fprintf(stderr, "saguaro host: no progress for %lld s during a request (in %s) - stopping the engine so the server "
                          "starts it again (issue #29)\n", (long long) (cfg_.watchdog_ms / 1000), at_.load());
     std::fflush(stderr);
+#if defined(__linux__)
+    maya::platform::print_stack_of(thread_, "saguaro: the host thread's stack:\n");   // (before the waits are let go: then it moves on)
+#endif
     m_.stalled();
     std::fflush(stderr);
     std::abort();
@@ -319,6 +323,9 @@ void HostLoop::run() {
                      (unsigned long long) (tower_->peak_bytes() >> 20));
     }
     std::unique_ptr<Watchdog> dog;
+#if defined(__linux__)
+    thread_ = pthread_self();
+#endif
     if (cfg_.watchdog_ms > 0)
         dog = std::make_unique<Watchdog>(Watchdog::Config{
             cfg_.watchdog_ms, cfg_.watchdog_io_ms,

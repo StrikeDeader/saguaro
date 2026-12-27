@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <execinfo.h>
 #include <initializer_list>
+#include <pthread.h>
 #include <unistd.h>
 
 namespace maya::platform {
@@ -33,6 +34,19 @@ inline void saguaro_fatal_trace(int sig) {
 
 inline void install_fatal_trace() {
     for (int sig : {SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL}) std::signal(sig, saguaro_fatal_trace);
+}
+
+// The stack of one other thread, printed by that thread itself: where a hang is.
+inline const char* stack_title = "";
+inline void print_stack_of(pthread_t t, const char* title) {
+    stack_title = title;
+    std::signal(SIGUSR2, [](int) {
+        void* f[64];
+        const int n = backtrace(f, 64);
+        (void) !write(2, stack_title, __builtin_strlen(stack_title));
+        backtrace_symbols_fd(f, n, 2);
+    });
+    if (pthread_kill(t, SIGUSR2) == 0) usleep(500000);
 }
 
 }  // namespace maya::platform

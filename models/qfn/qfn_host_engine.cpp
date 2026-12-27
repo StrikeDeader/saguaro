@@ -206,6 +206,7 @@ public:
     }
     void on_host() {
         host_thread_ = std::this_thread::get_id();   // the VRAM relief answers this thread
+        strata::core::device_gate().store(true);
         strata::core::set_window_server();   // another thread's whole-device wait takes the gap between two windows
     }
     // Every window under way on every stage has landed; the lanes keep their results.  (A failed one is its step's to tell.)
@@ -217,6 +218,9 @@ public:
 
     int64_t progress() const override { return (int64_t) strata::core::progress().beats.load(); }
     void stalled() override {
+        const char* at = strata::core::blocking_call().load();
+        std::fprintf(stderr, "saguaro qfn: the blocking device call under way: %s\n", at != nullptr ? at : "none of the gate's");
+        if (read_) read_->print_stack();
         strata::obs::stall_report(stderr, strata::core::progress().ticks.load());
         strata::core::release_gpu_waits(stderr);   // #267: no spin kernel outlives the process
         std::fflush(stderr);

@@ -58,6 +58,7 @@ public:
     bool landed();                                     // on the host's thread: the last tokens go into the windows meanwhile
     Status finish();
     bool reading() const { return busy_; }
+    void print_stack();   // the read's thread's, for the watchdog
     void cut_short() { cut_.store(true, std::memory_order_release); }   // the read under way ends at its next chunk
     // The last window's last-layer rows of a seat (StepPipe::residuals), for on_rows after a window.
     std::function<const float*(int seat)> window_rows;
