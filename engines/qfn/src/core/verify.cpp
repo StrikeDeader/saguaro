@@ -4896,6 +4896,17 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
     return true;
 }
 
+bool Verifier::free_graphs(uint64_t room, size_t keep, const std::vector<int>& but, int& freed, std::string& err) {
+    for (bool evicted = true; evicted && exec_bm_.size() > keep;) {
+        size_t fb = 0, tb = 0;
+        if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); break; }
+        if (fb >= room) break;
+        if (!evict_batch_graph(but, evicted, err)) return false;
+        freed += evicted;
+    }
+    return true;
+}
+
 bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     evicted = false;
     if (no_window_eviction_ || keep_t < 1) return true;
@@ -4928,8 +4939,9 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     // #997: every layout of active slots keeps its own graph pair (20-30 MiB each on an L40S), and with an expert cache
     // sized to the reserve the next window graph - a batch layout or a one-request window captured on first use - can
     // find no VRAM left: free the least recently used layouts until it fits (they are captured again when needed)
-    cudaError_t ie = cudaGraphInstantiate(&ex, graph, 0);
     int freed = 0;
+    if (graph_room_ > 0 && !free_graphs(graph_room_, 4, key, freed, err)) return false;
+    cudaError_t ie = cudaGraphInstantiate(&ex, graph, 0);
     for (bool evicted = true; ie == cudaErrorMemoryAllocation && evicted;) {
         (void) cudaGetLastError();
         if (!evict_batch_graph(key, evicted, err)) return false;

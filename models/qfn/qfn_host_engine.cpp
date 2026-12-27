@@ -2,6 +2,7 @@
 // (qfn_state.hpp), the batch windows over one card or a layer split (qfn_step.hpp, qfn_split.hpp), the adaptive expert
 // tier around them (qfn_tier.hpp).
 #include "qfn_host_engine.hpp"
+#include "card_room.hpp"
 
 #include "qfn_engine.hpp"
 #include "qfn_tier.hpp"
@@ -27,10 +28,12 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <thread>
 
 namespace saguaro::model::qfn {
 
@@ -152,14 +155,32 @@ public:
         if (!draft_init(err) || !read_init(err)) return false;
         pipe_.step_begins = [this](std::string& e) {
             read_->step_begins();
-            return read_->step_due(e);
+            if (!read_->step_due(e)) return false;
+            vram_floor();
+            return true;
         };
+        // An allocation the card refused (a window graph, the drafter's records) asks the expert cache for its room.
+        if (engine_.state().host_vmm) {
+            strata::core::set_vram_relief([this](int dev, uint64_t bytes) -> uint64_t {
+                if (std::this_thread::get_id() != host_thread_) return 0;
+                if (!pipe_.pumping()) return give_way(dev, bytes);
+                // (inside a launch: only what needs no wait for a window or a read)
+                if (!pipe_.none_runs() || (read_ && read_->reading()) || (tier_ && !tier_->quiesce())) return 0;
+                return experts_->give_way(dev, bytes);
+            });
+            relief_ = true;
+        }
         return true;
     }
 
     int lanes() const override { return pipe_.lanes(); }
-    bool reserve(const StepShape& largest, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.reserve(largest, err); }
-    bool begin(int lane, const Step& step, StepOut& out, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.begin(lane, step, out, err); }
+    bool reserve(const StepShape& largest, std::string& err) override {
+        const strata::core::OnDevice on_main(main_);
+        StepShape most = largest;   // (wider windows are a lone chat's: they fit where two chats' do)
+        if (drafts_) most.width = std::min(most.width, 1 + drafts_->max_drafts_beside());
+        return pipe_.reserve(most, err);
+    }
+    bool begin(int lane, const Step& step, StepOut& out, std::string& err) override { const strata::core::OnDevice on_main(main_); host_thread_ = std::this_thread::get_id(); return pipe_.begin(lane, step, out, err); }
     bool landed(int lane) override { const strata::core::OnDevice on_main(main_); return pipe_.landed(lane); }
     bool finish(int lane, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.finish(lane, err); }
     bool keep(int lane, std::span<const int> cells, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.keep(lane, cells, err); }
@@ -171,6 +192,7 @@ public:
     }
     void read_beside(bool on) { pipe_.read_beside(on); }   // the doorbells are served while a read has this thread's place
 
+    void side_thread() override { own_cpus(); }
     int64_t read_chunk() const override { return read_ ? read_->chunk() : 0; }
     bool reads_beside() const override { return read_ && read_->beside(); }
     Status read(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override {
@@ -214,6 +236,7 @@ public:
         LoadState& st = engine_.state();
         int dev = 0;
         if (!seats_.fit_window(out, std::max(end, row.pos), dev) &&
+            ((free_graphs(dev), !seats_.fit_window(out, std::max(end, row.pos), dev))) &&
             ((give_way(dev, 256ull << 20), !seats_.fit_window(out, std::max(end, row.pos), dev))))
             return fail(err, "no VRAM is left on card " + std::to_string(dev) + " for the conversation's window (out of memory)");
         if (total > 0) seats_.drop_pictures(out, row.pos);
@@ -293,7 +316,11 @@ public:
 
     void expert_plan(const ExpertPlan& p) override { expert_plan_ = p; }
     uint64_t give_way(int dev, uint64_t bytes) override { const strata::core::OnDevice on_main(main_); return experts_ && still() ? experts_->give_way(dev, bytes) : 0; }
-    uint64_t take_back(int dev, uint64_t bytes) override { const strata::core::OnDevice on_main(main_); return experts_ && still() ? experts_->take_back(dev, bytes) : 0; }
+    bool gives_chunks() const override {
+        const char* v = std::getenv("SAGUARO_QFN_GIVE_WAY");
+        return (v == nullptr || std::atoi(v) != 0) && strata::core::vmm_available(main_);
+    }
+    uint64_t take_back(int dev, uint64_t bytes) override { const strata::core::OnDevice on_main(main_); return experts_ && still() ? experts_->take_back(dev, std::min(bytes, above_floor(dev))) : 0; }
     uint64_t give_ram(uint64_t bytes) override { const strata::core::OnDevice on_main(main_); return experts_ && still() ? experts_->give_ram(bytes) : 0; }
     int64_t expert_ram_held() const override { return experts_ ? experts_->ram_held() : -1; }
     void quiet() override {
@@ -308,6 +335,7 @@ public:
     }
 
     ~Engine() override {
+        if (relief_) strata::core::set_vram_relief(nullptr);
         (void) cudaSetDevice(main_);   // (the parts below go with it current)
         if (tier_) tier_->save_profile("exit");
     }
@@ -343,12 +371,93 @@ private:
         return ok || fail(err, "the pictures' positions could not be written to the card");
     }
 
+    // Before a read: what its launches need beside the buffers (one the card refuses ends the engine).
+    bool card_room(std::string& err) {
+        LoadState& st = engine_.state();
+        for (size_t k = 0; k <= st.stages.size(); ++k) {
+            const int dev = k == 0 ? st.primary_device : st.stages[k - 1]->dev;
+            const strata::core::OnDevice on(dev);
+            uint64_t had = 0, has = 0;
+            const bool ok = make_card_room(dev, kCardRoom, [] { return (uint64_t) strata::core::device_free_bytes(); },
+                                           [&] { free_graphs(dev); }, [&](uint64_t n) { (void) give_way(dev, n); }, had, has, err);
+            if (has != had && has < kCardRoom)
+                std::fprintf(stderr, "[host] QFN: CUDA%d had %zu MiB free, now %zu MiB\n", dev, (size_t) (had >> 20), (size_t) (has >> 20));
+            if (!ok) return false;
+        }
+        return true;
+    }
+    static constexpr uint64_t kCardRoom = StepPipe::kCardRoom;
+    void free_graphs(int dev) {
+        for (size_t k = 0; k <= engine_.state().stages.size(); ++k) {
+            strata::core::Verifier& v = stage_ver(k);
+            if (v.device() != dev || v.batch_layouts() == 0) continue;
+            (void) pipe_.drain();   // (a window under way may need this thread)
+            const strata::core::OnDevice on(dev);
+            int n = 0;
+            std::string e;
+            if (!v.free_graphs(kCardRoom, 0, {}, n, e)) std::fprintf(stderr, "[host] QFN: %s\n", e.c_str());
+            if (n > 0) std::fprintf(stderr, "[host] QFN: CUDA%d was short of VRAM: %d window graphs freed\n", dev, n);
+        }
+    }
+
     // Nothing reads or moves an expert: the steps have landed, a read's part has ended, the tier's copies are in.
     bool still() {
         std::string e;
         if (!land_steps(e)) return false;
         while (read_ && !read_->landed()) strata::exec::spin_pause();
         return !tier_ || tier_->quiesce();
+    }
+
+    // SAGUARO_VRAM_FLOOR_MIB (160; 0: off), generate.cpp's: what a card keeps free for allocations outside the plan (window
+    // graphs, the drafter's records, cuBLAS), plus the row layouts not captured yet (SAGUARO_BATCH_GRAPH_MIB a pair until
+    // measured), at most SAGUARO_VRAM_FLOOR_MAX_MIB (1024).
+    static int64_t env_mib(const char* k, int64_t dflt) {
+        const char* v = std::getenv(k);
+        return v != nullptr ? std::max(0ll, std::atoll(v)) : dflt;
+    }
+    int64_t floor_of(size_t k) {
+        static const int64_t least = env_mib("SAGUARO_VRAM_FLOOR_MIB", 160), pair = env_mib("SAGUARO_BATCH_GRAPH_MIB", 16),
+                             most = env_mib("SAGUARO_VRAM_FLOOR_MAX_MIB", 1024);
+        if (least <= 0) return 0;
+        const strata::core::Verifier& v = stage_ver(k);
+        const size_t lim = v.batch_graph_limit(), held = v.batch_layouts();
+        const int64_t one = v.batch_graph_bytes() > 0 ? (int64_t) v.batch_graph_bytes() : pair << 20;
+        return std::min((least << 20) + (lim > held ? (int64_t) (lim - held) * one : 0), std::max(least, most) << 20);
+    }
+    int64_t free_on(int dev) {
+        const strata::core::OnDevice on(dev);
+        size_t f = 0, n = 0;
+        if (cudaMemGetInfo(&f, &n) == cudaSuccess) return (int64_t) f;
+        (void) cudaGetLastError();
+        return -1;
+    }
+    int stage_dev(size_t k) { return k == 0 ? engine_.state().primary_device : engine_.state().stages[k - 1]->dev; }
+    uint64_t above_floor(int dev) {   // (what the cache takes back never goes below it: 64 MiB apart)
+        for (size_t k = 0; k <= engine_.state().stages.size(); ++k)
+            if (stage_dev(k) == dev) {
+                const int64_t f = free_on(dev), least = floor_of(k);
+                return f < 0 || least == 0 ? ~0ull : (uint64_t) std::max<int64_t>(0, f - least - (64ll << 20));
+            }
+        return ~0ull;
+    }
+    // Looked at once a second, at a step's start; beside a read only a card that has nearly nothing left waits for its part.
+    void vram_floor() {
+        LoadState& st = engine_.state();
+        if (!experts_ || !st.host_vmm) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - floor_seen_ < std::chrono::seconds(1)) return;
+        floor_seen_ = now;
+        for (size_t k = 0; k <= st.stages.size(); ++k) {
+            const int dev = stage_dev(k);
+            const int64_t f = free_on(dev), least = floor_of(k);
+            if (f < 0 || f >= least || (read_ && read_->reading() && f >= (64ll << 20))) continue;
+            const uint64_t got = give_way(dev, (uint64_t) (least - f));
+            if (got > 0 || !floor_said_)
+                std::fprintf(stderr, "[host] QFN: CUDA%d: %lld MiB free, below its floor of %lld MiB (SAGUARO_VRAM_FLOOR_MIB): the "
+                                     "expert cache gave %llu MiB\n", dev, (long long) (f >> 20), (long long) (least >> 20),
+                             (unsigned long long) (got >> 20));
+            floor_said_ = true;
+        }
     }
 
     strata::core::Verifier& stage_ver(size_t i) { return i == 0 ? ver_ : engine_.state().stages[i - 1]->ver; }
@@ -365,6 +474,16 @@ private:
                                return hold(row, row.pos, 0, at, e) ? at.seat : -1;
                            }, err))
             return false;
+        drafts_->reading = [this] { return read_ && read_->reading(); };
+        drafts_->captures = [this] {
+            uint64_t n = 0;
+            for (size_t k = 0; k <= engine_.state().stages.size(); ++k) n += stage_ver(k).batch_captures();
+            return n;
+        };
+        drafts_->meanwhile = [this] {
+            const strata::core::OnDevice on_main(main_);
+            (void) pipe_.turn();
+        };
         pipe_.kept = [this](const SeqView& row, int seat, std::span<const int32_t> tokens) {
             if (!draft_err_.empty()) return;
             if (!drafts_->window_ran(seat, row, pipe_.residuals(seat), tokens, pipe_.copies(), draft_err_)) {
@@ -398,6 +517,7 @@ private:
             };
         }
         r.land_steps = [this](std::string& e) { return land_steps(e); };
+        r.room = [this](std::string& e) { return card_room(e); };
         r.quiet_experts = [this](std::string& e) { return !tier_ || tier_->quiesce() || fail(e, "an adaptive refill failed"); };
         r.res_upload = [this] {
             if (tier_) (void) tier_->tier.res_upload();
@@ -528,6 +648,9 @@ private:
     bool long_rows_ = false;           // the YaRN rows hold memory
     std::vector<uint64_t> rope_key_;   // a seat: the pictures its slot's positions were set from
     std::vector<const float*> pic_rows_;
+    std::thread::id host_thread_;      // the one the steps are called from
+    bool relief_ = false, floor_said_ = false;
+    std::chrono::steady_clock::time_point floor_seen_{};
     int64_t table_reach_ = 0;          // the prompt path's table differs from plain text below it
     std::unique_ptr<TurboState> turbo_;
     std::unique_ptr<TierLoop> tier_;   // after the window it reads

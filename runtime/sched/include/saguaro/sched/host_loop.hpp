@@ -55,6 +55,7 @@ struct HostConfig {
     int lanes = 0;           // steps under way at once, at most the model's lanes() (0: those)
     int group_min = 4;       // ... each with this many chats at least: on two T4 pairs one step over 6 chats beats two over 3
                              // (103 against 95 tok/s); at 4 and at 8 chats both ways are level
+    double gather_ms = 0;    // after a request is placed, wait this long for the next: the server sends it once it has the answer
     bool keep_lanes = false; // a chat decodes in one lane, the lanes level within one chat (QFN's slot groups and
                              // SAGUARO_REGROUP); group_min is then 1
     int chunk = 512;         // prompt tokens a prefill call
@@ -421,6 +422,7 @@ private:
     std::atomic<bool> stop_{false};   // the model's stop flag: quit() sets it, or the cancel of the chat being read; prefill pieces see it
     mutable std::mutex mu_;
     std::atomic<bool> yield_{false};  // a request came while a read was under way (ReadCtx::yield)
+    std::atomic<bool> news_{false};   // in_submit_ holds a request
     std::vector<int> read_slots_;     // the slots whose read is under way
     std::condition_variable cv_;
     std::vector<Submit> in_submit_;

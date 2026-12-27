@@ -63,9 +63,21 @@ bool ReadPath::init(std::string& err) {
     strata::kernels::PleTable::set_gather_piece(gp != nullptr ? (size_t) std::max(0, std::atoi(gp)) : 512);
     if (!prompt.sp.reserve_uploads(prompt.sp.chunk()))
         std::fprintf(stderr, "[host] QFN: the prompt path's pinned upload slots could not be reserved (they grow at first use)\n");
+    auto num = [](const char* k, int64_t d) { const char* v = std::getenv(k); return v != nullptr ? std::max(0ll, std::atoll(v)) : d; };
+    loan_chunk_ = num("SAGUARO_SLOT_ADMIT_CHUNK", 0);
+    decode_turns_ = num("SAGUARO_BATCH_READS_DECODE_WINDOWS", 2) > 0;
+    yield_chunk_ = num("SAGUARO_READ_YIELD", 0) != 0 ? num("SAGUARO_READ_YIELD_CHUNK", 2048) : 0;
     std::fprintf(stderr, "[host] QFN: prompts are read in chunks of up to %lld tokens%s%s\n", (long long) prompt.sp.chunk(),
                  serial_ != nullptr ? ", the answers waiting for each read: " : ", beside the answers", serial_ != nullptr ? serial_ : "");
     return true;
+}
+
+// generate.cpp's piece: SAGUARO_READ_YIELD_CHUNK at most, beside answers beside_chunk's (512 tokens, about a second).
+int64_t ReadPath::turn_chunk() const {
+    const int64_t whole = loan_chunk_ > 0 ? std::min(prompt.sp.chunk(), loan_chunk_) : prompt.sp.chunk();
+    if (yield_chunk_ <= 0) return whole;
+    const int64_t c = std::min(whole, yield_chunk_);
+    return share_ >= 0 ? strata::program::beside_chunk(c, 0.0) : c;
 }
 
 // A layer split overlaps the chunks of one run over its stages: several at once (SAGUARO_BATCH_YIELD_CHUNKS' 8).
@@ -75,10 +87,11 @@ void ReadPath::step_begins() {
     step_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
 }
 
-// A loan is kept from one chunk of a read to its next; when none came for a while its read is gone.
+// A loan is kept from one chunk of a read to its next; when none came for a while its read is gone
+// (two chunks' time only where the answers wait for the reads: a call beside them can hold a whole prompt).
 bool ReadPath::step_due(std::string& err) {
     if (!lent_ || busy_) return true;
-    if (std::chrono::duration<double, std::milli>(Clock::now() - loan_at_).count() < 500.0 + 2.0 * chunk_ms_) return true;
+    if (std::chrono::duration<double, std::milli>(Clock::now() - loan_at_).count() < 500.0 + (serial_ != nullptr ? 2.0 * chunk_ms_ : 0.0)) return true;
     return give_back(err);
 }
 
@@ -92,6 +105,7 @@ bool ReadPath::give_back(std::string& err) {
 // The slots the read's chunks need, for its whole rest, so that the loan changes once a read.
 bool ReadPath::lend(int64_t tokens, int64_t reach, const RowState& seat, std::string& err) {
     if (prompt.pf_parts.empty()) return true;
+    if (loan_chunk_ > 0) tokens = std::min(tokens, loan_chunk_);
     const std::vector<const SessionState*> rses(seat.stages.begin(), seat.stages.end());
     const int64_t want = prompt.lend_want(tokens);
     bool covers = lent_;
@@ -123,6 +137,7 @@ bool ReadPath::start(const SeqView& row, std::span<const int32_t> chunk, ReadCtx
     // the fast lane: a short part goes through the decode windows; so does a prompt's last token, for its logits
     pipe_n_ = ctx.logits != nullptr ? n - 1 : n;
     if (ctx.pictures.empty() && short_left(n + ahead_)) pipe_n_ = 0;
+    if (room && !room(err)) return false;
     if (pipe_n_ == 0) return true;
 
     if (!lend(pipe_n_ + ahead_, row_.pos + pipe_n_ + ahead_, seat_, err)) return false;
@@ -154,10 +169,11 @@ void ReadPath::take_seat(const RowState& seat, bool beside) {
     if (busy) busy(seat, true);
 }
 
-// The answers' share of the card (SAGUARO_BATCH_DECODE_SHARE): nothing of this stage's read runs meanwhile.
+// The answers' share of the card (SAGUARO_BATCH_READS_DECODE_SHARE; none with SAGUARO_BATCH_READS_DECODE_WINDOWS=0):
+// nothing of this stage's read runs meanwhile.
 void ReadPath::stand_back(size_t, double ms) {
     const int64_t t = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
-    if (share_ > 0 && t - step_ns_.load(std::memory_order_relaxed) < 250'000'000 && !halted())
+    if (decode_turns_ && share_ > 0 && t - step_ns_.load(std::memory_order_relaxed) < 250'000'000 && !halted())
         std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(std::min(share_ * ms, 1000.0)));
 }
 
@@ -168,11 +184,14 @@ bool ReadPath::run(std::string& err) {
     const int64_t at = row_.pos, n = pipe_n_, end = at + (int64_t) chunk_.size() + ahead_;
     std::vector<int64_t> ids(chunk_.begin(), chunk_.begin() + n);
     // --prefill-pipe on a split: the chunk is planned once, on the whole read, and every part of it takes that one
-    if (plan_conv_ != row_.conv || plan_end_ != end || at < plan_from_ || plan_chunk_ <= 0) {
+    const int64_t cap = turn_chunk();
+    if (cap != plan_cap_ || plan_conv_ != row_.conv || plan_end_ != end || at < plan_from_ || plan_chunk_ <= 0) {
         plan_conv_ = row_.conv;
         plan_end_ = end;
         plan_from_ = at;
+        plan_cap_ = cap;
         plan_chunk_ = sp.plan_chunk(end - at, at);
+        if (cap < sp.chunk()) plan_chunk_ = plan_chunk_ > 0 ? std::min(plan_chunk_, cap) : cap;
         if (plan_chunk_ > 0 && plan_chunk_ < std::min(end - at, sp.chunk()))
             strata::prefill::Prefill::log_plan(end - at, plan_chunk_, sp.stage_count());
     }
@@ -219,8 +238,9 @@ bool ReadPath::sync(std::string& err) {
     return true;
 }
 
-// On the caller's thread: the state's new end, the rest through the windows, the loan back after the read's last part.
-Status ReadPath::end(bool ok, std::string err) {
+// On the caller's thread: the state's new end, the loan back after the read's last part, the rest given to the windows.
+void ReadPath::settle(bool ok, std::string err) {
+    tails_ = true;
     const int64_t n = (int64_t) chunk_.size();
     if (pipe_n_ > 0) {
         if (busy) busy(seat_, false);
@@ -238,23 +258,43 @@ Status ReadPath::end(bool ok, std::string err) {
         if (ok) err = e;
         ok = false;
     }
-    busy_ = false;
-    if (!ok) {
-        plan_conv_ = 0;
-        return Status::fail("qfn: " + err);
+    runs_.clear();
+    settled_ = {};
+    if (!ok) settled_ = Status::fail("qfn: " + err);
+    else if (cut) settled_.stopped = true, settled_.done = read_n_;
+    else if (read_n_ < n) {
+        add_run(seat_, row_, chunk_, *ctx_, read_n_, ahead_);
+        if (busy) busy(seat_, true);
     }
-    if (!cut) {
-        runs_.clear();
-        if (read_n_ < n) add_run(seat_, row_, chunk_, *ctx_, read_n_, ahead_);
-        run_rows();
-        const Status s = runs_.empty() ? Status{} : ran(runs_[0], read_n_);
-        if (!s.ok) plan_conv_ = 0;
-        return s;
+    run_rows();
+}
+
+Status ReadPath::end() {
+    while (!rows_landed()) strata::exec::spin_pause();
+    tails_ = busy_ = false;
+    if (!runs_.empty()) {
+        settled_ = ran(runs_[0], read_n_);
+        if (busy) busy(seat_, false);
     }
-    Status s;
-    s.stopped = true;
-    s.done = read_n_;
-    return s;
+    if (!settled_.ok) plan_conv_ = 0;
+    runs_.clear();
+    return settled_;
+}
+
+// The steps go on while a read's last tokens run through the windows.
+bool ReadPath::landed() {
+    if (!busy_) return true;
+    if (!lane_ && !tails_) {
+        if (!done_.load(std::memory_order_acquire)) return false;
+        settle_done();
+    }
+    return rows_landed();
+}
+
+void ReadPath::settle_done() {
+    if (thr_.joinable()) thr_.join();
+    if (shared_.empty()) settle(ok_, thr_err_);
+    else settle_shared();
 }
 
 void ReadPath::add_run(const RowState& seat, const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx, int64_t from, int64_t ahead) {
@@ -279,11 +319,8 @@ void ReadPath::add_run(const RowState& seat, const SeqView& row, std::span<const
 void ReadPath::run_rows() {
     std::string err;
     if (runs_.empty()) return;
-    if (!rows_begin(runs_, nullptr, err)) {
+    if (!rows_begin(runs_, nullptr, err))
         for (RowRun& r : runs_) r.err = err;
-        return;
-    }
-    while (!rows_landed()) strata::exec::spin_pause();
 }
 
 Status ReadPath::ran(const RowRun& r, int64_t from) {
@@ -300,7 +337,7 @@ Status ReadPath::refuse(std::string err) {
 }
 
 // The read's thread starts on the host thread's one core and leaves it (generate.cpp's adm_thread_cpus).
-static void own_cpus() {
+void own_cpus() {
     strata::aux_cpus::pin_current_thread();
 #if !defined(_WIN32)
     if (!strata::aux_cpus::enabled()) (void) strata::aux_cpus::place_off_host();
@@ -313,7 +350,8 @@ Status ReadPath::read(const SeqView& row, std::span<const int32_t> chunk, ReadCt
     if (!start(row, chunk, ctx, false, err)) return refuse(err);
     // (no window runs beside this one: a read that cannot, or a host that asked for it alone)
     const bool ok = (pipe_n_ == 0 || !land_steps || land_steps(err)) && run(err);
-    return end(ok, err);
+    settle(ok, err);
+    return end();
 }
 
 Status ReadPath::begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) {
@@ -346,8 +384,10 @@ int ReadPath::together() const { return std::max(1, strata::prefill::Prefill::ba
 Status ReadPath::begin(std::span<Model::ReadPart> parts) {
     if (busy_) return Status::fail("qfn: a read is under way");
     // short ones at once through the windows, the others in the next call
-    auto small = [&](const Model::ReadPart& p) { return short_left(std::max(p.ctx->total - p.row.pos, (int64_t) p.chunk.size())); };
-    lane_ = std::any_of(parts.begin(), parts.end(), small);
+    auto is_short = [&](const Model::ReadPart& p) { return short_left(std::max(p.ctx->total - p.row.pos, (int64_t) p.chunk.size())); };
+    int64_t few = 0;   // (many short ones: one chunk of the prompt path is quicker than their windows)
+    for (const Model::ReadPart& p : parts) few += is_short(p) ? std::max(p.ctx->total - p.row.pos, (int64_t) p.chunk.size()) : 0;
+    lane_ = few > 0 && (parts.size() == 1 || short_left(few));
     runs_.clear();
     shared_.clear();
     std::string err;
@@ -361,13 +401,14 @@ Status ReadPath::begin(std::span<Model::ReadPart> parts) {
         s.pipe_n = p.ctx->logits != nullptr ? n - 1 : n;
         if (lane_) {
             s.pipe_n = 0;
-            s.skip = !small(p);
+            s.skip = !is_short(p);
             if (s.skip) continue;
         }
         tokens += s.pipe_n > 0 ? s.pipe_n + s.ahead : 0;
         ok = ok && p.ctx->pictures.empty() && hold(p.row, p.row.pos + n, std::max(p.ctx->total, p.row.pos + n), s.seat, err);
     }
     share_ = parts[0].ctx->decode_share;
+    ok = ok && (!room || room(err));
     if (ok && lane_) {
         for (Shared& s : shared_)
             if (!s.skip) add_run(s.seat, s.part->row, s.part->chunk, *s.part->ctx, 0, s.ahead), busy(s.seat, true);
@@ -378,20 +419,20 @@ Status ReadPath::begin(std::span<Model::ReadPart> parts) {
     }
     lane_ = false;
     // the loan: a shared chunk's slots, the K/V staging of the row that reaches furthest first
-    std::vector<Shared*> far;
+    std::vector<Shared*> by_reach;
     for (Shared& s : shared_)
-        if (s.pipe_n > 0) far.push_back(&s);
+        if (s.pipe_n > 0) by_reach.push_back(&s);
     auto reach = [](const Shared* s) { return s->part->row.pos + s->pipe_n + s->ahead; };
-    std::sort(far.begin(), far.end(), [&](const Shared* a, const Shared* b) { return reach(a) > reach(b); });
-    for (size_t i = 0; ok && i < far.size(); ++i) ok = lend(tokens, reach(far[i]), far[i]->seat, err);
+    std::sort(by_reach.begin(), by_reach.end(), [&](const Shared* a, const Shared* b) { return reach(a) > reach(b); });
+    for (size_t i = 0; ok && i < by_reach.size(); ++i) ok = lend(tokens, reach(by_reach[i]), by_reach[i]->seat, err);
     if (!ok) {
         shared_.clear();
         return refuse(err.empty() ? "a shared read takes text only" : err);
     }
-    for (Shared* s : far) take_seat(s->seat, share_ >= 0);
+    for (Shared* s : by_reach) take_seat(s->seat, share_ >= 0);
     busy_ = true;
-    done_.store(far.empty());
-    if (!far.empty())
+    done_.store(by_reach.empty());
+    if (!by_reach.empty())
         thr_ = std::thread([this] {
             own_cpus();
             const OnDevice on(st_.primary_device);
@@ -412,7 +453,11 @@ void ReadPath::run_shared() {
     const size_t n_st = shared_.front().seat.stages.size();
     int rows = 0;
     for (const Shared& s : shared_) rows += s.pipe_n > 0 ? 1 : 0;
-    const int64_t piece = std::max<int64_t>(256, sp.batch_budget() / std::max(1, rows)), fast = strata::prefill::Prefill::batch_fast().tokens;
+    const strata::prefill::Prefill::BatchFast bf = strata::prefill::Prefill::batch_fast();
+    const int64_t fast = bf.tokens;
+    auto urgent = [&](const Shared& s) { return fast > 0 && s.pipe_n > 0 && s.pipe_n + s.ahead <= fast; };
+    const bool any_urgent = std::any_of(shared_.begin(), shared_.end(), urgent);
+    const int64_t piece = std::min(std::max<int64_t>(256, sp.batch_budget() / std::max(1, rows)), turn_chunk());
     auto halt = [&] {
         const std::atomic<bool>* y = shared_.front().part->ctx->yield;
         return halted() || (y != nullptr && y->load(std::memory_order_acquire));
@@ -425,11 +470,11 @@ void ReadPath::run_shared() {
         for (Shared& s : shared_) {
             last = last || s.failed.load();
             if (s.fed >= s.pipe_n || sp.jobs_queued_for(s.seat.stages[0]) > 0) continue;
-            const int64_t a = s.fed, z = std::min(s.pipe_n, a + piece);
+            const int64_t a = s.fed, z = std::min(s.pipe_n, a + (any_urgent && !urgent(s) ? std::min(piece, std::max<int64_t>(1, bf.share)) : piece));
             auto j = std::make_shared<strata::prefill::PromptJob>();
             j->tokens.assign(s.part->chunk.begin() + a, s.part->chunk.begin() + z);
             j->pos0 = s.part->row.pos + a;
-            j->urgent = fast > 0 && s.pipe_n + s.ahead <= fast;
+            j->urgent = urgent(s);
             j->sessions.assign(s.seat.stages.begin(), s.seat.stages.end());
             j->should_stop = [&s] { return s.failed.load(); };
             j->on_chunk = [this, &s, n_st](const float* R, int64_t T, int64_t p0, std::string& e) {
@@ -495,6 +540,22 @@ Status ReadPath::end_shared() {
         lane_ = busy_ = false;
         return one;
     }
+    while (!rows_landed()) strata::exec::spin_pause();
+    size_t i = 0;
+    for (Shared& s : shared_)
+        if (s.skip) {
+            s.part->st = ran(runs_[i++], s.done.load());
+            if (busy) busy(s.seat, false);
+        }
+    runs_.clear();
+    shared_.clear();
+    tails_ = busy_ = false;
+    plan_conv_ = 0;
+    return {};
+}
+
+void ReadPath::settle_shared() {
+    tails_ = true;
     bool more = false;
     runs_.clear();
     for (Shared& s : shared_) {
@@ -513,23 +574,19 @@ Status ReadPath::end_shared() {
         Status& st = s.part->st = {};
         if (s.failed || !back) st = Status::fail("qfn: " + (s.failed ? s.err : e));
         else if (got < s.pipe_n) st.stopped = true, st.done = got;
-        else if (got < (int64_t) s.part->chunk.size()) add_run(s.seat, s.part->row, s.part->chunk, *s.part->ctx, got, s.ahead), s.skip = true;
+        else if (got < (int64_t) s.part->chunk.size()) {
+            add_run(s.seat, s.part->row, s.part->chunk, *s.part->ctx, got, s.ahead);
+            s.skip = true;
+            if (busy) busy(s.seat, true);
+        }
     }
     run_rows();
-    size_t i = 0;
-    for (Shared& s : shared_)
-        if (s.skip) s.part->st = ran(runs_[i++], s.done.load());
-    shared_.clear();
-    busy_ = false;
-    plan_conv_ = 0;
-    return {};
 }
 
 Status ReadPath::finish() {
     if (!busy_) return {};
-    if (thr_.joinable()) thr_.join();
-    if (!shared_.empty()) return end_shared();
-    return end(ok_, thr_err_);
+    if (!lane_ && !tails_) settle_done();
+    return shared_.empty() ? end() : end_shared();
 }
 
 }  // namespace saguaro::model::qfn

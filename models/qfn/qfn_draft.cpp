@@ -1,5 +1,7 @@
 // models/qfn/qfn_draft.cpp - the seats' MTP drafters (qfn_draft.hpp).
 #include "qfn_draft.hpp"
+#include "qfn_lookup.hpp"
+#include "qfn_step.hpp"
 
 #include "qfn_engine.hpp"
 #include "qfn_state.hpp"
@@ -13,10 +15,13 @@
 #include "saguaro_qfn/program/draft_kv_plan.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
+#include <utility>
 
 namespace saguaro::model::qfn {
 
@@ -44,6 +49,11 @@ struct SeatDrafts::Impl {
     float min_p = 0;
     uint64_t turn = 0;
     bool batched = false;
+    std::unique_ptr<TextDrafts> text;     // --suffix-draft: for a chat that decodes alone
+    int text_seat = -1;                   // whose window its last pick is
+    int text_kept = 0;
+    uint64_t text_captures = 0;
+    std::chrono::steady_clock::time_point text_from{};
     std::atomic<bool> said{false};
 
     explicit Impl(LoadState& s) : st(s), owner(*s.mtp) {}
@@ -96,7 +106,9 @@ struct SeatDrafts::Impl {
 
     bool keep(Seat& s, const float* rows, std::span<const int32_t> tokens, int64_t pos, cudaStream_t after, std::string& err) {
         const size_t bytes = tokens.size() * (size_t) stride * sizeof(float);
+        const auto t0 = std::chrono::steady_clock::now();
         if (!s.d->idle(err)) return false;
+        idle_ms += ms_from(t0);
         if (cudaMemcpyAsync(s.rows, rows, bytes, cudaMemcpyDeviceToDevice, s.d->stream()) != cudaSuccess ||
             cudaEventRecord(s.copied, s.d->stream()) != cudaSuccess ||
             (after != nullptr ? cudaStreamWaitEvent(after, s.copied, 0) : cudaEventSynchronize(s.copied)) != cudaSuccess) {
@@ -108,6 +120,13 @@ struct SeatDrafts::Impl {
         return true;
     }
 
+    // SAGUARO_QFN_STEP_TRACE (set): where a round's time goes, by the chats that decode and the chats in the step
+    static constexpr int kTold = 9;
+    struct Told { int64_t rounds = 0; double bind = 0, launch = 0, first = 0, all = 0, pump = 0, pump_max = 0, keep = 0, idle = 0; } told[kTold][kTold];
+    double keep_ms = 0, idle_ms = 0;   // since the last round
+    const bool trace = [] { const char* v = std::getenv("SAGUARO_QFN_STEP_TRACE"); return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0; }();
+    static double ms_from(std::chrono::steady_clock::time_point t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); }
+
     // The conversations that decode now: `s` and those with a window since the one before its last.
     int decoding(const Seat& s) const {
         int n = 1;
@@ -117,7 +136,19 @@ struct SeatDrafts::Impl {
 };
 
 SeatDrafts::SeatDrafts() = default;
-SeatDrafts::~SeatDrafts() = default;
+SeatDrafts::~SeatDrafts() {
+    if (p_ && p_->text && p_->text->windows() > 0)
+        std::fprintf(stderr, "[host] qfn drafts: %lld windows copied earlier text, %lld of %lld drafts accepted\n", (long long) p_->text->windows(),
+                     (long long) p_->text->taken(), (long long) p_->text->offered());
+    if (p_ == nullptr || !p_->trace) return;
+    for (int n = 1; n < Impl::kTold; ++n)
+        for (int r = 1; r < Impl::kTold; ++r)
+            if (const Impl::Told& t = p_->told[n][r]; t.rounds > 0)
+                std::fprintf(stderr, "[host] qfn drafts: %d chats decode, %d in the step: %lld rounds; ms: bind %.2f, launch %.2f, first in %.2f, all in %.2f "
+                                     "(of it the windows' turns %.2f, longest %.2f); a window's rows taken over %.2f (waiting for the round before %.2f)\n",
+                             n, r, (long long) t.rounds, t.bind / t.rounds, t.launch / t.rounds, t.first / t.rounds, t.all / t.rounds, t.pump / t.rounds,
+                             t.pump_max, t.keep / t.rounds, t.idle / t.rounds);
+}
 
 bool SeatDrafts::init(LoadState& st, StateBinding& state, const float* rows,
                       std::function<int(const SeqView&, std::string&)> hold, std::string& err) {
@@ -162,6 +193,7 @@ bool SeatDrafts::init(LoadState& st, StateBinding& state, const float* rows,
         // (a whole chunk's records now: a buffer freed beside a running window waits for it with the driver's lock held)
         if (!s.d->bind(wt, head, s.rows, err, &m->owner) || !s.d->reserve_prefill(std::max<int64_t>(narrow, o.prefill_chunk), err)) return err = who + err, false;
     }
+    if (o.suffix_draft > 0) m->text = std::make_unique<TextDrafts>((int) m->seats.size(), o.suffix_draft, std::clamp(o.spec, 2, narrow));
     p_ = std::move(m);
     std::fprintf(stderr, "[host] MTP drafts: %d alone (chain probability at least %.2f), %d beside other chats while at most %d "
                          "decode; %zu drafters on card %d, %.0f MiB\n",
@@ -176,7 +208,10 @@ uint64_t SeatDrafts::bytes() const {
     return b;
 }
 
-int SeatDrafts::max_drafts() const { return p_ ? std::max(p_->alone, p_->beside) : 0; }
+int SeatDrafts::max_drafts() const { return p_ ? std::max({p_->alone, p_->beside, p_->text ? p_->text->most() : 0}) : 0; }
+int SeatDrafts::max_drafts_beside() const { return p_ ? std::max(p_->alone, p_->beside) : 0; }
+
+bool SeatDrafts::sizes_alone() const { return p_ && p_->text != nullptr; }
 
 bool SeatDrafts::idle(std::string& err) {
     for (Impl::Seat& s : p_->seats)
@@ -225,10 +260,15 @@ bool SeatDrafts::window_ran(int seat, const SeqView& row, const float* rows, std
     if (tokens.empty() || tokens.size() > (size_t) strata::kernels::kVerifyMaxT) return err = "a window the drafter cannot keep", false;
     s.turn_before = s.turn;
     s.turn = ++m.turn;
-    return m.point(s, row, row.pos, err) && m.catch_up(s, row.pos, tokens[0], err) && m.keep(s, rows, tokens, row.pos, after, err);
+    if (seat == m.text_seat) m.text_kept = (int) tokens.size();
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = m.point(s, row, row.pos, err) && m.catch_up(s, row.pos, tokens[0], err) && m.keep(s, rows, tokens, row.pos, after, err);
+    m.keep_ms += Impl::ms_from(t0);
+    return ok;
 }
 
 Status SeatDrafts::propose(std::span<const spec::DraftReq> reqs, spec::DraftOut& out) {
+    step_mark("propose", (int) reqs.size());
     Impl& m = *p_;
     const OnDevice on(m.owner.device());
     std::string err;
@@ -240,8 +280,13 @@ Status SeatDrafts::propose(std::span<const spec::DraftReq> reqs, spec::DraftOut&
         return Status::fail("qfn drafts: " + why);
     };
     std::fill(out.n.begin(), out.n.end(), 0);
+    const auto t0 = std::chrono::steady_clock::now();
+    Impl::Told at;
+    int beside = 1;
+    const int text_last = std::exchange(m.text_seat, -1);   // (a round without a pick: that window teaches nothing)
     for (size_t i = 0; i < reqs.size(); ++i) {
         const spec::DraftReq& q = reqs[i];
+        const auto tb = std::chrono::steady_clock::now();
         const int seat = m.hold(q.row, err);
         if (seat < 0) return stop(err);
         Impl::Seat& s = m.seats[(size_t) seat];
@@ -251,7 +296,8 @@ Status SeatDrafts::propose(std::span<const spec::DraftReq> reqs, spec::DraftOut&
             s.tokens.clear();
             continue;
         }
-        const int n = m.decoding(s);
+        const int n = beside = m.decoding(s);
+        at.bind += Impl::ms_from(tb);
         const int k = std::min({q.max_drafts, n > 1 ? m.beside : m.alone, out.stride});
         if (k <= 0 || n > m.most) continue;   // (its rows wait for the next window's catch-up)
         std::vector<int32_t> t(s.tokens.begin() + 1, s.tokens.end());
@@ -259,26 +305,61 @@ Status SeatDrafts::propose(std::span<const spec::DraftReq> reqs, spec::DraftOut&
         t[(size_t) a] = q.anchor;
         s.tokens.clear();
         // alone the chain stops at --spec-min-p; beside others the drafts come all at once
+        const auto tl = std::chrono::steady_clock::now();
         if (!s.d->draft_launch((int) a + 1, t.data(), s.pos, (int) a, k, n > 1 ? 0.0f : m.min_p, err)) return stop(err);
+        at.launch += Impl::ms_from(tl);
         live[i] = &s;
     }
-    std::vector<int32_t> got((size_t) strata::kernels::kVerifyMaxT + 1);
-    for (auto left = std::count_if(live.begin(), live.end(), [](auto* s) { return s != nullptr; }); left > 0;)
+    step_mark("drafting", (int) reqs.size());
+    // a drafter's tokens come over several polls: each its own buffer
+    constexpr size_t kGot = (size_t) strata::kernels::kVerifyMaxT + 1;
+    std::vector<int32_t> all(live.size() * kGot);
+    for (auto left = std::count_if(live.begin(), live.end(), [](auto* s) { return s != nullptr; }); left > 0;) {
+        const auto tp = std::chrono::steady_clock::now();
+        if (meanwhile) meanwhile();
+        const double turn = Impl::ms_from(tp);
+        at.pump += turn, at.pump_max = std::max(at.pump_max, turn);
         for (size_t i = 0; i < live.size(); ++i) {
             if (live[i] == nullptr) continue;
             int n = 0;
-            const int r = live[i]->d->draft_poll(got.data(), &n, err);
+            int32_t* const got = all.data() + i * kGot;
+            const int r = live[i]->d->draft_poll(got, &n, err);
             if (r < 0) return stop(err);
             if (r == 0) continue;
             n = std::min({n, reqs[i].max_drafts, out.stride});
+            const bool lone = beside == 1 && reqs.size() == 1;
+            if (lone) n = std::min(n, m.alone);
             for (int j = 0; j < n; ++j) {
-                out.tokens[i * (size_t) out.stride + (size_t) j] = got[(size_t) j];
+                out.tokens[i * (size_t) out.stride + (size_t) j] = got[j];
                 if (!out.q.empty()) out.q[i * (size_t) out.stride + (size_t) j] = live[i]->d->draft_prob(j);
             }
             out.n[i] = n;
+            if (lone) {   // alone only the drafts that clear --spec-min-p, or a copy of earlier text
+                const int sure = std::min(n, live[i]->d->sure_drafts()), seat = (int) (live[i] - m.seats.data());
+                out.n[i] = sure;
+                if (m.text) {
+                    const bool read = reading && reading();
+                    const uint64_t graphs = captures ? captures() : 0;
+                    if (seat == text_last && m.text_kept > 0 && !read && graphs == m.text_captures) m.text->learn(m.text_kept, Impl::ms_from(m.text_from));
+                    else m.text->forget();
+                    float* const q = out.q.empty() ? nullptr : &out.q[i * (size_t) out.stride];
+                    out.n[i] = m.text->pick(seat, reqs[i].text, reqs[i].anchor, reqs[i].request, std::min(reqs[i].max_drafts, out.stride),
+                                            &out.tokens[i * (size_t) out.stride], q, n, sure);
+                    m.text_seat = read ? -1 : seat, m.text_kept = 0, m.text_captures = graphs, m.text_from = std::chrono::steady_clock::now();
+                }
+            }
             live[i] = nullptr;
             --left;
+            if (at.first == 0) at.first = Impl::ms_from(t0);
         }
+    }
+    step_mark("drafted", (int) reqs.size());
+    if (m.trace && !reqs.empty()) {
+        Impl::Told& t = m.told[std::min(beside, Impl::kTold - 1)][std::min((int) reqs.size(), Impl::kTold - 1)];
+        ++t.rounds, t.bind += at.bind, t.launch += at.launch, t.first += at.first, t.all += Impl::ms_from(t0), t.pump += at.pump;
+        t.pump_max = std::max(t.pump_max, at.pump_max), t.keep += m.keep_ms, t.idle += m.idle_ms;
+        m.keep_ms = m.idle_ms = 0;
+    }
     return {};
 }
 

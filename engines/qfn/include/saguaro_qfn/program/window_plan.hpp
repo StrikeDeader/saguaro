@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace strata::program::window_plan {
@@ -114,7 +115,7 @@ public:
 
     /// Brought up to `ids` and `next`.  `request` names the answer: within one the text only grows; a new one keeps the
     /// index when it continues the text it was made from.
-    void follow(const std::vector<int32_t>& ids, int32_t next, int64_t request) {
+    void follow(std::span<const int32_t> ids, int32_t next, int64_t request) {
         const std::vector<int32_t>& h = drafter_.history();
         const bool grows = request == request_ ? h.size() <= ids.size() + 1
                                                : h.size() <= ids.size() && std::equal(h.begin(), h.end(), ids.begin());

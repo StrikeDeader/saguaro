@@ -1,5 +1,6 @@
 // models/qfn/qfn_step.cpp - see qfn_step.hpp.  pump(), the commits and the doorbell thread are generate.cpp's (pump,
 // pm_verdict, adm_run's Bells).
+#include "saguaro_qfn/core/host_grow_room.hpp"
 #include "saguaro_qfn/core/mem_route.hpp"
 #include "qfn_step.hpp"
 
@@ -18,6 +19,7 @@ using strata::core::OnDevice;
 
 StepPipe::~StepPipe() {
     if (s_.stages.empty()) return;
+    timing_line();
     read_beside(false);
     const OnDevice on(s_.stages.back()->device());
     if (copy_ != nullptr) (void) cudaStreamDestroy(copy_);
@@ -36,6 +38,7 @@ bool StepPipe::init(const Setup& s, std::string& err) {
         std::vector<strata::core::SessionState*> ses;
         for (int i = 0; i < seats; ++i) ses.push_back(&s_.state->session((size_t) k, i));
         if (!stage(k).init_slots(ses, err)) return false;
+        stage(k).set_graph_room(kCardRoom);   // (a launch on a full card ends the engine)
     }
     const OnDevice on(stage(n - 1).device());
     const size_t bytes = (size_t) seats * (size_t) kRows * (size_t) s_.residual * sizeof(float);
@@ -73,7 +76,35 @@ bool StepPipe::reserve(const StepShape& largest, std::string& err) {
     return true;
 }
 
+void step_mark(const char* what, int lane) {
+    struct Marks {
+        const char* file = std::getenv("SAGUARO_QFN_STEP_TRACE");
+        struct Mark { int64_t us; const char* what; int lane; };
+        std::vector<Mark> at;
+        ~Marks() {
+            FILE* const f = file != nullptr ? std::fopen(file, "w") : nullptr;
+            if (f == nullptr) return;
+            for (const Mark& m : at) std::fprintf(f, "%lld %s %d\n", (long long) m.us, m.what, m.lane);
+            std::fclose(f);
+        }
+    };
+    static Marks marks;
+    if (marks.file == nullptr || marks.at.size() >= 400000) return;
+    marks.at.push_back({std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), what, lane});
+}
+
+void StepPipe::timing_line() {
+    const strata::core::ExpertDispatch& d = s_.drive->d;
+    const double n = (double) told_.windows, vram = (double) (d.cache_hits - told_.vram), pcie = (double) (d.offload_entries - told_.pcie),
+                 cpu = (double) (d.multi_entries - told_.cpu), all = std::max(vram + pcie + cpu, 1.0);
+    if (told_.windows >= 8)
+        std::fprintf(stderr, "[host] qfn: %lld windows of %.2f rows, %.1f ms launch to picks; routed entries: VRAM %.1f%%, PCIe %.1f%%, CPU %.1f%%\n",
+                     (long long) told_.windows, (double) told_.rows / n, told_.ms / n, 100 * vram / all, 100 * pcie / all, 100 * cpu / all);
+    told_ = {0, 0, (int64_t) d.cache_hits, (int64_t) d.offload_entries, (int64_t) d.multi_entries, 0, told_.last};
+}
+
 bool StepPipe::begin(int lane, const Step& step, StepOut& out, std::string& err) {
+    step_mark("begin", lane);
     Lane& l = lanes_[(size_t) lane];
     if (l.left > 0) {
         err = "the lane is still at work";
@@ -92,7 +123,9 @@ bool StepPipe::begin(int lane, const Step& step, StepOut& out, std::string& err)
         err = "the logits window holds " + std::to_string(out.logits.vocab) + " tokens a row, the model has " + std::to_string(s_.vocab);
         return false;
     }
+    if (told_.windows >= 1000 || (windows_.empty() && told_.windows > 0 && std::chrono::steady_clock::now() - told_.last > std::chrono::milliseconds(700))) timing_line();
     if (step_begins && !step_begins(err)) return false;
+    verdict_ = -1;
     l.rows.assign((size_t) R, {});
     l.hbases.clear();
     l.err.clear();
@@ -104,6 +137,8 @@ bool StepPipe::begin(int lane, const Step& step, StepOut& out, std::string& err)
         const SeqView& v = step.rows[(size_t) r];
         if (!settle(v.conv, err) || !s_.hold(v, v.pos + W, x.state, err)) {
             for (int q = 0; q < r; ++q) s_.state->busy(l.rows[(size_t) q].state, false);
+            l.rows.clear();
+            out.refused = r;
             return false;
         }
         s_.state->busy(x.state, true);
@@ -257,11 +292,18 @@ bool StepPipe::launch(Window& w) {
         }
     }
     if (!v.batch_launch_rows(w.rows, w.S, w.hbase, w.tok, w.pos, w.drafts, err)) {
+        const bool begun = err.find("batch launch: ") != std::string::npos;   // (a part of it may run)
+        if (w.lane >= 0 && !begun && (err.find("out of memory") != std::string::npos || strata::core::host_grow::refused_grow(err))) {
+            refuse(w, err);
+            return true;
+        }
         wreck(err);
         return false;
     }
+    if (w.stage == 0) w.t0 = std::chrono::steady_clock::now();
     w.on = true;
     on_[(size_t) w.stage] = &w;
+    step_mark(w.stage == 0 ? "launch0" : "launch1", w.lane);
     told_quiet_ = false;
     if (s_.serving != nullptr) s_.serving->sv[(size_t) w.stage]->wake();
     if (bell_on_.load(std::memory_order_acquire)) {   // the doorbell thread may be waiting between windows
@@ -276,6 +318,12 @@ bool StepPipe::launch(Window& w) {
 
 // One turn: serve every running stage, hand finished windows on, start what can start.
 bool StepPipe::pump(bool wait) {
+    struct In {
+        bool& b;
+        const bool was;
+        explicit In(bool& x) : b(x), was(x) { x = true; }
+        ~In() { b = was; }
+    } in(pumping_);
     const int n = lanes();
     const bool stay = wait && n == 1 && s_.serving == nullptr && !bell_on_.load(std::memory_order_acquire);
     for (int k = 0; k < n; ++k) {
@@ -291,6 +339,7 @@ bool StepPipe::pump(bool wait) {
         if (s_.serving != nullptr) drive_fold(*s_.serving->sv[(size_t) k]->drives[0], *s_.drive);   // (its Drive is idle)
         on_[(size_t) k] = nullptr;
         w->on = false;
+        step_mark(k == 0 ? "landed0" : "landed1", w->lane);
         if (s_.drive->d.failed) {
             wreck(s_.drive->d.fail != nullptr ? s_.drive->d.fail : "the expert pool failed");
             return false;
@@ -300,16 +349,26 @@ bool StepPipe::pump(bool wait) {
             continue;
         }
         if (ran) ran();
+        told_.last = std::chrono::steady_clock::now();
+        told_.ms += std::chrono::duration<double, std::milli>(told_.last - w->t0).count();
+        ++told_.windows;
+        told_.rows += w->S;
         if (!(w->lane < 0 ? land_runs(*w, err) : land(*w, err))) {
             wreck(err);
             return false;
         }
-        --(w->lane < 0 ? runs_on_ : lanes_[(size_t) w->lane].left);
+        if (--(w->lane < 0 ? runs_on_ : lanes_[(size_t) w->lane].left) == 0 && w->lane >= 0 && n > 1 &&
+            lanes_[(size_t) w->lane].width > 1)   // (a step of one token a chat has neither: the card goes on at once)
+            verdict_ = w->lane, verdict_at_ = std::chrono::steady_clock::now();
         std::erase_if(windows_, [&](const auto& x) { return x.get() == w; });
     }
     feed_runs();
     for (int k = n - 1; k >= 0; --k) {   // a free stage takes the window that waits longest for it
         if (on_[(size_t) k] != nullptr) continue;
+        if (k == n - 1 && verdict_ >= 0) {
+            if (std::chrono::steady_clock::now() - verdict_at_ < std::chrono::milliseconds(3)) continue;
+            verdict_ = -1;
+        }
         const auto w = std::find_if(windows_.begin(), windows_.end(), [&](const auto& x) { return !x->on && x->stage == k; });
         if (w != windows_.end() && !launch(**w)) return false;
     }
@@ -351,6 +410,16 @@ bool StepPipe::land(Window& w, std::string& err) {
     return ok;
 }
 
+// No memory for this window on its stage (nothing of it launched there): its step ends with the reason
+// (finish() gives the stages before it their commits), the others go on.
+void StepPipe::refuse(Window& w, const std::string& why) {
+    std::fprintf(stderr, "[host] qfn: %s; the step that needed it ends, the others go on\n", why.c_str());
+    Lane& l = lanes_[(size_t) w.lane];
+    if (l.err.empty()) l.err = why;
+    --l.left;
+    std::erase_if(windows_, [&](const auto& x) { return x.get() == &w; });
+}
+
 // A window failed: every step under way ends with the reason, and nothing of them stays pending on a stage.
 void StepPipe::wreck(const std::string& why) {
     std::fprintf(stderr, "[host] qfn: %s; the steps under way end\n", why.c_str());
@@ -382,6 +451,7 @@ bool StepPipe::finish(int lane, std::string& err) {
         (void) pump(true);
         if (l.left > 0) strata::exec::spin_pause();
     }
+    step_mark("finished", lane);
     if (l.err.empty()) return true;
     err = l.err;
     std::string e;
@@ -394,6 +464,7 @@ bool StepPipe::finish(int lane, std::string& err) {
 }
 
 bool StepPipe::keep(int lane, std::span<const int> cells, std::string& err) {
+    step_mark("keep", lane);
     Lane& l = lanes_[(size_t) lane];
     if (!l.open || cells.size() != l.rows.size()) {
         err = "keep() without its step";
@@ -420,6 +491,7 @@ bool StepPipe::keep(int lane, std::span<const int> cells, std::string& err) {
         told_quiet_ = true;
         if (quiet) quiet();
     }
+    step_mark("kept", lane);
     return ok;
 }
 

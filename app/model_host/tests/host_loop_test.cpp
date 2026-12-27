@@ -160,16 +160,18 @@ struct TestPicker final : saguaro::sample::WindowPicker {
 };
 
 // A model of several stages, played on the toy: a step begun is worked only at its finish(), so its rows, tokens and
-// window have to stand until then.  Steps land in order; `slow` ones are not landed when asked.
+// window have to stand until then.  Steps land in order; `slow` ones only after some questions.
 struct LanedModel final : sm::Model {
     std::unique_ptr<sm::Model> m;
     int n;
     bool slow = false;
+    int step_asks = 0;
     struct Under { const sm::SeqView* rows; const int32_t* tokens; sm::StepShape shape; sm::StepOut* out; std::vector<uint64_t> convs; };
     std::map<int, Under> under;
     std::deque<int> order;
     sm::StepShape largest{0, 0};
     int most = 0, finished = 0, fail_at = -1, wrong = 0;
+    int refuse_at = -1, refused_rows = 0;   // from this begin() on the first step of several rows finds no memory for its last one
     std::atomic<bool> gate_begin{false}, gate_begin_open{false}, begin_entered{false};
     int begin_calls = 0;
     // a read under way: worked only at its read_finish(), so what it was given has to stand; it lands after `asks` questions
@@ -213,6 +215,10 @@ struct LanedModel final : sm::Model {
             begin_entered.store(true);
             for (int i = 0; i < 5000 && !gate_begin_open.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        if (refuse_at >= 0 && begin_calls >= refuse_at && refused_rows == 0 && s.shape.rows > 1) {
+            ++refused_rows, o.refused = s.shape.rows - 1;
+            return sm::Status::fail("no VRAM is left on card 0 for the conversation's window (out of memory)");
+        }
         wrong += lane < 0 || lane >= n || under.count(lane) || s.shape.rows > largest.rows || s.shape.width > largest.width;
         Under u{s.rows.data(), s.tokens.data(), s.shape, &o, {}};
         for (const sm::SeqView& r : s.rows) wrong += busy(r.conv) || (reading && read_row->conv == r.conv), u.convs.push_back(r.conv);
@@ -222,7 +228,7 @@ struct LanedModel final : sm::Model {
         most = std::max(most, (int) under.size());
         return {};
     }
-    bool landed(int lane) override { return wrong += !under.count(lane), !slow; }
+    bool landed(int lane) override { return wrong += !under.count(lane), !slow || ++step_asks % 4 == 0; }
     sm::Status finish(int lane) override {
         if (order.empty() || order.front() != lane) return ++wrong, sm::Status::fail("a step finished out of order");
         const Under u = under[lane];
@@ -781,6 +787,18 @@ void cases(bool device) {
                 else CHECK(f->ev.s[i].toks == toy::toy_greedy(prompt_of(50 + i, 12), 30));
             }
             CHECK(ended >= 1 && ended < 4 && of(*f).wrong == 0);
+            auto g = rig(6);   // no memory for one row's growth: that chat alone ends, with the reason
+            of(*g).slow = slow;
+            of(*g).refuse_at = 6;
+            for (int i = 0; i < 6; ++i) g->submit(i, prompt_of(50 + i, 12), 30);
+            g->run();
+            ended = 0;
+            for (int i = 0; i < 6; ++i) {
+                const Rec::S& c = g->ev.s[i];
+                ended += !c.error.empty();
+                CHECK(c.error.empty() ? c.toks == toy::toy_greedy(prompt_of(50 + i, 12), 30) : c.error.find("no VRAM is left") != std::string::npos);
+            }
+            CHECK(ended == 1 && of(*g).refused_rows == 1 && of(*g).wrong == 0 && of(*g).under.empty());
         }
     for (const int chats : {1, 2, 3, 4, 5}) {   // two groups only with two chats each; below that one holds them all
         Rig r(device, 5, 3, 8, 64, "", 7, -1, toy::kContext, nullptr, 2048, {}, 2, 2);
@@ -1585,6 +1603,25 @@ void quit_cases(bool device) {
     }
 }
 
+// gather_ms: a request sent once the one before it was placed is placed in the same turn.
+void gather_case(bool device) {
+    g_seat = device ? "device seat, requests together" : "host seat, requests together";
+    for (const double ms : {0.0, 2000.0}) {
+        Rig r(device, 3, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig&, sched::HostConfig& hc) { hc.gather_ms = ms; });
+        r.submit(0, prompt_of(1, 10), 5);
+        std::thread t([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            r.submit(1, prompt_of(20, 10), 5);
+            if (ms > 0) r.loop->quit();   // (ends the wait for a third)
+        });
+        r.loop->step();
+        CHECK((ms > 0) == !r.ev.s[1].mode.empty());
+        t.join();
+        r.run();
+        CHECK(r.ev.s[1].finish == (ms > 0 ? "cancel" : "length"));
+    }
+}
+
 // A beside read that lands only after `asks` questions: quit() lands while it is under way, beside a
 // step still under way on its lane (LanedModel slow: decode_turn finishes only the front group a turn).
 void quit_beside_read_case(bool device) {
@@ -2298,6 +2335,8 @@ int main() {
     cancel_between_pieces_case(true);
     quit_beside_read_case(false);
     quit_beside_read_case(true);
+    gather_case(false);
+    gather_case(true);
     for (const bool d : {false, true}) window_where_case(d, false), window_where_case(d, true);
     cases(false);
     cases(true);

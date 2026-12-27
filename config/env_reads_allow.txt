@@ -798,6 +798,7 @@ engines/qfn/tools/vision/strata_vision.cpp	SAGUARO_VISION_ARCH_CHECK
 models/fake/saguaro_fake.py	SAGUARO_FAKE_ADMIT_WHY
 models/qfn/qfn_draft.cpp	SAGUARO_PIPED_MTP_DRAFTS
 models/qfn/qfn_draft.cpp	SAGUARO_PIPED_MTP_MAX
+models/qfn/qfn_draft.cpp	SAGUARO_QFN_STEP_TRACE
 models/qfn/qfn_draft.cpp	SAGUARO_SPLIT_MTP_BATCH
 models/qfn/qfn_engine.cpp	SAGUARO_ADAPT_CALLBACK_WARMUP
 models/qfn/qfn_engine.cpp	SAGUARO_ARENA_MMAP
@@ -899,6 +900,7 @@ models/qfn/qfn_host.cpp	SAGUARO_QFN_HOST
 models/qfn/qfn_host.cpp	SAGUARO_QFN_HOST_EXPERTS
 models/qfn/qfn_host_engine.cpp	SAGUARO_BATCH_GRAPH_LAYOUTS
 models/qfn/qfn_host_engine.cpp	SAGUARO_P2P_HANDOFF
+models/qfn/qfn_host_engine.cpp	SAGUARO_QFN_GIVE_WAY
 models/qfn/qfn_host_engine.cpp	SAGUARO_STAGE_SERVE
 models/qfn/qfn_kv_room.cpp	SAGUARO_KV_GROW_FLOOR
 models/qfn/qfn_kv_room.cpp	SAGUARO_KV_GROW_STEP
@@ -926,6 +928,7 @@ models/qfn/qfn_resident.cpp	SAGUARO_PIPELINE_ADAPT_ASYNC
 models/qfn/qfn_resident.cpp	SAGUARO_PROMPT_DIRECT
 models/qfn/qfn_resident.cpp	SAGUARO_SPLIT_OWN_BUFFERS
 models/qfn/qfn_spec.hpp	SAGUARO_YARN_ELASTIC_THR
+models/qfn/qfn_step.cpp	SAGUARO_QFN_STEP_TRACE
 models/qfn/qfn_tier.cpp	SAGUARO_ADAPT_CHECKRES
 models/qfn/qfn_tier.cpp	SAGUARO_ADAPT_OVERLAP
 models/qfn/qfn_tier.cpp	SAGUARO_ADAPT_OVERLAP_RESIDENT

@@ -71,12 +71,14 @@ Status QfnModel::bind(const saguaro::model::Model::BindInput& in) {
     const int64_t ctx = m.cfg.max_context > 0 ? m.cfg.max_context : m.spec.info.trained_context;
     // Kept out of the expert cache on every card: the host's parts as the chats start - each opens at 4K cells and grows,
     // the cache giving way (32K and a whole window when it cannot) - and the step's own: the graphs of the row layouts, the seats, the last layer's rows.
+    std::unique_ptr<HostEngine> e = host_engine()();
     const bool gives = host_experts_on();
     std::vector<uint64_t> part(cuts.size() + 1, 0);
     for (const saguaro::model::StatePart& p : m.spec.state) {
         if (p.tiers == saguaro::model::Tier::host) continue;
         const uint64_t one = p.fixed_bytes + p.bytes_per_cell * (uint64_t) std::min<int64_t>(ctx, gives ? 4096 : 32768);
-        part[p.dev > 0 ? (size_t) p.dev : 0] += one * (uint64_t) chats;
+        // (two chats' room where the caches give the rest in chunks, as saguaro-qfn's SAGUARO_ELASTIC_IDLE budget)
+        part[p.dev > 0 ? (size_t) p.dev : 0] += one * (uint64_t) (gives && e->gives_chunks() ? std::min<int64_t>(chats, 2) : (int64_t) chats);
     }
     for (size_t i = 0; i < part.size(); ++i)
         part[i] += seat_window_bytes(m.cfg, m.geometry, i ? cuts[i - 1] : 0, i < cuts.size() ? cuts[i] : m.geometry.g.n_layers, !gives);
@@ -111,7 +113,6 @@ Status QfnModel::bind(const saguaro::model::Model::BindInput& in) {
     if (!host_args(text.str(), m.cfg.pack, ctx, state, cuts, args, err, std::max(1, m.cfg.parallel), m.cfg.kv_window, m.cfg.drafter,
                    !m.cfg.mmproj.empty(), search))
         return Status::fail("qfn: " + err);
-    std::unique_ptr<HostEngine> e = host_engine()();
     ExpertPlan plan;
     plan.book = in.ram;
     plan.ram_bytes = m.cfg.expert_ram_bytes;
@@ -209,6 +210,9 @@ uint64_t QfnModel::give_way(int dev, uint64_t bytes) { return p_->engine ? p_->e
 uint64_t QfnModel::take_back(int dev, uint64_t bytes) { return p_->engine ? p_->engine->take_back(dev, bytes) : 0; }
 uint64_t QfnModel::give_ram(uint64_t bytes) { return p_->engine ? p_->engine->give_ram(bytes) : 0; }
 int64_t QfnModel::expert_ram_held() const { return p_->engine ? p_->engine->expert_ram_held() : -1; }
+void QfnModel::side_thread() const {
+    if (p_->engine) p_->engine->side_thread();
+}
 void QfnModel::quiet() {
     if (p_->engine) p_->engine->quiet();
 }

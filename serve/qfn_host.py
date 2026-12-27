@@ -22,7 +22,7 @@ LOAD = frozenset("""--pack --native --native-dense-gguf --native-head-gguf --exp
 --vram-elastic --vram-segment-mib --ple-io --ple-row-cache --ple-gguf --expert-cache --prefill --prefill-pipe --short-read
 --memory-limit-mib --resident-experts --resident-cpu-experts --mmap-experts --resident-budget-gib --ssd-expert-cache-mib
 --ssd-expert-cache-headroom-mib --pcie-frac --pcie-mode --spec-min-p --spec-split --no-spec-split --adapt-every --adapt-swaps
---adapt-min-gain --adapt-decay --adapt-async --mtp --mtp-max-t --mtp-window --mtp-q4 --mtp-draft-vocab --yarn-orig-ctx
+--adapt-min-gain --adapt-decay --adapt-async --mtp --mtp-max-t --mtp-window --mtp-q4 --mtp-draft-vocab --suffix-draft --yarn-orig-ctx
 --rope-scaling --rope-scale --yarn-ext-factor --yarn-attn-factor --yarn-beta-fast --yarn-beta-slow""".split())
 
 # the host does these in its own way: option -> what stands there instead
@@ -132,6 +132,9 @@ def to_host(cfg: dict, args: list, folder) -> dict:
     if window and (not ctx or window < ctx):
         out["kv_window"] = window
     spec = _whole(rest, "--spec")
+    # a chat alone may copy drafts from its text (on unless --suffix-draft 0): windows up to 2 tokens longer, as the load has them
+    if spec and spec >= 2 and str(load.get("--suffix-draft", 3)) != "0" and str(load.get("--mtp-max-t", 0)) == "0":
+        spec = min(spec + 2, 8)
     out["draft"] = max(0, (spec or 1) - 1) if "--mtp" in load else 0
     par = _whole(rest, "--batch") or _whole(rest, "--slots") or cfg.get("parallel") or 1
     out["parallel"] = int(par)

@@ -70,11 +70,13 @@ public:
     virtual spec::ModelDrafter* drafter() { return nullptr; }
     // The experts' memory (qfn_expert_host.hpp): the plan before load(), then Model's calls of the same names.
     virtual void expert_plan(const ExpertPlan& p) { (void) p; }
+    virtual bool gives_chunks() const { return false; }   // the expert caches give VRAM back in chunks (asked before load)
     virtual uint64_t give_way(int dev, uint64_t bytes) { (void) dev, (void) bytes; return 0; }
     virtual uint64_t take_back(int dev, uint64_t bytes) { (void) dev, (void) bytes; return 0; }
     virtual uint64_t give_ram(uint64_t bytes) { (void) bytes; return 0; }
     virtual int64_t expert_ram_held() const { return -1; }
     virtual void quiet() {}
+    virtual void side_thread() {}   // Model's call of the same name
     virtual void set_stop_flag(const std::atomic<bool>* flag) { (void) flag; }
 };
 

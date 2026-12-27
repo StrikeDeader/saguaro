@@ -246,6 +246,7 @@ void HostLoop::submit(Submit s) {
         std::lock_guard lk(mu_);
         s.seq = ++seq_;
         in_submit_.push_back(std::move(s));
+        news_.store(true, std::memory_order_release);
         if (!read_slots_.empty()) yield_.store(true);
     }
     cv_.notify_one();
@@ -443,17 +444,27 @@ void HostLoop::drain() {
         moves.swap(in_moves_);
         quitting = quit_;
         io_ = false;
+        news_.store(false, std::memory_order_release);
     }
     for (const Move& m : moves) {   // (before the requests: a conversation handed over is found by the one that follows it)
         std::string err;
         if (m.file.empty()) store_.send_out(m.tokens, m.id);
         else if (!store_.adopt(m.file, err)) std::fprintf(stderr, "[host] take in: %s\n", err.c_str());
     }
-    for (Submit& s : subs) {
-        // the placement answer at intake (LIFE-I6): the continuation match as it stands now
-        const conv::Match mt = store_.match(s.prompt, s.hint, s.img_keys);
-        ev_.placed(s.slot, mt.mode, mt.rec ? conv::tier_name(mt.rec->tier) : "none", s.hint);
-        queue_.push_back(Pending{std::move(s), Clock::now()});
+    while (!subs.empty()) {
+        for (Submit& s : subs) {
+            // the placement answer at intake (LIFE-I6): the continuation match as it stands now
+            const conv::Match mt = store_.match(s.prompt, s.hint, s.img_keys);
+            ev_.placed(s.slot, mt.mode, mt.rec ? conv::tier_name(mt.rec->tier) : "none", s.hint);
+            queue_.push_back(Pending{std::move(s), Clock::now()});
+        }
+        subs.clear();
+        if (cfg_.gather_ms <= 0 || quitting) break;
+        std::unique_lock lk(mu_);   // (chats that start together are read together)
+        if (cv_.wait_for(lk, std::chrono::duration<double, std::milli>(cfg_.gather_ms), [&] { return !in_submit_.empty() || quit_; }) && in_moves_.empty()) {
+            subs.swap(in_submit_);
+            news_.store(false, std::memory_order_release);
+        }
     }
     // a bstop ends the slot's request that arrived BEFORE it: a late bstop for a finished request must not end the
     // next request the same handle carries (the wire reuses a handle once its bdone is out)
@@ -1513,6 +1524,11 @@ bool HostLoop::emit(Row& r, int32_t tok, const sample::LogprobRow* lp) {
 
 bool HostLoop::decode_turn() {
     bool worked = start_groups();
+    // a request that comes meanwhile is taken in at once (the server sends the next one after its placement), and a read
+    // that has ended makes room for the next
+    if (!under_way_.empty() && cfg_.keep_lanes)
+        while (!m_.landed(under_way_.front()))
+            if (news_.load(std::memory_order_acquire) || (!reading_.empty() && m_.read_landed())) return true;
     for (bool first = true; !under_way_.empty() && (first || m_.landed(under_way_.front())); first = false) {
         finish_group(under_way_.front());
         worked = true;
@@ -1623,14 +1639,16 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
     if (drafter_) {
         std::vector<model::spec::DraftReq> reqs;
         std::vector<int> idx;
+        const int widest = R > 1 ? std::min(cfg_.max_draft, drafter_->max_drafts_beside()) : cfg_.max_draft;
         const auto left_of = [&](const Row& r) {
-            return (int) std::min<int64_t>({(int64_t) cfg_.max_draft, r.req.max_new - r.produced - 1, room - 1});
+            return (int) std::min<int64_t>({(int64_t) widest, r.req.max_new - r.produced - 1, room - 1});
         };
         std::vector<DraftRates*> could;
         for (Row* r : live)
             if (left_of(*r) > 0) could.push_back(&r->rates);
-        const bool drafting = cfg_.fixed_draft || widths_.propose(could, R, depth);
-        const int most = cfg_.fixed_draft ? cfg_.max_draft : widths_.ask(could);
+        const bool given = cfg_.fixed_draft || (g.alone && drafter_->sizes_alone());
+        const bool drafting = given || widths_.propose(could, R, depth);
+        const int most = given ? cfg_.max_draft : widths_.ask(could);
         for (int i = 0; drafting && i < R; ++i) {
             Row& r = *live[(size_t) i];
             const int left = std::min(left_of(r), most);
@@ -1639,6 +1657,8 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
             q.row = store_.view(*r.rec);
             q.anchor = r.pending;
             q.max_drafts = left;
+            q.text = r.rec->fed;
+            q.request = r.req.seq;
             reqs.push_back(q);
             idx.push_back(i);
             want[(size_t) i] = left;
@@ -1666,7 +1686,7 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
                     }
                     if (nd[(size_t) i] > 0) g.first[(size_t) i] = t[k * (size_t) stride];
                 }
-                if (!cfg_.fixed_draft) {
+                if (!given) {
                     std::vector<DraftWidth::RowDrafts> rd;
                     for (const int i : idx)
                         rd.push_back({std::span<const float>(dq).subspan((size_t) i * (size_t) stride, (size_t) nd[(size_t) i]),
@@ -1709,7 +1729,12 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
     g.out.logits.where = mem_.device_backed() && cfg_.head_dev >= 0 ? sample::Where::kDevice : sample::Where::kHost;
     g.width = W;
     g.t_model = Clock::now();
+    g.out.refused = -1;
     const model::Status st = m_.begin(lane, s, g.out);
+    if (const int x = g.out.refused; !st.ok && x >= 0 && x < R && !device_lost()) {   // nothing ran: that chat ends, the others step next turn
+        fail(*live[(size_t) x], "decode: " + st.message, false);
+        return;
+    }
     if (!st.ok) {
         // D-054: the step's requests end with the reason; the engine and every other request go on. Their
         // conversations' state is unknown past this step, so they leave the Store.

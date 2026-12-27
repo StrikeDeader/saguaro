@@ -18,6 +18,8 @@
 
 namespace saguaro::model::qfn {
 
+void own_cpus();   // the calling thread off the host thread's core
+
 class ReadPath {
 public:
     explicit ReadPath(LoadState& st);
@@ -33,6 +35,7 @@ public:
     std::function<bool(std::span<RowRun>, const std::atomic<bool>* stop, std::string&)> rows_begin;
     std::function<bool()> rows_landed;
     std::function<bool(std::string&)> land_steps;      // every step under way has landed: before experts' slots are lent
+    std::function<bool(std::string&)> room;            // VRAM for the launches of a read (HostEngine's card_room)
     std::function<bool(std::string&)> quiet_experts;   // the adaptive tier moves nothing any more (TierLoop::quiesce)
     std::function<void()> res_upload;                  // the residency tables to every card (AdaptTier::res_upload)
     // The drafter's K/V from a chunk's last residual rows, on the last stage's card (SeatDrafts::prompt_rows): rows, the
@@ -52,7 +55,7 @@ public:
     Status begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx);
     int together() const;                              // prompts in one shared chunk (SAGUARO_BATCH_READS), 1: off
     Status begin(std::span<Model::ReadPart> parts);    // several rows' reads at once, by the prompt path's queue
-    bool landed() { return !busy_ || (lane_ ? rows_landed() : done_.load(std::memory_order_acquire)); }
+    bool landed();                                     // on the host's thread: the last tokens go into the windows meanwhile
     Status finish();
     bool reading() const { return busy_; }
     // The last window's last-layer rows of a seat (StepPipe::residuals), for on_rows after a window.
@@ -77,7 +80,10 @@ private:
     bool give_back(std::string& err);
     bool run(std::string& err);                        // on the read's thread
     bool sync(std::string& err);
-    Status end(bool ok, std::string err);
+    void settle(bool ok, std::string err);
+    void settle_shared();
+    void settle_done();                                // the read's thread has ended
+    Status end();
     Status refuse(std::string err);
     // A chunk's tokens from `from` on through the windows: into runs_, all of those run, how far one came.
     void add_run(const RowState& seat, const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx, int64_t from, int64_t ahead);
@@ -106,6 +112,8 @@ private:
     };
     std::deque<Shared> shared_;
     std::vector<RowRun> runs_;
+    bool tails_ = false;                               // the prompt path is done, runs_ holds what is left
+    Status settled_;
     bool lane_ = false;                                // the read under way goes through the windows alone
     Model::ReadPart one_;                              // ... a single one's part
     void run_shared();
@@ -131,7 +139,11 @@ private:
     std::vector<Clock::time_point> chunk_at_;
     // the segment's chunk size, planned once on the whole read (generate.cpp's PromptPlan)
     uint64_t plan_conv_ = 0;
-    int64_t plan_end_ = 0, plan_from_ = 0, plan_chunk_ = 0;
+    int64_t plan_end_ = 0, plan_from_ = 0, plan_chunk_ = 0, plan_cap_ = 0;
+    int64_t yield_chunk_ = 0;                          // SAGUARO_READ_YIELD_CHUNK, 0: no give-way (SAGUARO_READ_YIELD)
+    int64_t loan_chunk_ = 0;                           // SAGUARO_SLOT_ADMIT_CHUNK: the experts' slots a read borrows are for chunks of so many tokens (0: any)
+    bool decode_turns_ = true;                         // the reads stand back for the answers' share
+    int64_t turn_chunk() const;                        // what a chunk may hold: a waiting request goes in after it
 
     bool lent_ = false;
     Clock::time_point loan_at_{};

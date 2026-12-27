@@ -43,7 +43,7 @@ const char* const kValued[] = {
 const char* const kFlags[] = {"--resident-cpu-experts", "--mmap-experts", "--spec-split", "--no-spec-split", "--vram-elastic"};
 const char* const kTierValued[] = {"--expert-profile-save", "--expert-profile-save-every", "--adapt-every", "--adapt-swaps", "--adapt-decay",
                                    "--adapt-min-gain", "--adapt-async"};
-const char* const kDraftValued[] = {"--spec", "--mtp", "--mtp-max-t", "--mtp-window", "--mtp-q4", "--mtp-draft-vocab"};
+const char* const kDraftValued[] = {"--spec", "--mtp", "--mtp-max-t", "--mtp-window", "--mtp-q4", "--mtp-draft-vocab", "--suffix-draft"};
 
 template <size_t N> bool in(const std::string& k, const char* const (&list)[N]) {
     return std::find_if(std::begin(list), std::end(list), [&](const char* x) { return k == x; }) != std::end(list);

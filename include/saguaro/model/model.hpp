@@ -377,6 +377,7 @@ struct Step {
 struct StepOut {
     sample::LogitsWindow logits;
     std::vector<int> bad;   // the rows whose logits were not finite: their chats end, the others go on
+    int refused = -1;       // begin() failed before anything ran, for this row alone: it ends, the others' step is made anew
 };
 
 // ---- the model-provided drafter (ARCH 8's spec::Drafter for the MTP / DSpark / DFlash heads that live with
@@ -390,6 +391,8 @@ struct DraftReq {
     SeqView row;
     int32_t anchor = 0;
     int max_drafts = 0;
+    std::span<const int32_t> text;   // the conversation's tokens before the anchor, for drafts copied from them
+    uint64_t request = 0;            // the answer the row belongs to: within one the text only grows
 };
 
 // The proposals: `tokens` and `q` are [reqs x stride]; `n[i]` the drafts written for request i. `q` holds
@@ -412,6 +415,10 @@ public:
     virtual DraftKind kind() const = 0;
     // The most drafts one propose() offers a row (DFlash: block - 1); the spec controller picks the width.
     virtual int max_drafts() const = 0;
+    // ... and a row of a step of several rows.
+    virtual int max_drafts_beside() const { return max_drafts(); }
+    // It weighs the width of a chat that decodes alone itself: the loop's own choice stays out.
+    virtual bool sizes_alone() const { return false; }
     // The step's drafts may follow acceptance and cost (sched::DraftWidth): the family's steps were measured at every
     // width.  Else each step verifies all of them.
     virtual bool width_by_cost() const { return false; }
@@ -604,6 +611,9 @@ public:
     // read's buffers would lay them out again at every growth).
     virtual bool backs_whole_read() const { return false; }
     virtual bool reads_yield() const { return false; }
+
+    // Called first on each thread the host starts for files: a family that pins the host's thread moves it off that core.
+    virtual void side_thread() const {}
     // The host's stop flag (a service stop, or the cancel of the chat whose read runs): handed over once, before the first call. A family whose prefill
     // works in pieces checks it between pieces and ends early with Status::stopped and `done` tokens written;
     // one-piece families ignore it and end at the call's end, as before.

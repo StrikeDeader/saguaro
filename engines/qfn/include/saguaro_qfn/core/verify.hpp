@@ -387,6 +387,10 @@ public:
     // queues the commit.  Nothing chains to `next_`: the caller drives every stage.
     /// The compute stream to use instead of a private one (the two verifiers of one stage share it).  Before `init`.
     void set_stream(cudaStream_t s) { ext_stream_ = s; }
+    /// Free VRAM that batch window graphs leave to other launches: older layouts are freed first (the last 4 stay; 0: off).
+    void set_graph_room(uint64_t bytes) { graph_room_ = bytes; }
+    /// Frees batch window graphs, oldest first, until `room` bytes are free on the card or `keep` layouts are left.
+    bool free_graphs(uint64_t room, size_t keep, const std::vector<int>& but, int& freed, std::string& err);
     /// Every layer copies the token rows to the host (doorbell_publish), not only the layers with a routed expert
     /// outside the VRAM tier by the device's residency table: with windows in flight the adaptive tier marks an
     /// expert evicted on the host (the pool then computes it on the CPU) before the device table follows.  Also turns
@@ -609,6 +613,7 @@ private:
                               std::string& err, int keep_t = -1);
     /// Free the graph of the largest window size other than `keep_t` (and the prelaunched one); `evicted`: there was one.
     bool evict_window_graph(int keep_t, bool& evicted, std::string& err);
+    uint64_t graph_room_ = 0;
     bool no_window_eviction_ = false;   ///< capture_all wants every size at once: it must not free one to capture another
     void collect_profile();   ///< SAGUARO_VERIFY_PROFILE: add the last window's stamps to prof_sum_
     void accumulate_profile(const unsigned long long* stamps);

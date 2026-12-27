@@ -23,6 +23,9 @@
 
 namespace saguaro::model::qfn {
 
+// SAGUARO_QFN_STEP_TRACE=<file>: what the host's thread did when, a line an event, written at the end (nothing without it).
+void step_mark(const char* what, int lane);
+
 class StepPipe {
 public:
     struct Setup {
@@ -56,13 +59,19 @@ public:
     bool settle(uint64_t conv, std::string& err);
 
     // Serves what runs and starts what can start; anything that keeps the loop's thread for long calls it now and then.
-    bool turn() { return pump(false); }
+    bool turn() { verdict_ = -1; return pump(false); }
     bool drain();                                      // until no window runs, the lanes keep their results; false: one failed
     // Prompts' tokens through the windows, all kept (RowRun), beside the lanes' steps: a window a stage under way at most.
     // The caller holds the rows and `runs` until rows_landed().
     bool rows_begin(std::span<RowRun> runs, const std::atomic<bool>* stop, std::string& err);
     bool rows_landed();                                // false: still at work; else each run says how far it came
     bool idle() const { return windows_.empty(); }
+    bool pumping() const { return pumping_; }          // the caller is inside a launch or a landing (no drain there)
+    bool none_runs() const {                           // no stage has a window on its card
+        for (const Window* w : on_)
+            if (w != nullptr) return false;
+        return true;
+    }
     // A read on another thread: the doorbells get a thread of their own meanwhile (nothing with StageServing).
     void read_beside(bool on);
     /// Before every read: threads that inherited the host thread's core (the prompt path's copy threads; some start only
@@ -79,6 +88,7 @@ public:
     std::function<void()> ran, quiet;
     // A step's row keeps `tokens`, from cell row.pos on; its residuals() stand (the drafter's catch-up).
     std::function<void(const SeqView& row, int seat, std::span<const int32_t> tokens)> kept;
+    static constexpr uint64_t kCardRoom = 128ull << 20;   // free on a card before a read or a new graph
     cudaStream_t copies() const { return copy_; }      // what residuals() are written on
 
 private:
@@ -92,6 +102,7 @@ private:
         int stage = 0;                                 // the stage it runs on or waits for
         bool on = false, drafts = false;
         int run[kRows] = {};                           // lane -1: the RowRun of each cell
+        std::chrono::steady_clock::time_point t0{};
     };
     struct LaneRow {
         RowState state;
@@ -122,13 +133,25 @@ private:
     bool commit_ran(int hbase);
     void graphs_of(const RowState& row, uint64_t conv);
     void wreck(const std::string& why);
+    void refuse(Window& w, const std::string& why);
+    void timing_line();                                // saguaro-qfn's: a window's time, where its experts were
 
     Setup s_;
     strata::core::PoolMultiFn pool_ = nullptr;
     void* pool_user_ = nullptr;
+    struct Told {
+        int64_t windows = 0, rows = 0, vram = 0, pcie = 0, cpu = 0;
+        double ms = 0;
+        std::chrono::steady_clock::time_point last{};
+    } told_;                                           // since the last timing_line()
     std::deque<std::unique_ptr<Window>> windows_;      // in the order they began
     std::vector<Window*> on_;                          // a stage's window
+    bool pumping_ = false;
     std::vector<Lane> lanes_;
+    // The lane whose step just landed: its commits and drafts go to the last card before the next window there
+    // (generate.cpp's order; behind it they waited that whole window).  Until begin()/turn(), or 3 ms.
+    int verdict_ = -1;
+    std::chrono::steady_clock::time_point verdict_at_{};
     std::vector<Seat> seats_;
     int lane_windows_ = 1;
     float* res_ = nullptr;

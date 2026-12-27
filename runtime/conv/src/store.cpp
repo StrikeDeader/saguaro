@@ -14,6 +14,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <system_error>
+#include <thread>
 #include <utility>
 
 namespace saguaro::conv {
@@ -54,6 +56,44 @@ const model::PartRegion& primary(const model::StatePart& p, const model::PartVie
 }
 model::PartRegion& primary(const model::StatePart& p, model::PartView& v) {
     return p.tiers == model::Tier::host ? v.host : v.vram;
+}
+
+// the file's byte ranges into fresh vectors, by up to 8 threads in 8 MiB pieces
+template <class Span>
+bool read_spans(const std::string& path, const std::vector<Span>& spans) {
+    constexpr uint64_t kPiece = 8u << 20;
+    struct Bit {
+        size_t span;
+        uint64_t off, n;
+    };
+    std::vector<Bit> pieces;
+    for (size_t i = 0; i < spans.size(); ++i)
+        for (uint64_t o = 0; o < spans[i].n; o += kPiece) pieces.push_back({i, o, std::min(kPiece, spans[i].n - o)});
+    std::atomic<bool> ok{true};
+    auto run = [&](size_t count, auto&& each) {
+        std::atomic<size_t> next{0};
+        auto work = [&] {
+            try {
+                std::ifstream in(path, std::ios::binary);
+                for (size_t i; ok && (i = next++) < count;)
+                    if (!each(in, i)) ok = false;
+            } catch (const std::exception&) { ok = false; }   // (no memory for it: the file does not come back)
+        };
+        std::vector<std::thread> more;
+        const size_t threads = std::min<size_t>({8, count, std::max(1u, std::thread::hardware_concurrency() / 2)});
+        try {
+            for (size_t t = 1; t < threads; ++t) more.emplace_back(work);
+        } catch (const std::system_error&) {}   // (fewer threads)
+        work();
+        for (std::thread& t : more) t.join();
+    };
+    run(spans.size(), [&](std::ifstream&, size_t i) { spans[i].to->resize(spans[i].n); return true; });
+    run(pieces.size(), [&](std::ifstream& in, size_t i) {
+        const Bit& p = pieces[i];
+        return in.seekg((std::streamoff) (spans[p.span].at + p.off)) &&
+               in.read(reinterpret_cast<char*>(spans[p.span].to->data() + p.off), (std::streamsize) p.n);
+    });
+    return ok;
 }
 
 int64_t runs(const model::StatePart& p) { return std::max(1, p.blocks); }
@@ -141,7 +181,7 @@ Store::Store(const model::ModelSpec& spec, mem::PartMemory& memory, StoreConfig 
         if (spec_.state[i].tiers == model::Tier::host) cfg_.part_dev[i] = -1;
     if (!cfg_.dir.empty())
         io_ = std::make_unique<SessionIo>(
-            [this](void* d, const void* p, int dev, size_t n) { return mem_.copy(d, -1, p, dev, n); }, cfg_.readers, cfg_.io_tap);
+            [this](void* d, const void* p, int dev, size_t n) { return mem_.copy(d, -1, p, dev, n); }, cfg_.readers, cfg_.io_tap, cfg_.io_start);
 }
 
 Store::~Store() {
@@ -1381,9 +1421,11 @@ bool Store::make_resident(Record& r, std::string& err) {
     uint64_t n = 0;
     for (const auto& x : r.parked) n += x.size();
     r.parked.clear();
+    const double ms = ms_since(t0);
     ++stats_.restores;
     stats_.restore_bytes += n;
-    stats_.restore_ms += ms_since(t0);
+    stats_.restore_ms += ms;
+    if (ms >= 100) std::fprintf(stderr, "[host] conv: a chat of %zu tokens back onto the cards (%.0f MB, %.0f ms)\n", r.fed.size(), (double) n / 1e6, ms);
     return true;
 }
 
@@ -1535,6 +1577,8 @@ bool Store::service(size_t budget) {
                 r->tier = Tier::host;
                 r->dirty = false;   // (the file stays until a save replaces it)
                 ++stats_.loads;
+                std::fprintf(stderr, "[host] conv: a chat of %zu tokens read back from its file (%.0f MB, %.0f ms)\n", r->fed.size(),
+                             (double) r->fetch->bytes / 1e6, r->fetch->ms);
             } else {
                 r->fetch_err = r->fetch->err.empty() ? "conv: the file did not read" : r->fetch->err;
             }
@@ -1568,8 +1612,15 @@ bool Store::save(Record& r, std::string& err) {
 }
 
 namespace {
-// A saved file read front to back: its place in the file, and the hash of what was read.
+// A saved file read front to back: its place in the file, and the hash of what was read.  later() leaves a blob for
+// read_spans; hash_spans() then takes those and what was read behind them, in the file's order.
 struct FileIn {
+    struct Span {
+        std::vector<uint8_t>* to;
+        uint64_t at, n;
+        std::vector<uint8_t> after;
+    };
+    std::vector<Span> spans;
     std::ifstream f;
     uint64_t size = 0, pos = 0;
     FileHash hash;
@@ -1580,13 +1631,27 @@ struct FileIn {
         for (uint64_t at = 0; at < n;) {   // (hashed while it is still in the cache)
             const size_t k = (size_t) std::min<uint64_t>(n - at, 1u << 20);
             if (!f.read(reinterpret_cast<char*>(d + at), (std::streamsize) k)) return false;
-            hash.update(d + at, k);
+            if (spans.empty()) hash.update(d + at, k);
+            else spans.back().after.insert(spans.back().after.end(), d + at, d + at + k);
             at += k;
         }
         pos += n;
         return true;
     }
     bool u64(uint64_t& v) { return read(&v, 8); }
+    bool later(std::vector<uint8_t>& to, uint64_t n) {
+        const uint64_t at = pos;
+        if (!skip(n)) return false;
+        if (n) spans.push_back(Span{&to, at, n, {}});
+        return true;
+    }
+    void hash_spans() {
+        for (const Span& s : spans) {
+            hash.update(s.to->data(), s.to->size());
+            hash.update(s.after.data(), s.after.size());
+        }
+        spans.clear();
+    }
     bool skip(uint64_t n) {   // (the hash is void after it)
         if (n > left() || !f.seekg((std::streamoff) n, std::ios::cur)) return false;
         pos += n;
@@ -1657,18 +1722,15 @@ bool Store::read_file(const std::string& path, Record& r, bool index_only, std::
             const model::StatePart& p = spec_.state[i];
             const uint64_t want = ckpt ? (per_cell(p) ? 0 : (uint64_t) p.fixed_bytes) : part_bytes(i, (int64_t) r.fed.size());
             uint64_t m = 0;
-            if (!in.u64(m) || m != want || m > in.left()) return false;
-            if (!v) {
-                if (!in.skip(m)) return false;
-                continue;
-            }
-            (*v)[i].resize(m);
-            if (m && !in.read((*v)[i].data(), m)) return false;
+            if (!in.u64(m) || m != want || m > in.left() || !(v ? in.later((*v)[i], m) : in.skip(m))) return false;
         }
         return true;
     };
     bool read = blobs(index_only ? nullptr : bytes, false) && blobs(index_only ? nullptr : &r.ckpt_fixed, true);
     for (Point& q : r.points) read = read && blobs(index_only ? nullptr : &q.fixed, true) && (index_only || q.fixed.size() == np);
+    // several threads: one spends longer on the fresh memory than on the file, and a first token waits for it
+    read = read && read_spans(path, in.spans);
+    in.hash_spans();
     if (!read) {
         err = "conv: " + path + " is truncated or does not match the model's state parts";
         r.ckpt_fixed.clear();
