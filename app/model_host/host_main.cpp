@@ -1152,6 +1152,10 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
             // (host_plan.hpp's WindowElastic; it runs before the family's Model::quiet, host_loop.cpp's run())
             budget->elastic.quiet(*budget->store, *mem);
         };
+    if (book_as_used) {
+        hc.card_lend = [budget](int dev, uint64_t bytes) { return budget->cards.lend(dev, bytes); };
+        hc.card_back = [budget](int dev) { budget->cards.lend_back(dev); };
+    }
     std::unique_ptr<sample::WindowPicker> picker;
     if (seat.make_picker && hc.head_dev >= 0 && a.pick != "host") picker = seat.make_picker(*memory, hc.head_dev);
     hc.picker = picker.get();
@@ -1176,6 +1180,8 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     info["multi"] = vint(a.parallel);
     info["max_context"] = vint(ctx);
     info["draft"] = vint(model->drafter() ? std::min(a.draft, model->drafter()->max_drafts()) : 0);
+    info["logit_bias"] = vint(1);
+    if (std::find(spec.caps.turbo.begin(), spec.caps.turbo.end(), "skip") != spec.caps.turbo.end()) info["turbo_skip"] = vint(1);
     info["logprobs"] = vint(sample::kTopLogprobs);   // (host-logprobs-142: the server's check_request passes a
                                                       // request's logprobs through to an engine that reports them)
     info["memory"] = vstr(memory->name());

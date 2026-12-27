@@ -248,6 +248,21 @@ void EngineServer::reader(sched::HostLoop& loop) {
                         s.lp_top = x > 0 ? (int) std::min<double>(x, (double) sample::kTopLogprobs) : 0;
                     }
                 }
+                if (b.sampling) {
+                    if (auto it = b.sampling->find("logit_bias"); it != b.sampling->end() && it->second.t == wire::Value::T::Str) {
+                        const char* c = it->second.s.c_str();   // <id>:<bias>,...
+                        while (*c) {
+                            char* e = nullptr;
+                            const long id = std::strtol(c, &e, 10);
+                            if (e == c || *e != ':') break;
+                            c = e + 1;
+                            const float x = std::strtof(c, &e);
+                            if (e == c) break;
+                            s.bias.emplace_back((int32_t) id, x);
+                            c = *e == ',' ? e + 1 : e;
+                        }
+                    }
+                }
                 if (b.sampling) {   // (the server's turbo_keys)
                     if (auto it = b.sampling->find("turbo_drop"); it != b.sampling->end())
                         s.turbo_drop = std::clamp((int) num(it->second), 0, 9);

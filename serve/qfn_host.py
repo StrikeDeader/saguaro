@@ -14,17 +14,16 @@ from pathlib import Path
 
 SWITCH = "SAGUARO_QFN_HOST"
 FILE = "SAGUARO_QFN_HOST_CONFIG"
+EXPERTS = "SAGUARO_QFN_HOST_EXPERTS"     # the adaptive expert tier: on here unless the config says 0
 
-# the engine's load reads these itself (models/qfn/qfn_host.cpp host_args)
-LOAD = frozenset("""--pack --native --expert-profile --expert-profile-save --expert-profile-save-every --profile-readonly
---kv --pool-workers --pool-cores --pool-affinity --vram-reserve-mib --vram-reserve-later-mib --ple-io --ple-row-cache
---ple-gguf --expert-cache --trim-stage-weights --prefill --prefill-pipe --prefill-chunk --layer-split
---split-skip-if-fits --mtp --mtp-max-t --mtp-window --mtp-q4 --mtp-draft-vocab --resident-experts
---resident-cpu-experts --resident-budget-gib --mmap-experts --pcie-frac --pcie-mode --spec-min-p --spec-split
---no-spec-split --adapt-every --adapt-swaps --adapt-min-gain --adapt-decay --adapt-async --memory-limit-mib
---ssd-expert-cache-mib --ssd-expert-cache-headroom-mib --warmup --no-warmup --native-dense-gguf --native-head-gguf
---yarn-orig-ctx --rope-scaling --rope-scale --yarn-ext-factor --yarn-attn-factor --yarn-beta-fast --yarn-beta-slow
---auto-sort-gpus --no-auto-sort-gpus --vram-elastic --vram-segment-mib""".split())
+# the engine's load reads these itself (the same lists as models/qfn/qfn_host.cpp's host_args)
+LOAD = frozenset("""--pack --native --native-dense-gguf --native-head-gguf --expert-profile --expert-profile-save
+--expert-profile-save-every --kv --pool-workers --pool-cores --pool-affinity --vram-reserve-mib --vram-reserve-later-mib
+--vram-elastic --vram-segment-mib --ple-io --ple-row-cache --ple-gguf --expert-cache --prefill --prefill-pipe --short-read
+--memory-limit-mib --resident-experts --resident-cpu-experts --mmap-experts --resident-budget-gib --ssd-expert-cache-mib
+--ssd-expert-cache-headroom-mib --pcie-frac --pcie-mode --spec-min-p --spec-split --no-spec-split --adapt-every --adapt-swaps
+--adapt-min-gain --adapt-decay --adapt-async --mtp --mtp-max-t --mtp-window --mtp-q4 --mtp-draft-vocab --yarn-orig-ctx
+--rope-scaling --rope-scale --yarn-ext-factor --yarn-attn-factor --yarn-beta-fast --yarn-beta-slow""".split())
 
 # the host does these in its own way: option -> what stands there instead
 HOST_WAY = {
@@ -39,16 +38,18 @@ HOST_WAY = {
     "--session-dir-exit-s": "the exit save's own time", "--session-min-free-mib": '"session_keep_free_gb"',
     "--session-save-reclaim": "the host's RAM plan", "--turn-token": "the tokenizer's", "--user-token": "the tokenizer's",
     "--tail-role-token": "the tokenizer's", "--eos": "the tokenizer's", "--eos-ids": "the tokenizer's",
+    "--trim-stage-weights": "always on a layer split",
     "--kv-grow": "the K/V always follows use", "--no-kv-grow": "the K/V always follows use",
 }
 
-# the serve loop's switches that the shared host has a part of its own for (never read there)
+# the serve loop's switches that the shared host has a part of its own for (some are read by the engine's kernels too, so
+# the whole environment goes along)
 HOST_ENV = {
     "SAGUARO_PARK_FAST": "conv::Store", "SAGUARO_ELASTIC_SLOTS": "conv::Store", "SAGUARO_ELASTIC_SLOTS_GIVE": "give_way",
     "SAGUARO_ELASTIC_IDLE": "conv::Store", "SAGUARO_ELASTIC_IDLE_S": "conv::Store", "SAGUARO_ELASTIC_IDLE_FAST_S": "conv::Store",
     "SAGUARO_SLOT_GRID": "conv::Store", "SAGUARO_CACHE_MESSAGE_BOUNDARY": "conv::Store", "SAGUARO_SLOT_ADMIT": "the host loop",
     "SAGUARO_SLOT_ADMIT_CHUNK": "the host loop", "SAGUARO_SLOT_ADMIT_MULTI": "the host loop", "SAGUARO_READ_YIELD": "the host loop",
-    "SAGUARO_READ_YIELD_CHUNK": "the host loop", "SAGUARO_SLOT_COPY_DIRECT": "conv::Store",
+    "SAGUARO_READ_YIELD_CHUNK": "the host loop", "SAGUARO_BATCH_READS_DECODE_SHARE": '"decode_share"', "SAGUARO_SLOT_COPY_DIRECT": "conv::Store",
 }
 
 # answers that would come out different without them: refused, never dropped
@@ -84,6 +85,15 @@ def _whole(opts: dict, key: str):
         return int(v)
     except (TypeError, ValueError):
         raise ValueError(f"{key} {v}: a whole number is expected") from None
+
+
+def _reader(vision: dict) -> dict:
+    """The config's "vision" entry as the host's picture reader takes it (qfn_host.cpp host_vision): whole numbers."""
+    num = lambda k, d: int(vision[k]) if isinstance(vision.get(k), (int, float)) and not isinstance(vision.get(k), bool) else d  # noqa: E731
+    gpu = vision.get("gpu") is True or (isinstance(vision.get("gpu"), int) and not isinstance(vision.get("gpu"), bool))
+    return {"gpu": int(gpu), "no_pad": int(bool(vision.get("no_pad_resize"))), "max_tokens": num("max_tokens", 1024 if gpu else 300),
+            "min_tokens": num("min_tokens", 0), "threads": num("threads", 0), "loan_mib": num("elastic_mib", 1536),
+            "idle_s": num("elastic_idle_s", 30)}
 
 
 def host_exe(cfg: dict) -> str:
@@ -137,9 +147,17 @@ def to_host(cfg: dict, args: list, folder) -> dict:
     root = _whole(rest, "--prompt-cache-root")
     if root is not None:
         out["prompt_cache_root"] = root
-    vision = cfg.get("vision")
+    vision, reader = cfg.get("vision"), None
     if rest.pop("--vision", None) and isinstance(vision, dict) and vision.get("mmproj"):
         out["mmproj"], out["vision_exe"] = str(vision["mmproj"]), str(vision.get("exe") or "")
+        reader = _reader(vision)
+        out["picture_limits"] = {"max_tokens": reader["max_tokens"], "min_tokens": reader["min_tokens"],
+                                 "no_pad": bool(reader["no_pad"])}
+    split = rest.pop("--layer-split", None)
+    if isinstance(split, str) and split != "auto":
+        out["layout"] = split
+    if "decode_share" not in out and (share := env.get("SAGUARO_BATCH_READS_DECODE_SHARE")):
+        out["decode_share"] = float(share)
     way = [k for k in rest if k in HOST_WAY]
     left = [k for k in rest if k not in HOST_WAY]
     if left:
@@ -148,8 +166,14 @@ def to_host(cfg: dict, args: list, folder) -> dict:
     folder.mkdir(parents=True, exist_ok=True)
     file = folder / f"{re.sub(r'[^A-Za-z0-9._-]', '_', str(cfg.get('model_name') or 'qfn'))}-{os.getpid()}.json"
     flat = [x for k, v in load.items() for x in ((k,) if v is True else (k, v))]
-    file.write_text(json.dumps({"args": flat}, indent=1), encoding="utf-8")
+    made: dict = {"args": flat}
+    if reader:
+        made["vision"] = reader
+    if cfg.get("settings"):                                        # (the engine reads the block from a file it is named)
+        made["settings"] = cfg["settings"]
+        flat += ["--settings-file", str(file)]
+    file.write_text(json.dumps(made, indent=1), encoding="utf-8")
     dropped = sorted(k for k in env if k in HOST_ENV)
-    out["env"] = {k: v for k, v in env.items() if k not in HOST_ENV} | {SWITCH: "1", FILE: str(file)}
+    out["env"] = {EXPERTS: "1"} | env | {SWITCH: "1", FILE: str(file)}
     out["host_notes"] = [f"{k}: {HOST_WAY[k]}" for k in sorted(way)] + [f"{k}: {HOST_ENV[k]}" for k in dropped]
     return out

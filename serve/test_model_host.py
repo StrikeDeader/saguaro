@@ -414,8 +414,7 @@ class HostEngineTest(unittest.TestCase):
         self.assertEqual(res.get("out"), toy_greedy(p2, 150))
 
     def test_refusals_carry_their_kind(self):
-        # F7 / F11: the host's context refusal is the server's ContextOverflow kind; a logit_bias is refused, not
-        # dropped
+        # F7 / F11: the host's context refusal is the server's ContextOverflow kind; a banned token does not come
         class Died(RuntimeError):
             pass
 
@@ -427,10 +426,9 @@ class HostEngineTest(unittest.TestCase):
         with self.assertRaises(Overflow) as cm:
             run(e, [5] * (e.max_context + 4), 4)
         self.assertIn(f"maximum context length is {e.max_context}", str(cm.exception))
-        with self.assertRaises(ValueError) as cm:
-            run(e, [5, 6], 4, {"logit_bias": {"7": -100}})
-        self.assertIn("logit_bias", str(cm.exception))
-        self.assertEqual(run(e, [5, 6], 4), toy_greedy([5, 6], 4))
+        want = toy_greedy([5, 6], 4)
+        self.assertEqual(run(e, [5, 6], 4), want)
+        self.assertNotEqual(run(e, [5, 6], 4, {"logit_bias": {want[0]: -100.0}})[0], want[0])   # (a ban holds)
         self.assertTrue(e.alive())
         e.proc.kill()
         e.proc.wait()

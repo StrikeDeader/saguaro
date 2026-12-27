@@ -7064,7 +7064,8 @@ class Service:
             # gl-pictures-141 step 2: the family's own prepare and marker swap (NemoChonk's [IMG] and
             # Glimmer's <|patch|> - each family's serve/families/ module); the rest of the step is the
             # family's.
-            prep = glimmer if getattr(self.template, "glimmer", False) else nemochonk
+            prep = (qwen4 if getattr(self.engine, "family", None) == "qfn"
+                    else glimmer if getattr(self.template, "glimmer", False) else nemochonk)
             pics = prep.prepare_pictures(self, images)
             vframes = glimmer.prepare_videos(self, videos) if videos else []
             # (host-pictures-141 step 4) each picture's key: the first 64 bits of the hash of its sides and
@@ -8187,7 +8188,8 @@ class Service:
                     think_budget, soft = self.lowered_think_budget(
                         think_budget, max_new, 1, reserve_answer=bool(getattr(self.template, "qwen4", False)))
                 if host and self.host_close and self.think_budget > 0:
-                    b, s_ = self.lowered_think_budget(self.think_budget, max_new, len(self.host_close))
+                    b, s_ = self.lowered_think_budget(self.think_budget, max_new, len(self.host_close),
+                                                      reserve_answer=bool(getattr(self.template, "qwen4", False)))
                     sampling = {**(sampling or {}), "_think_budget": b, "_think_soft": s_ or b, "_think_hard": b,
                                 "_think_end": self.host_close[0], "_think_close": self.host_close,
                                 "_think_head": self.host_think}
