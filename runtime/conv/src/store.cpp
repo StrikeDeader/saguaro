@@ -1088,9 +1088,13 @@ bool Store::make_resident(Record& r, std::string& err) {
 
 bool Store::can_park(const Record& r) const {
     if (!cfg_.keep_bytes) return true;
-    uint64_t n = device_bytes(r);
+    return device_bytes(r) + host_bytes() <= cfg_.keep_bytes;
+}
+
+uint64_t Store::host_bytes() const {
+    uint64_t n = 0;
     for (const Record* x : recs_) n += x->tier == Tier::file ? (x->fetch ? x->fetch->bytes : 0) : host_held(*x);
-    return n <= cfg_.keep_bytes;
+    return n;
 }
 
 // ---- the session folder (session_io.hpp's threads)

@@ -4,6 +4,7 @@
 // parts allocated on their own cards (the fake's per-card free figure), and a family that places nothing kept to one
 // card.
 #include "../host_plan.hpp"
+#include "../host_ram.hpp"
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
 #include "toy_family.hpp"
@@ -25,6 +26,7 @@
 #define TEST_GETPID() ::getpid()
 #endif
 #include <filesystem>
+#include <fstream>
 #include <cstdio>
 #include <functional>
 #include <set>
@@ -1134,8 +1136,49 @@ void plan_while_serving() {
     dm->release(held, 1);
 }
 
+// the host's book of RAM: what is free now, not what the machine has, less the reserve and what the chats were promised
+void host_ram_cases() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("host-ram-" + std::to_string(TEST_GETPID()));
+    fs::create_directories(dir / "cg/a");
+    auto put = [&](const char* name, const std::string& text) { std::ofstream(dir / name) << text; };
+    auto meminfo = [&](uint64_t total_gib, uint64_t free_gib) {
+        put("meminfo", "MemTotal: " + std::to_string(total_gib << 20) + " kB\nMemAvailable: " + std::to_string(free_gib << 20) + " kB\n");
+    };
+    maya::platform::RamProbePaths p;
+    p.meminfo = (dir / "meminfo").string();
+    p.self_cgroup = (dir / "cgroup").string();
+    p.cgroup_root = (dir / "cg").string();
+    mem::PlanResult plan;
+    plan.devices.resize(2);
+    plan.devices[0].guarantee = 6ull << 30;
+    plan.devices[1].guarantee = 4ull << 30;
+    app::HostRam r(plan, p);
+    CHECK(r.free_now() == ~0ull && r.book.expert_room() == ~0ull, "no reading: no limit");
+    meminfo(100, 50);
+    CHECK(r.free_now() == 40ull << 30 && r.book.expert_room() == 30ull << 30, "free less a tenth, less the chats' 10 GiB");
+    r.chats(7ull << 30);
+    CHECK(r.book.expert_room() == 37ull << 30, "what the chats hold is no longer kept for them");
+    meminfo(100, 11);
+    CHECK(r.book.expert_room() == 0, "the chats come first");
+#if defined(__linux__)
+    meminfo(100, 50);
+    put("cgroup", "0::/a\n");
+    put("cg/a/memory.max", std::to_string(32ull << 30) + "\n");
+    put("cg/a/memory.current", std::to_string(8ull << 30) + "\n");
+    CHECK(r.free_now() == 14ull << 30, "the cgroup's room (%llu)", (unsigned long long) r.free_now());
+#endif
+    mem::Tag t;
+    t.owner = mem::Owner::experts;
+    (void) r.book.ledger->note_alloc(mem::Where::host_pageable, mem::kNoDevice, 1, 123, t);
+    (void) r.book.ledger->note_alloc(mem::Where::host_pinned, mem::kNoDevice, 0, 7, t);
+    CHECK(r.experts() == 130, "the experts on every node, pinned or not");
+    fs::remove_all(dir);
+}
+
 int main() {
     try {
+        host_ram_cases();
         slide_in_place();
         budget_floor();
         budget_log_cases();
