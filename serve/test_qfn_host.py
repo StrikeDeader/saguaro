@@ -1,11 +1,13 @@
 """serve/test_qfn_host.py - a saguaro-qfn config over the model host (serve/qfn_host.py) and its pictures.  CPU only."""
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -57,9 +59,71 @@ class QfnHost(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SAGUARO_REPEATABLE"):
             self.convert(config(env={"SAGUARO_REPEATABLE": "1"}))
 
-    def test_the_switch(self):
-        self.assertFalse(qfn_host.wanted(config()))
-        self.assertTrue(qfn_host.wanted(config(env={qfn_host.SWITCH: "1"})))
+    def install(self, d, carries=True, host=True):
+        """A config whose saguaro-model is a file in `d`, with or without the QFN engine's line in it."""
+        if host:
+            (Path(d) / "saguaro-model").write_bytes(b"x" * 5000 + (qfn_host.CARRIES if carries else b"") + b"\0y")
+        return {k: v for k, v in config(exe=str(Path(d) / "qfn/saguaro-qfn")).items() if k != "host_exe"}
+
+    def setUp(self):
+        self.shell = os.environ.pop(qfn_host.SWITCH, None)
+
+    def tearDown(self):
+        os.environ.pop(qfn_host.SWITCH, None)
+        if self.shell is not None:
+            os.environ[qfn_host.SWITCH] = self.shell
+
+    def test_the_default(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(sys, "platform", "linux"):
+            cfg = self.install(d)
+            for backend in ("cuda", "hip"):
+                self.assertTrue(qfn_host.wanted({**cfg, "backend": backend}))
+            for backend in ("metal", "intel"):
+                self.assertFalse(qfn_host.wanted({**cfg, "backend": backend}))
+            self.assertFalse(qfn_host.wanted({**cfg, "env": {qfn_host.SWITCH: "0"}}))
+            os.environ[qfn_host.SWITCH] = "0"
+            self.assertFalse(qfn_host.wanted(cfg))
+            self.assertTrue(qfn_host.wanted({**cfg, "env": {qfn_host.SWITCH: "1"}}))       # (the config's own wins)
+            del os.environ[qfn_host.SWITCH]
+            with mock.patch.object(sys, "platform", "win32"):
+                self.assertFalse(qfn_host.wanted(cfg))
+                self.assertTrue(qfn_host.wanted({**cfg, "env": {qfn_host.SWITCH: "1"}}))
+            with mock.patch.object(sys, "platform", "darwin"):
+                for v in ("", "1"):
+                    self.assertFalse(qfn_host.wanted({**cfg, "env": {qfn_host.SWITCH: v}}))
+
+    def test_a_saguaro_model_without_qfn(self):
+        for kw in ({"carries": False}, {"host": False}):
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(sys, "platform", "linux"):
+                cfg = self.install(d, **kw)
+                self.assertFalse(qfn_host.wanted(cfg))
+                self.assertIs(qfn_host.served(cfg, ARGS, d)[0], cfg)
+                self.assertTrue(qfn_host.wanted({**cfg, "env": {qfn_host.SWITCH: "1"}}))   # (asked for: it says what is missing)
+
+    def test_a_config_the_host_does_not_serve_still_starts(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(sys, "platform", "linux"):
+            cfg = self.install(d)
+            out, why = qfn_host.served(cfg, ARGS, d)
+            self.assertEqual((out["exe"], out["family"], why), (str(Path(d) / "saguaro-model"), "qfn", ""))
+            out, why = qfn_host.served(cfg, ARGS + ["--peer-device", "1"], d)
+            self.assertIs(out, cfg)
+            self.assertIn("--peer-device", why)
+            with self.assertRaisesRegex(ValueError, "--peer-device"):
+                qfn_host.served({**cfg, "env": {qfn_host.SWITCH: "1"}}, ARGS + ["--peer-device", "1"], d)
+
+    def test_the_old_engine_s_saved_chats_are_left_alone(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = Path(d) / "sessions"
+            old.mkdir()
+            (old / "chat.sess").write_bytes(b"saguaro-qfn's own")
+            args = [str(old) if a == "/v/sessions" else a for a in ARGS]
+            out, _ = self.convert(config(), args)
+            self.assertEqual(out["session_dir"], str(old / "host"))        # (a folder of its own: never misread)
+            self.assertEqual((old / "chat.sess").read_bytes(), b"saguaro-qfn's own")
+
+    def test_the_cards(self):
+        for gpu, split, want in ((2, "auto", [2]), ("0,2", "auto", [0, 2]), ([1, 3], "9", [1, 3]), (None, "9,18", [0, 1, 2]), (None, None, [0])):
+            self.assertEqual(qfn_host.cards({"gpu": gpu, "layer_split": split}), want)
 
 
 class Tok:

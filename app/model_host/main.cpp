@@ -19,7 +19,13 @@ static std::unique_ptr<saguaro::sample::WindowPicker> make_picker(saguaro::mem::
 }
 #endif
 
+#include <cstdio>
+#include <string>
+
 int main(int argc, char** argv) {
+#if defined(SAGUARO_QFN_HOST_ENGINE)   // (serve/qfn_host.py looks for this line in the program: it serves Qwen's configs)
+    if (argc == 2 && std::string(argv[1]) == "--engines") return std::puts("saguaro-model: carries the QFN engine") < 0;
+#endif
 #if !defined(SAGUARO_GPU_METAL)   // (no Metal kernels: its CPU ones cannot read the GPU's addresses)
     nemochonk::model::register_nemochonk();
 #endif

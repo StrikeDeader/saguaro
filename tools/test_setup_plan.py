@@ -550,5 +550,26 @@ class SetupRunsIt(SetupFlow):
         self.assertIn(f"1 answers at once x {maya.context_label(ROOM)}", out)
 
 
+class ServedByTheModelHost(unittest.TestCase):
+    """A Qwen config is planned by the engine that will serve it."""
+
+    def test_the_engine_asked(self):
+        from serve import qfn_host
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            (d / "qfn").mkdir()
+            (d / "saguaro-model").write_bytes(b"x" * 100 + qfn_host.CARRIES)
+            cfg = {"exe": str(d / "qfn/saguaro-qfn"), "family": "qfn", "gpu": [0], "parallel": 2, "model_name": "Q",
+                   "args": ["--pack", "/m/pack", "--native", "/m/q.gguf", "--max-context", "65536"]}
+            p = d / "c.json"
+            with unittest.mock.patch.object(sys, "platform", "linux"), \
+                    unittest.mock.patch.dict(os.environ, {qfn_host.SWITCH: ""}):
+                exe, out, file = maya.plan_engine(d / "qfn/saguaro-qfn", cfg, p, d)
+                self.assertEqual((exe, out["max_context"], out["parallel"]), (d / "saguaro-model", 65536, 2))
+                self.assertEqual(json.loads(file.read_text())["pack"], "/m/q.gguf")
+                off = {**cfg, "env": {qfn_host.SWITCH: "0"}}
+                self.assertEqual(maya.plan_engine(d / "qfn/saguaro-qfn", off, p, d), (d / "qfn/saguaro-qfn", off, p))
+
+
 if __name__ == "__main__":
     unittest.main()

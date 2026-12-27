@@ -86,6 +86,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -3322,6 +3323,33 @@ def engine_stamp_options(backend: str, archs, nvcc=None, rocm=None, host_compile
     return opts
 
 
+def engine_targets(target: str, backend: str, archs) -> list:
+    """The targets one build of `target` makes.  saguaro-qfn and saguaro-model go together: the model host carries the
+    QFN engine and serves Qwen's configs (serve/qfn_host.py), so a Qwen build makes both, and so does a model host
+    build where saguaro-qfn is installed.  saguaro-qfn alone: a Mac, Windows, and cards below compute capability 6.1, which the
+    model host does not run on."""
+    pair = [QFN_TARGET, MODEL_HOST_TARGET]
+    if WIN or target not in pair or backend not in ("cuda", "hip"):
+        return [target]
+    if backend == "cuda" and any(int(x) < 61 for x in archs or [] if str(x).isdigit()):
+        return [target]
+    return pair if target == QFN_TARGET or qfn_exe().exists() else [target]
+
+
+def engine_mate(target: str, meta: dict) -> str | None:
+    """The other target of `target`'s build (engine_targets), or None.  A prebuilt package holds what it holds."""
+    if meta.get("prebuilt"):
+        return None
+    return next((t for t in engine_targets(target, meta.get("backend") or "cuda", meta.get("archs")) if t != target), None)
+
+
+def engines_clean_step(targets: list, clean: bool, from_clean: bool) -> dict:
+    """cmake_steps' clean for a clean rebuild; after build/qfn was moved aside the model host's outputs go too."""
+    drop = targets if clean else [t for t in targets if t == MODEL_HOST_TARGET and from_clean
+                                  and len(targets) > 1 and exe_for_target(t).exists()]
+    return {"clean": target_clean_step(BUILD, *drop)} if drop else {}
+
+
 def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, soft=False,
                    target: str = "maya", isa_floor: str | None = None, clean: bool = False) -> dict | None:
     """cmake configure + build of the `maya` target (DeepSeek: `maya-ds4`) in build/; the exact commands are
@@ -3357,8 +3385,10 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
              "-DMAYA_ENABLE_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={cuda_archs}",
              "-DMAYA_NATIVE_EXPERTS=ON", "-DMAYA_BUILD_TESTS=OFF",
              f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc), f"-DMAYA_GGML_DIR={llama}"]
-    if target == QFN_TARGET:                       # (engines/qfn by the top project: <build>/qfn)
-        conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}"]
+    targets = engine_targets(target, "cuda", archs)
+    if QFN_TARGET in targets:                      # (engines/qfn by the top project: <build>/qfn)
+        conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}",
+                 f"-DSAGUARO_QFN_HOST={'ON' if MODEL_HOST_TARGET in targets else 'OFF'}"]
         floor = qfn_isa_floor(archs, isa_floor)
         if floor:                                    # (issue #1: an older CPU names its floor; CMakeLists passes
             conf.append(f"-DSAGUARO_QFN_ISA_FLOOR={floor}")   #  it to engines/qfn only on an all-pre-Turing arch list)
@@ -3382,7 +3412,7 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     # engine (-DSAGUARO_BUILD_STAMP, printed on its first load line) and written to build/<target>.stamp once the
     # build works; --update rebuilds the engine from a clean build dir when the tree's stamp is not it (item 2).
     stamp_opts = engine_stamp_options("cuda", archs, nvcc=nvcc, host_compiler=host_compiler, isa_floor=isa_floor)
-    stamp = BS.compute_stamp(ROOT, target, stamp_opts)
+    stamp = BS.compute_stamp(ROOT, targets[0], stamp_opts)
     conf += [f"-DSAGUARO_BUILD_STAMP={stamp}"]
     # (CMake's compiler checks see only the chosen cards, numbered as nvidia-smi numbers them)
     env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(str(i) for i in gpu_ids))
@@ -3393,11 +3423,13 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     # building (target_clean_step - never the folder's whole clean, which takes the other engines with it), so a
     # stamp mismatch rebuilds it with nothing stale to link - the shared build/ folder's equivalent of a clean build
     # dir (saguaro-qfn's own build/qfn folder is moved aside by the caller instead: a whole folder, nothing stale).
-    build = [cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)]
+    build = [cmake, "--build", str(BUILD), "--target", *targets, "-j", str(jobs)]
     from_clean = clean_build_start(target, clean)
+    for t in targets:
+        BS.drop_clean_marker(BUILD, t)
     say("  Compiling the engine for " + ", ".join(f"sm_{x}" for x in archs) + " (a few minutes) ...")
     stopped = cmake_steps(conf, build, env, "build-saguaro.bat", nvcc=nvcc,
-                          **({"clean": target_clean_step(BUILD, target)} if clean else {}))
+                          **engines_clean_step(targets, clean, from_clean))
     if stopped:
         return stop(stopped)
     # the targets compiled from this source for these GPUs (a GLM-5.3-Flash and a DeepSeek setup share build/)
@@ -3405,12 +3437,13 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     same = old.get("src") == src and old.get("archs") == archs and old.get("nvcc") == nvcc
     meta = {"src": src, "archs": archs, "gpu_ids": list(gpu_ids), "nvcc": nvcc, "host_compiler": host_compiler,
             "llama": str(llama), "lib_dirs": cuda_lib_dirs(nvcc), "date": time.strftime("%Y-%m-%d %H:%M"),
-            "targets": sorted({target} | (set(old.get("targets") or ["maya"]) if same else set()))}
+            "targets": sorted(set(targets) | (set(old.get("targets") or ["maya"]) if same else set()))}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
-    clean_build_done(target, stamp_opts, stamp, from_clean)   # (item 1: build/<target>.stamp, + .clean)
-    ok(f"engine compiled: {exe_for_target(target)}")
-    if target == QFN_TARGET:
-        drop_stale_kq_libs(exe_for_target(target).parent)   # (an older install's kernel libraries, never loaded again)
+    for t in targets:                                  # (item 1: build/<target>.stamp, + .clean)
+        clean_build_done(t, stamp_opts, BS.compute_stamp(ROOT, t, stamp_opts), from_clean)
+    ok("engine compiled: " + ", ".join(str(exe_for_target(t)) for t in targets))
+    if QFN_TARGET in targets:
+        drop_stale_kq_libs(exe_for_target(QFN_TARGET).parent)   # (an older install's kernel libraries, never loaded again)
     return meta
 
 
@@ -3474,14 +3507,14 @@ def clean_build_done(target: str, stamp_opts: dict, stamp: str, from_clean: bool
         BS.write_clean_marker(BUILD, target, stamp)
 
 
-def target_clean_step(bdir: Path, target: str) -> list:
+def target_clean_step(bdir: Path, *targets: str) -> list:
     """The clean rebuild's clean of ONE target in a shared Ninja build folder: `ninja -t clean <target>` removes
     that target's outputs and the files built to make them, nothing else.  Not `cmake --build --clean-first`: on
     Ninja that is the folder's whole `clean`, and since the one-CMake build (engines/qfn is the top project's
     <build>/qfn sub-build) it deleted saguaro-qfn and its libsaguaro_kq*.so whenever another engine of the folder
     was rebuilt after it (v1.4.0-beta.5 on mangonel: "Cleaning... 301 files" by maya-ds4's rebuild)."""
     ninja = venv_tool("ninja") or shutil.which("ninja") or "ninja"
-    return [ninja, "-C", str(bdir), "-t", "clean", target]
+    return [ninja, "-C", str(bdir), "-t", "clean", *targets]
 
 
 def cmake_steps(conf, build, env, bat_name: str, vcvars=None, nvcc=None, what="the engine",
@@ -3718,14 +3751,16 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
              f"-DCMAKE_HIP_ARCHITECTURES={';'.join(pc['archs'])}",
              f"-DCMAKE_HIP_COMPILER={clang.as_posix()}", f"-DCMAKE_PREFIX_PATH={root.as_posix()}",
              f"-DMAYA_GGML_DIR={llama.as_posix()}"]
-    if target == QFN_TARGET:                       # (engines/qfn by the top project for these archs: <build>/qfn)
-        conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}"]
+    targets = engine_targets(target, "hip", pc["archs"])
+    if QFN_TARGET in targets:                      # (engines/qfn by the top project for these archs: <build>/qfn)
+        conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}",
+                 f"-DSAGUARO_QFN_HOST={'ON' if MODEL_HOST_TARGET in targets else 'OFF'}"]
     if not WIN and root == Path("/usr"):   # a distribution's ROCm: CMake's HIP check looks for hip-lang under this root
         conf.append(f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}")
     # The engine build stamp (PLAN-build-stamp-1310 item 1), as compile_engine's for CUDA: this tree + these options
     # hashed, compiled into the engine and written to build/<target>.stamp once the build works.
     stamp_opts = engine_stamp_options("hip", pc["archs"], rocm=root)
-    stamp = BS.compute_stamp(ROOT, target, stamp_opts)
+    stamp = BS.compute_stamp(ROOT, targets[0], stamp_opts)
     conf += [f"-DSAGUARO_BUILD_STAMP={stamp}"]
     jobs = max(1, min(4, (os.cpu_count() or 4) // 2))
     fresh_qfn_build(BUILD / "qfn")        # (an engines/qfn cache of before the SAGUARO_* rename cannot re-configure)
@@ -3733,11 +3768,12 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
     vcvars = S.find_vcvars(cuda=False) if WIN else None
     # clean (PLAN-build-stamp-1310 item 2): this target's outputs are dropped before building (target_clean_step;
     # saguaro-qfn's own build/qfn folder is moved aside by the caller instead - a whole folder, nothing stale).
-    hip_build = [cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)]
+    hip_build = [cmake, "--build", str(BUILD), "--target", *targets, "-j", str(jobs)]
     from_clean = clean_build_start(target, clean)
+    for t in targets:
+        BS.drop_clean_marker(BUILD, t)
     if cmake_steps(conf, hip_build, env,
-                   "build-saguaro-hip.bat", vcvars=vcvars,
-                   **({"clean": target_clean_step(BUILD, target)} if clean else {})):
+                   "build-saguaro-hip.bat", vcvars=vcvars, **engines_clean_step(targets, clean, from_clean)):
         if soft:
             # (not the engine compiled before: it is from the older source, and this version's server and config
             #  start it with settings it may not know or silently ignore - #805's start failed that way)
@@ -3750,17 +3786,18 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
         fail("the HIP engine build failed", "see the compiler output above" +
              (" - " + VS2026_HIP_HINT if vs_2026(vcvars) else ""))
     if WIN:                                            # (lib_dirs keeps the libraries; saguaro-qfn sits in its own
-        for d in dict.fromkeys((EXE.parent, exe_for_target(target).parent)):   #  build-hip\qfn folder)
+        for d in dict.fromkeys((EXE.parent, *(exe_for_target(t).parent for t in targets))):   #  build-hip\qfn folder)
             copy_hip_dlls(bindir, d)
     old = read_json(STAMP)   # (the targets compiled from this source: a GLM-5.3-Flash and a DeepSeek setup share it)
     same = old.get("backend") == "hip" and old.get("src") == src and old.get("archs") == pc["archs"]
     meta = {"backend": "hip", "src": src, "archs": pc["archs"], "rocm": str(root),
             "gpu_ids": [g["index"] for g in pc["gpus"]], "llama": str(llama),
             "lib_dirs": [str(bindir if WIN else root / "lib")], "date": time.strftime("%Y-%m-%d %H:%M"),
-            "targets": sorted({target} | (set(old.get("targets") or ["maya"]) if same else set()))}
+            "targets": sorted(set(targets) | (set(old.get("targets") or ["maya"]) if same else set()))}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
-    clean_build_done(target, stamp_opts, stamp, from_clean)   # (item 1: build/<target>.stamp, + .clean)
-    ok(f"engine compiled: {exe_for_target(target)}")
+    for t in targets:                                  # (item 1: build/<target>.stamp, + .clean)
+        clean_build_done(t, stamp_opts, BS.compute_stamp(ROOT, t, stamp_opts), from_clean)
+    ok("engine compiled: " + ", ".join(str(exe_for_target(t)) for t in targets))
     return meta
 
 
@@ -3966,13 +4003,13 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
     if backend == "hip":
         if (exe.exists() and not a.rebuild and meta.get("backend") == "hip" and meta.get("src") == src
                 and meta.get("archs") == pc["archs"] and meta.get("rocm") == pc["rocm"]
-                and target in (meta.get("targets") or ["maya"])):
+                and set(engine_targets(target, "hip", pc["archs"])) <= set(meta.get("targets") or ["maya"])):
             ok(f"HIP engine already compiled: {exe}")
             return meta
         return compile_with_migration(bcfg, setup_build_meta(a, pc, meta), backend, src, llama, target,
                                       lambda: compile_engine_hip(pc, llama, src, target=target, clean=clean))
     if (exe.exists() and not a.rebuild and meta.get("src") == src and set(pc["archs"]) <= set(meta.get("archs", []))
-            and target in (meta.get("targets") or ["maya"])
+            and set(engine_targets(target, "cuda", meta.get("archs"))) <= set(meta.get("targets") or ["maya"])
             and (not a.nvcc or a.nvcc == meta.get("nvcc"))
             and (not a.host_compiler or a.host_compiler == meta.get("host_compiler"))):
         ok(f"engine already compiled for " + ", ".join(f"sm_{x}" for x in meta["archs"]) + f": {exe}")
@@ -4038,7 +4075,8 @@ def refresh_engine(cfg: dict) -> str | None:
     src = S.source_hash(S.ENGINE_SOURCES)
     if cfg.get("backend") == "metal" and target == "maya":
         target = "maya-metal"                          # (the Metal stamp names GLM's target so)
-    if meta.get("src") == src and target in (meta.get("targets") or ["maya"]):
+    mate = engine_mate(target, meta)
+    if meta.get("src") == src and {target, mate or target} <= set(meta.get("targets") or ["maya"]):
         refresh_start_vision(cfg)
         return
     _rebuild_engine_from_meta(cfg, meta, target, src)
@@ -4170,6 +4208,10 @@ def engine_stamp_verdict(cfg: dict, aside: Path | None = None) -> tuple:
         if engine_outputs_missing(Path(str(exe)), aside) or \
                 stamp_binary_stale(aside if aside is not None else Path(str(exe)), stamp_path):
             verdict = "rebuild"
+    mate = engine_mate(target, read_json(STAMP)) if verdict == "current" and target == QFN_TARGET else None
+    if mate and (not exe_for_target(mate).is_file()        # (the model host that serves this Qwen config)
+                 or BS.verdict(ROOT, mate, BS.read_stamp(BUILD / f"{mate}.stamp"))[0] != "current"):
+        verdict = "rebuild"
     return (verdict, target, expected)
 
 
@@ -4361,6 +4403,8 @@ def stamp_clean_rebuild(cfg: dict, target: str, expected: str | None, why: str |
         return None
     old = BS.read_stamp(BUILD / f"{target}.stamp")
     old_s = (old or {}).get("stamp") or "missing"
+    if not why and old_s == expected:
+        why = f"{MODEL_HOST_TARGET}, which serves Qwen's configs, is missing or not this tree's"
     if why:
         say(f"  {target}: {why} - rebuilding it from a clean build dir ...")
     else:
@@ -5101,6 +5145,23 @@ def _plan_exit_words(rc: int) -> str:
     return f"exit code {rc}"
 
 
+def plan_engine(exe: Path, cfg: dict, cfg_path: Path, folder) -> tuple:
+    """(engine, config, its file) the plan check asks: a Qwen config the model host serves is planned by the model host,
+    from the config the server would start (written into `folder`)."""
+    from serve import qfn_host
+    if config_family(cfg) != "qfn" or Q.is_model_host(cfg) or not qfn_host.wanted(cfg):
+        return exe, cfg, cfg_path
+    from serve import qfn_engine as QE
+    with contextlib.redirect_stdout(io.StringIO()):
+        out, _ = qfn_host.served(cfg, lambda: QE.engine_args(cfg), folder)
+    if out is cfg:
+        return exe, cfg, cfg_path
+    out.pop("host_notes", None)
+    file = Path(folder) / "plan.json"
+    file.write_text(json.dumps(out), encoding="utf-8")
+    return Path(out["exe"]), out, file
+
+
 def plan_verdict(exe: Path, cfg_path: Path, timeout: int = 120) -> tuple[dict | None, str]:
     """The CTX-8 check's engine half (ARCH 5.2b): the NEW engine's planner answers for this config - `exe --plan
     --settings-file <config> --json`, the format p3-plan-at-load's --plan adds: one JSON verdict on stdout,
@@ -5126,33 +5187,35 @@ def plan_verdict(exe: Path, cfg_path: Path, timeout: int = 120) -> tuple[dict | 
     that text (PLAN-model-host-plan-141 item 2).  Nothing here loads weights: the planner is pure arithmetic
     over the config and the machine's facts (the strata-plan precedent), and an engine that does not answer
     in time is killed, not left running."""
-    if not exe.is_file():
-        return None, f"missing engine: {exe} is not there"
-    cmd = [str(exe), "--plan", "--settings-file", str(cfg_path), "--json"]
-    try:
-        cfg = read_json(cfg_path)
-        is_planner = families.planner(setup_family(cfg))
-    except (ImportError, OSError, TypeError, ValueError, SystemExit, KeyError):
-        cfg, is_planner = {}, False
-    try:
-        env = plan_engine_env(cfg) if cfg else plan_engine_env(read_json(cfg_path))
-        devs = CV.seen_devices(cfg) if Q.is_model_host(cfg) else None
-        if isinstance(devs, list) and devs:            # (as the start numbers them: 1.4.1's setup wrote the machine's)
-            cmd += ["--devices", ",".join(map(str, devs))]
-    except (ImportError, OSError, TypeError, ValueError, SystemExit) as e:   # (no verdict: never a refusal)
-        return None, f"the config's cards could not be read ({e})"
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
-    except subprocess.TimeoutExpired:
-        return None, f"the engine did not answer in {timeout} s"
-    except FileNotFoundError as e:                          # (the file vanished between the check and the run)
-        return None, f"missing engine: {exe} could not be found ({e.strerror or e})"
-    except OSError as e:
-        return None, f"the engine could not be run ({e.strerror or e})"
-    if _plan_crashed(r.returncode):
-        return None, f"crash: the engine crashed ({_plan_exit_words(r.returncode)}) - no plan verdict"
-    if r.returncode not in (0, 1):
-        return None, f"no plan verdict in its answer (exit {r.returncode})"
+    with tempfile.TemporaryDirectory(prefix="saguaro-plan-") as folder:
+        try:
+            cfg = read_json(cfg_path)
+            exe, cfg, cfg_path = plan_engine(exe, cfg, cfg_path, folder)
+            is_planner = families.planner(setup_family(cfg))
+        except (ImportError, OSError, TypeError, ValueError, SystemExit, KeyError):
+            cfg, is_planner = {}, False
+        if not exe.is_file():
+            return None, f"missing engine: {exe} is not there"
+        cmd = [str(exe), "--plan", "--settings-file", str(cfg_path), "--json"]
+        try:
+            env = plan_engine_env(cfg) if cfg else plan_engine_env(read_json(cfg_path))
+            devs = CV.seen_devices(cfg) if Q.is_model_host(cfg) else None
+            if isinstance(devs, list) and devs:            # (as the start numbers them: 1.4.1's setup wrote the machine's)
+                cmd += ["--devices", ",".join(map(str, devs))]
+        except (ImportError, OSError, TypeError, ValueError, SystemExit) as e:   # (no verdict: never a refusal)
+            return None, f"the config's cards could not be read ({e})"
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+        except subprocess.TimeoutExpired:
+            return None, f"the engine did not answer in {timeout} s"
+        except FileNotFoundError as e:                          # (the file vanished between the check and the run)
+            return None, f"missing engine: {exe} could not be found ({e.strerror or e})"
+        except OSError as e:
+            return None, f"the engine could not be run ({e.strerror or e})"
+        if _plan_crashed(r.returncode):
+            return None, f"crash: the engine crashed ({_plan_exit_words(r.returncode)}) - no plan verdict"
+        if r.returncode not in (0, 1):
+            return None, f"no plan verdict in its answer (exit {r.returncode})"
     verdict = _plan_json(r.stdout or "")
     if verdict is None:
         if r.returncode == 1 and is_planner:
@@ -5727,7 +5790,20 @@ def do_update(a) -> int:
         # (the engine's own record and clean marker, build/<target>.stamp and .clean: --update's "up to date" reads
         #  them, so they go back with the engine; and the picture reader's stamp, with the reader)
         own = engine_stamp_target(cfg)
-        engine_records = files_before(*([BUILD / f"{own}.stamp", BUILD / f"{own}.clean"] if own else []))
+        mate = engine_mate(own, read_json(STAMP)) if exe in version_engine_targets() else None
+        mate_exe = exe_for_target(mate) if mate else None   # (built with it: engine_targets)
+        if mate_exe is not None:
+            mate_old, mate_aside, why = aside_if_in_use(mate_exe)
+            if why:
+                warn(f"{p.name}: {mate_exe} is in use and could not be moved aside ({why}): stop the server that runs "
+                     f"it, then run {ME} --update again")
+                if aside is not None:
+                    os.replace(aside, exe)
+                failed.append(p)
+                continue
+        else:
+            mate_old = mate_aside = None
+        engine_records = files_before(*(BUILD / f"{t}{x}" for t in (own, mate) if t for x in (".stamp", ".clean")))
         exe_before = old.read_bytes() if old.is_file() else None             #  symlinked path must back the same
         #  file the build swaps)
         # The engine from before, kept where the build cannot take it with the folder it rebuilds (#805's rule: a
@@ -5738,6 +5814,7 @@ def do_update(a) -> int:
         stage = BUILD / UPDATE_PREV_DIR
         shutil.rmtree(stage, ignore_errors=True)
         backup, lib_stage = None, []
+        mate_backup = stage_update_prev(mate_old, stage) if mate_old is not None and mate_old.is_file() else None
         if exe_before is not None:
             backup = stage_update_prev(old, stage)
             for lib in engine_runtimes(old):
@@ -5764,6 +5841,8 @@ def do_update(a) -> int:
                 shutil.rmtree(stage, ignore_errors=True)       #  well: this config is not updated, and the engine's
                 if aside is not None:                          #  copies - if any were taken - go with the undone
                     os.replace(aside, exe)                     #  move, so the config is left exactly as the
+                if mate_aside is not None:
+                    os.replace(mate_aside, mate_exe)
                 failed.append(p)                               #  update found it
                 continue
             vbackup = stage_update_prev(vold, stage)           # (the reader from before, kept out of the build's way)
@@ -5818,6 +5897,8 @@ def do_update(a) -> int:
             broken = True                                     #  no trace of the real cause)
         if broken:
             if phase == "engine":
+                if mate_exe is not None:
+                    mate_aside = restore_engine_prev(p.name, mate_exe, mate_aside, mate_backup, [], stamp_before)
                 aside = restore_engine_prev(p.name, exe, aside, backup, lib_stage, stamp_before)
                 put_files_back(engine_records)
                 vaside = restore_reader_aside(p.name, vexe, vaside)
@@ -5827,6 +5908,7 @@ def do_update(a) -> int:
                 vaside = restore_reader_prev(p.name, vexe, vaside, vbackup)
                 put_files_back(reader_records)
             shutil.rmtree(stage, ignore_errors=True)          # (the copies from before have done their work)
+            clear_aside(mate_aside, p.name)
             clear_aside(aside, p.name)                        # (the files from before, moved aside because a
             clear_aside(vaside, p.name)                       #  process ran them: gone when nothing holds them)
             failed.append(p)
@@ -5837,6 +5919,9 @@ def do_update(a) -> int:
         if aside is not None and not exe.exists():
             os.replace(aside, exe)
             aside = None
+        if mate_aside is not None and not mate_exe.exists():
+            os.replace(mate_aside, mate_exe)
+            mate_aside = None
         if vaside is not None and not vexe.exists():
             os.replace(vaside, vexe)
             vaside = None
@@ -5883,6 +5968,8 @@ def do_update(a) -> int:
                      f" - the update stopped before switching.  The choices: {choices_text}.  The note is at "
                      f"{UPDATE_BLOCKED}, the server shows it under /health until an update completes")
                 write_update_blocked_note(p, verdict, why_stopped)
+                if mate_exe is not None:
+                    mate_aside = restore_engine_prev(p.name, mate_exe, mate_aside, mate_backup, [], stamp_before)
                 aside = restore_engine_prev(p.name, exe, aside, backup, lib_stage, stamp_before)
                 put_files_back(engine_records)
                 vaside = restore_reader_prev(p.name, vexe, vaside, vbackup)
@@ -5896,10 +5983,12 @@ def do_update(a) -> int:
                         ok(f"the checkout is back where it was ({prev_ref[:12]}) - the update stopped before "
                            f"switching")
                 shutil.rmtree(stage, ignore_errors=True)
+                clear_aside(mate_aside, p.name)
                 clear_aside(aside, p.name)
                 clear_aside(vaside, p.name)
                 return 1
         shutil.rmtree(stage, ignore_errors=True)          # (the copies from before: done with them)
+        clear_aside(mate_aside, p.name)
         clear_aside(aside, p.name)
         clear_aside(vaside, p.name)
         rebuilt = (STAMP.read_bytes() if STAMP.exists() else None) != stamp_before or \

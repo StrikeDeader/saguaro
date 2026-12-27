@@ -203,9 +203,21 @@ class VerdictTest(unittest.TestCase):
             (build / "saguaro-qfn.stamp").write_text(json.dumps(rec))
             with mock.patch.object(SG, "ROOT", root), mock.patch.object(SG, "BUILD", build), \
                     mock.patch.object(SG, "STAMP", build / "MAYA-BUILD.json"), \
+                    mock.patch.object(SG, "MODEL_HOST_EXE", build / "saguaro-model"), \
                     mock.patch.object(SG, "version_engine_targets",
                                       return_value={(build / "qfn" / "saguaro-qfn").resolve(): "saguaro-qfn"}):
+                # (saguaro-model serves this config: missing, or another tree's, is not current)
+                self.assertEqual(SG.engine_stamp_verdict(cfg)[0], "rebuild")
+                (build / "saguaro-model").write_text("host")
+                self.assertEqual(SG.engine_stamp_verdict(cfg)[0], "rebuild")
+                BS.write_stamp(build / "saguaro-model.stamp", "saguaro-model", OPTS,
+                               BS.compute_stamp(root, "saguaro-model", OPTS))
                 self.assertEqual(SG.engine_stamp_verdict(cfg)[0], "current")
+                # (cards the model host does not run on, a Mac, a prebuilt package: saguaro-qfn alone)
+                (build / "saguaro-model").unlink()
+                for meta in ({"archs": ["60"]}, {"backend": "metal"}, {"prebuilt": True}):
+                    (build / "MAYA-BUILD.json").write_text(json.dumps(meta))
+                    self.assertEqual(SG.engine_stamp_verdict(cfg)[0], "current", meta)
                 # the tree moves: the stamp is no longer the tree's
                 (root / "engines/qfn" / "src" / "iq_kernels.cu").write_text("__global__ void iq() { /* x */ }\n")
                 v, t, exp = SG.engine_stamp_verdict(cfg)

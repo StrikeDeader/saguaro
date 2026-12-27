@@ -2411,12 +2411,26 @@ untested and refused unless this is set when the setup or `--check` runs (in the
 
 `./saguaro.sh --setup --model qwen3.8-flash-next` sets up Qwen3.8-Flash-Next (unsloth's UD-Q4_K_XL and Q8_0 quants,
 and Blackfrost-AI's CYBER-FROST fine-tune as a quant of its own - see the last section) on
-its own engine, `saguaro-qfn` (the tree in `engines/qfn`), served by the shared server's batch driver (`serve/qfn_engine.py`). The
+the QFN engine (the tree in `engines/qfn`): inside Saguaro's model host on Linux with NVIDIA or AMD cards, or as its own program, `saguaro-qfn`. The
 settings sit in three places, and the tables below cover all three: the engine's command-line options go in the config's
 `"args"`, `SAGUARO_*` environment variables go in the config's `"env"` (the engine's) or in the server's own environment,
 and what is neither goes in the config as its own key. The engine reads a few hundred further `SAGUARO_*` switches for
 its kernels, its graphs and its debugging; those are development knobs documented in the engine's source comments, not
 here. Rows that change the model's tokens say so; the rest are exact (the same answers, some faster).
+
+<a id="qwen-on-the-model-host"></a>**Which program serves it: `SAGUARO_QFN_HOST`** (the config's `"env"`, or the shell; the config wins). Both Qwen
+models use the same config either way.
+
+| `SAGUARO_QFN_HOST` | What serves the config |
+| --- | --- |
+| not set (the default) | Linux with NVIDIA or AMD cards: Saguaro's model host, `saguaro-model`, when it was built with the QFN engine (the setup and `--update` build it so, beside `saguaro-qfn`). A config with an option the model host does not have starts on `saguaro-qfn`, and the start names that option. A Mac, Windows, and an NVIDIA card below compute capability 6.1: `saguaro-qfn` |
+| `0` | `saguaro-qfn`, as before 1.4.3 |
+| `1` | the model host; a config it cannot serve does not start, and the message says why. A Mac: `saguaro-qfn`. Windows: the setup does not build the model host with the QFN engine |
+
+If a start on the model host fails, `"SAGUARO_QFN_HOST": "0"` in the config's `"env"` starts the same config on
+`saguaro-qfn`. Each program keeps its saved chats in a folder of its own (the model host's is `host` in the session
+folder) and never reads the other's: after a change of program a chat is read once more from its text. The engine's
+options below apply to both; the start line names those the model host handles in its own way.
 
 **Long contexts.** The setup offers the contexts up to the model's trained 262144, and past it in whole 64K steps to
 1048576 - 512K and 1M - which run on the elastic YaRN: the config carries `--rope-scaling yarn` with
@@ -2805,7 +2819,8 @@ Qwen3.8-Flash-Next: its kernels are compiled for both models' sizes and the engi
 command-line options, the same `SAGUARO_*` tuning keys - every row of the
 [Qwen3.8-Flash-Next](#qwen38-flash-next-saguaro-qfn) section above applies as it is, and the setup writes QFN's
 args and layout tuning into the config's `"args"` / `"env"`. The model, the quant ladder and where each one fits
-are in [Qwen4-35B-A3B](models/qwen4-35b-a3b.md). On a Mac the same model runs on QFN's Metal engine, also
+are in [Qwen4-35B-A3B](models/qwen4-35b-a3b.md); which program serves it, `saguaro-model` or `saguaro-qfn`:
+[SAGUARO_QFN_HOST](#qwen-on-the-model-host). On a Mac the same model runs on QFN's Metal engine, also
 `saguaro-qfn` ([METAL.md](METAL.md#qwen4)).
 
 The runtime path is gone: the q36 driver (`engines/qfn/src/qwen35`, built as `strata-q36`) was removed in 1.3.0,

@@ -190,6 +190,49 @@ class CompileLines(unittest.TestCase):
             self.assertEqual(k1["clean"], ["/venv/ninja", "-C", str(build), "-t", "clean", "maya-ds4"])
             self.assertNotIn("clean", k2)                    # (no clean asked: the line is as it always was)
 
+    def test_a_qwen_build_makes_the_model_host_too(self):
+        def lines(root, target, archs, hip=False, clean=False):
+            build, got = root / "build", []
+            with contextlib.ExitStack() as st:
+                for name, val in (("BUILD", build), ("STAMP", build / "MAYA-BUILD.json"), ("ROOT", root),
+                                  ("MODEL_HOST_EXE", build / "saguaro-model"), ("EXE", build / "saguaro-glm"), ("WIN", False)):
+                    st.enter_context(patch.object(SG, name, val))
+                for name, val in (("pick_cmake", "cmake"), ("cached_generator", None), ("toolkit_root_defs", []),
+                                  ("cuda_lib_dirs", []), ("say", None), ("ok", None), ("venv_tool", "/venv/ninja"),
+                                  ("hip_toolchain", (Path("/opt/rocm"), Path("/opt/rocm/bin/clang++"), Path("/opt/rocm/bin"), {}))):
+                    st.enter_context(patch.object(SG, name, return_value=val))
+                st.enter_context(patch.object(SG.BS, "compute_stamp", side_effect=lambda r, t, o: t.ljust(32, "0")))
+                st.enter_context(patch.object(SG, "cmake_steps", side_effect=lambda *a, **k: got.append((a, k)) or None))
+                if hip:
+                    SG.compile_engine_hip({"archs": archs, "gpus": [{"index": 0}]}, root / "llama", "src", target=target, clean=clean)
+                else:
+                    SG.compile_engine(archs, [0], "/nvcc", None, root / "llama", "src", target=target, clean=clean)
+            conf, line = got[0][0][0], got[0][0][1]
+            made = line[line.index("--target") + 1:line.index("-j")]
+            return made, "-DSAGUARO_QFN_HOST=ON" in conf, got[0][1].get("clean"), \
+                sorted(p.stem for p in build.glob("*.stamp")), conf
+
+        both = ["saguaro-qfn", "saguaro-model"]
+        for hip, archs in ((False, ["75"]), (True, ["gfx1201"])):
+            with tempfile.TemporaryDirectory(dir=_scratch()) as t:
+                root = Path(t)
+                (root / "build").mkdir()
+                made, on, _, stamps, conf = lines(root, "saguaro-model", archs, hip)    # (no Qwen here: the host alone)
+                self.assertEqual((made, on, stamps), (["saguaro-model"], False, ["saguaro-model"]))
+                made, on, _, stamps, conf = lines(root, "saguaro-qfn", archs, hip)
+                self.assertEqual((made, on, stamps), (both, True, sorted(both)))
+                self.assertIn("-DSAGUARO_BUILD_STAMP=" + "saguaro-qfn".ljust(32, "0"), conf)
+                (root / "build/qfn").mkdir()
+                (root / "build/qfn/saguaro-qfn").write_text("x")
+                made, on, clean, _, _ = lines(root, "saguaro-model", archs, hip, clean=True)   # (Qwen is installed: it stays in)
+                self.assertEqual((made, on, clean[-3:]), (both, True, ["clean"] + both))
+        for hip, archs in ((False, ["75"]), (True, ["gfx1201"])):                       # (Windows: saguaro-qfn alone)
+            with patch.object(SG, "WIN", True):
+                self.assertEqual(SG.engine_targets("saguaro-qfn", "hip" if hip else "cuda", archs), ["saguaro-qfn"])
+        with tempfile.TemporaryDirectory(dir=_scratch()) as t:                          # (a P100: saguaro-qfn alone)
+            (Path(t) / "build").mkdir()
+            self.assertEqual(lines(Path(t), "saguaro-qfn", ["60"])[:2], (["saguaro-qfn"], False))
+
     def test_metal_clean_rebuild_cleans_only_its_target(self):
         with tempfile.TemporaryDirectory(dir=_scratch()) as t:
             build = Path(t) / "build-metal"

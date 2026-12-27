@@ -15,6 +15,8 @@ compile: cmake is replaced.
 from __future__ import annotations
 
 import hashlib
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -217,6 +219,40 @@ class UpdateOnAFakeInstall(unittest.TestCase):
         self.assertEqual(built, ["maya"])                                          # (only the differing
         self.assertEqual(inst.exe["glm"].read_text(), "engine-maya-after")         #  record's engine ...)
         self.assertEqual(inst.exe["ds4"].read_text(), "engine-ds4-before")         #  (... is rebuilt)
+
+    def test_a_qwen_config_s_two_programs_are_updated_and_go_back_together(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as t:
+                inst = FakeInstall(Path(t) / "prod", models=())
+                host, qfn = inst.build / f"saguaro-model{inst.ext}", inst.build / "qfn" / f"saguaro-qfn{inst.ext}"
+                qfn.parent.mkdir()
+                host.write_text("host-before")
+                qfn.write_text("qfn-before")
+                (inst.root / "saguaro-q.json").write_text(json.dumps(
+                    {"exe": str(qfn), "family": "qfn", "gpu": [0], "model_name": "Q", "args": []}))
+                inst.write_stamp({"src": "old", "archs": ["75"], "nvcc": str(inst.nvcc), "gpu_ids": [0],
+                                  "llama": str(inst.root / "llama"), "targets": ["saguaro-model", "saguaro-qfn"]})
+                for x in ("saguaro-qfn", "saguaro-model"):
+                    (inst.build / f"{x}.stamp").write_text("{}")
+
+                def steps(conf, build_cmd, env, bat, nvcc=None, clean=None):
+                    self.assertIn("-DSAGUARO_QFN_HOST=ON", conf)
+                    host.write_text("host-after")                # (a failed build can leave one new program)
+                    if fail:
+                        return "compiling"
+                    qfn.parent.mkdir(exist_ok=True)
+                    qfn.write_text("qfn-after")
+                    return None
+
+                with contextlib.ExitStack() as st:
+                    for p in (*inst.patches([]), patch.object(SG, "MODEL_HOST_EXE", host), patch.object(SG, "cmake_steps", steps),
+                              patch.object(SG, "plan_verdict", return_value=(None, "a fake engine")),
+                              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+                        st.enter_context(p)
+                    rc = SG.do_update(inst.args())
+                end = "before" if fail else "after"
+                self.assertEqual((rc, host.read_text(), qfn.read_text()), (int(fail), f"host-{end}", f"qfn-{end}"))
+                self.assertEqual((inst.build / "saguaro-model.stamp").read_text() == "{}", fail)
 
     def test_a_failed_build_keeps_the_previous_engine(self):
         inst = FakeInstall(self.tmp / "prod")

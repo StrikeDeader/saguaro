@@ -2,8 +2,10 @@
 
 **[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)** (Qwen) is a mixture-of-experts model: 125 B
 text parameters, 10 of 512 experts run a token, with a context of up to 1M tokens. It reads pictures. It runs on
-Saguaro's `saguaro-qfn` engine, the one from Strata.
+Saguaro's QFN engine, the one from Strata.
 
+- **Engine:** since 1.4.3 Saguaro's model host, `saguaro-model`, serves it on Linux with NVIDIA or AMD cards;
+  `SAGUARO_QFN_HOST=0` goes back to `saguaro-qfn` ([SETTINGS.md](../SETTINGS.md#qwen-on-the-model-host)).
 - **Pictures and text:** it reads pictures. The setup downloads the model's vision tower (0.9 GB) and builds its reader for your cards;
   `--no-vision` leaves pictures off. Not on the Mac yet, and no AMD picture run is measured yet.
 - **Machines:** Linux. NVIDIA from Pascal on (a Tesla P40 measured; a Tesla P100 builds, unmeasured -

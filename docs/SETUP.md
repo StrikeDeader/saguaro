@@ -201,7 +201,8 @@ It first asks which model to set up:
   `--calibrate` leaves it; only a fixed number there is still swept by an 8K read's speed), `--speed-calibration` measures the drafter
   alone and keeps the faster, and `--bench` benchmarks the model - all on `saguaro-qfn`. Its settings:
   [SETTINGS.md](SETTINGS.md#qwen38-flash-next-saguaro-qfn); what it is and its measured speeds:
-  [Qwen3.8-Flash-Next](models/qwen3.8-flash-next.md); the AMD install and its measurements:
+  [Qwen3.8-Flash-Next](models/qwen3.8-flash-next.md); which program serves it (`SAGUARO_QFN_HOST`):
+  [SETTINGS.md](SETTINGS.md#qwen-on-the-model-host); the AMD install and its measurements:
   [AMD_SAGUARO.md](AMD_SAGUARO.md#qwen38-flash-next-on-the-saguaro-qfn-engine); every measured figure on one screen:
   [SPEEDS.md](SPEEDS.md).
 
@@ -354,7 +355,8 @@ sudo systemctl restart saguaro   # ... or restart the supervised servers (llama-
   the `saguaro-*.json` files at the root, plus any config a supervisor names (`--config` repeated, `--configs-dir
   DIR`). A Qwen4 config written by 1.3.1 (engine `saguaro-qfn-qwen4`) is rewritten to `saguaro-qfn` first, the one
   engine both Qwen models run on since 1.3.2. It compiles in the install's own build dirs, prints what changed and
-  what was compiled, and never starts a server. A build that fails puts the engine (or reader) from before back in
+  what was compiled, and never starts a server. A Qwen config on Linux with NVIDIA or AMD cards has two programs, `saguaro-qfn` and
+  `saguaro-model`: both are compiled, and go back, together. A build that fails puts the engine (or reader) from before back in
   place (kept as `<exe>.update-prev` during the build) and exits non-zero. A config whose engine cannot be compared (no build stamp in its
   build dir, or an engine this version does not build) is said as "not checked", with `--setup --rebuild` as the way
   to compile it.

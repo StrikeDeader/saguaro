@@ -2,9 +2,11 @@
 
 **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** (Qwen) is a mixture-of-experts model: 35 B text
 parameters, 3 B active a token - 8 of 256 experts and a shared one - beside a 20 B n-gram ("engram") embedding and a
-2 B MTP draft layer. It reads pictures, its context is a native 1M tokens, and it runs on Saguaro's `saguaro-qfn`
+2 B MTP draft layer. It reads pictures, its context is a native 1M tokens, and it runs on Saguaro's QFN
 engine, the same one Qwen3.8-Flash-Next runs on.
 
+- **Engine:** since 1.4.3 Saguaro's model host, `saguaro-model`, serves it on Linux with NVIDIA or AMD cards;
+  `SAGUARO_QFN_HOST=0` goes back to `saguaro-qfn` ([SETTINGS.md](../SETTINGS.md#qwen-on-the-model-host)).
 - **Pictures and text:** it reads pictures. The setup downloads the model's vision tower (0.9 GB) and builds its picture reader as for
   Qwen3.8-Flash-Next; `--no-vision` leaves pictures off. A layout with no room for the reader - one AMD GPU, or a
   layer split answering one request at a time - reads text only, and the setup says so (`--parallel 2` brings the
