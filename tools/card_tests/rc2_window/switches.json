@@ -47,6 +47,6 @@
   "reload": true,
   "default_arm": "off",
   "default_value": "0",
-  "default_evidence": "models/glimmer/glm_model.cpp:256"
+  "default_evidence": "models/glimmer/glm_model.cpp:299"
  }
 ]
