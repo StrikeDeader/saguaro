@@ -87,10 +87,11 @@ void ReadPath::step_begins() {
     step_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
 }
 
-// A loan is kept from one chunk of a read to its next; when none came for a while its read is gone.
+// A loan is kept from one chunk of a read to its next; when none came for a while its read is gone
+// (two chunks' time only where the answers wait for the reads: a call beside them can hold a whole prompt).
 bool ReadPath::step_due(std::string& err) {
     if (!lent_ || busy_) return true;
-    if (std::chrono::duration<double, std::milli>(Clock::now() - loan_at_).count() < 500.0 + 2.0 * chunk_ms_) return true;
+    if (std::chrono::duration<double, std::milli>(Clock::now() - loan_at_).count() < 500.0 + (serial_ != nullptr ? 2.0 * chunk_ms_ : 0.0)) return true;
     return give_back(err);
 }
 
