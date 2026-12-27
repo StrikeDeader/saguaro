@@ -244,6 +244,10 @@ public:
     spec::ModelDrafter* drafter() override { return drafts_.get(); }
 
     int64_t vocab() const override { return vocab_; }
+    std::vector<int64_t> split() const override {
+        const LoadState& st = const_cast<QfnEngine&>(engine_).state();
+        return st.stages.empty() ? std::vector<int64_t>{} : std::vector<int64_t>(st.split_at.begin(), st.split_at.end());
+    }
     int max_window() const override { return kWindowRows; }
 
     ~Engine() override {

@@ -53,7 +53,7 @@ template <size_t N> bool in(const std::string& k, const char* const (&list)[N]) 
 
 bool host_args(const std::string& config_text, const std::string& pack, int64_t max_context, uint64_t state_bytes,
                const std::vector<int64_t>& cuts, std::vector<std::string>& out, std::string& err, int chats, int64_t kv_window,
-               bool drafter, bool pictures) {
+               bool drafter, bool pictures, bool search) {
     std::map<std::string, std::string> take = {{"--prefill", "auto"}, {"--expert-cache", "auto"}};
     std::vector<std::string> flags;
     try {
@@ -106,7 +106,7 @@ bool host_args(const std::string& config_text, const std::string& pack, int64_t 
             at += (i ? "," : "") + std::to_string(cuts[i]);
             dev += (i ? "," : "") + std::to_string(i + 1);
         }
-        for (const std::string& a : {std::string("--layer-split"), at, std::string("--split-device"), dev, std::string("--trim-stage-weights")})
+        for (const std::string& a : {std::string("--layer-split"), search ? std::string("auto") : at, std::string("--split-device"), dev, std::string("--trim-stage-weights")})
             out.push_back(a);
     }
     out.push_back("--max-context");

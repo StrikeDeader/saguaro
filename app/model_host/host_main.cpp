@@ -998,6 +998,10 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         es.fatal("bind: " + bs.message);
         return 1;
     }
+    if (const std::string cut = model->bound_layout(); !cut.empty() && cut != cfg.layout) {
+        cfg.layout = cut;
+        spec = described(*fam, cfg);
+    }
     if (check_use) std::fprintf(stderr, "%s", card_use_lines(mp, a.devices, *memory, use0, true, cache_bytes(hp.cache), nullptr,
                                                               spec.placement ? &*spec.placement : nullptr).c_str());
     const bool ex_pinned = spec.placement && spec.placement->expert_ram_pinned;

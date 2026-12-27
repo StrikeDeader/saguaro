@@ -47,6 +47,7 @@ public:
     saguaro::model::Status read_finish() override;
     // The batched step (qfn_step.hpp): begin() to keep(), a lane a stage; decode() is all of it for a step without drafts.
     saguaro::model::Status decode(const saguaro::model::Step& step, saguaro::model::StepOut& out) override;
+    std::string bound_layout() const override;
     int lanes() const override;
     saguaro::model::Status reserve(const saguaro::model::StepShape& largest) override;
     saguaro::model::Status begin(int lane, const saguaro::model::Step& step, saguaro::model::StepOut& out) override;

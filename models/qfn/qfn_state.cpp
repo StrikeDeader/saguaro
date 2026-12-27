@@ -58,14 +58,29 @@ struct StateBinding::Impl {
         }
     }
 
-    // The conversation's seat, else the idle one used longest ago.
-    int take(uint64_t conv) {
+    // The conversation's seat, else the idle one over the same memory (a chat that left it: what was captured there goes
+    // on), else the one used longest ago.
+    int take(const SeqView& row) {
         int best = -1;
+        bool same = false;
         for (size_t i = 0; i < seats.size(); ++i) {
-            if (seats[i].conv == conv) return (int) i;
-            if (!seats[i].busy && (best < 0 || seats[i].used < seats[(size_t) best].used)) best = (int) i;
+            if (seats[i].conv == row.conv) return (int) i;
+            if (seats[i].busy) continue;
+            const bool here = over(seats[i], row);
+            if (best < 0 || (here && !same) || (here == same && seats[i].used < seats[(size_t) best].used)) best = (int) i, same = here;
         }
         return best;
+    }
+    bool over(const Seat& s, const SeqView& row) const {
+        for (size_t k = 0; k < stages.size() * kPerStage; ++k)
+            if (s.at.size() <= 2 * k + 1 || s.at[2 * k] != region(s, row, k).base) return false;
+        return true;
+    }
+    const PartRegion& region(const Seat& s, const SeqView& row, size_t part) const {
+        const SessionState& ss = *s.ses[part / kPerStage];
+        const bool host = part % kPerStage <= kScale && ss.qsa_alloc > 0 && ss.qsa_states[ss.qsa_ord0].kv_mode == 1;
+        const PartView& v = row.kv.parts[part];
+        return host ? v.host : v.vram;
     }
 
     // The arrays of `s` at the row's parts; true when an address moved.
@@ -74,19 +89,23 @@ struct StateBinding::Impl {
         int64_t cells = max_cells;
         for (size_t k = 0; k < stages.size(); ++k)
             for (size_t q = 0; q < kPerStage; ++q) {
-                const PartView& v = row.kv.parts[k * kPerStage + q];
-                SessionState& ss = *s.ses[k];
-                const bool host = q <= kScale && ss.qsa_alloc > 0 && ss.qsa_states[ss.qsa_ord0].kv_mode == 1;
-                const PartRegion& r = host ? v.host : v.vram;
+                const SessionState& ss = *s.ses[k];
+                const PartRegion& r = region(s, row, k * kPerStage + q);
                 if (r.base == nullptr && !(q == kGdn && ss.gdn_alloc == 0) && !(q != kGdn && q != kPle && ss.qsa_alloc == 0)) {
                     err = std::string("the state part ") + kNames[q] + " of stage " + std::to_string(k) + " has no memory";
                     return false;
                 }
                 if (q <= kPooled) cells = std::min(cells, r.cells);
                 at.push_back(r.base);
-                at.push_back((const void*) (uintptr_t) r.cells);   // (the runs' starts follow the region's cells)
+                at.push_back((const void*) (uintptr_t) r.stride());   // (where the runs start)
             }
         s.cells = cells;
+        for (size_t k = 0; k < stages.size(); ++k)   // (what a cleared state zeroes: the cells with memory)
+            for (int64_t j = 0; j < s.ses[k]->qsa_alloc; ++j) {
+                QsaState& q = s.ses[k]->qsa_states[s.ses[k]->qsa_ord0 + j];
+                if (q.kv_mode != 1) q.n_slots = region(s, row, k * kPerStage + kKv).cells / g.idx_block;
+                q.idx_pooled_rows = region(s, row, k * kPerStage + kPooled).cells / g.idx_block;
+            }
         moved = at != s.at;
         if (!moved) return true;
         s.at = std::move(at);
@@ -113,18 +132,16 @@ struct StateBinding::Impl {
                     cb = (uint8_t*) cd;
                     sb = (uint8_t*) sd;
                 }
-                int8_t* kq = (int8_t*) (cb + (uint64_t) (2 * j * c.cells) * cell_q);
-                int8_t* vq = (int8_t*) (cb + (uint64_t) ((2 * j + 1) * c.cells) * cell_q);
-                uint16_t* ks = (uint16_t*) (sb + (uint64_t) (2 * j * sc.cells) * cell_s);
-                uint16_t* vs = (uint16_t*) (sb + (uint64_t) ((2 * j + 1) * sc.cells) * cell_s);
+                int8_t* kq = (int8_t*) (cb + (uint64_t) (2 * j * c.stride()) * cell_q);
+                int8_t* vq = (int8_t*) (cb + (uint64_t) ((2 * j + 1) * c.stride()) * cell_q);
+                uint16_t* ks = (uint16_t*) (sb + (uint64_t) (2 * j * sc.stride()) * cell_s);
+                uint16_t* vs = (uint16_t*) (sb + (uint64_t) ((2 * j + 1) * sc.stride()) * cell_s);
                 if (host) {
                     q.host.k_q = kq, q.host.v_q = vq, q.host.k_scale = ks, q.host.v_scale = vs;
                 } else {
                     q.k_q = kq, q.v_q = vq, q.k_scale = ks, q.v_scale = vs;
-                    q.n_slots = c.cells / g.idx_block;   // (what a cleared state zeroes)
                 }
-                q.idx_pooled = (float*) ((uint8_t*) v[kPooled].vram.base + (uint64_t) (j * v[kPooled].vram.cells) * cell_p);
-                q.idx_pooled_rows = v[kPooled].vram.cells / g.idx_block;
+                q.idx_pooled = (float*) ((uint8_t*) v[kPooled].vram.base + (uint64_t) (j * v[kPooled].vram.stride()) * cell_p);
                 q.idx_tail = (float*) v[kTail].vram.base + (uint64_t) j * (uint64_t) g.idx_block * row_p;
                 q.idx_dead = q.idx_tail + (uint64_t) (g.idx_block - 1) * row_p;
             }
@@ -229,7 +246,7 @@ bool StateBinding::bind(const SeqView& row, RowState& out, std::string& err) {
         err = "conversation " + std::to_string(row.conv) + " came without its state parts";
         return false;
     }
-    const int i = m.take(row.conv);
+    const int i = m.take(row);
     if (i < 0) {
         err = "every seat has work under way";
         return false;
@@ -291,7 +308,7 @@ bool StateBinding::bind(const SeqView& row, RowState& out, std::string& err) {
     s.stamp = s.seq->stamp;
     s.pos = row.pos;
     s.conv = row.conv;
-    if (other || moved || s.version == 0) s.version = ++m.versions;
+    if (moved || s.version == 0) s.version = ++m.versions;
     out.seat = i;
     out.stages = s.view;
     out.version = s.version;

@@ -1580,6 +1580,7 @@ void HostLoop::finish_group(int lane) {
     for (size_t i = 0; i < g.rows.size(); ++i) {
         Row* r = g.rows[i];
         r->lane = -1;
+        if (st.ok && std::find(g.out.bad.begin(), g.out.bad.end(), (int) i) != g.out.bad.end()) continue;   // (ended below)
         if (!r->cancel || !st.ok) live.push_back(r), at.push_back((int) i);
     }
     const int R = (int) g.rows.size(), W = g.width, L = (int) live.size();
@@ -1657,6 +1658,8 @@ void HostLoop::finish_group(int lane) {
         if (device_lost()) end_lost("decode: " + ks.message);
         return;
     }
+    for (const int i : g.out.bad) fail(*g.rows[(size_t) i], "non-finite logits: none of this step's tokens is sent", true);
+    if (!g.out.bad.empty()) store_.drop_unsafe();
     for (int i = 0; i < L; ++i) {
         Row& r = *live[(size_t) i];
         const size_t p = (size_t) at[(size_t) i];
@@ -1787,6 +1790,7 @@ void HostLoop::finish(Row& r, const char* why) {
         r.rec->dirty = true;
         r.rec->idle_at = Clock::now();
         store_.touch(*r.rec);
+        if (r.rec->tainted) store_.drop(*r.rec), r.rec = nullptr;
     }
     r.used = false;
     ++stats_.finished;

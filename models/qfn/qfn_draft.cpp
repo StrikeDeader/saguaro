@@ -65,7 +65,7 @@ struct SeatDrafts::Impl {
         const bool host = s.d->kv_streamed();
         const PartRegion &k = host ? kv.host : kv.vram, &c = host ? scale.host : scale.vram;
         if (k.base != s.at && !s.d->idle(err)) return false;
-        if (!s.d->bind_kv(k.base, c.base, std::min(k.cells, c.cells), host, err)) return false;
+        if (!s.d->bind_kv(k.base, c.base, std::min(k.cells, c.cells), k.stride(), c.stride(), host, err)) return false;
         if (s.conv != row.conv || s.at != k.base) {
             if (s.conv != row.conv) s.tokens.clear();
             s.conv = row.conv;

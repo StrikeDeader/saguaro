@@ -224,6 +224,7 @@ inline std::vector<sm::StatePart> state_parts(const Geometry& geo, std::vector<S
             p.blocks = blocks;
             p.unit = (int) g.idx_block;   // (a K/V page is one indexer block: [page][kv_head][cell][value], qsa.hpp)
             p.pinned = host;
+            p.in_place = true;   // (as QFN's elastic slots: the captured graphs hold these addresses)
             out.push_back(p);
         };
         auto fixed = [&](const char* name, uint64_t bytes) {
@@ -233,6 +234,7 @@ inline std::vector<sm::StatePart> state_parts(const Geometry& geo, std::vector<S
             p.fixed_bytes = bytes;
             p.layers = layers;
             p.dev = st.dev;
+            p.in_place = true;
             out.push_back(p);
         };
         per_cell("kv_q8", (uint64_t) n_qsa * kv_q8_layer, (int) (2 * n_qsa), streamed);        // one run per (QSA layer, K/V side)
@@ -262,6 +264,7 @@ inline std::vector<sm::StatePart> state_parts(const Geometry& geo, std::vector<S
         p.blocks = 2;
         p.unit = (int) g.idx_block;
         p.pinned = streamed;
+        p.in_place = true;
         out.push_back(p);
     };
     drafter("mtp_kv", kv_q8_layer);
@@ -393,13 +396,18 @@ inline uint64_t size_weights(const strata::GgufModel& m, const Geometry& geo, sm
     return table;
 }
 
+/// The split is the load's to search (exec/split_search.hpp, once it sees each card's room and speed).
+inline bool split_open(const sm::ModelConfig& cfg) {
+    return cfg.devices.size() > 1 && (cfg.layout.empty() || cfg.layout == "auto" || cfg.layout == "layer-split");
+}
+
 /// The split's cuts for the config's cards: --layout "11,22,33" (the first layer of each later card, the engine's
-/// --layer-split), else the layers by the cards' memory.  False: the text is no split of this model over these cards.
+/// --layer-split), else (split_open: until the load has searched) the layers by the cards' memory.  False: the text is no split of this model over these cards.
 inline bool split_cuts(const sm::ModelConfig& cfg, int64_t n_layers, std::vector<int64_t>& cuts, std::string& err) {
     const size_t n = cfg.devices.size();
     cuts.clear();
     if (n < 2) return true;
-    if (!cfg.layout.empty() && cfg.layout != "auto" && cfg.layout != "layer-split") {
+    if (!split_open(cfg)) {
         size_t a = 0;
         bool ok = true;
         while (ok && a <= cfg.layout.size()) {

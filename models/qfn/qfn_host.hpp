@@ -18,6 +18,7 @@ public:
     // The whole load (QfnEngine::load over `args`, args[0] the program) and the windows' init, for `chats` at once.
     virtual bool load(const std::vector<std::string>& args, int chats, std::string& err) = 0;
     virtual int64_t vocab() const = 0;
+    virtual std::vector<int64_t> split() const { return {}; }   // the first layer of each later card, as loaded
     virtual int max_window() const = 0;                 // the most tokens one row_window() takes
     // The conversations' memory: once after load(), `parts` as ModelSpec::state, `seats` conversations at work at once.
     virtual bool bind_state(std::span<const StatePart> parts, int seats, std::string& err) {
@@ -82,10 +83,10 @@ inline constexpr int kWindowRows = 8;                   // the most tokens a bat
 // `state_bytes`: what the host's own state parts take on the card, kept out of the expert cache.
 // `chats`: conversations at once; `kv_window`: cells of a conversation's K/V on the card, the rest streamed (0: all).
 // `drafter`: its files and settings go along; `pictures`: the 2-D positions' tables are set up (--vision).
-// `cuts`: the layer split's, card i + 1 from layer cuts[i] on (empty: one card).
+// `cuts`: the layer split's, card i + 1 from layer cuts[i] on (empty: one card); `search`: the load finds them itself.
 bool host_args(const std::string& config_text, const std::string& pack, int64_t max_context, uint64_t state_bytes,
                const std::vector<int64_t>& cuts, std::vector<std::string>& out, std::string& err, int chats = 1, int64_t kv_window = 0,
-               bool drafter = true, bool pictures = false);
+               bool drafter = true, bool pictures = false, bool search = false);
 
 // The same config's "vision" entry, as serve/qfn_host.py writes it: the picture reader's settings (whole numbers).
 struct HostVision {

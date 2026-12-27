@@ -113,6 +113,9 @@ struct StatePart {
     // A per-cell Tier::host part in pinned memory the cards read and write themselves (QFN's streamed K/V: the card
     // holds the family's own cache of its pages). It grows in steps and stays where it is through a park.
     bool pinned = false;
+    // The region grows where it is, the runs at PartRegion::stride(), and its addresses serve the next conversation when
+    // this one leaves: what a family captured over them stays valid.  (Where the memory cannot: it moves, as others'.)
+    bool in_place = false;
 };
 
 // ---- the family's placement report (ARCH 6: the family places its stages on the cards the host names, from
@@ -244,6 +247,8 @@ struct PartRegion {
     uint64_t bytes = 0;
     int64_t cells = 0;   // the positions the region holds (0 for a fixed part)
     int dev = -1;
+    int64_t run_cells = 0;   // > 0: a StatePart::in_place region, its runs this many cells apart (`cells` of each backed)
+    int64_t stride() const { return run_cells > 0 ? run_cells : cells; }   // run b starts at b x this
 };
 
 // One state part of one conversation, in the order of ModelSpec::state. A part is either fixed
@@ -367,6 +372,7 @@ struct Step {
 // lives on ModelSpec::placement's logits_dev (the first device without a placement; host memory on a host seat).
 struct StepOut {
     sample::LogitsWindow logits;
+    std::vector<int> bad;   // the rows whose logits were not finite: their chats end, the others go on
 };
 
 // ---- the model-provided drafter (ARCH 8's spec::Drafter for the MTP / DSpark / DFlash heads that live with
@@ -556,6 +562,9 @@ public:
     // A quiet point: no row in flight (the host calls it when its loop goes idle). A family with a cache to
     // settle (NemoChonk's expert refill) does it here, off every step's path.
     virtual void quiet() {}
+    // The layer split the load chose where ModelConfig::layout left it open, as a layout's text (empty: as described).
+    // The host describes the model again with it: the state parts and their cards follow.
+    virtual std::string bound_layout() const { return {}; }
     // The prompt tokens a prefill() call takes best, once bound (0: the host's default).
     virtual int read_chunk() const { return 0; }
     // The store holds room for a prompt's whole length from its first chunk on (a family that borrows memory for its

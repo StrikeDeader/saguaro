@@ -148,6 +148,8 @@ struct Record {
     std::vector<Point> points;       // earlier ones, ascending; every one a prefix of `fed`
     Tier tier = Tier::device;
     bool busy = false;               // a row holds it
+    bool tainted = false;            // drop_unsafe() met it at work: it goes when its reply ends
+    int place = -1;                  // its in-place parts' addresses (Store::places_)
     uint64_t stamp = 0;              // the last use (LRU)
     int64_t cells = 0;               // the per-cell regions' capacity (device tier)
     std::vector<model::PartView> views;            // device tier
@@ -317,6 +319,9 @@ public:
     // (at its floor, nothing on `dev` can, or the seat says nothing about the card). `conv` is the allocating
     // record's id for the give's log line (0: none).
     uint64_t give_window(int dev, uint64_t want, uint64_t conv = 0);
+    // Non-finite logits in one chat (QFN #879): nothing that may hold the poison is continued - every idle conversation
+    // and shared opening leaves memory (for its clean file, or for good), one at work when its reply ends.
+    void drop_unsafe();
     // Called with a record's id before the memory of a chat that decodes is moved (Model::settle).
     std::function<void(uint64_t)> before_move;
     model::SeqView view(Record& r) const {   // the row as a call sees it
@@ -333,8 +338,14 @@ public:
 
 private:
     bool alloc_views(Record& r, int64_t cells, std::string& err);
-    void* dev_alloc(int dev, size_t bytes, const Record* self, bool fixed = false);
-    void* card_take(int dev, size_t bytes);
+    using Take = std::function<void*()>;   // (empty: a new allocation)
+    void* dev_alloc(int dev, size_t bytes, const Record* self, bool fixed = false, const Take& take = {});
+    void* card_take(int dev, size_t bytes, const Take& take);
+    bool in_place(size_t i) const { return spec_.state[i].in_place && !windowed(i); }
+    // Part i of the record, `cells` positions (a fixed part: all of it), at its place; null: no memory, or (none) this
+    // seat has no such regions.
+    void* place_part(Record& r, size_t i, int64_t cells, bool& none);
+    int place_of(Record& r);
     uint64_t fixed_past(int dev, uint64_t more) const;
     // The next idle device record to park (never `self`, never busy): with recent_split on, old (turn ended
     // more than recent_s ago) before recent, least recently used inside a group, and never saving or fetching;
@@ -384,6 +395,10 @@ private:
     uint64_t next_id_ = 1, tick_ = 0;
     StoreStats stats_;
     bool short_ = false;
+    struct Place { std::vector<void*> base; };   // a part each (a card's fixed ones: the first holds them all)
+    std::vector<Place> places_;
+    std::vector<char> moves_;                    // [part] opened once and refused: its regions move
+    bool placed_ = false;                        // some part grows in place: a chat grows in steps, not by doubling
     int64_t cap_cells_ = 0, pad_ = 0;   // (pad_: the cells kept past the last position, StatePart::unit)
     std::vector<Sent> sent_;
     std::unique_ptr<SessionIo> io_;   // (with a dir; last: its threads end first)

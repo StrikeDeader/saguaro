@@ -55,7 +55,7 @@ public:
     /// this drafter's.  bind_kv() points at it: K then V, `cells` cells each, and their scales the same way.  `host`:
     /// pinned RAM (a ring's copy: kv_restore() fills the ring from it).  A moved address drops the captured graphs.
     void set_external_kv(bool on) { ext_kv_ = on; }
-    bool bind_kv(void* kv, void* scale, int64_t cells, bool host, std::string& err);
+    bool bind_kv(void* kv, void* scale, int64_t cells, int64_t kv_run, int64_t scale_run, bool host, std::string& err);   // (V starts `run` cells after K)
     bool kv_streamed() const { return st_.kv_mode == 2; }
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
     void set_prompt_len(int64_t n) { prompt_len_ = n; }
@@ -392,6 +392,7 @@ private:
     const ModelGeometry* g_ = nullptr;
     SessionState* ss_ = nullptr;
     bool ext_kv_ = false;
+    int64_t ext_run_[2] = {};            ///< ... and the cells from K to V, of the K/V and of the scales
     int64_t ext_cells_ = 0;              ///< the cells bind_kv()'s memory holds
     const void* ext_at_[2] = {};         ///< ... and where it is
     /// SAGUARO_YARN_ELASTIC: the rotary position offset of the conversation drafted for (its session's level)

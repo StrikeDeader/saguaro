@@ -37,6 +37,7 @@ struct QfnModel::Impl {
     bool geom_ok = false;
     std::string geom_err;   // the pack could not be read (bind() fails on it as describe() lands the empty spec)
     saguaro::model::ModelSpec spec;
+    std::string layout;     // the split the load searched (empty: the config gave it)
     const std::atomic<bool>* stop = nullptr;
     std::unique_ptr<HostEngine> engine;   // set: bound
     std::unique_ptr<QfnTower> tower;      // the picture reader (cfg.mmproj)
@@ -78,7 +79,10 @@ Status QfnModel::bind(const saguaro::model::Model::BindInput& in) {
         part[p.dev > 0 ? (size_t) p.dev : 0] += one * (uint64_t) chats;
     }
     const uint64_t step_bytes = (uint64_t) (160 + 16 * std::min(24, 4 * chats)) << 20;   // (SAGUARO_VRAM_FLOOR_MIB, _BATCH_GRAPH_MIB)
-    const uint64_t state = *std::max_element(part.begin(), part.end()) + step_bytes;
+    const bool search = split_open(m.cfg);
+    // (a searched split may give a card more layers than the estimate these parts are laid out by: a quarter more)
+    const uint64_t parts = *std::max_element(part.begin(), part.end());
+    const uint64_t state = parts + (search ? parts / 4 : 0) + step_bytes;
     std::vector<std::string> args;
     std::string err;
     if (!m.cfg.mmproj.empty()) {   // (nothing starts here: the reader starts at the first picture)
@@ -102,13 +106,23 @@ Status QfnModel::bind(const saguaro::model::Model::BindInput& in) {
         }
     }
     if (!host_args(text.str(), m.cfg.pack, ctx, state, cuts, args, err, std::max(1, m.cfg.parallel), m.cfg.kv_window, m.cfg.drafter,
-                   !m.cfg.mmproj.empty()))
+                   !m.cfg.mmproj.empty(), search))
         return Status::fail("qfn: " + err);
     std::unique_ptr<HostEngine> e = host_engine()();
     if (!e->load(args, chats, err)) return Status::fail("qfn: " + err);
     if (e->vocab() != m.spec.info.vocab)
         return Status::fail("qfn: the engine's vocabulary is " + std::to_string(e->vocab()) + ", the pack's " +
                             std::to_string(m.spec.info.vocab));
+    if (search) {
+        const std::vector<int64_t> at = e->split();
+        if (at.size() != cuts.size())
+            return Status::fail("qfn: the layer split's search placed " + std::to_string(at.size() + 1) + " of " +
+                                std::to_string(cuts.size() + 1) + " cards; give the split with --layout");
+        std::string text;
+        for (const int64_t k : at) text += (text.empty() ? "" : ",") + std::to_string(k);
+        m.cfg.layout = m.layout = text;
+        m.spec = describe_config(m.cfg);
+    }
     if (!e->bind_state(m.spec.state, chats + 1, err)) return Status::fail("qfn: " + err);
     uint64_t must = 0, experts = 0;
     for (const auto& w : m.spec.must) must += w.bytes;
@@ -124,6 +138,8 @@ Status QfnModel::bind(const saguaro::model::Model::BindInput& in) {
 Status QfnModel::prefill(const saguaro::model::SeqView& row, std::span<const int32_t> chunk, saguaro::model::ReadCtx& ctx) {
     return p_->engine ? p_->engine->read(row, chunk, ctx) : Status::fail("qfn: prefill: not bound");
 }
+
+std::string QfnModel::bound_layout() const { return p_->layout; }
 
 int QfnModel::read_chunk() const { return p_->engine ? (int) p_->engine->read_chunk() : 0; }
 bool QfnModel::reads_beside() const { return p_->engine && p_->engine->reads_beside(); }

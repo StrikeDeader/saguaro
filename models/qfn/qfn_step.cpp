@@ -98,6 +98,7 @@ bool StepPipe::begin(int lane, const Step& step, StepOut& out, std::string& err)
     l.err.clear();
     l.width = W;
     l.out = &out;
+    out.bad.clear();
     for (int r = 0; r < R; ++r) {
         LaneRow& x = l.rows[(size_t) r];
         const SeqView& v = step.rows[(size_t) r];
@@ -287,7 +288,14 @@ bool StepPipe::land(Window& w, std::string& err) {
     bool ok = true;
     for (int t = 0, c = 0; t < w.S && ok; ++t) {
         c = t > 0 && w.rows[t] == w.rows[t - 1] ? c + 1 : 0;
-        if (v.nonfinite_in(t)) l.err = "non-finite logits (#879) at position " + std::to_string(w.pos[t]);
+        if (v.nonfinite_in(t)) {   // (its chat ends, the others go on: BDONE nonfinite)
+            const int r = (int) (w.cell[t] / (size_t) l.width);
+            if (std::find(l.out->bad.begin(), l.out->bad.end(), r) == l.out->bad.end()) {
+                l.out->bad.push_back(r);
+                std::fprintf(stderr, "[host] qfn: non-finite logits (#879) in conversation %llu at position %lld: it ends\n",
+                             (unsigned long long) l.rows[(size_t) r].view.conv, (long long) w.pos[t]);
+            }
+        }
         ok = to.where != sample::Where::kHost
                  ? cudaMemcpyAsync(dst + w.cell[t] * row, v.device_logits(t), row * sizeof(float), cudaMemcpyDeviceToDevice, copy_) == cudaSuccess
                  : v.copy_logits(t, dst + w.cell[t] * row);
