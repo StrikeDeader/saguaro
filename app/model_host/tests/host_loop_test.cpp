@@ -741,23 +741,25 @@ void refused_cases(bool device) {
         for (int i = 0; i < 3; ++i) CHECK(r.ev.s[i].error.empty() && r.ev.s[i].toks == toy::toy_greedy(prompt_of(80 + i, 12), 60));
         CHECK(ended == 2 && m.refused_reads > 0 && m.wrong == 0 && r.loop->stats().memory_ends == 0);
     }
-    for (const bool steps : {false, true}) {   // never any room for two that are tried in one call: they do not wait for each other for ever
+    for (int k = 0; k < 6; ++k) {   // never any room for several that are tried in one call: they do not wait for each other for ever
+        const int chats = 2 + k / 2;
+        const bool steps = k % 2;
         LanedModel::next_together = 4;
-        Rig r(device, 2, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048,
+        Rig r(device, chats, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048,
               [](conv::StoreConfig& sc, sched::HostConfig& hc) { hc.decode_share = 1, sc.keep_bytes = 0; }, 2, 2);
         LanedModel::next_together = 1;
         LanedModel& m = static_cast<LanedModel&>(*r.model);
         m.beside = true;
         if (!steps) m.no_room = [](const sm::SeqView&) { return true; };
-        for (int i = 0; i < 2; ++i) r.submit(i, prompt_of(90 + i, 40), 60);
+        for (int i = 0; i < chats; ++i) r.submit(i, prompt_of(90 + i, 40), 60);
         if (steps) {
-            while (r.ev.s[0].toks.size() < 5 || r.ev.s[1].toks.size() < 5) r.loop->step();
+            while (r.ev.s[0].toks.size() < 5 || r.ev.s[chats - 1].toks.size() < 5) r.loop->step();
             m.no_room = [](const sm::SeqView&) { return true; };
         }
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);   // (stuck_ms is 60)
         while (!r.loop->idle() && std::chrono::steady_clock::now() < until)
             if (!r.loop->step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
-        CHECK(r.loop->idle() && m.refused_reads > 0 && r.loop->stats().memory_ends == 2);
+        CHECK(r.loop->idle() && m.refused_reads > 0 && r.loop->stats().memory_ends == (uint64_t) chats);
         m.no_room = {};
         r.run();
     }

@@ -31,7 +31,7 @@ struct Hold {
         return Say::still;
     }
     bool sits_out(int64_t now) const { return waiting && now < next; }
-    void clear() { before = waiting, waiting = false; }
+    void clear() { before = before || waiting, waiting = false; }   // (again before its try has an answer: still the same wait)
     void refused() { waiting = waiting || before; }   // (the try after clear() found no memory either: the same wait goes on)
     void done() { before = false; }                   // (the try went well)
     bool trying() const { return before && !waiting; }   // its try after a wait has no answer yet: it does not count as running
