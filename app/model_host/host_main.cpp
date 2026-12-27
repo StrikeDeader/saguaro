@@ -721,6 +721,8 @@ HostPlan fit_plan(Args& a, const sm::Family& fam, sm::ModelConfig& cfg, sm::Mode
     bool same = true;
     for (size_t i = 0; i < s.placement->devices.size(); ++i)
         same &= s.placement->devices[i].read_bytes == spec.placement->devices[i].read_bytes;
+    for (size_t i = 0; i < s.state.size() && i < spec.state.size(); ++i)   // (QFN's K/V lives in host RAM with a window)
+        same &= s.state[i].tiers == spec.state[i].tiers;
     if (same) return hp;
     spec = std::move(s);
     return host_plan(a, spec, ctx, memory);
@@ -943,7 +945,8 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
                      " (at least " + std::to_string(2 * (a.draft + 3)) + ")");
             return 1;
         }
-        chunk_max = span;
+        // (a family that streams its K/V itself has no window of the store's to stay in)
+        if (std::any_of(spec.state.begin(), spec.state.end(), [](const sm::StatePart& p) { return p.tiers == sm::Tier::both; })) chunk_max = span;
         std::fprintf(stderr, "[host] K/V window: %lld of %lld cells a chat on the cards, older ones in host RAM (%s)\n",
                      (long long) a.kv_window, (long long) ctx, a.window_why.c_str());
     } else {
