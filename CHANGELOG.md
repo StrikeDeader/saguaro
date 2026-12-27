@@ -29,6 +29,8 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   reader; each picture takes at most 4,096 tokens, and a video is read as frames (2 a second, at most 600). On a card
   with no room beside the model, other chats' memory is parked for the encode and given back, or the picture is read
   on the CPU.
+- `--update` now also compiles Muse Glimmer's picture reader again when its source changed, and a build folder made by
+  another build tool no longer stops the setup or the update.
 - Pictures: the same picture sent again is now read from the model host's host-RAM cache (64 pictures, keyed by the
   pixels and the encoder file) instead of being encoded again. A new picture or a new encoder file still encodes.
 - NemoChonk: a speed switch this card or build cannot run is now turned off at load with a log line naming it.
