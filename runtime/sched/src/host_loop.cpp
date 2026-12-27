@@ -177,6 +177,7 @@ HostLoop::HostLoop(model::Model& m, const model::ModelSpec& spec, conv::Store& s
     // the spec's (ModelSpec::vision), booked by the host's plan (host_main.cpp's demand_of).
     tower_ = m_.tower();
     max_width_ = 1 + cfg_.max_draft;
+    store_.before_move = [this](uint64_t conv) { m_.settle(conv); };
     widths_ = DraftWidth(cfg_.rows, max_width_);
     rows_.resize((size_t) cfg_.rows);
     for (Row& r : rows_) {   // the per-position draft counters (nc-gl-draft-measure), one slot per draft width
@@ -223,6 +224,7 @@ std::vector<model::StepShape> HostLoop::step_shapes(const HostConfig& cfg, int l
 
 HostLoop::~HostLoop() {
     if (reading_.row) m_.read_finish();
+    store_.before_move = {};
     if (store_.io()) store_.io()->on_change({});
     {
         std::lock_guard lk(enc_mu_);
@@ -1620,12 +1622,32 @@ void HostLoop::finish_group(int lane) {
             k.hist_len = h;
         }
     }
+    // what each row keeps: a chat stopped meanwhile its first cell - the user has that token
+    std::vector<int> kept((size_t) R, 1);
     if (!pick_rows(picks)) {
+        (void) m_.keep(lane, kept);
         for (Row* r : live) fail(*r, "the step's logits could not be read", true);
         if (device_lost()) end_lost("the step's logits could not be read");
         return;
     }
     times.pick_ms += ms_between(t_pick, Clock::now());
+    for (int i = 0; i < L; ++i) {   // (as emit() will end it)
+        const Row& r = *live[(size_t) i];
+        const int32_t* out = picks[(size_t) i].out;
+        const int a = sample::accepted_prefix(picks[(size_t) i]);
+        int n = 1;
+        while (n <= a && std::find(r.req.stop.begin(), r.req.stop.end(), out[n - 1]) == r.req.stop.end() && r.produced + n < r.req.max_new &&
+               (int64_t) r.rec->fed.size() + n + 1 < store_.config().max_cells)
+            ++n;
+        kept[(size_t) at[(size_t) i]] = n;
+    }
+    for (size_t i = 0; i < g.rows.size(); ++i)
+        if (g.rows[i]->cancel && std::find(at.begin(), at.end(), (int) i) == at.end()) g.rows[i]->rec->fed.push_back(g.tokens[i * (size_t) W]);
+    if (const model::Status ks = m_.keep(lane, kept); !ks.ok) {
+        for (Row* r : g.rows) fail(*r, "decode: " + ks.message, true);
+        if (device_lost()) end_lost("decode: " + ks.message);
+        return;
+    }
     for (int i = 0; i < L; ++i) {
         Row& r = *live[(size_t) i];
         const size_t p = (size_t) at[(size_t) i];
@@ -1751,6 +1773,7 @@ void HostLoop::finish(Row& r, const char* why) {
     const double ms = r.t_first.time_since_epoch().count() ? ms_between(r.t_first, Clock::now()) : 0.0;
     if (r.phase == Phase::opening && r.match.rec) r.match.rec->busy = false;   // (untouched: nothing to save)
     if (r.rec) {
+        m_.settle(r.rec->id);   // (its last step's writes: from here on the store may copy or free it)
         r.rec->busy = false;
         r.rec->dirty = true;
         r.rec->idle_at = Clock::now();
@@ -1792,6 +1815,7 @@ void HostLoop::fail(Row& r, const std::string& msg, bool drop_conv) {
     r.rec = nullptr;
     if (r.phase == Phase::opening && r.match.rec) r.match.rec->busy = false;
     if (rec) {
+        m_.settle(rec->id);
         rec->busy = false;
         rec->dirty = true;
         rec->idle_at = Clock::now();

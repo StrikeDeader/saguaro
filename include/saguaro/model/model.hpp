@@ -536,6 +536,11 @@ public:
     virtual bool landed(int /*lane*/) { return true; }
     // Waits until the lane's logits are complete and the lane is free.
     virtual Status finish(int /*lane*/) { return {}; }
+    // After a finish() that went well, once the host has chosen: the cells each row of the step keeps, 1 .. its width, in
+    // the step's order.  The model may still be writing them behind this call - settle() waits.  A failure drops the rows.
+    virtual Status keep(int /*lane*/, std::span<const int> /*cells*/) { return {}; }
+    // Returns once nothing of the conversation's state is still being written: before the host moves, copies or frees it.
+    virtual void settle(uint64_t /*conv*/) {}
 
     // MTP / DSpark / DFlash heads live with the model; valid after bind(), owned by the model.
     virtual spec::ModelDrafter* drafter() { return nullptr; }

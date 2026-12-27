@@ -775,6 +775,7 @@ Verifier::~Verifier() {
         if (kv.second) cudaGraphExecDestroy(kv.second);
     for (auto& kv : commit_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
+    for (cudaGraphExec_t e : bm_gone_) cudaGraphExecDestroy(e);
     if (arena_b_) cudaFree(arena_b_);
     for (float* p : dsave_) cudaFree(p);
     if (spec_gdn_) strata::mem_route::routed_cudaFree(spec_gdn_);
@@ -4615,6 +4616,30 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     return true;
 }
 
+void Verifier::slot_moved(int slot) {
+    const auto holds = [&](const std::vector<int>& key) {   // bkey: hbase, the rows, ar_off, a level a row
+        const size_t S = (key.size() - 2) / 2;
+        return std::find(key.begin() + 1, key.begin() + 1 + (long) S, slot) != key.begin() + 1 + (long) S;
+    };
+    for (auto* m : {&exec_bm_, &commit_bm_})
+        for (auto it = m->begin(); it != m->end();) {
+            if (!holds(it->first)) { ++it; continue; }
+            if (it->second != nullptr) bm_gone_.push_back(it->second);
+            it = m->erase(it);
+        }
+    for (auto it = bm_used_.begin(); it != bm_used_.end();) it = holds(it->first) ? bm_used_.erase(it) : std::next(it);
+}
+
+void Verifier::free_gone_graphs(bool wait) {
+    if (bm_gone_.empty() || released_.load()) return;
+    if ((wait ? cudaStreamSynchronize(cs_) : cudaStreamQuery(cs_)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    for (cudaGraphExec_t g : bm_gone_) cudaGraphExecDestroy(g);
+    bm_gone_.clear();
+}
+
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
     cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
     if (ex != nullptr) return true;
@@ -5008,6 +5033,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         return false;
     bm_used_[key] = ++bm_tick_;
     const bool fresh = exec_bm_.find(key) == exec_bm_.end();
+    free_gone_graphs(fresh);   // (a capture waits for the stream anyway)
     size_t f0 = 0, f1 = 0, tb = 0;
     const uint64_t ev0 = bgraph_evictions_;
     if (fresh && cudaMemGetInfo(&f0, &tb) != cudaSuccess) { (void) cudaGetLastError(); f0 = 0; }
