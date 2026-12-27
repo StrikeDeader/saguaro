@@ -22,6 +22,7 @@ public:
     Status begin(int lane, const Step& step, StepOut& out) override;
     bool landed(int lane) override;
     Status finish(int lane) override;
+    int64_t expert_ram_held() const override;
     uint64_t give_way(int dev, uint64_t bytes) override;
     uint64_t take_back(int dev, uint64_t bytes) override;
     int read_chunk() const override;

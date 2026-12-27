@@ -25,6 +25,7 @@ public:
     int read_chunk() const override;
     uint64_t give_way(int dev, uint64_t bytes) override;
     uint64_t take_back(int dev, uint64_t bytes) override;
+    int64_t expert_ram_held() const override;   // (what the load copied: none when they did not all fit)
     void set_stop_flag(const std::atomic<bool>* flag) override;
 
 private:

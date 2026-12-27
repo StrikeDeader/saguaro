@@ -1,5 +1,6 @@
 // models/ik2/tests/ik2_host_test.cpp - the family over the synthetic model (tests/ik2_synth_model.hpp): the geometry, the
 // declared parts against the engine's sizes, the visits' addresses inside the parts, the placement, the refusals. No GPU.
+#include "../../../app/model_host/host_ram.hpp"
 #include "../../../tests/ik2_synth_model.hpp"
 #include "ik2/ik2_model.hpp"
 
@@ -72,8 +73,9 @@ static void check_views(const fam::Geometry& g, const ModelSpec& s, int tp, int6
 // the experts in RAM: each one's bytes are the file's, in the slot's order; too little RAM is said, not taken
 static void check_experts(const std::string& path, const fam::Geometry& g) {
     std::string err;
+    saguaro::app::HostRam ram(saguaro::mem::PlanResult{});   // (before the experts: they go first)
     fam::HostExperts h;
-    const bool opened = h.open(path, g, err);
+    const bool opened = h.open(path, g, err, nullptr, ram.book.ledger);
     expect(opened, err.c_str());
     if ((int) h.layers().size() != g.c.n_layer) return expect(false, "a layer each");
     std::ifstream in(path, std::ios::binary);
@@ -99,6 +101,9 @@ static void check_experts(const std::string& path, const fam::Geometry& g) {
     expect(same, "every expert's bytes are the file's");
     expect(pages, "the layers start on whole pages");
     expect(bytes == g.expert_bytes, "all the experts");
+    uint64_t held = 0;
+    for (const auto& x : h.layers()) held += (uint64_t) x.stride * (uint64_t) g.c.E;
+    expect(ram.experts() == held, "the host's ledger has them");
     fam::HostExperts tight;
     expect(!tight.open(path, g, err, [] { return uint64_t(1000); }) && has(err, "GiB of RAM"), "too little RAM is refused by name");
 }

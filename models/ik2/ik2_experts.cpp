@@ -43,7 +43,8 @@ bool expert_layout(const std::string& pack, const Geometry& g, experts::ExpertLa
     return true;
 }
 
-bool HostExperts::open(const std::string& pack, const Geometry& g, std::string& err, std::function<uint64_t()> available) {
+bool HostExperts::open(const std::string& pack, const Geometry& g, std::string& err, std::function<uint64_t()> available,
+                       mem::Ledger* ledger) {
     experts::ExpertLayout x;
     if (!expert_layout(pack, g, x, err)) return false;
     if (!available) available = [] { return maya::platform::host_ram_available_bytes().value_or(~uint64_t{0}); };
@@ -61,7 +62,7 @@ bool HostExperts::open(const std::string& pack, const Geometry& g, std::string& 
         return false;
     }
     src_.reset();
-    mem_ = std::make_unique<experts::OsHostMem>(nullptr, nullptr, std::move(available));
+    mem_ = std::make_unique<experts::OsHostMem>(nullptr, ledger, std::move(available));
     src_ = std::make_unique<experts::TieredSource>(std::move(x), *mem_);
     experts::RamOptions ro;
     ro.budget = all;

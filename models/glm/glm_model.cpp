@@ -30,6 +30,7 @@ int GlmModel::lanes() const { return 1; }
 Status GlmModel::begin(int, const Step&, StepOut&) { return Status::fail("glm: not bound"); }
 bool GlmModel::landed(int) { return true; }
 Status GlmModel::finish(int) { return {}; }
+int64_t GlmModel::expert_ram_held() const { return -1; }
 uint64_t GlmModel::give_way(int, uint64_t) { return 0; }
 uint64_t GlmModel::take_back(int, uint64_t) { return 0; }
 int GlmModel::read_chunk() const { return 0; }
@@ -221,6 +222,9 @@ Status GlmModel::decode(const Step& step, StepOut& out) {
     return st.ok ? finish(0) : st;
 }
 
+int64_t GlmModel::expert_ram_held() const {   // (the RAM tier's size, set at the load)
+    return p_->engine ? (int64_t) (p_->engine->fast_stats().ram_gb * 1073741824.0) : -1;
+}
 uint64_t GlmModel::give_way(int dev, uint64_t bytes) { return p_->engine ? p_->engine->host_give(dev, bytes) : 0; }
 uint64_t GlmModel::take_back(int dev, uint64_t bytes) { return p_->engine ? p_->engine->host_take(dev, bytes) : 0; }
 int GlmModel::read_chunk() const { return p_->engine ? p_->engine->prefill_chunk() : 0; }

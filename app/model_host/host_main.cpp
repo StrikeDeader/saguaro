@@ -999,6 +999,8 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     }
     if (check_use) std::fprintf(stderr, "%s", card_use_lines(mp, a.devices, *memory, use0, true, cache_bytes(hp.cache), nullptr,
                                                               spec.placement ? &*spec.placement : nullptr).c_str());
+    const bool ex_pinned = spec.placement && spec.placement->expert_ram_pinned;
+    ram.family_holds(model->expert_ram_held(), ex_pinned);
     if (const uint64_t held = ram.experts())
         std::fprintf(stderr, "[host]   experts' RAM store: %s held of %s granted\n", gib(held).c_str(), gib(mp.expert_ram).c_str());
     const int best = model->read_chunk();   // known once the weights are bound
@@ -1132,7 +1134,10 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     if (hc.chunk < chunk)
         std::fprintf(stderr, "[host] read chunk %d -> %d: a read chunk stays within the K/V window's half\n", chunk, hc.chunk);
     hc.head_dev = !memory->device_backed() ? -1 : spec.placement ? spec.placement->logits_dev : a.devices[0];
-    hc.on_quiet = [&ram, &store] { ram.chats(store.host_bytes()); };
+    hc.on_quiet = [&ram, &store, &m = *model, ex_pinned] {
+        ram.chats(store.host_bytes());
+        ram.family_holds(m.expert_ram_held(), ex_pinned);
+    };
     if (book_as_used || budget->elastic.on)
         hc.on_quiet = [budget, mem = memory.get(), chats = hc.on_quiet] {
             chats();

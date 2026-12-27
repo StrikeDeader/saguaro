@@ -22,8 +22,9 @@ bool expert_layout(const std::string& pack, const Geometry& g, experts::ExpertLa
 class HostExperts {
 public:
     // All of them read into RAM, or false + err (not enough free RAM: said with both figures).
-    // `available`: the RAM that may still be taken, bytes (null: the machine's own reading).
-    bool open(const std::string& pack, const Geometry& g, std::string& err, std::function<uint64_t()> available = nullptr);
+    // `available`: the RAM that may still be taken, bytes (null: the machine's own reading). `ledger`: the host's (may be null).
+    bool open(const std::string& pack, const Geometry& g, std::string& err, std::function<uint64_t()> available = nullptr,
+              mem::Ledger* ledger = nullptr);
     const std::vector<::ik2::host::HostLayer>& layers() const { return layers_; }
     const experts::ExpertLayout& layout() const { return src_->layout(); }
 

@@ -345,6 +345,11 @@ void host_ram_cases() {
     (void) r.book.ledger->note_alloc(mem::Where::host_pageable, mem::kNoDevice, 1, 123, t);
     (void) r.book.ledger->note_alloc(mem::Where::host_pinned, mem::kNoDevice, 0, 7, t);
     CHECK(r.experts() == 130, "the experts on every node, pinned or not");
+    r.family_holds(50, true);
+    r.family_holds(20, true);
+    CHECK(r.experts() == 150, "a family's own store beside it, at its last figure");
+    r.family_holds(-1, true);
+    CHECK(r.experts() == 130, "and gone when it says nothing");
     fs::remove_all(dir);
 }
 

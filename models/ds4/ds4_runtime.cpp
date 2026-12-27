@@ -222,6 +222,7 @@ uint64_t Ds4Model::give_way(int dev, uint64_t bytes) { return dev == p_->engine_
 
 uint64_t Ds4Model::take_back(int dev, uint64_t bytes) { return dev == p_->engine_dev() ? p_->room.take(bytes) : 0; }
 
+int64_t Ds4Model::expert_ram_held() const { return p_->bound ? (int64_t) p_->engine.host_use().ram_experts : -1; }
 void Ds4Model::set_stop_flag(const std::atomic<bool>* flag) { p_->stop = flag; }
 
 }  // namespace saguaro::model::ds4

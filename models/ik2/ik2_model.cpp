@@ -2,6 +2,8 @@
 // refuses there.
 #include "ik2/ik2_model.hpp"
 
+#include "saguaro/mem/host_book.hpp"
+
 #include <algorithm>
 
 namespace saguaro::model::ik2 {
@@ -14,7 +16,7 @@ Ik2Model::Ik2Model(const ModelConfig& cfg) : cfg_(cfg) {
     }
 }
 
-Status Ik2Model::bind(const BindInput&) {
+Status Ik2Model::bind([[maybe_unused]] const BindInput& in) {
     if (!why_.empty()) return Status::fail("ik2: " + why_);
     if (bound_) return {};
 #ifdef IK2_MODEL_ENGINE
@@ -27,13 +29,13 @@ Status Ik2Model::bind(const BindInput&) {
         if (!cfg_.cache_slots.empty() && cfg_.cache_slots[0] >= 0 && s.placement && !s.placement->devices.empty())
             c.cache_gb = (double) cfg_.cache_slots[0] * (double) s.placement->devices[0].cache_slot_bytes / 1073741824.0;
         const uint64_t need = s.placement ? s.placement->expert_ram_bytes : 0;
-        c.experts = [this, need](std::vector<::ik2::host::HostLayer>& out, std::string& why) {
+        c.experts = [this, need, ledger = in.ram ? in.ram->ledger : nullptr](std::vector<::ik2::host::HostLayer>& out, std::string& why) {
             if (cfg_.expert_ram_bytes >= 0 && (uint64_t) cfg_.expert_ram_bytes < need) {   // (nothing here reads the drive)
                 why = "the experts past the card need " + std::to_string(need >> 20) + " MiB of RAM, the plan has " +
                       std::to_string(cfg_.expert_ram_bytes >> 20) + " MiB for them";
                 return false;
             }
-            if (!experts_.open(cfg_.pack, geo_, why)) return false;
+            if (!experts_.open(cfg_.pack, geo_, why, nullptr, ledger)) return false;
             out = experts_.layers();
             return true;
         };

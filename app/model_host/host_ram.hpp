@@ -36,6 +36,18 @@ public:
     }
     /// What the conversations hold in host RAM now (at a quiet point).
     void chats(uint64_t held) { chats_ = held; }
+    /// What a family that keeps its own store of experts says it holds (Model::expert_ram_held; -1: it says nothing, or
+    /// its store is in the ledger already); asked after the load and at a quiet point.
+    void family_holds(int64_t bytes, bool pinned) {
+        const uint64_t now = bytes > 0 ? (uint64_t) bytes : 0;
+        if (now == family_) return;
+        mem::Tag t;
+        t.owner = mem::Owner::experts;
+        const mem::Where w = pinned ? mem::Where::host_pinned : mem::Where::host_pageable;
+        ledger_.note_free(w, mem::kNoDevice, 0, (size_t) family_, t);
+        (void) ledger_.note_alloc(w, mem::kNoDevice, 0, (size_t) now, t);
+        family_ = now;
+    }
     uint64_t experts() const { return mem::host_bytes(ledger_, mem::Owner::experts); }
 
     mem::HostBook book;
@@ -55,6 +67,7 @@ private:
     mem::Ledger ledger_{none_};
     maya::platform::RamProbePaths paths_;
     uint64_t promised_ = 0;
+    uint64_t family_ = 0;   // family_holds()'s; the serve thread's
     std::atomic<uint64_t> chats_{0};
 };
 
