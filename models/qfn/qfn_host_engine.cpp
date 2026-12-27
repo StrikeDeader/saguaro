@@ -2,6 +2,7 @@
 // (qfn_state.hpp), the batch windows over one card or a layer split (qfn_step.hpp, qfn_split.hpp), the adaptive expert
 // tier around them (qfn_tier.hpp).
 #include "qfn_host_engine.hpp"
+#include "card_room.hpp"
 
 #include "qfn_engine.hpp"
 #include "qfn_tier.hpp"
@@ -372,19 +373,16 @@ private:
         for (size_t k = 0; k <= st.stages.size(); ++k) {
             const int dev = k == 0 ? st.primary_device : st.stages[k - 1]->dev;
             const strata::core::OnDevice on(dev);
-            const size_t had = strata::core::device_free_bytes();
-            if (had >= kCardRoom) continue;
-            free_graphs(dev);
-            if (strata::core::device_free_bytes() < kCardRoom) (void) give_way(dev, kCardRoom);
-            const size_t has = strata::core::device_free_bytes();
+            uint64_t had = 0, has = 0;
+            const bool ok = make_card_room(dev, kCardRoom, [] { return (uint64_t) strata::core::device_free_bytes(); },
+                                           [&] { free_graphs(dev); }, [&](uint64_t n) { (void) give_way(dev, n); }, had, has, err);
             if (has != had && has < kCardRoom)
-                std::fprintf(stderr, "[host] QFN: CUDA%d had %zu MiB free, now %zu MiB\n", dev, had >> 20, has >> 20);
-            if (has < kCardLeast)
-                return fail(err, "card " + std::to_string(dev) + " has no VRAM left for a prompt read, " + std::to_string(has >> 20) + " MiB free (out of memory)");
+                std::fprintf(stderr, "[host] QFN: CUDA%d had %zu MiB free, now %zu MiB\n", dev, (size_t) (had >> 20), (size_t) (has >> 20));
+            if (!ok) return false;
         }
         return true;
     }
-    static constexpr uint64_t kCardRoom = StepPipe::kCardRoom, kCardLeast = 24ull << 20;
+    static constexpr uint64_t kCardRoom = StepPipe::kCardRoom;
     void free_graphs(int dev) {
         for (size_t k = 0; k <= engine_.state().stages.size(); ++k) {
             strata::core::Verifier& v = stage_ver(k);

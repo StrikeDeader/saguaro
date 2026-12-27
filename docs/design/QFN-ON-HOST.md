@@ -16,6 +16,22 @@ switches the default. The plan's order (§4) is the order of work: one card, all
 VRAM, greedy-identical first; then RAM, then several cards, then the rest, then the
 switch.
 
+**Status, 2026-12-27: built. §2-§5 are the plan as it was; this is what stands.**
+
+| Part | Where |
+|---|---|
+| Load (weights, sessions, tiers, graphs), the same code as saguaro-qfn's | `models/qfn/qfn_engine.cpp` |
+| Prompt reads: beside answers, several short prompts in one chunk, chunk ends for a waiting request | `qfn_read.cpp`, `qfn_prompt.cpp`; the order in `runtime/sched/src/host_loop.cpp` |
+| Steps of 1-16 chats over the cards, one window a stage | `qfn_step.cpp` |
+| MTP drafts | `qfn_draft.cpp` |
+| Experts in VRAM, RAM and on the drive; VRAM floor; give-way and take-back | `qfn_tier.cpp`, `qfn_expert_host.cpp`, `qfn_resident.cpp` |
+| Room on a full card before a read: window graphs, then experts, then that read ends with an error | `card_room.hpp`, `qfn_host_engine.cpp` |
+| Pictures | `qfn_tower.cpp` |
+| Conversations, saves, shared openings | `runtime/conv` |
+
+Not on the host: `ignore_eos`, videos, Metal. A long read keeps a restore point every 65,536 tokens only. A kernel launch
+that CUDA refuses for memory in the middle of a read still ends the engine; the room above is there to prevent it.
+
 ## 1. What generate.cpp does today, and who does it afterwards
 
 `engines/qfn/src/program/generate.cpp` is 30,814 lines at this base (the "~31K"

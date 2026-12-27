@@ -8,6 +8,7 @@
 //   g++ -std=c++20 -O2 -I models -I include -I engines/qfn/include -I runtime/mem/include
 //       -I runtime/exec/include -I runtime/sample/include models/qfn/tests/qfn_spec_test.cpp -o qfn_spec_test
 // (registered as a ctest target too - models/qfn/CMakeLists.txt's MAYA_BUILD_TESTS block.)
+#include "qfn/card_room.hpp"
 #include "qfn/qfn_spec.hpp"
 
 #include "saguaro_qfn/core/geometry.hpp"
@@ -191,6 +192,34 @@ int main() {
             threw = true;   // the engine's reader throws on an unreadable file; describe_config catches it
         }
         check(threw, "read_geometry throws on a pack that is not there (describe_config lands the empty spec)");
+    }
+
+    // a full card before a read: graphs, then experts, then a refusal with an error
+    {
+        constexpr uint64_t mib = 1ull << 20, want = 128 * mib;
+        struct Card { uint64_t free, graphs, experts; int freed = 0, gave = 0; };
+        const auto ask = [&](Card& c, std::string& err) {
+            uint64_t had = 0, has = 0;
+            const bool ok = saguaro::model::qfn::make_card_room(3, want, [&] { return c.free; },
+                [&] { ++c.freed, c.free += c.graphs, c.graphs = 0; },
+                [&](uint64_t n) { ++c.gave; const uint64_t g = std::min(c.experts, n - c.free); c.free += g, c.experts -= g; }, had, has, err);
+            check(has == c.free, "card room: tells what is free");
+            return ok;
+        };
+        std::string err;
+        Card roomy{200 * mib, 50 * mib, 900 * mib};
+        check(ask(roomy, err) && roomy.freed == 0 && roomy.gave == 0, "card room: nothing goes from a card with room");
+        Card graphs{10 * mib, 300 * mib, 900 * mib};
+        check(ask(graphs, err) && graphs.freed == 1 && graphs.gave == 0, "card room: graphs are enough, no expert goes");
+        Card experts{0, 20 * mib, 900 * mib};
+        check(ask(experts, err) && experts.free == want && experts.experts == 792 * mib, "card room: experts give the rest, no more");
+        Card tight{0, 0, 40 * mib};
+        check(ask(tight, err) && err.empty(), "card room: under the wish but enough for a launch");
+        Card full{0, 8 * mib, 8 * mib};
+        check(!ask(full, err) && full.freed == 1 && full.gave == 1, "card room: a card with nothing left refuses the read");
+        check(err.find("card 3") != std::string::npos && err.find("out of memory") != std::string::npos, "card room: the error names the card");
+        full.experts = 900 * mib;
+        check(ask(full, err), "card room: the next read asks again");
     }
 
     if (failures != 0) {
