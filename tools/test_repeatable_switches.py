@@ -95,7 +95,7 @@ REVIEW: dict[str, str] = {
 # is in neither list fails test_every_switch_read_is_classified; a switch this list still names but the tree no longer
 # reads fails test_neutral_has_nothing_stale (rename or delete it here in the same change).
 NEUTRAL: frozenset[str] = frozenset({
-    "SAGUARO_QFN_HOST", "SAGUARO_QFN_HOST_CONFIG", "SAGUARO_QFN_HOST_EXPERTS", "SAGUARO_QFN_STEP_TRACE", "SAGUARO_HOST_GATHER_MS",   # (saguaro-model's bind: saguaro-qfn never reads them)
+    "SAGUARO_QFN_HOST", "SAGUARO_QFN_HOST_CONFIG", "SAGUARO_QFN_HOST_EXPERTS", "SAGUARO_QFN_STEP_TRACE", "SAGUARO_QFN_GIVE_WAY",   # (saguaro-model's bind: saguaro-qfn never reads them)
     "SAGUARO_RANK_SHARE",   # (shares the decode step among several answers: --repeatable runs without batch slots)
     # (the nine SAGUARO_*_P40 / P40_* / HC_P40 / QKV_PACKED neutrals left with the reads:
     # settings-1311-env-to-toml converted them to the config's "settings" block - the P40 family's
