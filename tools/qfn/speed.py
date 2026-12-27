@@ -36,6 +36,9 @@ def engine_cmd(cfg, config_path, extra):
         if cfg["args"][i] == "--batch":   # own --batch would otherwise sit next to ours
             i += 2
             continue
+        if str(cfg["args"][i]).startswith("--batch="):   # (the --batch=N form carries its value in the flag)
+            i += 1
+            continue
         args.append(cfg["args"][i])
         i += 1
     return [cfg["exe"], "--serve", *args, "--batch", "1",

@@ -95,6 +95,11 @@ class SpeedFakeEngine(unittest.TestCase):
         self.assertEqual(cmd.count("--batch"), 1)
         self.assertEqual(cmd[cmd.index("--batch") + 1], "1")
 
+    def test_engine_cmd_drops_a_batch_equals_form_too(self):
+        # (--batch=4 slipped past the separate-form strip: the config's batch sat next to the pinned --batch 1)
+        cmd = speed.engine_cmd({"exe": "x", "args": ["--pack", "p", "--batch=4"]}, "cfg.json", [])
+        self.assertEqual([a for a in cmd if a.startswith("--batch")], ["--batch", "1"])
+
     def test_the_sweep_gives_figures_and_records_a_row(self):
         with workdir() as tmp:
             rc, out, record = self.run_sweep(tmp)
