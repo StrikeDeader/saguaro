@@ -165,6 +165,12 @@ class VerdictTest(unittest.TestCase):
             self.assertEqual(BS.verdict(root, "maya", rec), ("current", rec["stamp"]))
             # a record whose stamp is not the tree's -> rebuild
             self.assertEqual(BS.verdict(root, "maya", {"stamp": "0" * 32, "options": OPTS})[0], "rebuild")
+            # a record of another target copied here (its stamp matches that target's tree) -> rebuild
+            other = {"stamp": BS.compute_stamp(root, "maya-ds4", OPTS), "options": OPTS}
+            self.assertEqual(BS.verdict(root, "maya", {**other, "target": "maya-ds4"})[0], "rebuild")
+            # a stamp built with other options is not this build's -> rebuild
+            self.assertEqual(BS.verdict(root, "maya", {"stamp": BS.compute_stamp(root, "maya", {**OPTS, "archs": ["80"]}),
+                                                       "options": OPTS})[0], "rebuild")
             # a target this version does not stamp -> unknown
             self.assertEqual(BS.verdict(root, "not-an-engine", None), ("unknown", None))
 
@@ -190,6 +196,7 @@ class VerdictTest(unittest.TestCase):
             build = root / "build"
             build.mkdir()
             (build / "qfn").mkdir()
+            (build / "qfn" / "saguaro-qfn").write_text("engine")   # the verdict needs the binary present
             cfg = {"exe": str(build / "qfn" / "saguaro-qfn"), "backend": "cuda"}
             rec = {"format": BS.STAMP_FORMAT, "target": "saguaro-qfn", "options": OPTS,
                    "stamp": BS.compute_stamp(root, "saguaro-qfn", OPTS)}

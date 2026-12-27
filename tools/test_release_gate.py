@@ -42,11 +42,11 @@ HAS_BASH = os.name != "nt" and shutil.which("bash") is not None
 BASH_SKIP = ("Windows' bash is the WSL stub - with no distribution installed, every call ends in its "
              "store message")
 WIN_BETA = r"C:\llm\saguaro-beta"
-STEP_NAMES = ("update", "build-log", "report", "prod-configs", "served-smoke", "monitor", "page",
+STEP_NAMES = ("update", "stock-start", "build-log", "report", "prod-configs", "served-smoke", "monitor", "page",
               "restart-saves", "long-answer", "long-ctx", "ram-growth")
 # the win host's steps, in order: the cardless-VM steps the plan names (update, check, setup, build-log, probe,
 # update-running), then the model steps, which SKIP while nvidia-smi does not answer
-WIN_STEP_NAMES = ("update", "check", "setup", "build-log", "probe", "update-running",
+WIN_STEP_NAMES = ("update", "stock-start", "check", "setup", "build-log", "probe", "update-running",
                   "served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx", "ram-growth")
 # the production install as a path component (the beta install's name contains it as a substring, so the
 # lookahead keeps /opt/llm/saguaro-beta out of the match)
@@ -238,6 +238,48 @@ class UpdateStep(unittest.TestCase):
     def test_the_beta_dir_is_quoted_too(self):
         s = dict(RG.steps_for("mangonel", "v1.3.0-rc8", knobs(beta="/opt/llm/my beta")))["update"]
         self.assertIn("BETA='/opt/llm/my beta'", s)
+
+
+class StockStartStep(unittest.TestCase):
+    def test_a_fresh_stock_start_one_chat_and_stop(self):
+        s = dict(RG.steps_for("mortar", "v1.3.0-rc8", knobs()))["stock-start"]
+        self.assertIn('./saguaro.sh --config "$CFG" --port 8091', s)   # the stock start, on the gate's port
+        self.assertNotIn("serve/server.py", s)                          # never the server directly
+        self.assertNotIn('if ! curl', s)                                # never reuses an already-up server
+        self.assertIn("/health", s)
+        self.assertIn("/v1/chat/completions", s)
+        self.assertIn('kill -- -"$started"', s)
+        self.assertEqual(s.count('setsid nohup ./saguaro.sh --config "$CFG" --port 8091'), 1)
+        self.assertEqual(s.count("/v1/chat/completions"), 1)
+        self.assertLess(s.index("PORT=8091"), s.index('setsid nohup ./saguaro.sh'))
+        self.assertNotIn("second-card", s)                              # mortar has one card
+
+    def test_a_second_card_start_on_a_multi_card_host(self):
+        s = dict(RG.steps_for("mangonel", "v1.3.0-rc8", knobs()))["stock-start"]
+        self.assertIn('c["gpu"]=[1]', s)
+        self.assertIn("stock-start-second-card.json", s)
+        self.assertTrue(RG.host_has_second_card("mangonel"))
+        self.assertFalse(RG.host_has_second_card("paul"))
+        self.assertFalse(RG.host_has_second_card("mac"))
+        # both starts run: the picked config first, as picked, then the card-1 copy -
+        # two full start/chat/stop cycles, not the second replacing the first
+        self.assertEqual(s.count('setsid nohup ./saguaro.sh --config "$CFG" --port 8091'), 2)
+        self.assertEqual(s.count("/v1/chat/completions"), 2)
+        self.assertEqual(s.count('kill -- -"$started"'), 4)   # a timeout kill and a stop kill per cycle
+        first = s.index('echo "the stock start: ./saguaro.sh --config $CFG --port 8091')
+        second_card = s.index("stock-start-second-card.json")
+        second = s.index('echo "the stock start on the second card (gpu [1]):')
+        self.assertLess(first, second_card)
+        self.assertLess(second_card, second)
+        # $PORT is set before the first start, so _port_free() in a timeout branch can expand it
+        self.assertLess(s.index("PORT=8091"), s.index('setsid nohup ./saguaro.sh'))
+        self.assertLess(s.index("PORT=8091"), s.index('lsof -ti ":$PORT"'))
+
+    def test_the_win_stock_start_skips_without_a_card(self):
+        s = dict(RG.steps_for("win", "v1.3.0-rc8", knobs()))["stock-start"]
+        self.assertIn("SKIP stock-start", s)
+        self.assertIn("saguaro.py --config", s)
+        self.assertIn("/v1/chat/completions", s)
 
 
 class BuildLogStep(unittest.TestCase):
@@ -648,8 +690,8 @@ class ProdClear(unittest.TestCase):
         for host in ("mangonel", "mortar", "paul"):
             for name, script in RG.steps_for(host, "v1.3.0-rc8", knobs()):
                 self.assertEqual("CLAIM release-gate" in script,
-                                 name in ("served-smoke", "monitor", "page", "restart-saves", "long-answer",
-                                          "long-ctx", "ram-growth", "soak"),
+                                 name in ("stock-start", "served-smoke", "monitor", "page", "restart-saves",
+                                          "long-answer", "long-ctx", "ram-growth", "soak"),
                                  (host, name))
             d = dict(RG.steps_for(host, "v1.3.0-rc8", knobs(load=True)))
             self.assertIn("CLAIM release-gate", d["load"])
@@ -1098,15 +1140,14 @@ class TmpLeftovers(unittest.TestCase):
         self.assertTrue(a.is_dir())                     # (the folder itself stays - the logs live there)
 
     def test_the_generated_block_scans_tmp_says_so_and_runs_before_the_first_model_step(self):
-        s = steps()["served-smoke"]
+        s = steps()["stock-start"]                      # (the first model step now: the scan rides on it)
         self.assertIn("gate_tmp_leftovers", s)
         self.assertIn("for d in /tmp/qwen4-* /tmp/longctx-*", s)
         self.assertIn('rm -rf "$d/sessions"', s)
         self.assertIn("logs kept", s)
         self.assertIn("/proc/", s)                      # (the in-use check: no process has it open)
-        self.assertLess(s.index("gate_tmp_leftovers"), s.index("tools/qwen4/served_smoke.py"))
-        self.assertLess(s.index("gate_tmp_leftovers"), s.index("GATE_FREE_KB"))   # (the scan frees the room the check reads)
-        for name in ("monitor", "page", "restart-saves", "long-answer", "long-ctx", "soak"):
+        self.assertLess(s.index("gate_tmp_leftovers"), s.index('./saguaro.sh --config "$CFG"'))
+        for name in ("served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx", "soak"):
             self.assertNotIn("gate_tmp_leftovers", steps()[name], name)
         # (gate-tool-fixes-1311 #2: the delete is checked and announced after - the old line announced
         #  "deleted" before rm -rf and never checked it)
@@ -1288,7 +1329,7 @@ class RunHost(unittest.TestCase):
         self.assertEqual(rows[-1]["verdict"], "PASS")
         calls = without_cleanup(self.calls)
         holds = [s for h, s in calls if h == "mangonel"]
-        self.assertEqual(holds, [RG._hold_take_script("/tmp/paul.hold"), "rm -f /tmp/paul.hold"] * 9)   # (9 model steps: smoke, monitor, page, saves, long-answer, long-ctx, ram-growth, load, soak)
+        self.assertEqual(holds, [RG._hold_take_script("/tmp/paul.hold"), "rm -f /tmp/paul.hold"] * 10)   # (10 model steps: stock-start, smoke, monitor, page, saves, long-answer, long-ctx, ram-growth, load, soak)
         # (the hold pairs around each model step, in order)
         for tool in ("served_smoke.py", "vision_smoke.py", "long_answer_check.py", "long_ctx_check.py",
                      "ram_growth.py run", "parity_load.py", "ckpt_reuse_bench.py"):
@@ -1302,7 +1343,7 @@ class RunHost(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(rows[-1]["verdict"], "PASS")
         holds = [s for h, s in self.calls if h == "mangonel"]
-        self.assertEqual(holds, [RG._hold_take_script("/tmp/paul.hold")] * 8)   # (8 model steps, no rm: not ours)
+        self.assertEqual(holds, [RG._hold_take_script("/tmp/paul.hold")] * 9)   # (stock-start too; no rm: not ours)
 
     def test_the_other_hosts_need_no_hold_over_ssh(self):
         for host in ("mangonel", "mortar", "mac"):
@@ -1336,7 +1377,7 @@ class RunHost(unittest.TestCase):
         self.assertIn("unreachable", rows[-1]["reason"])
 
     def test_a_failed_step_stops_the_run_and_is_recorded(self):
-        self.replies["mangonel"] = [(0, ""), (1, "the compile stopped\nbuild-engine.log: error: no such kernel")]
+        self.replies["mangonel"] = [(0, ""), (0, ""), (1, "the compile stopped\nbuild-engine.log: error: no such kernel")]
         rc, rows, out = self.run_host("mangonel")
         self.assertEqual(rc, 1)
         self.assertEqual(rows[-1]["verdict"], "FAIL")

@@ -27,6 +27,9 @@ Windows 11 VM on mortar - the Windows source builds' host, no GPU passthrough ye
 
 Each host, in order (each step's exit code is its verdict; a FAIL stops the host's run):
   update        the stock install/update: clone when missing, fetch, checkout <ref>, ./saguaro.sh --yes --no-start
+  stock-start   a FRESH ./saguaro.sh --config <install config> --port <gate port> (never an already-up server,
+                never serve/server.py directly), waited for on /health, one chat, stopped; on a host with a
+                second card, also a copy of the config with "gpu": [1] started on card 1
   build-log     the build/setup logs carry no stop ([X]) or error line
   report        ./saguaro.sh --report writes saguaro-report.txt
   prod-configs  tools/check_production_configs.py --install the production install (1.4 P6 item 10's gate
@@ -249,6 +252,7 @@ HOSTS = {
     "mangonel": {"desc": "4x Tesla T4, CUDA 13, AVX1, llama-swap",
                  "note": "mangonel 4x T4 (CUDA 13)", "said": "mangonel",
                  "arch": ("sm_75",),
+                 "cards": 4,   # (the gate's stock-start step also runs one config on the second card)
                  "aliases": ("mangonel",)},
     "mortar": {"desc": "RX 9070 XT (HIP)",
                "note": "mortar RX 9070 XT (HIP)", "said": "mortar",
@@ -269,8 +273,8 @@ HOSTS = {
 
 # The steps that load the model (the plan gate-prod-stop): around them the gate claims the cards, stops
 # production and ALWAYS restores it.  The Mac runs its own gate locally: never wrapped.
-MODEL_STEPS = ("served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx", "ram-growth", "load",
-               "soak")   # monitor/page/ram-growth/soak start the server when none is up
+MODEL_STEPS = ("stock-start", "served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx",
+               "ram-growth", "load", "soak")   # monitor/page/ram-growth/soak start the server when none is up
 # The soak step's minutes (the plan gate-soak-betas: every RC that looks ready to go gets a 15-30 minute load
 # test): --soak-min N, allowed 15-30, default 20.  The step runs for rc tags by default; --soak forces it on
 # any ref (a beta's run), --no-soak skips it (a beta run, or a quick rc re-check - which then makes the rc
@@ -645,6 +649,7 @@ def steps_for(host: str, ref: str, a) -> list:
     only, skip = _step_selection(a)
     beta = shlex.quote(a.beta)
     steps = [("update", _step_update(ref, beta)),
+             ("stock-start", _step_stock_start(beta, a, host)),
              ("build-log", _step_build_log(beta)),
              ("report", _step_report(beta)),
              ("prod-configs", _step_prod_configs(beta, a, host)),
@@ -1444,6 +1449,107 @@ rc=$?
 """
 
 
+def host_has_second_card(host: str) -> bool:
+    """The host carries a second discrete card (HOSTS' card count): the stock-start step then also starts one
+    config on card 1, as a user with two cards does - the 12-26 start stamp bug hid behind card-0-only runs."""
+    return int(HOSTS.get(host, {}).get("cards") or 0) >= 2
+
+
+def _step_stock_start(beta: str, a, host: str) -> str:
+    """The start as a user does it: a FRESH ./saguaro.sh --config "$CFG" --port <gate port> (never a server that
+    was already up, never serve/server.py directly - 1.4.1 shipped with a start that failed through saguaro.sh
+    while server.py worked), waited for on /health, one chat, stopped.  On a host with a second card the picked
+    config is started first, as picked, and then a copy with "gpu": [1] is started on card 1 as well - two full
+    start/chat/stop cycles, the first never replaced by the second.  The start is in its own process group
+    (setsid, or the install python's os.setsid on macOS) so the stop takes the server too.  $PORT is set before
+    the first start, so _port_free() in a timeout branch can expand it."""
+    waits = max(1, a.start_timeout // 2)
+    start = f"""if command -v setsid >/dev/null 2>&1; then
+    setsid nohup ./saguaro.sh --config "$CFG" --port {a.port} > saguaro-gate-stock.log 2>&1 &
+  else
+    "$BETA/.venv/bin/python" -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' nohup ./saguaro.sh --config "$CFG" --port {a.port} > saguaro-gate-stock.log 2>&1 &
+  fi
+  started=$!
+  up=''
+  for _ in $(seq 1 {waits}); do
+    if curl -fsS -o /dev/null --max-time 5 "http://127.0.0.1:{a.port}/health" 2>/dev/null; then up=1; break; fi
+    if ! kill -0 "$started" 2>/dev/null; then
+      echo "the stock start ended; saguaro-gate-stock.log:"
+      tail -5 saguaro-gate-stock.log
+      exit 1
+    fi
+    sleep 2
+  done
+  if [ -z "$up" ]; then
+    echo "the stock start did not come up in {a.start_timeout} s; saguaro-gate-stock.log:"
+    tail -5 saguaro-gate-stock.log
+    kill -- -"$started" 2>/dev/null; sleep 5; kill -9 -- -"$started" 2>/dev/null
+{_port_free()}
+    exit 1
+  fi
+"""
+    chat = f"""\"$BETA/.venv/bin/python\" - \"$PORT\" <<'PY' || rc=1
+import json, sys, urllib.request
+req = urllib.request.Request(
+    f"http://127.0.0.1:{{sys.argv[1]}}/v1/chat/completions",
+    data=json.dumps({{"model": "stock-start", "messages": [{{"role": "user", "content": "ping"}}],
+                      "max_tokens": 4, "stream": False}}).encode(),
+    headers={{"Content-Type": "application/json"}})
+with urllib.request.urlopen(req, timeout=300) as resp:
+    assert resp.status == 200 and json.load(resp)["choices"], "no choices in the stock start's first chat"
+PY
+"""
+    stop = f"""kill -- -"$started" 2>/dev/null
+sleep 5
+kill -9 -- -"$started" 2>/dev/null
+{_port_free()}"""
+    def cycle(echo: str) -> str:
+        return echo + "\n" + start + chat + stop
+
+    script = (f"BETA={beta}\ncd \"$BETA\" || exit 1\n{_config_pick(a)}"
+              f"PORT={a.port}\nrc=0\n"
+              + cycle(f"echo \"the stock start: ./saguaro.sh --config $CFG --port {a.port} (fresh, not an already-up server)\""))
+    if host_has_second_card(host):
+        script += (f"""mkdir -p var/gate-work
+"$BETA/.venv/bin/python" -c 'import json,sys; c=json.load(open(sys.argv[1])); c["gpu"]=[1]; json.dump(c, open("var/gate-work/stock-start-second-card.json","w"), indent=1)' "$CFG" || exit 1
+CFG=$BETA/var/gate-work/stock-start-second-card.json
+"""
+                   + cycle('echo "the stock start on the second card (gpu [1]): ./saguaro.sh --config $CFG --port '
+                           f'{a.port} (fresh, not an already-up server)"'))
+    return script + "exit $rc\n"
+
+
+def _step_stock_start_win(beta: str, a) -> str:
+    """The win host's stock start: saguaro.py --config --port (its stock start) on the gate's port, waited for on
+    /health, one chat, stopped - SKIPs without a card, as the other model steps do."""
+    waits = max(1, a.start_timeout // 2)
+    return (f"$BETA = {_psq(beta)}\nSet-Location $BETA\n"
+            + _win_gpu_gate("stock-start") + _win_config_pick(a)
+            + f"""$PORT = {a.port}
+$started = Start-Process -FilePath (Join-Path $BETA ".venv\\Scripts\\python.exe") -WorkingDirectory $BETA -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $BETA "saguaro-gate-stock.log") -RedirectStandardError (Join-Path $BETA "saguaro-gate-stock.err.log") -ArgumentList ('saguaro.py --config "' + $CFG + '" --port ' + $PORT)
+$up = $false
+for ($i = 0; $i -lt {waits}; $i++) {{
+  curl.exe -fsS -o NUL --max-time 5 "http://127.0.0.1:$PORT/health" 2>$null | Out-Null
+  if ($LASTEXITCODE -eq 0) {{ $up = $true; break }}
+  if (-not (Get-Process -Id $started.Id -ErrorAction SilentlyContinue)) {{
+    Write-Output "the stock start ended; saguaro-gate-stock.err.log:"
+    Get-Content (Join-Path $BETA "saguaro-gate-stock.err.log") -Tail 5 -ErrorAction SilentlyContinue
+    exit 1
+  }}
+  Start-Sleep -Seconds 2
+}}
+if (-not $up) {{
+  Write-Output "the stock start did not come up in {a.start_timeout} s"
+  Stop-Process -Id $started.Id -Force -ErrorAction SilentlyContinue
+  exit 1
+}}
+& ".venv\\Scripts\\python.exe" -c 'import json,sys,urllib.request; req=urllib.request.Request("http://127.0.0.1:"+sys.argv[1]+"/v1/chat/completions", data=json.dumps({{"model":"stock-start","messages":[{{"role":"user","content":"ping"}}],"max_tokens":4,"stream":False}}).encode(), headers={{"Content-Type":"application/json"}}); r=urllib.request.urlopen(req, timeout=300); assert r.status==200 and json.load(r)["choices"]' $PORT
+$rc = $LASTEXITCODE
+Stop-Process -Id $started.Id -Force -ErrorAction SilentlyContinue
+exit $rc
+""")
+
+
 def _step_served_smoke(beta: str, a) -> str:
     """answer / stream / thinking / tool / parallel / drafting (tools/qwen4/served_smoke.py's items): the install's
     own run config, copied by the tool with only its port, log and saved conversations moved, served by the install's
@@ -2197,6 +2303,7 @@ def steps_for_win(ref: str, a) -> list:
     only, skip = _step_selection(a)
     beta = a.beta.rstrip("\\").rstrip("/") or "\\"
     steps = [("update", _step_update_win(ref, beta)),
+             ("stock-start", _step_stock_start_win(beta, a)),
              ("check", _step_check_win(beta)),
              ("setup", _step_setup_win(beta, a)),
              ("build-log", _step_build_log_win(beta)),

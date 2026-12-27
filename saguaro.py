@@ -3909,28 +3909,39 @@ def version_engine_targets() -> dict:
 
 
 def refresh_engine(cfg: dict) -> str | None:
-    """At a start: the engine's source changed since it was compiled (a git pull) - compile what changed.  Also when
-    the stamp has this source but not this target: another model's start compiled only its own engine after the pull
-    (the targets share one stamp), so this one is still the old build.  Returns why nothing could be compared (no
-    build stamp, an engine this version does not build) - --update says so instead of "up to date" - else None."""
+    """At a start: the engine's source changed since it was compiled (a git pull) - compile what changed.  The
+    decision is engine_stamp_verdict's, the same per-target verdict --update uses (build/<target>.stamp against
+    the checked-out tree with the build's own options): current starts without a build - however stale the one
+    MAYA-BUILD.json all targets share looks - and a differing or missing per-target stamp rebuilds as before.
+    Only an engine the stamp verdict cannot judge (not stamped, or built elsewhere) falls back to that shared
+    record, exactly as --update's unknown answer does.  Returns why nothing could be compared (no build stamp,
+    an engine this version does not build) - --update says so instead of "up to date" - else None."""
     exe = Path(cfg["exe"]).resolve()
     # the Mac's own-stamp engine (Inkling 2 Mini): its build step, when the source moved
     mac = {ik2_metal_exe().resolve(): (ik2_metal_current, ik2_metal_build_step)}
     if cfg.get("backend") == "metal" and exe in mac:
         current, build = mac[exe]
         if not current():
-            say("  The engine's source changed since it was compiled (an update): compiling what changed ...")
+            say_building_soon()
             build(argparse.Namespace(rebuild=False, yes=True))
         return
     if cfg.get("backend") == "metal":
         refresh_metal_inputs(cfg)                      # (the reader and the drafter's file: not in the engine's stamp)
+    verdict, target, _expected = engine_stamp_verdict(cfg)
+    if verdict == "current":
+        refresh_start_vision(cfg)                      # (the picture reader: not in the engine's stamp)
+        return
     meta = read_json(STAMP)
-    own = version_engine_targets()
     if not meta:
         return f"no build stamp in {STAMP.parent}: nothing to compare the engine with"
+    if verdict == "rebuild":
+        src = S.source_hash(S.ENGINE_SOURCES)
+        _rebuild_engine_from_meta(cfg, meta, target, src)
+        refresh_start_vision(cfg)                      # (the picture reader: not in the engine's stamp)
+        return
+    # unknown: the shared record answers as before (M1)
+    own = version_engine_targets()
     if exe not in own:
-        # (M1: an engine built elsewhere - a custom path, or a target this saguaro version does not know - cannot
-        #  be checked or rebuilt here: the run says so instead of "up to date" in silence)
         warn(f"this config's engine ({exe}) is not one of this version's builds: it is left as it is, neither "
              f"checked nor rebuilt - {ME} --setup --rebuild builds it here")
         return "not one of this version's builds"
@@ -3939,12 +3950,41 @@ def refresh_engine(cfg: dict) -> str | None:
     if cfg.get("backend") == "metal" and target == "maya":
         target = "maya-metal"                          # (the Metal stamp names GLM's target so)
     if meta.get("src") == src and target in (meta.get("targets") or ["maya"]):
+        refresh_start_vision(cfg)
         return
+    _rebuild_engine_from_meta(cfg, meta, target, src)
+    refresh_start_vision(cfg)                          # (the picture reader: not in the engine's stamp)
+
+
+def say_building_soon(what: str = "engine") -> None:
+    """One line at the beginning of a start that really must build: what it is about to do, and what a
+    supervisor's start time limit does to it (a build takes minutes; a limit that stops a start after
+    five minutes kills it before the model loads, so the update - which builds unattended - comes first)."""
+    say(f"  Building the {what} first (a few minutes) - a supervisor with a short start time limit will stop "
+        "this start before the model loads: run --update first, then start.")
+
+
+def refresh_start_vision(cfg: dict) -> None:
+    """A start (not --update): the picture reader is rebuilt when it is missing or stale, on every backend
+    except Metal (refresh_metal_inputs, the reader's own stamp, already ran for Metal).  A reader that
+    cannot be built stops the start, as the Metal reader's does: the engine must not start on a reader
+    from another source."""
+    if cfg.get("backend") == "metal" or not isinstance(cfg.get("vision"), dict) or not cfg["vision"].get("exe"):
+        return
+    if not refresh_vision(cfg, build_missing=True, at_start=True):
+        fail("the picture reader did not compile (the reason is above): the engine from before does not match "
+             "this version, so it is not started", f"run {ME} --setup --rebuild to compile it again")
+
+
+def _rebuild_engine_from_meta(cfg: dict, meta: dict, target: str, src: str) -> None:
+    """The build a start (or an unknown-stamp fallback) does when the engine is not current, from the shared
+    MAYA-BUILD.json's compiler / archs / llama.cpp record - as refresh_engine always did.  Missing compiler
+    or missing sources stop with the same refusal (#805: the engine from before is not started)."""
+    say_building_soon()
     if cfg.get("backend") == "hip":
         root = Path(meta.get("rocm") or "/opt/rocm")
         llama = Path(meta.get("llama") or ROOT / "third_party/llama.cpp")
         if hip_clang(root) is None or not (llama / "ggml/CMakeLists.txt").exists():
-            # (the engine from before would run under this version's server and config: not started - #805)
             fail(f"Saguaro's AMD engine changed with this update, but the HIP compiler ({root}) or llama.cpp's source "
                  f"({llama}) it was compiled with is gone: the engine from before does not match this version, so it "
                  "is not started",
@@ -3968,7 +4008,6 @@ def refresh_engine(cfg: dict) -> str | None:
     if cfg.get("backend") == "metal":
         llama = Path(meta.get("llama") or ROOT / "third_party/llama.cpp")
         if not (llama / "ggml/CMakeLists.txt").exists():
-            # (the engine from before would run under this version's server and config: not started - #805)
             fail(f"Saguaro's Metal engine changed with this update, but llama.cpp's source ({llama}) it was compiled "
                  "with is gone: the engine from before does not match this version, so it is not started",
                  f"{ME} --setup --rebuild fetches it and compiles the engine again")
@@ -3980,10 +4019,9 @@ def refresh_engine(cfg: dict) -> str | None:
     say("  The engine's source changed since it was compiled (an update): compiling what changed ...")
     nvcc, llama = meta.get("nvcc"), Path(meta.get("llama") or ROOT / "third_party" / "llama.cpp")
     if not nvcc or not Path(nvcc).exists() or not (llama / "ggml" / "CMakeLists.txt").exists():
-        # (the engine from before would run under this version's server and config: not started - #805)
         fail(f"Saguaro's NVIDIA engine changed with this update, but the CUDA compiler ({nvcc}) or llama.cpp's source "
-             f"({llama}) it was compiled with is gone: the engine from before does not match this version, so it is "
-             "not started",
+             f"({llama}) it was compiled with is gone: the engine from before does not match this version, so it "
+             "is not started",
              f"{ME} --setup --rebuild finds the compiler and compiles the engine again")
     gpu_ids = meta.get("gpu_ids") or (cfg.get("gpu") if isinstance(cfg.get("gpu"), list) else [0])
     compile_engine(meta["archs"], gpu_ids, nvcc, meta.get("host_compiler"), llama, src, soft=True, target=target)
@@ -4000,7 +4038,7 @@ def engine_stamp_target(cfg: dict) -> str | None:
     return BS.target_for_program(Path(str(exe)).name)
 
 
-def engine_stamp_verdict(cfg: dict) -> tuple:
+def engine_stamp_verdict(cfg: dict, aside: Path | None = None) -> tuple:
     """(--update, PLAN-build-stamp-1310 item 2) Is the engine a config runs the one the checked-out tree compiles
     now?  Returns (verdict, target, expected):
       ("current", target, expected) - the built engine's stamp IS the tree's: nothing to rebuild, and a matching
@@ -4025,9 +4063,31 @@ def engine_stamp_verdict(cfg: dict) -> tuple:
     exe = cfg.get("exe")
     if not exe or Path(str(exe)).resolve() not in version_engine_targets():
         return ("unknown", target, None)          # (an engine built elsewhere: refresh_engine's M1 answer stands)
-    rec = BS.read_stamp(BUILD / f"{target}.stamp")
+    stamp_path = BUILD / f"{target}.stamp"
+    rec = BS.read_stamp(stamp_path)
     verdict, expected = BS.verdict(ROOT, target, rec)
+    if verdict == "current":
+        # (a matching stamp over a binary that is gone, or over one far older than its stamp, is not a
+        #  current engine: a deleted binary, or an old binary restored beside a new stamp - rebuild it.
+        #  `aside`: --update moved a running engine aside before asking, and the aside IS the binary then)
+        if engine_outputs_missing(Path(str(exe)), aside) or \
+                stamp_binary_stale(aside if aside is not None else Path(str(exe)), stamp_path):
+            verdict = "rebuild"
     return (verdict, target, expected)
+
+
+STAMP_BINARY_STALE_S = 3600   # a build writes its stamp seconds after its binary; a binary an hour older
+                              # than its stamp file was restored beside a newer stamp, not built with it
+
+
+def stamp_binary_stale(exe: Path, stamp_path: Path) -> bool:
+    """True when `exe` is far older than the stamp file that claims it: a build links the binary and writes
+    the stamp immediately after, so an hour's gap means the binary predates the stamp (restored from a
+    backup beside a new stamp, say) and cannot be shown to be the stamp's build."""
+    try:
+        return stamp_path.stat().st_mtime > exe.stat().st_mtime + STAMP_BINARY_STALE_S
+    except OSError:
+        return False   # (missing files are engine_outputs_missing's answer, not this one's)
 
 
 def engine_object_stamp_verdict(cfg: dict) -> tuple:
@@ -4398,27 +4458,24 @@ def vision_stamp_current(vmeta: dict, src: str, meta: dict, pc: dict, qfn: bool 
         and (not qfn or vmeta.get("backend") == pc.get("backend"))
 
 
-def refresh_vision(cfg: dict, moved_aside: bool = False) -> bool:
+def refresh_vision(cfg: dict, moved_aside: bool = False, build_missing: bool = False, at_start: bool = False) -> bool:
     """--update: the config's picture reader whose source changed (vision-glm in build-vision, vision-qfn in
     build-vision-qfn): compiled again when it is installed and stale.  A config without pictures, or a reader that
-    was never built here, is left alone - the setup builds those.  False when the reader's source changed and its
-    build did not compile: do_update then fails the run, as it does for the engine's build (docs/SETUP.md promises a
-    failed build exits non-zero); True otherwise - nothing to do, already current, or compiled.  moved_aside: the
-    reader's file was moved aside by do_update because a process ran it (Windows' file-in-use rule) - it is missing
-    from its place, but it IS installed, so the check and the rebuild still run."""
+    was never built here, is left alone - the setup builds those (a start passes build_missing=True and builds
+    it).  False when the reader is stale or missing and its build did not compile, or its llama.cpp source is
+    gone: do_update then fails the run naming the config, as it does for the engine's build (docs/SETUP.md
+    promises a failed build exits non-zero); True otherwise - nothing to do, already current, or compiled.
+    moved_aside: the reader's file was moved aside by do_update because a process ran it (Windows' file-in-use
+    rule) - it is missing from its place, but it IS installed, so the check and the rebuild still run.
+    at_start: this is a start, not --update - a build that really happens says so with say_building_soon()."""
     vis = cfg.get("vision")
     if not isinstance(vis, dict) or not vis.get("exe"):
         return True
     vexe = Path(str(vis["exe"]))
-    if not vexe.exists() and not moved_aside:
+    if not vexe.exists() and not moved_aside and not build_missing:
         return True
     meta = read_json(STAMP)
     if not meta:
-        return True
-    llama = Path(meta.get("llama") or ROOT / "third_party" / "llama.cpp")
-    if not (llama / "ggml" / "CMakeLists.txt").exists():
-        warn(f"the picture reader's llama.cpp source ({llama}) is gone: it is not recompiled - {ME} --setup --rebuild "
-             "fetches it and compiles again")
         return True
     pc = {"backend": cfg.get("backend") or meta.get("backend"), "nvcc": meta.get("nvcc"),
           "archs": meta.get("archs")}
@@ -4429,8 +4486,15 @@ def refresh_vision(cfg: dict, moved_aside: bool = False) -> bool:
     qfn = vexe.name.startswith("vision-qfn")
     src = S.source_hash(QFN_VISION_SRC if qfn else ("tools/vision",))
     vmeta = read_json(QFN_VSTAMP if qfn else VSTAMP)
-    if vision_stamp_current(vmeta, src, meta, pc, qfn=qfn):
+    if vision_stamp_current(vmeta, src, meta, pc, qfn=qfn) and (vexe.exists() or moved_aside):
         return True
+    llama = Path(meta.get("llama") or ROOT / "third_party/llama.cpp")
+    if not (llama / "ggml" / "CMakeLists.txt").exists():
+        warn(f"the picture reader's llama.cpp source ({llama}) is gone: it is not recompiled - {ME} --setup --rebuild "
+              "fetches it and compiles again")
+        return False   # (stale or missing and unbuildable: named, not silently left for the next start)
+    if at_start:
+        say_building_soon("picture reader")
     say("  The picture reader's source changed since it was compiled (an update): compiling what changed ...")
     built = compile_vision_qfn(pc, meta, llama, src) if qfn else compile_vision(pc, meta, llama, src)
     if not built:
@@ -5526,7 +5590,7 @@ def do_update(a) -> int:
             #  seconds and nothing is compiled; a differing or missing one rebuilds that engine from a clean build
             #  dir; an engine this version does not stamp, or an engine file built elsewhere, falls back to the
             #  source-hash refresh exactly as before)
-            verdict, target, expected = engine_stamp_verdict(cfg)
+            verdict, target, expected = engine_stamp_verdict(cfg, aside)
             gone = engine_outputs_missing(exe, aside) if verdict == "current" else []
             if gone:
                 # (the stamp matches but the build's outputs are gone - a binary or the libraries beside it: the
@@ -16144,7 +16208,13 @@ def ik2_metal_exe() -> Path:
 def ik2_metal_current() -> bool:
     """saguaro-ik2-metal built from today's sources (its stamp): a start after an update checks it."""
     exe = ik2_metal_exe()
-    return exe.exists() and read_json(exe.parent / "saguaro-ik2-metal.json") == {"src": S.source_hash(IK2_METAL_SOURCES)}
+    if not exe.exists() or read_json(exe.parent / "saguaro-ik2-metal.json") != {"src": S.source_hash(IK2_METAL_SOURCES)}:
+        return False
+    # (a binary far older than its stamp file was restored beside a newer stamp, not built with it)
+    try:
+        return (exe.parent / "saguaro-ik2-metal.json").stat().st_mtime <= exe.stat().st_mtime + STAMP_BINARY_STALE_S
+    except OSError:
+        return False
 
 
 def ik2_metal_build_step(a) -> Path:
