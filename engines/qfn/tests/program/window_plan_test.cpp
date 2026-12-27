@@ -642,8 +642,34 @@ void keeps() {
 }
 }  // namespace
 
+// a draft round stops once the windows after it have all they can take
+static void rounds_end() {
+    const auto drafts = [](std::vector<float> p, int after, int most) {   // how many a round makes
+        int n = 0;
+        while (n < (int) p.size()) {
+            ++n;
+            if (round_ends(n, after, most, 0.69f, [&](int j) { return p[(size_t) j]; })) break;
+        }
+        return n;
+    };
+    const std::vector<float> all(7, 0.9f);
+    check(drafts(all, 0, 3) == 7, "off: the round runs on");
+    check(drafts(all, 1, 3) == 5, "all clear: the window's three and the two of the one ahead");
+    check(drafts({0.5f, 0.9f, 0.9f, 0.9f}, 1, 3) == 2, "the first one misses: it and the next");
+    check(drafts({0.9f, 0.5f, 0.3f, 0.9f, 0.9f}, 1, 3) == 3, "the second one misses");
+    check(drafts({0.9f, 0.5f, 0.3f, 0.9f, 0.9f}, 2, 3) == 4, "three rows ahead: one more");
+    // edges: a negative `after` is off too; the prob accessor is never asked at or past `n`, nor before `after` drafts land
+    check(drafts(all, -1, 3) == 7, "negative after: off");
+    check(!round_ends(1, 1, 3, 0.69f, [](int) { return 0.0f; }), "one draft: not yet `after` back");
+    check(!round_ends(2, 2, 3, 0.69f, [](int) { return 0.0f; }), "n == after: the prob accessor is not asked");
+    check(round_ends(3, 2, 3, 0.69f, [](int j) { return j == 0 ? 0.1f : 0.9f; }), "n == after + 1: the first draft is two back");
+    check(drafts({0.9f, 0.9f, 0.9f}, 1, 0) == 2, "most 0: the window's none and the two of the one ahead");
+    check(drafts({0.69f, 0.69f, 0.69f}, 1, 1) == 3, "at sure: clears (the test is strictly below)");
+}
+
 int main() {
     widths();
+    rounds_end();
     ends();
     prompt_rows();
     copies();

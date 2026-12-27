@@ -13,6 +13,7 @@ using strata::program::piped_decode_budget_ms;
 using strata::program::piped_read_lead_in;
 using strata::program::piped_read_piece;
 using strata::program::admit_turn_cut;
+using strata::program::prompt_tail_read_end;
 using strata::program::beside_chunk;
 using strata::program::group_pads_reading;
 using strata::program::slot_read_serial;
@@ -122,6 +123,27 @@ int main() {
         const std::vector<int64_t> u = {1, 9, 2, 9, 7, 9, 8};
         CHECK(admit_turn_cut(u, 0, 9, 7) == 3);                // the turn before 5 is the tail role's: moved to 3
         CHECK(admit_turn_cut(u, 3, 9, 7) == 5);                // not past resume
+    }
+    // prompt_tail_read_end (PR #55): the last tokens go through the slot's windows, a picture cell never does
+    {
+        constexpr int64_t PAD = 248056;
+        const std::vector<int32_t> text = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        CHECK(prompt_tail_read_end(text, 6, 5, false, false, true, 4, 8, (int32_t) PAD) == 6);   // text, tail fits the lane
+        CHECK(prompt_tail_read_end(text, 0, 5, false, false, true, 4, 8, (int32_t) PAD) == 5);   // text, tail past the turn cut fits a window
+        CHECK(prompt_tail_read_end(text, 0, 5, false, false, true, 4, 4, (int32_t) PAD) == 9);   // past the turn cut too long: prompt path
+        CHECK(prompt_tail_read_end(text, 6, 5, false, false, false, 4, 8, (int32_t) PAD) == 9);  // no lane reads: prompt path
+        CHECK(prompt_tail_read_end(text, 6, -1, false, false, true, 4, 8, (int32_t) PAD) == 6);  // no turn cut: the lane form stands
+        std::vector<int32_t> pic = text; pic[3] = (int32_t) PAD;   // a picture before the turn cut
+        CHECK(prompt_tail_read_end(pic, 0, 5, true, true, true, 4, 8, (int32_t) PAD) == 5);     // text after it: windows
+        CHECK(prompt_tail_read_end(pic, 0, 5, true, false, true, 4, 8, (int32_t) PAD) == 9);    // slot_rope off: prompt path
+        std::vector<int32_t> pic2 = text; pic2[7] = (int32_t) PAD; // a picture after the turn cut
+        CHECK(prompt_tail_read_end(pic2, 0, 5, true, true, true, 4, 8, (int32_t) PAD) == 9);    // the tail holds a picture
+        std::vector<int32_t> pic3 = text; pic3[2] = (int32_t) PAD; pic3[8] = (int32_t) PAD;
+        CHECK(prompt_tail_read_end(pic3, 6, 5, true, true, true, 4, 8, (int32_t) PAD) == 9);    // resume past the cut, picture in the tail
+        CHECK(prompt_tail_read_end(pic, 6, 5, true, true, true, 4, 8, (int32_t) PAD) == 9);     // resume past the cut: the turn form does not apply
+        CHECK(prompt_tail_read_end(pic, 0, 5, true, true, true, 4, 4, (int32_t) PAD) == 9);     // tail past the cut too long
+        CHECK(prompt_tail_read_end(text, 10, 5, false, false, true, 4, 8, (int32_t) PAD) == 9); // resume at the end: no slice past the prompt
+        CHECK(prompt_tail_read_end({}, 0, -1, false, false, true, 4, 8, (int32_t) PAD) == -1);  // empty prompt
     }
     // group_pads_reading: a reading slot below an active one would be a pad row
     {

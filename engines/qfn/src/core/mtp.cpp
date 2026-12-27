@@ -2615,6 +2615,9 @@ int MtpDrafter::draft_poll(int32_t* drafts, int* n_drafts, std::string& err) {
         if (live_n_ >= live_max_) {
             if (chain_rule_) (void) chain_rule_(live_n_ - 1, live_p_);   // (the rule sees a full chain's last draft)
             live_ended_ = true;
+        } else if (program::window_plan::round_ends(live_n_, need_after_, need_most_, need_sure_,
+                                                    [this](int j) { return draft_prob(j); })) {
+            live_ended_ = true;
         } else if (live_n_ >= live_launched_) {
             if (!(chain_rule_ ? chain_rule_(live_n_ - 1, live_p_) : live_p_ >= live_min_p_)) { live_ended_ = true; break; }
             strata::core::HostGateGuard hg(st_.host_gate);

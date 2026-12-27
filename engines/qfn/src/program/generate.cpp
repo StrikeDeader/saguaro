@@ -183,6 +183,7 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #endif
 #include "saguaro_qfn/core/native_dense.hpp"
 #include "saguaro_qfn/program/batch_read.hpp"
+#include "saguaro_qfn/program/turn_save_gate.hpp"
 #include "saguaro_qfn/program/read_turns.hpp"  // SAGUARO_READ_TURNS: a read and the answers take turns where the slots wait for reads
 #include "saguaro_qfn/program/read_stop.hpp"   // layer-pause-reuse-zero: a stopped slot read keeps every token it read
 #include "saguaro_qfn/program/kept_plan.hpp"   // kept-read-plan-141: a read kept in its slot goes on with the same chunk plan
@@ -11748,6 +11749,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             strata::program::TurnBases bases;   // what still stands of the captures a save can continue
             std::vector<int32_t> ids;
             Clock::time_point retry{};
+            Clock::time_point ended{};      // when the slot's last answer ended (turn_tick)
             int again = 0;                  // captures of the same turn whose save failed
             // PLAN-p124a2: the WHOLE capture of the last turn save here, for the park that follows the turn to adopt
             // (park::adopt_turn_capture) instead of copying the same K/V a second time - or at least to reuse its
@@ -17694,6 +17696,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 bdone_say(b, fin, ms);
             }
             sl.active = sl.lane = sl.lane_ctl = sl.lane_tail = false;
+            turn_slot[(size_t) b].ended = Clock::now();
             sl.bwait_mem = false;   // (p3-grow-path: the slot's turn ends, so any memory wait with it - QE clears the slot's BWAIT on its BDONE too)
             grow_waits[(size_t) b] = {};   // (1.3.11: a memory wait ends with the slot - its pacing too)
             ram_short = false;
@@ -18561,6 +18564,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                                       // runner's passes when round_drafts carries the window, slot by slot when not)
                     continue;
                 }
+                // (spec_pipe_adapt's short mode: the window ends at the first draft below --spec-min-p and the one ahead
+                //  takes spec_pipe_rows_lo from there, so the round needs none past those)
+                const bool sp_lo = live == 1 && spec_pipe && spec_adapt > 0.0f && bs[(size_t) b].spec_acc < spec_adapt;
+                d.draft_need((float) o.spec_min_p, plan_limits.mtp_alone, sp_lo ? spec_rows_lo - 1 : 0);
                 // alone, a draft is made only while the one before it clears --spec-min-p; beside others all at once
                 if (!d.draft_launch(L.n[t], outb + L.first[t], L.pos[L.first[t]], keep[b] - 1,
                                     live == 1 ? (spec_pipe ? spec_chain : plan_limits.mtp_alone) : plan_limits.mtp_shared,
@@ -18611,6 +18618,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                     }
                     for (int z = 0; z < (int) pround.slot.size(); ++z) {
                         const int b = pround.slot[(size_t) z];
+                        // (every draft_launch is preceded by its draft_need: a previous round's `after` must not
+                        //  stop this one - this fallback's min_p is spec_min_p / 0, never the short mode's low gate)
+                        slot_mtp[(size_t) b]->draft_need((float) o.spec_min_p, plan_limits.mtp_alone, 0);
                         // alone, a draft is made only while the one before it clears --spec-min-p; beside others all at once
                         if (!slot_mtp[(size_t) b]->draft_launch(pround.t[(size_t) z], pround.tok[(size_t) z],
                                                                 pround.p[(size_t) z], pround.a[(size_t) z], cap,
@@ -21287,11 +21297,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                                                        o.prompt_cache_root, j.turn_at, root_run);
             // The last tokens of a prompt go through the slot's windows with its last token, not through a prompt pass of
             // their own: what follows the turn checkpoint when one window holds it, or a whole read the lane would take.
-            j.read_end = n - 1;
-            if (lane_reads && !j.r.img) {
-                if (n - 1 - j.at <= fast_lane_max) j.read_end = j.at;
-                else if (j.turn_at > j.at && n - j.turn_at <= (int64_t) strata::kernels::kVerifyMaxT) j.read_end = j.turn_at;
-            }
+            j.read_end = strata::program::prompt_tail_read_end(j.r.ids, j.at, j.turn_at, j.r.img,
+                                                               strata::kernels::slot_rope_enabled(), lane_reads,
+                                                               fast_lane_max, (int64_t) strata::kernels::kVerifyMaxT,
+                                                               (int64_t) kImagePad);
             j.grid_at.clear();   // SAGUARO_SLOT_GRID / SAGUARO_CKPT_SPREAD: where this read saves grid checkpoints
             if ((ckpt_spread > 0 || slot_grid_buckets >= 2) && o.prompt_cache > 0 && o.prompt_cache_every > 0 &&
                 j.r.ckpt && !j.r.img) {
@@ -23874,6 +23883,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (sl.active || sl.reading || sl.partial || !sl.cached || sl.tainted ||
                     adm_queued[b] || adm_paused[b] || adm_reading == (int) b || adm_stop_of[b] != nullptr || sl.ids.empty())
                     continue;
+                // an agent's next request often comes within a second or two and drops this save, whose capture stops
+                // this thread for 0.4 s and more: it is taken once the slot has rested (it is written 120 s later anyway)
+                if (!strata::program::turn_save::rested_for(now, h.ended, 3.0)) continue;
                 const bool same = h.tokens == (int64_t) sl.ids.size() && h.ids == sl.ids;
                 if (same && !(h.track && h.track->broken.load())) {   // saved as it stands
                     if (h.track && h.track->saved_tokens.load() >= h.tokens) h.again = 0;
@@ -24537,7 +24549,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         std::fflush(stderr);
                     }
                 }
-            } else if (strata::program::vlen_pause::idle_waits(eidle_on, conversations.enabled(), give_on)) {   // SAGUARO_ELASTIC_IDLE: the idle slots are looked at every
+            } else if (strata::program::turn_save::idle_polls(strata::program::vlen_pause::idle_waits(eidle_on, conversations.enabled(), give_on), sdir != nullptr, turn_save_on)) {   // SAGUARO_ELASTIC_IDLE: the idle slots are looked at every
                 bool got = false;    // second while no line comes, and at every line; the parked conversations too
                 for (;;) {
                     if (!eidle_tick()) return 1;
