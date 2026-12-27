@@ -58,6 +58,7 @@ public:
     Status begin(std::span<Model::ReadPart> parts);    // several rows' reads at once, by the prompt path's queue
     bool landed();                                     // on the host's thread: the last tokens go into the windows meanwhile
     Status finish();
+    bool part_over(Model::ReadPart& part);   // a short read among several: its last token is through (Model::read_part_over)
     bool reading() const { return busy_; }
     void print_stack();   // the read's thread's, for the watchdog
     void cut_short() { cut_.store(true, std::memory_order_release); }   // the read under way ends at its next chunk
@@ -109,6 +110,7 @@ private:
         RowState seat;
         int64_t ahead = 0, pipe_n = 0, fed = 0;
         bool skip = false;                             // ends through the windows
+        bool over = false;                             // told by part_over()
         std::atomic<int64_t> done{0};
         std::atomic<int> inflight{0};
         std::atomic<bool> failed{false};

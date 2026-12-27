@@ -586,13 +586,30 @@ void ReadPath::run_shared() {
             if (!s.failed.exchange(true)) s.err = e;
 }
 
+bool ReadPath::part_over(Model::ReadPart& part) {
+    if (!busy_ || !lane_ || runs_.size() != shared_.size()) return false;
+    for (size_t i = 0; i < shared_.size(); ++i) {
+        Shared& s = shared_[i];
+        if (s.part != &part) continue;
+        if (s.over) return true;
+        const RowRun& r = runs_[i];
+        if (!r.err.empty() || !r.held.empty() || r.done < r.n) return false;   // (one that failed ends with the call)
+        part.st = {};
+        busy(s.seat, false);
+        return s.over = true;
+    }
+    return false;
+}
+
 Status ReadPath::end_shared() {
     if (lane_) {
         while (!rows_landed()) strata::exec::spin_pause();
         size_t i = 0;
         for (Shared& s : shared_) {
+            const RowRun& r = runs_[i++];
+            if (s.over) continue;
             busy(s.seat, false);
-            s.part->st = ran(runs_[i++], 0);
+            s.part->st = ran(r, 0);
         }
         const Status one = one_.ctx != nullptr ? one_.st : Status{};
         one_ = {};

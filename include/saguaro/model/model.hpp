@@ -577,6 +577,9 @@ public:
         Status st;
     };
     virtual int reads_together() const { return 1; }
+    // Whether a part's chunk is through while the call goes on for the others: its `st` and its logits stand and its row may
+    // step.  Asked again after true it says true; read_finish() leaves such a part alone.
+    virtual bool read_part_over(ReadPart&) { return false; }
     virtual Status read_begin(std::span<ReadPart>) { return Status::fail("this family reads one prompt at a time"); }
 
     // Steps under way at once: a model over several stages of cards takes the next group of rows while a later stage

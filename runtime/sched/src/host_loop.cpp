@@ -419,7 +419,9 @@ bool HostLoop::decoding() const {
 // row's, then decode steps for a share of its time (generate.cpp's SAGUARO_BATCH_DECODE_SHARE).
 void HostLoop::read_rows(double& model_ms, bool& worked) {
     if (!reading_.empty()) {
-        if (!m_.read_landed()) return;
+        const bool landed = m_.read_landed();
+        if (part_over()) parts_ended(), worked = true;
+        if (!landed) return;
         const auto a = Clock::now();
         reads_ended(m_.read_finish());
         model_ms += ms_between(a, Clock::now());
@@ -1032,6 +1034,28 @@ bool HostLoop::read_one(Row& r) {
     return true;
 }
 
+bool HostLoop::part_over() {
+    if (reading_.size() != parts_.size()) return false;   // (a call of one row)
+    for (size_t i = 0; i < reading_.size(); ++i)
+        if (!reading_[i].over && m_.read_part_over(parts_[i])) return true;
+    return false;
+}
+
+// A short prompt read with others answers as soon as its own tokens are through.
+void HostLoop::parts_ended() {
+    for (size_t i = 0; i < reading_.size(); ++i) {
+        Reading& c = reading_[i];
+        if (c.over || !m_.read_part_over(parts_[i])) continue;
+        c.over = true;
+        beats_.fetch_add(1);
+        {
+            std::lock_guard lk(mu_);
+            std::erase(read_slots_, c.row->req.slot);
+        }
+        read_ended(c, parts_[i].st, false);
+    }
+}
+
 void HostLoop::reads_ended(model::Status st) {
     beats_.fetch_add(1);
     allow_until_ms_.store(0);
@@ -1048,7 +1072,7 @@ void HostLoop::reads_ended(model::Status st) {
     reading_.reserve(over.capacity());
     for (size_t i = 0; i < over.size(); ++i) {   // (a failed call: a part's own refusal, or that it was left out, counts first)
         const bool own = i < parts_.size() && (st.ok || !parts_[i].st.ok || parts_[i].st.stopped);
-        if (over[i].row->used) read_ended(over[i], own ? parts_[i].st : st, ended);
+        if (!over[i].over && over[i].row->used) read_ended(over[i], own ? parts_[i].st : st, ended);
     }
 }
 
@@ -1628,7 +1652,7 @@ bool HostLoop::decode_turn() {
     // that has ended makes room for the next
     if (!under_way_.empty() && cfg_.keep_lanes)
         while (!m_.landed(under_way_.front()))
-            if (news_.load(std::memory_order_acquire) || (!reading_.empty() && m_.read_landed())) return true;
+            if (news_.load(std::memory_order_acquire) || (!reading_.empty() && (m_.read_landed() || part_over()))) return true;
     for (bool first = true; !under_way_.empty() && (first || m_.landed(under_way_.front())); first = false) {
         finish_group(under_way_.front());
         worked = true;

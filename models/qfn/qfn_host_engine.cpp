@@ -256,6 +256,7 @@ public:
         return s;
     }
     bool read_landed() override { const strata::core::OnDevice on_main(main_); return !read_ || read_->landed(); }
+    bool read_part_over(Model::ReadPart& part) override { return read_ && read_->part_over(part); }
     Status read_finish() override {
         const strata::core::OnDevice on_main(main_);
         if (!read_) return {};

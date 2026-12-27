@@ -312,7 +312,10 @@ private:
         model::SeqView view;
         sample::LogitsWindow logits;
         model::ReadCtx ctx;
+        bool over = false;        // answered before the call's end (Model::read_part_over)
     };
+    bool part_over();             // one of the call's parts is through and not yet answered
+    void parts_ended();
     void admit();
     void read_rows(double& model_ms, bool& worked);
     bool read_one(Row& r);
@@ -408,7 +411,7 @@ private:
     double decode_due_ms_ = 0;    // decode time owed since the last read beside it
     std::vector<Reading> reading_;   // the read call under way, its rows (empty: none)
     std::vector<model::Model::ReadPart> parts_;
-    bool reads(const Row* r) const { return std::any_of(reading_.begin(), reading_.end(), [&](const Reading& c) { return c.row == r; }); }
+    bool reads(const Row* r) const { return std::any_of(reading_.begin(), reading_.end(), [&](const Reading& c) { return c.row == r && !c.over; }); }
     grow_wait::StuckClock stuck_;
     // the logits window (ARCH 3.1: the runtime's, planned for the largest step) and its host copy
     // the last cell is the prompt read's: steps may be under way while a read ends

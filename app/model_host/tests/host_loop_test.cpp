@@ -207,7 +207,7 @@ struct LanedModel final : sm::Model {
         size_t in = 0;
         for (ReadPart& p : ps) wrong += busy(p.row.conv), p.st = refused(p.row), in += p.st.ok;
         if (in == 0) return ps[0].st;
-        reading = true, down = false, parts = ps, asked = 0, ++shared_reads;
+        reading = true, down = false, parts = ps, over.clear(), asked = 0, ++shared_reads;
         return {};
     }
     sm::Status read_begin(const sm::SeqView& r, std::span<const int32_t> c, sm::ReadCtx& x) override {
@@ -229,10 +229,20 @@ struct LanedModel final : sm::Model {
         if (++reads == fail_read) return sm::Status::fail("this read fails");
         if (!parts.empty()) {
             for (ReadPart& p : std::exchange(parts, {}))
-                if (p.st.ok) p.st = m->prefill(p.row, p.chunk, *p.ctx);
+                if (p.st.ok && !over.count(&p)) p.st = m->prefill(p.row, p.chunk, *p.ctx);
             return {};
         }
         return m->prefill(*read_row, read_chunk_, *read_ctx);
+    }
+    int early = 0;                      // so many parts of a shared read are through one after the other, 20 questions apart
+    std::set<const ReadPart*> over;
+    bool read_part_over(ReadPart& p) override {
+        wrong += !reading || &p < parts.data() || &p >= parts.data() + parts.size();
+        if (over.count(&p)) return true;
+        if (!p.st.ok || (int) over.size() >= early || asked < 20 * (int) (over.size() + 1)) return false;
+        over.insert(&p);
+        p.st = m->prefill(p.row, p.chunk, *p.ctx);
+        return true;
     }
     LanedModel(std::unique_ptr<sm::Model> inner, int lanes) : m(std::move(inner)), n(lanes) {}
     bool busy(uint64_t conv) const {
@@ -723,6 +733,22 @@ void refused_cases(bool device) {
         CHECK(r.loop->idle() && m.refused_reads > 0 && r.loop->stats().memory_ends == 2);
         m.no_room = {};
         r.run();
+    }
+    {   // short prompts read in one call: each answers once its own tokens are through, and one that is cancelled then leaves the others alone
+        LanedModel::next_together = 4;
+        Rig r(device, 4, 0, 8, 64, "", 40, -1, toy::kContext, nullptr, 2048, [](conv::StoreConfig&, sched::HostConfig& hc) { hc.decode_share = 1; }, 2);
+        LanedModel::next_together = 1;
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        m.beside = true, m.early = 2, m.asks = 400;
+        for (int i = 0; i < 4; ++i) r.submit(i, prompt_of(110 + i, 20), 30);
+        while (r.ev.s[1].toks.size() < 5) r.loop->step();
+        CHECK(m.reading && m.shared_reads == 1 && !r.ev.s[0].toks.empty() && r.ev.s[2].toks.empty() && r.ev.s[3].toks.empty());
+        r.loop->cancel(0);
+        while (r.ev.s[0].finish.empty() && m.reading) r.loop->step();
+        CHECK(m.reading && !r.ev.s[0].finish.empty());
+        r.run();
+        for (int i = 1; i < 4; ++i) CHECK(r.ev.s[i].error.empty() && r.ev.s[i].toks == toy::toy_greedy(prompt_of(110 + i, 20), 30));
+        CHECK(m.wrong == 0 && m.steps_beside > 0);
     }
     for (const bool lost : {false, true}) {   // refused for good before anything ran: the chat ends, its conversation stays unless its state is unknown
         Rig r(device, 4, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048, {}, 2);
