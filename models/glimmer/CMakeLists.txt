@@ -211,6 +211,14 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME glm_read_host_test COMMAND glm_read_host_test)
   set_tests_properties(glm_read_host_test PROPERTIES LABELS glimmer TIMEOUT 60)
 
+  # the split global read: its arithmetic, and the kernel's source on the host (ucontext: not on Windows)
+  if(NOT WIN32)
+    add_executable(glm_read_split_test tests/glm_read_split_test.cpp)
+    target_link_libraries(glm_read_split_test PRIVATE glimmer_ref maya_warnings)
+    add_test(NAME glm_read_split_test COMMAND glm_read_split_test)
+    set_tests_properties(glm_read_split_test PROPERTIES LABELS glimmer TIMEOUT 120)
+  endif()
+
   # when a read stands back for steps: no kernels, no cards
   add_executable(glm_stage_gate_test tests/glm_stage_gate_test.cpp)
   target_link_libraries(glm_stage_gate_test PRIVATE glimmer_ref maya_warnings)

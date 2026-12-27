@@ -13,6 +13,10 @@ void glm_read_attn(const GlmReadKv&, const float*, float*, int64_t, int64_t, int
                    void*) {
     throw std::runtime_error("glm_read_attn: no CPU form");
 }
+bool glm_read_split_supported(int, int) { return false; }
+void glm_read_attn_split(const GlmReadKv&, const float*, float*, float*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void*) {
+    throw std::runtime_error("glm_read_attn_split: no CPU form");
+}
 void glm_read_swiglu(const float*, const float*, void*, int64_t, int64_t, void*) {
     throw std::runtime_error("glm_read_swiglu: not in this build");
 }
