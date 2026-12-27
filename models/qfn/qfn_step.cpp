@@ -62,9 +62,9 @@ bool StepPipe::reserve(const StepShape& largest, std::string& err) {
     }
     const int per = per_window(largest.width);
     lane_windows_ = (largest.rows + per - 1) / per;
-    if (lanes() > 1 && lanes() * lane_windows_ * kRows > s_.handoff_rows) {
+    if (lanes() > 1 && (lanes() * lane_windows_ + 1) * kRows > s_.handoff_rows) {   // (one more: row_window's)
         err = "the hand-off holds " + std::to_string(s_.handoff_rows) + " rows, the steps need " +
-              std::to_string(lanes() * lane_windows_ * kRows);
+              std::to_string((lanes() * lane_windows_ + 1) * kRows);
         return false;
     }
     if (largest.width > 1)   // a drafted window's commit inputs, while the next windows run
@@ -92,6 +92,7 @@ bool StepPipe::begin(int lane, const Step& step, StepOut& out, std::string& err)
         err = "the logits window holds " + std::to_string(out.logits.vocab) + " tokens a row, the model has " + std::to_string(s_.vocab);
         return false;
     }
+    if (step_begins && !step_begins(err)) return false;
     l.rows.assign((size_t) R, {});
     l.hbases.clear();
     l.err.clear();
@@ -107,13 +108,7 @@ bool StepPipe::begin(int lane, const Step& step, StepOut& out, std::string& err)
         s_.state->busy(x.state, true);
         x.pos = v.pos;
         x.tok = step.tokens.data() + (size_t) r * (size_t) W;
-        Seat& seat = seats_[(size_t) x.state.seat];
-        if (seat.version != x.state.version) {   // the graphs were captured over other addresses
-            for (strata::core::Verifier* vk : s_.stages) vk->slot_moved(x.state.seat);
-            seat.version = x.state.version;
-        }
-        seat.conv = v.conv;
-        seat.hbase = -1;
+        graphs_of(x.state, v.conv);
     }
     // by seat: the same chats make the same windows, whatever order the host names them in
     std::vector<int> order((size_t) R);
@@ -141,6 +136,64 @@ bool StepPipe::begin(int lane, const Step& step, StepOut& out, std::string& err)
     l.open = true;
     (void) pump(false);   // (a failure is the lane's, told at finish())
     return true;
+}
+
+void StepPipe::graphs_of(const RowState& row, uint64_t conv) {
+    Seat& seat = seats_[(size_t) row.seat];
+    if (seat.version != row.version) {   // they were captured over other addresses
+        for (strata::core::Verifier* v : s_.stages) v->slot_moved(row.seat);
+        seat.version = row.version;
+    }
+    seat.conv = conv;
+    seat.hbase = -1;
+}
+
+bool StepPipe::row_window(const RowState& row, const int32_t* tokens, int n, int64_t pos, float* dst, bool on_device, std::string& err) {
+    if (n < 1 || n > kRows) {
+        err = "a window of " + std::to_string(n) + " tokens";
+        return false;
+    }
+    (void) drain();   // (a failure there is its lanes')
+    if (quiet_launch && !quiet_launch(err)) return false;
+    graphs_of(row, 0);
+    int rows[kRows];
+    int64_t at[kRows];
+    for (int t = 0; t < n; ++t) rows[t] = row.seat, at[t] = pos + t;
+    const int hbase = lanes() * lane_windows_ * kRows;   // (past every lane's)
+    s_.drive->d.failed = false;
+    for (int k = 0; k < lanes(); ++k) {
+        strata::core::Verifier& v = stage(k);
+        if (!v.batch_launch_rows(rows, n, hbase, tokens, at, false, err)) return false;
+        if (s_.serving != nullptr) s_.serving->sv[(size_t) k]->wake();
+        int r = 0;
+        while ((r = v.batch_poll(pool_, pool_user_, err, s_.serving == nullptr && !bell_on_.load())) == 0) strata::exec::spin_pause();
+        if (r < 0) return false;
+        if (s_.serving != nullptr) drive_fold(*s_.serving->sv[(size_t) k]->drives[0], *s_.drive);
+        if (s_.drive->d.failed) {
+            err = s_.drive->d.fail != nullptr ? s_.drive->d.fail : "the expert pool failed";
+            return false;
+        }
+    }
+    if (ran) ran();
+    strata::core::Verifier& last = stage(lanes() - 1);
+    const OnDevice on(last.device());
+    for (int t = 0; t < n; ++t)
+        if (last.nonfinite_in(t)) {
+            err = "non-finite logits (#879) at position " + std::to_string(at[t]);
+            return false;
+        }
+    const size_t res = (size_t) s_.residual * sizeof(float);
+    bool ok = true;
+    if (const float* R = last.final_R_all(); R != nullptr)   // (the drafter's rows, as a step leaves them)
+        ok = cudaMemcpyAsync(const_cast<float*>(residuals(row.seat)), R, (size_t) n * res, cudaMemcpyDeviceToDevice, copy_) == cudaSuccess;
+    if (dst != nullptr)
+        ok = ok && (on_device ? cudaMemcpyAsync(dst, last.device_logits(n - 1), (size_t) s_.vocab * sizeof(float), cudaMemcpyDeviceToDevice,
+                                                copy_) == cudaSuccess
+                              : last.copy_logits(n - 1, dst));
+    if (ok && cudaStreamSynchronize(copy_) == cudaSuccess) return true;
+    (void) cudaGetLastError();
+    err = "the logits could not be copied";
+    return false;
 }
 
 bool StepPipe::commit_ran(int hbase) {
