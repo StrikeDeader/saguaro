@@ -1370,6 +1370,39 @@ class VisionRefresh(unittest.TestCase):
                                 vmeta={"src": "new", "archs": ["gfx906", "gfx1030"]})
         self.assertEqual(captured, [])
 
+    def test_a_glimmer_vision_exe_whose_stamp_is_stale_is_compiled_again(self):
+        """(gl-pictures-141: a Glimmer config names its reader as top-level "vision_exe" + "mmproj", not a
+        "vision" dict - --update's refresh_vision used to see no reader there at all, so a source or arch
+        change left vision-glimmer stale for ever.  The stale stamp is compiled again, with the HIP roots
+        a HIP build asks for.)"""
+        import contextlib
+        from types import SimpleNamespace as NS
+        vexe = self.tmp / "build-vision-glimmer" / "bin" / "vision-glimmer"
+        vexe.parent.mkdir(parents=True)
+        vexe.write_text("reader-before")
+        vstamp = self.tmp / "build-vision-glimmer" / "MAYA-BUILD.json"
+        vstamp.write_text(json.dumps({"src": "old", "archs": ["gfx906"], "backend": "hip"}),
+                          encoding="utf-8")
+        captured = []
+        with contextlib.ExitStack() as stack:
+            for p in (patch.object(SG, "ROOT", self.tmp), patch.object(SG, "BUILD", self.build),
+                      patch.object(SG, "STAMP", self.build / "MAYA-BUILD.json"),
+                      patch.object(SG, "GLIMMER_VBUILD", self.tmp / "build-vision-glimmer"),
+                      patch.object(SG, "GLIMMER_VSTAMP", vstamp),
+                      patch.object(SG, "S", NS(source_hash=lambda *_: "new")),
+                      patch.object(SG, "compile_vision_glimmer",
+                                   side_effect=lambda pc, meta_, llama, src: captured.append(pc) or True),
+                      patch.object(SG, "say"), patch.object(SG, "warn")):
+                stack.enter_context(p)
+            self.build.joinpath("MAYA-BUILD.json").write_text(json.dumps(
+                {"backend": "hip", "rocm": str(self.tmp / "rocm"), "archs": ["gfx1030"],
+                 "llama": str(self.tmp / "llama")}), encoding="utf-8")
+            self.assertTrue(SG.refresh_vision(
+                {"exe": str(self.build / "saguaro-model"), "backend": "hip",
+                 "mmproj": str(self.tmp / "mm.gguf"), "vision_exe": str(vexe)}))
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["rocm"], str(self.tmp / "rocm"))
+
 
 class VisionReaderFolderMigrates(unittest.TestCase):
     """update-ninja-migrate 1: the readers' build folders are not the engine's - --setup's and --update's engine

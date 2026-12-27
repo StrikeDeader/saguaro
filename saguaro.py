@@ -4399,16 +4399,23 @@ def vision_stamp_current(vmeta: dict, src: str, meta: dict, pc: dict, qfn: bool 
 
 def refresh_vision(cfg: dict, moved_aside: bool = False) -> bool:
     """--update: the config's picture reader whose source changed (vision-glm in build-vision, vision-qfn in
-    build-vision-qfn): compiled again when it is installed and stale.  A config without pictures, or a reader that
+    build-vision-qfn, vision-glimmer in build-vision-glimmer, named as top-level "vision_exe"): compiled again when it is installed and stale.  A config without pictures, or a reader that
     was never built here, is left alone - the setup builds those.  False when the reader's source changed and its
     build did not compile: do_update then fails the run, as it does for the engine's build (docs/SETUP.md promises a
     failed build exits non-zero); True otherwise - nothing to do, already current, or compiled.  moved_aside: the
     reader's file was moved aside by do_update because a process ran it (Windows' file-in-use rule) - it is missing
     from its place, but it IS installed, so the check and the rebuild still run."""
     vis = cfg.get("vision")
-    if not isinstance(vis, dict) or not vis.get("exe"):
+    if isinstance(vis, dict) and vis.get("exe"):
+        vexe = Path(str(vis["exe"]))
+        kind = "qfn" if vexe.name.startswith("vision-qfn") else "glm"
+    elif cfg.get("vision_exe") and str(cfg["vision_exe"]).rsplit("/", 1)[-1].rsplit("\\", 1)[-1].startswith("vision-glimmer"):
+        # (gl-pictures-141: a Glimmer config names its reader as top-level "vision_exe" + "mmproj", not a
+        #  "vision" dict - without this branch --update saw no reader there and never rebuilt it)
+        vexe = Path(str(cfg["vision_exe"]))
+        kind = "glimmer"
+    else:
         return True
-    vexe = Path(str(vis["exe"]))
     if not vexe.exists() and not moved_aside:
         return True
     meta = read_json(STAMP)
@@ -4425,13 +4432,13 @@ def refresh_vision(cfg: dict, moved_aside: bool = False) -> bool:
         pc["rocm"] = meta.get("rocm") or "/opt/rocm"          #  as the engine's HIP rebuild passes it: on Windows
         if WIN and meta.get("lib_dirs"):                      #  compile_vision's HIP path asks hip_toolchain, which
             pc["rocm_bin"] = meta["lib_dirs"][0]              #  reads pc["rocm"] - without it, a KeyError (#345))
-    qfn = vexe.name.startswith("vision-qfn")
-    src = S.source_hash(QFN_VISION_SRC if qfn else ("tools/vision",))
-    vmeta = read_json(QFN_VSTAMP if qfn else VSTAMP)
-    if vision_stamp_current(vmeta, src, meta, pc, qfn=qfn):
+    src = S.source_hash({"qfn": QFN_VISION_SRC, "glimmer": GLIMMER_VISION_SRC}.get(kind, ("tools/vision",)))
+    vmeta = read_json({"qfn": QFN_VSTAMP, "glimmer": GLIMMER_VSTAMP}.get(kind, VSTAMP))
+    if vision_stamp_current(vmeta, src, meta, pc, qfn=kind != "glm"):
         return True
     say("  The picture reader's source changed since it was compiled (an update): compiling what changed ...")
-    built = compile_vision_qfn(pc, meta, llama, src) if qfn else compile_vision(pc, meta, llama, src)
+    built = {"qfn": compile_vision_qfn, "glimmer": compile_vision_glimmer}.get(kind, compile_vision)(
+        pc, meta, llama, src)
     if not built:
         warn("the picture reader did not compile (the reason is above): the model reads text only - "
              f"{ME} --setup --rebuild tries again")
@@ -5513,8 +5520,17 @@ def do_update(a) -> int:
             for lib in engine_runtimes(old):
                 lib_stage.append((lib, stage_update_prev(lib, stage)))
         vis = cfg.get("vision")
-        vexe = Path(str(vis["exe"])).resolve() if isinstance(vis, dict) and vis.get("exe") else None
-        reader_records = files_before(*([QFN_VSTAMP if vexe.name.startswith("vision-qfn") else VSTAMP] if vexe else []))
+        if isinstance(vis, dict) and vis.get("exe"):
+            vexe = Path(str(vis["exe"])).resolve()
+        elif cfg.get("vision_exe") and Path(str(cfg["vision_exe"])).name.startswith("vision-glimmer"):
+            # (gl-pictures-141: a Glimmer config names its reader as top-level "vision_exe" - its backup and
+            #  stamp go with the engine's, as a "vision" reader's do, so a failed rebuild leaves it in place)
+            vexe = Path(str(cfg["vision_exe"])).resolve()
+        else:
+            vexe = None
+        reader_records = files_before(*(
+            [GLIMMER_VSTAMP if vexe.name.startswith("vision-glimmer")
+             else QFN_VSTAMP if vexe.name.startswith("vision-qfn") else VSTAMP] if vexe else []))
         vold, vaside = vexe, None
         vbackup = None
         if vexe is not None and vexe.is_file():                # (the reader from before, kept as the engine's: a
