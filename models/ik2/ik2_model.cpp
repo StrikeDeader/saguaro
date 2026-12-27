@@ -25,6 +25,7 @@ Status Ik2Model::bind([[maybe_unused]] const BindInput& in) {
     std::string err;
     const ModelSpec s = describe(geo_, cfg_);
     c.keep = (size_t) host_keep(s, 0, ctx_, cfg_.parallel);
+    if (!ram_for_experts(cfg_, geo_, s, err)) return Status::fail("ik2: " + err);   // (before the card takes any weights)
     if (tp_ == 1) {
         if (!cfg_.cache_slots.empty() && cfg_.cache_slots[0] >= 0 && s.placement && !s.placement->devices.empty())
             c.cache_gb = (double) cfg_.cache_slots[0] * (double) s.placement->devices[0].cache_slot_bytes / 1073741824.0;
@@ -92,10 +93,24 @@ Status Ik2Model::prefill(const SeqView& row, std::span<const int32_t> chunk, Rea
 Status Ik2Model::decode(const Step& step, StepOut& out) {
     if (step.shape.width != 1) return Status::fail("ik2: a verify window (drafting) is not on the host path yet");
     if (step.rows.empty() || step.tokens.size() < step.rows.size()) return Status::fail("ik2: a step without a token a row");
+    // (no stop flag: the host samples every row of a step that returns ok, so a step is whole or fails)
     return run(step.rows, step.tokens.first(step.rows.size()), &out.logits, nullptr);
 }
 
 std::unique_ptr<Model> make_model(const ModelConfig& cfg) { return std::make_unique<Ik2Model>(cfg); }
 void register_ik2() { register_family(kFamily, &describe_config, &make_model); }
+
+bool ram_for_experts(const ModelConfig& cfg, const Geometry& g, const ModelSpec& s, std::string& err,
+                     const std::function<uint64_t()>& available) {
+    if (cfg.cache_slots.empty() || cfg.cache_slots[0] < 0 || !s.placement || s.placement->devices.size() != 1) return true;
+    if (cfg.cache_slots[0] >= s.placement->devices[0].cache_slots) return true;
+    if (cfg.expert_ram_bytes >= 0 && (uint64_t) cfg.expert_ram_bytes < s.placement->expert_ram_bytes) {
+        err = "the experts past the card need " + std::to_string(s.placement->expert_ram_bytes >> 20) + " MiB of RAM, the plan has " +
+              std::to_string(cfg.expert_ram_bytes >> 20) + " MiB for them";
+        return false;
+    }
+    experts::ExpertLayout x;
+    return expert_layout(cfg.pack, g, x, err) && HostExperts::fits(x, err, available);
+}
 
 }  // namespace saguaro::model::ik2
