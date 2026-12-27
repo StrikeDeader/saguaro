@@ -28,6 +28,8 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   ended the GPU work because the pieces of a long read became too long for the screen to wait; they are now kept short.
 - Glimmer and NemoChonk: a saved chat's file now carries a checksum. A file that a power loss or a bad disk damaged is
   noticed when the chat comes back, and the chat is read again from its text instead of going on from wrong data.
+- When a graphics card or the Mac's GPU fails during a chat, its last save on disk is kept; before, the chat had to be
+  read again in full.
 - Inkling: a chat's save is no longer refused when another save finishes while room is made for it.
 - Ling: a prompt that lent a layer's expert slots now keeps a slot out of use when the expert's drive read fails, and
   the request ends with the error; the next request reads the expert again. Before, the slot stayed entered as the
