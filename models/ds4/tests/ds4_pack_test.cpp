@@ -3,6 +3,7 @@
 // byte back. No card, no engine, no model file. `--write DIR` only writes the pack (saguaro-model-fake --plan's test).
 #include "ds4/ds4_model_host.hpp"
 #include "ds4/ds4_pack.hpp"
+#include "ds4/ds4_room.hpp"
 
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
@@ -158,8 +159,48 @@ int main(int argc, char** argv) {
         CHECK(maya::ds4::ring_work_bytes(11u << 20) == 36ull * (11u << 20) && maya::ds4::ring_work_bytes(0) == 0);
         CHECK(maya::ds4::ring_work_bytes(300u << 20) == 4ull * (300u << 20));
         const ds4::Work w = ds4::work_of(p, l, 1048576, 0);
-        CHECK(s.placement->devices[0].work_bytes == w.card() && s.placement->devices[0].host_bytes == w.pinned);
+        CHECK(s.placement->devices[0].work_bytes == w.card() && s.placement->devices[0].host_bytes == w.pinned + w.engram);
         CHECK(s.placement->devices[0].cache_rest_in_ram);
+
+        // a GGUF's prompt rows: in the expert slots where the card's room holds them twice, else the engine's own, booked
+        ds4::Pack q = p;
+        q.format = "gguf", q.work = g, q.dense_bytes = 5440ull << 20, q.expert_max = 11u << 20;
+        const uint64_t rows8k = maya::ds4::chunk_work_bytes(g, 24ull << 30, 8192) - maya::ds4::chunk_work_bytes(g, 24ull << 30, 0);
+        const ds4::Work wide = ds4::work_of(q, l, 131072, 24ull << 30), tight = ds4::work_of(q, l, 131072, 9ull << 30);
+        CHECK(wide.lends && wide.rows > 8192 && !tight.lends && tight.rows == 8192);
+        CHECK(tight.chunk > rows8k && wide.chunk < rows8k);
+        CHECK(!ds4::work_of(q, l, 131072, 0).lends);                      // (a card not known: its own)
+        q.format = "exl3";
+        CHECK(!ds4::work_of(q, l, 131072, 24ull << 30).lends && ds4::work_of(q, l, 131072, 24ull << 30).chunk > rows8k);
+        q.format = "gguf";
+        const size_t slab = maya::ds4::chunk_work_bytes(g, 0, 0), r16 = maya::ds4::chunk_work_bytes(g, 0, 16384) - slab;
+        CHECK(maya::ds4::chunk_pick(g, 0, 2 * r16, 0).rows == 16384 && maya::ds4::chunk_pick(g, 0, 2 * r16 - 1, 0).rows == 8192);
+
+        // in host RAM: a third set of the chunk's rows, the ring's stage, the Engram rows' cache
+        CHECK(wide.pinned > (uint64_t) g.vocab * g.dim * 2 + maya::ds4::chunk_pinned_bytes(g, wide.rows) + wide.rows * g.dim * 2 +
+                                maya::ds4::ring_work_bytes(q.expert_max));
+        CHECK(wide.engram == 256ull << 20);
+        g.eg_layers = 0;
+        CHECK(maya::ds4::engram_cache_bytes(g) == 0);
+
+        // a window's bytes at no sizes: the fixed terms alone, 3 KiB of them the expert groups' and the counters
+        CHECK(maya::ds4::window_work_bytes(maya::ds4::WorkGeo{}) == 229632 + 3072);
+    }
+
+    // ---- the experts' room on the card: what is free past the reserve, within the plan's slots
+    CHECK(maya::ds4::expert_room(10e9, 2e9, 1.0, -1) == 8e9 && maya::ds4::expert_room(10e9, 2e9, 1.0, 5000000000) == 5e9);
+    CHECK(maya::ds4::expert_room(10e9, 2e9, 0.5, 5000000000) == 4e9 && maya::ds4::expert_room(1e9, 2e9, 1.0, 5) == 0);
+
+    // ---- the plan's experts the engine did not take: given to the growing conversations, and back
+    {
+        ds4::CacheRoom r;
+        r.init(10, 100, 57);                                              // (43 free: four whole slots)
+        CHECK(r.left == 40 && r.give(1) == 10 && r.give(25) == 30 && r.give(5) == 0);
+        CHECK(r.take(9) == 0 && r.take(25) == 20 && r.take(100) == 20 && r.take(100) == 0 && r.left == 40);
+        r.init(10, 50, 60);
+        CHECK(r.give(10) == 0);
+        ds4::CacheRoom none;
+        CHECK(none.give(10) == 0 && none.take(10) == 0);
     }
 
     // ---- what is not served says so
