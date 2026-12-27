@@ -183,16 +183,15 @@ public:
         if (drafts_) most.width = std::min(most.width, 1 + drafts_->max_drafts_beside());
         return pipe_.reserve(most, err);
     }
-    bool begin(int lane, const Step& step, StepOut& out, std::string& err) override {
-        const strata::core::OnDevice on_main(main_);
-        host_thread_ = std::this_thread::get_id();
-        strata::core::set_window_server();   // another thread's whole-device wait takes the gap between two windows
-        return pipe_.begin(lane, step, out, err);
-    }
+    bool begin(int lane, const Step& step, StepOut& out, std::string& err) override { const strata::core::OnDevice on_main(main_); on_host(); return pipe_.begin(lane, step, out, err); }
     bool landed(int lane) override { const strata::core::OnDevice on_main(main_); return pipe_.landed(lane); }
     bool finish(int lane, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.finish(lane, err); }
     bool keep(int lane, std::span<const int> cells, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.keep(lane, cells, err); }
     bool settle(uint64_t conv, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.settle(conv, err) && (!drafts_ || drafts_->idle(err)); }
+    void on_host() {
+        host_thread_ = std::this_thread::get_id();   // the VRAM relief answers this thread
+        strata::core::set_window_server();   // another thread's whole-device wait takes the gap between two windows
+    }
     // Every window under way on every stage has landed; the lanes keep their results.  (A failed one is its step's to tell.)
     bool land_steps(std::string&) {
         (void) pipe_.drain();
@@ -212,12 +211,14 @@ public:
     bool reads_beside() const override { return read_ && read_->beside(); }
     Status read(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override {
         const strata::core::OnDevice on_main(main_);
+        on_host();
         pipe_.clear_host_core();
         return read_ ? read_->read(row, chunk, ctx) : Status::fail("qfn: prefill: not bound");
     }
     Status read_begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override {
         const strata::core::OnDevice on_main(main_);
         if (!read_) return Status::fail("qfn: prefill: not bound");
+        on_host();
         read_beside(true);
         const Status s = read_->begin(row, chunk, ctx);
         if (!s.ok) read_beside(false);
@@ -227,6 +228,7 @@ public:
     Status read_begin(std::span<Model::ReadPart> parts) override {
         const strata::core::OnDevice on_main(main_);
         if (!read_) return Status::fail("qfn: prefill: not bound");
+        on_host();
         read_beside(true);
         const Status s = read_->begin(parts);
         if (!s.ok) read_beside(false);
@@ -335,7 +337,7 @@ public:
         const char* v = std::getenv("SAGUARO_QFN_GIVE_WAY");
         return (v == nullptr || std::atoi(v) != 0) && strata::core::vmm_available(main_);
     }
-    uint64_t take_back(int dev, uint64_t bytes) override { const strata::core::OnDevice on_main(main_); return experts_ && still() ? experts_->take_back(dev, std::min(bytes, above_floor(dev))) : 0; }
+    uint64_t take_back(int dev, uint64_t bytes) override { const strata::core::OnDevice on_main(main_); return experts_ && !(read_ && read_->reading()) && still() ? experts_->take_back(dev, std::min(bytes, above_floor(dev))) : 0; }
     uint64_t give_ram(uint64_t bytes) override { const strata::core::OnDevice on_main(main_); return experts_ && still() ? experts_->give_ram(bytes) : 0; }
     int64_t expert_ram_held() const override { return experts_ ? experts_->ram_held() : -1; }
     void quiet() override {
@@ -415,11 +417,17 @@ private:
         }
     }
 
-    // Nothing reads or moves an expert: the steps have landed, a read's part has ended, the tier's copies are in.
+    // Nothing reads or moves an expert: the steps have landed, a read's part has ended, the tier's copies are in.  A read
+    // under way ends at its next chunk: the answers stand meanwhile.
     bool still() {
         std::string e;
+        const bool cut = read_ && read_->reading();
+        const auto t0 = std::chrono::steady_clock::now();
+        if (cut) read_->cut_short();
         if (!land_steps(e)) return false;
         while (read_ && !read_->landed()) strata::exec::spin_pause();
+        if (const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); cut && ms > 100)
+            std::fprintf(stderr, "[host] QFN: an answer needed card memory: the read stopped at its next chunk, after %.0f ms\n", ms);
         return !tier_ || tier_->quiesce();
     }
 
