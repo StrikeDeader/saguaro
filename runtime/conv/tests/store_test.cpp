@@ -244,6 +244,36 @@ int main() {
               "it goes back first: no expert and no chat gives (%llu asked)", (unsigned long long) asked);
     }
 
+    // no RAM past the reserve, no expert left to give: a new chat's first small step passes while an idle chat can follow
+    {
+        const fs::path d = root / "first_step";
+        fs::create_directories(d);
+        auto sp = spec();
+        model::StatePart kv;
+        kv.name = "kv_host";
+        kv.tiers = model::Tier::host;
+        kv.pinned = true;
+        kv.bytes_per_cell = 1 << 20;   // (16 MiB a chat of 16 cells)
+        sp.state.push_back(kv);
+        conv::StoreConfig c = cfg(d, 30, 30);
+        uint64_t free = 0;
+        c.keep_bytes = 1ull << 40;
+        c.host_free = [&] { return free; };
+        c.host_give = [](uint64_t) -> uint64_t { return 0; };
+        conv::Store st(sp, mem, c);
+        std::string err;
+        CHECK(st.create(1, err) == nullptr && st.short_of_memory(), "no idle chat: refused");
+        free = 1ull << 40;
+        make_records(st, 1);
+        free = 0;
+        int n = 0;
+        while (n < 40 && st.create(100 + n, err) != nullptr) ++n;
+        CHECK(n == 16, "256 MiB of the reserve at most: %d chats", n);
+        settled(st);
+        const auto rs = st.records();
+        CHECK(std::any_of(rs.begin(), rs.end(), [](const conv::Record* r) { return r->tier == conv::Tier::file; }), "and the idle ones leave");
+    }
+
     // files: six saved, keep 1 - held settles to one device record, five files stand past four times keep
     {
         const fs::path d = root / "files";

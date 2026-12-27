@@ -431,7 +431,15 @@ bool Store::host_room(size_t bytes) {
     if (bytes > room && mem_.freed(-1) > 0 && mem_.reclaim(-1)) room = cfg_.host_free();
     if (bytes > room && cfg_.host_give && cfg_.host_give(bytes - room) > 0) room = cfg_.host_free();
     if (bytes > room && give_saved_copies((size_t) (bytes - room)) > 0) (void) mem_.reclaim(-1), room = cfg_.host_free();
-    return bytes <= room;
+    if (bytes <= room) return over_ = 0, true;
+    // QFN's host_make_room lets a copy's first step pass its gate: a little of the reserve, while an idle chat's
+    // memory is there to follow (settle sends it to its file)
+    constexpr uint64_t kOver = 256ull << 20;
+    const uint64_t more = over_ + (bytes - room);
+    if (more > kOver || std::none_of(recs_.begin(), recs_.end(), [&](const Record* r) { return !r->busy && r->tier != Tier::file && host_held(*r) > 0; }))
+        return false;
+    over_ = more;
+    return true;
 }
 
 // A pinned host region's memory; refused: the idle conversations' clean copies leave for their files first.

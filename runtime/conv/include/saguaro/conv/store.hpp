@@ -402,6 +402,7 @@ private:
     size_t part_bytes(size_t i, int64_t used) const;
     bool pinned(size_t i) const;   // StatePart::pinned
     void* host_alloc(size_t bytes);
+    uint64_t over_ = 0;   // host_room: what went into the reserve since there last was room
     void release_region(size_t i, model::PartRegion& reg);
     int64_t cells_for(int64_t need) const;   // the capacity a conversation of `need` positions gets
     const std::vector<std::vector<uint8_t>>* point(const Record& r, int64_t pos) const;   // (null: none there)
