@@ -184,7 +184,7 @@ struct HostRing {
 
 // One lane of the wide read on one member: a stream, its buffers and events (read_wide).
 struct ReadLane {
-    enum { X, X2, CUR, RES, PRE, Y, DOWN, RECV, Q, GATE, QN, AOUT, GATED, KK, VV, KN, SIDEK, SIDEV, UP, GT, XQ, XT, N };
+    enum { X, X2, CUR, RES, PRE, Y, DOWN, RECV, Q, GATE, QN, AOUT, GATED, KK, VV, KN, SIDEK, SIDEV, UP, GT, XQ, XT, PART, N };
     DevBuf b[N];
     void* stream = nullptr;
     float* out[2] = {};        // pinned: this member's partial of a layer's two sums, for its peers.  A peer has read
@@ -203,7 +203,7 @@ struct ReadLane {
     }
 };
 // Each of its buffers' bytes for passes of m rows (0: not used here).
-std::array<size_t, ReadLane::N> read_lane_bytes(const Dims& d, int tp, int64_t m) {
+std::array<size_t, ReadLane::N> read_lane_bytes(const Dims& d, int tp, int64_t m, bool split) {
     using R = ReadLane;
     const size_t row = (size_t) m * sizeof(float);
     const int64_t wide = std::max({d.E, d.qdim, d.f_n});
@@ -215,6 +215,7 @@ std::array<size_t, ReadLane::N> read_lane_bytes(const Dims& d, int tp, int64_t m
     for (int i : {R::UP, R::GT}) b[i] = row * (size_t) d.f_n;
     b[R::XQ] = mk::q8_1_bytes(wide, m);
     b[R::XT] = gk::glm_read_mm_bytes(wide, m);
+    if (split) b[R::PART] = gk::glm_split_bytes(m, d.kv_n, d.heads / std::max<int64_t>(1, d.kv_n), d.qdim / d.heads);
     return b;
 }
 // ... and what a pass keeps past its lane, a slot a pass.
@@ -242,6 +243,19 @@ bool ring_copy_switch() {
         if (set)
             std::fprintf(stderr, "glimmer: GLM_READ_RING_COPY on: the wide read copies a local layer's quantised "
                                  "side records into the ring instead of quantising them twice\n");
+        return set;
+    }();
+    return on;
+}
+
+// GLM_READ_SPLIT=1: the wide read's global layers cut their keys into ranges that fill the card and share a staged tile among
+// 16 positions (glm_read_split.cuh; cards of compute capability 7.5 on).  The answer is the same up to rounding; its
+// partials take 5 x 16 x 130 floats a row and K/V head in each lane.
+bool read_split_switch() {
+    static const bool on = [] {
+        const char* v = std::getenv("GLM_READ_SPLIT");
+        const bool set = v != nullptr && v[0] == '1';
+        if (set) std::fprintf(stderr, "glimmer: GLM_READ_SPLIT on: the wide read's global layers read their keys in ranges, where the card has it\n");
         return set;
     }();
     return on;
@@ -1321,7 +1335,7 @@ struct GlimmerModel::Impl {
             if (!wide) continue;
             std::vector<size_t> read;
             for (int l = 0; l < read_lanes; ++l)
-                for (const size_t b : read_lane_bytes(mb.w.d, st.tp, m))
+                for (const size_t b : read_lane_bytes(mb.w.d, st.tp, m, reads_split(mb)))
                     if (b) read.push_back(b);
             if (drafter_here) read.push_back((size_t) read_slots * pass * (size_t) n_taps);
             o.read = sum(read, o.work);
@@ -1480,6 +1494,13 @@ struct GlimmerModel::Impl {
         return true;
     }
 
+    // The card's global layers read in ranges (GLM_READ_SPLIT).
+    bool reads_split(const Member& mb) const {
+        if (!read_split_switch()) return false;
+        gm::set_device(mb.g.dev);
+        return gk::glm_read_split_supported(fmt.ring, fmt.global);
+    }
+
     // The wide read's buffers.  Allocated here, never on a read; a card or a host short of them reads on the walk.
     void build_read() {
         if (!reads_wide()) return;
@@ -1511,7 +1532,7 @@ struct GlimmerModel::Impl {
             const size_t row = (size_t) m * sizeof(float);
             for (int l = 0; l < read_lanes; ++l) {
                 R& r = mp->rl[l];
-                const auto bytes = read_lane_bytes(d, st.tp, m);
+                const auto bytes = read_lane_bytes(d, st.tp, m, reads_split(*mp));
                 for (int i = 0; i < R::N; ++i) r.b[i].ensure(bytes[(size_t) i]);
                 r.stream = gm::stream_create();
                 for (void*& e : r.sent) e = gm::event_create(mp->g.dev);
@@ -2443,7 +2464,10 @@ struct GlimmerModel::Impl {
                                 hd, s);
             kv = gk::glm_read_global_kv(r.global, pos0 + m, stride);
         }
-        gk::glm_read_attn(kv, r.f(R::QN), r.f(R::AOUT), pos0, m, heads, kvn, hd, local ? window : 0, s);
+        if (!local && r.b[R::PART].p)
+            gk::glm_read_attn_split(kv, r.f(R::QN), r.f(R::AOUT), r.f(R::PART), gk::glm_split_room(read_rows, kvn), pos0, m, heads, kvn, hd, s);
+        else
+            gk::glm_read_attn(kv, r.f(R::QN), r.f(R::AOUT), pos0, m, heads, kvn, hd, local ? window : 0, s);
         if (local) {   // the ring last: the attention above read the positions these records overwrite
             if (ring_copy_) {
                 // the side records are already in the ring's format: copy them, run by run, instead of

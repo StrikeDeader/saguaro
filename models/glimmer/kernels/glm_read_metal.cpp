@@ -51,6 +51,10 @@ void glm_read_attn(const GlmReadKv& kv, const float* q, float* out, int64_t pos0
     mt::sync("glm_read_attn", stream);
 }
 
+bool glm_read_split_supported(int, int) { return false; }
+void glm_read_attn_split(const GlmReadKv&, const float*, float*, float*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void*) {
+    throw std::runtime_error("glm_read_attn_split: no Metal form");
+}
 void glm_read_swiglu(const float* gate, const float* up, void* xq, int64_t n, int64_t rows, void* stream) {
     if (n % 32 != 0) throw std::invalid_argument("glm_read_swiglu: whole blocks of 32");
     maya::kernels::swiglu(gate, up, nullptr, xq, n, rows, stream);

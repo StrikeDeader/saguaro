@@ -65,6 +65,10 @@ void glm_kv_decode_splitk(const maya::kernels::GlmKvView* views, const float* q,
                           const maya::kernels::GlmAttnShapes& shapes, int fmt, int64_t splits, float* partials,
                           void* stream);
 
+/// The splits' partials (glimmer_splitk.hpp's layout) merged into out[rows][n_heads][head_dim].  CUDA / HIP only.
+void glm_merge_partials(const float* partials, float* out, const maya::kernels::GlmAttnShapes& shapes, int64_t splits,
+                        void* stream);
+
 /// The INT4-g32 prefill tile: the shared prefill's contract (maya::kernels::glimmer_attn_prefill) over
 /// views in Meta's trained format - the family's loader into glimmer_prefill_body.cuh's bodies.  The
 /// mask is ref.py's (causal + is_masked_swa): `window` is the local layers' sliding window (> 0) and 0

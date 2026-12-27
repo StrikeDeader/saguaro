@@ -8,6 +8,7 @@
 // only enqueues on the caller's stream.
 #pragma once
 
+#include "glimmer/kernels/glm_read_split.hpp"
 #include "glimmer/kernels/glm_store.hpp"
 
 #include <cstddef>
@@ -118,6 +119,12 @@ inline std::string glm_read_chunk_timing_line(int64_t pos0, int64_t n, int64_t p
 /// out[m][n_heads][head_dim]: position pos0 + t over the keys at positions (p - window, p] (window 0: every p' <= p).
 void glm_read_attn(const GlmReadKv& kv, const float* q, float* out, int64_t pos0, int64_t m, int64_t n_heads,
                    int64_t n_kv, int64_t head_dim, int64_t window, void* stream);
+
+/// A global layer's glm_read_attn over ranges of its keys, then the merge (compute capability 7.5+, INT4-g32; the same
+/// answer up to rounding).  partials: glm_split_bytes for the widest pass, `room` its glm_split_room.
+bool glm_read_split_supported(int fmt_ring, int fmt_global);
+void glm_read_attn_split(const GlmReadKv& kv, const float* q, float* out, float* partials, int64_t room, int64_t pos0,
+                         int64_t m, int64_t n_heads, int64_t n_kv, int64_t head_dim, void* stream);
 
 /// The decode step's split-K partials (glimmer_splitk.hpp) over its views, where glm_decode_supported: the same split
 /// statistics as glm_kv_decode_splitk's other kernels over ranges of whole key tiles; the caller merges.
