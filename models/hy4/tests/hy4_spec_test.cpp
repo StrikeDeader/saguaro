@@ -185,9 +185,9 @@ int main() {
     sm::ModelConfig gc = cfg;
     gc.pack = (dir / "tiny.gguf").string();
     CHECK(same(s, hf::describe_config(gc)));
-    sm::ModelConfig small = cfg;
-    small.max_context = 1000;   // (rounded up to whole groups: 1008)
-    CHECK(hf::describe_config(small).state[2].fixed_bytes == 2 * ((1008 * 1152 + 255) / 256 * 256) + 2 * 1008 * 1024);
+    sm::ModelConfig shorter = cfg;
+    shorter.max_context = 1000;   // (rounded up to whole groups: 1008)
+    CHECK(hf::describe_config(shorter).state[2].fixed_bytes == 2 * ((1008 * 1152 + 255) / 256 * 256) + 2 * 1008 * 1024);
 
     // ---- what is not there yet, by name
     sm::ModelConfig two = cfg;

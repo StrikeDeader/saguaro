@@ -99,8 +99,8 @@ static void check_experts(const std::string& path, const fam::Geometry& g) {
     expect(same, "every expert's bytes are the file's");
     expect(pages, "the layers start on whole pages");
     expect(bytes == g.expert_bytes, "all the experts");
-    fam::HostExperts small;
-    expect(!small.open(path, g, err, [] { return uint64_t(1000); }) && has(err, "GiB of RAM"), "too little RAM is refused by name");
+    fam::HostExperts tight;
+    expect(!tight.open(path, g, err, [] { return uint64_t(1000); }) && has(err, "GiB of RAM"), "too little RAM is refused by name");
 }
 
 int main() {

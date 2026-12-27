@@ -68,8 +68,8 @@ static void upload_ring() {
     CHECK(q.request(0, 1, true, done) >= 0);
     // an expert larger than a slot is refused, not cut
     o.slot_bytes = 999;
-    UploadRing small(geo(1, 4), o);
-    CHECK(small.request(0, 0, true, done) == -1);
+    UploadRing tight(geo(1, 4), o);
+    CHECK(tight.request(0, 0, true, done) == -1);
 }
 
 // readers fill, one thread issues, the card copies with a delay: every job's bytes arrive, no buffer is written early
