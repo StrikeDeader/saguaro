@@ -944,6 +944,98 @@ def reply_words(msg) -> str:
     return (words + " " + " ".join(calls)).strip()
 
 
+def _kv_float(kv, key, default=0.0):
+    try:
+        return float(kv.get(key, default))
+    except ValueError:
+        return default
+
+
+def parse_done_line(line):
+    """A solo `DONE ...` line as the figures dict _parse_done books (None when the line is not a well-formed DONE).
+    The tools that start the engine themselves (tools/qfn/speed.py) share this instead of parsing DONE a second way."""
+    f = line.split()
+    if len(f) < 6 or f[0] != "DONE":
+        return None
+    try:
+        out = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
+               "decode_ms": float(f[4]), "finish": f[5]}
+        if len(f) >= 9:
+            out.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
+        if len(f) >= 11:
+            out.update(hits=int(f[9]), lookups=int(f[10]))
+        if len(f) >= 14:
+            out.update(ram_blobs=int(f[11]), file_blobs=int(f[12]), file_mb=float(f[13]))
+        if len(f) >= 15:
+            out.update(prompt_read=int(f[14]))
+        if len(f) >= 16:
+            out.update(offloaded=int(f[15]))
+    except ValueError:
+        return None
+    for tok in f[16:]:
+        key, eq, value = tok.partition("=")
+        if eq and key in ("chunk", "experts_streamed", "paused_layer", "paused_chunk", "paused_at"):
+            try:
+                out[key] = int(value)
+            except ValueError:
+                pass
+    return out
+
+
+def parse_bdone_line(line):
+    """A batch slot's `BDONE <slot> <produced> <finish> <ms> [<hits> <lookups> <drafts accepted> <drafts offered>]`
+    as a figures dict (None when the line is not a well-formed BDONE; `generated` is None when the produced field is
+    not a digit string, as _apply_bdone keeps the admission's count then).  Shared by the tools that start the engine
+    themselves instead of parsing BDONE a second way."""
+    f = line.split()
+    if len(f) < 5 or f[0] != "BDONE":
+        return None
+    try:
+        out = {"slot": int(f[1]), "generated": int(f[2]) if f[2].isdigit() else None,
+               "finish": f[3], "decode_ms": float(f[4])}
+    except ValueError:
+        return None
+    if len(f) >= 9:
+        try:
+            out.update(hits=int(f[5]), lookups=int(f[6]),
+                       drafts_accepted=int(f[7]), drafts_offered=int(f[8]))
+        except ValueError:
+            pass
+    return out
+
+
+def parse_bra_line(line):
+    """A batch slot's admission answer `BRA <slot> 1 prompt=<n> reused=<n> read_ms=<ms> wait_ms=<ms> [stage_ms=<ms>]`
+    or `BRA <slot> 0 <reason> [kept=<n>] [more=1] [short_mib=.. available_mib=.. reserve_mib=..]` as a dict
+    (None when the line is not a BRA).  Shared by the tools that start the engine themselves."""
+    f = line.split()
+    if len(f) < 3 or f[0] != "BRA":
+        return None
+    try:
+        slot = int(f[1])
+    except ValueError:
+        return None
+    if f[2] == "1":
+        kv = dict(x.partition("=")[::2] for x in f[3:] if "=" in x)
+        return {"slot": slot, "start": True, "prompt": int(_kv_float(kv, "prompt")),
+                "reused": int(_kv_float(kv, "reused")), "read_ms": _kv_float(kv, "read_ms"),
+                "wait_ms": _kv_float(kv, "wait_ms"), "stage_ms": _kv_float(kv, "stage_ms")}
+    if f[2] == "0":
+        out = {"slot": slot, "start": False, "why": f[3] if len(f) > 3 else ""}
+        for x in f[4:]:
+            if x.startswith("kept="):
+                try:
+                    out["kept"] = max(0, int(x[5:]))
+                except ValueError:
+                    pass
+            elif x == "more=1":
+                out["more"] = True
+            elif x.startswith(("short_mib=", "available_mib=", "reserve_mib=")) and x.partition("=")[2].isdigit():
+                out.setdefault("lack", {})[x.partition("=")[0]] = int(x.partition("=")[2])
+        return out
+    return None
+
+
 class TurnReuse:
     """PLAN-port-conv-reuse: the engine's own tokens for the turn a client sends back re-rendered.
 
@@ -1850,27 +1942,10 @@ class StrataEngine:
         self.info = {**info, **self.info}
 
     def _parse_done(self, line):
-        f = line.split()
-        self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
-                     "decode_ms": float(f[4]), "finish": f[5]}
-        if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
-            self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
-        if len(f) >= 11:                                  # decode hit rate fields
-            self.last.update(hits=int(f[9]), lookups=int(f[10]))
-        if len(f) >= 14:                                  # the expert tiers (engine 0.1.31+): RAM / file blobs, file MB
-            self.last.update(ram_blobs=int(f[11]), file_blobs=int(f[12]), file_mb=float(f[13]))
-        if len(f) >= 15:                                  # #471 (engine 0.1.36+): the prompt tokens actually read
-            self.last.update(prompt_read=int(f[14]))
-        if len(f) >= 16:                                  # #588 (engine 0.1.39+): routed experts read over PCIe
-            self.last.update(offloaded=int(f[15]))
-        for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
-            key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
-            if eq and key in ("chunk", "experts_streamed",
-                              "paused_layer", "paused_chunk", "paused_at"):   # P125j: where a layer pause cut it
-                try:
-                    self.last[key] = int(value)
-                except ValueError:
-                    pass
+        parsed = parse_done_line(line)
+        if parsed is None:
+            raise ValueError(f"malformed DONE line: {line!r}")
+        self.last = parsed
 
     stat = None       # the engine's latest STAT line (the batch windows' Monitor line: vram_hit, the MTP drafts)
 
@@ -2367,15 +2442,14 @@ class StrataEngine:
     def _apply_bdone(self, f: list[str]) -> None:
         """`BDONE <slot> <produced> <finish> <ms> [<hits> <lookups> <drafts accepted> <drafts offered>]` into this
         request's figures (the last four: the slot's own, engine 0.1.50+; an older engine's line has only the five)."""
-        if len(f) >= 5 and isinstance(self.last, dict):
-            self.last = {**self.last, "finish": f[3], "decode_ms": float(f[4]),
-                         "generated": int(f[2]) if f[2].isdigit() else self.last.get("generated")}
-            if len(f) >= 9:
-                try:
-                    self.last.update(hits=int(f[5]), lookups=int(f[6]),
-                                     drafts_accepted=int(f[7]), drafts_offered=int(f[8]))
-                except ValueError:
-                    pass
+        parsed = parse_bdone_line(" ".join(f))
+        if parsed is not None and isinstance(self.last, dict):
+            self.last = {**self.last, "finish": parsed["finish"], "decode_ms": parsed["decode_ms"],
+                         "generated": parsed["generated"] if parsed["generated"] is not None
+                         else self.last.get("generated")}
+            for key in ("hits", "lookups", "drafts_accepted", "drafts_offered"):
+                if key in parsed:
+                    self.last[key] = parsed[key]
 
     def _bdone_after_eos(self, slot: int, wait_s: float = 2.0, q=None):
         """#1869: a request in a slot whose consumer left at the stop token has its BDONE right behind it (the engine prints it
@@ -3440,31 +3514,28 @@ class StrataEngine:
                     beat = time.monotonic()
                     yield None
             elif line.startswith("BRA "):                    # BRA <slot> 1 prompt=N reused=R read_ms=M wait_ms=W
-                if f[2:3] != ["1"]:
-                    out = {"start": False, "why": f[3] if len(f) > 3 else ""}
-                    for x in f[4:]:               # G10: `BRA <slot> 0 cancel kept=<n>`: the stopped read kept its part
-                        if x.startswith("kept="):  #  in the slot: the driver books it, the next BGEN continues there
-                            try:
-                                out["kept"] = max(0, int(x[5:]))
-                            except ValueError:
-                                pass
-                        elif x == "more=1":       # a memory refusal while memory is on its way back
-                            out["more"] = True
-                        elif x.startswith(("short_mib=", "available_mib=", "reserve_mib=")) and x.partition("=")[2].isdigit():
-                            out.setdefault("lack", {})[x.partition("=")[0]] = int(x.partition("=")[2])
+                bra = parse_bra_line(line)
+                if bra is None and (len(f) < 3 or f[2] not in ("0", "1")):
+                    # as before the parse_bra_line extraction: any flag other than "1" (including a short
+                    # line) is a refusal, not a reason to keep waiting for a BRA that will not come
+                    return {"start": False, "why": f[3] if len(f) > 3 else ""}
+                if bra is None:
+                    yield None
+                    continue
+                if not bra["start"]:
+                    out = {"start": False, "why": bra["why"]}
+                    if "kept" in bra:                          # G10: the stopped read kept its part in the slot
+                        out["kept"] = bra["kept"]              #  - the driver books it, the next BGEN continues there
+                    if bra.get("more"):                        # a memory refusal while memory is on its way back
+                        out["more"] = True
+                    if bra.get("lack"):
+                        out["lack"] = bra["lack"]
                     return out
-                kv = dict(x.partition("=")[::2] for x in f[3:] if "=" in x)
-
-                def num(k, default=0.0):
-                    try:
-                        return float(kv.get(k, default))
-                    except ValueError:
-                        return default
-                n, reused = int(num("prompt")), int(num("reused"))
                 return {"start": True,
-                        "figures": {"generated": 0, "prompt_tokens": n, "prompt_ms": num("read_ms") + num("wait_ms"),
-                                    "decode_ms": 0.0, "finish": "length", "reused": reused,
-                                    "prompt_read": max(0, n - reused)}}
+                        "figures": {"generated": 0, "prompt_tokens": bra["prompt"],
+                                    "prompt_ms": bra["read_ms"] + bra["wait_ms"],
+                                    "decode_ms": 0.0, "finish": "length", "reused": bra["reused"],
+                                    "prompt_read": max(0, bra["prompt"] - bra["reused"])}}
             elif line.startswith("RHB "):                    # U5 read heartbeat: the slot's read ~four times a
                 kv = dict(x.partition("=")[::2] for x in f[1:] if "=" in x)   #  pump kept read_live's copy current)
                 try:

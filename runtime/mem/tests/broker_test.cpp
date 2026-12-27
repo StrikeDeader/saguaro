@@ -317,6 +317,30 @@ int main() {
               "K/V first, then experts (D-008)");
     }
 
+    {   // add_slot: a slot is offered from the start, before anything grew or gave through the broker
+        // (the Mac: a read takes the arena's memory past the broker, so regrow() must know the unified slot
+        // without a prior grow / external_pressure / lend / settle).  Called twice it still offers once.
+        uint64_t free_now = 2000;
+        Broker broker([&](Where, int) { return free_now; });
+        FakeEvictable kv(Owner::kv, 3, 1.0);
+        FakeEvictable experts(Owner::experts, 7, 1.0);
+        broker.add(&kv);
+        broker.add(&experts);
+        broker.add_slot(Where::unified, 0);
+        broker.add_slot(Where::unified, 0);
+        FakeEvictable::offer_order_reset();
+        broker.regrow();
+        check(kv.offers() == 1 && experts.offers() == 1,
+              "add_slot twice: the slot is offered once (K/V and experts, no duplicate)");
+        check(kv.last_room() == 2000 && experts.last_room() == 2000, "the offer carries the slot's free bytes");
+        const size_t kv_before = kv.offers(), experts_before = experts.offers();
+        broker.add_slot(Where::unified, 1);
+        FakeEvictable::offer_order_reset();
+        broker.regrow();
+        check(kv.offers() == kv_before + 2 && experts.offers() == experts_before + 2,
+              "a different device is a different slot (two slots offered, once each)");
+    }
+
     {   // the give path carries the P3 owners (Q17): MEM-7 rank 4 is the PLE rows
         uint64_t free_now = 0;
         Broker broker([&](Where, int) { return free_now; });

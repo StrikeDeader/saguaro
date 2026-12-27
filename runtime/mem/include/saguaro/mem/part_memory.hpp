@@ -43,6 +43,8 @@ public:
     // not known) and whether `a` copies straight to `b` (peer access). The host seat knows neither.
     virtual int numa_node(int /*dev*/) { return -1; }
     virtual bool can_access_peer(int /*a*/, int /*b*/) { return false; }
+    // `dev`'s compute capability (sm_75: 7, 5; an AMD card's gfx version, gfx1201: 12, 0). False: not known (Metal, the host seat).
+    virtual bool compute_capability(int /*dev*/, int* /*major*/, int* /*minor*/) { return false; }
 };
 
 std::unique_ptr<PartMemory> make_host_part_memory();

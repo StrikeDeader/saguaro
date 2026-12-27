@@ -10,7 +10,9 @@ bstop and drains to its bdone before the slot's queue is used again (QE's "STOP 
 
 A config selects it with "engine": "model-host" (or an exe named saguaro-model*); "family", "pack", "devices",
 "numa", "p2p", "layout", "parallel", "max_context", "draft", "chunk", "session_dir", "resident", "keep", "save_delay",
-"kv_window", "prompt_cache_root", "decode_share", "session_keep_free_gb", "mtp_pack" become the host's flags. "copies": several engines
+"kv_window", "prompt_cache_root", "decode_share", "session_keep_free_gb", "mtp_pack" become the host's flags.
+"root_doc" (off by default): a request's named shared-document cut - sampling's `_root_doc`, sent as the
+bgen k=v `root_doc` - is kept as a shared opening (docs/research/SHARED-OPENINGS.md). "copies": several engines
 (serve/host_copies.py; "copies_move" there: off, and not to be turned on yet).
 "tokenizer": "bytes" serves a pack without a tokenizer (the test packs): ByteIdTokenizer below.
 "tokenizer": "gguf" builds it from the pack itself (tokenizer.ggml.* + tokenizer.chat_template): gguf_tokenizer_dir
@@ -31,6 +33,7 @@ from pathlib import Path
 
 from serve import logit_bias as bias_api
 from serve.engine_client import EngineClient, EngineGone, _read_frame
+from serve.logprobs import LpToken, logprobs_asked, parse_lp
 
 __all__ = ["ModelHostEngine", "ByteIdTokenizer", "host_args", "is_model_host", "gguf_tokenizer_dir"]
 
@@ -44,6 +47,15 @@ def is_model_host(cfg: dict) -> bool:
     return cfg.get("engine") == "model-host" or exe.startswith("saguaro-model")
 
 
+def seen_devices(cfg: dict):
+    """"devices" as the engine numbers them: it sees only the config's "gpu" cards, from 0.  1.4.1's setup wrote the
+    machine's own numbers there too ("gpu": [1], "devices": [1])."""
+    devs, gpu = cfg.get("devices"), cfg.get("gpu")
+    if isinstance(devs, list) and devs == gpu and max(devs, default=0) >= len(devs):
+        return list(range(len(devs)))
+    return devs
+
+
 def host_args(cfg: dict) -> list[str]:
     """The host's command line from a config."""
     args = [str(cfg["exe"]), "--serve", "--pack", str(cfg["pack"])]
@@ -55,7 +67,7 @@ def host_args(cfg: dict) -> list[str]:
         args += ["--mmproj", str(cfg["mmproj"])]
     if cfg.get("vision_exe"):          # the vision program's path (gl-pictures-141: Glimmer's tower drives it;
         args += ["--vision-exe", str(cfg["vision_exe"])]   # absent: a family whose tower is in the host)
-    devs = cfg.get("devices")
+    devs = seen_devices(cfg)
     if devs is not None:
         args += ["--devices", ",".join(str(d) for d in (devs if isinstance(devs, list) else [devs]))]
     numa = cfg.get("numa")             # the cards' NUMA nodes, one per device (absent: the host's probe)
@@ -71,18 +83,21 @@ def host_args(cfg: dict) -> list[str]:
                       ("resident", "--resident"), ("keep", "--keep"), ("save_delay", "--save-delay"),
                       ("kv_window", "--kv-window"), ("prompt_cache_root", "--prompt-cache-root"),
                       ("decode_share", "--decode-share"), ("session_keep_free_gb", "--session-keep-free-gb"),
-                      ("pick", "--pick")):
+                      ("pick", "--pick"), ("kv", "--kv")):
         if cfg.get(key) is not None:
             args += [flag, str(cfg[key])]
     if int(cfg.get("copy_count") or 1) > 1:   # (one of several engines of this model here: serve/host_copies.py)
         args += ["--copies", str(int(cfg["copy_count"]))]
     if cfg.get("draft_fixed"):         # every step verifies all drafts (absent: the width follows acceptance and cost)
         args.append("--draft-fixed")
+    if cfg.get("root_doc"):            # a request's named shared-document cut is a root (absent: off)
+        args.append("--root-doc")
     return args
 
 
 NEW_FLAGS = {"--root-token": 1, "--prompt-cache-root": 1, "--decode-share": 1, "--session-keep-free-gb": 1, "--pick": 1,
-             "--draft-fixed": 0}       # (flags since 1.4.1 -> how many values)
+             "--kv": 1,
+             "--draft-fixed": 0, "--root-doc": 0}       # (flags since 1.4.1 -> how many values)
 
 
 def known_args(args: list[str], env=None) -> list[str]:
@@ -203,6 +218,11 @@ class ByteIdTokenizer:
 def _sampling_kv(sampling: dict, stop_ids) -> dict:
     """The request's sampling as the bgen's kv (QE's sampling_keys names); no temperature = greedy."""
     kv = {}
+    n_top = logprobs_asked(sampling)
+    if n_top is not None:
+        # (host-logprobs-142: the request asks - the host writes each token's logprob row (blp) before its
+        #  batch_token; 0..20 as logprobs_of validated, the host clamps to what it reports)
+        kv["logprobs"] = n_top
     t = sampling.get("temperature")
     if isinstance(t, (int, float)) and float(t) > 0.0:
         kv["temperature"] = float(t)
@@ -496,6 +516,9 @@ class ModelHostEngine:
         ik = (sampling or {}).get("strata_img_keys")
         if isinstance(ik, list) and ik and all(isinstance(k, str) and k for k in ik):
             fields["sampling"]["img_keys"] = ",".join(ik)
+        rd = (sampling or {}).get("_root_doc")   # (shared-openings-gl-142: the named document cut, if the
+        if isinstance(rd, int) and not isinstance(rd, bool) and rd >= 0:   #  server's resolver named one)
+            fields["sampling"]["root_doc"] = rd
         if sampling and bias_api.engine_key(sampling.get("logit_bias")):
             # (the host's sampler takes no bias yet: a ban the client asked for is refused, never dropped - ERR-2)
             raise ValueError("logit_bias is not supported by the model host yet")
@@ -530,6 +553,10 @@ class ModelHostEngine:
         done, err, stopped, produced = False, None, False, 0
         t0 = time.time()
         stats = {"prompt": len(ids), "prompt_tokens": len(ids), "mode": placed.get("mode")}
+        # host-logprobs-142: what the request asks for (None: it does not ask - no logprobs key goes, no blp is
+        # expected) and the blp just read, the next batch_token's logprob row
+        n_top = logprobs_asked(sampling)
+        lp_wait = None
 
         def book(f):
             self.last = dict(stats, generated=int(f.get("produced") or produced), finish=f.get("finish"),
@@ -555,11 +582,26 @@ class ModelHostEngine:
                 if item is None:
                     raise self._gone()
                 name, f = item
-                if name == "batch_token":
+                if name == "blp":
+                    lp_wait = f.get("lp")   # (the next token's logprob row: the blp precedes its batch_token)
+                elif name == "batch_token":
                     for t in f.get("tokens") or ():
                         produced += 1
-                        if not stopped:
+                        if stopped:
+                            continue
+                        if n_top is None:
                             yield int(t)
+                            continue
+                        # (host-logprobs-142: an answer that asked comes with every token's entry - the line
+                        #  before this token and of this token; anything else is a stream out of step, and the
+                        #  request is refused with a clear sentence, never answered with a missing entry)
+                        tk = LpToken(int(t))
+                        got = parse_lp(lp_wait.split()) if isinstance(lp_wait, str) else None
+                        if got is None or got[0] != int(t):
+                            raise ValueError("the model host did not write the logprobs of a token it wrote")
+                        tk.lp = (got[1], got[2])
+                        lp_wait = None
+                        yield tk
                 elif name == "brp":                    # the read's progress: the page, the Monitor, the log line
                     new, ms = int(f.get("new_read") or 0), float(f.get("read_ms") or 0.0)
                     rate = new / (ms / 1000.0) if new and ms > 0 else None

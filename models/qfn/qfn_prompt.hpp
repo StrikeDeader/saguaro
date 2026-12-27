@@ -21,6 +21,7 @@
 namespace saguaro::model::qfn {
 
 bool refill_blocking();   // SAGUARO_REFILL_BLOCKING
+bool refill_parts();      // SAGUARO_REFILL_PARTS
 
 struct PromptPath {
     // After QfnEngine::load(); `st` outlives it.  Sets the pinned share and the chunk's ceiling.
@@ -33,6 +34,7 @@ struct PromptPath {
     void load_pipe();
     // The chunk, the loans' place and every stage's Prefill.  0, or the code the program ends with (its line is printed).
     int setup();
+    int init_prompt_paths();   // every stage's Prefill::init. 0: ready; 1: failed (err set); 2: failed with "do not fit"
 
     LoadState& ls;
     strata::config::Options& o;
@@ -98,6 +100,11 @@ struct PromptPath {
         int64_t lent_chunk = 0;
         std::vector<std::pair<int32_t, int32_t>> lent;
         std::string gname;             // (SAGUARO_DEBUG_SLOT_GUARD) the loan's name in the crossing line
+        // PLAN-relief-fence-fix-142: the reader-fence holds of this part's QUEUED refill copies - taken
+        // before blob_stable in refill_issue and dropped once this part's sync_queued has landed them in
+        // refill_wait.  A loan is issued and waited per part (the #340 path issues every part's copies first),
+        // so the holds live with the loan, not in a side vector that a later part's wait would drop early.
+        std::vector<strata::core::reader_fence::AsyncHold> refill_holds;
     };
     std::vector<PfPart> pf_parts;
     int64_t pf_plan_chunk = 0;

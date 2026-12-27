@@ -285,6 +285,12 @@ int main() {
                  m2.new_read == 50 && m2.read_ms == 8.0 && m2.stage_ms && *m2.stage_ms == 0.5);
     }
 
+    {   // a written token's logprob row (host-logprobs-142): the blp's fields, -inf and nan and printf's spellings
+        Blp bl; bl.slot = 6; bl.lp = "42 -0.25 42:-0.25 7:-inf";
+        ROUNDRIP(encode_blp, decode_blp, bl, m2.slot == 6 && m2.lp == bl.lp);
+        CHECK(Blp::msg_kind == 76);
+    }
+
     {   // YIELDED, FATAL and the two monitor samples: BSTAT, STAT
         Yielded yl; yl.slot = 4; yl.tokens_read = 77;
         ROUNDRIP(encode_yielded, decode_yielded, yl, m2.slot == 4 && m2.tokens_read == 77);

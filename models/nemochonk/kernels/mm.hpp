@@ -6,8 +6,10 @@
 // build_ffn) and the QFN precedents the plan names (engines/qfn/src/prefill/gemm.cu's BF16 widening,
 // its Q8 paths; the dp4a / MMQ tables stay card-side tuning, N0.11).  The K-quants take ggml's
 // arithmetic instead of the QFN paths' - the Q8_K activations and the generic eight-lane vec_dot
-// rows moe.hpp's kquant_row_dot transcribes - because the plan's test is bit-exactness against
-// ggml-cpu's own rows, which the Q8_1-based QFN paths are not (their EXACTNESS: note).  One API, one
+// rows moe.hpp's kquant_row_dot transcribes - because the plan's test pins bit-exactness against
+// ggml-cpu's own rows (within the fused-site bound moe_ggml_test states, where that library's
+// -march=native build fuses a mul into an add on FMA machines), which the Q8_1-based QFN paths are not
+// (their EXACTNESS: note).  One API, one
 // implementation per build: mm_cpu.cpp (host, the parity tests' backend) or mm.cu's kernels with
 // mm_launch.cu's launches (CUDA / HIP, the dsa / mqa split).  Both run the same per-element body
 // (mm_body.inc), so a dot's op order is the same on every backend.  Pointer space follows the
@@ -68,7 +70,8 @@ void mm_round_act(const float* x, float* y, size_t rows, size_t in, MmAct act, v
 /// dequantised exactly as stored, the dot accumulated in double and rounded to f32 once (ref.py's
 /// mm); the K-quants take the exact-int path instead - the activations quantised per 256 values by
 /// ggml's quantize_row_q8_K_ref, the dot ggml-cpu's generic eight-lane vec_dot row (the MoE
-/// library's kquant_row_dot, bit-exact with it and with ggml-cpu's own).  Q8_0 weights require
+/// library's kquant_row_dot, bit-exact with it, and with ggml-cpu's own up to the fused-site bound
+/// moe_ggml_test states).  Q8_0 weights require
 /// in_dim % 32 == 0 and the K-quants in_dim % 256 == 0 (a no-op is returned otherwise).
 ///
 /// The head is this call with F32 output: the runtime's LogitsWindow (ARCH 3.1) owns the buffer and

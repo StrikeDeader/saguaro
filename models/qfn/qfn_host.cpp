@@ -22,11 +22,21 @@ bool host_switch_on() {
     return e != nullptr && std::strcmp(e, "1") == 0;
 }
 
+bool host_experts_on() {
+    const char* e = std::getenv("SAGUARO_QFN_HOST_EXPERTS");
+    return e != nullptr && std::strcmp(e, "1") == 0;
+}
+
 bool host_args(const std::string& config_text, const std::string& pack, int64_t max_context, uint64_t state_bytes,
                std::vector<std::string>& out, std::string& err) {
     // the options that say where the model is and how it is computed; every other one is the serve loop's
     std::map<std::string, std::string> take = {{"--pack", ""}, {"--native", ""}, {"--expert-profile", ""}, {"--kv", ""},
                                                {"--pool-workers", ""}, {"--vram-reserve-mib", ""}, {"--ple-io", ""}};
+    if (host_experts_on())
+        for (const char* k : {"--expert-profile-save", "--expert-profile-save-every", "--adapt-every", "--adapt-swaps", "--adapt-decay",
+                              "--adapt-min-gain", "--pcie-frac", "--pcie-mode", "--resident-budget-gib", "--ssd-expert-cache-mib",
+                              "--ssd-expert-cache-headroom-mib"})
+            take.emplace(k, "");
     try {
         const strata_fmt::JVal root = strata_fmt::json_parse(config_text);
         const strata_fmt::JVal& args = root.at("args");

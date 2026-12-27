@@ -3,7 +3,7 @@
 
 #include "../../engines/qfn/src/program/load_helpers.hpp"
 #include "saguaro_qfn/core/host_pressure.hpp"
-#include "saguaro_qfn/core/sm75_series.hpp"
+#include "saguaro_qfn/core/emulate.hpp"
 #include "saguaro_qfn/core/read_backing.hpp"
 #include "saguaro_qfn/core/on_device.hpp"
 #include "saguaro_qfn/core/numa_place.hpp"
@@ -31,6 +31,12 @@ using strata::platform::g_last_h2d_gbps;
 
 bool refill_blocking() {
     static const bool v = std::getenv("SAGUARO_REFILL_BLOCKING") != nullptr;
+    return v;
+}
+
+// SAGUARO_REFILL_PARTS=1 (gfx1151's table): a lent slot of a GGUF read in place is refilled from the pieces in the mapping.
+bool refill_parts() {
+    static const bool v = [] { const char* e = std::getenv("SAGUARO_REFILL_PARTS"); return e != nullptr && std::atoi(e) != 0; }();
     return v;
 }
 
@@ -166,6 +172,41 @@ uint64_t PromptPath::part_bytes(const PfPart& p, int32_t first) const {
                                    (uint64_t) strata::kernels::cpu::expert_layout().max_blob;
 }
 
+int PromptPath::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: failed with "do not fit"
+    for (size_t i = 0; i < stages.size(); ++i) {
+        GpuStage& st = *stages[i];
+        st.sp.set_stage(st.lb, i + 1 < stages.size() ? st.le : -1, i + 1 < stages.size() ? &stages[i + 1]->sp : nullptr);
+        if (i + 1 < stages.size()) st.sp.set_hand_node(strata::core::numa_place_node(stages[i + 1]->dev));
+        const strata::core::OnDevice on(st.dev);
+        void* sb = nullptr;              // this stage's own loan, out of its own cache
+        uint64_t sbb = 0;
+        // `first < 0`: no loan was taken (nothing was lendable), so this stage allocates its own buffers
+        if (i + 1 < pf_parts.size() && pf_parts[i + 1].first >= 0) {
+            sb = st.cache.device_slot(pf_parts[i + 1].first);
+            sbb = part_bytes(pf_parts[i + 1], pf_parts[i + 1].first);
+        }
+        if (share_pool) st.sp.set_cpu_pool(strata::sched::prompt_pool_of(prompt_pool_state, i + 1));   // one stage at a time takes a shared one (prefill.cpp)
+        if (!st.sp.init(st.wt, g, st.ss, srcp, &st.cache, host_res.data(), o.prefill_chunk, (void*) st.stream,
+                        err, sb, sbb)) {
+            err = "layer split, CUDA" + std::to_string(st.dev) + " prompt path: " + err;
+            return err.find("do not fit") != std::string::npos ? 2 : 1;
+        }
+    }
+    if (multi_gpu) sp.set_stage(0, split_at[0], &stages[0]->sp);
+    if (multi_gpu) sp.set_hand_node(strata::core::numa_place_node(stages[0]->dev));
+    if (share_pool) sp.set_cpu_pool(strata::sched::prompt_pool_of(prompt_pool_state, 0));
+    if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes,
+                 o.prefill_head_alias))
+        return err.find("do not fit") != std::string::npos ? 2 : 1;
+    // SAGUARO_P2P_HANDOFF=2: the prompt path's chunks too (2 buffers of a chunk in the reader's VRAM per boundary)
+    if (const char* v = std::getenv("SAGUARO_P2P_HANDOFF"); v != nullptr && std::atoi(v) >= 2 && multi_gpu)
+        for (size_t i = 0; i <= stages.size(); ++i) {
+            const std::string line = (i == 0 ? sp : stages[i - 1]->sp).enable_peer_handoff();
+            if (!line.empty()) std::fprintf(stderr, "saguaro serve: SAGUARO_P2P_HANDOFF: %s\n", line.c_str());
+        }
+    return 0;
+}
+
 int PromptPath::setup() {
     auto res_put = [this](int32_t* dst) -> cudaError_t {
         const cudaError_t e = cudaMemcpy(dst, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
@@ -258,9 +299,9 @@ int PromptPath::setup() {
     // whose cache already filled its reserve, that is the over-subscription the auto sizing avoids - so the
     // chunk is the largest one EVERY participant can lend (a smaller chunk only reads slower)
     if (pf_borrow && d_res != nullptr) {
-        pf_parts.push_back({&xcache, &ss, &sp, -1, 0, multi_gpu ? split_at[0] : g.n_layers, -1, -1, 0, {}, ""});
+        pf_parts.push_back({&xcache, &ss, &sp, -1, 0, multi_gpu ? split_at[0] : g.n_layers, -1, -1, 0, {}, "", {}});
         for (auto& st : stages)
-            pf_parts.push_back({&st->cache, &st->ss, &st->sp, st->dev, st->lb, st->le, -1, -1, 0, {}, ""});
+            pf_parts.push_back({&st->cache, &st->ss, &st->sp, st->dev, st->lb, st->le, -1, -1, 0, {}, "", {}});
         // The two tests plan_lend makes for CUDA0 alone, one participant at a time: a loan must leave the
         // 128-slot floor.  The percentage cap is an AUTO-chunk rule and only the auto scan applies it - an
         // explicit --prefill is the operator's number, and a loan of it only has to fit.  With one participant
@@ -516,7 +557,7 @@ int PromptPath::setup() {
     // Metal: the prompt path's buffers are the Metal window's own (a region of its expert arena, metal/src/engine/window.cpp) - there is
     // no loan of expert-cache slots.  Taking one anyway made short prompts end in `Prefill::relayout` ("a chunk of at most 0": the Metal
     // Prefill has no borrowed layout) and long ones refill "lent" slots through a copy into device allocations the Metal window had given back.
-    for (PfPart& p : pf_parts) { p.first = -1; p.first_now = -1; }
+    for (PfPart& p : pf_parts) { p.first = -1; p.first_now = -1; p.refill_holds.clear(); }
     lend_first = -1;
     borrow = nullptr;
     borrow_bytes = 0;
@@ -565,40 +606,6 @@ int PromptPath::setup() {
     // moved to saguaro_qfn/sched/ - the explicit state struct carries the two locals its [&] captured (the map's
     // section 4); the vector is main()'s prompt_pool above, the reference binds main()'s pool, and the struct's
     // references see every later push_back, as the capture did.
-    auto init_prompt_paths = [&]() -> int {   // 0: ready; 1: failed (err set); 2: failed with "do not fit"
-        for (size_t i = 0; i < stages.size(); ++i) {
-            GpuStage& st = *stages[i];
-            st.sp.set_stage(st.lb, i + 1 < stages.size() ? st.le : -1, i + 1 < stages.size() ? &stages[i + 1]->sp : nullptr);
-            if (i + 1 < stages.size()) st.sp.set_hand_node(strata::core::numa_place_node(stages[i + 1]->dev));
-            const strata::core::OnDevice on(st.dev);
-            void* sb = nullptr;              // this stage's own loan, out of its own cache
-            uint64_t sbb = 0;
-            // `first < 0`: no loan was taken (nothing was lendable), so this stage allocates its own buffers
-            if (i + 1 < pf_parts.size() && pf_parts[i + 1].first >= 0) {
-                sb = st.cache.device_slot(pf_parts[i + 1].first);
-                sbb = part_bytes(pf_parts[i + 1], pf_parts[i + 1].first);
-            }
-            if (share_pool) st.sp.set_cpu_pool(strata::sched::prompt_pool_of(prompt_pool_state, i + 1));   // one stage at a time takes a shared one (prefill.cpp)
-            if (!st.sp.init(st.wt, g, st.ss, srcp, &st.cache, host_res.data(), o.prefill_chunk, (void*) st.stream,
-                            err, sb, sbb)) {
-                err = "layer split, CUDA" + std::to_string(st.dev) + " prompt path: " + err;
-                return err.find("do not fit") != std::string::npos ? 2 : 1;
-            }
-        }
-        if (multi_gpu) sp.set_stage(0, split_at[0], &stages[0]->sp);
-        if (multi_gpu) sp.set_hand_node(strata::core::numa_place_node(stages[0]->dev));
-        if (share_pool) sp.set_cpu_pool(strata::sched::prompt_pool_of(prompt_pool_state, 0));
-        if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes,
-                     o.prefill_head_alias))
-            return err.find("do not fit") != std::string::npos ? 2 : 1;
-        // SAGUARO_P2P_HANDOFF=2: the prompt path's chunks too (2 buffers of a chunk in the reader's VRAM per boundary)
-        if (const char* v = std::getenv("SAGUARO_P2P_HANDOFF"); v != nullptr && std::atoi(v) >= 2 && multi_gpu)
-            for (size_t i = 0; i <= stages.size(); ++i) {
-                const std::string line = (i == 0 ? sp : stages[i - 1]->sp).enable_peer_handoff();
-                if (!line.empty()) std::fprintf(stderr, "saguaro serve: SAGUARO_P2P_HANDOFF: %s\n", line.c_str());
-            }
-        return 0;
-    };
     static constexpr int64_t kStepChunks[] = {6144, 4096, 3072, 2048, 1536, 1024, 512};
     {
         // First by arithmetic: a prompt path without a loan allocates its buffers, so the chunk must leave
@@ -760,19 +767,23 @@ void PromptPath::tr(const char* what, long long a, long long b) const {
 // (split in two halves so a layer split can queue every stage's copies before it waits for any: #340)
 // SAGUARO_REFILL_PARTS=1 (gfx1151's table): a lent slot of a GGUF read in place is refilled from the pieces in the mapping.
 // The default assembles the blob in a staging buffer first (a 4 MB copy on this thread), then copies that.
-static const bool refill_parts = [] { const char* v = std::getenv("SAGUARO_REFILL_PARTS"); return v != nullptr && std::atoi(v) != 0; }();
 bool PromptPath::refill_issue(PfPart& p, std::string& e) {
     tr("refill start", (long long) p.lent.size());
     const strata::core::OnDevice on(p.dev);
     p.sp->kv_keep_invalidate();   // the loan's slots are about to hold experts: the kept prefixes in them are gone
     for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (SAGUARO_REFILL_BLOCKING=1: each)
         strata::core::BlobPart parts[3];
-        const int np = refill_parts && !refill_blocking() ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
+        const int np = refill_parts() && !refill_blocking() ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
         if (np > 0) {   // the GGUF read in place: the tensors' pieces go from the mapping to the slot, no assembled copy
             if (!p.cache->fill_slot_queued_parts(slot, parts, np, e)) return false;
             host_res[(size_t) i] = slot;
             continue;
         }
+        // PLAN-relief-fence-fix-142: the hold is taken BEFORE the latch and kept until this part's
+        // sync_queued has landed the copy (refill_wait).  The blocking knob copies on this thread, but a
+        // relief on ANOTHER thread (a K/V grow's give-way: layer.cpp:1361/1739/1878) can still flip the
+        // offsets and discard under that memcpy, so both shapes are held.
+        p.refill_holds.push_back(srcp->mark_reads_async());
         const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
         const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
         if (b == nullptr || !(refill_blocking() ? p.cache->fill_slot_blocking(slot, b, e, nb)
@@ -786,6 +797,7 @@ bool PromptPath::refill_issue(PfPart& p, std::string& e) {
 bool PromptPath::refill_wait(PfPart& p, std::string& e) {
     const strata::core::OnDevice on(p.dev);
     if (!p.cache->sync_queued(e)) return false;
+    p.refill_holds.clear();   // this part's queued copies have landed: its holds release now
 #if defined(_WIN32)
     // The copies have landed: the file pages touched by the loan need not stay in the working set.
     for (const auto& [i, slot] : p.lent)

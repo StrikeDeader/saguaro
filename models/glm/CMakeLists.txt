@@ -1,9 +1,17 @@
-# models/glm/CMakeLists.txt - the GLM family (glm5-next's engine; PLAN-p7-glm-port-1 unit 1): the ARCH 3
-# declaration (glm_spec.hpp - pure), the Model implementation over today's engine (glm_runtime.cpp) and the
-# registration (register.cpp). The runtime Model and the registration compile into maya (the GLM engine's
-# target - the root CMakeLists adds them there via target_sources, since the Model implementation needs the
-# engine's objects). What is here: the family's two CPU tests (the declaration's arithmetic + the Ledger
-# route), no GPU, no engine.
+# models/glm/CMakeLists.txt - the GLM family (GLM-5.3-Flash) for the model host: its declaration and plan (glm_spec.hpp,
+# glm_pack.hpp - host code, every build) and its Model over the engine (glm_model.cpp - with CUDA or HIP; without them
+# bind() refuses).
+add_library(glm_model STATIC glm_model.cpp register.cpp)
+target_include_directories(glm_model PUBLIC ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
+                           ${PROJECT_SOURCE_DIR}/runtime/mem/include ${PROJECT_SOURCE_DIR}/runtime/exec/include
+                           ${PROJECT_SOURCE_DIR}/runtime/sample/include)
+target_link_libraries(glm_model PRIVATE maya_warnings)
+if(TARGET maya_engine)
+  target_compile_definitions(glm_model PRIVATE SAGUARO_GLM_ENGINE=1)
+  target_include_directories(glm_model PRIVATE ${_maya_gpu_include_directories})
+  target_link_libraries(glm_model PRIVATE maya_engine maya_prefill maya_spec ${_maya_gpu_runtime_target})
+endif()
+
 if(MAYA_BUILD_TESTS)
   # the declaration: the state parts, the caps, the compiled answer_reserve, the KV arithmetic (the engine's
   # kv_row_bytes / lat8_rec_bytes / the pool's rows re-derived), the GGUF geometry (fill_geometry + a fixture
@@ -16,6 +24,11 @@ if(MAYA_BUILD_TESTS)
                            ${PROJECT_SOURCE_DIR}/runtime/exec/include ${PROJECT_SOURCE_DIR}/runtime/sample/include)
   target_link_libraries(glm_spec_test PRIVATE maya_warnings)
   add_test(NAME glm_spec_test COMMAND glm_spec_test)
+
+  # a made-up pack folder read, placed and declared (glm_pack.hpp)
+  add_executable(glm_host_pack_test tests/glm_host_pack_test.cpp)
+  target_link_libraries(glm_host_pack_test PRIVATE glm_model maya_warnings)
+  add_test(NAME glm_host_pack_test COMMAND glm_host_pack_test)
 
   # the Ledger route (src/core/glm_mem_route.hpp): the record/un-record pairing against the Ledger
   # (the owner rows, the per-slot backed bytes, the ambient scope's tag) - no GPU, no engine (the fake

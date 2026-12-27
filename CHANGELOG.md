@@ -11,11 +11,53 @@ behind one server and one web UI, tuned for older multi-GPU hardware (NVIDIA Tur
 AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 
+### Saguaro 1.4.3 (unreleased)
+
+- Ling: when a recorded decode step fails to capture, the step now runs once directly and recorded steps stay off for
+  the run. Before, the stranded capture could make the next step fail too.
+- AMD (HIP): RAM given back to the system now stays given back. Before, a released range could be taken again on
+  reuse; it is now locked until the engine takes it back.
+- Cancelling a picture request now ends its encoding within one block instead of running it to the end, and a chat
+  waiting for its picture no longer holds up other chats.
+- Stopping the model host now ends a prompt read at its next piece, keeping what was read, and an answer at its next
+  step. Before, a read ran to its end first.
+- Qwen: a follow-up turn after an answer that ended on its own stop token, including a tool call, now reuses the
+  reply instead of reading it again. Before, only answers cut at the output limit were remembered.
+- **Glimmer now reads pictures and video.** The setup's default pack includes the picture file and builds the picture
+  reader; each picture takes at most 4,096 tokens, and a video is read as frames (2 a second, at most 600). On a card
+  with no room beside the model, other chats' memory is parked for the encode and given back, or the picture is read
+  on the CPU.
+- Pictures: the same picture sent again is now read from the model host's host-RAM cache (64 pictures, keyed by the
+  pixels and the encoder file) instead of being encoded again. A new picture or a new encoder file still encodes.
+- NemoChonk: a speed switch this card or build cannot run is now turned off at load with a log line naming it.
+  Before, it could stay named on while falling back. Defaults are unchanged.
+- Under the hood only: the NUMA test pins its thread to the node under test; the release gate gains `--only` / `--skip-steps` and removes a hold only when its run created it; the DS4 elastic-pool test pins reservation and tail addresses; the long-context check's needle wording and fresh-server retries are corrected; NemoChonk's speed paths gain an inventory, a card tool and settle tests; and two reviews (the draft-width / stage-2 work and the shared-expert split) record fixes still to make before those speed changes can ship.
+
+### Saguaro 1.4.2 (2026-12-26)
+
+A fix for 1.4.1, nothing else changed:
+
+- **Muse Glimmer and NemoChonk Nano start again.** In 1.4.1 their setup finished, but `./saguaro.sh` then stopped with
+  "the pack is missing (None)". If you were hit by this: update and start Saguaro again. The model does not have to be
+  downloaded or set up again.
+- They also start on a card other than the first (`--gpus 1`); 1.4.1 asked the engine for a card it could not see.
+- `--parallel N` at a start now works for these two models, and a missing model or drafter file is named.
+
+### Saguaro 1.4.1 (2026-12-26)
+
+The code of 1.4.1-rc2. What changed since 1.4.0 is listed in the prerelease sections below. In short:
+
+- **Muse Glimmer and NemoChonk Nano run at a usable speed.** On 4x Tesla T4, one chat: Glimmer 42 tokens/s, NemoChonk
+  (MXFP4) 40. Glimmer is also tested on an RX 9070 XT, a Tesla P40 and an M2 Max. NemoChonk is only fast on Turing
+  cards so far.
+- **Long chats give their memory back** when they go idle, on the Mac and on AMD too.
+- **A long prompt no longer stops the other answers** on an NVIDIA PC with too little RAM for the experts.
+
 ### Saguaro 1.4.1-rc2 (prerelease)
 
 - Mac: with little memory free, a chat nobody is using is saved and gives up its memory while an answer runs, also when
   macOS does not warn, and the model's experts then get back the room they had. Measured on an M2 Max with 32 GB: once
-  long chats were cleared, short answers came back to 87 to 99 % of their speed (1.4.0: about 50 %). While the long chats
+  long chats were cleared, short answers came back to 86 to 99 % of their speed (1.4.0: about 50 %). While the long chats
   stay open, short answers stay slower.
 - Glimmer: when a GPU ran out of memory while a chat grew, the next step could use memory that was already given back.
   The old memory now stays until the new one is there.

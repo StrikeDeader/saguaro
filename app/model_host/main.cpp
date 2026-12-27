@@ -1,4 +1,5 @@
 // app/model_host/main.cpp - `saguaro-model`'s entry: the families this build carries, the part memory it binds.
+#include "families.hpp"
 #include "host_main.hpp"
 
 #include "glimmer/glm_model.hpp"
@@ -27,6 +28,7 @@ int main(int argc, char** argv) {
 #if defined(SAGUARO_QFN_HOST_ENGINE)
     saguaro::model::qfn::set_host_engine(&saguaro::model::qfn::make_host_engine);
 #endif
+    saguaro::app::register_hosted_families();
 #if defined(SAGUARO_HOST_DEVICE) && defined(SAGUARO_HOST_HIP)
     saguaro::app::HostSeat seat;
     seat.make_picker = &make_picker;

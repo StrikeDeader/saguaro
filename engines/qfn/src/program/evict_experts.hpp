@@ -25,6 +25,7 @@
 
 #include "saguaro_qfn/core/expert_cache.hpp"
 #include "saguaro_qfn/core/ram_giveback_policy.hpp"
+#include "saguaro_qfn/core/reader_fence.hpp"   // the AsyncHold of the take-back refill (header-only, std-only)
 #include "saguaro_qfn/core/slot_give_guard.hpp"   // pure (no CUDA): the GiveLoan/GiveRegion types + the crossing check
 #include "saguaro_qfn/core/vmm.hpp"
 
@@ -71,6 +72,11 @@ struct VramPlumbing {
     // The take-back refill's source blob (the engine's srcp->blob_stable): nullptr when the source has no
     // piece for that (layer, expert), and the refill skips it, as take_back did.
     std::function<const uint8_t* (int64_t layer, int64_t expert)> blob_stable;
+    // PLAN-relief-fence-fix-142: the reader fence's async hold for one take-back refill (the engine's
+    // srcp->mark_reads_async).  Acquired BEFORE blob_stable and dropped once plumbing_.synced has landed the
+    // queued cudaMemcpyAsync, so a give-way that flips the source's offsets between the latch and the copy
+    // waits for the DMA instead of discarding under it.  Null (a test, or a source with no RAM tier): no hold.
+    std::function<strata::core::reader_fence::AsyncHold ()> mark_reads;
     // The lowest slot any ACTIVE prompt loan reaches into this cache (-1: none).  A move never lands in a
     // loan (the read's buffers live above it), exactly as give_body's `lend_lo`.
     std::function<int64_t()> loan_lo;

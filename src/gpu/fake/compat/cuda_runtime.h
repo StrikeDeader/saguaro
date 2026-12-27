@@ -62,10 +62,9 @@ enum cudaStreamCaptureMode {
 
 // The device attributes the engines' memory code reads (the Metal compat's numbering: cudaDevAttrIntegrated is 18).
 // The p3-mem-thread-pregrow additions carry the same Metal numbers (ClockRate 13, MultiProcessorCount 16,
-// ComputeCapability 75/76, CanUseHostPointerForRegisteredMem 91); the fake answers 18 and 91 (below), and
-// the rest through device_get_attribute's unsupported path - the fake models no clock, no SM count and no
-// compute capability, and an unsupported answer is the honest one (the Metal compat answers the capability
-// pair the same way: "no answer here").
+// ComputeCapability 75/76, CanUseHostPointerForRegisteredMem 91); the fake answers 18, 75, 76 and 91 (below), and
+// the rest through device_get_attribute's unsupported path - the fake models no clock and no SM count, and an
+// unsupported answer is the honest one (the Metal compat answers the capability pair that way: "no answer here").
 enum cudaDeviceAttr {
     cudaDevAttrClockRate = 13,
     cudaDevAttrMultiProcessorCount = 16,

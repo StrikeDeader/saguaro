@@ -12,8 +12,10 @@
 //
 // The K-quants (Q4_K / Q5_K / Q6_K) take ggml's exact-int path instead: the Q8_K activation
 // quantizer and the generic eight-lane vec_dot row, transcribed op for op from the MoE library's
-// moe.hpp (q8_K_quant / kquant_row_dot), which moe_ggml_test pins bit-exact against ggml-cpu's own
-// rows - so this body is bit-exact with both (the plan's test) on every backend.
+// moe.hpp (q8_K_quant / kquant_row_dot), which moe_ggml_test pins against ggml-cpu's own rows -
+// bit-exact where that library's -march=native build does not fuse a mul into an add, within the
+// test's stated fused-site bound where it does - so this body matches both (the plan's test) on
+// every backend.
 
 #include "quant_body.inc"
 
@@ -138,9 +140,10 @@ NC_DEVICE float mm_dot(const void* Wrow, MmWeight w, const float* xrow, size_t i
 // scale-weighted int products in eight int32 lanes, d * lane added into eight float lanes that run
 // the whole row, the mins' term (Q4_K / Q5_K: dmin * the Q8_K bsums weighted by the 6-bit mins)
 // subtracted from the row's sum a block at a time, and the lanes added in at the end.  moe.hpp's
-// kquant_row_dot transcribed op for op (the same int lanes, the same f32 order - bit-exact with
-// ggml-cpu's rows, moe_ggml_test), over the Q8_K codes and scales nc_q8_K_quant_row's.  The lanes
-// are why this is a whole-row function and not mm_dot's per-element shape.
+// kquant_row_dot transcribed op for op (the same int lanes, the same f32 order - ggml-cpu's rows'
+// order; bit-exact with them where their -march=native build does not fuse a mul into an add, within
+// moe_ggml_test's stated bound where it does), over the Q8_K codes and scales nc_q8_K_quant_row's.  The
+// lanes are why this is a whole-row function and not mm_dot's per-element shape.
 NC_DEVICE float mm_kquant_row_dot(MmWeight w, const uint8_t* row, size_t in, const int8_t* ac, const float* ad) {
     float sums[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     float sumf = 0;

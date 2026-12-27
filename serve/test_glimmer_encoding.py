@@ -319,6 +319,82 @@ class Parser(unittest.TestCase):
                 with self.subTest(said=said, step=step):
                     self.assertEqual([c[0] for c in self.feed(text, step)[2]], [want])
 
+    def feed_tools(self, text, step, tools, stream_tools=True):
+        p, events = OutputParser(thinking=True, tools=tools, stream_tools=stream_tools, glimmer=True), []
+        for i in range(0, len(text), step):
+            events += p.feed(text[i:i + step])
+        events += p.finish()
+        return ("".join(e.text for e in events if e.kind == "reasoning"),
+                "".join(e.text for e in events if e.kind == "content"),
+                [(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"])
+
+    def test_a_doubled_namespace_name(self):
+        # (a namespaced tool called by namespace + name is offered as written; a doubled or stray prefix
+        #  resolves only when the part after the last dot is one offered tool's leaf - never between two)
+        PC, IC, CC = "<" + "/atem:parameter>", "<" + "/atem:invoke>", "<" + "/atem:function_calls>"
+        READ = [{"type": "function", "function": {
+            "name": "read", "description": "Read a file.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}]
+        SHOP = {"type": "namespace", "name": "shop", "description": "Shop tools.",
+                "tools": [{"function": {"name": "light", "description": "Shop light.",
+                                        "parameters": {"type": "object",
+                                                       "properties": {"room": {"type": "string"}}}}}]}
+        FILES = {"type": "namespace", "name": "files", "description": "File tools.",
+                 "tools": [{"function": {"name": "read", "description": "Read a file in files.",
+                                         "parameters": {"type": "object",
+                                                        "properties": {"path": {"type": "string"}}}}}]}
+        param = {"light": ("room", "kitchen"), "read": ("path", "x"), "extra": ("room", "kitchen")}
+
+        def text_for(said):
+            k, v = param[said.rpartition(".")[2]]
+            return ("<|start|>assistant to=" + said + "<|message|><atem:function_calls>\n"
+                    "<atem:invoke name=\"" + said + "\">\n<atem:parameter name=\"" + k + "\">" + v + PC + "\n"
+                    + IC + "\n" + CC + "<|eot|>")
+
+        for tools, said, want in (
+                ([NS] + READ, "home.light", "home.light"),
+                ([NS] + READ, "home.home.light", "home.light"),
+                ([NS] + READ, "x.light", "home.light"),
+                ([NS] + READ, "read", "read"),
+                ([NS] + READ, "read.read", "read"),
+                ([NS] + READ, "other.read", "read"),
+                ([NS] + READ, "light", "light"),
+                ([NS] + READ, "home.light.extra", "home.light.extra"),
+                ([NS, SHOP] + READ, "x.light", "x.light"),
+                ([NS, SHOP] + READ, "home.light", "home.light"),
+                (READ + [FILES], "x.read", "x.read"),
+                (READ + [FILES], "read.read", "read.read"),
+                (READ + [FILES], "files.read", "files.read")):
+            for step in (1, 7, 1000):
+                with self.subTest(said=said, step=step):
+                    k, v = param[said.rpartition(".")[2]]
+                    self.assertEqual(self.feed_tools(text_for(said), step, tools)[2], [(want, {k: v})])
+        # non-streamed: one feed, no streamed tool events
+        self.assertEqual(self.feed_tools(text_for("home.home.light"), 1000, [NS] + READ,
+                                         stream_tools=False)[2], [("home.light", {"room": "kitchen"})])
+        # split at every two-piece cut of a doubled namespaced name
+        text = text_for("home.home.light")
+        for cut in range(len(text) + 1):
+            with self.subTest(cut=cut):
+                p = OutputParser(thinking=True, tools=[NS] + READ, stream_tools=True, glimmer=True)
+                events = p.feed(text[:cut]) + p.feed(text[cut:]) + p.finish()
+                self.assertEqual([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+                                 [("home.light", {"room": "kitchen"})])
+
+    def test_two_doubled_calls_in_one_answer(self):
+        PC, IC, CC = "<" + "/atem:parameter>", "<" + "/atem:invoke>", "<" + "/atem:function_calls>"
+        READ = [{"type": "function", "function": {
+            "name": "read", "description": "Read a file.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}]
+        text = ("<|start|>assistant to=read.read<|message|><atem:function_calls>\n"
+                "<atem:invoke name=\"read.read\">\n<atem:parameter name=\"path\">a" + PC + "\n" + IC + "\n" + CC + "<|eom|>"
+                "<|start|>assistant to=home.home.light<|message|><atem:function_calls>\n"
+                "<atem:invoke name=\"home.home.light\">\n<atem:parameter name=\"room\">k" + PC + "\n" + IC + "\n" + CC + "<|eot|>")
+        for step in (1, 7, 1000):
+            with self.subTest(step=step):
+                self.assertEqual(self.feed_tools(text, step, [NS] + READ)[2],
+                                 [("read", {"path": "a"}), ("home.light", {"room": "k"})])
+
     def test_a_call_cut_off_by_max_tokens(self):
         # (the answer cut inside a streamed call: the pieces a client has are the call's, closed by OutputParser's
         # finish the way it ends any model's - the final event carries no parsed arguments: OutputParser's own way)

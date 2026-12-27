@@ -1,34 +1,41 @@
-// models/ds4/register.cpp - the DS4 family's registration (ARCH 3: "models/<family>/register.cpp";
-// PLAN-p7-ds4-port-1 unit 1). The family registers with its describe() and factory; nothing in the
-// engine path calls the registry yet - the old path (ds4_main.cpp's loops) stays the default until
-// units 2-3 and the card gates (the plan's "behind the existing engine path").
-#include "saguaro/model/model.hpp"
+// models/ds4/register.cpp - the DS4 family's registration: register_ds4(), the explicit call the model host's entry
+// makes (app/model_host/main.cpp, as for the other families). describe_host() needs no engine, so every build plans;
+// a build without the engine's objects (SAGUARO_HOST_DS4 unset) refuses to bind by name. maya-ds4 compiles the engine
+// form too, so the seat is built wherever the engine is; its own path never calls it.
+#include "ds4/ds4_model_host.hpp"
+#include "ds4/ds4_pack.hpp"
 
+#if defined(SAGUARO_HOST_DS4)
 #include "ds4/ds4_runtime.hpp"
-#include "ds4/ds4_spec.hpp"
+#endif
 
+namespace saguaro::model::ds4 {
+
+#if !defined(SAGUARO_HOST_DS4)
 namespace {
+class Refusing final : public Model {
+public:
+    Status bind(const BindInput&) override { return Status::fail(kWhy); }
+    Status prefill(const SeqView&, std::span<const int32_t>, ReadCtx&) override { return Status::fail(kWhy); }
+    Status decode(const Step&, StepOut&) override { return Status::fail(kWhy); }
 
-saguaro::model::ModelSpec describe_ds4(const saguaro::model::ModelConfig& cfg) {
-    // The spec from the pack's text geometry (models/ds4/ds4_spec.hpp). The pack's sizing - the
-    // experts' and the weights' bytes from the tensors, the rings' from the engine's layout - is unit
-    // 2's --describe/--plan; until then the unsized fields carry 0 and describe() says so in the JSON.
-    std::string err;
-    saguaro::model::ds4::Geometry g = saguaro::model::ds4::geometry_from_ds4_txt(cfg.pack, err);
-    if (!err.empty()) {
-        // describe() is total (ARCH 3: pure, no failure path of its own): the empty geometry declares
-        // the shape with zeros; the CLI (unit 2) names the err.
-    }
-    return saguaro::model::ds4::describe(g);
-}
-
-std::unique_ptr<saguaro::model::Model> factory_ds4(const saguaro::model::ModelConfig& cfg) {
-    return std::make_unique<saguaro::model::ds4::Ds4Model>(cfg);
-}
-
-// The registrar runs at binary start (the object is linked into maya-ds4 by the root CMakeLists).
-const struct Registrar {
-    Registrar() { saguaro::model::register_family("ds4", &describe_ds4, &factory_ds4); }
-} registrar;
-
+private:
+    static constexpr const char* kWhy =
+        "ds4: this saguaro-model is built without the DeepSeek-V4.1 engine (cmake -DSAGUARO_HOST_DS4=ON); "
+        "saguaro-ds4 serves it";
+};
 }  // namespace
+#endif
+
+std::unique_ptr<Model> make_model(const ModelConfig& cfg) {
+#if defined(SAGUARO_HOST_DS4)
+    return std::make_unique<Ds4Model>(cfg);
+#else
+    (void) cfg;
+    return std::make_unique<Refusing>();
+#endif
+}
+
+void register_ds4() { register_family("ds4", &describe_host, &make_model); }
+
+}  // namespace saguaro::model::ds4
