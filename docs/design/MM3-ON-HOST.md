@@ -55,7 +55,7 @@ Settings read from the environment until the host has keys for them: `SAGUARO_MM
    NemoChonk also holds experts in RAM and does not answer `expert_ram()` yet.
 2. **A family's own settings** (chunk, staging, profile): `ModelConfig` has no place for them.
 3. **`describe()` is not told whether the plan runs a window.** So the gather slots (below) are booked for any context past 32K
-   (277 MiB a card at 262K). `bind()` sees the plan: without a window they are not allocated and their room holds experts instead.
+   (276 MiB a card at 262K). `bind()` sees the plan: without a window they are not allocated and their room holds experts instead.
    The plan's own expert count does not show those. Wanted: the window in `ModelConfig` before `describe()`.
 4. **Per-chat slots.** A lone chat's next step may land in another sequence slot after a neighbour leaves; harmless, but it
    drops the graphs.
