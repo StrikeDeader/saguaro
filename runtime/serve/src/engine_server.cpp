@@ -69,7 +69,8 @@ sample::Params params_from(const wire::Kv& kv, std::vector<int32_t>* stop) {
         if (k == "temperature" && x > 0) p.temperature = (float) x, p.greedy = false;
         else if (k == "top_p") p.top_p = (float) x;
         else if (k == "top_k") p.top_k = (int) x;
-        else if (k == "min_p") p.min_p = (float) x;
+        else if (k == "min_p") p.min_p = (float) std::clamp(x, 0.0, 1.0);   // QFN's parse clamps it to 0..1
+                                                          // (admission_parse.hpp:282): above 1 keeps the head alone there
         else if (k == "penalty_repeat") p.penalty_repeat = (float) x;
         else if (k == "penalty_freq") p.penalty_freq = (float) x;
         else if (k == "penalty_present") p.penalty_present = (float) x;

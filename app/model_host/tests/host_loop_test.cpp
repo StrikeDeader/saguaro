@@ -9,7 +9,7 @@
 // repeats; stop / length; a bad prompt fails alone; logprobs (host-logprobs-142): every written token's row -
 // the known logits' own log-softmax, penalties over the cell's window, drafted tokens, the k's clamp, a stop
 // token, and none at all when the request does not ask; the wire's sampling table's defaults as QFN's request
-// path reads them (an absent top_p is 1.0, not the Params struct's 0.95).
+// path reads them (an absent top_p is 1.0, not the Params struct's 0.95; min_p clamps to 0..1).
 #include "../host_plan.hpp"
 #include "saguaro/conv/root.hpp"
 #include "saguaro/conv/store.hpp"
@@ -3135,7 +3135,8 @@ void giveway_table_cases(bool device) {
 
 // The wire's sampling table as QFN's request path reads it (engines/qfn's admission_parse.hpp adm_parse:221-287):
 // an absent top_p is 1.0 - the cut off - not the Params struct's 0.95 (a request that names no top_p sampled the
-// whole top_k list on saguaro-qfn and would answer differently here).
+// whole top_k list on saguaro-qfn and would answer differently here); min_p clamps to 0..1 (adm_parse's
+// std::clamp).
 void sampling_parse_case() {
     g_seat = "sampling parse";
     auto ival = [](int64_t i) { wire::Value v; v.t = wire::Value::T::Int; v.i = i; return v; };
@@ -3166,6 +3167,16 @@ void sampling_parse_case() {
     {
         wire::Kv kv{{"temperature", dval(0.0)}};
         CHECK(sample::greedy_request(serve::params_from(kv, nullptr)));
+    }
+    // min_p clamps to 0..1 (admission_parse.hpp:282): above 1 keeps the head alone on saguaro-qfn (clamped to 1),
+    // below 0 is off (clamped to 0) - never the raw value (a min_p above 1 there sampled on, here would keep one).
+    {
+        wire::Kv kv{{"min_p", dval(5.0)}};
+        CHECK(serve::params_from(kv, nullptr).min_p == 1.0f);
+    }
+    {
+        wire::Kv kv{{"min_p", dval(-1.0)}};
+        CHECK(serve::params_from(kv, nullptr).min_p == 0.0f);
     }
     // The stop ids: comma-joined, as serve/model_host.py's _sampling_kv writes them.
     {
