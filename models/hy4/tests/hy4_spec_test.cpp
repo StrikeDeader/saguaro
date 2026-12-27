@@ -199,6 +199,17 @@ int main() {
     CHECK(s.experts[0].bytes_per_expert == 3 * 557056 / 8 + 768);
     CHECK(s.placement && s.placement->devices.size() == 1 && s.placement->logits_dev == -1);
     CHECK(s.placement->devices[0].cache_slots == 24 && s.placement->devices[0].cache_slot_bytes == 3 * 557056 / 8 + 768);
+    CHECK(s.placement->devices[0].work_bytes > (160ull << 20));
+
+    // ---- the GGUF's header says the same; a small context has small rings
+    sm::ModelConfig gc = cfg;
+    gc.pack = (dir / "tiny.gguf").string();
+    CHECK(same(s, hf::describe_config(gc)));
+    sm::ModelConfig small = cfg;
+    small.max_context = 1000;   // (rounded up to whole groups: 1008)
+    CHECK(hf::describe_config(small).state[2].fixed_bytes == 2 * ((1008 * 1152 + 255) / 256 * 256) + 2 * 1008 * 1024);
+
+    // ---- the plan's figures
     {   // the card's buffers: the engine's sum (a number of its old in-class one), the first request's, 128 staging slots
         hf::Geometry geo;
         std::string err;
@@ -224,14 +235,6 @@ int main() {
         // the pinned host memory: h_x, h_eg (one byte), h_valid + h_pos, h_ids + h_w, h_lat + h_cpu, the bounce, the maps
         CHECK(s.placement->devices[0].host_bytes == 1024 * (4 * 2 * 256 + 1 + 16 + 128 + 2 * 4 * 256) + 128 * slot + 64);
     }
-
-    // ---- the GGUF's header says the same; a small context has small rings
-    sm::ModelConfig gc = cfg;
-    gc.pack = (dir / "tiny.gguf").string();
-    CHECK(same(s, hf::describe_config(gc)));
-    sm::ModelConfig small = cfg;
-    small.max_context = 1000;   // (rounded up to whole groups: 1008)
-    CHECK(hf::describe_config(small).state[2].fixed_bytes == 2 * ((1008 * 1152 + 255) / 256 * 256) + 2 * 1008 * 1024);
 
     // ---- what is not there yet, by name
     sm::ModelConfig two = cfg;
