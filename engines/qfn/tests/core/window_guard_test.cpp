@@ -118,6 +118,28 @@ int main() {
         check(gone.load() == 1 && kept_list(4).n.load() == 0, "the first quiet launch does");
         device_gate().store(false);
     }
+    {   // saguaro-qfn: the rule for one thread's scope only
+        static std::atomic<int> gone{0};
+        auto back = [](void*) { return ++gone, 0; };
+        WindowMark a;
+        a.begin(5);
+        bool in = false, after = true, kept = false;
+        std::thread([&] {
+            {
+                const GateHere outer;
+                { const GateHere inner; }
+                in = beside_windows(5);
+                if (in) keep_for_later(5, back, nullptr);
+                kept = gone.load() == 0;
+            }
+            after = beside_windows(5);
+        }).join();
+        check(in && kept, "a read's thread in the scope keeps what it lets go");
+        check(!after && !beside_windows(5), "outside it, and on other threads, nothing changes");
+        a.end();
+        a.begin(5), a.end();
+        check(gone.load() == 1, "given back before the next window");
+    }
     std::printf("%s\n", fails == 0 ? "window_guard_test: all passed" : "window_guard_test: FAILED");
     return fails != 0;
 }

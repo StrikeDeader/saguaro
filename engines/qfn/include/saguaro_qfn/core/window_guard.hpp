@@ -81,6 +81,18 @@ inline std::atomic<bool>& device_gate() {
     static std::atomic<bool> on{false};
     return on;
 }
+/// The same rule for one thread's scope, in either engine (the drafter's graphs, dropped on a prompt read's thread).
+inline int& gate_here() {
+    thread_local int depth = 0;
+    return depth;
+}
+struct GateHere {
+    GateHere() { ++gate_here(); }
+    ~GateHere() { --gate_here(); }
+    GateHere(const GateHere&) = delete;
+    GateHere& operator=(const GateHere&) = delete;
+};
+inline bool gate_on() { return device_gate().load(std::memory_order_acquire) || gate_here() > 0; }
 /// The blocking call under way, for the watchdog (the newest one: threads share the place).
 inline std::atomic<const char*>& blocking_call() {
     static std::atomic<const char*> at{nullptr};
@@ -100,7 +112,7 @@ struct ReadMark {
     ~ReadMark() { --reads_up(); }
 };
 inline bool beside_windows(int dev) {
-    return device_gate().load(std::memory_order_acquire) && quiet_depth(dev) == 0 && (off_window_server() || windows_in_flight(dev) > 0);
+    return gate_on() && quiet_depth(dev) == 0 && (off_window_server() || windows_in_flight(dev) > 0);
 }
 
 /// Graphs and memory let go beside a window: given back by the serving thread, before the next window of a card that has

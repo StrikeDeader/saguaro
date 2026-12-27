@@ -2302,6 +2302,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     return strata::core::model_step().mtp_prefill(&st_, next_tokens, n, cell0, err);
 #endif
     const OnDevice on_device(device_);
+    const strata::core::GateHere gate;   // (on a read's thread: its captures and frees wait for the gap between two windows)
     const Clock::time_point t0 = Clock::now();
     const int64_t HCN = g_->hc * g_->n_embd;
     // cells the window can never reach again need no K/V
@@ -2480,6 +2481,7 @@ bool MtpDrafter::host_backed_grow(int64_t end_cell, std::string& err) {
 // stamp it takes) rebuilds them at the current bases.
 void MtpDrafter::drop_host_graphs() {
     const OnDevice on_device(device_);
+    const strata::core::GateHere gate;   // (a destroy beside a decode window holds the driver's lock until the window ends)
     (void) cudaStreamSynchronize(cs_);
     (void) cudaGetLastError();
     for (int t = 0; t < 9; ++t) {

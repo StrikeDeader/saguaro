@@ -19,7 +19,7 @@ inline cudaError_t graph_instantiate(cudaGraphExec_t* e, cudaGraph_t g, unsigned
 // happen now is done by another thread in the gap between two windows.
 inline int gate_dev() {
     int dev = 0;
-    if (!device_gate().load(std::memory_order_acquire)) return -1;
+    if (!gate_on()) return -1;
     if (cudaGetDevice(&dev) != cudaSuccess) return (void) cudaGetLastError(), -1;
     return dev;
 }
@@ -55,6 +55,6 @@ inline cudaError_t gated_free(void* p) {
 #undef cudaGraphExecDestroy
 #define cudaGraphExecDestroy(g) strata::core::raw_wait::gated_destroy(g)
 #define cudaDeviceSynchronize() ([&] { SAGUARO_GUARD_WAIT("cudaDeviceSynchronize"); return strata::core::raw_wait::device_synchronize(); }())
-#define cudaFree(p) ([&](void* q_) { if (!strata::core::device_gate().load()) SAGUARO_GUARD_WAIT("cudaFree"); return strata::core::raw_wait::gated_free(q_); }((void*) (p)))
+#define cudaFree(p) ([&](void* q_) { if (!strata::core::gate_on()) SAGUARO_GUARD_WAIT("cudaFree"); return strata::core::raw_wait::gated_free(q_); }((void*) (p)))
 #define cudaFreeHost(p) ([&](void* q_) { return strata::core::raw_wait::in_the_gap("cudaFreeHost", [&] { SAGUARO_GUARD_WAIT("cudaFreeHost"); return strata::core::raw_wait::free_host(q_); }); }((void*) (p)))
 #define cudaHostUnregister(p) ([&](void* q_) { return strata::core::raw_wait::in_the_gap("cudaHostUnregister", [&] { SAGUARO_GUARD_WAIT("cudaHostUnregister"); return strata::core::raw_wait::host_unregister(q_); }); }((void*) (p)))
