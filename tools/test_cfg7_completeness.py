@@ -329,6 +329,7 @@ KEY_PINS = {
         "vision_exe": X(VISION_EXE),         #  (gl-pictures-141: Glimmer's tower drives the external vision program)
     },
     "serve/qfn_host.py": {                    # (a saguaro-qfn config read for the model host: the same keys)
+        "family": X(IDENTITY),
         "backend": K("backend"),
         "env": X(ENV_MECH),
         "exe": X(VISION_EXE),

@@ -124,6 +124,27 @@ def cards(cfg: dict) -> list:
     return [int(str(x)) for x in items if str(x).strip()] or [0]
 
 
+def engine_cards(cfg: dict) -> list | None:
+    """The cards' numbers in the order the engine takes them, chosen as for saguaro-qfn (qfn_engine.child_env): the faster
+    card last, AMD's numbering, and where the config names none the card that can run.  None: the runtime's own order."""
+    from serve import qfn_engine as QE
+    hip = cfg.get("backend") == "hip"
+    if chosen := QE.hip_visible(cfg) if hip else QE.ordered_gpus(cfg):
+        return chosen
+    if hip and not (os.environ | (cfg.get("env") or {})).get("HIP_VISIBLE_DEVICES"):
+        if auto := QE.child_env(cfg).get("HIP_VISIBLE_DEVICES"):
+            return [int(i) for i in auto.split(",")]
+    return None
+
+
+def nice(cfg: dict, env: dict) -> int:
+    """The host's nice value for a Qwen config: a desktop on built-in Radeon graphics keeps its share of the CPU."""
+    if cfg.get("family") != "qfn":
+        return 0
+    from serve.qfn_engine import engine_nice
+    return engine_nice(env)
+
+
 def options(args: list) -> dict:
     """--name -> its value (True: none)."""
     out, i = {}, 0
@@ -192,9 +213,10 @@ def to_host(cfg: dict, args: list, folder) -> dict:
     if not isinstance(load.get("--native"), str):
         raise ValueError("the config's args have no --native: the model host reads the GGUF")
     out = {k: v for k, v in cfg.items() if k not in ("args", "user_args", "arch", "vision", "layer_split")}
-    gpus = cards(cfg)
-    out.update(engine="model-host", exe=host_exe(cfg), family="qfn", pack=load["--native"], gpu=gpus,
-               devices=list(range(len(gpus))))
+    out.update(engine="model-host", exe=host_exe(cfg), family="qfn", pack=load["--native"],
+               devices=list(range(len(cards(cfg)))))
+    if chosen := engine_cards(cfg):
+        out["gpu"] = chosen
     ctx = _whole(rest, "--max-context")
     if ctx:
         out["max_context"] = ctx

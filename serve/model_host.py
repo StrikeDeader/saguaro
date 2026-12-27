@@ -270,15 +270,16 @@ class ModelHostEngine:
     QUIT_S = 15.0          # the stop's grace for quit, then for SIGTERM (QFN's close: SAGUARO_SHUTDOWN_S, 15 s)
 
     def __init__(self, cfg: dict, stop_ids=(), log_path=None, env=None, died=RuntimeError, overflow=ValueError,
-                 turn_token=None, root_token=None, tls=None, started=None):
+                 turn_token=None, root_token=None, tls=None, started=None, nice=0):
         """`died` / `overflow`: the server's EngineDied / ContextOverflow (serve/server.py passes its own; the request
         path catches them by name, as QFN's driver's deaths are re-cast there - _as_death).  `turn_token`: the
         tokenizer's turn-start id (<|im_start|>): the host keeps a read's reply-start checkpoint before the prompt's
         last one (QFN's held_prefix).  `root_token`: the turn-start id a prompt's shared opening is found by, for a
         family whose template has no <|im_start|>.  `tls`: the per-request state (last, reused, ...) of the engine
         this one is a copy in (serve/host_copies.py).  `started(self)`: called at each start, once the process is
-        there and before its load."""
+        there and before its load.  `nice`: Linux, the host's own nice value."""
         self.args = host_args(cfg)
+        self.nice = nice
         if isinstance(turn_token, int) and turn_token >= 0:
             self.args += ["--turn-token", str(turn_token)]
         if isinstance(root_token, int) and root_token >= 0:
@@ -298,7 +299,8 @@ class ModelHostEngine:
         log = open(self.log_path, "ab") if self.log_path else subprocess.DEVNULL
         try:
             self.proc = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
-                                         env=self.env, bufsize=0)
+                                         env=self.env, bufsize=0,
+                                         **({"preexec_fn": lambda: os.nice(self.nice) and None} if self.nice else {}))
         finally:
             if log is not subprocess.DEVNULL:
                 log.close()                            # (the child holds its own copy)

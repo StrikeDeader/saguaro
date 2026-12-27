@@ -4085,6 +4085,9 @@ def child_env(cfg: dict) -> dict:
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+    if cfg.get("backend") == "hip" and model_host.is_model_host(cfg):   # (#654: folders that are gone crash the HIP runtime)
+        from serve import qfn_engine as QE
+        QE.hip_env_guard(env, cfg)
     return env
 
 
@@ -13500,7 +13503,9 @@ def main() -> int:
                 engine = host_copies.HostCopies(cfg, stop_ids, gpus=gpu_list(cfg), env_of=child_env, expired=WaitExpired,
                                                 here=host_copies.cards_here(cfg, gpu_list(cfg)), **host_kw)
             else:
-                engine = model_host.ModelHostEngine(cfg, stop_ids, log_path=cfg.get("log"), env=child_env(cfg), **host_kw)
+                env = child_env(cfg)
+                engine = model_host.ModelHostEngine(cfg, stop_ids, log_path=cfg.get("log"), env=env, nice=qfn_host.nice(cfg, env),
+                                                    **host_kw)
                 if cfg.get("session_dir"):              # (chats a start with "copies" saved)
                     host_copies.adopt_strays(cfg["session_dir"], [(None, engine)])
             print(f"[saguaro] model host: {engine.family} ({engine.info.get('model')}), "

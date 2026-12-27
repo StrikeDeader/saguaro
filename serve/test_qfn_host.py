@@ -11,7 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from serve import model_host, qfn_host  # noqa: E402
+from serve import model_host, qfn_host, server  # noqa: E402
 from serve.families import qwen4  # noqa: E402
 
 ARGS = ["--pack", "/m/pack", "--native", "/m/q-00001-of-00002.gguf", "--expert-cache", "auto", "--spec", "3", "--spec-min-p", "0.5",
@@ -133,6 +133,33 @@ class QfnHost(unittest.TestCase):
     def test_the_cards(self):
         for gpu, split, want in ((2, "auto", [2]), ("0,2", "auto", [0, 2]), ([1, 3], "9", [1, 3]), (None, "9,18", [0, 1, 2]), (None, None, [0])):
             self.assertEqual(qfn_host.cards({"gpu": gpu, "layer_split": split}), want)
+
+
+    def test_the_engine_s_cards_are_saguaro_qfn_s_choice(self):
+        from serve import qfn_engine as QE
+        with mock.patch.object(QE, "gpu_speed_scores", return_value={0: 9.0, 1: 5.0}), \
+                mock.patch.object(QE, "gpu_vram_mib", return_value={0: 16000, 1: 16000}):
+            out, _ = self.convert(config(args=[], gpu=[0, 1], layer_split="auto"))
+            self.assertEqual((out["gpu"], out["devices"]), ([1, 0], [0, 1]))          # (the faster card last)
+            out, _ = self.convert(config(args=[], gpu=[0, 1], layer_split="auto", gpu_order="as_given"))
+            self.assertEqual(out["gpu"], [0, 1])
+        out, _ = self.convert(config(gpu=0, layer_split=None, backend="hip", hip_ordinal=1))
+        self.assertEqual((out["gpu"], out["devices"]), ([1], [0]))
+        clean = {k: v for k, v in os.environ.items() if not k.endswith("_VISIBLE_DEVICES")}
+        with mock.patch.dict(os.environ, clean, clear=True), mock.patch.object(QE, "hip_auto_devices", return_value=[1]):
+            out, _ = self.convert(config(gpu=None, layer_split=None, backend="hip"))
+            self.assertEqual((out["gpu"], out["devices"]), ([1], [0]))                # (HIP's device 0 cannot run)
+        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "2"}):
+            out, _ = self.convert(config(gpu=None, layer_split=None))
+            self.assertIsNone(out.get("gpu"))                                         # (the shell's card stands)
+            self.assertEqual(server.child_env(out)["CUDA_VISIBLE_DEVICES"], "2")
+
+    def test_amd_folders_that_are_gone_stay_out_of_the_host_s_environment(self):
+        with mock.patch.dict(os.environ, {"HIP_PATH": "/no/such/rocm"}):
+            out, _ = self.convert(config(gpu=0, layer_split=None, backend="hip"))
+            self.assertNotIn("HIP_PATH", server.child_env(out))
+        self.assertEqual([qfn_host.nice(c, {"SAGUARO_ENGINE_NICE": "5"}) for c in (out, {"family": "glimmer"})],
+                         [5 if sys.platform.startswith("linux") else 0, 0])
 
 
 class Tok:
