@@ -741,8 +741,12 @@ void cases(bool device) {
     }
     // steps under way at once: every chat's tokens as alone, joins, a stop and a read beside them, a step that fails
     for (const int lanes : {2, 3})
-        for (const bool slow : {false, true}) {
-            auto rig = [&](int rows) { return std::make_unique<Rig>(device, rows, 3, 8, 64, "", 7, -1, toy::kContext, nullptr, 2048, nullptr, lanes); };
+        for (const int how : {0, 1, 2, 3}) {   // 2: a chat keeps its lane
+            const bool slow = how & 1;
+            auto rig = [&](int rows) {
+                return std::make_unique<Rig>(device, rows, 3, 8, 64, "", 7, -1, toy::kContext, nullptr, 2048,
+                                             [&](conv::StoreConfig&, sched::HostConfig& hc) { hc.keep_lanes = (how & 2) != 0; }, lanes);
+            };
             auto of = [&](Rig& r) -> LanedModel& { return static_cast<LanedModel&>(*r.model); };
             auto a = rig(5);
             of(*a).slow = slow;
