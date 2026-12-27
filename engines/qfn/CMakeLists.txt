@@ -2574,6 +2574,9 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(qfn_lookup_test ../../models/qfn/tests/qfn_lookup_test.cpp)   # the model host's copied drafts
   target_link_libraries(qfn_lookup_test PRIVATE strata_spec)
   add_test(NAME qfn_lookup_test COMMAND qfn_lookup_test)
+  add_executable(qfn_faults_test ../../models/qfn/tests/qfn_faults_test.cpp)   # ... and who pays for a failure
+  target_link_libraries(qfn_faults_test PRIVATE strata_spec)
+  add_test(NAME qfn_faults_test COMMAND qfn_faults_test)
   add_executable(spec_start_test src/spec/spec_start_test.cpp)
   target_include_directories(spec_start_test PRIVATE include)
   add_test(NAME spec_start_test COMMAND spec_start_test)

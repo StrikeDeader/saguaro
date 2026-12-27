@@ -187,7 +187,7 @@ public:
     bool landed(int lane) override { const strata::core::OnDevice on_main(main_); return pipe_.landed(lane); }
     bool finish(int lane, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.finish(lane, err); }
     bool keep(int lane, std::span<const int> cells, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.keep(lane, cells, err); }
-    bool settle(uint64_t conv, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.settle(conv, err) && (!drafts_ || drafts_->idle(err)); }
+    bool settle(uint64_t conv, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.settle(conv, err) && (!drafts_ || drafts_->idle(conv, err)); }
     void on_host() {
         host_thread_ = std::this_thread::get_id();   // the VRAM relief answers this thread
         strata::core::set_window_server();   // another thread's whole-device wait takes the gap between two windows
@@ -275,8 +275,7 @@ public:
             const std::vector<strata::core::SessionState*> sx(out.stages.begin(), out.stages.end());
             const std::string who = "conversation " + std::to_string(row.conv);
             (void) pipe_.drain();   // (the move waits for the cards; a window may need this thread)
-            const strata::core::QsaState* draft = drafts_ ? drafts_->kv(out.seat, row, err) : nullptr;
-            if (drafts_ && draft == nullptr) return false;
+            const strata::core::QsaState* draft = drafts_ ? drafts_->kv(out.seat, row) : nullptr;   // (none: its drafter failed)
             std::vector<int32_t> thw;
             if (seats_.pictures(out) > 0) (void) seats_.positions(out, row.pos, thw);
             if (!strata::conv::yarn_move(ys, sx, draft, row.pos, nullptr, who.c_str(), err, thw.empty() ? nullptr : thw.data())) return false;
@@ -508,11 +507,7 @@ private:
             (void) pipe_.turn();
         };
         pipe_.kept = [this](const SeqView& row, int seat, std::span<const int32_t> tokens) {
-            if (!draft_err_.empty()) return;
-            if (!drafts_->window_ran(seat, row, pipe_.residuals(seat), tokens, pipe_.copies(), draft_err_)) {
-                if (draft_err_.empty()) draft_err_ = "the drafter's window";
-                std::fprintf(stderr, "[host] QFN: %s: no drafts from here on\n", draft_err_.c_str());
-            }
+            drafts_->window_ran(seat, row, pipe_.residuals(seat), tokens, pipe_.copies());
         };
         return true;
     }
@@ -535,8 +530,9 @@ private:
         if (drafts_) {
             r.window_rows = [this](int seat) { return pipe_.residuals(seat); };
             r.on_rows = [this](const RowState& at, const SeqView& row, const float* rows, std::span<const int32_t> tokens, int64_t pos,
-                               int32_t next, int64_t total, strata::prefill::Prefill* sp, std::string& e) {
-                return !draft_err_.empty() || drafts_->prompt_rows(at.seat, row, rows, tokens, pos, next, total, sp, e);
+                               int32_t next, int64_t total, strata::prefill::Prefill* sp, std::string&) {
+                drafts_->prompt_rows(at.seat, row, rows, tokens, pos, next, total, sp);
+                return true;   // (a drafter that fails costs its chat the drafts, not the read)
             };
         }
         r.land_steps = [this](std::string& e) { return land_steps(e); };
@@ -683,7 +679,6 @@ private:
     std::unique_ptr<SeatDrafts> drafts_;   // before the seats it reads go
     std::unique_ptr<ReadPath> read_;   // after what its hooks use
     const std::atomic<bool>* stop_ = nullptr;
-    std::string draft_err_;            // set: the drafter failed, its rows are kept no more
     int main_ = 0;                     // the engine's first card: current in every call, whatever the host left
     int64_t vocab_ = 0;
 };

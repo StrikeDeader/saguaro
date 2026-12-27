@@ -1,5 +1,6 @@
 // models/qfn/qfn_draft.cpp - the seats' MTP drafters (qfn_draft.hpp).
 #include "qfn_draft.hpp"
+#include "qfn_faults.hpp"
 #include "qfn_lookup.hpp"
 #include "qfn_step.hpp"
 
@@ -33,12 +34,13 @@ struct SeatDrafts::Impl {
         std::unique_ptr<MtpDrafter> d;
         float* rows = nullptr;            // the last window's last-layer rows, on the drafter's card
         cudaEvent_t copied = nullptr;
-        uint64_t conv = 0;                // whose cells the drafter's card-side state holds
+        std::atomic<uint64_t> conv{0};    // whose cells the drafter's card-side state holds
         int64_t pos = 0;                  // the cell of rows[0]
         std::vector<int32_t> tokens;      // the window's tokens; empty: nothing waits (a proposal or a catch-up took it)
         uint64_t turn = 0, turn_before = 0;   // its last two windows (who decodes beside whom)
         int64_t total = -1;               // the prompt under way
         const void* at = nullptr;         // the K/V bound
+        DraftFault fault;                 // it failed: this chat goes on without drafts
     };
     LoadState& st;
     MtpDrafter& owner;
@@ -55,6 +57,7 @@ struct SeatDrafts::Impl {
     uint64_t text_captures = 0;
     std::chrono::steady_clock::time_point text_from{};
     std::atomic<bool> said{false};
+    std::atomic<int> faults{0};
 
     explicit Impl(LoadState& s) : st(s), owner(*s.mtp) {}
 
@@ -79,12 +82,24 @@ struct SeatDrafts::Impl {
         if (k.base != s.at && !s.d->idle(err)) return false;
         if (!s.d->bind_kv(k.base, c.base, std::min(k.cells, c.cells), k.stride(), c.stride(), host, err)) return false;
         if (s.conv != row.conv || s.at != k.base) {
-            if (s.conv != row.conv) s.tokens.clear();
+            if (s.conv != row.conv) s.tokens.clear(), s.fault.other_chat();
             s.conv = row.conv;
             s.d->kv_restore(upto);
         }
         s.at = k.base;
         return true;
+    }
+
+    // The seat's drafter failed: its chat goes on, without drafts until its next prompt.
+    void failed(Seat& s, const std::string& why) {
+        std::string e;
+        s.d->draft_cancel();
+        (void) s.d->idle(e);
+        s.tokens.clear();
+        s.fault.set();
+        if (const int n = ++faults; n <= 20)
+            std::fprintf(stderr, "[host] qfn: the drafter of conversation %llu failed: %s; the chat goes on without drafts until its next message%s\n",
+                         (unsigned long long) s.conv.load(), why.c_str(), n == 20 ? " (further ones are not told)" : "");
     }
 
     // The cells the drafter has not taken yet, now that `next` follows cell upto - 1 (a proposal was skipped, or the
@@ -174,7 +189,7 @@ bool SeatDrafts::init(LoadState& st, StateBinding& state, const float* rows,
     const strata::core::NativeHead* head = last > 0 ? &st.stages[last - 1]->head : &*st.native_head;
     if (!m->owner.bind(wt, head, rows, err)) return false;
     const int max_t = strata::program::batch_groups::slot_drafter_rows(std::max(o.spec, 2), narrow);
-    m->seats.resize((size_t) state.seats());
+    m->seats = std::vector<Impl::Seat>((size_t) state.seats());
     for (size_t i = 0; i < m->seats.size(); ++i) {
         Impl::Seat& s = m->seats[i];
         s.d = std::make_unique<MtpDrafter>();
@@ -213,23 +228,30 @@ int SeatDrafts::max_drafts_beside() const { return p_ ? std::max(p_->alone, p_->
 
 bool SeatDrafts::sizes_alone() const { return p_ && p_->text != nullptr; }
 
-bool SeatDrafts::idle(std::string& err) {
-    for (Impl::Seat& s : p_->seats)
-        if (!s.d->idle(err)) return false;
-    return true;
-}
+bool SeatDrafts::idle(uint64_t conv, std::string& err) { return idle_seat_of(p_->seats, conv, err); }
 
-const strata::core::QsaState* SeatDrafts::kv(int seat, const SeqView& row, std::string& err) {
+const strata::core::QsaState* SeatDrafts::kv(int seat, const SeqView& row) {
+    std::string err;
     Impl::Seat& s = p_->seats[(size_t) seat];
     const OnDevice on(p_->owner.device());
-    return p_->point(s, row, row.pos, err) && s.d->idle(err) ? &s.d->kv_state() : nullptr;
+    if (p_->point(s, row, row.pos, err) && s.d->idle(err)) return &s.d->kv_state();
+    p_->failed(s, err);
+    return nullptr;
 }
 
-bool SeatDrafts::prompt_rows(int seat, const SeqView& row, const float* rows, std::span<const int32_t> tokens, int64_t pos,
+void SeatDrafts::prompt_rows(int seat, const SeqView& row, const float* rows, std::span<const int32_t> tokens, int64_t pos,
+                             int32_t next, int64_t total, strata::prefill::Prefill* sp) {
+    Impl::Seat& s = p_->seats[(size_t) seat];
+    if (s.conv == row.conv && s.fault.stands(total)) return;
+    const OnDevice on(p_->owner.device());
+    std::string err;
+    if (!take_prompt(seat, row, rows, tokens, pos, next, total, sp, err)) p_->failed(s, err), (void) s.fault.stands(total), s.fault.set();
+}
+
+bool SeatDrafts::take_prompt(int seat, const SeqView& row, const float* rows, std::span<const int32_t> tokens, int64_t pos,
                              int32_t next, int64_t total, strata::prefill::Prefill* sp, std::string& err) {
     Impl& m = *p_;
     Impl::Seat& s = m.seats[(size_t) seat];
-    const OnDevice on(m.owner.device());
     const int64_t T = (int64_t) tokens.size();
     if (T < 1) return true;
     if (!m.point(s, row, pos, err) || !m.catch_up(s, pos, tokens[0], err)) return false;
@@ -252,19 +274,19 @@ bool SeatDrafts::prompt_rows(int seat, const SeqView& row, const float* rows, st
     return n == T || m.keep(s, rows + (T - 1) * m.stride, tokens.last(1), pos + T - 1, nullptr, err);
 }
 
-bool SeatDrafts::window_ran(int seat, const SeqView& row, const float* rows, std::span<const int32_t> tokens, cudaStream_t after,
-                            std::string& err) {
+void SeatDrafts::window_ran(int seat, const SeqView& row, const float* rows, std::span<const int32_t> tokens, cudaStream_t after) {
     Impl& m = *p_;
     Impl::Seat& s = m.seats[(size_t) seat];
     const OnDevice on(m.owner.device());
-    if (tokens.empty() || tokens.size() > (size_t) strata::kernels::kVerifyMaxT) return err = "a window the drafter cannot keep", false;
     s.turn_before = s.turn;
     s.turn = ++m.turn;
     if (seat == m.text_seat) m.text_kept = (int) tokens.size();
+    if (s.conv == row.conv && s.fault.on()) return;
+    std::string err = "a window it cannot keep";
     const auto t0 = std::chrono::steady_clock::now();
-    const bool ok = m.point(s, row, row.pos, err) && m.catch_up(s, row.pos, tokens[0], err) && m.keep(s, rows, tokens, row.pos, after, err);
+    const bool ok = !tokens.empty() && tokens.size() <= (size_t) strata::kernels::kVerifyMaxT && m.point(s, row, row.pos, err) && m.catch_up(s, row.pos, tokens[0], err) && m.keep(s, rows, tokens, row.pos, after, err);
     m.keep_ms += Impl::ms_from(t0);
-    return ok;
+    if (!ok) m.failed(s, err);
 }
 
 Status SeatDrafts::propose(std::span<const spec::DraftReq> reqs, spec::DraftOut& out) {
@@ -290,7 +312,10 @@ Status SeatDrafts::propose(std::span<const spec::DraftReq> reqs, spec::DraftOut&
         const int seat = m.hold(q.row, err);
         if (seat < 0) return stop(err);
         Impl::Seat& s = m.seats[(size_t) seat];
-        if (!m.point(s, q.row, q.row.pos, err)) return stop(err);
+        if (!m.point(s, q.row, q.row.pos, err)) {
+            m.failed(s, err);
+            continue;
+        }
         const int64_t a = q.row.pos - s.pos - 1;
         if (s.tokens.empty() || a < 0 || a >= (int64_t) s.tokens.size()) {   // (nothing to draft from: a restored chat's first step)
             s.tokens.clear();
@@ -306,7 +331,10 @@ Status SeatDrafts::propose(std::span<const spec::DraftReq> reqs, spec::DraftOut&
         s.tokens.clear();
         // alone the chain stops at --spec-min-p; beside others the drafts come all at once
         const auto tl = std::chrono::steady_clock::now();
-        if (!s.d->draft_launch((int) a + 1, t.data(), s.pos, (int) a, k, n > 1 ? 0.0f : m.min_p, err)) return stop(err);
+        if (!s.d->draft_launch((int) a + 1, t.data(), s.pos, (int) a, k, n > 1 ? 0.0f : m.min_p, err)) {
+            m.failed(s, err);
+            continue;
+        }
         at.launch += Impl::ms_from(tl);
         live[i] = &s;
     }
@@ -324,7 +352,12 @@ Status SeatDrafts::propose(std::span<const spec::DraftReq> reqs, spec::DraftOut&
             int n = 0;
             int32_t* const got = all.data() + i * kGot;
             const int r = live[i]->d->draft_poll(got, &n, err);
-            if (r < 0) return stop(err);
+            if (r < 0) {
+                m.failed(*live[i], err);
+                live[i] = nullptr;
+                --left;
+                continue;
+            }
             if (r == 0) continue;
             n = std::min({n, reqs[i].max_drafts, out.stride});
             const bool lone = beside == 1 && reqs.size() == 1;

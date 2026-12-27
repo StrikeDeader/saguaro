@@ -41,24 +41,24 @@ public:
     // The cells from `pos` on, `tokens` of them, with their last-layer rows; `next`: the token after them, -1 when not
     // known yet.  `total`: the prompt's length (the cells the draft layer's window will never see are skipped).  `sp`: the
     // last stage's Prefill, for the batched pass (null: the drafter's own).  On the read's own thread, if it has one: the
-    // seat is then the read's alone.
-    bool prompt_rows(int seat, const SeqView& row, const float* rows, std::span<const int32_t> tokens, int64_t pos, int32_t next,
-                     int64_t total, strata::prefill::Prefill* sp, std::string& err);
+    // seat is then the read's alone.  A drafter that fails here or in window_ran() is off for its chat until the next
+    // prompt; the chat and the others go on.
+    void prompt_rows(int seat, const SeqView& row, const float* rows, std::span<const int32_t> tokens, int64_t pos, int32_t next,
+                     int64_t total, strata::prefill::Prefill* sp);
 
     // A window of `n` tokens from cell row.pos; `rows`: its first row; `after`: the stream they were written on (it
     // waits for the copy before it writes them again).
-    bool window_ran(int seat, const SeqView& row, const float* rows, std::span<const int32_t> tokens, cudaStream_t after,
-                    std::string& err);
+    void window_ran(int seat, const SeqView& row, const float* rows, std::span<const int32_t> tokens, cudaStream_t after);
 
-    // The store is about to move, park or save a conversation's parts: nothing of the drafter writes them any more.
-    bool idle(std::string& err);
+    // The store is about to move, park or save the conversation's parts: nothing of its drafter writes them any more.
+    bool idle(uint64_t conv, std::string& err);
 
     std::function<uint64_t()> captures;   // window graphs captured so far
     std::function<bool()> reading;        // a prompt is being read
     std::function<void()> meanwhile;   // while a proposal waits for the card: the other steps' windows go on
 
-    // The row's drafter K/V for a move of its cells (YaRN); null: `row` came without it.
-    const strata::core::QsaState* kv(int seat, const SeqView& row, std::string& err);
+    // The row's drafter K/V for a move of its cells (YaRN); null: its drafter failed.
+    const strata::core::QsaState* kv(int seat, const SeqView& row);
 
     uint64_t bytes() const;   // what init() took on the card
 
@@ -70,6 +70,8 @@ public:
 
 private:
     struct Impl;
+    bool take_prompt(int seat, const SeqView& row, const float* rows, std::span<const int32_t> tokens, int64_t pos, int32_t next,
+                     int64_t total, strata::prefill::Prefill* sp, std::string& err);
     std::unique_ptr<Impl> p_;
 };
 
