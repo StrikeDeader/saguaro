@@ -262,7 +262,6 @@ int main() {
         // overwrite the fixed parts, then roll back
         for (size_t i = 0; i < spec.state.size(); ++i)
             if (!per_cell(spec.state[i])) write_pattern(spec.state[i], rec->views[i], used, (int) i + 100);
-        err.clear();
         check(r.store->restore_checkpoint(*rec, err), "the checkpoint restores");
         for (size_t i = 0; i < spec.state.size(); ++i)
             if (!per_cell(spec.state[i]))
