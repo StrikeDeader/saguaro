@@ -25,8 +25,8 @@ inline int gate_dev() {
 }
 inline cudaError_t gated_destroy(cudaGraphExec_t g) {
     if (const int dev = gate_dev(); dev >= 0 && beside_windows(dev))
-        return keep_for_later(dev, [](void* p) { return (int) graph_exec_destroy((cudaGraphExec_t) p); }, (void*) g), cudaSuccess;
-    return graph_exec_destroy(g);
+        return keep_for_later(dev, [](void* p) { return (int) raw_wait::graph_exec_destroy((cudaGraphExec_t) p); }, (void*) g), cudaSuccess;
+    return raw_wait::graph_exec_destroy(g);   // (named in full: Metal's own graph type brings another of this name)
 }
 template <class F>
 cudaError_t in_the_gap(const char* what, F&& call) {
