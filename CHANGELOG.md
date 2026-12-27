@@ -17,7 +17,8 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   Muse Glimmer and NemoChonk, on Linux with NVIDIA or AMD cards. Your config starts without a change; chats saved by
   1.4.2 are read once more from their text. `"SAGUARO_QFN_HOST": "0"` in the config's `"env"` goes back to
   `saguaro-qfn`. On a Mac and on Windows nothing changes. The setup and `--update` compile both programs for these
-  models, so they take longer.
+  models. A full compile takes about 60 % longer (on two 10-core Xeons of 2013, 8 jobs, one card type: about 34 minutes
+  instead of 21).
 - Qwen's saved-chat files of 1.4.2 are not read on the model host. They count to the session folder's size limit and
   leave after 7 days without use.
 - Pictures on the shared model host: starting the picture reader no longer copies the memory pinned for the experts (26 s
