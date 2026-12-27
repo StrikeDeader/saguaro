@@ -6,7 +6,9 @@
 #include "saguaro_qfn/core/on_device.hpp"
 #include "saguaro_qfn/core/progress.hpp"
 #include "saguaro_qfn/platform/aux_cpus.hpp"
+#include "../../engines/qfn/src/sched/read_run.hpp"
 #include "saguaro_qfn/program/batch_read.hpp"
+#include "saguaro_qfn/serve/read_beat.hpp"
 
 #include <cuda_runtime.h>
 
@@ -14,6 +16,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 namespace saguaro::model::qfn {
 
@@ -66,7 +71,7 @@ bool ReadPath::init(std::string& err) {
         std::fprintf(stderr, "[host] QFN: the prompt path's pinned upload slots could not be reserved (they grow at first use)\n");
     auto num = [](const char* k, int64_t d) { const char* v = std::getenv(k); return v != nullptr ? std::max(0ll, std::atoll(v)) : d; };
     loan_chunk_ = num("SAGUARO_SLOT_ADMIT_CHUNK", 0);
-    decode_turns_ = num("SAGUARO_BATCH_READS_DECODE_WINDOWS", 2) > 0;
+    decode_turns_ = strata::sched::br_dec_windows() > 0;   // (as saguaro-qfn: with SAGUARO_BATCH_READS and its _MULTI alone)
     yield_chunk_ = num("SAGUARO_READ_YIELD", 0) != 0 ? num("SAGUARO_READ_YIELD_CHUNK", 2048) : 0;
     std::fprintf(stderr, "[host] QFN: prompts are read in chunks of up to %lld tokens%s%s\n", (long long) prompt.sp.chunk(),
                  serial_ != nullptr ? ", the answers waiting for each read: " : ", beside the answers", serial_ != nullptr ? serial_ : "");
@@ -169,12 +174,13 @@ void ReadPath::take_seat(const RowState& seat, bool beside) {
     if (busy) busy(seat, true);
 }
 
-// The answers' share of the card (SAGUARO_BATCH_READS_DECODE_SHARE; none with SAGUARO_BATCH_READS_DECODE_WINDOWS=0):
+// The answers' share of the card (SAGUARO_BATCH_READS_DECODE_SHARE, 0.3; none without shared reads or with
+// SAGUARO_BATCH_READS_DECODE_WINDOWS=0: the windows then run beside the read alone, as saguaro-qfn's):
 // nothing of this stage's read runs meanwhile.
 void ReadPath::stand_back(size_t, double ms) {
     const int64_t t = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
     if (decode_turns_ && share_ > 0 && t - step_ns_.load(std::memory_order_relaxed) < 250'000'000 && !halted())
-        std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(std::min(share_ * ms, 1000.0)));
+        std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(std::min(ms * strata::serve::br_dec_share / (1.0 - strata::serve::br_dec_share), 1000.0)));
 }
 
 bool ReadPath::run(std::string& err) {
@@ -342,13 +348,24 @@ void own_cpus() {
 #endif
 }
 
+// A lone read runs on the host's thread, which is pinned to one core: the helpers it starts for every chunk (the n-gram
+// rows, the expert plan) would inherit that core.  Meanwhile it runs where the read's own thread does.
+struct OffHostCore {
+#if defined(__linux__)
+    OffHostCore() { held = sched_getaffinity(0, sizeof was, &was) == 0; own_cpus(); }
+    ~OffHostCore() { if (held) (void) sched_setaffinity(0, sizeof was, &was); }
+    cpu_set_t was;
+    bool held = false;
+#endif
+};
+
 Status ReadPath::read(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) {
     if (busy_) return Status::fail("qfn: a read is under way");
     std::string err;
     if (!start(row, chunk, ctx, false, err)) return refuse(err);
     cut_.store(false);
     // (no window runs beside this one: a read that cannot, or a host that asked for it alone)
-    const bool ok = (pipe_n_ == 0 || !land_steps || land_steps(err)) && run(err);
+    const bool ok = pipe_n_ == 0 || ((!land_steps || land_steps(err)) && [&] { const OffHostCore off; return run(err); }());
     settle(ok, err);
     return end();
 }
