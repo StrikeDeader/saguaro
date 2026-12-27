@@ -527,6 +527,8 @@ and newer, on AMD (ROCm) and on the Mac (Apple Silicon over Metal).
 Text only in this release - the model host serves no
 pictures, and the model's 1.8 B vision tower is not served - and an extra model: no PC's default moves to it.
 Its context menu: 32768 to 1048576 tokens - up to the trained 1 M; on a Mac, up to the measured 262144.
+On a Mac (M2 Max 32 GB, INT4 Q4_K + its drafter): code 44 and prose 19 tokens/s on 500-660-token prompts (54 on one
+short code answer), prompts read at 109-112 tokens/s (2026-12-26).
 What it is and the figures: [its page](models/glimmer.md).
 
 ## Community quants of GLM-5.3-Flash

@@ -57,9 +57,10 @@ MIN_CC = 61                               # (NVIDIA from Pascal 6.1 on - the Tes
 
 # ------------------------------------------------------------------------------------------------ on a Mac (Metal)
 # Measured on an M2 Max with 32 GB (INT4 Q4_K + the DFlash-2 drafter, the default 256K context): 17.4 GB of
-# the GPU's 17.8 GB of working set used (decimal GB - what macOS's footprint reports), prose 28.4 and code
-# 54.3 tokens/s, prompts read at 108 tokens/s.  The need below is computed in GiB, from the plan's own figures
-# (tools/glimmer/setup.py's section-3 constants - the single source, no second table here): the resident
+# the GPU's 17.8 GB of working set used (decimal GB - what macOS's footprint reports), code 44 and prose 19
+# tokens/s on 500-660-token prompts (54 on one short code answer), prompts read at 109-112 tokens/s.  The need
+# below is computed in GiB, from the plan's own figures (tools/glimmer/setup.py's section-3 constants - the
+# single source, no second table here): the resident
 # weights + embedding + drafter (unified memory) + the global K/V a filled context holds + a ring per
 # conversation - at the measured 256K it is 17.5 GiB.  The contexts offered are those the measurement covers,
 # up to 256K, and those whose filled K/V fits the GPU's working set.  A Mac whose GPU gets less than the need

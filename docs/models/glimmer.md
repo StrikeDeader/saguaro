@@ -6,9 +6,9 @@ the program `saguaro-model`.
 
 - **Text only for now.** The model itself can read pictures and video. Saguaro refuses them for this model.
 - **NVIDIA, AMD and the Mac.** The engine runs on Apple Silicon too, and the setup offers it there. On an M2 Max with
-  32 GB (INT4 Q4_K + its drafter) it used 17.4 of 17.8 GB of GPU memory, wrote prose at 28.4 and code at 54.3
-  tokens/s, and read prompts at 108 tokens/s; a Mac with less memory is warned and asked, never refused. Pictures are
-  not offered on a Mac yet.
+  32 GB (INT4 Q4_K + its drafter) it used 17.4 of 17.8 GB of GPU memory, wrote code at 44 and prose at 19 tokens/s on
+  500-660-token prompts (54 on one short code answer), and read prompts at 109-112 tokens/s (2026-12-26); a Mac with
+  less memory is warned and asked, never refused. Pictures are not offered on a Mac yet.
 - **Speed so far,** on 4x Tesla T4 with the default file and sampling: about 37 tokens/s for one chat,
   62 for two and 80 for four together (200 tokens each, prompt reads included). Tuning goes on.
 - **An extra model.** It is no PC's default. Pick Muse Glimmer in the setup's model list, or run

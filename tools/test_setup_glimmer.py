@@ -452,11 +452,14 @@ class TestAbout(unittest.TestCase):
         self.assertIn("reads pictures and video", a)          # (gl-pictures-141: the default pack's mmproj)
         self.assertIn("vision tower", a)
         self.assertIn("more published files", a)              # (the menu's last entry)
-        # (the Mac figures, measured on an M2 Max 32 GB - PLAN-glimmer-setup-mac-142 step 2)
+        # (the Mac figures, measured on an M2 Max 32 GB - PLAN-glimmer-setup-mac-142 step 2; the speeds name
+        #  their prompts, PLAN-glimmer-mac-fixes-143 step 4)
         self.assertIn("17.4 of 17.8 GB", a)
-        self.assertIn("28.4", a)
-        self.assertIn("54.3", a)
-        self.assertIn("108 tokens/s", a)
+        self.assertIn("code at 44", a)
+        self.assertIn("prose at 19", a)
+        self.assertIn("500-660-token prompts", a)
+        self.assertIn("54 on one short code answer", a)
+        self.assertIn("109-112 tokens/s", a)
         self.assertIn("Apple Silicon", a)
 
 
