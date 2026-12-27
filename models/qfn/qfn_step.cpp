@@ -75,6 +75,23 @@ bool StepPipe::reserve(const StepShape& largest, std::string& err) {
     return true;
 }
 
+void step_mark(const char* what, int lane) {
+    struct Marks {
+        const char* file = std::getenv("SAGUARO_QFN_STEP_TRACE");
+        struct Mark { int64_t us; const char* what; int lane; };
+        std::vector<Mark> at;
+        ~Marks() {
+            FILE* const f = file != nullptr ? std::fopen(file, "w") : nullptr;
+            if (f == nullptr) return;
+            for (const Mark& m : at) std::fprintf(f, "%lld %s %d\n", (long long) m.us, m.what, m.lane);
+            std::fclose(f);
+        }
+    };
+    static Marks marks;
+    if (marks.file == nullptr || marks.at.size() >= 400000) return;
+    marks.at.push_back({std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), what, lane});
+}
+
 void StepPipe::timing_line() {
     const strata::core::ExpertDispatch& d = s_.drive->d;
     const double n = (double) told_.windows, vram = (double) (d.cache_hits - told_.vram), pcie = (double) (d.offload_entries - told_.pcie),
@@ -86,6 +103,7 @@ void StepPipe::timing_line() {
 }
 
 bool StepPipe::begin(int lane, const Step& step, StepOut& out, std::string& err) {
+    step_mark("begin", lane);
     Lane& l = lanes_[(size_t) lane];
     if (l.left > 0) {
         err = "the lane is still at work";
@@ -276,6 +294,7 @@ bool StepPipe::launch(Window& w) {
     if (w.stage == 0) w.t0 = std::chrono::steady_clock::now();
     w.on = true;
     on_[(size_t) w.stage] = &w;
+    step_mark(w.stage == 0 ? "launch0" : "launch1", w.lane);
     told_quiet_ = false;
     if (s_.serving != nullptr) s_.serving->sv[(size_t) w.stage]->wake();
     if (bell_on_.load(std::memory_order_acquire)) {   // the doorbell thread may be waiting between windows
@@ -311,6 +330,7 @@ bool StepPipe::pump(bool wait) {
         if (s_.serving != nullptr) drive_fold(*s_.serving->sv[(size_t) k]->drives[0], *s_.drive);   // (its Drive is idle)
         on_[(size_t) k] = nullptr;
         w->on = false;
+        step_mark(k == 0 ? "landed0" : "landed1", w->lane);
         if (s_.drive->d.failed) {
             wreck(s_.drive->d.fail != nullptr ? s_.drive->d.fail : "the expert pool failed");
             return false;
@@ -406,6 +426,7 @@ bool StepPipe::finish(int lane, std::string& err) {
         (void) pump(true);
         if (l.left > 0) strata::exec::spin_pause();
     }
+    step_mark("finished", lane);
     if (l.err.empty()) return true;
     err = l.err;
     std::string e;
@@ -418,6 +439,7 @@ bool StepPipe::finish(int lane, std::string& err) {
 }
 
 bool StepPipe::keep(int lane, std::span<const int> cells, std::string& err) {
+    step_mark("keep", lane);
     Lane& l = lanes_[(size_t) lane];
     if (!l.open || cells.size() != l.rows.size()) {
         err = "keep() without its step";
@@ -444,6 +466,7 @@ bool StepPipe::keep(int lane, std::span<const int> cells, std::string& err) {
         told_quiet_ = true;
         if (quiet) quiet();
     }
+    step_mark("kept", lane);
     return ok;
 }
 

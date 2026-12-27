@@ -23,6 +23,9 @@
 
 namespace saguaro::model::qfn {
 
+// SAGUARO_QFN_STEP_TRACE=<file>: what the host's thread did when, a line an event, written at the end (nothing without it).
+void step_mark(const char* what, int lane);
+
 class StepPipe {
 public:
     struct Setup {
