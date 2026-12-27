@@ -47,6 +47,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace saguaro::model::qfn {
@@ -164,84 +165,94 @@ inline int64_t answer_reserve_cells(std::string_view family) {
 //                read_file refused it - qfn_store_test's G4 round trip caught it; metal_state.hpp's window
 //                figure carries no run structure either.  Declared here; the drafter's registration
 //                through Model::drafter() is MU-6's.
-//
-// Under a layer split (`cuts`: the first layer of each later stage, `devices`: a card a stage) the parts stand once a
-// stage with its layers' share, on its card; ple_hist on the stage that runs the PLE layer, mtp_kv with the drafter on
-// the last stage's card.
-inline std::vector<sm::StatePart> state_parts(const Geometry& geo, const std::vector<int64_t>& cuts = {},
-                                              const std::vector<int>& devices = {}) {
+//   AS BOUND (qfn_state.cpp, 1.4.4): gdn holds both halves, layer by layer, the recurrence then the conv history, as
+//   the session's kernels take them; conv_hist is not a part of its own.  "seq": where the state stands (SeqState).
+//   Every stage of a layer split has its own set of the first six, in stage order; then seq, then mtp_kv.
+//   Streamed (--kv-resident below the context): kv_q8 and kv_scale live in the host tier whole - the card holds a cache
+//   of their pages, the seat's, not a part.
+
+/// What a conversation carries beside its arrays (the "seq" part, host memory).
+struct SeqState {
+    int64_t pos = 0;             ///< the positions the state holds
+    uint64_t stamp = 0;          ///< changes with every move of the state (never the same twice in one process)
+    int32_t prev[2] = {-1, -1};  ///< the last two tokens, oldest first (SessionState::ple_prev)
+    int32_t rope_level = 0;      ///< SessionState::rope_level (YaRN)
+    int32_t bound = 0;           ///< 1: written by a seat (a fresh part is all zeros)
+};
+
+/// One stage of the split, as its parts are declared: layers [begin, end) on `dev`.
+struct StageRange {
+    int64_t begin = 0, end = 0;
+    int dev = sm::kAnyDevice;
+};
+
+inline std::vector<sm::StatePart> state_parts(const Geometry& geo, std::vector<StageRange> stages = {},
+                                              bool streamed = false) {
     using SP = sm::StatePart;
     const strata::core::ModelGeometry& g = geo.g;
-    const int64_t interval = std::max<int64_t>(g.qsa_interval, 1);
-
+    if (stages.empty()) stages.push_back({0, g.n_layers, sm::kAnyDevice});
     // the per-cell figures, one QSA layer's worth (the session's own; cited at each part above)
     const uint64_t kv_q8_layer = 2ull * (uint64_t) g.n_head_kv * (uint64_t) g.head_dim;          // K + V int8
     const uint64_t kv_scale_layer = 2ull * (uint64_t) g.n_head_kv * ((uint64_t) g.head_dim / 64) * 2ull;  // FP16 per 64
     const uint64_t pooled_layer = (uint64_t) g.idx_key_dim * 4 / (uint64_t) g.idx_block;          // fp32 keys (default)
-    const uint64_t cell_layer = kv_q8_layer + kv_scale_layer + pooled_layer;
 
     std::vector<SP> out;
-    int64_t lb = 0, le = g.n_layers;
-    int dev = sm::kAnyDevice;
-    auto per_cell = [&](const char* name, uint64_t bytes_per_cell, int blocks) {
-        SP p;
-        p.name = name;
-        p.tiers = sm::Tier::both;   // QFN's KV streaming: the window on the card, the rest in the host tier
-        p.bytes_per_cell = bytes_per_cell;
-        p.fixed_bytes = 0;
-        p.layers = sm::LayerRange{(int) lb, (int) le};
-        p.blocks = blocks;
-        p.unit = (int) g.idx_block;   // (a K/V page is one indexer block: [page][kv_head][cell][value], qsa.hpp)
-        p.dev = dev;
-        out.push_back(p);
-    };
-    auto fixed = [&](const char* name, uint64_t bytes) {
-        SP p;
-        p.name = name;
-        p.tiers = sm::Tier::vram;
-        p.bytes_per_cell = 0;
-        p.fixed_bytes = bytes;
-        p.layers = cuts.empty() ? sm::LayerRange{} : sm::LayerRange{(int) lb, (int) le};
-        p.dev = dev;
-        out.push_back(p);
-    };
-
-    for (size_t st = 0; st <= cuts.size(); ++st) {
-        lb = st == 0 ? 0 : cuts[st - 1];
-        le = st < cuts.size() ? cuts[st] : g.n_layers;
-        if (!cuts.empty()) dev = devices.at(st);
-        const int64_t n_qsa = le / interval - lb / interval;   // (session.cpp's session_bytes)
-        const int64_t n_gdn = le - lb - n_qsa;
-        const bool all = cuts.empty();   // (one card: every part stands, a zero one too)
-        if (all || n_qsa > 0) {
-            per_cell("kv_q8", (uint64_t) n_qsa * kv_q8_layer, (int) (2 * n_qsa));        // one run per (QSA layer, K/V side)
-            per_cell("kv_scale", (uint64_t) n_qsa * kv_scale_layer, (int) (2 * n_qsa));  // as kv_q8's
-            per_cell("pooled", (uint64_t) n_qsa * pooled_layer, (int) n_qsa);            // one run per QSA layer (its pooled rows)
-        }
-        if (all || n_gdn > 0) {
-            fixed("gdn", (uint64_t) n_gdn * (uint64_t) g.ssm_state_size * (uint64_t) g.ssm_v_heads *
-                             (uint64_t) g.ssm_state_size * 4);
-            fixed("conv_hist",
-                  (uint64_t) n_gdn * (uint64_t) g.ssm_conv_channels * (uint64_t) (g.ssm_d_conv - 1) * 4);
-        }
-        if (all || (g.ple_layer >= lb && g.ple_layer < le))
-            fixed("ple_hist", 4ull * (uint64_t) g.hc * (uint64_t) g.n_embd * 9);   // NG_HIST = 9 rows
-        if (all || n_qsa > 0)
-            fixed("indexer_tail", (uint64_t) n_qsa *
-                                      ((uint64_t) (g.idx_block - 1) * (uint64_t) g.idx_key_dim * 4 +
-                                       (uint64_t) g.idx_key_dim * 4));
+    for (const StageRange& st : stages) {
+        const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+        const int64_t in_range = st.end / I - st.begin / I;
+        const int64_t n_qsa = std::max<int64_t>(in_range, g.n_qsa_layers() > 0 ? 1 : 0);   // (session_init's counts)
+        const int64_t n_gdn = (st.end - st.begin) - in_range;
+        const sm::LayerRange layers{(int) st.begin, (int) st.end};
+        auto per_cell = [&](const char* name, uint64_t bytes_per_cell, int blocks, bool host) {
+            SP p;
+            p.name = name;
+            p.tiers = host ? sm::Tier::host : sm::Tier::vram;
+            p.bytes_per_cell = bytes_per_cell;
+            p.layers = layers;
+            p.dev = host ? -1 : st.dev;
+            p.blocks = blocks;
+            p.unit = (int) g.idx_block;   // (a K/V page is one indexer block: [page][kv_head][cell][value], qsa.hpp)
+            out.push_back(p);
+        };
+        auto fixed = [&](const char* name, uint64_t bytes) {
+            SP p;
+            p.name = name;
+            p.tiers = sm::Tier::vram;
+            p.fixed_bytes = bytes;
+            p.layers = layers;
+            p.dev = st.dev;
+            out.push_back(p);
+        };
+        per_cell("kv_q8", (uint64_t) n_qsa * kv_q8_layer, (int) (2 * n_qsa), streamed);        // one run per (QSA layer, K/V side)
+        per_cell("kv_scale", (uint64_t) n_qsa * kv_scale_layer, (int) (2 * n_qsa), streamed);  // as kv_q8's
+        per_cell("pooled", (uint64_t) n_qsa * pooled_layer, (int) n_qsa, false);               // one run per QSA layer
+        fixed("gdn", (uint64_t) n_gdn * ((uint64_t) g.ssm_state_size * (uint64_t) g.ssm_v_heads * (uint64_t) g.ssm_state_size +
+                                         (uint64_t) g.ssm_conv_channels * (uint64_t) (g.ssm_d_conv - 1)) * 4);
+        fixed("ple_hist", 4ull * (uint64_t) g.hc * (uint64_t) g.n_embd * 9);   // NG_HIST = 9 rows
+        fixed("indexer_tail", (uint64_t) n_qsa * (uint64_t) g.idx_block * (uint64_t) g.idx_key_dim * 4);   // tail rows, then the dead key
     }
-    // mtp_kv: the kv parts' combined bytes a cell, one set per drafting conversation (the design's order
-    // keeps it last; one position-major run a cell - the unequal K/V/scale/pooled runs cannot be equal runs)
-    SP mtp;
-    mtp.name = "mtp_kv";
-    mtp.tiers = sm::Tier::both;
-    mtp.bytes_per_cell = (uint64_t) g.n_qsa_layers() * cell_layer;
-    mtp.dev = dev;
-    mtp.fixed_bytes = 0;
-    mtp.layers = sm::LayerRange{0, (int) g.n_layers};
-    mtp.blocks = 1;   // one position-major run a cell (the StatePart default; see the part's note above)
-    out.push_back(mtp);
+    {
+        SP p;
+        p.name = "seq";
+        p.tiers = sm::Tier::host;
+        p.fixed_bytes = 64;
+        p.dev = -1;
+        out.push_back(p);
+    }
+    static_assert(sizeof(SeqState) <= 64);
+    // the draft layer's own K/V and its scales (one attention layer, on the last stage's card), always the last two; it
+    // reads no indexer, so no pooled keys.  Laid out as kv_q8 and kv_scale (qfn_draft.cpp points the seat's drafter at them)
+    for (const auto& [name, bytes] : {std::pair<const char*, uint64_t>{"mtp_kv", kv_q8_layer}, {"mtp_scale", kv_scale_layer}}) {
+        SP p;
+        p.name = name;
+        p.tiers = streamed ? sm::Tier::host : sm::Tier::vram;
+        p.bytes_per_cell = bytes;
+        p.layers = sm::LayerRange{(int) g.n_layers, (int) g.n_layers + 1};
+        p.dev = streamed ? -1 : stages.back().dev;
+        p.blocks = 2;
+        p.unit = (int) g.idx_block;
+        out.push_back(p);
+    }
     return out;
 }
 
@@ -254,7 +265,7 @@ inline sm::ModelSpec empty_spec() {
     return s;
 }
 
-inline sm::ModelSpec describe(const Geometry& geo) {
+inline sm::ModelSpec describe(const Geometry& geo, std::vector<StageRange> stages = {}, bool streamed = false) {
     using namespace strata::core;
     const ModelGeometry& g = geo.g;
     sm::ModelSpec s;
@@ -302,7 +313,7 @@ inline sm::ModelSpec describe(const Geometry& geo) {
         s.experts.push_back(e);
     }
 
-    s.state = state_parts(geo);
+    s.state = state_parts(geo, std::move(stages), streamed);
     // (no placement: the layer split's search prices the per-card report - split_search.cpp - and the
     // family reports none until then, so the host serves one card; no scratch: the session's per-stage
     // buffers are the engine's, not per-row)
@@ -435,7 +446,10 @@ inline sm::ModelSpec describe_config(const sm::ModelConfig& cfg) {
     } catch (const std::exception&) {
         return empty_spec();
     }
-    sm::ModelSpec s = describe(geo);
+    // (the K/V window below the context: ours is the streaming one, not the store's)
+    const int64_t ctx = cfg.max_context > 0 ? cfg.max_context : geo.trained_context;
+    const bool streamed = cfg.kv_window > 0 && cfg.kv_window < ctx;
+    sm::ModelSpec s = describe(geo, {}, streamed);
     LayerBytes lay;
     try {
         (void) size_weights(strata::GgufModel::open(cfg.pack), geo, s, &lay);
@@ -444,11 +458,14 @@ inline sm::ModelSpec describe_config(const sm::ModelConfig& cfg) {
     std::vector<int64_t> cuts;
     if (std::string why; cfg.devices.size() > 1 && split_cuts(cfg, geo.g.n_layers, cuts, why)) {   // (bind() names `why`)
         s.placement = place_split(cfg, geo, cuts, lay);
-        s.state = state_parts(geo, cuts, cfg.devices);
+        std::vector<StageRange> stages;
+        for (size_t i = 0; i <= cuts.size(); ++i)
+            stages.push_back({i == 0 ? 0 : cuts[i - 1], i < cuts.size() ? cuts[i] : geo.g.n_layers, cfg.devices[i]});
+        s.state = state_parts(geo, std::move(stages), streamed);
     }
-    if (!cfg.drafter && !s.state.empty() && s.state.back().name == "mtp_kv") {
+    if (!cfg.drafter) {
         s.caps.drafts.clear();
-        s.state.pop_back();   // (the design's order keeps it last)
+        while (!s.state.empty() && s.state.back().name.rfind("mtp_", 0) == 0) s.state.pop_back();   // (the drafter's are the last)
     }
     return s;
 }

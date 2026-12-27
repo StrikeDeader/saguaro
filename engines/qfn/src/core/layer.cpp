@@ -3748,6 +3748,10 @@ float qsa_rope_yarn_spare_scale() {
     return c[0];
 }
 
+// A state whose sequence arrays lie outside it (session_init's slot 3): the caller points them at their memory.
+static thread_local bool g_state_external = false;
+void qsa_set_state_external(bool on) { g_state_external = on; }
+
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells,
                          bool elastic_slot, bool follow) {
     const QsaShapes s = qsa_shapes(g);
@@ -3764,7 +3768,8 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     // without VMM, or a non-streamed state: the pool arrays are carved / pooled exactly as today, byte for byte.
     const bool win = g_kv_win_elastic && p.mode == 1 && strata::core::vmm_available();
     const int64_t win_slots = win ? kvw_slots(kv_window_limits(max_cells).max_cells, s.page_size) : p.slots;
-    const uint64_t G = elastic_slot || (g_vram_main && ring_cells == 0) ? gran : 0;
+    const bool ext = g_state_external;
+    const uint64_t G = !ext && (elastic_slot || (g_vram_main && ring_cells == 0)) ? gran : 0;
     const uint64_t FG = foll ? gran : 0;
     const bool pt_pool = FG > 0 && strata::core::slot_array_elastic((uint64_t) p.pages * 4, FG);
     const bool rows_pool = strata::core::slot_array_elastic(
@@ -3777,14 +3782,14 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
             for (const uint64_t b : kv_per_slot(s, hybrid, !hybrid && g_kv_q4, !hybrid && g_kv_int8 && !g_kv_q4))
                 if (!strata::core::slot_array_elastic((uint64_t) p.slots * b, G)) n += align_up16((uint64_t) p.slots * b);
         n += 64 + 4 * 16;
-    } else if (!win && !(g_kv_elastic && p.mode == 0))
+    } else if (!win && !((g_kv_elastic || ext) && p.mode == 0))
         n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
                            g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
     if (!pt_pool) n += (uint64_t) p.pages * 4;                               // page_table (else in the follow pool)
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(win ? win_slots : p.slots) + 6 * 16;   // the residency map (over-carved to the window's ceiling when win)
-    n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
-    n += (uint64_t) s.idx_dim * 4;                                             // dead
-    if (!rows_pool)
+    if (!ext) n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;               // tail
+    if (!ext) n += (uint64_t) s.idx_dim * 4;                                   // dead
+    if (!rows_pool && !ext)
         n += (uint64_t) p.pooled_rows * s.idx_dim *
              strata::kernels::qsa_idx_key_bytes(strata::kernels::qsa_idx_fp16());   // pooled
     n += 16;                                                                   // block_pos
@@ -3835,12 +3840,13 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // as qsa_state_bytes decided (a solo session's state under qsa_set_vram_elastic_main too: session_vram_fit)
     const uint64_t gran = strata::core::vmm_granularity();
     const bool foll = p.mode != 0 && (follow || qsa_vram_follow_wanted());   // P124e round 4: streamed states only
-    const uint64_t slot_G = elastic_slot || (g_vram_main && ring_cells == 0) ? gran : 0;
+    const bool ext = g_state_external;
+    const uint64_t slot_G = !ext && (elastic_slot || (g_vram_main && ring_cells == 0)) ? gran : 0;
     const uint64_t fG = foll ? gran : 0;
     const bool rows_b = slot_G > 0 && strata::core::slot_array_elastic(
                             (uint64_t) p.pooled_rows * s.idx_dim * strata::kernels::qsa_idx_key_bytes(strata::kernels::qsa_idx_fp16()),
                             slot_G);
-    const bool rows_f = !rows_b && fG > 0 && strata::core::slot_array_elastic(
+    const bool rows_f = !ext && !rows_b && fG > 0 && strata::core::slot_array_elastic(
                             (uint64_t) p.pooled_rows * s.idx_dim * strata::kernels::qsa_idx_key_bytes(strata::kernels::qsa_idx_fp16()),
                             fG);
     const bool pt_f = fG > 0 && strata::core::slot_array_elastic((uint64_t) pages * 4, fG);
@@ -3929,8 +3935,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                                         : c.take_bytes((uint64_t) p.slots * per[i]);
             assign(a);
         }
-    } else
-    if (g_kv_elastic && p.mode == 0) {
+    } else if (ext && p.mode == 0) {
+        // (the K/V pools are the caller's)
+    } else if (g_kv_elastic && p.mode == 0) {
         // the elastic K/V: each array at a chunk boundary of the state's own range, the first cells mapped
         const std::vector<uint64_t> per = kv_per_slot(s, st.kv_hybrid, st.kv_q4, st.kv_int8);
         auto pool = std::make_unique<ElasticPool>();
@@ -4029,11 +4036,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             cudaMemsetAsync(st.map.miss_slot, 0xFF, (size_t) map_slots * 4, nullptr);
         }
     }
-    st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
-    st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
+    st.idx_tail = ext ? nullptr : c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
+    st.idx_dead = ext ? nullptr : c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
     st.idx_fp16 = strata::kernels::qsa_idx_fp16();
-    if (rows_idx >= 0) st.idx_pooled = (float*) (spool->range.base() + spool->arr[(size_t) rows_idx].off);
+    if (ext) st.idx_pooled = nullptr;
+    else if (rows_idx >= 0) st.idx_pooled = (float*) (spool->range.base() + spool->arr[(size_t) rows_idx].off);
     else if (f_rows_idx >= 0) st.idx_pooled = (float*) (fpool->range.base() + fpool->arr[(size_t) f_rows_idx].off);
     else st.idx_pooled = st.idx_fp16
                             ? reinterpret_cast<float*>(c.take<uint16_t>((uint64_t) p.pooled_rows * s.idx_dim))
@@ -4092,7 +4100,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // for the whole --max-context at load while only the solo session grew (262144: 6.18 GiB pinned for them,
     // 1048576: ~24.7).  An elastic host copy is orthogonal to the VRAM ring: the same helper, the same step,
     // given back on park/reset/end, ring carved or elastic alike.
-    if (((p.mode == 1 && (slot_G > 0 || g_host_main || g_host_slot)) || (p.mode == 2 && host_elastic)) && host_elastic_on())
+    if (!ext && ((p.mode == 1 && (slot_G > 0 || g_host_main || g_host_slot)) || (p.mode == 2 && host_elastic)) && host_elastic_on())
         st.host_elastic = host_pool_make(kv_per_slot(s, st.kv_hybrid, st.kv_q4, st.kv_int8), pages, s.page_size, hel, st);
     if (st.host_elastic >= 0) {   // (kv_per_slot's order, as the carve below)
         if (st.kv_hybrid) { st.host.k_q = (int8_t*) hel[0]; st.host.k_scale = (uint16_t*) hel[1]; st.host.v_q4 = hel[2]; }
@@ -4103,7 +4111,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             st.host.k_scale = (uint16_t*) hel[2];
             st.host.v_scale = (uint16_t*) hel[3];
         } else { st.host.k_pool = (uint16_t*) hel[0]; st.host.v_pool = (uint16_t*) hel[1]; }
-    } else if (p.mode != 0) {
+    } else if (p.mode != 0 && !ext) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
         uint8_t* h = nullptr;
