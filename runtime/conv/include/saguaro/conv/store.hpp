@@ -179,6 +179,7 @@ struct Record {
     std::string fetch_err;           // file tier: why the last read failed
     bool dirty = false;              // the state changed since `file` was written (a save writes it anew)
     std::chrono::steady_clock::time_point kept_at{};   // its rest was last tried and did not go (idle_at stays: the turn save waits by it)
+    std::chrono::steady_clock::time_point unsaved_at{};   // its save last failed (tried again a delay later; idle_at stays)
     std::chrono::steady_clock::time_point idle_at{};   // its last turn's end (the turn save's clock; the epoch
                                                         // until a turn first ends: no turn-end stamp yet)
 };

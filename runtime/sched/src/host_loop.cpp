@@ -2133,12 +2133,12 @@ double HostLoop::save_due() {
         if (rec->busy || rec->save || !rec->dirty || rec->tier == conv::Tier::file || rec->fed.empty() ||
             (int64_t) rec->fed.size() < cfg_.save_min_tokens)
             continue;
-        const double left = cfg_.save_delay_s - std::chrono::duration<double>(now - rec->idle_at).count();
+        const double left = cfg_.save_delay_s - std::chrono::duration<double>(now - std::max(rec->idle_at, rec->unsaved_at)).count();
         if (left <= 0) {
             std::string err;
             if (!store_.begin_save(*rec, err)) {
                 std::fprintf(stderr, "[host] turn save: %s\n", err.c_str());
-                rec->idle_at = now;   // (tried again after another delay; the exit save tries too)
+                rec->unsaved_at = now;   // (tried again after another delay; the exit save tries too)
             }
             return 0;   // (one a call: beginning it may have dropped another record)
         }

@@ -959,6 +959,32 @@ void rest_cases(bool device) {
             r.loop->step();
             CHECK(x->tier == conv::Tier::file && y->tier == conv::Tier::device);
         }
+        {   // a save that fails is tried again a delay later, and its chat does not count as the newest
+            std::filesystem::remove_all(dir);
+            Rig r(device, 4, 0, 4, 64, dir, 7, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+                sc.clock = [&now] { return now; };
+                hc.save_delay_s = 120;
+            });
+            r.submit(0, prompt_of(77, 20), 4);
+            r.run();
+            conv::Record* x = r.store->records().at(0);
+            const auto ended = x->idle_at;
+            std::filesystem::remove_all(dir);
+            std::ofstream(dir) << "x";   // (no folder there: every write fails)
+            r.submit(1, prompt_of(78, 20), 1500);   // (an answer runs on: every turn looks for due saves)
+            now += seconds(121);
+            for (int i = 0; i < 200 && x->unsaved_at != now; ++i) r.loop->step(), std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            CHECK(x->unsaved_at == now && x->idle_at == ended && x->dirty && r.store->stats().saves == 0);
+            const auto failed = now;
+            now += seconds(119);
+            for (int i = 0; i < 5; ++i) r.loop->step();
+            CHECK(x->unsaved_at == failed && !x->save);
+            std::filesystem::remove_all(dir);
+            std::filesystem::create_directories(dir);
+            now += seconds(2);
+            for (int i = 0; i < 200 && r.store->stats().saves == 0; ++i) r.loop->step(), std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            CHECK(r.store->stats().saves == 1 && !x->dirty && x->idle_at == ended);
+        }
         std::filesystem::remove_all(dir);
     }
 }

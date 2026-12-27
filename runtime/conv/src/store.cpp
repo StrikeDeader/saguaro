@@ -1729,7 +1729,7 @@ void Store::saved(Record& r) {
     } else if (s->state == IoState::failed) {
         if (r.out) sent_.push_back(Sent{std::exchange(r.out, 0), false, {}, 0});
         std::fprintf(stderr, "[host] save: %s%s\n", s->err.c_str(), leaving ? " - the conversation is dropped" : "");
-        r.idle_at = std::chrono::steady_clock::now();   // (tried again after another delay)
+        r.unsaved_at = now();   // (tried again after another delay)
         if (leaving) drop(r);
     }
 }
