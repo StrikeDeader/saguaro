@@ -10,7 +10,7 @@ inline uint lane_row(uint l) { return ((l >> 2) & 4) + ((l >> 1) & 3); }
 inline uint lane_col(uint l) { return ((l >> 2) & 2) * 2 + (l & 1) * 2; }
 
 struct ReadKv { device const uchar* k[3]; device const uchar* v[3]; long end[3]; long pos0, len, stride; int fmt; int pad; };
-struct AttnArgs { ReadKv kv; device const float* q; device float* out; long pos0, window; uint m, n_heads, n_kv; float scale; };
+struct AttnArgs { ReadKv kv; device const float* q; device float* out; long pos0, window; uint m, n_heads, n_kv; float scale; device float* state; long from, to; };
 
 inline device const uchar* record(constant ReadKv& kv, bool side, long i) {
     const int r = i < kv.end[0] ? 0 : i < kv.end[1] ? 1 : 2;
@@ -79,7 +79,8 @@ inline float rows_sum(float sum) {
 }
 
 // Causal, optionally windowed attention of one conversation's chunk.  A threadgroup takes 8 positions of 8 query heads (a
-// simdgroup a head) and unpacks each tile of 32 keys once for all 64; the softmax is online, tile by tile.
+// simdgroup a head) and unpacks each tile of 32 keys once for all 64; the softmax is online, tile by tile.  A launch takes the
+// keys [from, to): a later one goes on from the sums in `out` and each row's max and lane sums in `state`.
 template <bool Int4>
 [[max_total_threads_per_threadgroup(256)]] kernel void read_attn(constant AttnArgs& a [[buffer(0)]],
         uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
@@ -90,10 +91,15 @@ template <bool Int4>
     const ulong at = (ulong(min(row, a.m - 1)) * a.n_heads + head) * 128;
     Rows<half> r;
     rows_begin(r, a.q + at, fn);
+    device float* st = a.state + at / 16;
+    if (a.from > 0) {
+        for (uint j = 0; j < 16; ++j) r.o[j].thread_elements()[0] = a.out[at + 8 * j + fn], r.o[j].thread_elements()[1] = a.out[at + 8 * j + fn + 1];
+        r.mx = st[0], r.sum = st[1 + fn / 2];
+    }
     // key i is position kv.pos0 + i; a row sees [lo, hi]
     const long base = a.pos0 - a.kv.pos0, hi = base + row, lo = a.window > 0 ? max(0L, hi - a.window + 1) : 0;
-    const long first = a.window > 0 ? max(0L, base + long(tg.x) * 8 - a.window + 1) : 0;
-    const long last = base + min(tg.x * 8 + 8, a.m) - 1;
+    const long first = a.window > 0 ? max(0L, base + long(tg.x) * 8 - a.window + 1) : a.from;
+    const long last = min(base + min(tg.x * 8 + 8, a.m), a.to) - 1;
     for (long i0 = first; i0 <= last; i0 += 32) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint key = t >> 3, d0 = (t & 7) * 16;
@@ -107,7 +113,12 @@ template <bool Int4>
     }
     const float sum = rows_sum(r.sum);
     if (row >= a.m) return;
-    const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+    const bool more = a.to < a.kv.len;
+    if (more) {
+        if (fn == 0) st[0] = r.mx;
+        st[1 + fn / 2] = r.sum;
+    }
+    const float inv = more ? 1.0f : sum > 0.0f ? 1.0f / sum : 0.0f;
     for (uint j = 0; j < 16; ++j) {
         a.out[at + 8 * j + fn] = r.o[j].thread_elements()[0] * inv;
         a.out[at + 8 * j + fn + 1] = r.o[j].thread_elements()[1] * inv;

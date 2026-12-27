@@ -38,7 +38,12 @@ namespace strata::gpu {
 
 namespace {
 
-constexpr int kFlushEvery = 4096;   // dispatches per command buffer before an automatic commit
+// macOS ends a process's GPU work ("Impacting Interactivity") when the screen waits too long for the GPU: a command buffer
+// is kept near kTargetMs, by the time the stream's ended ones took, and few are in the queue at once.
+constexpr double kTargetMs = 25.0;
+constexpr int kFlushEvery = 4096;   // dispatches per command buffer at most
+constexpr int kFlushFirst = 256;    // ... before a stream has measured any
+constexpr size_t kInFlight = 4;     // command buffers a stream has submitted and not yet seen to end
 
 struct Alloc {
     MTL::Buffer* buf = nullptr;
@@ -70,8 +75,22 @@ struct Op {
 struct Timeline {
     MTL::SharedEvent* ev = nullptr;
     std::mutex mu;   // taken last
-    struct Sent { uint64_t value; MTL::CommandBuffer* cb; bool fail; };   // the value it signals, the retained buffer, a test's failure
+    // the value it signals, the retained buffer, a test's failure, its dispatches, its work in the launcher's units (0: not told)
+    struct Sent { uint64_t value; MTL::CommandBuffer* cb; bool fail; int n; double units; };
     std::deque<Sent> open;   // oldest first
+    std::atomic<int> every{kFlushFirst};        // dispatches a command buffer may take
+    std::atomic<double> unit_ms{1e-4};          // GPU time a unit takes (the start: a slow GPU's)
+    void learn(int n, double units, double ms) {   // under mu
+        if (ms <= 0) return;
+        if (units > 0) {
+            const double now = ms / units, was = unit_ms;
+            unit_ms = now > was ? now : was + (now - was) / 4;
+        } else if (const int e = every; ms > kTargetMs && n > 0) {
+            every = std::max(1, std::min(e, (int) (n * kTargetMs / ms)));
+        } else if (n >= e && ms < kTargetMs / 2) {
+            every = std::min(kFlushEvery, e + e / 4 + 1);
+        }
+    }
     ~Timeline() {
         for (Sent& s : open) s.cb->release();
         if (ev) ev->release();
@@ -188,11 +207,12 @@ MTL::CommandBuffer* open_cb(StreamImpl* s) {
     return s->cb;
 }
 void end_encoder(StreamImpl* s) {
-    if (s->enc) { s->enc->updateFence(s->fence); s->enc->endEncoding(); s->enc = nullptr; }
+    if (s->enc) { s->enc->updateFence(s->fence); s->enc->endEncoding(); s->enc->release(); s->enc = nullptr; }
 }
 MTL::ComputeCommandEncoder* encoder(StreamImpl* s) {
     if (!s->enc) {
         s->enc = open_cb(s)->computeCommandEncoder();   // serial dispatch: each dispatch sees the last
+        s->enc->retain();   // it may outlive the thread that opened it (Metal aborts on one released open)
         s->enc->waitForFence(s->fence);
     }
     return s->enc;
@@ -204,7 +224,7 @@ Error state() { return rt().lost.load(std::memory_order_acquire) ? fail(kErrorLa
 bool reap(Timeline& t, uint64_t v) {
     std::lock_guard<std::mutex> lk(t.mu);
     while (!t.open.empty() && t.open.front().value <= v) {
-        const auto [value, cb, failed] = t.open.front();
+        const auto [value, cb, failed, n, units] = t.open.front();
         const MTL::CommandBufferStatus st = cb->status();
         if (st < MTL::CommandBufferStatusCompleted) return false;
         if (st == MTL::CommandBufferStatusError || failed) {
@@ -213,13 +233,15 @@ bool reap(Timeline& t, uint64_t v) {
                              cb->error() ? cb->error()->localizedDescription()->utf8String() : "no reason given");
             if (t.ev->signaledValue() < value) t.ev->setSignaledValue(value);   // what waits for it must not hang
         }
+        else t.learn(n, units, 1e3 * (cb->GPUEndTime() - cb->GPUStartTime()));
         cb->release();
         t.open.pop_front();
     }
     return true;
 }
 
-void flush(StreamImpl* s) {
+Error wait_value(Timeline& t, uint64_t v);
+void flush(StreamImpl* s, double units = 0) {
     std::lock_guard<std::recursive_mutex> lk(s->mu);
     if (!s->cb) return;
     end_encoder(s);
@@ -228,12 +250,13 @@ void flush(StreamImpl* s) {
     if (inject != 2) s->cb->encodeSignalEvent(s->tl->ev, s->submitted);
     {
         std::lock_guard<std::mutex> lt(s->tl->mu);
-        s->tl->open.push_back({s->submitted, s->cb, inject != 0});   // (its reference goes along)
+        s->tl->open.push_back({s->submitted, s->cb, inject != 0, s->pending, units});   // (its reference goes along)
     }
     s->cb->commit();
     s->cb = nullptr;
     s->pending = 0;
     reap(*s->tl, s->submitted);   // a stream nobody waits for keeps no ended buffers
+    if (s->submitted > kInFlight) wait_value(*s->tl, s->submitted - kInFlight);
 }
 /// The event tells that the work is over, the buffer's status (some 65 us later) whether it was done.
 Error wait_value(Timeline& t, uint64_t v) {
@@ -315,7 +338,7 @@ Error encode_dispatch(StreamImpl* s, const Op& o) {
     if (o.tg_bytes) e->setThreadgroupMemoryLength(o.tg_bytes, 0);
     e->dispatchThreadgroups(MTL::Size(o.groups.x, o.groups.y, o.groups.z), MTL::Size(o.threads.x, o.threads.y, o.threads.z));
     ++rt().stats.dispatches;
-    if (++s->pending >= kFlushEvery) flush(s);
+    if (++s->pending >= s->tl->every) flush(s);
     return kSuccess;
 }
 
@@ -329,6 +352,7 @@ Error record_event(EventImpl* e, StreamImpl* s) {
 Error wait_event(StreamImpl* s, EventImpl* e) {
     if (!e || e->value == 0) return kSuccess;
     std::lock_guard<std::recursive_mutex> lk(s->mu);
+    if (s->pending) flush(s);   // the wait comes first in a buffer: none holds the GPU while it waits
     end_encoder(s);
     open_cb(s)->encodeWait(e->tl->ev, e->value);
     return kSuccess;
@@ -779,6 +803,14 @@ Error dispatch(Stream st, MTL::ComputePipelineState* p, const void* args, size_t
     if (s->rec) { s->rec->ops.push_back(std::move(o)); return kSuccess; }
     return encode_dispatch(s, o);
 }
+
+Error submit(Stream st, double units) {
+    StreamImpl* s = S(st);
+    if (s->rec) return kSuccess;
+    flush(s, units);
+    return state();
+}
+double units_per_buffer(Stream st) { return kTargetMs / S(st)->tl->unit_ms; }
 
 Stats stats() { return rt().stats; }
 void fail_next_submit(bool silent) { rt().fail_next = silent ? 2 : 1; }
