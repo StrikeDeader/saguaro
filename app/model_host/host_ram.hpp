@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <sstream>
 #include <string>
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -31,11 +32,12 @@ public:
     HostRam& operator=(const HostRam&) = delete;
 
     /// MemAvailable within the cgroup limits, less the planner's reserve (D-019).  Unknown (not Linux): no limit, the
-    /// plan's grant alone holds.
-    uint64_t free_now() const {
-        const auto a = maya::platform::meminfo_available_bytes(paths_.meminfo);
+    /// plan's grant alone holds.  `arc`: with what ZFS's cache gives back under pressure (MemAvailable leaves it out, #89).
+    uint64_t free_now(bool arc = false) const {
+        auto a = maya::platform::meminfo_available_bytes(paths_.meminfo);
         const auto t = maya::platform::meminfo_total_bytes(paths_.meminfo);
         if (!a || !t) return ~uint64_t{0};
+        if (arc) *a = std::min(*a + zfs_arc_spare(arcstats), *t);
         const auto c = maya::platform::cgroup_headroom_bytes(paths_, true);
         const uint64_t room = c ? std::min(*a, *c) : *a, reserve = std::max(mem::kReserveFloorBytes, *t / 10);
         return room > reserve ? room - reserve : 0;
@@ -60,7 +62,7 @@ public:
         const uint64_t anon = status_kib("RssAnon:") << 10, swap = status_kib("VmSwap:") << 10, all = anon + swap;
         if (anon == 0) return {};
         const uint64_t heap = heap_free(), named = chats + experts() + drive_cache + heap;
-        const uint64_t room = free_now();
+        const uint64_t room = free_now(true);
         const auto g = [](uint64_t b) { return (double) b / 1073741824.0; };
         char t[400];
         std::snprintf(t, sizeof t, "%.2f GiB anonymous: the conversations %.2f, the expert RAM tier %.2f, the drive's expert "
@@ -71,6 +73,16 @@ public:
     }
     uint64_t experts() const { return mem::host_bytes(ledger_, mem::Owner::experts); }
 
+    static uint64_t zfs_arc_spare(const std::string& file) {
+        std::ifstream f(file);
+        uint64_t size = 0, least = 0, v = 0;
+        std::string w, type;
+        for (std::string l; std::getline(f, l);)
+            if (std::istringstream in(l); in >> w >> type >> v) (w == "size" ? size : w == "c_min" ? least : v) = v;
+        return size > least ? size - least : 0;
+    }
+
+    std::string arcstats = "/proc/spl/kstat/zfs/arcstats";   // (a test's own file)
     mem::HostBook book;
 
 private:

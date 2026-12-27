@@ -1083,7 +1083,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
                          gib(mp.expert_ram).c_str());
         sc.keep_bytes = chats_room(mp, held);
         // (the plan's room is of the machine's RAM: other programs may hold some of it)
-        sc.host_free = [&ram] { return ram.free_now(); };
+        sc.host_free = [&ram] { return ram.free_now(true); };
         sc.host_give = [m = model.get()](uint64_t bytes) { return m->give_ram(bytes); };
     }
     if (const char* v = std::getenv("SAGUARO_HOST_RECENT_S"); v && v[0] == '1') {

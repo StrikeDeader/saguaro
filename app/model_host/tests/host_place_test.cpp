@@ -348,6 +348,9 @@ void host_ram_cases() {
     CHECK(r.book.expert_room() == 37ull << 30, "what the chats hold is no longer kept for them");
     meminfo(100, 11);
     CHECK(r.book.expert_room() == 0, "the chats come first");
+    put("arc", "9 1 0x01 1 1 1 1\nname type data\nc_min 4 " + std::to_string(8ull << 30) + "\nsize 4 " + std::to_string(38ull << 30) + "\n");
+    r.arcstats = (dir / "arc").string();
+    CHECK(r.free_now() == 1ull << 30 && r.free_now(true) == 31ull << 30, "ZFS's cache above its least is free for the chats");
 #if defined(__linux__)
     meminfo(100, 50);
     put("cgroup", "0::/a\n");
