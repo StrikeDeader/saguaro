@@ -801,6 +801,9 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     if (seat.rocm) a.ttm_limit = seat.ttm_limit_bytes ? seat.ttm_limit_bytes : probe_ttm_pinned_limit();
     if (a.mode == "serve") maya::platform::protocol_init();   // fd 1 for the frames only, before any thread
     if (a.mode == "serve") block_stop_signals();   // (before any thread: the watcher alone takes them)
+    if (a.mode == "serve" && seat.open_queues)
+        for (const int d : a.devices)
+            if (d >= 0) seat.open_queues(d);
     std::string err;
     const std::string fam_name = family_of(a, err);
     const sm::Family* fam = fam_name.empty() ? nullptr : sm::find_family(fam_name);

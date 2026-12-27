@@ -109,6 +109,7 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include "saguaro_qfn/core/recorded_facts.hpp"  // gate-plan-precheck (Ken 12-19): --facts / --dump-facts's recorded facts
 #include "saguaro_qfn/core/load_plan.hpp"       // p3-plan-at-load (CTX-3, CTX-3a, MEM-4, ERR-12): the plan at load's verdict, lines and constants
 #include "saguaro_qfn/core/memory_modes.hpp"    // p3-memory-modes (1.4 P3 item 8; MEM-11, CTX-7, D-008, D-020, D-041): the memory modes' glue - the mode, the dedicated load's byte plan, the pin's verdict (ok -> dedicated; failed -> pin_failed: the load continues shared, D-041), the lines
+#include "saguaro/mem/gpu_queues.hpp"      // prime_hw_queues (moved from here)
 #include "saguaro/mem/host_arena.hpp"      // p3-memory-modes (MEM-11 / ARCH 5.6): the dedicated step's all-at-load ensure_all (the arena itself is layer.cpp's host_arena())
 #include "saguaro/platform/lock.hpp"       // p3-memory-modes (MEM-11, ARCH 5.7 "Host locking per OS"): the platform lock library - the mlock arena, the pin check's figures, the ERR-12 fix line
 #include "saguaro_qfn/core/numa_place.hpp"      // p3-plan-at-load (CTX-3a): the card's NUMA node (device_numa_node)
@@ -451,71 +452,6 @@ void hip_stamp_copies() {
 #endif
 }
 
-#if defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
-// The R9700 / RX 9000 "bimodal prompt speed" (0.2.0 known limit).  The runtime opens the process's hardware queues
-// lazily, as the first stream of each kind is used, and the kernel's scheduler (MES) puts a queue on one of the
-// card's compute pipes when the queue first gets work.  The loader threads reach their streams in a different order
-// every start, so in about half of the starts the prompt path's two busy queues (the compute stream and the expert
-// staging stream) landed on the SAME pipe: every one of the ~30,000 hand-offs of a prompt then waits for the pipe to
-// switch queues, and a 4K prompt reads 13% slower (p620, 1,980 vs 2,290 tok/s).  Opening the queues here, one after
-// the other on the main thread and before any other thread exists, makes the placement the same in every start (and
-// it is the fast one).  Streams are destroyed again; the runtime keeps the queues.
-//   Two queues are enough (R9700, "nn": 0 slow of 32 fresh starts, unprimed 10 of 32); five (nnnnh) fixed the starts too but cost
-//   decode 2 to 3.6% and two expert slots, four normal ones did not even fix the starts.
-//   SAGUARO_HIP_QUEUE_PRIME unset: gfx1200 / gfx1201 on Linux only, "nn" (not when GPU_MAX_HW_QUEUES is 1 or 2, #3480); "0": off; any other string is a spec
-//   ('n' = a stream at the default priority, 'h' = at the highest) for experiments on other cards.
-static void prime_hw_queues() {
-    const char* env = std::getenv("SAGUARO_HIP_QUEUE_PRIME");
-    if (env != nullptr && std::strcmp(env, "0") == 0) return;
-    const char* pv = std::getenv("SAGUARO_PRIMARY_DEVICE");
-    const int dev = pv != nullptr && std::atoi(pv) > 0 ? std::atoi(pv) : 0;
-    int n_dev = 0;
-    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || dev >= n_dev) { (void) cudaGetLastError(); return; }
-    const char* spec = env != nullptr && env[0] != 0 ? env : nullptr;
-    if (spec == nullptr) {
-#if defined(_WIN32)
-        return;
-#else
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || !strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName)) {
-            (void) cudaGetLastError();
-            return;
-        }
-        // #3480: with the runtime capped to two hardware queues (GPU_MAX_HW_QUEUES=1 or 2, the user's own setting) the two
-        // primed queues are all of them: the high-priority draft stream and the side stream share them and a 4K prompt
-        // reads 39% slower (RX 9060 XT, 681-753 against 1188-1238 tok/s).  Not primed then; a spec in
-        // SAGUARO_HIP_QUEUE_PRIME still is.
-        const char* cap = std::getenv("GPU_MAX_HW_QUEUES");
-        if (cap != nullptr && std::atoi(cap) >= 1 && std::atoi(cap) <= 2) {
-            std::fprintf(stderr, "saguaro generate: GPU queues not primed: GPU_MAX_HW_QUEUES=%s leaves none for the draft stream "
-                                 "(SAGUARO_HIP_QUEUE_PRIME=nn primes them anyway)\n", cap);
-            return;
-        }
-        spec = "nn";
-#endif
-    }
-    if (dev != 0 && cudaSetDevice(dev) != cudaSuccess) { (void) cudaGetLastError(); return; }
-    void* buf = nullptr;
-    if (strata::mem_route::routed_cudaMalloc(&buf, 256) != cudaSuccess) { (void) cudaGetLastError(); return; }
-    int lo = 0, hi = 0;
-    const bool have_prio = hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess;
-    std::vector<cudaStream_t> ss;
-    for (const char* c = spec; *c != 0; ++c) {
-        cudaStream_t s = nullptr;
-        const bool ok = (*c == 'h' && have_prio) ? hipStreamCreateWithPriority(&s, hipStreamNonBlocking, hi) == hipSuccess
-                                                 : cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess;
-        if (!ok) continue;
-        cudaMemsetAsync(buf, 0, 256, s);
-        cudaStreamSynchronize(s);
-        ss.push_back(s);
-    }
-    for (cudaStream_t s : ss) cudaStreamDestroy(s);
-    (void) strata::mem_route::routed_cudaFree(buf);
-    (void) cudaGetLastError();
-    std::fprintf(stderr, "saguaro generate: opened %zu GPU queues in a fixed order (SAGUARO_HIP_QUEUE_PRIME=0 turns it off)\n", ss.size());
-}
-#endif
-
 // #1425 #1549 #1629: --ple-io direct (what --ple-io auto keeps when the table does not fit the RAM; the default
 // before 1.3.5) does unbuffered random reads of the n-gram table; on some drives
 // (DRAM-less NVMe, Windows unbuffered I/O) they run at 34 MB/s or 4-8 tok/s and a prompt reads layer 1 for minutes.
@@ -717,7 +653,12 @@ int QfnEngine::load_args_impl(int argc, char** argv) {
             return strata::core::print_geometry_path(argv[i + 1], false, stdout);
         }
 #if defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
-    prime_hw_queues();
+    {
+        const char* pv = std::getenv("SAGUARO_PRIMARY_DEVICE");
+        saguaro::mem::prime_hw_queues(pv != nullptr && std::atoi(pv) > 0 ? std::atoi(pv) : 0,
+            [](size_t n) { void* p = nullptr; return strata::mem_route::routed_cudaMalloc(&p, n) == cudaSuccess ? p : nullptr; },
+            [](void* p) { (void) strata::mem_route::routed_cudaFree(p); });
+    }
 #endif
     // seam S1 (unit 1a): the state's Options, made here as the local was (its defaults read the environment)
     strata::config::Options& o = state_.options.emplace();

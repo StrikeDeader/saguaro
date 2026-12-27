@@ -1,4 +1,5 @@
 // runtime/sample/src/device_picker.cpp - picker.hpp on a card. One source for CUDA and HIP (hip_compat).
+#include "saguaro/mem/gpu_queues.hpp"
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/sample/picker.hpp"
 
@@ -16,7 +17,7 @@ public:
     DevicePicker(mem::PartMemory& memory, int dev, const Sampler::Backend& backend) : mem_(memory), dev_(dev), be_(backend) {}
     ~DevicePicker() override {
         release();
-        if (stream_ && cudaSetDevice(dev_) == cudaSuccess) cudaStreamDestroy(stream_);
+        if (stream_ && mine_ && cudaSetDevice(dev_) == cudaSuccess) cudaStreamDestroy(stream_);
     }
 
     void reserve(const float* window, int rows, int width, int vocab) override {
@@ -88,7 +89,7 @@ private:
     }
     // both sides of the staging; the stream is idle here (every pick ends in a wait)
     bool room(size_t n) {
-        if (!stream_ && (cudaSetDevice(dev_) != cudaSuccess || cudaStreamCreate(&stream_) != cudaSuccess)) return false;
+        if (!stream_ && (cudaSetDevice(dev_) != cudaSuccess || (stream_ = mem::host_wait_stream(dev_, mine_)) == nullptr)) return false;
         if (n <= room_) return true;
         n = std::max(n, 2 * room_);
         release();
@@ -112,6 +113,7 @@ private:
     int dev_;
     Sampler::Backend be_;
     cudaStream_t stream_ = nullptr;
+    bool mine_ = true;
     int32_t *card_ = nullptr, *host_ = nullptr;
     size_t room_ = 0;
     std::vector<char> launched_;

@@ -3,6 +3,7 @@
 
 #include "qfn_spec.hpp"
 
+#include "saguaro/mem/gpu_queues.hpp"
 #include "saguaro_qfn/core/layer.hpp"
 #include "saguaro_qfn/core/on_device.hpp"
 #include "saguaro_qfn/core/session.hpp"
@@ -33,13 +34,15 @@ struct StateBinding::Impl {
         uint64_t conv = 0;
         uint64_t stamp = 0;                               // the state's stamp the seat last saw
         int64_t pos = -1;                                 // ... and where it stood
-        int64_t cells = 0;
+        int64_t cells = 0, fitted = 0;                    // fitted: the cells its own arrays were last grown to
         uint64_t version = 0, used = 0;
         bool busy = false;
     };
 
     strata::core::ModelGeometry g;
     std::vector<StateStage> stages;
+    std::vector<cudaStream_t> own;   // a stage each: this thread waits on it while other chats' windows run
+    std::vector<char> own_mine;
     std::vector<uint64_t> bytes;
     std::vector<void*> carves;
     std::vector<int> carve_dev;
@@ -49,6 +52,10 @@ struct StateBinding::Impl {
     uint64_t tick = 0, versions = 0, stamps = 0;
 
     ~Impl() {
+        for (size_t k = 0; k < own.size(); ++k) {
+            const OnDevice on(stages[k].dev);
+            if (own_mine[k] && own[k] != nullptr) (void) cudaStreamDestroy(own[k]);
+        }
         for (Seat& s : seats)
             for (auto& u : s.ses)
                 if (u != nullptr && u->qsa_states != nullptr) strata::core::session_release(*u);
@@ -160,10 +167,10 @@ struct StateBinding::Impl {
             for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
                 const QsaState& q = ss.qsa_states[ss.qsa_ord0 + j];
                 if (cudaMemcpyAsync(q.idx_pooled + pos / g.idx_block * g.idx_key_dim, q.idx_dead, (size_t) g.idx_key_dim * 4,
-                                    cudaMemcpyDeviceToDevice, nullptr) != cudaSuccess)
+                                    cudaMemcpyDeviceToDevice, own[k]) != cudaSuccess)
                     return false;
             }
-            if (cudaStreamSynchronize(nullptr) != cudaSuccess) return false;
+            if (cudaStreamSynchronize(own[k]) != cudaSuccess) return false;
         }
         return true;
     }
@@ -176,9 +183,9 @@ struct StateBinding::Impl {
             for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
                 const QsaState& q = ss.qsa_states[ss.qsa_ord0 + j];
                 if (q.kv_mode == 1)
-                    strata::kernels::kv_stream_reset(q.map, nullptr, std::min(q.n_pages, strata::core::qsa_follow_backed_cells(q) / g.idx_block));
+                    strata::kernels::kv_stream_reset(q.map, own[k], std::min(q.n_pages, strata::core::qsa_follow_backed_cells(q) / g.idx_block));
             }
-            (void) cudaStreamSynchronize(nullptr);
+            (void) cudaStreamSynchronize(own[k]);
         }
     }
 };
@@ -201,9 +208,18 @@ bool StateBinding::init(const strata::core::ModelGeometry& g, std::span<const St
     }
     m->seats.resize((size_t) std::max(1, seats));
     m->bytes.assign(stages.size(), 0);
+    m->own.assign(stages.size(), nullptr);
+    m->own_mine.assign(stages.size(), 0);
     for (size_t k = 0; k < stages.size(); ++k) {
         const StateStage& st = stages[k];
         const OnDevice on(st.dev);
+        bool mine = false;
+        if ((m->own[k] = saguaro::mem::host_wait_stream(st.dev, mine)) == nullptr) {
+            (void) cudaGetLastError();
+            err = "no stream for the seats on card " + std::to_string(st.dev);
+            return false;
+        }
+        m->own_mine[k] = mine;
         const uint64_t bytes = strata::core::session_bytes(g, max_cells, st.own->k, st.layer_begin, st.layer_end, 3);
         const QsaState* rope = g.n_qsa_layers() > 0 ? &st.own->qsa_states[st.own->qsa_primary()] : nullptr;
         for (Impl::Seat& s : m->seats) {
@@ -246,8 +262,9 @@ bool StateBinding::fit_window(const RowState& row, int64_t end, int& dev, const 
         const OnDevice on(dev = p_->stages[k].dev);
         const SessionState& ss = *row.stages[k];
         uint64_t more = 0;
-        for (int64_t j = 0; room && j < ss.qsa_alloc; ++j) more += strata::core::qsa_window_short(ss.qsa_states[ss.qsa_ord0 + j], cells);
-        if (more > 0) room(dev, more);
+        for (int64_t j = 0; (room || grows) && j < ss.qsa_alloc; ++j) more += strata::core::qsa_window_short(ss.qsa_states[ss.qsa_ord0 + j], cells);
+        if (more > 0 && grows) grows();
+        if (more > 0 && room) room(dev, more);
         for (int64_t j = 0; j < ss.qsa_alloc; ++j)
             if (!strata::core::qsa_window_back(ss.qsa_states[ss.qsa_ord0 + j], cells)) return false;
     }
@@ -284,6 +301,7 @@ bool StateBinding::bind(const SeqView& row, RowState& out, std::string& err) {
         return false;
     }
     // the arrays the seat keeps itself (a streamed state's page table, the shared RoPE rows) as far as the parts go
+    if (grows && (moved || s.cells > s.fitted)) grows();
     for (size_t k = 0; k < m.stages.size(); ++k) {
         const OnDevice on(m.stages[k].dev);
         if (!strata::core::session_host_fit(*s.ses[k], s.cells)) {
@@ -291,11 +309,12 @@ bool StateBinding::bind(const SeqView& row, RowState& out, std::string& err) {
             return false;
         }
     }
+    s.fitted = s.cells;
     if (row.pos == 0) {
         for (size_t k = 0; k < m.stages.size(); ++k) {
             const OnDevice on(m.stages[k].dev);
-            strata::core::session_zero(*s.ses[k], m.g, nullptr, nullptr);
-            if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+            strata::core::session_zero(*s.ses[k], m.g, nullptr, m.own[k]);
+            if (cudaStreamSynchronize(m.own[k]) != cudaSuccess) {
                 err = "the conversation's state could not be cleared";
                 return false;
             }

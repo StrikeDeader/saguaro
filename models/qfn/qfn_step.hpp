@@ -130,6 +130,7 @@ private:
     bool launch(Window& w);
     bool land(Window& w, std::string& err);
     bool land_runs(Window& w, std::string& err);
+    bool logits_down(int t, float* host);                    // on copy_: there when it was waited for
     void feed_runs();
     bool commit_ran(int hbase);
     void graphs_of(const RowState& row, uint64_t conv);
@@ -157,6 +158,7 @@ private:
     int lane_windows_ = 1;
     float* res_ = nullptr;
     cudaStream_t copy_ = nullptr;
+    bool copy_mine_ = true;
     bool told_quiet_ = true;
     std::span<RowRun> runs_;
     const std::atomic<bool>* runs_stop_ = nullptr;

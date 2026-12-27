@@ -19,7 +19,20 @@ static std::unique_ptr<saguaro::sample::WindowPicker> make_picker(saguaro::mem::
 }
 #endif
 
+#if defined(SAGUARO_HOST_DEVICE) && defined(SAGUARO_HOST_HIP) && !defined(SAGUARO_HIP_GFX906)
+#include "saguaro/mem/backend.hpp"
+#include "saguaro/mem/gpu_queues.hpp"
+
+static void open_queues(int dev) {
+    setenv("SAGUARO_MTP_HIP_PRIO", "1", 0);   // (on every AMD card: the host waits for a drafter while other chats' windows run)
+    saguaro::mem::Backend* be = saguaro::mem::make_cuda_backend();
+    saguaro::mem::prime_hw_queues(dev, [&](size_t n) { void* p = nullptr; return be->alloc_device(dev, n, &p) == saguaro::mem::BackendError::ok ? p : nullptr; },
+                                  [&](void* p) { be->free_device(p); });
+}
+#endif
+
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 int main(int argc, char** argv) {
@@ -38,6 +51,9 @@ int main(int argc, char** argv) {
 #if defined(SAGUARO_HOST_DEVICE) && defined(SAGUARO_HOST_HIP)
     saguaro::app::HostSeat seat;
     seat.make_picker = &make_picker;
+#if !defined(SAGUARO_HIP_GFX906)
+    seat.open_queues = &open_queues;
+#endif
     seat.rocm = true;   // (hipHostMalloc's pinned host tier, within TTM's pages_limit: F11)
     return saguaro::app::host_main(argc, argv, &saguaro::mem::make_device_part_memory, seat);
 #elif defined(SAGUARO_HOST_DEVICE)

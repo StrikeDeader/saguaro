@@ -2,6 +2,7 @@
 // mem::Backend (MEM-1: backend_cuda.cpp holds the raw calls); the copies and the zero fill through the device
 // runtime. One source for CUDA, HIP (include/saguaro/hip_compat) and gpu::fake (src/gpu/fake/compat).
 #include "saguaro/mem/backend.hpp"
+#include "saguaro/mem/gpu_queues.hpp"
 #include "saguaro/mem/part_memory.hpp"
 
 #include <cuda_runtime.h>
@@ -16,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -28,7 +30,7 @@ public:
     ~DevicePartMemory() override {
         while (!ranges_.empty()) range_close(ranges_.begin()->first);
         for (const auto& [dev, s] : own_)
-            if (cudaSetDevice(dev) == cudaSuccess) (void) cudaStreamDestroy(s);
+            if (s.mine && s.s != nullptr && cudaSetDevice(dev) == cudaSuccess) (void) cudaStreamDestroy(s.s);
     }
 
     void* alloc(int dev, size_t bytes) override {
@@ -144,11 +146,9 @@ public:
                                  : src_dev < 0 ? cudaMemcpyHostToDevice
                                                : cudaMemcpyDeviceToDevice;
         if (cudaSetDevice(dst_dev >= 0 ? dst_dev : src_dev) != cudaSuccess) return false;
-        if (dst_dev >= 0 && src_dev >= 0) {   // (cudaMemcpy returns before a card-to-card copy is done: the source may go next)
-            cudaStream_t s = own_stream(dst_dev);
-            return s != nullptr && cudaMemcpyAsync(dst, src, bytes, k, s) == cudaSuccess && cudaStreamSynchronize(s) == cudaSuccess;
-        }
-        return cudaMemcpy(dst, src, bytes, k) == cudaSuccess;
+        // (not cudaMemcpy: its stream may lie behind a step on AMD, and it returns before a card-to-card copy is done)
+        cudaStream_t s = own_stream(dst_dev >= 0 ? dst_dev : src_dev);
+        return s != nullptr && cudaMemcpyAsync(dst, src, bytes, k, s) == cudaSuccess && cudaStreamSynchronize(s) == cudaSuccess;
     }
     bool zero(void* p, int dev, size_t bytes) override {
         if (dev < 0) return std::memset(p, 0, bytes), true;
@@ -223,9 +223,10 @@ private:
     };
 
     cudaStream_t own_stream(int dev) {
-        cudaStream_t& s = own_[dev];
-        if (s == nullptr && cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) s = nullptr;
-        return s;
+        std::lock_guard<std::mutex> lk(own_mu_);   // (the saves copy on their own thread)
+        Own& o = own_[dev];
+        if (o.s == nullptr) o.s = host_wait_stream(dev, o.mine);
+        return o.s;
     }
     // Zeroed on a stream of its own: the card's other work (a step waiting for its experts) is not waited for.
     bool zero(int dev, void* p, size_t bytes) {
@@ -296,7 +297,12 @@ private:
 
     Backend* be_;
     std::map<void*, Range> ranges_;
-    std::map<int, cudaStream_t> own_;
+    struct Own {
+        cudaStream_t s = nullptr;
+        bool mine = true;
+    };
+    std::map<int, Own> own_;
+    std::mutex own_mu_;
     int same_ = -1;
 };
 

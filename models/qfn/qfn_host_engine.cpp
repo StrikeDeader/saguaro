@@ -130,6 +130,9 @@ public:
                               &st.stages[i]->ss});
         room_note("before the chats' seats");
         if (!seats_.init(*st.g, stages, parts, seats, st.options->max_context, err)) return false;
+#if defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)
+        seats_.grows = [this] { (void) pipe_.drain(); };   // (a map and its zero fill go behind the steps' commands on AMD)
+#endif
         StepPipe::Setup s;
         for (size_t i = 0; i <= st.stages.size(); ++i) s.stages.push_back(&stage_ver(i));
         s.state = &seats_;

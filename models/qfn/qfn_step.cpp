@@ -1,5 +1,6 @@
 // models/qfn/qfn_step.cpp - see qfn_step.hpp.  pump(), the commits and the doorbell thread are generate.cpp's (pump,
 // pm_verdict, adm_run's Bells).
+#include "saguaro/mem/gpu_queues.hpp"
 #include "saguaro_qfn/core/mem_route.hpp"
 #include "qfn_faults.hpp"
 #include "qfn_step.hpp"
@@ -22,7 +23,7 @@ StepPipe::~StepPipe() {
     timing_line();
     read_beside(false);
     const OnDevice on(s_.stages.back()->device());
-    if (copy_ != nullptr) (void) cudaStreamDestroy(copy_);
+    if (copy_ != nullptr && copy_mine_) (void) cudaStreamDestroy(copy_);
     if (res_ != nullptr) (void) strata::mem_route::routed_cudaFree(res_);
 }
 
@@ -42,7 +43,7 @@ bool StepPipe::init(const Setup& s, std::string& err) {
     }
     const OnDevice on(stage(n - 1).device());
     const size_t bytes = (size_t) seats * (size_t) kRows * (size_t) s_.residual * sizeof(float);
-    if (cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess ||
+    if ((copy_ = saguaro::mem::host_wait_stream(stage(n - 1).device(), copy_mine_)) == nullptr ||
         strata::mem_route::routed_cudaMalloc((void**) &res_, bytes) != cudaSuccess) {
         (void) cudaGetLastError();
         err = "no VRAM for the last layer's rows of " + std::to_string(seats) + " chats";
@@ -242,6 +243,15 @@ void StepPipe::feed_runs() {
     }
 }
 
+bool StepPipe::logits_down(int t, float* host) {
+    strata::core::Verifier& v = stage(lanes() - 1);
+#if defined(SAGUARO_GPU_METAL)
+    return v.copy_logits(t, host);
+#else
+    return cudaMemcpyAsync(host, v.device_logits(t), (size_t) s_.vocab * sizeof(float), cudaMemcpyDeviceToHost, copy_) == cudaSuccess;
+#endif
+}
+
 bool StepPipe::land_runs(Window& w, std::string& err) {
     strata::core::Verifier& v = stage(lanes() - 1);
     const OnDevice on(v.device());
@@ -254,7 +264,7 @@ bool StepPipe::land_runs(Window& w, std::string& err) {
         if (v.nonfinite_in(t) && r.err.empty()) r.err = "non-finite logits (#879) at position " + std::to_string(w.pos[t]);
         if (r.dst != nullptr && (int64_t) w.cell[t] + 1 == r.n)
             ok = r.on_device ? cudaMemcpyAsync(r.dst, v.device_logits(t), row * sizeof(float), cudaMemcpyDeviceToDevice, copy_) == cudaSuccess
-                             : v.copy_logits(t, r.dst);
+                             : logits_down(t, r.dst);
         if (ok && R != nullptr)
             ok = cudaMemcpyAsync(const_cast<float*>(residuals(w.rows[t])) + (size_t) c * res, R + (size_t) t * res, res * sizeof(float),
                                  cudaMemcpyDeviceToDevice, copy_) == cudaSuccess;
@@ -397,7 +407,7 @@ bool StepPipe::land(Window& w, std::string& err) {
         }
         ok = to.where != sample::Where::kHost
                  ? cudaMemcpyAsync(dst + w.cell[t] * row, v.device_logits(t), row * sizeof(float), cudaMemcpyDeviceToDevice, copy_) == cudaSuccess
-                 : v.copy_logits(t, dst + w.cell[t] * row);
+                 : logits_down(t, dst + w.cell[t] * row);
         if (ok && R != nullptr)
             ok = cudaMemcpyAsync(const_cast<float*>(residuals(w.rows[t])) + (size_t) c * res, R + (size_t) t * res, res * sizeof(float),
                                  cudaMemcpyDeviceToDevice, copy_) == cudaSuccess;

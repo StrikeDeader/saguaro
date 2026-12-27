@@ -51,6 +51,8 @@ struct HostSeat {
     uint64_t ttm_limit_bytes = 0;
     // the GPU build's token picks on the head's card (null: on the host)
     std::unique_ptr<sample::WindowPicker> (*make_picker)(mem::PartMemory& memory, int head_dev) = nullptr;
+    // serve: a card's hardware queues opened before any other use of it (null: nothing to do)
+    void (*open_queues)(int dev) = nullptr;
 };
 
 // The program; `memory` builds the part memory the conversations live in (the device seat in a GPU build, the
