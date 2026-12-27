@@ -475,6 +475,7 @@ struct CardBudget {
     std::vector<int> devs;
     std::vector<uint64_t> state, room, given;
     std::vector<char> gave;   // a give-way since the last quiet point
+    std::vector<uint64_t> lent;   // of `given`, what the picture encoder has: no conversation's budget meanwhile
     std::vector<char> floor_said;
     std::function<uint64_t(int dev, uint64_t bytes)> give_way, take_back;   // the family's (Model::give_way/take_back)
     // SAGUARO_HOST_GIVEWAY_TABLE (ref/ELASTIC-HOST-PLAN.md 5.1): the compiled give-way table's sources.  Each
@@ -500,6 +501,7 @@ struct CardBudget {
         state = st;
         state.resize(d.size(), 0);
         room.assign(d.size(), 0);
+        lent.assign(d.size(), 0);
         given.assign(d.size(), 0);
         gave.assign(d.size(), 0);
         floor_said.assign(d.size(), 0);
@@ -550,6 +552,27 @@ struct CardBudget {
                          dev, name.c_str(), (unsigned long long) got, (double) got / (1 << 20),
                          (unsigned long long) conv, (double) bytes / (1 << 20), failed ? " (the card refused it)" : "");
         return got;
+    }
+    // The picture encoder's room: the cache gives way for it down to its floor.
+    uint64_t lend(int dev, uint64_t bytes) {
+        const int i = index(dev);
+        if (i < 0 || !give_way) return 0;
+        const size_t k = (size_t) i;
+        const uint64_t left = room[k] > given[k] ? room[k] - given[k] : 0;
+        const uint64_t want = slot[k] ? std::min((bytes + slot[k] - 1) / slot[k] * slot[k], left / slot[k] * slot[k]) : std::min(bytes, left);
+        if (want == 0) return 0;
+        const uint64_t got = give_way(dev, want);
+        given[k] += got;
+        lent[k] += got;
+        std::fprintf(stderr, "[host] card %d: mem.give owner=%s bytes=%llu (%.2f MiB) for the picture encoder\n", dev, name.c_str(),
+                     (unsigned long long) got, (double) got / (1 << 20));
+        return got;
+    }
+    void lend_back(int dev) {   // (the next quiet point gives it to the cache)
+        const int i = index(dev);
+        if (i < 0) return;
+        state[(size_t) i] += lent[(size_t) i];
+        lent[(size_t) i] = 0;
     }
     // a quiet point: the budget the conversations no longer fill back to the cache; the bytes it took
     uint64_t quiet(int dev, uint64_t used) {

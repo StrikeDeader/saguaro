@@ -2173,7 +2173,7 @@ bool MtpDrafter::record_pass_rest(int S, const std::vector<MtpDrafter*>& parts, 
     return true;
 }
 
-bool MtpDrafter::bind_kv(void* kv, void* scale, int64_t cells, bool host, std::string& err) {
+bool MtpDrafter::bind_kv(void* kv, void* scale, int64_t cells, int64_t kv_run, int64_t scale_run, bool host, std::string& err) {
     if (!ext_kv_) { err = "mtp: bind_kv needs set_external_kv before load"; return false; }
     if (kv == nullptr || scale == nullptr) { err = "mtp: the draft layer's K/V has no memory"; return false; }
     if (host != (st_.kv_mode == 2)) {
@@ -2181,9 +2181,11 @@ bool MtpDrafter::bind_kv(void* kv, void* scale, int64_t cells, bool host, std::s
                    : "mtp: the draft layer's K/V is a ring and needs its copy in RAM";
         return false;
     }
-    if (kv == ext_at_[0] && scale == ext_at_[1] && cells == ext_cells_) return true;   // (V starts `cells` cells after K)
-    const OnDevice on_device(device_);
     const strata::kernels::QsaShapes s = shapes_of(*g_);
+    ext_cells_ = cells;
+    if (!host) st_.n_slots = cells / s.page_size;
+    if (kv == ext_at_[0] && scale == ext_at_[1] && kv_run == ext_run_[0] && scale_run == ext_run_[1]) return true;
+    const OnDevice on_device(device_);
     uint8_t *k = (uint8_t*) kv, *sc = (uint8_t*) scale;
     if (host) {
         void *kd = nullptr, *sd = nullptr;
@@ -2196,17 +2198,14 @@ bool MtpDrafter::bind_kv(void* kv, void* scale, int64_t cells, bool host, std::s
         sc = (uint8_t*) sd;
     }
     drop_host_graphs();   // (they hold the old addresses)
-    const uint64_t rows = (uint64_t) cells * (uint64_t) s.n_head_kv;
-    int8_t *kq = (int8_t*) k, *vq = kq + rows * (uint64_t) s.head_dim;
-    uint16_t *ks = (uint16_t*) sc, *vs = ks + rows * (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP);
+    int8_t *kq = (int8_t*) k, *vq = kq + (uint64_t) (kv_run * s.n_head_kv) * (uint64_t) s.head_dim;
+    uint16_t *ks = (uint16_t*) sc, *vs = ks + (uint64_t) (scale_run * s.n_head_kv) * (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP);
     if (host) st_.host.k_q = kq, st_.host.v_q = vq, st_.host.k_scale = ks, st_.host.v_scale = vs;
-    else {
-        st_.k_q = kq, st_.v_q = vq, st_.k_scale = ks, st_.v_scale = vs;
-        st_.n_slots = cells / s.page_size;
-    }
+    else st_.k_q = kq, st_.v_q = vq, st_.k_scale = ks, st_.v_scale = vs;
     ext_at_[0] = kv;
     ext_at_[1] = scale;
-    ext_cells_ = cells;
+    ext_run_[0] = kv_run;
+    ext_run_[1] = scale_run;
     return true;
 }
 

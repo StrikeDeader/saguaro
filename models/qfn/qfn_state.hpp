@@ -43,7 +43,7 @@ struct RowState {
     int seat = -1;                                            // 0 .. seats - 1: the batch windows' slot
     std::span<strata::core::SessionState* const> stages;      // in stage order
     // Moves when any device address in `stages` did: what was built over the older ones (pointer tables in device
-    // memory, captured graphs) is built again.  Never the same for two conversations on one seat.
+    // memory, captured graphs) is built again.  A conversation that takes a seat over the same memory (StatePart::in_place) keeps it.
     uint64_t version = 0;
 };
 

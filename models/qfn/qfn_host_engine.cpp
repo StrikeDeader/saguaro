@@ -280,6 +280,10 @@ public:
     }
 
     int64_t vocab() const override { return vocab_; }
+    std::vector<int64_t> split() const override {
+        const LoadState& st = const_cast<QfnEngine&>(engine_).state();
+        return st.stages.empty() ? std::vector<int64_t>{} : std::vector<int64_t>(st.split_at.begin(), st.split_at.end());
+    }
     int max_window() const override { return kWindowRows; }
 
     ~Engine() override {
@@ -378,6 +382,9 @@ private:
             else residency_upload();
         };
         if (tier_) tier_->tier.lent_landing = [this] { return read_ && read_->loan_out(); };
+        r.pictures = [this](const RowState& row, std::span<const PictureRows> pics, int64_t reach, const float* const*& rows, std::string& e) {
+            return pictures(row, pics, reach, rows, e);
+        };
         r.stop = stop_;
         if (!r.init(err)) return false;
         experts_->after_load([&r](size_t k) { return k < r.prompt.pf_parts.size() ? (int64_t) r.prompt.pf_parts[k].first : -1; });

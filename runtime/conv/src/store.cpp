@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <utility>
 
 namespace saguaro::conv {
 
@@ -67,8 +68,8 @@ bool copy_cells(mem::PartMemory& m, const model::StatePart& p, const model::Part
     if (n <= 0) return true;
     const size_t rb = run_bytes(p);
     for (int64_t b = 0; b < runs(p); ++b) {
-        char* d = static_cast<char*>(dst.base) + (size_t) (b * dst.cells + dst_off) * rb;
-        const char* x = static_cast<const char*>(src.base) + (size_t) (b * src.cells + src_off) * rb;
+        char* d = static_cast<char*>(dst.base) + (size_t) (b * dst.stride() + dst_off) * rb;
+        const char* x = static_cast<const char*>(src.base) + (size_t) (b * src.stride() + src_off) * rb;
         if (!m.copy(d, dst.dev, x, src.dev, (size_t) n * rb)) return false;
     }
     return true;
@@ -136,6 +137,7 @@ Store::Store(const model::ModelSpec& spec, mem::PartMemory& memory, StoreConfig 
     pad_ = unit > 1 ? 2 * unit : 0;
     cap_cells_ = (cfg_.max_cells + unit - 1) / unit * unit + pad_;
     cfg_.part_dev.resize(spec_.state.size(), 0);
+    moves_.assign(spec_.state.size(), 0);
     for (size_t i = 0; i < spec_.state.size(); ++i)
         if (spec_.state[i].tiers == model::Tier::host) cfg_.part_dev[i] = -1;
     if (!cfg_.dir.empty())
@@ -147,8 +149,12 @@ Store::~Store() {
     io_.reset();   // (the writer reads the records' memory)
     for (Record* r : recs_) {
         free_views(*r);
+        release_kept(*r);
         delete r;
     }
+    for (Place& p : places_)
+        for (void* b : p.base)
+            if (b != nullptr) mem_.range_close(b);
 }
 
 std::vector<Record*> Store::records() { return recs_; }
@@ -271,16 +277,16 @@ bool Store::park_for_room(const Record* self) {
 }
 
 // The card's own word: past card_floor it counts as refused (another process may have taken what the plan left).
-void* Store::card_take(int dev, size_t bytes) {
+void* Store::card_take(int dev, size_t bytes, const Take& take) {
     if (cfg_.card_floor) {
         size_t fr = 0, tot = 0;
         mem_.mem_info(dev, &fr, &tot);
         if (tot && fr < bytes + cfg_.card_floor) return nullptr;
     }
-    return mem_.alloc(dev, bytes);
+    return take ? take() : mem_.alloc(dev, bytes);
 }
 
-void* Store::dev_alloc(int dev, size_t bytes, const Record* self, bool fixed) {
+void* Store::dev_alloc(int dev, size_t bytes, const Record* self, bool fixed, const Take& take) {
     if (dev < 0) return mem_.alloc(dev, bytes);
     // (what the budget has to find: a booked row's fixed part has its room)
     const auto ask = [&] { return fixed && cfg_.booked_rows > 0 ? (size_t) (fixed_past(dev, bytes) - fixed_past(dev, 0)) : bytes; };
@@ -299,15 +305,15 @@ void* Store::dev_alloc(int dev, size_t bytes, const Record* self, bool fixed) {
             if (!park_for_room(self)) break;
         }
     if (cfg_.make_room && ask() > 0) cfg_.make_room(dev, ask(), false, conv);
-    if (void* b = card_take(dev, bytes)) return b;
+    if (void* b = card_take(dev, bytes, take)) return b;
     give(bytes);
-    if (void* b = card_take(dev, bytes)) return b;
+    if (void* b = card_take(dev, bytes, take)) return b;
     if (cfg_.make_room) {
         cfg_.make_room(dev, bytes, true, conv);
-        if (void* b = card_take(dev, bytes)) return b;
+        if (void* b = card_take(dev, bytes, take)) return b;
     }
     while (park_for_room(self))
-        if (void* b = card_take(dev, bytes)) return b;
+        if (void* b = card_take(dev, bytes, take)) return b;
     return nullptr;
 }
 
@@ -324,7 +330,10 @@ bool Store::alloc_views(Record& r, int64_t cells, std::string& err) {
             r.views[i].split = r.views[i].host.cells;
             continue;
         }
-        void* b = pinned(i) ? host_alloc(bytes) : dev_alloc(dev, bytes, &r, !per_cell(p));
+        bool none = true;
+        void* b = in_place(i) ? place_part(r, i, pc, none) : nullptr;
+        const bool placed = !none;
+        if (none) b = pinned(i) ? host_alloc(bytes) : dev_alloc(dev, bytes, &r, !per_cell(p));
         if (!b) {
             short_ = true;
             err = "conv: no memory for part " + p.name + " (" + std::to_string(bytes) + " bytes on " +
@@ -340,6 +349,7 @@ bool Store::alloc_views(Record& r, int64_t cells, std::string& err) {
         reg.bytes = bytes;
         reg.cells = per_cell(p) ? pc : 0;
         reg.dev = dev;
+        reg.run_cells = placed ? std::max<int64_t>(1, up(p, cap())) : 0;
         if (per_cell(p) && p.tiers == model::Tier::host) v.split = pc;   // a host-only part: all of it below split
     }
     r.tier = Tier::device;
@@ -371,9 +381,66 @@ void* Store::host_alloc(size_t bytes) {
 }
 
 void Store::release_region(size_t i, model::PartRegion& reg) {
+    if (reg.base && reg.run_cells > 0) (void) mem_.range_fit(reg.base, 0);   // (a card's later fixed parts: the first one's to give)
+    else
     if (reg.base && pinned(i)) mem_.release_pinned(reg.base);
     else if (reg.base) mem_.release(reg.base, reg.dev);
     reg = model::PartRegion{};
+}
+
+// The place whose addresses the record's in-place parts take: the one it had, else the first no other in memory has (one
+// a saved conversation had last of all), so a chat that comes back, or the next one, meets the same addresses.
+int Store::place_of(Record& r) {
+    const auto held = [&](int p, bool files) {
+        return std::any_of(recs_.begin(), recs_.end(), [&](const Record* q) { return q != &r && q->place == p && (files || q->tier != Tier::file); });
+    };
+    if (r.place >= 0 && !held(r.place, false)) return r.place;
+    r.place = -1;
+    for (const bool files : {true, false})
+        for (int p = 0; r.place < 0 && p < (int) places_.size(); ++p)
+            if (!held(p, files)) r.place = p;
+    if (r.place < 0) {
+        r.place = (int) places_.size();
+        places_.push_back({std::vector<void*>(spec_.state.size(), nullptr)});
+    }
+    return r.place;
+}
+
+void* Store::place_part(Record& r, size_t i, int64_t cells, bool& none) {
+    const model::StatePart& p = spec_.state[i];
+    none = true;
+    if (moves_[i]) return nullptr;
+    const int dev = p.tiers == model::Tier::host ? -1 : cfg_.part_dev[i];
+    // (a card's fixed parts lie in one range: each alone would round up to a whole chunk)
+    size_t own = i, off = 0, all = 0;
+    if (!per_cell(p)) {
+        bool first = true;
+        for (size_t k = 0; k < spec_.state.size(); ++k) {
+            if (!in_place(k) || per_cell(spec_.state[k]) || cfg_.part_dev[k] != dev) continue;
+            if (std::exchange(first, false)) own = k;
+            if (k < i) off = all + (size_t) ((spec_.state[k].fixed_bytes + 255) & ~255ull);
+            all += (size_t) ((spec_.state[k].fixed_bytes + 255) & ~255ull);
+        }
+        if (moves_[own]) return nullptr;
+    }
+    const size_t rb = per_cell(p) ? run_bytes(p) : 0, want = per_cell(p) ? (size_t) cells * rb : all;
+    void*& base = places_[(size_t) place_of(r)].base[own];
+    if (base == nullptr) base = mem_.range_open(dev, per_cell(p) ? runs(p) : 1, per_cell(p) ? (size_t) up(p, cap()) * rb : all);
+    if (base == nullptr) {
+        moves_[own] = 1;
+        return nullptr;
+    }
+    none = false;
+    placed_ = true;
+    const size_t more = mem_.range_more(base, want);
+    void* const at = base;
+    const Take fit = [&]() -> void* { return mem_.range_fit(at, want) ? at : nullptr; };
+    void* got = at;
+    if (more > 0) {
+        if (dev >= 0) got = dev_alloc(dev, more, &r, !per_cell(p), fit);
+        else if (got = fit(); got == nullptr && give_saved_copies(more) > 0) got = fit();
+    }
+    return got != nullptr ? static_cast<char*>(got) + off : nullptr;
 }
 
 // Doubled from the first size; a state with pinned host parts (it may run to a million positions) in steps of 131072
@@ -381,6 +448,7 @@ void Store::release_region(size_t i, model::PartRegion& reg) {
 int64_t Store::cells_for(int64_t need) const {
     constexpr int64_t kStep = 131072;
     int64_t cells = std::max<int64_t>(1, cfg_.initial_cells);
+    if (placed_) return std::min((need + cells - 1) / cells * cells, cap());   // (a step more copies nothing)
     const bool steps = std::any_of(spec_.state.begin(), spec_.state.end(), [](const model::StatePart& p) { return p.pinned; });
     while (cells < need && !(steps && cells >= kStep)) cells *= 2;
     if (cells < need) cells = (need + kStep - 1) / kStep * kStep;
@@ -708,7 +776,10 @@ bool Store::ensure_cells(Record& r, int64_t need, std::string& err) {
               std::to_string(cfg_.max_cells);
         return false;
     }
-    if (before_move) before_move(r.id);
+    bool move = false;
+    for (size_t i = 0; i < spec_.state.size(); ++i)
+        move = move || (per_cell(spec_.state[i]) && primary(spec_.state[i], r.views[i]).run_cells == 0);
+    if (move && before_move) before_move(r.id);
     claim(r);
     need += pad_;
     const int64_t cells = cells_for(need);
@@ -724,6 +795,20 @@ bool Store::ensure_cells(Record& r, int64_t need, std::string& err) {
         const int64_t want = up(p, windowed(i) ? std::min(cells, cfg_.window_cells) : cells);
         if (want <= reg.cells) continue;
         const size_t bytes = (size_t) want * p.bytes_per_cell;
+        if (reg.run_cells > 0) {
+            bool none = false;
+            if (place_part(r, i, want, none) == nullptr) {
+                short_ = true;
+                recount(r);
+                err = "conv: no memory to grow part " + p.name + " to " + std::to_string(want) + " positions";
+                return false;
+            }
+            reg.cells = want;
+            reg.bytes = bytes;
+            if (p.tiers == model::Tier::host) r.views[i].split = want;
+            grew = true;
+            continue;
+        }
         void* b = pinned(i) ? host_alloc(bytes) : dev_alloc(reg.dev, bytes, &r);
         const model::PartRegion fresh{b, bytes, want, reg.dev};
         short_ = !b;
@@ -821,7 +906,7 @@ std::vector<Piece> Store::pieces_of(const Record& r) const {
             const model::PartRegion& hr = kept ? r.kept[i] : r.views[i].host;
             u64((uint64_t) used * p.bytes_per_cell);
             for (int64_t k = 0; k < runs(p); ++k)
-                lent(static_cast<const uint8_t*>(hr.base) + (size_t) (k * hr.cells) * run_bytes(p), -1, (size_t) used * run_bytes(p));
+                lent(static_cast<const uint8_t*>(hr.base) + (size_t) (k * hr.stride()) * run_bytes(p), -1, (size_t) used * run_bytes(p));
         } else if (r.tier == Tier::host && !kept) {
             u64(r.parked[i].size());
             lent(r.parked[i].data(), -1, r.parked[i].size());
@@ -835,12 +920,12 @@ std::vector<Piece> Store::pieces_of(const Record& r) const {
             const size_t rb = run_bytes(p);
             u64((uint64_t) u * p.bytes_per_cell);
             for (int64_t k = 0; k < runs(p); ++k) {
-                lent(static_cast<const uint8_t*>(hr.base) + (size_t) (k * hr.cells) * rb, -1, (size_t) h * rb);
+                lent(static_cast<const uint8_t*>(hr.base) + (size_t) (k * hr.stride()) * rb, -1, (size_t) h * rb);
                 if (kept) {
                     lent(r.parked[i].data() + (size_t) (k * (u - h)) * rb, -1, (size_t) (u - h) * rb);
                 } else {
                     const model::PartRegion& vr = r.views[i].vram;
-                    lent(static_cast<const uint8_t*>(vr.base) + (size_t) (k * vr.cells) * rb, vr.dev, (size_t) (u - h) * rb);
+                    lent(static_cast<const uint8_t*>(vr.base) + (size_t) (k * vr.stride()) * rb, vr.dev, (size_t) (u - h) * rb);
                 }
             }
         } else {
@@ -874,7 +959,11 @@ uint64_t Store::host_held(const Record& r) const {
 
 void Store::release_kept(Record& r) {
     for (auto& k : r.kept)
-        if (k.base) mem_.release_pinned(k.base), k = model::PartRegion{};
+        if (k.base) {
+            if (k.run_cells > 0) (void) mem_.range_fit(k.base, 0);
+            else mem_.release_pinned(k.base);
+            k = model::PartRegion{};
+        }
     r.kept.clear();
     r.kept_split.clear();
 }
@@ -1731,6 +1820,18 @@ void Store::settle() {
         said = true;
         drop(*v);
     }
+}
+
+void Store::drop_unsafe() {
+    int n = 0, at_work = 0;
+    for (Record* r : std::vector<Record*>(recs_)) {
+        if (r->busy) r->tainted = true, ++at_work;
+        else if (r->tier == Tier::file) continue;
+        else if (!r->dirty && !r->save && !r->file.empty()) to_file(*r), ++n;
+        else drop(*r), ++n;
+    }
+    std::fprintf(stderr, "[host] after non-finite logits: %d idle conversations left memory, %d at work are not kept after "
+                         "their reply\n", n, at_work);
 }
 
 void Store::to_file(Record& r) {

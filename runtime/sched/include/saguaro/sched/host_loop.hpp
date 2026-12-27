@@ -79,6 +79,10 @@ struct HostConfig {
     // a cancel, or a failure that is not a memory shortage (a need past max_cells, a copy or prefill failure -
     // the callers fail those, they never hold) ends it: there is no stuck-clock end behind the switch.
     bool wait_on_shortfall = false;
+    // The picture encoder's room on a card: the family's cache gives `bytes` way (Model::give_way; the bytes it gave) and
+    // takes them back after card_back().  Unset: only parked chats make room for it.
+    std::function<uint64_t(int dev, uint64_t bytes)> card_lend;
+    std::function<void(int dev)> card_back;
     std::function<void()> on_quiet;   // the host's own quiet point before the family's (book as used: take_back)
     std::string vision_file;          // the picture encoder's file (the mmproj): part of every picture's cache key
                                       // (mmproj-reserve-142 step 2; empty: the key is the picture alone)
@@ -98,6 +102,8 @@ struct Submit {
                                 // - how many alternatives a token's row reports (0: the token's logprob alone),
                                 // clamped at intake
     int turbo_drop = 0, turbo_skip = 0;   // the wire's bgen `turbo_drop=<n>` and `turbo_skip=ssd|ram` (1 | 2): model.hpp's SeqView
+    std::vector<std::pair<int32_t, float>> bias;   // the wire's bgen `logit_bias`: token ids and what their logits get (-100: never)
+    std::vector<float> bias_row;                   // ... as Params::logit_bias takes it, written by the loop
     std::vector<int32_t> stop;   // end-of-turn ids: the reply ends after one ("stop")
     int64_t hint = 0;            // the server's conversation id (a display key; never the match)
     int rank = 5;
@@ -352,6 +358,7 @@ private:
     Events& ev_;
     model::spec::ModelDrafter* drafter_ = nullptr;
     model::vision::Tower* tower_ = nullptr;   // the family's picture encoder (nullptr: no pictures)
+    int tower_lent_ = -1;                     // the card whose cache gave way for it
     sample::Sampler sampler_;
     DraftWidth widths_{1, 1};
     int vocab_ = 0, max_width_ = 1;

@@ -38,7 +38,7 @@ const char* const kValued[] = {
     "--pool-affinity", "--vram-reserve-mib", "--vram-reserve-later-mib", "--vram-segment-mib", "--ple-io", "--ple-row-cache",
     "--ple-gguf", "--expert-cache", "--prefill", "--prefill-pipe", "--short-read", "--memory-limit-mib",
     "--resident-experts", "--resident-budget-gib", "--ssd-expert-cache-mib", "--ssd-expert-cache-headroom-mib", "--pcie-frac", "--pcie-mode",
-    "--spec-min-p", "--yarn-orig-ctx", "--rope-scaling", "--rope-scale", "--yarn-ext-factor", "--yarn-attn-factor", "--yarn-beta-fast",
+    "--settings-file", "--spec-min-p", "--yarn-orig-ctx", "--rope-scaling", "--rope-scale", "--yarn-ext-factor", "--yarn-attn-factor", "--yarn-beta-fast",
     "--yarn-beta-slow"};
 const char* const kFlags[] = {"--resident-cpu-experts", "--mmap-experts", "--spec-split", "--no-spec-split", "--vram-elastic"};
 const char* const kTierValued[] = {"--expert-profile-save", "--expert-profile-save-every", "--adapt-every", "--adapt-swaps", "--adapt-decay",
@@ -53,7 +53,7 @@ template <size_t N> bool in(const std::string& k, const char* const (&list)[N]) 
 
 bool host_args(const std::string& config_text, const std::string& pack, int64_t max_context, uint64_t state_bytes,
                const std::vector<int64_t>& cuts, std::vector<std::string>& out, std::string& err, int chats, int64_t kv_window,
-               bool drafter, bool pictures) {
+               bool drafter, bool pictures, bool search) {
     std::map<std::string, std::string> take = {{"--prefill", "auto"}, {"--expert-cache", "auto"}};
     std::vector<std::string> flags;
     try {
@@ -106,7 +106,7 @@ bool host_args(const std::string& config_text, const std::string& pack, int64_t 
             at += (i ? "," : "") + std::to_string(cuts[i]);
             dev += (i ? "," : "") + std::to_string(i + 1);
         }
-        for (const std::string& a : {std::string("--layer-split"), at, std::string("--split-device"), dev, std::string("--trim-stage-weights")})
+        for (const std::string& a : {std::string("--layer-split"), search ? std::string("auto") : at, std::string("--split-device"), dev, std::string("--trim-stage-weights")})
             out.push_back(a);
     }
     out.push_back("--max-context");
@@ -129,6 +129,7 @@ bool host_vision(const std::string& config_text, HostVision& out, std::string& e
         num("min_tokens", out.min_tokens);
         num("threads", out.threads);
         num("loan_mib", out.loan_mib);
+        num("idle_s", out.idle_s);
         out.gpu = gpu != 0;
         out.no_pad = no_pad != 0;
     } catch (const std::exception& e) {

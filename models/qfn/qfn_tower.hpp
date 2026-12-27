@@ -7,6 +7,7 @@
 #include "saguaro/model/model.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -26,7 +27,8 @@ public:
         bool gpu = true;
         int max_tokens = 1024, min_tokens = 0, threads = 0;
         bool no_pad = true;               // Qwen4: pictures stretched to the resized sides, not padded
-        uint64_t loan = 0;                // its VRAM while it encodes ("elastic_mib")
+        uint64_t loan = 0;                // its VRAM while it runs ("elastic_mib")
+        double idle_s = 30;               // it leaves the card this long after its last picture ("elastic_idle_s")
     };
 
     explicit QfnTower(const Config& cfg);   // throws std::runtime_error: a file is missing
@@ -39,9 +41,16 @@ public:
     bool encode(const std::string& blob, const std::string& out, std::string& err, const std::atomic<bool>* abandon) override;
     bool on_gpu() const override { return on_gpu_; }
     vision::PlacePlan place(const vision::PlaceFacts& f) const override;
-    void set_gpu(bool gpu) override { want_gpu_.store(gpu && cfg_.gpu); }   // (the loop's thread: no lock)
+    void set_gpu(bool gpu) override {   // (the loop's thread: no lock)
+        want_gpu_.store(gpu && cfg_.gpu);
+        used_.store(now());
+    }
+    int device() const override { return 0; }   // (ggml's first card)
+    bool resident() const override { return on_card_.load(); }
+    bool release_idle() override;
 
 private:
+    static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
     bool ensure_running(std::string& err);
     bool start(const std::string& exe, bool gpu, std::string& err);
     void stop_locked();
@@ -50,7 +59,8 @@ private:
     std::mutex mu_;
     std::unique_ptr<glimmer::vision::VisionProc> proc_;
     bool started_ = false, running_gpu_ = false;
-    std::atomic<bool> on_gpu_{false}, want_gpu_{false};
+    std::atomic<bool> on_gpu_{false}, want_gpu_{false}, on_card_{false};
+    std::atomic<double> used_{0};
 };
 
 }  // namespace saguaro::model::qfn
