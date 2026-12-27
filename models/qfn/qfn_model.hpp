@@ -47,6 +47,7 @@ public:
                                       saguaro::model::ReadCtx& ctx) override;
     bool read_landed() override;
     int reads_together() const override;
+    int64_t short_read() const override;
     saguaro::model::Status read_begin(std::span<ReadPart> parts) override;
     bool read_part_over(ReadPart& part) override;
     saguaro::model::Status read_finish() override;

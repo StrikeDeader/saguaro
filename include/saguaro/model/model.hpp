@@ -577,6 +577,9 @@ public:
         Status st;
     };
     virtual int reads_together() const { return 1; }
+    // A prompt of at most so many tokens before its last goes through the decode windows; read anew it costs less than a
+    // stop for a checkpoint in it.  0: none does.
+    virtual int64_t short_read() const { return 0; }
     // Whether a part's chunk is through while the call goes on for the others: its `st` and its logits stand and its row may
     // step.  Asked again after true it says true; read_finish() leaves such a part alone.
     virtual bool read_part_over(ReadPart&) { return false; }

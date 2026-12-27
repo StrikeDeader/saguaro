@@ -59,6 +59,7 @@ public:
     bool landed();                                     // on the host's thread: the last tokens go into the windows meanwhile
     Status finish();
     bool part_over(Model::ReadPart& part);   // a short read among several: its last token is through (Model::read_part_over)
+    int64_t short_most() const { return std::max<int64_t>(lane_max_, st_.options->short_read); }
     bool reading() const { return busy_; }
     void print_stack();   // the read's thread's, for the watchdog
     void cut_short() { cut_.store(true, std::memory_order_release); }   // the read under way ends at its next chunk
@@ -94,7 +95,7 @@ private:
     void run_rows();
     static Status ran(const RowRun& r, int64_t from);
     // SAGUARO_FAST_LANE(_MAX): so few tokens left to read go through the windows
-    bool short_left(int64_t n) const { return n - 1 <= std::max<int64_t>(lane_max_, st_.options->short_read); }
+    bool short_left(int64_t n) const { return n - 1 <= short_most(); }
     strata::prefill::Prefill& stage_prefill(size_t k) { return k == 0 ? prompt.sp : st_.stages[k - 1]->sp; }
 
     LoadState& st_;

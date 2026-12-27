@@ -70,6 +70,7 @@ public:
     virtual bool read_landed() { return true; }
     virtual Status read_finish() { return {}; }
     virtual int reads_together() const { return 1; }
+    virtual int64_t short_read() const { return 0; }
     virtual bool read_part_over(Model::ReadPart&) { return false; }
     virtual Status read_begin(std::span<Model::ReadPart>) { return Status::fail("qfn: one read at a time"); }
     virtual spec::ModelDrafter* drafter() { return nullptr; }

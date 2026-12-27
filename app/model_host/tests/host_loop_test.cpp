@@ -193,6 +193,8 @@ struct LanedModel final : sm::Model {
     bool reads_beside() const override { return beside; }
     bool yields = false;
     bool reads_yield() const override { return yields; }
+    int64_t short_most = 0;
+    int64_t short_read() const override { return short_most; }
     // no memory for a chat's read or step while `no_room` says so; several reads in one call, the refused ones left out
     std::function<bool(const sm::SeqView&)> no_room;
     inline static int next_together = 1;   // (the loop asks once, at its start)
@@ -739,7 +741,7 @@ void refused_cases(bool device) {
         Rig r(device, 4, 0, 8, 64, "", 40, -1, toy::kContext, nullptr, 2048, [](conv::StoreConfig&, sched::HostConfig& hc) { hc.decode_share = 1; }, 2);
         LanedModel::next_together = 1;
         LanedModel& m = static_cast<LanedModel&>(*r.model);
-        m.beside = true, m.early = 2, m.asks = 400;
+        m.beside = true, m.early = 2, m.asks = 400, m.short_most = 32;   // (no stop for the checkpoint: one call)
         for (int i = 0; i < 4; ++i) r.submit(i, prompt_of(110 + i, 20), 30);
         while (r.ev.s[1].toks.size() < 5) r.loop->step();
         CHECK(m.reading && m.shared_reads == 1 && !r.ev.s[0].toks.empty() && r.ev.s[2].toks.empty() && r.ev.s[3].toks.empty());

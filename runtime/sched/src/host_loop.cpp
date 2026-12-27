@@ -939,6 +939,7 @@ bool HostLoop::read_ready(Row& r, bool& worked) {
     if (r.root_at > pos) n = std::min(n, r.root_at - pos);
     if (r.msg_at > pos) n = std::min(n, r.msg_at - pos);
     // a chunk ends at the checkpoint - unless the state at the prompt's end still serves it: then emit() takes it
+    if (r.ckpt_at > pos && total - 1 <= m_.short_read()) r.ckpt_at = -1;   // (a short prompt in one go: its next turn may read it anew)
     if (r.ckpt_at > pos && total - r.ckpt_at > store_.rewind()) n = std::min(n, r.ckpt_at - pos);
     if (n <= 0) return false;
     // (the decode's room past the prompt, clamped to the context: admission let the prompt in, so its read fits)
