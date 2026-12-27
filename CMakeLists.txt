@@ -1095,7 +1095,8 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME claims_test COMMAND claims_test)
   # Store::settle's three limits (resident, keep / keep_bytes, saved files) name the limit they hit
   # (runtime/conv/tests/store_test.cpp; no GPU, no CUDA).
-  add_executable(store_test runtime/conv/tests/store_test.cpp runtime/conv/src/store.cpp runtime/conv/src/session_io.cpp)
+  add_executable(store_test runtime/conv/tests/store_test.cpp runtime/conv/src/store.cpp runtime/conv/src/session_io.cpp
+                            runtime/conv/src/session_log.cpp)
   target_include_directories(store_test PRIVATE include runtime/conv/include runtime/mem/include
     runtime/exec/include runtime/sample/include runtime/artifact/include)
   target_link_libraries(store_test PRIVATE Threads::Threads)
@@ -3869,7 +3870,7 @@ find_package(Threads REQUIRED)
 add_library(saguaro_wire STATIC runtime/wire/wire_gen.cpp runtime/wire/handshake.cpp)
 target_include_directories(saguaro_wire PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runtime/wire)
 target_link_libraries(saguaro_wire PRIVATE maya_warnings)
-add_library(saguaro_host STATIC runtime/conv/src/store.cpp runtime/conv/src/session_io.cpp
+add_library(saguaro_host STATIC runtime/conv/src/store.cpp runtime/conv/src/session_io.cpp runtime/conv/src/session_log.cpp
                                 runtime/sched/src/host_loop.cpp
                                 runtime/sched/src/watchdog.cpp
                                 runtime/sched/src/draft_width.cpp

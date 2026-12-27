@@ -12,6 +12,8 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <unordered_map>
 
 #ifndef _WIN32
 #include <fcntl.h>
@@ -32,6 +34,7 @@ namespace {
 constexpr size_t kBlock = 16u << 20;    // a write's unit: stop() waits for one at most
 constexpr size_t kAhead = 128u << 20;   // card bytes held for the writer at most
 constexpr double kEndFlushS = 10.0;     // the engine ends: no flush begins after this
+constexpr uint64_t kSync = 64u << 20;    // a growing file's bytes between two syncs
 using Clock = std::chrono::steady_clock;
 
 // A file's data, and (POSIX) its folder's names, on the disk itself.  1: done, 0: the file is gone, -1: failed.
@@ -223,85 +226,213 @@ void SessionIo::writer() {
     }
 }
 
+size_t SessionIo::next(Save& s, Place& w, size_t most, const uint8_t*& out) {
+    while (w.piece < s.pieces.size() && !s.stop) {
+        const Piece& p = s.pieces[w.piece];
+        if (w.at == p.n) {
+            ++w.piece, w.at = 0;
+            continue;
+        }
+        size_t n = std::min(most, p.n - w.at);
+        if (p.dev < 0) {
+            out = (p.src ? static_cast<const uint8_t*>(p.src) : p.own.data()) + w.at;
+        } else {
+            if (w.cur_at == w.cur.size()) {
+                std::unique_lock lk(mu_);
+                if (!w.cur.empty() && spare_.size() < kAhead / kBlock) spare_.push_back(std::move(w.cur));
+                w.cur.clear(), w.cur_at = 0;
+                if (s.fed_bytes < kAhead / 2 && !s.stop) {   // (before it runs dry)
+                    lk.unlock();
+                    tell();
+                    lk.lock();
+                }
+                cv_.wait(lk, [&] { return !s.fed.empty() || s.stop; });
+                if (s.stop) break;
+                w.cur = std::move(s.fed.front());
+                s.fed.pop_front();
+                s.fed_bytes -= w.cur.size();
+                continue;
+            }
+            n = std::min(n, w.cur.size() - w.cur_at);
+            out = w.cur.data() + w.cur_at;
+            w.cur_at += n;
+        }
+        w.at += n;
+        return n;
+    }
+    return 0;
+}
+
+bool SessionIo::whole(Save& s, const std::string& tmp, double& busy_s) {
+    std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
+    FileHash hash;   // every byte handed to the file, in file order (a growing file has a hash a chunk instead)
+    Place w;
+    const uint8_t* p = nullptr;
+    bool ok = true;
+    while (const size_t n = ok ? next(s, w, kBlock, p) : 0) {
+        if (tap_) tap_(true);
+        const auto t0 = Clock::now();
+        ok = (bool) o.write(reinterpret_cast<const char*>(p), (std::streamsize) n);
+        busy_s += std::chrono::duration<double>(Clock::now() - t0).count();
+        if (ok) hash.update(p, n);
+        s.written += n;
+        s.wrote += n;
+    }
+    if (ok && !s.stop) {   // the trailer
+        const uint64_t v[2] = {hash.total(), hash.digest()};
+        o.write(kTrailerMark, 8);
+        o.write(reinterpret_cast<const char*>(v), 16);
+    }
+    const auto t0 = Clock::now();
+    o.close();   // (the last flush's failure counts too)
+    busy_s += std::chrono::duration<double>(Clock::now() - t0).count();
+    return ok && !o.fail();
+}
+
+// QFN's save_core (engines/qfn/src/core/session_log.cpp), in one pass: the card's bytes come once.
+bool SessionIo::grown(Save& s, const std::string& tmp, double& busy_s) {
+    LogPlan& g = *s.log;
+    LogFile old, fresh;
+    LogCommit from;
+    std::vector<LogArray> had;
+    if (g.base) {
+        std::string why;
+        size_t at = 0;
+        g.stale = !old.open(s.old, g.append) || !log_open(old, from, why) || from.hash != g.base;
+        if (!g.stale) {   // (the table is the record's last part: its place is the head's length, written before the head)
+            std::memcpy(&at, from.record.data(), 8);
+            g.stale = !log_get_table(from, at, had);
+        }
+        if (g.stale) {
+            s.err = "conv: " + s.old + " is not at the save this one goes on from";
+            return false;
+        }
+    }
+    LogFile& f = g.append ? old : fresh;
+    if (g.append ? !f.cut(from.end) : !f.open(tmp, true, true) || !log_begin(f)) return false;
+    std::map<std::pair<uint64_t, uint64_t>, const LogArray*> by_key;
+    for (const LogArray& a : had) by_key[{a.a, a.b}] = &a;
+    std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> known;   // hash -> place, length
+    if (g.append)
+        for (const LogArray& a : had)
+            for (size_t i = 0; i < a.chunks.size(); ++i) known[a.chunks[i].hash] = {a.chunks[i].off, log_chunk_len(a.size, i)};
+    uint64_t end = g.append ? from.end : kLogData, unsynced = 0;
+    bool ok = true;
+    auto put = [&](const uint8_t* p, size_t n) {
+        if (tap_) tap_(true);
+        const auto t0 = Clock::now();
+        ok = f.write(p, n, end);
+        // synced as it goes: stop() never waits for much of it
+        if (ok && (unsynced += n) >= kSync) ok = f.sync(), unsynced = 0;
+        busy_s += std::chrono::duration<double>(Clock::now() - t0).count();
+        end += n;
+        s.wrote += n;
+    };
+    std::vector<LogArray> now;
+    std::vector<uint8_t> buf((size_t) kLogChunk);
+    Place w;
+    uint64_t named = 0;
+    for (const LogPlan::Array& a : g.arrays) {
+        LogArray x{a.a, a.b, a.size, std::vector<LogChunk>((size_t) log_chunks(a.size))};
+        const auto it = by_key.find({a.a, a.b});
+        const LogArray* o = it == by_key.end() ? nullptr : it->second;
+        named += a.size;
+        for (size_t i = 0; i < x.chunks.size(); ++i) {
+            if (!ok || s.stop) return false;
+            const size_t len = (size_t) log_chunk_len(a.size, i);
+            const uint64_t to = i * kLogChunk + len;
+            const bool same = o && i < o->chunks.size() && log_chunk_len(o->size, i) == len;
+            const uint8_t* p = nullptr;
+            if (to <= a.skip) {
+                if (!same) {
+                    g.stale = true;
+                    s.err = "conv: " + s.old + " lacks a part this save left out";
+                    return false;
+                }
+                x.chunks[i] = o->chunks[i];
+                if (g.append) continue;
+                if (!old.read(buf.data(), len, o->chunks[i].off) || log_hash(buf.data(), len) != o->chunks[i].hash) {
+                    g.stale = true;
+                    s.err = "conv: " + s.old + " is damaged";
+                    return false;
+                }
+                p = buf.data();
+            } else {
+                for (size_t got = 0; got < len;) {
+                    const uint8_t* q = nullptr;
+                    const size_t n = next(s, w, len - got, q);
+                    if (!n) return false;
+                    if (n == len) {
+                        p = q;
+                    } else {
+                        std::memcpy(buf.data() + got, q, n);
+                        p = buf.data();
+                    }
+                    got += n;
+                }
+                s.written += len;
+                x.chunks[i].hash = log_hash(p, len);
+                if (to <= a.claim && !(same && o->chunks[i].hash == x.chunks[i].hash)) ++g.bad;
+            }
+            const auto [k, fresh_one] = known.try_emplace(x.chunks[i].hash, end, len);
+            if (!fresh_one && k->second.second == len) {
+                x.chunks[i].off = k->second.first;
+                continue;
+            }
+            x.chunks[i].off = end;
+            put(p, len);
+        }
+        now.push_back(std::move(x));
+    }
+    if (!ok || s.stop) return false;
+    LogCommit c;
+    const uint64_t table = 8 + g.head.size();
+    c.record.resize(8);
+    std::memcpy(c.record.data(), &table, 8);
+    c.record.insert(c.record.end(), g.head.begin(), g.head.end());
+    log_put_table(c.record, now);
+    c.seq = g.append ? from.seq + 1 : 1;
+    c.off = end;
+    c.len = c.record.size();
+    c.hash = log_hash(c.record.data(), c.record.size());
+    c.end = c.off + c.len;
+    c.named = named + c.len;
+    put(c.record.data(), c.record.size());
+    if (!ok || s.stop) return false;
+    const auto t0 = Clock::now();
+    ok = f.sync() && log_commit(f, c) && (g.append || f.sync());
+    busy_s += std::chrono::duration<double>(Clock::now() - t0).count();
+    c.record.clear();
+    g.done = std::move(c);
+    return ok;
+}
+
 void SessionIo::run(Save& s) {
     namespace fs = std::filesystem;
     const std::string tmp = s.path + ".part";
+    const bool append = s.log && s.log->append;
     std::error_code ec;
     double busy_s = 0;
-    bool ok = true;
+    bool ok = false;
     try {
-        std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
-        FileHash hash;   // every byte handed to the file, in file order
-        auto put = [&](const uint8_t* p, size_t n) {
-            for (size_t at = 0; at < n && ok && !s.stop;) {
-                const size_t k = std::min(n - at, kBlock);
-                if (tap_) tap_(true);
-                const auto t0 = Clock::now();
-                ok = (bool) o.write(reinterpret_cast<const char*>(p) + at, (std::streamsize) k);
-                busy_s += std::chrono::duration<double>(Clock::now() - t0).count();
-                if (ok) {
-                    hash.update(p + at, k);
-                    at += k;
-                    s.written += k;
-                }
-            }
-        };
-        std::vector<uint8_t> cur;   // the card bytes being written
-        size_t cur_at = 0;
-        for (const Piece& p : s.pieces) {
-            if (!ok || s.stop) break;
-            if (p.dev < 0) {
-                put(p.src ? static_cast<const uint8_t*>(p.src) : p.own.data(), p.n);
-                continue;
-            }
-            for (size_t left = p.n; left && ok && !s.stop;) {
-                if (cur_at == cur.size()) {
-                    std::unique_lock lk(mu_);
-                    if (!cur.empty() && spare_.size() < kAhead / kBlock) spare_.push_back(std::move(cur));
-                    cur.clear(), cur_at = 0;
-                    if (s.fed_bytes < kAhead / 2 && !s.stop) {   // (before it runs dry)
-                        lk.unlock();
-                        tell();
-                        lk.lock();
-                    }
-                    cv_.wait(lk, [&] { return !s.fed.empty() || s.stop; });
-                    if (s.stop) break;
-                    cur = std::move(s.fed.front());
-                    s.fed.pop_front();
-                    s.fed_bytes -= cur.size();
-                    continue;
-                }
-                const size_t k = std::min(left, cur.size() - cur_at);
-                put(cur.data() + cur_at, k);
-                cur_at += k;
-                left -= k;
-            }
-        }
-        if (ok && !s.stop) {   // the trailer
-            const uint64_t v[2] = {hash.total(), hash.digest()};
-            o.write(kTrailerMark, 8);
-            o.write(reinterpret_cast<const char*>(v), 16);
-        }
-        const auto t0 = Clock::now();
-        o.close();   // (the last flush's failure counts too)
-        busy_s += std::chrono::duration<double>(Clock::now() - t0).count();
-        ok = ok && !o.fail();
+        ok = s.log ? grown(s, tmp, busy_s) : whole(s, tmp, busy_s);
     } catch (const std::exception&) {
         ok = false;
     }
-    if (ok && !s.stop) {
-        fs::rename(tmp, s.path, ec);
+    if (ok && (append || !s.stop)) {   // (an append that has its commit is done)
+        if (!append) fs::rename(tmp, s.path, ec);
         if (!ec) {
             // (published now, on the disk itself later: nobody waits for the flush.  A power loss before it can
-            //  leave the file torn - its trailer tells - and the file it replaces is still there)
+            //  leave a whole file torn - its trailer tells - and the file it replaces is still there; a growing one
+            //  has synced its data before its pointer, the flush only brings the pointer sooner)
             {
                 std::lock_guard lk(mu_);
                 flushes_.push_back({s.path, s.old != s.path ? s.old : std::string()});
                 if (!flusher_.joinable()) flusher_ = std::thread([this] { flusher(); });
             }
             cv_.notify_all();
-            if (s.bytes >= kBlock && busy_s > 0) {
-                const double now = (double) s.bytes / busy_s, was = rate_;
+            if (s.wrote >= kBlock && busy_s > 0) {
+                const double now = (double) s.wrote / busy_s, was = rate_;
                 rate_ = was > 0 ? 0.5 * (was + now) : now;
             }
             s.state = IoState::done;
@@ -309,12 +440,12 @@ void SessionIo::run(Save& s) {
         }
         ok = false;
     }
-    fs::remove(tmp, ec);
-    if (ok && s.err.empty()) {
+    if (!append) fs::remove(tmp, ec);
+    if (s.stop && s.err.empty()) {
         s.state = IoState::stopped;
         return;
     }
-    if (s.err.empty()) s.err = "conv: writing " + tmp + " failed";
+    if (s.err.empty()) s.err = "conv: writing " + (append ? s.path : tmp) + " failed";
     s.state = IoState::failed;
 }
 

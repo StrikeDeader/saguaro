@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -138,6 +139,234 @@ conv::StoreConfig recent_cfg(const fs::path& dir, int resident, int keep, bool o
 }
 
 void stamp_age(conv::Record* r, int64_t age_s) { r->idle_at = kNow - std::chrono::seconds(age_s); }
+
+// ---- the growing file: K/V in runs over two tiers, a host-only part, a recurrent state, restore points
+
+model::ModelSpec kv_spec() {
+    model::ModelSpec s = spec();
+    s.state[0].fixed_bytes = 300000;
+    model::StatePart kv;
+    kv.name = "kv", kv.tiers = model::Tier::both, kv.bytes_per_cell = 8192, kv.blocks = 2, kv.unit = 16;
+    model::StatePart idx;
+    idx.name = "idx", idx.tiers = model::Tier::host, idx.bytes_per_cell = 1024;
+    s.state.push_back(kv), s.state.push_back(idx);
+    return s;
+}
+
+conv::StoreConfig kv_cfg(const fs::path& dir) {
+    conv::StoreConfig c = cfg(dir, 4, 8);
+    c.initial_cells = 64, c.max_cells = 2048, c.window_cells = 256, c.host_step_cells = 64, c.point_every = 1, c.append_spare = 0;
+    return c;
+}
+
+uint8_t mixed(uint64_t a, uint64_t b, uint64_t c) {
+    uint64_t h = (a * 0x9E3779B97F4A7C15ull ^ b) * 0xC2B2AE3D27D4EB4Full ^ c;
+    return (uint8_t) ((h * 0x165667B19E3779F9ull) >> 40);
+}
+
+// Every byte of the state the tokens make; `put` writes it, else it is compared.
+bool state_of(const model::ModelSpec& s, conv::Record& r, int64_t from, bool put) {
+    bool same = true;
+    auto cell = [&](void* at, size_t n, uint64_t a, uint64_t b) {
+        auto* p = static_cast<uint8_t*>(at);
+        for (size_t x = 0; x < n; ++x)
+            if (const uint8_t v = mixed(a, b, x); put) p[x] = v;
+            else if (p[x] != v) return void(same = false);
+    };
+    uint64_t all = 7;
+    for (const int32_t t : r.fed) all = all * 31 + (uint64_t) t;
+    cell(r.views[0].vram.base, s.state[0].fixed_bytes, all, 0);
+    for (size_t i = 1; i < s.state.size(); ++i) {
+        const model::StatePart& p = s.state[i];
+        const size_t rb = p.bytes_per_cell / (size_t) p.blocks;
+        for (int k = 0; k < p.blocks; ++k)
+            for (int64_t c = from; c < (int64_t) r.fed.size(); ++c) {
+                const bool host = p.tiers == model::Tier::host || c < r.views[i].split;
+                const model::PartRegion& reg = host ? r.views[i].host : r.views[i].vram;
+                const int64_t at = host ? c : c - r.views[i].split;
+                cell(static_cast<uint8_t*>(reg.base) + (size_t) (k * reg.stride() + at) * rb, rb, (uint64_t) r.fed[(size_t) c] * 4096 + (uint64_t) c, i * 16 + (size_t) k);
+            }
+    }
+    return same;
+}
+
+void feed(const model::ModelSpec& s, conv::Store& st, conv::Record& r, int n, int32_t salt) {
+    std::string err;
+    for (int done = 0; done < n;) {   // (a piece at a time: no more than half the window)
+        const int k = std::min(100, n - done);
+        const auto from = (int64_t) r.fed.size();
+        CHECK(st.ensure_cells(r, from + k, err), "%s", err.c_str());
+        for (int i = 0; i < k; ++i) r.fed.push_back((int32_t) ((r.fed.size() * 7 + (size_t) salt) % 30000));
+        state_of(s, r, from, true);
+        done += k;
+    }
+    r.dirty = true;
+}
+
+// The one chat of a folder, read by a new store: its length, or -1 when it is not what its tokens make.
+int64_t back(const model::ModelSpec& s, mem::PartMemory& m, const conv::StoreConfig& c, std::vector<size_t>* points = nullptr) {
+    conv::Store st(s, m, c);
+    if (st.load_dir() != 1) return -2;
+    conv::Record* r = st.records()[0];
+    std::string err;
+    while (r->tier == conv::Tier::file) {
+        if (st.fetch(*r) == conv::IoState::failed) return -3;
+        st.wait_io();
+    }
+    if (!st.make_resident(*r, err)) return -4;
+    if (points)
+        for (const conv::Point& q : r->points) points->push_back((size_t) q.pos);
+    return state_of(s, *r, 0, false) ? (int64_t) r->fed.size() : -1;
+}
+
+void write_file(const fs::path& p, const std::string& b) { std::ofstream(p, std::ios::binary | std::ios::trunc) << b; }
+
+void growing_files(const fs::path& root) {
+    FakeMemory mem;
+    const auto s = kv_spec();
+    std::string err;
+    const fs::path d = root / "grow", cut = root / "cut";
+    const conv::StoreConfig c = kv_cfg(d);
+    auto one_file = [&](const fs::path& dir) {
+        fs::path f;
+        int n = 0;
+        for (const auto& e : fs::directory_iterator(dir)) f = e.path(), ++n;
+        CHECK(n == 1, "%d files", n);
+        return f;
+    };
+    conv::Store st(s, mem, c);
+    conv::Record* r = st.create(1, err);
+    feed(s, st, *r, 900, 1);
+    CHECK(st.checkpoint(*r, r->fed, err), "%s", err.c_str());
+    CHECK(st.save(*r, err), "%s", err.c_str());
+    const uint64_t first = st.stats().save_bytes;
+    CHECK(first > 900 * 9216 && back(s, mem, c) == 900, "the first save");
+    CHECK(st.save(*r, err) && st.stats().save_bytes == first, "nothing new, nothing written");
+
+    // a turn: what is new, and the state
+    feed(s, st, *r, 30, 2);
+    CHECK(st.checkpoint(*r, r->fed, err), "%s", err.c_str());
+    feed(s, st, *r, 3, 3);
+    const std::string one = read_file(one_file(d));
+    CHECK(st.save(*r, err), "%s", err.c_str());
+    const std::string two = read_file(one_file(d));
+    const uint64_t turn = st.stats().save_bytes - first;
+    std::vector<size_t> pts;
+    CHECK(turn < first / 3, "a turn wrote %llu of %llu", (unsigned long long) turn, (unsigned long long) first);
+    CHECK(back(s, mem, c, &pts) == 933 && pts == std::vector<size_t>{900}, "a turn's save");
+    CHECK(two.size() > one.size() && two.compare(192, one.size() - 192, one, 192) == 0, "the first save's bytes are still there");
+
+    // cut off at any byte: the save before it, or this one, and the chat goes on from it
+    fs::create_directories(cut);
+    const conv::StoreConfig cc = kv_cfg(cut);
+    size_t slot = 64;
+    while (slot < 192 && one[slot] == two[slot] && one.compare(slot, 64, two, slot, 64) == 0) slot += 64;
+    int older = 0, newer = 0;
+    auto torn = [&](const std::string& b, const char* what, size_t at) {
+        write_file(cut / "conv-1.sgcv", b);
+        const int64_t n = back(s, mem, cc);
+        older += n == 900, newer += n == 933;
+        CHECK(n == 900 || n == 933, "%s at %zu: %lld", what, at, (long long) n);
+    };
+    for (size_t k = 0; k <= 64; ++k) {   // the data, before its commit's slot
+        const size_t at = one.size() + (two.size() - one.size()) * k / 64;
+        torn(one.substr(0, 192) + two.substr(192, at - 192), "data cut", at);
+    }
+    CHECK(older == 65 && newer == 0, "%d older, %d newer", older, newer);
+    for (size_t k = 0; k <= 64; ++k) torn(one.substr(0, slot) + two.substr(slot, k) + one.substr(slot + k, 192 - slot - k) + two.substr(192), "slot cut", k);
+    CHECK(newer >= 1, "the whole slot is the new save");
+    {   // a save onto such a file
+        write_file(cut / "conv-1.sgcv", one.substr(0, 192) + two.substr(192, (one.size() + two.size()) / 2 - 192));
+        {
+            conv::Store x(s, mem, cc);
+            x.load_dir();
+            conv::Record* q = x.records()[0];
+            while (q->tier == conv::Tier::file) x.fetch(*q), x.wait_io();
+            CHECK(x.make_resident(*q, err), "%s", err.c_str());
+            feed(s, x, *q, 40, 9);
+            CHECK(x.save(*q, err) && x.stats().save_bytes < first / 3, "a chat read back goes on with what is new: %llu", (unsigned long long) x.stats().save_bytes);
+        }
+        CHECK(back(s, mem, cc) == 940, "the save after a torn one");
+        std::string bad = read_file(cut / "conv-1.sgcv");
+        bad[4000] ^= 1;
+        write_file(cut / "conv-1.sgcv", bad);
+        CHECK(back(s, mem, cc) == -3, "a damaged piece is found");
+    }
+
+    // back to a point, another way on, past the K/V window: the file holds the new history
+    CHECK(st.restore_checkpoint(*r, err, 900) && st.unslide(*r, 900, err), "%s", err.c_str());
+    feed(s, st, *r, 25, 5);
+    CHECK(st.save(*r, err) && back(s, mem, c) == 925, "after a step back");
+    CHECK(st.park(*r, err), "%s", err.c_str());
+    r->dirty = true;
+    CHECK(st.save(*r, err) && back(s, mem, c) == 925, "from RAM");
+    CHECK(st.make_resident(*r, err), "%s", err.c_str());
+    // other cells for the same tokens (SeqView::mark), then the same chat from its start
+    uint64_t was = st.stats().save_bytes;
+    r->mark = 1, r->dirty = true;
+    CHECK(st.save(*r, err) && back(s, mem, c) == 925, "another mark");
+    st.restart(*r);
+    feed(s, st, *r, 500, 6);
+    CHECK(st.save(*r, err) && back(s, mem, c) == 500, "started over");
+
+    // many turns: the file is written whole now and then, never more than twice the chat (append_spare 0)
+    int whole = 0;
+    for (int i = 0; i < 40; ++i) {
+        feed(s, st, *r, 5, 10 + i);
+        was = st.stats().save_bytes;
+        CHECK(st.save(*r, err), "%s", err.c_str());
+        whole += st.stats().save_bytes - was > 500 * 9216;
+        CHECK(fs::file_size(r->file) < 3 * 700 * 9216, "%llu", (unsigned long long) fs::file_size(r->file));
+    }
+    CHECK(whole >= 1 && whole < 15 && back(s, mem, c) == 700, "%d of 40 whole", whole);
+
+    // the file changed behind the store: written whole
+    write_file(r->file, one);
+    feed(s, st, *r, 5, 77);
+    const std::string said = capture_stderr(root, [&] { CHECK(st.save(*r, err), "%s", err.c_str()); st.wait_io(); });
+    CHECK(has(said, "written whole") && back(s, mem, c) == 705, "%s", said.c_str());
+
+    // a file of the version before is read, and written new; off: whole files
+    const fs::path o = root / "old_format";
+    conv::StoreConfig oc = kv_cfg(o);
+    oc.append = false;
+    {
+        conv::Store x(s, mem, oc);
+        conv::Record* q = x.create(1, err);
+        feed(s, x, *q, 300, 1);
+        CHECK(x.save(*q, err) && read_file(one_file(o)).compare(0, 6, "SGCV00") == 0, "off: a whole file");
+        feed(s, x, *q, 5, 1);
+        was = x.stats().save_bytes;
+        CHECK(x.save(*q, err) && x.stats().save_bytes - was > 300 * 9216, "off: whole again");
+    }
+    for (const bool on : {true, false}) {
+        oc.append = on;
+        {
+            conv::Store x(s, mem, oc);
+            x.load_dir();
+            conv::Record* q = x.records()[0];
+            const int64_t n = (int64_t) q->fed.size();
+            while (q->tier == conv::Tier::file) x.fetch(*q), x.wait_io();
+            CHECK(x.make_resident(*q, err) && state_of(s, *q, 0, false), "%s", err.c_str());
+            feed(s, x, *q, 5, 3);
+            CHECK(x.save(*q, err), "%s", err.c_str());
+            CHECK((read_file(one_file(o)).compare(0, 8, "SGCVLOG1") == 0) == on, "the other format");
+            CHECK(back(s, mem, oc) == n + 5, "after the change of format");
+        }
+    }
+    // append_verify: what would be left out is as in the file - or is counted
+    conv::StoreConfig vc = kv_cfg(root / "verify");
+    vc.append_verify = true;
+    conv::Store v(s, mem, vc);
+    r = v.create(1, err);
+    feed(s, v, *r, 600, 1);
+    CHECK(v.save(*r, err), "%s", err.c_str());
+    feed(s, v, *r, 20, 2);
+    CHECK(v.save(*r, err) && v.stats().save_bad == 0, "%llu", (unsigned long long) v.stats().save_bad);
+    static_cast<uint8_t*>(r->views[1].host.base)[5] ^= 1;
+    r->dirty = true;
+    CHECK(v.save(*r, err) && v.stats().save_bad == 1, "%llu", (unsigned long long) v.stats().save_bad);
+}
 
 }  // namespace
 
@@ -803,6 +1032,10 @@ int main() {
         auto ts = make_records(tight, 1);
         CHECK(!tight.save(*ts[0], err) && has(err, "size limit"), "larger than the limit: %s", err.c_str());
     }
+
+#ifndef _WIN32
+    growing_files(root);
+#endif
 
     fs::remove_all(root);
     std::printf("store_test: %s\n", fails ? "FAIL" : "ok");

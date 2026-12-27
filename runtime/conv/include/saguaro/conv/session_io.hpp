@@ -7,6 +7,8 @@
 // returns once the writer has let go of it (QFN's claim).
 #pragma once
 
+#include "saguaro/conv/session_log.hpp"
+
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -30,11 +32,30 @@ struct Piece {
     size_t n = 0;
 };
 
+// A save into a growing file (session_log.hpp).  The Save's pieces are the arrays' bytes from `skip` on, array by array.
+struct LogPlan {
+    struct Array {
+        uint64_t a = 0, b = 0, size = 0;
+        uint64_t skip = 0;           // unchanged since `base`: that commit's chunks (up to a chunk's end)
+        uint64_t claim = 0;          // verify: read all the same, and compared up to here
+    };
+    std::vector<uint8_t> head;       // the commit record before its table
+    std::vector<Array> arrays;
+    uint64_t base = 0;               // the commit of Save::old this goes on from (its hash; 0: none)
+    bool append = false;             // onto that file; false: a new one, the skipped chunks copied
+    // the writer's answer
+    bool stale = false;              // the file is not at `base`: the whole conversation is needed
+    LogCommit done;                  // (without its record)
+    uint64_t bad = 0;                // chunks under `claim` that differ
+};
+
 struct Save {
     std::string path, old;           // `old`: the file this one replaces ("" or == path: none)
     std::vector<Piece> pieces;       // file order
     uint64_t bytes = 0;
-    std::atomic<uint64_t> written{0};
+    std::atomic<uint64_t> written{0};   // of `bytes`, gone through
+    uint64_t wrote = 0;              // what went to the disk
+    std::unique_ptr<LogPlan> log;    // null: a whole file
     std::atomic<IoState> state{IoState::queued};
     std::string err;                 // read once state is failed
     // SessionIo's own
@@ -76,7 +97,15 @@ private:
     void writer();
     void reader();
     void flusher();
+    struct Place {                      // the writer's place in a Save's pieces
+        size_t piece = 0, at = 0;
+        std::vector<uint8_t> cur;       // the card bytes being written
+        size_t cur_at = 0;
+    };
+    size_t next(Save& s, Place& w, size_t most, const uint8_t*& p);   // the next bytes in one piece; 0: the end, or stop
     void run(Save& s);
+    bool whole(Save& s, const std::string& tmp, double& busy_s);
+    bool grown(Save& s, const std::string& tmp, double& busy_s);
     void tell();
 
     CardCopy copy_;

@@ -1594,7 +1594,7 @@ void cases(bool device) {
             std::filesystem::remove_all(dir);
             std::vector<int32_t> next;
             {
-                Rig r(device, 1, 0, 4, 4, dir);
+                Rig r(device, 1, 0, 4, 4, dir, 7, -1, toy::kContext, nullptr, 2048, [](conv::StoreConfig& sc, sched::HostConfig&) { sc.append = false; });
                 r.submit(0, p1, 8);
                 r.run();
                 next = cat(cat(p1, r.ev.s[0].toks), prompt_of(15, 3));

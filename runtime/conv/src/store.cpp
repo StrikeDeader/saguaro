@@ -59,6 +59,26 @@ model::PartRegion& primary(const model::StatePart& p, model::PartView& v) {
     return p.tiers == model::Tier::host ? v.host : v.vram;
 }
 
+// each(0 .. count - 1) by up to 8 threads; false: one failed
+bool on_threads(size_t count, const std::function<bool(size_t)>& each) {
+    std::atomic<size_t> next{0};
+    std::atomic<bool> ok{true};
+    auto work = [&] {
+        try {
+            for (size_t i; ok && (i = next++) < count;)
+                if (!each(i)) ok = false;
+        } catch (const std::exception&) { ok = false; }
+    };
+    std::vector<std::thread> more;
+    const size_t threads = std::min<size_t>({8, count, std::max(1u, std::thread::hardware_concurrency() / 2)});
+    try {
+        for (size_t t = 1; t < threads; ++t) more.emplace_back(work);
+    } catch (const std::system_error&) {}   // (fewer threads)
+    work();
+    for (std::thread& t : more) t.join();
+    return ok;
+}
+
 // the file's byte ranges into fresh vectors, by up to 8 threads in 8 MiB pieces
 template <class Span>
 bool read_spans(const std::string& path, const std::vector<Span>& spans) {
@@ -1003,6 +1023,50 @@ std::vector<std::vector<uint8_t>> Store::bytes_of(const Record& r, std::string& 
     return out;
 }
 
+int64_t Store::file_runs(size_t i) const {
+    const model::StatePart& p = spec_.state[i];
+    return per_cell(p) && (p.tiers != model::Tier::host || pinned(i)) ? runs(p) : 1;
+}
+
+std::vector<Store::Run> Store::runs_of(const Record& r, size_t i) const {
+    const model::StatePart& p = spec_.state[i];
+    const int64_t used = up(p, (int64_t) r.fed.size());
+    std::vector<Run> out((size_t) file_runs(i));
+    auto lent = [&](size_t k, const void* q, int dev, size_t n) {
+        if (n) out[k].at.push_back(Piece{{}, q, dev, n}), out[k].bytes += n;
+    };
+    const bool kept = r.tier == Tier::host && i < r.kept.size() && r.kept[i].base;
+    const size_t rb = per_cell(p) ? run_bytes(p) : 0;
+    if (pinned(i) && (r.tier != Tier::host || kept)) {
+        const model::PartRegion& hr = kept ? r.kept[i] : r.views[i].host;
+        for (size_t k = 0; k < out.size(); ++k)
+            lent(k, static_cast<const uint8_t*>(hr.base) + k * (size_t) hr.stride() * rb, -1, (size_t) used * rb);
+    } else if (r.tier == Tier::host && !kept) {
+        const size_t n = r.parked[i].size() / out.size();
+        for (size_t k = 0; k < out.size(); ++k) lent(k, r.parked[i].data() + k * n, -1, n);
+    } else if (per_cell(p) && p.tiers != model::Tier::host) {
+        // host cells [0, h) then the rest, run by run (copy_cells' layout: run k at k x a region's cells)
+        const model::PartRegion& hr = kept ? r.kept[i] : r.views[i].host;
+        const int64_t split = kept ? r.kept_split[i] : r.views[i].split;
+        const int64_t tail_cells = kept ? (int64_t) (r.parked[i].size() / std::max<uint64_t>(1, p.bytes_per_cell))
+                                        : std::min<int64_t>(used, split + r.views[i].vram.cells) - std::min(split, used);
+        const int64_t h = kept ? split : std::min(split, used), u = h + std::max<int64_t>(0, tail_cells);
+        for (size_t k = 0; k < out.size(); ++k) {
+            lent(k, static_cast<const uint8_t*>(hr.base) + k * (size_t) hr.stride() * rb, -1, (size_t) h * rb);
+            if (kept) {
+                lent(k, r.parked[i].data() + k * (size_t) (u - h) * rb, -1, (size_t) (u - h) * rb);
+            } else {
+                const model::PartRegion& vr = r.views[i].vram;
+                lent(k, static_cast<const uint8_t*>(vr.base) + k * (size_t) vr.stride() * rb, vr.dev, (size_t) (u - h) * rb);
+            }
+        }
+    } else {
+        const model::PartRegion& reg = primary(p, r.views[i]);
+        lent(0, reg.base, reg.dev, std::min<size_t>(part_bytes(i, (int64_t) r.fed.size()), reg.bytes));
+    }
+    return out;
+}
+
 // The file (load_dir / read_file's format): the header, the parts (u64 size + bytes each, run-major over the
 // conversation's cells), the checkpoint's fixed parts.
 std::vector<Piece> Store::pieces_of(const Record& r) const {
@@ -1032,41 +1096,12 @@ std::vector<Piece> Store::pieces_of(const Record& r) const {
     }
     u64(spec_.state.size());
     for (size_t i = 0; i < spec_.state.size(); ++i) {
-        const model::StatePart& p = spec_.state[i];
-        const int64_t used = up(p, (int64_t) r.fed.size());
-        const bool kept = r.tier == Tier::host && i < r.kept.size() && r.kept[i].base;
-        if (pinned(i) && (r.tier != Tier::host || kept)) {
-            const model::PartRegion& hr = kept ? r.kept[i] : r.views[i].host;
-            u64((uint64_t) used * p.bytes_per_cell);
-            for (int64_t k = 0; k < runs(p); ++k)
-                lent(static_cast<const uint8_t*>(hr.base) + (size_t) (k * hr.stride()) * run_bytes(p), -1, (size_t) used * run_bytes(p));
-        } else if (r.tier == Tier::host && !kept) {
-            u64(r.parked[i].size());
-            lent(r.parked[i].data(), -1, r.parked[i].size());
-        } else if (per_cell(p) && p.tiers != model::Tier::host) {
-            // host cells [0, h) then the rest, run by run (copy_cells' layout: run k at k x a region's cells)
-            const model::PartRegion& hr = kept ? r.kept[i] : r.views[i].host;
-            const int64_t split = kept ? r.kept_split[i] : r.views[i].split;
-            const int64_t tail_cells = kept ? (int64_t) (r.parked[i].size() / std::max<uint64_t>(1, p.bytes_per_cell))
-                                            : std::min<int64_t>(used, split + r.views[i].vram.cells) - std::min(split, used);
-            const int64_t h = kept ? split : std::min(split, used), u = h + std::max<int64_t>(0, tail_cells);
-            const size_t rb = run_bytes(p);
-            u64((uint64_t) u * p.bytes_per_cell);
-            for (int64_t k = 0; k < runs(p); ++k) {
-                lent(static_cast<const uint8_t*>(hr.base) + (size_t) (k * hr.stride()) * rb, -1, (size_t) h * rb);
-                if (kept) {
-                    lent(r.parked[i].data() + (size_t) (k * (u - h)) * rb, -1, (size_t) (u - h) * rb);
-                } else {
-                    const model::PartRegion& vr = r.views[i].vram;
-                    lent(static_cast<const uint8_t*>(vr.base) + (size_t) (k * vr.stride()) * rb, vr.dev, (size_t) (u - h) * rb);
-                }
-            }
-        } else {
-            const model::PartRegion& reg = primary(p, r.views[i]);
-            const size_t n = std::min<size_t>(part_bytes(i, used), reg.bytes);
-            u64(n);
-            lent(reg.base, reg.dev, n);
-        }
+        const std::vector<Run> all = runs_of(r, i);
+        uint64_t n = 0;
+        for (const Run& x : all) n += x.bytes;
+        u64(n);
+        for (const Run& x : all)
+            for (const Piece& q : x.at) lent(q.src, q.dev, q.n);
     }
     u64(r.ckpt_fixed.size());
     for (const auto& b : r.ckpt_fixed) u64(b.size()), own(b.data(), b.size());
@@ -1077,6 +1112,74 @@ std::vector<Piece> Store::pieces_of(const Record& r) const {
     u64(r.img_keys.size());   // (last: a file from before them just ends here)
     for (uint64_t k : r.img_keys) u64(k);
     return out;
+}
+
+// The growing file's arrays: every run of a part, the checkpoint's fixed parts, the points'. What the file has already
+// (Record::same) is left out: the cells by whole chunks and units, a point altogether.
+namespace {
+enum : uint64_t { kLive = 0, kCkpt = 1, kPoint = 2 };
+constexpr uint64_t array_of(uint64_t kind, size_t part) { return kind << 32 | (uint64_t) part; }
+}  // namespace
+
+bool Store::plan_log(const Record& r, Save& s, std::string& err) const {
+    s.log = std::make_unique<LogPlan>();
+    LogPlan& g = *s.log;
+    std::vector<uint8_t>& h = g.head;
+    auto raw = [&](const void* p, size_t n) { h.insert(h.end(), static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n); };
+    auto u64 = [&](uint64_t v) { raw(&v, 8); };
+    auto ids = [&](const std::vector<int32_t>& v) { u64(v.size()), raw(v.data(), v.size() * 4); };
+    u64(cfg_.identity.size()), raw(cfg_.identity.data(), cfg_.identity.size());
+    u64((uint64_t) r.hint);
+    ids(r.fed), ids(r.ckpt_tokens);
+    u64((uint64_t) (int64_t) r.mark);
+    u64(r.points.size());
+    for (const Point& q : r.points) u64((uint64_t) q.pos);
+    u64(r.img_keys.size());
+    for (const uint64_t k : r.img_keys) u64(k);
+    u64(r.ckpt_fixed.size());
+
+    const int64_t same = r.commit && r.same_mark == r.mark ? std::min(r.same, (int64_t) r.fed.size()) : 0;
+    auto add = [&](uint64_t a, uint64_t b, uint64_t size, uint64_t skip, std::vector<Piece> at) {
+        const uint64_t from = cfg_.append_verify ? 0 : skip;
+        g.arrays.push_back({a, b, size, from, cfg_.append_verify ? skip : 0});
+        uint64_t gone = from;
+        for (Piece& q : at) {
+            const size_t k = (size_t) std::min<uint64_t>(gone, q.n);
+            gone -= k;
+            if (k == q.n) continue;
+            q.src = static_cast<const uint8_t*>(q.src) + k, q.n -= k;
+            s.pieces.push_back(std::move(q));
+        }
+    };
+    for (size_t i = 0; i < spec_.state.size(); ++i) {
+        const model::StatePart& p = spec_.state[i];
+        std::vector<Run> all = runs_of(r, i);
+        const uint64_t each = part_bytes(i, (int64_t) r.fed.size()) / all.size();
+        const uint64_t cell = !per_cell(p) || (all.size() == 1 && runs(p) > 1) ? 0 : p.bytes_per_cell / all.size();
+        for (size_t k = 0; k < all.size(); ++k) {
+            if (all[k].bytes != each) {
+                err = "conv: part " + p.name + " holds less than the conversation";
+                return false;
+            }
+            if (each) add(array_of(kLive, i), k, each, (uint64_t) down(p, same) * cell / kLogChunk * kLogChunk, std::move(all[k].at));
+        }
+    }
+    auto fixed = [&](uint64_t kind, uint64_t pos, const std::vector<std::vector<uint8_t>>& v, bool there) {
+        for (size_t i = 0; i < v.size(); ++i)
+            if (!v[i].empty()) add(array_of(kind, i), pos, v[i].size(), there ? v[i].size() : 0, {Piece{{}, v[i].data(), -1, v[i].size()}});
+    };
+    fixed(kCkpt, 0, r.ckpt_fixed, false);
+    for (const Point& q : r.points)
+        fixed(kPoint, (uint64_t) q.pos, q.fixed, q.pos <= same && std::binary_search(r.same_points.begin(), r.same_points.end(), q.pos));
+
+    // onto the file, or a new one: once more than append_spare and more than the chat's own bytes would be unused
+    uint64_t named = 0, kept = 0;
+    for (const LogPlan::Array& a : g.arrays) named += a.size, kept += std::max(a.skip, a.claim);
+    s.bytes = 0;
+    for (const Piece& q : s.pieces) s.bytes += q.n;
+    g.append = r.commit && r.file_end - std::min(r.file_end, kLogData + kept) <= std::max(cfg_.append_spare, named);
+    g.base = r.commit;
+    return true;
 }
 
 uint64_t Store::host_held(const Record& r) const {
@@ -1364,6 +1467,7 @@ bool Store::mount_root(Record& r, Record& root, std::string& err) {
     const int64_t used = (int64_t) root.fed.size();
     if (!ensure_cells(r, std::min(used + 1, cfg_.max_cells), err)) return false;
     r.fed = root.fed;
+    r.same = 0;
     r.mark = root.mark;
     if (!fill_views(r, root.parked, err)) {
         restart(r);
@@ -1396,6 +1500,7 @@ bool Store::restore_checkpoint(Record& r, std::string& err, int64_t pos) {
         return false;
     }
     r.fed = r.ckpt_tokens;
+    r.same = std::min(r.same, (int64_t) r.fed.size());
     return true;
 }
 
@@ -1422,6 +1527,7 @@ bool Store::unslide(Record& r, int64_t pos, std::string& err) {
 void Store::restart(Record& r) {
     claim(r);
     r.fed.clear();
+    r.same = 0;
     r.img_keys.clear();
     r.ckpt_tokens.clear();
     r.ckpt_fixed.clear();
@@ -1666,6 +1772,8 @@ bool Store::begin_save(Record& r, std::string& err) {
     if (r.tier == Tier::file || r.save) return true;
     std::error_code ec;
     if (!r.dirty && !r.file.empty() && fs::exists(r.file, ec)) return true;   // (its file is current)
+    if (r.commit && !fs::exists(r.file, ec)) r.commit = 0;
+    const bool log = cfg_.append && log_supported();
     fs::create_directories(cfg_.dir, ec);
     char name[64];
     std::snprintf(name, sizeof name, "conv-%016llx.sgcv",
@@ -1674,12 +1782,22 @@ bool Store::begin_save(Record& r, std::string& err) {
     s->path = (fs::path(cfg_.dir) / name).string();
     s->old = r.file;
     // (a file taken over from another engine may have this name: they number their conversations alike)
+    if (log && r.commit) s->path = r.file;   // (a growing file keeps its name)
     for (int k = 1; s->path != s->old && fs::exists(s->path, ec); ++k)
         s->path = (fs::path(cfg_.dir) / (fs::path(name).stem().string() + "+" + std::to_string(k) + ".sgcv")).string();
-    s->pieces = pieces_of(r);
-    for (const Piece& p : s->pieces) s->bytes += p.n;
-    const uint64_t before = r.file.empty() ? 0 : (uint64_t) fs::file_size(r.file, ec);
-    if (!dir_room(s->bytes, ec ? 0 : before, err)) return false;
+    uint64_t need = 0;
+    if (log) {
+        if (!plan_log(r, *s, err)) return false;
+        need = s->bytes + s->log->head.size();
+        if (!s->log->append)
+            for (const LogPlan::Array& a : s->log->arrays) need += a.skip;
+    } else {
+        s->pieces = pieces_of(r);
+        for (const Piece& p : s->pieces) s->bytes += p.n;
+        need = s->bytes;
+    }
+    const uint64_t before = r.file.empty() || (log && s->log->append) ? 0 : (uint64_t) fs::file_size(r.file, ec);
+    if (!dir_room(need, ec ? 0 : before, err)) return false;
     r.save = s;
     io_->save(std::move(s));
     return true;
@@ -1713,9 +1831,25 @@ void Store::saved(Record& r) {
         r.file = s->path;
         r.dirty = false;
         ++stats_.saves;
+        stats_.save_bytes += s->wrote;
+        r.commit = s->log ? s->log->done.hash : 0;
+        if (s->log) {
+            r.file_end = s->log->done.end;
+            r.same = (int64_t) r.fed.size();
+            r.same_mark = r.mark;
+            r.same_points.clear();
+            for (const Point& q : r.points) r.same_points.push_back(q.pos);
+            stats_.save_bad += s->log->bad;
+            std::fprintf(stderr, "[host] conv: a chat of %zu tokens saved: %.1f of %.1f MB written%s, its file %.1f MB\n", r.fed.size(),
+                         (double) s->wrote / 1e6, (double) s->log->done.named / 1e6, s->log->append ? "" : " (a new file)",
+                         (double) r.file_end / 1e6);
+            if (s->log->bad)
+                std::fprintf(stderr, "[host] save VERIFY: %llu pieces a save would have left out differ from the file's\n",
+                             (unsigned long long) s->log->bad);
+        }
         if (cfg_.write_budget) {
             const bool was = over_write_budget();
-            day_written_ += s->bytes;
+            day_written_ += s->wrote;
             if (!was && over_write_budget())
                 std::fprintf(stderr, "[host] turn save: the day's write budget (%.1f GiB) is spent - chats are written only when they "
                                      "leave the RAM and at the end, until midnight\n", (double) cfg_.write_budget / (1ull << 30));
@@ -1725,6 +1859,17 @@ void Store::saved(Record& r) {
             forget(r);
         } else if (leaving) {
             to_file(r);
+        }
+    } else if (s->state == IoState::failed && s->log && s->log->stale) {   // (its file is not what it was: all of it, anew)
+        std::fprintf(stderr, "[host] save: %s - written whole\n", s->err.c_str());
+        r.commit = 0;
+        std::string err;
+        if (begin_save(r, err)) {
+            r.leaving = leaving;
+        } else {
+            std::fprintf(stderr, "[host] save: %s%s\n", err.c_str(), leaving ? " - the conversation is dropped" : "");
+            if (r.out) sent_.push_back(Sent{std::exchange(r.out, 0), false, {}, 0});
+            if (leaving) drop(r);
         }
     } else if (s->state == IoState::failed) {
         if (r.out) sent_.push_back(Sent{std::exchange(r.out, 0), false, {}, 0});
@@ -1759,6 +1904,11 @@ bool Store::service(size_t budget) {
                 r->img_keys = std::move(got->first.img_keys);   // (load_dir reads the header only)
                 r->tier = Tier::host;
                 r->dirty = false;   // (the file stays until a save replaces it)
+                r->commit = got->first.fed == r->fed ? got->first.commit : 0;   // (it goes on from the file only with all of it)
+                r->file_end = got->first.file_end;
+                r->same = got->first.same;
+                r->same_mark = got->first.same_mark;
+                r->same_points = std::move(got->first.same_points);
                 ++stats_.loads;
                 std::fprintf(stderr, "[host] conv: a chat of %zu tokens read back from its file (%.0f MB, %.0f ms)\n", r->fed.size(),
                              (double) r->fetch->bytes / 1e6, r->fetch->ms);
@@ -1785,13 +1935,17 @@ void Store::wait_io() {
 
 bool Store::save(Record& r, std::string& err) {
     if (!begin_save(r, err)) return false;
-    if (!r.save) return true;
-    const std::shared_ptr<Save> s = r.save;
-    while (s->state == IoState::queued || s->state == IoState::running)
-        if (!io_->feed(SIZE_MAX)) io_->wait_change(0.01);
-    err = s->err;
-    saved(r);
-    return s->state == IoState::done;
+    for (;;) {
+        const std::shared_ptr<Save> s = r.save;
+        if (!s) return true;
+        while (s->state == IoState::queued || s->state == IoState::running)
+            if (!io_->feed(SIZE_MAX)) io_->wait_change(0.01);
+        err = s->err;
+        const bool again = s->log && s->log->stale;   // (then all of it, anew)
+        saved(r);
+        if (!again) return s->state == IoState::done;
+        if (!r.save) return false;
+    }
 }
 
 namespace {
@@ -1850,9 +2004,11 @@ bool Store::read_file(const std::string& path, Record& r, bool index_only, std::
     in.size = fs::file_size(path, ec);
     if (ec) in.size = 0;
     in.f.open(path, std::ios::binary);
-    char magic[8];
+    char magic[8] = {};
     uint64_t n = 0;
-    if (!in.read(magic, 8) || (std::memcmp(magic, kMagic, 8) != 0 && std::memcmp(magic, kMagicPoints, 8) != 0) || !in.u64(n) ||
+    const bool named = in.read(magic, 8);
+    if (named && std::memcmp(magic, kLogMagic, 8) == 0) return read_log(path, r, index_only, bytes, err);   // (a hash a chunk of its own)
+    if (!named || (std::memcmp(magic, kMagic, 8) != 0 && std::memcmp(magic, kMagicPoints, 8) != 0) || !in.u64(n) ||
         n > (1u << 20)) {
         err = "conv: " + path + " is not a saved conversation of this version";
         return false;
@@ -1953,6 +2109,110 @@ bool Store::read_file(const std::string& path, Record& r, bool index_only, std::
         return false;
     }
     return true;
+}
+
+bool Store::read_log(const std::string& path, Record& r, bool index_only, std::vector<std::vector<uint8_t>>* bytes,
+                     std::string& err) const {
+    LogFile f;
+    LogCommit c;
+    std::string why = "does not open";
+    if (!f.open(path, false) || !log_open(f, c, why)) {
+        err = "conv: " + path + " " + why;
+        return false;
+    }
+    const std::vector<uint8_t>& m = c.record;
+    size_t at = 0;
+    bool ok = true;
+    auto raw = [&](void* p, uint64_t n) {
+        ok = ok && n <= m.size() - at;
+        if (ok && n) std::memcpy(p, m.data() + at, (size_t) n), at += (size_t) n;
+    };
+    auto u64 = [&] {
+        uint64_t v = 0;
+        raw(&v, 8);
+        return v;
+    };
+    auto count = [&](size_t each) {   // (never an allocation past what the record can hold)
+        const uint64_t n = u64();
+        ok = ok && n <= (m.size() - at) / each;
+        return ok ? (size_t) n : 0;
+    };
+    const uint64_t table = u64();
+    std::string ident(count(1), '\0');
+    raw(ident.data(), ident.size());
+    if (ok && ident != cfg_.identity) {
+        err = "conv: " + path + " was saved by another model or layout";
+        return false;
+    }
+    r.hint = (int64_t) u64();
+    for (std::vector<int32_t>* v : {&r.fed, &r.ckpt_tokens}) v->resize(count(4)), raw(v->data(), v->size() * 4);
+    r.mark = (int32_t) (int64_t) u64();
+    const size_t points = count(8);
+    ok = ok && points <= kMaxPoints;
+    for (size_t i = 0; ok && i < points; ++i) {
+        const uint64_t pos = u64();
+        ok = ok && pos > (r.points.empty() ? 0 : (uint64_t) r.points.back().pos) && pos <= r.fed.size();
+        r.points.push_back(Point{(int64_t) pos, {}});
+        r.same_points.push_back((int64_t) pos);
+    }
+    r.img_keys.resize(count(8));
+    raw(r.img_keys.data(), r.img_keys.size() * 8);
+    const uint64_t ckpt = u64();
+    const size_t np = spec_.state.size();
+    ok = ok && at == table && (ckpt == 0 || ckpt == np);
+    r.commit = c.hash;
+    r.file_end = c.end;
+    r.same = (int64_t) r.fed.size();
+    r.same_mark = r.mark;
+    if (ok && index_only) return true;
+    std::vector<LogArray> arrays;
+    ok = ok && log_get_table(c, at, arrays);
+    std::vector<std::pair<uint8_t*, LogChunk>> bits;   // every chunk and where it goes
+    std::vector<uint64_t> lens;
+    size_t next = 0;
+    std::vector<std::pair<std::vector<uint8_t>*, uint64_t>> fresh;
+    auto want = [&](uint64_t a, uint64_t b, uint64_t size) {
+        ok = ok && next < arrays.size() && arrays[next].a == a && arrays[next].b == b && arrays[next].size == size;
+        ++next;
+    };
+    if (ok) {
+        bytes->resize(np);
+        for (size_t i = 0; i < np; ++i) {
+            const uint64_t n = part_bytes(i, (int64_t) r.fed.size()), k = (uint64_t) file_runs(i);
+            for (uint64_t x = 0; n && x < k; ++x) want(array_of(kLive, i), x, n / k);
+            fresh.emplace_back(&(*bytes)[i], n);
+        }
+        auto fixed = [&](uint64_t kind, uint64_t pos, std::vector<std::vector<uint8_t>>& v) {
+            v.resize(np);
+            for (size_t i = 0; i < np; ++i)
+                if (!per_cell(spec_.state[i]) && spec_.state[i].fixed_bytes) {
+                    want(array_of(kind, i), pos, spec_.state[i].fixed_bytes);
+                    fresh.emplace_back(&v[i], spec_.state[i].fixed_bytes);
+                }
+        };
+        if (ckpt) fixed(kCkpt, 0, r.ckpt_fixed);
+        for (Point& q : r.points) fixed(kPoint, (uint64_t) q.pos, q.fixed);
+        ok = ok && next == arrays.size();
+    }
+    // several threads: one spends longer on the fresh memory than on the file, and a first token waits for it
+    ok = ok && on_threads(fresh.size(), [&](size_t i) { return fresh[i].first->resize((size_t) fresh[i].second), true; });
+    if (ok) {
+        size_t x = 0;
+        for (auto& [v, n] : fresh)   // (a part's arrays fill it one after another)
+            for (uint64_t to = 0; to < n; to += arrays[x++].size)
+                for (size_t i = 0; i < arrays[x].chunks.size(); ++i) {
+                    bits.emplace_back(v->data() + to + i * kLogChunk, arrays[x].chunks[i]);
+                    lens.push_back(log_chunk_len(arrays[x].size, i));
+                }
+        ok = on_threads(bits.size(), [&](size_t i) {
+            return f.read(bits[i].first, (size_t) lens[i], bits[i].second.off) && log_hash(bits[i].first, (size_t) lens[i]) == bits[i].second.hash;
+        });
+    }
+    if (!ok) {
+        err = "conv: " + path + " is damaged or does not match the model's state parts";
+        r.ckpt_fixed.clear();
+    }
+    return ok;
 }
 
 int Store::load_dir() {

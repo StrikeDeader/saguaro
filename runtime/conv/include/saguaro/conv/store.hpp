@@ -115,6 +115,11 @@ struct StoreConfig {
     std::function<uint64_t(uint64_t bytes)> host_give;
     uint64_t write_budget = 0;     // a day's file writes past this end the turn saves until midnight (SAGUARO_WRITE_BUDGET_GIB); 0: none
     bool take_over = false;        // Store::take_over, for a state that grows in place
+    // A chat's file grows by what is new since its last save (session_log.hpp; QFN's SAGUARO_SESSION_APPEND) and is written
+    // whole again once more than `append_spare` and more than it holds is unused. Off: a whole file at each save.
+    bool append = true;
+    uint64_t append_spare = 512u << 20;
+    bool append_verify = false;    // what a save would leave out is read and compared all the same (SAGUARO_TURN_SAVE_VERIFY)
     int savers = 1;                // engines that may write their exit saves to this disk at the same time: each allows
                                    // itself the time of all of them
     // SAGUARO_HOST_RECENT_S (host_main reads it; off by default): the idle pass parks a conversation whose
@@ -177,6 +182,12 @@ struct Record {
     std::shared_ptr<Fetch> fetch;    // file tier: its file being read
     std::shared_ptr<std::pair<Record, std::vector<std::vector<uint8_t>>>> fetched;   // ... into here
     std::string fetch_err;           // file tier: why the last read failed
+    // `file` is a growing one: its last commit, its size, and what of the chat still is as saved there - the cells before
+    // `same`, the points of `same_points` up to it (whatever takes the chat back lowers `same`)
+    uint64_t commit = 0, file_end = 0;
+    int64_t same = 0;
+    int32_t same_mark = 0;           // (another SeqView::mark: the cells were computed anew)
+    std::vector<int64_t> same_points;
     bool dirty = false;              // the state changed since `file` was written (a save writes it anew)
     std::chrono::steady_clock::time_point kept_at{};   // its rest was last tried and did not go (idle_at stays: the turn save waits by it)
     std::chrono::steady_clock::time_point unsaved_at{};   // its save last failed (tried again a delay later; idle_at stays)
@@ -206,6 +217,7 @@ struct StoreStats {
     uint64_t short_parks = 0;   // idle conversations parked because a card refused an allocation (dev_alloc)
     uint64_t park_bytes = 0, restore_bytes = 0;
     double park_ms = 0, restore_ms = 0;
+    uint64_t save_bytes = 0, save_bad = 0;   // written to the disk; append_verify's differing chunks
     uint64_t window_grows = 0, window_gives = 0;   // SAGUARO_HOST_WINDOW_GROWS: the quiet point's grows / a need's
     uint64_t window_grow_bytes = 0, window_give_bytes = 0;   // gives, and the bytes each moved
 };
@@ -402,6 +414,14 @@ private:
     bool part_to_host(const Record& r, size_t i, int64_t from, std::vector<uint8_t>& out, std::string& err) const;
     // the file's pieces, run by run where they lie (F8: a 1M conversation's host tier is tens of GB, never copied)
     std::vector<Piece> pieces_of(const Record& r) const;
+    struct Run {   // a part's bytes that lie one after another in a file: a run of cells, or all of it
+        std::vector<Piece> at;
+        uint64_t bytes = 0;
+    };
+    std::vector<Run> runs_of(const Record& r, size_t i) const;
+    int64_t file_runs(size_t i) const;
+    bool plan_log(const Record& r, Save& s, std::string& err) const;
+    bool read_log(const std::string& path, Record& r, bool index_only, std::vector<std::vector<uint8_t>>* bytes, std::string& err) const;
     bool dir_room(uint64_t need, uint64_t replaces, std::string& err);   // `replaces`: the file this save takes the place of   // QFN's make_room_locked
     void leave(Record& r);      // its memory goes: to its file, or for good
     void to_file(Record& r);
