@@ -1177,6 +1177,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     info["max_context"] = vint(ctx);
     info["draft"] = vint(model->drafter() ? std::min(a.draft, model->drafter()->max_drafts()) : 0);
     info["logit_bias"] = vint(1);
+    if (std::find(spec.caps.turbo.begin(), spec.caps.turbo.end(), "skip") != spec.caps.turbo.end()) info["turbo_skip"] = vint(1);
     info["logprobs"] = vint(sample::kTopLogprobs);   // (host-logprobs-142: the server's check_request passes a
                                                       // request's logprobs through to an engine that reports them)
     info["memory"] = vstr(memory->name());

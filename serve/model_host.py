@@ -32,6 +32,7 @@ import time
 from pathlib import Path
 
 from serve import logit_bias as bias_api
+from serve import turbo_live
 from serve.engine_client import EngineClient, EngineGone, _read_frame
 from serve.logprobs import LpToken, logprobs_asked, parse_lp
 
@@ -520,6 +521,9 @@ class ModelHostEngine:
         rd = (sampling or {}).get("_root_doc")   # (shared-openings-gl-142: the named document cut, if the
         if isinstance(rd, int) and not isinstance(rd, bool) and rd >= 0:   #  server's resolver named one)
             fields["sampling"]["root_doc"] = rd
+        for kv in turbo_live.turbo_keys(sampling or {}).split():   # turbo_drop=<n>, turbo_skip=ssd|ram
+            k, _, v = kv.partition("=")
+            fields["sampling"][k] = int(v) if v.isdigit() else v
         bias = bias_api.engine_key(sampling.get("logit_bias")) if sampling else ""
         if bias:
             if self.info.get("logit_bias") != 1:   # (an older host: refused, never dropped - ERR-2)
