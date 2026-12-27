@@ -212,6 +212,7 @@ inline std::vector<sm::StatePart> state_parts(const Geometry& geo, std::vector<S
             p.dev = host ? -1 : st.dev;
             p.blocks = blocks;
             p.unit = (int) g.idx_block;   // (a K/V page is one indexer block: [page][kv_head][cell][value], qsa.hpp)
+            p.pinned = host;
             out.push_back(p);
         };
         auto fixed = [&](const char* name, uint64_t bytes) {
@@ -240,18 +241,21 @@ inline std::vector<sm::StatePart> state_parts(const Geometry& geo, std::vector<S
         out.push_back(p);
     }
     static_assert(sizeof(SeqState) <= 64);
-    const uint64_t all_cell = (uint64_t) g.n_qsa_layers() * (kv_q8_layer + kv_scale_layer + pooled_layer);
-    // mtp_kv: the kv parts' combined bytes a cell, one set per drafting conversation (the design's order
-    // keeps it last; one position-major run a cell - the unequal K/V/scale/pooled runs cannot be equal runs)
-    SP mtp;
-    mtp.name = "mtp_kv";
-    mtp.tiers = sm::Tier::both;
-    mtp.bytes_per_cell = all_cell;
-    mtp.dev = stages.back().dev;   // (with the drafter, beside the last stage)
-    mtp.fixed_bytes = 0;
-    mtp.layers = sm::LayerRange{0, (int) g.n_layers};
-    mtp.blocks = 1;   // one position-major run a cell (the StatePart default; see the part's note above)
-    out.push_back(mtp);
+    // the drafter's own layer (one QSA layer's K/V, no indexer: mtp.cpp), with it on the last stage's card
+    auto drafter = [&](const char* name, uint64_t bytes_per_cell) {
+        SP p;
+        p.name = name;
+        p.tiers = streamed ? sm::Tier::host : sm::Tier::vram;
+        p.bytes_per_cell = bytes_per_cell;
+        p.layers = sm::LayerRange{(int) g.n_layers, (int) g.n_layers + 1};
+        p.dev = streamed ? -1 : stages.back().dev;
+        p.blocks = 2;
+        p.unit = (int) g.idx_block;
+        p.pinned = streamed;
+        out.push_back(p);
+    };
+    drafter("mtp_kv", kv_q8_layer);
+    drafter("mtp_scale", kv_scale_layer);
     return out;
 }
 
@@ -313,6 +317,7 @@ inline sm::ModelSpec describe(const Geometry& geo, std::vector<StageRange> stage
     }
 
     s.state = state_parts(geo, std::move(stages), streamed);
+    s.point_every = 16384;   // (--prompt-cache-every's default)
     // (no placement: the layer split's search prices the per-card report - split_search.cpp - and the
     // family reports none until then, so the host serves one card; no scratch: the session's per-stage
     // buffers are the engine's, not per-row)
@@ -406,7 +411,8 @@ inline bool split_cuts(const sm::ModelConfig& cfg, int64_t n_layers, std::vector
     for (size_t i = 0; i + 1 < n; ++i) {
         at += room[i];
         const int64_t lo = i == 0 ? 2 : cuts[i - 1] + 1;
-        cuts.push_back(std::clamp<int64_t>((int64_t) ((double) n_layers * at / total + 0.5), lo, n_layers - (int64_t) (n - 1 - i)));
+        // (the drafter is one layer more, on the last card)
+        cuts.push_back(std::clamp<int64_t>((int64_t) ((double) (n_layers + (cfg.drafter ? 1 : 0)) * at / total + 0.5), lo, n_layers - (int64_t) (n - 1 - i)));
     }
     return true;
 }
@@ -448,21 +454,23 @@ inline sm::ModelSpec describe_config(const sm::ModelConfig& cfg) {
     // (the K/V window below the context: ours is the streaming one, not the store's)
     const int64_t ctx = cfg.max_context > 0 ? cfg.max_context : geo.trained_context;
     const bool streamed = cfg.kv_window > 0 && cfg.kv_window < ctx;
-    std::vector<int64_t> cuts;
-    std::vector<StageRange> split;   // (bind() names why a layout is refused)
-    if (std::string why; cfg.devices.size() > 1 && split_cuts(cfg, geo.g.n_layers, cuts, why))
-        for (size_t i = 0; i <= cuts.size(); ++i)
-            split.push_back({i == 0 ? 0 : cuts[i - 1], i < cuts.size() ? cuts[i] : geo.g.n_layers, cfg.devices[i]});
-    sm::ModelSpec s = describe(geo, split, streamed);
+    sm::ModelSpec s = describe(geo, {}, streamed);
     LayerBytes lay;
     try {
         (void) size_weights(strata::GgufModel::open(cfg.pack), geo, s, &lay);
     } catch (const std::exception&) {   // a shard is missing: declared unsized, the load names it
     }
-    if (!split.empty()) s.placement = place_split(cfg, geo, cuts, lay);
-    if (!cfg.drafter && !s.state.empty() && s.state.back().name == "mtp_kv") {
+    std::vector<int64_t> cuts;
+    if (std::string why; cfg.devices.size() > 1 && split_cuts(cfg, geo.g.n_layers, cuts, why)) {   // (bind() names `why`)
+        s.placement = place_split(cfg, geo, cuts, lay);
+        std::vector<StageRange> stages;
+        for (size_t i = 0; i <= cuts.size(); ++i)
+            stages.push_back({i ? cuts[i - 1] : 0, i < cuts.size() ? cuts[i] : geo.g.n_layers, cfg.devices.at(i)});
+        s.state = state_parts(geo, stages, streamed);
+    }
+    if (!cfg.drafter) {   // (the design's order keeps the drafter's parts last)
         s.caps.drafts.clear();
-        s.state.pop_back();   // (mtp_kv is the last one)
+        while (!s.state.empty() && s.state.back().name.rfind("mtp_", 0) == 0) s.state.pop_back();
     }
     return s;
 }

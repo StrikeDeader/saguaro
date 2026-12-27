@@ -132,6 +132,22 @@ struct StateBinding::Impl {
         return true;
     }
 
+    // The pooled row of the open block holds the dead key (a completed one of the replies since dropped stands there).
+    bool open_row(Seat& s, int64_t pos) {
+        for (size_t k = 0; k < stages.size(); ++k) {
+            const OnDevice on(stages[k].dev);
+            SessionState& ss = *s.ses[k];
+            for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+                const QsaState& q = ss.qsa_states[ss.qsa_ord0 + j];
+                if (cudaMemcpyAsync(q.idx_pooled + pos / g.idx_block * g.idx_key_dim, q.idx_dead, (size_t) g.idx_key_dim * 4,
+                                    cudaMemcpyDeviceToDevice, nullptr) != cudaSuccess)
+                    return false;
+            }
+            if (cudaStreamSynchronize(nullptr) != cudaSuccess) return false;
+        }
+        return true;
+    }
+
     // No page of an older state may be read from the card's cache.
     void forget_pages(Seat& s) {
         for (size_t k = 0; k < stages.size(); ++k) {
@@ -259,7 +275,13 @@ bool StateBinding::bind(const SeqView& row, RowState& out, std::string& err) {
             return false;
         }
         m.stamps = std::max(m.stamps, s.seq->stamp);   // (one read back from disk)
-        if (other || moved || s.stamp != s.seq->stamp) m.forget_pages(s);   // set back, restored or moved since
+        if (other || moved || s.stamp != s.seq->stamp) {   // set back, restored or moved since
+            m.forget_pages(s);
+            if (!m.open_row(s, row.pos)) {
+                err = "the conversation's indexer could not be set back";
+                return false;
+            }
+        }
         for (auto& u : s.ses) {
             u->ple_prev[0] = s.seq->prev[0];
             u->ple_prev[1] = s.seq->prev[1];
