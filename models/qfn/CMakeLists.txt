@@ -5,7 +5,7 @@
 # CMakeLists' target_link_libraries; it is CPU code - the declaration and the seat touch no device, so
 # the family declares, plans and registers on every build). What is here: the declaration's CPU test,
 # no GPU, no engine.
-add_library(qfn_model STATIC qfn_model.cpp qfn_host.cpp register.cpp)
+add_library(qfn_model STATIC qfn_model.cpp qfn_host.cpp qfn_tower.cpp register.cpp)
 # the family's headers seat each other as "qfn/..." (the nemochonk pattern: models/ is an include root);
 # the declaration reaches the engine's geometry reader (engines/qfn/include) and the runtime's seats
 # through saguaro/model/model.hpp (the planner's verdict, the exec plan, the sampler's window type) -
@@ -15,7 +15,9 @@ target_include_directories(qfn_model PUBLIC ${PROJECT_SOURCE_DIR}/models ${PROJE
                                              ${PROJECT_SOURCE_DIR}/runtime/mem/include
                                              ${PROJECT_SOURCE_DIR}/runtime/exec/include
                                              ${PROJECT_SOURCE_DIR}/runtime/sample/include)
-target_include_directories(qfn_model PRIVATE ${PROJECT_SOURCE_DIR}/src)   # strata_fmt/sf_json.h
+target_include_directories(qfn_model PRIVATE ${PROJECT_SOURCE_DIR}/src   # strata_fmt/sf_json.h
+                                             ${PROJECT_SOURCE_DIR}/runtime/sched/include)   # img1.hpp
+target_link_libraries(qfn_model PRIVATE glimmer_vision)   # (the external reader's process: glm_proc.hpp)
 target_link_libraries(qfn_model PRIVATE maya_warnings)
 
 if(MAYA_BUILD_TESTS)

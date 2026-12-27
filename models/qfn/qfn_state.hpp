@@ -78,6 +78,16 @@ public:
     // A state restored from before its K/V moved to YaRN: its dead key's rotary values times `k`, as the move did.
     bool turn_dead_key(const RowState& row, float k, std::string& err);
 
+    // The conversation's pictures (their cells rotate by 2-D positions): `from`: those at or past this cell are dropped,
+    // a read writes them anew.  positions(): (t, h, w) of the cells [0, n) and what a text cell from there on adds to its
+    // own index.  pictures_key(): 0 without any, else another number for every other set of them.
+    void drop_pictures(const RowState& row, int64_t from);
+    bool add_pictures(const RowState& row, std::span<const PictureRows> pictures, std::string& err);
+    int pictures(const RowState& row) const;
+    int64_t pictures_end(const RowState& row) const;          // the cell after the last one
+    uint64_t pictures_key(const RowState& row) const;
+    int32_t positions(const RowState& row, int64_t n, std::vector<int32_t>& thw) const;
+
     // Work on the seat begins and ends: a busy seat is never given to another conversation.
     void busy(const RowState& row, bool on);
 

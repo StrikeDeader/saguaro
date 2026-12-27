@@ -17,6 +17,7 @@
 #include "saguaro_qfn/core/on_device.hpp"
 #include "saguaro_qfn/core/session.hpp"
 #include "saguaro_qfn/core/verify.hpp"
+#include "saguaro_qfn/kernels/mrope.hpp"
 #include "saguaro_qfn/program/batch_read.hpp"
 
 #include <cuda_runtime.h>
@@ -45,6 +46,7 @@ public:
             return false;
         }
         if (st.thits->d_res == nullptr) return fail(err, "the load gave no device residency table (--expert-profile, --expert-cache)");
+        if (st.options->vision) strata::kernels::slot_rope_enable(true);   // before any batch graph is captured
         // the window as main()'s --spec loop sets it up
         strata::core::VerifyHits vh;
         vh.d_res = st.thits->d_res;
@@ -167,6 +169,8 @@ public:
     bool hold(const SeqView& row, int64_t end, int64_t total, RowState& out, std::string& err) override {
         if (!seats_.bind(row, out, err)) return false;
         LoadState& st = engine_.state();
+        if (total > 0) seats_.drop_pictures(out, row.pos);
+        place_seat(out);
         if (!st.yarn_rows) return true;
         // SAGUARO_YARN_ELASTIC: plain RoPE until the conversation is about to pass the trained context - a prompt that
         // long from its first token, a longer one or a reply that crosses it at where it stands
@@ -179,14 +183,16 @@ public:
         } else if (seats_.level(out) == 0 && kv == 1) {   // a restore point from before the move
             if (!seats_.turn_dead_key(out, strata::core::qsa_rope_yarn_spare_scale(), err)) return false;
             seats_.set_level(out, 1);
-        } else if (seats_.level(out) == 0 && want && !seats_.pictures(out)) {
+        } else if (seats_.level(out) == 0 && want) {
             const strata::conv::YarnState ys{*st.g, st.yarn_thr};
             const std::vector<strata::core::SessionState*> sx(out.stages.begin(), out.stages.end());
             const std::string who = "conversation " + std::to_string(row.conv);
             (void) pipe_.drain();   // (the move waits for the cards; a window may need this thread)
             const strata::core::QsaState* draft = drafts_ ? drafts_->kv(out.seat, row, err) : nullptr;
             if (drafts_ && draft == nullptr) return false;
-            if (!strata::conv::yarn_move(ys, sx, draft, row.pos, nullptr, who.c_str(), err)) return false;
+            std::vector<int32_t> thw;
+            if (seats_.pictures(out) > 0) (void) seats_.positions(out, row.pos, thw);
+            if (!strata::conv::yarn_move(ys, sx, draft, row.pos, nullptr, who.c_str(), err, thw.empty() ? nullptr : thw.data())) return false;
             kv = 1;
             seats_.set_level(out, 1);
         }
@@ -209,6 +215,29 @@ public:
         return true;
     }
 
+    bool pictures(const RowState& row, std::span<const PictureRows> pics, int64_t reach, const float* const*& rows, std::string& err) override {
+        LoadState& st = engine_.state();
+        rows = nullptr;
+        if (reach <= 0) return table_to(table_reach_, nullptr, err);
+        if (!pics.empty()) {
+            if (st.d_mrope == nullptr) return fail(err, "the engine was loaded without pictures (no --mmproj)");
+            if (!seats_.add_pictures(row, pics, err)) return false;
+            place_seat(row);
+            pic_rows_.assign((size_t) reach, nullptr);
+            for (const PictureRows& p : pics) {
+                if (p.n_embd != (int) st.g->n_embd)
+                    return fail(err, "a picture's rows are " + std::to_string(p.n_embd) + " wide, the model's " + std::to_string(st.g->n_embd));
+                for (int64_t j = 0; j < p.n && p.pos + j < reach; ++j) pic_rows_[(size_t) (p.pos + j)] = p.rows + j * p.n_embd;
+            }
+            rows = pic_rows_.data();
+        }
+        if (seats_.pictures(row) == 0) return table_to(table_reach_, nullptr, err);
+        std::vector<int32_t> thw;
+        (void) seats_.positions(row, reach, thw);
+        if (table_reach_ > reach && !table_to(table_reach_, nullptr, err)) return false;
+        return table_to(reach, thw.data(), err);
+    }
+
     void stand(const RowState& row, int64_t pos, std::span<const int32_t> tail) override { seats_.stand(row, pos, tail); }
     void busy(const RowState& row, bool on) override { seats_.busy(row, on); }
 
@@ -222,6 +251,36 @@ public:
     }
 
 private:
+    // The seat's own rotary positions for the batch windows and the drafter: its conversation's pictures, else none.
+    void place_seat(const RowState& row) {
+        if (!strata::kernels::slot_rope_enabled()) return;
+        if (rope_key_.size() <= (size_t) row.seat) rope_key_.resize((size_t) row.seat + 1, 0);
+        const uint64_t key = seats_.pictures_key(row);
+        if (rope_key_[(size_t) row.seat] == key) return;
+        std::shared_ptr<strata::kernels::SlotRope> r;
+        if (key != 0) {
+            r = std::make_shared<strata::kernels::SlotRope>();
+            r->delta = seats_.positions(row, seats_.pictures_end(row), r->thw);
+        }
+        strata::kernels::slot_rope_set(row.seat, std::move(r));
+        rope_key_[(size_t) row.seat] = key;
+    }
+
+    // The prompt path's position table on every card: its cells [0, n) at `thw`, null: at their own index.
+    bool table_to(int64_t n, const int32_t* thw, std::string& err) {
+        LoadState& st = engine_.state();
+        if (n <= 0 || st.d_mrope == nullptr) return true;
+        const int32_t* src = thw != nullptr ? thw : st.mrope_host.data();
+        const size_t bytes = (size_t) n * 3 * sizeof(int32_t);
+        bool ok = strata::core::device_sync() == cudaSuccess && cudaMemcpy(st.d_mrope, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+        for (auto& s : st.stages) {
+            const strata::core::OnDevice on(s->dev);
+            ok = strata::core::device_sync() == cudaSuccess && cudaMemcpy(s->mrope, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess && ok;
+        }
+        table_reach_ = thw != nullptr ? n : 0;
+        return ok || fail(err, "the pictures' positions could not be written to the card");
+    }
+
     strata::core::Verifier& stage_ver(size_t i) { return i == 0 ? ver_ : engine_.state().stages[i - 1]->ver; }
 
     // The MTP drafter of every seat (qfn_draft.hpp), fed by the steps and the reads.
@@ -377,6 +436,9 @@ private:
     SplitHandoffs handoffs_;
     StateBinding seats_;
     bool long_rows_ = false;           // the YaRN rows hold memory
+    std::vector<uint64_t> rope_key_;   // a seat: the pictures its slot's positions were set from
+    std::vector<const float*> pic_rows_;
+    int64_t table_reach_ = 0;          // the prompt path's table differs from plain text below it
     std::unique_ptr<TierLoop> tier_;   // after the window it reads
     StageServing serving_;             // its threads end before what they serve goes
     StepPipe pipe_;

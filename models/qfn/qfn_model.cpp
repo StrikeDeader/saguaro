@@ -5,6 +5,7 @@
 
 #include "qfn/qfn_host.hpp"
 #include "qfn/qfn_spec.hpp"
+#include "qfn/qfn_tower.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -38,6 +39,7 @@ struct QfnModel::Impl {
     saguaro::model::ModelSpec spec;
     const std::atomic<bool>* stop = nullptr;
     std::unique_ptr<HostEngine> engine;   // set: bound
+    std::unique_ptr<QfnTower> tower;      // the picture reader (cfg.mmproj)
 };
 
 QfnModel::QfnModel(const saguaro::model::ModelConfig& cfg) : p_(std::make_unique<Impl>(cfg)) {}
@@ -72,14 +74,36 @@ Status QfnModel::bind(const saguaro::model::Model::BindInput& in) {
     std::vector<uint64_t> part(cuts.size() + 1, 0);
     for (const saguaro::model::StatePart& p : m.spec.state) {
         if (p.tiers == saguaro::model::Tier::host) continue;
-        const uint64_t one = p.fixed_bytes + p.bytes_per_cell * (uint64_t) (chats == 1 ? ctx : std::min<int64_t>(ctx, 32768));
+        const uint64_t one = p.fixed_bytes + p.bytes_per_cell * (uint64_t) std::min<int64_t>(ctx, 32768);
         part[p.dev > 0 ? (size_t) p.dev : 0] += one * (uint64_t) chats;
     }
     const uint64_t step_bytes = (uint64_t) (160 + 16 * std::min(24, 4 * chats)) << 20;   // (SAGUARO_VRAM_FLOOR_MIB, _BATCH_GRAPH_MIB)
     const uint64_t state = *std::max_element(part.begin(), part.end()) + step_bytes;
     std::vector<std::string> args;
     std::string err;
-    if (!host_args(text.str(), m.cfg.pack, ctx, state, cuts, args, err, std::max(1, m.cfg.parallel), m.cfg.kv_window)) return Status::fail("qfn: " + err);
+    if (!m.cfg.mmproj.empty()) {   // (nothing starts here: the reader starts at the first picture)
+        HostVision v;
+        if (!host_vision(text.str(), v, err)) return Status::fail("qfn: " + err);
+        QfnTower::Config c;
+        c.exe = m.cfg.vision_exe;
+        c.mmproj = m.cfg.mmproj;
+        c.model = m.cfg.pack;
+        c.n_embd = m.geometry.g.n_embd;
+        c.gpu = v.gpu;
+        c.max_tokens = v.max_tokens;
+        c.min_tokens = v.min_tokens;
+        c.threads = v.threads;
+        c.no_pad = v.no_pad;
+        c.loan = (uint64_t) std::max(0, v.loan_mib) << 20;
+        try {
+            m.tower = std::make_unique<QfnTower>(c);
+        } catch (const std::exception& e) {
+            return Status::fail(std::string("qfn: ") + e.what());
+        }
+    }
+    if (!host_args(text.str(), m.cfg.pack, ctx, state, cuts, args, err, std::max(1, m.cfg.parallel), m.cfg.kv_window, m.cfg.drafter,
+                   !m.cfg.mmproj.empty()))
+        return Status::fail("qfn: " + err);
     std::unique_ptr<HostEngine> e = host_engine()();
     if (!e->load(args, chats, err)) return Status::fail("qfn: " + err);
     if (e->vocab() != m.spec.info.vocab)
@@ -155,6 +179,7 @@ void QfnModel::set_stop_flag(const std::atomic<bool>* flag) {
 }
 
 saguaro::model::spec::ModelDrafter* QfnModel::drafter() { return p_->engine ? p_->engine->drafter() : nullptr; }
+vision::Tower* QfnModel::tower() { return p_->tower.get(); }
 
 const Geometry& QfnModel::geometry() const { return p_->geometry; }
 

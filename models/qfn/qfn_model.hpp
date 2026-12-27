@@ -56,6 +56,7 @@ public:
     void settle(uint64_t conv) override;
     saguaro::model::spec::ModelDrafter* drafter() override;
     void set_stop_flag(const std::atomic<bool>* flag) override;
+    saguaro::model::vision::Tower* tower() override;
 
     // The family's declaration (the geometry the pack gave; qfn_spec.hpp).
     const Geometry& geometry() const;

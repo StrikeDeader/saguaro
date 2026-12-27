@@ -32,6 +32,13 @@ public:
     }
     // ... and after it moved the state on: where it stands, the tokens before that (the last two count).
     virtual void stand(const RowState& row, int64_t pos, std::span<const int32_t> tail) { (void) row, (void) pos, (void) tail; }
+    // A read's part up to the cell `reach`: its pictures' embedding rows by absolute position in `rows` (null: text) and
+    // every cell's position in the prompt path's table; reach 0: the table back to plain text.
+    virtual bool pictures(const RowState& row, std::span<const PictureRows> pics, int64_t reach, const float* const*& rows, std::string& err) {
+        (void) row, (void) reach, (void) err;
+        rows = nullptr;
+        return pics.empty();
+    }
     virtual void busy(const RowState& row, bool on) { (void) row, (void) on; }
     // One conversation's `n` tokens from `pos` on through the windows, all kept; the last one's logits (vocab() floats,
     // complete on return) into `dst` when set.  Between hold() and stand().
@@ -74,8 +81,17 @@ inline constexpr int kWindowRows = 8;                   // the most tokens a bat
 // (SAGUARO_QFN_HOST_CONFIG: its "args" hold the pack folder and the expert profile, which a GGUF path does not give).
 // `state_bytes`: what the host's own state parts take on the card, kept out of the expert cache.
 // `chats`: conversations at once; `kv_window`: cells of a conversation's K/V on the card, the rest streamed (0: all).
+// `drafter`: its files and settings go along; `pictures`: the 2-D positions' tables are set up (--vision).
 // `cuts`: the layer split's, card i + 1 from layer cuts[i] on (empty: one card).
 bool host_args(const std::string& config_text, const std::string& pack, int64_t max_context, uint64_t state_bytes,
-               const std::vector<int64_t>& cuts, std::vector<std::string>& out, std::string& err, int chats = 1, int64_t kv_window = 0);
+               const std::vector<int64_t>& cuts, std::vector<std::string>& out, std::string& err, int chats = 1, int64_t kv_window = 0,
+               bool drafter = true, bool pictures = false);
+
+// The same config's "vision" entry, as serve/qfn_host.py writes it: the picture reader's settings (whole numbers).
+struct HostVision {
+    bool gpu = true, no_pad = true;
+    int max_tokens = 1024, min_tokens = 0, threads = 0, loan_mib = 1536;
+};
+bool host_vision(const std::string& config_text, HostVision& out, std::string& err);
 
 }  // namespace saguaro::model::qfn
