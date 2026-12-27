@@ -31,8 +31,9 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   - Known: a cancelled long prompt can take up to about 3 seconds longer to stop than before.
   - The setup and `--update` compile both programs for these models. A full compile takes about 60 % longer (on two
     10-core Xeons of 2013, 8 jobs, one card type: about 34 minutes instead of 21).
-- **Fixed in `saguaro-qfn`: with many chats at once the engine could stop for a minute** and then restart, and every running
-  answer was lost (seen on two Tesla T4s with 16 agents).
+- **A likely fix in `saguaro-qfn` for a rare hang with many chats at once:** the engine stopped for a minute and then
+  restarted, and every running answer was lost. We saw it twice on two Tesla T4s with 16 agents and fixed the place where
+  it stood still. It did not come back in later runs, with or without the fix, so please report it if you still see it.
 - **Glimmer now reads pictures and video**, not on a Mac yet. The setup's default pack includes the picture file and builds the
   picture reader; each picture takes at most 4,096 tokens, and a video is read as frames (2 a second, at most 600). On a
   card with no room beside the model, other chats' memory is parked for the encode and given back, or the picture is
