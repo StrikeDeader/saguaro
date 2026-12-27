@@ -7064,8 +7064,13 @@ class Service:
             # Glimmer's <|patch|> - each family's serve/families/ module); the rest of the step is the
             # family's.
             prep = glimmer if getattr(self.template, "glimmer", False) else nemochonk
+            # (glimmer-video-bounds-144 item 1: the request's cancel reaches the media step - a client that
+            #  leaves during a decode stops it instead of paying it; prepare_videos checks it between its
+            #  videos and inside the decode, and the branch's own check below covers the pictures)
+            if cancel is not None and cancel.is_set():
+                raise ValueError("image preparation was cancelled")
             pics = prep.prepare_pictures(self, images)
-            vframes = glimmer.prepare_videos(self, videos) if videos else []
+            vframes = glimmer.prepare_videos(self, videos, cancel) if videos else []
             # (host-pictures-141 step 4) each picture's key: the first 64 bits of the hash of its sides and
             # prepared pixels - the bytes the tower reads, so two sources that decode to the same picture carry the
             # same key, and a key fits the host's uint64 (its wire takes at most 16 hex chars per key).
@@ -8950,7 +8955,10 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         # a required tool call applies to the first answer only: after the tools ran, the model answers freely
         kw = {k: v for k, v in kw.items() if k not in ("_force_tool", "_prefill", "_blocked")}
         sampling = {k: v for k, v in (sampling or {}).items() if k != "_prefill"}
-        ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling))
+        # (glimmer-video-bounds-144 item 1: the round's preparation takes the request's cancel - a client
+        #  that left during the tools' run stops a picture or video decode of the next round too)
+        ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, cancel=cancel,
+                                             guard=svc._loop_guard_on(sampling))
         sampling["_blocked"] = kw.get("_blocked")
         sampling["_think_resume"] = kw.get("_think_resume")
         if kw.get("_gen_tail"):                            # (PLAN-port-conv-reuse: every round re-renders - the
@@ -10075,7 +10083,12 @@ def make_handler(svc: Service):
             svc.check_request(oreq)
             messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False), glimmer=getattr(svc.template, "glimmer", False), mistral5=getattr(svc.template, "mistral5", False))
             max_new = int(oreq.get("max_tokens") or 0)
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
+            # (glimmer-video-bounds-144 item 1: the watch starts before the preparation, so a client that
+            #  leaves during a picture or video decode is noticed there - prepare takes the cancel)
+            cancel = threading.Event()
+            watch_client(self, cancel)
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, cancel=cancel,
+                                                 guard=svc._loop_guard_on(oreq))
             if kw.get("_prefill"):
                 oreq = {**oreq, "_prefill": kw["_prefill"]}
             oreq = {**oreq, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume")}
@@ -10085,9 +10098,7 @@ def make_handler(svc: Service):
                 oreq = {**oreq, "strata_img_keys": kw["_img_keys"]}
             if kw.get("_turn") is not None:                 # (PLAN-port-conv-reuse: the turn's messages, for the engine)
                 oreq = {**oreq, "_turn": kw["_turn"]}
-            oreq = {**oreq, "_conv_label": kw.get("_conv_label")}   # (the Monitor's conversation row: its first words)
-            cancel = threading.Event()
-            watch_client(self, cancel)
+            oreq = {**oreq, "_conv_label": kw.get("_conv_label")}   # the Monitor's conversation row: its first words
             chunks = openai_chunks(svc, oreq, ids, thinking, tools, max_new, cancel)
             tr = model_api.Translator(name, kind)
 
@@ -11340,7 +11351,13 @@ def make_handler(svc: Service):
                 extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
                 use_mcp = bool(extra)
                 tools = (tools or []) + extra or None
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
+            # (glimmer-video-bounds-144 item 1: the watch starts before the preparation, so a client that
+            #  leaves during a picture or video decode is noticed there - prepare takes the cancel)
+            cancel = threading.Event()
+            if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
+                watch_client(self, cancel)
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, cancel=cancel,
+                                                 guard=svc._loop_guard_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer
                 req = {**req, "_prefill": kw["_prefill"]}
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
@@ -11353,9 +11370,6 @@ def make_handler(svc: Service):
                 req = {**req, "_turn": kw["_turn"]}
             req = {**req, "_conv_label": kw.get("_conv_label")}   # the Monitor's conversation row: its first words
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
-            cancel = threading.Event()
-            if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
-                watch_client(self, cancel)
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run)
@@ -11456,7 +11470,12 @@ def make_handler(svc: Service):
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False), glimmer=getattr(svc.template, "glimmer", False), mistral5=getattr(svc.template, "mistral5", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
+            # (glimmer-video-bounds-144 item 1: the watch starts before the preparation, so a client that
+            #  leaves during a picture or video decode is noticed there - prepare takes the cancel)
+            cancel = threading.Event()
+            watch_client(self, cancel)
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, cancel=cancel,
+                                                 guard=svc._loop_guard_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer
                 req = {**req, "_prefill": kw["_prefill"]}
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
@@ -11470,8 +11489,6 @@ def make_handler(svc: Service):
             req = {**req, "_conv_label": kw.get("_conv_label")}   # the Monitor's conversation row: its first words
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             req = {**req, "_cid": "anth-" + uuid.uuid4().hex[:24]}   # (R122: the live state can name this request)
-            cancel = threading.Event()
-            watch_client(self, cancel)
             events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel)
             if not req.get("stream"):
                 return self._collect_wait(lambda: anthropic_collect(events), "anthropic", cancel,

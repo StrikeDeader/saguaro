@@ -18,6 +18,8 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -77,6 +79,42 @@ def frame(n: int = glimmer.VIDEO_TOKENS_PER_FRAME) -> SimpleNamespace:
                            rgb=b"\x00" * (n * 4))
 
 
+class FakeProc:
+    """A stand-in for the ffmpeg process (serve/families/glimmer.py's _run_ffmpeg Popen): communicates()
+    answers at once with the given figures."""
+
+    def __init__(self, cmd, returncode=0, out=b"", err=b""):
+        self.cmd, self.returncode, self.killed = cmd, returncode, False
+        self._out, self._err = out, err
+
+    def communicate(self, timeout=None):
+        return self._out, self._err
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+
+
+class BlockingProc:
+    """A stand-in for the ffmpeg process that runs until the test lets it end (go) or kills it: every
+    communicate(timeout=...) waits a little and raises TimeoutExpired, as a long decode does."""
+
+    def __init__(self, cmd, **kw):
+        self.cmd, self.returncode, self.killed, self.go = cmd, None, False, threading.Event()
+
+    def communicate(self, timeout=None):
+        if timeout is None:
+            return b"", b""                    # (the caller killed it: the pipes are done)
+        if not self.go.wait(0.05):
+            raise subprocess.TimeoutExpired(cmd=self.cmd, timeout=timeout)
+        self.returncode = 0
+        return b"\x00" * FRAME_BYTES, b""      # (one frame)
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+
+
 class FactsTest(unittest.TestCase):
     """The family's video rule: 2 fps, at most 600 frames, 256 tokens a frame on the tower's grid."""
 
@@ -125,11 +163,11 @@ class PrepareVideosTest(unittest.TestCase):
         video = make_video(2)
         calls = []
 
-        def fake_run(cmd, **kw):
+        def fake_popen(cmd, **kw):
             calls.append(cmd)
-            return SimpleNamespace(returncode=0, stdout=b"\x00" * (FRAME_BYTES * 3), stderr=b"")
+            return FakeProc(cmd, out=b"\x00" * (FRAME_BYTES * 3))
 
-        with mock.patch("subprocess.run", side_effect=fake_run):
+        with mock.patch("subprocess.Popen", side_effect=fake_popen):
             vids = glimmer.prepare_videos(self.svc(), [data_url_video(video)])
         self.assertEqual(len(vids), 1)
         self.assertEqual(len(vids[0]), 3)              # the mocked stdout's three frames
@@ -155,18 +193,145 @@ class PrepareVideosTest(unittest.TestCase):
 
     def test_a_video_ffmpeg_cannot_decode_is_named(self):
         video = make_video(2)
-        with mock.patch("subprocess.run", return_value=SimpleNamespace(
-                returncode=1, stdout=b"", stderr=b"Error: bogus input")):
+        with mock.patch("subprocess.Popen", side_effect=lambda cmd, **kw: FakeProc(
+                cmd, returncode=1, err=b"Error: bogus input")):
             with self.assertRaises(ValueError) as cm:
                 glimmer.prepare_videos(self.svc(), [data_url_video(video)])
         self.assertIn("the video could not be read: Error: bogus input", str(cm.exception))
 
     def test_a_video_with_no_frames_is_refused(self):
         video = make_video(2)
-        with mock.patch("subprocess.run", return_value=SimpleNamespace(returncode=0, stdout=b"", stderr=b"")):
+        with mock.patch("subprocess.Popen", side_effect=lambda cmd, **kw: FakeProc(cmd, out=b"")):
             with self.assertRaises(ValueError) as cm:
                 glimmer.prepare_videos(self.svc(), [data_url_video(video)])
         self.assertIn("the video carries no frames", str(cm.exception))
+
+
+class BoundsTest(unittest.TestCase):
+    """glimmer-video-bounds-144 item 1: the video step's bounds.  A cancel (the client gone) stops the work -
+    ffmpeg is killed where it runs and the temporary file is removed; a source over the media limit is refused
+    before it is read whole (a local path had no limit: one was read into RAM and written to disk whatever
+    its size); and VIDEO_PREP_AT_ONCE videos are extracted at a time, so the temporary disk concurrent
+    videos hold is bounded - two videos at once cannot fill it."""
+
+    def svc(self):
+        return SimpleNamespace()
+
+    def test_a_cancel_mid_decode_kills_ffmpeg_and_removes_the_file(self):
+        video = data_url_video(make_video(2))
+        procs = []
+
+        def make(cmd, **kw):
+            p = BlockingProc(cmd)
+            procs.append(p)
+            return p
+
+        cancel = threading.Event()
+        box = {}
+
+        def work():
+            try:
+                glimmer.prepare_videos(self.svc(), [video], cancel)
+                box["ok"] = True
+            except ValueError as e:
+                box["err"] = e
+
+        with mock.patch("subprocess.Popen", side_effect=make):
+            t = threading.Thread(target=work)
+            t.start()
+            deadline = time.monotonic() + 10
+            while not procs and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(len(procs), 1)
+            tmp = procs[0].cmd[procs[0].cmd.index("-i") + 1]
+            self.assertTrue(Path(tmp).is_file())       # the file ffmpeg reads is there while it runs
+            cancel.set()
+            t.join(10)
+            self.assertFalse(t.is_alive())
+            self.assertIn("video preparation was cancelled", str(box.get("err")))
+            self.assertTrue(procs[0].killed)           # ffmpeg was stopped, not left to run on
+            self.assertFalse(Path(tmp).exists())       # ... and its file removed with the request
+
+    def test_a_cancel_before_the_first_video_starts_nothing(self):
+        cancel = threading.Event()
+        cancel.set()
+        started = []
+        with mock.patch("subprocess.Popen", side_effect=lambda cmd, **kw: started.append(cmd)):
+            with self.assertRaises(ValueError) as cm:
+                glimmer.prepare_videos(self.svc(), ["data:video/mp4;base64,AAAA"], cancel)
+        self.assertIn("video preparation was cancelled", str(cm.exception))
+        self.assertEqual(started, [])
+
+    def test_a_local_video_over_the_limit_is_refused_before_it_is_read(self):
+        from serve.server import Vision
+        fd, path = tempfile.mkstemp(suffix=".mp4")
+        with os.fdopen(fd, "wb") as f:
+            f.write(b"NOT A VIDEO AT ALL")
+        self.addCleanup(lambda: Path(path).unlink(missing_ok=True))
+        with mock.patch("serve.server.body_limit", return_value=8):
+            with mock.patch.object(Vision, "load",
+                                   side_effect=ValueError("a refused video must not be read")) as ld:
+                with self.assertRaises(ValueError) as cm:
+                    glimmer.prepare_videos(self.svc(), [path])
+        self.assertIn("the video is larger than", str(cm.exception))
+        self.assertIn("SAGUARO_MAX_BODY_MIB", str(cm.exception))
+        ld.assert_not_called()                         # refused before the whole read, not after
+
+    def test_a_local_video_under_the_limit_works(self):
+        # (the default refuses nothing that works today at a normal size: a local file under the media
+        # limit is read and decoded as before - the whole path, real ffmpeg included)
+        fd, path = tempfile.mkstemp(suffix=".mp4")
+        with os.fdopen(fd, "wb") as f:
+            f.write(make_video(2))
+        self.addCleanup(lambda: Path(path).unlink(missing_ok=True))
+        vids = glimmer.prepare_videos(self.svc(), [path])
+        self.assertEqual(len(vids), 1)
+        self.assertEqual(len(vids[0]), glimmer.video_frames(2.0))
+
+    def test_two_videos_at_a_time_bound_the_temp_files(self):
+        video = data_url_video(make_video(2))
+        procs = []
+
+        def make(cmd, **kw):
+            p = BlockingProc(cmd)
+            procs.append(p)
+            return p
+
+        boxes = [{} for _ in range(3)]
+        cancels = [threading.Event() for _ in range(3)]
+        threads = [threading.Thread(target=lambda i=i: self._ask(video, i, cancels, boxes))
+                   for i in range(3)]
+        tmpdir = Path(tempfile.gettempdir())
+        with mock.patch("subprocess.Popen", side_effect=make):
+            threads[0].start()
+            threads[1].start()
+            deadline = time.monotonic() + 10
+            while len(procs) < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(len(procs), 2)            # two run, each with its own temp file
+            self.assertEqual(len(list(tmpdir.glob("saguaro-glimmer-video-*"))), 2)
+            threads[2].start()                         # the third waits for a slot
+            time.sleep(0.4)
+            self.assertEqual(len(procs), 2)            # ... and starts no ffmpeg of its own
+            cancels[2].set()                           # its client leaving ends the wait
+            threads[2].join(10)
+            self.assertFalse(threads[2].is_alive())
+            self.assertIn("video preparation was cancelled", str(boxes[2].get("err")))
+            for p in procs:
+                p.go.set()
+            for i in (0, 1):
+                threads[i].join(10)
+                self.assertFalse(threads[i].is_alive())
+            self.assertTrue(boxes[0].get("ok") and boxes[1].get("ok"))
+        self.assertEqual(len(procs), 2)                # the waiting one never reached ffmpeg
+        self.assertEqual(list(tmpdir.glob("saguaro-glimmer-video-*")), [])   # and none is left behind
+
+    def _ask(self, video, i, cancels, boxes):
+        try:
+            glimmer.prepare_videos(self.svc(), [video], cancels[i])
+            boxes[i]["ok"] = True
+        except ValueError as e:
+            boxes[i]["err"] = e
 
 
 class ExpandIdsVideoTest(unittest.TestCase):
@@ -223,11 +388,28 @@ class PrepareBranchVideoTest(unittest.TestCase):
         template = ChatTemplate(PUBLIC if glimmer_family else MISTRAL5)
         return Service(eng, tok, template), tok
 
-    def prepare(self, svc, content, glimmer_family=True):
+    def prepare(self, svc, content, glimmer_family=True, cancel=None):
         msgs, tools, kw = openai_to_messages({"messages": [{"role": "user", "content": content}],
                                               "max_tokens": 50},
                                              glimmer=glimmer_family, mistral5=not glimmer_family)
-        return svc.prepare(msgs, tools, kw, 50)
+        return svc.prepare(msgs, tools, kw, 50, cancel=cancel)
+
+    def test_prepare_passes_its_cancel_to_the_video_step(self):
+        # (glimmer-video-bounds-144 item 1: the cancel reaches prepare_videos - a client that leaves during
+        #  the decode stops it instead of paying it.  The video step is mocked: one frame of the right shape
+        #  for the blob, so the branch runs to its write.)
+        svc, tok = self.service()
+        self.addCleanup(lambda: getattr(svc.embeddings, "path", None)
+                        and Path(svc.embeddings.path).unlink(missing_ok=True))
+        cancel = threading.Event()
+        one_frame = SimpleNamespace(n=glimmer.VIDEO_TOKENS_PER_FRAME,
+                                    width=glimmer.video_frame_side(), height=glimmer.video_frame_side(),
+                                    rgb=b"\x00" * (glimmer.video_frame_side() ** 2 * 3))
+        with mock.patch.object(glimmer, "prepare_videos", return_value=[[one_frame]]) as pv:
+            self.prepare(svc, [{"type": "video_url", "video_url": {"url": data_url_video(make_video(2))}},
+                               {"type": "text", "text": "what?"}], cancel=cancel)
+        self.assertTrue(pv.called)
+        self.assertIs(pv.call_args[0][2], cancel)
 
     def test_a_video_request_gets_its_frames_blob(self):
         svc, tok = self.service()

@@ -14,6 +14,8 @@ CPU only; no GPU, no engine, no card.
 from __future__ import annotations
 
 import math
+import threading
+import time
 
 from serve import glimmer_encoding as G
 from serve.preprocess import Family, Picture, Preprocessor
@@ -99,6 +101,71 @@ def video_tokens(seconds: float) -> int:
 def video_max_seconds() -> float:
     """The longest video read whole: the frame cap at the family's fps (300 s)."""
     return VIDEO_MAX_FRAMES / VIDEO_FPS
+
+
+# glimmer-video-bounds-144 item 1: the video step's bounds.  Each video's temporary file holds the source
+# itself, at most video_max_bytes(); VIDEO_PREP_AT_ONCE videos are extracted at a time, so the temporary
+# disk the step holds across the whole server is bounded - two videos at once cannot fill it - whoever
+# asks.  The wait for a slot ends with the request's cancel (a client that leaves stops the work instead
+# of paying the decode), and needs no refusal of its own: whoever holds a slot ends within its bounds -
+# the size cap's read and the 300 s decode below.
+VIDEO_PREP_AT_ONCE = 2
+_video_prep_slots = threading.BoundedSemaphore(VIDEO_PREP_AT_ONCE)
+
+
+def video_max_bytes() -> int:
+    """The most a video source may hold, in bytes: the server's media limit (serve/server.py's body_limit -
+    the same cap a video over http(s) is downloaded under, and SAGUARO_MAX_BODY_MIB raises it).  A local
+    path had no cap: a request could name a file of any size, and the whole of it was read into RAM and
+    written to the temporary file ffmpeg reads."""
+    from serve.server import body_limit   # (lazy: serve/server.py imports this module)
+    return body_limit()
+
+
+def _local_video_size(src: str) -> int | None:
+    """A local video source's size in bytes, or None when the server cannot stat it first: a data: or
+    http(s):// source carries the loader's own limits (the request body's and the download's), and a path
+    naming another computer is refused by the loader before anything touches it - classified here exactly
+    as the loader classifies it (serve/server.py's Vision.load), so a network share is never stat'd."""
+    import os
+    import re
+    from serve.server import network_path   # (lazy: serve/server.py imports this module)
+    path, host = src, ""
+    if src.startswith("file://"):
+        path = path[7:]
+        host = re.split(r"[/\\]", path, maxsplit=1)[0]
+    elif src.startswith(("data:", "http://", "https://")):
+        return None
+    if network_path(path) or host and not re.fullmatch(r"[A-Za-z]:|localhost", host, re.IGNORECASE):
+        return None
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return None                          # (the loader names it: a file that vanished, a permission)
+
+
+def _run_ffmpeg(cmd: list, cancel, timeout: float = 300.0):
+    """ffmpeg to the end, watching `cancel` every 0.2 s and the family's bound on a decode that will not
+    end: a cancel kills it (the client is gone - the work stops with it, and the caller's temporary file
+    goes with it), the timeout ends it too.  -> (returncode, stdout, stderr)."""
+    import subprocess
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    end = time.monotonic() + timeout
+    while True:
+        if cancel is not None and cancel.is_set():
+            proc.kill()
+            proc.communicate()
+            raise ValueError("video preparation was cancelled")
+        left = end - time.monotonic()
+        if left <= 0:
+            proc.kill()
+            proc.communicate()
+            raise ValueError("the video could not be read (ffmpeg took longer than %g s)" % timeout)
+        try:
+            out, err = proc.communicate(timeout=min(0.2, left))
+            return proc.returncode, out, err
+        except subprocess.TimeoutExpired:
+            continue
 
 
 # ---- gl-pictures-141 step 2: the pictures' prepare and the marker swap (the model host's picture step) ---------
@@ -297,7 +364,7 @@ def video_frame_side() -> int:
     return (PATCH * MERGE) * int(math.isqrt(VIDEO_TOKENS_PER_FRAME))
 
 
-def prepare_videos(svc, videos: list) -> list[list[Picture]]:
+def prepare_videos(svc, videos: list, cancel=None) -> list[list[Picture]]:
     """The request's video sources -> each video's frames as pictures (gl-pictures-141 step 3: the family's
     video rule - VIDEO_FPS a second, at most VIDEO_MAX_FRAMES frames with the tail dropped, not refused
     (video_frames' rule), every frame a picture of VIDEO_TOKENS_PER_FRAME tokens on the tower's grid).
@@ -308,10 +375,16 @@ def prepare_videos(svc, videos: list) -> list[list[Picture]]:
     tower's resize algorithm, the closest the server has; a stretch, no padding, as the tower's own resize
     is).  The sources load through the server's own loader (serve/server.py's Vision.load: the body limit,
     the network paths' refusal); a source that cannot be read, a format Saguaro does not read, or a video
-    ffmpeg cannot decode is a ValueError (the 400's wording, as the readers' refusals)."""
+    ffmpeg cannot decode is a ValueError (the 400's wording, as the readers' refusals).
+
+    The bounds (glimmer-video-bounds-144 item 1): a source over video_max_bytes() is refused before it is
+    read - a local path had no limit, and the whole of one was read into RAM and written to disk whatever
+    its size; the temporary file is unlinked whatever happens; VIDEO_PREP_AT_ONCE videos are extracted at a
+    time, so the temporary disk concurrent videos hold is bounded; `cancel` (the client gone) ends the wait
+    for a slot, stops ffmpeg where it runs and takes the files with it - a request nobody waits for no
+    longer pays the decode."""
     import os
     import shutil
-    import subprocess
     import tempfile
     if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
         raise ValueError("videos need ffmpeg and ffprobe on this PC (Linux: sudo apt install ffmpeg; Windows: winget "
@@ -319,42 +392,55 @@ def prepare_videos(svc, videos: list) -> list[list[Picture]]:
     from serve.server import Vision   # (lazy: serve/server.py imports this module)
     side = video_frame_side()
     n_px = side * side * 3
+    limit = video_max_bytes()
     out: list[list[Picture]] = []
     for src in videos:
+        if cancel is not None and cancel.is_set():
+            raise ValueError("video preparation was cancelled")
+        size = _local_video_size(src)
+        if size is not None and size > limit:
+            raise ValueError(f"the video is larger than {limit >> 20} MiB (SAGUARO_MAX_BODY_MIB raises the limit)")
+        while not _video_prep_slots.acquire(timeout=0.2):
+            if cancel is not None and cancel.is_set():
+                raise ValueError("video preparation was cancelled")
         try:
-            data = Vision.load(src)
-        except ValueError:
-            raise
-        except Exception as e:   # noqa: BLE001 - whatever the loader raises for a source it cannot read
-            raise ValueError(f"the video could not be read ({e})") from None
-        if Vision.video_container(data) is None:
-            # (the engine path's rule: only MP4 / MOV, WebM / MKV or AVI reach ffmpeg - anything else, a
-            # playlist is text, could make it open other files or URLs while it reads)
-            raise ValueError("this video's format is not one Saguaro reads: send MP4, MOV, WebM, MKV or AVI")
-        # the file ffmpeg reads (the bytes are already in memory), unlinked whatever happens
-        fd, tmp = tempfile.mkstemp(prefix="saguaro-glimmer-video-", suffix=".vid")
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(data)
-            # the frames at the family's fps, at most the family's cap (the tail is dropped), each scaled to
-            # the tower's grid with its LANCZOS; raw RGB24 out, one frame after another
             try:
-                r = subprocess.run(
+                data = Vision.load(src)
+            except ValueError:
+                raise
+            except Exception as e:   # noqa: BLE001 - whatever the loader raises for a source it cannot read
+                raise ValueError(f"the video could not be read ({e})") from None
+            if len(data) > limit:
+                # (the race the stat cannot see: a local file that grew past the limit between the stat
+                #  and the read - refused before its temporary file is written)
+                raise ValueError(f"the video is larger than {limit >> 20} MiB (SAGUARO_MAX_BODY_MIB raises the limit)")
+            if Vision.video_container(data) is None:
+                # (the engine path's rule: only MP4 / MOV, WebM / MKV or AVI reach ffmpeg - anything else, a
+                # playlist is text, could make it open other files or URLs while it reads)
+                raise ValueError("this video's format is not one Saguaro reads: send MP4, MOV, WebM, MKV or AVI")
+            # the file ffmpeg reads (the bytes are already in memory), unlinked whatever happens
+            fd, tmp = tempfile.mkstemp(prefix="saguaro-glimmer-video-", suffix=".vid")
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                # the frames at the family's fps, at most the family's cap (the tail is dropped), each scaled to
+                # the tower's grid with its LANCZOS; raw RGB24 out, one frame after another
+                rc, stdout, stderr = _run_ffmpeg(
                     ["ffmpeg", "-v", "error", "-protocol_whitelist", "file", "-i", tmp,
                      "-vf", f"fps={VIDEO_FPS:g},scale={side}:{side}:flags=lanczos",
                      "-frames:v", str(VIDEO_MAX_FRAMES), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
-                    capture_output=True, timeout=300)
-            except subprocess.TimeoutExpired:
-                raise ValueError("the video could not be read (ffmpeg took longer than 300 s)") from None
+                    cancel)
+            finally:
+                os.unlink(tmp)
+            if rc != 0:
+                err = stderr.decode("utf-8", "replace").strip()
+                raise ValueError("the video could not be read: " +
+                                 (err.splitlines()[-1] if err else "ffmpeg failed"))
+            frames = [Picture(stdout[o:o + n_px], side, side, VIDEO_TOKENS_PER_FRAME)
+                      for o in range(0, len(stdout) - n_px + 1, n_px)]
+            if not frames:
+                raise ValueError("the video carries no frames")
+            out.append(frames)
         finally:
-            os.unlink(tmp)
-        if r.returncode != 0:
-            err = r.stderr.decode("utf-8", "replace").strip()
-            raise ValueError("the video could not be read: " +
-                             (err.splitlines()[-1] if err else "ffmpeg failed"))
-        frames = [Picture(r.stdout[o:o + n_px], side, side, VIDEO_TOKENS_PER_FRAME)
-                  for o in range(0, len(r.stdout) - n_px + 1, n_px)]
-        if not frames:
-            raise ValueError("the video carries no frames")
-        out.append(frames)
+            _video_prep_slots.release()
     return out
