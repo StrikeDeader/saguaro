@@ -543,6 +543,17 @@ public:
     virtual Status read_begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) { return prefill(row, chunk, ctx); }
     virtual bool read_landed() { return true; }
     virtual Status read_finish() { return {}; }
+    // Several rows' reads in one call under way, their tokens in shared chunks (a family whose prompt path can): at most
+    // reads_together() rows.  It ends once one of them has read its chunk, or gives way; `st` then says how far each came
+    // (stopped, done >= 0).  The parts stay the caller's until read_finish(), whose Status is the call's own.
+    struct ReadPart {
+        SeqView row;
+        std::span<const int32_t> chunk;
+        ReadCtx* ctx = nullptr;
+        Status st;
+    };
+    virtual int reads_together() const { return 1; }
+    virtual Status read_begin(std::span<ReadPart>) { return Status::fail("this family reads one prompt at a time"); }
 
     // Steps under way at once: a model over several stages of cards takes the next group of rows while a later stage
     // still works on the one before.  The host sends one step a lane, a conversation in one lane at most, and calls

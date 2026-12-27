@@ -90,10 +90,9 @@ bool ReadPath::give_back(std::string& err) {
 }
 
 // The slots the read's chunks need, for its whole rest, so that the loan changes once a read.
-bool ReadPath::lend(std::string& err) {
+bool ReadPath::lend(int64_t tokens, int64_t reach, const RowState& seat, std::string& err) {
     if (prompt.pf_parts.empty()) return true;
-    const int64_t tokens = pipe_n_ + ahead_, reach = row_.pos + tokens;
-    const std::vector<const SessionState*> rses(seat_.stages.begin(), seat_.stages.end());
+    const std::vector<const SessionState*> rses(seat.stages.begin(), seat.stages.end());
     const int64_t want = prompt.lend_want(tokens);
     bool covers = lent_;
     for (size_t k = 0; covers && k < prompt.pf_parts.size(); ++k) {
@@ -126,12 +125,18 @@ bool ReadPath::start(const SeqView& row, std::span<const int32_t> chunk, ReadCtx
     if (ctx.pictures.empty() && n + ahead_ <= std::max<int64_t>(1, o.short_read)) pipe_n_ = 0;
     if (pipe_n_ == 0) return true;
 
-    if (!lend(err)) return false;
+    if (!lend(pipe_n_ + ahead_, row_.pos + pipe_n_ + ahead_, seat_, err)) return false;
     const float* const* embd = nullptr;
     if (pictures && !pictures(seat_, ctx.pictures, row.pos + n + ahead_, embd, err)) return false;
     prompt.sp.embd_rows = embd;
     for (size_t k = 0; k < seat_.stages.size(); ++k) stage_prefill(k).set_session(*seat_.stages[k]);
-    SessionState& s0 = *seat_.stages[0];
+    take_seat(seat_, beside);
+    return true;
+}
+
+// The seat's sessions are the read's: the first layer's tables with the reads' own scratch, the CPU pool, the tier's hold.
+void ReadPath::take_seat(const RowState& seat, bool beside) {
+    SessionState& s0 = *seat.stages[0];
     if (st_.ss->ple.ready()) {
         s0.ple = st_.ss->ple;
         s0.ple.hist = s0.ple_hist;
@@ -144,10 +149,16 @@ bool ReadPath::start(const SeqView& row, std::span<const int32_t> chunk, ReadCtx
     }
     // SAGUARO_SHORT_READS: the CPU pool is the read's while no chat decodes (read_share_set)
     if (prompt.rt_share)
-        for (size_t k = 0; k < seat_.stages.size(); ++k)
+        for (size_t k = 0; k < seat.stages.size(); ++k)
             stage_prefill(k).set_cpu_pool(beside ? nullptr : strata::sched::prompt_pool_of(prompt.prompt_pool_state, (int) k));
-    if (busy) busy(seat_, true);
-    return true;
+    if (busy) busy(seat, true);
+}
+
+// The answers' share of the card (SAGUARO_BATCH_DECODE_SHARE): nothing of this stage's read runs meanwhile.
+void ReadPath::stand_back(size_t, double ms) {
+    const int64_t t = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+    if (share_ > 0 && t - step_ns_.load(std::memory_order_relaxed) < 250'000'000 && !halted())
+        std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(std::min(share_ * ms, 1000.0)));
 }
 
 bool ReadPath::run(std::string& err) {
@@ -171,12 +182,7 @@ bool ReadPath::run(std::string& err) {
     for (size_t k = 0; k < n_st; ++k)
         stage_prefill(k).on_stage_chunk = [this, k](int64_t, std::string&) {
             strata::core::progress_beat();
-            const auto now = Clock::now();
-            const double ms = std::chrono::duration<double, std::milli>(now - chunk_at_[k]).count();
-            // the answers' share of the card (SAGUARO_BATCH_DECODE_SHARE): nothing of this stage's read runs meanwhile
-            const int64_t t = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
-            if (share_ > 0 && t - step_ns_.load(std::memory_order_relaxed) < 250'000'000 && !(stop != nullptr && stop->load()))
-                std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(std::min(share_ * ms, 1000.0)));
+            stand_back(k, std::chrono::duration<double, std::milli>(Clock::now() - chunk_at_[k]).count());
             chunk_at_[k] = Clock::now();
             return true;
         };
@@ -232,31 +238,42 @@ Status ReadPath::end(bool ok, std::string err) {
         if (ok) err = e;
         ok = false;
     }
-    int64_t at = read_n_;
-    while (ok && !cut && at < n) {
-        if (at > read_n_ && stop != nullptr && stop->load()) break;
-        const int w = (int) std::min<int64_t>(max_window, n - at);
-        const bool last = at + w == n && ctx_->logits != nullptr;
-        float* dst = last ? const_cast<float*>(ctx_->logits->rows) : nullptr;
-        ok = window(seat_, chunk_.data() + at, w, row_.pos + at, dst, last && ctx_->logits->where != sample::Where::kHost, err);
-        if (ok && on_rows && window_rows) {
-            const int32_t next = at + w < n ? chunk_[(size_t) (at + w)] : -1;
-            ok = on_rows(seat_, row_, window_rows(seat_.seat), chunk_.subspan((size_t) at, (size_t) w), row_.pos + at, next, row_.pos + n + ahead_, nullptr, err);
-        }
-        if (!ok) break;
-        stand(seat_, row_.pos + at + w, chunk_.subspan((size_t) at, (size_t) w));
-        at += w;
-    }
     busy_ = false;
     if (!ok) {
         plan_conv_ = 0;
         return Status::fail("qfn: " + err);
     }
-    Status s;
-    if (at < n) {
-        s.stopped = true;
-        s.done = at;
+    if (!cut) {
+        const Status s = tail(seat_, row_, chunk_, *ctx_, read_n_, ahead_);
+        if (!s.ok) plan_conv_ = 0;
+        return s;
     }
+    Status s;
+    s.stopped = true;
+    s.done = read_n_;
+    return s;
+}
+
+// The chunk's tokens from `from` on through the windows.
+Status ReadPath::tail(const RowState& seat, const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx, int64_t from, int64_t ahead) {
+    const int64_t n = (int64_t) chunk.size();
+    std::string err;
+    int64_t at = from;
+    while (at < n) {
+        if (at > from && halted()) break;
+        const int w = (int) std::min<int64_t>(max_window, n - at);
+        const bool last = at + w == n && ctx.logits != nullptr;
+        const std::span<const int32_t> part = chunk.subspan((size_t) at, (size_t) w);
+        float* dst = last ? const_cast<float*>(ctx.logits->rows) : nullptr;
+        if (!window(seat, part.data(), w, row.pos + at, dst, last && ctx.logits->where != sample::Where::kHost, err)) return Status::fail("qfn: " + err);
+        if (on_rows && window_rows &&
+            !on_rows(seat, row, window_rows(seat.seat), part, row.pos + at, at + w < n ? chunk[(size_t) (at + w)] : -1, row.pos + n + ahead, nullptr, err))
+            return Status::fail("qfn: " + err);
+        stand(seat, row.pos + at + w, part);
+        at += w;
+    }
+    Status s;
+    if (at < n) s.stopped = true, s.done = at;
     return s;
 }
 
@@ -301,9 +318,154 @@ Status ReadPath::begin(const SeqView& row, std::span<const int32_t> chunk, ReadC
     return {};
 }
 
+int ReadPath::together() const { return std::max(1, strata::prefill::Prefill::batch_reads_max()); }
+
+Status ReadPath::begin(std::span<Model::ReadPart> parts) {
+    if (busy_) return Status::fail("qfn: a read is under way");
+    const int64_t fast = std::max<int64_t>(1, st_.options->short_read);
+    shared_.clear();
+    std::string err;
+    int64_t tokens = 0;
+    bool ok = true;
+    for (Model::ReadPart& p : parts) {
+        Shared& s = shared_.emplace_back();
+        s.part = &p;
+        const int64_t n = (int64_t) p.chunk.size();
+        s.ahead = std::max<int64_t>(0, p.ctx->total - (p.row.pos + n));
+        s.pipe_n = p.ctx->logits != nullptr ? n - 1 : n;
+        if (n + s.ahead <= fast) s.pipe_n = 0;
+        tokens += s.pipe_n > 0 ? s.pipe_n + s.ahead : 0;
+        ok = ok && p.ctx->pictures.empty() && hold(p.row, p.row.pos + n, std::max(p.ctx->total, p.row.pos + n), s.seat, err);
+    }
+    share_ = parts[0].ctx->decode_share;
+    // the loan: a shared chunk's slots, the K/V staging of the row that reaches furthest first
+    std::vector<Shared*> far;
+    for (Shared& s : shared_)
+        if (s.pipe_n > 0) far.push_back(&s);
+    auto reach = [](const Shared* s) { return s->part->row.pos + s->pipe_n + s->ahead; };
+    std::sort(far.begin(), far.end(), [&](const Shared* a, const Shared* b) { return reach(a) > reach(b); });
+    for (size_t i = 0; ok && i < far.size(); ++i) ok = lend(tokens, reach(far[i]), far[i]->seat, err);
+    if (!ok) {
+        shared_.clear();
+        return refuse(err.empty() ? "a shared read takes text only" : err);
+    }
+    for (Shared* s : far) take_seat(s->seat, share_ >= 0);
+    busy_ = true;
+    done_.store(far.empty());
+    if (!far.empty())
+        thr_ = std::thread([this] {
+            strata::aux_cpus::pin_current_thread();
+            const OnDevice on(st_.primary_device);
+            try {
+                run_shared();
+            } catch (const std::exception& x) {
+                for (Shared& s : shared_)
+                    if (!s.failed.exchange(true)) s.err = std::string("the prompt read failed: ") + x.what();
+            }
+            done_.store(true, std::memory_order_release);
+        });
+    return {};
+}
+
+// A piece of every row's part with none waiting before the first card, until one of them has all of its own fed.
+void ReadPath::run_shared() {
+    strata::prefill::Prefill& sp = prompt.sp;
+    const size_t n_st = shared_.front().seat.stages.size();
+    int rows = 0;
+    for (const Shared& s : shared_) rows += s.pipe_n > 0 ? 1 : 0;
+    const int64_t piece = std::max<int64_t>(256, sp.batch_budget() / std::max(1, rows)), fast = strata::prefill::Prefill::batch_fast().tokens;
+    auto halt = [&] {
+        const std::atomic<bool>* y = shared_.front().part->ctx->yield;
+        return halted() || (y != nullptr && y->load(std::memory_order_acquire));
+    };
+    for (size_t k = 0; k < n_st; ++k) stage_prefill(k).between_chunks = [this, k](double ms) { stand_back(k, ms); };
+    const auto t0 = Clock::now();
+    bool last = false;   // (a row has all of its part queued, or one failed)
+    while (!last && !halt()) {
+        std::vector<std::shared_ptr<strata::prefill::PromptJob>> jobs;
+        for (Shared& s : shared_) {
+            last = last || s.failed.load();
+            if (s.fed >= s.pipe_n || sp.jobs_queued_for(s.seat.stages[0]) > 0) continue;
+            const int64_t a = s.fed, z = std::min(s.pipe_n, a + piece);
+            auto j = std::make_shared<strata::prefill::PromptJob>();
+            j->tokens.assign(s.part->chunk.begin() + a, s.part->chunk.begin() + z);
+            j->pos0 = s.part->row.pos + a;
+            j->urgent = fast > 0 && s.pipe_n + s.ahead <= fast;
+            j->sessions.assign(s.seat.stages.begin(), s.seat.stages.end());
+            j->should_stop = [&s] { return s.failed.load(); };
+            j->on_chunk = [this, &s, n_st](const float* R, int64_t T, int64_t p0, std::string& e) {
+                const std::span<const int32_t> c = s.part->chunk;
+                const int64_t i = p0 - s.part->row.pos;
+                strata::core::progress_at("reading several prompts, one done up to token", p0 + T);
+                strata::core::progress_beat();
+                if (on_rows && !on_rows(s.seat, s.part->row, R, c.subspan((size_t) i, (size_t) T), p0,
+                                        i + T < (int64_t) c.size() ? c[(size_t) (i + T)] : -1,
+                                        s.part->row.pos + (int64_t) c.size() + s.ahead, &stage_prefill(n_st - 1), e))
+                    return false;
+                s.done.store(i + T, std::memory_order_release);
+                return true;
+            };
+            j->on_done = [&s](bool ok, const std::string& e) {
+                if (!ok) {
+                    std::lock_guard lk(s.mu);
+                    if (!s.failed.exchange(true)) s.err = e;
+                }
+                s.inflight.fetch_sub(1);
+            };
+            s.inflight.fetch_add(1);
+            s.fed = z;
+            last = last || z == s.pipe_n;
+            jobs.push_back(std::move(j));
+        }
+        if (!jobs.empty()) sp.enqueue(std::move(jobs));
+        else if (!last) std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    while (sp.jobs_pending() > 0 && !halt()) std::this_thread::sleep_for(std::chrono::microseconds(200));
+    if (halt())   // (what the first card has not begun is read in the next call)
+        for (Shared& s : shared_)
+            s.inflight.fetch_sub((int) sp.withdraw([&](const strata::prefill::PromptJob& j) { return j.sessions[0] == s.seat.stages[0]; }).size());
+    sp.drain_jobs();
+    for (Shared& s : shared_)
+        while (s.inflight.load() > 0) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    for (size_t k = 0; k < n_st; ++k) stage_prefill(k).between_chunks = nullptr;
+    chunk_ms_ = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    std::string e;
+    seat_ = shared_.front().seat;
+    if (!sync(e))
+        for (Shared& s : shared_)
+            if (!s.failed.exchange(true)) s.err = e;
+}
+
+Status ReadPath::end_shared() {
+    bool more = false;
+    for (Shared& s : shared_) {
+        const int64_t got = s.done.load();
+        if (s.pipe_n > 0) {
+            if (busy) busy(s.seat, false);
+            if (!s.failed) stand(s.seat, s.part->row.pos + got, s.part->chunk.first((size_t) got));
+        }
+        more = more || (!s.failed && (got < s.pipe_n || s.ahead > 0));
+    }
+    loan_at_ = Clock::now();
+    std::string e;
+    const bool back = (more && !halted()) || give_back(e);
+    for (Shared& s : shared_) {
+        const int64_t got = s.done.load();
+        Status& st = s.part->st = {};
+        if (s.failed || !back) st = Status::fail("qfn: " + (s.failed ? s.err : e));
+        else if (got < s.pipe_n) st.stopped = true, st.done = got;
+        else st = tail(s.seat, s.part->row, s.part->chunk, *s.part->ctx, got, s.ahead);
+    }
+    shared_.clear();
+    busy_ = false;
+    plan_conv_ = 0;
+    return {};
+}
+
 Status ReadPath::finish() {
     if (!busy_) return {};
     if (thr_.joinable()) thr_.join();
+    if (!shared_.empty()) return end_shared();
     return end(ok_, thr_err_);
 }
 

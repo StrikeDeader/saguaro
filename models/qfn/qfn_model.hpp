@@ -44,6 +44,8 @@ public:
     saguaro::model::Status read_begin(const saguaro::model::SeqView& row, std::span<const int32_t> chunk,
                                       saguaro::model::ReadCtx& ctx) override;
     bool read_landed() override;
+    int reads_together() const override;
+    saguaro::model::Status read_begin(std::span<ReadPart> parts) override;
     saguaro::model::Status read_finish() override;
     // The batched step (qfn_step.hpp): begin() to keep(), a lane a stage; decode() is all of it for a step without drafts.
     saguaro::model::Status decode(const saguaro::model::Step& step, saguaro::model::StepOut& out) override;

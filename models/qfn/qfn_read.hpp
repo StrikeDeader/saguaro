@@ -8,6 +8,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <deque>
+#include <mutex>
 #include <functional>
 #include <span>
 #include <string>
@@ -49,6 +51,8 @@ public:
     bool beside() const { return serial_ == nullptr; } // a read may run beside the decode windows
     Status read(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx);
     Status begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx);
+    int together() const;                              // prompts in one shared chunk (SAGUARO_BATCH_READS), 1: off
+    Status begin(std::span<Model::ReadPart> parts);    // several rows' reads at once, by the prompt path's queue
     bool landed() const { return !busy_ || done_.load(std::memory_order_acquire); }
     Status finish();
     bool reading() const { return busy_; }
@@ -70,18 +74,37 @@ public:
 private:
     using Clock = std::chrono::steady_clock;
     bool start(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx, bool beside, std::string& err);
-    bool lend(std::string& err);
+    bool lend(int64_t tokens, int64_t reach, const RowState& seat, std::string& err);
     bool give_back(std::string& err);
     bool run(std::string& err);                        // on the read's thread
     bool sync(std::string& err);
     Status end(bool ok, std::string err);
     Status refuse(std::string err);
+    Status tail(const RowState& seat, const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx, int64_t from, int64_t ahead);
     strata::prefill::Prefill& stage_prefill(size_t k) { return k == 0 ? prompt.sp : st_.stages[k - 1]->sp; }
 
     LoadState& st_;
     const char* serial_ = nullptr;
     float* ple_scratch_ = nullptr;
     float* ple_emb_ = nullptr;
+
+    // one row's part of a shared read
+    struct Shared {
+        Model::ReadPart* part = nullptr;
+        RowState seat;
+        int64_t ahead = 0, pipe_n = 0, fed = 0;
+        std::atomic<int64_t> done{0};
+        std::atomic<int> inflight{0};
+        std::atomic<bool> failed{false};
+        std::mutex mu;
+        std::string err;
+    };
+    std::deque<Shared> shared_;
+    void run_shared();
+    Status end_shared();
+    void take_seat(const RowState& seat, bool beside);
+    void stand_back(size_t stage, double ms);
+    bool halted() const { return stop != nullptr && stop->load(std::memory_order_acquire); }
 
     // the read under way
     bool busy_ = false;

@@ -189,6 +189,15 @@ public:
         if (!s.ok) read_beside(false);
         return s;
     }
+    int reads_together() const override { return reads_beside() ? read_->together() : 1; }
+    Status read_begin(std::span<Model::ReadPart> parts) override {
+        const strata::core::OnDevice on_main(main_);
+        if (!read_) return Status::fail("qfn: prefill: not bound");
+        read_beside(true);
+        const Status s = read_->begin(parts);
+        if (!s.ok) read_beside(false);
+        return s;
+    }
     bool read_landed() override { const strata::core::OnDevice on_main(main_); return !read_ || read_->landed(); }
     Status read_finish() override {
         const strata::core::OnDevice on_main(main_);
