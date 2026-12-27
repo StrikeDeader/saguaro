@@ -56,7 +56,10 @@ public:
 
     // Serves what runs and starts what can start; anything that keeps the loop's thread for long calls it now and then.
     bool turn() { return pump(false); }
-    bool drain();                                      // until no window runs; false: a window failed
+    bool drain();                                      // until no window runs, the lanes keep their results; false: one failed
+    // One conversation's `n` tokens (at most kVerifyMaxT) from `pos` on, all kept; the last one's logits into `dst` when
+    // set.  The caller holds the row and moves it on.  The lanes under way land first.
+    bool row_window(const RowState& row, const int32_t* tokens, int n, int64_t pos, float* dst, bool on_device, std::string& err);
     bool idle() const { return windows_.empty(); }
     // A read on another thread: the doorbells get a thread of their own meanwhile (nothing with StageServing).
     void read_beside(bool on);
@@ -66,8 +69,8 @@ public:
     const float* residuals(int seat) const { return res_ + (size_t) seat * strata::kernels::kVerifyMaxT * (size_t) s_.residual; }
 
     // Around the windows (the adaptive expert tier): `quiet_launch` before a window that starts with none under way,
-    // `ran` after each, `quiet` when the last one has ended.
-    std::function<bool(std::string&)> quiet_launch;
+    // `ran` after each, `quiet` when the last one has ended.  `step_begins`: at the start of every step (a read's loan).
+    std::function<bool(std::string&)> quiet_launch, step_begins;
     std::function<void()> ran, quiet;
 
 private:
@@ -105,6 +108,7 @@ private:
     bool launch(Window& w);
     bool land(Window& w, std::string& err);
     bool commit_ran(int hbase);
+    void graphs_of(const RowState& row, uint64_t conv);
     void wreck(const std::string& why);
 
     Setup s_;

@@ -119,7 +119,7 @@ bool ReadPath::start(const SeqView& row, std::span<const int32_t> chunk, ReadCtx
     if (!ctx.pictures.empty() && !pictures) return err = "pictures are not served on the model host yet", false;
     const int64_t n = (int64_t) chunk.size();
     ahead_ = std::max<int64_t>(0, ctx.total - (row.pos + n));
-    if (!hold(row, std::max(ctx.total, row.pos + n), seat_, err)) return false;
+    if (!hold(row, row.pos + n, std::max(ctx.total, row.pos + n), seat_, err)) return false;
     // the fast lane: a short part goes through the decode windows; so does a prompt's last token, for its logits
     pipe_n_ = ctx.logits != nullptr ? n - 1 : n;
     if (ctx.pictures.empty() && n + ahead_ <= std::max<int64_t>(1, o.short_read)) pipe_n_ = 0;
@@ -127,7 +127,7 @@ bool ReadPath::start(const SeqView& row, std::span<const int32_t> chunk, ReadCtx
 
     if (!lend(err)) return false;
     const float* const* embd = nullptr;
-    if (!ctx.pictures.empty() && !pictures(ctx.pictures, row.pos + n + ahead_, embd, err)) return false;
+    if (!ctx.pictures.empty() && !pictures(seat_, ctx.pictures, row.pos + n + ahead_, embd, err)) return false;
     prompt.sp.embd_rows = embd;
     for (size_t k = 0; k < seat_.stages.size(); ++k) stage_prefill(k).set_session(*seat_.stages[k]);
     SessionState& s0 = *seat_.stages[0];
@@ -141,6 +141,10 @@ bool ReadPath::start(const SeqView& row, std::span<const int32_t> chunk, ReadCtx
             s0.ple.emb_dev = ple_emb_;
         }
     }
+    // SAGUARO_SHORT_READS: the CPU pool is the read's while no chat decodes (read_share_set)
+    if (prompt.rt_share)
+        for (size_t k = 0; k < seat_.stages.size(); ++k)
+            stage_prefill(k).set_cpu_pool(beside ? nullptr : strata::sched::prompt_pool_of(prompt.prompt_pool_state, (int) k));
     if (busy) busy(seat_, true);
     return true;
 }
@@ -175,12 +179,12 @@ bool ReadPath::run(std::string& err) {
             chunk_at_[k] = Clock::now();
             return true;
         };
-    stage_prefill(n_st - 1).on_chunk = [this](const float* rows, int64_t T, int64_t p0, std::string& e) {
+    stage_prefill(n_st - 1).on_chunk = [this, end, n_st](const float* rows, int64_t T, int64_t p0, std::string& e) {
         strata::core::progress_at("reading a prompt, done up to token", p0 + T);
         if (!on_rows) return true;
         const int64_t i = p0 - row_.pos;
         const int32_t next = i + T < (int64_t) chunk_.size() ? chunk_[(size_t) (i + T)] : -1;
-        return on_rows(seat_, rows, chunk_.subspan((size_t) i, (size_t) T), p0, next, e);
+        return on_rows(seat_, row_, rows, chunk_.subspan((size_t) i, (size_t) T), p0, next, end, &stage_prefill(n_st - 1), e);
     };
     sp.should_stop = nullptr;
     sp.stop_at_chunk = [this] { return stop != nullptr && stop->load(std::memory_order_acquire); };
@@ -213,7 +217,7 @@ Status ReadPath::end(bool ok, std::string err) {
         if (!ctx_->pictures.empty()) {
             const float* const* none = nullptr;
             std::string e;
-            if (!pictures({}, 0, none, e) && ok) ok = false, err = e;
+            if (!pictures(seat_, {}, 0, none, e) && ok) ok = false, err = e;
         }
         if (ok) stand(seat_, row_.pos + read_n_, chunk_.first((size_t) read_n_));
         loan_at_ = Clock::now();
