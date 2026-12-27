@@ -20,6 +20,9 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   `saguaro-qfn`.
   - Chats saved by 1.4.2 are read once more from their text. Their old files count to the session folder's size limit
     and leave after 7 days without use.
+  - Finished chats stay in RAM as long as there is room (up to 64), so the engine uses more RAM than `saguaro-qfn`; it
+    gives it back when RAM gets short.
+  - Known: a cancelled long prompt can take up to about 3 seconds longer to stop than before.
   - The setup and `--update` compile both programs for these models. A full compile takes about 60 % longer (on two
     10-core Xeons of 2013, 8 jobs, one card type: about 34 minutes instead of 21).
 - **Glimmer now reads pictures and video**, not on a Mac yet. The setup's default pack includes the picture file and builds the
