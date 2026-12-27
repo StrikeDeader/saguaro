@@ -262,17 +262,20 @@ Status SeatDrafts::propose(std::span<const spec::DraftReq> reqs, spec::DraftOut&
         if (!s.d->draft_launch((int) a + 1, t.data(), s.pos, (int) a, k, n > 1 ? 0.0f : m.min_p, err)) return stop(err);
         live[i] = &s;
     }
-    std::vector<int32_t> got((size_t) strata::kernels::kVerifyMaxT + 1);
+    // a drafter's tokens come over several polls: each its own buffer
+    constexpr size_t kGot = (size_t) strata::kernels::kVerifyMaxT + 1;
+    std::vector<int32_t> all(live.size() * kGot);
     for (auto left = std::count_if(live.begin(), live.end(), [](auto* s) { return s != nullptr; }); left > 0;)
         for (size_t i = 0; i < live.size(); ++i) {
             if (live[i] == nullptr) continue;
             int n = 0;
-            const int r = live[i]->d->draft_poll(got.data(), &n, err);
+            int32_t* const got = all.data() + i * kGot;
+            const int r = live[i]->d->draft_poll(got, &n, err);
             if (r < 0) return stop(err);
             if (r == 0) continue;
             n = std::min({n, reqs[i].max_drafts, out.stride});
             for (int j = 0; j < n; ++j) {
-                out.tokens[i * (size_t) out.stride + (size_t) j] = got[(size_t) j];
+                out.tokens[i * (size_t) out.stride + (size_t) j] = got[j];
                 if (!out.q.empty()) out.q[i * (size_t) out.stride + (size_t) j] = live[i]->d->draft_prob(j);
             }
             out.n[i] = n;
