@@ -701,6 +701,12 @@ void TierLoop::round() {
     tier.pcie_auto_step(pcie_frac_);
 }
 
+void TierLoop::profile_due() {
+    const double every = st_.options->expert_profile_save_min;
+    if (every > 0 && std::chrono::steady_clock::now() - tier.profile_saved_at >= std::chrono::duration<double>(every * 60.0))
+        save_profile("periodic");
+}
+
 std::string TierLoop::told() {
     const int64_t r = rounds_, s = swaps_;
     const std::string line = "; adaptive tier: " + std::to_string(r - told_rounds_) + " rounds, " + std::to_string(s - told_swaps_) + " experts swapped in";

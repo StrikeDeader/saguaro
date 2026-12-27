@@ -184,6 +184,7 @@ public:
     // Nothing of the tier moves on the cards any more: before a slot is given to something else.
     bool quiesce();
     void save_profile(const char* why);
+    void profile_due();   // ... when --expert-profile-save-every minutes are over
 
     AdaptTier tier;
 

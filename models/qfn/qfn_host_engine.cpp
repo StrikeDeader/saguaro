@@ -188,7 +188,12 @@ public:
     bool landed(int lane) override { const strata::core::OnDevice on_main(main_); return pipe_.landed(lane); }
     bool finish(int lane, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.finish(lane, err); }
     bool keep(int lane, std::span<const int> cells, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.keep(lane, cells, err); }
-    bool settle(uint64_t conv, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.settle(conv, err) && (!drafts_ || drafts_->idle(conv, err)); }
+    bool settle(uint64_t conv, std::string& err) override {
+        const strata::core::OnDevice on_main(main_);
+        if (!pipe_.settle(conv, err) || (drafts_ && !drafts_->idle(conv, err))) return false;
+        profile_due();
+        return true;
+    }
     void on_host() {
         host_thread_ = std::this_thread::get_id();   // the VRAM relief answers this thread
         strata::core::set_window_server();   // another thread's whole-device wait takes the gap between two windows
@@ -343,6 +348,7 @@ public:
     void quiet() override {
         const strata::core::OnDevice on_main(main_);
         if (experts_) experts_->quiet();
+        profile_due();
     }
 
     int64_t vocab() const override { return vocab_; }
@@ -358,6 +364,11 @@ public:
     }
 
 private:
+    // Every --expert-profile-save-every minutes, between requests (a running read has slots on loan).
+    void profile_due() {
+        if (tier_ && !(read_ && read_->reading())) tier_->profile_due();
+    }
+
     // The seat's own rotary positions for the batch windows and the drafter: its conversation's pictures, else none.
     void place_seat(const RowState& row) {
         if (!strata::kernels::slot_rope_enabled()) return;
