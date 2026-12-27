@@ -1,0 +1,66 @@
+// models/qfn/qfn_draft.hpp - QFN's MTP drafts behind the host's drafter interface: --batch-mtp's slot drafters
+// (generate.cpp), one a seat of the state binding, over the conversation's own drafter parts (the last two of
+// ModelSpec::state).  The solo drafter of the load holds the weights alone.
+//
+//   init()         once, after the state binding and the verify windows exist.
+//   prompt_rows()  after a chunk of a read (ReadPath::on_rows).
+//   window_ran()   after a decode window, once a drafting row: keeps the window's last-layer rows for the next proposal.
+//   propose()      the host's; `hold` binds the row's state first (HostEngine::hold), `stand` is not needed: a proposal
+//                  moves nothing the conversation stands on.
+// On the host's loop thread, but prompt_rows().
+#pragma once
+
+#include "saguaro/model/model.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string>
+
+namespace strata::prefill { class Prefill; }
+
+namespace saguaro::model::qfn {
+
+struct LoadState;
+class StateBinding;
+
+class SeatDrafts final : public spec::ModelDrafter {
+public:
+    SeatDrafts();
+    ~SeatDrafts() override;
+
+    // `rows`: Verifier::final_R_all() of the windows' last stage (the solo drafter binds there).
+    // `hold`: the row's state bound; its seat, or -1 with err.
+    bool init(LoadState& st, StateBinding& state, const float* rows, std::function<int(const SeqView&, std::string&)> hold,
+              std::string& err);
+
+    // The cells from `pos` on, `tokens` of them, with their last-layer rows; `next`: the token after them, -1 when not
+    // known yet.  `total`: the prompt's length (the cells the draft layer's window will never see are skipped).  `sp`: the
+    // last stage's Prefill, for the batched pass (null: the drafter's own).  On the read's own thread, if it has one: the
+    // seat is then the read's alone.
+    bool prompt_rows(int seat, const SeqView& row, const float* rows, std::span<const int32_t> tokens, int64_t pos, int32_t next,
+                     int64_t total, strata::prefill::Prefill* sp, std::string& err);
+
+    // A window of `n` tokens from cell row.pos; `rows`: its first row; `after`: the stream they were written on (it
+    // waits for the copy before it writes them again).
+    bool window_ran(int seat, const SeqView& row, const float* rows, std::span<const int32_t> tokens, cudaStream_t after,
+                    std::string& err);
+
+    // The store is about to move, park or save a conversation's parts: nothing of the drafter writes them any more.
+    bool idle(std::string& err);
+
+    uint64_t bytes() const;   // what init() took on the card
+
+    DraftKind kind() const override { return DraftKind::mtp; }
+    int max_drafts() const override;
+    Status propose(std::span<const spec::DraftReq> reqs, spec::DraftOut& out) override;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> p_;
+};
+
+}  // namespace saguaro::model::qfn

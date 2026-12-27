@@ -1,0 +1,276 @@
+// models/qfn/qfn_draft.cpp - the seats' MTP drafters (qfn_draft.hpp).
+#include "qfn_draft.hpp"
+
+#include "qfn_engine.hpp"
+#include "qfn_state.hpp"
+
+#include "saguaro_qfn/core/mtp.hpp"
+#include "saguaro_qfn/core/native_head.hpp"
+#include "saguaro_qfn/prefill/prefill.hpp"
+#include "saguaro_qfn/program/batch_groups.hpp"
+#include "saguaro_qfn/program/draft_kv_plan.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+namespace saguaro::model::qfn {
+
+using strata::core::MtpDrafter;
+using strata::core::OnDevice;
+
+struct SeatDrafts::Impl {
+    struct Seat {
+        std::unique_ptr<MtpDrafter> d;
+        float* rows = nullptr;            // the last window's last-layer rows, on the drafter's card
+        cudaEvent_t copied = nullptr;
+        uint64_t conv = 0;                // whose cells the drafter's card-side state holds
+        int64_t pos = 0;                  // the cell of rows[0]
+        std::vector<int32_t> tokens;      // the window's tokens; empty: nothing waits (a proposal or a catch-up took it)
+        uint64_t turn = 0, turn_before = 0;   // its last two windows (who decodes beside whom)
+        int64_t total = -1;               // the prompt under way
+        const void* at = nullptr;         // the K/V bound
+    };
+    LoadState& st;
+    MtpDrafter& owner;
+    std::function<int(const SeqView&, std::string&)> hold;
+    std::vector<Seat> seats;
+    int64_t stride = 0;                   // one row's floats
+    int alone = 0, beside = 0, most = 0;
+    float min_p = 0;
+    uint64_t turn = 0;
+    bool batched = false;
+    std::atomic<bool> said{false};
+
+    explicit Impl(LoadState& s) : st(s), owner(*s.mtp) {}
+
+    ~Impl() {
+        const OnDevice on(owner.device());
+        for (Seat& s : seats) {
+            std::string e;
+            if (s.d) (void) s.d->idle(e);
+            if (s.copied != nullptr) (void) cudaEventDestroy(s.copied);
+            s.d.reset();
+            if (s.rows != nullptr) (void) cudaFree(s.rows);
+        }
+    }
+
+    // The seat's drafter over the row's own K/V; the cells of an older conversation leave its window on the card.
+    bool point(Seat& s, const SeqView& row, int64_t upto, std::string& err) {
+        const size_t n = row.kv.parts.size();
+        if (n < 2) return err = "conversation " + std::to_string(row.conv) + " came without its drafter parts", false;
+        const PartView &kv = row.kv.parts[n - 2], &scale = row.kv.parts[n - 1];
+        const bool host = s.d->kv_streamed();
+        const PartRegion &k = host ? kv.host : kv.vram, &c = host ? scale.host : scale.vram;
+        if (k.base != s.at && !s.d->idle(err)) return false;
+        if (!s.d->bind_kv(k.base, c.base, std::min(k.cells, c.cells), host, err)) return false;
+        if (s.conv != row.conv || s.at != k.base) {
+            if (s.conv != row.conv) s.tokens.clear();
+            s.conv = row.conv;
+            s.d->kv_restore(upto);
+        }
+        s.at = k.base;
+        return true;
+    }
+
+    // The cells the drafter has not taken yet, now that `next` follows cell upto - 1 (a proposal was skipped, or the
+    // prompt goes on).  Rows of another line of the conversation are dropped, and the window goes back with them.
+    bool catch_up(Seat& s, int64_t upto, int32_t next, std::string& err) {
+        if (s.tokens.empty()) return true;
+        const int64_t kept = upto - s.pos;
+        std::vector<int32_t> t = std::move(s.tokens);
+        s.tokens.clear();
+        if (kept < 1 || kept > (int64_t) t.size()) {
+            s.d->kv_restore(upto);
+            return true;
+        }
+        t.erase(t.begin());
+        t.resize((size_t) kept - 1);
+        t.push_back(next);
+        return s.d->prefill(s.rows, t.data(), kept, s.pos, err);
+    }
+
+    bool keep(Seat& s, const float* rows, std::span<const int32_t> tokens, int64_t pos, cudaStream_t after, std::string& err) {
+        const size_t bytes = tokens.size() * (size_t) stride * sizeof(float);
+        if (!s.d->idle(err)) return false;
+        if (cudaMemcpyAsync(s.rows, rows, bytes, cudaMemcpyDeviceToDevice, s.d->stream()) != cudaSuccess ||
+            cudaEventRecord(s.copied, s.d->stream()) != cudaSuccess ||
+            (after != nullptr ? cudaStreamWaitEvent(after, s.copied, 0) : cudaEventSynchronize(s.copied)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return err = "the drafter's copy of the window's rows failed", false;
+        }
+        s.tokens.assign(tokens.begin(), tokens.end());
+        s.pos = pos;
+        return true;
+    }
+
+    // The conversations that decode now: `s` and those with a window since the one before its last.
+    int decoding(const Seat& s) const {
+        int n = 1;
+        for (const Seat& x : seats) n += &x != &s && x.turn > s.turn_before;
+        return n;
+    }
+};
+
+SeatDrafts::SeatDrafts() = default;
+SeatDrafts::~SeatDrafts() = default;
+
+bool SeatDrafts::init(LoadState& st, StateBinding& state, const float* rows,
+                      std::function<int(const SeqView&, std::string&)> hold, std::string& err) {
+    if (!st.mtp || st.options->mtp.empty() || st.draft_geometry == nullptr) return err = "the load has no draft layer (--mtp)", false;
+    auto m = std::make_unique<Impl>(st);
+    const strata::config::Options& o = *st.options;
+    const strata::core::ModelGeometry& g = *st.g;
+    const size_t last = st.stages.size();
+    m->hold = std::move(hold);
+    m->stride = g.hc * g.n_embd;
+    m->min_p = (float) o.spec_min_p;
+    // the solo window's width; beside others SAGUARO_PIPED_MTP_DRAFTS, with at most SAGUARO_PIPED_MTP_MAX of them
+    const int narrow = (int) strata::kernels::kVerifyMaxT;
+    m->alone = std::min(o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec, narrow) - 1;
+    const char* d = std::getenv("SAGUARO_PIPED_MTP_DRAFTS");
+    m->beside = std::clamp(d != nullptr && d[0] != '\0' ? std::atoi(d) : last > 0 ? o.spec - 1 : 1, 1, std::max(o.spec - 1, 1));
+    const char* x = std::getenv("SAGUARO_PIPED_MTP_MAX");
+    m->most = x != nullptr && x[0] != '\0' ? std::max(1, std::atoi(x)) : 2;
+    m->batched = strata::program::draft_kv::split_env_on(std::getenv("SAGUARO_SPLIT_MTP_BATCH"));
+
+    const OnDevice on(m->owner.device());
+    const strata::core::WeightTable& wt = last > 0 ? st.stages[last - 1]->wt : *st.wt;
+    const strata::core::NativeHead* head = last > 0 ? &st.stages[last - 1]->head : &*st.native_head;
+    if (!m->owner.bind(wt, head, rows, err)) return false;
+    const int max_t = strata::program::batch_groups::slot_drafter_rows(std::max(o.spec, 2), narrow);
+    m->seats.resize((size_t) state.seats());
+    for (size_t i = 0; i < m->seats.size(); ++i) {
+        Impl::Seat& s = m->seats[i];
+        s.d = std::make_unique<MtpDrafter>();
+        s.d->set_external_kv(true);
+        const std::string who = "the drafter of seat " + std::to_string(i) + ": ";
+        if (!s.d->load(o.mtp, *st.draft_geometry, state.session(last, (int) i), max_t, err, o.mtp_window, &m->owner))
+            return err = who + err, false;
+        s.d->set_max_drafts(std::max(m->alone, m->beside));
+        s.d->set_ple_session(&state.session(0, (int) i));
+        if (cudaMalloc((void**) &s.rows, (size_t) narrow * (size_t) m->stride * sizeof(float)) != cudaSuccess ||
+            cudaEventCreateWithFlags(&s.copied, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return err = who + "its rows do not fit on the card", false;
+        }
+        s.d->set_rope_slot((int) i);
+        if (!s.d->bind(wt, head, s.rows, err, &m->owner) || !s.d->reserve_prefill(narrow, err)) return err = who + err, false;
+    }
+    p_ = std::move(m);
+    std::fprintf(stderr, "[host] MTP drafts: %d alone (chain probability at least %.2f), %d beside other chats while at most %d "
+                         "decode; %zu drafters on card %d, %.0f MiB\n",
+                 p_->alone, (double) p_->min_p, p_->beside, p_->most, p_->seats.size(), p_->owner.device(), (double) bytes() / 1048576.0);
+    return true;
+}
+
+uint64_t SeatDrafts::bytes() const {
+    uint64_t b = 0;
+    if (p_)
+        for (const Impl::Seat& s : p_->seats) b += s.d->vram_bytes() + (uint64_t) strata::kernels::kVerifyMaxT * (uint64_t) p_->stride * 4;
+    return b;
+}
+
+int SeatDrafts::max_drafts() const { return p_ ? std::max(p_->alone, p_->beside) : 0; }
+
+bool SeatDrafts::idle(std::string& err) {
+    for (Impl::Seat& s : p_->seats)
+        if (!s.d->idle(err)) return false;
+    return true;
+}
+
+bool SeatDrafts::prompt_rows(int seat, const SeqView& row, const float* rows, std::span<const int32_t> tokens, int64_t pos,
+                             int32_t next, int64_t total, strata::prefill::Prefill* sp, std::string& err) {
+    Impl& m = *p_;
+    Impl::Seat& s = m.seats[(size_t) seat];
+    const OnDevice on(m.owner.device());
+    const int64_t T = (int64_t) tokens.size();
+    if (T < 1) return true;
+    if (!m.point(s, row, pos, err) || !m.catch_up(s, pos, tokens[0], err)) return false;
+    if (s.total != total) s.d->set_prompt_len(s.total = total);
+    std::vector<int32_t> after(tokens.begin() + 1, tokens.end());
+    if (next >= 0) after.push_back(next);
+    const int64_t n = (int64_t) after.size();   // (T - 1: the last cell waits for its next token)
+    if (n > 0) {
+        bool done = false;
+        const bool split = !m.st.stages.empty();
+        const strata::program::draft_kv::Plan plan =
+            strata::program::draft_kv::plan(sp != nullptr, split, m.batched, strata::core::native_embed() != nullptr);
+        const char* why = plan.why;
+        if (plan.try_batched) done = sp->draft_kv(*s.d, rows, after.data(), n, pos, err, &why);
+        if (!err.empty()) return false;
+        if (split && (done || why != nullptr) && !m.said.exchange(true))
+            std::fprintf(stderr, "[host] SAGUARO_SPLIT_MTP_BATCH: %s\n", done ? "the draft layer's prompt K/V in batches" : why);
+        if (!done && !s.d->prefill(rows, after.data(), n, pos, err)) return false;
+    }
+    return n == T || m.keep(s, rows + (T - 1) * m.stride, tokens.last(1), pos + T - 1, nullptr, err);
+}
+
+bool SeatDrafts::window_ran(int seat, const SeqView& row, const float* rows, std::span<const int32_t> tokens, cudaStream_t after,
+                            std::string& err) {
+    Impl& m = *p_;
+    Impl::Seat& s = m.seats[(size_t) seat];
+    const OnDevice on(m.owner.device());
+    if (tokens.empty() || tokens.size() > (size_t) strata::kernels::kVerifyMaxT) return err = "a window the drafter cannot keep", false;
+    s.turn_before = s.turn;
+    s.turn = ++m.turn;
+    return m.point(s, row, row.pos, err) && m.catch_up(s, row.pos, tokens[0], err) && m.keep(s, rows, tokens, row.pos, after, err);
+}
+
+Status SeatDrafts::propose(std::span<const spec::DraftReq> reqs, spec::DraftOut& out) {
+    Impl& m = *p_;
+    const OnDevice on(m.owner.device());
+    std::string err;
+    std::vector<Impl::Seat*> live(reqs.size(), nullptr);
+    const auto stop = [&](const std::string& why) {
+        std::string e;
+        for (Impl::Seat* s : live)
+            if (s != nullptr) s->d->draft_cancel(), (void) s->d->idle(e);
+        return Status::fail("qfn drafts: " + why);
+    };
+    std::fill(out.n.begin(), out.n.end(), 0);
+    for (size_t i = 0; i < reqs.size(); ++i) {
+        const spec::DraftReq& q = reqs[i];
+        const int seat = m.hold(q.row, err);
+        if (seat < 0) return stop(err);
+        Impl::Seat& s = m.seats[(size_t) seat];
+        if (!m.point(s, q.row, q.row.pos, err)) return stop(err);
+        const int64_t a = q.row.pos - s.pos - 1;
+        if (s.tokens.empty() || a < 0 || a >= (int64_t) s.tokens.size()) {   // (nothing to draft from: a restored chat's first step)
+            s.tokens.clear();
+            continue;
+        }
+        const int n = m.decoding(s);
+        const int k = std::min({q.max_drafts, n > 1 ? m.beside : m.alone, out.stride});
+        if (k <= 0 || n > m.most) continue;   // (its rows wait for the next window's catch-up)
+        std::vector<int32_t> t(s.tokens.begin() + 1, s.tokens.end());
+        t.push_back(0);
+        t[(size_t) a] = q.anchor;
+        s.tokens.clear();
+        // alone the chain stops at --spec-min-p; beside others the drafts come all at once
+        if (!s.d->draft_launch((int) a + 1, t.data(), s.pos, (int) a, k, n > 1 ? 0.0f : m.min_p, err)) return stop(err);
+        live[i] = &s;
+    }
+    std::vector<int32_t> got((size_t) strata::kernels::kVerifyMaxT + 1);
+    for (auto left = std::count_if(live.begin(), live.end(), [](auto* s) { return s != nullptr; }); left > 0;)
+        for (size_t i = 0; i < live.size(); ++i) {
+            if (live[i] == nullptr) continue;
+            int n = 0;
+            const int r = live[i]->d->draft_poll(got.data(), &n, err);
+            if (r < 0) return stop(err);
+            if (r == 0) continue;
+            n = std::min({n, reqs[i].max_drafts, out.stride});
+            for (int j = 0; j < n; ++j) {
+                out.tokens[i * (size_t) out.stride + (size_t) j] = got[(size_t) j];
+                if (!out.q.empty()) out.q[i * (size_t) out.stride + (size_t) j] = live[i]->d->draft_prob(j);
+            }
+            out.n[i] = n;
+            live[i] = nullptr;
+            --left;
+        }
+    return {};
+}
+
+}  // namespace saguaro::model::qfn

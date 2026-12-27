@@ -317,6 +317,14 @@ public:
     // (at its floor, nothing on `dev` can, or the seat says nothing about the card). `conv` is the allocating
     // record's id for the give's log line (0: none).
     uint64_t give_window(int dev, uint64_t want, uint64_t conv = 0);
+    model::SeqView view(Record& r) const {   // the row as a call sees it
+        model::SeqView v;
+        v.conv = r.id;
+        v.pos = (int64_t) r.fed.size();
+        v.kv = kv(r);
+        v.mark = &r.mark;
+        return v;
+    }
     // Called with a record's id before the memory of a chat that decodes is moved (Model::settle).
     std::function<void(uint64_t)> before_move;
     model::SeqView view(Record& r) const {   // the row as a call sees it
