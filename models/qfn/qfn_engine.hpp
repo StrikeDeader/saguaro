@@ -5,7 +5,16 @@
 //
 // QfnEngine owns the LoadState.  A member is one of main()'s locals: made at the point its declaration stood (the
 // std::optional ones by emplace() there, so a default that reads the environment reads it when it did) and destroyed
-// in the reverse of the declaration order, after everything main() itself still holds.
+// in the reverse of this header's declaration order, after everything main() itself still holds.  That order is not
+// main()'s old order in four pairs (in main()'s old order: ple_emb_host before stages, pipe_auto_layout before
+// split_search_state, vram_reclaim before metal_give_why, host_relief_scope before xcache) and the difference
+// cannot be observed:
+// every pair's destructors are independent (a vector / string / std::function destructor never touches the
+// other's storage, and GpuStage's frees only its own device memory), and the one pair that could be seen,
+// host_relief_scope / xcache, only through the host-relief hook, which is called from runtime paths in
+// engines/qfn/src/core/layer.cpp, never from a destructor - so clearing the hook before xcache goes (as
+// written here) or after it (as main() had it) makes no difference.  The members are therefore left in this
+// grouped order and the claim is corrected instead of reordering them.
 #pragma once
 
 #include "saguaro_qfn/config/options.hpp"
@@ -141,7 +150,7 @@ struct LoadState {
     bool native_pack = false;              // the pack's experts are native (IQ): --native required
     int64_t slot_guard = 0;                // SAGUARO_MMQ_DIRECT: the room each sized expert slot keeps
     bool early_remote = false;             // SAGUARO_EARLY_REMOTE_CONTEXTS=1
-    // ---- unit 1b, load_weights(), in declaration order (destroyed in reverse, as main()'s locals were)
+    // ---- unit 1b, load_weights()
     std::optional<strata::core::ModelGeometry> g;
     int64_t K = 0;
     std::optional<strata::core::NativeEmbed> native_embed;
@@ -191,7 +200,7 @@ struct LoadState {
     std::vector<float> ple_emb_host;
     std::string pipe_auto_path;
     std::string pipe_auto_layout;
-    // ---- unit 1c, load_sessions(), in declaration order (destroyed in reverse, as main()'s locals were)
+    // ---- unit 1c, load_sessions()
     uint64_t kv_host_solo = 0;
     uint64_t kv_host_one_conv = 0;
     bool batch_mtp = false;
@@ -250,7 +259,7 @@ struct LoadState {
     int64_t fl_adaptive_max = 0;
     bool mtp_passes_on = false;
     strata::core::ModelGeometry* draft_geometry = nullptr;
-    // ---- unit 1d, load_tiers(), in declaration order (destroyed in reverse, as main()'s locals were)
+    // ---- unit 1d, load_tiers()
     std::optional<strata::core::FileExpertSource> src;
     std::optional<strata::core::ArenaExpertSource> arena_src;
     strata::core::ExpertSource* srcp = nullptr;
@@ -259,7 +268,7 @@ struct LoadState {
     bool reserve_adapted = false;
     std::optional<strata::kernels::cpu::ExpertPool> pool;
     std::optional<HostReliefScope> host_relief_scope;
-    // ---- unit 1e, load_graphs(), in declaration order (destroyed in reverse, as main()'s locals were)
+    // ---- unit 1e, load_graphs()
     std::optional<std::array<strata::core::RemoteExperts, 3>> remote_experts;
     std::unique_ptr<strata::core::RemoteExpertOpt> remote_opt;
     std::optional<strata::core::PeerExperts> peer;
