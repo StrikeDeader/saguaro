@@ -477,18 +477,22 @@ Store::WindowFacts Store::window_facts(int dev) const {
     WindowFacts f;
     f.cap = cfg_.window_cells;
     f.bytes = window_bytes(dev);
+    bool cell_bytes_done = false;   // cell_bytes is ONE record's per-cell bytes, not per record
     for (const Record* r : recs_) {
         if (r->tier != Tier::device || r->busy) continue;
         bool any = false;
         for (size_t i = 0; i < spec_.state.size(); ++i) {
             if (!windowed(i) || cfg_.part_dev[i] != dev) continue;
             any = true;
-            f.cell_bytes += spec_.state[i].bytes_per_cell;
+            if (!cell_bytes_done) f.cell_bytes += spec_.state[i].bytes_per_cell;
             const int64_t c = r->views[i].vram.cells;
             const int64_t t = std::min(r->cells, cfg_.max_cells - 1);
             f.room += (uint64_t) std::max<int64_t>(0, t - c) * spec_.state[i].bytes_per_cell;
         }
-        if (any) ++f.records;
+        if (any) {
+            ++f.records;
+            cell_bytes_done = true;
+        }
     }
     return f;
 }
@@ -504,7 +508,8 @@ bool Store::move_record_window(Record& r, int64_t window, std::string& err) {
     if (r.busy) return true;   // a record a row holds keeps the window it has: a step under way points into its
                                // regions (the guarantee lives here, not in the callers - every move goes through)
     for (size_t i = 0; i < spec_.state.size(); ++i) {
-        if (!windowed(i)) continue;
+        if (!windowed_at(i, window)) continue;   // the TARGET cap: windowed() reads the old cap, so a resize
+                                                 // from 0 / >= max_cells would move nothing at all
         const model::StatePart& p = spec_.state[i];
         model::PartView& v = r.views[i];
         model::PartRegion& reg = v.vram;

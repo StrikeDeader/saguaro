@@ -702,6 +702,75 @@ void window_grows_cases() {
         }
     }
 }
+// hunt-models-143 probes: WindowFacts::cell_bytes is one record's per-cell bytes (host_plan.hpp's
+// WindowElastic::quiet divides the grow ask by cell_bytes * records), and resize_window moves regions
+// even when the starting cap is 0 (all VRAM) - the windowed() check in move_record_window must use
+// the target cap, not the old one.
+void window_hunt_cases() {
+    shape(1, 4ull << 30);
+    auto mem = mem::make_device_part_memory();
+    sm::ModelSpec s;
+    s.info.family = "window-hunt-test";
+    s.state = {sm::StatePart{"kv", sm::Tier::both, 8, 0, {}, {}, 0, 2}};
+    conv::StoreConfig sc;
+    sc.initial_cells = 16;
+    sc.max_cells = 1 << 20;
+    sc.window_cells = 64;
+    sc.host_step_cells = 64;
+    sc.part_dev = {0};
+    sc.window_floor = 8;
+    conv::Store store(s, *mem, sc);
+    std::string err;
+    conv::Record* a = store.create(1, err);
+    conv::Record* b = store.create(2, err);
+    CHECK(a && b, "hunt: two records (%s)", err.c_str());
+    if (a && b) {
+        CHECK(store.ensure_cells(*a, 1004, err) && store.ensure_cells(*b, 1004, err), "hunt: reads (%s)", err.c_str());
+        write_cells(s, *a, 0, 1004);
+        write_cells(s, *b, 0, 1004);
+        const conv::Store::WindowFacts f = store.window_facts(0);
+        CHECK(f.records == 2 && f.cell_bytes == 8,
+              "hunt: cell_bytes is one record's (records %lld, cell_bytes %llu)", (long long) f.records,
+              (unsigned long long) f.cell_bytes);
+        app::WindowElastic el;
+        el.on = true;
+        el.init({0});
+        el.quiet(store, *mem);
+        CHECK(store.config().window_cells == 1036, "hunt: quiet grows by ask/(cell_bytes*records) (%lld)",
+              (long long) store.config().window_cells);
+        CHECK(bad_cells(s, *a, 1004) == 0 && bad_cells(s, *b, 1004) == 0, "hunt: bytes kept through quiet grow");
+    }
+}
+void window_hunt_resize_cases() {
+    shape(1, 4ull << 30);
+    auto mem = mem::make_device_part_memory();
+    sm::ModelSpec s;
+    s.info.family = "window-hunt-test";
+    s.state = {sm::StatePart{"kv", sm::Tier::both, 8, 0, {}, {}, 0, 2}};
+    std::string err;
+    {   // resize from window_cells 0 (all VRAM): the regions shrink to the new cap
+        conv::StoreConfig sc0;
+        sc0.initial_cells = 16;
+        sc0.max_cells = 1 << 20;
+        sc0.window_cells = 0;
+        sc0.host_step_cells = 64;
+        sc0.part_dev = {0};
+        sc0.window_floor = 8;
+        conv::Store store0(s, *mem, sc0);
+        conv::Record* r = store0.create(1, err);
+        CHECK(r != nullptr, "hunt: create at window 0 (%s)", err.c_str());
+        if (r) {
+            CHECK(store0.ensure_cells(*r, 1004, err), "hunt: read at window 0 (%s)", err.c_str());
+            write_cells(s, *r, 0, 1004);
+            CHECK(r->views[0].vram.cells > 64, "hunt: at window 0 the whole region is VRAM (%lld)",
+                  (long long) r->views[0].vram.cells);
+            CHECK(store0.resize_window(64, err), "hunt: resize 0 -> 64 (%s)", err.c_str());
+            CHECK(r->views[0].vram.cells == 64, "hunt: resize from 0 shrinks the VRAM region (%lld)",
+                  (long long) r->views[0].vram.cells);
+            CHECK(bad_cells(s, *r, 1004) == 0, "hunt: bytes kept through resize from 0");
+        }
+    }
+}
 // F6: a slide moves the window's kept half down in place - the card never holds a second window (the plan's
 // transient is half the largest part). A counting seat over the host one: the device bytes' peak through slides.
 struct CountingMemory final : mem::PartMemory {
@@ -1084,6 +1153,8 @@ int main() {
         toy_cases();
         window_cases();
         window_grows_cases();
+        window_hunt_cases();
+        window_hunt_resize_cases();
         vision_loan_cases();
         widest_window_cases();
         plan_while_serving();
