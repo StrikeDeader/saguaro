@@ -64,6 +64,7 @@ struct HostConfig {
     // read's time - within the call where the model reads beside steps (Model::reads_beside), else after such a call.
     double decode_share = 0;
     double beside_ms = 1000;
+    int64_t read_turn = 2048;   // a part of a read that takes turns with others (QFN's SAGUARO_READ_YIELD_CHUNK)
     double read_starve_s = 20;   // beside decoding rows the read with the least left goes first, one that got no call for this long before it (QFN's)
     int64_t read_alone_over = 2048;   // while nothing decodes, a read with more than this left goes alone (Model::reads_yield)
     size_t keep_freed = (size_t) 1 << 30;   // so much memory chats gave up is kept beside steps before they land for it (quiet_memory.hpp)
@@ -449,6 +450,8 @@ private:
     // A read that began while nothing else read or decoded goes on alone: only a prompt with under half its length left goes
     // before it (#656, serve/qfn_engine.py's _shorter_waiting), others wait for its end.  Its request (0: none).
     uint64_t lone_seq_ = 0;
+    int64_t starved_part_ = 0;   // > 0: starved rows go before others, for this much each (read_rows)
+    bool starved(const Row& r, Clock::time_point now) const { return std::chrono::duration<double>(now - r.t_read).count() >= cfg_.read_starve_s; }
     static bool goes_before(size_t left, size_t lone) { return left * 2 <= lone; }
     std::condition_variable cv_;
     std::vector<Submit> in_submit_;

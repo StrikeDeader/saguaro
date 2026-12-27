@@ -2058,6 +2058,33 @@ void lone_read_case(bool device) {
     }
 }
 
+// Two groups of reads whose calls outlast the starve limit: the second gets a part, then the first ends.
+void starved_group_case(bool device) {
+    g_seat = device ? "device seat, two groups of reads" : "host seat, two groups of reads";
+    LanedModel::next_together = 2;
+    Rig r(device, 5, 0, 8, 64, "", 200, -1, toy::kContext, nullptr, 2048,
+          [](conv::StoreConfig&, sched::HostConfig& hc) { hc.decode_share = 1, hc.read_starve_s = 0.3, hc.read_turn = 50; }, 2);
+    LanedModel::next_together = 1;
+    LanedModel& m = static_cast<LanedModel&>(*r.model);
+    m.beside = true;
+    r.submit(0, prompt_of(9, 5), 900);
+    while (r.ev.s[0].toks.empty()) r.loop->step();
+    std::atomic<bool> go{false};
+    m.stand = &go, m.stand_read = true;
+    for (int i = 1; i <= 4; ++i) r.submit(i, prompt_of(i, 300), 5);
+    while (m.shared_reads == 0) r.loop->step();
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    go.store(true);
+    r.run();
+    std::vector<int> late;
+    for (int i = 1; i <= 4; ++i) {
+        CHECK(r.ev.s[i].toks == toy::toy_greedy(prompt_of(i, 300), 5));
+        if (r.ev.s[i].read.front() == 50) late.push_back(i);
+        else CHECK(r.ev.s[i].read.front() == 200);
+    }
+    CHECK((late == std::vector<int>{3, 4}) && m.wrong == 0);
+}
+
 // A chat opened beside a read and an answer, the idle chats parked for it: nothing is freed while a graph on the card can
 // need this thread.  With room on the card the idle chat's memory changes hands; without, the model lands its work first.
 void quiet_memory_case(bool device) {

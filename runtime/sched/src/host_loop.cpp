@@ -421,15 +421,19 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
         worked = true;
     }
     read_order_.clear();
+    starved_part_ = 0;
     for (Row& r : rows_)
         if (r.used && r.phase == Phase::reading && !r.cancel) read_order_.push_back(&r);
     if (decoding() || m_.reads_yield()) {
         const auto now = Clock::now();
         const auto key = [&](const Row* r) {
-            const bool starved = ms_between(r->t_read, now) >= cfg_.read_starve_s * 1000;
-            return std::tuple(!starved, starved ? (int64_t) 0 : (int64_t) (r->req.prompt.size() - r->rec->fed.size()), r->t_read);
+            const bool s = starved(*r, now);
+            return std::tuple(!s, s ? (int64_t) 0 : (int64_t) (r->req.prompt.size() - r->rec->fed.size()), r->t_read);
         };
         std::sort(read_order_.begin(), read_order_.end(), [&](const Row* a, const Row* b) { return key(a) < key(b); });
+        // a starved read goes first with one piece, not a whole call (QFN's br_feed): two groups whose calls outlast the
+        // limit would take turns, and neither end before both do
+        if (m_.reads_together() > 1 && starved(*read_order_.front(), now) && !starved(*read_order_.back(), now)) starved_part_ = cfg_.read_turn;
     }
     if (read_order_.size() > 1 && !decoding() && m_.reads_yield()) {   // one alone first (lone_seq_): it answers while the others are read
         const auto left = [](const Row* r) { return r->req.prompt.size() - r->rec->fed.size(); };
@@ -467,11 +471,10 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
 
 int64_t HostLoop::read_chunk() const {
     constexpr int64_t kFloor = 512, kPass = 256;   // (a wide read's pass: a part of one costs as much)
-    constexpr int64_t kTurn = 2048;                // reads taking turns beside steps (QFN's SAGUARO_READ_YIELD_CHUNK)
     if (!decoding()) return cfg_.chunk;
     if (reads_beside()) {
         const auto n = std::count_if(rows_.begin(), rows_.end(), [](const Row& r) { return r.used && r.phase == Phase::reading && !r.cancel; });
-        return n > 1 && m_.reads_together() < 2 ? std::min<int64_t>(cfg_.chunk, kTurn) : cfg_.chunk;
+        return n > 1 && m_.reads_together() < 2 ? std::min<int64_t>(cfg_.chunk, cfg_.read_turn) : cfg_.chunk;
     }
     const int64_t by_time = read_rate_ > 0 ? (int64_t) (read_rate_ * cfg_.beside_ms) / kPass * kPass : kFloor;
     return std::min<int64_t>(cfg_.chunk, std::max(kFloor, by_time));
@@ -919,6 +922,7 @@ bool HostLoop::read_ready(Row& r, bool& worked) {
     }
     if (pos == r.ckpt_at) keep_checkpoint(r);   // the read stands at it
     int64_t n = std::min<int64_t>(read_chunk(), upto - pos);
+    if (starved_part_ > 0 && starved(r, Clock::now())) n = std::min(n, starved_part_);
     if (r.root_at > pos) n = std::min(n, r.root_at - pos);
     if (r.msg_at > pos) n = std::min(n, r.msg_at - pos);
     // a chunk ends at the checkpoint - unless the state at the prompt's end still serves it: then emit() takes it
