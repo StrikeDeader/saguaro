@@ -127,7 +127,7 @@ bool ReadPath::start(const SeqView& row, std::span<const int32_t> chunk, ReadCtx
 
     if (!lend(err)) return false;
     const float* const* embd = nullptr;
-    if (!ctx.pictures.empty() && !pictures(seat_, ctx.pictures, row.pos + n + ahead_, embd, err)) return false;
+    if (pictures && !pictures(seat_, ctx.pictures, row.pos + n + ahead_, embd, err)) return false;
     prompt.sp.embd_rows = embd;
     for (size_t k = 0; k < seat_.stages.size(); ++k) stage_prefill(k).set_session(*seat_.stages[k]);
     SessionState& s0 = *seat_.stages[0];
@@ -217,7 +217,7 @@ Status ReadPath::end(bool ok, std::string err) {
     const int64_t n = (int64_t) chunk_.size();
     if (pipe_n_ > 0) {
         if (busy) busy(seat_, false);
-        if (!ctx_->pictures.empty()) {
+        if (pictures) {
             const float* const* none = nullptr;
             std::string e;
             if (!pictures(seat_, {}, 0, none, e) && ok) ok = false, err = e;
