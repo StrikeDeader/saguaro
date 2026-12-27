@@ -32,6 +32,10 @@ switch.
 | The chats' RAM: the plan's room, and never more than is really free; then the experts' copies give way, then idle chats go to their files | `Store::host_room`, `app/model_host` |
 | A new chat in a short idle one's memory, so its captured windows go on | `Store::take_over` |
 | A long read and the answers take turns while the RAM does not hold every expert | `ReadPath::turn_ms`, `Model::read_turn_ms` |
+| A read or a step without card memory: the longest idle chat leaves the cards, then it tries again | `Store::give_card` |
+| After 15 s with nothing running and experts missing on the cards: idle chats but the newest leave, one a turn | `HostConfig::cache_short` |
+| Experts left on the drive are read through the page cache where free RAM holds them | `qfn_shared_experts.cpp`, SAGUARO_HOST_EXPERT_PAGES |
+| Short prompts: up to 97 tokens in one call (as saguaro-qfn's lane), each answered when its own is through | `Model::short_read`, `Model::read_part_over` |
 
 Not on the host: `ignore_eos`, videos, Metal. A long read keeps a restore point every 65,536 tokens only. A kernel launch
 that CUDA refuses for memory in the middle of a read still ends the engine; the room above is there to prevent it.
