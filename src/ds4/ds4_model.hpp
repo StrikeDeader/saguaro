@@ -84,6 +84,10 @@ struct Options {
     // experts for those regions.  One GPU.  false: as before.
     bool host_state = false;
     int64_t host_state_bytes = 0;
+    // ... and what its plan gave: the VRAM the trunk's experts may take beside that, and the longest default prompt
+    // chunk whose buffers it booked (-1 / 0: the room there is, as before).
+    int64_t host_cache_bytes = -1;
+    int host_chunk = 0;
 };
 
 /// What a conversation's state is made of, as the caller of Options::host_state allocates it (one GPU): each trunk

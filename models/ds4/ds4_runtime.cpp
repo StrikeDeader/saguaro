@@ -2,6 +2,7 @@
 #include "ds4_runtime.hpp"
 
 #include "ds4/ds4_pack.hpp"
+#include "ds4/ds4_room.hpp"
 #include "ds4_model.hpp"
 #include "ds4_startup.hpp"
 
@@ -22,6 +23,9 @@ struct Ds4Model::Impl {
     maya::ds4::Model engine;
     bool bound = false;
     const std::atomic<bool>* stop = nullptr;
+    CacheRoom room;    // of the plan's experts, what the engine left free for the conversations
+
+    int engine_dev() const { return cfg.devices.empty() ? 0 : cfg.devices[0]; }
 
     // One card's regions of a conversation, in host_state()'s order.
     Status regions(const SeqView& row, int64_t end, maya::ds4::HostState& h, int32_t*& tail) const {
@@ -109,6 +113,10 @@ Status Ds4Model::bind(const BindInput& in) {
     o.host_state = true;
     o.host_state_bytes = (int64_t) (fixed * (uint64_t) o.seqs + cells + widest * (uint64_t) o.max_context / 2 +
                                     (uint64_t) (o.seqs + 1) * (uint64_t) p.spec.info.vocab * 4 + (128ull << 20));
+    const Work w = work_of(p.pack, p.lay, o.max_context, vram_of(p.cfg), p.cfg.parallel);
+    o.host_chunk = (int) w.rows;
+    if (!p.cfg.cache_slots.empty() && p.cfg.cache_slots[0] >= 0)
+        o.host_cache_bytes = p.cfg.cache_slots[0] * (int64_t) p.pack.expert_max;
     std::string err;
     if (!p.engine.load(o, err)) return Status::fail("ds4: " + err);
     // the state the host was told about is the state the engine reads
@@ -132,6 +140,14 @@ Status Ds4Model::bind(const BindInput& in) {
                      (double) d.weight_bytes / mib, (double) u.weights / mib, (double) d.work_bytes / mib, (double) used / mib,
                      (double) u.ring / mib, used > d.work_bytes + (16u << 20) ? " - MORE than planned (src/ds4/ds4_work_mem.hpp)" : "",
                      (double) u.experts / mib / 1024, (double) u.ram_experts / mib / 1024);
+        if (o.host_cache_bytes >= 0) {
+            const uint64_t planned = (uint64_t) std::min(p.cfg.cache_slots[0], p.pack.experts) * p.pack.expert_max;
+            p.room.init(p.pack.expert_max, planned, u.experts);
+            std::fprintf(stderr, "[ds4] the plan's experts at the load %.1f GiB: %.1f GiB of it stays free for the growing "
+                                 "conversations; prompt chunks of at most %d tokens, their buffers %s\n",
+                         (double) planned / mib / 1024, (double) p.room.left / mib / 1024, o.host_chunk,
+                         w.lends ? "in expert slots" : "booked as the engine's own");
+        }
     }
     p.bound = true;
     std::fprintf(stderr, "[ds4] on the model host: one card, %d rows, %lld tokens of context, %.1f MiB kept for the "
@@ -200,6 +216,10 @@ Status Ds4Model::decode(const Step& step, StepOut& out) {
 }
 
 int Ds4Model::read_chunk() const { return p_->bound ? p_->engine.prompt_chunk() : 0; }
+
+uint64_t Ds4Model::give_way(int dev, uint64_t bytes) { return dev == p_->engine_dev() ? p_->room.give(bytes) : 0; }
+
+uint64_t Ds4Model::take_back(int dev, uint64_t bytes) { return dev == p_->engine_dev() ? p_->room.take(bytes) : 0; }
 
 void Ds4Model::set_stop_flag(const std::atomic<bool>* flag) { p_->stop = flag; }
 

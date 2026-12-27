@@ -23,6 +23,7 @@
 #include "ds4_engram_io.hpp"
 #include "ds4_draft_placement.hpp"
 #include "ds4_win_shared.hpp"
+#include "ds4_work_mem.hpp"   // (expert_room: the experts' room on a card, within the model host's plan)
 #include "ds4_elastic.hpp"
 #include "ds4_take_fmt.hpp"   // (PLAN-bl21: which expert formats the elastic take may move out of VRAM)
 
@@ -5920,7 +5921,7 @@ struct Model::Impl {
                 cudaSetDevice(d.id);
                 size_t fr = 0, tot = 0;
                 CK(mem_info(&fr, &tot));
-                room += std::max(0.0, (double) fr - (double) keep_b(d)) * o.vram_experts;
+                room += expert_room_b(d, (double) fr);
             }
             for (const Layer& l : L) all += (double) l.blob * l.n_exp;
             const double need = std::max(0.0, all - room - (double) helper_cap);   // (DS4_HELPER: its pool's)
@@ -6484,6 +6485,7 @@ struct Model::Impl {
         const uint64_t ram = ram_room();
         for (int C : {kMaxChunk, kMaxChunk / 2}) {
             if (C <= c0) break;
+            if (o.host_chunk > 0 && C > o.host_chunk) continue;   // (longer than the host's plan booked)
             const double rows = (double) lay_chunk(tc, C, nullptr, 2);
             bool ok = true;
             for (const Dev& d : devs) {
@@ -6743,8 +6745,7 @@ struct Model::Impl {
                 const char* rm = std::getenv("SAGUARO_DS4_RING_MB");
                 size_t fr = 0, tot = 0;
                 CK(mem_info(&fr, &tot));
-                const double room =
-                    std::max(0.0, (double) fr - (double) keep_b(d)) * o.vram_experts;
+                const double room = expert_room_b(d, (double) fr);
                 c.ring_stride = stride;
                 if (rm == nullptr || rm[0] == '\0') {
                     const double link = link_h2d(d);
@@ -8979,7 +8980,7 @@ struct Model::Impl {
             cudaSetDevice(d.id);
             size_t fr = 0, tot = 0;
             CK(mem_info(&fr, &tot));
-            const double room_e = std::max(0.0, (double) fr - (double) keep_b(d)) * o.vram_experts;
+            const double room_e = expert_room_b(d, (double) fr);
             const size_t need = lay_chunk(c, chunk, nullptr, 2);
             if (!mixed && room_e >= 2.0 * (double) need) continue;   // (the chunk default's bound: at most half the room)
             c.borrow = false;
@@ -9067,7 +9068,7 @@ struct Model::Impl {
                 cudaSetDevice(devs[(size_t) m].id);
                 size_t fr = 0, tot = 0;
                 CK(mem_info(&fr, &tot));
-                mroom.push_back(std::max(0.0, ((double) fr - (double) keep_b(devs[(size_t) m]))) * o.vram_experts);
+                mroom.push_back(expert_room_b(devs[(size_t) m], (double) fr));
                 // (#1156: the experts' room is all the figure can still grow by - a plan with none left is not "short")
                 if (devs[(size_t) m].late_room != 0) devs[(size_t) m].late_room = (size_t) mroom.back();
                 own.push_back(mroom.back());
@@ -10429,6 +10430,10 @@ struct Model::Impl {
     size_t keep_b(const Dev& d) const {
         return ((size_t) std::max<int64_t>(0, o.reserve_mib) << 20) + d.late +
                (o.host_state ? (size_t) std::max<int64_t>(0, o.host_state_bytes) : 0);
+    }
+    // what device d has for experts of `fr` free bytes: past keep_b, within the caller's plan (Options::host_cache_bytes)
+    double expert_room_b(const Dev& d, double fr) const {
+        return expert_room(fr, (double) keep_b(d), o.vram_experts, o.host_state ? o.host_cache_bytes : -1);
     }
     int reserve_short_mib = 0;   // (> 0: this start came out short of the reserve; the next keeps this many MiB beside it)
     std::string late_file() const {

@@ -23,6 +23,8 @@ public:
     Status prefill(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override;
     Status decode(const Step& step, StepOut& out) override;
     int read_chunk() const override;
+    uint64_t give_way(int dev, uint64_t bytes) override;
+    uint64_t take_back(int dev, uint64_t bytes) override;
     void set_stop_flag(const std::atomic<bool>* flag) override;
 
 private:
