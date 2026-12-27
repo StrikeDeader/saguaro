@@ -362,8 +362,11 @@ bool HostLoop::step() {
     // the session folder beside the model: finished files taken over, card bytes to the writer (little while rows run)
     bool worked = store_.service(any_row() ? (size_t) 16 << 20 : (size_t) 128 << 20);
     for (const conv::Sent& s : store_.take_sent()) ev_.sent(s);
-    if (any_row()) save_due();
-    else if (rest_idle()) worked = true;
+    if (any_row()) {
+        if (!cfg_.save_quiet) save_due();
+    } else if (rest_idle()) {
+        worked = true;
+    }
     if (tower_room()) worked = true;
     admit();
     for (Row& r : rows_)
@@ -2040,7 +2043,9 @@ double HostLoop::save_due() {
     const auto now = store_.now();
     double next = -1;
     for (conv::Record* rec : store_.records()) {
-        if (rec->busy || rec->save || !rec->dirty || rec->tier == conv::Tier::file || rec->fed.empty()) continue;
+        if (rec->busy || rec->save || !rec->dirty || rec->tier == conv::Tier::file || rec->fed.empty() ||
+            (int64_t) rec->fed.size() < cfg_.save_min_tokens)
+            continue;
         const double left = cfg_.save_delay_s - std::chrono::duration<double>(now - rec->idle_at).count();
         if (left <= 0) {
             std::string err;

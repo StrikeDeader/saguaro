@@ -70,6 +70,8 @@ struct HostConfig {
     double age_step_s = 60;  // ARCH 7's admission aging: +1 rank a step, at most +3, at most 9
     double save_delay_s = 120;  // a conversation idle this long is saved to the session dir (QFN's turn-save
                                 // delay), while the loop has nothing else to do; < 0: only at exit
+    int64_t save_min_tokens = 0;   // a shorter conversation is not saved at its turns (QFN's SAGUARO_TURN_SAVE_MIN_TOKENS)
+    bool save_quiet = false;       // turn saves begin only while no row runs (SAGUARO_TURN_SAVE_QUIET)
     double idle_give_s = 0;  // a conversation idle this long gives its card memory back, its copy stays in RAM (QFN's
                              // SAGUARO_ELASTIC_IDLE_S), while no row runs; 0: only when another needs the room
     int32_t turn_token = -1; // the turn-start id (<|im_start|>): the reply-start checkpoint stands before the

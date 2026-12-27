@@ -850,6 +850,30 @@ void disk_cases(bool device) {
         r.run();
         CHECK(r.store->exit_save_s() == (savers == 1 ? 10.0 : 600.0));   // (exit_save_budget_s's bounds)
     }
+    for (const int how : {0, 1, 2}) {   // turn saves: only between answers; not of short chats; and no save at the exit
+        std::error_code ec;
+        const std::string d = dir + "-quiet";
+        std::filesystem::remove_all(d, ec);
+        Rig r(device, 2, 0, 4, 64, d, 7, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig&, sched::HostConfig& hc) {
+            hc.save_delay_s = 0;
+            hc.save_quiet = how == 1;
+            hc.save_min_tokens = how == 2 ? 100 : 0;
+        });
+        r.submit(0, p1, 8);     // 68 tokens at its end
+        r.submit(1, p2, 200);
+        while (r.ev.s[0].finish.empty()) r.loop->step();
+        const conv::Record* x = nullptr;
+        for (const conv::Record* c : r.store->records())
+            if (!c->busy) x = c;
+        CHECK(x != nullptr);
+        for (int i = 0; i < 5; ++i) r.loop->step();
+        CHECK(r.ev.s[1].finish.empty() && (x->save != nullptr || !x->dirty) == (how == 0));
+        r.run();
+        for (int i = 0; i < 5; ++i) r.loop->step();
+        r.store->save_all(/*under_way_only=*/true);
+        CHECK(x->dirty == (how == 2));
+        std::filesystem::remove_all(d, ec);
+    }
     {   // cancelled while its file is read: the conversation stays, the next request has it
         Rig r(device, 1, 0, 4, 64, dir, 7, -1, toy::kContext, nullptr, 2048, set);
         const auto again = cat(cat(next, toy::toy_greedy(next, 6)), prompt_of(46, 3));

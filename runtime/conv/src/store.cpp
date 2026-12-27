@@ -1469,19 +1469,63 @@ IoState Store::fetch(Record& r) {
 
 // QFN's make_room_locked (engines/qfn/src/core/session_dir.cpp): the least recently used files that nothing uses leave
 // until the write fits; one that would not fit even without all of them evicts nothing and is refused.
-bool Store::dir_room(uint64_t need, std::string& err) {
+namespace {
+struct OldFile {
+    fs::path path;
+    fs::file_time_type used;
+    uint64_t bytes;
+};
+
+// The older program's files, the longest unused first; those past their age leave.
+std::vector<OldFile> old_files(const StoreConfig& c) {
+    std::vector<OldFile> v;
+    if (c.old_dir.empty()) return v;
+    std::error_code ec;
+    int gone = 0;
+    const auto now = fs::file_time_type::clock::now();
+    for (const auto& e : fs::directory_iterator(c.old_dir, ec)) {
+        std::error_code fc;
+        const auto x = e.path().extension();
+        if ((x != ".session" && x != ".sessionlog") || !e.is_regular_file(fc)) continue;
+        const OldFile f{e.path(), e.last_write_time(fc), (uint64_t) e.file_size(fc)};
+        if (fc) continue;
+        if (std::chrono::duration<double>(now - f.used).count() > c.old_days * 86400.0 && fs::remove(f.path, fc)) ++gone;
+        else v.push_back(f);
+    }
+    if (gone)
+        std::fprintf(stderr, "[host] %d saguaro-qfn chat files in %s left: not used for %.0f days\n", gone, c.old_dir.c_str(), c.old_days);
+    std::sort(v.begin(), v.end(), [](const OldFile& a, const OldFile& b) { return a.used < b.used; });
+    return v;
+}
+}  // namespace
+
+bool Store::dir_room(uint64_t need, uint64_t replaces, std::string& err) {
+    std::vector<OldFile> old = old_files(cfg_);
     uint64_t avail = 0;
     if (cfg_.disk_free) {
         avail = cfg_.disk_free();
     } else {
         std::error_code ec;
         const fs::space_info si = fs::space(cfg_.dir, ec);
-        if (ec) return true;   // (not known: the write finds out)
-        avail = si.available;
+        avail = ec ? UINT64_MAX : (uint64_t) si.available;   // (not known: the write finds out)
     }
-    avail -= std::min(avail, io_->owed());
+    const uint64_t owed = io_->owed();
+    avail -= std::min(avail, owed);
     const uint64_t want = need > UINT64_MAX - cfg_.dir_keep_free ? UINT64_MAX : need + cfg_.dir_keep_free;
-    if (avail >= want) return true;
+    uint64_t used = 0, over = 0;
+    if (cfg_.dir_cap > 0) {
+        std::error_code ec;
+        for (const auto& e : fs::directory_iterator(cfg_.dir, ec)) {
+            std::error_code fc;
+            if (e.path().extension() != ".sgcv") continue;
+            if (const uint64_t n = (uint64_t) e.file_size(fc); !fc) used += n;
+        }
+        for (const OldFile& f : old) used += f.bytes;
+        used += owed + need;
+        used -= std::min(used, replaces);
+        if (used > cfg_.dir_cap) over = used - cfg_.dir_cap;
+    }
+    if (avail >= want && over == 0) return true;
     std::vector<std::pair<Record*, uint64_t>> may;
     uint64_t give = 0;
     for (Record* r : recs_) {
@@ -1491,7 +1535,13 @@ bool Store::dir_room(uint64_t need, std::string& err) {
         may.emplace_back(r, ec ? 0 : n);
         give += may.back().second;
     }
-    if (avail + give < want) {
+    for (const OldFile& f : old) give += f.bytes;
+    if (over > give) {
+        err = "conv: the session folder's size limit of " + std::to_string(cfg_.dir_cap >> 20) + " MiB leaves no room for " +
+              std::to_string(need >> 20) + " MiB (" + std::to_string(give >> 20) + " MiB in files that could go)";
+        return false;
+    }
+    if (avail < want && give < want - avail) {
         err = "conv: no room in the session folder: " + std::to_string(need >> 20) + " MiB to write, " +
               std::to_string(avail >> 20) + " MiB free on its disk, " + std::to_string(cfg_.dir_keep_free >> 20) +
               " MiB of that kept free, " + std::to_string(give >> 20) + " MiB in files that could go";
@@ -1500,11 +1550,19 @@ bool Store::dir_room(uint64_t need, std::string& err) {
     std::sort(may.begin(), may.end(), [](const auto& a, const auto& b) {   // (roots last, as in settle)
         return a.first->root != b.first->root ? b.first->root : a.first->stamp < b.first->stamp;
     });
+    auto left = [&](uint64_t n) { avail += std::min(n, UINT64_MAX - avail), over -= std::min(over, n); };
+    int gone = 0;
+    for (const OldFile& f : old) {   // (older than any file written here)
+        std::error_code ec;
+        if (avail >= want && over == 0) break;
+        if (fs::remove(f.path, ec)) left(f.bytes), ++gone;
+    }
+    if (gone) std::fprintf(stderr, "[host] the session folder needs room: %d of saguaro-qfn's oldest chat files left\n", gone);
     for (auto& [r, n] : may) {
-        if (avail >= want) break;
-        std::fprintf(stderr, "[host] the session folder's disk is short: a saved conversation of %zu tokens leaves\n",
-                     r->fed.size());
-        avail += n;
+        if (avail >= want && over == 0) break;
+        std::fprintf(stderr, "[host] the session folder %s: a saved conversation of %zu tokens leaves\n",
+                     over ? "is at its size limit" : "has a disk that is short", r->fed.size());
+        left(n);
         drop(*r);
     }
     return true;
@@ -1530,7 +1588,8 @@ bool Store::begin_save(Record& r, std::string& err) {
         s->path = (fs::path(cfg_.dir) / (fs::path(name).stem().string() + "+" + std::to_string(k) + ".sgcv")).string();
     s->pieces = pieces_of(r);
     for (const Piece& p : s->pieces) s->bytes += p.n;
-    if (!dir_room(s->bytes, err)) return false;
+    const uint64_t before = r.file.empty() ? 0 : (uint64_t) fs::file_size(r.file, ec);
+    if (!dir_room(s->bytes, ec ? 0 : before, err)) return false;
     r.save = s;
     io_->save(std::move(s));
     return true;
@@ -1783,6 +1842,13 @@ bool Store::read_file(const std::string& path, Record& r, bool index_only, std::
 int Store::load_dir() {
     if (cfg_.dir.empty()) return 0;
     std::error_code ec;
+    if (const std::vector<OldFile> old = old_files(cfg_); !old.empty()) {
+        uint64_t n = 0;
+        for (const OldFile& f : old) n += f.bytes;
+        std::fprintf(stderr, "[host] %zu chats saved by saguaro-qfn (%.1f GiB in %s) are not read here: such a chat is read once "
+                     "in full when it goes on. The files count to the folder's limit and leave after %.0f days without use\n",
+                     old.size(), (double) n / (1 << 30), cfg_.old_dir.c_str(), cfg_.old_days);
+    }
     if (!fs::is_directory(cfg_.dir, ec)) return 0;
     int n = 0, longer = 0;
     std::vector<fs::path> stale;
@@ -2032,12 +2098,12 @@ double Store::exit_save_s() const {
     return n ? exit_save_budget_s(n * (uint64_t) std::max(1, cfg_.savers), io_->rate()) : 0;
 }
 
-void Store::save_all() {
+void Store::save_all(bool under_way_only) {
     if (cfg_.dir.empty()) return;
     const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(exit_save_s());
     std::vector<Record*> by_use;
     for (Record* r : recs_)
-        if (!r->fed.empty() && r->tier != Tier::file) by_use.push_back(r);
+        if (!under_way_only && !r->fed.empty() && r->tier != Tier::file) by_use.push_back(r);
     std::sort(by_use.begin(), by_use.end(), [](const Record* a, const Record* b) { return a->stamp > b->stamp; });
     for (Record* r : by_use) {
         std::string err;

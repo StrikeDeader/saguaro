@@ -78,6 +78,11 @@ struct StoreConfig {
     std::string dir;               // the session dir (empty: no files)
     uint64_t dir_keep_free = 16000000000ull;   // what a save leaves free on the session dir's disk (QFN's kDirKeepFree;
                                    // 0: no floor): the oldest files that are nothing else leave for it, or the save is refused
+    uint64_t dir_cap = 0;          // the session folder's size limit (0: the disk alone decides); past it the oldest leave
+    // The files an older program (saguaro-qfn: .session, .sessionlog) keeps in this folder: nothing here reads them, but they
+    // count to the limit, leave first for room, and at once when not used for `old_days`.
+    std::string old_dir;
+    double old_days = 7;
     std::function<uint64_t()> disk_free;       // tests: the disk's free bytes
     std::function<void(bool write)> io_tap;    // tests: SessionIo's
     std::function<void()> io_start;            // SessionIo's `start`
@@ -283,7 +288,7 @@ public:
     void settle();
     // At exit: the records saved (with a dir), the latest used first, within exit_save_s(). At start: the dir's
     // files indexed as file-tier records.
-    void save_all();
+    void save_all(bool under_way_only = false);
     double exit_save_s() const;
     int load_dir();
 
@@ -375,7 +380,7 @@ private:
     bool part_to_host(const Record& r, size_t i, int64_t from, std::vector<uint8_t>& out, std::string& err) const;
     // the file's pieces, run by run where they lie (F8: a 1M conversation's host tier is tens of GB, never copied)
     std::vector<Piece> pieces_of(const Record& r) const;
-    bool dir_room(uint64_t need, std::string& err);   // QFN's make_room_locked
+    bool dir_room(uint64_t need, uint64_t replaces, std::string& err);   // `replaces`: the file this save takes the place of   // QFN's make_room_locked
     void leave(Record& r);      // its memory goes: to its file, or for good
     void to_file(Record& r);
     void saved(Record& r);      // r.save has ended: its result taken over

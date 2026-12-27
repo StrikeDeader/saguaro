@@ -645,6 +645,54 @@ int main() {
         CHECK(!fs::exists(first) && fs::exists(second), "flush: then the replaced file goes");
     }
 
+    // the folder's size limit: saguaro-qfn's files count to it and leave first, the oldest of them first; by age at a start
+    {
+        const fs::path d = root / "limit";
+        fs::create_directories(d / "host");
+        auto old = [&](const char* name, size_t bytes, int days) {
+            std::ofstream(d / name, std::ios::binary) << std::string(bytes, 'x');
+            fs::last_write_time(d / name, fs::file_time_type::clock::now() - std::chrono::hours(24 * days));
+        };
+        old("a.session", 30000, 9);
+        old("b.sessionlog", 30000, 6);
+        old("c.session", 30000, 2);
+        old("notes.txt", 10, 90);   // (not a chat: never touched)
+        conv::StoreConfig c = cfg(d / "host", 4, 10);
+        c.old_dir = d.string();
+        c.old_days = 7;
+        c.dir_keep_free = 0;
+        const std::string said = capture_stderr(root, [&] {
+            conv::Store st(s, mem, c);
+            st.load_dir();
+        });
+        CHECK(has(said, "2 chats saved by saguaro-qfn") && has(said, "1 saguaro-qfn chat files"), "%s", said.c_str());
+        CHECK(!fs::exists(d / "a.session") && fs::exists(d / "b.sessionlog") && fs::exists(d / "c.session"), "by age");
+        uint64_t one = 0;
+        {
+            conv::Store st(s, mem, c);
+            auto rs = make_records(st, 1);
+            std::string err;
+            CHECK(st.save(*rs[0], err), "save: %s", err.c_str());
+            one = fs::file_size(rs[0]->file);
+            CHECK(fs::exists(d / "b.sessionlog"), "no limit, nothing leaves");
+        }
+        fs::remove_all(d / "host");
+        c.dir_cap = 30000 + 2 * one;
+        conv::Store st(s, mem, c);
+        auto rs = make_records(st, 3);
+        std::string err;
+        CHECK(st.save(*rs[0], err), "save under the limit: %s", err.c_str());
+        CHECK(!fs::exists(d / "b.sessionlog") && fs::exists(d / "c.session"), "the oldest old file alone");
+        CHECK(st.save(*rs[1], err) && st.save(*rs[2], err), "save: %s", err.c_str());
+        CHECK(!fs::exists(d / "c.session") && fs::exists(d / "notes.txt"), "the next old file");
+        rs[0]->fed.push_back(7), rs[0]->dirty = true;
+        CHECK(st.save(*rs[0], err), "a file written again: %s", err.c_str());
+        c.dir_cap = one / 2;
+        conv::Store tight(s, mem, c);
+        auto ts = make_records(tight, 1);
+        CHECK(!tight.save(*ts[0], err) && has(err, "size limit"), "larger than the limit: %s", err.c_str());
+    }
+
     fs::remove_all(root);
     std::printf("store_test: %s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
