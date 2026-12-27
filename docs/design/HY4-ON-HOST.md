@@ -53,8 +53,9 @@ On the host the Store owns those bytes and a call points the layers at them (`Mo
 1. **Routed experts in RAM or on the drive.** The planner sizes a card's expert slots (`DevicePlace::cache_slots`), but
    this engine's unit is a share of EVERY layer (`Options::vram_experts`), not a list. The adapter turns the slots into
    the share, rounded down. A per-layer list needs the engine's placer (unit 4).
-2. **The CPU lane's RAM.** `DevicePlace::host_bytes` is pinned memory. The mapped model file (43 to 90 GB, plus the
-   n-gram table) is page cache; the host has no line for "wants to stay cached". Said in the placement's notes only.
+2. **The CPU lane's RAM.** `DevicePlace::host_bytes` carries the pinned staging (`hy4_scratch.hpp` `pinned_bytes`). The
+   mapped model file (43 to 90 GB, plus the n-gram table) is page cache; the host has no line for "wants to stay cached".
+   Said in the placement's notes only. The lane's 4-bit copies need `Placement::expert_ram_bytes` (the ports' merge).
 3. **A step of several chats.** The engine's `forward()` runs one conversation. The adapter runs a step's rows one
    after the other: correct, no gain from sharing. A batched step is unit 3.
 4. **Reads beside decode.** `reads_beside()` stays false: one scratch, one stream.
@@ -87,3 +88,36 @@ Each at most about 2,000 moved lines, each builds alone.
   in the Store instead of the engine. Invented here: `bind_state`'s argument list.
 - The warm-up of `Model::load` runs forwards over the caches; on this path there are none at load, so it is left out
   (as `SAGUARO_HY4_NO_WARMUP`): the first request pays the kernels' first launches.
+
+## 6. Unit 4 in detail: experts give way to growing chats (not built)
+
+Today the family keeps the defaults (`give_way` and `take_back` return 0), so the chats' full context is kept out of the
+experts at the load (`hy4_family.cpp` bind: `reserve_gb` + state + half the largest part). Correct, but a long context
+nobody uses costs experts on the card. The unit makes that room lent. Source of the design: QFN's give-way
+(`engines/qfn/src/program/evict_experts.hpp`), then this engine's own `HY4_KV_GROW` (`grow_set`), which already moves
+slots both ways between answers.
+
+1. **Blocks that can go back.** Today a layer's experts are one allocation and `Impl::give_way` frees whole layers for
+   good and turns `HY4_HOT` off. New, external path only: a layer's slots in blocks of B slots, each its own allocation,
+   slot -> block through a table. Invented: the block (64 MiB or one layer's slots, whichever is less).
+   The kernels take one base and a stride a layer (`SetArgs::wbase`, `l.experts`), so either the blocks are mapped
+   behind one reserved range (as `kv_grow_vmm` does for the rows; preferred, no kernel changes), or this unit stops here.
+2. **`Model::give_vram(bytes)`** (engine): `settle`, then the blocks with the least routed experts (`hot.score`, else the
+   profile's order) from the layers' ends: move a wanted expert into a lower free slot first, set `slot_of` to -1, upload
+   the map, unmap. Returns the bytes freed. `HY4_HOT` stays on. The same for a layer that is wholly on the card: it has
+   no lane rows yet (`partial()`), so `cex.init` runs for every layer at the load on this path, and the staging slots are
+   always booked (they are).
+3. **`Model::take_vram(bytes)`**: whole blocks only, at most the load's count; map, fill with the most routed lane experts
+   through `h_stage` (the copy loop of `grow_set`), upload the maps last. A failed map ends it, with what it has.
+4. **Family**: `give_way(dev, bytes)` and `take_back(dev, bytes)` call them for the one card, 0 for another. The host calls
+   both from the loop's thread between steps (`host_loop.cpp`), never inside a forward. `quiet()` calls `answered(end)` and
+   `idle()` (`HY4_HOT`'s swaps). `HY4_HOT` counts a window's routes at the next forward by position (`hot_settle(pos0)`),
+   so with several chats the pending window must be settled when `bind_state` names another conversation.
+5. **The load**: with the give-way on, bind reserves only the chats' first cells (`StoreConfig::initial_cells`) plus the
+   fixed parts, not the full context. Behind `SAGUARO_HY4_GIVE_WAY=1`, off until measured; one load line says both sizes.
+6. **Refusals**: `SAGUARO_HY4_PSTREAM` and the GPU fetch copy into blocks: both stay off on this path (they are).
+7. **Tests without a card**: the slot and block arithmetic as a header (give, take, give more than there is, the maps a
+   permutation, never an expert without a slot and without a lane row); a fake family in `host_loop_test` that is asked
+   while a chat grows. **On a card**: one chat grown to 200K beside a full card, answers equal to a load whose experts
+   were fewer from the start only up to rounding (an expert's sums differ between the card and the lane).
+Size: about 350 lines in the engine, 60 in the family, 200 of tests. No change to `saguaro-hy4`.
