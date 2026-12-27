@@ -1159,6 +1159,10 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     hc.fixed_draft = a.draft_fixed || !(model->drafter() && model->drafter()->width_by_cost());
     if (const char* v = std::getenv("SAGUARO_STEP_LANES")) hc.lanes = std::atoi(v);   // 1: one step at a time (tests)
     hc.keep_lanes = model->lanes_keep_chats();
+    // a burst of requests is placed as one (SAGUARO_HOST_GATHER_MS; 0: a turn of the loop for each)
+    hc.gather_ms = hc.keep_lanes ? 3 : 0;
+    if (const char* v = std::getenv("SAGUARO_HOST_GATHER_MS")) hc.gather_ms = std::clamp(std::atof(v), 0.0, 50.0);
+    if (hc.gather_ms > 0) std::fprintf(stderr, "[host] requests that arrive within %.0f ms of each other start together\n", hc.gather_ms);
     // the chats a step takes at least before a second one starts beside it (1: one chat a step while lanes are free)
     if (const char* v = std::getenv("SAGUARO_STEP_GROUP_MIN")) hc.group_min = std::max(1, std::atoi(v));
     if (const char* v = std::getenv("SAGUARO_HOST_WAIT_ON_SHORTFALL"); v && v[0] == '1') {

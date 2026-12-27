@@ -1603,6 +1603,25 @@ void quit_cases(bool device) {
     }
 }
 
+// gather_ms: a request sent once the one before it was placed is placed in the same turn.
+void gather_case(bool device) {
+    g_seat = device ? "device seat, requests together" : "host seat, requests together";
+    for (const double ms : {0.0, 2000.0}) {
+        Rig r(device, 3, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig&, sched::HostConfig& hc) { hc.gather_ms = ms; });
+        r.submit(0, prompt_of(1, 10), 5);
+        std::thread t([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            r.submit(1, prompt_of(20, 10), 5);
+            if (ms > 0) r.loop->quit();   // (ends the wait for a third)
+        });
+        r.loop->step();
+        CHECK((ms > 0) == !r.ev.s[1].mode.empty());
+        t.join();
+        r.run();
+        CHECK(r.ev.s[1].finish == (ms > 0 ? "cancel" : "length"));
+    }
+}
+
 // A beside read that lands only after `asks` questions: quit() lands while it is under way, beside a
 // step still under way on its lane (LanedModel slow: decode_turn finishes only the front group a turn).
 void quit_beside_read_case(bool device) {
@@ -2316,6 +2335,8 @@ int main() {
     cancel_between_pieces_case(true);
     quit_beside_read_case(false);
     quit_beside_read_case(true);
+    gather_case(false);
+    gather_case(true);
     for (const bool d : {false, true}) window_where_case(d, false), window_where_case(d, true);
     cases(false);
     cases(true);

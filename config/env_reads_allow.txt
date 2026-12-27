@@ -900,6 +900,7 @@ models/qfn/qfn_host.cpp	SAGUARO_QFN_HOST
 models/qfn/qfn_host.cpp	SAGUARO_QFN_HOST_EXPERTS
 models/qfn/qfn_host_engine.cpp	SAGUARO_BATCH_GRAPH_LAYOUTS
 models/qfn/qfn_host_engine.cpp	SAGUARO_P2P_HANDOFF
+models/qfn/qfn_host_engine.cpp	SAGUARO_QFN_GIVE_WAY
 models/qfn/qfn_host_engine.cpp	SAGUARO_STAGE_SERVE
 models/qfn/qfn_kv_room.cpp	SAGUARO_KV_GROW_FLOOR
 models/qfn/qfn_kv_room.cpp	SAGUARO_KV_GROW_STEP

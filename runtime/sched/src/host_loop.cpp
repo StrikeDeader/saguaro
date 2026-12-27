@@ -449,11 +449,20 @@ void HostLoop::drain() {
         if (m.file.empty()) store_.send_out(m.tokens, m.id);
         else if (!store_.adopt(m.file, err)) std::fprintf(stderr, "[host] take in: %s\n", err.c_str());
     }
-    for (Submit& s : subs) {
-        // the placement answer at intake (LIFE-I6): the continuation match as it stands now
-        const conv::Match mt = store_.match(s.prompt, s.hint, s.img_keys);
-        ev_.placed(s.slot, mt.mode, mt.rec ? conv::tier_name(mt.rec->tier) : "none", s.hint);
-        queue_.push_back(Pending{std::move(s), Clock::now()});
+    while (!subs.empty()) {
+        for (Submit& s : subs) {
+            // the placement answer at intake (LIFE-I6): the continuation match as it stands now
+            const conv::Match mt = store_.match(s.prompt, s.hint, s.img_keys);
+            ev_.placed(s.slot, mt.mode, mt.rec ? conv::tier_name(mt.rec->tier) : "none", s.hint);
+            queue_.push_back(Pending{std::move(s), Clock::now()});
+        }
+        subs.clear();
+        if (cfg_.gather_ms <= 0 || quitting) break;
+        std::unique_lock lk(mu_);   // (chats that start together are read together)
+        if (cv_.wait_for(lk, std::chrono::duration<double, std::milli>(cfg_.gather_ms), [&] { return !in_submit_.empty() || quit_; }) && in_moves_.empty()) {
+            subs.swap(in_submit_);
+            news_.store(false, std::memory_order_release);
+        }
     }
     // a bstop ends the slot's request that arrived BEFORE it: a late bstop for a finished request must not end the
     // next request the same handle carries (the wire reuses a handle once its bdone is out)
