@@ -6,7 +6,9 @@
 #include "glimmer/kernels/glm_read_split.hpp"
 #include "saguaro/kernels/glimmer_splitk.hpp"
 
+#if !defined(_WIN32)   // (CMake does not build this test there)
 #include <ucontext.h>
+#endif
 
 #include <algorithm>
 #include <cmath>

@@ -80,8 +80,8 @@ MANIFEST: list[tuple[str, str, str]] = [
     ("R34", "run_head", "lam"),
     ("R35", "plan_lend", "lam"),
     ("R36", "kvg_ensure", "lam"),
-    ("R37", "decide_split_ring", "lam"),
-    ("R38", "init_prompt_paths", "lam"),
+    ("R37", "PromptPath::decide_split_ring", "func"),
+    ("R38", "PromptPath::init_prompt_paths", "func"),
     ("R39", "ram_upload", "lam"),
     ("R40", "pl_prepare", "lam"),
     ("R41", "session_identity", "lam"),
@@ -261,6 +261,9 @@ MOVED: dict[str, str] = {
     "R10": "engines/qfn/src/program/load_helpers.cpp",   # usage
     "R15": "engines/qfn/src/program/load_helpers.cpp",   # drive_pool
     "R14": "models/qfn/qfn_engine.hpp",   # Drive
+    "R06": "models/qfn/qfn_tier.cpp",     # pin_blobs
+    "R37": "models/qfn/qfn_prompt.cpp",   # decide_split_ring
+    "R38": "models/qfn/qfn_prompt.cpp",   # init_prompt_paths
     "R17": "models/qfn/qfn_engine.hpp",   # GpuStage
     "R90": "models/qfn/qfn_engine.hpp",   # HostReliefScope
     "R29": "models/qfn/qfn_engine.cpp",   # load_stage_weights

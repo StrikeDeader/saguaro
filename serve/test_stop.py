@@ -32,6 +32,9 @@ try:
     FAKE_ENGINE = True
 except ImportError:
     FAKE_ENGINE = False
+
+# (these start stub engines: a hold on this machine's cards is not theirs - tools/card_hold.py)
+os.environ["SAGUARO_HOLD_DIR"] = os.path.join(tempfile.gettempdir(), f"no-holds-{os.getpid()}")
 WIN = os.name == "nt"
 
 

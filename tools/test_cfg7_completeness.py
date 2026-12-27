@@ -320,11 +320,22 @@ KEY_PINS = {
         "family": X(IDENTITY),
         "layout": X(DESC),
         "mmproj": X(DESC),                    #  (the vision tower's file; absent: no pictures)
+        "picture_limits": X(DESC),            #  (written by serve/qfn_host.py: the size the server resizes to)
         "numa": X(DESC),
         "p2p": X(DESC),
         "pack": X(DESC),
         "mtp_pack": X(DESC),
         "vision_exe": X(VISION_EXE),         #  (gl-pictures-141: Glimmer's tower drives the external vision program)
+    },
+    "serve/qfn_host.py": {                    # (a saguaro-qfn config read for the model host: the same keys)
+        "env": X(ENV_MECH),
+        "exe": X(VISION_EXE),
+        "gpu": K("gpus"),
+        "host_exe": X(VISION_EXE),
+        "model_name": X(IDENTITY),
+        "parallel": K("parallel"),
+        "settings": X(DESC),                  #  (the engine's settings block, passed on)
+        "vision": K("vision"),
     },
     "serve/qfn_engine.py": {
         "arch": X(DESC),
@@ -375,6 +386,7 @@ KEY_PINS = {
         "live_prices": K("live_prices"),
     },
     "serve/server.py": {
+        "host_notes": X(DESC),                #  (serve/qfn_host.py's own lines, printed at the start)
         "aliases": K("aliases"),
         "allow": K("allow"),
         "api_key": K("api_key"),

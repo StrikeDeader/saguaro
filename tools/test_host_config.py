@@ -9,6 +9,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import textwrap
 from types import SimpleNamespace
 import unittest
@@ -20,6 +21,9 @@ sys.path.insert(0, str(ROOT / "tools"))
 from tools import test_host_start as HS
 import saguaro as maya
 from serve import admin, host_copies, model_host, models
+
+# (these start stub engines: a hold on this machine's cards is not theirs - tools/card_hold.py)
+os.environ["SAGUARO_HOLD_DIR"] = os.path.join(tempfile.gettempdir(), f"no-holds-{os.getpid()}")
 
 BOTH = ("glimmer", "nemochonk")
 DRAFTER = {"glimmer": ("dflash2", 15), "nemochonk": ("mtp", 3)}
