@@ -61,6 +61,14 @@ Before the load, `tier_need()` says what will be taken, and the family writes it
 
 A family without the host's grant uses `expert_ram_budget()`. The store gives way through `RamEvictable`.
 
+The grant is a share of the machine's RAM; what is free at the load may be less. `Model::BindInput::ram` (`mem::HostBook`,
+null from callers without one) carries the host's `Ledger`, the RAM free now (within the cgroup, less the planner's
+reserve) and what the conversations were promised and do not hold yet. A family gives the first two to `OsHostMem` and
+loads `expert_ram_budget(grant, book.expert_room(), 0, 0, need)`. Free RAM is read on Linux only; elsewhere the grant alone holds.
+
+After a give-way the family calls `RamRefill`: `giving()` before the give, `quiet(held, book.expert_room())` at the host's
+quiet point. It reads in again on its own thread, 10 s after the last give, 4 GiB every 10 s, never past the load's size.
+
 ## Threads and order
 
 - `find`/`begin` take no lock a give-way holds while it waits. A give-way hides experts first, waits for the readers
@@ -68,7 +76,9 @@ A family without the host's grant uses `expert_ram_budget()`. The store gives wa
   frees them first, and a `take_back` before that serves the experts again without a read (QFN's fix a2cbe24f10).
 - A copy that has landed must not hold off a give-way: give `RamEvictable` a `settle` that calls `UploadRing::settle`.
 - `give_way`, `take_back` and `replace` may run beside each other and beside readers. `take_back` and a `replace`
-  without `src` read the drive: never on the step's thread.
+  without `src` read the drive: never on the step's thread. An expert a swap is bringing in is left alone by a
+  `take_back` until the swap ends.
+- A store has a fence of its own; `global()` is the QFN engine's. Marks on either never touch the other.
 - `stop()` ends waits and queued reads; a Batch already handed out stays good. Release every Batch, the ones in an
   UploadRing too, before the source is destroyed.
 - One step: `plan_layer`, then the card's hits, then `StreamRing`/staging copies for `upload`, `begin` for `cpu`, the
