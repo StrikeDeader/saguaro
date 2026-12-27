@@ -149,7 +149,7 @@ option(MAYA_BUILD_TESTS "Build the test suite" ${_maya_tests_default})
 # The engines moved onto the model host (app/model_host/families.hpp has a row for each; docs/design/<NAME>-ON-HOST.md):
 # -DSAGUARO_HOST_<NAME>=ON registers the family in saguaro-model and links its engine (a GPU build; a CPU build declares
 # and plans it). OFF: saguaro-model does not know the family, its own program serves it.
-set(SAGUARO_HOST_FAMILIES ik2 ling)
+set(SAGUARO_HOST_FAMILIES ik2 ling ds4)
 foreach(_f IN LISTS SAGUARO_HOST_FAMILIES)
   string(TOUPPER ${_f} _F)
   option(SAGUARO_HOST_${_F} "saguaro-model carries the ${_f} family and its engine (not measured on a card yet)" OFF)
@@ -1586,7 +1586,7 @@ int main() {
     add_executable(maya-ds4 src/ds4/ds4_main.cpp src/ds4/ds4_model.cu src/ds4/ds4_kernels.cu src/ds4/ds4_vision.cu
                               src/ds4/ds4_gguf.cu src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp
                               src/ds4/ds4_lt.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_packinfo.cpp
-                              src/ds4/ds4_arch_defaults.cpp
+                              src/ds4/ds4_arch_defaults.cpp src/ds4/ds4_module_warm.cpp src/ds4/ds4_startup.cpp
                               # (fix pass 3, the review's item 5: the elastic pool's VMM calls are the runtime's -
                               # the pool holds a saguaro::mem::Backend* and calls the family (MANAGER RULING 12-21
                               # Q3); CudaBackend's implementation (the one source of the CUDA driver-entry and the
@@ -1633,10 +1633,9 @@ int main() {
     target_include_directories(maya-ds4 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
     target_link_libraries(maya-ds4 PRIVATE maya_kernels maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target}
                           ${_maya_gpu_blas_target})
-    # PLAN-p7-ds4-port-1 unit 1: the DS4 family's Model (models/ds4/ds4_runtime.cpp) and its
-    # registration (models/ds4/register.cpp) compile into the engine binary - the registrar runs at
-    # start, nothing in the engine path calls it yet (the old path stays the default until units 2-3
-    # and the card gates; the plan's "behind the existing engine path")
+    # the DS4 family's Model on the model host (models/ds4/ds4_runtime.cpp), built with the engine it wraps; this
+    # program's own path never calls it (SAGUARO_HOST_DS4=ON links these objects into saguaro-model)
+    set_source_files_properties(models/ds4/register.cpp PROPERTIES COMPILE_DEFINITIONS SAGUARO_HOST_DS4=1)
     target_sources(maya-ds4 PRIVATE models/ds4/ds4_runtime.cpp models/ds4/register.cpp)
     if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)   # (the prompt path's dense GEMMs: ds4_lt.cu)
       set_source_files_properties(src/ds4/ds4_lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
@@ -3844,6 +3843,12 @@ foreach(_f IN LISTS SAGUARO_HOST_FAMILIES)
     target_compile_definitions(saguaro-model PRIVATE SAGUARO_HOST_${_F}=1)
   endif()
 endforeach()
+# DeepSeek-V4.1's engine (docs/design/DS4-ON-HOST.md) is maya-ds4's own objects but its main
+if(SAGUARO_HOST_DS4 AND TARGET maya-ds4)
+  target_sources(saguaro-model PRIVATE
+                 $<FILTER:$<TARGET_OBJECTS:maya-ds4>,EXCLUDE,ds4_main|backend_cuda|device_arena_backend>)
+  target_link_libraries(saguaro-model PRIVATE maya_kernels maya_kernels_cpu maya_spec ${_maya_gpu_blas_target})
+endif()
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   # (PLAN-rt-device-arena item 3: the DeviceArena's backends - the CUDA VMM ops and the HIP dynamic pool -
   # compile in every GPU build, so the HIP syntax check and the CUDA build see them; nothing calls them
@@ -3976,6 +3981,14 @@ if(MAYA_BUILD_TESTS)
       target_link_libraries(saguaro-model-fake PRIVATE ${_f}_model)
       target_compile_definitions(saguaro-model-fake PRIVATE SAGUARO_HOST_${_F}=1)
     endforeach()
+    # DeepSeek-V4.1's plan on a fake 24 GiB card, from a made-up pack ds4_pack_test writes
+    add_test(NAME ds4_pack_write COMMAND ds4_pack_test --write ${PROJECT_BINARY_DIR}/ds4-fixtures/Made-Up/maya-ds4)
+    set_tests_properties(ds4_pack_write PROPERTIES FIXTURES_SETUP ds4_fixtures LABELS host)
+    add_test(NAME ds4_host_plan COMMAND saguaro-model-fake --plan --family ds4 --pack
+             ${PROJECT_BINARY_DIR}/ds4-fixtures/Made-Up/maya-ds4 --devices 0 --max-context 1048576 --parallel 2)
+    set_tests_properties(ds4_host_plan PROPERTIES FIXTURES_REQUIRED ds4_fixtures LABELS host
+                         ENVIRONMENT "MODEL_HOST_TEST_FAKE_CARDS=1;MODEL_HOST_TEST_FAKE_MIB=24576"
+                         PASS_REGULAR_EXPRESSION "card 0: must")
   endif()
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)

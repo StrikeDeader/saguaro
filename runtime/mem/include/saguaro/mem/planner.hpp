@@ -245,11 +245,13 @@ inline void grant_expert_ram(PlanResult& r, const ModelDemand& demand, uint64_t 
     uint64_t room = sub_sat(r.host_capacity, kv);
     if (demand.expert_ram_pinned) room = std::min(room, sub_sat(r.host_pinned_capacity, r.kv_pinned));
     const uint64_t out = sub_sat(demand.expert_bytes, vram);
-    const uint64_t want = !out ? 0 : demand.expert_ram_whole ? demand.expert_ram_bytes : std::min(out, demand.expert_ram_bytes);
+    // (what is asked past the experts' own bytes is the store's overhead - spare slots, whole pages - taken with the first)
+    const uint64_t over = sub_sat(demand.expert_ram_bytes, demand.expert_bytes);
+    const uint64_t want = !out ? 0 : demand.expert_ram_whole ? demand.expert_ram_bytes : std::min(out + over, demand.expert_ram_bytes);
     r.expert_ram_asked = demand.expert_ram_bytes;
     r.expert_ram = std::min(want, room);
     // (a whole store cut short: in the worst case the part cut is all experts no card holds)
-    r.expert_ssd = demand.expert_ram_whole ? std::min(out, want - r.expert_ram) : out - r.expert_ram;
+    r.expert_ssd = std::min(out, want - r.expert_ram);
 }
 
 namespace planner_detail {

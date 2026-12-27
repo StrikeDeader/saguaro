@@ -8,6 +8,7 @@
 namespace saguaro::model {
 namespace ik2 { void register_ik2(); }
 namespace ling { void register_ling(); }
+namespace ds4 { void register_ds4(); }
 }  // namespace saguaro::model
 
 namespace saguaro::app {
@@ -24,6 +25,9 @@ inline constexpr HostedFamily kHostedFamilies[] = {
 #endif
 #if defined(SAGUARO_HOST_LING)
     {"ling", &model::ling::register_ling, {"bailingmoe3", nullptr}},
+#endif
+#if defined(SAGUARO_HOST_DS4)
+    {"ds4", &model::ds4::register_ds4, {nullptr, nullptr}},
 #endif
     {nullptr, nullptr, {nullptr, nullptr}},
 };
