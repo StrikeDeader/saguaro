@@ -2,6 +2,7 @@
 // plans; bind() refuses.
 #include "hy4/hy4_family.hpp"
 
+#include "hy4/hy4_run.hpp"
 #include "hy4/hy4_spec.hpp"
 
 #if defined(HY4_FAMILY_ENGINE)
@@ -22,9 +23,6 @@ struct Hy4Family::Impl {
     ::hy4::StateShape shape;
 #if defined(HY4_FAMILY_ENGINE)
     std::unique_ptr<::hy4::Model> engine;   // (null: not bound)
-
-    // tokens of one conversation at pos, the last one's logits into `logits` (null: nobody samples them)
-    Status run(const SeqView& row, std::span<const int32_t> ids, float* logits);
 #endif
 };
 
@@ -66,6 +64,7 @@ Status Hy4Family::bind(const BindInput&) {
         return Status::fail("hy4: one card on this path, " + std::to_string(x.cfg.devices.size()) + " named");
     if (x.cfg.draft > 0) return Status::fail("hy4: no drafter on this path yet (unit 6): --draft 0");
     if (!x.cfg.mmproj.empty()) return Status::fail("hy4: no pictures on this path yet (unit 7): leave --mmproj out");
+    if (std::string why; !env_fits(x.geo.pack.g, x.cfg.max_context, x.shape, why)) return Status::fail("hy4: " + why);
 #if !defined(HY4_FAMILY_ENGINE)
     return Status::fail("hy4: this build has no GPU engine for Hy4-Flash (a CUDA or HIP build with "
                         "-DSAGUARO_HOST_HY4=ON)");
@@ -107,7 +106,7 @@ Status Hy4Family::bind(const BindInput&) {
     if (s.row_b != x.shape.row_b || s.pool_b != x.shape.pool_b || s.ring != x.shape.ring || s.swa != x.shape.swa ||
         s.ix_dim != x.shape.ix_dim || s.kpool != x.shape.kpool)
         return Status::fail("hy4: the engine's rings hold " + std::to_string(s.ring) + " positions, the declared parts " +
-                            std::to_string(x.shape.ring) + " (is SAGUARO_HY4_RING_SLACK set?)");
+                            std::to_string(x.shape.ring));
     x.engine = std::move(e);
     std::fprintf(stderr, "hy4: on the model host (SAGUARO_HY4_HOST=1): one card, chats' memory with the host, %.0f%% of "
                  "the experts asked for on the card, %.2f GB kept for the chats, chunk %d\n", o.vram_experts * 100,
@@ -118,33 +117,6 @@ Status Hy4Family::bind(const BindInput&) {
 }
 
 #if defined(HY4_FAMILY_ENGINE)
-Status Hy4Family::Impl::run(const SeqView& row, std::span<const int32_t> ids, float* logits) {
-    if (row.kv.parts.size() != (size_t) kParts) return Status::fail("hy4: the call names no conversation memory");
-    const PartRegion &lat = row.kv.parts[kLatent].vram, &pool = row.kv.parts[kPool].vram;
-    const PartRegion &rings = row.kv.parts[kRings].vram, &tail = row.kv.parts[kTail].host;
-    const int64_t end = row.pos + (int64_t) ids.size();
-    if (lat.cells != pool.cells || end > lat.cells || rings.bytes < shape.rings_bytes() || tail.base == nullptr ||
-        tail.bytes < ::hy4::kStateTail * sizeof(int32_t))
-        return Status::fail("hy4: positions up to " + std::to_string(end) + " do not fit the conversation's memory (" +
-                            std::to_string(lat.cells) + " positions)");
-    int32_t* const t = (int32_t*) tail.base;
-    ::hy4::StateView v;
-    v.latent = (uint8_t*) lat.base;
-    v.pool = (uint8_t*) pool.base;
-    v.rings = (uint8_t*) rings.base;
-    v.tail = t;
-    v.cells = lat.cells;
-    std::string e;
-    if (!engine->bind_state(v, row.pos, e)) return Status::fail("hy4: " + e);
-    const bool ran = engine->forward(ids.data(), (int) ids.size(), row.pos, logits ? 1 : 0, logits, e);
-    std::string se;   // (also after a failure: the host may free the memory)
-    const bool settled = engine->settle(se);
-    if (!ran || !settled) return Status::fail("hy4: " + (ran ? se : e));
-    for (size_t i = ids.size() > (size_t) ::hy4::kStateTail ? ids.size() - ::hy4::kStateTail : 0; i < ids.size(); ++i)
-        t[(row.pos + (int64_t) i) % ::hy4::kStateTail] = ids[i];
-    return {};
-}
-
 static Status host_window(const sample::LogitsWindow& w, int rows, int64_t vocab) {
     if (w.where == sample::Where::kDevice) return Status::fail("hy4: a logits window on the card is unit 2: host memory");
     if (w.rows == nullptr || w.n_rows < rows || w.width < 1 || w.vocab != vocab)
@@ -165,7 +137,7 @@ Status Hy4Family::prefill(const SeqView& row, std::span<const int32_t> chunk, Re
         if (!s.ok) return s;
         out = const_cast<float*>(ctx.logits->cell_at(0, 0));
     }
-    return p_->run(row, chunk, out);
+    return run_row(*p_->engine, p_->shape, row, chunk, out);
 #else
     (void) row, (void) chunk, (void) ctx;
     return Status::fail("hy4: not bound");
@@ -181,7 +153,8 @@ Status Hy4Family::decode(const Step& step, StepOut& out) {
     if (!s.ok) return s;
     // (the rows one after the other: the same answers as alone, no gain from the company - unit 3)
     for (size_t r = 0; r < step.rows.size(); ++r) {
-        const Status rs = p_->run(step.rows[r], step.tokens.subspan(r, 1), const_cast<float*>(out.logits.cell_at((int) r, 0)));
+        const Status rs = run_row(*p_->engine, p_->shape, step.rows[r], step.tokens.subspan(r, 1),
+                                  const_cast<float*>(out.logits.cell_at((int) r, 0)));
         if (!rs.ok) return rs;
     }
     return {};

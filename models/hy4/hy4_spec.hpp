@@ -7,10 +7,12 @@
 #include "saguaro/model/model.hpp"
 
 #include "hy4_pack.hpp"
+#include "hy4_scratch.hpp"
 #include "hy4_state.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -96,6 +98,13 @@ inline bool read_gguf(const std::string& path, ::hy4::Pack& pk, std::string& err
     pk.kv["heads"] = list("attention.head_count", n_all, 0, 0, false);
     pk.kv["swa"] = list("attention.sliding_window_pattern", n_all, 0, 0, true);
     pk.kv["indexer"] = list("attention.indexer.types", n_all, 0, 1, true);
+    if (maya::MetaValue m; f.get_full(pre + "ple.layers", m) && !m.is_num() && !m.items.empty()) {
+        pk.eg.modules = (int) m.items.size();
+        pk.eg.vocab = (int) pk.num("n_vocab");
+        pk.eg.ngram = (int) num("ple.ngram_size", 0);
+        pk.eg.heads = (int) num("ple.heads_per_ngram", 0);
+        pk.eg.head_dim = (int) num("embedding_length_per_layer_input", 0);
+    }
     for (const maya::TensorInfo& t : f.tensors()) {
         ::hy4::Tensor x;
         x.name = t.name;
@@ -132,6 +141,26 @@ inline bool read_geometry(const std::string& pack, Geometry& out, std::string& e
         out.pack.dir = pack;
     }
     if (!out.pack.geo(err)) return false;
+    // the Engram's sizes (its tables stay unread): an n-gram longer than the tail part's 8 tokens cannot be served
+    bool engram = out.pack.eg.modules != 0;   // (the GGUF header's)
+    if (out.folder) {
+        std::ifstream f(::hy4::Pack::engram_path(pack), std::ios::binary);
+        engram = (bool) f;
+        if (f && !out.pack.engram_sizes(f, err)) return false;
+    }
+    if (engram) {
+        const ::hy4::Engram& e = out.pack.eg;
+        if (e.ngram < 2 || e.ngram > ::hy4::kStateTail) {
+            err = pack + ": the Engram looks up n-grams of " + std::to_string(e.ngram) + " tokens, a conversation keeps its last " +
+                  std::to_string(::hy4::kStateTail);
+            return false;
+        }
+        if (!out.pack.engram_runs(err)) return false;
+        if (e.vocab < 1 || e.modules < 1 || e.modules > out.pack.g.n_layer) {
+            err = pack + ": an Engram of " + std::to_string(e.modules) + " layers and " + std::to_string(e.vocab) + " tokens";
+            return false;
+        }
+    }
     // what the parts need beyond the engine's own checks: whole bytes a position in the pools
     if (((size_t) out.pack.g.ix_dim * 4) % (size_t) out.pack.g.ix_kpool != 0) {
         err = pack + ": indexer keys of " + std::to_string(out.pack.g.ix_dim) + " values over groups of " +
@@ -141,10 +170,15 @@ inline bool read_geometry(const std::string& pack, Geometry& out, std::string& e
     return true;
 }
 
+// The engine's context: whole groups of pooled positions (Impl::load's rounding).
+inline int64_t state_context(const ::hy4::Geo& g, int64_t max_context) {
+    const int64_t ctx = max_context > 0 && max_context < g.context ? max_context : g.context;
+    return (ctx + g.ix_kpool - 1) / g.ix_kpool * g.ix_kpool;
+}
+
 // The state's shape at a context: F16 rows and F32 pools (Options::kv 0).
 inline ::hy4::StateShape state_shape(const ::hy4::Geo& g, int64_t max_context) {
-    int64_t ctx = max_context > 0 && max_context < g.context ? max_context : g.context;
-    ctx = (ctx + g.ix_kpool - 1) / g.ix_kpool * g.ix_kpool;   // (Impl::load's rounding)
+    const int64_t ctx = state_context(g, max_context);
     ::hy4::StateShape s;
     s.row_b = (size_t) g.kv_row() * 2;
     s.pool_b = 4;
@@ -221,18 +255,52 @@ inline Weights weights(const ::hy4::Pack& pk) {
     return w;
 }
 
-// The step's buffers on the card: an ESTIMATE of hy4_model.cu's scratch_bytes() from its largest terms (the engine makes
-// its own exact plan at the load and refuses what does not fit).
-inline uint64_t work_estimate(const ::hy4::Geo& g, int64_t ctx) {
-    const uint64_t T = kChunk, E = (uint64_t) g.n_embd, hc = (uint64_t) g.hc, H = 64, W = 16, sub = 64;
-    const uint64_t ff = (uint64_t) g.n_ff, ffe = (uint64_t) g.n_ff_exp, lat = (uint64_t) g.n_lat;
-    const uint64_t kr = (uint64_t) g.kv_row(), v = (uint64_t) g.v_mla;
-    uint64_t f = T * hc * E + (T * (hc + 1) + 10 * T) * E + T * H * ((uint64_t) g.k_mla + kr + (uint64_t) g.kv_lora + 2 * v);
-    f += std::max(3 * T * ff, 3 * T * ffe) + 20 * T * lat + T * ((uint64_t) g.n_expert + 32) + 2 * W * (uint64_t) g.n_vocab;
-    f += sub * (uint64_t) (ctx / std::max(1, g.ix_kpool) + 1) + 32 * W * (ffe + lat);
-    const uint64_t f16 = T * std::max({H * v, ff, H * (uint64_t) g.kv_lora, E}) + (32u << 20) + 16 * T * ffe;
-    const uint64_t att = sub * H * ((uint64_t) g.n_swa + sub + 8);
-    return f * 4 + f16 * 2 + att * 6 + (160ull << 20);   // (the engine's own 96 MiB, and 64 beside the head)
+// The largest routed expert as the engine's plan counts it.
+inline uint64_t largest_expert(const Weights& w) {
+    uint64_t b = 0;
+    for (const ExpertGroup& e : w.experts) b = std::max(b, e.bytes_per_expert);
+    return b;
+}
+
+// The card's buffers beside the weights: the engine's own sum for the step's (hy4_scratch.hpp), what the first request
+// still allocates, and a prompt's staging slots for the experts that are not on the card.  The dense prompt span at its
+// base, or at the one HY4_DENSE_MAX names: the engine takes a longer one by itself only from room its plan leaves over.
+inline uint64_t work_bytes(const ::hy4::Pack& pk, const Weights& w, int64_t max_context) {
+    auto num = [](const char* name) {
+        const char* v = std::getenv(name);
+        return v ? std::atoi(v) : 0;
+    };
+    ::hy4::ScratchIn in;
+    in.T = (size_t) kChunk;
+    const int sub = num("SAGUARO_HY4_ATTN_SUB");
+    in.A = sub > 0 && sub < kChunk ? (size_t) sub : in.T;
+    in.max_ctx = state_context(pk.g, max_context);
+    in.dense_max = (size_t) std::max(::hy4::kScrDenseBase, std::min(::hy4::kScrDenseTop, num("SAGUARO_HY4_DENSE_MAX")) / 8 * 8);
+    in.lat16 = num("SAGUARO_HY4_LAT16") != 0;
+#if defined(MAYA_USE_HIP)
+    constexpr bool hip = true;
+#else
+    constexpr bool hip = false;
+#endif
+    return ::hy4::scratch_bytes(pk.g, pk.eg, in) + ::hy4::first_use_bytes(in.T, hip) + largest_expert(w) * ::hy4::kScrStage;
+}
+
+// The environment's switches that would make the engine other than declared: said before the load, not after it.
+inline bool env_fits(const ::hy4::Geo& g, int64_t max_context, const ::hy4::StateShape& s, std::string& err) {
+    if (const char* e = std::getenv("SAGUARO_HY4_RING_SLACK"); e && *e) {
+        const int64_t ring = ::hy4::state_ring(state_context(g, max_context), g.n_swa, std::max(0, std::atoi(e)), kChunk);
+        if (ring != s.ring) {
+            err = std::string("SAGUARO_HY4_RING_SLACK=") + e + " makes rings of " + std::to_string(ring) +
+                  " positions, the conversations' have " + std::to_string(s.ring) + ": unset it on this path";
+            return false;
+        }
+    }
+    if (const char* e = std::getenv("SAGUARO_HY4_PSTREAM"); e && std::atoi(e) != 0) {
+        err = "SAGUARO_HY4_PSTREAM keeps pinned copies of the experts in RAM that the host's plan does not count: "
+              "unset it on this path";
+        return false;
+    }
+    return true;
 }
 
 inline int64_t answer_reserve_cells() {
@@ -262,8 +330,7 @@ inline ModelSpec describe(const Geometry& geo, const ModelConfig& cfg) {
     const int dev = cfg.devices.empty() ? 0 : cfg.devices.front();
     s.state = state_parts(g, shape, dev);
     Weights w = weights(geo.pack);
-    const int64_t ctx = cfg.max_context > 0 ? std::min<int64_t>(cfg.max_context, g.context) : g.context;
-    const uint64_t work = work_estimate(g, ctx);
+    const uint64_t work = work_bytes(geo.pack, w, cfg.max_context);
     s.scratch = [work](const StepShape&) { return work; };
     Placement p;
     if (cfg.devices.size() > 1) {
@@ -278,6 +345,7 @@ inline ModelSpec describe(const Geometry& geo, const ModelConfig& cfg) {
         d.layers = {0, g.n_layer};
         d.weight_bytes = w.must_bytes;
         d.work_bytes = work;
+        d.host_bytes = ::hy4::pinned_bytes(g, geo.pack.eg, (size_t) kChunk, largest_expert(w), geo.pack.has("engram_scales"));
         // the engine keeps the same share of every layer's experts, so a slot is the average expert
         d.cache_slots = w.slots;
         d.cache_slot_bytes = w.slots ? (w.expert_bytes + (uint64_t) w.slots - 1) / (uint64_t) w.slots : 0;

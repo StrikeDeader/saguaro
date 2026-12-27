@@ -142,6 +142,7 @@ inline size_t dense_bytes(size_t sub, size_t H, size_t n_swa, size_t chunk, size
 /// The gathering kernel's workspace, in floats (the kernels' constants, held equal in hy4_kernels.cu)
 inline constexpr size_t kScrWin = 16;                     // kMaxWin
 inline constexpr size_t kScrKC = 128, kScrKCmin = 32;     // attn_kernel's keys a chunk
+inline constexpr size_t kScrHcBlocks = 24, kScrHcM = 16;  // the hyper-connections' sums a token (hy4_scratch.hpp's first_use_bytes)
 inline size_t attn_ws_values(size_t T, size_t H, size_t kv_lora, size_t max_keys) {
     // (the larger of the two chunkings: T tokens at kKC, or the few-token calls' kKCmin)
     return std::max(T * H * ((max_keys + kScrKC - 1) / kScrKC), kScrWin * H * ((max_keys + kScrKCmin - 1) / kScrKCmin)) *

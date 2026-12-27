@@ -854,6 +854,7 @@ unsigned* hc_cnt_buf(int T) {
     }
     return b.first;
 }
+static_assert(kScrHcBlocks == (size_t) kHcBlocks && kScrHcM == (size_t) kMaxM);
 // hc_part's sums (kHcBlocks x (kMaxM + 1) floats a token), a buffer a device, grown as needed
 float* hc_part_buf(int T) {
     int dev = 0;

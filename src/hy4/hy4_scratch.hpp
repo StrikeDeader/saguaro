@@ -56,4 +56,26 @@ inline size_t scratch_bytes(const Geo& g, const Engram& eg, const ScratchIn& in)
     return f * 4 + f16 * 2 + ints * 4 + att * 6 + kScrSub * in.dense_max * 4 + deq * g.kv_row() * 2 + (96u << 20);
 }
 
+// What a load without a warm-up still allocates on the card at its first request: the light sets' rows (ds4_iq.cu
+// light_buf: 512 experts x 16 rows of 8192 int8 and their float twins, for the one stream that runs sets), the
+// hyper-connections' sums (hy4_kernels.cu hc_part_buf, hc_wsum_buf, hc_cnt_buf, rms_wsum_buf), the staging's second map.
+// AMD: the engine's own charge there (plan()'s hip_later).  cuBLAS's workspace is not measured: Options::reserve_gb's.
+inline constexpr size_t kScrLight = 512u * 16u * 8192u + 512u * 16u * 1024u;
+inline size_t first_use_bytes(size_t T, bool hip) {
+    if (hip) return 2 * kScrLight + (320u << 20);
+    const size_t R = std::max<size_t>(T, 1024);
+    return kScrLight + (T * kScrHcBlocks * (kScrHcM + 1) + 16 * R + R + 256) * 4 + (64u << 10);
+}
+
+// The pinned host memory of a load on one GPU: the Engram's gather, the CPU lane's hand-off, the streamed experts'
+// bounce (kStage blobs), as Impl::load and Impl::stream_two allocate them.
+inline constexpr size_t kScrStage = 128;   // Impl::kStage
+inline size_t pinned_bytes(const Geo& g, const Engram& eg, size_t T, size_t blob, bool eg_scales) {
+    const size_t mods = (size_t) std::max(1, eg.modules), cols = (size_t) std::max(1, eg.cols());
+    size_t b = 4 * T * g.hc * g.n_embd + mods * T * cols * std::max(1, eg.head_dim) + 4 * T + 3 * 4 * T;   // (h_x, h_eg, h_valid, h_pos)
+    if (eg_scales) b += 4 * mods * T * cols;                                             // (h_egs)
+    b += 2 * 4 * T * 16 + 2 * 4 * T * g.n_lat + blob * kScrStage + 2 * 4 * g.n_expert;   // (h_ids, h_w, h_lat, h_cpu, h_stage, the maps)
+    return b;
+}
+
 }  // namespace hy4

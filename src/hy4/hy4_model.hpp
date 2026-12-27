@@ -86,6 +86,18 @@ struct Options {
                                   // drafter, no KV streaming, no restore points; no warm-up: there is nothing to run on)
 };
 
+/// Options::external_state: what of the options the declared parts do not describe (null: nothing).  The model host's
+/// adapter sets exactly these (models/hy4/hy4_family.cpp)
+inline const char* external_refusal(const Options& o) {
+    if (o.gpus.size() != 1 || o.tp != 0 || !o.layer_split.empty()) return "one GPU, no split";
+    if (o.mtp || o.dfly2) return "no drafter";
+    if (o.kv != 0) return "F16 rows";
+    if (o.kv_streaming != 0 || o.kv_resident != 0 || o.kv_spill != 0) return "no KV streaming";
+    if (o.snap_every > 0) return "no restore points";
+    if (o.vision) return "no pictures";
+    return nullptr;
+}
+
 /// --drafting auto / on: the drafting a PC measured once is remembered by draft_file() in the line draft_key() names -
 /// this PC (CPU, RAM, the lane's threads and kernels), its GPUs and driver, the model's pack and the start's options
 /// that shape the plan (context, chunk, experts, VRAM kept free, layout, cache, pictures, HY4_HOT).  The file:
