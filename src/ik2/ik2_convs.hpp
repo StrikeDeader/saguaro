@@ -649,15 +649,20 @@ private:
         //  save fit: once landed, their .tmp bytes (now unremovable, in the plan's `kept`) become removable files and
         //  their rest is no longer asked; this save's own need must then fit under the cap beside what still stays.
         //  No drain here: a caller may hold a reference into `parked`)
+        //  A write may land between the plan and this look: its .tmp is gone and measures 0 here, while the plan
+        //  counted its bytes as unremovable - `landed`: that plan is out of date, so plan again whatever it said
         uint64_t tmp_on = 0;
-        bool any = false;
+        bool any = false, landed = false;
         for (const Conv& w : parked)
             if (w.writing && &w != &cv) {
                 any = true;
-                tmp_on += folder_.bytes_of(conv_path(o_.dir, w.hist) + ".tmp");
+                const std::string path = conv_path(o_.dir, w.hist);
+                std::error_code ec;
+                if (std::filesystem::exists(path + ".tmp", ec)) tmp_on += folder_.bytes_of(path + ".tmp");
+                else if (std::filesystem::exists(path, ec)) landed = true;
             }
         const uint64_t kept_after = p.kept >= tmp_on ? p.kept - tmp_on : 0;
-        const bool can_help = any && need <= p.cap && kept_after <= p.cap - need;
+        const bool can_help = any && need <= p.cap && (landed || kept_after <= p.cap - need);
         bool waited = false;
         if (bgw_ && can_help)
             for (const Conv& w : parked)

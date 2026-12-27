@@ -336,6 +336,44 @@ int main() {
         assert(wd.first >= 1);
     }
 
+    // 9b. a write that lands between the plan and the look at its .tmp: the plan counted the .tmp as unremovable, the
+    //    look finds it gone.  The size seam forces that order - the plan's measure of the .tmp returns only once the
+    //    file has its final name - and the second conversation must still be saved
+    {
+        const fs::path d9 = dir / "cap-landed";
+        fs::create_directories(d9);
+        Lines lines;
+        ConvOpts o = opts_for(d9.string());
+        o.keep_free = 0;
+        o.slot_cap = (uint64_t) 96 << 20;   // (one 64 MB file fits, two do not)
+        int looks = 0, held = 0;            // (the serve thread's only)
+        o.stat_bytes = [&](const std::string& f) {
+            std::error_code ec;
+            const auto n = fs::file_size(f, ec);
+            const uint64_t size = ec ? (uint64_t) 0 : (uint64_t) n;
+            if (!ec && fs::path(f).extension() == ".tmp" && ++looks == 2)   // (1: in_flight_rest; 2: the folder's use)
+                held += within(20.0, [&] { return !fs::exists(f); });
+            return size;
+        };
+        Table tbl(o, [&lines](const std::string& s) { lines(s); });
+        auto big = [](std::vector<int> h, uint64_t used) {
+            Conv cv = make_conv(std::move(h), used);
+            cv.payload->fk.assign(1, std::vector<uint8_t>((size_t) 32 << 20, 1));
+            cv.payload->fv.assign(1, std::vector<uint8_t>((size_t) 32 << 20, 2));
+            return cv;
+        };
+        Conv second = big({310, 311, 312}, 2);   // (made before the first write starts: 64 MB take as long as the write)
+        tbl.parked.push_back(big({300, 301, 302}, 1));
+        tbl.trim_parked();
+        const std::string first = ik2::convs::conv_path(o.dir, {300, 301, 302});
+        assert(within(20.0, [&] { return fs::exists(first + ".tmp") || fs::exists(first); }));
+        tbl.parked.push_back(std::move(second));
+        tbl.save_all(std::chrono::steady_clock::now() + std::chrono::seconds(30));
+        std::printf("ik2_convs_test: a write landed under the plan: %s\n", held ? "yes" : "no (it was done before)");
+        assert(!lines.has("not saved"));
+        assert(fs::exists(ik2::convs::conv_path(o.dir, {310, 311, 312})));
+    }
+
     // 10. kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): evict_for - the RAM a growing
     //    conversation's K/V asks of the parked conversations.  The least recent payload leaves first; one
     //    whose file is whole keeps its head (the payload's bytes back, the file stands); one worth saving
