@@ -721,6 +721,26 @@ def btrace(*a):
         print("[batch-trace]", threading.get_ident() % 10000, *a, file=sys.stderr, flush=True)
 
 EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default --eos-ids
+
+
+def _eos_ids_from_args(args: list) -> set | None:
+    """The --eos-ids the engine is started with (glimmer-video-bounds-144 item 4: the driver's stop check must
+    name the engine's own stops, not only the defaults), as the engine parses it (its parse_i64_list: ids
+    separated by commas or spaces).  None when the run names none - or names one the engine would refuse at
+    its start (then the engine never comes up, and the driver keeps its defaults)."""
+    for i, a in enumerate(args):
+        if a == "--eos-ids" and i + 1 < len(args):
+            out = set()
+            for tok in args[i + 1].replace(",", " ").split():
+                try:
+                    v = int(tok)
+                except ValueError:
+                    return None
+                if v < 0:
+                    return None
+                out.add(v)
+            return out or None
+    return None
 # a batch slot's own lines, routed to its queue: its tokens and end, and (SAGUARO_SLOT_ADMIT) its admission's read
 # progress (BRP), its start or not (BRA <slot> <1|0>) and a refusal (BRE); plus the P3 interim pause/wait lines
 # (ARCH 1.2, PLAN-p3-line-protocol item 5): BPAUSE/BRESUME/BWAIT are slot lines too - the pump records and logs
@@ -1208,6 +1228,9 @@ class StrataEngine:
         self.proc, self.pump, self.err_pump, self.log = None, None, None, None
         self.ended, self.unloaded = True, True
         self.max_context = int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096
+        # (glimmer-video-bounds-144 item 4: the engine's own stops when the run names them - the driver's
+        #  "the answer ended by itself" check below reads this, not the hard-coded default pair)
+        self.eos_ids = _eos_ids_from_args(args) or set(EOS_IDS)
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.ready_words: tuple = ()     # READY's capability words (stop, pause, keepread), whatever the engine says
         self.last = {}
@@ -3234,7 +3257,7 @@ class StrataEngine:
                 slot, sq = live["slot"], live.get("q")     # the engine placed this request (BPLACE claimed the slot) but _control had
                 #  not returned yet: the consumer left mid-admission.  The claim must be given back below.
             bdone_in = False
-            if phase == "slot" and slot is not None and out and out[-1] in EOS_IDS and self.gen == born:
+            if phase == "slot" and slot is not None and out and out[-1] in self.eos_ids and self.gen == born:
                 bd = self._bdone_after_eos(slot, q=sq)            # (#1869) the slot's figures, not the admission's
                 if bd is not None:
                     self._apply_bdone(bd.split())
