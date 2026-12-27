@@ -323,6 +323,7 @@ void ReadPath::run_rows() {
 
 Status ReadPath::ran(const RowRun& r, int64_t from) {
     if (!r.err.empty()) return Status::fail("qfn: " + r.err);
+    if (!r.held.empty() && from + r.done == 0) return Status::fail("qfn: " + r.held);   // (nothing of the read ran)
     Status s;
     if (r.done < r.n) s.stopped = true, s.done = from + r.done;
     return s;

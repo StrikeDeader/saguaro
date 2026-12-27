@@ -59,6 +59,7 @@ struct RowRun {
     std::function<bool(int64_t at, int n, std::string&)> landed;   // cells [at, at + n) stand: before the next window lands
     int64_t fed = 0, done = 0;
     std::string err;
+    std::string held;   // no memory for its next window, nothing of which ran: `done` stands, the rest can be asked for again
 };
 
 class StateBinding {

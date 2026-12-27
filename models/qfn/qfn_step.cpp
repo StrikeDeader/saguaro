@@ -1,9 +1,8 @@
 // models/qfn/qfn_step.cpp - see qfn_step.hpp.  pump(), the commits and the doorbell thread are generate.cpp's (pump,
 // pm_verdict, adm_run's Bells).
-#include "saguaro_qfn/core/host_grow_room.hpp"
 #include "saguaro_qfn/core/mem_route.hpp"
+#include "qfn_faults.hpp"
 #include "qfn_step.hpp"
-#include "card_room.hpp"
 
 #include "saguaro_qfn/core/on_device.hpp"
 #include "saguaro_qfn/platform/aux_cpus.hpp"
@@ -208,7 +207,7 @@ bool StepPipe::rows_landed() {
     if (runs_on_ > 0) return false;
     const bool stopped = runs_stop_ != nullptr && runs_stop_->load(std::memory_order_acquire);
     for (const RowRun& r : runs_)
-        if (r.err.empty() && r.fed < r.n && !stopped) return false;
+        if (r.err.empty() && r.held.empty() && r.fed < r.n && !stopped) return false;
     runs_ = {};
     if (windows_.empty() && !told_quiet_) {
         told_quiet_ = true;
@@ -221,14 +220,14 @@ bool StepPipe::rows_landed() {
 void StepPipe::feed_runs() {
     while (!runs_.empty() && runs_on_ < lanes() && !(runs_stop_ != nullptr && runs_stop_->load(std::memory_order_acquire))) {
         int64_t left = 0;
-        for (const RowRun& r : runs_) left += r.err.empty() ? r.n - r.fed : 0;
+        for (const RowRun& r : runs_) left += r.err.empty() && r.held.empty() ? r.n - r.fed : 0;
         if (left <= 0) return;
         auto w = std::make_unique<Window>();
         w->lane = -1;
         w->hbase = (lanes() * lane_windows_ + runs_seq_++ % lanes()) * kRows;
         for (size_t i = 0; i < runs_.size(); ++i) {
             RowRun& r = runs_[i];
-            if (!r.err.empty()) continue;
+            if (!r.err.empty() || !r.held.empty()) continue;
             for (; r.fed < r.n && w->S < kRows; ++r.fed, ++w->S) {
                 w->rows[w->S] = r.row.seat;
                 w->tok[w->S] = r.tokens[r.fed];
@@ -294,8 +293,7 @@ bool StepPipe::launch(Window& w) {
         }
     }
     if (!v.batch_launch_rows(w.rows, w.S, w.hbase, w.tok, w.pos, w.drafts, err)) {
-        const bool begun = err.find("batch launch: ") != std::string::npos;   // (a part of it may run)
-        if (w.lane >= 0 && !begun && no_memory(err)) {
+        if (refused_for_memory(err)) {
             refuse(w, err);
             return true;
         }
@@ -412,13 +410,29 @@ bool StepPipe::land(Window& w, std::string& err) {
     return ok;
 }
 
-// No memory for this window on its stage (nothing of it launched there): its step ends with the reason
-// (finish() gives the stages before it their commits), the others go on.
+// No memory for this window on its stage (nothing of it launched there): its step (finish() gives the stages before it
+// their commits) or its prompts end with the reason, the others go on.
 void StepPipe::refuse(Window& w, const std::string& why) {
-    std::fprintf(stderr, "[host] qfn: %s; the step that needed it ends, the others go on\n", why.c_str());
-    Lane& l = lanes_[(size_t) w.lane];
-    if (l.err.empty()) l.err = why;
-    --l.left;
+    std::fprintf(stderr, "[host] qfn: %s; the %s, the others go on\n", why.c_str(),
+                 w.lane >= 0 ? "step that needed it ends" : w.stage == 0 ? "prompt that needed it stands" : "prompt that needed it ends");
+    if (w.lane < 0) {
+        // (on the first stage nothing of it ran, nor of what follows it: these prompts wait or go on later)
+        std::vector<Window*> next;
+        if (w.stage == 0)
+            for (const auto& x : windows_)
+                if (x->lane < 0 && !x->on && x->stage == 0 && x.get() != &w) next.push_back(x.get());
+        refuse_runs(std::span<RowRun>(runs_), w.run, w.cell, w.S, w.stage == 0, why);
+        --runs_on_;
+        for (Window* x : next) {
+            refuse_runs(std::span<RowRun>(runs_), x->run, x->cell, x->S, true, why);
+            --runs_on_;
+            std::erase_if(windows_, [&](const auto& y) { return y.get() == x; });
+        }
+    } else {
+        Lane& l = lanes_[(size_t) w.lane];
+        if (l.err.empty()) l.err = why;
+        --l.left;
+    }
     std::erase_if(windows_, [&](const auto& x) { return x.get() == &w; });
 }
 
