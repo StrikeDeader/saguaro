@@ -1260,6 +1260,10 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     list(FILTER _maya_kernel_sources EXCLUDE REGEX "src/kernels/cuda/${_glm_merge_kernel}\\.cu$")
   endforeach()
   add_library(maya_kernels STATIC ${_maya_kernel_sources})
+  # kernel-names-143: the GPU backend's explicit choice - glimmer_* headers declare
+  # maya::kernels::* directly here, and a TU linking both this and maya_kernels_cpu
+  # takes the GPU names (the CPU-only define below loses when this one is present).
+  target_compile_definitions(maya_kernels PUBLIC MAYA_KERNELS_GPU_IMPL=1)
   target_link_libraries(maya_kernels PUBLIC maya_core maya_artifact)
   if(MAYA_BUILD_TESTS AND (MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP))
     add_executable(glm_layer_graph_test tests/glm_layer_graph_test.cu)
@@ -3196,6 +3200,10 @@ else()
   list(APPEND _maya_cpu_sources src/kernels/cpu/portable.cpp)
 endif()
 add_library(maya_kernels_cpu STATIC ${_maya_cpu_sources})
+# kernel-names-143: the CPU backend's explicit choice - its glimmer_* entry points
+# live in maya::kernels::cpu (headers forward maya::kernels::* to them only when
+# this define is present without MAYA_KERNELS_GPU_IMPL).
+target_compile_definitions(maya_kernels_cpu PUBLIC MAYA_KERNELS_CPU_IMPL=1)
 target_include_directories(maya_kernels_cpu PUBLIC include)
 # Plan v0.3 P6: only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
 # and the engine picks the kernels at run time (cpu_avx512_ok).  clang-cl takes the MSVC branch's /arch: spelling
@@ -3742,6 +3750,29 @@ add_subdirectory(models/glm)
 # seat over today's engine (qfn_model.cpp - refuses by name until MU-6's routing unit extracts the
 # engine's host API) and their ctest. The library is CPU code; it links into saguaro-model below.
 add_subdirectory(models/qfn)
+
+# kernel-names-143 step 3: no strong symbol defined twice among the kernel
+# libraries one program links (saguaro-model links maya_kernels_cpu and
+# nemochonk_kernels on CPU, maya_kernels and nemochonk_kernels on CUDA/HIP,
+# and both backends' libraries on a GPU build).  The script reads the built
+# archives' symbol tables; it runs only where nm's ELF output is understood.
+if(MAYA_BUILD_TESTS AND UNIX AND NOT APPLE)
+  find_program(MAYA_KERNEL_DUP_PYTHON3 python3)
+  if(MAYA_KERNEL_DUP_PYTHON3)
+    if(TARGET maya_kernels)
+      add_test(NAME kernel_symbol_duplicates
+               COMMAND ${MAYA_KERNEL_DUP_PYTHON3}
+                       ${CMAKE_CURRENT_SOURCE_DIR}/tools/kernel_symbol_dup.py
+                       $<TARGET_FILE:maya_kernels> $<TARGET_FILE:maya_kernels_cpu>
+                       $<TARGET_FILE:nemochonk_kernels>)
+    else()
+      add_test(NAME kernel_symbol_duplicates
+               COMMAND ${MAYA_KERNEL_DUP_PYTHON3}
+                       ${CMAKE_CURRENT_SOURCE_DIR}/tools/kernel_symbol_dup.py
+                       $<TARGET_FILE:maya_kernels_cpu> $<TARGET_FILE:nemochonk_kernels>)
+    endif()
+  endif()
+endif()
 
 # The model host (PLAN-migration P4 item 3 / MU-6; ref/ARCH-saguaro.md 1-3): `saguaro-model` serves any family
 # registered on include/saguaro/model/model.hpp over wire 3. saguaro_wire: the generated codec + the handshake

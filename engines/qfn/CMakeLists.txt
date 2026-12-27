@@ -2934,6 +2934,20 @@ set_property(SOURCE src/kernels/cpu/q2_avx2.cpp APPEND PROPERTY COMPILE_DEFINITI
 find_package(Threads REQUIRED)
 target_link_libraries(strata_kernels_cpu PUBLIC Threads::Threads)
 
+# kernel-names-143 step 3: no strong symbol defined twice between the GPU
+# kernel library and its CPU twin (strata_engine links both; the CPU side
+# already lives in strata::kernels::cpu).  Same script as the top build's
+# kernel_symbol_duplicates test; ELF nm output only.
+if(SAGUARO_BUILD_TESTS AND TARGET strata_kernels AND UNIX AND NOT APPLE)
+  find_program(SAGUARO_KERNEL_DUP_PYTHON3 python3)
+  if(SAGUARO_KERNEL_DUP_PYTHON3)
+    add_test(NAME kernel_symbol_duplicates
+             COMMAND ${SAGUARO_KERNEL_DUP_PYTHON3}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/kernel_symbol_dup.py
+                     $<TARGET_FILE:strata_kernels> $<TARGET_FILE:strata_kernels_cpu>)
+  endif()
+endif()
+
 # ---- plan v0.3 P6: the i-quant models' CPU experts (IQ2_XS / IQ3_XXS files) ----
 #
 # The CPU computes a native expert with ggml-cpu's own dot products (`ggml_get_type_traits_cpu`), so an IQ

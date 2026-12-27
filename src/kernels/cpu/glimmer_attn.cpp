@@ -16,7 +16,10 @@
 #include <stdexcept>
 #include <vector>
 
-namespace maya::kernels {
+// CPU backend entry points live in maya::kernels::cpu (kernel-names-143);
+// glimmer_attn.hpp forwards maya::kernels::* to them when this library is
+// the one linked.  No kernel code below changes with the namespace move.
+namespace maya::kernels::cpu {
 namespace {
 
 void need_dims(const GlmAttnShapes& s) {
@@ -141,4 +144,4 @@ void glimmer_attn_decode_splitk(const GlmKvView* views, const float* q, float* o
     }
 }
 
-}  // namespace maya::kernels
+}  // namespace maya::kernels::cpu
