@@ -501,7 +501,8 @@ bool Store::move_record_window(Record& r, int64_t window, std::string& err) {
     if (r.busy) return true;   // a record a row holds keeps the window it has: a step under way points into its
                                // regions (the guarantee lives here, not in the callers - every move goes through)
     for (size_t i = 0; i < spec_.state.size(); ++i) {
-        if (!windowed(i)) continue;
+        if (!windowed_at(i, window)) continue;   // the TARGET cap: windowed() reads the old cap, so a resize
+                                                 // from 0 / >= max_cells would move nothing at all
         const model::StatePart& p = spec_.state[i];
         model::PartView& v = r.views[i];
         model::PartRegion& reg = v.vram;

@@ -1151,6 +1151,7 @@ int main() {
         window_cases();
         window_grows_cases();
         window_hunt_cases();
+        window_hunt_resize_cases();
         vision_loan_cases();
         widest_window_cases();
         plan_while_serving();
