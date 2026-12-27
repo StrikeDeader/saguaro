@@ -47,6 +47,7 @@ td.log
 # models/ds4 is source too (the DS4 family's declaration + the Ledger route's tests, PLAN-p7-ds4-port-1)
 !/models/ds4/
 !/models/ling/
+!/models/mm3/
 /packs/
 /mtp/
 /run-*.bat

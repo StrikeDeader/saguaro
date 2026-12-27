@@ -210,7 +210,9 @@ Err compare(const std::vector<float>& got, const std::vector<float>& ref, int he
 struct Run {
     std::vector<float> out, Kd, Vd;   // the output, and the cache's rows decoded on the CPU
 };
-Run run(const Case& c, int kf, int vf, bool rot, int ring) {
+// (split > 0, ring 0: the model host's window - the rows below split moved to host memory, the VRAM ones overwritten; gather:
+// kv_gather's slots, 0: the host rows read in place)
+Run run(const Case& c, int kf, int vf, bool rot, int ring, int split = 0, int gather = 0) {
     const int ctx = c.ctx, Hkv = 4, Hq = c.Hq;
     const size_t vrows = (size_t) (ring > 0 ? ring : ctx) * Hkv, hrows = (size_t) ctx * Hkv;
     uint8_t* kvb = nullptr;
@@ -283,6 +285,33 @@ Run run(const Case& c, int kf, int vf, bool rot, int ring) {
     int* d_kept = dev(c.kept);
     float* d_out = nullptr;
     CK(cudaMalloc(&d_out, c.q.size() * 4));
+    uint8_t* gb = nullptr;
+    int *gmap = nullptr, *cnt = nullptr;
+    if (split > 0) {
+        CK(cudaHostAlloc((void**) &hostb, k::kv_bytes(kf, vf, hrows), cudaHostAllocMapped));
+        k::kv_carve(hostb, hrows, kf, vf, rot ? 3 : 0, hs.kc, hs.vc, hs.q);
+        hs.split = split;
+        const size_t kb[2] = {(size_t) k::kv_code_bytes(kf), (size_t) k::kv_code_bytes(vf)};
+        const size_t sb[2] = {(size_t) k::kv_scale_bytes(kf), (size_t) k::kv_scale_bytes(vf)};
+        auto move = [&](void* to, void* from, size_t n) {
+            if (n == 0 || from == nullptr) return;
+            CK(cudaMemcpy(to, from, n, cudaMemcpyDeviceToHost));
+            CK(cudaMemset(from, 0x7f, n));   // (a read of the VRAM row below split shows)
+        };
+        const size_t old = (size_t) split * Hkv;
+        move(kf ? (void*) hs.q.kc : hs.kc, kf ? (void*) q.kc : kc, old * kb[0]);
+        move(vf ? (void*) hs.q.vc : hs.vc, vf ? (void*) q.vc : vc, old * kb[1]);
+        move(hs.q.ks, q.ks, old * sb[0]);
+        move(hs.q.vs, q.vs, old * sb[1]);
+        if (gather > 0) {
+            CK(cudaMalloc(&gb, (size_t) gather * 128 * Hkv * 264));
+            k::kv_carve(gb, (size_t) gather * 128 * Hkv, kf, vf, rot ? 3 : 0, hs.kc, hs.vc, hs.gq);
+            const int nblk = (ctx + 127) / 128;
+            CK(cudaMalloc(&gmap, (size_t) nblk * 4));
+            CK(cudaMalloc(&cnt, 4));
+            k::kv_gather(d_kept, c.T, Hkv, c.topk, nblk, c.blk, ctx - 1, hs, gmap, gather, cnt, 0);
+        }
+    }
     k::sparse_attn(d_q, kc, vc, d_kept, d_qpos, c.T, Hq, Hkv, c.topk, c.blk, 1.0f / std::sqrt(128.0f), d_out, 0, q, hs);
     CK(cudaDeviceSynchronize());
     r.out = host(d_out, c.q.size());
@@ -291,6 +320,8 @@ Run run(const Case& c, int kf, int vf, bool rot, int ring) {
         cudaFree(p);
     if (hostb) cudaFreeHost(hostb);
     if (hs.tag) cudaFree(hs.tag);
+    for (void* p : {(void*) gb, (void*) gmap, (void*) cnt})
+        if (p) cudaFree(p);
     (void) kn;
     return r;
 }
@@ -332,6 +363,20 @@ int main(int argc, char** argv) {
             size_t diff = 0;
             for (size_t i = 0; i < a.out.size(); ++i) diff += std::memcmp(&a.out[i], &b.out[i], 4) != 0;
             std::printf("  %-26s %zu of %zu differ  %s\n", fname(cb[0], cb[1], true).c_str(), diff, a.out.size(),
+                        diff ? "FAIL" : "ok");
+            if (diff) ++g_fail;
+        }
+    }
+    // 2b. the model host's window: a split inside a key block, the same bits as the whole cache - read in place, with a
+    // slot for every host block, with too few slots
+    {
+        const Case c = make_case(12288, 4);
+        const Run a = run(c, k::kKvI8, k::kKvI8, true, 0);
+        for (int gather : {0, 96, 3}) {
+            const Run b = run(c, k::kKvI8, k::kKvI8, true, 0, 8252, gather);
+            size_t diff = 0;
+            for (size_t i = 0; i < a.out.size(); ++i) diff += std::memcmp(&a.out[i], &b.out[i], 4) != 0;
+            std::printf("  window split 8252, %2d gather slots: %zu of %zu differ  %s\n", gather, diff, a.out.size(),
                         diff ? "FAIL" : "ok");
             if (diff) ++g_fail;
         }

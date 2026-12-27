@@ -844,7 +844,7 @@ bool HostLoop::read_one(Row& r) {
     c.logits.n_rows = 1;
     c.logits.width = 1;
     c.logits.vocab = vocab_;
-    c.logits.where = mem_.device_backed() ? sample::Where::kDevice : sample::Where::kHost;
+    c.logits.where = mem_.device_backed() && cfg_.head_dev >= 0 ? sample::Where::kDevice : sample::Where::kHost;
     c.ctx = {};
     c.ctx.logits = pos + n == total ? &c.logits : nullptr;
     c.ctx.pictures = r.pic_rows;   // (the rows that take the place of the image tokens' embeddings)
@@ -1510,7 +1510,7 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
     g.out.logits.n_rows = R;
     g.out.logits.width = W;
     g.out.logits.vocab = vocab_;
-    g.out.logits.where = mem_.device_backed() ? sample::Where::kDevice : sample::Where::kHost;
+    g.out.logits.where = mem_.device_backed() && cfg_.head_dev >= 0 ? sample::Where::kDevice : sample::Where::kHost;
     g.width = W;
     g.t_model = Clock::now();
     const model::Status st = m_.begin(lane, s, g.out);

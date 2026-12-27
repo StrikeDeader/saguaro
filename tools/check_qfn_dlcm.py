@@ -19,7 +19,7 @@ and asks of it:
   * any other configure (sm_75 and newer): the flag is carried nowhere - not by the Maya targets, not by
     saguaro-qfn.
 
-A Maya target the arch list filters out (maya-mm3 / maya-hy4 need sm_70+, on a 61-only list for instance) is
+A Maya target the arch list filters out (mm3_engine / maya-hy4 need sm_70+, on a 61-only list for instance) is
 absent from the database and named, not failed.  A build tree with no CUDA in it (no build.ninja,
 MAYA_ENABLE_CUDA not on) SKIPs with exit 77, as the house's other checks do.  No compiler, no GPU, no build:
 it reads the tree CMake and ninja already wrote.  Run by tools/ci/build_matrix.sh after each leg's configure
@@ -39,7 +39,7 @@ import sys
 from pathlib import Path
 
 # the root CMakeLists.txt's per-target list (the foreach the Pascal flag is applied to) - the check's Maya set
-MAYA_TARGETS = ("maya_core", "maya_kernels", "maya_engine", "maya_prefill", "maya", "maya-ds4", "maya-mm3",
+MAYA_TARGETS = ("maya_core", "maya_kernels", "maya_engine", "maya_prefill", "maya", "maya-ds4", "mm3_engine",
                 "maya-hy4", "ik2_kernels", "saguaro-ik2", "ik2_engine", "ling_engine", "saguaro-ling", "maya_mmq")
 # the engines/qfn side: the saguaro-qfn custom target's closure is what the plan names; the three engine
 # targets it depends on are checked beside it, so a flag on one of them shows even if the closure's shape moves
