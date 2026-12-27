@@ -920,6 +920,7 @@ models/qfn/qfn_prompt.cpp	SAGUARO_SPLIT_SMALL_MAX
 models/qfn/qfn_prompt.cpp	SAGUARO_SPLIT_SMALL_OWN
 models/qfn/qfn_prompt.cpp	SAGUARO_STAGE_SERVE
 models/qfn/qfn_prompt.cpp	SAGUARO_TEST_PINNED_SHARE
+models/qfn/qfn_read.cpp	SAGUARO_FAST_LANE
 models/qfn/qfn_read.cpp	SAGUARO_PLE_GATHER_PIECE
 models/qfn/qfn_resident.cpp	SAGUARO_KEEP_MAPPING
 models/qfn/qfn_resident.cpp	SAGUARO_KV_HOST_ELASTIC

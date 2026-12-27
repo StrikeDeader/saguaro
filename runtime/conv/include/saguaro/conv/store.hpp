@@ -114,6 +114,7 @@ struct StoreConfig {
     std::function<uint64_t()> host_free;
     std::function<uint64_t(uint64_t bytes)> host_give;
     uint64_t write_budget = 0;     // a day's file writes past this end the turn saves until midnight (SAGUARO_WRITE_BUDGET_GIB); 0: none
+    bool take_over = false;        // Store::take_over, for a state that grows in place
     int savers = 1;                // engines that may write their exit saves to this disk at the same time: each allows
                                    // itself the time of all of them
     // SAGUARO_HOST_RECENT_S (host_main reads it; off by default): the idle pass parks a conversation whose
@@ -199,6 +200,7 @@ struct Sent {
 struct StoreStats {
     uint64_t parks = 0, restores = 0, saves = 0, loads = 0, drops = 0, grows = 0, unslides = 0;
     uint64_t roots = 0, root_uses = 0;   // shared openings kept / copied into a new chat
+    uint64_t take_overs = 0;
     uint64_t short_parks = 0;   // idle conversations parked because a card refused an allocation (dev_alloc)
     uint64_t park_bytes = 0, restore_bytes = 0;
     double park_ms = 0, restore_ms = 0;
@@ -219,6 +221,9 @@ public:
     // read from different pictures, so the request is another chat.
     Match match(std::span<const int32_t> prompt, int64_t hint, std::span<const uint64_t> img_keys = {}) const;
     // A new conversation on the device tier at the initial capacity; null with `err` when the memory is not there.
+    // A new conversation in the memory of a short idle one, whose state goes to RAM (QFN's slots: what was captured over
+    // the addresses goes on). Null: cfg.take_over is off, the cards hold fewer than `resident`, or none is short enough.
+    Record* take_over(int64_t hint);
     Record* create(int64_t hint, std::string& err);
     // Back onto the device tier (from host or file). False with `err`: a file that does not read is dropped; a
     // memory shortage leaves the record on its tier.

@@ -415,10 +415,9 @@ Status ReadPath::begin(std::span<Model::ReadPart> parts) {
     if (busy_) return Status::fail("qfn: a read is under way");
     // short ones at once through the windows, the others in the next call
     auto is_short = [&](const Model::ReadPart& p) { return short_left(std::max(p.ctx->total - p.row.pos, (int64_t) p.chunk.size())); };
-    int64_t few = 0;   // (many short ones: one chunk of the prompt path is quicker than their windows)
-    for (const Model::ReadPart& p : parts) few += is_short(p) ? std::max(p.ctx->total - p.row.pos, (int64_t) p.chunk.size()) : 0;
-    static const bool by_sum = std::getenv("SAGUARO_QFN_LANE_SUM") != nullptr;
-    lane_ = few > 0 && (!by_sum || parts.size() == 1 || short_left(few));
+    bool few = false;
+    for (const Model::ReadPart& p : parts) few = few || is_short(p);
+    lane_ = few;
     runs_.clear();
     shared_.clear();
     share_ = parts[0].ctx->decode_share;

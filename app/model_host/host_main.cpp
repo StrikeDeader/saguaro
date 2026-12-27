@@ -1090,6 +1090,11 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         sc.host_free = [&ram] { return ram.free_now(true); };
         sc.host_give = [m = model.get()](uint64_t bytes) { return m->give_ram(bytes); };
     }
+    if (const char* v = std::getenv("SAGUARO_HOST_TAKE_OVER"); !(v && v[0] == '0') &&
+        std::any_of(spec.state.begin(), spec.state.end(), [](const model::StatePart& p) { return p.in_place; })) {
+        sc.take_over = true;
+        std::fprintf(stderr, "[host] SAGUARO_HOST_TAKE_OVER: with %d chats on the cards a new one takes a short idle one's place\n", sc.resident);
+    }
     if (const char* v = std::getenv("SAGUARO_HOST_RECENT_S"); v && v[0] == '1') {
         sc.recent_split = true;
         std::fprintf(stderr, "[host] SAGUARO_HOST_RECENT_S is on: a chat idle longer than %.0f s parks before "

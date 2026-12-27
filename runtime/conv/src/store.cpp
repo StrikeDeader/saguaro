@@ -595,6 +595,43 @@ bool Store::slide(Record& r, int64_t need, std::string& err) {
     return true;
 }
 
+Record* Store::take_over(int64_t hint) {
+    if (!cfg_.take_over || !placed_) return nullptr;
+    int dev = 0;
+    int64_t cells = 0;   // what a new one holds
+    for (const model::StatePart& p : spec_.state)
+        if (per_cell(p)) cells = std::max(cells, up(p, cfg_.initial_cells));
+    Record* v = nullptr;
+    for (Record* r : recs_) {
+        if (r->tier != Tier::device) continue;
+        ++dev;
+        // (no longer than a new one: its memory is then the new one's, to the byte)
+        if (r->busy || r->save || r->root || r->cells > cells || r->fed.empty()) continue;
+        if (!v || r->stamp < v->stamp) v = r;
+    }
+    if (!v || dev < cfg_.resident || !can_park(*v)) return nullptr;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<std::vector<uint8_t>> b(spec_.state.size());
+    std::string err;
+    for (size_t i = 0; i < b.size(); ++i)
+        if (windowed(i) || !part_to_host(*v, i, 0, b[i], err)) return nullptr;
+    auto* r = new Record;
+    r->id = next_id_++;
+    r->hint = hint;
+    r->views = std::move(v->views);
+    r->place = std::exchange(v->place, -1);
+    r->cells = std::exchange(v->cells, 0);
+    v->views.clear();
+    v->parked = std::move(b);
+    v->tier = Tier::host;
+    for (const auto& x : v->parked) stats_.park_bytes += x.size();
+    ++stats_.parks, ++stats_.take_overs;
+    stats_.park_ms += ms_since(t0);
+    touch(*r);
+    recs_.push_back(r);
+    return r;
+}
+
 Record* Store::create(int64_t hint, std::string& err) {
     auto* r = new Record;
     r->id = next_id_++;

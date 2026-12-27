@@ -176,6 +176,8 @@ struct Rig {
         sc.initial_cells = initial_cells;
         sc.max_cells = max_cells;
         sc.dir = dir;
+        sc.resident = 2;
+        sc.take_over = true;
         sc.identity = identity;
         store = std::make_unique<saguaro::conv::Store>(spec, *mem, sc);
         loaded_ = store->load_dir();
@@ -343,6 +345,46 @@ int main() {
         b->busy = true;
         r.store->drop_unsafe();
         check(r.store->records().size() == 1 && b->tainted, "non-finite logits: the idle ones leave, one at work is marked");
+    }
+
+    // ---- a new chat in a short idle one's memory -----------------------------------------------------------
+    for (const bool streamed : {false, true}) {
+        Rig r(true, streamed);
+        std::string err;
+        const auto where = [&](const saguaro::conv::Record& x) {
+            std::vector<const void*> at;
+            for (size_t i = 0; i < r.spec.state.size(); ++i)
+                if (r.spec.state[i].in_place) at.push_back(r.spec.state[i].tiers == sm::Tier::host ? x.views[i].host.base : x.views[i].vram.base);
+            return at;
+        };
+        saguaro::conv::Record* a = r.store->create(0, err);
+        if (a == nullptr) return 1;
+        a->fed.assign(8, 7);
+        std::vector<std::vector<uint8_t>> want;
+        for (size_t i = 0; i < r.spec.state.size(); ++i) {
+            write_pattern(r.spec.state[i], a->views[i], 8, (int) i);
+            want.push_back(live_bytes(r.spec.state[i], a->views[i], 8));
+        }
+        const auto at = where(*a);
+        check(r.store->take_over(1) == nullptr, "room on the cards: nothing is taken over");
+        saguaro::conv::Record* b = r.store->create(0, err);
+        if (b == nullptr) return 1;
+        b->busy = a->busy = true;
+        check(r.store->take_over(1) == nullptr, "... nor from one at work");
+        a->busy = false;
+        saguaro::conv::Record* c = r.store->take_over(5);
+        check(c != nullptr && where(*c) == at && c->hint == 5 && c->fed.empty() && c->cells > 0, "the new one has the idle one's memory");
+        if (c == nullptr) return 1;
+        check(a->tier == saguaro::conv::Tier::host && a->views.empty(), "... whose state is in RAM");
+        for (size_t i = 0; i < r.spec.state.size(); ++i) write_pattern(r.spec.state[i], c->views[i], 8, (int) i + 50);
+        c->busy = true;
+        check(r.store->make_resident(*a, err) && where(*a) != at, "it comes back beside the new one");
+        for (size_t i = 0; i < want.size(); ++i) check(live_bytes(r.spec.state[i], a->views[i], 8) == want[i], "... whole");
+        b->busy = false;
+        check(r.store->ensure_cells(*b, 1000, err), "a chat grows");
+        b->fed.assign(1000, 7);
+        a->busy = true;
+        check(r.store->take_over(1) == nullptr, "a long one keeps its memory");
     }
 
     if (failures != 0) {

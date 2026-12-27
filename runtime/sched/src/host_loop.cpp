@@ -662,8 +662,8 @@ bool HostLoop::open(Row& r) {
         }
     }
     if (!rec) {
-        store_.settle();
-        rec = store_.create(r.req.hint, err);
+        rec = store_.take_over(r.req.hint);
+        if (!rec) store_.settle(), rec = store_.create(r.req.hint, err);
         if (!rec) return hold(r, err), false;
         rec->busy = true;
         mt.rec = rec;
