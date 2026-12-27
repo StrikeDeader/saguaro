@@ -156,6 +156,8 @@ Status QfnModel::read_begin(const saguaro::model::SeqView& row, std::span<const 
 }
 
 bool QfnModel::read_landed() { return !p_->engine || p_->engine->read_landed(); }
+int QfnModel::reads_together() const { return p_->engine ? p_->engine->reads_together() : 1; }
+Status QfnModel::read_begin(std::span<ReadPart> parts) { return p_->engine ? p_->engine->read_begin(parts) : Status::fail("qfn: prefill: not bound"); }
 Status QfnModel::read_finish() { return p_->engine ? p_->engine->read_finish() : Status{}; }
 
 // The whole step at once: its rows keep every cell when it carries no drafts, else the caller's keep() decides.

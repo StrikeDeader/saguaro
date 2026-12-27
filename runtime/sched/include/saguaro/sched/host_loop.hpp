@@ -290,10 +290,21 @@ private:
     };
 
     void drain();
+    struct Reading {
+        Row* row = nullptr;       // whose call is under way (null: none)
+        int64_t pos = 0, n = 0;
+        model::SeqView view;
+        sample::LogitsWindow logits;
+        model::ReadCtx ctx;
+    };
     void admit();
     void read_rows(double& model_ms, bool& worked);
     bool read_one(Row& r);
-    bool read_ended(model::Status st);   // the call that stood in reading_ is over: its row goes on
+    bool read_ready(Row& r, bool& worked);   // its next chunk stands in reading_
+    bool read_group(bool& worked);           // several rows' chunks in one call (Model::reads_together)
+    void reads_begin();
+    void reads_ended(model::Status st);      // the call over reading_ is over: its rows go on
+    bool read_ended(Reading& c, model::Status st, bool ended);
     bool reads_beside() const { return cfg_.decode_share > 0 && m_.reads_beside(); }
     bool open(Row& r);            // its conversation back, or a new one; false: it waits
     /// Memory for `r` is short (or it is paused): it holds, or - nothing can help any more and
@@ -372,13 +383,9 @@ private:
     std::vector<Row*> read_order_;   // read_rows' scratch
     double read_rate_ = 0;        // prompt tokens a ms, measured (0: not yet)
     double decode_due_ms_ = 0;    // decode time owed since the last read beside it
-    struct Reading {
-        Row* row = nullptr;       // whose call is under way (null: none)
-        int64_t pos = 0, n = 0;
-        model::SeqView view;
-        sample::LogitsWindow logits;
-        model::ReadCtx ctx;
-    } reading_;
+    std::vector<Reading> reading_;   // the read call under way, its rows (empty: none)
+    std::vector<model::Model::ReadPart> parts_;
+    bool reads(const Row* r) const { return std::any_of(reading_.begin(), reading_.end(), [&](const Reading& c) { return c.row == r; }); }
     grow_wait::StuckClock stuck_;
     // the logits window (ARCH 3.1: the runtime's, planned for the largest step) and its host copy
     // the last cell is the prompt read's: steps may be under way while a read ends
@@ -408,7 +415,7 @@ private:
     std::atomic<bool> stop_{false};   // the model's stop flag: quit() sets it, or the cancel of the chat being read; prefill pieces see it
     mutable std::mutex mu_;
     std::atomic<bool> yield_{false};  // a request came while a read was under way (ReadCtx::yield)
-    int read_slot_ = -1;              // the slot whose read is under way (-1: none)
+    std::vector<int> read_slots_;     // the slots whose read is under way
     std::condition_variable cv_;
     std::vector<Submit> in_submit_;
     struct Move {

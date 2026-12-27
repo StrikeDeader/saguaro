@@ -4996,7 +4996,7 @@ class Service:
         top = info.get("logprobs")
         return {"engine": getattr(self, "engine_kind", None) or "maya",
                 "logprobs": top if isinstance(top, int) else 0,
-                "images": self.vision is not None,
+                "images": self.reads_images,
                 "parallel": max(1, int(getattr(self.engine, "multi", 0) or 1)),
                 "max_context": getattr(self.engine, "max_context", None),
                 "repeatable": bool(getattr(self.engine, "repeatable", False))}
@@ -5072,6 +5072,11 @@ class Service:
         cfg = models.read(Path(self.config_path))
         level = turbo_registry.resolve(cfg, ask)
         return None if level is None else turbo_live.normalize_turbo(level)
+
+    @property
+    def reads_images(self) -> bool:
+        """Pictures are read: by the server's own reader, or by the model host's tower."""
+        return self.vision is not None or bool(getattr(self.engine, "images", False))
 
     def turbo_skip_supported(self) -> bool:
         """PLAN-p5: whether this engine applies the skip half of the live Turbo.  The engines do (GLM, DeepSeek,
@@ -10449,7 +10454,7 @@ def make_handler(svc: Service):
                                    "model_label": svc.model_label,   # (the model first: "GLM-5.3 · Maya-S24")
                                    "model_name_pretty": svc.model_name_pretty,   # (the two parts a page names with:
                                    "model_quant": svc.model_quant,   #  "Qwen3.8 Flash Next" + "Q8_0"; None: not said)
-                                  "images": svc.vision is not None, "api_key": bool(svc.api_key), "defaults": rec,
+                                  "images": svc.reads_images, "api_key": bool(svc.api_key), "defaults": rec,
                                   "version": SAGUARO_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded,
                                   "engine_stamp": eng_stamp,
                                   **({"overallocated": True} if over_alloc else {}),
@@ -10561,7 +10566,7 @@ def make_handler(svc: Service):
                              # no max_output_tokens: a client asking for the whole context as output gets a 400)
                              "context_length": svc.engine.max_context,
                              # (videos: the llama.cpp encoder's - GLM's; DeepSeek's encoder reads pictures only)
-                             "architecture": {"input_modalities": ["text"] if svc.vision is None else
+                             "architecture": {"input_modalities": ["text"] if not svc.reads_images else
                                               ["text", "image", "video"] if isinstance(svc.vision, Vision) else
                                               ["text", "image"],
                                               "output_modalities": ["text"]}}
@@ -10976,7 +10981,7 @@ def make_handler(svc: Service):
             params["n_predict"] = svc.shared.get("max_tokens", -1)
             props = {"default_generation_settings": {"n_ctx": svc.engine.max_context, "params": params},
                      "total_slots": max(1, int(getattr(svc.engine, "multi", 0) or 0)), "model_alias": svc.model, "chat_template": svc.template.source,
-                     "modalities": {"vision": svc.vision is not None}, "models_autoload": False,
+                     "modalities": {"vision": svc.reads_images}, "models_autoload": False,
                      "is_sleeping": False}
             if getattr(svc.engine, "model_path", None):
                 props["model_path"] = svc.engine.model_path

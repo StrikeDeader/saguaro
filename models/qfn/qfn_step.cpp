@@ -404,7 +404,14 @@ bool StepPipe::drain() {
     return ok;
 }
 
+void StepPipe::clear_host_core() {
+    if (!strata::aux_cpus::enabled())
+        if (const int moved = strata::aux_cpus::release_host_inheritors(); moved > 0)
+            std::fprintf(stderr, "[host] QFN: %d threads that ran on the host thread's core moved off it, for the reads\n", moved);
+}
+
 void StepPipe::read_beside(bool on) {
+    if (on) clear_host_core();
     if (s_.serving != nullptr || on == bell_.joinable()) return;
     if (!on) {
         bell_on_.store(false, std::memory_order_release);
@@ -416,8 +423,6 @@ void StepPipe::read_beside(bool on) {
         for (strata::core::Verifier* v : s_.stages) v->set_external_serve(false);
         return;
     }
-    // threads that inherited the host thread's core: off it, for the reads beside the steps
-    if (!strata::aux_cpus::enabled()) (void) strata::aux_cpus::release_host_inheritors();
     for (strata::core::Verifier* v : s_.stages) v->set_external_serve(true);
     bell_on_.store(true, std::memory_order_release);
     bell_ = std::thread([this] {

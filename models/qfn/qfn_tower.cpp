@@ -120,8 +120,10 @@ bool QfnTower::start(const std::string& exe, bool gpu, std::string& err) {
         return false;
     }
     std::string line;
-    if (!proc_->readline(line, err) || line.rfind("READY ", 0) != 0) {
-        err = "the picture reader did not start: " + (line.empty() ? err : line.rfind("ERR ", 0) == 0 ? line.substr(4) : line);
+    auto answer = [&] { return line.rfind("READY ", 0) == 0 || line.rfind("ERR ", 0) == 0; };
+    while (proc_->readline(line, err) && !answer()) {}   // (a reader that dies may print a debugger's lines first)
+    if (line.rfind("READY ", 0) != 0) {
+        err = "the picture reader did not start" + (answer() ? ": " + line.substr(4) : std::string(" (its own message is in the log above)"));
         proc_->stop();
         return false;
     }
@@ -137,8 +139,7 @@ bool QfnTower::start(const std::string& exe, bool gpu, std::string& err) {
     return true;
 }
 
-bool QfnTower::ensure_running(std::string& err) {
-    const bool gpu = want_gpu_;
+bool QfnTower::ensure_running(bool gpu, std::string& err) {
     if (started_ && proc_->alive() && running_gpu_ == gpu) return true;
     if (started_) stop_locked();
     // AMD: vision-qfn-hip needs the card; the same program without a GPU runtime stands beside it
@@ -157,11 +158,21 @@ bool QfnTower::ensure_running(std::string& err) {
 
 bool QfnTower::encode(const std::string& blob, const std::string& out, std::string& err, const std::atomic<bool>* abandon) {
     std::lock_guard lk(mu_);
+    const bool gpu = want_gpu_;
+    if (encode_once(blob, out, gpu, err, abandon)) return true;
+    if (!gpu || (abandon != nullptr && abandon->load())) return false;
+    std::fprintf(stderr, "[host] the pictures could not be read on the card (%s); this request's are read on the CPU\n", err.c_str());
+    stop_locked();
+    err.clear();
+    return encode_once(blob, out, false, err, abandon);
+}
+
+bool QfnTower::encode_once(const std::string& blob, const std::string& out, bool gpu, std::string& err, const std::atomic<bool>* abandon) {
     std::vector<sched::Img1Header> heads;
     if (!sched::img1_headers(blob, heads, err)) return false;
     File in{std::fopen(blob.c_str(), "rb")};
     if (in.f == nullptr || std::fseek(in.f, 8, SEEK_SET) != 0) return err = "the picture file cannot be read: " + blob, false;
-    if (!ensure_running(err)) return false;
+    if (!ensure_running(gpu, err)) return false;
     File to{std::fopen(out.c_str(), "wb")};
     if (to.f == nullptr) return err = "cannot write " + out, false;
     const std::string pic = out + ".bmp", rows = out + ".one";

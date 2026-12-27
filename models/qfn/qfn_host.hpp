@@ -69,6 +69,8 @@ public:
     virtual Status read_begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) { return read(row, chunk, ctx); }
     virtual bool read_landed() { return true; }
     virtual Status read_finish() { return {}; }
+    virtual int reads_together() const { return 1; }
+    virtual Status read_begin(std::span<Model::ReadPart>) { return Status::fail("qfn: one read at a time"); }
     virtual spec::ModelDrafter* drafter() { return nullptr; }
     // The experts' memory (qfn_expert_host.hpp): the plan before load(), then Model's calls of the same names.
     virtual void expert_plan(const ExpertPlan& p) { (void) p; }

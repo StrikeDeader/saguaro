@@ -36,9 +36,13 @@ public:
     QfnTower(const QfnTower&) = delete;
     QfnTower& operator=(const QfnTower&) = delete;
 
-    uint64_t peak_bytes() const override { return cfg_.gpu ? cfg_.loan : 0; }
+    /// The loan on top of the room a card keeps for the graphs and work space of steps that go on (VLEND: the floor with
+    /// the encoder's share).
+    uint64_t peak_bytes() const override { return cfg_.gpu ? cfg_.loan + kCardFloor : 0; }
     int tokens_per_picture() const override { return cfg_.max_tokens; }
+    /// On the card, else - it did not start there, or ran out of memory - on the CPU, this request only.
     bool encode(const std::string& blob, const std::string& out, std::string& err, const std::atomic<bool>* abandon) override;
+    static constexpr uint64_t kCardFloor = 256ull << 20;
     bool on_gpu() const override { return on_gpu_; }
     vision::PlacePlan place(const vision::PlaceFacts& f) const override;
     void set_gpu(bool gpu) override {   // (the loop's thread: no lock)
@@ -50,8 +54,9 @@ public:
     bool release_idle() override;
 
 private:
+    bool encode_once(const std::string& blob, const std::string& out, bool gpu, std::string& err, const std::atomic<bool>* abandon);
     static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-    bool ensure_running(std::string& err);
+    bool ensure_running(bool gpu, std::string& err);
     bool start(const std::string& exe, bool gpu, std::string& err);
     void stop_locked();
 
