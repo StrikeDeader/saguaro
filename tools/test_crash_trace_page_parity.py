@@ -159,8 +159,9 @@ class LineEngines(unittest.TestCase):
         self.assertEqual(len(install), 1, "QFN's main installs the handler for its signal list")
         for sig in FATAL_SIGNALS:
             self.assertIn(sig, install[0], f"QFN's install must cover {sig}")
-        # the install stands in load() (main()'s first call), under the Linux guard
-        self.assertLess(src.index("int QfnEngine::load_args("), src.index("std::signal(sig, saguaro_fatal_trace)"))
+        # the install stands at the head of load_args_impl() (load()'s first call, through load_args()), before the parse
+        self.assertIn("std::signal(sig, saguaro_fatal_trace)", src.split("int QfnEngine::load_args_impl(int argc", 1)[1][:2000])
+        self.assertIn("load_args_impl(argc, argv)", src.split("int QfnEngine::load_args(int argc", 1)[1][:1500])
 
 
 class CrashPageRouting(unittest.TestCase):
