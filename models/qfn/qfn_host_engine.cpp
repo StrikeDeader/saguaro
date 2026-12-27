@@ -383,7 +383,7 @@ private:
     void free_graphs(int dev) {
         for (size_t k = 0; k <= engine_.state().stages.size(); ++k) {
             strata::core::Verifier& v = stage_ver(k);
-            if (v.device() != dev || v.graphs() == 0) continue;
+            if (v.device() != dev || v.batch_layouts() == 0) continue;
             (void) pipe_.drain();   // (a window under way may need this thread)
             const strata::core::OnDevice on(dev);
             int n = 0;

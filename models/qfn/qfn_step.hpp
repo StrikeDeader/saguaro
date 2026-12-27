@@ -85,10 +85,10 @@ public:
     std::function<void()> ran, quiet;
     // A step's row keeps `tokens`, from cell row.pos on; its residuals() stand (the drafter's catch-up).
     std::function<void(const SeqView& row, int seat, std::span<const int32_t> tokens)> kept;
+    static constexpr uint64_t kCardRoom = 128ull << 20;   // free on a card before a read or a new graph
     cudaStream_t copies() const { return copy_; }      // what residuals() are written on
 
 private:
-    static constexpr uint64_t kCardRoom = 128ull << 20;   // free on a card before a read or a new graph
     static constexpr int kRows = strata::kernels::kVerifyMaxT;
     struct Window {
         int lane = 0, hbase = 0, S = 0;

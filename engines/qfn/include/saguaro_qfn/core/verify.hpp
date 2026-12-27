@@ -389,7 +389,6 @@ public:
     void set_stream(cudaStream_t s) { ext_stream_ = s; }
     /// Free VRAM that batch window graphs leave to other launches: older layouts are freed first (the last 4 stay; 0: off).
     void set_graph_room(uint64_t bytes) { graph_room_ = bytes; }
-    size_t graphs() const { return exec_bm_.size(); }
     /// Frees batch window graphs, oldest first, until `room` bytes are free on the card or `keep` layouts are left.
     bool free_graphs(uint64_t room, size_t keep, const std::vector<int>& but, int& freed, std::string& err);
     /// Every layer copies the token rows to the host (doorbell_publish), not only the layers with a routed expert
