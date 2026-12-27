@@ -124,12 +124,12 @@ class RealTok(ByteTokenizer):
         return self.SPECIALS[i - 256].encode() if i >= 256 else bytes([i])
 
 
-def start_engine(seq, fin):
+def start_engine(seq, fin, extra_args=()):
     tmp = tempfile.TemporaryDirectory()
     script = Path(tmp.name) / "fake_strata.py"
     script.write_text(FAKE, encoding="utf-8")
     real = qe.subprocess.Popen
-    extra = ["--batch", "2", "--seq", ",".join(str(t) for t in seq), "--fin", fin]
+    extra = ["--batch", "2", "--seq", ",".join(str(t) for t in seq), "--fin", fin, *extra_args]
     with mock.patch.object(qe.subprocess, "Popen",
                            lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
         engine = qe.StrataEngine("strata", extra)
@@ -195,6 +195,65 @@ class EngineDirect(unittest.TestCase):
         time.sleep(0.3)            # let the background BDONE wait run out
         self.assertEqual(got, [65, 66])
         self.assertFalse(engine.turn_reuse.ready())   # a partial answer is not put back (rule unchanged)
+
+
+class CustomEosTest(unittest.TestCase):
+    """glimmer-video-bounds-144 item 4: the driver's EOS check names the engine's own stops.  The answer ended
+    by itself is remembered on the stop token alone when no BDONE comes in time; the ids it recognises were the
+    engine's default --eos-ids pair, hard-coded - an engine started with its own --eos-ids stops at those, and
+    a turn ended by one of them went unremembered (the BDONE branch still remembered it: the fix's reach was
+    narrower than "the answer ended by itself")."""
+
+    def test_the_engine_s_own_eos_ids_are_read_from_its_args(self):
+        self.assertEqual(qe.StrataEngine("strata", ["--eos-ids", "1,2,3"], lazy=True).eos_ids, {1, 2, 3})
+        self.assertEqual(qe.StrataEngine("strata", ["--eos-ids", "4 5"], lazy=True).eos_ids, {4, 5})
+        # (no --eos-ids: the engine's defaults, which the driver's own set names; a value the engine would
+        #  refuse at its start leaves the driver on its defaults too)
+        self.assertEqual(qe.StrataEngine("strata", ["--batch", "2"], lazy=True).eos_ids, qe.EOS_IDS)
+        self.assertEqual(qe.StrataEngine("strata", ["--eos-ids", "abc"], lazy=True).eos_ids, qe.EOS_IDS)
+
+    def test_a_custom_eos_stop_is_remembered(self):
+        # the fake answers 65, 66, 257 and the driver was started with --eos-ids 257: 257 is a stop for this
+        # engine, the consumer breaks on it and closes before the BDONE - the finally must remember the turn
+        engine, tmp = start_engine([65, 66, 257], "stop", extra_args=["--eos-ids", "257"])
+        try:
+            with engine.slot_cv:
+                engine.slot_busy[0] = True
+            cancel = threading.Event()
+            smp = {"_turn": [{"role": "user", "content": "hello"}], "_gen_tail": 2}
+            gen = engine.generate([1, 2, 3, 4], 32000, smp, cancel)
+            got = []
+            for t in gen:
+                got.append(t)
+                if t == 257:
+                    break          # the consumer's stop-token break; the BDONE is still unread
+            gen.close()            # ... and its finally: the turn must be remembered on the stop alone
+            self.assertEqual(got, [65, 66, 257])
+            self.assertTrue(engine.turn_reuse.ready())
+            self.assertEqual(engine.turn_reuse.ring[-1]["gen"], [65, 66, 257])
+        finally:
+            stop_engine(engine, tmp)
+
+    def test_a_stop_outside_the_engine_s_eos_ids_is_not_remembered(self):
+        # (the other half: a token no stop - the engine's defaults nor the run's --eos-ids - ends nothing, and
+        #  a turn the consumer cut before its BDONE stays unremembered, as before)
+        engine, tmp = start_engine([65, 66, 257], "stop")
+        try:
+            with engine.slot_cv:
+                engine.slot_busy[0] = True
+            cancel = threading.Event()
+            smp = {"_turn": [{"role": "user", "content": "hello"}], "_gen_tail": 2}
+            gen = engine.generate([1, 2, 3, 4], 32000, smp, cancel)
+            got = []
+            for t in gen:
+                got.append(t)
+                if t == 257:
+                    break
+            gen.close()
+            self.assertEqual(got, [65, 66, 257])
+            self.assertFalse(engine.turn_reuse.ready())
+        finally:
+            stop_engine(engine, tmp)
 
 
 class ServiceLevel(unittest.TestCase):

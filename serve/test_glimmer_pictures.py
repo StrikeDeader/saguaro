@@ -105,6 +105,28 @@ class PreprocessorTest(unittest.TestCase):
         self.assertEqual(pic.n, 4096)
         self.assertEqual(len(pic.rgb), 1792 * 1792 * 3)
 
+    def test_a_picture_over_the_side_bound_the_tower_can_read_is_scaled(self):
+        # (glimmer-video-bounds-144 item 5: a side over IMG1's 8192 bound is scaled to the tower's own grid
+        #  target first, as an over-budget picture is - the tower reads the target without resizing it again,
+        #  and IMG1 carries it.  8193 x 150 is inside the pixel budget, so the server used to pass it through
+        #  as it is and the blob's bound refused it - though the tower's grid for it, 5 x 292, the target
+        #  8176 x 140, is inside the bound: the tower could read it.)
+        pic = glimmer.GlimmerPreprocessor().prepare(png(8193, 150))
+        self.assertEqual((pic.width, pic.height), (8176, 140))
+        self.assertEqual(pic.n, 5 * 292)
+        self.assertEqual(len(pic.rgb), 8176 * 140 * 3)
+        img1.check([pic])                       # and the blob carries it
+
+    def test_a_picture_the_tower_cannot_carry_is_refused_by_name(self):
+        # (the hunt's own example: 9000 x 350 is inside the pixel budget, but the tower's grid for it -
+        #  12 x 321, the target 8988 x 336 - has a side over IMG1's bound: no picture the tower could read
+        #  comes of it.  Refused by name, naming the sides the request carried - the blob's bound alone
+        #  would name the scaled picture the client never sent.)
+        with self.assertRaises(ValueError) as cm:
+            glimmer.GlimmerPreprocessor().prepare(png(9000, 350))
+        self.assertIn("9000 x 350", str(cm.exception))
+        self.assertIn("8192", str(cm.exception))
+
 
 class ExpandIdsTest(unittest.TestCase):
     def svc(self, tok=None):

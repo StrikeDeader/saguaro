@@ -6,6 +6,8 @@ engine below speaks that protocol behind the real StrataEngine: the STAT lines r
 (self.stat / stat_history) and never a request's token stream, and the BDONE tail lands in the request's figures
 (the rows' hit_rate and drafts).  The tail is optional: an older engine's five-field line parses as before.
 """
+import contextlib
+import io
 import queue
 import sys
 import tempfile
@@ -116,6 +118,20 @@ class ApplyBDone(unittest.TestCase):
         e._apply_bdone("BDONE 0 4 stop 123.4 x y z w".split())
         self.assertEqual(e.last["finish"], "stop")
         self.assertEqual((e.last["hits"], e.last["lookups"]), (5, 9))
+
+    def test_a_malformed_line_is_said_not_silently_dropped(self):
+        # (glimmer-video-bounds-144 item 3: the engine prints its BDONE with fixed printf forms, so a broken
+        #  one is corruption in the line stream.  The request keeps the admission's figures - failing a fully
+        #  answered request over a broken figures line would be worse, and the nonfinite end is read from the
+        #  line's own word, not the parse - but the drop is said in the log, not silent: "an error told as a
+        #  success" was on the hunt's list.)
+        e = self.engine()
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            e._apply_bdone("BDONE 0 4 stop xyz".split())
+        self.assertEqual(e.last["finish"], "length")            # the admission's, untouched
+        self.assertEqual((e.last["hits"], e.last["lookups"]), (5, 9))
+        self.assertIn("BDONE 0 4 stop xyz", said.getvalue())
 
 
 class ParseStat(unittest.TestCase):
