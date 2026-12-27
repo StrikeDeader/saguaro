@@ -3739,6 +3739,29 @@ add_subdirectory(models/glm)
 # engine's host API) and their ctest. The library is CPU code; it links into saguaro-model below.
 add_subdirectory(models/qfn)
 
+# kernel-names-143 step 3: no strong symbol defined twice among the kernel
+# libraries one program links (saguaro-model links maya_kernels_cpu and
+# nemochonk_kernels on CPU, maya_kernels and nemochonk_kernels on CUDA/HIP,
+# and both backends' libraries on a GPU build).  The script reads the built
+# archives' symbol tables; it runs only where nm's ELF output is understood.
+if(MAYA_BUILD_TESTS AND UNIX AND NOT APPLE)
+  find_program(MAYA_KERNEL_DUP_PYTHON3 python3)
+  if(MAYA_KERNEL_DUP_PYTHON3)
+    if(TARGET maya_kernels)
+      add_test(NAME kernel_symbol_duplicates
+               COMMAND ${MAYA_KERNEL_DUP_PYTHON3}
+                       ${CMAKE_CURRENT_SOURCE_DIR}/tools/kernel_symbol_dup.py
+                       $<TARGET_FILE:maya_kernels> $<TARGET_FILE:maya_kernels_cpu>
+                       $<TARGET_FILE:nemochonk_kernels>)
+    else()
+      add_test(NAME kernel_symbol_duplicates
+               COMMAND ${MAYA_KERNEL_DUP_PYTHON3}
+                       ${CMAKE_CURRENT_SOURCE_DIR}/tools/kernel_symbol_dup.py
+                       $<TARGET_FILE:maya_kernels_cpu> $<TARGET_FILE:nemochonk_kernels>)
+    endif()
+  endif()
+endif()
+
 # The model host (PLAN-migration P4 item 3 / MU-6; ref/ARCH-saguaro.md 1-3): `saguaro-model` serves any family
 # registered on include/saguaro/model/model.hpp over wire 3. saguaro_wire: the generated codec + the handshake
 # (runtime/wire, from wire/schema.toml); saguaro_host: the conversation store (runtime/conv), the step loop
