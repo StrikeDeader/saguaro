@@ -28,6 +28,10 @@ switch.
 | Room on a full card before a read: window graphs, then experts, then that read ends with an error | `card_room.hpp`, `qfn_host_engine.cpp` |
 | Pictures | `qfn_tower.cpp` |
 | Conversations, saves, shared openings | `runtime/conv` |
+| No memory call of the host while a decode window runs (one gate for all of them) | `device_gate()` |
+| The chats' RAM: the plan's room, and never more than is really free; then the experts' copies give way, then idle chats go to their files | `Store::host_room`, `app/model_host` |
+| A new chat in a short idle one's memory, so its captured windows go on | `Store::take_over` |
+| A long read and the answers take turns while the RAM does not hold every expert | `ReadPath::turn_ms`, `Model::read_turn_ms` |
 
 Not on the host: `ignore_eos`, videos, Metal. A long read keeps a restore point every 65,536 tokens only. A kernel launch
 that CUDA refuses for memory in the middle of a read still ends the engine; the room above is there to prevent it.
