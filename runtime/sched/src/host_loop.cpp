@@ -1208,7 +1208,7 @@ bool HostLoop::pic_build(Row& r, int64_t total, std::string& err) {
         }
         prev_end = start + n;
         r.pic_bufs.push_back(std::move(recs[i].rows));
-        r.pic_rows.push_back(model::PictureRows{start, n, recs[i].n_embd, r.pic_bufs.back().data()});
+        r.pic_rows.push_back(model::PictureRows{start, n, recs[i].n_embd, r.pic_bufs.back().data(), recs[i].nx, recs[i].ny});
     }
     r.pic_built = true;
     return true;

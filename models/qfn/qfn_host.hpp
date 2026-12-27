@@ -34,6 +34,13 @@ public:
     }
     // ... and after it moved the state on: where it stands, the tokens before that (the last two count).
     virtual void stand(const RowState& row, int64_t pos, std::span<const int32_t> tail) { (void) row, (void) pos, (void) tail; }
+    // A read's part up to the cell `reach`: its pictures' embedding rows by absolute position in `rows` (null: text) and
+    // every cell's position in the prompt path's table; reach 0: the table back to plain text.
+    virtual bool pictures(const RowState& row, std::span<const PictureRows> pics, int64_t reach, const float* const*& rows, std::string& err) {
+        (void) row, (void) reach, (void) err;
+        rows = nullptr;
+        return pics.empty();
+    }
     virtual void busy(const RowState& row, bool on) { (void) row, (void) on; }
     // Row t's logits of the last window, vocab() floats into `dst`, complete on return.
     virtual bool logits(int t, float* dst, bool on_device, std::string& err) = 0;

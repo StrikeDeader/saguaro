@@ -302,6 +302,7 @@ struct PictureRows {
     int64_t n = 0;                 // the rows' count (the picture's image tokens)
     int n_embd = 0;                // each row's width
     const float* rows = nullptr;   // n x n_embd, f32, row-major
+    int nx = 0, ny = 0;            // the picture's grid, columns and rows (n = nx x ny; a family with 2-D positions reads it)
 };
 
 // One read chunk's context (ARCH 3's ReadCtx; the contract is ARCH 2.1's). `logits`: where the chunk's

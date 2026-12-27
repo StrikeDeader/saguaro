@@ -56,6 +56,9 @@ inline constexpr const char* kFamily = "qfn";
 /// The engine's trained context (generate.cpp's --yarn-orig-ctx default; YaRN extends past it, the
 /// declaration names the trained one).
 inline constexpr int64_t kTrainedContext = 262144;
+/// The picture reader's VRAM while it encodes and its largest picture (vision "elastic_mib" and "max_tokens").
+inline constexpr uint64_t kVisionLoan = 1536ull << 20;
+inline constexpr int kPictureTokens = 1024;
 
 namespace sm = saguaro::model;
 
@@ -171,6 +174,12 @@ inline int64_t answer_reserve_cells(std::string_view family) {
 //   Streamed (--kv-resident below the context): kv_q8 and kv_scale live in the host tier whole - the card holds a cache
 //   of their pages, the seat's, not a part.
 
+/// A picture's place in a conversation: its first image token's cell and its grid.
+struct PictureRun {
+    int32_t at = 0, nx = 0, ny = 0;
+};
+inline constexpr int kMaxPictures = 4096;   // (IMG1's own limit)
+
 /// What a conversation carries beside its arrays (the "seq" part, host memory).
 struct SeqState {
     int64_t pos = 0;             ///< the positions the state holds
@@ -178,6 +187,8 @@ struct SeqState {
     int32_t prev[2] = {-1, -1};  ///< the last two tokens, oldest first (SessionState::ple_prev)
     int32_t rope_level = 0;      ///< SessionState::rope_level (YaRN)
     int32_t bound = 0;           ///< 1: written by a seat (a fresh part is all zeros)
+    int32_t n_pictures = 0;      ///< its pictures, in order (their cells' M-RoPE positions follow from them)
+    PictureRun pictures[kMaxPictures] = {};
 };
 
 /// One stage of the split, as its parts are declared: layers [begin, end) on `dev`.
@@ -236,11 +247,10 @@ inline std::vector<sm::StatePart> state_parts(const Geometry& geo, std::vector<S
         SP p;
         p.name = "seq";
         p.tiers = sm::Tier::host;
-        p.fixed_bytes = 64;
+        p.fixed_bytes = (sizeof(SeqState) + 63) / 64 * 64;
         p.dev = -1;
         out.push_back(p);
     }
-    static_assert(sizeof(SeqState) <= 64);
     // the drafter's own layer (one QSA layer's K/V, no indexer: mtp.cpp), with it on the last stage's card
     auto drafter = [&](const char* name, uint64_t bytes_per_cell) {
         SP p;
@@ -318,6 +328,9 @@ inline sm::ModelSpec describe(const Geometry& geo, std::vector<StageRange> stage
 
     s.state = state_parts(geo, std::move(stages), streamed);
     s.point_every = 16384;   // (--prompt-cache-every's default)
+    // SAGUARO_YARN_ELASTIC: a chat past it is at the YaRN level (SAGUARO_YARN_ELASTIC_THR as the engine reads it)
+    s.long_from = geo.trained_context;
+    if (const char* e = std::getenv("SAGUARO_YARN_ELASTIC_THR"); e != nullptr && std::atoll(e) > 0) s.long_from = std::atoll(e);
     // (no placement: the layer split's search prices the per-card report - split_search.cpp - and the
     // family reports none until then, so the host serves one card; no scratch: the session's per-stage
     // buffers are the engine's, not per-row)
@@ -466,6 +479,14 @@ inline sm::ModelSpec describe_config(const sm::ModelConfig& cfg) {
         for (size_t i = 0; i <= cuts.size(); ++i)
             stages.push_back({i ? cuts[i - 1] : 0, i < cuts.size() ? cuts[i] : geo.g.n_layers, cfg.devices.at(i)});
         s.state = state_parts(geo, stages, streamed);
+    }
+    if (!cfg.mmproj.empty()) {   // the picture reader (qfn_tower.hpp), an external program on the first card
+        sm::VisionSpec v;
+        v.peak_bytes = kVisionLoan;
+        v.tokens_per_picture = kPictureTokens;
+        v.served = true;
+        v.on_card = true;
+        s.vision = v;
     }
     if (!cfg.drafter) {   // (the design's order keeps the drafter's parts last)
         s.caps.drafts.clear();

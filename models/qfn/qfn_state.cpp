@@ -351,6 +351,67 @@ bool StateBinding::turn_dead_key(const RowState& row, float k, std::string& err)
     return false;
 }
 
+void StateBinding::drop_pictures(const RowState& row, int64_t from) {
+    SeqState& q = *p_->seats[(size_t) row.seat].seq;
+    while (q.n_pictures > 0 && q.pictures[q.n_pictures - 1].at >= from) --q.n_pictures;
+}
+
+bool StateBinding::add_pictures(const RowState& row, std::span<const PictureRows> pictures, std::string& err) {
+    SeqState& q = *p_->seats[(size_t) row.seat].seq;
+    for (const PictureRows& p : pictures) {
+        if (p.nx < 1 || p.ny < 1 || (int64_t) p.nx * p.ny != p.n) {
+            err = "the picture at position " + std::to_string(p.pos) + " has no grid of " + std::to_string(p.n) + " tokens";
+            return false;
+        }
+        if (q.n_pictures > 0 && p.pos <= q.pictures[q.n_pictures - 1].at) continue;   // (it is there already)
+        if (q.n_pictures >= kMaxPictures) {
+            err = "a conversation holds at most " + std::to_string(kMaxPictures) + " pictures";
+            return false;
+        }
+        q.pictures[q.n_pictures++] = {(int32_t) p.pos, (int32_t) p.nx, (int32_t) p.ny};
+    }
+    return true;
+}
+
+int StateBinding::pictures(const RowState& row) const { return p_->seats[(size_t) row.seat].seq->n_pictures; }
+
+int64_t StateBinding::pictures_end(const RowState& row) const {
+    const SeqState& q = *p_->seats[(size_t) row.seat].seq;
+    if (q.n_pictures == 0) return 0;
+    const PictureRun& p = q.pictures[q.n_pictures - 1];
+    return (int64_t) p.at + (int64_t) p.nx * p.ny;
+}
+
+uint64_t StateBinding::pictures_key(const RowState& row) const {
+    const SeqState& q = *p_->seats[(size_t) row.seat].seq;
+    if (q.n_pictures == 0) return 0;
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < q.n_pictures; ++i)
+        for (const int32_t x : {q.pictures[i].at, q.pictures[i].nx, q.pictures[i].ny}) h = (h ^ (uint32_t) x) * 1099511628211ull;
+    return h | 1;
+}
+
+// generate.cpp's rule: text counts on in all three; a picture's cells share t, h and w follow its grid, and the text
+// after it goes on at t + max(nx, ny).
+int32_t StateBinding::positions(const RowState& row, int64_t n, std::vector<int32_t>& thw) const {
+    const SeqState& q = *p_->seats[(size_t) row.seat].seq;
+    thw.resize((size_t) n * 3);
+    auto put = [&](int64_t c, int32_t t, int32_t h, int32_t w) {
+        if (c < n) thw[(size_t) c * 3] = t, thw[(size_t) c * 3 + 1] = h, thw[(size_t) c * 3 + 2] = w;
+    };
+    int64_t c = 0;
+    int32_t p = 0;
+    for (int i = 0; i < q.n_pictures; ++i) {
+        const PictureRun& r = q.pictures[i];
+        for (; c < r.at; ++c, ++p) put(c, p, p, p);
+        for (int32_t j = 0; j < r.nx * r.ny; ++j, ++c) put(c, p, p + j / r.nx, p + j % r.nx);
+        p += std::max(r.nx, r.ny);
+    }
+    const int32_t delta = p - (int32_t) c;
+    for (; c < n; ++c, ++p) put(c, p, p, p);
+    return delta;
+}
+
 void StateBinding::busy(const RowState& row, bool on) { p_->seats[(size_t) row.seat].busy = on; }
 
 }  // namespace saguaro::model::qfn
