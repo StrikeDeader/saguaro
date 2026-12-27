@@ -325,6 +325,16 @@ public:
         v.mark = &r.mark;
         return v;
     }
+    // Called with a record's id before the memory of a chat that decodes is moved (Model::settle).
+    std::function<void(uint64_t)> before_move;
+    model::SeqView view(Record& r) const {   // the row as a call sees it
+        model::SeqView v;
+        v.conv = r.id;
+        v.pos = (int64_t) r.fed.size();
+        v.kv = kv(r);
+        v.mark = &r.mark;
+        return v;
+    }
     const model::ModelSpec& spec() const { return spec_; }
     const StoreConfig& config() const { return cfg_; }
     void touch(Record& r) { r.stamp = ++tick_; }

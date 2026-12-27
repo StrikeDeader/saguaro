@@ -4,8 +4,12 @@
 
 #include "qfn_engine.hpp"
 
+#include "saguaro_qfn/exec/stage_serve.hpp"
+
 #include <algorithm>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -49,5 +53,21 @@ bool split_handoffs(const std::vector<int>& dev, size_t bytes, bool p2p, bool ov
 bool split_stage_init(int st, GpuStage& gs, const strata::core::ModelGeometry& g, const std::vector<int32_t>& host_res,
                       const uint8_t* blob, strata::core::RemoteExpertOpt* remote, bool batch, size_t graph_limit, int max_t,
                       SplitDrive& d, std::string& err);
+
+/// SAGUARO_STAGE_SERVE: a thread a stage serves its windows' doorbells, on the cores of its card's node.
+struct StageServing {
+    strata::exec::StagePools<Drive> pools;
+    std::vector<std::unique_ptr<strata::exec::StageServe<Drive>>> sv;   ///< one a stage; empty: off
+};
+struct StageServeInput {
+    int n = 0;                 ///< stages
+    int pars = 1;              ///< verifiers a stage (--pipeline-windows: 2)
+    bool split_only = false;   ///< =split: a stage working alone keeps to its own pool too
+    std::function<strata::core::Verifier&(int stage, int par)> ver;
+    SplitDrive* split[2] = {};
+};
+/// Starts the threads and hands each stage's run() and pipelined windows to its own (Linux; elsewhere nothing).
+void start_stage_serving(StageServing& s, const StageServeInput& in, const strata::config::Options& o, int64_t n_expert,
+                         strata::kernels::cpu::ExpertPool& pool);
 
 }  // namespace saguaro::model::qfn

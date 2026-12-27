@@ -289,6 +289,9 @@ struct SeqView {
     // The family's own note about the per-cell parts as they are now (0: a new conversation); the store keeps it with
     // them through parks and saves, and restoring a checkpoint does not set it back. QFN: the RoPE level of its keys.
     int32_t* mark = nullptr;
+    // The chat's Turbo on a decode row (Caps::turbo names what the family has; all off: exact, and every read is).
+    int turbo_drop = 0;   // the experts left out of each token's choice, the least wanted first (0: none)
+    int turbo_skip = 0;   // leave out what is slow to reach: 1 what only the drive holds, 2 what no card holds
 };
 
 // One picture's rows for a read (the host's picture step, host-pictures-141 step 1: the request's IMG1
@@ -312,6 +315,9 @@ struct ReadCtx {
     sample::LogitsWindow* logits = nullptr;
     ScratchView scratch;
     HandleSet* handles = nullptr;
+    // Set while the read runs when another request came: a family that can (reads_yield) ends the call at its next chunk
+    // (Status::stopped, done), and the host goes on with the read that has the least left.
+    const std::atomic<bool>* yield = nullptr;
     double decode_share = -1;   // read_begin(): the read stands back for steps under way for up to this share of its own time (< 0: never)
     std::span<const PictureRows> pictures;   // the read's pictures' rows (empty: a text read)
     int64_t total = 0;          // the whole prompt's length, this chunk a piece of it (0: not said)
@@ -537,6 +543,11 @@ public:
     virtual bool landed(int /*lane*/) { return true; }
     // Waits until the lane's logits are complete and the lane is free.
     virtual Status finish(int /*lane*/) { return {}; }
+    // After a finish() that went well, once the host has chosen: the cells each row of the step keeps, 1 .. its width, in
+    // the step's order.  The model may still be writing them behind this call - settle() waits.  A failure drops the rows.
+    virtual Status keep(int /*lane*/, std::span<const int> /*cells*/) { return {}; }
+    // Returns once nothing of the conversation's state is still being written: before the host moves, copies or frees it.
+    virtual void settle(uint64_t /*conv*/) {}
 
     // MTP / DSpark / DFlash heads live with the model; valid after bind(), owned by the model.
     virtual spec::ModelDrafter* drafter() { return nullptr; }
@@ -547,6 +558,10 @@ public:
     virtual void quiet() {}
     // The prompt tokens a prefill() call takes best, once bound (0: the host's default).
     virtual int read_chunk() const { return 0; }
+    // The store holds room for a prompt's whole length from its first chunk on (a family that borrows memory for its
+    // read's buffers would lay them out again at every growth).
+    virtual bool backs_whole_read() const { return false; }
+    virtual bool reads_yield() const { return false; }
     // The host's stop flag (a service stop, or the cancel of the chat whose read runs): handed over once, before the first call. A family whose prefill
     // works in pieces checks it between pieces and ends early with Status::stopped and `done` tokens written;
     // one-piece families ignore it and end at the call's end, as before.

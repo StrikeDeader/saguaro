@@ -424,7 +424,8 @@ inline bool split_cuts(const sm::ModelConfig& cfg, int64_t n_layers, std::vector
     for (size_t i = 0; i + 1 < n; ++i) {
         at += room[i];
         const int64_t lo = i == 0 ? 2 : cuts[i - 1] + 1;
-        cuts.push_back(std::clamp<int64_t>((int64_t) ((double) n_layers * at / total + 0.5), lo, n_layers - (int64_t) (n - 1 - i)));
+        // (the drafter is one layer more, on the last card)
+        cuts.push_back(std::clamp<int64_t>((int64_t) ((double) (n_layers + (cfg.drafter ? 1 : 0)) * at / total + 0.5), lo, n_layers - (int64_t) (n - 1 - i)));
     }
     return true;
 }
