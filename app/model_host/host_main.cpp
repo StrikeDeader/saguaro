@@ -1079,7 +1079,8 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     // (F5: the budget stands on every per-card plan - conversations past it park first, the idle ones --resident
     // kept beyond the plan's rows; the cache gives way only where it was sized to)
     const bool budgeted = hp.per_card && memory->device_backed() && mp.valid;
-    const bool book_as_used = budgeted && hp.cache.any && hp.gives_way();
+    // (a family whose chats share the context gives way on a refused allocation too, where the plan had room for all)
+    const bool book_as_used = budgeted && hp.cache.any && (hp.gives_way() || spec.caps.shares_context);
     if (budgeted) {
         const std::vector<uint64_t> cb = cache_bytes(hp.cache);
         std::vector<uint64_t> st;
