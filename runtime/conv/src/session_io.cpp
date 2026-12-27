@@ -15,8 +15,8 @@ constexpr size_t kAhead = 128u << 20;   // card bytes held for the writer at mos
 using Clock = std::chrono::steady_clock;
 }  // namespace
 
-SessionIo::SessionIo(CardCopy copy, int readers, std::function<void(bool)> tap)
-    : copy_(std::move(copy)), tap_(std::move(tap)), readers_n_(std::max(1, readers)) {}
+SessionIo::SessionIo(CardCopy copy, int readers, std::function<void(bool)> tap, std::function<void()> start)
+    : copy_(std::move(copy)), tap_(std::move(tap)), start_(std::move(start)), readers_n_(std::max(1, readers)) {}
 
 SessionIo::~SessionIo() {
     {
@@ -133,6 +133,7 @@ bool SessionIo::writing() const {
 }
 
 void SessionIo::writer() {
+    if (start_) start_();
     std::unique_lock lk(mu_);
     for (;;) {
         if (end_) {
@@ -239,6 +240,7 @@ void SessionIo::run(Save& s) {
 }
 
 void SessionIo::reader() {
+    if (start_) start_();
     std::unique_lock lk(mu_);
     for (;;) {
         cv_.wait(lk, [&] { return end_ || !fetches_.empty(); });

@@ -18,6 +18,8 @@
 
 namespace saguaro::model::qfn {
 
+void own_cpus();   // the calling thread off the host thread's core
+
 class ReadPath {
 public:
     explicit ReadPath(LoadState& st);

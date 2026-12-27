@@ -13,6 +13,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <system_error>
+#include <thread>
 #include <utility>
 
 namespace saguaro::conv {
@@ -53,6 +55,44 @@ const model::PartRegion& primary(const model::StatePart& p, const model::PartVie
 }
 model::PartRegion& primary(const model::StatePart& p, model::PartView& v) {
     return p.tiers == model::Tier::host ? v.host : v.vram;
+}
+
+// the file's byte ranges into fresh vectors, by up to 8 threads in 8 MiB pieces
+template <class Span>
+bool read_spans(const std::string& path, const std::vector<Span>& spans) {
+    constexpr uint64_t kPiece = 8u << 20;
+    struct Bit {
+        size_t span;
+        uint64_t off, n;
+    };
+    std::vector<Bit> pieces;
+    for (size_t i = 0; i < spans.size(); ++i)
+        for (uint64_t o = 0; o < spans[i].n; o += kPiece) pieces.push_back({i, o, std::min(kPiece, spans[i].n - o)});
+    std::atomic<bool> ok{true};
+    auto run = [&](size_t count, auto&& each) {
+        std::atomic<size_t> next{0};
+        auto work = [&] {
+            try {
+                std::ifstream in(path, std::ios::binary);
+                for (size_t i; ok && (i = next++) < count;)
+                    if (!each(in, i)) ok = false;
+            } catch (const std::exception&) { ok = false; }   // (no memory for it: the file does not come back)
+        };
+        std::vector<std::thread> more;
+        const size_t threads = std::min<size_t>({8, count, std::max(1u, std::thread::hardware_concurrency() / 2)});
+        try {
+            for (size_t t = 1; t < threads; ++t) more.emplace_back(work);
+        } catch (const std::system_error&) {}   // (fewer threads)
+        work();
+        for (std::thread& t : more) t.join();
+    };
+    run(spans.size(), [&](std::ifstream&, size_t i) { spans[i].to->resize(spans[i].n); return true; });
+    run(pieces.size(), [&](std::ifstream& in, size_t i) {
+        const Bit& p = pieces[i];
+        return in.seekg((std::streamoff) (spans[p.span].at + p.off)) &&
+               in.read(reinterpret_cast<char*>(spans[p.span].to->data() + p.off), (std::streamsize) p.n);
+    });
+    return ok;
 }
 
 int64_t runs(const model::StatePart& p) { return std::max(1, p.blocks); }
@@ -142,7 +182,7 @@ Store::Store(const model::ModelSpec& spec, mem::PartMemory& memory, StoreConfig 
         if (spec_.state[i].tiers == model::Tier::host) cfg_.part_dev[i] = -1;
     if (!cfg_.dir.empty())
         io_ = std::make_unique<SessionIo>(
-            [this](void* d, const void* p, int dev, size_t n) { return mem_.copy(d, -1, p, dev, n); }, cfg_.readers, cfg_.io_tap);
+            [this](void* d, const void* p, int dev, size_t n) { return mem_.copy(d, -1, p, dev, n); }, cfg_.readers, cfg_.io_tap, cfg_.io_start);
 }
 
 Store::~Store() {
@@ -1597,6 +1637,11 @@ bool Store::read_file(const std::string& path, Record& r, bool header_only, std:
     // the parts' blobs: as many as the spec declares, each the size the spec makes it (a per-cell part's
     // used positions, a fixed part's bytes); the checkpoint's: none, or one per part (per-cell ones empty)
     const size_t np = spec_.state.size();
+    struct Span {
+        std::vector<uint8_t>* to;
+        uint64_t at, n;
+    };
+    std::vector<Span> spans;
     auto blobs = [&](std::vector<std::vector<uint8_t>>& v, bool ckpt) {
         uint64_t k = 0;
         if (!get_u64(in, k) || (k != np && !(ckpt && k == 0))) return false;
@@ -1606,13 +1651,16 @@ bool Store::read_file(const std::string& path, Record& r, bool header_only, std:
             const uint64_t want = ckpt ? (per_cell(p) ? 0 : (uint64_t) p.fixed_bytes) : part_bytes(i, (int64_t) r.fed.size());
             uint64_t m = 0;
             if (!get_u64(in, m) || m != want || m > left()) return false;
-            v[i].resize(m);
-            if (m && !in.read(reinterpret_cast<char*>(v[i].data()), (std::streamsize) m)) return false;
+            const uint64_t at = (uint64_t) in.tellg();
+            if (m) spans.push_back(Span{&v[i], at, m});
+            if (m && !in.seekg((std::streamoff) (at + m))) return false;
         }
         return true;
     };
     bool read = blobs(*bytes, false) && blobs(r.ckpt_fixed, true);
     for (Point& q : r.points) read = read && blobs(q.fixed, true) && q.fixed.size() == np;
+    // several threads: one spends longer on the fresh memory than on the file, and a first token waits for it
+    if (read) read = read_spans(path, spans);
     if (!read) {
         err = "conv: " + path + " is truncated or does not match the model's state parts";
         r.ckpt_fixed.clear();

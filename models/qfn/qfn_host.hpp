@@ -75,6 +75,7 @@ public:
     virtual uint64_t give_ram(uint64_t bytes) { (void) bytes; return 0; }
     virtual int64_t expert_ram_held() const { return -1; }
     virtual void quiet() {}
+    virtual void side_thread() {}   // Model's call of the same name
     virtual void set_stop_flag(const std::atomic<bool>* flag) { (void) flag; }
 };
 

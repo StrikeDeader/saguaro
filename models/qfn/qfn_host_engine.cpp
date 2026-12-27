@@ -171,6 +171,7 @@ public:
     }
     void read_beside(bool on) { pipe_.read_beside(on); }   // the doorbells are served while a read has this thread's place
 
+    void side_thread() override { own_cpus(); }
     int64_t read_chunk() const override { return read_ ? read_->chunk() : 0; }
     bool reads_beside() const override { return read_ && read_->beside(); }
     Status read(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override {

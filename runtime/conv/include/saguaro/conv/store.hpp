@@ -80,6 +80,7 @@ struct StoreConfig {
                                    // 0: no floor): the oldest files that are nothing else leave for it, or the save is refused
     std::function<uint64_t()> disk_free;       // tests: the disk's free bytes
     std::function<void(bool write)> io_tap;    // tests: SessionIo's
+    std::function<void()> io_start;            // SessionIo's `start`
     int readers = 4;               // files read at once
     std::string identity;          // the model's identity (family + pack + state layout): a file of another drops
     std::vector<int> part_dev;     // each part's device (the plan's; -1 for a host part)

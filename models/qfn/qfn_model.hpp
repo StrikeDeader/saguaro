@@ -40,6 +40,7 @@ public:
     int read_chunk() const override;
     bool backs_whole_read() const override { return true; }
     bool reads_yield() const override { return true; }
+    void side_thread() const override;
     bool reads_beside() const override;
     saguaro::model::Status read_begin(const saguaro::model::SeqView& row, std::span<const int32_t> chunk,
                                       saguaro::model::ReadCtx& ctx) override;

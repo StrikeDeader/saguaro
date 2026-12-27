@@ -53,7 +53,8 @@ class SessionIo {
 public:
     using CardCopy = std::function<bool(void* dst, const void* src, int dev, size_t n)>;
     // `tap`: tests - called on the io threads before each block written and each file read
-    SessionIo(CardCopy copy, int readers, std::function<void(bool write)> tap = {});
+    // `start`: called first on each io thread (it inherits the CPUs of the thread that asked)
+    SessionIo(CardCopy copy, int readers, std::function<void(bool write)> tap = {}, std::function<void()> start = {});
     ~SessionIo();   // queued work is dropped, running work stopped
     void on_change(std::function<void()> f);   // called on the io threads: a job ended, or the writer wants card bytes
 
@@ -76,6 +77,7 @@ private:
 
     CardCopy copy_;
     std::function<void(bool)> tap_;
+    std::function<void()> start_;
     int readers_n_;
     std::mutex call_mu_;                // held through a call of on_change_: its owner may go once it is unset
     std::function<void()> on_change_;
