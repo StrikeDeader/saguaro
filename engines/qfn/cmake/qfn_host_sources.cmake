@@ -140,6 +140,7 @@ set(SAGUARO_QFN_SRC_PROGRAM
   ../../models/qfn/qfn_state.cpp
   ../../models/qfn/qfn_read.cpp
   ../../models/qfn/qfn_step.cpp     # the host's decode step over the stages
+  ../../models/qfn/qfn_turbo.cpp
   ../../models/qfn/qfn_tier.cpp      # the adaptive expert tier, the resident RAM copy, the elastic K/V
   ../../models/qfn/qfn_resident.cpp
   ../../models/qfn/qfn_kv_room.cpp
