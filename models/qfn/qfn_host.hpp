@@ -15,7 +15,7 @@ namespace saguaro::model::qfn {
 // What the host's plan says about the experts, before the load.
 struct ExpertPlan {
     const mem::HostBook* book = nullptr;     // the host's RAM
-    int64_t ram_bytes = -1;                  // the RAM the plan leaves the experts (0: every one is on a card, as planned; -1: no word)
+    int64_t ram_bytes = -1;                  // the RAM the plan leaves the experts (-1: no word)
     std::vector<int64_t> cache_slots;        // a card's experts as planned (-1: all of its layers'); empty: no word
 };
 

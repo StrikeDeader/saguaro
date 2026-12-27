@@ -94,13 +94,13 @@ SharedExperts::~SharedExperts() {
 bool SharedExperts::open(experts::ExpertLayout layout, const std::vector<Pair>& ranked, const SharedExpertOptions& o,
                          std::string& err) {
     const mem::HostBook* book = o.book;
-    auto available = [book]() -> uint64_t {
-        if (book != nullptr && book->free) return book->expert_room();
+    auto available = [book, granted = o.granted]() -> uint64_t {
+        if (book != nullptr && book->free) return granted ? book->free() : book->expert_room();
         strata::core::detail::HostMemory hm;
         return strata::core::detail::host_available_memory(hm) ? std::min(hm.available, hm.commit) : ~uint64_t{0};
     };
     pins_ = std::make_unique<Pins>();
-    mem_ = std::make_unique<experts::OsHostMem>(pins_.get(), book != nullptr ? book->ledger : nullptr, available);
+    mem_ = std::make_unique<experts::OsHostMem>(pins_.get(), nullptr, available);   // (the host books what Model::expert_ram_held says)
     src_ = std::make_unique<experts::TieredSource>(std::move(layout), *mem_);
     const experts::ExpertLayout& x = src_->layout();
     uint64_t all = 0;
