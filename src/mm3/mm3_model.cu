@@ -53,6 +53,7 @@
 #include "mm3_os.hpp"
 #include "mm3_sizes.hpp"
 #include "mm3_state_gate.hpp"
+#include "mm3_take.hpp"
 #include "mm3_tp.hpp"
 #include "mm3_vision.hpp"
 #include "mm3_vmm.hpp"
@@ -760,35 +761,22 @@ struct Model::Impl {
     }
     // at least `bytes` of d's VRAM freed: the coldest resident experts (the profile's and this run's routings) leave
     // VRAM - each layer's kept ones moved into the slots below its new end, the region's tail unmapped.  A layer keeps
-    // a quarter of its load's experts; a host-free layer keeps all
+    // a quarter of its load's experts; a host-free layer keeps all.  (host_kv: a layer keeps one, and what can be freed
+    // is, also when it is less than `bytes`)
     bool ctx_take(Dev& d, size_t bytes, std::string& err) {
-        struct C {
-            uint32_t n;
-            int li, e;
-        };
-        std::vector<C> c;
+        std::vector<ColdExpert> c;
+        std::map<int, TakeLayer> held;
         for (int li : d.layers) {
             const Layer& l = L[(size_t) li];
             if (!l.moe || l.hf || l.resv.base == 0) continue;
+            held[li] = {l.blob, l.resv.mapped, l.res_ids.size(), (size_t) std::max(1, o.host_kv ? 0 : l.res_cap / 4)};
             for (int e : l.res_ids) c.push_back({prof[(size_t) li * g.n_exp + e], li, e});
         }
-        std::stable_sort(c.begin(), c.end(), [](const C& a, const C& b) { return a.n < b.n; });
-        std::map<int, std::vector<int>> pick;
-        auto freed_of = [&](int li, size_t k) {
-            const Layer& l = L[(size_t) li];
-            return l.resv.mapped - std::min(l.resv.mapped, l.resv.round((l.res_ids.size() - k) * l.blob));
-        };
-        size_t freed = 0;
-        for (const C& x : c) {
-            if (freed >= bytes) break;
-            const Layer& l = L[(size_t) x.li];
-            std::vector<int>& v = pick[x.li];
-            if ((int) (l.res_ids.size() - v.size()) <= std::max(1, o.host_kv ? 0 : l.res_cap / 4)) continue;
-            const size_t before = freed_of(x.li, v.size());
-            v.push_back(x.e);
-            freed += freed_of(x.li, v.size()) - before;
-        }
-        if (freed < bytes) {
+        const Take take = pick_cold(std::move(c), held, bytes, o.host_kv,
+                                    [&](int li, size_t b) { return L[(size_t) li].resv.round(b); });
+        const auto& pick = take.pick;
+        const size_t freed = take.freed;
+        if (!take.go) {
             err = "CUDA" + std::to_string(d.id) + ": no VRAM for the context (" + std::to_string(bytes >> 20) +
                   " MB wanted, the experts that may leave give " + std::to_string(freed >> 20) + " MB)";
             return false;
@@ -2413,8 +2401,7 @@ struct Model::Impl {
         inv_freq.resize((size_t) g.n_rot / 2);
         k::rope_inv_freq(g.theta, g.n_rot, inv_freq.data());
         inv_dev.resize(D.size());
-        if (const char* sv = ::mm3::env("MM3_ATTN_SPLIT")) attn_splits = std::max(1, std::atoi(sv));
-        attn_splits = std::min(attn_splits, g.topk);
+        attn_splits = attn_splits_of(g);
         const int T = o.chunk;
         // KV streaming (--kv-resident): the VRAM caches a ring of the last kv_ring positions (whole blocks, 4096 and a
         // prompt chunk at least), the rest of the context read from host memory; 0: all in VRAM
@@ -5791,20 +5778,17 @@ bool Model::set_host_kv(int s, const HostKv* layers, std::string& err) {
         err = "set_host_kv: sequence " + std::to_string(s) + " of an engine that holds its own caches";
         return false;
     }
+    // (every layer checked before the first is written: a refusal leaves the sequence as it was)
+    const bool k16 = p->o.kv_k == k::kKvBf16, v16 = p->o.kv_v == k::kKvBf16;
+    if (const std::string why = host_kv_fault(layers, p->L.size(), k16, v16); !why.empty()) {
+        err = "set_host_kv: " + why;
+        return false;
+    }
     bool moved = false;
     for (size_t li = 0; li < p->L.size(); ++li) {
         Layer& l = p->L[li];
         Layer::SeqKv& c = l.sk[(size_t) s];
         const HostKv& h = layers[li];
-        const bool k16 = p->o.kv_k == k::kKvBf16, v16 = p->o.kv_v == k::kKvBf16;
-        if (h.split > 0 && (k16 || v16 || !h.hkc || !h.hks || !h.hvc || !h.hvs)) {
-            err = "set_host_kv: layer " + std::to_string(li) + " has no host rows below position " + std::to_string(h.split);
-            return false;
-        }
-        if (h.kc == nullptr || h.vc == nullptr || h.ic == nullptr || (!k16 && h.ks == nullptr) || (!v16 && h.vs == nullptr)) {
-            err = "set_host_kv: layer " + std::to_string(li) + " has no memory for its caches";
-            return false;
-        }
         moved |= c.ic != h.ic || (k16 ? (uint8_t*) c.kc : c.kvq.kc) != h.kc || (v16 ? (uint8_t*) c.vc : c.kvq.vc) != h.vc ||
                  c.kvq.ks != h.ks || c.kvq.vs != h.vs || c.kvh.split != h.split || c.kvh.q.kc != h.hkc ||
                  c.kvh.q.ks != h.hks || c.kvh.q.vc != h.hvc || c.kvh.q.vs != h.hvs;
