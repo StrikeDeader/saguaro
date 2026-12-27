@@ -5494,7 +5494,7 @@ int QfnEngine::load_tiers() {
     // 1.3.5-rc4 Mac gate's fix counting the decode window beside the PLE table - and this fallback's resident
     // file tier is not that shape.)
 #if !defined(SAGUARO_GPU_METAL)
-    if (!o.mmap_experts && !o.resident_cpu_experts && o.resident_budget == 0 && o.shared_expert_arena.empty()) {
+    if (!state_.shared_experts && !o.mmap_experts && !o.resident_cpu_experts && o.resident_budget == 0 && o.shared_expert_arena.empty()) {
         // the headroom the resident mode the fallback runs as keeps (--resident-budget-gib's parse, above)
         uint64_t headroom = 4ull << 30;
         if (const char* v = std::getenv("SAGUARO_RESIDENT_HEADROOM_GIB"); v != nullptr && std::atof(v) >= 0.0)
@@ -5664,7 +5664,13 @@ int QfnEngine::load_tiers() {
             }
         }
     }
-    if (o.mmap_experts) {
+    if (state_.shared_experts) {
+        srcp = state_.shared_experts(profile, err);
+        if (srcp == nullptr) {
+            std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+            return 1;
+        }
+    } else if (o.mmap_experts) {
         // FileExpertSource maps the pack's experts.bin: a canonical pack has it; a native (IQ) pack has it when
         // built with `tools/iq_pack.py --experts-bin` (the per-layer blob sizes of its layout, PR #121).  The low-RAM
         // mode: the experts come from the file through the OS cache instead of a pinned copy in RAM, for a PC whose

@@ -29,6 +29,8 @@ HostEngineFactory host_engine();
 
 // SAGUARO_QFN_HOST=1: bind() loads the engine.  Off by default.
 bool host_switch_on();
+// SAGUARO_QFN_HOST_EXPERTS=1: the experts the card does not hold follow the routing (qfn_tier.hpp).  Off by default.
+bool host_experts_on();
 
 inline constexpr int kHostWindow = 4;                   // the widest window the host seat asks for
 
