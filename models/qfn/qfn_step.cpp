@@ -123,7 +123,7 @@ bool StepPipe::begin(int lane, const Step& step, StepOut& out, std::string& err)
         err = "the logits window holds " + std::to_string(out.logits.vocab) + " tokens a row, the model has " + std::to_string(s_.vocab);
         return false;
     }
-    if (windows_.empty() && told_.windows > 0 && std::chrono::steady_clock::now() - told_.last > std::chrono::milliseconds(700)) timing_line();
+    if (told_.windows >= 1000 || (windows_.empty() && told_.windows > 0 && std::chrono::steady_clock::now() - told_.last > std::chrono::milliseconds(700))) timing_line();
     if (step_begins && !step_begins(err)) return false;
     verdict_ = -1;
     l.rows.assign((size_t) R, {});
@@ -357,7 +357,8 @@ bool StepPipe::pump(bool wait) {
             wreck(err);
             return false;
         }
-        if (--(w->lane < 0 ? runs_on_ : lanes_[(size_t) w->lane].left) == 0 && w->lane >= 0 && n > 1)
+        if (--(w->lane < 0 ? runs_on_ : lanes_[(size_t) w->lane].left) == 0 && w->lane >= 0 && n > 1 &&
+            lanes_[(size_t) w->lane].width > 1)   // (a step of one token a chat has neither: the card goes on at once)
             verdict_ = w->lane, verdict_at_ = std::chrono::steady_clock::now();
         std::erase_if(windows_, [&](const auto& x) { return x.get() == w; });
     }
