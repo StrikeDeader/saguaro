@@ -194,6 +194,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     if (!cache_ok) { err = "CUDA" + std::to_string(device) + " experts: " + err; close(); return false; }
     for (const auto& pair : selected) {
         const int32_t slot = cache_.admit(pair.first, pair.second);
+        const reader_fence::AsyncHold hold = source.mark_reads_async();   // before the latch: the fill reads the blob
         const uint8_t* blob = source.blob(pair.first, pair.second);
         if (slot < 0 || !blob || !cache_.fill_slot_blocking(slot, blob, err, (int64_t) lay.blob_bytes(pair.first))) {
             err = "CUDA" + std::to_string(device) + " experts: " +
@@ -202,10 +203,13 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         }
     }
     const auto& first = selected.front();
-    if (!cache_.verify_slot(cache_.slot_of(first.first, first.second), source.blob(first.first, first.second),
-                            err, (int64_t) lay.blob_bytes(first.first))) {
-        err = "CUDA" + std::to_string(device) + " experts: " + err;
-        close(); return false;
+    {
+        const reader_fence::AsyncHold hold = source.mark_reads_async();
+        if (!cache_.verify_slot(cache_.slot_of(first.first, first.second), source.blob(first.first, first.second),
+                                err, (int64_t) lay.blob_bytes(first.first))) {
+            err = "CUDA" + std::to_string(device) + " experts: " + err;
+            close(); return false;
+        }
     }
 
     const size_t scratch = std::max<size_t>(

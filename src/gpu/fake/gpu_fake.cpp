@@ -258,6 +258,10 @@ Error device_get_attribute(int attr, int* v, int dev) {
         *v = (st().cfg.unified || st().cfg.integrated) ? 1 : 0;
         return kSuccess;
     }
+    if (attr == kAttrCcMajor || attr == kAttrCcMinor) {
+        *v = attr == kAttrCcMajor ? st().cfg.major : st().cfg.minor;
+        return kSuccess;
+    }
     set_err(kErrorInvalidValue);
     return kErrorInvalidValue;
 }

@@ -179,10 +179,11 @@ Then, before any host - and so before any card step - is touched, the gate runs 
 the same checkout (PLAN-old-compiler-gate item 2): the tree built with the old PC's own toolchain - Ubuntu
 22.04's GCC 11, CUDA 12.0, sm_61 - in a docker container (1.4.0-rc1 did not compile there, and nothing noticed
 before the install on a PC with GCC 13).  A failed target refuses the deployment here; where docker does not
-exist the step is NOT-RUN (a plain line, the gate proceeds - the check needs a box with docker).  Before
-building its ~11.4 GB image the check checks docker's data folder for 20 GB free and skips (SKIPPED, never a
-PASS) when it is short; --skip-old-compiler leaves the step out the same way.  --dry-run never reaches it
-either.
+exist the step is NOT-RUN (a plain line, the gate proceeds - the check needs a box with docker).  Before the
+step builds or compiles it checks the room of the disks it really uses - docker's data folder for its ~11.4 GB
+image, the checkout's filesystem for the container's build folders - and skips (SKIPPED, never a PASS, with
+the figures) when either is short (gate-disk-full-142 item 1); --skip-old-compiler leaves the step out the
+same way.  --dry-run never reaches it either.
 
 The beta install is set up once with the stock commands (its model, its own port, beside production); the gate
 updates its code and runs the checks.  The served-smoke and restart-saves steps run the install's own run config
@@ -3155,10 +3156,12 @@ def old_compiler_precheck(run=None, skip=False) -> int:
     toolchain (Ubuntu 22.04's GCC 11, CUDA 12.0, sm_61 - the box 1.4.0-rc1's install broke on, with nothing
     noticing before the install) is not deployed to find that out on the host.  The check's own verdict is the
     step's: 0 pass, 1 a target failed (the gate refuses - 2), 3 no docker (NOT-RUN: a plain line, the gate
-    proceeds - the check needs a box with docker), 4 SKIPPED (docker's data folder short of the 20 GB a
-    ~11.4 GB image build needs, or --skip-old-compiler: shown as SKIPPED, never a PASS, the gate proceeds),
-    5 disk full (the image build failed with no space left: named as disk full, not as a build failure on an
-    old PC).  `run` is the command runner (tools/test_release_gate.py fakes it); the check's own output
+    proceeds - the check needs a box with docker), 4 SKIPPED (a disk the step needs - docker's data folder
+    for its ~11.4 GB image, the checkout's filesystem for its build folders - is short of its room, or
+    --skip-old-compiler: shown as SKIPPED, never a PASS, the gate proceeds),
+    5 disk full (the check ran out of disk space - the image build failed with no space left, or the
+    container's own compile did: named as "disk full at <path>", not as a build failure on an old PC).
+    `run` is the command runner (tools/test_release_gate.py fakes it); the check's own output
     streams to the gate's."""
     if skip:
         print("SKIPPED: --skip-old-compiler - the old-compiler check was left out of this run; nothing was "
@@ -3171,13 +3174,14 @@ def old_compiler_precheck(run=None, skip=False) -> int:
         print("NOT-RUN: no docker on this box - the old-compiler check could not run; the gate proceeds")
         return 0
     if rc == 4:
-        print("SKIPPED: the old-compiler check was skipped (see above: docker's data folder is short of the "
-              "20 GB an image build needs, or the check was left out); the gate proceeds - not a PASS")
+        print("SKIPPED: the old-compiler check was skipped (see above: a disk the step needs - docker's data "
+              "folder for its image, the checkout's filesystem for its build folders - is short of its room, "
+              "or the check was left out); the gate proceeds - not a PASS")
         return 0
     if rc == 5:
-        print("disk full: the old-compiler check could not build its docker image (see above: no space left "
-              "on docker's data folder) - free space there and re-run; this is not a build failure on an "
-              "old PC")
+        print("disk full: the old-compiler check ran out of disk space (see above: no space left on "
+              "docker's data folder or on the checkout's filesystem for its build folders) - free space "
+              "and re-run; this is not a build failure on an old PC")
         return 2
     if rc != 0:
         print(f"refused: the old-compiler check failed on this checkout - the tree does not build on an old "

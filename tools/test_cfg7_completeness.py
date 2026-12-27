@@ -311,10 +311,12 @@ KEY_PINS = {
     "serve/model_host.py": {                  # (the model host's driver: the descriptor its command line is built
         "copy_count": X(DESC),                #  (serve/host_copies.py writes it)
         "draft_fixed": X(DESC),
+        "root_doc": X(DESC),
         "devices": X(DESC),                   #  from - the generic host's settings move into settings.toml with
         "engine": X(DESC),                    #  the host's P6 entry, a follow-up)
         "exe": X(VISION_EXE),
         "family": X(IDENTITY),
+        "gpu": X(DESC),
         "layout": X(DESC),
         "mmproj": X(DESC),                    #  (the vision tower's file; absent: no pictures)
         "numa": X(DESC),
@@ -444,8 +446,10 @@ KEY_PINS = {
         "log": X(DESC),
         "max_context": K("max_context"),     # (a model-host config's top-level context - saguaro-model takes its flags as config keys; setup_plan_check reads it back, config_context_parallel)
         "model_name": X(IDENTITY),
+        "mtp_pack": X(DESC),
         "no_peer": K("no_peer"),             # (1.3.11 setup-peer-device-mismatch: the setup's record - a settings.toml entry since settings-1311-env-to-toml)
         "open_browser": K("open_browser"),
+        "pack": X(DESC),
         "parallel": K("parallel"),
         "port": K("port"),
         "pre": N(TOK_META),

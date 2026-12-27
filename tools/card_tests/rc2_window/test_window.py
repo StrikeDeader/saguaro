@@ -503,7 +503,7 @@ class TestSharedDefault(WindowCase):
                "off": {"env": {"NEMOCHONK_MMVQ_IL": "0", "FAKE_DELAY": "0"}},
                "on": {"env": {"NEMOCHONK_MMVQ_IL": "1", "FAKE_DELAY": "0"}},
                "reload": True, "default_arm": "on", "default_value": "1",
-               "default_evidence": "models/nemochonk/kernels/mm_il_table.hpp:155"}
+               "default_evidence": "models/nemochonk/kernels/mm_il_table.hpp:il_on"}
 
     def test_the_side_that_is_the_default_rides_the_models_one_default_load(self):
         self.switches.write_text(json.dumps([self.CLAIMED]))
@@ -527,6 +527,17 @@ class TestSharedDefault(WindowCase):
 
     def test_an_unverifiable_default_claim_loads_both_sides(self):
         bad = dict(self.CLAIMED, default_evidence="tools/card_tests/rc2_window/layouts.json:1")
+        self.switches.write_text(json.dumps([bad]))
+        self.run_runner(["--steps", "3"], expect=0)
+        self.assertEqual(self.records(), ["nc-nemochonk_mmvq_il-off", "nc-nemochonk_mmvq_il-on"])
+        row = self.by_step()["switches"]["switches"][0]
+        self.assertIsNone(row["default_arm"])
+        self.assertIn("does not name", row["default_why"])
+
+    def test_an_evidence_marker_the_file_does_not_have_loads_both_sides(self):
+        # (the marker form's own failure: the file is there, the reader function it names is not)
+        bad = dict(self.CLAIMED,
+                   default_evidence="models/nemochonk/kernels/mm_il_table.hpp:no_such_reader")
         self.switches.write_text(json.dumps([bad]))
         self.run_runner(["--steps", "3"], expect=0)
         self.assertEqual(self.records(), ["nc-nemochonk_mmvq_il-off", "nc-nemochonk_mmvq_il-on"])
@@ -578,7 +589,7 @@ class TestDrift(WindowCase):
               "off": {"env": {"NEMOCHONK_MMVQ_IL": "0", "FAKE_ANSWER": "same", "FAKE_DELAY": "0.002"}},
               "on": {"env": {"NEMOCHONK_MMVQ_IL": "1", "FAKE_ANSWER": "same", "FAKE_DELAY": "0"}},
               "reload": True, "default_arm": "on", "default_value": "1",
-              "default_evidence": "models/nemochonk/kernels/mm_il_table.hpp:155"}
+              "default_evidence": "models/nemochonk/kernels/mm_il_table.hpp:il_on"}
 
     def test_a_gain_inside_the_drift_of_the_two_default_loads_ships_not_decided(self):
         self.switches.write_text(json.dumps([self.SWITCH]))

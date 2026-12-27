@@ -35,6 +35,8 @@ inline constexpr int64_t kContext = 1024;
 
 uint64_t mix(uint64_t h, int32_t tok);
 int32_t next_token(uint64_t h);
+// The logits row the model writes at the state `h` (host-logprobs-142: the tests' known logits).
+void write_logits(float* row, uint64_t h);
 // The greedy continuation of `prompt`: n tokens, stopping after `stop` when it is >= 0.
 std::vector<int32_t> toy_greedy(const std::vector<int32_t>& prompt, int n, int32_t stop = -1);
 

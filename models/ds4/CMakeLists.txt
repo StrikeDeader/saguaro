@@ -1,9 +1,14 @@
-# models/ds4/CMakeLists.txt - the DS4 family (DeepSeek-V4.1-Flash + ERNIE-5.5's engine; PLAN-p7-ds4-port-1
-# unit 1): the ARCH 3 declaration (ds4_spec.hpp - pure), the Model implementation over today's engine
-# (ds4_runtime.cpp) and the registration (register.cpp). The runtime Model and the registration compile
-# into maya-ds4 - the root CMakeLists adds them there (target_sources), since the Model implementation
-# needs the engine's objects. What is here: the family's two CPU tests (the declaration's arithmetic +
-# the Ledger route), no GPU, no engine.
+# models/ds4/CMakeLists.txt - the DS4 family (DeepSeek-V4.1-Flash; docs/design/DS4-ON-HOST.md): what the model host
+# links on every build - the pack's sizes, the declaration, the registration (ds4_pack.hpp, register.cpp; no device
+# code) - and the family's CPU tests. The Model over the engine (ds4_runtime.cpp) needs the engine's objects: the root
+# CMakeLists compiles it into maya-ds4 and, with SAGUARO_HOST_DS4, links it into saguaro-model.
+add_library(ds4_model STATIC register.cpp)
+target_include_directories(ds4_model PUBLIC ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
+                                            ${PROJECT_SOURCE_DIR}/runtime/mem/include
+                                            ${PROJECT_SOURCE_DIR}/runtime/exec/include
+                                            ${PROJECT_SOURCE_DIR}/runtime/sample/include)
+target_link_libraries(ds4_model PRIVATE maya_warnings)
+
 if(MAYA_BUILD_TESTS)
   # the declaration: the state parts, the caps, the compiled answer_reserve, the KV arithmetic (the
   # engine's ds4_kernels.cuh:33 rows re-derived), the pack's ds4.txt parser - synthetic geometry + a
@@ -40,4 +45,12 @@ if(MAYA_BUILD_TESTS)
   # declaration's test writes), asserting the JSON's family / answer_reserve / KV rows and the exit code.
   add_test(NAME ds4_describe_test COMMAND ds4_describe --describe ${PROJECT_SOURCE_DIR}/models/ds4/tests/fixture)
   set_tests_properties(ds4_describe_test PROPERTIES PASS_REGULAR_EXPRESSION "\"family\": \"ds4\"")
+
+  # the pack's sizes, the host's declaration, what it refuses, the state through the host's Store (a made-up pack)
+  add_executable(ds4_pack_test tests/ds4_pack_test.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/store.cpp
+                 ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_io.cpp
+                 ${PROJECT_SOURCE_DIR}/runtime/mem/src/part_memory_host.cpp)
+  target_include_directories(ds4_pack_test PRIVATE ${PROJECT_SOURCE_DIR}/runtime/conv/include)
+  target_link_libraries(ds4_pack_test PRIVATE ds4_model Threads::Threads maya_warnings)
+  add_test(NAME ds4_pack_test COMMAND ds4_pack_test)
 endif()

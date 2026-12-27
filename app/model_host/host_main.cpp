@@ -1,6 +1,7 @@
 // app/model_host/host_main.cpp - `saguaro-model` (host_main.hpp has the usage).
 #include "host_main.hpp"
 #include "host_plan.hpp"
+#include "host_ram.hpp"
 
 #include "saguaro/artifact/gguf_reader.hpp"
 #include "saguaro/platform/protocol_out.hpp"
@@ -88,6 +89,7 @@ uint64_t total_ram_bytes() {
 }
 
 struct Args {
+    std::string kv;   // the K/V format (model.hpp's Caps::kv_formats; empty: the family's default)
     std::string family, pack, session_dir, mode = "serve", layout, mtp, mmproj, vision_exe;
     std::string settings_file;   // --settings-file <config>: the config's keys are the defaults (PLAN-model-host-plan-141)
     std::vector<int> devices{0}, numa;
@@ -106,6 +108,7 @@ struct Args {
     double save_delay = 120;
     int copies = 1;                 // the processes that serve this model on this machine: each plans its part of the RAM and its exit save
     bool draft_fixed = false;       // every step verifies all drafts
+    bool root_doc = false;          // a request's named shared-document cut is a root (off until measured)
     std::string pick = "card";      // where tokens are picked: card, host, or check (both, the differences logged)
 };
 
@@ -125,8 +128,8 @@ int usage() {
                  "[--devices 0] [--parallel N] "
                  "[--max-context N] [--chunk N] [--draft D] [--cells N] [--session-dir D] [--resident N] "
                  "[--prompt-cache-root N] [--decode-share X] [--save-delay S] [--session-keep-free-gb N] "
-                 "[--keep N] [--kv-window N] [--numa 0,0,1,1] [--p2p 0-1,2-3|none] [--layout <row>] "
-                 "[--settings-file <config>] [--json] [--draft-fixed] [--pick card|host|check] "
+                 "[--keep N] [--kv-window N] [--numa 0,0,1,1] [--p2p 0-1,2-3|none] [--layout <row>] [--kv <format>] "
+                  "[--settings-file <config>] [--json] [--draft-fixed] [--root-doc] [--pick card|host|check] "
                  "[--turn-token N] [--root-token N] [--copies N] "
                  "[--describe | --plan | --serve]\n");
     return 2;
@@ -150,6 +153,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (k == "--devices") { a.devices = ints(next()); a.devices_given = true; }
         else if (k == "--numa") a.numa = ints(next());
         else if (k == "--layout") a.layout = next();
+        else if (k == "--kv") a.kv = next();
         else if (k == "--p2p") {
             a.p2p_given = true;
             std::stringstream ss(next());
@@ -169,6 +173,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (k == "--chunk") a.chunk = std::atoi(next().c_str());
         else if (k == "--draft") a.draft = std::atoi(next().c_str());
         else if (k == "--draft-fixed") a.draft_fixed = true;
+        else if (k == "--root-doc") a.root_doc = true;
         else if (k == "--copies") a.copies = std::max(1, std::atoi(next().c_str()));
         else if (k == "--pick") {
             a.pick = next();
@@ -275,6 +280,7 @@ std::string settings_seed(Args& a, const std::string& path) {
     if (err.empty()) err = str("mtp_pack", a.mtp);
     if (err.empty()) err = str("mmproj", a.mmproj);
     if (err.empty()) err = str("layout", a.layout);
+    if (err.empty()) err = str("kv", a.kv);
     if (err.empty()) err = str("session_dir", a.session_dir);
     if (!err.empty()) return err;
     err = seed("parallel", [&](int64_t v) { a.parallel = (int) std::max<int64_t>(v, 0); });
@@ -294,6 +300,8 @@ std::string settings_seed(Args& a, const std::string& path) {
         err = "the config's \"pick\" is card, host or check, not " + a.pick;
     if (const strata_fmt::JVal* v = j.get("draft_fixed"))   // (host_args: any true value)
         a.draft_fixed = v->t == strata_fmt::JVal::BOOL ? v->bv() : (v->t == strata_fmt::JVal::NUM && v->f() != 0);
+    if (const strata_fmt::JVal* v = j.get("root_doc"))   // (host_args: any true value; off by default)
+        a.root_doc = v->t == strata_fmt::JVal::BOOL ? v->bv() : (v->t == strata_fmt::JVal::NUM && v->f() != 0);
     if (!err.empty()) return err;
     // devices / numa: one number or a list of them (host_args writes a list).  The config's list
     // REPLACES the defaults (Args' devices starts at {0}; appending to it would name card 0 twice).
@@ -351,6 +359,7 @@ std::string family_of(const Args& a, std::string& err) {
         }
         for (const ArchFamily& af : kArchFamily)
             if (v->s == af.arch) return af.family;
+        if (const auto it = sm::arch_table().find(v->s); it != sm::arch_table().end()) return it->second;
         err = "no registered family serves architecture '" + v->s + "' - name one with --family";
     } catch (const std::exception& e) {
         err = std::string("reading ") + a.pack + ": " + e.what();
@@ -416,7 +425,12 @@ std::string spec_json(const sm::ModelSpec& s) {
               << ", \"cache_stream_expert_bytes\": " << p.devices[i].cache_stream_expert_bytes
               << ", \"cache_stream_width\": " << p.devices[i].cache_stream_width << ", \"cache_stream_turns\": "
               << p.devices[i].cache_stream_turns << "}";
-        o << "], \"notes\": [";
+        o << "]";
+        if (p.expert_ram_bytes || p.expert_file_bytes)
+            o << ", \"expert_ram_bytes\": " << p.expert_ram_bytes << ", \"expert_file_bytes\": " << p.expert_file_bytes
+              << ", \"expert_ram_whole\": " << (p.expert_ram_whole ? "true" : "false") << ", \"expert_ram_pinned\": "
+              << (p.expert_ram_pinned ? "true" : "false") << ", \"expert_ram_must\": " << (p.expert_ram_must ? "true" : "false");
+        o << ", \"notes\": [";
         for (size_t i = 0; i < p.notes.size(); ++i) o << (i ? ", " : "") << jstr(p.notes[i]);
         o << "]}";
     }
@@ -515,6 +529,8 @@ HostPlan host_plan(const Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::P
         // load is sized past that, the floor checked at the full context
         const int64_t cells0 = a.cells > 0 ? a.cells : std::min<int64_t>(ctx, 4096);
         h.cache = cache_fit(spec, a.devices, h.plan, load_state_bytes(spec, a.devices, a.parallel, cells0));
+        if (h.cache.any) mem::grant_expert_ram(h.plan, d, cards_experts(h.cache));
+        mem::settle_expert_ram(h.plan);
         return h;
     }
     if (a.devices.size() != 1) {
@@ -633,9 +649,9 @@ void load_units(const Args& a, sm::ModelConfig& cfg, const sm::ModelSpec& spec, 
     f.stream = {0};
 }
 
-// The plan with the K/V window resolved.  Cards that are short keep some dense weights in host memory; if that is not
+// The plan with the K/V window resolved, a window still open in cfg.  Cards that are short keep some dense weights in host memory; if that is not
 // enough or not offered, the wide read's buffers go (cfg and spec follow): slower prompts, not a refusal.
-HostPlan fit_plan(Args& a, const sm::Family& fam, sm::ModelConfig& cfg, sm::ModelSpec& spec, int64_t ctx,
+HostPlan fit_plan_open(Args& a, const sm::Family& fam, sm::ModelConfig& cfg, sm::ModelSpec& spec, int64_t ctx,
                   mem::PartMemory& memory) {
     const int64_t window = a.kv_window;
     resolve_window(a, spec, ctx, memory);
@@ -670,6 +686,23 @@ HostPlan fit_plan(Args& a, const sm::Family& fam, sm::ModelConfig& cfg, sm::Mode
     cfg = narrow;
     spec = std::move(s);
     return without;
+}
+
+// ... and settled: the family is described again with the window known (ModelConfig::kv_window), since one that books
+// buffers for reading through a window needs none without it.  Nothing changes for a family that books the same.
+HostPlan fit_plan(Args& a, const sm::Family& fam, sm::ModelConfig& cfg, sm::ModelSpec& spec, int64_t ctx,
+                  mem::PartMemory& memory) {
+    HostPlan hp = fit_plan_open(a, fam, cfg, spec, ctx, memory);
+    cfg.kv_window = a.kv_window > 0 && a.kv_window < ctx ? a.kv_window : 0;
+    if (!hp.why.empty() || !hp.per_card || !spec.caps.kv_host_tier || cfg.host_units) return hp;
+    sm::ModelSpec s = described(fam, cfg);
+    if (!s.placement || s.placement->devices.size() != spec.placement->devices.size()) return hp;
+    bool same = true;
+    for (size_t i = 0; i < s.placement->devices.size(); ++i)
+        same &= s.placement->devices[i].read_bytes == spec.placement->devices[i].read_bytes;
+    if (same) return hp;
+    spec = std::move(s);
+    return host_plan(a, spec, ctx, memory);
 }
 
 wire::Value vint(int64_t i) {
@@ -766,6 +799,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     cfg.vision = false;
     cfg.topology = topology_of(a.devices, a.numa, a.p2p, a.p2p_given, *memory);
     cfg.layout = a.layout;
+    cfg.kv = a.kv;
 
     if (a.mode != "serve") {
         if (!fam) {
@@ -773,6 +807,10 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
             return 1;
         }
         sm::ModelSpec spec = described(*fam, cfg);
+        if (const std::string why = kv_refusal(spec, a.kv); !why.empty()) {
+            std::fprintf(stderr, "saguaro-model: %s\n", why.c_str());
+            return 1;
+        }
         std::string out;
         if (a.mode == "describe") {
             out = spec_json(spec) + "\n";
@@ -837,6 +875,10 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         es.fatal(err);
         return 1;
     }
+    if (const std::string why = kv_refusal(spec, a.kv); !why.empty()) {
+        es.fatal(why);
+        return 1;
+    }
     // a card this process cannot see (a number past the machine's cards, or hidden by CUDA_VISIBLE_DEVICES /
     // HIP_VISIBLE_DEVICES - the server's child_env writes them from the config's "gpu"): its room would read
     // 0.00 GiB and the plan say SHORT by the whole need.  The load stops here, before any plan, naming the
@@ -863,6 +905,11 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     // the K/V window (QFN's --kv-resident): the per-cell Tier::both parts keep --kv-window cells on the card, the
     // older ones in the host tier; a call's span (the read chunk + the draft width) stays within window / 2
     const HostPlan hp = fit_plan(a, *fam, cfg, spec, ctx, *memory);
+    // SAGUARO_HOST_WINDOW_GROWS (ref/ELASTIC-HOST-PLAN.md step 7; OFF until measured): the window's load-time
+    // decision becomes a quiet-settle grow - the window takes free card memory at a quiet point, the first to
+    // give and the last to take (host_plan.hpp's WindowGrow / WindowElastic: QFN's numbers, named).
+    bool window_grows = false;
+    if (const char* v = std::getenv("SAGUARO_HOST_WINDOW_GROWS")) window_grows = v[0] == '1';
     int64_t chunk_max = INT32_MAX;
     if (a.kv_window > 0 && a.kv_window < ctx) {
         if (!spec.caps.kv_host_tier) {
@@ -882,6 +929,9 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         std::fprintf(stderr, "[host] K/V window: none, all %lld cells a chat on the cards (%s)\n", (long long) ctx,
                      a.window_why.c_str());
     }
+    if (window_grows && a.kv_window > 0 && a.kv_window < ctx)
+        std::fprintf(stderr, "[host] SAGUARO_HOST_WINDOW_GROWS is on: the K/V window grows into free card memory at "
+                             "a quiet point, the first to give and the last to take\n");
     // the placement (the family's, over --devices and the facts) and the per-card plan, checked before any load:
     // a card that does not hold its share refuses the load by name (QFN: the split is priced before load)
     if (!hp.why.empty()) {
@@ -898,12 +948,16 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
                          "pinned host %s\n", d.dev, d.numa, d.role.c_str(), gib(d.weight_bytes).c_str(),
                          gib(d.work_bytes).c_str(), gib(d.scratch_bytes).c_str(), gib(d.slack_bytes).c_str(),
                          gib(d.host_bytes).c_str());
+        if (mp.expert_file || (mp.expert_ram_asked && mp.expert_ram + mp.expert_ssd > 0))
+            std::fprintf(stderr, "[host]   experts not on a card: RAM store %s of %s asked for, read cache of the drive %s; "
+                         "%s of RAM stays for the conversations\n", gib(mp.expert_ram).c_str(), gib(mp.expert_ram_asked).c_str(),
+                         gib(mp.expert_file).c_str(), gib(chats_room(mp)).c_str());
         for (const std::string& n : pl.notes) std::fprintf(stderr, "[host]   note: %s\n", n.c_str());
     }
     if (hp.per_card && memory->device_backed()) {
         std::fprintf(stderr, "%s", card_lines(mp, a.devices).c_str());
         if (!mp.valid) {
-            es.fatal("the cards do not hold the model: " + refusal(mp, a.devices));
+            es.fatal((mp.expert_ram_short ? "the RAM does not hold the experts: " : "the cards do not hold the model: ") + refusal(mp, a.devices));
             return 1;
         }
         if (hp.cache.any) std::fprintf(stderr, "%s", cache_lines(hp.cache, a.devices).c_str());
@@ -930,6 +984,8 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         for (size_t i = 0; i < a.devices.size(); ++i)
             if (hp.cache.width[i] > 0) cfg.stream_width[i] = hp.cache.width[i];
     }
+    if (mp.expert_ram_asked) cfg.expert_ram_bytes = (int64_t) mp.expert_ram;
+    HostRam ram(mp);   // (before the model: it goes after it)
     std::unique_ptr<sm::Model> model = fam->factory(cfg);
     if (!model) {
         es.fatal("the family's factory built no model");
@@ -937,17 +993,28 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     }
     const bool check_use = hp.per_card && memory->device_backed();
     const std::vector<uint64_t> use0 = check_use ? cards_in_use(a.devices, *memory) : std::vector<uint64_t>{};
-    const sm::Status bs = model->bind(sm::Model::BindInput{&mp, nullptr});
+    const sm::Status bs = model->bind(sm::Model::BindInput{&mp, nullptr, &ram.book});
     if (!bs.ok) {
         es.fatal("bind: " + bs.message);
         return 1;
     }
     if (check_use) std::fprintf(stderr, "%s", card_use_lines(mp, a.devices, *memory, use0, true, cache_bytes(hp.cache), nullptr,
                                                               spec.placement ? &*spec.placement : nullptr).c_str());
+    const bool ex_pinned = spec.placement && spec.placement->expert_ram_pinned;
+    ram.family_holds(model->expert_ram_held(), ex_pinned);
+    if (const uint64_t held = ram.experts())
+        std::fprintf(stderr, "[host]   experts' RAM store: %s held of %s granted\n", gib(held).c_str(), gib(mp.expert_ram).c_str());
+    const int best = model->read_chunk();   // known once the weights are bound
+    const int chunk = a.chunk > 0 ? a.chunk : best > 0 ? best : 512;
     conv::StoreConfig sc;
     sc.initial_cells = a.cells > 0 ? a.cells : std::min<int64_t>(ctx, 4096);
     sc.max_cells = ctx;
     sc.window_cells = a.kv_window;
+    // SAGUARO_HOST_WINDOW_GROWS: the window's floor keeps a read's span within the window's half (the load's
+    // rule above: chunk_max = window / 2 - (1 + draft) - 1): 2 x (read chunk + draft + 2) cells. Past it the
+    // window does not shrink - a read that spans the host tier is slow, and the chunk stays valid.
+    if (window_grows && a.kv_window > 0 && a.kv_window < ctx)
+        sc.window_floor = 2 * (std::min<int64_t>(chunk, chunk_max) + a.draft + 2);
     sc.resident = a.resident;
     sc.keep = a.keep;
     sc.savers = a.copies;
@@ -958,7 +1025,18 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     sc.part_dev = part_devices(spec, a.devices);
     if (memory->device_backed() && !memory->unified()) sc.card_floor = 128u << 20;
     // the conversations held in host RAM (parked + host tiers) within the plan's host room (F8)
-    if (hp.per_card && memory->device_backed() && mp.host_capacity > 0) sc.keep_bytes = mp.host_capacity;
+    if (hp.per_card && memory->device_backed() && mp.host_capacity > 0) {
+        const int64_t held = model->expert_ram_held();
+        if (held >= 0 && mp.expert_ram_asked && (uint64_t) held > mp.expert_ram)
+            std::fprintf(stderr, "[host] the experts' copies hold %s of RAM, %s was planned\n", gib((uint64_t) held).c_str(),
+                         gib(mp.expert_ram).c_str());
+        sc.keep_bytes = chats_room(mp, held);
+    }
+    if (const char* v = std::getenv("SAGUARO_HOST_RECENT_S"); v && v[0] == '1') {
+        sc.recent_split = true;
+        std::fprintf(stderr, "[host] SAGUARO_HOST_RECENT_S is on: a chat idle longer than %.0f s parks before "
+                             "one used within it (least recently used first in each group)\n", sc.recent_s);
+    }
     // book as used (QFN's give-way against its resident budget): each card's state budget is what the plan left past
     // its must and the cache at load; a growth past it makes the family's cache give way (the budget grows by what
     // it gave), and at a quiet point a budget the conversations no longer fill is taken back (HostConfig::on_quiet).
@@ -966,6 +1044,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     struct Budget {
         conv::Store* store = nullptr;
         CardBudget cards;
+        WindowElastic elastic;   // SAGUARO_HOST_WINDOW_GROWS (host_plan.hpp): the window's quiet step and give
     };
     auto budget = std::make_shared<Budget>();
     // (F5: the budget stands on every per-card plan - conversations past it park first, the idle ones --resident
@@ -992,6 +1071,39 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         sc.make_room = [budget](int dev, size_t bytes, bool failed, uint64_t conv) {
             if (budget->store) budget->cards.make_room(dev, budget->store->card_bytes(dev), bytes, failed, conv);
         };
+        // SAGUARO_HOST_GIVEWAY_TABLE (ref/ELASTIC-HOST-PLAN.md 5.1): the card budget gives way in the compiled
+        // give-way table's order (config::kGiveWayOrder, read there and never retyped - D-002) instead of the
+        // family's single give_way at the cache's floor: rank 1 (the Store's saved RAM copies) and rank 5 (the
+        // family's expert RAM tier) before rank 7 (the cache).  Ranks 3/6 (the idle-VRAM split at kRecentS) are
+        // the Store's idle pass's job (step 2), 2/4 (page cache, PLE rows) have no host source; 8/9 pause.  The
+        // RAM ranks free host RAM, not card bytes - logged with their rank, not booked into the card budget.
+        // OFF until measured (ref/RULES.md): one line at load says it is on.
+        if (const char* v = std::getenv("SAGUARO_HOST_GIVEWAY_TABLE"); v && v[0] == '1') {
+            budget->cards.table = true;
+            budget->cards.sources.push_back({give_way_rank("saved_ram_copies"), "saved copies", false,
+                [budget](int, uint64_t want) -> uint64_t {
+                    return budget->store ? budget->store->give_saved_copies(want) : 0;
+                }});
+            budget->cards.sources.push_back({give_way_rank("expert_ram_tier"), "expert RAM tier", false,
+                [mdl](int, uint64_t want) -> uint64_t { return mdl->give_ram(want); }});
+            budget->cards.sources.push_back({give_way_rank("expert_vram_cache"), budget->cards.name, true,
+                [budget](int dev, uint64_t want) -> uint64_t {
+                    return budget->cards.give_way ? budget->cards.give_way(dev, want) : 0;
+                }});
+            std::fprintf(stderr, "[host] SAGUARO_HOST_GIVEWAY_TABLE is on: the card budget gives way in the compiled "
+                                 "table's order (saved copies, expert RAM tier, then the %s), not the cache's floor "
+                                 "alone\n", budget->cards.name.c_str());
+        }
+    }
+    // SAGUARO_HOST_WINDOW_GROWS: the window's give (the Store's dev_alloc asks it under a need - before the idle
+    // parking and before the cache gives way again) and its quiet step (below: after the cache's take-back - the
+    // window is the last to take)
+    if (window_grows && a.kv_window > 0 && a.kv_window < ctx) {
+        budget->elastic.on = true;
+        budget->elastic.init(a.devices);
+        sc.window_give = [budget](int dev, size_t bytes, uint64_t conv) -> uint64_t {
+            return budget->store ? budget->elastic.give(*budget->store, dev, bytes, conv) : 0;
+        };
     }
     conv::Store store(spec, *memory, sc);
     budget->store = &store;
@@ -1002,26 +1114,38 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     hc.turn_token = a.turn_token;
     hc.root_token = a.root_token;
     hc.root_min = a.root_min;
+    hc.root_doc = a.root_doc;
+    if (a.root_doc)
+        std::fprintf(stderr, "[host] --root-doc is on: a request's named shared-document cut (bgen k=v "
+                             "root_doc) is kept as a shared opening; off by default until measured on a card\n");
     hc.decode_share = a.decode_share >= 0 ? a.decode_share : model->reads_beside() ? 1 : 0;
     hc.save_delay_s = a.save_delay;
     hc.vision_file = a.mmproj;   // (the picture cache's key part: another mmproj never reuses these rows)
     hc.max_draft = a.draft;
     hc.fixed_draft = a.draft_fixed || !(model->drafter() && model->drafter()->width_by_cost());
-    const int best = model->read_chunk();   // known once the weights are bound
     if (const char* v = std::getenv("SAGUARO_STEP_LANES")) hc.lanes = std::atoi(v);   // 1: one step at a time (tests)
+    // the chats a step takes at least before a second one starts beside it (1: one chat a step while lanes are free)
+    if (const char* v = std::getenv("SAGUARO_STEP_GROUP_MIN")) hc.group_min = std::max(1, std::atoi(v));
     if (const char* v = std::getenv("SAGUARO_HOST_WAIT_ON_SHORTFALL"); v && v[0] == '1') {
         hc.wait_on_shortfall = true;
         std::fprintf(stderr, "[host] SAGUARO_HOST_WAIT_ON_SHORTFALL is on: a chat short of memory holds its row and "
                              "retries instead of ending for memory\n");
     }
-    const int chunk = a.chunk > 0 ? a.chunk : best > 0 ? best : 512;
     hc.chunk = (int) std::min<int64_t>(chunk, chunk_max);
     if (hc.chunk < chunk)
         std::fprintf(stderr, "[host] read chunk %d -> %d: a read chunk stays within the K/V window's half\n", chunk, hc.chunk);
     hc.head_dev = !memory->device_backed() ? -1 : spec.placement ? spec.placement->logits_dev : a.devices[0];
-    if (book_as_used)
-        hc.on_quiet = [budget] {
-            for (int d : budget->cards.devs) budget->cards.quiet(d, budget->store->card_bytes(d));
+    hc.on_quiet = [&ram, &store, &m = *model, ex_pinned] {
+        ram.chats(store.host_bytes());
+        ram.family_holds(m.expert_ram_held(), ex_pinned);
+    };
+    if (book_as_used || budget->elastic.on)
+        hc.on_quiet = [budget, mem = memory.get(), chats = hc.on_quiet] {
+            chats();
+            for (int d : budget->cards.devs) budget->cards.quiet(d, budget->store->card_bytes(d));   // the cache takes back first
+            // SAGUARO_HOST_WINDOW_GROWS: the window takes last - into what is still free above the band top
+            // (host_plan.hpp's WindowElastic; it runs before the family's Model::quiet, host_loop.cpp's run())
+            budget->elastic.quiet(*budget->store, *mem);
         };
     std::unique_ptr<sample::WindowPicker> picker;
     if (seat.make_picker && hc.head_dev >= 0 && a.pick != "host") picker = seat.make_picker(*memory, hc.head_dev);
@@ -1047,6 +1171,8 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     info["multi"] = vint(a.parallel);
     info["max_context"] = vint(ctx);
     info["draft"] = vint(model->drafter() ? std::min(a.draft, model->drafter()->max_drafts()) : 0);
+    info["logprobs"] = vint(sample::kTopLogprobs);   // (host-logprobs-142: the server's check_request passes a
+                                                      // request's logprobs through to an engine that reports them)
     info["memory"] = vstr(memory->name());
     // what a server with several copies routes by: which files fit this engine, and its room in tokens
     info["conv_identity"] = vstr(conv::identity_key(sc.identity));

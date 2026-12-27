@@ -22,6 +22,7 @@
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/model/model.hpp"
+#include "saguaro/sample/logprobs.hpp"
 #include "saguaro/sample/picker.hpp"
 #include "saguaro/sched/img1.hpp"
 #include "saguaro/sample/sampler.hpp"
@@ -69,6 +70,9 @@ struct HostConfig {
                              // prompt's last one (QFN's held_prefix); -1: one token before the prompt's end
     int32_t root_token = -1; // the turn-start id the shared opening is found by (conv/root.hpp); -1: turn_token
     int64_t root_min = 2048; // a shorter opening is read again (QFN's --prompt-cache-root); 0: no roots
+    bool root_doc = false;   // a request's named cut inside its first user message (Submit::root_doc) is a
+                             // root_at too (docs/research/SHARED-OPENINGS.md section 3); off until measured
+                             // on a card: a named cut is then ignored and root_scan stands
     int64_t retry_ms = grow_wait::kRetryMs, stuck_ms = grow_wait::kStuckMs;   // (tests shorten them)
     // SAGUARO_HOST_WAIT_ON_SHORTFALL (host_main reads it; off by default): a memory shortfall holds the row and
     // retries on the hold timer instead of ending one answer after stuck_ms.  Only a `length` end at max_cells,
@@ -89,9 +93,17 @@ struct Submit {
     std::vector<int32_t> prompt;
     int64_t max_new = 0;
     sample::Params params;
+    int lp_top = -1;            // the wire's bgen `logprobs=<n>` (host-logprobs-142): -1 the request asked none
+                                // (no blp, no host copy, no host pick forced); 0..sample::kTopLogprobs it asked
+                                // - how many alternatives a token's row reports (0: the token's logprob alone),
+                                // clamped at intake
     std::vector<int32_t> stop;   // end-of-turn ids: the reply ends after one ("stop")
     int64_t hint = 0;            // the server's conversation id (a display key; never the match)
     int rank = 5;
+    int64_t root_doc = -1;       // the wire's bgen k=v `root_doc`: a named shared-document cut in this
+                                 // prompt - the first root_doc tokens are a document other chats begin
+                                 // with, kept as a root at that position when HostConfig::root_doc is on
+                                 // (conv::root_cut checks it); -1: none named
     uint64_t seq = 0;            // the loop's arrival order (set by submit(): a cancel ends only what came before it)
     std::string pictures;        // the wire's bgeni `file`: the request's IMG1 blob's path (empty: a text
                                  // request).  The host's picture step (host_loop.cpp) encodes it with the
@@ -114,6 +126,10 @@ public:
     virtual void read_progress(int slot, int64_t pos, int64_t total, double ms, int64_t fresh) = 0;   // brp
     virtual void read_done(int slot, int64_t prompt, int64_t reused, double read_ms, double wait_ms) = 0;   // bra
     virtual void token(int slot, int32_t tok) = 0;                                            // batch_token
+    // The written token's logprob row (the wire's blp, before the token's batch_token): the request asked for
+    // logprobs (Submit.lp_top).  The default is the token itself - an Events that does not care about
+    // logprobs loses them, never fails (host-logprobs-142).
+    virtual void token_lp(int slot, int32_t tok, const sample::LogprobRow& /*lp*/) { token(slot, tok); }
     virtual void done(int slot, int64_t produced, const char* finish, double ms, int64_t accepted,
                       int64_t offered) = 0;                                                   // bdone
     virtual void failed(int slot, const std::string& msg) = 0;                                // bre
@@ -202,6 +218,7 @@ private:
         grow_wait::Hold hold;       // memory is short: the row sits out, the others go on
         int64_t wide_next = 0;      // room for drafts was refused: asked again then
         int64_t reused = 0;
+        bool root_tried = false;    // a shared opening's copy was tried and failed: read as if there were none
         int64_t root_at = -1;       // the prompt's shared opening ends here (-1: none, or the state is past it)
         int64_t ckpt_at = -1;       // the read's checkpoint position (-1: none this read)
         int32_t pending = 0;        // the last sampled token, not yet in the state
@@ -288,10 +305,14 @@ private:
     int effective_rank(const Pending& p, Clock::time_point now) const;
     void find_state(Row& r);
     void keep_checkpoint(Row& r);
-    bool emit(Row& r, int32_t tok);   // true when the reply ended at this token
+    bool emit(Row& r, int32_t tok, const sample::LogprobRow* lp = nullptr);   // true when the reply ended at this token
     /// Every row's tokens: on the card where it can, else that row's logits are copied and picked here.  False: a copy failed.
     bool pick_rows(std::span<sample::PickRow> rows);
     bool pick_on_host(const sample::PickRow& r, int32_t* out);
+    /// A written token's logprob row (host-logprobs-142): the cell's logits on the host, the penalties over
+    /// `hist` (the cell's window row, null without penalties).  False: the copy failed (the device is gone -
+    /// the caller fails the row, as on a pick failure; a request that asked is never answered without them).
+    bool lp_row_for(const Row& r, const float* logits, const int32_t* hist, int32_t tok, sample::LogprobRow& out);
     bool device_lost();   // after a failed model call: does the head's device still answer a copy?
     void end_lost(const std::string& msg);
     double save_due();    // the turn saves that are due begin (the session dir); the seconds to the next one (< 0: none)
@@ -357,6 +378,8 @@ private:
     Clock::time_point last_done_{};
     std::vector<float> window_host_;   // one row at a time, sized by the first that needs it
     std::vector<int32_t> hist_;   // penalty_rows' scratch
+    std::vector<float> lp_host_;   // one cell's logits at a time, for the logprob rows (host-logprobs-142)
+    std::vector<sample::LogprobRow> lp_rows_;   // the step's rows' logprob rows, by emitted cell (same)
 
     // the picture cache (mmproj-reserve-142 step 2): one entry per picture, oldest first, in host RAM
     // (the encode thread's alone; freed when the loop is destroyed).  A hit is the newest use: it moves to the back.
@@ -369,8 +392,9 @@ private:
     bool enc_quit_ = false;
     uint64_t enc_n_ = 0;          // the answer files' counter (the unique names)
 
-    std::atomic<bool> stop_{false};   // the model's stop flag: quit() sets it, prefill pieces see it
+    std::atomic<bool> stop_{false};   // the model's stop flag: quit() sets it, or the cancel of the chat being read; prefill pieces see it
     mutable std::mutex mu_;
+    int read_slot_ = -1;              // the slot whose read is under way (-1: none)
     std::condition_variable cv_;
     std::vector<Submit> in_submit_;
     struct Move {

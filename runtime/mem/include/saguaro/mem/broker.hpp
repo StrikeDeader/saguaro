@@ -119,6 +119,11 @@ public:
 
     void remove(Evictable* e) { std::erase(evictables_, e); }
 
+    // A slot regrow() offers its room from the start.  Without it regrow() knows a slot only once something grew or gave
+    // through the broker: on the Mac a long read takes the expert arena's memory directly, and until macOS's first ask
+    // that reached the arena every regrow offered to nobody.
+    void add_slot(Where where, int dev) { note_slot(where, dev); }
+
     size_t evictable_count() const { return evictables_.size(); }
 
     // ---- grow (MEM-5, MEM-7) --------------------------------------------------------------------------

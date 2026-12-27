@@ -14,6 +14,7 @@
 
 #include "gpu_fake.hpp"
 #include "saguaro/mem/evictable.hpp"
+#include "saguaro/mem/host_book.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -368,6 +369,17 @@ int main() {
             res_run(few, nullptr, true, "8 VRAM experts + RAM tier", &m);
             CHECK(m->experts()->stats().lane_ram > 0 && m->experts()->stats().lane_file == 0, "the RAM tier ran the misses");
             CHECK(m->experts()->resident(0) == 8 && m->experts()->in_ram() == 3 * 16 - 8, "8 resident, 40 in RAM");
+            ResidencyOpts none;
+            none.vram_experts = 0;
+            NcModel* mn = nullptr;
+            res_run(none, nullptr, true, "all in RAM (no VRAM experts)", &mn);
+            size_t total = 0;
+            for (size_t li = 0; li < mn->experts()->n_layers(); ++li) total += mn->experts()->layer((int) li).n;
+            CHECK(mn->experts()->stats().lane_ram > 0 && mn->experts()->stats().lane_file == 0,
+                  "all in RAM: the RAM tier ran every miss");
+            CHECK(mn->experts()->resident(0) == 0 && mn->experts()->in_ram() == (int64_t) total,
+                  "all in RAM: 0 resident, %zu in RAM", total);
+            delete mn;
             // refill: the hottest misses in, the coldest out; the next run the same bits
             const int sw = m->refill_experts();
             CHECK(sw > 0 && m->experts()->resident(0) == 8, "refill swapped %d", sw);
@@ -458,6 +470,135 @@ int main() {
             for (int d = 0; d < 4; ++d) cards += m->experts()->resident(d) > 0;
             CHECK(cards >= 2, "the caches on their blocks' cards (%d cards)", cards);
             delete m;
+        }
+
+        // ---- the shared RAM store against the host's book (SAGUARO_NC_EXPERT_TIER=1; else this family's own copies):
+        // its bytes are in the ledger, it takes no more than is free, and what it gave comes back after the calm
+        if (expert_tier_on()) {
+            namespace sx = saguaro::experts;
+            namespace smem = saguaro::mem;
+            struct Notes final : smem::Backend {
+                smem::BackendError alloc_device(int, size_t, void**) override { return smem::BackendError::unsupported; }
+                smem::BackendError free_device(void*) override { return smem::BackendError::unsupported; }
+                smem::BackendError alloc_host(size_t, bool, void**) override { return smem::BackendError::unsupported; }
+                smem::BackendError free_host(void*) override { return smem::BackendError::unsupported; }
+                smem::BackendError register_host(void*, size_t) override { return smem::BackendError::unsupported; }
+                smem::BackendError unregister_host(void*) override { return smem::BackendError::unsupported; }
+                smem::BackendError mem_get_info(int, size_t*, size_t*) override { return smem::BackendError::unsupported; }
+                const char* name() const override { return "notes"; }
+            } notes;
+            smem::Ledger books(notes);
+            std::atomic<uint64_t> free_ram{1ull << 40};
+            smem::HostBook book{&books, [&] { return free_ram.load(); }, {}};
+            sm::Model::BindInput bi;
+            bi.ram = &book;
+            NcOptions o;
+            o.residency = true;
+            o.res.vram_experts = 8;
+            o.res.ram_pace.calm = std::chrono::milliseconds(60);
+            uint64_t whole = 0, cache = 0;
+            {
+                NcModel m(cfg, o);
+                CHECK(m.bind(bi).ok, "host book: bind");
+                NcExperts& X = *m.experts();
+                whole = X.ram_bytes();
+                cache = X.tier()->files().bytes();
+                auto noted = [&] { return smem::host_bytes(books, smem::Owner::experts); };
+                CHECK(whole > 0 && noted() == whole, "the store's bytes are in the ledger (%llu of %llu)",
+                      (unsigned long long) noted(), (unsigned long long) whole);
+                CHECK(smem::host_bytes(books, smem::Owner::pinned_staging) == X.tier()->files().bytes(), "and the read cache's");
+                const uint64_t gave = m.give_ram(whole / 2);
+                CHECK(gave >= whole / 2 && noted() == whole - gave && X.ram_bytes() == whole - gave, "a give-way leaves the ledger");
+                m.quiet();
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                CHECK(X.ram_bytes() == whole - gave, "nothing comes back before the calm");
+                for (int i = 0; i < 500 && X.ram_bytes() < whole; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                CHECK(X.ram_bytes() == whole && noted() == whole, "a quiet point brings back what was given");
+                CHECK(same(script(m, tok, "after the RAM came back"), ref), "the same logits");
+            }
+            CHECK(smem::host_bytes(books, smem::Owner::experts) == 0, "the ledger is empty again");
+            {   // room for the read cache and half the store, less than the margin: nothing of it is loaded, all runs from the drive
+                free_ram = cache + whole / 2;
+                NcModel m(cfg, o);
+                CHECK(m.bind(bi).ok && m.experts()->tier(), "little RAM: bind");
+                CHECK(m.experts()->ram_bytes() == 0, "little RAM: %zu of %llu bytes loaded", m.experts()->ram_bytes(),
+                      (unsigned long long) whole);
+                CHECK(same(script(m, tok, "little RAM for the store"), ref), "little RAM: the same logits");
+            }
+            {   // none: no store and no read cache, the pack's own rows
+                free_ram = 0;
+                NcModel m(cfg, o);
+                CHECK(m.bind(bi).ok && !m.experts()->tier(), "no RAM: bind");
+                CHECK(same(script(m, tok, "no RAM for the store"), ref), "no RAM: the same logits");
+            }
+            free_ram = 1ull << 40;
+            if (expert_file_slots() <= 8) {   // (NEMOCHONK_LANE_THREADS=2: few enough slots to hold them all)
+                o.res.ram_experts = 0;
+                NcModel m(cfg, o);
+                CHECK(m.bind(bi).ok, "every slot of the lane's in use: bind");
+                NcExperts& X = *m.experts();
+                std::vector<sx::Batch> held((size_t) (2 * (lane_threads() + 1)));
+                std::string err;
+                for (size_t i = 0; i < held.size(); ++i) {
+                    const int32_t id = (int32_t) (X.layer(1).n - 1 - i);
+                    CHECK(X.tier()->acquire(1, &id, 1, held[i], err), "hold: %s", err.c_str());
+                }
+                const int32_t hot[3] = {11, 12, 13};
+                for (int i = 0; i < 9; ++i) X.note_use(2, hot, 3);
+                const auto s0 = X.tier()->stats();
+                const int swaps = X.refill();
+                const auto s1 = X.tier()->stats();
+                CHECK(swaps == 3 && s1.reads + s1.cache_hits == s0.reads + s0.cache_hits + 3,
+                      "a card's refill has a slot of its own (%d swaps, %llu reads)", swaps, (unsigned long long) (s1.reads - s0.reads));
+            }
+        }
+
+        // ---- nc-read-ram-142 step 4: partial streaming past a small stream cap - a 160-token read
+        // (one pass, T >= kStreamMinRows) with 8 VRAM experts and a cap of 4: every MoE layer has
+        // more distinct misses than the cap, so the switch-off arm streams nothing and the lane
+        // runs all of them, while the switch-on arm streams the cap and lanes the rest - the same
+        // logits bit for bit either way
+        {
+            std::vector<int32_t> longtok;
+            for (int r = 0; r < 4; ++r) longtok.insert(longtok.end(), tok.begin(), tok.end());
+            auto read_long = [&](NcModel& m, std::vector<float>& lg) {
+                PartArena a;
+                a.alloc(m.layout(), 256, m.part_devs());
+                return m.prefill_logits(at(a, 1, 0), std::span<const int32_t>(longtok), lg);
+            };
+            std::vector<float> blg;
+            {
+                NcModel base(cfg);
+                CHECK(base.bind({}).ok, "partial-stream base: bind");
+                const sm::Status rst = read_long(base, blg);
+                CHECK(rst.ok && !blg.empty(), "partial-stream base: the long read: %s", rst.message.c_str());
+            }
+            ResidencyOpts ro;
+            ro.vram_experts = 8;
+            ro.stream_cap = 4;
+            NcOptions o;
+            o.residency = true;
+            o.res = ro;
+            NcModel m(cfg, o);
+            CHECK(m.bind({}).ok, "partial-stream: bind");
+            std::vector<float> lg;
+            const sm::Status rst = read_long(m, lg);
+            CHECK(rst.ok, "partial-stream: the long read: %s", rst.message.c_str());
+            CHECK(lg == blg, "partial-stream: the all-VRAM long-read logits bit for bit");
+            const bool on = [] {
+                const char* e = std::getenv("NEMOCHONK_STREAM_PARTIAL");
+                return e && std::atoi(e) != 0;
+            }();
+            if (on) {
+                CHECK(m.experts()->stats().stream_copies > 0 && m.experts()->stats().stream_partial > 0,
+                      "partial-stream on: copies %llu, partial layers %llu",
+                      (unsigned long long) m.experts()->stats().stream_copies,
+                      (unsigned long long) m.experts()->stats().stream_partial);
+                CHECK(m.experts()->stats().lane_ram > 0, "partial-stream on: the lane ran the rest");
+            } else {
+                CHECK(m.experts()->stats().stream_copies == 0 && m.experts()->stats().stream_partial == 0,
+                      "partial-stream off: no streamed copies past the cap");
+            }
         }
 
         // ---- N1.4: the DSA K/V host tier - decode reads the picks' rows from the host region, bit for bit the
@@ -570,6 +711,167 @@ int main() {
             CHECK(took > 0 && n_ep() > 0 && all_in(), "take_back: EP on again, every expert resident (%d EP layers)", n_ep());
             CHECK(homes() == home, "take_back: the load's split, not one by the use counted meanwhile");
             CHECK(same(script(m, tok, "EP taken back"), ref), "after take_back: the single-card logits");
+        }
+
+        // ---- H1 with SAGUARO_NC_EP_PER_LAYER=1: the same give/take-back through NcModel, switch ON.  The
+        // tiny fixture's one 32-slot chunk holds every card-1 expert, so the chunk touches all 3 layers
+        // here (per-layer vs whole-pair discrimination is the synthetic NcExperts block below); what this
+        // pins is the switch-ON path itself - give_vram's touched-layers loop and ep_on_per_layer's set
+        // check run through NcModel, and the logits are bit for bit the single-card reference after both
+        // moves.  Recorded step: capture is gated off on gpu::fake (can_capture false), so no step is ever
+        // recorded to replay stale; the scripts above run eagerly through the moved placement, and
+        // give_way / take_back still drop the whole graph cache (the invalidations count) - safely, never
+        // a stale replay
+        {
+#if defined(_WIN32)
+            _putenv_s("SAGUARO_NC_EP_PER_LAYER", "1");
+#else
+            setenv("SAGUARO_NC_EP_PER_LAYER", "1", 1);
+#endif
+            NcPlacement p;
+            CHECK(place(costs, row_plan(NcLayout::layer_split, {0, 1}), mangonel(), NcPlaceOpts{}, &p).empty() &&
+                      p.n() == 2 && p.stages[0].handoff == ex::CommKind::Peer,
+                  "EP per-layer: 2 cards over P2P");
+            NcOptions o;
+            o.residency = true;
+            NcModel m(cfg, o, &p);
+            CHECK(m.bind({}).ok, "EP per-layer: bind");
+            NcExperts& X = *m.experts();
+            CHECK(X.ep_per_layer(), "EP per-layer: the switch was read at build");
+            auto n_ep = [&] {
+                int n = 0;
+                for (size_t li = 0; li < X.n_layers(); ++li) n += X.ep((int) li);
+                return n;
+            };
+            auto all_in = [&] {
+                bool all = true;
+                for (size_t li = 0; li < X.n_layers(); ++li) all &= X.layer_resident((int) li);
+                return all;
+            };
+            auto homes = [&] {
+                std::vector<int> v;
+                for (size_t li = 0; li < X.n_layers(); ++li)
+                    for (size_t e = 0; e < X.layer((int) li).n; ++e) v.push_back(X.dev_of((int) li, (int) e));
+                return v;
+            };
+            CHECK(!m.can_capture(1, 1), "EP per-layer: capture gated off, no recorded step to go stale");
+            CHECK(n_ep() > 0 && all_in(), "EP per-layer: EP on at bind, every expert resident (%d EP layers)", n_ep());
+            CHECK(same(script(m, tok, "EP per-layer"), ref), "EP per-layer: the single-card logits");
+            const std::vector<int> home = homes();
+            const uint64_t up0 = X.stats().uploads;
+            const uint64_t inv0 = m.graph_invalidations();
+            const uint64_t gave = m.give_way(1, X.slot_bytes(1));
+            CHECK(gave > 0, "EP per-layer: card 1 gave a chunk");
+            CHECK(X.stats().uploads == up0, "EP per-layer: the give-way copies no expert (%llu uploads inside it)",
+                  (unsigned long long) (X.stats().uploads - up0));
+            CHECK(n_ep() == 0, "EP per-layer: the one chunk touches every layer, EP off (%d EP layers left)", n_ep());
+            for (size_t li = 0; li < X.n_layers(); ++li)
+                for (size_t e = 0; e < X.layer((int) li).n; ++e)
+                    CHECK(X.dev_of((int) li, (int) e) == X.layer((int) li).dev, "EP per-layer: layer %zu expert %zu back to its owner", li, e);
+            CHECK(m.graph_invalidations() > inv0, "EP per-layer: give_way dropped the whole graph cache");
+            CHECK(same(script(m, tok, "EP per-layer given way"), ref), "EP per-layer, after the give-way: the single-card logits");
+            CHECK(m.refill_experts() > 0 && X.stats().uploads > up0, "EP per-layer: quiet()'s refill fills the owners' slots");
+            CHECK(same(script(m, tok, "EP per-layer given way, refilled"), ref), "EP per-layer, after the refill: the single-card logits");
+            const uint64_t inv1 = m.graph_invalidations();
+            const uint64_t took = m.take_back(1, gave + (64ull << 20));
+            for (int i = 0; i < 64 && m.refill_experts() > 0; ++i) {}
+            CHECK(m.graph_invalidations() > inv1, "EP per-layer: take_back dropped the whole graph cache");
+            CHECK(took > 0 && n_ep() > 0 && all_in(), "EP per-layer: take_back: EP on again, every expert resident (%d EP layers)", n_ep());
+            CHECK(homes() == home, "EP per-layer: take_back: the load's split, not one by the use counted meanwhile");
+            CHECK(same(script(m, tok, "EP per-layer taken back"), ref), "EP per-layer, after take_back: the single-card logits");
+#if defined(_WIN32)
+            _putenv_s("SAGUARO_NC_EP_PER_LAYER", "");
+#else
+            unsetenv("SAGUARO_NC_EP_PER_LAYER");
+#endif
+        }
+
+        // ---- per-layer EP (ELASTIC-HOST-PLAN §4, step 5), at NcExperts over gpu::fake: the tiny
+        // fixture has only 3 MoE layers, so one 32-slot chunk touches all of them there; 32 synthetic
+        // layers (4 experts each, half on the far card) give a chunk that touches some layers only.
+        // SAGUARO_NC_EP_PER_LAYER=1: the given chunk turns EP off only for the layers it evicted - the
+        // rest keep their partner and their homes; the chunk comes back and every layer is paired
+        // again, on the load's by-number split.  Logits bit for bit through NcModel with the switch ON
+        // is pinned by the H1 block above it (give/take-back, switch on); this block pins which
+        // layers go off and come back.  No recorded step is exercised here: capture is gated off on
+        // gpu::fake, so NcModel::give_way / take_back drop the whole graph cache - safely, never a
+        // stale replay (that block pins the drop's count); keeping an untouched layer's graph is
+        // step 6's scoped invalidation (graph_fake_test pins the drop)
+        {
+#if defined(_WIN32)
+            _putenv_s("SAGUARO_NC_EP_PER_LAYER", "1");
+#else
+            setenv("SAGUARO_NC_EP_PER_LAYER", "1", 1);
+#endif
+            constexpr int kLayers = 32, kN = 4, kE = 64;   // 64 B up + 64 B down per expert
+            std::vector<std::vector<uint8_t>> ups((size_t) kLayers, std::vector<uint8_t>((size_t) kN * kE)),
+                                               dns((size_t) kLayers, std::vector<uint8_t>((size_t) kN * kE));
+            for (int li = 0; li < kLayers; ++li)
+                for (int e = 0; e < kN; ++e) {
+                    ups[(size_t) li][(size_t) e * kE + 1] = (uint8_t) (li + 1);
+                    dns[(size_t) li][(size_t) e * kE + 1] = (uint8_t) (li + 1);
+                }
+            NcExperts X;
+            for (int li = 0; li < kLayers; ++li) {
+                NcExperts::Layer L;
+                L.block = li, L.dev = li % 2, L.n = (size_t) kN, L.up_e = (size_t) kE, L.down_e = (size_t) kE;
+                L.map_up = ups[(size_t) li].data(), L.map_down = dns[(size_t) li].data();
+                L.far_dev = 1 - L.dev;
+                X.add_layer(L);
+            }
+            ResidencyOpts ro;
+            ro.vram_experts = -1, ro.ram_experts = 0;
+            X.build(ro, "");
+            auto n_ep = [&] {
+                int n = 0;
+                for (size_t li = 0; li < X.n_layers(); ++li) n += X.ep((int) li);
+                return n;
+            };
+            auto all_in = [&] {
+                bool all = true;
+                for (size_t li = 0; li < X.n_layers(); ++li) all &= X.layer_resident((int) li);
+                return all;
+            };
+            auto homes = [&] {
+                std::vector<int> v;
+                for (size_t li = 0; li < X.n_layers(); ++li)
+                    for (size_t e = 0; e < X.layer((int) li).n; ++e) v.push_back(X.dev_of((int) li, (int) e));
+                return v;
+            };
+            CHECK(X.n_layers() == (size_t) kLayers && n_ep() == kLayers && all_in() && X.all_resident(),
+                  "EP per layer: %d EP layers, every expert resident at build", kLayers);
+            CHECK(X.live_slots(1) >= 2 * kExpertChunk, "EP per layer: card 1 has two chunks to give from (%lld slots)",
+                  (long long) X.live_slots(1));
+            const std::vector<int> home = homes();
+            const size_t gave = X.give_vram(1, X.slot_bytes(1));   // exactly one 32-slot chunk
+            CHECK(gave == X.slot_bytes(1) * (size_t) kExpertChunk, "EP per layer: one chunk given (%zu bytes)", gave);
+            CHECK(n_ep() > 0 && n_ep() < kLayers,
+                  "EP per layer: one chunk turns off only the layers it touched (%d of %d EP layers left)", n_ep(), kLayers);
+            size_t hi = 0;
+            for (size_t li = 0; li < X.n_layers(); ++li) {
+                if (X.ep((int) li))   // kept EP: every expert keeps its card, far experts included
+                    for (size_t e = 0; e < X.layer((int) li).n; ++e)
+                        CHECK(X.dev_of((int) li, (int) e) == home[hi + e],
+                              "EP per layer: untouched layer %zu expert %zu keeps its partner", li, e);
+                else   // off: every expert back to its owner (the far ones evicted, the rest resident there)
+                    for (size_t e = 0; e < X.layer((int) li).n; ++e)
+                        CHECK(X.dev_of((int) li, (int) e) == X.layer((int) li).dev,
+                              "EP per layer: layer %zu expert %zu back to its owner", li, e);
+                hi += X.layer((int) li).n;
+            }
+            // the given chunk back: ep_on_per_layer brings the off layers back as soon as their
+            // by-number split fits the slots allocated now (no layer comes back short of resident)
+            const size_t took = X.take_vram(1, gave);
+            CHECK(took == gave, "EP per layer: the chunk came back (%zu bytes)", took);
+            CHECK(X.refill() >= 0, "EP per layer: refill runs after the take-back");
+            CHECK(n_ep() == kLayers && all_in(),
+                  "EP per layer: every layer re-paired, every expert resident (%d of %d)", n_ep(), kLayers);
+            CHECK(homes() == home, "EP per layer: the load's split, by number (speed2), not by use");
+#if defined(_WIN32)
+            _putenv_s("SAGUARO_NC_EP_PER_LAYER", "");
+#else
+            unsetenv("SAGUARO_NC_EP_PER_LAYER");
+#endif
         }
 
         // ---- DS4_EP's share (PLAN-nc-speed-ep part 3): NEMOCHONK_EP_SHARE caps the partner's pool - at

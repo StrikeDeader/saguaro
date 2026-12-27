@@ -89,7 +89,8 @@ private:
     ExpertCache cache_;
     ExpertSource* src_ = nullptr;
     std::vector<int32_t> res_;                        ///< [n_layers * n_expert] -> peer slot or -1
-    std::vector<std::pair<int32_t, int32_t>> pending_;   ///< (residency index, slot) once the copies land
+    struct Pending { int32_t in, slot; uint64_t epoch = 0; bool hold = false; };   ///< (residency index, slot) once the copies land; `epoch` is the reader-fence async hold for the host blob
+    std::vector<Pending> pending_;
     int64_t resident_ = 0, entries_ = 0, experts_ = 0, swaps_ = 0;
     cudaStream_t stream_ = nullptr, refill_ = nullptr;
     cudaEvent_t refill_ev_ = nullptr;

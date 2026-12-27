@@ -71,6 +71,7 @@ public:
     void read_progress(int slot, int64_t pos, int64_t total, double ms, int64_t fresh) override;
     void read_done(int slot, int64_t prompt, int64_t reused, double read_ms, double wait_ms) override;
     void token(int slot, int32_t tok) override;
+    void token_lp(int slot, int32_t tok, const sample::LogprobRow& lp) override;   // blp, then batch_token
     void done(int slot, int64_t produced, const char* finish, double ms, int64_t accepted, int64_t offered) override;
     void lost(const std::string& msg) override;
     void failed(int slot, const std::string& msg) override;

@@ -283,8 +283,21 @@ class MainTests(MiniRepo):
         self.assertEqual(trace.main(["--check", "--repo", str(self.repo)]), 1)
 
     def test_missing_files(self):
+        # (spec.lock is a tracked repo file: its absence is a broken tree, still rc 2)
         self.repo.joinpath("spec.lock").unlink(missing_ok=True)
         self.assertEqual(trace.main(["--repo", str(self.repo)]), 2)
+        # (the SPEC / DECISIONS docs are force-added past the shared info/exclude's ref/ rule on the
+        #  branches that carry them; a branch without them has nothing to trace - SKIPPED with the
+        #  reason, rc 0, in both modes, never a CI failure)
+        (self.repo / "spec.lock").write_text(GOOD_LOCK, encoding="utf-8")
+        self.assertEqual(trace.main(["--repo", str(self.repo)]), 0)
+        self.repo.joinpath("ref", "SPEC-saguaro.md").unlink()
+        self.assertEqual(trace.main(["--repo", str(self.repo)]), 0)
+        self.assertEqual(trace.main(["--check", "--repo", str(self.repo)]), 0)
+        (self.repo / "ref" / "SPEC-saguaro.md").write_text(MINI_SPEC, encoding="utf-8")
+        self.repo.joinpath("ref", "DECISIONS.md").unlink()
+        self.assertEqual(trace.main(["--repo", str(self.repo)]), 0)
+        self.assertEqual(trace.main(["--check", "--repo", str(self.repo)]), 0)
 
 
 if __name__ == "__main__":

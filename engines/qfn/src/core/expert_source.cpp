@@ -17,6 +17,7 @@ void host_ring_record_arena(int op, int dev, uint64_t base, uint64_t size, const
 #include "saguaro_qfn/core/on_device.hpp"
 #include "saguaro_qfn/platform/aux_cpus.hpp"
 #include "saguaro_qfn/core/remote_experts.hpp"
+#include "../../../../runtime/experts/include/saguaro/experts/direct_read.hpp"
 #include "saguaro_qfn/core/peer_experts.hpp"
 #include "saguaro_qfn/kernels/cpu/expert_layout.hpp"
 #include "saguaro_qfn/artifact/gguf_reader.hpp"
@@ -245,9 +246,15 @@ bool make_cache_complement_plan(
 const uint8_t* cache_complement_blob_or_fallback(
     size_t index, const std::vector<uint64_t>& offsets, const uint8_t* complement_host,
     const uint8_t* mapped_fallback) {
-    if (complement_host != nullptr && index < offsets.size() && offsets[index] != kNoCacheComplement)
-        return complement_host + (size_t) offsets[index];
-    return mapped_fallback;
+    if (complement_host == nullptr || index >= offsets.size()) return mapped_fallback;
+    // a live slot reads as an offset, a trimmed one as kNoCacheComplement; the atomic view is the race against
+    // relief's phase-1 flips and the exchange commits (the same one count_cache_complement takes).  A plain load
+    // here races the atomic store - a reader could latch a trimmed slot's arena pointer and read bytes the
+    // give-way is discarding or a take-back is copying back (ThreadSanitizer; PLAN-relief-reader-fence-142).
+    const uint64_t at =
+        std::atomic_ref<uint64_t>(const_cast<uint64_t&>(offsets[index])).load(std::memory_order_acquire);
+    if (at == kNoCacheComplement) return mapped_fallback;
+    return complement_host + (size_t) at;
 }
 
 void count_cache_complement(const std::vector<uint64_t>& offsets, int64_t n_expert,
@@ -2753,39 +2760,21 @@ bool FileExpertSource::map_view(std::string& why) {
 }
 
 bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
+#if defined(_WIN32) || defined(__linux__)
+    thread_local std::vector<saguaro::experts::DirectRange> ranges;   // this thread's, kept for its next batch
+    ranges.clear();
 #if defined(_WIN32)
-    // NTFS runs the unbuffered reads of a file one at a time while the file is mapped or cached anywhere (the engine
-    // maps the GGUF shards for the token embedding and the PLE table): measured on a PCIe 5 drive, 512 KiB reads at
-    // queue depth 48 make 10.4 GB/s on a file nobody maps and 3.4 GB/s on a mapped one, 8 MiB reads 8.6 GB/s.  So
-    // windows less than kGap apart (the same role of nearby experts) are merged into requests of up to kMerge bytes.
-    constexpr uint64_t kSector = 4096, kGap = 1ull << 20, kMerge = 32ull << 20;
-    struct Window { int file; uint64_t a0, size, skip, n, at; uint8_t* dst; size_t req; uint64_t in_req; };
-    struct Req { HANDLE h; uint64_t a0, size, pos; };
-    // this thread's aligned buffer and events, kept for its next batch
-    struct Scratch {
-        uint8_t* buf = nullptr;
-        size_t cap = 0;
-        std::vector<HANDLE> ev;
-        std::vector<OVERLAPPED> ov;
-        std::vector<Window> win;
-        std::vector<size_t> order;
-        std::vector<Req> req;
-        std::vector<DWORD> got;
-        ~Scratch() {
-            if (buf != nullptr) VirtualFree(buf, 0, MEM_RELEASE);
-            for (HANDLE e : ev) CloseHandle(e);
-        }
-    };
-    thread_local Scratch sc;
-    sc.win.clear();
+    const std::vector<void*>& handles = direct_;
+#else
+    const std::vector<void*>& handles = direct_.empty() ? pdirect_ : direct_;
+#endif
+    if (handles.empty()) return false;
     for (size_t k = 0; k < n; ++k) {
         const Fill& f = fills[k];
         if (f.dst == nullptr || f.layer < 0 || f.e < 0 || f.layer >= n_layers_ || f.e >= n_expert_) return false;
         if (role_ptr_.empty()) {   // experts.bin: the blob is one contiguous range
             const uint64_t per = layer_blob_bytes_[(size_t) f.layer];
-            const uint64_t off = layer_offsets_[(size_t) f.layer] + (uint64_t) f.e * per;
-            const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
-            sc.win.push_back({0, a0, a1 - a0, off - a0, per, 0, f.dst, 0, 0});
+            ranges.push_back({0, (intptr_t) handles[0], layer_offsets_[(size_t) f.layer] + (uint64_t) f.e * per, per, f.dst});
             continue;
         }
         uint64_t at = 0;
@@ -2794,220 +2783,11 @@ bool FileExpertSource::read_direct(const Fill* fills, size_t n) const {
             const uint64_t per = role_bytes_[i];
             const Map& m = maps_[(size_t) role_file_[i]];
             const uint64_t off = (uint64_t) (role_ptr_[i] - m.base) + (uint64_t) f.e * per;
-            const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
-            sc.win.push_back({role_file_[i], a0, a1 - a0, off - a0, per, at, f.dst, 0, 0});
+            ranges.push_back({role_file_[i], (intptr_t) handles[(size_t) role_file_[i]], off, per, f.dst + at});
             at += per;
         }
     }
-    sc.order.resize(sc.win.size());
-    for (size_t w = 0; w < sc.win.size(); ++w) sc.order[w] = w;
-    std::sort(sc.order.begin(), sc.order.end(), [&](size_t a, size_t b) {
-        return sc.win[a].file != sc.win[b].file ? sc.win[a].file < sc.win[b].file : sc.win[a].a0 < sc.win[b].a0;
-    });
-    sc.req.clear();
-    uint64_t total = 0;
-    int last_file = -1;
-    for (size_t w : sc.order) {
-        Window& x = sc.win[w];
-        if (!sc.req.empty() && x.file == last_file) {
-            Req& q = sc.req.back();
-            const uint64_t end = q.a0 + q.size, xend = x.a0 + x.size;
-            if (x.a0 <= end + kGap && std::max(end, xend) - q.a0 <= kMerge) {
-                if (xend > end) {
-                    total += xend - end;
-                    q.size = xend - q.a0;
-                }
-                x.req = sc.req.size() - 1;
-                x.in_req = x.a0 - q.a0;
-                continue;
-            }
-        }
-        sc.req.push_back({(HANDLE) direct_[(size_t) x.file], x.a0, x.size, total});
-        total += x.size;
-        last_file = x.file;
-        x.req = sc.req.size() - 1;
-        x.in_req = 0;
-    }
-    if (total > sc.cap) {
-        if (sc.buf != nullptr) VirtualFree(sc.buf, 0, MEM_RELEASE);
-        sc.cap = (size_t) ((total + (1u << 20) - 1) >> 20 << 20);
-        sc.buf = (uint8_t*) VirtualAlloc(nullptr, sc.cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        if (sc.buf == nullptr) { sc.cap = 0; return false; }
-    }
-    while (sc.ev.size() < sc.req.size()) {
-        HANDLE e = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (e == nullptr) return false;
-        sc.ev.push_back(e);
-    }
-    sc.ov.assign(sc.req.size(), OVERLAPPED{});
-    // every request in flight before the first wait: the drive sees the whole batch as one queue
-    size_t issued = 0;
-    bool ok = true;
-    for (size_t q = 0; q < sc.req.size(); ++q) {
-        const Req& r = sc.req[q];
-        OVERLAPPED& o = sc.ov[q];
-        o.Offset = (DWORD) r.a0;
-        o.OffsetHigh = (DWORD) (r.a0 >> 32);
-        o.hEvent = sc.ev[q];
-        if (!ReadFile(r.h, sc.buf + r.pos, (DWORD) r.size, nullptr, &o) && GetLastError() != ERROR_IO_PENDING) {
-            ok = false;
-            break;
-        }
-        ++issued;
-    }
-    std::vector<DWORD>& got = sc.got;
-    got.assign(sc.req.size(), 0);
-    for (size_t q = 0; q < issued; ++q)
-        if (!GetOverlappedResult(sc.req[q].h, &sc.ov[q], &got[q], TRUE)) ok = false;
-    if (!ok || issued < sc.req.size()) return false;
-    for (const Window& x : sc.win) {
-        // a request may run past the end of the file: only the role's own bytes have to arrive
-        if ((uint64_t) got[x.req] < x.in_req + x.skip + x.n) return false;
-        std::memcpy(x.dst + x.at, sc.buf + sc.req[x.req].pos + x.in_req + x.skip, (size_t) x.n);
-    }
-    return true;
-#elif defined(__linux__)
-    // Linux: O_DIRECT descriptors (open_direct) and the kernel's asynchronous reads - every window of the batch is
-    // queued with one io_submit before the first wait, so the drive sees the batch as one queue, as the overlapped
-    // ReadFiles above do.  No NTFS here: windows are merged only where they touch (the 4 KiB rounding of adjacent
-    // slices, consecutive experts of a role), never across a gap that would be read for nothing.  Each thread has its
-    // own context and aligned buffer, kept for its next batch, so concurrent batches never see each other's events.
-    constexpr uint64_t kSector = 4096, kMerge = 32ull << 20;
-    constexpr long kDepth = 256;   // requests in flight per thread; a larger batch is read in waves of this many
-    struct Window { int file; uint64_t a0, size, skip, n, at; uint8_t* dst; size_t req; uint64_t in_req; };
-    struct Req { int fd; uint64_t a0, size, pos; };
-    struct Scratch {
-        uint8_t* buf = nullptr;
-        size_t cap = 0;
-        aio_context_t ctx = 0;
-        std::vector<Window> win;
-        std::vector<size_t> order;
-        std::vector<Req> req;
-        std::vector<int64_t> got;
-        std::vector<iocb> cb;
-        std::vector<iocb*> cbp;
-        std::vector<io_event> ev;
-        ~Scratch() {
-            std::free(buf);
-            if (ctx != 0) (void) syscall(SYS_io_destroy, ctx);
-        }
-    };
-    thread_local Scratch sc;
-    if (sc.ctx == 0 && syscall(SYS_io_setup, kDepth, &sc.ctx) != 0) {
-        sc.ctx = 0;
-        return false;   // no AIO (a seccomp profile, aio-max-nr): the caller falls back to the mapped copy
-    }
-    sc.win.clear();
-    for (size_t k = 0; k < n; ++k) {
-        const Fill& f = fills[k];
-        if (f.dst == nullptr || f.layer < 0 || f.e < 0 || f.layer >= n_layers_ || f.e >= n_expert_) return false;
-        if (role_ptr_.empty()) {   // experts.bin: the blob is one contiguous range
-            const uint64_t per = layer_blob_bytes_[(size_t) f.layer];
-            const uint64_t off = layer_offsets_[(size_t) f.layer] + (uint64_t) f.e * per;
-            const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
-            sc.win.push_back({0, a0, a1 - a0, off - a0, per, 0, f.dst, 0, 0});
-            continue;
-        }
-        uint64_t at = 0;
-        for (int r = 0; r < 3; ++r) {
-            const size_t i = (size_t) (3 * f.layer + r);
-            const uint64_t per = role_bytes_[i];
-            const Map& m = maps_[(size_t) role_file_[i]];
-            const uint64_t off = (uint64_t) (role_ptr_[i] - m.base) + (uint64_t) f.e * per;
-            const uint64_t a0 = off / kSector * kSector, a1 = (off + per + kSector - 1) / kSector * kSector;
-            sc.win.push_back({role_file_[i], a0, a1 - a0, off - a0, per, at, f.dst, 0, 0});
-            at += per;
-        }
-    }
-    sc.order.resize(sc.win.size());
-    for (size_t w = 0; w < sc.win.size(); ++w) sc.order[w] = w;
-    std::sort(sc.order.begin(), sc.order.end(), [&](size_t a, size_t b) {
-        return sc.win[a].file != sc.win[b].file ? sc.win[a].file < sc.win[b].file : sc.win[a].a0 < sc.win[b].a0;
-    });
-    sc.req.clear();
-    uint64_t total = 0;
-    int last_file = -1;
-    for (size_t w : sc.order) {
-        Window& x = sc.win[w];
-        if (!sc.req.empty() && x.file == last_file) {
-            Req& q = sc.req.back();
-            const uint64_t end = q.a0 + q.size, xend = x.a0 + x.size;
-            if (x.a0 <= end && std::max(end, xend) - q.a0 <= kMerge) {
-                if (xend > end) {
-                    total += xend - end;
-                    q.size = xend - q.a0;
-                }
-                x.req = sc.req.size() - 1;
-                x.in_req = x.a0 - q.a0;
-                continue;
-            }
-        }
-        sc.req.push_back({(int) (intptr_t) (direct_.empty() ? pdirect_ : direct_)[(size_t) x.file], x.a0, x.size, total});
-        total += x.size;
-        last_file = x.file;
-        x.req = sc.req.size() - 1;
-        x.in_req = 0;
-    }
-    if (total > sc.cap) {
-        std::free(sc.buf);
-        sc.cap = (size_t) ((total + (1u << 20) - 1) >> 20 << 20);
-        void* p = nullptr;
-        sc.buf = posix_memalign(&p, (size_t) kSector, sc.cap) == 0 ? (uint8_t*) p : nullptr;
-        if (sc.buf == nullptr) { sc.cap = 0; return false; }
-    }
-    sc.got.assign(sc.req.size(), -1);
-    sc.cb.resize(std::min<size_t>(sc.req.size(), (size_t) kDepth));
-    sc.cbp.resize(sc.cb.size());
-    sc.ev.resize(sc.cb.size());
-    bool ok = true;
-    for (size_t w0 = 0; ok && w0 < sc.req.size(); w0 += (size_t) kDepth) {
-        const size_t wn = std::min<size_t>((size_t) kDepth, sc.req.size() - w0);
-        for (size_t j = 0; j < wn; ++j) {
-            const Req& r = sc.req[w0 + j];
-            iocb& c = sc.cb[j];
-            std::memset(&c, 0, sizeof c);
-            c.aio_lio_opcode = IOCB_CMD_PREAD;
-            c.aio_fildes = (uint32_t) r.fd;
-            c.aio_buf = (uint64_t) (uintptr_t) (sc.buf + r.pos);
-            c.aio_nbytes = r.size;
-            c.aio_offset = (int64_t) r.a0;
-            c.aio_data = (uint64_t) (w0 + j);
-            sc.cbp[j] = &c;
-        }
-        // every request of the wave queued; a refused submit ends the batch once what was queued has completed
-        // (the kernel still writes into the buffer until then)
-        size_t queued = 0;
-        while (queued < wn) {
-            const long r = syscall(SYS_io_submit, sc.ctx, (long) (wn - queued), sc.cbp.data() + queued);
-            if (r > 0) { queued += (size_t) r; continue; }
-            if (r < 0 && errno == EINTR) continue;
-            ok = false;
-            break;
-        }
-        for (size_t done = 0; done < queued;) {
-            const long r = syscall(SYS_io_getevents, sc.ctx, 1L, (long) (queued - done), sc.ev.data(), nullptr);
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                // the context is in an unknown state: drop it (io_destroy waits for what is still in flight)
-                (void) syscall(SYS_io_destroy, sc.ctx);
-                sc.ctx = 0;
-                return false;
-            }
-            for (long j = 0; j < r; ++j) {
-                const io_event& e = sc.ev[(size_t) j];
-                sc.got[(size_t) e.data] = e.res;
-                if (e.res < 0) ok = false;
-            }
-            done += (size_t) r;
-        }
-    }
-    if (!ok) return false;
-    for (const Window& x : sc.win) {
-        // a request may run past the end of the file: only the role's own bytes have to arrive
-        if (sc.got[x.req] < 0 || (uint64_t) sc.got[x.req] < x.in_req + x.skip + x.n) return false;
-        std::memcpy(x.dst + x.at, sc.buf + sc.req[x.req].pos + x.in_req + x.skip, (size_t) x.n);
-    }
-    return true;
+    return saguaro::experts::read_ranges(ranges.data(), ranges.size());   // merged, one queue on the drive
 #else
     (void) fills; (void) n;
     return false;
@@ -3399,8 +3179,10 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint64_t bytes = layer_blob_bytes_[(size_t) layer];
     if (complement_ready_) {
-        const uint8_t* held =
-            resident_blob(index);
+        // PLAN-relief-reader-fence-142: the mark comes BEFORE the latch (reader_fence.hpp's protocol): a relief
+        // that flips its offset in the latch window must see this mark and wait for the copy, not discard under it
+        const reader_fence::Mark mark = mark_reads();
+        const uint8_t* held = resident_blob(index);
         if (held == nullptr && !override_.empty()) held = override_[index];
         if (held != nullptr) {
             std::memcpy(dst, held, (size_t) bytes);
@@ -3544,12 +3326,13 @@ uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
 // prefix (the PCIe-read share) is never trimmed; neither can a cudaHostAlloc arena be.  The relief handler synced
 // every device, so the card reads none of these bytes; the CPU lanes are not stopped, so this gives way in two
 // phases: trim the offsets and unlock first (a reader that latched a blob's address before the offset flip keeps
-// reading whole bytes - unlocking does not drop them), wait out the grace window, and only then discard the pages
-// with MADV_DONTNEED, so no CPU reader can ever see zero-filled expert weights.  The bytes `gave` counts are the
-// bytes discarded.  Relief runs serialized under layer.cpp's g_host_mu (qsa_host_grow) and only when a pin failed,
-// so the one wait per give-way costs nothing on any serving path.  Phase 1 additionally runs under this source's
+// reading whole bytes - unlocking does not drop them), wait on the reader fence (reader_fence.hpp) for every
+// reader that started before the flip, and only then discard the pages with MADV_DONTNEED, so no CPU reader can
+// ever see zero-filled expert weights.  The bytes `gave` counts are the bytes discarded.  Relief runs serialized
+// under layer.cpp's g_host_mu (qsa_host_grow) and only when a pin failed, so the one wait per give-way costs
+// nothing on any serving path.  Phase 1 additionally runs under this source's
 // complement_mu_, which excludes it with every complement_offsets_ WRITER (commit_exchanges, commit_flip,
-// install_resident - P124e round 2 finding 3: the grace window only ever covered readers).
+// install_resident - P124e round 2 finding 3: the fence only ever covered readers).
 uint64_t FileExpertSource::relieve_ram(uint64_t bytes) {
     const uint64_t gave = relieve_ram_floor(bytes, 0, nullptr, false);
     if (gave > 0)
@@ -3604,7 +3387,7 @@ uint64_t FileExpertSource::relieve_ram_floor(uint64_t bytes, uint64_t floor_live
         uint64_t off, len;
     };
     // phase 1: trim the offsets (readers from here route to the files) and undo the locks; the page-runs wait
-    std::vector<std::pair<uint64_t, uint64_t>> runs;   // [lo, hi) page-runs to discard after the grace window
+    std::vector<std::pair<uint64_t, uint64_t>> runs;   // [lo, hi) page-runs to discard after the fence wait
     uint64_t gave = 0;
     int64_t cut = 0;                                   // P125y: experts whose offset this call flipped
     bool unpinned = false;                             // P125y: the registered prefix was undone this call
@@ -3636,7 +3419,7 @@ uint64_t FileExpertSource::relieve_ram_floor(uint64_t bytes, uint64_t floor_live
             const uint64_t lo = (s.off + page - 1) / page * page;
             const uint64_t hi = (s.off + s.len) / page * page;
             // the offset flip is a release store the lock-free readers race with: each sees the old offset (and the
-            // grace window below covers its read) or kNoComplement (and reads the files) - never a torn middle
+            // reader fence below covers its read) or kNoComplement (and reads the files) - never a torn middle
             std::atomic_ref<uint64_t>(complement_offsets_[s.index]).store(kNoComplement, std::memory_order_release);
             // P125y 3): remember the place for the take-back - the coldest first, so a restore walks this list
             // from the back and re-reads the HOTTEST of what it gave away
@@ -3746,23 +3529,36 @@ uint64_t FileExpertSource::relieve_ram_floor(uint64_t bytes, uint64_t floor_live
                 }
             if (high > 0 && re_register_prefix(std::min(high, complement_pin_pref_))) complement_pin_pref_ = 0;
         }
-    }   // complement_mu_ goes here: the grace wait and the madvise run WITHOUT it (P124e r3 finding 1)
+    }   // complement_mu_ goes here: the fence wait and the madvise run WITHOUT it (P124e r3 finding 1)
     if (experts_given != nullptr) *experts_given = cut;
     if (gave == 0) return 0;
     if (!runs.empty()) {
-        // phase 2, after the grace window: what remains are CPU-lane readers that latched a blob pointer before
-        // phase 1 flipped its offset - a blob copy into staging or the expert compute of the tokens routed through
-        // it, milliseconds each (the card is synced by the relief handler).  Past the window none can still touch
-        // these bytes, so discarding them gives the RAM back without ever zeroing a live read.
-        static const long grace_ms = [] {
-            const char* v = std::getenv("SAGUARO_KV_RELIEF_GRACE_MS");
-            const long long n = v != nullptr ? std::atoll(v) : 250;
-            return n > 0 ? (long) n : 0L;   // =0: discard without waiting (test rigs; not for serving)
-        }();
-        if (grace_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(grace_ms));
+        // phase 2 (PLAN-relief-reader-fence-142; ref/SECOND-LOOKS-142B.md section 1 fault 1): what remains are
+        // CPU-lane readers that latched a blob pointer before phase 1 flipped its offset - a blob copy into
+        // staging or the expert compute of the tokens routed through it (the card is synced by the relief
+        // handler).  The old grace sleep guessed these were milliseconds and discarded anyway: a reader slower
+        // than the window read zero pages (silent wrong weights) or, with the range locked on AMD, ended the
+        // process.  The fence makes it a fact: the epoch opens AFTER the flips, so every reader that enters
+        // from here sees kNoComplement and reads the files, and every reader that entered before is marked -
+        // the discard waits for all of them.  A reader that outlasts the wait gets nothing back this time:
+        // the trims stay trimmed (their reads fall back to the files until a take-back restores them), the
+        // give-way says so once per streak, and a later relief tries again.
+        static const long kFenceWaitMs = 250;   // (the old SAGUARO_KV_RELIEF_GRACE_MS default, kept as the cap)
+        reader_fence::ReaderFence& fence = reader_fence::global();
+        const uint64_t epoch = fence.open_epoch();
+        if (!fence.wait_quiet(epoch, kFenceWaitMs)) {
+            if (!relief_gaveup_said_.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr, "saguaro: the expert RAM tier's relief waited %ld ms for a reader still in a "
+                                      "trimmed blob and gave nothing back this time (the trimmed experts read from "
+                                      "the files until a take-back restores them; a later relief tries again)\n",
+                              kFenceWaitMs);
+            }
+            return 0;
+        }
         for (const std::pair<uint64_t, uint64_t>& r : runs)
             (void) strata::platform::discard_range((void*) ((uintptr_t) complement_host_ + r.first),
-                                                   (size_t) (r.second - r.first));
+                                                    (size_t) (r.second - r.first));
+        relief_gaveup_said_.store(false, std::memory_order_relaxed);
     }
     return gave;
 #endif
@@ -5420,6 +5216,10 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
     (void) weights;   // clause 2: `moe_combine` applies it on the device.  Not an oversight.
     ExpertDispatch& d = *(ExpertDispatch*) user;
     if (d.failed) return;   // a previous layer already failed; do not make it worse
+    // PLAN-relief-reader-fence-142: the whole dispatch is one reader window - the blobs latched below are read
+    // by the pool until it returns, and a relief running beside this thread waits for the mark instead of
+    // discarding under the pool (the cold path's multi-token twin marks the same way below).
+    const reader_fence::Mark read_mark = d.src->mark_reads();
 
     using namespace strata::kernels::cpu;
     // Clause 3: the blob's internal offsets are compile-time constants, so a mismatched geometry does not
@@ -5568,6 +5368,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                 float* out) {
     using namespace strata::kernels::cpu;
     if (d.failed) return;
+    // PLAN-relief-reader-fence-142: the cold path's reader window - the batch loop below latches the blobs and
+    // runs the pool inside this call; the mark spans it (the waits for the landed groups included: a relief
+    // beside this thread waits for the marks, not for a guessed window).
+    const reader_fence::Mark read_mark = d.src->mark_reads();
     if (n_tok < 1 || n_tok > MAXT) {
         d.failed = true;
         d.fail = "a verify window has more tokens than the multi-token expert kernel takes";
@@ -6063,10 +5867,36 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.experts += n_tok * k;
 }
 
+namespace {
+// Release the AsyncHolds of hit fills whose event has landed.  A hold is dropped only once the
+// copy it guards has finished (or, on a stream error, once the stream has drained), so a relief
+// that flips an offset while a fill is queued waits instead of discarding under the DMA.
+void release_landed_hit_fills(ExpertDispatch& d, cudaStream_t cs) {
+    if (d.hit_fill_holds.empty()) return;
+    size_t keep = 0;
+    for (const auto& h : d.hit_fill_holds) {
+        const cudaError_t q = cudaEventQuery((cudaEvent_t) h.ev);
+        if (q == cudaSuccess) {
+            reader_fence::global().release_async_hold(h.epoch);
+            (void) cudaEventDestroy((cudaEvent_t) h.ev);
+        } else if (q != cudaErrorNotReady) {
+            (void) cudaStreamSynchronize(cs);   // a queued copy may still be reading the blob
+            (void) cudaGetLastError();
+            reader_fence::global().release_async_hold(h.epoch);
+            (void) cudaEventDestroy((cudaEvent_t) h.ev);
+        } else {
+            d.hit_fill_holds[keep++] = h;
+        }
+    }
+    d.hit_fill_holds.resize(keep);
+}
+}  // namespace
+
 void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids, int64_t k) {
     ExpertDispatch& d = *(ExpertDispatch*) user;
     if (d.failed) return;
     cudaStream_t cs = (cudaStream_t) stream;
+    release_landed_hit_fills(d, cs);
 
     if (phase == HitPhase::Launch) {
         d.decided = false;
@@ -6093,6 +5923,10 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                 }
                 // `blob` is asked ONLY for an expert about to be filled, so the source's read counter stays a
                 // count of distinct experts moved rather than of looks.
+                // PLAN-relief-reader-fence-142: mark BEFORE the latch (the latch..issue window is the
+                // fault's shape) and keep the hold until the fill's event lands - a relief that flips
+                // the offset meanwhile waits on it instead of discarding under the pending DMA
+                auto fill_hold = d.src->mark_reads_async();
                 const uint8_t* b = d.src->blob(d.layers, e);
                 std::string ferr;
                 if (b == nullptr || !d.cache->fill_slot(cand, b, cs, ferr, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(d.layers))) {
@@ -6100,7 +5934,19 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                     d.fail = "the expert cache could not fill a slot";
                     d.fail_layer = d.layers;
                     d.fail_expert = e;
-                    return;
+                    return;   // fill_hold drops here: no copy was queued
+                }
+                if (fill_hold.held()) {
+                    cudaEvent_t fill_ev = nullptr;
+                    if (cudaEventCreate(&fill_ev) == cudaSuccess &&
+                        cudaEventRecord(fill_ev, cs) == cudaSuccess) {
+                        d.hit_fill_holds.push_back({fill_hold.epoch(), (void*) fill_ev});
+                        fill_hold.detach();   // the pending list owns the release now
+                    } else {
+                        (void) cudaGetLastError();
+                        (void) cudaStreamSynchronize(cs);   // copy landed: release the hold now
+                        if (fill_ev != nullptr) (void) cudaEventDestroy(fill_ev);
+                    }
                 }
                 d.src->note_async_read(b, cs);   // #1237: a page-locked stage buffer is not recycled under the queued copy
                 ++d.cache_admitted;
@@ -7269,9 +7115,19 @@ ForesightSwap::~ForesightSwap() {
         if (card_mem[c]) cudaFree(card_mem[c]);
         if (card_stream[c]) cudaStreamDestroy((cudaStream_t) card_stream[c]);
     }
-    if (slot)
+    if (slot) {
+        for (int64_t i = 0; i < n_layers * slots; ++i)   // streams synced above: every copy has landed
+            release_src_hold(slot[(size_t) i]);
         for (int64_t i = 0; i < n_layers * slots; ++i)
             if (slot[(size_t) i].ev) cudaEventDestroy((cudaEvent_t) slot[(size_t) i].ev);
+    }
+}
+
+void ForesightSwap::release_src_hold(Slot& sl) {
+    if (!sl.src_hold) return;
+    sl.src_hold = false;
+    reader_fence::global().release_async_hold(sl.src_epoch);
+    sl.src_epoch = 0;
 }
 
 void ForesightSwap::fill_loop() {
@@ -7295,6 +7151,8 @@ void ForesightSwap::fill_loop() {
             cudaEventRecord((cudaEvent_t) sl.ev, s) != cudaSuccess) {
             cudaGetLastError();
             if (!failed.exchange(true)) std::fprintf(stderr, "saguaro serve: foresight swap: a copy failed - swap space off\n");
+            cudaStreamSynchronize(s);   // a queued copy may still be reading sl.src: drain before releasing
+            release_src_hold(sl);
             continue;   // never marked issued: the slot is never used
         }
         sl.issued.store(true, std::memory_order_release);
@@ -7325,12 +7183,14 @@ bool ForesightSwap::take(int64_t layer, int32_t expert, unsigned long long& ptr,
             else {
                 cudaGetLastError();
                 ++verify_bad;
+                release_src_hold(sl);   // the read-back is done; sl.src is no longer touched
                 sl.ready = false;                           // never serve it
                 where[(size_t) (layer * n_expert + expert)] = -1;
                 sl.expert = -1;
                 return false;
             }
         }
+        release_src_hold(sl);   // the copy has landed (and any verify read-back is done)
     }
     sl.last_ref = completed.load(std::memory_order_acquire);
     sl.served = true;   // X2b: this fill earned its bytes; a later reuse no longer calls it wasted
@@ -7394,6 +7254,10 @@ bool ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
     if (card_round[(size_t) c] != now) { card_round[(size_t) c] = now; card_used[(size_t) c] = 0; }
     if (card_used[(size_t) c] >= budget) { ++over_budget; return false; }
     if (src == nullptr || !src->pinned(layer, expert)) return false;   // async copies need the pinned arena
+    // The latch below stores `b` in the slot for the filler thread to copy later: mark BEFORE latching,
+    // and keep the hold (epoch-tagged, releasable by another thread) until that copy lands - a relief
+    // that flips the offset meanwhile waits on it instead of discarding under the pending DMA
+    reader_fence::AsyncHold src_hold = src->mark_reads_async();
     const uint8_t* b = src->blob(layer, expert);
     if (b == nullptr) return false;
     // an empty slot, else the one used longest ago that no window can still read: the resolution (a copy still
@@ -7411,12 +7275,17 @@ bool ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
             if (q != cudaSuccess) { if (q != cudaErrorNotReady) cudaGetLastError(); continue; }
             sl.loading = false;
             sl.ready = true;
+            release_src_hold(sl);   // the copy has landed
         }
         views[s].reusable = sl.last_ref + (uint64_t) depth <= now;
     }
     const int best = ring_pick_slot(views, slots);   // a never-used slot waits like a used one only when dropped (kDropped: an owned one)
     if (best < 0) { ++busy; return false; }
     Slot& sl = slot[(size_t) (layer * slots + best)];
+    if (sl.src_hold) release_src_hold(sl);   // a previous fill's copy landed without a release site seeing it
+    sl.src_epoch = src_hold.epoch();   // the hold outlives this call; the slot owns its release
+    sl.src_hold = true;
+    src_hold.detach();
     if (sl.expert >= 0) {
         where[(size_t) (layer * n_expert + sl.expert)] = -1;
         // X2b (the wasted copies): this fill's bytes were copied in and never read before the slot went to

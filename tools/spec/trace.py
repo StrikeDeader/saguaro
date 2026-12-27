@@ -390,10 +390,18 @@ def main(argv=None):
     spec_path = Path(args.spec) if args.spec else repo / "ref" / "SPEC-saguaro.md"
     dec_path = Path(args.decisions) if args.decisions else repo / "ref" / "DECISIONS.md"
     lock_path = repo / args.lock
-    for p, what in ((spec_path, "SPEC"), (dec_path, "DECISIONS"), (lock_path, "spec.lock")):
+    # (the SPEC and DECISIONS docs are force-added past the shared info/exclude's ref/ rule on the
+    #  branches that carry them; a branch without them has nothing to trace - that is a skip with the
+    #  reason named, not a CI failure.  spec.lock is a tracked repo file: its absence is a broken
+    #  tree and still exits 2.)
+    for p, what in ((spec_path, "SPEC"), (dec_path, "DECISIONS")):
         if not p.exists():
-            print("trace: %s file missing: %s" % (what, p), file=sys.stderr)
-            return 2
+            print("trace: %s file missing: %s - this branch does not carry the reference docs; "
+                  "spec trace SKIPPED, not passed." % (what, p), file=sys.stderr)
+            return 0
+    if not lock_path.exists():
+        print("trace: spec.lock file missing: %s" % lock_path, file=sys.stderr)
+        return 2
     rules = parse_spec(spec_path.read_text(encoding="utf-8"))
     decisions = parse_decisions(dec_path.read_text(encoding="utf-8"))
     tags, unknown = scan_tags(repo)

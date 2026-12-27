@@ -21,7 +21,7 @@ Qwen4-35B-A3B - one engine, its kernels compiled for both models' sizes, the mod
 q36 runtime driver, `saguaro-qfn-qwen4` and `saguaro-qwen4-metal` are gone, CHANGELOG 1.3.2), GLM (`saguaro-glm`,
 `src/core`), DeepSeek (`saguaro-ds4`, `src/ds4`; ERNIE-5.5-Flash runs on it too), MiniMax (`saguaro-mm3`, `src/mm3`),
 Hy4 (`saguaro-hy4`, `src/hy4`), Inkling (`saguaro-ik2`, `src/ik2`), Ling (`saguaro-ling`, `src/ling`) - and the Metal
-(Mac) builds of each where they exist, in their own table below. NemoChonk and Muse Glimmer (`saguaro-model`, new in 1.4.0) are not in this table yet: see
+(Mac) builds of each where they exist, in their own table below. NemoChonk and Muse Glimmer (`saguaro-model`) are not in this table yet: see
 [NemoChonk](models/nemochonk.md) and [Muse Glimmer](models/glimmer.md).
 
 **Qwen4 on the QFN engine.** The matrix's old Qwen4 column described the q36 runtime driver (`SAGUARO_Q36_*`

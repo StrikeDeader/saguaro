@@ -24,7 +24,7 @@ namespace saguaro::wire {
 /// The schema's protocol version and content hash (sha256 of wire/schema.toml): both sides check them
 /// at the handshake; a mismatch stops the load with both values (ERR-12).
 inline constexpr int proto = 3;
-inline constexpr const char* schema_hash = "sha256:156f6d4d7564a195164e9213668b54ccd4dc36834ef4046188e5aee2a4a838c2";
+inline constexpr const char* schema_hash = "sha256:5bf24851cf3d58d82cea7b370beebfd33b1b0becb9a9e75dadbc5a6a2d292a2b";
 inline constexpr const char* schema_name = "saguaro-wire";
 
 /// The largest frame the decoders accept (a length over it, or a frame shorter than its length, fails).
@@ -630,6 +630,15 @@ struct ConvSent {
     static constexpr const char* msg_name = "conv_sent";
 };
 
+/// One written token's logprob row: the LP line's fields after the tag - `<id> <logprob> <id>:<logprob> ...`, -inf and nan as printf spells them (serve/server.py's parse_lp) - written before the token's batch_token, for a bgen that asked (its sampling table's logprobs=<n>, 0..20 alternatives; the host clamps).  The logprob is of the token as written, over the softmax of the row's logits after the request's penalties at temperature 1, before top_k / top_p / min_p; the alternatives are the row's most likely, most likely first (ties: the lower id).
+/// Today's line:  
+struct Blp {
+    int32_t slot;
+    std::string lp;
+    static constexpr uint8_t msg_kind = 76;
+    static constexpr const char* msg_name = "blp";
+};
+
 
 // ---- the framing (implemented in wire_gen.cpp) ----
 
@@ -746,5 +755,7 @@ std::vector<uint8_t> finish_frame(uint8_t kind, const std::string& header_json,
     Bplace decode_bplace(const std::vector<uint8_t>& frame);
     std::vector<uint8_t> encode_conv_sent(const ConvSent& m);
     ConvSent decode_conv_sent(const std::vector<uint8_t>& frame);
+    std::vector<uint8_t> encode_blp(const Blp& m);
+    Blp decode_blp(const std::vector<uint8_t>& frame);
 
 }   // namespace saguaro::wire

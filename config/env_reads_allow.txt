@@ -175,7 +175,6 @@ engines/qfn/src/core/expert_source.cpp	SAGUARO_IO_PF_MINCONF
 engines/qfn/src/core/expert_source.cpp	SAGUARO_IO_PF_SCHED
 engines/qfn/src/core/expert_source.cpp	SAGUARO_IO_PF_STAGE
 engines/qfn/src/core/expert_source.cpp	SAGUARO_IO_PF_TARGET
-engines/qfn/src/core/expert_source.cpp	SAGUARO_KV_RELIEF_GRACE_MS
 engines/qfn/src/core/expert_source.cpp	SAGUARO_PARALLEL_LOAD
 engines/qfn/src/core/expert_source.cpp	SAGUARO_PARALLEL_LOAD_REGISTER
 engines/qfn/src/core/expert_source.cpp	SAGUARO_PARALLEL_LOAD_REGISTER_GBS
@@ -1229,6 +1228,7 @@ src/core/glm_mtp_rows.cu	SAGUARO_GLM_MULTI_MTP
 src/core/glm_mtp_rows.cu	SAGUARO_GLM_MULTI_MTP_DRAFT_ROWS
 src/core/glm_mtp_rows.cu	SAGUARO_GLM_MULTI_MTP_ROWS
 src/core/glm_mtp_rows.cu	SAGUARO_GLM_MULTI_MTP_VOCAB
+src/core/glm_multi.cu	SAGUARO_GLM_ELASTIC_POOL
 src/core/glm_multi.cu	SAGUARO_GLM_ELASTIC_STEP
 src/core/glm_multi.cu	SAGUARO_GLM_ELASTIC_ZERO
 src/core/glm_multi.cu	SAGUARO_GLM_SEQS
@@ -1409,7 +1409,6 @@ src/ds4/ds4_main.cpp	SAGUARO_DS4_DSPARK_SAMPLE
 src/ds4/ds4_main.cpp	SAGUARO_DS4_DUMP_LAST
 src/ds4/ds4_main.cpp	SAGUARO_DS4_ELASTIC_HOLD_S
 src/ds4/ds4_main.cpp	SAGUARO_DS4_ELASTIC_KEEP
-src/ds4/ds4_main.cpp	SAGUARO_DS4_EP
 src/ds4/ds4_main.cpp	SAGUARO_DS4_HELPER_RECENT
 src/ds4/ds4_main.cpp	SAGUARO_DS4_KEEP_READ
 src/ds4/ds4_main.cpp	SAGUARO_DS4_KEEP_READ_STEP
@@ -1417,15 +1416,10 @@ src/ds4/ds4_main.cpp	SAGUARO_DS4_LANE_CAL
 src/ds4/ds4_main.cpp	SAGUARO_DS4_LAST_WINDOW
 src/ds4/ds4_main.cpp	SAGUARO_DS4_MARKS_DUMP
 src/ds4/ds4_main.cpp	SAGUARO_DS4_MC_COUNTS
-src/ds4/ds4_main.cpp	SAGUARO_DS4_MODULE_WARM
-src/ds4/ds4_main.cpp	SAGUARO_DS4_MODULE_WARM_MB
-src/ds4/ds4_main.cpp	SAGUARO_DS4_MODULE_WARM_SKIP
-src/ds4/ds4_main.cpp	SAGUARO_DS4_NUMA_BALANCE
 src/ds4/ds4_main.cpp	SAGUARO_DS4_PIPE_MIN
 src/ds4/ds4_main.cpp	SAGUARO_DS4_PROFILE
 src/ds4/ds4_main.cpp	SAGUARO_DS4_PROFILE_PROMPT
 src/ds4/ds4_main.cpp	SAGUARO_DS4_PROMPT_SKIP
-src/ds4/ds4_main.cpp	SAGUARO_DS4_READ_HELP
 src/ds4/ds4_main.cpp	SAGUARO_DS4_READ_ORDER
 src/ds4/ds4_main.cpp	SAGUARO_DS4_RESTORE_TAIL_AUTO
 src/ds4/ds4_main.cpp	SAGUARO_DS4_REWIND
@@ -1437,7 +1431,6 @@ src/ds4/ds4_main.cpp	SAGUARO_DS4_SLOT_BG
 src/ds4/ds4_main.cpp	SAGUARO_DS4_SLOT_DIR
 src/ds4/ds4_main.cpp	SAGUARO_DS4_SLOT_GB
 src/ds4/ds4_main.cpp	SAGUARO_DS4_SLOT_KEEP
-src/ds4/ds4_main.cpp	SAGUARO_DS4_TIMER_MS
 src/ds4/ds4_main.cpp	SAGUARO_DS4_WATCHDOG_S
 src/ds4/ds4_main.cpp	SAGUARO_DS4_YOCO
 src/ds4/ds4_main.cpp	SAGUARO_ENGINE_QUIT_S
@@ -1694,8 +1687,15 @@ src/ds4/ds4_model.cu	SAGUARO_DS4_YOCO_KEEP
 src/ds4/ds4_model.cu	SAGUARO_DS4_YOCO_TP
 src/ds4/ds4_model.cu	SAGUARO_DS4_ZERO_COPY_COMBINE
 src/ds4/ds4_model.cu	SAGUARO_VRAM_LATE_MB
+src/ds4/ds4_module_warm.cpp	SAGUARO_DS4_EP
+src/ds4/ds4_module_warm.cpp	SAGUARO_DS4_MODULE_WARM
+src/ds4/ds4_module_warm.cpp	SAGUARO_DS4_MODULE_WARM_SKIP
 src/ds4/ds4_os.hpp	SAGUARO_DS4_PF_ALL
 src/ds4/ds4_peer_vmm.hpp	SAGUARO_DS4_PEER_VMM
+src/ds4/ds4_startup.cpp	SAGUARO_DS4_MODULE_WARM_MB
+src/ds4/ds4_startup.cpp	SAGUARO_DS4_NUMA_BALANCE
+src/ds4/ds4_startup.cpp	SAGUARO_DS4_READ_HELP
+src/ds4/ds4_startup.cpp	SAGUARO_DS4_TIMER_MS
 src/ds4/ds4_vision.cu	SAGUARO_DS4_VISION_F16
 src/hy4/ds4/ds4_gguf_cpu.cpp	SAGUARO_DS4_MX_PF
 src/hy4/ds4/ds4_gguf_cpu.cpp	SAGUARO_DS4_MX_TIER

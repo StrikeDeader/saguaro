@@ -1,14 +1,20 @@
 # Muse Glimmer 1.5 30B
 
 **[Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)** (Meta) is a dense model: 27.8 B
-text parameters, no experts, with a context of up to 1M tokens. It is new in 1.4.0 and runs on Saguaro's model host,
+text parameters, no experts, with a context of up to 1M tokens. It runs on Saguaro's model host,
 the program `saguaro-model`.
 
-- **Text only for now.** The model itself can read pictures and video. Saguaro refuses them for this model.
+- **Reads pictures and video.** The setup's default pack includes the model's picture file - its 1.66 GB vision
+  tower, streamed per encode and never resident - and builds the picture reader, so the model host serves pictures
+  and video. Each picture takes at most 4,096 tokens; a video is read as frames, 2 a second and at most 600 of them
+  (five minutes), each frame 256 tokens. On a card with no room beside the model, other chats' memory is parked for
+  the encode and given back, or the picture is read on the CPU. The other published packs stay text only - no picture
+  file - and the host refuses an mmproj that has no reader with it.
 - **NVIDIA and AMD.** The engine runs on Apple Silicon too, but the setup does not offer it there yet. On an M2 Max it
   wrote prose at 28.4 and code at 54.3 tokens/s, and read prompts at 108 tokens/s.
-- **Speed so far,** on 4x Tesla T4 with the default file and sampling: about 37 tokens/s for one chat,
-  62 for two and 80 for four together (200 tokens each, prompt reads included). Tuning goes on.
+- **Speed** with the default file and sampling, in tokens/s for one, two and four chats together (200 tokens each,
+  after the prompt reads): 4x Tesla T4 42, 73 and 80; RX 9070 XT 40, 76 and 78; Tesla P40 27, 40 and 54. All
+  figures: [SPEEDS.md](../SPEEDS.md).
 - **An extra model.** It is no PC's default. Pick Muse Glimmer in the setup's model list, or run
   `./saguaro.sh --setup --model glimmer`.
 
@@ -62,8 +68,32 @@ between the two cards of a pair. On one card too small for the whole model, part
 is slower.
 
 `"copies"` in the model's config starts one engine for each group of cards, all behind one server. With
-`"copies": [[0, 1], [2, 3]]` each pair of cards holds the whole model, and each chat stays with the copy that holds it.
-It is off without the key.
+`"copies": [[0, 1], [2, 3]]` each pair of cards holds the whole model. A chat goes to the copy that can answer it
+fastest, and stays there unless another copy would be clearly faster. It is off without the key.
+
+The setup answers **two chats at once** on each copy. Raise `"parallel"` in the model's config for more.
+
+## Saved conversations
+
+As the setup installs it, saved conversations are kept in RAM only: up to 64 of them, and they are lost when the
+server stops. To keep them on disk, add `"session_dir": "path/to/the/folder"` to the model's config.
+
+## Shared openings (chats that begin with the same long document)
+
+By default the model host shares only the part before the first user turn: chats that open with the same
+long document read the document again. With `"root_doc": true` in the model's config (the host flag
+`--root-doc`, or `"root_doc": true` in a `--settings-file`), a request that names the document's end - the
+server sends it as the bgen k=v `root_doc=<token count>` - is kept as a shared opening at that position:
+the first chat reads the document once, and later chats whose prompts start with the same tokens take
+that state and read on from the document's end. The cut is kept only past the system opening, before the
+last turn boundary, at or past `prompt_cache_root`, and with no picture below it; any other named cut is
+ignored and the usual opening is used. The answers are the same with and without it (the same rows are
+read; a shared opening rounds only as today's shared system prompt does).
+
+It is **off until measured on a card**. The card test is: four chats, each beginning with the same
+20,000-token document and a different short question, run with `--root-doc` off and on - time to first
+answer for the second, third and fourth chats, and the tokens read; on, the three later chats must read
+only their questions. No card test has run yet.
 
 ## Thinking and sampling
 
@@ -71,13 +101,16 @@ It is off without the key.
   thinking gives low.
 - **Long thinking counts against the token limit.** With a small `max_tokens` the thinking can use all of it, and the
   answer comes back empty with the finish reason `length`. In our tests a simple look-up took 1,000 to 3,000 tokens of
-  thinking, and a puzzle-like one more than 6,000. Leave room for that in `max_tokens`.
+  thinking, and a puzzle-like one more than 6,000. The model has no thinking limit by default, so ask for at least
+  **16,384 tokens in `max_tokens`** - room for the thinking and the answer. If a client cannot ask for that, set the
+  model's `thinking_budget` in its config to 8,192 instead, which stops the thinking there and leaves the rest for
+  the answer.
 - **Sampling defaults** (the model's own): temperature 1.0, top_p 0.95, top_k 64.
 - **Tool calls** work through the OpenAI- and Anthropic-compatible APIs, as for the other models.
 
 ## Not supported yet
 
-- Pictures and video.
 - The setup on a Mac (see above).
 - Turbo.
 - `logit_bias`: a request that sets it is refused with a message.
+- `logprobs`: a request that asks for them gets the answer without them, and no error.
