@@ -58,6 +58,66 @@ endif()
 
 add_subdirectory(${LLAMA_DIR} llama EXCLUDE_FROM_ALL)
 
+# Glimmer 1.5's picture file names its projector "muse-glimmer-1.5" and has a second patch kernel (a still picture is both
+# halves of a frame pair).  llama.cpp knows both since its b4db4ebf88 (2026-12-18, MIT), the pin does not yet: mtmd is built
+# from patched copies here, the checkout stays as it is.  Drop this when the pin moves past that commit.
+file(READ "${LLAMA_DIR}/tools/mtmd/clip-impl.h" _impl)
+string(FIND "${_impl}" "\"muse-glimmer-1.5\"" _known)
+if(_known EQUAL -1)
+  set(_mtmd "${LLAMA_DIR}/tools/mtmd")
+  set(_own "${CMAKE_BINARY_DIR}/mtmd-glimmer-1.5")
+  function(glimmer_patched file)   # (then pairs: the text there, the text for it)
+    file(READ "${_mtmd}/${file}" _text)
+    math(EXPR _last "${ARGC} - 1")
+    foreach(_i RANGE 1 ${_last} 2)
+      math(EXPR _j "${_i} + 1")
+      set(_from "${ARGV${_i}}")
+      string(FIND "${_text}" "${_from}" _at)
+      if(_at EQUAL -1)
+        message(FATAL_ERROR "vision-glimmer: ${file} of this llama.cpp has not the line the Glimmer 1.5 change replaces: ${_from}")
+      endif()
+      string(REPLACE "${_from}" "${ARGV${_j}}" _text "${_text}")
+    endforeach()
+    get_filename_component(_name "${file}" NAME)
+    set(_was "")
+    if(EXISTS "${_own}/${_name}")
+      file(READ "${_own}/${_name}" _was)
+    endif()
+    if(NOT _was STREQUAL _text)
+      file(WRITE "${_own}/${_name}" "${_text}")
+    endif()
+  endfunction()
+  glimmer_patched(clip.cpp "clip_projector_type_from_string(proj_type)"
+                  "clip_projector_type_from_string(proj_type == \"muse-glimmer-1.5\" ? \"muse-glimmer\" : proj_type)")
+  # the server writes the markers around a picture, so none here: the reader has no vocabulary for them
+  glimmer_patched(mtmd.cpp "case PROJECTOR_TYPE_MUSE_GLIMMER:
+                {
+                    img_beg = \"<|image_start|>\";
+                    img_end = \"<|image_end|>\";
+" "case PROJECTOR_TYPE_MUSE_GLIMMER:
+                {
+")
+  glimmer_patched(models/muse-glimmer.cpp "ggml_tensor * x = build_inp(); " "ggml_tensor * x = nullptr;
+    if (model.patch_embeddings_1) {
+        ggml_tensor * raw = build_inp_raw();
+        x = ggml_add(ctx0, ggml_conv_2d(ctx0, model.patch_embeddings_0, raw, patch_size, patch_size, 0, 0, 1, 1),
+                     ggml_conv_2d(ctx0, model.patch_embeddings_1, raw, patch_size, patch_size, 0, 0, 1, 1));
+        x = ggml_reshape_2d(ctx0, x, n_tok, n_embd);
+        x = ggml_cont(ctx0, ggml_transpose(ctx0, x));
+    } else {
+        x = build_inp();
+    } "
+                  "return gf;" "for (int i = 0; i < ggml_graph_n_nodes(gf); ++i)
+        if (ggml_graph_node(gf, i)->op == GGML_OP_MUL_MAT) ggml_prec_set_acc(ggml_graph_node(gf, i), GGML_PREC_BF16);   // (FP16 sums overflow: its d01252fb5e)
+    return gf;")
+  get_target_property(_src mtmd SOURCES)
+  list(TRANSFORM _src REPLACE "^clip\\.cpp$" "${_own}/clip.cpp")
+  list(TRANSFORM _src REPLACE "^mtmd\\.cpp$" "${_own}/mtmd.cpp")
+  list(TRANSFORM _src REPLACE "^models/muse-glimmer\\.cpp$" "${_own}/muse-glimmer.cpp")
+  set_target_properties(mtmd PROPERTIES SOURCES "${_src}")
+  target_include_directories(mtmd PRIVATE "${_mtmd}/models")   # (the copies' #include "models.h")
+endif()
+
 # The family's host side (models/glimmer/vision/glm_vision.cpp - the IMG1 reader, the SVE1 writer, the limits
 # and the grid rule) is compiled into the program: the cap, the blob and the answer are the same code the
 # host's picture step runs (glm_vision.hpp's header).  It is host code - no ggml, no device - and pulls the

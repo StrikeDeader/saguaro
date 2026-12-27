@@ -287,6 +287,8 @@ inline ModelSpec describe(const gl::Pack& p, const KvOverride& kv_override = {})
             // growth between encodes.  glm_place.hpp's ESTIMATE until GL1.5 measures vision-memory.json.
             v.peak_bytes = kVisionLoanEstimate;
             v.tokens_per_picture = 4096;
+            v.served = true;    // GlimmerTower reads them, on the card when it has the room
+            v.on_card = true;
             s.vision = v;
         }
 

@@ -64,7 +64,7 @@ int main() {
     }
     try {
         // ---- the tiny pack (model + the drafter beside it; no mmproj) ----
-        const lk::Pack p = lk::load_pack(fixture("tiny-glimmer.gguf"), "", "");
+        lk::Pack p = lk::load_pack(fixture("tiny-glimmer.gguf"), "", "");
         CHECK(p.has_drafter, "the tiny pack carries the drafter beside the model");
         CHECK(!p.mmproj.present, "the tiny pack has no mmproj");
         const sm::ModelSpec s = sg::describe(p);
@@ -139,6 +139,13 @@ int main() {
         CHECK(s.answer_reserve == 32768, "answer_reserve %lld (the plan's compiled value)",
               (long long) s.answer_reserve);
         CHECK(!s.vision.has_value(), "no vision spec without an mmproj");
+        // with one: the host announces pictures (served) and books the encode's loan on the card (host_plan's picture_facts)
+        p.mmproj.present = true;
+        const sm::ModelSpec vs = sg::describe(p);
+        p.mmproj.present = false;
+        CHECK(vs.caps.images && vs.vision.has_value() && vs.vision->served && vs.vision->on_card && vs.vision->peak_bytes > 0 &&
+                  vs.vision->tokens_per_picture == 4096,
+              "with an mmproj the family serves pictures, on the card");
 
         // the bridge's consistency: the seat's figures are the loader's own
         const lk::ModelSpec ls = lk::describe(p.geo, lk::quant_for(p.model.dominant), &p.model.tensor_types,

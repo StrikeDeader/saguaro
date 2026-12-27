@@ -49,6 +49,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -1767,29 +1768,30 @@ struct GlimmerModel::Impl {
         gk::glm_tp_sum_f32(parts, 2, w.f(B_DOWN), m * E, nullptr);
     }
 
+    // A read's picture rows in place of the pad tokens' embeddings, for the m rows of x from absolute position pos0 (a pass
+    // may hold part of a picture).  Normed like a token's (embd_norm: the graph norms its input rows whatever they are).
+    void put_pictures(std::span<const sm::PictureRows> pics, int64_t pos0, int64_t m, float* x) const {
+        for (const sm::PictureRows& p : pics) {
+            if (p.n_embd != E)
+                throw std::runtime_error("glimmer: the picture rows are " + std::to_string(p.n_embd) +
+                                         "-wide, the model's embedding is " + std::to_string(E) + "-wide");
+            for (int64_t at = std::max<int64_t>(p.pos, pos0); at < std::min<int64_t>(p.pos + p.n, pos0 + m); ++at) {
+                const float* in = p.rows + (size_t) (at - p.pos) * (size_t) E;
+                float* out = x + (size_t) (at - pos0) * (size_t) E;
+                double sum = 0;
+                for (int64_t k = 0; k < E; ++k) sum += (double) in[k] * (double) in[k];
+                const float scale = (float) (1.0 / std::sqrt(sum / (double) E + (double) eps));
+                for (int64_t k = 0; k < E; ++k) out[k] = in[k] * scale;
+            }
+        }
+    }
+
     // ---- the walk over m slots: tokens (host) at pos with slot_parts set; the final norm in the last
     // stage's members' cur
 
     void walk(const int32_t* tokens, int64_t m, std::span<const sm::PictureRows> pics = {}, int64_t pos0 = 0) {
         mk::embd_norm(type_embd, w_embd, tokens, eps, E, m, x_host.data(), nullptr);
-        // gl-pictures-141 step 2: a read's picture rows replace the pad tokens' embeddings at their
-        // positions (ReadCtx::pictures, set by prefill; absolute positions, intersected with this walk's
-        // span).  The embedding stands everywhere else; a picture the walk does not cover is left alone.
-        // (NemoChonk's splice's rule, nc_model.cpp:1950 - the rows land in x_host here because the walk's
-        // h2d below copies it to every member; a chunk may hold part of a span, the positions never move.)
-        if (!pics.empty()) {
-            for (const sm::PictureRows& p : pics) {
-                if (p.n_embd != E)
-                    throw std::runtime_error("glimmer: the picture rows are " + std::to_string(p.n_embd) +
-                                             "-wide, the model's embedding is " + std::to_string(E) + "-wide");
-                const int64_t lo = std::max<int64_t>(p.pos, pos0);
-                const int64_t hi = std::min<int64_t>(p.pos + p.n, pos0 + m);
-                if (lo >= hi) continue;
-                std::memcpy(x_host.data() + (size_t)(lo - pos0) * (size_t) E,
-                            p.rows + (size_t)(lo - p.pos) * (size_t) p.n_embd,
-                            (size_t)(hi - lo) * (size_t) E * sizeof(float));
-            }
-        }
+        put_pictures(pics, pos0, m, x_host.data());
         const size_t act = (size_t) m * (size_t) E * sizeof(float);
         for (int mi : placement.stages.front().members) {
             Member& mb = M(mi);
@@ -2717,6 +2719,7 @@ struct GlimmerModel::Impl {
             const int64_t m = R.rows_of(i, read_rows), pos0 = R.row.pos + i * read_rows;
             if (si == 0) {
                 mk::embd_norm(type_embd, w_embd, R.chunk.data() + i * read_rows, eps, E, m, read_host.x[slot], nullptr);
+                put_pictures(R.rc->pictures, pos0, m, read_host.x[slot]);
                 for (int64_t c = 0; c < m; ++c) read_host.pos[slot][c] = pos0 + c;
             }
             const Turn turn{[&](int64_t il) { R.until([&] { return mine[(size_t) (il - st.layer_begin)] >= i - 1; }); },

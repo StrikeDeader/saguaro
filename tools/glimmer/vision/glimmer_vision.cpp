@@ -202,12 +202,12 @@ int main(int argc, char** argv) {
             if (err.empty() && !ichunk) err = "no image chunk";
             if (err.empty() && mtmd_encode_chunk(ctx, ichunk) != 0) err = "the vision encoder failed";
             if (err.empty()) {
-                const mtmd_image_tokens* it = mtmd_input_chunk_get_tokens_image(ichunk);
                 const int n = (int) mtmd_input_chunk_get_n_tokens(ichunk);
-                // the grid from the decoder positions (strata_vision.cpp:322's rule)
-                const mtmd_decoder_pos last = mtmd_image_tokens_get_decoder_pos(it, 0, (size_t) n - 1);
-                const int nx = (int) last.x + 1, ny = (int) last.y + 1;
-                if (nx * ny != n) err = "the image grid is not rectangular (" + std::to_string(n) + " tokens)";
+                // the family's own rule for the grid: the library gives this projector's tokens positions in one line
+                const glimmer::vision::Grid g = glimmer::vision::grid_for(p.width, p.height, max_tokens);
+                const int nx = g.cols, ny = g.rows;
+                if (nx * ny != n)
+                    err = "the picture became " + std::to_string(n) + " tokens, not " + std::to_string(nx) + " x " + std::to_string(ny);
                 // never silently produce many times the budget (strata_vision.cpp's I7 rule, at the family's cap)
                 if (err.empty() && n > max_tokens + max_tokens / 8)
                     err = "the picture became " + std::to_string(n) + " image tokens, over the limit of " +
