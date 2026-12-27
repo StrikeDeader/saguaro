@@ -700,12 +700,9 @@ int main(int argc, char** argv) {
     GpuStage* const last_st = st.last_st;
     const bool mtp_first = st.mtp_first;
     std::vector<std::pair<int32_t, int32_t>>& profile = st.profile;
-    const bool pf_borrow = st.pf_borrow;
     bool pipe_auto_stateful = st.pipe_auto_stateful;
     strata::exec::SplitSearchState& split_search_state = *st.split_search_state;
     std::string& numa_why = st.numa_why;
-    std::string& pipe_auto_path = st.pipe_auto_path;
-    std::string& pipe_auto_layout = st.pipe_auto_layout;
     // qfn-host unit 1c: the old :5179-:6477 moved to QfnEngine::load_sessions() (models/qfn/qfn_engine.cpp)
     const uint64_t kv_host_solo = st.kv_host_solo;
     const uint64_t kv_host_one_conv = st.kv_host_one_conv;
@@ -990,7 +987,6 @@ int main(int argc, char** argv) {
     // bytes from the first of them to the end.
     saguaro::model::qfn::PromptPath prompt(st);   // the prompt path (models/qfn/qfn_prompt.hpp)
     const int64_t kAutoLendPct = prompt.kAutoLendPct;
-    int64_t& auto_ceiling = prompt.auto_ceiling;
     strata::mem::ChunkPlanState& chunk_plan = prompt.chunk_plan;
     // the elastic K/V (--kv-grow): models/qfn/qfn_kv_room.cpp, its state under the old names
     saguaro::model::qfn::KvRoom kv_room(st);

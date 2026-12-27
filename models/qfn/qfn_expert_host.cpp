@@ -3,6 +3,7 @@
 
 #include "../../engines/qfn/src/program/evict_experts.hpp"
 #include "saguaro_qfn/core/numa_place.hpp"
+#include "saguaro_qfn/core/capture_lock.hpp"   // device_sync
 #include "saguaro_qfn/core/on_device.hpp"
 #include "saguaro_qfn/core/vmm.hpp"
 #include "saguaro_qfn/kernels/cpu/expert_layout.hpp"

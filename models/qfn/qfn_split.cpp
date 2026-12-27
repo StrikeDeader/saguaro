@@ -1,5 +1,6 @@
 // models/qfn/qfn_split.cpp - see qfn_split.hpp.  The bodies are generate.cpp's, moved.
-#include "saguaro_qfn/core/mem_route.hpp"
+#include "saguaro_qfn/core/on_device.hpp"
+#include "saguaro_qfn//core/mem_route.hpp"
 #include "qfn_split.hpp"
 
 #include "saguaro_qfn/core/device.hpp"
