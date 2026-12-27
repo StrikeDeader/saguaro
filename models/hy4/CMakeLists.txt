@@ -14,7 +14,7 @@ endif()
 
 if(MAYA_BUILD_TESTS)
   add_executable(hy4_spec_test tests/hy4_spec_test.cpp hy4_family.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/store.cpp
-                               ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_io.cpp
+                               ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_io.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_log.cpp
                                ${PROJECT_SOURCE_DIR}/runtime/mem/src/part_memory_host.cpp)
   target_include_directories(hy4_spec_test PRIVATE ${_hy4_family_inc} ${PROJECT_SOURCE_DIR}/runtime/conv/include)
   target_link_libraries(hy4_spec_test PRIVATE maya_artifact maya_sample maya_mem_planner maya_exec_choose
@@ -24,7 +24,7 @@ endif()
 if(TARGET maya-hy4 AND SAGUARO_HOST_HY4)
   # the card test (a GPU and a packed model; run by hand: REPORT-hy4-host-143.md), today's engine against the host path
   add_executable(hy4_host_check EXCLUDE_FROM_ALL tests/hy4_host_check.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/store.cpp
-                                ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_io.cpp
+                                ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_io.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_log.cpp
                                 ${PROJECT_SOURCE_DIR}/runtime/mem/src/part_memory_host.cpp
                                 ${PROJECT_SOURCE_DIR}/runtime/mem/src/part_memory_device.cpp
                                 ${PROJECT_SOURCE_DIR}/runtime/mem/src/backend_cuda.cpp)

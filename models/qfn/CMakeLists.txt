@@ -47,7 +47,7 @@ if(MAYA_BUILD_TESTS)
   # seats (store.cpp, the host part memory) compile into the target directly (the mem_reconcile_test pattern -
   # saguaro_host, which carries them, is defined below this subdirectory); no device, no engine, no pack file.
   add_executable(qfn_store_test tests/qfn_store_test.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/store.cpp
-                 ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_io.cpp
+                 ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_io.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_log.cpp
                  ${PROJECT_SOURCE_DIR}/runtime/mem/src/part_memory_host.cpp)
   target_include_directories(qfn_store_test PRIVATE ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
                                                      ${PROJECT_SOURCE_DIR}/engines/qfn/include

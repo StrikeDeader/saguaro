@@ -23,7 +23,7 @@ if(MAYA_BUILD_TESTS AND NOT WIN32)
   add_test(NAME ik2_host_test COMMAND ik2_host_test)
   # a conversation's save and restore through the host's store, in host memory
   add_executable(ik2_store_test tests/ik2_store_test.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/store.cpp
-                 ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_io.cpp ${PROJECT_SOURCE_DIR}/runtime/mem/src/part_memory_host.cpp)
+                 ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_io.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_log.cpp ${PROJECT_SOURCE_DIR}/runtime/mem/src/part_memory_host.cpp)
   target_include_directories(ik2_store_test PRIVATE ${PROJECT_SOURCE_DIR}/runtime/conv/include)
   target_link_libraries(ik2_store_test PRIVATE ik2_model Threads::Threads maya_warnings)
   add_test(NAME ik2_store_test COMMAND ik2_store_test)

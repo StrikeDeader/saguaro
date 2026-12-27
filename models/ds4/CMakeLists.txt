@@ -48,7 +48,7 @@ if(MAYA_BUILD_TESTS)
 
   # the pack's sizes, the host's declaration, what it refuses, the state through the host's Store (a made-up pack)
   add_executable(ds4_pack_test tests/ds4_pack_test.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/store.cpp
-                 ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_io.cpp
+                 ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_io.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_log.cpp
                  ${PROJECT_SOURCE_DIR}/runtime/mem/src/part_memory_host.cpp)
   target_include_directories(ds4_pack_test PRIVATE ${PROJECT_SOURCE_DIR}/runtime/conv/include)
   target_link_libraries(ds4_pack_test PRIVATE ds4_model Threads::Threads maya_warnings)

@@ -25,7 +25,7 @@ if(MAYA_BUILD_TESTS)
   # a made-up GGUF (headers and a few KB of rows): the geometry, the parts, the placement, the plan, the refusals; the
   # parts through the conversation store (grow, checkpoint, park, save, load)
   add_executable(ling_spec_test tests/ling_spec_test.cpp register.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/store.cpp
-                                ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_io.cpp
+                                ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_io.cpp ${PROJECT_SOURCE_DIR}/runtime/conv/src/session_log.cpp
                                 ${PROJECT_SOURCE_DIR}/runtime/mem/src/part_memory_host.cpp)
   target_include_directories(ling_spec_test PRIVATE ${_ling_inc} ${PROJECT_SOURCE_DIR}/runtime/conv/include)
   find_package(Threads REQUIRED)
