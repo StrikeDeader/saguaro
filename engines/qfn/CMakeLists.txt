@@ -89,9 +89,12 @@ endif()
 # there would be merged into one, so QFN's take names of their own
 function(_saguaro_qfn_mmq_names)
   foreach(_t IN LISTS ARGN)
-    foreach(_n mul_mat_q_case mmq_args ggml_cuda_info ggml_cuda_error ggml_cuda_get_device ggml_backend_cuda_context
-               ggml_cuda_pool quantize_mmq_fp4_cuda quantize_mmq_q8_1_cuda quantize_row_q8_1_cuda
-               quantize_scatter_mmq_fp4_cuda quantize_scatter_mmq_q8_1_cuda)
+    set(_names mmq_args ggml_cuda_info ggml_cuda_error ggml_cuda_get_device ggml_backend_cuda_context ggml_cuda_pool)
+    if(NOT _t STREQUAL "strata_mmq_w4a4")   # (its functions have their own already: _strata_w4a4_renames)
+      list(APPEND _names mul_mat_q_case quantize_mmq_fp4_cuda quantize_mmq_q8_1_cuda quantize_row_q8_1_cuda
+                         quantize_scatter_mmq_fp4_cuda quantize_scatter_mmq_q8_1_cuda)
+    endif()
+    foreach(_n IN LISTS _names)
       target_compile_definitions(${_t} PRIVATE ${_n}=qfn_${_n})
     endforeach()
   endforeach()
