@@ -798,6 +798,7 @@ engines/qfn/tools/vision/strata_vision.cpp	SAGUARO_VISION_ARCH_CHECK
 models/fake/saguaro_fake.py	SAGUARO_FAKE_ADMIT_WHY
 models/qfn/qfn_draft.cpp	SAGUARO_PIPED_MTP_DRAFTS
 models/qfn/qfn_draft.cpp	SAGUARO_PIPED_MTP_MAX
+models/qfn/qfn_draft.cpp	SAGUARO_QFN_STEP_TRACE
 models/qfn/qfn_draft.cpp	SAGUARO_SPLIT_MTP_BATCH
 models/qfn/qfn_engine.cpp	SAGUARO_ADAPT_CALLBACK_WARMUP
 models/qfn/qfn_engine.cpp	SAGUARO_ARENA_MMAP
