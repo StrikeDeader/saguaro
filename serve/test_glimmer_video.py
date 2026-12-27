@@ -261,6 +261,7 @@ class BoundsTest(unittest.TestCase):
             self.assertTrue(procs[0].killed)           # ffmpeg was stopped, not left to run on
             self.assertFalse(Path(tmp).exists())       # ... and its file removed with the request
 
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg is not on this PC")
     def test_a_cancel_before_the_first_video_starts_nothing(self):
         cancel = threading.Event()
         cancel.set()
@@ -271,6 +272,7 @@ class BoundsTest(unittest.TestCase):
         self.assertIn("video preparation was cancelled", str(cm.exception))
         self.assertEqual(started, [])
 
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg is not on this PC")
     def test_a_local_video_over_the_limit_is_refused_before_it_is_read(self):
         from serve.server import Vision
         fd, path = tempfile.mkstemp(suffix=".mp4")
