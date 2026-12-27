@@ -522,7 +522,7 @@ if(MAYA_BUILD_TESTS)
                              LABELS nemochonk ENVIRONMENT "SAGUARO_NC_EXPERT_TIER=1")
       endforeach()
       set_tests_properties(nemochonk_model_place_fake_test_tier_split PROPERTIES
-                           ENVIRONMENT "SAGUARO_NC_EXPERT_TIER=1;NEMOCHONK_LANE_SPLIT=1")
+                           ENVIRONMENT "SAGUARO_NC_EXPERT_TIER=1;NEMOCHONK_LANE_SPLIT=1;NEMOCHONK_LANE_THREADS=2")
       # nc-read-ram-142 step 4: partial streaming past a small stream cap (the same residency
       # mixes, a 160-token read; copies counted, logits bit-identical)
       add_test(NAME nemochonk_model_place_fake_test_stream_partial COMMAND nemochonk_model_place_fake_test)

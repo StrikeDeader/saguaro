@@ -1118,8 +1118,9 @@ inline int lane_threads() {
 }
 
 // The read cache's experts: each lane worker and a read's copy thread hold one at a time, of two layers at most (the
-// overlapped lane of one step and the next's).
-inline int expert_file_slots() { return 2 * (lane_threads() + 1); }
+// overlapped lane of one step and the next's), and the serve thread one on its way into a card's slot (NcExperts::put).
+inline int expert_file_slots() { return 2 * (lane_threads() + 1) + 1; }
+constexpr long kExpertSlotWaitMs = 250;   // past it an expert comes from the mapping: the same bytes, no stalled step
 constexpr uint64_t kExpertAlign = 64;   // an expert's down rows in the RAM store
 
 struct NcStageCache {

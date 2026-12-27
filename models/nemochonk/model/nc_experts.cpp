@@ -3,6 +3,7 @@
 
 #include "nemochonk/model/nc_ep.hpp"
 #include "nemochonk/model/nc_place.hpp"   // (kExpertChunk)
+#include "saguaro/experts/tier_need.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -255,6 +256,7 @@ void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
     if (ep_per_layer_)
         std::fprintf(stderr, "[nemochonk] SAGUARO_NC_EP_PER_LAYER=1: expert parallel turns off per layer\n");
     const size_t nl = L_.size();
+    ram_refill_.reset();
     tier_.reset();
     slot_of_.assign(nl, {});
     ram_.assign(nl, {});
@@ -421,7 +423,26 @@ void NcExperts::open_tier(const std::vector<experts::RamStore::Pair>& ranked) {
     r.budget = o_.ram_bytes < 0 ? x.total_bytes() + (uint64_t) (x.n_layers() * x.n_expert) * experts::kPage : (uint64_t) o_.ram_bytes;
     experts::FileOptions f;
     f.cache_bytes = (uint64_t) expert_file_slots() * experts::file_slot_bytes(x);
-    tier_mem_ = std::make_unique<experts::OsHostMem>(nullptr, nullptr, nullptr);
+    f.wait_ms = kExpertSlotWaitMs;
+    const mem::HostBook* host = o_.host;
+    if (host) {
+        // the plan's grant is of the machine's RAM; other programs may have taken some of it since
+        const uint64_t grant = r.budget, room = host->expert_room();
+        if (host->free && host->free() < f.cache_bytes) {
+            std::fprintf(stderr, "[nemochonk] SAGUARO_NC_EXPERT_TIER=1: no free RAM for the read cache (%llu MiB): no store, "
+                         "the experts no card holds are read from the pack\n", (unsigned long long) f.cache_bytes >> 20);
+            return;
+        }
+        r.budget = std::min(r.budget, x.total_bytes() + (uint64_t) (x.n_layers() * x.n_expert) * experts::kPage);
+        r.budget = experts::expert_ram_budget(r.budget, room, 0, 0, experts::tier_need(x, f, r, {}, 0));
+        uint64_t all = 0;
+        for (const experts::RamStore::Pair& p : ranked) all += (x.blob_bytes(p.first) + experts::kPage - 1) / experts::kPage * experts::kPage;
+        if (r.budget < std::min(grant, all))
+            std::fprintf(stderr, "[nemochonk] the experts' RAM store was granted %llu MiB, %llu MiB of RAM are free for it now: the "
+                         "coldest experts stay on the drive\n", (unsigned long long) grant >> 20, (unsigned long long) r.budget >> 20);
+    }
+    tier_mem_ = std::make_unique<experts::OsHostMem>(nullptr, host ? host->ledger : nullptr,
+                                                     host ? host->free : std::function<uint64_t()>{});
     auto t = std::make_unique<experts::TieredSource>(std::move(x), *tier_mem_);
     std::string err;
     if (!t->open(ranked, f, r, err)) throw std::runtime_error("nemochonk experts: " + err);
@@ -429,6 +450,14 @@ void NcExperts::open_tier(const std::vector<experts::RamStore::Pair>& ranked) {
                  (long long) t->ram().count(), (unsigned long long) t->ram().bytes() >> 20,
                  (unsigned long long) t->files().bytes() >> 20, t->ram().note().empty() ? "" : "; ", t->ram().note().c_str());
     tier_ = std::move(t);
+    ram_refill_ = std::make_unique<experts::RamRefill>(*tier_, tier_->ram().bytes(), o_.ram_pace, [](uint64_t got, const std::string& why) {
+        std::fprintf(stderr, "[nemochonk] the experts' RAM store took %llu MiB back%s%s\n", (unsigned long long) got >> 20,
+                     why.empty() ? "" : ", then: ", why.c_str());
+    });
+}
+
+bool NcExperts::take_ram() {
+    return ram_refill_ && ram_refill_->quiet(tier_->ram().bytes(), o_.host ? o_.host->expert_room() : ~uint64_t{0});
 }
 
 void NcExperts::host_rows(int li, int e, std::vector<uint8_t>& stage, const uint8_t** up, const uint8_t** down,
@@ -837,6 +866,7 @@ bool NcExperts::ep_on(int dev) {
 
 size_t NcExperts::give_ram(size_t want) {
     if (tier_) {   // (without the lock: a reader the store waits for may need it)
+        ram_refill_->giving();
         const size_t got = (size_t) tier_->give_way(want);
         std::lock_guard<std::mutex> g(mu_);
         st_.gave_ram += got;

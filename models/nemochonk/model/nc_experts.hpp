@@ -13,8 +13,10 @@
 #pragma once
 
 #include "nemochonk/model/nc_dev.hpp"
+#include "saguaro/experts/ram_refill.hpp"
 #include "saguaro/experts/tiered_source.hpp"
 #include "saguaro/mem/evictable.hpp"
+#include "saguaro/mem/host_book.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -34,6 +36,8 @@ struct ResidencyOpts {
     int64_t stream_cap = -1;     // a read's streamed experts a layer at most (-1: any; past it the CPU lane)
     std::vector<std::pair<int, int64_t>> stream_per_card;   // (card, cap): the host's sized stage, over stream_cap
     int64_t ram_bytes = -1;      // the RAM store's bytes at most, under SAGUARO_NC_EXPERT_TIER (-1: any)
+    const saguaro::mem::HostBook* host = nullptr;   // the host's ledger and free RAM (null: neither), for that store
+    saguaro::experts::RefillPace ram_pace;   // how what the store gave back is read in again
     int refill_swaps = 64;       // refill()'s bound a call
     std::string profile;         // the warm profile: read at build(), written by save_profile()
 };
@@ -119,6 +123,10 @@ public:
     int64_t cacheable(int dev) const;   // the card's experts the cache could hold (its cache layers')
     int64_t live_slots(int dev) const;  // the card's slots in allocated chunks (filled or free)
     size_t give_ram(size_t want);
+    // at a quiet point: what give_ram took from the shared store is read in again beside the steps, as far as the RAM is
+    // free (true: under way); the family's own copies stay given
+    bool take_ram();
+    saguaro::experts::TieredSource* tier() { return tier_.get(); }   // (null: the family's own copies)
     std::vector<saguaro::mem::Evictable*> evictables();
 
     // part 0: every pick; 1: the steps' alone (counted while in_step is set); 2: the reads'
@@ -161,6 +169,7 @@ private:
     std::vector<std::vector<std::vector<uint8_t>>> ram_;      // (layer, expert) -> the RAM copy (empty none)
     std::unique_ptr<saguaro::experts::HostMem> tier_mem_;     // SAGUARO_NC_EXPERT_TIER: the shared store, ram_ stays empty
     std::unique_ptr<saguaro::experts::TieredSource> tier_;
+    std::unique_ptr<saguaro::experts::RamRefill> ram_refill_;
     std::vector<std::vector<double>> use_;                    // the warm profile's counts
     std::vector<std::vector<double>> step_use_;               // the picks of steps among them (empty until one)
     std::vector<std::unique_ptr<Pool>> pools_;
