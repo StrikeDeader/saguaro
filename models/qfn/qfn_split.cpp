@@ -4,6 +4,7 @@
 
 #include "saguaro_qfn/core/device.hpp"
 #include "saguaro_qfn/core/numa_place.hpp"
+#include "saguaro_qfn/core/on_device.hpp"
 #include "saguaro_qfn/platform/aux_cpus.hpp"
 #include "saguaro_qfn/program/stage_cores.hpp"
 
@@ -225,7 +226,7 @@ bool split_handoffs(const std::vector<int>& dev, size_t bytes, bool p2p, bool ov
 }
 
 bool split_stage_init(int st, GpuStage& gs, const strata::core::ModelGeometry& g, const std::vector<int32_t>& host_res,
-                      const uint8_t* blob, strata::core::RemoteExpertOpt* remote, bool batch, size_t graph_limit, int max_t,
+                      int64_t blob, strata::core::RemoteExpertOpt* remote, bool batch, size_t graph_limit, int max_t,
                       SplitDrive& d, std::string& err) {
     const strata::core::OnDevice on(gs.dev);
     strata::core::VerifyHits vs;

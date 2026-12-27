@@ -390,7 +390,7 @@ private:
     }
 
     // Every window a lane can have under way has hand-off rows of its own, and row_window()'s.
-    int handoff_rows() const { return ((int) (engine_.state().stages.size() + 1) * chats_ + 1) * kWindowRows; }
+    int handoff_rows() { return ((int) (engine_.state().stages.size() + 1) * chats_ + 1) * kWindowRows; }
     // SAGUARO_BATCH_GRAPH_LAYOUTS (default 24; 0: no bound): the row layouts whose graph pairs a stage keeps (LRU)
     static size_t graph_layouts() {
         const char* v = std::getenv("SAGUARO_BATCH_GRAPH_LAYOUTS");
