@@ -3975,6 +3975,15 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(host_loop_test PRIVATE saguaro_host saguaro_toy_family maya_gpu_fake maya_warnings)
   add_test(NAME host_loop_test COMMAND host_loop_test)
   set_tests_properties(host_loop_test PROPERTIES TIMEOUT 120 LABELS host)
+  # hunt-loop-143: the seeded random stress - 1-16 chats, follow-up turns, cancels at any moment, card memory
+  # refused for reads and steps (a window, a while, for ever), failed calls, parked chats, pictures waiting;
+  # every run must end each request exactly once, answer whole, idle in time, and leave the Store at rest.
+  add_executable(host_stress_test app/model_host/tests/host_stress_test.cpp runtime/mem/src/part_memory_device.cpp
+                                runtime/mem/src/backend_cuda.cpp)
+  target_include_directories(host_stress_test PRIVATE src/gpu/fake/compat src/gpu/fake)
+  target_link_libraries(host_stress_test PRIVATE saguaro_host saguaro_toy_family maya_gpu_fake maya_warnings)
+  add_test(NAME host_stress_test COMMAND host_stress_test)
+  set_tests_properties(host_stress_test PROPERTIES TIMEOUT 120 LABELS host)
   # rt-scheduler step 4: the replay - host_loop.cpp's decisions recorded on the toy family for the
   # plan's four mixes (1 chat; 2 chats + a long read; 4 chats + a stop; a grow refused), and the
   # Scheduler's first-token times and tokens/s in the simulation shown not worse
