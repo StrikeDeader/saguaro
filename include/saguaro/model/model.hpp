@@ -314,6 +314,9 @@ struct ReadCtx {
     sample::LogitsWindow* logits = nullptr;
     ScratchView scratch;
     HandleSet* handles = nullptr;
+    // Set while the read runs when another request came: a family that can (reads_yield) ends the call at its next chunk
+    // (Status::stopped, done), and the host goes on with the read that has the least left.
+    const std::atomic<bool>* yield = nullptr;
     double decode_share = -1;   // read_begin(): the read stands back for steps under way for up to this share of its own time (< 0: never)
     std::span<const PictureRows> pictures;   // the read's pictures' rows (empty: a text read)
     int64_t total = 0;          // the whole prompt's length, this chunk a piece of it (0: not said)
@@ -557,6 +560,7 @@ public:
     // The store holds room for a prompt's whole length from its first chunk on (a family that borrows memory for its
     // read's buffers would lay them out again at every growth).
     virtual bool backs_whole_read() const { return false; }
+    virtual bool reads_yield() const { return false; }
     // The host's stop flag (a service stop, or the cancel of the chat whose read runs): handed over once, before the first call. A family whose prefill
     // works in pieces checks it between pieces and ends early with Status::stopped and `done` tokens written;
     // one-piece families ignore it and end at the call's end, as before.

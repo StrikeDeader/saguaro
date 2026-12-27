@@ -187,7 +187,10 @@ bool ReadPath::run(std::string& err) {
         return on_rows(seat_, row_, rows, chunk_.subspan((size_t) i, (size_t) T), p0, next, end, &stage_prefill(n_st - 1), e);
     };
     sp.should_stop = nullptr;
-    sp.stop_at_chunk = [this] { return stop != nullptr && stop->load(std::memory_order_acquire); };
+    // a cancel, or another request that waits
+    sp.stop_at_chunk = [this] {
+        return (stop != nullptr && stop->load(std::memory_order_acquire)) || (ctx_->yield != nullptr && ctx_->yield->load(std::memory_order_acquire));
+    };
     strata::prefill::Prefill::set_pipe_request(-1.0);
     const auto t0 = Clock::now();
     const bool ok = sp.run(ids.data(), n, at, err);
@@ -222,9 +225,9 @@ Status ReadPath::end(bool ok, std::string err) {
         if (ok) stand(seat_, row_.pos + read_n_, chunk_.first((size_t) read_n_));
         loan_at_ = Clock::now();
     }
-    const bool cut = ok && read_n_ < pipe_n_;
+    const bool cut = ok && read_n_ < pipe_n_, gone = cut && stop != nullptr && stop->load();   // (one that gave way keeps its loan)
     std::string e;
-    if ((!ok || cut || ahead_ == 0) && !give_back(e)) {   // (the windows below see the whole expert cache again)
+    if ((!ok || gone || (!cut && ahead_ == 0)) && !give_back(e)) {   // (the windows below see the whole expert cache again)
         if (ok) err = e;
         ok = false;
     }
