@@ -931,3 +931,11 @@ default = ""
 env = false
 rule = "PLAT-1"
 doc = "The sm_61 int8 MMQ's class exclusion (was SAGUARO_SM61_DENSE_MMQ_SKIP; the review's KL arms): a comma-separated list of tensor classes that stay on the FP16 dequantize + cuBLAS route instead of sm61_dense_mmq's int8 MMQ. Empty (the default) skips nothing; the engine names the list once when it first runs. prefill_mmq_skip names the same list for the HIP prompt MMQ. The old env name is still read at load (one notice line) when the settings block does not name this key."
+
+[settings.sm61_pattn_scores]
+type = "string"
+choices = ["exact", "dp2a", "dp4a"]
+default = "exact"
+env = false
+rule = "PLAT-1"
+doc = "The prompt path's sparse-attention scores on sm_61 (Qwen4-35B-A3B, int8 K/V, a pre-sm_75 CUDA build): exact (the default - every int8 key code converted to float, bit for bit the decode path's scores), dp2a - the query rounded to 16 bits and multiplied as integers, dp4a - the query rounded to 8 bits, the faster one with the larger rounding. dp2a and dp4a are not token-identical, so greedy answers can differ. Decode is unchanged."

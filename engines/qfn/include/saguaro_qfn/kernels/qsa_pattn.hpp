@@ -18,6 +18,10 @@
 //
 // On by default on sm_60 / sm_61 (core/nv_defaults.cpp; SAGUARO_PATTN_SM60=0 turns it off), and compiled only in the
 // CUDA build with SAGUARO_PRE75_BUILD (every other build links stubs that answer false, so the usual attention runs).
+//
+// The setting sm61_pattn_scores, "dp2a" or "dp4a" ("exact" by default; sm_61, Qwen4-35B-A3B's shape) scores with an integer query instead:
+// dp4a or dp2a on the int8 keys, one int-to-float conversion per 64 values.  The softmax and the value kernel stay.  It
+// is NOT bit for bit the decode path's output (docs/SETTINGS.md has the measured differences).
 #pragma once
 
 #include "saguaro_qfn/kernels/qsa.hpp"
@@ -42,5 +46,11 @@ bool qsa_pattn_batch(const float* q, const QsaAttnPools& pools, const int32_t* i
 bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                               int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn,
                               int64_t n_q, void* stream);
+
+/// The same with ps_score_int_kernel, whatever the switch says: `bits` 8 (dp4a) or 16 (dp2a).  For the tests; compute
+/// capability 6.1 and newer, Qwen4-35B-A3B's shape, else false.
+bool qsa_pattn_batch_int(int bits, const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                         int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q,
+                         void* stream);
 
 }  // namespace strata::kernels

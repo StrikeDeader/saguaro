@@ -51,12 +51,14 @@ _MISSING = object()          # (_walk_defaults's answer for a key the schema giv
 # the Turbo mode's keys.  A setting added to config/settings.toml that trades answers means adding it
 # here (and its row to config/quality.toml, its measurements to data/setting-measurements.json);
 # tools/test_quality_check.py pins every key against the
-# schema.  The plan's other names ("sm61_pattn_scores", the TC/dp4a and draft-threshold paths) are not
+# schema.  The plan's "sm61_pattn_scores" joined the schema after this list was first written and is in
+# it below; the plan's other names (the TC/dp4a and draft-threshold paths) are not
 # schema settings - see config/quality.toml's header and REPORT-settings-quality-page-1.md.
 REQUIRED = (
     ("p40_expert", "rounding"),           # "not token-identical to SAGUARO_SM61_EXPERT_GRP=0's"
     ("sm61_dense_mmq", "rounding"),       # "Not token-identical: the activations round to q8_1"
     ("sm61_dense_mmq_skip", "rounding"),  # "the review's KL arms" (the sm_61 int8 MMQ)
+    ("sm61_pattn_scores", "rounding"),    # "dp2a and dp4a are not token-identical"
     ("prefill_mmq_skip", "rounding"),     # "the review's KL arms" (the HIP prompt MMQ)
     ("drafting", "rounding"),             # docs/USING.md: near-identical, not bit-identical (near-ties flip)
     ("mtp", "rounding"),                  # the QFN draft layer's switch: the same trade as drafting
