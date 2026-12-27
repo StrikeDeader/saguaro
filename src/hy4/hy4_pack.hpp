@@ -76,7 +76,8 @@ struct Pack {
     Geo g;
     Engram eg;
 
-    bool load(const std::string& pack_dir, std::string& err) {
+    // the pack's text files alone (hy4.txt, tensors.txt), nothing mapped
+    bool read(const std::string& pack_dir, std::string& err) {
         dir = pack_dir;
         std::ifstream gf(dir + "/hy4.txt");
         if (!gf) {
@@ -119,6 +120,11 @@ struct Pack {
                 t[x.name] = std::move(x);
             }
         }
+        return true;
+    }
+
+    bool load(const std::string& pack_dir, std::string& err) {
+        if (!read(pack_dir, err)) return false;
         map.assign(files.size(), nullptr);
         map_bytes.assign(files.size(), 0);
         for (size_t i = 0; i < files.size(); ++i) {

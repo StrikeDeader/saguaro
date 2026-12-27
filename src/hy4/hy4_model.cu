@@ -1196,6 +1196,7 @@ struct Model::Impl {
     // the lowest position the sliding-window rings (and hring) may still hold: a rewind moves `end` back, but the
     // slots of the positions below the old end - ring were overwritten when the sequence was read (#1091)
     int64_t ring_lo = 0;
+    bool bound = false;                  // (Options::external_state: bind_state has named a conversation)
     // restore points (Options::snap_every, hy4_snap.hpp): slot i keeps the point (i + 1) * snap_every - each
     // sliding-window layer's rows of the n_swa positions before it, then the head's state a position before (the MTP
     // block's first input) - in pinned host memory (snap_host[i], snap_bytes; kept once allocated)
@@ -2219,6 +2220,7 @@ struct Model::Impl {
         for (const auto& [n, t] : pk.t)
             if (n.compare(0, pre.size(), pre) == 0 && n.find("_exps.") == std::string::npos)
                 b += t.bytes + 256 + (il < g.n_layer && t.type == "BF16" ? t.bytes : 0);   // (BF16: F32 in VRAM, mat())
+        if (o.external_state) return b;   // (the caller's memory, in the caller's plan)
         if (g.swa[(size_t) il]) b += (size_t) ring * kv_rb();
         else
             b += ix_rows_bytes() + ix_pool_bytes() +
@@ -2242,6 +2244,7 @@ struct Model::Impl {
                 if (il < g.n_layer && t.type == "BF16" && n.find("_exps.") == std::string::npos) b += t.bytes;
             }
         // caches
+        if (o.external_state) return b;   // (the caller's memory, in the caller's plan)
         if (g.swa[(size_t) il]) b += (size_t) ring * kv_rb();
         else
             b += ix_rows_bytes() + ix_pool_bytes() +
@@ -2932,7 +2935,7 @@ struct Model::Impl {
         }
         const Tensor* ot = pk.get("output.weight");
         double head_b = (ot ? (double) ot->bytes : 0) + (double) g.n_vocab * W * 4 + (64u << 20) +
-                        (double) ring * g.n_embd * 4;   // (the states' ring)
+                        (o.external_state ? 0.0 : (double) ring * g.n_embd * 4);   // (the states' ring)
         head_b += draft_plan_bytes();
         L.resize((size_t) g.n_layer);
         free_b[(size_t) main_gi] -= head_b;   // (the head and the MTP block on the main GPU)
@@ -4859,6 +4862,10 @@ struct Model::Impl {
 #endif
     bool caches(Layer& l, Gpu& gp, std::string& err) {
         VPart vpart(l.mtp ? kVDrafter : kVKv);
+        if (o.external_state) {   // (bind_state names the rows)
+            l.ring = l.swa ? ring : 0;
+            return true;
+        }
         if (l.swa) {
             l.ring = ring;
             if (!gp.alloc(l.kv, (size_t) ring * kv_rb() / 2, err)) return false;
@@ -5201,6 +5208,11 @@ struct Model::Impl {
         }
         if (o.mtp && o.dfly2) {
             err = "--mtp and --dfly2: one drafter at a time (the MTP block, or the DFly2 drafter)";
+            return false;
+        }
+        if (o.external_state && (o.gpus.size() != 1 || o.tp > 1 || o.mtp || o.dfly2 || o.kv_streaming != 0 ||
+                                 o.snap_every > 0 || o.vision)) {
+            err = "external state: one GPU, no drafter, no KV streaming, no restore points, no pictures";
             return false;
         }
         if (!pk.load(o.pack, err)) return false;
@@ -5702,7 +5714,7 @@ struct Model::Impl {
         if (!head_ok || !f32(hg, "output_norm.weight", out_norm, err, g.n_embd) ||
             !hc_fn(hg, "output_hc_fn.weight", hh_fn, err, g.hc) ||
             !f32(hg, "output_hc_base.weight", hh_base, err, g.hc) || !f32(hg, "output_hc_scale.weight", hh_scale, err, 1) ||
-            !hg.alloc(hg.logits, (size_t) W * g.n_vocab, err) || !hg.alloc(hring, (size_t) ring * g.n_embd, err))
+            !hg.alloc(hg.logits, (size_t) W * g.n_vocab, err) || (!o.external_state && !hg.alloc(hring, (size_t) ring * g.n_embd, err)))
             return false;
         if (o.mtp && g.n_mtp > 0) {   // (after the head: its BF16 rounding is the MTP block's alone)
             VPart vpart(kVDrafter);
@@ -7098,6 +7110,7 @@ struct Model::Impl {
             budget = std::min(budget, std::atof(gb) * 1e9);
         else
             budget = std::min(budget, 0.25 * tot);
+        if (o.copies_ram_bytes >= 0) budget = std::min(budget, (double) o.copies_ram_bytes);   // (the model host's plan)
         char buf[320];
         if (avail <= 0 || budget < 64.0 * per) {
             std::snprintf(buf, sizeof buf, "INFO CPU lane: no 4-bit copies of its experts (%.1f GB of RAM free, %.1f GB "
@@ -8331,7 +8344,7 @@ struct Model::Impl {
     int grow_said = 0;
     bool grow_wanted() const {
         const char* e = std::getenv("SAGUARO_HY4_KV_GROW");
-        return e && *e && std::atoi(e) != 0 && G.size() == 1 && tp <= 1 && kv_res() == 0 && !o.trial;
+        return e && *e && std::atoi(e) != 0 && G.size() == 1 && tp <= 1 && kv_res() == 0 && !o.trial && !o.external_state;
     }
     bool grow_any() const {
         for (const Layer& l : L)
@@ -11295,7 +11308,7 @@ struct Model::Impl {
         dbg("hc_head", -1, hg, hg.hcur + (size_t) (T - 1) * E, 1, E);
         k::rmsnorm(hg.hcur, E, T, E, out_norm, g.eps, hg.hcur, E, hg.s);
         dbg("result_norm", -1, hg, hg.hcur + (size_t) (T - 1) * E, 1, E);
-        k::store_rows(hg.hcur, T, E, hring, ring, hg.pos, hg.s);
+        if (hring) k::store_rows(hg.hcur, T, E, hring, ring, hg.pos, hg.s);
         if (want > 0 && head_tp) {   // (its rows of the head: the members' beside it - member_head)
             const int r0 = tp * head_rows, nr = g.n_vocab - r0;
             if (!mm(hg, out, hg.hcur + (size_t) (T - want) * E, E, want, hg.logits, (size_t) nr)) {
@@ -12602,6 +12615,7 @@ bool Model::load(const Options& o, std::string& err) {
         ~GiveOff() { iq::set_give_way(nullptr); g_iq_give = nullptr; }
     } give_off;
 #endif
+    if (o.external_state) return true;
     if (o.trial) return true;   // (a drafting trial: its own short warm-up, hy4_main.cpp)
     // the GPU fetch's auto (Impl::Fetch): the lane, gpu and mix timed on the same short decode, the fastest kept (the
     // lane unless another is 3% faster) and remembered; then the state as loaded.  First the decode's tokens: a greedy
@@ -13048,6 +13062,62 @@ bool Model::resumable(int64_t pos) const {
     return ring_holds(pos, m->end, m->ring_lo, m->ring, (int64_t) std::max(m->g.n_swa, m->g.ix_kpool) - 1);
 }
 int64_t Model::end() const { return m->end; }
+
+StateShape Model::state_shape() const {
+    StateShape s;
+    s.row_b = m->kv_rb();
+    s.pool_b = m->pool_b();
+    s.ix_dim = m->g.ix_dim;
+    s.kpool = m->g.ix_kpool;
+    s.ring = m->ring;
+    s.swa.assign(m->g.swa.begin(), m->g.swa.begin() + m->g.n_layer);
+    return s;
+}
+
+bool Model::bind_state(const StateView& v, int64_t pos, std::string& err) {
+    Impl& x = *m;
+    x.bound = false;
+    if (!x.o.external_state) {
+        err = "bind_state: this start keeps its own conversation";
+        return false;
+    }
+    const StateShape s = state_shape();
+    if (!s.whole() || !v.latent || !v.pool || !v.rings || !v.tail || pos < 0 || pos > v.cells) {
+        err = "bind_state: position " + std::to_string(pos) + " of a state of " + std::to_string(v.cells) + " positions";
+        return false;
+    }
+    size_t at = 0, ix = 0;
+    for (int il = 0; il < x.g.n_layer; ++il) {
+        Layer& l = x.L[(size_t) il];
+        if (l.swa) {
+            l.kv = (uint16_t*) (v.rings + at);
+        } else {
+            l.kv = (uint16_t*) (v.latent + ix * (size_t) v.cells * s.latent_cell());
+            l.pooled = (float*) (v.pool + ix * (size_t) v.cells * s.pool_cell());
+            l.ivg = (float*) (v.rings + at);
+            ++ix;
+        }
+        at += s.ring_bytes(il);
+    }
+    // (the rings stand at pos: they hold the ring's rows before it)
+    x.end = pos;
+    x.ring_lo = std::max<int64_t>(0, pos - x.ring);
+    x.tokens.resize((size_t) pos);
+    for (int64_t p = std::max<int64_t>(0, pos - kStateTail); p < pos; ++p)
+        x.tokens[(size_t) p] = v.tail[p % kStateTail];
+    x.mtp_done = 0;
+    x.mtp_apos = -1;
+    x.bound = true;
+    return true;
+}
+
+bool Model::settle(std::string& err) {
+    for (Gpu& gp : m->G) {
+        CK(cudaSetDevice(gp.dev));
+        CK(cudaDeviceSynchronize());
+    }
+    return true;
+}
 int64_t Model::restore(const int* ids, int64_t upto, std::string& err) { return m->snap_restore(ids, upto, err); }
 
 // ---- conversations kept aside (hy4_main.cpp's HY4_SLOT_*; DeepSeek's slot_save / slot_load, #356).  A slot, by
@@ -13907,6 +13977,10 @@ bool Model::state_load(int64_t n, std::FILE* f, std::string& err, int64_t n_file
 bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err) {
     if (n <= 0) {
         err = "an empty forward";
+        return false;
+    }
+    if (m->o.external_state && !m->bound) {
+        err = "external state: no conversation is bound";
         return false;
     }
     if (!resumable(pos0)) {

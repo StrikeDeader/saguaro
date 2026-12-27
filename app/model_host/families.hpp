@@ -11,6 +11,7 @@ namespace ling { void register_ling(); }
 namespace ds4 { void register_ds4(); }
 namespace mm3 { void register_mm3(); }
 namespace glm { void register_glm(); }
+namespace hy4fam { void register_hy4(); }
 }  // namespace saguaro::model
 
 namespace saguaro::app {
@@ -36,6 +37,9 @@ inline constexpr HostedFamily kHostedFamilies[] = {
 #endif
 #if defined(SAGUARO_HOST_GLM)
     {"glm", &model::glm::register_glm, {"glm5-next", "glm5next"}},
+#endif
+#if defined(SAGUARO_HOST_HY4)
+    {"hy4", &model::hy4fam::register_hy4, {"hy_v4_flash", nullptr}},
 #endif
     {nullptr, nullptr, {nullptr, nullptr}},
 };

@@ -149,7 +149,7 @@ option(MAYA_BUILD_TESTS "Build the test suite" ${_maya_tests_default})
 # The engines moved onto the model host (app/model_host/families.hpp has a row for each; docs/design/<NAME>-ON-HOST.md):
 # -DSAGUARO_HOST_<NAME>=ON registers the family in saguaro-model and links its engine (a GPU build; a CPU build declares
 # and plans it). OFF: saguaro-model does not know the family, its own program serves it.
-set(SAGUARO_HOST_FAMILIES ik2 ling ds4 mm3 glm)
+set(SAGUARO_HOST_FAMILIES ik2 ling ds4 mm3 glm hy4)
 foreach(_f IN LISTS SAGUARO_HOST_FAMILIES)
   string(TOUPPER ${_f} _F)
   option(SAGUARO_HOST_${_F} "saguaro-model carries the ${_f} family and its engine (not measured on a card yet)" OFF)
@@ -160,6 +160,7 @@ endforeach()
 set(SAGUARO_HOST_NAMES_ik2 ds4 hy4)
 set(SAGUARO_HOST_NAMES_ling ds4 hy4)
 set(SAGUARO_HOST_NAMES_mm3 ds4)
+set(SAGUARO_HOST_NAMES_hy4 ds4)
 function(saguaro_host_own_names family)
   string(TOUPPER ${family} _F)
   if(SAGUARO_HOST_${_F})
@@ -1879,6 +1880,7 @@ int main() {
       target_link_libraries(maya-hy4 PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target} ${_maya_gpu_blas_target}
                                              Threads::Threads)
       target_compile_definitions(maya-hy4 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+      saguaro_host_own_names(hy4 maya-hy4)
       if(MAYA_ENABLE_HIP)   # (G12: the elastic K / V of the whole-context rows (src/hy4/hy4_elastic.hpp) grows on
                             #  hipMemAddressReserve / hipMemCreate / hipMemMap when this ROCm ships them, as
                             #  saguaro-ik2's does; where a piece is missing the engine allocates the rows whole for
@@ -3800,8 +3802,13 @@ add_subdirectory(models/ik2)   # Inkling 2 over src/ik2's engine
 add_subdirectory(models/ling)   # Ling-3.2-air over src/ling's engine
 add_subdirectory(models/mm3)   # MiniMax-M3.1-Flash over src/mm3's engine
 foreach(_f IN LISTS SAGUARO_HOST_FAMILIES)
-  saguaro_host_own_names(${_f} ${_f}_model)
+  foreach(_t ${_f}_model hy4_host_check ik2_card_test)   # (the family over its engine, and the card checks that read its headers)
+    if(TARGET ${_t} AND _t MATCHES "^${_f}_")
+      saguaro_host_own_names(${_f} ${_t})
+    endif()
+  endforeach()
 endforeach()
+add_subdirectory(models/hy4)   # Hy4-Flash over src/hy4's engine
 
 # The model host (PLAN-migration P4 item 3 / MU-6; ref/ARCH-saguaro.md 1-3): `saguaro-model` serves any family
 # registered on include/saguaro/model/model.hpp over wire 3. saguaro_wire: the generated codec + the handshake

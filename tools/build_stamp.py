@@ -47,7 +47,7 @@ STAMP_LEN = 32                                    # hex characters kept (128 bit
 # (a change there changes how it is built).  A part a tree does not have is skipped (ENGINE_SOURCES' rule, per target).
 TOP_ENGINE_TREE = ("CMakeLists.txt", "cmake", "src", "include", "runtime", "third_party/ggml")
 # the engines moved onto the model host (the root CMakeLists' SAGUARO_HOST_FAMILIES, app/model_host/families.hpp)
-HOST_FAMILIES = ("ik2", "ling", "ds4", "mm3", "glm")
+HOST_FAMILIES = ("ik2", "ling", "ds4", "mm3", "glm", "hy4")
 ENGINE_STAMP_INPUTS = {
     "maya": TOP_ENGINE_TREE,
     "maya-ds4": TOP_ENGINE_TREE + ("models/ds4",),    # (its family's Model + registration compile into the engine)
