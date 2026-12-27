@@ -3640,7 +3640,7 @@ if(MAYA_BUILD_TESTS)
     add_test(NAME expert_parity COMMAND expert_parity --selftest
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   else()
-    message(STATUS "maya: pack/full/experts.bin absent - the expert parity test is NOT registered")
+    message(STATUS "saguaro: pack/full/experts.bin absent - the expert parity test is NOT registered")
   endif()
 
   # GL0.4-shared: the five shared rows' CPU backend against the frozen family-local version (GL0.4 as
