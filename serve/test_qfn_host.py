@@ -53,6 +53,15 @@ class QfnHost(unittest.TestCase):
             self.assertEqual(out["draft"], draft, more)
             self.assertEqual("--suffix-draft" in load["args"], "--suffix-draft" in more)
 
+    def test_a_chat_at_rest(self):
+        keys = {"SAGUARO_ELASTIC_IDLE": "1", "SAGUARO_ELASTIC_SLOTS": "1", "SAGUARO_ELASTIC_SLOTS_GIVE": "1"}
+        for env, want in ((keys | {"SAGUARO_ELASTIC_IDLE_S": "300"}, 300.0), (keys, 120.0), ({}, None),
+                          (keys | {"SAGUARO_ELASTIC_IDLE": "0"}, None), ({"SAGUARO_ELASTIC_IDLE": "1"}, None)):
+            out, _ = self.convert(config(env=env))
+            self.assertEqual(out.get("idle_give_s"), want)
+            line = model_host.host_args(out)
+            self.assertEqual(line[line.index("--idle-give") + 1] if want else "--idle-give" in line, str(want) if want else False)
+
     def test_what_it_cannot_do_is_named(self):
         with self.assertRaisesRegex(ValueError, "--peer-device"):
             self.convert(config(), ARGS + ["--peer-device", "1"])

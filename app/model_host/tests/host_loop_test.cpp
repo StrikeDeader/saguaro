@@ -605,6 +605,85 @@ void wait_shortfall_cases(bool device) {
     }
 }
 
+// A chat at rest gives its card memory back after idle_give_s, never earlier, and goes on from its RAM copy.
+void rest_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), rest" : "host seat, rest";
+    using namespace std::chrono;
+    const auto p1 = prompt_of(61, 60), p2 = prompt_of(62, 30);
+    for (const double give : {300.0, 0.0}) {
+        auto now = steady_clock::now();
+        Rig r(device, 2, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+            sc.clock = [&now] { return now; };
+            hc.idle_give_s = give;
+        });
+        const auto on_card = [&] {
+            int n = 0;
+            for (const conv::Record* x : r.store->records()) n += x->tier == conv::Tier::device;
+            return n;
+        };
+        r.submit(0, p1, 8);
+        r.run();
+        now += seconds(200);
+        r.submit(0, p2, 8);
+        r.run();
+        CHECK(!r.loop->step() && on_card() == 2);
+        now += seconds(99);   // 299 s and 99 s
+        CHECK(!r.loop->step() && on_card() == 2);
+        now += seconds(1);
+        CHECK(r.loop->step() == (give > 0) && on_card() == (give > 0 ? 1 : 2) && r.store->stats().parks == (give > 0 ? 1u : 0u));
+        CHECK(!r.loop->step());
+        now += seconds(200);
+        CHECK(r.loop->step() == (give > 0) && on_card() == (give > 0 ? 0 : 2));
+        const auto next = cat(cat(p1, toy::toy_greedy(p1, 8)), prompt_of(63, 4));
+        r.submit(1, next, 6);   // its next turn: from the RAM copy, nothing read again
+        r.run();
+        CHECK(r.ev.s[1].reused == (int64_t) next.size() - 5 && r.ev.s[1].toks == toy::toy_greedy(next, 6));
+        CHECK(r.store->stats().restores == (give > 0 ? 1u : 0u));
+        if (give > 0) {   // the loop's own thread wakes for it, and its quiet point follows (the experts take the room)
+            std::atomic<int> at{0};
+            Rig q(device, 1, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig&, sched::HostConfig& hc) {
+                hc.idle_give_s = 0.05;
+                hc.on_quiet = [&at] { ++at; };
+            });
+            std::thread t([&] { q.loop->run(); });
+            q.submit(0, p1, 5);
+            for (int i = 0; i < 20000 && at < 2; ++i) std::this_thread::sleep_for(std::chrono::microseconds(100));
+            q.loop->quit();
+            t.join();
+            CHECK(at == 2 && q.store->stats().parks == 1);
+        }
+    }
+    {   // the RAM for chats is full: the chat stays on the card, or goes to its file when that is current
+        auto now = steady_clock::now();
+        const std::string dir = temp_dir("rest", device);
+        uint64_t need = 0;   // what the parked chat would take
+        {
+            Rig r(device, 1, 0);
+            r.submit(0, p1, 8);
+            r.run();
+            need = r.store->device_bytes(*r.store->records().at(0)) + r.store->host_bytes();
+        }
+        for (const bool saved : {false, true}) {
+            Rig r(device, 1, 0, 4, 64, saved ? dir : "", 7, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+                sc.clock = [&now] { return now; };
+                sc.keep_bytes = need - 1;
+                hc.idle_give_s = 10;
+                hc.save_delay_s = 1000;
+            });
+            r.submit(0, p1, 8);
+            r.run();
+            std::string err;
+            conv::Record* x = r.store->records().at(0);
+            CHECK(x->tier == conv::Tier::device);
+            if (saved) CHECK(r.store->save(*x, err));
+            now += seconds(11);
+            r.loop->step();
+            CHECK(x->tier == (saved ? conv::Tier::file : conv::Tier::device));
+        }
+        std::filesystem::remove_all(dir);
+    }
+}
+
 // The session folder's disk stands still: the other chats do not.
 void disk_cases(bool device) {
     g_seat = device ? "device seat (gpu::fake), disk" : "host seat, disk";
@@ -2342,7 +2421,7 @@ int main() {
     cases(true);
     beside_cases(false);
     beside_cases(true);
-    for (const bool d : {false, true}) beside_read_cases(d), memory_cases(d), wait_shortfall_cases(d), disk_cases(d), move_cases(d), lp_cases(d), root_doc_cases(d), giveway_table_cases(d);
+    for (const bool d : {false, true}) beside_read_cases(d), memory_cases(d), wait_shortfall_cases(d), rest_cases(d), disk_cases(d), move_cases(d), lp_cases(d), root_doc_cases(d), giveway_table_cases(d);
     if (g_fail) {
         std::fprintf(stderr, "host_loop_test: %d failures\n", g_fail);
         return 1;

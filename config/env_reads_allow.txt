@@ -978,6 +978,7 @@ serve/qfn_engine.py	SAGUARO_SHUTDOWN_S
 serve/qfn_engine.py	SAGUARO_START_RETRIES
 serve/qfn_engine.py	SAGUARO_SYCL_BIN
 serve/qfn_host.py	SAGUARO_BATCH_READS_DECODE_SHARE
+serve/qfn_host.py	SAGUARO_ELASTIC_IDLE_S
 serve/ranks.py	SAGUARO_PRIORITY_IDLE_S
 serve/response_schema.py	SAGUARO_SCHEMA_REFS
 serve/responses.py	SAGUARO_WAIT_EVENT_S

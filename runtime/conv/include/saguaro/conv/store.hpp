@@ -245,6 +245,10 @@ public:
     // Whether the last create / make_resident / ensure_cells / mount_root failed for want of memory (else: a copy, a file).
     bool short_of_memory() const { return short_; }
     bool park(Record& r, std::string& err);   // device -> host
+    // A chat at rest gives its card memory back: its copy stays in RAM - or, past keep_bytes, in its current file.
+    // False: it stays on the card.
+    bool rest(Record& r, std::string& err);
+    std::chrono::steady_clock::time_point now() const { return cfg_.clock ? cfg_.clock() : std::chrono::steady_clock::now(); }
     // Whether r's card bytes fit in host RAM within keep_bytes (a pause in the middle of an answer).
     bool can_park(const Record& r) const;
     uint64_t host_bytes() const;   // what the conversations hold in host RAM now, those being read in included

@@ -25,6 +25,8 @@
 // --save-delay: a conversation idle S seconds is saved to the session dir while the host has nothing else to do
 //         (QFN's turn-save delay, default 120; < 0: only at exit). SIGTERM / SIGINT end the session cleanly (the
 //         exit save runs).
+// --idle-give: a conversation idle S seconds gives its card memory back while nothing runs, its copy stays in RAM
+//         (QFN's SAGUARO_ELASTIC_IDLE_S; 0, the default: only when another conversation needs the room).
 //
 // The composition root (ARCH 0's app layer): the only code that names both the runtime and the families.
 #pragma once

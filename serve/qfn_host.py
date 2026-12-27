@@ -50,7 +50,8 @@ HOST_WAY = {
 # the whole environment goes along)
 HOST_ENV = {
     "SAGUARO_PARK_FAST": "conv::Store", "SAGUARO_ELASTIC_SLOTS": "conv::Store", "SAGUARO_ELASTIC_SLOTS_GIVE": "give_way",
-    "SAGUARO_ELASTIC_IDLE": "conv::Store", "SAGUARO_ELASTIC_IDLE_S": "conv::Store", "SAGUARO_ELASTIC_IDLE_FAST_S": "conv::Store",
+    "SAGUARO_ELASTIC_IDLE": '"idle_give_s"', "SAGUARO_ELASTIC_IDLE_S": '"idle_give_s"',
+    "SAGUARO_ELASTIC_IDLE_FAST_S": "idle chats give way when another needs the room",
     "SAGUARO_SLOT_GRID": "conv::Store", "SAGUARO_CACHE_MESSAGE_BOUNDARY": "conv::Store", "SAGUARO_SLOT_ADMIT": "the host loop",
     "SAGUARO_SLOT_ADMIT_CHUNK": "the host loop", "SAGUARO_SLOT_ADMIT_MULTI": "the host loop", "SAGUARO_READ_YIELD": "the host loop",
     "SAGUARO_READ_YIELD_CHUNK": "the host loop", "SAGUARO_BATCH_READS_DECODE_SHARE": '"decode_share"', "SAGUARO_SLOT_COPY_DIRECT": "conv::Store",
@@ -149,6 +150,14 @@ def _whole(opts: dict, key: str):
         raise ValueError(f"{key} {v}: a whole number is expected") from None
 
 
+def _seconds(v, default: float) -> float:
+    """A number of seconds above 0, else the default (env.cpp's elastic_idle_seconds)."""
+    try:
+        return float(v) if float(v) > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
 def _reader(vision: dict) -> dict:
     """The config's "vision" entry as the host's picture reader takes it (qfn_host.cpp host_vision): whole numbers."""
     num = lambda k, d: int(vision[k]) if isinstance(vision.get(k), (int, float)) and not isinstance(vision.get(k), bool) else d  # noqa: E731
@@ -206,6 +215,9 @@ def to_host(cfg: dict, args: list, folder) -> dict:
     delay = rest.pop("--session-dir-delay", None)
     if delay is not None:
         out["save_delay"] = float(delay)
+    on = lambda k: env.get(k, os.environ.get(k, "")).strip()[:1] not in ("", "0")  # noqa: E731
+    if all(map(on, ("SAGUARO_ELASTIC_IDLE", "SAGUARO_ELASTIC_SLOTS", "SAGUARO_ELASTIC_SLOTS_GIVE"))):
+        out.setdefault("idle_give_s", _seconds(env.get("SAGUARO_ELASTIC_IDLE_S", os.environ.get("SAGUARO_ELASTIC_IDLE_S")), 120.0))
     if rest.pop("--session-dir-no-reserve", None):
         out["session_keep_free_gb"] = 0
     root = _whole(rest, "--prompt-cache-root")

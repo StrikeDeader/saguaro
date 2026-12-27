@@ -70,7 +70,7 @@ def host_args(cfg: dict) -> list[str]:
         args += ["--layout", str(cfg["layout"])]
     for key, flag in (("parallel", "--parallel"), ("max_context", "--max-context"), ("draft", "--draft"),
                       ("chunk", "--chunk"), ("cells", "--cells"), ("session_dir", "--session-dir"),
-                      ("resident", "--resident"), ("keep", "--keep"), ("save_delay", "--save-delay"),
+                      ("resident", "--resident"), ("keep", "--keep"), ("save_delay", "--save-delay"), ("idle_give_s", "--idle-give"),
                       ("kv_window", "--kv-window"), ("prompt_cache_root", "--prompt-cache-root"),
                       ("decode_share", "--decode-share"), ("session_keep_free_gb", "--session-keep-free-gb"),
                       ("pick", "--pick"), ("kv", "--kv")):
@@ -86,7 +86,8 @@ def host_args(cfg: dict) -> list[str]:
 
 
 NEW_FLAGS = {"--root-token": 1, "--prompt-cache-root": 1, "--decode-share": 1, "--session-keep-free-gb": 1, "--pick": 1,
-             "--kv": 1, "--draft-fixed": 0, "--root-doc": 0, "--vision-exe": 1}   # (flags since 1.4.1 -> how many values)
+             "--kv": 1, "--idle-give": 1,
+             "--draft-fixed": 0, "--root-doc": 0, "--vision-exe": 1}   # (flags since 1.4.1 -> how many values)
 
 
 def known_args(args: list[str], env=None) -> list[str]:

@@ -328,7 +328,8 @@ void HostLoop::run() {
                 m_.quiet();
             }
             double due = save_due();
-            if (const double h = hold_due(); h >= 0) due = due < 0 ? h : std::min(due, h);
+            for (const double h : {hold_due(), idle_due()})
+                if (h >= 0) due = due < 0 ? h : std::min(due, h);
             if (tower_stands()) due = due < 0 ? 5 : std::min(due, 5.0);
             lk.lock();
             auto ready = [&] { return !in_submit_.empty() || !in_cancel_.empty() || !in_moves_.empty() || quit_ || io_ || pics_ready(); };
@@ -348,6 +349,7 @@ bool HostLoop::step() {
     bool worked = store_.service(any_row() ? (size_t) 16 << 20 : (size_t) 128 << 20);
     for (const conv::Sent& s : store_.take_sent()) ev_.sent(s);
     if (any_row()) save_due();
+    else if (rest_idle()) worked = true;
     admit();
     for (Row& r : rows_)
         if (r.used && r.phase == Phase::opening && !r.cancel && !r.hold.sits_out(now_ms())) worked |= open(r);
@@ -1937,9 +1939,49 @@ void HostLoop::end_lost(const std::string& msg) {
     quit();
 }
 
+double HostLoop::idle_due() const {
+    if (cfg_.idle_give_s <= 0) return -1;
+    double next = -1;
+    for (const conv::Record* rec : store_.records()) {
+        if (rec->busy || rec->root || rec->tier != conv::Tier::device || rec->idle_at == Clock::time_point{}) continue;
+        double left = std::max(0.0, cfg_.idle_give_s - std::chrono::duration<double>(store_.now() - rec->idle_at).count());
+        if (rec->save) left = std::max(left, 0.5);   // (its file first)
+        next = next < 0 ? left : std::min(next, left);
+    }
+    return next;
+}
+
+bool HostLoop::rest_idle() {
+    if (cfg_.idle_give_s <= 0) return false;
+    {
+        std::lock_guard lk(mu_);
+        if (!in_submit_.empty() || !queue_.empty()) return false;   // (a chat that comes back now finds its cells)
+    }
+    int n = 0;
+    uint64_t bytes = 0;
+    const auto t0 = Clock::now();
+    for (conv::Record* rec : store_.records()) {
+        if (rec->busy || rec->root || rec->save || rec->tier != conv::Tier::device || rec->idle_at == Clock::time_point{} ||
+            std::chrono::duration<double>(store_.now() - rec->idle_at).count() < cfg_.idle_give_s)
+            continue;
+        const uint64_t held = store_.device_bytes(*rec);
+        std::string err;
+        if (store_.rest(*rec, err)) {
+            ++n, bytes += held;
+        } else {
+            rec->idle_at = store_.now();   // (stays; tried again after another rest)
+            std::fprintf(stderr, "[host] conv: a chat at rest keeps its card memory: %s\n",
+                         err.empty() ? "the RAM for chats is full and its file is not current" : err.c_str());
+        }
+    }
+    if (n) std::fprintf(stderr, "[host] conv: %d chat%s idle for %.0f s: %.0f MiB of the cards given back (%.0f ms), kept in RAM\n",
+                        n, n > 1 ? "s" : "", cfg_.idle_give_s, (double) bytes / (1 << 20), ms_between(t0, Clock::now()));
+    return n > 0;
+}
+
 double HostLoop::save_due() {
     if (store_.config().dir.empty() || cfg_.save_delay_s < 0) return -1;
-    const auto now = Clock::now();
+    const auto now = store_.now();
     double next = -1;
     for (conv::Record* rec : store_.records()) {
         if (rec->busy || rec->save || !rec->dirty || rec->tier == conv::Tier::file || rec->fed.empty()) continue;
@@ -1966,7 +2008,7 @@ void HostLoop::finish(Row& r, const char* why) {
         m_.settle(r.rec->id);   // (its last step's writes: from here on the store may copy or free it)
         r.rec->busy = false;
         r.rec->dirty = true;
-        r.rec->idle_at = Clock::now();
+        r.rec->idle_at = store_.now();
         store_.touch(*r.rec);
         if (r.rec->tainted) store_.drop(*r.rec), r.rec = nullptr;
     }
@@ -2009,7 +2051,7 @@ void HostLoop::fail(Row& r, const std::string& msg, bool drop_conv) {
         m_.settle(rec->id);
         rec->busy = false;
         rec->dirty = true;
-        rec->idle_at = Clock::now();
+        rec->idle_at = store_.now();
         if (drop_conv) store_.drop(*rec);
     }
     r.used = false;

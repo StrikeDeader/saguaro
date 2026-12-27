@@ -293,7 +293,7 @@ Match Store::match(std::span<const int32_t> prompt, int64_t hint, std::span<cons
 // the plan's rows - and what is still short the host's make_room gives (the family's expert cache). A card that
 // refuses anyway gets make_room once more, then the same parking, retried after each.
 Record* Store::idle_device_pick(const Record* self) const {
-    const auto now = cfg_.clock ? cfg_.clock() : std::chrono::steady_clock::now();
+    const auto now = this->now();
     auto old = [&](const Record* x) {
         return cfg_.recent_split && x->idle_at != std::chrono::steady_clock::time_point{} &&
                std::chrono::duration<double>(now - x->idle_at).count() > cfg_.recent_s;
@@ -1432,6 +1432,14 @@ bool Store::make_resident(Record& r, std::string& err) {
 bool Store::can_park(const Record& r) const {
     if (!cfg_.keep_bytes) return true;
     return device_bytes(r) + host_bytes() <= cfg_.keep_bytes;
+}
+
+bool Store::rest(Record& r, std::string& err) {
+    if (r.busy || r.tier != Tier::device) return false;
+    if (can_park(r)) return park(r, err);
+    if (r.dirty || r.save || r.file.empty()) return false;
+    to_file(r);
+    return true;
 }
 
 uint64_t Store::host_bytes() const {

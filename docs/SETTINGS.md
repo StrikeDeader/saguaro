@@ -342,7 +342,10 @@ The model host's config keys (top level of the model's config, not the `"setting
 picture reader's path, for a family whose tower runs in an external program (Muse Glimmer). The setup writes it
 together with `"mmproj"` when the pack carries a picture file and the reader is built; absent (the default): no
 external reader is named, so the family serves text only. The host's picture-encoding cache keeps 64 pictures in
-host RAM (oldest out, keyed by the pixels and the encoder file), with no config key of its own.
+host RAM (oldest out, keyed by the pixels and the encoder file), with no config key of its own. `"idle_give_s"`: a chat
+idle this many seconds gives its card memory back while nothing runs - its copy stays in RAM and its next turn goes on
+from there - and the experts take the room; absent or 0 (the default): only when another chat needs the room. A Qwen
+config's `SAGUARO_ELASTIC_IDLE=1` and `SAGUARO_ELASTIC_IDLE_S` set it.
 
 **Request priority** (`priority`). A request can say how long it may hold the queue: the body field `"priority"` -
 `"high"`, `"normal"` (the default, today's behaviour) or `"low"` - or the `X-Saguaro-Priority` header, where

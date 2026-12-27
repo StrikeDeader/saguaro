@@ -70,6 +70,8 @@ struct HostConfig {
     double age_step_s = 60;  // ARCH 7's admission aging: +1 rank a step, at most +3, at most 9
     double save_delay_s = 120;  // a conversation idle this long is saved to the session dir (QFN's turn-save
                                 // delay), while the loop has nothing else to do; < 0: only at exit
+    double idle_give_s = 0;  // a conversation idle this long gives its card memory back, its copy stays in RAM (QFN's
+                             // SAGUARO_ELASTIC_IDLE_S), while no row runs; 0: only when another needs the room
     int32_t turn_token = -1; // the turn-start id (<|im_start|>): the reply-start checkpoint stands before the
                              // prompt's last one (QFN's held_prefix); -1: one token before the prompt's end
     int32_t root_token = -1; // the turn-start id the shared opening is found by (conv/root.hpp); -1: turn_token
@@ -341,6 +343,8 @@ private:
     bool lp_row_for(const Row& r, const float* logits, const int32_t* hist, int32_t tok, sample::LogprobRow& out);
     bool device_lost();   // after a failed model call: does the head's device still answer a copy?
     void end_lost(const std::string& msg);
+    double idle_due() const;   // the seconds to the next chat's rest (HostConfig::idle_give_s; < 0: none)
+    bool rest_idle();     // the chats due go to RAM; true: one did
     double save_due();    // the turn saves that are due begin (the session dir); the seconds to the next one (< 0: none)
     // The picture step (host-pictures-141 step 1): one encode at a time on its own thread, so a text
     // answer keeps running beside an encode.  `encode_loop` is that thread; `pic_start` books an admitted
