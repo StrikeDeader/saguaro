@@ -137,7 +137,9 @@ bool StepPipe::begin(int lane, const Step& step, StepOut& out, std::string& err)
     for (int r = 0; r < R; ++r) {
         LaneRow& x = l.rows[(size_t) r];
         const SeqView& v = step.rows[(size_t) r];
-        if (!settle(v.conv, err) || !s_.hold(v, v.pos + W, x.state, err)) {
+        const bool settled = settle(v.conv, err);
+        if (!settled || !s_.hold(v, v.pos + W, x.state, err)) {
+            out.lost = !settled || x.state.lost;
             for (int q = 0; q < r; ++q) s_.state->busy(l.rows[(size_t) q].state, false);
             l.rows.clear();
             out.refused = r;

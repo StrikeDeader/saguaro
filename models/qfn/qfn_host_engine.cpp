@@ -286,7 +286,7 @@ public:
             seats_.set_level(out, kv);
         } else if (seats_.level(out) == 0 && kv == 1) {   // a restore point from before the move
             (void) pipe_.drain();
-            if (!seats_.turn_dead_key(out, strata::core::qsa_rope_yarn_spare_scale(), err)) return false;
+            if (!seats_.turn_dead_key(out, strata::core::qsa_rope_yarn_spare_scale(), err)) return !(out.lost = true);
             seats_.set_level(out, 1);
         } else if (seats_.level(out) == 0 && want) {
             const strata::conv::YarnState ys{*st.g, st.yarn_thr};
@@ -296,7 +296,7 @@ public:
             const strata::core::QsaState* draft = drafts_ ? drafts_->kv(out.seat, row) : nullptr;   // (none: its drafter failed)
             std::vector<int32_t> thw;
             if (seats_.pictures(out) > 0) (void) seats_.positions(out, row.pos, thw);
-            if (!strata::conv::yarn_move(ys, sx, draft, row.pos, nullptr, who.c_str(), err, thw.empty() ? nullptr : thw.data())) return false;
+            if (!strata::conv::yarn_move(ys, sx, draft, row.pos, nullptr, who.c_str(), err, thw.empty() ? nullptr : thw.data())) return !(out.lost = true);
             kv = 1;
             seats_.set_level(out, 1);
         }

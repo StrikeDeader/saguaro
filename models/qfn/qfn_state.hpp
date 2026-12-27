@@ -46,6 +46,7 @@ struct RowState {
     // Moves when any device address in `stages` did: what was built over the older ones (pointer tables in device
     // memory, captured graphs) is built again.  A conversation that takes a seat over the same memory (StatePart::in_place) keeps it.
     uint64_t version = 0;
+    bool lost = false;                                        // a refused hold(): its cells may be half moved
 };
 
 // `n` prompt tokens of one conversation from `pos` on through the decode windows, all kept; the last one's logits to `dst`.

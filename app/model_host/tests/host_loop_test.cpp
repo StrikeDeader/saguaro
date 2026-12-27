@@ -175,6 +175,7 @@ struct LanedModel final : sm::Model {
     std::deque<int> order;
     sm::StepShape largest{0, 0};
     int most = 0, finished = 0, fail_at = -1, wrong = 0;
+    bool refuse_lost = false;               // ... and its state is unknown
     int refuse_at = -1, refused_rows = 0;   // from this begin() on the first step of several rows finds no memory for its last one
     std::atomic<bool> gate_begin{false}, gate_begin_open{false}, begin_entered{false};
     int begin_calls = 0;
@@ -255,7 +256,7 @@ struct LanedModel final : sm::Model {
             for (int i = 0; i < 5000 && !gate_begin_open.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         if (refuse_at >= 0 && begin_calls >= refuse_at && refused_rows == 0 && s.shape.rows > 1) {
-            ++refused_rows, o.refused = s.shape.rows - 1;
+            ++refused_rows, o.refused = s.shape.rows - 1, o.lost = refuse_lost;
             return sm::Status::fail("no VRAM is left on card 0 for the conversation's window (out of memory)");
         }
         for (int i = 0; i < s.shape.rows; ++i)
@@ -722,6 +723,20 @@ void refused_cases(bool device) {
         CHECK(r.loop->idle() && m.refused_reads > 0 && r.loop->stats().memory_ends == 2);
         m.no_room = {};
         r.run();
+    }
+    for (const bool lost : {false, true}) {   // refused for good before anything ran: the chat ends, its conversation stays unless its state is unknown
+        Rig r(device, 2, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048, {}, 2);
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        for (int i = 0; i < 2; ++i) r.submit(i, prompt_of(94 + i, 20), 30);
+        while (r.ev.s[0].toks.size() < 5 || r.ev.s[1].toks.size() < 5) r.loop->step();
+        m.refuse_lost = lost, m.refuse_at = m.begin_calls + 1;
+        r.run();
+        int ended = 0;
+        for (int i = 0; i < 2; ++i) {
+            ended += !r.ev.s[i].error.empty();
+            CHECK(!r.ev.s[i].error.empty() || r.ev.s[i].toks == toy::toy_greedy(prompt_of(94 + i, 20), 30));
+        }
+        CHECK(ended == 1 && m.refused_rows == 1 && r.store->records().size() == (lost ? 1u : 2u));
     }
     {   // never any room, alone: it ends with the reason after stuck_ms, its conversation kept
         Rig r(device, 1, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048, {}, 2);

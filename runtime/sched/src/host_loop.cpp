@@ -1806,13 +1806,13 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
     g.out.logits.where = mem_.device_backed() && cfg_.head_dev >= 0 ? sample::Where::kDevice : sample::Where::kHost;
     g.width = W;
     g.t_model = Clock::now();
-    g.out.refused = -1;
+    g.out.refused = -1, g.out.lost = false;
     at_.store("a decode step's start");
     const model::Status st = m_.begin(lane, s, g.out);
     at_.store("the loop");
     if (const int x = g.out.refused; !st.ok && x >= 0 && x < R && !device_lost()) {   // nothing ran: that chat waits for memory or ends, the others step next turn
         Row& r = *live[(size_t) x];
-        if (!st.waits) return fail(r, "decode: " + st.message, true);
+        if (!st.waits) return fail(r, "decode: " + st.message, g.out.lost);
         r.hold.refused();
         return hold(r, "decode: " + st.message);
     }
