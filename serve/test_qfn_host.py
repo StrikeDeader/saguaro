@@ -29,6 +29,11 @@ def config(**more):
 
 
 class QfnHost(unittest.TestCase):
+    def test_main_shadows_no_module(self):
+        """A second import of a module inside main() makes its earlier use there fail at the start."""
+        mods = {k for k, v in vars(server).items() if isinstance(v, type(server))}
+        self.assertEqual(sorted(mods & set(server.main.__code__.co_varnames + server.main.__code__.co_cellvars)), [])
+
     def convert(self, cfg, args=ARGS):
         with tempfile.TemporaryDirectory() as d:
             out = qfn_host.to_host(cfg, args, d)

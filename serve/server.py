@@ -13693,7 +13693,6 @@ def main() -> int:
         #  open_ledger, and serve/test_savings.py pins the wiring)
         svc.savings = savings.open_ledger(p, svc.model, q, names=(svc.model_name_pretty, svc.model_quant),
                                           supervised=bool(supervisor), cfg_value=cfg.get("live_prices"))
-        import atexit
         atexit.register(svc.savings.close)               # (PLAN-disk-stall-writes: the stop's last word - the counts
                                                          #  add() queued land in the file before the process ends)
         threading.Thread(target=svc.finish_delete, daemon=True).start()   # (the model before, if the page deleted it)
@@ -13748,7 +13747,6 @@ def main() -> int:
         except (OSError, ValueError):
             svc.turbo_default = None
     if hub is not None:
-        import atexit
         svc.mcp = hub
         print(f"[saguaro] starting {len(hub.servers)} MCP server{'s' * (len(hub.servers) != 1)} for the web app's "
               f"chat: {', '.join(hub.servers)}", flush=True)
