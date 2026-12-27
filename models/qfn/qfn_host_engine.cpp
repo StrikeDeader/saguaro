@@ -274,6 +274,7 @@ public:
             kv = want ? 1 : 0;
             seats_.set_level(out, kv);
         } else if (seats_.level(out) == 0 && kv == 1) {   // a restore point from before the move
+            (void) pipe_.drain();
             if (!seats_.turn_dead_key(out, strata::core::qsa_rope_yarn_spare_scale(), err)) return false;
             seats_.set_level(out, 1);
         } else if (seats_.level(out) == 0 && want) {
@@ -290,6 +291,7 @@ public:
         }
         if (seats_.level(out) == 0) {
             if (long_rows_ && !seats_.any_long()) {
+                (void) pipe_.drain();   // (as the move)
                 strata::core::qsa_rope_yarn_trim();
                 long_rows_ = false;
             }
