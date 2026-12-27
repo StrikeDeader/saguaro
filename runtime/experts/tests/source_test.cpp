@@ -119,7 +119,7 @@ static void layout_checks(const ExpertLayout& x) {
     CHECK(!y.check(sizes, err));
 }
 
-static void every_tier(const ExpertLayout& x, bool direct) {
+static void every_tier(const ExpertLayout& x, bool direct, bool keep = false) {
     Rig g;
     {
         TieredSource s(x, g.hm);
@@ -127,6 +127,7 @@ static void every_tier(const ExpertLayout& x, bool direct) {
         FileOptions f;
         f.cache_bytes = 8 * x.max_blob() + 8 * kPage;
         f.direct = direct;
+        f.keep_pages = keep;
         f.pin = true;
         RamOptions r;
         r.budget = x.total_bytes() / 2;
@@ -752,6 +753,7 @@ int main() {
     needs(x);
     every_tier(x, true);
     every_tier(x, false);
+    every_tier(x, true, true);
     cache_rules(x);
     short_file(dir + "/short");
     no_memory(x);

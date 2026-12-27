@@ -23,6 +23,7 @@ struct FileOptions {
     uint64_t cache_bytes = 0;   ///< the cache; whole slots of the largest expert's size
     int threads = 4;            ///< readers; each keeps many requests in flight (QFN's prefetch_begin: 4)
     bool direct = true;         ///< read past the page cache where the file system can
+    bool keep_pages = false;    ///< read through the page cache and leave the pages there (RAM the system takes back at need)
     bool pin = false;           ///< the cache's slots are read by a card's copies
     int node = -1;
     long wait_ms = 10000;       ///< a request finds every slot in use: how long it waits for one

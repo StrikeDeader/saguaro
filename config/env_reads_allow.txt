@@ -929,6 +929,7 @@ models/qfn/qfn_resident.cpp	SAGUARO_PARTIAL_PIN_GIB
 models/qfn/qfn_resident.cpp	SAGUARO_PIPELINE_ADAPT_ASYNC
 models/qfn/qfn_resident.cpp	SAGUARO_PROMPT_DIRECT
 models/qfn/qfn_resident.cpp	SAGUARO_SPLIT_OWN_BUFFERS
+models/qfn/qfn_shared_experts.cpp	SAGUARO_HOST_EXPERT_PAGES
 models/qfn/qfn_spec.hpp	SAGUARO_YARN_ELASTIC_THR
 models/qfn/qfn_step.cpp	SAGUARO_QFN_STEP_TRACE
 models/qfn/qfn_tier.cpp	SAGUARO_ADAPT_CHECKRES

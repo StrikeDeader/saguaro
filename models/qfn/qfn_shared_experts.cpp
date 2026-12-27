@@ -117,6 +117,11 @@ bool SharedExperts::open(experts::ExpertLayout layout, const std::vector<Pair>& 
     fo.cache_bytes = drive_cache_bytes(o.file_bytes, experts::file_slot_bytes(x), all_fit);
     if (!all_fit) ro.budget = ro.budget > fo.cache_bytes ? ro.budget - fo.cache_bytes : 0;
     fo.pin = !all_fit;
+    // as saguaro-qfn: what the store leaves on the drive is read through the page cache while free RAM holds it
+    const uint64_t rest = all - ro.budget, left = have > ro.budget + fo.cache_bytes ? have - ro.budget - fo.cache_bytes : 0;
+    const char* pages = std::getenv("SAGUARO_HOST_EXPERT_PAGES");
+    fo.keep_pages = pages != nullptr && std::atoi(pages) != 0 && !all_fit && rest <= left;
+    if (fo.keep_pages) fo.threads = 8;
     ro.pin_bytes = all_fit ? ro.budget : std::min(o.pin_bytes, ro.budget);
     if (!src_->open(ranked, fo, ro, err)) return false;
     whole_ = src_->ram().count() == x.n_layers() * x.n_expert;
@@ -130,7 +135,7 @@ bool SharedExperts::open(experts::ExpertLayout layout, const std::vector<Pair>& 
                   src_->ram().pinned_bytes() / 1073741824.0);
     note_ = line;
     note_ += whole_ ? "none on the drive"
-                    : "the rest on the drive behind a cache of " + std::to_string(src_->files().bytes() >> 20) + " MiB";
+                    : "the rest on the drive behind a cache of " + std::to_string(src_->files().bytes() >> 20) + " MiB" + (fo.keep_pages ? " and the page cache (SAGUARO_HOST_EXPERT_PAGES)" : "");
     if (!src_->ram().note().empty()) note_ += "; " + src_->ram().note();
     return true;
 }

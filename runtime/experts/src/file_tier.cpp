@@ -37,7 +37,7 @@ bool file_size(intptr_t h, uint64_t& n) {
     n = (uint64_t) s.QuadPart;
     return true;
 }
-bool read_at(intptr_t h, uint8_t* dst, uint64_t n, uint64_t off, std::string& why) {
+bool read_at(intptr_t h, uint8_t* dst, uint64_t n, uint64_t off, bool, std::string& why) {
     while (n > 0) {
         OVERLAPPED o{};
         o.Offset = (DWORD) off;
@@ -70,7 +70,7 @@ bool file_size(intptr_t h, uint64_t& n) {
     n = (uint64_t) st.st_size;
     return true;
 }
-bool read_at(intptr_t h, uint8_t* dst, uint64_t n, uint64_t off, std::string& why) {   // QFN's pread_full
+bool read_at(intptr_t h, uint8_t* dst, uint64_t n, uint64_t off, bool keep, std::string& why) {   // QFN's pread_full
     [[maybe_unused]] const uint64_t off0 = off, n0 = n;
     while (n > 0) {
         const ssize_t r = ::pread((int) h, dst, (size_t) n, (off_t) off);
@@ -83,7 +83,7 @@ bool read_at(intptr_t h, uint8_t* dst, uint64_t n, uint64_t off, std::string& wh
     }
 #if defined(__linux__)
     // the cache here is the tier's RAM: a second copy in the page cache would be memory nobody planned
-    (void) posix_fadvise((int) h, (off_t) off0, (off_t) n0, POSIX_FADV_DONTNEED);
+    if (!keep) (void) posix_fadvise((int) h, (off_t) off0, (off_t) n0, POSIX_FADV_DONTNEED);
 #endif
     return true;
 }
@@ -105,7 +105,7 @@ bool FileTier::open(const FileOptions& o, std::string& err) {
         sizes.push_back(n);
     }
     if (!layout_.check(sizes, err)) { close(); return false; }
-    if (o.direct)
+    if (o.direct && !o.keep_pages)
         for (const std::string& f : layout_.files) {
             const intptr_t h = open_file(f, true, why);
             if (h < 0) {
@@ -164,7 +164,7 @@ bool FileTier::read_plain(int64_t layer, int64_t expert, uint8_t* dst, std::stri
     for (size_t i = 0; i < ps.size(); ++i) {
         const uint64_t off = ps[i].offset + (uint64_t) expert * ps[i].stride;
         std::string why;
-        if (!read_at(fd_[(size_t) ps[i].file], dst + layout_.part_at(layer, i), ps[i].bytes, off, why)) {
+        if (!read_at(fd_[(size_t) ps[i].file], dst + layout_.part_at(layer, i), ps[i].bytes, off, o_.keep_pages, why)) {
             err = "cannot read expert " + std::to_string(expert) + " of layer " + std::to_string(layer) + " (" +
                   std::to_string(ps[i].bytes) + " bytes at " + std::to_string(off) + " of " +
                   layout_.files[(size_t) ps[i].file] + "): " + why;
