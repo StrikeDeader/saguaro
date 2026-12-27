@@ -13,6 +13,11 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 ### Saguaro 1.4.3 (unreleased)
 
+- **Qwen can run on the shared model host**, the program that already serves Glimmer and NemoChonk: chats, saved chats,
+  pictures, drafting and the give and take of memory are then the same code for all of them. It is off unless
+  `"SAGUARO_QFN_HOST": "1"` stands in the config's `"env"`; without it Qwen runs on its own engine as before.
+- Pictures on the shared model host: starting the picture reader no longer copies the memory pinned for the experts (26 s
+  with 20 GiB of it), and the reader's memory is free before the chats that made room for it come back.
 - Qwen: RAM the engine takes from its experts for a growing chat is now always given back. Before, when a long prompt
   read still used those experts, their RAM stayed taken and unused, and the chat could be refused its memory.
 - Glimmer and NemoChonk: a saved chat's file now carries a checksum. A file that a power loss or a bad disk damaged is
