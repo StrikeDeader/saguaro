@@ -317,7 +317,6 @@ KEY_PINS = {
         "root_doc": X(DESC),
         "exe": X(VISION_EXE),
         "family": X(IDENTITY),
-        "gpu": X(DESC),
         "layout": X(DESC),
         "mmproj": X(DESC),                    #  (the vision tower's file; absent: no pictures)
         "numa": X(DESC),
