@@ -8,7 +8,8 @@
 // save to the session dir, a new store (a restart) and a continuation from the file; a seeded sampled request
 // repeats; stop / length; a bad prompt fails alone; logprobs (host-logprobs-142): every written token's row -
 // the known logits' own log-softmax, penalties over the cell's window, drafted tokens, the k's clamp, a stop
-// token, and none at all when the request does not ask.
+// token, and none at all when the request does not ask; the wire's sampling table's defaults as QFN's request
+// path reads them (an absent top_p is 1.0, not the Params struct's 0.95).
 #include "../host_plan.hpp"
 #include "saguaro/conv/root.hpp"
 #include "saguaro/conv/store.hpp"
@@ -3132,6 +3133,54 @@ void giveway_table_cases(bool device) {
     }
 }
 
+// The wire's sampling table as QFN's request path reads it (engines/qfn's admission_parse.hpp adm_parse:221-287):
+// an absent top_p is 1.0 - the cut off - not the Params struct's 0.95 (a request that names no top_p sampled the
+// whole top_k list on saguaro-qfn and would answer differently here).
+void sampling_parse_case() {
+    g_seat = "sampling parse";
+    auto ival = [](int64_t i) { wire::Value v; v.t = wire::Value::T::Int; v.i = i; return v; };
+    auto dval = [](double d) { wire::Value v; v.t = wire::Value::T::Real; v.d = d; return v; };
+    auto sval = [](const std::string& s) { wire::Value v; v.t = wire::Value::T::Str; v.s = s; return v; };
+    // An absent key keeps QFN's request-path default: greedy, top_p 1.0, top_k 20, no penalties, no seed.
+    {
+        wire::Kv kv;
+        std::vector<int32_t> stop;
+        auto p = serve::params_from(kv, &stop);
+        CHECK(sample::greedy_request(p));
+        CHECK(p.top_p == 1.0f);
+        CHECK(p.top_k == 20);
+        CHECK(p.min_p == 0.0f);
+        CHECK(p.penalty_last_n == 0);
+        CHECK(p.penalty_repeat == 1.0f && p.penalty_freq == 0.0f && p.penalty_present == 0.0f);
+        CHECK(p.seed == 0);
+        CHECK(stop.empty());
+    }
+    // A positive temperature samples; 0 (or below) is greedy, as QE sends no temperature key for a greedy request.
+    {
+        wire::Kv kv{{"temperature", dval(0.7)}};
+        auto p = serve::params_from(kv, nullptr);
+        CHECK(!p.greedy);
+        CHECK(p.temperature == 0.7f);
+        CHECK(p.top_p == 1.0f);   // (the cut off unless the request names one: QFN's default, not the struct's 0.95)
+    }
+    {
+        wire::Kv kv{{"temperature", dval(0.0)}};
+        CHECK(sample::greedy_request(serve::params_from(kv, nullptr)));
+    }
+    // The stop ids: comma-joined, as serve/model_host.py's _sampling_kv writes them.
+    {
+        wire::Kv kv{{"stop", sval("12,34,0")}};
+        std::vector<int32_t> stop;
+        serve::params_from(kv, &stop);
+        CHECK((stop == std::vector<int32_t>{12, 34, 0}));
+    }
+    // A request's own seed rides as it is; 0 (absent) the loop replaces with a time seed (host_loop.cpp:764).
+    {
+        wire::Kv kv{{"seed", ival(42)}};
+        CHECK(serve::params_from(kv, nullptr).seed == 42);
+    }
+}
+
 int main() {
 #ifndef _WIN32
     reader_ends_with_the_loop();
@@ -3162,6 +3211,7 @@ int main() {
     beside_cases(false);
     beside_cases(true);
     for (const bool d : {false, true}) beside_read_cases(d), memory_cases(d), wait_shortfall_cases(d), refused_cases(d), rest_cases(d), disk_cases(d), move_cases(d), lp_cases(d), root_doc_cases(d), giveway_table_cases(d);
+    sampling_parse_case();
     if (g_fail) {
         std::fprintf(stderr, "host_loop_test: %d failures\n", g_fail);
         return 1;

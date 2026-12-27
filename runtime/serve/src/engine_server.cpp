@@ -62,6 +62,8 @@ sample::Params params_from(const wire::Kv& kv, std::vector<int32_t>* stop) {
     sample::Params p;
     p.greedy = true;
     p.temperature = 0.0f;
+    p.top_p = 1.0f;   // QFN's request path's own default (admission_parse.hpp:221,279): absent = the cut off,
+                      // not the Params struct's 0.95 - a request that names no top_p sampled the whole list there
     for (const auto& [k, v] : kv) {
         const double x = num(v);
         if (k == "temperature" && x > 0) p.temperature = (float) x, p.greedy = false;
