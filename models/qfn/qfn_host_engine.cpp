@@ -7,7 +7,10 @@
 #include "qfn_tier.hpp"
 #include "qfn_split.hpp"
 
+#include "../../engines/qfn/src/conv/yarn.hpp"
+
 #include "saguaro_qfn/core/capture_lock.hpp"
+#include "saguaro_qfn/core/on_device.hpp"
 #include "saguaro_qfn/core/session.hpp"
 #include "saguaro_qfn/core/step_cuda.hpp"
 #include "saguaro_qfn/core/verify.hpp"
@@ -17,6 +20,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 
 namespace saguaro::model::qfn {
 
@@ -82,6 +86,66 @@ public:
         }
         return reset(err);
     }
+
+    bool bind_state(std::span<const StatePart> parts, int seats, std::string& err) override {
+        LoadState& st = engine_.state();
+        std::vector<StateStage> stages;
+        const int64_t first_end = st.stages.empty() ? st.g->n_layers : st.split_at[0];
+        stages.push_back({st.primary_device, 0, first_end, &*st.ss});
+        for (size_t i = 0; i < st.stages.size(); ++i)
+            stages.push_back({st.stages[i]->dev, st.split_at[i], i + 1 < st.stages.size() ? st.split_at[i + 1] : st.g->n_layers,
+                              &st.stages[i]->ss});
+        return seats_.init(*st.g, stages, parts, seats, st.options->max_context, err);
+    }
+
+    bool hold(const SeqView& row, int64_t end, int64_t total, RowState& out, std::string& err) override {
+        if (!seats_.bind(row, out, err)) return false;
+        LoadState& st = engine_.state();
+        if (!st.yarn_rows) return true;
+        // SAGUARO_YARN_ELASTIC: plain RoPE until the conversation is about to pass the trained context - a prompt that
+        // long from its first token, a longer one or a reply that crosses it at where it stands
+        const bool want = std::max(end, total) > st.yarn_thr;
+        int32_t none = 0;
+        int32_t& kv = row.mark != nullptr ? *row.mark : none;   // the level the stored cells are at
+        if (row.pos == 0) {
+            kv = want ? 1 : 0;
+            seats_.set_level(out, kv);
+        } else if (seats_.level(out) == 0 && kv == 1) {   // a restore point from before the move
+            if (!seats_.turn_dead_key(out, strata::core::qsa_rope_yarn_spare_scale(), err)) return false;
+            seats_.set_level(out, 1);
+        } else if (seats_.level(out) == 0 && want && !seats_.pictures(out)) {
+            const strata::conv::YarnState ys{*st.g, st.yarn_thr};
+            const std::vector<strata::core::SessionState*> sx(out.stages.begin(), out.stages.end());
+            const strata::core::QsaState* draft = draft_kv ? draft_kv(row, out) : nullptr;
+            const std::string who = "conversation " + std::to_string(row.conv);
+            if (!strata::conv::yarn_move(ys, sx, draft, row.pos, nullptr, who.c_str(), err)) return false;
+            kv = 1;
+            seats_.set_level(out, 1);
+        }
+        if (seats_.level(out) == 0) {
+            if (long_rows_ && !seats_.any_long()) {
+                strata::core::qsa_rope_yarn_trim();
+                long_rows_ = false;
+            }
+            return true;
+        }
+        long_rows_ = true;
+        const int64_t cells = std::min<int64_t>(st.options->max_context, std::max(end, row.pos) + 64);
+        for (size_t k = 0; k < out.stages.size(); ++k) {
+            const strata::core::SessionState& u = *out.stages[k];
+            if (u.qsa_alloc <= 0) continue;
+            const strata::core::OnDevice on(k == 0 ? st.primary_device : st.stages[k - 1]->dev);
+            if (!strata::core::qsa_rope_yarn_fit(u.qsa_states[u.qsa_ord0], cells))
+                return fail(err, "no VRAM for the YaRN RoPE rows (out of memory)");
+        }
+        return true;
+    }
+
+    void stand(const RowState& row, int64_t pos, std::span<const int32_t> tail) override { seats_.stand(row, pos, tail); }
+    void busy(const RowState& row, bool on) override { seats_.busy(row, on); }
+
+    // The drafter's K/V of a row (set by the drafter; it moves to YaRN with the conversation).
+    std::function<const strata::core::QsaState*(const SeqView&, const RowState&)> draft_kv;
 
     int64_t vocab() const override { return vocab_; }
     int max_window() const override { return kHostWindow; }
@@ -171,6 +235,8 @@ private:
     SplitDrive split_;
     SplitHandoffs handoffs_;
     strata::core::CudaStep step_;
+    StateBinding seats_;
+    bool long_rows_ = false;           // the YaRN rows hold memory
     std::unique_ptr<TierLoop> tier_;   // after the window it reads
     int64_t vocab_ = 0;
 };

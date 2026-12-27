@@ -286,6 +286,9 @@ struct SeqView {
     KvView kv;
     ResidencyView res;
     bool turbo = false;
+    // The family's own note about the per-cell parts as they are now (0: a new conversation); the store keeps it with
+    // them through parks and saves, and restoring a checkpoint does not set it back. QFN: the RoPE level of its keys.
+    int32_t* mark = nullptr;
 };
 
 // One picture's rows for a read (the host's picture step, host-pictures-141 step 1: the request's IMG1
@@ -310,6 +313,7 @@ struct ReadCtx {
     HandleSet* handles = nullptr;
     double decode_share = -1;   // read_begin(): the read stands back for steps under way for up to this share of its own time (< 0: never)
     std::span<const PictureRows> pictures;   // the read's pictures' rows (empty: a text read)
+    int64_t total = 0;          // the whole prompt's length, this chunk a piece of it (0: not said)
 };
 
 // The model's declaration to the runtime (ARCH 3's ModelSpec: pure - from the artifact + the host
@@ -326,6 +330,9 @@ struct ModelSpec {
     // A state that cannot be cut at any position (a recurrence): the conversation store keeps a restore point every so
     // many tokens of a read, thinned towards the start (conv::StoreConfig::point_every). 0: the reply start alone.
     int64_t point_every = 0;
+    // A prompt past this many tokens is read another way from its first token on (SeqView::mark 1; QFN: YaRN past the
+    // trained context), so a shorter one takes no such opening or point but the end of its own history. 0: no such line.
+    int64_t long_from = 0;
     // ScratchFn: the bytes a StepShape needs, per device (ARCH 3: rows x window x ctx).
     std::function<uint64_t(const StepShape&)> scratch;
     std::optional<VisionSpec> vision;

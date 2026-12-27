@@ -71,6 +71,13 @@ public:
     void stand(const RowState& row, int64_t pos, std::span<const int32_t> tail);
     int64_t standing(const RowState& row) const;
 
+    // The bound state's RoPE level, kept in its parts at once (YaRN: 1).
+    void set_level(const RowState& row, int level);
+    int level(const RowState& row) const;
+    bool any_long() const;                                    // a seat's state is at YaRN
+    // A state restored from before its K/V moved to YaRN: its dead key's rotary values times `k`, as the move did.
+    bool turn_dead_key(const RowState& row, float k, std::string& err);
+
     // Work on the seat begins and ends: a busy seat is never given to another conversation.
     void busy(const RowState& row, bool on);
 
