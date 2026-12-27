@@ -130,8 +130,10 @@ class Ds4DefaultQuant(unittest.TestCase):
                 mock.patch.object(maya, "mem_gb", return_value=(186.0, 150.0)), \
                 mock.patch.object(maya, "choose", pick):
             got = maya.choose_ds4_quant(SimpleNamespace(backend="cuda", yes=True, check=False), {})
+            # (inside the patches: ds4_default_quant reads mem_gb and the cards - called outside them it read this
+            #  machine, and on a 32 GB Mac it answered gguf-iq1_s where the big PC's default is gguf-iq2_xxs)
+            self.assertEqual(maya.ds4_default_quant(False), "gguf-iq2_xxs")
         self.assertEqual(got, "gguf-iq2_xxs")
-        self.assertEqual(maya.ds4_default_quant(False), "gguf-iq2_xxs")
 
 
 class QfnPeerOf(unittest.TestCase):

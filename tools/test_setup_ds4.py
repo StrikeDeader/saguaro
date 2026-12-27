@@ -982,8 +982,12 @@ class Gguf(unittest.TestCase):
         def pick(title, intro, opts, default, yes, *x):
             rows.extend(o[0] for o in opts)
             return default
+        # (mem_gb is pinned like its sibling tests' (test_first_screen_and_more_entry): the front's first row is
+        #  ds4_default_quant - the UD size THIS PC's VRAM + RAM hold - and left to the real machine the test failed
+        #  on a 32 GB Mac, where 32 GB hold neither IQ2_XXS nor IQ1_S and the smallest (IQ1_S) is the default)
         with patch.object(maya.S, "gpus", return_value=[{"arch": 86}]), patch.object(maya, "choose", pick), \
-                patch.object(maya.S, "UI", None), patch.object(maya, "warn", lambda *a: None):
+                patch.object(maya.S, "UI", None), patch.object(maya, "warn", lambda *a: None), \
+                patch.object(maya, "mem_gb", return_value=(186.0, 150.0)):
             maya.choose_ds4_quant(args(), {})
             # (the tree's front: the recommendation and the curated picks; the UD quants live under unsloth's branch -
             #  the old menu's inline listing is the tree's branches now, PLAN item 1)
