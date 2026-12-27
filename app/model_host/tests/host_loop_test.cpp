@@ -160,11 +160,12 @@ struct TestPicker final : saguaro::sample::WindowPicker {
 };
 
 // A model of several stages, played on the toy: a step begun is worked only at its finish(), so its rows, tokens and
-// window have to stand until then.  Steps land in order; `slow` ones are not landed when asked.
+// window have to stand until then.  Steps land in order; `slow` ones only after some questions.
 struct LanedModel final : sm::Model {
     std::unique_ptr<sm::Model> m;
     int n;
     bool slow = false;
+    int step_asks = 0;
     struct Under { const sm::SeqView* rows; const int32_t* tokens; sm::StepShape shape; sm::StepOut* out; std::vector<uint64_t> convs; };
     std::map<int, Under> under;
     std::deque<int> order;
@@ -222,7 +223,7 @@ struct LanedModel final : sm::Model {
         most = std::max(most, (int) under.size());
         return {};
     }
-    bool landed(int lane) override { return wrong += !under.count(lane), !slow; }
+    bool landed(int lane) override { return wrong += !under.count(lane), !slow || ++step_asks % 4 == 0; }
     sm::Status finish(int lane) override {
         if (order.empty() || order.front() != lane) return ++wrong, sm::Status::fail("a step finished out of order");
         const Under u = under[lane];
