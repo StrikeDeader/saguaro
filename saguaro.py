@@ -128,6 +128,10 @@ from families import ik2 as IK2F  # noqa: E402  Inkling 2 Mini: one card or two 
 from families import ling as LINGF  # noqa: E402  Ling-3.2-air: the fit planner (the Models page reads the same one)
 from families import qfn as QF  # noqa: E402  Qwen3.8-Flash-Next on NVIDIA: the fit, the context and the layer split
 from families import qwen4 as Q4F  # noqa: E402  the Qwen4 family on saguaro-qfn: its catalog and memory fit
+import quant_tree as QT  # noqa: E402  the every-file tree (D-068 / PLAN-all-quants-setup-141): the curated picks,
+#  the per-maker branches, the aliases to the flow's own quants, the per-backend states, the fit in a word, the
+#  companion (mmproj / MTP / shared-table) fetch plan - the one structure the text menu, the TUI and the Models
+#  page's download list all read (tools/quant_tree.py)
 import ram_budget as RB  # noqa: E402  "How much RAM can Saguaro use?": the shared question's rule and words
 import host_mem as HM  # noqa: E402  "How much RAM may this process use?": MemAvailable under the cgroup limits of a
 #  container or a systemd slice (port-cgroup-free-mem; the C++ twin the engines go through is saguaro/platform/host_ram.hpp)
@@ -251,6 +255,7 @@ DS4_QUANTS = families.describe("deepseek").QUANTS["shown"]
 DS4_1214 = "DeepSeek-V4.1-Flash-1214"
 DS4_1214_SECTION = "DeepSeek-V4.1-Flash-1214"        # the key in tools/ds4/download_gguf.json holding its files
 DS4_1214_QUANT = "gguf-iq2_xxs"                      # its one quant (UD-IQ2_XXS)
+DS4_DEFAULT_QUANT = "gguf-q8"                         # 1017's default where no Maya quant is published (the tree's rec)
 DS4_1214_MODEL_NAME = "deepseek-v4.1-flash-1214"     # the config's model_name (the API's id)
 DS4_MAYA = ("maya-s", "maya-m", "maya-xs")
 # unsloth's UD-Q4_K_XL is no longer in the setup's list (the owner, v1.1.34): --ds4-quant gguf-q4 and an install of it
@@ -2558,6 +2563,21 @@ def vram_and_ram(cards: list) -> float:
 GLM_RAM_SPARE_GB = 16                              # the RAM a GLM quant leaves the system (the HIP config's own headroom)
 
 
+def glm_rec_leaf(opts: list, cards: list, room: float | None) -> str:
+    """The GLM-5.3-Flash quant the setup recommends for these cards - one source, so the model question's answer and
+    the tree's mark cannot drift (REVIEW-RESULT all-quants-setup-141 F2).  choose_model's own rule, unchanged: Maya-S24
+    on cards of 24 GB or less (its 4-bit attention leaves ~1.5 GB more of the card for experts - decode about 14% faster
+    there), else - where VRAM + RAM (less GLM_RAM_SPARE_GB for the system) cannot hold that one - the largest GGUF that
+    fits, else the smallest; with no cards, the first candidate (opts[0]).  opts: the candidate quants, in the order the
+    model question offers them (a chosen-by-hand download only where it is installed; Metal: GGUFs only)."""
+    rec = "Maya-S24" if cards and all(g["vram_gb"] <= 24.5 for g in cards) and "Maya-S24" in MODELS else opts[0]
+    if room is not None and MODELS[rec]["download_gb"] > room:
+        fit = [q for q in opts if not is_exl3(q) and MODELS[q]["download_gb"] <= room]
+        rec = max(fit, key=lambda q: MODELS[q]["download_gb"]) if fit else min(
+            (q for q in opts if not is_exl3(q)), key=lambda q: MODELS[q]["download_gb"])
+    return rec
+
+
 def glm_fit_lines(cards: list) -> list:
     """--check: which GLM-5.3-Flash GGUF quants VRAM + RAM hold whole (less GLM_RAM_SPARE_GB), and the rest, whose
     experts the engine then reads from the SSD while it answers."""
@@ -2972,25 +2992,28 @@ def choose_model(a, models: Path, inst: dict) -> tuple:
         if metal:   # (the recorded folder is an EXL3 quant: as --model-dir above, it runs on NVIDIA GPUs only)
             fail("an EXL3 quant runs on NVIDIA GPUs only", f"a GGUF quant runs on Metal: {ME} --setup --model {next(iter(MODELS))}")
         return "exl3", own
+    # the tree (D-068 / PLAN item 1): the same tree in the text menu and the TUI - the curated picks, the
+    # recommendation for this PC first and marked (tree_rec: glm_rec_leaf, this function's own rule, so the mark
+    # and the model question cannot drift), and under them every file of every quant maker.  The Metal gate stands
+    # as a refusal around it (an EXL3 quant runs on NVIDIA GPUs only - the flow's own reason); a catalog file the
+    # setup does not yet pack is downloaded with its companions and the setup ends with the open-item note
+    # (tree_route).  No tree (no catalog): the menu below stands.
+    before = inst.get("quant") if inst.get("quant") in MODELS else None
+    leaf = tree_choose(a, "glm", before,
+                       gate=lambda l: "an EXL3 quant runs on NVIDIA GPUs only" if metal and is_exl3(l) else None)
+    if leaf is not None:
+        return "download", tree_route(a, "glm", leaf)
     opts = [q for q in MODELS if ((q not in MODELS_BY_HAND and q not in UNLISTED) or q == inst.get("quant"))
             and not (metal and is_exl3(q))]   # (a chosen-by-hand or unlisted-until-part-B download: only where it
     #  is installed; Metal: GGUFs)
-    # cards of 24 GB or less: Maya-S24 (its 4-bit attention leaves ~1.5 GB more of the card for experts - decode about
-    # 14% faster there), else Maya-S
-    # and where VRAM + RAM (less GLM_RAM_SPARE_GB for the system) cannot hold that one, the largest GGUF quant that fits
+    # the recommendation is glm_rec_leaf's - the one source the tree's mark reads too (REVIEW-RESULT F2), so the two
+    # cannot drift: Maya-S24 on cards of 24 GB or less, else the largest GGUF that fits VRAM + RAM less GLM_RAM_SPARE_GB
     try:
         cards = setup_cards(getattr(a, "backend", None))
         room = vram_and_ram(cards) - GLM_RAM_SPARE_GB if cards else None
     except Exception:  # noqa: BLE001 - no GPU tools: no card-based recommendation
         cards, room = [], None
-    rec = ("Maya-S24" if cards and all(g["vram_gb"] <= 24.5 for g in cards) and "Maya-S24" in MODELS
-           else DEFAULT_QUANT if DEFAULT_QUANT in opts else opts[0])   # (the default's one constant: families/glm.py's
-    #  DEFAULT_QUANT - part B flips it to unsloth's UD-IQ2_XXS when its runs pass; the fit pool below is opts, so the
-    #  unlisted UD quants are never the recommendation until part B lists them)
-    if room is not None and MODELS[rec]["download_gb"] > room:
-        fit = [q for q in opts if not is_exl3(q) and MODELS[q]["download_gb"] <= room]
-        rec = max(fit, key=lambda q: MODELS[q]["download_gb"]) if fit else min(
-            (q for q in opts if not is_exl3(q)), key=lambda q: MODELS[q]["download_gb"])
+    rec = glm_rec_leaf(opts, cards, room)
     default = inst["quant"] if inst.get("quant") in MODELS else rec
     rows = []
     for q in opts:
@@ -5027,8 +5050,7 @@ def plan_verdict(exe: Path, cfg_path: Path, timeout: int = 120) -> tuple[dict | 
     except (ImportError, OSError, TypeError, ValueError, SystemExit, KeyError):
         cfg, is_planner = {}, False
     try:
-        cfg = cfg or read_json(cfg_path)
-        env = plan_engine_env(cfg)
+        env = plan_engine_env(cfg) if cfg else plan_engine_env(read_json(cfg_path))
         devs = CV.seen_devices(cfg) if Q.is_model_host(cfg) else None
         if isinstance(devs, list) and devs:            # (as the start numbers them: 1.4.1's setup wrote the machine's)
             cmd += ["--devices", ",".join(map(str, devs))]
@@ -6545,6 +6567,439 @@ def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None) 
                  f"run {ME} --download-model again")
         ok(f"{s.name} downloaded")
     return True
+
+
+# ------------------------------------------------------------------------------------------------ the tree (D-068)
+#  The whole set offered as a tree (PLAN-all-quants-setup-141): the curated picks - the recommendation for this PC
+#  first and marked - and under them one branch per quant maker, each opening to all of its files.  tools/quant_tree.py
+#  builds it once (the tables, the aliases to the flow's own quants, the per-backend states, the fit in a word, the
+#  companion fetch plan); this is where the setup reads it.  A leaf that is the family flow's own quant (the setup's
+#  Maya / orcarouter / LibertAIDAI files, or a catalog file the flow already downloads by its own key - the alias)
+#  routes to the flow's existing, tested download / pack / config path unchanged; a catalog leaf the setup does not
+#  yet pack downloads through tree_download (resumable, sha256- and disk-checked, with its companions) and the setup
+#  says plainly where the files are and that the family's pack / config wiring for it is an open item (REPORT).
+def tree_model_id(a, family: str) -> str | None:
+    """The quant_tree model id for the family being set up - one of the nine the catalogs cover - else None (Hy4 /
+    Ling / ERNIE: no catalog, the tree has nothing to offer, their existing menus stand)."""
+    if family == "glm":
+        return "glm"
+    if family == "deepseek":
+        model = str(getattr(a, "model", None) or "").strip().lower()
+        if model:
+            return "ds4-1214" if (model in Q.DS4_1214_IDS or model == DS4_1214.lower()) else "ds4-1017"
+        # (a bare re-run of a 1214 install (no --model): the config before says the checkpoint - ds4_model_for's
+        #  own rule, so the tree's catalog and the flow's prompt cannot drift)
+        prev = getattr(a, "_prev", None)
+        if isinstance(prev, dict) and (prev.get("installer") or {}).get("quant") == DS4_1214:
+            return "ds4-1214"
+        return "ds4-1017"
+    return {"minimax": "mm3", "qfn": "qfn", "qwen4": "qwen4", "ik2": "ik2",
+            "nemochonk": "nemochonk", "glimmer": "glimmer"}.get(family)
+
+
+def tree_pc(a) -> tuple:
+    """(the PC's bytes for the tree's fit and recommendation, the backend).  VRAM summed over the cards the engine
+    can use (an APU's memory counted as RAM, once), RAM from the host.  No GPU tools: zeros - the tree then shows no
+    fit word and no card-based recommendation, never a guess (the same rule the family menus follow)."""
+    backend = getattr(a, "backend", None) or "cuda"
+    try:
+        cards = setup_cards(backend)
+        vram = sum(g.get("vram_gb", 0) for g in cards
+                   if not hip_unified_memory(g) and not g.get("unified_memory"))
+        ram = mem_gb()[0]
+    except Exception:  # noqa: BLE001 - no GPU tools: no card-based recommendation
+        vram, ram = 0.0, 0.0
+    return {"vram_gb": vram, "ram_gb": ram}, backend
+
+
+def qwen4_covered_model(model_id: str = "qwen4") -> str | None:
+    """The released Qwen4 model the tree's catalog covers (by the catalog's "model" name), or None where it covers
+    no released model.  qwen4_choice's key is a "<model>-<quant>" pair (Q.qwen4_split reads it), and the tree's
+    flow keys are the quant part - so both the recommendation and --quant's routing price for this model."""
+    try:
+        return next((k for k in Q4F.released()
+                     if Q4F.model(k)["name"] == (QT.load(model_id) or {}).get("model")), None)
+    except (Exception, SystemExit):  # noqa: BLE001 - a damaged catalog: the caller's own fallback stands
+        return None
+
+
+def tree_rec(a, model_id: str, pc: dict, cards: list | None = None) -> str | None:
+    """The leaf the tree marks as the recommendation for this PC - the family flow's own pick, read through the very
+    rule the flow uses (REVIEW-RESULT F2's one-source principle, extended to every family: the tree's mark and the
+    model question's answer are one computation, they cannot drift, and the recommendation per hardware does not
+    change in this job - PLAN item 3).  GLM's is the flow's own card-based rule, read through the same glm_rec_leaf
+    choose_model uses: Maya-S24 on cards of 24 GB or less, else the largest GGUF that fits VRAM + RAM less
+    GLM_RAM_SPARE_GB, else the smallest; with no cards, the first candidate.  DeepSeek's is choose_ds4_quant's own
+    default (ds4_default_quant: the UD size this PC's VRAM + RAM hold - the menu's first row, marked
+    "recommended"; the Q8 where no Maya quant is published).  MiniMax's is
+    choose_mm3_quant's own rule, read through the same mm3_rec_leaf it uses: the EXL3 quant when ~250 GB of VRAM + RAM
+    hold it whole, else the largest published Maya GGUF that fits, else the smallest.  Inkling 2's is
+    choose_ik2_quant's own rule, read through the same ik2_recommend it uses over the cards it was handed and the
+    backend's AMD-ness: the file closest to the original weights whose experts all stay in VRAM at 32K, else, on the
+    offload path, UD-Q4_K_XL, else on a card under 13 GB the smallest file.  Qwen3.8-Flash-Next's is
+    choose_qfn_quant's own rule, read through the same qfn_recommended_quant it uses: the largest of
+    QFN_RECOMMEND whose fit check (qfn_quant_fit) lets it run on these cards and this RAM, or None where none runs
+    (nothing is marked then).  Qwen4's is qwen4_choice's own rule, read through the same Q4F.best_quant it uses:
+    the ladder's default where the RAM holds what the card does not, else the largest row this PC holds, else the
+    smallest that runs, or None where none runs - for the model the tree's catalog covers (Qwen4-35B-A3B, by the
+    catalog's "model" name; a model the catalog does not cover keeps the table's pick).  The others the table's
+    per-hardware pick, for now.  cards: the cards the flow was
+    handed (a chooser's own picked cards, for the rules that price a layout); None: the PC's, read here."""
+    if model_id == "glm":
+        metal = getattr(a, "backend", None) == "metal"
+        opts = [q for q in MODELS if q not in MODELS_BY_HAND and q not in UNLISTED and not (metal and is_exl3(q))]
+        # (the unlisted UD quants are never recommended - A4, PLAN-glm-unsloth-prep: choose_model's own filter,
+        #  read here too, so the tree's mark cannot name one)
+        try:
+            cs = cards if cards is not None else setup_cards(getattr(a, "backend", None))
+            room = vram_and_ram(cs) - GLM_RAM_SPARE_GB if cs else None
+        except Exception:  # noqa: BLE001 - no GPU tools: no card-based recommendation
+            cs, room = [], None
+        return glm_rec_leaf(opts, cs, room)
+    if model_id == "ds4-1017":
+        try:
+            published = [k for k in DS4_MAYA if ds4_maya_published(k)]
+            # (the tree's default is the same rule the flow's own menu reads - ds4_default_quant, the UD size this
+            #  PC's VRAM + RAM hold; the Maya quant is the rec only where no UD size fits)
+            if not published:
+                return DS4_DEFAULT_QUANT
+            if getattr(a, "ds4_quant", None) in DS4_MAYA:
+                return getattr(a, "ds4_quant")
+            return ds4_default_quant(getattr(a, "backend", None) == "hip")
+        except (Exception, SystemExit):  # noqa: BLE001 - a damaged manifest: the table's rec stands
+            return QT.recommend(model_id, pc)
+    if model_id == "ds4-1214":
+        return DS4_1214_QUANT   # (its one quant: model_option sets a.ds4_quant to it; the menu is never reached)
+    if model_id == "mm3":
+        try:
+            ggufs = [k for k in ("gguf-xs", "gguf-s") if mm3_gguf_published(k)]
+            return mm3_rec_leaf(ggufs, pc.get("vram_gb", 0) + pc.get("ram_gb", 0))
+        except (Exception, SystemExit):  # noqa: BLE001 - a damaged manifest: the table's rec stands
+            return QT.recommend(model_id, pc)
+    if model_id == "ik2":
+        try:
+            backend = pc.get("backend") or getattr(a, "backend", None) or "cuda"
+            cs = cards if cards is not None else setup_cards(backend)
+            return ik2_recommend(cs, backend == "hip")   # (choose_ik2_quant's own rule - F2's one source)
+        except (Exception, SystemExit):  # noqa: BLE001 - a damaged manifest: the table's rec stands
+            return QT.recommend(model_id, pc)
+    if model_id == "qfn":
+        try:
+            backend = pc.get("backend") or getattr(a, "backend", None) or "cuda"
+            cs = cards if cards is not None else setup_cards(backend)
+            return qfn_recommended_quant(cs, pc.get("ram_gb", 0.0), backend)   # (choose_qfn_quant's own rule -
+        except (Exception, SystemExit):  # noqa: BLE001 - F2's one source; None (nothing fits) marks nothing
+            return QT.recommend(model_id, pc)
+    if model_id == "qwen4":
+        try:
+            backend = pc.get("backend") or getattr(a, "backend", None) or "cuda"
+            cs = cards if cards is not None else setup_cards(backend)
+            m = qwen4_covered_model(model_id)
+            if m:
+                vram = [float(g.get("vram_gb") or 0) for g in Q4F.best_cards(cs, len(cs))]
+                return Q4F.best_quant(m, vram, pc.get("ram_gb", 0.0), backend)   # (qwen4_choice's own rule -
+        except (Exception, SystemExit):  # noqa: BLE001 - F2's one source; None (nothing fits) marks nothing
+            return QT.recommend(model_id, pc)
+        return QT.recommend(model_id, pc)
+    return QT.recommend(model_id, pc)
+
+
+def tree_offerable(a, f, pc: dict, offered=()) -> bool:
+    """Whether a file the tree offered can be taken (PLAN item 2 / D-020 / D-041): one the engine cannot run here is
+    listed but not offered (its state and why are said); one bigger than this PC's memory gets the usual warning and
+    an answer, never a refusal - it reads from the SSD on every token, slower but it runs.  True when the pick stands.
+    offered: the family flow's own leaves whose tested path the catalog's verdict does not describe (REVIEW-RESULT
+    F1's C: the catalog holds unsloth's MXFP8-table quants back, "table MXFP8", while the flow packs them with
+    Saguaro's own Q6_K tables instead) - offered through, the row still saying what the catalog says (item 2:
+    never hidden).  The size answer below stands for them too (D-020)."""
+    if f is None:
+        return True
+    if not f.selectable and f.leaf not in offered:
+        warn(f"{f.shown} is listed but not offered: {f.state}" + (f" ({f.why})" if f.why else ""))
+        return False
+    budget = menu_budget_bytes({"gpus": [{"vram_gb": pc["vram_gb"]}]})   # (the RAM: menu_budget_bytes reads mem_gb() itself)
+    if f.gb is not None and budget is not None and f.gb * 1e9 > budget:
+        warn(f"{f.shown} ({f.gb:.0f} GB) is bigger than this PC's memory "
+             f"({budget / (1 << 30):.0f} GB of VRAM + RAM): it reads from the SSD on every token - slower, "
+             "but it runs")
+        if not (a.yes or ask("Install it anyway? (y/n)", ["y", "n"], "n", a.yes) == "y"):
+            return False
+    return True
+
+
+def choose_quant_tree(a, model_id: str, pc: dict, backend: str, rec: str | None,
+                      before: str | None = None, offered=()) -> str | None:
+    """The tree as the setup's files question (PLAN item 1): the curated picks - the recommendation for this PC first
+    and marked, each with its one plain reason - and under them one branch per quant maker with its number of files;
+    opening a branch shows all of its files, smallest to largest (the size, the publisher's score where there is one,
+    the fit in a word), "back" returns to the front.  Returns the chosen leaf, or None when the user backs out of the
+    front.  A file the engine cannot run here is listed, not hidden, and not offered (PLAN item 2); a file too large
+    gets the usual warning and an answer, never a refusal (D-020 / D-041).  --yes takes the recommendation."""
+    tree = QT.build(model_id, pc, backend, rec=rec)
+    if tree is None:
+        return None
+    while True:
+        options, keys, default = QT.front_rows(tree, pc)
+        if before is not None and before in keys:            # (a setup again: the file before is the default)
+            default = keys.index(before)
+        elif before is not None:
+            for i, k in enumerate(keys):                     # (the file before is in a maker's branch: the branch
+                b = tree.branch(k)                           #  is the default, and inside it the file - the
+                if b is not None and any(x.leaf == before for x in b.files):
+                    default = i                              #  flow's menu kept the setup before's file as its
+                    break                                    #  default even when it was not a curated pick)
+        pick = keys[choose(f"Which {tree.name} file?",
+                           ["The setup's picks and every file of every quant maker.  * is the recommendation for "
+                            "this PC; a file the engine cannot run here says so and is not offered."],
+                           options, default, a.yes)]
+        branch = tree.branch(pick)
+        if branch is None:                                   # (a curated pick, not a maker's branch: offered too)
+            if tree_offerable(a, next((x for x in tree.front if x.leaf == pick), None), pc, offered):
+                return pick
+            if a.yes:
+                # (--yes is answered the same refused pick every time: it would ask forever.  Take the first pick
+                #  the engine can run here instead - the recommendation when it runs, else the next one that does.
+                #  None selectable at all: a refusal that ends, not a loop - REVIEW-RESULT's O1 guard.)
+                for k in keys:
+                    if any(x.leaf == k and (x.selectable or x.leaf in offered) for x in tree.front):
+                        return k
+                fail(f"every file of {tree.name}'s front list is listed but not offered on this PC",
+                     "open a maker's branch, or set up on a PC that runs one of them")
+            continue
+        while True:
+            bopts, bkeys, bdefault = QT.branch_rows(tree, pick, pc)
+            if before is not None and before in bkeys:       # (the file before is in this branch: it is the
+                bdefault = bkeys.index(before)               #  default - a setup again takes it, --yes included)
+            bpick = bkeys[choose(f"{pick}'s files",
+                                 ["Smallest to largest.  A file the engine cannot run here is listed, not hidden, "
+                                  "and not offered."],
+                                 bopts, bdefault, a.yes)]
+            if bpick is None:
+                break                                        # "back": the front list again
+            if tree_offerable(a, next((x for x in branch.files if x.leaf == bpick), None), pc, offered):
+                return bpick
+            if a.yes:
+                # (the same refused pick every time under --yes: fall on to the branch's next file the engine can
+                #  run here, or back out to the front - whose own --yes fallback takes it from there.  O1's guard,
+                #  the branch path's copy.)
+                for x in branch.files:
+                    if (x.selectable or x.leaf in offered) and tree_offerable(a, x, pc, offered):
+                        return x.leaf
+                break
+
+
+def tree_download(a, model_id: str, leaf: str, d: Path) -> bool:
+    """A published file the setup does not yet pack (a catalog leaf): its shards and the companions the pick carries
+    (mmproj / MTP / the shared table, by the family's need) downloaded into the model folder - resumable, sha256- and
+    disk-space-checked as the setup's own downloads are (PLAN item 4).  Returns True when the files are in place."""
+    plan = QT.fetch_plan(model_id, leaf)
+    if plan is None:
+        return False
+    d.mkdir(parents=True, exist_ok=True)
+    entries = plan["files"] + plan["companions"]
+    total = sum(e["size"] for e in entries)
+    free = shutil.disk_usage(existing(d)).free / 1e9
+    if free < total / 1e9 + 3:
+        fail(f"not enough free space in {d}: about {total / 1e9 + 3:.0f} GB are needed "
+             f"({total / 1e9:.0f} GB of files + the pack)",
+             f"free some space, or put the model on another drive: {ME} --setup --models-dir " +
+             (r"D:\models" if WIN else "/path/on/nvme"))
+    say(f"  {len(entries)} file{'s' if len(entries) != 1 else ''}, about {total / 1e9:.0f} GB, into {d} "
+        f"({free:.0f} GB free there)")
+    say(f"  Source: https://huggingface.co/{plan['repo']} at {plan['revision'][:12]}; the files' own license "
+        "applies.  Resumable: running the setup again continues an interrupted download.")
+    token = hf_token()
+    headers = {"Authorization": f"Bearer {token}"} if token else None
+    for e in entries:
+        dst = d / e["path"]
+        if dst.is_file() and dst.stat().st_size == e["size"] and sha256_checked(dst, e["sha256"]):
+            ok(f"{e['path']} already there")
+            continue
+        if dst.is_file() and dst.stat().st_size == e["size"]:
+            dst.unlink(missing_ok=True)                      # complete by size but damaged: kept, it passes as done
+        url = hf_url(plan["repo"], plan["revision"], "", e["path"])
+        fetch(url, dst, e["sha256"], what=e["path"])
+        ok(f"{e['path']} downloaded")
+    return True
+
+
+def tree_leaf_is_flow(model_id: str, leaf: str) -> bool:
+    """True when the leaf is the family flow's own quant (its "own" branch's key, or a catalog file the alias maps to
+    a flow key): the setup's existing download / pack / config path takes it unchanged.  False: a catalog leaf the
+    setup does not yet pack - tree_download fetches it and the pack / config wiring is an open item."""
+    tree = QT.build(model_id, None, None)
+    if tree is None:
+        return False
+    f = next((x for x in tree.front if x.leaf == leaf), None)
+    if f is None:
+        for b in tree.branches:
+            f = next((x for x in b.files if x.leaf == leaf), None)
+            if f is not None:
+                break
+    return f is not None and f.kind in ("own", "alias")
+
+
+# The families whose model has a file tree (the nine catalogs; hy4 / ling / ERNIE have none - their menus stand).
+TREE_FAMILIES = ("glm", "deepseek", "minimax", "qfn", "qwen4", "ik2", "glimmer", "nemochonk")
+
+
+def family_of_model(a) -> str | None:
+    """The family --model normalized to (model_option has run): the one whose tree --quant reads, else None (no
+    --model, or a family without a catalog - Hy4 / Ling / ERNIE).  Derived from the family constants model_option
+    sets, not choose_family (which may ask); a.model is a MODELS key for GLM, a family constant otherwise."""
+    m = str(getattr(a, "model", None) or "").strip()
+    if not m or m == ERNIE:
+        return None
+    if m in MODELS:
+        return "glm"
+    return {DS4: "deepseek", DS4_1214: "deepseek", MM3: "minimax", QFN: "qfn", QWEN4: "qwen4",
+            IK2: "ik2", GLIMMER: "glimmer", NEMOCHONK: "nemochonk"}.get(m)
+
+
+def quant_option(a) -> str | None:
+    """--quant as typed -> the model's tree leaf, routed in place (PLAN item 1: --quant names any leaf directly).
+    The leaf is resolved against the family --model names; a leaf that is the family flow's own quant (its own
+    branch's key, or a catalog file the alias maps to a flow key) is set as that flow's quant flag, so the existing
+    tested download / pack / config path runs unchanged.  A catalog leaf the setup does not yet pack is recorded on
+    a._tree_leaf for the download step (tree_download) and the setup says plainly the pack / config wiring is an
+    open item.  --yes is not needed here: --quant already names the leaf.  Returns an error string, or None."""
+    leaf = getattr(a, "quant", None)
+    if not leaf:
+        return None
+    family = family_of_model(a)
+    if family is None:
+        return (f"--quant {leaf}: --model must name a model with a file tree - {', '.join(TREE_FAMILIES)} "
+                "(Hy4, Ling and ERNIE have no tree; --model-dir / --gguf-dir name a file of your own)")
+    model_id = tree_model_id(a, family)
+    resolved = QT.resolve(model_id, leaf)
+    if resolved is None:
+        tree = QT.build(model_id, None, None)
+        leaves = [f.leaf for f in tree.front] if tree else []
+        leaves += [f.leaf for b in (tree.branches if tree else []) for f in b.files]
+        return (f"--quant {leaf}: not a file of {model_id}'s tree - one of " + ", ".join(leaves[:14]) +
+                (" ..." if len(leaves) > 14 else "") + f", or a name of your own with --model-dir / --gguf-dir")
+    if tree_leaf_is_flow(model_id, resolved):
+        if family == "glm":
+            a.model = resolved                         # (GLM's leaf is a MODELS key: the model IS the quant)
+        elif family == "deepseek":
+            a.ds4_quant = resolved
+        elif family == "minimax":
+            a.mm3_quant = resolved
+        elif family == "qfn":
+            a.qfn_quant = resolved
+        elif family == "qwen4":
+            # (qwen4_choice's key is a "<model>-<quant>" pair - Q.qwen4_split reads it; the tree's flow key is
+            #  the quant part, and the model is the one the tree's catalog covers - qwen4_covered_model)
+            m = qwen4_covered_model("qwen4")
+            a.qwen4_key = f"{m}-{resolved}" if m else resolved
+        elif family == "ik2":
+            a.ik2_quant = resolved
+        else:                                          # glimmer / nemochonk: the pack the flow's menu offers
+            a._tree_pack = resolved
+        return None
+    a._tree_leaf = (model_id, resolved)                # (a published file the setup does not yet pack)
+    return None
+
+
+def tree_leaf_take(a, model_id: str, leaf: str, label: str) -> None:
+    """The download a catalog-only leaf means - tree_leaf_setup's body, shared with the in-flow pick (tree_route):
+    under --preview (and --check) the download is said, never done - the preview's contract is "no download, no
+    change" (REVIEW-RESULT F3; it runs before run_preview's fetch / models_folder patches, so it must not reach
+    tree_download or models_folder at all) and --check checks only; otherwise the file and the companions the pick
+    carries go into the model folder - resumable, sha256- and disk-checked as the setup's own downloads are (PLAN
+    item 4) - and the open item (the family's pack / config wiring for the file) is said plainly.  label: how the
+    leaf is named in the lines ("--quant <leaf>" from --quant, the leaf alone from a menu's pick)."""
+    plan = QT.fetch_plan(model_id, leaf)
+    said = "preview" if getattr(a, "preview", False) else "check"
+    if getattr(a, "preview", False) or getattr(a, "check", False):
+        say(f"{label}: {plan['repo']}" if plan else f"{label}")
+        if plan:
+            n = len(plan["files"]) + len(plan["companions"])
+            say(f"  {said}: would download {leaf}'s {n} file(s), about {plan['total_gb']:.0f} GB with the "
+                "companions the pick carries, into the models folder - nothing is fetched, written or checked here")
+        else:
+            say(f"  {said}: would download this file into the models folder - nothing is fetched, written or "
+                "checked here")
+        say("  the family's pack / config wiring for a published file like this is an open item "
+            "(REPORT-all-quants-setup-141.md)")
+        return
+    models = models_folder(a, {})
+    d = models / model_id / re.sub(r"[^A-Za-z0-9._-]+", "-", leaf)
+    say(f"{label}: {plan['repo']}" if plan else f"{label}")
+    if not tree_download(a, model_id, leaf, d):
+        fail(f"{leaf} could not be downloaded",
+             f"check the network and the file's name - {ME} --setup --model {model_id} --quant <leaf> lists the "
+             "tree's files")
+    ok(f"{leaf} is in {d}")
+    say("The files are downloaded and checked, but the family's pack / config wiring for this published file is an "
+        "open item (REPORT-all-quants-setup-141.md): the engine's config for it is not written yet.  A file the "
+        "setup packs end to end is one of the tree's recommended picks (the * leaf).")
+
+
+def tree_leaf_setup(a) -> int:
+    """--quant named a published file the setup does not yet pack (a catalog leaf): download it and the companions
+    the pick carries into the model folder - resumable, sha256- and disk-checked as the setup's own downloads are
+    (PLAN item 4) - then say plainly where they are and that the family's pack / config wiring for them is an open
+    item (REPORT-all-quants-setup-141).  A file the setup packs end to end is one of the tree's recommended picks
+    (the * leaf, routed to the family flow).  Under --preview the download is said, never done (REVIEW-RESULT F3).
+    Returns the exit code."""
+    model_id, leaf = a._tree_leaf
+    tree_leaf_take(a, model_id, leaf, f"--quant {leaf}")
+    return 0
+
+
+def tree_route(a, model_id: str, leaf: str) -> str:
+    """A tree pick into the family's path (PLAN item 1's routing - the one --quant reads too, quant_option): a leaf
+    that is the family flow's own quant (its "own" branch's key, or a catalog file the alias maps to a flow key)
+    returns as the flow key, unchanged - the family's tested download / pack / config path runs.  A catalog file
+    the setup does not yet pack is downloaded with the companions the pick carries (tree_download) and the
+    open-item note is said - under --preview / --check said, never done - and the setup ends there (SystemExit 0,
+    as --quant's tree_leaf_setup does): there is no config to write for a file the setup does not pack yet."""
+    if tree_leaf_is_flow(model_id, leaf):
+        return leaf
+    tree_leaf_take(a, model_id, leaf, leaf)
+    raise SystemExit(0)
+
+
+def tree_choose(a, model_id: str, before: str | None, gate=None, pc: dict | None = None,
+                backend: str | None = None, cards: list | None = None, offered=()) -> str | None:
+    """The tree as a family's files question (PLAN item 1: the same tree in the text menu and the TUI - the TUI
+    renders the same choose() calls): choose_quant_tree over the family's model - the recommendation for this PC
+    (tree_rec: the flow's own pick, so the mark and the flow cannot drift) first and marked, the setup before's
+    file the default.  The family's own hardware gate (gate: leaf -> a reason, or None when the flow takes the
+    leaf) is a refusal around the tree (REVIEW-RESULT's decision point A, the flow's existing behaviour kept): a
+    pick it would refuse is said with its reason and re-asked - one re-ask, then the setup ends, because the
+    tree's front list has no exit and a re-ask loop with nothing the gate takes would be a trap.  The setup
+    before's file, when the gate refuses it, falls back to the recommendation as the flow's own menu did (a file
+    it would not list is out).  pc / backend / cards: the flow's own reads where it has them (the pack choosers'
+    setup-form PC, the picked cards), else this PC's.  None when the family has no tree (no catalog: the caller's
+    own menu stands) or under --check (a diagnostic checks only, as before)."""
+    if getattr(a, "check", False):
+        return None
+    if pc is None:
+        pc, backend = tree_pc(a)
+    elif "gpus" in pc:                       # (a setup-form PC - the pack choosers' {"backend", "gpus"}: the
+        backend = backend or pc.get("backend") or getattr(a, "backend", None) or "cuda"   #  shape tree_pc reads)
+        pc = {"vram_gb": sum(float(g.get("vram_gb") or 0) for g in pc["gpus"]),
+              "ram_gb": float(pc.get("ram_gb") or mem_gb()[0])}
+    rec = tree_rec(a, model_id, pc, cards=cards)
+    leaf = choose_quant_tree(a, model_id, pc, backend, rec=rec, before=before, offered=offered)
+    if leaf is None:
+        return None
+    why = gate(leaf) if gate else None
+    if not why:
+        return leaf
+    # (decision point A, round 2: a pick the gate would refuse is said with its reason and re-asked - one re-ask,
+    #  then the setup ends: the tree's front list has no exit, so a re-ask loop with nothing the gate takes would
+    #  be a trap.  The setup before's file falls back to the recommendation here too, as the flow's own menu did.)
+    warn(f"{leaf} is not taken on this PC: {why}")
+    leaf = choose_quant_tree(a, model_id, pc, backend, rec=rec, before=None, offered=offered)
+    if leaf is None:
+        return None
+    why = gate(leaf) if gate else None
+    if not why:
+        return leaf
+    fail(why, f"run {ME} --setup again and pick a file this PC runs, or set up another model: {ME} --setup")
 
 
 def model_step(a, models: Path, choice: tuple):
@@ -10471,6 +10926,25 @@ def choose_ds4_quant(a, prev: dict) -> str:
         ccs = []
     exl3_ok = hip or not ccs or max(ccs) >= DS4_MIN_CC
     before = (prev.get("installer") or {}).get("ds4_quant")
+    # the tree (D-068 / PLAN item 1): the same tree in the text menu and the TUI - the curated picks, the
+    # recommendation for this PC first and marked (tree_rec: the flow's own default, so the mark and the flow
+    # cannot drift), and under them every file of every quant maker.  The EXL3 gate stands as a refusal around it
+    # (the flow's own reason); a catalog file the setup does not yet pack is downloaded with its companions and
+    # the setup ends with the open-item note (tree_route).  No tree (no catalog): the menu below stands.
+    a._prev = prev                                            # (the config before: tree_model_id's 1214 re-run read)
+    model_id = tree_model_id(a, "deepseek")
+    # the flow's own-table leaves (REVIEW-RESULT F1's C): the catalog holds unsloth's MXFP8-table quants back
+    # ("table MXFP8"), while the flow packs them with Saguaro's Q6_K tables instead - its tested path, and the
+    # old menu's default (gguf-q8) stays the recommendation the flow takes.  The row still says what the catalog
+    # says (item 2: never hidden); the size answer stands for them (D-020).
+    man = DS4 if model_id == "ds4-1017" else DS4_1214
+    own_leaves = tuple(k for k in ("gguf-q8", "gguf-q4") + DS4_UD if ds4_own_table(k, man))
+    leaf = tree_choose(a, model_id, before, offered=own_leaves,
+                       gate=lambda l: (f"the EXL3 quants need NVIDIA from compute capability 6.1 on (or AMD); this "
+                                       f"PC's NVIDIA cards are older - a GGUF quant runs on them")
+                       if l in DS4_EXL3 and not exl3_ok else None)
+    if leaf is not None:
+        return tree_route(a, model_id, leaf)
     # the first screen: unsloth's UD sizes (DS4_FIRST_SCREEN); the rest under "more published files" - the Maya sizes,
     # the EXL3 quants (where they run), the abliterated ones, UD-IQ3_S, and a chosen-by-hand one (UD-Q4_K_XL,
     # UD-Q3_K_XL) only where it is installed.  The quant set up before stays on the first screen when it is one of the
@@ -11922,6 +12396,17 @@ def mm3_memory_gb(quant: str, own: Path | None = None) -> float:
     return MM3_MEMORY_GB if quant == "exl3" else float(mm3_gguf_entry(quant)["memory_gb"])
 
 
+def mm3_rec_leaf(ggufs: list, have: float) -> str:
+    """The MiniMax-M3.1-Flash quant the setup recommends for these cards - one source, so the files question's answer
+    and the tree's mark cannot drift (REVIEW-RESULT all-quants-setup-141 F2, as glm_rec_leaf for GLM).
+    choose_mm3_quant's own rule, unchanged: the EXL3 quant when ~250 GB (MM3_MEMORY_GB) of VRAM + RAM hold it whole,
+    else - where that cannot - the largest published Maya GGUF that fits, else the smallest.  ggufs: the published Maya
+    GGUF quants (mm3_gguf_published); have: VRAM + RAM in GB."""
+    keys = ["exl3"] + list(ggufs)
+    fit = [k for k in keys if have >= mm3_memory_gb(k)]
+    return "exl3" if "exl3" in fit else max(fit, key=mm3_memory_gb) if fit else min(keys, key=mm3_memory_gb)
+
+
 def choose_mm3_quant(a, prev: dict) -> str:
     """--mm3-quant, else the one set up before, else asked among those this PC runs: the Maya GGUF quants once published
     and the EXL3 quant - by this PC's memory the one recommended."""
@@ -11939,10 +12424,24 @@ def choose_mm3_quant(a, prev: dict) -> str:
     except Exception:  # noqa: BLE001 - no NVIDIA tools
         vram = 0.0
     have = vram + total
-    fit = [k for k in keys if have >= mm3_memory_gb(k)]
-    rec = "exl3" if "exl3" in fit else max(fit, key=mm3_memory_gb) if fit else min(keys, key=mm3_memory_gb)
     if len(keys) == 1:
         return keys[0]
+    # the tree (D-068 / PLAN item 1): the same tree in the text menu and the TUI - the curated picks, the
+    # recommendation for this PC first and marked (tree_rec: mm3_rec_leaf, this function's own rule, so the mark
+    # and the files question cannot drift), and under them every file of every quant maker.  The not-yet-published
+    # Maya GGUF quants are a refusal around it (the flow's own reason); a catalog file the setup does not yet pack
+    # is downloaded with its companions and the setup ends with the open-item note (tree_route).  No tree (no
+    # catalog): the menu below stands.
+    model_id = tree_model_id(a, "minimax")
+    published = set(ggufs)
+    leaf = tree_choose(a, model_id, before,
+                       pc={"vram_gb": vram, "ram_gb": total},
+                       backend=getattr(a, "backend", None) or "cuda",
+                       gate=lambda l: f"{Q.shown('minimax', l)} is not published yet"
+                       if l in ("gguf-xs", "gguf-s") and l not in published else None)
+    if leaf is not None:
+        return tree_route(a, model_id, leaf)
+    rec = mm3_rec_leaf(ggufs, have)   # (the menu's recommendation - the tree's mark reads the same rule, tree_rec)
     gb = {k: mm3_models()[0]["download_gb"] if k == "exl3" else mm3_gguf_entry(k)["download_gb"] for k in keys}
     about = {"exl3": f"Mia-AiLab's quant: pictures and DSpark drafting; ~{MM3_MEMORY_GB} GB of VRAM + RAM",
              "gguf-xs": "GGUF quant: experts in ~1.6 bits, the whole model in a 128 GB PC's memory",
@@ -12471,9 +12970,11 @@ def qfn_recommended_quant(cards: list, ram: float, backend: str = "cuda") -> str
 
 
 def choose_qfn_quant(a, prev: dict, gpus: list, ram: float) -> str:
-    """--model's quant, else asked among the ones that fit (the largest of QFN_RECOMMEND that runs here the default
-    and the one marked recommended, P124o - UD-Q4_K_XL where the PC holds it, a smaller GSQ-RCO quant on a thin one;
-    a quant that does not fit is listed with the reason and refused).  `gpus`: the chosen cards - the fit is every
+    """--model's quant, else asked among the ones that fit - the tree (PLAN item 1: the curated picks, this PC's
+    recommendation first and marked, every file of every quant maker under its branch; the recommendation is
+    qfn_recommended_quant, this function's own rule, so the mark and the answer are one computation, P124o -
+    UD-Q4_K_XL where the PC holds it, a smaller GSQ-RCO quant on a thin one; a quant that does not fit is listed
+    with the reason and refused).  No catalog: the flat menu stands.  `gpus`: the chosen cards - the fit is every
     quant's per-card minimum over the split this layout would use (qfn_quant_fit), not the smallest card priced
     alone."""
     keys = list(Q.QFN_QUANTS)
@@ -12483,7 +12984,30 @@ def choose_qfn_quant(a, prev: dict, gpus: list, ram: float) -> str:
         #  arch is a gfx name - a NVIDIA PC's menu says nothing about AMD)
         amd = any(str(g.get("arch") or "").startswith("gfx") for g in gpus)
         before = (prev.get("installer") or {}).get("qwen_quant")
-        rec = next((k for k in QFN_RECOMMEND if qfn_quant_fit(k, gpus, ram) is None), QFN_DEFAULT_QUANT)
+        # the tree (D-068 / PLAN item 1): the same tree in the text menu and the TUI - the curated picks, the
+        # recommendation for this PC first and marked (tree_rec: qfn_recommended_quant over the cards handed here,
+        # this function's own rule, so the mark and the files question cannot drift), and under them every file of
+        # every quant maker.  A quant that does not fit is a refusal around it (the flow's own reason, said with
+        # the numbers); a catalog file the setup does not yet pack is downloaded with its companions and the setup
+        # ends with the open-item note (tree_route).  No tree (no catalog): the menu below stands.
+        model_id = tree_model_id(a, "qfn")
+        backend = getattr(a, "backend", None) or "cuda"
+        # (the tree's own --yes take is the table's rec; the flow's pick over these exact cards - the same rule
+        #  tree_rec reads - is offered through and is what this function's default says)
+        flow_rec = qfn_recommended_quant(gpus, ram, backend)
+        try:
+            front_keys = {k for _, k, _ in QT.front_rows(QT.build("qfn", {"gpus": gpus, "ram_gb": ram}, backend,
+                                                                  rec=flow_rec), {"gpus": gpus, "ram_gb": ram})}
+        except Exception:  # noqa: BLE001 - no catalog: the table's rec stands
+            front_keys = set()
+        offered = (flow_rec,) if (flow_rec is None or flow_rec in front_keys) else ()
+        leaf = tree_choose(a, model_id, before,
+                           pc={"gpus": gpus, "ram_gb": ram, "backend": backend},
+                           backend=backend, cards=gpus, offered=offered,
+                           gate=lambda l: qfn_quant_fit(l, gpus, ram) if tree_leaf_is_flow(model_id, l) else None)
+        if leaf is not None:
+            return tree_route(a, model_id, leaf)
+        rec = flow_rec or QFN_DEFAULT_QUANT
         rows = []
         for k in keys:
             m, why = qfn_entry(k), qfn_quant_fit(k, gpus, ram)
@@ -13892,9 +14416,23 @@ def qwen4_about() -> str:
             "AMD on Linux; thinking levels, tool calls and pictures, up to a 1M context. Released: " + (", ".join(rel) if rel else "none yet") + ".")
 
 
+def qwen4_fit_why(m: str, q: str, vram: list, ram: float, backend: str) -> str | None:
+    """Why a quant the setup packs cannot run at all on these cards and this RAM - the flow's own line
+    (Q4F.fit's "why", the same one set_up_qwen4's refusal says) - or None when it runs.  The tree's gate around
+    the quant question: the flow's existing refusal, said where the file is picked (REVIEW-RESULT's decision
+    point A kept - a refusal around the tree, not a re-ask loop)."""
+    f = Q4F.fit(m, q, vram, ram, backend)
+    return None if f["runs"] else f["why"]
+
+
 def qwen4_choice(a, prev: dict, cards: list, ram: float, backend: str) -> tuple:
     """(model key, quant key): --model's, else the config before's, else asked among the released models and their
-    quants (the largest that runs without the SSD the default)."""
+    quants (the largest that runs without the SSD the default).  The quant question is the tree where the tree's
+    catalog covers the model (PLAN item 1: the curated picks, this PC's recommendation first and marked -
+    tree_rec's qwen4 branch reads Q4F.best_quant, this function's own rule, so the mark and the answer are one
+    computation; a quant that does not fit is refused with the flow's own reason, around it); the model question
+    stays flat - the tree is one model's files, and the released models are asked first.  A model the catalog does
+    not cover, or a GGUF of the user's own: the flat menu stands."""
     key = getattr(a, "qwen4_key", None) or Q.qwen4_key(prev or {})
     own = bool(getattr(a, "gguf_dir", None))           # (a GGUF of the user's own: released or not)
     given = getattr(a, "qwen4_quant", None)            # (--qwen4-quant: a key, a type or an alias, q4 / q8)
@@ -13929,6 +14467,22 @@ def qwen4_choice(a, prev: dict, cards: list, ram: float, backend: str) -> tuple:
     e = Q4F.model(m)
     qs = Q4F.offered(m)
     default = Q4F.best_quant(m, vram, ram, backend) or e["default_quant"]
+    # the tree (D-068 / PLAN item 1), where the tree's catalog covers this model: the curated picks, this PC's
+    # recommendation first and marked (tree_rec: Q4F.best_quant over the cards handed here - this function's own
+    # rule, so the mark and the answer are one computation), and under them every file of every quant maker.
+    # A quant that does not fit is a refusal around it (qwen4_fit_why - set_up_qwen4's own words, said where the
+    # file is picked); a catalog file the setup does not yet pack is downloaded with its companions and the setup
+    # ends with the open-item note (tree_route).  A model the catalog does not cover, or a GGUF of the user's
+    # own: the flat menu below stands.
+    model_id = tree_model_id(a, "qwen4")
+    if model_id is not None and not own and (QT.load(model_id) or {}).get("model") == e["name"]:
+        leaf = tree_choose(a, model_id, None,
+                           pc={"gpus": cards, "ram_gb": ram, "backend": backend},
+                           backend=backend, cards=cards,
+                           gate=lambda l: qwen4_fit_why(m, l, vram, ram, backend)
+                           if tree_leaf_is_flow(model_id, l) else None)
+        if leaf is not None:
+            return m, tree_route(a, model_id, leaf)
     rows = [qwen4_quant_row(m, q, vram, ram, backend, q == default) for q in qs]
     return m, qs[choose("Which quant?", [f"{e['name']}'s files (one per card size; the n-gram table stays in RAM):"],
                         rows, qs.index(default), a.yes)]
@@ -15685,7 +16239,23 @@ def choose_ik2_quant(a, prev: dict, cards: list, amd: bool) -> str:
             return Q.IK2_QUANT                         # (a GGUF there: UD-Q4_K_XL, or one of your own)
     keys = [k for k in Q.IK2_QUANTS if ik2_published(k)]
     before = (prev.get("installer") or {}).get("ik2_quant")
-    rec = ik2_recommend(cards, amd)
+    # the tree (D-068 / PLAN item 1): the same tree in the text menu and the TUI - the curated picks, the
+    # recommendation for this PC first and marked (tree_rec: ik2_recommend over the cards handed here, this
+    # function's own rule, so the mark and the files question cannot drift), and under them every file of every
+    # quant maker.  An unpublished Strata pack or UD quant is a refusal around it (the flow's own reason); a
+    # catalog file the setup does not yet pack is downloaded with its companions and the setup ends with the
+    # open-item note (tree_route).  No tree (no catalog): the menu below stands.
+    model_id = tree_model_id(a, "ik2")
+    backend = "hip" if amd else "cuda"
+    leaf = tree_choose(a, model_id, before,
+                       pc={"vram_gb": sum(float(g.get("vram_gb") or 0) for g in cards),
+                           "ram_gb": mem_gb()[0], "backend": backend},
+                       backend=backend, cards=cards,
+                       gate=lambda l: f"{Q.shown('ik2', l)} is not published yet"
+                       if tree_leaf_is_flow(model_id, l) and not ik2_published(l) else None)
+    if leaf is not None:
+        return tree_route(a, model_id, leaf)
+    rec = ik2_recommend(cards, amd)   # (the menu's recommendation - the tree's mark reads the same rule, tree_rec)
     order = sorted(keys, key=lambda k: k != rec)
     default = before if before in order and before != rec and not getattr(a, "yes", False) else order[0]
     vram = max([float(g.get("vram_gb") or 0) for g in cards] or [0.0])
@@ -17067,12 +17637,25 @@ def choose_nemochonk_pack(a, prev: dict, geometry: str, pc: dict | None = None) 
     hidden by a host class; the first screen's picks first and the rest under \"more published files\".  Each entry
     shows its main file's size with the MTP head's beside it and whether it fits this PC (menu_budget_bytes: too
     big = a warning and a confirm, never refused - it reads from the SSD, slowly).  The setup before's pack is kept
-    when it is still offered."""
+    when it is still offered.  \"all files\" opens the tree (REVIEW-RESULT F1 / manager decision 3: the tree goes
+    under the packs as \"all files\") where the tree's catalog covers this geometry - the geometry is the question
+    before this one (choose_nemochonk_geometry), and the tree's catalog is Nano's, so Flash keeps the flat menu
+    (its files are pinned and return as published); a pack the tree offers goes through this menu's own size
+    warning and confirm, a catalog file the setup does not pack is taken with its companions and the setup ends
+    with the open-item note (tree_route)."""
     from tools.nemochonk import setup as NC
     offered = [p for p in NC.packs(geometry) if not NC.unpinned(NC.pack_files(geometry, p))]
     if not offered:
         fail(f"NemoChonk {geometry}'s packs are not pinned yet - {NC.CATALOG.name}'s gate holds them",
              f"fill {NC.CATALOG.name}'s pins from the repos' trees, or set up another model: {ME} --setup")
+    pre = getattr(a, "_tree_pack", None)               # (--quant named one of the tree's packs: take it, no menu)
+    if pre and pre in offered:
+        return pre
+    model_id = tree_model_id(a, "nemochonk")
+    # (the tree's catalog is Nano's - its files' names carry the geometry; a geometry the catalog does not cover
+    #  keeps the flat menu, so a future Flash release never shows Nano's files under it)
+    covers = (model_id is not None
+              and (QT.load(model_id) or {}).get("model", "").startswith(NC.model(geometry)["name"]))
     first = [p for p in NC.first_screen(geometry) if p in offered] or offered[:3]
     budget = menu_budget_bytes(pc)
     before = (prev.get("installer") or {}).get("quant")
@@ -17083,6 +17666,10 @@ def choose_nemochonk_pack(a, prev: dict, geometry: str, pc: dict | None = None) 
         options, keys, default = _menu_screen(screen, more, budget, before, shown, blurb,
                                               lambda p: NC.main_gb(geometry, p),
                                               lambda p: NC.drafter_gb(geometry, p), "MTP head")
+        if covers:
+            options.append(("all files", None,
+                            "every file of every quant maker - the setup's recommendation for this PC first"))
+            keys.append("all files")
         pick = keys[choose(f"Which NemoChonk {NC.model(geometry)['name']} pack?",
                            ["The published GGUFs the setup offers (each pinned by revision and sha256); sizes are "
                             "the main file, the MTP head's beside it:"],
@@ -17090,6 +17677,18 @@ def choose_nemochonk_pack(a, prev: dict, geometry: str, pc: dict | None = None) 
         if pick == "more":
             screen, more = more, []                            # the rest become the screen (the menu's last entry)
             continue
+        if pick == "all files":
+            leaf = tree_choose(a, model_id, before, pc=pc,
+                               backend=(pc or {}).get("backend"), cards=(pc or {}).get("gpus"),
+                               gate=lambda l: None
+                               if not tree_leaf_is_flow(model_id, l) or l in offered
+                               else f"{l} is not a pinned pack of NemoChonk {NC.model(geometry)['name']}")
+            if leaf is None:
+                continue                                        # (backed out of the tree: the pack menu again)
+            if not tree_leaf_is_flow(model_id, leaf):
+                tree_route(a, model_id, leaf)                   # (a catalog file: taken with its companions, the
+                continue                                        #  open-item note said, the setup ends - inside)
+            pick = leaf                                         # (a pack: this menu's own size warning + confirm)
         if budget is not None and NC.main_gb(geometry, pick) * 1e9 > budget:
             warn(f"{shown[pick]} ({NC.main_gb(geometry, pick):.0f} GB) is bigger than this PC's memory "
                  f"({budget / (1 << 30):.0f} GB of VRAM + RAM): the model reads from the SSD on every token - "
@@ -17105,12 +17704,20 @@ def choose_glimmer_pack(a, prev: dict, pc: dict | None = None) -> str:
     nothing hidden by a host class; the first screen's Meta INT4 Q4_K (the default), unsloth's UD-Q5_K_M and
     ggml-org's Q8_0 first, the rest under \"more published files\".  Each entry shows its main file's size with
     the DFlash-2 drafter's beside it and whether it fits this PC (too big = a warning and a confirm, never
-    refused).  The setup before's pack is kept when it is still offered."""
+    refused).  The setup before's pack is kept when it is still offered.  \"all files\" opens the tree (REVIEW-
+    RESULT F1 / manager decision 3: the tree goes under the packs as \"all files\") - every file of every quant
+    maker, this PC's recommendation first and marked (the setup's default, Meta's trained INT4 Q4_K); a pack the
+    tree offers goes through this menu's own size warning and confirm, a catalog file the setup does not pack is
+    taken with its companions and the setup ends with the open-item note (tree_route)."""
     from tools.glimmer import setup as GL
     offered = [p for p in GL.packs() if not GL.unpinned(GL.pack_files(p))]
     if not offered:
         fail(f"Muse Glimmer's packs are not pinned yet - {GL.CATALOG.name}'s gate holds them",
              f"fill {GL.CATALOG.name}'s pins from the repos' trees, or set up another model: {ME} --setup")
+    pre = getattr(a, "_tree_pack", None)               # (--quant named one of the tree's packs: take it, no menu)
+    if pre and pre in offered:
+        return pre
+    model_id = tree_model_id(a, "glimmer")
     first = [p for p in GL.first_screen() if p in offered] or offered[:3]
     budget = menu_budget_bytes(pc)
     before = (prev.get("installer") or {}).get("quant")
@@ -17120,6 +17727,10 @@ def choose_glimmer_pack(a, prev: dict, pc: dict | None = None) -> str:
     while True:
         options, keys, default = _menu_screen(screen, more, budget, before, shown, blurb,
                                               GL.main_gb, GL.drafter_gb, "DFlash-2 drafter")
+        if model_id is not None and QT.load(model_id) is not None:
+            options.append(("all files", None,
+                            "every file of every quant maker - the setup's recommendation for this PC first"))
+            keys.append("all files")
         pick = keys[choose(f"Which {GLIMMER} pack?",
                            ["The published GGUFs the setup offers (each pinned by revision and sha256); sizes are "
                             "the main file, the DFlash-2 drafter's beside it:"],
@@ -17127,6 +17738,18 @@ def choose_glimmer_pack(a, prev: dict, pc: dict | None = None) -> str:
         if pick == "more":
             screen, more = more, []                            # the rest become the screen (the menu's last entry)
             continue
+        if pick == "all files":
+            leaf = tree_choose(a, model_id, before, pc=pc,
+                               backend=(pc or {}).get("backend"), cards=(pc or {}).get("gpus"),
+                               gate=lambda l: None
+                               if not tree_leaf_is_flow(model_id, l) or l in offered
+                               else f"{l} is not pinned yet - {GL.CATALOG.name}'s gate holds it")
+            if leaf is None:
+                continue                                        # (backed out of the tree: the pack menu again)
+            if not tree_leaf_is_flow(model_id, leaf):
+                tree_route(a, model_id, leaf)                   # (a catalog file: taken with its companions, the
+                continue                                        #  open-item note said, the setup ends - inside)
+            pick = leaf                                         # (a pack: this menu's own size warning + confirm)
         if budget is not None and GL.main_gb(pick) * 1e9 > budget:
             warn(f"{shown[pick]} ({GL.main_gb(pick):.0f} GB) is bigger than this PC's memory "
                  f"({budget / (1 << 30):.0f} GB of VRAM + RAM): the model reads from the SSD on every token - "
@@ -17859,6 +18482,13 @@ def main() -> int:
                          "--model-dir with a GGUF of your own; on AMD under Linux, one RDNA 3 / 3.5 / 4 GPU),"
                          " or a GLM-5.3-Flash "
                          "download by its name (" + ", ".join(MODELS) + "; every name used before still works)")
+    ap.add_argument("--quant", metavar="QUANT",
+                    help="any file of the model's tree by name (D-068): a quant's name (UD-Q4_K_XL, IQ3_S, Q8_0 ...), "
+                         "a maker's file (unsloth:UD-Q4_K_XL, ISTA-DASLab:IQ2_XXS), the setup's own quant "
+                         "(maya-s, gguf-q8, ud-iq3_xxs ...), or a leaf the tree shows.  With --model (or a family's "
+                         "--model), the setup takes that file without asking; --yes takes the recommendation.  The "
+                         "tree - the curated picks, the recommendation for this PC, and every file of every quant "
+                         "maker - is what --setup offers; this names one of its leaves directly.")
     ap.add_argument("--model-dir", help=f"use the files you already have of {DS4}, MiniMax, {ERNIE} or "
                                         f"{IK2_SHOWN}: their folder (a GGUF's shards, or the EXL3 quant's files and "
                                         "the Engram shards 47 / 48 of DeepSeek's repo; Inkling: its GGUF - unsloth's "
@@ -18096,6 +18726,11 @@ def main() -> int:
     why = model_option(a)
     if why:
         ap.error(why)
+    why = quant_option(a)
+    if why:
+        ap.error(why)
+    if getattr(a, "_tree_leaf", None):                 # (--quant named a published file the setup does not yet pack)
+        return tree_leaf_setup(a)
     if a.vram_reserve_mib is not None and a.vram_reserve_mib < 0:
         ap.error("--vram-reserve-mib takes a number of MiB, 0 or more, e.g. --vram-reserve-mib 2048")
     a.config_paths = [CN.resolve(p) for p in (a.config or [])]   # (--config repeated; the old name after the

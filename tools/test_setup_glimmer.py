@@ -126,19 +126,19 @@ class TestCatalogEntries(unittest.TestCase):
         self.assertAlmostEqual(GL.main_gb("ud_q6_k_xl"), 26.25, places=2)
 
     def test_the_held_files_are_not_offered_and_not_importable(self):
-        # (PLAN-nc-gl-quant-menu.md, updated 12-23 (PLAN-int-14w.md): nc-gl-quant-types merged - supported()
-        #  now carries IQ2_XXS / IQ3_XXS / IQ3_S / IQ2_S / IQ4_XS / BF16, and the BF16 files and UD-IQ4_XS left
-        #  the hold into others() - importable as published, the menu unchanged.  Still held: the remaining
-        #  IQ2..IQ3 / Q2_K_XL / Q3_K_XL files (the 12-22 record of the group's types includes IQ2_XS 17 /
-        #  IQ1_S 19 / MXFP4 39, which supported() still lacks; the per-file headers are not on record in the
-        #  worktree), the NVFP4 files (Blackwell-only) and every mmproj (text only in this release) - pinned on
-        #  record, offered nowhere, importable nowhere)
+        # (REVIEW-RESULT F2 / manager decision 12-25 - the runtime decides: the NVFP4 files (their type is not
+        #  in supported(), Blackwell-only) and the other repos' mmprojs are held - pinned on record, offered
+        #  nowhere, importable nowhere.  What sits here is the verdict tools/glimmer/supported.py derives
+        #  from the tree's headers, and GlimmerVerdictIsTheRuntime below holds it to the compiled
+        #  supported(); the IQ2 / Q2_K_XL / Q3_K_XL files nc-gl-quant-types made readable came out.)
         held = GL.held()
         # (gl-pictures-141: the default pack's INT4 mmproj left the hold into the pack; the other
         #  mmprojs stay held)
         self.assertEqual({k: len(v["files"]) for k, v in held.items()},
-                         {"ggml-org": 2, "unsloth": 12})
+                         {"ggml-org": 2, "unsloth": 5})
         held_names = {path for o in held.values() for path in o["files"]}
+        self.assertTrue(all("NVFP4" in n or "mmproj" in n for n in held_names),
+                        f"a held file is neither NVFP4 nor an mmproj: {sorted(held_names)}")
         offered_names = {e["name"] for e in GL.offered()}
         importable_names = {e["name"] for e in GL.importable()}
         self.assertFalse(held_names & offered_names, "a held file is offered")

@@ -34,6 +34,17 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 - NemoChonk: a speed switch this card or build cannot run is now turned off at load with a log line naming it.
   Before, it could stay named on while falling back. Defaults are unchanged.
 - Under the hood only: the NUMA test pins its thread to the node under test; the release gate gains `--only` / `--skip-steps` and removes a hold only when its run created it; the DS4 elastic-pool test pins reservation and tail addresses; the long-context check's needle wording and fresh-server retries are corrected; NemoChonk's speed paths gain an inventory, a card tool and settle tests; and two reviews (the draft-width / stage-2 work and the shared-expert split) record fixes still to make before those speed changes can ship.
+- **The setup offers every published file as a tree.** Each model's files are now a tree: the curated picks - the
+  recommendation for your PC first and marked, each with one plain reason - and under them one branch per quant maker
+  (unsloth, ISTA-DASLab, the model's own maker, Maya and the others), each opening to all of its files, smallest to
+  largest, with the size, the publisher's own score where there is one and the fit in a word (all on the cards / part
+  in RAM / does not fit). `--preview --all-text` prints every family's tree menu text for your PC; `--quant` names
+  any file directly (`--model deepseek --quant ISTA-DASLab:IQ2_XXS`); `--yes` takes the recommendation. A file that
+  runs only on the slow path says so; one the engine cannot run here is listed as "not supported yet", never hidden
+  and not offered; one too large gets the usual warning and an answer, not a refusal. A file the setup does not yet
+  pack end to end downloads with its matching mmproj / MTP / table (resumable, sha256- and disk-checked) and the
+  setup says plainly that its pack / config wiring is an open item. The recommended file per hardware is unchanged.
+  docs/MODELS.md lists every published file ("Every published file", generated from the catalogs).
 
 ### Saguaro 1.4.2 (2026-12-26)
 

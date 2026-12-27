@@ -23,6 +23,14 @@ from serve import models  # noqa: E402
 PROGRESS = re.compile(r"([\d.]+) / ([\d.]+) GB(?: \((\d+)%\))?(?: · ([\d.]+) MB/s)?")
 
 
+def _add_to_path(p) -> None:
+    """Put `p` at the front of sys.path once (O-C: trees()/_tree_leaf() run per request - a plain insert
+    accumulated duplicates over the server's lifetime)."""
+    s = str(p)
+    if s not in sys.path:
+        sys.path.insert(0, s)
+
+
 def catalog(root: Path, glm_sizes: dict | None = None, cards: list | None = None, ram_gb: float | None = None) -> list:
     """The models the setup can download: [{"id" (the setup's --model id), "family", "name" (as users see it),
     "installed" (a config here runs it), "size_gb" (None when the setup tells it at its start)}].  Hy4-Flash's sizes
@@ -43,7 +51,7 @@ def catalog(root: Path, glm_sizes: dict | None = None, cards: list | None = None
             continue
         if fam == "ling":   # (Ling-3.2-air: a size is offered once its files are listed and pinned by
             if ling is None:                              #  tools/ling/download.json's commit - as new_engine_sizes
-                sys.path.insert(0, str(ROOT))             #  below and the fit notes do; the setup is read once for
+                _add_to_path(ROOT)                        #  below and the fit notes do; the setup is read once for
                 import saguaro as ling                    #  the whole loop, not once a row, and never when the table
                                                         #  has no ling row at all; its engine builds, so its sizes are
                                                         #  offered (U84b's LING_PORT_PENDING gate is gone: L0))
@@ -81,7 +89,7 @@ def new_engine_sizes() -> dict:
     """{(family, key): GB to download} for Hy4-Flash's published sizes (trunk, n-gram table, mmproj) and Inkling 2
     Mini (its GGUF and mmproj), from the setup's own tables."""
     try:
-        sys.path.insert(0, str(ROOT))
+        _add_to_path(ROOT)
         import saguaro as maya                                    # (nothing runs on import)
         out = {("hy4", k): round(maya.hy4_entry(k)["download_gb"], 1) for k in maya.HY4_QUANTS if maya.hy4_published(k)}
         vision = maya.ik2_vision_model()
@@ -164,7 +172,7 @@ def fit_notes(cards: list, ram_gb: float) -> dict:
     """What Hy4-Flash and Inkling 2 Mini need and how they fit these cards (families/hy4.py, families/ik2.py - the
     setup's own rules, the family descriptors' fit sections): {(family, key or None): {"needs", "fit",
     "recommended"}}.  "fit" is "" where no card was read."""
-    sys.path.insert(0, str(ROOT))            # (the families/ descriptors at the root)
+    _add_to_path(ROOT)            # (the families/ descriptors at the root)
     from families import hy4 as HY4F
     from families import ik2 as IK2F
     out = {("hy4", None): {"needs": "Made for four 16 GB NVIDIA cards (Linux), but its engine builds for AMD (HIP) "
@@ -196,7 +204,7 @@ def fit_notes(cards: list, ram_gb: float) -> dict:
         ik2["fit"] = f"This PC: {lay['said']}" + (f" - {IK2F.speeds(lay)}" if IK2F.speeds(lay) else "")
         ik2["recommended"] = small and len(cards) <= 2
         try:   # (each file set: how it fits; the one the setup would pick recommended)
-            sys.path.insert(0, str(ROOT))
+            _add_to_path(ROOT)
             import saguaro as maya
             rec = maya.ik2_recommend(cards, amd)
             for k in Q.IK2_QUANTS:
@@ -229,23 +237,93 @@ def fit_notes(cards: list, ram_gb: float) -> dict:
 
 def _glm_sizes() -> dict:
     try:
-        sys.path.insert(0, str(ROOT))
+        _add_to_path(ROOT)
         import saguaro as maya                                    # (the setup's own table; nothing runs on import)
         return {k: m.get("download_gb") for k, m in maya.MODELS.items()}
     except Exception:  # noqa: BLE001 - a size is a nicety
         return {}
 
 
-def setup_command(model_id: str, cfg: dict | None) -> list:
-    """The setup run that downloads `model_id` the way this install was set up (its models folder and backend)."""
+def setup_command(model_id: str, cfg: dict | None, quant: str | None = None) -> list:
+    """The setup run that downloads `model_id` the way this install was set up (its models folder and backend).
+    `quant`: a tree leaf (--quant <leaf>) - the setup's own routing (quant_option): a leaf the family flow packs
+    is set as that flow's quant, a published file it does not pack is downloaded with its companions (PLAN
+    item 1's --quant form)."""
     inst = (cfg or {}).get("installer") or {}
     cmd = [sys.executable, str(ROOT / "saguaro.py"), "--setup", "--model", model_id, "--download-model", "--yes",
            "--plain", "--no-start"]
+    if quant:
+        cmd += ["--quant", quant]
     if inst.get("models_dir"):
         cmd += ["--models-dir", str(inst["models_dir"])]
     if (cfg or {}).get("backend") in ("hip", "metal", "intel"):
         cmd += ["--backend", cfg["backend"]]
     return cmd
+
+
+# The setup's --model name each tree's leaves pull with (maya_quants' resolve takes them; GLM's leaf IS a MODELS
+# key, so its tree names no family - the leaf names the model).  NemoChonk's tree is Nano's catalog (its files'
+# names carry the geometry); Flash is not offered in this release.
+TREE_PULL_MODELS = {
+    "glm": None,
+    "ds4-1017": "DeepSeek-V4.1-Flash-1017",
+    "ds4-1214": "DeepSeek-V4.1-Flash-1214",
+    "mm3": "MiniMax-M3.1-Flash",
+    "qfn": "Qwen3.8-Flash-Next",
+    "qwen4": "qwen4",
+    "ik2": "Inkling-2-Mini",
+    "glimmer": "Muse-Glimmer-1.5-30B",
+    "nemochonk": "nemochonk-nano",
+}
+
+
+def trees(cards: list | None = None, ram_gb: float | None = None, backend: str | None = None) -> list:
+    """The file trees of the Models page's download list (REVIEW-RESULT F1's serve half: catalog() returns flat
+    flow-quant entries; the tree is the front picks + the maker branches + the catalog-only leaves, with their
+    states).  One payload per tree family: {"id" (the tree's model id), "model" (the setup's --model name its
+    leaves pull with), "name", "rec" (the recommendation for this PC - the tree's own mark, the flow's rule),
+    "front" (the curated picks, the recommendation first) and "branches" (every file of every quant maker)}.
+    Each leaf: {"leaf", "shown", "gb", "maker", "kind" ("own" / "alias" / "catalog"), "state", "why", "note",
+    "selectable", "pull"} - "pull" is the {"model", "quant"} a selectable leaf takes through /api/pull, None
+    for one the engine cannot run here ("not supported yet": listed, never downloadable).  cards / ram_gb:
+    this PC's, read here when not given; backend: the config's (the states are per backend)."""
+    try:
+        _add_to_path(ROOT / "tools")
+        import quant_tree as QT
+    except ImportError:                                    # (no tree module: the flat rows stand alone)
+        return []
+    try:
+        _add_to_path(ROOT)
+        import saguaro as maya                             # (nothing runs on import; tree_rec reads its own rules)
+    except Exception:  # noqa: BLE001 - a damaged setup: the table's rec stands
+        maya = None
+    pc_cards, pc_ram = (cards, ram_gb or 0.0) if cards is not None else this_pc()
+    backend = backend or "cuda"
+    pc = {"vram_gb": sum(float(g.get("vram_gb") or 0) for g in pc_cards), "ram_gb": pc_ram, "backend": backend}
+
+    def leaf_row(f, pull_model: str | None) -> dict:
+        return {"leaf": f.leaf, "shown": f.shown, "gb": f.gb, "maker": f.maker, "kind": f.kind,
+                "state": f.state, "why": f.why, "note": f.note, "selectable": f.selectable,
+                "pull": {"model": pull_model or f.leaf, "quant": f.leaf} if f.selectable else None}
+
+    out = []
+    for model_id in QT.CATALOGS:
+        pull_model = TREE_PULL_MODELS.get(model_id, model_id)
+        rec = None
+        if maya is not None:
+            try:
+                import types as _types
+                rec = maya.tree_rec(_types.SimpleNamespace(backend=backend), model_id, pc, cards=pc_cards)
+            except Exception:  # noqa: BLE001 - no cards read, a damaged catalog: the table's rec stands
+                rec = None
+        tree = QT.build(model_id, pc, backend, rec=rec)
+        if tree is None:
+            continue
+        out.append({"id": model_id, "model": pull_model, "name": tree.name, "rec": tree.rec_leaf,
+                    "front": [leaf_row(f, pull_model) for f in tree.front],
+                    "branches": [{"maker": b.maker, "files": [leaf_row(f, pull_model) for f in b.files]}
+                                 for b in tree.branches]})
+    return out
 
 
 class Pull:
@@ -322,21 +400,54 @@ class Puller:
 
     def __init__(self, root: Path, command=None):
         self.root = Path(root)
-        self.command = command                         # tests: a function (model_id, cfg) -> argv
+        self.command = command                         # tests: a function (model_id, cfg, quant=None) -> argv
         self.current: Pull | None = None
         self._lock = threading.Lock()
 
-    def start(self, ident: str, cfg: dict | None) -> Pull:
-        known = {c["id"] for c in catalog(self.root, {})}
+    def start(self, ident: str, cfg: dict | None, quant: str | None = None) -> Pull:
         ident = str(ident or "").strip().lower()
-        ident = ident.removesuffix(":latest")
-        if ident not in known:
-            raise ValueError(f"{ident!r} is not in Saguaro's catalog (GET /api/catalog lists the ids)")
+        if quant:
+            pull_id, model_arg, quant_arg = self._tree_leaf(ident, str(quant))
+        else:
+            ident = ident.removesuffix(":latest")
+            known = {c["id"] for c in catalog(self.root, {})}
+            if ident not in known:
+                raise ValueError(f"{ident!r} is not in Saguaro's catalog (GET /api/catalog lists the ids)")
+            pull_id, model_arg, quant_arg = ident, ident, None
         with self._lock:
             if self.current is not None and self.current.active():
                 raise ValueError(f"{self.current.id} is downloading; wait for it or cancel it")
-            self.current = Pull(ident, (self.command or setup_command)(ident, cfg))
+            self.current = Pull(pull_id, (self.command or setup_command)(model_arg, cfg, quant_arg))
             return self.current
+
+    def _tree_leaf(self, ident: str, quant: str) -> tuple:
+        """A tree leaf's pull (REVIEW-RESULT F1's serve half): (the pull's id "<model>:<leaf>", the setup's
+        --model name, the resolved leaf).  The family is named by ident (its tree's "model", or - GLM, whose
+        leaf IS a MODELS key - by the leaf itself); the leaf must resolve in that family's tree and be
+        selectable - a leaf the engine cannot run here is "not supported yet": listed, never downloadable."""
+        _add_to_path(ROOT / "tools")
+        import quant_tree as QT
+        tree = None
+        for t in trees():
+            model = (t["model"] or "").lower()
+            if model and model == ident:
+                tree = t
+                break
+            if not model and ident in {f["leaf"].lower() for f in t["front"]} | \
+                    {f["leaf"].lower() for b in t["branches"] for f in b["files"]}:
+                tree = t
+                break                                            # (GLM: the leaf names the model)
+        if tree is None:
+            raise ValueError(f"{ident!r} is not a tree family of Saguaro's catalog "
+                             "(GET /api/catalog lists the trees and their files)")
+        leaf = QT.resolve(tree["id"], quant)
+        if leaf is None:
+            raise ValueError(f"{quant!r} is not a file of {tree['id']}'s tree")
+        row = next((r for r in tree["front"] if r["leaf"] == leaf), None) or \
+            next((r for b in tree["branches"] for r in b["files"] if r["leaf"] == leaf), None)
+        if row is None or not row["selectable"]:
+            raise ValueError(f"{leaf}: {(row or {}).get('why') or (row or {}).get('state') or 'not offered here'}")
+        return f"{ident}:{leaf}", ident, leaf
 
     def snapshot(self) -> dict | None:
         return self.current.snapshot() if self.current is not None else None

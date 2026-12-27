@@ -18,6 +18,13 @@
 .mdl-dl__bar { grid-column: 1 / -1; height: 6px; border-radius: 3px; background: var(--st-line); overflow: hidden; }
 .mdl-dl__bar > i { display: block; height: 100%; background: var(--st-accent); transition: width .4s; }
 .mdl-dl__txt { grid-column: 1 / -1; font-size: var(--st-fs-xs); color: var(--st-ink-muted); overflow-wrap: anywhere; }
+/* the file trees under the download rows (GET /api/catalog's "trees") */
+.mdl-tree { margin-top: 14px; }
+.mdl-tree > b { display: block; }
+.mdl-tree > span { display: block; font-size: var(--st-fs-xs); color: var(--st-ink-muted); margin: 2px 0 4px; }
+.mdl-tree__branch { border-top: 1px solid var(--st-line); padding: 8px 0; }
+.mdl-tree__branch > summary { cursor: pointer; font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
+.mdl-tree__branch .mdl-dl:first-of-type { border-top: none; }
 .mdl-add__cmd .icon-btn:hover { background: rgba(255, 255, 255, .08); color: var(--st-code-ink); }
 
 /* a model's card */

@@ -5735,14 +5735,15 @@ class Service:
         return admin.finish_delete(self)             # (serve/admin.py: the delete note the next server reads)
 
     def pull_slot(self):
-        """The model download slot (serve/model_pull.py); SAGUARO_PULL_COMMAND (a JSON list with {model}) replaces the
-        setup's command - a test hook."""
+        """The model download slot (serve/model_pull.py); SAGUARO_PULL_COMMAND (a JSON list with {model} and
+        {quant}) replaces the setup's command - a test hook."""
         if self.puller is None:
-            def command(ident, cfg):
+            def command(ident, cfg, quant=None):
                 hook = os.environ.get("SAGUARO_PULL_COMMAND")
                 if not hook:
-                    return model_pull.setup_command(ident, cfg)
-                return [a.replace("{model}", ident) for a in json.loads(hook)]
+                    return model_pull.setup_command(ident, cfg, quant)
+                return [a.replace("{model}", ident).replace("{quant}", quant or "")
+                        for a in json.loads(hook)]
             self.puller = model_pull.Puller(self.models_root(), command)
         return self.puller
 
@@ -9856,7 +9857,10 @@ def make_handler(svc: Service):
             elif path == "/api/ps":
                 self._json(200, self._mapi_ps())
             elif path == "/api/catalog":
-                self._json(200, {"models": model_pull.catalog(svc.models_root()), "pull": svc.pull_slot().snapshot(),
+                cfg = models.read(Path(svc.config_path)) if svc.config_path else None
+                self._json(200, {"models": model_pull.catalog(svc.models_root()),
+                                 "trees": model_pull.trees(backend=(cfg or {}).get("backend")),
+                                 "pull": svc.pull_slot().snapshot(),
                                  "restarts": bool(os.environ.get("SAGUARO_RESTART_ON_UPDATE"))})
             elif path == "/api/pull/status":
                 self._json(200, {"pull": svc.pull_slot().snapshot()})
@@ -9914,10 +9918,11 @@ def make_handler(svc: Service):
 
         def _pull(self, req: dict):
             name = req.get("model") or req.get("name")
+            quant = req.get("quant")                              # (a tree leaf: --quant <leaf>, PLAN item 1)
             slot = svc.pull_slot()
             try:
                 pull = slot.current if slot.busy() and str(name or "").removesuffix(":latest").lower() == slot.current.id \
-                    else slot.start(name, models.read(Path(svc.config_path)) if svc.config_path else None)
+                    else slot.start(name, models.read(Path(svc.config_path)) if svc.config_path else None, quant)
             except ValueError as e:
                 self._err(errors.CONFLICT if slot.busy() else errors.INVALID_REQUEST, str(e))
                 return
