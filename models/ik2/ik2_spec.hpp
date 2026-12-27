@@ -217,14 +217,13 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
         }
         d.scratch_bytes = 256ull << 20;                                    // cuBLAS, the kernels' code, a token's graph
         d.work_bytes = std::max(work_bytes(g, ctx, tp), kReserve - d.scratch_bytes);
-        // (a card that cannot hold them all reads the others from RAM, and the RAM then holds every one)
-        for (const auto& f : cfg.topology.devices)
-            if (tp == 1 && f.id == 0 && f.vram_bytes && f.vram_bytes < g.dense_bytes + g.expert_bytes + d.work_bytes +
-                                                                        d.scratch_bytes + host_keep(s, 0, ctx, cfg.parallel))
-                d.host_bytes = g.expert_bytes + (uint64_t) (c.n_layer * c.E) * 4096;   // (each in whole pages)
         p.devices.push_back(d);
     }
     if (why.empty()) p.logits_dev = 0;
+    if (why.empty() && tp == 1) {   // (a card that cannot hold them all reads the others from RAM, which then holds every one)
+        p.expert_ram_bytes = g.expert_bytes + (uint64_t) (c.n_layer * c.E) * 4096;   // (each in whole pages)
+        p.expert_ram_whole = true;
+    }
     s.placement = p;
     return s;
 }

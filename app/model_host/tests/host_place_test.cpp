@@ -110,9 +110,10 @@ void nemochonk_cases() {
             CHECK(p.dev == (p.tiers == sm::Tier::host ? -1 : 0), "nemochonk one card: %s on card %d", p.name.c_str(), p.dev);
     }
 
-    // SAGUARO_NC_EXPERT_TIER: the shared RAM store and read cache are in the report only when it is on
+    // the experts' RAM is in the report always (its own copies or the shared store); the read cache with the switch
     if (one.placement) {
-        CHECK(!one.placement->expert_ram_bytes && !one.placement->expert_file_bytes, "nemochonk: no shared store by default");
+        CHECK(one.placement->expert_ram_bytes >= (uint64_t) one.placement->devices[0].cache_slots * 4096 &&
+                  !one.placement->expert_file_bytes, "nemochonk: its own copies reported, no read cache");
 #if defined(_WIN32)
         auto tier = [](const char* v) { _putenv_s("SAGUARO_NC_EXPERT_TIER", v); };
 #else
@@ -122,7 +123,7 @@ void nemochonk_cases() {
         const sm::ModelSpec on = nemochonk::model::describe(config(pack, {0}, *m));
         tier("");
         const sm::DevicePlace& c0 = one.placement->devices[0];
-        CHECK(on.placement && on.placement->expert_ram_bytes >= (uint64_t) c0.cache_slots * 4096 &&
+        CHECK(on.placement && on.placement->expert_ram_bytes == one.placement->expert_ram_bytes &&
                   on.placement->expert_file_bytes >= 4 * 4096 && on.placement->devices[0].work_bytes == c0.work_bytes,
               "nemochonk: the shared store and read cache reported");
     }
@@ -346,6 +347,27 @@ void expert_store_cases() {
     CHECK(mem::to_string(r).find("experts' RAM store") != std::string::npos &&
               mem::to_json(r).find("\"ram_asked_bytes\":10737418240,\"file_cache_bytes\":2147483648") != std::string::npos,
           "store: shown");
+    CHECK(app::chats_room(r) == r.host_capacity - 10 * G && app::chats_room(none) == none.host_capacity,
+          "store: the parked chats get the rest");
+    // the grant against the cards' real slots: none off the cards, none taken; a whole store: all or what there is
+    mem::ModelDemand d;
+    CHECK(app::card_demand(s, {0}, 1, 1, &d, 1024).empty(), "store: a demand");
+    mem::PlanResult g = r;
+    mem::grant_expert_ram(g, d, 40 * G);
+    CHECK(g.expert_ram == 0 && g.expert_ssd == 0 && app::chats_room(g) == g.host_capacity, "store: every expert on the cards, no RAM");
+    CHECK(mem::to_string(g).find("read cache") != std::string::npos, "store: the read cache is still shown");
+    mem::grant_expert_ram(g, d, 38 * G);
+    CHECK(g.expert_ram == 2 * G && g.expert_ssd == 0, "store: two off the cards, two in RAM");
+    d.expert_ram_whole = true, d.expert_ram_bytes = 41 * G;
+    mem::grant_expert_ram(g, d, 38 * G);
+    CHECK(g.expert_ram == 41 * G && g.expert_ssd == 0 && app::chats_room(g) == g.host_capacity - 41 * G, "whole store: all of them, once");
+    d.expert_ram_pinned = true;
+    g.host_pinned_capacity = g.kv_pinned + 5 * G;
+    mem::grant_expert_ram(g, d, 38 * G);
+    CHECK(g.expert_ram == 5 * G && g.expert_ssd == 2 * G, "pinned store: within the driver's limit");
+    g.host_capacity = 3 * G;
+    mem::grant_expert_ram(g, d, 38 * G);
+    CHECK(app::chats_room(g) >= 1, "no room left is not no limit");
     f.ram_bytes = 16 * G;   // 4 of reserve, 2 of read cache, 1 to park the conversation: 9 are left
     const mem::PlanResult t = plan();
     CHECK(t.valid && t.expert_ram >= 9 * G - (2 << 20) && t.expert_ram <= 9 * G, "store: what the conversations leave (%llu)",

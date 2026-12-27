@@ -157,10 +157,13 @@ struct Placement {
     uint64_t host_unit_bytes = 0;
     uint64_t host_unit_slot = 0;   // what one takes on the card while it stands there (ModelConfig::host_units_loaded)
     int64_t host_units = 0, host_units_max = 0;
-    // The routed experts no card holds, for a family that keeps them in runtime/experts' tiers (tier_need.hpp gives both
-    // figures). expert_ram_bytes: its RAM store at most; the plan grants what the conversations leave
-    // (ModelConfig::expert_ram_bytes). expert_file_bytes: the drive's read cache, in RAM for good. Both 0: no such tiers.
+    // The host RAM the family keeps routed experts in, the one place it is booked (never in DevicePlace::host_bytes).
+    // expert_ram_bytes: at most (every expert that may stand outside the cards); the plan grants none while every expert is
+    // on a card, else what the conversations leave (ModelConfig::expert_ram_bytes), and the parked chats get the room less
+    // that. expert_file_bytes: the drive's read cache, in RAM for good. Both 0: the family keeps none.
     uint64_t expert_ram_bytes = 0, expert_file_bytes = 0;
+    bool expert_ram_whole = false;    // its copies take the RAM of the experts on the cards too (whole layers, or the model)
+    bool expert_ram_pinned = false;   // it pins them (ROCm: within TTM's pages_limit)
 };
 
 // The model's identity (ARCH 3's ModelInfo).

@@ -26,7 +26,13 @@ Status Ik2Model::bind(const BindInput&) {
     if (tp_ == 1) {
         if (!cfg_.cache_slots.empty() && cfg_.cache_slots[0] >= 0 && s.placement && !s.placement->devices.empty())
             c.cache_gb = (double) cfg_.cache_slots[0] * (double) s.placement->devices[0].cache_slot_bytes / 1073741824.0;
-        c.experts = [this](std::vector<::ik2::host::HostLayer>& out, std::string& why) {
+        const uint64_t need = s.placement ? s.placement->expert_ram_bytes : 0;
+        c.experts = [this, need](std::vector<::ik2::host::HostLayer>& out, std::string& why) {
+            if (cfg_.expert_ram_bytes >= 0 && (uint64_t) cfg_.expert_ram_bytes < need) {   // (nothing here reads the drive)
+                why = "the experts past the card need " + std::to_string(need >> 20) + " MiB of RAM, the plan has " +
+                      std::to_string(cfg_.expert_ram_bytes >> 20) + " MiB for them";
+                return false;
+            }
             if (!experts_.open(cfg_.pack, geo_, why)) return false;
             out = experts_.layers();
             return true;

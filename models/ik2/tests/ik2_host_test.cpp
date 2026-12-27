@@ -133,12 +133,7 @@ int main() {
     const DevicePlace& d0 = s.placement->devices[0];
     expect(d0.weight_bytes == g.dense_bytes && d0.cache_slots == 4 * 3, "one card: the dense weights, the experts as a cache");
     expect((uint64_t) d0.cache_slots * d0.cache_slot_bytes >= g.expert_bytes && d0.host_bytes == 0, "the slots hold them all");
-    cfg.topology.devices.resize(1);
-    cfg.topology.devices[0].id = 0, cfg.topology.devices[0].vram_bytes = 1 << 20;
-    expect(f->describe(cfg).placement->devices[0].host_bytes >= g.expert_bytes, "a small card: the experts' RAM is in the plan");
-    cfg.topology.devices[0].vram_bytes = 1ull << 40;
-    expect(f->describe(cfg).placement->devices[0].host_bytes == 0, "a large one takes no RAM");
-    cfg.topology = {};
+    expect(s.placement->expert_ram_bytes == g.expert_bytes + 12 * 4096 && s.placement->expert_ram_whole, "the RAM they would take: all of them");
     expect(s.placement->logits_dev == 0 && s.caps.drafts.empty() && !s.caps.images && !s.caps.kv_host_tier, "nothing unfinished is declared");
     check_views(g, s, 1, 4096, 100);
 

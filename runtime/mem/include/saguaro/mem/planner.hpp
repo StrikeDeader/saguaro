@@ -117,6 +117,8 @@ struct ModelDemand {
     uint64_t overhead_device_bytes = 0; // named overheads per card (constants: activations + reserve today)
     uint64_t overhead_host_bytes = 0;   // named overheads on the host (the server and its buffers)
     uint64_t expert_ram_bytes = 0;      // a RAM store of the experts, at most (0: none is named, the rest counts as RAM)
+    bool expert_ram_whole = false;      // ... and it holds the experts on the cards too (else only what no card holds)
+    bool expert_ram_pinned = false;     // ... and it is pinned: within host_pinned_capacity
     uint64_t expert_file_bytes = 0;     // the drive's read cache of the experts: host RAM, taken like an overhead
     uint64_t vision_loan_bytes = 0;     // D-031: the tower's peak loan, counted inside the guarantee (0 until MEM-13)
     // A family's own placement (include/saguaro/model/model.hpp's Placement), one entry per card in
@@ -232,6 +234,23 @@ struct PlanResult {
                                              // SHARED (runs_shared).  The pin check arrives with
                                              // p3-memory-modes - nothing sets this in this tree yet
 };
+
+/// The grant of the demand's named RAM store (expert_ram_bytes), given the experts on the cards (`vram` bytes): none while
+/// the cards hold them all, else what the conversations' K/V leaves, room to park them all included. Whoever knows the
+/// cards' slots better (the host: whole slots, the stream stage) asks again with its own figure.
+inline void grant_expert_ram(PlanResult& r, const ModelDemand& demand, uint64_t vram) {
+    if (!demand.expert_ram_bytes) return;
+    uint64_t kv = r.kv_pinned;
+    for (const DeviceLine& dl : r.devices) kv += dl.guarantee;
+    uint64_t room = sub_sat(r.host_capacity, kv);
+    if (demand.expert_ram_pinned) room = std::min(room, sub_sat(r.host_pinned_capacity, r.kv_pinned));
+    const uint64_t out = sub_sat(demand.expert_bytes, vram);
+    const uint64_t want = !out ? 0 : demand.expert_ram_whole ? demand.expert_ram_bytes : std::min(out, demand.expert_ram_bytes);
+    r.expert_ram_asked = demand.expert_ram_bytes;
+    r.expert_ram = std::min(want, room);
+    // (a whole store cut short: in the worst case the part cut is all experts no card holds)
+    r.expert_ssd = demand.expert_ram_whole ? std::min(out, want - r.expert_ram) : out - r.expert_ram;
+}
 
 namespace planner_detail {
 
@@ -467,15 +486,9 @@ inline PlanResult core(const MachineFacts& facts, const ModelDemand& demand, con
     }
     const uint64_t pinned_left = sub_sat(r.host_pinned_capacity, r.kv_pinned);
     r.expert_ram = std::min(sub_sat(demand.expert_bytes, r.expert_vram), pinned_left);
-    if (demand.expert_ram_bytes) {   // a named store, pageable: what the conversations' K/V leaves, room to park them all included
-        uint64_t kv = r.kv_pinned;
-        for (const DeviceLine& dl : r.devices) kv += dl.guarantee;
-        r.expert_ram = std::min({sub_sat(demand.expert_bytes, r.expert_vram), demand.expert_ram_bytes,
-                                 sub_sat(r.host_capacity, kv)});
-        r.expert_ram_asked = demand.expert_ram_bytes;
-    }
     r.expert_file = demand.expert_file_bytes;
     r.expert_ssd = sub_sat(sub_sat(demand.expert_bytes, r.expert_vram), r.expert_ram);
+    grant_expert_ram(r, demand, r.expert_vram);
 
     // ---- the invalid detail: the largest deficit (CTX-3); the suggestions are plan()'s, one level up
     if (!r.valid) {
@@ -777,7 +790,7 @@ inline std::string to_string(const PlanResult& r) {
     s << "  weights must-stay    " << gib(r.weights_must) << "\n";
     s << "  experts              " << gib(r.expert_bytes) << "  ->  " << (r.unified ? "unified memory " : "VRAM ")
       << gib(r.expert_vram) << " / pinned RAM " << gib(r.expert_ram) << " / SSD " << gib(r.expert_ssd) << "\n";
-    if (r.expert_ram_asked || r.expert_file)
+    if (r.expert_file || (r.expert_ram_asked && r.expert_ram + r.expert_ssd > 0))
         s << "  experts' RAM store   " << gib(r.expert_ram) << " of " << gib(r.expert_ram_asked)
           << " asked for (gives way); read cache of the drive " << gib(r.expert_file) << "\n";
     s << "  overheads            " << gib(r.overheads) << "  (named constants until item 2 measures them)\n";
@@ -828,7 +841,7 @@ inline std::string to_json(const PlanResult& r) {
       << ",\"vision_loan_bytes\":" << r.vision_loan << "}"
       << ",\"experts\":{\"vram_bytes\":" << r.expert_vram << ",\"ram_bytes\":" << r.expert_ram
       << ",\"ssd_bytes\":" << r.expert_ssd;
-    if (r.expert_ram_asked || r.expert_file)
+    if (r.expert_file || (r.expert_ram_asked && r.expert_ram + r.expert_ssd > 0))
         s << ",\"ram_asked_bytes\":" << r.expert_ram_asked << ",\"file_cache_bytes\":" << r.expert_file;
     s << "}"
       << ",\"unified\":" << (r.unified ? "true" : "false") << ",\"unified_capacity_bytes\":" << r.unified_capacity

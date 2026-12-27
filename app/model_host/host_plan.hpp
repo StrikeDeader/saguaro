@@ -125,6 +125,8 @@ inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>
         }
     }
     d.expert_ram_bytes = pl.expert_ram_bytes;
+    d.expert_ram_whole = pl.expert_ram_whole;
+    d.expert_ram_pinned = pl.expert_ram_pinned;
     d.expert_file_bytes = pl.expert_file_bytes;
     const bool windowing = window > 0 && (ctx <= 0 || window < ctx);
     const uint64_t R = (uint64_t) std::max(1, rows);
@@ -387,6 +389,21 @@ inline CacheFit cache_fit(const model::ModelSpec& s, const std::vector<int>& dev
                      " short)";
     }
     return f;
+}
+
+// The bytes of the experts the cards hold with every conversation at the context (what the RAM store's grant is taken
+// against: an expert that gives way later is served from RAM too).
+inline uint64_t cards_experts(const CacheFit& f) {
+    uint64_t b = 0;
+    for (size_t i = 0; i < f.full.size(); ++i) b += (uint64_t) std::max<int64_t>(0, f.full[i]) * f.slot_bytes[i];
+    return b;
+}
+
+// The host RAM the conversations may take (parked chats and host tiers, F8): the host's room less what the experts were
+// granted. At least 1: 0 means no limit.
+inline uint64_t chats_room(const mem::PlanResult& r) {
+    const uint64_t experts = r.expert_ram_asked ? r.expert_ram : 0;
+    return r.host_capacity > experts ? r.host_capacity - experts : 1;
 }
 
 inline std::string cache_lines(const CacheFit& f, const std::vector<int>& devices) {

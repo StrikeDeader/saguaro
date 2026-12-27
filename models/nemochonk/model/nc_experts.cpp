@@ -401,6 +401,9 @@ void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
         std::memcpy(r.data(), L.map_up + (size_t) rest[i].e * L.up_e, L.up_e);
         std::memcpy(r.data() + L.up_e, L.map_down + (size_t) rest[i].e * L.down_e, L.down_e);
     }
+    if (!tier && o_.ram_bytes >= 0 && ram_bytes() > (uint64_t) o_.ram_bytes)   // (SAGUARO_NC_EXPERT_TIER keeps to it)
+        std::fprintf(stderr, "[nemochonk] the experts' RAM copies take %zu MiB, the plan has %llu MiB for them\n",
+                     ram_bytes() >> 20, (unsigned long long) o_.ram_bytes >> 20);
     if (fd_ >= 0) close_expert_file(fd_);
     fd_ = path.empty() ? -1 : open_expert_file(path);
     for (size_t li = 0; li < nl; ++li) publish((int) li);

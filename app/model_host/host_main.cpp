@@ -423,7 +423,9 @@ std::string spec_json(const sm::ModelSpec& s) {
               << p.devices[i].cache_stream_turns << "}";
         o << "]";
         if (p.expert_ram_bytes || p.expert_file_bytes)
-            o << ", \"expert_ram_bytes\": " << p.expert_ram_bytes << ", \"expert_file_bytes\": " << p.expert_file_bytes;
+            o << ", \"expert_ram_bytes\": " << p.expert_ram_bytes << ", \"expert_file_bytes\": " << p.expert_file_bytes
+              << ", \"expert_ram_whole\": " << (p.expert_ram_whole ? "true" : "false") << ", \"expert_ram_pinned\": "
+              << (p.expert_ram_pinned ? "true" : "false");
         o << ", \"notes\": [";
         for (size_t i = 0; i < p.notes.size(); ++i) o << (i ? ", " : "") << jstr(p.notes[i]);
         o << "]}";
@@ -523,6 +525,7 @@ HostPlan host_plan(const Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::P
         // load is sized past that, the floor checked at the full context
         const int64_t cells0 = a.cells > 0 ? a.cells : std::min<int64_t>(ctx, 4096);
         h.cache = cache_fit(spec, a.devices, h.plan, load_state_bytes(spec, a.devices, a.parallel, cells0));
+        if (h.cache.any) mem::grant_expert_ram(h.plan, d, cards_experts(h.cache));
         return h;
     }
     if (a.devices.size() != 1) {
@@ -914,9 +917,10 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
                          "pinned host %s\n", d.dev, d.numa, d.role.c_str(), gib(d.weight_bytes).c_str(),
                          gib(d.work_bytes).c_str(), gib(d.scratch_bytes).c_str(), gib(d.slack_bytes).c_str(),
                          gib(d.host_bytes).c_str());
-        if (mp.expert_ram_asked || mp.expert_file)
-            std::fprintf(stderr, "[host]   experts not on a card: RAM store %s of %s asked for, read cache of the drive %s\n",
-                         gib(mp.expert_ram).c_str(), gib(mp.expert_ram_asked).c_str(), gib(mp.expert_file).c_str());
+        if (mp.expert_file || (mp.expert_ram_asked && mp.expert_ram + mp.expert_ssd > 0))
+            std::fprintf(stderr, "[host]   experts not on a card: RAM store %s of %s asked for, read cache of the drive %s; "
+                         "%s of RAM stays for the conversations\n", gib(mp.expert_ram).c_str(), gib(mp.expert_ram_asked).c_str(),
+                         gib(mp.expert_file).c_str(), gib(chats_room(mp)).c_str());
         for (const std::string& n : pl.notes) std::fprintf(stderr, "[host]   note: %s\n", n.c_str());
     }
     if (hp.per_card && memory->device_backed()) {
@@ -985,8 +989,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     sc.part_dev = part_devices(spec, a.devices);
     if (memory->device_backed() && !memory->unified()) sc.card_floor = 128u << 20;
     // the conversations held in host RAM (parked + host tiers) within the plan's host room (F8)
-    if (hp.per_card && memory->device_backed() && mp.host_capacity > 0)
-        sc.keep_bytes = std::max<uint64_t>(1, mp.host_capacity - (mp.expert_ram_asked ? mp.expert_ram : 0));
+    if (hp.per_card && memory->device_backed() && mp.host_capacity > 0) sc.keep_bytes = chats_room(mp);
     if (const char* v = std::getenv("SAGUARO_HOST_RECENT_S"); v && v[0] == '1') {
         sc.recent_split = true;
         std::fprintf(stderr, "[host] SAGUARO_HOST_RECENT_S is on: a chat idle longer than %.0f s parks before "

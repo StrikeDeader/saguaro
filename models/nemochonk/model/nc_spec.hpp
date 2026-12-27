@@ -194,7 +194,8 @@ inline sm::Placement placement_report(const NcPlacement& pl, const NcCosts& c, c
         d.host_bytes += kc.pin;   // (the pinned ring: host RAM, booked whether or not the card streams - 27 MB)
         r.devices.push_back(d);
     }
-    if (expert_tier_on()) {   // every trunk expert at most; the plan grants what no card holds and the room allows
+    {   // the RAM tier: every trunk expert at most; the plan grants what no card holds and the room allows
+        // (SAGUARO_NC_EXPERT_TIER: in runtime/experts' store, within the grant; else this family's own copies, all of them)
         constexpr uint64_t page = saguaro::experts::kPage;
         uint64_t largest = 0;
         for (const NcBlockCost& b : c.blocks) {
@@ -203,7 +204,7 @@ inline sm::Placement placement_report(const NcPlacement& pl, const NcCosts& c, c
             r.expert_ram_bytes += one * (uint64_t) b.n_experts;
             largest = std::max(largest, one);
         }
-        r.expert_file_bytes = largest * (uint64_t) expert_file_slots();
+        if (expert_tier_on()) r.expert_file_bytes = largest * (uint64_t) expert_file_slots();
     }
     r.logits_dev = pl.head_dev();
     r.notes = pl.notes;
