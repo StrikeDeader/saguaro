@@ -13,6 +13,9 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 ### Saguaro 1.4.3 (unreleased)
 
+- Ling: a prompt that lent a layer's expert slots now keeps a slot out of use when the expert's drive read fails, and
+  the request ends with the error; the next request reads the expert again. Before, the slot stayed entered as the
+  expert over the prompt's own rows and later answers could be wrong, said nowhere.
 - Ling: when a recorded decode step fails to capture, the step now runs once directly and recorded steps stay off for
   the run. Before, the stranded capture could make the next step fail too.
 - AMD (HIP): RAM given back to the system now stays given back. Before, a released range could be taken again on

@@ -520,6 +520,7 @@ private:
         Layer* l = nullptr;
         std::vector<int> owners;
         int sl_first = 0;
+        int il = -1;
     };
 
     // --parallel (L9): the host-side part of a parked conversation's state (the device parts are its own KDA
