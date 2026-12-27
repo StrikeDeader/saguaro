@@ -19,6 +19,9 @@
 //      only reference, a failed write drains ok=false (saguaro/program/bg_writer.hpp)
 //  15. evict-skip-saved's decision at the restore folder: the point's path is its identity (model key mixed
 //      with the tokens and the pictures' hashes), save_restore_file writes exactly it (ling_restore.hpp)
+//  16. the restore of lent expert slots (ling_slot_restore.hpp): a fake file whose read fails once leaves
+//      its slot free and says so - the old mark-before-read bookkeeping would leave it resident over the
+//      prompt's rows (PLAN-ling-prompt-slot-143)
 #include "ling_conv_pick.hpp"
 #include "ling_dense.hpp"
 #include "ling_drafting.hpp"
@@ -26,6 +29,7 @@
 #include "ling_kv_reuse.hpp"
 #include "ling_moe_plan.hpp"
 #include "ling_restore.hpp"
+#include "ling_slot_restore.hpp"
 #include "ling_serve_wire.hpp"
 #include "ling_sys.hpp"
 
@@ -1403,6 +1407,97 @@ static void test_restore_point_saved_decision() {
     std::printf("PASS test_restore_point_saved_decision\n");
 }
 
+// 16. the restore of lent expert slots (ling_slot_restore.hpp, PLAN-ling-prompt-slot-143): a fake
+//     file whose read fails once leaves its slot free - the expert the next request reads again -
+//     and the restore says so, while the old mark-before-read bookkeeping would leave the slot
+//     resident over the prompt's bytes and compute with them
+static void test_slot_restore_fake_file() {
+    constexpr int NE = 4, NRES = 3, BLOB = 16, FROM = 1;   // slot 0 sits below the lent run (FROM)
+    // the fake file: expert e's bytes are e+1 everywhere; the fake slots hold the prompt's rows (0xAA)
+    std::vector<uint8_t> file((size_t) NE * BLOB, 0);
+    for (int e = 0; e < NE; ++e) std::fill(file.begin() + (size_t) e * BLOB, file.begin() + (size_t) (e + 1) * BLOB, (uint8_t) (e + 1));
+    std::vector<uint8_t> vram((size_t) NRES * BLOB, 0xAA);
+    std::vector<int> owner = {0, 1, 2};                       // what each slot held before the lend
+    std::vector<int> slot(NE, -1), out_owner(NRES, -1);       // the maps the restore decides
+    slot[0] = 0;                                               // slot 0 was resident before and is not lent
+    out_owner[0] = 0;
+    int fail_left = 1;                                         // (the fake file fails once)
+    int put_failed = 0, reads = 0;
+    auto read = [&](int, int) {
+        ++reads;
+        if (fail_left > 0) {
+            --fail_left;
+            return false;
+        }
+        return true;
+    };
+    auto put = [&](int sl, int e) {
+        if (e == 1) ++put_failed;
+        std::memcpy(vram.data() + (size_t) sl * BLOB, file.data() + (size_t) e * BLOB, BLOB);
+    };
+
+    // run 1: the read of expert 1 (the first read the run issues, slot 1) fails once
+    const ling::slot_restore::Result r1 = ling::slot_restore::restore(NRES, FROM, owner, slot, out_owner, read, put);
+    EXPECT(r1.failed == 1, "the failed read is reported (got %d)", r1.failed);
+    EXPECT(r1.first_sl == 1 && r1.first_e == 1, "the failure names its slot and expert (got %d/%d)", r1.first_sl,
+           r1.first_e);
+    EXPECT(slot[1] == -1, "a failed read leaves the slot free (got %d)", slot[1]);
+    EXPECT(out_owner[1] == -1, "the failed slot's owner is cleared (got %d)", out_owner[1]);
+    EXPECT(slot[2] == 2 && out_owner[2] == 2, "the slots after the failure are still decided (got %d/%d)", slot[2],
+           out_owner[2]);
+    EXPECT(slot[0] == 0 && out_owner[0] == 0, "the slot below the lent run is untouched (got %d/%d)", slot[0],
+           out_owner[0]);
+    EXPECT(reads == 2, "every lent slot was read (got %d)", reads);
+    EXPECT(put_failed == 0, "nothing is copied for the failed read (got %d)", put_failed);
+    bool still_prompt = true;
+    for (int i = 0; i < BLOB; ++i) still_prompt = still_prompt && vram[(size_t) 1 * BLOB + i] == 0xAA;
+    EXPECT(still_prompt, "the failed slot still holds the prompt's rows - the old rule would compute with them");
+
+    // the old bookkeeping, on the same fake: the slot entered as resident before the read, so the
+    // failed read leaves it resident over the prompt's bytes (the defect PLAN-ling-prompt-slot-143 fixes)
+    std::vector<int> old_slot(NE, -1), old_owner(NRES, -1);
+    old_slot[0] = 0;
+    old_owner[0] = 0;
+    int fail2 = 1;
+    auto old_read = [&](int, int) { return fail2-- <= 0; };   // (the first read fails, as in run 1)
+    auto old_put = [&](int sl, int e) {
+        std::memcpy(vram.data() + (size_t) sl * BLOB, file.data() + (size_t) e * BLOB, BLOB);
+    };
+    for (int sl = FROM; sl < NRES; ++sl) {   // (mark first, read after: the released code's order)
+        const int e = owner[(size_t) sl];
+        old_slot[(size_t) e] = sl;
+        old_owner[(size_t) sl] = e;
+        if (!old_read(sl, e)) continue;
+        old_put(sl, e);
+    }
+    EXPECT(old_slot[1] == 1, "the old rule leaves the failed slot resident - the defect the fix removes");
+    EXPECT(old_slot[1] != slot[1], "the fixed rule differs from the old one exactly where the read failed");
+
+    // run 2: the next request reads the expert again - the same restore on a healthy file decides all
+    vram.assign((size_t) NRES * BLOB, 0xAA);
+    slot.assign(NE, -1);
+    out_owner.assign(NRES, -1);
+    slot[0] = 0;
+    out_owner[0] = 0;
+    const ling::slot_restore::Result r2 = ling::slot_restore::restore(NRES, FROM, owner, slot, out_owner, read, put);
+    EXPECT(r2.failed == 0, "the re-read decides every slot (got %d)", r2.failed);
+    EXPECT(slot[1] == 1 && out_owner[1] == 1 && slot[2] == 2 && out_owner[2] == 2, "the re-read's maps");
+    EXPECT(vram[(size_t) 1 * BLOB] == 2, "the re-read put the expert's bytes into the slot");
+
+    // an owner the lend never touched (-1) is skipped, never read, never marked
+    std::vector<int> sp = {0, -1, 2};
+    std::vector<int> s2(NE, -1), o2(NRES, -1);
+    int reads2 = 0;
+    const ling::slot_restore::Result r3 =
+        ling::slot_restore::restore(NRES, 0, sp, s2, o2, [&](int, int) { ++reads2; return true; },
+                                    [&](int, int) {});
+    EXPECT(r3.failed == 0 && reads2 == 2, "the -1 owner is skipped (reads %d)", reads2);
+    EXPECT(s2[1] == -1 && o2[1] == -1, "the skipped slot stays free");
+
+    std::printf("PASS test_slot_restore_fake_file (a fake file that fails once; NE=%d NRES=%d FROM=%d)\n", NE, NRES,
+                FROM);
+}
+
 int main() {
     test_expert_slot_order_regression();
     test_restore_validation_and_model_keys();
@@ -1426,6 +1521,7 @@ int main() {
     test_numa_helpers();
     test_direct_reader();
     test_os_layer();
+    test_slot_restore_fake_file();
     if (g_fail != 0) {
         std::fprintf(stderr, "ling_unit_test: %d failure(s)\n", g_fail);
         return 1;
