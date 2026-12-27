@@ -114,7 +114,7 @@ strata::core::ExpertSource* ExpertHost::open(const std::vector<std::pair<int32_t
     return shared_.get();
 }
 
-void ExpertHost::after_load(const std::function<int64_t(size_t)>& loan_first) {
+void ExpertHost::after_load(const std::function<int64_t(size_t)>& loan_first, std::function<int64_t(const strata::core::ExpertCache*)> loan_now) {
     cards_.clear();
     if (!st_.host_vmm) return trim_ram();
     const size_t n = 1 + st_.stages.size();
@@ -161,7 +161,7 @@ void ExpertHost::after_load(const std::function<int64_t(size_t)>& loan_first) {
         pl.residency_uploaded = [this, p] { return upload(*p); };
         pl.synced = [] { return strata::core::device_sync() == cudaSuccess; };
         pl.blob_bytes = [](int64_t l) { return (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l); };
-        pl.loan_lo = [p] { return p->top; };   // (a hotter expert never moves into the slots a read borrows)
+        pl.loan_lo = [p, loan_now] { return loan_now ? loan_now(p->cache) : p->top; };   // (a hotter expert never moves into a loan)
         c->ev = std::make_unique<strata::program::ExpertVramEvictable>(*c->cache, c->dev, 0, st_.g->n_expert, c->lb, c->le, &st_.host_res,
                                                                        &st_.drive->d.usage, &c->prof, std::move(pl), &c->lo, &c->top,
                                                                        "host CUDA" + std::to_string(c->dev));

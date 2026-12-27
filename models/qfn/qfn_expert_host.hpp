@@ -29,8 +29,9 @@ public:
     // Before QfnEngine::load(): the experts' source is the shared store and the caches can give way.
     // SAGUARO_QFN_SHARED_EXPERTS=0: the engine's own RAM arena; SAGUARO_QFN_GIVE_WAY=0: the caches keep their size.
     void before_load(const ExpertPlan& plan);
-    // After the prompt path is laid out: `loan_first(stage)`, the first slot its loan may take (-1: none).
-    void after_load(const std::function<int64_t(size_t)>& loan_first);
+    // After the prompt path is laid out: `loan_first(stage)`, the first slot its loan may take (-1: none);
+    // `loan_now(cache)`, the first slot the loan as it is laid out now takes (asked at every give).
+    void after_load(const std::function<int64_t(size_t)>& loan_first, std::function<int64_t(const strata::core::ExpertCache*)> loan_now);
 
     SharedExperts* shared() { return shared_.get(); }
     int64_t loan_floor(const strata::core::ExpertCache* c) const;   // the lowest slot a prompt loan may reach into

@@ -609,7 +609,13 @@ private:
         };
         r.stop = stop_;
         if (!r.init(err)) return false;
-        experts_->after_load([&r](size_t k) { return k < r.prompt.pf_parts.size() ? (int64_t) r.prompt.pf_parts[k].first : -1; });
+        experts_->after_load([&r](size_t k) { return k < r.prompt.pf_parts.size() ? (int64_t) r.prompt.pf_parts[k].first : -1; },
+                             [&r](const strata::core::ExpertCache* c) {   // (generate.cpp's guard_loans)
+                                 int64_t lo = c->slots();
+                                 for (const auto& p : r.prompt.pf_parts)
+                                     if (p.cache == c && p.first_now >= 0) lo = std::min<int64_t>(lo, p.first_now);
+                                 return lo;
+                             });
         if (st.host_vmm) r.prompt.loan_floor = [this](const strata::core::ExpertCache* c) { return experts_->loan_floor(c); };
         return true;
     }
