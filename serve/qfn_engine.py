@@ -2443,7 +2443,14 @@ class StrataEngine:
         """`BDONE <slot> <produced> <finish> <ms> [<hits> <lookups> <drafts accepted> <drafts offered>]` into this
         request's figures (the last four: the slot's own, engine 0.1.50+; an older engine's line has only the five)."""
         parsed = parse_bdone_line(" ".join(f))
-        if parsed is not None and isinstance(self.last, dict):
+        if parsed is None:
+            # (glimmer-video-bounds-144 item 3: the engine prints its BDONE with fixed printf forms, so a broken
+            #  one is corruption in the line stream: the request keeps the admission's figures - failing a fully
+            #  answered request over a broken figures line would be worse, and the nonfinite end is read from the
+            #  line's own word, not the parse - but the drop is said in the log, not silent)
+            print(f"[saguaro] a malformed BDONE line was ignored: {' '.join(f)!r}", flush=True)
+            return
+        if isinstance(self.last, dict):
             self.last = {**self.last, "finish": parsed["finish"], "decode_ms": parsed["decode_ms"],
                          "generated": parsed["generated"] if parsed["generated"] is not None
                          else self.last.get("generated")}
