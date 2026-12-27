@@ -52,6 +52,14 @@ class PatchTok(ByteTokenizer):
     special_ids = {"eos": 256 + 1}
 
 
+class VideoTok(ByteTokenizer):
+    """The video marker only - a third-party pack that names <|video|> but not <|patch|>: a video-only
+    request needs no picture marker, and must not be refused by it (glimmer-video-bounds-144 item 2)."""
+    SPECIALS = ByteTokenizer.SPECIALS + ["<|video|>"]
+    special_tokens = {s: 256 + k for k, s in enumerate(SPECIALS)}
+    special_ids = {"eos": 256 + 1}
+
+
 def make_video(seconds: int = 2, size: str = "640x480") -> bytes:
     """A small solid-colour MP4 (the tests' video): ffmpeg makes it, or the test skips."""
     if not shutil.which("ffmpeg"):
@@ -376,6 +384,17 @@ class ExpandIdsVideoTest(unittest.TestCase):
         vmark = tok.special_tokens["<|video|>"]
         with self.assertRaises(ValueError):
             glimmer.expand_ids(self.svc(tok), [vmark], [], [[]])
+
+    def test_a_video_only_request_needs_no_picture_marker(self):
+        # (glimmer-video-bounds-144 item 2: the image marker is required only when a picture is prepared -
+        #  the template writes <|patch|> only for image parts and user text's are escaped, so a video-only
+        #  request carries none, and a pack that names <|video|> but not <|patch|> serves it instead of
+        #  being refused a request it could answer)
+        tok = VideoTok()
+        vmark = tok.special_tokens["<|video|>"]
+        out, starts = glimmer.expand_ids(self.svc(tok), [1, vmark, 2], [], [[frame(), frame()]])
+        self.assertEqual(out, [1] + [vmark] * (2 * 256) + [2])
+        self.assertEqual(starts, [1, 1 + 256])
 
 
 class PrepareBranchVideoTest(unittest.TestCase):

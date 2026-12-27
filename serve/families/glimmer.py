@@ -285,16 +285,19 @@ def expand_ids(svc, ids: list[int], pics: list[Picture],
     The markers are the vocabulary's media tokens: the template writes <|patch|> / <|video|> and the pack's
     tokenizer names them special (encode(parse_special=True) answers one token each).  A tokenizer that does
     not name one cannot place the rows, and the request is refused by name (never silently dropped - CTX-8).
-    Markers the prompt does not carry, or more markers than pictures or videos: the legacy path's wording
-    ("the prompt and its images / videos do not match")."""
-    mark_ids = svc.tok.encode(IMAGE_MARK, parse_special=True)
-    if len(mark_ids) != 1:
-        raise ValueError("the pack's tokenizer does not name the template's picture marker (" + IMAGE_MARK +
-                         ") as one token, so the pictures' rows cannot be placed")
-    mark = mark_ids[0]
-    # (the video marker is named only when a video is prepared: a picture-only request neither needs it nor
-    # should a tokenizer that does not name it refuse it - the template writes <|video|> only for video
-    # parts, and user text's are escaped, so a request without videos carries no video marker)
+    Each marker is named only when its kind is prepared (glimmer-video-bounds-144 item 2: a picture-only
+    request neither needs the video marker nor is refused by a tokenizer that does not name it, and a
+    video-only request neither needs the picture marker nor is refused by one that does not - the template
+    writes each marker only for its own parts, and user text's are escaped, so a request without a kind
+    carries no marker of it).  Markers the prompt does not carry, or more markers than pictures or videos:
+    the legacy path's wording ("the prompt and its images / videos do not match")."""
+    mark = None
+    if pics:
+        mark_ids = svc.tok.encode(IMAGE_MARK, parse_special=True)
+        if len(mark_ids) != 1:
+            raise ValueError("the pack's tokenizer does not name the template's picture marker (" + IMAGE_MARK +
+                             ") as one token, so the pictures' rows cannot be placed")
+        mark = mark_ids[0]
     vmark = None
     if vframes:
         vmark_ids = svc.tok.encode(VIDEO_MARK, parse_special=True)
@@ -307,7 +310,7 @@ def expand_ids(svc, ids: list[int], pics: list[Picture],
     starts_vid: list[int] = []
     k = j = 0
     for t in ids:
-        if t == mark:
+        if mark is not None and t == mark:
             if k >= len(pics):
                 # (a marker the request carries no picture for: the mm3 expand's rule - refused, never sent
                 #  as an unplaced image token)
