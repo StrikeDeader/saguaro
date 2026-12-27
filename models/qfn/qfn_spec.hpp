@@ -164,29 +164,34 @@ inline int64_t answer_reserve_cells(std::string_view family) {
 //                read_file refused it - qfn_store_test's G4 round trip caught it; metal_state.hpp's window
 //                figure carries no run structure either.  Declared here; the drafter's registration
 //                through Model::drafter() is MU-6's.
-inline std::vector<sm::StatePart> state_parts(const Geometry& geo) {
+//
+// Under a layer split (`cuts`: the first layer of each later stage, `devices`: a card a stage) the parts stand once a
+// stage with its layers' share, on its card; ple_hist on the stage that runs the PLE layer, mtp_kv with the drafter on
+// the last stage's card.
+inline std::vector<sm::StatePart> state_parts(const Geometry& geo, const std::vector<int64_t>& cuts = {},
+                                              const std::vector<int>& devices = {}) {
     using SP = sm::StatePart;
     const strata::core::ModelGeometry& g = geo.g;
-    const int64_t n_qsa = g.n_qsa_layers();
-    const int64_t n_gdn = g.n_gdn_layers();
+    const int64_t interval = std::max<int64_t>(g.qsa_interval, 1);
 
     // the per-cell figures, one QSA layer's worth (the session's own; cited at each part above)
     const uint64_t kv_q8_layer = 2ull * (uint64_t) g.n_head_kv * (uint64_t) g.head_dim;          // K + V int8
     const uint64_t kv_scale_layer = 2ull * (uint64_t) g.n_head_kv * ((uint64_t) g.head_dim / 64) * 2ull;  // FP16 per 64
     const uint64_t pooled_layer = (uint64_t) g.idx_key_dim * 4 / (uint64_t) g.idx_block;          // fp32 keys (default)
-    const uint64_t kv_q8_cell = (uint64_t) n_qsa * kv_q8_layer;
-    const uint64_t kv_scale_cell = (uint64_t) n_qsa * kv_scale_layer;
-    const uint64_t pooled_cell = (uint64_t) n_qsa * pooled_layer;
+    const uint64_t cell_layer = kv_q8_layer + kv_scale_layer + pooled_layer;
 
     std::vector<SP> out;
+    int64_t lb = 0, le = g.n_layers;
+    int dev = sm::kAnyDevice;
     auto per_cell = [&](const char* name, uint64_t bytes_per_cell, int blocks) {
         SP p;
         p.name = name;
         p.tiers = sm::Tier::both;   // QFN's KV streaming: the window on the card, the rest in the host tier
         p.bytes_per_cell = bytes_per_cell;
         p.fixed_bytes = 0;
-        p.layers = sm::LayerRange{0, (int) g.n_layers};
+        p.layers = sm::LayerRange{(int) lb, (int) le};
         p.blocks = blocks;
+        p.dev = dev;
         out.push_back(p);
     };
     auto fixed = [&](const char* name, uint64_t bytes) {
@@ -195,27 +200,43 @@ inline std::vector<sm::StatePart> state_parts(const Geometry& geo) {
         p.tiers = sm::Tier::vram;
         p.bytes_per_cell = 0;
         p.fixed_bytes = bytes;
-        p.layers = sm::LayerRange{};
+        p.layers = cuts.empty() ? sm::LayerRange{} : sm::LayerRange{(int) lb, (int) le};
+        p.dev = dev;
         out.push_back(p);
     };
 
-    per_cell("kv_q8", kv_q8_cell, (int) (2 * n_qsa));        // one run per (QSA layer, K/V side)
-    per_cell("kv_scale", kv_scale_cell, (int) (2 * n_qsa));  // as kv_q8's
-    per_cell("pooled", pooled_cell, (int) n_qsa);            // one run per QSA layer (its pooled rows)
-    fixed("gdn", (uint64_t) n_gdn * (uint64_t) g.ssm_state_size * (uint64_t) g.ssm_v_heads *
-                     (uint64_t) g.ssm_state_size * 4);
-    fixed("conv_hist",
-          (uint64_t) n_gdn * (uint64_t) g.ssm_conv_channels * (uint64_t) (g.ssm_d_conv - 1) * 4);
-    fixed("ple_hist", 4ull * (uint64_t) g.hc * (uint64_t) g.n_embd * 9);   // NG_HIST = 9 rows
-    fixed("indexer_tail", (uint64_t) n_qsa *
-                              ((uint64_t) (g.idx_block - 1) * (uint64_t) g.idx_key_dim * 4 +
-                               (uint64_t) g.idx_key_dim * 4));
+    for (size_t st = 0; st <= cuts.size(); ++st) {
+        lb = st == 0 ? 0 : cuts[st - 1];
+        le = st < cuts.size() ? cuts[st] : g.n_layers;
+        if (!cuts.empty()) dev = devices.at(st);
+        const int64_t n_qsa = le / interval - lb / interval;   // (session.cpp's session_bytes)
+        const int64_t n_gdn = le - lb - n_qsa;
+        const bool all = cuts.empty();   // (one card: every part stands, a zero one too)
+        if (all || n_qsa > 0) {
+            per_cell("kv_q8", (uint64_t) n_qsa * kv_q8_layer, (int) (2 * n_qsa));        // one run per (QSA layer, K/V side)
+            per_cell("kv_scale", (uint64_t) n_qsa * kv_scale_layer, (int) (2 * n_qsa));  // as kv_q8's
+            per_cell("pooled", (uint64_t) n_qsa * pooled_layer, (int) n_qsa);            // one run per QSA layer (its pooled rows)
+        }
+        if (all || n_gdn > 0) {
+            fixed("gdn", (uint64_t) n_gdn * (uint64_t) g.ssm_state_size * (uint64_t) g.ssm_v_heads *
+                             (uint64_t) g.ssm_state_size * 4);
+            fixed("conv_hist",
+                  (uint64_t) n_gdn * (uint64_t) g.ssm_conv_channels * (uint64_t) (g.ssm_d_conv - 1) * 4);
+        }
+        if (all || (g.ple_layer >= lb && g.ple_layer < le))
+            fixed("ple_hist", 4ull * (uint64_t) g.hc * (uint64_t) g.n_embd * 9);   // NG_HIST = 9 rows
+        if (all || n_qsa > 0)
+            fixed("indexer_tail", (uint64_t) n_qsa *
+                                      ((uint64_t) (g.idx_block - 1) * (uint64_t) g.idx_key_dim * 4 +
+                                       (uint64_t) g.idx_key_dim * 4));
+    }
     // mtp_kv: the kv parts' combined bytes a cell, one set per drafting conversation (the design's order
     // keeps it last; one position-major run a cell - the unequal K/V/scale/pooled runs cannot be equal runs)
     SP mtp;
     mtp.name = "mtp_kv";
     mtp.tiers = sm::Tier::both;
-    mtp.bytes_per_cell = kv_q8_cell + kv_scale_cell + pooled_cell;
+    mtp.bytes_per_cell = (uint64_t) g.n_qsa_layers() * cell_layer;
+    mtp.dev = dev;
     mtp.fixed_bytes = 0;
     mtp.layers = sm::LayerRange{0, (int) g.n_layers};
     mtp.blocks = 1;   // one position-major run a cell (the StatePart default; see the part's note above)
@@ -289,23 +310,38 @@ inline sm::ModelSpec describe(const Geometry& geo) {
     return s;
 }
 
+// The dense bytes a card's share is made of: per trunk layer, the embedding, the head.
+struct LayerBytes {
+    std::vector<uint64_t> dense;
+    uint64_t embd = 0, head = 0;
+};
+
 /// The weights' bytes, from the tensor tables of every shard.  must: the trunk's dense tensors ("dense"), the head and
 /// the embedding ("head"), the in-file MTP layers ("drafter").  The experts: one group a layer (the
 /// plan sums n x bytes_per_expert over the groups).  The per-layer embedding table is in neither (the engine reads it from RAM or the file); its bytes are returned.
-inline uint64_t size_weights(const strata::GgufModel& m, const Geometry& geo, sm::ModelSpec& s) {
+inline uint64_t size_weights(const strata::GgufModel& m, const Geometry& geo, sm::ModelSpec& s, LayerBytes* lay = nullptr) {
     const strata::core::ModelGeometry& g = geo.g;
     const int64_t n = g.n_layers;
     uint64_t dense = 0, head = 0, drafter = 0, table = 0;
     std::vector<uint64_t> layer((size_t) n, 0);
     std::vector<std::string> quant((size_t) n);
+    if (lay != nullptr) lay->dense.assign((size_t) n, 0);
     for (size_t i = 0; i < m.size(); ++i)
         for (const strata::TensorInfo& t : m.shard(i).tensors()) {
             const uint64_t b = strata::tensor_payload_bytes(t);
             if (t.name.rfind("per_layer_token_embd", 0) == 0) { table += b; continue; }
-            if (t.name.rfind("blk.", 0) != 0) { head += b; continue; }
+            if (t.name.rfind("blk.", 0) != 0) {
+                head += b;
+                if (lay != nullptr) (t.name.rfind("token_embd", 0) == 0 ? lay->embd : lay->head) += b;
+                continue;
+            }
             const int64_t l = std::atoll(t.name.c_str() + 4);
             if (l >= n) { drafter += b; continue; }
-            if (t.name.find("_exps.") == std::string::npos) { dense += b; continue; }
+            if (t.name.find("_exps.") == std::string::npos) {
+                dense += b;
+                if (lay != nullptr) lay->dense[(size_t) l] += b;
+                continue;
+            }
             layer[(size_t) l] += b;
             std::string& q = quant[(size_t) l];
             if (q.find(t.type_name()) == std::string::npos) q += (q.empty() ? "" : "+") + std::string(t.type_name());
@@ -328,6 +364,64 @@ inline uint64_t size_weights(const strata::GgufModel& m, const Geometry& geo, sm
     return table;
 }
 
+/// The split's cuts for the config's cards: --layout "11,22,33" (the first layer of each later card, the engine's
+/// --layer-split), else the layers by the cards' memory.  False: the text is no split of this model over these cards.
+inline bool split_cuts(const sm::ModelConfig& cfg, int64_t n_layers, std::vector<int64_t>& cuts, std::string& err) {
+    const size_t n = cfg.devices.size();
+    cuts.clear();
+    if (n < 2) return true;
+    if (!cfg.layout.empty() && cfg.layout != "auto" && cfg.layout != "layer-split") {
+        size_t a = 0;
+        bool ok = true;
+        while (ok && a <= cfg.layout.size()) {
+            const size_t b = std::min(cfg.layout.find(',', a), cfg.layout.size());
+            const std::string t = cfg.layout.substr(a, b - a);
+            ok = !t.empty() && t.size() < 9 && t.find_first_not_of("0123456789") == std::string::npos;
+            if (ok) cuts.push_back(std::atoll(t.c_str()));
+            a = b + 1;
+        }
+        ok = ok && cuts.size() == n - 1;
+        for (size_t i = 0; ok && i < cuts.size(); ++i) ok = cuts[i] >= 2 && cuts[i] < n_layers && (i == 0 || cuts[i] > cuts[i - 1]);
+        if (!ok)
+            err = "the layout \"" + cfg.layout + "\" is no layer split over " + std::to_string(n) +
+                  " cards: the first layer of each later card, rising from 2, below " + std::to_string(n_layers);
+        return ok;
+    }
+    double total = 0, at = 0;
+    std::vector<double> room(n, 1.0);
+    if (cfg.topology.devices.size() == n)
+        for (size_t i = 0; i < n; ++i) room[i] = std::max(1.0, (double) cfg.topology.devices[i].vram_bytes);
+    for (const double r : room) total += r;
+    for (size_t i = 0; i + 1 < n; ++i) {
+        at += room[i];
+        const int64_t lo = i == 0 ? 2 : cuts[i - 1] + 1;
+        cuts.push_back(std::clamp<int64_t>((int64_t) ((double) n_layers * at / total + 0.5), lo, n_layers - (int64_t) (n - 1 - i)));
+    }
+    return true;
+}
+
+/// The cards' shares of a layer split: the dense weights, the embedding on the first card, the head on the last.  The
+/// engine sizes its windows and its expert cache into what each card has left.
+inline sm::Placement place_split(const sm::ModelConfig& cfg, const Geometry& geo, const std::vector<int64_t>& cuts,
+                                 const LayerBytes& lay) {
+    sm::Placement p;
+    p.layout = "layer-split";
+    p.logits_dev = cfg.devices.back();
+    for (size_t st = 0; st <= cuts.size(); ++st) {
+        sm::DevicePlace d;
+        d.dev = cfg.devices[st];
+        if (cfg.topology.devices.size() == cfg.devices.size()) d.numa = cfg.topology.devices[st].numa_node;
+        d.layers = {(int) (st == 0 ? 0 : cuts[st - 1]), (int) (st < cuts.size() ? cuts[st] : geo.g.n_layers)};
+        d.role = "stage " + std::to_string(st + 1) + " layers " + std::to_string(d.layers.begin) + "-" + std::to_string(d.layers.end - 1);
+        for (int l = d.layers.begin; l < d.layers.end && (size_t) l < lay.dense.size(); ++l) d.weight_bytes += lay.dense[(size_t) l];
+        if (st == 0) d.weight_bytes += lay.embd;
+        if (st == cuts.size()) d.weight_bytes += lay.head;
+        p.devices.push_back(d);
+    }
+    p.notes.push_back("the engine sizes its windows and its expert cache into what each card has left");
+    return p;
+}
+
 /// describe() over a config: the pack's geometry read, the spec declared; the empty spec on a pack that
 /// will not read (ARCH 3: describe() is total). cfg.drafter false drops the drafter's part and the
 /// drafts cap (Glimmer's pattern: the parts are in the layout either way - DRAFT-3 - the request offers
@@ -341,13 +435,19 @@ inline sm::ModelSpec describe_config(const sm::ModelConfig& cfg) {
         return empty_spec();
     }
     sm::ModelSpec s = describe(geo);
+    LayerBytes lay;
     try {
-        (void) size_weights(strata::GgufModel::open(cfg.pack), geo, s);
+        (void) size_weights(strata::GgufModel::open(cfg.pack), geo, s, &lay);
     } catch (const std::exception&) {   // a shard is missing: declared unsized, the load names it
     }
-    if (!cfg.drafter && s.state.size() > 7) {
+    std::vector<int64_t> cuts;
+    if (std::string why; cfg.devices.size() > 1 && split_cuts(cfg, geo.g.n_layers, cuts, why)) {   // (bind() names `why`)
+        s.placement = place_split(cfg, geo, cuts, lay);
+        s.state = state_parts(geo, cuts, cfg.devices);
+    }
+    if (!cfg.drafter && !s.state.empty() && s.state.back().name == "mtp_kv") {
         s.caps.drafts.clear();
-        s.state.resize(7);   // the eight parts minus mtp_kv (the design's order keeps it last)
+        s.state.pop_back();   // (the design's order keeps it last)
     }
     return s;
 }
