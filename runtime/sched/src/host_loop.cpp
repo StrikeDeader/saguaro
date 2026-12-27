@@ -1058,6 +1058,7 @@ bool HostLoop::read_ended(Reading& c, model::Status st, bool ended) {
     if (!st.ok && st.waits && !device_lost()) {   // no memory, nothing ran: it waits as for its cells
         if (ended) r.cancel = true;
         if (r.cancel) return true;
+        if (store_.give_card()) return r.hold.clear(), true;   // (tried again at once)
         r.hold.refused();
         return hold(r, "prefill: " + st.message), true;
     }
@@ -1835,6 +1836,7 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
     if (const int x = g.out.refused; !st.ok && x >= 0 && x < R && !device_lost()) {   // nothing ran: that chat waits for memory or ends, the others step next turn
         Row& r = *live[(size_t) x];
         if (!st.waits) return fail(r, "decode: " + st.message, g.out.lost);
+        if (store_.give_card()) return r.hold.clear();
         r.hold.refused();
         return hold(r, "decode: " + st.message);
     }

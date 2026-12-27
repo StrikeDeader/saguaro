@@ -260,6 +260,9 @@ public:
     // Whether the last create / make_resident / ensure_cells / mount_root failed for want of memory (else: a copy, a file).
     bool short_of_memory() const { return short_; }
     bool park(Record& r, std::string& err);   // device -> host
+    // The model found no card memory for a read or a step: the longest idle chat leaves the cards for RAM (or its current file).
+    // False: none is left that can.
+    bool give_card();
     // A chat at rest gives its card memory back: its copy stays in RAM - or, past keep_bytes, in its current file.
     // False: it stays on the card.
     bool rest(Record& r, std::string& err);

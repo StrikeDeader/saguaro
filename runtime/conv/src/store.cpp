@@ -324,6 +324,26 @@ bool Store::park_for_room(const Record* self) {
     return true;
 }
 
+bool Store::give_card() {
+    std::vector<Record*> idle;
+    for (Record* r : recs_)
+        if (r->tier == Tier::device && !r->busy && !r->root && !r->save && !r->fetch) idle.push_back(r);
+    std::sort(idle.begin(), idle.end(), [](const Record* a, const Record* b) { return a->stamp < b->stamp; });
+    for (Record* r : idle) {
+        const uint64_t id = r->id, n = device_bytes(*r);
+        const size_t tokens = r->fed.size();
+        std::string err;
+        if (!rest(*r, err)) continue;
+        for (const int d : cfg_.part_dev)   // (what it held is the model's to use, not a next chat's)
+            if (d >= 0) (void) mem_.reclaim(d);
+        ++stats_.short_parks;
+        std::fprintf(stderr, "[host] conv: idle chat %llu (%zu tokens) leaves the cards for a read or a step: %.0f MiB\n",
+                     (unsigned long long) id, tokens, (double) n / (1 << 20));
+        return true;
+    }
+    return false;
+}
+
 // The card's own word: past card_floor it counts as refused (another process may have taken what the plan left).
 void* Store::card_take(int dev, size_t bytes, const Take& take) {
     if (cfg_.card_floor) {

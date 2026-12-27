@@ -738,6 +738,38 @@ void refused_cases(bool device) {
         }
         CHECK(ended == 1 && m.refused_rows == 1 && r.store->records().size() == (lost ? 3u : 4u));
     }
+    for (const bool steps : {false, true}) {   // no room while idle chats sit on the card: the longest idle ones leave it, one a refusal, and nobody waits
+        Rig r(device, 1, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048, {}, 2);
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        std::vector<conv::Record*> idle;
+        for (int i = 0; i < 5; ++i) {
+            r.ev.s[0] = {};
+            r.submit(0, prompt_of(60 + i, 30), 6);
+            r.run();
+            idle.push_back(r.store->records().back());
+        }
+        idle[1]->root = true;   // (a shared opening is not an idle chat)
+        const auto on_card = [&] {
+            int n = 0;
+            for (const conv::Record* x : idle) n += x->tier == conv::Tier::device;
+            return n;
+        };
+        CHECK(on_card() == 5);
+        if (!steps) m.no_room = [&](const sm::SeqView&) { return on_card() > 3; };
+        r.ev.s[0] = {};
+        r.submit(0, prompt_of(69, 30), 40);
+        while (r.ev.s[0].toks.size() < 5 && !r.loop->idle()) r.loop->step();
+        if (steps) m.no_room = [&](const sm::SeqView&) { return on_card() > 3; };
+        r.run();
+        CHECK(r.ev.s[0].error.empty() && r.ev.s[0].toks == toy::toy_greedy(prompt_of(69, 30), 40));
+        CHECK(m.refused_reads == 2 && r.loop->stats().held == 0 && r.loop->stats().memory_ends == 0 && m.wrong == 0);
+        CHECK(idle[0]->tier == conv::Tier::host && idle[1]->tier == conv::Tier::device && idle[2]->tier == conv::Tier::host && on_card() == 3);
+        m.no_room = {}, idle[1]->root = false;
+        r.ev.s[0] = {};
+        r.submit(0, cat(cat(prompt_of(60, 30), toy::toy_greedy(prompt_of(60, 30), 6)), prompt_of(68, 9)), 6);
+        r.run();
+        CHECK(r.ev.s[0].reused >= 30 && r.ev.s[0].toks == toy::toy_greedy(cat(cat(prompt_of(60, 30), toy::toy_greedy(prompt_of(60, 30), 6)), prompt_of(68, 9)), 6));
+    }
     {   // never any room, alone: it ends with the reason after stuck_ms, its conversation kept
         Rig r(device, 1, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048, {}, 2);
         LanedModel& m = static_cast<LanedModel&>(*r.model);
