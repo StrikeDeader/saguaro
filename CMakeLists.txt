@@ -1101,6 +1101,21 @@ if(MAYA_BUILD_TESTS)
     runtime/exec/include runtime/sample/include runtime/artifact/include)
   target_link_libraries(store_test PRIVATE Threads::Threads)
   add_test(NAME store_test COMMAND store_test)
+  # hunt-store-143: the conversation store's random stress - a seeded mix of open (create, two chats with one
+  # beginning, a shared opening kept as a root and mounted, a fork), extend, edit an earlier turn, park and
+  # restore, card and RAM limits that rise and fall, a slow or failing disk, a stop and a new start on the same
+  # folder; after every step the state equals a fresh read of the tokens, no cell is counted twice or leaked and
+  # no record nobody can free (runtime/conv/tests/store_stress_test.cpp; no GPU, no engine).  The suite runs a
+  # fixed set of seeds under 20 s; off the suite --seeds N [--start K] runs N seeds and prints the seed on a
+  # failure.  The folders stay under the build tree - inside the worktree, never a temp folder outside it.
+  add_executable(store_stress_test runtime/conv/tests/store_stress_test.cpp runtime/conv/src/store.cpp
+                            runtime/conv/src/session_io.cpp runtime/conv/src/session_log.cpp)
+  target_include_directories(store_stress_test PRIVATE include runtime/conv/include runtime/mem/include
+    runtime/exec/include runtime/sample/include runtime/artifact/include)
+  target_link_libraries(store_stress_test PRIVATE Threads::Threads)
+  target_compile_definitions(store_stress_test PRIVATE STRESS_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}/store_stress_test_files")
+  add_test(NAME store_stress_test COMMAND store_stress_test)
+  set_tests_properties(store_stress_test PROPERTIES TIMEOUT 120)
   # PLAN-rt-experts-residency step 3: the five rules each pinned by a test - never an expert skipped
   # (no Turbo here), a step's experts never dropped while it runs, the same input gives the same
   # placement, a give-up of N bytes frees >= N or says how much it could, and the profile file formats
