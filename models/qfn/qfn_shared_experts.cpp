@@ -1,6 +1,7 @@
 // models/qfn/qfn_shared_experts.cpp - see qfn_shared_experts.hpp.
 #include "saguaro_qfn/core/mem_route.hpp"
 #include "saguaro_qfn/core/pin_budget.hpp"
+#include "qfn_faults.hpp"
 #include "qfn_shared_experts.hpp"
 
 #include <cuda_runtime.h>
@@ -113,7 +114,7 @@ bool SharedExperts::open(experts::ExpertLayout layout, const std::vector<Pair>& 
     ro.threads = 6;   // (the arena's)
     const bool all_fit = ro.budget >= all;
     experts::FileOptions fo;
-    fo.cache_bytes = all_fit ? experts::file_slot_bytes(x) : std::max(o.file_bytes, 64 * experts::file_slot_bytes(x));
+    fo.cache_bytes = drive_cache_bytes(o.file_bytes, experts::file_slot_bytes(x), all_fit);
     if (!all_fit) ro.budget = ro.budget > fo.cache_bytes ? ro.budget - fo.cache_bytes : 0;
     fo.pin = !all_fit;
     ro.pin_bytes = std::min(o.pin_bytes, ro.budget);
