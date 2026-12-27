@@ -829,19 +829,31 @@ bool Store::fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes
     recount(r);
     for (size_t i = 0; i < bytes.size(); ++i) {
         const model::StatePart& p = spec_.state[i];
-        const model::PartView& v = r.views[i];
+        model::PartView& v = r.views[i];
         const model::PartRegion& reg = primary(p, v);
         bool ok = true;
         if (per_cell(p) && p.tiers != model::Tier::host) {
             const int64_t n = (int64_t) (bytes[i].size() / std::max<uint64_t>(1, p.bytes_per_cell));
-            const int64_t u = kept[i] ? v.split + n : n;
+            // a kept host tier: only the region's cells come back on the card - the parked bytes past it slide
+            // forward into the host tier (the window may have shrunk since the park), so the region holds the
+            // last `tail` of them and `split` advances by the rest
+            const int64_t tail = kept[i] ? std::min<int64_t>(n, reg.cells) : n;
+            const int64_t u = kept[i] ? v.split + tail : n;
             if ((uint64_t) n * p.bytes_per_cell != bytes[i].size() || u > v.split + reg.cells) {
                 err = "conv: part " + p.name + " is larger than its region";
                 return false;
             }
-            if (kept[i]) {   // (the host tier is in place: the bytes are the VRAM region's)
+            if (kept[i]) {
                 const model::PartRegion src{const_cast<uint8_t*>(bytes[i].data()), bytes[i].size(), n, -1};
-                if (!copy_cells(mem_, p, reg, 0, src, 0, n)) {
+                if (tail < n) {
+                    if (!host_reserve(r, i, v.split + (n - tail), err)) return false;
+                    if (!copy_cells(mem_, p, v.host, v.split, src, 0, n - tail)) {
+                        err = "conv: the copy of part " + p.name + " to its host tier failed";
+                        return false;
+                    }
+                    v.split += n - tail;
+                }
+                if (!copy_cells(mem_, p, reg, 0, src, n - tail, tail)) {
                     err = "conv: the copy of part " + p.name + " to its region failed";
                     return false;
                 }
@@ -862,6 +874,7 @@ bool Store::fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes
             return false;
         }
     }
+    recount(r);   // a kept host tier's split may have advanced past the window's shrink
     return true;
 }
 
