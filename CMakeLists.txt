@@ -156,6 +156,9 @@ option(MAYA_BUILD_TESTS "Build the test suite" ${_maya_tests_default})
 # -DSAGUARO_HOST_<NAME>=ON registers the family in saguaro-model and links its engine (a GPU build; a CPU build declares
 # and plans it). OFF: saguaro-model does not know the family, its own program serves it.
 set(SAGUARO_HOST_FAMILIES ik2 ling ds4 mm3 glm hy4)
+if(APPLE)   # (these two read their packs through src/ds4/ds4_os.hpp: Linux and Windows)
+  list(REMOVE_ITEM SAGUARO_HOST_FAMILIES mm3 hy4)
+endif()
 foreach(_f IN LISTS SAGUARO_HOST_FAMILIES)
   string(TOUPPER ${_f} _F)
   option(SAGUARO_HOST_${_F} "saguaro-model carries the ${_f} family and its engine (not measured on a card yet)" OFF)
@@ -3820,7 +3823,9 @@ add_subdirectory(models/qfn)
 # The families of SAGUARO_HOST_FAMILIES: their declaration, plan and CPU tests in every build
 add_subdirectory(models/ik2)   # Inkling 2 over src/ik2's engine
 add_subdirectory(models/ling)   # Ling-3.2-air over src/ling's engine
-add_subdirectory(models/mm3)   # MiniMax-M3.1-Flash over src/mm3's engine
+if(NOT APPLE)
+  add_subdirectory(models/mm3)   # MiniMax-M3.1-Flash over src/mm3's engine
+endif()
 foreach(_f IN LISTS SAGUARO_HOST_FAMILIES)
   foreach(_t ${_f}_model hy4_host_check ik2_card_test)   # (the family over its engine, and the card checks that read its headers)
     if(TARGET ${_t} AND _t MATCHES "^${_f}_")
@@ -3828,7 +3833,9 @@ foreach(_f IN LISTS SAGUARO_HOST_FAMILIES)
     endif()
   endforeach()
 endforeach()
-add_subdirectory(models/hy4)   # Hy4-Flash over src/hy4's engine
+if(NOT APPLE)
+  add_subdirectory(models/hy4)   # Hy4-Flash over src/hy4's engine
+endif()
 
 # kernel-names-143 step 3: no strong symbol defined twice among the kernel
 # libraries one program links (saguaro-model links maya_kernels_cpu and

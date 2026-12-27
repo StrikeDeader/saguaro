@@ -2,7 +2,12 @@
 # over today's engine. ik2_engine (the root CMakeLists, CUDA and HIP builds) is src/ik2's engine built as a library;
 # without it the family declares and plans, and bind() refuses.
 add_library(ik2_model STATIC ik2_model.cpp ik2_state.cpp ik2_experts.cpp)
-target_include_directories(ik2_model PUBLIC ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
+if(APPLE)   # (for "src/ik2/..." alone: on a file system that ignores case, <version> would be the VERSION file)
+  target_compile_options(ik2_model PUBLIC "SHELL:-iquote ${PROJECT_SOURCE_DIR}")
+else()
+  target_include_directories(ik2_model PUBLIC ${PROJECT_SOURCE_DIR})
+endif()
+target_include_directories(ik2_model PUBLIC ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
                                             ${PROJECT_SOURCE_DIR}/runtime/mem/include ${PROJECT_SOURCE_DIR}/runtime/exec/include
                                             ${PROJECT_SOURCE_DIR}/runtime/sample/include)
 target_link_libraries(ik2_model PUBLIC saguaro_artifact saguaro_experts_tier PRIVATE maya_warnings)
