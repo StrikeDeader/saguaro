@@ -7,6 +7,7 @@
 
 namespace saguaro::model {
 namespace ik2 { void register_ik2(); }
+namespace ling { void register_ling(); }
 }  // namespace saguaro::model
 
 namespace saguaro::app {
@@ -20,6 +21,9 @@ struct HostedFamily {
 inline constexpr HostedFamily kHostedFamilies[] = {
 #if defined(SAGUARO_HOST_IK2)
     {"ik2", &model::ik2::register_ik2, {"inkling2", "inkling2_loop"}},
+#endif
+#if defined(SAGUARO_HOST_LING)
+    {"ling", &model::ling::register_ling, {"bailingmoe3", nullptr}},
 #endif
     {nullptr, nullptr, {nullptr, nullptr}},
 };

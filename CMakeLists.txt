@@ -149,7 +149,7 @@ option(MAYA_BUILD_TESTS "Build the test suite" ${_maya_tests_default})
 # The engines moved onto the model host (app/model_host/families.hpp has a row for each; docs/design/<NAME>-ON-HOST.md):
 # -DSAGUARO_HOST_<NAME>=ON registers the family in saguaro-model and links its engine (a GPU build; a CPU build declares
 # and plans it). OFF: saguaro-model does not know the family, its own program serves it.
-set(SAGUARO_HOST_FAMILIES ik2)
+set(SAGUARO_HOST_FAMILIES ik2 ling)
 foreach(_f IN LISTS SAGUARO_HOST_FAMILIES)
   string(TOUPPER ${_f} _F)
   option(SAGUARO_HOST_${_F} "saguaro-model carries the ${_f} family and its engine (not measured on a card yet)" OFF)
@@ -2370,12 +2370,15 @@ int main() {
   #  configure - saguaro.py's compile_engine_hip passes them for the whole build - so saguaro-ling needs no
   #  forwarding of its own, the way engines/qfn's ExternalProject does)
   if(_ling_os AND ((MAYA_ENABLE_CUDA AND (_ling_archs OR NOT _ling_filter)) OR MAYA_ENABLE_HIP))
-    add_executable(saguaro-ling src/ling/ling_main.cu src/ling/ling_model.cu src/ling/ling_kernels.cu src/ling/ling_vision.cu
+    # (ling_engine: everything but the program's main, for saguaro-ling and for the model host's family, models/ling)
+    add_library(ling_engine OBJECT src/ling/ling_model.cu src/ling/ling_kernels.cu src/ling/ling_vision.cu
                                 src/ling/ling_parity.cpp src/ling/ling_ds4_compat.cu
                                 src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp src/hy4/hy4_tp.cpp
                                 src/kernels/cuda/glmd_dec.cu src/kernels/cuda/glmd_batch.cu
                                 src/ds4/ds4_iq.cu src/hy4/ds4/ds4_iq_cpu.cpp src/ds4/ds4_lane_parity.cpp
                                 src/hy4/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_lt.cu)
+    add_executable(saguaro-ling src/ling/ling_main.cu)
+    target_link_libraries(saguaro-ling PRIVATE ling_engine)
     if(MSVC OR _maya_clang_cl)   # (no contraction either way: the CPU lane's rows must match the GPU's bit for bit)
       set_source_files_properties(src/ling/ling_parity.cpp PROPERTIES COMPILE_OPTIONS "/fp:strict")
     else()
@@ -2386,14 +2389,15 @@ int main() {
     #  links, and ling_parity.cpp's TU, which reads ds4_gguf_cpu.hpp directly and hy4_lane.hpp's copy of it, sees the
     #  entities once; the unchanged ones (ds4_os.hpp, ds4_watchdog.hpp, ds4_lane_parity.hpp, ds4_par_exp.h,
     #  ds4_cpu_prepare_rows.hpp, ds4_iq1_codes.hpp, ds4_pdl.cuh, ds4_mx_kern.inc) come from src/ds4)
-    target_include_directories(saguaro-ling PRIVATE ${_maya_gpu_include_directories} include src/ling src/hy4
+    target_include_directories(ling_engine PUBLIC ${_maya_gpu_include_directories} include src/ling src/hy4
                                                     src/ds4 src/mm3 src/kernels/cuda third_party/ggml)
-    target_link_libraries(saguaro-ling PRIVATE maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target}
+    target_link_libraries(ling_engine PUBLIC maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target}
                                                ${_maya_gpu_blas_target} Threads::Threads)
     # MAYA_LING_SWIGLU: the post-SiLU clamp (a negative limit) in the shared kernel sources (ds4_iq.cu, ds4_iq_cpu.cpp,
     # ds4_lane_parity.cpp, ds4_par_exp.h) - defined for this target ONLY, so every other engine compiles exactly the
     # sources it had before Ling
-    target_compile_definitions(saguaro-ling PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS MAYA_LING_SWIGLU)
+    target_compile_definitions(ling_engine PUBLIC MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS MAYA_LING_SWIGLU)
+    saguaro_host_own_names(ling_engine ling ds4 hy4)
     if(MAYA_ENABLE_HIP)   # (L11, PLAN-l11-ling-hip-elastic: the elastic K/V and the give-way expert pool (src/ling/
                           #  ling_model.cu over src/ling/ling_vmm.hpp) grow on hipMemAddressReserve / hipMemCreate /
                           #  hipMemMap when this ROCm ships them, as saguaro-hy4's, saguaro-ik2's and saguaro-glm's
@@ -2433,18 +2437,18 @@ int main() {
         set(_ling_hip_vmm ${LING_HIP_HAS_VMM})
       endif()
       if(_ling_hip_vmm)
-        target_compile_definitions(saguaro-ling PRIVATE SAGUARO_LING_HIP_VMM=1)
+        target_compile_definitions(ling_engine PUBLIC SAGUARO_LING_HIP_VMM=1)
         message(STATUS "Saguaro: saguaro-ling grows its K / V on HIP virtual memory")
       elseif(NOT WIN32)   # (Windows said so above; here a ROCm that ships no VMM)
         message(STATUS "Saguaro: this ROCm has no hipMemCreate / hipMemMap - saguaro-ling keeps its K / V one carve")
       endif()
     endif()
     if(_ling_filter)
-      set_target_properties(saguaro-ling PROPERTIES CUDA_ARCHITECTURES "${_ling_archs}")
+      set_target_properties(ling_engine saguaro-ling PROPERTIES CUDA_ARCHITECTURES "${_ling_archs}")
     endif()
     if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)   # (ds4_lt.cu's dense GEMMs on AMD, as saguaro-hy4's)
       set_source_files_properties(src/ds4/ds4_lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
-      target_link_libraries(saguaro-ling PRIVATE roc::hipblaslt)
+      target_link_libraries(ling_engine PUBLIC roc::hipblaslt)
     endif()
     if(MAYA_BUILD_TESTS)
       add_executable(ling_kernels_test tests/ling_kernels_test.cu src/ling/ling_kernels.cu)
@@ -3769,7 +3773,7 @@ endif()
 # the HIP pass and off every C++ file.
 if(_maya_pascal_dlcm)
   foreach(_t maya_core maya_kernels maya_engine maya_prefill maya maya-ds4 maya-mm3 maya-hy4
-             ik2_kernels saguaro-ik2 ik2_engine saguaro-ling maya_mmq)
+             ik2_kernels saguaro-ik2 ik2_engine ling_engine saguaro-ling maya_mmq)
     if(TARGET ${_t})
       target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xptxas -dlcm=ca>)
     endif()
@@ -3794,6 +3798,7 @@ add_subdirectory(models/glm)
 add_subdirectory(models/qfn)
 # The families of SAGUARO_HOST_FAMILIES: their declaration, plan and CPU tests in every build
 add_subdirectory(models/ik2)   # Inkling 2 over src/ik2's engine
+add_subdirectory(models/ling)   # Ling-3.2-air over src/ling's engine
 
 # The model host (PLAN-migration P4 item 3 / MU-6; ref/ARCH-saguaro.md 1-3): `saguaro-model` serves any family
 # registered on include/saguaro/model/model.hpp over wire 3. saguaro_wire: the generated codec + the handshake

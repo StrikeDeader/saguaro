@@ -73,7 +73,7 @@ struct ArchFamily {
     const char* family;
 };
 constexpr ArchFamily kArchFamily[] = {{"nemochonk", "nemochonk"}, {"muse-glimmer", "glimmer"},
-                                      {"qwen4exp", "qfn"}};
+                                      {"qwen4exp", "qfn"}, {"bailingmoe3", "ling"}};
 
 // The host's RAM, bytes (the machine's facts): sysconf's product on POSIX, GlobalMemoryStatusEx on Windows -
 // the same figure engines/qfn's total_physical_memory reads.
@@ -88,6 +88,7 @@ uint64_t total_ram_bytes() {
 }
 
 struct Args {
+    std::string kv;   // the K/V format (model.hpp's Caps::kv_formats; empty: the family's default)
     std::string family, pack, session_dir, mode = "serve", layout, mtp, mmproj, vision_exe;
     std::string settings_file;   // --settings-file <config>: the config's keys are the defaults (PLAN-model-host-plan-141)
     std::vector<int> devices{0}, numa;
@@ -126,7 +127,7 @@ int usage() {
                  "[--devices 0] [--parallel N] "
                  "[--max-context N] [--chunk N] [--draft D] [--cells N] [--session-dir D] [--resident N] "
                  "[--prompt-cache-root N] [--decode-share X] [--save-delay S] [--session-keep-free-gb N] "
-                 "[--keep N] [--kv-window N] [--numa 0,0,1,1] [--p2p 0-1,2-3|none] [--layout <row>] "
+                 "[--keep N] [--kv-window N] [--numa 0,0,1,1] [--p2p 0-1,2-3|none] [--layout <row>] [--kv <format>] "
                   "[--settings-file <config>] [--json] [--draft-fixed] [--root-doc] [--pick card|host|check] "
                  "[--turn-token N] [--root-token N] [--copies N] "
                  "[--describe | --plan | --serve]\n");
@@ -151,6 +152,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (k == "--devices") { a.devices = ints(next()); a.devices_given = true; }
         else if (k == "--numa") a.numa = ints(next());
         else if (k == "--layout") a.layout = next();
+        else if (k == "--kv") a.kv = next();
         else if (k == "--p2p") {
             a.p2p_given = true;
             std::stringstream ss(next());
@@ -277,6 +279,7 @@ std::string settings_seed(Args& a, const std::string& path) {
     if (err.empty()) err = str("mtp_pack", a.mtp);
     if (err.empty()) err = str("mmproj", a.mmproj);
     if (err.empty()) err = str("layout", a.layout);
+    if (err.empty()) err = str("kv", a.kv);
     if (err.empty()) err = str("session_dir", a.session_dir);
     if (!err.empty()) return err;
     err = seed("parallel", [&](int64_t v) { a.parallel = (int) std::max<int64_t>(v, 0); });
@@ -777,6 +780,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     cfg.vision = false;
     cfg.topology = topology_of(a.devices, a.numa, a.p2p, a.p2p_given, *memory);
     cfg.layout = a.layout;
+    cfg.kv = a.kv;
 
     if (a.mode != "serve") {
         if (!fam) {
@@ -784,6 +788,10 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
             return 1;
         }
         sm::ModelSpec spec = described(*fam, cfg);
+        if (const std::string why = kv_refusal(spec, a.kv); !why.empty()) {
+            std::fprintf(stderr, "saguaro-model: %s\n", why.c_str());
+            return 1;
+        }
         std::string out;
         if (a.mode == "describe") {
             out = spec_json(spec) + "\n";
@@ -846,6 +854,10 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     }
     if (!fam) {
         es.fatal(err);
+        return 1;
+    }
+    if (const std::string why = kv_refusal(spec, a.kv); !why.empty()) {
+        es.fatal(why);
         return 1;
     }
     // a card this process cannot see (a number past the machine's cards, or hidden by CUDA_VISIBLE_DEVICES /

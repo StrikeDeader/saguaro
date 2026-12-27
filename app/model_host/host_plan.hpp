@@ -423,6 +423,17 @@ inline std::string cache_lines(const CacheFit& f, const std::vector<int>& device
     return o;
 }
 
+// Why this family does not keep its K/V in the format asked for (empty: it does, or none was named).
+inline std::string kv_refusal(const model::ModelSpec& s, const std::string& kv) {
+    if (kv.empty() || s.info.vocab <= 0) return {};   // (a pack that did not read: bind names that)
+    std::string known;
+    for (const std::string& f : s.caps.kv_formats) {
+        if (f == kv) return {};
+        known += (known.empty() ? "" : ", ") + f;
+    }
+    return "family '" + s.info.family + "' has no K/V format '" + kv + "' (" + (known.empty() ? "it offers no choice" : known) + ")";
+}
+
 // What each card holds now against what the plan booked for it (the device seat): `base` its bytes in use before the
 // load; at bind (no conversation yet) the family's allocation against the card's must, later against must + the
 // per-cell state at the context. A card past its booking says so: the plan missed an allocation.

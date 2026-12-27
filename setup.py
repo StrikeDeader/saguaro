@@ -996,7 +996,7 @@ def driver_major(gpu):
 # (never plain "models": an install keeps the downloaded models there)
 # (engines/qfn: saguaro-qfn's own tree, built by the top project - a change there compiles it again too)
 ENGINE_SOURCES = ("CMakeLists.txt", "cmake", "src", "include", "runtime", "app", "models/nemochonk", "models/glimmer",
-                  "models/glm", "models/ds4", "models/qfn", "models/ik2", "third_party/ggml", "engines/qfn/src", "engines/qfn/include",
+                  "models/glm", "models/ds4", "models/qfn", "models/ik2", "models/ling", "third_party/ggml", "engines/qfn/src", "engines/qfn/include",
                   "engines/qfn/CMakeLists.txt", "engines/qfn/cmake", "engines/qfn/third_party",
                   "engines/qfn/metal")
 

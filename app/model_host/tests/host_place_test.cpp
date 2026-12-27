@@ -1156,8 +1156,17 @@ void plan_while_serving() {
     dm->release(held, 1);
 }
 
+void kv_format_cases() {
+    sm::ModelSpec s;
+    s.info.family = "x", s.info.vocab = 1;
+    CHECK(app::kv_refusal(s, "").empty() && !app::kv_refusal(s, "q8").empty(), "kv: a family without a choice refuses a name");
+    s.caps.kv_formats = {"f16", "q8"};
+    CHECK(app::kv_refusal(s, "q8").empty() && !app::kv_refusal(s, "q4").empty(), "kv: the declared ones only");
+}
+
 int main() {
     try {
+        kv_format_cases();
         slide_in_place();
         budget_floor();
         budget_log_cases();
