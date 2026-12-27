@@ -605,8 +605,8 @@ Record* Store::take_over(int64_t hint) {
     for (Record* r : recs_) {
         if (r->tier != Tier::device) continue;
         ++dev;
-        // (no longer than a new one: its memory is then the new one's, to the byte)
-        if (r->busy || r->save || r->root || r->cells > cells || r->fed.empty()) continue;
+        // (a short one: the new one has all its cells, and the copy takes less time than windows captured anew)
+        if (r->busy || r->save || r->root || r->cells > 4 * cells || r->fed.empty()) continue;
         if (!v || r->stamp < v->stamp) v = r;
     }
     if (!v || dev < cfg_.resident || !can_park(*v)) return nullptr;
