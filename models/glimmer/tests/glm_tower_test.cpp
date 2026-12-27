@@ -231,33 +231,38 @@ int main() {
         const uint64_t loan = t.peak_bytes();
         CHECK(loan == saguaro::model::glimmer::kVisionLoanEstimate && loan > 0, "the loan is the plan's figure");
 
-        Facts f;   // the free VRAM covering the loan: the GPU, nothing parked
+        const uint64_t need = loan + 42;   // (and the weights: the mmproj's bytes)
+        Facts f;   // the free VRAM covering the loan and the weights: the GPU, nothing parked
         f.loan = loan;
-        f.free_vram = loan;
+        f.free_vram = need;
         Plan p = t.place(f);
         CHECK(p.gpu && p.park_bytes == 0, "the free VRAM covering the loan: the GPU, nothing parked");
 
-        f.free_vram = loan / 2;   // the loan not fitting: the K/V park makes the room, then the encode
-        f.parkable = loan;
-        f.host_ram = loan;
+        f.free_vram = need / 2;   // the loan not fitting: the K/V park makes the room, then the encode
+        f.parkable = need;
+        f.host_ram = need;
         p = t.place(f);
-        CHECK(p.gpu && p.park_bytes == loan - loan / 2,
+        CHECK(p.gpu && p.park_bytes == need - need / 2,
               "the loan not fitting: the park then the encode (the room is the shortfall)");
 
-        f.parkable = loan / 2 - 1;   // the park cannot make the room
+        f.parkable = need / 2 - 1;   // the park cannot make the room
         p = t.place(f);
         CHECK(!p.gpu && p.park_bytes == 0, "no room to park: the CPU");
 
-        f.parkable = loan;
-        f.host_ram = loan / 2 - 1;   // the host RAM short of the park's room (the CPU encode's own cost)
+        f.parkable = need;
+        f.host_ram = need / 2 - 1;   // the host RAM short of the park's room (the CPU encode's own cost)
         p = t.place(f);
         CHECK(!p.gpu, "the host RAM short of the park's room: the CPU");
 
         f.free_vram = 0;   // a CPU host (no device): the park's room is the only road to a card
-        f.parkable = loan;
-        f.host_ram = loan;
+        f.parkable = need;
+        f.host_ram = need;
         p = t.place(f);
-        CHECK(p.gpu && p.park_bytes == loan, "no free VRAM at all: the whole loan is the park's room");
+        CHECK(p.gpu && p.park_bytes == need, "no free VRAM at all: the whole loan is the park's room");
+
+        f.free_vram = loan;   // the loan alone is not enough: the program holds the weights as well
+        p = t.place(f);
+        CHECK(p.gpu && p.park_bytes == 42, "the weights' room is parked too (%llu)", (unsigned long long) p.park_bytes);
 
         // the backend's flip: told a card, the encode runs and reports it; told the CPU, the program is
         // started fresh at the other backend and the encode reports that (Q9's per-encode place)
@@ -265,9 +270,102 @@ int main() {
         t.set_gpu(true);
         CHECK(t.encode(make_blob(1, 4, 4, 9), tmp_path("out-gpu"), err), "the card-told encode runs: %s", err.c_str());
         CHECK(t.on_gpu(), "the encode ran where it was told (a card)");
+        f.free_vram = 0;   // a program that runs on the card holds its room already
+        p = t.place(f);
+        CHECK(p.gpu && p.park_bytes == 0, "the running program's room is not asked for twice");
+        t.release();
+        p = t.place(f);
+        CHECK(p.gpu && p.park_bytes == need, "released: the whole room again");
         t.set_gpu(false);
         CHECK(t.encode(make_blob(1, 4, 4, 10), tmp_path("out-cpu"), err), "the CPU-told encode runs: %s", err.c_str());
         CHECK(!t.on_gpu(), "and the program restarted at the other backend (Q9's per-encode place)");
+    }
+
+#if !defined(_WIN32)
+    // ---- the program sees one card: the one the host names, by this process's own list ------------------------
+    {
+        const std::string log = tmp_path("env");
+        setenv("FAKE_VISION_ENV", log.c_str(), 1);
+        auto sees = [&](const char* cuda, const char* hip, int dev, bool gpu) {
+            cuda ? setenv("CUDA_VISIBLE_DEVICES", cuda, 1) : unsetenv("CUDA_VISIBLE_DEVICES");
+            hip ? setenv("HIP_VISIBLE_DEVICES", hip, 1) : unsetenv("HIP_VISIBLE_DEVICES");
+            GlimmerTower t(base_cfg(mmproj));
+            t.set_device(dev);
+            t.set_gpu(gpu);
+            std::string err;
+            CHECK(t.encode(make_blob(1, 4, 4, 13), tmp_path("out-env"), err), "the encode runs: %s", err.c_str());
+            char got[64] = {0};
+            if (std::FILE* f = std::fopen(log.c_str(), "rb")) {
+                if (std::fread(got, 1, sizeof got - 1, f) == 0) got[0] = 0;
+                std::fclose(f);
+            }
+            return std::string(got);
+        };
+        const struct {
+            const char *cuda, *hip;
+            int dev;
+            bool gpu;
+            const char* want;
+        } cases[] = {{nullptr, nullptr, 1, true, "1|1"},     {"2,3", nullptr, 1, true, "3|3"},
+                     {nullptr, "0,2", 1, true, "1|2"},       {"2,3", "0,1", 0, true, "2|0"},
+                     {"GPU-a,GPU-b", nullptr, 0, true, "GPU-a|GPU-a"}, {"2,3", nullptr, -1, true, "2,3|"},
+                     {"2,3", nullptr, 1, false, "2,3|"}};    // (on the CPU the program hides every card itself)
+        for (const auto& c : cases) {
+            const std::string got = sees(c.cuda, c.hip, c.dev, c.gpu);
+            CHECK(got == c.want, "card %d of CUDA %s / HIP %s: the program sees %s, not %s", c.dev,
+                  c.cuda ? c.cuda : "-", c.hip ? c.hip : "-", got.c_str(), c.want);
+        }
+        {   // release(): the program ends, and the next encode starts one (each start writes the log)
+            GlimmerTower t(base_cfg(mmproj));
+            std::string err;
+            auto started = [&] {
+                std::remove(log.c_str());
+                CHECK(t.encode(make_blob(1, 4, 4, 14), tmp_path("out-rel"), err), "the encode runs: %s", err.c_str());
+                return file_exists(log);
+            };
+            CHECK(started(), "the first encode starts the program");
+            CHECK(!started(), "the second finds it running");
+            t.release();
+            CHECK(started(), "after a release it is started again");
+        }
+        unsetenv("CUDA_VISIBLE_DEVICES");
+        unsetenv("HIP_VISIBLE_DEVICES");
+        unsetenv("FAKE_VISION_ENV");
+    }
+#endif
+
+    // ---- a program that ended while idle is started again: the next encode does not fail for it ----------------
+    {
+        GlimmerTower t(base_cfg(mmproj));
+        const std::string blob = make_blob(1, 4, 4, 15);
+        write_file(blob + ".bye", "1", 1);
+        std::string err;
+        CHECK(t.encode(blob, tmp_path("out-bye"), err), "the encode runs: %s", err.c_str());
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK(t.encode(make_blob(1, 4, 4, 16), tmp_path("out-bye2"), err), "the next one too: %s", err.c_str());
+        std::remove((blob + ".bye").c_str());
+    }
+
+    // ---- an abandoned encode ends at once, not with the program's answer; the next one runs --------------------
+    {
+        GlimmerTower t(base_cfg(mmproj));
+        const std::string blob = make_blob(1, 4, 4, 17), holdf = blob + ".hold";
+        write_file(holdf, "1", 1);
+        std::atomic<bool> abandon{false};
+        std::string err;
+        bool ok = true;
+        std::thread enc([&] { ok = t.encode(blob, tmp_path("out-abandon"), err, &abandon); });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        while (!file_exists(blob + ".held") && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const auto t0 = std::chrono::steady_clock::now();
+        abandon = true;
+        enc.join();
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(!ok && s < 4, "the abandoned encode ended after %.1f s", s);
+        std::remove(holdf.c_str());
+        std::remove((blob + ".held").c_str());
+        CHECK(t.encode(make_blob(1, 4, 4, 18), tmp_path("out-abandon2"), err), "the next encode runs: %s", err.c_str());
     }
 
     // ---- (gl-pictures-141 review F1) set_gpu never waits for an in-flight encode -------------------------------

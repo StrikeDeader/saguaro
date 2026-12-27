@@ -52,6 +52,13 @@ SyntheticTower::SyntheticTower(int n_embd, int tokens_per_picture, uint64_t loan
 // everything parkable parked, mode 0 the GPU when the free VRAM covers the loan and the CPU otherwise -
 // never a park (the fake card's free figure is not the tests' to set; the parking cases are modes 1 and 2)
 saguaro::model::vision::PlacePlan SyntheticTower::place(const saguaro::model::vision::PlaceFacts& f) const {
+    facts = f;
+    ++places;
+    if (!plans.empty()) {
+        const auto p = plans.front();
+        plans.pop_front();
+        return p;
+    }
     if (place_mode == 1) return saguaro::model::vision::PlacePlan{place_gpu, place_park};
     if (place_mode == 2) return saguaro::model::vision::PlacePlan{place_gpu, f.parkable};
     saguaro::model::vision::PlacePlan plan;
@@ -111,7 +118,15 @@ void write_sve1(FILE* f, int n_tokens, int n_embd, const std::vector<uint8_t>& r
 
 bool SyntheticTower::encode(const std::string& blob, const std::string& out, std::string& err,
                             const std::atomic<bool>* abandon) {
+    {
+        std::lock_guard lk(mu_);
+        ran_.push_back(last_gpu_);
+    }
     ++encodes_;
+    if (fail_on_gpu && last_gpu_) {
+        err = "toy: no room on the card";
+        return false;
+    }
     if (abandon && abandon->load()) {
         err = "toy: the encode was abandoned";
         return false;

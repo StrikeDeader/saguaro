@@ -10,6 +10,7 @@
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/sched/host_loop.hpp"
+#include "gpu_fake.hpp"
 #include "toy_family.hpp"
 #include "glimmer/vision/glm_tower.hpp"   // (gl-pictures-141 review F1) the real seat adapter under the loop
 
@@ -28,6 +29,9 @@
 #include <process.h>
 #define TEST_GETPID() _getpid()
 #else
+#include <csignal>
+#include <fcntl.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #define TEST_GETPID() ::getpid()
 #endif
@@ -50,6 +54,8 @@ int g_fail = 0;
         }                                                                            \
     } while (0)
 const char* g_seat = "";
+double g_pic_idle_s = 10;
+uint64_t g_pic_cache_bytes = sched::kPicCacheBytes;
 
 struct Rec : sched::Events {
     struct S {
@@ -78,7 +84,11 @@ struct Gate final : mem::PartMemory {
     void release(void* p, int dev) override { m->release(p, dev); }
     bool copy(void* d, int dd, const void* s, int sd, size_t n) override { return m->copy(d, dd, s, sd, n); }
     bool device_backed() const override { return m->device_backed(); }
-    void mem_info(int dev, size_t* f, size_t* t) override { m->mem_info(dev, f, t); }
+    std::map<int, size_t> free_on;   // a card's free bytes as the test sets them
+    void mem_info(int dev, size_t* f, size_t* t) override {
+        m->mem_info(dev, f, t);
+        if (const auto i = free_on.find(dev); i != free_on.end()) *f = i->second;
+    }
     const char* name() const override { return m->name(); }
 };
 
@@ -94,7 +104,7 @@ struct Rig {
     Rig(bool device, const std::string& pack, int rows = 2, int draft = 0, int resident = 4, int keep = 64,
         std::string dir = "", int chunk = 7, int pic_cache_cap = 64, std::string vision_file = "",
         int64_t retry_ms = sched::grow_wait::kRetryMs, int64_t stuck_ms = sched::grow_wait::kStuckMs,
-        sm::vision::Tower* custom = nullptr) {
+        sm::vision::Tower* custom = nullptr, std::vector<int> part_dev = {}, int vision_dev = 0) {
         mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
         sm::ModelConfig cfg;
         cfg.pack = pack;
@@ -110,6 +120,7 @@ struct Rig {
         sc.dir = dir;
         sc.identity = conv::spec_identity(spec, "toy");
         for (const sm::StatePart& p : spec.state) sc.part_dev.push_back(p.tiers == sm::Tier::host ? -1 : 0);
+        for (size_t i = 0; i < part_dev.size(); ++i) sc.part_dev[i] = part_dev[i];
         store = std::make_unique<conv::Store>(spec, *mem, sc);
         store->load_dir();
         sched::HostConfig hc;
@@ -119,6 +130,9 @@ struct Rig {
         hc.retry_ms = retry_ms;
         hc.stuck_ms = stuck_ms;
         hc.head_dev = mem->device_backed() ? 0 : -1;
+        hc.vision_dev = vision_dev;
+        hc.pic_idle_s = g_pic_idle_s;
+        hc.pic_cache_bytes = g_pic_cache_bytes;
         hc.pic_cache_cap = pic_cache_cap;
         hc.vision_file = vision_file;
         loop = std::make_unique<sched::HostLoop>(*model, spec, *store, *mem, hc, ev);
@@ -616,6 +630,29 @@ void cases(bool device) {
         std::filesystem::remove(blob);
     }
 
+    for (const uint64_t bytes : {uint64_t(300), uint64_t(100)}) {   // the limit in bytes: a toy picture's rows are 4 x 8 floats,
+        // 128 bytes - 300 keeps the newest two, 100 none
+        g_pic_cache_bytes = bytes;
+        Rig r(device, "toy-pic", 1, 0);
+        g_pic_cache_bytes = sched::kPicCacheBytes;
+        const std::string blob = tmp_name("cachebytes");
+        int slot = 0;
+        auto encodes = [&](int pixel) {   // what a fresh read of this picture costs
+            const int before = r.tower()->encodes();
+            write_img1(blob, {solid(10, pixel)});
+            r.submit(slot, pic_prompt(prompt_of(51, 10), 4, prompt_of(60 + slot, 5)), 3, blob);
+            r.run();
+            CHECK(r.ev.s[slot].error.empty());
+            ++slot;
+            return r.tower()->encodes() - before;
+        };
+        const int kept = bytes == 300 ? 0 : 1;
+        CHECK(encodes(1) == 1 && encodes(2) == 1 && encodes(1) == kept);
+        CHECK(encodes(3) == 1);      // the third pushes 2 out, the one used longest ago
+        CHECK(encodes(1) == kept && encodes(3) == kept && encodes(2) == 1);
+        std::filesystem::remove(blob);
+    }
+
     {   // (mmproj-reserve-142 step 2) the cache is freed on unload: a new loop (another encoder file
         // too) encodes the same picture again, where the old loop's second read did not
         const std::string blob = tmp_name("cacheunload");
@@ -675,6 +712,233 @@ void cases(bool device) {
         CHECK(r.ev.s[1].toks == toy::toy_greedy(prompt, 5));
         CHECK(idle_rec->tier == conv::Tier::device);   // the room went back when the encode landed
         std::filesystem::remove(blob);
+    }
+
+    {   // the parked chat leaves the store while the encode runs (keep 2, no session dir, a third chat): it is gone,
+        // and the room's way back must not touch it (address sanitizer: a use after free)
+        Rig r(device, "toy-pic", 3, 0, 4, 2);
+        toy::SyntheticTower* t = r.tower();
+        r.submit(0, prompt_of(31, 12), 6);
+        r.run();
+        const uint64_t idle_id = r.store->records().front()->id;
+        auto kept = [&] {
+            for (conv::Record* p : r.store->records())
+                if (p->id == idle_id) return true;
+            return false;
+        };
+        t->gate = true;
+        t->place_mode = 1;
+        t->place_gpu = true;
+        t->place_park = r.store->device_bytes(*r.store->records().front());
+        const std::string blob = tmp_name("place-dropped");
+        write_img1(blob, {solid(8, 61)});
+        const auto prompt = pic_prompt(prompt_of(32, 8), 4, prompt_of(33, 4));
+        r.submit(1, prompt, 5, blob);
+        CHECK(wait_encode(*r.loop, t));
+        CHECK(kept());
+        const auto text = prompt_of(77, 12);
+        r.submit(2, text, 4);
+        for (int i = 0; i < 200; ++i) r.loop->step();
+        CHECK(r.ev.s[2].toks == toy::toy_greedy(text, 4));
+        CHECK(!kept());
+        t->gate_open = true;
+        const uint64_t restores = r.store->stats().restores;
+        r.run();
+        CHECK(r.store->stats().restores == restores);   // nothing to bring back
+        CHECK(r.ev.s[1].error.empty() && r.ev.s[1].toks == toy::toy_greedy(prompt, 5));
+        std::filesystem::remove(blob);
+    }
+
+    {   // pictures asked for while one is encoded: each one's place is chosen when its own encode starts, and it runs there
+        Rig r(device, "toy-pic", 4, 0);
+        toy::SyntheticTower* t = r.tower();
+        t->gate = true;
+        t->plans = {{true, 0}, {false, 0}, {true, 0}};
+        std::vector<std::vector<int32_t>> prompts;
+        std::vector<std::string> blobs;
+        for (int i = 0; i < 3; ++i) {
+            blobs.push_back(tmp_name(("place-each" + std::to_string(i)).c_str()));
+            write_img1(blobs.back(), {solid(8, 61 + i)});
+            prompts.push_back(pic_prompt(prompt_of(32 + i, 8), 4, prompt_of(50 + i, 4)));
+        }
+        r.submit(0, prompts[0], 5, blobs[0]);
+        CHECK(wait_encode(*r.loop, t));
+        for (int i = 1; i < 3; ++i) r.submit(i, prompts[(size_t) i], 5, blobs[(size_t) i]);
+        for (int i = 0; i < 200; ++i) r.loop->step();
+        CHECK(t->places == 1);
+        t->gate_open = true;
+        r.run();
+        CHECK(t->places == 3);
+        CHECK(t->ran_on_gpu() == std::vector<bool>({true, false, true}));
+        for (int i = 0; i < 3; ++i) {
+            CHECK(r.ev.s[i].error.empty() && r.ev.s[i].toks == toy::toy_greedy(prompts[(size_t) i], 5));
+            std::filesystem::remove(blobs[(size_t) i]);
+        }
+    }
+
+    {   // an encode that fails on the card runs on the CPU; one that fails there too ends its request
+        Rig r(device, "toy-pic", 1, 0);
+        toy::SyntheticTower* t = r.tower();
+        t->fail_on_gpu = true;
+        t->plans = {{true, 0}, {true, 0}};
+        const std::string blob = tmp_name("place-retry");
+        write_img1(blob, {solid(8, 61)});
+        const auto prompt = pic_prompt(prompt_of(32, 8), 4, prompt_of(33, 4));
+        r.submit(0, prompt, 5, blob);
+        r.run();
+        CHECK(r.ev.s[0].error.empty() && r.ev.s[0].toks == toy::toy_greedy(prompt, 5));
+        CHECK(t->ran_on_gpu() == std::vector<bool>({true, false}));
+        t->fail_msg = "the picture is refused";
+        write_img1(blob, {solid(8, 62)});
+        r.submit(1, pic_prompt(prompt_of(34, 8), 4, prompt_of(35, 4)), 5, blob);
+        r.run();
+        CHECK(r.ev.s[1].error.find("the picture is refused") != std::string::npos);
+        std::filesystem::remove(blob);
+    }
+
+    {   // the encoder's memory goes back before the chats parked for it do
+        Rig r(device, "toy-pic", 2, 0);
+        toy::SyntheticTower* t = r.tower();
+        r.submit(0, prompt_of(31, 12), 6);
+        r.run();
+        conv::Record* idle_rec = r.store->records().front();
+        t->plans = {{true, r.store->device_bytes(*idle_rec)}};
+        t->release_held = true;
+        const std::string blob = tmp_name("release-parked");
+        write_img1(blob, {solid(8, 61)});
+        const auto prompt = pic_prompt(prompt_of(32, 8), 4, prompt_of(33, 4));
+        r.submit(1, prompt, 5, blob);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (t->releases == 0 && std::chrono::steady_clock::now() < until) {
+            r.loop->step();
+            std::this_thread::yield();
+        }
+        CHECK(t->releases == 1);
+        for (int i = 0; i < 100; ++i) r.loop->step();
+        CHECK(idle_rec->tier == conv::Tier::host);
+        t->release_held = false;
+        r.run();
+        CHECK(idle_rec->tier == conv::Tier::device);
+        CHECK(r.ev.s[1].error.empty() && r.ev.s[1].toks == toy::toy_greedy(prompt, 5));
+        std::filesystem::remove(blob);
+    }
+
+    {   // nothing parked: it goes back once no picture came for pic_idle_s, and once only
+        g_pic_idle_s = 0.05;
+        Rig r(device, "toy-pic", 2, 0);
+        g_pic_idle_s = 10;
+        toy::SyntheticTower* t = r.tower();
+        const std::string blob = tmp_name("release-idle");
+        write_img1(blob, {solid(8, 61)});
+        r.submit(0, pic_prompt(prompt_of(32, 8), 4, prompt_of(33, 4)), 5, blob);
+        r.run();
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (t->releases == 0 && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        CHECK(t->releases == 1);
+        std::filesystem::remove(blob);
+    }
+
+    {   // the host stops while a picture is encoded: it does not wait for the encode
+        const std::string blob = tmp_name("stop");
+        write_img1(blob, {solid(8, 61)});
+        auto r = std::make_unique<Rig>(device, "toy-pic", 1, 0);
+        r->tower()->gate = true;   // (never opened: the toy gives up after 30 s)
+        r->submit(0, pic_prompt(prompt_of(32, 8), 4, prompt_of(33, 4)), 5, blob);
+        CHECK(wait_encode(*r->loop, r->tower()));
+        const auto t0 = std::chrono::steady_clock::now();
+        r.reset();
+        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+        std::filesystem::remove(blob);
+    }
+
+#if !defined(_WIN32)
+    {   // the disk is full (a limit on a file's size stands in for it): the request ends, no part of a file stays
+        Rig r(device, "toy-pic", 1, 0);
+        const std::string blob = tmp_name("diskfull");
+        Pic big;
+        big.start = 8;
+        big.width = big.height = 64;
+        big.rgb.assign(64 * 64 * 3, 7);
+        write_img1(blob, {big});
+        rlimit was{}, small{};
+        getrlimit(RLIMIT_FSIZE, &was);
+        small = was;
+        small.rlim_cur = 4096;
+        const auto old = std::signal(SIGXFSZ, SIG_IGN);
+        setrlimit(RLIMIT_FSIZE, &small);
+        r.submit(0, pic_prompt(prompt_of(32, 8), 4, prompt_of(33, 4)), 5, blob);
+        r.run();
+        setrlimit(RLIMIT_FSIZE, &was);
+        std::signal(SIGXFSZ, old);
+        CHECK(r.ev.s[0].error.find("could not be written") != std::string::npos);
+        const std::string prefix = "saguaro-host-vision-pid" + std::to_string(TEST_GETPID()) + "-";
+        int left = 0;
+        for (const auto& e : std::filesystem::directory_iterator(std::filesystem::temp_directory_path()))
+            if (e.path().filename().string().rfind(prefix, 0) == 0) ++left, std::filesystem::remove(e.path());
+        CHECK(left == 0);
+        std::filesystem::remove(blob);
+    }
+
+    {   // the log line names how many chats were parked
+        Rig r(device, "toy-pic", 2, 0);
+        r.submit(0, prompt_of(31, 12), 6);
+        r.run();
+        r.tower()->plans = {{true, r.store->device_bytes(*r.store->records().front())}};
+        const std::string blob = tmp_name("logcount"), log = blob + ".log";
+        write_img1(blob, {solid(8, 61)});
+        std::fflush(stderr);
+        const int err2 = ::dup(2), to = ::open(log.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        ::dup2(to, 2);
+        r.submit(1, pic_prompt(prompt_of(32, 8), 4, prompt_of(33, 4)), 5, blob);
+        r.run();
+        std::fflush(stderr);
+        ::dup2(err2, 2);
+        ::close(err2);
+        ::close(to);
+        std::string text(1 << 16, 0);
+        if (FILE* f = std::fopen(log.c_str(), "rb")) {
+            text.resize(std::fread(text.data(), 1, text.size(), f));
+            std::fclose(f);
+        }
+        CHECK(text.find("MiB of 1 record(s)") != std::string::npos);
+        std::filesystem::remove(log);
+        std::filesystem::remove(blob);
+    }
+#endif
+
+    if (device) {   // two cards: the room is measured on the encoder's card - its free memory and the chats' bytes there -
+        // not on the head's, and the tower is told that card
+        maya::gpu::fake::Config two;
+        two.device_count = 2;
+        maya::gpu::fake::configure(two);
+        {
+            Rig r(device, "toy-pic", 2, 0, 4, 64, "", 7, 64, "", sched::grow_wait::kRetryMs, sched::grow_wait::kStuckMs,
+                  nullptr, {0, 1, 1, -1}, 1);   // the cells on card 0 (the head's), the fixed parts on card 1
+            r.mem->free_on = {{0, 111}, {1, 222}};
+            toy::SyntheticTower* t = r.tower();
+            CHECK(t->device == 1);
+            r.submit(0, prompt_of(31, 12), 6);
+            r.run();
+            conv::Record* idle_rec = r.store->records().front();
+            const uint64_t there = r.store->device_bytes(*idle_rec, 1);
+            CHECK(there > 0 && there < r.store->device_bytes(*idle_rec));
+            CHECK(there + r.store->device_bytes(*idle_rec, 0) == r.store->device_bytes(*idle_rec));
+            t->place_mode = 2;   // the card, with everything parkable parked
+            t->place_gpu = true;
+            const std::string blob = tmp_name("place-card");
+            write_img1(blob, {solid(8, 61)});
+            const auto prompt = pic_prompt(prompt_of(32, 8), 4, prompt_of(33, 4));
+            r.submit(1, prompt, 5, blob);
+            r.run();
+            CHECK(t->facts.free_vram == 222);
+            CHECK(t->facts.parkable == 2 * there);   // the idle chat's and the asking one's, on card 1 alone
+            CHECK(t->last_gpu());                    // and the park made that much
+            CHECK(r.ev.s[1].error.empty() && r.ev.s[1].toks == toy::toy_greedy(prompt, 5));
+            std::filesystem::remove(blob);
+        }
+        maya::gpu::fake::configure({});
     }
 
     {   // the park's order: the idle conversations' K/V park oldest first - here the plan's room sits

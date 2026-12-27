@@ -116,6 +116,14 @@ std::string pic_key(const std::string& encoder, const Img1Picture& p) {
     return buf;
 }
 
+// A written file's end: false when a write or the close (its last bytes) failed - a full disk - and then no part stays.
+bool written(FILE* f, bool ok, const std::string& path) {
+    ok = std::fclose(f) == 0 && ok;
+    std::error_code ec;
+    if (!ok) std::filesystem::remove(path, ec);
+    return ok;
+}
+
 // An IMG1 blob from its pictures (the misses' filtered blob: their `start`s kept as written).
 bool write_img1_file(const std::string& path, const std::vector<Img1Picture>& pics, std::string& err) {
     FILE* f = std::fopen(path.c_str(), "wb");
@@ -123,10 +131,6 @@ bool write_img1_file(const std::string& path, const std::vector<Img1Picture>& pi
         err = "the picture file cannot be written: " + path;
         return false;
     }
-    struct Close {
-        FILE* f;
-        ~Close() { std::fclose(f); }
-    } close{f};
     const int32_t magic = 0x31474d49, count = (int32_t) pics.size();   // "IMG1"
     bool ok = std::fwrite(&magic, 4, 1, f) == 1 && std::fwrite(&count, 4, 1, f) == 1;
     for (const Img1Picture& p : pics) {
@@ -135,7 +139,7 @@ bool write_img1_file(const std::string& path, const std::vector<Img1Picture>& pi
         ok = ok && std::fwrite(&start, 8, 1, f) == 1 && std::fwrite(wh, 4, 2, f) == 2 &&
              (p.rgb.empty() || std::fwrite(p.rgb.data(), 1, p.rgb.size(), f) == p.rgb.size());
     }
-    return ok ? true : (err = "the picture file could not be written: " + path, false);
+    return written(f, ok, path) ? true : (err = "the picture file could not be written: " + path, false);
 }
 
 // A SVE1 answer from its records (the merged answer pic_build reads).
@@ -145,19 +149,13 @@ bool write_sve1_file(const std::string& path, const std::vector<Sve1Record>& rec
         err = "the tower's embeddings file cannot be opened: " + path;
         return false;
     }
-    struct Close {
-        FILE* f;
-        ~Close() { std::fclose(f); }
-    } close{f};
+    bool ok = true;
     for (const Sve1Record& r : recs) {
         const int32_t head[5] = {kSve1Magic, r.n_tokens, r.nx, r.ny, r.n_embd};
-        if (std::fwrite(head, 4, 5, f) != 5 ||
-            (!r.rows.empty() && std::fwrite(r.rows.data(), 4, r.rows.size(), f) != r.rows.size())) {
-            err = "the tower's embeddings file's write failed";
-            return false;
-        }
+        ok = ok && std::fwrite(head, 4, 5, f) == 5 &&
+             (r.rows.empty() || std::fwrite(r.rows.data(), 4, r.rows.size(), f) == r.rows.size());
     }
-    return true;
+    return written(f, ok, path) ? true : (err = "the tower's embeddings file's write failed", false);
 }
 }  // namespace
 
@@ -175,6 +173,7 @@ HostLoop::HostLoop(model::Model& m, const model::ModelSpec& spec, conv::Store& s
     // request to a family without one is refused at admission (admit()); the loan the planner counts is
     // the spec's (ModelSpec::vision), booked by the host's plan (host_main.cpp's demand_of).
     tower_ = m_.tower();
+    if (tower_ && cfg_.vision_dev >= 0) tower_->set_device(cfg_.vision_dev);
     max_width_ = 1 + cfg_.max_draft;
     widths_ = DraftWidth(cfg_.rows, max_width_);
     rows_.resize((size_t) cfg_.rows);
@@ -227,6 +226,7 @@ HostLoop::~HostLoop() {
         std::lock_guard lk(enc_mu_);
         enc_quit_ = true;
     }
+    if (pic_running_) pic_running_->abandoned.store(true);   // (an encode under way ends now)
     enc_cv_.notify_all();
     if (enc_th_.joinable()) enc_th_.join();
     pic_cache_.clear();   // (mmproj-reserve-142: the picture cache is host RAM for this loop only - freed on unload)
@@ -334,6 +334,7 @@ bool HostLoop::step() {
     admit();
     for (Row& r : rows_)
         if (r.used && r.phase == Phase::opening && !r.cancel && !r.hold.sits_out(now_ms())) worked |= open(r);
+    worked |= pic_turn();
     double model_ms = 0;
     read_rows(model_ms, worked);
     {
@@ -523,9 +524,7 @@ void HostLoop::admit() {
         }
         find_state(r);
         // (host-pictures-141 step 1: the picture's blob is read here - not IMG1, or a family without a tower:
-        //  the request ended above.  (gl-pictures-141 step 5) the encode's place and start run in open(), once
-        //  the row's conversation exists: R1's order parks the room before the encode starts, and the place
-        //  counts the asking conversation's own bytes - a new chat's record is created in open())
+        //  the request ended above.  The encode is asked for in open(), once the row's conversation exists)
         r.pic_heads = std::move(pic_heads);
         r.used = true;
         ++stats_.admitted;
@@ -606,14 +605,10 @@ bool HostLoop::open(Row& r) {
     r.rec = rec;
     r.hold.clear();
     r.reused = (int64_t) rec->fed.size();
-    // (gl-pictures-141 step 5) first the place: R1's order's room is parked before the encode starts, so the
-    // program finds its room when it allocates.  (host-pictures-141 step 1) the encode starts here - on its
-    // own thread, beside every other row's reads and steps; the read runs once the tower's rows have landed.
-    // Pictures inside the state the record already holds need none.
-    if (!r.req.pictures.empty() && first_picture(r, r.reused) >= 0) {
-        pic_place(r, rec);
-        pic_start(r);
-    }
+    // (host-pictures-141 step 1) the encode is asked for here and runs on its own thread, beside every other row's
+    // reads and steps (pic_turn); the read runs once the tower's rows have landed.  Pictures inside the state the
+    // record already holds need none.
+    if (!r.req.pictures.empty() && first_picture(r, r.reused) >= 0) pic_start(r);
     r.phase = Phase::reading;
     r.t_read = Clock::now();
     if (r.reused == 0) {
@@ -791,10 +786,9 @@ bool HostLoop::open_with_root(Row& r) {
 
 bool HostLoop::read_one(Row& r) {
     // (gl-pictures-141 step 5) the place parked this row's own record to make the encode's room: it stays
-    // parked while the encode runs - the read waits for the rows anyway - and goes back when the encode
-    // lands (restore_pics below); a cancel's pic_drop leaves it parked - the store's own semantics
-    if (r.pic && !r.pic->done.load() && !r.pic_parked.empty() &&
-        std::find(r.pic_parked.begin(), r.pic_parked.end(), r.rec) != r.pic_parked.end())
+    // parked while the encode runs - the read waits for the rows anyway - and goes back when it lands (pic_turn)
+    if (r.pic && !r.pic->done.load() &&
+        std::find(r.pic->parked.begin(), r.pic->parked.end(), r.rec->id) != r.pic->parked.end())
         return false;
     if (!resume(r)) return false;
     if (r.rec->fed.empty() && cfg_.root_min > 0 && open_with_root(r)) return false;
@@ -807,9 +801,6 @@ bool HostLoop::read_one(Row& r) {
         if (!r.pic) pic_start(r);   // (the state serves less than its match said)
         if (!r.pic->done.load()) upto = std::max(pos, std::min(total, start));
         else {
-            // (gl-pictures-141 step 5) the encode has landed: the room it took goes back before the read runs
-            // (ok or refused - a refused encode's room goes back too; the read is not running)
-            restore_pics(r);
             if (r.pic->failed.load()) return fail(r, "the picture could not be encoded: " + r.pic->err, false), true;
             if (!r.pic_built && !pic_build(r, total, err)) return fail(r, err, false), true;
         }
@@ -1030,7 +1021,7 @@ bool HostLoop::encode_cached(const std::shared_ptr<PicJob>& job, std::string& er
         }
         const std::string miss_blob = part + ".img1";
         if (!write_img1_file(miss_blob, misses, err)) return false;
-        const bool ok = tower_->encode(miss_blob, part, err, &job->abandoned);
+        const bool ok = run_tower(*job, miss_blob, part, err);
         std::error_code ec;
         std::filesystem::remove(miss_blob, ec);
         if (!ok) {
@@ -1075,65 +1066,120 @@ bool HostLoop::encode_cached(const std::shared_ptr<PicJob>& job, std::string& er
         return true;
     }
     for (size_t m = 0; m < misses.size(); ++m) {
+        const auto bytes = [](const Sve1Record& r) { return (uint64_t) r.rows.size() * sizeof(float); };
+        if (bytes(fresh[m]) > cfg_.pic_cache_bytes) continue;
+        pic_cache_held_ += bytes(fresh[m]);
         pic_cache_.push_back({keys[miss_of[m]], std::move(fresh[m])});
-        while ((int) pic_cache_.size() > cfg_.pic_cache_cap) pic_cache_.pop_front();   // oldest out
+        while ((int) pic_cache_.size() > cfg_.pic_cache_cap || pic_cache_held_ > cfg_.pic_cache_bytes) {   // oldest out
+            pic_cache_held_ -= bytes(pic_cache_.front().second);
+            pic_cache_.pop_front();
+        }
     }
     return true;
 }
 
+// One picture encode on the backend its place chose.  One that fails on the card runs again on the CPU: the room was
+// measured, not reserved.
+bool HostLoop::run_tower(const PicJob& job, const std::string& blob, const std::string& out, std::string& err) {
+    tower_->set_gpu(job.gpu);
+    if (tower_->encode(blob, out, err, &job.abandoned)) return true;
+    if (!job.gpu || job.abandoned.load()) return false;
+    std::fprintf(stderr, "[host] slot %d: the picture's encode failed on the card (%s) - it runs on the CPU\n", job.slot,
+                 err.c_str());
+    err.clear();
+    tower_->set_gpu(false);
+    return tower_->encode(blob, out, err, &job.abandoned);
+}
+
 void HostLoop::pic_start(Row& r) {
     auto job = std::make_shared<PicJob>();
+    job->slot = r.req.slot;
     job->blob = r.req.pictures;
-    {
-        std::lock_guard lk(enc_mu_);
-        static const std::string tag = [] {
+    static const std::string tag = [] {
 #if defined(_WIN32)
-            return "-pid" + std::to_string((long long) ::_getpid()) + "-";
+        return "-pid" + std::to_string((long long) ::_getpid()) + "-";
 #else
-            return "-pid" + std::to_string((long long) ::getpid()) + "-";
+        return "-pid" + std::to_string((long long) ::getpid()) + "-";
 #endif
-        }();
-        job->out = (std::filesystem::temp_directory_path() / ("saguaro-host-vision" + tag +
-                                                              std::to_string(++enc_n_) + ".sve"))
-                       .string();
-        enc_queue_.push_back(job);
-        if (!enc_th_.joinable()) enc_th_ = std::thread([this] { encode_loop(); });
-    }
+    }();
+    job->out = (std::filesystem::temp_directory_path() / ("saguaro-host-vision" + tag + std::to_string(++enc_n_) + ".sve"))
+                   .string();
+    pic_queue_.push_back(job);
     r.pic = job;
-    enc_cv_.notify_one();
+}
+
+// The encodes, one at a time: the room of one that has landed goes back, then the next one's place is chosen - with the
+// memory as it is now, not as it was when the request came - and it goes to the encoder thread.
+bool HostLoop::pic_turn() {
+    bool worked = false;
+    if (pic_running_ && pic_running_->done.load()) {
+        restore_pics(*pic_running_);
+        pic_running_.reset();
+        worked = true;
+    }
+    while (!pic_running_ && !pic_queue_.empty()) {
+        const std::shared_ptr<PicJob> job = pic_queue_.front();
+        pic_queue_.pop_front();
+        const auto row = std::find_if(rows_.begin(), rows_.end(), [&](const Row& r) { return r.used && r.pic == job; });
+        if (row == rows_.end()) continue;   // (its request ended)
+        pic_place(*row);
+        pic_running_ = job;
+        {
+            std::lock_guard lk(enc_mu_);
+            enc_queue_.push_back(job);
+            if (!enc_th_.joinable()) enc_th_ = std::thread([this] { encode_loop(); });
+        }
+        enc_cv_.notify_one();
+        worked = true;
+    }
+    return worked;
 }
 
 void HostLoop::encode_loop() {
+    bool loaded = false;   // an encode ran since the encoder's memory went back
     for (;;) {
         std::shared_ptr<PicJob> job;
         {
             std::unique_lock lk(enc_mu_);
-            enc_cv_.wait(lk, [this] { return enc_quit_ || !enc_queue_.empty(); });
+            const auto due = [this] { return enc_quit_ || !enc_queue_.empty(); };
+            if (!loaded) enc_cv_.wait(lk, due);
+            else if (!enc_cv_.wait_for(lk, std::chrono::duration<double>(cfg_.pic_idle_s), due)) {
+                lk.unlock();
+                tower_->release();
+                loaded = false;
+                continue;
+            }
             if (enc_quit_) return;
             job = enc_queue_.front();
             enc_queue_.pop_front();
         }
-        if (job->abandoned.load()) {   // the row ended before the encode: nobody reads the answer
+        const auto landed = [&] {   // run()'s wait carries pics_ready(): a landed encode wakes the loop
             job->done.store(true);
+            std::lock_guard lk(mu_);
+            cv_.notify_one();
+        };
+        if (job->abandoned.load()) {   // the row ended before the encode: nobody reads the answer
+            landed();
             continue;
         }
         std::string err;
         const bool ok = cfg_.pic_cache_cap > 0
                             ? encode_cached(job, err)
-                            : tower_ && tower_->encode(job->blob, job->out, err, &job->abandoned);
+                            : tower_ && run_tower(*job, job->blob, job->out, err);
+        loaded = tower_ != nullptr;
+        if (loaded && !job->parked.empty()) {   // the parked chats come back next: the encoder's memory goes first
+            tower_->release();
+            loaded = false;
+        }
         if (job->abandoned.load()) {   // the row ended mid-encode: its file goes, its answer is nobody's
             std::error_code ec;
             std::filesystem::remove(std::filesystem::path(job->out), ec);
-            job->done.store(true);
+            landed();
             continue;
         }
         job->err = err;
         job->failed.store(!ok);
-        job->done.store(true);
-        {
-            std::lock_guard lk(mu_);
-            cv_.notify_one();   // run()'s wait carries pics_ready(): a landed encode wakes the loop
-        }
+        landed();
     }
 }
 
@@ -1179,6 +1225,7 @@ bool HostLoop::pic_build(Row& r, int64_t total, std::string& err) {
 }
 
 bool HostLoop::pics_ready() const {
+    if (pic_running_ && pic_running_->done.load()) return true;
     for (const Row& r : rows_)
         if (r.used && r.phase == Phase::reading && !r.hold.waiting && r.pic && !r.pic_built && r.pic->done.load()) return true;
     return false;
@@ -1186,11 +1233,6 @@ bool HostLoop::pics_ready() const {
 
 void HostLoop::pic_drop(Row& r) {
     if (!r.pic) return;
-    // (gl-pictures-141 step 5) the parked room's bookkeeping goes with the row - the records stay parked
-    // (the next admission's tier check brings them back; restoring an abandoned encode's room while the
-    // program still runs would take the room back from the encode that is still holding it)
-    r.pic_parked.clear();
-    r.pic_gpu = false;
     r.pic->abandoned.store(true);
     std::error_code ec;
     std::filesystem::remove(std::filesystem::path(r.pic->out), ec);
@@ -1221,32 +1263,34 @@ void HostLoop::keep_checkpoint(Row& r) {
 // (gl-pictures-141 step 5) R1's order for this picture request's encode, from the facts at this moment
 // (Q9: reported, not planned - nothing is reserved at load): the tower answers where the encode should run
 // and how much room the park must make; the room is parked here - the idle device-tier records oldest
-// first, then the asking conversation's own (its read waits for the rows anyway) - and the tower told the
+// first, then the asking conversation's own (its read waits for the rows anyway) - and the job carries the
 // backend.  A park that falls short of the plan's room runs the encode on the CPU (the plan's room was not
 // there at this moment), and the partial park goes back best-effort.
-void HostLoop::pic_place(Row& r, conv::Record* rec) {
-    r.pic_gpu = false;
-    r.pic_parked.clear();
+void HostLoop::pic_place(Row& r) {
+    conv::Record* rec = r.rec;
+    PicJob& job = *r.pic;
     if (!tower_ || !rec) return;   // (a picture request without a tower is refused at admission - never here)
 
     model::vision::PlaceFacts facts;
     facts.loan = tower_->peak_bytes();
-    if (cfg_.head_dev >= 0 && mem_.device_backed()) {
+    const int dev = cfg_.vision_dev;
+    if (dev >= 0 && mem_.device_backed()) {
         size_t free_b = 0, total_b = 0;
-        mem_.mem_info(cfg_.head_dev, &free_b, &total_b);
+        mem_.mem_info(dev, &free_b, &total_b);
         facts.free_vram = free_b;
     }
     if (const auto ram = maya::platform::host_ram_available_bytes()) facts.host_ram = *ram;
 
-    // the parkable room: the idle device-tier records' bytes (oldest first - the LRU's own order) plus the
+    // the parkable room: the idle device-tier records' bytes on the encoder's card (oldest first - the LRU's own order) plus the
     // asking one's own.  The asking one's bytes are counted here and parked last, only if the idle ones
     // fall short (less disruption to the read that is waiting on them).
     std::vector<conv::Record*> idle;
-    uint64_t parkable = store_.device_bytes(*rec);
+    const bool own = reading_.row != &r;   // (its text before the picture is being read: its state stays)
+    uint64_t parkable = own ? store_.device_bytes(*rec, dev) : 0;
     for (conv::Record* p : store_.records()) {
         if (p == rec || p->tier != conv::Tier::device || p->busy) continue;
         idle.push_back(p);
-        parkable += store_.device_bytes(*p);
+        parkable += store_.device_bytes(*p, dev);
     }
     std::sort(idle.begin(), idle.end(),
               [](const conv::Record* a, const conv::Record* b) { return a->stamp < b->stamp; });
@@ -1254,7 +1298,6 @@ void HostLoop::pic_place(Row& r, conv::Record* rec) {
 
     const model::vision::PlacePlan plan = tower_->place(facts);
     if (!plan.gpu) {
-        tower_->set_gpu(false);
         std::fprintf(stderr,
                      "[host] slot %d: the picture's encode runs on the CPU (R1's order: the loan %llu MiB, "
                      "free %llu MiB, parkable %llu MiB)\n",
@@ -1268,7 +1311,7 @@ void HostLoop::pic_place(Row& r, conv::Record* rec) {
     std::string perr;
     for (conv::Record* p : idle) {
         if (parked >= plan.park_bytes) break;
-        const uint64_t bytes = store_.device_bytes(*p);
+        const uint64_t bytes = store_.device_bytes(*p, dev);
         if (!bytes) continue;
         if (!store_.park(*p, perr)) {
             std::fprintf(stderr, "[host] slot %d: the room's park could not move a record (%s) - the encode "
@@ -1278,8 +1321,8 @@ void HostLoop::pic_place(Row& r, conv::Record* rec) {
         parked += bytes;
         parked_recs.push_back(p);
     }
-    if (parked < plan.park_bytes && rec->tier == conv::Tier::device) {
-        const uint64_t bytes = store_.device_bytes(*rec);
+    if (parked < plan.park_bytes && own && rec->tier == conv::Tier::device) {
+        const uint64_t bytes = store_.device_bytes(*rec, dev);
         if (bytes && store_.park(*rec, perr)) {
             parked += bytes;
             parked_recs.push_back(rec);
@@ -1293,7 +1336,6 @@ void HostLoop::pic_place(Row& r, conv::Record* rec) {
                 std::fprintf(stderr, "[host] slot %d: the picture's room went back nowhere (%s) - the "
                                      "conversation reads anew next turn\n", r.req.slot, rerr.c_str());
         }
-        tower_->set_gpu(false);
         std::fprintf(stderr,
                      "[host] slot %d: the picture's encode runs on the CPU (R1's order: the loan %llu MiB, "
                      "the park reached %llu of %llu MiB)\n",
@@ -1302,9 +1344,8 @@ void HostLoop::pic_place(Row& r, conv::Record* rec) {
         return;
     }
 
-    tower_->set_gpu(true);
-    r.pic_gpu = true;
-    r.pic_parked = std::move(parked_recs);
+    job.gpu = true;
+    for (const conv::Record* p : parked_recs) job.parked.push_back(p->id);
     std::fprintf(stderr,
                  "[host] slot %d: the picture's encode runs on a card (R1's order: the loan %llu MiB, free "
                  "%llu MiB, the park made %llu MiB of %zu record(s))\n",
@@ -1312,22 +1353,23 @@ void HostLoop::pic_place(Row& r, conv::Record* rec) {
                  (unsigned long long) (parked >> 20), parked_recs.size());
 }
 
-// (gl-pictures-141 step 5) the parked room goes back when the encode lands (read_one, once the encode's
-// done flag is up - ok or refused): the records in the reverse of the park's order, each one that is still
-// parked.  A record a later admission already restored stays as it is (make_resident is idempotent, but
-// the skip keeps the order honest); one that cannot come back stays parked - the store's own semantics
-// ("the request reads anew, and the conversation is still there for the next one").
-void HostLoop::restore_pics(Row& r) {
-    if (r.pic_parked.empty()) return;
+// (gl-pictures-141 step 5) the parked room goes back when the encode lands (pic_turn - ok or refused), in the
+// reverse of the park's order.  By id: while the encode ran a parked chat may have been dropped, gone to its file,
+// left for another engine or been taken by another row - those stay as they are.  One that cannot come back stays parked, and is there for its next request.
+void HostLoop::restore_pics(const PicJob& job) {
+    const conv::Record* own = nullptr;
+    for (const Row& r : rows_)
+        if (r.used && r.pic.get() == &job) own = r.rec;
     std::string rerr;
-    for (auto it = r.pic_parked.rbegin(); it != r.pic_parked.rend(); ++it) {
-        conv::Record* p = *it;
-        if (!p || p->tier == conv::Tier::device) continue;
+    for (auto it = job.parked.rbegin(); it != job.parked.rend(); ++it) {
+        conv::Record* p = nullptr;   // (looked up each time: bringing one back may drop another)
+        for (conv::Record* x : store_.records())
+            if (x->id == *it) p = x;
+        if (!p || p->tier != conv::Tier::host || p->leaving || p->out || (p->busy && p != own)) continue;
         if (!store_.make_resident(*p, rerr))
             std::fprintf(stderr, "[host] slot %d: the picture's room did not come back (%s) - the "
-                                 "conversation reads anew next turn\n", r.req.slot, rerr.c_str());
+                                 "conversation stays in host memory\n", job.slot, rerr.c_str());
     }
-    r.pic_parked.clear();
 }
 
 bool HostLoop::emit(Row& r, int32_t tok, const sample::LogprobRow* lp) {

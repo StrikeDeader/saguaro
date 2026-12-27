@@ -25,6 +25,8 @@ GlimmerTower::GlimmerTower(const Config& cfg) : cfg_(cfg) {
         throw std::runtime_error("glimmer: the vision tower's mmproj is not configured");
     if (!fs::is_regular_file(cfg_.mmproj, ec))
         throw std::runtime_error("glimmer: the mmproj " + cfg_.mmproj + " is not a file");
+    weights_ = fs::file_size(cfg_.mmproj, ec);
+    if (ec) weights_ = 0;
     proc_ = std::make_unique<VisionProc>();
 }
 
@@ -33,12 +35,17 @@ GlimmerTower::~GlimmerTower() {
     stop_locked();
 }
 
+void GlimmerTower::release() {
+    std::lock_guard lk(mu_);
+    stop_locked();
+}
+
 uint64_t GlimmerTower::peak_bytes() const {
     return saguaro::model::glimmer::kVisionLoanEstimate;
 }
 
-void GlimmerTower::stop_locked() {
-    if (proc_) proc_->stop();
+void GlimmerTower::stop_locked(bool now) {
+    if (proc_) proc_->stop(now);
     started_ = false;
     running_gpu_ = false;   // (step 5) a stopped program has no backend; the next encode starts one
 }
@@ -48,11 +55,12 @@ saguaro::model::vision::PlacePlan GlimmerTower::place(const saguaro::model::visi
     // park then the encode (the loop parks park_bytes on its own thread before the encode starts); else
     // the CPU (the CPU program, nothing parked).
     saguaro::model::vision::PlacePlan plan;
-    if (f.free_vram >= f.loan) {
+    const uint64_t all = running_gpu_ ? 0 : f.loan + weights_;
+    if (f.free_vram >= all) {
         plan.gpu = true;
         return plan;
     }
-    const uint64_t need = f.loan - f.free_vram;
+    const uint64_t need = all - f.free_vram;
     if (f.parkable >= need && f.host_ram >= need) {
         plan.gpu = true;
         plan.park_bytes = need;
@@ -75,7 +83,7 @@ bool GlimmerTower::on_gpu() const {
     return on_gpu_;
 }
 
-bool GlimmerTower::ensure_running(std::string& err) {
+bool GlimmerTower::ensure_running(std::string& err, const std::atomic<bool>* abandon) {
     if (started_ && proc_ && proc_->alive() && running_gpu_ == want_gpu_) return true;
     // a program that died, or running at the other backend: a fresh one for this encode (QFN's restart;
     // Q9's place is per encode - a backend switch is a restart, never a reconfiguration)
@@ -87,17 +95,17 @@ bool GlimmerTower::ensure_running(std::string& err) {
         args.push_back("--threads");
         args.push_back(std::to_string(cfg_.threads));
     }
-    if (!proc_->start(args, err)) {
+    if (!proc_->start(args, err, want_gpu_ ? one_card_env(dev_) : ProcEnv{})) {
         err = "glimmer: the vision program could not start: " + err;
         started_ = false;
         return false;
     }
     // the READY handshake (strata_vision.cpp's READY line): the program says its width, or its refusal
     std::string line;
-    if (!proc_->readline(line, err)) {
+    if (!proc_->readline(line, err, abandon)) {
         if (err.empty()) err = "the vision program ended before READY";
         err = "glimmer: " + err;
-        stop_locked();
+        stop_locked(abandon && abandon->load());
         return false;
     }
     if (line.rfind("READY ", 0) != 0) {
@@ -115,7 +123,7 @@ bool GlimmerTower::ensure_running(std::string& err) {
         return false;
     }
     started_ = true;
-    running_gpu_ = want_gpu_;   // (step 5) the program now runs at the backend the place told
+    running_gpu_ = want_gpu_.load();   // (step 5) the program now runs at the backend the place told
     on_gpu_ = want_gpu_;
     return true;
 }
@@ -124,7 +132,7 @@ bool GlimmerTower::encode(const std::string& blob, const std::string& out, std::
                           const std::atomic<bool>* abandon) {
     std::lock_guard lk(mu_);
     if (abandon && abandon->load()) { err = "glimmer: the encode was abandoned"; return false; }
-    if (!ensure_running(err)) return false;
+    if (!ensure_running(err, abandon)) return false;
     // the quoted paths (the program's rule; a space in a path broke QFN's reader once - #480, and the blob's
     // path is the server's, which the tower cannot bound)
     const std::string cmd = "ENC \"" + blob + "\" \"" + out + "\"";
@@ -134,9 +142,9 @@ bool GlimmerTower::encode(const std::string& blob, const std::string& out, std::
         return false;
     }
     std::string line;
-    if (!proc_->readline(line, err)) {
+    if (!proc_->readline(line, err, abandon)) {   // (abandoned: the program ends with it, the next picture's starts anew)
         err = "glimmer: the vision program ended mid-encode: " + err;
-        stop_locked();
+        stop_locked(abandon && abandon->load());
         return false;
     }
     if (abandon && abandon->load()) { err = "glimmer: the encode was abandoned"; return false; }

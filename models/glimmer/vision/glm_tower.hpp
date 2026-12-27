@@ -72,7 +72,8 @@ public:
     bool on_gpu() const override;
 
     // (gl-pictures-141 step 5) R1's order - glm_vision.hpp's choose_place's own - on the seat's loan:
-    // free VRAM now, else the K/V park then the encode (park_bytes = loan - free_vram), else the CPU.
+    // free VRAM now, else the K/V park then the encode, else the CPU.  The need is the loan and the tower's
+    // weights; none where the program already runs on the card - it holds both.
     // choose_place itself takes the family's Loan formula (loan_for()'s per-card figures, the card-side
     // reader's); the host's place uses the seat's figure (peak_bytes()), so the place agrees with what the
     // plan guaranteed - the two agree within the plan's band (kVisionLoanEstimate is that band's figure).
@@ -86,10 +87,12 @@ public:
     // the running one is at the other), so it never blocks on a program start either.  The per-encode
     // semantics hold: encode N read the flag at its start; encode N+1 reads what this encode's place set.
     void set_gpu(bool gpu) override;
+    void set_device(int dev) override { dev_ = dev; }
+    void release() override;   // the program ends: its weights, buffers and context go with it
 
 private:
-    bool ensure_running(std::string& err);   // the lazy start + the READY handshake (mu_ held)
-    void stop_locked();                      // QUIT + reap (mu_ held)
+    bool ensure_running(std::string& err, const std::atomic<bool>* abandon);   // the lazy start + the READY handshake (mu_ held)
+    void stop_locked(bool now = false);   // QUIT (now: killed) + reap (mu_ held)
 
     Config cfg_;
     // (the review's F1) mu_ guards the program's lifecycle - encode (the encoder thread) vs ~GlimmerTower
@@ -100,7 +103,9 @@ private:
     bool started_ = false;
     bool on_gpu_ = false;
     std::atomic<bool> want_gpu_{false};   // (step 5) the backend the next encode's program starts at
-    bool running_gpu_ = false;            // (step 5) the backend the running program has
+    int dev_ = -1;                        // the card a program on the GPU sees alone (-1: every card this process sees)
+    uint64_t weights_ = 0;                // the mmproj's bytes: on the card while the program runs there
+    std::atomic<bool> running_gpu_{false};   // (step 5) the backend the running program has
 };
 
 }  // namespace glimmer::vision

@@ -453,7 +453,7 @@ mem::ModelDemand demand_of(const sm::ModelSpec& s, int rows, int width) {
     // must (the first card's line) and the K/V guarantee yields to it.  Q9: the weights stay in the tower's
     // own RAM and go to the card per encode; only the activations are a loan, and between encodes none
     // exists (the room is the expert cache's)
-    if (s.vision) d.vision_loan_bytes = s.vision->peak_bytes;
+    if (s.vision) d.vision_loan_bytes = s.vision->peak_bytes, d.overhead_host_bytes += sched::kPicCacheBytes;
     return d;
 }
 
@@ -1079,6 +1079,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     if (hc.chunk < chunk)
         std::fprintf(stderr, "[host] read chunk %d -> %d: a read chunk stays within the K/V window's half\n", chunk, hc.chunk);
     hc.head_dev = !memory->device_backed() ? -1 : spec.placement ? spec.placement->logits_dev : a.devices[0];
+    hc.vision_dev = memory->device_backed() ? a.devices[0] : -1;   // (the planner books the loan on the set's first card)
     if (book_as_used || budget->elastic.on)
         hc.on_quiet = [budget, mem = memory.get()] {
             for (int d : budget->cards.devs) budget->cards.quiet(d, budget->store->card_bytes(d));   // the cache takes back first

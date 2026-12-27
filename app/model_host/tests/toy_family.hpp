@@ -23,6 +23,10 @@
 
 #include "saguaro/model/model.hpp"
 
+#include <chrono>
+#include <thread>
+#include <mutex>
+#include <deque>
 #include <atomic>
 #include <cstdint>
 #include <vector>
@@ -68,6 +72,11 @@ public:
     // parkable parked - the parking cases' knobs.
     saguaro::model::vision::PlacePlan place(const saguaro::model::vision::PlaceFacts& f) const override;
     // the backend the loop told (the tests read it: the loop's pic_place calls set_gpu before pic_start)
+    void set_device(int dev) override { device = dev; }
+    void release() override {
+        ++releases;
+        while (release_held) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     void set_gpu(bool gpu) override {
         last_gpu_ = gpu;
         ++gpu_calls_;
@@ -85,6 +94,17 @@ public:
     int place_mode = 0;          // (step 5) 0: GPU when the free VRAM covers the loan, else CPU (never parks);
                                  //    1: the fixed plan below; 2: the GPU with everything parkable parked
     bool place_gpu = false;      // (step 5) modes 1/2's answer
+    mutable saguaro::model::vision::PlaceFacts facts;   // what the last place() was told
+    int device = -1;             // the card the loop named
+    mutable std::deque<saguaro::model::vision::PlacePlan> plans;   // ... or one after the other, first
+    mutable int places = 0;
+    std::atomic<int> releases{0};
+    std::atomic<bool> release_held{false};  // the test holds a release until it lets go
+    std::atomic<bool> fail_on_gpu{false};   // an encode told the card fails
+    std::vector<bool> ran_on_gpu() const {  // where each encode was told to run as it began
+        std::lock_guard lk(mu_);
+        return ran_;
+    }
     uint64_t place_park = 0;     // (step 5) mode 1's park room
 
 private:
@@ -93,6 +113,8 @@ private:
     bool on_gpu_ = false;
     std::atomic<int> encodes_{0};   // (host-pictures-141 step 4) the encode thread counts, the test reads
     std::atomic<bool> last_gpu_{false};   // (step 5) the backend the loop's pic_place told
+    mutable std::mutex mu_;
+    std::vector<bool> ran_;
     std::atomic<int> gpu_calls_{0};       // (step 5) how many times it told
 };
 

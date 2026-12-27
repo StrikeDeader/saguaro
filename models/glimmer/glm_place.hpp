@@ -728,7 +728,8 @@ inline VisionPlan vision_route(const VisionAsk& a) {
 
 // The loan's planning figure (PLAN-glimmer section 6, ESTIMATE until GL1.5 measures vision-memory.json):
 // the activations at 4,096 tokens (~1.5 GiB) + the layer-streaming buffer (~0.2) + the vision process's
-// context (~0.3) on CUDA / HIP.  Only during an encode; nothing is reserved at load (Q9).
+// context (~0.3) on CUDA / HIP.  Not in it: the tower's weights, which vision-glimmer keeps on the card while it runs
+// (GlimmerTower::place asks for both; the program ends soon after the encode).  Only during an encode; nothing is reserved at load (Q9).
 inline constexpr uint64_t kVisionLoanEstimate = (uint64_t) (1.8 * 1024 * 1024 * 1024);
 
 }  // namespace saguaro::model::glimmer

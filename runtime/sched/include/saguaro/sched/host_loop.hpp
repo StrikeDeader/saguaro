@@ -63,6 +63,7 @@ struct HostConfig {
     double beside_ms = 1000;
     double read_starve_s = 20;   // beside decoding rows the read with the least left goes first, one that got no call for this long before it (QFN's)
     int head_dev = 0;        // the device the logits window lives on (the head's; -1: host)
+    int vision_dev = -1;     // the card a picture is encoded on: the one the plan books the loan on (-1: none)
     double age_step_s = 60;  // ARCH 7's admission aging: +1 rank a step, at most +3, at most 9
     double save_delay_s = 120;  // a conversation idle this long is saved to the session dir (QFN's turn-save
                                 // delay), while the loop has nothing else to do; < 0: only at exit
@@ -82,8 +83,10 @@ struct HostConfig {
     std::function<void()> on_quiet;   // the host's own quiet point before the family's (book as used: take_back)
     std::string vision_file;          // the picture encoder's file (the mmproj): part of every picture's cache key
                                       // (mmproj-reserve-142 step 2; empty: the key is the picture alone)
+    double pic_idle_s = 10;           // the picture encoder's memory goes back after this long without an encode
     int pic_cache_cap = 64;           // the picture-encoding cache's entries (QFN's Vision cap, serve/qfn_engine.py):
                                       // host RAM, oldest out; 0: every request encodes again
+    uint64_t pic_cache_bytes = kPicCacheBytes;   // ... and its bytes: the oldest leave past either
 };
 
 // One request (the wire's bgen). `slot` is the request's handle on the wire (batch_token's flags), chosen by
@@ -208,6 +211,10 @@ private:
         std::atomic<bool> failed{false};      // the tower refused or failed: err says why
         std::atomic<bool> abandoned{false};   // the row ended before the read: the encoder skips it
         std::string err;                      // the tower's words (written before done / failed)
+        int slot = -1;                        // the request's (the log lines')
+        // chosen when the encode starts (pic_place), before the encoder thread has the job
+        bool gpu = false;
+        std::vector<uint64_t> parked;         // the chats parked for its room, by Record::id: one may be dropped meanwhile
     };
     struct Row {
         bool used = false;
@@ -245,11 +252,6 @@ private:
         bool pic_built = false;
         std::vector<model::PictureRows> pic_rows;
         std::vector<std::vector<float>> pic_bufs;
-        // (gl-pictures-141 step 5) the place this row's encode was told to run at, and the records parked
-        // to make its room (idle first, then the asking conversation's own - restored when the encode
-        // lands, pic_drop covering finish / fail / a cancel)
-        bool pic_gpu = false;
-        std::vector<conv::Record*> pic_parked;
         int lane = -1;              // the step it is in
         uint64_t turn = 0;          // its last step: the group takes the chats that waited longest
         Clock::time_point t_submit, t_admit, t_first, t_read;   // t_read: its read's last call, or its start
@@ -326,7 +328,9 @@ private:
     // job->out for pic_build.  False + err: the blob or the tower's answer would not read.  The cache is
     // this thread's alone (encode_loop is the only caller); the HostLoop destructor frees it (unload).
     bool encode_cached(const std::shared_ptr<PicJob>& job, std::string& err);
-    void pic_start(Row& r);
+    bool run_tower(const PicJob& job, const std::string& blob, const std::string& out, std::string& err);
+    void pic_start(Row& r);   // the row's encode is asked for
+    bool pic_turn();          // the encodes, one at a time: a landed one's room back, the next one placed and started
     int64_t first_picture(const Row& r, int64_t pos) const;
     void note_pictures(Row& r, int64_t end);
     bool pic_build(Row& r, int64_t total, std::string& err);
@@ -336,11 +340,10 @@ private:
     /// hold up the stuck clock or the pause of a held row.
     bool pic_waiting(const Row& r) const { return r.pic && !r.pic_built && !r.pic->done.load(); }
     void pic_drop(Row& r);   // the row's encode's answer file gone (finish / fail / a cancel)
-    // (gl-pictures-141 step 5) R1's order for a picture request's encode, from the facts at the moment it
-    // is admitted (host_loop.cpp): the free VRAM now; else the K/V park, then the encode; else the CPU.
-    // The parked records go back when the encode lands (restore_pics, from read_one and pic_drop).
-    void pic_place(Row& r, conv::Record* rec);
-    void restore_pics(Row& r);
+    // (gl-pictures-141 step 5) R1's order for a picture request's encode, from the facts at the moment it starts
+    // (host_loop.cpp): the free VRAM now; else the K/V park, then the encode; else the CPU.
+    void pic_place(Row& r);
+    void restore_pics(const PicJob& job);
 
     model::Model& m_;
     model::ModelSpec spec_;
@@ -384,6 +387,9 @@ private:
     // the picture cache (mmproj-reserve-142 step 2): one entry per picture, oldest first, in host RAM
     // (the encode thread's alone; freed when the loop is destroyed).  A hit is the newest use: it moves to the back.
     std::deque<std::pair<std::string, Sve1Record>> pic_cache_;
+    uint64_t pic_cache_held_ = 0;   // its rows' bytes
+    std::deque<std::shared_ptr<PicJob>> pic_queue_;   // the encodes asked for, in order (this thread's)
+    std::shared_ptr<PicJob> pic_running_;             // ... and the one the encoder thread has
     // the picture step's encoder thread (started at the first picture request, joined at the loop's end)
     std::thread enc_th_;
     std::mutex enc_mu_;

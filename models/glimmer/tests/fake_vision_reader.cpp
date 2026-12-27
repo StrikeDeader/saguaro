@@ -120,6 +120,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: fake_vision_reader --mmproj <path>\n");
         return 2;
     }
+    if (const char* log = std::getenv("FAKE_VISION_ENV")) {   // (the test's hook: the cards this program sees)
+        const char *cuda = std::getenv("CUDA_VISIBLE_DEVICES"), *hip = std::getenv("HIP_VISIBLE_DEVICES");
+        if (std::FILE* f = std::fopen(log, "wb")) {
+            std::fprintf(f, "%s|%s", cuda ? cuda : "", hip ? hip : "");
+            std::fclose(f);
+        }
+    }
     std::printf("READY %d\n", kNEmb);
     std::fflush(stdout);
     std::string line;
@@ -165,6 +172,7 @@ int main(int argc, char** argv) {
         }
         std::printf("OK %d %d 1\n", count, count * kN);
         std::fflush(stdout);
+        if (file_exists(blob + ".bye")) return 0;   // (the test's program that ends while idle)
     }
     return 0;
 }

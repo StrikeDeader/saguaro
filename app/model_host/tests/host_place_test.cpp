@@ -1016,6 +1016,9 @@ void vision_loan_cases() {
     mem::ModelDemand d2;
     app::card_demand(vis, {0}, 2, 4, &d2, 64);
     CHECK(d2.vision_loan_bytes == 0, "a family without a tower books no loan");
+    CHECK(d.overhead_host_bytes == d2.overhead_host_bytes + saguaro::sched::kPicCacheBytes,
+          "the kept picture encodings' host RAM is booked with a tower (%llu, without one %llu)",
+          (unsigned long long) d.overhead_host_bytes, (unsigned long long) d2.overhead_host_bytes);
 }
 
 // the automatic window is the widest the cards hold (host_main.cpp resolve_window), for a family with an expert cache

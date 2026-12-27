@@ -17,6 +17,7 @@
 #endif
 #include <windows.h>
 #else
+#include <poll.h>
 #include <unistd.h>
 #include <sys/wait.h>
 #include <csignal>
@@ -25,13 +26,48 @@
 #include <cstring>
 #endif
 
+#ifndef _WIN32
+extern char** environ;
+#endif
+
 namespace glimmer::vision {
+
+ProcEnv one_card_env(int dev) {
+    if (dev < 0) return {};
+    auto entry = [&](const char* list) {
+        if (!list || !*list) return std::to_string(dev);
+        std::string rest = list;
+        for (int i = 0; i < dev; ++i) {
+            const size_t comma = rest.find(',');
+            if (comma == std::string::npos) return std::string(list);   // (not this process's numbering: as it is)
+            rest = rest.substr(comma + 1);
+        }
+        return rest.substr(0, rest.find(','));
+    };
+    const char *cuda = std::getenv("CUDA_VISIBLE_DEVICES"), *hip = std::getenv("HIP_VISIBLE_DEVICES");
+    return {{"CUDA_VISIBLE_DEVICES", entry(cuda)}, {"HIP_VISIBLE_DEVICES", entry(hip && *hip ? hip : cuda)}};
+}
+
+namespace {
+// This process's settings with `env`'s in their place, "NAME=value" each.
+std::vector<std::string> merged_env(const char* const* own, const ProcEnv& env) {
+    std::vector<std::string> out;
+    for (; own && *own; ++own) {
+        const std::string e = *own;
+        bool replaced = false;
+        for (const auto& [name, value] : env) replaced |= e.rfind(name + "=", 0) == 0;
+        if (!replaced) out.push_back(e);
+    }
+    for (const auto& [name, value] : env) out.push_back(name + "=" + value);
+    return out;
+}
+}  // namespace
 
 #ifdef _WIN32
 
 VisionProc::~VisionProc() { stop(); }
 
-bool VisionProc::start(const std::vector<std::string>& args, std::string& err) {
+bool VisionProc::start(const std::vector<std::string>& args, std::string& err, const ProcEnv& env) {
     stop();
     if (args.empty() || args[0].empty()) {
         err = "no program";
@@ -67,8 +103,13 @@ bool VisionProc::start(const std::vector<std::string>& args, std::string& err) {
     si.hStdInput = in_read;
     si.hStdOutput = out_write;
     si.hStdError = GetStdHandle(STD_ERROR_HANDLE);   // the program's warnings are this process's (POSIX's rule too)
+    std::string block;   // (every setting ends in a NUL, the block in one more)
+    if (!env.empty()) {
+        for (const std::string& e : merged_env(_environ, env)) block += e + '\0';
+        block += '\0';
+    }
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+    if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, block.empty() ? nullptr : block.data(), nullptr, &si, &pi)) {
         err = "the program could not start (error " + std::to_string((long) GetLastError()) + ")";
         CloseHandle(out_read);
         CloseHandle(out_write);
@@ -86,7 +127,7 @@ bool VisionProc::start(const std::vector<std::string>& args, std::string& err) {
     return true;
 }
 
-bool VisionProc::readline(std::string& line, std::string& err) {
+bool VisionProc::readline(std::string& line, std::string& err, const std::atomic<bool>* abandon) {
     line.clear();
     if (!h_out_) {
         err = "the vision program is not running";
@@ -95,6 +136,13 @@ bool VisionProc::readline(std::string& line, std::string& err) {
     char c = 0;
     DWORD got = 0;
     while (true) {
+        for (DWORD ready = 0; abandon && PeekNamedPipe((HANDLE) h_out_, nullptr, 0, nullptr, &ready, nullptr) && !ready;) {
+            if (abandon->load()) {
+                err = "the encode was abandoned";
+                return false;
+            }
+            Sleep(10);
+        }
         if (!ReadFile((HANDLE) h_out_, &c, 1, &got, nullptr) || got == 0) {
             const DWORD e = GetLastError();
             if (line.empty()) {
@@ -133,7 +181,7 @@ bool VisionProc::writeline(const std::string& line, std::string& err) {
     return true;
 }
 
-void VisionProc::stop() {
+void VisionProc::stop(bool now) {
     if (!running_) return;
     running_ = false;
     HANDLE proc = (HANDLE) h_proc_;
@@ -145,7 +193,7 @@ void VisionProc::stop() {
         h_in_ = nullptr;
     }
     if (proc) {
-        if (WaitForSingleObject(proc, 2000) == WAIT_TIMEOUT) {
+        if (WaitForSingleObject(proc, now ? 0 : 2000) == WAIT_TIMEOUT) {
             TerminateProcess(proc, 1);
             WaitForSingleObject(proc, 1000);
         }
@@ -158,7 +206,7 @@ void VisionProc::stop() {
     h_proc_ = nullptr;
 }
 
-bool VisionProc::alive() const {
+bool VisionProc::alive() {
     return running_ && h_proc_ && WaitForSingleObject((HANDLE) h_proc_, 0) == WAIT_TIMEOUT;
 }
 
@@ -166,7 +214,7 @@ bool VisionProc::alive() const {
 
 VisionProc::~VisionProc() { stop(); }
 
-bool VisionProc::start(const std::vector<std::string>& args, std::string& err) {
+bool VisionProc::start(const std::vector<std::string>& args, std::string& err, const ProcEnv& env) {
     stop();
     if (args.empty() || args[0].empty()) {
         err = "no program";
@@ -181,6 +229,13 @@ bool VisionProc::start(const std::vector<std::string>& args, std::string& err) {
         if (out_pipe[1] >= 0) close(out_pipe[1]);
         return false;
     }
+    // (made before the fork: this process has other threads, one of which may hold the allocator's lock)
+    std::vector<char*> argv, envp;
+    for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+    const std::vector<std::string> settings = merged_env(environ, env);
+    for (const std::string& e : settings) envp.push_back(const_cast<char*>(e.c_str()));
+    envp.push_back(nullptr);
     const pid_t pid = fork();
     if (pid < 0) {
         err = std::string("the program could not start (") + strerror(errno) + ")";
@@ -198,11 +253,8 @@ bool VisionProc::start(const std::vector<std::string>& args, std::string& err) {
         close(in_pipe[1]);
         close(out_pipe[0]);
         close(out_pipe[1]);
-        std::vector<char*> argv;
-        argv.reserve(args.size() + 1);
-        for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
-        argv.push_back(nullptr);
-        execvp(args[0].c_str(), argv.data());
+        environ = envp.data();
+        execvp(argv[0], argv.data());
         _exit(127);
     }
 #if defined(SIGPIPE)
@@ -225,7 +277,7 @@ bool VisionProc::start(const std::vector<std::string>& args, std::string& err) {
     return true;
 }
 
-bool VisionProc::readline(std::string& line, std::string& err) {
+bool VisionProc::readline(std::string& line, std::string& err, const std::atomic<bool>* abandon) {
     line.clear();
     if (out_fd_ < 0) {
         err = "the vision program is not running";
@@ -233,6 +285,11 @@ bool VisionProc::readline(std::string& line, std::string& err) {
     }
     char c = 0;
     while (true) {
+        for (pollfd p{out_fd_, POLLIN, 0}; abandon && ::poll(&p, 1, 20) <= 0;)
+            if (abandon->load()) {
+                err = "the encode was abandoned";
+                return false;
+            }
         const ssize_t n = ::read(out_fd_, &c, 1);
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -275,7 +332,7 @@ bool VisionProc::writeline(const std::string& line, std::string& err) {
     return true;
 }
 
-void VisionProc::stop() {
+void VisionProc::stop(bool now) {
     if (!running_) return;
     running_ = false;
     // QUIT, then stdin closed: the program's read loop ends on EOF and it cleans up (strata_vision.cpp's exit)
@@ -288,7 +345,7 @@ void VisionProc::stop() {
     }
     if (pid_ > 0) {
         bool gone = false;
-        for (int i = 0; i < 200 && !gone; ++i) {   // up to ~2 s for a clean exit
+        for (int i = 0; i < 200 && !gone && !now; ++i) {   // up to ~2 s for a clean exit
             int st = 0;
             const pid_t w = waitpid(pid_, &st, WNOHANG);
             gone = w == pid_ || w < 0;
@@ -307,8 +364,13 @@ void VisionProc::stop() {
     }
 }
 
-bool VisionProc::alive() const {
-    return running_ && pid_ > 0 && kill(pid_, 0) == 0;
+bool VisionProc::alive() {
+    if (!running_ || pid_ <= 0) return false;
+    int st = 0;   // (kill(pid, 0) finds a program that ended and was not waited for)
+    const pid_t w = waitpid(pid_, &st, WNOHANG);
+    if (w == 0 || (w < 0 && errno == EINTR)) return true;
+    pid_ = -1;
+    return false;
 }
 
 #endif
