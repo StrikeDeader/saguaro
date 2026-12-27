@@ -159,7 +159,10 @@ class ModelsPage(Base):
                 path = self.written(which)
                 plan = models.delete_plan(self.root, path)
                 self.assertTrue(plan["ok"], plan["why"])
-                self.assertEqual([(i["path"], i["what"]) for i in plan["items"]], [(str(self.root / which), "folder")])
+                # (delete_plan resolves its paths - on a Mac /var and /private/var are one folder under two names -
+                #  so the comparison resolves both sides: the real paths, not the spellings)
+                self.assertEqual([(str(Path(i["path"]).resolve()), i["what"]) for i in plan["items"]],
+                                 [(str((self.root / which).resolve()), "folder")])
                 other = self.root / f"saguaro-other-{which}.json"          # (a second config on the same files)
                 cfg = self.read(path)
                 other.write_text(json.dumps({**cfg, "installer": {}}), encoding="utf-8")
