@@ -246,6 +246,7 @@ void HostLoop::submit(Submit s) {
         std::lock_guard lk(mu_);
         s.seq = ++seq_;
         in_submit_.push_back(std::move(s));
+        news_.store(true, std::memory_order_release);
         if (!read_slots_.empty()) yield_.store(true);
     }
     cv_.notify_one();
@@ -441,6 +442,7 @@ void HostLoop::drain() {
         moves.swap(in_moves_);
         quitting = quit_;
         io_ = false;
+        news_.store(false, std::memory_order_release);
     }
     for (const Move& m : moves) {   // (before the requests: a conversation handed over is found by the one that follows it)
         std::string err;
@@ -1473,6 +1475,11 @@ bool HostLoop::emit(Row& r, int32_t tok, const sample::LogprobRow* lp) {
 
 bool HostLoop::decode_turn() {
     bool worked = start_groups();
+    // a request that comes meanwhile is taken in at once (the server sends the next one after its placement), and a read
+    // that has ended makes room for the next
+    if (!under_way_.empty() && cfg_.keep_lanes)
+        while (!m_.landed(under_way_.front()))
+            if (news_.load(std::memory_order_acquire) || (!reading_.empty() && m_.read_landed())) return true;
     for (bool first = true; !under_way_.empty() && (first || m_.landed(under_way_.front())); first = false) {
         finish_group(under_way_.front());
         worked = true;

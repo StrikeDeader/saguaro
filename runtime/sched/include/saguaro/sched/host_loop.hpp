@@ -415,6 +415,7 @@ private:
     std::atomic<bool> stop_{false};   // the model's stop flag: quit() sets it, or the cancel of the chat being read; prefill pieces see it
     mutable std::mutex mu_;
     std::atomic<bool> yield_{false};  // a request came while a read was under way (ReadCtx::yield)
+    std::atomic<bool> news_{false};   // in_submit_ holds a request
     std::vector<int> read_slots_;     // the slots whose read is under way
     std::condition_variable cv_;
     std::vector<Submit> in_submit_;
