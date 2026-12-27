@@ -18,6 +18,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sched.h>
 #include <spawn.h>
 #include <unistd.h>
 #include <sys/wait.h>
@@ -195,7 +196,16 @@ bool VisionProc::start(const std::vector<std::string>& args, std::string& err) {
     posix_spawn_file_actions_adddup2(&io, in_pipe[0], STDIN_FILENO);
     posix_spawn_file_actions_adddup2(&io, out_pipe[1], STDOUT_FILENO);
     pid_t pid = -1;
+#if defined(__linux__)   // the program inherits this thread's CPUs, and the host's threads may be held to one core
+    cpu_set_t own, all;
+    CPU_ZERO(&all);
+    for (int c = 0; c < CPU_SETSIZE; ++c) CPU_SET(c, &all);   // (the kernel keeps the CPUs the process may use)
+    const bool held = sched_getaffinity(0, sizeof own, &own) == 0 && sched_setaffinity(0, sizeof all, &all) == 0;
+#endif
     const int rc = posix_spawnp(&pid, args[0].c_str(), &io, nullptr, argv.data(), environ);
+#if defined(__linux__)
+    if (held) (void) sched_setaffinity(0, sizeof own, &own);
+#endif
     posix_spawn_file_actions_destroy(&io);
     if (rc != 0) {
         err = std::string("the program could not start (") + strerror(rc) + ")";

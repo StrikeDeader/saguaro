@@ -179,6 +179,7 @@ public:
     bool reads_beside() const override { return read_ && read_->beside(); }
     Status read(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override {
         const strata::core::OnDevice on_main(main_);
+        pipe_.clear_host_core();
         return read_ ? read_->read(row, chunk, ctx) : Status::fail("qfn: prefill: not bound");
     }
     Status read_begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override {

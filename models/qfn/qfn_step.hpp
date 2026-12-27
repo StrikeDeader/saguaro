@@ -64,6 +64,9 @@ public:
     bool idle() const { return windows_.empty(); }
     // A read on another thread: the doorbells get a thread of their own meanwhile (nothing with StageServing).
     void read_beside(bool on);
+    /// Before every read: threads that inherited the host thread's core (the prompt path's copy threads; some start only
+    /// with a later read) leave it.
+    void clear_host_core();
 
     // The last layer's output of the row's cells in its last step, [cell][residual floats] on the last stage's card: what
     // the MTP drafter reads.  Complete once the step landed, valid until the seat's next one lands.
