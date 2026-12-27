@@ -15,6 +15,9 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 - Qwen: RAM the engine takes from its experts for a growing chat is now always given back. Before, when a long prompt
   read still used those experts, their RAM stayed taken and unused, and the chat could be refused its memory.
+- Glimmer and NemoChonk: a saved chat's file now carries a checksum. A file that a power loss or a bad disk damaged is
+  noticed when the chat comes back, and the chat is read again from its text instead of going on from wrong data.
+- Inkling: a chat's save is no longer refused when another save finishes while room is made for it.
 - Ling: a prompt that lent a layer's expert slots now keeps a slot out of use when the expert's drive read fails, and
   the request ends with the error; the next request reads the expert again. Before, the slot stayed entered as the
   expert over the prompt's own rows and later answers could be wrong, said nowhere.
