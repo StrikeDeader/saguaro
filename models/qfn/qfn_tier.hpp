@@ -105,6 +105,7 @@ public:
     std::function<bool()> lent_landing;                             // slots lent to a prompt read are still being refilled
     std::function<void(int, int)> on_stage_share;                   // a split's stage takes a new PCIe share (of 256)
     std::function<void(std::vector<uint8_t>&)> async_resident;      // --adapt-async: experts of the round in flight
+    std::function<void(int32_t layer, int32_t in, int32_t out)> swapped;   // a swap has landed: `out` is off the card
     std::function<void()> adapt_fence;                              // --pipeline-windows: windows are in flight
 
     bool init();                                  // the counts, the PCIe share, the refill stream, the overlap
@@ -123,6 +124,8 @@ public:
     cudaStream_t adapt_stream = nullptr;
     // plan v0.3 P6: swaps in flight - (residency index, slot) admitted when adapt_ev has completed
     std::vector<std::pair<int32_t, int32_t>> pending;
+    struct Move { int32_t layer, in, out; };
+    std::vector<Move> moves;   // the pending swaps by expert, for `swapped`
     int pending_age = 0;   // the windows the pending swaps have waited (adapt_lag)
     std::vector<strata::core::reader_fence::AsyncHold> adapt_holds;   // the RAM copies the swaps in flight read
     std::vector<void*> pin_live;   // the swaps' locked arena pages (pin_blob), unlocked once they have landed

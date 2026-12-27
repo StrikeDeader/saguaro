@@ -145,6 +145,12 @@ inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>
         if (pdev[k] < 0) {   // the host tier: per cell in the pinned total, fixed in the host's overhead
             d.kv_bytes_per_token += p.bytes_per_cell;
             d.overhead_host_bytes += p.fixed_bytes * R;
+            if (windowing && p.pinned) {   // (its card's node: the one that runs its layers; past them - a drafter - the last)
+                const model::DevicePlace* at = &pl.devices.back();
+                for (const model::DevicePlace& dp : pl.devices)
+                    if (p.layers.begin >= dp.layers.begin && p.layers.begin < dp.layers.end) at = &dp;
+                d.device_pinned_bytes_per_token[(size_t) index_of(devices, at->dev)] += p.bytes_per_cell;
+            }
             continue;
         }
         const int i = index_of(devices, pdev[k]);

@@ -7,6 +7,8 @@
 #include "qfn_tier.hpp"
 #include "qfn_split.hpp"
 #include "qfn_draft.hpp"
+#include "qfn_expert_host.hpp"
+#include "qfn_turbo.hpp"
 #include "qfn_step.hpp"
 #include "qfn_read.hpp"
 #include "qfn_resident.hpp"
@@ -18,7 +20,9 @@
 #include "saguaro_qfn/core/session.hpp"
 #include "saguaro_qfn/core/verify.hpp"
 #include "saguaro_qfn/kernels/mrope.hpp"
+#include "saguaro_qfn/exec/stage_serve.hpp"   // spin_pause
 #include "saguaro_qfn/program/batch_read.hpp"
+#include "saguaro_qfn/turbo/registry.hpp"
 
 #include <cuda_runtime.h>
 
@@ -38,6 +42,9 @@ public:
         args_ = args;   // the load may keep pointers into argv
         for (std::string& a : args_) argv_.push_back(a.data());
         argv_.push_back(nullptr);
+        experts_ = std::make_unique<ExpertHost>(engine_.state());
+        experts_->before_load(expert_plan_);
+        engine_.state().host_seats = std::max(1, chats) + 1;   // (as bind_state's)
         const int rc = engine_.load((int) args_.size(), argv_.data());
         LoadState& st = engine_.state();
         if (rc != 0 || !st.loaded) {
@@ -55,6 +62,16 @@ public:
         vh.blob = st.thits->blob;
         vh.slot_off = st.xcache->slot_offsets();
         vh.n_slots = st.xcache->slots();
+        turbo_ = std::make_unique<TurboState>(st, ver_);
+        if (SharedExperts* sx = experts_->shared()) {
+            turbo_->all_in_ram = sx->whole();
+            if (!sx->whole()) {
+                turbo_->in_ram = [sx](int64_t l, int64_t e) { return sx->store().tier(l, e) == experts::Tier::Ram; };
+                turbo_->ram_version = [this] { return experts_->ram_moves(); };
+                turbo_->ram_moves = true;
+            }
+        }
+        turbo_->init(vh);   // (before the later stages' windows, which take its tables)
         chats_ = std::max(1, chats);
         st.options->batch = chats_;   // (answers may run beside a read)
         if (!st.stages.empty() && !split_windows(err)) return false;
@@ -79,11 +96,14 @@ public:
         if (host_experts_on()) {
             if (st.host_res.empty()) return fail(err, "the adaptive expert tier needs the residency table (--expert-profile)");
             tier_ = std::make_unique<TierLoop>(st, ver_);
+            tier_->tier.fold_skip_usage_fn = [this] { turbo_->fold_skip_usage(); };
+            tier_->tier.ram_upload_fn = [this] { (void) turbo_->ram_upload(); };
+            tier_->tier.swapped = [this](int32_t layer, int32_t in, int32_t out) { experts_->swapped(layer, in, out); };
             if (!tier_->init()) return fail(err, "the adaptive expert tier could not start");
             std::fprintf(stderr, "[host] SAGUARO_QFN_HOST_EXPERTS=1: %lld of %lld experts on the card, the rest %s; every %d windows up "
                                  "to %d of them change places, the CPU lane computes what the link is too slow for (PCIe share %s)\n",
                          (long long) std::count_if(st.host_res.begin(), st.host_res.end(), [](int32_t s) { return s >= 0; }),
-                         (long long) st.host_res.size(), st.srcp == &*st.arena_src ? "in RAM" : "in the model file",
+                         (long long) st.host_res.size(), st.srcp == &*st.arena_src || (experts_->shared() && experts_->shared()->whole()) ? "in RAM" : "in RAM or on the drive",
                          o.adapt_every, o.adapt_swaps, o.pcie_frac_auto ? "automatic" : "fixed");
         }
         stage_serve();
@@ -104,6 +124,13 @@ public:
         s.state = &seats_;
         s.hold = [this](const SeqView& row, int64_t end, RowState& out, std::string& e) { return hold(row, end, 0, out, e); };
         s.stand = [this](const RowState& row, int64_t pos, std::span<const int32_t> tail) { stand(row, pos, tail); };
+        s.turbo = [this](const SeqView& v, RowState& at) {
+            const strata::turbo::Turbo t{std::clamp(v.turbo_drop, 0, 9), v.turbo_skip};
+            const int drop = strata::turbo::turbo_drop_of(t), skip = strata::turbo::turbo_skip_of(t);
+            for (strata::core::SessionState* u : at.stages) u->turbo_drop = drop, u->turbo_skip = skip;
+            turbo_->set_skip(at.seat, skip != 0);
+            if (skip != 0) (void) turbo_->ram_upload();   // the slot's rows may route with skip=ssd: the mirror first
+        };
         s.drive = &*st.drive;
         s.split = st.stages.empty() ? nullptr : &split_;
         s.serving = &serving_;
@@ -131,7 +158,7 @@ public:
     bool landed(int lane) override { return pipe_.landed(lane); }
     bool finish(int lane, std::string& err) override { return pipe_.finish(lane, err); }
     bool keep(int lane, std::span<const int> cells, std::string& err) override { return pipe_.keep(lane, cells, err); }
-    bool settle(uint64_t conv, std::string& err) override { return pipe_.settle(conv, err); }
+    bool settle(uint64_t conv, std::string& err) override { return pipe_.settle(conv, err) && (!drafts_ || drafts_->idle(err)); }
     bool row_window(const RowState& row, const int32_t* tokens, int n, int64_t pos, float* dst, bool on_device, std::string& err) override {
         return pipe_.row_window(row, tokens, n, pos, dst, on_device, err);
     }
@@ -243,6 +270,15 @@ public:
 
     spec::ModelDrafter* drafter() override { return drafts_.get(); }
 
+    void expert_plan(const ExpertPlan& p) override { expert_plan_ = p; }
+    uint64_t give_way(int dev, uint64_t bytes) override { return experts_ && still() ? experts_->give_way(dev, bytes) : 0; }
+    uint64_t take_back(int dev, uint64_t bytes) override { return experts_ && still() ? experts_->take_back(dev, bytes) : 0; }
+    uint64_t give_ram(uint64_t bytes) override { return experts_ && still() ? experts_->give_ram(bytes) : 0; }
+    int64_t expert_ram_held() const override { return experts_ ? experts_->ram_held() : -1; }
+    void quiet() override {
+        if (experts_) experts_->quiet();
+    }
+
     int64_t vocab() const override { return vocab_; }
     std::vector<int64_t> split() const override {
         const LoadState& st = const_cast<QfnEngine&>(engine_).state();
@@ -283,6 +319,14 @@ private:
         }
         table_reach_ = thw != nullptr ? n : 0;
         return ok || fail(err, "the pictures' positions could not be written to the card");
+    }
+
+    // Nothing reads or moves an expert: the steps have landed, a read's part has ended, the tier's copies are in.
+    bool still() {
+        std::string e;
+        if (!land_steps(e)) return false;
+        while (read_ && !read_->landed()) strata::exec::spin_pause();
+        return !tier_ || tier_->quiesce();
     }
 
     strata::core::Verifier& stage_ver(size_t i) { return i == 0 ? ver_ : engine_.state().stages[i - 1]->ver; }
@@ -342,7 +386,10 @@ private:
             return pictures(row, pics, reach, rows, e);
         };
         r.stop = stop_;
-        return r.init(err);
+        if (!r.init(err)) return false;
+        experts_->after_load([&r](size_t k) { return k < r.prompt.pf_parts.size() ? (int64_t) r.prompt.pf_parts[k].first : -1; });
+        if (st.host_vmm) r.prompt.loan_floor = [this](const strata::core::ExpertCache* c) { return experts_->loan_floor(c); };
+        return true;
     }
 
     // The residency table as the host has it, to every card (AdaptTier::res_upload without the tier).
@@ -410,7 +457,7 @@ private:
         cs.pcie_dma = o.pcie_mode == "dma";
         cs.helper_caches = drive.d.remote_count > 0 || st.remote_opt != nullptr;
         cs.staged_source = st.srcp == &*st.src && st.src->stages_blobs();
-        cs.other_source = st.srcp != &*st.src && st.srcp != &*st.arena_src;
+        cs.other_source = !st.shared_experts && st.srcp != &*st.src && st.srcp != &*st.arena_src;
         const char* off = strata::program::concurrent_read_off(cs);
 #if !defined(__linux__)
         off = "this OS (the NUMA placement reads Linux's sysfs)";
@@ -437,6 +484,8 @@ private:
 
     std::vector<std::string> args_;
     std::vector<char*> argv_;
+    ExpertPlan expert_plan_;
+    std::unique_ptr<ExpertHost> experts_;   // the experts' source: after everything that reads it
     QfnEngine engine_;               // before the window: torn down after it, as in main()
     strata::core::Verifier ver_;     // the first stage's; a later one's is GpuStage::ver
     SplitDrive split_;
@@ -446,6 +495,7 @@ private:
     std::vector<uint64_t> rope_key_;   // a seat: the pictures its slot's positions were set from
     std::vector<const float*> pic_rows_;
     int64_t table_reach_ = 0;          // the prompt path's table differs from plain text below it
+    std::unique_ptr<TurboState> turbo_;
     std::unique_ptr<TierLoop> tier_;   // after the window it reads
     StageServing serving_;             // its threads end before what they serve goes
     StepPipe pipe_;

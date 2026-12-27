@@ -1550,7 +1550,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     set(_qfn_host_sources ${SAGUARO_QFN_SRC_PROGRAM})
     list(REMOVE_ITEM _qfn_host_sources src/program/generate.cpp)
     add_library(saguaro_qfn_host STATIC EXCLUDE_FROM_ALL ../../models/qfn/qfn_host_engine.cpp ../../models/qfn/qfn_draft.cpp
-      ../../models/qfn/qfn_shared_experts.cpp ${_qfn_host_sources})
+      ../../models/qfn/qfn_shared_experts.cpp ../../models/qfn/qfn_expert_host.cpp ${_qfn_host_sources})
     # (built into the host: QfnEngine::load_args' parse gives 2 to its caller instead of ending the process)
     target_compile_definitions(saguaro_qfn_host PRIVATE SAGUARO_QFN_HOST_ENGINE=1)
     get_target_property(_qfn_program_dirs strata INCLUDE_DIRECTORIES)

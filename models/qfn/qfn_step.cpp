@@ -107,7 +107,7 @@ bool StepPipe::begin(int lane, const Step& step, StepOut& out, std::string& err)
             return false;
         }
         s_.state->busy(x.state, true);
-        for (strata::core::SessionState* u : x.state.stages) u->turbo_drop = v.turbo_drop, u->turbo_skip = v.turbo_skip;
+        if (s_.turbo) s_.turbo(v, x.state);
         x.view = v;
         x.pos = v.pos;
         x.tok = step.tokens.data() + (size_t) r * (size_t) W;

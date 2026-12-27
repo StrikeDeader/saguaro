@@ -58,6 +58,12 @@ public:
     saguaro::model::spec::ModelDrafter* drafter() override;
     void set_stop_flag(const std::atomic<bool>* flag) override;
     saguaro::model::vision::Tower* tower() override;
+    // The expert caches' room for the conversations, and the experts' copies in RAM (qfn_expert_host.hpp).
+    uint64_t give_way(int dev, uint64_t bytes) override;
+    uint64_t take_back(int dev, uint64_t bytes) override;
+    uint64_t give_ram(uint64_t bytes) override;
+    int64_t expert_ram_held() const override;
+    void quiet() override;
 
     // The family's declaration (the geometry the pack gave; qfn_spec.hpp).
     const Geometry& geometry() const;

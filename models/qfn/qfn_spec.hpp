@@ -26,11 +26,8 @@
 // resolutions are at each part below and in metal_state.hpp's notes.
 //
 // The weights' bytes come from the pack's tensor tables (size_weights below).
-// WHAT THIS DECLARATION DOES NOT SIZE YET (named, the DS4 family's unit-1 precedent - models/ds4/
-// ds4_spec.hpp): the placement (the layer split's search prices it - engines/qfn/
-// src/exec/split_search.cpp - so the family reports none and the host serves one card until then),
-// and the step's scratch (the session's per-stage buffers are the engine's, not per-row). The
-// unsized fields carry 0 and describe() says so.
+// The step's scratch is the engine's (its sessions' buffers, not per row): describe() names none; the placement counts
+// an estimate of it.
 #pragma once
 
 #include "saguaro/config/tuning_table_generated.hpp"
@@ -304,6 +301,7 @@ inline sm::ModelSpec describe(const Geometry& geo, std::vector<StageRange> stage
     c.layer_pause = true;
     c.images = true;
     c.kv_host_tier = true;
+    c.shares_context = true;
     c.parallel = {sm::ParallelMode::layer_split, sm::ParallelMode::cpu_lane};
     c.drafts = {sm::DraftKind::mtp};
     c.turbo = {"drop", "skip"};
@@ -334,9 +332,6 @@ inline sm::ModelSpec describe(const Geometry& geo, std::vector<StageRange> stage
     // SAGUARO_YARN_ELASTIC: a chat past it is at the YaRN level (SAGUARO_YARN_ELASTIC_THR as the engine reads it)
     s.long_from = geo.trained_context;
     if (const char* e = std::getenv("SAGUARO_YARN_ELASTIC_THR"); e != nullptr && std::atoll(e) > 0) s.long_from = std::atoll(e);
-    // (no placement: the layer split's search prices the per-card report - split_search.cpp - and the
-    // family reports none until then, so the host serves one card; no scratch: the session's per-stage
-    // buffers are the engine's, not per-row)
     s.det = sm::DeterminismClass::E1;
     s.answer_reserve = answer_reserve_cells(kFamily);
     return s;
@@ -438,12 +433,15 @@ inline bool split_cuts(const sm::ModelConfig& cfg, int64_t n_layers, std::vector
     return true;
 }
 
-/// The cards' shares of a layer split: the dense weights, the embedding on the first card, the head on the last.  The
-/// engine sizes its windows and its expert cache into what each card has left.
+/// The cards' shares: the dense weights, the embedding on the first card, the head and the drafter on the last, the
+/// experts a cache of what is left (none at the least: RAM has every one) - which the engine sizes itself, by the card's
+/// free memory.
 inline sm::Placement place_split(const sm::ModelConfig& cfg, const Geometry& geo, const std::vector<int64_t>& cuts,
-                                 const LayerBytes& lay) {
+                                 const LayerBytes& lay, const sm::ModelSpec& s) {
     sm::Placement p;
-    p.layout = "layer-split";
+    p.layout = cuts.empty() ? "single" : "layer-split";
+    const uint64_t chats = (uint64_t) std::max(1, cfg.parallel);
+    const uint64_t steps = (600ull + 160 + 16 * std::min<uint64_t>(24, 4 * chats)) << 20;   // the windows, their graphs, the reserve
     p.logits_dev = cfg.devices.back();
     for (size_t st = 0; st <= cuts.size(); ++st) {
         sm::DevicePlace d;
@@ -453,9 +451,25 @@ inline sm::Placement place_split(const sm::ModelConfig& cfg, const Geometry& geo
         d.role = "stage " + std::to_string(st + 1) + " layers " + std::to_string(d.layers.begin) + "-" + std::to_string(d.layers.end - 1);
         for (int l = d.layers.begin; l < d.layers.end && (size_t) l < lay.dense.size(); ++l) d.weight_bytes += lay.dense[(size_t) l];
         if (st == 0) d.weight_bytes += lay.embd;
-        if (st == cuts.size()) d.weight_bytes += lay.head;
+        d.work_bytes = steps;
+        if (st == cuts.size()) {
+            d.weight_bytes += lay.head;
+            if (cfg.drafter) {
+                for (const sm::WeightGroup& w : s.must)
+                    if (w.name == "drafter") d.weight_bytes += w.bytes;
+                d.work_bytes += (chats + 1) * (64ull << 20);   // a seat's drafter
+            }
+        }
+        for (const sm::ExpertGroup& e : s.experts) {
+            if (e.layers.begin < d.layers.begin || e.layers.begin >= d.layers.end || e.bytes_per_expert == 0) continue;
+            d.cache_slots += e.n;
+            d.cache_slot_bytes = std::max(d.cache_slot_bytes, e.bytes_per_expert);
+            p.expert_ram_bytes += (uint64_t) e.n * e.bytes_per_expert;
+        }
         p.devices.push_back(d);
     }
+    p.expert_ram_whole = true;   // (an expert on a card keeps its copy: the card can give it up at any time)
+    p.expert_ram_pinned = true;
     p.notes.push_back("the engine sizes its windows and its expert cache into what each card has left");
     return p;
 }
@@ -482,8 +496,8 @@ inline sm::ModelSpec describe_config(const sm::ModelConfig& cfg) {
     } catch (const std::exception&) {   // a shard is missing: declared unsized, the load names it
     }
     std::vector<int64_t> cuts;
-    if (std::string why; cfg.devices.size() > 1 && split_cuts(cfg, geo.g.n_layers, cuts, why)) {   // (bind() names `why`)
-        s.placement = place_split(cfg, geo, cuts, lay);
+    if (std::string why; !cfg.devices.empty() && split_cuts(cfg, geo.g.n_layers, cuts, why)) {   // (bind() names `why`)
+        s.placement = place_split(cfg, geo, cuts, lay, s);
         std::vector<StageRange> stages;
         for (size_t i = 0; i <= cuts.size(); ++i)
             stages.push_back({i ? cuts[i - 1] : 0, i < cuts.size() ? cuts[i] : geo.g.n_layers, cfg.devices.at(i)});

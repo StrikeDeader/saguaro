@@ -265,6 +265,9 @@ struct LoadState {
     // the model host's: opens the experts' source out of the shared store in the place of the RAM arena ('ranked': the
     // --expert-profile's pairs).  Empty: the engine's own sources.  Null + err: the load stops.
     std::function<strata::core::ExpertSource*(const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err)> shared_experts;
+    uint64_t shared_ram_budget = 0;   // --resident-budget-gib, for that store (0: none given)
+    int host_seats = 0;               // the model host's drafters, one a seat, bound after the load: their room is kept
+    bool host_vmm = false;            // the expert caches are VMM ranges, so that they can give way in chunks
     strata::core::ExpertSource* srcp = nullptr;
     std::optional<strata::core::ExpertCache> xcache;
     bool auto_cache = false;

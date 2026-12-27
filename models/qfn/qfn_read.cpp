@@ -47,7 +47,7 @@ bool ReadPath::init(std::string& err) {
     cs.helper_caches = prompt.prefill_src != st_.srcp;
     for (int r = 0; r < 3; ++r) cs.helper_caches |= o.expert_cache_remote[(size_t) r] > 0;
     cs.staged_source = st_.srcp == &*st_.src && st_.src->stages_blobs();
-    cs.other_source = st_.srcp != &*st_.src && st_.srcp != &*st_.arena_src;
+    cs.other_source = !st_.shared_experts && st_.srcp != &*st_.src && st_.srcp != &*st_.arena_src;
     strata::program::SlotReadSetup rs;
     rs.conc_off = strata::program::concurrent_read_off(cs);
     if (st_.ss->ple.ready() && (cudaMalloc((void**) &ple_scratch_, strata::core::ple_run_scratch_bytes()) != cudaSuccess ||
