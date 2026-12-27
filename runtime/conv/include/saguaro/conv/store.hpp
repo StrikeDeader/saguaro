@@ -339,6 +339,9 @@ private:
     size_t part_bytes(size_t i, int64_t used) const;
     bool read_file(const std::string& path, Record& r, bool header_only, std::vector<std::vector<uint8_t>>* bytes,
                    std::string& err) const;
+    // A file for the index (load_dir / adopt): its header, and whole - a valid trailer, or, for a file from
+    // before the trailer, a full parse that ends exactly at its end.  Fills `r` from the header.
+    bool file_whole(const std::string& path, Record& r, std::string& err) const;
     void forget(Record& r);
 
     model::ModelSpec spec_;
