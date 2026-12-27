@@ -494,6 +494,9 @@ int main(int argc, char** argv) {
             Conv hv(14, s, CELLS, 24), vv(15, s, CELLS);
             std::vector<float> lh, lv;
             sm::Status st = read(*m, hv, 0, all.subspan(0, 30), nullptr);
+#ifdef GLIMMER_TEST_METAL
+            CHECK(!st.ok, "unified memory has no host tier: a split conversation is refused");
+#else
             CHECK(st.ok, "prefill over the host tier: %s", st.message.c_str());
             st = read(*m, vv, 0, all.subspan(0, 30), nullptr);
             std::vector<float> wh, wv;
@@ -503,6 +506,7 @@ int main(int argc, char** argv) {
             const double r = diff(wh.data(), wv.data(), wh.size()).rel();
             CHECK(r <= 1e-6, "host [0, 24) + vram vs all-vram: rel %.3g", r);
             std::printf("F. host tier split 24: rel %.3g vs all-vram\n", r);
+#endif
         }
         // ---- F2. FFN matrices in host memory, some of them on the card until asked for: the same step before and
         // after a give-way and a take-back

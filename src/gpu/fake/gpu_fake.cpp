@@ -12,7 +12,7 @@
 #include <thread>
 #include <unordered_map>
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -185,7 +185,7 @@ bool resolve_piece(const void* p, char** mem, size_t* avail) {
 size_t roundup(size_t v, size_t r) { return r == 0 ? v : (v + r - 1) / r * r; }
 
 void* host_map(size_t bytes) {
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
     // zeroed, like the fake's device memory: a slot read before it is filled is a deterministic wrong answer
     void* p = mmap(nullptr, bytes == 0 ? 1 : bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return p == MAP_FAILED ? nullptr : p;
@@ -195,7 +195,7 @@ void* host_map(size_t bytes) {
 }
 
 void host_unmap(void* p, size_t bytes) {
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
     munmap(p, bytes == 0 ? 1 : bytes);
 #else
     free(p);
@@ -652,7 +652,7 @@ Error vmm_address_reserve(uint64_t* va, size_t bytes) {
         set_err(kErrorInvalidValue);
         return kErrorInvalidValue;
     }
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
     const size_t n = roundup(bytes, st().cfg.vmm_granularity);
     void* p = mmap(nullptr, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) {
@@ -664,7 +664,7 @@ Error vmm_address_reserve(uint64_t* va, size_t bytes) {
     return kSuccess;
 #else
     set_err(kErrorInvalidValue);
-    return kErrorInvalidValue;   // the fake's VMM is Linux's (the CI and the card boxes are)
+    return kErrorInvalidValue;   // the fake's VMM is POSIX' (Linux, macOS)
 #endif
 }
 
@@ -673,7 +673,7 @@ Error vmm_address_free(uint64_t va, size_t) {
     State& s = st();
     for (auto it = s.ranges.begin(); it != s.ranges.end(); ++it) {
         if (it->va != va) continue;
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
         munmap(reinterpret_cast<void*>(va), it->bytes);
 #endif
         s.ranges.erase(it);

@@ -11,7 +11,9 @@ void run(bool q, int type, const void* w, const void* x, float* win, int64_t n_i
          int64_t vocab_off, int64_t vocab_len, float logit_scale, float softcap, void* stream) {
     if (vocab <= 0 || width < 1 || vocab_len <= 0 || vocab_off < 0 || vocab_off + vocab_len > vocab)
         throw std::runtime_error("glimmer::kernels: the head's shard is outside the vocab, or the window width is below 1");
-    maya::kernels::metal::gemv_rows(q, type, w, x, win + vocab_off, n_in, vocab_len, rows, width * vocab, logit_scale, softcap, stream);
+    float* out = const_cast<float*>(maya::kernels::metal::gpu_view(win));   // (a pinned window: its CPU address is lost writes)
+    if (!out) throw std::runtime_error("glimmer::kernels: the GPU cannot reach the head's logits window");
+    maya::kernels::metal::gemv_rows(q, type, w, x, out + vocab_off, n_in, vocab_len, rows, width * vocab, logit_scale, softcap, stream);
     maya::kernels::metal::sync("glimmer::kernels::head", stream);
 }
 }  // namespace

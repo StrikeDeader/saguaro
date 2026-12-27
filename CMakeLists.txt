@@ -3916,6 +3916,9 @@ if(MAYA_BUILD_TESTS)
       set_tests_properties(host_fake_cards_py PROPERTIES TIMEOUT 1200 LABELS host
                            FIXTURES_REQUIRED "nemochonk_fixtures;glimmer_fixtures"
                            ENVIRONMENT "MODEL_HOST_TEST_FAKE=$<TARGET_FILE:saguaro-model-fake>;MODEL_HOST_TEST_FAKE_PACK=${PROJECT_BINARY_DIR}/nemochonk-fixtures/tiny-mx.blk.gguf;MODEL_HOST_TEST_NC_RUN=$<TARGET_FILE:nemochonk_model_run>;MODEL_HOST_TEST_GLM_BIN=$<TARGET_FILE:saguaro-model>;MODEL_HOST_TEST_GLM_PACK=${PROJECT_BINARY_DIR}/glimmer-fixtures/tiny-glimmer.gguf")
+      if(MAYA_KERNELS_METAL)   # (two and four cards: the CPU build's gpu::fake; Metal has one)
+        set_tests_properties(host_place_test host_fake_cards_py PROPERTIES DISABLED TRUE)
+      endif()
     endif()
   endif()
 endif()
