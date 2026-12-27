@@ -10,6 +10,9 @@
 // statics, as in the engine - arch_kernel_map_test's pattern).  No card, no GPU.
 #include "nemochonk/kernels/mm_il_table.hpp"
 
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -259,7 +262,13 @@ int main(int argc, char** argv) {
             if (c.il) setenv("NEMOCHONK_MMVQ_IL", c.il, 1);
             if (c.envrow) setenv("NEMOCHONK_MMVQ_IL_ROWS", c.envrow, 1);
             char* args[] = {const_cast<char*>("mm_il_table_test"), const_cast<char*>(c.name), nullptr};
+#if defined(__APPLE__)
+            char self[4096];
+            uint32_t n = sizeof self;
+            if (_NSGetExecutablePath(self, &n) == 0) execv(self, args);
+#else
             execv("/proc/self/exe", args);   // the kernel resolves the running binary's own path
+#endif
             _exit(3);
         }
         int status = 0;

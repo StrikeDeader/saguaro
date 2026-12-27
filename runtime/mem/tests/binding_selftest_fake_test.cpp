@@ -76,8 +76,8 @@ int main() {
         std::fprintf(stderr, "FAIL %s: the fake should report VMM support\n", fake_name);
         ++fails;
     }
-    if (probe.facts.backend != saguaro::mem::BindingBackend::cuda || probe.facts.os != saguaro::mem::BindingOs::linux) {
-        std::fprintf(stderr, "FAIL %s: the fake build should read as cuda/linux\n", fake_name);
+    if (probe.facts.backend != saguaro::mem::BindingBackend::cuda || probe.facts.os != saguaro::mem::binding_os()) {
+        std::fprintf(stderr, "FAIL %s: the fake build should read as cuda on this system\n", fake_name);
         ++fails;
     }
     if (probe.verdict != saguaro::mem::RemapVerdict::unknown) {

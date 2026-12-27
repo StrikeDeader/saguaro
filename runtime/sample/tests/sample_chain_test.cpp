@@ -104,7 +104,13 @@ void replay_rng() {
         const double g = gumbel_exp(r->seed, r->counter, r->token);
         uint64_t bits;
         std::memcpy(&bits, &g, 8);
+#if defined(__APPLE__)   // (its log's last digit is not glibc's)
+        double rec;
+        std::memcpy(&rec, &r->bits, 8);
+        check(std::fabs(g - rec) <= 4e-16 * std::fabs(rec), "recorded gumbel_exp");
+#else
         check(bits == r->bits, "recorded gumbel_exp");
+#endif
         check(g > 0.0, "gumbel noise positive");
     }
 }
