@@ -31,6 +31,9 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   noticed when the chat comes back, and the chat is read again from its text instead of going on from wrong data.
 - When a graphics card or the Mac's GPU fails during a chat, its last save on disk is kept; before, the chat had to be
   read again in full.
+- A chat near the end of its context could damage memory when it came back from its save. It no longer writes past its
+  own memory.
+- NemoChonk no longer hangs when it cannot start one of its worker threads; the other threads do its work.
 - Inkling: a chat's save is no longer refused when another save finishes while room is made for it.
 - Ling: a prompt that lent a layer's expert slots now keeps a slot out of use when the expert's drive read fails, and
   the request ends with the error; the next request reads the expert again. Before, the slot stayed entered as the
