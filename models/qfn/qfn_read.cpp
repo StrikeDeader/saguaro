@@ -9,6 +9,7 @@
 #include "saguaro_qfn/platform/aux_cpus.hpp"
 #include "../../engines/qfn/src/sched/read_run.hpp"
 #include "saguaro_qfn/program/batch_read.hpp"
+#include "saguaro_qfn/program/read_turns.hpp"
 #include "saguaro_qfn/serve/read_beat.hpp"
 
 #include <cuda_runtime.h>
@@ -60,7 +61,8 @@ bool ReadPath::init(std::string& err) {
     cs.pcie_dma = o.pcie_mode == "dma";
     cs.helper_caches = prompt.prefill_src != st_.srcp;
     for (int r = 0; r < 3; ++r) cs.helper_caches |= o.expert_cache_remote[(size_t) r] > 0;
-    cs.staged_source = st_.srcp == &*st_.src && st_.src->stages_blobs();
+    // (the shared store too, while the RAM does not hold every expert: windows beside such a read wait for the drive)
+    cs.staged_source = st_.shared_experts ? st_.srcp->warms() : st_.srcp == &*st_.src && st_.src->stages_blobs();
     cs.other_source = !st_.shared_experts && st_.srcp != &*st_.src && st_.srcp != &*st_.arena_src;
     strata::program::SlotReadSetup rs;
     rs.conc_off = strata::program::concurrent_read_off(cs);
@@ -72,6 +74,11 @@ bool ReadPath::init(std::string& err) {
         rs.ple_scratch = false;
     }
     serial_ = strata::program::slot_read_serial(rs);
+    namespace rt = strata::program::read_turns;
+    if (serial_ != nullptr && rt::on(std::getenv("SAGUARO_READ_TURNS"), strata::program::serial_by_file_only(cs, rs))) {
+        turn_ms_ = rt::kPauseMs;
+        std::fprintf(stderr, "[host] QFN: a long read and the answers take turns (SAGUARO_READ_TURNS=0: off)\n");
+    }
     const char* gp = std::getenv("SAGUARO_PLE_GATHER_PIECE");
     strata::kernels::PleTable::set_gather_piece(gp != nullptr ? (size_t) std::max(0, std::atoi(gp)) : 512);
     if (!prompt.sp.reserve_uploads(prompt.sp.chunk()))

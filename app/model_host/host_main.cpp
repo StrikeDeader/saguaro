@@ -1183,6 +1183,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         std::fprintf(stderr, "[host] --root-doc is on: a request's named shared-document cut (bgen k=v "
                              "root_doc) is kept as a shared opening; off by default until measured on a card\n");
     hc.decode_share = a.decode_share >= 0 ? a.decode_share : model->reads_beside() ? 1 : 0;
+    if (const double turn = model->read_turn_ms(); turn > 0 && !model->reads_beside()) hc.beside_ms = turn, hc.decode_share = 1;
     hc.save_delay_s = a.save_delay;
     hc.save_min_tokens = a.save_min;
     hc.save_quiet = a.save_quiet;

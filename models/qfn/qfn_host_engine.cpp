@@ -229,6 +229,7 @@ public:
     void side_thread() override { own_cpus(); }
     int64_t read_chunk() const override { return read_ ? read_->chunk() : 0; }
     bool reads_beside() const override { return read_ && read_->beside(); }
+    double read_turn_ms() const override { return read_ ? read_->turn_ms() : 0; }
     Status read(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override {
         const strata::core::OnDevice on_main(main_);
         on_host();

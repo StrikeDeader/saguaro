@@ -50,6 +50,7 @@ public:
     bool init(std::string& err);                       // PromptPath::setup() and the reads' own buffers
 
     int64_t chunk() const;                             // what the host should hand over at once
+    double turn_ms() const { return turn_ms_; }
     bool beside() const { return serial_ == nullptr; } // a read may run beside the decode windows
     Status read(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx);
     Status begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx);
@@ -97,6 +98,7 @@ private:
 
     LoadState& st_;
     const char* serial_ = nullptr;
+    double turn_ms_ = 0;
     int64_t lane_max_ = 0;                             // SAGUARO_FAST_LANE_MAX while the lane is on
     float* ple_scratch_ = nullptr;
     float* ple_emb_ = nullptr;

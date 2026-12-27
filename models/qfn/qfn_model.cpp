@@ -154,6 +154,8 @@ Status QfnModel::prefill(const saguaro::model::SeqView& row, std::span<const int
 std::string QfnModel::bound_layout() const { return p_->layout; }
 
 int QfnModel::read_chunk() const { return p_->engine ? (int) p_->engine->read_chunk() : 0; }
+double QfnModel::read_turn_ms() const { return p_->engine ? p_->engine->read_turn_ms() : 0; }
+
 bool QfnModel::reads_beside() const { return p_->engine && p_->engine->reads_beside(); }
 
 Status QfnModel::read_begin(const saguaro::model::SeqView& row, std::span<const int32_t> chunk, saguaro::model::ReadCtx& ctx) {
