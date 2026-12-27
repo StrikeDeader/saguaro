@@ -5235,14 +5235,15 @@ class Service:
         engine's own environment and folder, as its start gets them - the cards in it are the config's cards."""
         exe, cwd, _log = spawn[0], spawn[2], None
         env = spawn[4] if len(spawn) > 4 else None
-        cfg = self._settings_file_of(spawn)
-        if not cfg:
+        ask = getattr(self.engine, "plan_question", None)   # (the model host plans from its own command line)
+        cfg = None if ask else self._settings_file_of(spawn)
+        if not ask and not cfg:
             return None                      # (the engine's --plan needs the config: exit 2 without it)
         kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
         try:
             # stdin is not the server's: the plan is a one-shot question, and a program that reads its stdin (the
             # test fakes that answer every flag by serving) would sit on it until the timeout
-            r = subprocess.run([str(exe), "--plan", "--settings-file", str(cfg), "--json"], cwd=cwd or None,
+            r = subprocess.run(ask or [str(exe), "--plan", "--settings-file", str(cfg), "--json"], cwd=cwd or None,
                                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                timeout=PLAN_NEED_QUERY_S, **kw)
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -5262,7 +5263,8 @@ class Service:
             must = _plan_mib(d.get("must_bytes"))
             if must is None:
                 return None                  # (an engine whose planner has no must_bytes: no wait)
-            out.append({"id": d.get("id"), "must_mib": must, "cap_mib": _plan_mib(d.get("have_bytes"))})
+            out.append({"id": d.get("id"), "must_mib": must, "cap_mib": _plan_mib(d.get("have_bytes")) or None})
+            # (a card so full that the planner could not open it reads 0: its size is the telemetry's to say)
         return out or None
 
     def _plan_card_index(self, dev_id, env):

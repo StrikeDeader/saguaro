@@ -295,6 +295,9 @@ class ModelHostEngine:
         self.stop_ids = [int(s) for s in stop_ids]
         self.picture_limits = dict(cfg.get("picture_limits") or {})   # (a family whose pictures the server resizes to a limit)
         self.log_path, self.env = log_path, env
+        # (what the server's card check asks before a start: what this command line keeps on each card)
+        self.spawn = (self.args[0], self.args[1:], None, log_path, env)
+        self.plan_question = [*self.args, "--plan", "--json"]
         self.Died, self.Overflow = died, overflow
         self._tls = tls if tls is not None else threading.local()
         self._sent, self._sent_lock, self._sent_ids = {}, threading.Lock(), itertools.count(1)

@@ -309,6 +309,33 @@ class UnloadedWait(unittest.TestCase):
         with self.assertRaises(CardInUse):
             self.svc._check_card_room()                   # (a foreign process holds it: the card is short)
 
+    def test_the_model_host_is_asked_with_its_own_command_line(self):
+        """(it has no --settings-file: host_args is the whole question.  A card too full to be opened answers 0 for its
+        size, and is still waited for)."""
+        from serve import model_host
+        cfg = {"engine": "model-host", "exe": "/i/saguaro-model", "pack": "/m/q.gguf", "family": "qfn", "gpu": [0], "devices": [0],
+               "max_context": 65536}
+        with mock.patch.object(model_host.ModelHostEngine, "_start", lambda e: None):
+            host = model_host.ModelHostEngine(cfg, env={"CUDA_VISIBLE_DEVICES": "0"})
+        host.alive = lambda: False
+        starts = []
+        host.restart = lambda: starts.append(1)
+        self.svc.engine = host
+        for have in (0, CARD_MIB * MIB):
+            asked = []
+            answer = mock.Mock(returncode=0, stdout=json.dumps(
+                {"valid": bool(have), "devices": [{"id": 0, "must_bytes": 8192 * MIB, "have_bytes": have}]}))
+            self.svc._plan_need_key = None
+            self.hold(free_mib=27)
+            with mock.patch.object(SV.subprocess, "run", lambda cmd, **kw: (asked.append((cmd, kw["env"])), answer)[1]):
+                with self.assertRaises(CardInUse):
+                    self.svc.ensure_engine()
+            self.assertEqual(asked, [(model_host.host_args(cfg) + ["--plan", "--json"], {"CUDA_VISIBLE_DEVICES": "0"})])
+            self.assertEqual(starts, [])
+        self.svc.telemetry = FakeTelemetry(CARD_MIB)
+        self.svc.ensure_engine()
+        self.assertEqual(starts, [1])
+
     def test_the_plan_answer_without_a_must_field_is_no_wait(self):
         """(an engine whose planner predates devices[].must_bytes: no wait - the additive field is what is read)."""
         old = mock.Mock(returncode=0,
