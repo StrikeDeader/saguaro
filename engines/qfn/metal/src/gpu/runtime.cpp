@@ -39,8 +39,9 @@ namespace strata::gpu {
 namespace {
 
 // macOS ends a process's GPU work ("Impacting Interactivity") when the screen waits too long for the GPU: a command buffer
-// is kept near kTargetMs, by the time the stream's ended ones took, and few are in the queue at once.
-constexpr double kTargetMs = 25.0;
+// is kept near kTargetMs, by the time the stream's ended ones took, few are in the queue at once, and a GPU without an
+// idle moment for kBusyMs gets one of kPauseMs.
+constexpr double kTargetMs = 25.0, kBusyMs = 200.0, kPauseMs = 2.0;
 constexpr int kFlushEvery = 4096;   // dispatches per command buffer at most
 constexpr int kFlushFirst = 256;    // ... before a stream has measured any
 constexpr size_t kInFlight = 4;     // command buffers a stream has submitted and not yet seen to end
@@ -78,6 +79,7 @@ struct Timeline {
     // the value it signals, the retained buffer, a test's failure, its dispatches, its work in the launcher's units (0: not told)
     struct Sent { uint64_t value; MTL::CommandBuffer* cb; bool fail; int n; double units; };
     std::deque<Sent> open;   // oldest first
+    std::atomic<uint64_t> sent{0};              // the last value committed
     std::atomic<int> every{kFlushFirst};        // dispatches a command buffer may take
     std::atomic<double> unit_ms{1e-4};          // GPU time a unit takes (the start: a slow GPU's)
     void learn(int n, double units, double ms) {   // under mu
@@ -135,6 +137,9 @@ struct Runtime {
     metal::Stats stats;
     std::mutex streams_mu;   // taken before a stream's own mutex, never inside one
     std::set<StreamImpl*> streams;
+    std::mutex gate;   // a commit, or the GPU's pause; the timelines' list (a stream's mutex comes before it)
+    std::vector<std::weak_ptr<Timeline>> lines;
+    std::chrono::steady_clock::time_point idle{};   // when the GPU was last seen with nothing to do
     std::atomic<int> fail_next{0};    // a test's: 1 the next buffer counts as failed, 2 and signals nothing
     std::atomic<bool> lost{false};   // a command buffer failed: its results are missing, so nothing after it counts
 };
@@ -166,6 +171,11 @@ StreamImpl* make_stream() {
     s->tl->ev = rt().dev->newSharedEvent();
     s->tl->ev->setSignaledValue(0);
     s->fence = rt().dev->newFence();
+    {
+        std::lock_guard<std::mutex> lg(rt().gate);
+        std::erase_if(rt().lines, [](const auto& l) { return l.expired(); });
+        rt().lines.push_back(s->tl);
+    }
     std::lock_guard<std::mutex> lk(rt().streams_mu);
     rt().streams.insert(s);
     return s;
@@ -241,6 +251,29 @@ bool reap(Timeline& t, uint64_t v) {
 }
 
 Error wait_value(Timeline& t, uint64_t v);
+/// Under the gate, before a commit: the screen's turn when no stream has let the GPU idle for a while.  (What is committed
+/// waits only for what was committed before it, so it ends without this thread.)
+void pause_gpu() {
+    using clock = std::chrono::steady_clock;
+    Runtime& r = rt();
+    const auto busy = [&](bool wait) {
+        for (const auto& w : r.lines)
+            if (const auto t = w.lock())
+                for (uint32_t n = 1; t->ev->signaledValue() < t->sent; ++n) {
+                    if (!wait) return true;
+                    if (n % 1024 == 0) reap(*t, t->sent);   // a failed buffer may never signal
+                    std::this_thread::yield();
+                }
+        return false;
+    };
+    if (busy(false)) {
+        if (clock::now() - r.idle < std::chrono::duration<double, std::milli>(kBusyMs)) return;
+        busy(true);
+        std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(kPauseMs));
+        ++r.stats.pauses;
+    }
+    r.idle = clock::now();
+}
 void flush(StreamImpl* s, double units = 0) {
     std::lock_guard<std::recursive_mutex> lk(s->mu);
     if (!s->cb) return;
@@ -252,7 +285,12 @@ void flush(StreamImpl* s, double units = 0) {
         std::lock_guard<std::mutex> lt(s->tl->mu);
         s->tl->open.push_back({s->submitted, s->cb, inject != 0, s->pending, units});   // (its reference goes along)
     }
-    s->cb->commit();
+    {
+        std::lock_guard<std::mutex> lg(rt().gate);
+        pause_gpu();
+        s->cb->commit();
+        s->tl->sent = s->submitted;
+    }
     s->cb = nullptr;
     s->pending = 0;
     reap(*s->tl, s->submitted);   // a stream nobody waits for keeps no ended buffers

@@ -42,7 +42,7 @@ double units_per_buffer(Stream s);
 
 /// Counters for tests and the dispatch-cost budget.
 struct Stats {
-    uint64_t dispatches = 0, command_buffers = 0, blits = 0, host_syncs = 0;
+    uint64_t dispatches = 0, command_buffers = 0, blits = 0, host_syncs = 0, pauses = 0;
 };
 Stats stats();
 /// For tests: the next command buffer counts as failed; with `silent` it does not signal its event either.
