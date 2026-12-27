@@ -64,6 +64,10 @@ runs on the versions leading to 1.4.1:
 | Muse Glimmer, Tesla P40 | 27 | 40 | 54 |
 | NemoChonk Nano, 4x Tesla T4 | 40 | 54 | 65 |
 
+Muse Glimmer on the Apple M2 Max with 32 GB (INT4 Q4_K and its drafter, 256K, one conversation): code **44** and prose
+**19** tokens/s on 500-660-token prompts, **54** on one short code answer, prompts read at **109-112** tokens/s
+(2026-12-26); 17.4 of 17.8 GB of GPU memory used. [Its page](models/glimmer.md).
+
 ## More
 
 - Every measured row, with its range, prompt sizes and settings: [BENCHMARKS.md](BENCHMARKS.md).

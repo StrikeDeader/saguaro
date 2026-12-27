@@ -170,12 +170,12 @@ class ModelsDoc(unittest.TestCase):
 
     def test_platform_gates_are_said(self):
         """The two gates a user picks a model by: Hy4-Flash is offered on AMD without being the recommendation there,
-        and the Mac runs four of the models (GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4, Inkling 2 Mini)."""
+        and the Mac runs five of the models (GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4, Inkling 2 Mini, Muse Glimmer)."""
         self.assertIn("HY4_AMD_RECOMMENDED", section(HEADINGS["hy4"]),
                       "docs/MODELS.md should say Hy4-Flash is offered on AMD and not recommended there")
         self.assertEqual(maya.HY4_AMD_RECOMMENDED, False)
         metal = [f for f in maya.FAMILIES if not maya.family_unavailable(f, "metal")]
-        self.assertEqual(sorted(metal), ["glm", "ik2", "qfn", "qwen4"])
+        self.assertEqual(sorted(metal), ["glimmer", "glm", "ik2", "qfn", "qwen4"])
         self.assertIn("METAL.md", FLAT)
 
 

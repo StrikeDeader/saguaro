@@ -135,16 +135,16 @@ class TestEngineAndBackends(unittest.TestCase):
             self.assertFalse(families.planner(family))
 
     def test_supported_backends(self):
-        self.assertEqual(families.backend_families("metal"), ("glm", "qfn", "qwen4", "ik2"))
+        self.assertEqual(families.backend_families("metal"), ("glm", "qfn", "qwen4", "ik2", "glimmer"))
         for family in families.FAMILIES:
             self.assertTrue(families.supports_backend(family, "cuda"))
             self.assertTrue(families.supports_backend(family, "hip"))
-        # (the Metal engines are exactly the four the NO_ENGINE line names)
+        # (the Metal engines are exactly the five the NO_ENGINE line names)
         self.assertEqual(sorted(maya.NO_ENGINE["metal"]),
-                         ["deepseek", "ernie", "glimmer", "hy4", "ling", "minimax", "nemochonk"])
+                         ["deepseek", "ernie", "hy4", "ling", "minimax", "nemochonk"])
         self.assertEqual(maya.NO_ENGINE["metal"]["ernie"],
-                         "Saguaro's Mac (Metal) engines run GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4 and "
-                         "Inkling 2 Mini only")
+                          "Saguaro's Mac (Metal) engines run GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4, "
+                          "Inkling 2 Mini and Muse Glimmer 1.5 30B only")
 
     def test_compute_capability_floors(self):
         # (the bl26 table: the families' floors, in the alternatives sentence's order - the same numbers the

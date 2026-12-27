@@ -324,7 +324,9 @@ def about() -> str:
             "DFlash-2 drafter, pinned by revision and sha256, never re-quantized; the default pack also carries "
             "the model's own mmproj, so it reads pictures and video (the reader the tower runs in is compiled "
             "by the setup). NVIDIA from Pascal 6.1 on (the Tesla P40 on its FP32 / DP4A "
-            "kernels) and AMD, the Mac inside metal-unify; tool calls, its ATEM thinking (the default xhigh). "
+            "kernels) and AMD, and on a Mac (Apple Silicon, Metal). On an M2 Max with 32 GB, INT4 Q4_K with its "
+            "drafter used 17.4 of 17.8 GB of GPU memory, writing prose at 28.4 and code at 54.3 tokens/s and "
+            "reading prompts at 108 tokens/s. Tool calls, its ATEM thinking (the default xhigh). "
             "An extra model: never a default (Q17). " + catalog()["license"] + " (LICENSE + USAGE_POLICY.md "
             "next to the model).")
 
