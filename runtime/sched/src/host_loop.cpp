@@ -246,7 +246,7 @@ void HostLoop::submit(Submit s) {
     {
         std::lock_guard lk(mu_);
         s.seq = ++seq_;
-        if (!read_slots_.empty() && (lone_len_ == 0 || goes_before(s.prompt.size(), lone_len_))) yield_.store(true);
+        if (!read_slots_.empty()) yield_.store(true);   // (a next turn has little left to read, whatever its length: read_rows)
         in_submit_.push_back(std::move(s));
         news_.store(true, std::memory_order_release);
     }
@@ -427,7 +427,7 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
             }))
             lone = read_order_.begin();
         const auto t = Clock::now();
-        if ((int64_t) left(*lone) > cfg_.read_alone_over && !(*lone)->hold.sits_out(now_ms()) && read_one(**lone)) {
+        if (((*lone)->req.seq == lone_seq_ || (int64_t) left(*lone) > cfg_.read_alone_over) && !(*lone)->hold.sits_out(now_ms()) && read_one(**lone)) {
             model_ms += ms_between(t, Clock::now()), decode_due_ms_ = 0, worked = true;
             return;
         }   // (it waits, for another row's opening, its picture or memory: the others go on)
@@ -949,9 +949,7 @@ void HostLoop::reads_begin() {
     }
     const bool lone = reading_.size() == 1 && !decoding() && m_.reads_yield();
     lone_seq_ = lone ? reading_.front().row->req.seq : 0;
-    lone_len_ = lone ? reading_.front().row->req.prompt.size() : 0;
-    yield_.store(std::any_of(in_submit_.begin(), in_submit_.end(), [&](const Submit& s) { return lone_len_ == 0 || goes_before(s.prompt.size(), lone_len_); }) ||
-                 (gone && reading_.size() > 1));
+    yield_.store(!in_submit_.empty() || (gone && reading_.size() > 1));
     stop_.store(quit_ || (gone && reading_.size() == 1));
 }
 

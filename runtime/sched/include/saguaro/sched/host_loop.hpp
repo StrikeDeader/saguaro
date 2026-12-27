@@ -443,10 +443,9 @@ private:
     std::atomic<bool> yield_{false};  // a request came while a read was under way (ReadCtx::yield)
     std::atomic<bool> news_{false};   // in_submit_ holds a request
     std::vector<int> read_slots_;     // the slots whose read is under way
-    // A read that began while nothing else read or decoded goes on alone: only a prompt under half its length stops it
-    // (#656, serve/qfn_engine.py's _shorter_waiting), others wait for its end.  Its request (0: none), its prompt's length.
+    // A read that began while nothing else read or decoded goes on alone: only a prompt with under half its length left goes
+    // before it (#656, serve/qfn_engine.py's _shorter_waiting), others wait for its end.  Its request (0: none).
     uint64_t lone_seq_ = 0;
-    size_t lone_len_ = 0;
     static bool goes_before(size_t left, size_t lone) { return left * 2 <= lone; }
     std::condition_variable cv_;
     std::vector<Submit> in_submit_;
