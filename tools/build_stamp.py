@@ -46,6 +46,8 @@ STAMP_LEN = 32                                    # hex characters kept (128 bit
 # its own, plus the top CMakeLists.txt and cmake/ that build it as their add_subdirectory sub-build since P1.3
 # (a change there changes how it is built).  A part a tree does not have is skipped (ENGINE_SOURCES' rule, per target).
 TOP_ENGINE_TREE = ("CMakeLists.txt", "cmake", "src", "include", "runtime", "third_party/ggml")
+# the engines moved onto the model host (the root CMakeLists' SAGUARO_HOST_FAMILIES, app/model_host/families.hpp)
+HOST_FAMILIES = ("ik2",)
 ENGINE_STAMP_INPUTS = {
     "maya": TOP_ENGINE_TREE + ("models/glm",),        # (their families' Model + registration compile into the engine)
     "maya-ds4": TOP_ENGINE_TREE + ("models/ds4",),
@@ -54,7 +56,8 @@ ENGINE_STAMP_INPUTS = {
     "maya-metal": TOP_ENGINE_TREE,
     "saguaro-ik2": TOP_ENGINE_TREE,
     "saguaro-ling": TOP_ENGINE_TREE,
-    "saguaro-model": TOP_ENGINE_TREE + ("app", "models/nemochonk", "models/glimmer", "models/qfn"),   # (the model host: NemoChonk, Glimmer, the QFN seat)
+    "saguaro-model": TOP_ENGINE_TREE + ("app", "models/nemochonk", "models/glimmer", "models/qfn")   # (the model host: NemoChonk, Glimmer, the QFN seat)
+                     + tuple("models/" + f for f in HOST_FAMILIES),
     "saguaro-qfn": ("CMakeLists.txt", "cmake", "src", "include", "runtime",
                     "engines/qfn/CMakeLists.txt", "engines/qfn/cmake",
                     "engines/qfn/src", "engines/qfn/include",

@@ -5,6 +5,7 @@
 //   MODEL_HOST_TEST_FAKE_MIB    each card's VRAM in MiB (default 1024)
 //   MODEL_HOST_TEST_FAKE_KIB    each card's VRAM in KiB (wins over _MIB: a test that sizes a card to a plan's bytes)
 //   MODEL_HOST_TEST_FAKE_TTM_MIB  a ROCm seat with this TTM pages_limit (the pinned total's check, F11)
+#include "../families.hpp"
 #include "../host_main.hpp"
 #include "gpu_fake.hpp"
 #include "glimmer/glm_model.hpp"
@@ -23,6 +24,7 @@ int main(int argc, char** argv) {
     maya::gpu::fake::configure(fc);
     nemochonk::model::register_nemochonk();
     saguaro::model::glimmer::register_glimmer();   // its CPU build: --describe / --plan on the fake cards
+    saguaro::app::register_hosted_families();      // all of them, without their engines: --describe / --plan
     saguaro::app::HostSeat seat;
     if (const char* ttm = std::getenv("MODEL_HOST_TEST_FAKE_TTM_MIB"))
         seat.rocm = true, seat.ttm_limit_bytes = (uint64_t) std::atoll(ttm) << 20;

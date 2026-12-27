@@ -607,6 +607,14 @@ inline const Family* find_family(std::string_view family) {
     return it == family_table().end() ? nullptr : &it->second;
 }
 
+// A pack's general.architecture -> the family that serves it, for a family that is not in every build (the host's own
+// table names the others).
+inline std::unordered_map<std::string, std::string>& arch_table() {
+    static std::unordered_map<std::string, std::string> t;
+    return t;
+}
+inline void register_arch(std::string_view arch, std::string_view family) { arch_table()[std::string(arch)] = std::string(family); }
+
 inline std::vector<std::string> family_names() {
     std::vector<std::string> out;
     out.reserve(family_table().size());

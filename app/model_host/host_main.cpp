@@ -73,8 +73,7 @@ struct ArchFamily {
     const char* family;
 };
 constexpr ArchFamily kArchFamily[] = {{"nemochonk", "nemochonk"}, {"muse-glimmer", "glimmer"},
-                                      {"qwen4exp", "qfn"},
-                                      {"inkling2", "ik2"}, {"inkling2_loop", "ik2"}};
+                                      {"qwen4exp", "qfn"}};
 
 // The host's RAM, bytes (the machine's facts): sysconf's product on POSIX, GlobalMemoryStatusEx on Windows -
 // the same figure engines/qfn's total_physical_memory reads.
@@ -356,6 +355,7 @@ std::string family_of(const Args& a, std::string& err) {
         }
         for (const ArchFamily& af : kArchFamily)
             if (v->s == af.arch) return af.family;
+        if (const auto it = sm::arch_table().find(v->s); it != sm::arch_table().end()) return it->second;
         err = "no registered family serves architecture '" + v->s + "' - name one with --family";
     } catch (const std::exception& e) {
         err = std::string("reading ") + a.pack + ": " + e.what();

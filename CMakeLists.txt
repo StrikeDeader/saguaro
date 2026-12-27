@@ -146,6 +146,25 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt AND EXISTS ${CMAKE_CU
   set(_maya_tests_default ON)
 endif()
 option(MAYA_BUILD_TESTS "Build the test suite" ${_maya_tests_default})
+# The engines moved onto the model host (app/model_host/families.hpp has a row for each; docs/design/<NAME>-ON-HOST.md):
+# -DSAGUARO_HOST_<NAME>=ON registers the family in saguaro-model and links its engine (a GPU build; a CPU build declares
+# and plans it). OFF: saguaro-model does not know the family, its own program serves it.
+set(SAGUARO_HOST_FAMILIES ik2)
+foreach(_f IN LISTS SAGUARO_HOST_FAMILIES)
+  string(TOUPPER ${_f} _F)
+  option(SAGUARO_HOST_${_F} "saguaro-model carries the ${_f} family and its engine (not measured on a card yet)" OFF)
+endforeach()
+# These engines carry copies of each other's sources (src/ds4's and src/hy4's kernels and CPU rows), each built with its
+# own settings.  In one program they need names of their own: saguaro_host_own_names(<target> <family> <namespace>...)
+# builds the target with each of those namespaces renamed (ds4 -> ds4_ling).  Nothing changes while the switch is off.
+function(saguaro_host_own_names target family)
+  string(TOUPPER ${family} _F)
+  if(SAGUARO_HOST_${_F} AND TARGET ${target})
+    foreach(_n ${ARGN})
+      target_compile_definitions(${target} PUBLIC ${_n}=${_n}_${family})
+    endforeach()
+  endif()
+endfunction()
 option(MAYA_WERROR "Treat compiler warnings as errors" OFF)
 
 # Apple Silicon: maya-metal (GLM-5.3-Flash through ggml's Metal backend, cmake/metal_backend.cmake) and nothing else
@@ -2188,6 +2207,7 @@ int main() {
       endif()
     endif()
     # (the same engine as a library for the model host, src/ik2/ik2_host.hpp: models/ik2 links it)
+    if(SAGUARO_HOST_IK2)
     get_target_property(_ik2_eng_src saguaro-ik2 SOURCES)
     get_target_property(_ik2_eng_inc saguaro-ik2 INCLUDE_DIRECTORIES)
     get_target_property(_ik2_eng_def saguaro-ik2 COMPILE_DEFINITIONS)
@@ -2198,6 +2218,8 @@ int main() {
     target_link_libraries(ik2_engine PRIVATE ${_ik2_eng_lib})
     if(TARGET maya_build_id)
       add_dependencies(ik2_engine maya_build_id)
+    endif()
+    saguaro_host_own_names(ik2_engine ik2 ds4 hy4)
     endif()
     # (the kernels against a double reference, no model: the card check tools/ik2/t4_check.sh runs it)
     add_executable(ik2_kernels_test tests/ik2_kernels_test.cu)
@@ -2210,7 +2232,10 @@ int main() {
     # (a Strata pack's weights through the kernels against Strata's own decode: tests/strata_fmt_gpu_test.cu)
     add_executable(strata_fmt_gpu_test tests/strata_fmt_gpu_test.cu)
     target_link_libraries(strata_fmt_gpu_test PRIVATE ik2_kernels strata_fmt)
-    set(_ik2_targets ik2_kernels saguaro-ik2 ik2_engine ik2_kernels_test strata_fmt_gpu_test)
+    set(_ik2_targets ik2_kernels saguaro-ik2 ik2_kernels_test strata_fmt_gpu_test)
+    if(TARGET ik2_engine)
+      list(APPEND _ik2_targets ik2_engine)
+    endif()
     # (the probe's exact dot comparison is a special build: RQ_PROBE=1 compiles experts_rdna_iq_probe into
     #  ik2_kernels and the test's probe block in, and the test runs it under IK2_RQ_PROBE=1.  OFF by default -
     #  the standard ik2_rdna_iq_test is the generic bit-compare and carries no probe, so this changes nothing
@@ -3767,8 +3792,8 @@ add_subdirectory(models/glm)
 # seat over today's engine (qfn_model.cpp - refuses by name until MU-6's routing unit extracts the
 # engine's host API) and their ctest. The library is CPU code; it links into saguaro-model below.
 add_subdirectory(models/qfn)
-# Inkling 2 over src/ik2's engine
-add_subdirectory(models/ik2)
+# The families of SAGUARO_HOST_FAMILIES: their declaration, plan and CPU tests in every build
+add_subdirectory(models/ik2)   # Inkling 2 over src/ik2's engine
 
 # The model host (PLAN-migration P4 item 3 / MU-6; ref/ARCH-saguaro.md 1-3): `saguaro-model` serves any family
 # registered on include/saguaro/model/model.hpp over wire 3. saguaro_wire: the generated codec + the handshake
@@ -3806,7 +3831,14 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   endif()
 endif()
 add_executable(saguaro-model app/model_host/main.cpp)
-target_link_libraries(saguaro-model PRIVATE saguaro_host nemochonk_model glimmer_model qfn_model ik2_model maya_warnings)
+target_link_libraries(saguaro-model PRIVATE saguaro_host nemochonk_model glimmer_model qfn_model maya_warnings)
+foreach(_f IN LISTS SAGUARO_HOST_FAMILIES)
+  string(TOUPPER ${_f} _F)
+  if(SAGUARO_HOST_${_F})
+    target_link_libraries(saguaro-model PRIVATE ${_f}_model)
+    target_compile_definitions(saguaro-model PRIVATE SAGUARO_HOST_${_F}=1)
+  endif()
+endforeach()
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   # (PLAN-rt-device-arena item 3: the DeviceArena's backends - the CUDA VMM ops and the HIP dynamic pool -
   # compile in every GPU build, so the HIP syntax check and the CUDA build see them; nothing calls them
@@ -3934,6 +3966,11 @@ if(MAYA_BUILD_TESTS)
                                ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
     target_link_libraries(saguaro-model-fake PRIVATE saguaro_host maya_gpu_fake glimmer_model nemochonk_mtp nemochonk_kernels nemochonk_moe
                           nemochonk_vision maya_artifact maya_sample maya_mem_planner maya_exec_comm maya_warnings)
+    foreach(_f IN LISTS SAGUARO_HOST_FAMILIES)   # (every ported family's plan on the fake cards, whatever the switches say)
+      string(TOUPPER ${_f} _F)
+      target_link_libraries(saguaro-model-fake PRIVATE ${_f}_model)
+      target_compile_definitions(saguaro-model-fake PRIVATE SAGUARO_HOST_${_F}=1)
+    endforeach()
   endif()
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
