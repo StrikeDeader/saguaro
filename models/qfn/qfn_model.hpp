@@ -36,6 +36,14 @@ public:
     saguaro::model::Status bind(const saguaro::model::Model::BindInput& in) override;
     saguaro::model::Status prefill(const saguaro::model::SeqView& row, std::span<const int32_t> chunk,
                                    saguaro::model::ReadCtx& ctx) override;
+    // A read through QFN's prompt path (qfn_read.hpp), beside the steps where the load allows it.
+    int read_chunk() const override;
+    bool backs_whole_read() const override { return true; }
+    bool reads_beside() const override;
+    saguaro::model::Status read_begin(const saguaro::model::SeqView& row, std::span<const int32_t> chunk,
+                                      saguaro::model::ReadCtx& ctx) override;
+    bool read_landed() override;
+    saguaro::model::Status read_finish() override;
     // The batched step (qfn_step.hpp): begin() to keep(), a lane a stage; decode() is all of it for a step without drafts.
     saguaro::model::Status decode(const saguaro::model::Step& step, saguaro::model::StepOut& out) override;
     int lanes() const override;

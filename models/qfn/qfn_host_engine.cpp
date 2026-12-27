@@ -7,6 +7,8 @@
 #include "qfn_tier.hpp"
 #include "qfn_split.hpp"
 #include "qfn_step.hpp"
+#include "qfn_read.hpp"
+#include "qfn_resident.hpp"
 
 #include "../../engines/qfn/src/conv/yarn.hpp"
 
@@ -51,6 +53,7 @@ public:
         vh.slot_off = st.xcache->slot_offsets();
         vh.n_slots = st.xcache->slots();
         chats_ = std::max(1, chats);
+        st.options->batch = chats_;   // (answers may run beside a read)
         if (!st.stages.empty() && !split_windows(err)) return false;
         {
             const strata::core::OnDevice on(st.primary_device);
@@ -111,6 +114,11 @@ public:
             pipe_.ran = [this] { tier_->window_ran(); };
             if (serving_.sv.empty()) pipe_.quiet = [this] { tier_->round(); };
         }
+        if (!read_init(err)) return false;
+        pipe_.step_begins = [this](std::string& e) {
+            read_->step_begins();
+            return read_->step_due(e);
+        };
         return true;
     }
 
@@ -128,6 +136,31 @@ public:
     bool land_steps(std::string&) {
         (void) pipe_.drain();
         return true;
+    }
+    void read_beside(bool on) { pipe_.read_beside(on); }   // the doorbells are served while a read has this thread's place
+
+    int64_t read_chunk() const override { return read_ ? read_->chunk() : 0; }
+    bool reads_beside() const override { return read_ && read_->beside(); }
+    Status read(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override {
+        return read_ ? read_->read(row, chunk, ctx) : Status::fail("qfn: prefill: not bound");
+    }
+    Status read_begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override {
+        if (!read_) return Status::fail("qfn: prefill: not bound");
+        read_beside(true);
+        const Status s = read_->begin(row, chunk, ctx);
+        if (!s.ok) read_beside(false);
+        return s;
+    }
+    bool read_landed() override { return !read_ || read_->landed(); }
+    Status read_finish() override {
+        if (!read_) return {};
+        const Status s = read_->finish();
+        read_beside(false);
+        return s;
+    }
+    void set_stop_flag(const std::atomic<bool>* flag) override {
+        stop_ = flag;
+        if (read_) read_->stop = flag;
     }
 
     bool hold(const SeqView& row, int64_t end, int64_t total, RowState& out, std::string& err) override {
@@ -189,6 +222,46 @@ public:
 
 private:
     strata::core::Verifier& stage_ver(size_t i) { return i == 0 ? ver_ : engine_.state().stages[i - 1]->ver; }
+
+    // The prompt path (qfn_read.hpp), after the seats: its loans, its buffers, its hooks into the step and the tier.
+    bool read_init(std::string& err) {
+        LoadState& st = engine_.state();
+        read_ = std::make_unique<ReadPath>(st);
+        ResidentRam resident(st, read_->prompt.chunk_plan);
+        resident.decide_split_ring = [this] { read_->prompt.decide_split_ring(); };
+        if (const int rc = resident.build(); rc != 0)
+            return fail(err, "the experts' copy in RAM could not be built (code " + std::to_string(rc) + ")" + (st.err.empty() ? "" : ": " + st.err));
+        ReadPath& r = *read_;
+        r.hold = [this](const SeqView& row, int64_t end, int64_t total, RowState& out, std::string& e) { return hold(row, end, total, out, e); };
+        r.stand = [this](const RowState& row, int64_t pos, std::span<const int32_t> tail) { stand(row, pos, tail); };
+        r.busy = [this](const RowState& row, bool on) { busy(row, on); };
+        r.window = [this](const RowState& row, const int32_t* tokens, int n, int64_t pos, float* dst, bool on_device, std::string& e) {
+            return row_window(row, tokens, n, pos, dst, on_device, e);
+        };
+        r.max_window = max_window();
+        r.land_steps = [this](std::string& e) { return land_steps(e); };
+        r.quiet_experts = [this](std::string& e) { return !tier_ || tier_->quiesce() || fail(e, "an adaptive refill failed"); };
+        r.res_upload = [this] {
+            if (tier_) (void) tier_->tier.res_upload();
+            else residency_upload();
+        };
+        if (tier_) tier_->tier.lent_landing = [this] { return read_ && read_->loan_out(); };
+        r.stop = stop_;
+        return r.init(err);
+    }
+
+    // The residency table as the host has it, to every card (AdaptTier::res_upload without the tier).
+    void residency_upload() {
+        LoadState& st = engine_.state();
+        const size_t bytes = st.host_res.size() * sizeof(int32_t);
+        (void) cudaMemcpy(st.d_res, st.host_res.data(), bytes, cudaMemcpyHostToDevice);
+        (void) cudaStreamSynchronize(nullptr);
+        for (auto& s : st.stages) {
+            const strata::core::OnDevice on(s->dev);
+            (void) cudaMemcpy(s->d_res, st.host_res.data(), bytes, cudaMemcpyHostToDevice);
+            (void) cudaStreamSynchronize(nullptr);
+        }
+    }
 
     // The later stages' windows and the hand-offs, as main() sets them up; the first stage's init follows.
     bool split_windows(std::string& err) {
@@ -279,6 +352,8 @@ private:
     StageServing serving_;             // its threads end before what they serve goes
     StepPipe pipe_;
     int chats_ = 1;
+    std::unique_ptr<ReadPath> read_;   // after what its hooks use
+    const std::atomic<bool>* stop_ = nullptr;
     int64_t vocab_ = 0;
 };
 

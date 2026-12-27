@@ -4,6 +4,7 @@
 
 #include "qfn_state.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -43,6 +44,17 @@ public:
     virtual bool finish(int lane, std::string& err) { (void) lane, (void) err; return true; }
     virtual bool keep(int lane, std::span<const int> cells, std::string& err) = 0;
     virtual bool settle(uint64_t conv, std::string& err) { (void) conv, (void) err; return true; }
+    // Model's read calls (qfn_read.hpp); the row is held first and stands last inside them.
+    virtual int64_t read_chunk() const { return 0; }
+    virtual bool reads_beside() const { return false; }
+    virtual Status read(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) {
+        (void) row, (void) chunk, (void) ctx;
+        return Status::fail("qfn: this engine reads no prompts");
+    }
+    virtual Status read_begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) { return read(row, chunk, ctx); }
+    virtual bool read_landed() { return true; }
+    virtual Status read_finish() { return {}; }
+    virtual void set_stop_flag(const std::atomic<bool>* flag) { (void) flag; }
 };
 
 using HostEngineFactory = std::unique_ptr<HostEngine> (*)();
@@ -60,8 +72,9 @@ inline constexpr int kWindowRows = 8;                   // the most tokens a bat
 // The engine's arguments for one greedy chat, from the model config the engine is served with today
 // (SAGUARO_QFN_HOST_CONFIG: its "args" hold the pack folder and the expert profile, which a GGUF path does not give).
 // `state_bytes`: what the host's own state parts take on the card, kept out of the expert cache.
+// `chats`: conversations at once; `kv_window`: cells of a conversation's K/V on the card, the rest streamed (0: all).
 // `cuts`: the layer split's, card i + 1 from layer cuts[i] on (empty: one card).
 bool host_args(const std::string& config_text, const std::string& pack, int64_t max_context, uint64_t state_bytes,
-               const std::vector<int64_t>& cuts, std::vector<std::string>& out, std::string& err);
+               const std::vector<int64_t>& cuts, std::vector<std::string>& out, std::string& err, int chats = 1, int64_t kv_window = 0);
 
 }  // namespace saguaro::model::qfn

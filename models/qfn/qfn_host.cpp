@@ -29,10 +29,11 @@ bool host_experts_on() {
 }
 
 bool host_args(const std::string& config_text, const std::string& pack, int64_t max_context, uint64_t state_bytes,
-               const std::vector<int64_t>& cuts, std::vector<std::string>& out, std::string& err) {
+               const std::vector<int64_t>& cuts, std::vector<std::string>& out, std::string& err, int chats, int64_t kv_window) {
     // the options that say where the model is and how it is computed; every other one is the serve loop's
     std::map<std::string, std::string> take = {{"--pack", ""}, {"--native", ""}, {"--expert-profile", ""}, {"--kv", ""},
-                                               {"--pool-workers", ""}, {"--vram-reserve-mib", ""}, {"--ple-io", ""}, {"--vram-reserve-later-mib", ""}};
+                                               {"--pool-workers", ""}, {"--vram-reserve-mib", ""}, {"--ple-io", ""}, {"--vram-reserve-later-mib", ""},
+                                               {"--prefill", "auto"}, {"--prefill-pipe", ""}, {"--short-read", ""}, {"--memory-limit-mib", ""}};
     if (host_experts_on())
         for (const char* k : {"--expert-profile-save", "--expert-profile-save-every", "--adapt-every", "--adapt-swaps", "--adapt-decay",
                               "--adapt-min-gain", "--pcie-frac", "--pcie-mode", "--resident-budget-gib", "--ssd-expert-cache-mib",
@@ -67,8 +68,11 @@ bool host_args(const std::string& config_text, const std::string& pack, int64_t 
             out.push_back(k);
             out.push_back(v);
         }
-    // (--tokens: the load asks for a prompt outside --serve; nothing runs it)
-    for (const char* a : {"--expert-cache", "auto", "--greedy", "--tokens", "0", "--max-new", "1"}) out.push_back(a);
+    for (const std::string& a : {std::string("--expert-cache"), std::string("auto"), std::string("--model-host"), std::to_string(chats)}) out.push_back(a);
+    if (kv_window > 0 && kv_window < max_context) {
+        out.push_back("--kv-resident");
+        out.push_back(std::to_string(kv_window));
+    }
     out.push_back("--spec");
     out.push_back(std::to_string(kHostWindow));
     if (!cuts.empty()) {

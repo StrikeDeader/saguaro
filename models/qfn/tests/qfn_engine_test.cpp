@@ -129,6 +129,28 @@ struct Fake final : q::HostEngine {
         if (dst) put(dst, t[n - 1], pos + n - 1);
         return true;
     }
+    const std::atomic<bool>* stop = nullptr;
+    void set_stop_flag(const std::atomic<bool>* f) override { stop = f; }
+    sm::Status read(const sm::SeqView& row, std::span<const int32_t> chunk, sm::ReadCtx& ctx) override {
+        std::string err;
+        q::RowState st;
+        if (!hold(row, 0, 0, st, err)) return sm::Status::fail("qfn: " + err);
+        for (size_t at = 0; at < chunk.size();) {
+            const size_t n = std::min<size_t>(4, chunk.size() - at);
+            const bool last = at + n == chunk.size();
+            if (!row_window(st, chunk.data() + at, (int) n, row.pos + (int64_t) at,
+                            last && ctx.logits ? const_cast<float*>(ctx.logits->rows) : nullptr, false, err))
+                return sm::Status::fail("qfn: " + err);
+            at += n;
+            if (!last && stop && stop->load()) {
+                sm::Status s;
+                s.stopped = true;
+                s.done = (int64_t) at;
+                return s;
+            }
+        }
+        return {};
+    }
     bool begin(int, const sm::Step& s, sm::StepOut& out, std::string& err) override {
         if (log.fail_window) { err = "pool"; return false; }
         step_convs.clear();
