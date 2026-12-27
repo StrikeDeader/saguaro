@@ -39,7 +39,8 @@ a chat at new addresses (grown, restored) takes the slot longest unused and reco
 The plan declares the experts as a cache: `cache_slots` = all, at least one layer's worth. When the engine finds that
 they do not all fit beside the state at the full context (`Config.keep`, from `host_keep`), it asks the family for them:
 `HostExperts` (ik2_experts.hpp) loads every expert into the RAM store in layer order, so a layer's experts lie at one
-stride, and the engine pins them and fills its cache from there. Too little RAM is refused by name (2 GiB stay free).
+stride, and the engine pins them and fills its cache from there. Too little RAM is refused by name (2 GiB stay free),
+before the card takes any weights where the plan's slots already say that experts go to RAM.
 The state is reserved at the full context from the start; the pool does not give way yet (`give_way`, a later unit).
 
 ## Several chats
@@ -61,8 +62,11 @@ not numbered from 0, more than two cards, two cards without tensor parallelism, 
   nothing breaks; a host that swaps models inside a process would need a teardown.
 - **Logits on the card.** A single row's logits still pass through host memory, one copy each way a token; a shared
   step copies them on the card. A cost to measure, not a missing feature of the host.
-- **Placement figures.** Work buffers are an estimate (`work_bytes`), floored at the engine's own 1.5 GiB reserve. The
-  first card run must compare them with the memory used.
+- **Placement figures.** `work_bytes` lists the engine's work buffers one by one, `offload_bytes` the fetch stage, the
+  cache's tables and the 1 GiB the engine leaves free, `pinned_bytes` the pinned staging. They are a second copy of
+  the engine's sizes: the first card run must compare them with the memory used.
+- **A failed call.** An exception in the engine ends that call with its words and refuses every later one
+  (src/ik2/ik2_hosted_call.hpp): what the engine's tables hold then is not known. The process must be started again.
 
 ## Units left
 
@@ -73,10 +77,42 @@ Each is at most about 2,000 moved lines and builds alone.
    inside it, so the engine must undo the convs then (`block_rollback`). The records it needs (`rec_old`, `rec_x`, about
    14 MiB a chat, and the window's position) become a state part, as NemoChonk keeps its window: they must follow the
    chat through a park or a save. Prompt lookup first (the host's own), then ik2_draft.cu as `spec::ModelDrafter`.
-3. The pool gives way to chats (`give_way`, over the engine's lending) instead of the state reserved at full context.
+3. The pool gives way to chats instead of the state reserved at full context: planned below.
 4. A shared step with experts in RAM (the offload plan over several rows); the CPU lane.
 5. K/V streaming: the `kv_global` part as `Tier::both`, the engine's reads of host rows by `split`.
 6. Expert pairs and four cards.
 7. Pictures through the host's picture input; Strata packs.
 8. Metal: src/ik2/metal behind the same `ik2_host.hpp` calls.
 9. families/ik2.py starts `saguaro-model` for the layouts that passed on cards; then `main`'s serve half is deleted.
+
+## Unit 3: experts give way to chats (plan)
+
+**Gain.** On a card short of its experts, the state of every `--parallel` chat at the full context stands empty while the
+chats are short. The bytes that can move: `host_keep` at the full context less `host_keep` at the load's cells. No
+answer depends on it. Where every expert fits beside the full context nothing changes: that load has no RAM copies.
+
+**What is in the way.** A pool is one `cudaMalloc` block on the offload path (`EC.pools_vmm` is off there), so a part of
+it can not go back to the driver. The one-token graphs hold `OffCache` by value (`dc.n`, `dc.data`), and the kernels
+hold the slots' owners on the card (`dc.owner`, `dc.loc`), not `EC.loc`.
+
+**Steps.** Switch `SAGUARO_IK2_HOST_GIVE=1`, off. Each step builds alone.
+
+1. `Config` gets `keep_now` (the state at the load's cells) beside `keep`. The choice between "all in VRAM" and the offload
+   path keeps using `keep`; only the offload path's cache is sized with `keep_now`.
+2. The offload pools on `vmm::Range` (`pool_vmm_open`, 64 MiB units) under the switch, hosted only. One pool whose range does
+   not open: the switch goes off for the load and the cache is sized with `keep`, before any expert is copied.
+3. `hosted_give(bytes)`, a second kind of `HostedCall`, on the engine's thread, both streams idle and `g_ahead` finished:
+   take whole units from the pools' ends, from the pool with the most slots over a layer's `E` first; new `n` = whole slots
+   below the new end. For the slots past it: `dc.owner` read back, `dc.loc[key] = -1`, `owner = -1`. No copy back: an expert
+   in VRAM is a copy of the RAM one. Then `dc.n`, `dc.ghost_win`, `hand %= n`, `EC.pools[p].n_active`, `EC.loc` from
+   `dc.loc`, `hosted_drop` of every slot's graphs, `off_tables`, `Range::shrink`. Returns the bytes `mapped` fell by.
+4. `hosted_take(bytes)`: `Range::commit` up to the pool's first size, the new slots free, the same refresh. They fill by misses.
+5. The arithmetic (which pool, how many units, the new `n`, the floor) as a function without CUDA, tested on the CPU: never under
+   `cache_min_slots`, whole units, the sum of gives and takes back to the first size, two pools of different slots.
+6. `Ik2Model::give_way` and `take_back` call 3 and 4. The host rounds to slots (`CardBudget::make_room`), the units are larger: a
+   request above zero gives one unit more, and the answer is what was really given. The plan needs no new field.
+7. While the graphs are recorded again a chat's next token costs one recording: gives are few (64 MiB units).
+
+**Card test.** One T4, IQ3_XXS, `--parallel 2`: grow one chat from 2K to 64K tokens beside a short one, end it, go idle, three
+times. Pass: the answers of the switch-off run, free VRAM back at its first figure, no refusal. Then speed: a short chat with
+the switch on against off, decode and read, and the share of picks found in VRAM.
