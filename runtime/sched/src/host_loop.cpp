@@ -855,7 +855,8 @@ bool HostLoop::read_one(Row& r) {
     if (r.ckpt_at > pos && total - r.ckpt_at > store_.rewind()) n = std::min(n, r.ckpt_at - pos);
     if (n <= 0) return false;
     // (the decode's room past the prompt, clamped to the context: admission let the prompt in, so its read fits)
-    if (!store_.ensure_cells(*r.rec, std::min(pos + n + max_width_, store_.config().max_cells), err)) {
+    const int64_t room = m_.backs_whole_read() ? total : pos + n;
+    if (!store_.ensure_cells(*r.rec, std::min(room + max_width_, store_.config().max_cells), err)) {
         if (store_.short_of_memory()) return hold(r, err), false;
         fail(r, err, false);
         return true;

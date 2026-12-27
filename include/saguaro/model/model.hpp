@@ -554,6 +554,9 @@ public:
     virtual void quiet() {}
     // The prompt tokens a prefill() call takes best, once bound (0: the host's default).
     virtual int read_chunk() const { return 0; }
+    // The store holds room for a prompt's whole length from its first chunk on (a family that borrows memory for its
+    // read's buffers would lay them out again at every growth).
+    virtual bool backs_whole_read() const { return false; }
     // The host's stop flag (a service stop, or the cancel of the chat whose read runs): handed over once, before the first call. A family whose prefill
     // works in pieces checks it between pieces and ends early with Status::stopped and `done` tokens written;
     // one-piece families ignore it and end at the call's end, as before.
