@@ -433,6 +433,18 @@ inline bool split_cuts(const sm::ModelConfig& cfg, int64_t n_layers, std::vector
     return true;
 }
 
+/// The seats' K/V windows on the card of layers [begin, end): each grows with its chat in steps of 4096 cells up to the
+/// window; counted: one full window and a first step for each chat.  0: the K/V is not streamed.
+inline uint64_t seat_window_bytes(const sm::ModelConfig& cfg, const Geometry& geo, int64_t begin, int64_t end) {
+    const int64_t ctx = cfg.max_context > 0 ? cfg.max_context : geo.trained_context;
+    if (cfg.kv_window <= 0 || cfg.kv_window >= ctx) return 0;
+    uint64_t cell = 0;
+    for (const sm::StatePart& p : state_parts(geo, {{begin, end, 0}}, true))
+        if (p.name == "kv_q8" || p.name == "kv_scale") cell += p.bytes_per_cell;
+    const uint64_t first = (uint64_t) std::min<int64_t>(4096, cfg.kv_window);
+    return cell * ((uint64_t) cfg.kv_window + first * (uint64_t) std::max(1, cfg.parallel));
+}
+
 /// The cards' shares: the dense weights, the embedding on the first card, the head and the drafter on the last, the
 /// experts a cache of what is left (none at the least: RAM has every one) - which the engine sizes itself, by the card's
 /// free memory.
@@ -451,7 +463,7 @@ inline sm::Placement place_split(const sm::ModelConfig& cfg, const Geometry& geo
         d.role = "stage " + std::to_string(st + 1) + " layers " + std::to_string(d.layers.begin) + "-" + std::to_string(d.layers.end - 1);
         for (int l = d.layers.begin; l < d.layers.end && (size_t) l < lay.dense.size(); ++l) d.weight_bytes += lay.dense[(size_t) l];
         if (st == 0) d.weight_bytes += lay.embd;
-        d.work_bytes = steps;
+        d.work_bytes = steps + seat_window_bytes(cfg, geo, d.layers.begin, d.layers.end);
         if (st == cuts.size()) {
             d.weight_bytes += lay.head;
             if (cfg.drafter) {
