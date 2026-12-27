@@ -6,6 +6,7 @@
 
 #include "saguaro_qfn/core/mtp.hpp"
 #include "saguaro_qfn/core/native_head.hpp"
+#include "saguaro_qfn/core/on_device.hpp"
 #include "saguaro_qfn/prefill/prefill.hpp"
 #include "saguaro_qfn/program/batch_groups.hpp"
 #include "saguaro_qfn/program/draft_kv_plan.hpp"

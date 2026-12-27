@@ -39,6 +39,7 @@ endif()
 # Ledger, it does not allocate through it (P3's DeviceArena does); the Metal build already compiles the
 # backend for its own target (cmake/backend_metal.cmake).
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/mem/include)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/exec/include)
 # MU-5 (1.4 P3 item 17): the macOS memory samplers' one copy - runtime/mem/platform/mac/mac_memory.hpp, included as
 # "platform/mac/mac_memory.hpp" by the engine's host sources (conversation_memory, expert_source, host_telemetry,
 # generate.cpp; stubs answering false / 0 off macOS) and by the platform lock library's source compiled here
