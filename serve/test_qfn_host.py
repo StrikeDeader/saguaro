@@ -85,6 +85,9 @@ class QfnHost(unittest.TestCase):
             self.assertFalse(qfn_host.wanted(cfg))
             self.assertTrue(qfn_host.wanted({**cfg, "env": {qfn_host.SWITCH: "1"}}))       # (the config's own wins)
             del os.environ[qfn_host.SWITCH]
+            with mock.patch.object(sys, "platform", "win32"):
+                self.assertFalse(qfn_host.wanted(cfg))
+                self.assertTrue(qfn_host.wanted({**cfg, "env": {qfn_host.SWITCH: "1"}}))
             with mock.patch.object(sys, "platform", "darwin"):
                 for v in ("", "1"):
                     self.assertFalse(qfn_host.wanted({**cfg, "env": {qfn_host.SWITCH: v}}))

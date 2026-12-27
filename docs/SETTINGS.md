@@ -2411,7 +2411,7 @@ untested and refused unless this is set when the setup or `--check` runs (in the
 
 `./saguaro.sh --setup --model qwen3.8-flash-next` sets up Qwen3.8-Flash-Next (unsloth's UD-Q4_K_XL and Q8_0 quants,
 and Blackfrost-AI's CYBER-FROST fine-tune as a quant of its own - see the last section) on
-the QFN engine (the tree in `engines/qfn`): inside Saguaro's model host on NVIDIA and AMD, or as its own program, `saguaro-qfn`. The
+the QFN engine (the tree in `engines/qfn`): inside Saguaro's model host on Linux with NVIDIA or AMD cards, or as its own program, `saguaro-qfn`. The
 settings sit in three places, and the tables below cover all three: the engine's command-line options go in the config's
 `"args"`, `SAGUARO_*` environment variables go in the config's `"env"` (the engine's) or in the server's own environment,
 and what is neither goes in the config as its own key. The engine reads a few hundred further `SAGUARO_*` switches for
@@ -2423,9 +2423,9 @@ models use the same config either way.
 
 | `SAGUARO_QFN_HOST` | What serves the config |
 | --- | --- |
-| not set (the default) | NVIDIA and AMD: Saguaro's model host, `saguaro-model`, when it was built with the QFN engine (the setup and `--update` build it so, beside `saguaro-qfn`). A config with an option the model host does not have starts on `saguaro-qfn`, and the start names that option. A Mac, and an NVIDIA card below compute capability 6.1: `saguaro-qfn` |
+| not set (the default) | Linux with NVIDIA or AMD cards: Saguaro's model host, `saguaro-model`, when it was built with the QFN engine (the setup and `--update` build it so, beside `saguaro-qfn`). A config with an option the model host does not have starts on `saguaro-qfn`, and the start names that option. A Mac, Windows, and an NVIDIA card below compute capability 6.1: `saguaro-qfn` |
 | `0` | `saguaro-qfn`, as before 1.4.3 |
-| `1` | the model host; a config it cannot serve does not start, and the message says why. A Mac: `saguaro-qfn` |
+| `1` | the model host; a config it cannot serve does not start, and the message says why. A Mac: `saguaro-qfn`. Windows: the setup does not build the model host with the QFN engine |
 
 If a start on the model host fails, `"SAGUARO_QFN_HOST": "0"` in the config's `"env"` starts the same config on
 `saguaro-qfn`. Each program keeps its saved chats in a folder of its own (the model host's is `host` in the session

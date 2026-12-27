@@ -13,9 +13,9 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 ### Saguaro 1.4.3 (unreleased)
 
-- **Qwen4-35B-A3B and Qwen3.8-Flash-Next run on Saguaro's model host** (`saguaro-model`) on NVIDIA and AMD. Configs
+- **Qwen4-35B-A3B and Qwen3.8-Flash-Next run on Saguaro's model host** (`saguaro-model`) on Linux with NVIDIA or AMD cards. Configs
   start without a change; chats saved by 1.4.2 are read once more from their text. `SAGUARO_QFN_HOST=0` in the
-  config's `"env"` goes back to `saguaro-qfn`. On a Mac nothing changes. The setup and `--update` now compile both
+  config's `"env"` goes back to `saguaro-qfn`. On a Mac and on Windows nothing changes. The setup and `--update` now compile both
   programs for these models, so they take longer.
 - Ling: when a recorded decode step fails to capture, the step now runs once directly and recorded steps stay off for
   the run. Before, the stranded capture could make the next step fail too.

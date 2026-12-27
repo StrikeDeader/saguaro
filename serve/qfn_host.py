@@ -1,7 +1,7 @@
 """serve/qfn_host.py - a saguaro-qfn config served by the shared model host (saguaro-model) instead.
 
 One switch, SAGUARO_QFN_HOST (in the config's "env", or in the shell): not set, the model host serves a Qwen config on
-NVIDIA and AMD when this install's saguaro-model carries the QFN engine, else saguaro-qfn does; 0: saguaro-qfn; 1: the
+Linux with NVIDIA or AMD cards when this install's saguaro-model carries the QFN engine, else saguaro-qfn does; 0: saguaro-qfn; 1: the
 model host or no start.  On a Mac always saguaro-qfn.  to_host() gives the model-host config that
 serve/model_host.py starts, from the same file saguaro-qfn is started from: every engine option the config makes
 (qfn_engine.engine_args) is either the load's (written for the engine's own load, SAGUARO_QFN_HOST_CONFIG), the host's
@@ -91,7 +91,7 @@ def wanted(cfg: dict) -> bool:
     v = switch(cfg)
     if v:
         return v == "1"
-    if cfg.get("backend", "cuda") not in ("cuda", "hip"):
+    if sys.platform == "win32" or cfg.get("backend", "cuda") not in ("cuda", "hip"):   # (Windows: only when asked)
         return False
     try:
         return carries_qfn(host_exe(cfg))

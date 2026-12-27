@@ -353,7 +353,7 @@ sudo systemctl restart saguaro   # ... or restart the supervised servers (llama-
   the `saguaro-*.json` files at the root, plus any config a supervisor names (`--config` repeated, `--configs-dir
   DIR`). A Qwen4 config written by 1.3.1 (engine `saguaro-qfn-qwen4`) is rewritten to `saguaro-qfn` first, the one
   engine both Qwen models run on since 1.3.2. It compiles in the install's own build dirs, prints what changed and
-  what was compiled, and never starts a server. A Qwen config on NVIDIA or AMD has two programs, `saguaro-qfn` and
+  what was compiled, and never starts a server. A Qwen config on Linux with NVIDIA or AMD cards has two programs, `saguaro-qfn` and
   `saguaro-model`: both are compiled, and go back, together. A build that fails puts the engine (or reader) from before back in
   place (kept as `<exe>.update-prev` during the build) and exits non-zero. A config whose engine cannot be compared (no build stamp in its
   build dir, or an engine this version does not build) is said as "not checked", with `--setup --rebuild` as the way

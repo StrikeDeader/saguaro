@@ -195,7 +195,7 @@ class CompileLines(unittest.TestCase):
             build, got = root / "build", []
             with contextlib.ExitStack() as st:
                 for name, val in (("BUILD", build), ("STAMP", build / "MAYA-BUILD.json"), ("ROOT", root),
-                                  ("MODEL_HOST_EXE", build / "saguaro-model"), ("EXE", build / "saguaro-glm")):
+                                  ("MODEL_HOST_EXE", build / "saguaro-model"), ("EXE", build / "saguaro-glm"), ("WIN", False)):
                     st.enter_context(patch.object(SG, name, val))
                 for name, val in (("pick_cmake", "cmake"), ("cached_generator", None), ("toolkit_root_defs", []),
                                   ("cuda_lib_dirs", []), ("say", None), ("ok", None), ("venv_tool", "/venv/ninja"),
@@ -226,6 +226,9 @@ class CompileLines(unittest.TestCase):
                 (root / "build/qfn/saguaro-qfn").write_text("x")
                 made, on, clean, _, _ = lines(root, "saguaro-model", archs, hip, clean=True)   # (Qwen is installed: it stays in)
                 self.assertEqual((made, on, clean[-3:]), (both, True, ["clean"] + both))
+        for hip, archs in ((False, ["75"]), (True, ["gfx1201"])):                       # (Windows: saguaro-qfn alone)
+            with patch.object(SG, "WIN", True):
+                self.assertEqual(SG.engine_targets("saguaro-qfn", "hip" if hip else "cuda", archs), ["saguaro-qfn"])
         with tempfile.TemporaryDirectory(dir=_scratch()) as t:                          # (a P100: saguaro-qfn alone)
             (Path(t) / "build").mkdir()
             self.assertEqual(lines(Path(t), "saguaro-qfn", ["60"])[:2], (["saguaro-qfn"], False))

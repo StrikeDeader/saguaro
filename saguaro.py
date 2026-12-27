@@ -3282,10 +3282,10 @@ def engine_stamp_options(backend: str, archs, nvcc=None, rocm=None, host_compile
 def engine_targets(target: str, backend: str, archs) -> list:
     """The targets one build of `target` makes.  saguaro-qfn and saguaro-model go together: the model host carries the
     QFN engine and serves Qwen's configs (serve/qfn_host.py), so a Qwen build makes both, and so does a model host
-    build where saguaro-qfn is installed.  saguaro-qfn alone: a Mac, and cards below compute capability 6.1, which the
+    build where saguaro-qfn is installed.  saguaro-qfn alone: a Mac, Windows, and cards below compute capability 6.1, which the
     model host does not run on."""
     pair = [QFN_TARGET, MODEL_HOST_TARGET]
-    if target not in pair or backend not in ("cuda", "hip"):
+    if WIN or target not in pair or backend not in ("cuda", "hip"):
         return [target]
     if backend == "cuda" and any(int(x) < 61 for x in archs or [] if str(x).isdigit()):
         return [target]
@@ -3709,7 +3709,8 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
              f"-DMAYA_GGML_DIR={llama.as_posix()}"]
     targets = engine_targets(target, "hip", pc["archs"])
     if QFN_TARGET in targets:                      # (engines/qfn by the top project for these archs: <build>/qfn)
-        conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}", "-DSAGUARO_QFN_HOST=ON"]
+        conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}",
+                 f"-DSAGUARO_QFN_HOST={'ON' if MODEL_HOST_TARGET in targets else 'OFF'}"]
     if not WIN and root == Path("/usr"):   # a distribution's ROCm: CMake's HIP check looks for hip-lang under this root
         conf.append(f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}")
     # The engine build stamp (PLAN-build-stamp-1310 item 1), as compile_engine's for CUDA: this tree + these options
