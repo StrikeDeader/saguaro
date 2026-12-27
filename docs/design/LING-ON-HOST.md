@@ -91,10 +91,12 @@ pictures, a step wider than one token a row.
    `step_window` / `commit_window` through `Step.width > 1`.
 5. **Rows in one step.** A step runs its rows one after another (as `--parallel` does today): N chats share one
    chat's speed.
-6. **Stop inside a read call.** A read call is one chunk on one card, 2 x cards chunks on several; a stop is seen
-   between calls only.
+6. **A client's cancel inside a read call.** The host's stop flag is for its end only (`HostLoop::quit`); a read on several
+   cards then ends at one chunk on all of them (`seam::ReadFeed`). A cancel is seen between calls: one chunk on one card,
+   2 x cards chunks on several. Seeing it earlier needs a flag from the host.
 7. **Reads beside answers** (`reads_beside`), pictures with their 3-axis positions.
-8. **cuBLAS scratch** is booked as an estimate (256 MiB a card); the load prints allocated against booked.
+8. **Room after the load.** Exact in the plan: the BLAS workspace (32 MiB, QFN's) and the prompt kernels' rows (72 MiB).
+   Not measured: the kernels' code (144 MiB) and a chat's recorded step (8 MiB), and AMD's libraries (320 MiB, Hy4's figure).
 
 ## 4. Units
 

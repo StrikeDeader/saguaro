@@ -14,6 +14,7 @@
 #pragma once
 
 #include "ling_gguf.hpp"
+#include "ling_host_seam.hpp"
 #include "saguaro/config/tuning_table_generated.hpp"
 #include "saguaro/model/model.hpp"
 
@@ -31,6 +32,7 @@ inline constexpr const char* kFamily = "ling";
 inline constexpr const char* kArchitecture = "bailingmoe3";
 inline constexpr int kWindow = 4;          // ling::Model::kMaxWin: its buffers hold a window of four
 inline constexpr int kPrefillBatch = 32;   // ling::Model::kPfBatch: experts a prompt stage buffer holds
+inline constexpr int kPmapRing = 8;        // ling::Model::kPfPmapRing
 
 enum RowLevel : uint8_t { kPlain = 0, kYarn = 1, kMixed = 2 };   // kMixed: a call failed while it turned the rows
 
@@ -301,12 +303,14 @@ inline Bytes work_bytes(const Facts& f, LayerRange r, bool last, int cards, int 
     b.add(std::max<uint64_t>(128, W * 64) * H * (KL + 4) * 4);   // mla_part (mla_dec_wmma_part_bytes)
     b.add(W * 2 * std::max(FF, SH) * 4), b.add(eh * 4), b.add(W * SH * 4), b.add(W * 16 * E * 4), b.add(W * NE * 4);
     b.add(eh), b.add(eh / 8), b.add(W * SH), b.add(W * SH / 8), b.add(2 * W * E), b.add(2 * W * E / 8);
+    b.add(::ling::seam::kBlasWorkspace);
+    if (ctx > c.ctx_train) b.add(256);                                            // d_rope
     b.add((uint64_t) ctx * 4);                                                    // d_iota
     b.add(std::max<uint64_t>(NU * 2, 16) * f.max_blob);                           // fxs.stage
     if (last) b.add(W * (uint64_t) f.vocab * 4);
     b.add(256 << 10);                                                             // the small ones together
     // a KDA layer's window scratch, a MoE layer's tables
-    for (int i = 0; i < sh.kda; ++i) b.add(kda_conv_bytes(c)), b.add(kda_state_bytes(c)), b.add((6 * W * DI + W * H) * 4);
+    for (int i = 0; i < sh.kda; ++i) b.add(kda_conv_bytes(c)), b.add(kda_state_bytes(c)), b.add((6 * W * DI + W * H) * 4), b.add(H * 4);
     for (int i = 0; i < sh.moe; ++i) b.add(NE * 4), b.add(NE * 4), b.add(NE * 4), b.add(NE * 8);
     if (P > 1) {
         const uint64_t p = (uint64_t) P, bq = std::min<uint64_t>(p, 256), bk = 1024;
@@ -321,9 +325,26 @@ inline Bytes work_bytes(const Facts& f, LayerRange r, bool last, int cards, int 
         const uint64_t moe = p * (NE * 4 + NU * FE * 2 + NU * E * 4) + 4096;
         b.add(std::max({kda, mla_old, mla_til, ffn, moe}));                       // pf_tmp
         for (int i = 0; i < 4; ++i) b.add(p * NU * 4);
+        b.add(p * 4), b.add((NE + 1) * 4), b.add(NE * 4), b.add(NE * 4);          // pf_tok_ids, pf_bounds, pf_pmap
         for (int i = 0; i < 2; ++i) b.add((uint64_t) kPrefillBatch * f.max_blob);
     }
     return b;
+}
+
+// The engine's pinned RAM for a card's buffers, beside the experts' copies.
+inline uint64_t pinned_bytes(const Facts& f, int cards, int P) {
+    const uint64_t W = kWindow, E = f.c.n_embd, NE = f.c.n_expert, NU = f.c.n_used, p = (uint64_t) P;
+    uint64_t b = 2 * W * E * 4 + (64 << 10);                                                      // h_cur, h_cpu_out, the small ones
+    b += 2ull * kPrefillBatch * f.max_blob + kPmapRing * NE * 4 + p * NU * 8;                     // h_pf_stage, h_pf_pmap, h_pf_ids, h_pf_w
+    return cards > 1 ? b + p * E * 4 : b;                                                         // h_xfer
+}
+
+// What a card gives out after the load, outside the engine's own buffers: the prompt kernels' rows at the first read
+// (src/ds4/ds4_iq.cu light_buf: 512 experts x 16 rows x 8192, INT8 and a scale per 32), exact; the recorded step of each
+// chat and the kernels' code, not measured; on AMD the libraries' own memory as Hy4 charges it (src/hy4/hy4_plan.hpp).
+inline uint64_t late_bytes(int rows, bool hip) {
+    const uint64_t light = 512ull * 16 * 8192 + 512ull * 16 * 1024;
+    return light + (hip ? 320ull << 20 : 144ull << 20) + (uint64_t) std::max(1, rows) * (8ull << 20);
 }
 
 // What the engine keeps of its experts per layer when the conversations ask for room (pool_give_gpu's floor).
@@ -343,8 +364,11 @@ inline std::string make_shape(const Facts& f, const ModelConfig& cfg, Shape* out
     Shape s;
     s.devices = cfg.devices.empty() ? std::vector<int>{0} : cfg.devices;
     s.ctx = cfg.max_context > 0 ? cfg.max_context : f.c.ctx_train;
-    if (s.ctx > std::max<int64_t>(kMaxContext, f.c.ctx_train))
-        return "ling: a context of " + std::to_string(s.ctx) + " is past the longest served, " + std::to_string(kMaxContext);
+    const int64_t longest = std::max<int64_t>(kMaxContext, f.c.ctx_train);
+    if (s.ctx > longest) return "ling: a context of " + std::to_string(s.ctx) + " is past the longest served, " + std::to_string(longest);
+    for (size_t i = 0; i < s.devices.size(); ++i)
+        for (size_t j = 0; j < i; ++j)
+            if (s.devices[i] == s.devices[j]) return "ling: card " + std::to_string(s.devices[i]) + " is named twice";
     if (!cfg.kv.empty() && cfg.kv != "f16" && cfg.kv != "q8") return "ling: K/V format '" + cfg.kv + "' (f16 or q8)";
     s.q8 = cfg.kv == "q8";
     if (!cfg.layout.empty() && cfg.layout != "single" && cfg.layout != "layer-split")
@@ -392,8 +416,12 @@ inline Placement placement_of(const Facts& f, const Shape& s, const ModelConfig&
         const Bytes w = work_bytes(f, r, last, n, s.chunk, s.ctx);
         d.work_bytes = w.sum;
         d.slack_bytes += w.slack + (uint64_t) sh.moe * (2ull << 20);   // (the expert pool: each layer's run on whole granules)
-        d.scratch_bytes = 256ull << 20;   // cuBLAS / hipBLAS workspaces and the recorded steps: an estimate, not measured
-        d.host_bytes = 2ull * kPrefillBatch * f.max_blob + (n > 1 ? (uint64_t) s.chunk * f.c.n_embd * 4 : 0);
+#if defined(MAYA_USE_HIP)
+        d.scratch_bytes = late_bytes(cfg.parallel, true);
+#else
+        d.scratch_bytes = late_bytes(cfg.parallel, false);
+#endif
+        d.host_bytes = pinned_bytes(f, n, s.chunk);
         d.cache_slot_bytes = f.max_blob;
         d.cache_slots = (int64_t) sh.moe * f.c.n_expert;
         d.cache_min_slots = (int64_t) sh.moe * pool_floor(f.c);

@@ -123,7 +123,7 @@ static void declaration(const std::string& pack) {
     CHECK(s.state[3].fixed_bytes == 4 * (lg::align256(H * DH * DH * 4) + lg::align256(3 * DI * (DC - 1) * 4)));
     CHECK(s.state[4].tiers == sm::Tier::host && s.state[4].fixed_bytes == sizeof(lg::StateMeta));
     CHECK(s.placement && s.placement->layout == "single" && s.placement->devices.size() == 1 && s.placement->logits_dev == 0);
-    const sm::DevicePlace& d = s.placement->devices[0];
+    const sm::DevicePlace d = s.placement->devices[0];
     uint64_t dense = f.emb + f.head;
     for (const lg::LayerFacts& l : f.layers) dense += l.dense;
     CHECK(d.weight_bytes == dense && d.work_bytes > 0 && d.cache_slots == 5 * NE && d.cache_slot_bytes == expert);
@@ -136,6 +136,18 @@ static void declaration(const std::string& pack) {
     CHECK(s.placement->devices[0].layers.begin == 0 && s.placement->devices[0].layers.end == 3 && s.placement->devices[1].layers.end == L);
     CHECK(s.placement->devices[0].weight_bytes + s.placement->devices[1].weight_bytes == dense);
     CHECK(s.state.size() == 7 && s.state[0].dev == 2 && s.state[3].dev == 5 && s.state[3].blocks == 1);
+
+    // the engine's buffers: the BLAS workspace, the prompt kernels' rows, a recorded step a chat, the pinned RAM
+    CHECK(d.work_bytes > (32ull << 20) + 6 * 4 * E * 4 && d.scratch_bytes > (72ull << 20));
+    const uint64_t P = 1024, stages = 2 * lg::kPrefillBatch * expert;
+    CHECK(d.host_bytes >= stages + P * 2 * 8 + 2 * 4 * E * 4 + 8 * NE * 4);
+    CHECK(s.placement->devices[0].host_bytes == d.host_bytes + P * E * 4);
+    CHECK(lg::pinned_bytes(f, 1, 2048) == lg::pinned_bytes(f, 1, 1024) + 1024 * 2 * 8);   // (the picks and weights of a chunk's rows)
+    {
+        sm::ModelConfig four = cfg;
+        four.parallel = 4;
+        CHECK(lg::describe_config(four).placement->devices[0].scratch_bytes > s.placement->devices[0].scratch_bytes);
+    }
 
     // INT8 rows; a context past the trained one adds the rope levels, on the host
     sm::ModelConfig k = cfg;
@@ -162,6 +174,8 @@ static void declaration(const std::string& pack) {
     CHECK(refused(c, "past the longest"));
     c = cfg, c.kv = "q4";
     CHECK(refused(c, "K/V format"));
+    c = cfg, c.devices = {0, 1, 0};
+    CHECK(refused(c, "card 0 is named twice"));
     c = cfg, c.tp = 2;
     CHECK(refused(c, "tensor parallel"));
     c = cfg, c.layout = "exec";

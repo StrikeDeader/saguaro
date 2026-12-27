@@ -5,6 +5,7 @@
 #include "ling_capture.hpp"
 #include "ling_dense.hpp"
 #include "ling_elastic.hpp"
+#include "ling_host_seam.hpp"
 #include "ling_kernels.cuh"
 #include "ling_kv_reuse.hpp"
 #include "ling_moe_plan.hpp"
@@ -160,6 +161,7 @@ void* Model::host_alloc(Gpu& g, size_t bytes) {
     void* p = nullptr;
     CK(cudaMallocHost(&p, std::max<size_t>(bytes, 16)));
     g.host_allocs.push_back(p);
+    g.host_total += bytes;
     return p;
 }
 
@@ -550,41 +552,48 @@ size_t Model::pool_take_gpu(Gpu& gp, size_t room) {
             rg.h[rg.mapped / gp.gran] = h;
             rg.mapped += gp.gran;
         }
-        const size_t grew = rg.mapped - before;
-        got += grew;
         const int had = l.n_res, now = std::max(had, (int) std::min<size_t>((size_t) l.n_res_load, rg.mapped / l.blob));
+        int filled = now;
         if (now > had) {
             std::vector<int> out;
             for (int e = 0; e < c_.n_expert; ++e)
                 if (l.h_slot[(size_t) e] < 0) out.push_back(e);
             if ((int) l.h_score.size() == c_.n_expert)
                 std::stable_sort(out.begin(), out.end(), [&](int a, int b) { return l.h_score[(size_t) a] > l.h_score[(size_t) b]; });
-            l.h_owner.resize((size_t) had);
-            l.h_owner.resize((size_t) now, -1);
-            for (int sl = had, k = 0; sl < now && k < (int) out.size(); ++k) {
-                const int e = out[(size_t) k];
+            filled = seam::refill(had, now, out, l.h_slot, l.h_owner, [&](int e, int sl) {
                 uint8_t* const dst = l.fl.vram + (size_t) sl * l.blob;
                 if (l.host_blobs != nullptr) {
                     CK(cudaMemcpyAsync(dst, l.host_blobs + (size_t) e * l.blob, l.blob, cudaMemcpyHostToDevice, gp.s));
                 } else {
                     tmp.resize(l.blob);
-                    if (!read_expert_blob(l, e, tmp.data())) continue;   // (it stays outside; the next one takes the slot)
+                    if (!read_expert_blob(l, e, tmp.data())) return false;
                     CK(cudaMemcpyAsync(dst, tmp.data(), l.blob, cudaMemcpyHostToDevice, gp.s));
                     CK(cudaStreamSynchronize(gp.s));
                 }
-                l.h_slot[(size_t) e] = sl;
-                l.h_owner[(size_t) sl] = e;
-                ++sl;
-            }
-            l.n_res = l.fl.n_res = now;
+                return true;
+            });
+            l.n_res = l.fl.n_res = filled;
             l.cpu_cache_ready = false;
             CK(cudaMemcpyAsync(l.fl.slot, l.h_slot.data(), (size_t) c_.n_expert * sizeof(int), cudaMemcpyHostToDevice, gp.s));
-            CK(cudaMemcpyAsync(l.fl.owner, l.h_owner.data(), (size_t) now * sizeof(int), cudaMemcpyHostToDevice, gp.s));
+            CK(cudaMemcpyAsync(l.fl.owner, l.h_owner.data(), (size_t) filled * sizeof(int), cudaMemcpyHostToDevice, gp.s));
         }
+        if (filled < now) {   // (room without experts goes back; the next quiet point tries the layer again)
+            const size_t keep = std::max<size_t>(before, align_up((size_t) filled * l.blob, gp.gran));
+            while (rg.mapped > keep) {
+                rg.mapped -= gp.gran;
+                vmm::unback(gp.pool_base, rg.off + rg.mapped, gp.gran);
+                vmm::release(rg.h[rg.mapped / gp.gran]);
+                rg.h[rg.mapped / gp.gran] = 0;
+            }
+            std::fprintf(stderr, "ling elastic: CUDA%d layer %d: experts could not be read from the drive, %d slots stay with the card\n",
+                         gp.dev, best, now - filled);
+        }
+        const size_t grew = rg.mapped - before;
+        got += grew;
         if (l.host_blobs == nullptr) from_drive += grew;
         if (grew > 0)
             std::fprintf(stderr, "ling elastic: CUDA%d layer %d takes %d expert slots (%.0f MB) back: %d of %d\n", gp.dev, best,
-                         now - had, (double) grew / 1048576.0, now, l.n_res_load);
+                         filled - had, (double) grew / 1048576.0, filled, l.n_res_load);
         if (refused) break;   // (the card has no more: the next quiet point)
     }
     CK(cudaStreamSynchronize(gp.s));
@@ -979,6 +988,8 @@ void Model::load_layer_weights(Layer& l, int il, Gpu& g, const GgufSet& gf,
 
 Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(path) {
     if (o_.gpus.empty()) o_.gpus = {0};
+    if (o_.host_state)
+        if (const std::string why = seam::refusal(o_.parallel, o_.tp, o_.load_mtp); !why.empty()) throw std::runtime_error(why);
     if (o_.repeatable) {
         o_.lane_parity = true;
         o_.use_graph = false;
@@ -1125,6 +1136,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         CK(cudaStreamCreateWithFlags(&gp.s_xfer, cudaStreamNonBlocking));
         CKBLAS(cublasCreate(&gp.blas));
         CKBLAS(cublasSetStream(gp.blas, gp.s));
+        if (o_.host_state) CKBLAS(cublasSetWorkspace(gp.blas, dev_alloc(gp, seam::kBlasWorkspace), seam::kBlasWorkspace));
         CK(cudaEventCreateWithFlags(&gp.ev_xfer, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&gp.ev_route, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&gp.ev_d2h, cudaEventDisableTiming));
@@ -1942,7 +1954,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         const int exp_sat = std::max(P, 256 * c.n_expert / std::max(1, c.n_used));
         const int auto_cap = std::min(o_.ctx, exp_sat);
         int derived = P;
-        if (o_.repeatable) {
+        if (o_.repeatable || o_.host_state) {   // (the host's plan books a chunk's rows)
             derived = P;
         } else if (o_.prefill_block > 0) {
             derived = std::max(P, std::min(o_.prefill_block, std::max(P, o_.ctx)));
@@ -4934,6 +4946,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
     wait_warmup();
     gb_tick();
     if (n <= 0) throw std::runtime_error("prefill: empty prompt");
+    host_read_ = n;
     for (int i = 0; i < n; ++i) check_token_id(tokens[i], "prefill");
     kv_conv_advance((int64_t) pos0 + n);
     for (auto& l : layers_) {
@@ -5463,6 +5476,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
         std::exception_ptr err_ptr;
         std::mutex err_mu;
         std::atomic<bool> pipe_abort{false};
+        seam::ReadFeed feed(n_blocks, host_stop_);
         auto wake_all = [&] {
             pipe_abort.store(true, std::memory_order_release);
             for (auto& lnk : links) {
@@ -5485,7 +5499,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
                 (void) sys::pin_thread_to_numa_node(cpu_topo_, gp.numa_node);
                 float* x_slots[2] = {mbufs[(size_t) gi].x, mbufs[(size_t) gi].pipe_x};
                 for (int blk = 0; blk < n_blocks; ++blk) {
-                    if (check_stop()) break;
+                    if (check_stop() || (gi == 0 && !feed.feed(blk))) break;
                     const int slot = blk & 1;
                     const int off = blk * B_max;
                     const int B = std::min(B_max, n - off);
@@ -5495,12 +5509,12 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
                         Link& in_link = links[(size_t) (gi - 1)];
                         {
                             std::unique_lock<std::mutex> lk(in_link.mu);
-                            while (!(in_link.ready[slot] == blk || pipe_abort.load(std::memory_order_acquire) ||
+                            while (!(in_link.ready[slot] == blk || feed.over(blk) || pipe_abort.load(std::memory_order_acquire) ||
                                      (stop_flag != nullptr && stop_flag->load(std::memory_order_relaxed)))) {
                                 in_link.cv.wait_for(lk, std::chrono::milliseconds(15));
                             }
                         }
-                        if (check_stop()) break;
+                        if (check_stop() || feed.over(blk)) break;
                     }
 
                     run_gpu_stage(gi, off, B, is_last, x_slots[slot]);
@@ -5583,12 +5597,17 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
         for (int gi = 0; gi < ngpu; ++gi) threads.emplace_back(stage_worker, gi);
         for (auto& th : threads) th.join();
         if (err_ptr) std::rethrow_exception(err_ptr);
+        host_read_ = std::min(n, feed.end() * B_max);
     } else {
         std::vector<float> row_tmp;
         if (all_logits_host != nullptr) row_tmp.resize((size_t) c_.vocab);
 
         bool nonpipe_abort = false;
         for (int off = 0; off < n && !nonpipe_abort; off += B_max) {
+            if (off > 0 && host_stop_ != nullptr && host_stop_->load(std::memory_order_relaxed)) {
+                host_read_ = off;
+                break;
+            }
             const int B = std::min(B_max, n - off);
             const bool is_last = (off + B == n);
             for (int gi = 0; gi < ngpu; ++gi) {
@@ -5705,6 +5724,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
         return nullptr;
     }
     check_route_and_fault("prefill");
+    if (host_read_ < n) return nullptr;   // (the host's stop: every card stands at host_read_)
     if (mtp_loaded_) {
         if ((int) mtp_tokens_.size() < pos0 + n) mtp_tokens_.resize((size_t) (pos0 + n), 0);
         for (int i = 0; i < n; ++i) mtp_tokens_[(size_t) (pos0 + i)] = tokens[i];

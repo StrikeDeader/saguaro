@@ -222,6 +222,10 @@ public:
     void host_sync();                               // the state's writes are done on every card (the host may move it)
     size_t host_give_way(int dev, size_t bytes);    // the expert pool gives room back; the bytes freed
     size_t host_take_back(int dev, size_t bytes);   // the pool grows again, at most to its size at the load; the bytes taken
+    // The host's stop flag: a read of several blocks ends at a block's end on every card, host_read() tokens in.
+    void host_stop(const std::atomic<bool>* flag) { host_stop_ = flag; }
+    int host_read() const { return host_read_; }    // the tokens the last prefill() read
+    uint64_t host_pinned_bytes(int gi) const { return gpus_[(size_t) gi].host_total; }   // its pinned buffers beside the experts
     uint64_t host_ram_bytes() const {               // the experts' copies in RAM
         uint64_t n = 0;
         for (const Layer& l : layers_) n += l.host_bytes;
@@ -406,6 +410,7 @@ private:
         std::vector<void*> dev_allocs;
         uint64_t dev_total = 0;   // dev_alloc's bytes
         std::vector<void*> host_allocs;
+        size_t host_total = 0;
         float* tp_dev_part = nullptr;
         float* tp_dev_sum = nullptr;
         uint32_t* tp_dev_flags = nullptr;
@@ -644,6 +649,8 @@ private:
     std::vector<HostState> host_sets_;   // host_state: whose pointers each recorded step set holds, and when last bound
     std::vector<uint64_t> host_used_;
     uint64_t host_clock_ = 0;
+    const std::atomic<bool>* host_stop_ = nullptr;
+    int host_read_ = 0;
     void conv_init();   // load: the extra conversations' KDA buffers / drafter rings (the reservation itself
                         //  was laid out for them by kv_reserve_gpu)
 

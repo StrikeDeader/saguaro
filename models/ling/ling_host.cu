@@ -5,6 +5,7 @@
 #include "ling/ling_spec.hpp"
 #include "ling_model.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <exception>
 #include <utility>
@@ -36,6 +37,7 @@ public:
                 o.host_pool_bytes.push_back(slots < 0 ? -1.0 : (double) slots * (double) f.max_blob);
             }
             engine_ = std::make_unique<::ling::Model>(cfg_.pack, o);
+            engine_->host_stop(stop_);
             const Placement pl = placement_of(f, shape_, cfg_);
             for (size_t i = 0; i < pl.devices.size(); ++i) {
                 const DevicePlace& d = pl.devices[i];
@@ -44,6 +46,8 @@ public:
                 std::fprintf(stderr, "[ling] card %d: the engine allocated %.2f GiB, the plan booked %.2f GiB\n", d.dev,
                              (double) engine_->host_dev_bytes((int) i) / (double) (1ull << 30),
                              (double) (d.weight_bytes + d.work_bytes + (uint64_t) slots * d.cache_slot_bytes) / (double) (1ull << 30));
+                std::fprintf(stderr, "[ling] card %d: %.1f MiB of pinned RAM for its buffers, the plan booked %.1f MiB\n", d.dev,
+                             (double) engine_->host_pinned_bytes((int) i) / (double) (1ull << 20), (double) d.host_bytes / (double) (1ull << 20));
             }
             std::fprintf(stderr, "[ling] the experts' copies in RAM take %.2f GiB", (double) engine_->host_ram_bytes() / (double) (1ull << 30));
             if (cfg_.expert_ram_bytes >= 0) std::fprintf(stderr, ", the plan booked %.2f GiB", (double) cfg_.expert_ram_bytes / (double) (1ull << 30));
@@ -59,9 +63,11 @@ public:
     Status prefill(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override {
         if (chunk.empty()) return {};
         if (!ctx.pictures.empty()) return Status::fail("ling: pictures are not on the model host yet");
-        return run(row, (int64_t) chunk.size(), [&] {
+        return run(row, (int64_t) chunk.size(), [&]() -> int64_t {
             const float* lg = engine_->prefill(chunk.data(), (int) chunk.size(), (int) row.pos);
-            if (ctx.logits) copy_logits(lg, *ctx.logits, 0);
+            const int64_t done = engine_->host_read();
+            if (ctx.logits && done == (int64_t) chunk.size()) copy_logits(lg, *ctx.logits, 0);
+            return done;
         });
     }
 
@@ -70,8 +76,9 @@ public:
         if (step.rows.size() > step.tokens.size()) return Status::fail("ling: a step with fewer tokens than rows");
         for (size_t r = 0; r < step.rows.size(); ++r) {
             const SeqView& row = step.rows[r];
-            const Status s = run(row, 1, [&] {
+            const Status s = run(row, 1, [&]() -> int64_t {
                 copy_logits(engine_->step(step.tokens[r], (int) row.pos), out.logits, (int) r);
+                return 1;
             });
             if (!s.ok) return s;
         }
@@ -100,8 +107,15 @@ public:
         }
     }
 
+    // (a stop ends a read of several cards between blocks; a client's cancel is seen between read calls, by the host)
+    void set_stop_flag(const std::atomic<bool>* flag) override {
+        stop_ = flag;
+        if (engine_) engine_->host_stop(flag);
+    }
+
 private:
-    // One call on one conversation: its state bound, its position checked, `fn`, then the position moved on.  A call
+    // One call on one conversation: its state bound, its position checked, `fn` (the tokens it did), then the position
+    // moved on by those: fewer than `n` is a call the host stopped, whose tokens stand.  A call
     // that failed half way leaves the recurrent state unusable: only a call at 0 is taken after it.
     template <class Fn>
     Status run(const SeqView& row, int64_t n, Fn&& fn) {
@@ -135,10 +149,11 @@ private:
             if (turns) set_row_level(index_, row.kv, 0, row.pos, kMixed);
             engine_->host_bind(h, row.pos, end, level);
             if (row.pos == 0) engine_->reset();
-            fn();
+            const int64_t done = fn();
             engine_->host_sync();
-            set_row_level(index_, row.kv, turns ? 0 : row.pos, end, engine_->rope_level() ? kYarn : kPlain);
-            meta.len = end;
+            set_row_level(index_, row.kv, turns ? 0 : row.pos, row.pos + done, engine_->rope_level() ? kYarn : kPlain);
+            meta.len = row.pos + done;
+            if (done < n) return Status{true, "", true, done};
             return {};
         } catch (const std::exception& e) {
             return Status::fail(std::string("ling: ") + e.what());
@@ -159,6 +174,7 @@ private:
     Shape shape_;
     PartIndex index_;
     int vocab_ = 0;
+    const std::atomic<bool>* stop_ = nullptr;
     std::unique_ptr<::ling::Model> engine_;
 };
 
