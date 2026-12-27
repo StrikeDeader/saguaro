@@ -2069,12 +2069,22 @@ void HostLoop::end_lost(const std::string& msg) {
     quit();
 }
 
+double HostLoop::rest_after(const conv::Record& rec) const {
+    const auto now = store_.now();
+    const auto left = [&](double limit, Clock::time_point since) { return std::max(0.0, limit - std::chrono::duration<double>(now - since).count()); };
+    const double due = left(cfg_.idle_give_s, rec.idle_at);
+    if (!cfg_.cache_short || any_row()) return due;
+    Clock::time_point last{};
+    for (const conv::Record* x : store_.records()) last = std::max(last, x->idle_at);
+    return rec.idle_at != last && cfg_.cache_short() ? std::min(due, left(cfg_.short_rest_s, last)) : due;
+}
+
 double HostLoop::idle_due() const {
     if (cfg_.idle_give_s <= 0) return -1;
     double next = -1;
     for (const conv::Record* rec : store_.records()) {
         if (rec->busy || rec->root || rec->tier != conv::Tier::device || rec->idle_at == Clock::time_point{}) continue;
-        double left = std::max(0.0, cfg_.idle_give_s - std::chrono::duration<double>(store_.now() - rec->idle_at).count());
+        double left = rest_after(*rec);
         if (rec->save) left = std::max(left, 0.5);   // (its file first)
         next = next < 0 ? left : std::min(next, left);
     }
@@ -2090,10 +2100,13 @@ bool HostLoop::rest_idle() {
     int n = 0;
     uint64_t bytes = 0;
     const auto t0 = Clock::now();
-    for (conv::Record* rec : store_.records()) {
-        if (rec->busy || rec->root || rec->save || rec->tier != conv::Tier::device || rec->idle_at == Clock::time_point{} ||
-            std::chrono::duration<double>(store_.now() - rec->idle_at).count() < cfg_.idle_give_s)
-            continue;
+    std::vector<conv::Record*> due;
+    for (conv::Record* rec : store_.records())
+        if (!rec->busy && !rec->root && !rec->save && rec->tier == conv::Tier::device && rec->idle_at != Clock::time_point{} && rest_after(*rec) == 0)
+            due.push_back(rec);
+    std::sort(due.begin(), due.end(), [](const conv::Record* a, const conv::Record* b) { return a->idle_at < b->idle_at; });
+    for (conv::Record* rec : due) {
+        if (n > 0) break;   // (one a turn: a request that comes meanwhile waits for one copy)
         const uint64_t held = store_.device_bytes(*rec);
         std::string err;
         if (store_.rest(*rec, err)) {
@@ -2104,8 +2117,8 @@ bool HostLoop::rest_idle() {
                          err.empty() ? "the RAM for chats is full and its file is not current" : err.c_str());
         }
     }
-    if (n) std::fprintf(stderr, "[host] conv: %d chat%s idle for %.0f s: %.0f MiB of the cards given back (%.0f ms), kept in RAM\n",
-                        n, n > 1 ? "s" : "", cfg_.idle_give_s, (double) bytes / (1 << 20), ms_between(t0, Clock::now()));
+    if (n) std::fprintf(stderr, "[host] conv: an idle chat rests: %.0f MiB of the cards given back (%.0f ms), kept in RAM\n",
+                        (double) bytes / (1 << 20), ms_between(t0, Clock::now()));
     return n > 0;
 }
 

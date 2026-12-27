@@ -863,6 +863,42 @@ void rest_cases(bool device) {
             CHECK(at == 2 && q.store->stats().parks == 1);
         }
     }
+    {   // the cache misses what the chats took: 15 s after the last answer the idle ones rest, one a turn, the newest stays
+        auto now = steady_clock::now();
+        bool missing = false;
+        Rig r(device, 4, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+            sc.clock = [&now] { return now; };
+            hc.idle_give_s = 300;
+            hc.cache_short = [&] { return missing; };
+        });
+        const auto rested = [&](int seed) {
+            for (const conv::Record* x : r.store->records())
+                if (x->fed.size() >= 20 && std::equal(x->fed.begin(), x->fed.begin() + 20, prompt_of(seed, 20).begin())) return x->tier == conv::Tier::host;
+            return false;
+        };
+        for (const int seed : {71, 72, 73}) {
+            now += seconds(14);
+            r.submit(0, prompt_of(seed, 20 + seed), 4);
+            r.run();
+        }
+        now += seconds(20);
+        CHECK(!r.loop->step());   // (nothing is missing)
+        missing = true;
+        now -= seconds(6);
+        CHECK(!r.loop->step());
+        now += seconds(1);
+        r.submit(1, prompt_of(74, 20), 30);   // not while a row runs
+        while (r.ev.s[1].toks.size() < 3) r.loop->step();
+        now += seconds(16);
+        r.loop->step();
+        CHECK(r.store->stats().parks == 0);
+        r.run();
+        CHECK(!r.loop->step());
+        now += seconds(15);
+        CHECK(r.loop->step() && rested(71) && !rested(72) && !rested(73));
+        CHECK(r.loop->step() && rested(72) && !rested(73));
+        CHECK(r.loop->step() && rested(73) && !rested(74) && !r.loop->step());
+    }
     {   // the RAM for chats is full: the chat stays on the card, or goes to its file when that is current
         auto now = steady_clock::now();
         const std::string dir = temp_dir("rest", device);

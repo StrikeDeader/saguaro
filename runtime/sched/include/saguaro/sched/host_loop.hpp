@@ -78,6 +78,8 @@ struct HostConfig {
     bool save_quiet = false;       // turn saves begin only while no row runs (SAGUARO_TURN_SAVE_QUIET)
     double idle_give_s = 0;  // a conversation idle this long gives its card memory back, its copy stays in RAM (QFN's
                              // SAGUARO_ELASTIC_IDLE_S), while no row runs; 0: only when another needs the room
+    std::function<bool()> cache_short;   // the family's cache misses room the chats took: with nothing run for `short_rest_s`
+    double short_rest_s = 15;            // every idle chat but the newest rests before idle_give_s (QFN's settled rest)
     int32_t turn_token = -1; // the turn-start id (<|im_start|>): the reply-start checkpoint stands before the
                              // prompt's last one (QFN's held_prefix); -1: one token before the prompt's end
     int32_t root_token = -1; // the turn-start id the shared opening is found by (conv/root.hpp); -1: turn_token
@@ -358,6 +360,7 @@ private:
     bool device_lost();   // after a failed model call: does the head's device still answer a copy?
     void end_lost(const std::string& msg);
     double idle_due() const;   // the seconds to the next chat's rest (HostConfig::idle_give_s; < 0: none)
+    double rest_after(const conv::Record& rec) const;   // the seconds until this idle chat is due for it
     bool rest_idle();     // the chats due go to RAM; true: one did
     double save_due();    // the turn saves that are due begin (the session dir); the seconds to the next one (< 0: none)
     // The picture step (host-pictures-141 step 1): one encode at a time on its own thread, so a text

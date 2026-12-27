@@ -1223,6 +1223,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     };
     hc.on_done = [&ram, &store, &m = *model, ex_pinned](int slot, int64_t tokens) {
         ram.family_holds(m.expert_ram_held(), ex_pinned);
+        ram.trim_heap();
         if (const std::string l = ram.line(store.host_bytes(), m.expert_cache_held(), store.memory().freed(-1)); !l.empty())
             std::fprintf(stderr, "[host] host RAM ledger: %s; slot %d at %lld tokens\n", l.c_str(), slot, (long long) tokens);
     };
@@ -1234,6 +1235,8 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
             // (host_plan.hpp's WindowElastic; it runs before the family's Model::quiet, host_loop.cpp's run())
             budget->elastic.quiet(*budget->store, *mem);
         };
+    if (book_as_used && spec.caps.shares_context)
+        hc.cache_short = [budget] { return std::any_of(budget->cards.given.begin(), budget->cards.given.end(), [](uint64_t g) { return g > 0; }); };
     if (book_as_used && spec.caps.shares_context)   // beside the answers that go on (generate.cpp's elastic_idle: over 64 MiB to spare)
         hc.on_ended = [budget] {
             for (int d : budget->cards.devs) budget->cards.quiet(d, budget->store->card_bytes(d), true, 64u << 20);

@@ -8,11 +8,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -41,6 +43,27 @@ public:
         const auto c = maya::platform::cgroup_headroom_bytes(paths_, true);
         const uint64_t room = c ? std::min(*a, *c) : *a, reserve = std::max(mem::kReserveFloorBytes, *t / 10);
         return room > reserve ? room - reserve : 0;
+    }
+    /// The heap's freed pages back to the system, on a thread of its own: at most once a minute, from 256 MiB (QFN's
+    /// heap_trim_beside).
+    static void trim_heap() {
+#if defined(__GLIBC__)
+        static std::atomic<bool> busy{false};
+        static std::chrono::steady_clock::time_point last{};
+        const auto now = std::chrono::steady_clock::now();
+        if (busy.load() || now - last < std::chrono::seconds(60) || heap_free() < (256ull << 20)) return;
+        last = now;
+        busy = true;
+        try {
+            std::thread([] {
+                (void) malloc_trim(0);
+                trimmed() = heap_all();
+                busy = false;
+            }).detach();
+        } catch (...) {
+            busy = false;
+        }
+#endif
     }
     /// What the conversations hold in host RAM now (at a quiet point).
     void chats(uint64_t held) { chats_ = held; }
@@ -96,13 +119,23 @@ private:
         mem::BackendError mem_get_info(int, size_t*, size_t*) override { return mem::BackendError::unsupported; }
         const char* name() const override { return "notes"; }
     };
-    static uint64_t heap_free() {   // (what glibc has free and keeps)
+    static uint64_t heap_all() {
 #if defined(__GLIBC__)
 #if __GLIBC_PREREQ(2, 33)
         return (uint64_t) mallinfo2().fordblks;
 #endif
 #endif
         return 0;
+    }
+    static std::atomic<uint64_t>& trimmed() {   // (glibc goes on counting what a trim gave back as free)
+        static std::atomic<uint64_t> n{0};
+        return n;
+    }
+    static uint64_t heap_free() {   // (what glibc has free and keeps)
+        const uint64_t all = heap_all();
+        uint64_t back = trimmed().load();
+        while (back > all && !trimmed().compare_exchange_weak(back, all)) {}
+        return all - std::min(back, all);
     }
     static uint64_t status_kib(const char* key) {
         std::ifstream f("/proc/self/status");
