@@ -216,6 +216,7 @@ from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater, engine_stale_note  # noqa: E402
 import config_names  # noqa: E402  (tools/) the config name family: saguaro-<model>.json, the old maya- one found too
+import config_values as CV  # noqa: E402  (tools/) where a config keeps its context, answers at once, cards and files
 from serve import host_copies  # noqa: E402  (several engines of one model behind this server)
 from serve import model_host  # noqa: E402  (the generic model host's driver, wire 3)
 import maya_quants  # noqa: E402  (tools/) the quants' names users see (the model first: "GLM-5.3 · Maya-S")
@@ -3897,14 +3898,7 @@ trained_context = models.trained_context            # (the context a model was t
 trained_context_ds4 = models.trained_context_ds4
 
 
-def gpu_list(cfg: dict) -> list[int]:
-    """The config's "gpu": one card (2), or several for a layer split ([0, 2] or "0,2"), numbered as nvidia-smi
-    numbers them; [] when it names none."""
-    g = cfg.get("gpu")
-    if g is None or g == "":
-        return []
-    items = g if isinstance(g, (list, tuple)) else str(g).split(",")
-    return [int(str(x).strip()) for x in items if str(x).strip() != ""]
+gpu_list = CV.gpu_list                               # (the config's "gpu" as a list: tools/config_values.py)
 
 
 def engine_args(cfg: dict) -> list[str]:
@@ -13274,7 +13268,10 @@ def main() -> int:
     if note := settings_schema.dead_switch_note(os.environ, cfg, kind):   # (switches 1.4 stopped reading: one line)
         print(note, flush=True)
     if a.gpu is not None:
-        cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
+        gone = CV.set_gpus(cfg, int(a.gpu) if a.gpu.strip().isdigit() else a.gpu)
+        if "copies" in gone:
+            print(f'[saguaro] "copies" is for {len(gpu_list(models.read(a.config)))} GPUs: this start runs one engine on '
+                  f'--gpu {a.gpu}', flush=True)
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
     api_key = a.api_key or cfg.get("api_key", "")
     try:
@@ -13648,7 +13645,11 @@ def main() -> int:
                   flush=True)
     args = [str(x) for x in cfg.get("args") or []]
     flag = next((f for f in ("--glm-pack", "--gguf") if f in args[:-1]), None)   # (Metal: the first GGUF file, no pack)
-    if flag:                                            # the model's folder: the parent of the pack or GGUF file
+    if CV.host_pack(cfg):                               # (the model host: its GGUF is a key of the config)
+        svc.model_dir = CV.host_pack(cfg).resolve().parent
+        threading.Thread(target=lambda: setattr(svc, "trained_context", models.trained_context_of(cfg)),
+                         daemon=True).start()
+    elif flag:                                            # the model's folder: the parent of the pack or GGUF file
         svc.model_dir = Path(args[args.index(flag) + 1]).resolve().parent
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(svc.model_dir)),
                          daemon=True).start()

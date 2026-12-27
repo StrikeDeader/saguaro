@@ -300,6 +300,7 @@ export function fieldsOf(m, d) {
     hint=${glm ? "For the driver, the desktop and other programs. Empty: 700 MiB." : "Per GPU, for the driver, the desktop and other programs. Empty: the engine's own."}
     warn=${whole(d.reserve_mib) ? null : "A whole number of MiB, or empty for the default."}>
     <${Num} label="VRAM kept free" value=${d.reserve_mib} ph=${glm ? "700" : "default"} unit="MiB / GPU" on=${(v) => setDraft({reserve_mib: v})}/><//>`;
+  if (m.host) return hostFields(m, d, ch, gpus);
   if (m.family === "ik2") return ik2Fields(m, d, ch, gpus);
   if (m.family === "hy4") return hy4Fields(m, d, s, ch, images, gpus);
   if (m.family === "minimax") return mm3Fields(m, d, s, ch, images, gpus);
@@ -372,6 +373,24 @@ export function fieldsOf(m, d) {
         hint="Where the answer repeats earlier text (code edits, quotes), the words that followed it there are checked as drafts: the same answer, often much faster. Off: --suffix-draft 0.">
         <${Switch} label="Prompt lookup" on=${d.prompt_lookup} onChange=${(v) => setDraft({prompt_lookup: v})}/><//>`,
       draftConf(d, ch, 0.5)].filter(Boolean)},
+  ];
+}
+
+// The model host's (saguaro-model: Muse Glimmer, NemoChonk): serve/models.py's HOST_KEYS
+function hostFields(m, d, ch, gpus) {
+  const drafter = m.choices.draft.find((x) => x !== "none"), kvb = engineKvBytes(m, ch);
+  return [
+    {label: "Model", rows: [
+      contextRow(m, d, ch, !kvb ? {} : {vram: kvb}, ["parallel"]),
+      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+        hint="The engine decodes that many conversations together; more wait their turn. Each extra one takes its share of the memory for contexts.">
+        <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${m.choices.max_parallel} on=${(v) => setDraft({parallel: v})}/><//>`,
+      html`<${Row} label="Drafting" flag="--draft" changed=${ch("draft")}
+        hint=${drafter ? `${DRAFTS[drafter]} drafts a few tokens at a time for the model to check: the same answer, faster.`
+          : "This model was set up without its drafter: the setup adds it."}>
+        <${Seg} label="Drafting" value=${d.draft} options=${m.choices.draft.map((x) => ({id: x, label: x === "none" ? "Off" : DRAFTS[x]}))}
+          onChange=${(v) => setDraft({draft: v})}/><//>`]},
+    {label: "GPUs and memory", rows: [gpus]},
   ];
 }
 

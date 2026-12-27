@@ -81,6 +81,7 @@ from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "tools"))
 import ckpt_reuse_bench as CRB   # noqa: E402  (the replay's corpus: the filler's register and its ~1.33 tokens/word rule)
+import config_values as CV       # noqa: E402
 import maya_quants as MQ         # noqa: E402  (the config's engine family: QFN/Qwen4, DS4, GLM - each named in the output)
 import release_gate as RG        # noqa: E402  (the step's pass/fail parsing - the gate and the hosts read it one way)
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # (gate_work beside this file)
@@ -140,6 +141,9 @@ def move_session_folder(cfg: dict, family: str, work: pathlib.Path) -> str | Non
     the work folder whatever the install's default would be.  A NOTE, or None.  QFN with no --session-dir:
     None - the caller fails the config (the restore item cannot run without it)."""
     key = SESSION_ENV_KEY.get(family)
+    if CV.is_model_host(cfg):                  # (a key of the config)
+        cfg["session_dir"] = str(work / "sessions")
+        return None
     if family == "qfn":
         args = cfg.get("args") or []
         if "--session-dir" in args[:-1]:
@@ -215,6 +219,11 @@ def read_max_context(args: list) -> int | None:
         except ValueError:
             return None
     return None
+
+
+def configured_context(cfg: dict) -> int | None:
+    """read_max_context of a whole config (the model host's context is a key of its own, not an argument)."""
+    return CV.context_of(cfg) if CV.is_model_host(cfg) else read_max_context(cfg["args"])
 
 
 def guaranteed_context(text: str) -> int | None:
@@ -702,7 +711,7 @@ def main() -> int:
         # the server starts - a wrong or stale artifact fails the run here, never silently grows past it
         prepared = None
         if a.prepared_session is not None:
-            cfg_ctx0 = read_max_context(cfg.get("args") or [])
+            cfg_ctx0 = configured_context(cfg)
             prepared, why = load_prepared(a.prepared_session.resolve(), family, cfg_ctx0)
             if prepared is None:
                 print(f"FAIL prepared-session: {why}")
@@ -733,7 +742,7 @@ def main() -> int:
                   "production config must carry it: the gate proves the restore path)")
             keeper.cleanup()
             return 1
-        cfg_ctx = read_max_context(cfg["args"])
+        cfg_ctx = configured_context(cfg)
         if cfg_ctx is None:
             print("FAIL config: the config carries no --max-context: the configured context cannot be proved "
                   "(the engine's printed guaranteed context may still name it)")

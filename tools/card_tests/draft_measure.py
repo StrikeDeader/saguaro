@@ -58,6 +58,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cardrun                     # noqa: E402
 import park_build                  # noqa: E402
+from maya_quants import is_model_host  # noqa: E402
 
 # the fixed prompt set (dflash_vs_mtp's two, plus a strict-JSON reply: acceptance differs by token
 # distribution and one prompt cannot tell the draft depths apart)
@@ -84,13 +85,6 @@ DRAFTS_RE = re.compile(r"\[saguaro\] model host: .*?, drafts (\d+|None)")
 
 BUSY_NVIDIA = ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"]
 BUSY_AMD = ["rocm-smi", "--showuse"]
-
-
-def is_model_host(cfg: dict) -> bool:
-    """serve/model_host.py's is_model_host, inlined (the tool must not import the server's package): a config
-    with "engine": "model-host" or an exe named saguaro-model* is a family served by the model host."""
-    exe = str(cfg.get("exe") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
-    return cfg.get("engine") == "model-host" or exe.startswith("saguaro-model")
 
 
 def parse_done_line(line: str) -> dict | None:

@@ -210,6 +210,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
+import config_values as CV       # noqa: E402
 import ram_growth                # noqa: E402  (the ram-growth step's limits)
 
 REPO_URL = "https://github.com/ksanislo/saguaro.git"
@@ -543,20 +544,21 @@ def derive_longctx_config(cfg_path, log_path, out_path):
     load's, with a different config; and a config with no "log" key reads no warning at all - the step
     NOTEs that and runs the config as given."""
     cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
-    try:
-        parallel = int(cfg.get("parallel") or 1)
-    except (TypeError, ValueError):
-        parallel = 1
+    host, parallel = CV.is_model_host(cfg), CV.parallel_of(cfg)
+    args = ["--max-context", str(CV.context_of(cfg, 0))] if host else list(cfg.get("args") or [])
     text = ""
     if log_path:
         try:
             text = Path(log_path).read_text(encoding="utf-8", errors="replace")
         except OSError:
             text = ""
-    d = derive_overalloc(list(cfg.get("args") or []), max(1, parallel), overalloc_advice(text))
+    d = derive_overalloc(args, parallel, overalloc_advice(text))
     if d is None:
         return None
-    cfg["args"] = d["args"]
+    if host:                                             # (the model host's context is a key of its own)
+        CV.set_context(cfg, d["ctx"])
+    else:
+        cfg["args"] = d["args"]
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(cfg, indent=1), encoding="utf-8")

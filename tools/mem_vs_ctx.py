@@ -58,6 +58,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import config_values as CV  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 
 HEALTH_S = 3600.0        # a real model on a cold box takes minutes to load; a failed load answers early (503 failed)
@@ -435,7 +438,12 @@ def run_config(cfg: dict, run_dir: Path, context: int) -> dict:
         if k.endswith("_SLOT_DIR"):
             env[k] = str(run_dir / "sessions")
     out["env"] = env
-    out["args"] = set_context(args, context)
+    if CV.is_model_host(out):                             # (the model host: its context and folder are keys)
+        CV.set_context(out, context)
+        if out.get("session_dir"):
+            out["session_dir"] = str(run_dir / "sessions")
+    else:
+        out["args"] = set_context(args, context)
     out["log"] = str(run_dir / "engine.log")              # (the engine's stderr and the server's own lines)
     out["host"] = "127.0.0.1"
     out["idle_unload_s"] = 0

@@ -58,7 +58,7 @@ FLAG_FILES = ("serve/server.py", "saguaro.py")
 # reads are fixtures), plus the QFN engine's two draft-layer modules (the review's F1).
 KEY_FILES = tuple([p.relative_to(ROOT).as_posix() for p in sorted((ROOT / "serve").glob("*.py"))
                    if not p.name.startswith("test_")]
-                  + ["saguaro.py",
+                  + ["saguaro.py", "tools/config_values.py",
                      "engines/qfn/strata_control/drafting.py",
                      "engines/qfn/strata_control/draft_layer.py"])
 
@@ -258,8 +258,7 @@ FLAG_PINS = {
 # section's fields are read off the section's own dict, which the callers also name cfg).
 KEY_PINS = {
     "serve/admin.py": {                       # (P11 server split part B: the admin move - the same reads
-        "args": X(ENGINE_ARGS),               #  serve/server.py's admin carried before, now serve/admin.py's)
-        "model_name": X(IDENTITY),            #  keyed exactly as server.py's and models.py's copies are
+        "model_name": X(IDENTITY),            #  keyed exactly as server.py's and models.py's copies are)
     },
     "serve/mcp.py": {
         "args": X(MCP_DESC),
@@ -294,12 +293,15 @@ KEY_PINS = {
         "turbo": X(TURBO_NOTE),
         "vision": K("vision"),
         "vision_off": K("vision"),
+        "draft": X(DESC),
+        "mmproj": X(DESC),
+        "mtp_pack": X(DESC),
+        "pack": X(DESC),
     },
     "serve/host_copies.py": {                 # (several of serve/model_host.py's engines: the same descriptor)
         "backend": K("backend"),
         "copies": X(DESC),
         "copies_move": X(DESC),
-        "devices": X(DESC),
         "keep": X(DESC),
         "log": X(DESC),
         "numa": X(DESC),
@@ -307,13 +309,12 @@ KEY_PINS = {
         "prompt_cache_root": X(DESC),
         "save_delay": X(DESC),
         "session_dir": X(DESC),
+        "max_context": K("max_context"),
     },
     "serve/model_host.py": {                  # (the model host's driver: the descriptor its command line is built
-        "copy_count": X(DESC),                #  (serve/host_copies.py writes it)
+        "copy_count": X(DESC),                #  from; serve/host_copies.py writes this one)
         "draft_fixed": X(DESC),
         "root_doc": X(DESC),
-        "devices": X(DESC),                   #  from - the generic host's settings move into settings.toml with
-        "engine": X(DESC),                    #  the host's P6 entry, a follow-up)
         "exe": X(VISION_EXE),
         "family": X(IDENTITY),
         "gpu": X(DESC),
@@ -444,12 +445,10 @@ KEY_PINS = {
         "installer": X(DESC),
         "lib_dirs": X(DESC),
         "log": X(DESC),
-        "max_context": K("max_context"),     # (a model-host config's top-level context - saguaro-model takes its flags as config keys; setup_plan_check reads it back, config_context_parallel)
         "model_name": X(IDENTITY),
         "mtp_pack": X(DESC),
         "no_peer": K("no_peer"),             # (1.3.11 setup-peer-device-mismatch: the setup's record - a settings.toml entry since settings-1311-env-to-toml)
         "open_browser": K("open_browser"),
-        "pack": X(DESC),
         "parallel": K("parallel"),
         "port": K("port"),
         "pre": N(TOK_META),
@@ -461,6 +460,19 @@ KEY_PINS = {
         "vision": K("vision"),
         "vocab_size": N(TOK_META),
         "vram_elastic": K("vram_elastic"),
+    },
+    "tools/config_values.py": {               # (where both kinds of config keep the same values)
+        "args": X(ENGINE_ARGS),
+        "copies": X(DESC),
+        "devices": X(DESC),
+        "exe": X(VISION_EXE),
+        "gpu": K("gpus"),
+        "max_context": K("max_context"),
+        "numa": X(DESC),
+        "p2p": X(DESC),
+        "pack": X(DESC),
+        "parallel": K("parallel"),
+        "tokenizer": K("tokenizer"),
     },
     "engines/qfn/strata_control/drafting.py": {
         "args": X(ENGINE_ARGS),

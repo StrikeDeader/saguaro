@@ -51,6 +51,9 @@ import threading
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import config_values as CV  # noqa: E402
+
 LIMIT_GIB = 4.0        # "other" above its value after warm-up
 LIMIT_MB = 2.0         # "other" an answer, over the last half (MB = 2^20 bytes)
 LEVEL_WINDOW = 15      # lines a level is the median of
@@ -300,10 +303,10 @@ def run(a) -> int:
     if not sys.platform.startswith("linux"):
         return report(*judge([[]]), label)
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig"))
-    log, slots, args = cfg.get("log"), int(cfg.get("parallel") or 1), cfg.get("args") or []
+    log, slots = cfg.get("log"), CV.parallel_of(cfg)
     key = cfg.get("api_key") or ""
     key = key if isinstance(key, str) else key[0]
-    ctx = int(args[args.index("--max-context") + 1]) if "--max-context" in args[:-1] else 32768
+    ctx = CV.context_of(cfg, 32768)
     if not log:
         return report("FAIL", ["the config names no log file: no ledger line can be read"], label)
     log = Path(a.config).resolve().parent / log          # (an absolute path stays as it is)

@@ -122,7 +122,7 @@ def main() -> int:
     cfg = json.loads(a.config.read_text(encoding="utf-8"))
     family = MQ.family_of(cfg)
     label = RG.longctx_engine_label(family)
-    target = a.target if a.target is not None else LCC.read_max_context(cfg.get("args") or [])
+    target = a.target if a.target is not None else LCC.configured_context({"args": [], **cfg})
     out = (a.out or root / f"longctx-session-{family}").resolve()
     work = (a.work or GW.default_work(root, "longctx-prepare-")).resolve()
     GW.register(work)

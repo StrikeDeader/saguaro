@@ -27,33 +27,22 @@ import itertools
 import os
 import queue
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 
-from serve import logit_bias as bias_api
-from serve.engine_client import EngineClient, EngineGone, _read_frame
-from serve.logprobs import LpToken, logprobs_asked, parse_lp
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from config_values import is_model_host, seen_devices, set_flag  # noqa: E402
+from serve import logit_bias as bias_api  # noqa: E402
+from serve.engine_client import EngineClient, EngineGone, _read_frame  # noqa: E402
+from serve.logprobs import LpToken, logprobs_asked, parse_lp  # noqa: E402
 
-__all__ = ["ModelHostEngine", "ByteIdTokenizer", "host_args", "is_model_host", "gguf_tokenizer_dir"]
+__all__ = ["ModelHostEngine", "ByteIdTokenizer", "host_args", "is_model_host", "seen_devices", "gguf_tokenizer_dir"]
 
 MAX_SLOTS = 256
 MEMORY_END = ("(The answer was stopped here: no memory for its context to grow for 120 s, and nothing left that could "
               "give some. The conversation is kept - ask it to continue.)")
-
-
-def is_model_host(cfg: dict) -> bool:
-    exe = str(cfg.get("exe") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
-    return cfg.get("engine") == "model-host" or exe.startswith("saguaro-model")
-
-
-def seen_devices(cfg: dict):
-    """"devices" as the engine numbers them: it sees only the config's "gpu" cards, from 0.  1.4.1's setup wrote the
-    machine's own numbers there too ("gpu": [1], "devices": [1])."""
-    devs, gpu = cfg.get("devices"), cfg.get("gpu")
-    if isinstance(devs, list) and devs == gpu and max(devs, default=0) >= len(devs):
-        return list(range(len(devs)))
-    return devs
 
 
 def host_args(cfg: dict) -> list[str]:
@@ -359,6 +348,10 @@ class ModelHostEngine:
 
     def exit_code(self):
         return self.proc.poll() if self.proc is not None else None
+
+    def set_context(self, n: int):
+        """The next start's context (restart() runs it): the dashboard's Context size."""
+        self.args = set_flag(self.args, "--max-context", int(n))
 
     def restart(self):
         """The Service's restart of a dead host (ensure_engine): the same command line, a fresh stream."""
