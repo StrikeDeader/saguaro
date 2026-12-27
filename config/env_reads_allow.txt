@@ -1219,6 +1219,7 @@ src/core/glm_mtp_rows.cu	SAGUARO_GLM_MULTI_MTP
 src/core/glm_mtp_rows.cu	SAGUARO_GLM_MULTI_MTP_DRAFT_ROWS
 src/core/glm_mtp_rows.cu	SAGUARO_GLM_MULTI_MTP_ROWS
 src/core/glm_mtp_rows.cu	SAGUARO_GLM_MULTI_MTP_VOCAB
+src/core/glm_multi.cu	SAGUARO_GLM_ELASTIC_POOL
 src/core/glm_multi.cu	SAGUARO_GLM_ELASTIC_STEP
 src/core/glm_multi.cu	SAGUARO_GLM_ELASTIC_ZERO
 src/core/glm_multi.cu	SAGUARO_GLM_SEQS
