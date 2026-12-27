@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace saguaro::model::qfn {
@@ -111,11 +112,11 @@ struct SeatDrafts::Impl {
         return true;
     }
 
-    // SAGUARO_QFN_STEP_TRACE=1: where a round's time goes, by the chats that decode and the chats in the step
+    // SAGUARO_QFN_STEP_TRACE (set): where a round's time goes, by the chats that decode and the chats in the step
     static constexpr int kTold = 9;
     struct Told { int64_t rounds = 0; double bind = 0, launch = 0, first = 0, all = 0, pump = 0, pump_max = 0, keep = 0, idle = 0; } told[kTold][kTold];
     double keep_ms = 0, idle_ms = 0;   // since the last round
-    const bool trace = [] { const char* v = std::getenv("SAGUARO_QFN_STEP_TRACE"); return v != nullptr && std::atoi(v) != 0; }();
+    const bool trace = [] { const char* v = std::getenv("SAGUARO_QFN_STEP_TRACE"); return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0; }();
     static double ms_from(std::chrono::steady_clock::time_point t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); }
 
     // The conversations that decode now: `s` and those with a window since the one before its last.
