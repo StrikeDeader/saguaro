@@ -93,6 +93,8 @@ struct HostConfig {
     std::string vision_file;          // the picture encoder's file (the mmproj): part of every picture's cache key
                                       // (mmproj-reserve-142 step 2; empty: the key is the picture alone)
     double pic_idle_s = 10;           // the picture encoder's memory goes back after this long without an encode
+    int64_t watchdog_ms = 0, watchdog_io_ms = 0;   // run(): no progress for this long ends the process (watchdog.hpp; 0: off)
+    std::function<void()> on_stall;   // (the tests': in the place of that end)
     int pic_cache_cap = 64;           // the picture-encoding cache's entries (QFN's Vision cap, serve/qfn_engine.py):
                                       // host RAM, oldest out; 0: every request encodes again
     uint64_t pic_cache_bytes = kPicCacheBytes;   // ... and its bytes: the oldest leave past either
@@ -427,6 +429,12 @@ private:
     bool enc_quit_ = false;
     uint64_t enc_n_ = 0;          // the answer files' counter (the unique names)
 
+    // the watchdog's view of the loop: finished work, whether some is under way, where the loop is
+    std::atomic<uint64_t> beats_{0};
+    std::atomic<bool> busy_{false};
+    std::atomic<int64_t> allow_until_ms_{0};
+    std::atomic<const char*> at_{"the loop"};
+    [[noreturn]] void stalled();
     std::atomic<bool> stop_{false};   // the model's stop flag: quit() sets it, or the cancel of the chat being read; prefill pieces see it
     mutable std::mutex mu_;
     std::atomic<bool> yield_{false};  // a request came while a read was under way (ReadCtx::yield)

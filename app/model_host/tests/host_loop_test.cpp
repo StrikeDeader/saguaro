@@ -14,6 +14,7 @@
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/sched/host_loop.hpp"
+#include "saguaro/sched/watchdog.hpp"
 #include "saguaro/serve/engine_server.hpp"
 #include "toy_family.hpp"
 
@@ -188,7 +189,12 @@ struct LanedModel final : sm::Model {
         longest = std::max(longest, (int64_t) c.size());
         return {};
     }
-    bool read_landed() override { return wrong += !reading, ++asked > asks; }
+    // the watchdog's cases: a step or a read that does not land until *stand
+    const std::atomic<bool>* stand = nullptr;
+    int stand_step = -1;
+    bool stand_read = false;
+    bool stands(bool here) const { return here && stand && !stand->load(); }
+    bool read_landed() override { return wrong += !reading, ++asked > asks && !stands(stand_read); }
     sm::Status read_finish() override {
         wrong += !reading;
         reading = false;
@@ -230,6 +236,7 @@ struct LanedModel final : sm::Model {
     }
     bool landed(int lane) override { return wrong += !under.count(lane), !slow || ++step_asks % 4 == 0; }
     sm::Status finish(int lane) override {
+        while (stands(finished + 1 == stand_step)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         if (order.empty() || order.front() != lane) return ++wrong, sm::Status::fail("a step finished out of order");
         const Under u = under[lane];
         under.erase(lane);
@@ -1728,6 +1735,74 @@ void quit_beside_read_case(bool device) {
     CHECK(r.ev.s[1].finish == "cancel" && r.ev.s[1].toks.size() < 200);
 }
 
+// The watchdog's rule: finished work and rest keep it quiet, a drive that is read holds it back, a standstill ends it.
+void watchdog_rule_case() {
+    g_seat = "the watchdog's rule";
+    using sched::WatchdogSample;
+    using V = sched::WatchdogVerdict;
+    sched::WatchdogState st;
+    const auto at = [&](int64_t s, uint64_t beats, bool busy, uint64_t act = 0, uint64_t d = 0, int64_t allow = 0) {
+        return st.tick(WatchdogSample{s * 1000, beats, busy, act, d, allow}, 60000, 600000);
+    };
+    for (int s = 0; s < 300; ++s) CHECK(at(s, 7, false) == V::Keep);              // idle
+    for (int s = 300; s < 600; ++s) CHECK(at(s, 7 + s / 50, true) == V::Keep);    // a slow step every 50 s
+    for (int s = 600; s < 610; ++s) (void) at(s, 100, true);
+    CHECK(at(659, 100, true) == V::Keep);
+    CHECK(at(660, 100, true) == V::Fire);
+    st = {};
+    (void) at(0, 1, true);
+    int notes = 0;
+    for (int s = 1; s < 600; ++s) {
+        const V v = at(s, 1, true, (uint64_t) s * 100);
+        CHECK(v != V::Fire);
+        notes += v == V::NoteSlow;
+    }
+    CHECK(notes == 1);
+    CHECK(at(600, 1, true, 60000) == V::Fire);
+    st = {};
+    (void) at(0, 1, true, 5);
+    for (int s = 1; s < 60; ++s) (void) at(s, 1, true, 5, 3);   // threads in D and no byte moves: a hang
+    CHECK(at(60, 1, true, 5, 3) == V::Fire);
+    st = {};
+    (void) at(0, 1, true);
+    CHECK(at(100, 1, true, 0, 0, 102000) == V::Keep);
+    CHECK(at(102, 1, true, 0, 0, 102000) == V::Fire);
+}
+
+// A step, or a read beside steps, that never lands: run() reports it.  Slow work and rest do not.
+void watchdog_case(bool device) {
+    g_seat = device ? "device seat, a standstill" : "host seat, a standstill";
+    enum { step_stands, read_stands, all_well };
+    for (const int kind : {step_stands, read_stands, all_well}) {
+        std::atomic<int> fired{0};
+        std::atomic<bool> open{false};
+        std::function<void()> on_stall = [&] { ++fired, open.store(true); };
+        Rig r(device, 3, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig&, sched::HostConfig& hc) {
+            hc.decode_share = 1, hc.watchdog_ms = 500, hc.on_stall = on_stall;
+        }, 2);
+        LanedModel& lm = *dynamic_cast<LanedModel*>(r.model.get());
+        lm.stand = &open;
+        lm.stand_step = kind == step_stands ? 3 : -1;
+        lm.beside = kind != step_stands, lm.stand_read = kind == read_stands;
+        std::thread t([&] { r.loop->run(); });
+        r.submit(0, prompt_of(1, 10), kind == read_stands ? 5 : 40);
+        r.submit(1, prompt_of(20, 40), 5);
+        r.submit(2, prompt_of(50, 40), 5);
+        if (kind == all_well) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));   // the answers, then rest past the limit
+            CHECK(fired.load() == 0);
+        } else {
+            for (int i = 0; i < 10000 && !fired.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            CHECK(fired.load() == 1);
+        }
+        open.store(true);
+        for (int i = 0; i < 5000 && !r.loop->idle(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        r.loop->quit();
+        t.join();
+        CHECK(r.ev.s[0].finish == "length");
+    }
+}
+
 // A model whose prefill works in pieces and checks the host's stop flag between them (NemoChonk's passes):
 // quit() during the first piece ends the read after that piece, with what was written kept.
 struct PieceModel final : sm::Model {
@@ -2414,6 +2489,9 @@ int main() {
     cancel_between_pieces_case(true);
     quit_beside_read_case(false);
     quit_beside_read_case(true);
+    watchdog_rule_case();
+    watchdog_case(false);
+    watchdog_case(true);
     gather_case(false);
     gather_case(true);
     for (const bool d : {false, true}) window_where_case(d, false), window_where_case(d, true);

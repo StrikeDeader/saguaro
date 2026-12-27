@@ -612,6 +612,12 @@ public:
     virtual bool backs_whole_read() const { return false; }
     virtual bool reads_yield() const { return false; }
 
+    // The host's watchdog, from its own thread: a count that moves while a long call gets on (a read's layers or passes);
+    // -1: the family says nothing, a read's call gets time by its tokens.  stalled(): nothing moved for the limit and the
+    // process ends next: say where it stands, let no card spin on.
+    virtual int64_t progress() const { return -1; }
+    virtual void stalled() {}
+
     // Called first on each thread the host starts for files: a family that pins the host's thread moves it off that core.
     virtual void side_thread() const {}
     // The host's stop flag (a service stop, or the cancel of the chat whose read runs): handed over once, before the first call. A family whose prefill

@@ -1,5 +1,6 @@
 // runtime/sched/src/host_loop.cpp - the model host's step loop (host_loop.hpp has the design).
 #include "saguaro/sched/host_loop.hpp"
+#include "saguaro/sched/watchdog.hpp"
 #include "saguaro/conv/root.hpp"
 #include "saguaro/conv/slot_grid.hpp"
 #include "saguaro/sched/displace.hpp"
@@ -295,6 +296,16 @@ bool HostLoop::idle() const {
     return true;
 }
 
+// On the watchdog's thread, the loop's own stands somewhere: only atomics are read here.
+void HostLoop::stalled() {
+    std::fprintf(stderr, "saguaro host: no progress for %lld s during a request (in %s) - stopping the engine so the server "
+                         "starts it again (issue #29)\n", (long long) (cfg_.watchdog_ms / 1000), at_.load());
+    std::fflush(stderr);
+    m_.stalled();
+    std::fflush(stderr);
+    std::abort();
+}
+
 void HostLoop::run() {
     // (gl-pictures-141 step 5) the one line at load (ref/RULES.md): the picture step's place order is on.
     // Inert unless the loan does not fit beside the model (today's failing case): the free VRAM covering
@@ -304,9 +315,18 @@ void HostLoop::run() {
                      "%llu MiB at each encode's moment - the free VRAM now, else the K/V park, else the CPU\n",
                      (unsigned long long) (tower_->peak_bytes() >> 20));
     }
+    std::unique_ptr<Watchdog> dog;
+    if (cfg_.watchdog_ms > 0)
+        dog = std::make_unique<Watchdog>(Watchdog::Config{
+            cfg_.watchdog_ms, cfg_.watchdog_io_ms,
+            [this] { return beats_.load() + (uint64_t) std::max<int64_t>(0, m_.progress()); }, [this] { return busy_.load(); },
+            [this] { return allow_until_ms_.load(); }, [this] { cfg_.on_stall ? cfg_.on_stall() : stalled(); }});
     bool quiet_due = false;   // work ran since the family's last quiet point
     for (;;) {
+        if (under_way_.empty() && reading_.empty()) beats_.fetch_add(1);   // (else only what finishes counts)
+        busy_.store(true);
         const bool worked = step();
+        busy_.store(!under_way_.empty() || !reading_.empty());
         quiet_due = quiet_due || worked;
         std::unique_lock lk(mu_);
         if (quit_) {
@@ -949,6 +969,9 @@ bool HostLoop::read_one(Row& r) {
     const std::span<const int32_t> chunk(r.req.prompt.data() + c.pos, (size_t) n);
     parts_.clear();
     reads_begin();
+    at_.store("a prompt read");
+    // a family that says nothing from inside its calls: a whole chunk may take longer than the limit (40 tokens/s)
+    if (m_.progress() < 0) allow_until_ms_.store(steady_ms() + n * 25);
     if (reads_beside() && decoding()) {
         c.ctx.decode_share = cfg_.decode_share;
         if (const model::Status st = m_.read_begin(c.view, chunk, c.ctx); !st.ok) reads_ended(st);
@@ -965,6 +988,9 @@ bool HostLoop::read_one(Row& r) {
 }
 
 void HostLoop::reads_ended(model::Status st) {
+    beats_.fetch_add(1);
+    allow_until_ms_.store(0);
+    at_.store("the loop");
     bool ended = false;   // (by the stop flag; else the read gave way and goes on)
     {
         std::lock_guard lk(mu_);
@@ -1747,7 +1773,9 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
     g.width = W;
     g.t_model = Clock::now();
     g.out.refused = -1;
+    at_.store("a decode step's start");
     const model::Status st = m_.begin(lane, s, g.out);
+    at_.store("the loop");
     if (const int x = g.out.refused; !st.ok && x >= 0 && x < R && !device_lost()) {   // nothing ran: that chat ends, the others step next turn
         fail(*live[(size_t) x], "decode: " + st.message, false);
         return;
@@ -1767,7 +1795,10 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
 
 void HostLoop::finish_group(int lane) {
     Group& g = groups_[(size_t) lane];
+    at_.store("a decode step's end");
     const model::Status st = m_.finish(lane);
+    beats_.fetch_add(1);
+    at_.store("the loop");
     const double decode_ms = ms_between(g.t_model, Clock::now());
     std::erase(under_way_, lane);
     std::vector<Row*> live;

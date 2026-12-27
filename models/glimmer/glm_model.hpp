@@ -60,6 +60,7 @@ public:
     saguaro::model::Status read_begin(const saguaro::model::SeqView& row, std::span<const int32_t> chunk,
                                       saguaro::model::ReadCtx& ctx) override;
     bool read_landed() override;
+    int64_t progress() const override;
     saguaro::model::Status read_finish() override;
     saguaro::model::Status decode(const saguaro::model::Step& step, saguaro::model::StepOut& out) override;
     // A lane a stage (the stage route): begin() enqueues the step on every stage's cards, finish() waits for its head.

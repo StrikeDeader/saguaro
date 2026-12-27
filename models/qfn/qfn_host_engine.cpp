@@ -18,6 +18,9 @@
 
 #include "saguaro_qfn/core/capture_lock.hpp"
 #include "saguaro_qfn/core/on_device.hpp"
+#include "saguaro_qfn/core/async_log.hpp"
+#include "saguaro_qfn/core/progress.hpp"
+#include "saguaro_qfn/obs/batch_stall.hpp"
 #include "saguaro_qfn/core/session.hpp"
 #include "saguaro_qfn/core/verify.hpp"
 #include "saguaro_qfn/kernels/mrope.hpp"
@@ -180,7 +183,11 @@ public:
         if (drafts_) most.width = std::min(most.width, 1 + drafts_->max_drafts_beside());
         return pipe_.reserve(most, err);
     }
-    bool begin(int lane, const Step& step, StepOut& out, std::string& err) override { const strata::core::OnDevice on_main(main_); host_thread_ = std::this_thread::get_id(); return pipe_.begin(lane, step, out, err); }
+    bool begin(int lane, const Step& step, StepOut& out, std::string& err) override {
+        const strata::core::OnDevice on_main(main_);
+        host_thread_ = std::this_thread::get_id();
+        return pipe_.begin(lane, step, out, err);
+    }
     bool landed(int lane) override { const strata::core::OnDevice on_main(main_); return pipe_.landed(lane); }
     bool finish(int lane, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.finish(lane, err); }
     bool keep(int lane, std::span<const int> cells, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.keep(lane, cells, err); }
@@ -192,6 +199,13 @@ public:
     }
     void read_beside(bool on) { pipe_.read_beside(on); }   // the doorbells are served while a read has this thread's place
 
+    int64_t progress() const override { return (int64_t) strata::core::progress().beats.load(); }
+    void stalled() override {
+        strata::obs::stall_report(stderr, strata::core::progress().ticks.load());
+        strata::core::release_gpu_waits(stderr);   // #267: no spin kernel outlives the process
+        std::fflush(stderr);
+        strata::core::async_log_flush();
+    }
     void side_thread() override { own_cpus(); }
     int64_t read_chunk() const override { return read_ ? read_->chunk() : 0; }
     bool reads_beside() const override { return read_ && read_->beside(); }

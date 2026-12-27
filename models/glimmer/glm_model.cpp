@@ -2640,7 +2640,9 @@ struct GlimmerModel::Impl {
             cv.wait(lk, [&] { return err || ready(); });
             if (err) throw Stopped{};
         }
+        std::atomic<int64_t>* said = nullptr;   // Model::progress()'s count
         void say(int64_t& what, int64_t v) {
+            said->fetch_add(1, std::memory_order_relaxed);
             {
                 std::lock_guard lk(mu);
                 what = v;
@@ -2669,6 +2671,7 @@ struct GlimmerModel::Impl {
         }
     };
     std::unique_ptr<Reading> reading;
+    std::atomic<int64_t> read_said{0};
     struct {
         int64_t reads = 0;
         double ms = 0;
@@ -2682,6 +2685,7 @@ struct GlimmerModel::Impl {
     void read_start(const sm::SeqView& row, std::span<const int32_t> chunk, sm::ReadCtx& rc, double share) {
         workspace({}, kReadSub);   // the head stands on the owned buffers
         reading = std::make_unique<Reading>();
+        reading->said = &read_said;
         Reading& R = *reading;
         R.row = row, R.rc = &rc, R.share = share;
         R.chunk.assign(chunk.begin(), chunk.end());
@@ -2915,6 +2919,8 @@ sm::Status GlimmerModel::read_begin(const sm::SeqView& row, std::span<const int3
     }
 }
 
+// (matrices in host memory: the narrow walk, which says nothing)
+int64_t GlimmerModel::progress() const { return p_->reads_beside() ? p_->read_said.load() : -1; }
 bool GlimmerModel::read_landed() { return !p_->reading || p_->read_pump(false); }
 
 sm::Status GlimmerModel::read_finish() {

@@ -3871,6 +3871,7 @@ target_include_directories(saguaro_wire PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runti
 target_link_libraries(saguaro_wire PRIVATE maya_warnings)
 add_library(saguaro_host STATIC runtime/conv/src/store.cpp runtime/conv/src/session_io.cpp
                                 runtime/sched/src/host_loop.cpp
+                                runtime/sched/src/watchdog.cpp
                                 runtime/sched/src/draft_width.cpp
                                 runtime/serve/src/engine_server.cpp runtime/mem/src/part_memory_host.cpp
                                 app/model_host/host_main.cpp)

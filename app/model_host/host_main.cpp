@@ -1157,6 +1157,12 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     hc.fixed_draft = a.draft_fixed || !(model->drafter() && model->drafter()->width_by_cost());
     if (const char* v = std::getenv("SAGUARO_STEP_LANES")) hc.lanes = std::atoi(v);   // 1: one step at a time (tests)
     hc.keep_lanes = model->lanes_keep_chats();
+    // issue #29: no progress for this long during a request ends the engine, and the server starts it again (0: off);
+    // ... _IO_S: up to this long while the drive is still read (saguaro-qfn's names and values)
+    const char* const dog = std::getenv("SAGUARO_WATCHDOG_S");
+    const char* const dog_io = std::getenv("SAGUARO_WATCHDOG_IO_S");
+    hc.watchdog_ms = 1000 * (int64_t) std::max(0, dog ? std::atoi(dog) : 60);
+    hc.watchdog_io_ms = dog_io ? 1000 * (int64_t) std::max(0, std::atoi(dog_io)) : 10 * hc.watchdog_ms;
     // a burst of requests is placed as one (SAGUARO_HOST_GATHER_MS; 0: a turn of the loop for each)
     hc.gather_ms = hc.keep_lanes ? 3 : 0;
     if (const char* v = std::getenv("SAGUARO_HOST_GATHER_MS")) hc.gather_ms = std::clamp(std::atof(v), 0.0, 50.0);

@@ -68,6 +68,8 @@ public:
     uint64_t give_ram(uint64_t bytes) override;
     int64_t expert_ram_held() const override;
     void quiet() override;
+    int64_t progress() const override;
+    void stalled() override;
 
     // The family's declaration (the geometry the pack gave; qfn_spec.hpp).
     const Geometry& geometry() const;
