@@ -159,7 +159,8 @@ bool SeatDrafts::init(LoadState& st, StateBinding& state, const float* rows,
             return err = who + "its rows do not fit on the card", false;
         }
         s.d->set_rope_slot((int) i);
-        if (!s.d->bind(wt, head, s.rows, err, &m->owner) || !s.d->reserve_prefill(narrow, err)) return err = who + err, false;
+        // (a whole chunk's records now: a buffer freed beside a running window waits for it with the driver's lock held)
+        if (!s.d->bind(wt, head, s.rows, err, &m->owner) || !s.d->reserve_prefill(std::max<int64_t>(narrow, o.prefill_chunk), err)) return err = who + err, false;
     }
     p_ = std::move(m);
     std::fprintf(stderr, "[host] MTP drafts: %d alone (chain probability at least %.2f), %d beside other chats while at most %d "
