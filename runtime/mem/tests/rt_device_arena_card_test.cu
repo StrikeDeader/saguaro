@@ -371,8 +371,8 @@ int run_steps(Ledger& ledger, size_t free_before) {
 
     // ---- write a pattern
     t0 = now_ms();
-    std::vector<uint8_t> pat(slot_bytes);
-    for (size_t i = 0; i < slot_bytes; ++i) pat[i] = (uint8_t) (cell_hash((uint32_t) i, 0x5EEDu) >> 13);
+    std::vector<uint8_t> pat(vmm ? work : slot_bytes);   // (the vmm shape writes the whole of A from it)
+    for (size_t i = 0; i < pat.size(); ++i) pat[i] = (uint8_t) (cell_hash((uint32_t) i, 0x5EEDu) >> 13);
     ArenaSlot sA;
     if (vmm) {
         // The whole of A stands as one slot (the vmm shape has no one-block limit), so the free list's
