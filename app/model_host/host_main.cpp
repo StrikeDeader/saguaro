@@ -988,7 +988,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
                          gib(d.work_bytes).c_str(), gib(d.scratch_bytes).c_str(), gib(d.slack_bytes).c_str(),
                          gib(d.host_bytes).c_str());
         if (mp.expert_file || (mp.expert_ram_asked && mp.expert_ram + mp.expert_ssd > 0))
-            std::fprintf(stderr, "[host]   experts not on a card: RAM store %s of %s asked for, read cache of the drive %s; "
+            std::fprintf(stderr, "[host]   experts not on a card: RAM store up to %s of %s asked for, read cache of the drive %s; "
                          "%s of RAM stays for the conversations\n", gib(mp.expert_ram).c_str(), gib(mp.expert_ram_asked).c_str(),
                          gib(mp.expert_file).c_str(), gib(chats_room(mp)).c_str());
         for (const std::string& n : pl.notes) std::fprintf(stderr, "[host]   note: %s\n", n.c_str());
@@ -1082,6 +1082,9 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
             std::fprintf(stderr, "[host] the experts' copies hold %s of RAM, %s was planned\n", gib((uint64_t) held).c_str(),
                          gib(mp.expert_ram).c_str());
         sc.keep_bytes = chats_room(mp, held);
+        // (the plan's room is of the machine's RAM: other programs may hold some of it)
+        sc.host_free = [&ram] { return ram.free_now(); };
+        sc.host_give = [m = model.get()](uint64_t bytes) { return m->give_ram(bytes); };
     }
     if (const char* v = std::getenv("SAGUARO_HOST_RECENT_S"); v && v[0] == '1') {
         sc.recent_split = true;

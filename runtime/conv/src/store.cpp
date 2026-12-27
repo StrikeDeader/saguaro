@@ -421,8 +421,19 @@ bool Store::pinned(size_t i) const {
     return per_cell(p) && p.tiers == model::Tier::host && p.pinned;
 }
 
+// QFN's host_make_room (engines/qfn/src/core/layer.cpp): a pin is accepted while any RAM is left and the kernel then ends
+// the process, so the room is made first - the experts' copies, then the idle conversations' clean ones - and judged.
+bool Store::host_room(size_t bytes) {
+    if (!cfg_.keep_bytes || !cfg_.host_free) return true;
+    uint64_t room = cfg_.host_free();
+    if (bytes > room && cfg_.host_give && cfg_.host_give(bytes - room) > 0) room = cfg_.host_free();
+    if (bytes > room && give_saved_copies((size_t) (bytes - room)) > 0) room = cfg_.host_free();
+    return bytes <= room;
+}
+
 // A pinned host region's memory; refused: the idle conversations' clean copies leave for their files first.
 void* Store::host_alloc(size_t bytes) {
+    if (!host_room(bytes)) return nullptr;
     if (void* b = mem_.alloc_pinned(bytes)) return b;
     return give_saved_copies(bytes) > 0 ? mem_.alloc_pinned(bytes) : nullptr;
 }
@@ -485,6 +496,7 @@ void* Store::place_part(Record& r, size_t i, int64_t cells, bool& none) {
     void* got = at;
     if (more > 0) {
         if (dev >= 0) got = dev_alloc(dev, more, &r, !per_cell(p), fit);
+        else if (!host_room(more)) got = nullptr;
         else if (got = fit(); got == nullptr && give_saved_copies(more) > 0) got = fit();
     }
     return got != nullptr ? static_cast<char*>(got) + off : nullptr;
@@ -531,7 +543,7 @@ bool Store::host_reserve(Record& r, size_t i, int64_t cells, std::string& err) {
     while (nc < cells) nc *= 2;
     nc = std::max(std::min(nc, cap()), cells);   // (never less than asked)
     const size_t bytes = (size_t) nc * p.bytes_per_cell;
-    void* b = mem_.alloc_pinned(bytes);
+    void* b = host_room(bytes) ? mem_.alloc_pinned(bytes) : nullptr;
     model::PartRegion fresh{b, bytes, nc, -1};
     short_ = !b;
     if (!b || !copy_cells(mem_, p, fresh, 0, h, 0, r.views[i].split)) {
@@ -1432,7 +1444,12 @@ bool Store::make_resident(Record& r, std::string& err) {
 
 bool Store::can_park(const Record& r) const {
     if (!cfg_.keep_bytes) return true;
-    return device_bytes(r) + host_bytes() <= cfg_.keep_bytes;
+    return device_bytes(r) + host_bytes() <= keep_limit();
+}
+
+uint64_t Store::keep_limit() const {
+    const uint64_t free = cfg_.keep_bytes && cfg_.host_free ? cfg_.host_free() : ~uint64_t{0}, held = host_bytes();
+    return free >= cfg_.keep_bytes ? cfg_.keep_bytes : std::max<uint64_t>(1, std::min(cfg_.keep_bytes, held + free));
 }
 
 bool Store::rest(Record& r, std::string& err) {
@@ -1977,7 +1994,12 @@ void Store::settle() {
     }
     // the conversations in memory (device + host) past `keep`: the LRU idle one goes to its file, or leaves. The
     // files are written beside the running chats, so for the RAM bound they start an eighth early
-    const uint64_t soft = cfg_.dir.empty() ? cfg_.keep_bytes : cfg_.keep_bytes - cfg_.keep_bytes / 8;
+    uint64_t limit = keep_limit();
+    const auto start = [&] { return cfg_.dir.empty() ? limit : limit - limit / 8; };
+    // (short of RAM, not of the bound: the experts' copies go before a conversation does, QFN's give-way order)
+    if (const uint64_t held = host_bytes(); limit < cfg_.keep_bytes && held > start() && cfg_.host_give)
+        if (cfg_.host_give((held - start()) / 7 * 8 + (64u << 20)) > 0) limit = keep_limit();
+    const uint64_t soft = start();
     said = false;
     for (;;) {
         int held = 0;
@@ -2013,7 +2035,7 @@ void Store::settle() {
             bytes += r->tier == Tier::file ? (r->fetch ? r->fetch->bytes : 0) : host_held(*r);
             any |= r->leaving;
         }
-        if (!any || bytes <= cfg_.keep_bytes) break;
+        if (!any || bytes <= limit) break;
         if (!service(SIZE_MAX)) io_->wait_change(0.01);
     }
     // the files past four times `keep`: the oldest leave (the cross-model LRU of ARCH 10 is the follow-up)

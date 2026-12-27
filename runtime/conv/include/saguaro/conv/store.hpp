@@ -109,6 +109,10 @@ struct StoreConfig {
     // The host RAM the conversations held in memory may take (F8: parked bytes + host tiers); past it the LRU idle
     // one goes to its file or leaves, as past `keep`. 0: no bound.
     uint64_t keep_bytes = 0;
+    // The RAM the machine has free now, its reserve kept (~0: unknown), and what else gives RAM up first (the experts'
+    // copies): with a keep_bytes the conversations then never grow past the RAM that is really there.
+    std::function<uint64_t()> host_free;
+    std::function<uint64_t(uint64_t bytes)> host_give;
     int savers = 1;                // engines that may write their exit saves to this disk at the same time: each allows
                                    // itself the time of all of them
     // SAGUARO_HOST_RECENT_S (host_main reads it; off by default): the idle pass parks a conversation whose
@@ -256,6 +260,7 @@ public:
     std::chrono::steady_clock::time_point now() const { return cfg_.clock ? cfg_.clock() : std::chrono::steady_clock::now(); }
     // Whether r's card bytes fit in host RAM within keep_bytes (a pause in the middle of an answer).
     bool can_park(const Record& r) const;
+    uint64_t keep_limit() const;   // keep_bytes, or less: what they hold and the RAM free now
     uint64_t host_bytes() const;   // what the conversations hold in host RAM now, those being read in included
     // file -> host on a reader thread: the state now (asked again after service()). stopped: r is not a file.
     IoState fetch(Record& r);
@@ -373,6 +378,7 @@ private:
                                                                // records' regions with it; busy records keep theirs)
     bool move_record_window(Record& r, int64_t window, std::string& err);   // one record's windowed regions toward a
                                              // cap; a busy record keeps its window (a step under way stays valid)
+    bool host_room(size_t bytes);   // false: the machine has no RAM for them, whatever else gave way
     bool host_reserve(Record& r, size_t i, int64_t cells, std::string& err);
     bool slide(Record& r, int64_t need, std::string& err);
     int each_fixed(Record& r, const std::function<bool(size_t, const model::PartRegion&)>& copy) const;

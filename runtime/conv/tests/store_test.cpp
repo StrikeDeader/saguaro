@@ -187,6 +187,34 @@ int main() {
         CHECK(has(said, "GB of conversations in RAM") && !has(said, "conversations in memory"), "keep_bytes line: %s", said.c_str());
     }
 
+    // the RAM really free bounds the conversations below keep_bytes: what else gives goes first, then the chats
+    {
+        const fs::path d = root / "host_free";
+        fs::create_directories(d);
+        conv::StoreConfig c = cfg(d, 10, 10);
+        uint64_t free = 1ull << 40, asked = 0, gives = 0;
+        c.keep_bytes = 1ull << 30;
+        c.host_free = [&] { return free; };
+        c.host_give = [&](uint64_t n) { asked += n; return free += gives, gives; };
+        conv::Store st(s, mem, c);
+        for (conv::Record* r : make_records(st, 2)) {
+            std::string err;
+            CHECK(st.park(*r, err), "park: %s", err.c_str());
+        }
+        const uint64_t held = st.host_bytes();
+        const auto files = [&] { const auto rs = st.records(); return std::count_if(rs.begin(), rs.end(), [](const conv::Record* r) { return r->tier == conv::Tier::file; }); };
+        settled(st);
+        CHECK(held > 0 && files() == 0 && asked == 0 && st.keep_limit() == 1ull << 30, "enough RAM: keep_bytes alone, nothing is asked for");
+        free = 0;
+        CHECK(st.keep_limit() == held, "none free: what they hold (%llu)", (unsigned long long) st.keep_limit());
+        gives = 1ull << 40;
+        settled(st);
+        CHECK(asked > 0 && files() == 0, "the experts' copies give first, the chats stay (%llu asked)", (unsigned long long) asked);
+        free = 0, gives = 0;
+        settled(st);
+        CHECK(files() > 0 && st.records().size() == 2, "nothing else gives: the chats go to their files, none is lost");
+    }
+
     // files: six saved, keep 1 - held settles to one device record, five files stand past four times keep
     {
         const fs::path d = root / "files";
