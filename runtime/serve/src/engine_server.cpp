@@ -74,7 +74,8 @@ sample::Params params_from(const wire::Kv& kv, std::vector<int32_t>* stop) {
         else if (k == "penalty_repeat") p.penalty_repeat = (float) x;
         else if (k == "penalty_freq") p.penalty_freq = (float) x;
         else if (k == "penalty_present") p.penalty_present = (float) x;
-        else if (k == "penalty_last_n") p.penalty_last_n = (int) x;
+        else if (k == "penalty_last_n")   // QFN's window: 0..4096 (admission_parse.hpp:283's std::max, then
+            p.penalty_last_n = (int) std::clamp(x, 0.0, 4096.0);   // generate.cpp:1084's cap at :17020)
         else if (k == "seed") p.seed = (uint64_t) x;
         else if (k == "stop" && stop) {
             const std::string s = v.t == wire::Value::T::Str ? v.s : std::to_string((long long) x);

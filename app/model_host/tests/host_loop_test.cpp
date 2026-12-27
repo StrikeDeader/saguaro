@@ -9,7 +9,8 @@
 // repeats; stop / length; a bad prompt fails alone; logprobs (host-logprobs-142): every written token's row -
 // the known logits' own log-softmax, penalties over the cell's window, drafted tokens, the k's clamp, a stop
 // token, and none at all when the request does not ask; the wire's sampling table's defaults as QFN's request
-// path reads them (an absent top_p is 1.0, not the Params struct's 0.95; min_p clamps to 0..1).
+// path reads them (an absent top_p is 1.0, not the Params struct's 0.95; min_p clamps to 0..1; penalty_last_n
+// caps at 4096).
 #include "../host_plan.hpp"
 #include "saguaro/conv/root.hpp"
 #include "saguaro/conv/store.hpp"
@@ -3136,7 +3137,8 @@ void giveway_table_cases(bool device) {
 // The wire's sampling table as QFN's request path reads it (engines/qfn's admission_parse.hpp adm_parse:221-287):
 // an absent top_p is 1.0 - the cut off - not the Params struct's 0.95 (a request that names no top_p sampled the
 // whole top_k list on saguaro-qfn and would answer differently here); min_p clamps to 0..1 (adm_parse's
-// std::clamp).
+// std::clamp); penalty_last_n is the engine's window, 0..4096 (adm_parse's std::max, generate.cpp's
+// kPenaltyWindowCap).
 void sampling_parse_case() {
     g_seat = "sampling parse";
     auto ival = [](int64_t i) { wire::Value v; v.t = wire::Value::T::Int; v.i = i; return v; };
@@ -3177,6 +3179,21 @@ void sampling_parse_case() {
     {
         wire::Kv kv{{"min_p", dval(-1.0)}};
         CHECK(serve::params_from(kv, nullptr).min_p == 0.0f);
+    }
+    // penalty_last_n: the engine's window caps at 4096 (generate.cpp:1084's kPenaltyWindowCap, applied at
+    // generate.cpp:17020) and a negative one is 0 (admission_parse.hpp:283) - a request's huge one must not
+    // size a huge penalty history per row (host_loop.cpp's hist_), as the cap did on saguaro-qfn.
+    {
+        wire::Kv kv{{"penalty_last_n", ival(100000)}};
+        CHECK(serve::params_from(kv, nullptr).penalty_last_n == 4096);
+    }
+    {
+        wire::Kv kv{{"penalty_last_n", ival(2147483647)}};
+        CHECK(serve::params_from(kv, nullptr).penalty_last_n == 4096);
+    }
+    {
+        wire::Kv kv{{"penalty_last_n", ival(-5)}};
+        CHECK(serve::params_from(kv, nullptr).penalty_last_n == 0);
     }
     // The stop ids: comma-joined, as serve/model_host.py's _sampling_kv writes them.
     {
