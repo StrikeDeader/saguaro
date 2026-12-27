@@ -1490,6 +1490,49 @@ class VisionReaderFolderMigrates(unittest.TestCase):
         self.assertEqual((vbuild / "CMakeCache.txt").read_text(), "CMAKE_GENERATOR:INTERNAL=Ninja\n")
         self.assertFalse((root / "build-vision.prev").exists())
 
+    def compile_glimmer(self, generator, build_ok):
+        """compile_vision_glimmer over a build folder named `generator`, cmake_steps faked: the (moved)
+        folder is configured fresh with Ninja when build_ok, else the build stops."""
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        vbuild = root / "build-vision-glimmer"
+        vbuild.mkdir()
+        (vbuild / "CMakeCache.txt").write_text(f"CMAKE_GENERATOR:INTERNAL={generator}\n")
+        (vbuild / "old.o").write_text("stale")
+
+        def fake_steps(conf, build, env, bat_name, **kw):
+            vbuild.mkdir(exist_ok=True)
+            if build_ok:
+                (vbuild / "CMakeCache.txt").write_text("CMAKE_GENERATOR:INTERNAL=Ninja\n")
+                return None
+            return "the compiler died"
+
+        with patch.object(SG, "GLIMMER_VBUILD", vbuild), \
+                patch.object(SG, "GLIMMER_VSTAMP", root / "stamp.json"), \
+                patch.object(SG, "pick_cmake", return_value="/usr/bin/cmake"), \
+                patch.object(SG, "venv_tool", return_value="/usr/bin/ninja"), \
+                patch.object(SG, "mem_gb", return_value=(64.0, 64.0)), \
+                patch.object(SG, "cmake_steps", side_effect=fake_steps), \
+                patch.object(SG, "say"):
+            SG.compile_vision_glimmer({"backend": "cuda", "archs": ["86"], "nvcc": "/usr/bin/nvcc"},
+                                      {}, root / "llama", "src")
+        return vbuild, root
+
+    def test_the_glimmer_reader_migrates_the_same_way(self):
+        # (gl-pictures-141: compile_vision_glimmer is the third reader's build - a folder configured
+        #  with another generator must move aside and build fresh, as the other two do, or every
+        #  --setup --rebuild on such a folder fails and Glimmer stays text-only.)
+        vbuild, root = self.compile_glimmer("Unix Makefiles", build_ok=True)
+        self.assertEqual((vbuild / "CMakeCache.txt").read_text(), "CMAKE_GENERATOR:INTERNAL=Ninja\n")
+        self.assertFalse((root / "build-vision-glimmer.prev").exists())
+
+    def test_a_failed_glimmer_build_puts_the_folder_back(self):
+        vbuild, root = self.compile_glimmer("Unix Makefiles", build_ok=False)
+        self.assertFalse((root / "build-vision-glimmer.prev").exists())
+        self.assertEqual((vbuild / "CMakeCache.txt").read_text(),
+                         "CMAKE_GENERATOR:INTERNAL=Unix Makefiles\n")
+        self.assertEqual((vbuild / "old.o").read_text(), "stale")
+
     def test_a_fail_between_the_move_and_the_ending_puts_the_folder_back(self):
         """NIT-1 (ref/review-nits-setup.md): a fail() SystemExit between the move and the ending - ninja_defs'
         "Ninja is needed", the Windows HIP hip_toolchain path - used to strand the folder from before in .prev

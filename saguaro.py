@@ -12699,42 +12699,49 @@ def compile_vision_glimmer(pc, meta, llama: Path, src: str) -> bool:
     cmake = pick_cmake()
     if cmake is None:
         return False
-    hip = pc.get("backend") == "hip"
-    conf = [cmake] + ninja_defs(GLIMMER_VBUILD)   # (BLD-1: Ninja everywhere)
-    archs = meta.get("archs") or pc.get("archs") or []
-    conf += ["-S", str(ROOT / "tools" / "glimmer" / "vision"), "-B", str(GLIMMER_VBUILD),
-             "-DCMAKE_BUILD_TYPE=Release", f"-DLLAMA_DIR={llama}", "-DSAGUARO_PORTABLE=OFF"]
-    env = vcvars = bindir = None
-    if hip:
-        conf += ["-DSAGUARO_VISION_HIP=ON", "-DSAGUARO_VISION_HIP_ARCHS=" + ";".join(str(x) for x in archs)]
-        if WIN:                                        # (ROCm's clang for the host code too, in VS's environment,
-                                                       #  as the engine and the other readers)
-            root, clang, bindir, env = hip_toolchain(pc)
-            conf += [f"-DCMAKE_C_COMPILER={(clang.parent / 'clang.exe').as_posix()}",
-                     f"-DCMAKE_CXX_COMPILER={clang.as_posix()}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}"]
-            vcvars = S.find_vcvars(cuda=False)
+    aside = migrate_reader_folder(GLIMMER_VBUILD)   # (another generator's folder: moved aside, built fresh - BLD-1)
+    try:
+        hip = pc.get("backend") == "hip"
+        conf = [cmake] + ninja_defs(GLIMMER_VBUILD)   # (BLD-1: Ninja everywhere)
+        archs = meta.get("archs") or pc.get("archs") or []
+        conf += ["-S", str(ROOT / "tools" / "glimmer" / "vision"), "-B", str(GLIMMER_VBUILD),
+                 "-DCMAKE_BUILD_TYPE=Release", f"-DLLAMA_DIR={llama}", "-DSAGUARO_PORTABLE=OFF"]
+        env = vcvars = bindir = None
+        if hip:
+            conf += ["-DSAGUARO_VISION_HIP=ON", "-DSAGUARO_VISION_HIP_ARCHS=" + ";".join(str(x) for x in archs)]
+            if WIN:                                        # (ROCm's clang for the host code too, in VS's environment,
+                                                           #  as the engine and the other readers)
+                root, clang, bindir, env = hip_toolchain(pc)
+                conf += [f"-DCMAKE_C_COMPILER={(clang.parent / 'clang.exe').as_posix()}",
+                         f"-DCMAKE_CXX_COMPILER={clang.as_posix()}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}"]
+                vcvars = S.find_vcvars(cuda=False)
+            else:
+                conf.append("-DCMAKE_EXE_LINKER_FLAGS=-no-pie")   # (ggml-hip's objects: the engine's build says the same)
+            if S.ARM and S.arm_cpu_arch():
+                conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
         else:
-            conf.append("-DCMAKE_EXE_LINKER_FLAGS=-no-pie")   # (ggml-hip's objects: the engine's build says the same)
-        if S.ARM and S.arm_cpu_arch():
-            conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
-    else:
-        conf += ["-DSAGUARO_VISION_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(str(x) for x in archs),
-                 f"-DCMAKE_CUDA_COMPILER={meta.get('nvcc') or pc['nvcc']}",
-                 *toolkit_root_defs(meta.get("nvcc") or pc["nvcc"]),
-                 *host_compiler_defs(meta.get("host_compiler"))]
-        if WIN and (clang_cl := find_clang_cl()) is not None:
-            # (the engine's compiler on Windows: the reader's C++ goes to clang-cl too - as the other readers'
-            #  do; without clang-cl the line is as before and cl takes it)
-            conf += [f"-DCMAKE_C_COMPILER={clang_cl}", f"-DCMAKE_CXX_COMPILER={clang_cl}"]
-        if S.ARM and S.arm_cpu_arch():
-            conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
-    jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
-    say("  Compiling Glimmer's picture reader (llama.cpp's image library with " +
-        ("HIP" if hip else "CUDA") + " kernels: a few minutes, once) ...")
-    if cmake_steps(conf, [cmake, "--build", str(GLIMMER_VBUILD), "--target", "glimmer-vision", "-j", str(jobs)],
-                   env, "build-vision-glimmer.bat", vcvars=vcvars,
-                   nvcc=None if hip else meta.get("nvcc") or pc["nvcc"]):
-        return False
+            conf += ["-DSAGUARO_VISION_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(str(x) for x in archs),
+                     f"-DCMAKE_CUDA_COMPILER={meta.get('nvcc') or pc['nvcc']}",
+                     *toolkit_root_defs(meta.get("nvcc") or pc["nvcc"]),
+                     *host_compiler_defs(meta.get("host_compiler"))]
+            if WIN and (clang_cl := find_clang_cl()) is not None:
+                # (the engine's compiler on Windows: the reader's C++ goes to clang-cl too - as the other readers'
+                #  do; without clang-cl the line is as before and cl takes it)
+                conf += [f"-DCMAKE_C_COMPILER={clang_cl}", f"-DCMAKE_CXX_COMPILER={clang_cl}"]
+            if S.ARM and S.arm_cpu_arch():
+                conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
+        jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
+        say("  Compiling Glimmer's picture reader (llama.cpp's image library with " +
+            ("HIP" if hip else "CUDA") + " kernels: a few minutes, once) ...")
+        if cmake_steps(conf, [cmake, "--build", str(GLIMMER_VBUILD), "--target", "glimmer-vision", "-j", str(jobs)],
+                       env, "build-vision-glimmer.bat", vcvars=vcvars,
+                       nvcc=None if hip else meta.get("nvcc") or pc["nvcc"]):
+            finish_reader_migration(GLIMMER_VBUILD, aside, False)
+            return False
+    except BaseException:
+        finish_reader_migration(GLIMMER_VBUILD, aside, False)   # (a fail() between the move and the ending: the folder from before goes back)
+        raise
+    finish_reader_migration(GLIMMER_VBUILD, aside, True)
     vexe = glimmer_vision_exe()
     if bindir is not None and vexe.exists():
         copy_hip_dlls(bindir, vexe.parent)
