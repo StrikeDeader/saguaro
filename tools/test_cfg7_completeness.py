@@ -319,6 +319,7 @@ KEY_PINS = {
         "exe": X(VISION_EXE),
         "family": X(IDENTITY),
         "layout": X(DESC),
+        "picture_limits": X(DESC),            #  (serve/qfn_host.py writes it)
         "mmproj": X(DESC),                    #  (the vision tower's file; absent: no pictures)
         "picture_limits": X(DESC),            #  (written by serve/qfn_host.py: the size the server resizes to)
         "numa": X(DESC),
@@ -394,6 +395,7 @@ KEY_PINS = {
         "api_key": K("api_key"),
         "arch": X(DESC),
         "args": X(ENGINE_ARGS),
+        "host_notes": X("qfn_host.to_host's words for the start line, never in a file"),
         "backend": K("backend"),
         "copies": X(DESC),
         "cors_origins": K("cors_origins"),
