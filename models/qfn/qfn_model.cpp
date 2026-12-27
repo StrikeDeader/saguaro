@@ -94,6 +94,7 @@ Status QfnModel::bind(const saguaro::model::Model::BindInput& in) {
         c.min_tokens = v.min_tokens;
         c.threads = v.threads;
         c.no_pad = v.no_pad;
+        c.idle_s = v.idle_s;
         c.loan = (uint64_t) std::max(0, v.loan_mib) << 20;
         try {
             m.tower = std::make_unique<QfnTower>(c);

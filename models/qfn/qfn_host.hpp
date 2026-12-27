@@ -90,7 +90,7 @@ bool host_args(const std::string& config_text, const std::string& pack, int64_t 
 // The same config's "vision" entry, as serve/qfn_host.py writes it: the picture reader's settings (whole numbers).
 struct HostVision {
     bool gpu = true, no_pad = true;
-    int max_tokens = 1024, min_tokens = 0, threads = 0, loan_mib = 1536;
+    int max_tokens = 1024, min_tokens = 0, threads = 0, loan_mib = 1536, idle_s = 30;
 };
 bool host_vision(const std::string& config_text, HostVision& out, std::string& err);
 
