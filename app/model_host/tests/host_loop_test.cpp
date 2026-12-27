@@ -1761,13 +1761,14 @@ void cancel_between_pieces_case(bool device) {
     loop.cancel(0);
     CHECK(model.stop_flag->load());
     ask(1, 2);
+    ask(2, 1);   // (the first chat's prompt again)
     model.release.store(true);
     for (int i = 0; i < 5000 && !loop.idle(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     loop.quit();
     t.join();
     CHECK(ev.s[0].finish == "cancel" && ev.s[0].toks.empty());
     CHECK(ev.s[1].finish == "length" && ev.s[1].toks.size() == 5);
-    CHECK(model.pieces == 1 + 6);   // (one of the first chat's four; 28 + 12 tokens in sevens for the second)
+    CHECK(ev.s[2].finish == "length" && ev.s[2].reused == 7);   // (the one piece the cancel kept)
 }
 
 // ---- logprobs (host-logprobs-142): every written token's row -------------------------------------------------
