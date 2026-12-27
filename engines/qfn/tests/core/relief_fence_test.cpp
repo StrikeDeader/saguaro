@@ -21,6 +21,7 @@
 // The card reads stay out of this module: the relief path device-syncs before it discards (P125z2), and a fake
 // card's copies are immediate - the fence's job is the CPU lanes, which is what runs here.
 #include "saguaro_qfn/core/expert_source.hpp"
+#include "saguaro_qfn/core/foresight_swap.hpp"
 #include "saguaro_qfn/kernels/cpu/expert.hpp"
 #include "saguaro_qfn/kernels/cpu/expert_layout.hpp"
 
@@ -35,6 +36,11 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <sys/resource.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -442,6 +448,217 @@ void test_async_hold_parked_past_the_cap() {
                 waited_ms);
 }
 
+// ---- a relief whose wait ran out (bughunt-143 finding 2) ----
+
+constexpr uint64_t kAll = ~0ull >> 1;
+
+// A hold as a stream's owner has it, on this thread: up until reset.
+struct Hold {
+    AsyncHold h;
+    explicit Hold(FileExpertSource& s) : h(s.mark_reads_async()) {}
+    void drop() { h = AsyncHold(); }
+};
+
+// The pages of [p, p + n) in RAM, by the kernel's count.
+size_t pages_in_ram(const uint8_t* p, size_t n) {
+#if defined(__linux__)
+    const uintptr_t a = ((uintptr_t) p + 4095) / 4096 * 4096, b = ((uintptr_t) p + n) / 4096 * 4096;
+    std::vector<unsigned char> v((b - a) / 4096);
+    check(::mincore((void*) a, b - a, v.data()) == 0, "mincore answers");
+    size_t in = 0;
+    for (const unsigned char x : v) in += x & 1;
+    return in;
+#else
+    return reads_all_zero(p, n / 4096 * 4096) ? 0 : n / 4096;
+#endif
+}
+
+// 8) The next relief frees what the timed-out one trimmed, with no take-back between them, and the counts are the
+// kernel's.
+void test_next_relief_frees_the_held_pages() {
+    Fixture f;
+    if (!f.open("held-pages")) return;
+    std::vector<const uint8_t*> at;
+    for (int64_t e = 0; e < kExperts; ++e) at.push_back(f.src.blob(0, e));
+    const uint64_t can = f.src.relievable_ram_bytes();
+    auto in_ram = [&] {
+        uint64_t n = 0;
+        for (const uint8_t* p : at) n += pages_in_ram(p, kBlob) * 4096;
+        return n;
+    };
+    check(can > 0 && in_ram() == can, "held-pages: the copy is in RAM");
+    Hold hold(f.src);
+    int64_t cut = 0, cut2 = -1;
+    check(f.src.relieve_ram_floor(kAll, 0, &cut) == 0 && cut == kExperts, "held-pages: cut, nothing given back");
+    check(in_ram() == can, "held-pages: a held page stays");
+    check(f.src.relievable_ram_bytes() == can, "held-pages: the held pages still count as relievable");
+    hold.drop();
+    check(f.src.relieve_ram_floor(kAll, 0, &cut2) == can, "held-pages: the next relief gives all of them back");
+    check(cut2 == 0 && in_ram() == 0, "held-pages: nothing more was cut and the RAM is gone");
+    check(f.src.relievable_ram_bytes() == 0 && f.src.relieve_ram_floor(kAll, 0) == 0, "held-pages: counted once");
+    int64_t taken = 0;
+    check(f.src.restore_resident(kAll, &taken) > 0 && taken == kExperts, "held-pages: the take-back restores all");
+    for (int64_t e = 0; e < kExperts; ++e)
+        check(f.src.blob(0, e) == at[(size_t) e] && reads_as(at[(size_t) e], f.truth[(size_t) e]),
+              "held-pages: every expert is back in its place");
+    f.src.close();
+    std::printf("relief_fence_test: the relief after a timed-out one gave its pages back\n");
+}
+
+// 9) Reliefs that time out again and again trim one ask's worth, not one each; a new reader does not hold off the
+// pages of the old ones.
+void test_timeouts_do_not_pile_up() {
+    Fixture f;
+    if (!f.open("pile-up")) return;
+    const uint64_t can = f.src.relievable_ram_bytes(), one = can / (uint64_t) kExperts;
+    Hold hold(f.src);
+    int64_t cut = 0, total = 0;
+    for (int i = 0; i < 3; ++i) {
+        check(f.src.relieve_ram_floor(one / 2, 0, &cut) == 0, "pile-up: the held reader keeps the pages");
+        total += cut;
+    }
+    check(total == 1, "pile-up: three reliefs for the same bytes cut one expert");
+    Hold later(f.src);
+    hold.drop();
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint64_t got = f.src.relieve_ram_floor(one / 2, 0, &cut);
+    check(got >= one / 2 && cut == 0, "pile-up: freed once the readers before the cut are done");
+    check(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(200),
+          "pile-up: a reader that came after the cut is not waited for");
+    later.drop();
+    check(f.src.relievable_ram_bytes() == can - got, "pile-up: the rest is still there to give");
+    f.src.close();
+    std::printf("relief_fence_test: repeated time-outs cut no more than one ask\n");
+}
+
+// 10) The take-back after a timed-out relief: the reader keeps its bytes, the places are live again as they are, and
+// the next relief takes only what it trims itself.
+void test_take_back_after_a_timeout() {
+    Fixture f;
+    if (!f.open("take-back")) return;
+    const uint64_t can = f.src.relievable_ram_bytes();
+    const uint8_t* const at = f.src.blob(0, 0);
+    Hold hold(f.src);
+    check(f.src.relieve_ram_floor(kAll, 0) == 0, "take-back: the relief timed out");
+    // the files are gone from under it: what comes back must be the pages that never left
+    std::error_code ec;
+    fs::resize_file(f.dir.path / "experts.bin", 0, ec);
+    check(!ec, "take-back: the file is emptied");
+    int64_t taken = 0;
+    check(f.src.restore_resident(kAll, &taken) > 0 && taken == kExperts, "take-back: re-published without a read");
+    check(f.src.blob(0, 0) == at && reads_as(at, f.truth[0]), "take-back: the place is live with its bytes");
+    hold.drop();
+    check(f.src.relieve_ram_floor(1, 0) == can / (uint64_t) kExperts, "take-back: the next relief trims one expert");
+    for (int64_t e = 0; e < kExperts; ++e)
+        if (f.src.has_resident(0, e))
+            check(reads_as(f.src.blob(0, e), f.truth[(size_t) e]), "take-back: no live place was discarded");
+    check(f.src.relievable_ram_bytes() == can - can / (uint64_t) kExperts, "take-back: the counts agree");
+    f.src.close();
+    std::printf("relief_fence_test: the take-back after a timed-out relief kept the pages\n");
+}
+
+// The ring copies only from the registered share, which this fixture has none of: the same source, said to be pinned.
+struct PinnedView : FileExpertSource {
+    FileExpertSource& s;
+    explicit PinnedView(FileExpertSource& src) : s(src) {}
+    bool pinned(int64_t, int64_t) const override { return true; }
+    const uint8_t* blob(int64_t l, int64_t e) override { return s.blob(l, e); }
+};
+
+// 10b) An idle prefetch ring: its copy has landed and nobody asked for the slot, so its hold still stands. The relief
+// drops it instead of waiting for it.
+void test_landed_ring_copy_is_no_reader() {
+    Fixture f;
+    if (!f.open("ring")) return;
+    std::string err;
+    strata::core::ForesightSwap ring;
+    check(ring.init(1, kLayers, kExperts, {0}, {0}, err), "ring: init " + err);
+    f.src.set_foresight_swap(&ring);
+    PinnedView view(f.src);
+    ring.note_miss(&view, 0, 0);
+    check(ring.copies == 1, "ring: a copy was queued");
+    while (!ring.slot[0].issued.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    check(f.src.relieve_ram_floor(kAll, 0) > 0, "ring: the relief gave the RAM back");
+    unsigned long long ptr = 0;
+    check(ring.take(0, 0, ptr) && reads_as((const uint8_t*) (uintptr_t) ptr, f.truth[0]), "ring: the slot still serves");
+    f.src.set_foresight_swap(nullptr);
+    f.src.close();
+    std::printf("relief_fence_test: a landed ring copy did not hold off the relief\n");
+}
+
+// From here on no page can be locked (a user without the ulimit): the OS refuses to discard a locked page, which hides
+// a discard under a live place.
+void no_page_locks() {
+#if defined(__linux__)
+    const rlimit none{0, 0};
+    check(::setrlimit(RLIMIT_MEMLOCK, &none) == 0, "the lock limit is lowered");
+#endif
+}
+
+// 11) A take-back while a relief waits for a reader: a place it made live again is not discarded under.
+void test_take_back_beside_a_waiting_relief() {
+    Fixture f;
+    if (!f.open("take-back-beside")) return;
+    Hold hold(f.src);
+    std::thread relief([&] { (void) f.src.relieve_ram_floor(kAll, 0); });
+    while (f.src.has_resident(0, 0)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    int64_t taken = 0;
+    (void) f.src.restore_resident(kAll, &taken);
+    hold.drop();
+    relief.join();
+    check(taken == kExperts, "take-back-beside: every place is live again");
+    for (int64_t e = 0; e < kExperts; ++e)
+        check(f.src.has_resident(0, e) && reads_as(f.src.blob(0, e), f.truth[(size_t) e]),
+              "take-back-beside: a live place holds its expert");
+    f.src.close();
+    std::printf("relief_fence_test: a take-back beside a waiting relief lost no expert\n");
+}
+
+// 12) Readers slower than the wait, two threads of reliefs and two of take-backs: no wrong byte, and in the end every
+// page comes back.
+void test_slow_reader_storm() {
+    Fixture f;
+    if (!f.open("slow-storm")) return;
+    const uint64_t can = f.src.relievable_ram_bytes();
+    std::atomic<bool> stop{false};
+    std::atomic<int> bad{0}, reads{0};
+    std::vector<std::thread> t;
+    for (int r = 0; r < 3; ++r)
+        t.emplace_back([&, r] {
+            for (int round = 0; !stop.load(); ++round) {
+                const int64_t e = (round + r) % kExperts;
+                const Mark mark = f.src.mark_reads();
+                const uint8_t* b = f.src.blob(0, e);
+                std::this_thread::sleep_for(std::chrono::milliseconds(r == 0 ? 270 : 3));   // (0: past the wait)
+                if (!reads_as(b, f.truth[(size_t) e])) ++bad;
+                ++reads;
+            }
+        });
+    for (int k = 0; k < 2; ++k) {
+        t.emplace_back([&] {
+            while (!stop.load()) {
+                (void) f.src.relieve_ram_floor((uint64_t) 2 * kBlob, 0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        });
+        t.emplace_back([&] {
+            while (!stop.load()) {
+                (void) f.src.restore_resident((uint64_t) kBlob);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+    stop.store(true);
+    for (std::thread& x : t) x.join();
+    check(bad.load() == 0 && reads.load() > 0, "slow-storm: every read found its bytes");
+    (void) f.src.restore_resident(kAll);
+    check(f.src.relievable_ram_bytes() == can, "slow-storm: the tier is whole again");
+    check(f.src.relieve_ram_floor(kAll, 0) == can, "slow-storm: every page comes back");
+    f.src.close();
+    std::printf("relief_fence_test: %d reads beside timed-out reliefs and take-backs, none wrong\n", reads.load());
+}
+
 }  // namespace
 
 int main() {
@@ -458,6 +675,13 @@ int main() {
     test_async_hold_latch_to_copy();
     test_unheld_latch_reads_zeroed();
     test_async_hold_parked_past_the_cap();
+    test_next_relief_frees_the_held_pages();
+    test_timeouts_do_not_pile_up();
+    test_take_back_after_a_timeout();
+    test_landed_ring_copy_is_no_reader();
+    no_page_locks();
+    test_take_back_beside_a_waiting_relief();
+    test_slow_reader_storm();
     std::printf("relief_fence_test: %d checks passed\n", checks);
     return 0;
 }

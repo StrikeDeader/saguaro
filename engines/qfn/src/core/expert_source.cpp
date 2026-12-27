@@ -1607,6 +1607,7 @@ void FileExpertSource::close() {
     complement_lent_slots_ = 0;
     complement_base_bytes_ = 0;   // (PLAN-bl31: stage 4's floor dies with the arena)
     complement_trims_.clear();   // (P125y: the give-way's trimmed places die with the arena)
+    complement_held_.clear();
     complement_trim_n_.store(0, std::memory_order_relaxed);
     complement_pin_pref_ = 0;
     complement_lock_end_ = 0;
@@ -3554,7 +3555,8 @@ uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
 // phases: trim the offsets and unlock first (a reader that latched a blob's address before the offset flip keeps
 // reading whole bytes - unlocking does not drop them), wait on the reader fence (reader_fence.hpp) for every
 // reader that started before the flip, and only then discard the pages with MADV_DONTNEED, so no CPU reader can
-// ever see zero-filled expert weights.  The bytes `gave` counts are the bytes discarded.  Relief runs serialized
+// ever see zero-filled expert weights.  A run whose readers outlast the wait is kept in complement_held_: the next
+// relief frees it before it trims anything more.  The bytes `gave` counts are the bytes discarded.  Relief runs serialized
 // under layer.cpp's g_host_mu (qsa_host_grow) and only when a pin failed, so the one wait per give-way costs
 // nothing on any serving path.  Phase 1 additionally runs under this source's
 // complement_mu_, which excludes it with every complement_offsets_ WRITER (commit_exchanges, commit_flip,
@@ -3589,7 +3591,69 @@ uint64_t FileExpertSource::relievable_ram_bytes() const {
         const uint64_t lo = (off + page - 1) / page * page, hi = (off + len) / page * page;
         if (hi > lo) can += hi - lo;
     }
-    return can;
+    return can + held_bytes_locked();   // (cut already, their pages still held)
+#endif
+}
+
+// The runs a relief trimmed and could not discard yet.  complement_mu_ held by the caller of every *_locked here.
+// A run under the GPU registration stays: its pages are pinned, so a discard would free nothing and would part the
+// host's view of the place from the card's.
+bool FileExpertSource::held_free_locked(const HeldRun& h) const {
+    return !complement_registered_ || h.off >= complement_pin_limit_;
+}
+
+uint64_t FileExpertSource::held_bytes_locked() const {
+    uint64_t n = 0;
+    for (const HeldRun& h : complement_held_)
+        if (held_free_locked(h)) n += h.hi() - h.lo();
+    return n;
+}
+
+void FileExpertSource::hold_run_locked(uint64_t off, uint64_t len, uint64_t epoch, bool whole) {
+    const HeldRun h{off, len, epoch, whole};
+    if (h.hi() > h.lo()) complement_held_.push_back(h);
+}
+
+// Discards every held run whose readers are done; the bytes the OS took.  Quiet for an epoch stays quiet (no reader can
+// enter below it), so the check needs no lock; the run is looked up and discarded under complement_mu_, one at a time,
+// so a take-back that re-published the place meanwhile (its entry is gone) is never discarded under.
+uint64_t FileExpertSource::discard_held() {
+#if defined(_WIN32)
+    return 0;
+#else
+    std::vector<uint64_t> epochs;
+    {
+        std::lock_guard<std::mutex> lk(complement_mu_);
+        for (const HeldRun& h : complement_held_)
+            if (held_free_locked(h)) epochs.push_back(h.epoch);
+    }
+    std::sort(epochs.begin(), epochs.end(), std::greater<uint64_t>());
+    epochs.erase(std::unique(epochs.begin(), epochs.end()), epochs.end());
+    size_t e = 0;
+    while (e < epochs.size() && !reader_fence::global().wait_quiet(epochs[e], 0)) ++e;
+    if (e == epochs.size()) return 0;
+    uint64_t gave = 0, refused = 0;
+    for (;;) {
+        std::lock_guard<std::mutex> lk(complement_mu_);
+        size_t i = complement_held_.size();
+        while (i > 0 && !(complement_held_[i - 1].epoch <= epochs[e] && held_free_locked(complement_held_[i - 1]))) --i;
+        if (i == 0) break;
+        const HeldRun h = complement_held_[i - 1];
+        complement_held_[i - 1] = complement_held_.back();
+        complement_held_.pop_back();
+        void* const at = (void*) (complement_host_ + (size_t) h.lo());
+        const uint64_t n = h.hi() - h.lo();
+        int why = strata::platform::discard_range(at, n);
+        if (why != 0) {   // (a page still locked in the working set is refused)
+            strata::platform::unlock_resident(at, n);
+            why = strata::platform::discard_range(at, n);
+        }
+        (why == 0 ? gave : refused) += n;
+    }
+    if (refused > 0)
+        std::fprintf(stderr, "saguaro: the expert RAM tier's relief: the OS would not release %.2f GiB of trimmed "
+                             "experts\n", (double) refused / 1073741824.0);
+    return gave;
 #endif
 }
 
@@ -3612,9 +3676,19 @@ uint64_t FileExpertSource::relieve_ram_floor(uint64_t bytes, uint64_t floor_live
         size_t index;
         uint64_t off, len;
     };
-    // phase 1: trim the offsets (readers from here route to the files) and undo the locks; the page-runs wait
-    std::vector<std::pair<uint64_t, uint64_t>> runs;   // [lo, hi) page-runs to discard after the fence wait
-    uint64_t gave = 0;
+    take_back_cancel();   // (the give-way wins over the growth: a running round would take these places back)
+    if (ForesightSwap* fs = fs_swap_.load(std::memory_order_acquire)) fs->release_landed();
+    // what an earlier relief trimmed and could not discard goes first; only what is short after it is trimmed anew
+    uint64_t gave = discard_held();
+    if (gave >= bytes) {
+        relief_gaveup_said_.store(false, std::memory_order_relaxed);
+        return gave;
+    }
+    // phase 1: trim the offsets (readers from here route to the files) and undo the locks; the page-runs wait in
+    // complement_held_.  `due`: the bytes held there, old and new - a relief that times out again and again trims
+    // no more than was asked for.
+    const uint64_t need = bytes - gave;
+    uint64_t due = 0, epoch = 0;
     int64_t cut = 0;                                   // P125y: experts whose offset this call flipped
     bool unpinned = false;                             // P125y: the registered prefix was undone this call
     std::vector<Slot> slots;
@@ -3627,11 +3701,14 @@ uint64_t FileExpertSource::relieve_ram_floor(uint64_t bytes, uint64_t floor_live
     // grace sleep and the madvise it stalled every offset writer - the decode path's commit_exchanges/commit_flip/
     // install_resident - for the whole relief window (default 250 ms) exactly when RAM is short, and the give-way
     // happens on the grow that is already holding layer.cpp's g_host_mu.  That is still SAFE (a trimmed range's
-    // offset reads kNoComplement to every writer forever: exchange_cache_complement and the copy checks take their
-    // `at` from a LIVE slot, so bytes are never written into a range phase 1 flipped away), but a quarter-second
-    // pause of the expert tier's own commits per relief is not.  `runs` and `gave` are locals; phase 2 needs no lock.
+    // offset reads kNoComplement to every writer: exchange_cache_complement and the copy checks take their
+    // `at` from a LIVE slot, so bytes are never written into a range phase 1 flipped away; the take-back, the one
+    // writer that does, takes the place out of complement_held_ first), but a quarter-second
+    // pause of the expert tier's own commits per relief is not.  Phase 2 takes the lock for one run at a time.
     {
         std::lock_guard<std::mutex> cmu_lk(complement_mu_);
+        due = held_bytes_locked();
+        const size_t held0 = complement_held_.size();
         uint64_t live_b = 0;   // P125y: the bytes the copy holds NOW - the floor is judged on these
         for (size_t i = 0; i < complement_offsets_.size(); ++i) {
             if (complement_offsets_[i] == kNoComplement) continue;
@@ -3672,11 +3749,11 @@ uint64_t FileExpertSource::relieve_ram_floor(uint64_t bytes, uint64_t floor_live
                     std::atomic_ref<uint64_t>(complement_locked_).store(complement_locked_ - (u1 - u0),
                                                                         std::memory_order_relaxed);
                 }
-                runs.push_back({lo, hi});
-                // P124e r2 finding 9: `gave` counts the bytes this call DISCARDS (the header's promise, and what the
-                // grow retry needs freed) - a slot whose bytes sit on shared boundary pages leaves no interior run to
-                // discard, and counting its whole blob reported relief that freed nothing while the grow retried.
-                gave += hi - lo;
+                hold_run_locked(s.off, s.len, UINT64_MAX, /*whole=*/true);   // (its epoch: below, after the flips)
+                // P124e r2 finding 9: only the page-interior run counts - a slot whose bytes sit on shared boundary
+                // pages leaves nothing to discard, and counting its whole blob reported relief that freed nothing
+                // while the grow retried.
+                due += hi - lo;
             }
         };
         // coldest-first over the slots whose place is outside the registered prefix (`keep_below` 0 after P125y's
@@ -3684,7 +3761,7 @@ uint64_t FileExpertSource::relieve_ram_floor(uint64_t bytes, uint64_t floor_live
         // layers differ in blob size, so a colder slot may still fit above the floor.
         auto give = [&](uint64_t keep_below) {
             for (const Slot& s : slots) {
-                if (gave >= bytes) return;
+                if (due >= need) return;
                 if (complement_offsets_[s.index] == kNoComplement) continue;   // (the unpin step sees it again)
                 if (s.off < keep_below) continue;   // (straddling or inside the registered prefix: stays)
                 if (live_b - s.len < floor_live_bytes) continue;   // (the tier's own floor, PLAN-p125y)
@@ -3699,7 +3776,7 @@ uint64_t FileExpertSource::relieve_ram_floor(uint64_t bytes, uint64_t floor_live
         // alias; the windows that existed were drained by the caller's device sync, and nothing new launches
         // while the serve thread sits in this call (park_tick's idle gate).  cudaHostUnregister un-does the whole
         // registration (its address argument names any page of it), so what stays hot is registered again below.
-        if (gave < bytes && allow_unpin && complement_registered_) {
+        if (due < need && allow_unpin && complement_registered_) {
             complement_pin_pref_ = complement_pin_limit_;
             complement_device_ = nullptr;
             complement_pinned_ = false;
@@ -3724,7 +3801,8 @@ uint64_t FileExpertSource::relieve_ram_floor(uint64_t bytes, uint64_t floor_live
                 host_ring_record_arena(strata::core::host_ring::kUnpin, -1,
                                        (uint64_t) (uintptr_t) complement_arena_, unreg_bytes, "kv expert arena");
                 unpinned = true;
-                give(0);
+                due = held_bytes_locked();   // (the runs the registration kept are free now)
+                if (due < need) give(0);
             } else {
                 (void) cudaGetLastError();
                 // the driver kept its pin: the registration still exists, so close() must still un-register it
@@ -3755,36 +3833,32 @@ uint64_t FileExpertSource::relieve_ram_floor(uint64_t bytes, uint64_t floor_live
                 }
             if (high > 0 && re_register_prefix(std::min(high, complement_pin_pref_))) complement_pin_pref_ = 0;
         }
-    }   // complement_mu_ goes here: the fence wait and the madvise run WITHOUT it (P124e r3 finding 1)
-    if (experts_given != nullptr) *experts_given = cut;
-    if (gave == 0) return 0;
-    if (!runs.empty()) {
-        // phase 2 (PLAN-relief-reader-fence-142; ref/SECOND-LOOKS-142B.md section 1 fault 1): what remains are
-        // CPU-lane readers that latched a blob pointer before phase 1 flipped its offset - a blob copy into
-        // staging or the expert compute of the tokens routed through it (the card is synced by the relief
-        // handler).  The old grace sleep guessed these were milliseconds and discarded anyway: a reader slower
-        // than the window read zero pages (silent wrong weights) or, with the range locked on AMD, ended the
-        // process.  The fence makes it a fact: the epoch opens AFTER the flips, so every reader that enters
-        // from here sees kNoComplement and reads the files, and every reader that entered before is marked -
-        // the discard waits for all of them.  A reader that outlasts the wait gets nothing back this time:
-        // the trims stay trimmed (their reads fall back to the files until a take-back restores them), the
-        // give-way says so once per streak, and a later relief tries again.
-        static const long kFenceWaitMs = 250;   // (the old SAGUARO_KV_RELIEF_GRACE_MS default, kept as the cap)
-        reader_fence::ReaderFence& fence = reader_fence::global();
-        const uint64_t epoch = fence.open_epoch();
-        if (!fence.wait_quiet(epoch, kFenceWaitMs)) {
-            if (!relief_gaveup_said_.exchange(true, std::memory_order_relaxed)) {
-                std::fprintf(stderr, "saguaro: the expert RAM tier's relief waited %ld ms for a reader still in a "
-                                      "trimmed blob and gave nothing back this time (the trimmed experts read from "
-                                      "the files until a take-back restores them; a later relief tries again)\n",
-                              kFenceWaitMs);
-            }
-            return 0;
+        // the epoch opens AFTER the flips, and before the lock goes: no other relief sees a run without its epoch
+        if (complement_held_.size() > held0) {
+            epoch = reader_fence::global().open_epoch();
+            for (size_t i = held0; i < complement_held_.size(); ++i) complement_held_[i].epoch = epoch;
         }
-        for (const std::pair<uint64_t, uint64_t>& r : runs)
-            (void) strata::platform::discard_range((void*) ((uintptr_t) complement_host_ + r.first),
-                                                    (size_t) (r.second - r.first));
+        for (const HeldRun& h : complement_held_)
+            if (held_free_locked(h)) epoch = std::max(epoch, h.epoch);
+        due = held_bytes_locked();   // (a run the new registration covers again is not free)
+    }   // complement_mu_ goes here: the fence wait runs WITHOUT it (P124e r3 finding 1)
+    if (experts_given != nullptr) *experts_given = cut;
+    if (due == 0) return gave;
+    // phase 2 (PLAN-relief-reader-fence-142; ref/SECOND-LOOKS-142B.md section 1 fault 1): what remains are
+    // CPU-lane readers that latched a blob pointer before phase 1 flipped its offset - a blob copy into
+    // staging or the expert compute of the tokens routed through it (the card is synced by the relief
+    // handler).  Every reader that enters after the epoch opened sees kNoComplement and reads the files, and every
+    // reader that entered before is marked: the discard waits for all of them.  Runs whose readers outlast the wait
+    // stay in complement_held_ (whole: a take-back re-publishes them without a read) and the next relief frees them.
+    static const long kFenceWaitMs = 250;   // (the old SAGUARO_KV_RELIEF_GRACE_MS default, kept as the cap)
+    const bool quiet = reader_fence::global().wait_quiet(epoch, kFenceWaitMs);
+    gave += discard_held();
+    if (quiet) {
         relief_gaveup_said_.store(false, std::memory_order_relaxed);
+    } else if (!relief_gaveup_said_.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, "saguaro: the expert RAM tier's relief waited %ld ms for a reader still in a trimmed "
+                             "blob: %.2f GiB given back now, the rest at the next relief after the reader is done\n",
+                     kFenceWaitMs, (double) gave / 1073741824.0);
     }
     return gave;
 #endif
@@ -3838,9 +3912,11 @@ bool FileExpertSource::re_register_prefix(uint64_t want) {
 // 1.15 GiB, 2676 ms with a slot answering).  It runs beside a decoding engine now: the worker asks it in steps
 // of at most one step's bytes, `stop` is checked before every expert (the give-way's cancel lands at the next
 // expert), and every expert the call has not reached yet is still kNoComplement - its reads go to the files meanwhile,
-// so the round never blocks a decode or a growing K/V.  No relief runs against these places while a round is
-// in flight (relief serialises on layer.cpp's g_host_mu and trims LIVE places only), and no exchange is staged
-// past them.  The bytes go in BEFORE the offset is re-published (a reader that sees the offset must find the
+// so the round never blocks a decode or a growing K/V.  A relief may run beside a round: a place it trimmed and has
+// not discarded yet (complement_held_) still holds the expert, so it is re-published as it is and leaves that list,
+// both under complement_mu_ - a place in the list is the relief's to discard, any other trimmed place is this
+// function's to write.  One round at a time (restore_mu_), and no exchange is staged past these places.
+// The bytes go in BEFORE the offset is re-published (a reader that sees the offset must find the
 // weights, never the zero page a give-way's MADV_DONTNEED left there), and the place is re-checked under
 // complement_mu_ at the flip: the adaptive tier may have given this expert a NEW place in the copy meanwhile
 // (exchange_cache_complement), in which case its old place is not its to retake and the record is dropped.
@@ -3858,6 +3934,8 @@ uint64_t FileExpertSource::restore_resident(uint64_t bytes, int64_t* experts_tak
     const uint64_t page = 4096;
     if (((uintptr_t) complement_host_ & (page - 1)) != 0) return 0;   // (relieve_ram's page-alignment rule, mirrored)
     if (complement_trim_n_.load(std::memory_order_relaxed) == 0) return 0;
+    const std::unique_lock<std::mutex> one(restore_mu_, std::try_to_lock);
+    if (!one.owns_lock()) return 0;
     std::vector<Trim> todo;
     {
         std::lock_guard<std::mutex> cmu_lk(complement_mu_);
@@ -3873,35 +3951,7 @@ uint64_t FileExpertSource::restore_resident(uint64_t bytes, int64_t* experts_tak
     // hottest of what was given back - the growth the decode wants first
     uint64_t got = 0;
     int64_t taken = 0;
-    for (size_t r = todo.size(); r > 0 && got < bytes; --r) {
-        // PLAN-repin-off-batch: the cancel (the give-way wins over the growth, close() stops the worker) lands
-        // at the next expert; the trims left are remembered for the round after it
-        if (stop != nullptr && stop->load(std::memory_order_relaxed)) break;
-        const Trim& t = todo[r - 1];
-        {
-            std::lock_guard<std::mutex> cmu_lk(complement_mu_);
-            if (complement_offsets_[t.index] != kNoComplement) {
-                drop_record(t.index);   // the adaptive tier re-homed it: nothing to take back
-                continue;
-            }
-        }
-        const int64_t layer = (int64_t) (t.index / (size_t) n_expert_);
-        const int64_t expert = (int64_t) (t.index % (size_t) n_expert_);
-        if (ram_queued(layer, expert)) continue;   // (a staged promotion is about to look at this expert)
-#if defined(SAGUARO_RANGE_LOCK)
-        {   // (a give-way locked this place; open it before the copy writes into it)
-            const uint64_t lo = (t.off + page - 1) / page * page, hi = (t.off + t.len) / page * page;
-            if (hi > lo) (void) strata::platform::commit_range((uint8_t*) complement_host_ + (size_t) lo, (size_t) (hi - lo));
-        }
-#endif
-        if (!copy_from_files(layer, expert, (uint8_t*) complement_host_ + (size_t) t.off)) continue;
-        std::lock_guard<std::mutex> cmu_lk(complement_mu_);
-        if (complement_offsets_[t.index] != kNoComplement) {
-            // (the re-check's verdict: the bytes just written sit in an unused place - dead weight, no reader;
-            //  the record goes with the other stale ones)
-            drop_record(t.index);
-            continue;
-        }
+    auto publish = [&](const Trim& t) {   // complement_mu_ held; the expert's bytes are in its place
         std::atomic_ref<uint64_t>(complement_offsets_[t.index]).store(t.off, std::memory_order_release);
         const uint64_t lo = (t.off + page - 1) / page * page;
         const uint64_t hi = (t.off + t.len) / page * page;
@@ -3916,6 +3966,48 @@ uint64_t FileExpertSource::restore_resident(uint64_t bytes, int64_t* experts_tak
         drop_record(t.index);
         ++taken;
         got += t.len;
+    };
+    for (size_t r = todo.size(); r > 0 && got < bytes; --r) {
+        // PLAN-repin-off-batch: the cancel (the give-way wins over the growth, close() stops the worker) lands
+        // at the next expert; the trims left are remembered for the round after it
+        if (stop != nullptr && stop->load(std::memory_order_relaxed)) break;
+        const Trim& t = todo[r - 1];
+        const int64_t layer = (int64_t) (t.index / (size_t) n_expert_);
+        const int64_t expert = (int64_t) (t.index % (size_t) n_expert_);
+        const bool queued = ram_queued(layer, expert);   // (a staged promotion is about to look at this expert)
+        {
+            std::lock_guard<std::mutex> cmu_lk(complement_mu_);
+            if (complement_offsets_[t.index] != kNoComplement) {
+                drop_record(t.index);   // the adaptive tier re-homed it: nothing to take back
+                continue;
+            }
+            if (queued) continue;
+            const auto h = std::find_if(complement_held_.begin(), complement_held_.end(),
+                                        [&](const HeldRun& x) { return x.off == t.off; });
+            if (h != complement_held_.end()) {   // never discarded: a relief must not free it from here on
+                const bool whole = h->whole;
+                complement_held_.erase(h);
+                if (whole) {
+                    publish(t);
+                    continue;
+                }
+            }
+        }
+#if defined(SAGUARO_RANGE_LOCK)
+        {   // (a give-way locked this place; open it before the copy writes into it)
+            const uint64_t lo = (t.off + page - 1) / page * page, hi = (t.off + t.len) / page * page;
+            if (hi > lo) (void) strata::platform::commit_range((uint8_t*) complement_host_ + (size_t) lo, (size_t) (hi - lo));
+        }
+#endif
+        const bool read = copy_from_files(layer, expert, (uint8_t*) complement_host_ + (size_t) t.off);
+        std::lock_guard<std::mutex> cmu_lk(complement_mu_);
+        if (read && complement_offsets_[t.index] == kNoComplement) {
+            publish(t);
+            continue;
+        }
+        // a failed read, or an expert re-homed meanwhile: no reader uses the pages just written, the next relief frees them
+        hold_run_locked(t.off, t.len, 0, /*whole=*/false);
+        if (read) drop_record(t.index);
     }
     if (complement_pin_pref_ > 0) {
         // a prefix the give-way unregistered goes back once the tier has grown at least to it (no hole below it)
@@ -7354,6 +7446,19 @@ void ForesightSwap::release_src_hold(Slot& sl) {
     sl.src_hold = false;
     reader_fence::global().release_async_hold(sl.src_epoch);
     sl.src_epoch = 0;
+}
+
+// `loading` and `ready` stay as they are: `take` still asks the event before it serves the slot.
+void ForesightSwap::release_landed() {
+    if (verify) return;   // (take() compares against sl.src after the landing)
+    std::lock_guard<std::mutex> smu_lk(smu_);
+    for (int64_t i = 0; i < n_layers * slots; ++i) {
+        Slot& sl = slot[(size_t) i];
+        if (!sl.src_hold || !sl.issued.load(std::memory_order_acquire)) continue;
+        const cudaError_t q = cudaEventQuery((cudaEvent_t) sl.ev);
+        if (q == cudaSuccess) release_src_hold(sl);
+        else if (q != cudaErrorNotReady) (void) cudaGetLastError();
+    }
 }
 
 void ForesightSwap::fill_loop() {

@@ -13,6 +13,8 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 ### Saguaro 1.4.3 (unreleased)
 
+- Qwen: RAM the engine takes from its experts for a growing chat is now always given back. Before, when a long prompt
+  read still used those experts, their RAM stayed taken and unused, and the chat could be refused its memory.
 - Ling: when a recorded decode step fails to capture, the step now runs once directly and recorded steps stay off for
   the run. Before, the stranded capture could make the next step fail too.
 - AMD (HIP): RAM given back to the system now stays given back. Before, a released range could be taken again on

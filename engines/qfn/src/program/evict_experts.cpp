@@ -185,7 +185,9 @@ int64_t ExpertVramEvictable::give_chunks(int64_t need, std::vector<int32_t>* def
                             std::to_string(dev_) + ": " + cudaGetErrorString(cudaGetLastError()) + "\n");
         return 0;
     }
-    if (gave > 0 && plumbing_.residency_uploaded && !plumbing_.residency_uploaded()) return 0;
+    // (a give that failed after its cuts left the card's table behind the mirror, and this one may have cut nothing:
+    //  no chunk leaves before the table says so)
+    if ((gave > 0 || freeable() > 0) && plumbing_.residency_uploaded && !plumbing_.residency_uploaded()) return 0;
     int64_t given = 0;
     const int64_t c0 = (int64_t) ((cache_.slot_offset(*lo_) + G - 1) / G);
     const int64_t c1 = (int64_t) (cache_.slot_offset(*top_) / G);
