@@ -595,6 +595,9 @@ public:
     // read's buffers would lay them out again at every growth).
     virtual bool backs_whole_read() const { return false; }
     virtual bool reads_yield() const { return false; }
+
+    // Called first on each thread the host starts for files: a family that pins the host's thread moves it off that core.
+    virtual void side_thread() const {}
     // The host's stop flag (a service stop, or the cancel of the chat whose read runs): handed over once, before the first call. A family whose prefill
     // works in pieces checks it between pieces and ends early with Status::stopped and `done` tokens written;
     // one-piece families ignore it and end at the call's end, as before.

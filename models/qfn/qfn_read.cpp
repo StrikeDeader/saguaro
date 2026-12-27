@@ -300,7 +300,7 @@ Status ReadPath::refuse(std::string err) {
 }
 
 // The read's thread starts on the host thread's one core and leaves it (generate.cpp's adm_thread_cpus).
-static void own_cpus() {
+void own_cpus() {
     strata::aux_cpus::pin_current_thread();
 #if !defined(_WIN32)
     if (!strata::aux_cpus::enabled()) (void) strata::aux_cpus::place_off_host();

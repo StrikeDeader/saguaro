@@ -1053,6 +1053,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     sc.dir = a.session_dir;
     sc.dir_keep_free = (uint64_t) (std::max(0.0, a.keep_free_gb) * 1e9);
     sc.readers = std::min(4, std::max(1, a.parallel));
+    sc.io_start = [m = model.get()] { m->side_thread(); };
     sc.identity = conv::spec_identity(spec, a.pack);
     sc.part_dev = part_devices(spec, a.devices);
     if (memory->device_backed() && !memory->unified()) sc.card_floor = 128u << 20;

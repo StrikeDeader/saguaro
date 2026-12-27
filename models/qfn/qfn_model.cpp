@@ -209,6 +209,9 @@ uint64_t QfnModel::give_way(int dev, uint64_t bytes) { return p_->engine ? p_->e
 uint64_t QfnModel::take_back(int dev, uint64_t bytes) { return p_->engine ? p_->engine->take_back(dev, bytes) : 0; }
 uint64_t QfnModel::give_ram(uint64_t bytes) { return p_->engine ? p_->engine->give_ram(bytes) : 0; }
 int64_t QfnModel::expert_ram_held() const { return p_->engine ? p_->engine->expert_ram_held() : -1; }
+void QfnModel::side_thread() const {
+    if (p_->engine) p_->engine->side_thread();
+}
 void QfnModel::quiet() {
     if (p_->engine) p_->engine->quiet();
 }
