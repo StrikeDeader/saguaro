@@ -43,7 +43,7 @@ const char* const kValued[] = {
 const char* const kFlags[] = {"--resident-cpu-experts", "--mmap-experts", "--spec-split", "--no-spec-split", "--vram-elastic"};
 const char* const kTierValued[] = {"--expert-profile-save", "--expert-profile-save-every", "--adapt-every", "--adapt-swaps", "--adapt-decay",
                                    "--adapt-min-gain", "--adapt-async"};
-const char* const kDraftValued[] = {"--mtp", "--mtp-max-t", "--mtp-window", "--mtp-q4", "--mtp-draft-vocab"};
+const char* const kDraftValued[] = {"--spec", "--mtp", "--mtp-max-t", "--mtp-window", "--mtp-q4", "--mtp-draft-vocab"};
 
 template <size_t N> bool in(const std::string& k, const char* const (&list)[N]) {
     return std::find_if(std::begin(list), std::end(list), [&](const char* x) { return k == x; }) != std::end(list);
@@ -84,6 +84,9 @@ bool host_args(const std::string& config_text, const std::string& pack, int64_t 
     take["--vram-reserve-mib"] = std::to_string((uint64_t) (reserve > 0 ? reserve : 0) + ((state_bytes + 0xfffff) >> 20));
     if (const std::string& later = take["--vram-reserve-later-mib"]; !later.empty())
         take["--vram-reserve-later-mib"] = std::to_string((uint64_t) std::max(0, std::atoi(later.c_str())) + ((state_bytes + 0xfffff) >> 20));
+    // the drafts a chat alone gets, and one (as main() caps it)
+    const int spec = take.count("--spec") ? std::atoi(take["--spec"].c_str()) : 0;
+    take.erase("--spec");
     out = {"saguaro-model"};
     for (const auto& [k, v] : take)
         if (!v.empty()) {
@@ -99,7 +102,7 @@ bool host_args(const std::string& config_text, const std::string& pack, int64_t 
         out.push_back(std::to_string(kv_window));
     }
     out.push_back("--spec");
-    out.push_back(std::to_string(kHostWindow));
+    out.push_back(std::to_string(spec >= 2 ? std::min(spec, kWindowRows) : kHostWindow));
     if (!cuts.empty()) {
         std::string at, dev;
         for (size_t i = 0; i < cuts.size(); ++i) {

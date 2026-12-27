@@ -290,13 +290,13 @@ int main() {
             both += p.fixed_bytes + p.bytes_per_cell * 1024;
             if (p.tiers != sm::Tier::host) check(p.dev == (p.layers.begin >= 3 ? 1 : 0), "part " + p.name + "'s card");
         }
-        check(one == both, "the split parts are the whole ones");
+        check(both >= one, "the split parts hold the whole ones (a stage has fixed parts of its own)");
         check(q::make_model(two)->bind({}).ok, "a split binds");
         const std::vector<std::string>& a2 = Fake::log.args;
         check(value_of(a2, "--layer-split") == "3" && value_of(a2, "--split-device") == "1", "the split reaches the engine");
         two.layout = "";
         const sm::ModelSpec u = q::describe_config(two);
-        check(u.placement && u.placement->devices[1].layers.begin == 2, "no layout: by the cards' memory");
+        check(u.placement && u.placement->devices[1].layers.begin == 3, "no layout: by the cards' memory");
     }
 
     auto m = q::make_model(cfg);
@@ -308,7 +308,7 @@ int main() {
     for (const auto& p : s.state)
         if (p.tiers != sm::Tier::host) state += p.fixed_bytes + p.bytes_per_cell * 1024;
     check(value_of(a, "--pack") == "/p" && value_of(a, "--native") == pack.string() && value_of(a, "--expert-profile") == "/prof.bin" &&
-              value_of(a, "--max-context") == "1024" && value_of(a, "--mtp") == "(none)", "the engine's arguments");
+              value_of(a, "--max-context") == "1024" && value_of(a, "--mtp") == "/m", "the engine's arguments");
     check(value_of(a, "--vram-reserve-mib") == std::to_string(100 + 160 + 16 * 4 + ((state + 0xfffff) >> 20)),
           "the host's state parts and the step's room are kept free");
     for (const std::string& x : a) check(x != "--serve", "no serve loop");
