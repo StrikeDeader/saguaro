@@ -429,7 +429,7 @@ std::string spec_json(const sm::ModelSpec& s) {
         if (p.expert_ram_bytes || p.expert_file_bytes)
             o << ", \"expert_ram_bytes\": " << p.expert_ram_bytes << ", \"expert_file_bytes\": " << p.expert_file_bytes
               << ", \"expert_ram_whole\": " << (p.expert_ram_whole ? "true" : "false") << ", \"expert_ram_pinned\": "
-              << (p.expert_ram_pinned ? "true" : "false");
+              << (p.expert_ram_pinned ? "true" : "false") << ", \"expert_ram_must\": " << (p.expert_ram_must ? "true" : "false");
         o << ", \"notes\": [";
         for (size_t i = 0; i < p.notes.size(); ++i) o << (i ? ", " : "") << jstr(p.notes[i]);
         o << "]}";
@@ -530,6 +530,7 @@ HostPlan host_plan(const Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::P
         const int64_t cells0 = a.cells > 0 ? a.cells : std::min<int64_t>(ctx, 4096);
         h.cache = cache_fit(spec, a.devices, h.plan, load_state_bytes(spec, a.devices, a.parallel, cells0));
         if (h.cache.any) mem::grant_expert_ram(h.plan, d, cards_experts(h.cache));
+        mem::settle_expert_ram(h.plan);
         return h;
     }
     if (a.devices.size() != 1) {
@@ -956,7 +957,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     if (hp.per_card && memory->device_backed()) {
         std::fprintf(stderr, "%s", card_lines(mp, a.devices).c_str());
         if (!mp.valid) {
-            es.fatal("the cards do not hold the model: " + refusal(mp, a.devices));
+            es.fatal((mp.expert_ram_short ? "the RAM does not hold the experts: " : "the cards do not hold the model: ") + refusal(mp, a.devices));
             return 1;
         }
         if (hp.cache.any) std::fprintf(stderr, "%s", cache_lines(hp.cache, a.devices).c_str());

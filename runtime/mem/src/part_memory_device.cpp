@@ -101,6 +101,17 @@ public:
         int can = 0;
         return a >= 0 && b >= 0 && a != b && cudaDeviceCanAccessPeer(&can, a, b) == cudaSuccess && can != 0;
     }
+    bool compute_capability(int dev, int* major, int* minor) override {
+        int a = 0, b = 0;
+        if (dev < 0) return false;
+        if (cudaDeviceGetAttribute(&a, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || a <= 0 ||
+            cudaDeviceGetAttribute(&b, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        *major = a, *minor = b;
+        return true;
+    }
 
 private:
     Backend* be_;

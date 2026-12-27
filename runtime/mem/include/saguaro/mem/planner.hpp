@@ -119,6 +119,7 @@ struct ModelDemand {
     uint64_t expert_ram_bytes = 0;      // a RAM store of the experts, at most (0: none is named, the rest counts as RAM)
     bool expert_ram_whole = false;      // ... and it holds the experts on the cards too (else only what no card holds)
     bool expert_ram_pinned = false;     // ... and it is pinned: within host_pinned_capacity
+    bool expert_ram_must = false;       // ... and it cannot do with less once an expert is off the cards
     uint64_t expert_file_bytes = 0;     // the drive's read cache of the experts: host RAM, taken like an overhead
     uint64_t vision_loan_bytes = 0;     // D-031: the tower's peak loan, counted inside the guarantee (0 until MEM-13)
     // A family's own placement (include/saguaro/model/model.hpp's Placement), one entry per card in
@@ -217,6 +218,7 @@ struct PlanResult {
     uint64_t expert_vram = 0;
     uint64_t expert_ram = 0;
     uint64_t expert_ssd = 0;
+    uint64_t expert_ram_short = 0;           // what a store that must be whole lacks (settle_expert_ram: the plan is invalid)
     uint64_t expert_ram_asked = 0;           // the demand's named RAM store (0: none) - expert_ram is what it gets
     uint64_t expert_file = 0;                // the drive's read cache
     // invalid detail:
@@ -252,6 +254,15 @@ inline void grant_expert_ram(PlanResult& r, const ModelDemand& demand, uint64_t 
     r.expert_ram = std::min(want, room);
     // (a whole store cut short: in the worst case the part cut is all experts no card holds)
     r.expert_ssd = demand.expert_ram_whole ? std::min(out, want - r.expert_ram) : sub_sat(out, r.expert_ram);
+    r.expert_ram_short = demand.expert_ram_must ? want - r.expert_ram : 0;
+}
+
+/// After the last grant: a store that must be whole and is not makes the plan invalid.
+inline void settle_expert_ram(PlanResult& r) {
+    if (!r.valid || !r.expert_ram_short) return;
+    r.valid = false;
+    r.shortfall = r.expert_ram_short;
+    r.largest_term = "experts' RAM";
 }
 
 namespace planner_detail {
@@ -845,6 +856,7 @@ inline std::string to_json(const PlanResult& r) {
       << ",\"ssd_bytes\":" << r.expert_ssd;
     if (r.expert_file || (r.expert_ram_asked && r.expert_ram + r.expert_ssd > 0))
         s << ",\"ram_asked_bytes\":" << r.expert_ram_asked << ",\"file_cache_bytes\":" << r.expert_file;
+    if (r.expert_ram_short) s << ",\"ram_short_bytes\":" << r.expert_ram_short;
     s << "}"
       << ",\"unified\":" << (r.unified ? "true" : "false") << ",\"unified_capacity_bytes\":" << r.unified_capacity
       << ",\"host_capacity_bytes\":" << r.host_capacity

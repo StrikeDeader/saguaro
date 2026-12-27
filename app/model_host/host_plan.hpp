@@ -42,7 +42,7 @@ inline constexpr uint64_t kCardMarginBytes = 256ull << 20;
 // run_main's value, a PCIe 3.0 x16 peer copy.
 inline constexpr double kPeerGbs = 10.0;
 
-// The facts for `devices` (in their order): VRAM from the memory seat's total, the NUMA node and the P2P pairs from
+// The facts for `devices` (in their order): VRAM and the compute capability from the memory seat, the NUMA node and the P2P pairs from
 // the flags when given (`numa`: one node per device; `p2p`: device-id pairs), else the seat's probe.
 inline exec::TopologyFacts topology_of(const std::vector<int>& devices, const std::vector<int>& numa,
                                        const std::vector<std::pair<int, int>>& p2p, bool p2p_given,
@@ -58,6 +58,7 @@ inline exec::TopologyFacts topology_of(const std::vector<int>& devices, const st
         memory.mem_info(devices[i], &fr, &tot);
         f.vram_bytes = tot;
         f.numa_node = i < numa.size() ? numa[i] : memory.numa_node(devices[i]);
+        memory.compute_capability(devices[i], &f.cc_major, &f.cc_minor);   // (not known: 0)
         t.devices.push_back(f);
     }
     if (p2p_given) {
@@ -127,6 +128,7 @@ inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>
     d.expert_ram_bytes = pl.expert_ram_bytes;
     d.expert_ram_whole = pl.expert_ram_whole;
     d.expert_ram_pinned = pl.expert_ram_pinned;
+    d.expert_ram_must = pl.expert_ram_must;
     d.expert_file_bytes = pl.expert_file_bytes;
     const bool windowing = window > 0 && (ctx <= 0 || window < ctx);
     const uint64_t R = (uint64_t) std::max(1, rows);
@@ -791,6 +793,10 @@ inline std::string refusal(const mem::PlanResult& r, const std::vector<int>& dev
                " of pinned host memory, the pinned room is " + gib(r.host_pinned_capacity) +
                (r.host_pinned_capacity < r.host_capacity ? " (ROCm's TTM pages_limit, less its margin)" : "") +
                " - a smaller --max-context or --parallel, or a larger TTM pages_limit";
+    if (r.expert_ram_short) {   // (settle_expert_ram: the cards hold their part)
+        return "the experts off the cards need " + gib(r.expert_ram + r.expert_ram_short) + " of RAM, " + gib(r.expert_ram) +
+               " are left beside the conversations - a smaller --max-context or --parallel, a card that holds every expert, or more RAM";
+    }
     if (why.empty()) why = "the plan is short on " + r.largest_term + " by " + gib(r.shortfall);
     if (r.suggestions.max_context > 0)
         why += "; at --parallel " + std::to_string(r.g) + " a --max-context up to " +

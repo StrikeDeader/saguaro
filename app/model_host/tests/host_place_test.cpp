@@ -35,6 +35,7 @@
 
 namespace sm = saguaro::model;
 namespace fake = maya::gpu::fake;
+namespace exec = saguaro::exec;
 using namespace saguaro;
 
 namespace {
@@ -87,6 +88,20 @@ mem::PlanResult card_plan(const sm::ModelSpec& s, const std::vector<int>& devs, 
     pc.max_context = (uint64_t) ctx;
     pc.parallel = 2;
     return mem::plan(app::card_facts(devs, m, 64ull << 30), d, pc);
+}
+
+// the cards' compute capability reaches the family (a P40, a T4)
+void capability_cases() {
+    for (auto [major, minor] : {std::pair{6, 1}, std::pair{7, 5}}) {
+        fake::Config fc;
+        fc.device_count = 2;
+        fc.major = major, fc.minor = minor;
+        fake::configure(fc);
+        const exec::TopologyFacts t = app::topology_of({0, 1}, {}, {}, false, *mem::make_device_part_memory());
+        CHECK(t.devices.size() == 2 && t.devices[1].cc_major == major && t.devices[1].cc_minor == minor, "a %d.%d card", major, minor);
+    }
+    const exec::TopologyFacts h = app::topology_of({0}, {}, {}, false, *mem::make_host_part_memory());
+    CHECK(h.devices[0].cc_major == 0, "the host seat knows none");
 }
 
 void nemochonk_cases() {
@@ -1219,6 +1234,7 @@ int main() {
         budget_log_cases();
         park_keeps_the_host_tier();
         nemochonk_cases();
+        capability_cases();
         glimmer_cases();
         toy_cases();
         expert_store_cases();

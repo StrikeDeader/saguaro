@@ -274,6 +274,7 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
     if (why.empty() && tp == 1) {   // (a card that cannot hold them all reads the others from RAM, which then holds every one)
         p.expert_ram_bytes = g.expert_bytes + (uint64_t) (c.n_layer * c.E) * 4096;   // (each in whole pages)
         p.expert_ram_whole = true;
+        p.expert_ram_must = true;   // (nothing here reads the drive)
     }
     s.placement = p;
     for (DevicePlace& d : s.placement->devices) d.host_bytes += pinned_bytes(g);
