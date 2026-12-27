@@ -14,14 +14,6 @@ Ik2Model::Ik2Model(const ModelConfig& cfg) : cfg_(cfg) {
     }
 }
 
-bool ram_for_experts(const ModelConfig& cfg, const Geometry& g, const ModelSpec& s, std::string& err,
-                     const std::function<uint64_t()>& available) {
-    if (cfg.cache_slots.empty() || cfg.cache_slots[0] < 0 || !s.placement || s.placement->devices.size() != 1) return true;
-    if (cfg.cache_slots[0] >= s.placement->devices[0].cache_slots) return true;
-    experts::ExpertLayout x;
-    return expert_layout(cfg.pack, g, x, err) && HostExperts::fits(x, err, available);
-}
-
 Status Ik2Model::bind(const BindInput&) {
     if (!why_.empty()) return Status::fail("ik2: " + why_);
     if (bound_) return {};
@@ -99,5 +91,13 @@ Status Ik2Model::decode(const Step& step, StepOut& out) {
 
 std::unique_ptr<Model> make_model(const ModelConfig& cfg) { return std::make_unique<Ik2Model>(cfg); }
 void register_ik2() { register_family(kFamily, &describe_config, &make_model); }
+
+bool ram_for_experts(const ModelConfig& cfg, const Geometry& g, const ModelSpec& s, std::string& err,
+                     const std::function<uint64_t()>& available) {
+    if (cfg.cache_slots.empty() || cfg.cache_slots[0] < 0 || !s.placement || s.placement->devices.size() != 1) return true;
+    if (cfg.cache_slots[0] >= s.placement->devices[0].cache_slots) return true;
+    experts::ExpertLayout x;
+    return expert_layout(cfg.pack, g, x, err) && HostExperts::fits(x, err, available);
+}
 
 }  // namespace saguaro::model::ik2
