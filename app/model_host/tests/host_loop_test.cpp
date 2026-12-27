@@ -928,6 +928,37 @@ void rest_cases(bool device) {
             r.loop->step();
             CHECK(x->tier == (saved ? conv::Tier::file : conv::Tier::device));
         }
+        {   // tried every 15 s, and still saved in its time, by which it can go: a rest that fails moves neither the save's clock nor who the newest is
+            std::filesystem::remove_all(dir);
+            uint64_t keep = 0;   // both chats' checkpoints, and not the cells of one more
+            {
+                Rig q(device, 4, 0);
+                for (const int seed : {75, 76}) q.submit(0, prompt_of(seed, 20), 4), q.run();
+                keep = q.store->device_bytes(*q.store->records().at(0)) + q.store->host_bytes() - 1;
+            }
+            Rig r(device, 4, 0, 4, 64, dir, 7, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+                sc.clock = [&now] { return now; };
+                sc.keep_bytes = keep;
+                hc.idle_give_s = 120;
+                hc.save_delay_s = 120;
+                hc.cache_short = [] { return true; };
+            });
+            for (const int seed : {75, 76}) {
+                now += seconds(1);
+                r.submit(0, prompt_of(seed, 20), 4);
+                r.run();
+            }
+            conv::Record *x = r.store->records().at(0), *y = r.store->records().at(1);
+            const auto ended = x->idle_at, newest = y->idle_at;
+            for (int i = 0; i < 119; ++i) now += seconds(1), r.loop->step();
+            CHECK(x->tier == conv::Tier::device && y->tier == conv::Tier::device && x->idle_at == ended && y->idle_at == newest);
+            std::string err;
+            CHECK(r.store->save(*x, err) && r.store->save(*y, err));
+            now -= seconds(60);   // (long before idle_give_s)
+            x->kept_at = y->kept_at = {};
+            r.loop->step();
+            CHECK(x->tier == conv::Tier::file && y->tier == conv::Tier::device);
+        }
         std::filesystem::remove_all(dir);
     }
 }

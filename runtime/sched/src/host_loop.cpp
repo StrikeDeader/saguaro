@@ -2073,11 +2073,12 @@ void HostLoop::end_lost(const std::string& msg) {
 double HostLoop::rest_after(const conv::Record& rec) const {
     const auto now = store_.now();
     const auto left = [&](double limit, Clock::time_point since) { return std::max(0.0, limit - std::chrono::duration<double>(now - since).count()); };
-    const double due = left(cfg_.idle_give_s, rec.idle_at);
+    const double due = left(cfg_.idle_give_s, std::max(rec.idle_at, rec.kept_at));
     if (!cfg_.cache_short || any_row()) return due;
     Clock::time_point last{};
-    for (const conv::Record* x : store_.records()) last = std::max(last, x->idle_at);
-    return rec.idle_at != last && cfg_.cache_short() ? std::min(due, left(cfg_.short_rest_s, last)) : due;
+    for (const conv::Record* x : store_.records())
+        if (!x->root) last = std::max(last, x->idle_at);
+    return rec.idle_at != last && cfg_.cache_short() ? std::min(due, left(cfg_.short_rest_s, std::max(last, rec.kept_at))) : due;
 }
 
 double HostLoop::idle_due() const {
@@ -2113,9 +2114,10 @@ bool HostLoop::rest_idle() {
         if (store_.rest(*rec, err)) {
             ++n, bytes += held;
         } else {
-            rec->idle_at = store_.now();   // (stays; tried again after another rest)
-            std::fprintf(stderr, "[host] conv: a chat at rest keeps its card memory: %s\n",
-                         err.empty() ? "the RAM for chats is full and its file is not current" : err.c_str());
+            if (rec->kept_at < rec->idle_at)   // (said once a rest)
+                std::fprintf(stderr, "[host] conv: a chat at rest keeps its card memory: %s\n",
+                             err.empty() ? "the RAM for chats is full and its file is not current" : err.c_str());
+            rec->kept_at = store_.now();   // (stays; tried again after another rest)
         }
     }
     if (n) std::fprintf(stderr, "[host] conv: an idle chat rests: %.0f MiB of the cards given back (%.0f ms), kept in RAM\n",
