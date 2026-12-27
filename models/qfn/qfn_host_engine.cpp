@@ -164,7 +164,7 @@ public:
                 if (std::this_thread::get_id() != host_thread_) return 0;
                 if (!pipe_.pumping()) return give_way(dev, bytes);
                 // (inside a launch: only what needs no wait for a window or a read)
-                if (!pipe_.none_runs() || (read_ && !read_->landed()) || (tier_ && !tier_->quiesce())) return 0;
+                if (!pipe_.none_runs() || (read_ && read_->reading()) || (tier_ && !tier_->quiesce())) return 0;
                 return experts_->give_way(dev, bytes);
             });
             relief_ = true;
@@ -443,7 +443,7 @@ private:
         for (size_t k = 0; k <= st.stages.size(); ++k) {
             const int dev = stage_dev(k);
             const int64_t f = free_on(dev), least = floor_of(k);
-            if (f < 0 || f >= least || (read_ && !read_->landed() && f >= (64ll << 20))) continue;
+            if (f < 0 || f >= least || (read_ && read_->reading() && f >= (64ll << 20))) continue;
             const uint64_t got = give_way(dev, (uint64_t) (least - f));
             if (got > 0 || !floor_said_)
                 std::fprintf(stderr, "[host] QFN: CUDA%d: %lld MiB free, below its floor of %lld MiB (SAGUARO_VRAM_FLOOR_MIB): the "
