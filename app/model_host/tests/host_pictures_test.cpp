@@ -152,7 +152,7 @@ struct Rig {
         loop->submit(std::move(s));
     }
     void run(int max_steps = 100000) {
-        for (int i = 0; i < max_steps && !loop->idle(); ++i) loop->step();
+        for (int i = 0; i < max_steps && !loop->idle(); i += !store->io_pending()) loop->step();   // (a busy disk takes no turns)
     }
     toy::SyntheticTower* tower() { return toy::synth_tower(*model); }
 };
