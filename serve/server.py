@@ -4575,6 +4575,7 @@ class Service:
         self.stopping = False            # the server is ending: a request still queued is refused, not started
         self.stop_why = None             # why the server itself ended the engine (EngineStopped): set before it does
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
+        self.picture_keys = {}                         # that file's name -> its pictures' keys, until its request runs
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         self.response_limits = limits_from_env()
         self.responses = ResponseStore.from_limits(self.response_limits)
@@ -5418,19 +5419,30 @@ class Service:
         came more recently) or "nothing"."""
         return self.vision_lifecycle._vision_idle_down(force)
 
-    def _vision_encode_image(self, src):
+    def _vision_encode_image(self, src, up=lambda: None):
         """One picture's encode (P3 item 10, MEM-13): every picture reaches its encoder inside the tower's maximum
         input.  serve/server.py's Vision scales inside its own encode (scale_to_tower, before the cache key); the QFN
         elastic reader scales nothing itself - serve/qfn_engine.py is its source and the server does not hand-edit it -
         so its pictures are scaled here through the same one helper and handed over as bytes (its encode takes bytes),
         with last_picture_wh set so the overrun line names the picture's real size.  Every other family resizes inside
-        its own encode (ds4 / hy4 / mm3's geometry) and carries no budget of its own: it gets the source untouched."""
+        its own encode (ds4 / hy4 / mm3's geometry) and carries no budget of its own: it gets the source untouched.
+        `up` starts an elastic encoder: called only for a picture its cache does not hold (a client sends every
+        picture of the conversation again with each turn)."""
         v = self.vision
-        if isinstance(v, Vision) or getattr(v, "max_pixels", None) is None:
-            return v.encode(src)
-        data, w, h = vision_scale.scale_to_tower(v.normalize(v.load(src)), v.max_pixels)
-        v.last_picture_wh = (w, h) if w else None
-        return v.encode(data)
+        raw = v.load(src) if hasattr(v, "cached") else None
+        if raw is not None:
+            hit = v.cached(raw)
+            if hit is not None:
+                return hit
+            src = raw
+        if not isinstance(v, Vision) and getattr(v, "max_pixels", None) is not None:
+            src, w, h = vision_scale.scale_to_tower(v.normalize(v.load(src) if raw is None else raw), v.max_pixels)
+            v.last_picture_wh = (w, h) if w else None
+        up()
+        item = v.encode(src)
+        if raw is not None:
+            v.known(raw, item)
+        return item
 
     def _vision_vover(self, line: str):
         """One interim `VOVER <mib>` line to the engine (P3 item 10, Q12): the encoder overran its loan by mib, and
@@ -7157,7 +7169,12 @@ class Service:
                 # waits for an encode through the very same lock
                 enc_lock = self._vision_enc if beside else contextlib.nullcontext()
                 with enc_lock:
-                    self._vision_up()                    # (an elastic encoder: the cache frees room, then it starts)
+                    used = False
+                    def up():                            # (an elastic encoder: the cache frees room, then it starts)
+                        nonlocal used
+                        if not used:
+                            self._vision_up()
+                        used = True
                     with self._vision_active():
                         enc = []
                         # the overrun line names the pictures THIS turn encoded: a turn without one (video-only)
@@ -7170,8 +7187,11 @@ class Service:
                                 for kind, src in media:
                                     if cancel is not None and cancel.is_set():
                                         raise ValueError("image preparation was cancelled")
-                                    item = (self._vision_encode_image(src) if kind == "image"
-                                            else self.vision.encode_video(src))
+                                    if kind == "image":
+                                        item = self._vision_encode_image(src, up)
+                                    else:
+                                        up()
+                                        item = self.vision.encode_video(src)
                                     enc.append((kind, item))
                                     # Own the bytes before the next encode can evict this cache entry. active()
                                     # holds the encoder lock, so another preparation cannot evict it mid-copy.
@@ -7184,7 +7204,8 @@ class Service:
                             combined.unlink(missing_ok=True)
                             raise
                         finally:
-                            self.last_image_at = time.time()  # (a turn that failed still restarts the idle clock)
+                            if used:
+                                self.last_image_at = time.time()  # (a turn that failed still restarts the idle clock)
                         # P3 item 10 (MEM-13): the encoder's measured use against the planned loan.  An overrun is
                         # logged, counted, absorbed (VOVER) and raises the stored peak - unless it wanted more than
                         # ~2x the peak, which is flagged and not raised.  The pictures are already encoded and the
@@ -7234,6 +7255,17 @@ class Service:
                     combined.unlink(missing_ok=True)
                     raise ValueError("the prompt and its videos do not match")
                 ids = out
+            if not videos and all(isinstance(e[0], Path) for e in encoded):
+                # (the encoder's cache names a file by its picture's hash; a request that never runs leaves its entry)
+                keys = [e[0].stem[:16] for e in encoded]
+                if all(re.fullmatch(r"[0-9a-f]{16}", k) for k in keys):
+                    self.picture_keys[str(combined)] = keys
+                else:
+                    self.picture_keys[str(combined)] = []      # (no server keys for this file: run() drops a client's)
+            else:                                             # (videos: the keys would not line up with the file's records)
+                self.picture_keys[str(combined)] = []
+            while len(self.picture_keys) > 256:
+                self.picture_keys.pop(next(iter(self.picture_keys)), None)
             self.embeddings.path = combined
         ctx = self.engine.max_context
         if ctx <= 0:
@@ -8067,6 +8099,17 @@ class Service:
                     lp_wait.clear()
             return evs
         emb = getattr(self.embeddings, "path", None)
+        _no_picture_keys = object()                    # (no entry for this file: the host's own keys ride in sampling)
+        if emb:                                        # (the server's keys for this file, or []: no keys for it)
+            keys = self.picture_keys.pop(str(emb), _no_picture_keys)
+            if keys is not _no_picture_keys:
+                if keys:                               # (#2228: with them the engine reads no row it already holds)
+                    sampling = {} if sampling is None else sampling
+                    sampling["strata_img_keys"] = keys
+                elif isinstance(sampling, dict):       # (a client's own keys never reach the engine)
+                    sampling.pop("strata_img_keys", None)
+        elif isinstance(sampling, dict):               # (no pictures at all: a client's keys mean nothing)
+            sampling.pop("strata_img_keys", None)
         # Identity token: only a DONE line replaces engine.last, so a request that died, errored or was
         # disconnected must not have the PREVIOUS request's decode figures recorded as its own.
         engine_last0 = getattr(self.engine, "last", None)
