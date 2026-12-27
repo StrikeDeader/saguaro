@@ -64,6 +64,7 @@ bool ReadPath::init(std::string& err) {
     if (!prompt.sp.reserve_uploads(prompt.sp.chunk()))
         std::fprintf(stderr, "[host] QFN: the prompt path's pinned upload slots could not be reserved (they grow at first use)\n");
     auto num = [](const char* k, int64_t d) { const char* v = std::getenv(k); return v != nullptr ? std::max(0ll, std::atoll(v)) : d; };
+    loan_chunk_ = num("SAGUARO_SLOT_ADMIT_CHUNK", 0);
     decode_turns_ = num("SAGUARO_BATCH_READS_DECODE_WINDOWS", 2) > 0;
     yield_chunk_ = num("SAGUARO_READ_YIELD", 0) != 0 ? num("SAGUARO_READ_YIELD_CHUNK", 2048) : 0;
     std::fprintf(stderr, "[host] QFN: prompts are read in chunks of up to %lld tokens%s%s\n", (long long) prompt.sp.chunk(),
@@ -73,8 +74,9 @@ bool ReadPath::init(std::string& err) {
 
 // generate.cpp's piece: SAGUARO_READ_YIELD_CHUNK at most, beside answers beside_chunk's (512 tokens, about a second).
 int64_t ReadPath::turn_chunk() const {
-    if (yield_chunk_ <= 0) return prompt.sp.chunk();
-    const int64_t c = std::min(prompt.sp.chunk(), yield_chunk_);
+    const int64_t whole = loan_chunk_ > 0 ? std::min(prompt.sp.chunk(), loan_chunk_) : prompt.sp.chunk();
+    if (yield_chunk_ <= 0) return whole;
+    const int64_t c = std::min(whole, yield_chunk_);
     return share_ >= 0 ? strata::program::beside_chunk(c, 0.0) : c;
 }
 
@@ -102,6 +104,7 @@ bool ReadPath::give_back(std::string& err) {
 // The slots the read's chunks need, for its whole rest, so that the loan changes once a read.
 bool ReadPath::lend(int64_t tokens, int64_t reach, const RowState& seat, std::string& err) {
     if (prompt.pf_parts.empty()) return true;
+    if (loan_chunk_ > 0) tokens = std::min(tokens, loan_chunk_);
     const std::vector<const SessionState*> rses(seat.stages.begin(), seat.stages.end());
     const int64_t want = prompt.lend_want(tokens);
     bool covers = lent_;
@@ -361,9 +364,9 @@ int ReadPath::together() const { return std::max(1, strata::prefill::Prefill::ba
 Status ReadPath::begin(std::span<Model::ReadPart> parts) {
     if (busy_) return Status::fail("qfn: a read is under way");
     // short ones at once through the windows, the others in the next call
-    auto small = [&](const Model::ReadPart& p) { return short_left(std::max(p.ctx->total - p.row.pos, (int64_t) p.chunk.size())); };
+    auto is_short = [&](const Model::ReadPart& p) { return short_left(std::max(p.ctx->total - p.row.pos, (int64_t) p.chunk.size())); };
     int64_t few = 0;   // (many short ones: one chunk of the prompt path is quicker than their windows)
-    for (const Model::ReadPart& p : parts) few += small(p) ? std::max(p.ctx->total - p.row.pos, (int64_t) p.chunk.size()) : 0;
+    for (const Model::ReadPart& p : parts) few += is_short(p) ? std::max(p.ctx->total - p.row.pos, (int64_t) p.chunk.size()) : 0;
     lane_ = few > 0 && (parts.size() == 1 || short_left(few));
     runs_.clear();
     shared_.clear();
@@ -378,7 +381,7 @@ Status ReadPath::begin(std::span<Model::ReadPart> parts) {
         s.pipe_n = p.ctx->logits != nullptr ? n - 1 : n;
         if (lane_) {
             s.pipe_n = 0;
-            s.skip = !small(p);
+            s.skip = !is_short(p);
             if (s.skip) continue;
         }
         tokens += s.pipe_n > 0 ? s.pipe_n + s.ahead : 0;
@@ -396,20 +399,20 @@ Status ReadPath::begin(std::span<Model::ReadPart> parts) {
     }
     lane_ = false;
     // the loan: a shared chunk's slots, the K/V staging of the row that reaches furthest first
-    std::vector<Shared*> far;
+    std::vector<Shared*> by_reach;
     for (Shared& s : shared_)
-        if (s.pipe_n > 0) far.push_back(&s);
+        if (s.pipe_n > 0) by_reach.push_back(&s);
     auto reach = [](const Shared* s) { return s->part->row.pos + s->pipe_n + s->ahead; };
-    std::sort(far.begin(), far.end(), [&](const Shared* a, const Shared* b) { return reach(a) > reach(b); });
-    for (size_t i = 0; ok && i < far.size(); ++i) ok = lend(tokens, reach(far[i]), far[i]->seat, err);
+    std::sort(by_reach.begin(), by_reach.end(), [&](const Shared* a, const Shared* b) { return reach(a) > reach(b); });
+    for (size_t i = 0; ok && i < by_reach.size(); ++i) ok = lend(tokens, reach(by_reach[i]), by_reach[i]->seat, err);
     if (!ok) {
         shared_.clear();
         return refuse(err.empty() ? "a shared read takes text only" : err);
     }
-    for (Shared* s : far) take_seat(s->seat, share_ >= 0);
+    for (Shared* s : by_reach) take_seat(s->seat, share_ >= 0);
     busy_ = true;
-    done_.store(far.empty());
-    if (!far.empty())
+    done_.store(by_reach.empty());
+    if (!by_reach.empty())
         thr_ = std::thread([this] {
             own_cpus();
             const OnDevice on(st_.primary_device);
