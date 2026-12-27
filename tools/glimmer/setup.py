@@ -325,7 +325,7 @@ def about() -> str:
             "the model's own mmproj, so it reads pictures and video (the reader the tower runs in is compiled "
             "by the setup). NVIDIA from Pascal 6.1 on (the Tesla P40 on its FP32 / DP4A "
             "kernels) and AMD, and on a Mac (Apple Silicon, Metal). On an M2 Max with 32 GB, INT4 Q4_K with its "
-            "drafter used 17.4 of 17.8 GB of GPU memory, writing code at 44 and prose at 19 tokens/s on "
+            "drafter used about 19 GiB of the Mac's memory, also with the 256K chat full, writing code at 44 and prose at 19 tokens/s on "
             "500-660-token prompts (54 on one short code answer) and reading prompts at 109-112 tokens/s. "
             "Tool calls, its ATEM thinking (the default xhigh). "
             "An extra model: never a default (Q17). " + catalog()["license"] + " (LICENSE + USAGE_POLICY.md "

@@ -56,8 +56,8 @@ MIN_CC = 61                               # (NVIDIA from Pascal 6.1 on - the Tes
 
 
 # ------------------------------------------------------------------------------------------------ on a Mac (Metal)
-# Measured on an M2 Max with 32 GB (INT4 Q4_K + the DFlash-2 drafter, the default 256K context): 17.4 GB of
-# the GPU's 17.8 GB of working set used (decimal GB - what macOS's footprint reports), code 44 and prose 19
+# Measured on an M2 Max with 32 GB (INT4 Q4_K + the DFlash-2 drafter, the default 256K context): about 19 GiB
+# of the Mac's memory used, also with the 256K chat full, code 44 and prose 19
 # tokens/s on 500-660-token prompts (54 on one short code answer), prompts read at 109-112 tokens/s.  The need
 # below is computed in GiB, from the plan's own figures (tools/glimmer/setup.py's section-3 constants - the
 # single source, no second table here): the resident
@@ -66,8 +66,7 @@ MIN_CC = 61                               # (NVIDIA from Pascal 6.1 on - the Tes
 # up to 256K, and those whose filled K/V fits the GPU's working set.  A Mac whose GPU gets less than the need
 # is warned and asked, never refused (the setup's warning-and-confirm, as for a pack bigger than the PC's
 # memory).
-METAL_MEASURED_USED_GB = 17.4             # (the peak measured on the M2 Max 32 GB, at 256K - decimal GB)
-METAL_MEASURED_WORKING_SET_GB = 17.8      # (the working set the measurement was taken at - decimal GB)
+METAL_MEASURED_USED_GIB = 19              # (the M2 Max 32 GB, the 256K chat full)
 METAL_MAX_CONTEXT = 262144                # (the measured context: the setup offers no larger one on a Mac)
 METAL_DEFAULT_PARALLEL = 1                # (one conversation at a time: each holds its own ring + K/V in unified memory)
 

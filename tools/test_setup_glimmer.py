@@ -454,7 +454,7 @@ class TestAbout(unittest.TestCase):
         self.assertIn("more published files", a)              # (the menu's last entry)
         # (the Mac figures, measured on an M2 Max 32 GB - PLAN-glimmer-setup-mac-142 step 2; the speeds name
         #  their prompts, PLAN-glimmer-mac-fixes-143 step 4)
-        self.assertIn("17.4 of 17.8 GB", a)
+        self.assertIn("about 19 GiB of the Mac's memory, also with the 256K chat full", a)
         self.assertIn("code at 44", a)
         self.assertIn("prose at 19", a)
         self.assertIn("500-660-token prompts", a)
@@ -465,16 +465,14 @@ class TestAbout(unittest.TestCase):
 
 class TestMacFit(unittest.TestCase):
     """families.glimmer's Metal fit: the plan's own figures (tools/glimmer/setup.py's, the single source) in
-    GiB against the Mac's working set, the measured footprint's decimal GB apart from them - the measured 17.4
-    of 17.8 GB at 256K on a 32 GB Mac, and the contexts each Mac's GPU working set (0.85 of its unified
+    GiB against the Mac's working set, and the contexts each Mac's GPU working set (0.85 of its unified
     memory) backs - a 16 GB Mac fits none, and is warned and asked rather than refused
     (PLAN-glimmer-setup-mac-142 steps 1-2, PLAN-glimmer-mac-fixes-143 step 1)."""
 
     def test_the_measured_need(self):
         from families import glimmer as G
         self.assertAlmostEqual(G.metal_need_gib(262144), 17.5, places=1)
-        self.assertEqual(G.METAL_MEASURED_USED_GB, 17.4)             # (decimal GB - macOS's footprint's unit)
-        self.assertEqual(G.METAL_MEASURED_WORKING_SET_GB, 17.8)
+        self.assertEqual(G.METAL_MEASURED_USED_GIB, 19)
         self.assertTrue(G.metal_fit(27.2, 262144)["runs"])      # (32 GB: 0.85 * 32)
         self.assertFalse(G.metal_fit(13.6, 32768)["runs"])      # (16 GB: 0.85 * 16, even the smallest context)
 

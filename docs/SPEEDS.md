@@ -66,7 +66,8 @@ runs on the versions leading to 1.4.1:
 
 Muse Glimmer on the Apple M2 Max with 32 GB (INT4 Q4_K and its drafter, 256K, one conversation): code **44** and prose
 **19** tokens/s on 500-660-token prompts, **54** on one short code answer, prompts read at **109-112** tokens/s
-(2026-12-26); 17.4 of 17.8 GB of GPU memory used. [Its page](models/glimmer.md).
+(2026-12-26). It used about 19 GiB of a 32 GB Mac's memory, also with the 256K chat full.
+[Its page](models/glimmer.md).
 
 ## More
 

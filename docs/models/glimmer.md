@@ -11,8 +11,8 @@ the program `saguaro-model`.
   the encode and given back, or the picture is read on the CPU. The other published packs stay text only - no picture
   file - and the host refuses an mmproj that has no reader with it.
 - **Machines:** NVIDIA, AMD and the Mac. On an M2 Max with 32 GB (INT4 Q4_K and its drafter) it wrote code at 44 and prose at 19
-  tokens/s on 500-660-token prompts (54 on one short code answer), read prompts at 109-112 tokens/s, and used 17.4 of
-  17.8 GB of GPU memory. A Mac with less memory gets a warning and a question. Pictures are not offered on a Mac yet.
+  tokens/s on 500-660-token prompts (54 on one short code answer), read prompts at 109-112 tokens/s, and used about
+  19 GiB of the Mac's memory, also with the 256K chat full. A Mac with less memory gets a warning and a question. Pictures are not offered on a Mac yet.
 - **Speed:** with the default file and sampling, in tokens/s for one, two and four chats together (200 tokens each,
   after the prompt reads): 4x Tesla T4 42, 73 and 80; RX 9070 XT 40, 76 and 78; Tesla P40 27, 40 and 54. All
   figures: [SPEEDS.md](../SPEEDS.md).
