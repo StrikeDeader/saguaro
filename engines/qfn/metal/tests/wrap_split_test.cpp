@@ -3,12 +3,17 @@
 // range, whole, through the chunk the offset selects (encode() and run_icb()).  The file is sparse (no disk used
 // beyond the few pages written).  Exit 0 = every check passed.
 //   wrap_split_test [--factor 1.6]   the file is factor x maxBufferLength
+// The GPU brings a bound buffer's pages in, so the run needs one whole buffer, maxBufferLength, in free memory (it swapped
+// 13 GB out beside a loaded model on a 32 GB Mac).  With less it is skipped: exit 77.
 #include "mtl_rt.h"
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,6 +35,19 @@ int main(int argc, char** argv) {
     const size_t bytes = ((size_t) (factor * (double) maxlen) + pg - 1) / pg * pg;
     const size_t span = 256ull << 20;   // the largest range bound at one offset: 256 MiB
     std::printf("maxBufferLength %.2f GB, file %.2f GB, span %.0f MiB\n", maxlen / 1e9, bytes / 1e9, span / 1048576.0);
+
+    int pct = 0;   // macOS' own free share, in percent
+    uint64_t ram = 0;
+    size_t len = sizeof pct;
+    const bool have_pct = sysctlbyname("kern.memorystatus_level", &pct, &len, nullptr, 0) == 0;
+    len = sizeof ram;
+    if (have_pct && sysctlbyname("hw.memsize", &ram, &len, nullptr, 0) == 0) {
+        const double avail = (double) ram / 100 * pct, need = (double) std::min(bytes, maxlen) + 2e9;
+        if (avail < need) {
+            std::printf("SKIP %.1f GB of memory are free, the test needs %.1f GB\n", avail / 1e9, need / 1e9);
+            return 77;
+        }
+    }
 
     char path[] = "/tmp/wrap_split_XXXXXX";
     const int fd = mkstemp(path);

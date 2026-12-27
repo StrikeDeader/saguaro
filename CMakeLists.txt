@@ -779,8 +779,10 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME ds4_draft_placement_test COMMAND ds4_draft_placement_test)
   # SAGUARO_DS4_READER_PIN's rule: which CPUs a GPU's prompt-path readers pin to - its NUMA node's physical cores
   # (src/ds4/ds4_reader_pin.hpp; no GPU, no CUDA - as the lines above)
-  add_executable(ds4_reader_pin_test tests/ds4_reader_pin_test.cpp)
-  add_test(NAME ds4_reader_pin_test COMMAND ds4_reader_pin_test)
+  if(NOT APPLE)   # (ds4_os.hpp reads with O_DIRECT and posix_fadvise: no Mac build of that engine)
+    add_executable(ds4_reader_pin_test tests/ds4_reader_pin_test.cpp)
+    add_test(NAME ds4_reader_pin_test COMMAND ds4_reader_pin_test)
+  endif()
   # a verify window's shared-expert stream rule (DS4_STREAM_SHARED, off by default): tokens per expert, the threshold
   # prefix and its slot cap, the counter's histogram - the header lane_take_win uses, no GPU, no engine
   add_executable(ds4_win_shared_test tests/ds4_win_shared_test.cpp)
@@ -789,10 +791,12 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME ds4_prefill_stats_test COMMAND ds4_prefill_stats_test)
   # saguaro-ds4's CPU worker pool + IoQueue (src/ds4/ds4_pool.hpp; no GPU): run() with one caller and two at once (#1421)
   find_package(Threads REQUIRED)
-  add_executable(ds4_pool_test tests/ds4_pool_test.cpp)
-  target_include_directories(ds4_pool_test PRIVATE src/ds4)
-  target_link_libraries(ds4_pool_test PRIVATE Threads::Threads)
-  add_test(NAME ds4_pool_test COMMAND ds4_pool_test 5000)
+  if(NOT APPLE)   # (ds4_os.hpp reads with O_DIRECT and posix_fadvise: no Mac build of that engine)
+    add_executable(ds4_pool_test tests/ds4_pool_test.cpp)
+    target_include_directories(ds4_pool_test PRIVATE src/ds4)
+    target_link_libraries(ds4_pool_test PRIVATE Threads::Threads)
+    add_test(NAME ds4_pool_test COMMAND ds4_pool_test 5000)
+  endif()
   add_executable(ds4_pcie_test tests/ds4_pcie_test.cpp)
   add_test(NAME ds4_pcie_test COMMAND ds4_pcie_test)
   # the engines' VRAM reserve held for the whole run: the measured figure, the default reserve's rule (#1026)
@@ -1003,9 +1007,11 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(ik2_metal_engine_test PRIVATE saguaro_artifact m)
   add_test(NAME ik2_metal_engine_test COMMAND ik2_metal_engine_test)
   # saguaro-hy4's HY4_EG_POPULATE: a mapping's pages walked (src/mm3/mm3_os.hpp; no GPU)
-  add_executable(hy4_populate_test tests/hy4_populate_test.cpp)
-  target_include_directories(hy4_populate_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  add_test(NAME hy4_populate_test COMMAND hy4_populate_test)
+  if(NOT APPLE)   # (ds4_os.hpp reads with O_DIRECT and posix_fadvise: no Mac build of that engine)
+    add_executable(hy4_populate_test tests/hy4_populate_test.cpp)
+    target_include_directories(hy4_populate_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME hy4_populate_test COMMAND hy4_populate_test)
+  endif()
   # saguaro-hy4's rings after rewinds: a resume only where its window's rows are still held (src/hy4/hy4_ring.hpp)
   add_executable(hy4_ring_test tests/hy4_ring_test.cpp)
   add_test(NAME hy4_ring_test COMMAND hy4_ring_test)
@@ -2927,34 +2933,32 @@ if(MAYA_BUILD_TESTS)
   # expert_source.cpp pulls in (the pool, the NUMA placement, the pinned arena); pinned.cu compiles as C++
   # against the compat shim - the property is set in this directory's scope only, so strata_core's CUDA
   # compile of the same file (the SAGUARO_QFN=ON build) is untouched.  No GPU, no CUDA toolkit.
-  set_source_files_properties(engines/qfn/src/core/pinned.cu PROPERTIES LANGUAGE CXX)
-  add_executable(relief_fence_test
-    engines/qfn/tests/core/relief_fence_test.cpp
-    engines/qfn/src/core/expert_source.cpp engines/qfn/src/core/expert_cache.cpp engines/qfn/src/core/vmm.cpp
-    engines/qfn/src/core/pinned.cu
-    engines/qfn/src/core/qfn_prefetch.cpp engines/qfn/src/core/conversation_memory.cpp
-    engines/qfn/src/platform/memory.cpp engines/qfn/src/platform/numa_cpus.cpp engines/qfn/src/platform/numa.cpp
-    engines/qfn/src/platform/numa_placement.cpp engines/qfn/src/core/numa_place.cpp
-    engines/qfn/src/kernels/cpu/expert_layout.cpp engines/qfn/src/kernels/cpu/hadamard.cpp
-    engines/qfn/src/kernels/cpu/pool.cpp)
-  target_include_directories(relief_fence_test PRIVATE
-    src/gpu/fake/compat src/gpu/fake engines/qfn/include include
-    runtime/mem/include runtime/mem runtime/platform/include runtime/sample/include runtime/conv/include src)
-  target_link_libraries(relief_fence_test PRIVATE maya_gpu_fake maya_warnings Threads::Threads)
-  # The test never reaches the pool's GEMM compute (relief / trim / restore / blob reads only), so the
-  # unreachable expert kernels are trimmed at link time rather than dragging the whole kernel layer into a
-  # fence test: per-function / per-data sections plus dead-section stripping.  GNU ld / lld (the Linux
-  # cpu-ctest job) and Apple's ld64 spell it differently; MSVC never builds this block (Windows CI sets
-  # MAYA_BUILD_TESTS=OFF).
-  if(APPLE)
-    target_compile_options(relief_fence_test PRIVATE -ffunction-sections -fdata-sections)
-    target_link_options(relief_fence_test PRIVATE -Wl,-dead_strip)
-  elseif(NOT MSVC)
-    target_compile_options(relief_fence_test PRIVATE -ffunction-sections -fdata-sections)
-    target_link_options(relief_fence_test PRIVATE -Wl,--gc-sections)
+  if(MAYA_CPU_X86 AND NOT APPLE)   # (pinned.cu needs linux/mman.h, the CPU expert kernels an x86-64 CPU)
+    set_source_files_properties(engines/qfn/src/core/pinned.cu PROPERTIES LANGUAGE CXX)
+    add_executable(relief_fence_test
+      engines/qfn/tests/core/relief_fence_test.cpp
+      engines/qfn/src/core/expert_source.cpp engines/qfn/src/core/expert_cache.cpp engines/qfn/src/core/vmm.cpp
+      engines/qfn/src/core/pinned.cu
+      engines/qfn/src/core/qfn_prefetch.cpp engines/qfn/src/core/conversation_memory.cpp
+      engines/qfn/src/platform/memory.cpp engines/qfn/src/platform/numa_cpus.cpp engines/qfn/src/platform/numa.cpp
+      engines/qfn/src/platform/numa_placement.cpp engines/qfn/src/core/numa_place.cpp
+      engines/qfn/src/kernels/cpu/expert_layout.cpp engines/qfn/src/kernels/cpu/hadamard.cpp
+      engines/qfn/src/kernels/cpu/pool.cpp)
+    target_include_directories(relief_fence_test PRIVATE
+      src/gpu/fake/compat src/gpu/fake engines/qfn/include include
+      runtime/mem/include runtime/mem runtime/platform/include runtime/sample/include runtime/conv/include src)
+    target_link_libraries(relief_fence_test PRIVATE maya_gpu_fake maya_warnings Threads::Threads)
+    # The test never reaches the pool's GEMM compute (relief / trim / restore / blob reads only), so the
+    # unreachable expert kernels are trimmed at link time rather than dragging the whole kernel layer into a
+    # fence test: per-function / per-data sections plus dead-section stripping.  GNU ld / lld (the Linux
+    # cpu-ctest job) spells it this way; MSVC never builds this block (Windows CI sets MAYA_BUILD_TESTS=OFF).
+    if(NOT MSVC)
+      target_compile_options(relief_fence_test PRIVATE -ffunction-sections -fdata-sections)
+      target_link_options(relief_fence_test PRIVATE -Wl,--gc-sections)
+    endif()
+    add_test(NAME relief_fence_test COMMAND relief_fence_test)
+    set_tests_properties(relief_fence_test PROPERTIES TIMEOUT 120)
   endif()
-  add_test(NAME relief_fence_test COMMAND relief_fence_test)
-  set_tests_properties(relief_fence_test PROPERTIES TIMEOUT 120)
   # MU-7 (ref/DESIGN-metal-unify.md P4 item 4; ref/PLAN-migration.md P4 item 4): the shared host's "weights
   # mapped, own residency" branches on gpu::fake - the session-state carve and the weight upload's pinned staging.
   # Declaration set: no device carve (untouched address space, the fake records nothing) and no pinned staging (the
@@ -3685,11 +3689,13 @@ if(MAYA_BUILD_TESTS)
   # maya-ds4's RAM expert store (--ssd-cache, src/ds4/ds4_store.hpp) over files of fake experts written in the build
   # directory (~2 MB, removed): reads, where they land, eviction, the read queue, giving RAM back, preload, the miss
   # split's order, put, slots of each layer's own size - host code only, no GPU
-  add_executable(ds4_store_test tests/ds4_store_test.cpp)
-  target_include_directories(ds4_store_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ds4)
-  target_link_libraries(ds4_store_test PRIVATE maya_warnings Threads::Threads)
-  add_test(NAME ds4_store_test COMMAND ds4_store_test ${CMAKE_CURRENT_BINARY_DIR})
-  set_tests_properties(ds4_store_test PROPERTIES TIMEOUT 120)
+  if(NOT APPLE)   # (ds4_os.hpp reads with O_DIRECT and posix_fadvise: no Mac build of that engine)
+    add_executable(ds4_store_test tests/ds4_store_test.cpp)
+    target_include_directories(ds4_store_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ds4)
+    target_link_libraries(ds4_store_test PRIVATE maya_warnings Threads::Threads)
+    add_test(NAME ds4_store_test COMMAND ds4_store_test ${CMAKE_CURRENT_BINARY_DIR})
+    set_tests_properties(ds4_store_test PROPERTIES TIMEOUT 120)
+  endif()
 endif()
 
 if(MAYA_BUILD_TESTS)

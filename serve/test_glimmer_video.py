@@ -147,6 +147,7 @@ class PrepareVideosTest(unittest.TestCase):
                 glimmer.prepare_videos(self.svc(), ["data:video/mp4;base64,AAAA"])
         self.assertIn("videos need ffmpeg and ffprobe on this PC", str(cm.exception))
 
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg and ffprobe")
     def test_a_format_saguaro_does_not_read_is_refused(self):
         with self.assertRaises(ValueError) as cm:
             glimmer.prepare_videos(self.svc(), ["data:video/mp4;base64," +
