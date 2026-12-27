@@ -295,6 +295,7 @@ class ModelHostEngine:
             self.args += ["--root-token", str(root_token)]
         self.args = known_args(self.args, env)
         self.stop_ids = [int(s) for s in stop_ids]
+        self.picture_limits = dict(cfg.get("picture_limits") or {})   # (a family whose pictures the server resizes to a limit)
         self.log_path, self.env = log_path, env
         self.Died, self.Overflow = died, overflow
         self._tls = tls if tls is not None else threading.local()

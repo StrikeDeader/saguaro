@@ -38,7 +38,7 @@ const char* const kValued[] = {
     "--pool-affinity", "--vram-reserve-mib", "--vram-reserve-later-mib", "--vram-segment-mib", "--ple-io", "--ple-row-cache",
     "--ple-gguf", "--expert-cache", "--prefill", "--prefill-pipe", "--short-read", "--memory-limit-mib",
     "--resident-experts", "--resident-budget-gib", "--ssd-expert-cache-mib", "--ssd-expert-cache-headroom-mib", "--pcie-frac", "--pcie-mode",
-    "--spec-min-p", "--yarn-orig-ctx", "--rope-scaling", "--rope-scale", "--yarn-ext-factor", "--yarn-attn-factor", "--yarn-beta-fast",
+    "--settings-file", "--spec-min-p", "--yarn-orig-ctx", "--rope-scaling", "--rope-scale", "--yarn-ext-factor", "--yarn-attn-factor", "--yarn-beta-fast",
     "--yarn-beta-slow"};
 const char* const kFlags[] = {"--resident-cpu-experts", "--mmap-experts", "--spec-split", "--no-spec-split", "--vram-elastic"};
 const char* const kTierValued[] = {"--expert-profile-save", "--expert-profile-save-every", "--adapt-every", "--adapt-swaps", "--adapt-decay",
