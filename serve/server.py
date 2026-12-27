@@ -5775,7 +5775,7 @@ class Service:
         return self.delete_model(p.name, True)
 
     def model_listing(self) -> list:
-        return models.listing(self.models_root(), self.config_path)["models"]
+        return models.described(self.models_root(), self.config_path)   # (every request with a model name asks this)
 
     def expires_at(self):
         limit = self.idle_limit()

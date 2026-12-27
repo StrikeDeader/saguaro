@@ -1259,8 +1259,13 @@ def machine_gpus(backend: str = "cuda") -> list:
     return found
 
 
+def described(root: Path, running: str | None) -> list:
+    """The installed models alone: files only, no question to the GPU driver (it can hang while a card is busy)."""
+    return [describe(p, running) for p in config_paths(root)]
+
+
 def listing(root: Path, running: str | None) -> dict:
-    models = [describe(p, running) for p in config_paths(root)]
+    models = described(root, running)
     backend = next((m["backend"] for m in models if m["running"]), models[0]["backend"] if models else "cuda")
     gpus = machine_gpus(backend)
     seen = {g["index"] for g in gpus}

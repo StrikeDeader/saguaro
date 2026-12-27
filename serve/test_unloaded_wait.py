@@ -524,6 +524,16 @@ class UnloadedWait(unittest.TestCase):
         self.assertGreaterEqual(time.monotonic() - t0, 0.4)
         self.assertFalse(self.log.exists(), "nothing loaded while the card is held")
 
+    def test_a_request_s_model_name_asks_no_gpu_driver(self):
+        """(nvidia-smi stood still for over 30 s while other programs loaded: the request hung before its own wait)."""
+        from serve import models
+        path = Path(self.tmp.name) / "saguaro-qwen4-35b-a3b-ud-q4_k_xl.json"
+        path.write_text(json.dumps({"exe": "/i/build/qfn/saguaro-qfn", "model_name": "Q", "gpu": [0], "backend": "cuda",
+                                    "args": ["--native", "/m/q.gguf", "--max-context", "65536", "--kv", "int8", "--batch", "2"]}))
+        with mock.patch.object(models, "machine_gpus", side_effect=AssertionError("the GPU driver was asked")), \
+                mock.patch.object(models, "config_paths", lambda root: [path]):
+            self.assertEqual([m["file"] for m in self.svc.model_listing()], [path.name])
+
     def test_a_request_after_an_idle_unload_waits_too(self):
         # (the story as it happens: the model was loaded and the idle unload ended it - the card held, the next
         #  request waits; the driver's own release wait is not part of this)
