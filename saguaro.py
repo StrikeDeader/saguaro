@@ -16882,15 +16882,23 @@ def nemochonk_entry(geometry: str, pack_name: str) -> dict:
         fail(str(e), f"fill {NC.CATALOG.name}'s pins, or set up another model: {ME} --setup")
 
 
-def glimmer_entry(pack_name: str) -> dict:
+def glimmer_entry(pack_name: str, metal: bool = False) -> dict:
     """A pack as offer_download reads it (tools/glimmer/setup.py entry()): the model file + the DFlash-2 drafter,
     every file pinned by revision and sha256 - no mmproj (the model host serves no pictures in this release, text
-    only).  The gate holds a pack whose pins are not filled - the refusal names what to fill, from where (Q5)."""
+    only).  The gate holds a pack whose pins are not filled - the refusal names what to fill, from where (Q5).
+    `metal`: a Mac - the pack's mmproj is left out of the offer (PLAN-glimmer-mac-fixes-143 step 2: pictures are
+    refused on the Mac, so the setup downloads no picture file there), and download_gb is what the Mac fetches."""
     from tools.glimmer import setup as GL
     try:
-        return GL.entry(pack_name)
+        m = GL.entry(pack_name)
     except ValueError as e:
         fail(str(e), f"fill {GL.CATALOG.name}'s pins, or set up another model: {ME} --setup")
+    if metal:
+        for n in [e["name"] for e in GL.pack_files(pack_name) if e["role"] == "mmproj"]:
+            for d in (m["files"], m["sha256"], m["sources"], m["source_folders"]):
+                d.pop(n, None)
+        m["download_gb"] = sum(m["files"].values()) / 1e9
+    return m
 
 
 def choose_nemochonk_geometry(a, prev: dict) -> str:
@@ -17111,16 +17119,18 @@ def nemochonk_model_step(a, d: Path, geometry: str, pack_name: str) -> dict | No
             "mmproj": by.get(mmproj), "mtp": by.get(mtp)}
 
 
-def glimmer_model_step(a, d: Path, pack_name: str) -> dict | None:
+def glimmer_model_step(a, d: Path, pack_name: str, metal: bool = False) -> dict | None:
     """The pack's files in d - {"model", "drafter", "mmproj"} as paths (the mmproj: the default pack's -
-    gl-pictures-141 step 4; the other packs carry none) - or None when nothing was downloaded.  The files are
+    gl-pictures-141 step 4; the other packs carry none) - or None when nothing was downloaded.  `metal`: a Mac -
+    the mmproj is not offered and not downloaded (PLAN-glimmer-mac-fixes-143 step 2: pictures are refused there),
+    so the entry's mmproj comes back None.  The files are
     offered through the catalog's gate (pinned, resumable), each checked against its published sha256 (once,
     then remembered); the notice's two lines show at the download (Q16: the Usage Policy applies, not for users
     under 18) and the repo's LICENSE (Apache-2.0) and USAGE_POLICY.md install next to the model
     (glimmer_license_step)."""
     from tools.glimmer import setup as GL
     step(5, f"the model ({GLIMMER})")
-    m = glimmer_entry(pack_name)
+    m = glimmer_entry(pack_name, metal)
     files = [d / n for n in m["files"]]
     for line in GL.notice().splitlines():
         say("  " + line)
@@ -17353,12 +17363,12 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
     models_root = models_folder(a, inst)
     d = glimmer_dir(a, models_root, prev, pack_name)
     step(2, "your choices")                              # 2
-    m = glimmer_entry(pack_name)
+    m = glimmer_entry(pack_name, metal)
     has_mm = any(e["role"] == "mmproj" for e in GL.pack_files(pack_name))
     ok(f"model: {GLIMMER} ({m['download_gb']:.0f} GB) - {GL.pack(pack_name).get('shown') or pack_name}, the "
        f"published GGUF as offered with its DFlash-2 drafter"
        + (" and its mmproj - pictures and video" if has_mm and not metal
-          else " and its mmproj (pictures and video - not on the Mac yet)" if has_mm else "")
+          else " - the mmproj is not downloaded here: the Mac reads text only for now" if has_mm and metal else "")
        + f" ({m['license']}: LICENSE + USAGE_POLICY.md next to the model)")
     if metal:
         from families import glimmer as GLIMMERF
@@ -17401,7 +17411,7 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
     if metal:
         ok("pictures: not on the Mac yet")
 
-    got = glimmer_model_step(a, d, pack_name)            # 5
+    got = glimmer_model_step(a, d, pack_name, metal)     # 5
     if got is None:
         return None
     vision_exe = str(reader) if reader else None

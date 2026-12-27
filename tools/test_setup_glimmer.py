@@ -551,7 +551,7 @@ class TestMacSetup(unittest.TestCase):
                  patch.object(maya, "MODEL_HOST_EXE", exe), \
                  patch.object(maya, "glimmer_vision_reader", side_effect=AssertionError("no reader on a Mac")) \
                  as reader, \
-                 patch.object(maya, "glimmer_model_step", return_value=files), \
+                 patch.object(maya, "glimmer_model_step", return_value=files) as model_step, \
                  patch.object(maya, "write_config_glimmer", side_effect=write_cfg) as write, \
                  patch.object(maya, "setup_plan_check", side_effect=lambda a, p, *a2, **k: p), \
                  patch.object(maya, "ask", side_effect=lambda q, opts, default, yes:
@@ -562,7 +562,8 @@ class TestMacSetup(unittest.TestCase):
                 base.update(kw)
                 args = SimpleNamespace(**base)
                 path = maya.set_up_glimmer(args, prev or {})
-        return written, {"check": check, "build": build, "reader": reader, "write": write, "ask": ask}
+        return written, {"check": check, "build": build, "reader": reader, "write": write, "ask": ask,
+                         "model_step": model_step}
 
     def test_mac_16_32_64_gb(self):
         for ram, ctx in ((16.0, 32768), (32.0, 262144), (64.0, 262144)):
@@ -586,6 +587,14 @@ class TestMacSetup(unittest.TestCase):
         self.assertEqual((written[0]["max_context"], written[0]["parallel"]), (32768, 1))
         written, _ = self.run_mac(32.0, parallel=4)
         self.assertEqual(written[0]["parallel"], 1)
+
+    def test_mac_offers_no_mmproj_to_download(self):
+        # (PLAN-glimmer-mac-fixes-143 step 2: pictures are refused on the Mac, so the model step is told
+        #  metal - the entry it offers carries no mmproj, and the ~2 GB picture file is never downloaded there)
+        _, calls = self.run_mac(32.0)
+        self.assertTrue(calls["model_step"].call_args.args[3])
+        _, calls = self.run_mac(16.0)
+        self.assertTrue(calls["model_step"].call_args.args[3])
 
     def test_mac_update_keeps_the_config(self):
         written, _ = self.run_mac(32.0)
@@ -719,6 +728,22 @@ class TestSetupWiring(unittest.TestCase):
         self.assertEqual(sorted(m["files"]), sorted(e["name"] for e in GL.default_pack()))
         self.assertAlmostEqual(m["download_gb"], sum(e["size"] for e in GL.default_pack()) / 1e9, places=3)
         self.assertEqual(m["format"], "glimmer-gguf")
+
+    def test_the_mac_entry_leaves_the_mmproj_out(self):
+        # (PLAN-glimmer-mac-fixes-143 step 2: pictures are refused on the Mac, so the setup downloads no
+        #  picture file there - the Mac's offer is the model + the drafter and download_gb is what the Mac
+        #  fetches; a PC's offer still carries the pack's mmproj)
+        m = maya.glimmer_entry(GL.default_pack_name(), metal=True)
+        full = maya.glimmer_entry(GL.default_pack_name())
+        mm = [e["name"] for e in GL.default_pack() if e["role"] == "mmproj"]
+        self.assertEqual(len(mm), 1)
+        self.assertNotIn(mm[0], m["files"])
+        self.assertNotIn(mm[0], m["sha256"])
+        self.assertEqual(sorted(m["files"]),
+                         sorted(e["name"] for e in GL.default_pack() if e["role"] != "mmproj"))
+        self.assertAlmostEqual(m["download_gb"],
+                               sum(e["size"] for e in GL.default_pack() if e["role"] != "mmproj") / 1e9, places=3)
+        self.assertIn(mm[0], full["files"])
 
     def test_the_gate_holds_an_unpinned_pack(self):
         cat = unfilled()                                  # (the real catalog with the default pack's pins nulled)
