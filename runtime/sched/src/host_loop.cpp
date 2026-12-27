@@ -855,7 +855,8 @@ bool HostLoop::read_one(Row& r) {
     if (r.ckpt_at > pos && total - r.ckpt_at > store_.rewind()) n = std::min(n, r.ckpt_at - pos);
     if (n <= 0) return false;
     // (the decode's room past the prompt, clamped to the context: admission let the prompt in, so its read fits)
-    if (!store_.ensure_cells(*r.rec, std::min(pos + n + max_width_, store_.config().max_cells), err)) {
+    const int64_t room = m_.backs_whole_read() ? total : pos + n;
+    if (!store_.ensure_cells(*r.rec, std::min(room + max_width_, store_.config().max_cells), err)) {
         if (store_.short_of_memory()) return hold(r, err), false;
         fail(r, err, false);
         return true;
@@ -1532,6 +1533,9 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
     for (int i = 0; i < R; ++i) {
         Row& r = *live[(size_t) i];
         views[(size_t) i] = store_.view(*r.rec);
+        views[(size_t) i].turbo_drop = r.req.turbo_drop;
+        views[(size_t) i].turbo_skip = r.req.turbo_skip;
+        views[(size_t) i].turbo = r.req.turbo_drop != 0 || r.req.turbo_skip != 0;
         int32_t* row = tokens.data() + (size_t) i * (size_t) W;
         row[0] = r.pending;
         for (int c = 1; c < W; ++c)

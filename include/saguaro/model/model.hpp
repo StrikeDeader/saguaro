@@ -289,6 +289,9 @@ struct SeqView {
     // The family's own note about the per-cell parts as they are now (0: a new conversation); the store keeps it with
     // them through parks and saves, and restoring a checkpoint does not set it back. QFN: the RoPE level of its keys.
     int32_t* mark = nullptr;
+    // The chat's Turbo on a decode row (Caps::turbo names what the family has; all off: exact, and every read is).
+    int turbo_drop = 0;   // the experts left out of each token's choice, the least wanted first (0: none)
+    int turbo_skip = 0;   // leave out what is slow to reach: 1 what only the drive holds, 2 what no card holds
 };
 
 // One picture's rows for a read (the host's picture step, host-pictures-141 step 1: the request's IMG1
@@ -551,6 +554,9 @@ public:
     virtual void quiet() {}
     // The prompt tokens a prefill() call takes best, once bound (0: the host's default).
     virtual int read_chunk() const { return 0; }
+    // The store holds room for a prompt's whole length from its first chunk on (a family that borrows memory for its
+    // read's buffers would lay them out again at every growth).
+    virtual bool backs_whole_read() const { return false; }
     // The host's stop flag (a service stop, or the cancel of the chat whose read runs): handed over once, before the first call. A family whose prefill
     // works in pieces checks it between pieces and ends early with Status::stopped and `done` tokens written;
     // one-piece families ignore it and end at the call's end, as before.
