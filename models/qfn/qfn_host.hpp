@@ -14,13 +14,10 @@ namespace saguaro::model::qfn {
 class HostEngine {
 public:
     virtual ~HostEngine() = default;
-    // The whole load (QfnEngine::load over `args`, args[0] the program) and the verify window's init.
-    virtual bool load(const std::vector<std::string>& args, std::string& err) = 0;
+    // The whole load (QfnEngine::load over `args`, args[0] the program) and the windows' init, for `chats` at once.
+    virtual bool load(const std::vector<std::string>& args, int chats, std::string& err) = 0;
     virtual int64_t vocab() const = 0;
-    virtual int max_window() const = 0;                 // the most tokens one window() takes
-    virtual bool reset(std::string& err) = 0;           // the session back to an empty conversation
-    // Tokens [0, n) at pos0.. through one verify window, all of them kept.
-    virtual bool window(const int32_t* tokens, int n, int64_t pos0, std::string& err) = 0;
+    virtual int max_window() const = 0;                 // the most tokens one row_window() takes
     // The conversations' memory: once after load(), `parts` as ModelSpec::state, `seats` conversations at work at once.
     virtual bool bind_state(std::span<const StatePart> parts, int seats, std::string& err) {
         (void) parts, (void) seats, (void) err;
@@ -35,8 +32,17 @@ public:
     // ... and after it moved the state on: where it stands, the tokens before that (the last two count).
     virtual void stand(const RowState& row, int64_t pos, std::span<const int32_t> tail) { (void) row, (void) pos, (void) tail; }
     virtual void busy(const RowState& row, bool on) { (void) row, (void) on; }
-    // Row t's logits of the last window, vocab() floats into `dst`, complete on return.
-    virtual bool logits(int t, float* dst, bool on_device, std::string& err) = 0;
+    // One conversation's `n` tokens from `pos` on through the windows, all kept; the last one's logits (vocab() floats,
+    // complete on return) into `dst` when set.  Between hold() and stand().
+    virtual bool row_window(const RowState& row, const int32_t* tokens, int n, int64_t pos, float* dst, bool on_device, std::string& err) = 0;
+    // The batched step, as model.hpp's calls of the same names (qfn_step.hpp): it holds and moves on its rows itself.
+    virtual int lanes() const { return 1; }
+    virtual bool reserve(const StepShape& largest, std::string& err) { (void) largest, (void) err; return true; }
+    virtual bool begin(int lane, const Step& step, StepOut& out, std::string& err) = 0;
+    virtual bool landed(int lane) { (void) lane; return true; }
+    virtual bool finish(int lane, std::string& err) { (void) lane, (void) err; return true; }
+    virtual bool keep(int lane, std::span<const int> cells, std::string& err) = 0;
+    virtual bool settle(uint64_t conv, std::string& err) { (void) conv, (void) err; return true; }
 };
 
 using HostEngineFactory = std::unique_ptr<HostEngine> (*)();
@@ -48,7 +54,8 @@ bool host_switch_on();
 // SAGUARO_QFN_HOST_EXPERTS=1: the experts the card does not hold follow the routing (qfn_tier.hpp).  Off by default.
 bool host_experts_on();
 
-inline constexpr int kHostWindow = 4;                   // the widest window the host seat asks for
+inline constexpr int kHostWindow = 4;                   // --spec: what the load counts for the windows
+inline constexpr int kWindowRows = 8;                   // the most tokens a batch window holds (strata::kernels::kVerifyMaxT)
 
 // The engine's arguments for one greedy chat, from the model config the engine is served with today
 // (SAGUARO_QFN_HOST_CONFIG: its "args" hold the pack folder and the expert profile, which a GGUF path does not give).

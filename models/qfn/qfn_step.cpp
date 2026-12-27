@@ -106,6 +106,8 @@ bool StepPipe::begin(int lane, const Step& step, StepOut& out, std::string& err)
             return false;
         }
         s_.state->busy(x.state, true);
+        for (strata::core::SessionState* u : x.state.stages) u->turbo_drop = v.turbo_drop, u->turbo_skip = v.turbo_skip;
+        x.view = v;
         x.pos = v.pos;
         x.tok = step.tokens.data() + (size_t) r * (size_t) W;
         graphs_of(x.state, v.conv);
@@ -156,6 +158,7 @@ bool StepPipe::row_window(const RowState& row, const int32_t* tokens, int n, int
     (void) drain();   // (a failure there is its lanes')
     if (quiet_launch && !quiet_launch(err)) return false;
     graphs_of(row, 0);
+    for (strata::core::SessionState* u : row.stages) u->turbo_drop = u->turbo_skip = 0;   // (a read is exact)
     int rows[kRows];
     int64_t at[kRows];
     for (int t = 0; t < n; ++t) rows[t] = row.seat, at[t] = pos + t;
@@ -357,6 +360,7 @@ bool StepPipe::keep(int lane, std::span<const int> cells, std::string& err) {
         const int n = std::clamp(cells[r], 1, l.width);
         s_.stand(x.state, x.pos + n, std::span<const int32_t>(x.tok, (size_t) n));
         if (l.width > 1) seats_[(size_t) x.state.seat].hbase = x.hbase;
+        if (kept) kept(x.view, x.state.seat, std::span<const int32_t>(x.tok, (size_t) n));
         s_.state->busy(x.state, false);
     }
     l.open = false;

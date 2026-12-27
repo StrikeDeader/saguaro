@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -85,37 +86,71 @@ static void write_pack(const std::filesystem::path& p) {
 struct Fake final : q::HostEngine {
     struct Log {
         std::vector<std::string> args;
-        std::vector<int32_t> fed;
-        std::vector<int> widths;
-        int resets = 0;
+        std::map<uint64_t, std::vector<int32_t>> fed;   // a conversation's tokens
+        std::vector<int> widths, kept;
+        std::vector<uint64_t> settled;
+        int chats = 0, seats = 0, lanes = 1;
         bool fail_load = false, fail_window = false;
         int64_t vocab = kVocab;
     };
     static Log log;
-    int32_t last[4] = {};
-    int64_t at = 0;
-    bool load(const std::vector<std::string>& a, std::string& err) override {
+    uint64_t held = 0;
+    sm::Step const* step = nullptr;
+    std::vector<uint64_t> step_convs;
+    std::vector<int32_t> step_tokens;
+    int step_width = 1;
+    static void put(float* dst, int32_t tok, int64_t at) {   // the next token's logit: the count of tokens before it
+        for (int i = 0; i < kVocab; ++i) dst[i] = 0;
+        dst[(tok + 1) % kVocab] = (float) (at + 1);
+    }
+    bool load(const std::vector<std::string>& a, int chats, std::string& err) override {
         log.args = a;
+        log.chats = chats;
         if (log.fail_load) err = "no room";
         return !log.fail_load;
     }
     int64_t vocab() const override { return log.vocab; }
     int max_window() const override { return 4; }
-    bool reset(std::string&) override { ++log.resets; log.fed.clear(); return true; }
-    bool window(const int32_t* t, int n, int64_t pos0, std::string& err) override {
-        if (log.fail_window) { err = "pool"; return false; }
-        check(pos0 == (int64_t) log.fed.size(), "a window starts at the session's length");
-        for (int i = 0; i < n; ++i) { last[i] = t[i]; log.fed.push_back(t[i]); }
-        log.widths.push_back(n);
-        at = pos0;
+    int lanes() const override { return log.lanes; }
+    bool bind_state(std::span<const sm::StatePart>, int seats, std::string&) override { log.seats = seats; return true; }
+    bool hold(const sm::SeqView& row, int64_t, int64_t, q::RowState&, std::string& err) override {
+        if (row.pos == 0) log.fed[row.conv].clear();
+        if ((int64_t) log.fed[row.conv].size() != row.pos) { err = "asks for position " + std::to_string(row.pos); return false; }
+        held = row.conv;
         return true;
     }
-    bool logits(int t, float* dst, bool on_device, std::string&) override {
+    bool row_window(const q::RowState&, const int32_t* t, int n, int64_t pos, float* dst, bool on_device, std::string& err) override {
         check(!on_device, "a host window is asked for as one");
-        for (int i = 0; i < kVocab; ++i) dst[i] = 0;
-        dst[(last[t] + 1) % kVocab] = (float) (at + t + 1);
+        if (log.fail_window) { err = "pool"; return false; }
+        auto& f = log.fed[held];
+        check(pos == (int64_t) f.size(), "a window starts at the conversation's length");
+        f.insert(f.end(), t, t + n);
+        log.widths.push_back(n);
+        if (dst) put(dst, t[n - 1], pos + n - 1);
         return true;
     }
+    bool begin(int, const sm::Step& s, sm::StepOut& out, std::string& err) override {
+        if (log.fail_window) { err = "pool"; return false; }
+        step_convs.clear();
+        step_tokens.assign(s.tokens.begin(), s.tokens.end());
+        step_width = s.shape.width;
+        for (size_t r = 0; r < s.rows.size(); ++r) {
+            q::RowState st;
+            if (!hold(s.rows[r], 0, 0, st, err)) return false;
+            step_convs.push_back(s.rows[r].conv);
+            for (int c = 0; c < step_width; ++c)
+                put(const_cast<float*>(out.logits.rows) + (r * (size_t) step_width + (size_t) c) * kVocab, s.tokens[r * (size_t) step_width + (size_t) c],
+                    s.rows[r].pos + c);
+        }
+        return true;
+    }
+    bool keep(int, std::span<const int> cells, std::string&) override {
+        log.kept.assign(cells.begin(), cells.end());
+        for (size_t r = 0; r < step_convs.size(); ++r)
+            for (int c = 0; c < cells[r]; ++c) log.fed[step_convs[r]].push_back(step_tokens[r * (size_t) step_width + (size_t) c]);
+        return true;
+    }
+    bool settle(uint64_t conv, std::string&) override { log.settled.push_back(conv); return true; }
 };
 Fake::Log Fake::log;
 static std::unique_ptr<q::HostEngine> make_fake() { return std::make_unique<Fake>(); }
@@ -181,7 +216,7 @@ int main() {
         sm::ModelConfig bad = cfg;
         bad.pack = (dir / "none.gguf").string();
         check(has(bind_error(bad), "none.gguf"), "a pack that will not read is named");
-        check(has(bind_error(cfg), "SAGUARO_QFN_HOST=1 turns on"), "off by default");
+        check(has(bind_error(cfg), "SAGUARO_QFN_HOST=1 turns it on"), "off by default");
         auto m = q::make_model(cfg);
         check(has(decode(*m, 1, 0, 1).message, "not bound"), "decode before bind");
         set_env("SAGUARO_QFN_HOST", "1");
@@ -200,7 +235,7 @@ int main() {
         }
         two = cfg;
         two.parallel = 2;
-        check(has(bind_error(two), "one chat"), "two chats");
+        check(q::make_model(two)->bind({}).ok && Fake::log.chats == 2 && Fake::log.seats == 3, "two chats, and a seat for a read");
         write_conf("\"--pack\", \"/p\", \"--native\", \"/x/tiny.gguf\"");
         check(has(bind_error(cfg), "--expert-profile"), "a config without the profile");
         write_conf("\"--pack\", \"/p\", \"--native\", \"/x/other.gguf\", \"--expert-profile\", \"/e\"");
@@ -231,7 +266,7 @@ int main() {
         for (const auto& p : s.state) one += p.fixed_bytes + p.bytes_per_cell * 1024;
         for (const auto& p : t.state) {
             both += p.fixed_bytes + p.bytes_per_cell * 1024;
-            check(p.dev == (p.name == "mtp_kv" || p.layers.begin == 3 ? 1 : 0), "part " + p.name + "'s card");
+            if (p.tiers != sm::Tier::host) check(p.dev == (p.layers.begin >= 3 ? 1 : 0), "part " + p.name + "'s card");
         }
         check(one == both, "the split parts are the whole ones");
         check(q::make_model(two)->bind({}).ok, "a split binds");
@@ -248,10 +283,12 @@ int main() {
     // the arguments: the config's model options, none of the serve loop's, the host's parts beside the reserve
     const std::vector<std::string>& a = Fake::log.args;
     uint64_t state = 0;
-    for (const auto& p : s.state) state += p.fixed_bytes + p.bytes_per_cell * 1024;
+    for (const auto& p : s.state)
+        if (p.tiers != sm::Tier::host) state += p.fixed_bytes + p.bytes_per_cell * 1024;
     check(value_of(a, "--pack") == "/p" && value_of(a, "--native") == pack.string() && value_of(a, "--expert-profile") == "/prof.bin" &&
               value_of(a, "--max-context") == "1024" && value_of(a, "--mtp") == "(none)", "the engine's arguments");
-    check(value_of(a, "--vram-reserve-mib") == std::to_string(100 + ((state + 0xfffff) >> 20)), "the host's state parts are kept free");
+    check(value_of(a, "--vram-reserve-mib") == std::to_string(100 + 160 + 16 * 4 + ((state + 0xfffff) >> 20)),
+          "the host's state parts and the step's room are kept free");
     for (const std::string& x : a) check(x != "--serve", "no serve loop");
 
     // a prompt of 9 through windows of 4, then greedy steps
@@ -263,7 +300,7 @@ int main() {
     v.pos = 5;
     ctx.logits = &w;
     check(m->prefill(v, std::span<const int32_t>(prompt).subspan(5), ctx).ok, "the last chunk");
-    check(Fake::log.fed == prompt && Fake::log.widths == std::vector<int>({4, 1, 4}), "every token once, in order");
+    check(Fake::log.fed[7] == prompt && Fake::log.widths == std::vector<int>({4, 1, 4}), "every token once, in order");
     check(row[4] == 9.0f, "the logits are the prompt's last token's");
     int32_t tok = 4;
     for (int i = 0; i < 3; ++i) {
@@ -274,25 +311,33 @@ int main() {
 
     // who may go on
     check(has(decode(*m, 7, 5, 1).message, "asks for position 5"), "a step back is refused");
-    check(has(decode(*m, 8, 12, 1).message, "conversation 8"), "another conversation is refused");
-    check(decode(*m, 7, 12, tok).ok, "a refusal leaves the held conversation as it was");
-    const int resets = Fake::log.resets;
-    check(decode(*m, 8, 0, 1).ok && Fake::log.resets == resets + 1 && Fake::log.fed.size() == 1, "a new conversation starts from nothing");
-    check(!decode(*m, 7, 13, 1).ok, "the one it replaced is gone");
+    check(decode(*m, 7, 12, tok).ok, "a refusal leaves the conversation as it was");
+    check(decode(*m, 8, 0, 1).ok && Fake::log.fed[8].size() == 1 && decode(*m, 7, 13, 1).ok, "a new conversation beside it");
+
+    // two chats with a draft each: both rows' logits, and each keeps what it is told
     {
-        const sm::SeqView two[2] = {};
-        const int32_t t2[2] = {1, 1};
+        std::vector<float> rows2(4 * kVocab);
+        sm::SeqView two[2];
+        two[0].conv = 7, two[0].pos = 14, two[1].conv = 8, two[1].pos = 1;
+        const int32_t t2[4] = {1, 2, 3, 4};
         sm::StepOut out;
         out.logits = w;
-        check(has(m->decode(sm::Step{two, t2, {2, 1}, {}, handles}, out).message, "one chat"), "two rows are refused");
-        check(has(m->decode(sm::Step{{two, 1}, t2, {1, 2}, {}, handles}, out).message, "one token"), "a draft is refused");
+        out.logits.rows = rows2.data();
+        out.logits.n_rows = 2;
+        out.logits.width = 2;
+        check(m->reserve({2, 2}).ok && m->begin(0, sm::Step{two, t2, {2, 2}, {}, handles}, out).ok && m->landed(0) && m->finish(0).ok, "a drafted step");
+        check(rows2[(size_t) kVocab + 3] == 16.0f && rows2[3 * (size_t) kVocab + 5] == 3.0f, "every cell's logits");
+        const int cells[2] = {1, 2};
+        check(m->keep(0, cells).ok && Fake::log.kept == std::vector<int>({1, 2}) && Fake::log.fed[7].size() == 15 && Fake::log.fed[8].size() == 3,
+              "each row keeps its own");
+        m->settle(8);
+        check(Fake::log.settled == std::vector<uint64_t>({8}), "settled by name");
     }
 
-    // a window that fails leaves nothing to go on from
+    // a window that fails is the step's error
     Fake::log.fail_window = true;
-    check(has(decode(*m, 8, 1, 1).message, "pool"), "the window's error reaches the Status");
+    check(has(decode(*m, 8, 3, 1).message, "pool"), "the window's error reaches the Status");
     Fake::log.fail_window = false;
-    check(has(decode(*m, 8, 1, 1).message, "holds none"), "nothing goes on after it");
 
     // the stop flag: between windows, with what was read
     std::atomic<bool> stop{true};
@@ -300,7 +345,7 @@ int main() {
     v.conv = 9;
     v.pos = 0;
     const sm::Status st = m->prefill(v, prompt, ctx);
-    check(st.ok && st.stopped && st.done == 4 && Fake::log.fed.size() == 4, "a stopped read keeps its first window");
+    check(st.ok && st.stopped && st.done == 4 && Fake::log.fed[9].size() == 4, "a stopped read keeps its first window");
 
     m.reset();
     std::error_code ec;

@@ -72,6 +72,9 @@ public:
     // `ran` after each, `quiet` when the last one has ended.  `step_begins`: at the start of every step (a read's loan).
     std::function<bool(std::string&)> quiet_launch, step_begins;
     std::function<void()> ran, quiet;
+    // A step's row keeps `tokens`, from cell row.pos on; its residuals() stand (the drafter's catch-up).
+    std::function<void(const SeqView& row, int seat, std::span<const int32_t> tokens)> kept;
+    cudaStream_t copies() const { return copy_; }      // what residuals() are written on
 
 private:
     static constexpr int kRows = strata::kernels::kVerifyMaxT;
@@ -86,6 +89,7 @@ private:
     };
     struct LaneRow {
         RowState state;
+        SeqView view;
         int64_t pos = 0;
         int hbase = 0;
         const int32_t* tok = nullptr;

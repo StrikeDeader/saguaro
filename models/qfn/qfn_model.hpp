@@ -36,8 +36,15 @@ public:
     saguaro::model::Status bind(const saguaro::model::Model::BindInput& in) override;
     saguaro::model::Status prefill(const saguaro::model::SeqView& row, std::span<const int32_t> chunk,
                                    saguaro::model::ReadCtx& ctx) override;
-    // One row, one token.
+    // The batched step (qfn_step.hpp): begin() to keep(), a lane a stage; decode() is all of it for a step without drafts.
     saguaro::model::Status decode(const saguaro::model::Step& step, saguaro::model::StepOut& out) override;
+    int lanes() const override;
+    saguaro::model::Status reserve(const saguaro::model::StepShape& largest) override;
+    saguaro::model::Status begin(int lane, const saguaro::model::Step& step, saguaro::model::StepOut& out) override;
+    bool landed(int lane) override;
+    saguaro::model::Status finish(int lane) override;
+    saguaro::model::Status keep(int lane, std::span<const int> cells) override;
+    void settle(uint64_t conv) override;
     void set_stop_flag(const std::atomic<bool>* flag) override;
 
     // The family's declaration (the geometry the pack gave; qfn_spec.hpp).

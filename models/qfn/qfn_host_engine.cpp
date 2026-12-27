@@ -1,25 +1,27 @@
-// models/qfn/qfn_host_engine.cpp - HostEngine over the engine's own load and its verify window (CudaStep): one chat,
-// one card or a layer split (qfn_split.hpp), no draft.  What the serve loop does around a window and this does not: the adaptive expert tier, the
-// elastic K/V, the prompt pipe, drafting, the batch slots.
+// models/qfn/qfn_host_engine.cpp - HostEngine over the engine's own load: the conversations' seats
+// (qfn_state.hpp), the batch windows over one card or a layer split (qfn_step.hpp, qfn_split.hpp), the adaptive expert
+// tier around them (qfn_tier.hpp).
 #include "qfn_host_engine.hpp"
 
 #include "qfn_engine.hpp"
 #include "qfn_tier.hpp"
 #include "qfn_split.hpp"
+#include "qfn_step.hpp"
 
 #include "../../engines/qfn/src/conv/yarn.hpp"
 
 #include "saguaro_qfn/core/capture_lock.hpp"
 #include "saguaro_qfn/core/on_device.hpp"
 #include "saguaro_qfn/core/session.hpp"
-#include "saguaro_qfn/core/step_cuda.hpp"
 #include "saguaro_qfn/core/verify.hpp"
+#include "saguaro_qfn/program/batch_read.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 
 namespace saguaro::model::qfn {
@@ -28,7 +30,7 @@ namespace {
 
 class Engine final : public HostEngine {
 public:
-    bool load(const std::vector<std::string>& args, std::string& err) override {
+    bool load(const std::vector<std::string>& args, int chats, std::string& err) override {
         args_ = args;   // the load may keep pointers into argv
         for (std::string& a : args_) argv_.push_back(a.data());
         argv_.push_back(nullptr);
@@ -48,21 +50,15 @@ public:
         vh.blob = st.thits->blob;
         vh.slot_off = st.xcache->slot_offsets();
         vh.n_slots = st.xcache->slots();
+        chats_ = std::max(1, chats);
         if (!st.stages.empty() && !split_windows(err)) return false;
-        strata::core::CudaStep::Bind b;
-        b.ver = &ver_;
-        b.wt = &*st.wt;
-        b.g = &*st.g;
-        b.hits = &vh;
-        b.head = st.native_head->loaded() ? &*st.native_head : nullptr;
-        b.pool = st.stages.empty() ? &drive_pool_multi : &drive_pool_split;
-        b.pool_user = st.stages.empty() ? (void*) &*st.drive : (void*) &split_;
-        step_.bind(b);
-        const bool ok = step_.window_init(nullptr, *st.g, *st.ss, kHostWindow, st.options->max_context, &vocab_, err);
-        b.hits = nullptr;   // (read by the init alone)
-        step_.bind(b);
-        if (!ok) return false;
-        strata::kernels::SamplerParams greedy;
+        {
+            const strata::core::OnDevice on(st.primary_device);
+            ver_.set_batch_graph_limit(graph_layouts());
+            if (!ver_.init(*st.wt, *st.g, *st.ss, vh, st.native_head->loaded() ? &*st.native_head : nullptr, kWindowRows, err)) return false;
+        }
+        vocab_ = ver_.vocab();
+        strata::kernels::SamplerParams greedy;   // (the host samples)
         greedy.greedy = true;
         ver_.set_sampling(greedy);
         const strata::config::Options& o = *st.options;
@@ -84,7 +80,8 @@ public:
                          (long long) st.host_res.size(), st.srcp == &*st.arena_src ? "in RAM" : "in the model file",
                          o.adapt_every, o.adapt_swaps, o.pcie_frac_auto ? "automatic" : "fixed");
         }
-        return reset(err);
+        stage_serve();
+        return true;
     }
 
     bool bind_state(std::span<const StatePart> parts, int seats, std::string& err) override {
@@ -95,7 +92,42 @@ public:
         for (size_t i = 0; i < st.stages.size(); ++i)
             stages.push_back({st.stages[i]->dev, st.split_at[i], i + 1 < st.stages.size() ? st.split_at[i + 1] : st.g->n_layers,
                               &st.stages[i]->ss});
-        return seats_.init(*st.g, stages, parts, seats, st.options->max_context, err);
+        if (!seats_.init(*st.g, stages, parts, seats, st.options->max_context, err)) return false;
+        StepPipe::Setup s;
+        for (size_t i = 0; i <= st.stages.size(); ++i) s.stages.push_back(&stage_ver(i));
+        s.state = &seats_;
+        s.hold = [this](const SeqView& row, int64_t end, RowState& out, std::string& e) { return hold(row, end, 0, out, e); };
+        s.stand = [this](const RowState& row, int64_t pos, std::span<const int32_t> tail) { stand(row, pos, tail); };
+        s.drive = &*st.drive;
+        s.split = st.stages.empty() ? nullptr : &split_;
+        s.serving = &serving_;
+        s.vocab = vocab_;
+        s.residual = (int64_t) st.g->hc * st.g->n_embd;
+        s.handoff_rows = handoff_rows();
+        s.chats = chats_;
+        if (!pipe_.init(s, err)) return false;
+        if (tier_) {   // (as the pump: a round is chosen while no window runs, not where the stages serve themselves)
+            pipe_.quiet_launch = [this](std::string& e) { return tier_->before_window(e); };
+            pipe_.ran = [this] { tier_->window_ran(); };
+            if (serving_.sv.empty()) pipe_.quiet = [this] { tier_->round(); };
+        }
+        return true;
+    }
+
+    int lanes() const override { return pipe_.lanes(); }
+    bool reserve(const StepShape& largest, std::string& err) override { return pipe_.reserve(largest, err); }
+    bool begin(int lane, const Step& step, StepOut& out, std::string& err) override { return pipe_.begin(lane, step, out, err); }
+    bool landed(int lane) override { return pipe_.landed(lane); }
+    bool finish(int lane, std::string& err) override { return pipe_.finish(lane, err); }
+    bool keep(int lane, std::span<const int> cells, std::string& err) override { return pipe_.keep(lane, cells, err); }
+    bool settle(uint64_t conv, std::string& err) override { return pipe_.settle(conv, err); }
+    bool row_window(const RowState& row, const int32_t* tokens, int n, int64_t pos, float* dst, bool on_device, std::string& err) override {
+        return pipe_.row_window(row, tokens, n, pos, dst, on_device, err);
+    }
+    // Every window under way on every stage has landed; the lanes keep their results.  (A failed one is its step's to tell.)
+    bool land_steps(std::string&) {
+        (void) pipe_.drain();
+        return true;
     }
 
     bool hold(const SeqView& row, int64_t end, int64_t total, RowState& out, std::string& err) override {
@@ -118,6 +150,7 @@ public:
             const std::vector<strata::core::SessionState*> sx(out.stages.begin(), out.stages.end());
             const strata::core::QsaState* draft = draft_kv ? draft_kv(row, out) : nullptr;
             const std::string who = "conversation " + std::to_string(row.conv);
+            (void) pipe_.drain();   // (the move waits for the cards; a window may need this thread)
             if (!strata::conv::yarn_move(ys, sx, draft, row.pos, nullptr, who.c_str(), err)) return false;
             kv = 1;
             seats_.set_level(out, 1);
@@ -148,43 +181,7 @@ public:
     std::function<const strata::core::QsaState*(const SeqView&, const RowState&)> draft_kv;
 
     int64_t vocab() const override { return vocab_; }
-    int max_window() const override { return kHostWindow; }
-
-    bool reset(std::string& err) override {
-        LoadState& st = engine_.state();
-        strata::core::session_zero(*st.ss, *st.g, nullptr, nullptr);
-        bool ok = strata::core::device_sync() == cudaSuccess;
-        for (auto& s : st.stages) {
-            const strata::core::OnDevice on(s->dev);
-            strata::core::session_zero(s->ss, *st.g, nullptr, nullptr);
-            ok = strata::core::device_sync() == cudaSuccess && ok;
-        }
-        return ok || fail(err, "the session could not be cleared");
-    }
-
-    bool window(const int32_t* tokens, int n, int64_t pos0, std::string& err) override {
-        strata::core::ExpertDispatch& d = engine_.state().drive->d;
-        d.layers = 0;
-        d.experts = 0;
-        d.failed = false;
-        int32_t picks[kHostWindow] = {};
-        if (tier_ && !tier_->before_window(err)) return false;
-        // (head false: the logits are in the window either way, the host samples)
-        if (!step_.window_run(nullptr, n, tokens, pos0, false, picks, err)) return false;
-        if (d.failed) return fail(err, d.fail != nullptr ? d.fail : "the expert pool failed");
-        if (tier_) tier_->window_ran();
-        if (ver_.nonfinite_row() >= 0) return fail(err, "non-finite logits (#879)");
-        if (tier_) tier_->round();
-        return step_.window_commit(nullptr, n, err);
-    }
-
-    bool logits(int t, float* dst, bool on_device, std::string& err) override {
-        if (!on_device) return step_.window_copy_logits(nullptr, t, dst) || fail(err, "the logits could not be copied");
-        const float* src = ver_.device_logits(t);
-        return (src != nullptr && cudaMemcpy(dst, src, (size_t) vocab_ * sizeof(float), cudaMemcpyDeviceToDevice) == cudaSuccess &&
-                cudaStreamSynchronize(nullptr) == cudaSuccess) ||   // (a card-to-card copy returns before it lands)
-               fail(err, "the logits could not be copied on the card");
-    }
+    int max_window() const override { return kWindowRows; }
 
     ~Engine() override {
         if (tier_) tier_->save_profile("exit");
@@ -200,7 +197,7 @@ private:
         std::vector<int> dev(1, st.primary_device);
         for (const auto& s : st.stages) dev.push_back(s->dev);
         const char* p2p = std::getenv("SAGUARO_P2P_HANDOFF");
-        const size_t bytes = (size_t) strata::kernels::kVerifyMaxT * (size_t) strata::core::Verifier::handoff_floats(*st.g) * sizeof(float);
+        const size_t bytes = (size_t) handoff_rows() * (size_t) strata::core::Verifier::handoff_floats(*st.g) * sizeof(float);
         if (!split_handoffs(dev, bytes, p2p != nullptr && std::atoi(p2p) != 0, false, handoffs_))
             return fail(err, "the layer split's hand-off could not be allocated");
         split_.base = &*st.drive;
@@ -210,17 +207,59 @@ private:
             const bool last = i + 1 == n;
             stage_ver(i).set_stage(i == 0 ? 0 : st.split_at[(size_t) i - 1], last ? -1 : st.split_at[(size_t) i],
                                    i == 0 ? nullptr : hand[(size_t) i - 1], last ? nullptr : hand[(size_t) i]);
+            stage_ver(i).set_handoff_rows(handoff_rows());
             split_.end[i] = last ? st.g->n_layers : st.split_at[(size_t) i];
         }
         split_.cache_base[0] = st.drive->d.cache_base;
         split_.cache_slot_off[0] = st.drive->d.cache_slot_off;
         split_.pcie_num[0] = pcie_num_of(st.options->pcie_frac);
         for (int i = 1; i < n; ++i)
-            if (!split_stage_init(i, *st.stages[(size_t) i - 1], *st.g, st.host_res, st.thits->blob, st.remote_opt.get(), false, 0,
-                                  kHostWindow, split_, err))
+            if (!split_stage_init(i, *st.stages[(size_t) i - 1], *st.g, st.host_res, st.thits->blob, st.remote_opt.get(), true, graph_layouts(),
+                                  kWindowRows, split_, err))
                 return false;
         for (int i = 0; i + 1 < n; ++i) stage_ver(i).set_next(&stage_ver(i + 1), &split_);
         return true;
+    }
+
+    // Every window a lane can have under way has hand-off rows of its own, and row_window()'s.
+    int handoff_rows() const { return ((int) (engine_.state().stages.size() + 1) * chats_ + 1) * kWindowRows; }
+    // SAGUARO_BATCH_GRAPH_LAYOUTS (default 24; 0: no bound): the row layouts whose graph pairs a stage keeps (LRU)
+    static size_t graph_layouts() {
+        const char* v = std::getenv("SAGUARO_BATCH_GRAPH_LAYOUTS");
+        return v != nullptr ? (size_t) std::max(0, std::atoi(v)) : 24;
+    }
+
+    // SAGUARO_STAGE_SERVE, where main() turns it on: a thread a stage serves its windows' doorbells.
+    void stage_serve() {
+        LoadState& st = engine_.state();
+        const strata::config::Options& o = *st.options;
+        const char* env = std::getenv("SAGUARO_STAGE_SERVE");
+        const bool split_only = env != nullptr && std::strcmp(env, "split") == 0;
+        if (env == nullptr || st.stages.empty() || (!split_only && std::atoi(env) == 0)) return;
+        Drive& drive = *st.drive;
+        strata::program::ConcurrentReadSetup cs;   // the doorbells of several stages at once: a concurrent read's limits
+        cs.fs_slots = drive.d.fs != nullptr;
+        cs.pcie_dma = o.pcie_mode == "dma";
+        cs.helper_caches = drive.d.remote_count > 0 || st.remote_opt != nullptr;
+        cs.staged_source = st.srcp == &*st.src && st.src->stages_blobs();
+        cs.other_source = st.srcp != &*st.src && st.srcp != &*st.arena_src;
+        const char* off = strata::program::concurrent_read_off(cs);
+#if !defined(__linux__)
+        off = "this OS (the NUMA placement reads Linux's sysfs)";
+#endif
+        if (off == nullptr && drive.d.lookahead != nullptr) off = "the routing-aware prefetch (SAGUARO_LOOKAHEAD=0)";
+        if (off == nullptr && drive.d.peer != nullptr) off = "a peer device";
+        if (off == nullptr && o.no_pool) off = "--no-pool";
+        if (off != nullptr) {
+            std::fprintf(stderr, "[host] SAGUARO_STAGE_SERVE is off beside %s\n", off);
+            return;
+        }
+        StageServeInput si;
+        si.n = (int) st.stages.size() + 1;
+        si.split_only = split_only;
+        si.ver = [this](int k, int) -> strata::core::Verifier& { return stage_ver((size_t) k); };
+        si.split[0] = &split_;
+        start_stage_serving(serving_, si, o, st.g->n_expert, *st.pool);
     }
 
     static bool fail(std::string& err, const std::string& why) {
@@ -234,10 +273,12 @@ private:
     strata::core::Verifier ver_;     // the first stage's; a later one's is GpuStage::ver
     SplitDrive split_;
     SplitHandoffs handoffs_;
-    strata::core::CudaStep step_;
     StateBinding seats_;
     bool long_rows_ = false;           // the YaRN rows hold memory
     std::unique_ptr<TierLoop> tier_;   // after the window it reads
+    StageServing serving_;             // its threads end before what they serve goes
+    StepPipe pipe_;
+    int chats_ = 1;
     int64_t vocab_ = 0;
 };
 
