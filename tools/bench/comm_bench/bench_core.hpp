@@ -173,7 +173,8 @@ struct FakeBackend final : Backend {
     void event_destroy(void* e) override { delete static_cast<double*>(e); }
     void event_record(void* e, void*) override { *static_cast<double*>(e) = wall_ms(); }
     int event_ms(void* e0, void* e1, double* ms) override {
-        *ms = *static_cast<double*>(e1) - *static_cast<double*>(e0);
+        // (a no-op copy can fall within one tick of the clock - 41 ns on Apple - and 0 ms reads as a failure)
+        *ms = std::max(*static_cast<double*>(e1) - *static_cast<double*>(e0), 1e-6);
         return 0;
     }
     bool can_access_peer(int a, int b) override { return fake_p2p(a, b); }
