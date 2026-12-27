@@ -369,6 +369,68 @@ int main() {
               "shortfall parks old first: %d %d", (int) rs[0]->tier, (int) rs[1]->tier);
     }
 
+    // a windowed conversation parked at one window comes back after the window has shrunk below the parked
+    // bytes' span: the oldest of them slide into the kept host tier, every position's bytes kept
+    {
+        model::ModelSpec ws;
+        ws.info.family = "window-shrink-restore";
+        ws.state = {model::StatePart{"kv", model::Tier::both, 8, 0, {}, {}, 0, 2},
+                    model::StatePart{"keys", model::Tier::vram, 4, 0, {}, {}, 0, 1}};
+        conv::StoreConfig c;
+        c.initial_cells = 16;
+        c.max_cells = 1024;
+        c.window_cells = 64;
+        c.host_step_cells = 32;
+        c.part_dev = {0, 0};
+        conv::Store st(ws, mem, c);
+        std::string err;
+        conv::Record* r = st.create(1, err);
+        CHECK(r != nullptr && st.ensure_cells(*r, 1004, err), "window shrink: create and grow (%s)", err.c_str());
+        if (r) {
+            auto pat = [](size_t part, int64_t p, int64_t run, size_t i) {
+                return (uint8_t) (part * 131 + p * 7 + run * 59 + i * 3);
+            };
+            auto cell_at = [&](const model::StatePart& sp, const model::PartView& v, int64_t p, int64_t run) {
+                const size_t rb = (size_t) (sp.bytes_per_cell / (uint64_t) std::max(1, sp.blocks));
+                if (p < v.split) return static_cast<uint8_t*>(v.host.base) + (size_t) (run * v.host.cells + p) * rb;
+                return static_cast<uint8_t*>(v.vram.base) + (size_t) (run * v.vram.cells + p - v.split) * rb;
+            };
+            auto write_cells = [&](const conv::Record& rec, int64_t p0, int64_t p1) {
+                for (size_t k = 0; k < ws.state.size(); ++k) {
+                    const model::StatePart& sp = ws.state[k];
+                    if (!sp.bytes_per_cell) continue;
+                    const size_t rb = (size_t) (sp.bytes_per_cell / (uint64_t) std::max(1, sp.blocks));
+                    for (int64_t p = p0; p < p1; ++p)
+                        for (int64_t b = 0; b < std::max(1, sp.blocks); ++b)
+                            for (size_t i = 0; i < rb; ++i) cell_at(sp, rec.views[k], p, b)[i] = pat(k, p, b, i);
+                }
+            };
+            auto bad_cells = [&](const conv::Record& rec, int64_t p1) {
+                int bad = 0;
+                for (size_t k = 0; k < ws.state.size(); ++k) {
+                    const model::StatePart& sp = ws.state[k];
+                    if (!sp.bytes_per_cell) continue;
+                    const size_t rb = (size_t) (sp.bytes_per_cell / (uint64_t) std::max(1, sp.blocks));
+                    for (int64_t p = 0; p < p1; ++p)
+                        for (int64_t b = 0; b < std::max(1, sp.blocks); ++b)
+                            for (size_t i = 0; i < rb; ++i)
+                                bad += cell_at(sp, rec.views[k], p, b)[i] != pat(k, p, b, i);
+                }
+                return bad;
+            };
+            write_cells(*r, 0, 1000);
+            CHECK(bad_cells(*r, 1000) == 0, "window shrink: bytes written");
+            r->fed.assign(1000, 7);
+            CHECK(st.park(*r, err), "window shrink: parks (%s)", err.c_str());
+            CHECK(st.resize_window(16, err), "window shrink: window shrinks while parked (%s)", err.c_str());
+            CHECK(st.make_resident(*r, err), "window shrink: restore after the shrink (%s)", err.c_str());
+            CHECK(bad_cells(*r, 1000) == 0, "window shrink: every position's bytes kept through the restore");
+            CHECK(r->views[0].split + r->views[0].vram.cells >= 1000 && r->views[0].vram.cells <= 16,
+                  "window shrink: restored at the new window (split %lld, VRAM %lld)",
+                  (long long) r->views[0].split, (long long) r->views[0].vram.cells);
+        }
+    }
+
     fs::remove_all(root);
     std::printf("store_test: %s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
