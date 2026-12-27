@@ -1,6 +1,6 @@
 // src/ds4/ds4_work_mem.hpp - the bytes of the DS4 engine's own buffers on a card, counted from the pack's numbers: for
 // the model host's plan (models/ds4/ds4_pack.hpp), before anything is loaded. One card, no drafter, no ERNIE-5.5, the
-// default switches. The lists are ds4_model.cu's (load()'s window buffers, chunk_dims() + lay_chunk(), alloc_seqs());
+// default switches (the small opt-in ones' buffers counted too). The lists are ds4_model.cu's (load()'s window buffers, chunk_dims() + lay_chunk(), alloc_seqs());
 // Ds4Model::bind compares the sums with what the engine really allocated and says a difference. Pure host code.
 #pragma once
 
@@ -54,6 +54,8 @@ inline size_t window_work_bytes(const WorkGeo& g) {
         s.add(W * g.eg_cols * (g.eg_hd + g.eg_hd / 32), 1), s.add(W * g.eg_cols * g.eg_hd, 4),
             s.add(W * (g.hc + 1) * D, 4);
     s.add(W * g.vocab, 4);
+    s.add(4, 4), s.add(2 * W, 4), s.add(P, 8), s.add(P + 1, 4), s.add(P, 4), s.add(4, 4);     // xcnt hc_cnt grp_* n_groups
+    for (size_t n : {W * g.ff, W * g.q_lora, W * D}) s.add(n, 1), s.add(n / 32, 4);           // (opt-in: DECODE_TRIM, HC_FUSE)
     return s.n;
 }
 
@@ -105,9 +107,51 @@ inline size_t ring_work_bytes(size_t expert) {
     return stride == 0 ? 0 : std::max<size_t>(1, ((size_t) 400 << 20) / stride / 4) * 4 * stride;
 }
 
+/// How the engine's default prompt chunk stands on a card with `room` bytes for experts, their file read in place
+/// (chunk_default() and place_experts()): the largest of 32K / 16K tokens whose rows take at most half the room, else
+/// 8K; the rows lie in expert slots where the room is twice them, else they are the engine's own. `margin`: what the
+/// engine may find short of `room` (its own reserve, 616 MiB; what the figures round).
+struct ChunkPick {
+    size_t rows = 8192;
+    bool lends = false;
+};
+inline ChunkPick chunk_pick(const WorkGeo& g, size_t mem, size_t room, size_t margin = (size_t) 1280 << 20) {
+    const size_t base = chunk_work_bytes(g, mem, 0);
+    for (size_t rows : {(size_t) 32768, (size_t) 16384, (size_t) 8192})
+        if (2 * (chunk_work_bytes(g, mem, rows) - base) + margin <= room) return {rows, true};
+    return {};
+}
+
+/// Every card's experts' room: what is free past `keep`, at most `cap` where the caller planned one (< 0: none)
+inline double expert_room(double free, double keep, double share, int64_t cap) {
+    const double r = std::max(0.0, free - keep) * share;
+    return cap < 0 ? r : std::min(r, (double) cap);
+}
+
 /// The prompt path's pinned rows: two chunks' embedding rows, and Engram rows
 inline size_t chunk_pinned_bytes(const WorkGeo& g, size_t rows) {
     return 2 * rows * g.dim * 2 + 2 * rows * g.eg_layers * g.eg_cols * (g.eg_hd + g.eg_hd / 32);
 }
+
+/// The other pinned buffers of a load whose chunk is `rows` tokens: a window's staging, a third set of a chunk's rows
+/// (h_emb, h_eg), the request ring; for experts read from files the prompt ring's stage, the cache's swaps, the refill
+/// after a prompt and the pulls' slots
+inline size_t staging_pinned_bytes(const WorkGeo& g, size_t ckv_row, size_t ik_row, size_t sources, size_t rows, size_t expert,
+                                   bool files) {
+    using namespace work_mem;
+    const size_t bounce = W * (g.hc * g.dim * 4 + 8 * 4 + topk_stride(g) * 4 + cand_stride(g) * 4);
+    const size_t ring = 64, max_dim = 8192;   // (kRing, kMaxDim)
+    size_t n = 2 * bounce + sources * W * (ckv_row + ik_row) + 2 * W * g.dim * 4 + 2 * W * Picks * 4;
+    n += std::max(W, rows) * g.dim * 2 + std::max<size_t>(1, g.eg_layers) * rows * g.eg_cols * (g.eg_hd + g.eg_hd / 32) + 64;
+    n += 2 * ring * (W * max_dim * 4 + 4096);
+    if (files) {
+        const size_t stride = (expert + 255) / 256 * 256, stage = (expert + 6 * 4096 + 4095) / 4096 * 4096;
+        n += (stride ? ring_work_bytes(expert) / stride : 0) * stage + (3 + 8 + 16) * stride;
+    }
+    return n;
+}
+
+/// The Engram rows' cache in plain RAM at most (DS4_ENGRAM_CACHE_MB's default: 16-256 MiB by the free RAM)
+inline size_t engram_cache_bytes(const WorkGeo& g) { return g.eg_layers > 0 ? (size_t) 256 << 20 : 0; }
 
 }  // namespace maya::ds4

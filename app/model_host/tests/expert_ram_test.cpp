@@ -34,7 +34,7 @@ static const Row kRows[] = {
     {"nemo-tier", 2, 14336, 2396744, 2490493736, 34359738368, 1 * G, false, false}, // SAGUARO_NC_EXPERT_TIER=1 (a round read cache)
     {"ik2", 1, 3072, 4478976, 2670007296, 12306874368, 0, true, false},             // T4-NVFP4-IQ3_XXS (asked in whole pages)
     {"ling", 1, 20480, 1520640, 4552567296, 31142707200, 0, true, false},           // air-Maya-S-IQ2_XXS
-    {"ds4", 1, 15360, 11335680, 6675329984, 176096641024, 0, false, false},         // 1017-GSQ-RCO-IQ2_XS
+    {"ds4", 1, 15360, 11335680, 6675329984, 151040917504, 0, false, false},         // 1017-GSQ-RCO-IQ2_XS
     {"mm3", 4, 7296, 15074142, 4905370624, 109980942336, 0, false, true},           // Flash-Maya-S-IQ2_XXS (a slot: the average)
     {"glm", 4, 12096, 12976480, 2881977088, 125467397888, 0, false, true},          // Flash-Maya-L-IQ3_S (the tier: part of them)
     {"hy4", 1, 20992, 1825536, 7526001972, 67498311680, 0, false, false},           // every expert IQ2_XXS: 4-bit copies, a quarter of 251 GiB

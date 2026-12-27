@@ -230,24 +230,27 @@ inline std::vector<StatePart> host_state(const Pack& p, const StateLayout& s, in
     return v;
 }
 
-// The engine's own buffers beside the weights, by its own sizes (src/ds4/ds4_work_mem.hpp). The prompt path's rows are
-// lent by the expert slots where the pack is a GGUF; an EXL3 pack's stay allocated, for the largest default chunk.
+// The engine's own buffers beside the weights, by its own sizes (src/ds4/ds4_work_mem.hpp). The prompt path's rows lie
+// in expert slots where the pack is a GGUF and the card's room for experts holds them twice; else they are its own.
 struct Work {
     uint64_t window = 0, chunk = 0, ring = 0, multi = 0, own_kv = 0;   // (own_kv: the load's own small conversation)
     uint64_t lane = 0;      // the pulls' slots, only on a card that does not hold every expert
-    uint64_t pinned = 0;    // host: the embedding as BF16 rows, two prompt chunks' rows
+    uint64_t pinned = 0;    // host: the embedding as BF16 rows, a prompt chunk's rows, the stages
+    uint64_t engram = 0;    // host: the Engram rows' cache (plain RAM)
+    size_t rows = 0;        // the prompt chunk planned: the engine takes no longer one (Options::host_chunk)
+    bool lends = false;     // its rows lie in expert slots
     uint64_t card() const { return window + chunk + ring + multi + own_kv; }
 };
-inline constexpr size_t kPlanChunk = 8192;           // (kVlRows: the default chunk of experts read in place)
 inline constexpr int64_t kOwnKvPositions = 4096;     // (ds4_model.cu's kHostScratch)
 
-inline Work work_of(const Pack& p, const StateLayout& s, int64_t ctx, uint64_t vram) {
+// vram 0: not known, the rows booked as the engine's own
+inline Work work_of(const Pack& p, const StateLayout& s, int64_t ctx, uint64_t vram, int chats = 1) {
     maya::ds4::WorkGeo g = p.work;
     g.ctx = (size_t) std::max<int64_t>(1, ctx);
-    const bool lends = p.format == "gguf";
+    const bool files = p.format == "gguf";   // (its experts read in place: only then may they lend, and stream)
+    const auto on = [](const char* k) { const char* v = std::getenv(k); return v == nullptr || std::atoi(v) != 0; };
     Work w;
     w.window = maya::ds4::window_work_bytes(g);
-    w.chunk = maya::ds4::chunk_work_bytes(g, (size_t) vram, lends ? 0 : kPlanChunk);
     w.ring = maya::ds4::ring_work_bytes((size_t) p.expert_max);
     w.multi = maya::ds4::multi_work_bytes(g, (size_t) s.ckv_row, (size_t) s.ik_row);
     w.own_kv = s.rings_bytes;
@@ -255,9 +258,32 @@ inline Work work_of(const Pack& p, const StateLayout& s, int64_t ctx, uint64_t v
         const uint64_t rows = (uint64_t) std::min<int64_t>((ctx + c.ratio - 1) / c.ratio, kOwnKvPositions / c.ratio) + 1;
         w.own_kv += (rows * s.ckv_row + 255) / 256 * 256 + (c.ik ? (rows * s.ik_row + 255) / 256 * 256 : 0);
     }
-    w.lane = lends ? 16 * ((p.expert_max + 255) / 256 * 256) : 0;
-    w.pinned = (uint64_t) g.vocab * g.dim * 2 + maya::ds4::chunk_pinned_bytes(g, lends ? 4 * kPlanChunk : kPlanChunk);
+    w.lane = files ? 16 * ((p.expert_max + 255) / 256 * 256) : 0;
+    // what the card has for experts with every chat at the whole context, as bind() keeps it free
+    const uint64_t slabs = maya::ds4::chunk_work_bytes(g, (size_t) vram, 0);
+    uint64_t taken = p.dense_bytes + w.window + slabs + w.ring + w.multi + w.own_kv + w.lane, cells = 0;
+    for (const auto& c : s.sources)
+        cells += (uint64_t) (ctx / c.ratio + 1) * (s.ckv_row + (c.ik ? s.ik_row : 0));
+    const uint64_t n = (uint64_t) std::max(1, chats);
+    taken += n * (s.rings_bytes + cells) + (n + 1) * g.vocab * 4;
+    maya::ds4::ChunkPick pick;
+    if (files && on("SAGUARO_DS4_BORROW") && on("SAGUARO_DS4_FLOW") && vram > taken)
+        pick = maya::ds4::chunk_pick(g, (size_t) vram, (size_t) (vram - taken));
+    w.rows = pick.rows, w.lends = pick.lends;
+    w.chunk = w.lends ? slabs : maya::ds4::chunk_work_bytes(g, (size_t) vram, w.rows);
+    w.pinned = (uint64_t) g.vocab * g.dim * 2 + maya::ds4::chunk_pinned_bytes(g, w.rows) +
+               maya::ds4::staging_pinned_bytes(g, (size_t) s.ckv_row, (size_t) s.ik_row, s.sources.size(), w.rows,
+                                               (size_t) p.expert_max, files);
+    w.engram = maya::ds4::engram_cache_bytes(g);
     return w;
+}
+
+// The card's memory, as the host said it (0: it did not)
+inline uint64_t vram_of(const ModelConfig& cfg) {
+    const int dev = cfg.devices.empty() ? 0 : cfg.devices[0];
+    for (const auto& f : cfg.topology.devices)
+        if (f.id == dev) return f.vram_bytes;
+    return 0;
 }
 
 // What the host is told. A pack that does not read, or a shape not served yet, declares no placement but its reason
@@ -293,19 +319,17 @@ inline ModelSpec describe_host(const ModelConfig& cfg) {
     d.role = "every layer";
     d.layers = LayerRange{0, p.g.layers};
     d.weight_bytes = p.dense_bytes;
-    uint64_t vram = 0;
-    for (const auto& f : cfg.topology.devices)
-        if (f.id == dev) vram = f.vram_bytes;
-    const Work w = work_of(p, lay, cfg.max_context > 0 ? cfg.max_context : p.g.trained_context, vram);
+    const Work w = work_of(p, lay, cfg.max_context > 0 ? cfg.max_context : p.g.trained_context, vram_of(cfg),
+                           cfg.parallel);
     d.work_bytes = w.card();
-    d.host_bytes = w.pinned;
+    d.host_bytes = w.pinned + w.engram;
     d.cache_stream_bytes = w.lane;
     d.cache_slot_bytes = p.expert_max;
     d.cache_slots = p.experts;
     pl.devices.push_back(d);
     // the experts past the card are copied into RAM at the load: with them up to two spare slots a layer, and a GiB for the
     // few more the engine's own fill of the card may leave out of it (copy_experts copies all of them or none)
-    pl.expert_ram_bytes = (uint64_t) p.experts * p.expert_max + 2ull * (uint64_t) p.g.layers * p.expert_max + (1ull << 30);
+    pl.expert_ram_bytes = p.expert_bytes + 2ull * (uint64_t) p.g.layers * p.expert_max + (1ull << 30);
     pl.logits_dev = dev;
     s.placement = pl;
     return s;

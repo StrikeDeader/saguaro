@@ -84,6 +84,10 @@ struct Options {
     // experts for those regions.  One GPU.  false: as before.
     bool host_state = false;
     int64_t host_state_bytes = 0;
+    // ... and what its plan gave: the VRAM the trunk's experts may take beside that, and the longest default prompt
+    // chunk whose buffers it booked (-1 / 0: the room there is, as before).
+    int64_t host_cache_bytes = -1;
+    int host_chunk = 0;
     int64_t host_ram_bytes = -1;   // the RAM the experts copied off the card may take (-1: this file's own rule alone)
 };
 
