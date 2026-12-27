@@ -138,7 +138,7 @@ inline std::string layout_of(const ModelConfig& cfg, const Geometry& g, int& tp)
 
 // The VRAM one member allocates at load beside the weights: ik2_main.cu's "the work buffers" in its order, at the hosted
 // chunk and with no layer-major pass (T_sup 0). Where a path takes less (the offload path's compact buffers), the larger.
-inline uint64_t work_bytes(const Geometry& g, int64_t ctx, int tp, bool pascal = false) {
+inline uint64_t work_bytes(const Geometry& g, int64_t ctx, int tp, bool pre_volta = false) {
     const auto& c = g.c;
     const uint64_t T = kChunk, C = c.C, H = c.H / tp, KV = c.KV / tp, HD = H * c.D, KD = KV * c.D, F = c.F / tp, S = T * c.K, E = c.E;
     const uint64_t R = H * (uint64_t) c.d_rel, dense16 = (2 * HD + 2 * KD + R) * C;
@@ -159,7 +159,7 @@ inline uint64_t work_bytes(const Geometry& g, int64_t ctx, int tp, bool pascal =
     b += 4 * 8192 + 4 * (2 + 2 * 4096) + 4 * (((uint64_t) c.n_vocab + 8191) / 8192 * 1024);   // the packs, a token's candidates
     if (kv_value_bytes() == 1) b += 4 * (uint64_t) std::min<int64_t>(ctx, 32768) * KD;  // FP8 rows unpacked for cuBLAS
     if (tp > 1) b += 2 * (uint64_t) (tp - 1) * T * C * 4;                               // the sums' receive slots
-    if (pascal) b += 4 * (std::min<uint64_t>(dense16, 20000000) + T * C);               // its prompt products' F32 upcasts
+    if (pre_volta) b += 4 * (std::min<uint64_t>(dense16, 20000000) + T * C);               // its prompt products' F32 upcasts
     return b;
 }
 
@@ -233,8 +233,8 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
     const std::string why = layout_of(cfg, g, tp);
     const int64_t ctx = context_of(cfg, g);
     const uint64_t KD = (uint64_t) (c.KV / tp) * c.D, el = (uint64_t) std::max(1, kv_value_bytes());
-    bool pascal = cfg.topology.devices.empty();   // (the host does not name a card's capability yet: then it counts as one)
-    for (const auto& f : cfg.topology.devices) pascal = pascal || f.cc_major < 7;
+    bool pre_volta = cfg.topology.devices.empty();   // (a card whose capability is not known counts as one)
+    for (const auto& f : cfg.topology.devices) pre_volta = pre_volta || f.cc_major < 7;
     Placement p;
     p.layout = !why.empty() ? "none" : tp > 1 ? "tp2" : "single";
     if (!why.empty()) p.notes.push_back("ik2: " + why);
@@ -267,7 +267,7 @@ inline ModelSpec describe(const Geometry& g, const ModelConfig& cfg) {
             d.cache_stream_bytes = offload_bytes(g);
         }
         d.scratch_bytes = 256ull << 20;                                    // cuBLAS, the kernels' code, a token's graph
-        d.work_bytes = std::max(work_bytes(g, ctx, tp, pascal), kReserve - d.scratch_bytes);
+        d.work_bytes = std::max(work_bytes(g, ctx, tp, pre_volta), kReserve - d.scratch_bytes);
         p.devices.push_back(d);
     }
     if (why.empty()) p.logits_dev = 0;
