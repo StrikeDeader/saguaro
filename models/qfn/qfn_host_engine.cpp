@@ -334,6 +334,9 @@ private:
             else residency_upload();
         };
         if (tier_) tier_->tier.lent_landing = [this] { return read_ && read_->loan_out(); };
+        r.pictures = [this](const RowState& row, std::span<const PictureRows> pics, int64_t reach, const float* const*& rows, std::string& e) {
+            return pictures(row, pics, reach, rows, e);
+        };
         r.stop = stop_;
         return r.init(err);
     }
