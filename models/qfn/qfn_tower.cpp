@@ -76,6 +76,15 @@ QfnTower::~QfnTower() {
 void QfnTower::stop_locked() {
     proc_->stop();
     started_ = false;
+    on_card_ = false;
+}
+
+bool QfnTower::release_idle() {
+    if (now() - used_.load() < cfg_.idle_s) return false;
+    std::unique_lock lk(mu_, std::try_to_lock);
+    if (!lk.owns_lock()) return false;   // (an encode runs)
+    if (started_ && running_gpu_) stop_locked();
+    return true;
 }
 
 vision::PlacePlan QfnTower::place(const vision::PlaceFacts& f) const {   // (GlimmerTower::place)
@@ -124,6 +133,7 @@ bool QfnTower::start(const std::string& exe, bool gpu, std::string& err) {
     started_ = true;
     running_gpu_ = gpu;
     on_gpu_ = gpu;
+    on_card_ = gpu;
     return true;
 }
 
@@ -182,6 +192,7 @@ bool QfnTower::encode(const std::string& blob, const std::string& out, std::stri
         }
         if (!append(rows, to.f)) return err = "the picture reader's rows could not be read", false;
     }
+    used_.store(now());
     return to.close() || (err = "cannot write " + out, false);
 }
 

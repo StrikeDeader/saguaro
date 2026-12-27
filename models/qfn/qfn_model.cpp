@@ -94,6 +94,7 @@ Status QfnModel::bind(const saguaro::model::Model::BindInput& in) {
         c.min_tokens = v.min_tokens;
         c.threads = v.threads;
         c.no_pad = v.no_pad;
+        c.idle_s = v.idle_s;
         c.loan = (uint64_t) std::max(0, v.loan_mib) << 20;
         try {
             m.tower = std::make_unique<QfnTower>(c);
@@ -178,8 +179,8 @@ void QfnModel::set_stop_flag(const std::atomic<bool>* flag) {
     if (p_->engine) p_->engine->set_stop_flag(flag);
 }
 
-vision::Tower* QfnModel::tower() { return p_->tower.get(); }
 saguaro::model::spec::ModelDrafter* QfnModel::drafter() { return p_->engine ? p_->engine->drafter() : nullptr; }
+vision::Tower* QfnModel::tower() { return p_->tower.get(); }
 
 const Geometry& QfnModel::geometry() const { return p_->geometry; }
 

@@ -129,6 +129,7 @@ bool host_vision(const std::string& config_text, HostVision& out, std::string& e
         num("min_tokens", out.min_tokens);
         num("threads", out.threads);
         num("loan_mib", out.loan_mib);
+        num("idle_s", out.idle_s);
         out.gpu = gpu != 0;
         out.no_pad = no_pad != 0;
     } catch (const std::exception& e) {
