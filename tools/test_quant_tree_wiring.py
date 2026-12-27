@@ -98,9 +98,19 @@ class TreeRecIsTheFlowPick(unittest.TestCase):
             _restore_hardware(orig)
 
     def test_non_glm_uses_the_table_recommendation(self):
-        # (the families whose flow has no card-based rule: QT.recommend over the PC dict, unchanged)
-        pc = {"vram_gb": 24.0, "ram_gb": 64.0}
-        self.assertEqual(maya.tree_rec(_A(), "qfn", pc), QT.recommend("qfn", pc))
+        # (the families whose flow has no card-based rule: QT.recommend over the PC dict, unchanged.  qfn is NOT one
+        #  any more - tree_rec grew its qfn branch (F2, qfn_recommended_quant), which on a PC with no cards reads
+        #  the machine's own cards and marks nothing (None), where the table says ud-q4_k_xl: on a Mac that failed
+        #  here with None != 'ud-q4_k_xl'.  The families the table still answers are glimmer's and nemochonk's; the
+        #  machine handed to tree_rec is the test's, patched, so no read of this PC can reach the pick.)
+        orig = _patch_hardware([{"vram_gb": 24.0, "unified_memory": False}], 64.0)
+        try:
+            pc = {"vram_gb": 24.0, "ram_gb": 64.0}
+            for mid in ("glimmer", "nemochonk"):
+                with self.subTest(model=mid):
+                    self.assertEqual(maya.tree_rec(_A(), mid, pc), QT.recommend(mid, pc))
+        finally:
+            _restore_hardware(orig)
 
     def test_mm3_tree_rec_matches_the_flow_on_the_plans_four_pcs(self):
         # (F2 on MiniMax: the table's rec was "exl3" for every PC while choose_mm3_quant recommends the largest
