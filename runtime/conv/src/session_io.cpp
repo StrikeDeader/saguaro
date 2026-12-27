@@ -3,9 +3,25 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace saguaro::conv {
 
@@ -13,6 +29,51 @@ namespace {
 constexpr size_t kBlock = 16u << 20;    // a write's unit: stop() waits for one at most
 constexpr size_t kAhead = 128u << 20;   // card bytes held for the writer at most
 using Clock = std::chrono::steady_clock;
+
+// The trailer's hash (store.cpp's read_file recomputes it): FNV-1a over every file byte before the trailer.
+// A save publishes only a file whose hash is there, so a reader can refuse a file torn or bit-rotted after its
+// sizes still add up - QFN's payload checksum (engines/qfn/src/core/conversation_file.cpp:1541-1545).
+uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
+    const auto* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
+
+// Flush a file's data to disk before the rename, and (POSIX) its folder after it: without both, a power loss can
+// publish a short or stale file, or lose the rename - QFN's Publisher (conversation_file.cpp:494-513). Windows
+// has no folder flush; the file's data was flushed and the move is write-through, as there.
+bool sync_file(const std::string& path) {
+#ifndef _WIN32
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    const bool ok = ::fsync(fd) == 0;
+    ::close(fd);
+    return ok;
+#else
+    const int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    if (n <= 0) return false;
+    std::wstring w((size_t) n, L'\0');
+    if (MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, w.data(), n) != n) return false;
+    HANDLE h = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    const bool ok = FlushFileBuffers(h) != 0;
+    CloseHandle(h);
+    return ok;
+#endif
+}
+
+bool sync_dir(const std::string& path) {
+#ifndef _WIN32
+    const std::string dir = path.substr(0, path.find_last_of("/\\"));
+    const int fd = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return false;
+    const bool ok = ::fsync(fd) == 0;
+    ::close(fd);
+    return ok;
+#else
+    return true;   // (no folder flush on Windows)
+#endif
+}
 }  // namespace
 
 SessionIo::SessionIo(CardCopy copy, int readers, std::function<void(bool)> tap)
@@ -167,6 +228,7 @@ void SessionIo::run(Save& s) {
     bool ok = true;
     try {
         std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
+        uint64_t hash = 1469598103934665603ull;   // every byte handed to the file, in file order
         auto put = [&](const uint8_t* p, size_t n) {
             for (size_t at = 0; at < n && ok && !s.stop;) {
                 const size_t k = std::min(n - at, kBlock);
@@ -174,8 +236,11 @@ void SessionIo::run(Save& s) {
                 const auto t0 = Clock::now();
                 ok = (bool) o.write(reinterpret_cast<const char*>(p) + at, (std::streamsize) k);
                 busy_s += std::chrono::duration<double>(Clock::now() - t0).count();
-                at += k;
-                s.written += k;
+                if (ok) {
+                    hash = fnv(p + at, k, hash);
+                    at += k;
+                    s.written += k;
+                }
             }
         };
         std::vector<uint8_t> cur;   // the card bytes being written
@@ -209,16 +274,22 @@ void SessionIo::run(Save& s) {
                 left -= k;
             }
         }
+        if (ok && !s.stop) o.write(reinterpret_cast<const char*>(&hash), 8);   // the trailer
         const auto t0 = Clock::now();
         o.close();   // (the last flush's failure counts too)
         busy_s += std::chrono::duration<double>(Clock::now() - t0).count();
         ok = ok && !o.fail();
+        if (ok && !s.stop && !sync_file(tmp)) ok = false;   // (the data is on disk before the rename)
     } catch (const std::exception&) {
         ok = false;
     }
     if (ok && !s.stop) {
         fs::rename(tmp, s.path, ec);
         if (!ec) {
+            // (the new name survives a power loss; the file's data was flushed before the rename, so a folder
+            // flush that fails is said and the save still stands, as QFN's published flag does)
+            if (!sync_dir(s.path))
+                std::fprintf(stderr, "[host] conv: flushing the session folder after %s failed\n", s.path.c_str());
             if (!s.old.empty() && s.old != s.path) fs::remove(s.old, ec);
             if (s.bytes >= kBlock && busy_s > 0) {
                 const double now = (double) s.bytes / busy_s, was = rate_;

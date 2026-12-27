@@ -369,6 +369,40 @@ int main() {
               "shortfall parks old first: %d %d", (int) rs[0]->tier, (int) rs[1]->tier);
     }
 
+    // durability (hunt-restart-143): a saved file is whole or refused - a flipped payload byte, a cut
+    // tail, and (compat) a pre-trailer file, plus the picture keys a cut drops
+    {
+        const fs::path d = root / "durability";
+        fs::create_directories(d);
+        conv::Store st(s, mem, cfg(d, 10, 10));
+        std::string err;
+        conv::Record* r = st.create(7, err);
+        CHECK(r != nullptr, "durability create: %s", err.c_str());
+        r->fed = {1, 2, 3};
+        r->img_keys = {0x1111, 0x2222};
+        std::memset(r->views[0].vram.base, 0x5a, 64);
+        CHECK(st.save(*r, err), "durability save: %s", err.c_str());
+        const fs::path file = fs::path(r->file);
+        CHECK(fs::exists(file), "durability file exists");
+        const std::string clean = read_file(file);
+        auto count_in = [&](const std::string& bytes) {
+            std::ofstream o(file, std::ios::binary | std::ios::trunc);
+            o.write(bytes.data(), (std::streamsize) bytes.size());
+            o.close();
+            conv::Store fresh(s, mem, cfg(d, 10, 10));
+            return fresh.load_dir();
+        };
+        CHECK(count_in(clean) == 1, "durability: clean file loads");
+        std::string flipped = clean;
+        flipped[flipped.size() / 2] ^= 0x40;   // same size, one payload byte wrong
+        CHECK(count_in(flipped) == 0, "durability: flipped payload byte refused");
+        CHECK(count_in(clean.substr(0, clean.size() - 4)) == 0, "durability: cut tail refused");
+        CHECK(count_in(clean.substr(0, clean.size() - 8)) == 1,
+              "durability: pre-trailer file still loads");
+        std::string cut_keys = clean.substr(0, clean.size() - 8 - 4);   // trailer + half a picture key
+        CHECK(count_in(cut_keys) == 0, "durability: cut picture keys refused");
+    }
+
     fs::remove_all(root);
     std::printf("store_test: %s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;

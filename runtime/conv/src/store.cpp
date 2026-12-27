@@ -1322,20 +1322,81 @@ bool Store::read_file(const std::string& path, Record& r, bool header_only, std:
         return false;
     }
     // (host-pictures-141 step 4) the record's picture keys, last: a file saved before them ends after the
-    // checkpoint's parts and takes none (the token match alone, as before).  A count the file does not
-    // carry, or keys it truncates, takes none the same way - never a corrupt read
+    // checkpoint's parts and takes none (the token match alone, as before).  A count that is there must carry
+    // every key it names: keys it truncates are a cut file, refused - taking none would let the token match
+    // alone reuse this state for a chat with different pictures
     uint64_t nk = 0;
-    if (get_u64(in, nk) && nk <= left() / 8) {
-        r.img_keys.resize((size_t) nk);
-        for (uint64_t& k : r.img_keys) {
-            if (!get_u64(in, k)) {
-                r.img_keys.clear();
-                break;
-            }
-        }
+    if (!get_u64(in, nk)) {
+        r.img_keys.clear();   // (no count: a file from before the keys)
+    } else if (nk > left() / 8) {
+        err = "conv: " + path + " is truncated in its picture keys";
+        return false;
     } else {
-        r.img_keys.clear();
+        r.img_keys.resize((size_t) nk);
+        for (uint64_t& k : r.img_keys)
+            if (!get_u64(in, k)) {
+                err = "conv: " + path + " is truncated in its picture keys";
+                return false;
+            }
     }
+    // The trailer (SessionIo::run): the FNV-1a of every byte before it.  A file with none is one saved before
+    // the trailer and stands (the sizes above still gate it); a cut trailer, or one that does not match, is a
+    // file torn after its sizes added up - refused, never restored as a good conversation
+    const uint64_t rest = left();
+    if (rest == 0) return true;
+    if (rest < 8) {
+        err = "conv: " + path + " is cut in its trailer";
+        return false;
+    }
+    {
+        std::ifstream all(path, std::ios::binary);
+        std::vector<char> buf(1u << 20);
+        uint64_t h = 1469598103934665603ull, done = 0;
+        const uint64_t body = size - 8;
+        while (done < body) {
+            const std::streamsize k = (std::streamsize) std::min<uint64_t>(buf.size(), body - done);
+            if (!all.read(buf.data(), k)) {
+                err = "conv: " + path + " is truncated";
+                return false;
+            }
+            h = fnv(buf.data(), (size_t) k, h);
+            done += (uint64_t) k;
+        }
+        uint64_t want = 0;
+        if (!all.read(reinterpret_cast<char*>(&want), 8) || want != h) {
+            err = "conv: " + path + " fails its checksum";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Store::file_whole(const std::string& path, Record& r, std::string& err) const {
+    if (!read_file(path, r, true, nullptr, err)) return false;
+    std::error_code ec;
+    const uint64_t size = fs::file_size(path, ec);
+    if (!ec && size >= 8) {   // a trailer present and matching: whole, without parsing the parts
+        std::ifstream all(path, std::ios::binary);
+        std::vector<char> buf(1u << 20);
+        uint64_t h = 1469598103934665603ull, done = 0;
+        const uint64_t body = size - 8;
+        bool ok = true;
+        while (ok && done < body) {
+            const std::streamsize k = (std::streamsize) std::min<uint64_t>(buf.size(), body - done);
+            ok = (bool) all.read(buf.data(), k);
+            if (ok) h = fnv(buf.data(), (size_t) k, h), done += (uint64_t) k;
+        }
+        uint64_t want = 0;
+        if (ok && (bool) all.read(reinterpret_cast<char*>(&want), 8) && want == h) return true;
+    }
+    // No valid trailer: a file from before the trailer, or a torn one.  A full parse decides - it ends exactly
+    // at the file's end for the former, and refuses the latter (its strict picture keys and trailer gate).
+    std::vector<std::vector<uint8_t>> bytes;
+    Record full;
+    if (!read_file(path, full, false, &bytes, err)) return false;
+    r.fed = std::move(full.fed);
+    r.ckpt_tokens = std::move(full.ckpt_tokens);
+    r.hint = full.hint;
     return true;
 }
 
@@ -1350,7 +1411,7 @@ int Store::load_dir() {
         if (e.path().extension() != ".sgcv") continue;
         auto* r = new Record;
         std::string err;
-        if (!read_file(e.path().string(), *r, true, nullptr, err)) {
+        if (!file_whole(e.path().string(), *r, err)) {
             std::fprintf(stderr, "[host] %s - dropped (D-013)\n", err.c_str());
             fs::remove(e.path(), ec);
             delete r;
@@ -1396,7 +1457,7 @@ Record* Store::adopt(const std::string& file, std::string& err) {
         return nullptr;
     }
     auto r = std::make_unique<Record>();
-    if (!read_file(file, *r, true, nullptr, err)) return nullptr;
+    if (!file_whole(file, *r, err)) return nullptr;
     if ((int64_t) r->fed.size() + 1 > cfg_.max_cells) {
         err = "conv: " + file + " is longer than this context";
         return nullptr;
