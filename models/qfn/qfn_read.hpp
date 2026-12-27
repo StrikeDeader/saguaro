@@ -136,6 +136,7 @@ private:
     uint64_t plan_conv_ = 0;
     int64_t plan_end_ = 0, plan_from_ = 0, plan_chunk_ = 0, plan_cap_ = 0;
     int64_t yield_chunk_ = 0;                          // SAGUARO_READ_YIELD_CHUNK, 0: no give-way (SAGUARO_READ_YIELD)
+    bool decode_turns_ = true;                         // the reads stand back for the answers' share
     int64_t turn_chunk() const;                        // what a chunk may hold: a waiting request goes in after it
 
     bool lent_ = false;

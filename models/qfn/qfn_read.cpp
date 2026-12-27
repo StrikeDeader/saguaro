@@ -64,6 +64,7 @@ bool ReadPath::init(std::string& err) {
     if (!prompt.sp.reserve_uploads(prompt.sp.chunk()))
         std::fprintf(stderr, "[host] QFN: the prompt path's pinned upload slots could not be reserved (they grow at first use)\n");
     auto num = [](const char* k, int64_t d) { const char* v = std::getenv(k); return v != nullptr ? std::max(0ll, std::atoll(v)) : d; };
+    decode_turns_ = num("SAGUARO_BATCH_READS_DECODE_WINDOWS", 2) > 0;
     yield_chunk_ = num("SAGUARO_READ_YIELD", 0) != 0 ? num("SAGUARO_READ_YIELD_CHUNK", 2048) : 0;
     std::fprintf(stderr, "[host] QFN: prompts are read in chunks of up to %lld tokens%s%s\n", (long long) prompt.sp.chunk(),
                  serial_ != nullptr ? ", the answers waiting for each read: " : ", beside the answers", serial_ != nullptr ? serial_ : "");
@@ -164,10 +165,11 @@ void ReadPath::take_seat(const RowState& seat, bool beside) {
     if (busy) busy(seat, true);
 }
 
-// The answers' share of the card (SAGUARO_BATCH_DECODE_SHARE): nothing of this stage's read runs meanwhile.
+// The answers' share of the card (SAGUARO_BATCH_READS_DECODE_SHARE; none with SAGUARO_BATCH_READS_DECODE_WINDOWS=0):
+// nothing of this stage's read runs meanwhile.
 void ReadPath::stand_back(size_t, double ms) {
     const int64_t t = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
-    if (share_ > 0 && t - step_ns_.load(std::memory_order_relaxed) < 250'000'000 && !halted())
+    if (decode_turns_ && share_ > 0 && t - step_ns_.load(std::memory_order_relaxed) < 250'000'000 && !halted())
         std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(std::min(share_ * ms, 1000.0)));
 }
 
