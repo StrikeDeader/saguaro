@@ -257,6 +257,9 @@ public:
     // `init_slots` once after `init` (S <= max_t); a layer split's stages each get their own sessions.
     bool init_slots(const std::vector<SessionState*>& slots, std::string& err);
     int n_slots() const { return (int) slots_.size(); }
+    /// The device addresses of `slot`'s session changed (its arrays grew elsewhere, or it holds another conversation):
+    /// the batch graphs with a row of it are captured again.  No window or deferred commit of the slot may be pending.
+    void slot_moved(int slot);
     /// --batch-mtp: slot rotation makes many row layouts, so bound the captured batch graph pairs (LRU). 0 = unbounded.
     void set_batch_graph_limit(size_t n) { batch_graph_limit_ = n; }
     size_t batch_graph_limit() const { return batch_graph_limit_; }
@@ -508,6 +511,8 @@ private:
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
     std::map<std::vector<int>, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< full row layout avoids slot-ID collisions
     std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
+    std::vector<cudaGraphExec_t> bm_gone_;   ///< slot_moved's graphs: freed at a launch, once the stream has run them
+    void free_gone_graphs(bool wait);
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
     uint64_t bgraph_bytes_ = 0, bgraph_n_ = 0, bgraph_evictions_ = 0;   ///< batch_graph_bytes; evictions (and reliefs) so far
