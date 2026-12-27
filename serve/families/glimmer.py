@@ -18,6 +18,7 @@ import threading
 import time
 
 from serve import glimmer_encoding as G
+from serve import img1
 from serve.preprocess import Family, Picture, Preprocessor
 
 FAMILY = "glimmer"
@@ -175,10 +176,10 @@ def _run_ffmpeg(cmd: list, cancel, timeout: float = 300.0):
 # the IMG1 blob with each picture's start (serve/server.py's model-host branch).  The split of work is
 # serve/families/nemochonk.py's, and why: the tower owns the resize (mtmd's LANCZOS stretch to its own grid -
 # one op order, the server and the card's encode agree on pixels), so a picture passes through as decoded
-# unless it is over the tower's pixel budget; then the server scales it to the tower's own grid target first,
-# with Pillow's LANCZOS - the closest the server has - and the tower takes it without resizing it again.  The
-# span is the tower's grid under the cap (grid_tokens), so the span and the tower's records match by
-# construction.
+# unless it is over the tower's pixel budget or over the blob's side bound (glimmer-video-bounds-144 item 5);
+# then the server scales it to the tower's own grid target first, with Pillow's LANCZOS - the closest the
+# server has - and the tower takes it without resizing it again.  The span is the tower's grid under the cap
+# (grid_tokens), so the span and the tower's records match by construction.
 
 IMAGE_MARK = G.IMAGE_MARK   # the template's picture placeholder ("<|patch|>", G.IMAGE_ID 200092 - the vision path swaps it)
 VIDEO_MARK = G.VIDEO_MARK   # the template's video placeholder ("<|video|>", G.VIDEO_ID 200091 - the vision path swaps it;
@@ -228,9 +229,9 @@ def grid_tokens(width: int, height: int, max_tokens: int = TOKENS_PER_PICTURE) -
 
 class GlimmerPreprocessor(Preprocessor):
     """The Glimmer family (the mtmd muse-glimmer tower, read by the external vision-glimmer program): the
-    server's step is the decode, and the scale only for a picture over the tower's pixel budget (the note
-    above).  `prepare` returns the Picture whose `n` is what the tower's answer will carry - the span and the
-    rows match by construction (grid_tokens is the tower's own grid rule)."""
+    server's step is the decode, and the scale only for a picture over the tower's pixel budget or over the
+    blob's side bound (the note above).  `prepare` returns the Picture whose `n` is what the tower's answer
+    will carry - the span and the rows match by construction (grid_tokens is the tower's own grid rule)."""
 
     # The tower's normalisation constants live in the mmproj's own metadata (the pin's clip.cpp reads its
     # image_mean/image_std arrays); the tower applies them inside itself and the server never touches pixel
@@ -248,12 +249,22 @@ class GlimmerPreprocessor(Preprocessor):
     def prepare(self, data: bytes) -> Picture:
         im = self.decode(data)
         w, h = im.width, im.height
-        if w * h > tower_max_pixels():
-            # the picture is over the tower's pixel budget: scale to the tower's own grid target first
-            # (Pillow's LANCZOS - mtmd's resize algorithm, the closest the server has; a stretch, no
-            # padding).  The target's sides are whole cells under the cap, so the tower's grid for the
-            # scaled picture is this grid: it takes the picture without resizing it again.
-            rows, cols = grid_tokens(w, h)
+        rows, cols = grid_tokens(w, h)
+        if w * h > tower_max_pixels() or max(w, h) > img1.MAX_SIDE:
+            # (glimmer-video-bounds-144 item 5: over the tower's pixel budget or over the blob's side bound -
+            #  the server scales only over the budget, so a panorama with a side over the bound passed through
+            #  and IMG1 refused it though the tower's own grid for it was inside the bound.  NemoChonk's
+            #  prepare caps its sides the same way (serve/families/nemochonk.py).)
+            if max(rows, cols) * tower_cell() > img1.MAX_SIDE:
+                # the tower's own grid for it is over the bound too: no picture the tower could read comes
+                #  of it, and IMG1 cannot carry one - refused by name, as the readers' refusals
+                raise ValueError(f"a picture is {w} x {h}: the tower's own grid for it is "
+                                 f"{cols * tower_cell()} x {rows * tower_cell()}, over IMG1's sides of 1 .. "
+                                 f"{img1.MAX_SIDE}")
+            # the picture is over the tower's pixel budget or over the blob's side bound: scale to the tower's
+            # own grid target first (Pillow's LANCZOS - mtmd's resize algorithm, the closest the server has;
+            # a stretch, no padding).  The target's sides are whole cells under the cap, so the tower's grid
+            # for the scaled picture is this grid: it takes the picture without resizing it again.
             try:
                 from PIL import Image
             except ImportError:
