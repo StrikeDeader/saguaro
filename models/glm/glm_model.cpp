@@ -130,9 +130,10 @@ Status GlmModel::bind(const BindInput& in) {
     }
     auto engine = std::make_unique<maya::core::Glm5Model>();
     // the RAM tier the plan granted (SAGUARO_GLM_RAM_GB is in what was asked for), shared out over the cards; no plan: what
-    // the machine has free, and that unknown the engine's own measure
+    // the machine has free (unknown: host_ram_to_size_from's careful size)
     std::vector<uint64_t> ram;
-    const uint64_t free_ram = maya::platform::host_ram_available_bytes().value_or(0);
+    const maya::platform::HostRamFigure free_now = maya::platform::host_ram_to_size_from();
+    const uint64_t free_ram = free_now.bytes;
     book_prompt_ram(m.pack.geometry, m.cards, free_ram);
     if (m.cfg.expert_ram_bytes >= 0 || free_ram > 0 || std::getenv("SAGUARO_GLM_RAM_GB") != nullptr) {
         share_ram_tier(m.pack, m.cards, m.cfg.expert_ram_bytes >= 0 ? (uint64_t) m.cfg.expert_ram_bytes
@@ -140,6 +141,7 @@ Status GlmModel::bind(const BindInput& in) {
         for (const Card& c : m.cards) ram.push_back(c.ram);
     }
     m.spec = describe_placed(m.pack, m.cards);
+    if (!free_now.known) m.spec.placement->notes.push_back(kRamUnknownNote);
     engine->host_mode(pool, full, ram, m.cfg.parallel);
     const bool ok = devs.size() == 1 ? engine->load_pack(m.pack.dir, ctx, err, devs[0])
                                      : engine->load_pack_split(m.pack.dir, ctx, bounds, devs, err);

@@ -70,12 +70,14 @@ static void check_views(const fam::Geometry& g, const ModelSpec& s, int tp, int6
     expect(fam::visit_states(g, tp, ctx, KvView{pv}, 1, err).empty() && has(err, "card"), "a part on another card is refused");
 }
 
+static uint64_t plenty() { return uint64_t(1) << 40; }   // (not the machine's own: it may be busy)
+
 // the experts in RAM: each one's bytes are the file's, in the slot's order; too little RAM is said, not taken
 static void check_experts(const std::string& path, const fam::Geometry& g) {
     std::string err;
     saguaro::app::HostRam ram(saguaro::mem::PlanResult{});   // (before the experts: they go first)
     fam::HostExperts h;
-    const bool opened = h.open(path, g, err, nullptr, ram.book.ledger);
+    const bool opened = h.open(path, g, err, plenty, ram.book.ledger);
     expect(opened, err.c_str());
     if ((int) h.layers().size() != g.c.n_layer) return expect(false, "a layer each");
     std::ifstream in(path, std::ios::binary);
@@ -106,17 +108,26 @@ static void check_experts(const std::string& path, const fam::Geometry& g) {
     expect(ram.experts() == held, "the host's ledger has them");
     fam::HostExperts tight;
     expect(!tight.open(path, g, err, [] { return uint64_t(1000); }) && has(err, "GiB of RAM"), "too little RAM is refused by name");
+
+    // free RAM that cannot be read: the careful size, and the refusal says so
+    maya::platform::RamProbePaths nothing;
+    nothing.meminfo = "/nonexistent/meminfo";
+    saguaro::experts::ExpertLayout x;
+    expect(fam::expert_layout(path, g, x, err) && fam::HostExperts::fits(x, err, nullptr, nothing), "unknown RAM: a small model fits the careful size");
+    x.n_expert = (decltype(x.n_expert)) ((3ull << 30) / 4096);
+    err.clear();
+    expect(!fam::HostExperts::fits(x, err, nullptr, nothing) && has(err, "4.0 GiB are assumed") && has(err, "unknown"), "unknown RAM is not unlimited, and is said");
 }
 
 // a failed open keeps nothing of itself or of an earlier one; the RAM is asked before the card is touched
 static void check_failed_open(const std::string& path, const fam::Geometry& g) {
     std::string err;
     fam::HostExperts h;
-    expect(h.open(path, g, err) && !h.layers().empty(), "a first open");
+    expect(h.open(path, g, err, plenty) && !h.layers().empty(), "a first open");
     int asked = 0;
     expect(!h.open(path, g, err, [&] { return asked++ ? 0 : uint64_t(1) << 40; }), "the RAM goes while they load");
     expect(asked > 1 && h.layers().empty(), "no layer of the memory given back is left");
-    expect(h.open(path, g, err) && (int) h.layers().size() == g.c.n_layer, "opened again");
+    expect(h.open(path, g, err, plenty) && (int) h.layers().size() == g.c.n_layer, "opened again");
 
     ModelConfig cfg;
     cfg.pack = path, cfg.max_context = 4096, cfg.devices = {0};

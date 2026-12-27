@@ -5,6 +5,7 @@
 
 #include "saguaro/experts/tiered_source.hpp"
 #include "saguaro/model/model.hpp"
+#include "saguaro/platform/host_ram.hpp"
 #include "src/ik2/ik2_host.hpp"
 
 #include "ik2_spec.hpp"
@@ -23,7 +24,9 @@ bool expert_layout(const std::string& pack, const Geometry& g, experts::ExpertLa
 class HostExperts {
 public:
     // Whether they fit in the RAM there is, before anything is read or allocated; false + err with both figures.
-    static bool fits(const experts::ExpertLayout& x, std::string& err, const std::function<uint64_t()>& available);
+    // `available` null: the machine's own reading (`paths`: a test's files), and where that is unknown kUnknownHostRam.
+    static bool fits(const experts::ExpertLayout& x, std::string& err, const std::function<uint64_t()>& available,
+                     const maya::platform::RamProbePaths& paths = {});
     // All of them read into RAM, or false + err (not enough free RAM: said with both figures).
     // A failure leaves nothing held.
     // `available`: the RAM that may still be taken, bytes (null: the machine's own reading). `ledger`: the host's (may be null).

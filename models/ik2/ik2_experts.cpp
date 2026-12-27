@@ -1,7 +1,6 @@
 // models/ik2/ik2_experts.cpp - see ik2_experts.hpp.
 #include "ik2/ik2_experts.hpp"
 
-#include "saguaro/platform/host_ram.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -45,7 +44,7 @@ bool expert_layout(const std::string& pack, const Geometry& g, experts::ExpertLa
 
 static uint64_t whole_pages(uint64_t b) { return (b + experts::kPage - 1) / experts::kPage * experts::kPage; }
 
-static uint64_t ram_free() { return maya::platform::host_ram_available_bytes().value_or(~uint64_t{0}); }
+static uint64_t ram_free() { return maya::platform::host_ram_to_size_from().bytes; }
 
 static uint64_t ram_need(const experts::ExpertLayout& x) {
     uint64_t all = 0;
@@ -53,12 +52,17 @@ static uint64_t ram_need(const experts::ExpertLayout& x) {
     return all;
 }
 
-bool HostExperts::fits(const experts::ExpertLayout& x, std::string& err, const std::function<uint64_t()>& available) {
-    const uint64_t all = ram_need(x), have = available ? available() : ram_free();
+bool HostExperts::fits(const experts::ExpertLayout& x, std::string& err, const std::function<uint64_t()>& available,
+                       const maya::platform::RamProbePaths& paths) {
+    maya::platform::HostRamFigure ram{0, true};
+    if (available) ram.bytes = available();
+    else ram = maya::platform::host_ram_to_size_from(paths);
+    const uint64_t all = ram_need(x), have = ram.bytes;
     if (have >= all + kRamHeadroom) return true;
-    char m[200];
-    std::snprintf(m, sizeof m, "the experts need %.1f GiB of RAM and %.1f GiB for the system, %.1f GiB are free (experts on "
-                  "the drive: a later unit)", all / 1073741824.0, kRamHeadroom / 1073741824.0, have / 1073741824.0);
+    char m[280];
+    std::snprintf(m, sizeof m, "the experts need %.1f GiB of RAM and %.1f GiB for the system, %.1f GiB are %s (experts on "
+                  "the drive: a later unit)", all / 1073741824.0, kRamHeadroom / 1073741824.0, have / 1073741824.0,
+                  ram.known ? "free" : "assumed: this system's free RAM is unknown");
     err = m;
     return false;
 }

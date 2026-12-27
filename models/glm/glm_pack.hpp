@@ -424,18 +424,22 @@ inline ModelSpec describe_placed(const Pack& p, std::vector<Card>& cards) {
     return s;
 }
 
+inline constexpr const char* kRamUnknownNote = "this system's free RAM is unknown: sized as if 4 GiB were free (SAGUARO_GLM_RAM_GB names the experts' share)";
+static_assert(maya::platform::kUnknownHostRam == 4ull << 30);
+
 // describe() for the registry (total: a pack that will not read declares the empty shape, and says why in the notes).
-inline ModelSpec describe_config(const ModelConfig& cfg) {
+inline ModelSpec describe_config_on(const ModelConfig& cfg, const maya::platform::RamProbePaths& paths) {
     Pack p;
     std::vector<Card> cards;
     std::string why;
     if (read_pack(cfg.pack, p, why)) {
         if (why = place(cfg, p, cards); why.empty()) {
             const int64_t ctx = context_of(p.geometry, cfg.max_context);
-            const uint64_t free_ram = maya::platform::host_ram_available_bytes().value_or(0);
-            book_prompt_ram(p.geometry, cards, free_ram);
-            share_ram_tier(p, cards, ram_tier_bytes(p, cards, ctx, free_ram));
+            const maya::platform::HostRamFigure ram = maya::platform::host_ram_to_size_from(paths);
+            book_prompt_ram(p.geometry, cards, ram.bytes);
+            share_ram_tier(p, cards, ram_tier_bytes(p, cards, ctx, ram.bytes));
             ModelSpec s = describe_placed(p, cards);
+            if (!ram.known) s.placement->notes.push_back(kRamUnknownNote);
             if (cfg.topology.devices.size() == cards.size())
                 for (size_t i = 0; i < cards.size(); ++i) s.placement->devices[i].numa = cfg.topology.devices[i].numa_node;
             return s;
@@ -448,5 +452,6 @@ inline ModelSpec describe_config(const ModelConfig& cfg) {
     s.placement->notes.push_back(why);
     return s;
 }
+inline ModelSpec describe_config(const ModelConfig& cfg) { return describe_config_on(cfg, {}); }
 
 }  // namespace saguaro::model::glm

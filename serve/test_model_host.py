@@ -1030,6 +1030,7 @@ def fake_reference(prompt, n, draft=0):
 
 
 @unittest.skipUnless(FAKE and FAKE_PACK and NC_RUN and Path(FAKE).exists(),
+                     f"saguaro-model-fake is not built: {FAKE}" if FAKE and not Path(FAKE).exists() else
                      "no fake-card run asked (MODEL_HOST_TEST_FAKE / _FAKE_PACK / _NC_RUN)")
 class HostFakeCardsTest(unittest.TestCase):
     P1 = [(i * 37 + 11) % 240 for i in range(48)]

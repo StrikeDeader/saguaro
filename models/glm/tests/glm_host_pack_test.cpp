@@ -164,6 +164,17 @@ int main() {
         for (const DevicePlace& d : s.placement->devices) sum += d.host_bytes;
         CHECK(s.placement->expert_ram_pinned && !s.placement->expert_ram_whole);
         CHECK(s.placement->expert_ram_bytes == all + 16 * (2 * 1088ull + 2176ull));   // (never more than there is, and where a miss lands)
+        {   // free RAM that cannot be read: the careful size, said; not the figure 0
+            maya::platform::RamProbePaths nothing;
+            nothing.meminfo = "/nonexistent/meminfo";
+            unsetenv("SAGUARO_GLM_RAM_GB");
+            const ModelSpec u = gs::describe_config_on(cfg, nothing);
+            setenv("SAGUARO_GLM_RAM_GB", "100", 1);
+            std::vector<gs::Card> want = cards;
+            gs::book_prompt_ram(p.geometry, want, maya::platform::kUnknownHostRam);
+            CHECK(u.placement->notes.back() == gs::kRamUnknownNote && u.placement->devices[2].host_bytes == want[2].pinned);
+            CHECK(want[2].pinned > 96 * 2176 && u.placement->expert_ram_bytes == 0);   // (4 GiB is under the 6 left free)
+        }
         gs::share_ram_tier(p, cards, all);
         CHECK(cards[0].ram == 16 * 1088ull && cards[1].ram == 16 * 1088ull && cards[2].ram == 3 * 16 * 2176ull);
         // the prompt path's pinned RAM beside it: chunks of 8192 x 64 floats twice, 2 x 4 more a card hands on, the ring

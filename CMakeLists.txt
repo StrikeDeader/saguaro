@@ -4065,13 +4065,17 @@ if(MAYA_BUILD_TESTS)
     if(NOT (MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP))
       # NemoChonk TINY on two (and four) gpu::fake cards through the host + its driver: greedy equals one card's
       # + Glimmer TINY over two and four (host-seat) cards: the layer split and exec's TP2 x 2 equal one card
-      add_test(NAME host_fake_cards_py COMMAND ${Python3_EXECUTABLE} -m unittest serve.test_model_host.HostFakeCardsTest
-               serve.test_model_host.HostGlimmerCardsTest serve.test_model_host.HostGlimmerConfigTest WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-      set_tests_properties(host_fake_cards_py PROPERTIES TIMEOUT 1200 LABELS host
+      # (two tests: the first is skipped, and says why, when saguaro-model-fake is not built)
+      add_test(NAME host_fake_cards_py COMMAND ${Python3_EXECUTABLE} -m unittest -v serve.test_model_host.HostFakeCardsTest
+               WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+      set_tests_properties(host_fake_cards_py PROPERTIES SKIP_REGULAR_EXPRESSION "saguaro-model-fake is not built")
+      add_test(NAME host_glimmer_cards_py COMMAND ${Python3_EXECUTABLE} -m unittest serve.test_model_host.HostGlimmerCardsTest
+               serve.test_model_host.HostGlimmerConfigTest WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+      set_tests_properties(host_fake_cards_py host_glimmer_cards_py PROPERTIES TIMEOUT 1200 LABELS host
                            FIXTURES_REQUIRED "nemochonk_fixtures;glimmer_fixtures"
                            ENVIRONMENT "MODEL_HOST_TEST_FAKE=$<TARGET_FILE:saguaro-model-fake>;MODEL_HOST_TEST_FAKE_PACK=${PROJECT_BINARY_DIR}/nemochonk-fixtures/tiny-mx.blk.gguf;MODEL_HOST_TEST_NC_RUN=$<TARGET_FILE:nemochonk_model_run>;MODEL_HOST_TEST_GLM_BIN=$<TARGET_FILE:saguaro-model>;MODEL_HOST_TEST_GLM_PACK=${PROJECT_BINARY_DIR}/glimmer-fixtures/tiny-glimmer.gguf")
       if(MAYA_KERNELS_METAL)   # (two and four cards: the CPU build's gpu::fake; Metal has one)
-        set_tests_properties(host_place_test host_fake_cards_py PROPERTIES DISABLED TRUE)
+        set_tests_properties(host_place_test host_fake_cards_py host_glimmer_cards_py PROPERTIES DISABLED TRUE)
       endif()
     endif()
   endif()
