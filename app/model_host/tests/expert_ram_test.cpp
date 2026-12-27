@@ -37,8 +37,8 @@ static const Row kRows[] = {
     {"ds4", 1, 15360, 11335680, 6675329984, 151040917504, 0, false, false},         // 1017-GSQ-RCO-IQ2_XS
     {"mm3", 4, 7296, 15074142, 4905370624, 109980942336, 0, false, true},           // Flash-Maya-S-IQ2_XXS (a slot: the average)
     {"glm", 4, 12096, 12976480, 2881977088, 125467397888, 0, false, true},          // Flash-Maya-L-IQ3_S (the tier: part of them)
-    {"hy4", 1, 20992, 1825536, 7526001972, 67498311680, 0, false, false},           // every expert IQ2_XXS: 4-bit copies, a quarter of 251 GiB
-    {"hy4-S", 1, 20992, 2213957, 7526001972, 0, 0, false, false},                   // Maya-S-IQ2_S (IQ3_XXS layers): none
+    {"hy4", 1, 20992, 1825536, 8101478708, 67498311680, 0, false, false},           // every expert IQ2_XXS: 4-bit copies, a quarter of 251 GiB
+    {"hy4-S", 1, 20992, 2213957, 8101478708, 0, 0, false, false},                   // Maya-S-IQ2_S (IQ3_XXS layers): none
 };
 
 struct Out {

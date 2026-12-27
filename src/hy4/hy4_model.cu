@@ -20,6 +20,7 @@
 #include "hy4_tp.hpp"
 #include "hy4_pack.hpp"
 #include "hy4_plan.hpp"
+#include "hy4_scratch.hpp"
 #include "hy4_pstream.hpp"
 #include "hy4_ring.hpp"
 #include "hy4_snap.hpp"
@@ -2364,33 +2365,19 @@ struct Model::Impl {
         return gp.wcache + wc_map.back().second;
     }
     // (H, ff: the most heads and the widest dense / shared FFN a layer gives the GPU - a tensor-parallel member's share)
-    size_t scratch_floats(size_t& f16, size_t& ints, size_t H = 64, size_t ff = 0) const {
-        if (ff == 0) ff = (size_t) g.n_ff;
-        const size_t E = g.n_embd, hc = g.hc, maxk = (size_t) g.ix_top_k + g.ix_kpool, T = (size_t) Tc;
-        const size_t A = (size_t) ta();   // (the attention's rows: HY4_ATTN_SUB's sub-chunk)
-        const size_t lat = g.n_lat, ffe = g.n_ff_exp, npool = (size_t) (o.max_ctx / g.ix_kpool + 1);
-        const size_t egc = (size_t) std::max(1, pk.eg.cols()) * std::max(1, pk.eg.head_dim);
-        size_t f = T * hc * E + 2 * T * E + 4 * A * E + T * hc + 2 * A * g.q_lora + A * H * g.k_mla + A * H * g.kv_row() +
-                   A * g.kv_row() + A * H * g.kv_lora + 2 * A * H * g.v_mla + std::max(3 * A * ff, 3 * T * ffe) +
-                   T * g.n_expert + T * 16 + 2 * T * lat;
-        f += W * lat * 2 / 32 + 16 * W * ffe + 16 * W * ffe / 32 + 16 * W * lat;               // (the token path)
-        f += k::attn_ws_floats(kSub, (int) H, g.kv_lora, (int) maxk) + kSub * npool;           // (the sub-batches)
-        f += A * (g.ix_heads * g.ix_dim + 3 * g.ix_dim + g.ix_heads) + A + A * egc + A * (hc + 1) * E + T * E;
-        f += 16 * T * lat + W * E + (size_t) W * g.n_vocab;                                     // (the sets' y, head)
-        f += W * E / 32;                                                                        // (the side stream's)
-        const size_t qk = std::max({H * (size_t) g.v_mla, ff, H * (size_t) g.kv_lora, (size_t) g.q_lora, egc, E});
-        f16 = std::max(A * qk, T * std::max({E, lat, ffe})) + kBand + 16 * T * ffe + (lat16_on ? T * lat : 0) +
-              (A < T ? kWCache : 0);
-        ints = T * 16 + 3 * T + A * maxk + A + 2 * 16 * T + 1024 + 4 * 16 * W + W * qk / 4 + 2 * W * lat / 4 +
-               16 * W * ffe / 4 + A * egc / 4 + W * E / 4;
-        return f;
-    }
+    // (the sums: hy4_scratch.hpp, the model host's plan counts by them too)
+    static_assert(kScrWin == (size_t) W && kScrSub == (size_t) kSub && kScrBand == kBand && kScrWCache == kWCache &&
+                  kScrDenseBase == kDenseBase && kScrDenseTop == kDenseTop && kScrStage == (size_t) kStage);
     size_t scratch_bytes(size_t H = 64, size_t ff = 0) const {
-        size_t f16 = 0, ints = 0;
-        const size_t f = scratch_floats(f16, ints, H, ff);
-        const size_t att = dense_att_values(kSub, H, (size_t) g.n_swa, (size_t) dense_max);
-        return f * 4 + f16 * 2 + ints * 4 + att * 6 + (size_t) kSub * dense_max * 4 + deq_rows() * g.kv_row() * 2 +
-               pick_bytes() + (96u << 20);
+        ScratchIn in;
+        in.T = (size_t) Tc;
+        in.A = (size_t) ta();   // (the attention's rows: HY4_ATTN_SUB's sub-chunk)
+        in.max_ctx = o.max_ctx;
+        in.dense_max = (size_t) dense_max;
+        in.H = H;
+        in.ff = ff;
+        in.lat16 = lat16_on;
+        return hy4::scratch_bytes(g, pk.eg, in) + pick_bytes();
     }
 
     int main_gi = 0;
@@ -2685,6 +2672,9 @@ struct Model::Impl {
         //  gives way (Impl::give_way); the plan's budget prints as its own line below.)
         const double hip_later = (double) (2u * (512u * 16u * 8192u + 512u * 16u * 1024u) + 320u * 1048576u);
         for (double& f : free_b) f -= hip_later;
+#else
+        if (o.external_state)   // (no warm-up on this path: what the first request allocates is kept free)
+            for (double& f : free_b) f -= (double) first_use_bytes((size_t) Tc, false);
 #endif
         for (size_t i = 0; i < devs.size(); ++i) late.set_room(i, (size_t) std::max(0.0, free_b[i]));
         // the main GPU: the head's, the drafts', the window's coordination - the fastest memory (then the most VRAM)
@@ -5210,9 +5200,8 @@ struct Model::Impl {
             err = "--mtp and --dfly2: one drafter at a time (the MTP block, or the DFly2 drafter)";
             return false;
         }
-        if (o.external_state && (o.gpus.size() != 1 || o.tp > 1 || o.mtp || o.dfly2 || o.kv_streaming != 0 ||
-                                 o.snap_every > 0 || o.vision)) {
-            err = "external state: one GPU, no drafter, no KV streaming, no restore points, no pictures";
+        if (const char* no = o.external_state ? external_refusal(o) : nullptr) {
+            err = std::string("external state: ") + no;
             return false;
         }
         if (!pk.load(o.pack, err)) return false;
@@ -13082,8 +13071,8 @@ bool Model::bind_state(const StateView& v, int64_t pos, std::string& err) {
         return false;
     }
     const StateShape s = state_shape();
-    if (!s.whole() || !v.latent || !v.pool || !v.rings || !v.tail || pos < 0 || pos > v.cells) {
-        err = "bind_state: position " + std::to_string(pos) + " of a state of " + std::to_string(v.cells) + " positions";
+    if (!state_holds(s, v, pos, err)) {
+        err = "bind_state: " + err;
         return false;
     }
     size_t at = 0, ix = 0;

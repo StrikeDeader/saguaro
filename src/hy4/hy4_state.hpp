@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace hy4 {
@@ -54,6 +55,32 @@ struct StateView {
     uint8_t* rings = nullptr;
     const int32_t* tail = nullptr;   // (host) token at position p in slot p % kStateTail
     int64_t cells = 0;
+    size_t latent_bytes = 0, pool_bytes = 0, rings_bytes = 0;   // what the three hold
 };
+
+// whether a view holds `cells` positions of this shape and pos is one of them
+inline bool state_holds(const StateShape& s, const StateView& v, int64_t pos, std::string& err) {
+    const size_t nix = (size_t) s.indexed();
+    auto runs = [&](const uint8_t* p, size_t have, size_t cell) {   // (by division: no product to overflow)
+        return nix == 0 || cell == 0 || (p != nullptr && have / nix / cell >= (size_t) v.cells);
+    };
+    if (!s.whole() || v.cells < 0 || v.tail == nullptr || pos < 0 || pos > v.cells) {
+        err = "position " + std::to_string(pos) + " of a state of " + std::to_string(v.cells) + " positions";
+        return false;
+    }
+    if (!runs(v.latent, v.latent_bytes, s.latent_cell()) || !runs(v.pool, v.pool_bytes, s.pool_cell()) ||
+        v.rings == nullptr || v.rings_bytes < s.rings_bytes()) {
+        err = "the conversation's memory is smaller than its " + std::to_string(v.cells) + " positions (latent " +
+              std::to_string(v.latent_bytes) + ", ix_pool " + std::to_string(v.pool_bytes) + ", rings " +
+              std::to_string(v.rings_bytes) + " bytes; the rings take " + std::to_string(s.rings_bytes()) + ")";
+        return false;
+    }
+    return true;
+}
+
+// n tokens from position pos on into a tail (the last kStateTail stay)
+inline void tail_put(int32_t* tail, int64_t pos, const int32_t* ids, size_t n) {
+    for (size_t i = n > (size_t) kStateTail ? n - kStateTail : 0; i < n; ++i) tail[(pos + (int64_t) i) % kStateTail] = ids[i];
+}
 
 }  // namespace hy4

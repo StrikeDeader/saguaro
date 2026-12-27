@@ -2,7 +2,9 @@
 // GGUF header (the same declaration from both), the parts' sizes and layout, the placement, the refusals, and the parts
 // through the host's Store (growth, checkpoint, save and load).
 #include "hy4/hy4_family.hpp"
+#include "hy4/hy4_run.hpp"
 #include "hy4/hy4_spec.hpp"
+#include "hy4_model.hpp"   // (Options and external_refusal: no GPU header in it)
 
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
@@ -133,6 +135,32 @@ static bool same(const sm::ModelSpec& a, const sm::ModelSpec& b) {
            a.placement->devices[0].work_bytes == b.placement->devices[0].work_bytes;
 }
 
+// engram.bin's sizes alone: all the declaration reads of it
+static void write_engram(const fs::path& d, int ngram, int modules = 2, int heads = 2, int dim = 64) {
+    const int32_t h[7] = {1000, modules, ngram, heads, dim, 0, 4096};
+    std::ofstream(d / "engram.bin", std::ios::binary).write("HYE1", 4).write((const char*) h, sizeof h);
+}
+
+// an engine that reads the tail as bind_state does and says what the Engram's n-grams would see
+struct FakeEngine {
+    bool forward_ok = true, settle_ok = true;
+    int binds = 0;
+    std::vector<int32_t> seen;   // the 7 tokens before the position of the last forward
+    int64_t pos = 0;
+    const int32_t* tail = nullptr;
+    bool bind_state(const ::hy4::StateView& v, int64_t p, std::string&) { return ++binds, tail = v.tail, pos = p, true; }
+    bool forward(const int*, int, int64_t, int, float*, std::string& e) {
+        seen.clear();
+        for (int64_t p = std::max<int64_t>(0, pos - 7); p < pos; ++p) seen.push_back(tail[p % 8]);
+        if (!forward_ok) e = "forward";
+        return forward_ok;
+    }
+    bool settle(std::string& e) {
+        if (!settle_ok) e = "settle";
+        return settle_ok;
+    }
+};
+
 static bool refuses(const sm::ModelConfig& cfg, const char* word) {
     hf::Hy4Family m(cfg);
     const sm::Status s = m.bind({});
@@ -189,6 +217,33 @@ int main() {
     shorter.max_context = 1000;   // (rounded up to whole groups: 1008)
     CHECK(hf::describe_config(shorter).state[2].fixed_bytes == 2 * ((1008 * 1152 + 255) / 256 * 256) + 2 * 1008 * 1024);
 
+    // ---- the plan's figures
+    {   // the card's buffers: the engine's sum (a number of its old in-class one), the first request's, 128 staging slots
+        hf::Geometry geo;
+        std::string err;
+        CHECK(hf::read_geometry(cfg.pack, geo, err));
+        ::hy4::ScratchIn in;
+        in.max_ctx = 4096;
+        const size_t base = ::hy4::scratch_bytes(geo.pack.g, geo.pack.eg, in);
+        CHECK(base == 762549504u);
+        const uint64_t slot = 3 * 557056 / 8 + 768, first = (72ull << 20) + (1024 * 24 * 17 + 17 * 1024 + 256) * 4 + 65536;
+        CHECK(s.placement->devices[0].work_bytes == base + first + 128 * slot);
+        // HY4_ATTN_SUB: fewer attention rows, and the decoded matrices' cache (80 Mi F16 values) beside them
+        in.A = 256;
+        const size_t sub = ::hy4::scratch_bytes(geo.pack.g, geo.pack.eg, in);
+        CHECK(sub == 601914880u);
+        ::setenv("SAGUARO_HY4_ATTN_SUB", "256", 1);
+        CHECK(hf::describe_config(cfg).placement->devices[0].work_bytes == sub + first + 128 * slot);
+        ::unsetenv("SAGUARO_HY4_ATTN_SUB");
+        in.A = 1024, in.dense_max = 16384;
+        ::setenv("SAGUARO_HY4_DENSE_MAX", "16384", 1);
+        CHECK(hf::describe_config(cfg).placement->devices[0].work_bytes ==
+              ::hy4::scratch_bytes(geo.pack.g, geo.pack.eg, in) + first + 128 * slot);
+        ::unsetenv("SAGUARO_HY4_DENSE_MAX");
+        // the pinned host memory: h_x, h_eg (one byte), h_valid + h_pos, h_ids + h_w, h_lat + h_cpu, the bounce, the maps
+        CHECK(s.placement->devices[0].host_bytes == 1024 * (4 * 2 * 256 + 1 + 16 + 128 + 2 * 4 * 256) + 128 * slot + 64);
+    }
+
     // ---- what is not there yet, by name
     sm::ModelConfig two = cfg;
     two.devices = {0, 1};
@@ -211,6 +266,28 @@ int main() {
     sm::ModelConfig dr = cfg;
     dr.draft = 2;
     CHECK(refuses(dr, "drafter"));
+    // (switches of the environment: before the load, and only where they change something)
+    ::setenv("SAGUARO_HY4_RING_SLACK", "2048", 1);
+    CHECK(refuses(cfg, "SAGUARO_HY4_RING_SLACK=2048"));
+    ::setenv("SAGUARO_HY4_RING_SLACK", "512", 1);   // (under a chunk: the same rings)
+    CHECK(refuses(cfg, "no GPU engine"));
+    ::unsetenv("SAGUARO_HY4_RING_SLACK");
+    ::setenv("SAGUARO_HY4_PSTREAM", "1", 1);
+    CHECK(refuses(cfg, "SAGUARO_HY4_PSTREAM"));
+    ::unsetenv("SAGUARO_HY4_PSTREAM");
+    // (the Engram's sizes: declared up to 8 tokens an n-gram, refused past it - the engine's load is not needed to say so)
+    write_folder(dir / "eg", "hy_v4_flash", 16);
+    sm::ModelConfig eg = cfg;
+    eg.pack = (dir / "eg").string();
+    for (int n : {8, 12, 1}) {
+        write_engram(dir / "eg", n);
+        CHECK(hf::describe_config(eg).state.empty() == (n != 8));
+        CHECK(refuses(eg, n == 8 ? "no GPU engine" : "n-grams of"));
+    }
+    write_engram(dir / "eg", 3, 2, 2, 40);   // (rows of no whole 32)
+    CHECK(refuses(eg, "Engram geometry"));
+    write_engram(dir / "eg", 3);             // (h_eg: 2 layers x 4 columns x 64 bytes a token, not 1)
+    CHECK(hf::describe_config(eg).placement->devices[0].host_bytes == s.placement->devices[0].host_bytes + 1024 * 511);
     sm::ModelConfig vi = cfg;
     vi.mmproj = "x.gguf";
     CHECK(refuses(vi, "pictures"));
@@ -221,6 +298,67 @@ int main() {
         sm::ReadCtx rc;
         CHECK(!m.prefill(sm::SeqView{}, {&tok, 1}, rc).ok);
         CHECK(m.read_chunk() == 1024);
+    }
+
+    // ---- the engine's guard: the adapter's options pass, each other one does not
+    {
+        ::hy4::Options ok;
+        ok.gpus = {0}, ok.tp = 0, ok.kv = 0, ok.kv_streaming = 0, ok.kv_spill = 0, ok.vision = false;
+        CHECK(::hy4::external_refusal(ok) == nullptr);
+        auto no = [&](auto set) {
+            ::hy4::Options o = ok;
+            set(o);
+            return ::hy4::external_refusal(o) != nullptr;
+        };
+        using O = ::hy4::Options;
+        CHECK(no([](O& o) { o.gpus = {0, 1}; }) && no([](O& o) { o.gpus.clear(); }) && no([](O& o) { o.tp = -1; }));
+        CHECK(no([](O& o) { o.tp = 2; }) && no([](O& o) { o.layer_split = {4}; }) && no([](O& o) { o.kv = -1; }));
+        CHECK(no([](O& o) { o.kv_streaming = -1; }) && no([](O& o) { o.kv_resident = 4096; }) && no([](O& o) { o.kv_spill = -1; }));
+        CHECK(no([](O& o) { o.mtp = true; }) && no([](O& o) { o.dfly2 = true; }) && no([](O& o) { o.vision = true; }));
+        CHECK(no([](O& o) { o.snap_every = 4096; }));
+    }
+
+    // ---- one call: memory shorter than it says is refused before the engine, and a failed call changes no history
+    {
+        const ::hy4::StateShape sh = [&] {
+            hf::Geometry geo;
+            std::string err;
+            CHECK(hf::read_geometry(cfg.pack, geo, err));
+            return hf::state_shape(geo.pack.g, cfg.max_context);
+        }();
+        const int64_t cells = 64;
+        std::vector<uint8_t> lat(2 * 64 * sh.latent_cell()), pool(2 * 64 * sh.pool_cell()), rings(sh.rings_bytes());
+        std::vector<int32_t> tail(8, -1), ids(20);
+        for (int i = 0; i < 20; ++i) ids[(size_t) i] = 100 + i;
+        std::vector<sm::PartView> parts((size_t) hf::kParts);
+        parts[hf::kLatent].vram = {lat.data(), lat.size(), cells};
+        parts[hf::kPool].vram = {pool.data(), pool.size(), cells};
+        parts[hf::kRings].vram = {rings.data(), rings.size(), 0};
+        parts[hf::kTail].host = {tail.data(), 32, 0};
+        sm::SeqView row;
+        row.kv.parts = parts;
+        FakeEngine en;
+        auto run = [&](int64_t pos, size_t n) {
+            row.pos = pos;
+            return hf::run_row(en, sh, row, std::span<const int32_t>(ids).subspan((size_t) pos, n), nullptr);
+        };
+        for (int part : {hf::kLatent, hf::kPool, hf::kRings}) {
+            --parts[(size_t) part].vram.bytes;
+            CHECK(!run(0, 1).ok && en.binds == 0);
+            ++parts[(size_t) part].vram.bytes;
+        }
+        CHECK(run(0, 10).ok && en.binds == 1);
+        const std::vector<int32_t> before = tail, hist = {103, 104, 105, 106, 107, 108, 109};
+        for (int bad = 0; bad < 2; ++bad) {   // (the forward fails; the forward passes and the card's wait fails)
+            en.forward_ok = bad != 0, en.settle_ok = bad != 1;
+            const sm::Status st = run(10, 6);
+            CHECK(!st.ok && st.message.find(bad ? "settle" : "forward") != std::string::npos && tail == before);
+        }
+        en.forward_ok = en.settle_ok = true;
+        CHECK(run(10, 6).ok && en.seen == hist);   // (the same call again: the true tokens before it)
+        CHECK(run(16, 1).ok && en.seen == std::vector<int32_t>({109, 110, 111, 112, 113, 114, 115}));
+        // (a step whose second row failed: the first one's token stands in a slot no n-gram at its position reads)
+        CHECK(run(16, 1).ok && en.seen == std::vector<int32_t>({109, 110, 111, 112, 113, 114, 115}));
     }
 
     // ---- the parts in the Store: a row written at one size is found at the next, by the engine's own addressing
