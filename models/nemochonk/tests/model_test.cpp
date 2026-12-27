@@ -88,6 +88,11 @@ constexpr bool kOnCard = true;
 #else
 constexpr bool kOnCard = false;
 #endif
+#if defined(__aarch64__)
+constexpr bool kArm = true;
+#else
+constexpr bool kArm = false;
+#endif
 
 static void run(const std::string& lay, Store store) {
     const bool f32_ref = store == Store::f32;
@@ -96,7 +101,9 @@ static void run(const std::string& lay, Store store) {
     // flipped rounding (~2^-9 an element), and the tiny model's near-tie picks (index margins to 0.0046, the
     // manifest's) turn a moved score into another pick set - the per-row bar is the CPU core's bit-match, the
     // card's is the pool (G1, 12-20: 0.79-0.96 of the rows at the NC bar, top-1 0.975)
-    const bool pooled = store == Store::i8 || (kOnCard && lay != "f32");
+    // (an ARM CPU's float order differs from the x86 goldens' the same way: one BF16 activation 2 ulps from its rounding
+    // edge, row 36 of block 0's attn_output, is all that moves the read there)
+    const bool pooled = store == Store::i8 || ((kOnCard || kArm) && lay != "f32");
     const double t1_bar = f32_ref && !pooled ? 1.0 : 0.95;
     const Golden g(fixture("tiny-" + lay + ".ncg"));
     const std::vector<int32_t> tok = g.tokens();
