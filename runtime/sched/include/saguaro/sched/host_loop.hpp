@@ -55,6 +55,8 @@ struct HostConfig {
     int lanes = 0;           // steps under way at once, at most the model's lanes() (0: those)
     int group_min = 4;       // ... each with this many chats at least: on two T4 pairs one step over 6 chats beats two over 3
                              // (103 against 95 tok/s); at 4 and at 8 chats both ways are level
+    bool keep_lanes = false; // a chat decodes in one lane, the lanes level within one chat (QFN's slot groups and
+                             // SAGUARO_REGROUP); group_min is then 1
     int chunk = 512;         // prompt tokens a prefill call
     // Beside decoding rows, one row's call at a time.  0: a call of about beside_ms (at least 512 tokens), then one step.
     // Above 0 (QFN: SAGUARO_BATCH_DECODE_SHARE, 0.5; 1 for its reads on a layer split): decoding gets up to this share of the
@@ -259,6 +261,7 @@ private:
         bool pic_gpu = false;
         std::vector<conv::Record*> pic_parked;
         int lane = -1;              // the step it is in
+        int home = -1;              // keep_lanes: the lane it decodes in
         uint64_t turn = 0;          // its last step: the group takes the chats that waited longest
         Clock::time_point t_submit, t_admit, t_first, t_read;   // t_read: its read's last call, or its start
     };
@@ -305,6 +308,7 @@ private:
     int64_t read_chunk() const;
     /// Fills the free lanes: each takes the free decoding chats that waited longest, an even share of all of them.
     bool start_groups();
+    bool start_homes();
     void begin_group(int lane, std::vector<Row*> rows);
     void finish_group(int lane);
     bool decode_turn();   // fills the lanes and finishes the oldest step, with those of any other that has landed

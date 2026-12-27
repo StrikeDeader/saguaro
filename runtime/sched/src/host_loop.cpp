@@ -170,6 +170,7 @@ HostLoop::HostLoop(model::Model& m, const model::ModelSpec& spec, conv::Store& s
     vocab_ = (int) spec_.info.vocab;
     cfg_.rows = std::max(1, cfg_.rows);
     cfg_.chunk = std::max(1, cfg_.chunk);
+    if (cfg_.keep_lanes) cfg_.group_min = 1;
     drafter_ = cfg_.max_draft > 0 ? m_.drafter() : nullptr;
     if (drafter_) cfg_.max_draft = std::min(cfg_.max_draft, drafter_->max_drafts());
     else cfg_.max_draft = 0;
@@ -1422,7 +1423,37 @@ bool HostLoop::decode_turn() {
     return worked;
 }
 
+// keep_lanes: every lane steps its own chats; a new chat joins the lane with the fewest, and a lane two ahead of another
+// hands one over between its steps.
+bool HostLoop::start_homes() {
+    std::vector<int> n(groups_.size(), 0);
+    for (Row& r : rows_) {
+        if (!r.used || r.phase != Phase::decoding || r.cancel) r.home = -1;
+        if (r.home >= 0) ++n[(size_t) r.home];
+    }
+    const auto least = [&] { return (int) (std::min_element(n.begin(), n.end()) - n.begin()); };
+    for (Row& r : rows_)
+        if (r.used && r.phase == Phase::decoding && !r.cancel && r.home < 0) ++n[(size_t) (r.home = least())];
+    for (Row& r : rows_)
+        if (const int to = least(); r.home >= 0 && r.lane < 0 && n[(size_t) r.home] > n[(size_t) to] + 1)
+            --n[(size_t) r.home], ++n[(size_t) (r.home = to)];
+    std::vector<std::pair<uint64_t, int>> next;   // the lane that waited longest first
+    std::vector<std::vector<Row*>> ready(groups_.size());
+    for (Row& r : rows_)
+        if (r.home >= 0 && r.lane < 0 && !r.hold.sits_out(now_ms())) ready[(size_t) r.home].push_back(&r);
+    for (int l = 0; l < (int) groups_.size(); ++l) {
+        if (ready[(size_t) l].empty() || std::find(under_way_.begin(), under_way_.end(), l) != under_way_.end()) continue;
+        uint64_t turn = UINT64_MAX;
+        for (const Row* r : ready[(size_t) l]) turn = std::min(turn, r->turn);
+        next.emplace_back(turn, l);
+    }
+    std::sort(next.begin(), next.end());
+    for (const auto& [turn, l] : next) begin_group(l, std::move(ready[(size_t) l]));
+    return !next.empty();
+}
+
 bool HostLoop::start_groups() {
+    if (cfg_.keep_lanes) return start_homes();
     bool worked = false;
     for (;;) {
         std::vector<Row*> ready;

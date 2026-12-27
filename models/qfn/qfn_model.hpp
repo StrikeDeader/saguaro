@@ -49,6 +49,7 @@ public:
     saguaro::model::Status decode(const saguaro::model::Step& step, saguaro::model::StepOut& out) override;
     std::string bound_layout() const override;
     int lanes() const override;
+    bool lanes_keep_chats() const override { return true; }
     saguaro::model::Status reserve(const saguaro::model::StepShape& largest) override;
     saguaro::model::Status begin(int lane, const saguaro::model::Step& step, saguaro::model::StepOut& out) override;
     bool landed(int lane) override;

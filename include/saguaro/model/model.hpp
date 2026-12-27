@@ -549,6 +549,8 @@ public:
     // everything here from one thread; prefill() and the drafter may be called for other rows meanwhile.  Steps
     // land in the order they began.  A model of one stage keeps the defaults: begin() is the whole step.
     virtual int lanes() const { return 1; }
+    // Whether a chat stays in its lane from step to step (QFN's slot groups: a step is captured for the chats it holds).
+    virtual bool lanes_keep_chats() const { return false; }
     // Once, before the first step: the largest step a lane will carry (buffers, prepared stages).
     virtual Status reserve(const StepShape& /*largest*/) { return {}; }
     // After reserve(): the shapes steps will have, the most usual first.  What a shape's first step would pay for is
