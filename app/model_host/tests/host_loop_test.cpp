@@ -725,18 +725,18 @@ void refused_cases(bool device) {
         r.run();
     }
     for (const bool lost : {false, true}) {   // refused for good before anything ran: the chat ends, its conversation stays unless its state is unknown
-        Rig r(device, 2, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048, {}, 2);
+        Rig r(device, 4, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048, {}, 2);
         LanedModel& m = static_cast<LanedModel&>(*r.model);
-        for (int i = 0; i < 2; ++i) r.submit(i, prompt_of(94 + i, 20), 30);
-        while (r.ev.s[0].toks.size() < 5 || r.ev.s[1].toks.size() < 5) r.loop->step();
+        for (int i = 0; i < 4; ++i) r.submit(i, prompt_of(94 + i, 20), 30);
+        while (r.ev.s[3].toks.size() < 5) r.loop->step();
         m.refuse_lost = lost, m.refuse_at = m.begin_calls + 1;
         r.run();
         int ended = 0;
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < 4; ++i) {
             ended += !r.ev.s[i].error.empty();
             CHECK(!r.ev.s[i].error.empty() || r.ev.s[i].toks == toy::toy_greedy(prompt_of(94 + i, 20), 30));
         }
-        CHECK(ended == 1 && m.refused_rows == 1 && r.store->records().size() == (lost ? 1u : 2u));
+        CHECK(ended == 1 && m.refused_rows == 1 && r.store->records().size() == (lost ? 3u : 4u));
     }
     {   // never any room, alone: it ends with the reason after stuck_ms, its conversation kept
         Rig r(device, 1, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048, {}, 2);

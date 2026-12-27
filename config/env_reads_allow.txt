@@ -827,7 +827,6 @@ models/qfn/qfn_engine.cpp	SAGUARO_GFX12_CHUNK
 models/qfn/qfn_engine.cpp	SAGUARO_GFX12_DEFAULTS
 models/qfn/qfn_engine.cpp	SAGUARO_HC_REQ8
 models/qfn/qfn_engine.cpp	SAGUARO_HIP_COPY_STAMP
-models/qfn/qfn_engine.cpp	SAGUARO_HIP_QUEUE_PRIME
 models/qfn/qfn_engine.cpp	SAGUARO_HOST_CORE
 models/qfn/qfn_engine.cpp	SAGUARO_IDX_FP16
 models/qfn/qfn_engine.cpp	SAGUARO_IO_PF_STAGE
@@ -902,6 +901,7 @@ models/qfn/qfn_host_engine.cpp	SAGUARO_BATCH_GRAPH_LAYOUTS
 models/qfn/qfn_host_engine.cpp	SAGUARO_P2P_HANDOFF
 models/qfn/qfn_host_engine.cpp	SAGUARO_QFN_GIVE_WAY
 models/qfn/qfn_host_engine.cpp	SAGUARO_STAGE_SERVE
+models/qfn/qfn_host_engine.cpp	SAGUARO_VRAM_RESERVE_FLOOR
 models/qfn/qfn_kv_room.cpp	SAGUARO_KV_GROW_FLOOR
 models/qfn/qfn_kv_room.cpp	SAGUARO_KV_GROW_STEP
 models/qfn/qfn_model.cpp	SAGUARO_QFN_HOST_CONFIG
