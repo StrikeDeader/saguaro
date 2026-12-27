@@ -178,6 +178,22 @@ class StartStampTest(unittest.TestCase):
             self.assertIsNone(SG.refresh_engine(cfg))
             vision.assert_called_once_with(cfg, build_missing=True, at_start=True)
 
+    def test_glimmer_vision_exe_is_refreshed_at_a_start(self):
+        # a Glimmer config names its reader as top-level "vision_exe" (no "vision" dict): the start must
+        # still rebuild a stale/missing vision-glimmer, as --update's refresh_vision does
+        cfg = {**self.cfg, "vision_exe": str(self.build / "vision-glimmer")}
+        with mock.patch.object(SG, "refresh_vision", return_value=True) as vision:
+            self.assertIsNone(SG.refresh_start_vision(cfg))
+            vision.assert_called_once_with(cfg, build_missing=True, at_start=True)
+        other = {**self.cfg, "vision_exe": str(self.build / "vision-qfn")}
+        with mock.patch.object(SG, "refresh_vision", return_value=True) as vision:
+            SG.refresh_start_vision(other)
+            vision.assert_not_called()
+        metal = {**self.cfg, "backend": "metal", "vision_exe": str(self.build / "vision-glimmer")}
+        with mock.patch.object(SG, "refresh_vision", return_value=True) as vision:
+            SG.refresh_start_vision(metal)
+            vision.assert_not_called()
+
     def test_vision_only_build_at_a_start_says_so_with_the_supervisor_line(self):
         # engine current, reader missing: the start builds only the reader - the supervisor line still prints
         cfg = {**self.cfg, "vision": {"exe": str(self.build / "vision-glm")}}

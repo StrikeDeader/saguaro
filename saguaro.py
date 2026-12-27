@@ -4058,7 +4058,13 @@ def refresh_start_vision(cfg: dict) -> None:
     except Metal (refresh_metal_inputs, the reader's own stamp, already ran for Metal).  A reader that
     cannot be built stops the start, as the Metal reader's does: the engine must not start on a reader
     from another source."""
-    if cfg.get("backend") == "metal" or not isinstance(cfg.get("vision"), dict) or not cfg["vision"].get("exe"):
+    # (a Glimmer config names its reader as a top-level "vision_exe" + "mmproj", not a "vision" dict -
+    #  refresh_vision rebuilds it from there, so the start must reach it too, or a stale/missing
+    #  vision-glimmer is never rebuilt at a start)
+    glimmer = isinstance(cfg.get("vision_exe"), str) and \
+        str(cfg["vision_exe"]).rsplit("/", 1)[-1].rsplit("\\", 1)[-1].startswith("vision-glimmer")
+    if cfg.get("backend") == "metal" or not (
+            (isinstance(cfg.get("vision"), dict) and cfg["vision"].get("exe")) or glimmer):
         return
     if not refresh_vision(cfg, build_missing=True, at_start=True):
         fail("the picture reader did not compile (the reason is above): the engine from before does not match "
