@@ -114,7 +114,9 @@ struct SessionState {
 ///
 /// `slot` (SAGUARO_ELASTIC_SLOTS): 1 = a --batch slot's session, which batch windows read only for its sequence state
 /// (GDN, QSA K/V and indexer, PLE history) - no scratch, and the RoPE table is the stage session's (`share_rope`,
-/// its primary state); 2 = that, with the QSA arrays larger than a VMM chunk elastic (session_slot_fit backs them).
+/// its primary state); 2 = that, with the QSA arrays larger than a VMM chunk elastic (session_slot_fit backs them);
+/// 3 = 1 without the sequence state: gdn_state, ple_hist and every state's K/V (streamed: the host copy), pooled keys,
+/// tail and dead key are null until the caller points them at a conversation's memory (models/qfn/qfn_state.cpp).
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
                        int64_t layer_hi = -1, int slot = 0);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.

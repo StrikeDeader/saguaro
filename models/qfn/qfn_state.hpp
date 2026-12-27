@@ -55,8 +55,9 @@ public:
     StateBinding& operator=(const StateBinding&) = delete;
 
     // `seats`: the most conversations with work under way at once (the parallel rows, one more for a read beside them).
-    bool init(const strata::core::ModelGeometry& g, std::span<const StateStage> stages, int seats, int64_t max_cells,
-              std::string& err);
+    // `parts`: ModelSpec::state as qfn_spec.hpp's state_parts() declared it for the same stages.
+    bool init(const strata::core::ModelGeometry& g, std::span<const StateStage> stages, std::span<const StatePart> parts,
+              int seats, int64_t max_cells, std::string& err);
     int seats() const;
     strata::core::SessionState& session(size_t stage, int seat) const;
     uint64_t device_bytes(size_t stage) const;                // what init() took on the stage's card

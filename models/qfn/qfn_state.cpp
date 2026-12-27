@@ -1,0 +1,297 @@
+// models/qfn/qfn_state.cpp - see qfn_state.hpp.
+#include "qfn_state.hpp"
+
+#include "qfn_spec.hpp"
+
+#include "saguaro_qfn/core/layer.hpp"
+#include "saguaro_qfn/core/on_device.hpp"
+#include "saguaro_qfn/core/session.hpp"
+#include "saguaro_qfn/kernels/kv_stream.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstring>
+
+namespace saguaro::model::qfn {
+
+using strata::core::OnDevice;
+using strata::core::QsaState;
+using strata::core::SessionState;
+
+namespace {
+enum : size_t { kKv = 0, kScale, kPooled, kGdn, kPle, kTail, kPerStage };
+const char* const kNames[kPerStage] = {"kv_q8", "kv_scale", "pooled", "gdn", "ple_hist", "indexer_tail"};
+}  // namespace
+
+struct StateBinding::Impl {
+    struct Seat {
+        std::vector<std::unique_ptr<SessionState>> ses;   // a stage each
+        std::vector<SessionState*> view;
+        std::vector<const void*> at;                      // the parts' addresses the sessions point at
+        SeqState* seq = nullptr;
+        uint64_t conv = 0;
+        uint64_t stamp = 0;                               // the state's stamp the seat last saw
+        int64_t pos = -1;                                 // ... and where it stood
+        int64_t cells = 0;
+        uint64_t version = 0, used = 0;
+        bool busy = false;
+    };
+
+    strata::core::ModelGeometry g;
+    std::vector<StateStage> stages;
+    std::vector<uint64_t> bytes;
+    std::vector<void*> carves;
+    std::vector<int> carve_dev;
+    std::vector<Seat> seats;
+    int64_t max_cells = 0;
+    size_t seq_part = 0;
+    uint64_t tick = 0, versions = 0, stamps = 0;
+
+    ~Impl() {
+        for (Seat& s : seats)
+            for (auto& u : s.ses)
+                if (u != nullptr && u->qsa_states != nullptr) strata::core::session_release(*u);
+        for (size_t i = 0; i < carves.size(); ++i) {
+            const OnDevice on(carve_dev[i]);
+            (void) cudaFree(carves[i]);
+        }
+    }
+
+    // The conversation's seat, else the idle one used longest ago.
+    int take(uint64_t conv) {
+        int best = -1;
+        for (size_t i = 0; i < seats.size(); ++i) {
+            if (seats[i].conv == conv) return (int) i;
+            if (!seats[i].busy && (best < 0 || seats[i].used < seats[(size_t) best].used)) best = (int) i;
+        }
+        return best;
+    }
+
+    // The arrays of `s` at the row's parts; true when an address moved.
+    bool point(Seat& s, const SeqView& row, std::string& err, bool& moved) {
+        std::vector<const void*> at;
+        int64_t cells = max_cells;
+        for (size_t k = 0; k < stages.size(); ++k)
+            for (size_t q = 0; q < kPerStage; ++q) {
+                const PartView& v = row.kv.parts[k * kPerStage + q];
+                SessionState& ss = *s.ses[k];
+                const bool host = q <= kScale && ss.qsa_alloc > 0 && ss.qsa_states[ss.qsa_ord0].kv_mode == 1;
+                const PartRegion& r = host ? v.host : v.vram;
+                if (r.base == nullptr && !(q == kGdn && ss.gdn_alloc == 0) && !(q != kGdn && q != kPle && ss.qsa_alloc == 0)) {
+                    err = std::string("the state part ") + kNames[q] + " of stage " + std::to_string(k) + " has no memory";
+                    return false;
+                }
+                if (q <= kPooled) cells = std::min(cells, r.cells);
+                at.push_back(r.base);
+                at.push_back((const void*) (uintptr_t) r.cells);   // (the runs' starts follow the region's cells)
+            }
+        s.cells = cells;
+        moved = at != s.at;
+        if (!moved) return true;
+        s.at = std::move(at);
+        const uint64_t cell_q = (uint64_t) (g.n_head_kv * g.head_dim), cell_s = (uint64_t) (g.n_head_kv * (g.head_dim / 64) * 2);
+        const uint64_t cell_p = (uint64_t) g.idx_key_dim * 4 / (uint64_t) g.idx_block, row_p = (uint64_t) g.idx_key_dim;
+        for (size_t k = 0; k < stages.size(); ++k) {
+            SessionState& ss = *s.ses[k];
+            const PartView* v = &row.kv.parts[k * kPerStage];
+            ss.gdn_state = (float*) v[kGdn].vram.base;
+            ss.ple_hist = (float*) v[kPle].vram.base;
+            for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+                QsaState& q = ss.qsa_states[ss.qsa_ord0 + j];
+                const bool host = q.kv_mode == 1;
+                const PartRegion &c = host ? v[kKv].host : v[kKv].vram, &sc = host ? v[kScale].host : v[kScale].vram;
+                uint8_t *cb = (uint8_t*) c.base, *sb = (uint8_t*) sc.base;
+                if (host) {   // (the kernels write through the address the card sees)
+                    const OnDevice on(stages[k].dev);
+                    void *cd = nullptr, *sd = nullptr;
+                    if (cudaHostGetDevicePointer(&cd, cb, 0) != cudaSuccess || cudaHostGetDevicePointer(&sd, sb, 0) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        err = "the conversation's K/V in RAM is not pinned for the card";
+                        return false;
+                    }
+                    cb = (uint8_t*) cd;
+                    sb = (uint8_t*) sd;
+                }
+                int8_t* kq = (int8_t*) (cb + (uint64_t) (2 * j * c.cells) * cell_q);
+                int8_t* vq = (int8_t*) (cb + (uint64_t) ((2 * j + 1) * c.cells) * cell_q);
+                uint16_t* ks = (uint16_t*) (sb + (uint64_t) (2 * j * sc.cells) * cell_s);
+                uint16_t* vs = (uint16_t*) (sb + (uint64_t) ((2 * j + 1) * sc.cells) * cell_s);
+                if (host) {
+                    q.host.k_q = kq, q.host.v_q = vq, q.host.k_scale = ks, q.host.v_scale = vs;
+                } else {
+                    q.k_q = kq, q.v_q = vq, q.k_scale = ks, q.v_scale = vs;
+                    q.n_slots = c.cells / g.idx_block;   // (what a cleared state zeroes)
+                }
+                q.idx_pooled = (float*) ((uint8_t*) v[kPooled].vram.base + (uint64_t) (j * v[kPooled].vram.cells) * cell_p);
+                q.idx_pooled_rows = v[kPooled].vram.cells / g.idx_block;
+                q.idx_tail = (float*) v[kTail].vram.base + (uint64_t) j * (uint64_t) g.idx_block * row_p;
+                q.idx_dead = q.idx_tail + (uint64_t) (g.idx_block - 1) * row_p;
+            }
+        }
+        return true;
+    }
+
+    // No page of an older state may be read from the card's cache.
+    void forget_pages(Seat& s) {
+        for (size_t k = 0; k < stages.size(); ++k) {
+            const OnDevice on(stages[k].dev);
+            SessionState& ss = *s.ses[k];
+            for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+                const QsaState& q = ss.qsa_states[ss.qsa_ord0 + j];
+                if (q.kv_mode == 1)
+                    strata::kernels::kv_stream_reset(q.map, nullptr, std::min(q.n_pages, strata::core::qsa_follow_backed_cells(q) / g.idx_block));
+            }
+            (void) cudaStreamSynchronize(nullptr);
+        }
+    }
+};
+
+StateBinding::StateBinding() = default;
+StateBinding::~StateBinding() = default;
+
+bool StateBinding::init(const strata::core::ModelGeometry& g, std::span<const StateStage> stages,
+                        std::span<const StatePart> parts, int seats, int64_t max_cells, std::string& err) {
+    auto m = std::make_unique<Impl>();
+    m->g = g;
+    m->stages.assign(stages.begin(), stages.end());
+    m->max_cells = max_cells;
+    m->seq_part = stages.size() * kPerStage;
+    bool named = parts.size() > m->seq_part && parts[m->seq_part].name == "seq";
+    for (size_t i = 0; named && i < m->seq_part; ++i) named = parts[i].name == kNames[i % kPerStage];
+    if (!named) {
+        err = "the declared state parts are not those of " + std::to_string(stages.size()) + " stages";
+        return false;
+    }
+    m->seats.resize((size_t) std::max(1, seats));
+    m->bytes.assign(stages.size(), 0);
+    for (size_t k = 0; k < stages.size(); ++k) {
+        const StateStage& st = stages[k];
+        const OnDevice on(st.dev);
+        const uint64_t bytes = strata::core::session_bytes(g, max_cells, st.own->k, st.layer_begin, st.layer_end, 3);
+        const QsaState* rope = g.n_qsa_layers() > 0 ? &st.own->qsa_states[st.own->qsa_primary()] : nullptr;
+        for (Impl::Seat& s : m->seats) {
+            void* buf = nullptr;
+            if (cudaMalloc(&buf, bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "the seats' sessions do not fit on card " + std::to_string(st.dev) + " (" + std::to_string(bytes >> 20) + " MiB each)";
+                return false;
+            }
+            m->carves.push_back(buf);
+            m->carve_dev.push_back(st.dev);
+            m->bytes[k] += bytes;
+            auto u = std::make_unique<SessionState>();
+            if (strata::core::session_init(g, max_cells, st.own->k, buf, *u, st.layer_begin, st.layer_end, 3, rope) == 0) {
+                err = "a seat's session could not be set up on card " + std::to_string(st.dev);
+                return false;
+            }
+            for (int64_t j = 0; j < u->qsa_alloc; ++j) {
+                const QsaState& q = u->qsa_states[u->qsa_ord0 + j];
+                const bool host = parts[k * kPerStage].tiers == saguaro::model::Tier::host;
+                if (!q.kv_int8 || q.idx_fp16 || (q.kv_mode == 1) != host) {
+                    err = !q.kv_int8 ? "the model host serves QFN with --kv int8 alone"
+                          : q.idx_fp16 ? "the model host does not serve SAGUARO_IDX_FP16"
+                                       : "the load streams the K/V and the declared parts do not (or the reverse)";
+                    return false;
+                }
+            }
+            s.view.push_back(u.get());
+            s.ses.push_back(std::move(u));
+        }
+    }
+    p_ = std::move(m);
+    return true;
+}
+
+int StateBinding::seats() const { return p_ ? (int) p_->seats.size() : 0; }
+SessionState& StateBinding::session(size_t stage, int seat) const { return *p_->seats[(size_t) seat].ses[stage]; }
+uint64_t StateBinding::device_bytes(size_t stage) const { return p_->bytes[stage]; }
+
+bool StateBinding::bind(const SeqView& row, RowState& out, std::string& err) {
+    Impl& m = *p_;
+    if (row.kv.parts.size() <= m.seq_part) {
+        err = "conversation " + std::to_string(row.conv) + " came without its state parts";
+        return false;
+    }
+    const int i = m.take(row.conv);
+    if (i < 0) {
+        err = "every seat has work under way";
+        return false;
+    }
+    Impl::Seat& s = m.seats[(size_t) i];
+    const bool other = s.conv != row.conv;
+    s.conv = 0;   // (an error on the way leaves the seat to nobody)
+    s.used = ++m.tick;
+    bool moved = false;
+    if (!m.point(s, row, err, moved)) {
+        s.at.clear();
+        return false;
+    }
+    s.seq = (SeqState*) row.kv.parts[m.seq_part].host.base;
+    if (s.seq == nullptr) {
+        err = "the state part seq has no memory";
+        return false;
+    }
+    // the arrays the seat keeps itself (a streamed state's page table, the shared RoPE rows) as far as the parts go
+    for (size_t k = 0; k < m.stages.size(); ++k) {
+        const OnDevice on(m.stages[k].dev);
+        if (!strata::core::session_host_fit(*s.ses[k], s.cells)) {
+            err = "no VRAM is left for " + std::to_string(s.cells) + " cells of context (out of memory)";
+            return false;
+        }
+    }
+    if (row.pos == 0) {
+        for (size_t k = 0; k < m.stages.size(); ++k) {
+            const OnDevice on(m.stages[k].dev);
+            strata::core::session_zero(*s.ses[k], m.g, nullptr, nullptr);
+            if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+                err = "the conversation's state could not be cleared";
+                return false;
+            }
+        }
+        *s.seq = SeqState{};
+        s.seq->bound = 1;
+        s.seq->stamp = ++m.stamps;
+    } else {
+        if (s.seq->bound == 0 || s.seq->pos != row.pos) {
+            err = "conversation " + std::to_string(row.conv) + " asks for position " + std::to_string(row.pos) +
+                  ", its state stands at " + std::to_string(s.seq->bound == 0 ? 0 : s.seq->pos);
+            return false;
+        }
+        m.stamps = std::max(m.stamps, s.seq->stamp);   // (one read back from disk)
+        if (other || moved || s.stamp != s.seq->stamp) m.forget_pages(s);   // set back, restored or moved since
+        for (auto& u : s.ses) {
+            u->ple_prev[0] = s.seq->prev[0];
+            u->ple_prev[1] = s.seq->prev[1];
+            u->rope_level = s.seq->rope_level;
+        }
+    }
+    s.stamp = s.seq->stamp;
+    s.pos = row.pos;
+    s.conv = row.conv;
+    if (other || moved || s.version == 0) s.version = ++m.versions;
+    out.seat = i;
+    out.stages = s.view;
+    out.version = s.version;
+    return true;
+}
+
+void StateBinding::stand(const RowState& row, int64_t pos, std::span<const int32_t> tail) {
+    Impl::Seat& s = p_->seats[(size_t) row.seat];
+    SeqState& q = *s.seq;
+    const size_t n = tail.size();
+    if (n >= 2) q.prev[0] = tail[n - 2], q.prev[1] = tail[n - 1];
+    else if (n == 1) q.prev[0] = q.prev[1], q.prev[1] = tail[0];
+    q.pos = pos;
+    q.rope_level = (int32_t) s.ses[0]->rope_level;
+    q.stamp = ++p_->stamps;
+    for (auto& u : s.ses) u->ple_prev[0] = q.prev[0], u->ple_prev[1] = q.prev[1];
+    s.stamp = q.stamp;
+    s.pos = pos;
+}
+
+int64_t StateBinding::standing(const RowState& row) const { return p_->seats[(size_t) row.seat].pos; }
+
+void StateBinding::busy(const RowState& row, bool on) { p_->seats[(size_t) row.seat].busy = on; }
+
+}  // namespace saguaro::model::qfn
