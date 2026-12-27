@@ -1,6 +1,8 @@
 // runtime/conv/src/store.cpp - conv::Store (store.hpp has the design).
 #include "saguaro/conv/store.hpp"
 
+#include "saguaro/conv/slot_grid.hpp"
+
 #include <algorithm>
 #include <map>
 #include <future>
@@ -29,6 +31,8 @@ namespace {
 constexpr int kMaxRoots = 8;          // the shared openings kept (one a client and project)
 constexpr int64_t kRootHint = -1;     // a root's file: the hint no conversation has (the server's ids are > 0)
 constexpr char kMagic[8] = {'S', 'G', 'C', 'V', '0', '0', '0', '1'};
+constexpr char kMagicPoints[8] = {'S', 'G', 'C', 'V', '0', '0', '0', '2'};   // ... with earlier restore points
+constexpr uint64_t kMaxPoints = 256;
 
 double ms_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -127,8 +131,10 @@ Store::Store(const model::ModelSpec& spec, mem::PartMemory& memory, StoreConfig 
     : spec_(spec), mem_(memory), cfg_(std::move(cfg)) {
     if (cfg_.max_cells <= 0) cfg_.max_cells = cfg_.initial_cells;
     cfg_.initial_cells = std::min(cfg_.initial_cells, cfg_.max_cells);
-    for (const model::StatePart& p : spec_.state) unit_ = std::max<int64_t>(unit_, p.unit);
-    cap_cells_ = unit_ > 1 ? (cfg_.max_cells + unit_ - 1) / unit_ * unit_ + unit_ : cfg_.max_cells;
+    int64_t unit = 1;
+    for (const model::StatePart& p : spec_.state) unit = std::max<int64_t>(unit, p.unit);
+    pad_ = unit > 1 ? 2 * unit : 0;
+    cap_cells_ = (cfg_.max_cells + unit - 1) / unit * unit + pad_;
     cfg_.part_dev.resize(spec_.state.size(), 0);
     for (size_t i = 0; i < spec_.state.size(); ++i)
         if (spec_.state[i].tiers == model::Tier::host) cfg_.part_dev[i] = -1;
@@ -207,6 +213,12 @@ Match Store::match(std::span<const int32_t> prompt, int64_t hint, std::span<cons
         bool ck = false;
         if (starts(r->fed)) len = (int64_t) r->fed.size();
         else if (starts(r->ckpt_tokens)) len = (int64_t) r->ckpt_tokens.size(), ck = true;
+        if (!r->points.empty() && (len == 0 || ck)) {   // the deepest earlier point the prompt still goes through
+            const size_t n = std::min(r->fed.size(), prompt.size());
+            const int64_t same = std::mismatch(r->fed.begin(), r->fed.begin() + (std::ptrdiff_t) n, prompt.begin()).first - r->fed.begin();
+            for (const Point& q : r->points)
+                if (q.pos > len && q.pos <= same && q.pos < (int64_t) prompt.size()) len = q.pos, ck = true;
+        }
         if (len == 0) continue;
         const bool hm = hint != 0 && r->hint == hint;
         if (!best.rec || len > best.reuse || (len == best.reuse && hm && !best_hint) ||
@@ -305,11 +317,18 @@ bool Store::alloc_views(Record& r, int64_t cells, std::string& err) {
         const int dev = p.tiers == model::Tier::host ? -1 : cfg_.part_dev[i];
         const int64_t pc = up(p, windowed(i) ? std::min(cells, cfg_.window_cells) : cells);   // (the window's cap)
         const size_t bytes = per_cell(p) ? (size_t) pc * p.bytes_per_cell : (size_t) p.fixed_bytes;
-        void* b = dev_alloc(dev, bytes, &r, !per_cell(p));
+        if (pinned(i) && i < r.kept.size() && r.kept[i].base) {   // (a parked one's is still there)
+            r.views[i].host = std::exchange(r.kept[i], model::PartRegion{});
+            r.views[i].split = r.views[i].host.cells;
+            continue;
+        }
+        void* b = pinned(i) ? host_alloc(bytes) : dev_alloc(dev, bytes, &r, !per_cell(p));
         if (!b) {
             short_ = true;
             err = "conv: no memory for part " + p.name + " (" + std::to_string(bytes) + " bytes on " +
                   (dev < 0 ? std::string("the host") : "device " + std::to_string(dev)) + ")";
+            for (size_t k = 0; k < i && k < r.kept.size(); ++k)   // (the parked record keeps what it had)
+                if (pinned(k) && r.kept_split[k] > 0) r.kept[k] = std::exchange(r.views[k].host, model::PartRegion{});
             free_views(r);
             return false;
         }
@@ -319,7 +338,7 @@ bool Store::alloc_views(Record& r, int64_t cells, std::string& err) {
         reg.bytes = bytes;
         reg.cells = per_cell(p) ? pc : 0;
         reg.dev = dev;
-        if (per_cell(p) && p.tiers == model::Tier::host) v.split = cells;   // a host-only part: all of it below split
+        if (per_cell(p) && p.tiers == model::Tier::host) v.split = pc;   // a host-only part: all of it below split
     }
     r.tier = Tier::device;
     recount(r);
@@ -329,14 +348,41 @@ bool Store::alloc_views(Record& r, int64_t cells, std::string& err) {
 void Store::free_views(Record& r) {
     for (size_t i = 0; i < r.views.size(); ++i) {
         model::PartRegion& reg = primary(spec_.state[i], r.views[i]);
-        if (reg.base) mem_.release(reg.base, reg.dev);
-        reg = model::PartRegion{};
+        release_region(i, reg);
         model::PartRegion& h = r.views[i].host;   // a windowed part's host region
         if (windowed(i) && h.base) mem_.release_pinned(h.base);
         if (windowed(i)) h = model::PartRegion{}, r.views[i].split = 0;
     }
     r.views.clear();
     r.cells = 0;
+}
+
+bool Store::pinned(size_t i) const {
+    const model::StatePart& p = spec_.state[i];
+    return per_cell(p) && p.tiers == model::Tier::host && p.pinned;
+}
+
+// A pinned host region's memory; refused: the idle conversations' clean copies leave for their files first.
+void* Store::host_alloc(size_t bytes) {
+    if (void* b = mem_.alloc_pinned(bytes)) return b;
+    return give_saved_copies(bytes) > 0 ? mem_.alloc_pinned(bytes) : nullptr;
+}
+
+void Store::release_region(size_t i, model::PartRegion& reg) {
+    if (reg.base && pinned(i)) mem_.release_pinned(reg.base);
+    else if (reg.base) mem_.release(reg.base, reg.dev);
+    reg = model::PartRegion{};
+}
+
+// Doubled from the first size; a state with pinned host parts (it may run to a million positions) in steps of 131072
+// from there on, so its memory follows its length.
+int64_t Store::cells_for(int64_t need) const {
+    constexpr int64_t kStep = 131072;
+    int64_t cells = std::max<int64_t>(1, cfg_.initial_cells);
+    const bool steps = std::any_of(spec_.state.begin(), spec_.state.end(), [](const model::StatePart& p) { return p.pinned; });
+    while (cells < need && !(steps && cells >= kStep)) cells *= 2;
+    if (cells < need) cells = (need + kStep - 1) / kStep * kStep;
+    return std::min(cells, cap());
 }
 
 bool Store::windowed(size_t i) const { return windowed_at(i, cfg_.window_cells); }
@@ -654,17 +700,15 @@ uint64_t Store::give_window(int dev, uint64_t want, uint64_t conv) {
 
 bool Store::ensure_cells(Record& r, int64_t need, std::string& err) {
     short_ = false;
-    if (need + (unit_ > 1 ? unit_ : 0) <= r.cells) return true;
+    if (need + pad_ <= r.cells) return true;
     if (need > cfg_.max_cells) {
         err = "conv: the conversation needs " + std::to_string(need) + " positions, the context is " +
               std::to_string(cfg_.max_cells);
         return false;
     }
     claim(r);
-    if (unit_ > 1) need += unit_;
-    int64_t cells = std::max<int64_t>(1, cfg_.initial_cells);
-    while (cells < need) cells *= 2;
-    cells = std::min(cells, cap());
+    need += pad_;
+    const int64_t cells = cells_for(need);
     // every per-cell part grows to the same capacity (a family binds a slot's parts at their common cells); a
     // windowed part's VRAM region to at most the window, then it slides.  One part at a time (a new region, the
     // copy, the old freed): the transient is one part's old region, not the whole state's (the plan counts it);
@@ -677,16 +721,17 @@ bool Store::ensure_cells(Record& r, int64_t need, std::string& err) {
         const int64_t want = up(p, windowed(i) ? std::min(cells, cfg_.window_cells) : cells);
         if (want <= reg.cells) continue;
         const size_t bytes = (size_t) want * p.bytes_per_cell;
-        void* b = dev_alloc(reg.dev, bytes, &r);
+        void* b = pinned(i) ? host_alloc(bytes) : dev_alloc(reg.dev, bytes, &r);
         const model::PartRegion fresh{b, bytes, want, reg.dev};
         short_ = !b;
         if (!b || !copy_cells(mem_, p, fresh, 0, reg, 0, reg.cells)) {
-            if (b) mem_.release(b, reg.dev);
+            model::PartRegion gone = fresh;
+            release_region(i, gone);
             recount(r);
             err = "conv: no memory to grow part " + p.name + " to " + std::to_string(want) + " positions";
             return false;
         }
-        mem_.release(reg.base, reg.dev);
+        release_region(i, reg);
         reg = fresh;
         if (p.tiers == model::Tier::host) r.views[i].split = reg.cells;
         grew = true;
@@ -706,7 +751,11 @@ bool Store::part_to_host(const Record& r, size_t i, int64_t from, std::vector<ui
     const model::PartRegion& reg = primary(p, v);
     const int64_t used = up(p, (int64_t) r.fed.size());
     bool ok = true;
-    if (per_cell(p) && p.tiers != model::Tier::host) {
+    if (pinned(i)) {
+        const int64_t u = std::min<int64_t>(used, reg.cells);
+        out.resize((size_t) u * p.bytes_per_cell);
+        ok = copy_cells(mem_, p, model::PartRegion{out.data(), out.size(), u, -1}, 0, reg, 0, u);
+    } else if (per_cell(p) && p.tiers != model::Tier::host) {
         // [from, used) run by run: the host tier's cells below split, the VRAM region's from split
         const int64_t u = std::min<int64_t>(used, v.split + reg.cells), h = std::min(v.split, u);
         const int64_t f = std::min(std::max<int64_t>(0, from), u), hf = std::min(f, h);
@@ -748,18 +797,27 @@ std::vector<Piece> Store::pieces_of(const Record& r) const {
     auto lent = [&](const void* p, int dev, size_t n) {
         if (n) out.push_back(Piece{{}, p, dev, n});
     };
-    own(kMagic, 8);
+    own(r.points.empty() ? kMagic : kMagicPoints, 8);
     u64(cfg_.identity.size());
     own(cfg_.identity.data(), cfg_.identity.size());
     u64((uint64_t) r.hint);
     ids(r.fed);
     ids(r.ckpt_tokens);
+    if (!r.points.empty()) {
+        u64(r.points.size());
+        for (const Point& q : r.points) u64((uint64_t) q.pos);
+    }
     u64(spec_.state.size());
     for (size_t i = 0; i < spec_.state.size(); ++i) {
         const model::StatePart& p = spec_.state[i];
         const int64_t used = up(p, (int64_t) r.fed.size());
         const bool kept = r.tier == Tier::host && i < r.kept.size() && r.kept[i].base;
-        if (r.tier == Tier::host && !kept) {
+        if (pinned(i) && (r.tier != Tier::host || kept)) {
+            const model::PartRegion& hr = kept ? r.kept[i] : r.views[i].host;
+            u64((uint64_t) used * p.bytes_per_cell);
+            for (int64_t k = 0; k < runs(p); ++k)
+                lent(static_cast<const uint8_t*>(hr.base) + (size_t) (k * hr.cells) * run_bytes(p), -1, (size_t) used * run_bytes(p));
+        } else if (r.tier == Tier::host && !kept) {
             u64(r.parked[i].size());
             lent(r.parked[i].data(), -1, r.parked[i].size());
         } else if (per_cell(p) && p.tiers != model::Tier::host) {
@@ -789,6 +847,10 @@ std::vector<Piece> Store::pieces_of(const Record& r) const {
     }
     u64(r.ckpt_fixed.size());
     for (const auto& b : r.ckpt_fixed) u64(b.size()), own(b.data(), b.size());
+    for (const Point& q : r.points) {
+        u64(q.fixed.size());
+        for (const auto& b : q.fixed) u64(b.size()), lent(b.data(), -1, b.size());
+    }
     u64(r.img_keys.size());   // (last: a file from before them just ends here)
     for (uint64_t k : r.img_keys) u64(k);
     return out;
@@ -800,6 +862,8 @@ uint64_t Store::host_held(const Record& r) const {
     for (const auto& k : r.kept) n += k.base ? k.bytes : 0;
     for (const auto& v : r.views) n += v.host.base ? v.host.bytes : 0;
     for (const auto& c : r.ckpt_fixed) n += c.size();
+    for (const Point& q : r.points)
+        for (const auto& c : q.fixed) n += c.size();
     return n;
 }
 
@@ -820,6 +884,8 @@ bool Store::fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes
     // one's kept host tier back in place, F8 - its bytes are the cells past that split)
     const int64_t used = (int64_t) r.fed.size();
     std::vector<char> kept(bytes.size(), 0);
+    for (size_t i = 0; i < bytes.size() && i < r.kept_split.size(); ++i)
+        if (pinned(i) && r.kept_split[i] > 0) kept[i] = 1;   // (alloc_views took it back)
     for (size_t i = 0; i < bytes.size() && i < r.kept.size(); ++i)
         if (r.kept[i].base) {
             r.views[i].host = r.kept[i];
@@ -828,7 +894,7 @@ bool Store::fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes
             kept[i] = 1;
         }
     for (size_t i = 0; i < bytes.size(); ++i)
-        if (!kept[i] && windowed(i) && used + unit_ > r.views[i].vram.cells) {
+        if (!kept[i] && windowed(i) && used + std::max<int64_t>(1, pad_) > r.views[i].vram.cells) {
             const int64_t ns = down(spec_.state[i], std::max<int64_t>(0, used + 1 - r.views[i].vram.cells / 2));
             if (!host_reserve(r, i, ns, err)) return false;
             r.views[i].split = ns;
@@ -839,7 +905,15 @@ bool Store::fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes
         const model::PartView& v = r.views[i];
         const model::PartRegion& reg = primary(p, v);
         bool ok = true;
-        if (per_cell(p) && p.tiers != model::Tier::host) {
+        if (pinned(i)) {
+            if (kept[i]) continue;
+            const int64_t n = (int64_t) (bytes[i].size() / p.bytes_per_cell);
+            if (n > reg.cells) {
+                err = "conv: part " + p.name + " is larger than its region";
+                return false;
+            }
+            ok = copy_cells(mem_, p, reg, 0, model::PartRegion{const_cast<uint8_t*>(bytes[i].data()), bytes[i].size(), n, -1}, 0, n);
+        } else if (per_cell(p) && p.tiers != model::Tier::host) {
             const int64_t n = (int64_t) (bytes[i].size() / std::max<uint64_t>(1, p.bytes_per_cell));
             const int64_t u = kept[i] ? v.split + n : n;
             if ((uint64_t) n * p.bytes_per_cell != bytes[i].size() || u > v.split + reg.cells) {
@@ -893,8 +967,93 @@ int Store::each_fixed(Record& r, const std::function<bool(size_t, const model::P
     return bad;
 }
 
+const std::vector<std::vector<uint8_t>>* Store::point(const Record& r, int64_t pos) const {
+    if ((int64_t) r.ckpt_tokens.size() == pos && r.ckpt_fixed.size() == spec_.state.size()) return &r.ckpt_fixed;
+    for (const Point& q : r.points)
+        if (q.pos == pos && q.fixed.size() == spec_.state.size()) return &q.fixed;
+    return nullptr;
+}
+
+void Store::thin_points(Record& r, int64_t end) {
+    std::vector<int64_t> at;
+    for (const Point& q : r.points) at.push_back(q.pos);
+    std::vector<Point> keep;
+    for (const size_t i : slot_grid_keep(at, end, cfg_.point_every, cfg_.point_buckets)) keep.push_back(std::move(r.points[i]));
+    r.points = std::move(keep);
+}
+
+bool Store::keep_point(Record& r, std::string& err) {
+    const int64_t pos = (int64_t) r.fed.size();
+    if (cfg_.point_every <= 0 || pos <= 0 || point(r, pos)) return true;
+    claim(r);
+    Point q;
+    q.pos = pos;
+    q.fixed.resize(spec_.state.size());
+    const int bad = each_fixed(r, [&](size_t i, const model::PartRegion& reg) {
+        q.fixed[i].resize(reg.bytes);
+        return !reg.bytes || mem_.copy(q.fixed[i].data(), -1, reg.base, reg.dev, reg.bytes);
+    });
+    if (bad >= 0) {
+        err = "conv: the copy of part " + spec_.state[(size_t) bad].name + " for a restore point failed";
+        return false;
+    }
+    r.points.insert(std::upper_bound(r.points.begin(), r.points.end(), pos, [](int64_t p, const Point& x) { return p < x.pos; }),
+                    std::move(q));
+    thin_points(r, pos + 1);
+    return true;
+}
+
+Record* Store::fork(Record& r, int64_t pos, int64_t hint, std::string& err) {
+    const auto* fixed = point(r, pos);
+    if (!fixed || r.tier != Tier::device || pos > (int64_t) r.fed.size()) {
+        err = "conv: no restore point at " + std::to_string(pos);
+        return nullptr;
+    }
+    Record* x = create(hint, err);
+    if (!x) return nullptr;
+    bool ok = ensure_cells(*x, std::min(pos + 1, cfg_.max_cells), err);
+    for (size_t i = 0; ok && i < spec_.state.size(); ++i) {
+        const model::StatePart& p = spec_.state[i];
+        const model::PartView &a = r.views[i], &b = x->views[i];
+        if (!per_cell(p)) {
+            const auto& f = (*fixed)[i];
+            ok = f.empty() || mem_.copy(primary(p, b).base, primary(p, b).dev, f.data(), -1, f.size());
+            continue;
+        }
+        const int64_t n = up(p, pos);
+        // (each side's cells below its split lie in its host region)
+        for (int64_t at = 0; ok && at < n;) {
+            const int64_t as = at < a.split ? a.split : n, bs = at < b.split ? b.split : n, k = std::min({n, as, bs}) - at;
+            ok = copy_cells(mem_, p, at < b.split ? b.host : b.vram, at < b.split ? at : at - b.split,
+                            at < a.split ? a.host : a.vram, at < a.split ? at : at - a.split, k);
+            at += k;
+        }
+    }
+    if (!ok) {
+        if (err.empty()) err = "conv: the copy of a conversation's opening failed";
+        forget(*x);
+        return nullptr;
+    }
+    x->fed.assign(r.fed.begin(), r.fed.begin() + (std::ptrdiff_t) pos);
+    x->ckpt_tokens = x->fed;
+    x->ckpt_fixed = *fixed;
+    for (const Point& q : r.points)
+        if (q.pos < pos) x->points.push_back(q);
+    x->img_keys = r.img_keys;
+    x->dirty = true;
+    return x;
+}
+
 bool Store::checkpoint(Record& r, std::span<const int32_t> prompt, std::string& err) {
     claim(r);
+    if (cfg_.point_every > 0 && !r.ckpt_fixed.empty() && r.ckpt_tokens.size() < prompt.size()) {   // the last turn's stays behind
+        const int64_t at = (int64_t) r.ckpt_tokens.size();
+        std::erase_if(r.points, [&](const Point& q) { return q.pos >= (int64_t) prompt.size() || q.pos == at; });
+        r.points.insert(std::upper_bound(r.points.begin(), r.points.end(), at, [](int64_t p, const Point& x) { return p < x.pos; }),
+                        Point{at, std::move(r.ckpt_fixed)});
+        r.ckpt_fixed = {};
+        thin_points(r, (int64_t) prompt.size());
+    }
     r.ckpt_fixed.resize(spec_.state.size());   // (the last turn's memory again: fresh pages cost more than the copy)
     const int bad = each_fixed(r, [&](size_t i, const model::PartRegion& reg) {
         r.ckpt_fixed[i].resize(reg.bytes);
@@ -968,8 +1127,16 @@ bool Store::mount_root(Record& r, Record& root, std::string& err) {
     return true;
 }
 
-bool Store::restore_checkpoint(Record& r, std::string& err) {
+bool Store::restore_checkpoint(Record& r, std::string& err, int64_t pos) {
     claim(r);
+    if (pos >= 0 && pos != (int64_t) r.ckpt_tokens.size())
+        for (Point& q : r.points)
+            if (q.pos == pos) {
+                r.ckpt_tokens.assign(r.fed.begin(), r.fed.begin() + (std::ptrdiff_t) pos);
+                r.ckpt_fixed = std::move(q.fixed);
+                break;
+            }
+    std::erase_if(r.points, [&](const Point& q) { return q.pos >= (int64_t) r.ckpt_tokens.size(); });
     if (r.ckpt_tokens.empty() || r.ckpt_fixed.size() != spec_.state.size()) {
         err = "conv: no checkpoint";
         return false;
@@ -1011,6 +1178,7 @@ void Store::restart(Record& r) {
     r.img_keys.clear();
     r.ckpt_tokens.clear();
     r.ckpt_fixed.clear();
+    r.points.clear();
     if (r.tier != Tier::device) return;
     bool moved = false;
     for (size_t i = 0; i < r.views.size(); ++i)
@@ -1030,6 +1198,10 @@ bool Store::park(Record& r, std::string& err) {
     bool any = false;
     for (size_t i = 0; i < spec_.state.size(); ++i) {
         const model::PartView& v = r.views[i];
+        if (pinned(i)) {   // (whole, in place)
+            kept[i] = v.host, kept_split[i] = v.host.cells, any = true;
+            continue;
+        }
         const bool keep = windowed(i) && v.host.base && v.split > 0 && v.split <= (int64_t) r.fed.size();
         if (!part_to_host(r, i, keep ? v.split : 0, b[i], err)) return false;
         if (keep) kept[i] = v.host, kept_split[i] = v.split, any = true;
@@ -1067,8 +1239,7 @@ bool Store::make_resident(Record& r, std::string& err) {
     }
     claim(r);
     const auto t0 = std::chrono::steady_clock::now();
-    int64_t cells = cfg_.initial_cells;
-    while (cells < (int64_t) r.fed.size() + unit_ && cells < cap()) cells = std::min(cells * 2, cap());
+    const int64_t cells = cells_for((int64_t) r.fed.size() + std::max<int64_t>(1, pad_));
     // the memory first: a shortage leaves the record parked - the conversation is still there for the next try
     if (!alloc_views(r, cells, err)) {
         r.tier = Tier::host;
@@ -1236,6 +1407,7 @@ bool Store::service(size_t budget) {
                 r->parked = std::move(got->second);
                 r->ckpt_tokens = std::move(got->first.ckpt_tokens);   // the file's checkpoint comes back with it
                 r->ckpt_fixed = std::move(got->first.ckpt_fixed);
+                r->points = std::move(got->first.points);
                 r->img_keys = std::move(got->first.img_keys);   // (load_dir reads the header only)
                 r->tier = Tier::host;
                 r->dirty = false;   // (the file stays until a save replaces it)
@@ -1279,7 +1451,8 @@ bool Store::read_file(const std::string& path, Record& r, bool header_only, std:
     std::ifstream in(path, std::ios::binary);
     char magic[8];
     uint64_t n = 0;
-    if (ec || !in.read(magic, 8) || std::memcmp(magic, kMagic, 8) != 0 || !get_u64(in, n) || n > (1u << 20)) {
+    if (ec || !in.read(magic, 8) ||
+        (std::memcmp(magic, kMagic, 8) != 0 && std::memcmp(magic, kMagicPoints, 8) != 0) || !get_u64(in, n) || n > (1u << 20)) {
         err = "conv: " + path + " is not a saved conversation of this version";
         return false;
     }
@@ -1309,6 +1482,18 @@ bool Store::read_file(const std::string& path, Record& r, bool header_only, std:
         err = "conv: " + path + " is truncated or corrupt";
         return false;
     }
+    if (std::memcmp(magic, kMagicPoints, 8) == 0) {
+        uint64_t k = 0;
+        bool ok = get_u64(in, k) && k <= kMaxPoints;
+        for (uint64_t i = 0, last = 0, at = 0; ok && i < k; ++i, last = at) {
+            ok = get_u64(in, at) && at > last && at <= r.fed.size();
+            if (ok) r.points.push_back(Point{(int64_t) at, {}});
+        }
+        if (!ok) {
+            err = "conv: " + path + " is truncated or corrupt";
+            return false;
+        }
+    }
     if (header_only) return true;
     // the parts' blobs: as many as the spec declares, each the size the spec makes it (a per-cell part's
     // used positions, a fixed part's bytes); the checkpoint's: none, or one per part (per-cell ones empty)
@@ -1327,7 +1512,9 @@ bool Store::read_file(const std::string& path, Record& r, bool header_only, std:
         }
         return true;
     };
-    if (!blobs(*bytes, false) || !blobs(r.ckpt_fixed, true)) {
+    bool read = blobs(*bytes, false) && blobs(r.ckpt_fixed, true);
+    for (Point& q : r.points) read = read && blobs(q.fixed, true) && q.fixed.size() == np;
+    if (!read) {
         err = "conv: " + path + " is truncated or does not match the model's state parts";
         r.ckpt_fixed.clear();
         return false;

@@ -1010,6 +1010,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     sc.initial_cells = a.cells > 0 ? a.cells : std::min<int64_t>(ctx, 4096);
     sc.max_cells = ctx;
     sc.window_cells = a.kv_window;
+    sc.point_every = spec.point_every;
     // SAGUARO_HOST_WINDOW_GROWS: the window's floor keeps a read's span within the window's half (the load's
     // rule above: chunk_max = window / 2 - (1 + draft) - 1): 2 x (read chunk + draft + 2) cells. Past it the
     // window does not shrink - a read that spans the host tier is slow, and the chunk stays valid.

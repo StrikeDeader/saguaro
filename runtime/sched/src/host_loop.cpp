@@ -1,6 +1,7 @@
 // runtime/sched/src/host_loop.cpp - the model host's step loop (host_loop.hpp has the design).
 #include "saguaro/sched/host_loop.hpp"
 #include "saguaro/conv/root.hpp"
+#include "saguaro/conv/slot_grid.hpp"
 #include "saguaro/sched/displace.hpp"
 
 #include "saguaro/platform/host_ram.hpp"   // (gl-pictures-141 step 5) the host's available RAM: the park's room
@@ -588,7 +589,20 @@ bool HostLoop::open(Row& r) {
         rec->busy = true;
         mt.rec = rec;
     }
-    if (mt.from_ckpt && !store_.restore_checkpoint(*rec, err)) {
+    // a point of another chat's history that goes on past it (an agent's helper, a second chat over one opening): this
+    // chat takes a copy, as QFN's slots do; no room for one: the history gives way
+    if (mt.from_ckpt && r.req.hint && rec->hint && rec->hint != r.req.hint && store_.config().point_every > 0 &&
+        (int64_t) rec->fed.size() > mt.reuse) {
+        if (conv::Record* copy = store_.fork(*rec, mt.reuse, r.req.hint, err)) {
+            rec->busy = false;
+            rec = copy;
+            rec->busy = true;
+            mt.rec = rec;
+            mt.from_ckpt = false;
+        }
+        err.clear();
+    }
+    if (mt.from_ckpt && !store_.restore_checkpoint(*rec, err, mt.reuse)) {
         std::fprintf(stderr, "[host] slot %d: %s - read anew\n", slot, err.c_str());
         mt.reuse = 0;
     }
@@ -642,6 +656,11 @@ bool HostLoop::open(Row& r) {
         const bool held = (int64_t) rec->ckpt_tokens.size() == k &&
                           std::equal(rec->ckpt_tokens.begin(), rec->ckpt_tokens.end(), pr.begin());
         r.ckpt_at = k >= 1 && k >= r.reused && !held ? k : -1;
+        r.msg_at = -1, r.point_at = -1;
+        if (const int64_t every = store_.config().point_every; every > 0) {
+            r.msg_at = conv::message_point(pr, r.reused, k, cfg_.turn_token);
+            r.point_at = r.reused + every;
+        }
     }
     if (r.req.params.seed == 0 && !sample::greedy_request(r.req.params))
         r.req.params.seed = 0x9E3779B97F4A7C15ull ^ (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
@@ -821,9 +840,15 @@ bool HostLoop::read_one(Row& r) {
             std::fprintf(stderr, "[host] slot %d: %s (its opening is not kept for other chats)\n", r.req.slot, err.c_str());
         r.root_at = -1;
     }
+    if (pos == r.msg_at || (r.point_at > 0 && pos >= r.point_at)) {
+        if (!store_.keep_point(*r.rec, err)) std::fprintf(stderr, "[host] slot %d: %s\n", r.req.slot, err.c_str());
+        if (pos == r.msg_at) r.msg_at = -1;
+        else r.point_at = pos + store_.config().point_every;
+    }
     if (pos == r.ckpt_at) keep_checkpoint(r);   // the read stands at it
     int64_t n = std::min<int64_t>(read_chunk(), upto - pos);
     if (r.root_at > pos) n = std::min(n, r.root_at - pos);
+    if (r.msg_at > pos) n = std::min(n, r.msg_at - pos);
     // a chunk ends at the checkpoint - unless the state at the prompt's end still serves it: then emit() takes it
     if (r.ckpt_at > pos && total - r.ckpt_at > store_.rewind()) n = std::min(n, r.ckpt_at - pos);
     if (n <= 0) return false;

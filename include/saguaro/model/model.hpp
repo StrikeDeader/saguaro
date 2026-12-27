@@ -108,8 +108,11 @@ struct StatePart {
     // is one position-major run. The runtime grows, windows, parks and saves a region run by run.
     int blocks = 1;
     // The cells whose bytes lie together in a run, moved only whole (a page of several heads: QFN's K/V pages, one
-    // pooled key a block of cells); a region then also holds one unit past the last position. 1: every cell alone.
+    // pooled key a block of cells); a region then also holds two units past the last position. 1: every cell alone.
     int unit = 1;
+    // A per-cell Tier::host part in pinned memory the cards read and write themselves (QFN's streamed K/V: the card
+    // holds the family's own cache of its pages). It grows in steps and stays where it is through a park.
+    bool pinned = false;
 };
 
 // ---- the family's placement report (ARCH 6: the family places its stages on the cards the host names, from
@@ -323,6 +326,9 @@ struct ModelSpec {
     // The state's fixed parts serve every position up to this many before the one they stand at (a ring's slack past
     // its window; 0: only that one, a recurrent state). A checkpoint that close to a prompt's end needs no read of its own.
     int64_t rewind = 0;
+    // A state that cannot be cut at any position (a recurrence): the conversation store keeps a restore point every so
+    // many tokens of a read, thinned towards the start (conv::StoreConfig::point_every). 0: the reply start alone.
+    int64_t point_every = 0;
     // ScratchFn: the bytes a StepShape needs, per device (ARCH 3: rows x window x ctx).
     std::function<uint64_t(const StepShape&)> scratch;
     std::optional<VisionSpec> vision;

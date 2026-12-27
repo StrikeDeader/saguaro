@@ -212,6 +212,7 @@ inline std::vector<sm::StatePart> state_parts(const Geometry& geo, std::vector<S
             p.dev = host ? -1 : st.dev;
             p.blocks = blocks;
             p.unit = (int) g.idx_block;   // (a K/V page is one indexer block: [page][kv_head][cell][value], qsa.hpp)
+            p.pinned = host;
             out.push_back(p);
         };
         auto fixed = [&](const char* name, uint64_t bytes) {
@@ -240,19 +241,21 @@ inline std::vector<sm::StatePart> state_parts(const Geometry& geo, std::vector<S
         out.push_back(p);
     }
     static_assert(sizeof(SeqState) <= 64);
-    // the draft layer's own K/V and its scales (one attention layer, on the last stage's card), always the last two; it
-    // reads no indexer, so no pooled keys.  Laid out as kv_q8 and kv_scale (qfn_draft.cpp points the seat's drafter at them)
-    for (const auto& [name, bytes] : {std::pair<const char*, uint64_t>{"mtp_kv", kv_q8_layer}, {"mtp_scale", kv_scale_layer}}) {
+    // the drafter's own layer (one QSA layer's K/V, no indexer: mtp.cpp), with it on the last stage's card
+    auto drafter = [&](const char* name, uint64_t bytes_per_cell) {
         SP p;
         p.name = name;
         p.tiers = streamed ? sm::Tier::host : sm::Tier::vram;
-        p.bytes_per_cell = bytes;
+        p.bytes_per_cell = bytes_per_cell;
         p.layers = sm::LayerRange{(int) g.n_layers, (int) g.n_layers + 1};
         p.dev = streamed ? -1 : stages.back().dev;
         p.blocks = 2;
         p.unit = (int) g.idx_block;
+        p.pinned = streamed;
         out.push_back(p);
-    }
+    };
+    drafter("mtp_kv", kv_q8_layer);
+    drafter("mtp_scale", kv_scale_layer);
     return out;
 }
 
@@ -314,6 +317,7 @@ inline sm::ModelSpec describe(const Geometry& geo, std::vector<StageRange> stage
     }
 
     s.state = state_parts(geo, std::move(stages), streamed);
+    s.point_every = 16384;   // (--prompt-cache-every's default)
     // (no placement: the layer split's search prices the per-card report - split_search.cpp - and the
     // family reports none until then, so the host serves one card; no scratch: the session's per-stage
     // buffers are the engine's, not per-row)
@@ -460,12 +464,12 @@ inline sm::ModelSpec describe_config(const sm::ModelConfig& cfg) {
         s.placement = place_split(cfg, geo, cuts, lay);
         std::vector<StageRange> stages;
         for (size_t i = 0; i <= cuts.size(); ++i)
-            stages.push_back({i == 0 ? 0 : cuts[i - 1], i < cuts.size() ? cuts[i] : geo.g.n_layers, cfg.devices[i]});
-        s.state = state_parts(geo, std::move(stages), streamed);
+            stages.push_back({i ? cuts[i - 1] : 0, i < cuts.size() ? cuts[i] : geo.g.n_layers, cfg.devices.at(i)});
+        s.state = state_parts(geo, stages, streamed);
     }
-    if (!cfg.drafter) {
+    if (!cfg.drafter) {   // (the design's order keeps the drafter's parts last)
         s.caps.drafts.clear();
-        while (!s.state.empty() && s.state.back().name.rfind("mtp_", 0) == 0) s.state.pop_back();   // (the drafter's are the last)
+        while (!s.state.empty() && s.state.back().name.rfind("mtp_", 0) == 0) s.state.pop_back();
     }
     return s;
 }
