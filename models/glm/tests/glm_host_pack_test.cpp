@@ -162,8 +162,26 @@ int main() {
         const ModelSpec s = gs::describe_config(cfg);
         uint64_t sum = 0;
         for (const DevicePlace& d : s.placement->devices) sum += d.host_bytes;
-        CHECK(sum == all);   // (never more than there is)
-        CHECK(s.placement->devices[0].host_bytes == 16 * 1088ull && s.placement->devices[2].host_bytes == 3 * 16 * 2176ull);
+        // the prompt path's pinned RAM beside it: chunks of 8192 x 64 floats twice, 2 x 4 more a card hands on, the ring
+        const uint64_t rows = 2 * 8192 * 64 * 4ull, hop = 8 * 8192 * 64 * 4ull;
+        uint64_t pinned = 0;
+        gs::book_prompt_ram(p.geometry, cards, 1ull << 40);
+        for (const gs::Card& c : cards) pinned += c.pinned;
+        CHECK(cards[0].pinned == rows + hop + 96 * 1088 && cards[2].pinned == rows + 96 * 2176);
+        CHECK(sum == all + pinned);   // (never more than there is)
+        CHECK(s.placement->devices[0].host_bytes == 16 * 1088ull + cards[0].pinned);
+        gs::book_prompt_ram(p.geometry, cards, 0);
+        CHECK(cards[2].pinned == rows + 12 * 2176);   // (little RAM: the smallest ring)
+        setenv("SAGUARO_GLM_PREFILL_CHUNK", "2048", 1);
+        gs::book_prompt_ram(p.geometry, cards, 0);
+        CHECK(cards[2].pinned == rows / 4 + 12 * 2176);
+        unsetenv("SAGUARO_GLM_PREFILL_CHUNK");
+        // a size that was named is the size of all cards' shares together, not of each
+        gs::share_ram_tier(p, cards, 40000);
+        CHECK(cards[0].ram + cards[1].ram + cards[2].ram == 40000 && cards[2].ram > cards[0].ram && cards[0].ram > 0);
+        gs::share_ram_tier(p, cards, 1000, {16, -1, 48});   // (two cards hold all of theirs)
+        CHECK(cards[0].ram == 0 && cards[1].ram == 1000 && cards[2].ram == 0);
+        for (gs::Card& c : cards) c.pinned = 0;
         unsetenv("SAGUARO_GLM_RAM_GB");
         uint64_t chat = 0;
         for (const gs::Card& c : cards) chat += c.fixed + 32768ull * (uint64_t) c.dsa * (64 + 16);
@@ -176,8 +194,63 @@ int main() {
         c2.parallel = 4;
         CHECK(gs::place(c2, p, cards).empty() && cards[2].work == one + gs::kStepRowsWork);
         setenv("SAGUARO_GLM_GROUP_EXPERTS", "1", 1);
-        CHECK(gs::place(c2, p, cards).empty() && cards[2].work == one + gs::kStepRowsWork + 3 * 8 * 2176);
+        const uint64_t win = gs::group_window_bytes(p.geometry, 3, 6);
+        CHECK(win > 32 * 320 * 4 && win > gs::group_window_bytes(p.geometry, 3, 5));   // (the head's rows)
+        CHECK(gs::place(c2, p, cards).empty() && cards[2].work == one + gs::kStepRowsWork + 3 * 8 * 2176 + win);
         unsetenv("SAGUARO_GLM_GROUP_EXPERTS");
+    }
+    {   // a card's expert pool: what the host sized, else all only where they are known to fit
+        std::vector<gs::Card> cards;
+        CHECK(gs::place(cfg, p, cards).empty() && cards.size() == 3);
+        const gs::Card& c = cards[2];   // 3 layers x 16 experts, floor 3 x (2 + 5)
+        ModelConfig k = cfg;
+        CHECK(gs::pool_bytes(k, p.geometry, c, 2, nullptr).load == 21 * 2176);   // (the card's memory unknown)
+        saguaro::exec::DeviceFact f;
+        f.id = c.dev;
+        f.vram_bytes = 1ull << 30;
+        k.topology.devices = {f};
+        CHECK(gs::pool_bytes(k, p.geometry, c, 2, nullptr).load == 21 * 2176);   // (... too small beside the prompt path)
+        k.topology.devices[0].vram_bytes = 8ull << 30;
+        CHECK(gs::pool_bytes(k, p.geometry, c, 2, nullptr).load == 48 * 2176);
+        k.cache_slots = {5, 5, 30};
+        CHECK(gs::pool_bytes(k, p.geometry, c, 2, nullptr).load == 30 * 2176);
+        saguaro::mem::PlanResult plan;
+        plan.valid = true;
+        plan.devices.resize(3);
+        plan.devices[2].expert_vram = 25 * 2176 + 7;   // what the longest conversations leave
+        const gs::PoolBytes b = gs::pool_bytes(k, p.geometry, c, 2, &plan);
+        CHECK(b.load == 30 * 2176 && b.full == 25 * 2176);
+        k.cache_slots[2] = -1;
+        CHECK(gs::pool_bytes(k, p.geometry, c, 2, nullptr).full == 48 * 2176);
+    }
+    {   // switches the engine reads by their presence are refused at any value, before a load
+        CHECK(gs::refused_switch().empty());
+        for (const char* n : {"SAGUARO_GLM_SLOW", "SAGUARO_GLM_EXPERT_HELPER", "SAGUARO_GLM_DFLASH"}) {
+            setenv(n, "0", 1);
+            CHECK(gs::refused_switch().find(n) != std::string::npos);
+            unsetenv(n);
+        }
+        setenv("SAGUARO_GLM_KV_RESIDENT", "0", 1);
+        setenv("SAGUARO_GLM_SEQS", "1", 1);
+        CHECK(gs::refused_switch().empty());
+        setenv("SAGUARO_GLM_KV_RESIDENT", "32768", 1);
+        CHECK(!gs::refused_switch().empty());
+        unsetenv("SAGUARO_GLM_KV_RESIDENT");
+        setenv("SAGUARO_GLM_SEQS", "2", 1);
+        CHECK(!gs::refused_switch().empty());
+        unsetenv("SAGUARO_GLM_SEQS");
+    }
+    {   // the engine's own rules
+        using maya::core::host_pool_avail;
+        using maya::core::host_step_fits;
+        CHECK(host_step_fits(32767, 32768, 32768) && !host_step_fits(32768, 32768, 32768));   // (the context's last position)
+        CHECK(!host_step_fits(4096, 4096, 32768) && host_step_fits(4095, 4096, 32768));
+        const uint64_t M = 1ull << 20, G = 1ull << 30;
+        CHECK(host_pool_avail(10 * G, 12 * G, 0, 0, G) == 10 * G);             // the plan's room stands
+        CHECK(host_pool_avail(14 * G, 12 * G, 0, 0, G) == 12 * G - 448 * M);   // a pool past the free VRAM leaves the prompt path's
+        CHECK(host_pool_avail(10 * G, 12 * G, 300 * M, 0, G) == 10 * G);
+        CHECK(host_pool_avail(10 * G, 12 * G, 648 * M, 0, G) == 10 * G - 200 * M);   // seen to take more than was booked
+        CHECK(host_pool_avail(G, G, 0, 0, G) == G && host_pool_avail(10 * G, 12 * G, 0, 5 * M, G) == 10 * G - 5 * M);
     }
     cfg.layout = "1,2";   // the middle card has a KDA layer alone: no per-cell parts
     CHECK(gs::describe_config(cfg).state.size() == 2 * 3 + 1);

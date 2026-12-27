@@ -2261,6 +2261,10 @@ bool Glm5Model::fast_setup(std::string& err) {
                     if (F->L[(size_t) il].moe) lys.push_back({(size_t) il, (size_t) (nsl[(size_t) il] - k_extra), slot_stride(il)});
                 std::string pe;
                 if (uint8_t* eb = el_pool_alloc(lys, el_off, pe)) segs.push_back(eb);
+                else if (host_state_ && el_pool_possible()) {   // (the host counts on this pool giving way)
+                    err = "glm host: CUDA" + std::to_string(dev_) + ": " + (pe.empty() ? "the elastic expert pool is unavailable" : pe);
+                    return false;
+                }
                 else std::fprintf(stderr, "%s - the expert pool is fixed\n", pe.empty() ? "glm elastic pool: unavailable" : pe.c_str());
             }
             if (!segs.empty()) {
@@ -9235,11 +9239,10 @@ size_t Glm5Model::mmq_scratch_reserve() {
 
 // this part's budget: the one above, less what pool_check found short of the reserve once it was written
 Glm5Model::PoolBudget Glm5Model::part_budget(size_t free_b, size_t total_b, size_t floor_b, size_t slot_b) const {
-    if (host_state_ && (size_t) part_ < host_pool_.size()) {   // the model host's plan holds the reserve
+    if (host_state_ && (size_t) part_ < host_pool_.size()) {   // the model host's plan holds the conversations' room
         PoolBudget h;
         h.reserve_given = true;
-        h.avail = (size_t) std::min<uint64_t>(host_pool_[(size_t) part_], free_b);
-        h.avail = h.avail > pool_short_ ? h.avail - pool_short_ : 0;
+        h.avail = (size_t) host_pool_avail(host_pool_[(size_t) part_], free_b, late_, pool_short_, floor_b);
         return h;
     }
     PoolBudget b = pool_budget(free_b, total_b, part_, floor_b, slot_b, fast_ != nullptr && fast_->unified_memory);

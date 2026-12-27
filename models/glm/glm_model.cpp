@@ -102,50 +102,42 @@ struct GlmModel::Impl {
 GlmModel::GlmModel(const ModelConfig& cfg) : p_(std::make_unique<Impl>()) { p_->cfg = cfg; }
 GlmModel::~GlmModel() = default;
 
-Status GlmModel::bind(const BindInput&) {
+Status GlmModel::bind(const BindInput& in) {
     Impl& m = *p_;
     std::string err;
     if (!read_pack(m.cfg.pack, m.pack, err)) return Status::fail(err);
     if (err = place(m.cfg, m.pack, m.cards); !err.empty()) return Status::fail("glm: " + err);
-    // switches of the engine that would take a path the host does not drive yet
-    for (const char* k : {"SAGUARO_GLM_SEQS", "SAGUARO_GLM_KV_RESIDENT", "SAGUARO_GLM_SLOW", "SAGUARO_GLM_DFLASH",
-                          "SAGUARO_GLM_EXPERT_HELPER"}) {
-        const char* v = std::getenv(k);
-        if (v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0 &&
-            !(std::strcmp(k, "SAGUARO_GLM_SEQS") == 0 && std::atoi(v) <= 1))
-            return Status::fail(std::string("glm: ") + k + "=" + v + " is not served on the model host yet; unset it");
-    }
+    if (const std::string no = refused_switch(); !no.empty()) return Status::fail("glm: " + no);
 #if defined(_WIN32)
     _putenv_s("SAGUARO_GLM_NO_MTP", "1");
 #else
     setenv("SAGUARO_GLM_NO_MTP", "1", 1);   // (the draft block comes with the drafter's unit)
 #endif
-    m.spec = describe_placed(m.pack, m.cards);
-    std::vector<uint64_t> pool;
-    std::vector<int> bounds, devs;
-    for (size_t i = 0; i < m.cards.size(); ++i) {
-        const Card& c = m.cards[i];
-        const int64_t all = m.spec.placement->devices[i].cache_slots;
-        const int64_t n = i < m.cfg.cache_slots.size() && m.cfg.cache_slots[i] >= 0 ? m.cfg.cache_slots[i] : all;
-        pool.push_back((uint64_t) std::min(n, all) * c.slot);
-        devs.push_back(c.dev);
-        if (i > 0) bounds.push_back(c.l0);
-    }
-    auto engine = std::make_unique<maya::core::Glm5Model>();
-    // the RAM tier the plan counted; SAGUARO_GLM_RAM_GB is the engine's own to read
-    std::vector<uint64_t> ram;
-    if (std::getenv("SAGUARO_GLM_RAM_GB") == nullptr) {
-        const uint64_t free_ram = maya::platform::host_ram_available_bytes().value_or(0);
-        if (free_ram > 0) {
-            share_ram_tier(m.pack, m.cards, ram_tier_bytes(m.pack, m.cards, context_of(m.pack.geometry, m.cfg.max_context), free_ram));
-            for (const Card& c : m.cards) ram.push_back(c.ram);
-        }
-    }
-    engine->host_mode(pool, ram, m.cfg.parallel);
     const int64_t ctx = context_of(m.pack.geometry, m.cfg.max_context);
     if (ctx % m.pack.geometry.idx_kpool != 0)
         return Status::fail("glm: a context of " + std::to_string(ctx) + " tokens is not a multiple of the indexer's group (" +
                             std::to_string(m.pack.geometry.idx_kpool) + ")");
+    std::vector<uint64_t> pool, full;
+    std::vector<int> bounds, devs;
+    for (size_t i = 0; i < m.cards.size(); ++i) {
+        const Card& c = m.cards[i];
+        const PoolBytes b = pool_bytes(m.cfg, m.pack.geometry, c, i, in.plan);
+        pool.push_back(b.load);
+        full.push_back(b.full);
+        devs.push_back(c.dev);
+        if (i > 0) bounds.push_back(c.l0);
+    }
+    auto engine = std::make_unique<maya::core::Glm5Model>();
+    // the RAM tier the plan counted, shared out over the cards; its size unknown: the engine's own measure
+    std::vector<uint64_t> ram;
+    const uint64_t free_ram = maya::platform::host_ram_available_bytes().value_or(0);
+    book_prompt_ram(m.pack.geometry, m.cards, free_ram);
+    if (free_ram > 0 || std::getenv("SAGUARO_GLM_RAM_GB") != nullptr) {
+        share_ram_tier(m.pack, m.cards, ram_tier_bytes(m.pack, m.cards, ctx, free_ram), m.cfg.cache_slots);
+        for (const Card& c : m.cards) ram.push_back(c.ram);
+    }
+    m.spec = describe_placed(m.pack, m.cards);
+    engine->host_mode(pool, full, ram, m.cfg.parallel);
     const bool ok = devs.size() == 1 ? engine->load_pack(m.pack.dir, ctx, err, devs[0])
                                      : engine->load_pack_split(m.pack.dir, ctx, bounds, devs, err);
     if (!ok) return Status::fail("glm: " + err);

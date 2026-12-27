@@ -135,11 +135,13 @@ public:
     static constexpr int kMaxParts = 16;
     // ---- under the shared model host (src/core/glm_host.cu; models/glm): the engine holds no conversation, each call
     // binds one whose memory the host allocated.  host_mode() before load_pack / load_pack_split: no state arena, no
-    // sequences; pool_bytes[i]: part i's expert pool at most (the host's plan); ram_bytes[i]: its RAM tier (empty: the
-    // engine's own measure); rows: the conversations a step may carry
-    void host_mode(std::vector<uint64_t> pool_bytes, std::vector<uint64_t> ram_bytes, int rows) {
+    // sequences; pool_bytes[i]: part i's expert pool at most (the host's plan); full_bytes[i]: what is left of it once the
+    // conversations are at their longest (empty: all of it); ram_bytes[i]: its RAM tier (empty: the engine's own
+    // measure); rows: the conversations a step may carry
+    void host_mode(std::vector<uint64_t> pool_bytes, std::vector<uint64_t> full_bytes, std::vector<uint64_t> ram_bytes, int rows) {
         host_state_ = true;
         host_pool_ = std::move(pool_bytes);
+        host_full_ = std::move(full_bytes);
         host_ram_ = std::move(ram_bytes);
         host_rows_ = std::clamp(rows, 1, rows_max());
     }
@@ -1053,7 +1055,9 @@ public:
     bool elastic() const { return !el_.empty(); }
     int seq_index() const { return seq_.empty() ? 0 : cur_seq_; }
     bool host_state_ = false, host_failed_ = false;        // the shared host's mode (glm_host.cu); its last call failed
-    std::vector<uint64_t> host_pool_, host_ram_;
+    std::vector<uint64_t> host_pool_, host_full_, host_ram_;
+    uint64_t host_spare_ = 0, host_lent_ = 0;              // a pool that cannot shrink: left free from the load, given of it
+    bool el_pool_possible() const;                         // the expert pool can be backed piece by piece on this card
     int host_rows_ = 1;
     struct HostConv;
     struct HostLane;

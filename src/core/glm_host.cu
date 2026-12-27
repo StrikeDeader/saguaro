@@ -336,7 +336,7 @@ bool Glm5Model::host_begin(int lane, const std::vector<HostRow>& rows, bool on_d
                 if (err.empty()) err = "glm host: a row without its regions on every card";
                 return false;
             }
-            if (r.pos + 1 > L.part[k].row[(size_t) i].cells || r.pos + 1 >= m->max_ctx_) {
+            if (!host_step_fits(r.pos, L.part[k].row[(size_t) i].cells, m->max_ctx_)) {
                 err = "glm host: a step at " + std::to_string(r.pos) + " passes the conversation's cells";
                 return false;
             }
@@ -526,7 +526,13 @@ uint64_t Glm5Model::host_give(int dev, uint64_t bytes) {
     (void) host_quiet(ignored);   // (the pool moves with nothing in flight)
     uint64_t got = 0;
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
-        if (m->dev_ != dev || m->elp_ == nullptr) continue;
+        if (m->dev_ != dev) continue;
+        if (m->elp_ == nullptr) {   // (free since the load)
+            const uint64_t n = std::min(bytes, m->host_spare_ - m->host_lent_);
+            m->host_lent_ += n;
+            got += n;
+            continue;
+        }
         const size_t was = m->el_budget_;
         std::string why;
         if (!m->pool_give((size_t) bytes, why)) std::fprintf(stderr, "%s\n", why.c_str());
@@ -541,7 +547,13 @@ uint64_t Glm5Model::host_take(int dev, uint64_t bytes) {
     (void) host_quiet(ignored);   // (the pool moves with nothing in flight)
     uint64_t got = 0;
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
-        if (m->dev_ != dev || m->elp_ == nullptr) continue;
+        if (m->dev_ != dev) continue;
+        if (m->elp_ == nullptr) {
+            const uint64_t n = std::min(bytes, m->host_lent_);
+            m->host_lent_ -= n;
+            got += n;
+            continue;
+        }
         // (pool_take_back takes the budget past what the contexts hold: all but `bytes` of what the pool gave is held)
         const size_t gave = m->el_budget_;
         m->el_backed_ = gave - (size_t) std::min<uint64_t>(gave, bytes);

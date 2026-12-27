@@ -479,6 +479,11 @@ struct Glm5Model::ElPool {
     }
 };
 
+bool Glm5Model::el_pool_possible() const {
+    const char* e = getenv("SAGUARO_GLM_ELASTIC_POOL");
+    return (e == nullptr || std::atoi(e) != 0) && vmm_granule(dev_) > 0;
+}
+
 uint8_t* Glm5Model::el_pool_alloc(const std::vector<std::array<size_t, 3>>& layers, std::vector<size_t>& offs,
                                   std::string& err) {
     const size_t gran = vmm_granule(dev_);
@@ -701,6 +706,7 @@ bool Glm5Model::seq_reserve_all(int s, int64_t tokens, std::string& err) {
 }
 #else
 struct Glm5Model::ElPool {};
+bool Glm5Model::el_pool_possible() const { return false; }
 uint8_t* Glm5Model::el_pool_alloc(const std::vector<std::array<size_t, 3>>&, std::vector<size_t>&, std::string&) {
     return nullptr;
 }

@@ -69,6 +69,7 @@ struct Geometry {
     int d_conv = 0;                      // ssm.conv_kernel
     int idx_key = 0;                     // attention.indexer.key_length (the pooled keys' row width)
     int idx_kpool = 0;                   // attention.indexer.kpool (a pool row per completed group of this many)
+    int q_lora = 1536, idx_heads = 32, idx_select_tail = 1;   // (these and n_ff_dense size buffers only; the engine's defaults)
     int idx_top_k = 0;                   // attention.indexer.top_k (the contract: top_k % kpool == 0)
     int hc = 0;                          // hyper_connection.count (the residual pair's streams; the engine pins 4)
     std::vector<int> head_kv;            // attention.head_count_kv per layer; 0 marks a KDA (recurrent) layer
@@ -86,6 +87,7 @@ struct Geometry {
     int n_experts = 0;                   // expert_count
     int experts_per_token = 0;           // expert_used_count
     int n_ff_exp = 0;                    // expert_feed_forward_length
+    int n_ff_dense = 12288;              // feed_forward_length
     int n_shared = 0;                    // expert_shared_count
     int dense_layers = 0;                // leading_dense_block_count (the leading dense layers)
     int64_t expert_bytes = 0;            // one routed expert's bytes (the engine sizes them per layer)
@@ -375,6 +377,10 @@ inline bool fill_geometry(const std::map<std::string, maya::MetaValue>& meta,
     // nope-MLA's qk_nope == v_head, the pinned hc == 4
     g.qk_nope = (int) gguf_num(meta, p + "attention.key_length_mla", 256, found);
     g.v_head = (int) gguf_num(meta, p + "attention.value_length_mla", 256, found);
+    g.q_lora = (int) gguf_num(meta, p + "attention.q_lora_rank", g.q_lora, found);
+    g.idx_heads = (int) gguf_num(meta, p + "attention.indexer.head_count", g.idx_heads, found);
+    g.idx_select_tail = (int) gguf_num(meta, p + "attention.indexer.kpool_select_tail", g.idx_select_tail, found);
+    g.n_ff_dense = (int) gguf_num(meta, p + "feed_forward_length", g.n_ff_dense, found);
     if (g.idx_kpool <= 1 || g.idx_top_k % g.idx_kpool != 0) {
         err = "glm: the k-pool indexer requires kpool > 1 and top_k % kpool == 0";
         return false;
