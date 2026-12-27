@@ -69,6 +69,7 @@ public:
     uint64_t take_back(int dev, uint64_t bytes) override;
     uint64_t give_ram(uint64_t bytes) override;
     int64_t expert_ram_held() const override;
+    uint64_t expert_cache_held() const override;
     void quiet() override;
     int64_t progress() const override;
     void stalled() override;

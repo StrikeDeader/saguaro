@@ -650,6 +650,8 @@ public:
     // The RAM the experts' copies hold once bind() has returned, for a family whose copies stay as they are from then on
     // (-1: they may still grow, or are not counted: all of ModelConfig::expert_ram_bytes is theirs).
     virtual int64_t expert_ram_held() const { return -1; }
+    // ... and beside them the drive's read cache (the RAM ledger's line).
+    virtual uint64_t expert_cache_held() const { return 0; }
 };
 
 // ---- the family registry (ARCH 3's register_family; models/<family>/register.cpp) ------------------------

@@ -27,7 +27,7 @@ struct SharedExpertOptions {
     uint64_t ram_bytes = ~uint64_t{0};      // at most; less when the machine has less
     uint64_t headroom = 4ull << 30;         // RAM left to the system
     uint64_t file_bytes = 1ull << 30;       // the drive's cache, taken only when the RAM does not hold every expert
-    uint64_t pin_bytes = ~uint64_t{0};      // of the RAM, what the cards may read directly
+    uint64_t pin_bytes = ~uint64_t{0};      // of the RAM, what the cards may read directly when it does not hold every expert
     std::vector<int> layer_node;            // each layer's NUMA node (its card's); empty: any
     const mem::HostBook* book = nullptr;    // the host's free RAM; null: the machine's own reading
     bool granted = false;                   // `ram_bytes` is the host plan's grant: what the chats were promised is already out of it

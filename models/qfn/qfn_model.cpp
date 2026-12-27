@@ -119,6 +119,7 @@ Status QfnModel::bind(const saguaro::model::Model::BindInput& in) {
     plan.ram_bytes = m.cfg.expert_ram_bytes;
     plan.cache_slots = m.cfg.cache_slots;
     plan.kept_bytes = state;
+    plan.chats = std::max(1, m.cfg.parallel);
     e->expert_plan(plan);
     if (!e->load(args, chats, err)) return Status::fail("qfn: " + err);
     if (e->vocab() != m.spec.info.vocab)
@@ -215,6 +216,7 @@ uint64_t QfnModel::short_of(int dev, uint64_t bytes) { return p_->engine ? p_->e
 uint64_t QfnModel::give_way(int dev, uint64_t bytes) { return p_->engine ? p_->engine->give_way(dev, bytes) : 0; }
 uint64_t QfnModel::take_back(int dev, uint64_t bytes) { return p_->engine ? p_->engine->take_back(dev, bytes) : 0; }
 uint64_t QfnModel::give_ram(uint64_t bytes) { return p_->engine ? p_->engine->give_ram(bytes) : 0; }
+uint64_t QfnModel::expert_cache_held() const { return p_->engine ? p_->engine->expert_cache_held() : 0; }
 int64_t QfnModel::expert_ram_held() const { return p_->engine ? p_->engine->expert_ram_held() : -1; }
 void QfnModel::side_thread() const {
     if (p_->engine) p_->engine->side_thread();

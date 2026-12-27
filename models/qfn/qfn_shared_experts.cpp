@@ -117,7 +117,7 @@ bool SharedExperts::open(experts::ExpertLayout layout, const std::vector<Pair>& 
     fo.cache_bytes = drive_cache_bytes(o.file_bytes, experts::file_slot_bytes(x), all_fit);
     if (!all_fit) ro.budget = ro.budget > fo.cache_bytes ? ro.budget - fo.cache_bytes : 0;
     fo.pin = !all_fit;
-    ro.pin_bytes = std::min(o.pin_bytes, ro.budget);
+    ro.pin_bytes = all_fit ? ro.budget : std::min(o.pin_bytes, ro.budget);
     if (!src_->open(ranked, fo, ro, err)) return false;
     whole_ = src_->ram().count() == x.n_layers() * x.n_expert;
     hold_ = (size_t) src_->files().slots() / 2;

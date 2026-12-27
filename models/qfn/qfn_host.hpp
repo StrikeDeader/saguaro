@@ -16,6 +16,7 @@ namespace saguaro::model::qfn {
 struct ExpertPlan {
     const mem::HostBook* book = nullptr;     // the host's RAM
     int64_t ram_bytes = -1;                  // the RAM the plan leaves the experts (-1: no word)
+    int chats = 1;                           // conversations at work at once
     uint64_t kept_bytes = 0;                 // of each card's reserve, what the host added to the config's (host_args)
     std::vector<int64_t> cache_slots;        // a card's experts as planned (-1: all of its layers'); empty: no word
 };
@@ -79,6 +80,7 @@ public:
     virtual uint64_t take_back(int dev, uint64_t bytes) { (void) dev, (void) bytes; return 0; }
     virtual uint64_t give_ram(uint64_t bytes) { (void) bytes; return 0; }
     virtual int64_t expert_ram_held() const { return -1; }
+    virtual uint64_t expert_cache_held() const { return 0; }
     virtual void quiet() {}
     virtual int64_t progress() const { return -1; }   // Model's calls of the same names
     virtual void stalled() {}

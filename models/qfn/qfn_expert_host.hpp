@@ -7,7 +7,9 @@
 #include "qfn_engine.hpp"   // LoadState
 #include "qfn_host.hpp"     // ExpertPlan
 #include "qfn_shared_experts.hpp"
+#include "saguaro/experts/ram_refill.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -38,23 +40,26 @@ public:
     uint64_t take_back(int dev, uint64_t bytes);
     // The experts' copies in RAM, coldest first (the drive serves them then), and back while the host has room.
     uint64_t give_ram(uint64_t bytes);
+    bool can_give_ram() const { return shared_ && shared_->relievable_ram_bytes() > 0; }
     void quiet();
+    uint64_t cache_held() const { return shared_ ? shared_->store().files().bytes() : 0; }   // the drive's cache
     int64_t ram_held() const;               // -1: not the shared store
-    int64_t ram_moves() const { return ram_moves_; }   // counts the changes of what RAM holds
+    int64_t ram_moves() const { return ram_moves_.load(); }   // counts the changes of what RAM holds
     void swapped(int32_t layer, int32_t in, int32_t out);
 
 private:
     struct Card;
     Card* card(int dev);
     bool upload(const Card& c);
+    void trim_ram();
     strata::core::ExpertSource* open(const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err);
 
     LoadState& st_;
     ExpertPlan plan_;
     std::unique_ptr<SharedExperts> shared_;
     std::vector<std::unique_ptr<Card>> cards_;
-    uint64_t ram_given_ = 0;
-    int64_t ram_moves_ = 0;
+    std::atomic<int64_t> ram_moves_{0};
+    std::unique_ptr<experts::RamRefill> refill_;   // (before the store goes: it reads through it)
 };
 
 }  // namespace saguaro::model::qfn

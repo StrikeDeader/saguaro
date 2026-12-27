@@ -378,7 +378,8 @@ public:
         return (v == nullptr || std::atoi(v) != 0) && strata::core::vmm_available(main_);
     }
     uint64_t take_back(int dev, uint64_t bytes) override { const strata::core::OnDevice on_main(main_); return experts_ && !(read_ && read_->reading()) && still() ? experts_->take_back(dev, std::min(bytes, above_floor(dev))) : 0; }
-    uint64_t give_ram(uint64_t bytes) override { const strata::core::OnDevice on_main(main_); return experts_ && still() ? experts_->give_ram(bytes) : 0; }
+    uint64_t give_ram(uint64_t bytes) override { const strata::core::OnDevice on_main(main_); return experts_ && experts_->can_give_ram() && still() ? experts_->give_ram(bytes) : 0; }
+    uint64_t expert_cache_held() const override { return experts_ ? experts_->cache_held() : 0; }
     int64_t expert_ram_held() const override { return experts_ ? experts_->ram_held() : -1; }
     void quiet() override {
         const strata::core::OnDevice on_main(main_);

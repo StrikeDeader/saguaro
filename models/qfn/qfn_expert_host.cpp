@@ -86,11 +86,20 @@ strata::core::ExpertSource* ExpertHost::open(const std::vector<std::pair<int32_t
     for (int64_t l = 0; l < L; ++l)
         for (int64_t e = 0; e < E; ++e)
             if (!seen[(size_t) (l * E + e)]) order.emplace_back((int32_t) l, (int32_t) e);
-    order.insert(order.end(), held.begin(), held.end());
+    // ... then what a card gives up first: its coldest (QFN keeps the lend region's copies the same way)
+    const size_t out = order.size() + held.size() * 15 / 100;   // (the prompt path's loan at most: kAutoLendPct's 85)
+    order.insert(order.end(), held.rbegin(), held.rend());
 
     SharedExpertOptions so;
     so.book = plan_.book;
     if (plan_.ram_bytes >= 0) so.ram_bytes = (uint64_t) plan_.ram_bytes + (64ull << 20), so.granted = true;   // (the store rounds to pages)
+    // A registered page cannot be given to a growing conversation: beside a store that does not hold every expert only what
+    // the RAM has past the conversations at the whole context (with one of them copied once more) and the reserve is
+    // registered, and never a copy of what stays on the card (host_grow::tier_register_cap; expert_room has both out).
+    if (plan_.book != nullptr) {
+        const uint64_t room = plan_.book->expert_room(), more = plan_.book->promised ? plan_.book->promised() / (uint64_t) std::max(1, plan_.chats) : 0;
+        so.pin_bytes = std::min<uint64_t>(room == ~uint64_t{0} ? 0 : room > more ? room - more : 0, (uint64_t) out * (uint64_t) lay.max_blob);
+    }
     if (st_.shared_ram_budget > 0) so.ram_bytes = std::min(so.ram_bytes, st_.shared_ram_budget);
     if (o.ssd_expert_cache_mib > 0) so.file_bytes = (uint64_t) o.ssd_expert_cache_mib << 20;
     if (o.ssd_expert_cache_headroom_mib > 0) so.headroom = std::max(so.headroom, (uint64_t) o.ssd_expert_cache_headroom_mib << 20);
@@ -107,7 +116,7 @@ strata::core::ExpertSource* ExpertHost::open(const std::vector<std::pair<int32_t
 
 void ExpertHost::after_load(const std::function<int64_t(size_t)>& loan_first) {
     cards_.clear();
-    if (!st_.host_vmm) return;
+    if (!st_.host_vmm) return trim_ram();
     const size_t n = 1 + st_.stages.size();
     const char* why = st_.d_res == nullptr || st_.host_res.empty() ? "there is no residency table" : nullptr;
     for (size_t k = 0; why == nullptr && k < n; ++k) {
@@ -116,7 +125,7 @@ void ExpertHost::after_load(const std::function<int64_t(size_t)>& loan_first) {
     }
     if (why != nullptr) {
         std::fprintf(stderr, "[host] QFN's expert caches do not give way: %s\n", why);
-        return;
+        return trim_ram();
     }
     for (size_t k = 0; k < n; ++k) {
         GpuStage* gs = k == 0 ? nullptr : st_.stages[k - 1].get();
@@ -160,6 +169,29 @@ void ExpertHost::after_load(const std::function<int64_t(size_t)>& loan_first) {
                      c->dev, (long long) c->cache->slots(), (long long) c->top);
         cards_.push_back(std::move(c));
     }
+    trim_ram();
+}
+
+// The RAM of a store that does not hold every expert: what no card holds and what the prompt path borrows, as
+// saguaro-qfn's complement; the copies of what stays on the cards go back.
+void ExpertHost::trim_ram() {
+    if (!shared_) return;
+    if (!shared_->whole()) {
+        const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+        int64_t need = lay.n_layers * lay.n_expert;
+        for (size_t k = 0; k <= st_.stages.size(); ++k) {
+            const strata::core::ExpertCache& xc = k == 0 ? *st_.xcache : st_.stages[k - 1]->cache;
+            need -= std::min(xc.resident(), k < cards_.size() ? cards_[k]->top : xc.resident());
+        }
+        const uint64_t held = shared_->resident_ram_bytes(), keep = (uint64_t) std::max<int64_t>(0, need) * (uint64_t) lay.max_blob;
+        if (held > keep && shared_->relieve_ram(held - keep) > 0)
+            std::fprintf(stderr, "[host] QFN's experts in RAM: %.2f GiB, those no card holds and those the prompt path borrows (%.2f GiB registered)\n",
+                         (double) shared_->resident_ram_bytes() / 1073741824.0, (double) shared_->store().ram().pinned_bytes() / 1073741824.0);
+    }
+    refill_ = std::make_unique<experts::RamRefill>(shared_->store(), shared_->resident_ram_bytes(), experts::RefillPace{}, [this](uint64_t got, const std::string& why) {
+        ram_moves_ += got > 0;
+        std::fprintf(stderr, "[host] QFN's expert RAM tier took %.2f GiB back%s%s\n", (double) got / 1073741824.0, why.empty() ? "" : ", then: ", why.c_str());
+    });
 }
 
 ExpertHost::Card* ExpertHost::card(int dev) {
@@ -205,21 +237,19 @@ uint64_t ExpertHost::take_back(int dev, uint64_t bytes) {
 
 uint64_t ExpertHost::give_ram(uint64_t bytes) {
     if (!shared_) return 0;
+    if (refill_) refill_->giving();
     const uint64_t got = shared_->relieve_ram(bytes);
-    ram_given_ += got;
     ram_moves_ += got > 0;
+    if (got > 0)
+        std::fprintf(stderr, "[host] QFN's expert RAM tier gave %.2f GiB back for the conversations, %.2f GiB left\n", (double) got / 1073741824.0,
+                     (double) shared_->resident_ram_bytes() / 1073741824.0);
     return got;
 }
 
 void ExpertHost::quiet() {
-    if (!shared_ || ram_given_ == 0 || plan_.book == nullptr) return;
+    if (!refill_ || plan_.book == nullptr) return;
     const uint64_t have = plan_.book->expert_room(), keep = 4ull << 30;
-    if (have == ~uint64_t{0} || have <= keep) return;
-    std::string err;
-    const uint64_t got = shared_->take_back(std::min(ram_given_, have - keep), err);
-    ram_given_ -= std::min(ram_given_, got);
-    ram_moves_ += got > 0;
-    if (!err.empty()) std::fprintf(stderr, "[host] QFN's experts back into RAM: %s\n", err.c_str());
+    if (have != ~uint64_t{0} && have > keep) (void) refill_->quiet(shared_->resident_ram_bytes(), have - keep);
 }
 
 int64_t ExpertHost::ram_held() const { return shared_ ? (int64_t) shared_->resident_ram_bytes() : -1; }
