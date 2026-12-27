@@ -139,6 +139,15 @@ inline size_t dense_bytes(size_t sub, size_t H, size_t n_swa, size_t chunk, size
     return dense_att_values(sub, H, n_swa, dense) * 6 + sub * dense * 4 + dense_kbuf_rows(n_swa, chunk, dense, sub) * kv_row * 2;
 }
 
+/// The gathering kernel's workspace, in floats (the kernels' constants, held equal in hy4_kernels.cu)
+inline constexpr size_t kScrWin = 16;                     // kMaxWin
+inline constexpr size_t kScrKC = 128, kScrKCmin = 32;     // attn_kernel's keys a chunk
+inline size_t attn_ws_values(size_t T, size_t H, size_t kv_lora, size_t max_keys) {
+    // (the larger of the two chunkings: T tokens at kKC, or the few-token calls' kKCmin)
+    return std::max(T * H * ((max_keys + kScrKC - 1) / kScrKC), kScrWin * H * ((max_keys + kScrKCmin - 1) / kScrKCmin)) *
+           (kv_lora + 2);
+}
+
 /// The span of the dense prompt path a start takes: the largest of `cands` (largest first) whose plan `plan_at(span)`
 /// comes to what the plan at `base` comes to - the same layout, the same rows of the cache, pictures as large, and
 /// in tensor parallel the MTP block's pass still on its own scratch and the output head still over the members (each

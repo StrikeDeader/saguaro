@@ -3,6 +3,7 @@
 // (src/models/hy-v4-flash.cpp of their hy4-flash patch).
 #include "hy4_kernels.cuh"
 #include "hy4_lend.hpp"
+#include "hy4_plan.hpp"
 #include "saguaro/kernels/fresh_load.hpp"
 #include "saguaro/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
 #include "saguaro/kernels/q8_1_finite.hpp"
@@ -3494,9 +3495,8 @@ void kv_store(const float* kv, int T, int kv_lora, int n_rot, const float* w, fl
     check("kv_store");
 }
 size_t attn_ws_floats(int T, int H, int kv_lora, int max_keys) {
-    // (the larger of the two chunkings: T tokens at kKC, or the few-token calls' kKCmin)
-    return std::max((size_t) T * H * ((max_keys + kKC - 1) / kKC),
-                    (size_t) kMaxWin * H * ((max_keys + kKCmin - 1) / kKCmin)) * (kv_lora + 2);
+    static_assert(kScrKC == (size_t) kKC && kScrKCmin == (size_t) kKCmin && kScrWin == (size_t) kMaxWin);
+    return attn_ws_values((size_t) T, (size_t) H, (size_t) kv_lora, (size_t) max_keys);
 }
 namespace {
 // attn_kernel's heads a block: 8 on NVIDIA, 32 on AMD (HY4_ATTN_HB=8 / 16 / 32 sets it there - the same sums)
