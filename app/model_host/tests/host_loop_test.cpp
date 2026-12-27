@@ -2058,6 +2058,24 @@ void lone_read_case(bool device) {
     }
 }
 
+// An answer ends beside another: the hook runs once, never while a chat opens or is read.
+void ended_case(bool device) {
+    g_seat = device ? "device seat, an answer ends beside others" : "host seat, an answer ends beside others";
+    int at = 0, bad = 0;
+    std::function<bool()> reading;
+    Rig r(device, 3, 0, 8, 64, "", 50, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig&, sched::HostConfig& hc) {
+        hc.ended_every_s = 0, hc.beside_ms = 0;
+        hc.on_ended = [&] { ++at, bad += reading && reading(); };
+    });
+    reading = [&] { return r.ev.s.count(2) > 0 && r.ev.s[2].toks.empty(); };
+    r.submit(0, prompt_of(1, 5), 300);
+    r.submit(1, prompt_of(2, 5), 4);
+    while (r.ev.s[1].finish.empty()) r.loop->step();
+    r.submit(2, prompt_of(3, 900), 4);
+    r.run();
+    CHECK(at >= 1 && at <= 2 && bad == 0);
+}
+
 // Two groups of reads whose calls outlast the starve limit: the second gets a part, then the first ends.
 void starved_group_case(bool device) {
     g_seat = device ? "device seat, two groups of reads" : "host seat, two groups of reads";
@@ -2083,6 +2101,30 @@ void starved_group_case(bool device) {
         else CHECK(r.ev.s[i].read.front() == 200);
     }
     CHECK((late == std::vector<int>{3, 4}) && m.wrong == 0);
+}
+
+// ... but a first group with only a few tokens left ends before the starved second.
+void starved_last_piece_case(bool device) {
+    g_seat = device ? "device seat, a read's last piece" : "host seat, a read's last piece";
+    LanedModel::next_together = 2;
+    Rig r(device, 5, 0, 8, 64, "", 200, -1, toy::kContext, nullptr, 2048,
+          [](conv::StoreConfig&, sched::HostConfig& hc) { hc.decode_share = 1, hc.read_starve_s = 0.3, hc.read_turn = 50; }, 2);
+    LanedModel::next_together = 1;
+    LanedModel& m = static_cast<LanedModel&>(*r.model);
+    m.beside = true;
+    r.submit(0, prompt_of(9, 5), 900);
+    while (r.ev.s[0].toks.empty()) r.loop->step();
+    std::atomic<bool> go{false};
+    m.stand = &go, m.stand_read = true;
+    for (int i = 1; i <= 4; ++i) r.submit(i, prompt_of(i, i <= 2 ? 206 : 300), 5);
+    while (m.shared_reads == 0) r.loop->step();
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    go.store(true);
+    while (r.ev.s[1].toks.empty() || r.ev.s[2].toks.empty()) r.loop->step();
+    CHECK(r.ev.s[3].toks.empty() && r.ev.s[4].toks.empty() && r.ev.s[3].read.empty() && r.ev.s[4].read.empty());
+    r.run();
+    for (int i = 1; i <= 4; ++i) CHECK(r.ev.s[i].toks == toy::toy_greedy(prompt_of(i, i <= 2 ? 206 : 300), 5));
+    CHECK(m.wrong == 0);
 }
 
 // A chat opened beside a read and an answer, the idle chats parked for it: nothing is freed while a graph on the card can

@@ -1073,6 +1073,10 @@ void budget_floor() {
     CHECK(b.make_room(3, 1250, 900, true) == 300 && cache == 400 && b.floor_hits == 1,
           "floor: a refusal past the floor gives only down to it (cache %llu)", (unsigned long long) cache);
     CHECK(b.make_room(3, 1250, 100, true) == 0 && cache == 400 && b.floor_hits == 2, "floor: at the floor nothing more");
+    {
+        auto c = b;
+        CHECK(c.quiet(3, 0, true, ~0ull) == 0 && c.given == b.given && b.gave[0], "floor: less than asked for is left");
+    }
     CHECK(b.quiet(3, 0) == 0 && b.quiet(3, 0) > 0 && cache > 400 && b.make_room(3, 0, 100, true) == 100, "floor: the take-back opens it again");
 
     // Model::short_of: the family's word gives within the budget too, down to the floor and never as a refusal

@@ -397,6 +397,11 @@ bool HostLoop::step() {
     }
     for (Row& r : rows_)
         if (r.used && r.cancel && r.lane < 0 && !reads(&r)) finish(r, "cancel"), worked = true;
+    if (ended_ && cfg_.on_ended && decoding() && ms_between(t_ended_, t0) >= cfg_.ended_every_s * 1000 &&
+        std::none_of(rows_.begin(), rows_.end(), [](const Row& r) { return r.used && (r.phase == Phase::opening || r.phase == Phase::reading); })) {
+        ended_ = false, t_ended_ = t0;
+        cfg_.on_ended();
+    }
     stats_.host_us += std::max(0.0, ms_between(t0, Clock::now()) - model_ms) * 1000.0;
     if (!reading_.empty() && !worked) {   // (nothing decodes any more: the read alone, and news still come in)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -426,16 +431,19 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
         if (r.used && r.phase == Phase::reading && !r.cancel) read_order_.push_back(&r);
     if (decoding() || m_.reads_yield()) {
         const auto now = Clock::now();
+        // (one under way that ends within a piece ends first: its answer would wait for all the starved)
         const auto key = [&](const Row* r) {
-            const bool s = starved(*r, now);
-            return std::tuple(!s, s ? (int64_t) 0 : (int64_t) (r->req.prompt.size() - r->rec->fed.size()), r->t_read);
+            const int64_t fed = (int64_t) r->rec->fed.size(), left = (int64_t) r->req.prompt.size() - fed;
+            const bool s = starved(*r, now), ends = m_.reads_together() > 1 && fed > r->reused && left <= cfg_.read_turn / 4;
+            return std::tuple(ends ? 0 : s ? 1 : 2, s && !ends ? (int64_t) 0 : left, r->t_read);
         };
         std::sort(read_order_.begin(), read_order_.end(), [&](const Row* a, const Row* b) { return key(a) < key(b); });
         // a starved read goes first with one piece, not a whole call (QFN's br_feed): two groups whose calls outlast the
         // limit would take turns, and neither end before both do
-        if (m_.reads_together() > 1 && read_order_.size() > 1 && starved(*read_order_.front(), now) && !starved(*read_order_.back(), now)) starved_part_ = cfg_.read_turn;
+        const auto s = std::count_if(read_order_.begin(), read_order_.end(), [&](const Row* r) { return starved(*r, now); });
+        if (m_.reads_together() > 1 && s > 0 && (size_t) s < read_order_.size()) starved_part_ = cfg_.read_turn;
     }
-    if (read_order_.size() > 1 && !decoding() && m_.reads_yield()) {   // one alone first (lone_seq_): it answers while the others are read
+    if (read_order_.size() > 1 && !decoding() && m_.reads_yield() && starved_part_ == 0) {   // one alone first (lone_seq_): it answers while the others are read
         const auto left = [](const Row* r) { return r->req.prompt.size() - r->rec->fed.size(); };
         auto lone = std::find_if(read_order_.begin(), read_order_.end(), [&](const Row* r) { return r->req.seq == lone_seq_; });
         if (lone == read_order_.end() || std::any_of(read_order_.begin(), read_order_.end(), [&](const Row* r) {
@@ -2135,6 +2143,7 @@ void HostLoop::finish(Row& r, const char* why) {
                  r.solo_steps > 0 ? r.decode_us / 1000.0 / (double) r.solo_steps : 0.0,
                  r.solo_steps > 0 ? r.draft_us / 1000.0 / (double) r.solo_steps : 0.0);
     ev_.done(r.req.slot, r.produced, why, ms, r.accepted, r.offered);
+    ended_ = true;
     store_.settle();
     if (cfg_.on_done) cfg_.on_done(r.req.slot, tokens);
 }

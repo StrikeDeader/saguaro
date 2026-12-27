@@ -1226,12 +1226,16 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
             std::fprintf(stderr, "[host] host RAM ledger: %s; slot %d at %lld tokens\n", l.c_str(), slot, (long long) tokens);
     };
     if (book_as_used || budget->elastic.on)
-        hc.on_quiet = [budget, mem = memory.get(), chats = hc.on_quiet] {
+        hc.on_quiet = [budget, mem = memory.get(), chats = hc.on_quiet, settled = spec.caps.shares_context] {
             chats();
-            for (int d : budget->cards.devs) budget->cards.quiet(d, budget->store->card_bytes(d));   // the cache takes back first
+            for (int d : budget->cards.devs) budget->cards.quiet(d, budget->store->card_bytes(d), settled);   // the cache takes back first
             // SAGUARO_HOST_WINDOW_GROWS: the window takes last - into what is still free above the band top
             // (host_plan.hpp's WindowElastic; it runs before the family's Model::quiet, host_loop.cpp's run())
             budget->elastic.quiet(*budget->store, *mem);
+        };
+    if (book_as_used && spec.caps.shares_context)   // beside the answers that go on (generate.cpp's elastic_idle: over 64 MiB to spare)
+        hc.on_ended = [budget] {
+            for (int d : budget->cards.devs) budget->cards.quiet(d, budget->store->card_bytes(d), true, 64u << 20);
         };
     if (book_as_used) {
         hc.card_lend = [budget](int dev, uint64_t bytes) { return budget->cards.lend(dev, bytes); };

@@ -585,12 +585,14 @@ struct CardBudget {
         lent[(size_t) i] = 0;
     }
     // a quiet point: the budget the conversations no longer fill back to the cache; the bytes it took
-    uint64_t quiet(int dev, uint64_t used) {
+    // `settled`: no chat is opening or being read, so a give-way just before is no growth under way; `least`: less than
+    // that is not worth landing the steps for.
+    uint64_t quiet(int dev, uint64_t used, bool settled = false, uint64_t least = 0) {
         const int i = index(dev);
         if (i < 0 || !take_back) return 0;
         const size_t k = (size_t) i;
-        if (gave[k]) return gave[k] = 0, 0;   // (a growth under way: the next quiet point)
-        if (state[k] <= used) return 0;
+        if (std::exchange(gave[k], 0) && !settled) return 0;   // (a growth under way: the next quiet point)
+        if (state[k] <= used || state[k] - used < least) return 0;
         const uint64_t got = take_back(dev, state[k] - used);
         state[k] -= std::min(state[k], got);
         room[k] += got > given[k] ? got - given[k] : 0;   // (past the load's size: it can give that way too)

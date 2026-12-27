@@ -94,6 +94,8 @@ struct HostConfig {
     // takes them back after card_back().  Unset: only parked chats make room for it.
     std::function<uint64_t(int dev, uint64_t bytes)> card_lend;
     std::function<void(int dev)> card_back;
+    std::function<void()> on_ended;   // beside other answers: some have ended, no chat opens or is read (at most once in `ended_every_s`)
+    double ended_every_s = 1;
     std::function<void()> on_quiet;   // the host's own quiet point before the family's (book as used: take_back)
     std::function<void(int slot, int64_t tokens)> on_done;   // an answer ended, its room is settled (the RAM ledger's line)
     std::string vision_file;          // the picture encoder's file (the mmproj): part of every picture's cache key
@@ -450,6 +452,8 @@ private:
     // A read that began while nothing else read or decoded goes on alone: only a prompt with under half its length left goes
     // before it (#656, serve/qfn_engine.py's _shorter_waiting), others wait for its end.  Its request (0: none).
     uint64_t lone_seq_ = 0;
+    bool ended_ = false;   // an answer ended since on_ended
+    Clock::time_point t_ended_{};
     int64_t starved_part_ = 0;   // > 0: starved rows go before others, for this much each (read_rows)
     bool starved(const Row& r, Clock::time_point now) const { return std::chrono::duration<double>(now - r.t_read).count() >= cfg_.read_starve_s; }
     static bool goes_before(size_t left, size_t lone) { return left * 2 <= lone; }
