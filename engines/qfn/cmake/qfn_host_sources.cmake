@@ -139,6 +139,7 @@ set(SAGUARO_QFN_SRC_PROGRAM
   ../../models/qfn/qfn_tier.cpp      # the adaptive expert tier, the resident RAM copy, the elastic K/V
   ../../models/qfn/qfn_resident.cpp
   ../../models/qfn/qfn_kv_room.cpp
+  ../../models/qfn/qfn_split.cpp    # the layer split's windows, shared with the model host
   src/program/load_helpers.cpp      # the helpers generate.cpp and the load share
   src/program/evict_experts.cpp
   src/program/evict_conversations.cpp

@@ -1,5 +1,5 @@
 // models/qfn/qfn_model.cpp - the QFN family's Model.  With SAGUARO_QFN_HOST=1 (off by default) bind() loads the engine
-// behind HostEngine (qfn_host.hpp) and serves one greedy chat on one card; without it every call refuses by name and
+// behind HostEngine (qfn_host.hpp) and serves one greedy chat on one card or a layer split; without it every call refuses by name and
 // serve/qfn_engine.py's path serves QFN.  The conversation lives in the engine's own session: the host's state parts
 // are not written yet, so a conversation goes on only from where that session stands (hold()).
 #include "qfn_model.hpp"
@@ -88,12 +88,15 @@ Status QfnModel::bind(const saguaro::model::Model::BindInput& in) {
     if (!m.geom_ok) return Status::fail(m.geom_err);
     if (!host_switch_on())
         return Status::fail("qfn: the model host does not serve this family yet (serve/qfn_engine.py does); "
-                            "SAGUARO_QFN_HOST=1 turns on one greedy chat on one card");
+                            "SAGUARO_QFN_HOST=1 turns on one greedy chat");
     if (host_engine() == nullptr)
         return Status::fail("qfn: SAGUARO_QFN_HOST=1, but this build carries no QFN engine (a GPU build with "
                             "-DSAGUARO_QFN=ON -DSAGUARO_QFN_HOST=ON)");
-    if (m.cfg.devices.size() > 1 || (m.cfg.devices.size() == 1 && m.cfg.devices[0] != 0))
-        return Status::fail("qfn: SAGUARO_QFN_HOST=1 serves on card 0 alone (another card: CUDA_VISIBLE_DEVICES)");
+    for (size_t i = 0; i < m.cfg.devices.size(); ++i)
+        if (m.cfg.devices[i] != (int) i)
+            return Status::fail("qfn: SAGUARO_QFN_HOST=1 serves on cards 0, 1, ... in this order (others: CUDA_VISIBLE_DEVICES)");
+    std::vector<int64_t> cuts;
+    if (std::string why; !split_cuts(m.cfg, m.geometry.g.n_layers, cuts, why)) return Status::fail("qfn: " + why);
     if (m.cfg.parallel > 1) return Status::fail("qfn: SAGUARO_QFN_HOST=1 serves one chat (--parallel 1)");
     const char* path = std::getenv("SAGUARO_QFN_HOST_CONFIG");
     std::ifstream f(path != nullptr ? path : "");
@@ -102,11 +105,14 @@ Status QfnModel::bind(const saguaro::model::Model::BindInput& in) {
     std::stringstream text;
     text << f.rdbuf();
     const int64_t ctx = m.cfg.max_context > 0 ? m.cfg.max_context : m.spec.info.trained_context;
-    uint64_t state = 0;   // the host's parts, allocated beside the engine's session
-    for (const saguaro::model::StatePart& p : m.spec.state) state += p.fixed_bytes + p.bytes_per_cell * (uint64_t) ctx;
+    // the host's parts, allocated beside the engine's session: the card with the most of them
+    std::vector<uint64_t> part(cuts.size() + 1, 0);
+    for (const saguaro::model::StatePart& p : m.spec.state)
+        part[p.dev > 0 ? (size_t) p.dev : 0] += p.fixed_bytes + p.bytes_per_cell * (uint64_t) ctx;
+    const uint64_t state = *std::max_element(part.begin(), part.end());
     std::vector<std::string> args;
     std::string err;
-    if (!host_args(text.str(), m.cfg.pack, ctx, state, args, err)) return Status::fail("qfn: " + err);
+    if (!host_args(text.str(), m.cfg.pack, ctx, state, cuts, args, err)) return Status::fail("qfn: " + err);
     std::unique_ptr<HostEngine> e = host_engine()();
     if (!e->load(args, err)) return Status::fail("qfn: " + err);
     if (e->vocab() != m.spec.info.vocab)
@@ -115,10 +121,10 @@ Status QfnModel::bind(const saguaro::model::Model::BindInput& in) {
     uint64_t must = 0, experts = 0;
     for (const auto& w : m.spec.must) must += w.bytes;
     for (const auto& x : m.spec.experts) experts += (uint64_t) x.n * x.bytes_per_expert;
-    std::fprintf(stderr, "[host] SAGUARO_QFN_HOST=1: QFN on the model host, one greedy chat on one card, context %lld "
+    std::fprintf(stderr, "[host] SAGUARO_QFN_HOST=1: QFN on the model host, one greedy chat on %zu card(s), context %lld "
                          "(dense weights %.2f GiB, experts %.2f GiB; prompts read %d tokens a window; no draft, no saved "
                          "conversations)\n",
-                 (long long) ctx, (double) must / 1073741824.0, (double) experts / 1073741824.0, e->max_window());
+                 cuts.size() + 1, (long long) ctx, (double) must / 1073741824.0, (double) experts / 1073741824.0, e->max_window());
     m.engine = std::move(e);
     m.pos = -1;
     return {};

@@ -1,10 +1,11 @@
 // models/qfn/qfn_host_engine.cpp - HostEngine over the engine's own load and its verify window (CudaStep): one chat,
-// one card, no draft.  What the serve loop does around a window and this does not: the adaptive expert tier, the
+// one card or a layer split (qfn_split.hpp), no draft.  What the serve loop does around a window and this does not: the adaptive expert tier, the
 // elastic K/V, the prompt pipe, drafting, the batch slots.
 #include "qfn_host_engine.hpp"
 
 #include "qfn_engine.hpp"
 #include "qfn_tier.hpp"
+#include "qfn_split.hpp"
 
 #include "saguaro_qfn/core/capture_lock.hpp"
 #include "saguaro_qfn/core/session.hpp"
@@ -15,17 +16,11 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 
 namespace saguaro::model::qfn {
 
 namespace {
-
-// generate.cpp's drive_pool_multi, without its timing and routing trace
-void host_pool(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out, int64_t layer) {
-    Drive* t = (Drive*) user;
-    t->d.layers = layer;
-    strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out);
-}
 
 class Engine final : public HostEngine {
 public:
@@ -40,7 +35,6 @@ public:
                   "; its own line is above";
             return false;
         }
-        if (st.multi_gpu || !st.stages.empty()) return fail(err, "a layer split is not served on the model host yet");
         if (st.thits->d_res == nullptr) return fail(err, "the load gave no device residency table (--expert-profile, --expert-cache)");
         // the window as main()'s --spec loop sets it up
         strata::core::VerifyHits vh;
@@ -50,14 +44,15 @@ public:
         vh.blob = st.thits->blob;
         vh.slot_off = st.xcache->slot_offsets();
         vh.n_slots = st.xcache->slots();
+        if (!st.stages.empty() && !split_windows(err)) return false;
         strata::core::CudaStep::Bind b;
         b.ver = &ver_;
         b.wt = &*st.wt;
         b.g = &*st.g;
         b.hits = &vh;
         b.head = st.native_head->loaded() ? &*st.native_head : nullptr;
-        b.pool = &host_pool;
-        b.pool_user = &*st.drive;
+        b.pool = st.stages.empty() ? &drive_pool_multi : &drive_pool_split;
+        b.pool_user = st.stages.empty() ? (void*) &*st.drive : (void*) &split_;
         step_.bind(b);
         const bool ok = step_.window_init(nullptr, *st.g, *st.ss, kHostWindow, st.options->max_context, &vocab_, err);
         b.hits = nullptr;   // (read by the init alone)
@@ -67,8 +62,12 @@ public:
         greedy.greedy = true;
         ver_.set_sampling(greedy);
         const strata::config::Options& o = *st.options;
-        ver_.set_split(o.spec_split);
-        ver_.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
+        for (size_t i = 0; i <= st.stages.size(); ++i) {
+            strata::core::Verifier& v = stage_ver(i);
+            v.set_split(o.spec_split);
+            v.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
+            split_.plan[i] = v.plan_sink();
+        }
         st.drive->d.plan = ver_.plan_sink();
         st.drive->d.pcie_num = std::clamp((int) (o.pcie_frac * 256.0 + 0.5), 0, 256);
         if (host_experts_on()) {
@@ -90,7 +89,13 @@ public:
     bool reset(std::string& err) override {
         LoadState& st = engine_.state();
         strata::core::session_zero(*st.ss, *st.g, nullptr, nullptr);
-        return strata::core::device_sync() == cudaSuccess || fail(err, "the session could not be cleared");
+        bool ok = strata::core::device_sync() == cudaSuccess;
+        for (auto& s : st.stages) {
+            const strata::core::OnDevice on(s->dev);
+            strata::core::session_zero(s->ss, *st.g, nullptr, nullptr);
+            ok = strata::core::device_sync() == cudaSuccess && ok;
+        }
+        return ok || fail(err, "the session could not be cleared");
     }
 
     bool window(const int32_t* tokens, int n, int64_t pos0, std::string& err) override {
@@ -122,6 +127,38 @@ public:
     }
 
 private:
+    strata::core::Verifier& stage_ver(size_t i) { return i == 0 ? ver_ : engine_.state().stages[i - 1]->ver; }
+
+    // The later stages' windows and the hand-offs, as main() sets them up; the first stage's init follows.
+    bool split_windows(std::string& err) {
+        LoadState& st = engine_.state();
+        const int n = (int) st.stages.size() + 1;
+        std::vector<int> dev(1, st.primary_device);
+        for (const auto& s : st.stages) dev.push_back(s->dev);
+        const char* p2p = std::getenv("SAGUARO_P2P_HANDOFF");
+        const size_t bytes = (size_t) strata::kernels::kVerifyMaxT * (size_t) strata::core::Verifier::handoff_floats(*st.g) * sizeof(float);
+        if (!split_handoffs(dev, bytes, p2p != nullptr && std::atoi(p2p) != 0, false, handoffs_))
+            return fail(err, "the layer split's hand-off could not be allocated");
+        split_.base = &*st.drive;
+        split_.n = n;
+        const std::vector<float*>& hand = handoffs_.hand;
+        for (int i = 0; i < n; ++i) {
+            const bool last = i + 1 == n;
+            stage_ver(i).set_stage(i == 0 ? 0 : st.split_at[(size_t) i - 1], last ? -1 : st.split_at[(size_t) i],
+                                   i == 0 ? nullptr : hand[(size_t) i - 1], last ? nullptr : hand[(size_t) i]);
+            split_.end[i] = last ? st.g->n_layers : st.split_at[(size_t) i];
+        }
+        split_.cache_base[0] = st.drive->d.cache_base;
+        split_.cache_slot_off[0] = st.drive->d.cache_slot_off;
+        split_.pcie_num[0] = pcie_num_of(st.options->pcie_frac);
+        for (int i = 1; i < n; ++i)
+            if (!split_stage_init(i, *st.stages[(size_t) i - 1], *st.g, st.host_res, st.thits->blob, st.remote_opt.get(), false, 0,
+                                  kHostWindow, split_, err))
+                return false;
+        for (int i = 0; i + 1 < n; ++i) stage_ver(i).set_next(&stage_ver(i + 1), &split_);
+        return true;
+    }
+
     static bool fail(std::string& err, const std::string& why) {
         err = why;
         return false;
@@ -130,7 +167,9 @@ private:
     std::vector<std::string> args_;
     std::vector<char*> argv_;
     QfnEngine engine_;               // before the window: torn down after it, as in main()
-    strata::core::Verifier ver_;
+    strata::core::Verifier ver_;     // the first stage's; a later one's is GpuStage::ver
+    SplitDrive split_;
+    SplitHandoffs handoffs_;
     strata::core::CudaStep step_;
     std::unique_ptr<TierLoop> tier_;   // after the window it reads
     int64_t vocab_ = 0;

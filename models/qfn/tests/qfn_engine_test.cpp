@@ -190,8 +190,14 @@ int main() {
         check(has(bind_error(cfg), "SAGUARO_QFN_HOST_CONFIG must name"), "no config");
         set_env("SAGUARO_QFN_HOST_CONFIG", conf.string().c_str());
         sm::ModelConfig two = cfg;
+        two.devices = {1, 0};
+        check(has(bind_error(two), "in this order"), "the cards' order");
         two.devices = {0, 1};
-        check(has(bind_error(two), "card 0 alone"), "two cards");
+        for (const char* bad_split : {"1", "4", "2,3", "x", "2,"}) {
+            two.layout = bad_split;
+            check(has(bind_error(two), "is no layer split over 2 cards"), std::string("the split ") + bad_split);
+            check(!q::describe_config(two).placement, "and no placement");
+        }
         two = cfg;
         two.parallel = 2;
         check(has(bind_error(two), "one chat"), "two chats");
@@ -208,6 +214,32 @@ int main() {
         Fake::log.vocab = 9;
         check(has(bind_error(cfg), "vocabulary"), "another vocabulary");
         Fake::log.vocab = kVocab;
+    }
+
+    // a layer split: the placement, the parts a stage, the engine's arguments
+    {
+        sm::ModelConfig two = cfg;
+        two.devices = {0, 1};
+        two.layout = "3";
+        const sm::ModelSpec t = q::describe_config(two);
+        check(t.placement && t.placement->devices.size() == 2 && t.placement->logits_dev == 1 &&
+                  t.placement->devices[1].layers.begin == 3 && t.placement->devices[1].layers.end == 4, "two stages");
+        uint64_t w2 = 0;
+        for (const auto& d : t.placement->devices) w2 += d.weight_bytes;
+        check(w2 == must, "the cards' dense weights are the pack's");
+        uint64_t one = 0, both = 0;
+        for (const auto& p : s.state) one += p.fixed_bytes + p.bytes_per_cell * 1024;
+        for (const auto& p : t.state) {
+            both += p.fixed_bytes + p.bytes_per_cell * 1024;
+            check(p.dev == (p.name == "mtp_kv" || p.layers.begin == 3 ? 1 : 0), "part " + p.name + "'s card");
+        }
+        check(one == both, "the split parts are the whole ones");
+        check(q::make_model(two)->bind({}).ok, "a split binds");
+        const std::vector<std::string>& a2 = Fake::log.args;
+        check(value_of(a2, "--layer-split") == "3" && value_of(a2, "--split-device") == "1", "the split reaches the engine");
+        two.layout = "";
+        const sm::ModelSpec u = q::describe_config(two);
+        check(u.placement && u.placement->devices[1].layers.begin == 2, "no layout: by the cards' memory");
     }
 
     auto m = q::make_model(cfg);
