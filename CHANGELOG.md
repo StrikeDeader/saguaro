@@ -27,10 +27,12 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
     instead of 54.
   - Known: 16 chats answering at once on two Tesla T4s are mostly 5 to 9 % slower than on `saguaro-qfn`, and the last of 16
     short prompts sent together starts 2 to 3 seconds later. A long prompt read while new chats keep arriving takes longer
-    there (60,000 tokens: 94 seconds instead of 74). One or a few chats are level, and a long chat answers faster.
+    there (60,000 tokens: 82 seconds instead of 74). One or a few chats are level, and a long chat answers faster.
   - Known: a cancelled long prompt can take up to about 3 seconds longer to stop than before.
   - The setup and `--update` compile both programs for these models. A full compile takes about 60 % longer (on two
     10-core Xeons of 2013, 8 jobs, one card type: about 34 minutes instead of 21).
+- **Fixed in `saguaro-qfn`: with many chats at once the engine could stop for a minute** and then restart, and every running
+  answer was lost (seen on two Tesla T4s with 16 agents).
 - **Glimmer now reads pictures and video**, not on a Mac yet. The setup's default pack includes the picture file and builds the
   picture reader; each picture takes at most 4,096 tokens, and a video is read as frames (2 a second, at most 600). On a
   card with no room beside the model, other chats' memory is parked for the encode and given back, or the picture is
