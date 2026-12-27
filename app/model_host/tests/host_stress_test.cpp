@@ -446,6 +446,16 @@ void run_seed(uint64_t seed) {
         ++next_chat;
     }
 
+    // a refusal that never ends: every request must still get its end (the stuck clock), before anything is cleared
+    const bool short_for_ever = short_on >= 0 && short_off < 0, cap_for_ever = cap_on >= 0 && cap_off < 0;
+    const bool model_for_ever = mr_on >= 0 && mr_off < 0;
+    if (!wait_on_shortfall && (short_for_ever || cap_for_ever || model_for_ever)) {
+        if (short_for_ever) r.mem->short_ = true;
+        if (model_for_ever) r.refuse_model()->no_room = [](uint64_t) { return true; };
+        if (r.tower) r.tower->gate_open = true;
+        CHECK(r.drain(400000, 8.0));
+    }
+
     // the faults clear; the loop must drain - a row that never does is the hang the hunt is for
     r.mem->short_ = false;
     r.mem->cap = SIZE_MAX;
