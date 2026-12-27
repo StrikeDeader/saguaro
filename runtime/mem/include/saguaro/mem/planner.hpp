@@ -119,6 +119,7 @@ struct ModelDemand {
     uint64_t expert_ram_bytes = 0;      // a RAM store of the experts, at most (0: none is named, the rest counts as RAM)
     bool expert_ram_whole = false;      // ... and it holds the experts on the cards too (else only what no card holds)
     bool expert_ram_pinned = false;     // ... and it is pinned: within host_pinned_capacity
+    bool expert_ram_always = false;     // ... and it is wanted with every expert on a card too (the cards may give them up)
     bool expert_ram_must = false;       // ... and it cannot do with less once an expert is off the cards
     uint64_t expert_file_bytes = 0;     // the drive's read cache of the experts: host RAM, taken like an overhead
     uint64_t vision_loan_bytes = 0;     // D-031: the tower's peak loan, counted inside the guarantee (0 until MEM-13)
@@ -219,6 +220,7 @@ struct PlanResult {
     uint64_t expert_ram = 0;
     uint64_t expert_ssd = 0;
     uint64_t expert_ram_short = 0;           // what a store that must be whole lacks (settle_expert_ram: the plan is invalid)
+    uint64_t expert_ram_cut = 0;             // what the store wants and does not get
     uint64_t expert_ram_asked = 0;           // the demand's named RAM store (0: none) - expert_ram is what it gets
     uint64_t expert_file = 0;                // the drive's read cache
     // invalid detail:
@@ -249,9 +251,10 @@ inline void grant_expert_ram(PlanResult& r, const ModelDemand& demand, uint64_t 
     const uint64_t out = sub_sat(demand.expert_bytes, vram);
     // (what is asked past the experts' own bytes is the store's overhead - spare slots, whole pages - taken with the first)
     const uint64_t over = sub_sat(demand.expert_ram_bytes, demand.expert_bytes);
-    const uint64_t want = !out ? 0 : demand.expert_ram_whole ? demand.expert_ram_bytes : std::min(out + over, demand.expert_ram_bytes);
+    const uint64_t want = demand.expert_ram_always ? demand.expert_ram_bytes : !out ? 0 : demand.expert_ram_whole ? demand.expert_ram_bytes : std::min(out + over, demand.expert_ram_bytes);
     r.expert_ram_asked = demand.expert_ram_bytes;
     r.expert_ram = std::min(want, room);
+    r.expert_ram_cut = want - r.expert_ram;
     // (a whole store cut short: in the worst case the part cut is all experts no card holds)
     r.expert_ssd = demand.expert_ram_whole ? std::min(out, want - r.expert_ram) : sub_sat(out, r.expert_ram);
     r.expert_ram_short = demand.expert_ram_must ? want - r.expert_ram : 0;

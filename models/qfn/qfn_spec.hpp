@@ -468,6 +468,7 @@ inline sm::Placement place_split(const sm::ModelConfig& cfg, const Geometry& geo
         }
         p.devices.push_back(d);
     }
+    p.expert_ram_always = true;
     p.expert_ram_whole = true;   // (an expert on a card keeps its copy: the card can give it up at any time)
     p.expert_ram_pinned = true;
     p.notes.push_back("the engine sizes its windows and its expert cache into what each card has left");

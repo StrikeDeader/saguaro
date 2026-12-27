@@ -181,6 +181,7 @@ struct Placement {
     uint64_t expert_ram_bytes = 0, expert_file_bytes = 0;
     bool expert_ram_whole = false;    // its copies take the RAM of the experts on the cards too (whole layers, or the model)
     bool expert_ram_pinned = false;   // it pins them (ROCm: within TTM's pages_limit)
+    bool expert_ram_always = false;   // it wants them in RAM with every expert on a card too: the cards give them up as the chats grow
     bool expert_ram_must = false;     // with an expert off the cards it needs all of that: a smaller grant is no plan
 };
 

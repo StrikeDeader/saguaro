@@ -540,13 +540,13 @@ HostPlan host_plan(const Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::P
             return q;
         };
         h = at(0);
-        if (spec.caps.shares_context && !(h.ok() && h.plan.expert_ssd == 0)) {
+        if (spec.caps.shares_context && !(h.ok() && h.plan.expert_ram_cut == 0)) {
             // as many full contexts as fit beside every expert in RAM; none: as many as fit at all
             bool found = h.ok();
             for (int g = a.parallel - 1; g >= 1; --g) {
                 HostPlan q = at((uint64_t) g);
-                if (!q.ok() || (found && q.plan.expert_ssd != 0)) continue;
-                const bool best = q.plan.expert_ssd == 0;
+                if (!q.ok() || (found && q.plan.expert_ram_cut != 0)) continue;
+                const bool best = q.plan.expert_ram_cut == 0;
                 h = std::move(q);
                 found = true;
                 if (best) break;

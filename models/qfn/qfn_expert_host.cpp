@@ -90,7 +90,7 @@ strata::core::ExpertSource* ExpertHost::open(const std::vector<std::pair<int32_t
 
     SharedExpertOptions so;
     so.book = plan_.book;
-    if (plan_.ram_bytes > 0) so.ram_bytes = (uint64_t) plan_.ram_bytes;
+    if (plan_.ram_bytes >= 0) so.ram_bytes = (uint64_t) plan_.ram_bytes + (64ull << 20), so.granted = true;   // (the store rounds to pages)
     if (st_.shared_ram_budget > 0) so.ram_bytes = std::min(so.ram_bytes, st_.shared_ram_budget);
     if (o.ssd_expert_cache_mib > 0) so.file_bytes = (uint64_t) o.ssd_expert_cache_mib << 20;
     if (o.ssd_expert_cache_headroom_mib > 0) so.headroom = std::max(so.headroom, (uint64_t) o.ssd_expert_cache_headroom_mib << 20);

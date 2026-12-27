@@ -129,6 +129,7 @@ inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>
     d.expert_ram_whole = pl.expert_ram_whole;
     d.expert_ram_pinned = pl.expert_ram_pinned;
     d.expert_ram_must = pl.expert_ram_must;
+    d.expert_ram_always = pl.expert_ram_always;
     d.expert_file_bytes = pl.expert_file_bytes;
     const bool windowing = window > 0 && (ctx <= 0 || window < ctx);
     const uint64_t R = (uint64_t) std::max(1, rows);
