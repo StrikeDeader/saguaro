@@ -251,7 +251,7 @@ inline void grant_expert_ram(PlanResult& r, const ModelDemand& demand, uint64_t 
     r.expert_ram_asked = demand.expert_ram_bytes;
     r.expert_ram = std::min(want, room);
     // (a whole store cut short: in the worst case the part cut is all experts no card holds)
-    r.expert_ssd = std::min(out, want - r.expert_ram);
+    r.expert_ssd = demand.expert_ram_whole ? std::min(out, want - r.expert_ram) : sub_sat(out, r.expert_ram);
 }
 
 namespace planner_detail {

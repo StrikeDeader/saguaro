@@ -85,7 +85,7 @@ Status Hy4Family::bind(const BindInput&) {
     o.vision = false;
     o.gpu_fetch = "off";
     o.external_state = true;
-    o.copies_ram_bytes = x.cfg.expert_ram_bytes;
+    o.copies_ram_bytes = std::max<int64_t>(x.cfg.expert_ram_bytes, 0);   // (none asked: none booked, none made)
     // the host's slots as the engine's share of every layer's experts
     const Weights w = weights(x.geo.pack);
     if (!x.cfg.cache_slots.empty() && x.cfg.cache_slots[0] >= 0 && w.slots > 0)
