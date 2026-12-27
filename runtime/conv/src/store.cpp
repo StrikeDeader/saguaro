@@ -470,18 +470,22 @@ Store::WindowFacts Store::window_facts(int dev) const {
     WindowFacts f;
     f.cap = cfg_.window_cells;
     f.bytes = window_bytes(dev);
+    bool cell_bytes_done = false;   // cell_bytes is ONE record's per-cell bytes, not per record
     for (const Record* r : recs_) {
         if (r->tier != Tier::device || r->busy) continue;
         bool any = false;
         for (size_t i = 0; i < spec_.state.size(); ++i) {
             if (!windowed(i) || cfg_.part_dev[i] != dev) continue;
             any = true;
-            f.cell_bytes += spec_.state[i].bytes_per_cell;
+            if (!cell_bytes_done) f.cell_bytes += spec_.state[i].bytes_per_cell;
             const int64_t c = r->views[i].vram.cells;
             const int64_t t = std::min(r->cells, cfg_.max_cells - 1);
             f.room += (uint64_t) std::max<int64_t>(0, t - c) * spec_.state[i].bytes_per_cell;
         }
-        if (any) ++f.records;
+        if (any) {
+            ++f.records;
+            cell_bytes_done = true;
+        }
     }
     return f;
 }
