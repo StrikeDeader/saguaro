@@ -176,4 +176,6 @@ def to_host(cfg: dict, args: list, folder) -> dict:
     dropped = sorted(k for k in env if k in HOST_ENV)
     out["env"] = {EXPERTS: "1"} | env | {SWITCH: "1", FILE: str(file)}
     out["host_notes"] = [f"{k}: {HOST_WAY[k]}" for k in sorted(way)] + [f"{k}: {HOST_ENV[k]}" for k in dropped]
+    if reader and "elastic_keep_s" in vision:
+        out["host_notes"].append("vision elastic_keep_s: not used, the system's file cache alone keeps the picture reader's files")
     return out
