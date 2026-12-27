@@ -1,13 +1,16 @@
 """serve/test_qfn_host.py - a saguaro-qfn config over the model host (serve/qfn_host.py) and its pictures.  CPU only."""
 import io
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from serve import model_host, qfn_host
-from serve.families import qwen4
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from serve import model_host, qfn_host  # noqa: E402
+from serve.families import qwen4  # noqa: E402
 
 ARGS = ["--pack", "/m/pack", "--native", "/m/q-00001-of-00002.gguf", "--expert-cache", "auto", "--spec", "3", "--spec-min-p", "0.5",
         "--mtp", "/m/q-00001-of-00002.gguf", "--trim-stage-weights", "--prefill", "auto", "--max-context", "1048576", "--kv", "int8",
