@@ -88,12 +88,6 @@ public:
     // Two or more cards take turns on a chunk's blocks: enough of them that the later cards are not idle.
     int read_chunk() const override { return shape_.devices.size() > 1 ? shape_.chunk * 2 * (int) shape_.devices.size() : shape_.chunk; }
 
-    // (a stop ends a read of several cards between blocks; a client's cancel is seen between read calls, by the host)
-    void set_stop_flag(const std::atomic<bool>* flag) override {
-        stop_ = flag;
-        if (engine_) engine_->host_stop(flag);
-    }
-
     uint64_t give_way(int dev, uint64_t bytes) override {
         try {
             return engine_ ? engine_->host_give_way(dev, (size_t) bytes) : 0;
@@ -110,6 +104,12 @@ public:
             std::fprintf(stderr, "[ling] card %d: the expert pool could not grow back: %s\n", dev, e.what());
             return 0;
         }
+    }
+
+    // (a stop ends a read of several cards between blocks; a client's cancel is seen between read calls, by the host)
+    void set_stop_flag(const std::atomic<bool>* flag) override {
+        stop_ = flag;
+        if (engine_) engine_->host_stop(flag);
     }
 
 private:

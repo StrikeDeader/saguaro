@@ -142,6 +142,7 @@ static void declaration(const std::string& pack) {
     const uint64_t P = 1024, stages = 2 * lg::kPrefillBatch * expert;
     CHECK(d.host_bytes >= stages + P * 2 * 8 + 2 * 4 * E * 4 + 8 * NE * 4);
     CHECK(s.placement->devices[0].host_bytes == d.host_bytes + P * E * 4);
+    CHECK(lg::pinned_bytes(f, 1, 2048) == lg::pinned_bytes(f, 1, 1024) + 1024 * 2 * 8);   // (the picks and weights of a chunk's rows)
     {
         sm::ModelConfig four = cfg;
         four.parallel = 4;
