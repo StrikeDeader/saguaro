@@ -1825,8 +1825,12 @@ bool Store::begin_save(Record& r, std::string& err) {
     const bool log = cfg_.append && log_supported();
     fs::create_directories(cfg_.dir, ec);
     char name[64];
+    // (the identity is hashed as a blob from the FNV basis: seeding on stamp and folding id into it falls to 0 when
+    //  stamp == id and id < 256 - the first step (id ^ id) * prime is 0 - and two chats with one opening then share
+    //  a file name, one save overwrites the other and the overwritten chat is gone at the restart)
+    const uint64_t ident[2] = {(uint64_t) r.id, r.stamp};
     std::snprintf(name, sizeof name, "conv-%016llx.sgcv",
-                  (unsigned long long) fnv(r.fed.data(), r.fed.size() * 4, fnv(&r.id, 8, (uint64_t) r.stamp)));
+                  (unsigned long long) fnv(r.fed.data(), r.fed.size() * 4, fnv(ident, sizeof ident)));
     auto s = std::make_shared<Save>();
     s->path = (fs::path(cfg_.dir) / name).string();
     s->old = r.file;
