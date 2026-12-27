@@ -99,6 +99,7 @@ private:
         int stage = 0;                                 // the stage it runs on or waits for
         bool on = false, drafts = false;
         int run[kRows] = {};                           // lane -1: the RowRun of each cell
+        std::chrono::steady_clock::time_point t0{};
     };
     struct LaneRow {
         RowState state;
@@ -129,10 +130,16 @@ private:
     bool commit_ran(int hbase);
     void graphs_of(const RowState& row, uint64_t conv);
     void wreck(const std::string& why);
+    void timing_line();                                // saguaro-qfn's: a window's time, where its experts were
 
     Setup s_;
     strata::core::PoolMultiFn pool_ = nullptr;
     void* pool_user_ = nullptr;
+    struct Told {
+        int64_t windows = 0, rows = 0, vram = 0, pcie = 0, cpu = 0;
+        double ms = 0;
+        std::chrono::steady_clock::time_point last{};
+    } told_;                                           // since the last timing_line()
     std::deque<std::unique_ptr<Window>> windows_;      // in the order they began
     std::vector<Window*> on_;                          // a stage's window
     bool pumping_ = false;

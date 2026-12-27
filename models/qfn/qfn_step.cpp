@@ -18,6 +18,7 @@ using strata::core::OnDevice;
 
 StepPipe::~StepPipe() {
     if (s_.stages.empty()) return;
+    timing_line();
     read_beside(false);
     const OnDevice on(s_.stages.back()->device());
     if (copy_ != nullptr) (void) cudaStreamDestroy(copy_);
@@ -74,6 +75,16 @@ bool StepPipe::reserve(const StepShape& largest, std::string& err) {
     return true;
 }
 
+void StepPipe::timing_line() {
+    const strata::core::ExpertDispatch& d = s_.drive->d;
+    const double n = (double) told_.windows, vram = (double) (d.cache_hits - told_.vram), pcie = (double) (d.offload_entries - told_.pcie),
+                 cpu = (double) (d.multi_entries - told_.cpu), all = std::max(vram + pcie + cpu, 1.0);
+    if (told_.windows >= 8)
+        std::fprintf(stderr, "[host] qfn: %lld windows of %.2f rows, %.1f ms launch to picks; routed entries: VRAM %.1f%%, PCIe %.1f%%, CPU %.1f%%\n",
+                     (long long) told_.windows, (double) told_.rows / n, told_.ms / n, 100 * vram / all, 100 * pcie / all, 100 * cpu / all);
+    told_ = {0, 0, (int64_t) d.cache_hits, (int64_t) d.offload_entries, (int64_t) d.multi_entries, 0, told_.last};
+}
+
 bool StepPipe::begin(int lane, const Step& step, StepOut& out, std::string& err) {
     Lane& l = lanes_[(size_t) lane];
     if (l.left > 0) {
@@ -93,6 +104,7 @@ bool StepPipe::begin(int lane, const Step& step, StepOut& out, std::string& err)
         err = "the logits window holds " + std::to_string(out.logits.vocab) + " tokens a row, the model has " + std::to_string(s_.vocab);
         return false;
     }
+    if (windows_.empty() && told_.windows > 0 && std::chrono::steady_clock::now() - told_.last > std::chrono::milliseconds(700)) timing_line();
     if (step_begins && !step_begins(err)) return false;
     l.rows.assign((size_t) R, {});
     l.hbases.clear();
@@ -261,6 +273,7 @@ bool StepPipe::launch(Window& w) {
         wreck(err);
         return false;
     }
+    if (w.stage == 0) w.t0 = std::chrono::steady_clock::now();
     w.on = true;
     on_[(size_t) w.stage] = &w;
     told_quiet_ = false;
@@ -307,6 +320,10 @@ bool StepPipe::pump(bool wait) {
             continue;
         }
         if (ran) ran();
+        told_.last = std::chrono::steady_clock::now();
+        told_.ms += std::chrono::duration<double, std::milli>(told_.last - w->t0).count();
+        ++told_.windows;
+        told_.rows += w->S;
         if (!(w->lane < 0 ? land_runs(*w, err) : land(*w, err))) {
             wreck(err);
             return false;
