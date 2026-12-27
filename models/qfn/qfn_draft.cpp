@@ -1,5 +1,6 @@
 // models/qfn/qfn_draft.cpp - the seats' MTP drafters (qfn_draft.hpp).
 #include "qfn_draft.hpp"
+#include "qfn_step.hpp"
 
 #include "qfn_engine.hpp"
 #include "qfn_state.hpp"
@@ -229,6 +230,7 @@ bool SeatDrafts::window_ran(int seat, const SeqView& row, const float* rows, std
 }
 
 Status SeatDrafts::propose(std::span<const spec::DraftReq> reqs, spec::DraftOut& out) {
+    step_mark("propose", (int) reqs.size());
     Impl& m = *p_;
     const OnDevice on(m.owner.device());
     std::string err;
@@ -262,6 +264,7 @@ Status SeatDrafts::propose(std::span<const spec::DraftReq> reqs, spec::DraftOut&
         if (!s.d->draft_launch((int) a + 1, t.data(), s.pos, (int) a, k, n > 1 ? 0.0f : m.min_p, err)) return stop(err);
         live[i] = &s;
     }
+    step_mark("drafting", (int) reqs.size());
     // a drafter's tokens come over several polls: each its own buffer
     constexpr size_t kGot = (size_t) strata::kernels::kVerifyMaxT + 1;
     std::vector<int32_t> all(live.size() * kGot);
@@ -284,6 +287,7 @@ Status SeatDrafts::propose(std::span<const spec::DraftReq> reqs, spec::DraftOut&
             --left;
         }
     }
+    step_mark("drafted", (int) reqs.size());
     return {};
 }
 
