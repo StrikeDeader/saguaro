@@ -31,7 +31,7 @@ namespace {
 constexpr int kMaxRoots = 8;          // the shared openings kept (one a client and project)
 constexpr int64_t kRootHint = -1;     // a root's file: the hint no conversation has (the server's ids are > 0)
 constexpr char kMagic[8] = {'S', 'G', 'C', 'V', '0', '0', '0', '1'};
-constexpr char kMagicPoints[8] = {'S', 'G', 'C', 'V', '0', '0', '0', '2'};   // ... with earlier restore points
+constexpr char kMagicPoints[8] = {'S', 'G', 'C', 'V', '0', '0', '0', '2'};   // ... with a mark and earlier restore points
 constexpr uint64_t kMaxPoints = 256;
 
 double ms_since(std::chrono::steady_clock::time_point t0) {
@@ -216,8 +216,10 @@ Match Store::match(std::span<const int32_t> prompt, int64_t hint, std::span<cons
         if (!r->points.empty() && (len == 0 || ck)) {   // the deepest earlier point the prompt still goes through
             const size_t n = std::min(r->fed.size(), prompt.size());
             const int64_t same = std::mismatch(r->fed.begin(), r->fed.begin() + (std::ptrdiff_t) n, prompt.begin()).first - r->fed.begin();
+            // (a marked state for a prompt below ModelSpec::long_from: only what saves a long read)
+            const bool pass = r->mark && (int64_t) prompt.size() <= spec_.long_from;
             for (const Point& q : r->points)
-                if (q.pos > len && q.pos <= same && q.pos < (int64_t) prompt.size()) len = q.pos, ck = true;
+                if (q.pos > len && q.pos <= same && q.pos < (int64_t) prompt.size() && !(pass && q.pos < 32768)) len = q.pos, ck = true;
         }
         if (len == 0) continue;
         const bool hm = hint != 0 && r->hint == hint;
@@ -706,6 +708,7 @@ bool Store::ensure_cells(Record& r, int64_t need, std::string& err) {
               std::to_string(cfg_.max_cells);
         return false;
     }
+    if (before_move) before_move(r.id);
     claim(r);
     need += pad_;
     const int64_t cells = cells_for(need);
@@ -797,13 +800,15 @@ std::vector<Piece> Store::pieces_of(const Record& r) const {
     auto lent = [&](const void* p, int dev, size_t n) {
         if (n) out.push_back(Piece{{}, p, dev, n});
     };
-    own(r.points.empty() ? kMagic : kMagicPoints, 8);
+    const bool points = !r.points.empty() || r.mark;
+    own(points ? kMagicPoints : kMagic, 8);
     u64(cfg_.identity.size());
     own(cfg_.identity.data(), cfg_.identity.size());
     u64((uint64_t) r.hint);
     ids(r.fed);
     ids(r.ckpt_tokens);
-    if (!r.points.empty()) {
+    if (points) {
+        u64((uint64_t) (int64_t) r.mark);
         u64(r.points.size());
         for (const Point& q : r.points) u64((uint64_t) q.pos);
     }
@@ -1039,6 +1044,7 @@ Record* Store::fork(Record& r, int64_t pos, int64_t hint, std::string& err) {
     x->ckpt_fixed = *fixed;
     for (const Point& q : r.points)
         if (q.pos < pos) x->points.push_back(q);
+    x->mark = r.mark;
     x->img_keys = r.img_keys;
     x->dirty = true;
     return x;
@@ -1071,13 +1077,14 @@ bool Store::checkpoint(Record& r, std::span<const int32_t> prompt, std::string& 
 
 bool Store::save_root(const Record& r, std::string& err) {
     for (Record* q : recs_)
-        if (q->root && q->fed == r.fed) return touch(*q), true;
+        if (q->root && q->fed == r.fed && q->mark == r.mark) return touch(*q), true;
     std::vector<std::vector<uint8_t>> b = bytes_of(r, err);
     if (b.empty()) return false;
     auto* x = new Record;
     x->id = next_id_++;
     x->root = true;
     x->hint = kRootHint;
+    x->mark = r.mark;
     x->fed = r.fed;
     x->parked = std::move(b);
     x->tier = Tier::host;
@@ -1103,7 +1110,7 @@ bool Store::save_root(const Record& r, std::string& err) {
 Record* Store::find_root(std::span<const int32_t> prompt) const {
     Record* best = nullptr;
     for (Record* r : recs_)
-        if (r->root && r->fed.size() < prompt.size() && (!best || r->fed.size() > best->fed.size()) &&
+        if (r->root && r->fed.size() < prompt.size() && !(r->mark && (int64_t) prompt.size() <= spec_.long_from) && (!best || r->fed.size() > best->fed.size()) &&
             std::equal(r->fed.begin(), r->fed.end(), prompt.begin()))
             best = r;
     return best;
@@ -1118,6 +1125,7 @@ bool Store::mount_root(Record& r, Record& root, std::string& err) {
     const int64_t used = (int64_t) root.fed.size();
     if (!ensure_cells(r, std::min(used + 1, cfg_.max_cells), err)) return false;
     r.fed = root.fed;
+    r.mark = root.mark;
     if (!fill_views(r, root.parked, err)) {
         restart(r);
         return false;
@@ -1179,6 +1187,7 @@ void Store::restart(Record& r) {
     r.ckpt_tokens.clear();
     r.ckpt_fixed.clear();
     r.points.clear();
+    r.mark = 0;
     if (r.tier != Tier::device) return;
     bool moved = false;
     for (size_t i = 0; i < r.views.size(); ++i)
@@ -1483,8 +1492,9 @@ bool Store::read_file(const std::string& path, Record& r, bool header_only, std:
         return false;
     }
     if (std::memcmp(magic, kMagicPoints, 8) == 0) {
-        uint64_t k = 0;
-        bool ok = get_u64(in, k) && k <= kMaxPoints;
+        uint64_t k = 0, mark = 0;
+        bool ok = get_u64(in, mark) && get_u64(in, k) && k <= kMaxPoints;
+        r.mark = (int32_t) (int64_t) mark;
         for (uint64_t i = 0, last = 0, at = 0; ok && i < k; ++i, last = at) {
             ok = get_u64(in, at) && at > last && at <= r.fed.size();
             if (ok) r.points.push_back(Point{(int64_t) at, {}});

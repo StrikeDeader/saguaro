@@ -2,6 +2,8 @@
 // (qfn_host_engine.cpp), the CPU tests a fake, any other build nothing (bind() then refuses by name).
 #pragma once
 
+#include "qfn_state.hpp"
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -19,6 +21,20 @@ public:
     virtual bool reset(std::string& err) = 0;           // the session back to an empty conversation
     // Tokens [0, n) at pos0.. through one verify window, all of them kept.
     virtual bool window(const int32_t* tokens, int n, int64_t pos0, std::string& err) = 0;
+    // The conversations' memory: once after load(), `parts` as ModelSpec::state, `seats` conversations at work at once.
+    virtual bool bind_state(std::span<const StatePart> parts, int seats, std::string& err) {
+        (void) parts, (void) seats, (void) err;
+        return true;
+    }
+    // A row's sessions ready for a call that takes its state to at most `end` positions: at the start of every call.
+    // `total`: a read's whole prompt (0: a step) - past the trained context it is read at the YaRN level.
+    virtual bool hold(const SeqView& row, int64_t end, int64_t total, RowState& out, std::string& err) {
+        (void) row, (void) end, (void) total, (void) out, (void) err;
+        return true;
+    }
+    // ... and after it moved the state on: where it stands, the tokens before that (the last two count).
+    virtual void stand(const RowState& row, int64_t pos, std::span<const int32_t> tail) { (void) row, (void) pos, (void) tail; }
+    virtual void busy(const RowState& row, bool on) { (void) row, (void) on; }
     // Row t's logits of the last window, vocab() floats into `dst`, complete on return.
     virtual bool logits(int t, float* dst, bool on_device, std::string& err) = 0;
 };
