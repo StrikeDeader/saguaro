@@ -492,6 +492,10 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
         if (!dir.empty()) {
             path_own = dir + arch + "-hipblaslt-" + std::to_string(version) + ".txt";
             std::FILE* f = std::fopen(path_own.c_str(), "rb");
+            if (f == nullptr) {   // (the model host's build folder: qfn/tuning below it)
+                path_own = dir.substr(0, dir.size() - 7) + "qfn/tuning/" + arch + "-hipblaslt-" + std::to_string(version) + ".txt";
+                f = std::fopen(path_own.c_str(), "rb");
+            }
             if (f != nullptr) {
                 std::fclose(f);
                 path = path_own.c_str();

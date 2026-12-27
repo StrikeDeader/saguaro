@@ -79,6 +79,10 @@ struct HostConfig {
     // a cancel, or a failure that is not a memory shortage (a need past max_cells, a copy or prefill failure -
     // the callers fail those, they never hold) ends it: there is no stuck-clock end behind the switch.
     bool wait_on_shortfall = false;
+    // The picture encoder's room on a card: the family's cache gives `bytes` way (Model::give_way; the bytes it gave) and
+    // takes them back after card_back().  Unset: only parked chats make room for it.
+    std::function<uint64_t(int dev, uint64_t bytes)> card_lend;
+    std::function<void(int dev)> card_back;
     std::function<void()> on_quiet;   // the host's own quiet point before the family's (book as used: take_back)
     std::string vision_file;          // the picture encoder's file (the mmproj): part of every picture's cache key
                                       // (mmproj-reserve-142 step 2; empty: the key is the picture alone)
@@ -352,6 +356,7 @@ private:
     Events& ev_;
     model::spec::ModelDrafter* drafter_ = nullptr;
     model::vision::Tower* tower_ = nullptr;   // the family's picture encoder (nullptr: no pictures)
+    int tower_lent_ = -1;                     // the card whose cache gave way for it
     sample::Sampler sampler_;
     DraftWidth widths_{1, 1};
     int vocab_ = 0, max_width_ = 1;

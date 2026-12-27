@@ -311,6 +311,11 @@ void HostLoop::run() {
         }
         if (!worked && in_submit_.empty() && in_cancel_.empty() && in_moves_.empty() && !quit_) {
             lk.unlock();
+            if (tower_lent_ >= 0 && tower_->release_idle()) {   // the encoder is gone: its room goes back at the quiet point
+                if (cfg_.card_back) cfg_.card_back(tower_lent_);
+                tower_lent_ = -1;
+                quiet_due = true;
+            }
             if (quiet_due && !any_row()) {   // the loop went idle: the family's quiet point (Model::quiet - a cache settles)
                 quiet_due = false;
                 if (cfg_.on_quiet) cfg_.on_quiet();
@@ -318,6 +323,7 @@ void HostLoop::run() {
             }
             double due = save_due();
             if (const double h = hold_due(); h >= 0) due = due < 0 ? h : std::min(due, h);
+            if (tower_lent_ >= 0) due = due < 0 ? 5 : std::min(due, 5.0);
             lk.lock();
             auto ready = [&] { return !in_submit_.empty() || !in_cancel_.empty() || !in_moves_.empty() || quit_ || io_ || pics_ready(); };
             if (due >= 0) cv_.wait_for(lk, std::chrono::duration<double>(due), ready);
@@ -1273,11 +1279,23 @@ void HostLoop::pic_place(Row& r, conv::Record* rec) {
     r.pic_parked.clear();
     if (!tower_ || !rec) return;   // (a picture request without a tower is refused at admission - never here)
 
+    if (tower_->resident()) {
+        tower_->set_gpu(true);
+        r.pic_gpu = true;
+        return;
+    }
     model::vision::PlaceFacts facts;
     facts.loan = tower_->peak_bytes();
-    if (cfg_.head_dev >= 0 && mem_.device_backed()) {
+    if (const int dev = tower_->device() >= 0 ? tower_->device() : cfg_.head_dev; dev >= 0 && mem_.device_backed()) {
         size_t free_b = 0, total_b = 0;
-        mem_.mem_info(cfg_.head_dev, &free_b, &total_b);
+        mem_.mem_info(dev, &free_b, &total_b);
+        if (free_b < facts.loan && facts.loan > 0 && cfg_.card_lend && tower_lent_ < 0) {
+            const uint64_t got = cfg_.card_lend(dev, facts.loan - free_b);
+            if (got > 0) {
+                tower_lent_ = dev;
+                mem_.mem_info(dev, &free_b, &total_b);
+            }
+        }
         facts.free_vram = free_b;
     }
     if (const auto ram = maya::platform::host_ram_available_bytes()) facts.host_ram = *ram;

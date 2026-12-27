@@ -485,6 +485,13 @@ public:
     // is started fresh at the next encode (Q9's place is per encode); a tower whose encoder is in the host
     // answers the call and keeps its own backend (the default).
     virtual void set_gpu(bool gpu) { (void) gpu; }
+
+    // A tower in a program of its own that keeps its memory between encodes (QFN's elastic encoder).  device(): the card
+    // it computes on (-1: the head's).  resident(): it stands there now - its next encode needs no room.  release_idle():
+    // true once nothing of it stands on a card any more, stopping it after its own idle time; never waits.
+    virtual int device() const { return -1; }
+    virtual bool resident() const { return false; }
+    virtual bool release_idle() { return true; }
 };
 
 }  // namespace vision

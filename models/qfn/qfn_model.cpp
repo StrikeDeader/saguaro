@@ -178,8 +178,8 @@ void QfnModel::set_stop_flag(const std::atomic<bool>* flag) {
     if (p_->engine) p_->engine->set_stop_flag(flag);
 }
 
-vision::Tower* QfnModel::tower() { return p_->tower.get(); }
 saguaro::model::spec::ModelDrafter* QfnModel::drafter() { return p_->engine ? p_->engine->drafter() : nullptr; }
+vision::Tower* QfnModel::tower() { return p_->tower.get(); }
 
 const Geometry& QfnModel::geometry() const { return p_->geometry; }
 
