@@ -433,7 +433,7 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
         std::sort(read_order_.begin(), read_order_.end(), [&](const Row* a, const Row* b) { return key(a) < key(b); });
         // a starved read goes first with one piece, not a whole call (QFN's br_feed): two groups whose calls outlast the
         // limit would take turns, and neither end before both do
-        if (m_.reads_together() > 1 && starved(*read_order_.front(), now) && !starved(*read_order_.back(), now)) starved_part_ = cfg_.read_turn;
+        if (m_.reads_together() > 1 && read_order_.size() > 1 && starved(*read_order_.front(), now) && !starved(*read_order_.back(), now)) starved_part_ = cfg_.read_turn;
     }
     if (read_order_.size() > 1 && !decoding() && m_.reads_yield()) {   // one alone first (lone_seq_): it answers while the others are read
         const auto left = [](const Row* r) { return r->req.prompt.size() - r->rec->fed.size(); };
