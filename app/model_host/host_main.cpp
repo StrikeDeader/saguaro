@@ -1,6 +1,7 @@
 // app/model_host/host_main.cpp - `saguaro-model` (host_main.hpp has the usage).
 #include "host_main.hpp"
 #include "host_plan.hpp"
+#include "host_ram.hpp"
 
 #include "saguaro/artifact/gguf_reader.hpp"
 #include "saguaro/platform/protocol_out.hpp"
@@ -983,6 +984,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
             if (hp.cache.width[i] > 0) cfg.stream_width[i] = hp.cache.width[i];
     }
     if (mp.expert_ram_asked) cfg.expert_ram_bytes = (int64_t) mp.expert_ram;
+    HostRam ram(mp);   // (before the model: it goes after it)
     std::unique_ptr<sm::Model> model = fam->factory(cfg);
     if (!model) {
         es.fatal("the family's factory built no model");
@@ -990,13 +992,15 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     }
     const bool check_use = hp.per_card && memory->device_backed();
     const std::vector<uint64_t> use0 = check_use ? cards_in_use(a.devices, *memory) : std::vector<uint64_t>{};
-    const sm::Status bs = model->bind(sm::Model::BindInput{&mp, nullptr});
+    const sm::Status bs = model->bind(sm::Model::BindInput{&mp, nullptr, &ram.book});
     if (!bs.ok) {
         es.fatal("bind: " + bs.message);
         return 1;
     }
     if (check_use) std::fprintf(stderr, "%s", card_use_lines(mp, a.devices, *memory, use0, true, cache_bytes(hp.cache), nullptr,
                                                               spec.placement ? &*spec.placement : nullptr).c_str());
+    if (const uint64_t held = ram.experts())
+        std::fprintf(stderr, "[host]   experts' RAM store: %s held of %s granted\n", gib(held).c_str(), gib(mp.expert_ram).c_str());
     const int best = model->read_chunk();   // known once the weights are bound
     const int chunk = a.chunk > 0 ? a.chunk : best > 0 ? best : 512;
     conv::StoreConfig sc;
@@ -1128,8 +1132,10 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     if (hc.chunk < chunk)
         std::fprintf(stderr, "[host] read chunk %d -> %d: a read chunk stays within the K/V window's half\n", chunk, hc.chunk);
     hc.head_dev = !memory->device_backed() ? -1 : spec.placement ? spec.placement->logits_dev : a.devices[0];
+    hc.on_quiet = [&ram, &store] { ram.chats(store.host_bytes()); };
     if (book_as_used || budget->elastic.on)
-        hc.on_quiet = [budget, mem = memory.get()] {
+        hc.on_quiet = [budget, mem = memory.get(), chats = hc.on_quiet] {
+            chats();
             for (int d : budget->cards.devs) budget->cards.quiet(d, budget->store->card_bytes(d));   // the cache takes back first
             // SAGUARO_HOST_WINDOW_GROWS: the window takes last - into what is still free above the band top
             // (host_plan.hpp's WindowElastic; it runs before the family's Model::quiet, host_loop.cpp's run())

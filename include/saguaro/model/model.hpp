@@ -26,6 +26,10 @@
 #include <unordered_map>
 #include <vector>
 
+namespace saguaro::mem {
+struct HostBook;
+}
+
 namespace saguaro::model {
 
 // ---- the outcome of every call (ARCH 3's Status; the engines' bool + err shape, one place) ------------
@@ -478,6 +482,7 @@ public:
     struct BindInput {
         const mem::PlanResult* plan = nullptr;   // the planner's verdict (may be null: the engine plans itself today)
         const exec::Plan* exec = nullptr;        // the execution plan (may be null)
+        const mem::HostBook* ram = nullptr;      // the host's ledger and its free RAM (mem/host_book.hpp; may be null); outlives the model
     };
     virtual Status bind(const BindInput& in) = 0;
 

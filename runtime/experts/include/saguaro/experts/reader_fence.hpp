@@ -29,10 +29,12 @@
 // the slot's depth (overflow: the issuing thread's overflow count, reached through the Mark), so a Mark
 // moved across threads still clears the issuing thread's state on release.
 //
-// The instance is process-wide (reader_fence::global()): the relief of any FileExpertSource waits on it, and
-// a reader of one source is waited on by another's relief - conservative, and the engine runs one source per
-// part with its own relief anyway.  Slots are per thread and recycled by the thread_local's destructor;
-// more concurrent readers than kSlots fall back to one overflow counter the relief waits on whole.
+// Two kinds of instance.  reader_fence::global() is the engine's: the relief of any FileExpertSource waits on it, and a
+// reader of one source is waited on by another's relief - conservative, and the engine runs one source per part with its
+// own relief anyway.  Its slots are per thread and recycled by the thread_local's destructor.  Every other instance
+// belongs to one store (RamStore): its Marks each take a slot of its own table and return it on release, so nothing of it
+// is kept with the thread (it may go before the thread does) and a nested mark is simply a second one.  Either way more
+// concurrent readers than kSlots fall back to one overflow counter the relief waits on whole.
 #pragma once
 
 #include <atomic>
@@ -105,7 +107,10 @@ public:
             if (!held_) return;
             held_ = false;
             if (f_ == nullptr) return;
-            if (slot_ >= 0) f_->slots_[(size_t) slot_].depth.store(0, std::memory_order_release);
+            if (slot_ >= 0) {
+                f_->slots_[(size_t) slot_].depth.store(0, std::memory_order_release);
+                if (ts_ == nullptr) f_->retire_slot(slot_);   // (a store's fence: the slot was this mark's alone)
+            }
             else f_->overflow_.fetch_sub(1, std::memory_order_release);
             // Nesting state lives with the thread's slot depth / overflow count, reached through ts_ - never
             // through the destroying thread's thread_local, so a Mark moved across threads clears the
@@ -177,6 +182,7 @@ public:
     // The reader's side: mark the start of a window that ends when the returned Mark dies.  Cheap by design
     // (see the protocol above): a thread_local slot, one epoch load, two stores to the thread's own line.
     Mark enter() {
+        if (!thread_slots_) return enter_own();
         ThreadState& ts = tls();
         if (ts.slot < 0) ts.slot = acquire_slot();
         // Nested: the slot's depth (or the thread's overflow count) is still up - the outer mark's window
@@ -239,6 +245,20 @@ private:
         std::atomic<uint32_t> depth{0};
     };
 
+    // enter() on a store's own fence: the thread_local below is the global fence's, so the slot goes with the Mark.
+    Mark enter_own() {
+        const int i = acquire_slot();
+        if (i < kSlots) {
+            Slot& s = slots_[(size_t) i];
+            s.epoch.store(epoch_.load(std::memory_order_acquire), std::memory_order_relaxed);
+            s.depth.store(1, std::memory_order_release);
+        } else {
+            overflow_.fetch_add(1, std::memory_order_release);
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);   // (1)
+        return i < kSlots ? Mark(this, i, true, nullptr, false) : Mark(this, -1, true, nullptr, true);
+    }
+
     struct ThreadState {
         ReaderFence* fence = nullptr;
         int slot = -1;
@@ -248,8 +268,7 @@ private:
         }
     };
 
-    // One thread_local per program, bound to the global fence on first use (the engine's sources all wait on
-    // the same fence, so the binding never switches).
+    // One thread_local per program, the global fence's alone (enter() asks for it on no other instance).
     static ThreadState& tls() {
         static thread_local ThreadState ts;
         if (ts.fence == nullptr) ts.fence = &global();
@@ -282,12 +301,16 @@ private:
     std::atomic<uint64_t> epoch_{0};
     std::mutex slot_mu_;
     std::vector<int> free_slots_;
+    const bool thread_slots_;   // the global fence: one slot a thread, kept until the thread ends
 
-public:
-    ReaderFence() {
+    friend ReaderFence& global();
+    explicit ReaderFence(bool thread_slots) : thread_slots_(thread_slots) {
         free_slots_.reserve(kSlots);
         for (int i = 0; i < kSlots; ++i) free_slots_.push_back(i);
     }
+
+public:
+    ReaderFence() : ReaderFence(false) {}
 };
 
 // reader_fence::Mark - the name the call sites use (the mark is ReaderFence's nested class: it touches the
@@ -298,7 +321,7 @@ using AsyncHold = ReaderFence::AsyncHold;
 
 // The process-wide fence every FileExpertSource's relief and every reader mark ride.
 inline ReaderFence& global() {
-    static ReaderFence f;
+    static ReaderFence f(true);
     return f;
 }
 

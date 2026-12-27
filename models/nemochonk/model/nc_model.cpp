@@ -1011,6 +1011,7 @@ sm::Status NcModel::bind(const BindInput& in) {
             return sm::Status::fail("nemochonk: the block walk and the state layout disagree");
         took("dense weights");
         if (experts_) {
+            opt_.res.host = in.ram;
             experts_->build(opt_.res, cfg_.pack);
             took("experts");
             for (size_t si = 0; si < stages_.size(); ++si) stages_[si].weights += experts_->vram_bytes(stages_[si].dev);
@@ -2974,6 +2975,7 @@ void NcModel::quiet() {
     // experts are resident, so a layer may move between the on-card and the lane path - the captured graphs (when
     // capture is on) are stale and re-capture on the next step (PLAN-nc-speed-graphs step 3).
     if (experts_ && experts_->refill() > 0) graph_cache_.invalidate();
+    if (experts_) (void) experts_->take_ram();
 }
 
 // book as used: the expert cache gives way to a conversation's growth (whole 32-slot chunks, coldest first:

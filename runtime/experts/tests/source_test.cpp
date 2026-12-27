@@ -2,6 +2,7 @@
 // small files: the bytes from every tier, what the ledger says, and what happens when a file is short, the memory is not
 // there, a pin is refused, a reader is slow or the model stops in the middle.  No GPU.
 #include "saguaro/experts/ram_evictable.hpp"
+#include "saguaro/experts/ram_refill.hpp"
 #include "saguaro/experts/tier_need.hpp"
 #include "saguaro/experts/tiered_source.hpp"
 #include "saguaro/experts/upload_ring.hpp"
@@ -436,6 +437,183 @@ static void failed_take_back(const ExpertLayout& x) {
     CHECK(s.take_back(one, err) == one && s.bytes() == full);
 }
 
+// A store's fence leaves the global one alone: threads that marked it end, and every slot of the global table is still
+// one thread's alone.  A nested mark on it holds a give-way until both are gone.
+static void own_fence() {
+    using reader_fence::Mark;
+    using reader_fence::ReaderFence;
+    {
+        ReaderFence own;
+        for (int i = 0; i < 4; ++i) std::thread([&] { Mark m = own.enter(); CHECK(m.held()); }).join();
+        CHECK(own.wait_quiet(own.open_epoch(), 0));
+        Mark a = own.enter(), b = own.enter();
+        const uint64_t e = own.open_epoch();
+        CHECK(a.held() && b.held() && !own.wait_quiet(e, 0));
+        a = Mark();
+        CHECK(!own.wait_quiet(e, 0));
+        std::thread([m = std::move(b)]() mutable { m = Mark(); }).join();   // released on another thread
+        CHECK(own.wait_quiet(e, 0));
+        std::vector<Mark> many;   // past the table: the overflow counter
+        for (int i = 0; i < ReaderFence::kSlots + 3; ++i) many.push_back(own.enter());
+        CHECK(!own.wait_quiet(own.open_epoch(), 0));
+        many.clear();
+        CHECK(own.wait_quiet(own.open_epoch(), 0));
+    }
+    {   // a thread that outlives a store's fence
+        auto own = std::make_unique<ReaderFence>();
+        std::atomic<int> at{0};
+        std::thread t([&] {
+            { Mark m = own->enter(); }
+            at = 1;
+            while (at != 2) std::this_thread::yield();
+            Mark m = reader_fence::global().enter();
+            CHECK(m.held());
+        });
+        while (at != 1) std::this_thread::yield();
+        own.reset();
+        at = 2;
+        t.join();
+    }
+    // readers of the global fence side by side, one leaving at a time: the rest are still waited for
+    ReaderFence& g = reader_fence::global();
+    constexpr int kReaders = 8;
+    std::atomic<int> in{0}, leave{0};
+    std::vector<std::thread> th;
+    for (int i = 0; i < kReaders; ++i)
+        th.emplace_back([&, i] {
+            Mark m = g.enter();
+            ++in;
+            while (leave <= i) std::this_thread::yield();
+            m = Mark();
+            --in;
+            while (leave <= kReaders) std::this_thread::yield();   // (its slot is not free yet)
+        });
+    while (in != kReaders) std::this_thread::yield();
+    const uint64_t e = g.open_epoch();
+    for (int i = 0; i < kReaders; ++i) {
+        CHECK(!g.wait_quiet(e, 0));
+        leave = i + 1;
+        while (in != kReaders - 1 - i) std::this_thread::yield();
+    }
+    CHECK(g.wait_quiet(e, 0));
+    leave = kReaders + 1;
+    for (std::thread& t : th) t.join();
+}
+
+// A take_back() that runs in the middle of a swap (`late` false: over before the swap has read its expert; true: still
+// reading when the swap ends): every expert keeps one place, with its own bytes in it.
+static void take_back_in_a_swap(const ExpertLayout& x) {
+    for (const bool late : {false, true}) {
+        Rig g;
+        FileTier files(x, g.hm);
+        RamStore s(x, g.hm);
+        std::string err;
+        FileOptions f;
+        f.cache_bytes = 4 * x.max_blob() + 4 * kPage;
+        CHECK(files.open(f, err));
+        const uint64_t all = ~uint64_t{0} / 2;
+        const std::thread::id me = std::this_thread::get_id();
+        std::atomic<bool> stop{false}, hook{false}, armed{false}, reading{false}, over{false}, done{false};
+        std::thread taker;
+        RamOptions r;
+        r.budget = 1ull << 30;
+        r.threads = 1;
+        r.quiet_ms = 5;
+        CHECK(s.load(all_ranked(), r, [&](const int32_t* l, const int32_t* e, uint8_t* const* d, size_t n, std::string& w) {
+            if (hook.exchange(false)) {   // the swap's own read
+                taker = std::thread([&] { std::string te; (void) s.take_back(all, te); done = true; });
+                while (!done && !(late && reading)) std::this_thread::yield();
+            } else if (armed && late && std::this_thread::get_id() != me) {
+                reading = true;
+                while (!over) std::this_thread::yield();
+            }
+            return files.read(l, e, d, n, w);
+        }, stop, err));
+        const RamStore::Pair cold = all_ranked().back(), hot = {cold.first, 0};
+        CHECK(s.give_way(1) > 0 && s.find(cold.first, cold.second) == nullptr);
+        hook = armed = true;
+        CHECK(s.replace(hot, cold, nullptr, err));
+        over = true;
+        taker.join();
+        armed = false;
+        auto whole = [&] {
+            CHECK(s.count() == kLayers * kExperts && g.noted(mem::Owner::experts) == s.bytes());
+            for (int32_t l = 0; l < kLayers; ++l)
+                for (int32_t e = 0; e < kExperts; ++e) {
+                    const uint8_t* p = s.find(l, e);
+                    CHECK(p != nullptr && right(x, l, e, p));
+                }
+        };
+        (void) s.take_back(all, err);
+        whole();
+        {   // a give-way that a reader outlasts: the hidden bytes are served again as they are
+            const reader_fence::AsyncHold h = s.fence().hold_async();
+            (void) s.give_way(3 * span(x, 0));
+        }
+        (void) s.take_back(all, err);
+        whole();
+    }
+}
+
+// What a give-way took comes back on the refill's own thread: after the calm, within the room, not past the load's size,
+// and a new give-way stops it.
+static void refills(const ExpertLayout& x) {
+    Rig g;
+    TieredSource s(x, g.hm);
+    std::string err;
+    FileOptions f;
+    f.cache_bytes = 4 * x.max_blob() + 4 * kPage;
+    RamOptions r;
+    r.budget = 1ull << 30;
+    CHECK(s.open(all_ranked(), f, r, err));
+    const uint64_t full = s.ram().bytes(), one = span(x, 0);
+    std::atomic<uint64_t> said{0};
+    RefillPace pace;
+    pace.calm = std::chrono::milliseconds(40);
+    pace.step = 1;
+    auto until = [](const std::function<bool()>& ok) {
+        for (int i = 0; i < 2000 && !ok(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return ok();
+    };
+    RamRefill q(s, full, pace, [&](uint64_t n, const std::string&) { said += n; });
+    CHECK(!q.quiet(full, full));   // nothing was given back
+    q.giving();
+    const uint64_t gave = s.give_way(8 * one);
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(gave > 0 && q.quiet(s.ram().bytes(), 3 * one) && !q.quiet(s.ram().bytes(), 3 * one));   // one at a time
+    CHECK(until([&] { return !q.busy(); }));
+    CHECK(std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(35));
+    const uint64_t back = s.ram().bytes() - (full - gave);
+    CHECK(back > 0 && back <= 3 * one && until([&] { return said == back; }));
+    CHECK(q.quiet(s.ram().bytes(), ~uint64_t{0}) && until([&] { return !q.busy(); }) && s.ram().bytes() == full);
+    CHECK(g.noted(mem::Owner::experts) == full && !q.quiet(s.ram().bytes(), full));
+    // given again while it waits for the calm: it does not start until the next quiet point asks
+    q.giving();
+    (void) s.give_way(2 * one);
+    CHECK(q.quiet(s.ram().bytes(), full));
+    q.giving();
+    const uint64_t low = s.ram().bytes();
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    CHECK(!q.busy() && s.ram().bytes() == low);
+    // the RAM is not there after all: it ends, and the store is as it was
+    g.free = 0;
+    CHECK(q.quiet(s.ram().bytes(), full) && until([&] { return !q.busy(); }) && s.ram().bytes() == low);
+    g.free = 1ull << 30;
+    CHECK(q.quiet(s.ram().bytes(), full) && until([&] { return s.ram().bytes() == full; }));
+    // many gives and asks from two threads
+    std::atomic<bool> end{false};
+    std::thread asker([&] { while (!end) { (void) q.quiet(s.ram().bytes(), full); std::this_thread::yield(); } });
+    for (int i = 0; i < 20; ++i) {
+        q.giving();
+        (void) s.give_way(4 * one);
+        std::this_thread::sleep_for(std::chrono::milliseconds(i % 4 == 0 ? 45 : 3));
+    }
+    CHECK(until([&] { return s.ram().bytes() == full; }));
+    end = true;
+    asker.join();
+    CHECK(g.noted(mem::Owner::experts) == full);
+}
+
 static void swaps(const ExpertLayout& x) {
     Rig g;
     TieredSource s(x, g.hm);
@@ -562,7 +740,13 @@ static void busy(const ExpertLayout& x) {
 }
 
 int main() {
-    const std::string dir = EXPERTS_TEST_DIR;
+    // Each run gets its own folder below EXPERTS_TEST_DIR and removes it at the end: two runs at once from one
+    // build no longer destroy each other's files (PLAN-experts-tier-review-143 step 6).  The clock's nanoseconds
+    // plus this process's counter name the folder; a collision would need two runs in the same nanosecond.
+    static std::atomic<uint64_t> runs{0};
+    const std::string dir = std::string(EXPERTS_TEST_DIR) + "/run-" +
+                            std::to_string((uint64_t) std::chrono::steady_clock::now().time_since_epoch().count()) +
+                            "-" + std::to_string(++runs);
     const ExpertLayout x = make(dir);
     layout_checks(x);
     needs(x);
@@ -575,6 +759,9 @@ int main() {
     give_and_take(x);
     left_behind(x);
     failed_take_back(x);
+    own_fence();
+    refills(x);
+    take_back_in_a_swap(x);
     swaps(x);
     copy_beside_give(x);
     busy(x);

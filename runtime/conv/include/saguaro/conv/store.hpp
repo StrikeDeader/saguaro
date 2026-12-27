@@ -225,6 +225,7 @@ public:
     bool park(Record& r, std::string& err);   // device -> host
     // Whether r's card bytes fit in host RAM within keep_bytes (a pause in the middle of an answer).
     bool can_park(const Record& r) const;
+    uint64_t host_bytes() const;   // what the conversations hold in host RAM now, those being read in included
     // file -> host on a reader thread: the state now (asked again after service()). stopped: r is not a file.
     IoState fetch(Record& r);
     // Its file written in the background (true: under way, or the file is current; it stays on its tier).

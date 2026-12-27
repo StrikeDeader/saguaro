@@ -196,10 +196,13 @@ bool RamStore::replace(Pair out, Pair in, const uint8_t* src, std::string& err) 
         if (span_of(in.first) != places_[(size_t) i].span) { err = "the two experts differ in size"; return false; }
         for (const Place& p : places_)
             if (p.key == kin && (p.state == Place::live || p.state == Place::moving)) { err = "the expert is in RAM already"; return false; }
+        if (coming(kin)) { err = "the expert is on its way into RAM already"; return false; }
         hide(i, Place::moving);
+        coming_.push_back(kin);   // until the end no take_back() reads it in at its old place, and no other swap brings it
     }
     if (!fence_.wait_quiet(fence_.open_epoch(), o_.quiet_ms)) {
         std::lock_guard<std::mutex> lk(mu_);
+        came(kin);
         show(i);   // nothing was written: the old expert is found again
         err = "a reader is still in the expert to replace";
         return false;
@@ -209,6 +212,7 @@ bool RamStore::replace(Pair out, Pair in, const uint8_t* src, std::string& err) 
     if (src != nullptr) std::memcpy(dst, src, (size_t) layout_.blob_bytes(in.first));
     else ok = read_one(kin, dst, err);
     std::lock_guard<std::mutex> lk(mu_);
+    came(kin);
     if (!ok) { places_[(size_t) i].state = Place::empty; return false; }   // take_back() reads the old one in again
     for (Place& p : places_)
         if (p.key == kin) p.key = kout, p.other = p.state == Place::leaving;   // `out` returns to the place `in` had
@@ -216,6 +220,10 @@ bool RamStore::replace(Pair out, Pair in, const uint8_t* src, std::string& err) 
     show(i);
     return true;
 }
+
+bool RamStore::coming(int64_t key) const { return std::find(coming_.begin(), coming_.end(), key) != coming_.end(); }
+
+void RamStore::came(int64_t key) { coming_.erase(std::find(coming_.begin(), coming_.end(), key)); }
 
 // The pages of places whose readers are done, whichever give-way hid them (QFN's discard_held).
 uint64_t RamStore::free_left() {
@@ -278,7 +286,7 @@ uint64_t RamStore::take_back(uint64_t room, std::string& err) {
     {   // hidden and never given back: its bytes are still there, no read and no room needed
         std::lock_guard<std::mutex> lk(mu_);
         for (size_t i = 0; i < places_.size(); ++i)
-            if (Place& p = places_[i]; p.state == Place::leaving) {
+            if (Place& p = places_[i]; p.state == Place::leaving && !coming(p.key)) {
                 if (!p.other) show((int32_t) i);
                 else if (!fence_.wait_quiet(p.hidden, 0)) continue;   // still read: it stays hidden
                 else p.state = Place::empty;
@@ -288,17 +296,20 @@ uint64_t RamStore::take_back(uint64_t room, std::string& err) {
     }
     for (size_t i = 0;; ++i) {
         bool gone = false;
+        int64_t key = -1;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            while (i < places_.size() && !((places_[i].state == Place::gone && places_[i].span <= room - took) ||
-                                           places_[i].state == Place::empty)) ++i;
+            while (i < places_.size() && (coming(places_[i].key) ||
+                                          !((places_[i].state == Place::gone && places_[i].span <= room - took) ||
+                                            places_[i].state == Place::empty))) ++i;
             if (i >= places_.size()) return took;
             gone = places_[i].state == Place::gone;
             places_[i].state = Place::moving;
+            key = places_[i].key;   // (a place that moves keeps its expert: replace() refuses to bring that one in)
         }
         Place& p = places_[i];
         const bool have = !gone || mem_.commit(at(p), p.span);
-        const bool ok = have && read_one(p.key, at(p), err);
+        const bool ok = have && read_one(key, at(p), err);
         if (!have) err = "the RAM for the experts given back is not there";
         if (gone && have) took += p.span;
         std::lock_guard<std::mutex> lk(mu_);
