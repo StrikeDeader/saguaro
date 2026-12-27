@@ -411,7 +411,8 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
         const double ms = ms_between(a, Clock::now());
         model_ms += ms;
         decode_due_ms_ = beside && reading_.empty() ? cfg_.decode_share * ms : 0;
-        if (beside) return;
+        // (the order anew after every part: else a short prompt's last tokens wait for a long read's whole call)
+        if (beside || (m_.reads_yield() && read_order_.size() > 1)) return;
     }
 }
 

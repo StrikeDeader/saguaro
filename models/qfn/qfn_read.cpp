@@ -283,6 +283,14 @@ Status ReadPath::refuse(std::string err) {
     return Status::fail("qfn: " + err);
 }
 
+// The read's thread starts on the host thread's one core and leaves it (generate.cpp's adm_thread_cpus).
+static void own_cpus() {
+    strata::aux_cpus::pin_current_thread();
+#if !defined(_WIN32)
+    if (!strata::aux_cpus::enabled()) (void) strata::aux_cpus::place_off_host();
+#endif
+}
+
 Status ReadPath::read(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) {
     if (busy_) return Status::fail("qfn: a read is under way");
     std::string err;
@@ -305,7 +313,7 @@ Status ReadPath::begin(const SeqView& row, std::span<const int32_t> chunk, ReadC
         return {};
     }
     thr_ = std::thread([this] {
-        strata::aux_cpus::pin_current_thread();
+        own_cpus();
         try {
             const OnDevice on(st_.primary_device);
             ok_ = run(thr_err_);
@@ -354,7 +362,7 @@ Status ReadPath::begin(std::span<Model::ReadPart> parts) {
     done_.store(far.empty());
     if (!far.empty())
         thr_ = std::thread([this] {
-            strata::aux_cpus::pin_current_thread();
+            own_cpus();
             const OnDevice on(st_.primary_device);
             try {
                 run_shared();
