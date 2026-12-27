@@ -524,13 +524,34 @@ HostPlan host_plan(const Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::P
         if (!h.why.empty()) return h;
         h.per_card = true;
         const uint64_t ram = total_ram_bytes() / (uint64_t) a.copies;
-        h.plan = mem::plan(card_facts(a.devices, memory, ram, a.ttm_limit, a.mode == "plan"), d, pc);
+        const mem::MachineFacts facts = card_facts(a.devices, memory, ram, a.ttm_limit, a.mode == "plan");
         // book as used: the conversations start at the Store's first size (initial_cells) and grow; the cache at
         // load is sized past that, the floor checked at the full context
         const int64_t cells0 = a.cells > 0 ? a.cells : std::min<int64_t>(ctx, 4096);
-        h.cache = cache_fit(spec, a.devices, h.plan, load_state_bytes(spec, a.devices, a.parallel, cells0));
-        if (h.cache.any) mem::grant_expert_ram(h.plan, d, cards_experts(h.cache));
-        mem::settle_expert_ram(h.plan);
+        auto at = [&](uint64_t full_chats) {
+            HostPlan q;
+            q.per_card = true;
+            mem::PlanConfig c = pc;
+            c.full_context_conversations = full_chats;
+            q.plan = mem::plan(facts, d, c);
+            q.cache = cache_fit(spec, a.devices, q.plan, load_state_bytes(spec, a.devices, a.parallel, cells0));
+            if (q.cache.any) mem::grant_expert_ram(q.plan, d, cards_experts(q.cache));
+            mem::settle_expert_ram(q.plan);
+            return q;
+        };
+        h = at(0);
+        if (spec.caps.shares_context && !(h.ok() && h.plan.expert_ssd == 0)) {
+            // as many full contexts as fit beside every expert in RAM; none: as many as fit at all
+            bool found = h.ok();
+            for (int g = a.parallel - 1; g >= 1; --g) {
+                HostPlan q = at((uint64_t) g);
+                if (!q.ok() || (found && q.plan.expert_ssd != 0)) continue;
+                const bool best = q.plan.expert_ssd == 0;
+                h = std::move(q);
+                found = true;
+                if (best) break;
+            }
+        }
         return h;
     }
     if (a.devices.size() != 1) {
@@ -961,6 +982,9 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
             return 1;
         }
         if (hp.cache.any) std::fprintf(stderr, "%s", cache_lines(hp.cache, a.devices).c_str());
+        if (mp.g < (uint64_t) a.parallel)
+            std::fprintf(stderr, "[host] %llu of the %d conversations fit at the full context together; past that the ones at rest park\n",
+                         (unsigned long long) mp.g, a.parallel);
         if (!hp.cache.why.empty()) {
             es.fatal("the cards do not hold the expert cache's floor: " + hp.cache.why);
             return 1;

@@ -84,6 +84,9 @@ struct Caps {
     std::vector<ParallelMode> parallel;
     std::vector<DraftKind> drafts;
     std::vector<std::string> turbo;
+    // The conversations share the context's room: when the machine does not hold every one of them at the full context, the
+    // plan guarantees as many as fit, and past those the ones at rest park. False: such a plan is refused.
+    bool shares_context = false;
     std::vector<std::string> kv_formats;   // the K/V formats ModelConfig::kv may name, the default first (empty: one, no choice)
 };
 
