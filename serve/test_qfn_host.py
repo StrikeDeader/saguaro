@@ -148,14 +148,15 @@ class QfnHost(unittest.TestCase):
                 ([], {"SAGUARO_TURN_SAVE": "0"}, {"save_delay": -1.0}),
                 ([], {"SAGUARO_TURN_SAVE": "1", "SAGUARO_TURN_SAVE_DELAY_S": "30"}, {"save_delay": 30.0}),
                 (["--session-dir-delay", "5"], {"SAGUARO_TURN_SAVE_DELAY_S": "30"}, {"save_delay": 5.0}),
-                ([], {"SAGUARO_TURN_SAVE_MIN_TOKENS": "4000", "SAGUARO_TURN_SAVE_QUIET": "1", "SAGUARO_EXIT_SAVE": "0"},
-                 {"save_min_tokens": 4000, "save_quiet": True, "exit_save": False})):
+                ([], {"SAGUARO_TURN_SAVE_MIN_TOKENS": "4000", "SAGUARO_TURN_SAVE_QUIET": "1", "SAGUARO_EXIT_SAVE": "0",
+                      "SAGUARO_WRITE_BUDGET_GIB": "40"},
+                 {"save_min_tokens": 4000, "save_quiet": True, "exit_save": False, "write_budget_gib": 40.0})):
             out, _ = self.convert(config(env=env), ARGS + args)
             self.assertEqual({k: out.get(k) for k in want}, want)
             self.assertEqual(out["host_ignored"], [])
         line = model_host.host_args(out)
         self.assertEqual(line[line.index("--save-min-tokens") + 1], "4000")
-        self.assertTrue({"--save-quiet", "--no-exit-save", "--session-gib", "--session-old"} <= set(line))
+        self.assertTrue({"--save-quiet", "--no-exit-save", "--session-gib", "--session-old", "--write-budget-gib"} <= set(line))
 
     def test_settings_only_the_old_loop_reads_are_named(self):
         out, _ = self.convert(config(env={"SAGUARO_SLOT_SOLO": "1", "SAGUARO_WATCHDOG_S": "60", "SAGUARO_SLOT_ADMIT": "1"}))

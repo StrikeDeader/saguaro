@@ -2062,7 +2062,7 @@ bool HostLoop::rest_idle() {
 }
 
 double HostLoop::save_due() {
-    if (store_.config().dir.empty() || cfg_.save_delay_s < 0) return -1;
+    if (store_.config().dir.empty() || cfg_.save_delay_s < 0 || store_.over_write_budget()) return -1;
     const auto now = store_.now();
     double next = -1;
     for (conv::Record* rec : store_.records()) {

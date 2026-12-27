@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <system_error>
@@ -1613,6 +1614,25 @@ bool Store::begin_save(Record& r, std::string& err) {
     return true;
 }
 
+void Store::roll_write_day() {
+    const std::time_t t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    std::tm tm{};
+#ifndef _WIN32
+    localtime_r(&t, &tm);
+#else
+    localtime_s(&tm, &t);
+#endif
+    char day[16];
+    std::strftime(day, sizeof day, "%Y-%m-%d", &tm);
+    if (write_day_ != day) write_day_ = day, day_written_ = 0;
+}
+
+bool Store::over_write_budget() {
+    if (!cfg_.write_budget) return false;
+    roll_write_day();
+    return day_written_ >= cfg_.write_budget;
+}
+
 void Store::saved(Record& r) {
     const std::shared_ptr<Save> s = std::move(r.save);
     const bool leaving = r.leaving;
@@ -1622,6 +1642,13 @@ void Store::saved(Record& r) {
         r.file = s->path;
         r.dirty = false;
         ++stats_.saves;
+        if (cfg_.write_budget) {
+            const bool was = over_write_budget();
+            day_written_ += s->bytes;
+            if (!was && over_write_budget())
+                std::fprintf(stderr, "[host] turn save: the day's write budget (%.1f GiB) is spent - chats are written only when they "
+                                     "leave the RAM and at the end, until midnight\n", (double) cfg_.write_budget / (1ull << 30));
+        }
         if (r.out) {
             sent_.push_back(Sent{std::exchange(r.out, 0), true, r.file, (int64_t) r.fed.size()});
             forget(r);

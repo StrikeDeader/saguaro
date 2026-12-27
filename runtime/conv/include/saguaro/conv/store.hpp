@@ -113,6 +113,7 @@ struct StoreConfig {
     // copies): with a keep_bytes the conversations then never grow past the RAM that is really there.
     std::function<uint64_t()> host_free;
     std::function<uint64_t(uint64_t bytes)> host_give;
+    uint64_t write_budget = 0;     // a day's file writes past this end the turn saves until midnight (SAGUARO_WRITE_BUDGET_GIB); 0: none
     int savers = 1;                // engines that may write their exit saves to this disk at the same time: each allows
                                    // itself the time of all of them
     // SAGUARO_HOST_RECENT_S (host_main reads it; off by default): the idle pass parks a conversation whose
@@ -266,6 +267,8 @@ public:
     IoState fetch(Record& r);
     // Its file written in the background (true: under way, or the file is current; it stays on its tier).
     bool begin_save(Record& r, std::string& err);
+    // The local day's file writes are past write_budget: no turn save now; a chat that leaves the RAM and the exit write as usual.
+    bool over_write_budget();
     // The record is about to be used: a write of it stops (it stays dirty and is written after its next turn).
     void claim(Record& r);
     // The threads' finished work taken over, up to `budget` card bytes handed to the writer; true: something moved.
@@ -416,6 +419,9 @@ private:
     std::vector<Record*> recs_;
     uint64_t next_id_ = 1, tick_ = 0;
     StoreStats stats_;
+    std::string write_day_;          // over_write_budget's local day and its landed bytes
+    uint64_t day_written_ = 0;
+    void roll_write_day();
     bool short_ = false;
     struct Place { std::vector<void*> base; };   // a part each (a card's fixed ones: the first holds them all)
     std::vector<Place> places_;

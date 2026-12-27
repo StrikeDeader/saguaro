@@ -75,7 +75,7 @@ READ_YIELD_LINES READ_YIELD_STARVE_S REGROUP REQUEST_LINES RESTORE_BATCH REWIND_
 SESSION_IO_PRIO SLOT_CKPT_MOVE SLOT_COPY_BATCHSYNC SLOT_SOLO SNAPSHOT_COPY_THREADS SNAPSHOT_FULL_CAPTURE
 SNAPSHOT_VERIFY SPEC_CAL SPEC_COST SPEC_COST_TABLE SPEC_DEPTH SPEC_DRAFT_RULE SPEC_TRACE SPEC_T_CYCLE SPEC_WATCH
 SPLIT_OVERLAP SPLIT_TIMING STALL_WARN_MS START_RETRIES STATE_HASH TRACE_ADAPT TURN_SAVE_VERIFY VRAM_GIVEWAY_BAND_MIB
-VRAM_GIVEWAY_MIB VRAM_GIVEWAY_PARK_S VRAM_GIVEWAY_STEP_MIB VRAM_REPORT_S WRITE_BUDGET_GIB
+VRAM_GIVEWAY_MIB VRAM_GIVEWAY_PARK_S VRAM_GIVEWAY_STEP_MIB VRAM_REPORT_S
 XCACHE_VERIFY YARN_PLAIN_REUSE""".split())
 
 # answers that would come out different without them: refused, never dropped
@@ -297,6 +297,12 @@ def to_host(cfg: dict, args: list, folder) -> dict:
             out["save_delay"] = -1.0                               # (written when it leaves the RAM, and at the end)
         if (least := _int(var("SAGUARO_TURN_SAVE_MIN_TOKENS"))) > 0:
             out["save_min_tokens"] = least
+        try:
+            budget = float(var("SAGUARO_WRITE_BUDGET_GIB") or 0)
+        except ValueError:
+            budget = 0.0                                           # (as saguaro-qfn: not a number is off)
+        if budget > 0:
+            out["write_budget_gib"] = budget
         if on("SAGUARO_TURN_SAVE_QUIET"):
             out["save_quiet"] = True
         if var("SAGUARO_EXIT_SAVE") and not on("SAGUARO_EXIT_SAVE"):

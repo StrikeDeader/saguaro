@@ -26,8 +26,8 @@
 //         (QFN's turn-save delay, default 120; < 0: only at exit). SIGTERM / SIGINT end the session cleanly (the
 //         exit save runs).
 // --session-gib: the session folder's size limit (0: the disk alone). --session-old DIR: saguaro-qfn's own files there count to
-//         it and leave first, and after --session-old-days (7) without use. --save-min-tokens, --save-quiet, --no-exit-save:
-//         QFN's SAGUARO_TURN_SAVE_MIN_TOKENS, _QUIET and SAGUARO_EXIT_SAVE=0.
+//         it and leave first, and after --session-old-days (7) without use. --save-min-tokens, --save-quiet, --no-exit-save,
+//         --write-budget-gib: QFN's SAGUARO_TURN_SAVE_MIN_TOKENS, _QUIET, SAGUARO_EXIT_SAVE=0 and SAGUARO_WRITE_BUDGET_GIB.
 // --idle-give: a conversation idle S seconds gives its card memory back while nothing runs, its copy stays in RAM
 //         (QFN's SAGUARO_ELASTIC_IDLE_S; 0, the default: only when another conversation needs the room).
 //

@@ -921,6 +921,32 @@ void disk_cases(bool device) {
         CHECK(x->dirty == (how == 2));
         std::filesystem::remove_all(d, ec);
     }
+    {   // the day's write budget: the save that passes it is the last at a turn; the end still writes
+        std::error_code ec;
+        const std::string d = dir + "-budget";
+        std::filesystem::remove_all(d, ec);
+        Rig r(device, 2, 0, 4, 64, d, 7, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+            hc.save_delay_s = 0;
+            sc.write_budget = 1;
+        });
+        r.submit(0, p1, 8);
+        r.submit(1, p2, 200);   // (turn saves begin beside it)
+        while (r.ev.s[0].finish.empty()) r.loop->step();
+        for (int i = 0; i < 20 && !r.store->stats().saves; ++i) {
+            r.loop->step();
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        CHECK(r.store->stats().saves == 1 && r.ev.s[1].finish.empty());
+        r.ev.s[0].finish.clear();
+        r.submit(0, cat(cat(p1, toy::toy_greedy(p1, 8)), prompt_of(20, 5)), 8);
+        while (r.ev.s[0].finish.empty()) r.loop->step();
+        for (int i = 0; i < 5; ++i) r.loop->step();
+        CHECK(r.ev.s[1].finish.empty() && r.store->stats().saves == 1 && !r.store->io_pending());
+        r.run();
+        r.store->save_all();
+        CHECK(r.store->stats().saves > 1);
+        std::filesystem::remove_all(d, ec);
+    }
     {   // cancelled while its file is read: the conversation stays, the next request has it
         Rig r(device, 1, 0, 4, 64, dir, 7, -1, toy::kContext, nullptr, 2048, set);
         const auto again = cat(cat(next, toy::toy_greedy(next, 6)), prompt_of(46, 3));
