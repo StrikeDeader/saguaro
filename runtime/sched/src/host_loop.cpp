@@ -243,6 +243,7 @@ void HostLoop::submit(Submit s) {
         std::lock_guard lk(mu_);
         s.seq = ++seq_;
         in_submit_.push_back(std::move(s));
+        if (read_slot_ >= 0) yield_.store(true);
     }
     cv_.notify_one();
 }
@@ -377,7 +378,7 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
     read_order_.clear();
     for (Row& r : rows_)
         if (r.used && r.phase == Phase::reading && !r.cancel) read_order_.push_back(&r);
-    if (decoding()) {
+    if (decoding() || m_.reads_yield()) {
         const auto now = Clock::now();
         const auto key = [&](const Row* r) {
             const bool starved = ms_between(r->t_read, now) >= cfg_.read_starve_s * 1000;
@@ -874,11 +875,13 @@ bool HostLoop::read_one(Row& r) {
     c.ctx = {};
     c.ctx.logits = pos + n == total ? &c.logits : nullptr;
     c.ctx.total = total;
+    c.ctx.yield = m_.reads_yield() ? &yield_ : nullptr;
     c.ctx.pictures = r.pic_rows;   // (the rows that take the place of the image tokens' embeddings)
     const std::span<const int32_t> chunk(r.req.prompt.data() + pos, (size_t) n);
     {   // from here on the stop flag is this read's: a quit, or this chat's cancel (one may be waiting already)
         std::lock_guard lk(mu_);
         read_slot_ = r.req.slot;
+        yield_.store(!in_submit_.empty());
         stop_.store(quit_ || std::any_of(in_cancel_.begin(), in_cancel_.end(), [&](const auto& x) {
             return x.first == r.req.slot && x.second > r.req.seq;
         }));
@@ -903,8 +906,10 @@ bool HostLoop::read_ended(model::Status st) {
     const int64_t n = st.stopped ? std::clamp<int64_t>(st.done, 0, reading_.n) : reading_.n;
     const bool last = pos + n == total;
     reading_.row = nullptr;
+    bool ended = false;   // (by the stop flag; else the read gave way and goes on)
     {
         std::lock_guard lk(mu_);
+        ended = stop_.load();
         read_slot_ = -1;
         if (!quit_) stop_.store(false);
     }
@@ -919,7 +924,7 @@ bool HostLoop::read_ended(model::Status st) {
     }
     r.rec->fed.insert(r.rec->fed.end(), r.req.prompt.begin() + pos, r.req.prompt.begin() + pos + n);
     note_pictures(r, pos + n);
-    if (st.stopped) r.cancel = true;   // (the stop flag ended the read between pieces: what was read stands, as a cancel)
+    if (st.stopped && (ended || st.done <= 0)) r.cancel = true;   // (the stop flag ended the read between pieces: what was read stands, as a cancel)
     if (r.cancel) return true;   // (stopped meanwhile: step() ends it)
     const auto now = Clock::now();
     ev_.read_progress(r.req.slot, pos + n, total, ms_between(r.t_admit, now), pos + n - r.reused);
