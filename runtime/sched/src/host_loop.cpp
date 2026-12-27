@@ -863,10 +863,7 @@ bool HostLoop::read_one(Row& r) {
     r.hold.clear();
     Reading& c = reading_;
     c.row = &r, c.pos = pos, c.n = n;
-    c.view = {};
-    c.view.conv = r.rec->id;
-    c.view.pos = pos;
-    c.view.kv = store_.kv(*r.rec);
+    c.view = store_.view(*r.rec);
     c.logits = {};
     c.logits.rows = read_cell_;
     c.logits.n_rows = 1;
@@ -875,6 +872,7 @@ bool HostLoop::read_one(Row& r) {
     c.logits.where = mem_.device_backed() && cfg_.head_dev >= 0 ? sample::Where::kDevice : sample::Where::kHost;
     c.ctx = {};
     c.ctx.logits = pos + n == total ? &c.logits : nullptr;
+    c.ctx.total = total;
     c.ctx.pictures = r.pic_rows;   // (the rows that take the place of the image tokens' embeddings)
     const std::span<const int32_t> chunk(r.req.prompt.data() + pos, (size_t) n);
     {   // from here on the stop flag is this read's: a quit, or this chat's cancel (one may be waiting already)
@@ -1479,9 +1477,7 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
             const int left = std::min(left_of(r), most);
             if (left <= 0) continue;
             model::spec::DraftReq q;
-            q.row.conv = r.rec->id;
-            q.row.pos = (int64_t) r.rec->fed.size();
-            q.row.kv = store_.kv(*r.rec);
+            q.row = store_.view(*r.rec);
             q.anchor = r.pending;
             q.max_drafts = left;
             reqs.push_back(q);
@@ -1535,9 +1531,7 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
     tokens.assign((size_t) R * (size_t) W, 0);
     for (int i = 0; i < R; ++i) {
         Row& r = *live[(size_t) i];
-        views[(size_t) i].conv = r.rec->id;
-        views[(size_t) i].pos = (int64_t) r.rec->fed.size();
-        views[(size_t) i].kv = store_.kv(*r.rec);
+        views[(size_t) i] = store_.view(*r.rec);
         int32_t* row = tokens.data() + (size_t) i * (size_t) W;
         row[0] = r.pending;
         for (int c = 1; c < W; ++c)

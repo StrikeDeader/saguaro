@@ -314,6 +314,43 @@ void StateBinding::stand(const RowState& row, int64_t pos, std::span<const int32
 
 int64_t StateBinding::standing(const RowState& row) const { return p_->seats[(size_t) row.seat].pos; }
 
+void StateBinding::set_level(const RowState& row, int level) {
+    Impl::Seat& s = p_->seats[(size_t) row.seat];
+    for (auto& u : s.ses) u->rope_level = level;
+    s.seq->rope_level = level;
+}
+
+int StateBinding::level(const RowState& row) const { return (int) p_->seats[(size_t) row.seat].seq->rope_level; }
+
+bool StateBinding::any_long() const {
+    for (const Impl::Seat& s : p_->seats)
+        if (s.conv != 0 && !s.ses.empty() && s.ses[0]->rope_level != 0) return true;
+    return false;
+}
+
+bool StateBinding::turn_dead_key(const RowState& row, float k, std::string& err) {
+    Impl& m = *p_;
+    Impl::Seat& s = m.seats[(size_t) row.seat];
+    std::vector<float> f((size_t) m.g.n_rot);
+    for (size_t i = 0; i < m.stages.size(); ++i) {
+        const OnDevice on(m.stages[i].dev);
+        SessionState& ss = *s.ses[i];
+        for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+            float* dead = ss.qsa_states[ss.qsa_ord0 + j].idx_dead;
+            bool ok = cudaMemcpy(f.data(), dead, f.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+            for (float& x : f) x *= k;
+            ok = ok && cudaMemcpy(dead, f.data(), f.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+            if (!ok) {
+                err = "the conversation's indexer could not be moved to YaRN";
+                return false;
+            }
+        }
+    }
+    if (m.open_row(s, s.pos)) return true;
+    err = "the conversation's indexer could not be moved to YaRN";
+    return false;
+}
+
 void StateBinding::busy(const RowState& row, bool on) { p_->seats[(size_t) row.seat].busy = on; }
 
 }  // namespace saguaro::model::qfn

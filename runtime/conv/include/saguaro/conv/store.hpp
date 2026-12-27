@@ -144,6 +144,7 @@ struct Record {
     std::vector<uint64_t> img_keys;
     std::vector<int32_t> ckpt_tokens;   // the reply-start checkpoint's prompt (empty: none)
     std::vector<std::vector<uint8_t>> ckpt_fixed;   // its fixed parts' bytes (spec order; empty for per-cell)
+    int32_t mark = 0;                // SeqView::mark
     std::vector<Point> points;       // earlier ones, ascending; every one a prefix of `fed`
     Tier tier = Tier::device;
     bool busy = false;               // a row holds it
@@ -318,6 +319,14 @@ public:
     uint64_t give_window(int dev, uint64_t want, uint64_t conv = 0);
     // Called with a record's id before the memory of a chat that decodes is moved (Model::settle).
     std::function<void(uint64_t)> before_move;
+    model::SeqView view(Record& r) const {   // the row as a call sees it
+        model::SeqView v;
+        v.conv = r.id;
+        v.pos = (int64_t) r.fed.size();
+        v.kv = kv(r);
+        v.mark = &r.mark;
+        return v;
+    }
     const model::ModelSpec& spec() const { return spec_; }
     const StoreConfig& config() const { return cfg_; }
     void touch(Record& r) { r.stamp = ++tick_; }
