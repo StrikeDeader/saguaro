@@ -1557,7 +1557,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     get_target_property(_qfn_program_dirs strata INCLUDE_DIRECTORIES)
     target_include_directories(saguaro_qfn_host PRIVATE ${_qfn_program_dirs})
     get_target_property(_qfn_program_libs strata LINK_LIBRARIES)
-    target_link_libraries(saguaro_qfn_host PUBLIC ${_qfn_program_libs} saguaro_experts_tier)
+    target_link_libraries(saguaro_qfn_host PUBLIC ${_qfn_program_libs} ${_strata_gpu_runtime_target} saguaro_experts_tier)
   endif()
   if(WIN32 AND SAGUARO_ENABLE_HIP)
     # 0.2.1.2: the ROCm math libraries live in <package>\rocm\bin, which is on PATH only when the launcher starts the engine; load them on first

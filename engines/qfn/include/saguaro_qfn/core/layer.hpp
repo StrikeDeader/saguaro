@@ -305,6 +305,9 @@ struct QsaState {
 
 /// The states made on this thread from now on hold no sequence arrays of their own (session_init's slot 3).
 void qsa_set_state_external(bool on);
+struct QsaState;
+/// Its card window of a streamed K/V holds `cells` cells (whole chunks, at most the window's size); false: no VRAM left.
+bool qsa_window_back(const QsaState& st, int64_t cells);
 
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
 /// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table

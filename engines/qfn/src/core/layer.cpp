@@ -3751,6 +3751,19 @@ float qsa_rope_yarn_spare_scale() {
 // A state whose sequence arrays lie outside it (session_init's slot 3): the caller points them at their memory.
 static thread_local bool g_state_external = false;
 void qsa_set_state_external(bool on) { g_state_external = on; }
+// Its card window of a streamed K/V is backed as the conversation grows (qsa_window_back): nothing at the start.
+static bool ext_window_grows(int mode) {
+    return g_state_external && mode == 1 && g_kv_int8 && !g_kv_q4 && !g_kv_hybrid && !g_kv_win_elastic && strata::core::vmm_available();
+}
+bool qsa_window_back(const QsaState& st, int64_t cells) {
+    if (st.kv_mode != 1 || st.kv_elastic < 0) return true;
+    ElasticPool& p = *g_pools[(size_t) st.kv_elastic];
+    if (pool_slots_mapped(p) >= pool_slots(p, cells)) return true;
+    if (!pool_grow(p, cells, [] { return (strata::core::VmmChunk) 0; })) return false;
+    // the clock sweep keeps to the slots that hold memory
+    const int32_t live = (int32_t) pool_slots_mapped(p);
+    return strata::core::legacy_copy(st.map.ctl + strata::kernels::kKvCtlLiveSlots, &live, 4, cudaMemcpyHostToDevice) == cudaSuccess;
+}
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells,
                          bool elastic_slot, bool follow) {
@@ -3782,6 +3795,9 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
             for (const uint64_t b : kv_per_slot(s, hybrid, !hybrid && g_kv_q4, !hybrid && g_kv_int8 && !g_kv_q4))
                 if (!strata::core::slot_array_elastic((uint64_t) p.slots * b, G)) n += align_up16((uint64_t) p.slots * b);
         n += 64 + 4 * 16;
+    } else if (ext_window_grows(p.mode)) {
+        const std::vector<uint64_t> per = kv_per_slot(s, false, false, true);
+        n += align_up16((uint64_t) p.slots * per[2]) + align_up16((uint64_t) p.slots * per[3]) + 4 * 16;   // (the scales stay carved)
     } else if (!win && !((g_kv_elastic || ext) && p.mode == 0))
         n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
                            g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
@@ -3937,6 +3953,25 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         }
     } else if (ext && p.mode == 0) {
         // (the K/V pools are the caller's)
+    } else if (ext_window_grows(p.mode)) {
+        const std::vector<uint64_t> per = kv_per_slot(s, false, false, true);
+        auto pool = std::make_unique<ElasticPool>();
+        const uint64_t G = strata::core::vmm_granularity(), one = ((uint64_t) p.slots * per[0] + G - 1) / G * G;
+        pool->off = {0, one};
+        pool->per_slot = {per[0], per[1]};
+        pool->n_slots = p.slots;
+        pool->page_size = s.page_size;
+        pool->range.set_va_tag("kv window (a seat's)");
+        if (!pool->range.reserve(2 * one)) {
+            std::fprintf(stderr, "saguaro: a seat's K/V window could not reserve its addresses\n");
+            return 0;
+        }
+        uint8_t* a[4] = {pool->range.base(), pool->range.base() + one, nullptr, nullptr};
+        a[2] = c.take_bytes((uint64_t) p.slots * per[2]);
+        a[3] = c.take_bytes((uint64_t) p.slots * per[3]);
+        assign(a);
+        st.kv_elastic = (int32_t) g_pools.size();
+        g_pools.push_back(std::move(pool));
     } else if (g_kv_elastic && p.mode == 0) {
         // the elastic K/V: each array at a chunk boundary of the state's own range, the first cells mapped
         const std::vector<uint64_t> per = kv_per_slot(s, st.kv_hybrid, st.kv_q4, st.kv_int8);

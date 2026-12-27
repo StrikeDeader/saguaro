@@ -77,6 +77,8 @@ Status QfnModel::bind(const saguaro::model::Model::BindInput& in) {
         const uint64_t one = p.fixed_bytes + p.bytes_per_cell * (uint64_t) std::min<int64_t>(ctx, 32768);
         part[p.dev > 0 ? (size_t) p.dev : 0] += one * (uint64_t) chats;
     }
+    for (size_t i = 0; i < part.size(); ++i)
+        part[i] += seat_window_bytes(m.cfg, m.geometry, i ? cuts[i - 1] : 0, i < cuts.size() ? cuts[i] : m.geometry.g.n_layers);
     const uint64_t step_bytes = (uint64_t) (160 + 16 * std::min(24, 4 * chats)) << 20;   // (SAGUARO_VRAM_FLOOR_MIB, _BATCH_GRAPH_MIB)
     const bool search = split_open(m.cfg);
     // (a searched split may give a card more layers than the estimate these parts are laid out by: a quarter more)

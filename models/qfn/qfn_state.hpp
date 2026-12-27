@@ -64,6 +64,8 @@ public:
 
     // The row's state must stand at row.pos (0: it is cleared here).  Another position is an error with words: a
     // position inside the last decode window is the step's to settle before it binds.
+    // The card windows of a streamed K/V hold what the call reaches (`end` cells, in steps); false: a card is short, `dev`.
+    bool fit_window(const RowState& row, int64_t end, int& dev);
     bool bind(const SeqView& row, RowState& out, std::string& err);
 
     // The state of the bound row now stands at `pos`; `tail`: the tokens before it (the last two count, fewer only when

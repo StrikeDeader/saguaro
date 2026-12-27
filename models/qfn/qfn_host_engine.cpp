@@ -48,6 +48,7 @@ public:
         engine_.state().host_seats = std::max(1, chats) + 1;   // (as bind_state's)
         const int rc = engine_.load((int) args_.size(), argv_.data());
         LoadState& st = engine_.state();
+        if (rc == 0 && st.loaded) room_note("after the load");
         if (rc != 0 || !st.loaded) {
             err = "the engine's load stopped (code " + std::to_string(rc) + ")" + (st.err.empty() ? "" : ": " + st.err) +
                   "; its own line is above";
@@ -120,6 +121,7 @@ public:
         for (size_t i = 0; i < st.stages.size(); ++i)
             stages.push_back({st.stages[i]->dev, st.split_at[i], i + 1 < st.stages.size() ? st.split_at[i + 1] : st.g->n_layers,
                               &st.stages[i]->ss});
+        room_note("before the chats' seats");
         if (!seats_.init(*st.g, stages, parts, seats, st.options->max_context, err)) return false;
         StepPipe::Setup s;
         for (size_t i = 0; i <= st.stages.size(); ++i) s.stages.push_back(&stage_ver(i));
@@ -140,6 +142,7 @@ public:
         s.residual = (int64_t) st.g->hc * st.g->n_embd;
         s.handoff_rows = handoff_rows();
         s.chats = chats_;
+        room_note("before the step's buffers");
         if (!pipe_.init(s, err)) return false;
         if (tier_) {   // (as the pump: a round is chosen while no window runs, not where the stages serve themselves)
             pipe_.quiet_launch = [this](std::string& e) { return tier_->before_window(e); };
@@ -203,6 +206,10 @@ public:
         const strata::core::OnDevice on_main(main_);
         if (!seats_.bind(row, out, err)) return false;
         LoadState& st = engine_.state();
+        int dev = 0;
+        if (!seats_.fit_window(out, std::max(end, row.pos), dev) &&
+            ((give_way(dev, 256ull << 20), !seats_.fit_window(out, std::max(end, row.pos), dev))))
+            return fail(err, "no VRAM is left on card " + std::to_string(dev) + " for the conversation's window (out of memory)");
         if (total > 0) seats_.drop_pictures(out, row.pos);
         place_seat(out);
         if (!st.yarn_rows) return true;
@@ -343,6 +350,7 @@ private:
 
     // The MTP drafter of every seat (qfn_draft.hpp), fed by the steps and the reads.
     bool draft_init(std::string& err) {
+        room_note("before the drafters");
         LoadState& st = engine_.state();
         if (!st.mtp || st.options->mtp.empty()) return true;
         drafts_ = std::make_unique<SeatDrafts>();
@@ -364,6 +372,7 @@ private:
 
     // The prompt path (qfn_read.hpp), after the seats: its loans, its buffers, its hooks into the step and the tier.
     bool read_init(std::string& err) {
+        room_note("before the prompt path");
         LoadState& st = engine_.state();
         read_ = std::make_unique<ReadPath>(st);
         ResidentRam resident(st, read_->prompt.chunk_plan);
@@ -485,6 +494,18 @@ private:
         si.ver = [this](int k, int) -> strata::core::Verifier& { return stage_ver((size_t) k); };
         si.split[0] = &split_;
         start_stage_serving(serving_, si, o, st.g->n_expert, *st.pool);
+    }
+
+    // Each card's free memory, one line (the load's steps that take some).
+    void room_note(const char* when) {
+        std::string s;
+        for (size_t i = 0; i <= engine_.state().stages.size(); ++i) {
+            const strata::core::OnDevice on(i == 0 ? main_ : engine_.state().stages[i - 1]->dev);
+            size_t f = 0, n = 0;
+            (void) cudaMemGetInfo(&f, &n);
+            s += (i ? ", " : "") + std::to_string(f >> 20);
+        }
+        std::fprintf(stderr, "[host] QFN: free on the cards %s: %s MiB\n", when, s.c_str());
     }
 
     static bool fail(std::string& err, const std::string& why) {
