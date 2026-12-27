@@ -45,6 +45,7 @@ struct Save {
 struct Fetch {
     std::function<bool(std::string& err)> read;   // on a reader thread; touches only what it owns
     uint64_t bytes = 0;
+    double ms = 0;                                // the read's own time (without the queue)
     std::atomic<IoState> state{IoState::queued};
     std::string err;
 };
