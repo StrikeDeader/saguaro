@@ -73,7 +73,7 @@ public:
     // parkable parked - the parking cases' knobs.
     saguaro::model::vision::PlacePlan place(const saguaro::model::vision::PlaceFacts& f) const override;
     // the backend the loop told (the tests read it: the loop's pic_place calls set_gpu before pic_start)
-    void set_device(int dev) override { device = dev; }
+    void set_device(int dev) override { told_dev = dev; }
     void release() override {
         ++releases;
         while (release_held) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -102,7 +102,7 @@ public:
                                  //    1: the fixed plan below; 2: the GPU with everything parkable parked
     bool place_gpu = false;      // (step 5) modes 1/2's answer
     mutable saguaro::model::vision::PlaceFacts facts;   // what the last place() was told
-    int device = -1;             // the card the loop named
+    int told_dev = -1;            // the card the loop named
     mutable std::deque<saguaro::model::vision::PlacePlan> plans;   // ... or one after the other, first
     mutable int places = 0;
     std::atomic<int> releases{0};
