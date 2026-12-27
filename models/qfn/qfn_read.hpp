@@ -55,7 +55,7 @@ public:
     Status begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx);
     int together() const;                              // prompts in one shared chunk (SAGUARO_BATCH_READS), 1: off
     Status begin(std::span<Model::ReadPart> parts);    // several rows' reads at once, by the prompt path's queue
-    bool landed() { return !busy_ || (lane_ ? rows_landed() : done_.load(std::memory_order_acquire)); }
+    bool landed();                                     // on the host's thread: the last tokens go into the windows meanwhile
     Status finish();
     bool reading() const { return busy_; }
     // The last window's last-layer rows of a seat (StepPipe::residuals), for on_rows after a window.
@@ -80,7 +80,10 @@ private:
     bool give_back(std::string& err);
     bool run(std::string& err);                        // on the read's thread
     bool sync(std::string& err);
-    Status end(bool ok, std::string err);
+    void settle(bool ok, std::string err);
+    void settle_shared();
+    void settle_done();                                // the read's thread has ended
+    Status end();
     Status refuse(std::string err);
     // A chunk's tokens from `from` on through the windows: into runs_, all of those run, how far one came.
     void add_run(const RowState& seat, const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx, int64_t from, int64_t ahead);
@@ -109,6 +112,8 @@ private:
     };
     std::deque<Shared> shared_;
     std::vector<RowRun> runs_;
+    bool tails_ = false;                               // the prompt path is done, runs_ holds what is left
+    Status settled_;
     bool lane_ = false;                                // the read under way goes through the windows alone
     Model::ReadPart one_;                              // ... a single one's part
     void run_shared();

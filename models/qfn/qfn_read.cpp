@@ -238,8 +238,9 @@ bool ReadPath::sync(std::string& err) {
     return true;
 }
 
-// On the caller's thread: the state's new end, the rest through the windows, the loan back after the read's last part.
-Status ReadPath::end(bool ok, std::string err) {
+// On the caller's thread: the state's new end, the loan back after the read's last part, the rest given to the windows.
+void ReadPath::settle(bool ok, std::string err) {
+    tails_ = true;
     const int64_t n = (int64_t) chunk_.size();
     if (pipe_n_ > 0) {
         if (busy) busy(seat_, false);
@@ -257,23 +258,43 @@ Status ReadPath::end(bool ok, std::string err) {
         if (ok) err = e;
         ok = false;
     }
-    busy_ = false;
-    if (!ok) {
-        plan_conv_ = 0;
-        return Status::fail("qfn: " + err);
+    runs_.clear();
+    settled_ = {};
+    if (!ok) settled_ = Status::fail("qfn: " + err);
+    else if (cut) settled_.stopped = true, settled_.done = read_n_;
+    else if (read_n_ < n) {
+        add_run(seat_, row_, chunk_, *ctx_, read_n_, ahead_);
+        if (busy) busy(seat_, true);
     }
-    if (!cut) {
-        runs_.clear();
-        if (read_n_ < n) add_run(seat_, row_, chunk_, *ctx_, read_n_, ahead_);
-        run_rows();
-        const Status s = runs_.empty() ? Status{} : ran(runs_[0], read_n_);
-        if (!s.ok) plan_conv_ = 0;
-        return s;
+    run_rows();
+}
+
+Status ReadPath::end() {
+    while (!rows_landed()) strata::exec::spin_pause();
+    tails_ = busy_ = false;
+    if (!runs_.empty()) {
+        settled_ = ran(runs_[0], read_n_);
+        if (busy) busy(seat_, false);
     }
-    Status s;
-    s.stopped = true;
-    s.done = read_n_;
-    return s;
+    if (!settled_.ok) plan_conv_ = 0;
+    runs_.clear();
+    return settled_;
+}
+
+// The steps go on while a read's last tokens run through the windows.
+bool ReadPath::landed() {
+    if (!busy_) return true;
+    if (!lane_ && !tails_) {
+        if (!done_.load(std::memory_order_acquire)) return false;
+        settle_done();
+    }
+    return rows_landed();
+}
+
+void ReadPath::settle_done() {
+    if (thr_.joinable()) thr_.join();
+    if (shared_.empty()) settle(ok_, thr_err_);
+    else settle_shared();
 }
 
 void ReadPath::add_run(const RowState& seat, const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx, int64_t from, int64_t ahead) {
@@ -298,11 +319,8 @@ void ReadPath::add_run(const RowState& seat, const SeqView& row, std::span<const
 void ReadPath::run_rows() {
     std::string err;
     if (runs_.empty()) return;
-    if (!rows_begin(runs_, nullptr, err)) {
+    if (!rows_begin(runs_, nullptr, err))
         for (RowRun& r : runs_) r.err = err;
-        return;
-    }
-    while (!rows_landed()) strata::exec::spin_pause();
 }
 
 Status ReadPath::ran(const RowRun& r, int64_t from) {
@@ -332,7 +350,8 @@ Status ReadPath::read(const SeqView& row, std::span<const int32_t> chunk, ReadCt
     if (!start(row, chunk, ctx, false, err)) return refuse(err);
     // (no window runs beside this one: a read that cannot, or a host that asked for it alone)
     const bool ok = (pipe_n_ == 0 || !land_steps || land_steps(err)) && run(err);
-    return end(ok, err);
+    settle(ok, err);
+    return end();
 }
 
 Status ReadPath::begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) {
@@ -521,6 +540,22 @@ Status ReadPath::end_shared() {
         lane_ = busy_ = false;
         return one;
     }
+    while (!rows_landed()) strata::exec::spin_pause();
+    size_t i = 0;
+    for (Shared& s : shared_)
+        if (s.skip) {
+            s.part->st = ran(runs_[i++], s.done.load());
+            if (busy) busy(s.seat, false);
+        }
+    runs_.clear();
+    shared_.clear();
+    tails_ = busy_ = false;
+    plan_conv_ = 0;
+    return {};
+}
+
+void ReadPath::settle_shared() {
+    tails_ = true;
     bool more = false;
     runs_.clear();
     for (Shared& s : shared_) {
@@ -539,23 +574,19 @@ Status ReadPath::end_shared() {
         Status& st = s.part->st = {};
         if (s.failed || !back) st = Status::fail("qfn: " + (s.failed ? s.err : e));
         else if (got < s.pipe_n) st.stopped = true, st.done = got;
-        else if (got < (int64_t) s.part->chunk.size()) add_run(s.seat, s.part->row, s.part->chunk, *s.part->ctx, got, s.ahead), s.skip = true;
+        else if (got < (int64_t) s.part->chunk.size()) {
+            add_run(s.seat, s.part->row, s.part->chunk, *s.part->ctx, got, s.ahead);
+            s.skip = true;
+            if (busy) busy(s.seat, true);
+        }
     }
     run_rows();
-    size_t i = 0;
-    for (Shared& s : shared_)
-        if (s.skip) s.part->st = ran(runs_[i++], s.done.load());
-    shared_.clear();
-    busy_ = false;
-    plan_conv_ = 0;
-    return {};
 }
 
 Status ReadPath::finish() {
     if (!busy_) return {};
-    if (thr_.joinable()) thr_.join();
-    if (!shared_.empty()) return end_shared();
-    return end(ok_, thr_err_);
+    if (!lane_ && !tails_) settle_done();
+    return shared_.empty() ? end() : end_shared();
 }
 
 }  // namespace saguaro::model::qfn
