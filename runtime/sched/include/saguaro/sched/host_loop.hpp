@@ -38,6 +38,8 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <list>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -59,6 +61,7 @@ struct HostConfig {
     bool keep_lanes = false; // a chat decodes in one lane, the lanes level within one chat (QFN's slot groups and
                              // SAGUARO_REGROUP); group_min is then 1
     int chunk = 512;         // prompt tokens a prefill call
+    int64_t lone_chunk = 0;  // ... while that read is the only work (Model::lone_read; 0: chunk)
     // Beside decoding rows, one row's call at a time.  0: a call of about beside_ms (at least beside_least tokens), then one step.
     // Above 0 (QFN: SAGUARO_BATCH_DECODE_SHARE, 0.5; 1 for its reads on a layer split): decoding gets up to this share of the
     // read's time - within the call where the model reads beside steps (Model::reads_beside), else after such a call.
@@ -316,6 +319,13 @@ private:
         model::ReadCtx ctx;
         bool over = false;        // answered before the call's end (Model::read_part_over)
     };
+    // a lone call's restore points, copied card by card at the ends of its chunks
+    struct {
+        std::mutex mu;
+        std::map<int, int64_t> last;    // [card] where its last one stands
+        std::list<conv::Point> points;
+        int64_t most = 0;               // (what the RAM takes)
+    } ahead_;
     bool part_over();             // one of the call's parts is through and not yet answered
     void parts_ended();
     void admit();
@@ -338,6 +348,7 @@ private:
     bool open_with_root(Row& r);   // at position 0: a kept root copied in; true: another row reads it now, wait
     bool decoding() const;
     int64_t read_chunk() const;
+    bool lone_read(const Row& r) const;   // r's read is all there is to do
     /// Fills the free lanes: each takes the free decoding chats that waited longest, an even share of all of them.
     bool start_groups();
     bool start_homes();
@@ -453,6 +464,7 @@ private:
     [[noreturn]] void stalled();
     std::atomic<bool> stop_{false};   // the model's stop flag: quit() sets it, or the cancel of the chat being read; prefill pieces see it
     mutable std::mutex mu_;
+    bool lone_call_ = false;          // (with mu_) a read of up to lone_chunk is under way
     std::atomic<bool> yield_{false};  // a request came while a read was under way (ReadCtx::yield)
     std::atomic<bool> news_{false};   // in_submit_ holds a request
     std::vector<int> read_slots_;     // the slots whose read is under way

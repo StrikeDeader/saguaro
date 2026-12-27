@@ -16,6 +16,7 @@
 // being bound; the conversation itself is not bound again before its work ended, and its seat is not given away.
 #pragma once
 
+#include "qfn_spec.hpp"
 #include "saguaro/model/model.hpp"
 
 #include <cstdint>
@@ -89,6 +90,8 @@ public:
     // The state of the bound row now stands at `pos`; `tail`: the tokens before it (the last two count, fewer only when
     // the conversation is that short).  Kept in the parts, so a parked, saved or restored conversation has them.
     void stand(const RowState& row, int64_t pos, std::span<const int32_t> tail);
+    // What stand() would keep in the "seq" part, the state left as it is (a restore point of a read under way).
+    SeqState seq_at(const RowState& row, int64_t pos, std::span<const int32_t> tail);
     int64_t standing(const RowState& row) const;
 
     // The bound state's RoPE level, kept in its parts at once (YaRN: 1).

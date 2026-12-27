@@ -97,6 +97,7 @@ bool ReadPath::init(std::string& err) {
 
 // generate.cpp's piece: SAGUARO_READ_YIELD_CHUNK at most, beside answers beside_chunk's (512 tokens, about a second).
 int64_t ReadPath::turn_chunk() const {
+    if (lone_) return prompt.sp.chunk();
     const int64_t whole = loan_chunk_ > 0 ? std::min(prompt.sp.chunk(), loan_chunk_) : prompt.sp.chunk();
     if (yield_chunk_ <= 0 || (turn_ms_ > 0 && share_ >= 0)) return whole;   // (a turn is one chunk: each is a pass over the streamed experts)
     const int64_t c = std::min(whole, yield_chunk_);
@@ -105,6 +106,9 @@ int64_t ReadPath::turn_chunk() const {
 
 // A layer split overlaps the chunks of one run over its stages: several at once (SAGUARO_BATCH_YIELD_CHUNKS' 8).
 int64_t ReadPath::chunk() const { return prompt.sp.chunk() * 8; }
+
+// Every call runs the stages dry once: a lone read goes on for 256K, then the host has its turn (a restore point).
+int64_t ReadPath::lone_read() const { return st_.stages.empty() ? 0 : std::max<int64_t>(chunk(), 262144); }
 
 void ReadPath::step_begins() {
     step_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
@@ -121,14 +125,15 @@ bool ReadPath::step_due(std::string& err) {
 bool ReadPath::give_back(std::string& err) {
     if (!lent_) return true;
     if (land_steps && !land_steps(err)) return false;
-    lent_ = false;
+    lent_ = lone_loan_ = false;
     return prompt.refill(err);
 }
 
 // The slots the read's chunks need, for its whole rest, so that the loan changes once a read.
 bool ReadPath::lend(int64_t tokens, int64_t reach, const RowState& seat, std::string& err) {
     if (prompt.pf_parts.empty()) return true;
-    if (loan_chunk_ > 0) tokens = std::min(tokens, loan_chunk_);
+    if (lone_loan_ && !lone_ && !give_back(err)) return false;   // (answers came: they get their experts back)
+    if (loan_chunk_ > 0 && !lone_) tokens = std::min(tokens, loan_chunk_);
     const std::vector<const SessionState*> rses(seat.stages.begin(), seat.stages.end());
     const int64_t want = prompt.lend_want(tokens);
     bool covers = lent_;
@@ -141,6 +146,7 @@ bool ReadPath::lend(int64_t tokens, int64_t reach, const RowState& seat, std::st
     if (land_steps && !land_steps(err)) return false;
     if (quiet_experts && !quiet_experts(err)) return false;
     lent_ = true;   // (a lend that failed half-way: what it took goes back)
+    lone_loan_ = lone_;
     return prompt.lend(tokens, err, 0, reach, &rses);
 }
 
@@ -151,6 +157,7 @@ bool ReadPath::start(const SeqView& row, std::span<const int32_t> chunk, ReadCtx
     read_n_ = 0;
     pipe_n_ = 0;
     share_ = beside ? ctx.decode_share : -1.0;
+    lone_ = ctx.lone;
     if (chunk.empty()) return err = "an empty chunk", false;
     if (!ctx.pictures.empty() && !pictures) return err = "pictures are not served on the model host yet", false;
     const int64_t n = (int64_t) chunk.size();
@@ -222,18 +229,26 @@ bool ReadPath::run(std::string& err) {
         sp.force_chunk(std::min(plan_chunk_, sp.chunk()), end - plan_from_ <= plan_chunk_, plan_chunk_ < std::min(end - plan_from_, sp.chunk()));
     chunk_at_.assign(n_st, Clock::now());
     for (size_t k = 0; k < n_st; ++k)
-        stage_prefill(k).on_stage_chunk = [this, k](int64_t, std::string&) {
+        stage_prefill(k).on_stage_chunk = [this, k, n_st](int64_t to, std::string&) {
             strata::core::progress_beat();
+            if (const int64_t done = to - row_.pos; ctx_->card_at && done >= 2) {
+                ctx_->card_at(k == 0 ? st_.primary_device : st_.stages[k - 1]->dev, done, {});
+                if (k + 1 == n_st) {
+                    const SeqState q = seq_at(seat_, to, chunk_.first((size_t) done));
+                    ctx_->card_at(-1, done, {(const uint8_t*) &q, sizeof q});
+                }
+            }
             stand_back(k, std::chrono::duration<double, std::milli>(Clock::now() - chunk_at_[k]).count());
             chunk_at_[k] = Clock::now();
             return true;
         };
     stage_prefill(n_st - 1).on_chunk = [this, end, n_st](const float* rows, int64_t T, int64_t p0, std::string& e) {
         strata::core::progress_at("reading a prompt, done up to token", p0 + T);
-        if (!on_rows) return true;
         const int64_t i = p0 - row_.pos;
         const int32_t next = i + T < (int64_t) chunk_.size() ? chunk_[(size_t) (i + T)] : -1;
-        return on_rows(seat_, row_, rows, chunk_.subspan((size_t) i, (size_t) T), p0, next, end, &stage_prefill(n_st - 1), e);
+        if (on_rows && !on_rows(seat_, row_, rows, chunk_.subspan((size_t) i, (size_t) T), p0, next, end, &stage_prefill(n_st - 1), e)) return false;
+        if (ctx_->read_to) ctx_->read_to(i + T);
+        return true;
     };
     sp.should_stop = nullptr;
     sp.stop_at_chunk = [this] { return ends_here(*ctx_); };
@@ -428,6 +443,7 @@ Status ReadPath::begin(std::span<Model::ReadPart> parts) {
     runs_.clear();
     shared_.clear();
     share_ = parts[0].ctx->decode_share;
+    lone_ = false;
     // A part that is refused (memory, pictures) leaves the read, the others go on.
     std::vector<Prepared> in;
     Status refused;

@@ -253,9 +253,34 @@ struct LanedModel final : sm::Model {
         return false;
     }
     sm::Status bind(const BindInput& in) override { return m->bind(in); }
+    // a lone call in pieces, every card's copy on a thread of its own; at `cut` card 1 has not made its copy yet
+    int piece = 0, cut = 0;
+    bool cut_fails = false;
+    sm::Status pieces(sm::SeqView r, std::span<const int32_t> c, sm::ReadCtx& x) {
+        for (int64_t at = 0, n = (int64_t) c.size(); at < n;) {
+            const int64_t k = std::min<int64_t>(piece, n - at);
+            sm::ReadCtx y = x;
+            if (at + k < n) y.logits = nullptr;
+            if (sm::Status s = m->prefill(r, c.subspan((size_t) at, (size_t) k), y); !s.ok) return s;
+            at += k, r.pos += k;
+            const bool now = cut > 0 && at >= cut;
+            const sm::PartRegion& h = r.kv.parts[3].host;
+            std::thread a([&] { x.card_at(0, at, {}); }), b([&] { if (!now) x.card_at(1, at, {}); });
+            x.card_at(-1, at, {(const uint8_t*) h.base, h.bytes});
+            a.join(), b.join();
+            if (!now) continue;
+            cut = 0;
+            if (cut_fails) return sm::Status::fail("this read fails");
+            sm::Status s;
+            s.stopped = true, s.done = at;
+            return s;
+        }
+        return {};
+    }
     sm::Status prefill(const sm::SeqView& r, std::span<const int32_t> c, sm::ReadCtx& x) override {
         wrong += busy(r.conv) || reading;
         if (sm::Status s = refused(r); !s.ok) return s;
+        if (piece > 0 && x.card_at) return pieces(r, c, x);
         return m->prefill(r, c, x);
     }
     sm::Status decode(const sm::Step& s, sm::StepOut& o) override { return ++wrong, m->decode(s, o); }
@@ -2237,6 +2262,65 @@ void lone_read_case(bool device) {
     }
 }
 
+// A read that is the only work goes on in one long call; with another chat about, the calls are short ones.
+void lone_call_case(bool device) {
+    g_seat = device ? "device seat, a lone read's call" : "host seat, a lone read's call";
+    uint64_t calls[2];
+    for (const bool other : {false, true}) {
+        Rig r(device, 4, 0, 8, 64, "", 200, -1, toy::kContext, nullptr, 2048,
+              [](conv::StoreConfig&, sched::HostConfig& hc) { hc.decode_share = 1, hc.lone_chunk = 4096; }, 2);
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        m.beside = m.yields = true;
+        if (other) r.submit(1, prompt_of(2, 800), 5);
+        r.submit(0, prompt_of(1, 800), 5);
+        r.run();
+        calls[other] = r.loop->stats().prefill_calls;
+        CHECK(m.wrong == 0 && r.ev.s[0].toks == toy::toy_greedy(prompt_of(1, 800), 5));
+    }
+    std::printf("lone read: %d calls, with another chat about %d\n", (int) calls[0], (int) calls[1]);
+    CHECK(calls[0] <= 2 && calls[1] >= 6);
+}
+
+// The points a lone call's cards copy on the way are those of the short calls; a cut or failed call leaves no half one.
+void lone_points_case() {
+    g_seat = "a lone read's restore points";
+    std::map<int64_t, std::vector<std::vector<uint8_t>>> want;
+    int64_t reused = 0;
+    enum { kShort, kLone, kCut, kFails, kNoRam };
+    for (const int how : {kShort, kLone, kCut, kFails, kNoRam}) {
+        Rig r(false, 4, 0, 8, 64, "", 100, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+            hc.lone_chunk = how == kShort ? 0 : 4096, sc.point_every = 1, sc.part_dev = {0, 0, 1, -1};
+            if (how == kNoRam) sc.keep_bytes = 1 << 20, sc.host_free = [] { return (uint64_t) 8; };
+        }, 2);
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        m.yields = true, m.piece = 100, m.cut = how == kCut || how == kFails ? 600 : 0, m.cut_fails = how == kFails;
+        std::vector<int32_t> p = prompt_of(1, 800);
+        r.submit(0, p, 5);
+        r.run();
+        if (how == kFails) {
+            CHECK(!r.ev.s[0].error.empty());
+            for (const conv::Record* x : r.store->records()) CHECK(x->points.empty());
+            continue;
+        }
+        CHECK(r.ev.s[0].error.empty() && r.ev.s[0].toks == toy::toy_greedy(p, 5));
+        int same = 0;
+        for (const conv::Point& q : r.store->records().at(0)->points) {
+            CHECK(q.fixed.size() == 4 && !q.fixed[1].empty() && !q.fixed[2].empty() && !q.fixed[3].empty());
+            if (how == kShort) want[q.pos] = q.fixed;
+            else if (how != kNoRam && want.count(q.pos) && ++same) CHECK(q.fixed == want[q.pos]);
+        }
+        std::printf("lone read's points, way %d: %d, %d as the short calls'\n", how, (int) r.store->records().at(0)->points.size(), same);
+        if (how == kLone || how == kCut) CHECK(same >= 2);
+        for (size_t i = 500; i < p.size(); ++i) p[i] = (p[i] + 1) % toy::kVocab;
+        r.ev.s[0] = {};
+        r.submit(0, p, 5);
+        r.run();
+        CHECK(r.ev.s[0].error.empty() && r.ev.s[0].toks == toy::toy_greedy(p, 5) && r.ev.s[0].reused <= 500);
+        if (how == kShort) reused = r.ev.s[0].reused;
+        CHECK(reused > 0 && (how == kNoRam ? r.ev.s[0].reused < reused : r.ev.s[0].reused == reused));
+    }
+}
+
 // An answer ends beside another: the hook runs once, never while a chat opens or is read.
 void ended_case(bool device) {
     g_seat = device ? "device seat, an answer ends beside others" : "host seat, an answer ends beside others";
@@ -3060,7 +3144,10 @@ int main() {
     quit_beside_read_case(true);
     watchdog_rule_case();
     lone_read_case(false);
+    lone_call_case(false);
+    lone_points_case();
     lone_read_case(true);
+    lone_call_case(true);
     quiet_memory_case(false);
     quiet_memory_case(true);
     watchdog_case(false);

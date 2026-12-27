@@ -1361,6 +1361,39 @@ bool Store::keep_point(Record& r, std::string& err) {
     return true;
 }
 
+int64_t Store::points_fit(const Record& r) const {
+    uint64_t one = 1;
+    for (size_t i = 0; i < spec_.state.size(); ++i)
+        if (!per_cell(spec_.state[i])) one += primary(spec_.state[i], r.views[i]).bytes;
+    return cfg_.keep_bytes && cfg_.host_free ? (int64_t) (cfg_.host_free() / one) : INT64_MAX;
+}
+
+void Store::point_part(const Record& r, int dev, std::span<const uint8_t> host, Point& q) {
+    for (size_t i = 0; i < spec_.state.size(); ++i) {
+        if (per_cell(spec_.state[i])) continue;
+        const model::PartRegion& reg = primary(spec_.state[i], r.views[i]);
+        if (reg.dev != dev) continue;
+        std::vector<uint8_t> b(reg.bytes);
+        if (dev >= 0 ? !mem_.copy(b.data(), -1, reg.base, reg.dev, reg.bytes) : host.size() > b.size()) continue;
+        if (dev < 0) std::copy(host.begin(), host.end(), b.begin());
+        q.fixed[i] = std::move(b);
+    }
+}
+
+void Store::add_points(Record& r, std::list<Point>& points) {
+    for (Point& q : points) {
+        bool whole = q.pos < (int64_t) r.fed.size() && !point(r, q.pos);
+        for (size_t i = 0; whole && i < spec_.state.size(); ++i)
+            whole = per_cell(spec_.state[i]) || q.fixed[i].size() == primary(spec_.state[i], r.views[i]).bytes;
+        if (!whole) continue;
+        claim(r);
+        r.points.insert(std::upper_bound(r.points.begin(), r.points.end(), q.pos, [](int64_t p, const Point& x) { return p < x.pos; }),
+                        std::move(q));
+    }
+    points.clear();
+    thin_points(r, (int64_t) r.fed.size() + 1);
+}
+
 Record* Store::fork(Record& r, int64_t pos, int64_t hint, std::string& err) {
     const auto* fixed = point(r, pos);
     if (!fixed || r.tier != Tier::device || pos > (int64_t) r.fed.size()) {

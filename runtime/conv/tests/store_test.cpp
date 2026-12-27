@@ -144,6 +144,70 @@ conv::StoreConfig recent_cfg(const fs::path& dir, int resident, int keep, bool o
 
 void stamp_age(conv::Record* r, int64_t age_s) { r->idle_at = kNow - std::chrono::seconds(age_s); }
 
+// ---- restore points copied card by card while the first card is a chunk ahead: as with nothing under way; a half one never
+
+void points_by_card(const fs::path& root) {
+    model::ModelSpec s = spec();
+    s.state.clear();
+    for (int i = 0; i < 4; ++i) {
+        model::StatePart p;
+        p.name = "part" + std::to_string(i), p.fixed_bytes = (size_t) 200000 + (size_t) i * 64;
+        p.tiers = i == 3 ? model::Tier::host : model::Tier::vram;
+        s.state.push_back(p);
+    }
+    FakeMemory mem;
+    conv::StoreConfig c = cfg(root / "cards", 4, 8);
+    c.point_every = 100, c.part_dev = {0, 1, 0, -1}, c.keep_bytes = 1u << 30;
+    uint64_t room = c.keep_bytes;
+    c.host_free = [&] { return room; };
+    conv::Store st(s, mem, c);
+    std::string err;
+    conv::Record *a = st.create(1, err), *b = st.create(2, err);
+    CHECK(a && b && st.ensure_cells(*a, 1, err) && st.ensure_cells(*b, 1, err), "%s", err.c_str());
+    const auto base = [&](conv::Record& r, size_t i) { return (uint8_t*) (i == 3 ? r.views[i].host.base : r.views[i].vram.base); };
+    const auto put = [&](uint8_t* at, size_t i, int k) {
+        for (size_t x = 0; x < s.state[i].fixed_bytes; ++x) at[x] = (uint8_t) ((x * 2654435761u + i * 977 + (size_t) k * 7919) >> 9);
+    };
+    for (int k = 1; k <= 5; ++k) {   // the pipe empty at every point
+        b->fed.resize((size_t) k * 100, 1);
+        for (size_t i = 0; i < 4; ++i) put(base(*b, i), i, k);
+        CHECK(st.keep_point(*b, err), "%s", err.c_str());
+    }
+    std::list<conv::Point> ahead;
+    for (int k = 1; k <= 5; ++k) ahead.push_back({k * 100, std::vector<std::vector<uint8_t>>(4)});
+    std::atomic<int> first{0};
+    std::thread other([&] {   // card 1, one chunk behind; it never gets to the last one
+        auto q = ahead.begin();
+        for (int k = 1; k <= 4; ++k, ++q) {
+            while (first.load() <= k) std::this_thread::yield();
+            put(base(*a, 1), 1, k);
+            st.point_part(*a, 1, {}, *q);
+            std::vector<uint8_t> h(s.state[3].fixed_bytes);
+            put(h.data(), 3, k);
+            st.point_part(*a, -1, h, *q);
+        }
+    });
+    auto q = ahead.begin();
+    for (int k = 1; k <= 5; ++k, ++q) {
+        for (const size_t i : {0, 2}) put(base(*a, i), i, k);
+        st.point_part(*a, 0, {}, *q);
+        first.store(k);
+    }
+    first.store(6);
+    other.join();
+    a->fed.resize(600, 1);
+    st.add_points(*a, ahead);
+    CHECK(ahead.empty() && !a->points.empty() && a->points.back().pos == 400, "%zu points", a->points.size());
+    for (const conv::Point& x : a->points) {
+        const auto y = std::find_if(b->points.begin(), b->points.end(), [&](const conv::Point& p) { return p.pos == x.pos; });
+        CHECK(y != b->points.end() && x.fixed == y->fixed, "the point at %d", (int) x.pos);
+    }
+    uint64_t one = 1;
+    for (const model::StatePart& p : s.state) one += p.fixed_bytes;
+    room = one * 5 / 2;
+    CHECK(st.points_fit(*a) == 2, "%d", (int) st.points_fit(*a));
+}
+
 // ---- the growing file: K/V in runs over two tiers, a host-only part, a recurrent state, restore points
 
 model::ModelSpec kv_spec() {
@@ -1272,6 +1336,7 @@ int main() {
 #ifndef _WIN32
     growing_files(root);
 #endif
+    points_by_card(root);
 
     fs::remove_all(root);
     std::printf("store_test: %s\n", fails ? "FAIL" : "ok");

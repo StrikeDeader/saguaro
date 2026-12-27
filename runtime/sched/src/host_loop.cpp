@@ -271,6 +271,7 @@ void HostLoop::send_out(int64_t id, std::vector<int32_t> tokens) {
     {
         std::lock_guard lk(mu_);
         in_moves_.push_back(Move{id, std::move(tokens), {}});
+        if (lone_call_) yield_.store(true);
     }
     cv_.notify_one();
 }
@@ -489,6 +490,11 @@ int64_t HostLoop::read_chunk() const {
     }
     const int64_t by_time = read_rate_ > 0 ? (int64_t) (read_rate_ * cfg_.beside_ms) / kPass * kPass : kFloor;
     return std::min<int64_t>(cfg_.chunk, std::max(kFloor, by_time));
+}
+
+bool HostLoop::lone_read(const Row& r) const {
+    return cfg_.lone_chunk > 0 && m_.reads_yield() && !decoding() && starved_part_ == 0 && reading_.empty() &&
+           std::none_of(rows_.begin(), rows_.end(), [&](const Row& o) { return o.used && &o != &r; });
 }
 
 void HostLoop::drain() {
@@ -935,7 +941,8 @@ bool HostLoop::read_ready(Row& r, bool& worked) {
         else r.point_at = pos + store_.config().point_every;
     }
     if (pos == r.ckpt_at) keep_checkpoint(r);   // the read stands at it
-    int64_t n = std::min<int64_t>(read_chunk(), upto - pos);
+    const bool lone = lone_read(r);
+    int64_t n = std::min<int64_t>(lone ? std::max<int64_t>(read_chunk(), cfg_.lone_chunk) : read_chunk(), upto - pos);
     if (starved_part_ > 0 && starved(r, Clock::now())) n = std::min(n, starved_part_);
     if (r.root_at > pos) n = std::min(n, r.root_at - pos);
     if (r.msg_at > pos) n = std::min(n, r.msg_at - pos);
@@ -965,6 +972,29 @@ bool HostLoop::read_ready(Row& r, bool& worked) {
     c.ctx.logits = pos + n == total ? &c.logits : nullptr;
     c.ctx.total = total;
     c.ctx.yield = m_.reads_yield() ? &yield_ : nullptr;
+    c.ctx.lone = lone;
+    if (lone)
+        c.ctx.read_to = [this, row = &r, pos, n, total](int64_t done) {   // (the call's end tells the rest)
+            const int64_t at = pos + done;
+            if (done < n) ev_.read_progress(row->req.slot, at, total, ms_between(row->t_admit, Clock::now()), at - row->reused);
+        };
+    ahead_.points.clear(), ahead_.last.clear();
+    if (lone && store_.config().point_every > 0 && (ahead_.most = store_.points_fit(*r.rec)) > 0)
+        c.ctx.card_at = [this, rec = r.rec, pos, every = std::max<int64_t>(store_.config().point_every, cfg_.chunk)](int dev, int64_t done, std::span<const uint8_t> host) {
+            const int64_t at = pos + done;
+            conv::Point* q = nullptr;
+            {
+                std::lock_guard lk(ahead_.mu);
+                int64_t& last = ahead_.last.try_emplace(dev, pos).first->second;
+                if (at - last < every) return;
+                last = at;
+                for (conv::Point& x : ahead_.points)
+                    if (x.pos == at) q = &x;
+                if (!q && (int64_t) ahead_.points.size() >= ahead_.most) return;
+                if (!q) q = &ahead_.points.emplace_back(), q->pos = at, q->fixed.resize(store_.spec().state.size());
+            }
+            store_.point_part(*rec, dev, host, *q);
+        };
     c.ctx.pictures = r.pic_rows;   // (the rows that take the place of the image tokens' embeddings)
     return true;
 }
@@ -980,7 +1010,8 @@ void HostLoop::reads_begin() {
     }
     const bool lone = reading_.size() == 1 && !decoding() && m_.reads_yield();
     lone_seq_ = lone ? reading_.front().row->req.seq : 0;
-    yield_.store(!in_submit_.empty() || (gone && reading_.size() > 1));
+    lone_call_ = reading_.front().ctx.lone;
+    yield_.store(!in_submit_.empty() || (lone_call_ && !in_moves_.empty()) || (gone && reading_.size() > 1));
     stop_.store(quit_ || (gone && reading_.size() == 1));
 }
 
@@ -1066,6 +1097,7 @@ void HostLoop::reads_ended(model::Status st) {
     {
         std::lock_guard lk(mu_);
         ended = stop_.load();
+        lone_call_ = false;
         read_slots_.clear();
         if (!quit_) stop_.store(false);
     }
@@ -1095,6 +1127,7 @@ bool HostLoop::read_ended(Reading& c, model::Status st, bool ended) {
     ++stats_.prefill_calls;
     stats_.prefill_tokens += (uint64_t) n;
     if (!st.ok) {
+        ahead_.points.clear();
         const bool lost = device_lost();
         fail(r, (lost ? "the device failed: prefill: " : "prefill: ") + st.message, true);
         if (lost) end_lost("prefill: " + st.message);
@@ -1102,6 +1135,7 @@ bool HostLoop::read_ended(Reading& c, model::Status st, bool ended) {
     }
     r.rec->fed.insert(r.rec->fed.end(), r.req.prompt.begin() + pos, r.req.prompt.begin() + pos + n);
     note_pictures(r, pos + n);
+    if (!ahead_.points.empty()) store_.add_points(*r.rec, ahead_.points);
     if (st.stopped && (ended || (st.done <= 0 && parts_.empty()))) r.cancel = true;   // (the stop flag ended the read between pieces: what was read stands, as a cancel)
     if (r.cancel) return true;   // (stopped meanwhile: step() ends it)
     const auto now = Clock::now();

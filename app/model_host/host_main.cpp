@@ -1220,6 +1220,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     hc.chunk = (int) std::min<int64_t>(chunk, chunk_max);
     if (hc.chunk < chunk)
         std::fprintf(stderr, "[host] read chunk %d -> %d: a read chunk stays within the K/V window's half\n", chunk, hc.chunk);
+    if (a.chunk <= 0) hc.lone_chunk = std::min(model->lone_read(), chunk_max);
     hc.head_dev = !memory->device_backed() ? -1 : spec.placement ? spec.placement->logits_dev : a.devices[0];
     hc.vision_dev = memory->device_backed() ? a.devices[0] : -1;   // (the planner books the loan on the set's first card)
     hc.on_quiet = [&ram, &store, &m = *model, ex_pinned] {

@@ -60,6 +60,7 @@ public:
     virtual bool land() { return true; }   // Model::land()
     // Model's read calls (qfn_read.hpp); the row is held first and stands last inside them.
     virtual int64_t read_chunk() const { return 0; }
+    virtual int64_t lone_read() const { return 0; }
     virtual bool reads_beside() const { return false; }
     virtual double read_turn_ms() const { return 0; }
     virtual Status read(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) {

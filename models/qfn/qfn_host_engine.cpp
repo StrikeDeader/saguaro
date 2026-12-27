@@ -228,6 +228,7 @@ public:
     }
     void side_thread() override { own_cpus(); }
     int64_t read_chunk() const override { return read_ ? read_->chunk() : 0; }
+    int64_t lone_read() const override { return read_ ? read_->lone_read() : 0; }
     bool reads_beside() const override { return read_ && read_->beside(); }
     double read_turn_ms() const override { return read_ ? read_->turn_ms() : 0; }
     Status read(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override {
@@ -588,6 +589,7 @@ private:
         ReadPath& r = *read_;
         r.hold = [this](const SeqView& row, int64_t end, int64_t total, RowState& out, std::string& e) { return hold(row, end, total, out, e); };
         r.stand = [this](const RowState& row, int64_t pos, std::span<const int32_t> tail) { stand(row, pos, tail); };
+        r.seq_at = [this](const RowState& row, int64_t pos, std::span<const int32_t> tail) { return seats_.seq_at(row, pos, tail); };
         r.busy = [this](const RowState& row, bool on) { busy(row, on); };
         r.rows_begin = [this](std::span<RowRun> runs, const std::atomic<bool>* stop, std::string& e) { return pipe_.rows_begin(runs, stop, e); };
         r.rows_landed = [this] { return pipe_.rows_landed(); };

@@ -54,6 +54,7 @@
 #include <span>
 #include <utility>
 #include <functional>
+#include <list>
 #include <memory>
 #include <string>
 #include <vector>
@@ -260,6 +261,11 @@ public:
     bool restore_checkpoint(Record& r, std::string& err, int64_t pos = -1);
     // The state now, at fed.size(), kept as an earlier point (StoreConfig::point_every).
     bool keep_point(Record& r, std::string& err);
+    // ... card by card while a read goes on: `dev`'s fixed parts into q (-1: the host's, from `host`), from any thread;
+    // then the whole ones join r's points.  points_fit(): how many more of them the RAM takes.
+    int64_t points_fit(const Record& r) const;
+    void point_part(const Record& r, int dev, std::span<const uint8_t> host, Point& q);
+    void add_points(Record& r, std::list<Point>& points);
     // A new conversation that starts as r's first `pos` tokens (its checkpoint or a point; r on the device tier and
     // unchanged): another chat's history stays its own. Null with `err`.
     Record* fork(Record& r, int64_t pos, int64_t hint, std::string& err);

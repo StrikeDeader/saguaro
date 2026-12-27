@@ -366,6 +366,17 @@ void StateBinding::stand(const RowState& row, int64_t pos, std::span<const int32
     s.pos = pos;
 }
 
+SeqState StateBinding::seq_at(const RowState& row, int64_t pos, std::span<const int32_t> tail) {
+    const Impl::Seat& s = p_->seats[(size_t) row.seat];
+    SeqState q = *s.seq;
+    if (const size_t n = tail.size(); n >= 2) q.prev[0] = tail[n - 2], q.prev[1] = tail[n - 1];
+    q.pos = pos;
+    q.rope_level = (int32_t) s.ses[0]->rope_level;
+    while (q.n_pictures > 0 && q.pictures[q.n_pictures - 1].at >= pos) q.pictures[--q.n_pictures] = {};
+    q.stamp = ++p_->stamps;
+    return q;
+}
+
 int64_t StateBinding::standing(const RowState& row) const { return p_->seats[(size_t) row.seat].pos; }
 
 void StateBinding::set_level(const RowState& row, int level) {

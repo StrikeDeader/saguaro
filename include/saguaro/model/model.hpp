@@ -333,6 +333,11 @@ struct ReadCtx {
     double decode_share = -1;   // read_begin(): the read stands back for steps under way for up to this share of its own time (< 0: never)
     std::span<const PictureRows> pictures;   // the read's pictures' rows (empty: a text read)
     int64_t total = 0;          // the whole prompt's length, this chunk a piece of it (0: not said)
+    bool lone = false;          // nothing else runs or waits: a call of up to Model::lone_read() tokens
+    std::function<void(int64_t)> read_to;   // called with the tokens done, from any thread (a lone call's progress)
+    // ... and, by a family that can: card `dev`'s fixed parts stand `done` tokens on until this returns (from its own
+    // thread, card by card); dev -1: `host`, the bytes of the host's fixed part there.
+    std::function<void(int dev, int64_t done, std::span<const uint8_t> host)> card_at;
 };
 
 // The model's declaration to the runtime (ARCH 3's ModelSpec: pure - from the artifact + the host
@@ -624,6 +629,8 @@ public:
     virtual std::string bound_layout() const { return {}; }
     // The prompt tokens a prefill() call takes best, once bound (0: the host's default).
     virtual int read_chunk() const { return 0; }
+    // ... and the most while it is the host's only work (reads_yield: an arrival ends it at its next chunk). 0: no more.
+    virtual int64_t lone_read() const { return 0; }
     // The store holds room for a prompt's whole length from its first chunk on (a family that borrows memory for its
     // read's buffers would lay them out again at every growth).
     virtual bool backs_whole_read() const { return false; }

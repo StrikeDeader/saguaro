@@ -38,6 +38,7 @@ public:
                                    saguaro::model::ReadCtx& ctx) override;
     // A read through QFN's prompt path (qfn_read.hpp), beside the steps where the load allows it.
     int read_chunk() const override;
+    int64_t lone_read() const override;
     bool backs_whole_read() const override { return true; }
     bool reads_yield() const override { return true; }
     void side_thread() const override;

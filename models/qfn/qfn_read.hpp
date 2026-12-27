@@ -30,6 +30,7 @@ public:
     // ---- what the engine gives before init(); the first four are required
     std::function<bool(const SeqView&, int64_t end, int64_t total, RowState&, std::string&)> hold;   // HostEngine::hold
     std::function<void(const RowState&, int64_t pos, std::span<const int32_t> tail)> stand;     // HostEngine::stand
+    std::function<SeqState(const RowState&, int64_t pos, std::span<const int32_t> tail)> seq_at;   // StateBinding::seq_at
     std::function<void(const RowState&, bool)> busy;                                            // StateBinding::busy
     // Tokens through the decode windows, beside the steps under way (StepPipe::rows_begin / rows_landed).
     std::function<bool(std::span<RowRun>, const std::atomic<bool>* stop, std::string&)> rows_begin;
@@ -50,6 +51,7 @@ public:
     bool init(std::string& err);                       // PromptPath::setup() and the reads' own buffers
 
     int64_t chunk() const;                             // what the host should hand over at once
+    int64_t lone_read() const;                         // ... and while nothing else runs (0: no more)
     double turn_ms() const { return turn_ms_; }
     bool beside() const { return serial_ == nullptr; } // a read may run beside the decode windows
     Status read(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx);
@@ -166,6 +168,7 @@ private:
     int64_t turn_chunk() const;                        // what a chunk may hold: a waiting request goes in after it
 
     bool lent_ = false;
+    bool lone_ = false, lone_loan_ = false;            // the call is the host's only work; ... and the loan is for the whole chunk
     Clock::time_point loan_at_{};
     double chunk_ms_ = 0.0;
     std::atomic<int64_t> step_ns_{0};                  // when a step last began
