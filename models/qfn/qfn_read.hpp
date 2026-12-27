@@ -52,6 +52,8 @@ public:
     bool landed() const { return !busy_ || done_.load(std::memory_order_acquire); }
     Status finish();
     bool reading() const { return busy_; }
+    // The last window's last-layer rows of a seat (StepPipe::residuals), for on_rows after window().
+    std::function<const float*(int seat)> window_rows;
     bool loan_out() const { return lent_; }            // experts' slots hold a read's buffers: the tier keeps still
     int64_t lent_from(size_t stage) const {            // the first slot of that stage's cache a read has out; -1: none
         if (!lent_ || stage >= prompt.pf_parts.size()) return -1;

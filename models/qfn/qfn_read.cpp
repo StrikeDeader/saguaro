@@ -238,6 +238,10 @@ Status ReadPath::end(bool ok, std::string err) {
         const bool last = at + w == n && ctx_->logits != nullptr;
         float* dst = last ? const_cast<float*>(ctx_->logits->rows) : nullptr;
         ok = window(seat_, chunk_.data() + at, w, row_.pos + at, dst, last && ctx_->logits->where != sample::Where::kHost, err);
+        if (ok && on_rows && window_rows) {
+            const int32_t next = at + w < n ? chunk_[(size_t) (at + w)] : -1;
+            ok = on_rows(seat_, row_, window_rows(seat_.seat), chunk_.subspan((size_t) at, (size_t) w), row_.pos + at, next, row_.pos + n + ahead_, nullptr, err);
+        }
         if (!ok) break;
         stand(seat_, row_.pos + at + w, chunk_.subspan((size_t) at, (size_t) w));
         at += w;

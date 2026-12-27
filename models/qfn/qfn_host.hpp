@@ -61,6 +61,7 @@ public:
     virtual Status read_begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) { return read(row, chunk, ctx); }
     virtual bool read_landed() { return true; }
     virtual Status read_finish() { return {}; }
+    virtual spec::ModelDrafter* drafter() { return nullptr; }
     virtual void set_stop_flag(const std::atomic<bool>* flag) { (void) flag; }
 };
 

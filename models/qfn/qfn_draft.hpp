@@ -21,6 +21,7 @@
 #include <string>
 
 namespace strata::prefill { class Prefill; }
+namespace strata::core { struct QsaState; }
 
 namespace saguaro::model::qfn {
 
@@ -51,6 +52,9 @@ public:
 
     // The store is about to move, park or save a conversation's parts: nothing of the drafter writes them any more.
     bool idle(std::string& err);
+
+    // The row's drafter K/V for a move of its cells (YaRN); null: `row` came without it.
+    const strata::core::QsaState* kv(int seat, const SeqView& row, std::string& err);
 
     uint64_t bytes() const;   // what init() took on the card
 
