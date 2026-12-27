@@ -63,9 +63,18 @@ bool ReadPath::init(std::string& err) {
     strata::kernels::PleTable::set_gather_piece(gp != nullptr ? (size_t) std::max(0, std::atoi(gp)) : 512);
     if (!prompt.sp.reserve_uploads(prompt.sp.chunk()))
         std::fprintf(stderr, "[host] QFN: the prompt path's pinned upload slots could not be reserved (they grow at first use)\n");
+    auto num = [](const char* k, int64_t d) { const char* v = std::getenv(k); return v != nullptr ? std::max(0ll, std::atoll(v)) : d; };
+    yield_chunk_ = num("SAGUARO_READ_YIELD", 0) != 0 ? num("SAGUARO_READ_YIELD_CHUNK", 2048) : 0;
     std::fprintf(stderr, "[host] QFN: prompts are read in chunks of up to %lld tokens%s%s\n", (long long) prompt.sp.chunk(),
                  serial_ != nullptr ? ", the answers waiting for each read: " : ", beside the answers", serial_ != nullptr ? serial_ : "");
     return true;
+}
+
+// generate.cpp's piece: SAGUARO_READ_YIELD_CHUNK at most, beside answers beside_chunk's (512 tokens, about a second).
+int64_t ReadPath::turn_chunk() const {
+    if (yield_chunk_ <= 0) return prompt.sp.chunk();
+    const int64_t c = std::min(prompt.sp.chunk(), yield_chunk_);
+    return share_ >= 0 ? strata::program::beside_chunk(c, 0.0) : c;
 }
 
 // A layer split overlaps the chunks of one run over its stages: several at once (SAGUARO_BATCH_YIELD_CHUNKS' 8).
@@ -169,11 +178,14 @@ bool ReadPath::run(std::string& err) {
     const int64_t at = row_.pos, n = pipe_n_, end = at + (int64_t) chunk_.size() + ahead_;
     std::vector<int64_t> ids(chunk_.begin(), chunk_.begin() + n);
     // --prefill-pipe on a split: the chunk is planned once, on the whole read, and every part of it takes that one
-    if (plan_conv_ != row_.conv || plan_end_ != end || at < plan_from_ || plan_chunk_ <= 0) {
+    const int64_t cap = turn_chunk();
+    if (cap != plan_cap_ || plan_conv_ != row_.conv || plan_end_ != end || at < plan_from_ || plan_chunk_ <= 0) {
         plan_conv_ = row_.conv;
         plan_end_ = end;
         plan_from_ = at;
+        plan_cap_ = cap;
         plan_chunk_ = sp.plan_chunk(end - at, at);
+        if (cap < sp.chunk()) plan_chunk_ = plan_chunk_ > 0 ? std::min(plan_chunk_, cap) : cap;
         if (plan_chunk_ > 0 && plan_chunk_ < std::min(end - at, sp.chunk()))
             strata::prefill::Prefill::log_plan(end - at, plan_chunk_, sp.stage_count());
     }
@@ -416,7 +428,11 @@ void ReadPath::run_shared() {
     const size_t n_st = shared_.front().seat.stages.size();
     int rows = 0;
     for (const Shared& s : shared_) rows += s.pipe_n > 0 ? 1 : 0;
-    const int64_t piece = std::max<int64_t>(256, sp.batch_budget() / std::max(1, rows)), fast = strata::prefill::Prefill::batch_fast().tokens;
+    const strata::prefill::Prefill::BatchFast bf = strata::prefill::Prefill::batch_fast();
+    const int64_t fast = bf.tokens;
+    auto urgent = [&](const Shared& s) { return fast > 0 && s.pipe_n > 0 && s.pipe_n + s.ahead <= fast; };
+    const bool any_urgent = std::any_of(shared_.begin(), shared_.end(), urgent);
+    const int64_t piece = std::min(std::max<int64_t>(256, sp.batch_budget() / std::max(1, rows)), turn_chunk());
     auto halt = [&] {
         const std::atomic<bool>* y = shared_.front().part->ctx->yield;
         return halted() || (y != nullptr && y->load(std::memory_order_acquire));
@@ -429,11 +445,11 @@ void ReadPath::run_shared() {
         for (Shared& s : shared_) {
             last = last || s.failed.load();
             if (s.fed >= s.pipe_n || sp.jobs_queued_for(s.seat.stages[0]) > 0) continue;
-            const int64_t a = s.fed, z = std::min(s.pipe_n, a + piece);
+            const int64_t a = s.fed, z = std::min(s.pipe_n, a + (any_urgent && !urgent(s) ? std::min(piece, std::max<int64_t>(1, bf.share)) : piece));
             auto j = std::make_shared<strata::prefill::PromptJob>();
             j->tokens.assign(s.part->chunk.begin() + a, s.part->chunk.begin() + z);
             j->pos0 = s.part->row.pos + a;
-            j->urgent = fast > 0 && s.pipe_n + s.ahead <= fast;
+            j->urgent = urgent(s);
             j->sessions.assign(s.seat.stages.begin(), s.seat.stages.end());
             j->should_stop = [&s] { return s.failed.load(); };
             j->on_chunk = [this, &s, n_st](const float* R, int64_t T, int64_t p0, std::string& e) {
