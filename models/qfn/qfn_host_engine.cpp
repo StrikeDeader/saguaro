@@ -39,6 +39,7 @@ namespace {
 class Engine final : public HostEngine {
 public:
     bool load(const std::vector<std::string>& args, int chats, std::string& err) override {
+        const strata::core::OnDevice on_main(main_);
         args_ = args;   // the load may keep pointers into argv
         for (std::string& a : args_) argv_.push_back(a.data());
         argv_.push_back(nullptr);
@@ -111,6 +112,7 @@ public:
     }
 
     bool bind_state(std::span<const StatePart> parts, int seats, std::string& err) override {
+        const strata::core::OnDevice on_main(main_);
         LoadState& st = engine_.state();
         std::vector<StateStage> stages;
         const int64_t first_end = st.stages.empty() ? st.g->n_layers : st.split_at[0];
@@ -153,13 +155,14 @@ public:
     }
 
     int lanes() const override { return pipe_.lanes(); }
-    bool reserve(const StepShape& largest, std::string& err) override { return pipe_.reserve(largest, err); }
-    bool begin(int lane, const Step& step, StepOut& out, std::string& err) override { return pipe_.begin(lane, step, out, err); }
-    bool landed(int lane) override { return pipe_.landed(lane); }
-    bool finish(int lane, std::string& err) override { return pipe_.finish(lane, err); }
-    bool keep(int lane, std::span<const int> cells, std::string& err) override { return pipe_.keep(lane, cells, err); }
-    bool settle(uint64_t conv, std::string& err) override { return pipe_.settle(conv, err) && (!drafts_ || drafts_->idle(err)); }
+    bool reserve(const StepShape& largest, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.reserve(largest, err); }
+    bool begin(int lane, const Step& step, StepOut& out, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.begin(lane, step, out, err); }
+    bool landed(int lane) override { const strata::core::OnDevice on_main(main_); return pipe_.landed(lane); }
+    bool finish(int lane, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.finish(lane, err); }
+    bool keep(int lane, std::span<const int> cells, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.keep(lane, cells, err); }
+    bool settle(uint64_t conv, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.settle(conv, err) && (!drafts_ || drafts_->idle(err)); }
     bool row_window(const RowState& row, const int32_t* tokens, int n, int64_t pos, float* dst, bool on_device, std::string& err) override {
+        const strata::core::OnDevice on_main(main_);
         return pipe_.row_window(row, tokens, n, pos, dst, on_device, err);
     }
     // Every window under way on every stage has landed; the lanes keep their results.  (A failed one is its step's to tell.)
@@ -172,17 +175,20 @@ public:
     int64_t read_chunk() const override { return read_ ? read_->chunk() : 0; }
     bool reads_beside() const override { return read_ && read_->beside(); }
     Status read(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override {
+        const strata::core::OnDevice on_main(main_);
         return read_ ? read_->read(row, chunk, ctx) : Status::fail("qfn: prefill: not bound");
     }
     Status read_begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) override {
+        const strata::core::OnDevice on_main(main_);
         if (!read_) return Status::fail("qfn: prefill: not bound");
         read_beside(true);
         const Status s = read_->begin(row, chunk, ctx);
         if (!s.ok) read_beside(false);
         return s;
     }
-    bool read_landed() override { return !read_ || read_->landed(); }
+    bool read_landed() override { const strata::core::OnDevice on_main(main_); return !read_ || read_->landed(); }
     Status read_finish() override {
+        const strata::core::OnDevice on_main(main_);
         if (!read_) return {};
         const Status s = read_->finish();
         read_beside(false);
@@ -194,6 +200,7 @@ public:
     }
 
     bool hold(const SeqView& row, int64_t end, int64_t total, RowState& out, std::string& err) override {
+        const strata::core::OnDevice on_main(main_);
         if (!seats_.bind(row, out, err)) return false;
         LoadState& st = engine_.state();
         if (total > 0) seats_.drop_pictures(out, row.pos);
@@ -243,6 +250,7 @@ public:
     }
 
     bool pictures(const RowState& row, std::span<const PictureRows> pics, int64_t reach, const float* const*& rows, std::string& err) override {
+        const strata::core::OnDevice on_main(main_);
         LoadState& st = engine_.state();
         rows = nullptr;
         if (reach <= 0) return table_to(table_reach_, nullptr, err);
@@ -271,11 +279,12 @@ public:
     spec::ModelDrafter* drafter() override { return drafts_.get(); }
 
     void expert_plan(const ExpertPlan& p) override { expert_plan_ = p; }
-    uint64_t give_way(int dev, uint64_t bytes) override { return experts_ && still() ? experts_->give_way(dev, bytes) : 0; }
-    uint64_t take_back(int dev, uint64_t bytes) override { return experts_ && still() ? experts_->take_back(dev, bytes) : 0; }
-    uint64_t give_ram(uint64_t bytes) override { return experts_ && still() ? experts_->give_ram(bytes) : 0; }
+    uint64_t give_way(int dev, uint64_t bytes) override { const strata::core::OnDevice on_main(main_); return experts_ && still() ? experts_->give_way(dev, bytes) : 0; }
+    uint64_t take_back(int dev, uint64_t bytes) override { const strata::core::OnDevice on_main(main_); return experts_ && still() ? experts_->take_back(dev, bytes) : 0; }
+    uint64_t give_ram(uint64_t bytes) override { const strata::core::OnDevice on_main(main_); return experts_ && still() ? experts_->give_ram(bytes) : 0; }
     int64_t expert_ram_held() const override { return experts_ ? experts_->ram_held() : -1; }
     void quiet() override {
+        const strata::core::OnDevice on_main(main_);
         if (experts_) experts_->quiet();
     }
 
@@ -287,6 +296,7 @@ public:
     int max_window() const override { return kWindowRows; }
 
     ~Engine() override {
+        (void) cudaSetDevice(main_);   // (the parts below go with it current)
         if (tier_) tier_->save_profile("exit");
     }
 
@@ -504,6 +514,7 @@ private:
     std::unique_ptr<ReadPath> read_;   // after what its hooks use
     const std::atomic<bool>* stop_ = nullptr;
     std::string draft_err_;            // set: the drafter failed, its rows are kept no more
+    int main_ = 0;                     // the engine's first card: current in every call, whatever the host left
     int64_t vocab_ = 0;
 };
 
