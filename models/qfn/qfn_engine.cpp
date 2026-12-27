@@ -415,6 +415,19 @@ namespace saguaro::model::qfn {
 
 
 namespace {
+
+// The model host's drafters (qfn_draft.hpp): a seat's draft logits, its copy of a window's rows, its ring of the draft
+// layer's K/V when the conversations' copies stay in host RAM, its graphs.
+uint64_t host_seats_bytes(const strata::core::ModelGeometry& g, const strata::config::Options& o, int seats, int64_t n_vocab) {
+    if (seats <= 0 || o.mtp.empty()) return 0;
+    const uint64_t rows = strata::kernels::kVerifyMaxT;
+    uint64_t one = rows * (uint64_t) n_vocab * 4 + rows * (uint64_t) (g.hc * g.n_embd) * 4 + (24ull << 20);
+    if (o.kv_resident > 0) {
+        const uint64_t cell = 2ull * (uint64_t) g.n_head_kv * (uint64_t) (g.head_dim + g.head_dim / 64 * 2);
+        one += (uint64_t) (o.mtp_window > 0 ? std::min<int64_t>(o.mtp_window, o.max_context) : o.max_context) * cell;
+    }
+    return one * (uint64_t) seats;
+}
 // A flag with no value in a host build (SAGUARO_QFN_HOST_ENGINE): thrown by load_args_impl's next() and caught
 // by load_args(), which gives 2 to its caller - the standalone next() ends the process with 2 at the same line.
 struct MissingValue {};
@@ -1772,6 +1785,11 @@ int QfnEngine::load_args_impl(int argc, char** argv) {
     if (o.mmap_experts && !o.shared_expert_arena.empty()) {
         std::fprintf(stderr, "saguaro generate: --shared-expert-arena backs the resident arena and cannot be used with --mmap-experts\n");
         return 2;
+    }
+    if (state_.shared_experts && (o.mmap_experts || o.resident_budget > 0)) {   // the shared store does what these ask for
+        state_.shared_ram_budget = o.resident_budget;
+        o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = false;
+        o.resident_budget = 0;
     }
     if (o.resident_cpu_experts && (!o.mmap_experts || o.expert_profile.empty())) {
         std::fprintf(stderr, "saguaro generate: --resident-cpu-experts requires --mmap-experts and a static --expert-profile\n");
@@ -4030,7 +4048,7 @@ int QfnEngine::load_sessions() {
                                      "every expert in RAM, no --batch, --vram-elastic or --peer-device)\n");
             const char* iv = std::getenv("SAGUARO_KV_GROW_INIT");
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
-            strata::core::ExpertCache::set_vmm(on);
+            strata::core::ExpertCache::set_vmm(on || (state_.host_vmm && strata::core::vmm_available()));   // (the host's cache gives chunks to the chats)
         }
         strata::core::qsa_set_host_elastic_main(o.serve);   // SAGUARO_KV_HOST_ELASTIC: the solo session and the stages' too
         // P124e (round 4, manager card test): and the VRAM half of the same rule (SAGUARO_KV_VRAM_ELASTIC, on unless
@@ -4720,6 +4738,7 @@ int QfnEngine::load_sessions() {
         const int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyMaxT
                                                   : std::min(o.spec, strata::kernels::kVerifyMaxT);
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
+        if (state_.host_seats > 0) mtp.set_no_kv(true);   // (every seat's drafter brings its conversation's K/V)
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "saguaro generate: %s%s\n", err.c_str(), vram_free_note().c_str()); return 1; }
         mtp.set_ple_session(&ss);
         if (mtp.kv_state().host_elastic >= 0)   // SAGUARO_KV_HOST_ELASTIC: the solo drafter's copy follows its session
@@ -6200,6 +6219,7 @@ int QfnEngine::load_tiers() {
                            ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab)
                            : (mtp_first && last_st->head.loaded()) ? (int64_t) mtp.bind_bytes(last_st->head.row_bytes(), n_vocab) : 0;
     // (with a layer split the slot drafters bind on the last stage, whose cache is sized from what is free there)
+    if (stages.empty()) mtp_bind += (int64_t) host_seats_bytes(g, o, state_.host_seats, n_vocab);
     if (stages.empty())
         for (const auto& d : slot_mtp)
             mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
@@ -6921,6 +6941,7 @@ int QfnEngine::load_graphs() {
             for (const auto& d : slot_mtp)
                 late += (int64_t) d->bind_bytes(st.head.row_bytes(), n_vocab) +
                         (int64_t) o.spec * g.hc * g.n_embd * (int64_t) sizeof(float);
+            late += (int64_t) host_seats_bytes(g, o, state_.host_seats, n_vocab);
             room = std::max<int64_t>(room - late, 0);
             std::fprintf(stderr, "saguaro generate: layer split, CUDA%d: %lld MiB kept for the drafter's head and logits "
                                  "(bound after the cache)\n", st.dev, (long long) (late >> 20));

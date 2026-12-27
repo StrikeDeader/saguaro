@@ -345,6 +345,9 @@ void AdaptTier::apply_pending(bool wait) {
         drive.d.res_dirty = true;
     }
     pending.clear();
+    if (swapped)
+        for (const Move& m : moves) swapped(m.layer, m.in, m.out);
+    moves.clear();
     pending_age = 0;
     agate.active.store(false, std::memory_order_release);   // 0.1.43: the copies have landed (SAGUARO_ADAPT_OVERLAP)
     aflipped = false;
@@ -491,6 +494,9 @@ bool AdaptTier::adapt() {
     };
     if (!resident_stage_swaps(src, host_res, g.n_expert, swaps, home_of)) return false;
     adapt_nswaps += (int64_t) swaps.size();   // (read after the thread's join)
+    moves.clear();
+    if (swapped)
+        for (const Swap& s : swaps) moves.push_back({s.layer, s.in, s.out});
     if (pin_blobs_on()) {   // lock the batch's source pages (a file-backed arena on AMD; see pin_blobs)
         std::vector<std::pair<uintptr_t, uintptr_t>> spans;
         for (const Swap& s : swaps)

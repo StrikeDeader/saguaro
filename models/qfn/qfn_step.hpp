@@ -31,6 +31,7 @@ public:
         // the engine's hold() and stand(): a row bound with its RoPE level settled for `total` cells; moved on
         std::function<bool(const SeqView&, int64_t total, RowState&, std::string&)> hold;
         std::function<void(const RowState&, int64_t pos, std::span<const int32_t> tail)> stand;
+        std::function<void(const SeqView&, RowState&)> turbo;   // the row's Turbo onto its sessions (null: every step is exact)
         Drive* drive = nullptr;
         SplitDrive* split = nullptr;                   // null: one stage
         StageServing* serving = nullptr;               // its threads serve the windows' doorbells (null, empty: this one)

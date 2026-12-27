@@ -47,7 +47,6 @@ QfnModel::QfnModel(const saguaro::model::ModelConfig& cfg) : p_(std::make_unique
 QfnModel::~QfnModel() = default;
 
 Status QfnModel::bind(const saguaro::model::Model::BindInput& in) {
-    (void) in;   // (the engine sizes its own memory: the plan's per-card shares need a placement, Unit 5)
     Impl& m = *p_;
     if (!m.geom_ok) return Status::fail(m.geom_err);
     if (!host_switch_on())
@@ -105,6 +104,11 @@ Status QfnModel::bind(const saguaro::model::Model::BindInput& in) {
                    !m.cfg.mmproj.empty()))
         return Status::fail("qfn: " + err);
     std::unique_ptr<HostEngine> e = host_engine()();
+    ExpertPlan plan;
+    plan.book = in.ram;
+    plan.ram_bytes = m.cfg.expert_ram_bytes;
+    plan.cache_slots = m.cfg.cache_slots;
+    e->expert_plan(plan);
     if (!e->load(args, chats, err)) return Status::fail("qfn: " + err);
     if (e->vocab() != m.spec.info.vocab)
         return Status::fail("qfn: the engine's vocabulary is " + std::to_string(e->vocab()) + ", the pack's " +
@@ -179,6 +183,13 @@ void QfnModel::set_stop_flag(const std::atomic<bool>* flag) {
 }
 
 saguaro::model::spec::ModelDrafter* QfnModel::drafter() { return p_->engine ? p_->engine->drafter() : nullptr; }
+uint64_t QfnModel::give_way(int dev, uint64_t bytes) { return p_->engine ? p_->engine->give_way(dev, bytes) : 0; }
+uint64_t QfnModel::take_back(int dev, uint64_t bytes) { return p_->engine ? p_->engine->take_back(dev, bytes) : 0; }
+uint64_t QfnModel::give_ram(uint64_t bytes) { return p_->engine ? p_->engine->give_ram(bytes) : 0; }
+int64_t QfnModel::expert_ram_held() const { return p_->engine ? p_->engine->expert_ram_held() : -1; }
+void QfnModel::quiet() {
+    if (p_->engine) p_->engine->quiet();
+}
 vision::Tower* QfnModel::tower() { return p_->tower.get(); }
 
 const Geometry& QfnModel::geometry() const { return p_->geometry; }
