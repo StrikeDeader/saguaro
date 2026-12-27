@@ -69,6 +69,13 @@ public:
     }
     // At a quiet moment: all of them.
     void let_go() { give(0, true); }
+    // Under steady work no quiet moment comes: more than `most` bytes kept land it.
+    void bound(size_t most) {
+        size_t n = 0;
+        for (const Kept& k : kept_) n += k.bytes;
+        for (const auto& [p, r] : ranges_) n += r.gone ? r.had * (size_t) r.runs : 0;
+        if (n > most && (!busy() || (land && land()))) let_go();
+    }
 
     bool copy(void* dst, int dd, const void* src, int sd, size_t n) override { return m_.copy(dst, dd, src, sd, n); }
     bool zero(void* p, int dev, size_t n) override { return m_.zero(p, dev, n); }

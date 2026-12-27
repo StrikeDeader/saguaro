@@ -2016,9 +2016,16 @@ void quiet_memory_case(bool device) {
         void* b = q.alloc(0, 2048);
         CHECK(b != nullptr && g->frees == 1);
         q.release(b, 0);
+        q.bound(4096);
+        CHECK(g->frees == 1 && q.holds(0, 2048));
+        g->cap = SIZE_MAX;
+        q.release(q.alloc(0, 4096), 0);
+        q.bound(4096);   // (more than that is kept: it lands and goes back)
+        CHECK(g->frees == 3 && !q.holds(0, 4096) && g->card == 0);
+        q.release(q.alloc(0, 2048), 0);
         busy = false;
         q.let_go();
-        CHECK(g->frees == 2 && g->card == 0);
+        CHECK(g->frees == 4 && g->card == 0);
     }
 }
 

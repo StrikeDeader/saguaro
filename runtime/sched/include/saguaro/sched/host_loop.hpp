@@ -66,6 +66,7 @@ struct HostConfig {
     double beside_ms = 1000;
     double read_starve_s = 20;   // beside decoding rows the read with the least left goes first, one that got no call for this long before it (QFN's)
     int64_t read_alone_over = 2048;   // while nothing decodes, a read with more than this left goes alone (Model::reads_yield)
+    size_t keep_freed = (size_t) 1 << 30;   // so much memory chats gave up is kept beside steps before they land for it (quiet_memory.hpp)
     int head_dev = 0;        // the device the logits window lives on (the head's; -1: host)
     int vision_dev = -1;     // the card a picture is encoded on: the one the plan books the loan on (-1: none)
     double age_step_s = 60;  // ARCH 7's admission aging: +1 rank a step, at most +3, at most 9

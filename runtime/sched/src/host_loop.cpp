@@ -362,6 +362,7 @@ bool HostLoop::step() {
     if (!window_) return false;   // (not ready: the load failed - host_main says so and ends)
     const auto t0 = Clock::now();
     if (under_way_.empty() && reading_.empty()) store_.memory().let_go();
+    else store_.memory().bound(cfg_.keep_freed);
     drain();
     // the session folder beside the model: finished files taken over, card bytes to the writer (little while rows run)
     bool worked = store_.service(any_row() ? (size_t) 16 << 20 : (size_t) 128 << 20);
