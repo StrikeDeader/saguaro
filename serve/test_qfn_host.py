@@ -154,7 +154,7 @@ class QfnHost(unittest.TestCase):
 
     def test_settings_only_the_old_loop_reads_are_named(self):
         out, _ = self.convert(config(env={"SAGUARO_SLOT_SOLO": "1", "SAGUARO_WATCHDOG_S": "60", "SAGUARO_SLOT_ADMIT": "1"}))
-        self.assertEqual(out["host_ignored"], ["SAGUARO_SLOT_SOLO", "SAGUARO_WATCHDOG_S"])
+        self.assertEqual(out["host_ignored"], ["SAGUARO_SLOT_SOLO"])
         # every name saguaro-qfn's loop alone reads is on the list, or the host has its own way or its own option for it
         root = Path(__file__).resolve().parents[1]
         lit = re.compile(r'getenv\("(SAGUARO_[A-Z0-9_]+)"\)')
