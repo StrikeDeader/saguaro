@@ -6655,7 +6655,9 @@ bool Model::encode_image(const uint8_t* rgb, int width, int height, std::vector<
         }
         CK(cudaStreamSynchronize(g0.s));
         if (!rerr.empty()) {
-            err = "ling vision: " + rerr + " - the slot stays free; the next request reads the expert again";
+            // (the encode's own error, when there is one, stays first: both are said)
+            err = (ok || err.empty() ? std::string() : err + "; ") + "ling vision: " + rerr +
+                  " - the slot stays free; the next request reads the expert again";
             return false;
         }
     }
