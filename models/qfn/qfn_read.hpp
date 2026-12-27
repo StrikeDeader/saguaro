@@ -24,7 +24,7 @@ public:
     ReadPath& operator=(const ReadPath&) = delete;
 
     // ---- what the engine gives before init(); the first four are required
-    std::function<bool(const SeqView&, int64_t total, RowState&, std::string&)> hold;           // HostEngine::hold
+    std::function<bool(const SeqView&, int64_t end, int64_t total, RowState&, std::string&)> hold;   // HostEngine::hold
     std::function<void(const RowState&, int64_t pos, std::span<const int32_t> tail)> stand;     // HostEngine::stand
     std::function<void(const RowState&, bool)> busy;                                            // StateBinding::busy
     // Tokens of one conversation through the decode windows (at most `max_window` a call), all kept; the last row's logits
@@ -34,12 +34,13 @@ public:
     std::function<bool(std::string&)> land_steps;      // every step under way has landed: before experts' slots are lent
     std::function<bool(std::string&)> quiet_experts;   // the adaptive tier moves nothing any more (TierLoop::quiesce)
     std::function<void()> res_upload;                  // the residency tables to every card (AdaptTier::res_upload)
-    // The drafter's K/V from a chunk's last residual rows, on the last stage's card: rows, the chunk's tokens, its position,
-    // the token after it (-1: not known yet).
-    std::function<bool(const RowState&, const float* rows, std::span<const int32_t>, int64_t pos, int32_t next, std::string&)> on_rows;
+    // The drafter's K/V from a chunk's last residual rows, on the last stage's card (SeatDrafts::prompt_rows): rows, the
+    // chunk's tokens, its position, the token after it (-1: not known yet), the prompt's length, the last stage's path.
+    std::function<bool(const RowState&, const SeqView&, const float* rows, std::span<const int32_t>, int64_t pos, int32_t next,
+                       int64_t total, strata::prefill::Prefill*, std::string&)> on_rows;
     // A read's pictures: the positions' table and the embedding rows by absolute position (null: text); called with an
     // empty span to put the table back.
-    std::function<bool(std::span<const PictureRows>, int64_t reach, const float* const*& rows, std::string&)> pictures;
+    std::function<bool(const RowState&, std::span<const PictureRows>, int64_t reach, const float* const*& rows, std::string&)> pictures;
     const std::atomic<bool>* stop = nullptr;
 
     bool init(std::string& err);                       // PromptPath::setup() and the reads' own buffers
@@ -51,6 +52,12 @@ public:
     bool landed() const { return !busy_ || done_.load(std::memory_order_acquire); }
     Status finish();
     bool reading() const { return busy_; }
+    bool loan_out() const { return lent_; }            // experts' slots hold a read's buffers: the tier keeps still
+    int64_t lent_from(size_t stage) const {            // the first slot of that stage's cache a read has out; -1: none
+        if (!lent_ || stage >= prompt.pf_parts.size()) return -1;
+        const PromptPath::PfPart& p = prompt.pf_parts[stage];
+        return p.lent_chunk > 0 ? p.first_now : -1;
+    }
 
     // Around every decode step: a read stands back while steps are wanted, and a loan nobody reads on goes back.
     void step_begins();

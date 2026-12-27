@@ -349,6 +349,9 @@ struct Options {
     bool split_skip_if_fits = false;
     /// Plan v0.3 P8: stay resident and take requests on stdin (see the --serve block in main).
     bool serve = false;
+    /// --model-host N: the load of --serve for the model host's N conversations (their states are the host's: no batch
+    /// slots here, and stdout is the host's)
+    int model_host = 0;
     /// bl33 --repeatable (SAGUARO_REPEATABLE=1, the config's "repeatable": true): the opt-in TESTING mode that pins the
     /// knobs a greedy answer would otherwise depend on (batch shape, machine state, run-to-run timing), so the same prompt
     /// gives the same tokens on every start.  Production is unchanged (off unless asked).  apply_repeatable() below sets the

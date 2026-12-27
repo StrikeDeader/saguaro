@@ -112,7 +112,7 @@ Status QfnModel::bind(const saguaro::model::Model::BindInput& in) {
     const uint64_t state = *std::max_element(part.begin(), part.end());
     std::vector<std::string> args;
     std::string err;
-    if (!host_args(text.str(), m.cfg.pack, ctx, state, cuts, args, err)) return Status::fail("qfn: " + err);
+    if (!host_args(text.str(), m.cfg.pack, ctx, state, cuts, args, err, std::max(1, m.cfg.parallel), m.cfg.kv_window)) return Status::fail("qfn: " + err);
     std::unique_ptr<HostEngine> e = host_engine()();
     if (!e->load(args, err)) return Status::fail("qfn: " + err);
     if (e->vocab() != m.spec.info.vocab)
@@ -125,32 +125,25 @@ Status QfnModel::bind(const saguaro::model::Model::BindInput& in) {
                          "(dense weights %.2f GiB, experts %.2f GiB; prompts read %d tokens a window; no draft, no saved "
                          "conversations)\n",
                  cuts.size() + 1, (long long) ctx, (double) must / 1073741824.0, (double) experts / 1073741824.0, e->max_window());
+    e->set_stop_flag(m.stop);
     m.engine = std::move(e);
     m.pos = -1;
     return {};
 }
 
-// A short prompt through the decode windows; the prompt pipe is Unit 2.
 Status QfnModel::prefill(const saguaro::model::SeqView& row, std::span<const int32_t> chunk, saguaro::model::ReadCtx& ctx) {
-    Impl& m = *p_;
-    if (!m.engine) return Status::fail("qfn: prefill: not bound");
-    if (!ctx.pictures.empty()) return Status::fail("qfn: pictures are not served on the model host yet");
-    if (chunk.empty()) return Status::fail("qfn: prefill: an empty chunk");
-    if (Status s = m.hold(row); !s.ok) return s;
-    const size_t w = (size_t) std::max(1, m.engine->max_window());
-    size_t n = 0;
-    for (size_t at = 0; at < chunk.size(); at += n) {
-        if (at > 0 && m.stop != nullptr && m.stop->load()) {
-            Status s;
-            s.stopped = true;
-            s.done = (int64_t) at;
-            return s;
-        }
-        n = std::min(w, chunk.size() - at);
-        if (Status s = m.run(chunk.data() + at, (int) n); !s.ok) return s;
-    }
-    return ctx.logits != nullptr ? m.write_logits((int) n - 1, *ctx.logits) : Status{};
+    return p_->engine ? p_->engine->read(row, chunk, ctx) : Status::fail("qfn: prefill: not bound");
 }
+
+int QfnModel::read_chunk() const { return p_->engine ? (int) p_->engine->read_chunk() : 0; }
+bool QfnModel::reads_beside() const { return p_->engine && p_->engine->reads_beside(); }
+
+Status QfnModel::read_begin(const saguaro::model::SeqView& row, std::span<const int32_t> chunk, saguaro::model::ReadCtx& ctx) {
+    return p_->engine ? p_->engine->read_begin(row, chunk, ctx) : Status::fail("qfn: prefill: not bound");
+}
+
+bool QfnModel::read_landed() { return !p_->engine || p_->engine->read_landed(); }
+Status QfnModel::read_finish() { return p_->engine ? p_->engine->read_finish() : Status{}; }
 
 Status QfnModel::decode(const saguaro::model::Step& step, saguaro::model::StepOut& out) {
     Impl& m = *p_;
@@ -163,7 +156,10 @@ Status QfnModel::decode(const saguaro::model::Step& step, saguaro::model::StepOu
     return m.write_logits(0, out.logits);
 }
 
-void QfnModel::set_stop_flag(const std::atomic<bool>* flag) { p_->stop = flag; }
+void QfnModel::set_stop_flag(const std::atomic<bool>* flag) {
+    p_->stop = flag;
+    if (p_->engine) p_->engine->set_stop_flag(flag);
+}
 
 const Geometry& QfnModel::geometry() const { return p_->geometry; }
 

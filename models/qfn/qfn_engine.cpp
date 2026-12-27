@@ -944,6 +944,7 @@ int QfnEngine::load_args_impl(int argc, char** argv) {
         else if (a == "--split-skip-if-fits") o.split_skip_if_fits = true;
         else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
         else if (a == "--serve") o.serve = true;
+        else if (a == "--model-host") o.serve = true, o.model_host = std::max(1, std::atoi(next("--model-host")));
         else if (a == "--settings-file") o.settings_file = next("--settings-file");
         else if (a == "--plan") o.plan_only = true;   // p3-plan-at-load (CTX-8): print the plan, no weights
         else if (a == "--json") o.plan_json = true;   // p3-plan-at-load: --plan's machine-readable form
@@ -1324,7 +1325,7 @@ int QfnEngine::load_args_impl(int argc, char** argv) {
             }
         }
         if (o.max_context == 4096 && cfg_ctx > 0) o.max_context = cfg_ctx;   // (4096: the struct's default)
-        if (o.batch == 0 && cfg_batch > 0) o.batch = (int) cfg_batch;
+        if (o.batch == 0 && cfg_batch > 0 && o.model_host == 0) o.batch = (int) cfg_batch;
         if (o.native_preset.empty() && !cfg_native.empty()) {
             o.native_preset = cfg_native;
         }
@@ -1484,7 +1485,7 @@ int QfnEngine::load_args_impl(int argc, char** argv) {
     // PLAN-p1-stdout-swap: serve's first act - the protocol fd is the real stdout's dup, and fd 1 goes to stderr,
     // so a stray printf from here on (or from linked code) cannot corrupt a line the server reads.  (--version and
     // --families above return before this: they print to fd 1 as they always did - the writer's pre-init fallback.)
-    if (o.serve) strata::platform::protocol_init();
+    if (o.serve && o.model_host == 0) strata::platform::protocol_init();
     // Qwen4-35B-A3B: the MTP drafter is its own block (--mtp <GGUF>, or tools/mtp_from_gguf.py's folder).  DFlash2 is
     // Flash-Next's by default; SAGUARO_DF2_QWEN4=1 opts the Qwen4 block drafter in (RadixArk's pack, the block-input taps,
     // the causal block mask - DESIGN-qwen4-dflash2.md), under the same gates the Flash-Next path uses.  A build without
@@ -4276,7 +4277,7 @@ int QfnEngine::load_sessions() {
     // PLAN-solo-loop-removal step 4: the solo decode loop is gone - --serve answers in batch slots.  A serve run
     // without slots (no --batch, or a --batch the gate turned off) has no way to answer a request: say so here
     // rather than answer nothing.  (The server passes --batch 1 by default; a one-shot generate needs no slots.)
-    if (o.serve && o.batch == 0) {
+    if (o.serve && o.batch == 0 && o.model_host == 0) {
         std::fprintf(stderr, "saguaro generate: --serve needs --batch 1 or more: the main context's solo decode loop "
                              "is gone; every request decodes in a batch slot (the server passes --batch 1 by default)\n");
         return 2;
