@@ -17375,7 +17375,7 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
         ctx = choose_context(a, prev_ctx, contexts, rec, cap_to_contexts=True)
         fit = GLIMMERF.metal_fit(ws, ctx, par, pack_name)
         ok(f"On a Mac with 32 GB (M2 Max measured): INT4 Q4_K with its drafter used "
-           f"{GLIMMERF.METAL_MEASURED_USED_GIB} of {GLIMMERF.METAL_MEASURED_WORKING_SET_GIB} GB of GPU memory, "
+           f"{GLIMMERF.METAL_MEASURED_USED_GB} of {GLIMMERF.METAL_MEASURED_WORKING_SET_GB} GB of GPU memory, "
            "writing prose at 28.4 and code at 54.3 tokens/s and reading prompts at 108 tokens/s.")
         if not fit["runs"]:                            # (less GPU memory than the measured need: warn and ask,
             warn(fit["why"] + " - it may be slower, or fail to load, but it is not refused")   # never a refusal)

@@ -461,17 +461,39 @@ class TestAbout(unittest.TestCase):
 
 
 class TestMacFit(unittest.TestCase):
-    """families.glimmer's Metal fit: the measured 17.4 of 17.8 GB at 256K on a 32 GB Mac, and the contexts
-    each Mac's GPU working set (0.85 of its unified memory) backs - a 16 GB Mac fits none, and is warned
-    and asked rather than refused (PLAN-glimmer-setup-mac-142 steps 1-2)."""
+    """families.glimmer's Metal fit: the plan's own figures (tools/glimmer/setup.py's, the single source) in
+    GiB against the Mac's working set, the measured footprint's decimal GB apart from them - the measured 17.4
+    of 17.8 GB at 256K on a 32 GB Mac, and the contexts each Mac's GPU working set (0.85 of its unified
+    memory) backs - a 16 GB Mac fits none, and is warned and asked rather than refused
+    (PLAN-glimmer-setup-mac-142 steps 1-2, PLAN-glimmer-mac-fixes-143 step 1)."""
 
     def test_the_measured_need(self):
         from families import glimmer as G
         self.assertAlmostEqual(G.metal_need_gib(262144), 17.5, places=1)
-        self.assertEqual(G.METAL_MEASURED_USED_GIB, 17.4)
-        self.assertEqual(G.METAL_MEASURED_WORKING_SET_GIB, 17.8)
+        self.assertEqual(G.METAL_MEASURED_USED_GB, 17.4)             # (decimal GB - macOS's footprint's unit)
+        self.assertEqual(G.METAL_MEASURED_WORKING_SET_GB, 17.8)
         self.assertTrue(G.metal_fit(27.2, 262144)["runs"])      # (32 GB: 0.85 * 32)
         self.assertFalse(G.metal_fit(13.6, 32768)["runs"])      # (16 GB: 0.85 * 16, even the smallest context)
+
+    def test_the_need_is_the_plans_figures_not_a_second_table(self):
+        # (PLAN-glimmer-mac-fixes-143 step 1: the need comes from the planner's own numbers - the plan's
+        #  section-3 figures in tools/glimmer/setup.py, the single source.  A figure changed there moves the
+        #  fit here; the family's module keeps no table of its own.)
+        from families import glimmer as G
+        with patch.object(GL, "KV_GIB_PER_M", 8.12):
+            self.assertAlmostEqual(G.metal_need_gib(262144), 18.5387, places=3)
+        with patch.object(GL, "WEIGHTS_GIB", 20.0):
+            self.assertAlmostEqual(G.metal_need_gib(32768), 22.6531, places=3)
+        with patch.object(GL, "LOCAL_RING_MB", 164):
+            self.assertAlmostEqual(G.metal_need_gib(262144), 17.5545, places=3)
+
+    def test_the_fit_keeps_gib_and_gb_apart(self):
+        # (the need and the working set are GiB; the measured footprint's GB is decimal - the fit's line names
+        #  its own unit, GiB, and never calls a GiB figure GB)
+        from families import glimmer as G
+        why = G.metal_fit(27.2, 262144)["why"]
+        self.assertIn("GiB", why)
+        self.assertNotIn(" GB", why)
 
     def test_contexts_by_mac_size(self):
         from families import glimmer as G
