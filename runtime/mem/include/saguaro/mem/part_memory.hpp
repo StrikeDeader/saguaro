@@ -14,9 +14,12 @@
 // inside a step (ARCH 2.4's budget). A region of `dev` -1 is host memory in either seat.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
+#include <vector>
 
 namespace saguaro::mem {
 
@@ -32,6 +35,14 @@ public:
     virtual void release_pinned(void* p) { release(p, -1); }
     // A blocking copy of `bytes` between two regions (either side may be host, -1, or a device).
     virtual bool copy(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes) = 0;
+    // Zeroes a region of alloc()'s, alloc_pinned()'s or a range's: done when it returns.
+    virtual bool zero(void* p, int dev, size_t bytes) {
+        if (dev < 0 || !device_backed()) return std::memset(p, 0, bytes), true;
+        const std::vector<char> none(std::min<size_t>(bytes, (size_t) 4 << 20), 0);
+        for (size_t at = 0; at < bytes; at += none.size())
+            if (!copy(static_cast<char*>(p) + at, dev, none.data(), -1, std::min(none.size(), bytes - at))) return false;
+        return true;
+    }
     // A region that grows where it is: the addresses of `runs` runs, `stride` bytes apart, of which range_fit() backs the
     // first `want` bytes each with memory (zeroed when new; 0: all of it goes back, the addresses stay).  dev -1: host
     // memory pinned as alloc_pinned's.  Null: this seat has none - regions move when they grow.

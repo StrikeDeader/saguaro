@@ -122,7 +122,10 @@ struct Gate final : mem::PartMemory {
         if (p && dev >= 0) card += sizes[p] = bytes, most = std::max(most, card);
         return p;
     }
+    std::function<bool()> waits;   // a graph under way on the card needs this thread: a free here would never return
+    int hangs = 0, frees = 0;
     void release(void* p, int dev) override {
+        if (dev >= 0) ++frees, hangs += waits && waits();
         if (auto it = sizes.find(p); it != sizes.end()) card -= it->second, sizes.erase(it);
         m->release(p, dev);
     }
@@ -177,6 +180,10 @@ struct LanedModel final : sm::Model {
     int begin_calls = 0;
     // a read under way: worked only at its read_finish(), so what it was given has to stand; it lands after `asks` questions
     bool beside = false, reading = false;
+    int lands = 0;
+    bool down = false;   // land(): what is under way needs the host's thread no more
+    bool waits() const { return !down && (!under.empty() || reading); }
+    bool land() override { return ++lands, down = true; }
     int asks = 0, asked = 0, reads = 0, fail_read = -1, steps_beside = 0;
     int64_t longest = 0;
     const sm::SeqView* read_row = nullptr;
@@ -199,13 +206,13 @@ struct LanedModel final : sm::Model {
         size_t in = 0;
         for (ReadPart& p : ps) wrong += busy(p.row.conv), p.st = refused(p.row), in += p.st.ok;
         if (in == 0) return ps[0].st;
-        reading = true, parts = ps, asked = 0, ++shared_reads;
+        reading = true, down = false, parts = ps, asked = 0, ++shared_reads;
         return {};
     }
     sm::Status read_begin(const sm::SeqView& r, std::span<const int32_t> c, sm::ReadCtx& x) override {
         wrong += reading || busy(r.conv) || x.decode_share <= 0;
         if (sm::Status s = refused(r); !s.ok) return s;
-        reading = true, read_row = &r, read_chunk_ = c, read_ctx = &x, asked = 0;
+        reading = true, down = false, read_row = &r, read_chunk_ = c, read_ctx = &x, asked = 0;
         longest = std::max(longest, (int64_t) c.size());
         return {};
     }
@@ -257,7 +264,7 @@ struct LanedModel final : sm::Model {
         Under u{s.rows.data(), s.tokens.data(), s.shape, &o, {}};
         for (const sm::SeqView& r : s.rows) wrong += busy(r.conv) || (reading && parts.empty() && read_row->conv == r.conv), u.convs.push_back(r.conv);
         steps_beside += reading;
-        under[lane] = u;
+        under[lane] = u, down = false;
         order.push_back(lane);
         most = std::max(most, (int) under.size());
         return {};
@@ -1957,6 +1964,64 @@ void lone_read_case(bool device) {
     }
 }
 
+// A chat opened beside a read and an answer, the idle chats parked for it: nothing is freed while a graph on the card can
+// need this thread.  With room on the card the idle chat's memory changes hands; without, the model lands its work first.
+void quiet_memory_case(bool device) {
+    g_seat = device ? "device seat, no free beside a read" : "host seat, no free beside a read";
+    const auto p1 = prompt_of(1, 5), p2 = prompt_of(2, 140), p3 = prompt_of(3, 6), p4 = prompt_of(4, 120);
+    for (const bool other_size : {false, true}) {
+        Rig r(device, 4, 0, 8, 64, "", 40, -1, toy::kContext, nullptr, 2048,
+              [](conv::StoreConfig&, sched::HostConfig& hc) { hc.decode_share = 1; }, 2);
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        m.beside = true, m.asks = 40;
+        r.mem->waits = [&] { return m.waits(); };
+        r.submit(2, other_size ? p4 : p3, 2);   // ends, and stays on the card
+        r.run();
+        r.submit(0, p1, 200);
+        while (r.ev.s[0].toks.empty()) r.loop->step();
+        r.submit(1, p2, 8);
+        while (!m.reading) r.loop->step();
+        r.mem->cap = r.mem->card;
+        const uint64_t parks = r.store->stats().parks;
+        const int frees = r.mem->frees, lands = m.lands;
+        r.submit(3, prompt_of(5, 6), 3);
+        for (int i = 0; i < 20000 && r.ev.s[3].toks.empty(); ++i) r.loop->step();
+        CHECK(!r.ev.s[3].toks.empty());
+        CHECK(r.store->stats().parks > parks);
+        if (other_size) CHECK(m.lands > lands && r.mem->frees > frees);
+        r.mem->cap = SIZE_MAX;
+        r.run();
+        CHECK(r.mem->hangs == 0 && m.wrong == 0);
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(p1, 200) && r.ev.s[1].toks == toy::toy_greedy(p2, 8));
+        CHECK(r.ev.s[3].toks == toy::toy_greedy(prompt_of(5, 6), 3));
+    }
+    {   // the memory itself: kept, taken again zeroed, given back at the quiet moment or for a need
+        auto g = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
+        bool busy = false, can = false;
+        mem::QuietMemory q(*g);
+        q.under_way = [&] { return busy; };
+        q.land = [&] { return can; };
+        char* a = static_cast<char*>(q.alloc(0, 4096));
+        const std::vector<char> ones(4096, 1);
+        std::vector<char> got(4096, 1);
+        CHECK(a && q.copy(a, 0, ones.data(), -1, 4096));
+        busy = true;
+        q.release(a, 0);
+        CHECK(g->frees == 0 && q.holds(0, 4096) && !q.holds(0, 2048));
+        CHECK(q.alloc(0, 4096) == a && q.copy(got.data(), -1, a, 0, 4096) && got == std::vector<char>(4096, 0));
+        q.release(a, 0);
+        g->cap = g->card;
+        CHECK(q.alloc(0, 2048) == nullptr && g->frees == 0);
+        can = true;
+        void* b = q.alloc(0, 2048);
+        CHECK(b != nullptr && g->frees == 1);
+        q.release(b, 0);
+        busy = false;
+        q.let_go();
+        CHECK(g->frees == 2 && g->card == 0);
+    }
+}
+
 // A model whose prefill works in pieces and checks the host's stop flag between them (NemoChonk's passes):
 // quit() during the first piece ends the read after that piece, with what was written kept.
 struct PieceModel final : sm::Model {
@@ -2646,6 +2711,8 @@ int main() {
     watchdog_rule_case();
     lone_read_case(false);
     lone_read_case(true);
+    quiet_memory_case(false);
+    quiet_memory_case(true);
     watchdog_case(false);
     watchdog_case(true);
     gather_case(false);

@@ -27,7 +27,7 @@ public:
     DevicePartMemory() : be_(make_cuda_backend()) {}
     ~DevicePartMemory() override {
         while (!ranges_.empty()) range_close(ranges_.begin()->first);
-        for (const auto& [dev, s] : zero_)
+        for (const auto& [dev, s] : own_)
             if (cudaSetDevice(dev) == cudaSuccess) (void) cudaStreamDestroy(s);
     }
 
@@ -144,7 +144,15 @@ public:
                                  : src_dev < 0 ? cudaMemcpyHostToDevice
                                                : cudaMemcpyDeviceToDevice;
         if (cudaSetDevice(dst_dev >= 0 ? dst_dev : src_dev) != cudaSuccess) return false;
+        if (dst_dev >= 0 && src_dev >= 0) {   // (cudaMemcpy returns before a card-to-card copy is done: the source may go next)
+            cudaStream_t s = own_stream(dst_dev);
+            return s != nullptr && cudaMemcpyAsync(dst, src, bytes, k, s) == cudaSuccess && cudaStreamSynchronize(s) == cudaSuccess;
+        }
         return cudaMemcpy(dst, src, bytes, k) == cudaSuccess;
+    }
+    bool zero(void* p, int dev, size_t bytes) override {
+        if (dev < 0) return std::memset(p, 0, bytes), true;
+        return cudaSetDevice(dev) == cudaSuccess && zero(dev, p, bytes);
     }
     bool device_backed() const override { return true; }
     void mem_info(int dev, size_t* f, size_t* t) override {
@@ -214,11 +222,15 @@ private:
         std::vector<Map> maps;
     };
 
+    cudaStream_t own_stream(int dev) {
+        cudaStream_t& s = own_[dev];
+        if (s == nullptr && cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) s = nullptr;
+        return s;
+    }
     // Zeroed on a stream of its own: the card's other work (a step waiting for its experts) is not waited for.
     bool zero(int dev, void* p, size_t bytes) {
-        cudaStream_t& s = zero_[dev];
-        if (s == nullptr && cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) return false;
-        return cudaMemsetAsync(p, 0, bytes, s) == cudaSuccess && cudaStreamSynchronize(s) == cudaSuccess;
+        cudaStream_t s = own_stream(dev);
+        return s != nullptr && cudaMemsetAsync(p, 0, bytes, s) == cudaSuccess && cudaStreamSynchronize(s) == cudaSuccess;
     }
     // The chunks the first `want` bytes of every run lie in that hold no memory, as spans; a pinned span is one piece.
     static std::vector<std::pair<size_t, size_t>> missing(const Range& r, size_t want) {
@@ -284,7 +296,7 @@ private:
 
     Backend* be_;
     std::map<void*, Range> ranges_;
-    std::map<int, cudaStream_t> zero_;
+    std::map<int, cudaStream_t> own_;
     int same_ = -1;
 };
 

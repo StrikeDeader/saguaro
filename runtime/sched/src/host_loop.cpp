@@ -180,6 +180,8 @@ HostLoop::HostLoop(model::Model& m, const model::ModelSpec& spec, conv::Store& s
     if (tower_ && cfg_.vision_dev >= 0) tower_->set_device(cfg_.vision_dev);
     max_width_ = 1 + cfg_.max_draft;
     store_.before_move = [this](uint64_t conv) { m_.settle(conv); };
+    store_.memory().under_way = [this] { return !under_way_.empty() || !reading_.empty(); };
+    store_.memory().land = [this] { return m_.land(); };
     widths_ = DraftWidth(cfg_.rows, max_width_);
     rows_.resize((size_t) cfg_.rows);
     for (Row& r : rows_) {   // the per-position draft counters (nc-gl-draft-measure), one slot per draft width
@@ -228,6 +230,7 @@ std::vector<model::StepShape> HostLoop::step_shapes(const HostConfig& cfg, int l
 HostLoop::~HostLoop() {
     if (!reading_.empty()) m_.read_finish();
     store_.before_move = {};
+    store_.memory().under_way = {}, store_.memory().land = {};
     if (store_.io()) store_.io()->on_change({});
     {
         std::lock_guard lk(enc_mu_);
@@ -358,6 +361,7 @@ void HostLoop::run() {
 bool HostLoop::step() {
     if (!window_) return false;   // (not ready: the load failed - host_main says so and ends)
     const auto t0 = Clock::now();
+    if (under_way_.empty() && reading_.empty()) store_.memory().let_go();
     drain();
     // the session folder beside the model: finished files taken over, card bytes to the writer (little while rows run)
     bool worked = store_.service(any_row() ? (size_t) 16 << 20 : (size_t) 128 << 20);
@@ -1533,6 +1537,8 @@ void HostLoop::pic_place(Row& r) {
             parked_recs.push_back(rec);
         }
     }
+    if (const int dev = tower_->device() >= 0 ? tower_->device() : cfg_.head_dev; parked > 0 && dev >= 0)
+        (void) store_.memory().reclaim(dev);   // (the encoder is another owner: it needs the room itself)
     if (parked < plan.park_bytes) {
         // the plan's room was not there at this moment: the CPU, and the partial park goes back best-effort
         for (conv::Record* p : parked_recs) {

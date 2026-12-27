@@ -55,6 +55,7 @@ public:
     virtual bool finish(int lane, std::string& err) { (void) lane, (void) err; return true; }
     virtual bool keep(int lane, std::span<const int> cells, std::string& err) = 0;
     virtual bool settle(uint64_t conv, std::string& err) { (void) conv, (void) err; return true; }
+    virtual bool land() { return true; }   // Model::land()
     // Model's read calls (qfn_read.hpp); the row is held first and stands last inside them.
     virtual int64_t read_chunk() const { return 0; }
     virtual bool reads_beside() const { return false; }

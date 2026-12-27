@@ -598,6 +598,9 @@ public:
     virtual Status keep(int /*lane*/, std::span<const int> /*cells*/) { return {}; }
     // Returns once nothing of the conversation's state is still being written: before the host moves, copies or frees it.
     virtual void settle(uint64_t /*conv*/) {}
+    // Returns true once nothing on the cards waits for the host's thread: memory can go back (a free waits for the whole
+    // card).  Steps and reads under way may stay so; a read may end at its next chunk.  False: not to be had now.
+    virtual bool land() { return true; }
 
     // MTP / DSpark / DFlash heads live with the model; valid after bind(), owned by the model.
     virtual spec::ModelDrafter* drafter() { return nullptr; }

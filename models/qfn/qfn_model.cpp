@@ -202,6 +202,8 @@ void QfnModel::settle(uint64_t conv) {
     if (p_->engine && !p_->engine->settle(conv, err)) std::fprintf(stderr, "[host] qfn: conversation %llu: %s\n", (unsigned long long) conv, err.c_str());
 }
 
+bool QfnModel::land() { return !p_->engine || p_->engine->land(); }
+
 void QfnModel::set_stop_flag(const std::atomic<bool>* flag) {
     p_->stop = flag;
     if (p_->engine) p_->engine->set_stop_flag(flag);

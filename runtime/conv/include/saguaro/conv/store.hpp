@@ -45,7 +45,7 @@
 #pragma once
 
 #include "saguaro/config/tuning_table_generated.hpp"
-#include "saguaro/mem/part_memory.hpp"
+#include "saguaro/mem/quiet_memory.hpp"
 #include "saguaro/conv/session_io.hpp"
 #include "saguaro/model/model.hpp"
 
@@ -335,6 +335,8 @@ public:
     void drop_unsafe();
     // Called with a record's id before the memory of a chat that decodes is moved (Model::settle).
     std::function<void(uint64_t)> before_move;
+    // Its memory (quiet_memory.hpp): the loop says when a step or a read is under way, and lands them for a need.
+    mem::QuietMemory& memory() { return mem_; }
     model::SeqView view(Record& r) const {   // the row as a call sees it
         model::SeqView v;
         v.conv = r.id;
@@ -402,7 +404,7 @@ private:
     void forget(Record& r);
 
     model::ModelSpec spec_;
-    mem::PartMemory& mem_;
+    mutable mem::QuietMemory mem_;
     StoreConfig cfg_;
     std::vector<Record*> recs_;
     uint64_t next_id_ = 1, tick_ = 0;

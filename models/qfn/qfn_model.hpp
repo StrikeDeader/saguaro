@@ -59,6 +59,7 @@ public:
     saguaro::model::Status finish(int lane) override;
     saguaro::model::Status keep(int lane, std::span<const int> cells) override;
     void settle(uint64_t conv) override;
+    bool land() override;
     saguaro::model::spec::ModelDrafter* drafter() override;
     void set_stop_flag(const std::atomic<bool>* flag) override;
     saguaro::model::vision::Tower* tower() override;

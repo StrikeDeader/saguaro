@@ -194,6 +194,7 @@ Store::~Store() {
     for (Place& p : places_)
         for (void* b : p.base)
             if (b != nullptr) mem_.range_close(b);
+    mem_.let_go();
 }
 
 std::vector<Record*> Store::records() { return recs_; }
@@ -326,8 +327,8 @@ bool Store::park_for_room(const Record* self) {
 void* Store::card_take(int dev, size_t bytes, const Take& take) {
     if (cfg_.card_floor) {
         size_t fr = 0, tot = 0;
-        mem_.mem_info(dev, &fr, &tot);
-        if (tot && fr < bytes + cfg_.card_floor) return nullptr;
+        const auto low = [&] { return mem_.mem_info(dev, &fr, &tot), tot && fr < bytes + cfg_.card_floor; };
+        if ((take || !mem_.holds(dev, bytes)) && low() && (!mem_.reclaim(dev) || low())) return nullptr;
     }
     return take ? take() : mem_.alloc(dev, bytes);
 }

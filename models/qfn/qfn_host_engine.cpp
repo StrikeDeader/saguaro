@@ -390,6 +390,7 @@ private:
         if (n <= 0 || st.d_mrope == nullptr) return true;
         const int32_t* src = thw != nullptr ? thw : st.mrope_host.data();
         const size_t bytes = (size_t) n * 3 * sizeof(int32_t);
+        (void) pipe_.drain();   // (the waits below are for the whole card, and a window may need this thread)
         bool ok = strata::core::device_sync() == cudaSuccess && cudaMemcpy(st.d_mrope, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
         for (auto& s : st.stages) {
             const strata::core::OnDevice on(s->dev);
@@ -430,6 +431,7 @@ private:
 
     // Nothing reads or moves an expert: the steps have landed, a read's part has ended, the tier's copies are in.  A read
     // under way ends at its next chunk: the answers stand meanwhile.
+    bool land() override { const strata::core::OnDevice on_main(main_); return still(); }
     bool still() {
         std::string e;
         const bool cut = read_ && read_->reading();
