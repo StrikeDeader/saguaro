@@ -560,7 +560,8 @@ class ServedByTheModelHost(unittest.TestCase):
             (d / "qfn").mkdir()
             (d / "saguaro-model").write_bytes(b"x" * 100 + qfn_host.CARRIES)
             cfg = {"exe": str(d / "qfn/saguaro-qfn"), "family": "qfn", "gpu": [0], "parallel": 2, "model_name": "Q",
-                   "args": ["--pack", "/m/pack", "--native", "/m/q.gguf", "--max-context", "65536"]}
+                   "args": ["--pack", "/m/pack", "--native", "/m/q.gguf", "--max-context", "65536",
+                            "--kv", "int8", "--expert-profile", "/m/experts.bin"]}   # (as the setup writes it; the host needs both)
             p = d / "c.json"
             with unittest.mock.patch.object(sys, "platform", "linux"), \
                     unittest.mock.patch.dict(os.environ, {qfn_host.SWITCH: ""}):
