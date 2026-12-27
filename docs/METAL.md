@@ -20,7 +20,8 @@ Muse Glimmer 1.5 30B runs on the Mac on the model host (`saguaro-model`, the roo
 `MAYA_KERNELS_METAL=ON` in `build-metal`), from the catalog's published packs - the default INT4 Q4_K with its
 DFlash-2 drafter, `./saguaro.sh --setup --model glimmer`. One conversation at a time; the context menu stops at
 262144, the length measured on an M2 Max with 32 GB, where the model + drafter used 17.4 of 17.8 GB of GPU memory,
-wrote prose at 28.4 and code at 54.3 tokens/s and read prompts at 108 tokens/s. A Mac with less memory is warned
+wrote code at 44 and prose at 19 tokens/s on 500-660-token prompts (54 on one short code answer) and read prompts at
+109-112 tokens/s. A Mac with less memory is warned
 and asked, never refused; pictures are not offered on a Mac yet. Its figures are on [its page](models/glimmer.md).
 
 Qwen3.8-Flash-Next runs on the Mac too, on `saguaro-qfn`'s Metal engine (`engines/qfn/metal`): the setup offers its
@@ -280,8 +281,8 @@ A Mac run of Muse Glimmer (the setup's Mac path, PLAN-glimmer-setup-mac-142):
    DFlash-2 drafter; the context menu stops at 262144 (the measured one).
 2. **Start:** the server starts `build-metal/saguaro-model` (the `MAYA_KERNELS_METAL` build) with the written
    config; `./saguaro.sh` brings it up.
-3. **One answer:** one conversation answers a prompt (the measured M2 Max figures: prose 28.4, code 54.3,
-   reading 108 tokens/s; 17.4 of 17.8 GB of GPU memory used).
+3. **One answer:** one conversation answers a prompt (the measured M2 Max figures: code 44, prose 19 tokens/s on
+   500-660-token prompts, 54 on one short code answer, reading 109-112 tokens/s; 17.4 of 17.8 GB of GPU memory used).
 4. **A picture request's refusal:** a request with a picture or video is refused with the plain line (no Metal
    picture reader yet) - the text answer still works.
 5. **Update:** `./saguaro.sh --update` (a git pull, then a start) recompiles `saguaro-model` when the source

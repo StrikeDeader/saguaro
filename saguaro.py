@@ -534,6 +534,12 @@ NEMOCHONK_CONTEXTS = families.contexts("nemochonk")        # up to the trained 1
 NEMOCHONK_DEFAULT_CONTEXT = families.default_context("nemochonk")
 GLIMMER_CONTEXTS = families.contexts("glimmer")
 GLIMMER_DEFAULT_CONTEXT = families.default_context("glimmer")
+# The context question's own words for Glimmer (the menu's default line speaks of the expert cache; Glimmer is
+# dense and has none - PLAN-glimmer-mac-fixes-143 step 3): a longer context takes the GPU's memory, full stop.
+# The other families are mixture-of-experts and their engines do hold an expert cache (NemoChonk's too, the model
+# host's - models/nemochonk/model/nc_experts.hpp), so the default line stays right for them
+GLIMMER_CONTEXT_INTRO = ["Context length = how much text the model sees at once (the chat, files, tool output). "
+                         "A longer one takes", "more of the GPU's memory, so answers get a little slower:"]
 # (the setup's model question; "qfn" is a family of its own: maya_quants.family_of reads its configs by it.
 #  nemochonk and glimmer: the model host's two families - NemoChonk (the two geometries, one row, the user
 #  picks) and Muse Glimmer 1.5 30B - both extra models: no PC's default moves to them)
@@ -10430,8 +10436,9 @@ def _set_up(a, prev: dict) -> Path | None:
         fail(INTEL_MODELS_ONLY, "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
     check_parallel(a, family)
     prev = setup_prev_for(a, family, prev)
-    os_prep_check(a, prev)                        # (D-020, D-041: the OS checked for dedicated mode before anything is
-                                                  #  built - the memlock / lock-pages / wired-limit room, said)
+    os_prep_check(a, prev, family)               # (D-020, D-041: the OS checked for dedicated mode before anything is
+                                                  #  built - the memlock / lock-pages / wired-limit room, said; the
+                                                  #  Mac's wired-limit line judges the model's real need)
     card_hold_folder_step()
     if family == "deepseek":
         return set_up_ds4(a, prev)
@@ -13759,6 +13766,20 @@ OS_PREP_NEED_GIB = OP.MIN_PIN_GIB   # (D-020: the OS preparation checks judge th
                                     #  tier stays memlock_tier_warn's, which knows its size)
 
 
+def os_prep_mac_need_gib(family: str | None) -> float:
+    """The model's real need for the Mac's wired-memory verdict (PLAN-glimmer-mac-fixes-143 step 3: the setup's
+    line said "needs 8 GB wired ... iogpu.wired_limit_mb=8192" for Glimmer, which needs about 18): the family's
+    own figure where it has one - Glimmer: the plan's Metal need at the largest context this Mac's working set
+    offers (families/glimmer.py's metal fit, the plan's own figures, one source), rounded up to a tenth of a
+    GiB so the sysctl figure it names covers the need - else the smallest pinned tier every plan must clear
+    (OS_PREP_NEED_GIB)."""
+    if family == "glimmer":
+        from families import glimmer as G
+        ws = 0.85 * mem_gb()[0]            # (the setup's Mac working-set shortcut, metal_gpus)
+        return math.ceil(G.metal_need_gib(G.metal_context(ws), G.METAL_DEFAULT_PARALLEL) * 10) / 10
+    return OS_PREP_NEED_GIB
+
+
 def os_prep_mode(a, prev: dict) -> str:
     """Dedicated or shared for the OS preparation checks (D-020), by the RAM budget's rule (tools/ram_budget.py):
     a config or the command line that picked a RAM budget is the shared mode; nothing picked - a big-RAM box,
@@ -13770,14 +13791,17 @@ def os_prep_mode(a, prev: dict) -> str:
     return "dedicated"
 
 
-def os_prep_check(a, prev: dict) -> None:
+def os_prep_check(a, prev: dict, family: str | None = None) -> None:
     """The OS preparation checks (tools/os_prep.py, D-020 + D-021) for this install: the OS's state read, judged
     against the smallest pinned tier every plan must clear (OS_PREP_NEED_GIB) in the install's mode
     (os_prep_mode), and said with the exact fix - the limits.conf line or the unit drop-in, the lock-pages right,
-    the VS clang component, the wired-memory limit.  Too little room to pin is a warning in either mode (D-041,
+    the VS clang component, the wired-memory limit.  `family`: the family being set up - on a Mac the wired-limit
+    verdict judges the model's real need (os_prep_mac_need_gib), not the floor (PLAN-glimmer-mac-fixes-143 step
+    3).  Too little room to pin is a warning in either mode (D-041,
     which replaced D-020's stop); --check says the same."""
     mode = os_prep_mode(a, prev)
-    status, lines = OP.os_prep_status(mode, need_gib=OS_PREP_NEED_GIB)
+    need = os_prep_mac_need_gib(family) if family and sys.platform == "darwin" else OS_PREP_NEED_GIB
+    status, lines = OP.os_prep_status(mode, need_gib=need)
     if not lines:
         return
     if status == "refuse":   # (D-041: a pin that comes up short is said, never a stop - the engine runs, slower)
@@ -17613,15 +17637,23 @@ def nemochonk_entry(geometry: str, pack_name: str) -> dict:
         fail(str(e), f"fill {NC.CATALOG.name}'s pins, or set up another model: {ME} --setup")
 
 
-def glimmer_entry(pack_name: str) -> dict:
+def glimmer_entry(pack_name: str, metal: bool = False) -> dict:
     """A pack as offer_download reads it (tools/glimmer/setup.py entry()): the model file + the DFlash-2 drafter,
     every file pinned by revision and sha256 - no mmproj (the model host serves no pictures in this release, text
-    only).  The gate holds a pack whose pins are not filled - the refusal names what to fill, from where (Q5)."""
+    only).  The gate holds a pack whose pins are not filled - the refusal names what to fill, from where (Q5).
+    `metal`: a Mac - the pack's mmproj is left out of the offer (PLAN-glimmer-mac-fixes-143 step 2: pictures are
+    refused on the Mac, so the setup downloads no picture file there), and download_gb is what the Mac fetches."""
     from tools.glimmer import setup as GL
     try:
-        return GL.entry(pack_name)
+        m = GL.entry(pack_name)
     except ValueError as e:
         fail(str(e), f"fill {GL.CATALOG.name}'s pins, or set up another model: {ME} --setup")
+    if metal:
+        for n in [e["name"] for e in GL.pack_files(pack_name) if e["role"] == "mmproj"]:
+            for d in (m["files"], m["sha256"], m["sources"], m["source_folders"]):
+                d.pop(n, None)
+        m["download_gb"] = sum(m["files"].values()) / 1e9
+    return m
 
 
 def choose_nemochonk_geometry(a, prev: dict) -> str:
@@ -17895,16 +17927,18 @@ def nemochonk_model_step(a, d: Path, geometry: str, pack_name: str) -> dict | No
             "mmproj": by.get(mmproj), "mtp": by.get(mtp)}
 
 
-def glimmer_model_step(a, d: Path, pack_name: str) -> dict | None:
+def glimmer_model_step(a, d: Path, pack_name: str, metal: bool = False) -> dict | None:
     """The pack's files in d - {"model", "drafter", "mmproj"} as paths (the mmproj: the default pack's -
-    gl-pictures-141 step 4; the other packs carry none) - or None when nothing was downloaded.  The files are
+    gl-pictures-141 step 4; the other packs carry none) - or None when nothing was downloaded.  `metal`: a Mac -
+    the mmproj is not offered and not downloaded (PLAN-glimmer-mac-fixes-143 step 2: pictures are refused there),
+    so the entry's mmproj comes back None.  The files are
     offered through the catalog's gate (pinned, resumable), each checked against its published sha256 (once,
     then remembered); the notice's two lines show at the download (Q16: the Usage Policy applies, not for users
     under 18) and the repo's LICENSE (Apache-2.0) and USAGE_POLICY.md install next to the model
     (glimmer_license_step)."""
     from tools.glimmer import setup as GL
     step(5, f"the model ({GLIMMER})")
-    m = glimmer_entry(pack_name)
+    m = glimmer_entry(pack_name, metal)
     files = [d / n for n in m["files"]]
     for line in GL.notice().splitlines():
         say("  " + line)
@@ -18137,12 +18171,12 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
     models_root = models_folder(a, inst)
     d = glimmer_dir(a, models_root, prev, pack_name)
     step(2, "your choices")                              # 2
-    m = glimmer_entry(pack_name)
+    m = glimmer_entry(pack_name, metal)
     has_mm = any(e["role"] == "mmproj" for e in GL.pack_files(pack_name))
     ok(f"model: {GLIMMER} ({m['download_gb']:.0f} GB) - {GL.pack(pack_name).get('shown') or pack_name}, the "
        f"published GGUF as offered with its DFlash-2 drafter"
        + (" and its mmproj - pictures and video" if has_mm and not metal
-          else " and its mmproj (pictures and video - not on the Mac yet)" if has_mm else "")
+          else " - the mmproj is not downloaded here: the Mac reads text only for now" if has_mm and metal else "")
        + f" ({m['license']}: LICENSE + USAGE_POLICY.md next to the model)")
     if metal:
         from families import glimmer as GLIMMERF
@@ -18156,17 +18190,20 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
                  f"({GLIMMERF.METAL_DEFAULT_PARALLEL})")
         contexts = GLIMMERF.metal_contexts(ws, par, pack_name)
         rec = GLIMMERF.metal_context(ws, par, pack_name)
-        ctx = choose_context(a, prev_ctx, contexts, rec, cap_to_contexts=True)
+        ctx = choose_context(a, prev_ctx, contexts, rec, cap_to_contexts=True,
+                             intro=GLIMMER_CONTEXT_INTRO)
         fit = GLIMMERF.metal_fit(ws, ctx, par, pack_name)
         ok(f"On a Mac with 32 GB (M2 Max measured): INT4 Q4_K with its drafter used "
-           f"{GLIMMERF.METAL_MEASURED_USED_GIB} of {GLIMMERF.METAL_MEASURED_WORKING_SET_GIB} GB of GPU memory, "
-           "writing prose at 28.4 and code at 54.3 tokens/s and reading prompts at 108 tokens/s.")
+           f"{GLIMMERF.METAL_MEASURED_USED_GB} of {GLIMMERF.METAL_MEASURED_WORKING_SET_GB} GB of GPU memory, "
+           "writing code at 44 and prose at 19 tokens/s on 500-660-token prompts (54 on one short code "
+           "answer) and reading prompts at 109-112 tokens/s.")
         if not fit["runs"]:                            # (less GPU memory than the measured need: warn and ask,
             warn(fit["why"] + " - it may be slower, or fail to load, but it is not refused")   # never a refusal)
             if ask("Install it anyway? (y/n)", ["y", "n"], "n", a.yes) != "y":
                 return None
     else:
-        ctx = choose_context(a, prev_ctx, GLIMMER_CONTEXTS, GLIMMER_DEFAULT_CONTEXT)
+        ctx = choose_context(a, prev_ctx, GLIMMER_CONTEXTS, GLIMMER_DEFAULT_CONTEXT,
+                             intro=GLIMMER_CONTEXT_INTRO)
         par = int(getattr(a, "parallel", None) or prev.get("parallel") or 2)
     ok(f"context: {ctx} tokens" + (" (recommended)" if ctx == (rec if metal else GLIMMER_DEFAULT_CONTEXT) else ""))
     ok(f"answers at once: {par}")
@@ -18185,7 +18222,7 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
     if metal:
         ok("pictures: not on the Mac yet")
 
-    got = glimmer_model_step(a, d, pack_name)            # 5
+    got = glimmer_model_step(a, d, pack_name, metal)     # 5
     if got is None:
         return None
     vision_exe = str(reader) if reader else None
@@ -18201,9 +18238,10 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
             new_ctx = choose_context(a, was_ctx,
                                      GLIMMERF.metal_contexts(ws, GLIMMERF.METAL_DEFAULT_PARALLEL, pack_name),
                                      GLIMMERF.metal_context(ws, GLIMMERF.METAL_DEFAULT_PARALLEL, pack_name),
-                                     cap_to_contexts=True)
+                                     cap_to_contexts=True, intro=GLIMMER_CONTEXT_INTRO)
             return new_ctx, GLIMMERF.METAL_DEFAULT_PARALLEL
-        new_ctx = choose_context(a, was_ctx, GLIMMER_CONTEXTS, GLIMMER_DEFAULT_CONTEXT)
+        new_ctx = choose_context(a, was_ctx, GLIMMER_CONTEXTS, GLIMMER_DEFAULT_CONTEXT,
+                                 intro=GLIMMER_CONTEXT_INTRO)
         return new_ctx, was_par
 
     def gl_rewrite(par, ctx):
@@ -19050,7 +19088,7 @@ def main() -> int:
             say(f"{ERNIE} {ERNIE_QUANTS[quant]} - about {ERNIE_MEMORY_GB[quant]:.0f} GB of VRAM + RAM hold it "
                 f"(this PC: {have:.0f} GB); a {rec} token context (its largest is 128K for now), the experts that do "
                 "not fit in VRAM read from RAM and the SSD (more RAM is faster)")
-        os_prep_check(a, setup_prev_for(a, fam, prev))   # (D-020: the OS preparation verdicts --check
+        os_prep_check(a, setup_prev_for(a, fam, prev), fam)   # (D-020: the OS preparation verdicts --check
                                                   #  reports too - the fix is said, the run goes on, nothing is
                                                   #  changed; the mode reads the checked family's own config)
         if fam == "glm" and a.backend != "metal":

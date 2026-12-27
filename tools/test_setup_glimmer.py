@@ -452,26 +452,51 @@ class TestAbout(unittest.TestCase):
         self.assertIn("reads pictures and video", a)          # (gl-pictures-141: the default pack's mmproj)
         self.assertIn("vision tower", a)
         self.assertIn("more published files", a)              # (the menu's last entry)
-        # (the Mac figures, measured on an M2 Max 32 GB - PLAN-glimmer-setup-mac-142 step 2)
+        # (the Mac figures, measured on an M2 Max 32 GB - PLAN-glimmer-setup-mac-142 step 2; the speeds name
+        #  their prompts, PLAN-glimmer-mac-fixes-143 step 4)
         self.assertIn("17.4 of 17.8 GB", a)
-        self.assertIn("28.4", a)
-        self.assertIn("54.3", a)
-        self.assertIn("108 tokens/s", a)
+        self.assertIn("code at 44", a)
+        self.assertIn("prose at 19", a)
+        self.assertIn("500-660-token prompts", a)
+        self.assertIn("54 on one short code answer", a)
+        self.assertIn("109-112 tokens/s", a)
         self.assertIn("Apple Silicon", a)
 
 
 class TestMacFit(unittest.TestCase):
-    """families.glimmer's Metal fit: the measured 17.4 of 17.8 GB at 256K on a 32 GB Mac, and the contexts
-    each Mac's GPU working set (0.85 of its unified memory) backs - a 16 GB Mac fits none, and is warned
-    and asked rather than refused (PLAN-glimmer-setup-mac-142 steps 1-2)."""
+    """families.glimmer's Metal fit: the plan's own figures (tools/glimmer/setup.py's, the single source) in
+    GiB against the Mac's working set, the measured footprint's decimal GB apart from them - the measured 17.4
+    of 17.8 GB at 256K on a 32 GB Mac, and the contexts each Mac's GPU working set (0.85 of its unified
+    memory) backs - a 16 GB Mac fits none, and is warned and asked rather than refused
+    (PLAN-glimmer-setup-mac-142 steps 1-2, PLAN-glimmer-mac-fixes-143 step 1)."""
 
     def test_the_measured_need(self):
         from families import glimmer as G
         self.assertAlmostEqual(G.metal_need_gib(262144), 17.5, places=1)
-        self.assertEqual(G.METAL_MEASURED_USED_GIB, 17.4)
-        self.assertEqual(G.METAL_MEASURED_WORKING_SET_GIB, 17.8)
+        self.assertEqual(G.METAL_MEASURED_USED_GB, 17.4)             # (decimal GB - macOS's footprint's unit)
+        self.assertEqual(G.METAL_MEASURED_WORKING_SET_GB, 17.8)
         self.assertTrue(G.metal_fit(27.2, 262144)["runs"])      # (32 GB: 0.85 * 32)
         self.assertFalse(G.metal_fit(13.6, 32768)["runs"])      # (16 GB: 0.85 * 16, even the smallest context)
+
+    def test_the_need_is_the_plans_figures_not_a_second_table(self):
+        # (PLAN-glimmer-mac-fixes-143 step 1: the need comes from the planner's own numbers - the plan's
+        #  section-3 figures in tools/glimmer/setup.py, the single source.  A figure changed there moves the
+        #  fit here; the family's module keeps no table of its own.)
+        from families import glimmer as G
+        with patch.object(GL, "KV_GIB_PER_M", 8.12):
+            self.assertAlmostEqual(G.metal_need_gib(262144), 18.5387, places=3)
+        with patch.object(GL, "WEIGHTS_GIB", 20.0):
+            self.assertAlmostEqual(G.metal_need_gib(32768), 22.6531, places=3)
+        with patch.object(GL, "LOCAL_RING_MB", 164):
+            self.assertAlmostEqual(G.metal_need_gib(262144), 17.5545, places=3)
+
+    def test_the_fit_keeps_gib_and_gb_apart(self):
+        # (the need and the working set are GiB; the measured footprint's GB is decimal - the fit's line names
+        #  its own unit, GiB, and never calls a GiB figure GB)
+        from families import glimmer as G
+        why = G.metal_fit(27.2, 262144)["why"]
+        self.assertIn("GiB", why)
+        self.assertNotIn(" GB", why)
 
     def test_contexts_by_mac_size(self):
         from families import glimmer as G
@@ -529,7 +554,7 @@ class TestMacSetup(unittest.TestCase):
                  patch.object(maya, "MODEL_HOST_EXE", exe), \
                  patch.object(maya, "glimmer_vision_reader", side_effect=AssertionError("no reader on a Mac")) \
                  as reader, \
-                 patch.object(maya, "glimmer_model_step", return_value=files), \
+                 patch.object(maya, "glimmer_model_step", return_value=files) as model_step, \
                  patch.object(maya, "write_config_glimmer", side_effect=write_cfg) as write, \
                  patch.object(maya, "setup_plan_check", side_effect=lambda a, p, *a2, **k: p), \
                  patch.object(maya, "ask", side_effect=lambda q, opts, default, yes:
@@ -540,7 +565,8 @@ class TestMacSetup(unittest.TestCase):
                 base.update(kw)
                 args = SimpleNamespace(**base)
                 path = maya.set_up_glimmer(args, prev or {})
-        return written, {"check": check, "build": build, "reader": reader, "write": write, "ask": ask}
+        return written, {"check": check, "build": build, "reader": reader, "write": write, "ask": ask,
+                         "model_step": model_step}
 
     def test_mac_16_32_64_gb(self):
         for ram, ctx in ((16.0, 32768), (32.0, 262144), (64.0, 262144)):
@@ -564,6 +590,33 @@ class TestMacSetup(unittest.TestCase):
         self.assertEqual((written[0]["max_context"], written[0]["parallel"]), (32768, 1))
         written, _ = self.run_mac(32.0, parallel=4)
         self.assertEqual(written[0]["parallel"], 1)
+
+    def test_mac_offers_no_mmproj_to_download(self):
+        # (PLAN-glimmer-mac-fixes-143 step 2: pictures are refused on the Mac, so the model step is told
+        #  metal - the entry it offers carries no mmproj, and the ~2 GB picture file is never downloaded there)
+        _, calls = self.run_mac(32.0)
+        self.assertTrue(calls["model_step"].call_args.args[3])
+        _, calls = self.run_mac(16.0)
+        self.assertTrue(calls["model_step"].call_args.args[3])
+
+    def test_the_context_menu_says_no_expert_cache(self):
+        # (PLAN-glimmer-mac-fixes-143 step 3: Glimmer is dense and has no expert cache - its context question
+        #  gets its own words, never the default line's "takes VRAM from the expert cache", which is the MoE
+        #  families' line)
+        seen = []
+        real = maya.choose_context
+
+        def spy(a, prev_ctx, contexts, recommended=None, extra=None, intro=None, cap_to_contexts=False):
+            seen.append(intro)
+            return real(a, prev_ctx, contexts, recommended, extra, intro, cap_to_contexts)
+
+        with patch.object(maya, "choose_context", side_effect=spy):
+            self.run_mac(32.0)
+            self.run_mac(16.0)
+        self.assertTrue(seen)
+        for intro in seen:
+            self.assertEqual(intro, maya.GLIMMER_CONTEXT_INTRO)
+            self.assertNotIn("expert cache", " ".join(intro))
 
     def test_mac_update_keeps_the_config(self):
         written, _ = self.run_mac(32.0)
@@ -697,6 +750,22 @@ class TestSetupWiring(unittest.TestCase):
         self.assertEqual(sorted(m["files"]), sorted(e["name"] for e in GL.default_pack()))
         self.assertAlmostEqual(m["download_gb"], sum(e["size"] for e in GL.default_pack()) / 1e9, places=3)
         self.assertEqual(m["format"], "glimmer-gguf")
+
+    def test_the_mac_entry_leaves_the_mmproj_out(self):
+        # (PLAN-glimmer-mac-fixes-143 step 2: pictures are refused on the Mac, so the setup downloads no
+        #  picture file there - the Mac's offer is the model + the drafter and download_gb is what the Mac
+        #  fetches; a PC's offer still carries the pack's mmproj)
+        m = maya.glimmer_entry(GL.default_pack_name(), metal=True)
+        full = maya.glimmer_entry(GL.default_pack_name())
+        mm = [e["name"] for e in GL.default_pack() if e["role"] == "mmproj"]
+        self.assertEqual(len(mm), 1)
+        self.assertNotIn(mm[0], m["files"])
+        self.assertNotIn(mm[0], m["sha256"])
+        self.assertEqual(sorted(m["files"]),
+                         sorted(e["name"] for e in GL.default_pack() if e["role"] != "mmproj"))
+        self.assertAlmostEqual(m["download_gb"],
+                               sum(e["size"] for e in GL.default_pack() if e["role"] != "mmproj") / 1e9, places=3)
+        self.assertIn(mm[0], full["files"])
 
     def test_the_gate_holds_an_unpinned_pack(self):
         cat = unfilled()                                  # (the real catalog with the default pack's pins nulled)

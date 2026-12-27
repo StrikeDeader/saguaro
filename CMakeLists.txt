@@ -51,11 +51,17 @@ endif()
 # sub-build through its CMAKE_ARGS below, so saguaro-qfn carries the same stamp its own tree hashed.
 set(SAGUARO_BUILD_STAMP "" CACHE STRING "the engine build stamp saguaro.py computed at build time (empty: unknown)")
 if(SAGUARO_BUILD_STAMP STREQUAL "")
-  set(_saguaro_build_stamp "unknown")
+    set(_saguaro_build_stamp "unknown")
 else()
-  set(_saguaro_build_stamp "${SAGUARO_BUILD_STAMP}")
+    set(_saguaro_build_stamp "${SAGUARO_BUILD_STAMP}")
 endif()
-add_compile_definitions(SAGUARO_BUILD_STAMP="${_saguaro_build_stamp}")
+# Scoped to the six sources that print it (each carries its own "unknown" fallback for a hand cmake): directory-
+# wide it would change every translation unit's command line whenever the tree moves, and CMake + Ninja dirty
+# every object whose command moved - the 12-26 Mac run: one line in models/glimmer/glm_model.cpp recompiled all
+# 65 files of saguaro-model, none of which reads the stamp.  engines/qfn carries its own definition.
+set_source_files_properties(src/program/generate.cpp src/hy4/hy4_main.cpp src/mm3/mm3_main.cpp
+                            src/ds4/ds4_main.cpp src/ik2/ik2_main.cu src/ling/ling_main.cu
+                            PROPERTIES COMPILE_DEFINITIONS "SAGUARO_BUILD_STAMP=\"${_saguaro_build_stamp}\"")
 # Per-object freshness (PLAN-p1-bld5-freshness / SPEC BLD-5): the stamp above says WHICH TREE built the engine;
 # these say every object inside it is the one that tree compiles.  tools/stamp_cc.py (compiler launcher) records
 # each translation unit's include-closure + flags hash in a sidecar of its object, tools/stamp_link.py (linker
