@@ -2,7 +2,7 @@
 // Pure rules, without a card.
 #pragma once
 
-#include "saguaro_qfn/core/host_grow_room.hpp"
+#include "card_room.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -14,8 +14,7 @@ namespace saguaro::model::qfn {
 
 // A window that was not launched for want of memory.  (After "batch launch: " a part of it may run.)
 inline bool refused_for_memory(const std::string& err) {
-    if (err.find("batch launch: ") != std::string::npos) return false;
-    return err.find("out of memory") != std::string::npos || strata::core::host_grow::refused_grow(err);
+    return err.find("batch launch: ") == std::string::npos && no_memory(err);
 }
 
 // A refused window of prompts (RowRun; `run`, `cell`: of each of its tokens): `unrun`, they stand where it began and may

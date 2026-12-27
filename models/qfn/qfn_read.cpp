@@ -123,7 +123,6 @@ bool ReadPath::lend(int64_t tokens, int64_t reach, const RowState& seat, std::st
 }
 
 bool ReadPath::start(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx, bool beside, std::string& err) {
-    const strata::config::Options& o = *st_.options;
     row_ = row;
     chunk_ = chunk;
     ctx_ = &ctx;
@@ -323,7 +322,7 @@ void ReadPath::run_rows() {
 
 Status ReadPath::ran(const RowRun& r, int64_t from) {
     if (!r.err.empty()) return Status::fail("qfn: " + r.err);
-    if (!r.held.empty() && from + r.done == 0) return Status::fail("qfn: " + r.held);   // (nothing of the read ran)
+    if (!r.held.empty() && from + r.done == 0) return Status::wait("qfn: " + r.held);   // (nothing of the read ran)
     Status s;
     if (r.done < r.n) s.stopped = true, s.done = from + r.done;
     return s;
